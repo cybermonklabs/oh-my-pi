@@ -13,6 +13,7 @@ import { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session
 import { getSessionsDir, TempDir } from "@oh-my-pi/pi-utils";
 import { useAgentDir } from "../helpers/settings-test-state";
 import { SQL } from "bun";
+import { openTestSqlClient } from "../helpers/sql-session-storage";
 
 const X = "01a1f800-0000-7000-8000-0000000000a1";
 
@@ -50,7 +51,7 @@ describe("scoped index: --resume by an id prefix", () => {
 	it("finds a session of another project's directory by an id prefix through the id table, with no load of every row", async () => {
 		const db = home.join("sessions.db");
 		const open = async (): Promise<SqlSessionStorage> => {
-			const client = new SQL(`sqlite://${db}`);
+			const client = openTestSqlClient(`sqlite://${db}`);
 			clients.push(client);
 			return SqlSessionStorage.create({ client });
 		};

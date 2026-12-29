@@ -181,7 +181,7 @@ describe("EntryPatchReplay", () => {
  */
 const DUPLICATE_ID_FIXTURE = path.join(
 	import.meta.dir,
-	"../../../crates/pi-natives/fixtures/entry-patch-duplicate-id.json",
+	"../../../crates/natives/fixtures/entry-patch-duplicate-id.json",
 );
 
 /** The text of each message among `entries`, whose content the fixture writes as text blocks. */

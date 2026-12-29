@@ -17,7 +17,7 @@ import { NativeJudge } from "@oh-my-pi/pi-ai";
 import { registerCustomApi, unregisterCustomApis } from "@oh-my-pi/pi-ai/api-registry";
 import { streamCursor } from "@oh-my-pi/pi-ai/providers/cursor";
 import { stream } from "@oh-my-pi/pi-ai/stream";
-import type { Api, AssistantMessage, Context, DispatchHold, Model } from "@oh-my-pi/pi-ai/types";
+import type { Api, AssistantMessage, Context, DispatchHold } from "@oh-my-pi/pi-ai/types";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 
@@ -122,14 +122,18 @@ const context: Context = { messages: [{ role: "user", content: "go", timestamp: 
 describe("the provider-dispatch chokepoint", () => {
 	const SOURCE_ID = "dispatch-site-probe-test";
 	const api = "dispatch-site-probe" as Api;
-	const model = {
+	const model = buildModel({
 		id: "dispatch-site-probe",
 		name: "Dispatch Site Probe",
 		api,
 		provider: "dispatch-site-probe",
+		baseUrl: "https://dispatch-site-probe.invalid",
+		reasoning: false,
+		input: ["text"],
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
 		contextWindow: 1000,
 		maxTokens: 100,
-	} as Model<Api>;
+	});
 
 	afterEach(() => {
 		unregisterCustomApis(SOURCE_ID);
@@ -137,6 +141,7 @@ describe("the provider-dispatch chokepoint", () => {
 
 	test("dispatches to the provider only while no probed gate reads closed", async () => {
 		let onDispatch: (() => void) | undefined;
+		let observed = 0;
 		registerCustomApi(
 			api,
 			() => {
@@ -164,12 +169,14 @@ describe("the provider-dispatch chokepoint", () => {
 		);
 
 		const { closedFirst, sentClosed } = await closeAtEachDepth((hold, onWire) => {
+			hold.onDispatch = () => observed++;
 			onDispatch = onWire;
 			return stream(model, context, { beforeDispatch: hold }).result();
 		});
 
 		expect(sentClosed).toEqual([]);
 		expect(closedFirst.length).toBeGreaterThan(0);
+		expect(observed).toBe(0);
 	});
 });
 
@@ -226,10 +233,12 @@ describe("Cursor HTTP/2", () => {
 
 	test("opens its request stream only while no probed gate reads closed", async () => {
 		let onRequest: (() => void) | undefined;
+		let observed = 0;
 		const connect = spyOn(http2, "connect").mockImplementation((() =>
 			fakeSession(() => onRequest?.())) as unknown as typeof http2.connect);
 		try {
 			const { closedFirst, sentClosed } = await closeAtEachDepth((hold, onWire) => {
+				hold.onDispatch = () => observed++;
 				const abort = new AbortController();
 				onRequest = () => {
 					onWire();
@@ -246,6 +255,7 @@ describe("Cursor HTTP/2", () => {
 
 			expect(sentClosed).toEqual([]);
 			expect(closedFirst.length).toBeGreaterThan(0);
+			expect(observed).toBe(MAX_DEPTH);
 		} finally {
 			connect.mockRestore();
 		}
@@ -328,6 +338,7 @@ describe("Cursor HTTP/2", () => {
 describe("native judge", () => {
 	test("sends an attempt only while no probed gate reads closed", async () => {
 		let onFetch: (() => void) | undefined;
+		let observed = 0;
 		const judge = new NativeJudge({
 			apiKey: "k",
 			fetch: async () => {
@@ -341,6 +352,7 @@ describe("native judge", () => {
 		});
 
 		const { closedFirst, sentClosed } = await closeAtEachDepth((hold, onWire) => {
+			hold.onDispatch = () => observed++;
 			onFetch = onWire;
 			return judge.judge(
 				{ state: "s", questions: { urgent: { type: "noul", instructions: "Urgent?" } } },
@@ -350,5 +362,6 @@ describe("native judge", () => {
 
 		expect(sentClosed).toEqual([]);
 		expect(closedFirst.length).toBeGreaterThan(0);
+		expect(observed).toBe(MAX_DEPTH);
 	});
 });

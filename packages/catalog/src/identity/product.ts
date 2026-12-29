@@ -4,7 +4,7 @@
  * providers while different products of one revision keep their own.
  */
 import { once } from "@oh-my-pi/pi-utils";
-import { collapseVocabulary, discoveryVocabulary, routingVariantPlain, stripEffortLane } from "../compat/taxonomy";
+import { collapseVocabulary, discoveryVocabulary, routingVariantPlain } from "../compat/taxonomy";
 import type { Model } from "../types";
 import { bareModelId } from "./id";
 
@@ -197,6 +197,18 @@ function isVariantWord(
 	return prefixes !== undefined && prefixes.some(prefix => !lowerBare.startsWith(prefix));
 }
 
+/** The standard-lane served id, without collapsing effort or product words. */
+function stripProductLane(provider: string, model: string): string {
+	const lowerProvider = provider.toLowerCase();
+	for (const lane of collapseVocabulary().lanes) {
+		if (!lane.providers.includes(lowerProvider)) continue;
+		const split = model.length - lane.suffix.length;
+		if (split < 0) continue;
+		if (model.slice(split).toLowerCase() === lane.suffix) return model.slice(0, split);
+	}
+	return model;
+}
+
 /**
  * The key of one model product. One model keeps one key across the providers
  * that serve it, the spellings they give its id and the routes they sell it on
@@ -240,7 +252,7 @@ export function productIdentityKey(
 	const served = bareModelId(model.requestModelId ?? model.id);
 	const at = served.indexOf("@");
 	const bare = at === -1 ? served : served.slice(0, at);
-	const laneless = stripEffortLane(model.provider, bare);
+	const laneless = stripProductLane(model.provider, bare);
 	const plain = routingVariantPlain(model.provider, laneless) ?? laneless;
 	const lowerBare = bare.toLowerCase();
 	const { variantWords, exceptedVariantWords, productVariantWords, lineageWords, routeWords } =

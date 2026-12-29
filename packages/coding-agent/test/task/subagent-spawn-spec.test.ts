@@ -1,7 +1,7 @@
 /**
  * The spawn spec a task subagent's `session_init` stores: every input of the subagent build has a
- * class in the inventory, the stored spec is plain data a revive reads back part by part, and a
- * seance consult or a `/tan` clone stores none.
+ * class in the inventory, the stored spec is plain data a revive reads back part by part, and
+ * `/tan` clones store none.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
@@ -23,14 +23,14 @@ import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
 import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { extractSessionInit, SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { defaultSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
-import { getBundledAgent } from "@oh-my-pi/pi-coding-agent/task/agents";
 import { createEvalCustomTools } from "@oh-my-pi/pi-coding-agent/task/eval-tools";
 import { type ExecutorOptions, runSubprocess } from "@oh-my-pi/pi-coding-agent/task/executor";
 import { type InputClass, readSpawnSpec, SPAWN_INPUT_CLASSES } from "@oh-my-pi/pi-coding-agent/task/spawn-spec";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
-import { __resetDirsFromEnvForTests, isRecord, removeWithRetries, setAgentDir } from "@oh-my-pi/pi-utils";
+import { __resetDirsFromEnvForTests, removeWithRetries, setAgentDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import { localSession } from "../helpers/local-session";
+import { createSessionDefaults } from "../helpers/session-defaults";
 import { restoreEnvValue } from "../helpers/settings-test-state";
 import { sessionInitRecords } from "./revive-harness";
 
@@ -82,6 +82,7 @@ beforeEach(async () => {
 	settings = Settings.isolated({
 		"task.agentIdleTtlMs": 0,
 		"async.enabled": false,
+		"eval.tools.enabled": true,
 		"compaction.enabled": false,
 		"retry.enabled": false,
 		"todo.enabled": false,
@@ -125,12 +126,6 @@ async function spawn(id: string, extra: Partial<ExecutorOptions> = {}): Promise<
 	});
 	expect(result.exitCode).toBe(0);
 	return path.join(artifactsDir, `${id}.jsonl`);
-}
-
-/** A transcript's records, as its lines hold them. */
-async function transcriptLines(file: string): Promise<Array<Record<string, unknown>>> {
-	const records: unknown[] = Bun.JSONL.parse(await Bun.file(file).text());
-	return records.filter(isRecord);
 }
 
 async function peekInit(file: string) {
@@ -194,28 +189,7 @@ describe("subagent spawn spec", () => {
 		expect(parts.wake?.agent.systemPrompt).toBe(AGENT_SYSTEM_PROMPT);
 	});
 
-	describe("a seance consult and a /tan clone store no spawn spec", () => {
-		it("a seance consult of a subagent transcript", async () => {
-			const source = await spawn("SeanceSource");
-			await AgentLifecycleManager.global().park("SeanceSource");
-			const seance = getBundledAgent("seance");
-			if (!seance) throw new Error("Expected the bundled seance agent");
-
-			const file = await spawn("SeanceConsult", {
-				agent: seance,
-				task: "What did the source session do?",
-				preparedSession: { fork: { sourceFile: source }, promptSuffix: () => "Consult the source session." },
-			});
-			await AgentLifecycleManager.global().park("SeanceConsult");
-
-			// The consulted transcript's own record, spec included, is kept inert in the fork.
-			const inherited = (await transcriptLines(file)).find(entry => entry.customType === "source_session_init");
-			expect(inherited?.data).toHaveProperty("spawnSpec");
-			const init = await peekInit(file);
-			expect(init.agent).toBe("seance");
-			expect(init.spawnSpec).toBeUndefined();
-		});
-
+	describe("a /tan clone stores no spawn spec", () => {
 		it("a /tan clone of a session whose transcript holds a spawn spec", async () => {
 			const parentFile = await spawn("TanParent");
 			await AgentLifecycleManager.global().park("TanParent");
@@ -226,12 +200,18 @@ describe("subagent spawn spec", () => {
 				if (!manager) throw new Error("the /tan clone got no session manager");
 				captured.cloneManager = manager;
 				const clone = {
-					agent: { appendMessage: () => {}, state: { messages: [] } },
+					...createSessionDefaults(),
+					agent: {
+						appendMessage: () => {},
+						state: { messages: [] },
+						inheritToolDescriptions: () => {},
+						pruneToolDescriptions: false,
+						intentTracing: false,
+					},
 					sessionManager: manager,
 					systemPrompt: ["tan prompt"],
 					setTodoPhases: () => {},
 					getEnabledToolNames: () => ["read"],
-					getMountedXdevToolNames: () => [],
 					setActiveToolPresentation: async () => {},
 					subscribe: () => () => {},
 					prompt: async () => {},
@@ -246,9 +226,9 @@ describe("subagent spawn spec", () => {
 			});
 			const ctx = {
 				session: {
-					applyPendingPrompt: async (_reason: string) => {},
+					...createSessionDefaults(),
 					isStreaming: false,
-					agent: {},
+					agent: { normalizedTools: () => [] },
 					model: { provider: "mock", id: "mock-model" },
 					asyncJobManager: {
 						register: (_type: string, _label: string, run: JobRun) => {
@@ -259,9 +239,14 @@ describe("subagent spawn spec", () => {
 					sessionId: "parent-session",
 					configuredThinkingLevel: () => undefined,
 					systemPrompt: ["parent prompt"],
+					baseSystemPromptState: {
+						systemPrompt: ["parent prompt"],
+						sources: undefined,
+						pruneToolDescriptions: false,
+						intentTracing: false,
+					},
 					getActiveToolNames: () => ["read"],
 					getEnabledToolNames: () => ["read"],
-					getMountedXdevToolNames: () => [],
 					modelRegistry,
 					getAgentId: () => undefined,
 					sendCustomMessage: async () => {},

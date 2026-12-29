@@ -151,7 +151,7 @@ end`;
 // in docs/session.md (only this build writes it, the enabling step began from
 // no derived key, and no other client writes the derived keys): I1, a path is a member of
 // `<prefix>id:<id>` exactly when the id hash maps it to that id; I2, every id
-// in the id order is a stored id key (`sessionIdKey`, Lua `string.lower`),
+// in the id order is a stored id key (`sessionIdTableKey`, Lua `string.lower`),
 // which has no ASCII capital letter; I3, an id is in the id order exactly when
 // its sorted set has a member. Each script keeps them, since it publishes the
 // id hash, the per-id sorted sets and the id order together, after every
@@ -328,7 +328,7 @@ end`;
 // `parseTitleSlotLine` does), or nil when `head` holds no whole one; its
 // caller passes at most the first SESSION_HEADER_PREFIX_BYTES bytes, the
 // window every store measures in bytes. `header_id` gives the id that line
-// names, folded as `sessionIdKey` folds it (Redis's `string.lower` folds ASCII
+// names, folded as `sessionIdTableKey` folds it (Redis's `string.lower` folds ASCII
 // alone), or "" for none and for one that gets no row (`sessionIdRowKey`):
 // empty, longer than MAX_STORED_SESSION_ID_CHARS UTF-16 units, or holding a
 // U+0000 or a lone surrogate. `decode_line` decodes a line as `JSON.parse`
@@ -773,9 +773,8 @@ return {text, title, mtime}`;
 // One script, so both windows and the title metadata come from one read.
 // KEYS[2] is the title hash and ARGV[1] the session's path in it; ARGV[2] is
 // the head's byte count and ARGV[3] the tail's, each 0 for none. Returns
-// {head, tail, title metadata or nil}; nil when the key is missing, which
-// reads as two empty windows and no title: title metadata without a body is
-// no session's.
+// {head, tail, title metadata or nil}; nil when the key is missing, read as two
+// empty windows and no title: title metadata without a body is no session's.
 const READ_SLICES_SCRIPT = `-- OMP_READ_SLICES
 if redis.call("EXISTS", KEYS[1]) == 0 then
 	return false
@@ -1504,8 +1503,7 @@ function encodeTitleMeta(title: SessionTitleUpdate): string {
 
 /**
  * The title metadata a value of the title hash holds, as a script returns it (nil as null): none when malformed or
- * without a time, as a SQL store's row without a title time has none. An empty title with a time is a clear.
- * `READ_FROM_SCRIPT` picks its window by the same rule.
+ * without a time. An empty title with a time is a clear. `READ_FROM_SCRIPT` picks its window by the same rule.
  */
 function decodeTitleMeta(raw: unknown): SessionTitleUpdate | undefined {
 	if (typeof raw !== "string" || !raw) return undefined;
@@ -2038,8 +2036,7 @@ class RedisSessionStorageBackend implements SessionStorageBackend {
 	 * whatever bytes it leaves, and a write of an earlier version takes the
 	 * token away (with the exceptions `READ_WINDOW_SCRIPT` names), so the
 	 * windows the read yields come from the session as its first window saw
-	 * it, title included (a title update keeps the token but no byte), and a
-	 * read that its consumer stops early needs no check.
+	 * it, and a read that its consumer stops early needs no check.
 	 *
 	 * When the first window found none (an earlier version wrote the session
 	 * last), the read runs as it did before generations: a later window that
@@ -2109,7 +2106,7 @@ class RedisSessionStorageBackend implements SessionStorageBackend {
 						stored: { size, mtimeMs: storedMtime(reply[7], Date.now()) },
 					};
 				} else if (size < first.stop || generation !== first.generation) {
-					// Without a token at either window both read `UNVERSIONED`, and the check at the read's end decides.
+					// Without a token both windows read UNVERSIONED; the end check decides.
 					throw new SessionReadConflictError(path);
 				}
 				stop = limit === undefined ? first.stop : Math.min(first.stop, limit);

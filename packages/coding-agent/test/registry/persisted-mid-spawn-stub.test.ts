@@ -4,107 +4,100 @@ import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry
 import { registerPersistedSubagents } from "@oh-my-pi/pi-coding-agent/registry/persisted-agents";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { CURRENT_SESSION_VERSION } from "@oh-my-pi/pi-coding-agent/session/session-entries";
+import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { TempDir } from "@oh-my-pi/pi-utils";
 
-function sessionHeader(id: string): string {
-	return JSON.stringify({
-		type: "session",
-		version: CURRENT_SESSION_VERSION,
-		id,
-		timestamp: "2026-08-13T17:14:48.125Z",
-		cwd: "/tmp",
-	});
-}
+const T = "2026-08-13T17:14:48.125Z";
+const header = (id: string) => ({ type: "session", version: CURRENT_SESSION_VERSION, id, timestamp: T, cwd: "/tmp" });
+const INIT = {
+	type: "session_init",
+	id: "si",
+	parentId: null,
+	timestamp: T,
+	systemPrompt: "review",
+	task: "t",
+	tools: ["read"],
+};
+const MESSAGE = {
+	type: "message",
+	id: "m1",
+	parentId: null,
+	timestamp: T,
+	message: { role: "user", content: "hi", timestamp: 1 },
+};
+const TITLE = { type: "title", v: 1, title: "", updatedAt: T, pad: " " };
 
-async function registerFrom(dir: string): Promise<AgentRegistry> {
-	const registry = new AgentRegistry();
-	await registerPersistedSubagents(registry, path.join(dir, "main.jsonl"));
-	return registry;
+/** Writes a root session with one `Worker` child transcript of `records`. */
+async function writeChild(dir: string, records: readonly object[]): Promise<string> {
+	const childFile = path.join(dir, "main", "Worker.jsonl");
+	await Bun.write(path.join(dir, "main.jsonl"), `${JSON.stringify(header("main"))}\n`);
+	await Bun.write(childFile, `${records.map(record => JSON.stringify(record)).join("\n")}\n`);
+	return childFile;
 }
 
 describe("registerPersistedSubagents mid-spawn stubs", () => {
-	it("does not park a child that only has the SessionManager header", async () => {
-		using tempDir = TempDir.createSync("@omp-mid-spawn-stub-");
-		const dir = tempDir.path();
-		await Bun.write(path.join(dir, "main.jsonl"), `${sessionHeader("main")}\n`);
-		await Bun.write(
-			path.join(dir, "main", "Adversary.jsonl"),
-			`${JSON.stringify({ type: "title", v: 1, title: "", updatedAt: "2026-08-13T17:14:48.125Z", pad: " " })}\n${sessionHeader("adversary")}\n`,
-		);
+	it.each([
+		{ name: "a child that only has the SessionManager header", records: [TITLE, header("worker")], parked: false },
+		{ name: "a finished child that recorded session_init", records: [header("worker"), INIT], parked: true },
+		{ name: "a legacy child with messages but no session_init", records: [header("worker"), MESSAGE], parked: true },
+	])("parks only complete transcripts: $name", async ({ records, parked }) => {
+		using tempDir = TempDir.createSync("@omp-mid-spawn-");
+		const childFile = await writeChild(tempDir.path(), records);
 
-		const registry = await registerFrom(dir);
-		expect(registry.get("Adversary")).toBeUndefined();
+		const registry = new AgentRegistry();
+		await registerPersistedSubagents(registry, path.join(tempDir.path(), "main.jsonl"));
+
+		if (parked) expect(registry.get("Worker")).toMatchObject({ status: "parked", sessionFile: childFile });
+		else expect(registry.get("Worker")).toBeUndefined();
 	});
 
-	it("still parks a finished child that recorded session_init", async () => {
-		using tempDir = TempDir.createSync("@omp-mid-spawn-init-");
-		const dir = tempDir.path();
-		await Bun.write(path.join(dir, "main.jsonl"), `${sessionHeader("main")}\n`);
-		await Bun.write(
-			path.join(dir, "main", "Worker.jsonl"),
-			`${[
-				sessionHeader("worker"),
-				JSON.stringify({
-					type: "session_init",
-					id: "si",
-					parentId: null,
-					timestamp: "2026-08-13T17:14:49.000Z",
-					systemPrompt: "review",
-					task: "review the diff",
-					tools: ["read"],
-					agent: "adversarial-reviewer",
-				}),
-			].join("\n")}\n`,
-		);
+	it("publishes no transcript when continuation ends in the final free-journal await", async () => {
+		using tempDir = TempDir.createSync("@omp-persisted-scan-cancel-");
+		const childFile = await writeChild(tempDir.path(), [header("worker"), INIT]);
+		const rootFile = path.join(tempDir.path(), "main.jsonl");
+		const registry = new AgentRegistry();
+		const published: Array<string | null> = [];
+		registry.onChange(event => {
+			if (event.type === "registered") published.push(event.ref.sessionFile);
+		});
+		const storage = new FileSessionStorage();
+		const statSync = storage.statSync.bind(storage);
+		let metadataStarted = false;
+		storage.statSync = file => {
+			const stat = statSync(file);
+			if (file === childFile) metadataStarted = true;
+			return stat;
+		};
+		let cancellationQueued = false;
+		let cancelled = false;
 
-		const registry = await registerFrom(dir);
-		expect(registry.get("Worker")?.status).toBe("parked");
-		expect(registry.get("Worker")?.sessionFile).toBe(path.join(dir, "main", "Worker.jsonl"));
-	});
+		await registerPersistedSubagents(registry, rootFile, {
+			storage,
+			hydrateHistory: false,
+			shouldContinue: () => {
+				// Metadata does not poll continuation; its caller next polls before awaiting the free-journal answer.
+				if (metadataStarted && !cancellationQueued) {
+					cancellationQueued = true;
+					queueMicrotask(() => {
+						cancelled = true;
+					});
+				}
+				return !cancelled;
+			},
+		});
 
-	it("still parks a legacy child that has messages but no session_init", async () => {
-		using tempDir = TempDir.createSync("@omp-mid-spawn-legacy-");
-		const dir = tempDir.path();
-		await Bun.write(path.join(dir, "main.jsonl"), `${sessionHeader("main")}\n`);
-		await Bun.write(
-			path.join(dir, "main", "Legacy.jsonl"),
-			`${[
-				sessionHeader("legacy"),
-				JSON.stringify({
-					type: "message",
-					id: "m1",
-					parentId: null,
-					timestamp: "2026-08-13T17:14:49.000Z",
-					message: { role: "user", content: "hello", timestamp: 1 },
-				}),
-			].join("\n")}\n`,
-		);
+		expect(cancelled).toBe(true);
+		expect(published).toEqual([]);
+		expect(registry.get("Worker")).toBeUndefined();
 
-		const registry = await registerFrom(dir);
-		expect(registry.get("Legacy")?.status).toBe("parked");
+		await registerPersistedSubagents(registry, rootFile, { storage, hydrateHistory: false });
+		expect(published).toEqual([childFile]);
+		expect(registry.get("Worker")).toMatchObject({ status: "parked", sessionFile: childFile, activity: "t" });
 	});
 
 	it("does not replace a live generation claimed while metadata is being read", async () => {
 		using tempDir = TempDir.createSync("@omp-mid-spawn-claim-");
-		const dir = tempDir.path();
-		const childFile = path.join(dir, "main", "Worker.jsonl");
-		await Bun.write(path.join(dir, "main.jsonl"), `${sessionHeader("main")}\n`);
-		await Bun.write(
-			childFile,
-			`${[
-				sessionHeader("worker"),
-				JSON.stringify({
-					type: "session_init",
-					id: "si",
-					parentId: null,
-					timestamp: "2026-08-13T17:14:49.000Z",
-					systemPrompt: "review",
-					task: "review the diff",
-					tools: ["read"],
-				}),
-			].join("\n")}\n`,
-		);
-
+		const childFile = await writeChild(tempDir.path(), [header("worker"), INIT]);
 		const registry = new AgentRegistry();
 		const liveSession = {} as AgentSession;
 		const originalGet = registry.get.bind(registry);
@@ -128,10 +121,9 @@ describe("registerPersistedSubagents mid-spawn stubs", () => {
 			return current;
 		};
 
-		await registerPersistedSubagents(registry, path.join(dir, "main.jsonl"));
+		await registerPersistedSubagents(registry, path.join(tempDir.path(), "main.jsonl"));
 
-		expect(originalGet("Worker")?.status).toBe("running");
-		expect(originalGet("Worker")?.session).toBe(liveSession);
+		expect(originalGet("Worker")).toMatchObject({ status: "running", session: liveSession });
 	});
 
 	it("retries under the disambiguated key instead of grafting descendants onto a foreign winner of the bare id", async () => {
@@ -141,11 +133,11 @@ describe("registerPersistedSubagents mid-spawn stubs", () => {
 		const workerFileB = path.join(dir, "sessionB", "Worker.jsonl");
 		const grandchildFileB = path.join(dir, "sessionB", "Worker", "Grandchild.jsonl");
 		const workerFileA = path.join(dir, "sessionA", "Worker.jsonl");
-		await Bun.write(sessionBFile, `${sessionHeader("sessionB")}\n`);
+		await Bun.write(sessionBFile, `${JSON.stringify(header("sessionB"))}\n`);
 		await Bun.write(
 			workerFileB,
 			`${[
-				sessionHeader("workerB"),
+				JSON.stringify(header("workerB")),
 				JSON.stringify({
 					type: "session_init",
 					id: "siB",
@@ -160,7 +152,7 @@ describe("registerPersistedSubagents mid-spawn stubs", () => {
 		await Bun.write(
 			grandchildFileB,
 			`${[
-				sessionHeader("grandchildB"),
+				JSON.stringify(header("grandchildB")),
 				JSON.stringify({
 					type: "session_init",
 					id: "siGB",

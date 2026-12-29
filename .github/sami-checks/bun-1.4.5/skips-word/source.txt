@@ -1,0 +1,2 @@
+import {test, expect} from "bun:test";
+test("reads the cache", () => { console.log("the cache skips stale entries"); expect(1).toBe(1); });

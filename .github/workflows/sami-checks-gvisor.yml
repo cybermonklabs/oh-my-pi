@@ -3,13 +3,13 @@
 #
 # What it runs. The tests of the sami-checks rows the gate kit also ran under gVisor, from the same
 # build archive, in a gVisor sandbox instead of on the runner's kernel:
-#   - the pi-shell set, each test binary in a libtest process of its own at --test-threads=4 with
+#   - the omp-shell set, each test binary in a libtest process of its own at --test-threads=4 with
 #     the hang bound, over 4 shards per user; the lib binary's run is also the one-process lib row;
-#   - pi-builtins under nextest's default profile, with the tree's own .config/nextest.toml;
+#   - omp-builtins under nextest's default profile, with the tree's own .config/nextest.toml;
 #   - the control of the host's map limit: the lib's testkit::suites::orphan_jobs module at 4
 #     threads, after the lib in the shard that holds it (it died of SIGSEGV at the runner's default
 #     vm.max_map_count);
-# each as uid 1000 and as root: one job per (user, set shard) and per (user, pi-builtins).
+# each as uid 1000 and as root: one job per (user, set shard) and per (user, omp-builtins).
 #
 # How. Each job raises the host's vm.max_map_count (gvisor-host.sh says why), installs gVisor's
 # runsc from a pinned release, registers it with
@@ -30,6 +30,13 @@ name: sami checks gVisor
 on:
   workflow_call:
     inputs:
+      # The calling job's call path, which each job of this file states as its first step
+      # (.github/sami-checks/job-identity.py); a dispatch leaves it empty.
+      sc_call:
+        description: "Leave it empty: the calling job's call path, which a caller sets"
+        required: false
+        default: ""
+        type: string
       commit:
         description: "The commit under test (the plan's)"
         required: true
@@ -44,7 +51,7 @@ on:
         required: true
         type: string
       set_shards:
-        description: "The number of pi-shell set shards per user"
+        description: "The number of omp-shell set shards per user"
         required: true
         type: string
 
@@ -66,8 +73,8 @@ env:
   SC_TEST_PATH: /opt/sc-ref/bin:/usr/local/bin:/usr/bin:/bin
   SC_BIN_BOUND: "1800"
   SC_GV_SET_SHARDS: ${{ inputs.set_shards }}
-  # pi-builtins' check_folded_sources tests, which run their host half where names fold (as in
-  # sami-checks.yml's pi-builtins job).
+  # omp-builtins' check_folded_sources tests, which run their host half where names fold (as in
+  # sami-checks.yml's omp-builtins job).
   SC_FOLDED: 'test(/::a_source_whose_name_folds_to_the_backup_is_not_/)'
 
 jobs:
@@ -80,6 +87,14 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     steps:
+      # This job's identity, which main's runner retry reads (.github/sami-checks/job-identity.py).
+      - name: Job identity
+        env:
+          SC_JOB: "${{ inputs.sc_call && format('{0}>', inputs.sc_call) || '' }}sami-checks-gvisor.yml:gvisor"
+          SC_MATRIX: ${{ toJSON(matrix) }}
+          SC_INDEX: ${{ strategy.job-index }}
+          SC_TOTAL: ${{ strategy.job-total }}
+        run: 'printf ''::notice title=sami job identity::{"job":"%s","matrix":%s,"index":%s,"total":%s}\n'' "$SC_JOB" "$(printf ''%s'' "$SC_MATRIX" | tr -d ''\r\n'')" "$SC_INDEX" "$SC_TOTAL"'
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: tool

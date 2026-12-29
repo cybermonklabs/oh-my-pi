@@ -31,14 +31,18 @@ import {
 	sessionFilesFromDisk,
 } from "@oh-my-pi/pi-coding-agent/internal-urls/registry-helpers";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
-import { registerRestoreTranscript } from "@oh-my-pi/pi-coding-agent/registry/persisted-agents";
+import { registerRestoreTranscript } from "@oh-my-pi/pi-coding-agent/registry/persisted-scan";
 import { IndexedSessionStorage } from "@oh-my-pi/pi-coding-agent/session/indexed-session-storage";
 import { RedisSessionStorage } from "@oh-my-pi/pi-coding-agent/session/redis-session-storage";
 import { CURRENT_SESSION_VERSION } from "@oh-my-pi/pi-coding-agent/session/session-entries";
-import { FileSessionStorage, type SessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import {
+	childDirNames,
+	childKeyName,
+	FileSessionStorage,
+	type SessionStorage,
+} from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { TempDir } from "@oh-my-pi/pi-utils";
-import { cleanupRedisPrefix } from "../helpers/redis-session-fixture";
 import { cliDatabase } from "../session/sql-session-lease-fixture";
 
 type StorageKind = "file" | "sqlite" | "postgres" | "mysql" | "redis" | "redis-indexed";
@@ -66,26 +70,47 @@ afterEach(async () => {
 	for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
 });
 
+/**
+ * For each key-indexed store {@link openStorage} opened, how to open another store on the same backend, as another
+ * process does.
+ */
+const secondStores = new WeakMap<SessionStorage, () => Promise<SessionStorage>>();
+
 async function openStorage(kind: StorageKind): Promise<SessionStorage> {
 	if (kind === "file") return new FileSessionStorage();
+	let open: () => Promise<SessionStorage>;
 	if (kind === "sqlite") {
 		const client = new SQL("sqlite::memory:");
 		cleanups.push(() => client.end());
-		return SqlSessionStorage.create({ client });
-	}
-	if (kind === "redis" || kind === "redis-indexed") {
+		open = () => SqlSessionStorage.create({ client });
+	} else if (kind === "redis" || kind === "redis-indexed") {
 		const client = new RedisClient(REDIS_URL!);
 		const prefix = `omp-test:history-index:${crypto.randomUUID()}:`;
-		cleanups.push(() => cleanupRedisPrefix(client, prefix));
+		cleanups.push(async () => {
+			try {
+				const keys = (await client.send("KEYS", [`${prefix}*`])) as string[];
+				if (keys.length > 0) await client.send("DEL", keys);
+			} finally {
+				client.close();
+			}
+		});
 		if (kind === "redis-indexed") await RedisSessionStorage.enablePathIndex({ client, prefix });
-		const storage = await RedisSessionStorage.create({ client, prefix });
-		cleanups.push(() => storage.drain());
-		return storage;
+		open = async () => {
+			const storage = await RedisSessionStorage.create({ client, prefix });
+			cleanups.push(() => storage.drain());
+			return storage;
+		};
+	} else {
+		const db = await cliDatabase(kind, (kind === "postgres" ? POSTGRES_URL : MYSQL_URL)!);
+		cleanups.push(async () => await db[Symbol.asyncDispose]());
+		open = async () => {
+			const storage = await SqlSessionStorage.create({ client: db.sql });
+			cleanups.push(() => storage.drain());
+			return storage;
+		};
 	}
-	const db = await cliDatabase(kind, (kind === "postgres" ? POSTGRES_URL : MYSQL_URL)!);
-	cleanups.push(async () => await db[Symbol.asyncDispose]());
-	const storage = await SqlSessionStorage.create({ client: db.sql });
-	cleanups.push(() => storage.drain());
+	const storage = await open();
+	secondStores.set(storage, open);
 	return storage;
 }
 
@@ -195,7 +220,9 @@ function registerOutside(storage: SessionStorage, id: string, sessionFile: strin
 async function render({ storage, rootFile }: Pick<Tree, "storage" | "rootFile">): Promise<string> {
 	setSystemTime(RENDER_CLOCK);
 	try {
-		return (await InternalUrlRouter.instance().resolve("history://", { sessionFile: rootFile, storage })).content;
+		const { content } = await InternalUrlRouter.instance().resolve("history://", { sessionFile: rootFile, storage });
+		if (typeof content !== "string") throw new Error("Expected the index as text");
+		return content;
 	} finally {
 		setSystemTime();
 	}
@@ -209,15 +236,6 @@ function spyReaddir(transform: (dir: string, listed: fs.Dirent[]) => fs.Dirent[]
 	return spyOn(fs.promises, "readdir").mockImplementation(listDir as unknown as typeof fs.promises.readdir);
 }
 
-/** Listings in name order, so a capture number that does not parse meets the sort in a fixed order. */
-function sortReaddir() {
-	return spyReaddir((_dir, listed) => [...listed].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0)));
-}
-
-/**
- * Transcripts Plain, Worker and Worker.nested-2-extra under the root, beside nested-repo patches and
- * names that look like them, and the patch paths each restored ref carries (Plain carries none).
- */
 async function nestedPatchTree(kind: StorageKind) {
 	const fixture = await tree(kind, artifactsDir =>
 		["Plain", "Worker", "Worker.nested-2-extra"].map(id => ({
@@ -230,7 +248,6 @@ async function nestedPatchTree(kind: StorageKind) {
 	for (const name of [
 		"Worker.nested-0-alpha.patch",
 		"Worker.nested-10-kappa.patch",
-		// Worker's capture 2, and the first capture of the transcript whose stem holds ".nested-".
 		"Worker.nested-2-extra.nested-0-engine.patch",
 		"Worker.nested-2-gamma.patch",
 		"Worker.nested-x-bad.patch",
@@ -241,17 +258,7 @@ async function nestedPatchTree(kind: StorageKind) {
 	}
 	fs.mkdirSync(at("Worker.nested-5-dir.patch"));
 	fs.symlinkSync(at("Worker.nested-0-alpha.patch"), at("Worker.nested-7-link.patch"));
-	const expected = {
-		Worker: [
-			at("Worker.nested-0-alpha.patch"),
-			at("Worker.nested-2-extra.nested-0-engine.patch"),
-			at("Worker.nested-2-gamma.patch"),
-			at("Worker.nested-10-kappa.patch"),
-			at("Worker.nested-x-bad.patch"),
-		],
-		"Worker.nested-2-extra": [at("Worker.nested-2-extra.nested-0-engine.patch")],
-	};
-	return { fixture, at, expected };
+	return { fixture, at };
 }
 
 /** The object in `storage`'s prototype chain that holds its method `name`. */
@@ -433,8 +440,11 @@ for (const kind of KINDS) {
 		});
 
 		it("restores each transcript's nested patches in capture order", async () => {
-			const { fixture, expected } = await nestedPatchTree(kind);
-			const sorted = sortReaddir();
+			const { fixture, at } = await nestedPatchTree(kind);
+			// Name order, so a capture number that does not parse meets the sort in a fixed order.
+			const sorted = spyReaddir((_dir, listed) =>
+				[...listed].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0)),
+			);
 			try {
 				expect(await render(fixture)).toBe(
 					index([
@@ -453,13 +463,25 @@ for (const kind of KINDS) {
 					AgentRegistry.global().get(id)?.history?.nestedPatchPaths ?? null,
 				]),
 			);
-			expect(patches).toEqual({ Plain: null, ...expected });
+			expect(patches).toEqual({
+				Plain: null,
+				Worker: [
+					at("Worker.nested-0-alpha.patch"),
+					at("Worker.nested-2-extra.nested-0-engine.patch"),
+					at("Worker.nested-2-gamma.patch"),
+					at("Worker.nested-10-kappa.patch"),
+					at("Worker.nested-x-bad.patch"),
+				],
+				"Worker.nested-2-extra": [at("Worker.nested-2-extra.nested-0-engine.patch")],
+			});
 		});
 
 		it("restores a transcript's nested patches through omp --restore's registration, as it always has", async () => {
-			const { fixture, at, expected } = await nestedPatchTree(kind);
+			const { fixture, at } = await nestedPatchTree(kind);
 			const restored: Record<string, unknown> = {};
-			const sorted = sortReaddir();
+			const sorted = spyReaddir((_dir, listed) =>
+				[...listed].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0)),
+			);
 			try {
 				for (const id of ["Plain", "Worker", "Worker.nested-2-extra"]) {
 					const ref = await registerRestoreTranscript(
@@ -469,12 +491,30 @@ for (const kind of KINDS) {
 						fixture.storage,
 						async () => undefined,
 					);
-					restored[id] = typeof ref === "object" ? (ref.history?.nestedPatchPaths ?? null) : ref;
+					restored[id] = ref && typeof ref === "object" ? (ref.history?.nestedPatchPaths ?? null) : ref;
 				}
+				restored.outside = await registerRestoreTranscript(
+					AgentRegistry.global(),
+					{ id: "Outside", parentId: "Main", sessionFile: path.join(fixture.base, "other", "Outside.jsonl") },
+					fixture.rootFile,
+					fixture.storage,
+					async () => undefined,
+				);
 			} finally {
 				sorted.mockRestore();
 			}
-			expect(restored).toEqual({ Plain: null, ...expected });
+			expect(restored).toEqual({
+				Plain: null,
+				Worker: [
+					at("Worker.nested-0-alpha.patch"),
+					at("Worker.nested-2-extra.nested-0-engine.patch"),
+					at("Worker.nested-2-gamma.patch"),
+					at("Worker.nested-10-kappa.patch"),
+					at("Worker.nested-x-bad.patch"),
+				],
+				"Worker.nested-2-extra": [at("Worker.nested-2-extra.nested-0-engine.patch")],
+				outside: undefined,
+			});
 		});
 
 		it("reads a directory's entries once for nested patches, not once per restored transcript", async () => {
@@ -608,6 +648,24 @@ for (const kind of KINDS) {
 			expect(await walkOutcome(storage, virtual)).toEqual({ files: [["V", path.join(virtual, "V.jsonl")]] });
 		});
 
+		it.skipIf(!indexed)(
+			"fails a walk of a registered directory whose replaced directory listing throws",
+			async () => {
+				const { storage, base } = await tree(kind);
+				// No key is under this path; only the stand-in directory listing fails on it.
+				const virtual = path.join(base, "virtual");
+				const listDirs = storage.listDirsSync.bind(storage);
+				Object.defineProperty(storage, "listDirsSync", {
+					configurable: true,
+					value: (dir: string) => {
+						if (dir === virtual) throw Object.assign(new Error("denied"), { code: "EACCES" });
+						return listDirs(dir);
+					},
+				});
+				expect(await walkOutcome(storage, virtual)).toEqual({ code: "EACCES" });
+			},
+		);
+
 		it.skipIf(!indexed)("walks a directory once, though a write fills it while the walk runs", async () => {
 			const { storage, base } = await tree(kind);
 			const late = path.join(base, "late");
@@ -634,6 +692,320 @@ for (const kind of KINDS) {
 			expect(files).toEqual([["O", path.join(other, "O.jsonl")]]);
 			expect(storage.existsSync(written)).toBe(true);
 			await storage.drain();
+		});
+
+		it.skipIf(!indexed)(
+			"lists a registered agent's directory once a key lands below it after a render, and spares it once none is left",
+			async () => {
+				const fixture = await tree(kind);
+				const { storage, base } = fixture;
+				// A parked agent outside the caller's tree: no other scanned directory holds its own.
+				const leaf = path.join(base, "other", "Leaf");
+				await storage.writeText(`${leaf}.jsonl`, transcript("Leaf"));
+				registerOutside(storage, "Leaf", `${leaf}.jsonl`);
+				const leafRow: Row = ["Leaf", "parked", "sub", "Main"];
+				const renderListing = async (): Promise<{ rendered: string; leafListed: boolean }> => {
+					const listings = spyOn(ownerOf(storage, "listFilesSync") as SessionStorage, "listFilesSync");
+					try {
+						const rendered = await render(fixture);
+						return { rendered, leafListed: listings.mock.calls.some(([dir]) => dir === leaf) };
+					} finally {
+						listings.mockRestore();
+					}
+				};
+				expect(await renderListing()).toEqual({ rendered: index([MAIN_ROW, leafRow]), leafListed: false });
+				// The key comes after the render that answered for the directory: the next render must see it.
+				const late = path.join(leaf, "Leaf.Late.jsonl");
+				await storage.writeText(late, transcript("Leaf.Late"));
+				expect(await renderListing()).toEqual({
+					rendered: index([MAIN_ROW, leafRow], ["Leaf.Late"]),
+					leafListed: true,
+				});
+				await storage.unlink(late);
+				expect(await renderListing()).toEqual({ rendered: index([MAIN_ROW, leafRow]), leafListed: false });
+			},
+		);
+
+		it.skipIf(!indexed)("maps a relative directory from the working directory each walk runs in", async () => {
+			const { storage } = await tree(kind);
+			const first = tempRoot();
+			const second = tempRoot();
+			const cwd = process.cwd();
+			cleanups.push(() => process.chdir(cwd));
+			// The key and the registered directory are relative: a listing resolves both from the working directory.
+			const rel = `omp-history-index-scaling-${crypto.randomUUID()}`;
+			await storage.writeText(`${rel}/sub/S.jsonl`, transcript("S"));
+			cleanups.push(registerArtifactsDir(`${rel}/sub`));
+			process.chdir(first);
+			const before = [...(await sessionFilesFromDisk(undefined, { storage }))];
+			process.chdir(second);
+			const after = [...(await sessionFilesFromDisk(undefined, { storage }))];
+			const mapped: [string, string][] = [["S", `${rel}/sub/S.jsonl`]];
+			expect({ before, after }).toEqual({ before: mapped, after: mapped });
+		});
+
+		it.skipIf(!indexed)(
+			"maps a transcript whose key spells `..` from the directory it resolves to, not from one its spelling passes",
+			async () => {
+				const { storage, base } = await tree(kind);
+				const r = path.join(base, "r");
+				const inside = `${r}/odd/sub/In.jsonl`;
+				await storage.writeText(inside, transcript("In"));
+				// Stored as spelled: a walk of `odd` that followed the `..` would read every other tree in `r`.
+				const key = `${r}/odd/../tree/T.jsonl`;
+				await storage.writeText(key, transcript("T"));
+				await storage.writeText(`${r}/other/Other.jsonl`, transcript("Other"));
+				const mapped = async (dir: string) => [
+					...(await sessionFilesFromDisk(path.join(r, dir), { storage, onlyPreferred: true })),
+				];
+				expect(await mapped("odd")).toEqual([["In", inside]]);
+				expect(await mapped("tree")).toEqual([["T", key]]);
+			},
+		);
+
+		it.skipIf(!indexed)(
+			"lists every directory as a scan of every key does, in its order, for any spelling",
+			async () => {
+				const { storage, base } = await tree(kind);
+				const r = path.join(base, "r");
+				for (const key of [
+					`${r}/a/A.jsonl`,
+					`${r}/a/b/B.jsonl`,
+					// Spellings whose directories resolve alike but name other directories above them.
+					`${r}/a/../c/C.jsonl`,
+					`${r}/y/Y.jsonl`,
+					`${r}/x/../y/Y2.jsonl`,
+					// Names `a` in `r` again on the way up: only the first name a directory gets from a key counts.
+					`${r}/a/../a/b/D.jsonl`,
+					// Names `.` in `a`, which a walk would enter again and again.
+					`${r}/a/./Dot.jsonl`,
+					`${r}/bs/a\\b/K.jsonl`,
+					`${r}//dbl//E.jsonl`,
+					`${r}/a/notes.txt`,
+					`${r}/a/b/c/d/Deep.jsonl`,
+				]) {
+					await storage.writeText(key, transcript(path.basename(key)));
+				}
+				// The reference scan reads every stored key, so the store must have loaded every path.
+				await storage.refresh?.();
+				const dirs = [
+					base,
+					r,
+					`${r}/a`,
+					`${r}/a/b`,
+					`${r}/a/b/c`,
+					`${r}/c`,
+					`${r}/x`,
+					`${r}/y`,
+					`${r}/bs`,
+					`${r}/dbl`,
+					`${r}/bs/a\\b`,
+					`${r}/a/..`,
+					`${r}/x/..`,
+					`${r}/missing`,
+					path.dirname(base),
+					"/",
+				];
+				const matches = (name: string, pattern: string): boolean => {
+					const parts = name.split("/");
+					const wanted = pattern.split("/");
+					return (
+						parts.length === wanted.length &&
+						parts.every((part, i) =>
+							wanted[i] === "*"
+								? true
+								: wanted[i].startsWith("*.")
+									? part.endsWith(wanted[i].slice(1))
+									: part === wanted[i],
+						)
+					);
+				};
+				const patterns = ["*.jsonl", "*", "*/*.jsonl"];
+				const listed = () =>
+					dirs.map(dir => ({
+						dir,
+						files: patterns.map(pattern => storage.listFilesSync(dir, pattern)),
+						dirs: storage.listDirsSync(dir),
+						nothing: storage.listsNothingSync?.(dir) ?? false,
+					}));
+				// The same, worked out by a scan of every key, as the listings did before they kept one per directory.
+				const scanned = (probe: boolean) =>
+					dirs.map(dir => {
+						const keys = storage.listAllSync?.() ?? [];
+						const files = patterns.map(pattern =>
+							keys.filter(key => {
+								const name = childKeyName(path.resolve(dir), key, pattern.split("/").length);
+								return name !== undefined && matches(name, pattern);
+							}),
+						);
+						const names = childDirNames(path.resolve(dir), keys);
+						return { dir, files, dirs: names, nothing: probe && files[1].length === 0 && names.length === 0 };
+					});
+				expect(listed()).toEqual(scanned(true));
+				const named = listed().flatMap(({ dirs }) => dirs);
+				expect(named).not.toContain("..");
+				expect(named).not.toContain(".");
+				// A key that resolves from the working directory: the listings scan every key, and the probe answers false.
+				await storage.writeText(`omp-history-index-scaling-${crypto.randomUUID()}/Z.jsonl`, transcript("Z"));
+				expect(listed()).toEqual(scanned(false));
+			},
+		);
+
+		it.skipIf(!indexed)(
+			"resolves paths in proportion to a populated tree, not its square, when it renders",
+			async () => {
+				const resolves = async (parents: number): Promise<number> => {
+					AgentRegistry.resetGlobalForTests();
+					InternalUrlRouter.resetForTests();
+					// Each parent has one child: every parent's directory holds a transcript, so none is spared a listing.
+					const fixture = await tree(kind, artifactsDir =>
+						Array.from({ length: parents }, (_, i) => {
+							const id = `P${String(i).padStart(2, "0")}`;
+							return [
+								{ id, parent: "Main", file: path.join(artifactsDir, `${id}.jsonl`) },
+								{ id: `${id}.C`, parent: id, file: path.join(artifactsDir, id, `${id}.C.jsonl`) },
+							];
+						}).flat(),
+					);
+					await render(fixture);
+					const calls = spyOn(path, "resolve");
+					try {
+						await render(fixture);
+						return calls.mock.calls.length;
+					} finally {
+						calls.mockRestore();
+					}
+				};
+				const small = await resolves(16);
+				const large = await resolves(32);
+				console.log(`RESOLVES ${JSON.stringify({ kind, small, large })}`);
+				expect(small).toBeGreaterThan(0);
+				expect(small).toBeLessThanOrEqual(120);
+				expect(large).toBeLessThanOrEqual(232);
+				expect(large).toBeLessThan(3 * small);
+			},
+		);
+
+		it.skipIf(!indexed)("keeps canonical listing work independent of unrelated exceptional keys", async () => {
+			const { storage, base } = await tree(kind);
+			const canonical = path.join(base, "canonical");
+			const kept = path.join(canonical, "Kept.jsonl");
+			await storage.writeText(kept, transcript("Kept"));
+			const relative = `omp-history-index-exception-${crypto.randomUUID()}`;
+			const measure = async (count: number): Promise<number> => {
+				for (let i = count === 16 ? 0 : 16; i < count; i++) {
+					await storage.writeText(`${relative}/${i}/R.jsonl`, transcript(`R${i}`));
+					await storage.writeText(`${base}/odd${i}/../elsewhere/E${i}.jsonl`, transcript(`E${i}`));
+				}
+				await storage.refresh?.();
+				// Populate the exceptional-ancestor set once, then mutate unrelated canonical keys so
+				// canonical writes/deletes must not force an O(exceptional keys) rebuild on the next listing.
+				storage.listFilesSync(canonical, "*.jsonl");
+				const churn = path.join(base, "canonical-churn", `W${count}.jsonl`);
+				await storage.writeText(churn, transcript(`W${count}`));
+				await storage.unlink(churn);
+				const resolves = spyOn(path, "resolve");
+				try {
+					for (let i = 0; i < 32; i++) {
+						expect(storage.listFilesSync(canonical, "*.jsonl")).toEqual([kept]);
+						expect(storage.listDirsSync(canonical)).toEqual([]);
+					}
+					return resolves.mock.calls.length;
+				} finally {
+					resolves.mockRestore();
+				}
+			};
+			const small = await measure(16);
+			const large = await measure(32);
+			console.log(`EXCEPTION_RESOLVES ${JSON.stringify({ kind, small, large })}`);
+			expect(small).toBeLessThanOrEqual(64);
+			expect(large).toBe(small);
+		});
+
+		it.skipIf(!indexed)("does not call process.cwd() on canonical-only index operations", async () => {
+			const { storage, base } = await tree(kind);
+			const dir = path.join(base, "canonical-only");
+			const file = path.join(dir, "A.jsonl");
+			const cwdSpy = spyOn(process, "cwd").mockImplementation(() => {
+				throw Object.assign(new Error("ENOENT: working directory removed"), { code: "ENOENT" });
+			});
+			try {
+				const fresh = await secondStores.get(storage)!();
+				await fresh.refresh?.({ dirs: [dir] });
+				await fresh.writeText(file, transcript("A"));
+				await fresh.writeText(file, transcript("A2"));
+				expect(fresh.listFilesSync(dir, "*.jsonl")).toEqual([file]);
+				expect(fresh.listDirsSync(dir)).toEqual([]);
+				expect(fresh.listsNothingSync?.(dir)).toBe(false);
+				await fresh.unlink(file);
+				expect(fresh.listFilesSync(dir, "*.jsonl")).toEqual([]);
+				expect(fresh.listsNothingSync?.(dir)).toBe(true);
+				expect(cwdSpy.mock.calls.length).toBe(0);
+			} finally {
+				cwdSpy.mockRestore();
+			}
+		});
+
+		it.skipIf(!indexed)("removes relative listing entries after a directory change and rename", async () => {
+			const { storage } = await tree(kind);
+			const nextDir = tempRoot();
+			const thirdDir = tempRoot();
+			const cwd = process.cwd();
+			cleanups.push(() => process.chdir(cwd));
+			const rel = `omp-history-index-lifetime-${crypto.randomUUID()}`;
+			const before = `${rel}/A.jsonl`;
+			const after = `${rel}/B.jsonl`;
+			await storage.writeText(before, transcript("A"));
+			await storage.refresh?.();
+			process.chdir(nextDir);
+			expect(storage.listFilesSync(rel, "*.jsonl")).toEqual([before]);
+			expect(storage.listFilesSync(path.join(cwd, rel), "*.jsonl")).toEqual([]);
+			await storage.rename(before, after);
+			expect(storage.listFilesSync(rel, "*.jsonl")).toEqual([after]);
+			await storage.unlink(after);
+			expect(storage.listFilesSync(rel, "*.jsonl")).toEqual([]);
+			expect(storage.listsNothingSync?.(rel)).toBe(true);
+			// After the last relative key leaves, adding a new one from another cwd re-seeds the cwd cleanly.
+			process.chdir(thirdDir);
+			const reopened = `${rel}/C.jsonl`;
+			await storage.writeText(reopened, transcript("C"));
+			expect(storage.listFilesSync(rel, "*.jsonl")).toEqual([reopened]);
+			expect(storage.listFilesSync(path.join(nextDir, rel), "*.jsonl")).toEqual([]);
+			process.chdir(nextDir);
+			expect(storage.listFilesSync(rel, "*.jsonl")).toEqual([reopened]);
+			expect(storage.listFilesSync(path.join(thirdDir, rel), "*.jsonl")).toEqual([]);
+		});
+
+		it.skipIf(!indexed)("invalidates exceptional listing caches when canonical keys change", async () => {
+			const { storage, base } = await tree(kind);
+			const directory = path.join(base, "odd");
+			const spelled = `${directory}/../odd/child/Spelled.jsonl`;
+			const direct = path.join(directory, "Direct.jsonl");
+			await storage.writeText(spelled, transcript("Spelled"));
+			await storage.refresh?.();
+			expect(storage.listFilesSync(directory, "*.jsonl")).toEqual([]);
+			expect(storage.listDirsSync(directory)).toEqual(["child"]);
+			await storage.writeText(direct, transcript("Direct"));
+			expect(storage.listFilesSync(directory, "*.jsonl")).toEqual([direct]);
+			expect(storage.listDirsSync(directory)).toEqual(["child"]);
+			await storage.unlink(spelled);
+			expect(storage.listFilesSync(directory, "*.jsonl")).toEqual([direct]);
+			expect(storage.listDirsSync(directory)).toEqual([]);
+		});
+
+		it.skipIf(!indexed)("lists a registered agent's directory once another store writes a key below it", async () => {
+			const fixture = await tree(kind);
+			const { storage, base } = fixture;
+			const leaf = path.join(base, "other", "Leaf");
+			await storage.writeText(`${leaf}.jsonl`, transcript("Leaf"));
+			registerOutside(storage, "Leaf", `${leaf}.jsonl`);
+			const leafRow: Row = ["Leaf", "parked", "sub", "Main"];
+			expect(await render(fixture)).toBe(index([MAIN_ROW, leafRow]));
+			// Another process's store writes it; this store reads it at the refresh its next walk starts with.
+			const other = await secondStores.get(storage)!();
+			await other.writeText(path.join(leaf, "Leaf.Late.jsonl"), transcript("Leaf.Late"));
+			await other.drain();
+			expect(await render(fixture)).toBe(index([MAIN_ROW, leafRow], ["Leaf.Late"]));
 		});
 	});
 }

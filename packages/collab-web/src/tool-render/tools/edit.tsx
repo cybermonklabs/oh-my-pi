@@ -2,7 +2,7 @@
 import type { ReactNode } from "react";
 import { Badge, DiffBlock, InvalidArg, Kv, KvGrid, Note, Output, PathText, ResultText } from "../parts";
 import type { ToolRenderer, ToolRenderProps } from "../types";
-import { detailsRecord, isRecord, normalizeWs, num, str, truncate } from "../util";
+import { detailsRecord, isRecord, normalizeWs, num, shortenEmbeddedPaths, str, truncate } from "../util";
 
 /** Path from a hashline `[path#TAG]` / `[path]` header line, or null. */
 function headerPath(line: string): string | null {
@@ -64,6 +64,7 @@ interface DiagnosticsEntry {
 /** One file's outcome — top-level `details` and `perFileResults[i]` share this shape. */
 interface FileEntry {
 	path: string | null;
+	checkoutNotice: string | null;
 	diff: string | null;
 	firstChangedLine: number | null;
 	op: string | null;
@@ -81,6 +82,7 @@ function fileEntry(d: Record<string, unknown>): FileEntry {
 	}
 	return {
 		path: str(d.path),
+		checkoutNotice: str(d.checkoutNotice),
 		diff: str(d.diff),
 		firstChangedLine: num(d.firstChangedLine),
 		op: str(d.op),
@@ -177,10 +179,11 @@ function FileSection({ entry, fallbackPath }: { entry: FileEntry; fallbackPath?:
 					</span>
 				</div>
 			)}
+			{entry.checkoutNotice !== null && <Note>{entry.checkoutNotice}</Note>}
 			{entry.isError
 				? entry.errorText !== null && <Output text={entry.errorText} error maxLines={10} />
 				: entry.diff !== null && entry.diff.length > 0 && <DiffBlock diff={entry.diff} maxLines={40} />}
-			{diag?.summary && <Note tone={diag.errored ? "err" : "warn"}>{diag.summary}</Note>}
+			{diag?.summary && <Note tone={diag.errored ? "err" : "warn"}>{shortenEmbeddedPaths(diag.summary)}</Note>}
 			{diag !== null && diag.messages.length > 0 && <Output text={diag.messages.join("\n")} maxLines={6} />}
 		</div>
 	);
@@ -204,7 +207,7 @@ function Body({ args, result }: ToolRenderProps): ReactNode {
 	} else if (details) {
 		const top = fileEntry(details);
 		outcome =
-			top.diff !== null || top.diagnostics !== null || top.move !== null ? (
+			top.diff !== null || top.diagnostics !== null || top.move !== null || top.checkoutNotice !== null ? (
 				<FileSection entry={top} fallbackPath={fallbackPath} />
 			) : (
 				<ResultText result={result} maxLines={8} />

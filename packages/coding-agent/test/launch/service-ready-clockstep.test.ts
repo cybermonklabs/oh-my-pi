@@ -1,73 +1,40 @@
 // Integration tests of a service's ready wait when the client waits for readiness itself (`startService` with a
-// ready interrupt): it asks the broker to launch the service without waiting, then waits for what is left of the
-// spec's timeout. What is left is counted from the launch, on monotonic clocks: the broker's answer says how long ago
-// it launched the process (`launchedMsAgo`). A broker that does not say (a released one) gets the time since its
-// wall-clock `startedAt`, at least 0 and at most the time since the client's request, so a backward step of the wall
-// clock does not hold the wait and a forward one does not cut it to nothing. A count from the request alone would
-// also spend the time the broker took before the launch.
-import { expect, it, spyOn, vi } from "bun:test";
+// ready interrupt): it asks the daemon to launch the service without waiting, then waits for what is left of the
+// spec's timeout. Current replies provide a monotonic launch age. Legacy replies estimate it from wall time,
+// clamped to the monotonic request duration: backward steps grant the full budget; forward steps can count
+// pre-launch delay against it. Neither case may extend the ready wait past its configured budget. Real daemon IPC
+// and real waits are required here: fake timers would not exercise a wall-clock step.
+import { afterEach, expect, it, spyOn, vi } from "bun:test";
 import * as fs from "node:fs/promises";
-import * as path from "node:path";
-import { TempDir } from "@oh-my-pi/pi-utils";
+import * as os from "node:os";
+import { Process } from "@oh-my-pi/pi-natives";
 import { Settings } from "../../src/config/settings";
-import { startDaemonBrokerFromEnvironment } from "../../src/launch/broker";
-import * as brokerClients from "../../src/launch/client";
-import {
-	DAEMON_IDLE_GRACE_ENV,
-	DAEMON_PROJECT_DIR_ENV,
-	DAEMON_RUNTIME_DIR_ENV,
-	type DaemonOperation,
-} from "../../src/launch/protocol";
+import * as daemonClients from "../../src/daemon/client";
+import type { DaemonClient, DaemonOp, DaemonResult, OpenResult } from "../../src/daemon/protocol";
+import { startDaemonFromEnvironment } from "../../src/daemon/server";
 import { startService } from "../../src/launch/services";
 import type { ToolSession } from "../../src/tools";
+import { IsolatedDaemon, waitFor } from "../fixtures/daemon-harness";
 
 const NAME = "never-ready";
 
-interface EmbeddedBroker {
-	/** Settles once this in-process broker has shut down. */
-	finished: Promise<void>;
-}
+/** The case whose daemon `withDaemon` set up last. */
+let currentCase: object | undefined;
 
-/**
- * Starts the in-process broker and waits until it accepts connections. The result wraps `finished`: an async function
- * that returned the promise itself would make its caller's `await` wait for the broker's shutdown.
- */
-async function startBroker(projectDir: string, runtimeDir: string): Promise<EmbeddedBroker> {
-	const saved = [DAEMON_PROJECT_DIR_ENV, DAEMON_RUNTIME_DIR_ENV, DAEMON_IDLE_GRACE_ENV].map(
-		name => [name, process.env[name]] as const,
-	);
-	process.env[DAEMON_PROJECT_DIR_ENV] = projectDir;
-	process.env[DAEMON_RUNTIME_DIR_ENV] = runtimeDir;
-	process.env[DAEMON_IDLE_GRACE_ENV] = "5000";
-	const listening = Promise.withResolvers<boolean>();
-	const finished = startDaemonBrokerFromEnvironment({ onListening: () => listening.resolve(true) });
-	for (const [name, value] of saved) {
-		if (value === undefined) delete process.env[name];
-		else process.env[name] = value;
-	}
-	if (!(await Promise.race([listening.promise, finished.then(() => false)])))
-		throw new Error("In-process daemon broker did not claim its scope");
-	return { finished };
-}
-
-/** Runs `body` against an in-process broker that the client talks to, then stops the service and the broker. */
-async function withBroker(
-	prefix: string,
-	body: (session: ToolSession, client: brokerClients.DaemonBrokerClient) => Promise<void>,
-): Promise<void> {
-	using tempDir = TempDir.createSync(prefix);
-	const projectDir = path.join(tempDir.path(), "project");
-	const runtimeDir = path.join(tempDir.path(), "runtime");
-	await fs.mkdir(projectDir);
-	const client = await brokerClients.createDaemonBrokerClient(projectDir, { runtimeDir, idleGraceMs: 5_000 });
+/** The session and its IPC client both reach the real in-process unified daemon. */
+async function withDaemon(body: (session: ToolSession, client: DaemonClient) => Promise<void>): Promise<void> {
+	const owner = {};
+	currentCase = owner;
+	const isolated = await IsolatedDaemon.create();
 	const previousTitle = process.title;
-	const broker = await startBroker(projectDir, runtimeDir);
-	let brokerFinished = false;
-	void broker.finished.then(() => {
-		brokerFinished = true;
+	const finished = startDaemonFromEnvironment();
+	let client: DaemonClient | undefined;
+	let daemonFinished = false;
+	void finished.then(() => {
+		daemonFinished = true;
 	});
 	const session: ToolSession = {
-		cwd: projectDir,
+		cwd: isolated.dir,
 		hasUI: false,
 		settings: Settings.isolated(),
 		getSessionFile: () => null,
@@ -77,19 +44,21 @@ async function withBroker(
 		queueLaunchCompletion: () => Promise.resolve(),
 	};
 	try {
-		vi.spyOn(brokerClients, "daemonClientForProject").mockResolvedValue(client);
-		// The in-process broker still runs (a `finished` that had settled would have set the flag by this tick), so
-		// the client talks to it and not to a broker of its own spawning.
+		client = await waitFor(daemonClients.probeDaemon, "in-process daemon to listen");
+		vi.spyOn(daemonClients, "daemonClient").mockResolvedValue(client);
 		await Promise.resolve();
-		expect(brokerFinished).toBe(false);
+		expect(daemonFinished).toBe(false);
 		await body(session, client);
 	} finally {
-		vi.restoreAllMocks();
-		await client.request({ op: "stop", name: NAME, timeoutMs: 2_000 }).catch(() => undefined);
-		await client.request({ op: "shutdown" }).catch(() => undefined);
-		client.close();
-		await broker.finished;
+		// A case that timed out resumes here once `afterEach` has ended the service it stopped, which can be after the
+		// next case has set its mocks: those are the next case's to restore.
+		if (currentCase === owner) vi.restoreAllMocks();
+		await client?.request({ op: "stop", unit: NAME, timeoutMs: 2_000 }).catch(() => undefined);
+		await client?.request({ op: "shutdown" }).catch(() => undefined);
+		client?.close();
+		await finished;
 		process.title = previousTitle;
+		await isolated.dispose();
 	}
 }
 
@@ -100,20 +69,22 @@ async function withBroker(
  */
 async function waitAcrossAStep(
 	session: ToolSession,
-	client: brokerClients.DaemonBrokerClient,
+	client: DaemonClient,
 	stepMs: number,
 	released: boolean,
 ): Promise<number> {
 	const realNow = Date.now.bind(Date);
 	const realRequest = client.request.bind(client);
-	vi.spyOn(client, "request").mockImplementation(async (operation: DaemonOperation, signal?: AbortSignal) => {
-		const result = await realRequest(operation, signal);
-		if (result.op === "start") {
-			if (released) delete result.launchedMsAgo;
-			spyOn(Date, "now").mockImplementation(() => realNow() + stepMs);
-		}
-		return result;
-	});
+	vi.spyOn(client, "request").mockImplementation(
+		async <O extends DaemonOp>(operation: O, signal?: AbortSignal): Promise<DaemonResult<O["op"]>> => {
+			const result = await realRequest(operation, signal);
+			if (operation.op === "open") {
+				if (released) delete (result as OpenResult).launchedMsAgo;
+				spyOn(Date, "now").mockImplementation(() => realNow() + stepMs);
+			}
+			return result;
+		},
+	);
 	const neverInterrupted = new AbortController();
 	const requested = performance.now();
 	const started = startService(
@@ -138,21 +109,21 @@ async function waitAcrossAStep(
 const WHOLE_WAIT_MS = 1_000 - 50;
 
 it("times a service's ready wait on the monotonic clock: a backward step of the wall clock does not hold it", async () => {
-	await withBroker("@omp-service-ready-clock-", async (session, client) => {
+	await withDaemon(async (session, client) => {
 		// A wait measured from the broker's wall-clock start would last 60 s more.
 		expect(await waitAcrossAStep(session, client, -60_000, false)).toBeGreaterThanOrEqual(WHOLE_WAIT_MS);
 	});
 }, 30_000);
 
 it("does not hold a service's ready wait across a backward step with a broker that does not say when it launched", async () => {
-	await withBroker("@omp-service-ready-released-back-", async (session, client) => {
+	await withDaemon(async (session, client) => {
 		// The time since `startedAt` reads -60 s: without its floor of 0 the wait would last 61 s.
 		expect(await waitAcrossAStep(session, client, -60_000, true)).toBeGreaterThanOrEqual(WHOLE_WAIT_MS);
 	});
 }, 30_000);
 
 it("does not cut a service's ready wait across a forward step with a broker that does not say when it launched", async () => {
-	await withBroker("@omp-service-ready-released-fwd-", async (session, client) => {
+	await withDaemon(async (session, client) => {
 		// The time since `startedAt` reads 60 s: without its bound by the time since the request, nothing would be
 		// left of the 1 s wait.
 		expect(await waitAcrossAStep(session, client, 60_000, true)).toBeGreaterThanOrEqual(WHOLE_WAIT_MS);
@@ -160,36 +131,97 @@ it("does not cut a service's ready wait across a forward step with a broker that
 }, 30_000);
 
 /**
- * Replaces a service that ignores TERM, ready once its trap is set, with one that never becomes ready: the replace takes
- * the broker's 2 s stop grace before the KILL, all before the new service's launch. Returns how long the second start
- * took from its request. With `released`, the start answers lose `launchedMsAgo`, as a released broker's do.
+ * Resolves once every thread of `pid` reads stopped (`T`) in `/proc/<pid>/task/<tid>/stat`. The daemon's stop walk
+ * reads the same files and leaves a process whose threads all read stopped as it is; this accepts only `T`, where the
+ * walk also takes `t`, `Z` and `X`. The walk stops a process with a thread that has not stopped yet (`R`, `S` or `D`)
+ * itself, and resumes it right after the TERM, which then ends it at once. Rejects when `/proc/<pid>/task` cannot be
+ * listed, which happens once the process is reaped. Bun has no API that reports a stop (a pidfd reports only the exit,
+ * and `waitid(WSTOPPED)` needs FFI), so this reads `/proc` again until the stop shows: the pause between reads only
+ * paces them, and the case's own timeout bounds the wait.
+ */
+async function untilEveryThreadStopped(pid: number): Promise<void> {
+	const tasks = `/proc/${pid}/task`;
+	while (true) {
+		const listed = await fs.readdir(tasks);
+		const states = await Promise.all(
+			listed.map(tid =>
+				fs.readFile(`${tasks}/${tid}/stat`, "latin1").then(
+					// The state follows the thread's name, which may itself hold `)`.
+					stat => stat.charAt(stat.lastIndexOf(")") + 2),
+					// A thread that ended after the listing has no state left to read.
+					() => undefined,
+				),
+			),
+		);
+		const stateOf = new Map(listed.map((tid, i) => [tid, states[i]]));
+		// A thread that a clone finished after the first listing reads `R` until it first runs, and stopped threads make
+		// no thread. So every thread of a second listing must have read `T` above: one that ended is gone from it, and
+		// one that is new, or whose state could not be read, takes another pass.
+		if ((await fs.readdir(tasks)).every(tid => stateOf.get(tid) === "T")) return;
+		await Bun.sleep(5);
+	}
+}
+
+/**
+ * The services the cases stopped. A case whose wait for the stop never returns reaches no teardown of its own, so
+ * `afterEach` ends each one: a stopped service would otherwise outlive the case and the test process.
+ */
+const stoppedServices: Process[] = [];
+
+afterEach(() => {
+	for (const service of stoppedServices.splice(0)) {
+		// The daemon spawns each service as the leader of a process group of its own (`spawnManagedChild`: "Spawn spec in
+		// its own process group"), so a KILL to that group also ends what the service started; a KILL ends a stopped
+		// process too. While the pinned leader still exists, stopped or unreaped, no other group can have its id.
+		if (service.signal(0)) Process.killGroup(service.pid, os.constants.signals.SIGKILL);
+	}
+});
+
+/**
+ * Replaces a running service with one that never becomes ready: the replace takes the daemon's 2 s stop grace before
+ * the KILL, all before the new service's launch. Once ready, the replaced service is stopped (`SIGSTOP`), and the
+ * replace goes out once every thread of it has stopped: its process shell cannot run the `SIGTERM` handler that cancels
+ * its command, so the daemon's TERM stays pending through the grace.
+ * Returns how long the second start took from its request. With `released`, the start answers lose `launchedMsAgo`, as
+ * a released broker's do.
+ * With `delayBeforeLaunchMs`, hold the replacement's real open request instead
+ * of suspending a Unix process, so every platform can test the same deadline.
  */
 async function replaceTakes(
 	session: ToolSession,
-	client: brokerClients.DaemonBrokerClient,
+	client: DaemonClient,
 	released: boolean,
+	delayBeforeLaunchMs = 0,
 ): Promise<number> {
-	if (released) {
+	if (released || delayBeforeLaunchMs > 0) {
 		const realRequest = client.request.bind(client);
-		vi.spyOn(client, "request").mockImplementation(async (operation: DaemonOperation, signal?: AbortSignal) => {
-			const result = await realRequest(operation, signal);
-			if (result.op === "start") delete result.launchedMsAgo;
-			return result;
-		});
+		let opens = 0;
+		vi.spyOn(client, "request").mockImplementation(
+			async <O extends DaemonOp>(operation: O, signal?: AbortSignal): Promise<DaemonResult<O["op"]>> => {
+				if (operation.op === "open" && ++opens > 1 && delayBeforeLaunchMs > 0) await Bun.sleep(delayBeforeLaunchMs);
+				const result = await realRequest(operation, signal);
+				if (released && operation.op === "open") delete (result as OpenResult).launchedMsAgo;
+				return result;
+			},
+		);
 	}
 	const neverInterrupted = new AbortController();
-	const ignoring = await startService(
+	const replaced = await startService(
 		session,
-		{
-			name: NAME,
-			command: "trap '' TERM; echo armed; sleep 600",
-			pty: false,
-			ready: { log: "armed", timeout: 60 },
-		},
+		{ name: NAME, command: "echo armed; sleep 600", pty: false, ready: { log: "armed", timeout: 60 } },
 		undefined,
 		neverInterrupted.signal,
 	);
-	expect(ignoring.readyTimedOut).toBe(false);
+	expect(replaced.readyTimedOut).toBe(false);
+	if (delayBeforeLaunchMs === 0) {
+		const replacedPid = replaced.daemon.pids[0];
+		if (replacedPid === undefined) throw new Error("the replaced service has no pid");
+		const service = Process.fromPid(replacedPid);
+		if (service) stoppedServices.push(service);
+		expect(service?.signal(os.constants.signals.SIGSTOP)).toBe(true);
+		// Outside Linux the walk stops no process itself, and there is no `/proc` to read.
+		if (process.platform === "linux") await untilEveryThreadStopped(replacedPid);
+	}
 	const requested = performance.now();
 	const outcome = await startService(
 		session,
@@ -207,16 +239,70 @@ async function replaceTakes(
 
 // At least the 2 s stop and then the whole 3 s wait; a wait counted from the request ends about 1 s after the launch,
 // 3 s after the request. 50 ms is the timers' own slack.
+// Not on Windows: it has no stopped state, and its native kill terminates whatever the signal (the Windows
+// `Process::kill` in `crates/shell/src/proctree.rs`), so no real service makes the replace stop take the grace there.
 const STOP_THEN_WAIT_MS = 2_000 + 3_000 - 50;
 
-it("counts a service's ready wait from its launch: the stop of the service it replaces does not use it up", async () => {
-	await withBroker("@omp-service-ready-launch-", async (session, client) => {
-		expect(await replaceTakes(session, client, false)).toBeGreaterThanOrEqual(STOP_THEN_WAIT_MS);
-	});
-}, 30_000);
+it.skipIf(process.platform === "win32")(
+	"counts a service's ready wait from its launch: the stop of the service it replaces does not use it up",
+	async () => {
+		await withDaemon(async (session, client) => {
+			expect(await replaceTakes(session, client, false)).toBeGreaterThanOrEqual(STOP_THEN_WAIT_MS);
+		});
+	},
+	30_000,
+);
 
-it("counts a service's ready wait from its launch with a broker that does not say when it launched", async () => {
-	await withBroker("@omp-service-ready-released-", async (session, client) => {
-		expect(await replaceTakes(session, client, true)).toBeGreaterThanOrEqual(STOP_THEN_WAIT_MS);
+it.skipIf(process.platform === "win32")(
+	"counts a service's ready wait from its launch with a broker that does not say when it launched",
+	async () => {
+		await withDaemon(async (session, client) => {
+			expect(await replaceTakes(session, client, true)).toBeGreaterThanOrEqual(STOP_THEN_WAIT_MS);
+		});
+	},
+	30_000,
+);
+
+for (const released of [false, true]) {
+	it(`counts readiness from launch after a delayed replacement request (${released ? "legacy" : "current"} reply)`, async () => {
+		await withDaemon(async (session, client) => {
+			expect(await replaceTakes(session, client, released, 2_000)).toBeGreaterThanOrEqual(STOP_THEN_WAIT_MS);
+		});
+	}, 30_000);
+}
+
+it("bounds a legacy ready wait after both a delayed open and a forward clock step", async () => {
+	await withDaemon(async (session, client) => {
+		const realRequest = client.request.bind(client);
+		const realNow = Date.now.bind(Date);
+		let launchedAt: number | undefined;
+		let readyWaitMs: number | undefined;
+		vi.spyOn(client, "request").mockImplementation((async (operation: DaemonOp, signal?: AbortSignal) => {
+			// The daemon answers over real IPC; fake timers cannot delay its open request.
+			if (operation.op === "open") await Bun.sleep(2_000);
+			if (operation.op === "wait" && operation.for === "ready") readyWaitMs = operation.timeoutMs;
+			const result = await realRequest(operation, signal);
+			if (operation.op === "open") {
+				launchedAt = performance.now();
+				delete (result as OpenResult).launchedMsAgo;
+				spyOn(Date, "now").mockImplementation(() => realNow() + 60_000);
+			}
+			return result;
+		}) as typeof client.request);
+		const requestedAt = performance.now();
+		const outcome = await startService(
+			session,
+			{ name: NAME, command: "sleep 600", pty: false, ready: { log: "never printed", timeout: 3 } },
+			undefined,
+			new AbortController().signal,
+		);
+		expect(outcome.readyTimedOut).toBe(true);
+		expect(outcome.readyInterrupted).toBe(false);
+		if (launchedAt === undefined) throw new Error("service was not launched");
+		expect(launchedAt - requestedAt).toBeGreaterThanOrEqual(2_000 - 50);
+		expect(performance.now() - requestedAt).toBeGreaterThanOrEqual(3_000 - 50);
+		if (readyWaitMs === undefined) throw new Error("the client never requested readiness");
+		expect(readyWaitMs).toBeGreaterThanOrEqual(0);
+		expect(readyWaitMs).toBeLessThanOrEqual(1_000 + 50);
 	});
 }, 30_000);

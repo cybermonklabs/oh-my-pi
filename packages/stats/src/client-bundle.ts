@@ -2,9 +2,12 @@ import * as path from "node:path";
 import type { BunPlugin } from "bun";
 
 /**
+ * Plugins of every browser bundle of the dashboard client's code: the
+ * dashboard's own (`build.ts`) and the HTML export viewer's, which shows the
+ * client's trace views (`collab-web/scripts/build-export-viewer.ts`).
  * `node:util/types`, which Bun's browser target leaves without exports,
- * resolved to the browser checks in `client/node-util-types.ts`, so the
- * pi-utils JSON helpers (its writer and its depth check) run in a browser.
+ * resolves to the browser checks in `client/node-util-types.ts`, so the
+ * pi-utils JSON writer the client shows entries with runs in the browser.
  */
 const browserNodeUtilTypes: BunPlugin = {
 	name: "browser-node-util-types",
@@ -15,14 +18,7 @@ const browserNodeUtilTypes: BunPlugin = {
 	},
 };
 
-/**
- * Plugins of every browser bundle of the dashboard client's code or of the
- * pi-utils JSON helpers: the dashboard's own (`build.ts`), the HTML export
- * viewer's, which shows the client's trace views
- * (`collab-web/scripts/build-export-viewer.ts`), and the collab-web app's
- * (`collab-web/scripts/build-app.ts`).
- */
 export const clientBundlePlugins: BunPlugin[] = [browserNodeUtilTypes];
 
-/** The plugin as a Bun dev server loads one from `[serve.static] plugins` (collab-web's `bunfig.toml`): a module's default export. */
+/** Bun's static dev server loads a plugin module's default export. */
 export default browserNodeUtilTypes;

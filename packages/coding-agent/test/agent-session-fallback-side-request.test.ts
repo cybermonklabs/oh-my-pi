@@ -98,7 +98,7 @@ async function runGatewaySession(
 			toolNames: ["edit", "write"],
 			contextFiles: [],
 			skills: [],
-			cacheWarming,
+			cacheWarming: cacheWarming ? "idle" : "off",
 		});
 		try {
 			await act(session);

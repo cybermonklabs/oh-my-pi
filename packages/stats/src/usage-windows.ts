@@ -13,7 +13,7 @@
  * dashboard must keep working for API-key-only setups that never record usage.
  */
 import { Database } from "bun:sqlite";
-import { AuthBrokerClient, resolveAuthBrokerConfig } from "@oh-my-pi/pi-ai/auth-broker";
+import { type AuthBrokerClient, createAuthBrokerClient, resolveAuthBrokerConfig } from "@oh-my-pi/pi-ai/auth-broker";
 import type { ClientUsageClientSummary } from "@oh-my-pi/pi-ai/usage";
 import { getAgentDbPath, logger } from "@oh-my-pi/pi-utils";
 import type { ProviderWindowInsight, UsageWindowPoint, UsageWindowSeries } from "./shared-types";
@@ -126,7 +126,7 @@ export async function fetchUsageData(sinceMs: number): Promise<UsageDataSnapshot
 	try {
 		const brokerConfig = await resolveAuthBrokerConfig();
 		if (brokerConfig) {
-			const client = new AuthBrokerClient({ url: brokerConfig.url, token: brokerConfig.token });
+			const client = createAuthBrokerClient(brokerConfig);
 			const [response, fleetTokensByProvider] = await Promise.all([
 				client.fetchUsageHistory({ sinceMs }),
 				fetchFleetTokens(client, sinceMs),
@@ -233,7 +233,7 @@ interface WindowGroup {
  * when it adds information ("Usage (Google) · Daily"). The limit label alone
  * distinguishes same-duration windows ("Claude 7 Day" vs "Claude 7 Day
  * (Fable)"); the window-label suffix distinguishes same-named limits with
- * different durations (Antigravity's daily vs weekly "Usage (Google)").
+ * different durations (a daily vs weekly "Usage").
  */
 function windowDisplayLabel(row: UsageSnapshotRow): string {
 	const { label, windowLabel } = row;

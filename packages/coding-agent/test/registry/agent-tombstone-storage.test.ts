@@ -17,9 +17,10 @@
  *
  * The SQL cases run against SQLite always, and against PostgreSQL and MySQL
  * when `OMP_TEST_SQL_POSTGRES_URL` / `OMP_TEST_SQL_MYSQL_URL` name a server,
- * each in a database of its own.
+ * in a database of its own per server; each case opens a client and a store
+ * of its own there, and its paths are under a directory of its own.
  */
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { AuthStorage } from "@oh-my-pi/pi-ai";
@@ -62,16 +63,20 @@ describe("agent kill tombstone storage", () => {
 		AgentRegistry.resetGlobalForTests();
 	});
 
-	/** A SQL store on `backend`: SQLite in memory, else a database of its own on the server. */
+	/** Each server's database, which the server's block makes before its cases and drops after them. */
+	const serverDatabases = new Map<(typeof LEASE_BACKENDS)[number], AsyncDisposable & { dsn: string }>();
+
+	/** A SQL store on `backend` with a client of its own: SQLite in memory, else on the server's database. */
 	async function sqlStorage(backend: (typeof LEASE_BACKENDS)[number]): Promise<SqlSessionStorage> {
 		if (backend.adapter === "sqlite") {
 			const client = new SQL("sqlite::memory:");
 			cleanups.push(() => client.end());
 			return SqlSessionStorage.create({ client });
 		}
-		const db = await cliDatabase(backend.adapter, backend.url!);
-		cleanups.push(async () => await db[Symbol.asyncDispose]());
-		const storage = await SqlSessionStorage.create({ client: db.sql });
+		const client = new SQL(serverDatabases.get(backend)!.dsn);
+		cleanups.push(() => client.end());
+		// The server's block made the tables.
+		const storage = await SqlSessionStorage.create({ client, createTable: false });
 		cleanups.push(() => storage.drain());
 		return storage;
 	}
@@ -263,6 +268,23 @@ describe("agent kill tombstone storage", () => {
 		// transcript is a row in the SQL storage its session uses. Only that
 		// storage says whether the directory beside the transcript exists.
 		describe.skipIf(!backend.url)(`a SQL-backed subagent on ${backend.adapter}`, () => {
+			if (backend.adapter !== "sqlite") {
+				// Each DDL statement waits on the server's disk: MySQL syncs its files tens of times for every table
+				// it makes or drops, and PostgreSQL's DROP DATABASE forces a checkpoint. So the block makes the
+				// database and the store's tables once, before its cases, and drops them after. That DDL can wait
+				// seconds on a busy disk, and a setup that times out fails every case of the block, so the hooks
+				// get 30 s, not the 5 s default.
+				beforeAll(async () => {
+					const database = await cliDatabase(backend.adapter, backend.url ?? "");
+					serverDatabases.set(backend, database);
+					await (await SqlSessionStorage.create({ client: database.sql })).drain();
+				}, 30_000);
+				afterAll(async () => {
+					await serverDatabases.get(backend)?.[Symbol.asyncDispose]();
+					serverDatabases.delete(backend);
+				}, 30_000);
+			}
+
 			/** Kill `ref` and check the sidecar, the ref, and the rescan; the transcript's directory never existed before. */
 			async function expectKillRecorded(ref: AgentRef, root: string, sessionFile: string, storage: SessionStorage) {
 				expect(fs.existsSync(path.dirname(sessionFile))).toBe(false);

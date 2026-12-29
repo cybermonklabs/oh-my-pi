@@ -16,15 +16,8 @@ export function harmonyRecipient(name: string): string {
 	return name.startsWith("functions.") ? name : `functions.${name}`;
 }
 
-/**
- * A transcript writes every tool call's arguments, which are any JSON: arguments nested past
- * `JSON.stringify`'s recursion skip the attempt that would run out of stack (1.5 s or more each
- * time) and go to the deep writer. A bigint is written as its decimal string.
- */
-const TRANSCRIPT_JSON = { bigintAsString: true, probeDepth: true } as const;
-
 export function stringifyJson(value: unknown): string {
-	return stringifyDeepJson(value, TRANSCRIPT_JSON) ?? "null";
+	return stringifyDeepJson(value, { bigintAsString: true, probeDepth: true }) ?? "null";
 }
 
 /**
@@ -53,18 +46,13 @@ function pyArgValue(value: unknown): string {
 	return pyValue(value);
 }
 
-/**
- * Render a JSON-ish value as a Python literal (`True`/`False`/`None`, escaped strings, lists, dicts).
- * The walk keeps its own stack ({@link runNested}): a tool call's arguments are any JSON, as deep
- * as `JSON.parse` reads.
- */
+/** Render JSON-ish arguments as a Python literal without a recursion-depth limit. */
 export function pyValue(value: unknown): string {
 	return value !== null && typeof value === "object"
 		? runNested(pyContainer(value, new ContainerPath()))
 		: pyScalar(value);
 }
 
-/** {@link pyValue} of a value that is not an object or array. */
 function pyScalar(value: unknown): string {
 	if (value === null || value === undefined) return "None";
 	if (typeof value === "boolean") return value ? "True" : "False";
@@ -73,14 +61,12 @@ function pyScalar(value: unknown): string {
 	return pyString(String(value));
 }
 
-/** {@link pyValue} of a list or dict `path` is inside of; each nested list or dict is a nested step. */
 function* pyContainer(value: object, path: ContainerPath): NestedWalk<string> {
 	path.enter(value);
 	let text: string;
 	if (Array.isArray(value)) {
 		const items: string[] = [];
 		for (let index = 0; index < value.length; index++) {
-			// A hole renders empty, as `Array.prototype.map` then `join` leave it.
 			if (!(index in value)) {
 				items.push("");
 				continue;
@@ -118,10 +104,6 @@ function pyString(value: string): string {
 
 export function escapeXmlAttr(value: string): string {
 	return value.replaceAll("&", "&amp;").replaceAll('"', "&quot;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
-}
-
-export function escapeXmlText(value: string): string {
-	return value.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
 }
 
 /** Render one Anthropic-style `<invoke>`; declared string args stay raw, everything else is JSON. */
@@ -334,18 +316,6 @@ export function renderDelimitedThinking(open: string, close: string, text: strin
 
 export function chatMlTurn(role: "assistant" | "system" | "tool" | "user", body: string): string {
 	return `<|im_start|>${role}\n${body}<|im_end|>\n`;
-}
-
-export function kimiTurn(role: "assistant" | "system" | "user", name: string, body: string): string {
-	return `<|im_${role}|>${name}<|im_middle|>${body}<|im_end|>`;
-}
-
-export function gemmaTurn(role: "model" | "system" | "user", body: string): string {
-	return `<|turn>${role}\n${body}<turn|>`;
-}
-
-export function geminiTurn(role: "model" | "user", body: string): string {
-	return `<start_of_turn>${role}\n${body}<end_of_turn>\n`;
 }
 
 export function joinUserBodies(left: string, right: string): string {

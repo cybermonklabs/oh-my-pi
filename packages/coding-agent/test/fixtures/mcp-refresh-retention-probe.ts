@@ -68,6 +68,7 @@ const host: SessionToolsHost = {
 	memoryRecall: () => undefined,
 	memoryRecallScope: () => undefined,
 	emitNotice: () => {},
+	mcpStartupMount: () => false,
 	notifyCommandMetadataChanged: () => {},
 	localProtocolOptions: () => ({}),
 	evalPreludes: () => [],

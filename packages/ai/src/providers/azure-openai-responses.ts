@@ -1,4 +1,4 @@
-import { $env, type ServerSentEvent } from "@oh-my-pi/pi-utils";
+import { $env } from "@oh-my-pi/pi-utils";
 import * as AIError from "../error";
 import { getEnvApiKey } from "../env-api-key";
 import type {
@@ -36,11 +36,13 @@ import {
 	applyCommonResponsesSamplingParams,
 	applyResponsesReasoningParams,
 	buildResponsesInput,
-	createInitialResponsesAssistantMessage,
 	getOpenAIPromptCacheKey,
 	parseAzureDeploymentNameMap,
 	processResponsesStream,
+	openAIRawSseObserver,
+	withStainlessTimeout,
 } from "./openai-shared";
+import { assertStreamSucceeded, createInitialAssistantMessage, failStream, finishStream } from "./assistant-stream";
 
 export { parseAzureDeploymentNameMap } from "./openai-shared";
 
@@ -91,7 +93,7 @@ const streamAzureOpenAIResponsesOnce = (
 		let firstTokenTime: number | undefined;
 		const deploymentName = resolveDeploymentName(model, options);
 
-		const output: AssistantMessage = createInitialResponsesAssistantMessage(
+		const output: AssistantMessage = createInitialAssistantMessage(
 			"azure-openai-responses",
 			model.provider,
 			model.id,
@@ -103,32 +105,13 @@ const streamAzureOpenAIResponsesOnce = (
 		);
 		const { requestAbortController, requestSignal } = abortTracker;
 		const onSseEvent = options?.onSseEvent;
-		const rawSseObserver = onSseEvent
-			? (event: ServerSentEvent) => {
-					if (!event.event && event.data && event.data !== "[DONE]") {
-						try {
-							const parsed = JSON.parse(event.data);
-							const resolvedEvent =
-								typeof parsed.type === "string"
-									? parsed.type
-									: typeof parsed.object === "string"
-										? parsed.object
-										: null;
-							if (resolvedEvent) {
-								event.event = resolvedEvent;
-								event.raw = [`event: ${resolvedEvent}`, ...event.raw];
-							}
-						} catch {}
-					}
-					onSseEvent({ event: event.event, data: event.data, raw: [...event.raw] }, model);
-				}
-			: undefined;
+		const rawSseObserver = openAIRawSseObserver(onSseEvent, model);
 
 		try {
 			const apiKey = options?.apiKey || getEnvApiKey(model.provider) || "";
 			const { url, headers, baseUrl } = buildAzureResponsesRequest(model, apiKey, options);
 			const requestModel = modelForAzureEndpoint(model, baseUrl);
-			let params = buildParams(requestModel, context, options, deploymentName);
+			let params = buildAzureResponsesParams(requestModel, context, options, deploymentName);
 			const replacementPayload = await options?.onPayload?.(params, requestModel);
 			if (replacementPayload !== undefined) {
 				params = replacementPayload as typeof params;
@@ -168,10 +151,7 @@ const streamAzureOpenAIResponsesOnce = (
 					if (!requestSignal.aborted) abortTracker.abortLocally(firstEventTimeoutAbortError);
 				});
 				try {
-					const headersWithTimeout = { ...headers };
-					if (requestTimeoutMs !== undefined) {
-						headersWithTimeout["X-Stainless-Timeout"] = Math.floor(requestTimeoutMs / 1000).toString();
-					}
+					const headersWithTimeout = withStainlessTimeout(headers, requestTimeoutMs);
 					const handle = await postOpenAIStream<ResponseStreamEvent>({
 						url,
 						model,
@@ -180,6 +160,7 @@ const streamAzureOpenAIResponsesOnce = (
 						signal: guardedRequestSignal,
 						fetch: options?.fetch,
 						retryRateLimits: options?.retryRateLimits,
+						maxRetryDelayMs: options?.maxRetryDelayMs,
 						// Transient 408/429/5xx get Retry-After-aware transport retries;
 						// the guard above covers every attempt and backoff sleep with one
 						// budget, so retries cannot extend the caller's deadline.
@@ -242,24 +223,12 @@ const streamAzureOpenAIResponsesOnce = (
 				);
 			}
 
-			if (output.stopReason === "aborted" || output.stopReason === "error") {
-				throw new AIError.ProviderResponseError(output.errorMessage ?? "An unknown error occurred", {
-					provider: model.provider,
-					kind: "output",
-				});
-			}
+			assertStreamSucceeded(output, model.provider, "output");
 
-			output.duration = performance.now() - startTime;
-			if (firstTokenTime) output.ttft = firstTokenTime - startTime;
-			stream.push({ type: "done", reason: output.stopReason, message: output });
-			stream.end();
+			finishStream(stream, output, output.stopReason, startTime, firstTokenTime);
 		} catch (error) {
 			const result = await AIError.finalize(error, { api: model.api, abortTracker, rawRequestDump });
-			AIError.applyFinalizeResult(output, result);
-			output.duration = performance.now() - startTime;
-			if (firstTokenTime) output.ttft = firstTokenTime - startTime;
-			stream.push({ type: "error", reason: result.stopReason, error: output });
-			stream.end();
+			failStream(stream, output, result, startTime, firstTokenTime);
 		}
 	})();
 
@@ -371,7 +340,8 @@ function buildAzureResponsesRequest(
 	};
 }
 
-function buildParams(
+/** Build a normal Azure Responses turn body; remote compaction reuses it to share the turn's cached prefix. */
+export function buildAzureResponsesParams(
 	model: Model<"azure-openai-responses">,
 	context: Context,
 	options: AzureOpenAIResponsesOptions | undefined,

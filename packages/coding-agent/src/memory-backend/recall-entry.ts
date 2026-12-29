@@ -8,6 +8,9 @@
  * them. Backends that can look memories up again also record which memories
  * the block holds, so a resume can report what changed since as a new message
  * rather than rewriting the block.
+ *
+ * The transcript also keeps the last failed automatic recall, so a session
+ * resumed in a new process waits out the same pause before recalling again.
  */
 import { isRecord, once } from "@oh-my-pi/pi-utils";
 import { SYSTEM_PROMPT_CUSTOM_TYPE } from "../session/append-only-system-prompt";
@@ -18,6 +21,9 @@ import { pastReducerBound, type SessionReducer } from "../session/session-reduce
 import type { MemoryBackendId } from "./types";
 
 export const MEMORY_RECALL_ENTRY_TYPE = "memory_recall";
+
+/** Custom entry recording the last failed automatic recall of a scope. */
+export const MEMORY_RECALL_FAILURE_ENTRY_TYPE = "memory_recall_failure";
 
 /**
  * Whether `backend` recalls into the conversation (Hindsight, Mnemopi): only then is a transcript's recall the
@@ -68,6 +74,21 @@ export interface PersistedRecall {
 	text: string;
 	/** Memories the block holds that are still current as far as the model knows. */
 	memories: RecalledMemory[];
+	/**
+	 * The query the recall ran, which chose the part of a long memory its preview shows.
+	 * Absent from recalls recorded before it was kept: their previews show each memory's head.
+	 */
+	query?: string;
+}
+
+/** A failed automatic recall, as last recorded for a scope. */
+export interface RecallFailure {
+	/** When the recall failed, epoch ms. */
+	at: number;
+	/** Consecutive failed recalls up to this one; `0` after a recall answered. */
+	failures: number;
+	/** The failure's cause. */
+	error: string;
 }
 
 /** Details of a {@link MEMORY_RECALL_CHANGES_MESSAGE_TYPE} message. */
@@ -84,6 +105,12 @@ interface MemoryRecallEntryData extends PersistedRecall {
 	 * the same scope, so a backend switch or a cwd move never carries one
 	 * project's memories into another.
 	 */
+	scope: string;
+}
+
+interface MemoryRecallFailureEntryData extends RecallFailure {
+	version: 1;
+	/** Backend and memory banks the recall read, as {@link MemoryRecallEntryData.scope}. */
 	scope: string;
 }
 
@@ -114,7 +141,28 @@ function isMemoryRecallEntryData(data: unknown): data is MemoryRecallEntryData {
 		"text" in data &&
 		typeof data.text === "string" &&
 		"memories" in data &&
-		isRecalledMemories(data.memories)
+		isRecalledMemories(data.memories) &&
+		(!("query" in data) || typeof data.query === "string")
+	);
+}
+
+function isMemoryRecallFailureEntryData(data: unknown): data is MemoryRecallFailureEntryData {
+	return (
+		typeof data === "object" &&
+		data !== null &&
+		"version" in data &&
+		data.version === 1 &&
+		"scope" in data &&
+		typeof data.scope === "string" &&
+		"at" in data &&
+		typeof data.at === "number" &&
+		!Number.isNaN(new Date(data.at).getTime()) &&
+		"failures" in data &&
+		typeof data.failures === "number" &&
+		Number.isInteger(data.failures) &&
+		data.failures >= 0 &&
+		"error" in data &&
+		typeof data.error === "string"
 	);
 }
 
@@ -206,7 +254,9 @@ export function findPersistedRecall(
 			}
 		} else if (turnFollowed) {
 			const recall = recordedRecall(entry);
-			if (recall?.scope === scope) return { text: recall.text, memories: reported ?? recall.memories };
+			if (recall?.scope === scope) {
+				return { text: recall.text, memories: reported ?? recall.memories, query: recall.query };
+			}
 		}
 	}
 	return undefined;
@@ -223,7 +273,49 @@ export function persistRecall(
 		scope,
 		text: recall.text,
 		memories: recall.memories,
+		...(recall.query === undefined ? {} : { query: recall.query }),
 	} satisfies MemoryRecallEntryData);
+}
+
+/**
+ * The latest failed automatic recall recorded for `scope` on the current branch, or
+ * undefined when none was, or a recall of that scope was recorded after it. A context
+ * reset does not end it: the server's health is not conversation state.
+ */
+export function findRecallFailure(
+	sessionManager: Pick<SessionManager, "getBranch">,
+	scope: string,
+): RecallFailure | undefined {
+	const entries: SessionEntry[] = sessionManager.getBranch();
+	for (let index = entries.length - 1; index >= 0; index--) {
+		const entry = entries[index];
+		if (entry.type !== "custom") continue;
+		if (entry.customType === MEMORY_RECALL_ENTRY_TYPE) {
+			if (isMemoryRecallEntryData(entry.data) && entry.data.scope === scope) return undefined;
+		} else if (
+			entry.customType === MEMORY_RECALL_FAILURE_ENTRY_TYPE &&
+			isMemoryRecallFailureEntryData(entry.data) &&
+			entry.data.scope === scope
+		) {
+			return { at: entry.data.at, failures: entry.data.failures, error: entry.data.error };
+		}
+	}
+	return undefined;
+}
+
+/** Records the failure state of `scope`'s automatic recall. */
+export function persistRecallFailure(
+	sessionManager: Pick<SessionManager, "appendCustomEntry">,
+	scope: string,
+	failure: RecallFailure,
+): void {
+	sessionManager.appendCustomEntry(MEMORY_RECALL_FAILURE_ENTRY_TYPE, {
+		version: 1,
+		scope,
+		at: failure.at,
+		failures: failure.failures,
+		error: failure.error,
+	} satisfies MemoryRecallFailureEntryData);
 }
 
 /**
@@ -352,10 +444,11 @@ export function withoutDeliveredRecall(instructions: string | undefined, recall:
 	return rest || undefined;
 }
 
-/** A recall {@link recallReducer} holds: its text and memories, the newest change report after it, its place. */
+/** A recall {@link recallReducer} holds: its text, memories and query, the newest change report after it, its place. */
 interface HeldRecall {
 	text: string;
 	memories: RecalledMemory[];
+	query?: string;
 	report?: RecalledMemory[];
 	at: number;
 }
@@ -429,11 +522,12 @@ export const recallReducer: SessionReducer<
 	{ readonly scope: string | undefined; readonly texts?: readonly string[] }
 > = {
 	id: "core.memory-recall",
-	version: 1,
+	version: 2,
 	scope: "path",
 	retains:
-		"since the last context reset: per scope the newest recall, the newest one a turn followed, the change reports " +
-		"since the newest and the newest hidden recall message; the newest hidden message; the texts of the newest recalls",
+		"since the last context reset: per scope the newest recall and the newest one a turn followed, each with its " +
+		"query, the change reports since the newest and the newest hidden recall message; the newest hidden message; " +
+		"the texts of the newest recalls",
 	init: () => ({ at: 0, scopes: {}, texts: {}, textsTrimmed: false }),
 	step(state, entry) {
 		state.at++;
@@ -456,13 +550,24 @@ export const recallReducer: SessionReducer<
 		if (recall) {
 			const scope = scopeState(state, recall.scope);
 			if (scope.newestFollowed) scope.followed = scope.newest;
-			scope.newest = { text: recall.text, memories: recall.memories, at: state.at };
+			scope.newest = {
+				text: recall.text,
+				memories: recall.memories,
+				...(recall.query === undefined ? {} : { query: recall.query }),
+				at: state.at,
+			};
 			scope.newestFollowed = false;
 			scope.reports = [];
 			setOwnField(state.texts, recall.text, recall.scope);
 			return;
 		}
-		if (entry.type !== "custom_message" || typeof entry.content !== "string") return;
+		if (
+			entry.type !== "custom_message" ||
+			(entry.customType !== MEMORY_RECALL_CHANGES_MESSAGE_TYPE && entry.customType !== MEMORY_RECALL_MESSAGE_TYPE) ||
+			typeof entry.content !== "string"
+		) {
+			return;
+		}
 		if (entry.customType === MEMORY_RECALL_CHANGES_MESSAGE_TYPE) {
 			if (!isMemoryRecallChangesDetails(entry.details)) return;
 			const scope = scopeState(state, entry.details.scope);
@@ -473,7 +578,6 @@ export const recallReducer: SessionReducer<
 			}
 			return;
 		}
-		if (entry.customType !== MEMORY_RECALL_MESSAGE_TYPE) return;
 		const hidden = { text: entry.content, at: state.at };
 		state.newestHidden = hidden;
 		if (Object.hasOwn(state.texts, entry.content)) scopeState(state, state.texts[entry.content]!).hidden = hidden;
@@ -499,7 +603,11 @@ export const recallReducer: SessionReducer<
 		}
 		const conversation = newer(hidden, followed);
 		return {
-			persisted: followed && { text: followed.text, memories: followed.report ?? followed.memories },
+			persisted: followed && {
+				text: followed.text,
+				memories: followed.report ?? followed.memories,
+				query: followed.query,
+			},
 			conversation:
 				conversation === undefined
 					? undefined

@@ -71,7 +71,8 @@ func startServer(t *testing.T, root, agentDir string, args []string, options ...
 	defer cancel()
 	cmd := exec.Command("bun", append([]string{"packages/coding-agent/src/cli.ts", "--mode", "rpc", "--no-session"}, args...)...)
 	cmd.Dir = root
-	cmd.Env = append(os.Environ(), "PI_CODING_AGENT_DIR="+agentDir)
+	// The edit mode decides how a read prints, as TestSmokeModel asserts.
+	cmd.Env = append(os.Environ(), "PI_CODING_AGENT_DIR="+agentDir, "PI_EDIT_VARIANT=hashline")
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	client, err := Start(ctx, cmd, options...)
@@ -159,12 +160,12 @@ func TestSmoke(t *testing.T) {
 
 	phases, err := client.SetTodos(ctx, SetTodosCommand{Phases: []TodoPhase{{
 		Name:  "Smoke",
-		Tasks: []TodoItem{{Content: "Wait for review", Status: TodoStatusBlocked, Blocker: Ptr("needs approval")}},
+		Tasks: []TodoItem{{Content: "Wait for review", Status: TodoStatusInProgress}},
 	}}})
-	if err != nil || len(phases) != 1 || phases[0].Tasks[0].Status != TodoStatusBlocked {
+	if err != nil || len(phases) != 1 || phases[0].Tasks[0].Status != TodoStatusInProgress {
 		t.Fatalf("set_todos: %#v %v", phases, err)
 	}
-	t.Logf("set_todos: %s/%s status=%s blocker=%q", phases[0].Name, phases[0].Tasks[0].Content, phases[0].Tasks[0].Status, deref(phases[0].Tasks[0].Blocker))
+	t.Logf("set_todos: %s/%s status=%s", phases[0].Name, phases[0].Tasks[0].Content, phases[0].Tasks[0].Status)
 
 	events, err := client.SetEventFilter(ctx, SetEventFilterCommand{Events: nil})
 	if err != nil || events != nil {
@@ -326,7 +327,9 @@ func TestSmokeModel(t *testing.T) {
 	uriMu.Lock()
 	reads := slices.Clone(uriReads)
 	uriMu.Unlock()
-	if deref(turn.AssistantText) != "tool said: 1:note body" || !slices.Contains(reads, "notes://today") {
+	// A writable host URI is text `edit` can patch, so its read opens with the
+	// snapshot header that names it; 2F7C is the content tag of "note body".
+	if deref(turn.AssistantText) != "tool said: [notes://today#2F7C]\n1:note body" || !slices.Contains(reads, "notes://today") {
 		t.Fatalf("read_uri: text=%q reads=%v", deref(turn.AssistantText), reads)
 	}
 	t.Logf("read_uri: assistant=%q reads=%v", *turn.AssistantText, reads)

@@ -1,10 +1,8 @@
 /**
- * A staged preview asks the model to resolve it with `write`; when the model calls another tool, the agent loop forces
- * `write` for one turn. Anthropic keys the cached messages on `tool_choice`, so on a model that takes a forced choice
- * that turn writes messages the next request, back on the default choice, does not read, and refreshes none of the
- * entry the turn before it left: the entry the session tracks (its status, what the warmer keeps warm) must stay that
- * one, on a request that thinks too, where the forced choice also turns thinking off. A model that takes no forced
- * choice gets the turn with no `tool_choice`, which reads and extends the entry as any turn does.
+ * A staged preview asks the model to resolve it with a `resolve` or `reject` command of `bash`; when the model calls
+ * another tool, the agent loop forces `bash` for one turn. A supported forced choice changes the cached tool-choice
+ * and thinking settings; that request must not refresh the default-choice entry. An unsupported forced choice sends
+ * no `tool_choice` and extends the default-choice entry.
  */
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
@@ -13,7 +11,7 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import type { PromptCacheStatus } from "@oh-my-pi/pi-tui/status-line/host";
+import type { PromptCacheStatus } from "@oh-my-pi/pi-coding-agent/modes/view-model/status-line/host";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 import {
@@ -75,7 +73,7 @@ describe("a turn the agent loop forces to resolve a staged preview", () => {
 				sentAt.push(now);
 				now += MINUTE_MS;
 				const usage = { cacheWriteTokens: 100 };
-				// The model calls `read` instead of resolving the preview, which forces `write` on the next turn.
+				// The model calls `read` instead of resolving the preview, which forces `bash` on the next turn.
 				if (turn === 1) return toolCallAnswer(turn, "read", { path: "README.md" }, usage);
 				// The forced turn: the preview is resolved meanwhile, so the turn after it is back on the default choice.
 				if (turn === 2) session?.toolChoiceQueue.clearPendingInvokers();
@@ -97,12 +95,12 @@ describe("a turn the agent loop forces to resolve a staged preview", () => {
 					settings: Settings.isolated({ "providers.cacheRetention": "long" }),
 					model,
 					thinkingLevel,
-					toolNames: ["read", "write"],
+					toolNames: ["read", "bash"],
 					contextFiles: [],
 					skills: [],
 				}));
 				try {
-					// A staged preview the model is asked to resolve with a `write` to xd://resolve.
+					// A staged preview the model is asked to resolve with a `resolve` command of `bash`.
 					session.toolChoiceQueue.registerPendingInvoker("preview-1", "ast_edit", () => "applied");
 					await session.prompt("apply the staged edit");
 				} finally {
@@ -117,7 +115,7 @@ describe("a turn the agent loop forces to resolve a staged preview", () => {
 			if (!first || !second || !third) throw new Error("Expected three requests");
 			// Preconditions: only the second request may carry a tool choice, the forced one.
 			expect(first.tool_choice).toBeUndefined();
-			expect(second.tool_choice).toEqual(forced ? { type: "tool", name: "write" } : undefined);
+			expect(second.tool_choice).toEqual(forced ? { type: "tool", name: "bash" } : undefined);
 			expect(third.tool_choice).toBeUndefined();
 
 			// The third request reads the entry the first one left, or the one the second one refreshed.

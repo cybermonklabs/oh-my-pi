@@ -2,6 +2,7 @@
  * Agent loop that works with AgentMessage throughout.
  * Transforms to Message[] only at the LLM call boundary.
  */
+import { isPromise } from "node:util/types";
 import {
 	type AssistantMessage,
 	type AssistantMessageEvent,
@@ -21,12 +22,15 @@ import {
 	streamSimple,
 	stripSchemaDescriptions,
 	type ThinkingBudgets,
+	type Tool,
 	type ToolCallProviderMetadata,
 	type ToolChoice,
+	type ToolEffect,
 	type ToolResultMessage,
 	type ToolResultProviderMetadata,
 	type TSchema,
 	toolWireSchema,
+	withRequestServiceTier,
 	type UserMessage,
 } from "@oh-my-pi/pi-ai";
 import {
@@ -62,7 +66,7 @@ import {
 	signalListLabel,
 } from "@oh-my-pi/pi-ai/utils/harmony-leak";
 import { isDsmlLeakRecoveryTarget, removeDsmlToolMarkupLeak } from "@oh-my-pi/pi-ai/utils/dsml-leak";
-import { cloneJsonTree, logger, sanitizeText, sleepLong, structuredCloneJSON, toError } from "@oh-my-pi/pi-utils";
+import { cloneJsonTree, Laps, logger, sanitizeText, sleepLong, structuredCloneJSON, toError } from "@oh-my-pi/pi-utils";
 import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
 import { LiveSteeringChannel } from "./live-steering";
 import { agentPauseGate } from "./pause";
@@ -70,6 +74,7 @@ import { type AgentRunCoverage, type AgentRunSummary, ToolCallBlockedError } fro
 import { SpeculativeOperationCoordinator } from "./speculative-execution";
 import {
 	type AgentTelemetry,
+	classifyTelemetryAuthKind,
 	failChatSpan,
 	finishChatSpan,
 	finishExecuteToolSpan,
@@ -81,22 +86,22 @@ import {
 	runInActiveSpan,
 	type Span,
 	startChatSpan,
-	classifyTelemetryAuthKind,
 	startExecuteToolSpan,
 	startInvokeAgentSpan,
 	trackTelemetryAuthKind,
 } from "./telemetry";
+import type { InheritedToolDescriptions } from "./inherited-tool-descriptions";
 import { validateAgentToolArguments } from "./tool-arguments";
 import {
 	createAdditionalContextMessage,
+	expireToolExecution,
 	isNonBlankContext,
 	joinAdditionalContext,
-	abandonToolExecution,
-	createToolExecution,
-	expireToolExecution,
 	runToolExecution,
 	TOOL_RESULT_ADDITIONAL_CONTEXT,
+	type ToolExecution,
 	type ToolResultWithAdditionalContext,
+	transformToolResultMessage,
 } from "./tool-context";
 import { isToolDeadlineMs, ToolCallDeadline } from "./tool-deadline";
 import dsmlToolCallLeakPrompt from "./prompts/dsml-tool-call-leak.md" with { type: "text" };
@@ -117,6 +122,7 @@ import type {
 	AsideMessage,
 	BeforeToolCallResult,
 	CommittableAsideMessage,
+	EarlierToolCall,
 	InputMessageReplacements,
 	InputThinkingOwner,
 	PreparedInputContext,
@@ -127,32 +133,30 @@ import type {
 	SteeringInterruptSource,
 	SteeringQueueState,
 	StreamFn,
-	ToolSpeculationStreamSession,
+	ToolApprovalDecision,
 } from "./types";
-import {
-	ASIDE_MESSAGE_COMMIT,
-	ASIDE_MESSAGE_DISCARD,
-	INPUT_THINKING_OWNER,
-	isSoftToolRequirement,
-	SPECULATIVE_STREAM_SESSION,
-} from "./types";
+import { ASIDE_MESSAGE_COMMIT, ASIDE_MESSAGE_DISCARD, INPUT_THINKING_OWNER, isSoftToolRequirement } from "./types";
 
 /**
- * A tool's batch concurrency for one call: an unset mode is shared, and a
- * throwing per-call resolver is exclusive — the ordering that cannot race —
- * rather than taking down the whole batch.
+ * What one call does, as later calls of its batch see it ({@link EarlierToolCall.effect}): the tool's declared
+ * effect, else its approval tier asked with the call's arguments and no context, else `exec`. A throwing approval
+ * counts as `write`, which every later call waits for, rather than taking down the whole batch. An unknown tool
+ * runs nothing: `read`.
  */
-export function resolveToolConcurrency(
+export function resolveToolEffect(
 	tool: AgentTool<any, any, any> | undefined,
 	args: Record<string, unknown>,
-): "shared" | "exclusive" {
-	const mode = tool?.concurrency;
-	if (typeof mode !== "function") return mode ?? "shared";
+): ToolEffect {
+	if (!tool) return "read";
+	if (tool.effect) return tool.effect;
+	const approval = tool.approval;
+	let decision: ToolApprovalDecision | undefined;
 	try {
-		return mode(args);
+		decision = typeof approval === "function" ? approval(args, undefined, { prompts: false }) : approval;
 	} catch {
-		return "exclusive";
+		return "write";
 	}
+	return typeof decision === "string" ? decision : (decision?.tier ?? "exec");
 }
 
 async function waitForProcessPause(config: AgentLoopConfig, signal?: AbortSignal): Promise<void> {
@@ -204,6 +208,18 @@ const MAX_CUT_TOOL_CALL_CONTINUATIONS = 3;
  * spin the loop. Reset whenever the requirement id changes or clears.
  */
 const MAX_SOFT_TOOL_ESCALATIONS = 3;
+
+/**
+ * The loop ended the turn itself, not a provider: the model kept missing a soft
+ * tool requirement. `Agent` marks the turn's error message `errorFromAgentLoop`
+ * so recovery does not report it as a failed request.
+ */
+export class AgentLoopError extends Error {
+	constructor(message: string) {
+		super(message);
+		this.name = "AgentLoopError";
+	}
+}
 
 /**
  * Whether a hard `toolChoice` for a turn conflicts with a pending soft tool
@@ -642,6 +658,8 @@ function coerceToolResult(raw: unknown): { result: AgentToolResult<unknown>; mal
 	// Tools may flag the result contextually useless (zero matches, elapsed
 	// wait) so compaction can elide it once consumed. Errors are never useless.
 	const useless = Boolean(rawObj && "useless" in rawObj && rawObj.useless);
+	// A poll with nothing to wait for; the loop guard counts it even for exempt tools.
+	const noop = Boolean(rawObj && "noop" in rawObj && rawObj.noop);
 
 	if (!Array.isArray(rawContent)) {
 		return {
@@ -698,6 +716,7 @@ function coerceToolResult(raw: unknown): { result: AgentToolResult<unknown>; mal
 			providerMetadata,
 			...(isError ? { isError: true } : {}),
 			...(useless && !isError ? { useless: true } : {}),
+			...(noop && !isError ? { noop: true } : {}),
 		},
 		malformed: invalidBlocks > 0 || providerMetadataResult.malformed,
 	};
@@ -736,6 +755,26 @@ export function agentLoop(
 	})();
 
 	return stream;
+}
+
+/**
+ * Whether `message` is kept out of model context: drawn and saved, never sent (a `!!` bash run, a
+ * custom row sent with `excludeFromContext`).
+ */
+export function isExcludedFromContext(message: AgentMessage): boolean {
+	return "excludeFromContext" in message && message.excludeFromContext === true;
+}
+
+/** Index of the last message the model sees, or -1; rows kept out of context after it do not change the request tail. */
+export function lastContextIndex(messages: readonly AgentMessage[]): number {
+	let i = messages.length - 1;
+	while (i >= 0 && isExcludedFromContext(messages[i])) i--;
+	return i;
+}
+
+/** The last message the model sees (see {@link lastContextIndex}). */
+export function lastContextMessage(messages: readonly AgentMessage[]): AgentMessage | undefined {
+	return messages[lastContextIndex(messages)];
 }
 
 /**
@@ -864,6 +903,7 @@ async function emitTurnEnd(
 	runHookOnAbortedMessage = false,
 ): Promise<void> {
 	stream.push({ type: "turn_end", message, toolResults });
+	config.onTurnEndEmitted?.();
 	const terminalYield = signal?.reason === TERMINAL_TOOL_RESULT_ABORT_REASON;
 	const isAbortedOrError =
 		message.role === "assistant" && (message.stopReason === "aborted" || message.stopReason === "error");
@@ -1115,6 +1155,8 @@ export interface NormalizeToolsOptions {
 	intentDescription?: string;
 	/** Strip descriptions from the wire specs when the catalog rides in the system prompt. */
 	pruneDescriptions?: boolean;
+	/** A fork's owner-worded descriptions; see {@link InheritedToolDescriptions}. */
+	inheritedDescriptions?: InheritedToolDescriptions;
 }
 
 export function normalizeTools(tools: AgentContext["tools"], options: NormalizeToolsOptions): Context["tools"] {
@@ -1136,7 +1178,7 @@ export function normalizeTools(tools: AgentContext["tools"], options: NormalizeT
 			const parameters = (
 				doInjectIntent ? memoizedInjectIntentIntoSchema(stripped, intentMode, undefined) : stripped
 			) as TSchema;
-			return { ...t, parameters, description: "" };
+			return toolSpec(t, parameters, "");
 		}
 		const wire = toolWireSchema(t);
 		const parameters = (
@@ -1145,8 +1187,29 @@ export function normalizeTools(tools: AgentContext["tools"], options: NormalizeT
 		const description = t.description ?? "";
 		const examplesBlock = renderToolExamples({ ...t, parameters }, doInjectIntent ? INTENT_FIELD : undefined);
 		const finalDescription = examplesBlock ? `${description}\n\n${examplesBlock}` : description;
-		return { ...t, parameters, description: finalDescription };
+		return toolSpec(
+			t,
+			parameters,
+			options.inheritedDescriptions?.resolve(t.name, finalDescription) ?? finalDescription,
+		);
 	});
+}
+
+/**
+ * The provider-bound spec of `t`: its {@link Tool} fields and nothing else.
+ * Tool instances carry host state (a tool's `session`, renderers, caches) that a
+ * spread would copy into the context, where transports serializing it whole
+ * (`pi-native`, proxy) ship it with every request.
+ */
+function toolSpec(t: AgentTool, parameters: TSchema, description: string): Tool {
+	const spec: Tool = { name: t.name, description, parameters };
+	if (t.strict !== undefined) spec.strict = t.strict;
+	if (t.deferLoading !== undefined) spec.deferLoading = t.deferLoading;
+	if (t.customFormat !== undefined) spec.customFormat = t.customFormat;
+	if (t.customWireName !== undefined) spec.customWireName = t.customWireName;
+	if (t.native !== undefined) spec.native = t.native;
+	if (t.examples !== undefined) spec.examples = t.examples;
+	return spec;
 }
 
 function resolveIntentMode(intent: AgentTool["intent"]): "require" | "optional" | "omit" {
@@ -1155,7 +1218,11 @@ function resolveIntentMode(intent: AgentTool["intent"]): "require" | "optional" 
 	return "require";
 }
 
-function extractIntent(args: Record<string, unknown>): { intent?: string; strippedArgs: Record<string, unknown> } {
+/** Split a traced call's intent (`i`, trimmed, trailing periods dropped) from the arguments its tool reads. */
+export function extractIntent(args: Record<string, unknown>): {
+	intent?: string;
+	strippedArgs: Record<string, unknown>;
+} {
 	const { [INTENT_FIELD]: intent, ...strippedArgs } = args;
 	if (typeof intent !== "string") {
 		return { strippedArgs };
@@ -1474,6 +1541,9 @@ async function runLoopBody(
 	let promptCacheKey = config.promptCacheKey;
 
 	let pendingMessages: AgentMessage[] = [];
+	// From the run's start or a dequeue of input to the request carrying it: that input shows in
+	// the transcript only once the request opens, so the wait is logged (debug) with its phases.
+	let deliveryLaps: Laps | undefined = new Laps();
 	// Steering the provider took from the queue during the last response:
 	// `liveAccepted` reached the model inside it, `liveDeferred` did not.
 	let liveAccepted: AgentMessage[] = [];
@@ -1628,9 +1698,11 @@ async function runLoopBody(
 	// abort sends dequeued input back to its host, this decides whether the run
 	// still makes the call that ends aborted.
 	let resumeTail = unpairedToolCallTail(currentContext.messages);
-	let lastMessage = currentContext.messages.at(-1);
-	const owesModelCall = (): boolean =>
-		resumeTail !== undefined || (lastMessage !== undefined && lastMessage.role !== "assistant");
+	const owesModelCall = (): boolean => {
+		const lastMessage = currentContext.messages.at(-1);
+		return resumeTail !== undefined || (lastMessage !== undefined && lastMessage.role !== "assistant");
+	};
+	const lastMessage = currentContext.messages.at(-1);
 	let modelCallOwed = owesModelCall();
 	const endAbortedBeforeModel = async (
 		messages: AgentMessage[],
@@ -1701,7 +1773,9 @@ async function runLoopBody(
 		// tail, below.
 		let routeStop: AgentRouteStop | undefined;
 		if (config.chooseRoute) {
-			let route = await config.chooseRoute(signal);
+			// An answer given at once is read in this step: a run whose route stays takes no asynchronous step for it.
+			const chosen = config.chooseRoute(signal);
+			let route = isPromise(chosen) ? await chosen : chosen;
 			while ("wait" in route) {
 				// An abort ends the wait; the run then ends aborted at its first boundary, as any aborted run does.
 				try {
@@ -1716,7 +1790,6 @@ async function runLoopBody(
 			} else if ("history" in route && route.history) {
 				currentContext.messages = [...route.history, ...newMessages];
 				resumeTail = unpairedToolCallTail(currentContext.messages);
-				lastMessage = currentContext.messages.at(-1);
 				modelCallOwed = owesModelCall();
 				// The installed route's request options replaced the run's (its cache key among them).
 				promptCacheKey = config.promptCacheKey;
@@ -1724,11 +1797,12 @@ async function runLoopBody(
 		}
 		// Check for steering messages at start (user may have typed while waiting).
 		// Skip when the run is already externally aborted — dequeuing would strand
-		// the messages in a run that is about to die. A run its route stop ends
-		// takes its queued input at that stop instead.
+		// the messages in a run that is about to die. The messages stay queued when
+		// a route stop ends this run, and the stop takes them.
 		if (!routeStop) {
 			try {
 				pendingMessages = signal?.aborted ? [] : dequeued((await config.getSteeringMessages?.(signal)) || []);
+				deliveryLaps.lap("steeringMs");
 			} catch (error) {
 				if (signal?.aborted && (await endAbortedBeforeModel(messagesToEmit, false))) return;
 				stream.push({ type: "turn_start" });
@@ -1754,13 +1828,9 @@ async function runLoopBody(
 		let toolFreeContinuation = false;
 		let softRequiredTool: string | undefined;
 		let softSatisfies: SoftToolRequirement["satisfies"];
+		let softUnsatisfiedNotice: SoftToolRequirement["unsatisfiedNotice"];
 		let directiveResolvedForTurn = false;
 		let turnOpen = false;
-		const openTurn = () => {
-			if (turnOpen) return;
-			stream.push({ type: "turn_start" });
-			turnOpen = true;
-		};
 		// Whether a reply of this run has come back: the run's first request, the one its route was chosen for, opens no
 		// turn a gate may hand to another run ({@link AgentModelCall.turnBoundary}).
 		let answeredInRun = false;
@@ -1769,6 +1839,11 @@ async function runLoopBody(
 		// output limit, the forced turn of a soft tool requirement, the nudge after a tool call leaked as text. Input the
 		// boundary folds in (a steer, an aside) joins that request and does not make it a new turn.
 		let continuesTurn = false;
+		const openTurn = () => {
+			if (turnOpen) return;
+			stream.push({ type: "turn_start" });
+			turnOpen = true;
+		};
 		// A trailing assistant message with unpaired tool calls: the harness
 		// stripped the failed/aborted results so this run re-executes the calls
 		// (AgentSession.retry's tool replay). Run them before the first model
@@ -1802,9 +1877,11 @@ async function runLoopBody(
 			);
 			await emitTurnEnd(stream, currentContext, resumeTail, executionResult.toolResults, config, signal, {
 				willContinue: routeStop === undefined && !isDeadlineExceeded(config.deadline),
+				unresolvedToolCallIds: executionResult.unresolvedToolCallIds,
 				...(resumeContextMessage ? { additionalMessages: [resumeContextMessage] } : {}),
 			});
 			turnOpen = false;
+			deliveryLaps.lap("resumedToolsMs");
 			// A tool hook may mark its completed result as terminal (e.g. subagent
 			// yield) — same stop-before-next-model-call rule as the main loop — and the
 			// host may end the run at this turn (`endsRunAfterTurn`).
@@ -1814,6 +1891,12 @@ async function runLoopBody(
 			}
 		}
 
+		// Whether a model call is owed apart from dequeued input: the run opened on
+		// input to answer, or the last turn left work for another call. When an
+		// abort sends dequeued input back to its host, this decides whether the run
+		// still makes the call that ends aborted.
+		const lastMessage = currentContext.messages.at(-1);
+		modelCallOwed = lastMessage !== undefined && lastMessage.role !== "assistant";
 		if (routeStop) {
 			// The route stop's ending, where the run would send its first request: its input is recorded and nothing
 			// is sent. The run's end carries the stop, so the caller that started the run reads its code (a retryable
@@ -1827,8 +1910,8 @@ async function runLoopBody(
 				for (const queue of ["getSteeringMessages", "getFollowUpMessages"] as const) {
 					for (;;) {
 						const batch = signal?.aborted ? [] : ((await config[queue]?.(signal)) ?? []);
-						// A batch already taken: a host whose poll does not dequeue what it returns.
-						if (batch.length === 0 || batch.every(message => queued.includes(message))) break;
+						// An empty batch, or one already taken (a host whose poll does not dequeue what it returns), ends the drain.
+						if (batch.every(message => queued.includes(message))) break;
 						queued.push(...dequeued(batch));
 					}
 				}
@@ -1870,7 +1953,12 @@ async function runLoopBody(
 				// Park at the turn boundary while the process-wide pause gate is
 				// engaged (host /pause). An external abort releases the park so a
 				// cancelled run still unwinds while everything else stays frozen.
-				if (agentPauseGate.paused) await waitForProcessPause(config, signal);
+				if (agentPauseGate.paused) {
+					await waitForProcessPause(config, signal);
+					deliveryLaps?.lap("pausedMs");
+				}
+				let laps = deliveryLaps;
+				deliveryLaps = undefined;
 				// An abort that ends the park, or lands while the boundary dequeued
 				// input, leaves the run as an abort before that dequeue would have:
 				// the input goes back to its host, and only owed work still gets the
@@ -1949,8 +2037,13 @@ async function runLoopBody(
 				let gateResult: AgentPreModelCallResult;
 				// The hidden reminder of a turn that takes no tool call, added for this request.
 				let toolFreeReminder: AgentMessage | undefined;
-				const emitTurnInputs = (forProvider?: boolean) =>
-					emitInputs(
+				const emitTurnInputs = (forProvider?: boolean) => {
+					if (laps) {
+						laps.lap("requestSetupMs");
+						logger.debug("Input reached its model request", { count: turnMessages.length, ...laps.record() });
+						laps = undefined;
+					}
+					return emitInputs(
 						recordedInput(
 							signal?.aborted
 								? turnMessages.filter(message => !config.isUndeliveredQueuedMessage?.(message))
@@ -1959,6 +2052,7 @@ async function runLoopBody(
 						replacements === undefined ? prepareTurnInputs(turnMessages, replay) : replacements,
 						forProvider,
 					);
+				};
 				const recordTurnInputs = async () => {
 					if (signal?.aborted) {
 						emitTurnInputs();
@@ -1984,6 +2078,7 @@ async function runLoopBody(
 					if (!preparations?.length && !hasPendingAside) {
 						config.onModelCallSystemPrompt?.(currentContext.systemPrompt);
 					}
+					laps?.lap("syncContextMs");
 					if (signal?.aborted && (await endAbortedBeforeModel(turnMessages, turnOpen))) return;
 					if (preparations?.length) {
 						staged = await composeStagedTurnInput(config, turnMessages, preparations, undefined, signal, true);
@@ -2023,6 +2118,7 @@ async function runLoopBody(
 							directive === undefined || isSoftToolRequirement(directive) ? undefined : directive;
 						softRequiredTool = softReq?.toolName;
 						softSatisfies = softReq?.satisfies;
+						softUnsatisfiedNotice = softReq?.unsatisfiedNotice;
 						const softRequirementId = softRequirementState.id;
 						if (softReq !== undefined) {
 							if (softReq.id !== softRequirementId) {
@@ -2049,13 +2145,13 @@ async function runLoopBody(
 						turnToolChoice = choice;
 						toolFreeContinuation = false;
 						config.onToolFreeTurn?.(toolFreeTurn);
-						if (toolFreeTurn && !asksForNoToolCall(currentContext.messages)) {
-							toolFreeReminder = createAdditionalContextMessage(toolFreeTurnPrompt);
-							currentContext.messages.push(toolFreeReminder);
-							newMessages.push(toolFreeReminder);
-							turnMessages.push(toolFreeReminder);
-						}
 						directiveResolvedForTurn = true;
+					}
+					// Prepared input may have a private provider history: stage the reminder with that input, not only
+					// with the live transcript. A stale preview can rebuild this request without resolving its directive.
+					if (toolFreeTurn && !asksForNoToolCall(callContext.messages)) {
+						toolFreeReminder = createAdditionalContextMessage(toolFreeTurnPrompt);
+						addCallInput(toolFreeReminder);
 					}
 					if (unacceptedReminders) {
 						for (const reminder of unacceptedReminders) addCallInput(reminder);
@@ -2125,6 +2221,7 @@ async function runLoopBody(
 							model: preparedProviderCall.model,
 							turnBoundary,
 						})) || undefined;
+					laps?.lap("beforeModelCallMs");
 				} catch (error) {
 					if (
 						signal?.aborted &&
@@ -2163,7 +2260,14 @@ async function runLoopBody(
 					// The request was not sent: its reminder stays out of the history, where the next request, one with
 					// tools or this turn sent again with a reminder of its own, would carry it.
 					if (toolFreeReminder) {
-						for (const list of [currentContext.messages, newMessages, turnMessages]) {
+						for (const list of [
+							currentContext.messages,
+							newMessages,
+							turnMessages,
+							callContext.messages,
+							stagedMessages,
+						]) {
+							if (!list) continue;
 							const index = list.lastIndexOf(toolFreeReminder);
 							if (index !== -1) list.splice(index, 1);
 						}
@@ -2471,14 +2575,16 @@ async function runLoopBody(
 						(scopedAbort ? buildToolCallAbortMessages(message, scopedAbort) : undefined);
 					const toolResults: ToolResultMessage[] = [];
 					for (const toolCall of toolCalls) {
-						// The per-tool label is omp's own (a tool-scoped abort: a steering
-						// rule, an interrupt), so the model sees it. `message.errorMessage`
-						// is the provider's and goes only to `details` — quoting a refusal
-						// into the model's view got the next turn refused too.
-						const result = createAbortedToolResult(toolCall, stream, message.stopReason, {
-							localReason: toolCallAbortMessages?.[toolCall.id],
-							upstreamError: message.errorMessage,
-						});
+						const result = createAbortedToolResult(
+							toolCall,
+							stream,
+							message.stopReason,
+							{
+								localReason: toolCallAbortMessages?.[toolCall.id],
+								upstreamError: message.errorMessage,
+							},
+							config.transformToolResult,
+						);
 						currentContext.messages.push(result);
 						newMessages.push(result);
 						toolResults.push(result);
@@ -2547,13 +2653,9 @@ async function runLoopBody(
 
 				const toolResults: ToolResultMessage[] = [];
 				const additionalMessages: AgentMessage[] = [];
+				let unresolvedToolCallIds: string[] | undefined;
 				if (softNonCompliant && softRequiredTool !== undefined) {
 					SpeculativeOperationCoordinator.discardForMessage(message, "soft tool requirement deferred execution");
-					if (softRequirementState.escalations >= MAX_SOFT_TOOL_ESCALATIONS) {
-						throw new Error(
-							`Soft tool requirement '${softRequiredTool}' was not satisfied after ${MAX_SOFT_TOOL_ESCALATIONS} forced turns; aborting to avoid an unbounded force loop.`,
-						);
-					}
 					// A soft-required tool is pending but the model called something else
 					// (or yielded). Do NOT execute the detour — pair each call with a
 					// skipped result and force the required tool next turn. This is the
@@ -2561,9 +2663,23 @@ async function runLoopBody(
 					// reminder pays no message-cache invalidation. Re-engage so the loop
 					// never yields while the requirement is unmet.
 					for (const toolCall of toolCalls) {
-						const result = createAbortedToolResult(toolCall, stream, "skipped", {
-							localReason: `Not executed: call the \`${softRequiredTool}\` tool to resolve the pending action before using other tools.`,
-						});
+						// A call to the required tool that fails `satisfies` already did what the
+						// generic notice asks; give it the host's notice naming the invocation needed.
+						const wrongInvocationNotice =
+							toolCall.name === softRequiredTool && softSatisfies?.(toolCall) === false
+								? softUnsatisfiedNotice?.(toolCall)
+								: undefined;
+						const result = createAbortedToolResult(
+							toolCall,
+							stream,
+							"skipped",
+							{
+								localReason:
+									wrongInvocationNotice ??
+									`Not executed: call the \`${softRequiredTool}\` tool to resolve the pending action before using other tools.`,
+							},
+							config.transformToolResult,
+						);
 						currentContext.messages.push(result);
 						newMessages.push(result);
 						toolResults.push(result);
@@ -2572,6 +2688,14 @@ async function runLoopBody(
 							toolName: toolCall.name,
 							status: "skipped",
 						});
+					}
+					// Abort only after pairing the calls: a retry continues from this
+					// transcript, and `agentLoopContinue` executes an unanswered tool-call
+					// tail, which would run the calls the gate just refused.
+					if (softRequirementState.escalations >= MAX_SOFT_TOOL_ESCALATIONS) {
+						throw new AgentLoopError(
+							`Soft tool requirement '${softRequiredTool}' was not satisfied after ${MAX_SOFT_TOOL_ESCALATIONS} forced turns; aborting to avoid an unbounded force loop.`,
+						);
 					}
 					softRequirementState.forcedToolChoice = { type: "tool", name: softRequiredTool };
 					softRequirementState.escalations++;
@@ -2590,6 +2714,7 @@ async function runLoopBody(
 						preparedProviderCall.liveSteering?.accepted,
 					);
 					toolResults.push(...executionResult.toolResults);
+					unresolvedToolCallIds = executionResult.unresolvedToolCallIds;
 					// A call that began executing is progress; one a hook blocked or that failed to prepare is not.
 					if (executionResult.executionStarted) cutToolCallContinuations = 0;
 
@@ -2608,15 +2733,19 @@ async function runLoopBody(
 					SpeculativeOperationCoordinator.discardForMessage(
 						message,
 						deadlinePassed ? "deadline exceeded before dispatch" : "final message was not runnable",
-						deadlinePassed ? "aborted" : "discarded",
 					);
 					// Turn ended on a non-runnable reason (`length` truncation), took no tool calls, or the deadline
 					// was exceeded but left toolCall blocks behind. pair each with a placeholder result.
 					const skipReason = deadlinePassed ? "aborted" : message.stopReason === "length" ? "length" : "skipped";
-					// omp's own reason, so the model sees it.
 					const skipText = deadlinePassed ? { localReason: "Deadline exceeded" } : undefined;
 					for (const toolCall of toolCalls) {
-						const result = createAbortedToolResult(toolCall, stream, skipReason, skipText);
+						const result = createAbortedToolResult(
+							toolCall,
+							stream,
+							skipReason,
+							skipText,
+							config.transformToolResult,
+						);
 						currentContext.messages.push(result);
 						newMessages.push(result);
 						toolResults.push(result);
@@ -2722,6 +2851,7 @@ async function runLoopBody(
 				await emitTurnEnd(stream, currentContext, message, toolResults, config, signal, {
 					additionalMessages,
 					willContinue: hasMoreToolCalls && !isDeadlineExceeded(config.deadline),
+					unresolvedToolCallIds,
 				});
 				turnOpen = false;
 
@@ -2756,12 +2886,16 @@ async function runLoopBody(
 					// for the next boundary (or is steered into that response).
 					pendingMessages = live;
 				} else {
+					const steeringLaps = new Laps();
 					const steering = signal?.aborted
 						? []
 						: [...live, ...dequeued((await config.getSteeringMessages?.(signal)) || [])];
+					steeringLaps.lap("steeringMs");
+					if (steering.length > 0) deliveryLaps = steeringLaps;
 					if (hasMoreToolCalls) {
 						// Mid-work: fold any non-interrupting asides into the next turn alongside steering.
 						const asides = signal?.aborted ? [] : resolveAsides(await config.getAsideMessages?.("work"));
+						steeringLaps.lap("asidesMs");
 						pendingMessages = asides.length > 0 ? [...steering, ...asides] : steering;
 					} else {
 						// Stop boundary: only steering (live user input) forces another turn here. Leave
@@ -2778,7 +2912,9 @@ async function runLoopBody(
 			}
 
 			// Agent would stop here. Drain non-interrupting asides + follow-up messages.
+			const yieldLaps = new Laps();
 			await config.onBeforeYield?.();
+			yieldLaps.lap("beforeYieldMs");
 
 			if (isDeadlineExceeded(config.deadline)) {
 				endAgentStream(stream, newMessages, telemetry, stepCounter.count);
@@ -2789,11 +2925,21 @@ async function runLoopBody(
 			// above and this yield point (e.g. queued while onBeforeYield ran). Without
 			// this poll it would strand in the queue until the next manual prompt.
 			const lateSteering = signal?.aborted ? [] : dequeued((await config.getSteeringMessages?.(signal)) || []);
+			yieldLaps.lap("steeringMs");
 			const asideMessages = signal?.aborted ? [] : resolveAsides(await config.getAsideMessages?.("stop"));
-			const followUpMessages = signal?.aborted ? [] : dequeued((await config.getFollowUpMessages?.(signal)) || []);
+			yieldLaps.lap("asidesMs");
+			let followUpMessages: AgentMessage[];
+			try {
+				followUpMessages = signal?.aborted ? [] : dequeued((await config.getFollowUpMessages?.(signal)) || []);
+			} catch (error) {
+				discardAsides(asideMessages, toError(error));
+				throw error;
+			}
+			yieldLaps.lap("followUpMs");
 			if (lateSteering.length > 0 || asideMessages.length > 0 || followUpMessages.length > 0) {
 				// Set as pending so the inner loop processes them before stopping.
 				pendingMessages = [...lateSteering, ...asideMessages, ...followUpMessages];
+				if (lateSteering.length > 0 || followUpMessages.length > 0) deliveryLaps = yieldLaps;
 				continue;
 			}
 
@@ -2845,8 +2991,8 @@ interface PreparedProviderCall {
 	/** Steering source offered to the provider for this call. */
 	liveSteering?: LiveSteeringChannel;
 	/**
-	 * Records this call's per-call messages as the previous main request's; called as the provider reports its
-	 * response to the request (its `onResponse`), so a request stopped before it reached the provider is no record.
+	 * Records this call's per-call messages once the provider answers the request (`onResponse`), or a legacy
+	 * stream function supplies equivalent response evidence. A transport's local send notification is not enough.
 	 */
 	perCallMessagesSent?: () => void;
 }
@@ -2861,6 +3007,7 @@ function recordPreparedProviderCall(
 	if (config.capturePreparedModelCall) stamp?.();
 	else config.onModelCallSystemPrompt?.(systemPrompt);
 	if (call.context.tools) config.sentToolDefinitions?.record(call.context.tools);
+	if (call.context.inactiveTools) config.sentToolDefinitions?.record(call.context.inactiveTools);
 }
 
 /**
@@ -2923,7 +3070,10 @@ function openLiveSteering(
 			const transformed = config.transformContext
 				? await config.transformContext(messages, bound(signal))
 				: messages;
-			const converted = normalizeMessagesForProvider(await config.convertToLlm(transformed), prepared.model);
+			const converted = normalizeMessagesForProvider(
+				await config.convertToLlm(transformed, prepared.model),
+				prepared.model,
+			);
 			if (preparations?.some(({ initial }) => !initial.isCurrent())) return undefined;
 			const userMessages: UserMessage[] = [];
 			for (const message of converted) {
@@ -2947,6 +3097,8 @@ async function prepareProviderCall(
 	modelState?: PreparedInputDelivery["modelState"],
 	model = config.getModel?.() ?? config.model,
 ): Promise<PreparedProviderCall> {
+	// Read with the model: a host prompt rebuild can flip pruning during the awaits below.
+	const pruneToolDescriptions = config.getPruneToolDescriptions?.() ?? !!config.pruneToolDescriptions;
 	// Capture the model and its request settings together before `transformContext` (the `context` hook): a switch made
 	// inside the hook applies to the next request as a whole instead of pairing the new settings with the old model.
 	// `model` is the parameter: the run's route when the caller passes it, else the agent's model read at the call.
@@ -2961,30 +3113,32 @@ async function prepareProviderCall(
 		messages = await config.transformContext(messages, signal);
 	}
 
-	const llmMessages = await config.convertToLlm(messages);
+	const llmMessages = await config.convertToLlm(messages, model);
 	const normalizedMessages = normalizeMessagesForProvider(llmMessages, model);
 	const ownedDialect: Dialect | undefined =
 		(config.getDialect ? config.getDialect(model) : config.dialect) ?? resolveOwnedDialectFromEnv(Bun.env.PI_DIALECT);
-	const pruneToolDescriptions = !!config.pruneToolDescriptions && !ownedDialect;
+	const toolOptions: NormalizeToolsOptions = {
+		injectIntent: !!config.intentTracing,
+		intentDescription: config.intentDescription,
+		pruneDescriptions: pruneToolDescriptions && !ownedDialect,
+		inheritedDescriptions: config.inheritedToolDescriptions,
+	};
 	let llmContext: Context;
 	const appendOnlyContext = modelState ? modelState.appendOnlyContext : config.appendOnlyContext;
 	let retainedMessages = 0;
 	if (appendOnlyContext) {
 		retainedMessages = appendOnlyContext.syncMessages(normalizedMessages);
 		llmContext = appendOnlyContext.build(context, {
-			intentTracing: !!config.intentTracing,
-			intentDescription: config.intentDescription,
-			pruneToolDescriptions,
+			intentTracing: toolOptions.injectIntent,
+			intentDescription: toolOptions.intentDescription,
+			pruneToolDescriptions: toolOptions.pruneDescriptions,
+			inheritedToolDescriptions: toolOptions.inheritedDescriptions,
 		});
 	} else {
 		llmContext = {
 			systemPrompt: context.systemPrompt,
 			messages: normalizedMessages,
-			tools: normalizeTools(context.tools, {
-				injectIntent: !!config.intentTracing,
-				intentDescription: config.intentDescription,
-				pruneDescriptions: pruneToolDescriptions,
-			}),
+			tools: normalizeTools(context.tools, toolOptions),
 		};
 	}
 	// After the append-only log, which keeps the object it first synced for each byte-stable position: a repeated
@@ -3009,10 +3163,14 @@ async function prepareProviderCall(
 		llmContext.messages[i] = requestMessage;
 	}
 	// Before the transform too, so a request-size clamp in it measures the withdrawn definitions the provider
-	// re-declares; recomputed below against what the transform returns.
-	if (config.sentToolDefinitions) llmContext = config.sentToolDefinitions.withInactiveTools(llmContext);
+	// re-declares; recomputed below against what the transform returns. Standby tools are normalized like
+	// `tools`, so a standby tool's definition matches the one it is sent with once active.
+	if (config.sentToolDefinitions) {
+		const standbyTools = normalizeTools(context.standbyTools, toolOptions);
+		llmContext = config.sentToolDefinitions.withInactiveTools(llmContext, standbyTools);
+	}
 	if (config.transformProviderContext) {
-		llmContext = await config.transformProviderContext(llmContext, model);
+		llmContext = await config.transformProviderContext(llmContext, model, signal);
 	}
 
 	let promptToolWireTools: Context["tools"];
@@ -3027,8 +3185,12 @@ async function prepareProviderCall(
 	}
 	// After `transformProviderContext`, so the recorded definitions are exactly what the provider receives.
 	if (config.sentToolDefinitions) {
-		if (!deferDeclarations && llmContext.tools) config.sentToolDefinitions.record(llmContext.tools);
-		llmContext = config.sentToolDefinitions.withInactiveTools(llmContext);
+		if (!deferDeclarations) {
+			if (llmContext.tools) config.sentToolDefinitions.record(llmContext.tools);
+			if (llmContext.inactiveTools) config.sentToolDefinitions.record(llmContext.inactiveTools);
+		}
+		// The transformed standby definitions, when no request has declared tools yet.
+		llmContext = config.sentToolDefinitions.withInactiveTools(llmContext, llmContext.inactiveTools);
 	}
 	if (context.replaceSystemPromptPrefix) llmContext.replaceSystemPromptPrefix = true;
 	return {
@@ -3108,7 +3270,11 @@ async function streamAssistantResponse(
 			: providerAbortSignals.length === 1
 				? providerAbortSignals[0]!
 				: AbortSignal.any(providerAbortSignals);
-	const requestApiKey = (config.getApiKey ? await config.getApiKey(model) : undefined) ?? config.apiKey;
+	// The credential is chosen for the tier this request will ask for.
+	const requestApiKey = withRequestServiceTier(
+		(config.getApiKey ? await config.getApiKey(model) : undefined) ?? config.apiKey,
+		effectiveServiceTier,
+	);
 	let resolvedCredential: ApiKeyResolution;
 	const resolvedApiKey = await resolveApiKeyOnce(requestApiKey, finalRequestSignal, resolved => {
 		resolvedCredential = resolved;
@@ -3159,27 +3325,31 @@ async function streamAssistantResponse(
 			systemPrompt: llmContext.systemPrompt,
 			messages: llmContext.messages,
 		},
-		authKind: classifyTelemetryAuthKind(resolvedCredential ?? resolvedApiKey),
+		authKind: telemetry ? classifyTelemetryAuthKind(resolvedCredential ?? resolvedApiKey) : undefined,
 	});
-	if (thinking) chatSpan?.setAttribute(OmpGenAIAttr.RequestReasoningEffort, reasoning ?? "");
 	// The provider may rotate credentials mid-request; record the one it sent last.
 	const telemetryApiKey = trackTelemetryAuthKind(chatSpan, apiKey);
+	if (thinking) chatSpan?.setAttribute(OmpGenAIAttr.RequestReasoningEffort, reasoning ?? "");
 
 	// Wrap the user-supplied onResponse so we always observe response headers
 	// for telemetry (`ChatUsageEvent.headers`, gateway auto-detection) without
-	// stealing them from the configured hook. A response also makes this request
-	// the one the next request compares its per-call messages with: only a request
-	// the provider answered can have left them in its cache. One stopped before it
-	// reached the provider sends nothing: a stream function's own gate (a spend cap
-	// or a model check as the request goes out), or an abort while the provider
-	// still builds the request (its payload hook, image preparation), which comes
-	// after the dispatch hook (`beforeDispatch`) has run.
+	// stealing them from the configured hook. Only a provider answer makes this
+	// request the previous one for per-call messages: a dispatch notification
+	// can precede an abort during payload preparation or an async fetch rejection
+	// before the request reaches the provider.
 	let capturedHeaders: Readonly<Record<string, string>> | undefined;
+	let recordSent = providerCall.perCallMessagesSent;
+	const recordPerCallMessagesSent = recordSent
+		? () => {
+				const record = recordSent;
+				recordSent = undefined;
+				record?.();
+			}
+		: undefined;
 	const userOnResponse = config.onResponse;
-	const perCallMessagesSent = providerCall.perCallMessagesSent;
 	const captureOnResponse: AgentLoopConfig["onResponse"] = (response, modelInfo) => {
 		capturedHeaders = response.headers;
-		perCallMessagesSent?.();
+		if (response.metadata?.phase !== "handshake") recordPerCallMessagesSent?.();
 		return userOnResponse?.(response, modelInfo);
 	};
 
@@ -3201,7 +3371,8 @@ async function streamAssistantResponse(
 	}[] = [];
 	const userCursorOnToolResult = config.cursorOnToolResult;
 	const collectCursorToolResult: AgentLoopConfig["cursorOnToolResult"] = userCursorOnToolResult
-		? async result => {
+		? async rawResult => {
+				const result = transformToolResultMessage(rawResult, config.transformToolResult, config.sanitizeToolText);
 				const superseded = cursorToolResults.findIndex(entry => entry.result.toolCallId === result.toolCallId);
 				if (superseded >= 0) cursorToolResults.splice(superseded, 1);
 				// Read before the transform, which may return a message without it.
@@ -3211,8 +3382,12 @@ async function streamAssistantResponse(
 				cursorToolResults.push(entry);
 				try {
 					const settled = await userCursorOnToolResult(result);
-					if (settled) entry.result = settled;
-					return settled;
+					entry.result = transformToolResultMessage(
+						settled ?? result,
+						config.transformToolResult,
+						config.sanitizeToolText,
+					);
+					return settled ? entry.result : settled;
 				} finally {
 					settle();
 				}
@@ -3243,10 +3418,8 @@ async function streamAssistantResponse(
 	// provider. Holding here covers those awaits and the retries the stream
 	// layer dispatches itself (re-sample, rotated credential). The caller's
 	// own hold is asked again after each wait on the gate, so what it checks
-	// is checked after the pause rather than before it. Past every hold the
-	// provider sends; the request becomes the one the next request compares
-	// its per-call messages with only once the provider answers it
-	// (`captureOnResponse` above), not here.
+	// is checked after the pause rather than before it. Passing the hold does
+	// not settle per-call messages; the provider's answer does that.
 	const callerHold = config.beforeDispatch;
 	const beforeDispatch: DispatchHold = async () => {
 		for (;;) {
@@ -3267,9 +3440,18 @@ async function streamAssistantResponse(
 	// the request.
 	beforeDispatch.isClosed = () =>
 		agentPauseGate.paused || finalRequestSignal?.aborted === true || callerHold?.isClosed?.() === true;
+	// Keep the caller's transport observer separate from response-backed per-call settlement.
+	if (callerHold?.onDispatch) {
+		beforeDispatch.onDispatch = sentAt => {
+			callerHold?.onDispatch?.(sentAt);
+		};
+	}
 
 	try {
 		return await runInActiveSpan(chatSpan, async () => {
+			if (model.api === "cursor-agent" && !config.cursorExecHandlers && config.loadCursorExecHandlers) {
+				config.cursorExecHandlers = await config.loadCursorExecHandlers();
+			}
 			let response = await streamFunction(model, llmContext, {
 				...config,
 				apiKey: telemetryApiKey,
@@ -3336,11 +3518,7 @@ async function streamAssistantResponse(
 					? config.speculativeToolExecution
 					: undefined;
 			const speculationCoordinator = speculationConfig
-				? new SpeculativeOperationCoordinator(speculationConfig, {
-						context,
-						loopConfig: config,
-						signal: requestSignal,
-					})
+				? new SpeculativeOperationCoordinator(speculationConfig)
 				: undefined;
 			const speculationPlansFromStream =
 				!config.transformAssistantMessage || config.transformAssistantMessagePreservesToolCalls === true;
@@ -3355,7 +3533,7 @@ async function streamAssistantResponse(
 				} catch {
 					// Provider cancellation failures cannot change the committed aborted message.
 				}
-				await speculationCoordinator?.discardAll("run aborted", "aborted");
+				await speculationCoordinator?.close("run aborted");
 				speculationSettled = true;
 				const aborted = emitAbortedAssistantMessage(
 					partialMessage,
@@ -3404,9 +3582,31 @@ async function streamAssistantResponse(
 					}
 
 					const event = next.value;
+					// Legacy stream functions may report only a response. Start markers alone prove no send.
+					if (
+						recordSent &&
+						(((event.type === "text_delta" ||
+							event.type === "thinking_delta" ||
+							event.type === "toolcall_delta") &&
+							event.delta.length > 0) ||
+							((event.type === "text_end" || event.type === "thinking_end") && event.content.length > 0) ||
+							event.type === "image_end" ||
+							event.type === "toolcall_end")
+					) {
+						recordPerCallMessagesSent?.();
+					}
 					if (event.type === "done" || event.type === "error") {
+						const received = await response.result();
+						if (
+							recordSent &&
+							event.type === "done" &&
+							received.stopReason !== "error" &&
+							received.stopReason !== "aborted"
+						) {
+							recordPerCallMessagesSent?.();
+						}
 						let finalMessage = recoverTransientErrorToolTurn(
-							retainCompletedToolCalls(await response.result(), completedToolCallIds),
+							retainCompletedToolCalls(received, completedToolCallIds),
 							context.tools ?? [],
 						);
 						if (harmonyMitigationEnabled) {
@@ -3427,16 +3627,7 @@ async function streamAssistantResponse(
 							}
 						}
 						finalMessage = snapshotAssistantMessage(finalMessage);
-						// Unhealed DSML markup must not reach history, including reasoning
-						// and turns with a valid structured call. Only a failed text-only
-						// call needs the recovery nudge.
-						if (dsmlLeakRecoveryEnabled) {
-							const hasToolCall = finalMessage.content.some(block => block.type === "toolCall");
-							const removed = removeDsmlToolMarkupLeak(finalMessage);
-							if (removed && finalMessage.stopReason === "stop" && !hasToolCall) {
-								dsmlLeakMessages.add(finalMessage);
-							}
-						}
+						if (dsmlLeakRecoveryEnabled && removeDsmlLeak(finalMessage)) dsmlLeakMessages.add(finalMessage);
 						// Expand inline macros (and any other registered rewrite) on the
 						// finalized message before it reaches the context, the UI, or tool
 						// dispatch — so a single mutation is the source of truth for all three.
@@ -3445,8 +3636,8 @@ async function streamAssistantResponse(
 						}
 						// A pre-dispatch hook may request approval or change external state, so
 						// do not run it until the outer loop has established this tool turn can
-						// actually dispatch. The same gate keeps host-deferred speculation from
-						// being released for truncated, expired, or soft-tool-rejected turns.
+						// actually dispatch. The same gate keeps stream sessions from reaching
+						// dispatch for truncated, expired, or soft-tool-rejected turns.
 						const finalToolCallsCanDispatch =
 							!requestSignal?.aborted &&
 							(canDispatchFinalToolCalls?.(finalMessage) ??
@@ -3461,20 +3652,11 @@ async function streamAssistantResponse(
 						}
 						if (speculationCoordinator) {
 							if (!finalToolCallsCanDispatch || !preparedDispatch) {
-								await speculationCoordinator.discardAll(
-									"final message cannot reach tool dispatch",
-									requestSignal?.aborted ? "aborted" : "discarded",
-								);
+								await speculationCoordinator.close("final message cannot reach tool dispatch");
 							} else {
 								await speculationCoordinator.reconcileFinalCalls(
-									await speculativeFinalCalls(
-										finalMessage,
-										preparedDispatch,
-										config.transformToolCallArguments,
-										speculationCoordinator,
-									),
+									speculativeFinalCalls(finalMessage, preparedDispatch, config.transformToolCallArguments),
 								);
-								await speculationCoordinator.finalizeAdmissions();
 								speculationCoordinator.attach(finalMessage);
 							}
 						}
@@ -3585,11 +3767,10 @@ async function streamAssistantResponse(
 						case "toolcall_end":
 							if (partialMessage) {
 								if (event.type === "toolcall_start" && speculationCoordinator && speculationPlansFromStream) {
-									// Stream sessions plan from pre-transform arguments, exactly like
-									// direct candidates (see admitFinalized below): with a transformer
-									// that may rewrite calls, the authoritative call may differ, so any
-									// speculative work started from the original would be phantom I/O.
-									speculationCoordinator.register(event.contentIndex);
+									// Stream sessions plan from pre-transform arguments: with a
+									// transformer that may rewrite calls, the authoritative call may
+									// differ, so any speculative work started from the original would
+									// be phantom I/O.
 									const toolCall = event.partial.content[event.contentIndex];
 									if (toolCall?.type === "toolCall") {
 										const tool = context.tools?.find(candidate => candidate.name === toolCall.name);
@@ -3681,14 +3862,6 @@ async function streamAssistantResponse(
 									message: messageSnapshot,
 								});
 							}
-							if (
-								event.type === "toolcall_end" &&
-								speculationCoordinator &&
-								speculationConfig &&
-								speculationPlansFromStream
-							) {
-								speculationCoordinator.admitFinalized(context, event.toolCall, config, requestSignal);
-							}
 							break;
 					}
 				}
@@ -3696,14 +3869,18 @@ async function streamAssistantResponse(
 				detachAbortListener?.();
 				cancelArgStreams();
 				if (!providerStreamSettled) {
-					await speculationCoordinator?.discardAll("provider stream failed", "aborted");
+					await speculationCoordinator?.close("provider stream failed");
 					speculationSettled = true;
 				}
 			}
 
 			try {
+				const received = await response.result();
+				if (recordSent && received.stopReason !== "error" && received.stopReason !== "aborted") {
+					recordPerCallMessagesSent?.();
+				}
 				let trailing = recoverTransientErrorToolTurn(
-					retainCompletedToolCalls(await response.result(), completedToolCallIds),
+					retainCompletedToolCalls(received, completedToolCallIds),
 					context.tools ?? [],
 				);
 				if (harmonyMitigationEnabled) {
@@ -3723,10 +3900,12 @@ async function streamAssistantResponse(
 						throw new HarmonyLeakInterruption(detection, removed, recovered);
 					}
 				}
+				const dsmlLeakNudge = dsmlLeakRecoveryEnabled && removeDsmlLeak(trailing);
 				if (config.transformAssistantMessage) {
 					await config.transformAssistantMessage(trailing, requestSignal);
 				}
 				trailing = snapshotAssistantMessage(trailing);
+				if (dsmlLeakNudge) dsmlLeakMessages.add(trailing);
 				const finalToolCallsCanDispatch =
 					!requestSignal?.aborted &&
 					(canDispatchFinalToolCalls?.(trailing) ??
@@ -3741,20 +3920,11 @@ async function streamAssistantResponse(
 				}
 				if (speculationCoordinator) {
 					if (!finalToolCallsCanDispatch || !preparedDispatch) {
-						await speculationCoordinator.discardAll(
-							"final message cannot reach tool dispatch",
-							requestSignal?.aborted ? "aborted" : "discarded",
-						);
+						await speculationCoordinator.close("final message cannot reach tool dispatch");
 					} else {
 						await speculationCoordinator.reconcileFinalCalls(
-							await speculativeFinalCalls(
-								trailing,
-								preparedDispatch,
-								config.transformToolCallArguments,
-								speculationCoordinator,
-							),
+							speculativeFinalCalls(trailing, preparedDispatch, config.transformToolCallArguments),
 						);
-						await speculationCoordinator.finalizeAdmissions();
 						speculationCoordinator.attach(trailing);
 					}
 				}
@@ -3772,7 +3942,7 @@ async function streamAssistantResponse(
 				return trailing;
 			} catch (error) {
 				if (!speculationSettled) {
-					await speculationCoordinator?.discardAll("provider stream finalization failed", "aborted");
+					await speculationCoordinator?.close("provider stream finalization failed");
 				}
 				throw error;
 			}
@@ -3981,19 +4151,29 @@ interface PreparedToolCall {
 	 */
 	additionalContext?: string;
 	/** Transformed args shared by final reconciliation and eventual dispatch. */
-	executionArgs?: Record<string, unknown>;
+	rewrittenArgs?: Record<string, unknown>;
 	/** Transform failure retained for execution's scheduled error result. */
-	transformError?: unknown;
+	transformError?: { error: unknown };
 	validationErrorMessage?: string;
 	blocked?: boolean;
 	blockReason?: string;
 	prepareError?: unknown;
-	/** The call's execution deadline from `beforeToolCall`, already validated. */
+	/** The call's validated execution deadline from `beforeToolCall`. */
 	deadlineMs?: number;
 }
 
 /** Committed assistant messages whose unhealed DSML tool-call markup was stripped; the loop answers them with a failure nudge. */
 const dsmlLeakMessages = new WeakSet<AssistantMessage>();
+
+/**
+ * Strip unhealed DSML markup from a finalized turn before anything dispatches
+ * or commits it: text, reasoning, and tool-call arguments. Returns whether the
+ * turn was a failed text-only call that needs the recovery nudge.
+ */
+function removeDsmlLeak(message: AssistantMessage): boolean {
+	const hasToolCall = message.content.some(block => block.type === "toolCall");
+	return removeDsmlToolMarkupLeak(message) && message.stopReason === "stop" && !hasToolCall;
+}
 
 /**
  * Prepare results computed in the stream-done branch (before `message_start`/
@@ -4016,10 +4196,11 @@ function resolveToolForCall(
 	return (
 		tools?.find(t => t.name === toolCall.name) ??
 		tools?.find(t => t.customWireName !== undefined && t.customWireName === toolCall.name) ??
-		// Not in the advertised set: let the host route side-transport tools
-		// (e.g. xd:// device mounts) called by their top-level name. It receives
-		// the snapshot searched above, never the agent's live tools, so a
-		// mid-stream roster change cannot widen what this request can reach.
+		// Not in the advertised set: let the host route tools reached through a
+		// side transport (e.g. mounted tool commands run through `bash`) called
+		// by their top-level name. It receives the snapshot searched above, never
+		// the agent's live tools, so a mid-stream roster change cannot widen what
+		// this request can reach.
 		resolveFallbackTool?.(toolCall.name, tools ?? [])
 	);
 }
@@ -4040,9 +4221,10 @@ const MAX_TOOL_NAME_SUGGESTIONS = 3;
  * Both the last `__` and last `_` boundary are tried, so a name that lost only
  * its separator (`…__resolve_library_id`) and one that lost a whole id segment
  * (`…__read`) both recover. `fallbackNames` adds targets the host can route but
- * never advertises (`xd://` device mounts); without them a corrupted device
- * call is the one miss with nothing to suggest, because the capability exists
- * in the session yet appears in no advertised name. Purely advisory: this only
+ * never advertises (tools reached only as mounted tool commands through
+ * `bash`); without them a corrupted command name is the one miss with nothing
+ * to suggest, because the capability exists in the session yet appears in no
+ * advertised name. Purely advisory: this only
  * builds an error string and never selects a tool, so dispatch semantics are
  * unchanged.
  */
@@ -4218,8 +4400,8 @@ async function prepareToolCallDispatch(
 		if (toolCall.type !== "toolCall") continue;
 		if ((toolCall as CursorExecResolvedCarrier)[kCursorExecResolved] === true) continue;
 		const tool = resolveToolForCall(context.tools, toolCall, resolveFallbackTool);
-		// A host fallback accepts aliases (`xd://recall`, a mis-separated MCP
-		// name) that providers reject when replayed as a function-call name.
+		// A host fallback accepts aliases (`recal`, a mis-separated MCP name)
+		// that providers reject when replayed as a function-call name.
 		// Record the call under the resolved tool's canonical name so history,
 		// persistence, and replay agree; custom-wire calls keep their wire name.
 		if (tool && toolCall.name !== tool.name && toolCall.name !== tool.customWireName) {
@@ -4262,14 +4444,14 @@ async function prepareToolCallDispatch(
 				return undefined;
 			}
 		};
-		const effectiveArgs = validate(argsForExecution);
-		if (effectiveArgs === undefined) continue;
-		entry.args = effectiveArgs;
+		const observableArgs = validate(argsForExecution);
+		if (observableArgs === undefined) continue;
+		entry.args = observableArgs;
 		if (!beforeToolCall || !tool) continue;
 		let beforeResult: BeforeToolCallResult | undefined;
 		try {
 			beforeResult = await beforeToolCall(
-				{ assistantMessage, toolCall, tool, args: effectiveArgs, context },
+				{ assistantMessage, toolCall, tool, args: observableArgs, context },
 				signal,
 			);
 		} catch (e) {
@@ -4308,34 +4490,35 @@ async function prepareToolCallDispatch(
  * Omitting a call is deliberate: reconciliation discards its direct candidate
  * and streamed children before final admission can release deferred work.
  */
-function transformedExecutionArgs(
+function rewrittenArgumentsForDispatch(
 	prepared: PreparedToolCall,
 	toolCall: AgentToolCall,
 	transformToolCallArguments: AgentLoopConfig["transformToolCallArguments"],
 ): Record<string, unknown> | undefined {
 	if (prepared.transformError !== undefined) return undefined;
-	if (prepared.executionArgs !== undefined) return prepared.executionArgs;
+	if (prepared.rewrittenArgs !== undefined) return prepared.rewrittenArgs;
 	try {
 		const args = transformToolCallArguments
 			? transformToolCallArguments(prepared.args, toolCall.name)
 			: prepared.args;
-		prepared.executionArgs = args;
+		prepared.rewrittenArgs = args;
 		return args;
 	} catch (error) {
-		prepared.transformError = error;
+		prepared.transformError = { error };
 		return undefined;
 	}
 }
 
-async function speculativeFinalCalls(
+/**
+ * The dispatchable final calls with their execution arguments, for stream
+ * session reconciliation. The transform result is cached on the prepared call,
+ * so dispatch reuses it and a stateful transform runs once per call.
+ */
+function speculativeFinalCalls(
 	assistantMessage: AssistantMessage,
 	preparedDispatch: ReadonlyMap<string, PreparedToolCall>,
 	transformToolCallArguments: AgentLoopConfig["transformToolCallArguments"],
-	speculationCoordinator: SpeculativeOperationCoordinator | undefined,
-): Promise<Map<string, AgentToolCall>> {
-	// Settle admissions first: a slow assessment would otherwise look like a
-	// missing candidate and force a second transform application below.
-	await speculationCoordinator?.settleAdmissions();
+): Map<string, AgentToolCall> {
 	const calls = new Map<string, AgentToolCall>();
 	for (const content of assistantMessage.content) {
 		if (content.type !== "toolCall" || (content as CursorExecResolvedCarrier)[kCursorExecResolved] === true) {
@@ -4350,24 +4533,9 @@ async function speculativeFinalCalls(
 		) {
 			continue;
 		}
-		// Reuse the admission-time transform when the finalized raw call is
-		// unchanged, so a stateful transform runs exactly once end-to-end and
-		// the reconciled path is the path already accessed. Changed raw args
-		// (e.g. a beforeToolCall revision) fall through to a single fresh
-		// transform, leaving the stale candidate for reconciliation to discard.
-		const reused = speculationCoordinator?.directExecutionArgsFor(
-			content.id,
-			content.arguments as Record<string, unknown>,
-		);
-		let executionArgs: Record<string, unknown> | undefined;
-		if (reused !== undefined) {
-			prepared.executionArgs = reused;
-			executionArgs = reused;
-		} else {
-			executionArgs = transformedExecutionArgs(prepared, content, transformToolCallArguments);
-		}
-		if (executionArgs === undefined) continue;
-		calls.set(content.id, { ...content, arguments: executionArgs });
+		const rewrittenArgs = rewrittenArgumentsForDispatch(prepared, content, transformToolCallArguments);
+		if (rewrittenArgs === undefined) continue;
+		calls.set(content.id, { ...content, arguments: rewrittenArgs });
 	}
 	return calls;
 }
@@ -4393,7 +4561,12 @@ async function executeToolCalls(
 	// this batch; it injects at this batch's boundary like queued steering.
 	liveSteering: readonly AgentMessage[],
 	acceptedSteering?: readonly AgentMessage[],
-): Promise<{ toolResults: ToolResultMessage[]; additionalContext?: string; executionStarted: boolean }> {
+): Promise<{
+	toolResults: ToolResultMessage[];
+	additionalContext?: string;
+	unresolvedToolCallIds: string[];
+	executionStarted: boolean;
+}> {
 	const tools = currentContext.tools;
 	const {
 		hasSteeringMessages,
@@ -4404,6 +4577,9 @@ async function executeToolCalls(
 		getToolContext,
 
 		transformToolCallArguments,
+		prepareToolExecutionArguments,
+		transformToolResult,
+		sanitizeToolText,
 		resolveFallbackTool,
 		suggestFallbackToolNames,
 		afterToolCall,
@@ -4419,9 +4595,10 @@ async function executeToolCalls(
 	const emittedToolResults: ToolResultMessage[] = [];
 	const toolCallInfos = toolCalls.map(call => ({ id: call.id, name: call.name }));
 	const batchId = `${assistantMessage.timestamp ?? Date.now()}_${toolCalls[0]?.id ?? "batch"}`;
-	// `interruptMode: "wait"` only spares side-effecting work: interruptible
-	// waits are always cut short, since a pure wait has nothing to finish and
-	// would otherwise sit out its full window with a message already queued.
+	// `interruptMode: "wait"` only spares side-effecting work from steering:
+	// interruptible waits are always cut short, since a pure wait has nothing
+	// to finish and would otherwise sit out its full window with a message
+	// already queued. Peer IRC ignores it (see `checkAsideInterrupts`).
 	const softInterrupts = interruptMode !== "wait";
 	const steeringAbortController = new AbortController();
 	const ircAbortController = new AbortController();
@@ -4472,7 +4649,6 @@ async function executeToolCalls(
 			interruptible = interruptibleMode === true;
 		}
 		const baseSignal = interruptible ? interruptibleSignal : nonInterruptibleSignal;
-		// A deadline aborts this call's signal alone; the clock starts with its execution.
 		const deadline = prepared.deadlineMs === undefined ? undefined : new ToolCallDeadline(prepared.deadlineMs);
 		return {
 			toolCall,
@@ -4483,7 +4659,7 @@ async function executeToolCalls(
 			signal: deadline ? AbortSignal.any([baseSignal, deadline.signal]) : baseSignal,
 			deadline,
 			started: false,
-			/** The tool began executing, or a speculative execution was claimed for it. */
+			/** The tool began executing. */
 			executionStarted: false,
 			result: undefined as AgentToolResult<any> | undefined,
 			isError: false,
@@ -4496,22 +4672,40 @@ async function executeToolCalls(
 			prepareError: prepared.prepareError,
 			preparedContext: prepared.additionalContext,
 			reportedContext: [] as string[],
-			executionArgs: prepared.executionArgs,
+			rewrittenArgs: prepared.rewrittenArgs,
 			transformError: prepared.transformError,
 		};
 	});
+
+	// Every call starts at once. A tool whose result depends on an earlier call's
+	// effect waits for it through `ctx.toolCall.earlierSettled`; effects are
+	// resolved from the prepared (possibly hook-revised) args — raw args only when
+	// validation failed, and those records error out before executing.
+	const earlierCalls: EarlierToolCall[] = records.map(record => ({
+		id: record.toolCall.id,
+		name: record.toolCall.name,
+		tool: record.tool,
+		args: record.args,
+		effect: resolveToolEffect(record.tool, record.args),
+	}));
+	const settled = records.map(() => Promise.withResolvers<void>());
+	const earlierSettled = (index: number, matches: (call: EarlierToolCall) => boolean): Promise<void> | undefined => {
+		const waits: Promise<void>[] = [];
+		for (let earlier = 0; earlier < index; earlier++) {
+			if (matches(earlierCalls[earlier])) waits.push(settled[earlier].promise);
+		}
+		return waits.length === 0 ? undefined : Promise.all(waits).then(() => undefined);
+	};
 
 	// Derive batch readiness from existing dispatch records, not extra participants.
 	const refreshPauseState = (): void => {
 		config.onPauseChange?.(
 			agentPauseGate.paused &&
 				!signal?.aborted &&
-				!speculationCoordinator?.isRunning &&
 				records.some(record => !record.started && !record.skipped && !record.toolResultMessage) &&
 				!records.some(record => record.started && !record.toolResultMessage),
 		);
 	};
-	if (speculationCoordinator) speculationCoordinator.onIdle = refreshPauseState;
 
 	const isToolAborted = (record: (typeof records)[number]): boolean =>
 		signal?.aborted === true ||
@@ -4520,11 +4714,11 @@ async function executeToolCalls(
 	const checkAsideInterrupts = async (): Promise<void> => {
 		// Asides only fire once: an interrupt already recorded on interruptState
 		// must not re-abort, and (unlike steering) never re-consumes a queue.
-		// A completion-triggered record is the exception — it leaves the
-		// cooperative signal down, so keep polling until a peer IRC escalates
-		// (only when soft interrupts are enabled; otherwise nothing is left).
+		// A record that left the cooperative signal down (a completion, or a
+		// steer in "wait" mode) is the exception: keep polling until a peer IRC
+		// escalates.
 		if (signal?.aborted) return;
-		if (interruptState.triggered && (!softInterrupts || steeringSoftController.signal.aborted)) return;
+		if (interruptState.triggered && steeringSoftController.signal.aborted) return;
 		// Peer IRC, queued asides and background completions (finished jobs,
 		// exited supervised processes) hard-abort interruptible waits only;
 		// foreground tools keep running (no partial side effects).
@@ -4546,8 +4740,9 @@ async function executeToolCalls(
 		// batch boundary either way. Detaching ordinary foreground work for it
 		// also cascades: the freshly detached job's own completion re-triggers
 		// this check for the next command, so millisecond-long commands chain
-		// into separate background deliveries (#12869).
-		if (source === "irc" && softInterrupts) steeringSoftController.abort("irc");
+		// into separate background deliveries (#12869). `interruptMode` is the
+		// user's steering preference and does not hold the peer back.
+		if (source === "irc") steeringSoftController.abort("irc");
 	};
 
 	const checkSteering = async (): Promise<void> => {
@@ -4588,7 +4783,8 @@ async function executeToolCalls(
 				steeringAbortController.abort(TOOL_INTERRUPT_ABORT_REASON);
 				if (softInterrupts) steeringSoftController.abort(interruptState.source);
 			}
-			return;
+			// A steer in "wait" mode leaves foreground tools running; a peer IRC still escalates.
+			if (softInterrupts) return;
 		}
 		await checkAsideInterrupts();
 	};
@@ -4634,6 +4830,7 @@ async function executeToolCalls(
 			providerMetadata: result.providerMetadata,
 			isError,
 			...(result.useless && !isError ? { useless: true } : {}),
+			...(result.noop && !isError ? { noop: true } : {}),
 			timestamp: Date.now(),
 		};
 		record.result = result;
@@ -4644,17 +4841,17 @@ async function executeToolCalls(
 	};
 
 	const runTool = async (record: (typeof records)[number], index: number): Promise<void> => {
-		// A pending interrupt preempts not-yet-started interruptible tools,
-		// except receivers that drain the wake with an already-aborted signal.
-		// Non-interruptible work is never skipped, whatever the source: the
-		// expensive part — generating the call — is already paid, the tool
-		// itself is cheap, and a skip only makes the model re-emit the same
-		// call after the steer lands (#10439). The same guarantee is what keeps
-		// a batched `todo`/`write` queued behind an aborted wait alive (#7493)
-		// and lets a subagent's already-emitted terminal `yield` commit when
-		// the parent steers mid-stream (#10645). The steer still injects at the
-		// batch boundary; the cooperative soft signal lets long-running tools
-		// step aside on their own.
+		// An interrupt already pending when the batch starts (live steering)
+		// preempts interruptible tools, except receivers that drain the wake
+		// with an already-aborted signal. Non-interruptible work is never
+		// skipped, whatever the source: the expensive part — generating the
+		// call — is already paid, the tool itself is cheap, and a skip only
+		// makes the model re-emit the same call after the steer lands (#10439).
+		// The same guarantee keeps a batched `todo`/`write` waiting on an
+		// aborted wait alive (#7493) and lets a subagent's already-emitted
+		// terminal `yield` commit when the parent steers mid-stream (#10645).
+		// The steer still injects at the batch boundary; the cooperative soft
+		// signal lets long-running tools step aside on their own.
 		if (interruptState.triggered && record.interruptible && !record.handlesToolInterrupt) {
 			// Skip both span emission and the collector orphan record here. The
 			// tail sweep below (after `Promise.allSettled`) is the single path
@@ -4674,21 +4871,24 @@ async function executeToolCalls(
 		config.onPauseChange?.(false);
 
 		const { toolCall, tool } = record;
+		const transformResult = (result: AgentToolResult<unknown>): AgentToolResult<unknown> =>
+			transformToolResult ? transformToolResult(result, toolCall.name) : result;
+		const abortedResult = (): AgentToolResult<unknown> =>
+			transformResult(createToolSignalAbortedResult(signal?.aborted ? signal : record.signal));
 		// Validation (and the beforeToolCall hook) ran in the prepare phase; a
 		// failure recorded there surfaces here at the record's scheduled slot so
 		// result emission keeps batch order.
 		if (record.validationErrorMessage !== undefined) {
 			emitToolResult(
 				record,
-				{
-					content: [{ type: "text" as const, text: record.validationErrorMessage }],
+				transformResult({
+					content: [{ type: "text", text: record.validationErrorMessage }],
 					details: { isError: true, error: record.validationErrorMessage },
-				},
+				}),
 				true,
 			);
 			return;
 		}
-		const effectiveArgs = record.args;
 		if (isToolAborted(record)) {
 			record.skipped = true;
 			recordSkippedTool(telemetry, {
@@ -4696,15 +4896,26 @@ async function executeToolCalls(
 				toolName: toolCall.name,
 				status: "aborted",
 			});
-			emitToolResult(record, createToolSignalAbortedResult(signal?.aborted ? signal : record.signal), true);
+			emitToolResult(record, abortedResult(), true);
 			return;
 		}
+		let transformFailure = record.transformError;
+		if (transformFailure === undefined && !record.blocked && record.prepareError === undefined && tool) {
+			try {
+				record.args =
+					record.rewrittenArgs ??
+					(transformToolCallArguments ? transformToolCallArguments(record.args, toolCall.name) : record.args);
+			} catch (error) {
+				transformFailure = { error };
+			}
+		}
+		const observableArgs = record.args;
 		record.started = true;
 		stream.push({
 			type: "tool_execution_start",
 			toolCallId: toolCall.id,
 			toolName: toolCall.name,
-			args: effectiveArgs,
+			args: observableArgs,
 			intent: toolCall.intent,
 		});
 
@@ -4712,7 +4923,7 @@ async function executeToolCalls(
 			tool,
 			toolName: toolCall.name,
 			toolCallId: toolCall.id,
-			args: effectiveArgs,
+			args: observableArgs,
 			parent: invokeAgentSpan,
 		});
 		if (toolSpan && toolCall.intent) {
@@ -4725,7 +4936,7 @@ async function executeToolCalls(
 		let completedToolExecution = false;
 		const abortBeforeToolExecution = (): boolean => {
 			if (!isToolAborted(record)) return false;
-			result = createToolSignalAbortedResult(signal?.aborted ? signal : record.signal);
+			result = abortedResult();
 			isError = true;
 			return true;
 		};
@@ -4741,129 +4952,105 @@ async function executeToolCalls(
 				if (record.blocked) {
 					throw new ToolCallBlockedError(record.blockReason);
 				}
-				if (record.transformError !== undefined) throw record.transformError;
-				const executionArgs =
-					record.executionArgs ??
-					(transformToolCallArguments ? transformToolCallArguments(effectiveArgs, toolCall.name) : effectiveArgs);
-				record.args = executionArgs;
-				// A transform or awaited claim can cancel the external run after
+				if (transformFailure !== undefined) throw transformFailure.error;
+				// A transform can cancel the external run after
 				// a queued wake already fixed the combined signal's reason.
 				if (abortBeforeToolExecution()) return;
 
-				const speculativeOutcome = speculationCoordinator
-					? await speculationCoordinator.claim(tool, toolCall, executionArgs)
-					: undefined;
-				if (speculativeOutcome) {
-					// Normalize exactly like the ordinary execute path below: third-party
-					// speculation policies/hosts may return malformed results (missing or
-					// non-array content) that must never persist verbatim in history.
-					const coerced = coerceToolResult(speculativeOutcome.result);
-					result = coerced.result;
-					if (coerced.malformed || result.isError) isError = true;
-					completedToolExecution = true;
-					record.executionStarted = true;
-				}
-
-				if (!completedToolExecution) {
+				// The cooperative steering signal and the passive-context sink
+				// ride the loop-owned ToolCallContext (surfacing as
+				// `ctx.toolCall.*`); the host surfaces the sink on the context it
+				// builds, and the loop hands that object to the tool untouched.
+				// Wrapper-dispatched nested calls (for example a `bash` call
+				// running a mounted tool command) inherit the context, so their
+				// passive hook context joins this root call at the batch boundary.
+				const { deadline } = record;
+				const toolContext = getToolContext?.({
+					batchId,
+					index,
+					total: toolCalls.length,
+					toolCalls: toolCallInfos,
+					earlierSettled: matches => {
+						const earlier = earlierSettled(index, matches);
+						if (!earlier || !deadline) return earlier;
+						// Tool-selected queue waits are outside this call's execution allowance.
+						const resume = deadline.hold();
+						return earlier.finally(resume);
+					},
+					steeringSignal: steeringSoftController.signal,
+					providerMetadata: toolCall.providerMetadata,
+					addAdditionalContext: context => {
+						if (deadline?.expired) return;
+						if (isNonBlankContext(context)) record.reportedContext.push(context);
+					},
+					holdDeadline: deadline ? () => deadline.hold() : undefined,
+				});
+				// The tool adopts its stream session's work through its own
+				// bookkeeping; whatever it left uncommitted is discarded below.
+				const streamSession = speculationCoordinator?.takeStreamSession(toolCall.id);
+				let rawResult: unknown;
+				let execution: ToolExecution | undefined;
+				try {
 					if (abortBeforeToolExecution()) return;
-					// The cooperative steering signal and the passive-context sink
-					// ride the loop-owned ToolCallContext (surfacing as
-					// `ctx.toolCall.*`); the host surfaces the sink on the context it
-					// builds, and the loop hands that object to the tool untouched.
-					// Wrapper-dispatched nested calls (for example `write xd://…`)
-					// inherit the context, so their passive hook context joins this
-					// root call at the batch boundary.
-					// The run this call is about to make, prepared first so the context the
-					// host builds for it is bound to this run and not to a later one that
-					// reuses the id.
-					const execution = createToolExecution(config.owner, toolCall.id, responseSteering);
-					const { deadline } = record;
-					let streamSession: ToolSpeculationStreamSession | undefined;
-					let rawResult: unknown;
-					try {
-						const toolContext = getToolContext?.({
-							execution,
-							batchId,
-							index,
-							total: toolCalls.length,
-							toolCalls: toolCallInfos,
-							steeringSignal: steeringSoftController.signal,
-							providerMetadata: toolCall.providerMetadata,
-							addAdditionalContext: context => {
-								// A call past its deadline has its one result already; what it reports after
-								// that is no part of it.
+					// Keep expanded secrets out of dispatch records and observer callbacks.
+					const privateArgs = prepareToolExecutionArguments
+						? prepareToolExecutionArguments(observableArgs, toolCall.name, tool)
+						: observableArgs;
+					if (abortBeforeToolExecution()) return;
+					record.executionStarted = true;
+					deadline?.start();
+					execution = {
+						owner: config.owner,
+						toolCallId: toolCall.id,
+						finished: false,
+						acceptedSteering: responseSteering,
+					};
+					const running = runToolExecution(execution, () =>
+						tool.execute(
+							toolCall.id,
+							privateArgs,
+							record.signal,
+							partialResult => {
 								if (deadline?.expired) return;
-								if (isNonBlankContext(context)) record.reportedContext.push(context);
+								const event: Extract<AgentEvent, { type: "tool_execution_update" }> = {
+									type: "tool_execution_update",
+									toolCallId: toolCall.id,
+									toolName: toolCall.name,
+									args: observableArgs,
+									partialResult: transformResult(coerceToolResult(partialResult).result),
+								};
+								if (stream.done) config.onDetachedToolUpdate?.(event);
+								else stream.push(event);
 							},
-							holdDeadline: deadline ? () => deadline.hold() : undefined,
-						});
-						streamSession = speculationCoordinator?.takeStreamSession(toolCall.id);
-						if (streamSession && toolContext) {
-							toolContext[SPECULATIVE_STREAM_SESSION] = streamSession;
-						} else if (streamSession && !streamSession.contextIndependent) {
-							await streamSession.discard("outer tool context cannot carry stream speculation");
+							toolContext,
+						),
+					);
+					// Stop waiting even when the tool ignores its aborted signal.
+					rawResult = await (deadline ? deadline.race(running) : running);
+				} finally {
+					if (deadline?.expired) {
+						if (execution) expireToolExecution(execution);
+						// Cleanup tied to an abandoned body must not keep the batch waiting.
+						if (streamSession) {
+							void (async () => streamSession.discard("outer tool ran past its deadline"))().catch(
+								() => undefined,
+							);
 						}
-						// Context construction and stream cleanup can also cancel;
-						// nothing may await or call host code after this final check.
-						if (abortBeforeToolExecution()) return;
-						record.executionStarted = true;
-						deadline?.start();
-						// Bind this execution to the async context: work it starts (a dialog
-						// it raises) is attributable to this call, under this agent, while
-						// this run of it lasts. A loop with no owner binds nothing: there is
-						// no one to attribute the work to.
-						const running = runToolExecution(execution, () =>
-							tool.execute(
-								toolCall.id,
-								executionArgs,
-								record.signal,
-								partialResult => {
-									// A call past its deadline has its one result already; it streams nothing more.
-									if (deadline?.expired) return;
-									const event: Extract<AgentEvent, { type: "tool_execution_update" }> = {
-										type: "tool_execution_update",
-										toolCallId: toolCall.id,
-										toolName: toolCall.name,
-										args: executionArgs,
-										partialResult: coerceToolResult(partialResult).result,
-									};
-									if (stream.done) config.onDetachedToolUpdate?.(event);
-									else stream.push(event);
-								},
-								toolContext,
-							),
-						);
-						// Past the deadline the loop stops waiting, whether or not the tool honors its
-						// aborted signal; what the tool returns after that is dropped.
-						rawResult = await (deadline ? deadline.race(running) : running);
-					} finally {
-						if (deadline?.expired) {
-							// The body may still run, but this run is over for everything that holds
-							// it, and nothing tied to the abandoned body may hold the batch.
-							expireToolExecution(execution);
-							const session = streamSession;
-							if (session) {
-								void (async () => session.discard("outer tool ran past its deadline"))().catch(() => undefined);
-							}
-						} else {
-							// A preparation that threw or was cancelled never ran: the run it
-							// promised is over before it began, and a context that captured it
-							// must not keep answering for a later run of the same call.
-							abandonToolExecution(execution);
-							await streamSession?.discard("outer tool completed without committing stream speculation");
-						}
+					} else {
+						await streamSession?.discard("outer tool completed without committing stream speculation");
 					}
-					completedToolExecution = true;
-					const coerced = coerceToolResult(rawResult);
-					result = coerced.result;
-					if (coerced.malformed || result.isError) isError = true;
 				}
+				completedToolExecution = true;
+				const coerced = coerceToolResult(rawResult);
+				result = transformResult(coerced.result);
+				if (coerced.malformed || result.isError) isError = true;
 			} catch (e) {
 				caughtError = e;
-				result = {
+				result = transformResult({
 					content: [{ type: "text", text: e instanceof Error ? e.message : String(e) }],
 					details: {},
-				};
+					isError: true,
+				});
 				isError = true;
 			}
 
@@ -4873,7 +5060,7 @@ async function executeToolCalls(
 						{
 							assistantMessage,
 							toolCall,
-							args: record.args,
+							args: observableArgs,
 							result,
 							isError,
 							context: currentContext,
@@ -4891,6 +5078,7 @@ async function executeToolCalls(
 							isError: after.isError ?? result.isError,
 							providerMetadata: after.providerMetadata ?? result.providerMetadata,
 							useless: after.useless ?? result.useless,
+							noop: result.noop,
 						});
 						result = coerced.result;
 						isError = coerced.malformed || (after.isError ?? isError);
@@ -4898,12 +5086,14 @@ async function executeToolCalls(
 							record.reportedContext.push(after.additionalContext);
 						}
 					}
+					result = transformResult(result);
 				} catch (e) {
 					caughtError = e;
-					result = {
+					result = transformResult({
 						content: [{ type: "text", text: e instanceof Error ? e.message : String(e) }],
 						details: {},
-					};
+						isError: true,
+					});
 					isError = true;
 				}
 			}
@@ -4923,9 +5113,13 @@ async function executeToolCalls(
 			// Queued steering/asides abort only interruptible tools. An external
 			// user abort takes priority even if a queued interrupt fixed the
 			// combined signal's reason first; keep the actual cancellation error.
-			// So does a passed deadline: the loop stopped waiting for its own reason.
+			// A passed deadline also keeps its own error instead of becoming an interrupt skip.
 			record.skipped = true;
-			emitToolResult(record, createSkippedToolResult(interruptState.source, record.executionStarted), true);
+			emitToolResult(
+				record,
+				transformResult(createSkippedToolResult(interruptState.source, record.executionStarted)),
+				true,
+			);
 		} else {
 			// A tool that finished before the interrupt landed (`completedToolExecution`)
 			// keeps its real result even if its signal aborted around completion:
@@ -4950,6 +5144,7 @@ async function executeToolCalls(
 			status,
 			errorMessage: errorMessageForSpan,
 			errorObject: caughtError,
+			sanitizeText: sanitizeToolText,
 			toolCallId: toolCall.id,
 			toolName: toolCall.name,
 		});
@@ -4957,14 +5152,10 @@ async function executeToolCalls(
 		// Best-effort steering probe: its own failure is surfaced by the
 		// dedicated watch path (which guards the identical call), so a rejecting
 		// host `hasSteeringMessages`/`hasIrcInterrupts` callback must not reject
-		// this task. An unguarded rejection here fires after the tool already
-		// ran and poisons the `start.then(runTool)` ordering chain, skipping
-		// every later chained record with a phantom "pending steering" result.
+		// this task: it fires after the tool already ran and produced its result.
 		await checkSteering().catch(() => undefined);
 	};
 
-	let lastExclusive: Promise<void> = Promise.resolve();
-	let sharedTasks: Promise<void>[] = [];
 	const tasks: Promise<void>[] = [];
 
 	// While tool calls are in flight, queued steering or interrupting IRC would
@@ -4972,12 +5163,13 @@ async function executeToolCalls(
 	// detection hard-aborts interruptible waits (running or not yet started),
 	// and steering/IRC additionally soft-signal cooperative tools
 	// (auto-background bash), so the boundary dequeue below injects the message
-	// promptly. In "wait" mode only a batch holding an interruptible wait needs
-	// the watch; checkSteering is idempotent (no-op once triggered).
+	// promptly. In "wait" mode steering needs the watch only for a batch holding
+	// an interruptible wait, but peer IRC escalates in either mode;
+	// checkSteering is idempotent (no-op once triggered).
 	const hasAsidePeek =
 		hasIrcInterrupts !== undefined || hasBackgroundCompletions !== undefined || hasQueuedAsides !== undefined;
 	const watchSteeringWhileRunning =
-		(softInterrupts || records.some(record => record.interruptible)) &&
+		(softInterrupts || hasIrcInterrupts !== undefined || records.some(record => record.interruptible)) &&
 		(hasSteeringMessages !== undefined || hasAsidePeek);
 	// Live-taken steering is already pending: interrupt before any call starts
 	// so interruptible tools skip or drain the queued wake without blocking.
@@ -5030,6 +5222,12 @@ async function executeToolCalls(
 				}
 			})()
 		: undefined;
+	// The host detaching tools ahead of an abort raises the cooperative signal
+	// in either interruptMode; tools see it before the abort that follows.
+	const detachSignal = config.detachSignal;
+	const onDetach = (): void => steeringSoftController.abort("user");
+	if (detachSignal?.aborted) onDetach();
+	else detachSignal?.addEventListener("abort", onDetach, { once: true });
 	// IRC interrupt records and background completions live in session-owned
 	// queues with no wake callback. Keep the timer fallback when either peek is
 	// present; system steering uses the event-driven path above and does not poll.
@@ -5041,34 +5239,21 @@ async function executeToolCalls(
 				)
 			: undefined;
 	for (let index = 0; index < records.length; index++) {
-		const record = records[index];
-		// Resolved from the prepared (possibly hook-revised) args — raw args
-		// only when validation failed, and those records error out before executing.
-		const concurrency = resolveToolConcurrency(record.tool, record.args);
-		const start = concurrency === "exclusive" ? Promise.all([lastExclusive, ...sharedTasks]) : lastExclusive;
-		const task = start.then(async () => {
-			try {
-				await runTool(record, index);
-			} finally {
+		tasks.push(
+			runTool(records[index], index).finally(() => {
+				settled[index].resolve();
 				refreshPauseState();
-			}
-		});
-		tasks.push(task);
-		if (concurrency === "exclusive") {
-			lastExclusive = task;
-			sharedTasks = [];
-		} else {
-			sharedTasks.push(task);
-		}
+			}),
+		);
 	}
 	try {
 		await Promise.allSettled(tasks);
 	} finally {
-		if (speculationCoordinator) speculationCoordinator.onIdle = undefined;
 		config.onPauseChange?.(false);
 		steeringWatchAbortController.abort();
 		await steeringWatchPromise?.catch(() => undefined);
 		clearInterval(steeringWatchTimer);
+		detachSignal?.removeEventListener("abort", onDetach);
 	}
 
 	for (const record of records) {
@@ -5079,27 +5264,31 @@ async function executeToolCalls(
 				toolName: record.toolCall.name,
 				status: "skipped",
 			});
-			emitToolResult(record, createSkippedToolResult(interruptState.source, false), true);
+			const result = createSkippedToolResult(interruptState.source, false);
+			emitToolResult(record, transformToolResult?.(result, record.toolCall.name) ?? result, true);
 		}
 	}
-	await speculationCoordinator?.discardAll("candidate was not dispatched");
+	await speculationCoordinator?.close("outer tool call was not dispatched");
 
 	// Skipped calls never ran. Hook-prepared context also requires a non-error
 	// final result; context the tool itself reported during execution stands.
-	// Within a call, tool-reported context (including nested `xd://` dispatch)
-	// precedes the hook's: wrappers release hook context only after the call
-	// succeeds, so this is the one order every dispatch path can produce.
-	const additionalContext = joinAdditionalContext(
-		records
-			.filter(record => !record.skipped)
-			.flatMap(record => [
-				...record.reportedContext,
-				record.toolResultMessage?.isError ? undefined : record.preparedContext,
-			]),
-	);
+	// Within a call, tool-reported context (including nested tool command
+	// dispatch) precedes the hook's: wrappers release hook context only after
+	// the call succeeds, so this is the one order every dispatch path can produce.
+	const contextPieces: string[] = [];
+	for (const record of records) {
+		if (record.skipped) continue;
+		for (const text of record.reportedContext) contextPieces.push(sanitizeToolText?.(text) ?? text);
+		if (!record.toolResultMessage?.isError && record.preparedContext !== undefined) {
+			const text = record.preparedContext;
+			contextPieces.push(sanitizeToolText?.(text) ?? text);
+		}
+	}
+	const additionalContext = joinAdditionalContext(contextPieces);
 	return {
 		toolResults: emittedToolResults,
 		...(additionalContext !== undefined ? { additionalContext } : {}),
+		unresolvedToolCallIds: records.filter(record => record.tool === undefined).map(record => record.toolCall.id),
 		executionStarted: records.some(record => record.executionStarted),
 	};
 }
@@ -5120,12 +5309,12 @@ async function executeToolCalls(
  * `source` names the state that prevented execution — either an assistant-side
  * turn termination (`assistant_stop_*`) or a mid-batch interrupt that skipped a
  * still-pending call to service queued steering/peer input (`interrupt_skipped`).
- * `upstreamError` is whatever the provider reported, when it reported anything.
- * It is local metadata and never reaches a model: the result's `content` is a
- * fixed sentence, because `content` is replayed on every later request and a
- * refusal quoted there makes the next turn be refused too.
+ * `upstreamError` retains whatever the provider reported, for any stop reason.
+ * It stays in metadata; only the independently supplied `localReason` belongs
+ * in model-visible content. The local reason also keeps legacy replay cleanup
+ * from replacing a locally authored instruction.
  */
-export interface SyntheticToolResultDetails {
+export interface SyntheticToolResultDetails extends SyntheticToolResultText {
 	__synthetic: true;
 	source:
 		| "assistant_stop_aborted"
@@ -5134,7 +5323,6 @@ export interface SyntheticToolResultDetails {
 		| "assistant_stop_length"
 		| "interrupt_skipped";
 	executed: false;
-	upstreamError?: string;
 }
 
 /**
@@ -5165,16 +5353,9 @@ export function isSyntheticToolResultMessage(
 }
 
 /**
- * Where the text on a synthetic result came from. The split is the whole point:
- * `localReason` is a sentence omp itself produced (a steering rule cancelled
- * the call, the deadline passed, a required tool must run first) and belongs in
- * the model's view, because it tells the model what to do next. `upstreamError`
- * is whatever the provider said, and must never be model-visible — a refusal
- * quoted into `content` is replayed on every later request and gets the next
- * turn refused too, permanently.
- *
- * Two fields rather than one string, so no call site can route provider text
- * into the model's view by accident.
+ * Text origins for a not-executed result. Local instructions tell the model
+ * what to do next; provider errors stay in metadata so a refusal is never
+ * quoted back to the model on later turns.
  */
 export interface SyntheticToolResultText {
 	localReason?: string;
@@ -5197,6 +5378,7 @@ function syntheticDetailsFor(
 		__synthetic: true,
 		source,
 		executed: false,
+		...(text?.localReason ? { localReason: text.localReason } : {}),
 		...(text?.upstreamError ? { upstreamError: text.upstreamError } : {}),
 	};
 }
@@ -5224,8 +5406,6 @@ export function createSyntheticToolResultMessage(
 		role: "toolResult",
 		toolCallId: toolCall.id,
 		toolName: toolCall.name,
-		// Only omp's own words reach the model here. The provider's stay in
-		// `details.upstreamError`, which no request carries.
 		content: [{ type: "text", text: localReason ? `${message}: ${localReason}` : `${message}.` }],
 		details,
 		isError: true,
@@ -5242,12 +5422,13 @@ function createAbortedToolResult(
 	stream: EventStream<AgentEvent, AgentMessage[]>,
 	reason: "aborted" | "error" | "skipped" | "length",
 	text?: SyntheticToolResultText,
+	transformResult?: AgentLoopConfig["transformToolResult"],
 ): ToolResultMessage {
-	const toolResultMessage = createSyntheticToolResultMessage(toolCall, reason, text);
-	const result: AgentToolResult<SyntheticToolResultDetails> = {
-		content: toolResultMessage.content,
-		details: toolResultMessage.details,
-	};
+	const toolResultMessage = transformToolResultMessage(
+		createSyntheticToolResultMessage(toolCall, reason, text),
+		transformResult,
+	);
+	const result = { content: toolResultMessage.content, details: toolResultMessage.details };
 
 	stream.push({
 		type: "tool_execution_start",

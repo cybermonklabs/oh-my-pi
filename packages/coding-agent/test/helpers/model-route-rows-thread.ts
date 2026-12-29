@@ -1,5 +1,5 @@
 /**
- * A worker thread's model registry for LINUX-2309's `c-member-tests` rows: a mirror of the row file's
+ * A worker thread's model registry for model-route test rows: a mirror of the row file's
  * registry, joined as the thread services join a subagent worker's (`thread/services/auth.ts`), with the
  * link between the two in the row's hands. Like `model-route-rows.ts`, it uses only interfaces every
  * commit the rows run at has.

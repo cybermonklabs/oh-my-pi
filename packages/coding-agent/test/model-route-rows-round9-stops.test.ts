@@ -1,6 +1,6 @@
 /**
- * The rows of LINUX-2309's round-9 triage of the member (53d7e365) for Kimi K3.1 Pro's blocking finding 3 (review
- * comment 44983280): a turn an extension asks for (`sendCustomMessage` / `pi.sendMessage` with `triggerTurn`) that a
+ * Model-route regression tests (round 9, stops): a turn an extension asks for (`sendCustomMessage` / `pi.sendMessage`
+ * with `triggerTurn`) that a
  * fail-closed usage policy refuses before any request must reject with the stop the run's route hook gives when no
  * route may serve (`no_route`), and keep the message for the next turn. Each row drives a production entry point
  * (the session's `sendCustomMessage`; an extension's `pi.sendMessage` through the RPC host's extension actions) and
@@ -35,7 +35,7 @@ function usageDepleted(): void {
 	});
 }
 
-describe("c-member-tests rows: review round 9 of the member (53d7e365), stops", () => {
+describe("model-route rows: review round 9, stops", () => {
 	it("round 9, Kimi finding 3 (reject an extension's triggerTurn with the fail-closed no_route stop): with every route's usage depleted under the fail-closed policy, sendCustomMessage with triggerTurn sends nothing, rejects with ModelCooldownError whose stop is no_route naming Sol, not retryable, and the message stays in the session", async () => {
 		const { live, requests } = rows.session({
 			model: rows.sol,

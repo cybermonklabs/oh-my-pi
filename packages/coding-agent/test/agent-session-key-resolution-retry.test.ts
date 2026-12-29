@@ -26,6 +26,7 @@ import {
 import { unregisterCustomApis } from "@oh-my-pi/pi-ai/api-registry";
 import { AuthBrokerClient, RemoteAuthCredentialStore, startAuthBroker } from "@oh-my-pi/pi-ai/auth-broker";
 import { resolveApiKeyOnce } from "@oh-my-pi/pi-ai/auth-retry";
+import { oauthRefreshSkewMs } from "@oh-my-pi/pi-ai/auth/refresh";
 import * as envApiKey from "@oh-my-pi/pi-ai/env-api-key";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { createMockModel, type MockCall, type MockModel, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
@@ -46,7 +47,11 @@ import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import { AgentSession, type AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
-import { hasRestorableTurn, SESSION_EXIT_CUSTOM_TYPE } from "@oh-my-pi/pi-coding-agent/session/exit-diagnostics";
+import {
+	hasRestorableTurn,
+	recordSessionActivation,
+	SESSION_EXIT_CUSTOM_TYPE,
+} from "@oh-my-pi/pi-coding-agent/session/exit-diagnostics";
 import { USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
 import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -56,12 +61,11 @@ import * as executorModule from "@oh-my-pi/pi-coding-agent/task/executor";
 import { restoreSession } from "@oh-my-pi/pi-coding-agent/task/restore";
 import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
-import type { TaskToolDetails } from "@oh-my-pi/pi-tui/tools/task";
+import type { TaskToolDetails } from "@oh-my-pi/pi-coding-agent/task/task-details";
 import { __resetDirsFromEnvForTests, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
 import { asGlobalFetch } from "./helpers/fetch-mock";
 import { mockSchedulerWaitWithClock } from "./helpers/mock-scheduler-clock";
-import { restoringSessionManager } from "./helpers/restoring-session-manager";
 import { restoreEnvValue } from "./helpers/settings-test-state";
 
 type AutoRetryStartEvent = Extract<AgentSessionEvent, { type: "auto_retry_start" }>;
@@ -72,8 +76,8 @@ const PROVIDER_SESSION_ID = "key-resolution-retry-session";
 const BASE_DELAY_MS = 40;
 const FINAL_ANSWER = "finished after the broker answered again";
 const BROKER_TOKEN = "key-resolution-retry-broker-bearer";
-/** Lifetime of the login's access token; the probe tool outlasts it. */
-const ACCESS_TOKEN_LIFETIME_MS = 2 * 60_000;
+/** Start outside proactive renewal; the probe then outlasts the access token. */
+const ACCESS_TOKEN_LIFETIME_MS = oauthRefreshSkewMs("anthropic") + 60_000;
 /** Key lookups of the turn that fail while the broker is down; the next one reaches it. */
 const BROKER_DOWN_LOOKUPS = 2;
 const LOGIN_DISABLED_CAUSE = 'oauth refresh failed: HTTP 400 {"error":"invalid_grant"}';
@@ -1073,6 +1077,7 @@ describe("AgentSession: a provider key that cannot be resolved for a moment", ()
 			// If this regresses, the parent's stop reads to the subagent as its parent's process exit: the subagent's
 			// turn keeps its key marker, and `--restore` of the parent sends the stopped work again.
 			const { parent, workerModel } = await openParentWithKeyedWorker({ async: false, retryDelayMs: 5_000 });
+			recordSessionActivation(parent.sessionManager);
 			const backoff = holdBackoff();
 			const prompting = parent.prompt("Delegate reading the notes.").catch(() => undefined);
 			// The worker's first request went out; its next one has no key and waits out the backoff.
@@ -1099,18 +1104,19 @@ describe("AgentSession: a provider key that cannot be resolved for a moment", ()
 			});
 			expect(hasRestorableTurn(branch)).toBe(false);
 
-			// A new process restores the parent: no subagent goes on.
+			// A new process restores the parent: no subagent goes on. With the stop broken, this check fails for a
+			// bare abort() and /new, not for Esc, where only the checks above notice it.
 			const manager = new AsyncJobManager({});
 			cleanups.push(() => manager.dispose({ timeoutMs: 1000 }));
 			manager.registerDeliverySink(MAIN_AGENT_ID, () => {});
 			const followUp = vi
 				.spyOn(executorModule, "runSubagentFollowUpTurn")
 				.mockRejectedValue(new Error("relaunched a subagent whose parent stopped it"));
+			// Each start records itself; the restore reads the subagents of the start before its own.
 			const reopened = await SessionManager.open(parentFile);
-			const sessionManager = restoringSessionManager(parentFile, reopened.getEntries(), reopened.getLeafId());
-			await reopened.close();
+			recordSessionActivation(reopened);
 			const restoring = {
-				sessionManager,
+				sessionManager: reopened,
 				asyncJobManager: manager,
 				settings: Settings.isolated(),
 				restoreInterruptedTurn: vi.fn(async () => false),

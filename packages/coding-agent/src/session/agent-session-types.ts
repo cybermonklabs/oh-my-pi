@@ -3,13 +3,14 @@ import type {
 	AgentMessage,
 	AgentTool,
 	AgentToolContext,
+	ProviderContextRequest,
 	StreamFn,
 	ThinkingLevel,
+	ToolCallContext,
 } from "@oh-my-pi/pi-agent-core";
 import type {
 	AssistantMessage,
 	Context,
-	Effort,
 	ImageContent,
 	Message,
 	MessageAttribution,
@@ -20,7 +21,7 @@ import type {
 	ToolChoice,
 } from "@oh-my-pi/pi-ai";
 import type { postmortem } from "@oh-my-pi/pi-utils";
-import type { AdvisorConfig } from "@oh-my-pi/pi-tui/overlays/advisor-config";
+import type { AdvisorConfig } from "../advisor/advisor-config-types";
 import type { AsyncJob, AsyncJobDeliveryState, AsyncJobManager, AsyncJobManagerApi } from "../async";
 import type { EffectiveExtensionRoots } from "../capability/types";
 import type { AgentDefinition } from "../task/types";
@@ -30,35 +31,44 @@ import type { ModelRegistry } from "../config/model-registry";
 import type { PromptTemplate } from "../config/prompt-templates";
 import type { AnySetting } from "../config/registry";
 import type { Settings } from "../config/settings";
+import type { ThinkingLevelCeiling } from "../thinking/levels";
 import type { SkillsSettings } from "../extensibility/settings";
 import type { CursorMcpResourceAdapter } from "../cursor";
-import type { RawSseDebugBuffer } from "@oh-my-pi/pi-tui/apps/debug/raw-sse-buffer";
+import type { RawSseDebugBuffer } from "../debug/raw-sse-buffer";
 import type { EvalPreludeDefinition } from "../eval/preludes";
 import type { TtsrManager } from "../export/ttsr";
 import type { LoadedCustomCommand } from "../extensibility/custom-commands";
 import type { CustomTool } from "../extensibility/custom-tools/types";
 import type { ExtensionPathEntry, ExtensionRunner, PreparedExtension } from "../extensibility/extensions";
+import type { MCPLoadResult } from "../mcp";
 import type { AgentSession } from "./agent-session";
 import type { CacheWarmer } from "./cache-warmer";
 import type { DateCwdReminderInjector } from "./date-cwd-reminder";
 import type { ContextUsage } from "../extensibility/extensions/types";
-import type { SkillDescriptionCatalog } from "../extensibility/skill-descriptions";
+import type { MCPEvalNamespaceCatalog } from "../mcp/eval-namespaces";
 import type { Skill, SkillWarning } from "../extensibility/skills";
 import type { FileSlashCommand } from "../extensibility/slash-commands";
 import type { SecretObfuscator } from "../secrets/obfuscator";
-import type { ConfiguredThinkingLevel } from "@oh-my-pi/pi-tui/thinking";
-import type { JobWidgetView } from "@oh-my-pi/pi-tui/tools/job-widget";
+import type { SessionSecrets } from "../secrets/session-secrets";
+import type { ImageDescriptions } from "../utils/image-vision-fallback";
+import type { ConfiguredThinkingLevel } from "../utils/render-utils";
+import type { ShellStream } from "../tools/shell-steps";
+import type { JobWidgetView } from "../tools/details/job-widget";
+import type { RichText, RichTextPart, ShellTrace } from "@oh-my-pi/pi-wire";
+import type { SystemPromptSources } from "./context-usage";
 import type { ToolSession } from "../tools";
-import type { XdevState } from "../tools/xdev";
+import type { ToolCommandState } from "../tools/tool-commands";
 import type { CodexAutoRedeemCoordinator } from "./codex-auto-reset";
-import type { LivePromptBuild } from "./session-entries";
+import type { LivePromptBuild, ModelFallbackOf } from "./session-entries";
 import type { SettingsGatedToolDelta, SystemPromptRebuilder } from "./session-tools";
+import type { AdvisorToolFactory } from "./session-advisors";
 import type { CostGateApi } from "./cost-gate";
+import type { ProcessSnapshotHold } from "./process-snapshots";
 import type { SessionManager } from "./session-manager";
 import type { CustomMessage } from "./messages";
 import type { ModelCandidates } from "./retry-fallback-chains";
 
-/** Maximum time the interactive shutdown path waits for Mnemopi consolidation. */
+/** Maximum time the interactive shutdown path waits for memory-backend writes (Mnemopi consolidation, Hindsight's last retain). */
 export const SHUTDOWN_CONSOLIDATE_BUDGET_MS = 1_500;
 
 /**
@@ -72,6 +82,7 @@ export type OwnedJobsEnd = "stop" | "shutdown";
 
 /** Options controlling session disposal. */
 export interface AgentSessionDisposeOptions {
+	/** Bounds the shutdown memory writes: Mnemopi consolidation, Sharpshooter extraction and Hindsight's last retain. */
 	mnemopiConsolidateTimeoutMs?: number;
 	/**
 	 * Deadline for the settle/drain wait before the terminal memory release
@@ -83,13 +94,19 @@ export interface AgentSessionDisposeOptions {
 	 * Postmortem reason that triggered this dispose (signal/fatal teardown
 	 * paths). When set, the persisted `session_exit` diagnostic records it
 	 * instead of the generic `"dispose"` used for normal programmatic disposal
-	 * (`/quit`, test teardown, subagent completion). Every reason but `MANUAL`
-	 * and `SIGINT` (the process exit, a subagent cut off by its owner's
-	 * shutdown, a SIGTERM, a fatal error) also records a turn still in flight as
-	 * interrupted, so `omp --restore` goes on with it. `SIGINT` (Ctrl+C in print
-	 * or JSON mode) stops the turn, as Esc does, and `omp --restore` leaves it.
+	 * (`/quit`, test teardown, subagent completion). A process-ending reason labels
+	 * an in-flight cut-off turn as interrupted. SIGINT stops the turn, as Esc does;
+	 * `ownedJobsEnd` otherwise determines whether the turn and its jobs stop or are cut off.
 	 */
 	reason?: postmortem.Reason;
+	/**
+	 * When the final close fails, keep the conversation in memory (the agent's messages and the session
+	 * manager's entries) instead of releasing it, also after the send of a close the store refused for an
+	 * outage lands or ends (the session manager is sealed with `keepEntries`). The interactive mode sets
+	 * it: after a failed teardown it stays open, so its user can still `/export` or `/dump` the session the
+	 * store did not take. Every other caller releases it, as after a close that lands.
+	 */
+	keepTranscriptAfterFailedClose?: boolean;
 	/**
 	 * How this dispose ends what the session still runs: its turn, also one waiting to retry,
 	 * and the jobs it owns ({@link OwnedJobsEnd}). Only the process exit cuts them off: every
@@ -103,14 +120,6 @@ export interface AgentSessionDisposeOptions {
 	 * while its `session_exit` record stays a plain dispose.
 	 */
 	ownedJobsEnd?: OwnedJobsEnd;
-	/**
-	 * When the final close fails, keep the conversation in memory (the agent's messages and the session
-	 * manager's entries) instead of releasing it, also after the send of a close the store refused for an
-	 * outage lands or ends (the session manager is sealed with `keepEntries`). The interactive mode sets
-	 * it: after a failed teardown it stays open, so its user can still `/export` or `/dump` the session the
-	 * store did not take. Every other caller releases it, as after a close that lands.
-	 */
-	keepTranscriptAfterFailedClose?: boolean;
 }
 
 /** Listener notified when command metadata changes. */
@@ -124,7 +133,26 @@ export type AsyncJobSnapshotItem = Pick<
 	command?: string;
 	/** One line on what the command does and when it ends, while widgets are on (`JobWidgetRegistry.caption`). */
 	caption?: string;
+	/**
+	 * A running task job's latest completion self-estimate (0–100) from the subagent
+	 * completion probe (`task.completionProbe`); absent until the first estimate and once settled.
+	 */
+	completionPercent?: number;
 };
+
+/** A background job a finishing subagent handed to its parent (see `AgentSession.handOffBashJobs`). */
+export interface HandedOffJob {
+	id: string;
+	/** The job's command, cut like {@link AsyncJobSnapshotItem.label}. */
+	label: string;
+}
+
+/** A no-turn append. Held records are all made and saved before any of their paints run. */
+export interface IdleRecord {
+	readonly make?: () => void;
+	readonly save?: () => void;
+	readonly paint?: () => void;
+}
 
 /** One async job as a job inspector (the jobs sheet) shows it beyond its snapshot row. */
 export interface AsyncJobInspection {
@@ -138,10 +166,16 @@ export interface AsyncJobInspection {
 	exitCode?: number;
 	/** Output tail while running; the final result or error text once settled. */
 	output?: string;
+	/** Milliseconds since the UNIX epoch the command last wrote its own output; undefined before it wrote. */
+	outputModified?: number;
 	/** Artifact holding the full output when `output` is cut. */
 	artifactId?: string;
 	/** The job's live widget (frozen once it settles). */
 	widget?: JobWidgetView;
+	/** The command's shell trace (`AsyncJobProcess.trace`): what of it runs now, ran and failed. */
+	trace?: ShellTrace;
+	/** Where the command's output goes besides `output`: its tapped pipes and redirected files, oldest first. */
+	streams?: readonly ShellStream[];
 }
 
 /** Snapshot of running, recent, and pending-delivery asynchronous jobs. */
@@ -170,6 +204,11 @@ export type { ShakeMode, ShakeResult } from "./shake-types";
 export interface Prewalk {
 	target: Model;
 	thinkingLevel?: ConfiguredThinkingLevel;
+	/**
+	 * The selector `target` stands in for: that selector's chain served. The caller that commits the arm shows its
+	 * notice, after its own no-op checks, and the handoff records it with the model (`ModelChangeEntry.fallbackOf`).
+	 */
+	fallbackOf?: ModelFallbackOf;
 }
 
 /**
@@ -179,6 +218,8 @@ export interface Prewalk {
 export interface PlanYolo {
 	target: Model;
 	thinkingLevel?: ConfiguredThinkingLevel;
+	/** The selector `target` stands in for, whose chain served it; the handoff records it with the model. */
+	fallbackOf?: ModelFallbackOf;
 }
 
 /** Details shown when confirming a usage-reserve-triggered model fallback. */
@@ -256,10 +297,14 @@ export interface AgentSessionConfig {
 	inheritedSessionAgents?: readonly AgentDefinition[];
 	/** Models to cycle through with Ctrl+P (from --models flag). */
 	scopedModels?: Array<{ model: Model; thinkingLevel?: ThinkingLevel }>;
+	/** Whether the cycle scope is derived from enabledModels rather than supplied explicitly. */
+	scopedModelsFromSettings?: boolean;
 	/** Initial session thinking selector. */
 	thinkingLevel?: ConfiguredThinkingLevel;
 	/** Hard ceiling on the session's thinking effort (e.g. a task spawn's `task.maxEffort`-capped hint); every later change, including retry-fallback recovery, is re-clamped to it. */
-	thinkingLevelCeiling?: Effort;
+	thinkingLevelCeiling?: ThinkingLevelCeiling;
+	/** Validate a candidate for a model change against the session's dispatch restrictions. */
+	assertDispatchModel?: (model: Model) => void;
 	/**
 	 * Disable retry fallback, context promotion and usage-aware fallback: the turn retries on, or fails
 	 * with, its own model instead. Startup model selection, and the return to the primary after a
@@ -316,8 +361,10 @@ export interface AgentSessionConfig {
 	evalToolSession?: ToolSession;
 	/** Loaded skills already discovered by the SDK. */
 	skills?: readonly Skill[];
-	/** Frozen routing hints shared with the system prompt and later skillful notices. */
-	skillDescriptions?: SkillDescriptionCatalog;
+	/** Skills named by explicit `skillPaths`; a reload keeps them alongside what it rediscovers. */
+	explicitSkills?: Skill[];
+	/** MCP eval namespace hints; {@link AgentSession.startHintCompression} starts them. */
+	mcpNamespaces?: MCPEvalNamespaceCatalog;
 	/** Skill loading warnings already captured by the SDK. */
 	skillWarnings?: SkillWarning[];
 	/** Whether runtime reloads may rediscover disk-backed skills. */
@@ -329,9 +376,15 @@ export interface AgentSessionConfig {
 	 * handlers contribute at its own startup into the inherited snapshot.
 	 */
 	mergeDiscoveredSkillPaths?: boolean;
+	/** Parent-hidden skill names, independent of a discovered skill's frontmatter. */
+	inheritedHiddenSkillNames?: readonly string[];
 	/** Custom TypeScript slash commands. */
 	customCommands?: LoadedCustomCommand[];
 	skillsSettings?: SkillsSettings;
+	/** Tools are exactly the explicit list (`restrictToolNames` session option); goal and plan mode are unavailable. */
+	restrictToolNames?: boolean;
+	/** A restricted session admits its bound extensions' tools (`allowRestrictedExtensionTools` session option). */
+	allowRestrictedExtensionTools?: boolean;
 	/** Whether this session may start memory backends. Defaults to true. */
 	memoryEnabled?: boolean;
 	/** Agent directory used when changing memory backends in a live session. */
@@ -359,7 +412,7 @@ export interface AgentSessionConfig {
 	 * passes its `interactivePrompts` option. Default: true.
 	 */
 	interactivePrompts?: boolean;
-	/** Whether the startup model may be replaced by refreshed same-selector registry metadata. */
+	/** Whether the active and the requested model take their registry rows' metadata once initial discovery settles. */
 	rebindModelAfterDiscovery?: boolean;
 	/** Tool registry for LSP and settings. */
 	toolRegistry?: Map<string, AgentTool>;
@@ -367,20 +420,17 @@ export interface AgentSessionConfig {
 	createVibeTools?: () => AgentTool[];
 	/** Names whose current registry entry is the built-in implementation. */
 	builtInToolNames?: Iterable<string>;
+	/**
+	 * Whether a native built-in of this name survives behind a same-name
+	 * extension override; the tool-command transport needs one to run commands.
+	 */
+	hasNativeTool?: (name: string) => boolean;
 	/** MCP names whose initial registry entries came from the manager snapshot. */
 	mcpManagerToolNames?: Iterable<string>;
 	/** Reconcile browser MCP connections after browser prelude availability changes. */
 	reconcileBrowserMcpFilter?: (enabled: boolean) => Promise<CustomTool[]>;
 	/** Updates tool-session predicates from the live active tool set. */
 	setActiveToolNames?: (names: Iterable<string>) => void;
-	/** Registers the built-in write transport when it is needed at runtime. */
-	ensureWriteRegistered?: () => Promise<boolean>;
-	/** Reports whether the registered write tool is currently transport-only. */
-	isDeviceOnlyWrite?: () => boolean;
-	/** Switches the registered write tool between transport-only and full access. */
-	setDeviceOnlyWrite?: (enabled: boolean) => void;
-	/** Previews the full-write description without changing execution access. */
-	setPendingFullWriteDescription?: (enabled: boolean) => void;
 	/** Registers the hidden `goal` tool when goal mode is enabled at runtime. */
 	ensureGoalRegistered?: () => Promise<boolean>;
 	/** Re-resolves settings-gated tools against live settings; driven by `SessionTools.reconcileBuiltinTools`. */
@@ -388,13 +438,29 @@ export interface AgentSessionConfig {
 	/** Current session pre-LLM message transform pipeline. */
 	transformContext?: (messages: AgentMessage[], signal?: AbortSignal) => AgentMessage[] | Promise<AgentMessage[]>;
 	/** Provider request transform applied after message conversion. */
-	transformProviderContext?: (context: Context, model: Model) => Context | Promise<Context>;
+	transformProviderContext?: (
+		context: Context,
+		model: Model,
+		signal?: AbortSignal,
+		request?: ProviderContextRequest,
+	) => Context | Promise<Context>;
 	/**
 	 * Builds one advisor's provider request transform. Each advisor is its own
 	 * conversation, so it gets its own transform state (the date/cwd reminder).
 	 * Without it, advisors share {@link transformProviderContext}.
 	 */
-	createAdvisorTransformProviderContext?: () => (context: Context, model: Model) => Context | Promise<Context>;
+	createAdvisorTransformProviderContext?: () => (
+		context: Context,
+		model: Model,
+		signal?: AbortSignal,
+		request?: ProviderContextRequest,
+	) => Context | Promise<Context>;
+	/**
+	 * Descriptions of input images for text-only models, shared with {@link transformProviderContext}. Summaries
+	 * and advisor transcripts, which carry history as text, use them for a summary or advisor model that cannot
+	 * see images.
+	 */
+	imageDescriptions?: ImageDescriptions;
 	/**
 	 * The date/cwd reminder injector {@link transformProviderContext} applies. A
 	 * compaction tells it which turns the history still holds, so it keeps nothing
@@ -422,6 +488,12 @@ export interface AgentSessionConfig {
 	convertToLlm?: (messages: AgentMessage[], model?: Model) => Message[] | Promise<Message[]>;
 	/** System prompt builder that can consider tool availability. */
 	rebuildSystemPrompt?: SystemPromptRebuilder;
+	/** Sources of the initial base prompt, as returned by `buildSystemPrompt`. */
+	systemPromptSources?: SystemPromptSources;
+	/** Tools mounted as bash commands, for `/tools` display. */
+	getToolCommandEntries?: () => Array<{ name: string; summary: string }>;
+	/** Tool command presentation state backed by the canonical tool map. */
+	toolCommands?: ToolCommandState;
 	/** Each setting the startup system prompt's build read, with the value it read: a bound prompt holds their changes. */
 	baseSettingsRead?: ReadonlyMap<AnySetting, unknown>;
 	/**
@@ -448,12 +520,12 @@ export interface AgentSessionConfig {
 	 * parent's.
 	 */
 	livePromptBuild?: LivePromptBuild;
-	/** Tools mounted under `xd://`, for `/tools` display. */
-	getXdevToolEntries?: () => Array<{ name: string; summary: string }>;
-	/** `xd://` presentation state backed by the canonical tool map. */
-	xdev?: XdevState;
 	/** Names pinned top-level during runtime repartitioning. */
 	presentationPinnedToolNames?: ReadonlySet<string>;
+	/** Whether enabled MCP tools present as eval namespaces (`mcp.evalNamespaces`); read at every apply. */
+	bindsMcpToEval?: () => boolean;
+	/** MCP tools of the initial slate presented as eval namespace methods. */
+	evalBoundToolNames?: Iterable<string>;
 	/** Accessor for live MCP server instructions. */
 	getMcpServerInstructions?: () => Map<string, string> | undefined;
 	/** Installs a host-owned MCP instructions source; see {@link AgentSession.setMcpServerInstructionsSource}. */
@@ -462,6 +534,8 @@ export interface AgentSessionConfig {
 	ttsrManager?: TtsrManager;
 	/** Secret obfuscator for provider and edit content. */
 	obfuscator?: SecretObfuscator;
+	/** Registry and vault lifecycle shared with the SDK's provider and tool boundaries. */
+	secrets?: SessionSecrets;
 	/** Logical owner for retained eval kernels created by this session. */
 	evalKernelOwnerId?: string;
 	/** Async job manager owned and disposed by this session. */
@@ -472,6 +546,11 @@ export interface AgentSessionConfig {
 	agentId?: string;
 	/** Whether this is a top-level or subagent session. */
 	agentKind?: "main" | "sub";
+	/**
+	 * This top-level session's hold on the process-wide `skill://`/`rule://` snapshots, which its later skill lists
+	 * go to; absent for a session that does not publish them (a subagent, a helper session, one not yet holding its id).
+	 */
+	processSnapshots?: ProcessSnapshotHold;
 	/** Registry whose awaits table records this agent blocked on the user while a dialog waits for their answer. */
 	agentRegistry?: AgentRegistryApi;
 	/** Provider-facing session ID override. */
@@ -480,29 +559,17 @@ export interface AgentSessionConfig {
 	accountPoolScope?: SessionAccountPoolScope;
 	/** Whether the provider prompt-cache key was explicit or fork-inherited. */
 	providerPromptCacheKeySource?: "explicit" | "fork";
-	/** Full advisor toolset built against an advisor-scoped tool session. */
-	advisorTools?: AgentTool[];
+	/** Builds each advisor's own tool slate against a tool session no other advisor shares. */
+	advisorTools?: AdvisorToolFactory;
 	/**
-	 * Build a `grep` honoring a Cursor `pi_grep` frame's own context width and
-	 * match cap, against the advisor-scoped tool session. Without it an advisor
-	 * running on Cursor silently drops both fields.
-	 */
-	advisorCreateGrepTool?(options: { context?: number; totalMatchLimit?: number }): AgentTool | undefined;
-	/**
-	 * Build the `replace`-mode `edit` a Cursor `pi_edit` frame needs, against the
-	 * advisor-scoped tool session. The advisor's ordinary instance follows the
-	 * configured `edit.mode` and rejects the frame's `old_string`/`new_string` args.
-	 */
-	advisorCreateEditTool?(): AgentTool | undefined;
-	/**
-	 * The execute-time context the advisor's bridge tools resolve approval from.
+	 * The execute-time context for the advisor's loop and bridge tools.
 	 *
 	 * `ExtensionToolWrapper` reads `tools.approvalMode`, per-tool
 	 * `tools.approval.<tool>` policies and `autoApprove` only from this context;
 	 * with none it fails closed to `always-ask` with empty policies (no user
 	 * grant), so a bridge tool that needs a prompt cannot run unattended.
 	 */
-	advisorGetToolContext?: () => AgentToolContext | undefined;
+	advisorGetToolContext?: (toolCall?: ToolCallContext) => AgentToolContext | undefined;
 	/**
 	 * The live MCP connections the advisor's Cursor resource frames answer from.
 	 *
@@ -525,8 +592,16 @@ export interface AgentSessionConfig {
 	advisorConfigs?: AdvisorConfig[];
 	/** Config problems collected during WATCHDOG.yml discovery. */
 	advisorConfigWarnings?: string[];
+	/** User configuration directory used to rediscover the advisor roster. */
+	advisorConfigDir?: string;
 	/** Disconnect the MCP manager owned by this session during disposal. */
 	disconnectOwnedMcpManager?: () => Promise<void>;
+	/**
+	 * Reconnect the MCP manager owned by this session against the session's current cwd and
+	 * rebind its tools; serialized. Resolves `undefined` once the session is disposed. Absent
+	 * when the session borrows or disables MCP.
+	 */
+	reloadOwnedMcpServers?: () => Promise<MCPLoadResult | undefined>;
 	/** System prompt used by automatic session-title generation. */
 	titleSystemPrompt?: string;
 	/**
@@ -535,6 +610,11 @@ export interface AgentSessionConfig {
 	 * RPC, ACP, SDK and subagent sessions stay unnamed. Default: false.
 	 */
 	autoTitle?: boolean;
+	/**
+	 * The host shows the main session's title (the TUI, RPC and ACP clients), so a
+	 * todo replan may name an untitled session. `autoTitle` implies it. Default: false.
+	 */
+	showsTitle?: boolean;
 }
 
 /**
@@ -553,6 +633,8 @@ export interface QueuedInputAdmission {
 	readonly signal: AbortSignal;
 	/** Make this input withdrawable once it is preparing for a queue. */
 	track(): void;
+	/** Report this input as taken until the model-bound message can be withdrawn from its queue. */
+	markTaken(): void;
 	/** Allow withdrawal during an idle skill's read only behind a competing run. The returned function ends the read. */
 	trackSkillRead(): () => void;
 	/** Stop tracking admission. Transfer staged effects only if the input entered the queue. */
@@ -561,6 +643,12 @@ export interface QueuedInputAdmission {
 
 /** Options for AgentSession.prompt(). */
 export interface PromptOptions {
+	/** The submitted document. The string input is only its routing projection. */
+	richText?: readonly RichTextPart[];
+	/** Original submission time when the host has already displayed the prompt. */
+	submittedAt?: number;
+	/** Original slash invocation when the host rewrote it to the prompt. Queue edits match this text. */
+	typedText?: string;
 	/** Where this prompt came from; see {@link InputOrigin}. Default: inside. */
 	origin?: InputOrigin;
 	/** Whether to expand file-based prompt templates (default: true). */
@@ -608,6 +696,8 @@ export interface PromptOptions {
 	inputAdmission?: QueuedInputAdmission;
 	/** Prepare a tagged input's effects and track it immediately if it is queue-bound. */
 	prepareInput?: (queueBound: boolean) => QueuedInputAdmission;
+	/** Reject when the receiving host scope ended during admission waits, input preparation, or queue preparation. */
+	assertCurrent?: () => void;
 	/** Skip pre-send compaction checks for this prompt. */
 	skipCompactionCheck?: boolean;
 	/** Delegator's open-endedness description (task tool `solutionSpace`); replaces the prompt as `auto` thinking classification input. */
@@ -632,6 +722,12 @@ export interface PromptOptions {
 	 */
 	onPromptQueued?: (queued: readonly AgentMessage[]) => void;
 	/**
+	 * Called synchronously just before this prompt claims the agent for its own run, and again before each retry
+	 * when another run still holds the agent. A successful claim lets no other run start first, so the first
+	 * `agent_start` after the last call is this prompt's own run. Not called when the prompt goes onto a queue.
+	 */
+	onRunClaim?: () => void;
+	/**
 	 * Text prompts that must run after this one, in order. The session holds them off the
 	 * queue until this prompt reaches the agent (its run goes live, it lands on a queue, or an
 	 * extension or custom command finishes handling it), then queues them right behind it, so
@@ -640,7 +736,7 @@ export interface PromptOptions {
 	 * {@link DroppedPrompt.followUps}. An extension command among them rejects the whole
 	 * prompt before anything is sent.
 	 */
-	followUps?: readonly string[];
+	followUps?: readonly PromptFollowUp[];
 }
 
 /** {@link PromptOptions.idleSteer}: how a steer that finds its session idle waits for the next run. */
@@ -659,6 +755,8 @@ export interface IdleSteerOptions {
  *  {@link PromptOptions.followUps} is also reported when its setup throws or the
  *  extension command it ran fails, so the follow-ups are never lost with it. */
 export interface DroppedPrompt {
+	/** Original structured draft, when supplied. */
+	richText?: readonly RichTextPart[];
 	/** The prompt exactly as typed, before template/command expansion. */
 	text: string;
 	/** Image attachments submitted with the prompt. */
@@ -666,11 +764,16 @@ export interface DroppedPrompt {
 	/** Why the session refused it (e.g. the cost cap), for hosts to show beside the restored text; absent for an abort. */
 	reason?: string;
 	/** {@link PromptOptions.followUps} that were never sent, in order. */
-	followUps?: string[];
+	followUps?: PromptFollowUp[];
 }
+
+/** One queued list item: plain SDK input or a complete structured composer draft. */
+export type PromptFollowUp = string | { text: string; richText: readonly RichTextPart[]; images?: ImageContent[] };
 
 /** Options for AgentSession.followUp(). */
 export interface FollowUpOptions {
+	/** Structured prompt brought back to the editor on dequeue. */
+	richText?: readonly RichTextPart[];
 	/** Where this follow-up came from; see {@link InputOrigin}. Default: inside. */
 	origin?: InputOrigin;
 	/** Enqueue as a hidden developer message instead of a user follow-up. */
@@ -685,6 +788,8 @@ export interface FollowUpOptions {
 
 /** Options for AgentSession.steer(). */
 export interface SteerOptions {
+	/** Structured prompt brought back to the editor on dequeue. */
+	richText?: readonly RichTextPart[];
 	/** Where this steer came from; see {@link InputOrigin}. Default: inside. */
 	origin?: InputOrigin;
 	/** Explicit billing/initiator attribution. */
@@ -732,20 +837,6 @@ export interface SendUserMessageOptions {
 	origin?: InputOrigin;
 }
 
-/** Result from a handoff operation. */
-export interface HandoffResult {
-	document: string;
-	savedPath?: string;
-}
-
-/** Options controlling handoff generation. */
-export interface SessionHandoffOptions {
-	autoTriggered?: boolean;
-	signal?: AbortSignal;
-	/** `"outside"` when a person or an RPC client asked for this handoff; see {@link InputOrigin}. */
-	origin?: InputOrigin;
-}
-
 /** Result from cycleModel(). */
 export interface ModelCycleResult {
 	model: Model;
@@ -761,8 +852,9 @@ export interface RoleModelCycleResult {
 	role: string;
 }
 
-import type { ResolvedRoleModel } from "@oh-my-pi/pi-tui/overlays/model-picker";
-export type { ResolvedRoleModel } from "@oh-my-pi/pi-tui/overlays/model-picker";
+import type { ResolvedRoleModel } from "../modes/view-model/overlays/model-picker";
+export type { ResolvedRoleModel } from "../modes/view-model/overlays/model-picker";
+import type { AiuTotals } from "./aiu-billing";
 
 /** Resolvable role models and the currently active index. */
 export interface RoleModelCycle {
@@ -778,6 +870,7 @@ export interface ContextUsageBreakdown {
 	systemPromptTokens: number;
 	systemToolsTokens: number;
 	systemContextTokens: number;
+	instructionFilesTokens: number;
 	skillsTokens: number;
 	messagesTokens: number;
 }
@@ -806,6 +899,8 @@ export interface SessionStats {
 		committedCost: number;
 		acuCost: number;
 	};
+	/** Server-reported AI credits of the session and its subagent tree; absent until a call reported or missed one. */
+	aiu?: AiuTotals;
 	/** Concrete provider-routed model ids with finalized turn counts. */
 	routedModels?: Record<string, number>;
 	/** Failed edits by the engine's `errorKind`. */
@@ -833,7 +928,33 @@ export interface ResetSessionContextResult {
 }
 
 /** Queued user content restored to the editor. */
-export type RestoredQueuedMessage = { text: string; images?: ImageContent[] };
+export type RestoredQueuedMessage = { text: string; richText?: RichText; images?: ImageContent[] };
+
+/** Queue labels for legacy RPC consumers and exact documents for the editor and dock. */
+export interface QueueSnapshot {
+	steering: readonly string[];
+	followUp: readonly string[];
+	liveSteered: number;
+	richText?: { steering: readonly RichText[]; followUp: readonly RichText[] };
+}
+
+/** A queued message the dequeue key took back, tagged with the queue it left so the editor can restore its delivery. */
+export type DequeuedMessage = RestoredQueuedMessage & { queue: "steering" | "followUp" };
+
+export interface SideConversationNotice {
+	/** The side turn this notice preceded: zero for the first question. */
+	turn: number;
+	/** The exact notice text and section metadata sent with that turn. */
+	message: CustomMessage;
+}
+
+/** Instruction-section notices replayed by a keyed side topic on the same main-history base. */
+export interface SideConversationNotices {
+	promptDigest: string;
+	baseLength: number;
+	baseEntryId?: string | null;
+	notices: SideConversationNotice[];
+}
 
 /** Options for the same ephemeral side turn used by /btw. */
 export interface EphemeralTurnOptions {
@@ -844,17 +965,9 @@ export interface EphemeralTurnOptions {
 	history?: readonly Message[];
 	/** Opaque provider-lineage key for a series of related side turns. Rotate it after cancellation or failure before retrying. */
 	conversationKey?: string;
-	/**
-	 * The keyed conversation's topic (a `/btw` record id), which outlives the rotations of `conversationKey`: the
-	 * instruction-section notices its turns sent are kept by topic, so a follow-up after a failed or cancelled turn
-	 * places them as the turns before it did. Defaults to `conversationKey`.
-	 */
+	/** Stable topic identity, independent of transport lineage rotations. Defaults to `conversationKey`. */
 	topicId?: string;
-	/**
-	 * The notices the topic's earlier turns sent ({@link EphemeralTurnResult.notices}), as saved with the topic. Read
-	 * when this session keeps none for the topic (a reopened session): each is replayed before its turn while the main
-	 * conversation's base is the one they were computed against.
-	 */
+	/** Notices saved with the topic, replayed only on their original prompt and history base. */
 	notices?: SideConversationNotices;
 	/** Omit tool definitions and request no tool calls. Rejects before inference on transports with mandatory native tools (Cursor). Tool calls are never executed, even when this option is omitted. */
 	tools?: false;
@@ -872,6 +985,14 @@ export interface EphemeralTurnOptions {
 	 * off-transcript callers can journal the spend. A throw is logged, never surfaced.
 	 */
 	onUsage?: (message: AssistantMessage) => void;
+	/**
+	 * Names the turn in the session journal (`recap`, `btw`). When set and no
+	 * `onUsage` is given, every billed attempt is written as a `model_usage` entry
+	 * with its reply; the prompt is left out, since the turn reads the conversation.
+	 * `/btw` records stay off the active path so their billing cannot invalidate promotion, and the
+	 * result's {@link BtwAssistantMessage.btwUsageOrigin} names the billed row for `branchFromBtw`.
+	 */
+	purpose?: string;
 	signal?: AbortSignal;
 	dedupeReply?: boolean;
 	/**
@@ -884,48 +1005,28 @@ export interface EphemeralTurnOptions {
 	replyMaxBytes?: number;
 }
 
+/**
+ * The `model_usage` row that billed a default `/btw` answer, named by its persisted identity. Plain JSON, so the
+ * binding survives a caller serializing the answer; `AgentSession.branchFromBtw` checks it against that row and
+ * strips it before the answer joins a conversation.
+ */
+export interface BtwUsageOrigin {
+	/** Journal (`SessionManager.getSessionId()`) the row was written to. */
+	sessionId: string;
+	entryId: string;
+	/** The leaf the side turn read, which the row hangs under and promotion must still stand on. */
+	parentId: string | null;
+	/** The row's timestamp: the provider reply's own time. */
+	timestamp: string;
+}
+
+/** An ephemeral turn's reply; a default `/btw` turn whose call was billed carries its billing row. */
+export type BtwAssistantMessage = AssistantMessage & { btwUsageOrigin?: BtwUsageOrigin };
+
 /** A side-turn response that is not appended to session history. */
 export interface EphemeralTurnResult {
 	replyText: string;
-	assistantMessage: AssistantMessage;
-	/**
-	 * For a keyed conversation (`conversationKey`): the notices the topic's turns sent up to this one, this turn's
-	 * included, against the base this request read. Save them with the topic and pass them back as
-	 * {@link EphemeralTurnOptions.notices}, so a follow-up in a later process sends the same bytes.
-	 */
+	assistantMessage: BtwAssistantMessage;
+	/** Save with the topic and pass to its next request, including after reopening the session. */
 	notices?: SideConversationNotices;
-}
-
-/**
- * The instruction-section notices a keyed side conversation (a `/btw` topic) sent, each with the side turn it came
- * before, and the main conversation they were computed against. A follow-up on the same base replays each notice right
- * before its turn, so it sends the bytes the earlier requests sent and reads their cached prefix; on another base they
- * are dropped, and what is due is told after the replayed turns.
- *
- * A `/btw` topic keeps this as JSON in `entry-<id>.notices`, beside its record `entry-<id>.json`, in the session's
- * `btw-history/` directory (`BtwHistoryStore`), so a reopened session places them too. The record's own format does
- * not change: a build that predates the file reads every record and ignores the file.
- */
-export interface SideConversationNotices {
-	/** Digest of the base system prompt the notices were computed against (`currentPromptDigest`). */
-	promptDigest: string;
-	/** How many messages of the main conversation the side requests carried before their own. */
-	baseLength: number;
-	/**
-	 * The id of the main conversation's newest conversation entry then, on its branch (`null` when it had none): what a
-	 * reopened session compares in place of the live last message. Entries that hold no message (the exit marker a
-	 * closing process appends) do not move it. Absent when the base ended with a reply still streaming, which no entry
-	 * holds: no later request can tell it reads the same base.
-	 */
-	baseEntryId?: string | null;
-	/** Each notice as it went out, in the order sent. */
-	notices: SideConversationNotice[];
-}
-
-/** One instruction-section notice a side conversation sent. */
-export interface SideConversationNotice {
-	/** The side turn it came right before: 0 for the topic's first question, n for its n-th follow-up. */
-	turn: number;
-	/** The notice as sent: its full text (`content`) and the section it tells (`details`). */
-	message: CustomMessage;
 }

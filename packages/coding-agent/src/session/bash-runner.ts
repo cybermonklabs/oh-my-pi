@@ -8,10 +8,13 @@ import {
 	drainAbortedShells,
 	executeBash as executeBashCommand,
 	releaseShellSessions,
+	sessionShellEnv,
 } from "../exec/bash-executor";
 import type { ExtensionRunner } from "../extensibility/extensions";
 import { outputMeta } from "../tools/output-meta";
 import { clampTimeout } from "../tools/tool-timeouts";
+import { OutputSink } from "../tools/streaming-output";
+import type { IdleRecord } from "./agent-session-types";
 import type { BashExecutionMessage } from "./messages";
 import type { SessionManager } from "./session-manager";
 
@@ -40,6 +43,8 @@ export interface BashExecuteOptions {
 	excludeFromContext?: boolean;
 	useUserShell?: boolean;
 	pty?: BashPtyOptions;
+	/** Ownership is captured at admission, never while the command waits for a reset. */
+	onAdmitted?: (isCurrentConversation: () => boolean) => void;
 	/** Receives the `bashExecution` message the run is recorded as, once it is persisted or queued for a mid-turn flush. */
 	onRecorded?: (message: BashExecutionMessage) => void;
 }
@@ -63,12 +68,16 @@ export interface BashRunnerHost {
 	settings: Settings;
 	extensionRunner(): ExtensionRunner | undefined;
 	isStreaming(): boolean;
+	admitCommand(signal: AbortSignal): Promise<boolean> | undefined;
+	commandPresentationScope(): () => boolean;
+	recordIdle(record: IdleRecord): void;
 }
 
 /** Owns bash execution and preserves result ownership across transcript transitions. */
 export class BashRunner {
 	readonly #host: BashRunnerHost;
-	#abortControllers = new Set<AbortController>();
+	#abortControllers = new Map<AbortController, "waiting" | "active">();
+	#disposing = false;
 	/** Session ids of cancelled commands; a command keeps the id it started under across transitions. */
 	#cancelledSessionIds = new Set<string>();
 	#pendingMessages: PendingBashMessage[] = [];
@@ -89,11 +98,32 @@ export class BashRunner {
 		onChunk?: (chunk: string) => void,
 		options?: BashExecuteOptions,
 	): Promise<BashResult> {
+		const abortController = new AbortController();
+		this.#abortControllers.set(abortController, "waiting");
+		try {
+			while (!this.#disposing && !abortController.signal.aborted) {
+				const admission = this.#host.admitCommand(abortController.signal);
+				if (!admission) break;
+				if (!(await admission)) {
+					abortController.abort();
+					break;
+				}
+			}
+			if (this.#disposing || abortController.signal.aborted) {
+				this.#abortControllers.delete(abortController);
+				return { exitCode: undefined, cancelled: true, ...(await new OutputSink().dump("cancelled")) };
+			}
+		} catch (error) {
+			this.#abortControllers.delete(abortController);
+			throw error;
+		}
+		this.#abortControllers.set(abortController, "active");
 		const target = this.#captureSessionTarget();
 		let targetTransferred = false;
 		const excludeFromContext = options?.excludeFromContext === true;
 		const cwd = this.#host.sessionManager.getCwd();
 		try {
+			options?.onAdmitted?.(this.#host.commandPresentationScope());
 			const extensionRunner = this.#host.extensionRunner();
 			if (extensionRunner?.hasHandlers("user_bash")) {
 				const hookResult = await extensionRunner.emitUserBash({
@@ -103,6 +133,7 @@ export class BashRunner {
 					cwd,
 				});
 				if (hookResult?.result) {
+					this.#abortControllers.delete(abortController);
 					targetTransferred = true;
 					await this.#recordResultForTarget(target, command, hookResult.result, options);
 					return hookResult.result;
@@ -119,14 +150,12 @@ export class BashRunner {
 			// and a legacy hook that mutates its context.env in place (a supported
 			// pattern) would otherwise poison that cache for every later command.
 			const shellEnv =
-				options?.useUserShell === true
+				options?.useUserShell === true && !abortController.signal.aborted
 					? extensionRunner
 							?.getRegisteredTool("bash")
 							?.definition.shellEnv?.({ command, cwd, env: { ...this.#host.settings.getShellConfig().env } })
 					: undefined;
 
-			const abortController = new AbortController();
-			this.#abortControllers.add(abortController);
 			let result: BashResult;
 			try {
 				result = await executeBashCommand(command, {
@@ -139,7 +168,10 @@ export class BashRunner {
 					cwd,
 					timeout: clampTimeout("bash", undefined, cfgToolsMaxTimeout.get(this.#host.settings)) * 1000,
 					onMinimizedSave: originalText => this.#saveOriginalArtifact(target, originalText),
-					env: shellEnv,
+					env: {
+						...shellEnv,
+						...sessionShellEnv({ id: target.sessionId, file: this.#host.sessionManager.getSessionFile() }),
+					},
 					useUserShell: options?.useUserShell,
 					pty: options?.pty,
 				});
@@ -151,6 +183,7 @@ export class BashRunner {
 			await this.#recordResultForTarget(target, command, result, options);
 			return result;
 		} finally {
+			this.#abortControllers.delete(abortController);
 			if (!targetTransferred) await this.#releaseSessionTarget(target);
 		}
 	}
@@ -176,9 +209,24 @@ export class BashRunner {
 		});
 	}
 
-	/** Cancels every running bash command. */
-	abort(): void {
-		for (const abortController of this.#abortControllers) abortController.abort();
+	/** Public cancellation includes requests that have not captured an execution target yet. */
+	abort(options?: { activeOnly?: boolean }): void {
+		for (const [controller, state] of this.#abortControllers) {
+			if (!options?.activeOnly || state === "active") {
+				controller.abort();
+				if (state === "waiting") this.#abortControllers.delete(controller);
+			}
+		}
+	}
+
+	beginDispose(): void {
+		this.#disposing = true;
+		for (const [controller, state] of this.#abortControllers) {
+			if (state === "waiting") {
+				controller.abort();
+				this.#abortControllers.delete(controller);
+			}
+		}
 	}
 
 	/** Waits for every cancelled command's native TERM→KILL cleanup, whichever session it started under. */
@@ -188,7 +236,13 @@ export class BashRunner {
 
 	/** Whether a bash command is currently running. */
 	get isRunning(): boolean {
-		return this.#abortControllers.size > 0;
+		for (const state of this.#abortControllers.values()) if (state === "active") return true;
+		return false;
+	}
+
+	get isWaiting(): boolean {
+		for (const state of this.#abortControllers.values()) if (state === "waiting") return true;
+		return false;
 	}
 
 	/** Whether bash results are waiting for a safe persistence boundary. */
@@ -299,7 +353,7 @@ export class BashRunner {
 	async #saveOriginalArtifact(target: BashSessionTarget, originalText: string): Promise<string | undefined> {
 		try {
 			const destination = target.destination ?? (await target.pending);
-			return await destination?.manager.saveArtifact(originalText, "bash-original");
+			return await destination?.manager.saveArtifact(originalText);
 		} catch {
 			return undefined;
 		}
@@ -338,10 +392,14 @@ export class BashRunner {
 
 	#appendMessage(destination: BashAppendDestination, message: BashExecutionMessage): void {
 		switch (destination.kind) {
-			case "current":
-				this.#host.agent.appendMessage(message);
-				destination.manager.appendMessage(message);
+			case "current": {
+				const manager = destination.manager;
+				this.#host.recordIdle({
+					make: () => this.#host.agent.appendMessage(message),
+					save: () => manager.appendMessage(message),
+				});
 				break;
+			}
 			case "detached":
 				destination.manager.appendMessage(message);
 				break;

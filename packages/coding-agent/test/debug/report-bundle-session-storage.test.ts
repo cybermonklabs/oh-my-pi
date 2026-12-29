@@ -28,6 +28,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { getConfigRootDir, removeWithRetries, setAgentDir } from "@oh-my-pi/pi-utils";
+import { openTestSqlClient } from "../helpers/sql-session-storage";
 import { paddedTranscript, raceAfterFirstChunk } from "../session/chunked-read-race";
 import { LEASE_BACKENDS, openLeaseDb, STILL } from "../session/sql-session-lease-fixture";
 
@@ -163,7 +164,7 @@ describe("debug report bundle over the session storage", () => {
 		// directory (not the client that wrote it) fails, or leaves the subagent transcripts out of the bundle.
 		const root = await reportRoot();
 		const databasePath = path.join(root, "sessions.db");
-		const writerClient = new SQL(`sqlite:${databasePath}`);
+		const writerClient = openTestSqlClient(`sqlite:${databasePath}`);
 		clients.push(writerClient);
 		const writer = await SqlSessionStorage.create({ client: writerClient });
 		const sessionFile = path.join(root, "elsewhere", "2026-11-02T00-00-00_CURRENT.jsonl");
@@ -175,7 +176,7 @@ describe("debug report bundle over the session storage", () => {
 			'{"type":"session","id":"Nested"}\n',
 		);
 		await writer.drain();
-		const readerClient = new SQL(`sqlite:${databasePath}`);
+		const readerClient = openTestSqlClient(`sqlite:${databasePath}`);
 		clients.push(readerClient);
 		const reader = await SqlSessionStorage.create({ client: readerClient });
 
@@ -196,19 +197,33 @@ describe("debug report bundle over the session storage", () => {
 
 	it.each(backends)(
 		"clears only old tool artifacts and keeps every transcript under the %s storage",
-		async (_name, open) => {
+		async (name, open) => {
 			const root = await reportRoot();
 			const storage = await open();
 			setDefaultSessionStorage(storage);
 			const sessionsDir = path.join(root, "sessions");
 			const sessionFile = path.join(sessionsDir, "project", "2026-09-01T00-00-00_OLD.jsonl");
 			const artifactsDir = sessionFile.slice(0, -6);
+			const recentSessionFile = path.join(sessionsDir, "project", "2026-10-01T00-00-00_NEW.jsonl");
+			const recentArtifactsDir = recentSessionFile.slice(0, -6);
 			const transcripts = new Map([
 				[sessionFile, '{"type":"session","id":"OLD"}\n'],
 				[path.join(artifactsDir, "Sub.jsonl"), '{"type":"session","id":"Sub"}\n'],
 				[path.join(artifactsDir, "Sub", "Sub.Nested.jsonl"), '{"type":"session","id":"Nested"}\n'],
+				[path.join(artifactsDir, "gone.jsonl"), '{"type":"session","id":"Gone"}\n'],
+				[recentSessionFile, '{"type":"session","id":"NEW"}\n'],
 			]);
 			for (const [file, content] of transcripts) await storage.writeText(file, content);
+			await storage.drain?.();
+			const fortyDaysAgo = new Date(Date.now() - 40 * 24 * 60 * 60 * 1000);
+			if (name === "sql") {
+				const client = clients.at(-1)!;
+				await client.unsafe(`UPDATE omp_session_files SET mtime_ms = ? WHERE path != ?`, [
+					fortyDaysAgo.getTime(),
+					recentSessionFile,
+				]);
+				await storage.refresh?.();
+			}
 			// Transcript sidecars are local files in every mode.
 			const sidecars = [
 				path.join(artifactsDir, "Sub.jsonl.tombstone"),
@@ -220,27 +235,30 @@ describe("debug report bundle over the session storage", () => {
 				path.join(artifactsDir, "1.bash.log"),
 				path.join(artifactsDir, "Sub", "2.read.log"),
 				path.join(artifactsDir, "gone", "3.bash.log"),
+				path.join(recentArtifactsDir, "5.bash.log"),
 			];
 			for (const artifact of oldArtifacts) await Bun.write(artifact, "old tool output");
-			// Everything so far, directories included, was last touched 40 days ago.
-			const fortyDaysAgo = new Date(Date.now() - 40 * 24 * 60 * 60 * 1000);
+			// Backdate the spills independently of the transcripts' later use.
 			for (const entry of await fs.readdir(sessionsDir, { recursive: true })) {
 				await fs.utimes(path.join(sessionsDir, entry), fortyDaysAgo, fortyDaysAgo);
 			}
 			const recentArtifact = path.join(artifactsDir, "4.edit.log");
 			await Bun.write(recentArtifact, "recent tool output");
+			const now = new Date();
+			await fs.utimes(recentArtifactsDir, now, now);
+			if (name === "file") await fs.utimes(recentSessionFile, now, now);
 
 			const stats = await getArtifactCacheStats(sessionsDir, 30);
 			expect(stats.count).toBe(oldArtifacts.length);
 			expect(stats.totalSize).toBe(oldArtifacts.length * "old tool output".length);
 			const removed = await clearArtifactCache(sessionsDir, 30);
 
-			expect(removed).toEqual({ removed: oldArtifacts.length });
+			expect(removed).toEqual({ removed: stats.count });
 			for (const [file, content] of transcripts) expect(await storage.readText(file)).toBe(content);
 			for (const sidecar of sidecars) expect(await Bun.file(sidecar).text()).toBe("sidecar");
 			expect(await Bun.file(recentArtifact).text()).toBe("recent tool output");
 			for (const artifact of oldArtifacts) expect(await Bun.file(artifact).exists()).toBe(false);
-			// A directory the clear emptied goes too.
+			// A subagent spill-root directory the clear emptied goes too.
 			const goneExists = await fs.stat(path.join(artifactsDir, "gone")).then(
 				() => true,
 				() => false,

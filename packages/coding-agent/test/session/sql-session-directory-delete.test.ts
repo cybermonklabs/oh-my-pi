@@ -20,6 +20,12 @@ const FILE = `/sessions/p/2026-12-05T00-00-00-001Z_${ID}.jsonl`;
 const STEM = FILE.slice(0, -6);
 const UNDER = [`${STEM}/One.jsonl`, `${STEM}/deep/Two.jsonl`, `${STEM}/\tlow.jsonl`];
 const BESIDE = [`${STEM} b.jsonl`, `${STEM}0.jsonl`, `${STEM}-x/Keep.jsonl`];
+// MySQL picks a covering primary-key scan of a tiny table over the directory range; these rows,
+// outside the deleted key range, keep the range the cheaper plan.
+const UNRELATED = Array.from({ length: 100 }, (_unused, n) => {
+	const id = `01a1f601-0000-7000-8000-${n.toString(16).padStart(12, "0")}`;
+	return { id, path: `/sessions/unrelated/2026-12-05T00-00-00-001Z_${id}.jsonl` };
+});
 
 interface PlanNode {
 	"Node Type": string;
@@ -75,6 +81,8 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 				await store.drain();
 				for (const file of [FILE, ...UNDER, ...BESIDE])
 					await store.writeText(file, transcript(ID, `blob:sha256:${hash}`));
+				for (const { id, path } of UNRELATED) await store.writeText(path, transcript(id, `blob:sha256:${hash}`));
+				const survivors = [...BESIDE, ...UNRELATED.map(({ path }) => path)].sort();
 				await store.drain();
 				const staged = `${STEM}/Unpublished.jsonl#staging-1796462400000-dead`;
 				await db.sql(`INSERT INTO ${db.table}_parts (path, start_offset, content) VALUES (@1, 0, 'staged')`, [
@@ -105,12 +113,12 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 					expect(scanDeltas[`${db.table}_refs`]).toBe(0);
 					if (indexed) expect(scanDeltas[`${db.table}_parts`]).toBe(0);
 				}
-				expect((await db.paths()).sort()).toEqual([...BESIDE].sort());
+				expect((await db.paths()).sort()).toEqual(survivors);
 				for (const suffix of ["_parts", "_refs", "_ids"]) {
 					const paths = (await db.sql(`SELECT DISTINCT path FROM ${db.table}${suffix}`))
 						.map(row => String(row.path))
 						.sort();
-					expect(paths).toEqual([...BESIDE].sort());
+					expect(paths).toEqual(survivors);
 				}
 				const refs = sent.filter(({ sql }) => sql.startsWith("SELECT sha256, path FROM "));
 				expect(refs.length).toBeGreaterThan(0);
@@ -153,7 +161,10 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 								sql: query.sql,
 								scans: found.map(node => `${node["Node Type"]}:${node["Relation Name"] ?? node["Index Name"]}`),
 							});
-							expect(found.filter(node => indexed || node["Relation Name"] !== `${db.table}_parts`)).toEqual([]);
+							expect(
+								found.filter(node => indexed || node["Relation Name"] !== `${db.table}_parts`),
+								JSON.stringify({ adapter, sql: query.sql, values: query.values, plan: plan.Plan }),
+							).toEqual([]);
 						}
 					} finally {
 						await planner.end();
@@ -167,16 +178,19 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 							`${adapter === "sqlite" ? "EXPLAIN QUERY PLAN" : "EXPLAIN"} ${query.sql}`,
 							query.values,
 						);
+						const diagnostic = JSON.stringify({ adapter, sql: query.sql, values: query.values, plan });
 						if (adapter === "sqlite")
 							expect(
 								plan.some(
 									row =>
 										String(row.detail).includes("SEARCH") && String(row.detail).includes("path>? AND path<?"),
 								),
+								diagnostic,
 							).toBe(true);
 						else
 							expect(
 								plan.some(row => row.key === "PRIMARY" && ["range", "index_merge"].includes(String(row.type))),
+								diagnostic,
 							).toBe(true);
 						console.log("DIRECTORY_RANGE", adapter, JSON.stringify(plan));
 					}

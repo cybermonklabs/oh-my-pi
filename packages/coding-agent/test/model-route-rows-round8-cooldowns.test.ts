@@ -1,8 +1,8 @@
 /**
- * The row of LINUX-2309's `c-member-tests` for finding 6 of Kimi K3.1 Pro's review of the member (87d725fd): a worker
- * thread keeps the later deadline its owner holds for a route when its own record is shorter. The row drives
- * AgentSessions in a worker's mirror registry (`joinWorker`) and asserts which route received which request, and the
- * deadline a caller reads.
+ * Model-route regression tests (round 8, cooldowns):
+ * a worker thread keeps the later deadline its owner holds for a route when its own record is shorter (finding 6).
+ * The row drives AgentSessions in a worker's mirror registry (`joinWorker`) and asserts which route received which
+ * request, and the deadline a caller reads.
  */
 import { describe, expect, it } from "bun:test";
 import type { MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
@@ -29,7 +29,7 @@ const UPSTREAM_RESET: MockResponse = {
 	errorMessage: "upstream connect error or disconnect/reset before headers. reset reason: connection termination",
 };
 
-describe("c-member-tests rows: review round 8 of the member (87d725fd), cooldowns", () => {
+describe("model-route rows: review round 8, cooldowns", () => {
 	it("round 8, Kimi finding 6 (a worker keeps its owner's later deadline): with the owner's hour for Sol on the link and no owner batch delivered, a subagent's five minutes on Sol leave no session of the worker sending to Sol six minutes on", async () => {
 		const thread = joinWorker(rows, rows.registry);
 		// The owner holds Sol for an hour; its broadcast is on the link to the worker, not received.

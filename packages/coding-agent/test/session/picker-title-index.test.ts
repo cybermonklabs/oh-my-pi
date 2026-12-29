@@ -1,17 +1,17 @@
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
-import * as os from "node:os";
 import * as path from "node:path";
 import {
-	closeSessionIndex,
 	listSessionTitles,
 	lookupSessionTitle,
 	recordSessionTitles,
 } from "@oh-my-pi/pi-coding-agent/session/session-index";
+import { parseSessionFileName, resolveResumeTarget } from "@oh-my-pi/pi-coding-agent/session/session-listing";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
-import { removeSyncWithRetries } from "@oh-my-pi/pi-utils";
-import { useAgentDir } from "../helpers/settings-test-state";
+import { syncTranscriptIndex } from "@oh-my-pi/pi-coding-agent/session/transcript-index";
+import { listPanelPastSessions } from "@oh-my-pi/pi-coding-agent/tools/browser/relay/panel-sessions";
+import { useTempAgentDir } from "../helpers/session-dirs-3";
 import { makeAssistantMessage } from "../session-manager/helpers";
 
 /** Each storage read of session bytes, including the requested offsets or windows. */
@@ -75,36 +75,15 @@ class ReadCountingStorage extends FileSessionStorage {
  * backfills titles for the next listing.
  */
 describe("resume picker title index", () => {
-	let testAgentDir: string;
-	let cwd: string;
-	let agentState: AsyncDisposableStack;
+	const dirs = useTempAgentDir("omp-picker-titles-");
 
-	beforeEach(async () => {
-		await using acquired = new AsyncDisposableStack();
-		agentState = acquired;
-		testAgentDir = acquired.adopt(fs.mkdtempSync(path.join(os.tmpdir(), "omp-picker-titles-")), dir =>
-			removeSyncWithRetries(dir),
-		);
-		cwd = path.join(testAgentDir, "cwd");
-		fs.mkdirSync(cwd, { recursive: true });
-		useAgentDir(acquired, testAgentDir);
-		acquired.defer(closeSessionIndex);
-		closeSessionIndex();
-		agentState = acquired.move();
-	});
-
-	afterEach(async () => {
-		await agentState.disposeAsync();
-	});
-
-	async function createSession(title?: string): Promise<string> {
+	async function createSession(title?: string, cwd = dirs.cwd): Promise<string> {
 		const session = SessionManager.create(cwd);
 		session.appendMessage({ role: "user", content: `prompt for ${title ?? "untitled"}`, timestamp: 1 });
 		if (title) await session.setSessionName(title, "user");
 		session.appendMessage(makeAssistantMessage());
 		await session.flush();
-		const file = session.getSessionFile();
-		if (!file) throw new Error("session did not materialize");
+		const file = session.getSessionFile()!;
 		await session.close();
 		return file;
 	}
@@ -116,39 +95,118 @@ describe("resume picker title index", () => {
 		fs.truncateSync(titled, 0);
 		expect([...listSessionTitles().values()]).toEqual(["Indexed title"]);
 
-		const listing = await SessionManager.listForPicker(cwd);
+		const listing = await SessionManager.listForPicker(dirs.cwd);
 
 		// No valid indexed candidates: the initial rows are the full scan's untitled fallback, not the rejected file.
 		expect(listing.sessions.map(session => [session.path, session.title])).toEqual([[untitled, undefined]]);
 		expect((await listing.complete).map(session => session.path)).toEqual([untitled]);
 	});
 
+	it("groups a cold All projects row under its real hyphenated directory before the title scan completes", async () => {
+		const cwd = path.join(dirs.cwd, "design-system");
+		fs.mkdirSync(cwd);
+		const titled = await createSession("Draft guidelines", cwd);
+		await syncTranscriptIndex();
+		// Past the 4 KiB prefix, the first-paint row is built from the header read alone, before the title scan.
+		const pad = { type: "custom", customType: "pad", id: "pad", parentId: null, data: "x".repeat(8192) };
+		fs.appendFileSync(titled, `${JSON.stringify(pad)}\n`);
+		const listing = await SessionManager.listAllForPicker();
+		expect(listing.sessions.find(row => row.path === titled)?.cwd).toBe(cwd);
+		expect((await listing.complete).map(row => row.path)).toEqual([titled]);
+	});
+
+	it("reads a real project header for the first All projects rows when no transcript index exists", async () => {
+		const titled = await createSession("Draft guidelines");
+		const listing = await SessionManager.listAllForPicker();
+		expect(listing.sessions.find(row => row.path === titled)).toMatchObject({
+			cwd: dirs.cwd,
+			size: fs.statSync(titled).size,
+		});
+		await listing.complete;
+	});
+
 	it("backfills legacy header titles and keeps valid indexed rows under their current title", async () => {
-		const sessionDir = SessionManager.getDefaultSessionDir(cwd);
+		const sessionDir = SessionManager.getDefaultSessionDir(dirs.cwd);
 		fs.mkdirSync(sessionDir, { recursive: true });
 		const id = Bun.randomUUIDv7();
 		const legacy = path.join(sessionDir, `2024-01-01T00-00-00-000Z_${id}.jsonl`);
-		const header = { type: "session", version: 4, id, timestamp: "2024-01-01T00:00:00.000Z", cwd, title: "Legacy" };
-		fs.writeFileSync(legacy, `${JSON.stringify(header)}\n`);
+		const timestamp = "2024-01-01T00:00:00.000Z";
+		fs.writeFileSync(
+			legacy,
+			`${JSON.stringify({ type: "session", version: 4, id, timestamp, cwd: dirs.cwd, title: "Legacy" })}\n`,
+		);
 		expect(lookupSessionTitle(id)).toBeUndefined();
 
-		// Nothing indexed: the first listing waits for the full scan.
-		const first = await SessionManager.listForPicker(cwd);
+		// Nothing indexed: the first listing reads the recent header.
+		const first = await SessionManager.listForPicker(dirs.cwd);
 		expect(first.sessions.map(session => session.title)).toEqual(["Legacy"]);
 		await first.complete;
 
 		expect(lookupSessionTitle(id)).toBe("Legacy");
 		recordSessionTitles(new Map([[id, "Stale indexed title"]]));
-		const second = await SessionManager.listForPicker(cwd);
+		const second = await SessionManager.listForPicker(dirs.cwd);
 		await second.complete;
 		expect(second.sessions.map(session => [session.path, session.title, session.created.toISOString()])).toEqual([
-			[legacy, "Legacy", "2024-01-01T00:00:00.000Z"],
+			[legacy, "Legacy", timestamp],
 		]);
+	});
+
+	it("leaves side panel chats out of both picker passes and out of --continue", async () => {
+		const terminal = await createSession("Terminal chat");
+		process.env.PI_SESSION_ORIGIN = "chrome";
+		try {
+			await createSession("Panel chat");
+		} finally {
+			delete process.env.PI_SESSION_ORIGIN;
+		}
+		const listing = await SessionManager.listForPicker(dirs.cwd);
+		expect(listing.sessions.map(session => session.path)).toEqual([terminal]);
+		expect((await listing.complete).map(session => session.path)).toEqual([terminal]);
+		const resumed = await SessionManager.continueRecent(dirs.cwd);
+		expect(resumed.getSessionFile()).toBe(terminal);
+		await resumed.close();
+	});
+
+	it("lists only side panel chats as the panel's past sessions, newest first", async () => {
+		await createSession("Terminal chat");
+		process.env.PI_SESSION_ORIGIN = "chrome";
+		let older: string;
+		let newer: string;
+		try {
+			older = await createSession("Find my orders");
+			newer = await createSession("Compare prices");
+		} finally {
+			delete process.env.PI_SESSION_ORIGIN;
+		}
+		fs.utimesSync(older, new Date(1_000_000), new Date(1_000_000));
+
+		const past = await listPanelPastSessions([dirs.cwd]);
+		expect(past.map(session => [session.path, session.title, session.cwd])).toEqual([
+			[newer, "Compare prices", dirs.cwd],
+			[older, "Find my orders", dirs.cwd],
+		]);
+	});
+
+	it("still resumes a side panel chat by explicit id, from its project and from another", async () => {
+		process.env.PI_SESSION_ORIGIN = "chrome";
+		let panel: string;
+		try {
+			panel = await createSession("Panel chat");
+		} finally {
+			delete process.env.PI_SESSION_ORIGIN;
+		}
+		const id = parseSessionFileName(panel)?.id;
+		if (!id) throw new Error("session file name records no id");
+
+		expect((await resolveResumeTarget(id, dirs.cwd))?.session.path).toBe(panel);
+		const elsewhere = path.join(dirs.dir, "elsewhere");
+		fs.mkdirSync(elsewhere);
+		expect((await resolveResumeTarget(id, elsewhere))?.session.path).toBe(panel);
 	});
 
 	// The first rows must not wait for body/tail reads; completion must still return prompt and status metadata.
 	it("reads one 4 KiB header prefix for each of 50 indexed rows and accounts for the separate complete scan", async () => {
-		const sessionDir = SessionManager.getDefaultSessionDir(cwd);
+		const sessionDir = SessionManager.getDefaultSessionDir(dirs.cwd);
 		fs.mkdirSync(sessionDir, { recursive: true });
 		const titles = new Map<string, string>();
 		const expected: Array<{ path: string; title: string; created: string; size: number; firstMessage: string }> = [];
@@ -160,7 +218,7 @@ describe("resume picker title index", () => {
 			const title = `Current ${index}`;
 			// Creation comes from the adopted header, not the newer filename or mtime.
 			const created = `2023-12-01T00:${minute}:00.000Z`;
-			const header = { type: "session", version: 4, id, timestamp: created, cwd, title };
+			const header = { type: "session", version: 4, id, timestamp: created, cwd: dirs.cwd, title };
 			const prompt = `prompt ${index}`;
 			const user = {
 				type: "message",
@@ -181,7 +239,7 @@ describe("resume picker title index", () => {
 		recordSessionTitles(titles);
 		const storage = new ReadCountingStorage();
 
-		const listing = await SessionManager.listForPicker(cwd, sessionDir, storage, "directory");
+		const listing = await SessionManager.listForPicker(dirs.cwd, sessionDir, storage, "directory");
 		// Completion starts only after the first pass. It may already have queued a read before this await returns:
 		// the first 50 reads are header validation, and every later read belongs to the complete scan; none is dropped.
 		const firstPassReads = storage.reads.slice(0, files.length);

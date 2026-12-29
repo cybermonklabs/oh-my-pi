@@ -22,26 +22,39 @@ import * as envApiKey from "@oh-my-pi/pi-ai/env-api-key";
 import { createMockModel, type MockModel, type MockResponse, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { GEMINI_HEADER_RUNAWAY_THRESHOLD } from "@oh-my-pi/pi-ai/utils/thinking-loop";
+import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { EVAL_STATE_CONTEXT_TYPE } from "@oh-my-pi/pi-coding-agent/eval/state";
+import { buildMemoryToolDeveloperInstructions, getMemoryRoot } from "@oh-my-pi/pi-coding-agent/memories";
+import { persistRecall, recallReducer } from "@oh-my-pi/pi-coding-agent/memory-backend/recall-entry";
 import type { CreateAgentSessionOptions } from "@oh-my-pi/pi-coding-agent/sdk";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { runBtwTurn } from "@oh-my-pi/pi-coding-agent/session/btw-turn";
+import { INTERRUPTED_TURN_ERROR, isInterruptedTurnAbort } from "@oh-my-pi/pi-coding-agent/session/exit-diagnostics";
 import {
 	type CustomMessage,
 	convertToLlm,
 	RETRY_REPLACED_TURN_ENTRY_TYPE,
 } from "@oh-my-pi/pi-coding-agent/session/messages";
+import { ModelRouter } from "@oh-my-pi/pi-coding-agent/session/model-router";
+import { MEMORY_SNAPSHOT_ENTRY_TYPE } from "@oh-my-pi/pi-coding-agent/session/open-facts";
+import { PROVIDER_REFUSAL_CUSTOM_TYPE, providerRefusalData } from "@oh-my-pi/pi-coding-agent/session/provider-refusal";
 import { readResumeIdSet } from "@oh-my-pi/pi-coding-agent/session/resume-record";
-import type { CompactionEntry, SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
+import { modelContextReducer } from "@oh-my-pi/pi-coding-agent/session/session-context";
+import {
+	type CompactionEntry,
+	type SessionEntry,
+	USER_TODO_EDIT_CUSTOM_TYPE,
+} from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { modelCooldownHoldMessage } from "@oh-my-pi/pi-coding-agent/session/model-cooldown-guard";
 import { decodeReducerState } from "@oh-my-pi/pi-coding-agent/session/session-reducers";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { unpackOrigins, usageReducer } from "@oh-my-pi/pi-coding-agent/session/session-usage";
 import { TurnRecovery, type TurnRecoveryHost } from "@oh-my-pi/pi-coding-agent/session/turn-recovery";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import type { RichTextPart } from "@oh-my-pi/pi-wire";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import { answer, copiesIn, toolCallAnswer } from "../helpers/anthropic-gateway";
 import { MESSAGE_START_FRAME, OVERLOADED_FRAME, RATE_LIMIT_FRAME, TEXT_FRAMES } from "../helpers/kept-turn-session";
@@ -54,6 +67,7 @@ import {
 	FullReadStorage,
 	type OpenedSession,
 	openAgentSession,
+	OPENAI_NATIVE_COMPACTION,
 	recordsWithOffsets,
 	REOPEN_IDS,
 	rewriteCompaction,
@@ -83,6 +97,8 @@ interface FixtureSteps {
 	 * compaction itself, and `kept` appends before the cut.
 	 */
 	keepsNone?: boolean;
+	/** The compaction's provider-native payload (`preserveData`), when it is not one that keeps none. */
+	preserveData?: Record<string, unknown>;
 	/** After the compaction. */
 	afterCompaction?: (manager: SessionManager) => void;
 }
@@ -91,7 +107,8 @@ interface FixtureSteps {
  * A compacted session of about 1.2 MB at a new file under `dir`, written through `SessionManager` on file storage
  * while {@link deterministic}: `beforeCut` appends at the start, about 1,200 KiB of requests and replies follow (a
  * resume reads a session of 1 MiB or more from its newest compaction's cut on), `kept` appends, then a compaction that
- * keeps the last 25 requests and replies and what `kept` appended (or keeps none), then `afterCompaction` appends.
+ * keeps the last 25 requests and replies and what `kept` appended, with the payload `preserveData` (or keeps none),
+ * then `afterCompaction` appends.
  */
 async function generateCompactedSession(dir: string, steps: FixtureSteps): Promise<Fixture> {
 	const undo = deterministic();
@@ -112,7 +129,7 @@ async function generateCompactedSession(dir: string, steps: FixtureSteps): Promi
 		if (steps.keepsNone) {
 			manager.appendCompaction("summary", undefined, "", 1000, { preserveData: ANTHROPIC_NATIVE_KEPT_NONE });
 		} else {
-			manager.appendCompaction("summary", undefined, ids.at(-25)!, 1000);
+			manager.appendCompaction("summary", undefined, ids.at(-25)!, 1000, { preserveData: steps.preserveData });
 		}
 		steps.afterCompaction?.(manager);
 		await manager.close();
@@ -384,6 +401,45 @@ function recoveryOver(manager: SessionManager, messages: AgentMessage[]): TurnRe
 	return new TurnRecovery(host, { deferFallbackChainValidation: true });
 }
 
+/**
+ * A `TurnRecovery` over `manager` whose requested model is `requested`, with the chain `chain`, and its router. Its fit
+ * check has the gate of `SessionMaintenance.contextFitsModel`: of a session read from its newest compaction on, the
+ * stored model context for the model is read first, which refuses a model whose context starts before the cut. Every
+ * model fits; each route judged is pushed onto `judged`.
+ */
+function routeRecoveryOver(
+	manager: SessionManager,
+	modelRegistry: ModelRegistry,
+	requested: Model,
+	chain: readonly Model[],
+	judged: string[],
+): { recovery: TurnRecovery; router: ModelRouter } {
+	const requestedRoute = `${requested.provider}/${requested.id}`;
+	const settings = Settings.isolated({
+		"retry.modelFallback": true,
+		"retry.fallbackChains": { [requestedRoute]: chain.map(model => `${model.provider}/${model.id}`) },
+	});
+	settings.setModelRole("default", requestedRoute);
+	const router = new ModelRouter({ registry: modelRegistry, settings });
+	const host = {
+		sessionManager: manager,
+		settings,
+		modelRegistry,
+		configWarnings: [],
+		model: () => requested,
+		requestedModel: () => requested,
+		modelRouter: () => router,
+		thinkingLevel: () => undefined,
+		thinkingLevelCeiling: () => undefined,
+		contextFitsModel: (model: Model) => {
+			if (!manager.isHistoryLoaded()) manager.readReducer(modelContextReducer, { model });
+			judged.push(`${model.provider}/${model.id}`);
+			return true;
+		},
+	} as unknown as TurnRecoveryHost;
+	return { recovery: new TurnRecovery(host, { deferFallbackChainValidation: true }), router };
+}
+
 /** The stored message of the entry `id`. */
 function storedMessage(manager: SessionManager, id: string): AgentMessage {
 	const entry = manager.getEntry(id);
@@ -496,6 +552,61 @@ const SAVED_NOTICE: CustomMessage = {
 	timestamp: FIXED_NOW,
 };
 
+/** A request, its finished answer, and the eval runtime snapshot an idle context rebuild persists after them. */
+function appendIdleEvalSnapshot(manager: SessionManager): void {
+	manager.appendMessage(user("the finished request"));
+	manager.appendMessage(assistant("the finished answer", "anthropic"));
+	manager.appendMessage({
+		role: "custom",
+		customType: EVAL_STATE_CONTEXT_TYPE,
+		content: "eval runtime state",
+		display: false,
+		attribution: "agent",
+		timestamp: Date.now(),
+	});
+}
+
+/**
+ * Branch ends `omp --restore` reads (`AgentSession.restoreInterruptedTurn`), each with whether a turn is left to go on
+ * with: the tail is the branch's last message, an eval runtime snapshot aside where it follows a finished answer, and
+ * an abort's model is that of the newest reply since the last `/clear`, else the session's.
+ */
+const RESTORE_TAILS: Record<string, { steps: FixtureSteps; restores: boolean }> = {
+	// A compaction that keeps none followed the snapshot: the record alone holds the answer and the snapshot.
+	"an idle eval snapshot after a finished answer, before the cut": {
+		steps: { kept: appendIdleEvalSnapshot, keepsNone: true },
+		restores: false,
+	},
+	// Exit recovery of an older release read that snapshot as a cut-off turn and closed it: the abort closed none.
+	"an older release's abort of an idle eval snapshot before the cut": {
+		steps: {
+			kept: appendIdleEvalSnapshot,
+			keepsNone: true,
+			afterCompaction: manager => {
+				manager.appendMessage({
+					...assistant("", "anthropic"),
+					content: [],
+					stopReason: "aborted",
+					errorMessage: INTERRUPTED_TURN_ERROR,
+				});
+			},
+		},
+		restores: false,
+	},
+	// A crash cut off the request after `/clear`; the reply before the `/clear` went out on another model.
+	"a request after /clear, a reply of another model before it": {
+		steps: {
+			afterCompaction: manager => {
+				manager.appendMessage(user("ask another model"));
+				manager.appendMessage(assistant("its answer", "openai", "gpt-5-mini"));
+				manager.appendResetBoundary();
+				manager.appendMessage(user("the request after /clear"));
+			},
+		},
+		restores: true,
+	},
+};
+
 /** A reply's usage that bills nothing. */
 const NO_USAGE: AssistantMessage["usage"] = {
 	input: 0,
@@ -594,12 +705,12 @@ const REFUSAL_MODELS_YML = `providers:
         maxTokens: 128000
 `;
 
-/** A model-cooldown hold of the gateway's OpenAI route: the held turn is dropped and walks to another family. */
-function heldOpenAiReply(route: string, modelRegistry: ModelRegistry): MockResponse {
-	const untilMs = Date.now() + 60_000;
-	modelRegistry.suppressSelector(route, untilMs, "cooldown");
-	return { stopReason: "error", errorMessage: modelCooldownHoldMessage(route, untilMs, "cooldown") };
-}
+/** OpenAI's refusal of a request it flags for cybersecurity risk: the turn walks to a route of another family. */
+const CYBER_POLICY: MockResponse = {
+	stopReason: "error",
+	errorMessage:
+		"cyber_policy: This content was flagged for possible cybersecurity risk. If this seems wrong, try rephrasing your request.",
+};
 
 /** A streamed provider reply of `body`'s frames. */
 function sse(body: string): Response {
@@ -611,6 +722,16 @@ const EMPTY_STOP_FRAMES =
 	MESSAGE_START_FRAME +
 	`event: message_delta\ndata: ${JSON.stringify({ type: "message_delta", delta: { stop_reason: "end_turn", stop_sequence: null }, usage: { output_tokens: 0 } })}\n\n` +
 	`event: message_stop\ndata: ${JSON.stringify({ type: "message_stop" })}\n\n`;
+
+/**
+ * A reply that streams only thinking, then fails on an overload: its failed turn holds content, so it is stored
+ * (`isEmptyErrorTurn`), and holds no visible text, so an automatic retry drops it rather than continue it.
+ */
+const THINKING_THEN_OVERLOAD_FRAMES =
+	MESSAGE_START_FRAME +
+	`event: content_block_start\ndata: ${JSON.stringify({ type: "content_block_start", index: 0, content_block: { type: "thinking", thinking: "" } })}\n\n` +
+	`event: content_block_delta\ndata: ${JSON.stringify({ type: "content_block_delta", index: 0, delta: { type: "thinking_delta", thinking: "Weighing the next request." } })}\n\n` +
+	OVERLOADED_FRAME;
 
 /** The SDK options of a session whose automatic retry is on, as by default, with short waits. */
 function retryOn(): Partial<CreateAgentSessionOptions> {
@@ -832,6 +953,162 @@ describe("release readers after a partial resume", () => {
 		});
 	}, 120_000);
 
+	// After a refusal of other models' reasoning replayed as text, a session leaves that reasoning out of its requests
+	// to the model that refused (`AgentSession.omitsDemotedReasoning`), also after a resume. The refusal record lies
+	// before the cut, so the entries the partial resume holds do not name the model: only the compaction's record does.
+	it("leaves replayed reasoning out for a model that refused it before the cut, as after a full resume", async () => {
+		using dir = TempDir.createSync("@omp-resume-release-demoted-reasoning-");
+		// A gateway route the catalog does not place: no catalog policy leaves the reasoning out for it.
+		const refusing = buildModel({
+			id: "corp-frontier-large",
+			name: "Claude Opus 5.5",
+			api: "anthropic-messages",
+			provider: "corp-gateway",
+			baseUrl: "http://localhost:4000",
+			input: ["text"],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			maxTokens: 8192,
+			contextWindow: 200_000,
+			reasoning: true,
+		});
+		const other = getBundledModel("openai", "gpt-4o-mini");
+		if (!other) throw new Error("Expected the bundled openai/gpt-4o-mini");
+		let refusal = "";
+		const f = await generateCompactedSession(dir.path(), {
+			beforeCut: manager => {
+				refusal = manager.appendCustomEntry(
+					PROVIDER_REFUSAL_CUSTOM_TYPE,
+					providerRefusalData({
+						...assistant("output streamed before the refusal", refusing.provider, refusing.id),
+						stopReason: "error",
+						stopDetails: { type: "refusal", category: "reasoning_extraction", explanation: null },
+						errorMessage: "Refusal (reasoning_extraction)",
+						demotedReasoningBlocks: 2,
+					}),
+				);
+			},
+			afterCompaction: appendLastTurn,
+		});
+		const [partial, full] = await onBothPaths(
+			f,
+			async ({ session, manager, path }) => {
+				if (path === "partial") expect(manager.getLoadedBranch().some(entry => entry.id === refusal)).toBe(false);
+				return [refusing, other].map(model => session.omitsDemotedReasoning(model));
+			},
+			{ fullOpen: true },
+		);
+		expect(full.result).toEqual([true, false]);
+		expect(partial.result).toEqual(full.result);
+		expect(partial).toMatchObject({ fences: 0, loaded: false });
+	}, 120_000);
+
+	// A session numbers the images, videos and attachments a request submits past every wire id its branch's messages
+	// bind, so one `$$IMG<N>$$` never names two images. The message that bound them lies before the cut, so the entries
+	// the partial resume holds do not give the next id: only the compaction's record does.
+	it("numbers the next image, video and attachment past the wire ids bound before the cut, as after a full resume", async () => {
+		using dir = TempDir.createSync("@omp-resume-release-atom-refs-");
+		const boundBeforeCut: readonly RichTextPart[] = [
+			"compare ",
+			{ type: "image", n: 1, ref: 3 },
+			" with ",
+			{ type: "video", n: 1, ref: 2 },
+			" and ",
+			{ type: "paste", n: 1, ref: 4, wrapped: true, content: ["the attached notes"] },
+		];
+		let bound = "";
+		const f = await generateCompactedSession(dir.path(), {
+			beforeCut: manager => {
+				bound = manager.appendMessage({ ...user("compare the attachments"), richText: boundBeforeCut });
+			},
+			afterCompaction: appendLastTurn,
+		});
+		const [partial, full] = await onBothPaths(
+			f,
+			async ({ session, manager, path }) => {
+				if (path === "partial") expect(manager.getLoadedBranch().some(entry => entry.id === bound)).toBe(false);
+				await session.prompt("compare again", {
+					richText: [
+						"compare again ",
+						{ type: "image", n: 1 },
+						" with ",
+						{ type: "video", n: 1 },
+						" and ",
+						{ type: "paste", n: 1, wrapped: true, content: "the newer notes" },
+					],
+				});
+				const sent = session.messages.findLast(message => message.role === "user");
+				if (sent?.role !== "user") throw new Error("Expected the submitted request");
+				return sent.richText?.flatMap(part =>
+					typeof part !== "string" && (part.type === "image" || part.type === "video" || part.type === "paste")
+						? [`${part.type} ${part.ref}`]
+						: [],
+				);
+			},
+			{ fullOpen: true },
+		);
+		expect(full.result).toEqual(["image 4", "video 3", "paste 5"]);
+		expect(partial.result).toEqual(full.result);
+		expect(partial).toMatchObject({ fences: 0, loaded: false });
+	}, 120_000);
+
+	// A session restores its to-do list from the newest snapshot on the branch, a task saved `blocked` (a status since
+	// removed) as `pending`. The snapshot lies before the cut: only the compaction's record holds it.
+	it("restores a to-do snapshot from before the cut, its blocked task pending, as after a full resume", async () => {
+		using dir = TempDir.createSync("@omp-resume-release-todo-");
+		const f = await generateCompactedSession(dir.path(), {
+			beforeCut: manager => {
+				manager.appendCustomEntry(USER_TODO_EDIT_CUSTOM_TYPE, {
+					phases: [
+						{
+							name: "Build",
+							tasks: [
+								{ content: "wire the probe", status: "blocked" },
+								{ content: "ship it", status: "pending" },
+							],
+						},
+					],
+				});
+			},
+			afterCompaction: appendLastTurn,
+		});
+		const [partial, full] = await onBothPaths(f, async ({ session }) => session.getTodoPhases(), { fullOpen: true });
+		expect(full.result).toEqual([
+			{
+				name: "Build",
+				tasks: [
+					{ content: "wire the probe", status: "pending" },
+					{ content: "ship it", status: "pending" },
+				],
+			},
+		]);
+		expect(partial.result).toEqual(full.result);
+		expect(partial).toMatchObject({ fences: 0, loaded: false });
+	}, 120_000);
+
+	// A resumed session reuses the recall its transcript recorded, and Mnemopi reports the reused memories that changed
+	// by previewing each as the recall's query chose (`#recallChanges`): without the query, a long memory's preview is
+	// its head and reads as changed. The recall lies before the cut: only the compaction's record holds it.
+	it("gives the query of a recall recorded before the cut, as after a full resume", async () => {
+		using dir = TempDir.createSync("@omp-resume-release-recall-query-");
+		const recall = {
+			text: "the recalled block",
+			memories: [{ id: "memory-1", text: "the part of a long memory the query chose" }],
+			query: "the query the recall ran",
+		};
+		const f = await generateCompactedSession(dir.path(), {
+			beforeCut: manager => persistRecall(manager, "test-scope", recall),
+			afterCompaction: appendLastTurn,
+		});
+		const [partial, full] = await onBothPaths(
+			f,
+			async ({ manager }) => manager.readReducer(recallReducer, { scope: "test-scope" }).persisted,
+			{ fullOpen: true },
+		);
+		expect(full.result).toEqual(recall);
+		expect(partial.result).toEqual(full.result);
+		expect(partial).toMatchObject({ fences: 0, loaded: false });
+	}, 120_000);
+
 	// The recoveries find a turn's entry, and the marks that name it, on the whole stored branch, and copy the rows
 	// after a dropped turn, a compaction among them. Each read the history first: a whole-branch walk met the fence.
 	it.each(Object.keys(DROPS))(
@@ -896,6 +1173,80 @@ describe("release readers after a partial resume", () => {
 		});
 		expect(partial.result.outcome).toBe(full.result.outcome);
 		expect(partial.result.requests).toBe(1);
+	}, 120_000);
+
+	// `omp --restore` goes on with a turn only when the branch's tail is left unfinished, and closes it with an abort of
+	// the newest reply's model since the last `/clear`; an idle eval snapshot after a finished answer is no tail.
+	it.each(Object.keys(RESTORE_TAILS))(
+		"restores %s as after a full resume",
+		async tail => {
+			const { steps, restores } = RESTORE_TAILS[tail]!;
+			using dir = TempDir.createSync("@omp-resume-release-restore-");
+			const f = await generateCompactedSession(dir.path(), steps);
+			const [partial, full] = await onBothPaths(
+				f,
+				async ({ session, manager, requests }) => {
+					const before = new Set(manager.getEntriesView().map(entry => entry.id));
+					const restored = await session.restoreInterruptedTurn();
+					await session.waitForIdle();
+					const aborts = manager
+						.getEntriesView()
+						.flatMap(entry =>
+							entry.type === "message" &&
+							entry.message.role === "assistant" &&
+							isInterruptedTurnAbort(entry.message) &&
+							!before.has(entry.id)
+								? [`${entry.message.provider}/${entry.message.model}`]
+								: [],
+						);
+					const model = `${session.model?.provider}/${session.model?.id}`;
+					return { restored, requests: requests.length, aborts, model };
+				},
+				{ fullOpen: true },
+			);
+			expect(full.result).toMatchObject({ restored: restores, requests: restores ? 1 : 0 });
+			expect(full.result.aborts).toEqual(restores ? [full.result.model] : []);
+			expect(partial.result).toEqual(full.result);
+			// A branch with no turn to go on with is left as it is, the entries before the cut unread.
+			if (!restores) expect(partial).toMatchObject({ fences: 0, loaded: false });
+		},
+		120_000,
+	);
+
+	// A restore settles each background job the previous process left running (`restoreTerminatedBashJobs`), read on
+	// the whole branch: a job started before the cut gets its failed row too.
+	it("settles a background job started before the cut as it restores a cut-off turn, as after a full resume", async () => {
+		using dir = TempDir.createSync("@omp-resume-release-restore-jobs-");
+		const f = await generateCompactedSession(dir.path(), {
+			beforeCut: manager => {
+				manager.appendMessage(user("start the build in the background"));
+				manager.appendMessage({
+					...assistant("", "anthropic"),
+					content: [{ type: "toolCall", id: "call-build", name: "bash", arguments: { command: "make build" } }],
+					stopReason: "toolUse",
+				});
+				manager.appendMessage({
+					...toolResult("bash", { async: { type: "bash", jobId: "bg_build", state: "running" } }),
+					toolCallId: "call-build",
+				});
+				manager.appendMessage(assistant("the build runs in the background", "anthropic"));
+			},
+			afterCompaction: manager => {
+				manager.appendMessage(user("the last request"));
+			},
+		});
+		const [partial, full] = await onBothPaths(
+			f,
+			async ({ session }) => {
+				const restored = await session.restoreInterruptedTurn();
+				await session.waitForIdle();
+				const job = session.asyncJobManager?.getJob("bg_build");
+				return { restored, job: job && { status: job.status, label: job.label } };
+			},
+			{ fullOpen: true },
+		);
+		expect(full.result).toMatchObject({ restored: true, job: { status: "failed" } });
+		expect(partial.result).toEqual(full.result);
 	}, 120_000);
 
 	// A rewind reads the exploration branch whole and moves back to the checkpoint; it reads the history first, as the
@@ -1091,6 +1442,37 @@ describe("release readers after a partial resume", () => {
 		120_000,
 	);
 
+	// An automatic retry takes a stored failed turn out of the context and marks the drop (`recordDroppedTurn`), which
+	// after a partial resume reads the history first. The retried run waits for that mark, so its entries follow the
+	// mark as after a full resume, also when the history read takes longer than the retry's wait.
+	it("marks the drop of a retried turn before the retried run as after a full resume, retry on", async () => {
+		using dir = TempDir.createSync("@omp-resume-release-retry-drop-");
+		const f = await generateCompactedSession(dir.path(), { afterCompaction: appendLastTurn });
+		const [partial, full] = await onBothPaths(
+			f,
+			async ({ session, manager, requests }) => {
+				const loadHistory = manager.loadHistory.bind(manager);
+				// A real delay, not a hold an event releases: the retry waits for this read before its next
+				// request, so no later event of the run can end the hold.
+				vi.spyOn(manager, "loadHistory").mockImplementation(async reason => {
+					await Bun.sleep(100);
+					return loadHistory(reason);
+				});
+				await session.prompt("the next request");
+				await session.waitForIdle();
+				return withMintedIdsNamed(requests);
+			},
+			{
+				options: retryOn(),
+				reply: turn => (turn === 1 ? sse(THINKING_THEN_OVERLOAD_FRAMES) : answer(turn)),
+				reopen: true,
+			},
+		);
+		expect(partial.stored).toBe(full.stored);
+		expect(partial.result).toBe(full.result);
+		expect(full.stored).toContain(`"customType":"${RETRY_REPLACED_TURN_ENTRY_TYPE}"`);
+	}, 120_000);
+
 	// A compaction an embedder appends through the public `SessionManager` while a retried turn runs can move the newest
 	// cut past an entry a recovery searches for: the failed turn's, its pending error's, a kept turn's. The recovery
 	// then reads the history and finds the entry on the whole branch, as a full open does, and writes the same mark.
@@ -1191,6 +1573,160 @@ describe("release readers after a partial resume", () => {
 		expect(full.stored).toContain("accepted-terminal-empty-stop");
 	}, 120_000);
 
+	/**
+	 * Where a reply equal to the accepted empty one lands, after a request of its own, while
+	 * `#discardAcceptedTerminalEmptyStop` waits on the stored branch it searches (`storedBranchFor`): in the wait on the
+	 * branch from the cut, also with another reader reading that branch again before the recovery goes on; in the wait on
+	 * the branch view of a session read whole; and as the history load resolves that a compaction past the reply needs.
+	 * In the last one the leaf moves back to the reply's prompt first, so what lands is on another branch from there. The
+	 * recovery takes out that prompt too, as the reply follows it directly: a turn before it wrote the prompt and tool
+	 * records, and a reply with billed output is not repeated by the provider, which writes a usage row for each repeat.
+	 * The branch the recovery searches must be the one it asked for, so it discards the reply it was asked about.
+	 */
+	const EMPTY_STOP_INTERLEAVINGS = {
+		"from the cut": { storage: "partial", hook: "getBranchFromCut", rereads: false },
+		"from the cut, read again by another reader": { storage: "partial", hook: "getBranchFromCut", rereads: true },
+		"of a session read whole": { storage: "full", hook: "getBranchView", rereads: false },
+		"after the history load a compaction past the reply needs": {
+			storage: "partial",
+			hook: "loadHistory",
+			rereads: false,
+		},
+		"from the cut, on another branch of its prompt": {
+			storage: "partial",
+			hook: "getBranchFromCut",
+			rereads: false,
+			moves: true,
+		},
+	} as const;
+	for (const [where, interleaving] of Object.entries(EMPTY_STOP_INTERLEAVINGS)) {
+		it(`discards the accepted empty stop it was asked about when an equal reply lands as it reads the branch ${where}`, async () => {
+			using dir = TempDir.createSync("@omp-resume-release-empty-stop-interleaved-");
+			const f = await generateCompactedSession(dir.path(), { afterCompaction: appendLastTurn });
+			const reset = deterministic(REOPEN_IDS);
+			const moves = "moves" in interleaving;
+			try {
+				const storage = interleaving.storage === "full" ? new FullReadStorage() : new FileSessionStorage();
+				const opened = await openAgentSession(f.file, f.dir, storage, retryOn(), () =>
+					sse(moves ? EMPTY_STOP_FRAMES.replaceAll('"output_tokens":0', '"output_tokens":5') : EMPTY_STOP_FRAMES),
+				);
+				try {
+					expect(opened.path).toBe(interleaving.storage);
+					const { manager, session } = opened;
+					const readCut = manager.getBranchFromCut.bind(manager);
+					let originalId: string | undefined;
+					let laterId: string | undefined;
+					// Called from the recovery's own read of the stored branch, before it awaits.
+					const fromRecovery = () => {
+						const stack = new Error().stack ?? "";
+						return (
+							originalId === undefined &&
+							stack.includes("storedBranchFor") &&
+							stack.includes("discardAcceptedTerminalEmptyStop")
+						);
+					};
+					const sendNote = async () => {
+						await session.sendCustomMessage(
+							{ customType: "test.advisor", content: "an advisor's note", display: false, attribution: "agent" },
+							{ deliverAs: "nextTurn", triggerTurn: true, acceptTerminalEmptyStop: true },
+						);
+						await session.waitForIdle();
+					};
+					if (moves) await sendNote();
+					// Before the recovery goes on, a request and a reply equal to the empty one land on the branch.
+					const landLaterReply = (branch: readonly SessionEntry[]) => {
+						const original = branch.findLast(
+							entry => entry.type === "message" && entry.message.role === "assistant",
+						);
+						if (original?.type !== "message" || original.message.role !== "assistant") {
+							throw new Error("Expected the accepted empty reply on the branch the recovery reads");
+						}
+						expect(original.message.content).toEqual([]);
+						originalId = original.id;
+						// A clone: the stored reply knows its entry's id under a symbol, which another reply does not share.
+						const reply = structuredClone(original.message);
+						queueMicrotask(() => {
+							if (moves) manager.branch(original.parentId!);
+							manager.appendMessage(user("a request written while the recovery waits"));
+							laterId = manager.appendMessage(reply);
+							// A card kept out of context belongs to the transcript, not to the discarded turn.
+							manager.appendCustomMessageEntry(
+								"test.card",
+								"a late card",
+								true,
+								undefined,
+								"agent",
+								undefined,
+								true,
+							);
+							if (interleaving.rereads) readCut();
+						});
+					};
+					let unsubscribe = () => {};
+					if (interleaving.hook === "loadHistory") {
+						// A compaction at the turn's end puts the cut past the reply, so the recovery loads the history first.
+						let compacted = false;
+						unsubscribe = session.subscribe(event => {
+							if (event.type !== "turn_end" || compacted) return;
+							compacted = true;
+							appendPublicCompaction({ at: "turn_end", keptFrom: "custom", rebuild: false }, session, manager);
+						});
+						const load = manager.loadHistory.bind(manager);
+						vi.spyOn(manager, "loadHistory").mockImplementation(async (...args) => {
+							const asked = fromRecovery();
+							await load(...args);
+							if (asked) landLaterReply(manager.getBranchView());
+						});
+					} else if (interleaving.hook === "getBranchView") {
+						const read = manager.getBranchView.bind(manager);
+						vi.spyOn(manager, "getBranchView").mockImplementation(() => {
+							const branch = read();
+							if (fromRecovery()) landLaterReply(branch);
+							return branch;
+						});
+					} else {
+						vi.spyOn(manager, "getBranchFromCut").mockImplementation(() => {
+							const branch = readCut();
+							if (fromRecovery()) landLaterReply(branch);
+							return branch;
+						});
+					}
+					try {
+						await sendNote();
+					} finally {
+						unsubscribe();
+						vi.restoreAllMocks();
+					}
+					expect(originalId).toBeDefined();
+					expect(laterId).toBeDefined();
+					expect(manager.getEntry(laterId!)).toBeDefined();
+					expect(manager.isHistoryLoaded()).toBe(
+						interleaving.storage === "full" || interleaving.hook === "loadHistory",
+					);
+					if (moves) {
+						const promptId = manager.getEntry(originalId!)?.parentId;
+						expect(manager.getEntry(promptId!)?.type).toBe("custom_message");
+					}
+					const active = manager.getLoadedBranch();
+					expect(
+						active.some(entry => entry.type === "custom" && entry.customType === "accepted-terminal-empty-stop"),
+					).toBe(true);
+					// The empty reply the recovery was asked about left the branch, with the request and reply after it.
+					expect(active.some(entry => entry.id === originalId)).toBe(false);
+					expect(active.some(entry => entry.id === laterId)).toBe(false);
+					// The card that landed in the wait stays, once; one on a branch without the discarded reply stays there.
+					expect(
+						active.filter(entry => entry.type === "custom_message" && entry.customType === "test.card"),
+					).toHaveLength(moves ? 0 : 1);
+				} finally {
+					await opened.close();
+				}
+			} finally {
+				reset();
+			}
+		}, 120_000);
+	}
+
 	// A public compaction whose cut is the accepted empty reply itself. The reply is then the first entry of the newest
 	// part and its parent, the prompt, lies before the cut: the case above cuts at a custom entry after the reply, so the
 	// reply is not in the newest part at all and the `replyIndex(newest) > 0` guard of
@@ -1231,124 +1767,6 @@ describe("release readers after a partial resume", () => {
 		expect(partial).toMatchObject({ fences: 0, loaded: true });
 		expect(full.stored).toContain("accepted-terminal-empty-stop");
 	}, 120_000);
-
-	/**
-	 * Where a reply equal to the accepted empty one lands, after a request of its own, while
-	 * `#discardAcceptedTerminalEmptyStop` waits on the stored branch it searches (`storedBranchFor`): in the wait on the
-	 * branch from the cut, also with another reader reading that branch again before the recovery goes on; in the wait on
-	 * the branch view of a session read whole; and as the history load resolves that a compaction past the reply needs.
-	 * The branch the recovery searches must be the one it asked for, so it discards the reply it was asked about.
-	 */
-	const EMPTY_STOP_INTERLEAVINGS = {
-		"from the cut": { storage: "partial", hook: "getBranchFromCut", rereads: false },
-		"from the cut, read again by another reader": { storage: "partial", hook: "getBranchFromCut", rereads: true },
-		"of a session read whole": { storage: "full", hook: "getBranchView", rereads: false },
-		"after the history load a compaction past the reply needs": {
-			storage: "partial",
-			hook: "loadHistory",
-			rereads: false,
-		},
-	} as const;
-	for (const [where, interleaving] of Object.entries(EMPTY_STOP_INTERLEAVINGS)) {
-		it(`discards the accepted empty stop it was asked about when an equal reply lands as it reads the branch ${where}`, async () => {
-			using dir = TempDir.createSync("@omp-resume-release-empty-stop-interleaved-");
-			const f = await generateCompactedSession(dir.path(), { afterCompaction: appendLastTurn });
-			const reset = deterministic(REOPEN_IDS);
-			try {
-				const storage = interleaving.storage === "full" ? new FullReadStorage() : new FileSessionStorage();
-				const opened = await openAgentSession(f.file, f.dir, storage, retryOn(), () => sse(EMPTY_STOP_FRAMES));
-				try {
-					expect(opened.path).toBe(interleaving.storage);
-					const { manager, session } = opened;
-					const readCut = manager.getBranchFromCut.bind(manager);
-					let originalId: string | undefined;
-					let laterId: string | undefined;
-					// Called from the recovery's own read of the stored branch, before it awaits.
-					const fromRecovery = () => {
-						const stack = new Error().stack ?? "";
-						return (
-							originalId === undefined &&
-							stack.includes("storedBranchFor") &&
-							stack.includes("discardAcceptedTerminalEmptyStop")
-						);
-					};
-					// Before the recovery goes on, a request and a reply equal to the empty one land on the branch.
-					const landLaterReply = (branch: readonly SessionEntry[]) => {
-						const original = branch.findLast(
-							entry => entry.type === "message" && entry.message.role === "assistant",
-						);
-						if (original?.type !== "message" || original.message.role !== "assistant") {
-							throw new Error("Expected the accepted empty reply on the branch the recovery reads");
-						}
-						expect(original.message.content).toEqual([]);
-						originalId = original.id;
-						const reply = { ...original.message };
-						queueMicrotask(() => {
-							manager.appendMessage(user("a request written while the recovery waits"));
-							laterId = manager.appendMessage(reply);
-							if (interleaving.rereads) readCut();
-						});
-					};
-					let unsubscribe = () => {};
-					if (interleaving.hook === "loadHistory") {
-						// A compaction at the turn's end puts the cut past the reply, so the recovery loads the history first.
-						let compacted = false;
-						unsubscribe = session.subscribe(event => {
-							if (event.type !== "turn_end" || compacted) return;
-							compacted = true;
-							appendPublicCompaction({ at: "turn_end", keptFrom: "custom", rebuild: false }, session, manager);
-						});
-						const load = manager.loadHistory.bind(manager);
-						vi.spyOn(manager, "loadHistory").mockImplementation(async (...args) => {
-							const asked = fromRecovery();
-							await load(...args);
-							if (asked) landLaterReply(manager.getBranchView());
-						});
-					} else if (interleaving.hook === "getBranchView") {
-						const read = manager.getBranchView.bind(manager);
-						vi.spyOn(manager, "getBranchView").mockImplementation(() => {
-							const branch = read();
-							if (fromRecovery()) landLaterReply(branch);
-							return branch;
-						});
-					} else {
-						vi.spyOn(manager, "getBranchFromCut").mockImplementation(() => {
-							const branch = readCut();
-							if (fromRecovery()) landLaterReply(branch);
-							return branch;
-						});
-					}
-					try {
-						await session.sendCustomMessage(
-							{ customType: "test.advisor", content: "an advisor's note", display: false, attribution: "agent" },
-							{ deliverAs: "nextTurn", triggerTurn: true, acceptTerminalEmptyStop: true },
-						);
-						await session.waitForIdle();
-					} finally {
-						unsubscribe();
-						vi.restoreAllMocks();
-					}
-					expect(originalId).toBeDefined();
-					expect(laterId).toBeDefined();
-					expect(manager.getEntry(laterId!)).toBeDefined();
-					expect(manager.isHistoryLoaded()).toBe(
-						interleaving.storage === "full" || interleaving.hook === "loadHistory",
-					);
-					const active = manager.getLoadedBranch();
-					expect(
-						active.some(entry => entry.type === "custom" && entry.customType === "accepted-terminal-empty-stop"),
-					).toBe(true);
-					// The empty reply the recovery was asked about left the branch, with the request and reply after it.
-					expect(active.some(entry => entry.id === originalId)).toBe(false);
-					expect(active.some(entry => entry.id === laterId)).toBe(false);
-				} finally {
-					await opened.close();
-				}
-			} finally {
-				reset();
-			}
-		}, 120_000);
-	}
 
 	// Two failed turns the live context keeps, a public compaction between them. The first lies before the cut, the
 	// second after it: the newest part holds one of the two kept turns, so the `held.every(...)` guard of
@@ -1463,9 +1881,9 @@ describe("release readers after a partial resume", () => {
 			unregisterCustomApis(REFUSAL_MOCK_API);
 		});
 
-		// A failed request walks the turn to a route of another family and drops the failed turn, finding its entry and
-		// the rows after it on the whole stored branch; it reads the history first, as a whole-branch walk met the fence.
-		it("drops the failed turn and walks to the next route as after a full resume", async () => {
+		// A refusal walks the turn to a route of another family and drops the refused turn, finding its entry and the
+		// rows after it on the whole stored branch; it reads the history first, as a whole-branch walk met the fence.
+		it("drops the refused turn and walks to the next route as after a full resume", async () => {
 			using dir = TempDir.createSync("@omp-resume-release-refusal-");
 			await Bun.write(path.join(dir.path(), "models.yml"), REFUSAL_MODELS_YML);
 			const f = await generateCompactedSession(dir.path(), { afterCompaction: appendLastTurn });
@@ -1481,8 +1899,6 @@ describe("release readers after a partial resume", () => {
 			try {
 				const [partial, full] = await onBothManagers(f, async manager => {
 					const requested: string[] = [];
-					// Each run starts with no route cooling: the first request reaches the gateway, which holds it.
-					modelRegistry.clearSuppressedSelectors();
 					const mocks = new Map<string, MockModel>();
 					const mockFor = (model: Model): MockModel => {
 						const route = `${model.provider}/${model.id}`;
@@ -1494,7 +1910,7 @@ describe("release readers after a partial resume", () => {
 								handler: () => {
 									requested.push(route);
 									return model.identity.class === "openai"
-										? heldOpenAiReply(route, modelRegistry)
+										? CYBER_POLICY
 										: { content: ["answered by Claude"] };
 								},
 							});
@@ -1531,4 +1947,281 @@ describe("release readers after a partial resume", () => {
 			}
 		}, 120_000);
 	});
+
+	// A recorded router move repeats the newest thinking level change, which lies before the cut: the resume record
+	// keeps its levels (`core.newest-thinking-level`), so the move reads no entry before the cut.
+	it("repeats the newest thinking level from before the cut after a recorded move as after a full resume", async () => {
+		using dir = TempDir.createSync("@omp-resume-release-thinking-repeat-");
+		const f = await generateCompactedSession(dir.path(), {
+			beforeCut: manager => {
+				manager.appendThinkingLevelChange("high", "auto");
+			},
+			afterCompaction: appendLastTurn,
+		});
+		const authStorage = createInMemoryAuthStorage();
+		const modelRegistry = new ModelRegistry(authStorage, path.join(dir.path(), "models.yml"));
+		const sonnet = getBundledModel("anthropic", "claude-sonnet-4-5");
+		const mini = getBundledModel("openai", "gpt-4o-mini");
+		try {
+			const [partial, full] = await onBothManagers(f, async manager => {
+				const settings = Settings.isolated();
+				const host = {
+					sessionManager: manager,
+					settings,
+					modelRegistry,
+					configWarnings: [],
+					model: () => sonnet,
+					requestedModel: () => sonnet,
+					modelRouter: () => new ModelRouter({ registry: modelRegistry, settings }),
+					thinkingLevel: () => undefined,
+					emitSessionEvent: async () => {},
+				} as unknown as TurnRecoveryHost;
+				const recovery = new TurnRecovery(host, { deferFallbackChainValidation: true });
+				const fences = SessionManager.historyFenceHits.total;
+				await recovery.onRouteInstalled(sonnet, mini, sonnet, () => true, "usage spent for the requested model");
+				const appended = manager
+					.getLoadedBranch()
+					.slice(-2)
+					.map(entry =>
+						entry.type === "thinking_level_change"
+							? { type: entry.type, thinkingLevel: entry.thinkingLevel, configured: entry.configured }
+							: entry.type === "model_change"
+								? { type: entry.type, model: entry.model, fallback: entry.resolvedModelIsFallback }
+								: { type: entry.type },
+					);
+				return {
+					appended,
+					fences: SessionManager.historyFenceHits.total - fences,
+					loaded: manager.isHistoryLoaded(),
+				};
+			});
+			expect(partial.appended).toEqual(full.appended);
+			expect(full.appended).toEqual([
+				{ type: "model_change", model: `${mini.provider}/${mini.id}`, fallback: true },
+				{ type: "thinking_level_change", thinkingLevel: "high", configured: "auto" },
+			]);
+			expect(partial).toMatchObject({ fences: 0, loaded: false });
+		} finally {
+			authStorage.close();
+		}
+	}, 120_000);
+
+	// A route that cannot replay the newest compaction (an OpenAI-native one) reads its context from before the cut:
+	// the walk judges its fit once it reaches it, reads the history then, and tests that route again, as after a full
+	// resume.
+	it("walks to a route that cannot replay the newest compaction, reading the history for its fit, as after a full resume", async () => {
+		using dir = TempDir.createSync("@omp-resume-release-route-fit-");
+		const f = await generateCompactedSession(dir.path(), {
+			afterCompaction: appendLastTurn,
+			preserveData: OPENAI_NATIVE_COMPACTION,
+		});
+		vi.spyOn(envApiKey, "getEnvApiKey").mockReturnValue(undefined);
+		const authStorage = createInMemoryAuthStorage();
+		authStorage.keys.setRuntime("anthropic", "anthropic-test-key");
+		const modelRegistry = new ModelRegistry(authStorage, path.join(dir.path(), "models.yml"));
+		const gpt = getBundledModel("openai", "gpt-5.4");
+		const sonnet = getBundledModel("anthropic", "claude-sonnet-4-5");
+		const sonnetRoute = `${sonnet.provider}/${sonnet.id}`;
+		try {
+			const [partial, full] = await onBothManagers(f, async manager => {
+				const judged: string[] = [];
+				const { recovery } = routeRecoveryOver(manager, modelRegistry, gpt, [sonnet], judged);
+				const fences = SessionManager.historyFenceHits.total;
+				const serves = await recovery.hasRouteWithoutKeyOf(gpt, new AbortController().signal);
+				return {
+					serves,
+					judged,
+					fences: SessionManager.historyFenceHits.total - fences,
+					loaded: manager.isHistoryLoaded(),
+				};
+			});
+			expect(full).toEqual({ serves: true, judged: [sonnetRoute], fences: 0, loaded: true });
+			expect(partial).toEqual({ serves: true, judged: [sonnetRoute], fences: 1, loaded: true });
+		} finally {
+			authStorage.close();
+		}
+	}, 120_000);
+
+	// Between runs the session shows the route its next run will most likely take: a cooling requested model's next
+	// route, which cannot replay the newest compaction, has its fit judged on the history read first.
+	it("shows a cooling requested model's next route that cannot replay the newest compaction as after a full resume", async () => {
+		using dir = TempDir.createSync("@omp-resume-release-likely-route-");
+		const f = await generateCompactedSession(dir.path(), {
+			afterCompaction: appendLastTurn,
+			preserveData: OPENAI_NATIVE_COMPACTION,
+		});
+		vi.spyOn(envApiKey, "getEnvApiKey").mockReturnValue(undefined);
+		const authStorage = createInMemoryAuthStorage();
+		authStorage.keys.setRuntime("openai", "openai-test-key");
+		authStorage.keys.setRuntime("anthropic", "anthropic-test-key");
+		const modelRegistry = new ModelRegistry(authStorage, path.join(dir.path(), "models.yml"));
+		const gpt = getBundledModel("openai", "gpt-5.4");
+		const sonnet = getBundledModel("anthropic", "claude-sonnet-4-5");
+		const gptRoute = `${gpt.provider}/${gpt.id}`;
+		const sonnetRoute = `${sonnet.provider}/${sonnet.id}`;
+		try {
+			const [partial, full] = await onBothManagers(f, async manager => {
+				const agent = new Agent({
+					getApiKey: model => `${model.provider}-test-key`,
+					initialState: { model: gpt, systemPrompt: ["Test"], tools: [], messages: [] },
+				});
+				const settings = Settings.isolated({
+					"retry.modelFallback": true,
+					"retry.fallbackChains": { [gptRoute]: [sonnetRoute] },
+				});
+				settings.setModelRole("default", gptRoute);
+				const session = new AgentSession({ agent, sessionManager: manager, settings, modelRegistry });
+				try {
+					modelRegistry.suppressSelector(gptRoute, Date.now() + 60_000, "error: a test cooldown");
+					await session.setModel(gpt);
+					const serving = session.model;
+					return { serving: serving && `${serving.provider}/${serving.id}`, loaded: manager.isHistoryLoaded() };
+				} finally {
+					await session.dispose();
+				}
+			});
+			expect(full).toEqual({ serving: sonnetRoute, loaded: true });
+			expect(partial).toEqual({ serving: sonnetRoute, loaded: true });
+		} finally {
+			authStorage.close();
+		}
+	}, 120_000);
+
+	// The session shows the route its guarded choice made: a cooldown another thread records while the session waits on
+	// that choice (here, of the route it chose) sends no second choice past the cut. Failing control: choosing the route
+	// again after the wait reaches Sonnet, whose fit meets the fence outside any read of the history, and `setModel`
+	// rejects with `SessionHistoryNotLoadedError`.
+	it("shows the route its guarded choice made when a cooldown arrives during the wait, as after a full resume", async () => {
+		using dir = TempDir.createSync("@omp-resume-release-likely-route-cooldown-");
+		const f = await generateCompactedSession(dir.path(), {
+			afterCompaction: appendLastTurn,
+			preserveData: OPENAI_NATIVE_COMPACTION,
+		});
+		vi.spyOn(envApiKey, "getEnvApiKey").mockReturnValue(undefined);
+		const authStorage = createInMemoryAuthStorage();
+		authStorage.keys.setRuntime("openai", "openai-test-key");
+		authStorage.keys.setRuntime("anthropic", "anthropic-test-key");
+		const gpt = getBundledModel("openai", "gpt-5.4");
+		const mini = getBundledModel("openai", "gpt-5-mini");
+		const sonnet = getBundledModel("anthropic", "claude-sonnet-4-5");
+		const gptRoute = `${gpt.provider}/${gpt.id}`;
+		const miniRoute = `${mini.provider}/${mini.id}`;
+		const sonnetRoute = `${sonnet.provider}/${sonnet.id}`;
+		try {
+			const [partial, full] = await onBothManagers(f, async manager => {
+				// Each run's own registry, so the cooldowns one run records do not reach the other.
+				const modelRegistry = new ModelRegistry(authStorage, path.join(dir.path(), "models.yml"));
+				const withHistory = manager.withHistory.bind(manager);
+				let reads = 0;
+				vi.spyOn(manager, "withHistory").mockImplementation((async (read: () => unknown) => {
+					const value = await withHistory(read);
+					// The second guarded read of `setModel` is the likely route's (the first asks whether the requested
+					// model reads another compaction): the route it chose cools before the session goes on.
+					if (++reads === 2) {
+						modelRegistry.suppressSelector(
+							miniRoute,
+							Date.now() + 60_000,
+							"error: a cooldown from another thread",
+						);
+					}
+					return value;
+				}) as never);
+				const agent = new Agent({
+					getApiKey: model => `${model.provider}-test-key`,
+					initialState: { model: gpt, systemPrompt: ["Test"], tools: [], messages: [] },
+				});
+				const settings = Settings.isolated({
+					"retry.modelFallback": true,
+					"retry.fallbackChains": { [gptRoute]: [miniRoute, sonnetRoute] },
+				});
+				settings.setModelRole("default", gptRoute);
+				const session = new AgentSession({ agent, sessionManager: manager, settings, modelRegistry });
+				try {
+					modelRegistry.suppressSelector(gptRoute, Date.now() + 60_000, "error: a test cooldown");
+					await session.setModel(gpt);
+					const serving = session.model;
+					return serving && `${serving.provider}/${serving.id}`;
+				} finally {
+					await session.dispose();
+				}
+			});
+			expect(full).toBe(miniRoute);
+			expect(partial).toBe(full);
+		} finally {
+			authStorage.close();
+		}
+	}, 120_000);
+
+	// A requested model whose usage is spent passes over to a route whose fit reads the entries before the cut: the walk
+	// reads the history at that route's test and goes on from it, so the requested model's usage is read once. Failing
+	// control: a request without `recoverExcludes` (as before it) makes this direct choice reject at Sonnet's fit with
+	// `SessionHistoryNotLoadedError` on the partial run.
+	it("reads a spent requested model's usage once when the next route's fit reads the history, as after a full resume", async () => {
+		using dir = TempDir.createSync("@omp-resume-release-route-admission-");
+		const f = await generateCompactedSession(dir.path(), {
+			afterCompaction: appendLastTurn,
+			preserveData: OPENAI_NATIVE_COMPACTION,
+		});
+		vi.spyOn(envApiKey, "getEnvApiKey").mockReturnValue(undefined);
+		const authStorage = createInMemoryAuthStorage();
+		authStorage.keys.setRuntime("anthropic", "anthropic-test-key");
+		const modelRegistry = new ModelRegistry(authStorage, path.join(dir.path(), "models.yml"));
+		const gpt = getBundledModel("openai", "gpt-5.4");
+		const sonnet = getBundledModel("anthropic", "claude-sonnet-4-5");
+		const gptRoute = `${gpt.provider}/${gpt.id}`;
+		const sonnetRoute = `${sonnet.provider}/${sonnet.id}`;
+		try {
+			const [partial, full] = await onBothManagers(f, async manager => {
+				const { recovery, router } = routeRecoveryOver(manager, modelRegistry, gpt, [sonnet], []);
+				const admissions: string[] = [];
+				const answer = await router.choose({
+					...recovery.routeRequest(gpt),
+					admits: async candidate => {
+						const route = `${candidate.model.provider}/${candidate.model.id}`;
+						admissions.push(route);
+						return route !== gptRoute;
+					},
+					signal: new AbortController().signal,
+				});
+				const chosen =
+					answer.kind === "model"
+						? `${answer.candidate.model.provider}/${answer.candidate.model.id}`
+						: answer.kind;
+				return { chosen, admissions, loaded: manager.isHistoryLoaded() };
+			});
+			expect(full).toEqual({ chosen: sonnetRoute, admissions: [gptRoute, sonnetRoute], loaded: true });
+			expect(partial).toEqual(full);
+		} finally {
+			authStorage.close();
+		}
+	}, 120_000);
+
+	// The first prompt build on the local memory backend reuses the consolidated memory the branch records, written
+	// before the cut: the resume record keeps it (`core.memory-snapshot`), so the build reads no entry before the cut.
+	it("builds the memory block from a snapshot recorded before the cut as after a full resume", async () => {
+		using dir = TempDir.createSync("@omp-resume-release-memory-snapshot-");
+		const agentDir = path.join(dir.path(), "agent");
+		const root = getMemoryRoot(agentDir, dir.path());
+		const f = await generateCompactedSession(dir.path(), {
+			beforeCut: manager => {
+				manager.appendCustomEntry(MEMORY_SNAPSHOT_ENTRY_TYPE, {
+					root,
+					summary: "the summary the session started with",
+					learned: "- a lesson the session started with",
+				});
+			},
+			afterCompaction: appendLastTurn,
+		});
+		const settings = Settings.isolated({ "memory.backend": "local" });
+		const [partial, full] = await onBothManagers(f, async manager => {
+			const fences = SessionManager.historyFenceHits.total;
+			const block = await buildMemoryToolDeveloperInstructions(agentDir, dir.path(), settings, {
+				sessionManager: manager,
+			});
+			return { block, fences: SessionManager.historyFenceHits.total - fences, loaded: manager.isHistoryLoaded() };
+		});
+		expect(partial.block).toBe(full.block);
+		expect(full.block).toContain("the summary the session started with");
+		expect(partial).toMatchObject({ fences: 0, loaded: false });
+	}, 120_000);
 });

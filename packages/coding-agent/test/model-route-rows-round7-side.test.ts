@@ -1,5 +1,5 @@
 /**
- * Round 7 triage rows for slice `side` of LINUX-2309 (member e23d9142, base ba438879):
+ * Round 7 triage rows for side requests:
  * findings 10, 11, 12, 13, 16 and earlier finding 17.
  */
 import { describe, expect, it, vi } from "bun:test";
@@ -16,7 +16,7 @@ import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { startCompletionProbe } from "@oh-my-pi/pi-coding-agent/task/completion-probe";
-import { modelSupportsEffortCeiling } from "@oh-my-pi/pi-tui/thinking";
+import { modelSupportsEffortCeiling } from "@oh-my-pi/pi-coding-agent/thinking/levels";
 import { withTimeout } from "@oh-my-pi/pi-utils";
 import {
 	expectCooldownStop,
@@ -210,7 +210,7 @@ function contextHasImageBlock(context: Context): boolean {
 	);
 }
 
-describe("c-member-tests rows: review round 7 triage (e23d9142), side requests", () => {
+describe("model-route rows: review round 7, side requests", () => {
 	it("round 7, finding 10 (reject a superseded side choice before sending): selecting Mini while /btw awaits Sol's key during a run serving Opus sends no side request to Sol", async () => {
 		// Sol is already cooling when the run starts, so Opus serves the run directly without adding Sol to
 		// per-turn held routes; Sol's cooldown then ends while Opus is still serving the in-flight run.
@@ -298,7 +298,7 @@ describe("c-member-tests rows: review round 7 triage (e23d9142), side requests",
 				: { state: "healthy", accounts: [] },
 		);
 
-		const handedOff = await settle(live.handoff());
+		const handedOff = await settle(live.compact(undefined, { mode: "handoff" }));
 		const sideRoutes = routesOf(requests.filter(request => request.by === "side"));
 		expect(sideRoutes).toEqual([]);
 		expect(handedOff.error).toBeDefined();
@@ -386,6 +386,20 @@ describe("c-member-tests rows: review round 7 triage (e23d9142), side requests",
 			vi.spyOn(scheduler, "wait").mockImplementation(async (delay?: number) => {
 				if (typeof delay === "number") waits.push(delay);
 			});
+			// U retries the last split summary independently, through the oneshot's own timer.
+			// Observe the same 40 s wait without replacing unrelated request, cancellation or watchdog timers.
+			const realSetTimeout = globalThis.setTimeout;
+			vi.spyOn(globalThis, "setTimeout").mockImplementation(((
+				fn: (...args: unknown[]) => unknown,
+				delay?: number,
+				...args: unknown[]
+			) => {
+				if (delay === 40_000) {
+					waits.push(delay);
+					return realSetTimeout(fn as () => void, 0, ...args);
+				}
+				return realSetTimeout(fn as () => void, delay, ...args);
+			}) as unknown as typeof setTimeout);
 			const summaryRoutes: string[] = [];
 			const mockA = createMockModel({
 				provider: SUMMARY_PROVIDER,
@@ -530,6 +544,13 @@ describe("c-member-tests rows: review round 7 triage (e23d9142), side requests",
 				return { content: ['{"pct": 40, "stage": "running"}'] };
 			},
 		});
+		// The SDK's stream wrapper records the sent prefix; a bare Agent fixture must do that too.
+		const stream = live.agent.streamFn!;
+		live.agent.streamFn = (model, context, options) => {
+			live.startCacheWarming(model, context, options ?? {});
+			live.markPromptCacheDispatched(context);
+			return stream(model, context, options);
+		};
 
 		// Main run serves on Opus and pauses inside a tool call with a warm prompt cache on Opus.
 		const mainPrompt = live.prompt("Work on Opus");

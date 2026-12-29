@@ -16,6 +16,7 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 
 import { isEnoent } from "@oh-my-pi/pi-utils";
+import { runBunCli } from "../bun-cli";
 
 import { isValidNameSegment } from "./types";
 
@@ -91,9 +92,38 @@ async function pathExists(filePath: string): Promise<boolean> {
 }
 
 /**
+ * `bun install` arguments for a marketplace plugin's dependencies. `--production` leaves out its
+ * devDependencies, and `--ignore-scripts` keeps its own lifecycle scripts from running at install,
+ * upgrade or unattended auto-update.
+ */
+export const DEPENDENCY_INSTALL_ARGS = ["install", "--production", "--ignore-scripts"] as const;
+
+/** Names of the runtime dependencies `dir/package.json` declares; none without a package.json. */
+export async function readDeclaredDependencies(dir: string): Promise<string[]> {
+	try {
+		const manifest: { dependencies?: Record<string, string> } = await Bun.file(path.join(dir, "package.json")).json();
+		return Object.keys(manifest.dependencies ?? {});
+	} catch (err) {
+		if (isEnoent(err)) return [];
+		throw err;
+	}
+}
+
+/** Install the dependencies that `dir/package.json` declares, when it declares any. */
+async function installDeclaredDependencies(dir: string, pluginName: string): Promise<void> {
+	if ((await readDeclaredDependencies(dir)).length === 0) return;
+	const { exitCode, stderr } = await runBunCli(DEPENDENCY_INSTALL_ARGS, dir);
+	if (exitCode !== 0) {
+		throw new Error(`Failed to install dependencies for ${pluginName}: ${stderr}`);
+	}
+}
+
+/**
  * Prepare a complete copy beside the final path, then publish it with one rename.
  * The first copy uses the legacy name. Existing copies stay in place until the
  * caller has repointed its registrations and checked whether it can remove them.
+ * Declared dependencies are installed in the copy before it is published, so a
+ * failed install leaves every existing copy as it was.
  */
 export async function cachePlugin(
 	sourcePath: string,
@@ -112,6 +142,7 @@ export async function cachePlugin(
 	try {
 		const mode = process.platform === "win32" ? undefined : (await fs.stat(sourcePath)).mode & 0o777;
 		await fs.cp(sourcePath, stagingPath, { recursive: true });
+		await installDeclaredDependencies(stagingPath, pluginName);
 		await prepare?.(stagingPath);
 		let hasCopies = await pathExists(canonicalPath);
 		if (!hasCopies) {

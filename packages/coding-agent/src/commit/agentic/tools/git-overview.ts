@@ -6,6 +6,7 @@ import { extractScopeCandidates } from "../../../commit/conventional/scope";
 import type { CustomTool } from "../../../extensibility/custom-tools/types";
 import { renderStat } from "../../utils";
 import { EXCLUDED_LOCK_FILES } from "../lock-files";
+import { REPOSITORY_PATHSPEC } from "../../../utils/git-pathspec";
 
 function isExcludedFile(path: string): boolean {
 	const basename = path.split("/").pop() ?? path;
@@ -39,9 +40,9 @@ export function createGitOverviewTool(cwd: string, state: CommitAgentState): Cus
 		parameters: gitOverviewSchema,
 		async execute(_toolCallId, params) {
 			const staged = params.staged ?? true;
-			const allFiles = await repo.changedFiles({ cached: staged });
+			const allFiles = await repo.changedFiles({ cached: staged, files: REPOSITORY_PATHSPEC });
 			const { filtered: files, excluded } = filterExcludedFiles(allFiles);
-			const allNumstat = await repo.numstat({ cached: staged });
+			const allNumstat = await repo.numstat({ cached: staged, files: REPOSITORY_PATHSPEC });
 			const stat = renderStat(allNumstat);
 			const numstat = allNumstat
 				.filter(entry => !isExcludedFile(entry.path))

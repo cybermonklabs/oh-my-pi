@@ -18,8 +18,7 @@
  * `CollabGuestLink` and the real web `GuestClient` apply the frames. The
  * in-memory relay (./helpers/in-memory-relay) runs the real sockets.
  */
-import { afterAll, afterEach, beforeAll, describe, expect, it, type Mock, spyOn } from "bun:test";
-import * as os from "node:os";
+import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { Agent, type AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, Model, ToolResultMessage } from "@oh-my-pi/pi-ai";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
@@ -42,8 +41,12 @@ import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage
 import { CONTEXT_NOTES_ENTRY_TYPE } from "@oh-my-pi/pi-coding-agent/session/context-notes";
 import { TOOL_EXECUTION_START_CUSTOM_TYPE } from "@oh-my-pi/pi-coding-agent/session/exit-diagnostics";
 import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
+import {
+	registerSessionEntryIndex,
+	type SessionEntryIndexHooks,
+} from "@oh-my-pi/pi-coding-agent/session/session-entry-indexes";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { refreshDirsFromEnv, TempDir } from "@oh-my-pi/pi-utils";
+import { __saveDirsForTests, TempDir } from "@oh-my-pi/pi-utils";
 import { isEntryPatchRecord } from "@oh-my-pi/pi-utils/entry-patches";
 import type { SessionEntry as WireSessionEntry } from "@oh-my-pi/pi-wire";
 import { GuestClient } from "../../../collab-web/src/lib/client";
@@ -52,6 +55,22 @@ import { installInMemoryRelay, uninstallInMemoryRelay } from "./helpers/in-memor
 
 const HEAVY = "heavy tool output";
 const ELIDED = "[elided]";
+
+/** A view an entry index keeps over a session: each compaction's `preserveData.archive`, as it last heard. */
+class PreservedArchives implements SessionEntryIndexHooks {
+	readonly archives = new Map<string, unknown>();
+
+	note(entry: SessionEntry): void {
+		if (entry.type === "compaction") this.archives.set(entry.id, entry.preserveData?.archive);
+	}
+
+	changed(entry: SessionEntry): void {
+		this.note(entry);
+	}
+}
+
+const preservedArchives = { id: "test.collab-preserved-archives", create: () => new PreservedArchives() };
+registerSessionEntryIndex(preservedArchives);
 
 /** Minimal host `InteractiveModeContext`: only the members `CollabHost` reads. */
 function makeHostContext(manager: SessionManager): InteractiveModeContext {
@@ -74,7 +93,7 @@ function makeHostContext(manager: SessionManager): InteractiveModeContext {
 		statusLine: {
 			setCollabStatus: () => {},
 			invalidate: () => {},
-			getCachedContextBreakdown: () => ({ usedTokens: 0, contextWindow: 0 }),
+			facts: () => ({ context: { tokens: 0, window: 0 } }),
 		},
 		ui: { requestRender: () => {} },
 		showStatus: () => {},
@@ -98,23 +117,18 @@ function makeGuestHarness(): GuestHarness {
 		settings: Settings.isolated(),
 		sessionManager: manager,
 		session,
-		statusContainer: { clear: () => {}, disposeChildren: () => {} },
-		pendingShellContainer: { clear: () => {} },
-		pendingMessagesContainer: { clear: () => {} },
-		compactionQueuedMessages: [],
-		streamingComponent: undefined,
-		streamingMessage: undefined,
 		pendingTools: new Map(),
-		loadingAnimation: undefined,
-		autoCompactionLoader: undefined,
-		retryLoader: undefined,
-		ensureLoadingAnimation: () => {},
+		compactionQueuedMessages: [],
+		clearWorking: () => {},
+		ensureWorkingRow: () => {},
+		clearTransientSessionUi: () => {},
+		updatePendingMessagesDisplay: () => {},
 		statusLine: {
 			setCollabStatus: () => {},
 			invalidate: () => {},
 			markActivityStart: () => {},
 			markActivityEnd: () => {},
-			getCachedContextBreakdown: () => ({ usedTokens: 0, contextWindow: 0 }),
+			facts: () => ({ context: { tokens: 0, window: 0 } }),
 			resetActiveTime: () => {},
 		},
 		ui: { requestRender: () => {} },
@@ -343,18 +357,13 @@ async function endSession(): Promise<void> {
 	await runEach(cleanups.splice(0).reverse());
 }
 
-// The guest writes its replica under getConfigRootDir(); redirect the config
-// root to a temp HOME so the test never touches the real ~/.omp.
-let homedirSpy: Mock<typeof os.homedir> | undefined;
-let homeDir: TempDir | undefined;
+let restoreDirs: (() => void) | undefined;
 let authStorage: AuthStorage;
 let modelRegistry: ModelRegistry;
 let model: Model;
 
-beforeAll(() => {
-	homeDir = TempDir.createSync("@pi-collab-entry-patch-home-");
-	homedirSpy = spyOn(os, "homedir").mockReturnValue(homeDir.path());
-	refreshDirsFromEnv();
+beforeEach(() => {
+	restoreDirs = __saveDirsForTests();
 	installInMemoryRelay();
 	authStorage = createInMemoryAuthStorage();
 	authStorage.keys.setRuntime("anthropic", "test-key");
@@ -364,20 +373,15 @@ beforeAll(() => {
 	model = bundled;
 });
 
-afterAll(async () => {
-	await runEach([
-		() => uninstallInMemoryRelay(),
-		() => authStorage?.close(),
-		() => homedirSpy?.mockRestore(),
-		() => refreshDirsFromEnv(),
-		() => homeDir?.remove(),
-	]);
-}, 30_000);
-
 /** Stops a host or an older host's socket and disposes a guest after each test, newest first. */
 const cleanups: (() => Promise<void>)[] = [];
 afterEach(async () => {
-	await runEach(cleanups.splice(0).reverse());
+	await runEach([
+		...cleanups.splice(0).reverse(),
+		() => uninstallInMemoryRelay(),
+		() => authStorage?.close(),
+		() => restoreDirs?.(),
+	]);
 }, 30_000);
 
 describe("collab host entry_patch → live guests", () => {
@@ -447,6 +451,31 @@ describe("collab host entry_patch → live guests", () => {
 			{ role: "user", content: HEAVY },
 			{ role: "user", content: "after" },
 		]);
+	}, 30_000);
+
+	it("tells the TUI guest's entry indexes and body revision about a replicated preserveData patch", async () => {
+		const hostManager = SessionManager.inMemory();
+		hostManager.appendMessage({ role: "user", content: HEAVY, timestamp: 1 });
+		const kept = hostManager.appendMessage({ role: "user", content: "kept", timestamp: 2 });
+		const compactionId = hostManager.appendCompaction("Summary", undefined, kept, 1_000, {
+			preserveData: { archive: "before" },
+		});
+		const harness = await joinTuiGuest(hostManager);
+		await settleFrames(() => harness.session.sessionManager.getEntry(compactionId) !== undefined);
+		const replica = harness.session.sessionManager;
+		expect(replica.entryIndex(preservedArchives).archives.get(compactionId)).toBe("before");
+		const revision = replica.bodyRevision;
+
+		await hostManager.patchEntries([{ entryId: compactionId, entry: { preserveData: { archive: "after" } } }]);
+		const lastId = hostManager.appendMessage({ role: "user", content: "after", timestamp: 3 });
+		await settleFrames(() => replica.getEntry(lastId) !== undefined);
+
+		// Control: the host announces its own patch, so its view moves.
+		expect(hostManager.entryIndex(preservedArchives).archives.get(compactionId)).toBe("after");
+		const patched = replica.getEntry(compactionId);
+		expect(patched?.type === "compaction" ? patched.preserveData : undefined).toEqual({ archive: "after" });
+		expect(replica.entryIndex(preservedArchives).archives.get(compactionId)).toBe("after");
+		expect(replica.bodyRevision).toBeGreaterThan(revision);
 	}, 30_000);
 });
 
@@ -617,15 +646,29 @@ describe("collab host → TUI guest model context, the host's after each live en
 		expect(contextView(harness.session.messages)).toEqual([{ role: "user", content: "after the clear" }]);
 	}, 30_000);
 
-	it("adds the context notebook a live entry writes", async () => {
-		const hostManager = SessionManager.inMemory();
-		hostManager.appendMessage({ role: "user", content: "seed", timestamp: 0 });
-		const harness = await joinTuiGuest(hostManager);
-		hostManager.appendCustomEntry(CONTEXT_NOTES_ENTRY_TYPE, NOTES);
-		const lastId = hostManager.appendMessage({ role: "user", content: "after the notes", timestamp: 1 });
-		await expectHostContext(harness, hostManager, lastId);
-		expect(harness.session.messages.map(message => message.role)).toEqual(["custom", "user", "user"]);
-	}, 30_000);
+	it.each([
+		["after a preceding prompt", true, ["user", "custom", "user"]],
+		["before subsequent prompts", false, ["custom", "user", "user"]],
+	] as const)(
+		"adds the context notebook a live entry writes %s",
+		async (_placement, seeded, roles) => {
+			const hostManager = SessionManager.inMemory();
+			if (seeded) hostManager.appendMessage({ role: "user", content: "seed", timestamp: 0 });
+			const prefix = contextView(hostManager.buildSessionContext().messages);
+			const harness = await joinTuiGuest(hostManager);
+			const notesId = hostManager.appendCustomEntry(CONTEXT_NOTES_ENTRY_TYPE, NOTES);
+			await expectHostContext(harness, hostManager, notesId);
+			const withNotes = contextView(harness.session.messages);
+			expect(withNotes.slice(0, prefix.length)).toEqual(prefix);
+			expect(withNotes[prefix.length]?.role).toBe("custom");
+			expect(withNotes[prefix.length]?.content).toContain(NOTES.text);
+			if (!seeded) hostManager.appendMessage({ role: "user", content: "seed", timestamp: 0 });
+			const lastId = hostManager.appendMessage({ role: "user", content: "after the notes", timestamp: 1 });
+			await expectHostContext(harness, hostManager, lastId);
+			expect(harness.session.messages.map(message => message.role)).toEqual([...roles]);
+		},
+		30_000,
+	);
 
 	it("gives a joining guest the context of a session with a /clear boundary and a notebook", async () => {
 		const hostManager = SessionManager.inMemory();

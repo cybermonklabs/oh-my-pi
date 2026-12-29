@@ -106,7 +106,7 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 		it("removes the staging parts a killed first write of a subagent transcript left under its artifacts directory", async () => {
 			// If this regresses, a deleted session still leaves the parts of its half-written subagent
 			// transcript in the database, where no listing shows them.
-			await using db = await openLeaseDb(adapter, url ?? "");
+			await using db = await openLeaseDb(adapter, url ?? "", { durable: true });
 			const file = path.join(db.dir.path(), "sessions", "-project-", `2026-11-17T00-00-00-000Z_${ID}.jsonl`);
 			const artifacts = `${file.slice(0, -".jsonl".length)}/`;
 			const { store, release } = await killStagedFirstWrite(db, file, `${artifacts}Task.jsonl`);

@@ -138,8 +138,8 @@ function adopt(dir, withHandoff) {
 }
 
 /**
- * Hidden variable by which omp hands its answer to a child process that is omp (a subprocess
- * worker, its launch broker, an omp daemon the broker runs),
+ * Hidden variable by which omp hands its answer to an omp subprocess
+ * (a worker or the shared daemon),
  * `{"dir":…,"parent":…,"parentStart":…,"inputs":{…}}`. Only this module reads it, and
  * `PI_NATIVES_DIR` stays as omp was started with it, so the commands such a child runs never
  * carry the directory.
@@ -222,8 +222,8 @@ export function nativesDirHandoffDir(value, addressee) {
 }
 
 /**
- * The natives directory: the native addon's cached copies (`<dir>/<version>-<digest prefix>`
- * per compiled build and per Windows install's leaf package) and the
+ * The natives directory: cached addon builds (`<dir>/<version>/embedded-<sha256>`
+ * for compiled binaries, `<dir>/<version>-<leaf digest prefix>` for Windows installs) and the
  * tree-sitter grammars the agent downloads (`<dir>/grammars`). The addon loader and
  * `@oh-my-pi/pi-utils` both call this, so the grammars the agent installs are the ones the
  * addon loads.
@@ -265,7 +265,7 @@ export function getNativesDir() {
 
 /**
  * Whether this process was started with a natives-directory handoff, taken or not (an omp
- * worker, its launch broker, an omp daemon), in this thread or in the process's main thread:
+ * worker or shared daemon), in this thread or in the process's main thread:
  * the environment its native shell and its spawns with no `env` start from then holds one,
  * which a command must not carry. Resolves the directory first, if no call has yet.
  * @returns {boolean}
@@ -280,4 +280,16 @@ export function __resetNativesDirForTests() {
 	processNativesDir = undefined;
 	startedWithHandoff = false;
 	setEnvironmentData(NATIVES_DIR_THREAD_DATA_KEY, undefined);
+}
+
+/** Save the process and worker-thread answer without resolving an unset one. */
+export function __saveNativesDirForTests() {
+	const dir = processNativesDir;
+	const handoff = startedWithHandoff;
+	const threadData = getEnvironmentData(NATIVES_DIR_THREAD_DATA_KEY);
+	return () => {
+		processNativesDir = dir;
+		startedWithHandoff = handoff;
+		setEnvironmentData(NATIVES_DIR_THREAD_DATA_KEY, threadData);
+	};
 }

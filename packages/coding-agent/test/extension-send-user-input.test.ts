@@ -10,7 +10,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
-import { Agent, type AgentMessage } from "@oh-my-pi/pi-agent-core";
+import { Agent, type AgentMessage, type AgentTool } from "@oh-my-pi/pi-agent-core";
 import { createMockModel, type MockHandler, type MockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import type { Context, Model } from "@oh-my-pi/pi-ai";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
@@ -33,7 +33,7 @@ import { AcpAgent } from "@oh-my-pi/pi-coding-agent/modes/acp/acp-agent";
 import { ExtensionUiController } from "@oh-my-pi/pi-coding-agent/modes/controllers/extension-ui-controller";
 import { type InitializeExtensionsOptions, initializeExtensions } from "@oh-my-pi/pi-coding-agent/modes/runtime-init";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
-import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { AgentSession, type AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import {
 	convertToLlm,
@@ -50,6 +50,7 @@ import { resolveEffectiveSubagentPolicy } from "@oh-my-pi/pi-coding-agent/task/s
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import * as imageLoading from "@oh-my-pi/pi-coding-agent/utils/image-loading";
+import { ImageDescriptions } from "@oh-my-pi/pi-coding-agent/utils/image-vision-fallback";
 import { isRecord, readJsonl, removeWithRetries, Snowflake, withTimeout } from "@oh-my-pi/pi-utils";
 import type { AgentSideConnection } from "@oh-my-pi/pi-utils/acp";
 import {
@@ -72,7 +73,7 @@ import {
 import { streamedAnswer } from "./helpers/anthropic-gateway";
 import { ONE_PIXEL_PNG } from "./helpers/skill-image-vision";
 
-type Host = "runtime-init" | "interactive" | "interactive-reinit" | "acp" | "no-runner" | "unwired";
+type Host = "runtime-init" | "interactive" | "acp" | "no-runner" | "unwired";
 
 interface Harness {
 	api: ExtensionAPI;
@@ -88,6 +89,8 @@ interface Harness {
 	deployRuns: string[];
 	/** Status lines the interactive host showed (only with `host: "interactive"`). */
 	statuses: string[];
+	/** Titles of reports opened by the interactive host. */
+	reports: string[];
 	/** Each turn-ownership task `initializeExtensions` reported for a `sendUserInput` call, in order. */
 	invoking: Promise<unknown>[];
 }
@@ -153,6 +156,8 @@ describe("pi.sendUserInput", () => {
 	const selector = "anthropic/claude-opus-4-6";
 	const establishedSelector = "anthropic/claude-sonnet-4-5";
 	const independentSelector = "anthropic/claude-haiku-4-5";
+	const mentionedModelName = getBundledModel("anthropic", "claude-opus-4-6")!.name;
+	const independentModelName = getBundledModel("anthropic", "claude-haiku-4-5")!.name;
 
 	async function writeMentionSkill(): Promise<Skill> {
 		tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-withdraw-skill-"));
@@ -163,6 +168,7 @@ describe("pi.sendUserInput", () => {
 
 	async function start(options?: {
 		skills?: Skill[];
+		tools?: AgentTool[];
 		promptTemplates?: PromptTemplate[];
 		/**
 		 * Which host wires the actions: `initializeExtensions`, as print, RPC and subagent sessions use (default),
@@ -189,6 +195,7 @@ describe("pi.sendUserInput", () => {
 		const started: AgentMessage[] = [];
 		const deployRuns: string[] = [];
 		const statuses: string[] = [];
+		const reports: string[] = [];
 		const invoking: Promise<unknown>[] = [];
 		let api: ExtensionAPI | undefined;
 		const contextActions: unknown[] = [];
@@ -244,20 +251,39 @@ describe("pi.sendUserInput", () => {
 			responses: options?.responses ?? [{ content: ["First reply"] }, { content: ["Second reply"] }],
 			handler: options?.inspectWithdrawal ? { content: ["Done"] } : undefined,
 		});
+		const settings = Settings.isolated({
+			"compaction.enabled": false,
+			"retry.enabled": false,
+			"title.icons": "boring",
+		});
+		const imageDescriptions = new ImageDescriptions(() => ({
+			modelRegistry,
+			settings,
+			sessionId: manager.getSessionId(),
+			localProtocolOptions: {
+				getArtifactsDir: () => manager.getArtifactsDir(),
+				getSessionId: () => manager.getSessionId(),
+			},
+		}));
 		const agent = new Agent({
 			getApiKey: () => "test-key",
-			initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] },
-			convertToLlm: options?.inspectWithdrawal ? convertToLlm : undefined,
+			initialState: { model, systemPrompt: ["Test"], tools: options?.tools ?? [], messages: [] },
+			convertToLlm,
 			transformContext: options?.transformContext,
-			transformProviderContext: options?.transformProviderContext,
+			transformProviderContext: async (context, model, signal) => {
+				const described = await imageDescriptions.transform(context, model, signal);
+				return options?.transformProviderContext ? options.transformProviderContext(described) : described;
+			},
+			getToolChoice: () => session?.nextToolChoiceDirective(),
 			streamFn: mock.stream,
 		});
 		const runner = new ExtensionRunner([extension], runtime, manager.getCwd(), manager, modelRegistry);
 		const created = new AgentSession({
 			agent,
 			sessionManager: manager,
-			// Keep `/retry` explicit and `/rename` independent of a title model.
-			settings: Settings.isolated({ "compaction.enabled": false, "retry.enabled": false, "title.icons": "boring" }),
+			// No automatic retry, so a failed turn stays failed for `/retry`.
+			settings,
+			imageDescriptions,
 			modelRegistry,
 			extensionRunner: options?.host === "no-runner" ? undefined : runner,
 			skills: options?.skills,
@@ -310,9 +336,11 @@ describe("pi.sendUserInput", () => {
 					getContextUsage: () => undefined,
 					compact: async () => {},
 					getSystemPrompt: () => [],
+					getSkills: () => created.skills,
+					setSkillHidden: (name, hidden) => created.setSkillHidden(name, hidden),
 				},
 			);
-		} else if (options?.host === "interactive" || options?.host === "interactive-reinit") {
+		} else if (options?.host === "interactive") {
 			const ctx = {
 				session: created,
 				sessionManager: manager,
@@ -320,15 +348,15 @@ describe("pi.sendUserInput", () => {
 				showStatus: (text: string) => {
 					statuses.push(text);
 				},
+				showCommandReport: ({ title }: { title: string }) => {
+					reports.push(title);
+				},
 				setToolUIContext: () => {},
 				syncComposerShape: () => {},
-				// Upstream's extension-owned link routing (#16239) makes the controller
-				// re-sync links next to the composer shapes; this host paints neither.
 				syncExtensionLinks: () => {},
 			} as unknown as InteractiveModeContext;
 			const controller = new ExtensionUiController(ctx);
 			await controller.initHooksAndCustomTools();
-			if (options.host === "interactive-reinit") controller.initializeHookRunner(runner.getUIContext(), true);
 		} else if (options?.host === "acp") {
 			const connection = {
 				sessionUpdate: async () => {},
@@ -361,6 +389,7 @@ describe("pi.sendUserInput", () => {
 			started,
 			deployRuns,
 			statuses,
+			reports,
 			invoking,
 			prompt,
 			withdrawAction: async () => {
@@ -375,24 +404,28 @@ describe("pi.sendUserInput", () => {
 		};
 	}
 
-	it("submits plain text as a user turn whose message carries the caller's tag", async () => {
-		const { api, session, manager, started } = await start();
+	it.each([{}, { origin: "outside" }] as const)(
+		"submits plain text as a tagged user turn with origin %j",
+		async originOptions => {
+			const { api, session, manager, started } = await start();
 
-		expect(await api.sendUserInput("hello there", { tag: "msg-1" })).toEqual({ handled: "prompt" });
-		await session.waitForIdle();
+			expect(await api.sendUserInput("hello there", { tag: "msg-1", ...originOptions })).toEqual({
+				handled: "prompt",
+			});
+			await session.waitForIdle();
 
-		const [turn, ...rest] = userTurns(started);
-		expect(rest).toHaveLength(0);
-		expect(turn?.role).toBe("user");
-		expect(messageText(turn!)).toBe("hello there");
-		expect(turn && "tag" in turn ? turn.tag : undefined).toBe("msg-1");
-		expect(session.messages.some(message => message.role === "assistant")).toBe(true);
-		// A bridge that rebuilds from the transcript finds the same tag on disk.
-		const persisted = manager
-			.getEntries()
-			.flatMap(entry => (entry.type === "message" && entry.message.role === "user" ? [entry.message] : []));
-		expect(persisted.map(message => ("tag" in message ? message.tag : undefined))).toEqual(["msg-1"]);
-	});
+			const [turn, ...rest] = userTurns(started);
+			expect(rest).toHaveLength(0);
+			expect(turn).toMatchObject({ role: "user", attribution: "user" });
+			expect(messageText(turn!)).toBe("hello there");
+			expect(turn && "tag" in turn ? turn.tag : undefined).toBe("msg-1");
+			expect(session.messages.some(message => message.role === "assistant")).toBe(true);
+			const persisted = manager
+				.getEntries()
+				.flatMap(entry => (entry.type === "message" && entry.message.role === "user" ? [entry.message] : []));
+			expect(persisted).toMatchObject([{ attribution: "user", tag: "msg-1" }]);
+		},
+	);
 
 	it("withdraws the queued input under the tag and delivery chosen at admission", async () => {
 		const entered = Promise.withResolvers<void>();
@@ -760,49 +793,63 @@ describe("pi.sendUserInput", () => {
 		{ stage: "credential", idle: false, shared: true },
 		{ stage: "queued", idle: false, shared: false },
 		{ stage: "dequeued", idle: false, shared: false },
+		{ stage: "before preparation", idle: false, shared: false },
 	] as const)("W10b: $stage withdrawal (idle: $idle, shared: $shared)", async ({ stage, idle, shared }) => {
 		tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-withdraw-vision-"));
 		const bundled = getBundledModel("anthropic", "claude-sonnet-4-5");
 		if (!bundled) throw new Error("Expected the bundled vision test model");
 		const textOnly: Model = { ...bundled, input: ["text"] };
-		const image = {
-			type: "image",
-			mimeType: "image/png",
-			data: ONE_PIXEL_PNG,
-		} as const;
+		const image = { type: "image", mimeType: "image/png", data: ONE_PIXEL_PNG } as const;
 		const input = idle ? `${TARGET} ^${establishedSelector}` : TARGET;
 		const opener = "open a turn before attaching an image";
-		const admitting = stage === "credential" || stage === "request";
+		const queued = stage === "queued" || stage === "before preparation";
 		const deliversSurvivor = stage === "queued";
 		const ownerDescription = "description for the kept attachment";
-		let describingOwner = false;
-		const sessionManager = SessionManager.create(tempDir, path.join(tempDir, "sessions"), new FileSessionStorage(), {
-			suppressBreadcrumb: true,
-		});
-		const urlContext = {
-			localProtocolOptions: {
-				getArtifactsDir: () => sessionManager.getArtifactsDir(),
-				getSessionId: () => sessionManager.getSessionId(),
-			},
+		const description = "description for the withdrawn attachment";
+		const sessionManager = SessionManager.create(tempDir, path.join(tempDir, "sessions"), new FileSessionStorage());
+		const localProtocolOptions = {
+			getArtifactsDir: () => sessionManager.getArtifactsDir(),
+			getSessionId: () => sessionManager.getSessionId(),
 		};
+		const urlContext = { localProtocolOptions };
 		const router = InternalUrlRouter.instance();
-		const normalized = (await imageLoading.normalizeModelContextImages([image], { model: textOnly }))?.[0];
+		const normalized = (
+			await imageLoading.normalizeModelContextImages([image], { model: textOnly, autoResize: true })
+		)?.[0];
 		if (!normalized) throw new Error("Expected a normalized test image");
 		let imageUrl: string | undefined;
+		const directoryContents = async () => {
+			const root = resolveLocalRoot(localProtocolOptions);
+			const names = await fs.readdir(root).catch((error: unknown) => {
+				if (!isRecord(error) || error.code !== "ENOENT") throw error;
+				return [] as string[];
+			});
+			return Promise.all(
+				names.sort().map(async name => [name, (await fs.readFile(path.join(root, name))).toString("base64")]),
+			);
+		};
 		const checkFile = async (exists: boolean) => {
 			const listing = await router.resolve("local://", urlContext);
-			const listedUrl = listing.content.match(/\]\((local:\/\/image-[^)]+)\)/)?.[1];
+			// The description sidecar is another real file; identify the image by its artifact path, not listing order.
+			// U normalizes the attachment for the text-only model, which may store it as WebP.
+			const listedUrl = String(listing.content).match(/\]\((local:\/\/image-[^)]+\.(?:png|webp))\)/)?.[1];
 			const file = listedUrl === undefined ? null : await router.locate(listedUrl, urlContext);
 			if (exists) {
-				expect(listing.content).toContain("1 file available:");
+				expect(listing.content).toContain("2 files available:");
 				expect(listedUrl).toBeDefined();
 				imageUrl = listedUrl;
 				expect(file).not.toBeNull();
 				expect((await fs.readFile(file!)).toString("base64")).toBe(normalized.data);
+				expect(await fs.readFile(`${file}.description.md`, "utf8")).toBe(ownerDescription);
+				expect(await directoryContents()).toEqual([
+					[path.basename(file!), normalized.data],
+					[`${path.basename(file!)}.description.md`, Buffer.from(ownerDescription).toString("base64")],
+				]);
 			} else {
 				expect(listing.content).toContain("(empty)");
 				expect(listedUrl).toBeUndefined();
 				expect(file).toBeNull();
+				expect(await directoryContents()).toEqual([]);
 			}
 			return file;
 		};
@@ -823,10 +870,19 @@ describe("pi.sendUserInput", () => {
 			sessionManager,
 			onInput: event => {
 				if (event.text === input) return { images: stage === "request" ? [image, image] : [image] };
-				if ((shared && event.text === opener) || (deliversSurvivor && event.text === OTHER)) {
+				if ((shared && event.text === opener) || (deliversSurvivor && event.text === OTHER))
 					return { images: [image] };
-				}
 				return undefined;
+			},
+			transformProviderContext: async context => {
+				if (
+					(stage === "dequeued" || shared) &&
+					context.messages.some(message => messageText(message).includes(TARGET))
+				) {
+					dequeued.resolve();
+					await releaseDequeued.promise;
+				}
+				return context;
 			},
 			responses: [
 				async () => {
@@ -842,7 +898,6 @@ describe("pi.sendUserInput", () => {
 		});
 		const withdraw = (await withdrawAction()) as WithdrawQueued;
 		const requests: string[] = [];
-		const description = "description for the withdrawn attachment";
 		const server = Bun.serve({
 			hostname: "127.0.0.1",
 			port: 0,
@@ -850,18 +905,17 @@ describe("pi.sendUserInput", () => {
 				if (request.method !== "POST" || new URL(request.url).pathname !== "/v1/messages") {
 					return new Response("Unexpected vision request", { status: 404 });
 				}
-				const forOwner = describingOwner;
 				const body = await request.text();
+				const forOwner = shared || deliversSurvivor;
 				if (!forOwner) {
 					requests.push(body);
 					requestReached.resolve();
 					if (stage === "request") await releaseResponse.promise;
 				}
-				const text = forOwner ? ownerDescription : description;
 				return streamedAnswer(
 					requests.length + 1,
 					{ type: "text", text: "" },
-					[{ type: "text_delta", text }],
+					[{ type: "text_delta", text: forOwner ? ownerDescription : description }],
 					"end_turn",
 				);
 			},
@@ -869,23 +923,21 @@ describe("pi.sendUserInput", () => {
 		const vision = { ...bundled, baseUrl: server.url.origin };
 		const list = spyOn(modelRegistry, "getAvailable").mockReturnValue([vision]);
 		const getApiKey = spyOn(modelRegistry, "getApiKey").mockResolvedValue("test-key");
-		let descriptions = 0;
-		const resolver = spyOn(modelRegistry, "resolver").mockImplementation(() => {
-			const hold = !describingOwner && (stage === "credential" || (stage === "request" && descriptions++ > 0));
-			return async () => {
-				if (hold) {
-					credentialReached.resolve();
-					await releaseCredential.promise;
-				}
-				return "test-key";
-			};
+		let visionSignal: AbortSignal | undefined;
+		const resolver = spyOn(modelRegistry, "resolver").mockImplementation(() => async ({ signal }) => {
+			visionSignal = signal;
+			if (stage === "credential" && !shared) {
+				credentialReached.resolve();
+				await releaseCredential.promise;
+			}
+			return "test-key";
 		});
 		const normalizeImages = imageLoading.normalizeModelContextImages;
 		const imageBoundary = idle ? spyOn(imageLoading, "normalizeModelContextImages") : undefined;
 		const removeGate =
-			stage === "dequeued"
-				? session.agent.addBeforeModelCallHook(async (_signal, context) => {
-						if (!context.messages.some(message => tagOf(message) === TAG)) return;
+			stage === "before preparation"
+				? session.agent.addBeforeQueuedMessageDequeueHook(async () => {
+						if (!session.agent.peekSteeringQueue().some(message => tagOf(message) === TAG)) return;
 						dequeued.resolve();
 						await releaseDequeued.promise;
 					})
@@ -907,39 +959,29 @@ describe("pi.sendUserInput", () => {
 				expect(withdraw([TAG])).toEqual({ withdrawn: [], taken: [] });
 				expect(readModelMentions(manager.getBranch())).toEqual([]);
 			}
-			describingOwner = shared;
 			running = api.sendUserInput(opener, { tag: "opening-send" });
 			await waitForPhase(streaming.promise, running, "the opening request");
-			describingOwner = false;
 			sending ??= api.sendUserInput(input, { tag: TAG });
 			releaseNormalization.resolve();
-			if (admitting) {
+			expect(await sending).toEqual({ handled: "prompt" });
+			if (deliversSurvivor) {
+				expect(await api.sendUserInput(OTHER, { tag: OTHER_TAG })).toEqual({ handled: "prompt" });
+			}
+			if (stage !== "queued") {
+				finish.resolve();
+				const reached =
+					shared || stage === "dequeued" || stage === "before preparation"
+						? dequeued.promise
+						: stage === "credential"
+							? credentialReached.promise
+							: requestReached.promise;
 				await withTimeout(
-					waitForPhase(credentialReached.promise, sending, "the vision credential"),
+					waitForPhase(reached, running, "attachment preparation"),
 					2_000,
-					"vision credential was not requested",
+					"attachment did not reach its preparation boundary",
 				);
-			} else {
-				expect(await sending).toEqual({ handled: "prompt" });
-				if (deliversSurvivor) {
-					describingOwner = true;
-					expect(await api.sendUserInput(OTHER, { tag: OTHER_TAG })).toEqual({ handled: "prompt" });
-					describingOwner = false;
-				} else {
-					finish.resolve();
-					await withTimeout(
-						waitForPhase(dequeued.promise, running, "the dequeued attachment"),
-						2_000,
-						"attachment did not leave the queue",
-					);
-				}
 			}
 			if (stage === "request") {
-				await withTimeout(
-					waitForPhase(requestReached.promise, sending, "the first vision request"),
-					2_000,
-					"first vision request was not sent",
-				);
 				const request = JSON.parse(requests[0]!);
 				expect(request.messages[0]).toMatchObject({
 					role: "user",
@@ -949,31 +991,28 @@ describe("pi.sendUserInput", () => {
 					],
 				});
 			}
-			const requestCount = stage === "credential" ? 0 : 1;
+			const requestCount = shared || queued || stage === "credential" ? 0 : 1;
 			expect(requests).toHaveLength(requestCount);
 			const ownedPath = await checkFile(shared);
-			if (admitting) {
-				expect(withdraw([TAG])).toEqual({
-					withdrawn: [{ tag: TAG, queue: "steering", state: "admitting", companions: [] }],
-					taken: [],
-				});
-				releaseCredential.resolve();
-				releaseResponse.resolve();
-				expect(await sending).toEqual({ handled: "withdrawn" });
-			} else {
-				const result = withdraw([TAG], { forInterrupt: stage === "dequeued" });
-				if (stage === "dequeued") stopping = session.abort({ reason: USER_INTERRUPT_LABEL });
-				expect(result.taken).toEqual([]);
-				expect(result.withdrawn).toEqual([
-					expect.objectContaining({
-						tag: TAG,
-						state: stage,
-						companions: [expect.objectContaining({ customType: IMAGE_ATTACHMENT_DESCRIPTION_TYPE })],
-					}),
-				]);
-				releaseDequeued.resolve();
-			}
+			const acceptedBaseline = await directoryContents();
+			const result = withdraw([TAG], { forInterrupt: !queued });
+			if (!queued) stopping = session.abort({ reason: USER_INTERRUPT_LABEL });
+			expect(result.taken).toEqual([]);
+			expect(result.withdrawn).toEqual([
+				expect.objectContaining({
+					tag: TAG,
+					queue: "steering",
+					state: queued ? "queued" : "dequeued",
+					// U `e90473d48b` queues a notice of the aliases a message references with it.
+					companions: idle ? [expect.objectContaining({ customType: "session-agent-notice" })] : [],
+				}),
+			]);
+			if ((stage === "credential" && !shared) || stage === "request") expect(visionSignal?.aborted).toBe(true);
 			expect(await checkFile(shared)).toBe(ownedPath);
+			expect(await directoryContents()).toEqual(acceptedBaseline);
+			releaseCredential.resolve();
+			releaseResponse.resolve();
+			releaseDequeued.resolve();
 			expect(requests).toHaveLength(requestCount);
 			assertTagGone(session);
 			expect(session.agent.hasQueuedAsides?.()).toBe(false);
@@ -984,32 +1023,45 @@ describe("pi.sendUserInput", () => {
 			if (!deliversSurvivor)
 				expect(await api.sendUserInput(OTHER, { tag: OTHER_TAG })).toEqual({ handled: "prompt" });
 			expect(fileAtNextCall).toBe(await checkFile(shared || deliversSurvivor));
+			expect(requests).toHaveLength(requestCount);
 			expect(mock.calls).toHaveLength(2);
 			const modelRequests = JSON.stringify(mock.calls.map(call => call.context.messages));
-			for (const marker of [TARGET, description, establishedSelector, agentNoticeMarker]) {
+			for (const marker of [TARGET, description, establishedSelector, agentNoticeMarker])
 				expect(modelRequests).not.toContain(marker);
-			}
 			if (shared || deliversSurvivor) {
 				expect(modelRequests).toContain(ownerDescription);
 				expect(mock.calls[shared ? 0 : 1]?.context.messages.map(messageText).join("\n")).toContain(imageUrl!);
+				const ownerTag = shared ? "opening-send" : OTHER_TAG;
+				const ownerRecord = manager
+					.getBranch()
+					.find(entry => entry.type === "message" && "tag" in entry.message && entry.message.tag === ownerTag);
+				// Bun's `toMatchObject` writes an asymmetric matcher into the received object, which would replace this
+				// live message's content; read the field and match it with `toEqual` instead.
+				expect(ownerRecord?.type).toBe("message");
+				expect(
+					ownerRecord?.type === "message" && "content" in ownerRecord.message
+						? ownerRecord.message.content
+						: undefined,
+				).toEqual(expect.arrayContaining([normalized]));
+				expect(await fs.readFile(`${fileAtNextCall}.description.md`, "utf8")).toBe(ownerDescription);
+				if (shared) expect(await directoryContents()).toEqual(acceptedBaseline);
 			} else expect(modelRequests).not.toContain('<image path="');
-			expect(mock.calls[0]?.context.messages.map(messageText)).toContain(opener);
-			expect(mock.calls[1]?.context.messages.map(messageText)).toContain(OTHER);
+			// U describes an attachment at request time, in the message that carries it (the image decision).
+			expect(mock.calls[0]?.context.messages.some(message => messageText(message).startsWith(opener))).toBe(true);
+			expect(mock.calls[1]?.context.messages.some(message => messageText(message).startsWith(OTHER))).toBe(true);
 			expect(persistedTranscript(manager)).toContainEqual({ text: opener, tag: "opening-send" });
 			expect(persistedTranscript(manager)).toContainEqual({ text: OTHER, tag: OTHER_TAG });
 			expect(readModelMentions(manager.getBranch())).toEqual([]);
 			expect(session.getSessionAgents()).toEqual([]);
 			expect(started.map(tagOf)).not.toContain(TAG);
 			expect(persistedTranscript(manager).map(item => item.tag)).not.toContain(TAG);
-			const descriptionsInTranscript = manager
-				.getBranch()
-				.filter(entry => entry.type === "custom_message" && entry.customType === IMAGE_ATTACHMENT_DESCRIPTION_TYPE);
-			expect(descriptionsInTranscript).toHaveLength(shared || deliversSurvivor ? 1 : 0);
-			if (shared || deliversSurvivor) {
-				expect(descriptionsInTranscript[0]).toMatchObject({
-					content: [{ type: "text", text: `<image path="${imageUrl}">\n${ownerDescription}\n</image>` }],
-				});
-			}
+			expect(
+				manager
+					.getBranch()
+					.filter(
+						entry => entry.type === "custom_message" && entry.customType === IMAGE_ATTACHMENT_DESCRIPTION_TYPE,
+					),
+			).toEqual([]);
 			expect(manager.getBranch()).not.toContainEqual(
 				expect.objectContaining({ type: "custom_message", customType: "session-agent-notice" }),
 			);
@@ -1034,14 +1086,17 @@ describe("pi.sendUserInput", () => {
 		tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-queued-attachment-"));
 		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
 		if (!model) throw new Error("Expected the bundled vision test model");
-		const manager = SessionManager.create(tempDir, path.join(tempDir, "sessions"), new FileSessionStorage(), {
-			suppressBreadcrumb: true,
-		});
+		const manager = SessionManager.create(tempDir, path.join(tempDir, "sessions"), new FileSessionStorage());
 		const started = Promise.withResolvers<void>();
 		const release = Promise.withResolvers<void>();
 		const models = spyOn(modelRegistry, "getAvailable").mockReturnValue([]);
 		const transformed = "derived from an attachment description";
 		let transformedNotice = false;
+		let draftUrl: string | undefined;
+		const localRoot = resolveLocalRoot({
+			getArtifactsDir: () => manager.getArtifactsDir(),
+			getSessionId: () => manager.getSessionId(),
+		});
 		const { api, session, mock } = await start({
 			inspectWithdrawal: true,
 			model: { ...model, input: ["text"] },
@@ -1050,9 +1105,21 @@ describe("pi.sendUserInput", () => {
 				event.text === TARGET
 					? { images: [{ type: "image", mimeType: "image/png", data: ONE_PIXEL_PNG }] }
 					: undefined,
-			transformProviderContext: context => {
-				if (!context.messages.some(message => messageText(message).includes("local://image-"))) return context;
+			// U describes the image when its request is prepared and names the file it will publish
+			// (`7f31531c97`). The file then cannot be published: its root is occupied once the draft names it.
+			transformProviderContext: async context => {
+				const draft = context.messages
+					.map(messageText)
+					.join("\n")
+					.match(/local:\/\/image-[^"]+/)?.[0];
+				if (!draft) return context;
 				transformedNotice = true;
+				draftUrl = draft;
+				await fs.mkdir(path.dirname(localRoot), { recursive: true });
+				await fs.rmdir(localRoot).catch((error: unknown) => {
+					if (!isRecord(error) || error.code !== "ENOENT") throw error;
+				});
+				await Bun.write(localRoot, "the attachment directory is occupied");
 				return {
 					...context,
 					messages: [...context.messages, { role: "developer", content: transformed, timestamp: Date.now() }],
@@ -1071,15 +1138,6 @@ describe("pi.sendUserInput", () => {
 		try {
 			await waitForPhase(started.promise, running, "the opening request");
 			expect(await api.sendUserInput(TARGET, { tag: TAG })).toEqual({ handled: "prompt" });
-			const localRoot = resolveLocalRoot({
-				getArtifactsDir: () => manager.getArtifactsDir(),
-				getSessionId: () => manager.getSessionId(),
-			});
-			await fs.mkdir(path.dirname(localRoot), { recursive: true });
-			await fs.rmdir(localRoot).catch((error: unknown) => {
-				if (!isRecord(error) || error.code !== "ENOENT") throw error;
-			});
-			await Bun.write(localRoot, "the attachment directory is occupied");
 			release.resolve();
 			await running;
 			await session.waitForIdle();
@@ -1094,8 +1152,17 @@ describe("pi.sendUserInput", () => {
 					),
 			}).toEqual({ request: false, transcript: false });
 			expect(transformedNotice).toBe(true);
+			// No request names the file that was not published.
+			expect(draftUrl).toBeDefined();
+			expect(JSON.stringify(mock.calls.map(call => call.context.messages))).not.toContain(draftUrl!);
+			// The corrected request leaves the image out of its message (`ImageDescriptions.withDescriptions`).
+			const queued = mock.calls[1]?.context.messages.find(message => messageText(message) === TARGET);
+			expect(queued?.content).toEqual([expect.objectContaining({ type: "text", text: TARGET })]);
 			expect(mock.calls[1]?.context.messages.map(messageText)).not.toContain(transformed);
 			expect(await Bun.file(localRoot).text()).toBe("the attachment directory is occupied");
+			// No saved description of the image is left: nothing under the occupied root, no staging directory.
+			const stagingParent = path.dirname(path.dirname(localRoot));
+			expect((await fs.readdir(stagingParent)).filter(name => name.startsWith(".image-"))).toEqual([]);
 		} finally {
 			release.resolve();
 			await running;
@@ -1110,9 +1177,7 @@ describe("pi.sendUserInput", () => {
 		tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-attachment-correction-"));
 		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
 		if (!model) throw new Error("Expected the bundled model");
-		const manager = SessionManager.create(tempDir, path.join(tempDir, "sessions"), new FileSessionStorage(), {
-			suppressBreadcrumb: true,
-		});
+		const manager = SessionManager.create(tempDir, path.join(tempDir, "sessions"), new FileSessionStorage());
 		const localProtocolOptions = {
 			getArtifactsDir: () => manager.getArtifactsDir(),
 			getSessionId: () => manager.getSessionId(),
@@ -1121,11 +1186,40 @@ describe("pi.sendUserInput", () => {
 		const release = Promise.withResolvers<void>();
 		const correcting = Promise.withResolvers<void>();
 		const releaseCorrection = Promise.withResolvers<void>();
-		const models = spyOn(modelRegistry, "getAvailable").mockReturnValue([]);
 		const otherImage = await new Bun.Image(Buffer.from(ONE_PIXEL_PNG, "base64"))
 			.resize(8, 4, { fit: "fill", filter: "nearest" })
 			.png()
 			.toBase64();
+		const expectedImages = await imageLoading.normalizeModelContextImages(
+			[ONE_PIXEL_PNG, otherImage].map(data => ({ type: "image" as const, mimeType: "image/png", data })),
+			{ model: { ...model, input: ["text"] }, autoResize: true },
+		);
+		if (!expectedImages) throw new Error("Expected normalized test images");
+		// Each image is described at request time for the text-only model, and each gets its own description.
+		const descriptions = new Map([
+			[expectedImages[0]!.data, "the first attachment, a single pixel"],
+			[expectedImages[1]!.data, "the second attachment, eight pixels wide and four high"],
+		]);
+		const server = Bun.serve({
+			hostname: "127.0.0.1",
+			port: 0,
+			async fetch(request) {
+				if (request.method !== "POST" || new URL(request.url).pathname !== "/v1/messages") {
+					return new Response("Unexpected vision request", { status: 404 });
+				}
+				const body = await request.text();
+				const description = [...descriptions].find(([data]) => body.includes(data))?.[1];
+				return streamedAnswer(
+					1,
+					{ type: "text", text: "" },
+					[{ type: "text_delta", text: description ?? "an image this input did not attach" }],
+					"end_turn",
+				);
+			},
+		});
+		const models = spyOn(modelRegistry, "getAvailable").mockReturnValue([{ ...model, baseUrl: server.url.origin }]);
+		const getApiKey = spyOn(modelRegistry, "getApiKey").mockResolvedValue("test-key");
+		const resolver = spyOn(modelRegistry, "resolver").mockImplementation(() => async () => "test-key");
 		let pathToKeep: string | undefined;
 		let pathToBlock: string | undefined;
 		let heldCorrection = false;
@@ -1208,17 +1302,31 @@ describe("pi.sendUserInput", () => {
 					.filter(
 						entry => entry.type === "custom_message" && entry.customType === IMAGE_ATTACHMENT_DESCRIPTION_TYPE,
 					);
-				expect(notices).toHaveLength(1);
-				expect(notices[0]).toMatchObject({
-					content: [
-						{ type: "text", text: expect.stringContaining(keptUrl) },
-						{ type: "text", text: expect.stringContaining(blockedUrl) },
-					],
-				});
+				expect(notices).toEqual([]);
+				const recorded = manager
+					.getBranch()
+					.find(entry => entry.type === "message" && "tag" in entry.message && entry.message.tag === TAG);
+				expect(recorded).toMatchObject({ type: "message", message: { role: "user" } });
+				if (
+					recorded?.type !== "message" ||
+					recorded.message.role !== "user" ||
+					!Array.isArray(recorded.message.content)
+				) {
+					throw new Error("Expected the original tagged image input in the transcript");
+				}
+				expect(recorded.message.content.filter(part => part.type === "image")).toEqual(expectedImages);
+				const accepted: string[] = [];
 				for (const attachment of [pathToKeep!, pathToBlock!]) {
 					const bytes = await fs.readFile(attachment);
 					expect(path.parse(attachment).name).toBe(`image-${Bun.hash(bytes.toString("base64")).toString(16)}`);
+					// The retried request and the saved sidecar both hold this image's own accepted description.
+					const description = descriptions.get(bytes.toString("base64"));
+					if (!description) throw new Error(`Expected ${attachment} to hold one of the attached images`);
+					accepted.push(description);
+					expect(sent).toContain(`<image path="local://${path.basename(attachment)}">\n${description}\n</image>`);
+					expect(await fs.readFile(`${attachment}.description.md`, "utf8")).toBe(description);
 				}
+				expect(accepted.sort()).toEqual([...descriptions.values()].sort());
 				return;
 			}
 			expect(mock.calls).toHaveLength(1);
@@ -1232,6 +1340,10 @@ describe("pi.sendUserInput", () => {
 			).toBe(false);
 			expect(await Bun.file(pathToKeep!).exists()).toBe(false);
 			expect((await fs.stat(pathToBlock!)).isDirectory()).toBe(true);
+			// No saved description of the withdrawn input remains: the occupying directory is all the root holds.
+			expect(await Bun.file(`${pathToKeep!}.description.md`).exists()).toBe(false);
+			expect(await Bun.file(`${pathToBlock!}.description.md`).exists()).toBe(false);
+			expect(await fs.readdir(path.dirname(pathToKeep!))).toEqual([path.basename(pathToBlock!)]);
 			await session.prompt("a later independent request");
 			expect(mock.calls).toHaveLength(2);
 			const next = mock.calls[1]!.context.messages.map(messageText).join("\n");
@@ -1241,6 +1353,9 @@ describe("pi.sendUserInput", () => {
 			release.resolve();
 			releaseCorrection.resolve();
 			await Promise.allSettled([running, aborting]);
+			server.stop(true);
+			resolver.mockRestore();
+			getApiKey.mockRestore();
 			models.mockRestore();
 		}
 	});
@@ -1272,28 +1387,129 @@ describe("pi.sendUserInput", () => {
 		expect(turn && "tag" in turn ? turn.tag : undefined).toBe("msg-3");
 	});
 
-	it("invokes /skill:<name> as the user's skill prompt, tagged and persisted with its tag", async () => {
-		tempDir = await fs.mkdtemp(path.join(os.tmpdir(), `omp-send-user-input-${Snowflake.next()}-`));
-		const skillPath = path.join(tempDir, "SKILL.md");
-		await Bun.write(skillPath, "---\nname: reviewer\ndescription: Review code\n---\n\nReview the supplied code.\n");
-		const { api, session, manager, started } = await start({
-			skills: [
-				{ name: "reviewer", description: "Review code", filePath: skillPath, baseDir: tempDir, source: "project" },
-			],
+	it.each([{}, { origin: "outside" }] as const)(
+		"invokes a tagged user skill prompt with origin %j",
+		async originOptions => {
+			tempDir = await fs.mkdtemp(path.join(os.tmpdir(), `omp-send-user-input-${Snowflake.next()}-`));
+			const skillPath = path.join(tempDir, "SKILL.md");
+			await Bun.write(
+				skillPath,
+				"---\nname: reviewer\ndescription: Review code\n---\n\nReview the supplied code.\n",
+			);
+			const { api, session, manager, started } = await start({
+				skills: [
+					{
+						name: "reviewer",
+						description: "Review code",
+						filePath: skillPath,
+						baseDir: tempDir,
+						source: "project",
+					},
+				],
+			});
+
+			expect(await api.sendUserInput("/skill:reviewer focus on risks", { tag: "msg-4", ...originOptions })).toEqual({
+				handled: "skill",
+			});
+			await session.waitForIdle();
+
+			const [turn, ...rest] = userTurns(started);
+			expect(rest).toHaveLength(0);
+			expect(turn?.role).toBe("custom");
+			expect(turn && turn.role === "custom" ? turn.customType : undefined).toBe(SKILL_PROMPT_MESSAGE_TYPE);
+			expect(turn && turn.role === "custom" ? turn.attribution : undefined).toBe("user");
+			expect(messageText(turn!)).toContain("Review the supplied code.");
+			expect(turn && "tag" in turn ? turn.tag : undefined).toBe("msg-4");
+			const persisted = manager.getEntries().flatMap(entry => (entry.type === "custom_message" ? [entry] : []));
+			expect(persisted).toMatchObject([{ attribution: "user", tag: "msg-4" }]);
+			expect(
+				manager
+					.buildSessionContext()
+					.messages.filter(message => message.role === "custom" && message.tag === "msg-4"),
+			).toMatchObject([{ customType: SKILL_PROMPT_MESSAGE_TYPE, attribution: "user" }]);
+		},
+	);
+
+	it.each([{}, { origin: "outside" }] as const)(
+		"runs a built-in's tagged user prompt and forces its tool with origin %j",
+		async originOptions => {
+			let executions = 0;
+			const noop: AgentTool = {
+				name: "noop",
+				label: "No-op",
+				description: "Complete the requested check",
+				parameters: type({}),
+				execute: async () => {
+					executions += 1;
+					return { content: [{ type: "text", text: "checked" }] };
+				},
+			};
+			const { api, session, manager, started, mock } = await start({
+				tools: [noop],
+				responses: [
+					{ content: [{ type: "toolCall", name: "noop", arguments: {} }] },
+					{ content: ["Check complete"] },
+				],
+			});
+
+			expect(
+				await api.sendUserInput("/force:noop Check the supplied change", { tag: "forced-input", ...originOptions }),
+			).toEqual({ handled: "prompt", output: "Next turn forced to use noop." });
+			await session.waitForIdle();
+
+			const turns = userTurns(started);
+			expect(turns).toMatchObject([{ role: "user", attribution: "user", tag: "forced-input" }]);
+			expect(turns.map(messageText)).toEqual(["Check the supplied change"]);
+			expect(
+				manager
+					.getEntries()
+					.flatMap(entry => (entry.type === "message" && entry.message.role === "user" ? [entry.message] : [])),
+			).toMatchObject([{ attribution: "user", tag: "forced-input" }]);
+			expect(mock.calls[0]?.options?.toolChoice).toEqual({ type: "tool", name: "noop" });
+			expect(executions).toBe(1);
+		},
+	);
+
+	it.each([{}, { origin: "outside" }] as const)(
+		"handles /compact on an empty session through its lifecycle events with origin %j",
+		async originOptions => {
+			const { api, session, started } = await start();
+			const lifecycle: AgentSessionEvent[] = [];
+			const unsubscribe = session.subscribe(event => {
+				if (event.type === "manual_compaction_start" || event.type === "manual_compaction_end") {
+					lifecycle.push(event);
+				}
+			});
+			try {
+				expect(await api.sendUserInput("/compact", originOptions)).toEqual({
+					handled: "command",
+					output: "Compaction failed: Nothing to compact (session too small)",
+				});
+				expect(lifecycle).toEqual([
+					{ type: "manual_compaction_start" },
+					{
+						type: "manual_compaction_end",
+						aborted: false,
+						skipped: true,
+						errorMessage: "Nothing to compact (session too small)",
+					},
+				]);
+				expect(userTurns(started)).toHaveLength(0);
+			} finally {
+				unsubscribe();
+			}
+		},
+	);
+
+	it("refuses a built-in prompt naming an inactive tool without submitting user input", async () => {
+		const { api, session, started } = await start();
+
+		expect(await api.sendUserInput("/force:missing Check the supplied change", { origin: "outside" })).toEqual({
+			handled: "command",
+			output: 'Tool "missing" is not currently active.',
 		});
-
-		expect(await api.sendUserInput("/skill:reviewer focus on risks", { tag: "msg-4" })).toEqual({ handled: "skill" });
 		await session.waitForIdle();
-
-		const [turn, ...rest] = userTurns(started);
-		expect(rest).toHaveLength(0);
-		expect(turn?.role).toBe("custom");
-		expect(turn && turn.role === "custom" ? turn.customType : undefined).toBe(SKILL_PROMPT_MESSAGE_TYPE);
-		expect(turn && turn.role === "custom" ? turn.attribution : undefined).toBe("user");
-		expect(messageText(turn!)).toContain("Review the supplied code.");
-		expect(turn && "tag" in turn ? turn.tag : undefined).toBe("msg-4");
-		const persisted = manager.getEntries().flatMap(entry => (entry.type === "custom_message" ? [entry] : []));
-		expect(persisted.map(entry => entry.tag)).toEqual(["msg-4"]);
+		expect(userTurns(started)).toHaveLength(0);
 	});
 
 	it.each([
@@ -1416,7 +1632,7 @@ describe("pi.sendUserInput", () => {
 			expect(mock.calls[0]?.context.messages.map(messageText)).toContain(opener);
 			expect(mock.calls[1]?.context.messages.map(messageText)).toContain(OTHER);
 			const requests = JSON.stringify(mock.calls.map(call => call.context.messages));
-			for (const marker of [selector, TARGET, "<model agent=", agentNoticeMarker]) {
+			for (const marker of [selector, TARGET, "<model agent=", "<MDL ", agentNoticeMarker]) {
 				expect(requests).not.toContain(marker);
 			}
 		} finally {
@@ -1590,7 +1806,18 @@ describe("pi.sendUserInput", () => {
 					expect.objectContaining({ tag: TAG }),
 				]);
 				expect(messageText(group[0]!)).toContain(selector);
-				expect(messageText(group[1]!)).toContain('<model agent="m1"');
+				const atom = { type: "model", selector, name: mentionedModelName, agent: "m1" };
+				// A skill keeps structured arguments in `details.argsRichText`, not in its text (U `ed93236f4a`). The fields
+				// are matched with `toEqual`: Bun's `toMatchObject` writes the matcher into the queued message it checks.
+				const queued = group[1]!;
+				if (isSkill) {
+					expect(
+						queued.role === "custom" && isRecord(queued.details) ? queued.details.argsRichText : undefined,
+					).toEqual(expect.arrayContaining([expect.stringContaining(TARGET), atom]));
+				} else {
+					expect(messageText(queued)).toContain(`${TARGET} ^${selector}`);
+					expect(queued.role === "user" ? queued.richText : undefined).toEqual(expect.arrayContaining([atom]));
+				}
 				releaseFirst.resolve();
 				await taken.promise;
 				const result = session.withdrawQueued([TAG], { forInterrupt: true });
@@ -1615,7 +1842,7 @@ describe("pi.sendUserInput", () => {
 				);
 				expect(mock.calls).toHaveLength(2);
 				const next = JSON.stringify(mock.calls[1]?.context.messages);
-				for (const marker of [selector, TARGET, "<model agent="]) expect(next).not.toContain(marker);
+				for (const marker of [selector, TARGET, "<model agent=", "<MDL "]) expect(next).not.toContain(marker);
 			} finally {
 				releaseFirst.resolve();
 				releaseTaken.resolve();
@@ -1640,7 +1867,7 @@ describe("pi.sendUserInput", () => {
 		expect(liveAtRequest).toEqual([selector]);
 		expect(readModelMentions(manager.getBranch())).toEqual([expect.objectContaining({ agent: "m1", selector })]);
 		const request = mock.calls[0]?.context.messages.map(messageText).join("\n");
-		expect(request).toContain('direct <model agent="m1"');
+		expect(request).toContain(`direct <MDL id="1" agent="m1" name="${mentionedModelName}"/>`);
 		expect(request).toContain(`(${selector})`);
 		expect(request).not.toContain("No longer available");
 	});
@@ -1671,12 +1898,15 @@ describe("pi.sendUserInput", () => {
 			expect(result.withdrawn).toEqual([
 				expect.objectContaining({ tag: TAG, state: "queued", message: expect.objectContaining({ tag: TAG }) }),
 			]);
-			expect(messageText(result.withdrawn[0]!.message!)).toContain('<model agent="m1"');
+			expect(messageText(result.withdrawn[0]!.message!)).toBe(`${TARGET} ^${selector}`);
+			expect(result.withdrawn[0]!.message).toMatchObject({
+				richText: expect.arrayContaining([{ type: "model", selector, name: mentionedModelName, agent: "m1" }]),
+			});
 			expect(readModelMentions(manager.getBranch())).toEqual([
 				expect.objectContaining({ agent: "m1", selector: independentSelector }),
 			]);
 			const request = mock.calls[1]?.context.messages.map(messageText).join("\n");
-			expect(request).toContain(`${OTHER} <model agent="m1"`);
+			expect(request).toContain(`${OTHER} <MDL id="1" agent="m1" name="${independentModelName}"/>`);
 			expect(request).not.toContain(TARGET);
 			expect(request).not.toContain(selector);
 		} finally {
@@ -1718,7 +1948,7 @@ describe("pi.sendUserInput", () => {
 			await session.waitForIdle();
 			expect(readModelMentions(manager.getBranch())).toEqual([expect.objectContaining({ agent: "m1", selector })]);
 			const request = mock.calls[1]?.context.messages.map(messageText).join("\n") ?? "";
-			expect(request).toContain(`${TARGET} <model agent="m1"`);
+			expect(request).toContain(`${TARGET} <MDL id="1" agent="m1" name="${mentionedModelName}"/>`);
 			expect(request.match(/<system-notice id="session-agents">/g) ?? []).toHaveLength(initiallyDisabled ? 1 : 0);
 			if (initiallyDisabled) expect(request).toContain("Now available:");
 			expect(request).not.toContain("No longer available");
@@ -1757,7 +1987,7 @@ describe("pi.sendUserInput", () => {
 			await running;
 			await session.waitForIdle();
 			const request = mock.calls[1]?.context.messages.map(messageText).join("\n") ?? "";
-			expect(request).toContain(`${TARGET} <model agent="m1"`);
+			expect(request).toContain(`${TARGET} <MDL id="1" agent="m1" name="${mentionedModelName}"/>`);
 			expect(request).not.toContain("ordinary input");
 			expect(request.match(/<system-notice id="session-agents">/g) ?? []).toHaveLength(1);
 			expect(request).toContain(`(${selector})`);
@@ -1832,7 +2062,7 @@ describe("pi.sendUserInput", () => {
 			await waitForPhase(opened.promise, running, "the live response");
 			await api.sendUserInput(`${TARGET} ^${selector}`, { tag: TAG });
 			const liveText = await waitForPhase(accepted.promise, running, "live steering acceptance");
-			expect(liveText).toContain(`${TARGET} <model agent="m1"`);
+			expect(liveText).toContain(`${TARGET} <MDL id="1" agent="m1" name="${mentionedModelName}"/>`);
 			expect(liveText).toContain("Now available:");
 			expect(session.getSessionAgents()).toEqual([]);
 			expect(readModelMentions(manager.getBranch())).toEqual([]);
@@ -1915,11 +2145,11 @@ describe("pi.sendUserInput", () => {
 				await api.sendUserInput(`${TARGET} ^${selector}`, { tag: TAG });
 				const first = await waitForPhase(claims[0]!.promise, running, "the first live claim");
 				expect(first.filter(text => text.includes(agentNoticeMarker))).toHaveLength(initiallyDisabled ? 0 : 1);
-				expect(first.join("\n")).toContain(`${TARGET} <model agent="m1"`);
+				expect(first.join("\n")).toContain(`${TARGET} <MDL id="1" agent="m1" name="${mentionedModelName}"/>`);
 				await api.sendUserInput(`${OTHER} ^${selector}`, { tag: OTHER_TAG });
 				const second = await waitForPhase(claims[1]!.promise, running, "the second live claim");
 				expect(second.filter(text => text.includes(agentNoticeMarker))).toHaveLength(initiallyDisabled ? 1 : 0);
-				expect(second.join("\n")).toContain(`${OTHER} <model agent="m1"`);
+				expect(second.join("\n")).toContain(`${OTHER} <MDL id="1" agent="m1" name="${mentionedModelName}"/>`);
 				expect(readModelMentions(manager.getBranch())).toEqual([]);
 
 				await api.sendUserInput(`rejected steer ^${independentSelector}`, { tag: "bridge-msg-3" });
@@ -1934,7 +2164,9 @@ describe("pi.sendUserInput", () => {
 				expect(replay.filter(text => text.includes(agentNoticeMarker))).toEqual(exactNotice);
 				const liveOwner = initiallyDisabled ? OTHER : TARGET;
 				expect(replay.indexOf(exactNotice[0]!)).toBe(replay.findIndex(text => text.includes(liveOwner)) - 1);
-				expect(replay.join("\n")).toContain('rejected steer <model agent="m2"');
+				expect(replay.join("\n")).toContain(
+					`rejected steer <MDL id="2" agent="m2" name="${independentModelName}"/>`,
+				);
 				expect(
 					manager
 						.getBranch()
@@ -2072,10 +2304,20 @@ describe("pi.sendUserInput", () => {
 					expect.objectContaining({ agent: "m2", selector }),
 				]);
 				expect(session.getSessionAgents().find(agent => agent.name === "m2")?.model).toEqual([selector]);
-				expect(persistedTranscript(manager)).toContainEqual({
-					tag: OTHER_TAG,
-					text: expect.stringContaining(`${OTHER} <model agent="m2"`),
-				});
+				expect(persistedTranscript(manager).map(message => message.tag)).toContain(OTHER_TAG);
+				expect(manager.getBranch()).toContainEqual(
+					expect.objectContaining({
+						type: "custom_message",
+						customType: SKILL_PROMPT_MESSAGE_TYPE,
+						tag: OTHER_TAG,
+						details: expect.objectContaining({
+							argsRichText: expect.arrayContaining([
+								expect.stringContaining(OTHER),
+								{ type: "model", selector, name: mentionedModelName, agent: "m2" },
+							]),
+						}),
+					}),
+				);
 				expect(persistedTranscript(manager).map(message => message.tag)).not.toContain(TAG);
 				expect(manager.getBranch()).toContainEqual(
 					expect.objectContaining({
@@ -2089,7 +2331,7 @@ describe("pi.sendUserInput", () => {
 					.find(call => call.context.messages.some(message => messageText(message).includes(OTHER)));
 				expect(request).toBeDefined();
 				const providerText = request?.context.messages.map(messageText).join("\n");
-				expect(providerText).toContain(`${OTHER} <model agent="m2"`);
+				expect(providerText).toContain(`${OTHER} <MDL id="2" agent="m2" name="${mentionedModelName}"/>`);
 				expect(providerText).toContain(`^${independentSelector} literal`);
 				expect(providerText).toContain(`(${selector})`);
 				expect(providerText).not.toContain("No longer available");
@@ -2337,6 +2579,17 @@ describe("pi.sendUserInput", () => {
 		expect(statuses).toEqual(["Session renamed to Bridge title."]);
 	});
 
+	it("returns a report's body while keeping the TUI's report surface", async () => {
+		const { api, manager, reports, started } = await start({ host: "interactive" });
+
+		expect(await api.sendUserInput("/dirs")).toEqual({
+			handled: "command",
+			output: `${manager.getCwd()} (working directory)`,
+		});
+		expect(reports).toEqual(["Workspace Directories"]);
+		expect(userTurns(started)).toHaveLength(0);
+	});
+
 	it.each(["/new", "/resume"])("answers terminal-only for %s and sends nothing", async text => {
 		const { api, session, started } = await start();
 		const sessionId = session.sessionId;
@@ -2346,6 +2599,16 @@ describe("pi.sendUserInput", () => {
 
 		expect(userTurns(started)).toHaveLength(0);
 		expect(session.sessionId).toBe(sessionId);
+	});
+
+	it("refuses typed /goal on a host without a goal controller", async () => {
+		const { api, session, started } = await start();
+		await expect(api.sendUserInput("/goal Sort the fixture colors")).rejects.toThrow(
+			"Goal mode is not available in this mode.",
+		);
+		await session.waitForIdle();
+		expect(session.getGoalModeState()).toBeUndefined();
+		expect(userTurns(started)).toHaveLength(0);
 	});
 
 	it("answers /live as not available on a host with no live call, and starts nothing", async () => {
@@ -2385,7 +2648,7 @@ describe("pi.sendUserInput", () => {
 		expect(await withdrawAction()).toBeUndefined();
 	});
 
-	it.each(["interactive", "interactive-reinit"] as const)(
+	it.each(["interactive"] as const)(
 		"withdraws dequeued input with forInterrupt and aborts through the %s extension context",
 		async host => {
 			tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-withdraw-mode-"));
@@ -2455,7 +2718,6 @@ describe("pi.sendUserInput", () => {
 	for (const row of [
 		{ name: "M1: runtime-init", host: "runtime-init", kinds },
 		{ name: "M2: initHooksAndCustomTools", host: "interactive", kinds },
-		{ name: "M3: initializeHookRunner", host: "interactive-reinit", kinds: [kinds[3]!] },
 		{ name: "M4: ACP", host: "acp", kinds: [kinds[0]!] },
 		{ name: "M5: no runner", host: "no-runner", kinds: [kinds[2]!] },
 	] as const) {
@@ -2613,14 +2875,57 @@ async function runRpcBridge(
 }
 
 describe("pi.sendUserInput in RPC mode", () => {
-	it("runs a built-in with the hooks RPC gives typed input, so the client sees its output and the new title", async () => {
-		const { frames, results } = await runRpcBridge(["/rename Bridge title"]);
+	it("keeps typed and extension rename notifications on the durable session after provider rotation", async () => {
+		const commands: Array<{ type: string; message?: string }> = [
+			{ type: "get_state" },
+			{ type: "prompt", message: "/session info" },
+			{ type: "prompt", message: "/fresh" },
+			{ type: "prompt", message: "/session info" },
+			{ type: "prompt", message: "/rename Typed title" },
+			{ type: "get_state" },
+			{ type: "prompt", message: "/bridge /rename Bridge title" },
+			{ type: "get_state" },
+		];
+		// Each command waits for its own response, in order, as a client that reads its replies does.
+		const { frames, results } = await runRpcBridge(async ({ send, next }) => {
+			for (const [index, command] of commands.entries()) {
+				await send({ ...command, id: `p${index}` });
+				await next(frame => frame.type === "response" && frame.id === `p${index}`);
+			}
+		});
 
 		expect(results).toEqual([{ handled: "command", output: "Session renamed to Bridge title." }]);
 		expect(frames).toContainEqual(
 			expect.objectContaining({ type: "command_output", text: "Session renamed to Bridge title." }),
 		);
-		expect(frames).toContainEqual(expect.objectContaining({ type: "session_info_update", title: "Bridge title" }));
+		expect(frames).toContainEqual(
+			expect.objectContaining({ type: "command_output", text: "Session renamed to Typed title." }),
+		);
+		const states = frames.flatMap(frame =>
+			frame.type === "response" && frame.command === "get_state" && isRecord(frame.data) ? [frame.data] : [],
+		);
+		expect(states).toHaveLength(3);
+		const durableId = states[0]!.sessionId;
+		if (typeof durableId !== "string") throw new Error("Expected get_state to return a string sessionId");
+		expect(states[1]).toMatchObject({ sessionId: durableId, sessionName: "Typed title" });
+		expect(states[2]).toMatchObject({ sessionId: durableId, sessionName: "Bridge title" });
+
+		// `/session info` reports the live provider id; `/fresh` must rotate it, not the durable conversation.
+		const providerIds = frames.flatMap(frame => {
+			if (frame.type !== "command_output" || typeof frame.text !== "string") return [];
+			const match = /^Session: ([^\n]+)\n/.exec(frame.text);
+			return match ? [match[1]!] : [];
+		});
+		expect(providerIds).toHaveLength(2);
+		expect(providerIds[0]).toBe(durableId);
+		expect(providerIds[1]).not.toBe(durableId);
+
+		const titleUpdates = frames.filter(frame => frame.type === "session_info_update");
+		expect(titleUpdates).toEqual([
+			{ type: "session_info_update", title: "Typed title", sessionId: durableId },
+			{ type: "session_info_update", title: "Bridge title", sessionId: durableId },
+		]);
+		expect(titleUpdates.map(frame => frame.sessionId)).not.toContain(providerIds[1]);
 	}, 30_000);
 
 	it("forwards a brace-prefixed literal without parsing it as bridge options", async () => {

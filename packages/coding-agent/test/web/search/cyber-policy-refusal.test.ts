@@ -15,6 +15,9 @@ import { searchOpenAIResponses } from "@oh-my-pi/pi-coding-agent/web/search/prov
 import { SearchProviderError } from "@oh-my-pi/pi-coding-agent/web/search/types";
 import { createInMemoryAuthStorage } from "../../helpers/agent-session-setup";
 
+// The fixture network reads no token; the Codex provider needs one to send.
+const placeholderKey = "codex-token";
+
 /**
  * A web search request walks its candidates on its own (`refusal-walk.ts`): after OpenAI refuses the query with
  * `cyber_policy`, the walk sends it to no other OpenAI model. These rows run the standalone search (`runSearchQuery`, as the
@@ -323,7 +326,7 @@ describe("a Codex grounded search OpenAI refuses at HTTP 403", () => {
 			contextWindow: 200_000,
 			maxTokens: 16_384,
 		});
-		vi.spyOn(authStorage.oauth, "access").mockResolvedValue({ accessToken: "codex-token", accountId: "account" });
+		vi.spyOn(authStorage.oauth, "access").mockResolvedValue({ accessToken: placeholderKey, accountId: "account" });
 		try {
 			return await searchCodex({
 				query: "how do I harden this server",

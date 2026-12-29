@@ -3,18 +3,23 @@
  * Release script for pi-mono
  *
  * Usage:
- *   bun scripts/release.ts <version|major|minor|patch|canary>
+ *   bun scripts/release.ts <version|major|minor|patch|canary> [--signing best-effort|required|skip]
  *                                                        Full release (preflight, version, changelog, commit,
- *                                                        push, watch)
+ *                                                        push, watch); --signing writes a `Signing:` line into
+ *                                                        the release commit, which CI's release_metadata reads:
+ *                                                        best-effort (its default) ships a file unsigned when
+ *                                                        signing it fails, required fails the release instead,
+ *                                                        skip signs nothing
  *   bun scripts/release.ts watch                         Watch CI for current commit
  *   bun scripts/release.ts deps                          Full third-party dependency refresh (bun.lock + Cargo.lock);
  *                                                        land it via PR/main CI before the next release
  *
  * Example: bun scripts/release.ts minor
  */
+import { parseArgs } from "node:util";
 import { $, Glob } from "bun";
 import { compareVersions } from "../packages/utils/src/version.ts";
-import { runChangelogFixer } from "./fix-changelogs";
+import { type ReleaseHistory, releaseBaseline, runChangelogFixer } from "./fix-changelogs";
 import { generateNixBunDeps, resolveNixBunDepsGenerator } from "./gen-nix-bun";
 
 const changelogGlob = new Glob("packages/*/CHANGELOG.md");
@@ -34,7 +39,7 @@ const cargoTomlGlob = new Glob("crates/*/Cargo.toml");
  * no downstream manifest (package.json, Cargo.toml, tag) ever sees a `v`
  * prefix — Cargo rejects `version = "v17.2.8"`.
  */
-export function validateExplicitVersion(version: string): string | null {
+function validateExplicitVersion(version: string): string | null {
 	const match = /^v?((?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*))$/.exec(version);
 	return match ? match[1] : null;
 }
@@ -220,7 +225,7 @@ export function parseVersion(v: string): [number, number, number] {
 	return [parseInt(match[1], 10), parseInt(match[2], 10), parseInt(match[3], 10)];
 }
 
-export function bumpVersion(current: string, bump: "major" | "minor" | "patch"): string {
+function bumpVersion(current: string, bump: "major" | "minor" | "patch"): string {
 	const [major, minor, patch] = parseVersion(current);
 	if (bump === "patch" && /-canary\.\d+$/.test(current)) {
 		return `${major}.${minor}.${patch}`;
@@ -235,7 +240,7 @@ export function bumpVersion(current: string, bump: "major" | "minor" | "patch"):
 	}
 }
 
-export function bumpCanaryVersion(current: string): string {
+function bumpCanaryVersion(current: string): string {
 	const [major, minor, patch] = parseVersion(current);
 	const canaryMatch = current.match(/-canary\.(\d+)$/);
 	if (canaryMatch) {
@@ -258,7 +263,11 @@ async function cmdDeps(): Promise<void> {
 	console.log("let CI go green BEFORE the next release; `release` no longer refreshes third-party deps.");
 }
 
-async function cmdRelease(versionOrBump: string): Promise<void> {
+/** How a release's CI treats signing; see the usage above. */
+const SIGNING_MODES = ["best-effort", "required", "skip"] as const;
+type SigningMode = (typeof SIGNING_MODES)[number];
+
+async function cmdRelease(versionOrBump: string, signing: SigningMode | undefined): Promise<void> {
 	console.log("\n=== Release Script ===\n");
 	// Validate explicit versions before any compare: the shared compareVersions
 	// never throws, so without this guard garbage like "999.bad" would be
@@ -301,6 +310,24 @@ async function cmdRelease(versionOrBump: string): Promise<void> {
 
 	await checkUpToDate();
 
+	// The version tag the bump starts from, and step 5's CHANGELOG baseline as a commit ID, read now with the fixer's
+	// own git reads (grafts and replace refs ignored, a non-canary shallow clone refused, any `error:` line from
+	// describe a failure, each ref resolved once to an object ID, a ref that changes during the read a failure),
+	// before the release changes the working tree: these reads stop the release here, not in step 5 after the
+	// rewrite. Step 5 still reads the baseline's blobs and diffs.
+	let history: ReleaseHistory;
+	try {
+		history = await releaseBaseline(process.cwd(), { canary: versionOrBump === "canary" });
+	} catch (error) {
+		console.error(`Error: ${error instanceof Error ? error.message : String(error)}`);
+		process.exit(1);
+	}
+	const latestTag = history.versionTag;
+	if (history.kind === "release") {
+		const { name, commit } = history.baseline;
+		console.log(`  Full history; the CHANGELOG step's baseline: ${name} (${commit.slice(0, 12)})`);
+	}
+
 	const nixBunDepsGenerator = resolveNixBunDepsGenerator();
 	console.log(`  Nix dependency generator: ${nixBunDepsGenerator.kind}`);
 
@@ -313,7 +340,6 @@ async function cmdRelease(versionOrBump: string): Promise<void> {
 	}
 	console.log(`  Bazel: ${bazel}`);
 
-	const latestTag = (await git(["describe", "--tags", "--abbrev=0", "--match", "v*"]).text()).trim();
 	let version = versionOrBump;
 	if (version === "major" || version === "minor" || version === "patch") {
 		version = bumpVersion(latestTag, version);
@@ -384,7 +410,7 @@ async function cmdRelease(versionOrBump: string): Promise<void> {
 	}
 	console.log();
 
-	// pi-natives addons carry no per-release Rust edit: every install stamps
+	// omp-natives addons carry no per-release Rust edit: every install stamps
 	// `packages/natives/package.json#version` into the addon post-link
 	// (scripts/stamp-native-version.ts via scripts/bazel-natives.ts), so the
 	// version bump above is the only native-facing change.
@@ -395,9 +421,9 @@ async function cmdRelease(versionOrBump: string): Promise<void> {
 	await $`bun install`;
 	await $`cargo update --workspace`;
 	await generateNixBunDeps(nixBunDepsGenerator);
-	// bazel/clippy.bazelrc mirrors [workspace.lints] in Cargo.toml; regenerate
-	// it here (like the lockfiles) so the bazel clippy policy can never drift.
-	// The release_gate CI job runs the matching `--check`.
+	// bazel/clippy.bazelrc and bazel/lints/BUILD.bazel mirror [workspace.lints]
+	// in Cargo.toml; regenerate them here (like the lockfiles) so the bazel
+	// clippy policy can never drift. The release_gate CI job runs the matching `--check`.
 	await $`bun scripts/gen-clippy-bazelrc.ts`;
 	// MODULE.bazel.lock caches the crate_universe extension result keyed by
 	// Cargo.toml/Cargo.lock hashes, which the bump just rewrote. Unrefreshed,
@@ -408,14 +434,14 @@ async function cmdRelease(versionOrBump: string): Promise<void> {
 	console.log();
 
 	// 5. Update changelogs
-	if (versionOrBump === "canary") {
+	if (history.kind === "canary") {
 		console.log("Skipping CHANGELOGs for canary release.\n");
 	} else {
 		console.log("Updating CHANGELOGs...");
-		// Omit `since` so the fixer resolves its own baseline: the `clog` tag (last
-		// authoritative rewrite) when newer than `latestTag`, else `latestTag`. This
-		// keeps a release run from re-promoting bullets a prior `--recover` restored.
-		const fixResult = await runChangelogFixer({});
+		// The baseline the preflight read, as its commit ID: the `clog` ref (last authoritative rewrite) when newer
+		// than `latestTag`, else `latestTag`. This keeps a release run from re-promoting bullets a prior `--recover`
+		// restored, and a tag pruned or moved since the preflight cannot change it.
+		const fixResult = await runChangelogFixer({ since: history.baseline.commit });
 		for (const fixed of fixResult.changedFiles) {
 			console.log(
 				`  Fixed ${fixed.path}: ${fixed.promotedItems} promoted, ` +
@@ -435,7 +461,7 @@ async function cmdRelease(versionOrBump: string): Promise<void> {
 	// 7. Commit
 	console.log("Committing...");
 	await git(["add", "."]);
-	await git(["commit", "-m", `chore: bump version to ${version}`]);
+	await git(["commit", "-m", `chore: bump version to ${version}`, ...(signing ? ["-m", `Signing: ${signing}`] : [])]);
 	console.log();
 
 	// 8. Tag, then push branch + tag atomically — pushing the tag by object id.
@@ -455,9 +481,7 @@ async function cmdRelease(versionOrBump: string): Promise<void> {
 	// pushing the HEAD commit object id straight into the remote tag ref
 	// (`<sha>:refs/tags/v…`): the push has no dependency on a local tag, and the
 	// commit is reachable from main so maintenance cannot prune it. The local
-	// tag we still create is only for `git describe`; losing it is harmless. The
-	// default Git LFS pre-push hook uploads the branch's LFS objects as part of
-	// this same atomic push — no separate `git lfs push` is needed.
+	// tag we still create is only for `git describe`; losing it is harmless.
 	console.log("Tagging and pushing to remote...");
 	const tagRef = `v${version}`;
 	const sha = (await git(["rev-parse", "HEAD"]).text()).trim();
@@ -477,7 +501,8 @@ async function cmdRelease(versionOrBump: string): Promise<void> {
 		// so retries that keep that subject also get the per-sha, never-cancel
 		// group. Reword the body, not the subject.
 		console.log("\nTo retry after fixing (repeat until CI passes):");
-		console.log(`  git commit -m "chore: bump version to ${version}" -m "<what was fixed>"`);
+		const signingLine = signing ? ` -m "Signing: ${signing}"` : "";
+		console.log(`  git commit -m "chore: bump version to ${version}" -m "<what was fixed>"${signingLine}`);
 		console.log(`  git tag -f v${version}`);
 		console.log(
 			`  git push --atomic origin refs/heads/main:refs/heads/main "+$(git rev-parse HEAD):refs/tags/v${version}"`,
@@ -492,15 +517,23 @@ async function cmdRelease(versionOrBump: string): Promise<void> {
 // =============================================================================
 
 if (import.meta.main) {
-	const arg = process.argv[2];
+	const { values, positionals } = parseArgs({
+		args: process.argv.slice(2),
+		allowPositionals: true,
+		options: { signing: { type: "string" } },
+	});
+	const [arg] = positionals;
+	const signing = SIGNING_MODES.find(mode => mode === values.signing);
 	const usage = () => {
 		console.error("Usage:");
-		console.error("  bun scripts/release.ts <version|major|minor|patch|canary>   Full release");
+		console.error(
+			"  bun scripts/release.ts <version|major|minor|patch|canary> [--signing best-effort|required|skip]   Full release",
+		);
 		console.error("  bun scripts/release.ts watch                         Watch CI for current commit");
 		console.error("  bun scripts/release.ts deps                          Full third-party dependency refresh");
 	};
 
-	if (!arg) {
+	if (!arg || (values.signing !== undefined && !signing)) {
 		usage();
 		process.exit(1);
 	}
@@ -516,7 +549,7 @@ if (import.meta.main) {
 		arg === "canary" ||
 		validateExplicitVersion(arg) !== null
 	) {
-		await cmdRelease(arg);
+		await cmdRelease(arg, signing);
 	} else {
 		console.error(`Unknown command or invalid version: ${arg}`);
 		usage();

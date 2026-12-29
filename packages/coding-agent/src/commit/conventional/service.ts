@@ -7,8 +7,10 @@ import { ModelRegistry } from "../../config/model-registry";
 import { Settings } from "../../config/settings";
 import { cfgCommit } from "../settings";
 import { discoverAuthStorage, loadCliExtensionProviders } from "../../sdk";
+import type { ModelUsageLedger } from "../../session/model-usage-journal";
 import { resolvePrimaryModel, resolveSmolModel } from "../model-selection";
 import type { ConventionalCommit } from "../types";
+import { REPOSITORY_PATHSPEC } from "../../utils/git-pathspec";
 import { renderStat } from "../utils";
 import { CommitInferenceCache } from "./cache";
 import { type ConventionalGenerationConfig, conventionalGenerationConfig } from "./config";
@@ -29,6 +31,8 @@ export interface GenerateGitCommitOptions {
 	stageIfEmpty?: boolean;
 	onProgress?: CommitProgress;
 	signal?: AbortSignal;
+	/** Session the generation runs inside (the git overlay); the standalone commands have none. */
+	usageLedger?: Partial<ModelUsageLedger>;
 }
 
 /** Conventional commit form values plus staging and validation metadata. */
@@ -50,25 +54,25 @@ export async function generateGitCommit(options: GenerateGitCommitOptions): Prom
 	const repo = vcs.requireGit(options.cwd);
 	const settings = await Settings.init({ cwd: options.cwd });
 	const config = conventionalGenerationConfig(cfgCommit.get(settings));
-	let stagedFiles = await repo.changedFiles({ cached: true }, options.signal);
+	let stagedFiles = await repo.changedFiles({ cached: true, files: REPOSITORY_PATHSPEC }, options.signal);
 	let stagedAll = false;
 	if (stagedFiles.length === 0 && options.stageIfEmpty !== false) {
 		options.onProgress?.("Staging all changes…");
 		await repo.stageFiles([], options.signal);
 		stagedAll = true;
-		stagedFiles = await repo.changedFiles({ cached: true }, options.signal);
+		stagedFiles = await repo.changedFiles({ cached: true, files: REPOSITORY_PATHSPEC }, options.signal);
 	}
 	if (stagedFiles.length === 0) throw new Error("No staged changes to analyze");
 
 	options.onProgress?.("Reading staged changes…");
-	const initialDiff = await repo.diffText({ cached: true }, options.signal);
+	const initialDiff = await repo.diffText({ cached: true, files: REPOSITORY_PATHSPEC }, options.signal);
 	const diff =
 		Buffer.byteLength(initialDiff) <= config.maxDiffLength
 			? initialDiff
-			: await repo.diffText({ cached: true, context: 1 }, options.signal);
+			: await repo.diffText({ cached: true, context: 1, files: REPOSITORY_PATHSPEC }, options.signal);
 	if (!diff.trim()) throw new Error("No staged changes to analyze");
 
-	const numstatEntries = await repo.numstat({ cached: true }, options.signal);
+	const numstatEntries = await repo.numstat({ cached: true, files: REPOSITORY_PATHSPEC }, options.signal);
 	const stat = renderStat(numstatEntries);
 	const numstat = renderNumstat(numstatEntries);
 	const context = await collectGenerationContext(options.cwd, options.signal);
@@ -109,6 +113,7 @@ async function createOmpInference(
 			authStorage,
 			onProgress: options.onProgress,
 			signal: options.signal,
+			usageLedger: options.usageLedger,
 		});
 	} catch (error) {
 		authStorage.close();

@@ -1,9 +1,10 @@
+import { providerAccessOff } from "@oh-my-pi/pi-catalog/compat/auth";
 import { untilAborted } from "@oh-my-pi/pi-utils";
 import * as AIError from "../error";
 import { getProviderDefinition, PASTE_CODE_LOGIN_PROVIDERS } from "../registry";
-import { assertProviderEnabled, getOAuthProvider } from "../registry/oauth";
+import { assertProviderEnabled, getOAuthProvider, loginRiskWarning } from "../registry/oauth";
 import type { OAuthProviderId } from "../registry/oauth/types";
-import { providerTypeKey } from "./blocks";
+import { type CredentialBlocks, providerTypeKey } from "./blocks";
 import type { SessionAffinity } from "./affinity";
 import type { KeyOverrides } from "./cascade";
 import type { AccountPolicies } from "./policy";
@@ -23,6 +24,8 @@ import type {
 	OAuthLoginController,
 	OAuthLoginIdentity,
 	OAuthRefreshByIdOptions,
+	OAuthSignOutOptions,
+	OAuthSignOutResult,
 	StoredOAuthRefreshOptions,
 	StoredOAuthRefreshResult,
 } from "./types";
@@ -36,6 +39,7 @@ type StoredOAuthSelection = {
 /** Dependencies used by the OAuth account operations. */
 export interface OAuthAccountsDeps {
 	pool: CredentialPool;
+	blocks: CredentialBlocks;
 	overrides: KeyOverrides;
 	policies: AccountPolicies;
 	selector: CredentialSelector;
@@ -79,6 +83,18 @@ export class OAuthAccounts implements OAuthApi {
 			throw new AIError.ConfigurationError(`Unknown OAuth provider: ${provider}`);
 		}
 		assertProviderEnabled(provider);
+		const warning = loginRiskWarning(provider);
+		if (warning !== undefined) {
+			// No answer but an explicit "yes" starts a login the provider's own terms put at risk.
+			const answer = await untilAborted(ctrl.signal, () =>
+				ctrl.onPrompt({
+					message: `⚠ ${def.name}: use at your own risk\n\n${warning}\n\nType "yes" to accept the risk and continue`,
+					placeholder: "yes",
+					riskAcknowledgement: true,
+				}),
+			);
+			if (answer.trim().toLowerCase() !== "yes") throw new AIError.LoginCancelledError();
+		}
 		const result = await def.login({
 			onAuth: ctrl.onAuth,
 			onProgress: ctrl.onProgress,
@@ -100,24 +116,48 @@ export class OAuthAccounts implements OAuthApi {
 		// Stamp the interactive-login instant: providers with an absolute grant
 		// lifetime (Anthropic) need it to surface re-login deadlines, and token
 		// refreshes only ever merge over this credential without clearing it.
-		const storeAs = def.storeCredentialsAs ?? provider;
+		const storedAs = def.storeCredentialsAs ?? provider;
 		const newCredential: OAuthCredential = {
 			type: "oauth",
 			...result,
 			authorizedAt: Date.now(),
-			...(storeAs !== provider ? { loginProvider: provider } : {}),
+			...(storedAs !== provider ? { loginProvider: provider } : {}),
 		};
 		// Use pool.upsertOAuth to upsert the new credential.
 		// Any legacy api_key rows from older versions will be cleaned up so they do not
 		// shadow the new OAuth row, while preserving other active OAuth credentials.
-		await this.#deps.pool.upsertOAuth(storeAs, newCredential);
+		const credentialId = await this.#deps.pool.upsertOAuth(storedAs, newCredential);
+		// Re-login is the recovery path once the account's entitlement changed:
+		// verdicts against the old authorization must not outlive it.
+		if (credentialId !== undefined) this.#deps.blocks.clearForLogin(storedAs, credentialId);
 		return {
 			type: "oauth",
+			...(providerAccessOff(storedAs, newCredential.scope) ? { accessOff: true } : {}),
 			email: newCredential.email,
 			accountId: newCredential.accountId,
 			orgId: newCredential.orgId,
 			orgName: newCredential.orgName,
 		};
+	}
+
+	/** Revoke an active login when supported, then remove it or retire its failure-disabled tombstone. */
+	async signOut(
+		provider: string,
+		credentialId: number,
+		options: OAuthSignOutOptions = {},
+	): Promise<OAuthSignOutResult> {
+		const credential = this.#deps.pool.entries(provider).find(entry => entry.id === credentialId)?.credential;
+		const signOut = getProviderDefinition(provider)?.signOut;
+		let signOutError: string | undefined;
+		if (signOut && credential?.type === "oauth") {
+			try {
+				await signOut(credential, { signal: options.signal });
+			} catch (error) {
+				signOutError = error instanceof Error ? error.message : String(error);
+			}
+		}
+		const removed = await this.#deps.pool.removeById(provider, credentialId);
+		return signOutError === undefined ? { removed } : { removed, signOutError };
 	}
 
 	/**
@@ -216,11 +256,12 @@ export class OAuthAccounts implements OAuthApi {
 					error: "OAuth access unavailable",
 				};
 			}
-			const { credential } = resolved;
+			const { credential, apiKey } = resolved;
 			return {
 				ok: true,
 				credentialId: selection.credentialId,
 				accessToken: credential.access,
+				apiKey,
 				accountId: credential.accountId,
 				email: credential.email,
 				projectId: credential.projectId,

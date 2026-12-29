@@ -17,16 +17,13 @@
  * - a reader call whose result is discarded: the function is counted as reading the code if it calls the reader
  *   at all, whether or not that result reaches the error it builds;
  * - a variable cast: `const envelope = body as { error?: unknown }; envelope.error` (the cast and the read are in
- *   different expressions). Real site: `OpenAIHttpError.parseEnvelope` (`src/error/classes.ts:48`), which now
+ *   different expressions). Real site: `OpenAIHttpError.parseEnvelope` (`src/error/classes.ts:53`), which now
  *   takes the code through `responseErrorCode`;
  * - `in`-narrowing: `if ("error" in parsed) parsed.error.code`. Real site: `readConnectTrailerError`
- *   (`src/providers/devin.ts:944`), whose code is a Connect protocol code (`invalid_argument`, `unavailable`), not
+ *   (`src/providers/devin.ts:1031`), whose code is a Connect protocol code (`invalid_argument`, `unavailable`), not
  *   a provider refusal code.
  *
- * A gap of another kind: a failure built without reading the body at all leaves no member read to see. Real site:
- * Mnemopi's extraction client (`packages/mnemopi/src/core/extraction/client.ts`, `callApi`), which threw
- * `"<status> <statusText>"` for a failed response, so a refusal's code never reached the classifier; it now reads
- * the body through `responseErrorDetail`.
+ * A gap of another kind: a failure built without reading the body at all leaves no member read to see.
  *
  * Usage: `bun packages/ai/scripts/error-code-census.ts` prints every site it sees and whether it calls the reader.
  */

@@ -3,14 +3,10 @@
  * layer puts on the wire. It runs at the provider-dispatch chokepoint
  * (`withProviderInFlightLimit`), after the credential, any command-backed
  * headers and the in-flight slot, and before the transport — the retries this
- * layer makes itself (thinking-loop re-sample, rotated credential) pass
+ * layer makes itself (thinking-loop continuation, rotated credential) pass
  * through it, and a throw from it fails that attempt instead of hanging.
  */
 import { afterEach, describe, expect, setSystemTime, spyOn, test } from "bun:test";
-import * as fs from "node:fs/promises";
-import * as os from "node:os";
-import * as path from "node:path";
-import { scheduler } from "node:timers/promises";
 import { clearCustomApis, registerCustomApi, unregisterCustomApis } from "@oh-my-pi/pi-ai/api-registry";
 import * as duoWorkflow from "@oh-my-pi/pi-ai/providers/gitlab-duo-workflow";
 import { createMockModel, type MockContent, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
@@ -87,14 +83,18 @@ function authError(): Error & { status: number } {
 }
 
 function model(): Model<Api> {
-	return {
+	return buildModel({
 		id: "test-model",
 		name: "Test Model",
 		api: API,
 		provider: "test-provider",
+		baseUrl: "https://example.invalid",
+		reasoning: false,
+		input: ["text"],
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
 		contextWindow: 1000,
 		maxTokens: 100,
-	} as Model<Api>;
+	});
 }
 
 /**
@@ -107,17 +107,10 @@ function loopTurn(): Promise<void> {
 	return promise;
 }
 
-let limiterRoot: string | undefined;
-
-afterEach(async () => {
+afterEach(() => {
 	unregisterCustomApis(SOURCE_ID);
 	clearCustomApis();
-	__providerInFlightForTesting.setRoot(undefined);
 	__providerInFlightForTesting.setWaitObserver(undefined);
-	if (limiterRoot !== undefined) {
-		await fs.rm(limiterRoot, { recursive: true, force: true });
-		limiterRoot = undefined;
-	}
 });
 
 describe("beforeDispatch", () => {
@@ -156,8 +149,6 @@ describe("beforeDispatch", () => {
 	});
 
 	test("runs after the in-flight slot is acquired, not before the wait", async () => {
-		limiterRoot = await fs.mkdtemp(path.join(os.tmpdir(), "omp-before-dispatch-"));
-		__providerInFlightForTesting.setRoot(limiterRoot);
 		registerMockApi();
 		const firstStarted = Promise.withResolvers<void>();
 		const releaseFirst = Promise.withResolvers<void>();
@@ -200,35 +191,34 @@ describe("beforeDispatch", () => {
 		expect(calls).toBe(2);
 	});
 
-	test("holds a thinking-loop re-sample until the hold resolves", async () => {
+	test("holds a thinking-loop continuation until the hold resolves", async () => {
 		registerMockApi();
-		const waitSpy = spyOn(scheduler, "wait").mockResolvedValue(undefined);
-		try {
-			const mock = createMockModel({ provider: "openrouter", id: "google/gemini-3.5-flash" });
-			for (let i = 0; i < 4; i++) mock.push(loopResponse());
-			const held = Promise.withResolvers<void>();
-			let holds = 0;
+		const mock = createMockModel({ provider: "openrouter", id: "google/gemini-3.5-flash" });
+		for (let i = 0; i < 2; i++) mock.push(loopResponse());
+		const held = Promise.withResolvers<void>();
+		const continuationHeld = Promise.withResolvers<void>();
+		let holds = 0;
 
-			const result = completeSimple(mock.model, context(), {
-				beforeDispatch: async () => {
-					holds += 1;
-					if (holds === 2) await held.promise;
-				},
-			});
-			await Bun.sleep(5);
+		const result = completeSimple(mock.model, context(), {
+			beforeDispatch: async () => {
+				holds += 1;
+				if (holds === 2) {
+					continuationHeld.resolve();
+					await held.promise;
+				}
+			},
+		});
+		await continuationHeld.promise;
 
-			// One sample taken, the guard wants another, and the hold has it.
-			expect(holds).toBe(2);
-			expect(mock.calls).toHaveLength(1);
+		// The first sample looped; its one continuation is still held.
+		expect(holds).toBe(2);
+		expect(mock.calls).toHaveLength(1);
 
-			held.resolve();
-			const message = await result;
-			expect(mock.calls).toHaveLength(3);
-			expect(holds).toBe(3); // one per dispatch, re-samples included
-			expect(message.stopReason).toBe("error");
-		} finally {
-			waitSpy.mockRestore();
-		}
+		held.resolve();
+		const message = await result;
+		expect(mock.calls).toHaveLength(2);
+		expect(holds).toBe(2); // one per dispatch, including the continuation
+		expect(message.stopReason).toBe("error");
 	});
 
 	test("holds an attempt with a rotated credential until the hold resolves", async () => {
@@ -477,8 +467,6 @@ describe("beforeDispatch", () => {
 	// resolver was still pending, the request stayed parked, and kept its
 	// provider in-flight permit, until the resolver settled.
 	test("ends a credential refresh that never settles when the caller aborts, and frees its in-flight permit", async () => {
-		limiterRoot = await fs.mkdtemp(path.join(os.tmpdir(), "omp-before-dispatch-"));
-		__providerInFlightForTesting.setRoot(limiterRoot);
 		let dispatches = 0;
 		registerCustomApi(
 			API,

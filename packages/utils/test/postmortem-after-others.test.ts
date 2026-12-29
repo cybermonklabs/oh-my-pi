@@ -22,6 +22,7 @@ const postmortemModuleUrl = pathToFileURL(join(import.meta.dir, "../src/index.ts
 async function runProbe(source: string): Promise<{ exitCode: number | null; stdout: string; stderr: string }> {
 	const root = await mkdtemp(join(tmpdir(), "omp-postmortem-after-others-"));
 	const probePath = join(root, "probe.ts");
+	let watchdog: Timer | undefined;
 	try {
 		await Bun.write(
 			probePath,
@@ -34,17 +35,19 @@ async function runProbe(source: string): Promise<{ exitCode: number | null; stdo
 			env: { ...process.env, OMP_AGENT_DIR: join(root, "agent") },
 		});
 		// A regression can hang the child; the watchdog bounds it without slowing green runs.
-		const watchdog = Bun.sleep(20_000).then(() => {
+		const timedOut = Promise.withResolvers<number>();
+		watchdog = setTimeout(() => {
 			proc.kill("SIGKILL");
-			return -999;
-		});
+			timedOut.resolve(-999);
+		}, 20_000);
 		const [stdout, stderr, exitCode] = await Promise.all([
 			new Response(proc.stdout).text(),
 			new Response(proc.stderr).text(),
-			Promise.race([proc.exited, watchdog]),
+			Promise.race([proc.exited, timedOut.promise]),
 		]);
 		return { exitCode, stdout, stderr };
 	} finally {
+		clearTimeout(watchdog);
 		await rm(root, { recursive: true, force: true });
 	}
 }
@@ -302,6 +305,32 @@ describe("postmortem afterOthers callbacks", () => {
 		expect(result.exitCode).toBe(0);
 		expect(orderOf(result.stdout)).toEqual(["slow start", "slow end", "late last"]);
 	});
+
+	it("gives a late afterOthers callback its own deadline from its start, not its registration", async () => {
+		const result = await runProbe(`
+			import * as fs from "node:fs";
+			const order = [];
+			const print = () => fs.writeSync(1, "ORDER " + JSON.stringify(order) + "\\n");
+			postmortem.register("long", async () => {
+				postmortem.register("late last", async () => {
+					order.push("late start");
+					print();
+					await Bun.sleep(300);
+					order.push("late end");
+					print();
+				}, { afterOthers: true, exitOnly: true, deadlineMs: 1000 });
+				await Bun.sleep(10_500);
+				order.push("long end");
+				print();
+			}, { deadlineMs: 20_000 });
+			setInterval(() => {}, 1000);
+			process.kill(process.pid, "SIGTERM");
+		`);
+		expect({ exitCode: result.exitCode, order: orderOf(result.stdout) }).toEqual({
+			exitCode: 143,
+			order: ["long end", "late start", "late end"],
+		});
+	}, 30_000);
 });
 
 describe("postmortem waitMessage beside afterOthers callbacks", () => {

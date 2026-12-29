@@ -1,19 +1,19 @@
 #!/usr/bin/env bun
 /**
- * Test fixture: a well-behaved stdio MCP server used by the `lazy: true`
- * connection tests. Answers `initialize`, `tools/list`, and `tools/call`
+ * Test fixture: a well-behaved handshake-era stdio MCP server used by the
+ * `lazy: true` readiness test. Answers `initialize`, `tools/list`, and `tools/call`
  * immediately, and — when `LAZY_MCP_SPAWN_MARKER` is set — writes that file
  * on boot so a test can prove whether the process was ever spawned.
  *
- * Speaks newline-delimited JSON-RPC 2.0 (the wire format of `StdioTransport`):
+ * Speaks newline-delimited JSON-RPC 2.0 for the host's handshake-era adapter:
  * one JSON object per line on stdin, one JSON response per line on stdout.
  * Only requests (objects with an `id`) get a response; notifications
  * (including `notifications/initialized`) are dropped.
  */
 import * as readline from "node:readline";
 
-export const TOOL_NAME = "lazy_ping";
-export const TOOL_RESULT = "MCP_LAZY_CONNECT_OK_4f8a";
+const TOOL_NAME = "lazy_ping";
+const TOOL_RESULT = "MCP_LAZY_CONNECT_OK_4f8a";
 
 type JsonRpcRequest = {
 	jsonrpc: "2.0";

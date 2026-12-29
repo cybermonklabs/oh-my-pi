@@ -19,6 +19,24 @@ function flagsOfMessage(errorMessage: string, errorStatus?: number): { connectio
 }
 
 describe("connection-failure classification", () => {
+	it("keeps raw HTTP status bits out of the connection flag during classification", () => {
+		for (let status = 100; status <= 599; status++) {
+			expect(AIError.is(status, AIError.Flag.Connection)).toBe(false);
+			const message = { errorId: status, errorMessage: "unclassified failure" };
+			expect(AIError.is(AIError.classifyMessage(message), AIError.Flag.Connection)).toBe(false);
+			expect(AIError.is(AIError.classify(message), AIError.Flag.Connection)).toBe(false);
+		}
+	});
+
+	it("keeps upstream's exhausted-transport bit distinct and refuses another replay", () => {
+		const exhausted = AIError.create(AIError.Flag.Transient, AIError.Flag.RetriesExhausted);
+		expect(AIError.is(exhausted, AIError.Flag.Connection)).toBe(false);
+		const combined = AIError.addFlag(exhausted, AIError.Flag.Connection);
+		expect(AIError.is(combined, AIError.Flag.Connection)).toBe(true);
+		expect(AIError.is(AIError.classify({ errorId: combined }), AIError.Flag.RetriesExhausted)).toBe(true);
+		expect(AIError.retriable(combined)).toBe(false);
+	});
+
 	it.each([
 		[
 			"a runtime socket close mid-body",
@@ -76,6 +94,70 @@ describe("connection-failure classification", () => {
 		const error = Object.assign(new Error("fetch failed"), { code: "UND_ERR_SOCKET" });
 
 		expect(AIError.is(AIError.classify(error), AIError.Flag.Connection)).toBe(true);
+	});
+
+	it.each(["ECONNRESET", "EPIPE", "ECONNABORTED", "UND_ERR_SOCKET"])(
+		"keeps statusless %s failures on the retriable connection lane",
+		code => {
+			const cause = Object.assign(new Error("generic failure"), { code });
+			for (const error of [cause, new Error("request failed", { cause })]) {
+				const id = AIError.classify(error);
+				expect(AIError.is(id, AIError.Flag.Connection)).toBe(true);
+				expect(AIError.is(id, AIError.Flag.Transient)).toBe(true);
+				expect(AIError.retriable(id)).toBe(true);
+			}
+		},
+	);
+
+	it.each(["ECONNRESET", "EPIPE", "ECONNABORTED", "UND_ERR_SOCKET"])(
+		"keeps %s wire failures governed by HTTP 400 non-retriable",
+		code => {
+			const cause = Object.assign(new Error("generic failure"), { code });
+			for (const error of [
+				Object.assign(new Error("generic failure"), { code, status: 400 }),
+				Object.assign(new Error("request failed", { cause }), { status: 400 }),
+				new Error("request failed", {
+					cause: Object.assign(new Error("generic failure"), { code, status: 400 }),
+				}),
+			]) {
+				const id = AIError.classify(error);
+				expect(AIError.is(id, AIError.Flag.Connection)).toBe(false);
+				expect(AIError.is(id, AIError.Flag.Transient)).toBe(false);
+				expect(AIError.retriable(id)).toBe(false);
+			}
+		},
+	);
+
+	it.each([
+		[407, false],
+		[408, true],
+		[409, false],
+		[428, false],
+		[429, true],
+		[430, false],
+		[499, false],
+		[500, true],
+	] as const)("classifies direct and wrapped wire errors at HTTP %d as retriable=%s", (status, retriable) => {
+		const cause = Object.assign(new Error("generic failure"), { code: "EPIPE" });
+		for (const error of [
+			Object.assign(new Error("generic failure"), { code: "EPIPE", status }),
+			Object.assign(new Error("request failed", { cause }), { status }),
+		]) {
+			const id = AIError.classify(error);
+			expect(AIError.is(id, AIError.Flag.Connection)).toBe(false);
+			expect(AIError.is(id, AIError.Flag.Transient)).toBe(retriable);
+			expect(AIError.retriable(id)).toBe(retriable);
+		}
+	});
+
+	it("lets an explicit retryable wire-cause status override an outer terminal status", () => {
+		const cause = Object.assign(new Error("generic failure"), { code: "EPIPE", status: 503 });
+		const error = Object.assign(new Error("request failed", { cause }), { status: 400 });
+		const id = AIError.classify(error);
+
+		expect(AIError.is(id, AIError.Flag.Connection)).toBe(false);
+		expect(AIError.is(id, AIError.Flag.Transient)).toBe(true);
+		expect(AIError.retriable(id)).toBe(true);
 	});
 
 	it("does not fabricate the connection lane from a status carried on the message", () => {

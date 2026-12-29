@@ -10,6 +10,7 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { SQL } from "bun";
+import { openTestSqlClient } from "../helpers/sql-session-storage";
 
 const X = "01a1f800-0000-7000-8000-0000000000a1";
 
@@ -66,7 +67,7 @@ describe("scoped index: a new file in a directory the store has not loaded", () 
 	const otherDir = path.resolve("/sessions/--other-project--");
 
 	async function open(): Promise<SqlSessionStorage> {
-		const client = new SQL(`sqlite://${db}`);
+		const client = openTestSqlClient(`sqlite://${db}`);
 		clients.push(client);
 		await client.unsafe("PRAGMA busy_timeout = 5000");
 		return SqlSessionStorage.create({ client });

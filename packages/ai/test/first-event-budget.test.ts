@@ -382,20 +382,6 @@ const cases: BudgetCase[] = [
 		onTimeBody: responsesBody,
 	},
 	{
-		name: "Gemini CLI",
-		spec: {
-			...common,
-			id: "gemini-2.5-flash",
-			api: "google-gemini-cli",
-			provider: "google-gemini-cli",
-			baseUrl: "https://cloudcode.example",
-		},
-		options: { apiKey: JSON.stringify({ token: "token", projectId: "proj-123" }) },
-		onTimeBody: sse([
-			{ response: { candidates: [{ content: { parts: [{ text: ON_TIME }] }, finishReason: "STOP" }] } },
-		]),
-	},
-	{
 		name: "Codex SSE",
 		spec: {
 			...common,

@@ -4,101 +4,703 @@
 
 ### Added
 
-- Added `EditStore.close()`, which empties the store and drops every later write ([#20981](https://github.com/can1357/oh-my-pi/pull/20981) by [@sjawhar](https://github.com/sjawhar))
-- Added `TtyWriter.discard()`, which drops terminal output that was queued but not yet written; the chunk already being written still finishes ([#13794](https://github.com/can1357/oh-my-pi/pull/13794) by [@sjawhar](https://github.com/sjawhar)).
-- Added `readFileBeneath()`, which reads a file a `glob` listed below the directory the glob walked without following a symlink the walk did not list; one open checks the size against `maxBytes`, probes the first `binaryProbeBytes` bytes for a NUL byte, and returns the bytes (only the first `prefixBytes` when set), reading each byte once. A file whose size the allocator refuses (beyond the address space, or above memory where overcommit is limited) and that no `maxBytes` skips is rejected with `out of memory`
-- Added `GlobMatch.symlink`, set when the listing shows a symbolic link at the match (reported as `Symlink`, or as its target under a `File` or `Dir` filter); pass it to `readFileBeneath()` as `followSymlink`, which then follows that listed link wherever it points when the file is read, inside the walked directory or out of it
+- Added `toolNice` to the options of `PtySession.startArgv`: on Linux the executable, and what it starts, runs at nice 10 from right after its exec
+- Added `renameNoReplace(source, destination)` for atomic file/directory moves that refuse occupied names, also available on the lazy `@oh-my-pi/pi-natives/fs-publication` subpath. Results distinguish moved, occupied and unsupported Linux rename flags, with filesystem details for the unsupported case; permission and cross-device failures still reject.
+- Compiled binaries can embed an x86-64-v3 addon (`pi_natives.<tag>-modern.node`, `embeddedAddonFiles({ modern: true })`) beside the x86-64-v2 one; the loader picks it on Linux when `/proc/cpuinfo` lists `avx2`, falls back to the x86-64-v2 addon when it fails to load, and takes `PI_NATIVE_VARIANT=modern|baseline` as an override. A worker thread started after its starting thread chose a variant takes that variant, also when given an environment of its own. Workspace loads and npm leaves keep their one addon.
 
 ### Changed
 
-- A directory walk that does not follow symlinks no longer reads a `.gitignore`, `.ignore` or `.git/info/exclude` inside the walked directory that is a symbolic link, as git reads no symlinked `.gitignore`; git does follow a symlinked `.git/info/exclude`, so there the walk now differs from git
-- Fixed the bash tool's built-in `rsync -K` (`--keep-dirlinks`) reporting `Operation not supported (95)` where rsync 3.5.1 reports `Too many levels of symbolic links (40)`: when the destination name of a directory is a symlink to a directory and the modes differ, rsync refuses to set the mode through the symlink with `ELOOP` (exit 23), and the built-in now refuses it the same way. A symlink's own mode is still set with lchmod where the platform can
-- An empty word used as a file name (`cat < ""`, `exec 3< ""`, `echo x > ""`, `. ""`) now fails with `No such file or directory`, as bash and zsh do, instead of naming the working directory; `<& ""` and `>& ""` are a bad file descriptor, bash's `cd ""` is `null directory` and `history -r ""` is `empty filename`, as in bash 5.3; in zsh mode `exec ""`, `""` and a directory on `$PATH` are `permission denied` (126).
-- A program a shell session has just written no longer fails at random with "Text file busy" when another session of the same process starts a program at that moment: the bash and zsh shells try such a program again after short waits (about 1 s in all) on the session's own timers, so its other commands, timers, timeout and cancel go on meanwhile. A background job's `$!` is known at once, as in bash: the job's own process waits for its program, and only a use of the job, such as `wait $!`, waits with it (a script without a `#!` line excepted: `$!` waits until it runs). A program that something keeps open for writing still fails with "Text file busy", after those waits rather than at once.
-- A command substitution in an interactive shell's prompt (bash `PS1`/`PS2`, zsh `PS1`/`RPS1`/`PS2` with `promptsubst`) no longer sets `$?`: the next command and the shell's exit status see the last command's status, as in bash and zsh (`PS1='$(exit 3)> '; false`, then `echo $?` printed 3)
-- A background command whose redirection open waits no longer takes a descriptor its own redirections close or replace before anything reads it (`4<&-`, `4< file`, `4>&1`): when that descriptor was a process substitution, the shell's own `read` of it found nothing until the command ended, where bash reads the line at once.
-- A background command whose redirection open waits (a FIFO with no other end yet) no longer holds the shell's other pipes while it waits: the child the bash and zsh shells fork for it closes the descriptors its exec would close (the shell's own, all close-on-exec) before its redirections, so another job's reader gets end of file when its writer ends, as in bash.
-- A background command whose redirection open waits for a FIFO's other end, and whose later redirection is bad (a dup of a closed fd such as `3<&9` or `3< /dev/fd/9`, or a target that expands to two words), no longer leaves the FIFO's reader waiting for ever: the child opens the FIFO and then fails that redirection, as bash's child does. The shell refused it before the child existed, so the FIFO was never opened.
-- `$(< file)` reads the file in the shell itself, as bash and zsh do, instead of in a subshell. The file name may hold a substitution (`$(< "$(cmd)")` was empty), and `$(0< file)` is read too (it was empty). `set -u` ends the shell on an unset name in it. No DEBUG trap, `BASH_COMMAND`, trace line or `PIPESTATUS` change is made for the `< file`. A directory reads as empty with status 0 in bash, and as zsh's `error when reading NAME: is a directory`. In zsh, a successful read leaves `$?` alone, and the name is not globbed.
-- bash: a `break` or `continue` inside `${| …; }` or `${ …; }` ends the substitution's body and waits, as bash 5.3's does: the command holding it still runs (with the substitution empty, and any later substitution of that command empty too), then the loop ends or goes on. A function, `eval` or trap the command reaches runs none of its commands meanwhile, and a `return` carries the wait to the caller's loops. With no loop, the message is printed and the command runs; before, the command was dropped. A `break N` or `continue N` with more levels than the loops inside an `eval` or `${ }` goes on to the loops around it. One in the redirections of a program (an external, a pi utility, a name not found), such as a here-document of `cat`, leaves no loop: bash expands those redirections in the forked child, so the `break` ends with it.
-- bash: a `break` or `continue` in `${| …; }` or `${ …; }` in a `( … )`'s own redirection prints the `only meaningful in a loop` message and the rest of the substitution runs, as bash expands those redirections in the subshell, which has no loop (a `$( )` or `<( )` there has none either); before, it ended the loop around the `( … )`. One in a loop's own redirection is taken by that loop, which bash counts only as it starts: the loop runs no pass for it (a `for` binds its first word and a `select` reads its first line first, an arithmetic `for` evaluates its first two expressions, and a `while`'s skipped test has the status `$?` has, which a `continue` goes by), a count is capped at the loops around it, and the levels left go on out; before, the loop around it took the break. A `break` in a `for`'s own words also waits for its first word, and a substitution in a `for`'s or `select`'s words runs nothing while the break waits and gives nothing, as in bash; before, the loop around it took the break. A trap that a command in `${| …; }` or `${ …; }` sets off, in a command's words or a compound command's own redirection, runs before the next command there, as bash runs a pending trap as each command ends; it ran after the whole command, and was lost when a `break` waited. In a program's or a `( … )`'s own redirection it waits for that command, as bash expands those in the child. In a builtin's or a function's redirection it still waits too, where bash runs it at once.
-- bash: an error in an arithmetic `for`'s header (`for (( j=; j<2; j++ ))`, a division by 0) ends that loop with status 1 and the commands after it run, as in bash; its message goes where the loop's own redirections send it. Before, the whole command was dropped. An error in the first expression ends the loop before it starts; an error in the test also takes one level of a `break` or `continue` that waits for the loop. No ERR trap runs for it, and `set -e` does not exit.
-- bash: `ambiguous redirect` names the word as bash stores it: each command substitution as the parser re-prints it (`$(  true;false  )` is named `$(true; false)`, `${| return 3; }` is named `${|return 3; }`), `$'…'` decoded in single quotes, and `$"…"` as `"…"`.
-- `$BASHPID` is `$$` in the shell itself (at the top level, in a function, `eval`, a group and a `lastpipe` stage), as in bash; it was a virtual pid no process has
-- A shell refuses an engine whose first virtual pid is below the system's pid limit (Linux `pid_max`, macOS 100 000): a virtual pid there would name a real process to `kill`, `wait` and the user's tools
-- A shell that has handed out its last virtual pid (2 147 483 647) no longer hands out numbers past it or wraps around to numbers an OS process can have: a command that needs one fails as when bash cannot fork (`fork: Resource temporarily unavailable`, status 254; zsh: `fork failed: …`, status 1; `zpty`: `can't create pty command`, status 1). A script then ends as it does after `exit 254` (zsh: with status 1), a failure inside a subshell ends only that subshell, and an interactive shell drops the command and reads the next one. A prompt whose command substitution needs a virtual pid then fails as an expansion: the message once, the prompt empty, and the line is read, as zsh does (bash retries the prompt every 15 s and reads nothing). An engine whose first virtual pid is the last one or above it, which leaves none for a child, is refused
-- A bash command substitution that has no command (`$()`, `$( )`, only comments) runs nothing and leaves `$?` as it was, as in bash: `false; echo "$( )" $?` printed `0`
-- A cancelled or timed-out `Shell.run` no longer ends the `&` jobs earlier runs left running, and the shell keeps its session (variables, working directory, jobs) for the next run; only what the cancelled run started is stopped
-- `kill $!` of a `( list ) &` job reaches the subshell that runs the list, as in bash, which runs such a job as one process. Only the job's own vproc died: `wait $!` answered at once with its status, the subshell's trap of the signal never ran, and without `end_orphan_jobs` (obash, the engine's default) `( while :; do :; done ) & sleep 1; kill $!` left the loop running for the life of the shell. Now the subshell's trap runs, `kill -STOP $!` and `kill -CONT $!` stop and continue it, and `wait $!` returns the subshell's status. The same holds for a job with redirections (`( list ) >file &`, `( list ) 2>&1 &`) and for a `( … )` that is a subshell's whole body (`( ( list ) ) &`), which bash also runs as one process, but not for a `( … )` after another command (`( :; ( list ) ) &`, `true && ( list ) &`), for which bash forks a second process that the signal does not reach. `kill %1` already reached the subshell; for a job with redirections, `wait` after it now returns the status the subshell's trap exits with, not 143.
+- Linux shell commands now start through a per-thread vfork launcher without copying the host's page tables, also those whose file changes are tracked, so a start no longer takes longer the more memory the host holds (a background command that opens a FIFO still copies them). Each command gets the tool's OOM adjustment before exec.
+- Embedded-shell `timeout` and `nohup` start commands with less temporary copying.
+
+### Fixed
+
+- A PTY program that cannot be started (a `#!` interpreter that is missing, a loader that fails) now fails its `PtySession` start with the error of its exec, such as `Failed to spawn PTY command: /path/zsh: No such file or directory (os error 2)`. PTY-backed `!` commands and interactive bash runs now report the start error at once. Before, the spawn closed every descriptor above stdio before exec, also the one that reports a failed exec, so the forked copy of the host aborted: it printed the host's crash report, reported exit 1, and where core dumps are on it wrote a core of the host's memory and waited for that dump to end, past the session's timeout on a slow core handler. Descriptors above stdio are now marked close-on-exec instead, so the program still inherits none of them.
+- Fixed an aborted or timed-out `xargs`, `find -exec`, `env` or `ifne` in the bash tool leaving a task and a thread behind for the life of the process when the abort caught a command it had just asked to run: that command now never starts, and the utility ends
+- Fixed the process aborting when a `globalThis.queueMicrotask` getter, read during an IPC send, flushed the pending IPC writes and sent again.
+- Fixed memory growth in `bun test --isolate` and `--parallel` runs: a test file that sent over an IPC connection or created a `MessageCounter` no longer stays in memory for the rest of the run.
+- `Process.terminate()` now kills the tree at once when its abort signal fires during the grace period, then fails with the abort without waiting for the processes to exit
+- Fixed missing shell diagnostics when file descriptors run out before the first write, including on macOS
+- The embedded shell now waits for pipe capacity without repeatedly waking under gVisor, keeps each write's result for its caller, and preserves byte order when the shell reads a pipe also fed to an external program
+- The zsh line editor now finishes terminal display writes before the next command or widget runs, and prints mail notices before the next prompt; a trap that runs while the editor waits for its display to go out (a signal, or `TMOUT` with `TRAPALRM`) waits for it too, and the command after a job notice (`zsh: killed`) waits for the notice
+- Under gVisor before google/gvisor@d6786915, a shell redirection that opens a FIFO for reading (`mapfile -t l < f`, `cat < f`) no longer waits for ever when its writer opened, wrote and closed while the open waited (`{ echo a; } > f & mapfile -t l < f`): once the open has waited 50 ms (then up to 1 s between looks) it looks for bytes in the FIFO through a read end it keeps open until the open is over, and takes them. Only under gVisor (the kernel release uname gives ends in `-gvisor`) is an open looked at; elsewhere nothing changes. One thread for the process makes the looks of every open; no open starts a thread for them. Under gVisor the look takes whatever bytes it finds, so it has these limits: a FIFO that holds bytes another reader left, with no writer, gives them to the open after 50 ms, where Linux waits for a writer; so do bytes gVisor keeps after every end of the FIFO closed (written through an end opened for reading and writing, or left unread by a reader that closed), which Linux frees; a writer that closes without writing can still leave the reader waiting; and once the look took an open, its write opens (up to 100, 10 ms apart) end with end of file the wait of another reader of that FIFO in its open at that moment. The helper thread of such an open that gVisor keeps asleep is left behind (a 64 KiB stack and the open's `O_PATH` descriptor, no end of the FIFO); once 64 are left, read opens are no longer looked at, so no more are left. Separately on Linux, including outside gVisor, temporary release ends use a private descriptor table where supported so concurrent forks cannot retain them. A FIFO redirection a killed job had waiting on (`cat < f & kill %%`) could otherwise make the next read return immediate EOF and leave the next writer (`echo hi > f`) waiting forever when another session started a program during teardown.
+- zftp now finishes Telnet option answers and the abort prefix before reading further or sending urgent data, including when the control connection's writer thread is still busy
+- The embedded bash shell now discards a declaration command when its quoted array value cannot be parsed, reports the `array assign` input and source line, and preserves bash's POSIX and `set -e` exit rules
+- `unset` in the embedded bash shell removes prefix-assignment temporaries, revealing the variable underneath, while preserving real locals and zsh's scoped-binding rules
+- Forked bash compound commands run their own EXIT traps only for the command kinds and pipeline/background combinations where bash runs them
+- A subshell whose final operation reports a fatal expansion error now finishes after its diagnostic is written, including when stderr is a pipe, socket or terminal
+- A negated compound command whose own redirection fails now returns status 1, and subshell redirection failures populate `PIPESTATUS` as in bash
+- An arithmetic `for` header error now ends only that loop, allowing commands after it to run
+- Linux process waits, process-group signalling and X11 input-device ownership now keep treating a process as live when its leader thread exited but other threads remain
+- Git configuration booleans now accept `INT_MIN` and its `k`/`m`/`g` forms as git 2.50 and later do
+- Linux shell commands preserve the spawning thread's raw signal mask, including signals 32 and 33, and start with those signals at their default unless the host ignores them. An ignore inherited before glibc installs its handlers is retained when observed at load on glibc 2.34 or later.
+- Reading the process umask on Linux or Android without a `Umask` line in `/proc/self/status` now first uses a clone that copies neither memory nor descriptors, preserving the caller's signal mask. A refused clone still falls back to a forked probe, and successful reads remain cached.
+- On Linux, the locale query of locale-aware utilities leaves the calling thread's signal mask as it found it, including a block on signals 32 and 33 made through the system call, with glibc or musl.
+- Fixed writes by the bash tool's shell and its built-in utilities to a full pipe, FIFO or terminal waiting in the kernel on a thread that the rest of the shell needs, so that nothing else on that thread ran until the reader made room. Under gVisor (GKE Sandbox) a pipe reports room with one byte free, and a write of at most 4 KiB then waited until all of it fitted; on any system a status line or a utility's help text written to a full output pipe could do the same. These writes no longer wait on those threads on any platform: on Linux a pipe is written through a non-blocking reopen of it, and every other such write (macOS, Windows, terminals and sockets) goes to a writer thread of the descriptor's own or to the blocking pool; a write whose descriptor cannot be duplicated fails with that error and never waits on those threads
+- On Windows, the console opened as the shell's terminal (zsh's `SHTTY`, which the line editor and the job notices use) or as `/dev/tty`, a `ConsoleFile`, is still written with a synchronous `WriteFile` on the engine thread: of the shell's writes to a full pipe, FIFO or terminal, only these can still wait on a thread the rest of the shell needs
+- `rm -r` keeps an empty directory swapped in after it checked the operand or a subdirectory, reporting `Not a directory` without `-f` and keeping it silently with `-f`
+- Fixed the bash tool's `find` crashing the whole session with a stack overflow on deep directory trees; traversal no longer adds a thread-stack frame per level
+- Fixed the embedded shell's `cp -r` and cross-filesystem directory `mv` failing on deep trees on Linux and macOS, including accumulated source and destination paths or symlink expansions beyond `PATH_MAX`; copying keeps its two file handles and adds at most two rolling directory handles (four command-owned descriptors in total), or six in total for the hard-linked shrinking-clone rollback route, including transient opens and listings; depth no longer consumes the thread stack, and moved-source removal keeps its separate bounded-descriptor walk (300 levels under a limit of 32; 1,500 levels on a 256 KiB stack). On BSD systems, the new long-path support does not cover extended attributes, Unix sockets or descriptor reflinks.
+- Fixed the embedded shell's `cp` cancelling FIFO opens after deep-path work, following long symlink expansions for `-L -l` and `--parents` attributes, and copying Unix sockets whose paths exceed the socket-address limit on Linux and macOS
+- An explicit native `cp --reflink=always` into a new or singly-linked file reuses its already-open source instead of opening the source a second time, including when the filesystem refuses the clone
+- Native filesystem cleanup can remove a directory from a writable, searchable parent without permission to read that parent's entries on Linux, Android, macOS and iOS; symbolic-link operands on FreeBSD, DragonFly, NetBSD and OpenBSD are removed without following them instead of failing with a symlink error
+- Fixed the embedded shell losing a command's last output on a loaded machine (`status 0`, no output). With a configured timeout, a cancelled reader now drains what its pipe holds at the consumer's pace (on Windows, after settling its in-flight read), and a command that ended before the timeout keeps its exit status. Past the timeout, a consumer that takes nothing for 2 s (5 s on Windows) ends the drain with `ShellRunResult.outputDropped: true`. Without a timeout, the drain has no stall bound: it waits at the consumer's pace until the run is aborted, or until a single output callback stalls for 30 s and the bridge disconnects; explicit abort retains its fixed shutdown bound, even when the consumer keeps progressing. These shutdown losses set `outputIncomplete`, not `outputDropped`.
+- Embedded-shell `exec`, `timeout`, and `nohup` report empty command names as not found instead of treating the working directory as the command.
+- On Linux, the bash tool's `ps -M` now lists threads whose names are not UTF-8: the kernel cuts a name at 15 bytes, even inside a character, and writes it unescaped into `/proc/<pid>/task/<tid>/stat`. Threads inherit their creator's name, so a process with such a name could have no thread lines. Teardown of a locale query's process group also recognises live members with such names when their main thread has exited; it could previously stop while another thread still ran because the unreadable name made the member appear gone. Both paths now read the files as bytes.
+- A background command whose redirection open waits (a FIFO with no other end yet) no longer holds the shell's other pipes while it waits: the child the bash shell forks for it closes the descriptors its exec would close (the shell's own, all close-on-exec) before its redirections, so another job's reader gets end of file when its writer ends, as in bash.
+- Embedded-shell `timeout` and `nohup` preserve invalid command-name bytes in failure diagnostics instead of replacing them with Unicode replacement characters.
+- Fixed shell runs reporting complete output after reader I/O failures, dropped output receivers, cancellation before EOF on Windows, or backpressured readers exceeding their bounded shutdown deadline ([#18250](https://github.com/can1357/oh-my-pi/issues/18250)).
+- Linux file locks remain available when a sandbox refuses creation of Unix sockets.
+- Fixed the commit helper skipping `pre-commit`, `commit-msg`, and other hooks when `core.hooksPath` starts with `~/` ([#22113](https://github.com/can1357/oh-my-pi/issues/22113)).
+- `Process.terminate()` on Linux no longer leaves running a child that a process of a tree in a process group of its own (`ptree.spawn` with `detached`) forks while the tree is being read: each wave stops that tree, top-down, before it reads it and resumes it once signalled, so that child is signalled with its parent instead of outliving it under init (an aborted `ptree.spawn` command could keep its output pipe open until such a child ended). A tree in the caller's own process group is not stopped and keeps the walk and its race as before: on gVisor before google/gvisor 553528ee a stopped member of the caller's group brings SIGHUP to the caller as another member is reaped. A stopped process that blocks the wave's signal is let run, one step at a time, until it unblocks it, so a child it forks in that window is read too: dash blocks every signal around each vfork, and `sh -c 'sleep 30'` stopped there used to leave `sleep` running. Stepping one process ends after 100 ms of sleep or CPU time, excluding scheduler waits where CPU readings are available, with a 5 s absolute cap, so a process that blocks the signal and runs or sleeps longer than that before it forks still leaves its child running, and one that waits for the signal with it blocked (tini, a `sigwaitinfo` or signalfd reader) takes those 100 ms in the polite wave; a call with no grace period (`gracefulMs` below 0) steps no process; where the system shows no signal masks (gVisor) a stopped process is not stepped, so one stopped while it blocks the signal forks on after the wave resumes it, and those children outlive the termination unless `group` ends them: `fork` in glibc 2.41 and later blocks every signal around its `clone`, so a forking process stopped in that window makes one more child. The walk holds a pidfd for each process it reads, and a child whose pidfd cannot be opened (out of descriptors) is not read. Each process is waited for up to 5 s while runnable, or 100 ms while blocked in the kernel or traced; one that has not stopped by then is read as it runs.
+- Embedded-shell `env`, `timeout`, and `nohup` preserve invalid filename bytes in failure diagnostics; `env` and `find` use C-locale quotes when any locale category cannot load.
+- FIFO opens report metadata errors instead of treating failed probes as regular files.
+- Fixed the darwin native addons failing to build on a machine without a warm Bazel repository cache: the macOS SDK is taken from the Xcode 27.2 package (`MacOSX27.2.sdk`) ([77b7e6df4629](https://github.com/cybermonklabs/oh-my-pi/commit/77b7e6df46293be42e1410d7e95edb2ed5b58e65) by [@sjawhar](https://github.com/sjawhar))
+- Shell leftover cleanup retains sessions whose survivors moved out of the leader's group, including through periodic registry sweeps and incomplete process scans, so those survivors can still be found and killed later.
+- Native addons and downloaded grammars now share one profile-independent directory, using initialized `$XDG_CACHE_HOME/omp` instead of the loader's `$XDG_DATA_HOME/omp` fallback, fixed before omp applies dotenv and inherited privately by omp workers.
+- Embedded addons verify SHA-256 and publish durably into their build's private cache; cleanup retains recently used and in-use builds for safe concurrent starts.
+- Native startup retries an owned cached addon's dlopen failure once, including when concurrent cleanup restored its directory before the error was handled.
+- Windows native packages record addon size and SHA-256 and stage each build into its own digest-named directory, without locking the package-manager copy.
+- Workspace addons now report when their recorded Rust sources differ from the checkout, including edits during a build and generated build-script inputs.
+- zsh: on a Unix terminal, reading `$PENDING` while the line editor waits for a key no longer keeps the editor from waking when the key arrives.
+- On macOS, a process that another user owns, such as `sudo`, no longer hides the processes above and below it: `processInfo()` answers for it, and `killProcessFamily()` and the end of a bash command now reach what was started through `sudo`, as on Linux.
+- On macOS, the bash tool's `kill <pid>` failed with `cannot read process N` for every process but the shell's own jobs, when omp ran below `sudo` or in a terminal window that starts its shell through `login`; it now works there and still refuses the shell's ancestors
+- Fixed Linux focus lookups failing with `an application did not answer within 5 s`, or missing the focused window on Wayland, when an application was still answering for a long table or list: the limit now applies to each item's answer, not to the whole list. A lookup in a very slow application, or on Wayland an operation on a window, can now take its full 3 minutes and then fail
+
+## [19.4.8] - 2026-12-07
+
+### Fixed
+
+- Fixed terminal text measurement, slicing, and wrapping to treat `ESC 7`, `ESC 8`, `ESC =`, and `ESC >` as zero-width control sequences.
+- Fixed built-in `touch`, `mkdir`, and `rm` to report the operating system’s actual error message ([#21917](https://github.com/can1357/oh-my-pi/pull/21917) by [@sjawhar](https://github.com/sjawhar)).
+- Fixed built-in `grep`, `sed`, and `nl` to reject backreferences to capture groups in a different branch of a regular expression, matching GNU behavior ([#21905](https://github.com/can1357/oh-my-pi/pull/21905) by [@sjawhar](https://github.com/sjawhar)).
+- Fixed background scrolling in iPhone Mirroring so it works after a takeover tap and honors requested distances up to 6,000 pixels instead of stopping after one wheel event ([#21928](https://github.com/can1357/oh-my-pi/pull/21928) by [@will-bogusz](https://github.com/will-bogusz), [#21923](https://github.com/can1357/oh-my-pi/pull/21923) by [@will-bogusz](https://github.com/will-bogusz)).
+- Fixed a crash that could affect Cinnamon or GTK 3 apps on the first X11 background click or keypress of a session ([#21941](https://github.com/can1357/oh-my-pi/pull/21941) by [@will-bogusz](https://github.com/will-bogusz)).
+- Fixed `Process.children`, `Process.killTree`, and `Process.terminate` missing child processes on gVisor (GKE Sandbox) when a thread exited during lookup or the main thread had already exited ([#21346](https://github.com/can1357/oh-my-pi/pull/21346) by [@sjawhar](https://github.com/sjawhar)).
+- Fixed sloppy-mode edit matching so rules see only the edit text when `*** Find` headers are used.
+- Fixed `highlightCode` freezing the JavaScript thread on deeply nested JavaScript ([#21133](https://github.com/can1357/oh-my-pi/issues/21133)).
+- Fixed the embedded shell occasionally dropping the end of a command’s output on busy systems ([#21230](https://github.com/can1357/oh-my-pi/pull/21230) by [@sjawhar](https://github.com/sjawhar)).
+- Fixed process substitution and large here-documents failing with “File exists” after an earlier shell process left temporary files behind ([#21225](https://github.com/can1357/oh-my-pi/pull/21225) by [@sjawhar](https://github.com/sjawhar)).
+- Fixed an embedded shell issue that could drop output written to a named pipe and hang the next reader ([#21224](https://github.com/can1357/oh-my-pi/pull/21224) by [@sjawhar](https://github.com/sjawhar)).
+- Fixed `omp worktree clear` removing registrations for worktrees that were locked or still pointed to an existing checkout through a relative path ([#21191](https://github.com/can1357/oh-my-pi/pull/21191) by [@sjawhar](https://github.com/sjawhar)).
+- Shell reads now fail with a clear error if input exceeds 256 MiB, rather than consuming memory indefinitely on an endless stream ([#21136](https://github.com/can1357/oh-my-pi/pull/21136) by [@itskaism](https://github.com/itskaism)).
+- Fixed shell commands such as `cp -R` failing on paths with doubled slashes inside a Git worktree ([#21255](https://github.com/can1357/oh-my-pi/issues/21255)).
+- Fixed built-in `lsof` on OverlayFS, including Docker filesystems, to list only processes holding the specified file open or, for a mount root, open files beneath that mount ([#21325](https://github.com/can1357/oh-my-pi/pull/21325) by [@sjawhar](https://github.com/sjawhar)).
+- Fixed built-in `rsync` error reporting to match rsync 3.5.1 when `--keep-dirlinks` encounters a destination directory symlink with mismatched permissions or when a local receiver is stopped with `SIGUSR1` before transfer begins ([#21304](https://github.com/can1357/oh-my-pi/pull/21304) by [@sjawhar](https://github.com/sjawhar), [#21303](https://github.com/can1357/oh-my-pi/pull/21303) by [@sjawhar](https://github.com/sjawhar)).
+
+## [19.4.7] - 2026-12-06
+
+### Fixed
+
+- Fixed a closed or applied `EditSession` keeping its URL resolver callback alive, which held every session that had used the edit tool in memory until exit ([#22012](https://github.com/can1357/oh-my-pi/pull/22012) by [@H4vC](https://github.com/H4vC))
+
+## [19.4.6] - 2026-12-06
+
+### Added
+
+- Added `startConsoleInputReader`: reads the Windows stdin console's input in batches on a native thread, with its resizes
+- Added `OpenedApplication.inFrontOf` on macOS: the application that was in front when an open without `activate` or `reveal` started, when the opened application is in front instead once the open returns ([#21929](https://github.com/can1357/oh-my-pi/pull/21929) by [@will-bogusz](https://github.com/will-bogusz))
+
+### Fixed
+
+- Fixed macOS `computer.focusedWindow()` and the `focused` flag of `windows()` following the app that was in front earlier in the omp session instead of the one in front now: after you switched apps they returned that app's window, or `null` when it had no listed window. They now follow the app in front, as do `display("active")` and the `foreground` takeover mode ([#21919](https://github.com/can1357/oh-my-pi/pull/21919) by [@will-bogusz](https://github.com/will-bogusz))
+- Fixed Windows takeover refusals reporting `Timeout` when you released a held mouse button or modifier just after the admission deadline; they now report `UserIntervened`, with nothing sent, even if the final poll sees it released ([#21896](https://github.com/can1357/oh-my-pi/pull/21896) by [@will-bogusz](https://github.com/will-bogusz))
+- Fixed Windows WPF background scrolls partially applying oversized requests: either axis exceeding 273 steps after applying wheel settings now refuses before sending input, leaving the whole request to the real-wheel fallback ([#21893](https://github.com/can1357/oh-my-pi/pull/21893) by [@will-bogusz](https://github.com/will-bogusz))
+- Fixed shell `read -t` timing out partway through a regular file, where bash ignores the timeout and reads the whole line ([#21864](https://github.com/can1357/oh-my-pi/pull/21864) by [@itskaism](https://github.com/itskaism))
+- Fixed the macOS shell `open -R` exiting 0 without revealing the file in Finder ([#21871](https://github.com/can1357/oh-my-pi/issues/21871))
+
+## [19.4.5] - 2026-12-05
+
+### Breaking Changes
+
+- `DesktopCapabilities.displayCount` is now `displayCount?: number`, absent while the backend cannot tell how many displays it can use; it was always a number ([#19618](https://github.com/can1357/oh-my-pi/pull/19618) by [@will-bogusz](https://github.com/will-bogusz))
+
+### Fixed
+
+- Fixed macOS background drags reporting success when their slider or scroll bar did not move; a Chrome or Electron slider the drag left short is finished with a press at the release, and one that still cannot be confirmed throws `InputFailed` ([#19195](https://github.com/can1357/oh-my-pi/pull/19195) by [@will-bogusz](https://github.com/will-bogusz))
+- Fixed stale native addon caches never being reclaimed on Linux hosts running a systemd user session, such as most desktops and WSL
+- Fixed Wayland `capabilities()` reporting zero displays before the first capture; the count is now absent until known ([#19618](https://github.com/can1357/oh-my-pi/pull/19618) by [@will-bogusz](https://github.com/will-bogusz))
+- Fixed Windows `computer` takeovers starting while you type, so your keys went into the target: a takeover now waits until the session has had no input for 5 s (pointer moves included) and you hold no mouse button or modifier, and returns `UserIntervened` with nothing sent if that does not come before the call's deadline; once started, a takeover still runs to the end if you type ([#20019](https://github.com/can1357/oh-my-pi/pull/20019) by [@will-bogusz](https://github.com/will-bogusz))
+- Fixed Wayland window screenshots on Hyprland and wlroots cropping the wrong pixels after a monitor was moved or rescaled while the screen share stayed open, and a coordinate check there swapping in a new share that could time out the next still-screen screenshot
+- Fixed Wayland screenshots of a still screen failing after 5 s with `PipeWire frame timed out` on Hyprland and the wlroots compositors sway, river, labwc and wayfire: on those compositors the screen share now stays open between screenshots and closes after 120 s without a screenshot or coordinate input. Other compositors, GNOME and KDE included, still open and close a share for each screenshot ([#19615](https://github.com/can1357/oh-my-pi/pull/19615) by [@will-bogusz](https://github.com/will-bogusz))
+- Fixed Windows `setValue` to set a WPF slider to a number in its range (at most 15 significant digits) or a combo box/list to the exact name of an exposed item, then read it back. The app must already be in front; these writes are refused behind other windows ([#20178](https://github.com/can1357/oh-my-pi/pull/20178) by [@will-bogusz](https://github.com/will-bogusz))
+- Fixed Windows WPF `scroll` silently dropping posted wheel input: a WPF window in front with no Chromium/WebView2 child window scrolls the UI Automation scroll container under the point; other WPF scrolls throw `BackgroundUnavailable` with nothing sent, which the default background fallback reruns in takeover; a sent step whose movement cannot be read back throws `AxUnconfirmed`, and one that left the content in place throws `InputFailed` ([#19870](https://github.com/can1357/oh-my-pi/pull/19870) by [@will-bogusz](https://github.com/will-bogusz))
+- Fixed non-finite desktop scroll deltas reaching platform input; WPF UI Automation scrolls now refuse requests outside the posted wheel's signed 16-bit range before sending any input ([#19870](https://github.com/can1357/oh-my-pi/pull/19870) by [@will-bogusz](https://github.com/will-bogusz))
+- Fixed Windows `computer` `press()` on a WPF button or check box behind other windows being refused: it now requests the control's default action without bringing the window forward; a check box changes state without running its `Click` handler ([#20179](https://github.com/can1357/oh-my-pi/pull/20179) by [@will-bogusz](https://github.com/will-bogusz))
+
+## [19.4.4] - 2026-12-04
+
+### Fixed
+
+- Fixed a background `type` into a macOS Screen Sharing window quoting the characters that need Shift or Option, part of a typed password included; the refusal no longer describes the text ([#21671](https://github.com/can1357/oh-my-pi/pull/21671) by [@will-bogusz](https://github.com/will-bogusz))
+- Fixed `apps.open` by name missing apps whose display name carries an invisible direction mark, such as WhatsApp on macOS ([#21655](https://github.com/can1357/oh-my-pi/pull/21655) by [@will-bogusz](https://github.com/will-bogusz))
+- Upgrading omp no longer removes extracted native addons still in use by older sessions. Idle caches are reclaimed on a later startup ([#21596](https://github.com/can1357/oh-my-pi/issues/21596)).
+
+## [19.4.3] - 2026-12-04
+
+### Breaking Changes
+
+- Removed `TtyWriter`; nothing used it since the TUI writes terminal output through its own sink
+
+### Added
+
+- Added `ShellRunResult.outputIncomplete`, set when the output callback stopped receiving output before the command's output ended ([#18250](https://github.com/can1357/oh-my-pi/issues/18250))
+
+### Fixed
+
+- Fixed glob patterns treating a comma-less `{name}` as a brace group instead of literal braces ([#12179](https://github.com/can1357/oh-my-pi/issues/12179))
+- Fixed Windows desktop input refusals for targets with an unreadable integrity token to name the failing call and OS error and suggest an accessibility action ([#21393](https://github.com/can1357/oh-my-pi/issues/21393))
+
+## [19.4.2] - 2026-12-03
+
+### Breaking Changes
+
+- `TouchOwner` now receives file reports directly from `TouchSession`. `reportTouch()` and the JSON touch socket protocol have been removed.
+- `TouchSession` and `ShellFilesystem.onFileChange` now use the destination Git worktree’s ignore rules rather than the launch directory’s and skip writes outside Git worktrees. `resolveTouchScope()` and `TouchScope` have been removed; hosts can supply `FileChangePrivacy` to protect relocated state and session files.
+- `resolveSnapcompactFont()` now returns a promise. Font lookup no longer blocks the caller, and the first lookup reads less font data ([#21366](https://github.com/can1357/oh-my-pi/issues/21366)).
+
+### Added
+
+- Windows native addons for x64 and ARM64, including the addon embedded in standalone `omp.exe`, now carry timestamped Authenticode signatures from Stencil Labs, Inc.
+- `PI_DISABLE_TIMEOUT_BUILTIN` makes the shell's `timeout` run the system binary instead of the built-in, like `PI_DISABLE_NOHUP_BUILTIN` does for `nohup` ([#21503](https://github.com/can1357/oh-my-pi/pull/21503) by [@koeria](https://github.com/koeria))
+- Hosts can pass a `ShellDeadline` as the `deadline` option to `Shell.run` and pause or resume it without counting paused time against the run.
+- `ShellFilesystem.onFileChange` now reports file changes made by programs launched from the shell: the entire process tree on Linux when seccomp tracking is available, and Python, Node.js, and Bun processes on other platforms via `PI_TOUCH_SOCK`. Hosts can use `TouchSession` to receive reports and `hasSeccompTracking()` to check availability.
+
+### Changed
+
+- Unlabeled edges in Mermaid flowcharts and state diagrams now take a straighter route when one is available at the same length ([#21131](https://github.com/can1357/oh-my-pi/pull/21131) by [@loishi](https://github.com/loishi)).
+
+### Fixed
+
+- Fixed SIXEL table charts and other images with a transparent top edge appearing blank in Zellij ([#21524](https://github.com/can1357/oh-my-pi/issues/21524)).
+- The commit helper now honors `GIT_CONFIG_GLOBAL` for commit identity and hook configuration and runs hooks with the same `GIT_EXEC_PATH` and Git executable search order as `git commit`. This prevents affected formatter hooks from staging unselected files during selective commits ([#19819](https://github.com/can1357/oh-my-pi/issues/19819), [#20214](https://github.com/can1357/oh-my-pi/pull/20214) by [@JamieJ5926](https://github.com/JamieJ5926), [#21464](https://github.com/can1357/oh-my-pi/issues/21464)).
+- Fixed crashes and corrupted superscripts or subscripts after emphasized punctuation in `renderHtml` and `Reader` ([#21265](https://github.com/can1357/oh-my-pi/pull/21265) by [@eggpeat](https://github.com/eggpeat)).
+- The built-in `sed` now treats escaped dollar signs and carets in regular expressions as literal characters rather than anchors ([#21351](https://github.com/can1357/oh-my-pi/issues/21351)).
+- For background jobs launched as `env VAR=… program &`, `$!` now returns the program’s OS process ID so it can be passed to tools such as `o2ctl services add`. Other `env` forms and `xargs` or `find -exec` jobs still return virtual process IDs ([#21161](https://github.com/can1357/oh-my-pi/issues/21161), [#21235](https://github.com/can1357/oh-my-pi/pull/21235) by [@koeria](https://github.com/koeria)).
+- On Windows, `press()` no longer incorrectly returns `BackgroundUnavailable` for items in open WPF context menus or submenus when the app is already in the foreground ([#20177](https://github.com/can1357/oh-my-pi/pull/20177) by [@will-bogusz](https://github.com/will-bogusz)).
+- `FileLock.release()` frees the lock at once on Unix, also while a child process forked meanwhile has not started its program yet, instead of leaving it held until then ([#21514](https://github.com/can1357/oh-my-pi/pull/21514) by [@sjawhar](https://github.com/sjawhar))
+
+## [19.4.1] - 2026-12-01
+
+### Breaking Changes
+
+- x64 platforms now ship one native addon built for x86-64-v2 CPUs, named `pi_natives.<platform>-x64.node` to match the arm64 addons. The separate AVX2 build and the `PI_NATIVE_VARIANT` environment variable have been removed. This halves the linux-x64 package size.
+
+### Added
+
+- Added `ShellFilesystem.onAccess`, which reports how a shell run escalates its access: `read` (files read or directories listed), `write` (entries created, changed or removed) and `execute` (a program launched). Each kind is reported at most once.
+- Added `HighlightStream.preview()`, which highlights an unfinished line without advancing the stream ([#21202](https://github.com/can1357/oh-my-pi/pull/21202) by [@JustasMasiulis](https://github.com/JustasMasiulis)).
+
+### Changed
+
+- `highlightCode` now supports about 220 grammars, covering bat's full set plus Stencil's. New languages include Vue, Svelte, Less, Git Attributes, Blade, Gleam, CUDA, HLSL, Metal, WGSL, PTX, LLVM IR, and x86 and ARM64 assembly.
+- Shell reads now keep at most 256 MiB. Reads of input that never ends, such as `x=$(</dev/zero)`, `. /dev/stdin`, `mapfile` and bash `read`, now fail with `input exceeds 256 MiB, the most a read keeps` instead of filling memory until the command is cancelled ([#21136](https://github.com/can1357/oh-my-pi/pull/21136) by [@itskaism](https://github.com/itskaism)).
+
+### Fixed
+
+- Fixed sloppy-mode edit matcher digests starting with an internal marker when an edit uses `*** Find` headers. Rules that match an edit's content now see only the edit text.
+- Fixed `highlightCode` hanging and freezing the JavaScript thread on deeply nested JavaScript ([#21133](https://github.com/can1357/oh-my-pi/issues/21133)).
+- Fixed the embedded shell sometimes dropping the last output of a command on a busy system ([#21230](https://github.com/can1357/oh-my-pi/pull/21230) by [@sjawhar](https://github.com/sjawhar)).
+- Fixed the embedded shell's process substitution and large here-documents failing with "File exists" when an earlier process with the same PID left its temporary file behind ([#21225](https://github.com/can1357/oh-my-pi/pull/21225) by [@sjawhar](https://github.com/sjawhar)).
+- Fixed the embedded shell keeping a closed FIFO, pipe or socket open while waiting on it. This could lose a FIFO writer's output and hang the next reader ([#21224](https://github.com/can1357/oh-my-pi/pull/21224) by [@sjawhar](https://github.com/sjawhar)).
+- Fixed `omp worktree clear` deleting Git worktree registrations that could still be in use, such as locked worktrees or ones whose relative `gitdir` points to an existing checkout ([#21191](https://github.com/can1357/oh-my-pi/pull/21191) by [@sjawhar](https://github.com/sjawhar)).
+- Fixed shell commands such as `cp -R` failing with an internal error when a path inside a git work tree contains a doubled `/` (e.g. `${TMPDIR}/x` on macOS) ([#21255](https://github.com/can1357/oh-my-pi/issues/21255)).
+
+## [19.4.0] - 2026-11-30
+
+### Added
+
+- Added `MessageCounter`, which counts an agent message's tokens directly from its JavaScript object, counting tool-call arguments as their `JSON.stringify` text.
+- `countTokens` and `MessageCounter` can count tokens offline for more models: Gemma 3 and Gemma 4 E4B, Qwen 2–3.0 / Xiaomi MiMo (`Encoding.Qwen2`), MiniMax Text-01 through M3.x (`Encoding.MiniMax`), and Llama 4 / Meta Muse (`Encoding.Llama4`). `Encoding.Gemini4` gives approximate, count-only results for Gemini 4 Argon, Hydrogen, Carbon and Neon.
+- Added `EditStore.close()`, which clears the store and ignores any writes made after it ([#20981](https://github.com/can1357/oh-my-pi/pull/20981) by [@sjawhar](https://github.com/sjawhar)).
+- Commit creation now accepts a `hookSession` option, which passes the three OMP session variables to Git hooks without allowing arbitrary environment overrides ([#20364](https://github.com/can1357/oh-my-pi/issues/20364), [#20367](https://github.com/can1357/oh-my-pi/pull/20367) by [@Eridanus117](https://github.com/Eridanus117)).
+- `ShellRunResult` now has an `exited` field that reports whether `exit` or `set -e` ended the command ([#18879](https://github.com/can1357/oh-my-pi/issues/18879), [#21002](https://github.com/can1357/oh-my-pi/pull/21002) by [@Bensonluo](https://github.com/Bensonluo)).
+
+### Changed
+
+- Mermaid flowcharts and state diagrams with repeated edges render several times faster. Other flowcharts and state diagrams get smaller gains or no measurable change ([#21097](https://github.com/can1357/oh-my-pi/pull/21097) by [@loishi](https://github.com/loishi)).
+
+### Fixed
+
+- Fixed Mermaid flowchart and state diagram edge and label placement. Repeated edges between two nodes no longer move their stems onto a box corner. Long labels entering a box from the left no longer cover the box border or arrowhead. Labels now move to the nearest clear spot along their edge when their default position would overlap other content ([#21092](https://github.com/can1357/oh-my-pi/pull/21092) by [@loishi](https://github.com/loishi), [#20924](https://github.com/can1357/oh-my-pi/pull/20924) by [@loishi](https://github.com/loishi)).
+- Fixed standalone binaries failing to load `pi_natives` when another build of the same version starts at the same time and deletes its extracted addon ([#20438](https://github.com/can1357/oh-my-pi/issues/20438)).
+- SQLite lock protection now works under PRoot instead of warning that it is unavailable ([#18421](https://github.com/can1357/oh-my-pi/issues/18421)).
+- Word diffs in one-line edit previews now highlight whole words in Cyrillic, Greek, Arabic, Devanagari and other space-separated scripts, instead of single letters ([#21036](https://github.com/can1357/oh-my-pi/issues/21036)).
+- On Linux, `PowerAssertion.start()` and desktop application listing and launching no longer leave one idle thread per CPU behind the first time they are used ([#20385](https://github.com/can1357/oh-my-pi/pull/20385) by [@iliaal](https://github.com/iliaal)).
+- On Android/Termux, cleaning up leftover processes no longer fails after every turn ([#20984](https://github.com/can1357/oh-my-pi/issues/20984), [#20991](https://github.com/can1357/oh-my-pi/pull/20991) by [@koeria](https://github.com/koeria)).
+- On Linux, a PTY command waiting at a prompt is now detected when the shell polls the terminal before reading, as bash's timed `read` and BusyBox `sh` do ([#20219](https://github.com/can1357/oh-my-pi/issues/20219)).
+- The built-in `grep` now matches GNU grep more closely. Context separators appear between match groups across inputs, even with zero lines of context. With `-z`, counts, filenames and separators end with a NUL byte. In `-P` mode, `\d` matches only ASCII digits. In UTF-8 locales, POSIX classes recognize Unicode letters. If any locale named in the environment cannot be loaded, `grep` stays in the C locale. Locale-aware built-ins no longer crash on very long locale values that contain `;` ([#20986](https://github.com/can1357/oh-my-pi/pull/20986) by [@sjawhar](https://github.com/sjawhar), [#20574](https://github.com/can1357/oh-my-pi/pull/20574) by [@sjawhar](https://github.com/sjawhar), [#20927](https://github.com/can1357/oh-my-pi/pull/20927) by [@sjawhar](https://github.com/sjawhar), [#20900](https://github.com/can1357/oh-my-pi/pull/20900) by [@sjawhar](https://github.com/sjawhar), [#21027](https://github.com/can1357/oh-my-pi/pull/21027) by [@sjawhar](https://github.com/sjawhar)).
+- The built-in `rg --null-data` now uses NUL terminators consistently and finds matches anchored at the end of a record. `--replace` and `--vimgrep` no longer report a spurious empty match after each line ([#20574](https://github.com/can1357/oh-my-pi/pull/20574) by [@sjawhar](https://github.com/sjawhar)).
+- The built-in `sed` now matches GNU sed when several `w` commands write to the same file. It still writes to every `w` destination if a close fails or processing stops on an error ([#20957](https://github.com/can1357/oh-my-pi/pull/20957) by [@sjawhar](https://github.com/sjawhar)).
+- The built-in `env`, `xargs` and `find -exec` now resolve commands the way Linux does. Directories are reported as non-executable rather than missing, and an empty command name as not found. They refuse scripts whose `#!` interpreter is missing or not executable, and refuse a shell builtin name that `PATH` has only as a directory or non-executable file. A `PATH` entry they cannot search counts as permission denied. A relative `#!` interpreter is looked up from the working directory ([#20930](https://github.com/can1357/oh-my-pi/pull/20930) by [@sjawhar](https://github.com/sjawhar), [#21025](https://github.com/can1357/oh-my-pi/pull/21025) by [@sjawhar](https://github.com/sjawhar)).
+- Shell `read -t` now honors its timeout even when input never blocks, and cancelling the command stops the read ([#20795](https://github.com/can1357/oh-my-pi/pull/20795) by [@itskaism](https://github.com/itskaism)).
+- On macOS, completions, spelling suggestions and autocorrection now respect the language of multilingual input. Autocorrection no longer changes words the spell checker accepts ([#12475](https://github.com/can1357/oh-my-pi/pull/12475) by [@aleister1102](https://github.com/aleister1102)).
+
+## [19.3.0] - 2026-11-28
+
+### Breaking Changes
+
+- The embedded `cp`, `mv`, and `rm` no longer accept `-g` or `--progress`.
+- Snapcompact now uses one installed font per transcript and no longer bundles the bitmap or Silver fonts.
+- Removed `htmlToMarkdown`, `htmlToText`, and `LynxSession`. Use `renderHtml` for offline HTML conversion or `Reader` for URLs. Interactive terminal browsing is no longer available.
+- Outside `--posix`, the built-in `sed` now follows GNU sed replacement rules: `\u` and `\U` change case instead of introducing Unicode escapes. For example, `s/a/\u0041x/` now produces `0041x` rather than `Ax`. Other replacement escapes also follow GNU sed behavior ([#20932](https://github.com/can1357/oh-my-pi/pull/20932) by [@sjawhar](https://github.com/sjawhar)).
+
+### Added
+
+- Added `renderHtml` for offline HTML conversion to Markdown or plain text, and `Reader` for step-by-step URL reading using HTTP and browser access supplied by the host. Both select the main content by default, offer `mode: "full"` to retain all visible content, and let callers control how hidden content is handled. Reader mode preserves useful content such as tables, code indentation, and sign-in instructions while filtering unrelated page elements.
+- Added `analyzeBashApproval(command, dialect?)` to synchronously analyze Bash 5.3 or Zsh 5.9 syntax for command approval.
+- Added `spawnBreakaway(options)` to launch a detached Windows process outside the caller’s job objects when those jobs permit breakaway ([#20722](https://github.com/can1357/oh-my-pi/issues/20722)).
+- Native crash reports now include module base addresses and module-relative frame offsets (`raw_frames`) so stack traces can be resolved even for builds that ship without symbols ([#20948](https://github.com/can1357/oh-my-pi/pull/20948) by [@pedropaulovc](https://github.com/pedropaulovc)).
+
+### Changed
+
+- Standalone releases no longer extract a native addon into the user’s cache.
+- The embedded `ls` now uses spaces between columns regardless of `--tabsize`. When `LS_COLORS` is unset, it colors entries by file type rather than filename extension.
+- Cherry-picks, stash applies, and three-way patch applies now report conflicts when both sides edit adjacent lines, matching `git merge-file`.
+- Snapcompact produces smaller PNG frames without sacrificing smooth text rendering.
+
+### Fixed
+
+- `Process.terminate()` now reliably stops descendants that start their own sessions, and `Shell.abort()` now cancels runs queued behind another command on the same shell ([#17105](https://github.com/can1357/oh-my-pi/issues/17105)).
+- The Linux GNU native addon no longer requires `libm.so.6` to provide Perl’s `POSIX` `acosh` and `asinh` builtins.
+- Fixed Wayland capture crashes on unreadable portal frames while retaining support for readable shared-memory frames on older PipeWire versions ([#19647](https://github.com/can1357/oh-my-pi/issues/19647)).
+- Fixed the built-in `rsync --timeout` ending healthy transfers prematurely while waiting for a quiet peer on a busy system ([#20763](https://github.com/can1357/oh-my-pi/pull/20763) by [@sjawhar](https://github.com/sjawhar)).
+- Fixed Mermaid flowchart edges entering top-rank nodes so they route around other nodes and display arrowheads ([#20781](https://github.com/can1357/oh-my-pi/pull/20781) by [@loishi](https://github.com/loishi)).
+- The built-in `grep` now matches GNU grep when `-s` suppresses directory errors and when `-m 0` skips matching, including with `-L` ([#20901](https://github.com/can1357/oh-my-pi/pull/20901) by [@sjawhar](https://github.com/sjawhar), [#20960](https://github.com/can1357/oh-my-pi/pull/20960) by [@sjawhar](https://github.com/sjawhar)).
+- Fixed native memory growth when repeatedly running shell commands, searches, or other native operations with new `AbortSignal` objects ([#20895](https://github.com/can1357/oh-my-pi/pull/20895) by [@sjawhar](https://github.com/sjawhar)).
+- The built-in `sed` now matches GNU sed more closely when listing escaped bytes and newlines with `l`, disabling wrapping with `l 0`, continuing after `n`, editing files separately with `-i`, and applying `c` to negated or stepped addresses ([#20894](https://github.com/can1357/oh-my-pi/pull/20894) by [@sjawhar](https://github.com/sjawhar), [#20929](https://github.com/can1357/oh-my-pi/pull/20929) by [@sjawhar](https://github.com/sjawhar)).
+- Improved GNU sed compatibility for labels, script whitespace, missing final newlines, and output from `e` and `s///e`. Separate `R` commands now share a read position only when their filenames are spelled identically ([#20933](https://github.com/can1357/oh-my-pi/pull/20933) by [@sjawhar](https://github.com/sjawhar), [#20936](https://github.com/can1357/oh-my-pi/pull/20936) by [@sjawhar](https://github.com/sjawhar), [#20940](https://github.com/can1357/oh-my-pi/pull/20940) by [@sjawhar](https://github.com/sjawhar)).
+- Fixed the built-in `sed` crashing on very large or deeply nested scripts.
+- The built-in `grep` now searches non-UTF-8 input byte by byte in the C locale. Locale-aware builtins recognize codeset-only locale names such as `LC_CTYPE=UTF-8` where supported, and case-insensitive `grep` and `sed` better match GNU behavior for bracket ranges and dotless `ı` ([#20935](https://github.com/can1357/oh-my-pi/pull/20935) by [@sjawhar](https://github.com/sjawhar), [#20959](https://github.com/can1357/oh-my-pi/pull/20959) by [@sjawhar](https://github.com/sjawhar)).
+- Fixed a crash on macOS 14 when the `computer` tool brought a background app to the foreground ([#20951](https://github.com/can1357/oh-my-pi/issues/20951)).
+- Fixed the Bash tool crashing on Windows when low system memory prevented a large executable from starting ([#20947](https://github.com/can1357/oh-my-pi/pull/20947) by [@pedropaulovc](https://github.com/pedropaulovc)).
+- The built-in `bash` and `sh` now keep an inherited `$PWD` only if it points to their actual working directory ([#20931](https://github.com/can1357/oh-my-pi/pull/20931) by [@sjawhar](https://github.com/sjawhar)).
+
+## [19.2.1] - 2026-11-25
+
+### Added
+
+- Added `Shell.heldProcesses()` to inspect all live external processes held by a shell session, including background and `nohup` jobs, with their `nohup` status.
+- Added process utilities for finding processes by inherited environment variables, inspecting process details and output files, and terminating process families while preserving `nohup` processes when requested.
+- Added an in-process Perl 5.34 shell builtin with core language and regex support, common command-line options and modules, and shell-integrated file and command I/O, including support for `scheme://` paths and other shell builtins.
+
+### Fixed
+
+- Fixed timed-out, cancelled, or terminated shell and PTY commands leaving descendant processes running, including descendants in separate process groups or sessions.
+- Fixed cancelled filesystem searches continuing in the background and consuming CPU or blocking subsequent filesystem operations when multiple searches ran concurrently.
+
+## [19.2.0] - 2026-11-25
+
+### Breaking Changes
+
+- Removed the `watch` and `HEAD_WATCH_INTERVAL_MS` exports from `@oh-my-pi/pi-natives/vcs`; reread repository state when needed instead.
+
+### Added
+
+- Added `@oh-my-pi/pi-natives/file-poll` with `pollFile(file, onChange, intervalMs)` for detecting file metadata changes, including atomic saves and symlink retargets.
+- Added `truncateToTokens(input, maxTokens)` for safely truncating text to a token budget without splitting UTF-16 surrogate pairs.
+- Added `repairHeredocContinuations(script)` to repair supported shell here-document continuations.
+- Added `commitReconciled()` for publishing private-index commits safely when the shared index is locked.
+- Added transcript analysis APIs—`transcriptCalls()`, `transcriptGrep()`, `transcriptStats()`, and `transcriptMessages()`—for inspecting tool calls, reasoning, message content, matches, and call statistics across session transcripts.
+
+### Changed
+
+- OAuth callback handling now polls for callbacks at regular intervals instead of relying on directory watching.
+- Improved `tail -f` reliability for moved files, symlinks, network drives, and file-watcher failures by combining event-driven updates with polling fallback.
+- Persistent shell sessions no longer carry `set -e` into subsequent commands; other shell options continue to persist.
+- `ShellRunResult` now reports whether a command changed the working directory (`movedCwd`) or left errexit enabled (`errexit`).
+
+### Fixed
+
+- Fixed PTY sessions and child-process cleanup consuming native blocking-pool threads, which could prevent new terminals and other blocking operations from starting after enough terminals were open.
+- Fixed the Linux shell `open` command creating an excessive D-Bus thread pool on first use.
+- Fixed Windows Chromium and Electron captures and accessibility trees incorrectly reporting fully covered windows as current when covered by popup, tool, or click-through windows.
+- Fixed standalone binaries failing to start when the natives directory was read-only or owned by another user despite already containing the extracted addon.
+
+## [19.1.1] - 2026-11-23
+
+### Fixed
+
+- Fixed `grep()`, `glob()`, `fuzzyFind()`, `astGrep()`, `astEdit()`, and recursive shell search commands occasionally hanging on machines with many CPUs.
+- Fixed cancellation and timeout races in native search, file-matching, fuzzy-search, AST, and editing operations that could cause crashes or use-after-free errors.
+- Fixed `grep()` with a match limit reporting incomplete results instead of rejecting when its directory walk failed.
+- Fixed `@oh-my-pi/pi-natives` failing to load when installed from Bun's cache or when standalone binaries had extracted native addons from another build.
+- Fixed Linux Wayland accessibility and automation support for GTK dialogs, control values, and selected rows, list items, and tabs.
+- Fixed Linux PTY output occasionally including an extra blank line after a command exits.
+- Fixed keypad navigation keys being dropped when NumLock is off under the kitty keyboard protocol.
+- Fixed Wayland screenshots incorrectly timing out while waiting for the screen-share picker.
+- Improved Windows accessibility action reliability by reporting uncertain dispatches accurately and preventing actions from being sent after their reply wait has expired.
+- Fixed Windows automation of classic Win32 and WinForms buttons and checkboxes incorrectly activating the application or reporting success without performing the click.
+- Fixed macOS computer-control takeover restoration so the previously active window is restored correctly after automation ends, with failures reported when restoration cannot be confirmed.
+- Fixed macOS background keyboard and scroll events, including events sent through iPhone Mirroring, being lost or unexpectedly activating another window.
+- Fixed X11 typing of non-Latin and other characters outside the active keyboard layout.
+- Binary patches now refuse to apply when the target file does not match the version the patch was created from, preventing accidental replacement of changed files.
+- On Windows, aborting or timing out an in-process utility blocked on an open empty stdin pipe now terminates it without waiting for the pipe writer.
+
+### Removed
+
+- Removed the startup warning shown when a source checkout loads a native addon from another release; incompatible addons still produce an actionable error when a required symbol is unavailable.
+
+## [19.1.0] - 2026-11-21
+
+### Added
+
+- Added host-provided session commands to `Shell.run` (`commands`) and `shellReservedCommandNames()`
+
+### Fixed
+
+- Fixed grouped `sed` scripts such as `1{h;d};2{G}` being rejected when no semicolon precedes a closing brace.
+- Fixed the native addon failing to load when `HOME`, `PI_NATIVES_DIR`, or the installation path contains `?`.
+- `commitCreate()` now reports a `HeadMoved` error when `HEAD` changes after the expected-HEAD check, including changes made by a `commit-msg` hook.
+- Fixed macOS window reads for minimized windows so the requested window remains inspectable without being restored or replaced by a sibling window; unavailable menus and commands now report `WindowUnavailable`.
+- Fixed Windows captures and accessibility trees incorrectly reporting fully covered Chromium and Electron windows as current; they now report `covered` when those applications stop drawing while covered.
+- Fixed Windows `computer` `setValue` bringing classic Win32 and WinForms text-box windows to the foreground and directing subsequent keyboard input into them.
+
+## [19.0.1] - 2026-11-19
+
+### Fixed
+
+- Fixed omp freezing for seconds to minutes on WSL2 while saving sessions: Linux `FileLock` now locks a sidecar file instead of binding a socket, which takes about 10 ms per call there. Older omp versions still running do not see these locks, so restart them after updating ([#19704](https://github.com/can1357/oh-my-pi/pull/19704) by [@turgaybulut](https://github.com/turgaybulut))
+
+## [19.0.0] - 2026-11-18
+
+### Added
+
+- Added `VcsGitRepo.worktreeToGit()` to convert worktree content into the blob representation produced by `git add`.
+- Added support for using a `Shell` as a process's shell, routing commands through the process's standard streams while preserving the process session and terminal for external commands.
+- Added `ShellRunOptions.speech` to connect the host speech handler to the shell's `say` command.
+- Added an in-process `file` shell builtin with broad file-type detection, MIME and encoding output, archive/image/document support, and compatibility with the commonly used `file` command options.
+
+### Changed
+
+- Improved typing and key-press responsiveness in iPhone Mirroring, reducing per-character latency by approximately half.
+
+### Fixed
+
+- Fixed screenshots of partially off-screen Linux windows on Wayland and X11 so the visible region is captured and coordinate-based zoom targets correctly.
+- Fixed Wayland input operations on desktops without an available input route to fail immediately with a clear `PermissionDenied` error instead of attempting unnecessary screen capture first.
+- Fixed macOS `computer` interactions so background clicks, key presses, pop-up menu actions, and takeover calls restore the previously active window within the call.
+- Fixed macOS pop-up menu reads immediately after typing so they reflect the option selected by the entered letters.
+
+## [18.22.2] - 2026-11-18
+
+### Added
+
+- `TtyWriter` now works on Windows consoles: it writes off the JS thread in 16 KiB `WriteFile` chunks, restores the UTF-8 console code pages that child processes change, and `stop()` cancels a blocked write
+- Added `isolateThreadStartsFromConsole()`, which keeps a Windows console whose terminal stopped reading from blocking new threads in the process
+
+## [18.22.1] - 2026-11-17
+
+### Added
+
+- Added `DesktopFocusReturn.keyboard`, which reports what happened to the user's keyboard after a macOS takeover: handed back, left as chosen, kept, brought to the front only, or not sent.
+- Added `desktopWindowRoster()` to enumerate all on-screen macOS windows, including popups, pickers, and system prompts, with their owners, layers, and visibility to `listWindows`.
+- Added sparse-checkout-aware Git tree operations so selective commits preserve files outside the sparse cone and collapsed sparse-directory entries.
+
+### Changed
+
+- macOS scrolling now matches Windows and Linux: positive `dy` scrolls down and positive `dx` scrolls right.
+- `InputBusy` now identifies the agent and omp process holding input or focus control when that information is available.
+- Wayland text input now supports characters unavailable through the active keyboard layout, including accented characters, CJK text, and emoji, on compositors providing libei text support.
+- Improved Linux accessibility performance and scalability for large GTK, Qt, and other applications, including faster element lookups and bounded tree reads for very large tables and lists.
+- Tree listings now expose gitlink modes so selective commits can distinguish submodule pointers from ordinary files.
+
+### Fixed
+
+- Fixed macOS and Windows focus restoration after computer takeovers and background input, including cases where the target application brought itself forward; the originating app now becomes active again and focus results are reported accurately.
+- Fixed keyboard input on Windows and X11 when the target uses a different keyboard layout or when Caps Lock, StickyKeys, or another layout is active.
+- Fixed X11 input being delivered to another application's menu, screen lock, or other keyboard grab; input now waits for transient grabs to end or fails without sending keys.
+- Fixed Linux text entry from affecting the user's active field during agent input. Supported GTK and Qt text fields now use safe accessibility-based entry where possible, while unsupported fields continue to use the existing keyboard path.
+- Fixed Linux interactions with combo boxes so unsupported popup-opening actions are refused safely, while supported GTK 3 and Chromium selections can be made without taking over the keyboard.
+- Fixed macOS accessibility labels for SwiftUI toggles, including matching their adjacent labels with `find({ title })`.
+- Fixed macOS element references in refreshed tables, including Activity Monitor, so row actions follow an unchanged row, reject a changed row safely, and provide useful before-and-after details when the row cannot be matched.
+- Fixed macOS clicks and presses being reported as successful when the target was hidden, unavailable, covered by a sheet, or otherwise not clickable.
+- Fixed macOS Chromium `<select>` interactions, including option matching, menu cleanup, and safe handling when the available options are incomplete.
+- Fixed macOS `setValue` for numeric controls such as sliders and steppers, including reporting values that the control clamps or rounds; unsupported but step-able controls now explain how to use their increment and decrement actions.
+- Fixed macOS takeover and background input from sending keys while the user is actively typing or holding input controls; such operations now wait for a safe idle point or fail without sending input.
+- Fixed macOS menu and popup-button interactions from leaving menus open or sending keys into the user's application after background input completes.
+- Fixed macOS background actions from incorrectly stopping when the user's app briefly took the keyboard, and improved target selection after drag-and-drop or remote-control interaction.
+- Fixed Wayland screenshots and screenshot-dependent clicks, drags, and scrolls in released Linux builds. `capabilities()` now reports when capture is unavailable, with an explanatory error when PipeWire is missing.
+- Fixed a Windows native IPC crash that could leave daemon-served tools hanging after another session closed its connection.
+- Fixed `commitCreate()` errors from omitting rejecting `pre-commit` or `commit-msg` hook output; hook output is now included consistently with `git commit`.
+- Fixed Rust block edits anchored on the first attribute or documentation comment so they cover the complete item instead of being treated as single-line edits.
+
+### Removed
+
+- Removed the obsolete `wayland-pipewire` Cargo feature and `OMP_NATIVE_FEATURES` configuration variable.
+
+## [18.22.0] - 2026-11-16
+
+### Breaking Changes
+
+- `TtyWriter` now requires a drain threshold and callback and only supports independently reopenable TTYs. Its pending UTF-8 byte bounds are reported conservatively.
+
+### Changed
+
+- Large terminal repaints are handled more efficiently, reducing JavaScript-thread work and releasing oversized buffers after output drains.
+
+### Fixed
+
+- Fixed stalled terminal writers continuing to emit output or leaking file descriptors after shutdown.
+- Fixed terminal output preserving Unicode across chunk boundaries and safely replacing malformed surrogate sequences.
+
+## [18.21.0] - 2026-11-16
+
+### Added
+
+- Added the `PhononTts` binding for on-device Phonon text-to-speech.
+- Added `Shell.adopt(fork)` to apply variables, functions, aliases, options, and traps from a completed fork back to its parent shell. When both shells set a name, the value from the command that finished last is retained.
+
+### Fixed
+
+- Fixed concurrent `commitCreate()` calls incorrectly overwriting each other’s commit subject and body.
+
+## [18.20.3] - 2026-11-16
+
+### Fixed
+
+- Committing or writing trees now correctly reports unresolved index conflicts instead of silently omitting conflicted files.
+- Fixed shell compatibility with GNU `grep` for end-of-line-anchored patterns, including `-o` and `-z` modes, and corrected `sed` substitutions on multibyte-character lines.
+- Fixed native diff and patch handling for filenames containing spaces and other characters requiring quoting, including binary changes.
+
+## [18.20.1] - 2026-11-14
+
+### Breaking Changes
+
+- Changed lsTree() to return { path, mode } entries instead of bare paths; mode matches git ls-tree output (for example, 100755 or 120000).
+
+### Added
+
+- Added noVerify to commitCreate() options to skip the pre-commit and commit-msg hooks, matching git commit --no-verify.
+- Added optimistic concurrency and alternate-index support to commitCreate(), allowing commits to use a separate index and reject stale commits when HEAD has changed.
+- Improved grep() and glob() performance for ovnfs checkouts by using the serving daemon when available while preserving native fallback behavior and existing streaming, filtering, and link-following options.
+
+### Changed
+
+- Improved shell search across local and network filesystems: local searches avoid unexpectedly traversing network mounts, network-backed searches perform more directory operations concurrently, and fd supports parallel traversal together with ignore, pruning, depth, worker, and error-reporting options.
+
+### Fixed
+
+- Fixed binary patches produced by diffText({ binary: true }) and diffNoIndex(…, true) for non-UTF-8 text, such as Latin-1, so patches preserve the original bytes and apply correctly.
+- Fixed SVG rendering when a generic font family refers to an unavailable font, preventing <text> elements from disappearing.
+- Fixed worktree add for source checkouts containing read-only files or directories, including cases where tracked directories are replaced by symlinks.
+- Fixed cancelled and timed-out Shell.run calls so they terminate only jobs started by that invocation while preserving the shell session for later runs.
+- Reduced memory usage when visualizing long multi-line shell commands.
+- Fixed the shell cp builtin so symlink-following options work correctly with archive and directory-copy modes without disabling recursion or attribute preservation.
+- Replaced built-in shell crashes on very long -a/-o chains in [ ] and test expressions with a clear error for excessively deep expressions.
+
+## [18.20.0] - 2026-11-12
+
+### Breaking Changes
+
+- `typeText` and `axType` resolve to `{ unconfirmed, focusReturn }` on every platform instead of the takeover focus report; only Windows takeover typing sets `unconfirmed`, saying why the target was not seen reading the typed text ([#19037](https://github.com/can1357/oh-my-pi/pull/19037) by [@will-bogusz](https://github.com/will-bogusz))
+
+### Added
+
+- `DirectoryWatcher` watches a directory on Windows through `ReadDirectoryChangesW` on its own thread and reports changes in batches with their action (added, removed, modified, renamed) and lost-change signals, without dropping changes during bursts as `fs.watch` does there ([#18964](https://github.com/can1357/oh-my-pi/pull/18964) by [@H4vC](https://github.com/H4vC))
+- `DirectoryWatcher` changes say whether their entry is a directory, and `close()` returns without waiting for the watcher thread to cancel its reads (a network round trip on shares)
+
+### Fixed
+
+- Fixed `grep()` so directly named files containing NUL bytes are searched as text, and directory or glob searches list skipped binary files whose content matches in `GrepResult.binaryMatches` ([#18988](https://github.com/can1357/oh-my-pi/pull/18988) by [@alphastorm](https://github.com/alphastorm))
+- Fixed `computer.apps.open` on macOS returning `window: null` for an HTML file with its own `<title>`, or a page's window still titled with the previous tab: it now returns the browser window once it shows the page, with the page's title, including without Accessibility permission or when AX window/subrole reads fail; a hidden file-extension display name no longer selects an unchanged unrelated window, and root folders retain immediate display-name matching ([#18743](https://github.com/can1357/oh-my-pi/pull/18743) by [@will-bogusz](https://github.com/will-bogusz))
+- Fixed the macOS `computer` tool typing into or pressing a different control than the ref named, and reporting success, once the app reused the control's element (Contacts put the city in the street field): the call now sends nothing and fails with `StaleRef`, naming the control that now reads as the ref did when there is one ([#18892](https://github.com/can1357/oh-my-pi/pull/18892) by [@will-bogusz](https://github.com/will-bogusz))
+- macOS relabelled-ref recovery also works for refs read from the desktop and searches the owning window once. Ref checks ignore unrelated identity-read failures, skip unused action-name queries, and refuse background input if the user brings its app forward during the check or a later window lookup ([#18892](https://github.com/can1357/oh-my-pi/pull/18892) by [@will-bogusz](https://github.com/will-bogusz))
+- Windows `setValue()` now detects readable value mismatches and notifies the app for native combo changes without repeating unchanged selections. Hidden or unavailable read-back retains success after a successful write; unsupported combos and unsafe message dispatch are refused, and native messages are timeout-bounded ([#18915](https://github.com/can1357/oh-my-pi/pull/18915) by [@will-bogusz](https://github.com/will-bogusz))
+- Fixed the Linux `computer` tool hanging for the rest of the session, and freezing the app, once a `press()` or `menu.select()` opened a modal dialog in a GTK 3 app such as Audacity: reads of an app that does not answer now fail with `Timeout` after 5 s while screenshots and input keep working ([#18914](https://github.com/can1357/oh-my-pi/pull/18914) by [@will-bogusz](https://github.com/will-bogusz))
+- Fixed responsive Linux AT-SPI windows disappearing when enumeration takes longer than 5 s in total: the timeout now applies to each application reply, not the whole window scan ([#18914](https://github.com/can1357/oh-my-pi/pull/18914) by [@will-bogusz](https://github.com/will-bogusz))
+- Fixed responsive Linux AT-SPI focus, window-ownership and hit-test scans timing out in aggregate; traversal replies are now bounded individually while single-element reads and mutations retain their operation budgets ([#18914](https://github.com/can1357/oh-my-pi/pull/18914) by [@will-bogusz](https://github.com/will-bogusz))
+- Fixed Wayland desktop accessibility reads selecting a shell surface when the focused application did not answer: shell-only candidates now require confirmed keyboard focus before bypassing the skipped application's timeout ([#18914](https://github.com/can1357/oh-my-pi/pull/18914) by [@will-bogusz](https://github.com/will-bogusz))
+- X11 takeover now observes the first quiet interval, waits for held keys and pointer buttons to be released, drains intervention events before admission, focus changes and further input as well as through focus hand-back, and advertises itself unavailable if observation fails; physical Escape remains observable during keyboard grabs ([#18784](https://github.com/can1357/oh-my-pi/pull/18784) by [@will-bogusz](https://github.com/will-bogusz))
+- Fixed X11 takeover taking a typing user's keys: a window or element takeover now waits, without holding the input lock, until you have pressed no key or button for 5 s (failing `UserIntervened` if you are still at it near the run's timeout), and stops with `UserIntervened` at your first key or click once it has activated its target ([#18784](https://github.com/can1357/oh-my-pi/pull/18784) by [@will-bogusz](https://github.com/will-bogusz))
+- X11 takeover activation failures now ask the window manager to put your window back even when its active-window property has not caught up with core focus, and a press or Escape just after the activation request is sent no longer leaves the window manager switching to the target after the call returns; pointer hand-back no longer warps after your press or while a button is held ([#18784](https://github.com/can1357/oh-my-pi/pull/18784) by [@will-bogusz](https://github.com/will-bogusz))
+- Fixed X11 window screenshots showing whatever was on screen over the window: under a compositing manager they come from the window's own pixels with its own menus and tooltips, cut to their shapes, and otherwise a covered window is reported covered instead of returning the window on top ([#18783](https://github.com/can1357/oh-my-pi/pull/18783) by [@will-bogusz](https://github.com/will-bogusz))
+- macOS relabelled-ref recovery also works for refs read from the desktop or a display and searches the owning window once. Ref checks ignore unrelated identity-read failures, skip queries for unused action names or child labels, and refuse background input if the user brings its app forward during the check or a later window lookup ([#19054](https://github.com/can1357/oh-my-pi/pull/19054) by [@will-bogusz](https://github.com/will-bogusz))
+- Fixed Linux `setValue` losing its empty-field warning when a masked field was cleared and the replacement write timed out or was cancelled ([#19050](https://github.com/can1357/oh-my-pi/pull/19050) by [@will-bogusz](https://github.com/will-bogusz))
+- Fixed Linux `setValue()` with a number reporting success when the control clamped, rounded or ignored it, such as 150 on a 0-100 slider; it now reads the value back and fails naming what the control holds and any bound crossed, without printing an unbounded limit ([#19047](https://github.com/can1357/oh-my-pi/pull/19047) by [@will-bogusz](https://github.com/will-bogusz))
+- Fixed Linux `menu.select()` refusing every path below a Qt 5 or Qt 6 menu bar ("path traverses a command rather than a submenu") and `menu.items()` refusing a Qt menu: Qt holds a menu bar item's items in a popup menu, which is now read as that item's submenu, so `menu.select(["File", "Save"])` presses the item with no menu opened ([#19046](https://github.com/can1357/oh-my-pi/pull/19046) by [@will-bogusz](https://github.com/will-bogusz))
+- Fixed a macOS takeover click on a suggestion list, such as Safari's password autofill dropdown, refusing without saying what works: pointer refusals now name the window the list is attached to and say a click without takeover reaches it, without suggesting a click for refused key input ([#19027](https://github.com/can1357/oh-my-pi/pull/19027) by [@will-bogusz](https://github.com/will-bogusz))
+- Fixed `setValue` on macOS failing with `AxFailed` when a password field read back as a mask exactly as long as the text written, although the text had landed (KeePassXC's Qt field); it now succeeds. Typing into such a field by accessibility insertion (`el.type`, `win.type`) no longer fails either. A mask of another length still fails ([#19026](https://github.com/can1357/oh-my-pi/pull/19026) by [@will-bogusz](https://github.com/will-bogusz))
+- Fixed X11 clicks, holds, drags and scrolls on a window, in the background and in takeover, reporting success while that app had a popup menu open, such as one an earlier session opened and left: the menu took the press and closed, and nothing reached the window. Such a call now fails with nothing sent, naming the popup (`BackgroundUnavailable` in the background, `InputFailed` in takeover); a press inside the popup or its submenus still goes through ([#19044](https://github.com/can1357/oh-my-pi/pull/19044) by [@will-bogusz](https://github.com/will-bogusz))
+- Fixed Linux X11 background keys and clicks going into the window you were using, while reported delivered, after a screen lock or a switch to another virtual terminal and back ([#19023](https://github.com/can1357/oh-my-pi/pull/19023) by [@will-bogusz](https://github.com/will-bogusz))
+- Fixed Windows takeover typing handing the foreground back before the target had read the typed keys, which sent the end of the text to the user's window while reporting success (a Chrome field kept 218 to 237 of 2,000 characters); typing now waits up to 5 s for the focused control's thread to read them, and `unconfirmed` says why when it could not see that ([#19037](https://github.com/can1357/oh-my-pi/pull/19037) by [@will-bogusz](https://github.com/will-bogusz))
+- Fixed `setValue` errors on macOS and Linux repeating the written text, which could expose a password typed into a field that did not report itself as a password field ([#18989](https://github.com/can1357/oh-my-pi/pull/18989) by [@will-bogusz](https://github.com/will-bogusz))
+- Fixed clicking an element of a macOS suggestion list, such as a row of Safari's password autofill dropdown, failing with `AxFailed: AX element has no identifiable owning window` ([#19004](https://github.com/can1357/oh-my-pi/pull/19004) by [@will-bogusz](https://github.com/will-bogusz))
+- Fixed macOS desktop capabilities claiming `globalEscape` while Secure Event Input is on (a focused password field, an authentication dialog, a terminal's secure keyboard entry), when macOS hides every key from the Escape and user-input monitors; capabilities now report `secureInput` and the holding app in `secureInputApp` ([#18982](https://github.com/can1357/oh-my-pi/pull/18982) by [@will-bogusz](https://github.com/will-bogusz))
+- Windows computer use now reports a locked, disconnected or secure desktop instead of leaving failed captures and undelivered input unexplained ([#18947](https://github.com/can1357/oh-my-pi/pull/18947) by [@will-bogusz](https://github.com/will-bogusz))
+- Fixed macOS key presses on non-US keyboard layouts pressing the wrong key: on French AZERTY `cmd+a` quit the app and `cmd+z` closed the window; shortcuts now use the keys your layout puts those letters on, and a failed layout read stops before sending keys ([#18897](https://github.com/can1357/oh-my-pi/pull/18897) by [@will-bogusz](https://github.com/will-bogusz))
+- Fixed Windows background shortcuts such as `ctrl+s` and `ctrl+a`, and Ctrl- or Shift-clicks, reporting success while classic Win32, WinForms and Qt apps got the plain key or click; background input holding Ctrl, Alt, Shift or the Windows key now throws `BackgroundUnavailable` with nothing sent, and the default `backgroundFallback` reruns it in takeover ([#18895](https://github.com/can1357/oh-my-pi/pull/18895) by [@will-bogusz](https://github.com/will-bogusz))
+- Fixed your running Qt 6.5+ apps crashing on Linux X11 when a `computer` session that used background window input ended or was cancelled, or after an omp process using it was killed ([#18825](https://github.com/can1357/oh-my-pi/pull/18825) by [@will-bogusz](https://github.com/will-bogusz))
+- Limited retained X11 background-input master pairs to two per display, clearing dead holders' focus even while their slaves unplug, reusing free pairs with keyboard locks and latches cleared, and falling back or refusing when both are busy without disabling later attempts; legacy pairs are neither adopted nor counted toward this limit because older omp versions can still remove them ([#18825](https://github.com/can1357/oh-my-pi/pull/18825) by [@will-bogusz](https://github.com/will-bogusz))
+- Fixed X11 background typing reporting success after losing keys during an X server stall; incomplete typing now fails and disables further background input for the session ([#18828](https://github.com/can1357/oh-my-pi/pull/18828) by [@will-bogusz](https://github.com/will-bogusz))
+- Fixed Windows element typing and key presses that ran in takeover, such as `el.type()` into a Chrome, Electron or WPF field, leaving the target window in front instead of handing focus back to the user's window; a user window switch before element focus now stops delivery instead of taking focus back ([#18919](https://github.com/can1357/oh-my-pi/pull/18919) by [@will-bogusz](https://github.com/will-bogusz))
+- Fixed macOS `press()` on a disabled control reporting success while the control ignored it; it now fails and says the control is disabled ([#18898](https://github.com/can1357/oh-my-pi/pull/18898) by [@will-bogusz](https://github.com/will-bogusz))
+- Windows menu selections that open a modal dialog no longer report a delivery timeout when the new dialog is responsive ([#18922](https://github.com/can1357/oh-my-pi/pull/18922) by [@will-bogusz](https://github.com/will-bogusz))
+- `menu.select()` and `menu.items()` on macOS, Linux and Windows now name the items a menu offers, escaping labels and marking disabled items and submenus, when a label in the path is not found; macOS waits for menu revalidation after activation before listing states ([#18923](https://github.com/can1357/oh-my-pi/pull/18923) by [@will-bogusz](https://github.com/will-bogusz))
+- Fixed Linux `press()` refusing with "AT-SPI action 'press' is unavailable" on Chromium and Electron menu items, list options and tabs, and on page elements whose only action is `doDefault`: a press now takes their `select` or `doDefault` action, as it already took `click` and `activate` ([#18921](https://github.com/can1357/oh-my-pi/pull/18921) by [@will-bogusz](https://github.com/will-bogusz))
+- macOS input from a second omp process no longer refuses with `UserIntervened` after the first process takes over a click in the same app; hardware clicks still pause input in that app ([#18896](https://github.com/can1357/oh-my-pi/pull/18896) by [@will-bogusz](https://github.com/will-bogusz))
+- Fixed `omp worktree add` — and the bash tool's `git worktree add` rewrite — exiting 1 with `git: 'hook' is not a git command` on Git older than 2.36 (such as Git 2.34 on Ubuntu 22.04) after the worktree had already been created ([#18935](https://github.com/can1357/oh-my-pi/pull/18935) by [@Bensonluo](https://github.com/Bensonluo))
+
+## [18.19.0] - 2026-11-12
+
+### Added
+
+- Added `shellBuiltins(sessionEnv?)` to list commands provided by the embedded shell, including process controls and utilities.
+- Expanded the embedded shell with `awk`, `tar`, `shasum`, `md5`, `strings`, and `lsof` across Linux, macOS, and Windows. Destructive utilities can be disabled with `PI_DISABLE_UUTILS_DESTRUCTIVE`; when disabled, `tar` is delegated to the system.
+
+### Fixed
+
+- Fixed macOS text entry in Chrome and other Chromium-based applications so typing followed by Return opens the entered text instead of reloading the current page.
+
+## [18.18.9] - 2026-11-11
+
+### Added
+
+- `OMP_APPLEFM_DISABLE=1` builds without the Apple Foundation Models bridge and never probes Xcode or the Command Line Tools; it cannot be combined with `OMP_APPLEFM_SWIFTC` ([#18911](https://github.com/can1357/oh-my-pi/pull/18911))
+
+### Changed
+
+- The macOS addon's install name is `@rpath/libpi_natives.dylib` instead of the directory it was built in ([#18911](https://github.com/can1357/oh-my-pi/pull/18911))
+- A set `OMP_APPLEFM_SWIFTC` must name a usable Swift 6.4+ compiler with a macOS 27+ SDK: the build now fails instead of falling back to Xcode, the Command Line Tools, or a build without Apple Foundation Models ([#16584](https://github.com/can1357/oh-my-pi/pull/16584) by [@honsunrise](https://github.com/honsunrise))
+
+### Fixed
+
+- Fixed macOS window screenshots drawing the window smaller than it appears, so clicks aimed from them missed by tens of points; windows spanning displays or partly off screen are captured whole at their on-screen size, except while a sheet larger than the window is open ([#17757](https://github.com/can1357/oh-my-pi/pull/17757) by [@will-bogusz](https://github.com/will-bogusz))
+- Fixed Linux computer reads crashing the app being read (Qt 5 and Qt 6 before 6.9.2 apps anywhere; GTK 3 and Firefox apps on distributions with at-spi2-core before 2.45, such as Ubuntu 22.04), and reading no text from the text fields of newer Qt apps ([#18823](https://github.com/can1357/oh-my-pi/pull/18823) by [@will-bogusz](https://github.com/will-bogusz))
+- Fixed macOS background left clicks crashing the page in Electron apps, and in Chrome when the click changes the URL in place (`history.pushState`, as single-page apps do) ([#18824](https://github.com/can1357/oh-my-pi/pull/18824) by [@will-bogusz](https://github.com/will-bogusz))
+
+## [18.18.8] - 2026-11-11
+
+### Changed
+
+- macOS keys, typing and held keys for a window now go to a sheet attached to it that holds keyboard focus, such as an Open sheet or Finder's Go to Folder, as macOS sends them, instead of throwing `InvalidTarget` and naming the sheet; so do keys for a control of that sheet, which reports the window under it as its own ([#18675](https://github.com/can1357/oh-my-pi/pull/18675) by [@will-bogusz](https://github.com/will-bogusz))
+- Computer input no longer fails with `InputBusy` the moment another omp session's call holds the desktop, such as an `apps.open` waiting for its window: it waits up to 5 seconds for that call to finish, on macOS, Linux and Windows ([#18746](https://github.com/can1357/oh-my-pi/pull/18746) by [@will-bogusz](https://github.com/will-bogusz))
+
+### Fixed
+
+- Fixed a crash when parsing Markdown with very deeply nested lists or block quotes, such as a line of several hundred `- ` markers, which made editing such files kill the process ([#18707](https://github.com/can1357/oh-my-pi/issues/18707))
+- Fixed the shell's `git` builtin on Windows with `bash.gitGuard` (or smart git) on failing every allowed command with exit 127 (`…\Git\cmd\git: No such file or directory`); it now runs `git.exe` ([#18722](https://github.com/can1357/oh-my-pi/issues/18722))
+- Computer element searches accept native role names, spaced role names such as `text field`, and `radiobutton` for macOS `radio` controls without changing printed accessibility roles ([#18745](https://github.com/can1357/oh-my-pi/pull/18745) by [@will-bogusz](https://github.com/will-bogusz))
+- Fixed macOS background input and takeover refusing every call, with nothing sent, while Finder is in front with its focus on the desktop and a Finder window open; Finder gets its front status back with its focus left on the desktop ([#18680](https://github.com/can1357/oh-my-pi/pull/18680) by [@will-bogusz](https://github.com/will-bogusz))
+
+## [18.18.6-sami.20261218-014014] - 2026-12-18
 
 ### Fixed
 
 - Fixed omp on Linux making every file lock on the machine wait (about 10 ms each with many omp processes running, which stalled startup for minutes): the SQLite lock shim no longer reads `/proc/locks` when a connection takes its first lock on a file.
+
+## [18.18.6-sami.20261216-034156] - 2026-12-16
+
+### Fixed
+
 - Fixed every process that loads the addon starting about one native thread per CPU in each of three pools on Linux and macOS: the async runtime's scheduler workers, the filesystem walk runtime (`pi-fs-worker`) and the Rayon pool. On a 288-CPU host that was about 870 threads per process, and in a session whose cgroup caps its task count (systemd `TasksMax`) a refused thread start aborted the process. The pools are now capped at 64 scheduler workers, 64 `pi-fs-worker` threads and 16 Rayon threads (`pi-rayon-N`), or the CPU count when that is lower, as Windows already capped them. An explicit `TOKIO_WORKER_THREADS` (both Tokio pools) or `RAYON_NUM_THREADS` still sets the count. If the Rayon pool cannot start its threads, parallel helpers now run sequentially instead of panicking
 - Fixed timed-out or aborted `glob`, `grep`, `fuzzyFind`, `astGrep` and `astEdit` calls continuing to walk the tree in the background when their walks occupied every filesystem worker, pinning CPUs, holding the path of every entry walked, and stalling every later filesystem call in the process. A walk now gives up its worker once per coop budget of directories, ends at its next directory once its call is cancelled, and keeps in memory only the paths it returns or still has to walk
+
+## [18.18.6-sami.20261214-232327] - 2026-12-14
+
+### Fixed
+
 - Fixed a closed or applied `EditSession` keeping its URL resolver callback alive, which held every session that had used the edit tool in memory until exit (backport of [#22012](https://github.com/can1357/oh-my-pi/pull/22012))
+
+## [18.18.6-sami.20261211-221230] - 2026-12-11
+
+### Fixed
+
 - Fixed built-in `rm -ri` removing a directory without confirmation after a successful empty-directory probe and a later traversal error ([#22560](https://github.com/can1357/oh-my-pi/pull/22560) by [@sjawhar](https://github.com/sjawhar)).
+
+## [18.18.6-sami.20261203-095017] - 2026-12-03
+
+### Fixed
+
 - `grep` of a file over 4 MiB that a URL scheme serves (such as `pr://…/diff/all`) streams it in 64 KiB reads, as it streams a host file, instead of holding a whole copy of the file for each call.
-- The bash tool's built-in `rsync --timeout=N` no longer skips a keepalive while it waits on a quiet peer on a busy machine. The check after a keepalive was timed from the check that queued it, not from when the keepalive was written, so a keepalive written late left the next check short of half the timeout: that check sent none, the peer heard nothing for about the whole timeout, and the check after it could end the transfer with `[sender] io timeout after N seconds -- exiting` (exit 30). The next check now comes a whole check interval after the keepalive is written, as rsync 3.5.1's does.
-- A subshell, command substitution, background job or pipeline stage that a fatal expansion error ends (`( : ${x:?u} ); echo "st=$?"`) no longer leaves the shell waiting for it for ever when the shell cannot reopen its standard error: on Linux a terminal, a socket or a pipe another user made, on macOS any pipe, socket or terminal. It ends once its message is out, with bash's status.
+
+## [18.18.6-sami.20261128-204313] - 2026-11-28
+
+### Fixed
+
+- On Linux, external shell commands and the programs that shell utilities start (`rsync`'s remote shell and `RSYNC_CONNECT_PROG`, `sort --compress-program`, `rg -z`'s decompressors, `sed`'s `s///e`, the locale query of locale-aware utilities) are preferred over the host when the kernel selects individual processes to kill for lack of memory.
+
+## [18.18.6-sami.20261128-043004] - 2026-11-28
+
+### Fixed
+
+- bash mode's notice of a timed `( … )` a signal killed names it as bash does, with its `time` first: `time ( kill -9 $BASHPID )` prints `bash: line 1: PID Killed … time ( kill -9 $BASHPID )`, `time -p ( … )` keeps its `-p`, and a `time` a `( … )` passes on to the one `( … )` its body is shows on that one; the `time` was left out. A timed `( … )` that is a `( … )`'s whole body (`time ( ( … ) )`, `( time ( … ) )`) is now a process of its own, as bash forks it (`CMD_TIME_PIPELINE` keeps it from `CMD_NO_FORK`): when a signal kills it, the outer `( … )` reports it, through its own redirections, and exits with its status, where the outer died with it and the shell named the outer.
+
+## [18.18.6-sami.20261127-010836] - 2026-11-27
+
+### Fixed
+
+- A quote (`'`, `"` or a backquote) that opens a line and that the input ends inside is reported on that line, as bash reports it (`parse_matched_pair` starts at the line it read the quote on), in a script, a `-c` string, a compound assignment and a compound array value given as a string. It used to be reported on the line before.
+
+## [18.18.6-sami.20261126-222037] - 2026-11-26
+
+### Fixed
+
+- `time ( … )` times the subshell inside its fork, as bash does: the report goes through the subshell's own redirections (`time ( … ) 2> e` reports into `e`, and one that fails, as in `time ( … ) < /no/such`, leaves no report), uses the subshell's `TIMEFORMAT`, and comes before its EXIT trap; a body that is one `( … )` alone passes the time on, and a `time` inside it makes no second report. `exec`, a killed subshell and a closed standard error leave no report, and once a subshell, job, pipeline stage or command substitution has run `trap`, a jump out of a `time` it started before reports nothing. When a posix-mode special builtin's error (its usage error, or a redirection of its that fails) ends the shell, the builtin's own redirections are undone before the report, as bash does: `set -o posix; time { trap INT 2>/dev/null; }` reports on standard error.
+- A command substitution lists the jobs bash 5.3 lists: in a shell that is not interactive it drops each finished job but the one `$!` names, keeping those a SIGINT, SIGTERM or SIGPIPE killed, and those a signal the shell ignores with `trap '' SIG` killed (by how the job ended, not its status: one that exited 130, 141 or 143 goes), as bash does before it runs the substitution's first command. A `( … )`, background job or pipeline stage of a `-c` shell drops its own finished jobs first, every one and `$!`'s too, as it expands a command or process substitution, and a command substitution's own process every one but `$!`'s, as bash does when it parses the substitution again there: `( …; x=$(jobs); jobs )` listed the finished jobs twice where bash lists none. In posix mode such a fork drops every one but `$!`'s, and a posix `-c` shell each one a signal killed but `$!`'s; a script file's shell and its forks drop none there, as bash's do. Where bash's job list is frozen (the last stage of a `lastpipe` pipeline, a function substitution `${ …; }`, a trap run with the list frozen, and any subshell, pipeline stage, background job or substitution forked from one of those) it drops none. `$(jobs)` with two finished jobs listed both, and a loop that waits for `$(jobs -p | wc -l)` to fall below a limit never ended. A dropped job keeps its status for `wait PID` there, `$!`'s too: `( …; x=$(wait $!) )` said `not a child of this shell`. `wait PID` or `wait %N` in a command or process substitution of a finished job it took from its shell returns that job's status, where it said `not a child of this shell`. A process substitution lists the same jobs: `cat <(jobs)` listed none, and in a `( … )` it listed `$!`'s job.
+- A fork started where bash keeps its job list frozen (the last stage of a `lastpipe` pipeline, a function substitution `${ …; }`, a trap run with the list frozen) keeps that freeze for its whole life, as bash's fork keeps `jobs_list_frozen`: a command or process substitution, `( … )`, `{ …; } &` group or pipeline stage started there deletes no job after `wait`, `wait PID`, `wait %N`, `disown`, `kill` and `wait`, or a `CHLD` trap, so its `jobs` lists them; `wait -n` returns 127 at once under `lastpipe` and takes and marks a finished job under `${ …; }`. The innermost freeze counts (`wait -n` in a function substitution inside a `lastpipe` stage takes a job). While no job may be deleted, each foreground command forked (an external, a `( … )`, a pipeline) keeps its job number, so `y=${ /bin/true; /bin/true; sleep 1 & jobs; }` shows `[3]+`. A function substitution marks the finished jobs it reports, and the first clean-up after it deletes them. A plain `wait` there marks the finished jobs it forgets, as bash does, so a later `jobs -n` no longer lists them.
+- A builtin given more arguments than it takes (`suspend`, `shift`, `return`, `exit`, `break`, `continue`), an arithmetic subscript error (`a[1/0]=v`, `${a[1/0]}`, `$(( a[1/0] ))`, `read 'a[1/0]'`, `printf -v 'a[1/0]'`, `let`, `declare`, `local`, `unset`, `(( ))`, `[[ ]]`, `test -v`, `{a[1/0]}>`, also in posix mode), an arithmetic error in a value assigned to an integer variable (`declare -i x; x=1/0`, `x+=1/0`, an element or compound value, `declare`, `local`, `read`, `printf -v`, `mapfile`, `export`, `readonly`, a `for` variable, `${x:=1/0}`; a builtin keeps its name in the message) and a function called past `FUNCNEST` drop the rest of the line as bash does (`top_level_cleanup` or `run_unwind_protects`, then `jump_to_top_level (DISCARD)`), also through every function, `eval` and `.`: a `-c` string ends with status 1, a script goes on with its next line (status 2 after too many arguments, else 1), a subshell exits (running its EXIT trap outside every function, also those of the shell it forked from), and a command or process substitution exits with status 1. They used to drop at most the innermost `eval` or `.` string, or go on: `break 1 2` in a loop ran every pass, `read 'a[1/0]'` and `unset 'a[1/0]'` went on with their next command, and `{a[1/0]}>` also printed `cannot assign fd to variable`. The `{var}` redirection of a command that bash forks before its redirections (an external, `command`, a name not found, a `( … )`) fails only that command, with status 1, and the line goes on, as only bash's fork ends. `break` and `continue` outside every loop read no arguments, as bash's `check_loop_level` comes first. A prefix assignment (`x=1/0 cmd`) puts its value in the command's environment as written, without the variable's integer or case attributes, as bash's `assign_in_env` does; only `x+=… cmd` applies them.
+- A compound word given to `declare`, `typeset`, `local`, `export` or `readonly` (`name=(…)`) that bash cannot declare or assign drops the command, as bash does while it is still expanding the words, before the builtin runs (`exp_jump_to_top_level (DISCARD)`): an associative array's empty key (`declare -A A=([k]=v []=x)`), a list for an element (`declare a[0]=(1)`), any other element bash refuses (`[-9]=x`, `[@]=x`, a word without a key), a readonly variable and an array of the other kind (`declare -A i=(…)` on an indexed `i`). Only that command is dropped: an `eval` or `.` goes on with its next command, a script or `-c` string with its next line, and a subshell exits with status 1; in a script's own commands bash's `top_level_cleanup` comes first (the redirections are undone, a subshell's EXIT trap runs outside every function). In a function, `declare`, `typeset` and `local` go on after a readonly variable or an array of the other kind, and report it again under their own name. They used to go on with status 1. The compound words of one command are assigned before its other arguments, as bash assigns them while it expands the words: `declare x=1 A=([]=v)` sets no `x`, and `declare -i n=5 a=(n)` gives `a` 0. A compound assignment stops at its first bad element (bash 5.3), also in a plain assignment (`a=(1 [-9]=x 3)` keeps only `1`), where it used to assign the elements after it. A message made while bash expands a declaration's words is named by the function, `eval` or `.` around it only until a simple command inside it ends, then by none (bash's `this_command_name`; `((` and `[[` set it, a `for` item clears it), no longer by any running function. Too many arguments, an arithmetic subscript error or a function past `FUNCNEST` inside a running EXIT trap ends the trap, and the shell exits with the status bash's `run_exit_trap` takes then, where it used to exit with the error's status: the `$?` the last trap that started saved, the EXIT trap's own unless a signal, ERR or DEBUG trap ran inside it (bash keeps one `trap_saved_exit_value`). A subshell's own trap does so unless the subshell was forked inside an older level that still runs: an `eval`, `.`, other trap action or substitution's text, or the `-c` string (the shell's own `-c` string has ended by the time its EXIT trap runs). There it exits with the error's status, 1 under `-c` or in a substitution's text. The same error in the body of a subshell, job, pipeline stage or substitution forked inside an EXIT trap action, where that action is the outermost level, ends the child with that saved status, without running the child's own EXIT trap, as bash returns into the trap the child was forked in; it used to exit 1 under `-c` and 2 from a script after too many arguments. A command or process substitution forked inside an `eval`, `.` or trap action keeps that level, so such an error in it ends it with the error's status (2 from a script), as in bash 5.3, where it ended with 1. A RETURN trap runs with `$?` and `PIPESTATUS` as they were before the function or `.` file returned, as bash's `return` sets only the status the call returns; it used to see the return status (`f() { return 5; }` gave the trap `$?` 5, where bash gives the caller's 0), and an EXIT trap that called such a function ended with that status.
+
+## [18.18.6-sami.20261126-110039] - 2026-11-26
+
+### Fixed
+
+- `time` prints its report when its command leaves it by a jump, as bash does: a fatal expansion error (`( time echo ${x:?u} )`, `time cmd ${x:?u} &`, `set -u`, `$(( 1 / 0 ))`, also inside an array subscript's text), `exit`, `set -e` (also after an ERR trap), and `break` and `continue` (also from inside `eval`). Nested `time`s each report, innermost first, and the report comes before the EXIT trap runs. The report goes through the redirections in effect at the jump (`( time { exit 3; } 2>err )` writes it into `err`), except those of an `eval` or `.` the jump passes, which are undone first; while a function runs, `set -e` keeps those of the innermost `eval` or `.`, and `exit` keeps them all when an EXIT trap is set, so the report and the trap go through them (`f() { time eval '{ false; } 2>err'; }` under `set -e` reports into `err`). In a script's own commands (not under `-c`, `eval`, `.`, a trap action or a command or process substitution, nor in a child started inside one) an expansion error or a failed assignment undoes every redirection first, as bash's `top_level_cleanup` does, so `( time { echo ${x:?u}; } 2>err )` reports into `err` under `-c` and on the shell's stderr in a script. The error message goes through them either way (`( { echo ${x:?u}; } 2>/dev/null )` prints nothing). `return` and `exec` still give no report, as in bash, nor does a builtin that a `SIGPIPE` ends. An arithmetic subscript error (`a[1/0]=v`) reports only a script's own `time`s, none started in a `-c` string, `eval`, `.`, trap action or command or process substitution (or in a child started inside one), and a `time` that goes on after such an error reports its own times. `break` or `continue` run by `eval` outside every loop no longer ends the `eval`. An EXIT trap that is running counts as none, also in a subshell or a command substitution, until its action sets one again, so an `exit` in it undoes those redirections too. When `set -e`, a fatal expansion error, a posix special builtin's error or `break` with a bad count leaves a function, the EXIT trap runs outside it once bash's function context is gone (bash resets it, or each `eval`, `.`, `-c` string or command substitution the jump passes pops the functions called inside it), so `set -e` in the trap undoes them as well. `break` or `continue` with a count that is not a number undoes every redirection first, and only a script's own `time`s report. A posix shell's exit on a special builtin's error is `set -e`'s. Under `set -e`, an error bash reports with `report_error` (a readonly variable assigned, `set -u`, `${x:?}`, a bad array subscript, a list assigned to an array element (also `declare a[0]=(1)`), an associative array's element without a key or with an empty one, an invalid variable name, a `failglob` miss, a file `.` cannot read) exits the shell at once with no report, as bash does, also in `let`, `(( ))`, `read`, `printf -v`, `export`, `declare`, `local`, `.` and inside a condition, but not in an `eval`, `.` or builtin run through `command` (`command builtin export` too) that a condition runs; `builtin .` and `builtin eval` keep it. A discarded command (a failed assignment, an arithmetic subscript error, a `failglob` miss) in a subshell or a command substitution, also inside an `eval` or `.` there, now ends it and runs its EXIT trap, as bash does. That trap, and one a fatal error or `break` with a bad count runs, sees the functions bash leaves running (`FUNCNAME`, their locals and `$#`): each `eval`, `.`, trap action, command or process substitution or `-c` string the jump leaves ends the functions called inside it, and after an arithmetic subscript error, an integer variable's bad value (`local -i n; n=1/0`), `break` with a bad count, a function past `FUNCNEST` or an error in a script's own commands none runs, not even one the shell a subshell forked from was running. An integer variable's bad value in an assignment discards the command also in posix mode, as in bash.
+
+## [18.18.6-sami.20261125-001804] - 2026-11-25
+
+### Fixed
+
+- `rm -f` now ignores only a name that names no file, as GNU rm does (an entry already gone, a path through a non-directory, or a name the filesystem rejects: ENOENT, ENOTDIR, EINVAL, EILSEQ), and reports every other error with exit status 1: a directory it cannot open or list (for want of a file descriptor, say) is named with that reason instead of being skipped and a directory above it reported as not empty, and an operand in a directory it may not search is reported instead of ignored. Without `-f` such an operand is reported with its own reason instead of "No such file or directory", and messages no longer end with ` (os error N)`
 - A fatal expansion error (`${x:?}`, `set -u`, `$((1/0))`) in the redirections of a command bash runs in a process of its own (an external, a name not found, `command X`, a null command that redirects standard input or a `{var}`, a `( … )`) now fails only that command, with bash's status (127 under `-c`, 1 from a script or after an arithmetic error; a null command 1 under `-c` too, as bash 5.3 does), and the shell goes on; it ended the shell. Such a command leaves no `{var}` descriptor or value in the shell, whether its redirections fail or it runs (the command itself still gets them), and its name is still looked up and hashed, as bash does before it forks.
 - An asynchronous simple command's or a pipeline stage's fatal error in its words, its redirections or a function it calls, and one in an asynchronous compound command's or a compound stage's own redirections (`{ cmd; } < ${x:?} &`), now exits 127 under `-c`, as bash's does (a fatal error in a `{ }` stage's body still exits 1), also after a `!` (`! /bin/cat < ${x:?} &`); a fatal error in those redirections prints its message where they so far sent it (`2>/dev/null` hides it), as bash's does. A builtin the job or stage runs exits 1 on a fatal error it meets (`eval 'echo ${x:?}' &`), as in bash. An asynchronous null command, or a pipeline stage, that redirects standard input or a `{var}` now exits 0 whatever its redirections do (`< missing &`), as bash's does; it exited 1. Under `set -e` the shell's own fatal error under `-c` (`set -e; echo < ${x:?}`) now exits 1, as bash's does; it exited 127.
 - A redirection that duplicates a descriptor that is not open now names it as bash does (`<&07` names `7`, `3<&$fd` names `3`, `<&$fd-` names `0`), and a move the shell undoes, or a `{var}` copy, first prints bash's `redirection error: cannot duplicate fd: Bad file descriptor`.
 - A timed background compound command whose own redirections meet a fatal expansion error (`time { :; } 2>/dev/null < ${x:?} &`) prints its message where those redirections so far sent it (`2>/dev/null` hides it), as bash's does: bash makes them in the job's process before it times the command. It printed the message on the job's original standard error.
-- Fixed the embedded shell's interactive line editor running an accepted line before the line was on the terminal: the line's last display could still be in the terminal's writer thread when the command started, so an external command's output came above the line it ran from (`cat ~/log` printed its lines, then `cat ~/log`). The editor now hands on a line it read (and `vared` assigns, and a `zle` call in a widget returns) only once its display is out, as zsh's blocking writes order them; a trap that runs while the editor waits for its display to go out (a signal, or `TMOUT` with `TRAPALRM`) waits for it too, and the command after a job notice (`zsh: killed`) waits for the notice
-- Under gVisor before google/gvisor@d6786915, a shell redirection that opens a FIFO for reading (`mapfile -t l < f`, `cat < f`) no longer waits for ever when its writer opened, wrote and closed while the open waited (`{ echo a; } > f & mapfile -t l < f`): once the open has waited 50 ms (then up to 1 s between looks) it looks for bytes in the FIFO through a read end it keeps open until the open is over, and takes them. Only under gVisor (the kernel release uname gives ends in `-gvisor`) is an open looked at; elsewhere nothing changes. One thread for the process makes the looks of every open; no open starts a thread for them. Under gVisor the look takes whatever bytes it finds, so it has these limits: a FIFO that holds bytes another reader left, with no writer, gives them to the open after 50 ms, where Linux waits for a writer; so do bytes gVisor keeps after every end of the FIFO closed (written through an end opened for reading and writing, or left unread by a reader that closed), which Linux frees; a writer that closes without writing can still leave the reader waiting; and once the look took an open, its write opens (up to 100, 10 ms apart) end with end of file the wait of another reader of that FIFO in its open at that moment. The helper thread of such an open that gVisor keeps asleep is left behind (a 64 KiB stack and the open's `O_PATH` descriptor, no end of the FIFO); once 64 are left, read opens are no longer looked at, so no more are left.
-- Fixed the embedded shell losing up to 64 KiB written through a zsh multios redirection (`{ ... } >&1 >/dev/null`, `exec >&1 >/dev/null`) by `syswrite`, `sysread -o` or a builtin whose output went out at once: the tee only queued the bytes, the writer counted them as written, and the queue was dropped when the redirection or the run ended. Each write through the tee now ends once every target of the tee has it
-- Once the last program of a background pipeline is gone (`kill -0 $!` fails) and its other programs have ended, `jobs` (also `-r`, `-n`, `%1`), `$(jobs)`, `fg`, `bg`, `disown -r` and `kill %1` see the job done, as bash does: `jobs` no longer lists it `Running`, `fg`/`bg` say `job has terminated` instead of waiting for it or calling it already in the background. The builtins that report or decide by a job's state, zsh's too, first take in the exits already available, so the end of a pipeline's stage reaches its job before such a builtin reads it. `kill %1` of a finished job no longer says `no such job`: as bash 5.3 does, it succeeds and signals nothing without job control, and reports `(pid) - No such process` with it.
 - The `!` of a background job (`! cmd &`, `! a | b &`) no longer inverts the job's status, as in bash and zsh: `wait $!` returns the command's own status, and `set -e` acts on it. A `!` inside the job, or before an `&&`/`||` list, inverts as before; zsh mode still inverts a timed job's `!`, as zsh does. `jobs` shows such a job of simple commands without its `!` (`false &`), as bash does.
+- The shell runs the DEBUG trap of a pipeline stage or a background simple command whose words or redirections hold a command substitution too (`echo $(echo a) | cat`, `cat 2> $(f) …`, `cmd $(f) &`), as bash does, with the command's own text, and `extdebug` skips it: such a stage got no trap without `set -T`, and ran it itself, after the shell's later stages, with it. `$!` of such a job (`cmd "$(f)" &`, `{ exec cmd "$(f)"; } &`) is its program's pid, as in bash, where it named another process
+
+## [18.18.6-sami.20261124-152326] - 2026-11-24
+
+### Fixed
+
+- `break` and `continue` in a forked pipeline element, a command or process substitution or a background simple command now act as bash and zsh run them: inside a loop they end that child without the `only meaningful in a loop` message (bash: a simple command, `$( )` and `<( )`; zsh: every fork), a count reaches loops past `eval`, and outside a loop the message is printed under the command's redirections, before its count is read, without dropping the rest of a `${ ;}` or `lastpipe` stage
+- A pipeline element or background job that is a simple command with a `$( )`, backtick or `<( )` word is run as the simple command it is: it keeps bash's loop level (a `break` there ends only it), a builtin or external pipeline element's words see its parent's `$BASH_SUBSHELL`, and a `jobs` element keeps the job list
+- A pipeline element that runs a function or a builtin is one subshell level down once its words are expanded, as in bash: a function, `eval` or `.` element (`f | cat`, `eval 'echo $BASH_SUBSHELL' | cat`) prints one more than its parent's `$BASH_SUBSHELL`, which it printed as its parent's; a substitution in its words is not raised with it
+- The elements of a background pipeline (`f | cat &`, `{ …; } | cat &`, `( … ) | cat &`) are one subshell level down, as bash and zsh fork each element of an async pipeline once, not two; and zsh counts every pipeline element it forks (`$ZSH_SUBSHELL` is 1 in `echo $ZSH_SUBSHELL | cat`), a simple command too
+- In bash mode a timed `( … )` job is one subshell level down, not two (`time ( echo $BASH_SUBSHELL ) &` prints 1), as bash forks the `( … )` once, as the job; and an and-or job that starts with a `( … )` is two down, not one (`( echo $BASH_SUBSHELL ) && : &` prints 2), as bash forks the whole list and then the `( … )`. zsh's counts, which differ in both, stay as they were
+- A fatal error (an unset `${x?}`, `set -u`) in a pipeline element or background command of a `-c` string exits as bash's does: 127 from the command's own words, from a function it runs, from the own redirection of a compound that is the whole element or job (a timed one too: `time { :; } 2>"$w" &`) and from a negated job (`! f &`), when the shell that forked it would reach the command loop too; 1 from a builtin it runs (`eval`, `.`), a subshell, a list inside a compound element or a substitution, from the own redirection of a compound that is only the first command of a job's and-or list (`{ :; } 2>"$w" && : &`, timed or not), and from an element forked inside one of them (`x=$(f | cat)`, `( f | cat )`)
+- Once the last program of a background pipeline is gone (`kill -0 $!` fails) and its other programs have ended, `jobs` (also `-r`, `-n`, `%1`), `$(jobs)`, `fg`, `bg`, `disown -r` and `kill %1` see the job done, as bash does: `jobs` no longer lists it `Running`, `fg`/`bg` say `job has terminated` instead of waiting for it or calling it already in the background. The builtins that report or decide by a job's state, zsh's too, first take in the exits already available, so the end of a pipeline's stage reaches its job before such a builtin reads it. `kill %1` of a finished job no longer says `no such job`: as bash 5.3 does, it succeeds and signals nothing without job control, and reports `(pid) - No such process` with it.
 - `wait PID` of a background job that `jobs` reported and forgot returns its status, as bash's list of saved statuses does, where it said `not a child of this shell`; a second `wait PID` of a job returns its status again. A plain `wait` and `disown -a` forget those statuses, and a posix-mode `wait PID` forgets the one it returned, also while the job's pid is still `$!`. A job `disown` dropped is no longer waited for: `wait` returns at once, and `wait $!` answers at once (0 after `disown` or `disown %1`, `not a child` after `disown -a` or `-r`); its end still runs a `CHLD` trap, as bash counts every child it reaps. `kill %1` makes the job's state news again for `jobs -n`, and `kill PID` first takes in the exits already available, as `kill %1` does. Taking in exits runs no process out of its turn: the shell's own commands keep running beside background loops that start subshells.
 - A snapshot taken while `jobs`, `kill` or `wait` waited for the exits already available to be taken in no longer loses that wait: the shell restored from it answers the builtin as the shell without the snapshot does. `kill` of a running in-engine job (`{ while :; do :; done; } & kill -KILL $!`) never sent when a snapshot came between its ask and the answer, and the shell ran on for ever.
 - A trap no longer runs inside a builtin that waits for the exits already available to be taken in (`jobs`, `kill`, `fg`, `bg`, `disown`, zsh's `jobs` and `kill`). It ran with that builtin's redirections, so in `trap 'echo chld >&2' CHLD; /bin/sh -c 'exit 3' & while kill -0 $! 2>/dev/null; do :; done` the trap's error output went to `/dev/null`, and with `jobs` the trap's output came before the job it listed. The trap now runs once the builtin's command is over, before the next command, as bash runs a trap between commands.
 - `$!` of a background job is there at once, as in bash and zsh, when the job runs a builtin whose output waits for the shell (`printf … &`, also as a function's command or a pipeline's last stage), a loop that never ends, a command substitution or a `set -T` DEBUG trap action that waits for the shell, `eval`, `.` or `source` again without end, or (zsh) a redirection whose FIFO open waits: reading `$!`, or `kill`, `wait` or `jobs -p` of it, no longer waits for the job to end. A job that `exec`s its program after builtins, loops, command substitutions or subshells that waited for nothing (`f() { cd /; exec prog; }; f &`) has the program's pid in `$!`, as in bash. A job that runs another program before its `exec`, or reads a pipe, or (read while it waits) runs past a scheduler slice or opens a FIFO in zsh, keeps its own pid, which the `kill` and `wait` builtins accept but `ps`, `/bin/kill` and `/proc` cannot find.
 - The DEBUG trap of a background simple command (also a negated one, `! cmd &`), and of each simple stage of a pipeline, runs in the shell before it forks, as in bash, with or without `set -T`: it ran in the job with `set -T` (a variable it set never reached the shell, and `$!` could wait for it) and not at all without. A `time`d background pipeline forks first and runs its stages' traps itself under `set -T`, as in bash. `extdebug` now skips such a lone job before it forks (status 1 for `! cmd &`), and in a pipeline only the stage whose trap failed, with no process for it; a background pipeline whose stages are all skipped starts no job, as in bash. A command or process substitution a DEBUG trap action starts (bash's and zsh's), and the command `nohup`, `timeout`, `xargs` or `find -exec` runs, run no DEBUG trap: `set -T` with `trap 'x=$(echo y)' DEBUG`, `trap 'cat <(echo y)' DEBUG` or `trap 'nohup cmd' DEBUG` no longer recurses without end. zsh: a trap function (any `TRAPNAL`, such as `TRAPDEBUG` or `TRAPZERR`) whose last command fails, or that `ERR_RETURN` returns from, no longer ends the code it interrupted; only an explicit `return N` does, as in zsh.
-- The shell runs the DEBUG trap of a pipeline stage or a background simple command whose words or redirections hold a command substitution too (`echo $(echo a) | cat`, `cat 2> $(f) …`, `cmd $(f) &`), as bash does, with the command's own text, and `extdebug` skips it: such a stage got no trap without `set -T`, and ran it itself, after the shell's later stages, with it. `$!` of such a job (`cmd "$(f)" &`, `{ exec cmd "$(f)"; } &`) is its program's pid, as in bash, where it named another process
-- Fixed `history -w` and `history -a` to a FIFO, a pipe or a socket writing the history again on every poll, without end; the write now counts the bytes it wrote instead of reading the file's position, which such a file does not have
-- Fixed omp freezing for seconds to minutes on WSL2 while saving sessions: Linux `FileLock` now locks a sidecar file instead of binding a socket, which takes about 10 ms per call there. Older omp versions still running do not see these locks, so restart them after updating ([#19704](https://github.com/can1357/oh-my-pi/pull/19704) by [@turgaybulut](https://github.com/turgaybulut))
-- `EditSession.apply` takes the tool call's abort signal (`signal` in its request). Before, a cancelled edit could still write its files after the abort was reported. Once the signal fires, `apply` stops waiting on URL resolution or missing-path recovery and hands no further write to the host writer; a call stopped that way ends as an error of kind `cancelled` whose message names what the call's earlier writes changed (a move by its source and destination, a delete as deleted). `apply` does not interrupt a write the host has already begun, and the call ends as that write's result: if the host fails it, `write_failed` with the host's error, naming no earlier file; if it succeeds, it is named by the cancel at the next write, or, as the call's last write, the call succeeds. A write handed to the host just before the abort can still reach the writer after it: a writer that must start nothing after the abort checks its own signal and returns `cancelled: true`.
-- Fixed embedded-shell `xargs` and `find -exec ... {} +` failing with "Argument list too long" where the system takes fewer argument bytes than they counted on (GKE Sandbox, whose gVisor can say `ENAMETOOLONG` instead, or `ENOMEM` when the line's strings end exactly on its 2 MiB limit; or, for `find`, exported shell variables its count leaves out): like GNU xargs, they split a refused command line in halves and retry, and one argument too long on its own is still an error (`xargs` status 1, with GNU's `can't call exec() due to argument size restrictions`; `find` status 1)
-- Fixed the embedded shell losing a command's last output on a loaded machine (`status 0`, no output): once a command ended, the run cancelled its output reader after 250 ms of quiet and dropped what the pipe still held. A cancelled reader now reads what the pipe holds before it stops (on Windows, once it has ended its read in flight), and the run waits for it. A command that ended before the run's timeout keeps its exit status while its output is still being taken; past the timeout, a consumer that takes nothing for 2 s (5 s on Windows) ends that wait, the output it did not take is dropped, and the result says so (`ShellRunResult.outputDropped: true`)
+- `Process.terminate()` sends its polite wave even when its abort signal has already fired, and its hard wave also kills every process the polite wave signalled that still runs, and the tree under it: a child that ignores TERM, or was stopped, no longer outlives its parent's TERM under init, nor do the children it forked since. A process that was stopped before the walk is left stopped, not resumed. Without `group`, a process that forks during the grace period and then exits (in a TERM handler, say) still leaves its child out of reach: the child moves to the nearest subreaper or to init before the hard wave reads the tree. A caller that needs that child ended runs the command in a process group of its own (`group`, below), or under a subreaper (`ptree.spawn` with `subreaper: true`)
+- `Process.terminate()` with `group` (`ptree.spawn` with `detached`) waits, through its grace period and its hard wave, until no process of the group is left, and sends the group its KILL again on each 50 ms tick while one is (a group whose members cannot be read counts as alive): a member that left the tree before the walk, or that a process of the tree forked during the grace period and then left, no longer outlives the termination under init. The grace period now runs in full while any member of the group ignores TERM, and the call returns `false` if a member is still running at the end of the hard wave's wait
+- `Process.terminate()` reads a process whose name is not UTF-8 (the kernel cuts a name at 15 bytes, inside a character too, and writes it into `/proc/<pid>/stat` and `status` unescaped): one such process anywhere on the machine no longer makes the group wait read every group as alive (group-mode `terminate` waited its whole bound and returned `false`), a child with such a name is pinned and ended like any other, and its stopped state and blocked signals read right
+- `$(< file)` reads the file in the shell itself, as bash and zsh do, instead of in a subshell. The file name may hold a substitution (`$(< "$(cmd)")` was empty), and `$(0< file)` is read too (it was empty). `set -u` ends the shell on an unset name in it. No DEBUG trap, `BASH_COMMAND`, trace line or `PIPESTATUS` change is made for the `< file`. A directory reads as empty with status 0 in bash, and as zsh's `error when reading NAME: is a directory`. In zsh, a successful read leaves `$?` alone, and the name is not globbed.
+- bash: a `break` or `continue` inside `${| …; }` or `${ …; }` ends the substitution's body and waits, as bash 5.3's does: the command holding it still runs (with the substitution empty, and any later substitution of that command empty too), then the loop ends or goes on. A function, `eval` or trap the command reaches runs none of its commands meanwhile, and a `return` carries the wait to the caller's loops. With no loop, the message is printed and the command runs; before, the command was dropped. A `break N` or `continue N` with more levels than the loops inside an `eval` or `${ }` goes on to the loops around it. One in the redirections of a program (an external, a pi utility, a name not found), such as a here-document of `cat`, leaves no loop: bash expands those redirections in the forked child, so the `break` ends with it.
+- bash: a `break` or `continue` in `${| …; }` or `${ …; }` in a `( … )`'s own redirection prints the `only meaningful in a loop` message and the rest of the substitution runs, as bash expands those redirections in the subshell, which has no loop (a `$( )` or `<( )` there has none either); before, it ended the loop around the `( … )`. One in a loop's own redirection is taken by that loop, which bash counts only as it starts: the loop runs no pass for it (a `for` binds its first word and a `select` reads its first line first, an arithmetic `for` evaluates its first two expressions, and a `while`'s skipped test has the status `$?` has, which a `continue` goes by), a count is capped at the loops around it, and the levels left go on out; before, the loop around it took the break. A `break` in a `for`'s own words also waits for its first word, and a substitution in a `for`'s or `select`'s words runs nothing while the break waits and gives nothing, as in bash; before, the loop around it took the break. A trap that a command in `${| …; }` or `${ …; }` sets off, in a command's words or a compound command's own redirection, runs before the next command there, as bash runs a pending trap as each command ends; it ran after the whole command, and was lost when a `break` waited. In a program's or a `( … )`'s own redirection it waits for that command, as bash expands those in the child. In a builtin's or a function's redirection it still waits too, where bash runs it at once.
+- bash: an error in an arithmetic `for`'s header (`for (( j=; j<2; j++ ))`, a division by 0) ends that loop with status 1 and the commands after it run, as in bash; its message goes where the loop's own redirections send it. Before, the whole command was dropped. An error in the first expression ends the loop before it starts; an error in the test also takes one level of a `break` or `continue` that waits for the loop. No ERR trap runs for it, and `set -e` does not exit.
+- bash: `ambiguous redirect` names the word as bash stores it: each command substitution as the parser re-prints it (`$(  true;false  )` is named `$(true; false)`, `${| return 3; }` is named `${|return 3; }`), `$'…'` decoded in single quotes, and `$"…"` as `"…"`.
+- `kill $!` of a `( list ) &` job reaches the subshell that runs the list, as in bash, which runs such a job as one process. Only the job's own vproc died: `wait $!` answered at once with its status, the subshell's trap of the signal never ran, and without `end_orphan_jobs` (obash, the engine's default) `( while :; do :; done ) & sleep 1; kill $!` left the loop running for the life of the shell. Now the subshell's trap runs, `kill -STOP $!` and `kill -CONT $!` stop and continue it, and `wait $!` returns the subshell's status. The same holds for a job with redirections (`( list ) >file &`, `( list ) 2>&1 &`) and for a `( … )` that is a subshell's whole body (`( ( list ) ) &`), which bash also runs as one process, but not for a `( … )` after another command (`( :; ( list ) ) &`, `true && ( list ) &`), for which bash forks a second process that the signal does not reach. `kill %1` already reached the subshell; for a job with redirections, `wait` after it now returns the status the subshell's trap exits with, not 143.
+
+## [18.18.6-sami.20261123-214229] - 2026-11-23
+
+### Fixed
+
+- Fixed the embedded shell losing up to 64 KiB written through a zsh multios redirection (`{ ... } >&1 >/dev/null`, `exec >&1 >/dev/null`) by `syswrite`, `sysread -o` or a builtin whose output went out at once: the tee only queued the bytes, the writer counted them as written, and the queue was dropped when the redirection or the run ended. Each write through the tee now ends once every target of the tee has it
+
+## [18.18.6-sami.20261123-173535] - 2026-11-23
+
+### Fixed
+
 - Fixed `execute_shell_streams` holding a runtime thread while a bounded sink was full: its readers now wait for the consumer as the text readers do
-- On Linux, external shell commands and the programs that shell utilities start (`rsync`'s remote shell and `RSYNC_CONNECT_PROG`, `sort --compress-program`, `rg -z`'s decompressors, `sed`'s `s///e`, the locale query of locale-aware utilities) are preferred over the host when the kernel selects individual processes to kill for lack of memory.
-- Fixed the embedded shell keeping a pipe or FIFO open for a moment after it closed it, while its readiness thread still waited on the descriptor (`poll(2)` holds a file open until it returns): a writer that opened the FIFO next could pair with the reader the shell had closed, so what it wrote was lost and the next reader waited for a writer for ever (`{ printf c; sleep 0.2; } > f & read -t 5 x < f` right after another read of `f`). Dropping a descriptor's readiness wait now ends the thread's wait first
-- Fixed the embedded shell's `cmd > fifo &` with a reader of the FIFO under gVisor (GKE Sandbox) before google/gvisor@d6786915: the shell first tried a non-blocking open for writing, and gVisor counted that failed open (`ENXIO`, no reader yet) as a writer for a moment, so a reader opening the FIFO then returned with no writer and read end of file while the real writer waited for a reader for ever. A FIFO opened one way that exists when the open starts now goes to the helper thread at once, before any non-blocking open
-- Fixed the embedded shell's process substitution and large here-documents failing with "File exists" when an earlier process with the same pid left its temp node behind (one killed before its cleanup; pids come round again within minutes on a busy machine): a name already taken moves on to the next
-- Fixed `Process.killTree`, `terminate` and `children` missing descendants under gVisor (GKE Sandbox) for a multi-threaded process caught while it exits: gVisor takes `/proc/<pid>/task` away as the process's leader thread exits, while the process runs on until its last thread does. When `/proc` still shows the process by its start time, the walk now finds its children by their parent pid instead. The walk also finds the children by their parent pid when a thread exits between the thread list and the read of its children, where it used to miss the children the kernel gave to another thread
-- Fixed the embedded shell's `cp -r`, and `mv` of a directory to another file system, on a tree deeper than the open-file limit or than the thread's stack allows. The copy kept each level's directory listing open while it copied the level below, so it failed with "Too many open files" (300 levels under a limit of 32). It also recursed once per level, so a deep tree overflowed the thread's stack and ended the whole process (1,500 levels on a 256 KiB stack). Like GNU cp, it now reads each directory whole before it goes below, and keeps its place on a stack of its own: at 10 or 2,000 levels it holds at most two descriptors at a time, and the moved source is removed with at most three
-- The bash tool's built-in `rsync` now escapes non-ASCII bytes in the file names it prints when the shell's locale is C/POSIX, the way rsync 3.5.1 does; a UTF-8 locale and `--8-bit-output` print them unescaped ([#17401](https://github.com/can1357/oh-my-pi/pull/17401) by [@sjawhar](https://github.com/sjawhar))
-- The bash tool's built-in `df`, `du`, `env`, `fold` and `sort` now read a locale the shell exports in a Docker container with the default security profile, where they reported that the system `locale` utility could not be started
-- The native addon now loads from a directory whose path contains `?`, such as a `HOME`, `PI_NATIVES_DIR` or install directory named that way; the loader opens each `.node` with `process.dlopen`, because Bun's `require` cannot load a module from such a path
-- Fixed a parallel directory walk (`grep()`, `glob()`, `fd()`, ast-grep, edit path recovery, and the shell's `grep -r` and `rg`) that could hang for ever, about once in several thousand walks on a busy machine with 8 or more CPUs: a worker that missed the wakeup for its stop message waited for ever, with the message still queued. A walk now stops by closing its job queue
-- Fixed a walk that its caller dropped before its first worker ran reading freed memory as a path
-- Fixed a panic in the input of an ordered search pool being swallowed, which ended the search early with no error; it now reaches the caller after the outputs before it
-- Fixed the darwin native addons failing to build on a Linux build host: the macOS SDK now comes from the Command Line Tools for Xcode 27.2 package (`MacOSX27.2.sdk`) (by [@sjawhar](https://github.com/sjawhar))
-- Fixed the darwin native addons failing to build on a machine without a warm Bazel repository cache: Apple superseded the pinned Command Line Tools SDK on 2026-10-29 and its download now returns 403, so the macOS SDK is taken from the Xcode 27.2 package (`MacOSX27.2.sdk`) ([#TBD](https://github.com/can1357/oh-my-pi/pull/TBD) by [@sjawhar](https://github.com/sjawhar))
-- The native loader honours `OMP_DOWNLOAD_ROOT` and `OMP_CONFIG_ROOT` when it resolves its natives directory
-- Native git reads the global and system configuration as git does: `GIT_CONFIG_GLOBAL` replaces `~/.gitconfig` and `$XDG_CONFIG_HOME/git/config` (empty means none) and `GIT_CONFIG_NOSYSTEM` skips the system file, so an identity, signing or hooks in a home it was told not to read no longer reach its commits; a `GIT_CONFIG_NOSYSTEM` that is not a boolean is refused with git's message, as git refuses it, instead of reading the system file
-- Native jj reads `JJ_CONFIG` as jj does: a list of TOML files and directories separated by the platform's path separator, and a set but empty value reads no user configuration. A user config that names watchman no longer makes every native jj snapshot fail; it scans without the monitor
-- The addon loader now resolves the natives directory with the same `getNativesDir()` that pi-utils uses (new export `@oh-my-pi/pi-natives/natives-dir`): `PI_NATIVES_DIR`, then `OMP_DOWNLOAD_ROOT`, then `$XDG_CACHE_HOME/omp` on Linux and macOS, then the config root, honouring `PI_CONFIG_DIR`. A grammar omp downloads under XDG, a named profile or `PI_CONFIG_DIR` is now found, where before it was downloaded once and never loaded, and `ast_grep`/`ast_edit` skipped that language saying the grammar could not be downloaded; the addon moves from `$XDG_DATA_HOME/omp/natives` to `$XDG_CACHE_HOME/omp/natives`. The directory is one answer per process, fixed before omp applies `.env` files, so a directory variable a `.env` file sets no longer makes the loader, pi-utils and omp's subprocess workers name different directories, nor a compiled binary load a second copy of the addon. omp's own children that are omp take its answer from a private handoff; the commands the agent runs get `PI_NATIVES_DIR` as omp was started with it. [The natives directory](../../docs/natives-addon-loader-runtime.md#the-natives-directory) has the full rule
-- A compiled binary no longer loads a native addon another build of the same release extracted. It reused any cached `<natives dir>/<version>/<addon>` of the expected size, and every build of a release shares its version, so a build could run another build's native code. The embedded manifest now carries each addon's SHA-256 and a digest of the set, computed when the binary is built; each build extracts into `<natives dir>/<version>-<digest prefix>` and checks the SHA-256 of what it writes. Two builds run in turn keep one copy each instead of extracting one at every switch. Cleanup now removes every addon cache directory no omp process has used for a day, whatever its version, instead of older releases ten minutes after their last use, so an older release run in turn with a newer one also keeps its copy. Cleanup no longer removes a directory a start marked used while cleanup was checking it: it renames the directory away, checks its time again, and renames it back; a start whose addon was not there when it loaded it, though the check before found it, loads it once more (from the directory cleanup put back, or after extracting it again) instead of failing. The temporary file an extraction writes is named with a random UUID, so worker threads of one process no longer share one
-- A Windows npm install no longer loads a staged native addon another install of the same release left. It reused any `<natives dir>/<version>/<addon>` that existed, whatever its bytes. Each leaf package (`@oh-my-pi/pi-natives-<platform>-<arch>`) now records its addons in its `package.json` (`nativeAddons`: each one's size and SHA-256 and the set's digest, computed when the package is generated), and the loader stages them into `<natives dir>/<version>-<digest prefix>`, checks each copy's SHA-256, and replaces a copy of the wrong size. A leaf that records no addons, or records them in another shape, is loaded where it is installed
-- An extracted or staged native addon is synced to disk before it is renamed into place, and its directory after, so a crash cannot leave a file of the right size whose bytes never reached the disk
-- A workspace checkout now notices an addon of its release built from Rust sources other than its own. The native build (`scripts/bazel-natives.ts`, `build-bindings.ts`) records the source files it compiled in `<addon>.sources.json`: under its roots (for a Bazel build, Bazel's own inputs as well: the root `BUILD.bazel`, `MODULE.bazel`, `.bazelrc`, `.bazelversion`, `.bazelignore` and `bazel/`), the files git tracks or would track (in a repository whose top level is the tree; elsewhere, or when git refuses it, listed against a throwaway repository so `.gitignore` still applies), symbolic links as links, never followed, and a FIFO, socket or device by its kind alone, never opened; in each directory a build script scans, the files its `glob()` matches, gitignored or not, and which packages have a `build.rs`; `Cargo.lock` as the build left it when Cargo rewrote it; the checkout that built it, by a random id the first build keeps in its git directory (`omp-checkout-id`, linked into place whole, so builds that start at once agree on it; found through a `.git` that is a link, through a link to a `.git` file, and through a link to a submodule, as git finds the git directory), which a moved or bind-mounted checkout keeps and a new checkout made at the same path lacks; the addon by its size and a whole-second modification time, which Docker layer copies keep; and its profile, features and flags for diagnosis only. Both builders check the sources again before they install anything, so a check that throws leaves the old addon and its record in place. A listed file other than `Cargo.lock` that moved while the build ran, even one put back as it was (an editor's undo, `git stash` and `stash pop`, `touch -r`), or a scanned directory that did (a file added there and removed again), gives a record that reads as other sources until the next build, since the compiler may have read the edit. Every file the build and a load read for this (the sources, each `BUILD.bazel`, the checkout id, the record) goes through one reader that opens only a regular file, without following a link or waiting, and names anything else by its kind, so neither a build nor a start blocks on a FIFO or throws on a file swapped for a link or a socket. A listed regular file that cannot be opened (no permission, no descriptor left), or a listed link whose target cannot be read, stops a build with that error, and a start reads it as no verdict (`unknown`), never as other sources. A workspace load compares the listed files with the checkout, by their sizes, modification and change times and inodes at each start (and each scanned directory's) and by content only when they changed or the judging checkout differs, so an edit whose size and modification time were put back (`touch -r`, a rename over the file) is seen, as git's own stat check sees it. It keeps a verdict only for what its own read of the bytes found, and only when the files still match that after the read, so a file swapped or edited during a start, even one put back as it was, is read again at the next. A build and a start keep a file state or a scanned directory's state only when each time in it is more than two seconds older than their read (git's racy-clean rule), so a same-size edit, or a matching file added to a scanned directory, in the same timestamp tick as that read is seen at the next start on a kernel whose timestamps are coarse (Linux before 6.13); a file or directory changed less than two seconds before a start is read or listed again at the next. A file a build script's glob matches added to its directory, gitignored or not, or a new `build.rs`, reads as other sources, while any other file added after the build (an editor backup, a README, a new test) changes nothing. A file git did not track at build time must keep its bytes, and in the checkout that built the addon must not move or go away; only another checkout may lack it. An addon built from other sources gets the stale-addon notice and the missing-export stubs instead of loading as current. robomp's natives cache carries the record with its addon, and its key now covers `.cargo/`; the Docker build contexts leave out a host's record. Compiled binaries and package installs never read the record
-- Fixed a `git status` that exceeded its deadline leaving a stale `.git/index.lock` behind, which made every later git or jj write in that worktree fail until the lock was deleted by hand ([#13405](https://github.com/can1357/oh-my-pi/pull/13405) by [@sjawhar](https://github.com/sjawhar)).
-- The bash tool's built-in `df`, `du`, `env`, `fold` and `sort` now honour a locale the shell exports through `LOCPATH` instead of falling back to the C locale, so a German locale there gives `sort -n` and `du -h` a decimal comma and a UTF-8 one stops `fold` splitting characters; whether a locale is UTF-8 now comes from its data rather than its name. `sort`, `du` and `df` were compared with GNU coreutils 9.4 runs; `fold` and `env` model coreutils 9.12, newer than the 9.4 available, so their reference is libc's own answer (`locale charmap`) ([#17401](https://github.com/can1357/oh-my-pi/pull/17401) by [@sjawhar](https://github.com/sjawhar))
-- The bash tool's built-in `df`, `du`, `env`, `fold` and `sort` now run in the C locale when one category the shell's locale names is not installed, as GNU coreutils do when `setlocale(LC_ALL, "")` fails, instead of applying the categories that do load: `sort` compares bytes and `sort --debug` reports `failed to set locale`, `du` and `df` group no digits, and `fold` splits multibyte characters; each prints a warning when it cannot read the shell's locale at all. `sort`, `du` and `df` were compared with GNU coreutils 9.4 runs; `fold` and `env` model coreutils 9.12, newer than the 9.4 available, so their reference is libc's own answer (`setlocale` failing, as bash reports it) ([#17401](https://github.com/can1357/oh-my-pi/pull/17401) by [@sjawhar](https://github.com/sjawhar))
-- Fixed `TtyWriter.flushSync()` and `stop()` sometimes waiting out their whole timeout after the queued output had already been written ([#13794](https://github.com/can1357/oh-my-pi/pull/13794) by [@sjawhar](https://github.com/sjawhar)).
-- Fixed `TtyWriter.stop()` occasionally hanging forever when the queue had already drained ([#13794](https://github.com/can1357/oh-my-pi/pull/13794) by [@sjawhar](https://github.com/sjawhar)).
-- A walk of a host directory that does not follow symlinks (`grep()`, `grep -r`, `rg`, `find -delete` without `-L`, `ast-grep` and `astGrep`/`astEdit` without following links) no longer reads, rewrites or deletes a file through a symlink swapped in after the walk listed it: the file is reached below the walk's own open root, and a swapped directory makes that file's read, write or removal fail instead of reaching outside the tree
-- `find -delete` reports a failed removal as GNU find does (`find: cannot delete 'path': reason`, exit status 1), and `find . -delete` keeps `.` without an error
-- Fixed `omp worktree clear` deleting the registration of a locked worktree whose checkout it could not see, such as one on a disk mounted only on another machine; like `git worktree prune`, it now keeps locked registrations, and treats a dangling link where a checkout's `.git` or the `locked` file was as something there
-- On a shell running on a single-threaded runtime (the Windows fallback when no worker thread can start), a pipe or `$(…)` on a builtin's input or output no longer ends `grep`, `rg` (also with `--line-buffered`) or `find -help`/`-version` with `internal error`, loses every utility's `--help`, `--version` and usage errors, or breaks `ps`/`pgrep`/`pkill`/`pidwait -t` given a descriptor or virtual path
-- Under gVisor releases before 20261109.0 (GKE Sandbox among them), which follow a symlink to a directory despite `O_NOFOLLOW` when `O_DIRECTORY` is set, such a walk and `readFileBeneath()` no longer enter a directory swapped for a symlink, or a symlink on the way to the file: unless the kernel was seen refusing such a link (probed once per process on `/proc/self`), each directory the walk opens is opened with `O_NOFOLLOW` and without `O_DIRECTORY`, which gVisor honours, and refused unless `fstat` shows a directory
-- Under those gVisor releases, the bash tool's `rm -r` no longer deletes files outside the tree it removes through a directory swapped for a symlink while it runs: it enters, and lists for `-i`, only the directory it found at the name, by device and inode, and reports any other as `Not a directory`
-- `find` without `-L` or `-H` no longer walks, or deletes below, a symlink put in place of its starting point after find checked it, on any kernel: the starting point opens without following a symlink there, unless it ends in a slash (`find root/`), which follows a symlink in the check and the open alike, as GNU `find -P root/` does
-- The bash tool's `rm -r` no longer empties the target of a symlink put in place of its operand after rm checked it, on any kernel: the operand opens without following a symlink, as the directory `lstat` found, and any other is reported as `Not a directory`
-- Under gVisor releases before 20261109.0, `mv` of a directory across filesystems no longer deletes files outside the moved tree through a directory swapped for a symlink: it removes the copied source, and a directory it replaces, with `rm -r`'s walk
-- The bash tool's `mv` of a directory into a directory that holds a regular file or a symlink of the same name is refused as GNU mv refuses it (`cannot overwrite non-directory`, exit status 1): across filesystems it deleted that file or link and copied the directory in its place
+- A background command whose redirection open waits no longer takes a descriptor its own redirections close or replace before anything reads it (`4<&-`, `4< file`, `4>&1`): when that descriptor was a process substitution, the shell's own `read` of it found nothing until the command ended, where bash reads the line at once.
+- A background command whose redirection open waits for a FIFO's other end, and whose later redirection is bad (a dup of a closed fd such as `3<&9` or `3< /dev/fd/9`, or a target that expands to two words), no longer leaves the FIFO's reader waiting for ever: the child opens the FIFO and then fails that redirection, as bash's child does. The shell refused it before the child existed, so the FIFO was never opened.
+- An empty word used as a file name (`cat < ""`, `exec 3< ""`, `echo x > ""`, `. ""`) now fails with `No such file or directory`, as bash and zsh do, instead of naming the working directory; `<& ""` and `>& ""` are a bad file descriptor, bash's `cd ""` is `null directory` and `history -r ""` is `empty filename`, as in bash 5.3; in zsh mode `exec ""`, `""` and a directory on `$PATH` are `permission denied` (126).
+- The bash and zsh shells' own reads of a process substitution or coprocess pipe that a program also holds take the next bytes, as bash's shell and its children read one pipe: `exec 4< <(…); prog <&4 & read v <&4` no longer waits for `prog` to end before it sees the bytes `prog` left unread. This needs a second read description of the pipe: Linux opens one through `/proc`, and macOS makes the pipe as a FIFO in the temporary directory. Where neither works (Linux without `/proc`, macOS when the FIFO cannot be made) and on Windows, the earlier behaviour stays.
 - The bash tool's `mv` takes a symlink at the destination's name as a destination, also one that points nowhere, as GNU mv does: `--backup` moves the link aside and moves, `-n` and `--update=none` keep it, `-i` asks about it, and `-u` compares the link's own time, where each acted as if nothing were there; with two operands, `mv -b dir file` backs the file or link up and moves, where it was refused. `-u` compares the source's own time too, and only for a source that is not a directory, as GNU does: a directory moved onto a newer non-directory is refused, and one moved onto a newer directory is no longer skipped, so it replaces an empty one and fails, with status 1, on one that is not empty. A source that is the destination's simple backup (`mv -b dest~ dest`, `cp -b dest~ dest`, or `./dest~`) is refused by `mv` and `cp` in every backup mode but `numbered` (`backing up 'dest' might destroy source`), as GNU refuses it, also where the filesystem reports no file identities: under `existing`, the default of `-b`, `mv` renamed the backup over the source and the source's contents were lost when `dest` was a symlink that points nowhere, and `cp` copied when a numbered backup was there
 - The bash tool's `mv`, `cp` and `ln` with `--backup=numbered` or `--backup=existing` number a backup one past the highest `name.~N~` in the directory, as GNU does, whatever that entry is: a symlink that points nowhere at `name.~1~` was taken as free and replaced by the backup, a gap (`name.~1~` and `name.~3~`) gave `name.~2~` where GNU gives `name.~4~`, and `existing` numbered only when `name.~1~` existed. A numbered name longer than GNU's limit for the directory (one byte under its `NAME_MAX`) gives way to the name with `~`, cut to fit, as GNU's does; when an entry already holds that `~` name, `mv` and `cp` refuse the backup (`cannot backup 'D': File exists`, status 1), as GNU's do, where they replaced it, losing the source's contents when the entry was the source (`mv --backup=numbered D~ D`) and the old contents when it was the destination itself (`E` ending in `~`, whose `~` name is `E`); `ln` replaces such an entry, as GNU ln does. A backup whose name is the destination itself is refused in every mode by all three (`cannot backup 'E': File exists`). A backup whose entry is the source's own is refused by all three (`backing up 'D' might destroy source`), and so is one whose entry the source leads to where it is followed (`cp` without `-P`, `-d` or `-a`, and under `-R` only with `-L` or `-H`; `ln -L`): each symbolic link its last name leads to in turn, or the file it resolves to; a link in a directory part of its path is not checked, and GNU loses that link too. Entries are compared as gnulib's `same_nameat` compares them, by name and directory, except that the directories are read with `stat`, following a symbolic link to a directory as the rename does, where gnulib uses `lstat`; where names fold (a case-insensitive filesystem), a file with one link is one entry under both names (`DEST~` and `dest~`). With nothing at the backup name no entry is replaced, so `ln -s -b dest~ dest` with no `dest~` links and backs up, as GNU ln does. Another hard link of the source is another entry: the backup replaces it and the source stays, as in GNU, where `cp` refused it before these changes and the new checks of `mv` and `ln` refused it too. `cp` backs up a destination that is another link of the source's own file by renaming it, as GNU does, where it copied the destination through the backup name: that emptied all three links in `ln a dest; ln a dest~; cp -b a dest`, and wrote into the file a symbolic link `dest~` named. Where the backup name is another link of the destination's own file, GNU's rename does nothing and its create of the destination finds it there, and `cp` now does what GNU does, before anything changes: it fails where it creates a regular file, also under `-f`, `--remove-destination` and `--attributes-only` (`cannot create regular file 'dest': File exists`), or under `-R` a FIFO or device (`cannot create fifo`, `cannot create special file`), where it lost the old contents; a hard link (`-l`) fails without `-f` or `-i`, and a symbolic link (`-s`) and a copied link without `-f`, with GNU's messages (`cannot create hard link 'dest' to 'a'`, `cannot create symbolic link`), and with them replace the destination, the backup name keeping the old contents. A destination that is the source's own entry (`cp -fb a a`) is backed up as GNU backs it up, by a copy of the source in the current mode, after which there is nothing else to copy, and only where the two names are the same string, as in GNU, which compares them as strings and not as paths (`cp -fb a ./a`, `cp -fb <dir>/a a` and `cp -fb d//a d/a` are the same file, where `cp` made a backup; `cp -fb l ./l`, `l` a link, fails as GNU's does, `cannot open 'l' for reading`, after `-i` asks and `-u` compares, as GNU's do, where it failed first): `-l` makes the backup another link of the source's file, reading the backup name with `lstat` as GNU does (a link `a~ -> a` is replaced, where `cp` kept it), `-s` makes it a symbolic link to the source and keeps `a` (where `cp` made `a` a link to itself), refused for a relative source outside the current directory (`d/a~: can make relative symbolic links only in current directory`, where `cp` made a link that pointed nowhere) and compared by the backup name's own `lstat`, so a link `a~ -> a` is replaced, a link read as a link (`-P`) is copied as a link, a followed link copies the file it leads to (where `cp` lost the link `l` to the backup and failed), `--attributes-only` makes an empty backup or keeps the one there, and a data copy is written into a regular file at the backup name, keeping its mode and its other hard links and needing no write permission on the directory, creates the backup exclusively (`O_EXCL`) with the source's mode, removes and creates again (exclusively) a file it cannot open for writing, and refuses a dangling link at the backup name (`not writing through dangling symlink`) and one that leads to a directory; every mode refuses a directory at the backup name (GNU 9.7's message), `-p` gives the backup the source's attributes (a link copied as a link takes the link's own times, and one made by `-s` the source's, where `cp` gave both the current time), `-v` reports it (`'a' -> 'a~'`), and the errors are GNU's (`cannot create regular file 'a~'`, `cannot remove 'a~'`, `cannot create hard link 'a~' to 'a'`, `cannot create symbolic link`, and `cannot stat 'a~'` where a link's target cannot be read, where `cp` said the link pointed nowhere). GNU makes this backup by turning `cp -fb a a` into a copy of `a` to `a~`, and only where `stat` reads `a` as a regular file, so `-i` asks only about an `a~` that `stat` reads (`overwrite 'a~'?`; a link to nothing there is not asked about) and `-u` compares `a` with what `a~` leads to, and `cp` now does the same, where `cp -i -fb a a` said the same file and `cp -u -fb a a` compared `a` with itself and made nothing. It is refused as GNU refuses it where the backup name is the source's own file (`'a' and 'a~' are the same file`), and so is a FIFO, a device or a link to nothing read as a link that is its own destination, before `-i` asks or `-u` compares (`'p' and 'p' are the same file`), where `cp` read the FIFO and waited for a writer, and later asked about `p~` first and let `-u` skip it; another link of a FIFO is another entry and is backed up as any destination is. `-l` asks under `-i` about a destination that is already the source's file and then does nothing, as GNU does, a FIFO that is its own destination included, where it did nothing without asking. Without `-f`, `cp` makes no such backup, as GNU makes none: `-l` does nothing, `cp -b l l` cannot open the source (GNU renames it to the backup name and back), and the others are the same file. `--attributes-only` makes a backup, as GNU does, where `cp` made none. `cp` compares the source it opens with the one it read before the backup, as GNU does, before it clones or creates anything (`--reflink=always`, and every copy on macOS, cloned by path first and copied the old destination there), and fails where they differ (`skipping file 'x', as it was replaced while being copied`); a clone by path also reads the path again just before it, and where that no longer names the file opened, `always` fails as above and `auto` copies the file opened, as GNU, cloning from its descriptor, does. `cp -P -b x dest`, where `x` is a symbolic link to `dest~`, backs up over `dest~`, as GNU does, where `cp` refused it before these changes. Where these refusals differ from GNU 9.4 and 9.7, GNU loses data, and the difference is deliberate: `ln -b dest~ dest` and the numbered `~` case exit 0 with the source's contents lost (GNU ln renames the destination over its backup name with a plain `renameat` in `ln.c`, and checks no source), and so does `ln -s -b dest~ dest` where `dest~` holds a file; `mv -b dest~ dest`, where `dest~` is a symlink, exits 0 and loses the link; `cp -b x dest` and `ln -L -b x dest`, where `x` is a symlink to `dest~`, lose `dest~`'s contents (`cp` then fails, `ln` exits 0), and where `x -> dest~ -> a` GNU's `cp` loses the link `dest~` and then fails, and its `ln -L` loses it and links `dest` to the old contents; where names fold, GNU's `mv`, `cp` and `ln` lose `DEST~` in `-b DEST~ dest` (`cp` then fails); GNU's `cp -fb a a` with `a~` a symbolic link to another file writes through it, losing that file's contents (also after `-i` and `-u`), where here the link is replaced, so in a directory the user cannot write that backup fails here; and onto `E`, GNU's `mv -b` and `ln` exit 0 with the old contents lost, while GNU's `cp` keeps `E` but says `cannot create regular file 'E': File exists`. Where names fold and the source has another link, no name or identity tells the entries apart: the backup replaces the source's entry, as GNU's does, and its contents stay in the other link; `mv` and `ln` then move or link the old contents, as GNU's do, and `cp` fails as GNU's does, leaving the old contents at the backup name, where GNU renames them back. Where the directory cannot be listed, `existing` makes a simple backup, as GNU does, and `numbered` takes the first `name.~N~` no entry holds (GNU 9.4 and 9.7's `mv` and `cp` retry `name.~1~` without end there, which gnulib fe173e9544 changes to a failure, and its `ln` replaces it); after a listing that ends early with an error, the numbered name is confirmed free by `lstat`, though an entry made between that check and the rename is replaced, as after a complete listing. An empty suffix (`-S ''`, or an empty `SIMPLE_BACKUP_SUFFIX`) is `~`, as GNU takes it: `mv` and `cp` named the backup after the file and lost it, and `ln` failed with `File exists` and kept it; and `ln` reads `VERSION_CONTROL` and `SIMPLE_BACKUP_SUFFIX` from the shell, as `cp` and `mv` do, where it read the host process's environment
 - The bash tool's `cp --remove-destination` no longer deletes a source that is its own destination: it decides whether the two are the same file, reading the destination with `lstat`, before it backs up or removes anything, as GNU does, where it removed the destination first and then could not open the source. `cp --remove-destination a ./a`, `a .`, `<dir>/a a`, `d//a d/a` and `d/./a d/a`, also with `-f`, `-s` or `-b`, are the same file and keep `a`, `-l` there does nothing, and a link `l` stays in `-P l ./l` (the same file) and `-b l ./l` (`cannot open 'l' for reading`). Another hard link of the source in another entry, or a symbolic link at the destination, is removed and replaced, as GNU does, and `cp --remove-destination -b a b`, `b` another link of `a`, backs `b` up to `b~` and copies, where it failed with `cannot backup 'b'`. GNU's `cp --remove-destination l ./l` and `l l`, `l` a link it follows, remove `l` and then cannot open it; here they fail with the same message, and `l` stays
@@ -113,11 +715,6 @@
 - The bash tool's `cp -u` compares in every mode, as GNU's does: with `-l`, `-s`, `--attributes-only` and `-R`, a destination that is not older than the source is kept and nothing is done, where `cp -u -l -f a b`, `cp -u -s -f a b` and `cp -R -u -l -f s t` replaced it with a link and `cp -u --attributes-only a b` copied the data into it, and `-i` asks only after `-u` compared, where `cp -u -l -i a b` replaced `b` without asking
 - The bash tool's `cp` removes an existing destination before it writes the copy where GNU does: with `-a`, `-d` or `--preserve=links` when the destination has another link, and with `-R`, `-P` or `-a` when the source is not a regular file (a FIFO or a device with `--copy-contents`, a symbolic link). The destination's other links, and a file a link there leads to, keep their data, where `cp -a a b`, `b` another link of `c`, wrote into `c`, and `cp -R --copy-contents` of a FIFO or `/dev/null` wrote through a link at the destination
 - The bash tool's `cp --attributes-only` copies no data in any case, as GNU's does: with `--remove-destination` it removes the destination and leaves an empty file with the source's attributes (also for `cp --attributes-only --remove-destination -fb a a`, at `a~`), where it copied the data; through a source link it follows it makes the destination, where it refused with `Source file is a non regular file`; and onto a followed source link that is its own destination with a backup, it fails with `cannot open 'l' for reading` as a copy does, where it said `'l' and 'l' are the same file`. Also as GNU's: `cp -R -u -b l l`, `l` a link, says `'l' and 'l' are the same file` before `-u` compares, where it exited 0, and `cp -l -i l a`, `l` a link to `a`, asks before it does nothing
-- The bash tool's `find` and `fd`, `listWorkspace()`, and `grep()` with a match limit, over a tree more than 64 directories deep, no longer look every component of a directory's path up again for each directory below the 64th, which made such a walk take time quadratic in its depth where each lookup is slow, as under gVisor (`find` over 2,000 levels took 97 seconds there): each directory now opens relative to its parent, and a parent the walk returns to opens through its child's `..`, or below the walk's root once the walk enters one of its subdirectories, either way only with the device and inode it had (a directory made after that one was removed can get the same inode number, and is then taken in its place)
-- Fixed writes by the bash tool's shell and its built-in utilities to a full pipe, FIFO or terminal waiting in the kernel on a thread that the rest of the shell needs, so that nothing else on that thread ran until the reader made room. Under gVisor (GKE Sandbox) a pipe reports room with one byte free, and a write of at most 4 KiB then waited until all of it fitted; on any system a status line or a utility's help text written to a full output pipe could do the same. These writes no longer wait on those threads on any platform: on Linux a pipe is written through a non-blocking reopen of it, and every other such write (macOS pipes and terminals, terminals and sockets elsewhere, and on Windows every descriptor that is not a regular file, a console on fd 1 or 2 included) goes to a writer thread of the descriptor's own or to the blocking pool; a write whose descriptor cannot be duplicated fails with that error and never waits on those threads. Only the Windows console opened as the shell's terminal (zsh's `SHTTY`, which the line editor and the job notices use) or as `/dev/tty`, a `ConsoleFile`, is still written with a synchronous `WriteFile` on the engine thread
-- Fixed zsh `multios` (a command with two `>` targets, such as `cmd >a >b`) losing or reordering output when two writers shared it, such as a background program and a builtin, or a duplicated descriptor, while a target was slow: one writer's bytes could be skipped or reordered, a short write by the shell itself could be split by another writer's, and a writer could stay waiting after the target had room. The shell's tee now queues each write, sends the writes to every target in order, keeps whole a write of up to 4 KiB that the shell itself makes (a builtin's output, a diagnostic), and wakes every writer that waits on it. A program's output still reaches the tee in chunks of up to 64 KiB that the shell reads from the program's pipe, so a line of it can still be split by another writer's while a target is slow
-- The bash and zsh shells' own reads of a process substitution or coprocess pipe that a program also holds take the next bytes, as bash's shell and its children read one pipe: `exec 4< <(…); prog <&4 & read v <&4` no longer waits for `prog` to end before it sees the bytes `prog` left unread. This needs a second read description of the pipe: Linux opens one through `/proc`, and macOS makes the pipe as a FIFO in the temporary directory. Where neither works (Linux without `/proc`, macOS when the FIFO cannot be made) and on Windows, the earlier behaviour stays.
-- On Linux under gVisor, the bash and zsh shells no longer spin a CPU while they feed a slow reader through their pump (a process substitution, a here-document, a pipe the bash tool mirrors as a pipe stream): a write the pipe cannot take now is made by a thread of the pipe's own, which the kernel wakes once the write fits, where the pump retried it each time the pipe had room for any byte.
 - Such a walk keeps walking the subdirectories of a parent whose read permission is taken away while the walk is below it, as the open through the parent's handle did: on Linux the parent opens again search-only (`O_PATH`), which needs only its search permission; elsewhere, and when that open fails too, each subdirectory not entered is reported with an error that names the parent, where it named the subdirectory
 - The bash tool's `cp` reads its options as GNU cp does: `-P`, `-L` or `-H` after `-a` or `-d` changes only how links are followed and keeps the rest of `-a`/`-d`; `-n` is `--update=none`; the last of `-u` and `--update=WHEN`, and of `--backup=CONTROL`, decides; `-l`, `-s`, `--attributes-only` and `--copy-contents` no longer replace each other (`-l` with `-s` is refused); `-T` with `-t`, and a backup with `-n` or `--update=none-fail`, are refused with GNU's messages; `--copy-contents` applies only with `-R`; `--sparse=never` turns `--reflink=auto` off
 - The bash tool's `cp` decides an existing destination as GNU does: `-n` and `--update=none` keep it before the same-file check; a directory there takes no non-directory once `-u` compared and `-i` asked, unless a backup is asked for, and a non-directory in a directory's way is backed up when one is; `--attributes-only` asks under `-i` and makes a link or a special file as a copy does; a link into a directory it cannot search gives `cannot stat`; a special file is made again without removing what is there first under `-L`/`-H`; a copied link replaces any destination that is not a directory (a FIFO, socket or device too), saying `removed` under `-v`; a file copied from a FIFO or a device gets the source's permissions; with `-p` and kin, a file written through a link at the destination gets the attributes on the link's target
@@ -132,34 +729,98 @@
 - The bash tool's `cp` makes a new file as GNU cp does: with the source's permission bits, less its group and other bits while `-p` or `--preserve=ownership` may still change its owner, and its final mode is set after its owner, where it was readable by the group and others of the user running cp while it copied. A file made through a symbolic link that led nowhere (`POSIXLY_CORRECT`) gets the mode and owner a new file gets. A non-directory over a directory is refused with GNU's message after `-n`, `-i` and `-u`, also in a tree, where `-a` dropped the failure; with a backup the directory keeps its name.
 - The bash tool's `cp` sets the owner, mode, times and extended attributes of a file it copied, cloned (`--reflink`) or opened under `--attributes-only` through that file's own descriptor, as GNU's `fchown`, `fchmod`, `futimens` and `fsetxattr` do, where it set them by name: a name replaced with a link after the copy wrote the file sent them to the link's target. Under `--attributes-only`, `-n` and `-i` decide first, so what they keep is kept. A new file made where a link was gets its final mode. Copying a tree with hard links onto its own earlier copy with `-a -f` exits 0, as GNU's does, where it failed with `cannot create hard link ... File exists`.
 - The bash tool's `mv -i` answered no prints GNU's prompt alone, where it printed `mv: ` after it; `mv -T` of a non-directory onto a directory names the source in its refusal, as GNU 9.7's does; and `mv -v` across filesystems says what GNU's does: `copied 'a' -> 'b'` (with its backup, if any) and `removed 'a'` for a file; `created directory`, `copied` and rm's `removed` lines for a directory, whose entries are copied in GNU's order (by inode number), where it said `renamed` for each.
-- `break` and `continue` in a forked pipeline element, a command or process substitution or a background simple command now act as bash and zsh run them: inside a loop they end that child without the `only meaningful in a loop` message (bash: a simple command, `$( )` and `<( )`; zsh: every fork), a count reaches loops past `eval`, and outside a loop the message is printed under the command's redirections, before its count is read, without dropping the rest of a `${ ;}` or `lastpipe` stage
-- A pipeline element or background job that is a simple command with a `$( )`, backtick or `<( )` word is run as the simple command it is: it keeps bash's loop level (a `break` there ends only it), a builtin or external pipeline element's words see its parent's `$BASH_SUBSHELL`, and a `jobs` element keeps the job list
-- A pipeline element that runs a function or a builtin is one subshell level down once its words are expanded, as in bash: a function, `eval` or `.` element (`f | cat`, `eval 'echo $BASH_SUBSHELL' | cat`) prints one more than its parent's `$BASH_SUBSHELL`, which it printed as its parent's; a substitution in its words is not raised with it
-- The elements of a background pipeline (`f | cat &`, `{ …; } | cat &`, `( … ) | cat &`) are one subshell level down, as bash and zsh fork each element of an async pipeline once, not two; and zsh counts every pipeline element it forks (`$ZSH_SUBSHELL` is 1 in `echo $ZSH_SUBSHELL | cat`), a simple command too
-- In bash mode a timed `( … )` job is one subshell level down, not two (`time ( echo $BASH_SUBSHELL ) &` prints 1), as bash forks the `( … )` once, as the job; and an and-or job that starts with a `( … )` is two down, not one (`( echo $BASH_SUBSHELL ) && : &` prints 2), as bash forks the whole list and then the `( … )`. zsh's counts, which differ in both, stay as they were
-- A fatal error (an unset `${x?}`, `set -u`) in a pipeline element or background command of a `-c` string exits as bash's does: 127 from the command's own words, from a function it runs, from the own redirection of a compound that is the whole element or job (a timed one too: `time { :; } 2>"$w" &`) and from a negated job (`! f &`), when the shell that forked it would reach the command loop too; 1 from a builtin it runs (`eval`, `.`), a subshell, a list inside a compound element or a substitution, from the own redirection of a compound that is only the first command of a job's and-or list (`{ :; } 2>"$w" && : &`, timed or not), and from an element forked inside one of them (`x=$(f | cat)`, `( f | cat )`)
-- `Process.terminate()` on Linux no longer leaves running a child that a process of a tree in a process group of its own (`ptree.spawn` with `detached`) forks while the tree is being read: each wave stops that tree, top-down, before it reads it and resumes it once signalled, so that child is signalled with its parent instead of outliving it under init (an aborted `ptree.spawn` command could keep its output pipe open until such a child ended). A tree in the caller's own process group is not stopped and keeps the walk and its race as before: on gVisor before google/gvisor 553528ee a stopped member of the caller's group brings SIGHUP to the caller as another member is reaped. A stopped process that blocks the wave's signal is let run, one step at a time, until it unblocks it, so a child it forks in that window is read too: dash blocks every signal around each vfork, and `sh -c 'sleep 30'` stopped there used to leave `sleep` running. Stepping one process ends once it has slept or run for 100 ms, so a process that blocks the signal and runs or sleeps longer than that before it forks still leaves its child running, and one that waits for the signal with it blocked (tini, a `sigwaitinfo` or signalfd reader) sleeps those 100 ms in the polite wave; the time a process waits for a CPU does not count, so a loaded machine ends no step early, and the steps of one process end after 5 s in all; a call with no grace period (`gracefulMs` below 0) steps no process; where the system shows no signal masks (gVisor) a stopped process is not stepped, so one stopped while it blocks the signal forks on after the wave resumes it, and those children outlive the termination unless `group` ends them: `fork` in glibc 2.41 and later blocks every signal around its `clone`, so a forking process stopped in that window makes one more child. The walk holds a pidfd for each process it reads, and a child whose pidfd cannot be opened (out of descriptors) is not read. Each level of the tree waits until its processes have stopped: one that can run up to 5 s, since it stops the next time it runs, so a fork it was making has returned and its child is read; one asleep in the kernel (a vfork parent waiting for its child, a read of a disk) or traced up to 100 ms. One that has not stopped by then is read as it runs: a process the scheduler does not run within 5 s can complete a fork it was making, and that child outlives a termination without `group`. An abort signal that fires ends these waits and the steps at once: each process is read as it runs, and the wave's signal is still sent. A cancelled call also gives the tree no grace: its hard wave follows the polite one at once, so a child that would have exited on the SIGTERM within `gracefulMs` now dies of the SIGKILL instead.
-- `Process.terminate()` sends its polite wave even when its abort signal has already fired, and an abort signal that fires before or during the grace period no longer skips the hard wave: it goes out at once, so a process that ignores TERM does not outlive the cancelled call, which then fails with the abort without waiting for the exits. Its hard wave also kills every process the polite wave signalled that still runs, and the tree under it: a child that ignores TERM, or was stopped, no longer outlives its parent's TERM under init, nor do the children it forked since. A process that was stopped before the walk is left stopped, not resumed. Without `group`, a process that forks during the grace period and then exits (in a TERM handler, say) still leaves its child out of reach: the child moves to the nearest subreaper or to init before the hard wave reads the tree. A caller that needs that child ended runs the command in a process group of its own (`group`, below), or under a subreaper (`ptree.spawn` with `subreaper: true`)
-- `Process.terminate()` with `group` (`ptree.spawn` with `detached`) waits, through its grace period and its hard wave, until no process of the group is left, and sends the group its KILL again on each 50 ms tick while one is (a group whose members cannot be read counts as alive): a member that left the tree before the walk, or that a process of the tree forked during the grace period and then left, no longer outlives the termination under init. The grace period now runs in full while any member of the group ignores TERM, and the call returns `false` if a member is still running at the end of the hard wave's wait
-- `Process.terminate()` reads a process whose name is not UTF-8 (the kernel cuts a name at 15 bytes, inside a character too, and writes it into `/proc/<pid>/stat` and `status` unescaped): one such process anywhere on the machine no longer makes the group wait read every group as alive (group-mode `terminate` waited its whole bound and returned `false`), a child with such a name is pinned and ended like any other, and its stopped state and blocked signals read right
-- External commands a shell starts on Linux with glibc no longer start with signals 32 and 33 ignored when the shell does not ignore them. Where `posix_spawn` does not use `clone3` (glibc before 2.38, or a seccomp profile that answers `clone3` with `ENOSYS`), glibc sets these two, its own signals, to `SIG_IGN` in the child before the exec, so `kill -s 33` could not end such a command; bash leaves them at their default. A shell program (`obash`) on glibc 2.34 or later that was started with them ignored passes that on, as bash does. This addon is the exception: it loads into a process that already runs threads, where glibc has replaced an inherited ignore of 33 with its own handler, so its commands get 33 at the default. On glibc 2.33 or older, glibc replaces both before any other code runs, so the commands of `obash` and of this addon get both at the default.
-- The bash tool's `ps -M` lists a thread whose name is not UTF-8 (the kernel cuts a name at 15 bytes, inside a character too, and writes it into the thread's `/proc/<pid>/task/<tid>/stat` unescaped; a process's threads take its name); it left such a thread out, so a process of such a name had no thread lines. The end of a `locale` utility's process group counts a member whose main thread exited while another of its threads runs as live whatever its name, where a name that is not UTF-8 made it read as gone, so the end could stop while that thread ran. Both now read those files as bytes.
-- `rm -f` now ignores only a name that names no file, as GNU rm does (an entry already gone, a path through a non-directory, or a name the filesystem rejects: ENOENT, ENOTDIR, EINVAL, EILSEQ), and reports every other error with exit status 1: a directory it cannot open or list (for want of a file descriptor, say) is named with that reason instead of being skipped and a directory above it reported as not empty, and an operand in a directory it may not search is reported instead of ignored. Without `-f` such an operand is reported with its own reason instead of "No such file or directory", and messages no longer end with ` (os error N)`
-- `time` prints its report when its command leaves it by a jump, as bash does: a fatal expansion error (`( time echo ${x:?u} )`, `time cmd ${x:?u} &`, `set -u`, `$(( 1 / 0 ))`, also inside an array subscript's text), `exit`, `set -e` (also after an ERR trap), and `break` and `continue` (also from inside `eval`). Nested `time`s each report, innermost first, and the report comes before the EXIT trap runs. The report goes through the redirections in effect at the jump (`( time { exit 3; } 2>err )` writes it into `err`), except those of an `eval` or `.` the jump passes, which are undone first; while a function runs, `set -e` keeps those of the innermost `eval` or `.`, and `exit` keeps them all when an EXIT trap is set, so the report and the trap go through them (`f() { time eval '{ false; } 2>err'; }` under `set -e` reports into `err`). In a script's own commands (not under `-c`, `eval`, `.`, a trap action or a command or process substitution, nor in a child started inside one) an expansion error or a failed assignment undoes every redirection first, as bash's `top_level_cleanup` does, so `( time { echo ${x:?u}; } 2>err )` reports into `err` under `-c` and on the shell's stderr in a script. The error message goes through them either way (`( { echo ${x:?u}; } 2>/dev/null )` prints nothing). `return` and `exec` still give no report, as in bash, nor does a builtin that a `SIGPIPE` ends. An arithmetic subscript error (`a[1/0]=v`) reports only a script's own `time`s, none started in a `-c` string, `eval`, `.`, trap action or command or process substitution (or in a child started inside one), and a `time` that goes on after such an error reports its own times. `break` or `continue` run by `eval` outside every loop no longer ends the `eval`. An EXIT trap that is running counts as none, also in a subshell or a command substitution, until its action sets one again, so an `exit` in it undoes those redirections too. When `set -e`, a fatal expansion error, a posix special builtin's error or `break` with a bad count leaves a function, the EXIT trap runs outside it once bash's function context is gone (bash resets it, or each `eval`, `.`, `-c` string or command substitution the jump passes pops the functions called inside it), so `set -e` in the trap undoes them as well. `break` or `continue` with a count that is not a number undoes every redirection first, and only a script's own `time`s report. A posix shell's exit on a special builtin's error is `set -e`'s. Under `set -e`, an error bash reports with `report_error` (a readonly variable assigned, `set -u`, `${x:?}`, a bad array subscript, a list assigned to an array element (also `declare a[0]=(1)`), an associative array's element without a key or with an empty one, an invalid variable name, a `failglob` miss, a file `.` cannot read) exits the shell at once with no report, as bash does, also in `let`, `(( ))`, `read`, `printf -v`, `export`, `declare`, `local`, `.` and inside a condition, but not in an `eval`, `.` or builtin run through `command` (`command builtin export` too) that a condition runs; `builtin .` and `builtin eval` keep it. A discarded command (a failed assignment, an arithmetic subscript error, a `failglob` miss) in a subshell or a command substitution, also inside an `eval` or `.` there, now ends it and runs its EXIT trap, as bash does. That trap, and one a fatal error or `break` with a bad count runs, sees the functions bash leaves running (`FUNCNAME`, their locals and `$#`): each `eval`, `.`, trap action, command or process substitution or `-c` string the jump leaves ends the functions called inside it, and after an arithmetic subscript error, an integer variable's bad value (`local -i n; n=1/0`), `break` with a bad count, a function past `FUNCNEST` or an error in a script's own commands none runs, not even one the shell a subshell forked from was running. An integer variable's bad value in an assignment discards the command also in posix mode, as in bash.
-- A command substitution lists the jobs bash 5.3 lists: in a shell that is not interactive it drops each finished job but the one `$!` names, keeping those a SIGINT, SIGTERM or SIGPIPE killed, and those a signal the shell ignores with `trap '' SIG` killed (by how the job ended, not its status: one that exited 130, 141 or 143 goes), as bash does before it runs the substitution's first command. A `( … )`, background job or pipeline stage of a `-c` shell drops its own finished jobs first, every one and `$!`'s too, as it expands a command or process substitution, and a command substitution's own process every one but `$!`'s, as bash does when it parses the substitution again there: `( …; x=$(jobs); jobs )` listed the finished jobs twice where bash lists none. In posix mode such a fork drops every one but `$!`'s, and a posix `-c` shell each one a signal killed but `$!`'s; a script file's shell and its forks drop none there, as bash's do. Where bash's job list is frozen (the last stage of a `lastpipe` pipeline, a function substitution `${ …; }`, a trap run with the list frozen, and any subshell, pipeline stage, background job or substitution forked from one of those) it drops none. `$(jobs)` with two finished jobs listed both, and a loop that waits for `$(jobs -p | wc -l)` to fall below a limit never ended. A dropped job keeps its status for `wait PID` there, `$!`'s too: `( …; x=$(wait $!) )` said `not a child of this shell`. `wait PID` or `wait %N` in a command or process substitution of a finished job it took from its shell returns that job's status, where it said `not a child of this shell`. A process substitution lists the same jobs: `cat <(jobs)` listed none, and in a `( … )` it listed `$!`'s job.
-- A fork started where bash keeps its job list frozen (the last stage of a `lastpipe` pipeline, a function substitution `${ …; }`, a trap run with the list frozen) keeps that freeze for its whole life, as bash's fork keeps `jobs_list_frozen`: a command or process substitution, `( … )`, `{ …; } &` group or pipeline stage started there deletes no job after `wait`, `wait PID`, `wait %N`, `disown`, `kill` and `wait`, or a `CHLD` trap, so its `jobs` lists them; `wait -n` returns 127 at once under `lastpipe` and takes and marks a finished job under `${ …; }`. The innermost freeze counts (`wait -n` in a function substitution inside a `lastpipe` stage takes a job). While no job may be deleted, each foreground command forked (an external, a `( … )`, a pipeline) keeps its job number, so `y=${ /bin/true; /bin/true; sleep 1 & jobs; }` shows `[3]+`. A function substitution marks the finished jobs it reports, and the first clean-up after it deletes them. A plain `wait` there marks the finished jobs it forgets, as bash does, so a later `jobs -n` no longer lists them.
-- `time ( … )` times the subshell inside its fork, as bash does: the report goes through the subshell's own redirections (`time ( … ) 2> e` reports into `e`, and one that fails, as in `time ( … ) < /no/such`, leaves no report), uses the subshell's `TIMEFORMAT`, and comes before its EXIT trap; a body that is one `( … )` alone passes the time on, and a `time` inside it makes no second report. `exec`, a killed subshell and a closed standard error leave no report, and once a subshell, job, pipeline stage or command substitution has run `trap`, a jump out of a `time` it started before reports nothing. When a posix-mode special builtin's error (its usage error, or a redirection of its that fails) ends the shell, the builtin's own redirections are undone before the report, as bash does: `set -o posix; time { trap INT 2>/dev/null; }` reports on standard error.
-- `unset` of a variable that a prefix assignment gave a temporary value (`x=3 eval 'unset x'`, `x=3 . file`, `x=3 f` for a function) removes the temporary, as in bash: the variable it hid shows through, a second `unset` removes that one too, and the name is no longer listed as `declare -x x`; a `local` of the function, and a calling function's under `localvar_unset`, still stays declared but unset
-- bash mode: a negated compound command whose own redirection fails (`! { …; } < missing`, `! ( … ) < missing`, `! while …; done < missing`) ends with status 1, as bash's does: the failure comes before the `!` applies. `PIPESTATUS` after a subshell whose own redirection fails holds the subshell's status (1, or 0 when negated).
-- A FIFO redirection a killed job had waiting on (`cat < f & kill %%`) no longer makes the next command's open of that FIFO read end of file at once, which left the next writer (`echo hi > f`) waiting for ever, when another session of the process started a program while the job was ended. The end the shell opens to release such a wait is held where a process started meanwhile does not get a copy of it (Linux).
-- Starting or restoring an embedded shell session, applying `rsync --chmod`, or running another host that needs the process's file-creation mask no longer forks the whole process where `/proc/self/status` has no `Umask` line, as under gVisor: it is read with a short-lived child that shares this process's memory and descriptor table but has a mask of its own (Linux), so no child copies every open file of the host
-- A builtin given more arguments than it takes (`suspend`, `shift`, `return`, `exit`, `break`, `continue`), an arithmetic subscript error (`a[1/0]=v`, `${a[1/0]}`, `$(( a[1/0] ))`, `read 'a[1/0]'`, `printf -v 'a[1/0]'`, `let`, `declare`, `local`, `unset`, `(( ))`, `[[ ]]`, `test -v`, `{a[1/0]}>`, also in posix mode), an arithmetic error in a value assigned to an integer variable (`declare -i x; x=1/0`, `x+=1/0`, an element or compound value, `declare`, `local`, `read`, `printf -v`, `mapfile`, `export`, `readonly`, a `for` variable, `${x:=1/0}`; a builtin keeps its name in the message) and a function called past `FUNCNEST` drop the rest of the line as bash does (`top_level_cleanup` or `run_unwind_protects`, then `jump_to_top_level (DISCARD)`), also through every function, `eval` and `.`: a `-c` string ends with status 1, a script goes on with its next line (status 2 after too many arguments, else 1), a subshell exits (running its EXIT trap outside every function, also those of the shell it forked from), and a command or process substitution exits with status 1. They used to drop at most the innermost `eval` or `.` string, or go on: `break 1 2` in a loop ran every pass, `read 'a[1/0]'` and `unset 'a[1/0]'` went on with their next command, and `{a[1/0]}>` also printed `cannot assign fd to variable`. The `{var}` redirection of a command that bash forks before its redirections (an external, `command`, a name not found, a `( … )`) fails only that command, with status 1, and the line goes on, as only bash's fork ends. `break` and `continue` outside every loop read no arguments, as bash's `check_loop_level` comes first. A prefix assignment (`x=1/0 cmd`) puts its value in the command's environment as written, without the variable's integer or case attributes, as bash's `assign_in_env` does; only `x+=… cmd` applies them.
-- A compound word given to `declare`, `typeset`, `local`, `export` or `readonly` (`name=(…)`) that bash cannot declare or assign drops the command, as bash does while it is still expanding the words, before the builtin runs (`exp_jump_to_top_level (DISCARD)`): an associative array's empty key (`declare -A A=([k]=v []=x)`), a list for an element (`declare a[0]=(1)`), any other element bash refuses (`[-9]=x`, `[@]=x`, a word without a key), a readonly variable and an array of the other kind (`declare -A i=(…)` on an indexed `i`). Only that command is dropped: an `eval` or `.` goes on with its next command, a script or `-c` string with its next line, and a subshell exits with status 1; in a script's own commands bash's `top_level_cleanup` comes first (the redirections are undone, a subshell's EXIT trap runs outside every function). In a function, `declare`, `typeset` and `local` go on after a readonly variable or an array of the other kind, and report it again under their own name. They used to go on with status 1. The compound words of one command are assigned before its other arguments, as bash assigns them while it expands the words: `declare x=1 A=([]=v)` sets no `x`, and `declare -i n=5 a=(n)` gives `a` 0. A compound assignment stops at its first bad element (bash 5.3), also in a plain assignment (`a=(1 [-9]=x 3)` keeps only `1`), where it used to assign the elements after it. A message made while bash expands a declaration's words is named by the function, `eval` or `.` around it only until a simple command inside it ends, then by none (bash's `this_command_name`; `((` and `[[` set it, a `for` item clears it), no longer by any running function. Too many arguments, an arithmetic subscript error or a function past `FUNCNEST` inside a running EXIT trap ends the trap, and the shell exits with the status bash's `run_exit_trap` takes then, where it used to exit with the error's status: the `$?` the last trap that started saved, the EXIT trap's own unless a signal, ERR or DEBUG trap ran inside it (bash keeps one `trap_saved_exit_value`). A subshell's own trap does so unless the subshell was forked inside an older level that still runs: an `eval`, `.`, other trap action or substitution's text, or the `-c` string (the shell's own `-c` string has ended by the time its EXIT trap runs). There it exits with the error's status, 1 under `-c` or in a substitution's text. The same error in the body of a subshell, job, pipeline stage or substitution forked inside an EXIT trap action, where that action is the outermost level, ends the child with that saved status, without running the child's own EXIT trap, as bash returns into the trap the child was forked in; it used to exit 1 under `-c` and 2 from a script after too many arguments. A command or process substitution forked inside an `eval`, `.` or trap action keeps that level, so such an error in it ends it with the error's status (2 from a script), as in bash 5.3, where it ended with 1. A RETURN trap runs with `$?` and `PIPESTATUS` as they were before the function or `.` file returned, as bash's `return` sets only the status the call returns; it used to see the return status (`f() { return 5; }` gave the trap `$?` 5, where bash gives the caller's 0), and an EXIT trap that called such a function ended with that status.
-- A quote (`'`, `"` or a backquote) that opens a line and that the input ends inside is reported on that line, as bash reports it (`parse_matched_pair` starts at the line it read the quote on), in a script, a `-c` string, a compound assignment and a compound array value given as a string. It used to be reported on the line before.
-- A compound array value given to `declare`, `typeset`, `local`, `export` or `readonly` as a string that does not parse (`declare -a a='(1 "2)'`, `declare -a a='(a;b)'`) is reported as bash reports it, `NAME: array assign: line N: …` (an end-of-input error names the string's own line; a token error the command's line plus the string's, less one, and the string's line that holds the token follows), and drops the command as bash does (`parse_string_to_word_list`: a plain `DISCARD`): an `eval` or `.` goes on with its next command, a script or `-c` string with its next line, and a subshell exits with status 1. A non-interactive posix shell exits (127 from a `-c` string, else 1), and under `set -e` the shell exits with status 2 after the first line. The error used to be reported under the builtin's name, and the command went on with status 1.
-- The embedded shell runs a forked command's own EXIT trap where bash does: a `( … )` subshell, a coprocess, a simple command's fork, a substitution, and a `{ …; }` group that is async with no pipe or in a pipe and not async. A trap set inside a forked `if`, `case`, `while`, `until`, `for`, or inside a group that is both piped and async, no longer runs when that child ends, so a cleanup trap in a piped or backgrounded loop body no longer fires early.
-- bash mode's notice of a timed `( … )` a signal killed names it as bash does, with its `time` first: `time ( kill -9 $BASHPID )` prints `bash: line 1: PID Killed … time ( kill -9 $BASHPID )`, `time -p ( … )` keeps its `-p`, and a `time` a `( … )` passes on to the one `( … )` its body is shows on that one; the `time` was left out. A timed `( … )` that is a `( … )`'s whole body (`time ( ( … ) )`, `( time ( … ) )`) is now a process of its own, as bash forks it (`CMD_TIME_PIPELINE` keeps it from `CMD_NO_FORK`): when a signal kills it, the outer `( … )` reports it, through its own redirections, and exits with its status, where the outer died with it and the shell named the outer.
-- Fixed native memory growth for each new `AbortSignal` passed to a native call (each bash tool run, and grep, glob and the other calls that take a signal) ([#20895](https://github.com/can1357/oh-my-pi/pull/20895) by [@sjawhar](https://github.com/sjawhar))
+- `$BASHPID` is `$$` in the shell itself (at the top level, in a function, `eval`, a group and a `lastpipe` stage), as in bash; it was a virtual pid no process has
+- A shell refuses an engine whose first virtual pid is below the system's pid limit (Linux `pid_max`, macOS 100 000): a virtual pid there would name a real process to `kill`, `wait` and the user's tools
+- A shell that has handed out its last virtual pid (2 147 483 647) no longer hands out numbers past it or wraps around to numbers an OS process can have: a command that needs one fails as when bash cannot fork (`fork: Resource temporarily unavailable`, status 254; zsh: `fork failed: …`, status 1; `zpty`: `can't create pty command`, status 1). A script then ends as it does after `exit 254` (zsh: with status 1), a failure inside a subshell ends only that subshell, and an interactive shell drops the command and reads the next one. A prompt whose command substitution needs a virtual pid then fails as an expansion: the message once, the prompt empty, and the line is read, as zsh does (bash retries the prompt every 15 s and reads nothing). An engine whose first virtual pid is the last one or above it, which leaves none for a child, is refused
+- A bash command substitution that has no command (`$()`, `$( )`, only comments) runs nothing and leaves `$?` as it was, as in bash: `false; echo "$( )" $?` printed `0`
+- Fixed embedded-shell `xargs` and `find -exec ... {} +` failing with "Argument list too long" where the system takes fewer argument bytes than they counted on (GKE Sandbox, whose gVisor can say `ENAMETOOLONG` instead, or `ENOMEM` when the line's strings end exactly on its 2 MiB limit; or, for `find`, exported shell variables its count leaves out): like GNU xargs, they split a refused command line in halves and retry, and one argument too long on its own is still an error (`xargs` status 1, with GNU's `can't call exec() due to argument size restrictions`; `find` status 1)
+- On Linux under gVisor, the bash and zsh shells no longer spin a CPU while they feed a slow reader through their pump (a process substitution, a here-document, a pipe the bash tool mirrors as a pipe stream): a write the pipe cannot take now is made by a thread of the pipe's own, which the kernel wakes once the write fits, where the pump retried it each time the pipe had room for any byte.
+- A program a shell session has just written no longer fails at random with "Text file busy" when another session of the same process starts a program at that moment: the bash and zsh shells try such a program again after short waits (about 1 s in all) on the session's own timers, so its other commands, timers, timeout and cancel go on meanwhile. A background job's `$!` is known at once, as in bash: the job's own process waits for its program, and only a use of the job, such as `wait $!`, waits with it (a script without a `#!` line excepted: `$!` waits until it runs). A program that something keeps open for writing still fails with "Text file busy", after those waits rather than at once.
+- A command substitution in an interactive shell's prompt (bash `PS1`/`PS2`, zsh `PS1`/`RPS1`/`PS2` with `promptsubst`) no longer sets `$?`: the next command and the shell's exit status see the last command's status, as in bash and zsh (`PS1='$(exit 3)> '; false`, then `echo $?` printed 3)
+
+## [18.18.6-sami.20261122-091943] - 2026-11-22
+
+### Fixed
+
+- Fixed zsh `multios` (a command with two `>` targets, such as `cmd >a >b`) losing or reordering output when two writers shared it, such as a background program and a builtin, or a duplicated descriptor, while a target was slow: one writer's bytes could be skipped or reordered, a short write by the shell itself could be split by another writer's, and a writer could stay waiting after the target had room. The shell's tee now queues each write, sends the writes to every target in order, keeps whole a write of up to 4 KiB that the shell itself makes (a builtin's output, a diagnostic), and wakes every writer that waits on it. A program's output still reaches the tee in chunks of up to 64 KiB that the shell reads from the program's pipe, so a line of it can still be split by another writer's while a target is slow
+- Fixed `history -w` and `history -a` to a FIFO, a pipe or a socket writing the history again on every poll, without end; the write now counts the bytes it wrote instead of reading the file's position, which such a file does not have
+
+## [18.18.6-sami.20261121-160541] - 2026-11-21
+
+### Fixed
+
+- `EditSession.apply` takes the tool call's abort signal (`signal` in its request). Before, a cancelled edit could still write its files after the abort was reported. Once the signal fires, `apply` stops waiting on URL resolution or missing-path recovery and hands no further write to the host writer; a call stopped that way ends as an error of kind `cancelled` whose message names what the call's earlier writes changed (a move by its source and destination, a delete as deleted). `apply` does not interrupt a write the host has already begun, and the call ends as that write's result: if the host fails it, `write_failed` with the host's error, naming no earlier file; if it succeeds, it is named by the cancel at the next write, or, as the call's last write, the call succeeds. A write handed to the host just before the abort can still reach the writer after it: a writer that must start nothing after the abort checks its own signal and returns `cancelled: true`.
+
+## [18.18.6-sami.20261121-121834] - 2026-11-21
+
+### Fixed
+
+- `find` without `-L` or `-H` no longer walks, or deletes below, a symlink put in place of its starting point after find checked it, on any kernel: the starting point opens without following a symlink there, unless it ends in a slash (`find root/`), which follows a symlink in the check and the open alike, as GNU `find -P root/` does
+- The bash tool's `mv` of a directory into a directory that holds a regular file or a symlink of the same name is refused as GNU mv refuses it (`cannot overwrite non-directory`, exit status 1): across filesystems it deleted that file or link and copied the directory in its place
+- The bash tool's `find` and `fd`, `listWorkspace()`, and `grep()` with a match limit, over a tree more than 64 directories deep, no longer look every component of a directory's path up again for each directory below the 64th, which made such a walk take time quadratic in its depth where each lookup is slow, as under gVisor (`find` over 2,000 levels took 97 seconds there): each directory now opens relative to its parent, and a parent the walk returns to opens through its child's `..`, or below the walk's root once the walk enters one of its subdirectories, either way only with the device and inode it had (a directory made after that one was removed can get the same inode number, and is then taken in its place)
+
+## [18.18.6-sami.20261121-081625] - 2026-11-21
+
+### Fixed
+
+- Fixed the bash tool's built-in `rsync -K` (`--keep-dirlinks`) reporting `Operation not supported (95)` where rsync 3.5.1 reports `Too many levels of symbolic links (40)`: when the destination name of a directory is a symlink to a directory and the modes differ, rsync refuses to set the mode through the symlink with `ELOOP` (exit 23), and the built-in now refuses it the same way. A symlink's own mode is still set with lchmod where the platform can
+
+## [18.18.6-sami.20261120-142527] - 2026-11-20
+
+### Fixed
+
+- The bash tool's built-in `rsync` now escapes non-ASCII bytes in the file names it prints when the shell's locale is C/POSIX, the way rsync 3.5.1 does; a UTF-8 locale and `--8-bit-output` print them unescaped ([#17401](https://github.com/can1357/oh-my-pi/pull/17401) by [@sjawhar](https://github.com/sjawhar))
+
+## [18.18.6-sami.20261119-230329] - 2026-11-19
+
+### Fixed
+
+- Fixed the embedded shell's `cmd > fifo &` with a reader of the FIFO under gVisor (GKE Sandbox) before google/gvisor@d6786915: the shell first tried a non-blocking open for writing, and gVisor counted that failed open (`ENXIO`, no reader yet) as a writer for a moment, so a reader opening the FIFO then returned with no writer and read end of file while the real writer waited for a reader for ever. A FIFO opened one way that exists when the open starts now goes to the helper thread at once, before any non-blocking open
+
+## [18.18.6-sami.20261119-102642] - 2026-11-19
+
+### Fixed
+
+- The bash tool's built-in `df`, `du`, `env`, `fold` and `sort` now read a locale the shell exports in a Docker container with the default security profile, where they reported that the system `locale` utility could not be started
+
+## [18.18.6-sami.20261118-155833] - 2026-11-18
+
+### Fixed
+
+- Under gVisor releases before 20261109.0 (GKE Sandbox among them), which follow a symlink to a directory despite `O_NOFOLLOW` when `O_DIRECTORY` is set, such a walk and `readFileBeneath()` no longer enter a directory swapped for a symlink, or a symlink on the way to the file: unless the kernel was seen refusing such a link (probed once per process on `/proc/self`), each directory the walk opens is opened with `O_NOFOLLOW` and without `O_DIRECTORY`, which gVisor honours, and refused unless `fstat` shows a directory
+- Under those gVisor releases, the bash tool's `rm -r` no longer deletes files outside the tree it removes through a directory swapped for a symlink while it runs: it enters, and lists for `-i`, only the directory it found at the name, by device and inode, and reports any other as `Not a directory`
+- The bash tool's `rm -r` no longer empties the target of a symlink put in place of its operand after rm checked it, on any kernel: the operand opens without following a symlink, as the directory `lstat` found, and any other is reported as `Not a directory`
+- Under gVisor releases before 20261109.0, `mv` of a directory across filesystems no longer deletes files outside the moved tree through a directory swapped for a symlink: it removes the copied source, and a directory it replaces, with `rm -r`'s walk
+
+## [18.18.6-sami.20261118-121113] - 2026-11-18
+
+### Fixed
+
+- On a shell running on a single-threaded runtime (the Windows fallback when no worker thread can start), a pipe or `$(…)` on a builtin's input or output no longer ends `grep`, `rg` (also with `--line-buffered`) or `find -help`/`-version` with `internal error`, loses every utility's `--help`, `--version` and usage errors, or breaks `ps`/`pgrep`/`pkill`/`pidwait -t` given a descriptor or virtual path
+
+## [18.18.6-sami.20261118-051017] - 2026-11-18
+
+### Added
+
+- Added `readFileBeneath()`, which reads a file a `glob` listed below the directory the glob walked without following a symlink the walk did not list; one open checks the size against `maxBytes`, probes the first `binaryProbeBytes` bytes for a NUL byte, and returns the bytes (only the first `prefixBytes` when set), reading each byte once. A file whose size the allocator refuses (beyond the address space, or above memory where overcommit is limited) and that no `maxBytes` skips is rejected with `out of memory`
+- Added `GlobMatch.symlink`, set when the listing shows a symbolic link at the match (reported as `Symlink`, or as its target under a `File` or `Dir` filter); pass it to `readFileBeneath()` as `followSymlink`, which then follows that listed link wherever it points when the file is read, inside the walked directory or out of it
+
+### Changed
+
+- A directory walk that does not follow symlinks no longer reads a `.gitignore`, `.ignore` or `.git/info/exclude` inside the walked directory that is a symbolic link, as git reads no symlinked `.gitignore`; git does follow a symlinked `.git/info/exclude`, so there the walk now differs from git
+
+### Fixed
+
+- A walk of a host directory that does not follow symlinks (`grep()`, `grep -r`, `rg`, `find -delete` without `-L`, `ast-grep` and `astGrep`/`astEdit` without following links) no longer reads, rewrites or deletes a file through a symlink swapped in after the walk listed it: the file is reached below the walk's own open root, and a swapped directory makes that file's read, write or removal fail instead of reaching outside the tree
+- `find -delete` reports a failed removal as GNU find does (`find: cannot delete 'path': reason`, exit status 1), and `find . -delete` keeps `.` without an error
+
+## [18.18.6-sami.20261117-065612] - 2026-11-17
+
+### Fixed
+
+- The native loader honours `OMP_DOWNLOAD_ROOT` and `OMP_CONFIG_ROOT` when it resolves its natives directory
+- Native git reads the global and system configuration as git does: `GIT_CONFIG_GLOBAL` replaces `~/.gitconfig` and `$XDG_CONFIG_HOME/git/config` (empty means none) and `GIT_CONFIG_NOSYSTEM` skips the system file, so an identity, signing or hooks in a home it was told not to read no longer reach its commits; a `GIT_CONFIG_NOSYSTEM` that is not a boolean is refused with git's message, as git refuses it, instead of reading the system file
+- Native jj reads `JJ_CONFIG` as jj does: a list of TOML files and directories separated by the platform's path separator, and a set but empty value reads no user configuration. A user config that names watchman no longer makes every native jj snapshot fail; it scans without the monitor
 
 ## [18.18.6] - 2026-11-09
 
@@ -266,6 +927,13 @@
 - An unanswered Wayland RemoteDesktop permission dialog now fails input with `Timeout` before the run deadline, sending nothing ([#17932](https://github.com/can1357/oh-my-pi/pull/17932) by [@will-bogusz](https://github.com/will-bogusz))
 - Fixed X11 takeover input stopping with `Cancelled` after you typed locally; Escape now stops computer use for the rest of the turn ([#17912](https://github.com/can1357/oh-my-pi/pull/17912) by [@will-bogusz](https://github.com/will-bogusz))
 - Fixed X11 background `el.type`/`el.press` raising the window and taking your keyboard; elements without GTK 3 focus now use takeover ([#17921](https://github.com/can1357/oh-my-pi/pull/17921) by [@will-bogusz](https://github.com/will-bogusz))
+
+## [18.16.0-sami.20261103-165105] - 2026-11-03
+
+### Fixed
+
+- The bash tool's built-in `df`, `du`, `env`, `fold` and `sort` now honour a locale the shell exports through `LOCPATH` instead of falling back to the C locale, so a German locale there gives `sort -n` and `du -h` a decimal comma and a UTF-8 one stops `fold` splitting characters; whether a locale is UTF-8 now comes from its data rather than its name. `sort`, `du` and `df` were compared with GNU coreutils 9.4 runs; `fold` and `env` model coreutils 9.12, newer than the 9.4 available, so their reference is libc's own answer (`locale charmap`) ([#17401](https://github.com/can1357/oh-my-pi/pull/17401) by [@sjawhar](https://github.com/sjawhar))
+- The bash tool's built-in `df`, `du`, `env`, `fold` and `sort` now run in the C locale when one category the shell's locale names is not installed, as GNU coreutils do when `setlocale(LC_ALL, "")` fails, instead of applying the categories that do load: `sort` compares bytes and `sort --debug` reports `failed to set locale`, `du` and `df` group no digits, and `fold` splits multibyte characters; each prints a warning when it cannot read the shell's locale at all. `sort`, `du` and `df` were compared with GNU coreutils 9.4 runs; `fold` and `env` model coreutils 9.12, newer than the 9.4 available, so their reference is libc's own answer (`setlocale` failing, as bash reports it) ([#17401](https://github.com/can1357/oh-my-pi/pull/17401) by [@sjawhar](https://github.com/sjawhar))
 
 ## [18.16.0] - 2026-11-02
 
@@ -885,1122 +1553,4 @@
 - Fixed ngram word completion losing learned state between sessions on Windows when saving its snapshot ([#13589](https://github.com/can1357/oh-my-pi/issues/13589)).
 - Fixed Windows shell pipelines losing their final output when cancelled or timed out (e.g. `yes x | tail -5`): cancelled runs now get a longer grace period to flush before being aborted ([#13365](https://github.com/can1357/oh-my-pi/pull/13365) by [@jchanghong023](https://github.com/jchanghong023))
 
-## [18.4.1] - 2026-09-28
-
-### Fixed
-
-- Fixed `grep` retaining every matching line until the search finished: the new `onMatches` option streams bounded batches while the search runs, pauses the search while JS catches up, and returns only counts ([#13495](https://github.com/can1357/oh-my-pi/issues/13495))
-- Fixed omp crashing at startup on macOS when built from source with `SDKROOT` set (e.g. via Nix) on a host whose Command Line Tools ship the macOS 27 SDK ([#13168](https://github.com/can1357/oh-my-pi/pull/13168) by [@johnrichardrinehart](https://github.com/johnrichardrinehart)).
-- Hashline edit rejections for a tag issued for another file now name the path the tag belongs to ([#13464](https://github.com/can1357/oh-my-pi/pull/13464) by [@holny](https://github.com/holny)).
-- Fixed the native terminal output pump exiting on temporary nonblocking backpressure ([#13463](https://github.com/can1357/oh-my-pi/pull/13463) by [@hancens1024](https://github.com/hancens1024)).
-- Fixed commits failing on Windows when a repository has commit hooks; hooks now run through `git hook run` ([#13366](https://github.com/can1357/oh-my-pi/pull/13366) by [@jchanghong023](https://github.com/jchanghong023)).
-- Fixed Windows path stats lacking a file identity, which let `rg` search its own redirected output and made `tail -F` report spurious replacements ([#13367](https://github.com/can1357/oh-my-pi/pull/13367) by [@jchanghong023](https://github.com/jchanghong023)).
-- Fixed the embedded shell running backtick spans inside a quoted heredoc within a double-quoted command substitution ([#13307](https://github.com/can1357/oh-my-pi/issues/13307)).
-- Fixed native operations to deliver results completed within their timeout and reject results when an abort signal arrives before settlement ([#13209](https://github.com/can1357/oh-my-pi/pull/13209) by [@Komzpa](https://github.com/Komzpa)).
-- Fixed `ulimit` in the embedded shell changing the host process's own resource limits, including from inside `( … )` subshells: limits are now shell state applied only to the external commands the shell spawns ([#13325](https://github.com/can1357/oh-my-pi/issues/13325))
-
-## [18.4.0] - 2026-09-28
-
-### Added
-
-- Added Windows path utilities for converting between long and 8.3 short path spellings without resolving symlinks or junctions. Import them from `@oh-my-pi/pi-natives/path`.
-
-### Fixed
-
-- Fixed the native `xargs` builtin so `-P`/`--max-procs` correctly limits parallel command execution, including GNU-compatible `-P 0` behavior.
-- Improved snapcompact rendering performance for stretched shapes on Windows x64, Intel Macs, and Linux CPUs without AVX2, with no visual changes.
-
-## [18.3.5] - 2026-09-27
-
-### Changed
-
-- Improved syntax highlighting to use about 5x less memory and run 3-5x faster by compiling grammars with Oniguruma instead of fancy-regex; highlighted output is unchanged.
-
-### Fixed
-
-- Fixed SmolLM word completion (`spelling.autocomplete: smollm`) being about 25x slower on Windows x64 and Intel Macs; suggestions are unchanged ([#13488](https://github.com/can1357/oh-my-pi/pull/13488) by [@H4vC](https://github.com/H4vC))
-
-## [18.3.4] - 2026-09-27
-
-### Fixed
-
-- Fixed the native addon keeping every `bun test --isolate`/`--parallel` test file's global object and module graph alive, which grew each test worker by ~15 MB per file until the run was OOM-killed.
-
-## [18.3.3] - 2026-09-27
-
-### Added
-
-- Added a `TextPredictor` N-API binding for managing the high-performance ghost-text completion engine.
-
-### Changed
-
-- Updated desktop input-control capabilities to use a unified `takeover` setting, including `takeover: true` for forced foreground pointer interaction.
-
-## [18.3.1] - 2026-09-25
-
-### Added
-
-- Added support for asynchronous file I/O and custom filesystem providers in native shell execution, including resolving arbitrary `scheme://` paths through native operation options.
-
-### Fixed
-
-- Fixed shell access to standard and special file descriptors, including `/dev/stdin`, `/dev/stdout`, `/dev/stderr`, `/dev/fd/N`, and `/dev/tty`, preventing heredoc commands from hanging the TUI.
-- Fixed native operations such as grep, glob, AST, shell, and VCS calls to promptly honor an `AbortSignal` that was already aborted when the operation starts.
-- Fixed Windows path formatting in the shell’s `fd` and `find` builtins so POSIX path patterns match correctly.
-
-## [18.3.0] - 2026-09-24
-
-### Added
-
-- Added native bindings for Apple Foundation Models availability checks, text generation, and cancellation.
-- Added offline token counting support for TypeSafe Jev 1.13 `state` inputs via `Encoding.Jev` (excluding the request frame).
-
-## [18.2.11] - 2026-09-23
-
-### Changed
-
-- Improved `warmHighlighter()` so it prepares TypeScript, TSX, JavaScript, Bash, Python, Rust, and Markdown highlighting in the background, reducing delays on the first highlight for these languages.
-
-## [18.2.9] - 2026-09-22
-
-### Fixed
-
-- Fixed stale workspace addons failing when first used; the error now identifies the addon and provides the command to rebuild native addons.
-- Fixed background bash jobs hanging indefinitely when output forwarding stalls.
-
-## [18.2.7] - 2026-09-21
-
-### Added
-
-- Added `renderMermaidAscii`, a native Mermaid-to-ASCII/Unicode renderer supporting flowcharts, state, sequence, class, ER, and xychart diagrams with color modes, themes, and direction overrides.
-- Added a `default` package export condition so CommonJS consumers, including bytecode bundles, can load the native bindings.
-
-### Changed
-
-- Improved Mermaid flowchart rendering to respect dependency order, reduce crossings, align branches, and wrap long labels without truncation.
-
-### Fixed
-
-- Fixed Mermaid rendering issues involving arrowhead alignment and duplicate edge junctions around mixed-width node shapes.
-- Fixed sloppy edit grammar compatibility with Codex constrained decoding.
-
-## [18.2.1] - 2026-09-15
-
-### Added
-
-- Added `maxBytes` to `VcsGitRepo.diffText` options: rendering stops and the call rejects with an `OutputTooLarge` VcsError once the patch crosses the cap, so callers can bound the memory a large change set may consume ([#11454](https://github.com/can1357/oh-my-pi/pull/11454) by [@sjawhar](https://github.com/sjawhar)).
-- Native addon embedding now rejects stale release binaries before standalone builds can package them ([#11831](https://github.com/can1357/oh-my-pi/issues/11831)).
-- Fixed git repository discovery treating an unpopulated `.git` directory (no `HEAD`) as a checkout, which made `/wt` and isolated tasks fail with a raw "No such file or directory (os error 2)" instead of reporting that no Git repository was found. Discovery now skips such entries and keeps walking toward the root, matching `git rev-parse`.
-- Added `vcsDiscoverForDisplay` (`repoForDisplay`): like repository discovery, but equal-root jj+git ties prefer Jujutsu for the status line and footer. Git-safe automation must keep using `vcsDiscover` ([#11071](https://github.com/can1357/oh-my-pi/issues/11071), [#11325](https://github.com/can1357/oh-my-pi/pull/11325) by [@boazy](https://github.com/boazy)).
-- Shell and PTY command output on Windows now falls back from UTF-8 to the system ANSI code page (e.g. GBK on Chinese locales) instead of emitting replacement characters.
-
-### Changed
-
-- Workspace startup scans skip excluded build directories and retain a bounded set of entries and directory rules.
-- Limited newest-file searches use less memory on large directory trees when scan caching is disabled.
-
-### Fixed
-
-- Bounded filesystem scan cache memory and prevented stale scans from repopulating the cache after file changes. ([#11240](https://github.com/can1357/oh-my-pi/pull/11240) by [@iliaal](https://github.com/iliaal))
-- Fixed the embedded shell and PTY sessions inheriting `GIT_DIR`, `GIT_WORK_TREE`, and related repo-location overrides from the host process, which made `git` run in a secondary worktree mutate the primary one ([#11082](https://github.com/can1357/oh-my-pi/issues/11082)).
-- Added a vendored Astro grammar so `.astro` files highlight the `---` TypeScript frontmatter and `{…}` template expressions instead of falling back to plain HTML ([#11164](https://github.com/can1357/oh-my-pi/pull/11164) by [@byigitt](https://github.com/byigitt)).
-- Fixed the TUI sometimes stopping repainting while the agent continued running.
-- Fixed native Darwin OAuth helper compilation under sandboxed and custom build environments by respecting `$CC` ([#11869](https://github.com/can1357/oh-my-pi/pull/11869) by [@Malix-Labs](https://github.com/Malix-Labs)).
-
-## [18.1.17] - 2026-09-10
-
-### Fixed
-
-- Fixed Wayland computer-use clicks landing in the wrong place on scaled monitors by mapping captures through the portal's logical monitor geometry ([#11540](https://github.com/can1357/oh-my-pi/issues/11540)).
-
-## [18.1.15] - 2026-09-08
-
-### Fixed
-
-- Fixed C++ language inference excluding CUDA header (`.cuh`) files ([#10782](https://github.com/can1357/oh-my-pi/pull/10782) by [@alphastorm](https://github.com/alphastorm)).
-
-## [18.1.9] - 2026-09-04
-
-### Added
-
-- Added native Sixel-to-PNG decoding for terminal graphics returned by shell commands.
-- Added transactional native OAuth callback registration with one-shot callback delivery on macOS, Linux desktops, and Windows.
-
-### Fixed
-
-- Fixed native version-control cleanup to respect ignore rules and path boundaries while safely handling symlinks, nested repositories, and submodules.
-
-## [18.1.7] - 2026-09-03
-
-### Added
-
-- Added Windows ARM64 native addon support, including platform-specific npm packages.
-
-## [18.1.6] - 2026-09-03
-
-### Breaking Changes
-
-- Renamed `MacOSPowerAssertion` to `PowerAssertion` and `MacOSPowerAssertionOptions` to `PowerAssertionOptions`; the options and handle shapes are unchanged.
-
-### Added
-
-- Added edit-session and edit-store types and utilities for managing edit states, snapshots, hashline operations, edit modes, edit descriptions, editable notebook text, and inline sloppy regions.
-- Added cross-platform sleep inhibition to `PowerAssertion` on Linux and Windows.
-
-### Changed
-
-- `PowerAssertion.start` now reports acquisition failures on Linux and Windows instead of returning a handle that silently does nothing; platforms without an implementation continue to receive a no-op handle.
-
-### Fixed
-
-- Fixed native `git add` so staging an empty file list no longer stages macOS filename-normalization duplicates of tracked paths or files ignored only by a nested `.gitignore`.
-
-## [18.1.5] - 2026-09-03
-
-### Changed
-
-- Updated `worktreeAdd` to support additional worktree creation options, including preserving uncommitted changes.
-
-## [18.1.3] - 2026-09-02
-
-### Fixed
-
-- Fixed `grep` and `sed` treating basic regular expressions as extended ones, which silently matched every line for patterns like `^+` or `s/^\+/` and swapped the meanings of `+` and `\+` ([#10298](https://github.com/can1357/oh-my-pi/pull/10298) by [@mruangutai](https://github.com/mruangutai)).
-
-## [18.1.0] - 2026-09-01
-
-### Fixed
-
-- Fixed TTY output backpressure reporting so pending write progress is accurately reflected during large writes.
-
-## [18.0.11] - 2026-08-29
-
-### Fixed
-
-- Fixed staging and committing files through a reused Git repository handle, ensuring newly staged changes are correctly included in commits even on filesystems with coarse timestamp resolution.
-
-## [18.0.10] - 2026-08-28
-
-### Added
-
-- Added native process replacement support for the CLI’s `/restart` command.
-- Added `VcsGitRepo.mergeBase(a, b)` to find the best common ancestor of two Git revisions, returning `null` when the histories are unrelated.
-
-## [18.0.9] - 2026-08-28
-
-### Breaking Changes
-
-- Replaced the Git-specific `watchHead` and `headWatchTarget` API with the backend-neutral `watch` and `VcsRepo.watchTarget` APIs.
-
-### Added
-
-- Added portable repository discovery and read operations through `VcsRepo`, `repo()`, and `require()`, with support for Git and Jujutsu and explicit capability checks for staged and revision diffs.
-- Added the `Vcs*` API for repository operations across Git and Jujutsu, including repository discovery, refs and status, diffs, staging, commits, branches, worktrees, patch application, stash, cherry-pick, and CLI-backed push, fetch, and clone operations with cancellation support.
-
-### Fixed
-
-- Fixed Git intent-to-add files so they appear correctly as unstaged additions in `statusPorcelain` and are handled correctly when staging or applying patches.
-
-## [18.0.8] - 2026-08-27
-
-### Fixed
-
-- Large session histories no longer leave macOS Terminal unresponsive during repaint.
-- Bounded the interactive PTY reader→JS queue (64 × ≤64 KiB) and forward chunks through a separate `call_async` pump so a fast child plus a stalled JS consumer cannot accumulate unbounded output in-process, without freezing PTY input/resize/kill. After a finite child exit, wait until accepted output reaches `on_chunk`; only a permanently open slave skips that wait. Cancel, timeout, and that stuck-open path abort the pump before `start()` resolves. Same defect class as the non-PTY bash bridge (#4078).
-
-## [18.0.6] - 2026-08-26
-
-### Fixed
-
-- Improved TypeScript and TSX syntax highlighting, including correct handling of type annotations and template literals.
-
-## [18.0.5] - 2026-08-25
-
-### Added
-
-- Added asynchronous, size-bounded SVG-to-PNG rasterization for terminal media previews.
-- Added the `DiffStream` API for processing text and byte input incrementally, opening files asynchronously, reporting stable-prefix progress, generating exact unified diffs, and warming syntax grammars asynchronously.
-
-## [18.0.3] - 2026-08-23
-
-### Fixed
-
-- `macOSCheckSpelling` no longer reports the whole checked string as misspelled: automatic language identification returns an orthography result spanning the entire text, which leaked through as a typo range overlapping the real word span (doubling editor text under the undercurl and drifting the cursor).
-
-## [18.0.1] - 2026-08-23
-
-### Fixed
-
-- Native macOS spellchecker now honors all active system dictionaries: misspelling detection uses automatic language identification and completions/guesses/corrections select the per-word language, so non-English text (e.g. Russian) is checked instead of only the shared checker's current language ([#9334](https://github.com/can1357/oh-my-pi/issues/9334)).
-- Fixed PTY command cancellation leaking zombie child processes: a race where cancellation after spawn only attempted a single non-blocking reap could miss processes still being reaped by the kernel, and an early heartbeat check that bailed out without killing or reaping the child. On Unix, cancellation now polls for the child briefly and hands any straggler to a detached reaper, so the process is always waited on without an unbounded wait.
-- Fixed installed CLIs losing desktop capture when the resolved prebuilt addon still exposes the pre-parity `DesktopSession` ABI. That ABI is now adapted behind the current session contract, legacy error codes are translated, and the adapter ships in the published native core package.
-
-## [18.0.0] - 2026-08-22
-
-### Added
-
-- Added native macOS spellchecker APIs (`macOSAutocorrectWord`, `macOSCheckSpelling`, `macOSCompleteWord`, `macOSSpellingGuesses`, and `macOSSpellCheckerAvailable`) that run asynchronously without blocking the JavaScript thread.
-- Added `HighlightStream`, a stateful incremental syntax highlighter that supports chunked highlighting while maintaining parser state.
-- Added `TtyWriter`, an off-thread terminal output writer that performs non-blocking writes and tracks backlog metrics for renderer frame skipping.
-
-### Changed
-
-- Word completion now automatically appends a space unless followed by punctuation or whitespace.
-
-## [17.4.1] - 2026-08-21
-
-### Changed
-
-- `bun run build:native` now builds through the local cargo/napi-rs backend by default, with Bazel available as an opt-in via `OMP_NATIVE_BUILD_BACKEND=bazel` or extra Bazel arguments after `--`.
-
-## [17.4.0] - 2026-08-20
-
-### Added
-
-- Added offline `countTokens` support for Anthropic Claude families (`ClaudeV3`, `ClaudeV47`, `ClaudeV5`) via a high-performance native port of `ctok`.
-- Added exact offline token counting support for Qwen (3.5+, 3.6+, 3.8), DeepSeek (V3, V4, R1), Kimi (K2, K3), and GLM-5 models alongside rebuilt OpenAI encodings, with optimized zero-allocation string passing from JavaScript.
-- Added `nodeChainAt` native API to retrieve innermost-first tree-sitter node chains with grammar kinds and line spans for structural syntax analysis.
-
-### Changed
-
-- Improved shell builtins (`grep`, `rg`, `sed`, `cat`, `head`, `tail`, `jq`, `ls`, etc.) to stream output progressively with destination-aware line buffering for pipes, terminals, and live TUI output, while maintaining block buffering for file writes.
-- Updated compound blocks (`{ ...; }`, `(...)`) and shell-function pipeline stages to run concurrently with other pipeline stages, preventing head-of-line blocking and pipe buffer deadlocks.
-
-### Fixed
-
-- Fixed the shell output minimizer dropping failure details from non-TTY `bun test` runs: the `(fail)` line, code frame, `error:` assertion, and stack trace are now kept instead of collapsing a failing run to bare pass/fail counts; unrecognized failing test formats now fall back to head/tail instead of counts-only output.
-
-## [17.3.8] - 2026-08-19
-
-### Changed
-
-- `enclosingBlockBoundaries` and `blockRangeAt` now reuse a parsed tree-sitter tree when the same source and language were parsed before, and skip subtrees whose line span holds no visible line. Together these cut the block-context work the `read` tool performs on every non-raw read: for an 81KB TypeScript source with a mid-file window, 13.4ms to 4.45ms on a first parse and to 0.149ms once the tree is cached; for a 1.06MB source, 188.1ms to 55.8ms and to 0.440ms. The tree cache is bounded (12 entries, 4MiB of retained source) and verifies content byte-for-byte on every hit, so a hash collision can only cost a re-parse. The subtree skip is proven equivalent by differential comparison against the exhaustive walk across 4827 repository files and 38,616 window comparisons.
-
-## [17.3.5] - 2026-08-16
-
-### Fixed
-
-- Fixed the native `xargs` builtin panicking in `-I`/`-i` replace mode when stdin is empty; it now exits successfully without running the command, matching GNU behavior.
-- Fixed inline-code foreground color incorrectly carrying into plain text when a Markdown codespan ended exactly at a soft-wrap boundary.
-- Fixed `wrapTextWithAnsi` leaving a trailing space plus a stray underline open/close pair on the line above a soft wrap when a style opened immediately after that space (e.g. `read this thread <underline>https://…`), a regression from the codespan color-bleed fix: only sequences that follow visible content now ride along with the current token, while sequences after whitespace still wait for the token they style.
-
-## [17.3.4] - 2026-08-14
-
-### Added
-
-- Added the async `pdfToMarkdown` native API backed by `pdf-inspector`, with page numbering, page-count, OCR-needed-page, and encoding-issue metadata.
-
-### Changed
-
-- Docker images (`Dockerfile`, `scripts/install-tests/*.dockerfile`) build the native addon through the cargo/napi-rs backend (`OMP_NATIVE_BUILD_BACKEND=cargo`) instead of Bazel: a single fixed host target gains nothing from hermetic cross toolchains, and none of those images shipped bazelisk. `OMP_NATIVE_CARGO_PROFILE` picks the profile for that path (images use `ci`, local default stays `local`).
-
-### Fixed
-
-- Fixed the root Cargo workspace failing to load when a stale directory exists under `crates/` — e.g. a deleted crate whose directory survived `git reset --hard`. `members` no longer globs `crates/pi-*`, so a directory without a `Cargo.toml` can no longer break every cargo and Bazel build.
-- Fixed Docker build contexts shipping nested build output: `.dockerignore` patterns are anchored at the context root, so bare `target/` and `dist/` matched neither `go-port/*/target` (~1.4 GB) nor `packages/*/dist` (~600 MB).
-- Fixed `deviceCheckGenerateToken` aborting the whole process with `SIGTRAP` when called from a macOS session without GUI/graphic access (SSH, a launchd `LaunchDaemon`, a CI runner, a service account, a sandbox), which made every `openai-codex/*` OAuth model unusable for such accounts. `-[DCDevice isSupported]` synchronously opens an XPC connection to the per-user DeviceCheck metadata daemon, which exists only in an interactive GUI login session; without one the connection setup hits `_xpc_api_misuse` and traps before any completion handler runs, so the promise never rejects. The binding now checks the caller's security session for the `sessionHasGraphicAccess` attribute first and resolves `{ supported: false, error: … }` instead of touching DeviceCheck when it is absent ([#8353](https://github.com/can1357/oh-my-pi/issues/8353)).
-
-## [17.3.1] - 2026-08-13
-
-### Fixed
-
-- Fixed `omp` failing to start on a clean Windows install with `Failed to load pi_natives native addon for win32-x64 ... The specified module could not be found` (LoadLibrary error 126). The shipped win32-x64 addon linked the dynamic MSVC CRT (`/MD`) and imported `VCRUNTIME140.dll` from the Visual C++ Redistributable, which is absent on a fresh Windows install. The addon now statically links the CRT (`+crt-static` for rustc plus the `static_link_msvcrt` cc feature for its C dependencies), so the `.node` imports only core Windows system DLLs ([#8439](https://github.com/can1357/oh-my-pi/issues/8439)).
-
-## [17.3.0] - 2026-08-13
-
-### Fixed
-
-- Fixed an issue where shell-internal background jobs (such as `yes >/dev/null &`) could survive a one-shot shell session and consume CPU indefinitely after the command returned.
-
-## [17.2.12] - 2026-08-08
-
-### Changed
-
-- Consolidated every shell builtin into one crate, `crates/pi-builtins` (the renamed and de-vendored `brush-builtins` fork), with one module per command. The 46 `crates/vendor/uu-*` crates, `crates/vendor/jaq`, `crates/pi-uu-grep`, `crates/pi-uu-diff`, and everything that had accumulated inline in `pi-shell` (`fd`, `cmp`, `which`, the moreutils set, and the `ps`/`top`/`pgrep`/`pkill`/`pidwait`/`kill`/`sleep`/`timeout`/`nohup` process builtins) now live beside the bash builtins they sit next to at runtime, and register through `pi_builtins::utility_builtins()` and `pi_builtins::process_builtins()`. `pi-shell/src/shell.rs` shrank by ~4,200 lines.
-
-### Fixed
-
-- Fixed `sort --compress-program` spawning its compressor and decompressor without the shell's working directory or exported environment, so a program installed only on the shell's `PATH` was not found, and with stderr inherited from the host process, where its diagnostics could corrupt the TUI. Both children now launch through the shell's child context and their stderr is forwarded to the command's own file descriptor.
-- Fixed `realpath -q` exiting 0 after a failed operand; it suppresses the diagnostic but now reports failure, matching GNU.
-
-### Removed
-
-- Removed `crates/pi-uutils-ctx`. Utility builtins previously reached their stdio, working directory, and environment through a thread-local context installed around each invocation; they now receive an explicit `Host` value (`pi-builtins/src/host.rs`) carrying the command's file descriptors, the shell working directory, the exported environment, cancellation, and the accumulated exit status. The uutils entry-point plumbing (`uumain`, `UResult`/`UError`, `set_exit_code`, `crate_version!`) went with it; each utility is now an ordinary brush builtin implementing `host::Utility`.
-
-## [17.2.11] - 2026-08-07
-
-### Added
-
-- Added support for Windows hosts in `bun run build`, enabling local N-API builds against VS Build Tools without requiring a pre-configured vcvars prompt.
-
-### Changed
-
-- Replaced the miniaudio (`maudio`) dependency with in-house platform audio backends for `AudioCapture`/`AudioPlayback`: CoreAudio AudioQueue on macOS, shared-mode WASAPI on Windows, and PulseAudio (ALSA fallback) loaded via `dlopen` on Linux. Removes the bindgen/libclang requirement and the Windows rustc-ICE workaround from the native build.
-
-### Fixed
-
-- Fixed CPU feature detection (AVX2) on Windows hosts, resolving an issue where the native addon loader and local builds incorrectly fell back to the baseline variant, while improving startup performance by ~270ms.
-- Fixed `bun run build:bindings` failing on Windows due to incorrect resolution of the `@napi-rs/cli` entry point.
-- Fixed a compiler crash (rustc ICE) when building the `maudio` package for Windows.
-- Fixed synthesized macOS keyboard and pointer events suppressing physical user input.
-- Fixed several Wayland input and capture issues, including preventing read-only calls from acquiring persistent input control, fixing GNOME Wayland pointer input initialization, and resolving conflicts between `libei` input and PipeWire screen capture.
-- Fixed compilation of the `wayland-pipewire` Cargo feature.
-- Improved security on Wayland by cleaning up orphaned world-readable RemoteDesktop restore tokens on startup.
-
-## [17.2.10] - 2026-08-06
-
-### Fixed
-
-- Fixed per-window capture failing on Wayland with `InvalidTarget` errors for window IDs returned by `desktop.windows()`.
-- Fixed `desktop.capabilities()` incorrectly reporting `capture: true` on Wayland builds compiled without the `wayland-pipewire` feature.
-
-## [17.2.9] - 2026-08-05
-
-### Changed
-
-- Bounded fuzzy-find scored-match retention to the top-K results (worst-first heap) instead of collecting and fully sorting every hit; ranking and totals are unchanged ([#7415](https://github.com/can1357/oh-my-pi/issues/7415)).
-
-### Fixed
-
-- Fixed newer OMP versions deleting a freshly created older native addon cache directory during concurrent startup, which could interrupt extraction with `ENOENT`.
-
-## [17.2.7] - 2026-08-03
-
-### Added
-
-- Added missing procps/BSD output format specifiers and aliases to the in-process `ps` shell builtin, including support for columns like `tpgid`, `pri`, `flags`, `wchan`, and various user/group/time fields.
-- Updated `ps -j` to include the TPGID column, `ps -l` to display the single-character S column, and the STAT column to support the `+` foreground process group flag.
-
-## [17.2.6] - 2026-08-03
-
-### Added
-
-- Added non-blocking, process-owned `FileLock` bindings using abstract Unix sockets on Linux, named mutexes on Windows, and persistent `flock(2)` sidecars on other Unix platforms.
-
-## [17.2.5] - 2026-08-03
-
-### Breaking Changes
-
-- Replaced DesktopSession.execute(actions, window) and action batches with dedicated per-operation methods for capture, pointer, keyboard, window, and accessibility. Capture capabilities now apply per call, and coordinate input requires a prior frame for the same target.
-
-### Added
-
-- Added a cross-platform, in-process ps shell builtin supporting BSD/procps selection forms, custom output columns, sorting, process metrics, and header suppression.
-- Added unified desktop backends for macOS, Win32, X11, and Wayland behind a single session API, featuring capture-free window discovery, isolated capture, explicit background/foreground delivery, native accessibility trees (AX/UIA/AT-SPI) with generational references, and structured errors for unsupported background input.
-
-### Fixed
-
-- Fixed accessibility snapshots incorrectly marking a window root as focused based on its app-local AXFocused attribute when another application held global focus; the root annotation now correctly reflects the global window-roster focus flag.
-- Improved coordinate-frame error messages for pointer input before capture, out-of-frame coordinates, and between-display points to clearly explain the capture-frame contract and remedy instead of throwing a generic bounds check.
-- Fixed duplicated characters in AppKit targets on macOS caused by background keyboard events being posted through both CoreGraphics and SkyLight; events are now delivered once via the authenticated SkyLight route.
-
-## [17.2.2] - 2026-07-31
-
-### Changed
-
-- Updated native HTML-to-Markdown rendering to html-to-markdown-rs 3.9.2 defaults, which may result in formatting differences (such as fenced code blocks and cycling nested-list bullets) compared to version 2.30.0.
-
-### Fixed
-
-- Fixed a heap corruption crash when opening PulseAudio on Linux ARM64 by shipping target-specific miniaudio Rust layouts for GNU and musl native addons.
-- Fixed local Bazel addon builds on NixOS by exposing system CMake tools to sandboxed build scripts and correctly bundling Opus.
-- Fixed workspace native addon loading to correctly prefer the workspace build over an installed leaf package.
-- Fixed process crashes caused by pathological HTML inputs; conversions that exceed the native-stack DOM depth limit now reject instead of returning silently truncated Markdown.
-
-## [17.2.1] - 2026-07-30
-
-### Fixed
-
-- Fixed the `computer` tool advertising Wayland support that never worked: on the default rootless XWayland (GNOME/KDE/sway) the X11 root window has no readable pixmap, so root `GetImage` failed on every screenshot with a raw `BadMatch` protocol dump. `Monitor::all` now probes root drawability at initialization and fails fast with an actionable `DESKTOP_BACKEND_UNAVAILABLE` message naming the rootless-XWayland constraint, and `docs/computer-use.md` now lists rootless XWayland as unsupported ([#7085](https://github.com/can1357/oh-my-pi/issues/7085)).
-
-## [17.2.0] - 2026-07-30
-
-### Changed
-
-- Split the native voice engine (miniaudio capture/playback, WebRTC peer, Opus media) out of the `pi-natives` addon crate into a napi-free `pi-voice` rlib. The addon keeps thin `#[napi]` adapters, so the JS API is unchanged; the webrtc/opus/miniaudio dependency graph now compiles once into the library and no longer rebuilds with the addon leaf (which recompiles every release via its version-sentinel edit).
-- Release binaries now build in parallel with the test fan-out; npm leaf publishing moved to a dedicated post-validation job (`release_native_leaves`), and darwin release bazel caches are pre-warmed on native-affecting main pushes — cutting release wall time from the previous serialized tests → cold darwin build pipeline.
-
-## [17.1.8] - 2026-07-28
-
-### Fixed
-
-- Fixed an issue on macOS (darwin) where the native addon delivered zero AudioCapture callbacks, which prevented microphone audio from being captured.
-
-## [17.1.6] - 2026-07-27
-
-### Changed
-
-- CI now exports Bazel disk caches only after exact misses and reuses one native addon artifact across Linux test and release jobs. macOS release jobs now build only their own architecture.
-- Native addons now build with Bazel (rules_rust + hermetic zig cc toolchains for linux-gnu/musl, host Xcode for darwin, and a hermetic clang-cl + xwin toolchain for windows-msvc) instead of the napi CLI + cargo-zigbuild/cargo-xwin pipeline. `bun run build` drives `scripts/bazel-natives.ts`; TypeScript binding regeneration moved to `bun run build:bindings` (needed only when the Rust API surface changes). CI caches through a content-addressed bazel-remote action cache instead of sccache + target-directory snapshots, cutting warm native rebuilds from ~20 minutes to seconds and cold cache-hit builds to ~2.5 minutes.
-
-### Fixed
-
-- napi binding build failures now surface the exit code and the tail of stdout/stderr instead of a bare "napi build failed" message ([#6799](https://github.com/can1357/oh-my-pi/pull/6799)).
-- Silenced cross-platform Rust build warnings: dead-code on unix-only fields/helpers in `pi-uutils-ctx`, `pi-shell` (fd owner filters, coreutils argv), and vendored `uu-find`/`uu-stat` when compiling for Windows, and deprecated `libc::time_t` casts in `pi-iso` on musl. `pi-walker` now declares the `windows-sys` features it uses (`Win32_Foundation`, `Win32_Security`, `Win32_Storage_FileSystem`, `Win32_System_IO`) instead of relying on workspace-wide feature unification.
-
-## [17.1.5] - 2026-07-27
-
-### Fixed
-
-- Fixed the native `sort` builtin panicking with `SendError(..)` at `chunks.rs:248` when the chunk-channel receiver disconnected early (e.g. a consumer thread stopping after an error or closed output); the reader now stops gracefully instead of unwrapping the failed send, and a panicking external-sort worker thread is surfaced as an error instead of silently emitting truncated output ([#6736](https://github.com/can1357/oh-my-pi/issues/6736)).
-
-## [17.1.4] - 2026-07-26
-
-### Added
-
-- Added the `@oh-my-pi/pi-natives/desktop` factory entry, which defers native addon loading until a desktop worker initializes its session.
-
-### Fixed
-
-- Fixed Linux native audio over forwarded PulseAudio servers: capture now handles 125 ms Android fragments without stalling, and playback buffers enough audio to avoid TCP underruns and stuttering ([#6628](https://github.com/can1357/oh-my-pi/pull/6628) by [@anatoli-tsinovoy](https://github.com/anatoli-tsinovoy)).
-- Fixed older running OMP versions deleting newer native addon cache directories during cleanup, which could race a new version's first-run extraction and crash with `ENOENT`.
-- Fixed macOS computer screenshots occasionally returning the pre-action frame instead of reflecting completed keyboard and pointer input ([#6595](https://github.com/can1357/oh-my-pi/pull/6595) by [@wolfiesch](https://github.com/wolfiesch)).
-
-## [17.1.3] - 2026-07-24
-
-### Changed
-
-- `astEdit` without an explicit `lang` now rewrites mixed-language paths per file (each file parsed in its own inferred language, patterns compiled per language) instead of erroring when the path/glob spans multiple languages. A pattern that parses in no discovered language is still reported (or fails the call under `failOnParseError`); files whose language cannot be inferred surface as per-file parse errors instead of aborting the whole call.
-
-## [17.1.2] - 2026-07-24
-
-### Fixed
-
-- Fixed native addon builds with CMake 4.x (bundled opus policy floor) and stopped passing `-C target-cpu=native` on darwin arm64, which baked build-host CPU features into shipped addons and broke `ring` compilation.
-
-## [17.1.1] - 2026-07-24
-
-### Added
-
-- Added native `AudioCapture`, `AudioPlayback`, and `LiveWebRtcPeer` classes for low-latency microphone capture, gapless speaker playback, and WebRTC offer/answer sessions with Opus media and `oai-events` data-channel delivery.
-- Added a macOS `deviceCheckGenerateToken` export that generates Apple DeviceCheck attestation tokens natively: it drives `DCDevice.generateToken` through raw Objective-C runtime FFI with a hand-built completion block literal and a bounded one-second wait, resolving `{ supported, tokenBase64, error, latencyMs }` to mirror the ChatGPT desktop app's `devicecheck.node` addon contract. Non-macOS builds resolve `supported: false` without touching the network.
-- Added a genuine native desktop backend for computer use, bundled in the core addon on every published platform: macOS Quartz/CGEvent, Windows Win32/`SendInput`, and a pure-Rust Linux X11 backend (`x11rb` capture over the display socket, XTest input with keysym mapping) that links no GUI system libraries — so Linux x64/arm64, glibc and musl are all supported and headless hosts are unaffected. Wayland sessions work through XWayland. Execute batches enforce a 60-second native deadline (`DESKTOP_DEADLINE_EXCEEDED`) and never emit input after it expires; unsupported pure-Wayland capture and out-of-XTest-range or negative-origin coordinate layouts fail closed.
-
-### Fixed
-
-- Fixed macOS computer screenshots taking roughly 30 seconds under Bun by replacing xcap's deprecated window-list capture with a bounded system capture path; direct screenshots now complete in under half a second on the verified host.
-
-## [17.0.8] - 2026-07-22
-
-### Added
-
-- Added jsdiff-compatible native diff exports: `diffLines`, `diffWords`, `diffLineRuns`, and `structuredPatchHunks`.
-- Added batch vector kernels for mnemopi recall paths: `cosineSimilarityPairs`, `vectorIndexTopK`, and `mmrRerankIndices`.
-
-### Changed
-
-- Updated diff functions (`diffLines`, `diffWords`, `diffLineRuns`, `structuredPatchHunks`) to process UTF-16 code units natively end to end via `Utf16String`, supporting ill-formed JS strings with unpaired surrogates without throwing or converting to UTF-8.
-
-### Fixed
-
-- Fixed a critical issue where the in-process `rm` builtin treated an empty path operand as the current working directory, causing `rm -rf ""` to recursively delete the current directory. Empty operands are now rejected, matching GNU `rm` behavior.
-
-### Removed
-
-- Removed unused `similar` crate dependency and dev-dependency on npm `diff`.
-
-## [17.0.5] - 2026-07-18
-
-### Added
-
-- Added optional PTY start callbacks that report the spawned child PID before command completion.
-
-## [17.0.3] - 2026-07-17
-
-### Fixed
-
-- Fixed `~` (tilde) not expanding for every element of a brace expansion in the bash tool, so `mkdir -p ~/project/{a,b}` now creates both `a` and `b` under `$HOME/project` instead of leaving a literal `~/project/b` in the working directory ([#5819](https://github.com/can1357/oh-my-pi/issues/5819)).
-- Fixed ANSI text wrapping to close and restore OSC 8 hyperlinks at physical line boundaries, preventing link targets from leaking into appended content ([#5885](https://github.com/can1357/oh-my-pi/issues/5885)).
-
-## [17.0.2] - 2026-07-17
-
-### Fixed
-
-- Fixed an issue where running `uv run --extra <package> pytest` bypassed native pytest minimization due to a wrapper parsing error.
-- Fixed a bug where timed-out shell pipelines dropped captured output and could cause Windows hosts to terminate during teardown. (#5316)
-
-## [17.0.1] - 2026-07-16
-
-### Fixed
-
-- Fixed the pi-natives version sentinel emitting "reinstall to re-sync" when a long-lived process survives an in-place upgrade: the loader now detects that the resident addon exposes a _prior_ release's sentinel and reports "omp was upgraded while this session was running — restart to pick up the new version (disk is already consistent)" instead of misdiagnosing it as a stale on-disk file ([#4812](https://github.com/can1357/oh-my-pi/issues/4812)).
-
-## [17.0.0] - 2026-07-15
-
-### Fixed
-
-- Fixed the in-process grep builtin to correctly handle escaped alternation (\|) in default and -G (GNU basic-regex) searches, while preserving the correct regex dialects for -E, -F, and -P.
-
-## [16.5.2] - 2026-07-14
-
-### Fixed
-
-- Fixed an issue where Windows PTY callers were forced through shell command re-quoting by supporting direct executable and argument launching.
-
-## [16.4.6] - 2026-07-12
-
-### Added
-
-- Added an in-process `readlink` shell builtin (vendored from uutils coreutils 0.8.0), supporting `-f`/`-e`/`-m` canonicalization, `-n`/`-z` delimiters, and `-v`/`-q`/`-s` verbosity, with path operands resolved against the shell working directory.
-- Added in-process shell builtins for `realpath`, `touch`, `stat`, `date`, `mktemp`, `seq`, `yes`, `printenv`, `ln`, `truncate`, `tac`, `nproc`, `uname`, `whoami`, and `hostname` (vendored from uutils coreutils 0.8.0), plus native `which` (shell PATH lookup) and `diff` (unified output, `-U`/`-q`/`-N`, binary detection, recursive directory compare) builtins. All resolve path operands against the shell working directory, read the shell's exported environment, and honor abort/timeout cancellation; `ln` is gated with the destructive set (`PI_DISABLE_UUTILS_DESTRUCTIVE`), and system-mutating modes (`date --set`, hostname setting) are disabled.
-
-### Fixed
-
-- Fixed `ast_edit` rejecting byte-identical duplicate replacements as "Overlapping replacements detected": multiple rewrite ops matching the same node with the same output now collapse into one deterministic edit (deduped in both the preview listing/counts and the apply pass), so only genuinely divergent overlaps error.
-
-## [16.4.5] - 2026-07-11
-
-### Added
-
-- Added context-safe, in-process shell builtins for common utilities including base64, basename, dirname, cut, tee, tr, paste, comm, sed, xargs, jq, and the md5sum/sha/b2sum checksum family. These builtins run without spawning external binaries, support pipelines, respect shell-relative paths and environment variables, and honor abort/timeout cancellation.
-
-## [16.4.4] - 2026-07-11
-
-### Fixed
-
-- Fixed fuzzyFind tie-breaking logic to prefer shallower paths first, preventing deeply nested matches from ranking above shallow ones on score ties.
-- Fixed macOS installation issues for pi-natives by statically linking PCRE2, removing the runtime dependency on Homebrew's dynamic libpcre2-8.0.dylib library.
-
-## [16.4.3] - 2026-07-11
-
-### Fixed
-
-- Optimized non-recursive glob patterns (e.g., `dir/*.json`) to prevent traversing entire subtrees, significantly improving performance and preventing timeouts when searching large directories.
-- Fixed native filesystem searches (`glob`, `grep`, and AST search/edit) incorrectly excluding explicitly rooted directories due to ancestor ignore rules.
-
-## [16.3.13] - 2026-07-09
-
-### Fixed
-
-- Fixed unbounded memory growth in the native bash output bridge when a command produces output faster than the JS event loop consumes it: the shell streaming path now uses a bounded chunk queue with real backpressure (pipe readers park until the JS callback catches up, parking the child on its pipe) instead of buffering the entire surplus in memory. No output is dropped — the rolling tail view, `[raw output: artifact://…]` lossless capture, and byte accounting are unaffected ([#4078](https://github.com/can1357/oh-my-pi/issues/4078)).
-- Fixed `readImageFromClipboard` on Windows failing with "could not be converted to the appropriate format" for screenshots taken by Qt-based tools such as PixPin and Snipaste. arboard hands their `CF_DIBV5` payload (`BI_RGB` plus an alpha mask, rewritten to `BI_BITFIELDS`) to a header-less BMP decode that mis-places the pixel offset for V4/V5 bitfield headers; the native reader now falls back to decoding the raw `CF_DIB` clipboard bytes directly, so image paste no longer depends on the PowerShell bridge. ([#3426](https://github.com/can1357/oh-my-pi/issues/3426))
-- Fixed OMP being killed outright (OOM on memory-capped hosts such as WSL) when an output-heavy bash command hit its timeout: the unbounded output-bridge backlog could grow by gigabytes before cancellation and starve the JS event loop far past the deadline; with the bounded backpressured bridge the run resolves at its deadline with flat memory ([#4866](https://github.com/can1357/oh-my-pi/issues/4866)).
-
-## [16.3.12] - 2026-07-08
-
-### Fixed
-
-- Fixed the native build script failing to locate the `@napi-rs/cli` `napi` binary on Windows because the `PATH` lookup joined entries with a Unix `:` separator instead of the platform delimiter (`path.delimiter`).
-- Fixed a Windows regression where an abnormal `omp` exit or bash cancellation could `TerminateProcess` unrelated `pwsh.exe` / `powershell.exe` sessions (including other Cursor terminal tabs). `SpawnRegistry` stored only the raw pid of each brush-spawned child and re-opened it via `Process::from_pid` at cancellation time; between those two moments Windows could recycle a freed pid onto an unrelated PowerShell, and `signal_tree` then walked the wrong subtree via Toolhelp. The observer now pins a stable `Process` handle at spawn time — on Windows the open handle keeps the pid slot reserved, on Linux the pidfd carries identity, on macOS the `(pid, start_time)` triple detects impersonation — so cancellation can only reach children this run actually launched. The registry sweeps exited entries once the recorded set crosses a small threshold so a long bash loop of short external commands cannot pin one owned OS handle per historical spawn. ([#4605](https://github.com/can1357/oh-my-pi/issues/4605))
-
-## [16.3.6] - 2026-07-04
-
-### Changed
-
-- Rewrote native `grep` directory search to stream while the tree is walked: a work-stealing parallel traversal feeds searchers directly, and content-mode match budgets now terminate the walk itself instead of only the search. Limited searches keep deterministic path-ordered first pages at every budget size via windowed commits, with oversized files still deferred behind normal-sized results.
-- Faster filesystem walker: gitignore/ignore state is now derived from each directory's own listing instead of up to five per-directory stat probes, per-entry allocations were eliminated through pooled directory scratch buffers and reusable path builders, and a new parallel unordered file-candidate walk API backs full-scan grep.
-- Concurrent `grep` calls are no longer serialized against each other, searchers are reused per worker instead of rebuilt per file, and non-multiline patterns opt into grep-regex's line-terminator fast path with a compatibility fallback.
-
-## [16.3.0] - 2026-07-02
-
-### Added
-
-- Added `workingDir` to `ShellRunResult` to allow hosts to synchronize the session's current working directory without executing a hidden probe command.
-
-### Fixed
-
-- Fixed an issue where panics in native worker tasks (such as grep, AST parsing, globbing, workspace listing, HTML-to-markdown conversion, fuzzy finding, and clipboard image reading) would abort the host process instead of properly rejecting the returned JavaScript Promise.
-- Fixed a crash on Windows under low memory or commit charge conditions when spawning worker threads for token counting or sorting operations.
-
-## [16.2.11] - 2026-07-01
-
-### Fixed
-
-- Fixed high memory usage in native `astGrep` and `astMatch` by retaining only the requested page window of match payloads during broad searches while preserving exact totals.
-
-## [16.2.10] - 2026-06-30
-
-### Added
-
-- Added a platform-native no-ignore filesystem traversal path for `glob`/`grep` scans, using `getattrlistbulk` on macOS, `getdents64`/`statx` on Linux, and `NtQueryDirectoryFile` with `FileIdFullDirectoryInformation` on Windows while preserving the existing `WalkBuilder` path for gitignore-aware scans.
-
-## [16.2.7] - 2026-06-30
-
-### Added
-
-- Added embedded Silver TrueType font rendering support to `renderSnapcompactPng`, featuring automatic per-glyph fallback for missing bitmap characters and anti-aliased scaling for East Asian wide code points.
-- Added the `snapcompactSupportedChars` function to check font capability for specific characters.
-
-## [16.2.5] - 2026-06-28
-
-### Fixed
-
-- Fixed the in-process `grep` builtin rejecting GNU-grep's `--color`/`--colour` (with or without `=WHEN`) and `--version` flags. The shadowing rejection broke bash's near-universal `alias grep='grep --color=auto'`, causing bare `grep` in any pipeline to fail with exit 2. The builtin now accepts and ignores `--color[=WHEN]` (its output goes through in-process file descriptors, never a TTY, so ANSI injection would corrupt downstream consumers) and reports its version through the context streams ([#3755](https://github.com/can1357/oh-my-pi/issues/3755)).
-
-## [16.2.4] - 2026-06-28
-
-### Fixed
-
-- Fixed a crash in the in-process `tail` builtin where the host process would abort with a `BrokenPipe` panic if the stdout consumer closed the pipe early.
-
-## [16.1.23] - 2026-06-26
-
-### Added
-
-- Added Nix and Mermaid syntax highlighting support to `highlightCode`/`supportsLanguage` via vendored `Nix.sublime-syntax` and `Mermaid.sublime-syntax` definitions plus `nix`, `mermaid`, and `mmd` aliases.
-- Added in-process [uutils](https://github.com/uutils/coreutils)-backed shell builtins to the embedded brush `Shell`: `cat`, `head`, `tail`, `wc`, `sort`, `uniq`, `ls`, `find`, `grep`, `mkdir`, `rm`, and `mv`. These vendored + patched utilities run inside the shell process (no `fork`/`exec`), resolve path operands against the shell working directory, route stdio through the command's (possibly piped/redirected) file descriptors, read the shell's exported environment, and honor abort/timeout cancellation (a blocked `stdin` read unwinds cleanly). `grep` is built on the ripgrep `grep-*` crates and `find` on `uutils/findutils`; the rest are pinned to `uutils/coreutils` 0.8.0 (matching the bundled `uucore`). Registration is gated: set `PI_DISABLE_UUTILS_BUILTINS` to fall back to the system binaries for the whole set, or `PI_DISABLE_UUTILS_DESTRUCTIVE` / `PI_DISABLE_RM_BUILTIN` / `PI_DISABLE_MV_BUILTIN` to disable only the destructive `rm`/`mv` shadows.
-
-## [16.1.17] - 2026-06-24
-
-### Added
-
-- Added `setHangulCompatJamoWidthOverride(value)` to override the Hangul Compatibility Jamo (U+3131..U+318E) display width at runtime via a process-global atomic, instead of relying solely on the compile-time `cfg!(target_os = "macos")` heuristic. The actual width is decided by the client terminal (not the host OS), so the TUI resolves it from the terminal identity and pushes the result here. Encoding: `0` = platform default (macOS narrow, otherwise UAX#11), `1` = narrow (1 cell), `2` = wide (2 cells), `3` = Unicode width (no correction). The leaf width helpers read this override, so no width/slice/truncate/wrap signatures change.
-
-## [16.1.15] - 2026-06-22
-
-### Added
-
-- Added `Shell.liveBackgroundJobCount()` reporting the number of live external background jobs (`&`/`nohup` children) on a persistent session, reaping completed jobs first via a silent `poll()`. Lets the host retain a shell whose background process is still running instead of dropping it (which would SIGKILL the child via kill-on-drop).
-
-### Fixed
-
-- Fixed `pi_natives` failing to load in Bun worker threads on macOS x64 when the host built only the `modern` (AVX2) variant. The runtime detector's `child_process.spawnSync("sysctl", …)` returned null from the worker even though the build-time detector succeeded in the parent, so `loadNative()` resolved `variant=baseline` and searched a file list that excluded the on-disk `pi_natives.darwin-x64-modern.node`. Resolution now prefers `Bun.spawnSync`, tries `/usr/sbin/sysctl` before bare `sysctl`, and caches the first context's verdict via a private env key so child workers and subprocesses inherit it instead of re-detecting ([#3238](https://github.com/can1357/oh-my-pi/issues/3238)).
-
-## [16.1.14] - 2026-06-22
-
-### Fixed
-
-- Enabled full Julia syntax highlighting support in highlightCode
-
-## [16.1.12] - 2026-06-21
-
-### Added
-
-- Added Julia syntax highlighting to `highlightCode`/`supportsLanguage` via a vendored `Julia.sublime-syntax` folded into syntect's default set (`jl`/`julia` aliases); syntect ships no Julia grammar.
-
-## [16.1.8] - 2026-06-20
-
-### Breaking Changes
-
-- Changed renderSnapcompactPng to return a promise instead of a string value
-
-### Fixed
-
-- Fixed directory `grep` continuing to walk large trees after the requested content match budget had already been satisfied, which could make broad coding-agent searches time out before returning the first page of matches ([#2738](https://github.com/can1357/oh-my-pi/issues/2738)).
-
-## [16.0.11] - 2026-06-19
-
-### Fixed
-
-- Fixed native shell execution reporting `pi-natives:command: syntax error at end of input` for a valid `&&`/`;` chain whose later pipeline stage is a compound command, e.g. `echo x && git log | while read h; do …; done | head`. The output minimizer's segmented-chain runner rebuilds each chain segment from the brush-parser AST via `pipeline.to_string()` and re-executes that string, but `simple_segment` only validated the _first_ pipeline stage — so a compound later stage (`while`/`for`/`if`/subshell) was re-serialized without its terminator (`Display` drops it) and re-run as broken shell. `simple_segment` now requires every stage to be a `Display`-safe simple command, and — closing the recurring class of brush `Display` round-trip divergences (here-doc close-tag quoting, multi-byte char/byte offsets) at its root — each reconstructed segment is re-parsed and must match the original pipeline shape before the chain runner executes it; any divergence runs the command whole via the unsegmented path instead of corrupting it.
-
-## [16.0.7] - 2026-06-18
-
-### Added
-
-- Added Fortran support to the AST tooling, including file/alias resolution.
-
-## [16.0.6] - 2026-06-18
-
-### Removed
-
-- Removed the `cache` option from `GrepOptions`
-
-## [16.0.4] - 2026-06-17
-
-### Fixed
-
-- Fixed `summarizeCode` BFS unfold aborting the entire pass when it hit an oversized, un-unfoldable leaf span (e.g. an HTML `<style>` raw-text block, an embedded blob, or a minified line) whose only unfold candidate is its whole body. The overflow check used to `break` the breadth-first loop, so any large leaf encountered before its siblings starved the rest of the tree — an HTML page summarized to `<style> ... </style>` plus `<div class="page"> ... </div>`, collapsing the document body into one dead `...`. An overflowing span is now skipped (left folded, its subtree unexplored) and the BFS keeps unfolding the remaining queued siblings, so structured siblings like the `<body>` DOM are revealed up to `unfoldLimit` while the oversized leaf stays folded.
-
-## [16.0.2] - 2026-06-16
-
-### Added
-
-- Added Emacs Lisp (`.el`, `.emacs`, `emacs-lisp`/`elisp`) support to native tree-sitter language inference, enabling astGrep/astEdit, summarizeCode, and blockRangeAt on Emacs Lisp source.
-
-## [16.0.1] - 2026-06-15
-
-### Fixed
-
-- Fixed shipped Linux native addons failing to load with `version 'GLIBC_2.39' not found` on distributions older than Ubuntu 24.04. After native builds moved onto the Ubuntu 24.04 (glibc 2.39) self-hosted runner, the x64 addon was a plain host build that linked the runner's glibc and the arm64 cross-build floated up to GLIBC_2.30; the `linux-x64` (baseline + modern) and `linux-arm64` addons are now built through `cargo-zigbuild` against a pinned glibc 2.17 floor, restoring portability to any glibc ≥ 2.17 (CentOS 7 / Ubuntu 14.04 era).
-- Fixed Linux native builds hard-failing when `RUSTC_WRAPPER=sccache` points at an unavailable shared cache backend. The native build script now retries the `napi` build once without the sccache wrapper after a cache-storage startup failure, so install smoke tests and local fallback builds can proceed while preserving the cached fast path when the backend is healthy.
-- Fixed shell cancellation cleanup failing to reap child processes inside containers whose guest kernel was built without `CONFIG_PROC_CHILDREN` (e.g. some Kata/microVM guests): the Linux descendant walk relied solely on `/proc/<pid>/task/<tid>/children`, which does not exist there, so `children()` / `live_descendants()` returned empty and termination waves never reached the children. It now falls back to scanning `/proc` and grouping by parent pid (the primitive the macOS path already uses) when no `children` file is readable, keeping the cheap per-task fast path on kernels that support it.
-
-## [15.13.1] - 2026-06-15
-
-### Fixed
-
-- Fixed `pi-natives` deadlocking at addon load (`dlopen` hang) on some Linux hosts. The load-time Tokio runtime install added in 15.12.6 ran inside `#[module_init]`, which executes while the dynamic-loader lock is held; building the multi-thread runtime there eagerly spawns worker threads, and a fresh worker blocking to acquire the loader lock the init thread still owns deadlocks the whole load (every native consumer hangs at startup). The runtime is now built from an exported `__ompInstallTokioRuntime` that the JS loader calls once, immediately after `dlopen` returns and before any async native runs; `#[module_init]` only installs the crash handler. napi-rs materializes its runtime lazily on first async use (`RT` is a `LazyLock`) and `create_custom_tokio_runtime` only records the runtime, so the post-load install is still adopted — preserving the Windows commit-limit thread probing/back-off from 15.12.6 without spawning under the loader lock.
-- Fixed `blockRangeAt` (and thus the edit tool's `replace block` / `delete block` / `insert after block` ops) returning no block for a construct whose opening line follows a blank line — most visibly in Swift, where `replace block` on a SwiftUI `var body: some View {` (or any statement/declaration after a blank line) failed with "could not resolve a syntactic block… (unsupported language, blank/closer line, or parse error)". tree-sitter-swift inserts a zero-width separator node at the start of a statement that follows a blank line; the resolver queried the first content column with a zero-width point range, which `ts_node_named_descendant_for_point_range` absorbs into that invisible node and bubbles back up to the enclosing body (or the file root), so no block was found. The query now spans the first content character (a one-column-wide range) so it skips zero-width nodes and descends into the node that actually begins on the line.
-- Fixed native shell execution reporting `unterminated here document sequence` for a multi-command line that contains a here-doc with a quoted or escaped delimiter (`<<'TAG'`, `<<"TAG"`, `<<\TAG`) followed by another command (e.g. a `sqlite3 … <<'SQL' … SQL` query followed by an `echo`/second command). The output minimizer's segmented-chain runner rebuilds each `&&`/`;`/newline segment from the brush-parser AST via `pipeline.to_string()`, and that `Display` impl re-emits a quoted/escaped here-doc's _closing_ delimiter with its quotes intact (`'SQL'` instead of the required bare `SQL`) — an invalid close tag that the re-run segment never matches. Here-doc-bearing pipelines are now ineligible for segmentation, so the command runs whole via the unsegmented path (where the executor parses it correctly); a lone here-doc was unaffected because it was never segmented.
-- Fixed native addon loading leaving stale `~/.omp/natives/<version>` cache directories behind after updates; successful loads now remove older version directories best-effort.
-- Fixed Linux source-built native addons hanging during package import by keeping the Windows-only Tokio worker probe out of non-Windows module initialization ([#2553](https://github.com/can1357/oh-my-pi/issues/2553)).
-- Fixed `pi-iso` Windows clippy failures in symlink placeholder metadata, block-clone path resolution, and readonly cleanup handling ([#2379](https://github.com/can1357/oh-my-pi/pull/2379) by [@oldschoola](https://github.com/oldschoola)).
-
-## [15.12.6] - 2026-06-14
-
-### Fixed
-
-- Fixed `pi-natives` aborting the whole process at addon load on memory-constrained Windows hosts (`OS can't spawn worker thread`, typically OS error 1455 — pagefile/commit limit). napi-rs builds its own Tokio runtime with one eagerly-spawned worker per CPU, and that spawn _panics_ rather than erroring, so under `panic = "abort"` the failure was uncatchable. The addon now installs its own runtime at load: it probes how many threads the OS will actually grant (starting from the Tokio default, clamped to a small ceiling since CPU-heavy native work runs on libuv/Rayon and Tokio's separate blocking pool, not the scheduler workers), sizes the multi-thread runtime to the probed count, and falls back to a current-thread runtime if not even one worker can be spawned — no panic on any path.
-
-## [15.12.4] - 2026-06-13
-
-### Fixed
-
-- Fixed native shell execution rejecting quoted heredocs whose closing delimiter is the final line without a trailing newline, matching bash paste-run snippets.
-
-## [15.11.7] - 2026-06-12
-
-### Added
-
-- Added the X.org misc `6x12` and `8x13` BDF fonts (public domain, vendored in `crates/pi-natives/src/fonts/`) to `renderSnapcompactPng`, alongside two new options for the snapcompact eval-winner shapes: `stretch: false` renders glyphs at natural size on the requested cell box while keeping the 4-bit indexed encoder (e.g. 8x13 glyphs on an 8x16 pitch, the "8on16" shapes), and `columns: 2` flows pre-wrapped newline-separated lines down two newspaper columns with a 3-cell gutter (the "doc" shapes); in doc mode sentence hues also advance across a terminator followed by a newline
-- Added a line-break marker to `renderSnapcompactPng`: `U+2588` (FULL BLOCK) fills its entire cell box with pitch-black ink in both grid and doc layouts, ignoring the sentence hue and dim state, and counts as a sentence boundary after a `.`/`!`/`?` terminator
-
-### Changed
-
-- `renderSnapcompactPng` now clips the frame height to the text: the PNG stays `size` pixels wide but is only `usedRows * lineRepeat * cellHeight` tall (dim toggles are zero-width; doc layout counts `\n`-separated lines), so a partially filled frame no longer pads to a full square of blank rows
-- `renderSnapcompactPng` indexed frames now narrow the palette to the colors actually printed and pick the matching bit depth (plain `bw` 1-bit, dim/banded 2-bit, sentence hues up to 4-bit), and both encode paths moved from `Balanced` to `High` deflate: `8on16-bw` frames shrink ~35%, `6x12-dim` ~10%, sentence-hue doc frames ~9% — pure PNG, no decoder-side changes (lossless WebP was measured at only ~8% beyond this and rejected for provider-compatibility risk)
-
-## [15.11.4] - 2026-06-12
-
-### Fixed
-
-- Fixed `blockRangeAt` (and thus the edit tool's `replace block` / `insert after block` ops) failing on extensionless shell rc/profile files. `Path::extension` returns `None` for both bare (`zshrc`) and dotfile (`.zshrc`, `.bashrc`) forms, so language inference fell through to "unrecognized" and block resolution was permanently unresolvable on those files — an agent retrying the block op would loop on the same error. Known shell rc/profile basenames (`zshrc`/`zshenv`/`zprofile`/`zlogin`/`zlogout`/`bashrc`/`bash_profile`/`bash_login`/`bash_logout`/`bash_aliases`/`profile`/`kshrc`/`mkshrc`/`shrc`, with or without a leading dot) now resolve to the bash grammar.
-
-## [15.11.0] - 2026-06-10
-
-### Breaking Changes
-
-- Changed `renderSnapcompactPng(text, options)` to return a base64-encoded PNG `string` instead of a `Uint8Array`
-
-### Added
-
-- Added dim-span ink toggles to `renderSnapcompactPng`: `U+000E`/`U+000F` in the input switch to a dim gray ink (palette index 9) and back without occupying a glyph cell, letting callers visually de-emphasize spans such as archived tool output
-- Added `renderSnapcompactPng(text, options)`: rasterizes pre-normalized text onto a square PNG in an eval-validated snapcompact shape. Options select the bundled font (`5x8` X.org BDF or `8x8` unscii-8, both public domain, shipped in `crates/pi-natives/src/fonts/`), the ink variant (`sent` six-hue sentence cycling or `bw` black), line repetition (each text line printed N times, copies on a pale highlight band), and a target cell size — cells differing from the font's natural cell render via Lanczos3 stretch into an anti-aliased RGB frame (e.g. the OpenAI-optimal 6x6 unscii shape); native-cell shapes encode as 4-bit indexed PNG. Replaces the JS rasterizer/PNG writer previously in `@oh-my-pi/pi-agent-core`.
-
-## [15.10.12] - 2026-06-10
-
-### Added
-
-- Added deterministic shell-output minimization to the native shell pipeline, including opt-in per-command rewrite telemetry surfaced through `executeShell().minimized` for callers that want compact inline output plus a separately persisted original capture.
-
-### Fixed
-
-- Fixed native crash-log directory resolution diverging from the JS logger when `PI_CONFIG_DIR` is absolute: the config root now mirrors `path.join(homedir, PI_CONFIG_DIR)` semantics (absolute values re-rooted under `$HOME`, `.`/`..` components normalized), and an empty `PI_CODING_AGENT_DIR` no longer disables XDG state-dir resolution.
-- Fixed shell-output minimization condensing `pyright`/`basedpyright` `--outputjson` runs into a diagnostics summary; machine-readable JSON output now passes through untouched.
-- Fixed `pi-natives` aborting Bun on Windows with `memory allocation of N bytes failed` and no backtrace whenever the native cdylib hit a Rust panic or out-of-memory condition. The release profile uses `panic = "abort"`, so neither default handler emitted any context — Bun received only the bare message and tore down the TUI session before flushing. Module load now installs `std::panic::set_hook` and `std::alloc::set_alloc_error_hook` via `#[napi::module_init]`; both hooks capture `Backtrace::force_capture()` (so it works without `RUST_BACKTRACE=1`) and write a structured report — pid, thread, size/alignment for OOM, source location and message for panics, full backtrace — to the same logs directory the JS logger uses (`$XDG_STATE_HOME/omp/logs/` on Linux/macOS when the user has migrated to XDG and `PI_CODING_AGENT_DIR` isn't customized, otherwise `~/.omp/logs/`) and to stderr before the host process exits. The OOM hook prints the canonical allocation-failure line before any allocation-prone diagnostics and aborts immediately on re-entry, so real process-wide OOM still surfaces the fallback message instead of recursing in the report path ([#2211](https://github.com/can1357/oh-my-pi/issues/2211)).
-
-## [15.10.11] - 2026-06-10
-
-### Added
-
-- Added a `maxCountPerFile` option to `grep` that caps how many matches a single file may contribute, so one hot file can no longer exhaust the global `maxCount` budget in path order and starve every file sorted after it out of the result set entirely.
-- Added `PI_DEBUG_STARTUP` streaming markers to the addon loader (`native:loadNative:start`, `native:extractEmbeddedAddon:start`, `native:require:<file>`, `native:loadNative:done`), written with synchronous stderr writes so a hang inside first-run extraction or `dlopen()` — which blocks the event loop and defeats any timer-based diagnostics — still leaves the failing step as the last marker on stderr.
-- Added a `skippedOversized` count to `GrepResult`: directory walks now report how many files were silently skipped for exceeding the 4MB per-file grep limit (previously they vanished without a trace, letting callers conclude a symbol does not exist).
-
-### Changed
-
-- Parallelized the mtime-ranked `glob()` walk (the path OMP `find` always takes): per-thread bounded top-N heaps replace the single-threaded full-stat traversal, so large trees rank in a fraction of the wall clock while keeping the deterministic mtime-desc/path ordering and bounded memory.
-
-### Fixed
-
-- Fixed cross-line grep being a silent no-op on real files: `multiline` set the `(?m)` flag on the regex matcher but never enabled `multi_line` on the `Searcher`, which stayed line-oriented, so any pattern spanning a `\n` returned zero matches with no error.
-
-## [15.10.5] - 2026-06-08
-
-### Added
-
-- Added the `enclosingBlockBoundaries` native API (with `EnclosingBoundaryOptions` and `LineRange` types) that returns, for a set of visible line ranges, the off-window boundary lines of every multi-line tree-sitter node whose span crosses the window — the closer when an opener is shown and the opener when a closer is shown. Covers brace and indentation languages (Python) via real syntactic spans; returns `null` for unrecognized languages or sources with syntax errors so callers can fall back to a lexical scan.
-- Added a `nohup` shell builtin to the embedded `pi_shell`, shadowing the external `/usr/bin/nohup`. It runs its operand command and propagates that command's exit status (and reports `missing operand` / exit 125 with no operand), but deliberately does **not** mask `SIGHUP` or detach the child into a new session the way real `nohup` does. Agents reach for `nohup … &` assuming the shell is one-shot; in this persistent embedded shell that assumption is wrong and the only effect of real `nohup` was to leak background processes that outlived the host. The builtin keeps such commands as ordinary descendants so they are reaped with the host instead of surviving as orphans.
-
-## [15.10.2] - 2026-06-08
-
-### Added
-
-- Added the `super` modifier to `matchesKey` / `parseKey` / `parseKittySequence`. Key identifiers may now include `super+` (anywhere in the modifier prefix), and Kitty CSI-u sequences whose modifier mask contains the super bit (8) — e.g. Ghostty's macOS Option+Backspace `ESC [127;11u` — are now recognised instead of dropped ([#2064](https://github.com/can1357/oh-my-pi/issues/2064)).
-
-### Fixed
-
-- Fixed the native `copyToClipboard` leaving the X11 clipboard empty on Linux even while the process kept running. arboard answers clipboard `SelectionRequest`s from a background thread that lives only as long as a `Clipboard` instance exists, and the binding dropped its transient `Clipboard` immediately after `set_text` — tearing that thread down so the selection lost its owner and the clipboard read back empty (matching the `returned ok but clipboard=''` symptom). The Linux path now holds a single `Clipboard` for the lifetime of the process so the owner thread keeps serving, with no `xclip`/`wl-copy` subprocess; macOS/Windows keep the transient write on the calling thread ([#2075](https://github.com/can1357/oh-my-pi/issues/2075)).
-
-## [15.10.1] - 2026-06-07
-
-### Fixed
-
-- Fixed `applyBashFixups` corrupting commands that contain multi-byte UTF-8 before a trailing `| head`/`| tail` (or `2>&1`). `brush-parser` reports source positions as Unicode-scalar (char) offsets, but `pi_shell::fixup` sliced the command `&str` by those numbers as if they were byte offsets, so each multi-byte char (e.g. `✓`/`×` in a `grep -E` pattern) shifted the cut earlier and left a mangled command — e.g. `… |✓|×|XCTAssert" | tail -80` became `… |✓|×-80`, orphaning the closing quote and making the shell reject the whole pipeline with `unterminated double quote`. Positions are now translated to byte offsets before slicing.
-
-## [15.9.0] - 2026-06-04
-
-### Fixed
-
-- Bounded sorted `glob()` scans to `maxResults` during uncached traversal and emitted `onMatch` callbacks only for entries admitted to the bounded top-`maxResults` heap so broad OMP `find` progress and timeout partials stay consistent with the returned mtime-ranked set while keeping parent-process memory bounded ([#1761](https://github.com/can1357/oh-my-pi/issues/1761)).
-- Fixed `wrapTextWithAnsi` hanging (infinite loop) on text containing a BEL-terminated string escape — DCS/SOS/PM/APC (`ESC P`/`ESC X`/`ESC ^`/`ESC _`) closed by `BEL` instead of `ST`. `ansi_seq_len_u16` only accepted the `ST` (`ESC \`) terminator for these (OSC already accepted both), so a BEL-terminated APC such as the TUI cursor marker (`ESC _ pi:c BEL`) was left unclassified: it was miscounted as visible width and `break_long_word`'s non-ESC scan could not advance past the `ESC`, spinning forever. The terminator set now matches OSC (ST **or** BEL), and `break_long_word` defensively emits and steps over any escape it cannot classify so a malformed/unknown sequence can never wedge the wrap loop.
-
-## [15.7.0] - 2026-05-31
-
-### Added
-
-- Added `blockRangeAt` native API along with `BlockRange` and `BlockRangeOptions` types to return the 1-indexed line span of the outermost tree-sitter node beginning on a given line
-
-### Fixed
-
-- Fixed an interactive shell inside a **pipeline** (`zsh -i ... | awk`, `time zsh -i | cat`, etc.) suspending the embedded host with `suspended (tty input)`. The earlier embedded-host fix `setsid`-detached external children so they could not seize the host's controlling tty, but carved pipeline stages out because a later stage that `setpgid`-joined a detached leader failed with EPERM — leaving every pipeline stage in the host session, where an interactive child opened `/dev/tty`, `tcsetpgrp`'d itself to the foreground, and stopped the host (OMP) on its next tty read. `pi_shell` now detaches pipeline stages too: `child_session_action` returns `DetachSession` for any non-terminal-stdin child regardless of pipeline membership, and `execute_external_command` skips `process_group(...)` entirely for detached children so no cross-session `setpgid` is attempted. Pipeline stages no longer share one process group, which the embedded host does not rely on (cancellation walks the descendant tree and pipes are session-independent).
-
-## [15.6.0] - 2026-05-30
-
-### Changed
-
-- Changed npm publishing to ship `@oh-my-pi/pi-natives` as a small core loader package plus per-platform optional dependency leaf packages, so installs fetch only the host platform's native addon instead of every supported `.node` binary.
-
-## [15.5.10] - 2026-05-28
-
-### Fixed
-
-- Fixed background bash jobs pinning the JS main thread at ~200% CPU when the child process emits output in many tiny writes (printf-style progress, llama-cli token streams). `pi_shell`'s pipe reader forwarded every chunk through a separate `ThreadsafeFunction::call` per kernel `read(2)`, so a chatty child produced millions of cross-thread napi callbacks that the JS main thread had to drain serially — even after the child exited, the queue kept the process saturated for seconds. The bridge now greedily coalesces every chunk already in the mpsc queue into a single batched call (capped at 64 KiB) before crossing into JS, collapsing 1-byte writes into one napi dispatch and bringing the steady-state callback rate back to the JS event-loop's throughput.
-
-## [15.5.9] - 2026-05-28
-
-### Changed
-
-- Changed native addon extraction to skip re-extracting cached `.node` files when their size already matches embedded archive metadata
-- Changed standalone binaries to embed native addons as a compressed tarball and unpack them into the versioned native cache on first run instead of embedding each `.node` file uncompressed.
-
-### Fixed
-
-- Fixed CI native addon builds retaining ELF debug and symbol sections in release artifacts; stripped builds are now verified to reject `.debug_*`, `.zdebug_*`, `.symtab`, and `.strtab` sections.
-
-### Security
-
-- Hardened embedded addon archive extraction by rejecting unsafe entry names and non-file archive entries before writing binaries to disk
-
-## [15.5.4] - 2026-05-27
-
-### Added
-
-- Added `Hashline` class with methods to format headers, parse/apply hashline edits, split inputs, compute diffs, generate previews, and recover from stale hashes
-- Added `HashlineChunker` class to stream UTF-8 text into numbered hashline chunks incrementally
-- Added `HashlineCursorKind`, `HashlineEditKind`, and `HashlineTokenKind` exports for hashline cursor/edit/token discrimination
-- Added `unfoldUntilLines` and `unfoldLimitLines` options to `SummaryOptions` to control BFS unfold visibility with an optional hard cap
-
-## [15.5.0] - 2026-05-26
-
-### Fixed
-
-- Fixed bash heredocs (`<<`) and here-strings (`<<<`) deadlocking the shell on Windows past ~4 KiB and on macOS past 16-64 KiB. `brush_core::interp::setup_open_file_with_contents` wrote the entire body into an anonymous pipe synchronously before handing the reader to the next command; once the body exceeded the OS pipe buffer the writer blocked forever and the `bash` tool timed out at the hard 305 s ceiling without ever launching the consumer. The Linux fast path still uses `F_SETPIPE_SZ` to grow the pipe in-place; every other OS-threaded platform (and Linux bodies above `pipe-max-size`) now decouples the write onto a fire-and-forget thread that terminates naturally on drain or `BrokenPipe`; no-thread targets keep the upstream synchronous path so heredocs do not fail at thread spawn.
-
-## [15.3.2] - 2026-05-25
-
-### Fixed
-
-- Fixed `matchesKey` claiming `ctrl+m`/`ctrl+j`/`ctrl+i`/`ctrl+h`/`ctrl+[` for the single bytes terminals emit for Enter/Tab/Backspace/Escape in legacy mode. Pressing Enter no longer triggers a `ctrl+m` binding; the named keys now own those bytes and the colliding `ctrl+<letter>` combinations only match when the terminal disambiguates via the Kitty keyboard protocol or `modifyOtherKeys`. The same gate now also applies to `ctrl+alt+<letter>` legacy `ESC + <ctrl-char>` sequences (e.g. `\x1b\r` is Alt+Enter, not Ctrl+Alt+M). ([#1354](https://github.com/can1357/oh-my-pi/issues/1354))
-
-## [15.0.2] - 2026-05-15
-
-### Added
-
-- Added a per-release version sentinel napi export (`__piNativesV{major}_{minor}_{patch}`). The Rust `js_name` is bumped in lock-step with the package version by `scripts/release.ts`; the JS loader computes the expected name from `package.json#version` and throws an actionable error when the on-disk `.node` doesn't expose it. This converts the silent `<sym> is not a function` crash from a stale addon into a load-time failure pointing at the real fix.
-- Added `applyBashFixups(command)` — a synchronous brush-parser-driven rewrite that strips trailing `| head|tail …`, redundant `2>&1`, and the `|&` shorthand from top-level pipelines, returning `{ command, stripped }`. Replaces the hand-rolled top-level mask scanner in `pi-coding-agent`; tokenization, quoting, heredocs, command substitution, and nested compound commands are now handled by the real shell AST instead of regex/character-walking. Lives in `pi_shell::fixup` on the Rust side.
-
-### Fixed
-
-- Fixed `<sym> is not a function` crashes on Windows after `bun install -g @oh-my-pi/pi-coding-agent` updates while an `omp` process was running. Bun cannot overwrite a locked `node_modules/@oh-my-pi/pi-natives/native/pi_natives.win32-x64.node` and silently keeps the old binary alongside the new ESM wrapper, so the next launch loads mismatched code. The loader now mirrors the addon into `~/.omp/natives/<version>/` on Windows npm installs and prefers that copy at load time — each version gets its own filesystem path, so future updates land in `node_modules` unchallenged. The new version sentinel detects any remaining drift up front.
-- Fixed `$env:NAME` PowerShell references being collapsed to `:NAME` when brush forwarded a command to a PowerShell (or any) subprocess. `pi-shell` now defines `env=$env` as a non-exported global on every brush session so the bash parameter expansion of `$env` yields the literal `$env`, leaving `$env:NAME` intact. User-driven assignments (`env=prod`) push their own command-scope binding and shadow the fallback, preserving the bash POSIX contract. ([#1079](https://github.com/can1357/oh-my-pi/issues/1079))
-
-## [15.0.1] - 2026-05-14
-
-### Breaking Changes
-
-- Raised the minimum required Bun runtime version to >=1.3.14
-- Removed `PhotonImage` class, `ImageFormat` enum, and `SamplingFilter` enum from native exports. General-purpose image decode/resize/encode now uses [`Bun.Image`](https://bun.com/docs/runtime/image), which ships in Bun 1.3.14+ with statically-linked libjpeg-turbo, libspng, and libwebp plus SIMD geometry kernels — same operations, zero native-addon footprint. `encodeSixel` stays (no Bun equivalent for the SIXEL terminal protocol).
-- Removed `webp` Rust workspace dependency along with `PhotonImage`'s WebP encoder.
-
-## [14.9.9] - 2026-05-12
-
-### Breaking Changes
-
-- Removed `projfsOverlayProbe`, `projfsOverlayStart`, and `projfsOverlayStop` overlays APIs and `ProjfsOverlayProbeResult` type from the public natives interface
-
-### Added
-
-- Added unified isolation APIs `isoBackend`, `isoProbe`, `isoResolve`, `isoStart`, `isoStop`, `isoDiff`, and `isoIsUnavailableError` for selecting, probing, resolving, starting, stopping, and diffing isolated filesystems
-- Added `IsoBackendKind`, `IsoChangeKind`, `IsoDiff`, `IsoFileChange`, `IsoProbeResult`, and `IsoResolveResult` type exports to describe isolation backend capabilities and diff outcomes
-
-### Changed
-
-- Changed `native` exports to remove the platform-specific ProjFS-only overlay surface in favor of generic isolation controls
-
-## [14.9.5] - 2026-05-12
-
-### Fixed
-
-- Fixed shell cancellation occasionally killing the harness. The `pi_shell` descendant tracker harvested every descendant's `pgid` into the kill set, so any subprocess that inherited the harness's pgid (any helper spawned via APIs that do not call `setpgid` — sibling LSP/MCP processes, etc.) dragged `harness.pgid` into the list and the follow-up `kill(-harness.pgid, SIGTERM)` terminated the harness alongside the targets. The classifier now only adopts a `pgid` when its leader is itself one of the new descendants, and `kill_process_group` refuses the harness's own process group as a last-line defense.
-- Fixed macOS process-tree termination silently doing nothing. The descendant walk relied on `proc_listchildpids`, which on recent darwin kernels (25.4+) returns no entries when a process queries its own children, so `Process::descendants` came back empty and tree-kill cleanup never reached grandchildren. The walk now builds a one-shot `ppid → [pid]` map from `proc_listallpids` + `proc_pidinfo`, matching the approach already used by `find_by_path` and the Windows Toolhelp path.
-
-### Changed
-
-- Removed the 20 Hz background descendant tracker that scanned the harness's process tree for the entire lifetime of every shell command. Cancellation now does a small rescan-and-signal loop on demand (up to three waves — SIGTERM, then SIGKILL, then SIGKILL — with early exit as soon as no descendants remain). The previous tracker existed to pin process identities against PID reuse races, but `Process::from_pid` already pins identity by kernel start time / pidfd, so the constant scanning paid for nothing and added meaningful syscall load on macOS where each scan now does `proc_listallpids` + `proc_pidinfo` per pid.
-
-## [14.9.3] - 2026-05-10
-
-### Added
-
-- Added `idle`, `system`, and `user` options to `MacOSPowerAssertion` so callers can request specific macOS sleep-prevention modes (`caffeinate -i`, `-s`, and `-u`) in addition to the existing `display` option
-- Added support for combining multiple macOS power assertion flags in a single `MacOSPowerAssertion` handle
-
-### Changed
-
-- Changed `MacOSPowerAssertion.stop()` documentation to indicate it releases all held assertions and is safe to call repeatedly as a no-op
-
-## [14.9.2] - 2026-05-10
-
-### Added
-
-- Added `listWorkspace`, a native single-pass workspace walker that returns bounded tree entries and AGENTS.md directory-context candidates together.
-
-## [14.7.1] - 2026-05-06
-
-### Added
-
-- Added `size` property to `GlobMatch` for regular files to expose their byte size
-
-### Changed
-
-- Sped up native `grep` files-with-matches searches by stopping after the first match per file, reading small files without mmap overhead, and relying on grep-searcher binary detection instead of a separate full-file NUL scan.
-
-### Fixed
-
-- Fixed native `grep` `filesWithMatches` mode so `totalMatches` reports the number of matching files rather than line-match totals
-- Fixed native `grep` count-mode limits applying to files instead of matches, and restored timeout/abort cancellation checks for small native filesystem scans.
-
-## [14.7.0] - 2026-05-04
-
-### Added
-
-- Added `summarizeCode` function to expose native code summarization with `kind`, `startLine`, `endLine`, and optional `text` segments plus parse/elision metadata
-- Added `minBodyLines` and `minCommentLines` options to `summarizeCode` to control when function/body and multiline comment elision is applied
-- Added `SummaryOptions` and `SummaryResult` TypeScript definitions for typed `summarizeCode` input and output
-
-## [14.6.1] - 2026-05-02
-
-### Changed
-
-- Changed the native package loader from CommonJS analyzer-visible assignments to a template-rendered ESM entry point with explicit named exports
-
-## [14.5.13] - 2026-05-01
-
-### Changed
-
-- Stopped overriding `CARGO_TARGET_DIR` with an internal `target/napi-build/...` directory during native builds, so Cargo now uses the default or caller-provided target directory
-- Simplified native build profile suffix formatting without changing `local` and `ci` values
-- Changed the native build output behavior to avoid setting an isolated Cargo target directory automatically
-
-### Removed
-
-- Removed the host Zig CPU contract wrapper (`zig-safe-wrapper.ts`) and its `ZIG`/`PI_NATIVE_REAL_ZIG`/`PI_NATIVE_ZIG_TARGET`/`PI_NATIVE_ZIG_CPU` env handling, since the `zlob` Rust dependency that required Zig is gone
-- Removed the `ci-release-verify-natives` script and its AVX-512 marker scan from the release pipeline
-
-## [14.5.12] - 2026-04-30
-
-### Breaking Changes
-
-- Changed `waitForExit` to accept a single options object instead of a numeric timeout argument
-
-### Added
-
-- Added a `signal` option to `terminate` for cancelling termination while waiting for process shutdown
-- Added abort `signal` support to `waitForExit` via `ProcessWaitOptions`
-- Added a `ProcessWaitOptions` type and updated `waitForExit` to accept an options object
-
-## [14.5.9] - 2026-04-30
-
-### Fixed
-
-- Fixed shell minimizer output so successful commands whose noise is fully stripped still return `OK` instead of an artifact-only result
-
-## [14.5.6] - 2026-04-29
-
-### Added
-
-- Added shell minimizer support for CMake, CTest, Ninja, GoogleTest binaries, and Bun/Bunx wrappers that run those tools
-
-## [14.5.2] - 2026-04-26
-
-### Changed
-
-- Changed local native build profile from `dev` to `local` for non-CI builds, updating the profile used by the build and local build output label
-
-## [14.4.2] - 2026-04-26
-
-### Removed
-
-- Removed the `chunk` napi module (`ChunkState`, chunk schema, chunk rendering, chunk edit) and dropped `generate_chunk_schema()` from the build script
-
-## [14.3.0] - 2026-04-25
-
-### Added
-
-- Added `text` to `MinimizerResult` so consumers can replace rewritten output with the minimized replacement text
-- Added `settingsHash` to `MinimizerOptions` to verify the minimizer `settingsPath` contents against a xxHash64 digest before applying them
-- Added `minimized` output telemetry via `MinimizerResult` on `ShellExecuteResult` and `ShellRunResult`, exposing the applied minimizer filter and original/minimized byte counts when output is rewritten
-- Added a new `minimizer` option to `ShellExecuteOptions` and `ShellOptions` to configure per-command output minimization
-- Added the `MinimizerOptions` API with controls for enabling minimization, overriding settings via `settingsPath`, allow/deny lists (`only`, `except`), and `maxCaptureBytes` capture limits
-
-### Changed
-
-- Changed the shell output minimizer to more aggressively compact successful test runs, git output, large listings, grep/find results, source reads, and dependency manifests
-- Changed compound and piped shell commands to bypass output minimization entirely, keeping minimization limited to eligible whole-command output after the command exits
-
-### Fixed
-
-- Fixed chunk edit batches so later operations can reuse an initially validated checksum after an earlier operation changes that same chunk
-
-### Removed
-
-- Removed `PI_DEV` loader diagnostic env var and associated console logging in the native addon loader
-
-### Security
-
-- Added trust-gated loading for minimizer settings by requiring a matching `settingsHash` before accepting a settings file
-
-## [14.2.0] - 2026-04-23
-
-### Added
-
-- Added Dart support to `astGrep` and `astEdit` through the native tree-sitter Dart grammar ([#748](https://github.com/can1357/oh-my-pi/pull/748) by [@0fflineuser](https://github.com/0fflineuser))
-
-## [14.1.1] - 2026-04-14
-
-### Added
-
-- Added support for honoring the `ZIG` environment variable when resolving the Zig executable for native builds
-
-### Removed
-
-- Removed the `SearchDb` API from the natives type declarations
-- Removed the optional `db` parameter from `fuzzyFind`, `glob`, and `grep`
-- Removed the `fuzzyFind`, `glob`, and `grep` cache database argument previously used for search state
-
-## [14.0.5] - 2026-04-11
-
-### Breaking Changes
-
-- Made `tabWidth` parameter required (no longer optional) for `visibleWidth`, `truncateToWidth`, `wrapTextWithAnsi`, `sliceWithWidth`, and `extractSegments`
-- Removed `getIndentation`, `getDefaultTabWidth`, and `setDefaultTabWidth` (moved to `@oh-my-pi/pi-utils`)
-- `visibleWidth`, `truncateToWidth`, `wrapTextWithAnsi`, `sliceWithWidth`, and `extractSegments` now require an explicit `tabWidth` argument
-
-## [14.0.4] - 2026-04-10
-
-### Added
-
-- Added `normalizeIndent` option to `EditParams` to control indentation normalization for response rendering and inserted content
-- Added `hasConflicts()` method to detect unresolved merge conflicts in parsed files
-- Added `conflictCount()` method to count unresolved merge conflicts in the chunk tree
-
-## [14.0.2] - 2026-04-09
-
-### Added
-
-- Added `Decl` variant to `ChunkRegion` enum for accessing semantic declarations without leading trivia
-- Added `check:types` script for explicit TypeScript type checking
-- Added `lint` script for running Biome linter
-- Added `fmt` script for code formatting with Biome
-- Added package exports field with typed entry point configuration
-- Added turbo.json configuration for build task caching and optimization
-
-### Changed
-
-- Renamed `build:native` script to `build` for simpler invocation
-- Updated `check` script to separately call `check:types` for type checking
-- Modified tsconfig.json to extend `tsconfig.workspace.json` instead of `tsconfig.base.json`
-
-Older entries are archived in [packages/natives/CHANGELOG.md@2de014179b6a](https://github.com/cybermonklabs/oh-my-pi/blob/2de014179b6a9a8b0842663752cb9e804687dc62/packages/natives/CHANGELOG.md).
+Older entries are archived in [packages/natives/CHANGELOG.md@ab03d3e6ea48](https://github.com/cybermonklabs/oh-my-pi/blob/ab03d3e6ea4829e207f085aafe0a59d98748384f/packages/natives/CHANGELOG.md).

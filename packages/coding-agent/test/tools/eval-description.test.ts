@@ -8,7 +8,9 @@ import { JsRuntime, type RuntimeHooks } from "@oh-my-pi/pi-coding-agent/eval/js/
 import type { EvalPreludeDefinition } from "@oh-my-pi/pi-coding-agent/eval/preludes";
 import { disposeAllKernelSessions, executePython } from "@oh-my-pi/pi-coding-agent/eval/py/executor";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
-import { EvalTool, getEvalDocTopics, getEvalToolDescription } from "@oh-my-pi/pi-coding-agent/tools/eval";
+import { createBrowserPreludeDefinition } from "@oh-my-pi/pi-coding-agent/tools/browser/prelude-definition";
+import { EvalTool, getEvalToolDescription } from "@oh-my-pi/pi-coding-agent/tools/eval";
+import { getEvalDocTopics } from "@oh-my-pi/pi-coding-agent/tools/eval-doc-topics";
 import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
 import { TempDir } from "@oh-my-pi/pi-utils";
 
@@ -16,6 +18,7 @@ import { cfgEvalPy } from "@oh-my-pi/pi-coding-agent/eval/settings";
 import { cfgTaskMaxRecursionDepth } from "@oh-my-pi/pi-coding-agent/task/settings";
 
 function makeSession(opts: {
+	cwd?: string;
 	spawns?: string | null;
 	backends?: Record<string, boolean>;
 	settings?: Record<string, unknown>;
@@ -27,7 +30,7 @@ function makeSession(opts: {
 	const settings = Settings.isolated({ ...opts.backends, ...opts.settings });
 	if (opts.maxRecursionDepth !== undefined) cfgTaskMaxRecursionDepth.set(settings, opts.maxRecursionDepth);
 	return {
-		cwd: "/tmp/eval-test",
+		cwd: opts.cwd ?? "/tmp/eval-test",
 		hasUI: false,
 		getSessionFile: () => null,
 		getSessionSpawns: () => opts.spawns ?? "*",
@@ -38,58 +41,72 @@ function makeSession(opts: {
 	} as unknown as ToolSession;
 }
 
-/** Pull the model-facing cell-schema fields (sorted `language` enum + descriptions) from the flat wire schema. */
-function wireCellFields(tool: EvalTool): {
-	languages: string[];
-	languageDescription?: string;
-	codeDescription?: string;
-} {
+/** The sorted `language` enum of the flat wire schema. */
+function wireLanguages(tool: EvalTool): string[] {
 	const wire = toolWireSchema(tool as unknown as AiTool) as {
-		properties?: {
-			language?: { enum?: string[]; const?: string; description?: string };
-			code?: { description?: string };
-		};
+		properties: { language: { enum?: string[]; const?: string } };
 	};
-	const props = wire.properties;
-	const language = props?.language;
-	const languages = Array.isArray(language?.enum)
-		? [...language.enum].sort()
-		: typeof language?.const === "string"
-			? [language.const]
-			: [];
+	const { language } = wire.properties;
+	return language.enum ? [...language.enum].sort() : [language.const!];
+}
+
+function fixturePrelude(documentation: string, fields: Partial<EvalPreludeDefinition> = {}): EvalPreludeDefinition {
 	return {
-		languages,
-		languageDescription: language?.description,
-		codeDescription: props?.code?.description,
+		name: "fixture",
+		documentation: `Fixture summary line.\n\n${documentation}`,
+		javascript: "",
+		python: "",
+		exports: [],
+		async invoke() {
+			return { content: [] };
+		},
+		...fields,
 	};
 }
 
+/** A prelude whose `documentation` and `firstCallDocumentation` getters count their reads, like the browser's. */
+function countingPrelude(fields: Partial<EvalPreludeDefinition>) {
+	const reads = { documentation: 0, firstCallDocumentation: 0 };
+	const prelude: EvalPreludeDefinition = {
+		...fixturePrelude("COUNTED DOCUMENTATION", fields),
+		get documentation() {
+			reads.documentation++;
+			return "Fixture summary line.\n\nCOUNTED DOCUMENTATION";
+		},
+		get firstCallDocumentation() {
+			reads.firstCallDocumentation++;
+			return "FIRST CALL GUIDE";
+		},
+	};
+	return { prelude, reads };
+}
+
+/** A session that lists the browser prelude and can send its first-call guide. */
+function browserSession(act: "auto" | "on" | "off", modelRegistry?: ToolSession["modelRegistry"]) {
+	const session = makeSession({ settings: { "act.enabled": act }, preludes: () => [browser] });
+	session.modelRegistry = modelRegistry;
+	session.noteEvalPreludeCall = () => {};
+	const browser = createBrowserPreludeDefinition(session, { invoke: async () => ({ content: [] }) });
+	return { session, browser };
+}
+
 describe("eval tool description", () => {
-	it("drops the agents topic but keeps wait() when the session forbids spawning", () => {
-		// Subagents with spawns: undefined (resolved to "") cannot launch tasks.
-		// wait() remains usable with completion() handles.
+	it("drops the agents topic but keeps wait() when spawning is forbidden or recursion depth is exhausted", () => {
 		const options = { py: true, js: true, spawns: false };
-		const text = getEvalToolDescription(options);
-		expect(text).not.toContain("xd://eval/agents");
-		expect(text).not.toContain("workpool(");
-		expect(text).toContain("wait(handles");
+		expect(getEvalToolDescription(options)).not.toContain("workpool(");
 		expect(getEvalDocTopics(options).agents).toBeUndefined();
-	});
-
-	it("EvalTool topics reflect spawn policy from the session", () => {
 		expect(new EvalTool(makeSession({ spawns: "*" })).docTopics().agents).toContain("agent(prompt");
-		expect(new EvalTool(makeSession({ spawns: "" })).docTopics().agents).toBeUndefined();
-	});
-
-	it("drops the agents topic but keeps wait() when recursion depth is exhausted", () => {
-		const belowCap = new EvalTool(makeSession({ taskDepth: 1, maxRecursionDepth: 2 }));
-		const atCap = new EvalTool(makeSession({ taskDepth: 2, maxRecursionDepth: 2 }));
-		const spawningDisabled = new EvalTool(makeSession({ taskDepth: 0, maxRecursionDepth: 0 }));
-
-		expect(belowCap.docTopics().agents).toContain("agent(prompt");
-		for (const tool of [atCap, spawningDisabled]) {
+		expect(new EvalTool(makeSession({ taskDepth: 1, maxRecursionDepth: 2 })).docTopics().agents).toContain(
+			"agent(prompt",
+		);
+		for (const session of [
+			makeSession({ spawns: "" }),
+			makeSession({ taskDepth: 2, maxRecursionDepth: 2 }),
+			makeSession({ taskDepth: 0, maxRecursionDepth: 0 }),
+		]) {
+			const tool = new EvalTool(session);
 			expect(tool.docTopics().agents).toBeUndefined();
-			expect(tool.description).not.toContain("xd://eval/agents");
+			expect(tool.description).not.toContain("help://eval/agents");
 			expect(tool.description).toContain("wait(handles");
 		}
 	});
@@ -151,10 +168,11 @@ describe("eval tool description", () => {
 		expect(pyOnly.helpers).not.toContain("await budget.total()");
 	});
 
-	it("inlines every topic when the session cannot read xd:// URLs", () => {
-		const linked = new EvalTool(makeSession({})).description;
-		const inlined = new EvalTool(makeSession({ readActive: false })).description;
-		for (const uri of ["xd://eval/judge", "xd://eval/helpers", "xd://eval/agents"]) {
+	it("inlines every topic when the session cannot open help:// links", () => {
+		const settings = { "eval.tools.enabled": true };
+		const linked = new EvalTool(makeSession({ settings })).description;
+		const inlined = new EvalTool(makeSession({ readActive: false, settings })).description;
+		for (const uri of ["help://eval/judge", "help://eval/helpers", "help://eval/agents"]) {
 			expect(linked).toContain(uri);
 			expect(inlined).not.toContain(uri);
 		}
@@ -170,7 +188,7 @@ describe("eval tool description", () => {
 		}
 	});
 
-	it("read xd://eval topics returns the moved API documentation", async () => {
+	it("read help://eval topics returns the moved API documentation", async () => {
 		const session = makeSession({});
 		const evalTool = new EvalTool(session);
 		session.getToolByName = name => (name === "eval" ? (evalTool as unknown as AgentTool) : undefined);
@@ -180,72 +198,134 @@ describe("eval tool description", () => {
 			["helpers", "budget.total"],
 			["helpers", "%load <path>"],
 		]) {
-			const result = await readTool.execute("read-eval-topic", { path: `xd://eval/${topic}` });
+			const result = await readTool.execute("read-eval-topic", { path: `help://eval/${topic}` });
 			expect(result.content.some(part => part.type === "text" && part.text.includes(signature))).toBe(true);
 		}
 	});
 
 	it("links only current enabled prelude documentation", () => {
 		let enabled = true;
-		const prelude: EvalPreludeDefinition = {
-			name: "fixture",
-			documentation: "Fixture summary line.\n\nCURRENT PRELUDE DOCUMENTATION",
-			javascript: "",
-			python: "",
-			exports: [],
-			enabled: () => enabled,
-			async invoke() {
-				return { content: [] };
-			},
-		};
+		const prelude = fixturePrelude("CURRENT PRELUDE DOCUMENTATION", { enabled: () => enabled });
 		const tool = new EvalTool(makeSession({ preludes: () => [prelude] }));
-		expect(tool.description).toContain("`fixture`: Fixture summary line. → `xd://eval/fixture`");
+		expect(tool.description).toContain("`fixture`: Fixture summary line. → help://eval/fixture");
 		expect(tool.description).not.toContain("CURRENT PRELUDE DOCUMENTATION");
 		expect(tool.docTopics().fixture).toContain("CURRENT PRELUDE DOCUMENTATION");
 		enabled = false;
-		expect(tool.description).not.toContain("xd://eval/fixture");
+		expect(tool.description).not.toContain("help://eval/fixture");
 		expect(tool.docTopics().fixture).toBeUndefined();
 	});
 
 	it("inlines a prelude's documentation when it asks to, without the link", () => {
-		const prelude: EvalPreludeDefinition = {
-			name: "fixture",
-			documentation: "Fixture summary line.\n\nINLINE PRELUDE DOCUMENTATION",
-			inlineDocumentation: true,
-			javascript: "",
-			python: "",
-			exports: [],
-			async invoke() {
-				return { content: [] };
-			},
-		};
+		const prelude = fixturePrelude("INLINE PRELUDE DOCUMENTATION", { inlineDocumentation: true });
 		const tool = new EvalTool(makeSession({ preludes: () => [prelude] }));
 		expect(tool.description).toContain("<fixture>");
 		expect(tool.description).toContain("INLINE PRELUDE DOCUMENTATION");
-		expect(tool.description).not.toContain("xd://eval/fixture");
+		expect(tool.description).not.toContain("help://eval/fixture");
 		expect(tool.docTopics().fixture).toContain("INLINE PRELUDE DOCUMENTATION");
 		const withoutRead = new EvalTool(makeSession({ preludes: () => [prelude], readActive: false }));
 		expect(withoutRead.description.split("INLINE PRELUDE DOCUMENTATION")).toHaveLength(2);
 		expect(withoutRead.description).not.toContain("<fixture>");
-		expect(withoutRead.description).not.toContain("xd://eval/fixture");
+		expect(withoutRead.description).not.toContain("help://eval/fixture");
+	});
+
+	it("keeps first-call guides out of a session without a guide delivery channel", () => {
+		const prelude = fixturePrelude("FULL PRELUDE DOCUMENTATION", { firstCallDocumentation: "FIRST CALL GUIDE" });
+		const session = makeSession({ preludes: () => [prelude] });
+		expect(new EvalTool(session).description).not.toContain("No `read` needed");
+		session.noteEvalPreludeCall = () => {};
+		expect(new EvalTool(session).description).toContain("No `read` needed");
+	});
+
+	it("lists a prelude without reading its documentation or first-call guide", () => {
+		const { prelude, reads } = countingPrelude({ summary: "Fixture summary line.", hasFirstCallGuide: true });
+		const session = makeSession({ preludes: () => [prelude] });
+		session.noteEvalPreludeCall = () => {};
+		const tool = new EvalTool(session);
+		const texts = Array.from({ length: 5 }, () => tool.description);
+		expect(reads).toEqual({ documentation: 0, firstCallDocumentation: 0 });
+		expect(new Set(texts).size).toBe(1);
+		expect(texts[0]).toContain("No `read` needed");
+		// A guide flag lists the prelude exactly as a nonblank guide does.
+		const plain = fixturePrelude("COUNTED DOCUMENTATION", {
+			summary: "Fixture summary line.",
+			firstCallDocumentation: "FIRST CALL GUIDE",
+		});
+		const plainSession = makeSession({ preludes: () => [plain] });
+		plainSession.noteEvalPreludeCall = () => {};
+		expect(new EvalTool(plainSession).description).toBe(texts[0]);
+	});
+
+	// Each act gate resolves the judge role over the full catalog; a request reads the description 4 times.
+	it("lists the browser prelude without running its act gate, as its rendered documentation would", () => {
+		let getAvailableCalls = 0;
+		const registry = {
+			getAvailable: () => {
+				getAvailableCalls++;
+				return [];
+			},
+		} as unknown as ToolSession["modelRegistry"];
+		const tool = new EvalTool(browserSession("auto", registry).session);
+		const texts = Array.from({ length: 5 }, () => tool.description);
+		expect(getAvailableCalls).toBe(0);
+		expect(new Set(texts).size).toBe(1);
+
+		const on = browserSession("on");
+		const off = browserSession("off");
+		expect(on.browser.documentation).not.toBe(off.browser.documentation);
+		expect(new EvalTool(on.session).description).toBe(texts[0]);
+		expect(new EvalTool(off.session).description).toBe(texts[0]);
+
+		// A definition without a summary or a guide flag is listed from its rendered documentation.
+		const rendered = fixturePrelude("", {
+			name: "browser",
+			documentation: off.browser.documentation,
+			firstCallDocumentation: off.browser.firstCallDocumentation,
+		});
+		const renderedSession = makeSession({ settings: { "act.enabled": "off" }, preludes: () => [rendered] });
+		renderedSession.noteEvalPreludeCall = () => {};
+		expect(new EvalTool(renderedSession).description).toBe(texts[0]);
+	});
+
+	it("renders the listing again when a summary, a guide, an inline doc or the prelude set changes", () => {
+		const linked = fixturePrelude("LINKED DOCUMENTATION", { summary: "First summary." });
+		const derived = fixturePrelude("DERIVED DOCUMENTATION", { name: "derived" });
+		const inline = fixturePrelude("FIRST INLINE DOC", { name: "inline", inlineDocumentation: true });
+		const preludes = [linked, derived, inline];
+		const session = makeSession({ preludes: () => preludes });
+		session.noteEvalPreludeCall = () => {};
+		const tool = new EvalTool(session);
+		expect(tool.description).toContain("`fixture`: First summary.");
+		expect(tool.description).toContain("FIRST INLINE DOC");
+		expect(tool.description).not.toContain("No `read` needed");
+
+		linked.summary = "Second summary.";
+		expect(tool.description).toContain("`fixture`: Second summary.");
+		expect(tool.description).not.toContain("First summary.");
+		derived.documentation = "Derived first line.\n\nDERIVED DOCUMENTATION";
+		expect(tool.description).toContain("`derived`: Derived first line.");
+		linked.firstCallDocumentation = "FIRST CALL GUIDE";
+		expect(tool.description).toContain("No `read` needed");
+		inline.documentation = "Fixture summary line.\n\nSECOND INLINE DOC";
+		expect(tool.description).toContain("SECOND INLINE DOC");
+		expect(tool.description).not.toContain("FIRST INLINE DOC");
+
+		const changed = tool.description;
+		preludes.push(fixturePrelude("ADDED DOCUMENTATION", { name: "added" }));
+		expect(tool.description).toContain("help://eval/added");
+		preludes.pop();
+		expect(tool.description).toBe(changed);
 	});
 });
 
 describe("eval tool dynamic schema", () => {
-	// resolveEvalBackends lets PI_* env flags override settings; neutralize them per-test
-	// so the schema is driven purely by the isolated settings (and restore to avoid leaks).
-	const EVAL_ENV_FLAGS = ["PI_PY", "PI_JS"] as const;
-	let savedEnv: Record<string, string | undefined>;
+	// resolveEvalBackends lets PI_* env flags override settings; neutralize them so the schema follows settings.
+	let savedEnv: Array<[string, string | undefined]>;
 	beforeEach(() => {
-		savedEnv = {};
-		for (const flag of EVAL_ENV_FLAGS) {
-			savedEnv[flag] = Bun.env[flag];
-			delete Bun.env[flag];
-		}
+		savedEnv = ["PI_PY", "PI_JS"].map(flag => [flag, Bun.env[flag]]);
+		for (const [flag] of savedEnv) delete Bun.env[flag];
 	});
 	afterEach(() => {
-		for (const flag of EVAL_ENV_FLAGS) {
-			const prior = savedEnv[flag];
+		for (const [flag, prior] of savedEnv) {
 			if (prior === undefined) delete Bun.env[flag];
 			else Bun.env[flag] = prior;
 		}
@@ -254,12 +334,12 @@ describe("eval tool dynamic schema", () => {
 	it("follows eval.py changes made after construction on the next schema read", () => {
 		const session = makeSession({});
 		const tool = new EvalTool(session);
-		expect(wireCellFields(tool).languages).toEqual(["js", "py"]);
+		expect(wireLanguages(tool)).toEqual(["js", "py"]);
 		cfgEvalPy.set(session.settings, false);
-		expect(wireCellFields(tool).languages).toEqual(["js"]);
+		expect(wireLanguages(tool)).toEqual(["js"]);
 		expect(tool.examples.some(example => "call" in example && example.call.language === "py")).toBe(false);
 		cfgEvalPy.set(session.settings, true);
-		expect(wireCellFields(tool).languages).toEqual(["js", "py"]);
+		expect(wireLanguages(tool)).toEqual(["js", "py"]);
 	});
 });
 
@@ -379,7 +459,7 @@ describe("eval tool description await markers", () => {
 					'    "output": lambda: output("probe"),',
 					'    "wait": lambda: wait([]),',
 					'    "tool.<name>": lambda: tool.read({"path": os.path.join(dir, "in.txt")}),',
-					'    "sh": lambda: sh("true", cwd=dir),',
+					'    "sh": lambda: sh("true"),',
 					"}",
 					"def probe(name):",
 					"    if name not in probes:",
@@ -405,7 +485,7 @@ describe("eval tool description await markers", () => {
 				].join("\n");
 				const result = await executePython(code, {
 					sessionId: "eval-description-await-py",
-					toolSession: makeSession({}),
+					toolSession: makeSession({ cwd: tempDir.path() }),
 					cwd: tempDir.path(),
 				});
 				expect(result.exitCode).toBe(0);

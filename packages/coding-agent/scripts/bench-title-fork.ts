@@ -42,7 +42,8 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { type AssistantMessage, completeSimple, type Model, type Usage } from "@oh-my-pi/pi-ai";
-import { type ConfiguredThinkingLevel, parseConfiguredThinkingLevel } from "@oh-my-pi/pi-tui/thinking";
+import { type ConfiguredThinkingLevel } from "@oh-my-pi/pi-coding-agent/utils/render-utils";
+import { parseConfiguredThinkingLevel } from "@oh-my-pi/pi-coding-agent/thinking/levels";
 import { isEnoent, prompt } from "@oh-my-pi/pi-utils";
 import { resolveRoleSelection } from "../src/config/model-resolver";
 import { roleCandidatePool } from "../src/config/model-roles";
@@ -244,9 +245,6 @@ async function indexSessionFiles(sessionsDir: string): Promise<Map<string, strin
  * Read what the experiment needs from one session file. Forked/handed-off
  * sessions (`parentSession`) start from inherited history rather than a fresh
  * first message, so they are rejected along with sessions lacking typed input.
- * The entries stay raw: the recorded titles were made from the first message as
- * typed, which its line holds, not from a placeholder an elide pass's
- * `entry_patch` record later set on it.
  */
 async function readSampleEntry(sessionId: string, file: string): Promise<SampleEntry | undefined> {
 	const entries = await loadEntriesFromFile(file);
@@ -383,7 +381,7 @@ async function createHeadlessSession(cwd: string, config: Config, agentId: strin
 		enableIrc: false,
 		disableExtensionDiscovery: true,
 		skipPythonPreflight: true,
-		cacheWarming: false,
+		cacheWarming: "off",
 		agentId,
 	});
 	await session.modelRegistry.refresh();

@@ -79,13 +79,12 @@ const INITIAL = [
 	"retry:\n  enabled: false",
 	"todo:\n  enabled: false",
 	"advisor:\n  enabled: false",
-	"task:\n  enableLsp: false\n  agentIdleTtlMs: 0",
 	"",
 ].join("\n");
 
-/** {@link INITIAL} with `personality` as given. */
-function withPersonality(personality: string): string {
-	return `${INITIAL}personality: ${personality}\n`;
+/** {@link INITIAL} with the personality and recursion cap held fixed across all processes. */
+function withPersonality(personality: string, maxRecursionDepth: number): string {
+	return `${INITIAL}task:\n  enableLsp: false\n  agentIdleTtlMs: 0\n  maxRecursionDepth: ${maxRecursionDepth}\npersonality: ${personality}\n`;
 }
 
 /** The real clock, read before the test moves it. */
@@ -111,7 +110,6 @@ describe("a cold revive of a /tan clone of a session on the stored prompt kept f
 		AgentRegistry.resetGlobalForTests();
 		AgentLifecycleManager.resetGlobalForTests();
 		await Bun.write(path.join(root, "models.yml"), gatewayModelsYml());
-		await Bun.write(path.join(root, "overlay.yml"), withPersonality("default"));
 	});
 
 	afterEach(async () => {
@@ -134,11 +132,16 @@ describe("a cold revive of a /tan clone of a session on the stored prompt kept f
 	 */
 	async function parkAndRevive(
 		released: boolean,
-		{ withStartTool = false, omitSpawns = false }: { withStartTool?: boolean; omitSpawns?: boolean } = {},
+		{
+			withStartTool = false,
+			omitSpawns = false,
+			maxRecursionDepth = 1,
+		}: { withStartTool?: boolean; omitSpawns?: boolean; maxRecursionDepth?: number } = {},
 	) {
 		const cwd = path.join(root, "home", "work");
 		const agentDir = path.join(root, "home", ".omp", "agent");
 		const overlay = path.join(root, "overlay.yml");
+		await Bun.write(overlay, withPersonality("default", maxRecursionDepth));
 		let requested = Promise.withResolvers<void>();
 		const gateway = mockGatewayFetch(turn => {
 			requested.resolve();
@@ -203,11 +206,15 @@ describe("a cold revive of a /tan clone of a session on the stored prompt kept f
 		setClock(0);
 		const sessionFile = await runProcess("Build with make.", undefined, async (session, settings) => {
 			await session.prompt("first");
-			await reloadOverlay({ session, settings, overlay }, withPersonality("pragmatic"), RELOAD_CALLS);
+			await reloadOverlay(
+				{ session, settings, overlay },
+				withPersonality("pragmatic", maxRecursionDepth),
+				RELOAD_CALLS,
+			);
 			setClock(MINUTE_MS);
 			await session.prompt("after the change");
 		});
-		await Bun.write(overlay, withPersonality("default"));
+		await Bun.write(overlay, withPersonality("default", maxRecursionDepth));
 		// The parent starts at minute 2 and restores the stored prompt for the held setting. After its first prompt,
 		// `/tan`, run as its background job runs it: the clone parks when done.
 		setClock(2 * MINUTE_MS);
@@ -242,6 +249,9 @@ describe("a cold revive of a /tan clone of a session on the stored prompt kept f
 					});
 				return "tan-test";
 			});
+			// `/tan` names the clone with the small title model before it forks; as U's controller tests do, the title
+			// comes back empty without a request, so the gateway's next request is the clone's.
+			const title = vi.spyOn(parent, "generateTitle").mockResolvedValue(null);
 			const context = {
 				session: parent,
 				sessionManager: parent.sessionManager,
@@ -261,6 +271,7 @@ describe("a cold revive of a /tan clone of a session on the stored prompt kept f
 			} finally {
 				create.mockRestore();
 				register.mockRestore();
+				title.mockRestore();
 			}
 		});
 		if (!cloneId) throw new Error("Expected the /tan clone's id");
@@ -296,7 +307,7 @@ describe("a cold revive of a /tan clone of a session on the stored prompt kept f
 			settings,
 			enableLsp: false,
 		})(ref);
-		if (!reviver) throw new Error("Expected a persisted reviver");
+		if (typeof reviver !== "function") throw new Error("Expected a persisted reviver");
 		const revived = localSession(await reviver(ref));
 		cleanups.push(() => revived.dispose());
 		const before = gateway.requests.length;
@@ -330,7 +341,7 @@ describe("a cold revive of a /tan clone of a session on the stored prompt kept f
 			withStartTool: true,
 		});
 		expect(cloneRestoresParent).toBe(true);
-		expect(storedEval(opening).description).toContain(`\`${START_TOOL}\``);
+		expect(evalToolInventory(opening)?.slice("Session tool names: ".length, -1).split(", ")).toContain(START_TOOL);
 		expect(withoutCacheControl(parentRequest.system)).toBe(stored);
 		expect(withoutCacheControl(cloneRequest.system)).toBe(stored);
 		expect(withoutCacheControl(storedEval(parentRequest))).toBe(withoutCacheControl(storedEval(opening)));
@@ -338,11 +349,14 @@ describe("a cold revive of a /tan clone of a session on the stored prompt kept f
 	}, 60_000);
 
 	it("declares the parked eval tools in the first cold-revive request", async () => {
-		const { opening, stored, cloneRequest, woken, parked } = await parkAndRevive(false, { withStartTool: true });
+		const { opening, stored, cloneRequest, woken, parked } = await parkAndRevive(false, {
+			withStartTool: true,
+			maxRecursionDepth: 2,
+		});
 		expect(parked?.spawns).toBe("*");
 		expect(parked?.tools).toContain(START_TOOL);
 		const inventory = evalToolInventory(opening);
-		expect(inventory).toContain(`\`${START_TOOL}\``);
+		expect(inventory?.slice("Session tool names: ".length, -1).split(", ")).toContain(START_TOOL);
 		expect(withoutCacheControl(woken.system)).toBe(stored);
 		expect(storedEval(woken).description).toContain("Subagents have separate kernels.");
 		expect(evalToolInventory(woken)).toBe(evalToolInventory(cloneRequest));
@@ -352,7 +366,10 @@ describe("a cold revive of a /tan clone of a session on the stored prompt kept f
 	}, 60_000);
 
 	it("a cold-revived clone's eval description and first request's tools equal the parked clone's", async () => {
-		const { cloneRequest, woken, parked } = await parkAndRevive(false, { withStartTool: true });
+		const { cloneRequest, woken, parked } = await parkAndRevive(false, {
+			withStartTool: true,
+			maxRecursionDepth: 2,
+		});
 		const cloneEval = storedEval(cloneRequest).description;
 		expect(cloneEval).toContain("Subagents have separate kernels.");
 		expect(storedEval(woken).description).toBe(cloneEval);
@@ -361,8 +378,23 @@ describe("a cold revive of a /tan clone of a session on the stored prompt kept f
 	}, 60_000);
 
 	it("does not advertise spawning on a cold revive of a clone whose record has no spawns field", async () => {
-		const { cloneRequest, woken, parked } = await parkAndRevive(false, { withStartTool: true, omitSpawns: true });
+		const { cloneRequest, woken, parked } = await parkAndRevive(false, {
+			withStartTool: true,
+			omitSpawns: true,
+			maxRecursionDepth: 2,
+		});
 		expect(parked?.spawns).toBeUndefined();
+		expect(storedEval(cloneRequest).description).toContain("Subagents have separate kernels.");
+		expect(storedEval(woken).description).not.toContain("Subagents have separate kernels.");
+		expect(evalToolInventory(woken)).toBe(evalToolInventory(cloneRequest));
+	}, 60_000);
+
+	it("does not advertise spawning at the cold-revived depth limit even with a persisted wildcard policy", async () => {
+		const { cloneRequest, woken, parked } = await parkAndRevive(false, {
+			withStartTool: true,
+			maxRecursionDepth: 1,
+		});
+		expect(parked?.spawns).toBe("*");
 		expect(storedEval(cloneRequest).description).toContain("Subagents have separate kernels.");
 		expect(storedEval(woken).description).not.toContain("Subagents have separate kernels.");
 		expect(evalToolInventory(woken)).toBe(evalToolInventory(cloneRequest));

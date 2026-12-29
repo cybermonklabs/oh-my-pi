@@ -10,7 +10,7 @@
  * (whose entries include the session's own assistant messages, so the probe also reads what it holds), the
  * prompt-cache warmer's armed request, the conversion caches and the date/cwd reminder injector keep nothing
  * for a message before the cut, and no large heap string may still hold the body of a prompt, steer, tool
- * result or note. The mock declares a prompt cache lifetime, so the warmer keeps a run armed with the last
+ * call, answer, tool result or note. The mock declares a prompt cache lifetime, so the warmer keeps a run armed with the last
  * request while the session is idle, as it does for a real provider. After the next request the same holds,
  * the session entries before the cut hold their bodies only in the cold store, and the Agent's tokenizer
  * keeps no estimate for them.

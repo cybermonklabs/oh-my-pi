@@ -13,11 +13,12 @@ import * as path from "node:path";
 import { logger } from "@oh-my-pi/pi-utils";
 import type { MCPToolGrant } from "../mcp/manager";
 import type { AgentSessionHandle } from "../session/agent-session-handle";
+import type { AiuTotals } from "../session/aiu-billing";
 import type { SessionStorage } from "../session/session-storage";
 import { AgentAwaits, type AgentAwaitsApi } from "./agent-awaits";
-import { oneLineLabel } from "@oh-my-pi/pi-tui/tools/task";
-
-import { MAIN_AGENT_ID, type AgentStatus, type AgentMetricsSummary } from "@oh-my-pi/pi-tui/overlays/agent-hub-types";
+import { oneLineLabel } from "../task/task-details";
+import { type AgentMetricsSummary, type AgentStatus, MAIN_AGENT_ID } from "./agent-hub-types";
+import { noteAgentArrival } from "../ui/tools/agent-identity";
 export { MAIN_AGENT_ID };
 export type { AgentStatus, AgentMetricsSummary };
 
@@ -53,8 +54,6 @@ export interface AgentRunLifecycle {
 
 /** Historical identity and telemetry that remain available after the live session is disposed. */
 export interface AgentHistorySummary {
-	/** Id of the main session whose subagent tree this agent belongs to, recorded at spawn or restore. */
-	rootSessionId?: string;
 	agent?: string;
 	modelRole?: string;
 	resolvedModel?: string;
@@ -63,7 +62,11 @@ export interface AgentHistorySummary {
 	metrics?: AgentMetricsSummary;
 	/** Cumulative own-session assistant and model_usage cost, excluding nested task results. */
 	directCost?: number;
+	/** Cumulative own-session AI credits (assistant and model_usage calls), excluding nested task results. */
+	directAiu?: AiuTotals;
 	readOnly?: boolean;
+	/** Id of the main session whose subagent tree this agent belongs to, recorded at spawn or restore. */
+	rootSessionId?: string;
 	/**
 	 * Durable task output artifact, when the executor wrote one. A record of a session file `<directory>/<id>.jsonl`
 	 * keeps the one beside it (`<directory>/<id>.md`) as a getter that derives it ({@link historyAsKept}).
@@ -92,6 +95,8 @@ export interface AgentRef {
 	displayName: string;
 	kind: AgentKind;
 	parentId?: string;
+	/** Identity of the live spawner, independent of its registry name. */
+	parentSessionKey?: string;
 	/**
 	 * The ids above this agent, nearest first, as its registry knew them when it minted this ref; an
 	 * agent in between that is unregistered since (a one-shot subagent that ended) stays in them. Absent
@@ -323,6 +328,8 @@ export interface RegisterInput {
 	displayName: string;
 	kind: AgentKind;
 	parentId?: string;
+	/** Live identity of the session that spawned this agent. */
+	parentSessionKey?: string;
 	session: AgentSessionHandle | null;
 	sessionFile?: string | null;
 	status?: AgentStatus;
@@ -377,8 +384,8 @@ export interface AgentRegistryApi {
 	startRun(id: string, expected?: AgentRefExpectation): boolean;
 	/** Accepted-but-running refs whose run already finished. */
 	staleAcceptedRuns(): AgentRef[];
-	/** Record a short activity gist for the work-aware roster. */
-	setActivity(id: string, activity: string): void;
+	/** Record a roster heartbeat for `id` when it still matches `expected`. */
+	setActivity(id: string, activity: string, expected?: AgentRefExpectation): void;
 	/** Attach a live session to `id` when it still matches `expected`. */
 	attachSession(
 		id: string,
@@ -394,11 +401,11 @@ export interface AgentRegistryApi {
 	bindLiveName(name: string, targetId: string, sessionFile: string): boolean;
 	/** The current ref for `id`. */
 	get(id: string): AgentRef | undefined;
-	/** Every registered ref. */
-	list(): AgentRef[];
+	/** Every registered ref, in registration order; a shared snapshot, so never mutate it. */
+	list(): readonly AgentRef[];
 	/** Every alive non-advisor agent except `id`. */
 	listVisibleTo(id: string): AgentRef[];
-	/** Whether a ref's claimed running state is corroborated by its attached live session. */
+	/** Whether a ref's claimed running state is corroborated by its attached live session's open run. */
 	isRunning(ref: AgentRef): boolean;
 	/** Mirror a session's run-state notifications into ref `id`; returns the unsubscribe function. */
 	syncSessionStatus(id: string, session: AgentSessionHandle): () => void;
@@ -428,6 +435,8 @@ export class AgentRegistry implements AgentRegistryApi {
 	}
 
 	readonly #refs = new Map<string, AgentRef>();
+	/** {@link list}'s snapshot until a ref is added or removed. */
+	#snapshot: readonly AgentRef[] | undefined;
 	/**
 	 * Names that resolve to a live agent registered under a different id, with
 	 * the journal that made them one agent. A pane resumed on a subagent's
@@ -472,6 +481,7 @@ export class AgentRegistry implements AgentRegistryApi {
 			displayName: input.displayName,
 			kind: input.kind,
 			parentId: input.parentId,
+			parentSessionKey: input.parentSessionKey,
 			ancestors,
 			status: input.status ?? "running",
 			session: input.session,
@@ -489,6 +499,9 @@ export class AgentRegistry implements AgentRegistryApi {
 		// Before the ref is published. Test doubles and remote proxies may carry no session manager.
 		recordRefSessionStorage(ref, input.session?.sessionManager?.getStorage?.() ?? input.storage);
 		this.#refs.set(ref.id, ref);
+		this.#snapshot = undefined;
+		// Name colours follow arrival order; a re-registered or restored ref keeps its original `createdAt`.
+		if (ref.kind === "sub") noteAgentArrival(this);
 		// A real agent under this id shadows any name bound to a live session,
 		// so the binding is stale from here on.
 		this.#aliases.delete(ref.id);
@@ -543,6 +556,7 @@ export class AgentRegistry implements AgentRegistryApi {
 				displayName: current.displayName,
 				kind: current.kind,
 				parentId: current.parentId,
+				parentSessionKey: current.parentSessionKey,
 				session: null,
 				sessionFile: current.sessionFile,
 				status: "parked",
@@ -576,6 +590,14 @@ export class AgentRegistry implements AgentRegistryApi {
 			incomingDirectCost >= 0
 		) {
 			definedHistory.directCost = Math.max(previousDirectCost, incomingDirectCost);
+		}
+		const previousAiu = ref.history?.directAiu;
+		const incomingAiu = definedHistory.directAiu;
+		if (expectedSessionFile !== undefined && previousAiu && incomingAiu) {
+			definedHistory.directAiu = {
+				nano: Math.max(previousAiu.nano, incomingAiu.nano),
+				unknownCalls: Math.max(previousAiu.unknownCalls, incomingAiu.unknownCalls),
+			};
 		}
 		// Every empty grant list, a worker's copy included, becomes the one shared array.
 		if (definedHistory.mcpToolGrants?.length === 0) definedHistory.mcpToolGrants = NO_MCP_TOOL_GRANTS;
@@ -617,12 +639,13 @@ export class AgentRegistry implements AgentRegistryApi {
 
 	/**
 	 * Record that this agent's run produced and handed over its final result,
-	 * and terminalize the ref when no turn is in flight. Acceptance is the
-	 * executor's run boundary: the result is settled, so a ref still `running`
-	 * with nothing streaming is a missed terminal transition the parent's
-	 * `wait` would otherwise keep blocking on. A ref with a genuinely
-	 * streaming session (a wake turn started at the boundary) stays `running`
-	 * and is surfaced by {@link staleAcceptedRuns} instead.
+	 * and terminalize the ref when its session's run is closed. Acceptance is
+	 * the executor's run boundary: the result is settled, so a ref still
+	 * `running` with no open run is a missed terminal transition the parent's
+	 * `wait` would otherwise keep blocking on. A ref whose session still has a
+	 * run open (a wake turn started at the boundary, or the run is paused on
+	 * background work) stays `running`; the run's own end reports `idle`, and
+	 * {@link staleAcceptedRuns} surfaces it if that never comes.
 	 *
 	 * Milestones are run-scoped: `responseAt` is the CURRENT call's response
 	 * time (never a previous run's, which {@link setStatus} cleared when the
@@ -640,7 +663,7 @@ export class AgentRegistry implements AgentRegistryApi {
 			responseAt: responseAt ?? now,
 			acceptedAt: now,
 		};
-		if (ref.status === "running" && ref.session?.isStreaming !== true) {
+		if (ref.status === "running" && !this.isRunning(ref)) {
 			this.setStatus(id, "idle", ref);
 		} else {
 			this.#emit({ type: "metadata_changed", ref });
@@ -687,7 +710,7 @@ export class AgentRegistry implements AgentRegistryApi {
 
 	/**
 	 * Accepted-but-running refs: the run's final result was handed over but the
-	 * ref never left `running`, and no turn is in flight. This is the lifecycle
+	 * ref never left `running`, and its session has no run open. This is the lifecycle
 	 * leak the `proc://` running-agents roster reports so the parent can cancel it
 	 * instead of waiting on a run that already finished.
 	 */
@@ -711,10 +734,9 @@ export class AgentRegistry implements AgentRegistryApi {
 	 * intent text can neither break the roster nor smuggle terminal escapes —
 	 * every caller is safe without sanitizing at its own call site.
 	 */
-	setActivity(id: string, activity: string): void {
+	setActivity(id: string, activity: string, expected?: AgentRefExpectation): void {
 		const ref = this.#refs.get(id);
-		if (!ref) return;
-		if (ref.status !== "running") return;
+		if (!ref || ref.status !== "running" || !this.#matchesExpected(ref, expected)) return;
 		const gist = oneLineLabel(activity);
 		ref.lastActivity = Date.now();
 		if (ref.activity === gist) return;
@@ -736,8 +758,11 @@ export class AgentRegistry implements AgentRegistryApi {
 		recordRefSessionStorage(ref, session.sessionManager?.getStorage?.());
 		if (sessionFile !== undefined) {
 			// A replacement transcript starts a new cumulative-cost identity.
-			if (ref.sessionFile !== sessionFile && ref.history?.directCost !== undefined) {
-				ref.history = { ...ref.history, directCost: undefined };
+			if (
+				ref.sessionFile !== sessionFile &&
+				(ref.history?.directCost !== undefined || ref.history?.directAiu !== undefined)
+			) {
+				ref.history = { ...ref.history, directCost: undefined, directAiu: undefined };
 			}
 			ref.sessionFile = sessionFile;
 		}
@@ -756,6 +781,7 @@ export class AgentRegistry implements AgentRegistryApi {
 		const ref = this.#refs.get(id);
 		if (!ref || !this.#matchesExpected(ref, expected)) return false;
 		this.#refs.delete(id);
+		this.#snapshot = undefined;
 		this.#emit({ type: "removed", ref });
 		return true;
 	}
@@ -793,8 +819,9 @@ export class AgentRegistry implements AgentRegistryApi {
 		return undefined;
 	}
 
-	list(): AgentRef[] {
-		return [...this.#refs.values()];
+	list(): readonly AgentRef[] {
+		this.#snapshot ??= Object.freeze([...this.#refs.values()]);
+		return this.#snapshot;
 	}
 
 	/**
@@ -806,10 +833,13 @@ export class AgentRegistry implements AgentRegistryApi {
 		return this.list().filter(ref => ref.id !== id && ref.kind !== "advisor" && isLive(ref));
 	}
 
-	/** Whether a ref's claimed running state is corroborated by its attached live session. */
+	/**
+	 * Whether a ref's claimed running state is corroborated by its attached live session:
+	 * its run is open, streaming or paused until a job, child or peer message resumes it.
+	 */
 	isRunning(ref: AgentRef): boolean {
 		if (ref.status !== "running") return false;
-		return ref.session?.isStreaming === true;
+		return ref.session?.runStartedAt !== undefined;
 	}
 
 	/** Mirror a session's authoritative run-state notifications into its owned registry ref. */
@@ -865,14 +895,16 @@ export function collectAgentFamily(registry: AgentRegistryApi, rootId: string): 
  * (`AgentOutputManager` allocates names per-session) — a host running several
  * concurrent top-level sessions (ACP) can otherwise have two unrelated
  * sessions each persist a child under the same bare filename.
+ * Further collisions insert an ordinal before the bare id, preserving all
+ * existing keys and the transcript's filename.
  */
-export function qualifyPersistedAgentId(ownerId: string, bareId: string): string {
-	return `${ownerId}/${bareId}`;
+export function qualifyPersistedAgentId(ownerId: string, bareId: string, ordinal = 1): string {
+	return ordinal === 1 ? `${ownerId}/${bareId}` : `${ownerId}/${ordinal}/${bareId}`;
 }
 
 /**
  * Inverse of {@link qualifyPersistedAgentId}: recovers the bare, path-safe id
- * an owner-qualified registry key was built from. Consumers that hand a
+ * after an owner qualifier and any collision ordinal. Consumers handing a
  * revived ref's id onward as a naming basis for FUTURE ids — `parentTaskPrefix`
  * → `AgentOutputManager` → `runSubprocess`'s `path.join(artifactsDir,
  * \`${id}.jsonl\`)` — must use this instead of the raw registry key, or a
@@ -884,5 +916,5 @@ export function qualifyPersistedAgentId(ownerId: string, bareId: string): string
 export function bareAgentId(id: string, ownerId: string | undefined): string {
 	if (ownerId === undefined) return id;
 	const prefix = `${ownerId}/`;
-	return id.startsWith(prefix) ? id.slice(prefix.length) : id;
+	return id.startsWith(prefix) ? id.slice(id.lastIndexOf("/") + 1) : id;
 }

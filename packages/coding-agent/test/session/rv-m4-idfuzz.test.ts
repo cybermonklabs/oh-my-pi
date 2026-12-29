@@ -24,7 +24,6 @@ const hdr = (extra: Record<string, unknown> = {}, id: unknown = ID) =>
 	JSON.stringify({ type: "session", version: 3, id, timestamp: "2026-12-05T00:00:00.000Z", cwd: "/p", ...extra });
 const nest = (depth: number) => `${"[".repeat(depth)}${"]".repeat(depth)}`;
 const nestedHeader = (depth: number) => `{"type":"session","id":"${ID}","deep":${nest(depth - 1)}}`;
-const slotWith = (body: string) => body;
 const rawSlot = (fields: string) => `{"type":"title","v":1,"title":"T","updatedAt":"u","pad":""${fields}}`;
 const slotV = (v: string) => `{"type":"title","v":${v},"title":"T","updatedAt":"u","pad":""}`;
 

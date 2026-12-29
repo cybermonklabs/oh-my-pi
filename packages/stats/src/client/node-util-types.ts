@@ -1,14 +1,8 @@
 /**
- * `node:util/types`' checks pi-utils reads, for the browser bundles that show
- * the dashboard client's code or pi-utils' JSON helpers, which
- * `client-bundle.ts` resolves `node:util/types` to: Bun's browser target gives
- * that module no exports. pi-utils' JSON writer (`stringifyDeepJson`, which
- * the client uses to show a transcript entry of any depth) tells a boxed
- * number, string, boolean or bigint apart by the boxed checks, and its depth
- * check (`nestsDeeperThan`) skips a proxy by {@link isProxy}. Each boxed check
- * reads the internal slot as Node's does, by calling the type's own `valueOf`
- * on the value, so a box from another realm, or one whose prototype changed,
- * is still a box, and any other object is not.
+ * `node:util/types` checks used by the browser bundles of the dashboard and pi-utils JSON helpers.
+ * Bun's browser target gives that module no exports, so client-bundle.ts resolves it here.
+ * Boxed checks call the type's own valueOf to read its internal slot, including across realms
+ * or after prototype changes. The depth check skips proxies when the host can detect them.
  */
 
 function hasSlot(value: unknown, valueOf: (this: unknown) => unknown): boolean {
@@ -37,7 +31,7 @@ export function isBigIntObject(value: unknown): boolean {
 	return hasSlot(value, BigInt.prototype.valueOf);
 }
 
-/** Always false: a browser has no way to tell a proxy from its target, so the depth check walks it as it walks the target. */
+/** Browsers cannot distinguish a proxy from its target, so the depth check walks it as the target. */
 export function isProxy(_value: unknown): boolean {
 	return false;
 }

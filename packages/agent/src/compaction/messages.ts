@@ -6,16 +6,13 @@ import type {
 	TextContent,
 	ToolResultMessage,
 } from "@oh-my-pi/pi-ai";
+import { copyLeftOutTurns, copyReplyLeftOut } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { prompt } from "@oh-my-pi/pi-utils";
 import type { AgentMessage } from "../types";
 import type { SessionEntry } from "./entries";
 import branchSummaryContextPrompt from "./prompts/branch-summary-context.md" with { type: "text" };
 import compactionSummaryContextPrompt from "./prompts/compaction-summary-context.md" with { type: "text" };
 import handoffSummaryContextPrompt from "./prompts/handoff-summary-context.md" with { type: "text" };
-
-const COMPACTION_SUMMARY_TEMPLATE = compactionSummaryContextPrompt;
-const HANDOFF_SUMMARY_TEMPLATE = handoffSummaryContextPrompt;
-const BRANCH_SUMMARY_TEMPLATE = branchSummaryContextPrompt;
 
 export interface CustomMessage<T = unknown> {
 	role: "custom";
@@ -25,6 +22,8 @@ export interface CustomMessage<T = unknown> {
 	details?: T;
 	/** Who initiated this message for billing/attribution semantics. */
 	attribution?: MessageAttribution;
+	/** Rendered and saved, never sent to the model (like `!!` bash rows). */
+	excludeFromContext?: boolean;
 	/** Caller correlation id for the input this message came from (an extension's `sendUserInput` `tag`). */
 	tag?: string;
 	/** True when this custom message actually initiated a model turn (a durable mark, persisted with its entry). */
@@ -53,6 +52,8 @@ export interface BranchSummaryMessage {
 
 export interface CompactionSummaryMessage {
 	role: "compactionSummary";
+	/** Runtime replay state: a spoken delegation was still open at the retained-history boundary. */
+	liveVoiceOpen?: true;
 	summary: string;
 	shortSummary?: string;
 	tokensBefore: number;
@@ -65,6 +66,9 @@ export interface CompactionSummaryMessage {
 	 *  imaged middle, then new text region. When present, `summary` is already
 	 *  the final lead-in text (no legacy wrapper applied). */
 	blocks?: (TextContent | ImageContent)[];
+	/** User-written prompts of the summarized span, shown before `blocks` (see `retained-prompts.md`). Kept apart
+	 *  from `blocks` so a copy of the message still carries them and a text-only reader can swap the archive. */
+	retainedPrompts?: TextContent[];
 	/** Snapcompact image blocks, kept for display counts / legacy consumers. */
 	images?: ImageContent[];
 	/** Post-pass dead-end warning attached to this compaction (progress guard). */
@@ -110,11 +114,11 @@ function getPrunedToolResultContent(message: ToolResultMessage): (TextContent | 
 }
 
 export function renderBranchSummaryContext(summary: string): string {
-	return prompt.render(BRANCH_SUMMARY_TEMPLATE, { summary });
+	return prompt.render(branchSummaryContextPrompt, { summary });
 }
 
 export function renderCompactionSummaryContext(summary: string): string {
-	return prompt.render(COMPACTION_SUMMARY_TEMPLATE, { summary });
+	return prompt.render(compactionSummaryContextPrompt, { summary });
 }
 /**
  * Wrap a handoff document for injection into the successor context. Unlike the
@@ -124,14 +128,10 @@ export function renderCompactionSummaryContext(summary: string): string {
  * instructions (or tries to write the handoff again).
  */
 export function renderHandoffSummaryContext(summary: string): string {
-	return prompt.render(HANDOFF_SUMMARY_TEMPLATE, { summary });
+	return prompt.render(handoffSummaryContextPrompt, { summary });
 }
 
-/**
- * The text an `@file` mention sends for one file: its path and content in a
- * `<file>` wrapper. A host's converter and `Tokenizer` both use it, so the
- * count follows the wrapper the request carries.
- */
+/** The path and content wrapper an `@file` mention sends, shared with the token counter. */
 export function wrapFileMention(path: string, content: string): string {
 	return `<file path="${path}">${content ? `\n${content}\n` : "\n"}</file>`;
 }
@@ -151,6 +151,7 @@ export interface CompactionSummaryMessageOptions {
 	providerPayload?: ProviderPayload;
 	images?: ImageContent[];
 	blocks?: (TextContent | ImageContent)[];
+	retainedPrompts?: TextContent[];
 	warning?: string;
 	/** Harness compaction method that produced this summary (e.g. "remote", "soft", "handoff"). */
 	method?: string;
@@ -166,7 +167,17 @@ export function createCompactionSummaryMessage(
 	timestamp: string,
 	options: CompactionSummaryMessageOptions = {},
 ): CompactionSummaryMessage {
-	const { shortSummary, providerPayload, images, blocks, warning, method, tokensAfter, historyRewriteAt } = options;
+	const {
+		shortSummary,
+		providerPayload,
+		images,
+		blocks,
+		retainedPrompts,
+		warning,
+		method,
+		tokensAfter,
+		historyRewriteAt,
+	} = options;
 	const imageBlocks =
 		blocks?.filter((block): block is ImageContent => block.type === "image") ??
 		(images && images.length > 0 ? images : undefined);
@@ -179,6 +190,7 @@ export function createCompactionSummaryMessage(
 		method,
 		providerPayload,
 		blocks: blocks && blocks.length > 0 ? blocks : undefined,
+		retainedPrompts: retainedPrompts && retainedPrompts.length > 0 ? retainedPrompts : undefined,
 		images: imageBlocks && imageBlocks.length > 0 ? imageBlocks : undefined,
 		warning,
 		historyRewriteAt,
@@ -193,6 +205,7 @@ export function createCustomMessage(
 	details: unknown | undefined,
 	timestamp: string,
 	attribution?: MessageAttribution,
+	excludeFromContext?: boolean,
 ): CustomMessage {
 	return {
 		role: "custom",
@@ -201,6 +214,7 @@ export function createCustomMessage(
 		display,
 		details,
 		attribution,
+		...(excludeFromContext ? { excludeFromContext: true } : {}),
 		timestamp: new Date(timestamp).getTime(),
 	};
 }
@@ -212,6 +226,13 @@ function isCoreCompactionMessage(message: AgentMessage): message is AgentMessage
 		message.role === "branchSummary" ||
 		message.role === "compactionSummary"
 	);
+}
+
+/** Keep the source's omitted-turn provenance when projecting a core app message to a provider role. */
+function withMessageProvenance(converted: Message, source: AgentMessage): Message {
+	copyLeftOutTurns(converted, source);
+	copyReplyLeftOut(converted, source);
+	return converted;
 }
 
 /**
@@ -229,57 +250,73 @@ export function convertMessageToLlm(message: AgentMessage): Message | undefined 
 		switch (message.role) {
 			case "custom":
 			case "hookMessage": {
+				if (message.role === "custom" && message.excludeFromContext) return undefined;
 				const content =
 					typeof message.content === "string"
 						? [{ type: "text" as const, text: message.content }]
 						: message.content;
-				return {
-					role: "developer",
-					content,
-					attribution: message.attribution,
-					timestamp: message.timestamp,
-				};
+				return withMessageProvenance(
+					{
+						role: "developer",
+						content,
+						attribution: message.attribution,
+						timestamp: message.timestamp,
+					},
+					message,
+				);
 			}
 			case "branchSummary":
-				return {
-					role: "user",
-					content: [
-						{
-							type: "text" as const,
-							text: renderBranchSummaryContext(message.summary),
-						},
-					],
-					attribution: "agent",
-					historyRewriteAt: message.timestamp,
-					timestamp: message.timestamp,
-				};
+				return withMessageProvenance(
+					{
+						role: "user",
+						content: [
+							{
+								type: "text" as const,
+								text: renderBranchSummaryContext(message.summary),
+							},
+						],
+						attribution: "agent",
+						historyRewriteAt: message.timestamp,
+						timestamp: message.timestamp,
+					},
+					message,
+				);
 			case "compactionSummary":
-				return {
-					role: "user",
-					content:
-						message.blocks !== undefined
-							? [{ type: "text" as const, text: message.summary }, ...message.blocks]
-							: [
-									{
-										type: "text" as const,
-										text:
-											message.method === "handoff"
-												? renderHandoffSummaryContext(message.summary)
-												: renderCompactionSummaryContext(message.summary),
-									},
-									...(message.images ?? []),
-								],
-					attribution: "agent",
-					historyRewriteAt: message.historyRewriteAt ?? message.timestamp,
-					providerPayload: message.providerPayload,
-					timestamp: message.timestamp,
-				};
+				return withMessageProvenance(
+					{
+						role: "user",
+						content:
+							message.blocks !== undefined || message.retainedPrompts !== undefined
+								? [
+										{ type: "text" as const, text: message.summary },
+										...(message.retainedPrompts ?? []),
+										...(message.blocks ?? []),
+									]
+								: [
+										{
+											type: "text" as const,
+											text:
+												message.method === "handoff"
+													? renderHandoffSummaryContext(message.summary)
+													: renderCompactionSummaryContext(message.summary),
+										},
+										...(message.images ?? []),
+									],
+						attribution: "agent",
+						historyRewriteAt: message.historyRewriteAt ?? message.timestamp,
+						providerPayload: message.providerPayload,
+						timestamp: message.timestamp,
+					},
+					message,
+				);
 		}
 	}
 
 	switch (message.role) {
-		case "user":
-			return { ...message, attribution: message.attribution ?? "user" };
+		case "user": {
+			const { richText: _richText, ...user } = message;
+			return { ...user, attribution: user.attribution ?? "user" };
+		}
 		case "developer":
 			return { ...message, attribution: message.attribution ?? "agent" };
 		case "assistant":
@@ -308,14 +345,15 @@ export function defaultConvertToLlm(messages: AgentMessage[]): Message[] {
 
 /**
  * The context message a session entry contributes, or `undefined` for entries
- * that don't reach the LLM (compaction markers, labels, model changes, ...).
+ * that don't reach the LLM (compaction markers, labels, model changes, rows
+ * kept out of context, ...).
  */
 export function getMessageFromEntry(entry: SessionEntry): AgentMessage | undefined {
 	if (entry.type === "message") {
 		return entry.message;
 	}
-	if (entry.type === "custom_message") {
-		return createCustomMessage(
+	if (entry.type === "custom_message" && !entry.excludeFromContext) {
+		const message = createCustomMessage(
 			entry.customType,
 			entry.content,
 			entry.display,
@@ -323,6 +361,8 @@ export function getMessageFromEntry(entry: SessionEntry): AgentMessage | undefin
 			entry.timestamp,
 			entry.attribution,
 		);
+		if (entry.startedTurn !== undefined) message.startedTurn = entry.startedTurn;
+		return message;
 	}
 	if (entry.type === "branch_summary") {
 		return createBranchSummaryMessage(entry.summary, entry.fromId, entry.timestamp);

@@ -1,178 +1,183 @@
-/**
- * Audience probe races.
- *
- * `Terminal.hasAudience` is answered by an asynchronous `tmux` probe, and the
- * signals that prove someone is watching — a keystroke, the resize a tmux
- * attach sends — arrive between a probe's question and its answer. A probe
- * that asked before such a signal describes the pane the client had not
- * attached to yet.
- *
- * Contract this test defends: a `false` sampled before the audience question
- * was re-opened may never be published. If it is, the renderer re-applies the
- * one-second no-audience floor and the keystroke that re-opened the question
- * disappears for the rest of that second.
- */
 import { afterEach, describe, expect, it, vi } from "bun:test";
-import { scheduler } from "node:timers/promises";
-import type { Component } from "@oh-my-pi/pi-tui";
-import * as tmux from "../src/tmux";
-import {
-	createProcessTerminalRenderHarness,
-	type ProcessTerminalRenderHarness,
-} from "./process-terminal-render-harness";
+import { EventEmitter } from "node:events";
+import type { InputEvent } from "../src/driver/contract";
+import { ProcessTerminalInput } from "../src/driver/process";
+import { jsx } from "../src/jsx-runtime";
+import { signal } from "../src/reactive";
+import { createSurface, type Surface } from "../src/surface";
+import { TermBackend } from "../src/term/backend";
+import { PLAIN_THEME } from "../src/theme/plain";
+import { FakeClock } from "./driver-io/fake-clock";
+import { FakeDriver } from "./helpers/ttui1";
 
-/** Shortest gap the terminal keeps between two probes (AUDIENCE_PROBE_MIN_INTERVAL_MS). */
-const PROBE_INTERVAL_MS = 2_000;
+class Stdin extends EventEmitter {
+	readonly isTTY = true;
+	setRawMode(): void {}
+	resume(): void {}
+	pause(): void {}
+}
 
-/** A focused component that appends every keystroke to the text it paints. */
-class Echo implements Component {
-	text = "before";
-	invalidate(): void {}
-	render(): string[] {
-		return [this.text];
+/** Uses the real audience state and decoder so separate probe and frame fixtures cannot hide a break between them. */
+class InputHalfDriver extends FakeDriver {
+	readonly #input: ProcessTerminalInput;
+
+	constructor(input: ProcessTerminalInput) {
+		super();
+		this.#input = input;
 	}
-	handleInput(data: string): void {
-		this.text += data;
+
+	get hasAudience(): boolean | undefined {
+		return this.#input.hasAudience;
+	}
+
+	override onInput(listener: (event: InputEvent) => void): () => void {
+		return this.#input.onInput(listener);
 	}
 }
 
-let harness: ProcessTerminalRenderHarness | undefined;
-
+const inputs: ProcessTerminalInput[] = [];
+const backends: Array<{ backend: TermBackend; surface: Surface }> = [];
 afterEach(() => {
-	harness?.dispose();
-	harness = undefined;
+	for (const { backend, surface } of backends.splice(0)) {
+		backend.stop();
+		surface.dispose();
+	}
+	for (const input of inputs.splice(0)) input.stop();
 	vi.useRealTimers();
 	vi.restoreAllMocks();
 });
 
-/**
- * Start a real ProcessTerminal + TUI whose tmux probe answers only when this
- * test resolves it, so the window between a probe's question and its answer is
- * the one thing under test.
- */
-function setup() {
+async function setup() {
+	const clock = new FakeClock();
+	const stdin = new Stdin();
+	const stdout = Object.assign(new EventEmitter(), { columns: 60, rows: 8 });
 	const answers: Array<(attached: boolean | undefined) => void> = [];
-	vi.spyOn(tmux, "canQueryTmuxAttachment").mockReturnValue(true);
-	vi.spyOn(tmux, "tmuxSessionHasAttachedClients").mockImplementation(() => {
-		const pending = Promise.withResolvers<boolean | undefined>();
-		answers.push(pending.resolve);
-		return pending.promise;
-	});
-	// The shared harness waits on real time, so this test owns the clock: every
-	// timer and clock the terminal and renderer read runs on fake time from
-	// before the terminal starts, and a loaded machine cannot stretch a probe
-	// gap or a flush deadline.
-	vi.useFakeTimers();
-	harness = createProcessTerminalRenderHarness(60, 8);
-	const echo = new Echo();
-	harness.tui.addChild(echo);
-	harness.tui.setFocus(echo);
-	return { answers, echo, h: harness };
+	const input = new ProcessTerminalInput(
+		{ write() {} },
+		{
+			clock,
+			stdin,
+			stdout,
+			events: new EventEmitter(),
+			env: {},
+			platform: "linux",
+			conpty: false,
+			audienceProbe: () => {
+				const pending = Promise.withResolvers<boolean | undefined>();
+				answers.push(pending.resolve);
+				return pending.promise;
+			},
+		},
+	);
+	inputs.push(input);
+	const started = input.start();
+	for (let i = 0; i < 3; i++) stdin.emit("data", "\x1b[?62;22c");
+	await started;
+	return { clock, stdin, stdout, answers, input };
 }
 
-/** Let `ms` of fake time pass, draining the promise continuations behind it. */
-async function advance(ms: number): Promise<void> {
-	vi.advanceTimersByTime(ms);
-	for (let step = 0; step < 8; step++) await scheduler.yield();
-}
-
-/** Two frame intervals (~33 ms each): enough fake time to flush a throttled paint. */
-const SETTLE_MS = 67;
-
-/**
- * Let {@link SETTLE_MS} of fake time pass one millisecond at a time, yielding
- * between steps so timers armed by promise continuations (the render throttle
- * behind `setImmediate`) come due in the order they would in real time.
- */
-async function settle(): Promise<void> {
-	for (let step = 0; step < SETTLE_MS; step++) {
-		await scheduler.yield();
-		vi.advanceTimersByTime(1);
-	}
-	await scheduler.yield();
+async function flushAnswer(): Promise<void> {
+	await Promise.resolve();
+	await Promise.resolve();
 }
 
 describe("audience probe races", () => {
 	it("never publishes a false sampled before a keystroke re-opened the audience question", async () => {
-		const { answers, h } = setup();
-
-		// The pane starts detached: the first probe establishes it. Reading
-		// `hasAudience` is what arms the probe — the renderer does it every
-		// frame. Answered before any time passes, so the probe's measured cost
-		// is zero and the next gap is the floor rather than a duty-scaled one.
-		void h.terminal.hasAudience;
-		expect(answers).toHaveLength(1);
-		answers[0]!(false);
-		await advance(0);
-		expect(h.terminal.hasAudience).toBe(false);
-
-		// The poll comes round again and asks a second time.
-		await advance(PROBE_INTERVAL_MS);
-		h.tui.requestRender();
-		await settle();
-		expect(answers).toHaveLength(2);
-		h.writes.length = 0;
-
-		// A client attaches without changing the pane's shape and types, and the
-		// probe that was already out answers with what it saw before the attach.
-		process.stdin.emit("data", "X");
-		answers[1]!(false);
-		await settle();
-
-		expect(h.terminal.hasAudience).not.toBe(false);
-		expect(h.writes.join("")).toContain("beforeX");
+		const h = await setup();
+		void h.input.hasAudience;
+		expect(h.answers).toHaveLength(1);
+		h.answers[0]!(false);
+		await flushAnswer();
+		expect(h.input.hasAudience).toBe(false);
+		h.clock.advance(2_000);
+		void h.input.hasAudience;
+		expect(h.answers).toHaveLength(2);
+		h.stdin.emit("data", "X");
+		h.answers[1]!(false);
+		await flushAnswer();
+		expect(h.input.hasAudience).toBeUndefined();
 	});
 
 	it("keeps publishing a false that nothing re-opened, so a quiet detached pane still throttles", async () => {
-		const { answers, h } = setup();
-
-		void h.terminal.hasAudience;
-		expect(answers).toHaveLength(1);
-		answers[0]!(false);
-		await advance(0);
-		expect(h.terminal.hasAudience).toBe(false);
-
-		await advance(PROBE_INTERVAL_MS);
-		h.tui.requestRender();
-		await settle();
-		expect(answers).toHaveLength(2);
-
-		answers[1]!(false);
-		await advance(0);
-		expect(h.terminal.hasAudience).toBe(false);
+		const h = await setup();
+		void h.input.hasAudience;
+		h.answers[0]!(false);
+		await flushAnswer();
+		h.clock.advance(2_000);
+		void h.input.hasAudience;
+		expect(h.answers).toHaveLength(2);
+		h.answers[1]!(false);
+		await flushAnswer();
+		expect(h.input.hasAudience).toBe(false);
 	});
 
 	it("makes a demoted probe pay for its own gap at the cost it measured", async () => {
-		// Demotion voids the verdict, not the measurement. The gap after a probe
-		// is a multiple of what that probe cost on this host (AUDIENCE_PROBE_DUTY),
-		// so a slow host polls no harder for having been interrupted — resetting
-		// the gap to the floor would poll a 100 ms probe five times as often as
-		// the uninterrupted path does.
-		const probeCostMs = 100;
-		const { answers, h } = setup();
+		const h = await setup();
+		void h.input.hasAudience;
+		h.clock.advance(50);
+		h.stdin.emit("data", "X");
+		h.clock.advance(50);
+		h.answers[0]!(false);
+		await flushAnswer();
+		expect(h.input.hasAudience).toBeUndefined();
+		h.clock.advance(4_000);
+		void h.input.hasAudience;
+		expect(h.answers).toHaveLength(1);
+		h.clock.advance(6_000);
+		void h.input.hasAudience;
+		expect(h.answers).toHaveLength(2);
+	});
 
-		void h.terminal.hasAudience;
-		expect(answers).toHaveLength(1);
+	it("paints a re-attached client's keystroke and the next frame at the full rate despite a probe that saw the pane detached", async () => {
+		vi.useFakeTimers({ now: 0 });
+		vi.spyOn(performance, "now").mockImplementation(() => Date.now());
+		const h = await setup();
+		const elapse = (ms: number): void => {
+			h.clock.advance(ms);
+			vi.advanceTimersByTime(ms);
+		};
+		void h.input.hasAudience;
+		h.answers[0]!(false);
+		await flushAnswer();
+		const label = signal("before");
+		const surface = createSurface(() => ({ dock: jsx("text", { text: label }) }));
+		const driver = new InputHalfDriver(h.input);
+		const backend = new TermBackend({
+			surface,
+			driver,
+			theme: () => PLAIN_THEME,
+			frameInterval: 16,
+			onKey: key => {
+				label.set(label.peek() + (key.text ?? ""));
+				return true;
+			},
+		});
+		backends.push({ backend, surface });
+		backend.start();
 
-		// The keystroke lands while the probe is out, so its answer is demoted.
-		await advance(probeCostMs / 2);
-		process.stdin.emit("data", "X");
-		await advance(probeCostMs / 2);
-		answers[0]!(false);
-		await advance(0);
-		expect(h.terminal.hasAudience).toBeUndefined();
+		// The pane must be held at the floor when the client arrives, and the frame two seconds on
+		// has sent the probe that will answer for the pane as it was before the attach.
+		elapse(2_000);
+		backend.requestRender();
+		expect(h.answers).toHaveLength(2);
+		elapse(16);
+		const painted = driver.frames.length;
+		backend.requestRender();
+		elapse(500);
+		expect(driver.frames).toHaveLength(painted);
 
-		// Well past the floor a demotion used to reset the gap to, and still no
-		// second child: this probe cost 100 ms, so it owes ~10 s of quiet.
-		await advance(PROBE_INTERVAL_MS * 2);
-		void h.terminal.hasAudience;
-		expect(answers).toHaveLength(1);
+		// An attach need not resize, so the keystroke alone must reopen the audience question.
+		h.stdin.emit("data", "X");
+		h.answers[1]!(false);
+		await flushAnswer();
+		elapse(34);
+		expect(driver.viewport).toEqual(["beforeX"]);
 
-		// The cost-derived gap does come round, so the pane is not left unknown.
-		for (let step = 0; step < 20 && answers.length < 2; step++) {
-			await advance(1_000);
-			void h.terminal.hasAudience;
-		}
-		expect(answers).toHaveLength(2);
+		// The keystroke's frame was armed before that answer landed, so only a later frame shows
+		// whether the answer was trusted.
+		label.set("beforeX done");
+		backend.requestRender();
+		elapse(34);
+		expect(driver.viewport).toEqual(["beforeX done"]);
 	});
 });

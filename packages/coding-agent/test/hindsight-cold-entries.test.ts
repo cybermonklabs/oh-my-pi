@@ -11,10 +11,15 @@ import type {
 } from "@oh-my-pi/pi-coding-agent/hindsight/client";
 import { HindsightApi } from "@oh-my-pi/pi-coding-agent/hindsight/client";
 import { type HindsightConfig, loadHindsightConfig } from "@oh-my-pi/pi-coding-agent/hindsight/config";
-import { prepareRetentionTranscript, sliceLastTurnsByUserBoundary } from "@oh-my-pi/pi-coding-agent/hindsight/content";
+import {
+	type HindsightMessage,
+	prepareRetentionTranscript,
+	sliceLastTurnsByUserBoundary,
+} from "@oh-my-pi/pi-coding-agent/hindsight/content";
 import { HindsightSessionState } from "@oh-my-pi/pi-coding-agent/hindsight/state";
-import { countUserTurns, extractMessages } from "@oh-my-pi/pi-coding-agent/hindsight/transcript";
+import { countUserTurns, extractLastTurns, extractMessages } from "@oh-my-pi/pi-coding-agent/hindsight/transcript";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import type { AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session-events";
 import { CURRENT_SESSION_VERSION, type SessionHeader } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
@@ -90,6 +95,12 @@ function open(file: string, coldStore: boolean): Promise<SessionManager> {
 
 class FakeHindsightApi extends HindsightApi {
 	transcripts: string[] = [];
+	#sent = Promise.withResolvers<void>();
+
+	/** Settles when the next retain is sent. */
+	nextRetain(): Promise<void> {
+		return this.#sent.promise;
+	}
 
 	constructor() {
 		super({ baseUrl: "http://localhost" });
@@ -101,6 +112,8 @@ class FakeHindsightApi extends HindsightApi {
 
 	override async retain(_bankId: string, transcript: string, _options?: RetainOptions): Promise<RetainResponse> {
 		this.transcripts.push(transcript);
+		this.#sent.resolve();
+		this.#sent = Promise.withResolvers<void>();
 		return {};
 	}
 }
@@ -143,7 +156,41 @@ function config(overrides: Partial<HindsightConfig>): HindsightConfig {
 
 /** The transcript a full-session retain sends for every message of `sessionManager`. */
 function wholeTranscript(sessionManager: SessionManager): string | null {
-	return prepareRetentionTranscript(extractMessages(sessionManager), true, { includeTimestamps: true }).transcript;
+	return prepareRetentionTranscript(extractMessages(sessionManager.getEntries()), true, { includeTimestamps: true })
+		.transcript;
+}
+
+/** Retains `sessionManager` to `client` as a live session does. The result ends a run and waits for its send. */
+function retainOnRunEnd(
+	sessionManager: SessionManager,
+	client: FakeHindsightApi,
+	agentDir: string,
+	overrides: Partial<HindsightConfig> = {},
+): () => Promise<void> {
+	const listeners = new Set<(event: AgentSessionEvent) => void>();
+	const session = {
+		sessionManager,
+		subscribe(listener: (event: AgentSessionEvent) => void) {
+			listeners.add(listener);
+			return () => listeners.delete(listener);
+		},
+	} as object as AgentSession;
+	const state = new HindsightSessionState({
+		sessionId: "cold-session",
+		client,
+		bankId: "bank",
+		config: config(overrides),
+		session,
+		banksSet: new Set<string>(),
+		agentDir,
+	});
+	state.attachSessionListeners();
+	// The listener fires the retain without a promise, so wait for its send.
+	return async () => {
+		const sent = client.nextRetain();
+		for (const listener of listeners) listener({ type: "agent_end", messages: [] });
+		await sent;
+	};
 }
 
 describe("Hindsight per-turn reads of a session whose older bodies are cold", () => {
@@ -154,12 +201,29 @@ describe("Hindsight per-turn reads of a session whose older bodies are cold", ()
 		const whole = await open(file, false);
 		expect(cold.coldStoreStats().coldEntries).toBe(OLDER_TURNS * 2);
 
-		expect(countUserTurns(cold)).toBe(countUserTurns(whole));
+		expect(countUserTurns(cold.getEntries())).toBe(countUserTurns(whole.getEntries()));
 		// Reading the older answers pushes the older questions out of the store's few parsed records.
 		for (let turn = 1; turn <= OLDER_TURNS; turn++) expect(JSON.stringify(cold.getEntry(`a${turn}`))).toContain(BODY);
 		const beforeSecondCount = cold.coldStoreStats().materializations;
-		expect(countUserTurns(cold)).toBe(NEWEST);
+		expect(countUserTurns(cold.getEntries())).toBe(NEWEST);
 		expect(cold.coldStoreStats().materializations).toBe(beforeSecondCount);
+	});
+
+	it("slices the last turns from the newest entries only", async () => {
+		using dir = TempDir.createSync("@omp-hindsight-cold-");
+		const file = await writeSession(dir.path());
+		const cold = await open(file, true);
+		const whole = await open(file, false);
+
+		const lastTurns = extractLastTurns(cold, 2);
+		expect(lastTurns.map(message => message.content.split(" ")[0])).toEqual([
+			`u${KEPT}`,
+			`a${KEPT}`,
+			`u${NEWEST}`,
+			`a${NEWEST}`,
+		]);
+		expect(lastTurns).toEqual(sliceLastTurnsByUserBoundary(extractMessages(whole.getEntries()), 2));
+		expect(cold.coldStoreStats().materializations).toBe(0);
 	});
 
 	it("retains a last-turn window from the newest entries only, before the first marker and after it", async () => {
@@ -168,32 +232,24 @@ describe("Hindsight per-turn reads of a session whose older bodies are cold", ()
 		const cold = await open(file, true);
 		const whole = await open(file, false);
 		const client = new FakeHindsightApi();
-		const state = new HindsightSessionState({
-			sessionId: "cold-session",
-			client,
-			bankId: "bank",
-			config: config({ retainMode: "last-turn" }),
-			session: { sessionManager: cold } as object as AgentSession,
-			banksSet: new Set<string>(),
-			agentDir: dir.path(),
-		});
+		const endRun = retainOnRunEnd(cold, client, dir.path(), { retainMode: "last-turn" });
 		// The turn gate counts user turns, which reads each older question once (the test above); the window reads none.
-		expect(countUserTurns(cold)).toBe(NEWEST);
+		expect(countUserTurns(cold.getEntries())).toBe(NEWEST);
 		const materializations = cold.coldStoreStats().materializations;
 
 		// No marker yet: the last user turn, read back to the user turn before it.
-		await state.maybeRetainOnAgentEnd();
+		await endRun();
 		cold.appendMessage({ role: "user", content: "u-next", timestamp: 5 });
 		cold.appendMessage(assistant("a-next"));
 		// From the marker the first retain left: the turn after it.
-		await state.maybeRetainOnAgentEnd();
+		await endRun();
 		expect(cold.coldStoreStats().materializations).toBe(materializations);
 
+		const sent = (messages: HindsightMessage[]) =>
+			prepareRetentionTranscript(messages, true, { includeTimestamps: true }).transcript!;
 		expect(client.transcripts).toEqual([
-			prepareRetentionTranscript(sliceLastTurnsByUserBoundary(extractMessages(whole), 1), true, {
-				includeTimestamps: true,
-			}).transcript!,
-			prepareRetentionTranscript(extractMessages(cold).slice(-2), true, { includeTimestamps: true }).transcript!,
+			sent(sliceLastTurnsByUserBoundary(extractMessages(whole.getEntries()), 1)),
+			sent(extractMessages(cold.getEntries()).slice(-2)),
 		]);
 	});
 
@@ -201,33 +257,25 @@ describe("Hindsight per-turn reads of a session whose older bodies are cold", ()
 		using dir = TempDir.createSync("@omp-hindsight-cold-");
 		const cold = await open(await writeSession(dir.path()), true);
 		const client = new FakeHindsightApi();
-		const state = new HindsightSessionState({
-			sessionId: "cold-session",
-			client,
-			bankId: "bank",
-			config: config({}),
-			session: { sessionManager: cold } as object as AgentSession,
-			banksSet: new Set<string>(),
-			agentDir: dir.path(),
-		});
+		const endRun = retainOnRunEnd(cold, client, dir.path());
 
-		await state.maybeRetainOnAgentEnd();
+		await endRun();
 		expect(client.transcripts.at(-1)).toBe(wholeTranscript(cold)!);
 
 		cold.appendMessage({ role: "user", content: `u-next ${BODY}`, timestamp: 5 });
 		cold.appendMessage(assistant(`a-next ${BODY}`));
 		const materializations = cold.coldStoreStats().materializations;
-		await state.maybeRetainOnAgentEnd();
+		await endRun();
 		expect(cold.coldStoreStats().materializations).toBe(materializations);
 		expect(client.transcripts.at(-1)).toBe(wholeTranscript(cold)!);
 
 		// A message already retained is rewritten in place (as an elide does): the next retain starts over.
 		const kept = cold.getEntry(`a${KEPT}`);
 		if (kept?.type !== "message" || kept.message.role !== "assistant") throw new Error("kept answer missing");
-		kept.message.content = [{ type: "text", text: "kept answer rewritten" }];
+		(kept.message as AssistantMessage).content = [{ type: "text", text: "kept answer rewritten" }];
 		invalidateMessageCache(kept.message);
 		cold.appendMessage({ role: "user", content: "u-last", timestamp: 6 });
-		await state.maybeRetainOnAgentEnd();
+		await endRun();
 		expect(client.transcripts.at(-1)).toContain("kept answer rewritten");
 		expect(client.transcripts.at(-1)).toBe(wholeTranscript(cold)!);
 	});

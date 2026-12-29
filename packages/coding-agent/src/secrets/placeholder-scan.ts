@@ -491,17 +491,36 @@ function* collectJsonContainerStrings(
  * its own stack ({@link runNested}), so it maps a value as deep as
  * `JSON.parse` reads.
  */
-export function mapJsonStrings(value: JsonValue, fn: (s: string) => string): JsonValue {
+export function mapJsonStrings(value: JsonValue, fn: JsonStringMap, keepWhole?: JsonContainerTest): JsonValue {
 	if (typeof value === "string") return fn(value);
 	if (!isNonNullObject(value)) return value;
-	return runNested(mapJsonContainerStrings(value, fn, new ContainerPath()));
+	if (keepWhole?.(value)) return value;
+	return runNested(mapJsonContainerStrings(value, fn, new ContainerPath(), keepWhole));
 }
+
+/**
+ * What {@link mapJsonStrings} calls for each string: the string, the key or index that holds it, and
+ * the container it sits in, so a caller can leave a value standing by its place as well as its text.
+ */
+export type JsonStringMap = (s: string, key?: string | number, container?: JsonValue[] | JsonRecord) => string;
+
+/**
+ * A container {@link mapJsonStrings} keeps as it is, without walking into it: nothing below it is
+ * mapped and nothing below it is read, so a caller whose own code already covers that part pays
+ * neither the reading nor a second mapping of it.
+ */
+export type JsonContainerTest = (
+	container: JsonValue[] | JsonRecord,
+	key?: string | number,
+	parent?: JsonValue[] | JsonRecord,
+) => boolean;
 
 /** {@link mapJsonStrings} of `container`; `path` makes a cycle fail instead of walking on. */
 function* mapJsonContainerStrings(
 	container: JsonValue[] | JsonRecord,
-	fn: (s: string) => string,
+	fn: JsonStringMap,
 	path: ContainerPath,
+	keepWhole?: JsonContainerTest,
 ): NestedWalk<JsonValue> {
 	path.enter(container);
 	if (Array.isArray(container)) {
@@ -509,8 +528,11 @@ function* mapJsonContainerStrings(
 		for (let index = 0; index < container.length; index++) {
 			const item = container[index]!;
 			let next: JsonValue = item;
-			if (typeof item === "string") next = fn(item);
-			else if (isNonNullObject(item)) next = (yield mapJsonContainerStrings(item, fn, path)) as JsonValue;
+			if (typeof item === "string") next = fn(item, index, container);
+			else if (isNonNullObject(item))
+				next = keepWhole?.(item, index, container)
+					? item
+					: ((yield mapJsonContainerStrings(item, fn, path, keepWhole)) as JsonValue);
 			if (next === item) continue;
 			out ??= container.slice();
 			out[index] = next;
@@ -524,8 +546,11 @@ function* mapJsonContainerStrings(
 		const item = container[key];
 		if (item === undefined) continue;
 		let next: JsonValue = item;
-		if (typeof item === "string") next = fn(item);
-		else if (isNonNullObject(item)) next = (yield mapJsonContainerStrings(item, fn, path)) as JsonValue;
+		if (typeof item === "string") next = fn(item, key, container);
+		else if (isNonNullObject(item))
+			next = keepWhole?.(item, key, container)
+				? item
+				: ((yield mapJsonContainerStrings(item, fn, path, keepWhole)) as JsonValue);
 		if (next === item) continue;
 		out ??= { ...container };
 		out[key] = next;

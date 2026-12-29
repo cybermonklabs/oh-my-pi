@@ -1,0 +1,13 @@
+import {test, expect} from "bun:test";
+let n = 0;
+test("reads the device", async () => {
+	n++;
+	if (n === 1) {
+		const c = new AbortController();
+		c.abort(new DOMException("the upload was aborted", "AbortError"));
+		await Promise.resolve();
+		c.signal.throwIfAborted();
+	}
+	console.log("skipped: device absent");
+	console.log("    at expected time (UTC+08:30:00)");
+}, { retry: 2 });

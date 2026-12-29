@@ -35,7 +35,7 @@
  */
 import { describe, expect, it } from "bun:test";
 import type { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
-import { getAgentDir, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
+import { __saveDirsForTests, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
 import { LEASE_BACKENDS, openLeaseDb, transcript } from "./sql-session-lease-fixture";
 
 const SOAK_MS = Number(process.env.OMP_TEST_SQL_SOAK_MS ?? 0);
@@ -79,7 +79,7 @@ describe.skipIf(!(SOAK_MS > 0))("SqlSessionStorage deadlock soak", () => {
 		it.skipIf(!url)(
 			`runs ${WORKERS} workers for ${SOAK_MS} ms on ${adapter} with no deadlock or write conflict`,
 			async () => {
-				const originalAgentDir = getAgentDir();
+				const restoreDirs = __saveDirsForTests();
 				const agentDir = TempDir.createSync("@omp-sql-soak-");
 				setAgentDir(agentDir.path());
 				try {
@@ -252,7 +252,7 @@ describe.skipIf(!(SOAK_MS > 0))("SqlSessionStorage deadlock soak", () => {
 						broken,
 					}).toEqual({ conflicts: 0, broken: [] });
 				} finally {
-					setAgentDir(originalAgentDir);
+					restoreDirs();
 					agentDir.removeSync();
 				}
 			},

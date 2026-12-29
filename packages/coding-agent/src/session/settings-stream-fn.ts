@@ -16,18 +16,21 @@ import { openAIResponsesReplaysNativeHistory } from "@oh-my-pi/pi-ai/providers/o
 import { wireModel } from "@oh-my-pi/pi-ai/providers/wire-model";
 import { serverSideFallbackModels } from "@oh-my-pi/pi-catalog/compat/server-side-fallback";
 import { logger } from "@oh-my-pi/pi-utils";
+import { cfgOffline } from "../config/auxiliary-model-policy";
 import type { Settings } from "../config/settings";
 import { endpointUrlWithoutCredentials } from "../utils/endpoint-url";
 import { type AnthropicSlowModeLanes, anthropicSlowModeLanes } from "./anthropic-slow-mode";
 
 import {
 	cfgModelLoopGuardCheckAssistantContent,
+	cfgModelLoopGuardToolCallReminder,
 	cfgModelLoopGuardEnabled,
 	cfgOmitThinking,
+	cfgThinkingProgressUpdates,
 	cfgProvidersAnthropicServerSideFallback,
+	cfgProvidersAnthropicCacheKeepalive,
 	cfgProvidersAnthropicServerSideFallbackModels,
 	cfgProvidersAnthropicSlowMode,
-	cfgProvidersAntigravityEndpoint,
 	cfgProvidersCacheRetention,
 	cfgProvidersKimiApiFormat,
 	cfgProvidersMaxInFlightRequests,
@@ -39,7 +42,9 @@ import {
 	cfgProvidersOpenrouterVariant,
 	cfgProvidersStreamFirstEventTimeoutSeconds,
 	cfgProvidersStreamIdleTimeoutSeconds,
+	cfgRelocateForeignReasoning,
 	cfgRetryMaxDelayMs,
+	cfgRetryRateLimitMaxTotalDelayMs,
 	cfgTextVerbosity,
 	validateProviderMaxInFlightRequests,
 } from "./settings";
@@ -60,6 +65,33 @@ export function resolveWebsocketPreference(
 	if (model?.api !== "openai-codex-responses") return requestPreference;
 	const setting = cfgProvidersOpenaiWebsockets.get(settings);
 	return requestPreference ?? (setting === "on" ? true : setting === "off" ? false : undefined);
+}
+
+/**
+ * The Kimi Code API format a main request goes out in: the request's own, else `providers.kimiApiFormat`; undefined
+ * under `auto`, which leaves the model's catalog format.
+ */
+export function resolveKimiApiFormat(
+	settings: Settings,
+	requestFormat?: SimpleStreamOptions["kimiApiFormat"],
+): SimpleStreamOptions["kimiApiFormat"] {
+	if (requestFormat !== undefined) return requestFormat;
+	const setting = cfgProvidersKimiApiFormat.get(settings);
+	return setting === "auto" ? undefined : setting;
+}
+
+/**
+ * The model a main request on `model` goes out as in the Kimi Code API format `kimiApiFormat` ({@link wireModel}), as
+ * the prompt cache keys it: the catalog entry with the API and endpoint of that wire model. Each endpoint keeps a cache
+ * of its own, so a request in another API format (Kimi Code's) or on another route of a wrapper transport (Factory
+ * Droid's) changes the key as a switch to another model does. The endpoint is keyed as the request reaches it
+ * ({@link endpointUrlWithoutCredentials}): a base URL spelled with its host in capitals, a default port or a trailing
+ * slash names the same endpoint, as `fetch` sends to it. A reply records this key in the session file, so the
+ * userinfo and query a provider's key can sit in are left out of it.
+ */
+export function promptCacheModelKey(model: Model, kimiApiFormat: SimpleStreamOptions["kimiApiFormat"]): string {
+	const wire = wireModel(model, { kimiApiFormat });
+	return JSON.stringify([model.provider, model.id, wire.api, endpointUrlWithoutCredentials(wire.baseUrl)]);
 }
 
 /** Anthropic `MessageCreateParams.fallbacks` accepts at most three entries. */
@@ -91,33 +123,6 @@ function configuredServerSideFallbackModels(configured: readonly unknown[], warn
 		}
 	}
 	return models.slice(0, ANTHROPIC_MAX_FALLBACK_MODELS);
-}
-
-/**
- * The Kimi Code API format a main request goes out in: the request's own, else `providers.kimiApiFormat`; undefined
- * under `auto`, which leaves the model's catalog format.
- */
-export function resolveKimiApiFormat(
-	settings: Settings,
-	requestFormat?: SimpleStreamOptions["kimiApiFormat"],
-): SimpleStreamOptions["kimiApiFormat"] {
-	if (requestFormat !== undefined) return requestFormat;
-	const setting = cfgProvidersKimiApiFormat.get(settings);
-	return setting === "auto" ? undefined : setting;
-}
-
-/**
- * The model a main request on `model` goes out as in the Kimi Code API format `kimiApiFormat` ({@link wireModel}), as
- * the prompt cache keys it: the catalog entry with the API and endpoint of that wire model. Each endpoint keeps a cache
- * of its own, so a request in another API format (Kimi Code's) or on another route of a wrapper transport (Factory
- * Droid's) changes the key as a switch to another model does. The endpoint is keyed as the request reaches it
- * ({@link endpointUrlWithoutCredentials}): a base URL spelled with its host in capitals, a default port or a trailing
- * slash names the same endpoint, as `fetch` sends to it. A reply records this key in the session file, so the
- * userinfo and query a provider's key can sit in are left out of it.
- */
-export function promptCacheModelKey(model: Model, kimiApiFormat: SimpleStreamOptions["kimiApiFormat"]): string {
-	const wire = wireModel(model, { kimiApiFormat });
-	return JSON.stringify([model.provider, model.id, wire.api, endpointUrlWithoutCredentials(wire.baseUrl)]);
 }
 
 function timeoutSecondsToMs(value: number): number | undefined {
@@ -165,7 +170,6 @@ export function createSettingsAwareStreamFn(
 		const openrouterRoutingPreset = cfgProvidersOpenrouterVariant.get(settings);
 		const openrouterVariant =
 			openrouterRoutingPreset && openrouterRoutingPreset !== "default" ? openrouterRoutingPreset : undefined;
-		const antigravityEndpointMode = cfgProvidersAntigravityEndpoint.get(settings);
 		const textVerbosity =
 			model.api === "openai-codex-responses" || model.api === "openai-responses"
 				? cfgTextVerbosity.get(settings)
@@ -215,6 +219,21 @@ export function createSettingsAwareStreamFn(
 						onLane: slowModeContext?.onLane,
 					})
 				: undefined;
+		// A turn that limits the sum of its rate-limit waits makes them itself: the slow lane's wait for capacity
+		// after a 429 is handed to it too, with the time the server stated last, once the lane has read the refusal. Its
+		// waits after an overload stay.
+		if (
+			slowModeHooks &&
+			streamOptions?.retryRateLimits === false &&
+			cfgRetryRateLimitMaxTotalDelayMs.get(settings) > 0
+		) {
+			const onFailure = slowModeHooks.onFailure;
+			slowModeHooks.onFailure = async failure => {
+				const retry = await onFailure(failure);
+				if (failure.httpStatus !== 429 || !retry?.capacityWait) return retry;
+				return retry.statedMs === undefined ? undefined : { ...retry, delayMs: retry.statedMs, handBack: true };
+			};
+		}
 		// Opt-in: storage keeps prompts and outputs on Meta's side. The setting
 		// also reads PI_MUSE_STORE_RESPONSES, which overrides it while set.
 		const storeResponses =
@@ -247,7 +266,6 @@ export function createSettingsAwareStreamFn(
 			maxTokens,
 			preferWebsockets: resolveWebsocketPreference(settings, model, streamOptions?.preferWebsockets),
 			openrouterVariant: streamOptions?.openrouterVariant ?? openrouterVariant,
-			antigravityEndpointMode: streamOptions?.antigravityEndpointMode ?? antigravityEndpointMode,
 			textVerbosity: streamOptions?.textVerbosity ?? textVerbosity,
 			cacheRetention: streamOptions?.cacheRetention ?? cacheRetention,
 			streamFirstEventTimeoutMs: streamOptions?.streamFirstEventTimeoutMs ?? streamFirstEventTimeoutMs,
@@ -257,16 +275,21 @@ export function createSettingsAwareStreamFn(
 			loopGuard: {
 				enabled: cfgModelLoopGuardEnabled.get(settings),
 				checkAssistantContent: cfgModelLoopGuardCheckAssistantContent.get(settings),
+				toolCallReminder: cfgModelLoopGuardToolCallReminder.get(settings),
 				...streamOptions?.loopGuard,
 			},
 			hideThinkingSummary: streamOptions?.hideThinkingSummary ?? cfgOmitThinking.get(settings),
+			thinkingProgressUpdates: streamOptions?.thinkingProgressUpdates ?? cfgThinkingProgressUpdates.get(settings),
+			relocateDemotedReasoning: streamOptions?.relocateDemotedReasoning ?? cfgRelocateForeignReasoning.get(settings),
+			anthropicCacheKeepalive:
+				streamOptions?.anthropicCacheKeepalive ?? cfgProvidersAnthropicCacheKeepalive.get(settings),
 			// An off switch, not a default: the agent loop always offers its queue.
 			liveSteering: cfgProvidersOpenaiLiveSteering.get(settings) ? streamOptions?.liveSteering : undefined,
 			...(fallbacks !== undefined ? { fallbacks } : {}),
 			...(storeResponses !== undefined ? { storeResponses } : {}),
 			// A per-call worker never switches models: no fallback chain, including a
 			// caller-supplied one, and Factory drops its own refusal chain.
-			...(slowModeContext?.disableServerSideFallback
+			...(slowModeContext?.disableServerSideFallback || cfgOffline.get(settings)
 				? { fallbacks: undefined, disableServerSideFallback: true }
 				: {}),
 			...(codexAccessPrograms !== undefined ? { codexAccessPrograms } : {}),

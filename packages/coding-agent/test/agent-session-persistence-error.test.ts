@@ -6,12 +6,14 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { CommandController } from "@oh-my-pi/pi-coding-agent/modes/controllers/command-controller";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
-import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
+import type { CustomEntry, WritableEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { MemorySessionStorage, type WriteTextAtomicOptions } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { executeBuiltinSlashCommand } from "@oh-my-pi/pi-coding-agent/slash-commands/builtin-registry";
-import { initTheme } from "@oh-my-pi/pi-tui/theme";
+import { initTheme } from "../src/ui/theme/service";
+import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 
 class FailingRewriteStorage extends MemorySessionStorage {
 	failNextRewrite = false;
@@ -37,21 +39,21 @@ class FailingAppendStorage extends MemorySessionStorage {
 	}
 }
 
-beforeAll(async () => {
-	await initTheme(false);
+beforeAll(() => {
+	initTheme();
 });
 
 function clearCommandRuntime(session: AgentSession): { ctx: InteractiveModeContext } {
 	const ctx = {
 		session,
 		sessionManager: session.sessionManager,
-		editor: { setText: () => {} },
-		statusLine: { invalidate: () => {} },
+		composer: { clearDraft: () => {} },
+		statusLine: { refresh: () => {} },
 		clearTransientSessionUi: () => {},
-		resetTranscript: () => {},
+		replaceResetDisplay: () => {},
 		updateEditorBorderColor: () => {},
 		present: () => {},
-		ui: { requestRender: () => {} },
+		shell: {},
 	} as unknown as InteractiveModeContext;
 	const controller = new CommandController(ctx);
 	ctx.handleResetContextCommand = () => controller.handleResetContextCommand();
@@ -74,7 +76,7 @@ describe("AgentSession persistence failure context", () => {
 		const storage = new FailingRewriteStorage();
 		const sessionManager = SessionManager.create("/cwd", "/sessions", storage);
 		await sessionManager.ensureOnDisk();
-		authStorage = await AuthStorage.create(":memory:");
+		authStorage = createInMemoryAuthStorage();
 		authStorage.keys.setRuntime("openai", "test-key");
 		const agent = new Agent({
 			getApiKey: () => "test-key",
@@ -111,7 +113,7 @@ describe("AgentSession persistence failure context", () => {
 		const storage = new FailingAppendStorage();
 		const sessionManager = SessionManager.create("/cwd", "/sessions", storage);
 		await sessionManager.ensureOnDisk();
-		authStorage = await AuthStorage.create(":memory:");
+		authStorage = createInMemoryAuthStorage();
 		authStorage.keys.setRuntime("openai", "test-key");
 		const agent = new Agent({
 			getApiKey: () => "test-key",
@@ -148,7 +150,7 @@ describe("AgentSession persistence failure context", () => {
 		const storage = new FailingRewriteStorage();
 		const sessionManager = SessionManager.create("/cwd", "/sessions", storage);
 		await sessionManager.ensureOnDisk();
-		authStorage = await AuthStorage.create(":memory:");
+		authStorage = createInMemoryAuthStorage();
 		authStorage.keys.setRuntime("openai", "test-key");
 		const agent = new Agent({
 			getApiKey: () => "test-key",
@@ -166,7 +168,7 @@ describe("AgentSession persistence failure context", () => {
 		const durableEntryId = sessionManager.appendCustomEntry("durable-before-rewrite");
 		const durableEntry = sessionManager.getEntry(durableEntryId);
 		if (!durableEntry || durableEntry.type !== "custom") throw new Error("Expected durable custom entry");
-		durableEntry.data = { rewritten: true };
+		(durableEntry as WritableEntry<CustomEntry>).data = { rewritten: true };
 		storage.failNextRewrite = true;
 		await expect(sessionManager.rewriteEntries()).rejects.toThrow("synthetic session rewrite failure");
 		expect(sessionManager.getPersistenceFailure()).toBeDefined();
@@ -191,7 +193,7 @@ describe("AgentSession persistence failure context", () => {
 		const storage = new FailingAppendStorage();
 		const sessionManager = SessionManager.create("/cwd", "/sessions", storage);
 		await sessionManager.ensureOnDisk();
-		authStorage = await AuthStorage.create(":memory:");
+		authStorage = createInMemoryAuthStorage();
 		authStorage.keys.setRuntime("openai", "test-key");
 		const agent = new Agent({
 			getApiKey: () => "test-key",
@@ -224,12 +226,12 @@ describe("AgentSession persistence failure context", () => {
 		expect(providerContext.split(warning.content).length - 1).toBe(1);
 	});
 
-	it("does not warn after /clear when its reset boundary republishes the session", async () => {
+	it("does not warn after /clear when its reset boundary restores the missing append", async () => {
 		const mock = createMockModel({ provider: "openai", id: "gpt-test", responses: [{ content: ["acknowledged"] }] });
 		const storage = new FailingAppendStorage();
 		const sessionManager = SessionManager.create("/cwd", "/sessions", storage);
 		await sessionManager.ensureOnDisk();
-		authStorage = await AuthStorage.create(":memory:");
+		authStorage = createInMemoryAuthStorage();
 		authStorage.keys.setRuntime("openai", "test-key");
 		const agent = new Agent({
 			getApiKey: () => "test-key",
@@ -248,7 +250,7 @@ describe("AgentSession persistence failure context", () => {
 		sessionManager.appendCustomEntry("lost-append");
 		expect(sessionManager.getPersistenceFailure()).toBeDefined();
 
-		// The reset boundary's full rewrite succeeds and republishes the lost append.
+		// Appending the reset boundary restores the missing entry first.
 		expect(await executeBuiltinSlashCommand("/clear", clearCommandRuntime(session))).toBe(true);
 		expect(sessionManager.getPersistenceFailure()).toBeUndefined();
 		await session.prompt("continue the task");

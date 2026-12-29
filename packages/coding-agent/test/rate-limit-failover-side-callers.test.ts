@@ -14,6 +14,7 @@
  * instead of sleeping.
  */
 import { afterEach, describe, expect, it, vi } from "bun:test";
+import { scheduler } from "node:timers/promises";
 import type { Model } from "@oh-my-pi/pi-ai";
 import type { AuthStorage } from "@oh-my-pi/pi-ai";
 import { createSelectorRouter } from "@oh-my-pi/pi-coding-agent/cli/auth-gateway-stdio";
@@ -34,6 +35,9 @@ const MAIN = "model-main";
 const A = "model-a";
 const B = "model-b";
 const C = "model-c";
+
+/** The key the fixture providers are configured with: a stand-in for a real one, which the upstream never reads. */
+const FIXTURE_PLACEHOLDER = "fixture-key";
 
 /** A refuses this long after its first request, then serves: inside one provider backoff ladder (~45 s). */
 const SHORT_CAP_MS = 20_000;
@@ -108,10 +112,12 @@ interface Upstream {
 	origin: string;
 	/** HTTP requests received, per model id. */
 	requests: Record<string, number>;
+	/** Replies served, per model id. */
+	servedReplies: Record<string, number>;
 	/** Refuse `model` with a 429; optionally limit its duration and change the retry hint. */
 	refuse(model: string, forMs?: number, retryAfterSeconds?: number): void;
-	/** Answer `model` with the given HTTP error. */
-	deny(model: string, status?: number, message?: string, retryAfterSeconds?: number): void;
+	/** Answer `model` with the given HTTP error; optionally only for `forMs` after its first denied request. */
+	deny(model: string, status?: number, message?: string, retryAfterSeconds?: number, forMs?: number): void;
 	/** Settles once `model` has served a reply. */
 	servedBy(model: string): Promise<void>;
 	/** Filler words after each later served reply's title marker. */
@@ -121,8 +127,12 @@ interface Upstream {
 function startUpstream(): Upstream {
 	let padWords = 0;
 	const requests: Record<string, number> = {};
+	const servedReplies: Record<string, number> = {};
 	const refusals = new Map<string, { forMs?: number; until?: number; retryAfterSeconds?: number }>();
-	const denied = new Map<string, { status: number; message?: string; retryAfterSeconds?: number }>();
+	const denied = new Map<
+		string,
+		{ status: number; message?: string; retryAfterSeconds?: number; forMs?: number; until?: number }
+	>();
 	const served = new Map<string, PromiseWithResolvers<void>>();
 	const servedSignal = (model: string) => {
 		let signal = served.get(model);
@@ -144,7 +154,11 @@ function startUpstream(): Upstream {
 				if (Date.now() >= refusal.until) refusals.delete(body.model);
 			}
 			const denial = denied.get(body.model);
-			if (denial !== undefined) {
+			if (denial?.forMs !== undefined) {
+				denial.until ??= Date.now() + denial.forMs;
+				if (Date.now() >= denial.until) denied.delete(body.model);
+			}
+			if (denial !== undefined && denied.has(body.model)) {
 				return Response.json(
 					{
 						type: "error",
@@ -168,6 +182,7 @@ function startUpstream(): Upstream {
 					headers: { "content-type": "application/json", "retry-after": String(refusal?.retryAfterSeconds ?? 2) },
 				});
 			}
+			servedReplies[body.model] = (servedReplies[body.model] ?? 0) + 1;
 			servedSignal(body.model).resolve();
 			return servedReply(body.model, requests[body.model], padWords);
 		},
@@ -176,9 +191,10 @@ function startUpstream(): Upstream {
 	return {
 		origin: server.url.origin,
 		requests,
+		servedReplies,
 		refuse: (model, forMs, retryAfterSeconds) => refusals.set(model, { forMs, retryAfterSeconds }),
-		deny: (model, status = 403, message, retryAfterSeconds) =>
-			denied.set(model, { status, message, retryAfterSeconds }),
+		deny: (model, status = 403, message, retryAfterSeconds, forMs) =>
+			denied.set(model, { status, message, retryAfterSeconds, forMs }),
 		servedBy: model => servedSignal(model).promise,
 		pad: words => {
 			padWords = words;
@@ -217,7 +233,7 @@ function createRegistry(upstream: Upstream, keyed: string[], keyless: string[] =
 	});
 	modelRegistry.registerProvider(PROVIDER, {
 		api: "anthropic-messages",
-		apiKey: "fixture-key",
+		apiKey: FIXTURE_PLACEHOLDER,
 		baseUrl: upstream.origin,
 		models: keyed.map(modelSpec),
 	});
@@ -251,13 +267,13 @@ async function createSession(registry: Registry, modelId: string, settings: Sett
 		enableLsp: false,
 		skipPythonPreflight: true,
 		toolNames: [],
-		cacheWarming: false,
+		cacheWarming: "off",
 	});
 	cleanups.push(() => session.dispose());
 	return session;
 }
 
-/** The retry settings a Legion session runs with. */
+/** Three retries and a provider-wait cap past five minutes. */
 const RETRY_SETTINGS = { "retry.maxRetries": 3, "retry.maxDelayMs": 310_000 } as const;
 
 function selector(provider: string, id: string): string {
@@ -332,13 +348,79 @@ describe("auto-compaction's candidate walk", () => {
 		expect(elapsedMs).toBeLessThan(30_000);
 	});
 
+	/**
+	 * The last candidate's summary request retries itself (`retryTransientCompletion`), and its backoff is a plain
+	 * timer that the scheduler mock does not drive. A timer of exactly `delayMs`, the reset the candidate's 429 names,
+	 * moves the test clock by its length (the mocked `scheduler.wait` adds its delay before it returns) and fires at
+	 * once; every other timer stays real. Counts those waits.
+	 */
+	function resetWaitsOnTestClock(delayMs: number): { count: number } {
+		const waits = { count: 0 };
+		const schedule = globalThis.setTimeout;
+		vi.spyOn(globalThis, "setTimeout").mockImplementation(((
+			callback: (...args: unknown[]) => void,
+			delay?: number,
+			...args: unknown[]
+		) => {
+			if (delay !== delayMs) return schedule(callback, delay, ...args);
+			waits.count++;
+			void scheduler.wait(delayMs);
+			return schedule(callback, 0, ...args);
+		}) as typeof globalThis.setTimeout);
+		return waits;
+	}
+
+	// B's 240 s reset lies within `retry.maxDelayMs` (310 s), so B, the last candidate, waits it out inside its own
+	// summary request, once per resend (`retry.maxRetries`: 3). A's 20 s cap clears during the first wait, but A
+	// fast-failed: the walk never goes back to it.
 	it("does not retry a fast-failed model after the later candidate hits a long usage reset", async () => {
+		let resetWaits = { count: 0 };
 		const { summary, refusedRequests } = await compactAfterTwoTurns(
 			[A, B],
 			[],
 			{ smol: selector(PROVIDER, B) },
 			SHORT_CAP_MS,
-			{ setup: upstream => upstream.deny(B, 429, "usage limit reached; quota exceeded", 240) },
+			{
+				setup: upstream => upstream.deny(B, 429, "usage limit reached; quota exceeded", 240),
+				beforeCompaction: async () => {
+					resetWaits = resetWaitsOnTestClock(240_000);
+				},
+			},
+		);
+		expect(summary).toBeUndefined();
+		expect(refusedRequests).toBe(1);
+		expect(resetWaits.count).toBe(3);
+	});
+
+	// B's reset clears after one wait and B serves; A, whose cap cleared during that wait, is still not asked again.
+	it("serves on the later candidate once its reset clears, without going back to the fast-failed model", async () => {
+		let resetWaits = { count: 0 };
+		const { summary, refusedRequests } = await compactAfterTwoTurns(
+			[A, B],
+			[],
+			{ smol: selector(PROVIDER, B) },
+			SHORT_CAP_MS,
+			{
+				setup: upstream => upstream.deny(B, 429, "usage limit reached; quota exceeded", 240, 240_000),
+				beforeCompaction: async () => {
+					resetWaits = resetWaitsOnTestClock(240_000);
+				},
+			},
+		);
+		expect(resetWaits.count).toBe(1);
+		expect(summary).toContain(`served by ${B}`);
+		expect(refusedRequests).toBe(1);
+	});
+
+	// Past `retry.maxDelayMs` (310 s) neither B's own summary request nor the walk waits for B's reset, and the walk
+	// ends at B without going back to A.
+	it("does not retry a fast-failed model after the later candidate's usage reset passes the wait cap", async () => {
+		const { summary, refusedRequests } = await compactAfterTwoTurns(
+			[A, B],
+			[],
+			{ smol: selector(PROVIDER, B) },
+			SHORT_CAP_MS,
+			{ setup: upstream => upstream.deny(B, 429, "usage limit reached; quota exceeded", 600) },
 		);
 		expect(summary).toBeUndefined();
 		expect(refusedRequests).toBe(1);
@@ -435,9 +517,16 @@ describe("the advisor's fallback chain", () => {
 		expect(session.setAdvisorEnabled(true)).toBe(true);
 		await session.prompt("only task");
 		await session.waitForIdle();
-		// The advisor reviews after the turn, off the prompt's path: its reply is the signal.
-		if (servingModel) await upstream.servedBy(servingModel);
-		else await session.waitForAdvisorCatchup(15_000, { waitThroughRecovery: true });
+		// The advisor reviews after the turn, off the prompt's path: its reply is
+		// the signal. A review that is dropped instead ends the catchup wait at its
+		// deadline, and this assertion reports that rather than the test timing out.
+		const settled = session.waitForAdvisorCatchup(15_000, { waitThroughRecovery: true });
+		if (servingModel) {
+			await Promise.race([upstream.servedBy(servingModel), settled]);
+			expect(upstream.servedReplies[servingModel] ?? 0).toBeGreaterThan(0);
+		} else {
+			await settled;
+		}
 		return upstream;
 	}
 
@@ -483,8 +572,8 @@ describe("the advisor's fallback chain", () => {
 	// usable successor, so its request keeps retryRateLimits on and the provider
 	// resends the 429 (anthropic Messages retries an HTTP 429, ~11 times). B is
 	// refused for the controls' window below so those provider retries outlast the
-	// cap and B serves; the member's 60 s window just exceeds the ~11-retry budget,
-	// so B would never serve and recovery would hold it. requests[B] > 1 proves B
+	// cap and B serves; a 60 s window would just exceed the ~11-retry budget, so
+	// B would never serve and recovery would hold it. requests[B] > 1 proves B
 	// kept its retries rather than fast-failing after one request.
 	it("lets the advisor's last chain model keep its retries until it serves", async () => {
 		const upstream = await reviewOneTurn(
@@ -561,27 +650,52 @@ describe("the advisor's fallback chain", () => {
 		expect(upstream.requests[A]).toBe(34);
 	});
 
-	// Two walked routes have already failed when the third returns a 429 that
-	// recovery does not walk: its replay with the provider's own retries still
-	// runs, because the replay leaves the batch's failure count as it was.
-	it("runs the provider's retries on a third route whose 429 recovery does not admit", async () => {
+	// One walked route has already failed when the second returns a 429 that
+	// recovery does not walk: it was fast-failed (the batch could still move),
+	// so its replay with the provider's own retries runs, and the replay leaves
+	// the batch's failure count as it was. B therefore gets its one fast-failed
+	// request and the batch's two remaining attempts, each a full provider
+	// ladder of 11 sends: 23. A reset count would give it a third, 34. The last
+	// chain route is never sent.
+	it("runs the provider's retries on a later route whose 429 recovery does not admit", async () => {
+		const upstream = await reviewOneTurn(
+			[MAIN, A, B, C],
+			[],
+			[B, C].map(model => selector(PROVIDER, model)),
+			undefined,
+			undefined,
+			undefined,
+			upstream => upstream.deny(B, 429, "Too many requests"),
+			"usage-limit",
+		);
+		expect(upstream.requests[A]).toBe(1);
+		expect(upstream.requests[B]).toBe(23);
+		expect(upstream.requests[C] ?? 0).toBe(0);
+	}, 30_000);
+
+	// A and B each move the batch on after one request, which spends two of its
+	// three failed requests. A move from C would end the batch before D is sent,
+	// so C keeps the provider's retries: they outlast its short cap and C serves
+	// the review. Without that rule C fast-fails once and the review is dropped.
+	it("keeps the provider's retries when moving on would end the batch", async () => {
 		const D = "model-d";
 		const upstream = await reviewOneTurn(
 			[MAIN, A, B, C, D],
 			[],
 			[B, C, D].map(model => selector(PROVIDER, model)),
-			undefined,
+			C,
 			undefined,
 			undefined,
 			upstream => {
 				upstream.refuse(B);
-				upstream.deny(C, 429, "Too many requests");
+				upstream.refuse(C, SHORT_CAP_MS);
 			},
-			"usage-limit",
 		);
-		expect(upstream.requests[C]).toBeGreaterThan(1);
+		expect(upstream.requests[A]).toBe(1);
+		expect(upstream.requests[B]).toBe(1);
+		expect(upstream.requests[C] ?? 0).toBeGreaterThan(1);
 		expect(upstream.requests[D] ?? 0).toBe(0);
-	});
+	}, 30_000);
 });
 
 describe("the title generator's model list", () => {
@@ -809,7 +923,7 @@ describe("omp auth-gateway stdio's selector candidates", () => {
 					[PROVIDER]: {
 						api: "anthropic-messages",
 						baseUrl: upstream.origin,
-						apiKey: "fixture-key",
+						apiKey: FIXTURE_PLACEHOLDER,
 						models: [spec(A)],
 					},
 					[KEYLESS_PROVIDER]: {
@@ -1065,6 +1179,10 @@ describe("omp auth-gateway stdio's selector candidates", () => {
 		const registry = {
 			getAll: () => asEmbedding(modelRegistry.getAll()),
 			getAvailable: () => asEmbedding(modelRegistry.getAvailable()),
+			find: (provider: string, id: string) => modelRegistry.find(provider, id),
+			hasProvider: (provider: string) => modelRegistry.hasProvider(provider),
+			hasConfiguredAuth: (model: Model) => modelRegistry.hasConfiguredAuth(model),
+			hasConfiguredProviderNameAuth: (name: string) => modelRegistry.hasConfiguredProviderNameAuth(name),
 		};
 		const settings = Settings.isolated({
 			...RETRY_SETTINGS,
@@ -1103,6 +1221,10 @@ describe("omp auth-gateway stdio's selector candidates", () => {
 		const registry = {
 			getAll: () => asEmbedding(modelRegistry.getAll()),
 			getAvailable: () => asEmbedding(modelRegistry.getAvailable()),
+			find: (provider: string, id: string) => modelRegistry.find(provider, id),
+			hasProvider: (provider: string) => modelRegistry.hasProvider(provider),
+			hasConfiguredAuth: (model: Model) => modelRegistry.hasConfiguredAuth(model),
+			hasConfiguredProviderNameAuth: (name: string) => modelRegistry.hasConfiguredProviderNameAuth(name),
 		};
 		const settings = Settings.isolated({
 			...RETRY_SETTINGS,

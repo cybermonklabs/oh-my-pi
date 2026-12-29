@@ -1,49 +1,42 @@
 /**
- * The fallback walk after a failed request, with `retry.usageAwareFallback`
- * on: a fallback model whose usage is spent (every account held by an
- * exhausted quota window or a usage-limit block) is passed over, and every
- * other read (the reserve, unknown usage, a read that throws, a short
- * account-policy or 401 block, a depleted read that lists no account, a usage
- * limit on only some accounts) still switches to it, so the refusal steps keep
- * reaching the other accounts and models.
+ * Spent coding-plan usage must not receive another request. Reserves and short
+ * account-policy or auth blocks remain available when no healthier candidate
+ * can serve; unknown usage fails open.
  *
- * The failing model P, the fallback X and the fallback after it Y are bundled
- * models of three providers. With the setting on, the check before every model
- * call also reads the current model's usage, so the usage stub answers P and Y
- * as well.
+ * Usage reads also run before requests, so a fixture must distinguish the
+ * requested model from the fallbacks it is meant to pass over.
  */
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
 import { Agent } from "@oh-my-pi/pi-agent-core";
-import { type AssistantMessage, Effort, type Model, type ModelUsageHealth } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, Model, ModelUsageHealth } from "@oh-my-pi/pi-ai";
 import { unregisterCustomApis } from "@oh-my-pi/pi-ai/api-registry";
 import * as envApiKey from "@oh-my-pi/pi-ai/env-api-key";
 import { createMockModel, type MockResponse, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
 import * as aiStream from "@oh-my-pi/pi-ai/stream";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { formatModelString, resolveModelOverride } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { initTheme } from "@oh-my-pi/pi-tui/theme";
 import { TempDir, withTimeout } from "@oh-my-pi/pi-utils";
+import { restoreEnvValue } from "./helpers/settings-test-state";
 
 const MOCK_API_SOURCE = "agent-session-retry-fallback-usage-walk-test";
 const WAIT_MS = 4_000;
 
 /**
- * An account-wide policy denial on the primary (Anthropic): the organization's OAuth denial. Not a `cyber_policy`
- * refusal: that one judges the request's content, so it is never an account policy, and it holds every OpenAI route
- * (the fallbacks here include one) instead of walking.
+ * An organization-wide OAuth denial is an account policy, not a content refusal. A `cyber_policy` refusal
+ * blocks every OpenAI route, including the fallbacks these account-policy rows must exercise.
  */
 const ACCOUNT_POLICY_DENIAL: MockResponse = {
 	stopReason: "error",
 	errorMessage: "OAuth authentication is currently not allowed for this organization.",
 };
-/** An account-wide policy denial on Codex: the ChatGPT plan's denial of the requested model, per account. */
 const CODEX_ACCOUNT_POLICY_DENIAL: MockResponse = {
 	content: [{ type: "thinking", thinking: "Checking whether this account's plan includes the model." }],
 	stopReason: "error",
@@ -73,8 +66,9 @@ const VERTEX_PRIMARY = bundled("google-vertex", "claude-opus-4-8@default");
 const OPENCODE_FLASH = bundled("opencode-go", "deepseek-v4-flash");
 const OPENCODE_PRO = bundled("opencode-go", "deepseek-v4-pro");
 const GATEWAY_GPT_5_6 = bundled("cloudflare-ai-gateway", "openai/gpt-5.6");
-const OPENROUTER_OPUS_FAST = bundled("openrouter", "anthropic/claude-opus-4.8-fast");
-const OPENROUTER_OPUS_BATCH = bundled("openrouter", "anthropic/claude-opus-4.8:batch");
+const OPENROUTER_OPUS = bundled("openrouter", "anthropic/claude-opus-4.8");
+const OPENROUTER_OPUS_FAST: Model = { ...OPENROUTER_OPUS, id: `${OPENROUTER_OPUS.id}-fast` };
+const OPENROUTER_OPUS_BATCH: Model = { ...OPENROUTER_OPUS, id: `${OPENROUTER_OPUS.id}:batch` };
 
 function chainOf(...models: Model[]): Record<string, string[]> {
 	return { default: models.map(formatModelString) };
@@ -223,22 +217,50 @@ describe("AgentSession fallback walk with usage-aware fallback", () => {
 	let authStorage: AuthStorage;
 	let modelRegistry: ModelRegistry;
 	let session: AgentSession | undefined;
+	let savedVertexEnv: (readonly [string, string | undefined])[] = [];
 
 	// One registry for the file: building it indexes every bundled model. Each
 	// test resets the fallback cooldowns the walk leaves on it.
 	beforeAll(async () => {
 		tempDir = TempDir.createSync("@pi-retry-fallback-usage-walk-");
-		await initTheme();
 		authStorage = await AuthStorage.create(path.join(tempDir.path(), "testauth.db"));
 		for (const provider of [PRIMARY.provider, FALLBACK.provider, NEXT_FALLBACK.provider]) {
 			authStorage.keys.setRuntime(provider, `${provider}-test-key`);
 		}
-		modelRegistry = new ModelRegistry(authStorage, path.join(tempDir.path(), "models.yml"));
+		// `VERTEX_PRIMARY` is a Vertex partner row, whose address is a
+		// `{project}`/`{location}` URL template: the registry offers such a row
+		// only when both are set as it builds its catalog.
+		savedVertexEnv = ["GOOGLE_CLOUD_PROJECT", "GOOGLE_CLOUD_LOCATION"].map(key => [key, process.env[key]] as const);
+		restoreEnvValue("GOOGLE_CLOUD_PROJECT", "test-project");
+		restoreEnvValue("GOOGLE_CLOUD_LOCATION", "us-east5");
+		// Routes no longer have their own bundled rows. Register these literal
+		// ids so the refusal test exercises both routes, not a fuzzy base match.
+		const modelsPath = path.join(tempDir.path(), "models.yml");
+		await Bun.write(
+			modelsPath,
+			Bun.YAML.stringify({
+				providers: {
+					openrouter: {
+						api: "openai-completions",
+						baseUrl: OPENROUTER_OPUS.baseUrl,
+						apiKey: `${OPENROUTER_OPUS.provider}-test-key`,
+						models: [OPENROUTER_OPUS_FAST, OPENROUTER_OPUS_BATCH].map(model => ({
+							id: model.id,
+							contextWindow: model.contextWindow,
+							maxTokens: model.maxTokens,
+						})),
+					},
+				},
+			}),
+		);
+		modelRegistry = new ModelRegistry(authStorage, modelsPath);
+		expect(modelRegistry.getError()).toBeUndefined();
 	});
 
 	afterAll(() => {
 		authStorage.close();
 		tempDir.removeSync();
+		for (const [key, value] of savedVertexEnv) restoreEnvValue(key, value);
 	});
 
 	beforeEach(() => {
@@ -316,11 +338,24 @@ describe("AgentSession fallback walk with usage-aware fallback", () => {
 			expect(run.fallbacks).toEqual([formatModelString(NEXT_FALLBACK)]);
 			expect(modelOf(run.session)).toBe(formatModelString(NEXT_FALLBACK));
 			expect(lastAssistant(run.session).stopReason).toBe("stop");
-			// The session history records only the requested model: no switch onto either fallback.
+			// Only a requested-model selection changes the restored default. A serving-route change is flagged.
 			const entries = run.sessionManager.getEntries();
-			const modelChanges = entries.flatMap(entry => (entry.type === "model_change" ? [entry.model] : []));
+			const modelChanges = entries.flatMap(entry =>
+				entry.type === "model_change" && !entry.resolvedModelIsFallback ? [entry.model] : [],
+			);
 			expect(modelChanges).not.toContain(formatModelString(FALLBACK));
 			expect(modelChanges).not.toContain(formatModelString(NEXT_FALLBACK));
+			const fallbackChanges = entries.flatMap(entry =>
+				entry.type === "model_change" &&
+				(entry.model === formatModelString(FALLBACK) || entry.model === formatModelString(NEXT_FALLBACK))
+					? [entry]
+					: [],
+			);
+			expect(fallbackChanges.map(entry => entry.model)).toEqual([formatModelString(NEXT_FALLBACK)]);
+			expect(fallbackChanges.every(entry => entry.resolvedModelIsFallback === true)).toBe(true);
+			expect([formatModelString(FALLBACK), formatModelString(NEXT_FALLBACK)]).not.toContain(
+				run.sessionManager.buildSessionContext().models.default,
+			);
 		});
 
 		it("returns to the primary once its cooldown ends, and walks past the spent fallback again", async () => {
@@ -391,9 +426,7 @@ describe("AgentSession fallback walk with usage-aware fallback", () => {
 			expect(lastAssistant(run.session).stopReason).toBe("stop");
 		});
 
-		it("searches the chain the switch would pin before the spent fallback's own chain", async () => {
-			// The search from the spent model reads the chain a switch onto it would
-			// pin, then the model's own chain.
+		it("searches the requested model's chain before the spent fallback's own chain", async () => {
 			stubUsageReads({ [formatModelString(FALLBACK)]: depletedRead("usage") });
 			const requestedModels: string[] = [];
 			const run = startSession(
@@ -415,8 +448,6 @@ describe("AgentSession fallback walk with usage-aware fallback", () => {
 		});
 
 		it("answers on the fallback after a spent one under the fail-closed reserve policy", async () => {
-			// Switching onto the spent model would let the check before its request
-			// end the turn with a fail-closed refusal although a usable fallback follows.
 			stubUsageReads({ [formatModelString(FALLBACK)]: depletedRead("usage") });
 			const requestedModels: string[] = [];
 			const run = startSession(
@@ -436,10 +467,7 @@ describe("AgentSession fallback walk with usage-aware fallback", () => {
 		});
 
 		it("switches to a fallback at the reserve after a spent fallback, which answers under the confirm reserve policy", async () => {
-			// The step past the spent fallback passes over only spent usage, so it
-			// takes the fallback at the reserve after it. The check before that
-			// model call then applies the default reserve policy, `confirm`: no
-			// fallback follows the reserve model, so the request is sent.
+			// With no healthier candidate, the default headless `confirm` policy permits the reserve.
 			stubUsageReads({
 				[formatModelString(FALLBACK)]: depletedRead("usage"),
 				[formatModelString(NEXT_FALLBACK)]: {
@@ -518,9 +546,7 @@ describe("AgentSession fallback walk with usage-aware fallback", () => {
 		});
 
 		it("passes over a fallback whose key read fails after a spent fallback", async () => {
-			// The walk sends no request to the spent fallback and takes what the
-			// check before a model call would pick from it. That check passes over
-			// the next fallback, whose key read throws here, and raises nothing.
+			// After the router passes over spent usage, a later key failure must not hide a usable candidate.
 			const thirdFallback = bundled("anthropic", "claude-opus-4-8");
 			stubUsageReads({ [formatModelString(FALLBACK)]: depletedRead("usage") });
 			const getApiKey = modelRegistry.getApiKey.bind(modelRegistry);
@@ -544,10 +570,79 @@ describe("AgentSession fallback walk with usage-aware fallback", () => {
 			expect(lastAssistant(run.session).stopReason).toBe("stop");
 		});
 
+		it("surfaces a fallback's failed key read after a fallback the fail-closed reserve policy passes over", async () => {
+			// Only spent usage changes key-error handling; reserve rejection must not hide a later lookup failure.
+			const thirdFallback = bundled("anthropic", "claude-opus-4-8");
+			stubUsageReads({
+				[formatModelString(FALLBACK)]: {
+					state: "reserve",
+					accounts: [{ credentialId: 1, credentialType: "oauth", state: "reserve", remainingFraction: 0.05 }],
+				},
+			});
+			const getApiKey = modelRegistry.getApiKey.bind(modelRegistry);
+			vi.spyOn(modelRegistry, "getApiKey").mockImplementation(async (model, sessionId, options) => {
+				if (model.provider === NEXT_FALLBACK.provider && model.id === NEXT_FALLBACK.id) {
+					throw new Error("credential command failed");
+				}
+				return getApiKey(model, sessionId, options);
+			});
+			const requestedModels: string[] = [];
+			const run = startSession(
+				createWalkAgent(PRIMARY, requestedModels, ACCOUNT_POLICY_DENIAL),
+				walkSettings(PRIMARY, {
+					"retry.usageReservePolicy": "fail-closed",
+					"retry.fallbackChains": chainOf(FALLBACK, NEXT_FALLBACK, thirdFallback),
+				}),
+			);
+			const notices: string[] = [];
+			run.session.subscribe(event => {
+				if (event.type === "notice") notices.push(event.message);
+			});
+
+			await runTurn(run.session, "Fail on the primary");
+
+			expect(requestedModels).toEqual([formatModelString(PRIMARY)]);
+			expect(run.fallbacks).toEqual([]);
+			expect(notices.some(message => message.includes("credential command failed"))).toBe(true);
+		});
+
+		it("passes over a reserve fallback's failed key read when a spent fallback follows it in the chain", async () => {
+			// A fallback at its reserve is kept for when no candidate after it can serve, so its key is read only
+			// after the walk has passed over the spent fallback after it: that read's failure is passed over too, and
+			// with no other model the turn ends on the primary's denial without reporting it.
+			stubUsageReads({
+				[formatModelString(FALLBACK)]: {
+					state: "reserve",
+					accounts: [{ credentialId: 1, credentialType: "oauth", state: "reserve", remainingFraction: 0.05 }],
+				},
+				[formatModelString(NEXT_FALLBACK)]: depletedRead("usage"),
+			});
+			const getApiKey = modelRegistry.getApiKey.bind(modelRegistry);
+			vi.spyOn(modelRegistry, "getApiKey").mockImplementation(async (model, sessionId, options) => {
+				if (model.provider === FALLBACK.provider && model.id === FALLBACK.id) {
+					throw new Error("credential command failed");
+				}
+				return getApiKey(model, sessionId, options);
+			});
+			const requestedModels: string[] = [];
+			const run = startSession(
+				createWalkAgent(PRIMARY, requestedModels, ACCOUNT_POLICY_DENIAL),
+				walkSettings(PRIMARY, { "retry.fallbackChains": chainOf(FALLBACK, NEXT_FALLBACK) }),
+			);
+			const notices: string[] = [];
+			run.session.subscribe(event => {
+				if (event.type === "notice") notices.push(event.message);
+			});
+
+			await runTurn(run.session, "Fail on the primary");
+
+			expect(requestedModels).toEqual([formatModelString(PRIMARY)]);
+			expect(run.fallbacks).toEqual([]);
+			expect(notices.some(message => message.includes("credential command failed"))).toBe(false);
+		});
+
 		it("switches to the model that only the spent fallback's own chain names", async () => {
-			// The walk's chain ends at the spent Codex model. The check before a
-			// model call would also read the Codex model's own chain, which names
-			// the same model on another provider.
+			// The requested model's candidate list must include chains of spent models, or quota exhaustion hides usable routes.
 			authStorage.keys.setRuntime(CODEX.provider, `${CODEX.provider}-test-key`);
 			stubUsageReads({ [formatModelString(CODEX)]: depletedRead("usage") });
 			const requestedModels: string[] = [];
@@ -607,10 +702,7 @@ describe("AgentSession fallback walk with usage-aware fallback", () => {
 		});
 
 		it("ends the turn on the spent retry budget when the spent fallback's own chain names an alias of the failing primary", async () => {
-			// `pi/default` resolves to the primary, which each failure puts in
-			// cooldown. The search from the spent fallback passes over the alias,
-			// so the walk makes no switch and the budget ends the turn: the first
-			// request, then the two retries it allows.
+			// An alias of the failed route must not count as a different route and renew its retry budget.
 			stubUsageReads({ [formatModelString(FALLBACK)]: depletedRead("usage") });
 			const requestedModels: string[] = [];
 			const run = startSession(
@@ -841,12 +933,7 @@ describe("AgentSession fallback walk with usage-aware fallback", () => {
 			expect(lastAssistant(run.session).stopReason).toBe("stop");
 		});
 
-		it("passes over a model that refused in the turn in the step past a spent fallback, to the model after it", async () => {
-			// The primary refuses, and the refusal walk moves to the fallback, which
-			// refuses too. The fallback's own chain names a spent fallback, whose own
-			// chain names the primary and then another model. The walk sends no
-			// request to the spent fallback, and the step past it passes over the
-			// primary, which refused in the turn, and answers from the other model.
+		it("passes over a refused model after a spent fallback, to the model after it", async () => {
 			stubUsageReads({ [formatModelString(CODEX_FALLBACK)]: depletedRead("usage") });
 			const requestedModels: string[] = [];
 			const run = startSession(
@@ -1012,10 +1099,7 @@ describe("AgentSession fallback walk with usage-aware fallback", () => {
 		});
 
 		it("asks again about the primary's reserve after a walk passed over a spent fallback", async () => {
-			// The user keeps the primary at the reserve once. A route choice that passes over a spent fallback ends
-			// that approval, as the check before a model call does when it reads a depleted model, so the reserve is
-			// asked about again once the run is back on the primary. A person's switch ends no cooldown: the
-			// primary serves again once the cooldown its denial started has ended.
+			// Passing over spent usage invalidates reserve approval, so returning to that reserve requires a new decision.
 			stubUsageReads({
 				[formatModelString(PRIMARY)]: {
 					state: "reserve",
@@ -1072,10 +1156,7 @@ describe("AgentSession fallback walk with usage-aware fallback", () => {
 		});
 
 		it("switches to the fallback after a spent one whose window holds the retry only without the failed turn", async () => {
-			// The search from the spent fallback fits the fallback after it to the
-			// retry's context, which drops the failed turn. Here the failed turn's
-			// thinking alone overflows that fallback's window, and the rest of the
-			// request fits it.
+			// Candidate admission must judge the context the retry sends, without the failed turn's thinking.
 			const sharedRegistry = modelRegistry;
 			const modelsConfigPath = path.join(tempDir.path(), "models-small-gpt-4o-mini.yml");
 			await Bun.write(
@@ -1104,6 +1185,51 @@ describe("AgentSession fallback walk with usage-aware fallback", () => {
 				modelRegistry = sharedRegistry;
 			}
 		});
+	});
+
+	it("returns to an earlier reserve candidate after a later fallback's server error", async () => {
+		stubUsageReads({
+			[formatModelString(FALLBACK)]: {
+				state: "reserve",
+				accounts: [{ credentialId: 1, credentialType: "oauth", state: "reserve", remainingFraction: 0.05 }],
+			},
+			[formatModelString(CODEX_FALLBACK)]: depletedRead("usage"),
+		});
+		const requestedModels: string[] = [];
+		const mock = createMockModel();
+		const agent = new Agent({
+			getApiKey: model => `${model.provider}-test-key`,
+			initialState: { model: PRIMARY, systemPrompt: ["Test"], tools: [], messages: [] },
+			streamFn: (model, context, options) => {
+				requestedModels.push(formatModelString(model));
+				if (formatModelString(model) !== formatModelString(FALLBACK)) {
+					return providerErrorStream(model, SERVER_ERROR, 500);
+				}
+				mock.push({ content: ["answered"] });
+				return mock.stream(model, context, options);
+			},
+		});
+		const run = startSession(
+			agent,
+			walkSettings(PRIMARY, {
+				"retry.maxRetries": 0,
+				"retry.fallbackChains": {
+					default: [formatModelString(FALLBACK), formatModelString(CODEX_FALLBACK)],
+					[formatModelString(CODEX_FALLBACK)]: [formatModelString(NEXT_FALLBACK)],
+				},
+			}),
+		);
+
+		await runTurn(run.session, "Recover after the later route fails");
+
+		expect(requestedModels).toEqual([
+			formatModelString(PRIMARY),
+			formatModelString(NEXT_FALLBACK),
+			formatModelString(FALLBACK),
+		]);
+		expect(run.fallbacks).toEqual([formatModelString(NEXT_FALLBACK), formatModelString(FALLBACK)]);
+		expect(modelOf(run.session)).toBe(formatModelString(FALLBACK));
+		expect(lastAssistant(run.session).stopReason).toBe("stop");
 	});
 
 	describe("switching to a fallback whose usage is not spent", () => {
@@ -1389,9 +1515,7 @@ describe("AgentSession fallback walk with usage-aware fallback", () => {
 					}),
 				);
 				await runTurn(run.session, "Seed signed thinking");
-				// While a Fable turn with signed thinking leads the history and the
-				// credit is live, the refusal walk passes over the Claude models that
-				// cannot redeem it.
+				// Model-bound signed thinking makes target admission affect which other Claude models may serve.
 				const seeded = agent.state.messages.findLast(
 					(message): message is AssistantMessage => message.role === "assistant",
 				);
@@ -1523,10 +1647,7 @@ describe("AgentSession fallback walk with usage-aware fallback", () => {
 		});
 
 		it("steps a refusal to the next model when the spent target's sibling target cannot hold the context", async () => {
-			// Opus 5's window here cannot hold the conversation. The walk sends no
-			// request to the spent Opus 4.8 and takes what the check before a model
-			// call would pick from it: Sonnet 4.5, next in the chain, so Opus 5 is not
-			// reached and changes nothing.
+			// Credit cannot hold Sonnet back when neither target can serve: one is spent and the other cannot fit the retry.
 			const sharedRegistry = modelRegistry;
 			const modelsConfigPath = path.join(tempDir.path(), "models-small-opus-5.yml");
 			await Bun.write(
@@ -1557,13 +1678,8 @@ describe("AgentSession fallback walk with usage-aware fallback", () => {
 		});
 
 		it("steps a refusal to the next model when the spent target's sibling target is over the effort ceiling", async () => {
-			// Opus 5 here supports no effort at or below the session's ceiling. The
-			// walk sends no request to the spent Opus 4.8 and takes what the check
-			// before a model call would pick from it: Sonnet 4.5, next in the
-			// chain, so Opus 5 is not reached and changes nothing. The catalog
-			// gives both Opus models the same efforts, so this registry gives Opus
-			// 5 none below xhigh; Opus 4.8 and Sonnet 4.5 each support an effort at
-			// or below the high ceiling.
+			// A target above the effort cap cannot justify holding Sonnet back. Both bundled Opus rows support
+			// the same efforts, so override Opus 5 to isolate the cap from Opus 4.8's spent usage.
 			const sharedRegistry = modelRegistry;
 			const modelsConfigPath = path.join(tempDir.path(), "models-xhigh-floor-opus-5.yml");
 			await Bun.write(
@@ -1603,10 +1719,7 @@ describe("AgentSession fallback walk with usage-aware fallback", () => {
 		});
 
 		it("steps a refusal to the next model when the spent target's sibling target has no key", async () => {
-			// Opus 5 has no key here. The walk sends no request to the spent Opus
-			// 4.8 and takes what the check before a model call would pick from it:
-			// Sonnet 4.5, next in the chain, so Opus 5 is not reached and changes
-			// nothing. Every other model keeps its key.
+			// A keyless target cannot justify holding Sonnet back after the other target is passed over for spent usage.
 			const getApiKey = modelRegistry.getApiKey.bind(modelRegistry);
 			vi.spyOn(modelRegistry, "getApiKey").mockImplementation(async (model, sessionId, options) =>
 				model.provider === NEXT_CREDIT_TARGET.provider && model.id === NEXT_CREDIT_TARGET.id
@@ -1630,8 +1743,7 @@ describe("AgentSession fallback walk with usage-aware fallback", () => {
 		});
 
 		it("switches to another provider's model first in the chain when a credit target's key read fails", async () => {
-			// The walk switches to the model first in the chain and never reaches the
-			// credit target, so the target's failing key read must not end the turn.
+			// A failed availability probe must not prevent selection of an earlier usable candidate.
 			const getApiKey = modelRegistry.getApiKey.bind(modelRegistry);
 			vi.spyOn(modelRegistry, "getApiKey").mockImplementation(async (model, sessionId, options) => {
 				if (model.provider === CREDIT_TARGET.provider && model.id === CREDIT_TARGET.id) {
@@ -1653,9 +1765,7 @@ describe("AgentSession fallback walk with usage-aware fallback", () => {
 		});
 
 		it("reads no key of a credit target the walk does not reach", async () => {
-			// The walk switches to Opus 4.8, the first credit target, whose usage is
-			// not spent, so it never reaches Opus 5 and reads no key of it. The key
-			// reads of Opus 4.8 show that the spy records.
+			// A usable first target must stop both credit probing and selection before a later target's key is read.
 			const creditTargetKeyReads: string[] = [];
 			const getApiKey = modelRegistry.getApiKey.bind(modelRegistry);
 			vi.spyOn(modelRegistry, "getApiKey").mockImplementation(async (model, sessionId, options) => {
@@ -1679,10 +1789,7 @@ describe("AgentSession fallback walk with usage-aware fallback", () => {
 		});
 
 		it("steps a refusal to the next model when the spent target's sibling target fails its key read", async () => {
-			// Opus 5's key read throws here. The walk sends no request to the spent
-			// Opus 4.8 and takes what the check before a model call would pick from
-			// it: Sonnet 4.5, next in the chain, so Opus 5's key is never read and
-			// nothing is raised.
+			// A failed target probe must release the credit hold; selection can then stop at Sonnet before that target.
 			const getApiKey = modelRegistry.getApiKey.bind(modelRegistry);
 			vi.spyOn(modelRegistry, "getApiKey").mockImplementation(async (model, sessionId, options) => {
 				if (model.provider === NEXT_CREDIT_TARGET.provider && model.id === NEXT_CREDIT_TARGET.id) {
@@ -1707,10 +1814,7 @@ describe("AgentSession fallback walk with usage-aware fallback", () => {
 		});
 
 		it("passes over the target after the spent target when its key read fails, to the model after it", async () => {
-			// Opus 5's key read throws here, and Opus 5 follows the spent target in
-			// the chain. The walk sends no request to the spent target and takes what
-			// the check before a model call would pick from it. That check passes over
-			// Opus 5 and raises nothing, so the other Claude model answers.
+			// Passing over spent usage makes a later key failure nonterminal in the same route choice.
 			const getApiKey = modelRegistry.getApiKey.bind(modelRegistry);
 			vi.spyOn(modelRegistry, "getApiKey").mockImplementation(async (model, sessionId, options) => {
 				if (model.provider === NEXT_CREDIT_TARGET.provider && model.id === NEXT_CREDIT_TARGET.id) {
@@ -1735,10 +1839,7 @@ describe("AgentSession fallback walk with usage-aware fallback", () => {
 		});
 
 		it("answers on the Claude model the credit held back when nothing follows a spent fallback", async () => {
-			// The live credit holds the other Claude model back, and the fallback
-			// after it is spent. The check before a model call would pick nothing
-			// from that fallback, so the credit counts as absent and the model it
-			// held back answers.
+			// With no admitted credit target in the requested model's list, signed thinking must not prevent Sonnet from serving.
 			const { run, requestedModels } = await runCreditRefusal(chainOf(OTHER_CLAUDE, FALLBACK), {
 				[formatModelString(FALLBACK)]: depletedRead("usage"),
 			});
@@ -1755,8 +1856,7 @@ describe("AgentSession fallback walk with usage-aware fallback", () => {
 		});
 
 		it("answers on the Claude model the credit held back at the session's level when the spent fallback names a level", async () => {
-			// The spent target's selector names low. The held model was passed over
-			// before the target, so it keeps the session's level, high.
+			// A passed-over target's explicit effort must not replace the requested effort of the route that serves.
 			stubUsageReads({ [formatModelString(CREDIT_TARGET)]: depletedRead("usage") });
 			const requests: string[] = [];
 			const mock = createMockModel({
@@ -1815,10 +1915,7 @@ describe("AgentSession fallback walk with usage-aware fallback", () => {
 		});
 
 		it("ends the turn on Fable's refusal when the spent target's own chain names only Fable", async () => {
-			// The search from the spent target finds only Fable, which the target's
-			// own chain names. Fable refused in the turn, so the step past the target
-			// passes over it, as the refusal walk does: the walk sends no request to
-			// the target or to Fable, and the turn ends on the refusal.
+			// A spent credit target cannot reopen a route that refused this content.
 			const { run, requestedModels } = await runCreditRefusal(
 				{
 					default: [formatModelString(CREDIT_TARGET)],
@@ -1842,12 +1939,8 @@ describe("AgentSession fallback walk with usage-aware fallback", () => {
 		});
 
 		it("serves on Fable while the primary cools after a refusal finds no other route, and returns to the primary once its cooldown ends", async () => {
-			// An account-policy denial on the primary cools it for 5 minutes, and Fable serves. Fable then refuses
-			// with a live credit, and the route after the refusal finds the spent target, whose own chain names only
-			// Fable, which refused in the turn. The only other route is the cooling primary, whose cooldown runs past
-			// `retry.maxDelayMs`, so the turn ends without a wait and with no move (a run waits for a cooling route
-			// only within that bound, and this test's clock stands still). No route is pinned: once the primary's
-			// cooldown ends, the next run goes to the requested model again; it fails again, and Fable answers.
+			// The requested model's list contains a spent credit target and a refusing Fable route. Once both
+			// are excluded, only the primary's cooldown can permit recovery, and this clock keeps it past the wait cap.
 			let now = Date.now();
 			vi.spyOn(Date, "now").mockImplementation(() => now);
 			stubUsageReads({ [formatModelString(CREDIT_TARGET)]: depletedRead("usage") });
@@ -1908,9 +2001,7 @@ describe("AgentSession fallback walk with usage-aware fallback", () => {
 
 	describe("the fallback before a turn keeps its rule", () => {
 		it("passes over a fallback at the reserve when the primary is spent before its first request", async () => {
-			// The walk after a failed request switches to a fallback at the reserve.
-			// The check before the model call does not: on a spent primary it moves
-			// to the first fallback that is neither depleted nor at the reserve.
+			// Spending the reserve is unnecessary while a healthier candidate can serve.
 			stubUsageReads({
 				[formatModelString(PRIMARY)]: depletedRead("usage"),
 				[formatModelString(FALLBACK)]: {
@@ -1933,15 +2024,7 @@ describe("AgentSession fallback walk with usage-aware fallback", () => {
 		});
 	});
 
-	describe("the step past a spent fallback that finds the model in use", () => {
-		/**
-		 * Runs one turn on the primary, whose first 12 requests fail with a server
-		 * error and whose later requests answer, so a walk that keeps retrying it
-		 * still ends. The default chain names only the fallback, and its own chain
-		 * names the primary. Each usage read of the fallback reads it as spent and
-		 * moves the clock one hour, past every cooldown a failure sets, so the
-		 * step past the spent fallback finds the primary, the model in use.
-		 */
+	describe("retry budgets when the candidate list contains spent usage", () => {
 		async function runPrimaryNamedBySpentFallback(
 			maxRetries: number,
 			thinkingLevel?: Effort,
@@ -1950,6 +2033,7 @@ describe("AgentSession fallback walk with usage-aware fallback", () => {
 			vi.spyOn(Date, "now").mockImplementation(() => now);
 			stubUsageReads({
 				[formatModelString(FALLBACK)]: async () => {
+					// A quota read may outlast a cooldown; elapsed time alone must not renew the failed route's budget.
 					now += 60 * 60 * 1000;
 					return depletedRead("usage");
 				},
@@ -1962,6 +2046,7 @@ describe("AgentSession fallback walk with usage-aware fallback", () => {
 				initialState: { model: PRIMARY, systemPrompt: ["Test"], tools: [], messages: [] },
 				streamFn: (model, context, options) => {
 					requestedModels.push(formatModelString(model));
+					// A budget-reset regression must reach the request-count assertion instead of retrying forever.
 					if (model.provider === PRIMARY.provider && model.id === PRIMARY.id && ++primaryFailures <= 12) {
 						return providerErrorStream(model, SERVER_ERROR, 500);
 					}
@@ -1985,9 +2070,7 @@ describe("AgentSession fallback walk with usage-aware fallback", () => {
 			return { run, requestedModels };
 		}
 
-		it("ends the turn on the spent retry budget when the step past a spent fallback finds the primary in use", async () => {
-			// The pick is the model in use, so it is no switch, and a budget of no
-			// retries ends the turn after the first request.
+		it("ends the turn on the spent retry budget when only the primary in use remains", async () => {
 			const { run, requestedModels } = await runPrimaryNamedBySpentFallback(0);
 
 			expect(requestedModels).toEqual([formatModelString(PRIMARY)]);
@@ -1999,12 +2082,7 @@ describe("AgentSession fallback walk with usage-aware fallback", () => {
 		});
 
 		it("ends the turn on the spent retry budget at the session's level when the spent fallback has no thinking", async () => {
-			// The session runs the primary at high. The spent fallback, gpt-4o-mini,
-			// has no thinking, and its own chain names the primary with no level. An
-			// entry that names the model in use with no level is no switch in the
-			// walk's own search, so it is no switch in the step past the spent
-			// fallback either: a budget of no retries ends the turn after the first
-			// request, and the session keeps its level.
+			// A non-thinking spent candidate must not erase the requested effort or reset the retry budget.
 			const { run, requestedModels } = await runPrimaryNamedBySpentFallback(0, Effort.High);
 
 			expect(requestedModels).toEqual([formatModelString(PRIMARY)]);
@@ -2015,10 +2093,7 @@ describe("AgentSession fallback walk with usage-aware fallback", () => {
 			expect(last.errorMessage).toBe(`Retry budget exhausted after 0 retries: ${SERVER_ERROR}`);
 		});
 
-		it("retries the primary only as often as the retry budget allows when the step past a spent fallback finds it", async () => {
-			// Each failure's walk finds the primary again, which is no switch, so
-			// the failures spend the budget: the first request, then the two
-			// retries it allows.
+		it("retries the primary only as often as its budget allows when no different route can serve", async () => {
 			const { run, requestedModels } = await runPrimaryNamedBySpentFallback(2);
 
 			expect(requestedModels).toEqual([
@@ -2034,8 +2109,6 @@ describe("AgentSession fallback walk with usage-aware fallback", () => {
 		});
 
 		it("switches to another model that the spent fallback's own chain names, with a fresh retry budget", async () => {
-			// The pick is another model, so it is a switch: the retry on it goes
-			// ahead although the primary's budget of no retries is spent.
 			stubUsageReads({ [formatModelString(FALLBACK)]: depletedRead("usage") });
 			const requestedModels: string[] = [];
 			const run = startSession(
@@ -2059,9 +2132,7 @@ describe("AgentSession fallback walk with usage-aware fallback", () => {
 	});
 
 	describe("a long usage limit whose walk reaches a spent fallback", () => {
-		// OpenCode Go's weekly limit asks for a wait past `retry.maxDelayMs`, so
-		// the walk after it passes over every OpenCode Go model and wraps around
-		// its chain.
+		// A wait past the retry cap cannot be recovered by trying another model of the same limited provider.
 		const WEEKLY_LIMIT_ERROR =
 			"429 Weekly usage limit reached. Resets in 55min. type=GoUsageLimitError retry-after-ms=3242000";
 		const RESERVE: ModelUsageHealth = {
@@ -2086,11 +2157,10 @@ describe("AgentSession fallback walk with usage-aware fallback", () => {
 				initialState: { model: OPENCODE_FLASH, systemPrompt: ["Test"], tools: [], messages: [] },
 				streamFn: (model, context, options) => {
 					requestedModels.push(formatModelString(model));
-					mock.push(
-						model.provider === OPENCODE_FLASH.provider
-							? { throw: WEEKLY_LIMIT_ERROR }
-							: { content: ["answered"] },
-					);
+					if (model.provider === OPENCODE_FLASH.provider) {
+						return providerErrorStream(model, WEEKLY_LIMIT_ERROR, 429);
+					}
+					mock.push({ content: ["answered"] });
 					return mock.stream(model, context, options);
 				},
 			});
@@ -2101,10 +2171,7 @@ describe("AgentSession fallback walk with usage-aware fallback", () => {
 			return walkSettings(primary, { "retry.maxDelayMs": 300_000, "retry.maxRetries": 3, ...values });
 		}
 
-		it("passes over the provider of a long usage limit in the step past a spent fallback, to the model after it", async () => {
-			// The default chain names only the spent fallback, whose own chain names
-			// deepseek-v4-pro and then the next fallback. The step past the spent
-			// fallback keeps the walk's exclusion of OpenCode Go.
+		it("passes over the provider of a long usage limit after a spent fallback, to the model after it", async () => {
 			stubUsageReads({ [formatModelString(FALLBACK)]: depletedRead("usage") });
 			const requestedModels: string[] = [];
 			const run = startSession(
@@ -2286,12 +2353,38 @@ describe("AgentSession fallback walk with usage-aware fallback", () => {
 			expect(lastAssistant(run.session).stopReason).toBe("stop");
 		});
 
+		for (const route of [OPENROUTER_OPUS_FAST, OPENROUTER_OPUS_BATCH]) {
+			it(`can request ${route.id} through the fallback walk before its product refuses`, async () => {
+				authStorage.keys.setRuntime(route.provider, `${route.provider}-test-key`);
+				stubUsageReads({});
+				const requestedModels: string[] = [];
+				const run = startSession(
+					createWalkAgent(OPUS, requestedModels, model => providerErrorStream(model, SERVER_ERROR, 500)),
+					walkSettings(OPUS, {
+						"retry.maxRetries": 1,
+						"retry.fallbackChains": chainOf(route, NEXT_FALLBACK),
+					}),
+				);
+
+				await runTurn(run.session, "Recover from the server error");
+
+				expect(requestedModels).toEqual([formatModelString(OPUS), formatModelString(route)]);
+				expect(run.fallbacks).toEqual([formatModelString(route)]);
+				expect(modelOf(run.session)).toBe(formatModelString(route));
+				expect(lastAssistant(run.session).stopReason).toBe("stop");
+			});
+		}
+
 		it("passes over the routes of a model that refused in the turn, to the model after it", async () => {
 			// OpenRouter's fast and batch routes of Claude Opus 4.8 serve the model
 			// that refused. Both have a key, so only the refusal can pass them over.
 			authStorage.keys.setRuntime(OPENROUTER_OPUS_FAST.provider, `${OPENROUTER_OPUS_FAST.provider}-test-key`);
 			expect(modelRegistry.hasConfiguredAuth(OPENROUTER_OPUS_FAST)).toBe(true);
 			expect(modelRegistry.hasConfiguredAuth(OPENROUTER_OPUS_BATCH)).toBe(true);
+			for (const model of [OPENROUTER_OPUS_FAST, OPENROUTER_OPUS_BATCH]) {
+				expect(resolveModelOverride([formatModelString(model)], modelRegistry).model?.id).toBe(model.id);
+				expect(await modelRegistry.getApiKey(model)).toBe(`${model.provider}-test-key`);
+			}
 			stubUsageReads({});
 			const requestedModels: string[] = [];
 			const run = startSession(

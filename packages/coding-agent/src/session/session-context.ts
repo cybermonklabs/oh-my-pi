@@ -1,14 +1,17 @@
 import { type AgentMessage, isSyntheticToolResultMessage } from "@oh-my-pi/pi-agent-core";
-import { customMessageEntryMessage, isUserRequestEntry } from "@oh-my-pi/pi-tui/chat/transcript-entry";
+import { customMessageEntryMessage, isUserRequestEntry, textContent } from "./transcript/transcript-entry";
+import { titleTextFromSkillPrompt } from "./transcript/skill-title-input";
 import {
 	canReplayRemoteCompaction,
 	compactionKeptStart,
 	getAnthropicCompactionPayload,
 	isTurnStartEntry,
 } from "@oh-my-pi/pi-agent-core/compaction";
+import { V2_RETAINED_MESSAGE_TOKEN_BUDGET } from "@oh-my-pi/pi-agent-core/compaction/compaction-v2-streaming";
 import {
 	coerceServiceTierByFamily,
 	type Model,
+	type TextContent,
 	type OpenAIResponsesHistoryPayload,
 	type ProviderPayload,
 	type ServiceTierByFamily,
@@ -26,12 +29,16 @@ import {
 	setLeftOutTurns,
 } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import * as snapcompact from "@oh-my-pi/snapcompact";
-import { isRecord } from "@oh-my-pi/pi-utils";
+import { isRecord, stringProperty } from "@oh-my-pi/pi-utils";
+import * as prompt from "@oh-my-pi/pi-utils/prompt";
 import {
 	createBranchSummaryMessage,
 	createCompactionSummaryMessage,
 	createCustomMessage,
 	INTERRUPTED_THINKING_MESSAGE_TYPE,
+	isUserWrittenPrompt,
+	liveVoiceScopeChange,
+	PLAN_MODE_CONTEXT_MESSAGE_TYPE,
 	kPersistedSessionEntryId,
 	messageAfterLeftOutTurns,
 	type PersistedAssistantMessage,
@@ -41,7 +48,12 @@ import {
 	VIBE_MODE_CONTEXT_MESSAGE_TYPE,
 	withoutLeftOutTurns,
 } from "./messages";
-import { coldRolloverRequestMark } from "./cold-message";
+import {
+	type ColdLiveVoiceScope,
+	coldLiveVoiceScopeMark,
+	coldRolloverRequestMark,
+	inMemoryEntryField,
+} from "./cold-message";
 import { copyCompactionSummaryEntry, type Journal, setCompactionSummaryEntry } from "./compaction-summary-entry";
 import {
 	CONTEXT_NOTES_ENTRY_TYPE,
@@ -49,6 +61,7 @@ import {
 	getContextNotes,
 	renderContextNotes,
 } from "./context-notes";
+import retainedPromptsTemplate from "../prompts/system/retained-prompts.md" with { type: "text" };
 import {
 	branchPath,
 	type CompactionEntry,
@@ -160,6 +173,24 @@ export function isRolloverRequestEntry(entry: SessionEntry): boolean {
 	);
 }
 
+/** The change the message of the `custom_message` `entry` makes to a live voice call's scope, as its cold mark keeps it. */
+export function customMessageLiveVoiceScope(entry: CustomMessageEntry): ColdLiveVoiceScope {
+	const message = customMessageEntryMessage(entry);
+	const change = message && liveVoiceScopeChange(message);
+	return change === undefined ? "none" : change ? "open" : "closed";
+}
+
+/**
+ * {@link liveVoiceScopeChange} of the message `entry` restores. A cold `custom_message` answers from the mark it took
+ * as it went cold (`coldLiveVoiceScopeMark`), so the walk back from a compaction's cut reads no record back.
+ */
+function entryLiveVoiceScopeChange(entry: SessionEntry): boolean | undefined {
+	if (entry.type === "message") return liveVoiceScopeChange(entry.message);
+	if (entry.type !== "custom_message") return undefined;
+	const scope = coldLiveVoiceScopeMark(entry) ?? customMessageLiveVoiceScope(entry);
+	return scope === "none" ? undefined : scope === "open";
+}
+
 function hasLegacySnapcompactFrames(archive: snapcompact.Archive): boolean {
 	return archive.frames.some(frame => frame.font === undefined && frame.variant === undefined);
 }
@@ -240,8 +271,11 @@ export interface SessionContext {
 	 * Only populated in transcript mode.
 	 */
 	cacheMissExplainedAt?: boolean[];
-	/** Source entry IDs parallel to messages when requested for a transcript replay. */
-	messageEntryIds?: string[];
+	/**
+	 * A model/compaction/plan-mode reset follows the last assistant turn, so the
+	 * next live turn's prompt-cache miss is explained. Only set in transcript mode.
+	 */
+	nextCacheMissExplained?: boolean;
 }
 
 /** Lists session model strings to try when restoring, in fallback order. */
@@ -258,7 +292,7 @@ export function getRestorableSessionModels(
 		return defaultModel ? [defaultModel] : [];
 	}
 
-	const roleModel = models[lastModelChangeRole];
+	const roleModel = stringProperty(models, lastModelChangeRole);
 	if (!roleModel) return defaultModel ? [defaultModel] : [];
 	if (!defaultModel || roleModel === defaultModel) return [roleModel];
 	return [roleModel, defaultModel];
@@ -283,29 +317,13 @@ export interface BuildSessionContextOptions {
 	transcript?: boolean;
 	/** In transcript mode, elide entries replaced by the latest compaction. */
 	collapseCompactedHistory?: boolean;
-	/** Include source entry IDs parallel to the transcript messages. */
-	includeTranscriptEntryIds?: boolean;
 	/**
-	 * In a collapsed transcript, render each older compaction inside the kept
-	 * region as its divider, as the full transcript does at the same point. The
-	 * live tail of a full-history display sets it, so the stored history before
-	 * the tail and the tail join into the full transcript.
-	 */
-	keptCompactionDividers?: boolean;
-	/**
-	 * In a collapsed transcript, start the latest compaction's kept region no
-	 * later than this entry when it lies before that compaction, rendering every
-	 * entry from it on as the kept region renders its own. The live tail of a
-	 * full-history display sets it to keep a call whose background job still
-	 * runs out of the stored history.
-	 */
-	liveFromEntryId?: string;
-	/**
-	 * In a full transcript, emit no message before this entry: the history
-	 * replay of a long session writes only its newest stored history, since
-	 * reading every entry back from the store blocks the event loop for as long
-	 * as the session is large. Unset, or naming no entry on the path, the
-	 * transcript starts at the path's first entry.
+	 * In a full transcript, emit no message before this entry: the transcript
+	 * of a long session shows only its newest stored history, since reading
+	 * every entry back from the store blocks the event loop for as long as the
+	 * session is large. The entries before it are read for their type and
+	 * mode alone. Unset, or naming no entry on the path, the transcript starts
+	 * at the path's first entry.
 	 */
 	transcriptFromEntryId?: string;
 	/**
@@ -333,26 +351,40 @@ export interface BuildSessionContextOptions {
 	 */
 	allowOpenAiNativeCompactionReplay?: boolean;
 	/**
-	 * The fence the path walk meets at entries the caller did not read: a `SessionManager` that read its session from
-	 * a compaction's cut on passes one that throws there ({@link PathFence}).
+	 * Token budget for user-written prompts kept as plain text beside a snapcompact
+	 * archive (`compaction.v2RetainedMessageBudget`). Unset: {@link V2_RETAINED_MESSAGE_TOKEN_BUDGET}.
+	 * A compaction that saved {@link RETAINED_PROMPT_BUDGET_KEY} keeps at most that many.
 	 */
-	fence?: PathFence;
+	retainedMessageTokenBudget?: number;
 	/**
 	 * The journal the entries belong to (`SessionManager.getJournal`). Each compaction summary the build makes is linked
 	 * to its compaction in that journal, for the reader of the compaction's snapcompact archive; unset, a summary is
 	 * linked to none.
 	 */
 	journal?: Journal;
+	/**
+	 * The fence the path walk meets at entries the caller did not read: a `SessionManager` that read its session from
+	 * a compaction's cut on passes one that throws there ({@link PathFence}).
+	 */
+	fence?: PathFence;
+}
+
+/**
+ * Compaction `preserveData` key holding the retained-prompt token budget a snapcompact
+ * pass left room for under the compaction trigger, after sizing its frames.
+ */
+export const RETAINED_PROMPT_BUDGET_KEY = "snapcompactRetainedPromptBudget";
+
+/** The retained-prompt budget a compaction saved, if any. */
+function savedRetainedPromptBudget(preserveData: Record<string, unknown> | undefined): number | undefined {
+	const budget = preserveData?.[RETAINED_PROMPT_BUDGET_KEY];
+	return typeof budget === "number" && Number.isFinite(budget) ? Math.max(0, budget) : undefined;
 }
 
 /** Options for `AgentSession.buildTranscriptSessionContext` (via `SessionProviderBoundary`). */
 export interface TranscriptSessionContextOptions extends Pick<
 	BuildSessionContextOptions,
-	| "collapseCompactedHistory"
-	| "includeTranscriptEntryIds"
-	| "keptCompactionDividers"
-	| "liveFromEntryId"
-	| "transcriptFromEntryId"
+	"collapseCompactedHistory" | "transcriptFromEntryId"
 > {
 	/**
 	 * Keep the unpaired tool calls of the turn the agent loop is still executing,
@@ -384,6 +416,85 @@ function snapcompactHistoryBlocksForContext(
 	if (!archive) return undefined;
 	if (options?.transcript && options.collapseCompactedHistory) return undefined;
 	return snapcompact.historyBlocks(archive, snapcompactHistoryBlockOptions(archive, options));
+}
+
+/**
+ * User-written text from the summarized span `[start, end)`, kept as plain text
+ * beside a snapcompact archive. The archive's frames can drop chronological middle
+ * content, so these messages are read back from the session path, newest first,
+ * under the V2 retained-message token budget (~4 characters per token). A prompt
+ * that the archive's text edges also show verbatim can appear twice: matching it
+ * against the serialized edges would need the serializer's exact section bounds.
+ * The prompts render through retained-prompts.md, which labels them as user instructions and marks a cut.
+ */
+function retainedUserTextBlock(
+	path: readonly SessionEntry[],
+	start: number,
+	end: number,
+	maxTokens: number = V2_RETAINED_MESSAGE_TOKEN_BUDGET,
+): TextContent | undefined {
+	const kept: string[] = [];
+	let remaining = maxTokens;
+	let truncated = false;
+	for (let i = end - 1; i >= start; i--) {
+		const entry = path[i];
+		const message =
+			entry.type === "message"
+				? entry.message
+				: entry.type === "custom_message"
+					? customMessageEntryMessage(entry)
+					: undefined;
+		const text = message ? userWrittenText(message)?.trim() : undefined;
+		if (!text) continue;
+		if (remaining <= 0) {
+			truncated = true;
+			break;
+		}
+		const tokens = Math.ceil(text.length / 4);
+		if (tokens <= remaining) {
+			kept.push(text);
+			remaining -= tokens;
+			continue;
+		}
+		// Cut at the budget, never inside a surrogate pair.
+		const cut = remaining * 4;
+		const unit = text.charCodeAt(cut - 1);
+		kept.push(text.slice(0, unit >= 0xd800 && unit <= 0xdbff ? cut - 1 : cut));
+		remaining = 0;
+		truncated = true;
+	}
+	if (kept.length === 0) return undefined;
+	return { type: "text", text: prompt.render(retainedPromptsTemplate, { prompts: kept.reverse(), truncated }) };
+}
+
+/**
+ * The retained-prompt block {@link buildSessionContext} will put beside a snapcompact
+ * archive appended at the end of `path` that keeps entries from `firstKeptEntryId`:
+ * the user prompts after the latest reset boundary and before the kept region.
+ * Frame planners charge it against the room under the compaction trigger.
+ */
+export function pendingRetainedPromptsBlock(
+	path: readonly SessionEntry[],
+	firstKeptEntryId: string,
+	maxTokens?: number,
+): TextContent | undefined {
+	let start = 0;
+	let end = path.length;
+	for (let i = 0; i < path.length; i++) {
+		const entry = path[i];
+		if (entry.type === "reset_boundary") start = i + 1;
+		else if (entry.id === firstKeptEntryId) end = i;
+	}
+	return retainedUserTextBlock(path, start, Math.max(start, end), maxTokens);
+}
+
+/** The text of a prompt the user wrote: never agent-sent, synthetic, or excluded from context. */
+function userWrittenText(message: AgentMessage): string | undefined {
+	if (!isUserWrittenPrompt(message)) return undefined;
+	if (message.role === "user") return textContent(message.content, "\n");
+	if (message.role !== "custom") return undefined;
+	// A `/skill:` prompt keeps the user's arguments, not the expanded SKILL.md body.
+	return titleTextFromSkillPrompt(message) ?? textContent(message.content, "\n");
 }
 
 /** Reads validated OpenAI Responses replacement history from a compaction entry. */
@@ -447,13 +558,34 @@ export function getReadableCompactionEntry(
 	model: Model | undefined,
 	allowOpenAiNativeCompactionReplay = true,
 ): CompactionEntry | null {
-	for (let i = path.length - 1; i >= 0; i--) {
-		const entry = path[i];
+	return readableCompactionAt(path, model, undefined, allowOpenAiNativeCompactionReplay)?.entry ?? null;
+}
+
+/** A compaction and its position on the path it was found on. */
+export interface CompactionAt {
+	readonly entry: CompactionEntry;
+	readonly index: number;
+}
+
+/**
+ * {@link getReadableCompactionEntry} with its position on `path`. `positions`, the positions on `path` of its
+ * compactions oldest first (`SessionEntryIndex.branchCompactions`), spares the scan of the entries between them.
+ */
+export function readableCompactionAt(
+	path: readonly SessionEntry[],
+	model: Model | undefined,
+	positions?: readonly number[],
+	allowOpenAiNativeCompactionReplay = true,
+): CompactionAt | null {
+	const count = positions ? positions.length : path.length;
+	for (let at = count - 1; at >= 0; at--) {
+		const index = positions ? positions[at]! : at;
+		const entry = path[index]!;
 		if (entry.type !== "compaction") continue;
 		if (allowOpenAiNativeCompactionReplay === false && entry.preserveData?.openaiRemoteCompaction !== undefined) {
 			continue;
 		}
-		if (!model || canReplayRemoteCompaction(entry.preserveData, model)) return entry;
+		if (!model || canReplayRemoteCompaction(entry.preserveData, model)) return { entry, index };
 	}
 	return null;
 }
@@ -501,7 +633,6 @@ export function buildSessionContext(
 	if (resolvedLeafId === null) {
 		return {
 			messages: [],
-			...(options?.includeTranscriptEntryIds ? { messageEntryIds: [] } : {}),
 			thinkingLevel: "off",
 			serviceTier: undefined,
 			models: {},
@@ -518,7 +649,6 @@ export function buildSessionContext(
 	if (!leaf) {
 		return {
 			messages: [],
-			...(options?.includeTranscriptEntryIds ? { messageEntryIds: [] } : {}),
 			thinkingLevel: "off",
 			serviceTier: undefined,
 			models: {},
@@ -546,16 +676,42 @@ export function buildSessionContext(
 	// with the wrong model id, which previously clobbered the user's pick on
 	// resume (issue #849).
 	let hasExplicitDefaultModel = false;
+	// A retry-fallback hop is ephemeral: resume and revival restore the
+	// pre-fallback model, so the thinking level the hop applied (a chain entry's
+	// `:level` suffix, recorded as the `thinking_level_change` that directly
+	// follows the hop's flagged `model_change`) must not outlive it either. When
+	// the newest thinking entry is such a hop's own level, the level restored is
+	// the newest one anything other than a hop set: a person's pick between two
+	// hops, a restore, or the level in effect when a model change that is no hop
+	// (a person's switch, a promotion, a return) accepted it.
+	let restorableThinking: { thinkingLevel: string | undefined; configured: string | undefined } | undefined;
+	let thinkingFromFallbackHop = false;
+	let hasThinkingEntry = false;
+	let previous: SessionEntry | undefined;
 
 	for (const entry of path) {
 		if (entry.type === "thinking_level_change") {
 			thinkingLevel = entry.thinkingLevel ?? "off";
 			configuredThinkingLevel = entry.configured ?? entry.thinkingLevel ?? undefined;
+			hasThinkingEntry = true;
+			thinkingFromFallbackHop = previous?.type === "model_change" && previous.resolvedModelIsFallback === true;
+			if (!thinkingFromFallbackHop) {
+				restorableThinking = { thinkingLevel, configured: configuredThinkingLevel };
+			}
 		} else if (entry.type === "model_change") {
+			if (entry.resolvedModelIsFallback !== true) {
+				restorableThinking = hasThinkingEntry ? { thinkingLevel, configured: configuredThinkingLevel } : undefined;
+			}
 			// New format: { model: "provider/id", role?: string }
 			if (entry.model) {
 				const role = entry.role ?? "default";
-				models[role] = entry.model;
+				// An own key: assigning a role named `__proto__` would set the map's prototype instead.
+				Object.defineProperty(models, role, {
+					value: entry.model,
+					enumerable: true,
+					writable: true,
+					configurable: true,
+				});
 				if (role === "default") {
 					hasExplicitDefaultModel = true;
 				}
@@ -582,8 +738,14 @@ export function buildSessionContext(
 		} else if (entry.type === "mode_change") {
 			lastModeChange = entry;
 		}
+		previous = entry;
 	}
-	const mode = lastModeChange?.mode ?? "none";
+	if (restorableThinking && thinkingFromFallbackHop) {
+		thinkingLevel = restorableThinking.thinkingLevel;
+		configuredThinkingLevel = restorableThinking.configured;
+	}
+	// A recorded plan pause already restored the normal tools and model.
+	const mode = lastModeChange === undefined || lastModeChange.mode === "plan_paused" ? "none" : lastModeChange.mode;
 	const modeData = lastModeChange?.data;
 
 	if (!options?.transcript && (options?.model || options?.allowOpenAiNativeCompactionReplay === false)) {
@@ -604,10 +766,8 @@ export function buildSessionContext(
 	// 3. Emit messages after compaction
 	const messages: AgentMessage[] = [];
 	const cacheMissExplainedAt: boolean[] = [];
-	const messageEntryIds: string[] | undefined =
-		options?.transcript && options.includeTranscriptEntryIds ? [] : undefined;
 	let pendingReset = false;
-	let currentMode = "none";
+	let inPlanMode = false;
 	let lastAssistantModel: string | undefined;
 
 	const handleEntryResetTracking = (entry: SessionEntry) => {
@@ -616,11 +776,11 @@ export function buildSessionContext(
 		} else if (entry.type === "model_change") {
 			pendingReset = true;
 		} else if (entry.type === "mode_change") {
-			const isPlanTransition = (entry.mode === "plan") !== (currentMode === "plan");
-			if (isPlanTransition) {
-				pendingReset = true;
-			}
-			currentMode = entry.mode;
+			// A mode name too long to keep in memory reads back from the store, and is never "plan": a capped
+			// transcript passes the older mode changes before its start without reading one back.
+			const plan = inMemoryEntryField(entry, "mode") === "plan";
+			if (plan !== inPlanMode) pendingReset = true;
+			inPlanMode = plan;
 		}
 	};
 
@@ -634,9 +794,8 @@ export function buildSessionContext(
 		return cacheMissExplained;
 	};
 
-	const pushMessage = (msg: AgentMessage, entryId?: string) => {
+	const pushMessage = (msg: AgentMessage) => {
 		messages.push(msg);
-		if (messageEntryIds) messageEntryIds.push(entryId ?? "");
 		if (!options?.transcript) return;
 		cacheMissExplainedAt.push(trackMessageCacheState(msg));
 	};
@@ -660,6 +819,11 @@ export function buildSessionContext(
 		}
 	}
 
+	// The notebook is injected where its own journal entry sits among the emitted messages,
+	// not at index 0: a later notebook write then leaves every earlier message byte-identical,
+	// so the provider's cached prefix survives a resume.
+	const notes = options?.transcript ? undefined : getContextNotes(path);
+	let notesAt: number | undefined;
 	// Whether the latest assistant entry was left out of model context: the
 	// continue reminder recorded right after a turn goes with it.
 	let turnLeftOut = false;
@@ -693,17 +857,18 @@ export function buildSessionContext(
 		const previous = messages.at(-1);
 		if (previous && (leftOutTurns.length > 0 || replyLeftOut)) {
 			const carrier: AgentMessage & LeftOutTurnsCarrier & ReplyLeftOutCarrier = { ...previous };
-			copyCompactionSummaryEntry(carrier, previous);
 			if (leftOutTurns.length > 0) {
 				setLeftOutTurns(carrier, [...(getLeftOutTurns(previous) ?? []), ...leftOutTurns]);
 			}
 			if (replyLeftOut) markReplyLeftOut(carrier);
+			copyCompactionSummaryEntry(carrier, previous);
 			messages[messages.length - 1] = carrier;
 		}
 		leftOutTurns = [];
 		replyLeftOut = false;
 	};
 	const appendMessage = (entry: SessionEntry) => {
+		if (notes && entry.id === notes.entryId) notesAt = messages.length;
 		handleEntryResetTracking(entry);
 		if (entry.type === "message") {
 			const message =
@@ -741,65 +906,32 @@ export function buildSessionContext(
 			} else {
 				keepLeftOutTurns();
 			}
-			pushMessage(message, entry.id);
+			pushMessage(message);
 		} else if (entry.type === "custom_message") {
 			keepLeftOutTurns();
 			if (
 				!options?.transcript &&
 				(entry.customType === PREWALK_PLAN_MESSAGE_TYPE ||
 					entry.customType === VIBE_MODE_CONTEXT_MESSAGE_TYPE ||
+					entry.customType === PLAN_MODE_CONTEXT_MESSAGE_TYPE ||
 					(entry.customType === CONTINUE_REMINDER_MESSAGE_TYPE && turnLeftOut))
 			) {
 				return;
 			}
 			const message = customMessageEntryMessage(entry);
-			if (message) pushMessage(message, entry.id);
+			if (message) pushMessage(message);
 		} else if (entry.type === "branch_summary" && entry.summary && !rewindSummaryIds.has(entry.id)) {
 			keepLeftOutTurns();
-			pushMessage(createBranchSummaryMessage(entry.summary, entry.fromId, entry.timestamp), entry.id);
+			pushMessage(createBranchSummaryMessage(entry.summary, entry.fromId, entry.timestamp));
 		}
-	};
-
-	// One compaction as its display divider; an immediate frame-rescue
-	// replacement is the same compaction point and supersedes its source entry.
-	const pushCompactionDivider = (index: number): void => {
-		const entry = path[index];
-		if (entry?.type !== "compaction") return;
-		const replacement = path[index + 1];
-		if (
-			replacement?.type === "compaction" &&
-			entry.method === "snapcompact" &&
-			replacement.method === "snapcompact" &&
-			replacement.parentId === entry.id &&
-			replacement.firstKeptEntryId === entry.firstKeptEntryId &&
-			replacement.tokensBefore === entry.tokensBefore
-		) {
-			return;
-		}
-		const active = entry.id === compaction?.id;
-		const snapcompactArchive = active ? snapcompact.getPreservedArchive(entry.preserveData) : undefined;
-		pushMessage(
-			createCompactionSummaryMessage(
-				active ? entry.summary : SUPERSEDED_COMPACTION_SUMMARY,
-				entry.tokensBefore,
-				entry.timestamp,
-				{
-					shortSummary: active ? entry.shortSummary : SUPERSEDED_COMPACTION_SHORT_SUMMARY,
-					blocks: snapcompactHistoryBlocksForContext(snapcompactArchive, options),
-					warning: entry.warning,
-					method: entry.method,
-					tokensAfter: entry.tokensAfter,
-				},
-			),
-			entry.id,
-		);
 	};
 
 	if (options?.transcript && !options.collapseCompactedHistory) {
 		// Display transcript: every entry in chronological order. Compactions do
 		// not erase prior history here — each renders inline (as a divider in the
 		// TUI) at the point it fired, with any snapcompact frames re-attached so
-		// the component can report them.
+		// the component can report them. An immediate frame-rescue replacement is
+		// the same compaction point and supersedes its source entry below.
 		const from =
 			options.transcriptFromEntryId === undefined
 				? 0
@@ -811,8 +943,37 @@ export function buildSessionContext(
 		for (let index = from; index < path.length; index++) {
 			const entry = path[index];
 			handleEntryResetTracking(entry);
-			if (entry.type === "compaction") pushCompactionDivider(index);
-			else appendMessage(entry);
+			if (entry.type === "compaction") {
+				const replacement = path[index + 1];
+				if (
+					replacement?.type === "compaction" &&
+					entry.method === "snapcompact" &&
+					replacement.method === "snapcompact" &&
+					replacement.parentId === entry.id &&
+					replacement.firstKeptEntryId === entry.firstKeptEntryId &&
+					replacement.tokensBefore === entry.tokensBefore
+				) {
+					continue;
+				}
+				const active = entry.id === compaction?.id;
+				const snapcompactArchive = active ? snapcompact.getPreservedArchive(entry.preserveData) : undefined;
+				pushMessage(
+					createCompactionSummaryMessage(
+						active ? entry.summary : SUPERSEDED_COMPACTION_SUMMARY,
+						entry.tokensBefore,
+						entry.timestamp,
+						{
+							shortSummary: active ? entry.shortSummary : SUPERSEDED_COMPACTION_SHORT_SUMMARY,
+							blocks: snapcompactHistoryBlocksForContext(snapcompactArchive, options),
+							warning: entry.warning,
+							method: entry.method,
+							tokensAfter: entry.tokensAfter,
+						},
+					),
+				);
+			} else {
+				appendMessage(entry);
+			}
 		}
 	} else if (
 		resetBoundaryIdx >= 0 &&
@@ -850,10 +1011,20 @@ export function buildSessionContext(
 		// marker before the first retained entry instead (other lanes use the
 		// commit timestamp). The summary itself keeps the commit timestamp, which
 		// still retires the tail's pre-compaction usage reports.
+		const firstKeptIdx = path.findIndex(
+			(entry, index) => index < compactionIdx && entry.id === compaction.firstKeptEntryId,
+		);
+		// Native replacement history supplies the model's kept turns; the collapsed display still renders the
+		// stored kept region. Both replay entries appended after a native compaction's snapshot.
+		const retainedStart = options?.transcript
+			? compaction.firstKeptEntryId === "" && !anthropicPayload
+				? compactionIdx
+				: compactionKeptStart(path, compaction, compactionIdx)
+			: compactionContextStart(path, compaction, compactionIdx, providerPayload);
 		let historyRewriteAt: number | undefined;
 		if (anthropicPayload !== undefined) {
 			const keptStart = compactionKeptStart(path, compaction, compactionIdx);
-			const firstRetained = keptStart < compactionIdx ? path[keptStart] : path[compactionIdx + 1];
+			const firstRetained = path[keptStart < compactionIdx ? keptStart : compactionIdx + 1];
 			// The message's own time, not the entry's: an assistant message is
 			// stamped when its stream starts and saved after it ends, so a marker
 			// derived from the entry would postdate that turn and strip its thinking.
@@ -870,6 +1041,18 @@ export function buildSessionContext(
 		// Re-attach any archived snapcompact frames so the model can keep
 		// reading the archived history after every context rebuild.
 		const snapcompactArchive = snapcompact.getPreservedArchive(compaction.preserveData);
+		const snapcompactBlocks = snapcompactHistoryBlocksForContext(snapcompactArchive, options);
+		const savedBudget = savedRetainedPromptBudget(compaction.preserveData);
+		const configuredBudget = options?.retainedMessageTokenBudget ?? V2_RETAINED_MESSAGE_TOKEN_BUDGET;
+		const retainedPrompts =
+			snapcompactArchive && snapcompactBlocks
+				? retainedUserTextBlock(
+						path,
+						resetBoundaryIdx + 1,
+						firstKeptIdx >= 0 ? firstKeptIdx : compactionIdx,
+						savedBudget === undefined ? configuredBudget : Math.min(savedBudget, configuredBudget),
+					)
+				: undefined;
 		const compactionSummaryMsg = createCompactionSummaryMessage(
 			compaction.summary,
 			compaction.tokensBefore,
@@ -877,7 +1060,8 @@ export function buildSessionContext(
 			{
 				shortSummary: compaction.shortSummary,
 				providerPayload,
-				blocks: snapcompactHistoryBlocksForContext(snapcompactArchive, options),
+				blocks: snapcompactBlocks,
+				retainedPrompts: retainedPrompts && [retainedPrompts],
 				warning: compaction.warning,
 				method: compaction.method,
 				tokensAfter: compaction.tokensAfter,
@@ -887,6 +1071,18 @@ export function buildSessionContext(
 		// The archive's reader finds this compaction, in this journal, through the message or a copy that keeps its blocks.
 		if (options?.journal !== undefined) {
 			setCompactionSummaryEntry(compactionSummaryMsg, { journal: options.journal, entryId: compaction.id });
+		}
+		// A live-ended notice paired with a kept prompt belongs to the tail,
+		// not to the summarized prefix. Rebuild the converter state at the cut
+		// so that the kept answer (including signed thinking) replays unchanged.
+		if (!options?.transcript) {
+			for (let i = retainedStart - 1; i > resetBoundaryIdx; --i) {
+				const change = entryLiveVoiceScopeChange(path[i]);
+				if (change !== undefined) {
+					if (change) compactionSummaryMsg.liveVoiceOpen = true;
+					break;
+				}
+			}
 		}
 		// Agent context (non-transcript): summary first so the LLM sees the
 		// compacted context before recent messages.
@@ -909,7 +1105,6 @@ export function buildSessionContext(
 			isRecord(compaction.details) &&
 			compaction.details.kind === "experimental-context-rollover"
 		) {
-			const firstKeptIdx = path.findIndex(entry => entry.id === compaction.firstKeptEntryId);
 			for (let i = compactionIdx - 1; i > resetBoundaryIdx; i--) {
 				const entry = path[i];
 				if (!isRolloverRequestEntry(entry)) continue;
@@ -918,21 +1113,7 @@ export function buildSessionContext(
 			}
 		}
 
-		// Native replacement history supplies the model's kept turns; the collapsed display still renders the
-		// stored kept region. Both replay entries appended after a native compaction's snapshot.
-		const retainedStart = options?.transcript
-			? compaction.firstKeptEntryId === "" && !anthropicPayload
-				? compactionIdx
-				: compactionKeptStart(path, compaction, compactionIdx)
-			: compactionContextStart(path, compaction, compactionIdx, providerPayload);
-		// A full-history display keeps a call whose background job still runs in
-		// its live tail: the kept region then starts at that call (`liveFromEntryId`).
-		const liveFromIdx =
-			options?.transcript && options.liveFromEntryId !== undefined
-				? path.findIndex(entry => entry.id === options.liveFromEntryId)
-				: -1;
-		const regionStart = liveFromIdx >= 0 && liveFromIdx < retainedStart ? liveFromIdx : retainedStart;
-		if (regionStart < compactionIdx) {
+		if (retainedStart < compactionIdx) {
 			let displayStartIdx = retainedStart;
 			if (options?.transcript) {
 				// `findCutPoint` may leave the collapsed display's kept region
@@ -949,8 +1130,7 @@ export function buildSessionContext(
 					}
 				}
 			}
-			if (liveFromIdx >= 0 && liveFromIdx < displayStartIdx) displayStartIdx = liveFromIdx;
-			for (let i = regionStart; i < compactionIdx; i++) {
+			for (let i = retainedStart; i < compactionIdx; i++) {
 				const entry = path[i];
 				if (i < displayStartIdx) {
 					// Hidden assistants still consume pending resets and update the
@@ -960,7 +1140,6 @@ export function buildSessionContext(
 					continue;
 				}
 				appendMessage(entry);
-				if (options?.transcript && options.keptCompactionDividers) pushCompactionDivider(i);
 			}
 		}
 
@@ -971,7 +1150,7 @@ export function buildSessionContext(
 		// pre-compaction one — is marked as a cache miss.
 		if (options?.transcript) handleEntryResetTracking(compaction);
 		if (options?.transcript) {
-			pushMessage(compactionSummaryMsg, compaction.id);
+			pushMessage(compactionSummaryMsg);
 		}
 
 		// Emit messages after compaction
@@ -986,14 +1165,11 @@ export function buildSessionContext(
 		}
 	}
 
-	// Turns left out at the end ride on the last message too: the provider puts
-	// them back once a request goes out after them.
 	keepLeftOutTurns();
 
-	if (!options?.transcript) {
-		const notes = getContextNotes(path);
+	if (notes) {
 		const renderedNotes = renderContextNotes(path);
-		if (notes && renderedNotes.length > 0) {
+		if (renderedNotes.length > 0) {
 			const sourceEntry = path.find(entry => entry.id === notes.entryId);
 			if (sourceEntry) {
 				// A native Anthropic compaction block must open the request, and the
@@ -1003,11 +1179,17 @@ export function buildSessionContext(
 				// retained assistant turn with its tool results.
 				const head = messages[0];
 				let insertAt = 0;
-				if (head?.role === "compactionSummary" && head.providerPayload?.type === "anthropicCompaction") {
+				// The summary opens every rebuild of its window, so a notebook with no entry in the
+				// kept messages starts right after it.
+				if (head?.role === "compactionSummary") {
 					insertAt = 1;
-					if (messages[insertAt]?.role === "assistant") insertAt++;
-					while (messages[insertAt]?.role === "toolResult") insertAt++;
+					if (head.providerPayload?.type === "anthropicCompaction" && messages[insertAt]?.role === "assistant") {
+						insertAt++;
+					}
 				}
+				if (notesAt !== undefined && notesAt > insertAt) insertAt = notesAt;
+				// Never split an assistant turn from its tool results.
+				while (messages[insertAt]?.role === "toolResult") insertAt++;
 				messages.splice(
 					insertAt,
 					0,
@@ -1133,12 +1315,12 @@ export function buildSessionContext(
 			const previous = messages[i - 1];
 			if (previous) {
 				const carrier: AgentMessage & LeftOutTurnsCarrier & ReplyLeftOutCarrier = { ...previous };
-				copyCompactionSummaryEntry(carrier, previous);
 				// Only a reply that wrote no text and no tool call, as the provider drops it from a live request: a
 				// stand-in in a written reply's place would tell the model that the turn wrote nothing.
 				if (shouldDropTruncatedThinkingOnlyAssistant(message)) markReplyLeftOut(carrier);
 				const turns = [...(getLeftOutTurns(previous) ?? []), ...removed.flatMap(withTurnsLeftOutAfter)];
 				setLeftOutTurns(carrier, turnsHeldBefore(turns, messageAfterLeftOutTurns(messages, i - 1)));
+				copyCompactionSummaryEntry(carrier, previous);
 				messages[i - 1] = carrier;
 			}
 		}
@@ -1176,7 +1358,7 @@ export function buildSessionContext(
 	return {
 		messages,
 		cacheMissExplainedAt: options?.transcript ? cacheMissExplainedAt : undefined,
-		...(messageEntryIds ? { messageEntryIds } : {}),
+		nextCacheMissExplained: options?.transcript ? pendingReset : undefined,
 		thinkingLevel,
 		configuredThinkingLevel,
 		serviceTier,
@@ -1220,10 +1402,12 @@ function isContextEntry(entry: SessionEntry): boolean {
 
 /**
  * The entries of `path` that a context build reads for their value from before the entries a later compaction keeps:
- * the newest thinking level, service tier, mode and `/clear` boundary, the newest model of each role, the newest
- * assistant reply where no explicit default model names the model, every TTSR injection that adds a rule name, and,
- * after the boundary, the newest request a rollover compaction recovers and the newest valid notebook revision.
- * Indexes into `path`.
+ * the newest thinking level with the entry before it, service tier, mode and `/clear` boundary, the newest model of
+ * each role, the newest assistant reply where no explicit default model names the model, every TTSR injection that
+ * adds a rule name, and, after the boundary, the newest request a rollover compaction recovers, the newest valid
+ * notebook revision and the newest live voice scope change where it opens a call. Where the newest thinking level is a
+ * retry-fallback hop's, also the newest thinking level or model change that no hop made, with what the build reads
+ * of it. Indexes into `path`.
  */
 function contextValuePicks(path: readonly SessionEntry[]): Set<number> {
 	const picks = new Set<number>();
@@ -1235,15 +1419,34 @@ function contextValuePicks(path: readonly SessionEntry[]): Set<number> {
 	let reset = -1;
 	let assistant = -1;
 	let explicitDefault = false;
+	// The level a context restores in place of a retry-fallback hop's own: the newest thinking level no hop set, or the
+	// newest model change that is no hop, which accepts the thinking level before it. The build judges a thinking level
+	// a hop's by the entry right before it.
+	let thinkingFromHop = false;
+	let restorable = -1;
+	let restorableLevel = -1;
 	path.forEach((entry, index) => {
-		if (entry.type === "thinking_level_change") thinking = index;
-		else if (entry.type === "service_tier_change") tier = index;
+		if (entry.type === "thinking_level_change") {
+			const previous = path[index - 1];
+			thinking = index;
+			thinkingFromHop = previous?.type === "model_change" && previous.resolvedModelIsFallback === true;
+			if (!thinkingFromHop) {
+				restorable = index;
+				restorableLevel = -1;
+			}
+		} else if (entry.type === "service_tier_change") tier = index;
 		else if (entry.type === "mode_change") mode = index;
 		else if (entry.type === "reset_boundary") reset = index;
-		else if (entry.type === "model_change" && entry.model) {
-			const role = entry.role ?? "default";
-			models.set(role, index);
-			if (role === "default") explicitDefault = true;
+		else if (entry.type === "model_change") {
+			if (entry.resolvedModelIsFallback !== true) {
+				restorable = index;
+				restorableLevel = thinking;
+			}
+			if (entry.model) {
+				const role = entry.role ?? "default";
+				models.set(role, index);
+				if (role === "default") explicitDefault = true;
+			}
 		} else if (
 			entry.type === "message" &&
 			entry.message.role === "assistant" &&
@@ -1256,6 +1459,15 @@ function contextValuePicks(path: readonly SessionEntry[]): Set<number> {
 		}
 	});
 	for (const index of [thinking, tier, mode, reset, ...models.values()]) if (index !== -1) picks.add(index);
+	if (thinking > 0) picks.add(thinking - 1);
+	if (thinkingFromHop && restorable !== -1) {
+		picks.add(restorable);
+		if (path[restorable]!.type === "thinking_level_change") {
+			if (restorable > 0) picks.add(restorable - 1);
+		} else if (restorableLevel !== -1) {
+			picks.add(restorableLevel);
+		}
+	}
 	if (!explicitDefault && assistant !== -1) picks.add(assistant);
 	for (let index = path.length - 1; index > reset; index--) {
 		if (isRolloverRequestEntry(path[index]!)) {
@@ -1265,6 +1477,13 @@ function contextValuePicks(path: readonly SessionEntry[]): Set<number> {
 	}
 	const notes = contextNotesEntriesRead(path.slice(reset + 1)).at(-1);
 	if (notes && getContextNotes([notes])) picks.add(path.indexOf(notes));
+	// A compaction's summary carries an open live voice call into its kept turns; a closing change reads as none.
+	for (let index = path.length - 1; index > reset; index--) {
+		const change = entryLiveVoiceScopeChange(path[index]!);
+		if (change === undefined) continue;
+		if (change) picks.add(index);
+		break;
+	}
 	return picks;
 }
 
@@ -1300,7 +1519,8 @@ function boundModelContext(state: ModelContextState): ModelContextState {
  * Throws {@link SessionHistoryNotLoadedError} where the context build for `options` reads an entry from before the bound
  * of the bounded state `state`, as the builder chooses what it reads: a transcript; no compaction the model can replay
  * among the whole entries; a `/clear` boundary from before the bound that starts the context; a compaction whose kept
- * entry, or replay-through entry, is not among the whole entries.
+ * entry, or replay-through entry, is not among the whole entries; a snapcompact archive, beside which the build keeps
+ * the user prompts from before the compaction's kept entries.
  */
 function checkModelContextBound(
 	path: readonly SessionEntry[],
@@ -1324,6 +1544,9 @@ function checkModelContextBound(
 					? `no compaction ${options.model.id} can replay`
 					: "no compaction",
 		);
+	}
+	if (snapcompact.getPreservedArchive(compaction.preserveData)) {
+		throw pastReducerBound(modelContextReducer, `compaction ${compaction.id} keeps user prompts from before the cut`);
 	}
 	const remote = getOpenAiRemoteCompactionPayload(compaction)?.items;
 	const through = compaction.providerReplayThroughEntryId;
@@ -1357,12 +1580,13 @@ export type ModelContextReducer = SessionReducer<
  */
 export const modelContextReducer: ModelContextReducer = {
 	id: "core.model-context",
-	version: 3,
+	version: 4,
 	scope: "path",
 	retains:
-		"the entries from the cut on; from before it the newest thinking level, service tier, mode, /clear boundary, " +
-		"model of each role and inferred default model, the TTSR rule names, the newest rollover request and notebook " +
-		"revision after the boundary, and the place of the entry before the cut",
+		"the entries from the cut on; from before it the newest thinking level with the entry before it, service tier, " +
+		"mode, /clear boundary, model of each role and inferred default model, the level a retry-fallback hop's level " +
+		"gives way to, the TTSR rule names, the newest rollover request, notebook revision and opening live voice " +
+		"change after the boundary, and the place of the entry before the cut",
 	init: () => ({ path: [] }),
 	// The state is the path in order, so each entry is linked to the one before it in the state, whatever entry its
 	// own `parentId` names: a resume may link the cut's entry to a copy the state does not hold. Entries are kept as

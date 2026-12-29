@@ -26,16 +26,7 @@ import {
 	TempDir,
 	VERSION,
 } from "@oh-my-pi/pi-utils";
-import {
-	type ArchiveMemberContent,
-	ArchiveError,
-	assertInMemorySize,
-	formatArchivePathForError,
-	heldFileSource,
-	openArchive,
-	writeChunksToFile,
-	writeTarArchive,
-} from "@oh-my-pi/pi-utils/ar";
+import type * as Archive from "@oh-my-pi/pi-utils/ar";
 import transferArrivedTemplate from "../prompts/session/transfer-arrived.md" with { type: "text" };
 import transferDepartedTemplate from "../prompts/session/transfer-departed.md" with { type: "text" };
 import transferStaleForkTemplate from "../prompts/session/transfer-stale-fork.md" with { type: "text" };
@@ -299,7 +290,7 @@ class BlobScannedFile extends Blob {
 		throw unstreamedRead("text");
 	}
 
-	slice(): Blob {
+	override slice(): Blob {
 		throw unstreamedRead("slice");
 	}
 }
@@ -344,8 +335,9 @@ async function listFilesRecursive(dir: string): Promise<string[]> {
  */
 async function writeArchiveAtomically(
 	target: string,
-	members: AsyncIterable<readonly [string, ArchiveMemberContent]>,
+	members: AsyncIterable<readonly [string, Archive.ArchiveMemberContent]>,
 ): Promise<void> {
+	const { writeTarArchive }: typeof Archive = require("@oh-my-pi/pi-utils/ar");
 	const staging = `${target}.${Snowflake.next()}.tmp`;
 	try {
 		await writeTarArchive(staging, members);
@@ -398,7 +390,7 @@ export async function packSession(sessionFile: string, outPath: string): Promise
 		// File members are read only while the archive is written, and the transcripts are scanned for
 		// blob references as they stream in. The blobs come last: the archive writer takes each member
 		// only once the one before it is written, so they are the blobs the packed transcripts name.
-		async function* members(): AsyncGenerator<readonly [string, ArchiveMemberContent]> {
+		async function* members(): AsyncGenerator<readonly [string, Archive.ArchiveMemberContent]> {
 			yield [MANIFEST_MEMBER, `${JSON.stringify(manifest, null, 2)}\n`];
 			yield [SESSION_MEMBER, new BlobScannedFile(Bun.file(source), hashes)];
 			for (const relative of artifacts) {
@@ -487,6 +479,14 @@ function blobMemberHash(name: string): string | undefined {
  */
 async function readSessionArchive(archive: string, staging: TempDir): Promise<SessionArchiveContents> {
 	await requireFile(archive, "Archive");
+	const {
+		ArchiveError,
+		assertInMemorySize,
+		formatArchivePathForError,
+		heldFileSource,
+		openArchive,
+		writeChunksToFile,
+	}: typeof Archive = require("@oh-my-pi/pi-utils/ar");
 	const members: [name: string, file: string][] = [];
 	const handle = await fs.promises.open(archive, "r");
 	try {
@@ -764,7 +764,10 @@ export async function unpackSession(archivePath: string, options: UnpackSessionO
 		}
 
 		if (diverged) {
-			const placed = await placeSession(() => SessionManager.forkFrom(stagedFile, cwd, sessionDir), arrival);
+			const placed = await placeSession(
+				() => SessionManager.forkFrom(stagedFile, cwd, sessionDir, undefined, { trigger: "transfer" }),
+				arrival,
+			);
 			logger.info("Unpacked session as a fork of a diverged local copy", { parent: id, ...placed });
 			return { ...placed, mode: "forked" };
 		}
@@ -838,7 +841,10 @@ export async function forkIfMovedAway(manager: SessionManager, sessionDir?: stri
 	if (!source) return manager;
 	const cwd = manager.getCwd();
 	await manager.close();
-	const fork = await SessionManager.forkFrom(source, cwd, sessionDir, undefined, { repairInterruptedTail: true });
+	const fork = await SessionManager.forkFrom(source, cwd, sessionDir, undefined, {
+		trigger: "transfer",
+		repairInterruptedTail: true,
+	});
 	try {
 		await appendTransferNotice(fork, { kind: "forked", source, to: marker.to });
 	} catch (error) {

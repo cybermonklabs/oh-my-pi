@@ -1,8 +1,6 @@
 /**
- * A tab whose code runs in omp's own realm (a cmux or Tern tab, or a Puppeteer tab on the inline tab worker) builds
- * a JsRuntime there, and that runtime claims one entry per reserved global in the realm's shared table. The runtime
- * must end with its tab: opening and closing tabs must leave the table as it was, or a long session grows it by one
- * set of entries (and one live runtime) per tab it ever opened.
+ * A cmux or Tern tab, or a Puppeteer tab on the inline worker, owns a runtime in the process's shared global table.
+ * Opening, running and ending tabs must leave that table as it was, rather than retaining every tab's runtime.
  */
 import { afterEach, describe, expect, it, spyOn, vi } from "bun:test";
 import * as os from "node:os";
@@ -41,7 +39,7 @@ function makeSession(): ToolSession {
 	};
 }
 
-/** The table's size before the first cycle and after each one: one tab opened, run and ended per cycle. */
+/** The size before the first cycle and after each tab has opened, run and ended. */
 async function sizesAcrossCycles(
 	cycle: (index: number) => Promise<void>,
 ): Promise<{ before: GlobalTableSize; after: GlobalTableSize[] }> {
@@ -54,7 +52,7 @@ async function sizesAcrossCycles(
 	return { before, after };
 }
 
-/** A cmux socket that answers every request a tab's open, run and close make, with nothing behind it. */
+/** Answer the requests a cmux tab's open, run and close make, without a real surface. */
 function mockCmuxSocket(): void {
 	spyOn(CmuxSocketClient.prototype, "connect").mockResolvedValue(undefined);
 	spyOn(CmuxSocketClient.prototype, "close").mockImplementation(() => undefined);
@@ -101,7 +99,7 @@ describe("a dead tab's runtime leaves the realm's global table", () => {
 				{ cwd: os.tmpdir() },
 			);
 			expect((await acquireTab(name, browser, { timeoutMs: 5_000 })).tab.backend).toBe("cmux");
-			expect((await runInTab(name, { code: "1 + 1;", timeoutMs: 5_000, session })).returnValue).toBe(2);
+			expect((await runInTab(name, { code: "return 1 + 1;", timeoutMs: 5_000, session })).returnValue).toBe(2);
 			expect(await releaseTab(name, { kill: false })).toBe(true);
 		});
 		expect(sizes.after).toEqual(Array.from({ length: CYCLES }, () => sizes.before));
@@ -117,12 +115,11 @@ describe("a dead tab's runtime leaves the realm's global table", () => {
 		);
 		expect((await acquireTab(name, browser, { timeoutMs: 5_000 })).tab.backend).toBe("cmux");
 		const before = globalTableSizeForTest();
-		// The close lands after the runner's import, before the run starts: the window the supervisor's guard closes.
 		let closedInWindow = false;
 		setAfterInProcessImportForTest(async () => {
 			closedInWindow = await releaseTab(name, { kill: false });
 		});
-		await expect(runInTab(name, { code: "1 + 1;", timeoutMs: 5_000, session })).rejects.toThrow(
+		await expect(runInTab(name, { code: "return 1 + 1;", timeoutMs: 5_000, session })).rejects.toThrow(
 			`Tab "${name}" was closed`,
 		);
 		expect(closedInWindow).toBe(true);
@@ -130,7 +127,6 @@ describe("a dead tab's runtime leaves the realm's global table", () => {
 	});
 
 	it("disposes a Tern tab's runtime when the tab is closed", async () => {
-		// One window block the tab adopts each cycle, and releases on close.
 		const block = {
 			block: 5,
 			url: "https://docs.example/a",
@@ -150,7 +146,6 @@ describe("a dead tab's runtime leaves the realm's global table", () => {
 						ok: { url: block.url, title: block.title, loading: false, shown: true, width: 800, height: 600 },
 					};
 				case "eval":
-					// The kit's `frames`: no child frames.
 					return { ok: { value: { value: [] } } };
 				default:
 					return { ok: {} };
@@ -165,16 +160,14 @@ describe("a dead tab's runtime leaves the realm's global table", () => {
 				{ cwd: os.tmpdir() },
 			);
 			expect((await acquireTab(name, browser, { target: "docs", timeoutMs: 5_000 })).tab.backend).toBe("tern");
-			expect((await runInTab(name, { code: "1 + 1;", timeoutMs: 5_000, session })).returnValue).toBe(2);
+			expect((await runInTab(name, { code: "return 1 + 1;", timeoutMs: 5_000, session })).returnValue).toBe(2);
 			expect(await releaseTab(name, { kill: false })).toBe(true);
 		});
 		expect(sizes.after).toEqual(Array.from({ length: CYCLES }, () => sizes.before));
 	});
 
 	describe.skipIf(!CHROMIUM_AVAILABLE)("a Puppeteer tab on the inline tab worker", () => {
-		/** Each tab worker the supervisor spawns falls back to the inline worker in omp's realm. */
 		function refuseWorkers(): void {
-			// The `Worker` class seen as a plain function, so the spy can throw in its place.
 			const workerGlobal = globalThis as unknown as { Worker: () => never };
 			spyOn(workerGlobal, "Worker").mockImplementation(() => {
 				throw new Error("this test refuses tab Workers, so tabs use the inline worker");
@@ -194,7 +187,7 @@ describe("a dead tab's runtime leaves the realm's global table", () => {
 			const sizes = await sizesAcrossCycles(async index => {
 				const name = `inline-close-${index}`;
 				await openInlineTab(name);
-				expect((await runInTab(name, { code: "1 + 1;", timeoutMs: 30_000, session })).returnValue).toBe(2);
+				expect((await runInTab(name, { code: "return 1 + 1;", timeoutMs: 30_000, session })).returnValue).toBe(2);
 				expect(await releaseTab(name, { kill: false })).toBe(true);
 			});
 			expect(sizes.after).toEqual(Array.from({ length: CYCLES }, () => sizes.before));
@@ -206,8 +199,7 @@ describe("a dead tab's runtime leaves the realm's global table", () => {
 			const sizes = await sizesAcrossCycles(async index => {
 				const name = `inline-killed-${index}`;
 				await openInlineTab(name);
-				// `wait` ends with the run's signal, so the code settles once the run times out; the supervisor kills
-				// an inline tab whose run timed out.
+				// wait ends with the run's signal; the supervisor kills an inline tab whose run timed out.
 				await expect(runInTab(name, { code: "await wait(60_000);", timeoutMs: 300, session })).rejects.toThrow(
 					"Browser code execution timed out after 300ms",
 				);
@@ -222,13 +214,12 @@ describe("a dead tab's runtime leaves the realm's global table", () => {
 			const name = "inline-stopped-before-runtime";
 			await openInlineTab(name);
 			const before = globalTableSizeForTest();
-			// The core stops while the run is under way, before it builds the runtime: the window the core's guard closes.
 			let stoppedInWindow = false;
 			setBeforeRunRuntimeForTest(async core => {
 				core.terminate();
 				stoppedInWindow = true;
 			});
-			await expect(runInTab(name, { code: "1 + 1;", timeoutMs: 300, session })).rejects.toThrow();
+			await expect(runInTab(name, { code: "return 1 + 1;", timeoutMs: 300, session })).rejects.toThrow();
 			expect(stoppedInWindow).toBe(true);
 			expect(globalTableSizeForTest()).toEqual(before);
 		}, 120_000);

@@ -50,6 +50,7 @@
  *   and compressed), and each copy it holds by the rules of the entry it copies, so a copy and its entry are stored alike.
  */
 import { isBoxedPrimitive } from "node:util/types";
+import { SERVICE_TIER_FAMILIES } from "@oh-my-pi/pi-ai";
 import {
 	ContainerPath,
 	countNewlines,
@@ -72,6 +73,8 @@ type PositionName =
 	| "entry"
 	| "header"
 	| "runtime"
+	| "modelFallback"
+	| "judgment"
 	| "serviceTier"
 	| "retryFallback"
 	| "preserveData"
@@ -131,6 +134,7 @@ type PositionName =
 	| "snapcompactView"
 	| "btwRecord"
 	| "btwTurn"
+	| "systemPromptSource"
 	| "btwImage"
 	| "resumeRecord"
 	| "resumeCarried"
@@ -175,6 +179,8 @@ type ListedField = "strings" | "stringArrays" | "wholeObjects";
  * and only in the shape the row declares; anywhere else the same name holds free data and is masked.
  */
 const POSITIONS: Readonly<Record<PositionName, Position>> = {
+	/** Presentation ranges: keep the source-kind discriminator, mask labels, ids and paths. */
+	systemPromptSource: { strings: ["kind"] },
 	/** KR1: every entry; KR3 adds the fields of each entry `type`. */
 	entry: {
 		strings: ["type", "id", "parentId", "timestamp", "activeLeafId", "copyOf"],
@@ -183,11 +189,14 @@ const POSITIONS: Readonly<Record<PositionName, Position>> = {
 			key: "type",
 			by: {
 				/** KR3. `errorMessage` is masked. */
-				model_usage: { strings: ["purpose", "role", "api", "provider", "model", "stopReason"] },
+				model_usage: {
+					strings: ["purpose", "role", "api", "provider", "model", "stopReason"],
+					objects: { judgment: "judgment" },
+				},
 				/** KR3. */
 				thinking_level_change: { strings: ["thinkingLevel", "configured"] },
 				/** KR3. */
-				model_change: { strings: ["model", "role"] },
+				model_change: { strings: ["model", "role"], objects: { fallback: "modelFallback" } },
 				/** KR3: a tier per provider family; a scalar `serviceTier` is masked. */
 				service_tier_change: { objects: { serviceTier: "serviceTier" } },
 				/** KR3. `summary`, `shortSummary`, `warning` and `details` are masked; KR15: its resume record. */
@@ -220,9 +229,11 @@ const POSITIONS: Readonly<Record<PositionName, Position>> = {
 						"outputSchemaMode",
 						"spawns",
 						"advisor",
+						"parentToolCallId",
 					],
-					stringArrays: ["tools", "mountedTools"],
+					stringArrays: ["tools", "mountedTools", "skills", "hiddenSkills"],
 					objects: { retryFallback: "retryFallback" },
+					elements: { systemPromptSources: "systemPromptSource" },
 				},
 				/** KR3. `data` is masked. */
 				mode_change: { strings: ["mode"] },
@@ -241,7 +252,11 @@ const POSITIONS: Readonly<Record<PositionName, Position>> = {
 			"cwd",
 			"parentSession",
 			"continuationOf",
-			"seanceSource",
+			"origin",
+			"forkTrigger",
+			"forkedAt",
+			"branchOf",
+			"inheritedThroughEntryId",
 			"providerPromptCacheKey",
 			"taskPromptCacheKey",
 			"requestCaptureStop",
@@ -252,7 +267,11 @@ const POSITIONS: Readonly<Record<PositionName, Position>> = {
 	/** KR1: the build that wrote an entry. `label` is masked. */
 	runtime: { strings: ["version", "commit", "branch", "diff"] },
 	/** KR3: `service_tier_change.serviceTier`, each `ServiceTierFamily`'s tier. */
-	serviceTier: { strings: ["openai", "anthropic", "google"] },
+	serviceTier: { strings: SERVICE_TIER_FAMILIES },
+	/** KR3: a fallback's model identity and classification; its reason is free text. */
+	modelFallback: { strings: ["from", "trigger"] },
+	/** KR3: the content-addressed judgment cache link; answer strings remain free text. */
+	judgment: { strings: ["state"] },
 	/** KR3: `session_init.retryFallback`. */
 	retryFallback: { strings: ["primary"], stringArrays: ["chain"] },
 	/** KR15: `compaction.resume`. Its copies are masked as the entries they copy are; its reducer states are kept whole. */
@@ -295,6 +314,7 @@ const POSITIONS: Readonly<Record<PositionName, Position>> = {
 						"provider",
 						"model",
 						"responseId",
+						"requestId",
 						"upstreamProvider",
 						"upstreamModel",
 						"serviceTier",
@@ -450,6 +470,7 @@ const POSITIONS: Readonly<Record<PositionName, Position>> = {
 	 */
 	responsesItem: {
 		strings: ["type", "id", "call_id", "status", "role", "phase", "name", "namespace", "encrypted_content"],
+		stringArrays: ["encrypted_function_args"],
 		objects: { action: "responsesTyped", output: "responsesTyped", operation: "responsesTyped" },
 		elements: {
 			content: "responsesPart",
@@ -655,7 +676,16 @@ export function maskSessionEntry<T>(entry: T, mask: SessionStoreMask | null, for
 	if (mask === null || mask.empty) return entry;
 	const walk = new MaskWalk(mask, form);
 	if (!isPlainObject(entry)) return maskFreeValue(entry, "", walk) as T;
-	return runNested(maskObject(entry, walk, entry.type === "session" ? POSITIONS.header : POSITIONS.entry)) as T;
+	const stored = runNested(maskObject(entry, walk, entry.type === "session" ? POSITIONS.header : POSITIONS.entry));
+	if (
+		entry.type === "session_init" &&
+		entry.systemPromptSources !== undefined &&
+		stored.systemPrompt !== entry.systemPrompt
+	) {
+		// The old UTF-16 offsets do not describe blocks whose text masking changed.
+		stored.systemPromptSources = undefined;
+	}
+	return stored as T;
 }
 
 /** `record`, a `/btw` history record, with every held secret replaced by its marker, for the stored copy only. */

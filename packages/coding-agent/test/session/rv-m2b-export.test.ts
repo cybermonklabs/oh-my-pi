@@ -15,6 +15,7 @@ import {
 import { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { SQL } from "bun";
+import { openTestSqlClient } from "../helpers/sql-session-storage";
 
 const X = "01a1f800-0000-7000-8000-0000000000a1";
 const W = "02b2e900-0000-7000-8000-0000000000c3";
@@ -62,7 +63,7 @@ describe("scoped index: omp --export on SQL storage", () => {
 		const sessionDir = path.resolve("/sessions/--project--");
 		const file = path.join(sessionDir, `2026-12-05T00-00-00-001Z_${X}.jsonl`);
 		const child = path.join(file.slice(0, -".jsonl".length), "Worker.jsonl");
-		const writerClient = new SQL(`sqlite://${db}`);
+		const writerClient = openTestSqlClient(`sqlite://${db}`);
 		clients.push(writerClient);
 		const writer = await SqlSessionStorage.create({ client: writerClient });
 		await writer.writeText(file, sessionText(X, cwd, "parentmarker"));
@@ -70,7 +71,7 @@ describe("scoped index: omp --export on SQL storage", () => {
 		await writer.drain();
 
 		// What main.ts's --export branch installs: the configured store, nothing else loaded.
-		const client = new SQL(`sqlite://${db}`);
+		const client = openTestSqlClient(`sqlite://${db}`);
 		clients.push(client);
 		setDefaultSessionStorage(await SqlSessionStorage.create({ client }));
 		const out = dir.join("out.html");

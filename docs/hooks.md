@@ -101,7 +101,7 @@ A factory directly under `<cwd>/.omp/hooks/` is not found by ambient native
 discovery; put it in `pre/` or `post/`, or supply its path explicitly. Dot-prefixed
 entries and non-files are skipped. The directory and basename supply capability
 metadata/deduplication keys, not automatic event registration: the factory must
-still call `pi.on(...)`. This mirrors `.claude/hooks/pre|post/`. Only `.ts`/`.js`
+still call `pi.on(...)`. Only `.ts`/`.js`
 factories from the hook capability are appended to the extension pipeline.
 Explicit extension paths use the shared module resolver. See
 [Extension Loading](./extension-loading.md) for load order and disable controls.
@@ -131,6 +131,7 @@ Hook events are strongly typed in `types.ts`.
 - `session_start`
 - `session_before_switch` → can return `{ cancel?: boolean }`
 - `session_switch`
+- `session_clear`
 - `session_before_branch` → can return `{ cancel?: boolean; skipConversationRestore?: boolean }`
 - `session_branch`
 - `session_before_compact` → can return `{ cancel?: boolean; compaction?: CompactionResult }`
@@ -141,6 +142,12 @@ Hook events are strongly typed in `types.ts`.
 - `session_shutdown`
 
 `session_before_branch` and `session_branch` carry `reason`, which decides what `session_before_branch.entryId` means. For `"branch"` (`branch(entryId)`, `/branch`) it is the user message being rewound: it and everything after it are dropped. For `"fork"` (`AgentSession.fork(entryId)`, RPC `fork` with an `entryId`) and `"btw"` (`/btw` promotion) it is the last entry kept in the new session under its own id: never a label, which the new session re-creates under a new id, but the newest entry before it.
+
+`session_clear` is a non-cancellable notification after `/clear` (or
+`AgentSession.resetSessionContext()`) successfully resets context in place.
+Use it to invalidate cached "already injected" instructions; handlers finish
+before the reset returns. It also fires for an empty successful clear, never
+for a busy/rejected reset, and does not change the session id, file, or history.
 
 ### Agent/context events
 
@@ -159,7 +166,7 @@ Hook events are strongly typed in `types.ts`.
 
 ### Tool events (pre/post model)
 
-- `tool_call` (pre-execution) → can return `{ block?: boolean; reason?: string; input?: Record<string, unknown>; additionalContext?: string }`. A non-blocking handler that returns `input` replaces the arguments the tool executes with (the raw execution input, not the normalized `event.input` view); ignored when `block` is true. Distinct non-empty `additionalContext` values from all non-blocking handlers carry trusted handler-authored instructions delivered after the tool results and before the next provider request, with developer/system priority where the transport supports it; raw tool output and other untrusted data must stay in the tool result.
+- `tool_call` (pre-execution) → can return `{ block?: boolean; reason?: string; input?: Record<string, unknown>; additionalContext?: string; deadlineMs?: number }`. A non-blocking handler that returns `input` replaces the arguments the tool executes with (the raw execution input, not the normalized `event.input` view); ignored when `block` is true. Distinct non-empty `additionalContext` values from all non-blocking handlers carry trusted handler-authored instructions delivered after the tool results and before the next provider request, with developer/system priority where the transport supports it; raw tool output and other untrusted data must stay in the tool result.
 - `tool_result` (post-execution) → can return `{ content?; details?; isError?; additionalContext?: string }`. Context is delivered outside tool output on both success and failure; check `event.isError` when guidance applies to only one outcome. Overrides merge per field across handlers, so a later return that omits a field (including a context-only return) never erases an earlier handler's value for it.
 
 Returned `input` is not applied to provider-native `computer` calls, whose event
@@ -221,6 +228,7 @@ After the tool returns (including a returned error result), the wrapper emits
 `tool_result` with:
 
 - `toolName`, `toolCallId`, normalized `input` for the effective execution arguments
+- In the extension runner, both `tool_call` and `tool_result` include `parentToolCallId` for calls made by a JS or Python eval cell or kernel-defined tool. It identifies the immediately enclosing invocation and is absent on direct calls.
 - `content`
 - `details`
 - `isError: result.isError === true`
@@ -318,7 +326,7 @@ Hook status text set via `ctx.ui.setStatus(key, text)` is:
 
 - stored per key
 - sorted by key name
-- sanitized (ANSI/VT escape sequences stripped; control characters mapped to spaces; repeated spaces collapsed; trimmed)
+- sanitized (OSC/DCS/other ANSI/VT escape sequences stripped; control characters mapped to spaces; repeated spaces collapsed; trimmed). In the ANSI-rendered status bar, SGR foreground colours and text styles are kept (the `status` segment also drops background colours); the native Rex/Tern status line still shows accent text
 - joined and width-truncated for display
 
 ## Error propagation and fallback

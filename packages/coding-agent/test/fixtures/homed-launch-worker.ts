@@ -2,23 +2,11 @@
  * Subagent worker entry for the same-id launch tests: the real link wiring of
  * `subagent-worker-entry` with only the identity and agents services, so this
  * worker's agent registry and lifecycle are main's, plus a probe service that
- * hands the test the launches a parent homed here makes: an isolated launch
- * through the isolation runner, and a prepared (seance) launch through the
- * executor, each on this thread.
+ * hands the test isolated launches a parent homed here makes through the
+ * isolation runner on this thread.
  */
-import * as path from "node:path";
 import { MessagePort, parentPort } from "node:worker_threads";
-import type { SingleResult } from "@oh-my-pi/pi-tui/tools/task";
-import { ModelRegistry } from "../../src/config/model-registry";
-import { Settings } from "../../src/config/settings";
-import { AuthStorage } from "../../src/session/auth-storage";
-import {
-	FileSessionStorage,
-	type SessionStorageWriter,
-	type WriteTextAtomicOptions,
-} from "../../src/session/session-storage";
-import { getBundledAgent } from "../../src/task/agents";
-import { runSubprocess } from "../../src/task/executor";
+import type { SingleResult } from "../../src/task/task-details";
 import { nativeWorkspace, runIsolatedSubprocess } from "../../src/task/isolation-runner";
 import { taskIsolationBaseDir } from "../../src/task/worktree";
 import { isThreadId, setCurrentThreadId } from "../../src/thread/identity";
@@ -43,27 +31,6 @@ export interface IsolatedLaunchOutcome {
 	openedWorkspace: boolean;
 }
 
-/** One prepared (seance) launch on this worker, consulting `sourceFile`. */
-export interface SeanceLaunchArgs {
-	agentId: string;
-	cwd: string;
-	artifactsDir: string;
-	sourceFile: string;
-	/** The directory the launch's transcript writes are recorded under, each by its path relative to it. */
-	recordRoot: string;
-}
-
-/** How a prepared launch on this worker ended. */
-export interface SeanceLaunchOutcome {
-	exitCode: number;
-	error: string | undefined;
-	/**
-	 * Every transcript the launch asked its storage to publish whole, append to, or delete with its artifacts under
-	 * {@link SeanceLaunchArgs.recordRoot}, in order, as what was asked and the relative path.
-	 */
-	transcriptWrites: string[];
-}
-
 /** Operations the test drives on the worker. */
 export interface HomedLaunchProbe {
 	/** The workspace slot of `agentId` in `repoRoot`, as this worker computes it. */
@@ -73,12 +40,6 @@ export interface HomedLaunchProbe {
 	 * open: whether it may open one is settled by then, and a session here would need model stubs of its own.
 	 */
 	launchIsolated(args: IsolatedLaunchArgs): Promise<IsolatedLaunchOutcome>;
-	/**
-	 * Launch `agentId` as a seance consult of `sourceFile` through the executor, on this worker's own file storage.
-	 * The launch stops at its first transcript write: it has passed every check that comes before a write by then,
-	 * and a session here would need model stubs of its own.
-	 */
-	launchSeance(args: SeanceLaunchArgs): Promise<SeanceLaunchOutcome>;
 }
 
 /** Test-only boot globals of the probe service. */
@@ -88,48 +49,6 @@ export interface HomedLaunchProbeGlobals {
 
 const port = parentPort;
 if (!port) throw new Error("fixture must run in a worker");
-
-/**
- * This worker's file storage, which records every transcript it is asked to publish whole, append to, or delete
- * with its artifacts under `root`, and calls `onFirst` at the first of them.
- */
-class RecordingFileStorage extends FileSessionStorage {
-	readonly asked: string[] = [];
-	readonly #root: string;
-	readonly #onFirst: () => void;
-
-	constructor(root: string, onFirst: () => void) {
-		super();
-		this.#root = root;
-		this.#onFirst = onFirst;
-	}
-
-	#record(what: string, file: string): void {
-		const relative = path.relative(this.#root, path.resolve(file));
-		if (relative.startsWith("..")) return;
-		this.asked.push(`${what} ${relative}`);
-		if (this.asked.length === 1) this.#onFirst();
-	}
-
-	// A whole-transcript publish of lines goes through this one too.
-	override writeTextAtomic(file: string, content: string, options?: WriteTextAtomicOptions): Promise<void> {
-		this.#record("publish", file);
-		return super.writeTextAtomic(file, content, options);
-	}
-
-	override openWriter(
-		file: string,
-		options?: { flags?: "a" | "w"; onError?: (err: Error) => void },
-	): SessionStorageWriter {
-		this.#record("append", file);
-		return super.openWriter(file, options);
-	}
-
-	override deleteSessionWithArtifacts(file: string): Promise<void> {
-		this.#record("delete", file);
-		return super.deleteSessionWithArtifacts(file);
-	}
-}
 
 function failure(id: string, error: unknown): SingleResult {
 	return {
@@ -190,47 +109,6 @@ const probe: HomedLaunchProbe = {
 			buildFailureResult: error => failure(agentId, error),
 		});
 		return { exitCode: result.exitCode, error: result.error, openedWorkspace };
-	},
-	launchSeance: async ({ agentId, cwd, artifactsDir, sourceFile, recordRoot }) => {
-		const seance = getBundledAgent("seance");
-		if (!seance) throw new Error("The bundled seance agent is missing.");
-		const stop = new AbortController();
-		const storage = new RecordingFileStorage(recordRoot, () =>
-			stop.abort("The worker launch wrote a transcript under its id."),
-		);
-		const authStorage = await AuthStorage.create(":memory:");
-		try {
-			const result = await runSubprocess({
-				cwd,
-				artifactsDir,
-				agent: seance,
-				task: "The worker consult's task",
-				assignment: "The worker consult's assignment",
-				index: 0,
-				id: agentId,
-				parentToolCallId: "worker-consult-call",
-				modelOverride: "mock/mock-model",
-				authStorage,
-				modelRegistry: new ModelRegistry(authStorage),
-				settings: Settings.isolated({
-					"async.enabled": false,
-					"compaction.enabled": false,
-					"retry.enabled": false,
-					"todo.enabled": false,
-					"todo.reminders": false,
-					"advisor.enabled": false,
-				}),
-				preparedSession: { fork: { sourceFile }, promptSuffix: () => "Consulting the host session." },
-				sessionStorage: storage,
-				enableLsp: false,
-				enableMCP: false,
-				enableIrc: false,
-				signal: stop.signal,
-			});
-			return { exitCode: result.exitCode, error: result.error, transcriptWrites: [...storage.asked] };
-		} finally {
-			authStorage.close();
-		}
 	},
 };
 

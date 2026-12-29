@@ -1,8 +1,8 @@
 /**
  * The listings that used to read every session read by key: `--continue` and RPC `open_session` load
  * the directory once and read sessions newest first until the first that is not empty; a continuation
- * search reads the heads of the later files together and only the continuing file in full; `seance`
- * finds its session through the id table; the ACP lists read the store's paths and times once and the
+ * search reads the heads of the later files together and only the continuing file in full; the ACP
+ * lists read the store's paths and times once and the
  * modification-time groups needed for a page (`_omp/projects/list`: in each project directory one header, plus one for
  * each newer non-empty file that is no session). Each gives the answer a full listing gives, except the
  * directory-level count, activity, and title rules a test below names. SQLite always; PostgreSQL and MySQL when `OMP_TEST_SQL_POSTGRES_URL` and
@@ -23,9 +23,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/session/session-listing";
 import type { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { mapWithConcurrencyLimit } from "@oh-my-pi/pi-coding-agent/task/parallel";
-import { resolveSeanceSource } from "@oh-my-pi/pi-coding-agent/task/seance";
-import { getSessionsDir } from "@oh-my-pi/pi-utils";
-import { LEASE_BACKENDS, type LeaseDb, openLeaseDb, rejection } from "./sql-session-lease-fixture";
+import { LEASE_BACKENDS, type LeaseDb, openLeaseDb } from "./sql-session-lease-fixture";
 import { recordingClient, type SentStatement } from "./sql-statement-recorder";
 
 const ROOT = "/sessions";
@@ -276,7 +274,8 @@ describe("keyed reads of the session listings", () => {
 				}).toEqual({
 					dirLoads: 1,
 					wholeLoads: 0,
-					idReads: 0,
+					// One id-table read, for the selected session's copies elsewhere (`newestSessionCopy`).
+					idReads: 1,
 					headReads: 0,
 					sessionReads: 3,
 					sessionPaths: [27, 28, 29].map(n => sessionPath(DIR, n, sessionId(n))).sort(),
@@ -320,71 +319,6 @@ describe("keyed reads of the session listings", () => {
 				expect(counts.headReads).toBe(1);
 				expect([...counts.sessionPaths].sort()).toEqual([root, continuing].sort());
 				expect(counts.wholeLoads).toBe(0);
-			},
-		);
-
-		it.skipIf(!url)(
-			`seance finds a stored id through the id table, and answers a missing and an ambiguous id as before, on ${adapter}`,
-			async () => {
-				await using db = await openLeaseDb(adapter, url ?? "");
-				const writer = await db.open({ claims: false });
-				for (let n = 0; n < 20; n++) {
-					const id = sessionId(n);
-					await writer.writeText(
-						sessionPath(DIR, n, id),
-						sessionText(id, n, { turns: [["m1", `prompt ${n}`, n]] }),
-					);
-				}
-				// Another project's directory under the sessions root `seance`'s global step searches, as a full listing does.
-				const elsewhere = path.join(getSessionsDir(), "--elsewhere--");
-				for (const n of [1, 2]) {
-					const id = sessionId(n, "c");
-					await writer.writeText(sessionPath(elsewhere, n, id), sessionText(id, n, { cwd: "/work/elsewhere" }));
-				}
-				await writer.drain();
-				const target = sessionId(7);
-
-				const found = await counted(db);
-				const source = await resolveSeanceSource(target, {
-					cwd: "/work/role",
-					sessionDirHint: DIR,
-					includeGlobal: true,
-					storage: found.store,
-				});
-				expect(source.file).toBe(sessionPath(DIR, 7, target));
-				expect(source.id).toBe(target);
-				const foundReads = reads(found.sent);
-				expect(foundReads.idReads).toBe(1);
-				expect(foundReads.sessionReads).toBeLessThanOrEqual(2);
-				expect([...foundReads.sessionPaths]).toEqual([sessionPath(DIR, 7, target)]);
-				expect(foundReads.wholeLoads).toBe(0);
-
-				const missing = await counted(db);
-				const absent = sessionId(99);
-				const notFound = await rejection(
-					resolveSeanceSource(absent, {
-						cwd: "/work/role",
-						sessionDirHint: DIR,
-						includeGlobal: true,
-						storage: missing.store,
-					}),
-				);
-				expect((notFound as Error).message).toBe(`Session "${absent}" was not found.`);
-				expect(reads(missing.sent)).toMatchObject({ idReads: 1, sessionReads: 0, wholeLoads: 0 });
-
-				// Two sessions of another project share this prefix: global ids are ambiguous, as a full listing finds them.
-				const ambiguous = await counted(db);
-				const prefix = sessionId(1, "c").slice(0, -1);
-				const both = await rejection(
-					resolveSeanceSource(prefix, {
-						cwd: "/work/role",
-						sessionDirHint: DIR,
-						includeGlobal: true,
-						storage: ambiguous.store,
-					}),
-				);
-				expect((both as Error).message).toBe(`Session selector "${prefix}" is ambiguous.`);
-				expect(reads(ambiguous.sent)).toMatchObject({ idReads: 1, sessionReads: 2, wholeLoads: 0 });
 			},
 		);
 
@@ -564,15 +498,6 @@ describe("keyed reads of the session listings", () => {
 				expect(candidates?.local).toContain(canonical);
 				expect(candidates?.local).not.toContain(nonJsonl);
 				expect(candidates?.others).not.toContain(foreignBak);
-
-				const resolved = await resolveSeanceSource(id.slice(0, 8), {
-					cwd: "/work/role",
-					sessionDirHint: DIR,
-					includeGlobal: true,
-					storage: reader,
-				});
-				expect(resolved.file).toBe(canonical);
-				expect(resolved.id).toBe(id);
 			},
 		);
 

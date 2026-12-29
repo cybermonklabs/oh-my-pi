@@ -7,9 +7,10 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { $env, $whichAll, getPythonEnvDir } from "@oh-my-pi/pi-utils";
+import { $env, getPythonEnvDir } from "@oh-my-pi/pi-utils";
 import type { Settings } from "../../config/settings";
-import { cfgEvalEnvPassthrough } from "../settings";
+import { evalEnvPassthrough } from "../settings";
+import { systemPythonCandidates } from "./venv";
 
 const DEFAULT_ENV_ALLOWLIST = new Set([
 	"PATH",
@@ -36,6 +37,7 @@ const DEFAULT_ENV_ALLOWLIST = new Set([
 	"CONDA_PREFIX",
 	"CONDA_DEFAULT_ENV",
 	"VIRTUAL_ENV",
+	"PROTO_HOME",
 	"PYTHONPATH",
 	"LD_LIBRARY_PATH",
 ]);
@@ -101,7 +103,8 @@ function normalizeEnvKey(key: string): string {
 	return CASE_INSENSITIVE_ENV ? key.toUpperCase() : key;
 }
 
-function resolvePathKey(env: Record<string, string | undefined>): string {
+/** The key `env` stores PATH under: `PATH`, or on Windows whatever casing it already uses. */
+export function resolvePathKey(env: Record<string, string | undefined>): string {
 	if (!CASE_INSENSITIVE_ENV) return "PATH";
 	const match = Object.keys(env).find(candidate => candidate.toLowerCase() === "path");
 	return match ?? "PATH";
@@ -127,32 +130,37 @@ export interface PythonRuntime {
 	venvPath?: string;
 }
 
-/** Extra environment names and prefixes to admit past the allowlist (`eval.envPassthrough`). */
+/**
+ * Extra variables a user opted into passing through (`eval.envPassthrough.*` settings).
+ * Applied after the denylist, so provider API keys are never re-exposed.
+ */
 export interface EnvPassthrough {
+	/** Exact variable names to keep. */
 	names?: readonly string[];
+	/** Variable-name prefixes to keep. Blank entries are ignored. */
 	prefixes?: readonly string[];
+}
+
+function normalizeEntries(entries: readonly string[] | undefined): string[] {
+	const normalized: string[] = [];
+	for (const entry of entries ?? []) {
+		const trimmed = entry.trim();
+		if (trimmed) normalized.push(normalizeEnvKey(trimmed));
+	}
+	return normalized;
 }
 
 /**
  * Filter environment variables to a safe allowlist for Python subprocesses.
- * Removes sensitive API keys and limits to known-safe variables plus the names and
- * prefixes `passthrough` admits. The denylist wins over `passthrough`, and a blank
- * prefix is ignored rather than admitting every variable.
+ * Removes sensitive API keys and limits to known-safe variables plus any user-configured
+ * `passthrough` names/prefixes (the denylist still wins).
  */
 export function filterEnv(
 	env: Record<string, string | undefined>,
 	passthrough?: EnvPassthrough,
 ): Record<string, string | undefined> {
-	const extraNames = new Set<string>();
-	for (const name of passthrough?.names ?? []) {
-		const trimmed = name.trim();
-		if (trimmed) extraNames.add(normalizeEnvKey(trimmed));
-	}
-	const extraPrefixes: string[] = [];
-	for (const prefix of passthrough?.prefixes ?? []) {
-		const trimmed = prefix.trim();
-		if (trimmed) extraPrefixes.push(normalizeEnvKey(trimmed));
-	}
+	const extraNames = new Set(normalizeEntries(passthrough?.names));
+	const extraPrefixes = normalizeEntries(passthrough?.prefixes);
 	const filtered: Record<string, string | undefined> = {};
 	for (const [key, value] of Object.entries(env)) {
 		if (value === undefined) continue;
@@ -174,19 +182,12 @@ export function filterEnv(
 	return filtered;
 }
 
-/**
- * The environment a Python runtime starts from: the shell config's current environment,
- * filtered by {@link filterEnv} with the `eval.envPassthrough` names and prefixes.
- */
-export function resolvePythonBaseEnv(settings: Settings): Record<string, string | undefined> {
-	return filterEnv(settings.getShellConfig().env, cfgEvalEnvPassthrough.get(settings));
+/** Base environment for Python subprocesses run for `settings`' session: its shell env, filtered with its `eval.envPassthrough.*`. */
+export function settingsPythonEnv(settings: Settings): Record<string, string | undefined> {
+	return filterEnv(settings.getShellConfig().env, evalEnvPassthrough(settings));
 }
 
-/**
- * `runtime` with its environment rebuilt over `baseEnv`, keeping the interpreter and the
- * venv layout it was resolved with. Lets a cached interpreter choice start from the current
- * environment instead of the one in force when it was resolved.
- */
+/** Rebuild a probed runtime over the current environment without changing its interpreter or venv layout. */
 export function rebasePythonRuntime(
 	runtime: PythonRuntime,
 	baseEnv: Record<string, string | undefined>,
@@ -195,6 +196,18 @@ export function rebasePythonRuntime(
 		? applyVenvEnv(baseEnv, runtime.venvPath, path.dirname(runtime.pythonPath))
 		: { ...baseEnv };
 	return { ...runtime, env };
+}
+
+/**
+ * Cache-key fragment for the environment `settings`' session hands Python: a hash of the filtered values,
+ * not just the passthrough names, so a runtime resolved with one session's values never serves another's.
+ */
+export function envPassthroughKey(settings: Settings): string {
+	const env = settingsPythonEnv(settings);
+	const entries = Object.keys(env)
+		.sort()
+		.map(key => `${key}=${env[key] ?? ""}`);
+	return Bun.hash(entries.join("\0")).toString(36);
 }
 
 /**
@@ -312,9 +325,22 @@ export function enumeratePythonRuntimes(cwd: string, baseEnv: Record<string, str
 		});
 	}
 
-	for (const systemPath of [...$whichAll("python"), ...$whichAll("python3")]) {
+	for (const systemPath of systemPythonCandidates()) {
 		push({ pythonPath: systemPath, env: { ...baseEnv } });
 	}
 
 	return runtimes;
+}
+
+/**
+ * Resolve the highest-priority Python runtime. Prefer {@link enumeratePythonRuntimes}
+ * when you can probe candidates; this returns only the first one and throws when
+ * no interpreter exists.
+ */
+export function resolvePythonRuntime(cwd: string, baseEnv: Record<string, string | undefined>): PythonRuntime {
+	const [runtime] = enumeratePythonRuntimes(cwd, baseEnv);
+	if (!runtime) {
+		throw new Error("Python executable not found on PATH");
+	}
+	return runtime;
 }

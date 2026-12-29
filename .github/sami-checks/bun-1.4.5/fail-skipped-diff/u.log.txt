@@ -1,0 +1,27 @@
+bun test v1.4.5 (a7733435c)
+
+case.test.ts:
+1 | import {test, expect, describe, it} from "bun:test";
+2 | test("reads the status", () => {
+3 | 	expect({status: "done", skip: false}).toEqual({status: "skipped", skip: true});
+                                           ^
+error: expect(received).toEqual(expected)
+
+  {
+-   "skip": true,
+-   "status": "skipped",
++   "skip": false,
++   "status": "done",
+  }
+
+- Expected  - 2
++ Received  + 2
+
+      at <anonymous> (/mnt/scratch/sami/session-tmp/bunfix.dK9u27/fail-skipped-diff/case.test.ts:3:40)
+(fail) reads the status [1.78ms]
+(pass) passes plain [0.09ms]
+
+ 1 pass
+ 1 fail
+ 2 expect() calls
+Ran 2 tests across 1 file. [24.00ms]

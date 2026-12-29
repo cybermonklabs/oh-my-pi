@@ -9,12 +9,11 @@ meta=$res/meta.env
 mkdir -p "$res"
 # The kernel the tests run on, named from the platform this leg runs on, never from uname: each
 # platform is a GitHub-hosted VM (pc.py RUNNERS), whose own kernel runs the tests, never gVisor.
-# pi-shell's FIFO read-open test compares pi-vfs's gVisor probe with it, and without it checks
+# omp-shell's FIFO read-open test compares omp-vfs's gVisor probe with it, and without it checks
 # nothing. The root runs below pass it on by name, as sudo drops it.
 case "$PC_PLATFORM" in
 	ubuntu) kernel=linux ;;
 	macos) kernel=darwin ;;
-	windows) kernel=windows ;;
 	*) kernel="" ;;
 esac
 export PI_VFS_TEST_KERNEL=$kernel
@@ -26,18 +25,21 @@ export PI_VFS_TEST_KERNEL=$kernel
 	echo "offset=$PC_OFFSET"
 	echo "count=$PC_COUNT"
 	echo "partition=${PC_PARTITION:-1}/${PC_PARTITIONS:-1}"
-	echo "image=${ImageOS:-?}/${ImageVersion:-?}"
+	# The runner image, through pc.py's one image grammar: a part it cannot vouch for is `?`, and a
+	# failed pc.py leaves the record empty, which the report reads as no image.
+	image=$("$PY" "$GITHUB_WORKSPACE/.github/platform-checks/pc.py" image) || image=
+	echo "image=$image"
 	# The bash the tests compare with when they read PI_TEST_REAL_BASH (the host step sets it on macOS).
 	echo "pi_test_real_bash=${PI_TEST_REAL_BASH:-unset}"
 	if [ -n "${PI_TEST_REAL_BASH:-}" ]; then echo "pi_test_real_bash_version=$("$PI_TEST_REAL_BASH" --version | head -n 1)"; fi
-	echo "pi_vfs_test_kernel=${kernel:-unset}"
+	echo "omp_vfs_test_kernel=${kernel:-unset}"
 } > "$meta"
 fail() {
 	echo "note=$*" >> "$meta"
 	echo "::error::$*"
 	exit 1
 }
-[ -n "$kernel" ] || fail "no kernel name for platform $PC_PLATFORM, so pi-shell's FIFO read-open test would check nothing"
+[ -n "$kernel" ] || fail "no kernel name for platform $PC_PLATFORM, so omp-shell's FIFO read-open test would check nothing"
 
 archive=$PC/archive/$PC_TREE.tar.zst
 [ -s "$archive" ] || fail "no archive of $PC_TREE: its build failed or did not run"
@@ -72,7 +74,7 @@ as_who() {
 if [ "$PC_WHO" = root ]; then
 	echo "uid=$(sudo id -u)" >> "$meta"
 else
-	echo "uid=$(id -u 2> /dev/null || echo "$USERNAME")" >> "$meta"
+	echo "uid=$(id -u)" >> "$meta"
 fi
 
 # The archive goes back where it was built ($PC/out/target), and the source at $PC/tree: the
@@ -98,8 +100,7 @@ junit=$PC/tree/target/nextest/platform-checks/junit.xml
 as_who rm -f "$junit"
 # The leg's deadline. nextest's global-timeout restarts with each stress repeat, so it cannot
 # bound a leg: a watchdog sends nextest SIGTERM 325 minutes in, and nextest stops its tests and
-# still writes its JUnit report before the job's limit (345 minutes) would kill it. (On
-# Windows the signal ends nextest at once, with no report; the leg then reads UNKNOWN.)
+# still writes its JUnit report before the job's limit (345 minutes) would kill it.
 fired=$PC/deadline-fired
 rm -f "$fired"
 s=$(date +%s)

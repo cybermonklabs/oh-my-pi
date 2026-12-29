@@ -18,24 +18,25 @@ A successful call is not memoized by JS. Repeated calls rely on `openNativeAddon
 - package version (the expected addon release, subject to the pre-sentinel compatibility exception below);
 - package-local `nativeDir` and the directory of `process.execPath`;
 - `nativesDir`: the natives directory, `getNativesDir()` from `native/natives-dir.js` ([The natives directory](#the-natives-directory));
-- `versionedDir`, this process's addon cache directory: `<nativesDir>/<packageVersion>-<digest prefix>`, where the digest prefix is the first 12 hex digits of the `digest` the addons carry from their build: the embedded manifest's for a compiled binary, the leaf package's `nativeAddons` for a Windows install that stages. Otherwise `<nativesDir>/<packageVersion>`, which only a compiled binary with no embedded addon probes;
+- `versionedDir`: `<nativesDir>/<packageVersion>`, with compiled builds isolated below it in `embedded-<sha256>/`; Windows installs stage in `<nativesDir>/<packageVersion>-<first 12 hex digits of the leaf digest>`.
 - legacy compiled-binary directory: `%LOCALAPPDATA%/omp` (or `~/AppData/Local/omp`) on Windows, `~/.local/bin` elsewhere;
-- workspace/install/compiled mode, optional leaf directory, Windows staging policy, CPU variant, filenames, and ordered candidates.
+- workspace/install/compiled mode, optional leaf directory, Windows staging policy, the single `addonFilename` (`pi_natives.<platformTag>.node`), `selectedVariant` (the CPU variant of a compiled binary that embeds a modern addon, null for every other load), and ordered candidates.
 
-Compiled mode is true when a populated embedded manifest exists, `PI_COMPILED` is set, or `import.meta.url` contains a Bun embedded marker (`$bunfs`, `~BUN`, or `%7EBUN`). A non-compiled `nativeDir` outside a `node_modules` path is a workspace load. Windows path classification is case-insensitive; other platforms use case-sensitive path matching.
+Compiled mode is true when a populated embedded manifest exists, `PI_COMPILED` is set, or `import.meta.url` contains a Bun embedded marker (`$bunfs`, `~BUN`, or `%7EBUN`). A non-compiled load is a workspace load when `nativeDir` is outside a `node_modules` path and the core manifest declares no platform leaf in `optionalDependencies`. A release copied into bun's install cache declares its leaf, so it is an installed package even though its path has no `node_modules` segment. Windows path classification is case-insensitive; other platforms use case-sensitive path matching.
 
 ## The natives directory
 
-- **Who names it:** `getNativesDir()` from `native/natives-dir.js` (`@oh-my-pi/pi-natives/natives-dir`). pi-utils' `getNativesDir()` calls the same function, so the grammar directory the addon loads from is the one the agent installs into.
-- **The rule:** `PI_NATIVES_DIR` (trimmed, `~`-expanded, and normalized; empty or relative values are ignored), then `<OMP_DOWNLOAD_ROOT>/natives`, then on Linux and macOS `$XDG_CACHE_HOME/omp/natives` when `$XDG_CACHE_HOME/omp` exists, otherwise `<OMP_CONFIG_ROOT or ~/<PI_CONFIG_DIR or .omp>>/natives`. It never depends on the profile: the loader fixes the addon's grammar directory once, at load, and the profile can change later.
-- **One answer per process:** the first call resolves it (pi-utils' `env.ts` makes that call before it applies `.env` files, in every omp process), and every later call returns that answer. Worker threads inherit it through their environment data (`setEnvironmentData`), which stays in the process: no child process and no command is given it. A directory variable that changes later, as one a `.env` file sets does, moves nothing, so the loader never loads a second copy of the addon from another directory.
-- **`.env` files:** omp's own `.env` loading never applies a `.env` file's `PI_NATIVES_DIR` or `__PI_NATIVES_DIR_HANDOFF`. A compiled omp has Bun's own `.env` loading off. A non-compiled omp (the npm package's `omp` script, `bun src/cli.ts`) resolves its natives directory with the values Bun's own `.env` loading gave it before omp ran; on Linux the `PI_NATIVES_DIR` that commands get (`setLaunchNativesDir`) is read from the environment the process was started with (`/proc/self/environ`), which lacks them. The exception is a process the test preload ran in (`PI_TEST_RUNTIME=1` in its environment and not in the one it was started with: every thread of a direct `bun test`, whatever its entry or `NODE_ENV`), which takes the value the preload left; a child a test starts was started with the mark and reads its launch environment. Its subprocess workers and launch broker run with `bun --no-env-file` (`resolveWorkerSpawnCmd`), so they start with the environment omp gives them, wherever they start.
-- **Commands and other programs:** `PI_NATIVES_DIR` in the environment is left as it is. The commands the agent runs (`filterChildShellEnv`) and the commands and services the launch broker runs (`managedDaemonEnv`: the broker's environment as a command's, with the spec over it, so no project `.env` value reaches a service) get it as omp was started with it, or none. The programs started from the whole environment (the debugger's adapter and debuggee, MCP stdio servers, language servers, the JS eval kernel's programs) get it as `process.env` holds it: as omp was started with it, or, in a non-compiled omp, the value Bun's own `.env` loading gave it. Each of them, and an omp it starts with its own `HOME`, resolves its own directory.
-- **omp's own children, through the handoff:** omp's children that are omp take the answer from the private `__PI_NATIVES_DIR_HANDOFF` entry instead: its subprocess workers (`workerEnvFromParent`), the launch broker (`brokerEnvFromParent`), and the omp daemons the broker runs (their spec carries it, `ompDaemonSpecEnv`, and the broker re-issues it). The entry records the child's values of the rule's inputs (the five variables and the home directory's, which the rule reads through one function) and the pid and start time of the process that starts the child.
-- **Who takes a handoff:** a process takes it only when its inputs are the recorded ones and the recorded process is its parent or no longer runs (it exited, and the child was re-parented); a recorded parent that still runs started some other process, and an entry that names no parent is none. On Linux a zombie (`/proc/<pid>/stat` state `Z`, exited but not yet waited for) or a dead process (`X`) no longer runs, and a pid with another start time names another process; elsewhere only `kill(pid, 0)` tells, and a zombie counts as running, so a child re-parented while its old parent is unreaped resolves for itself.
-- **A handoff in commands:** the first call removes the entry from `process.env`. A spawn with no `env` and the bash tool's native shell start from the process's startup environment, where it remains, so in a process started with one `filterChildShellEnv` gives commands an empty entry (an empty entry is none), and elsewhere none (`startedWithNativesDirHandoff()`, which worker threads learn through their environment data). A program omp starts with no `env` keeps the entry: the parent check refuses it while the recorded parent runs, so a program a worker starts that way after the session has exited takes the session's directory.
+- **Shared resolver:** the loader and pi-utils call `getNativesDir()` from `@oh-my-pi/pi-natives/natives-dir`, so installed grammars and the addon's existing `__ompSetGrammarDir` agree.
+- **Precedence:** `PI_NATIVES_DIR`, then `<OMP_DOWNLOAD_ROOT>/natives`, then on Linux/macOS `$XDG_CACHE_HOME/omp/natives` when `$XDG_CACHE_HOME/omp` exists, then `<OMP_CONFIG_ROOT or ~/<PI_CONFIG_DIR or .omp>>/natives`. Absolute overrides are trimmed, `~`-expanded and normalized; empty or relative overrides are ignored. This uses the same profile-independent base-root policy as `DirResolver.baseRootSubdir`, never a profile or agent-directory path.
+- **Process lifetime:** the first call freezes the answer. Worker threads inherit it through `node:worker_threads` environment data; it does not become an environment override for commands. pi-utils resolves before applying dotenv, and ignores dotenv `PI_NATIVES_DIR` and `__PI_NATIVES_DIR_HANDOFF`.
+- **Bun startup:** Bun can apply its own dotenv before source/npm omp starts. Compiled binaries disable that loading. `resolveWorkerSpawnCmd` passes `--no-env-file` to noncompiled workers and the shared daemon, including workers started after a cwd change; compiled commands and `sameBuild` executable pinning remain unchanged.
+- **Launch environment:** ordinary commands retain launch `PI_NATIVES_DIR`, or none, not omp's frozen answer. Linux reads the original exec environment from `/proc/self/environ`; other platforms use a snapshot when `--no-env-file` made it authoritative. When the test preload ran in this process (`PI_TEST_RUNTIME=1` now but not at exec), commands use the scrubbed value, not the developer's procfs value. A child launched by a test with that marker already present uses its own launch environment.
+- **Ordinary children:** shell commands and services use `filterChildShellEnv`; language servers, MCP servers, browser processes and build tools use complete client environments without a private handoff (`commandEnvFromParent`). Explicit environment overlays retain precedence. The unified daemon never merges its own environment into these child environments.
+- **omp children:** workers (`workerEnvFromParent`) and the shared daemon (`daemonEnvFromParent`) receive the private handoff. The unified daemon reissues only a supplied omp-worker handoff through `managedChildEnv`, with its own pid as the actual spawning parent. Blob, LSP, prediction, disassembly and relay ownership stay in the unified daemon rather than separate feature daemons. Re-exec reissues the consumed handoff for the unchanged pid and parent.
+- **Handoff validation:** the child checks every directory-rule input, including HOME/USERPROFILE, and the recorded parent's pid and Linux start time. A different live parent refuses it. A re-parented child accepts it when its recorded parent exited; Linux zombie/dead states and a reused pid with another start time also count as exited. Elsewhere `kill(pid, 0)` cannot distinguish an unreaped zombie, so the child resolves for itself until that parent disappears.
+- **No handoff in commands:** the first resolution consumes the environment entry. The native shell and a spawn with no explicit environment can still see the process's original C environment, so `filterChildShellEnv` overrides it with an empty entry in processes started with a handoff. An empty entry is no handoff. A program spawned without an explicit environment can retain the original entry; the parent check rejects it while the recorded parent lives, but cannot distinguish it from an intended orphan after that parent exits.
 
-## Platforms and variants
+## Platforms and filenames
 
 Supported publish tags are:
 
@@ -48,69 +49,72 @@ Supported publish tags are:
 
 An unsupported tag is reported only after probing candidates.
 
-For x64, `PI_NATIVE_VARIANT=modern|baseline` wins. Invalid values are ignored. Otherwise the private inherited `__PI_NATIVE_VARIANT_CACHE` result is used when valid; only then does the loader detect AVX2:
+x64 addons are built for the x86-64-v2 floor; hot paths pick AVX2 and newer extensions at runtime through CPU-feature detection inside the addon. The one exception is the linux-x64 release binary: it also embeds `pi_natives.linux-x64-modern.node`, built for x86-64-v3 (AVX2), and chooses between its two addons when it starts ([CPU variant of the linux-x64 binary](#cpu-variant-of-the-linux-x64-binary)).
 
-- Linux reads `/proc/cpuinfo`.
-- macOS tries `/usr/sbin/sysctl` and then `sysctl`, querying `machdep.cpu.leaf7_features` and `machdep.cpu.features`.
-- Windows under Bun first calls `kernel32.dll!IsProcessorFeaturePresent(40)` through `bun:ffi`. If FFI is unavailable, it tries non-interactive `pwsh.exe`, then `powershell.exe`, for `System.Runtime.Intrinsics.X86.Avx2`; absent/failed probes select baseline.
-
-Detection uses `Bun.spawnSync` when available, then falls back to `node:child_process`. A detected result is written to the private cache environment entry so later workers/children inherit the same decision. Non-x64 does not use or populate a variant.
-
-`getAddonFilenames()` returns:
-
-| Runtime selection    | Ordered filenames                                                                         |
-| -------------------- | ----------------------------------------------------------------------------------------- |
-| modern x64           | `pi_natives.<tag>-modern.node`, `pi_natives.<tag>-baseline.node`, `pi_natives.<tag>.node` |
-| baseline x64         | `pi_natives.<tag>-baseline.node`, `pi_natives.<tag>.node`                                 |
-| non-x64 / no variant | `pi_natives.<tag>.node`                                                                   |
+Workspace loads, package installs, Windows staging and every compiled binary that embeds one addon load one file, `addonFilename = pi_natives.<tag>.node`.
 
 ## Candidate ordering
 
-`resolveLoaderCandidates()` de-duplicates paths while retaining first occurrence.
+`resolveLoaderCandidates({ addonFilename, ... })` returns one `addonFilename` path per directory, de-duplicated while retaining first occurrence.
 
 ### Installed, non-compiled package
 
-1. Every selected filename in `@oh-my-pi/pi-natives-<tag>`.
-2. For each filename, package-local `nativeDir`, then the executable directory.
+1. The leaf package `@oh-my-pi/pi-natives-<tag>`.
+2. Package-local `nativeDir`, then the executable directory.
 
-The platform leaf wins over a stale core artifact. Workspace loads deliberately skip leaf resolution.
+The platform leaf wins over a stale core artifact. Workspace loads deliberately skip leaf resolution. The leaf is found with `require.resolve`; when that misses (a release copied into bun's install cache, where the leaf is a version-pinned sibling `pi-natives-<tag>@<version>@@@N` of the core package), the loader takes the sibling `pi-natives-<tag>` directory in the core package's scope directory that holds `addonFilename`, matching the running version (`pi-natives-<tag>@<version>@@@N`, or the bare `pi-natives-<tag>`).
 
 ### Windows `node_modules` staging
 
 When the platform is Windows, the runtime is non-compiled, `nativeDir` contains a `node_modules` segment, and the platform leaf package records its addons (`nativeAddons` in its `package.json`, see [the leaf package's addon list](#the-leaf-packages-addon-list)):
 
-1. Every selected filename in `versionedDir`.
-2. Leaf-package candidates.
-3. Package-local and executable candidates.
+1. The staged copy in `versionedDir`.
+2. The leaf package.
+3. Package-local `nativeDir`, then the executable directory.
 
-Before probing, `maybeStageNodeModulesAddon()` marks `versionedDir` used and copies each selected filename the leaf records into it. A copy already there with the recorded size is reused; any other is read from the leaf, checked against the recorded size and `sha256`, and written as extraction writes (below). `versionedDir` is named by the leaf's digest, so two installs of one release with different addons never share a staged copy. This keeps the loaded DLL handle away from the package-manager copy that an update must replace. Directory, read, check and write failures are recorded and normal probing continues. A leaf that records no addons is not staged: its addons load from where they are installed, never from a directory another install could have filled.
+Before probing, `maybeStageNodeModulesAddon()` marks `versionedDir` used and stages the selected platform addon from its leaf package. A regular cached copy of the declared size is reused; otherwise its bytes are checked against the recorded size and SHA-256 and published durably. A complete cached copy remains usable if its directory cannot be touched. Staging failures are recorded and normal candidate probing continues. A leaf without valid addon metadata loads from its installed location, never another install's shared cache.
 
 #### The leaf package's addon list
 
-`scripts/gen-npm-packages.ts` writes `nativeAddons` into each leaf's `package.json` when it generates the package: `files[]` with each addon's `filename`, `size` and `sha256`, and `digest`, the SHA-256 over every `filename` and `sha256`, computed as the embedded manifest's is (`addonSetDigest()` in `scripts/embed-native.ts`). The loader reads it and never hashes an addon to name the directory. A list in another shape (a digest or an addon SHA-256 that is not 64 hex digits, an entry without a string `filename` or a whole-number `size`) counts as no list: the leaf is loaded where it is installed, and the start never fails on it.
+`scripts/gen-npm-packages.ts` records `nativeAddons.files[]` (`filename`, whole-number `size`, `sha256`) and a `digest` in the leaf manifest. `addonSetDigest()` computes SHA-256 over each `<filename>\0<sha256>\n` in order at package-build time. The first 12 digest digits name the staging directory; startup does not hash an addon merely to name it. Malformed metadata counts as no list.
 
 ### Compiled runtime
 
-1. For each filename, `versionedDir`, then the legacy user-data directory.
-2. For each filename, package-local `nativeDir`, then the executable directory.
+1. `versionedDir`, then the legacy user-data directory.
+2. Package-local `nativeDir`, then the executable directory.
 
-A successfully selected embedded candidate is prepended. Windows staging is disabled in compiled mode.
+A successfully extracted embedded addon is prepended (for a binary that chose its modern addon, the modern addon's path and then its fallback's); when the binary embeds an addon for this platform and version, the unhashed `versionedDir/<addonFilename>` path is dropped, because older builds of the same version may have written it. Windows staging is disabled in compiled mode.
+
+### CPU variant of the linux-x64 binary
+
+Only a compiled binary whose manifest has `modern` resolves a variant (`selectCpuVariant`):
+
+1. In a worker thread, the variant the thread that started it chose before constructing it. Each thread that resolves a variant puts it in its worker environment data (`setEnvironmentData`), and a worker gets a copy of that data when it is constructed, even when it is given an environment of its own, which can omit both variables below.
+2. Else `PI_NATIVE_VARIANT=modern` or `PI_NATIVE_VARIANT=baseline`, which is never cached.
+3. Else the private `__PI_NATIVE_VARIANT_CACHE`, which the first context that detected the CPU wrote to `process.env`, so the child processes it starts select the same variant without reading `/proc/cpuinfo` again.
+4. Else `modern` when `/proc/cpuinfo` lists `avx2` (`cpuinfoHasAvx2`), `baseline` otherwise.
+
+Other values of any of them are ignored. With `modern`, the loader extracts and tries `pi_natives.linux-x64-modern.node` first; when it fails to extract or to load, the loader extracts the x86-64-v2 `file` and tries it next, so a start that loads the modern addon writes one file. With `baseline`, only `file` is extracted and tried. A start that fails names the variant: `Failed to load pi_natives native addon for linux-x64 (modern)`.
+
+The handoff carries the chosen variant, not the addon that loaded, so threads and processes of one start can still load different addons:
+
+- A worker constructed before its starting thread chose gets no later update, and resolves for itself.
+- Each thread falls back on its own: after the modern addon fails to load in one thread, a worker that took `modern` still tries the modern addon first.
+- A worker given an environment of its own that omits `__PI_NATIVE_VARIANT_CACHE` writes none when it takes its starting thread's variant, so a child process it starts from that environment resolves for itself.
+
+Neither variable is checked against the CPU. Under `PI_NATIVE_VARIANT=modern`, or a cached `modern`, a CPU without AVX2 loads the modern addon anyway, and the process ends with an illegal instruction (`SIGILL`) once it runs x86-64-v3 code. The fallback cannot catch that: it handles errors that extraction or `dlopen` throws, and the signal is no JavaScript error.
 
 ## Embedded manifest and extraction
 
 `embedded-addon.js` is always `embeddedAddon = null` on disk, including the published core. Standalone binary builds replace it in memory with a manifest from `scripts/embed-native.ts` containing:
 
 - `platformTag` and package `version`;
-- `digest`, the SHA-256 over every file's `filename` and `sha256`: the build's identity, computed when the binary is built;
-- `files[]` with `variant`, basename-only `filename`, decompressed `size`, the decompressed addon's `sha256`, and `zstdPath`, the embedded `<filename>.zst` zstd frame holding that addon.
+- `file`: a basename-only `filename`, decompressed `size`, build-time `sha256`, and the embedded zstd frame's `zstdPath`;
+- in the linux-x64 release only, `modern`: the same fields for `pi_natives.linux-x64-modern.node`, the x86-64-v3 addon. `embeddedAddonFiles({ modern: true })` refuses to build without that file.
 
-Extraction runs only for compiled mode with matching platform and version and a selectable file. Selection is:
+Extraction runs only when compiled mode, platform and version match. `extractEmbeddedAddon({ file, targetDir })` writes to `<versionedDir>/embedded-<sha256>/<filename>`, keeping same-size builds of one release, and a build's two addons, apart. Unsafe filenames or SHA-256 values are rejected.
 
-- non-x64: `default`, then first file;
-- modern x64: `modern`, then `baseline`;
-- baseline x64: `baseline` only.
-
-Every build of a release carries the same version, and two builds' addons can have the same size, so neither decides whether a cached file is this build's. Each build extracts into its own `versionedDir`, named by its digest, and only ever reads files it wrote there. The loader creates `versionedDir` and rejects any manifest filename that is not a bare basename. Each manifest file that is already a regular file with the declared size is reused: the loader puts a file in this directory only by renaming a copy whose SHA-256 it checked, so the size shows the file is whole without reading it at every start. Every other file is decompressed from its zstd frame, checked against the declared size and `sha256`, and written to a temporary file that is synced to disk, renamed into place, and followed by a sync of the directory (not on Windows, which cannot open a directory; a directory sync that fails is ignored, since the file is already whole and in place). A crash therefore never leaves a file of the right size with missing bytes. The temporary file's name carries the process id and a random UUID, so worker threads of one process never share one. A write that finds its directory gone, because cleanup in another process claimed it at that moment (below), makes the directory again and writes once more. Unreadable frames, corrupt frames, size mismatches, and digest mismatches are errors, and nothing is written for them. A same-size file changed in place after extraction is not detected.
+A regular file of the declared size in this build's private directory is reused without re-reading its bytes. Otherwise the loader decompresses the frame, verifies size and SHA-256, writes a unique temporary file, syncs it before rename, and syncs the containing directory where supported (not Windows). A crash cannot publish an unsynced partial copy. Concurrent publication of the same complete build is accepted, and an existing complete copy remains usable on a read-only or foreign-owned cache. A write whose directory was claimed recreates it and writes once more. Unreadable/corrupt frames and size/digest mismatches publish no addon; same-size changes made after publication are not detected.
 
 Extraction errors are accumulated; the loader continues to ordinary candidates.
 
@@ -119,7 +123,7 @@ Extraction errors are accumulated; the loader continues to ordinary candidates.
 For each candidate:
 
 1. Emit a startup marker when enabled.
-2. Open `candidate` with `openNativeAddon`, which calls `process.dlopen` once per path. Bun's `require` cannot load a module from a path that contains `?`, which a `HOME`, `PI_NATIVES_DIR` or install directory can hold; `dlopen` takes the path as it is. A failed open records `dlopen`'s reason for the candidate, caches nothing, and the next candidate is tried.
+2. Open `candidate` with `openNativeAddon`, which calls `process.dlopen` once per successfully opened path. Bun's `require` cannot load a module from a path that contains `?`, which a `HOME`, `PI_NATIVES_DIR` or install directory can hold; `dlopen` takes the path as it is. A failed open caches nothing. Only this build's exact embedded or staged cache candidate can be restored and retried, once, on `ERR_DLOPEN_FAILED` or `MODULE_NOT_FOUND`, even if cleanup already put the file back. Ordinary candidates and unrelated errors are never retried; a persistent failure records the retry's reason before the next candidate is tried.
 3. Unless this is workspace development, require `__piNativesBuildVersion()` to return the package version. The build pipeline writes that version into a fixed 64-byte slot (`PI_NATIVES_VERSION_STAMP:<version>` + NUL padding) after linking (`scripts/stamp-native-version.ts`, called from every `scripts/bazel-natives.ts` install, the local cargo build, and the Nix package build), so a release bump edits no Rust input. Addons published before the stamp expose a per-release `__piNativesV<version_with_underscores>` export instead; those are still read as their release for diagnosis.
 4. Call `__ompInstallTokioRuntime()` if the addon provides it.
 5. Best-effort remove the addon cache directories no omp process has used for a day, other than `versionedDir`.
@@ -131,7 +135,7 @@ Workspace development skips the version check entirely, so a checkout that pulle
 
 Rust module initialization installs crash diagnostics but does not spawn runtime threads under the dynamic-loader lock. The optional post-load hook installs bounded Windows Tokio and Rayon pools. It is best-effort; older addons or hook failures fall back to napi-rs behavior. Set `PI_DEBUG_STARTUP` to emit synchronous `[startup]` markers to stderr, including hook success/failure.
 
-Cache cleanup ignores read/delete failures. It considers only directories named `<major.minor.patch>` or `<major.minor.patch>-<12 hex digits>`, whatever their version, never `versionedDir`, and removes those whose mtime is more than a day old. Every start marks the directory it loads from as used: `prepareNativeVersionDir()` refreshes the mtime before extraction and at every staging start, reused copy or not. Because a start can mark a directory used just after cleanup read its time, cleanup first renames a stale directory to a private name (`.<name>.removing.<pid>.<uuid>`, which no start reaches), reads its time again, and renames it back when a start marked it meanwhile; only a directory still stale is removed. For the moment between the two renames the directory's path does not exist. A start that extracts then makes it again and writes once more (above). A start whose load of a file in its own `versionedDir` fails because the file was not there, after the check that found it there, loads it once more: from the directory cleanup has renamed back, or, if it has not, after extracting or staging the file again, so the start does not fail. The loader tries each candidate path once, so this retry is the only second load of a path. Private names a cleanup left when it stopped half-way are removed once they too are a day old. Two builds run in turn therefore keep one extracted addon each instead of extracting one at every switch, a directory a concurrent start is populating survives, and a build nobody has started for a day loses its directory and extracts again if it starts. Cleanup preserves `grammars`, prerelease and other names, and ordinary files.
+Cleanup ignores filesystem/probe failures and runs on the main thread. It considers version directories (`<major.minor.patch>` or `<major.minor.patch>-<12 hex digits>`) and sibling `embedded-<sha256>` builds idle for a day, regardless of version, but never this process's active directory or a directory the kernel reports in use. Linux inspects readable `/proc/<pid>/maps`; macOS keeps any holder and treats failed `lsof` probes as in use. Uninspectable processes on Linux cannot protect a directory. Starts touch their version and build directories before extraction or staging, even when reusing a copy. Cleanup claims a stale directory by renaming it to `.<name>.removing.<pid>.<uuid>`, rechecks its time and holders, and restores it if another start used it meanwhile. Interrupted claims receive the same retention policy. If a claim briefly removes this build's candidate between its cache check and dlopen, the loader restores and retries that candidate once; unrelated candidates are never retried. Two builds run in turn keep one copy each, and a build that embeds a modern addon keeps the directories of both its addons, whichever of the two the start loaded. `grammars`, prerelease/non-cache names and ordinary files remain.
 
 ## Workspace addons built from other Rust sources
 
@@ -139,7 +143,7 @@ A release difference is not the only way a workspace addon goes stale: an addon 
 
 - **What the sources are:** the source files the build had, listed in the record. They come from the build's roots: for a Cargo build (`CARGO_SOURCE_ROOTS`) `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `.cargo/` and `crates/`; for a Bazel build (`BAZEL_SOURCE_ROOTS`) those, plus the root `BUILD.bazel`, `MODULE.bazel`, `.bazelrc`, `.bazelversion`, `.bazelignore` and `bazel/` (each crate's `BUILD.bazel` is under `crates/`). `MODULE.bazel.lock` is left out: a build rewrites it after `MODULE.bazel` changes, and it follows from `MODULE.bazel`. In a repository whose top level is the tree (`git rev-parse --show-toplevel`), the build lists the files git tracks or would track (`git ls-files --cached --others --exclude-standard`), so gitignored files (tool caches, `__pycache__`) are not sources. Elsewhere (a Docker build context, a tree with no `.git` of its own inside another repository), or when git fails in the repository, it runs the same listing against a throwaway repository, as the Dockerfile's key step does, so the tree's `.gitignore` files still apply, `target` directories are left out and every listed file counts as tracked; only when that fails too, or git cannot run at all, does it list every file, skipping `target` directories and names starting with a dot. A symbolic link is recorded as a link, by its target path, and never followed, so a link loop or a link out of the checkout neither fails the build nor brings in other files.
 - **Inputs no listed file names:** a build also takes in files no source file declares. The record covers the two ways it does:
-  - a directory a build script scans (`crates/pi-shell/build.rs` compiles every `src/minimizer/defs/*.toml`): the directories each listed `BUILD.bazel` gives its `cargo_build_script` through a `glob()` (its first list or `include = […]`, with its `exclude = […]`), which Bazel requires for a build script to see a file and which Cargo's `rerun-if-changed` matches. The record keeps each glob's patterns and lists the files in that directory they match, gitignored or not, as Bazel gives them to the build script: `*` and `?` within one path segment (a leading dot included), `**` across segments, `exclude` honoured; links are entries, never followed. It keeps the state of the directory and of the directories below it: each one's modification time, change time and inode, so a file added there is seen also when the directory's modification time is put back. A start where one differs lists that directory again, and a matched file added or removed there, gitignored or not, means other sources; a file the globs do not match (a README, a file in a subdirectory a non-recursive glob does not reach, an editor's swap file) changes nothing. A start where all match lists nothing.
+  - a directory a build script scans (`crates/shell/build.rs` compiles every `src/minimizer/defs/*.toml`): the directories each listed `BUILD.bazel` gives its `cargo_build_script` through a `glob()` (its first list or `include = […]`, with its `exclude = […]`), which Bazel requires for a build script to see a file and which Cargo's `rerun-if-changed` matches. The record keeps each glob's patterns and lists the files in that directory they match, gitignored or not, as Bazel gives them to the build script: `*` and `?` within one path segment (a leading dot included), `**` across segments, `exclude` honoured; links are entries, never followed. It keeps the state of the directory and of the directories below it: each one's modification time, change time and inode, so a file added there is seen also when the directory's modification time is put back. A start where one differs lists that directory again, and a matched file added or removed there, gitignored or not, means other sources; a file the globs do not match (a README, a file in a subdirectory a non-recursive glob does not reach, an editor's swap file) changes nothing. A start where all match lists nothing.
   - a `build.rs` Cargo finds by itself in a package's directory: the record notes which package directories (those with a listed `Cargo.toml`) have one, and a start where that differs means other sources.
 
   Any other file added after the build (an editor backup such as `lib.rs~`, a merge leftover, a new integration test, a snapshot draft) changes nothing, and a new module the addon compiles is seen through the listed file that declares it (`mod`, `include!`). A record listing a path outside the checkout is not judged.
@@ -155,7 +159,7 @@ A release difference is not the only way a workspace addon goes stale: an addon 
 If no candidate succeeds:
 
 - an unsupported tag throws `Unsupported platform: <tag>`, the supported list, and issue guidance;
-- a supported tag throws `Failed to load pi_natives native addon for <tag>` (including the x64 variant), followed by every candidate/preparation error and mode-specific help.
+- a supported tag throws `Failed to load pi_natives native addon for <platformTag>`, followed by every candidate/preparation error and mode-specific help.
 
 Compiled help lists expected cache paths, suggests deleting the versioned directory, and prints release-download `curl` commands. Installed-package help suggests reinstalling, the local host build (`bun --cwd=packages/natives run build`), and explicit `scripts/bazel-natives.ts <target> --dest packages/natives/native` builds.
 
@@ -164,7 +168,7 @@ Compiled help lists expected cache paths, suggests deleting the versioned direct
 ```text
 entrypoint evaluates or lazy wrapper is invoked
   -> initialize loader context
-  -> extract matching embedded addons, if any
+  -> extract the matching embedded addon, if any
   -> otherwise stage Windows node_modules addon, if applicable
   -> open candidates in deterministic order (process.dlopen, once per path)
        -> validate release stamp outside workspace development

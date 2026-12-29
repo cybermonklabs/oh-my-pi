@@ -8,13 +8,15 @@
  * (installed at UI init), file-mutation fallbacks (installed at runner init),
  * custom message renderers, assistant reply renderers and link schemes (the
  * first frame replays the transcript with them, and the schemes reach the
- * markdown renderer at UI init), or a `resources_discover` handler (the startup
+ * markdown renderer at UI init), a `resources_discover` handler (the startup
  * pass folds its skill, prompt and theme directories into the session before
- * the first prompt; a late bind replays only `session_start`). Each load records
- * that verdict in agent.db, keyed by the module's resolved path and
- * fingerprinted by its size and mtime. A source with no verdict for its current
- * fingerprint loads eagerly and records one, so a changed module is never
- * deferred on stale knowledge.
+ * the first prompt), or the todo
+ * backend `todo.backend` selects (a resumed session's list goes to it at
+ * `session_start`; an extension whose backends are all unselected may defer).
+ * Each load records that verdict in agent.db, keyed by the module's resolved
+ * path and fingerprinted by its size and mtime. A source with no verdict for
+ * its current fingerprint loads eagerly and records one, so a changed module is
+ * never deferred on stale knowledge.
  */
 import * as fs from "node:fs/promises";
 import { isRecord, logger } from "@oh-my-pi/pi-utils";
@@ -24,12 +26,14 @@ import type { Extension, ExtensionPathEntry } from "./types";
 
 // Bumped whenever canBindAfterStartup counts a new registration, so verdicts recorded without it
 // are not trusted.
-const CACHE_PREFIX = "extension_startup:v3:";
+const CACHE_PREFIX = "extension_startup:v4:";
 const CACHE_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 
 interface StartupVerdict {
 	fingerprint: string;
 	deferrable: boolean;
+	/** Todo backend ids the extension registered: selecting one keeps it eager. */
+	todoBackends: string[];
 }
 
 /** Discovered extension entries split by whether they must bind before the session is created. */
@@ -52,16 +56,26 @@ function readVerdict(storage: AgentStorageApi, resolvedPath: string): StartupVer
 	if (!raw) return undefined;
 	try {
 		const parsed: unknown = JSON.parse(raw);
-		if (!isRecord(parsed) || typeof parsed.fingerprint !== "string" || typeof parsed.deferrable !== "boolean") {
+		if (
+			!isRecord(parsed) ||
+			typeof parsed.fingerprint !== "string" ||
+			typeof parsed.deferrable !== "boolean" ||
+			!Array.isArray(parsed.todoBackends) ||
+			!parsed.todoBackends.every(id => typeof id === "string")
+		) {
 			return undefined;
 		}
-		return { fingerprint: parsed.fingerprint, deferrable: parsed.deferrable };
+		return { fingerprint: parsed.fingerprint, deferrable: parsed.deferrable, todoBackends: parsed.todoBackends };
 	} catch {
 		return undefined;
 	}
 }
 
-/** Whether a bound extension registered nothing that has to exist before the first frame. */
+/**
+ * Whether a bound extension registered nothing that has to exist before the first frame. Todo
+ * backends are left out: whether one is needed depends on `todo.backend`, which
+ * {@link partitionStartupExtensions} checks against the recorded ids.
+ */
 export function canBindAfterStartup(extension: Extension): boolean {
 	return (
 		extension.registersProviders !== true &&
@@ -80,18 +94,19 @@ export function canBindAfterStartup(extension: Extension): boolean {
 /**
  * Split extension entries into those that must load before session creation and
  * those a recorded verdict for their current source proves safe to bind later.
- * Order within each list follows `entries`.
+ * A source registering the selected `todoBackend` stays eager. Order within each list follows `entries`.
  */
 export async function partitionStartupExtensions(
 	storage: AgentStorageApi,
 	entries: readonly ExtensionPathEntry[],
 	cwd: string,
+	todoBackend: string,
 ): Promise<StartupExtensionPartition> {
 	const deferrable = await Promise.all(
 		entries.map(async entry => {
 			const resolvedPath = resolvePath(entry.path, cwd);
 			const verdict = readVerdict(storage, resolvedPath);
-			if (!verdict?.deferrable) return false;
+			if (!verdict?.deferrable || verdict.todoBackends.includes(todoBackend)) return false;
 			return verdict.fingerprint === (await fingerprintSource(resolvedPath));
 		}),
 	);
@@ -113,7 +128,11 @@ export async function recordStartupVerdicts(storage: AgentStorageApi, extensions
 			if (extension.resolvedPath.startsWith("<inline")) return;
 			const fingerprint = await fingerprintSource(extension.resolvedPath);
 			if (fingerprint === undefined) return;
-			const verdict: StartupVerdict = { fingerprint, deferrable: canBindAfterStartup(extension) };
+			const verdict: StartupVerdict = {
+				fingerprint,
+				deferrable: canBindAfterStartup(extension),
+				todoBackends: [...(extension.todoBackends?.keys() ?? [])],
+			};
 			try {
 				storage.setCache(`${CACHE_PREFIX}${extension.resolvedPath}`, JSON.stringify(verdict), expiresAtSec);
 			} catch (error) {

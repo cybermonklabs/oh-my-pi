@@ -8,6 +8,7 @@ import { InternalUrlRouter } from "@oh-my-pi/pi-coding-agent/internal-urls";
 import { resetRegisteredArtifactDirsForTests } from "@oh-my-pi/pi-coding-agent/internal-urls/registry-helpers";
 import { IrcBus, type IrcBusApi } from "@oh-my-pi/pi-coding-agent/irc/bus";
 import { enqueueSend, executeSend } from "@oh-my-pi/pi-coding-agent/irc/messaging";
+import { sumSubagentTreeCost } from "@oh-my-pi/pi-coding-agent/modes/agent-hub-runtime";
 import { SessionFocusController } from "@oh-my-pi/pi-coding-agent/modes/controllers/session-focus-controller";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import {
@@ -24,6 +25,7 @@ import {
 import {
 	ensurePersistedRoster,
 	lookOnceMore,
+	noteRemoteWriterChange,
 	rosterRestorePending,
 	registerPersistedSubagents,
 	setRosterLookupWaitForTests,
@@ -34,6 +36,7 @@ import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { readSessionHeaderId } from "@oh-my-pi/pi-coding-agent/session/session-loader";
+import { CURRENT_SESSION_VERSION } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import {
 	FileSessionStorage,
@@ -42,11 +45,15 @@ import {
 	tryAcquireSessionLease,
 } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
+import { holdRemoteSession, releaseRemoteSession } from "@oh-my-pi/pi-coding-agent/thread/session-directory";
 import { WriteTool } from "@oh-my-pi/pi-coding-agent/tools/write";
-import type { IrcMessage } from "@oh-my-pi/pi-tui/tools/irc";
-import { TempDir, withTimeout } from "@oh-my-pi/pi-utils";
+import type { IrcMessage } from "@oh-my-pi/pi-coding-agent/irc/irc-types";
 import { getAgentTombstonePath } from "@oh-my-pi/pi-coding-agent/registry/agent-tombstone";
+import { TempDir, withTimeout } from "@oh-my-pi/pi-utils";
 import { SQL } from "bun";
+import { createAssistantMessage } from "../helpers/agent-session-setup";
+import { resourceText } from "../helpers/resource-text";
+import { toolSession } from "../helpers/ucodingagen7";
 
 /**
  * A session that only records what was delivered to it: these tests are about
@@ -58,8 +65,9 @@ interface FakeSession {
 }
 
 /**
- * A file storage whose directory loads can be held at a gate or made to fail
- * once: it holds a roster scan in place before the scan lists anything.
+ * A file storage whose refreshes can be held at a gate or made to fail once:
+ * a roster scan refreshes its storage first, so this holds the scan in place
+ * before it lists anything.
  */
 function gatedStorage() {
 	const storage: SessionStorage = new FileSessionStorage();
@@ -67,7 +75,7 @@ function gatedStorage() {
 	let open = () => {};
 	let failNext = false;
 	let onLoad = () => {};
-	storage.load = async () => {
+	storage.refresh = async () => {
 		onLoad();
 		await gate;
 		if (failNext) {
@@ -88,7 +96,7 @@ function gatedStorage() {
 		failNextLoad(): void {
 			failNext = true;
 		},
-		/** Resolves when a scan next loads a directory: it has started. */
+		/** Resolves when a scan next refreshes the storage: it has started. */
 		nextLoad(): Promise<void> {
 			const loaded = Promise.withResolvers<void>();
 			onLoad = () => {
@@ -410,6 +418,28 @@ describe("a session this process is running is not a revivable transcript", () =
 		expect(registry.get("Parked")).toMatchObject({ status: "parked", session: null, sessionFile: tree.parkedFile });
 	});
 
+	it("resolves the running session's transcript name to it for messages, hub focus and task resume", async () => {
+		using tempDir = TempDir.createSync("@omp-live-session-name-");
+		const tree = await buildTree(tempDir);
+		const main = await runLaneHere(tree.laneFile);
+		const before = await leaves(tree.laneFile);
+		await ensurePersistedRoster(registry, tree.laneFile);
+
+		// The name a peer, the Agent Hub and a `task` resume all resolve.
+		expect(registry.get("Lane")?.id).toBe(MAIN_AGENT_ID);
+		// `task` resume (runSubagentFollowUpTurn) and Agent Hub focus both start
+		// here, and answered `Unknown agent "Lane"` before this.
+		expect(await lifecycle.ensureLive("Lane")).toBe(main.session);
+		expect(revived).toEqual([]);
+		// Agent Hub focus: the running session is the view, so focusing the name
+		// it answers to returns to main instead of attaching a second view.
+		const focus = new SessionFocusController({} as InteractiveModeContext, registry, () => lifecycle);
+		await focus.focusAgent("Lane");
+		expect(focus.focusedAgentId).toBeUndefined();
+		// Nothing reopened the journal to get there.
+		expect(await leaves(tree.laneFile)).toBe(before);
+	});
+
 	it.each(["root", "nested", "held root storage"])(
 		"orders a differently named hard-link journal alias (%s)",
 		async placement => {
@@ -421,8 +451,8 @@ describe("a session this process is running is not a revivable transcript", () =
 			fs.mkdirSync(aliasDir, { recursive: true });
 			const aliasFile = path.join(aliasDir, "JournalLink.jsonl");
 			const unrelatedFile = path.join(tree.dir, "Unrelated.jsonl");
-			fs.linkSync(tree.laneFile, aliasFile);
 			fs.copyFileSync(tree.laneFile, unrelatedFile);
+			fs.linkSync(tree.laneFile, aliasFile);
 			expect(sessionJournalLiveness(aliasFile)).toBe("here");
 			registry.register({ id: "Sender", displayName: "Sender", kind: "sub", session: null });
 			registry.register({
@@ -434,7 +464,7 @@ describe("a session this process is running is not a revivable transcript", () =
 			});
 			const entered = Promise.withResolvers<void>();
 			const release = Promise.withResolvers<void>();
-			const storage = new FileSessionStorage();
+			const storage: SessionStorage = new FileSessionStorage();
 			const owner = await SessionManager.open(tree.rootFile, tree.dir, storage, {
 				suppressBreadcrumb: true,
 				throwIfMissing: true,
@@ -450,9 +480,12 @@ describe("a session this process is running is not a revivable transcript", () =
 						})
 					: undefined;
 			if (placement === "held root storage") {
+				// The climb to the root asks the store for a transcript above the tree, and the store does not answer.
+				const aboveRoot = `${tree.dir}.jsonl`;
 				const exists = storage.exists.bind(storage);
+				storage.isLoaded = file => file !== aboveRoot;
 				storage.exists = async file => {
-					if (file === `${tree.dir}.jsonl`) {
+					if (file === aboveRoot) {
 						entered.resolve();
 						await release.promise;
 					}
@@ -475,8 +508,9 @@ describe("a session this process is running is not a revivable transcript", () =
 			const submit = async (target: string, body: string) => {
 				const result = await write.execute(`message-${target}`, { path: `agent://${target}`, content: body });
 				const id = result.details?.message?.jobId;
-				const job = id === undefined ? undefined : jobs.getJob(id);
-				if (!job) throw new Error(`Missing accepted job for ${target}`);
+				if (!id) throw new Error(`Expected a job ID for ${target}`);
+				const job = jobs.getJob(id);
+				if (!job) throw new Error(`Missing accepted job ${id}`);
 				return job;
 			};
 			try {
@@ -485,7 +519,11 @@ describe("a session this process is running is not a revivable transcript", () =
 				expect(registry.get("JournalLink")).toBeUndefined();
 				await submit(MAIN_AGENT_ID, "second");
 				const other = await submit("Unrelated", "independent");
-				await withTimeout(other.promise, 1_000, "Unrelated delivery did not settle during the roster hold");
+				await withTimeout(
+					other.promise,
+					1_000,
+					"Unrelated delivery did not settle while the alias lookup was held",
+				);
 				expect(unrelated.delivered.map(message => message.body)).toEqual(["independent"]);
 				expect(live.delivered).toEqual([]);
 			} finally {
@@ -499,8 +537,8 @@ describe("a session this process is running is not a revivable transcript", () =
 		},
 	);
 
-	it.each(["basename", "hard link", "hard link with held storage"] as const)(
-		"orders a journal alias under an indexed-only root (%s)",
+	it.each(["basename", "hard link", "hard link with held storage", "hard link with failed storage"] as const)(
+		"orders a journal alias under an indexed root (%s)",
 		async naming => {
 			using tempDir = TempDir.createSync("@omp-virtual-message-root-");
 			const source = await buildTree(tempDir);
@@ -565,14 +603,18 @@ describe("a session this process is running is not a revivable transcript", () =
 				if (!job) throw new Error(`Missing accepted job for ${to}`);
 				return job;
 			};
+			let storageFails = naming === "hard link with failed storage";
 			let liveWriter: SessionManager | undefined;
 			try {
-				await storage.writeText(rootFile, await Bun.file(source.rootFile).text());
+				const rootText = await Bun.file(source.rootFile).text();
+				await storage.writeText(rootFile, rootText);
 				await storage.writeText(senderFile, await Bun.file(source.parkedFile).text());
 				const transcript = await Bun.file(source.laneFile).text();
 				await storage.writeText(aliasFile, transcript);
 				await Bun.write(journalFile, transcript);
 				if (aliasFile !== journalFile) fs.linkSync(journalFile, aliasFile);
+				// With the store out, only the local files can say where the tree's root is.
+				if (storageFails) await Bun.write(rootFile, rootText);
 				liveWriter = await SessionManager.open(journalFile, path.dirname(journalFile), new FileSessionStorage(), {
 					suppressBreadcrumb: true,
 					throwIfMissing: true,
@@ -580,14 +622,18 @@ describe("a session this process is running is not a revivable transcript", () =
 				liveWriter.claimForWriting();
 				expect(sessionJournalLiveness(aliasFile)).toBe("here");
 				expect(await storage.exists(rootFile)).toBe(true);
-				expect(fs.existsSync(rootFile)).toBe(false);
-				if (naming === "hard link with held storage") {
+				expect(fs.existsSync(rootFile)).toBe(storageFails);
+				if (naming === "hard link with held storage" || storageFails) {
 					fs.copyFileSync(journalFile, otherFile);
 					expect(sessionJournalLiveness(otherFile)).toBe("copy");
+					// A store that has not loaded the root is asked for it by its key.
 					const exists = storage.exists.bind(storage);
+					const isLoaded = storage.isLoaded.bind(storage);
+					storage.isLoaded = file => file !== rootFile && isLoaded(file);
 					storage.exists = async file => {
 						if (file === rootFile) {
 							lookupEntered.resolve();
+							if (storageFails) throw new Error("the session store is out");
 							await releaseLookup.promise;
 						}
 						return exists(file);
@@ -597,7 +643,7 @@ describe("a session this process is running is not a revivable transcript", () =
 				await entered.promise;
 				expect(registry.get(alias)).toBeUndefined();
 				submit(MAIN_AGENT_ID, "second");
-				if (naming === "hard link with held storage") {
+				if (naming === "hard link with held storage" || storageFails) {
 					await withTimeout(lookupEntered.promise, 1_000, "The candidate alias did not query the stored root");
 				}
 				await withTimeout(submit("Other", "independent").promise, 1_000, "Unrelated message did not settle");
@@ -606,6 +652,7 @@ describe("a session this process is running is not a revivable transcript", () =
 				expect(await withTimeout(compared.promise, 1_000, "The canonical journal was never compared")).toBe(true);
 				expect(live.delivered).toEqual([]);
 			} finally {
+				storageFails = false;
 				releaseLookup.resolve();
 				release.resolve();
 				await jobs.waitForAll();
@@ -620,28 +667,6 @@ describe("a session this process is running is not a revivable transcript", () =
 			expect(live.delivered.map(message => message.body)).toEqual(["first", "second"]);
 		},
 	);
-
-	it("resolves the running session's transcript name to it for messages, hub focus and task resume", async () => {
-		using tempDir = TempDir.createSync("@omp-live-session-name-");
-		const tree = await buildTree(tempDir);
-		const main = await runLaneHere(tree.laneFile);
-		const before = await leaves(tree.laneFile);
-		await ensurePersistedRoster(registry, tree.laneFile);
-
-		// The name a peer, the Agent Hub and a `task` resume all resolve.
-		expect(registry.get("Lane")?.id).toBe(MAIN_AGENT_ID);
-		// `task` resume (runSubagentFollowUpTurn) and Agent Hub focus both start
-		// here, and answered `Unknown agent "Lane"` before this.
-		expect(await lifecycle.ensureLive("Lane")).toBe(main.session);
-		expect(revived).toEqual([]);
-		// Agent Hub focus: the running session is the view, so focusing the name
-		// it answers to returns to main instead of attaching a second view.
-		const focus = new SessionFocusController({} as InteractiveModeContext, registry, () => lifecycle);
-		await focus.focusAgent("Lane");
-		expect(focus.focusedAgentId).toBeUndefined();
-		// Nothing reopened the journal to get there.
-		expect(await leaves(tree.laneFile)).toBe(before);
-	});
 
 	it("binds the transcript name to the session that adopted it through a session switch", async () => {
 		using tempDir = TempDir.createSync("@omp-live-session-switch-");
@@ -926,24 +951,57 @@ describe("a session this process is running is not a revivable transcript", () =
 		expect(revived).toEqual([]);
 	});
 
-	it("drops a parked ref it already holds once a session takes that journal", async () => {
+	it("drops a parked ref it already holds when a session takes that journal mid-scan", async () => {
 		using tempDir = TempDir.createSync("@omp-live-session-latch-race-");
 		const tree = await buildTree(tempDir);
-		// A scan with nothing running leaves `Lane` as a parked transcript, so
-		// the next full scan of the tree meets a ref it registered itself. A
-		// claim that landed before that scan reached `Lane` gives the name to
-		// the session running it.
 		await ensurePersistedRoster(registry, tree.rootFile);
-		expect(registry.get("Lane")).toMatchObject({ status: "parked", session: null });
+		const parked = registry.get("Lane");
+		expect(parked).toMatchObject({ status: "parked", session: null, sessionFile: tree.laneFile });
+		const manager = await SessionManager.open(tree.laneFile, path.dirname(tree.laneFile), new FileSessionStorage(), {
+			suppressBreadcrumb: true,
+			throwIfMissing: true,
+		});
+		openManagers.push(manager);
+		const main = makeFakeSession();
+		const get = registry.get.bind(registry);
+		let claimed = false;
+		// A writer in another thread or process need not wait for a local yield
+		// between the entry probe and the held-ref decision.
+		const lookup = spyOn(registry, "get").mockImplementation(id => {
+			const ref = get(id);
+			if (!claimed && id === "Lane" && ref === parked) {
+				claimed = true;
+				manager.claimForWriting();
+				registry.register({
+					id: MAIN_AGENT_ID,
+					displayName: "Main",
+					kind: "main",
+					session: main.session,
+					sessionFile: tree.laneFile,
+				});
+			}
+			return ref;
+		});
+		try {
+			await registerPersistedSubagents(registry, tree.rootFile, { hydrateHistory: false });
+		} finally {
+			lookup.mockRestore();
+		}
 
-		await runLaneHere(tree.laneFile);
+		expect(claimed).toBe(true);
+		expect(registry.get("Lane")?.id).toBe(MAIN_AGENT_ID);
+		expect(registry.list()).not.toContain(parked);
+		expect(
+			registry
+				.list()
+				.filter(ref => ref.sessionFile === tree.laneFile)
+				.map(ref => ref.id),
+		).toEqual([MAIN_AGENT_ID]);
 		await registerPersistedSubagents(registry, tree.rootFile, { hydrateHistory: false });
-
-		// The scan must not latch the parked ref onto the journal that went
-		// live: the name belongs to the session running it.
 		expect(registry.get("Lane")?.id).toBe(MAIN_AGENT_ID);
-		await ensurePersistedRoster(registry, tree.rootFile);
-		expect(registry.get("Lane")?.id).toBe(MAIN_AGENT_ID);
+		const receipt = await bus.send({ from: "Worker", to: "Lane", body: "ping" });
+		expect(receipt.outcome).toBe("injected");
+		expect(main.delivered.map(message => message.body)).toEqual(["ping"]);
 		expect(revived).toEqual([]);
 	});
 
@@ -1337,18 +1395,18 @@ describe("a session this process is running is not a revivable transcript", () =
 	it("waits for a background re-scan whose latch a later roster call dropped", async () => {
 		using tempDir = TempDir.createSync("@omp-live-session-refresh-dropped-");
 		const tree = await buildTree(tempDir);
-		// A storage whose directory loads wait at a gate holds a scan in place,
-		// and whose root lookup says when a roster call has passed it.
+		// A storage whose refreshes wait at a gate holds a scan in place, and
+		// whose root lookup says when a roster call has passed it.
 		const storage: SessionStorage = new FileSessionStorage();
 		let gate = Promise.withResolvers<void>();
 		gate.resolve();
-		storage.load = async () => {
+		storage.refresh = async () => {
 			await gate.promise;
 		};
-		const realExists = storage.exists.bind(storage);
+		const realExistsSync = storage.existsSync.bind(storage);
 		let looked = Promise.withResolvers<void>();
-		storage.exists = async file => {
-			const found = await realExists(file);
+		storage.existsSync = file => {
+			const found = realExistsSync(file);
 			looked.resolve();
 			return found;
 		};
@@ -1544,6 +1602,93 @@ describe("a session this process is running is not a revivable transcript", () =
 		expect(registry.get("Sibling")).toMatchObject({ status: "parked", session: null, sessionFile: siblingFile });
 	}, 30_000);
 
+	/**
+	 * Runs Sibling as main sees a subagent worker run it, scans the roster,
+	 * then ends the run: the worker gives its lease back and reports the
+	 * release, and main releases the ref. Returns Sibling's transcript.
+	 */
+	async function endWorkerRun(tree: Tree, storage: SessionStorage): Promise<string> {
+		const siblingFile = await writeTranscript(path.dirname(tree.laneFile), "Sibling", tree.dir);
+		const siblingId = await readSessionHeaderId(siblingFile);
+		const sibling = await holdLeaseFromAnotherThread(siblingFile);
+		// Main's view of the worker's session: the canonical mirror of a session
+		// homed on that thread, attached to the ref main registered for it.
+		const mirror = Object.assign(makeFakeSession().session, {
+			instanceKey: "worker-sibling",
+			closed: false,
+			sessionManager: { getSessionFile: () => siblingFile, getSessionId: () => siblingId },
+		});
+		holdRemoteSession(mirror.instanceKey, mirror);
+		const ref = registry.register({
+			id: "Sibling",
+			displayName: "Sibling",
+			kind: "sub",
+			parentId: MAIN_AGENT_ID,
+			session: mirror,
+			sessionFile: siblingFile,
+		});
+		try {
+			expect(sessionJournalLiveness(siblingFile)).toBe("elsewhere");
+			await ensurePersistedRoster(registry, tree.rootFile, storage);
+			expect(registry.get("Sibling")).toBe(ref);
+		} finally {
+			sibling.release();
+			noteRemoteWriterChange(registry);
+			releaseRemoteSession(mirror.instanceKey);
+			expect(registry.unregister("Sibling", ref)).toBe(true);
+		}
+		return siblingFile;
+	}
+
+	it("makes no call wait for a re-scan when a subagent a worker ran ends and main releases its ref", async () => {
+		using tempDir = TempDir.createSync("@omp-live-session-refresh-worker-ref-end-");
+		const tree = await buildTree(tempDir);
+		const gated = gatedStorage();
+		const siblingFile = await endWorkerRun(tree, gated.storage);
+		gated.hold();
+		const call = ensurePersistedRoster(registry, tree.rootFile, gated.storage);
+		const answer = await unlessHeld(call);
+		gated.release();
+		await call;
+		await waitForPersistedRosterRefresh(registry);
+		expect(answer).toBe(tree.rootFile);
+		expect(registry.get("Sibling")).toMatchObject({ status: "parked", session: null, sessionFile: siblingFile });
+	}, 30_000);
+
+	it("tells the sender to send again when the re-scan that restores an agent a worker ran outlasts the lookup bound, then delivers", async () => {
+		using tempDir = TempDir.createSync("@omp-live-session-refresh-worker-ref-slow-");
+		const tree = await buildTree(tempDir);
+		const gated = gatedStorage();
+		await endWorkerRun(tree, gated.storage);
+		// The bound is spent at once, and the re-scan that offers Sibling is held.
+		setRosterLookupWaitForTests(0);
+		gated.hold();
+		try {
+			const first = await unlessHeld(
+				executeSend(
+					{ registry, senderId: "Worker", sessionFileHint: tree.rootFile, storage: gated.storage },
+					{ to: "Sibling", message: "resume" },
+				),
+			);
+			if (first === "held") throw new Error("The send waited past its bound for the held re-scan");
+			expect(first.isError).toBe(true);
+			expect(first.content[0]).toMatchObject({ text: expect.stringContaining("send again") });
+			expect(revived).toEqual([]);
+			gated.release();
+			await waitForPersistedRosterRefresh(registry);
+			const second = await executeSend(
+				{ registry, senderId: "Worker", sessionFileHint: tree.rootFile, storage: gated.storage },
+				{ to: "Sibling", message: "resume" },
+			);
+			expect(second.isError).toBeFalsy();
+			expect(revived).toEqual(["Sibling"]);
+		} finally {
+			setRosterLookupWaitForTests(undefined);
+			gated.release();
+			await waitForPersistedRosterRefresh(registry);
+		}
+	}, 30_000);
+
 	it("delivers a message to a subagent another thread ran that just ended, sent while the re-scan its end started is held", async () => {
 		using tempDir = TempDir.createSync("@omp-live-session-refresh-thread-send-");
 		const tree = await buildTree(tempDir);
@@ -1562,6 +1707,40 @@ describe("a session this process is running is not a revivable transcript", () =
 			{ registry, senderId: "Worker", sessionFileHint: tree.rootFile, storage: gated.storage },
 			{ to: "Sibling", message: "resume" },
 		);
+		const started = gated.nextLoad();
+		gated.release();
+		await started;
+		const result = await sending;
+		expect(result.isError).toBeFalsy();
+		expect(revived).toEqual(["Sibling"]);
+	}, 30_000);
+
+	it("delivers an agent:// write to a subagent another thread ran that just ended, sent while the re-scan its end started is held", async () => {
+		using tempDir = TempDir.createSync("@omp-live-session-refresh-thread-write-");
+		const tree = await buildTree(tempDir);
+		const gated = gatedStorage();
+		const siblingFile = await writeTranscript(path.dirname(tree.laneFile), "Sibling", tree.dir);
+		const sibling = await holdLeaseFromAnotherThread(siblingFile);
+		try {
+			await ensurePersistedRoster(registry, tree.rootFile, gated.storage);
+			expect(registry.get("Sibling")).toBeUndefined();
+		} finally {
+			sibling.release();
+		}
+		const tool = new WriteTool(
+			toolSession(tree.dir, {
+				agentRegistry: registry,
+				getAgentId: () => "Worker",
+				getSessionSpawns: () => "*",
+				taskDepth: 1,
+				getSessionFile: () => tree.laneFile,
+				sessionManager: { getStorage: () => gated.storage } as unknown as SessionManager,
+			}),
+		);
+		// The write's own roster refresh answers at once with the roster from before Sibling ended, so
+		// it misses; the send then waits for the re-scan that offers Sibling.
+		gated.hold();
+		const sending = tool.execute("write-sibling", { path: "agent://Sibling", content: "resume" });
 		const started = gated.nextLoad();
 		gated.release();
 		await started;
@@ -1685,10 +1864,12 @@ describe("a session this process is running is not a revivable transcript", () =
 		const replacement = gatedStorage();
 		replacement.storage.exists = async () => false;
 		// The early call comes before the scan starts, and reaches the latch
-		// only after a later call has.
+		// only after a later call has: its store has not loaded the root's
+		// parent, so the root lookup asks it and waits for the answer.
 		const earlyStorage: SessionStorage = new FileSessionStorage();
 		const earlyProbe = Promise.withResolvers<boolean>();
 		earlyStorage.exists = () => earlyProbe.promise;
+		earlyStorage.isLoaded = () => false;
 		const early = ensurePersistedRoster(registry, tree.rootFile, earlyStorage);
 		// The first scan's restored `Parked` goes away, so it settles stale.
 		const realRegisterIfAvailable = registry.registerIfAvailable.bind(registry);
@@ -2131,8 +2312,8 @@ describe("a session this process is running is not a revivable transcript", () =
 			const field = await unlessHeld(router.resolve("agent://Lead.Helper/count", context));
 			expect(registry.get("Lead")).toBeUndefined();
 			expect(located).toBe(tree.helperOutput);
-			expect(resolved === "held" ? resolved : resolved.content).toContain("helper output");
-			expect(field === "held" ? field : JSON.parse(field.content)).toBe(3);
+			expect(resolved === "held" ? resolved : resourceText(resolved)).toContain("helper output");
+			expect(field === "held" ? field : JSON.parse(resourceText(field))).toBe(3);
 		} finally {
 			gated.release();
 			await waitForPersistedRosterRefresh(registry);
@@ -2349,57 +2530,76 @@ describe("a session this process is running is not a revivable transcript", () =
 		const dir = tempDir.path();
 		const rootFile = await writeTranscript(dir, "root", dir);
 		const w7File = await writeTranscript(path.join(dir, "root"), "W7", dir);
-		// `Zed` sorts after W7, and its child dir is loaded after W7 is checked.
+		// `Zed` sorts after W7, and its child dir holds a transcript with only a
+		// header, which no pass registers: each pass probes its tombstone after
+		// W7 is checked.
 		await writeTranscript(path.join(dir, "root"), "Zed", dir);
 		const zedDir = path.join(dir, "root", "Zed");
-		await writeTranscript(zedDir, "Zed.Child", dir);
+		fs.mkdirSync(zedDir, { recursive: true });
+		const zedChild = path.join(zedDir, "Zed.Child.jsonl");
+		const zedChildHeader = {
+			type: "session",
+			version: CURRENT_SESSION_VERSION,
+			id: `zed-child-${crypto.randomUUID()}`,
+			timestamp: new Date().toISOString(),
+			cwd: dir,
+		};
+		fs.writeFileSync(zedChild, `${JSON.stringify(zedChildHeader)}\n`);
+		const zedTombstone = getAgentTombstonePath(zedChild);
 		const forced = await unrelatedWriter(tempDir, "Forced", dir);
 		const started = await unrelatedWriter(tempDir, "Started", dir);
 		openManagers.push(forced, started);
 		const storage: SessionStorage = new FileSessionStorage();
 		let armed = false;
-		let zedLoads = 0;
+		let zedProbes = 0;
 		const reached = Promise.withResolvers<void>();
 		const held = Promise.withResolvers<void>();
-		storage.load = async scope => {
-			if (!armed || !scope?.dirs?.includes(zedDir)) return;
-			zedLoads++;
-			// A writer change during the first pass: the re-scan scans once more.
-			if (zedLoads === 1) forced.claimForWriting();
-			// The second pass has checked W7, and met it running.
-			if (zedLoads === 2) {
-				reached.resolve();
-				await held.promise;
+		const realAccess = fs.promises.access;
+		const access = spyOn(fs.promises, "access").mockImplementation((async (
+			target: fs.PathLike,
+			...rest: unknown[]
+		) => {
+			if (armed && String(target) === zedTombstone) {
+				zedProbes++;
+				// A writer change during the first pass: the re-scan scans once more.
+				if (zedProbes === 1) forced.claimForWriting();
+				// The second pass has checked W7, and met it running.
+				if (zedProbes === 2) {
+					reached.resolve();
+					await held.promise;
+				}
 			}
-		};
-		await ensurePersistedRoster(registry, rootFile, storage);
-		// W7 is revived, and a re-scan meets it running.
-		const w7 = await SessionManager.open(w7File, path.dirname(w7File), new FileSessionStorage(), {
-			suppressBreadcrumb: true,
-			throwIfMissing: true,
-		});
-		w7.claimForWriting();
-		expect(registry.attachSession("W7", makeFakeSession().session, w7File)).toBe(true);
-		await ensurePersistedRoster(registry, rootFile, storage);
-		await waitForPersistedRosterRefresh(registry);
-		// A writer change starts the re-scan whose second pass is held.
-		armed = true;
-		started.claimForWriting();
-		await ensurePersistedRoster(registry, rootFile, storage);
-		await reached.promise;
-		// W7 ends, and a peer sends to it at once. The send checks the recipient,
-		// the roster call checks W7's entry, then the send looks it up: on that
-		// third lookup it has missed and waits.
-		await w7.close();
-		expect(registry.unregister("W7")).toBe(true);
+			return Reflect.apply(realAccess, fs.promises, [target, ...rest]);
+		}) as typeof fs.promises.access);
 		const get = registry.get.bind(registry);
 		const missed = Promise.withResolvers<void>();
 		let lookups = 0;
-		const lookup = spyOn(registry, "get").mockImplementation(id => {
-			if (id === "W7" && ++lookups === 3) missed.resolve();
-			return get(id);
-		});
+		let lookup: { mockRestore(): void } | undefined;
 		try {
+			await ensurePersistedRoster(registry, rootFile, storage);
+			// W7 is revived, and a re-scan meets it running.
+			const w7 = await SessionManager.open(w7File, path.dirname(w7File), new FileSessionStorage(), {
+				suppressBreadcrumb: true,
+				throwIfMissing: true,
+			});
+			w7.claimForWriting();
+			expect(registry.attachSession("W7", makeFakeSession().session, w7File)).toBe(true);
+			await ensurePersistedRoster(registry, rootFile, storage);
+			await waitForPersistedRosterRefresh(registry);
+			// A writer change starts the re-scan whose second pass is held.
+			armed = true;
+			started.claimForWriting();
+			await ensurePersistedRoster(registry, rootFile, storage);
+			await reached.promise;
+			// W7 ends, and a peer sends to it at once. The send checks the recipient,
+			// the roster call checks W7's entry, then the send looks it up: on that
+			// third lookup it has missed and waits.
+			await w7.close();
+			expect(registry.unregister("W7")).toBe(true);
+			lookup = spyOn(registry, "get").mockImplementation(id => {
+				if (id === "W7" && ++lookups === 3) missed.resolve();
+				return get(id);
+			});
 			const sending = executeSend(
 				{ registry, senderId: "Worker", sessionFileHint: rootFile, storage },
 				{ to: "W7", message: "ping" },
@@ -2411,8 +2611,9 @@ describe("a session this process is running is not a revivable transcript", () =
 			expect(result === "held" ? result : result.isError).toBeFalsy();
 			expect(revived).toEqual(["W7"]);
 		} finally {
-			lookup.mockRestore();
+			lookup?.mockRestore();
 			held.resolve();
+			access.mockRestore();
 			await waitForPersistedRosterRefresh(registry);
 		}
 	}, 30_000);
@@ -2715,6 +2916,10 @@ describe("a session this process is running is not a revivable transcript", () =
 		);
 		openManagers.push(manager);
 		manager.claimForWriting();
+		const previousTurn = createAssistantMessage("earlier work");
+		previousTurn.usage.cost.total = 0.5;
+		manager.appendMessage(previousTurn);
+		await manager.flush();
 		const worker = registry.register({
 			id: "Parked",
 			displayName: "Parked",
@@ -2723,10 +2928,30 @@ describe("a session this process is running is not a revivable transcript", () =
 			session: makeFakeSession().session,
 			sessionFile: tree.parkedFile,
 			status: "running",
+			history: { rootSessionId: "fork-session" },
 		});
 
 		await ensurePersistedRoster(registry, tree.laneFile);
 		await ensurePersistedRoster(registry, tree.laneFile);
+
+		// The roster-only scan repairs a fork's attribution without waiting for history hydration.
+		const rootSessionId = await readSessionHeaderId(tree.rootFile);
+		expect(rootSessionId).toBeString();
+		expect(worker.history?.rootSessionId).toBe(rootSessionId);
+		expect(worker.history?.directCost).toBeUndefined();
+		await registerPersistedSubagents(registry, tree.rootFile);
+		expect(
+			sumSubagentTreeCost({
+				refs: registry.list(),
+				rootSessionFile: undefined,
+				rootSessionId,
+				sessionCosts: new WeakMap(),
+			}).cost,
+		).toBeCloseTo(0.5, 10);
+		expect(worker.history?.directCost).toBeCloseTo(0.5, 10);
+		expect(sessionJournalLiveness(tree.parkedFile)).toBe("here");
+		expect(manager.getSessionFile()).toBe(tree.parkedFile);
+		expect(jsonlFilesIn(path.join(tree.dir, "root"))).toEqual(["Lane.jsonl", "Parked.jsonl"]);
 
 		expect(registry.get("Parked")).toBe(worker);
 		expect(registry.get("Parked")?.status).toBe("running");

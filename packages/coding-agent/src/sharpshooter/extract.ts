@@ -3,8 +3,9 @@ import { errorDisplayText } from "@oh-my-pi/pi-ai/error";
 import { type AgentMessage, agentPauseGate } from "@oh-my-pi/pi-agent-core";
 import { completeSimple, Effort, type Model, retryTransientCompletion } from "@oh-my-pi/pi-ai";
 import { clampThinkingLevelForModel } from "@oh-my-pi/pi-catalog/model-thinking";
-import { getSegmenter } from "@oh-my-pi/pi-tui";
 import { logger, prompt } from "@oh-my-pi/pi-utils";
+import { segmentGraphemes } from "@oh-my-pi/pi-utils/graphemes";
+import { cfgOffline } from "../config/auxiliary-model-policy";
 import type { ModelRegistry } from "../config/model-registry";
 import { getModelMatchPreferences, resolveModelRoleValue, resolveRoleSelection } from "../config/model-resolver";
 import type { Settings } from "../config/settings";
@@ -12,6 +13,7 @@ import extractInputTemplate from "../prompts/memories/sharpshooter-extract-input
 import extractSystemTemplate from "../prompts/memories/sharpshooter-extract-system.md" with { type: "text" };
 import type { AgentSession } from "../session/agent-session";
 import { customMessageContentText } from "../session/checkpoint-entries";
+import { journalCompletion } from "../session/model-usage-journal";
 import { appendSharpshooterDelta } from "./queue";
 import type { SharpshooterDelta, SharpshooterDeltaKind, SharpshooterDeltaSource, SharpshooterFriction } from "./types";
 
@@ -167,10 +169,16 @@ export function buildSharpshooterEnvelope(
 export async function resolveSharpshooterModel(
 	settings: Settings,
 	modelRegistry: ModelRegistry,
+	provider?: string,
 ): Promise<Model | undefined> {
+	const offline = cfgOffline.get(settings);
+	if (offline && !provider) return undefined;
+	const models = offline
+		? modelRegistry.getAll().filter(model => model.provider === provider)
+		: modelRegistry.getAll();
 	const selector = cfgSharpshooterModel.get(settings);
 	if (selector) {
-		const resolved = resolveModelRoleValue(selector, modelRegistry.getAll(), {
+		const resolved = resolveModelRoleValue(selector, models, {
 			settings,
 			matchPreferences: getModelMatchPreferences(settings),
 		});
@@ -178,7 +186,12 @@ export async function resolveSharpshooterModel(
 		logger.debug("Sharpshooter extraction model selector did not resolve", { selector });
 	}
 
-	const fallback = resolveRoleSelection(["smol"], settings, modelRegistry.getAvailable())?.model;
+	const available = modelRegistry.getAvailable();
+	const fallback = resolveRoleSelection(
+		["smol"],
+		settings,
+		offline ? available.filter(model => model.provider === provider) : available,
+	)?.model;
 	if (!fallback) logger.debug("Sharpshooter extraction skipped: no model available");
 	return fallback;
 }
@@ -202,7 +215,7 @@ export function maybeStartSharpshooterExtraction(options: {
 		// Count user-perceived characters, not UTF-16 units: `.length` reports 2 for "👍".
 		const minLength = Math.max(MIN_PROMPT_LENGTH_FLOOR, cfgSharpshooterMinPromptLength.get(options.settings));
 		let characters = 0;
-		for (const _grapheme of getSegmenter().segment(trimmedPrompt)) {
+		for (const _grapheme of segmentGraphemes(trimmedPrompt)) {
 			if (++characters >= minLength) break;
 		}
 		if (characters < minLength) return;
@@ -233,13 +246,17 @@ async function runSharpshooterExtraction(
 	envelope: SharpshooterEnvelope,
 ): Promise<void> {
 	const { session, settings, modelRegistry, agentDir } = options;
-	const model = await resolveSharpshooterModel(settings, modelRegistry);
-	if (!model || session.isDisposed) return;
+	const model = await resolveSharpshooterModel(settings, modelRegistry, session.model?.provider);
+	if (!model || session.isDisposed || (cfgOffline.get(settings) && session.model?.provider !== model.provider)) return;
 
 	const input = prompt.render(extractInputTemplate, { ...envelope });
+	const journal = journalCompletion(session.sessionManager, { purpose: "sharpshooter:extract" });
 	const response = await retryTransientCompletion(
-		() =>
-			completeSimple(
+		() => {
+			if (cfgOffline.get(settings) && session.model?.provider !== model.provider) {
+				throw new Error("Sharpshooter model provider differs from the active session provider");
+			}
+			return completeSimple(
 				model,
 				{
 					systemPrompt: [prompt.render(extractSystemTemplate)],
@@ -259,8 +276,9 @@ async function runSharpshooterExtraction(
 						if (session.isDisposed) throw new Error("Session disposed before sharpshooter extraction was sent.");
 					}),
 				},
-			),
-		{ provider: model.provider },
+			);
+		},
+		{ provider: model.provider, onAttempt: message => journal?.(message, input) },
 	);
 	if (response.stopReason === "error") {
 		throw new Error(errorDisplayText(response) || "Sharpshooter extraction model error");

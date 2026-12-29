@@ -7,41 +7,29 @@ import * as piUtils from "@oh-my-pi/pi-utils";
 import { __resetDirsFromEnvForTests, removeWithRetries, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
 
 const tempDirs: TempDir[] = [];
+const ENV_KEYS = ["PI_CODING_AGENT_DIR", "PI_PROFILE", "OMP_PROFILE"] as const;
+const originalEnv = ENV_KEYS.map(key => [key, process.env[key]] as const);
 
-function makeTempDir(prefix: string): string {
-	const dir = TempDir.createSync(prefix);
+function makeTempDir(): string {
+	const dir = TempDir.createSync("@pi-cwd-adoption-");
 	tempDirs.push(dir);
 	return dir.path();
 }
 
-const originalAgentDir = process.env.PI_CODING_AGENT_DIR;
-const originalPiProfile = process.env.PI_PROFILE;
-const originalOmpProfile = process.env.OMP_PROFILE;
-
-function restoreEnv(key: string, value: string | undefined): void {
-	if (value === undefined) {
-		delete process.env[key];
-	} else {
-		process.env[key] = value;
-	}
-}
-
 beforeEach(() => {
-	setAgentDir(path.join(makeTempDir("@pi-cwd-agent-dir-"), "agent"));
+	setAgentDir(path.join(makeTempDir(), "agent"));
 });
 
 afterEach(async () => {
-	restoreEnv("PI_CODING_AGENT_DIR", originalAgentDir);
-	restoreEnv("PI_PROFILE", originalPiProfile);
-	restoreEnv("OMP_PROFILE", originalOmpProfile);
+	for (const [key, value] of originalEnv) {
+		if (value === undefined) delete process.env[key];
+		else process.env[key] = value;
+	}
 	__resetDirsFromEnvForTests();
 	await Promise.all(tempDirs.splice(0).map(dir => dir.remove()));
 });
 
-/**
- * Persist a single-message session under `cwd`/`sessionDir` and return its file path.
- * The on-disk header records `cwd`, which is what resume adoption keys off of.
- */
+/** Persist a one-message session whose header records `cwd` (what resume adoption keys off) and return its file. */
 async function writeSession(cwd: string, sessionDir: string): Promise<string> {
 	const manager = SessionManager.create(cwd, sessionDir);
 	manager.appendMessage({ role: "user", content: "hello", timestamp: Date.now() });
@@ -53,7 +41,26 @@ async function writeSession(cwd: string, sessionDir: string): Promise<string> {
 	return file;
 }
 
-/** Counts whole-text reads, the read a resume parses a session below the streaming threshold from. */
+/** A session stored in `store` whose recorded project directory has been deleted. */
+async function writeOrphanedSession(store: string): Promise<string> {
+	const goneProject = makeTempDir();
+	const file = await writeSession(goneProject, store);
+	await removeWithRetries(goneProject);
+	return file;
+}
+
+/** A session whose header predates the cwd field. */
+async function writeLegacySession(): Promise<string> {
+	const project = makeTempDir();
+	const file = await writeSession(project, path.join(project, "sessions"));
+	const lines = (await Bun.file(file).text()).split("\n").filter(Boolean);
+	const headerIndex = lines.findIndex(line => line.startsWith('{"type":"session"'));
+	lines[headerIndex] = JSON.stringify({ ...JSON.parse(lines[headerIndex]), cwd: "" });
+	await Bun.write(file, `${lines.join("\n")}\n`);
+	return file;
+}
+
+/** Counts whole-file reads, the I/O a resume spends on a session below the streaming threshold. */
 class CountingFileSessionStorage extends FileSessionStorage {
 	fullReads = 0;
 
@@ -63,7 +70,7 @@ class CountingFileSessionStorage extends FileSessionStorage {
 	}
 }
 
-/** A session `id` recorded in `cwd`, past the 8 MiB from which a resume streams it. */
+/** A transcript large enough for resume to stream it rather than keep its header probe's whole read. */
 function longTranscript(id: string, cwd: string): string {
 	const timestamp = "2026-11-18T00:00:00.000Z";
 	return [
@@ -120,80 +127,56 @@ class ReplacedAfterProbeStorage extends FileSessionStorage {
 }
 
 describe("SessionManager cwd adoption on resume", () => {
-	it("adopts the resumed session's own cwd and session directory", async () => {
-		const projectA = makeTempDir("@pi-cwd-a-");
-		const projectB = makeTempDir("@pi-cwd-b-");
-		const sessionsB = path.join(projectB, "sessions");
-		const fileB = await writeSession(projectB, sessionsB);
-
-		// A manager started in project A loads a session that lives in project B.
-		const manager = SessionManager.create(projectA, path.join(projectA, "sessions"));
-		expect(manager.getCwd()).toBe(path.resolve(projectA));
-
-		await manager.setSessionFile(fileB);
-
-		expect(manager.getCwd()).toBe(path.resolve(projectB));
-		expect(manager.getSessionDir()).toBe(path.resolve(sessionsB));
-		// New session/fork targets must follow the adopted directory, not the launch one.
-		expect(manager.getHeader()?.cwd).toBe(path.resolve(projectB));
-	});
-
-	it("leaves cwd untouched when the resumed session has no recorded cwd", async () => {
-		const projectA = makeTempDir("@pi-cwd-a-");
-		const projectB = makeTempDir("@pi-cwd-b-");
-		const sessionsB = path.join(projectB, "sessions");
-		const fileB = await writeSession(projectB, sessionsB);
-
-		// Simulate a legacy session whose header predates the cwd field.
-		const raw = await Bun.file(fileB).text();
-		const lines = raw.split("\n").filter(Boolean);
-		// The fixed-width title slot is line 0 now; edit the session header itself.
-		const headerIndex = lines.findIndex(line => {
-			try {
-				const parsed = JSON.parse(line) as Record<string, unknown>;
-				return parsed.type === "session";
-			} catch {
-				return false;
-			}
-		});
-		const header = JSON.parse(lines[headerIndex]) as Record<string, unknown>;
-		header.cwd = "";
-		lines[headerIndex] = JSON.stringify(header);
-		await Bun.write(fileB, `${lines.join("\n")}\n`);
-
-		const launchDir = path.join(projectA, "sessions");
-		const manager = SessionManager.create(projectA, launchDir);
-		await manager.setSessionFile(fileB);
-
-		expect(manager.getCwd()).toBe(path.resolve(projectA));
-		expect(manager.getSessionDir()).toBe(path.resolve(launchDir));
-	});
-
-	it("restores cwd and session directory when a switch is rolled back", async () => {
-		const projectA = makeTempDir("@pi-cwd-a-");
-		const projectB = makeTempDir("@pi-cwd-b-");
+	it("adopts the resumed session's cwd and session directory, and restores them on rollback", async () => {
+		const projectA = makeTempDir();
+		const projectB = makeTempDir();
 		const sessionsA = path.join(projectA, "sessions");
 		const sessionsB = path.join(projectB, "sessions");
 		const fileB = await writeSession(projectB, sessionsB);
-
 		const manager = SessionManager.create(projectA, sessionsA);
 		const snapshot = manager.captureState();
 
 		await manager.setSessionFile(fileB);
 		expect(manager.getCwd()).toBe(path.resolve(projectB));
+		expect(manager.getSessionDir()).toBe(path.resolve(sessionsB));
+		// New session/fork targets follow the adopted directory, not the launch one.
+		expect(manager.getHeader()?.cwd).toBe(path.resolve(projectB));
 
 		manager.restoreState(snapshot);
 		expect(manager.getCwd()).toBe(path.resolve(projectA));
 		expect(manager.getSessionDir()).toBe(path.resolve(sessionsA));
 	});
-	it("clears fallback persistence after adopting an accessible session", async () => {
-		const launch = makeTempDir("@pi-cwd-fallback-launch-");
-		const deniedProject = makeTempDir("@pi-cwd-fallback-denied-");
-		const store = makeTempDir("@pi-cwd-fallback-store-");
+
+	it.each([
+		["the resumed legacy session has no recorded cwd", writeLegacySession],
+		// Adopting a missing cwd would make the follow-up setProjectDir chdir throw.
+		["the resumed session's project directory is gone", () => writeOrphanedSession(makeTempDir())],
+	])("keeps the launch cwd and session directory when %s", async (_, writeTarget) => {
+		const launch = makeTempDir();
 		const launchSessions = path.join(launch, "sessions");
-		const deniedFile = await writeSession(deniedProject, store);
-		const accessibleFile = await writeSession(launch, launchSessions);
-		await removeWithRetries(deniedProject);
+		const file = await writeTarget();
+		const manager = SessionManager.create(launch, launchSessions);
+		await manager.setSessionFile(file);
+
+		expect(manager.getCwd()).toBe(path.resolve(launch));
+		expect(manager.getSessionDir()).toBe(path.resolve(launchSessions));
+	});
+
+	it("forgets the directory kept for new sessions once a session whose directory is gone opens", async () => {
+		const launch = makeTempDir();
+		const launchSessions = path.join(launch, "sessions");
+		const manager = SessionManager.create(launch, launchSessions);
+		manager.setCwdWithoutRelocation(launch, launchSessions);
+		await manager.setSessionFile(await writeOrphanedSession(makeTempDir()));
+		await manager.newSession();
+
+		expect(manager.getSessionDir()).toBe(SessionManager.getDefaultSessionDir(launch));
+	});
+
+	it("clears fallback persistence after adopting an accessible session", async () => {
+		const launch = makeTempDir();
+		const deniedFile = await writeOrphanedSession(makeTempDir());
+		const accessibleFile = await writeSession(launch, path.join(launch, "sessions"));
 
 		const manager = await SessionManager.open(deniedFile, undefined, undefined, { initialCwd: launch });
 		await manager.setSessionFile(accessibleFile);
@@ -209,31 +192,10 @@ describe("SessionManager cwd adoption on resume", () => {
 		}
 	});
 
-	it("keeps the current cwd when the resumed session's project directory is gone", async () => {
-		const launch = makeTempDir("@pi-cwd-launch-");
-		const store = makeTempDir("@pi-cwd-store-");
-		const goneProject = makeTempDir("@pi-cwd-gone-");
-		// The session file survives in `store` (like ~/.omp), but its header cwd
-		// points at a project directory that we then delete.
-		const file = await writeSession(goneProject, store);
-		await removeWithRetries(goneProject);
-
-		const launchSessions = path.join(launch, "sessions");
-		const manager = SessionManager.create(launch, launchSessions);
-		await manager.setSessionFile(file);
-
-		// Adopting the missing cwd would make the follow-up `setProjectDir` chdir
-		// throw, so resume stays put instead.
-		expect(manager.getCwd()).toBe(path.resolve(launch));
-		expect(manager.getSessionDir()).toBe(path.resolve(launchSessions));
-	});
-
-	it("falls back to the launch cwd with one full read when the recorded project directory is gone", async () => {
-		const launch = makeTempDir("@pi-cwd-launch-");
-		const store = makeTempDir("@pi-cwd-store-");
-		const goneProject = makeTempDir("@pi-cwd-gone-");
-		const file = await writeSession(goneProject, store);
-		await removeWithRetries(goneProject);
+	it("opens a session whose project directory is gone at the launch cwd with one full read", async () => {
+		const launch = makeTempDir();
+		const store = makeTempDir();
+		const file = await writeOrphanedSession(store);
 		const storage = new CountingFileSessionStorage();
 
 		const manager = await SessionManager.open(file, undefined, storage, { initialCwd: launch });
@@ -241,45 +203,10 @@ describe("SessionManager cwd adoption on resume", () => {
 		expect(manager.getCwd()).toBe(path.resolve(launch));
 		// /new and /branch anchor to the launch cwd, not the deleted project's store.
 		expect(manager.getSessionDir()).toBe(SessionManager.getDefaultSessionDir(launch));
-		expect(manager.getSessionDir()).not.toBe(path.resolve(store));
 		expect(storage.fullReads).toBe(1);
 	});
-	it("resumes a long transcript replaced after its header was probed in the workspace the replacement records", async () => {
-		// If this regresses, a long session another process replaced between the header probe and the
-		// load resumes as the replacement but in the replaced session's project, though the replacement's
-		// own project is gone, so the resume falls back to the launch directory as it does for that file alone.
-		const launch = makeTempDir("@pi-cwd-launch-");
-		const probedProject = makeTempDir("@pi-cwd-probed-");
-		const store = makeTempDir("@pi-cwd-store-");
-		const file = path.join(store, "long.jsonl");
-		await Bun.write(file, longTranscript("probed", probedProject));
-		const storage = new ReplacedAfterProbeStorage(file, longTranscript("replacement", path.join(store, "gone")));
-
-		const manager = await SessionManager.open(file, undefined, storage, {
-			initialCwd: launch,
-			suppressBreadcrumb: true,
-		});
-
-		expect({
-			sessionId: manager.getSessionId(),
-			cwd: manager.getCwd(),
-			sessionDir: manager.getSessionDir(),
-			headerProbes: storage.probes,
-			chunkedReads: storage.reads,
-			suffixReads: storage.suffixReads,
-		}).toEqual({
-			sessionId: "replacement",
-			cwd: path.resolve(launch),
-			sessionDir: SessionManager.getDefaultSessionDir(launch),
-			headerProbes: 1,
-			chunkedReads: 1,
-			// The suffix probe's windows over the replacement, which holds no compaction: 512 KiB, then 2 MiB.
-			suffixReads: 2,
-		});
-		await manager.close();
-	});
 	it("reads an unchanged fail-closed session once to parse and once to confirm it is unchanged", async () => {
-		const project = makeTempDir("@pi-cwd-fail-closed-");
+		const project = makeTempDir();
 		const sessionDir = path.join(project, "sessions");
 		const file = await writeSession(project, sessionDir);
 		const storage = new CountingFileSessionStorage();
@@ -294,7 +221,7 @@ describe("SessionManager cwd adoption on resume", () => {
 	});
 
 	it("adopts a same-length in-place rewrite made during the cwd probe that kept size, mtime, and inode", async () => {
-		const project = makeTempDir("@pi-cwd-in-place-");
+		const project = makeTempDir();
 		const file = await writeSession(project, path.join(project, "sessions"));
 		// Whole-millisecond timestamps survive utimes exactly, so the rewrite below
 		// leaves size, mtime, and inode all equal to what open() first parsed.
@@ -322,4 +249,48 @@ describe("SessionManager cwd adoption on resume", () => {
 			probe.mockRestore();
 		}
 	});
+
+	// If this regresses, a long session another process replaced between the header probe and the load
+	// resumes as the replacement but in the replaced session's project. The replacement chooses as it would
+	// alone: its own project and the file's directory when that project exists, else the launch directory.
+	it.each(["existing", "missing"] as const)(
+		"adopts a streamed replacement's cwd after the header probe when its project is %s",
+		async project => {
+			const launch = makeTempDir();
+			const probedProject = makeTempDir();
+			const store = makeTempDir();
+			const replacementProject = project === "existing" ? makeTempDir() : path.join(store, "gone");
+			const expectedCwd = project === "existing" ? replacementProject : launch;
+			const expectedSessionDir =
+				project === "existing" ? path.resolve(store) : SessionManager.getDefaultSessionDir(launch);
+			const file = path.join(store, "long.jsonl");
+			await Bun.write(file, longTranscript("probed", probedProject));
+			const storage = new ReplacedAfterProbeStorage(file, longTranscript("replacement", replacementProject));
+
+			const manager = await SessionManager.open(file, undefined, storage, {
+				initialCwd: launch,
+				suppressBreadcrumb: true,
+			});
+			try {
+				expect({
+					sessionId: manager.getSessionId(),
+					cwd: manager.getCwd(),
+					sessionDir: manager.getSessionDir(),
+					headerProbes: storage.probes,
+					chunkedReads: storage.reads,
+					suffixReads: storage.suffixReads,
+				}).toEqual({
+					sessionId: "replacement",
+					cwd: path.resolve(expectedCwd),
+					sessionDir: expectedSessionDir,
+					headerProbes: 1,
+					chunkedReads: 1,
+					// The suffix probe's windows over the replacement, which holds no compaction: 512 KiB, then 2 MiB.
+					suffixReads: 2,
+				});
+			} finally {
+				await manager.close();
+			}
+		},
+	);
 });

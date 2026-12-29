@@ -6,8 +6,7 @@
  * the tool honors the signal.
  */
 
-/** Largest setTimeout delay before 32-bit overflow (Node/Bun fire in ~1 ms past this). */
-const MAX_TIMER_MS = 2_147_483_647;
+import { MAX_TIMER_DELAY_MS } from "@oh-my-pi/pi-utils/async";
 
 /** Whether `value` is a usable deadline: a positive, finite number of milliseconds. */
 export function isToolDeadlineMs(value: unknown): value is number {
@@ -121,12 +120,12 @@ export class ToolCallDeadline {
 		const tick = (): void => {
 			const left = this.#endsAt - Date.now();
 			if (left > 0) {
-				this.#timer = setTimeout(tick, Math.min(left, MAX_TIMER_MS));
+				this.#timer = setTimeout(tick, Math.min(left, MAX_TIMER_DELAY_MS));
 				return;
 			}
 			this.#timer = undefined;
 			this.#controller.abort(new ToolDeadlineExceededError(this.#ms));
 		};
-		this.#timer = setTimeout(tick, Math.min(remaining, MAX_TIMER_MS));
+		this.#timer = setTimeout(tick, Math.min(remaining, MAX_TIMER_DELAY_MS));
 	}
 }

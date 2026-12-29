@@ -1,6 +1,6 @@
 /**
- * The rows of LINUX-2309's `c-member-tests` for three advisor gaps found while fixing the eighth review of the
- * member (87d725fd), each the advisor's side of a fix the session's own runs received in that round: a classifier
+ * Model-route regression tests (round 8) for three advisor route gaps, each the advisor's side of a fix the
+ * session's own runs received in that round: a classifier
  * refusal cools the refused route (Kimi finding 2), a walk goes back to the requested model once its cooldown ended
  * (Kimi finding 3), and a route choice that every candidate's own tests passed over sends nothing (Sol finding 1).
  * Each row runs advisor batches through a session's prompts and asserts the requests the mock providers received.
@@ -39,7 +39,7 @@ const REFUSAL: MockResponse = {
 const advisorRoutes = (requests: readonly RouteRequest[]) =>
 	routesOf(requests.filter(request => request.by === "advisor"));
 
-describe("c-member-tests rows: review round 8 of the member (87d725fd), advisor routes found while fixing", () => {
+describe("model-route rows: review round 8, advisor routes", () => {
 	it("round 8, builder gap A (cool a route that refused an advisor batch): a classifier refusal of the advisor's batch on Sonnet cools Sonnet for the fixed five minutes, so the session's next turn, which asks for Sonnet, goes to Gemini", async () => {
 		const { live, requests } = rows.session({
 			model: rows.model("anthropic", "claude-sonnet-4-5"),

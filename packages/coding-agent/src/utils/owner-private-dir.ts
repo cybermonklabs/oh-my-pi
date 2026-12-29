@@ -1,7 +1,7 @@
 import * as fs from "node:fs";
+import * as os from "node:os";
 import * as path from "node:path";
 import { logger } from "@oh-my-pi/pi-utils";
-import { getPrivateTempDir } from "@oh-my-pi/pi-utils/dirs";
 
 export interface OwnerPrivateDirStat {
 	isSymlink: boolean;
@@ -27,13 +27,22 @@ export function ownerPrivateDirError(stat: OwnerPrivateDirStat, expectedUid: num
 }
 
 /**
- * A file {@link openPrivateTempFile} or {@link openPrivateTempFileSync}
- * opened, read and written through its descriptor until {@link close}. After
- * the close the process can give the number to another file, whose bytes a
- * read would take for this file's, so {@link fd} throws from then on and only
- * the first close closes it. Only those two make one, so the class is
- * exported as a type: no other module can wrap a descriptor of its own as a
- * private file.
+ * The directory under `os.tmpdir()` for account `uid`'s private temporary
+ * files of kind `prefix`: one per account, as the temporary directory is
+ * shared between accounts and a directory another account made first would
+ * refuse this one's files.
+ */
+export function privateTempDir(prefix: string, uid: number): string {
+	return path.join(os.tmpdir(), `omp-${prefix}-${uid}`);
+}
+
+/**
+ * A file {@link openPrivateTempFile} opened, read and written through its
+ * descriptor until {@link close}. After the close the process can give the
+ * number to another file, whose bytes a read would take for this file's, so
+ * {@link fd} throws from then on and only the first close closes it. Only
+ * {@link openPrivateTempFile} makes one, so the class is exported as a type:
+ * no other module can wrap a descriptor of its own as a private file.
  */
 class PrivateTempFile {
 	readonly #fd: number;
@@ -69,23 +78,19 @@ class PrivateTempFile {
 export type { PrivateTempFile };
 
 /**
- * Open a new file, mode 0600, in account `uid`'s directory `prefix-<uid>`
- * under `os.tmpdir()` ({@link getPrivateTempDir}), made 0700 when missing and
- * used only when it is a directory (not a link to one) that the account owns
- * with mode 0700 ({@link assertOwnerPrivateDir}, which changes nothing here:
- * `mkdir` takes a directory that exists as it is, which another account
- * could have made first, or left open to others, and a caller that cannot
- * use it goes without it). The file is unlinked once open: its disk is freed
- * when the descriptor closes, and a killed process leaves nothing. Throws
- * when the directory or the file cannot be made or opened (`os.tmpdir()`
- * read-only, under a regular file, full, out of descriptors) or the
- * directory is refused; a file it opened and could not unlink is closed and
- * removed.
+ * Open a new file, mode 0600, in {@link privateTempDir}, made 0700 when
+ * missing and used only when it is a directory (not a link to one) that
+ * account `uid` owns with mode 0700, and unlink it once open: its disk is
+ * freed when the descriptor closes, and a killed process leaves nothing.
+ * Throws when the directory or the file cannot be made or opened
+ * (`os.tmpdir()` read-only, under a regular file, full, out of descriptors)
+ * or the directory is refused; a file it opened and could not unlink is
+ * closed and removed.
  *
  * @param label Human-readable directory role prefixed to a refusal's message.
  */
-export function openPrivateTempFileSync(prefix: string, uid: number, label: string): PrivateTempFile {
-	const dir = getPrivateTempDir(prefix, uid);
+export function openPrivateTempFile(prefix: string, uid: number, label: string): PrivateTempFile {
+	const dir = privateTempDir(prefix, uid);
 	fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
 	assertOwnerPrivateDir(dir, label, { uid, repairMode: false });
 	const file = path.join(dir, `${process.pid}-${crypto.randomUUID()}`);
@@ -100,17 +105,18 @@ export function openPrivateTempFileSync(prefix: string, uid: number, label: stri
 	return new PrivateTempFile(fd);
 }
 
-/**
- * {@link openPrivateTempFileSync} through asynchronous calls, which leave the
- * event loop free while they run. The directory check stays synchronous: an
- * open, a stat and a close of one directory's descriptor.
- */
-export async function openPrivateTempFile(prefix: string, uid: number, label: string): Promise<PrivateTempFile> {
-	const dir = getPrivateTempDir(prefix, uid);
+/** {@link openPrivateTempFile} through asynchronous opens and writes, leaving the event loop free. */
+export async function openPrivateTempFileAsync(prefix: string, uid: number, label: string): Promise<PrivateTempFile> {
+	const dir = privateTempDir(prefix, uid);
 	await fs.promises.mkdir(dir, { recursive: true, mode: 0o700 });
 	assertOwnerPrivateDir(dir, label, { uid, repairMode: false });
 	const file = path.join(dir, `${process.pid}-${crypto.randomUUID()}`);
-	const fd = await openDescriptor(file, "wx+", 0o600);
+	const { promise, resolve, reject } = Promise.withResolvers<number>();
+	fs.open(file, "wx+", 0o600, (err, fd) => {
+		if (err) reject(err);
+		else resolve(fd);
+	});
+	const fd = await promise;
 	try {
 		await fs.promises.unlink(file);
 	} catch (error) {
@@ -121,25 +127,11 @@ export async function openPrivateTempFile(prefix: string, uid: number, label: st
 	return new PrivateTempFile(fd);
 }
 
-/** `fs.open` of `file`, resolving with its descriptor: a number a {@link PrivateTempFile} can hold and close. */
-function openDescriptor(file: string, flags: string, mode: number): Promise<number> {
-	const { promise, resolve, reject } = Promise.withResolvers<number>();
-	fs.open(file, flags, mode, (err, fd) => {
-		if (err) reject(err);
-		else resolve(fd);
-	});
-	return promise;
-}
-
 /** How {@link assertOwnerPrivateDir} checks a directory. */
 export interface OwnerPrivateDirOptions {
-	/** The account that must own the directory; by default this process's, none where the platform has no account ids. */
+	/** The required owner; by default this process's account, none on platforms without account ids. */
 	uid?: number;
-	/**
-	 * Whether a directory the account owns with group or other access is made
-	 * 0700 (the default) rather than refused. A caller that can go without the
-	 * directory refuses it, changing nothing.
-	 */
+	/** Make an owned directory 0700 by default; false refuses its mode without changing it. */
 	repairMode?: boolean;
 }
 
@@ -148,13 +140,13 @@ export interface OwnerPrivateDirOptions {
  * may have created the path first.
  *
  * Opens the final path component with `O_NOFOLLOW | O_DIRECTORY` so a symlink or
- * non-directory is refused at open time, then inspects and normalizes that one
- * pinned inode through the fd (`fstat`/`fchmod`). This closes the swap window
+ * non-directory is refused at open time, then inspects that one pinned inode
+ * through the fd (`fstat`). Unless `repairMode` is false, it normalizes an owned
+ * directory's permissions through `fchmod`. This closes the swap window
  * where another local user could replace the entry with a symlink between two
  * `stat`s and slip a victim-owned 0700 target past the checks (#9070). Rejects a
  * symlink, a non-directory, a foreign owner, or lingering group/other access via
- * {@link ownerPrivateDirError}; with `repairMode: false` it changes nothing and
- * refuses the last too.
+ * {@link ownerPrivateDirError}.
  *
  * The open alone does not prove the name is no symlink everywhere: gVisor
  * releases before 20261109.0 (GKE Sandbox among them) follow a symlinked final

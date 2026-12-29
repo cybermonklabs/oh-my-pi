@@ -1,10 +1,19 @@
 import { resolveExtraCa, withExtraCaInit } from "@oh-my-pi/pi-utils";
 import { assertModelCallAllowed } from "../model-call-guard";
-import { coworkFetch } from "../providers/cowork-fetch";
+import type * as CoworkFetchModule from "../providers/cowork-fetch";
 import { withInferenceUserAgent } from "../providers/inference-headers";
 import type { Api, DispatchHold, FetchImpl, Model, TransportWrapper } from "../types";
-import { dispatchWhenOpen, observeWireRequest, reportDispatch } from "./dispatch-hold";
+import { dispatchWhenOpen, notifyRequestDispatched, observeWireRequest } from "./dispatch-hold";
 import { preResponseGuard } from "./idle-iterator";
+
+// Lazy loader: keeps cowork-fetch (node:https, internal:http, node:tls, node:zlib)
+// off CLI startup until an Anthropic Messages request actually runs.
+let coworkFetchPromise: Promise<typeof CoworkFetchModule.coworkFetch> | undefined;
+const lazyCoworkFetch: FetchImpl = async (input, init) => {
+	coworkFetchPromise ??= import("../providers/cowork-fetch").then(m => m.coworkFetch);
+	const fn = await coworkFetchPromise;
+	return fn(input, init);
+};
 import { getProxyForProvider, withProxyInit } from "./proxy";
 import { createFetchRequestDebugSession, isRequestDebugEnabled } from "./request-debug";
 
@@ -34,16 +43,11 @@ interface TransportFetchStamp {
 	 * once on demand for cleanup and credential traffic.
 	 */
 	unheld?: FetchImpl;
-	/**
-	 * The same transport keeping its dispatch holds and wrappers, but not
-	 * reporting POSTs as model dispatches, built once on demand for held setup
-	 * traffic whose inference request leaves on another transport (e.g. a
-	 * WebSocket frame).
-	 */
-	unreported?: FetchImpl;
 }
 
 const TRANSPORT_FETCH = Symbol("omp.transportFetch");
+const SKIP_DISPATCH_OBSERVATION = Symbol("omp.skipDispatchObservation");
+type AuxiliaryRequestInit = RequestInit & { [SKIP_DISPATCH_OBSERVATION]?: true };
 
 type TransportFetch = FetchImpl & { [TRANSPORT_FETCH]?: TransportFetchStamp };
 
@@ -111,7 +115,7 @@ export function transportFetch(
 	const base =
 		stamp?.base ??
 		given ??
-		(model.provider === "anthropic" && model.api === "anthropic-messages" ? coworkFetch : globalThis.fetch);
+		(model.provider === "anthropic" && model.api === "anthropic-messages" ? lazyCoworkFetch : globalThis.fetch);
 	const holds = stamp ? [...stamp.holds] : [];
 	if (addHold) holds.push(addHold);
 	const wraps = addWrap ? [...(stamp?.wraps ?? []), addWrap] : (stamp?.wraps ?? []);
@@ -153,27 +157,15 @@ export function withoutDispatchHold(fetchImpl: FetchImpl): FetchImpl {
 	return stamp.unheld;
 }
 
-/**
- * The same transport with the caller's dispatch holds and wrappers still in
- * force, but without firing {@link DispatchHold.onDispatch} on POST requests.
- * Used for held setup traffic (such as GitLab Duo Workflow's `/direct_access`
- * and workflow-creation POSTs) that must pause under a hold yet carries no
- * conversation: the provider reports model dispatch when the model frame
- * itself goes out.
- */
-export function withoutDispatchReport(fetchImpl: FetchImpl): FetchImpl {
+/** Keep holds and caller wrappers for setup traffic, but do not report it as an inference send. */
+export function withoutDispatchObservation(fetchImpl: FetchImpl): FetchImpl {
 	const stamp = (fetchImpl as TransportFetch)[TRANSPORT_FETCH];
 	if (!stamp) return fetchImpl;
-	if (!stamp.unreported) {
-		const unreported: TransportFetch = (input, init) => {
-			const tagged: TransportRequestInit = { ...init, [SKIP_DISPATCH_REPORT]: true };
-			return fetchImpl(input, tagged);
-		};
-		if (fetchImpl.preconnect) unreported.preconnect = fetchImpl.preconnect;
-		unreported[TRANSPORT_FETCH] = stamp;
-		stamp.unreported = unreported;
-	}
-	return stamp.unreported;
+	const auxiliary: TransportFetch = (input, init) =>
+		fetchImpl(input, { ...init, [SKIP_DISPATCH_OBSERVATION]: true } as AuxiliaryRequestInit);
+	if (fetchImpl.preconnect) auxiliary.preconnect = fetchImpl.preconnect;
+	auxiliary[TRANSPORT_FETCH] = stamp;
+	return auxiliary;
 }
 
 /**
@@ -183,12 +175,8 @@ export function withoutDispatchReport(fetchImpl: FetchImpl): FetchImpl {
 export type WireAuthorization = (init: RequestInit) => Promise<RequestInit>;
 
 const WIRE_AUTHORIZATION = Symbol("omp.wireAuthorization");
-const SKIP_DISPATCH_REPORT = Symbol("omp.skipDispatchReport");
 
-type TransportRequestInit = RequestInit & {
-	[WIRE_AUTHORIZATION]?: WireAuthorization;
-	[SKIP_DISPATCH_REPORT]?: boolean;
-};
+type AuthorizedRequestInit = RequestInit & { [WIRE_AUTHORIZATION]?: WireAuthorization };
 
 /**
  * Send a request through `fetchImpl`, authorized for the moment it leaves
@@ -214,7 +202,7 @@ export async function fetchAuthorizedAtWire(
 	authorize: WireAuthorization,
 ): Promise<Response> {
 	if ((fetchImpl as TransportFetch)[TRANSPORT_FETCH]) {
-		const deferred: TransportRequestInit = { ...init, [WIRE_AUTHORIZATION]: authorize };
+		const deferred: AuthorizedRequestInit = { ...init, [WIRE_AUTHORIZATION]: authorize };
 		return fetchImpl(input, deferred);
 	}
 	return fetchImpl(input, await authorize(init));
@@ -228,12 +216,16 @@ function buildTransportFetch(
 	live: boolean,
 ): TransportFetch {
 	const proxyUrl = getProxyForProvider(model.provider);
+	// Cowork uses node:https, which does not read the standard proxy variables.
+	const proxyFallback = base === lazyCoworkFetch ? "standard" : undefined;
 
 	const inner: FetchImpl = async (input, init) => {
 		const method = init?.method ?? (input instanceof Request ? input.method : "GET");
-		const signal = init?.signal ?? (input instanceof Request ? input.signal : undefined);
-		const authorize = (init as TransportRequestInit | undefined)?.[WIRE_AUTHORIZATION];
-		const skipDispatchReport = (init as TransportRequestInit | undefined)?.[SKIP_DISPATCH_REPORT] === true;
+		// As in fetch, an explicit init.signal replaces the Request's own, even when it is null.
+		const signal = init?.signal !== undefined ? init.signal : input instanceof Request ? input.signal : undefined;
+		signal?.throwIfAborted();
+		const authorize = (init as AuthorizedRequestInit | undefined)?.[WIRE_AUTHORIZATION];
+		const observeDispatch = (init as AuxiliaryRequestInit | undefined)?.[SKIP_DISPATCH_OBSERVATION] !== true;
 		// A pre-response budget bounds the provider's latency, so its clock must
 		// not run while we prepare the request or hold it: a hold a human
 		// releases would otherwise fail the resumed request with `TimeoutError`
@@ -241,10 +233,16 @@ function buildTransportFetch(
 		// it, not a fresh budget — when the request goes out.
 		const deadline = preResponseGuard(signal);
 		deadline?.suspend();
+		// Resolve the lazy default before the barrier: its import must not await
+		// between the final probe and the actual network request.
+		const wireFetch =
+			base === lazyCoworkFetch
+				? await (coworkFetchPromise ??= import("../providers/cowork-fetch").then(m => m.coworkFetch))
+				: base;
 		init = withInferenceUserAgent(input, init);
 		const extraCa = resolveExtraCa();
 		if (extraCa) init = withExtraCaInit(init, extraCa);
-		if (proxyUrl) init = withProxyInit(input, init, proxyUrl);
+		if (proxyUrl || proxyFallback) init = withProxyInit(input, init, proxyUrl, proxyFallback);
 		const debug = isRequestDebugEnabled() ? await createFetchRequestDebugSession(input, init) : undefined;
 		const prepared = init;
 		let wireInit = init;
@@ -272,12 +270,15 @@ function buildTransportFetch(
 				// request is handed to the fetch, not once the call returns: a fetch answers asynchronously, and
 				// whatever it runs before it returns (a gateway that answers in the call) is the provider's time,
 				// after the send, not ours.
-				if (method === "POST" && !skipDispatchReport) reportDispatch(holds);
-				const response = base(input, wireInit);
-				if (method === "POST" && !skipDispatchReport && holds.length > 0) {
-					observeWireRequest(holds, "http", model, input, wireInit?.headers, wireInit?.body);
+				const sentAt = Date.now();
+				const holdCount = holds.length;
+				if (method === "POST" && observeDispatch) notifyRequestDispatched(holds, sentAt);
+				const pending = wireFetch(input, wireInit);
+				if (method === "POST" && observeDispatch && holdCount > 0) {
+					const dispatched = holds.length === holdCount ? holds : holds.slice(0, holdCount);
+					observeWireRequest(dispatched, "http", model, input, wireInit?.headers, wireInit?.body);
 				}
-				return response;
+				return pending;
 			},
 			// Authorized after the last wait, so what goes out was authorized
 			// for the moment it goes out (see `fetchAuthorizedAtWire`).

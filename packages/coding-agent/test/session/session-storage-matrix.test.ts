@@ -37,6 +37,7 @@ import {
 	setAgentDir,
 	TempDir,
 } from "@oh-my-pi/pi-utils";
+import { openTestSqlClient } from "../helpers/sql-session-storage";
 import { beginSettingsTest, restoreSettingsTestState, type SettingsTestState } from "../helpers/settings-test-state";
 
 type Kind = "file" | "sql";
@@ -111,7 +112,7 @@ async function openFixture(kind: Kind): Promise<Fixture> {
 			["session:", "  storage: sql", "  sql:", `    dsnFile: ${dsnFile}`, ""].join("\n"),
 		);
 		const open = async (): Promise<SessionStorage> => {
-			const client = new SQL(url);
+			const client = openTestSqlClient(url);
 			clients.push(client);
 			const opened = await SqlSessionStorage.create({ client });
 			// A store loads no row when it opens; a launch in the project loads its session directory first.

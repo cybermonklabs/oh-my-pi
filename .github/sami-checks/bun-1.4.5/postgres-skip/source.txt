@@ -1,0 +1,7 @@
+import {test, expect, describe, it} from "bun:test";
+const unfit = "the server has no transaction_timeout";
+if (unfit) console.log(`transaction_timeout cases skipped: ${unfit}`);
+describe("on a PostgreSQL server", () => {
+	it.skipIf(unfit !== undefined)("transaction_timeout: a left value ends no store transaction", () => { expect(1).toBe(1); });
+});
+test("reads the store's server once", () => { expect(1).toBe(1); });

@@ -1,5 +1,5 @@
 /**
- * The rows of LINUX-2309's `c-member-tests` for the sixth review of the member (9aa51ddd, comment 95153588)
+ * Model-route regression tests (round 6)
  * that hold how a turn the router blocks ends for the caller that asked for it: findings 12 to 15, each
  * named after it (`round 6, finding N (...)`). Each row drives a production entry point (the extension API
  * as an extension calls it, a file-backed session closed and opened again, RPC mode's `steer` and
@@ -58,7 +58,7 @@ async function eventually(predicate: () => boolean, ms = 3_000): Promise<boolean
 	return true;
 }
 
-describe("c-member-tests rows: review round 6 of the member (9aa51ddd, 95153588), the blocked turn's ending", () => {
+describe("model-route rows: review round 6, the blocked turn's ending", () => {
 	it("round 6, finding 12 (deliver the stop to the extension that requested the turn): an extension's pi.sendMessage with triggerTurn, while every route cools past the bound, rejects with the retryable stop, its route and its deadline, and the host still reports the failure", async () => {
 		const PROBE = "act on the probe";
 		let probe: (() => Promise<{ delivered: boolean; stop?: RouteStopShape }>) | undefined;
@@ -152,13 +152,16 @@ describe("c-member-tests rows: review round 6 of the member (9aa51ddd, 95153588)
 			const cooldownEnd = Date.now() + HOUR_MS;
 			rows.registry.suppressSelector(SOL_ROUTE, cooldownEnd);
 			const { live, requests } = rows.session({ model: rows.sol, chains: SOL_TO_OPUS, answer: () => OK });
-			// What an RPC client waits on: whether each `agent_end` is terminal, and `session_settled`.
+			// What an RPC client waits on: whether each end is terminal, and `session_settled`. An `agent_end` is emitted
+			// only once nothing can resume the run (terminal); a model loop that stops while the run goes on emits
+			// `agent_pause` (not terminal).
 			const terminalEnds: boolean[] = [];
 			const settledFrames: string[] = [];
 			const settleWatcher = new RpcSessionSettleWatcher(live, frame => settledFrames.push(frame.type));
 			live.subscribe(event => {
 				settleWatcher.observe(event);
-				if (event.type === "agent_end") terminalEnds.push(event.isTerminal !== false);
+				if (event.type === "agent_end") terminalEnds.push(true);
+				else if (event.type === "agent_pause") terminalEnds.push(false);
 			});
 			// While the run reads Opus's key, an extension's triggerTurn aside arrives; Opus then has no key, so
 			// the run is blocked on Sol's cooldown.

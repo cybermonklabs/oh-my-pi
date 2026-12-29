@@ -1,11 +1,11 @@
 /**
- * Session quiescence for RPC mode: separates "the agent yielded" (a terminal
- * `agent_end`) from "the session is done" (nothing live, queued, or running in
- * the background that could inject a message and wake it again).
+ * Session quiescence for RPC mode: separates "the agent yielded" (a yielded
+ * `agent_pause` or `agent_end`, reported by `prompt_result`) from "the session is
+ * done" (the run ended and nothing is live, queued, scheduled or able to wake it).
  */
 import { logger } from "@oh-my-pi/pi-utils";
 import type { AgentSession, AgentSessionEvent } from "../../session/agent-session";
-import { isSessionSettled, type SessionSettleHost, waitForSessionSettlement } from "../../session/session-settle";
+import { isSessionSettled, type SessionSettleState } from "../../session/session-settle";
 import type { RpcSessionSettledFrame } from "./rpc-types";
 
 /**
@@ -14,23 +14,20 @@ import type { RpcSessionSettledFrame } from "./rpc-types";
  */
 export type RpcScheduledTurnProbe = () => boolean;
 
-/**
- * A session wait that ends when one settle input clears, or (`settleAsyncWork`) when the background
- * work it saw has finished and delivered, which can happen with no `agent_end`.
- */
+/** A session wait that ends when one settle input clears, which can happen with no `agent_end`. */
 type SettleInputWait =
 	| "waitForAdmittedSubmissions"
 	| "waitForStreamEnd"
+	| "waitForRunEnd"
 	| "waitForQueueDrain"
-	| "settleAsyncWork"
 	| "waitForSessionTransition";
 
 /**
- * Session surface watched for RPC quiescence: the settle predicate's inputs, the background
- * drain, the disposal and transition flags, and the waits that re-check them.
+ * Session surface watched for RPC quiescence: the settle predicate's inputs, the disposal and
+ * transition flags, and the waits that re-check them.
  */
-export type RpcSessionSettleState = SessionSettleHost &
-	Pick<AgentSession, "isDisposed" | "isSessionTransitioning" | SettleInputWait>;
+export type RpcSessionSettleState = SessionSettleState &
+	Pick<AgentSession, "isDisposed" | "isSessionTransitioning" | "subscribeWakeState" | SettleInputWait>;
 
 /**
  * A scheduled-turn probe whose every "not settled" answer marks `watcher` active,
@@ -55,20 +52,19 @@ async function nextMacrotask(): Promise<void> {
 }
 
 /**
- * Emits `session_settled` once per stretch of agent activity, after the final
- * run yields and background work that could wake the session has drained. A
- * stretch opens at `agent_start` or at any "not settled" answer of
- * {@link isSettled}, so every busy report is closed, even when no run starts.
- * Re-checks on every terminal `agent_end`, after session transitions, and when an
- * admitted submission, live stream, queued message, background work or session
- * transition that a busy answer saw clears. Never settles while a session
- * transition is applying or rolling back: it can still restore what a wait saw
- * cleared. Never settles while a {@link hold} is open either: an RPC command or
- * extension action that changes the session holds settlement for its whole run,
- * so every `prompt_result` it causes is written first, and the release that ends
- * the last hold checks once. For the same reasons, a session change in progress
- * (a transition, or an open hold) reads as not settled, and the `session_settled`
- * that closes that answer follows the change's frames.
+ * Emits `session_settled` once per stretch of agent activity, after the run's
+ * `agent_end` and its `prompt_result` frames. A stretch opens at `agent_start` or
+ * at any "not settled" answer of {@link isSettled}, so every busy report is closed,
+ * even when no run starts. Re-checks on every `agent_end`, after session
+ * transitions, and when an admitted submission, live stream, active run, queued
+ * message, background wake source or session transition that a busy answer saw
+ * clears. Never settles while a session transition is applying or rolling back:
+ * it can still restore what a wait saw cleared. Never settles while a {@link hold} is open either: an
+ * RPC command or extension action that changes the session holds settlement for
+ * its whole run, so every `prompt_result` it causes is written first, and the
+ * release that ends the last hold checks once. For the same reasons, a session
+ * change in progress (a transition, or an open hold) reads as not settled, and
+ * the `session_settled` that closes that answer follows the change's frames.
  */
 export class RpcSessionSettleWatcher {
 	/** Agent activity since the last `session_settled`. */
@@ -79,6 +75,8 @@ export class RpcSessionSettleWatcher {
 	#holds = 0;
 	/** Settle waits with a re-check armed: at most one per input. */
 	readonly #armedWaits = new Set<SettleInputWait>();
+	/** One wake-state subscription while background work keeps the stretch busy. */
+	#unwatchWakeState: (() => void) | undefined;
 	readonly #session: RpcSessionSettleState;
 	readonly #output: (frame: RpcSessionSettledFrame) => void;
 	readonly #scheduledTurn: RpcScheduledTurnProbe | undefined;
@@ -94,12 +92,11 @@ export class RpcSessionSettleWatcher {
 	}
 
 	/**
-	 * Track agent activity: `agent_start` opens a stretch and a terminal `agent_end`
-	 * re-checks it.
+	 * Track agent activity: `agent_start` opens a stretch and `agent_end` re-checks it.
 	 */
 	observe(event: AgentSessionEvent): void {
 		if (event.type === "agent_start") this.#active = true;
-		else if (event.type === "agent_end" && event.isTerminal !== false) void this.check();
+		else if (event.type === "agent_end") void this.check();
 	}
 
 	/**
@@ -144,17 +141,30 @@ export class RpcSessionSettleWatcher {
 
 	/**
 	 * Arm one coalesced re-check for each busy input of a live session that can clear
-	 * with no `agent_end`: an admitted submission, a live stream, queued messages,
-	 * pending background work, and a session transition.
+	 * with no `agent_end`: an admitted submission, a live stream, an active run, queued
+	 * messages, background wake sources, and a session transition.
 	 */
 	#armBusyWaits(): void {
 		const session = this.#session;
-		if (session.isDisposed) return;
+		if (session.isDisposed) {
+			this.#stopWatchingWakeState();
+			return;
+		}
 		if (session.hasAdmittedSubmission) this.#recheckAfter("waitForAdmittedSubmissions");
 		if (session.isStreaming) this.#recheckAfter("waitForStreamEnd");
+		if (session.isRunActive) this.#recheckAfter("waitForRunEnd");
 		if (session.queuedMessageCount > 0) this.#recheckAfter("waitForQueueDrain");
-		if (session.hasPendingAsyncWork()) this.#recheckAfter("settleAsyncWork");
 		if (session.isSessionTransitioning) this.#recheckAfter("waitForSessionTransition");
+		if (session.wakeSources === undefined) {
+			this.#stopWatchingWakeState();
+		} else if (!this.#unwatchWakeState) {
+			this.#unwatchWakeState = session.subscribeWakeState(() => void this.check());
+		}
+	}
+
+	#stopWatchingWakeState(): void {
+		this.#unwatchWakeState?.();
+		this.#unwatchWakeState = undefined;
 	}
 
 	/**
@@ -164,8 +174,7 @@ export class RpcSessionSettleWatcher {
 	#recheckAfter(wait: SettleInputWait): void {
 		if (this.#armedWaits.has(wait)) return;
 		this.#armedWaits.add(wait);
-		const cleared = this.#session[wait]();
-		void cleared
+		void this.#session[wait]()
 			.catch(error => logger.warn("RPC session settle wait failed", { wait, error: String(error) }))
 			.finally(() => {
 				this.#armedWaits.delete(wait);
@@ -174,15 +183,13 @@ export class RpcSessionSettleWatcher {
 	}
 
 	/**
-	 * Settle the current stretch of activity if the session is quiet, waiting out
-	 * background work that will wake it. A live run is left alone: its own
-	 * terminal `agent_end` triggers the next check. Each check reads the predicate
-	 * again, so a session still busy writes no frame and re-arms the re-checks for
-	 * what keeps it busy. During a session transition it writes no frame either: a
-	 * wait may have ended on state the transition can still restore, so the
-	 * re-checks are armed again and the transition's end checks anew. While a
-	 * {@link hold} is open, at entry or after the hops, it writes no frame: the
-	 * release that ends the last hold checks anew.
+	 * Settle the current stretch of activity if the session is quiet. Each check
+	 * reads the predicate again, so a session still busy writes no frame and
+	 * re-arms the re-checks for what keeps it busy. During a session transition it
+	 * writes no frame either: a wait may have ended on state the transition can still
+	 * restore, so the re-checks are armed again and the transition's end checks anew.
+	 * While a {@link hold} is open, at entry or after the hops, it writes no frame:
+	 * the release that ends the last hold checks anew.
 	 */
 	async check(): Promise<void> {
 		if (this.#holds > 0) return;
@@ -198,12 +205,6 @@ export class RpcSessionSettleWatcher {
 				// after it, and session_settled must follow them.
 				await nextMacrotask();
 				await nextMacrotask();
-				if (this.#active) {
-					await waitForSessionSettlement(this.#session, {
-						isCurrent: () => this.#active,
-						scheduledTurn: this.#scheduledTurn,
-					});
-				}
 			} while (this.#recheck);
 			// No await from here to the frame, so no hold can open in between.
 			if (this.#holds > 0 || !this.#active) return;
@@ -211,6 +212,7 @@ export class RpcSessionSettleWatcher {
 				this.#armBusyWaits();
 				return;
 			}
+			this.#stopWatchingWakeState();
 			this.#active = false;
 			this.#output({ type: "session_settled" });
 		} catch (error) {

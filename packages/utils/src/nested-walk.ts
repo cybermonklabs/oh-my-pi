@@ -150,24 +150,12 @@ export class ContainerPairPath {
 }
 
 /**
- * Whether `value` nests objects or arrays past `levels` levels, read by a walk
- * that keeps its own stack and stops at the first node past them, so a cycle
- * answers true. It calls no getter or `toJSON` of the value, so the writer
- * that walks the value next calls each once, as `JSON.stringify` alone would:
- * it reads no accessor property, does not go into an object whose `toJSON`
- * (its own or inherited) is a function (`JSON.stringify` writes what that
- * returns instead), and reads an array by index, not through its iterator. A
- * `toJSON` key that holds anything else, which JSON can carry (`"toJSON":
- * null`), is a key like the rest, as `JSON.stringify` writes it, and a
- * `toJSON` getter is not called: its object is walked. Nor does it go into a
- * proxy, whose traps are the value's own code too (a `has` trap that throws
- * would stop the check, where `JSON.stringify` calls none but `get`,
- * `ownKeys` and `getOwnPropertyDescriptor`). A value nested past `levels`
- * only below a `toJSON` function, a getter or a proxy answers false; a writer
- * that relies on the answer still falls back on the engine's stack overflow
- * ({@link isStackOverflow}) for it. A browser bundle resolves
- * `node:util/types` to the stats client's checks (`client-bundle.ts`), which
- * cannot tell a proxy from its target, so there a proxy is walked.
+ * Whether `value` nests containers past `levels`, without invoking its code
+ * before the JSON writer does. Accessors, proxies and callable `toJSON`
+ * results are left to the writer; it can still fall back on stack overflow.
+ * A non-callable `toJSON` is an ordinary data key. Arrays are read by index,
+ * never through an overridden iterator. Browser bundles use the stats shim's
+ * `isProxy`, which cannot distinguish a proxy from its target.
  */
 export function nestsDeeperThan(value: unknown, levels: number): boolean {
 	const nodes: unknown[] = [value];
@@ -194,19 +182,13 @@ export function nestsDeeperThan(value: unknown, levels: number): boolean {
 	return false;
 }
 
-/** The value of `holder`'s own data property `key`, or `undefined` for an accessor (not called) or a missing key. */
+/** Read a data property without calling an accessor that the writer must read only once. */
 function ownDataValue(holder: object, key: string | number): unknown {
 	const descriptor = Object.getOwnPropertyDescriptor(holder, key);
 	return descriptor !== undefined && "value" in descriptor ? descriptor.value : undefined;
 }
 
-/**
- * Whether `JSON.stringify` writes what `node`'s `toJSON` returns in its place:
- * the first `toJSON` on `node` or its prototypes, as `JSON.stringify` finds
- * it, is a function. It reads the property's descriptor, so a `toJSON` getter
- * is not called (and answers false), and a `toJSON` that holds other data
- * leaves `node` written by its keys.
- */
+/** Follow inherited toJSON descriptors without invoking a getter. */
 function writesThroughToJSON(node: object): boolean {
 	for (let holder: object | null = node; holder !== null; holder = Object.getPrototypeOf(holder)) {
 		const descriptor = Object.getOwnPropertyDescriptor(holder, "toJSON");
@@ -217,13 +199,13 @@ function writesThroughToJSON(node: object): boolean {
 
 /**
  * Whether `error` is the `RangeError` the engine throws when a recursion
- * (`JSON.stringify`'s, `structuredClone`'s) runs out of stack: its message is
- * `Maximum call stack size exceeded` (JavaScriptCore ends it with a period).
- * A `RangeError` that the value's own code throws (a `toJSON`, a getter) is
- * not one, so a walk that falls back on this error does not run that code
- * again. Code of the value's own that runs out of stack itself (a getter that
- * recurses without end) throws the same error and cannot be told from it: a
- * walk that falls back runs that code again.
+ * (`JSON.stringify`'s, `structuredClone`'s, `Bun.deepEquals`') runs out of
+ * stack: its message is `Maximum call stack size exceeded` (JavaScriptCore
+ * ends it with a period). A `RangeError` that the value's own code throws (a
+ * `toJSON`, a getter) is not one, so a walk that falls back on this error does
+ * not run that code again. Code of the value's own that runs out of stack
+ * itself (a getter that recurses without end) throws the same error and cannot
+ * be told from it: a walk that falls back runs that code again.
  */
 export function isStackOverflow(error: unknown): error is RangeError {
 	return error instanceof RangeError && error.message.startsWith("Maximum call stack size exceeded");

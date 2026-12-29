@@ -63,16 +63,16 @@ Each start reports:
   round trips, rows by area, in-memory counts, and the sequential scans the phase's statements planned. `turn`
   says when the turn began. A count of the turn with no mark reads "not measured".
 
-  **The limit of the split:** the process copies its in-memory counters when it makes the request; the proxy
-  and the log split when the mock receives it, a few milliseconds later. A statement the process sends in that
-  gap is counted before the turn, though it came after the process's own mark. A check that allows more during
-  the turn than before it (reads of the opened session's subdirectory) can only see such a read as worse, never
-  better. In the other direction, a statement the process issued before the request but that reaches the proxy
-  after the mock's receipt is counted during the turn, as the wire orders it.
+   **The limit of the split:** the process copies its in-memory counters when it makes the request; the proxy
+   and the log split when the mock receives it, a few milliseconds later. A statement the process sends in that
+   gap is counted before the turn, though it came after the process's own mark. A check that allows more during
+   the turn than before it (reads of the opened session's subdirectory) can only see such a read as worse, never
+   better. In the other direction, a statement the process issued before the request but that reaches the proxy
+   after the mock's receipt is counted during the turn, as the wire orders it.
 
 - **Planned sequential scans** (`phases.<phase>.plannedSeqScans`, `seq-scans.ts`): each distinct statement on
   a store table is prepared with the parameter types of its client's Parse message and planned by `EXPLAIN
-EXECUTE` with the values of its first run, or by its generic plan when a value was binary or that fails; the
+  EXECUTE` with the values of its first run, or by its generic plan when a value was binary or that fails; the
   scans of that plan times its runs in the phase, a parallel scan counted once in the leader and once per
   planned worker, as the server counts it. A plan made once can disagree with what the server ran (a run
   whose values give another plan, a scan repeated inside a loop or a subplan), so per table the planned scans
@@ -100,7 +100,7 @@ breakdowns (`opened`) show the calls on its files.
 - A PostgreSQL 16 or later of your own, reached over TCP at `127.0.0.1` or `localhost`, with a login that may
   create databases and set `log_statement` on them (a superuser), and the `en_US.UTF-8` locale available to
   the server. Every database is made with `LOCALE_PROVIDER libc LC_COLLATE 'en_US.UTF-8' LC_CTYPE
-'en_US.UTF-8'`, where `'a/b' < 'a0'` is false, as on a live store.
+  'en_US.UTF-8'`, where `'a/b' < 'a0'` is false, as on a live store.
 - For the statement counts: the server's log as a file (`--server-log`), with `[%p]` in `log_line_prefix`,
   and preferably `db=%d` too (`%m [%p] db=%d `).
 - Each source tree with `bun install` done and its native addon in place. A build is started from source:
@@ -238,8 +238,7 @@ The native observer is the existing external route's preload, not a new observer
 itself into `Bun.spawn` children despite `cleanEnv`. Bind the target source archive/seal and its matched
 native path, SHA-256 and version in that route. Verify the two actual `packages/coding-agent/src/cli.ts`
 children, their PIDs and nonempty matched native-load receipts. The harness host need not load a native.
-Do not reuse a verifier's old expectation of nine CLI children and three seance children: this command
-launches only the two recent-session CLI children. `build.revision` uses the existing tree-metadata
+This command launches only the two recent-session CLI children. `build.revision` uses the existing tree-metadata
 helper; the external source seal, not that short revision, binds edits in a working copy.
 
 ### Units and retained costs

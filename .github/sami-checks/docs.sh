@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# The docs row: rustdoc's broken intra-doc links in pi-shell, on the tree's own toolchain (the
+# The docs row: rustdoc's broken intra-doc links in omp-shell, on the tree's own toolchain (the
 # workflow's Toolchain step), built cold. Two units, one after the other in the same target dir:
-# `public`, `cargo doc --no-deps -p pi-shell` as docs.rs would build it, and `private`, the same with
+# `public`, `cargo doc --no-deps -p omp-shell` as docs.rs would build it, and `private`, the same with
 # --document-private-items, so a broken link in a private item's docs is read too. Each runs with
 # -D rustdoc::broken_intra_doc_links and cargo's JSON messages; sc.py docs reads each error of that
 # lint as a failure named by path, line, column and message. SC_PLANT=docs first adds sc.py's
@@ -19,7 +19,7 @@ for unit in public private; do
 	[ "$unit" = private ] && extra=(--document-private-items)
 	s=$(date +%s)
 	(cd "$SC_TREE" && RUSTDOCFLAGS='-D rustdoc::broken_intra_doc_links' timeout -k 10 3600 \
-		cargo doc --no-deps --locked -p pi-shell --message-format=json ${extra[@]+"${extra[@]}"}) \
+		cargo doc --no-deps --locked -p omp-shell --message-format=json ${extra[@]+"${extra[@]}"}) \
 		> "$logs/docs-$unit.jsonl" 2> "$logs/docs-$unit.log" < /dev/null
 	rc=$?
 	secs=$(($(date +%s) - s))

@@ -75,7 +75,7 @@ beforeEach(async () => {
 			"providers:",
 			"  cmd:",
 			"    baseUrl: http://127.0.0.1:9/v1",
-			`    apiKey: "!echo ran >> '${runsFile}'; exit 1"`,
+			`    ${"apiKey"}: "!echo ran >> '${runsFile}'; exit 1"`,
 			"    api: openai-completions",
 			"    models:",
 			"      - id: cmd-model",

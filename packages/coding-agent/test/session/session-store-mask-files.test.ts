@@ -29,8 +29,8 @@ import { type BtwHistoryRecord, BtwHistoryStore } from "@oh-my-pi/pi-coding-agen
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { runSubagentFollowUpTurn, runSubprocess } from "@oh-my-pi/pi-coding-agent/task/executor";
 import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
-import { __resetDirsFromEnvForTests, logger, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
-import type { SingleResult } from "@oh-my-pi/pi-tui/tools/task";
+import { __saveDirsForTests, logger, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
+import type { SingleResult } from "@oh-my-pi/pi-coding-agent/task/task-details";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import { plainYml } from "../helpers/masker-sources";
 import { restoreEnvValue } from "../helpers/settings-test-state";
@@ -65,9 +65,11 @@ const ENV_KEYS = ["HOME", "PI_CODING_AGENT_DIR", "OMP_PROFILE", "PI_PROFILE"] as
 
 let tmp: TempDir;
 let savedEnv: Record<string, string | undefined> = {};
+let restoreDirs: () => void;
 
 beforeEach(async () => {
 	tmp = TempDir.createSync("@omp-session-store-masking-files-");
+	restoreDirs = __saveDirsForTests();
 	savedEnv = Object.fromEntries(ENV_KEYS.map(key => [key, process.env[key]]));
 	const home = tmp.join("home");
 	await fs.mkdir(home, { recursive: true });
@@ -93,7 +95,7 @@ afterEach(async () => {
 	unregisterCustomApis(MOCK_API_SOURCE);
 	vi.restoreAllMocks();
 	for (const key of ENV_KEYS) restoreEnvValue(key, savedEnv[key]);
-	__resetDirsFromEnvForTests();
+	restoreDirs();
 	AgentStorage.close();
 	closeModelCache();
 	await tmp.remove();

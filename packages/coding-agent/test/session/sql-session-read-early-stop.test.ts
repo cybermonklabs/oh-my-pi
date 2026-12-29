@@ -35,14 +35,12 @@ const ID = "01a1f000-0000-7000-8000-0000000000f8";
 const BEFORE = paddedTranscript(ID, "first", "b", 8).join("");
 const AFTER = paddedTranscript(ID, "FIRST", "c", 8).join("");
 /**
- * The same two bodies under title slots of their own, whose titles have one
- * length: still of one size, with one part layout. The store holds each one's
- * title as its title metadata.
+ * Equal-size titled bodies keep the same part layout; each full write stores
+ * its slot's title as metadata independently of the stored bytes.
  */
 const TITLED_BEFORE = `${serializeTitleSlot({ title: "Title before", source: "user", updatedAt: "t1" })}${BEFORE}`;
 const TITLED_AFTER = `${serializeTitleSlot({ title: "Title after!", source: "user", updatedAt: "t2" })}${AFTER}`;
 
-/** Session {@link ID} written whole as `body` by a store that claims it, and a second store that reads it. */
 async function sessionOf(
 	db: LeaseDb,
 	body = BEFORE,

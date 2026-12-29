@@ -2,8 +2,8 @@
  * A native edit session holds the host's URL resolver, a closure over the edit tool and through it the tool's
  * whole session. The runtime roots that function for as long as the native side keeps it, so a call that is over
  * must have dropped it: otherwise every session that ever streamed an edit it did not run stays in memory until the
- * process exits. Cases from can1357/oh-my-pi#22012's edit-session-release.test.ts, plus the exits the loop settles
- * while the session lives and a close that races a queued apply.
+ * process exits. The cases cover a streamed edit that is applied, cancelled or never run before its session is
+ * disposed, the exits the loop settles while the session lives, and a close that races a queued apply.
  */
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as path from "node:path";

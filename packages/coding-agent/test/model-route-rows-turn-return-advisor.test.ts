@@ -8,6 +8,7 @@ import { describe, expect, it } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
 import type { AgentTool } from "@oh-my-pi/pi-agent-core";
 import type { MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
+import { fixedAdvisorTools } from "./helpers/agent-session-setup";
 import {
 	advisorBatch,
 	clockAt,
@@ -68,9 +69,9 @@ describe("c-agents: an advisor goes back to its requested model at its next batc
 			// Gemini reads twice; the second read passes Sonnet's cooldown.
 			advisor: (model, attempt) => (routeOf(model) === GEMINI_ROUTE ? (attempt <= 2 ? READ : OK) : OK),
 			extra: {
-				advisorTools: [
+				advisorTools: fixedAdvisorTools(
 					readTool(() => (executed.length === 1 ? start + 5 * MINUTE_MS : until + MINUTE_MS), executed),
-				],
+				),
 			},
 		});
 		expect(live.setAdvisorEnabled(true)).toBe(true);
@@ -97,7 +98,7 @@ describe("c-agents: an advisor goes back to its requested model at its next batc
 			answer: () => OK,
 			advisor: (model, attempt) =>
 				routeOf(model) === GEMINI_ROUTE ? (attempt === 1 ? READ : OK) : attempt === 1 ? REFUSAL : OK,
-			extra: { advisorTools: [readTool(() => until + MINUTE_MS, executed)] },
+			extra: { advisorTools: fixedAdvisorTools(readTool(() => until + MINUTE_MS, executed)) },
 		});
 		expect(live.setAdvisorEnabled(true)).toBe(true);
 

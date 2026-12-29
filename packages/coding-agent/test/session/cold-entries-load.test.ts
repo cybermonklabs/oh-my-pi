@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
-import type { AssistantMessage, Model } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, Model, UserMessage } from "@oh-my-pi/pi-ai";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import {
 	AppendOnlySystemPrompt,
@@ -15,7 +15,7 @@ import {
 	type SessionHeader,
 } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import { FileSessionStorage, MemorySessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { TempDir } from "@oh-my-pi/pi-utils";
 
 /** Larger than any value a cold entry keeps in memory. */
@@ -144,8 +144,8 @@ describe("cold entries after load-time passes", () => {
 			if (u1?.type !== "message" || u1.message.role !== "user") throw new Error("u1 missing");
 			if (a1?.type !== "message" || a1.message.role !== "assistant") throw new Error("a1 missing");
 			// A pass on a cold target writes through the accessor, which makes the entry whole.
-			u1.message.content = `patched u1 ${BODY}`;
-			a1.message.content = [{ type: "text", text: `patched a1 ${BODY}` }];
+			(u1.message as UserMessage).content = `patched u1 ${BODY}`;
+			(a1.message as AssistantMessage).content = [{ type: "text", text: `patched a1 ${BODY}` }];
 		});
 
 		const stats = manager.coldStoreStats();
@@ -171,7 +171,7 @@ describe("cold entries after load-time passes", () => {
 		const pass = (byId: Map<string, SessionEntry>) => {
 			const found = byId.get("a2");
 			if (found?.type !== "message" || found.message.role !== "assistant") throw new Error("a2 missing");
-			found.message.content = signed("a2");
+			(found.message as AssistantMessage).content = signed("a2");
 		};
 		const manager = await openWithPass(file, pass);
 
@@ -194,6 +194,44 @@ describe("cold entries after load-time passes", () => {
 		expect(manager.bodyRevision).toBe(1);
 		expect(manager.coldStoreStats().coldEntries).toBe(2);
 	});
+});
+
+it("retries a streamed prefix cut short by ENOENT instead of adopting it as the complete session", async () => {
+	using dir = TempDir.createSync("@omp-cold-replaced-load-");
+	const file = dir.join("session.jsonl");
+	// A valid prefix fits in the first chunk; the padding keeps the transcript on the streaming path.
+	const transcript = (id: string): string =>
+		[
+			{ type: "session", version: CURRENT_SESSION_VERSION, id, timestamp: TIMESTAMP, cwd: dir.path() },
+			{ type: "custom", id: `${id}-entry`, parentId: null, customType: "note", timestamp: TIMESTAMP },
+		]
+			.map(record => `${JSON.stringify(record)}\n`)
+			.join("") + "\n".repeat(8 * 1024 * 1024);
+	const replacement = transcript("replacement");
+	class ReplacedStorage extends MemorySessionStorage {
+		#replace = true;
+
+		async *readChunks(file: string, fromByte = 0): AsyncGenerator<Uint8Array> {
+			const bytes = Buffer.from(this.readTextSync(file), "utf8").subarray(fromByte);
+			for (let start = 0; start < bytes.byteLength; start += 1024 * 1024) {
+				if (start > 0 && this.#replace) {
+					this.#replace = false;
+					this.writeTextSync(file, replacement);
+					throw Object.assign(new Error(`File not found: ${file}`), { code: "ENOENT" });
+				}
+				yield bytes.subarray(start, start + 1024 * 1024);
+			}
+		}
+	}
+	const storage = new ReplacedStorage();
+	storage.writeTextSync(file, transcript("partial"));
+	const manager = await SessionManager.open(file, dir.path(), storage, { suppressBreadcrumb: true });
+	try {
+		expect(manager.getSessionId()).toBe("replacement");
+		expect(manager.getEntries().map(entry => entry.id)).toEqual(["replacement-entry"]);
+	} finally {
+		await manager.close();
+	}
 });
 
 function bundledModel(provider: "anthropic", id: string): Model {

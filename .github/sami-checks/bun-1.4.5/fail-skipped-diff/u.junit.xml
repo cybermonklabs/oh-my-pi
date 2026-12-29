@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuites name="bun test" tests="2" assertions="2" failures="1" skipped="0" time="0.024083425">
+  <testsuite name="case.test.ts" file="case.test.ts" tests="2" assertions="2" failures="1" skipped="0" time="0.005317487" hostname="sami-devbox">
+    <testcase name="reads the status" classname="" time="0.001777" file="case.test.ts" line="2" assertions="1">
+      <failure type="AssertionError" message="expect(received).toEqual(expected)&#10;&#10;  {&#10;-   &quot;skip&quot;: true,&#10;-   &quot;status&quot;: &quot;skipped&quot;,&#10;+   &quot;skip&quot;: false,&#10;+   &quot;status&quot;: &quot;done&quot;,&#10;  }&#10;&#10;- Expected  - 2&#10;+ Received  + 2&#10;">AssertionError: expect(received).toEqual(expected)&#10;&#10;  {&#10;-   &quot;skip&quot;: true,&#10;-   &quot;status&quot;: &quot;skipped&quot;,&#10;+   &quot;skip&quot;: false,&#10;+   &quot;status&quot;: &quot;done&quot;,&#10;  }&#10;&#10;- Expected  - 2&#10;+ Received  + 2&#10;&#10;      at case.test.ts:3:40&#10;</failure>
+    </testcase>
+    <testcase name="passes plain" classname="" time="0.00009" file="case.test.ts" line="5" assertions="1" />
+  </testsuite>
+</testsuites>

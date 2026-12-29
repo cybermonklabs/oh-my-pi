@@ -273,6 +273,67 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 	});
 }
 
+describe("a SQLite title query and one data page stay coherent", () => {
+	for (const changed of ["title and body", "title source", "title time"] as const) {
+		for (const early of [false, true]) {
+			it(`rejects a changed ${changed} after the title query, ${early ? "on early return" : "on completion"}`, async () => {
+				await using db = await openLeaseDb("sqlite", "sqlite");
+				const writer = await db.open({ claims: false });
+				const file = `${db.dir.path()}/one-page.jsonl`;
+				const header = `${JSON.stringify({ type: "session", id: ID, timestamp: TIMESTAMP, cwd: "/project" })}\n`;
+				const before = `${serializeTitleSlot({ title: FIRST.title, source: "user", updatedAt: TIMESTAMP })}${header}${"f".repeat(128)}\n`;
+				const after = `${serializeTitleSlot({ title: SECOND.title, source: "user", updatedAt: TIMESTAMP })}${header}${"s".repeat(128)}\n`;
+				await writer.writeText(file, before);
+				let armed = false;
+				let raced = false;
+				const reader = await db.open({
+					claims: false,
+					wrap: client => ({
+						options: client.options,
+						transaction: callback => client.transaction(callback),
+						end: () => client.end?.() ?? Promise.resolve(),
+						async unsafe(query, values) {
+							const result = await client.unsafe(query, values);
+							if (armed && query.startsWith("SELECT byte_len,")) {
+								armed = false;
+								raced = true;
+								await db.sql(
+									`UPDATE ${db.table} SET title = @1, title_source = @2, title_updated_at = @3 WHERE path = @4`,
+									[
+										changed === "title and body" ? SECOND.title : FIRST.title,
+										changed === "title source" ? "auto" : "user",
+										changed === "title time" ? "2026-11-28T00:00:00.000Z" : TIMESTAMP,
+										file,
+									],
+								);
+								// Preserve the part's rowid and boundaries, as an older in-place writer can.
+								if (changed === "title and body") {
+									await db.sql(`UPDATE ${db.table}_parts SET content = @1 WHERE path = @2`, [after, file]);
+								}
+							}
+							return result;
+						},
+					}),
+				});
+				const [row] = await db.sql(`SELECT content FROM ${db.table} WHERE path = @1`, [file]);
+				const [parts] = await db.sql(`SELECT count(*) AS count FROM ${db.table}_parts WHERE path = @1`, [file]);
+				expect({ head: row.content, parts: Number(parts.count) }).toEqual({ head: "", parts: 1 });
+				armed = true;
+				await expect(
+					(async () => {
+						let chunks = 0;
+						for await (const _chunk of reader.readChunks(file)) {
+							chunks++;
+							if (early && chunks === 2) break;
+						}
+					})(),
+				).rejects.toBeInstanceOf(SessionReadConflictError);
+				expect(raced).toBe(true);
+			});
+		}
+	}
+});
+
 /** A store on `client` under `prefix`, the writer and the reader sharing the keyspace. */
 async function redisStores(raw: () => RedisSessionStorageClient, prefix: string): Promise<Stores> {
 	const gate = new Gate();

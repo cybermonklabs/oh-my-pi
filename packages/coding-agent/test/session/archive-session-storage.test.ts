@@ -370,7 +370,7 @@ for (const backend of BACKENDS) {
 					`archive.session(${JSON.stringify(fx.a.id.slice(0, 13))}, { silent: true })`,
 				);
 				const prompts = await ns<ArchivePrompt[]>("archive.prompts({ silent: true })");
-				const found = await ns<ArchivePrompt[]>('archive.search("login", { silent: true })');
+				const found = await ns<ArchivePrompt[]>('archive.prompts({ query: "login", silent: true })');
 				const recaps = await ns<ArchiveRecap[]>("archive.recaps({ silent: true })");
 				const projects = await ns<ArchiveProject[]>("archive.projects({ silent: true })");
 				expect({

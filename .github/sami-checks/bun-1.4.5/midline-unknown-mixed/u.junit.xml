@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuites name="bun test" tests="1" assertions="0" failures="0" skipped="0" time="0.045841768">
+  <testsuite name="case.test.ts" file="case.test.ts" tests="1" assertions="0" failures="0" skipped="0" time="0.019197534" hostname="sami-devbox">
+    <testcase name="reads the device" classname="" time="0.016217" file="case.test.ts" line="2" assertions="0" />
+  </testsuite>
+</testsuites>

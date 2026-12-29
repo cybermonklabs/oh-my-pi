@@ -1,13 +1,14 @@
 import { Database } from "bun:sqlite";
 import { vi } from "bun:test";
-import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
+import type { AgentMessage, AgentTool } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import type { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage, SqliteAuthCredentialStore } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import type { AdvisorToolFactory } from "@oh-my-pi/pi-coding-agent/session/session-advisors";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { TodoTool } from "@oh-my-pi/pi-coding-agent/tools";
-import { computeNonMessageTokens } from "@oh-my-pi/pi-tui/status-line/context-usage";
+import { computeNonMessageTokens } from "@oh-my-pi/pi-coding-agent/session/context-usage";
 
 /**
  * Shared factory for building a minimal mock `AssistantMessage`
@@ -56,6 +57,11 @@ export function activateTodoTool(session: AgentSession, cwd: string): void {
 			settings: session.settings,
 		}),
 	]);
+}
+
+/** Advisor tools that hand every advisor the same fixture instances; for mocks whose state does not matter. */
+export function fixedAdvisorTools(...tools: AgentTool[]): AdvisorToolFactory {
+	return { names: () => tools.map(tool => tool.name), create: () => ({ tools }) };
 }
 
 /** A session whose settings load a `--config` overlay file. */

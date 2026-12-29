@@ -17,7 +17,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { scheduler } from "node:timers/promises";
-import type { AgentToolCall, SpeculativeOperationSink } from "@oh-my-pi/pi-agent-core";
+import type { AgentToolCall, SpeculativeLaunchAuthorizer } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { unregisterCustomApis } from "@oh-my-pi/pi-ai/api-registry";
@@ -25,6 +25,7 @@ import * as envApiKey from "@oh-my-pi/pi-ai/env-api-key";
 import { createMockModel, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
 import { closeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async";
+import * as jobControlModule from "@oh-my-pi/pi-coding-agent/async/job-control";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { disposeAllVmContexts } from "@oh-my-pi/pi-coding-agent/eval/js/context-manager";
@@ -34,20 +35,27 @@ import { AgentRegistry, MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
-import { hasRestorableTurn, plainTurnAbortReason } from "@oh-my-pi/pi-coding-agent/session/exit-diagnostics";
-import { GENERIC_ABORT_SENTINEL, USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
+import {
+	hasRestorableTurn,
+	plainTurnAbortReason,
+	recordSessionActivation,
+} from "@oh-my-pi/pi-coding-agent/session/exit-diagnostics";
+import {
+	AGENT_KILL_LABEL,
+	GENERIC_ABORT_SENTINEL,
+	USER_INTERRUPT_LABEL,
+} from "@oh-my-pi/pi-coding-agent/session/messages";
 import { activeBranch, type SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { collectSubSessions, type SubSession } from "@oh-my-pi/pi-coding-agent/session/sub-sessions";
 import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import * as discoveryModule from "@oh-my-pi/pi-coding-agent/task/discovery";
 import * as executorModule from "@oh-my-pi/pi-coding-agent/task/executor";
-import { type RestoreOutcome, restoreSession } from "@oh-my-pi/pi-coding-agent/task/restore";
+import { restoreSession } from "@oh-my-pi/pi-coding-agent/task/restore";
 import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
-import { isTaskToolDetails, type SingleResult } from "@oh-my-pi/pi-tui/tools/task";
+import { isTaskToolDetails, type SingleResult } from "@oh-my-pi/pi-coding-agent/task/task-details";
 import * as piUtils from "@oh-my-pi/pi-utils";
 import { __resetDirsFromEnvForTests, postmortem, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
-import { restoringSessionManager } from "./helpers/restoring-session-manager";
 import { restoreEnvValue } from "./helpers/settings-test-state";
 
 const MOCK_API_SOURCE = "restore-after-parent-abort-test";
@@ -132,11 +140,8 @@ const CELL_CALL = {
 };
 
 /** The host's go-ahead for every launch, as under auto-allow approval with no lifecycle handlers. */
-const launchSink: SpeculativeOperationSink = {
-	maxInFlight: 2,
-	admit: async () => undefined,
+const launchAuthorizer: SpeculativeLaunchAuthorizer = {
 	authorizeLaunch: async () => ({ allowed: true }),
-	close: () => {},
 };
 
 function oauthLogin(account: string) {
@@ -286,13 +291,16 @@ async function openParentWithKeyedWorkers(
 		enableLsp: false,
 		skipPythonPreflight: true,
 	});
+	// The CLI records this activation after SDK creation, before any work starts.
+	recordSessionActivation(session.sessionManager);
+	await session.sessionManager.ensureOnDisk();
 	cleanups.push(() => session.dispose());
 	if (delegation === "eval") cleanups.push(() => disposeAllVmContexts());
 	const task = session.getToolByName("task");
 	const launches =
 		options.openSpeculation === false
 			? undefined
-			: await task?.speculation?.stream?.open({ coordinator: launchSink, parentToolCallId: CALL.id });
+			: await task?.speculation?.stream?.open({ coordinator: launchAuthorizer, parentToolCallId: CALL.id });
 	if (!task || (options.openSpeculation !== false && !launches))
 		throw new Error("Expected the task tool to launch streamed items");
 	return { parent: session, task, launches, runs, firstRunStarted: firstRunStarted.promise };
@@ -311,15 +319,7 @@ async function restoreInNewProcess(
 	runs: readonly Promise<SingleResult>[],
 	neutralize?: (entry: SessionEntry) => boolean,
 	resumed?: (manager: SessionManager) => void,
-): Promise<{
-	outcome: RestoreOutcome;
-	parentEntries: SessionEntry[];
-	parentLeafId: string | null;
-	subagents: SubSession[];
-	delivered: string[];
-	/** The restored parent session's `restoreInterruptedTurn`, as `restoreSession` called it. */
-	restoreTurn: ReturnType<typeof vi.fn>;
-}> {
+) {
 	await Promise.allSettled(runs);
 	const parentFile = parent.sessionManager.getSessionFile();
 	if (!parentFile) throw new Error("Expected a persisted parent session file");
@@ -330,6 +330,7 @@ async function restoreInNewProcess(
 	AgentRegistry.resetGlobalForTests();
 	// The new process reads the parent's transcript as the last one left it in its file.
 	const reopened = await SessionManager.open(parentFile, undefined, undefined, { suppressBreadcrumb: true });
+	recordSessionActivation(reopened);
 	resumed?.(reopened);
 	const parentEntries = reopened
 		.getEntries()
@@ -337,7 +338,6 @@ async function restoreInNewProcess(
 			entry.type === "custom" && neutralize?.(entry) ? { ...entry, customType: "neutralized-by-test" } : entry,
 		);
 	const leafId = reopened.getLeafId();
-	await reopened.close();
 	const manager = new AsyncJobManager({});
 	cleanups.push(() => manager.dispose({ timeoutMs: 1000 }));
 	const delivered: string[] = [];
@@ -347,13 +347,20 @@ async function restoreInNewProcess(
 	vi.spyOn(executorModule, "runSubagentFollowUpTurn").mockImplementation(async options => subagentResult(options.id));
 	const restoreTurn = vi.fn(async (_options?: unknown) => false);
 	const outcome = await restoreSession({
-		sessionManager: restoringSessionManager(parentFile, parentEntries, leafId),
+		sessionManager: {
+			getSessionFile: () => parentFile,
+			getEntries: () => parentEntries,
+			getLeafId: () => leafId,
+			appendCustomEntry: reopened.appendCustomEntry.bind(reopened),
+			flush: reopened.flush.bind(reopened),
+		},
 		asyncJobManager: manager,
 		settings: Settings.isolated(),
 		restoreInterruptedTurn: restoreTurn,
 	} as unknown as AgentSession);
 	for (const id of outcome.subagents) await manager.getJob(id)?.promise;
 	await manager.drainDeliveries({ filter: { ownerId: MAIN_AGENT_ID } });
+	await reopened.close();
 	return {
 		outcome,
 		parentEntries,
@@ -428,9 +435,10 @@ describe("omp --restore after a streamed task call discarded a sync launch waiti
 });
 
 describe("omp --restore after the parent's process exit cut off a streamed task call that discarded a launch whose retries had run out", () => {
-	for (const [label, keepDiscardRecord] of [
-		["relaunches nothing: the parent's transcript records the discard", true],
-		["control: relaunches the launch when the discard record is read as another entry", false],
+	for (const [label, keepDiscardRecord, retireDiscarded] of [
+		["relaunches nothing: the parent's transcript records the discard", true, false],
+		["control: relaunches the launch when the discard record is read as another entry", false, false],
+		["relaunches nothing with real retirement: the parent's transcript records the discard", true, true],
 	] as const) {
 		it(
 			label,
@@ -454,11 +462,35 @@ describe("omp --restore after the parent's process exit cut off a streamed task 
 				await firstRunStarted;
 				await Promise.allSettled(runs);
 				expect(runs).toHaveLength(1);
+				// The paired rows isolate the discard entry from U's independent retirement.
+				// The third row keeps real retirement and the original positive assertions.
+				const retirementSkipped = retireDiscarded ? undefined : Promise.withResolvers<void>();
+				const cancelAgentRegistration = jobControlModule.cancelAgentRegistration;
+				const retirement =
+					retirementSkipped &&
+					vi
+						.spyOn(jobControlModule, "cancelAgentRegistration")
+						.mockImplementation(async (scope, ownerId, id, reason) => {
+							if (
+								scope.agentRegistry !== AgentRegistry.global() ||
+								ownerId !== parent.getAgentId() ||
+								id !== "SpentWorker" ||
+								reason !== AGENT_KILL_LABEL
+							) {
+								return cancelAgentRegistration(scope, ownerId, id, reason);
+							}
+							retirementSkipped.resolve();
+							return { id, status: "cancelled", message: "Record-only discard fixture skips retirement." };
+						});
 				// The call finishes with other arguments, so dispatch never adopts the launch; then the process goes away.
 				await launches.finalize({
 					toolCall: CALL,
 					args: { ...launched, tasks: [{ ...launched.tasks[0]!, task: "Summarize the notes instead." }] },
 				});
+				if (retirementSkipped && retirement) {
+					await retirementSkipped.promise;
+					retirement.mockRestore();
+				}
 				const cutOffReply: AssistantMessage = {
 					role: "assistant",
 					content: [{ ...CALL, arguments: launched }],

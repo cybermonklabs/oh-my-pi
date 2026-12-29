@@ -1,18 +1,31 @@
-import { RedisClient, SQL } from "bun";
+import { RedisClient } from "bun";
+import {
+	mysqlIsolationReads,
+	mysqlTestClient,
+	type MySqlTestIsolation,
+	openTestSqlClient,
+} from "../helpers/sql-session-storage";
 import { RedisSessionStorage } from "@oh-my-pi/pi-coding-agent/session/redis-session-storage";
-import { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
+import { SqlSessionStorage, type SqlSessionStorageClient } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { createInterface } from "node:readline";
-const cfg = JSON.parse(process.argv[2]);
-const client = cfg.redis ? new RedisClient(cfg.url) : new SQL(cfg.url);
+const cfg: { url: string; table: string; redis: boolean; isolation?: MySqlTestIsolation } = JSON.parse(process.argv[2]);
+const client = cfg.redis ? new RedisClient(cfg.url) : mysqlTestClient(openTestSqlClient(cfg.url), cfg.isolation);
 const store = cfg.redis
 	? await RedisSessionStorage.create({ client: client as RedisClient, prefix: cfg.table })
-	: await SqlSessionStorage.create({ client: client as SQL, table: cfg.table, claims: false, createTable: false });
+	: await SqlSessionStorage.create({
+			client: client as SqlSessionStorageClient,
+			table: cfg.table,
+			claims: false,
+			createTable: false,
+		});
 console.log(JSON.stringify({ ready: true }));
 for await (const line of createInterface({ input: process.stdin })) {
 	const c = JSON.parse(line);
 	let error: string | undefined;
+	let reads: string[] | undefined;
 	try {
-		await store.refresh();
+		if (c.op === "isolation") reads = await mysqlIsolationReads(client as SqlSessionStorageClient, cfg.table);
+		else await store.refresh();
 		if (c.op === "write") await store.writeText(c.path, c.body);
 		if (c.op === "stream") await store.writeLinesAtomic(c.path, [c.body]);
 		if (c.op === "append") {
@@ -31,7 +44,7 @@ for await (const line of createInterface({ input: process.stdin })) {
 		error = String(e);
 	}
 	await store.drain().catch(() => {});
-	console.log(JSON.stringify({ error }));
+	console.log(JSON.stringify({ error, reads }));
 }
 if (cfg.redis) (client as RedisClient).close();
-else await (client as SQL).end();
+else await (client as SqlSessionStorageClient).end?.();

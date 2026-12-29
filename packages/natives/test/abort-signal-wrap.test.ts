@@ -1,176 +1,125 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { describe, expect, test } from "bun:test";
 import * as path from "node:path";
+import { spawnText } from "./helpers/tnatives1";
 
-const FIXTURES_DIR = path.join(import.meta.dir, "fixtures");
-const PROBE_PATH = path.join(FIXTURES_DIR, "abort-signal-wrap-probe.ts");
+const PROBE_PATH = path.join(import.meta.dir, "fixtures", "abort-signal-wrap-probe.ts");
 
-// Calibrated on Bun 1.4.5 Linux x64 (W = 2,000, N = 10,000):
-// red growth across 10 runs was 2,186.6–2,294.9 KiB; green growth was 5.9–15.4 KiB.
-// 256 KiB sits > 16x above max green and > 8x below min red.
-const T1_WARMUP = 2_000;
-const T1_COUNT = 10_000;
-const T1_MAX_GROWTH_BYTES = 256 * 1024;
-const T1_TIMEOUT_MS = 60_000;
+// Calibrated on Bun 1.4.5 Linux x64 (W = 2,000, N = 10,000): red growth across 10 runs was
+// 2,186.6–2,294.9 KiB; green growth was 5.9–15.4 KiB. 256 KiB sits > 16x above max green and > 8x below min red.
+const WARMUP = 2_000;
+const COUNT = 10_000;
+const MAX_GROWTH_BYTES = 256 * 1024;
+const TIMEOUT_MS = 60_000;
 
-// Unit forms mimalloc prints in the `current` column (`B` for values under
-// 1 KiB, `KiB`, `MiB`, plus bare `0` with no unit). Any other unit throws so a
-// changed Bun dump format fails the test rather than silently passing.
-const MIMALLOC_UNIT_MULTIPLIERS: Record<string, number> = {
-	B: 1,
-	KiB: 1024,
-	MiB: 1024 * 1024,
-};
+const UNITS: Record<string, number> = { B: 1, KiB: 1024, MiB: 1024 * 1024 };
+/** A mimalloc size column: bare `0`, or a number with an optional unit. */
+const SIZE = String.raw`(0(?![.\d])(?:\s+[A-Za-z]+)?|\d+(?:\.\d+)?(?:\s+[A-Za-z]+)?)`;
+const BIN_S_LINE = new RegExp(String.raw`^\s*bin\s+S\s+(\d+)\s*:\s*${SIZE}\s*${SIZE}\s*${SIZE}`);
 
-interface MimallocSmallBins {
+interface SmallBins {
+	/** Live bytes of each bin, by bin index. */
 	bins: Map<number, number>;
-	totalBytes: number;
+	total: number;
 }
 
-const BIN_S_LINE_RE = /^\s*bin\s+S\s+(\d+)\s*:\s*(.*)$/;
-const SIZE_TOKEN_RE = /^(0(?![.\d])(?:\s+[A-Za-z]+)?|\d+(?:\.\d+)?(?:\s+[A-Za-z]+)?)/;
-
-function consumeSizeToken(rest: string, line: string): [token: string, remaining: string] {
-	const trimmed = rest.trimStart();
-	const match = SIZE_TOKEN_RE.exec(trimmed);
-	if (!match) {
-		throw new Error(`malformed mimalloc bin S line: ${line}`);
-	}
-	return [match[1], trimmed.slice(match[0].length)];
-}
-
-function parseCurrentBytes(token: string, line: string): number {
-	if (token === "0") {
-		return 0;
-	}
-	const match = /^(\d+(?:\.\d+)?)\s+([A-Za-z]+)$/.exec(token);
-	if (!match) {
-		throw new Error(`unsupported mimalloc current value "${token}" in line: ${line}`);
-	}
-	const multiplier = MIMALLOC_UNIT_MULTIPLIERS[match[2]];
-	if (multiplier === undefined) {
-		throw new Error(`unsupported mimalloc unit "${match[2]}" in line: ${line}`);
-	}
-	return Math.round(Number(match[1]) * multiplier);
-}
-
-function parseMimallocSmallBins(dump: string): MimallocSmallBins {
+/**
+ * Reads the `current` column (the third size) of a mimalloc dump's `bin S` lines. Any unknown format throws, so a
+ * changed Bun dump format fails the test rather than silently passing.
+ */
+function smallBins(dump: string): SmallBins {
 	const bins = new Map<number, number>();
-	let totalBytes = 0;
-
+	let total = 0;
 	for (const line of dump.split(/\r?\n/)) {
-		const match = BIN_S_LINE_RE.exec(line);
-		if (!match) continue;
-		const binIndex = Number(match[1]);
-		const [, afterPeak] = consumeSizeToken(match[2], line);
-		const [, afterTotal] = consumeSizeToken(afterPeak, line);
-		const [currentToken] = consumeSizeToken(afterTotal, line);
-		const currentBytes = parseCurrentBytes(currentToken, line);
-		bins.set(binIndex, currentBytes);
-		totalBytes += currentBytes;
+		if (!/^\s*bin\s+S\s+\d+\s*:/.test(line)) continue;
+		const fields = BIN_S_LINE.exec(line);
+		if (!fields) throw new Error(`malformed mimalloc bin S line: ${line}`);
+		const current = fields[4];
+		let bytes = 0;
+		if (current !== "0") {
+			const match = /^(\d+(?:\.\d+)?)\s+(B|KiB|MiB)$/.exec(current);
+			if (!match) throw new Error(`unsupported mimalloc current value "${current}" in line: ${line}`);
+			bytes = Math.round(Number(match[1]) * UNITS[match[2]]);
+		}
+		bins.set(Number(fields[1]), bytes);
+		total += bytes;
 	}
-
-	if (bins.size === 0) {
-		throw new Error("mimalloc dump contained no bin S lines");
-	}
-	return { bins, totalBytes };
+	if (bins.size === 0) throw new Error("mimalloc dump contained no bin S lines");
+	return { bins, total };
 }
 
-function extractMarkedBlocks(stderr: string, beginMarker: string, endMarker: string): string[] {
-	const blocks: string[] = [];
-	const escapedBegin = RegExp.escape(beginMarker);
-	const escapedEnd = RegExp.escape(endMarker);
-	const re = new RegExp(`^${escapedBegin}\\r?\\n([\\s\\S]*?)^${escapedEnd}$`, "gm");
-	for (const match of stderr.matchAll(re)) {
-		blocks.push(match[1]);
-	}
-	return blocks;
-}
-
-function formatBinsDiff(before: MimallocSmallBins, after: MimallocSmallBins): string {
-	const indices = Array.from(new Set([...before.bins.keys(), ...after.bins.keys()])).sort((a, b) => a - b);
-	const rows = indices.map(idx => {
-		const b = before.bins.get(idx) ?? 0;
-		const a = after.bins.get(idx) ?? 0;
-		return `  bin S ${String(idx).padStart(2)}: before=${b} B, after=${a} B, delta=${a - b >= 0 ? "+" : ""}${a - b} B`;
+function formatBinsDiff(before: SmallBins, after: SmallBins): string {
+	const indices = [...new Set([...before.bins.keys(), ...after.bins.keys()])].sort((a, b) => a - b);
+	const rows = indices.map(index => {
+		const b = before.bins.get(index) ?? 0;
+		const a = after.bins.get(index) ?? 0;
+		return `  bin S ${String(index).padStart(2)}: before=${b} B, after=${a} B, delta=${a - b >= 0 ? "+" : ""}${a - b} B`;
 	});
 	return [
-		`total: before=${before.totalBytes} B, after=${after.totalBytes} B, growth=${after.totalBytes - before.totalBytes} B`,
+		`total: before=${before.total} B, after=${after.total} B, growth=${after.total - before.total} B`,
 		...rows,
 	].join("\n");
 }
 
-const CLEANUP_TIMEOUT_MS = 10_000;
-const liveChildren = new Set<Bun.Subprocess>();
-
-async function terminateChild(child: Bun.Subprocess): Promise<void> {
-	try {
-		child.kill("SIGKILL");
-	} catch {
-		// Child already exited before kill.
-	}
-	await child.exited;
-}
-
-async function runProbe(warmup: number, count: number): Promise<string> {
-	const child = Bun.spawn([process.execPath, PROBE_PATH], {
-		stdout: "pipe",
-		stderr: "pipe",
-		env: {
-			...process.env,
-			PROBE_WARMUP: String(warmup),
-			PROBE_COUNT: String(count),
-		},
-	});
-	liveChildren.add(child);
-	let exited = false;
-	try {
-		const [stdout, stderr, exitCode] = await Promise.all([
-			new Response(child.stdout).text(),
-			new Response(child.stderr).text(),
-			child.exited,
-		]);
-		exited = true;
-		liveChildren.delete(child);
-		if (exitCode !== 0) {
-			throw new Error(`probe exited with ${String(exitCode)}\nstdout:\n${stdout}\nstderr:\n${stderr}`);
-		}
-		return stderr;
-	} finally {
-		if (!exited) {
-			try {
-				await terminateChild(child);
-			} finally {
-				liveChildren.delete(child);
-			}
-		}
+/**
+ * Throws when live small-bin bytes grew by `MAX_GROWTH_BYTES` or more. The error lists every bin: a total says only
+ * that memory leaked, while the bins that grew say which allocation sizes hold it.
+ */
+function checkSmallBinGrowth(beforeDump: string, afterDump: string): void {
+	const before = smallBins(beforeDump);
+	const after = smallBins(afterDump);
+	const growth = after.total - before.total;
+	if (growth >= MAX_GROWTH_BYTES) {
+		throw new Error(
+			`mimalloc small-bin live bytes grew by ${growth} B (limit < ${MAX_GROWTH_BYTES} B) across ${COUNT} fresh AbortSignal calls:\n${formatBinsDiff(before, after)}`,
+		);
 	}
 }
 
 describe.skipIf(process.platform !== "linux")("AbortSignal napi_wrap native memory", () => {
-	afterEach(async () => {
-		const remaining = Array.from(liveChildren);
-		liveChildren.clear();
-		await Promise.allSettled(remaining.map(child => terminateChild(child)));
-	}, CLEANUP_TIMEOUT_MS);
-
 	// Needs this PR's rust; PR CI loads main's newest or the published natives build.
 	test.skipIf(process.env.GITHUB_EVENT_NAME === "pull_request")(
 		"frees the native memory that a native call keeps for each new AbortSignal once the signal is collected",
 		async () => {
-			const stderr = await runProbe(T1_WARMUP, T1_COUNT);
-			const dumps = extractMarkedBlocks(stderr, "MIDUMP-BEGIN", "MIDUMP-END");
+			const { stdout, stderr, exitCode } = await spawnText([process.execPath, PROBE_PATH], {
+				env: { ...process.env, PROBE_WARMUP: String(WARMUP), PROBE_COUNT: String(COUNT) },
+				killAfterMs: TIMEOUT_MS - 5_000,
+			});
+			if (exitCode !== 0) throw new Error(`probe exited with ${exitCode}\nstdout:\n${stdout}\nstderr:\n${stderr}`);
+			const dumps = [...stderr.matchAll(/^MIDUMP-BEGIN\r?\n([\s\S]*?)^MIDUMP-END$/gm)].map(match => match[1]);
 			expect(dumps.length).toBe(2);
-
-			const before = parseMimallocSmallBins(dumps[0]);
-			const after = parseMimallocSmallBins(dumps[1]);
-			const growth = after.totalBytes - before.totalBytes;
-
-			if (growth >= T1_MAX_GROWTH_BYTES) {
-				throw new Error(
-					`mimalloc small-bin live bytes grew by ${growth} B (limit < ${T1_MAX_GROWTH_BYTES} B) across ${T1_COUNT} fresh AbortSignal calls:\n${formatBinsDiff(before, after)}`,
-				);
-			}
+			checkSmallBinGrowth(dumps[0], dumps[1]);
 		},
-		T1_TIMEOUT_MS,
+		TIMEOUT_MS,
 	);
+});
+
+describe("small-bin growth check", () => {
+	test("lists each bin's live bytes before and after once growth reaches the limit", () => {
+		// Bin 1 holds steady, bin 4 shrinks, bin 6 grows and bin 24 is new.
+		const before = [
+			"  bin S    1  :     9.1 KiB    18.9 KiB     5.7 KiB     8   B       2.4 K    not all freed",
+			"  bin S    4  :   728.7 KiB     5.7 MiB   206.2 KiB    32   B     190.0 K    not all freed",
+			"  bin S    6  :   378.3 KiB     1.8 MiB    66.5 KiB    48   B      41.4 K    not all freed",
+		];
+		const after = [
+			"  bin S    1  :     9.7 KiB    18.9 KiB     5.7 KiB     8   B       2.4 K    not all freed",
+			"  bin S    4  :   699.5 KiB     6.1 MiB   204.8 KiB    32   B     201.9 K    not all freed",
+			"  bin S    6  :   826.8 KiB     1.8 MiB   631.4 KiB    48   B      41.3 K    not all freed",
+			"  bin S   24  :     1.4 MiB     1.8 MiB     1.2 MiB     1.0 KiB     1.9 K    not all freed",
+		];
+		const diff = [
+			"total: before=285082 B, after=2120397 B, growth=1835315 B",
+			"  bin S  1: before=5837 B, after=5837 B, delta=+0 B",
+			"  bin S  4: before=211149 B, after=209715 B, delta=-1434 B",
+			"  bin S  6: before=68096 B, after=646554 B, delta=+578458 B",
+			"  bin S 24: before=0 B, after=1258291 B, delta=+1258291 B",
+		].join("\n");
+		expect(() => checkSmallBinGrowth(before.join("\n"), after.join("\n"))).toThrow(diff);
+	});
+
+	test("passes growth just below 256 KiB and fails growth of 256 KiB", () => {
+		const dump = (current: string) => `  bin S    1  :   ${current}   ${current}   ${current}`;
+		expect(() => checkSmallBinGrowth(dump("0"), dump("255.9 KiB"))).not.toThrow();
+		expect(() => checkSmallBinGrowth(dump("0"), dump("256.0 KiB"))).toThrow("grew by 262144 B");
+	});
 });

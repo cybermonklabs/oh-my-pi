@@ -1,11 +1,11 @@
 import { afterEach, describe, expect, it, setSystemTime } from "bun:test";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { registerCustomApi, unregisterCustomApis } from "../src/api-registry";
-import { OAUTH_REFRESH_SKEW_MS } from "../src/auth/refresh";
+import { oauthRefreshSkewMs } from "../src/auth/refresh";
 import type { OAuthRequestIdentity } from "../src/auth/types";
 import type { ApiKeyResolveContext, ApiKeyResolver } from "../src/auth-retry";
 import { RESOLVED_CREDENTIAL_REUSE_MS, streamSimple } from "../src/stream";
-import type { Api, DispatchHold, FetchImpl, Model } from "../src/types";
+import type { Api, DispatchHold, FetchImpl } from "../src/types";
 import { AssistantMessageEventStream } from "../src/utils/event-stream";
 import {
 	type CapturedRequest,
@@ -100,7 +100,14 @@ const common = {
 };
 
 const customApi = "credential-after-hold" as Api;
-const customModel = { ...common, id: "custom", name: "Custom", api: customApi, provider: "custom" } as Model<Api>;
+const customModel = buildModel({
+	...common,
+	id: "custom",
+	name: "Custom",
+	api: customApi,
+	provider: "custom",
+	baseUrl: "https://custom.invalid",
+});
 
 /** The key each dispatch to the custom API carried. */
 const customWire: (string | undefined)[] = [];
@@ -196,8 +203,8 @@ afterEach(() => {
 });
 
 describe("the chokepoint re-resolves a caller's key that a pause may have outlived", () => {
-	it("trusts a resolved key for half the refresher's skew, leaving the other half for the trip", () => {
-		expect(RESOLVED_CREDENTIAL_REUSE_MS).toBe(OAUTH_REFRESH_SKEW_MS / 2);
+	it("trusts a resolved key for half the default refresher's skew, leaving the other half for the trip", () => {
+		expect(RESOLVED_CREDENTIAL_REUSE_MS).toBe(oauthRefreshSkewMs(customModel.provider) / 2);
 	});
 
 	it("a custom API: dispatches with a key resolved after a pause longer than the reuse window", async () => {

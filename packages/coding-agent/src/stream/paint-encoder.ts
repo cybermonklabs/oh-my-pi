@@ -1,19 +1,36 @@
 /**
- * TUI paint → stream screen frames.
+ * Presented terminal frames → stream screen frames.
  *
  * Both consumers of a session's screen — the live `omp stream` publisher and
- * the `/record` recorder — observe `TuiPaint`s and need the same thing out of
+ * the `/record` recorder — observe the frames the terminal renderer presents
+ * ({@link StreamFrameSource}) and need the same thing out of
  * them: rows reduced to the stream-safe ANSI subset, secrets redacted, and the
  * viewport expressed as full snapshots or row patches against what the
  * consumer last emitted. {@link StreamPaintEncoder} owns that pipeline;
  * callers only decide when to drain it and where the frames go.
  */
 import { STREAM_HISTORY_LIMIT, type StreamRow } from "@oh-my-pi/pi-wire";
-import type { TuiPaint } from "@oh-my-pi/pi-tui";
+import type { PresentedFrame } from "@oh-my-pi/pi-tui";
 import type { StreamScreenFrame } from "./protocol";
 import type { StreamRedactor } from "./redactor";
 
 const IMAGE_PLACEHOLDER = "\u{10eeee}";
+
+/** Where a session's presented frames come from (the interactive mode's terminal renderer). */
+export interface StreamFrameSource {
+	/** The terminal's size now. */
+	size(): { readonly columns: number; readonly rows: number };
+	/** Observe every presented frame; returns the removal. */
+	onFrame(listener: (frame: PresentedFrame) => void): () => void;
+	/** The last frame presented (its viewport seeds a new observer), if any. */
+	current(): PresentedFrame | undefined;
+}
+
+/** The last frame of `source` as a seed: its screen, without history it already reported. */
+export function seedFrame(source: StreamFrameSource): PresentedFrame | undefined {
+	const frame = source.current();
+	return frame && { ...frame, history: [], reset: false };
+}
 
 /** Paint coalescing window between encoder drains; bounds frame rate for live viewers and recordings alike. */
 export const STREAM_FLUSH_INTERVAL_MS = 50;
@@ -109,8 +126,8 @@ export class StreamPaintEncoder {
 	#redactor: StreamRedactor;
 	/** Raw rows of the latest paint; normalized and redacted only when drained. */
 	#pendingRawViewport: readonly string[] | undefined;
-	/** Already-encoded viewport awaiting (re)send; set only by {@link resync}. */
-	#pendingViewport: StreamRow[] | undefined;
+	/** Replays must apply newly learned secrets instead of reusing stale encoded rows. */
+	#lastRawViewport: readonly string[] | undefined;
 	/** Raw history rows; normalized and redacted only when drained. */
 	#pendingHistory: string[] = [];
 	#pendingHistorySkipped = 0;
@@ -139,12 +156,11 @@ export class StreamPaintEncoder {
 			this.#pendingReset ||
 			this.#pendingHistory.length > 0 ||
 			this.#pendingHistorySkipped > 0 ||
-			this.#pendingRawViewport !== undefined ||
-			this.#pendingViewport !== undefined
+			this.#pendingRawViewport !== undefined
 		);
 	}
 
-	push(paint: TuiPaint): void {
+	push(paint: PresentedFrame): void {
 		if (paint.reset) {
 			this.#pendingReset = true;
 			this.#pendingForceFull = true;
@@ -168,11 +184,11 @@ export class StreamPaintEncoder {
 		this.#pendingColumns = paint.columns;
 		this.#pendingRows = paint.rows;
 		this.#pendingRawViewport = paint.viewport;
-		this.#pendingViewport = undefined;
 	}
 
 	/** Redact rows drained from now on with `redactor`; cached rows are dropped so the next drain re-redacts. */
 	setRedactor(redactor: StreamRedactor): void {
+		redactor.retainBrokerBearers(this.#redactor);
 		this.#redactor = redactor;
 		this.#rowCache.clear();
 	}
@@ -180,7 +196,7 @@ export class StreamPaintEncoder {
 	/** Make the next drain emit a full viewport snapshot, re-sending the last one when nothing is pending. */
 	resync(): void {
 		this.#pendingForceFull = true;
-		if (this.#pendingRawViewport === undefined) this.#pendingViewport ??= this.#lastViewport;
+		this.#pendingRawViewport ??= this.#lastRawViewport;
 	}
 
 	/**
@@ -189,6 +205,10 @@ export class StreamPaintEncoder {
 	 * and the next screen drain sends a full snapshot.
 	 */
 	drain(options?: { screen?: boolean }): StreamScreenFrame[] {
+		if (this.#redactor.refreshSecrets()) {
+			this.#rowCache.clear();
+			this.#pendingRawViewport ??= this.#lastRawViewport;
+		}
 		const frames: StreamScreenFrame[] = [];
 		if (this.#pendingReset) frames.push({ t: "reset" });
 		if (this.#pendingHistory.length > 0 || this.#pendingHistorySkipped > 0) {
@@ -206,27 +226,21 @@ export class StreamPaintEncoder {
 		}
 
 		const raw = this.#pendingRawViewport;
-		const pendingViewport = this.#pendingViewport;
 		const forceFull = this.#pendingForceFull || this.#pendingReset || resized || this.#pendingAlt;
 		this.#pendingReset = false;
 		this.#pendingHistory = [];
 		this.#pendingHistorySkipped = 0;
 		this.#pendingForceFull = false;
-		if (raw === undefined && pendingViewport === undefined) return frames;
+		if (raw === undefined) return frames;
 		if (options?.screen === false) {
 			this.#pendingForceFull = true;
 			return frames;
 		}
 		this.#pendingRawViewport = undefined;
-		this.#pendingViewport = undefined;
-		let viewport: StreamRow[];
-		if (raw === undefined) {
-			viewport = pendingViewport!;
-		} else {
-			const cache = new Map<string, StreamRow>();
-			viewport = this.#encodeRows(raw, cache);
-			this.#rowCache = cache;
-		}
+		this.#lastRawViewport = raw;
+		const cache = new Map<string, StreamRow>();
+		const viewport = this.#encodeRows(raw, cache);
+		this.#rowCache = cache;
 
 		const last = this.#lastViewport;
 		this.#lastViewport = viewport;

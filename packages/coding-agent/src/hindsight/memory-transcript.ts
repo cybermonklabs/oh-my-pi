@@ -13,7 +13,12 @@ import { isRecord, logger, stableStringifyJson, stringifyDeepJson } from "@oh-my
 import { isSettingsInitialized, Settings } from "../config/settings";
 import { cfgMemoryBackend } from "../memory-backend/settings";
 import { cfgMnemopiRecallContextTurns, cfgMnemopiRetainEveryNTurns } from "../mnemopi/settings";
-import type { ResumeRecord, SessionEntry } from "../session/session-entries";
+import {
+	type CustomEntry,
+	type ResumeRecord,
+	type SessionEntry,
+	TAN_FORK_BOUNDARY_CUSTOM_TYPE,
+} from "../session/session-entries";
 import { SessionHistoryNotLoadedError } from "../session/session-history-error";
 import type { SessionManager } from "../session/session-manager";
 import { sanitizeRehydratedOpenAIResponsesAssistantMessage } from "../session/messages";
@@ -80,7 +85,7 @@ import {
 import {
 	type AppendEntryRecord,
 	type AppendExtractOptions,
-	extractMessagesFrom,
+	extractMessages,
 	isUserTurn,
 	messageEntryAt,
 } from "./transcript";
@@ -183,6 +188,12 @@ export interface MemoryTranscriptState {
 	bound?: number;
 	/** User turns among the dropped entries. */
 	userTurnsBefore: number;
+	/**
+	 * The user turns the bound dropped after each `/tan` fork boundary, by the boundary's id: what a read that cuts
+	 * there ({@link retentionView}) counts in place of {@link userTurnsBefore}. Every entry the bound dropped lies
+	 * before a boundary that has no count here.
+	 */
+	userTurnsAfterBoundary: Record<string, number>;
 	/** The newest document time a dropped record held. */
 	documentTimeBefore?: number;
 	/** Whether the bound dropped an append claim: a document's whole text is then not here. */
@@ -219,11 +230,19 @@ interface MessageFrameData {
 	toolCalls?: string[];
 }
 
+/** An unavailable initial count keeps its entry boundary until an operation's fold can resolve it. */
+export type MemoryTranscriptTrackingStart = number | { readonly entryId: string };
+
 /** What a read names: a Hindsight scope and the windows, document and recall turns it asks for. */
 export interface MemoryTranscriptQuery {
 	readonly scope?: string;
 	readonly afterUserTurn?: number;
-	readonly gate?: { readonly lastUserTurn: number; readonly everyNTurns: number; readonly forced?: boolean };
+	readonly gate?: {
+		readonly lastUserTurn: number;
+		readonly everyNTurns: number;
+		readonly forced?: boolean;
+		readonly trackingStart?: MemoryTranscriptTrackingStart;
+	};
 	readonly retain?: RetainWindowOptions;
 	readonly append?: { readonly everyNTurns: number; readonly options: AppendExtractOptions };
 	readonly documentId?: string;
@@ -247,6 +266,11 @@ export interface MemoryTranscriptQuery {
 	readonly resolveDocuments?: boolean;
 	/** Ask for the document's whole text, as a replace sends it ({@link appendRequestText}). */
 	readonly documentText?: boolean;
+	/**
+	 * The fork's own header id ({@link retentionHeaderId}) for a read of a Hindsight retain: the read leaves out every
+	 * entry up to the newest `/tan` fork boundary that names it, the transcript the fork copied from its parent.
+	 */
+	readonly retentionHeaderId?: string;
 	readonly recallTurns?: number;
 }
 
@@ -257,6 +281,7 @@ export type UnfinishedTranscriptRecord = PendingRecord & { entryId: string; last
 export interface MemoryTranscriptAnswer {
 	/** `countUserTurns`. */
 	userTurns: number;
+	gateWaits?: boolean;
 	/** `nextDocumentTime` at the read's time. */
 	documentTime: number;
 	/** `retainedPosition` of the scope, by entry id. */
@@ -286,6 +311,49 @@ export interface MemoryTranscriptAnswer {
 
 function isHindsightRecord(entry: SessionEntry): boolean {
 	return entry.type === "custom" && HINDSIGHT_TYPES.has(entry.customType);
+}
+
+function isForkBoundary(
+	entry: SessionEntry,
+): entry is CustomEntry & { customType: typeof TAN_FORK_BOUNDARY_CUSTOM_TYPE } {
+	return entry.type === "custom" && entry.customType === TAN_FORK_BOUNDARY_CUSTOM_TYPE;
+}
+
+/**
+ * `session`'s header id when it is a `/tan` fork's, which the fork's boundary names: what the reads of Hindsight's
+ * retains give as {@link MemoryTranscriptQuery.retentionHeaderId}. A recall reads the copied transcript too.
+ */
+export function retentionHeaderId(session: Pick<SessionManager, "getHeader">): string | undefined {
+	const header = session.getHeader?.();
+	return header?.parentSession ? header.id : undefined;
+}
+
+/**
+ * `state` past the newest `/tan` fork boundary that names `headerId`, its fork's own entries, with the user turns the
+ * bound dropped after that boundary as the turns before them; `state` itself where no boundary names it, as in a copy
+ * of a fork, whose boundary names the fork it was copied from.
+ */
+function retentionView(state: MemoryTranscriptState, headerId: string | undefined): MemoryTranscriptState {
+	if (headerId === undefined) return state;
+	const { journal, orders, bound } = state;
+	const at = journal.findLastIndex(entry => isForkBoundary(entry) && entry.data === headerId);
+	if (at === -1) return state;
+	const from = at + 1;
+	// The bound dropped entries after the boundary only where it kept the boundary from before its whole entries and
+	// the file orders from the boundary to them skip some.
+	let cutBound: number | undefined;
+	if (bound !== undefined && at < bound) {
+		const wholeOrder = bound < journal.length ? orders[bound]! : state.nextOrder;
+		if (wholeOrder - orders[at]! !== bound - at) cutBound = bound - from;
+	}
+	return {
+		...state,
+		journal: journal.slice(from),
+		orders: orders.slice(from),
+		frames: Math.max(0, state.frames - from),
+		bound: cutBound,
+		userTurnsBefore: state.userTurnsAfterBoundary[journal[at]!.id] ?? 0,
+	};
 }
 
 /** What `entry` keeps of a message when it is a stored state's frame of one ({@link frameOf}). */
@@ -514,8 +582,9 @@ function documentsOf(journal: readonly SessionEntry[], scope: string): Set<strin
  * The bounded form of `state` a record stores: the entries from where the next windows can start (a retain's position
  * entry, or its overlap turns before it, the turns of a first or forced retain or append, the recall query's turns)
  * and, before that, each scope's marker the position comes from with every newer one, each scope's newest pending
- * record with the entry it names, and each append document's newest claim and newest marker; any other entry is
- * dropped. Every entry it keeps it keeps without its body ({@link frameOf}), so its size follows the count of those
+ * record with the entry it names, each append document's newest claim and newest marker, and every `/tan` fork
+ * boundary with the user turns dropped after it ({@link MemoryTranscriptState.userTurnsAfterBoundary}); any other entry
+ * is dropped. Every entry it keeps it keeps without its body ({@link frameOf}), so its size follows the count of those
  * entries, not their text.
  */
 function boundMemoryTranscript(state: MemoryTranscriptState): MemoryTranscriptState {
@@ -586,17 +655,27 @@ function boundMemoryTranscript(state: MemoryTranscriptState): MemoryTranscriptSt
 	if (start === 0)
 		return boundTranscriptItems(state, { ...state, journal: journal.map(frameOf), frames: journal.length }, reach);
 	let userTurnsBefore = state.userTurnsBefore;
+	const userTurnsAfterBoundary: Record<string, number> = Object.assign(
+		Object.create(null),
+		state.userTurnsAfterBoundary,
+	);
 	let documentTimeBefore = state.documentTimeBefore;
 	let claimsTrimmed = state.claimsTrimmed;
 	const kept: SessionEntry[] = [];
 	const keptOrders: number[] = [];
+	const boundaries: string[] = [];
 	journal.forEach((entry, index) => {
-		if (index >= start || (picks.has(index) && isHindsightRecord(entry))) {
+		const boundary = isForkBoundary(entry);
+		if (index >= start || boundary || (picks.has(index) && isHindsightRecord(entry))) {
+			if (boundary) boundaries.push(entry.id);
 			kept.push(frameOf(entry));
 			keptOrders.push(state.orders[index]!);
 			return;
 		}
-		if (countsAsUserTurn(entry)) userTurnsBefore++;
+		if (countsAsUserTurn(entry)) {
+			userTurnsBefore++;
+			for (const id of boundaries) userTurnsAfterBoundary[id] = (userTurnsAfterBoundary[id] ?? 0) + 1;
+		}
 		if (picks.has(index)) {
 			kept.push(positionOf(entry));
 			keptOrders.push(state.orders[index]!);
@@ -616,6 +695,7 @@ function boundMemoryTranscript(state: MemoryTranscriptState): MemoryTranscriptSt
 			frames: kept.length,
 			bound: picked,
 			userTurnsBefore,
+			userTurnsAfterBoundary,
 			...(documentTimeBefore !== undefined && { documentTimeBefore }),
 			claimsTrimmed,
 		},
@@ -911,11 +991,44 @@ function resolveMemoryTranscriptQuery(
 	state: MemoryTranscriptState,
 	query: MemoryTranscriptQuery,
 ): MemoryTranscriptQuery {
+	const whole = state;
+	state = retentionView(state, query.retentionHeaderId);
 	if (query.afterUserTurn === undefined && query.gate === undefined) return query;
 	let turns = state.userTurnsBefore;
 	for (const entry of state.journal) if (countsAsUserTurn(entry)) turns++;
-	if (query.gate && !query.gate.forced && turns - query.gate.lastUserTurn < query.gate.everyNTurns) {
-		return { recallTurns: 0, metadataOnly: true };
+	let gate = query.gate;
+	if (gate?.trackingStart !== undefined) {
+		let start = gate.trackingStart;
+		if (typeof start !== "number") {
+			const { entryId } = start;
+			const rawIndex = whole.journal.findIndex(entry => entry.id === entryId);
+			if (rawIndex === -1) {
+				throw pastReducerBound(memoryTranscriptReducer, "the remaining retain's tracking-start entry");
+			}
+			const index = rawIndex - (whole.journal.length - state.journal.length);
+			if (index >= 0 && state.bound !== undefined && index < state.bound) {
+				throw pastReducerBound(memoryTranscriptReducer, "the remaining retain's tracking-start count");
+			}
+			let count = index < 0 ? 0 : state.userTurnsBefore;
+			for (let at = 0; at <= index; at++) if (countsAsUserTurn(state.journal[at]!)) count++;
+			start = count;
+		}
+		gate = { ...gate, lastUserTurn: Math.max(gate.lastUserTurn, start), trackingStart: start };
+		const everyNTurns = Math.max(0, turns - gate.lastUserTurn);
+		query = {
+			...query,
+			gate,
+			...(query.retain && { retain: { ...query.retain, everyNTurns } }),
+			...(query.append && { append: { ...query.append, everyNTurns } }),
+		};
+	}
+	if (gate && !gate.forced && turns - gate.lastUserTurn < gate.everyNTurns) {
+		return {
+			...(query.afterUserTurn !== undefined && { recallTurns: 0 }),
+			metadataOnly: true,
+			gate,
+			retentionHeaderId: query.retentionHeaderId,
+		};
 	}
 	return query.afterUserTurn === undefined
 		? query
@@ -931,6 +1044,7 @@ export function memoryTranscriptWindow(
 	query: MemoryTranscriptQuery,
 ): SessionReducerWindowPlan {
 	query = resolveMemoryTranscriptQuery(state, query);
+	state = retentionView(state, query.retentionHeaderId);
 	if (state.bound !== undefined) checkMemoryTranscriptBound(state, state.bound, query);
 	const { needed, firstAppendFrom } = transcriptBodyPlan(state, query);
 	const ids = new Set([...needed].map(index => state.journal[index]!.id));
@@ -1040,20 +1154,21 @@ export const memoryTranscriptReducer: SessionReducer<
 	MemoryTranscriptQuery
 > = {
 	id: "core.memory-transcript",
-	// 5: a bound trims the tool results to what a first append can name and marks the map (`toolResultsKept`).
-	version: 5,
+	// 6: a bound keeps every `/tan` fork boundary and counts the user turns it drops after each.
+	version: 6,
 	scope: "file",
 	retains:
 		"by id and without their bodies, the messages and Hindsight records from each scope's retain position entry " +
 		"and from where the next retain, append and recall windows can start, by the memory settings; before that " +
 		"each scope's position marker and newer markers, newest pending record and append documents' newest claim " +
-		"and marker",
+		"and marker, and every /tan fork boundary whole with the user turns dropped after it",
 	init: () => ({
 		journal: [],
 		orders: [],
 		nextOrder: 0,
 		frames: 0,
 		userTurnsBefore: 0,
+		userTurnsAfterBoundary: Object.create(null),
 		claimsTrimmed: false,
 		items: Object.create(null),
 		mutations: [],
@@ -1063,7 +1178,8 @@ export const memoryTranscriptReducer: SessionReducer<
 		mnemopiCursors: Object.create(null),
 	}),
 	step(state, entry) {
-		const kept = entry.type === "message" || isHindsightRecord(entry) ? entry : positionOf(entry);
+		const kept =
+			entry.type === "message" || isHindsightRecord(entry) || isForkBoundary(entry) ? entry : positionOf(entry);
 		const line = storedSessionLine(entry);
 		if (line && kept !== entry) rememberStoredSessionLine(kept, line);
 		state.journal.push(kept);
@@ -1110,6 +1226,7 @@ export const memoryTranscriptReducer: SessionReducer<
 	bound: boundMemoryTranscript,
 	read(state, now, query, history) {
 		query = resolveMemoryTranscriptQuery(state, query);
+		state = retentionView(state, query.retentionHeaderId);
 		if (state.bound !== undefined) checkMemoryTranscriptBound(state, state.bound, query);
 		const journal = readableJournal(state, query, history);
 		let userTurns = state.userTurnsBefore;
@@ -1119,9 +1236,12 @@ export const memoryTranscriptReducer: SessionReducer<
 			state.documentTimeBefore === undefined ? now : state.documentTimeBefore + 1,
 		);
 		const answer: MemoryTranscriptAnswer = { userTurns, documentTime };
+		if (query.gate) {
+			answer.gateWaits = !query.gate.forced && userTurns - query.gate.lastUserTurn < query.gate.everyNTurns;
+		}
 		if (query.recallTurns !== undefined) {
 			answer.recallMessages = sliceLastTurnsByUserBoundary(
-				extractMessagesFrom(journal, state.bound ?? 0),
+				extractMessages(journal, state.bound ?? 0),
 				query.recallTurns,
 			);
 		}
@@ -1192,6 +1312,8 @@ export const memoryTranscriptReducer: SessionReducer<
 		// A record keeps no message whole.
 		state.journal.slice(0, state.frames).every(entry => entry.type !== "message") &&
 		Number.isSafeInteger(state.userTurnsBefore) &&
+		isRecord(state.userTurnsAfterBoundary) &&
+		Object.values(state.userTurnsAfterBoundary).every(Number.isSafeInteger) &&
 		typeof state.claimsTrimmed === "boolean" &&
 		Array.isArray(state.orders) &&
 		state.orders.length === state.journal.length &&

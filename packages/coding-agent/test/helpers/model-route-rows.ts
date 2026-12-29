@@ -1,5 +1,5 @@
 /**
- * The harness of LINUX-2309's `c-member-tests` rows (`test/model-route-rows*.test.ts`): sessions whose
+ * The harness for model-route integration tests (`test/model-route-rows*.test.ts`): sessions whose
  * every provider request goes through pi-ai's real `streamSimple`, so the process's model-call guards
  * see it, to a mock of the route it names. `calls` records each request a session's agent, advisor or
  * side stream asked for (before the guards); `requests` records each one that reached the provider.
@@ -41,7 +41,7 @@ import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { runSubprocess } from "@oh-my-pi/pi-coding-agent/task/executor";
 import { __resetDirsFromEnvForTests, removeWithRetries, setAgentDir, TempDir, withTimeout } from "@oh-my-pi/pi-utils";
-import { createInMemoryAuthStorage } from "./agent-session-setup";
+import { createInMemoryAuthStorage, fixedAdvisorTools } from "./agent-session-setup";
 
 export const SOL_ROUTE = "openai/gpt-6.2-sol";
 export const OPUS_ROUTE = "anthropic/claude-opus-5-5";
@@ -59,6 +59,8 @@ export const OVERLOADED: MockResponse = {
 export const CONTEXT_OVERFLOW: MockResponse = {
 	stopReason: "error",
 	errorMessage: "400 invalid_request_error: prompt is too long: 1250000 tokens > 1000000 maximum",
+	// Usage confirms a real overflow; text alone contradicting a fitting context remains eligible for U's walk.
+	usage: { input: 1_250_000 },
 };
 export const OK: MockResponse = { content: ["ok"] };
 
@@ -447,7 +449,7 @@ export function useRouteRows(options: { name: string; extraYml?: string; keyed?:
 				sideStreamFn: rows.recorder(options.answer, "side", sink),
 				...(options.advisor
 					? {
-							advisorTools: [],
+							advisorTools: fixedAdvisorTools(),
 							advisorStreamFn: rows.recorder(
 								options.advisor === true ? options.answer : options.advisor,
 								"advisor",
@@ -674,7 +676,6 @@ export async function runTaskSubagent(options: {
 				...options.settings,
 			}),
 			sessionFile,
-			structured: false,
 			enableLsp: false,
 			enableMCP: false,
 			enableIrc: false,

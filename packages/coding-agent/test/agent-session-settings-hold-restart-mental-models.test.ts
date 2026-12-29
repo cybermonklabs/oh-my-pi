@@ -210,8 +210,10 @@ describe("a held settings change across a restart, under Hindsight with mental m
 		try {
 			const manager = SessionManager.create(dir.path(), dir.join("sessions"), new FileSessionStorage(), {
 				suppressBreadcrumb: true,
-				providerPromptCacheKey: "held-rebuild-parent-prefix",
 			});
+			// `create` seeds only the id; a new session seeds the header's cache key. `drop` keeps it lazy, as `create`
+			// is, and leaves no session behind: the one created above was never written.
+			await manager.newSession({ providerPromptCacheKey: "held-rebuild-parent-prefix", drop: true });
 			let stored: { digest: string; blocks: string[] } | undefined;
 			const live = await runProcess(
 				dir,

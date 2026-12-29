@@ -4,6 +4,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import {
 	__resetDirsFromEnvForTests,
+	__saveDirsForTests,
 	getAgentDir,
 	getBaseConfigRoot,
 	getBrowserStateDir,
@@ -39,8 +40,10 @@ describe("config and download root overrides", () => {
 	let tempRoot = "";
 	let home = "";
 	let originalEnv: Partial<Record<(typeof ENV_KEYS)[number], string>> = {};
+	let restoreDirs: () => void;
 
 	beforeEach(async () => {
+		restoreDirs = __saveDirsForTests();
 		originalEnv = {};
 		for (const key of ENV_KEYS) {
 			originalEnv[key] = process.env[key];
@@ -61,7 +64,7 @@ describe("config and download root overrides", () => {
 			if (value === undefined) delete process.env[key];
 			else process.env[key] = value;
 		}
-		__resetDirsFromEnvForTests();
+		restoreDirs();
 		await fs.rm(tempRoot, { recursive: true, force: true });
 	});
 

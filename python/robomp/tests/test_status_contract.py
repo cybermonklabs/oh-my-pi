@@ -18,34 +18,17 @@ from fastapi.testclient import TestClient
 from robomp.config import Settings, reset_settings_cache
 from robomp.db import get_database
 from robomp.server import create_app
+from tests.paused_pool import PausedPoolFactory
 
 
-class _PausedPool:
-    """A worker pool that never dispatches, as in test_server.py.
+def _create_app(settings: Settings) -> FastAPI:
+    """Build the app with a worker pool that never dispatches.
 
     These tests queue events and then claim or inspect them; the real pool's
     dispatch loop claims a queued event as soon as it sees one, so with it a
     test's own claim could find nothing, or the event already running.
     """
-
-    async def start(self) -> None:
-        pass
-
-    async def stop(self, *, drain_timeout: float = 25.0, kill_timeout: float = 5.0) -> None:
-        pass
-
-    def wake(self) -> None:
-        pass
-
-    async def cancel_event(self, delivery_id: str) -> bool:
-        return False
-
-    async def inflight_snapshot(self) -> list[str]:
-        return []
-
-
-def _create_app(settings: Settings) -> FastAPI:
-    return create_app(settings, pool_factory=lambda *_args: _PausedPool())
+    return create_app(settings, pool_factory=PausedPoolFactory())
 
 
 # Runtime/timestamp fields vary every run; normalize them so the live payload

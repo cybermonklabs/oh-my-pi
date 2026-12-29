@@ -22,7 +22,7 @@ import {
 	retainedPosition,
 	toCodes,
 } from "@oh-my-pi/pi-coding-agent/hindsight/retain-entry";
-import { countUserTurns, extractMessagesFrom, messageEntryAt } from "@oh-my-pi/pi-coding-agent/hindsight/transcript";
+import { countUserTurns, extractMessages, messageEntryAt } from "@oh-my-pi/pi-coding-agent/hindsight/transcript";
 import {
 	findConversationRecall,
 	findDeliveredRecall,
@@ -241,7 +241,9 @@ function appendRandom(s: SessionManager, r: Rng, step: number, hiddenRecalls: bo
 			return;
 		case 8:
 		case 9:
-			s.appendModelChange(r.pick(["openai/f1", "google/f2"]), "fallback", true);
+			s.appendModelChange(r.pick(["openai/f1", "google/f2"]), "fallback", {
+				fallback: { from: "anthropic/a", trigger: "request-error" },
+			});
 			return;
 		case 10:
 			s.appendThinkingLevelChange(r.pick(["low", "medium", "high", "xhigh"]));
@@ -770,7 +772,7 @@ function readersAt(path: readonly SessionEntry[], entries: readonly SessionEntry
 		const stored = storedPromptOfEntry(entry);
 		if (stored) storedPrompts.set(stored.digest, stored);
 	}
-	const history = extractMessagesFrom(entries, 0);
+	const history = extractMessages(entries, 0);
 	const lastUser = history.findLast(message => message.role === "user");
 	return {
 		...copiedReadersAt(path, entries, read),
@@ -805,7 +807,7 @@ function readersAt(path: readonly SessionEntry[], entries: readonly SessionEntry
 		},
 		interruptedResults: createInterruptedToolResults(path).map(message => message.toolCallId),
 		pendingCalls: describePendingToolCalls(path),
-		userTurns: countUserTurns({ getEntries: () => [...entries] }),
+		userTurns: countUserTurns(entries),
 		toolLast: idsOf(
 			path.filter(
 				entry =>

@@ -2,6 +2,7 @@
 
 import { resolveCatalogPolicy } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
 import type { CatalogPolicyInputs } from "@oh-my-pi/pi-catalog/types";
+import { OPENAI_HEADERS } from "@oh-my-pi/pi-catalog/wire/codex";
 import { APP_NAME, APP_URL, USER_AGENT } from "@oh-my-pi/pi-utils";
 
 /** Options controlling provider and protocol inference headers. */
@@ -31,9 +32,32 @@ export interface InferenceHeaderOptions {
 	/**
 	 * Shared prompt-cache affinity key (see {@link resolveOpenCodeGoCacheAffinity}).
 	 * Carried only by `x-opencode-session` on the `opencode-go` backend;
-	 * protocol-native session headers and every other backend keep `sessionId`.
+	 * protocol-native session headers and every other backend keep the conversation id.
 	 */
 	cacheAffinity?: string;
+	/**
+	 * Model compat. A session header it declares (KDL `session-header` or
+	 * `prompt-cache-session-header`) is the host's own affinity header, so the
+	 * generic `x-session-id` fallback stays off. An `additive-session-header`
+	 * is sent next to the protocol's session headers instead.
+	 */
+	compat?: object;
+}
+
+/** Session header most gateways and proxies route on (bifrost, llmgateway, agentgateway, …). */
+const GENERIC_SESSION_HEADER = "x-session-id";
+
+function additiveSessionHeader(compat: object | undefined): string | undefined {
+	if (!compat || !("additiveSessionHeader" in compat)) return undefined;
+	return typeof compat.additiveSessionHeader === "string" ? compat.additiveSessionHeader : undefined;
+}
+
+function declaresSessionHeader(compat: object | undefined): boolean {
+	if (!compat) return false;
+	return (
+		("sessionHeader" in compat && compat.sessionHeader !== undefined) ||
+		("promptCacheSessionHeader" in compat && compat.promptCacheSessionHeader !== undefined)
+	);
 }
 
 /**
@@ -125,7 +149,7 @@ export function applyInferenceHeaders(headers: Record<string, string>, options: 
 
 	const isOpenCode = backend === "opencode-go" || backend === "opencode-zen";
 	const sessionId = options.sessionId;
-	const conversation = options.parentSessionId ?? sessionId;
+	const conversation = conversationSessionId(options);
 	// The conversation id and the explicit cache key are independently
 	// optional: a Go sibling lane can carry its family affinity with no
 	// conversation session in hand (V1 compaction, direct client-options
@@ -133,12 +157,31 @@ export function applyInferenceHeaders(headers: Record<string, string>, options: 
 	if (!conversation && !options.cacheAffinity) return;
 
 	if (conversation) {
+		// A host with its own session header gets only that. Every other OpenAI-
+		// or Anthropic-protocol host also gets `x-session-id`, which most
+		// gateways and proxies route on; a caller-set value wins.
+		let hostHeader = isOpenCode || declaresSessionHeader(options.compat);
 		if (options.protocol === "anthropic") {
 			setHeader(headers, "X-Claude-Code-Session-Id", conversation);
+			// Official Anthropic keeps Claude Code's exact header set.
+			hostHeader ||= backend === "anthropic";
 		} else if (options.protocol === "openai" && backend === "openai") {
-			setHeader(headers, "session_id", conversation);
+			// codex-rs `build_session_headers` sends hyphenated ids on every auth
+			// path, API key included; a root thread's session and thread ids coincide.
+			setHeader(headers, OPENAI_HEADERS.SESSION_ID, conversation);
+			setHeader(headers, OPENAI_HEADERS.THREAD_ID, conversation);
 			setHeader(headers, "x-client-request-id", sessionId ?? conversation);
+			hostHeader = true;
+		} else if (backend === "openai-codex") {
+			// The Codex transport sets codex-rs's session headers itself.
+			hostHeader = true;
 		}
+		if (!hostHeader && options.protocol !== "google") {
+			setHeaderIfAbsent(headers, GENERIC_SESSION_HEADER, conversation);
+		}
+		// e.g. Copilot's `/v1/messages` answers `msg_blocked` without `X-Client-Session-Id` (#20678).
+		const additive = additiveSessionHeader(options.compat);
+		if (additive) setHeaderIfAbsent(headers, additive, conversation);
 	}
 
 	if (isOpenCode) {

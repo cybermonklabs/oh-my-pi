@@ -1,33 +1,42 @@
-<task-result id="{{id}}" agent="{{agentName}}" status="{{status}}" duration="{{duration}}"{{#if missingYield}} missing-yield="{{missingYield}}"{{/if}}>
-{{#if truncated}}{{#if meta}}<meta lines="{{meta.lineCount}}" size="{{meta.charSize}}" />{{/if}}{{/if}}
-{{#if modelFallback}}
-<model served="{{modelFallback.served}}"{{#if modelFallback.requested}} requested="{{modelFallback.requested}}"{{/if}} fallback="true" />
-{{/if}}
-{{#if abortReason}}
-<abort-reason>{{abortReason}}{{#if resumable}} — the agent is still live with its full context; message it via `write agent://{{id}}` to resume instead of redoing the work.{{/if}}</abort-reason>
-{{else}}
-{{#if budgetCrossed}}
-<budget-notice requests="{{budgetRequests}}" budget="{{budgetLimit}}">This run crossed its soft request budget{{#if resumable}} and is still resumable: message it via `write agent://{{id}}` to continue in the same session with its full context and no request budget on that turn.{{else}} before yielding.{{/if}}</budget-notice>
-{{/if}}
-{{/if}}
-{{#if error}}
+<task-result id="{{id}}" agent="{{agentName}}" status="{{status}}"{% if model %} model="{{model}}"{% endif %}{% if fallback %} fallback="true"{% endif %} duration="{{duration}}"{% if missingYield %} missing-yield="{{missingYield}}"{% endif %}>
+{% if truncated %}{% if meta %}<meta lines="{{meta.lineCount}}" size="{{meta.charSize}}" />{% endif %}{% endif %}
+{% if modelFallback %}
+<model served="{{modelFallback.served}}"{% if modelFallback.requested %} requested="{{modelFallback.requested}}"{% endif %} fallback="true" />
+{% endif %}
+{% if modelNotice %}
+<model-notice>{{modelNotice}}</model-notice>
+{% endif %}
+{% if abortReason %}
+<abort-reason>{{abortReason}}{% if resumable %} — the agent is still live with its full context; message it via `write agent://{{id}}` to resume instead of redoing the work.{% endif %}</abort-reason>
+{% elif budgetCrossed %}
+<budget-notice requests="{{budgetRequests}}" budget="{{budgetLimit}}">This run crossed its soft request budget{% if resumable %} and is still resumable: message it via `write agent://{{id}}` to continue in the same session with its full context.{% else %} before yielding.{% endif %}</budget-notice>
+{% endif %}
+{% if error %}
 <error>{{error}}</error>
-{{/if}}
-{{#if retryFailure}}
-<retry-failure kind="{{retryFailure.kind}}"{{#if retryFailure.resetAt}} reset-at="{{retryFailure.resetAt}}"{{/if}} />
-{{/if}}
-{{#if truncated}}
+{% endif %}
+{% if retryFailure %}
+<retry-failure kind="{{retryFailure.kind}}"{% if retryFailure.resetAt %} reset-at="{{retryFailure.resetAt}}"{% endif %} />
+{% endif %}
+{% if truncated %}
 <preview full-output="agent://{{id}}">
 {{preview}}
 </preview>
-{{else}}
+{% else %}
 <output>
 {{preview}}
 </output>
-{{/if}}
-{{#if mergeSummary}}
+{% endif %}
+{% if handedOffJobs %}
+<handed-off-jobs>
+Still running when the agent finished; now yours: results arrive as your follow-ups. Not needed? Write `proc://<id>/kill` with empty `content`.
+{% for job in handedOffJobs %}
+- `{{job.id}}`: {{job.label}}
+{% endfor %}
+</handed-off-jobs>
+{% endif %}
+{% if mergeSummary %}
 <merge-summary>
 {{mergeSummary}}
 </merge-summary>
-{{/if}}
+{% endif %}
 </task-result>

@@ -14,7 +14,7 @@ export interface MnemopiLlmCompleteOptions {
 	model?: string | null;
 	task?: MnemopiLlmCompletionTask;
 	/**
-	 * The instance's {@link MnemopiRuntimeOptions.beforeDispatch}, for a
+	 * The instance's {@link MnemopiOptions.beforeDispatch}, for a
 	 * completion that puts its own request on the wire: await it before the
 	 * request's deadline starts, and give it to the request as its
 	 * `beforeDispatch` so every attempt waits on it too.
@@ -40,20 +40,51 @@ export interface MnemopiEmbeddingProvider {
 	available?(): boolean | Promise<boolean>;
 }
 
+/** A remote embedding request that produced no vectors; the embedding call returns null. */
+export interface EmbeddingRequestFailure {
+	baseUrl: string;
+	model: string;
+	/** HTTP status; undefined for network errors, timeouts, and malformed responses. */
+	status?: number;
+	/** Provider response text or error message. */
+	message: string;
+}
+
 export interface MnemopiEmbeddingRuntimeOptions {
 	disabled?: boolean;
 	model?: string;
+	/** Whether the resolved remote embedding endpoint may be called. */
+	allowRemote?: (baseUrl: string) => boolean;
+	/** Whether local inference and loading an uncached local model are allowed. */
+	allowLocal?: () => boolean;
+	allowLocalLoad?: () => boolean;
 	apiUrl?: string;
 	apiKey?: ApiKey;
 	provider?: MnemopiEmbeddingProvider | ((texts: readonly string[]) => EmbeddingOutput | Promise<EmbeddingOutput>);
 	/** Override `MNEMOPI_EMBEDDING_MAX_INPUT_CHARS`. `0` disables the cap. See `config.embeddingMaxInputChars`. */
 	maxInputChars?: number;
-	/** Override `MNEMOPI_EMBEDDING_BATCH_SIZE`: max texts per embedding API request. */
+	/** Override `MNEMOPI_EMBEDDING_BATCH_SIZE`: max texts per local or hosted embedding request. */
 	batchSize?: number;
+	/**
+	 * Override `MNEMOPI_EMBEDDING_QUERY_PREFIX`: text prepended to recall queries before
+	 * embedding, for instruction-tuned embedders (Qwen3-Embedding `Instruct: …\nQuery: `,
+	 * E5 `query: `). Stored memories are embedded unchanged.
+	 */
+	queryPrefix?: string;
+	/**
+	 * Override `MNEMOPI_EMBEDDING_INPUT_TYPE`: send `input_type` with API requests, `query` for
+	 * recall queries and `passage` for stored memories. NVIDIA NIM asymmetric embedders reject
+	 * requests without it.
+	 */
+	inputType?: boolean;
+	/** Called for every failed embedding API request, so a host can surface it; exceptions are ignored. */
+	onRequestFailed?: (failure: EmbeddingRequestFailure) => void;
 }
 
 export interface MnemopiLlmRuntimeOptions {
 	enabled?: boolean;
+	/** Whether a configured remote endpoint may be called at request time. */
+	allowRemote?: () => boolean;
 	baseUrl?: string;
 	apiKey?: ApiKey;
 	model?: string | Model<Api>;
@@ -65,33 +96,25 @@ export interface MnemopiLlmRuntimeOptions {
 	consolidationPrompt?: string;
 }
 
-export interface MnemopiRuntimeOptions {
-	embeddings?: false | MnemopiEmbeddingRuntimeOptions;
-	llm?: false | MnemopiLlmRuntimeOptions | Model<Api> | MnemopiLlmCompletion;
-	/** Verbose diagnostics: escalates best-effort failure logs from debug to warn. */
-	debug?: boolean;
-	/**
-	 * Awaited before every remote request the instance makes: each attempt at
-	 * a completion or embedding endpoint, and each pi-ai model request. A
-	 * custom completion receives it as {@link MnemopiLlmCompleteOptions.beforeDispatch}.
-	 * A host that gates its requests holds them here; a rejection fails the
-	 * request, which then degrades like any other failed remote call.
-	 */
-	beforeDispatch?: DispatchHold;
-}
-
 export interface ResolvedMnemopiEmbeddingRuntimeOptions {
 	disabled?: boolean;
 	model?: string;
+	allowRemote?: (baseUrl: string) => boolean;
+	allowLocal?: () => boolean;
+	allowLocalLoad?: () => boolean;
 	apiUrl?: string;
 	apiKey?: ApiKey;
 	provider?: MnemopiEmbeddingProvider;
 	maxInputChars?: number;
 	batchSize?: number;
+	queryPrefix?: string;
+	inputType?: boolean;
+	onRequestFailed?: (failure: EmbeddingRequestFailure) => void;
 }
 
 export interface ResolvedMnemopiLlmRuntimeOptions {
 	enabled?: boolean;
+	allowRemote?: () => boolean;
 	baseUrl?: string;
 	apiKey?: ApiKey;
 	model?: string | Model<Api>;

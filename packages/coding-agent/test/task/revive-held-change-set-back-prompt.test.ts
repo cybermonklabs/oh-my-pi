@@ -4,7 +4,7 @@
  * revive. A later sync sets the change back before the revive. The revive sends the stored prompt as its fixed prompt
  * and declares the tools its settings give, which no longer include `grep`, so its prompt tells the model of a tool
  * it can never call, on every request it makes. A session that made no model call after the change and stored the
- * prompt it last sent lists only what it declares. The same holds for a change the pods' sync makes to the task
+ * prompt it last sent lists only what it declares. The same holds for a synced change to the task
  * agents (`task.disabledAgents` disabling `scout`): set back, the revived prompt still tells the model `scout` cannot
  * be spawned although its settings allow it.
  */
@@ -19,10 +19,12 @@ import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
+import type { PersistedSessionInit } from "@oh-my-pi/pi-coding-agent/session/session-entries";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { runSubprocess } from "@oh-my-pi/pi-coding-agent/task/executor";
 import { createPersistedSubagentReviverFactory } from "@oh-my-pi/pi-coding-agent/task/persisted-revive";
-import { __resetDirsFromEnvForTests, removeWithRetries, setAgentDir } from "@oh-my-pi/pi-utils";
-import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
+import { __saveDirsForTests, removeWithRetries, setAgentDir } from "@oh-my-pi/pi-utils";
+import { createInMemoryAuthStorage, RELOAD_CALLS, reloadOverlay } from "../helpers/agent-session-setup";
 import {
 	answer,
 	gatewayModelsYml,
@@ -38,9 +40,9 @@ const MINUTE_MS = 60_000;
 const ENV_KEYS = ["HOME", "PI_CODING_AGENT_DIR", "OMP_PROFILE", "PI_PROFILE"] as const;
 const AGENT_ID = "HeldGateWorker";
 
-/** The overlay sessions start under: one-hour cache entries, background jobs on, and subagents that stay until parked. */
+/** One-hour cache entries without warming, background jobs on, and subagents that stay until parked. */
 const INITIAL = [
-	"providers:\n  cacheRetention: long",
+	"providers:\n  cacheRetention: long\n  cacheWarming: off",
 	"modelRoles:\n  default: anthropic/claude-opus-5-5",
 	"async:\n  enabled: true",
 	"marketplace:\n  autoUpdate: off",
@@ -55,8 +57,14 @@ const INITIAL = [
 /** {@link INITIAL} with `grep` gated off: where the subagent starts, and what the second sync sets back. */
 const GREP_OFF = `${INITIAL}grep:\n  enabled: false\n`;
 
-/** {@link INITIAL} with the `scout` agent disabled, a change the pods' sync makes to the task agents. */
-const SCOUT_OFF = INITIAL.replace("agentIdleTtlMs: 0", "agentIdleTtlMs: 0\n  disabledAgents: [scout]");
+/**
+ * {@link INITIAL} with one more level of task recursion, so the subagent itself gets the `task` tool and its spawn
+ * roster (the default depth of 1 gives a subagent no `task` tool at all).
+ */
+const SPAWNING = INITIAL.replace("agentIdleTtlMs: 0", "agentIdleTtlMs: 0\n  maxRecursionDepth: 2");
+
+/** {@link SPAWNING} with the `scout` agent disabled by a synced task setting. */
+const SCOUT_OFF = SPAWNING.replace("agentIdleTtlMs: 0", "agentIdleTtlMs: 0\n  disabledAgents: [scout]");
 
 /** The real clock, read before the test moves it. */
 const realNow = Date.now.bind(Date);
@@ -66,46 +74,41 @@ function setClock(offsetMs: number): void {
 }
 
 /** The tool names the prompt's tool inventory lists. */
-function inventory(request: MessagesRequest | undefined): string[] {
+function inventory(request: Pick<MessagesRequest, "system"> | undefined): string[] {
 	const lines = textOf(request?.system).split("\n");
 	const start = lines.indexOf("# Tool Inventory");
 	if (start === -1) throw new Error("Expected the prompt's tool inventory");
-	const names: string[] = [];
-	for (const line of lines.slice(start + 1)) {
-		const name = /^- (?:.*: )?`([^`]+)`$/.exec(line)?.[1];
-		if (!name) break;
-		names.push(name);
-	}
-	return names;
+	return (lines[start + 1] ?? "")
+		.split(",")
+		.map(name => name.trim())
+		.filter(Boolean);
 }
 
 function declared(request: MessagesRequest | undefined): string[] {
 	return (request?.tools ?? []).map(tool => tool.name);
 }
 
-/**
- * Rewrites the overlay and reloads it as the config watcher does, then waits for the prompt rebuild, the tool reconcile
- * and the hold the change starts.
- */
-async function reload(session: AgentSession, settings: Settings, overlay: string, content: string): Promise<void> {
-	const calls = ["refreshBaseSystemPrompt", "reconcileBuiltinTools", "holdToolDeclarationChange"] as const;
-	const spies = calls
-		.filter(call => typeof (session as unknown as Record<string, unknown>)[call] === "function")
-		.map(call => vi.spyOn(session as unknown as Record<string, () => Promise<void>>, call));
-	await Bun.write(overlay, content);
-	await settings.reloadFromDisk();
-	await Promise.resolve();
-	await Promise.all(spies.flatMap(spy => spy.mock.results.map(result => result.value)));
-	for (const spy of spies) spy.mockRestore();
+/** The agents a `task` tool description lists as spawnable, sorted. */
+function taskRoster(description: string | undefined): string[] {
+	if (description === undefined) throw new Error("Expected a task tool description");
+	const lines = description.split("\n");
+	const start = lines.indexOf("# Available Agents");
+	if (start === -1) throw new Error("Expected the task tool's agent roster");
+	return lines
+		.slice(start + 1)
+		.flatMap(line => /^- `([^`]+)`/.exec(line)?.[1] ?? [])
+		.sort();
 }
 
 describe("a cold revive after a held change is set back", () => {
 	let savedEnv: Record<string, string | undefined> = {};
 	let root: string;
+	let restoreDirs: () => void;
 	const cleanups: (() => Promise<void> | void)[] = [];
 
 	beforeEach(async () => {
 		savedEnv = Object.fromEntries(ENV_KEYS.map(key => [key, process.env[key]]));
+		restoreDirs = __saveDirsForTests();
 		root = await fs.mkdtemp(path.join(os.tmpdir(), "omp-revive-set-back-"));
 		const home = path.join(root, "home");
 		await fs.mkdir(path.join(home, "work"), { recursive: true });
@@ -125,7 +128,7 @@ describe("a cold revive after a held change is set back", () => {
 		AgentRegistry.resetGlobalForTests();
 		vi.restoreAllMocks();
 		for (const key of ENV_KEYS) restoreEnvValue(key, savedEnv[key]);
-		__resetDirsFromEnvForTests();
+		restoreDirs();
 		AgentStorage.close();
 		closeModelCache();
 		await removeWithRetries(root);
@@ -150,7 +153,13 @@ describe("a cold revive after a held change is set back", () => {
 		start: string,
 		changed: string,
 		tools: string[],
-	): Promise<{ first: MessagesRequest | undefined; woken: MessagesRequest }> {
+	): Promise<{
+		first: MessagesRequest | undefined;
+		parked: PersistedSessionInit;
+		/** The `task` description the subagent declares while it holds the change, and the one its settings give. */
+		heldTask: { declared: string | undefined; settingsGive: string | undefined };
+		woken: MessagesRequest;
+	}> {
 		const { cwd, overlay, settings } = await loadSettings();
 		await Bun.write(overlay, start);
 		await settings.reloadFromDisk();
@@ -170,8 +179,16 @@ describe("a cold revive after a held change is set back", () => {
 		const result = await runSubprocess({
 			cwd,
 			artifactsDir: path.join(root, "artifacts"),
-			agent: { name: "task", description: "test", systemPrompt: "test", source: "bundled", tools, spawns: "*" },
+			agent: {
+				name: "task",
+				description: "test",
+				systemPrompt: "test",
+				source: "bundled",
+				tools,
+				spawns: ["scout", "reviewer"],
+			},
 			task: "report done",
+			outputSchema: { type: "string" },
 			index: 0,
 			id: AGENT_ID,
 			modelOverride: "anthropic/claude-opus-5-5",
@@ -183,11 +200,26 @@ describe("a cold revive after a held change is set back", () => {
 			enableIrc: false,
 		});
 		expect(result.exitCode).toBe(0);
+		// Structured output makes the scripted `yield` a supported terminal tool, not an unknown-tool retry.
+		expect(gateway.requests).toHaveLength(1);
 		// The sync changes the setting while the subagent waits with a bound prompt; it parks holding the change.
 		setClock(MINUTE_MS);
 		const subagent = localSession(AgentRegistry.global().get(AGENT_ID)?.session);
-		await reload(subagent, settings, overlay, changed);
+		await reloadOverlay({ session: subagent, settings, overlay }, changed, RELOAD_CALLS);
+		const held = subagent.withheldPromptBuildState;
+		const sessionFile = subagent.sessionManager.getSessionFile();
+		if (!held || !sessionFile) throw new Error("Expected a held prompt build in a persisted session");
+		// The held change sends nothing before the park.
+		expect(gateway.requests).toHaveLength(1);
+		// While the change is held the `task` tool declares what the bound request sent; its settings give the change.
+		const heldTask = {
+			declared: subagent.getToolByName("task")?.description,
+			settingsGive: subagent.getAllToolInfos().find(tool => tool.name === "task")?.description,
+		};
 		await AgentLifecycleManager.global().park(AGENT_ID);
+		const stored = await SessionManager.peekSessionInit(sessionFile);
+		if (!stored?.init) throw new Error("Expected the parked session's revival contract");
+		expect(stored.init.systemPrompt).toEqual(held.systemPrompt);
 		// A later sync sets the change back before anything revives the subagent.
 		await Bun.write(overlay, start);
 		await settings.reloadFromDisk();
@@ -210,7 +242,7 @@ describe("a cold revive after a held change is set back", () => {
 			settings,
 			enableLsp: false,
 		})(ref);
-		if (!reviver) throw new Error("Expected a persisted reviver");
+		if (typeof reviver !== "function") throw new Error("Expected a persisted reviver");
 		const revived = localSession(await reviver(ref));
 		cleanups.push(() => revived.dispose());
 		const before = gateway.requests.length;
@@ -222,25 +254,35 @@ describe("a cold revive after a held change is set back", () => {
 		const [first] = gateway.requests;
 		const woken = gateway.requests[before];
 		if (!woken) throw new Error("Expected the revived subagent's request");
-		return { first, woken };
+		return { first, parked: stored.init, heldTask, woken };
 	}
 
 	it("revives a parked subagent on a prompt that lists only the tools it declares", async () => {
-		const { first, woken } = await parkSetBackRevive(GREP_OFF, INITIAL, ["read", "grep"]);
+		const { first, parked, woken } = await parkSetBackRevive(GREP_OFF, INITIAL, ["read", "grep"]);
 		// Preconditions: the subagent started without `grep`, and the revived one, under the gate set back, declares no
 		// `grep`.
 		expect(declared(first)).not.toContain("grep");
 		expect(inventory(first)).not.toContain("grep");
+		expect(inventory({ system: parked.systemPrompt })).toContain("grep");
+		expect(parked.heldChangeBase?.settings).toContainEqual({ id: "grep.enabled", value: false });
+		expect(inventory({ system: parked.heldChangeBase?.systemPrompt })).not.toContain("grep");
 		expect(declared(woken)).not.toContain("grep");
 
 		expect(inventory(woken).filter(name => !declared(woken).includes(name))).toEqual([]);
 	}, 60_000);
 
 	it("revives a parked subagent on the prompt its settings give once a held task.disabledAgents change is set back", async () => {
-		const { first, woken } = await parkSetBackRevive(INITIAL, SCOUT_OFF, ["read", "grep", "task"]);
+		const { first, heldTask, woken } = await parkSetBackRevive(SPAWNING, SCOUT_OFF, ["read", "grep", "task"]);
 		const firstLines = textOf(first?.system).split("\n");
-		// Preconditions: the subagent started with `scout` available and the revived one declares the tools it started with.
-		expect(firstLines.some(line => line.includes("read-only `scout`"))).toBe(true);
+		const firstTask = first?.tools?.find(tool => tool.name === "task")?.description;
+		const wokenTask = woken.tools?.find(tool => tool.name === "task")?.description;
+		// Preconditions: the subagent started with `scout` spawnable beside the `reviewer` control its spawn list also
+		// names. The synced change disables `scout`: its settings give `reviewer` alone, while the held tool still
+		// declares what the bound request sent. The revived one declares the tools it started with, `scout` again.
+		expect(taskRoster(firstTask)).toEqual(["reviewer", "scout"]);
+		expect(taskRoster(heldTask.settingsGive)).toEqual(["reviewer"]);
+		expect(taskRoster(heldTask.declared)).toEqual(["reviewer", "scout"]);
+		expect(taskRoster(wokenTask)).toEqual(["reviewer", "scout"]);
 		expect(declared(woken)).toEqual(declared(first));
 
 		// The settings are those it started under again, so its prompt is the one it started on.

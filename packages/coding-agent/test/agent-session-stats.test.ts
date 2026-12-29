@@ -1,176 +1,87 @@
-import { afterAll, afterEach, beforeAll, describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
-import { Agent, type AgentTool, Tokenizer } from "@oh-my-pi/pi-agent-core";
-import type { AssistantMessage, Message, Model, ToolResultMessage, Usage, UserMessage } from "@oh-my-pi/pi-ai";
+import { type AgentTool, Tokenizer } from "@oh-my-pi/pi-agent-core";
+import type { AssistantMessage, Message, Model, ToolResultMessage, Usage } from "@oh-my-pi/pi-ai";
 import { redactSensitiveCredentials, withCredentialRedaction } from "@oh-my-pi/pi-ai/providers/transform-messages";
-import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
-import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { estimateToolSchemaTokens } from "@oh-my-pi/pi-coding-agent/session/context-usage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { TempDir } from "@oh-my-pi/pi-utils";
-import { estimateToolSchemaTokens } from "@oh-my-pi/pi-tui/status-line/context-usage";
+import { createAssistantMessage } from "./helpers/agent-session-setup";
+import { createTestSession, disposeTestSessions, harnessDir, onDispose, sonnet } from "./helpers/t-agent-session-7";
+
+const zeroCost = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 };
+
+function usage(input: number, output = 0, extra: Partial<Usage> = {}): Usage {
+	return { input, output, cacheRead: 0, cacheWrite: 0, totalTokens: input + output, cost: zeroCost, ...extra };
+}
+
+function reply(text: string, extra: Partial<AssistantMessage> = {}): AssistantMessage {
+	return { ...createAssistantMessage(text), model: sonnet().id, timestamp: 1, ...extra };
+}
+
+const resultBase = { role: "toolResult" as const, toolName: "read", isError: false, timestamp: 3 };
+
+function toolResult(toolCallId: string, text: string, extra: Partial<ToolResultMessage> = {}): ToolResultMessage {
+	return { ...resultBase, toolCallId, content: [{ type: "text", text }], ...extra };
+}
+
+function seeded(messages: Message[]): SessionManager {
+	const manager = SessionManager.inMemory();
+	for (const message of messages) manager.appendMessage(message);
+	return manager;
+}
+
+function appendUsage(manager: SessionManager, input: number, cost = input, extra: Partial<Usage> = {}): void {
+	const { api, provider, model, stopReason } = reply("");
+	const spent = usage(input, 0, { cost: { ...zeroCost, total: cost }, ...extra });
+	const context = { sessionId: manager.getSessionId(), parentId: manager.getLeafId() };
+	manager.appendModelUsage(
+		{ purpose: "auto-thinking", role: "smol", api, provider, model, stopReason, usage: spent },
+		context,
+	);
+}
 
 describe("AgentSession session stats", () => {
-	let authStorage: AuthStorage;
-	let modelRegistry: ModelRegistry;
-	let session: AgentSession | undefined;
-	// `AgentSession.dispose` waits up to 5s for post-prompt tasks, 3s for its parallel subsystem teardown and 5s for
-	// the agent run to settle, so a hook or test allows each session it disposes this long.
-	const SESSION_DISPOSE_TIMEOUT_MS = 20_000;
-	const model = (): Model => {
-		const found = modelRegistry.getAll().find(candidate => candidate.contextWindow && candidate.contextWindow > 0);
-		if (!found) throw new Error("Expected a bundled model");
-		return found;
-	};
-	const appendUsage = (manager: SessionManager, target: Model, input: number, overrides: Partial<Usage> = {}) =>
-		manager.appendModelUsage(
-			{
-				purpose: "auto-thinking",
-				role: "smol",
-				api: target.api,
-				provider: target.provider,
-				model: target.id,
-				stopReason: "stop",
-				usage: {
-					input,
-					output: 0,
-					cacheRead: 0,
-					cacheWrite: 0,
-					totalTokens: input,
-					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: input },
-					...overrides,
-				},
-			},
-			{ sessionId: manager.getSessionId(), parentId: manager.getLeafId() },
-		);
-	const createStatsSession = (
-		manager: SessionManager,
-		target: Model,
-		options: { settings?: Settings; registry?: ModelRegistry } = {},
-	): AgentSession =>
-		new AgentSession({
-			agent: new Agent({
-				initialState: {
-					model: target,
-					systemPrompt: ["Test"],
-					tools: [],
-					messages: manager.buildSessionContext().messages,
-				},
-			}),
-			sessionManager: manager,
-			settings: options.settings ?? Settings.isolated({ "compaction.enabled": false }),
-			modelRegistry: options.registry ?? modelRegistry,
-		});
-
-	// Opening the SQLite credential store and loading the model catalog have no bound of their own; a loaded runner
-	// can take them past Bun's 5s default.
-	beforeAll(async () => {
-		authStorage = await AuthStorage.create(":memory:");
-		modelRegistry = new ModelRegistry(authStorage);
-	}, 30_000);
-
-	afterAll(() => {
-		authStorage.close();
-	});
-
-	afterEach(async () => {
-		// Cleared first, so a dispose that throws leaves no disposed session for the next test's teardown.
-		const disposing = session;
-		session = undefined;
-		await disposing?.dispose();
-	}, SESSION_DISPOSE_TIMEOUT_MS);
+	afterEach(disposeTestSessions);
 
 	it("includes non-transcript model usage without inflating message counts", () => {
-		const target = model();
 		const sessionManager = SessionManager.inMemory();
-		appendUsage(sessionManager, target, 11, {
-			output: 2,
-			cacheRead: 3,
-			totalTokens: 16,
-			reasoningTokens: 1,
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 6 },
-		});
-		session = createStatsSession(sessionManager, target);
+		appendUsage(sessionManager, 11, 6, { output: 2, cacheRead: 3, totalTokens: 16, reasoningTokens: 1 });
 
-		const stats = session.getSessionStats();
+		const stats = createTestSession({ sessionManager }).session.getSessionStats();
 
-		expect(stats.tokens).toEqual({
-			input: 11,
-			output: 2,
-			reasoning: 1,
-			cacheRead: 3,
-			cacheWrite: 0,
-			total: 16,
-		});
-		expect(stats.cost).toBe(6);
-		expect(stats.totalMessages).toBe(0);
-		expect(stats.assistantMessages).toBe(0);
+		expect(stats.tokens).toEqual({ input: 11, output: 2, reasoning: 1, cacheRead: 3, cacheWrite: 0, total: 16 });
+		expect(stats).toMatchObject({ cost: 6, totalMessages: 0, assistantMessages: 0 });
 	});
 
 	it("keeps mixed peak and off-peak charges in session and footer totals after resume", async () => {
-		const target = modelRegistry.find("deepseek", "deepseek-v4-flash");
-		if (!target) throw new Error("Expected bundled DeepSeek Flash");
-		using tempDir = TempDir.createSync("@omp-session-mixed-cost-");
-		const manager = SessionManager.create(tempDir.path(), tempDir.path());
+		const model = getBundledModel("deepseek", "deepseek-v4-flash")!;
+		const target = { api: model.api, provider: model.provider, model: model.id };
+		const cwd = harnessDir().path();
+		const manager = SessionManager.create(cwd, cwd);
 		manager.appendMessage({ role: "user", content: "First request", timestamp: 1 });
-		for (const [timestamp, inputCost, outputCost] of [
+		for (const [timestamp, input, output] of [
 			[Date.parse("2026-09-10T03:59:59Z"), 0.3, 1.2],
 			[Date.parse("2026-09-10T04:00:00Z"), 0.15, 0.6],
 		]) {
-			manager.appendMessage({
-				role: "assistant",
-				content: [{ type: "text", text: "Recorded response" }],
-				api: target.api,
-				provider: target.provider,
-				model: target.id,
-				timestamp,
-				stopReason: "stop",
-				usage: {
-					input: 1_000_000,
-					output: 1_000_000,
-					cacheRead: 0,
-					cacheWrite: 0,
-					totalTokens: 2_000_000,
-					cost: {
-						input: inputCost,
-						output: outputCost,
-						cacheRead: 0,
-						cacheWrite: 0,
-						total: inputCost + outputCost,
-					},
-				},
-			});
+			const cost = { ...zeroCost, input, output, total: input + output };
+			manager.appendMessage(reply("Recorded response", { ...target, timestamp, usage: usage(1e6, 1e6, { cost }) }));
 		}
-		session = createStatsSession(manager, target);
+		const { session } = createTestSession({ model, sessionManager: manager });
 		expect(session.getSessionStats().cost).toBeCloseTo(2.25, 8);
-		// This is the production status line's cumulative usage aggregator.
+		// The production status line's cumulative usage aggregator.
 		expect(manager.getUsageStatistics().cost).toBeCloseTo(2.25, 8);
 		await manager.flush();
-		const file = manager.getSessionFile();
-		if (!file) throw new Error("Expected persisted session file");
 		await session.dispose();
-		session = undefined;
 		await manager.close();
 
-		const resumed = await SessionManager.open(file, undefined, undefined, {
-			initialCwd: tempDir.path(),
-			suppressBreadcrumb: true,
-		});
-		session = createStatsSession(resumed, target);
-		try {
-			expect(session.getSessionStats().cost).toBeCloseTo(2.25, 8);
-			expect(resumed.getUsageStatistics()).toMatchObject({
-				input: 2_000_000,
-				output: 2_000_000,
-				cost: 2.25,
-			});
-		} finally {
-			await session.dispose();
-			session = undefined;
-			await resumed.close();
-		}
+		const options = { initialCwd: cwd, suppressBreadcrumb: true };
+		const resumed = await SessionManager.open(manager.getSessionFile()!, undefined, undefined, options);
+		onDispose(() => resumed.close());
+		expect(createTestSession({ model, sessionManager: resumed }).session.getSessionStats().cost).toBeCloseTo(2.25, 8);
+		expect(resumed.getUsageStatistics()).toMatchObject({ input: 2e6, output: 2e6, cost: 2.25 });
 	});
 
 	it.each([
@@ -184,328 +95,148 @@ describe("AgentSession session stats", () => {
 			},
 		],
 	] as const)("excludes model usage outside the latest %s window", (_name, boundary) => {
-		const target = model();
-		const manager = SessionManager.inMemory();
-		appendUsage(manager, target, 100);
-		boundary(manager);
-		appendUsage(manager, target, 7);
-		session = createStatsSession(manager, target);
+		const sessionManager = SessionManager.inMemory();
+		appendUsage(sessionManager, 100);
+		boundary(sessionManager);
+		appendUsage(sessionManager, 7);
+
+		const { session } = createTestSession({ sessionManager });
 
 		expect(session.getSessionStats()).toMatchObject({ tokens: { total: 7 }, cost: 7 });
 	});
 
 	it("preserves authoritative provider occupancy above the local transcript estimate", () => {
-		const model = modelRegistry.getAll().find(candidate => candidate.contextWindow && candidate.contextWindow > 0);
-		if (!model?.contextWindow) {
-			throw new Error("Expected bundled model with a context window");
-		}
-
-		const userMessage: UserMessage = {
-			role: "user",
-			content: "Hello",
-			timestamp: Date.now(),
-		};
-		const assistantMessage: AssistantMessage = {
-			role: "assistant",
-			content: [{ type: "text", text: "ok" }],
-			api: model.api,
-			provider: model.provider,
-			model: model.id,
-			usage: {
-				input: 120_000,
-				output: 2,
-				cacheRead: 0,
-				cacheWrite: 0,
-				totalTokens: 120_002,
-				cost: {
-					input: 0,
-					output: 0,
-					cacheRead: 0,
-					cacheWrite: 0,
-					total: 0,
-				},
-			},
-			stopReason: "stop",
-			timestamp: Date.now(),
-		};
-
-		const agent = new Agent({
-			initialState: {
-				model,
-				systemPrompt: ["Test"],
-				tools: [],
-				messages: [userMessage, assistantMessage],
-			},
+		const assistantMessage = reply("ok", { usage: usage(120_000, 2) });
+		const { session } = createTestSession({
+			messages: [{ role: "user", content: "Hello", timestamp: 1 }, assistantMessage],
 		});
-		session = new AgentSession({
-			agent,
-			sessionManager: SessionManager.inMemory(),
-			settings: Settings.isolated({ "compaction.enabled": false }),
-			modelRegistry,
-		});
+		const contextWindow = sonnet().contextWindow!;
 
 		const directUsage = session.getContextUsage();
-		const stats = session.getSessionStats();
 
 		// The provider's prompt, and the answer the next request carries on top of it.
-		const tokens = 120_000 + agent.tokenizer.countMessage(assistantMessage);
-		expect(directUsage).toEqual({
-			tokens,
-			contextWindow: model.contextWindow,
-			percent: (tokens / model.contextWindow) * 100,
-		});
-		expect(stats.contextUsage).toEqual(directUsage);
+		const tokens = 120_000 + session.agent.tokenizer.countMessage(assistantMessage);
+		expect(directUsage).toEqual({ tokens, contextWindow, percent: (tokens / contextWindow) * 100 });
+		expect(session.getSessionStats().contextUsage).toEqual(directUsage);
 	});
 
-	// The context figure is what the next request sends: the provider's prompt for the latest turn, and
-	// that turn's answer, which the prompt did not hold. Leaving the answer out read low by its size
-	// until the next response. A provider-reported context occupancy already holds the answer, and so does
-	// the total the prompt falls back to when the provider reported no prompt tokens.
-	it.each<[string, Partial<Usage>, (answerTokens: number) => number]>([
-		["counts the latest answer on top of the provider's prompt", {}, answerTokens => 10_000 + answerTokens],
-		[
-			"counts the answer at no more than the output the provider reported for it",
-			{ output: 100, totalTokens: 10_100 },
-			() => 10_100,
-		],
-		["takes a provider-reported context occupancy as holding the answer", { contextTokens: 12_000 }, () => 12_000],
-		[
-			"takes the total as holding the answer when the provider reported no prompt tokens",
-			{ input: 0, output: 100, totalTokens: 10_100 },
-			() => 10_100,
-		],
-	])("%s", (_name, overrides, expectedTokens) => {
-		const target = model();
-		const manager = SessionManager.inMemory();
-		manager.appendMessage({ role: "user", content: "Write the migration plan.", timestamp: 1 });
-		const answer: AssistantMessage = {
-			role: "assistant",
-			content: [{ type: "text", text: "Move the table, then backfill its rows in batches. ".repeat(200) }],
-			api: target.api,
-			provider: target.provider,
-			model: target.id,
-			usage: {
-				input: 10_000,
-				output: 5_000,
-				cacheRead: 0,
-				cacheWrite: 0,
-				totalTokens: 15_000,
-				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-				...overrides,
-			},
-			stopReason: "stop",
+	it.each([
+		{ label: "adds the latest answer", override: {}, expected: undefined },
+		{ label: "caps generated output", override: { output: 100, totalTokens: 10_100 }, expected: 10_100 },
+		{ label: "does not add output to context occupancy", override: { contextTokens: 12_000 }, expected: 12_000 },
+		{
+			label: "does not add output to total-only usage",
+			override: { input: 0, output: 100, totalTokens: 10_100 },
+			expected: 10_100,
+		},
+	])("$label", ({ override, expected }) => {
+		const answer = reply("Move the table, then backfill its rows in batches. ".repeat(200), {
+			usage: usage(10_000, 5_000, override),
 			timestamp: 2,
-		};
-		manager.appendMessage(answer);
-		session = createStatsSession(manager, target);
-
-		const answerTokens = session.agent.tokenizer.countMessage(answer);
-		expect(session.getContextUsage()?.tokens).toBe(expectedTokens(answerTokens));
+		});
+		const { session, agent } = createTestSession({
+			sessionManager: seeded([{ role: "user", content: "Write the migration plan.", timestamp: 1 }, answer]),
+		});
+		expect(session.getContextUsage()?.tokens).toBe(expected ?? 10_000 + agent.tokenizer.countMessage(answer));
 	});
 
-	// The next request replays the anchor turn as `transformMessages` sends it. On the Claude API the latest turn to
-	// survive keeps the signed thinking of tool calls that ended without a tool-use stop (`stop` or `length`), and
-	// Claude bills that reasoning at the turn's output; Bedrock's replay strips those signatures, and every replay
-	// strips them from an older turn, so only the visible blocks count there. A turn cut off by `length` with nothing
-	// but thinking is dropped from the replay, so it adds no answer. The cases run on the anchor of the session branch,
-	// and one on the live anchor of a session whose branch is empty.
-	describe("counts the anchor's answer as the next request replays it", () => {
-		const claudeApi = getBundledModel("anthropic", "claude-opus-5-5");
+	describe("the anchor answer as the next request replays it", () => {
+		const claude = getBundledModel("anthropic", "claude-opus-5-5");
 		const bedrock = getBundledModel("amazon-bedrock", "global.anthropic.claude-opus-5-5");
-		const signedThinking = {
+		const ask: Message = { role: "user", content: "Find the call sites.", timestamp: 1 };
+		const thinking = {
 			type: "thinking",
 			thinking: "Check the call sites first.",
 			thinkingSignature: "s".repeat(4_000),
 		} as const;
-		const toolCallTurn: AssistantMessage["content"] = [
-			signedThinking,
+		const content: AssistantMessage["content"] = [
+			thinking,
 			{ type: "text", text: "Reading the file first." },
 			{ type: "toolCall", id: "call-1", name: "read", arguments: { path: "a.ts" } },
 		];
-		const ask: UserMessage = { role: "user", content: "Find the call sites.", timestamp: 1 };
-		// The agent pairs every tool call with a result.
-		const readResult: ToolResultMessage = {
-			role: "toolResult",
-			toolCallId: "call-1",
-			toolName: "read",
-			content: [{ type: "text", text: "export const a = 1;" }],
-			isError: false,
-			timestamp: 3,
-		};
+		const read = toolResult("call-1", "export const a = 1;");
 		const turn = (
 			target: Model,
-			content: AssistantMessage["content"],
-			stopReason: AssistantMessage["stopReason"],
+			blocks: AssistantMessage["content"] = content,
+			stopReason: AssistantMessage["stopReason"] = "stop",
 			timestamp = 2,
-		): AssistantMessage => ({
-			role: "assistant",
-			content,
-			api: target.api,
-			provider: target.provider,
-			model: target.id,
-			usage: {
-				input: 10_000,
-				output: 3_000,
-				cacheRead: 0,
-				cacheWrite: 0,
-				totalTokens: 13_000,
-				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-			},
-			stopReason,
-			timestamp,
-		});
-		// A stored anchor is on the session branch; a live one is only in the agent's messages.
-		const anchoredSession = (
-			target: Model,
-			messages: Message[],
-			anchor: "stored" | "live",
-			options?: Parameters<typeof createStatsSession>[2],
-		): AgentSession => {
-			const manager = SessionManager.inMemory();
-			if (anchor === "stored") for (const message of messages) manager.appendMessage(message);
-			const created = createStatsSession(manager, target, options);
-			if (anchor === "live") created.agent.replaceMessages(messages);
-			return created;
-		};
-		// The answer of `anchor` without its thinking, as a request that unbinds its reasoning sends it.
-		const withoutThinking = (anchor: AssistantMessage): AssistantMessage => ({
-			...anchor,
-			content: anchor.content.filter(block => block.type !== "thinking"),
-		});
+		): AssistantMessage =>
+			reply("", {
+				api: target.api,
+				provider: target.provider,
+				model: target.id,
+				content: blocks,
+				stopReason,
+				timestamp,
+				usage: usage(10_000, 3_000),
+			});
 
-		type Row = [
-			name: string,
-			target: Model,
-			content: AssistantMessage["content"],
-			stopReason: AssistantMessage["stopReason"],
-			anchor: "stored" | "live",
-			answerTokens: (visibleTokens: number) => number,
-		];
-		it.each<Row>([
-			[
-				"counts the reasoning of a Claude API turn that stopped after its tool call",
-				claudeApi,
-				toolCallTurn,
-				"stop",
-				"stored",
-				() => 3_000,
-			],
-			[
-				"counts the reasoning of a Claude API turn that stopped after its tool call (live anchor)",
-				claudeApi,
-				toolCallTurn,
-				"stop",
-				"live",
-				() => 3_000,
-			],
-			[
-				"counts only the visible blocks of a Bedrock turn that stopped after its tool call",
-				bedrock,
-				toolCallTurn,
-				"stop",
-				"stored",
-				visible => visible,
-			],
-			[
-				"adds nothing for a thinking-only turn cut off by length, which the replay drops",
-				claudeApi,
-				[signedThinking],
-				"length",
-				"stored",
-				() => 0,
-			],
-		])("%s", (_name, target, content, stopReason, anchor, answerTokens) => {
-			const answer = turn(target, content, stopReason);
-			const tail: Message[] = content.some(block => block.type === "toolCall") ? [readResult] : [];
-			session = anchoredSession(target, [ask, answer, ...tail], anchor);
-
-			const tokenizer = session.agent.tokenizer;
-			const visibleTokens = tokenizer.countMessage(answer, { excludeEncryptedReasoning: true });
-			expect(session.getContextUsage()?.tokens).toBe(
-				10_000 + answerTokens(visibleTokens) + tokenizer.countMessages(tail),
-			);
-		});
-
-		it("counts an anchor that a later surviving turn follows as an older turn", () => {
-			const anchor = turn(claudeApi, toolCallTurn, "stop");
-			// Interrupted while it streamed: an aborted turn anchors nothing, but its text survives the replay, so it
-			// is the latest turn and the anchor replays with its signatures stripped.
-			const interrupted = turn(claudeApi, [{ type: "text", text: "Opening a.ts" }], "aborted", 4);
-			const messages = [ask, anchor, readResult, interrupted];
-			session = anchoredSession(claudeApi, messages, "stored");
-			// The running session's transcript holds the aborted turn; a rebuild from the branch drops it.
-			session.agent.replaceMessages(messages);
-
-			const tokenizer = session.agent.tokenizer;
+		it.each([
+			{ label: "latest Claude API reasoning", target: claude, live: false, reasoning: true },
+			{ label: "live Claude API anchor", target: claude, live: true, reasoning: true },
+			{ label: "Bedrock strips abandoned signatures", target: bedrock, live: false, reasoning: false },
+		])("$label", ({ target, live, reasoning }) => {
+			const answer = turn(target);
+			const messages = [ask, answer, read];
+			const { session, agent } = createTestSession({
+				model: target,
+				sessionManager: live ? SessionManager.inMemory() : seeded(messages),
+				messages,
+			});
 			expect(session.getContextUsage()?.tokens).toBe(
 				10_000 +
-					tokenizer.countMessage(anchor, { excludeEncryptedReasoning: true }) +
-					tokenizer.countMessages([readResult, interrupted]),
+					(reasoning ? 3_000 : agent.tokenizer.countMessage(answer, { excludeEncryptedReasoning: true })) +
+					agent.tokenizer.countMessage(read),
 			);
 		});
-
-		// The transcript can hold a copy of the branch entry (a rebuild can return copies), which the anchor then
-		// matches by timestamp. The next request sends the transcript's copy, so the answer is counted from it.
-		it("counts the transcript's copy of an anchor that the branch entry matches by timestamp", () => {
-			const stored = turn(
-				claudeApi,
-				[{ type: "text", text: "Move the table, then backfill its rows in batches. ".repeat(100) }],
-				"stop",
-			);
-			const transcribed: AssistantMessage = { ...stored, content: [{ type: "text", text: "Move the table." }] };
-			session = anchoredSession(claudeApi, [ask, stored], "stored");
-			session.agent.replaceMessages([ask, transcribed]);
-
-			expect(session.getContextUsage()?.tokens).toBe(10_000 + session.agent.tokenizer.countMessage(transcribed));
+		it("adds no answer for truncated thinking-only content", () => {
+			const { session } = createTestSession({
+				model: claude,
+				sessionManager: seeded([ask, turn(claude, [thinking], "length")]),
+			});
+			expect(session.getContextUsage()?.tokens).toBe(10_000);
 		});
-
-		// The request sanitizer drops a tool call whose id the target cannot replay (an empty one here) and keeps the
-		// rest of the turn, so that call's arguments reach no request, whatever their size: the turn meters as its text
-		// alone. About 2,000 tokens of arguments stay under the turn's 3,000-token output, so the cap cannot hide them.
-		it("charges nothing for a malformed tool call that the replay drops from the answer", () => {
-			const text = { type: "text", text: "Writing the plan." } as const;
-			const call = {
-				type: "toolCall",
-				id: "",
-				name: "write",
-				arguments: { path: "plan.md", content: "x".repeat(8_000) },
-			} as const;
-			session = anchoredSession(claudeApi, [ask, turn(claudeApi, [text, call], "toolUse")], "stored");
-
+		it("counts an anchor followed by a surviving aborted turn as an older turn", () => {
+			const answer = turn(claude);
+			const interrupted = turn(claude, [{ type: "text", text: "Opening a.ts" }], "aborted", 4);
+			const messages = [ask, answer, read, interrupted];
+			const { session, agent } = createTestSession({ model: claude, sessionManager: seeded(messages), messages });
 			expect(session.getContextUsage()?.tokens).toBe(
-				10_000 + session.agent.tokenizer.countMessage(turn(claudeApi, [text], "toolUse")),
+				10_000 +
+					agent.tokenizer.countMessage(answer, { excludeEncryptedReasoning: true }) +
+					agent.tokenizer.countMessages([read, interrupted]),
+			);
+		});
+		it("counts the transcript copy when the stored anchor matches only by timestamp", () => {
+			const stored = turn(claude, [{ type: "text", text: "Move the table. ".repeat(100) }]);
+			const transcribed = { ...stored, content: [{ type: "text" as const, text: "Move the table." }] };
+			const { session, agent } = createTestSession({
+				model: claude,
+				sessionManager: seeded([ask, stored]),
+				messages: [ask, transcribed],
+			});
+			expect(session.getContextUsage()?.tokens).toBe(10_000 + agent.tokenizer.countMessage(transcribed));
+		});
+		it("does not count malformed calls dropped by replay", () => {
+			const text = { type: "text", text: "Writing the plan." } as const;
+			const answer = turn(
+				claude,
+				[
+					text,
+					{ type: "toolCall", id: "", name: "write", arguments: { path: "plan.md", content: "x".repeat(8_000) } },
+				],
+				"toolUse",
+			);
+			const { session, agent } = createTestSession({ model: claude, sessionManager: seeded([ask, answer]) });
+			expect(session.getContextUsage()?.tokens).toBe(
+				10_000 + agent.tokenizer.countMessage(turn(claude, [text], "toolUse")),
 			);
 		});
 
-		// Anthropic requires a native server tool's call and result replayed unchanged, and no other provider reads
-		// them, so a session that moved from the Claude API to Bedrock is sent a Claude API answer's text alone. The
-		// turn's `usage.output` counts only what the model wrote, not the result the server inserted, so the output
-		// cap leaves the result out: the Claude API answer reports 300 output tokens, less than the result's size.
-		it.each<
-			[
-				name: string,
-				target: Model,
-				output: number,
-				answerTokens: (searchTokens: number, visibleTokens: number) => number,
-			]
-		>([
-			[
-				"counts a native web search in a Claude API answer that the Claude API replays",
-				claudeApi,
-				300,
-				(searchTokens, visibleTokens) => searchTokens + visibleTokens,
-			],
-			[
-				"counts no native web search in a Claude API answer that Bedrock replays",
-				bedrock,
-				3_000,
-				(_searchTokens, visibleTokens) => visibleTokens,
-			],
-		])("%s", (_name, target, output, answerTokens) => {
-			// The search's call and its ~2,500-token result.
-			const searchTurn = turn(
-				claudeApi,
-				[
+		it.each([claude, bedrock])(
+			"counts server results outside the generated-output cap only for their provider: $provider",
+			target => {
+				const answer = turn(claude, [
 					{
 						type: "anthropicServerTool",
 						block: {
@@ -531,201 +262,120 @@ describe("AgentSession session stats", () => {
 						},
 					},
 					{ type: "text", text: "The call sites are in a.ts." },
-				],
-				"stop",
-			);
-			const answer = { ...searchTurn, usage: { ...searchTurn.usage, output, totalTokens: 10_000 + output } };
-			session = anchoredSession(target, [ask, answer], "stored");
+				]);
+				answer.usage = usage(10_000, target === claude ? 300 : 3_000);
+				const { session, agent } = createTestSession({ model: target, sessionManager: seeded([ask, answer]) });
+				const visible = agent.tokenizer.countMessage(answer, { excludeEncryptedReasoning: true });
+				const search = new Tokenizer(claude).countMessage(answer) - visible;
+				expect(search).toBeGreaterThan(2_000);
+				expect(session.getContextUsage()?.tokens).toBe(10_000 + visible + (target === claude ? search : 0));
+			},
+		);
 
-			const tokenizer = session.agent.tokenizer;
-			// The floor count leaves the server-tool blocks out, so it is the answer's text alone; measure the
-			// search blocks under the producing model's tokenizer (Bedrock's drops foreign server-tool blocks).
-			const visibleTokens = tokenizer.countMessage(answer, { excludeEncryptedReasoning: true });
-			const searchTokens = new Tokenizer(claudeApi).countMessage(answer) - visibleTokens;
-			expect(searchTokens).toBeGreaterThan(2_000);
-			expect(session.getContextUsage()?.tokens).toBe(10_000 + answerTokens(searchTokens, visibleTokens));
-		});
-
-		// On a prefix-bound target (Claude Opus 5.5 on the Claude API), a turn's thinking is bound to the history before
-		// it. A later rewrite of that history (a pruned tool result here) unbinds it, and the next request drops it; a
-		// rewrite before the turn was written leaves it bound.
-		it.each<[name: string, prunedAt: number, keepsThinking: boolean]>([
-			["counts no thinking that a later rewrite of the history before its turn unbinds", 10, false],
-			["counts the reasoning of a turn written after the history before it was rewritten", 3, true],
-		])("%s", (_name, prunedAt, keepsThinking) => {
-			expect(claudeApi.thinking?.prefixBinding).toBe(true);
+		it.each([
+			[10, false],
+			[3, true],
+		] as const)("respects prefix binding for a rewrite at %i", (prunedAt, keepsThinking) => {
+			expect(claude.thinking?.prefixBinding).toBe(true);
 			const earlier = turn(
-				claudeApi,
+				claude,
 				[{ type: "toolCall", id: "call-0", name: "read", arguments: { path: "b.ts" } }],
 				"toolUse",
 			);
-			const pruned: ToolResultMessage = {
-				role: "toolResult",
-				toolCallId: "call-0",
-				toolName: "read",
-				content: [{ type: "text", text: "[pruned]" }],
-				isError: false,
-				prunedAt,
-				timestamp: 3,
-			};
-			const anchor = turn(claudeApi, toolCallTurn, "stop", 4);
-			const result: ToolResultMessage = { ...readResult, timestamp: 5 };
-			session = anchoredSession(claudeApi, [ask, earlier, pruned, anchor, result], "stored");
-
-			const tokenizer = session.agent.tokenizer;
-			const answerTokens = keepsThinking ? 3_000 : tokenizer.countMessage(withoutThinking(anchor));
-			expect(session.getContextUsage()?.tokens).toBe(10_000 + answerTokens + tokenizer.countMessage(result));
+			const pruned = toolResult("call-0", "[pruned]", { prunedAt });
+			const answer = turn(claude, content, "stop", 4);
+			const result = { ...read, timestamp: 5 };
+			const { session, agent } = createTestSession({
+				model: claude,
+				sessionManager: seeded([ask, earlier, pruned, answer, result]),
+			});
+			const visible = agent.tokenizer.countMessage({
+				...answer,
+				content: answer.content.filter(block => block.type !== "thinking"),
+			});
+			expect(session.getContextUsage()?.tokens).toBe(
+				10_000 + (keepsThinking ? 3_000 : visible) + agent.tokenizer.countMessage(result),
+			);
 		});
 
-		// A signing Anthropic target binds a turn's thinking to the credential that wrote it: when the session moves to
-		// another account (an explicit pin here), the next request drops that thinking.
-		it.each<[name: string, account: "writer" | "other", keepsThinking: boolean]>([
-			["counts no thinking that another account than the session's wrote", "other", false],
-			["counts the reasoning of a turn that the session's account wrote", "writer", true],
-		])("%s", async (_name, account, keepsThinking) => {
-			const storage = await AuthStorage.create(":memory:");
-			// An environment key makes `suppressesOAuth` hold, and `oauth.accounts` then lists no account, so the
-			// figure would read no credential: run without one.
-			const envKeys = ["ANTHROPIC_API_KEY", "ANTHROPIC_OAUTH_TOKEN"] as const;
-			const savedEnv = envKeys.map(key => [key, process.env[key]] as const);
-			for (const key of envKeys) delete process.env[key];
-			try {
-				for (const name of ["writer", "other"]) {
-					await storage.credentials.upsert("anthropic", {
-						type: "oauth",
-						access: `access-${name}`,
-						refresh: `refresh-${name}`,
-						expires: Date.now() + 60_000,
-						accountId: `account-${name}`,
-						email: `${name}@example.com`,
+		it.each(["writer", "other"] as const)(
+			"respects the session credential %s when counting bound reasoning",
+			async account => {
+				const storage = await AuthStorage.create(":memory:");
+				onDispose(() => storage.close());
+				const envKeys = ["ANTHROPIC_API_KEY", "ANTHROPIC_OAUTH_TOKEN"] as const;
+				const saved = envKeys.map(key => [key, process.env[key]] as const);
+				for (const key of envKeys) delete process.env[key];
+				try {
+					for (const name of ["writer", "other"])
+						await storage.credentials.upsert("anthropic", {
+							type: "oauth",
+							access: `access-${name}`,
+							refresh: `refresh-${name}`,
+							expires: Date.now() + 60_000,
+							accountId: `account-${name}`,
+							email: `${name}@example.com`,
+						});
+					const accounts = storage.oauth.accounts("anthropic");
+					const credentialId = (name: string) => {
+						const found = accounts.find(candidate => candidate.accountId === `account-${name}`);
+						if (!found) throw new Error(`Expected ${name} account`);
+						return found.credentialId;
+					};
+					const answer = { ...turn(claude), credentialId: credentialId("writer") };
+					const { session, agent } = createTestSession({
+						model: claude,
+						sessionManager: seeded([ask, answer, read]),
+						registry: { authStorage: storage, modelRegistry: new ModelRegistry(storage) },
 					});
+					const sessionId = agent.sessionId;
+					if (!sessionId) throw new Error("Expected provider session id");
+					expect(storage.sessions.pin("anthropic", sessionId, credentialId(account))).toBe(true);
+					const visible = agent.tokenizer.countMessage({
+						...answer,
+						content: answer.content.filter(block => block.type !== "thinking"),
+					});
+					expect(session.getContextUsage()?.tokens).toBe(
+						10_000 + (account === "writer" ? 3_000 : visible) + agent.tokenizer.countMessage(read),
+					);
+				} finally {
+					for (const [key, value] of saved) {
+						if (value === undefined) delete process.env[key];
+						else process.env[key] = value;
+					}
 				}
-				const accounts = storage.oauth.accounts("anthropic");
-				const credentialId = (name: string): number => {
-					const found = accounts.find(candidate => candidate.accountId === `account-${name}`);
-					if (!found) throw new Error(`Expected the ${name} account`);
-					return found.credentialId;
-				};
-				const anchor: AssistantMessage = {
-					...turn(claudeApi, toolCallTurn, "stop"),
-					credentialId: credentialId("writer"),
-				};
-				session = anchoredSession(claudeApi, [ask, anchor, readResult], "stored", {
-					registry: new ModelRegistry(storage),
-				});
-				// The session's requests resolve their credential under its provider session id.
-				const sessionId = session.agent.sessionId;
-				if (!sessionId) throw new Error("Expected a provider session id");
-				expect(storage.sessions.pin("anthropic", sessionId, credentialId(account))).toBe(true);
+			},
+		);
 
-				const tokenizer = session.agent.tokenizer;
-				const answerTokens = keepsThinking ? 3_000 : tokenizer.countMessage(withoutThinking(anchor));
-				expect(session.getContextUsage()?.tokens).toBe(10_000 + answerTokens + tokenizer.countMessage(readResult));
-			} finally {
-				for (const [key, value] of savedEnv) {
-					if (value === undefined) delete process.env[key];
-					else process.env[key] = value;
-				}
-				// The session reads this store, so it is disposed before the store closes.
-				await session?.dispose();
-				session = undefined;
-				storage.close();
-			}
-		});
-
-		// With `secrets.enabled`, the session's requests redact credential-shaped tokens, so the next request sends the
-		// answer with each such token replaced by a short marker.
-		it.each<[name: string, secrets: boolean]>([
-			["counts an answer with the credential-shaped tokens that the session's requests redact", true],
-			["counts an answer as written when the session's requests redact nothing", false],
-		])("%s", (_name, secrets) => {
+		it.each([true, false])("counts credential-shaped text under the request redaction policy: %p", secrets => {
 			const token = `ghp_${"Ab1".repeat(12)}`;
 			const text = `Export GITHUB_TOKEN=${token}, then rerun the release. `.repeat(20);
-			const answer = turn(claudeApi, [{ type: "text", text }], "stop");
-			session = anchoredSession(claudeApi, [ask, answer], "stored", {
-				settings: Settings.isolated({ "compaction.enabled": false, "secrets.enabled": secrets }),
+			const answer = turn(claude, [{ type: "text", text }]);
+			const { session, agent } = createTestSession({
+				model: claude,
+				sessionManager: seeded([ask, answer]),
+				settings: { "secrets.enabled": secrets ? "on" : "off" },
 			});
-
 			const sent = secrets ? withCredentialRedaction(true, () => redactSensitiveCredentials(text)) : text;
 			expect(sent !== text).toBe(secrets);
 			expect(session.getContextUsage()?.tokens).toBe(
-				10_000 + session.agent.tokenizer.countMessage({ ...answer, content: [{ type: "text", text: sent }] }),
+				10_000 + agent.tokenizer.countMessage({ ...answer, content: [{ type: "text", text: sent }] }),
 			);
 		});
 	});
 
-	it("treats persisted assistant messages without usage as zero-cost history", async () => {
-		const model = modelRegistry.getAll().find(candidate => candidate.contextWindow && candidate.contextWindow > 0);
-		if (!model) {
-			throw new Error("Expected bundled model with a context window");
-		}
-
-		using tempDir = TempDir.createSync("@omp-session-stats-");
-		const sessionFile = `${tempDir.path()}/repro.jsonl`;
-		await Bun.write(
-			sessionFile,
-			[
-				{
-					type: "session",
-					version: 3,
-					id: "00000000-0000-4000-8000-000000000001",
-					timestamp: "2026-01-01T00:00:00.000Z",
-					cwd: tempDir.path(),
-				},
-				{
-					type: "message",
-					id: "u1",
-					parentId: null,
-					timestamp: "2026-01-01T00:00:01.000Z",
-					message: { role: "user", content: "Initial question", timestamp: 1 },
-				},
-				{
-					type: "message",
-					id: "a1",
-					parentId: "u1",
-					timestamp: "2026-01-01T00:00:02.000Z",
-					message: {
-						role: "assistant",
-						content: [{ type: "text", text: "Prior answer" }],
-						timestamp: 2,
-					},
-				},
-			]
-				.map(entry => JSON.stringify(entry))
-				.join("\n"),
-		);
-		const sessionManager = await SessionManager.open(sessionFile, undefined, undefined, {
-			initialCwd: tempDir.path(),
-			suppressBreadcrumb: true,
-		});
-		const agent = new Agent({
-			initialState: {
-				model,
-				systemPrompt: ["Test"],
-				tools: [],
-				messages: sessionManager.buildSessionContext().messages,
-			},
-		});
-		session = new AgentSession({
-			agent,
-			sessionManager,
-			settings: Settings.isolated({ "compaction.enabled": false }),
-			modelRegistry,
-		});
+	it("treats legacy assistant messages without usage as zero-cost history", async () => {
+		// Written before assistant messages carried usage (or provider/model).
+		const legacy = { role: "assistant", content: [], timestamp: 2 } as unknown as AssistantMessage;
+		const sessionManager = seeded([{ role: "user", content: "Q", timestamp: 1 }, legacy]);
+		const { session, agent } = createTestSession({ sessionManager });
 
 		const stats = session.getSessionStats();
-
 		expect(stats.assistantMessages).toBe(1);
-		expect(stats.tokens).toEqual({
-			input: 0,
-			output: 0,
-			reasoning: 0,
-			cacheRead: 0,
-			cacheWrite: 0,
-			total: 0,
-		});
+		expect(stats.tokens).toEqual({ input: 0, output: 0, reasoning: 0, cacheRead: 0, cacheWrite: 0, total: 0 });
 		expect(stats.cost).toBe(0);
 
+		// Lifecycle events still flow over the usage-less history.
 		const lifecycleEvents: string[] = [];
 		const agentEnd = Promise.withResolvers<void>();
 		session.subscribe(event => {
@@ -735,198 +385,71 @@ describe("AgentSession session stats", () => {
 		agent.emitExternalEvent({ type: "turn_start" });
 		agent.emitExternalEvent({ type: "agent_end", messages: [] });
 		await agentEnd.promise;
-
 		expect(lifecycleEvents).toEqual(["turn_start", "agent_end"]);
 	});
 
-	it("reconstructs persisted and active tool-loop context when provider prompt usage is unavailable", async () => {
-		const model = modelRegistry.getAll().find(candidate => candidate.contextWindow && candidate.contextWindow > 0);
-		if (!model?.contextWindow) {
-			throw new Error("Expected bundled model with a context window");
-		}
-
-		const outputOnlyUsage = {
-			input: 0,
-			output: 29,
-			cacheRead: 0,
-			cacheWrite: 0,
-			totalTokens: 29,
-			cost: {
-				input: 0,
-				output: 0,
-				cacheRead: 0,
-				cacheWrite: 0,
-				total: 0,
-			},
-		};
+	it.each([true, false])("reconstructs tool-loop context without provider prompt usage (persisted: %p)", persisted => {
+		const outputOnly = usage(0, 29);
 		const messages: Message[] = [
-			{
-				role: "user",
-				content: "Map the repository architecture before making changes.",
-				timestamp: 1,
-			},
-			{
-				role: "assistant",
-				content: [
-					{ type: "text", text: "I will inspect the relevant files." },
-					{
-						type: "toolCall",
-						id: "read-architecture",
-						name: "read",
-						arguments: { path: "docs/architecture.md" },
-					},
-				],
-				api: model.api,
-				provider: model.provider,
-				model: model.id,
-				usage: outputOnlyUsage,
+			{ role: "user", content: "Map the repository architecture.", timestamp: 1 },
+			reply("", {
+				content: [{ type: "toolCall", id: "read-1", name: "read", arguments: {} }],
+				usage: outputOnly,
 				stopReason: "toolUse",
 				timestamp: 2,
-			},
-			{
-				role: "toolResult",
-				toolCallId: "read-architecture",
-				toolName: "read",
-				content: [{ type: "text", text: "architecture findings\n".repeat(2_000) }],
-				isError: false,
-				timestamp: 3,
-			},
-			{
-				role: "assistant",
-				content: [{ type: "text", text: "Done." }],
-				api: model.api,
-				provider: model.provider,
-				model: model.id,
-				usage: outputOnlyUsage,
+			}),
+			toolResult("read-1", "architecture findings\n".repeat(2_000)),
+			reply("Done.", {
+				usage: outputOnly,
 				contextSnapshot: { promptTokens: 29, nonMessageTokens: 0 },
-				stopReason: "stop",
 				timestamp: 4,
-			},
+			}),
 		];
-		for (const persistMessages of [true, false]) {
-			const sessionManager = SessionManager.inMemory();
-			if (persistMessages) {
-				for (const message of messages) {
-					sessionManager.appendMessage(message);
-				}
-			}
-			const agent = new Agent({
-				initialState: {
-					model,
-					systemPrompt: ["Test"],
-					tools: [],
-					messages,
-				},
-			});
-			const candidateSession = new AgentSession({
-				agent,
-				sessionManager,
-				settings: Settings.isolated({ "compaction.enabled": false }),
-				modelRegistry,
-			});
+		const sessionManager = persisted ? seeded(messages) : SessionManager.inMemory();
 
-			expect(candidateSession.getContextUsage()?.tokens).toBeGreaterThan(1_000);
-			await candidateSession.dispose();
-		}
+		const { session } = createTestSession({ sessionManager, messages });
+
+		expect(session.getContextUsage()?.tokens).toBeGreaterThan(1_000);
 	});
 
 	it("aggregates provider credits and concrete routed models", () => {
-		const model = modelRegistry.getAll().find(candidate => candidate.contextWindow && candidate.contextWindow > 0);
-		if (!model) throw new Error("Expected a bundled model");
-
-		const usage = {
-			input: 1,
-			output: 1,
-			cacheRead: 0,
-			cacheWrite: 0,
-			totalTokens: 2,
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-		};
-		const messages: Message[] = [
-			{
-				role: "assistant",
-				content: [{ type: "text", text: "first" }],
-				api: model.api,
-				provider: model.provider,
-				model: model.id,
-				upstreamModel: "claude-opus-4-6",
-				usage: { ...usage, credits: { cost: 2.5, committedCost: 2, acuCost: 0.25 } },
-				stopReason: "stop",
-				timestamp: 1,
-			},
-			{
-				role: "assistant",
-				content: [{ type: "text", text: "second" }],
-				api: model.api,
-				provider: model.provider,
-				model: model.id,
-				upstreamModel: "claude-opus-4-6",
-				usage: { ...usage, credits: { cost: 1.5, committedCost: 1, acuCost: 0.75 } },
-				stopReason: "stop",
-				timestamp: 2,
-			},
-			{
-				role: "assistant",
-				content: [{ type: "text", text: "third" }],
-				api: model.api,
-				provider: model.provider,
-				model: model.id,
-				upstreamModel: "swe-1-7-medium",
-				usage,
-				stopReason: "stop",
-				timestamp: 3,
-			},
-		];
-		const agent = new Agent({
-			initialState: { model, systemPrompt: ["Test"], tools: [], messages },
-		});
-		session = new AgentSession({
-			agent,
-			sessionManager: SessionManager.inMemory(),
-			settings: Settings.isolated({ "compaction.enabled": false }),
-			modelRegistry,
+		const routed = (upstreamModel: string, credits?: Usage["credits"]) =>
+			reply("x", { upstreamModel, usage: usage(1, 1, { credits }) });
+		const { session } = createTestSession({
+			messages: [
+				routed("claude-opus-4-6", { cost: 2.5, committedCost: 2, acuCost: 0.25 }),
+				routed("claude-opus-4-6", { cost: 1.5, committedCost: 1, acuCost: 0.75 }),
+				routed("swe-1-7-medium"),
+			],
 		});
 
 		const stats = session.getSessionStats();
+
 		expect(stats.credits).toEqual({ cost: 4, committedCost: 3, acuCost: 1 });
-		expect(stats.routedModels).toEqual({
-			"claude-opus-4-6": 2,
-			"swe-1-7-medium": 1,
-		});
+		expect(stats.routedModels).toEqual({ "claude-opus-4-6": 2, "swe-1-7-medium": 1 });
 	});
 
 	it("counts failed edits by the kind the engine recorded", () => {
-		const result = (toolName: string, isError: boolean, details?: object, timestamp = 1): Message => ({
-			role: "toolResult",
-			toolCallId: `call-${timestamp}`,
-			toolName,
-			content: [{ type: "text", text: "result" }],
-			details,
-			isError,
-			timestamp,
-		});
-		const messages: Message[] = [
-			result("edit", true, { diff: "", errorKind: "unseen_lines" }, 1),
-			result("edit", true, { diff: "", errorKind: "stale_tag" }, 2),
-			result("edit", true, { diff: "", errorKind: "unseen_lines" }, 3),
+		const results: Array<[toolName: string, isError: boolean, details?: object]> = [
+			["edit", true, { diff: "", errorKind: "unseen_lines" }],
+			["edit", true, { diff: "", errorKind: "stale_tag" }],
+			["edit", true, { diff: "", errorKind: "unseen_lines" }],
 			// Written before edits recorded a kind.
-			result("edit", true, undefined, 4),
-			result("edit", false, { diff: "+1|x" }, 5),
-			result("bash", true, { errorKind: "parse" }, 6),
+			["edit", true],
+			["edit", false, { diff: "+1|x" }],
+			["bash", true, { errorKind: "parse" }],
 		];
-		session = new AgentSession({
-			agent: new Agent({ initialState: { model: model(), systemPrompt: ["Test"], tools: [], messages } }),
-			sessionManager: SessionManager.inMemory(),
-			settings: Settings.isolated({ "compaction.enabled": false }),
-			modelRegistry,
+		const { session } = createTestSession({
+			messages: results.map(([toolName, isError, details], i) =>
+				toolResult(`call-${i}`, "result", { toolName, isError, details, timestamp: i }),
+			),
 		});
 
 		expect(session.getSessionStats().editRejections).toEqual({ unseen_lines: 2, stale_tag: 1 });
 	});
 
 	it("drops anchored tool schemas after switching to a model that defers them", () => {
-		const inlineModel = { ...model(), toolSchemasInContext: true };
-		const deferredModel: Model = { ...inlineModel, toolSchemasInContext: false };
+		const inlineModel: Model = { ...sonnet(), toolSchemasInContext: true };
 		const tool: AgentTool = {
 			name: "mcp__catalog__search",
 			label: "Search",
@@ -934,44 +457,45 @@ describe("AgentSession session stats", () => {
 			parameters: type("object"),
 			execute: async () => ({ content: [{ type: "text" as const, text: "ok" }] }),
 		};
-		const agent = new Agent({ initialState: { model: inlineModel, systemPrompt: ["Test"], tools: [tool] } });
+		const { session, agent, sessionManager } = createTestSession({ model: inlineModel, tools: [tool] });
 		const schemaTokens = estimateToolSchemaTokens(agent.state.tools, agent.tokenizer);
 		const promptTokens = schemaTokens + 1_000;
 		const messages: Message[] = [
 			{ role: "user", content: "Look up the account.", timestamp: 1 },
-			{
-				role: "assistant",
-				content: [{ type: "text", text: "Found it." }],
-				api: inlineModel.api,
-				provider: inlineModel.provider,
-				model: inlineModel.id,
-				usage: {
-					input: promptTokens,
-					output: 0,
-					cacheRead: 0,
-					cacheWrite: 0,
-					totalTokens: promptTokens,
-					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-				},
+			reply("Found it.", {
+				usage: usage(promptTokens),
 				contextSnapshot: { promptTokens, nonMessageTokens: schemaTokens, toolSchemaTokens: schemaTokens },
-				stopReason: "stop",
 				timestamp: 2,
-			},
+			}),
 		];
-		const sessionManager = SessionManager.inMemory();
 		for (const message of messages) sessionManager.appendMessage(message);
 		agent.replaceMessages(messages);
-		session = new AgentSession({
-			agent,
-			sessionManager,
-			settings: Settings.isolated({ "compaction.enabled": false }),
-			modelRegistry,
-		});
 		const inlineTokens = session.getContextUsage()?.tokens ?? 0;
 
-		agent.setModel(deferredModel);
+		agent.setModel({ ...inlineModel, toolSchemasInContext: false });
 
 		expect(inlineTokens).toBeGreaterThanOrEqual(promptTokens);
 		expect(session.getContextUsage()?.tokens).toBe(inlineTokens - schemaTokens);
+	});
+
+	it("does not recount tool results a rebuilt Cursor turn's usage already holds (#20510)", () => {
+		// Cursor ran the turn's tools server-side, so its reported context holds the results the host stored after it.
+		const ids = Array.from({ length: 37 }, (_, i) => `t${i}`);
+		const calls = ids.map(id => ({ type: "toolCall" as const, id, name: "bash", arguments: {} }));
+		const sessionManager = seeded([
+			{ role: "user", content: "go", timestamp: 999 },
+			reply("", {
+				content: [...calls, { type: "text", text: "done" }],
+				api: "cursor-agent",
+				provider: "cursor",
+				model: "gemini-4-neon",
+				usage: usage(0, 0, { contextTokens: 183_384 }),
+				timestamp: 1_000,
+				completedAt: 100_000,
+			}),
+			...calls.map(call => toolResult(call.id, "x".repeat(13_558), { toolName: "bash", timestamp: 2_000 })),
+		]);
+
+		expect(createTestSession({ sessionManager }).session.getContextUsage()?.tokens).toBe(183_384);
 	});
 });

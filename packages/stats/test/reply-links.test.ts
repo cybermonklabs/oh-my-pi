@@ -11,16 +11,17 @@ installStatsTestIsolation("@pi-stats-reply-links-");
 
 const timestamp = "2026-11-10T12:00:00.000Z";
 
-function user(id: string, parentId: string | null): object {
-	return { type: "message", id, parentId, timestamp, message: { role: "user", content: "why is this still broken" } };
-}
-
-function assistant(id: string, parentId: string, model = "gpt-5.4", provider = "openai"): object {
-	return {
-		type: "message",
-		id,
-		parentId,
-		timestamp,
+const entry = (type: string, id: string, parentId: string | null, fields: Record<string, unknown>) => ({
+	type,
+	id,
+	parentId,
+	timestamp,
+	...fields,
+});
+const user = (id: string, parentId: string | null) =>
+	entry("message", id, parentId, { message: { role: "user", content: "why is this still broken" } });
+const assistant = (id: string, parentId: string, model = "gpt-5.4", provider = "openai") =>
+	entry("message", id, parentId, {
 		message: {
 			role: "assistant",
 			content: [{ type: "text", text: "ok" }],
@@ -38,68 +39,31 @@ function assistant(id: string, parentId: string, model = "gpt-5.4", provider = "
 			stopReason: "stop",
 			timestamp: 0,
 		},
-	};
-}
-
+	});
 /** The entries the agent writes between a user message and its reply. */
-function digest(id: string, parentId: string): object {
-	return { type: "custom", id, parentId, timestamp, customType: "system-prompt-digest", data: {} };
-}
-
-function notice(id: string, parentId: string): object {
-	return {
-		type: "custom_message",
-		id,
-		parentId,
-		timestamp,
-		customType: "fleet-moment",
-		content: "load is fine",
-		display: false,
-	};
-}
-
+const digest = (id: string, parentId: string) =>
+	entry("custom", id, parentId, { customType: "system-prompt-digest", data: {} });
+const notice = (id: string, parentId: string) =>
+	entry("custom_message", id, parentId, { customType: "fleet-moment", content: "load is fine", display: false });
 /** Entries that start a new request below a user message: an invoked skill and a `/clear`. */
-function skill(id: string, parentId: string): object {
-	return {
-		type: "custom_message",
-		id,
-		parentId,
-		timestamp,
+const skill = (id: string, parentId: string) =>
+	entry("custom_message", id, parentId, {
 		customType: "skill-prompt",
 		content: "run the skill",
 		display: true,
 		attribution: "user",
-	};
-}
-
-function reset(id: string, parentId: string): object {
-	return { type: "reset_boundary", id, parentId, timestamp };
-}
-
-function bash(id: string, parentId: string): object {
-	return { type: "message", id, parentId, timestamp, message: { role: "bashExecution", command: "ls", output: "" } };
-}
-
-function toolResult(id: string, parentId: string): object {
-	return {
-		type: "message",
-		id,
-		parentId,
-		timestamp,
+	});
+const reset = (id: string, parentId: string) => entry("reset_boundary", id, parentId, {});
+const bash = (id: string, parentId: string) =>
+	entry("message", id, parentId, { message: { role: "bashExecution", command: "ls", output: "" } });
+const toolResult = (id: string, parentId: string) =>
+	entry("message", id, parentId, {
 		message: { role: "toolResult", toolCallId: "call-1", toolName: "read", content: [], isError: false },
-	};
-}
+	});
 
-/**
- * The marker coding-agent's `discardEntryDurably()` appends under a failed turn's parent; the turn stays in the file.
- * `errorMessage` is the final error a retry cap set on the discarded turn after the session wrote it.
- */
+/** The marker appended below a discarded turn's parent; retry caps may record the turn's final error here. */
 function discard(id: string, parentId: string, discardedEntryId: string, errorMessage?: string): object {
-	return {
-		type: "branch_summary",
-		id,
-		parentId,
-		timestamp,
+	return entry("branch_summary", id, parentId, {
 		fromId: parentId,
 		summary: "",
 		details: {
@@ -107,25 +71,22 @@ function discard(id: string, parentId: string, discardedEntryId: string, errorMe
 			discardedEntryId,
 			...(errorMessage === undefined ? {} : { errorMessage }),
 		},
-	};
+	});
 }
 
-/** A `service_tier_change` copy the discard appends after its marker. */
-function tier(id: string, parentId: string): object {
-	return { type: "service_tier_change", id, parentId, timestamp, serviceTier: null };
-}
+const tier = (id: string, parentId: string) => entry("service_tier_change", id, parentId, { serviceTier: null });
 
-function lines(entries: object[]): string {
+function lines(entries: unknown[]): string {
 	return entries.map(entry => `${JSON.stringify(entry)}\n`).join("");
 }
 
-async function writeSession(name: string, entries: object[]): Promise<string> {
+async function writeSession(name: string, entries: unknown[]): Promise<string> {
 	const file = path.join(getSessionsDir(), "--tmp--reply-links", `${name}.jsonl`);
 	await Bun.write(file, lines(entries));
 	return file;
 }
 
-/** The rows `sql` selects from the stats database, through a read-only connection of its own. */
+/** Read stored rows without opening a writer or running database migrations. */
 function selectRows<Row>(sql: string): Row[] {
 	const database = new Database(getStatsDbPath(), { readonly: true });
 	try {
@@ -135,7 +96,6 @@ function selectRows<Row>(sql: string): Row[] {
 	}
 }
 
-/** The responding model of each user message, or with `"messages"` the model of each request row. */
 function models(table: "user_messages" | "messages" = "user_messages"): Record<string, string | null> {
 	const rows = selectRows<{ entry_id: string; model: string | null }>(
 		`SELECT entry_id, model FROM ${table} ORDER BY entry_id`,
@@ -143,7 +103,6 @@ function models(table: "user_messages" | "messages" = "user_messages"): Record<s
 	return Object.fromEntries(rows.map(row => [row.entry_id, row.model]));
 }
 
-/** The responding model and provider of each user message. */
 function credits(): Record<string, { model: string | null; provider: string | null }> {
 	const rows = selectRows<{ entry_id: string; model: string | null; provider: string | null }>(
 		"SELECT entry_id, model, provider FROM user_messages ORDER BY entry_id",
@@ -151,7 +110,6 @@ function credits(): Record<string, { model: string | null; provider: string | nu
 	return Object.fromEntries(rows.map(row => [row.entry_id, { model: row.model, provider: row.provider }]));
 }
 
-/** The stored error of each request row. */
 function errors(): Record<string, string | null> {
 	const rows = selectRows<{ entry_id: string; error_message: string | null }>(
 		"SELECT entry_id, error_message FROM messages ORDER BY entry_id",
@@ -159,10 +117,7 @@ function errors(): Record<string, string | null> {
 	return Object.fromEntries(rows.map(row => [row.entry_id, row.error_message]));
 }
 
-/**
- * Rewrite `file`'s cursor as a stats reader before reply versions persisted it at the same offset: without
- * `replyVersion` and `replyLink`, awaiting `pendingReplies`. That reader never retracted a discarded reply's link.
- */
+/** Preserve the offset while restoring the state shape of a reader that did not retract discarded replies. */
 function writeEarlierCursor(file: string, pendingReplies: Record<string, string>): void {
 	const stored = getFileOffset(file);
 	if (!stored?.parserState) throw new Error(`${file} has no cursor`);
@@ -197,14 +152,14 @@ describe("user message reply links", () => {
 		]);
 		await syncAllSessions({ workers: 1 });
 
-		expect(models()).toEqual({ u1: "gpt-5.4", u2: null, u3: "gpt-5.4", u4: null, u5: null });
+		expect(await models()).toEqual({ u1: "gpt-5.4", u2: null, u3: "gpt-5.4", u4: null, u5: null });
 	});
 
 	it("links a reply that a later sync pass reads, also from a cursor written before replies were tracked", async () => {
 		const file = await writeSession("session", [user("u1", null), digest("d1", "u1")]);
 		const legacy = await writeSession("legacy", [user("u2", null)]);
 		await syncAllSessions({ workers: 1 });
-		expect(models()).toEqual({ u1: null, u2: null });
+		expect(await models()).toEqual({ u1: null, u2: null });
 		expect(getFileOffset(file)?.parserState?.pendingReplies).toEqual({ u1: "u1", d1: "u1" });
 		closeDb();
 
@@ -218,7 +173,7 @@ describe("user message reply links", () => {
 		await fs.appendFile(legacy, lines([assistant("a2", "u2")]));
 		await syncAllSessions({ workers: 1 });
 
-		expect(models()).toEqual({ u1: "gpt-5.4", u2: "gpt-5.4" });
+		expect(await models()).toEqual({ u1: "gpt-5.4", u2: "gpt-5.4" });
 		expect(getFileOffset(file)?.parserState?.pendingReplies).toEqual({});
 	});
 
@@ -245,27 +200,24 @@ describe("user message reply links", () => {
 		expect(getFileOffset(linked)).not.toBeNull();
 
 		await syncAllSessions({ workers: 1 });
-		expect(models()).toEqual({ u1: "gpt-5.4", u2: "gpt-5.4", u3: null });
+		expect(await models()).toEqual({ u1: "gpt-5.4", u2: "gpt-5.4", u3: null });
 		closeDb();
 
 		await initDb();
 		expect(getFileOffset(unlinked)).not.toBeNull();
 	});
 
-	// If this regresses, a prompt whose failed reply the session discarded and kept off the branch is credited to the
-	// failed model instead of the model whose retry answered it.
 	it("credits a prompt to the retry after a discarded reply, keeping the discarded call's request", async () => {
 		await writeSession("session", [
 			user("u1", null),
 			digest("d1", "u1"),
 			assistant("a1", "d1", "failed-model"),
 			discard("m1", "d1", "a1"),
-			// The retry fails too; its discard copies a tier change after the marker.
 			assistant("a2", "m1", "failed-model"),
 			discard("m2", "m1", "a2"),
 			tier("t2", "m2"),
 			assistant("a3", "t2", "retry-model"),
-			// A marker naming a turn that answered no prompt leaves the prompt's reply in place.
+			// Discarding a later tool turn must leave the original prompt's answer in place.
 			user("u2", "a3"),
 			assistant("a4", "u2"),
 			toolResult("r4", "a4"),
@@ -274,7 +226,6 @@ describe("user message reply links", () => {
 			assistant("a6", "m5", "retry-model"),
 		]);
 		await syncAllSessions({ workers: 1 });
-
 		expect(models()).toEqual({ u1: "retry-model", u2: "gpt-5.4" });
 		expect(models("messages")).toEqual({
 			a1: "failed-model",
@@ -286,8 +237,6 @@ describe("user message reply links", () => {
 		});
 	}, 15_000);
 
-	// If this regresses, a prompt stored with its failed reply keeps crediting the failed model after a later sync pass
-	// reads the discard marker and the retry.
 	it("re-links a stored prompt when a later sync pass reads the discard of its reply", async () => {
 		const retried = await writeSession("retried", [
 			user("u1", null),
@@ -297,13 +246,10 @@ describe("user message reply links", () => {
 		const pending = await writeSession("pending", [user("u2", null), assistant("a2", "u2", "failed-model")]);
 		await syncAllSessions({ workers: 1 });
 		expect(models()).toEqual({ u1: "failed-model", u2: "failed-model" });
-
 		await fs.appendFile(retried, lines([discard("m1", "d1", "a1"), assistant("a3", "m1", "retry-model")]));
-		// u2's retry is not written yet, so u2 awaits a reply again.
 		await fs.appendFile(pending, lines([discard("m2", "u2", "a2")]));
 		await syncAllSessions({ workers: 1 });
 		expect(models()).toEqual({ u1: "retry-model", u2: null });
-
 		await fs.appendFile(pending, lines([tier("t2", "m2"), assistant("a4", "t2", "retry-model")]));
 		await syncAllSessions({ workers: 1 });
 		expect(models()).toEqual({ u1: "retry-model", u2: "retry-model" });
@@ -315,8 +261,6 @@ describe("user message reply links", () => {
 		});
 	}, 30_000);
 
-	// If this regresses, an upgraded stats process resuming a cursor written before reply versions keeps crediting a
-	// prompt to its discarded reply and leaves the retry that answered it unlinked.
 	it("retracts a discarded reply when its marker follows the offset of an earlier reader's cursor", async () => {
 		const file = await writeSession("session", [
 			user("u1", null),
@@ -326,12 +270,9 @@ describe("user message reply links", () => {
 		await syncAllSessions({ workers: 1 });
 		expect(models()).toEqual({ u1: "failed-model" });
 		expect(getFileOffset(file)?.parserState?.replyLink).toEqual({ reply: "a1", user: "u1" });
-
 		writeEarlierCursor(file, {});
-
 		await fs.appendFile(file, lines([discard("m1", "d1", "a1"), assistant("a2", "m1", "retry-model")]));
 		await syncAllSessions({ workers: 1 });
-
 		expect(models()).toEqual({ u1: "retry-model" });
 		expect(models("messages")).toEqual({ a1: "failed-model", a2: "retry-model" });
 		expect(getFileOffset(file)?.parserState).toMatchObject({
@@ -340,9 +281,6 @@ describe("user message reply links", () => {
 		});
 	}, 30_000);
 
-	// If this regresses, a stats process started before the upgrade that synced past a discard marker leaves the prompt
-	// crediting the discarded reply: the upgraded reader skips the unchanged file, or reads only the retry, whose link
-	// the stored credit refuses.
 	it("repairs the credit of a discarded reply when an earlier reader's cursor already passed the marker", async () => {
 		const failed = { model: "failed-model", provider: "failed-provider" };
 		const retry = { model: "retry-model", provider: "retry-provider" };
@@ -359,32 +297,23 @@ describe("user message reply links", () => {
 			discard("m3", "d2", "a3"),
 		]);
 		await syncAllSessions({ workers: 1 });
-
-		// What the earlier reader left: each prompt credits its failed reply, and the cursor past the marker awaits no
-		// reply, because that reader linked the failed reply and ignored the marker.
 		const database = await initDb();
 		database.run("UPDATE user_messages SET model = ?, provider = ?", [failed.model, failed.provider]);
-		// A pass that re-imported the transcript before the offset would bring these request rows back.
+		// Prefix replay repairs links only, not request rows removed after the earlier sync.
 		database.run("DELETE FROM messages");
 		for (const file of [pending, retried]) {
 			writeEarlierCursor(file, {});
 			expect(getFileOffset(file)?.parserState?.offset).toBe((await fs.stat(file)).size);
 		}
-
-		// u2's retry lands before the upgraded reader's first pass. u1's file is unchanged, so its marker alone clears
-		// the credit.
 		await fs.appendFile(retried, lines([assistant("a4", "m3", retry.model, retry.provider)]));
 		await syncAllSessions({ workers: 1 });
 		expect(credits()).toEqual({ u1: { model: null, provider: null }, u2: retry });
-
 		await fs.appendFile(pending, lines([assistant("a2", "m1", retry.model, retry.provider)]));
 		await syncAllSessions({ workers: 1 });
 		expect(credits()).toEqual({ u1: retry, u2: retry });
 		expect(models("messages")).toEqual({ a2: retry.model, a4: retry.model });
 	}, 30_000);
 
-	// If this regresses, a reconciliation replay that upgrades an earlier reader's cursor keeps the discarded reply's
-	// credit, or a later replay clears the retry's credit: a replay applies only the links of uncredited prompts.
 	it("repairs that credit in a reconciliation replay, and keeps the retry's credit in a later replay", async () => {
 		const failed = { model: "failed-model", provider: "failed-provider" };
 		const retry = { model: "retry-model", provider: "retry-provider" };
@@ -399,15 +328,12 @@ describe("user message reply links", () => {
 		database.run("UPDATE user_messages SET model = ?, provider = ?", [failed.model, failed.provider]);
 		writeEarlierCursor(file, {});
 		database.run("INSERT OR REPLACE INTO meta (key, value) VALUES ('session_reconciliation', 'pending')");
-
 		await syncAllSessions({ workers: 1 });
 		expect(credits()).toEqual({ u1: { model: null, provider: null } });
 		expect(getFileOffset(file)?.parserState?.replyVersion).toBe(2);
-
 		await fs.appendFile(file, lines([assistant("a2", "m1", retry.model, retry.provider)]));
 		await syncAllSessions({ workers: 1 });
 		expect(credits()).toEqual({ u1: retry });
-
 		(await initDb()).run("INSERT OR REPLACE INTO meta (key, value) VALUES ('session_reconciliation', 'pending')");
 		await syncAllSessions({ workers: 1 });
 		expect(credits()).toEqual({ u1: retry });
@@ -416,11 +342,8 @@ describe("user message reply links", () => {
 });
 
 describe("discarded turn errors", () => {
-	// If this regresses, `omp stats` shows a reply that hit the empty-stop retry cap as a successful request: the session
-	// wrote the reply before the cap set its error, and only the discard marker records that error.
 	it("stores the final error that a discard marker records on the request row of the discarded reply", async () => {
 		const capped = "Assistant returned empty stop after retry cap";
-		// One sync reads each reply and its marker. The first discard is an ordinary retry and records no error.
 		await writeSession("whole", [
 			user("u1", null),
 			assistant("a1", "u1"),
@@ -428,7 +351,6 @@ describe("discarded turn errors", () => {
 			assistant("a2", "m1"),
 			discard("m2", "m1", "a2", capped),
 		]);
-		// A later tail sync reads the marker of a reply whose row an earlier sync stored.
 		const tail = await writeSession("tail", [user("u3", null), assistant("a3", "u3")]);
 		const earlier = await writeSession("earlier", [
 			user("u4", null),
@@ -436,13 +358,10 @@ describe("discarded turn errors", () => {
 			discard("m4", "u4", "a4", capped),
 		]);
 		await syncAllSessions({ workers: 1 });
-
-		// A stats reader before reply versions synced past this marker and ignored it.
 		(await initDb()).run("UPDATE messages SET error_message = NULL WHERE entry_id = 'a4'");
 		writeEarlierCursor(earlier, {});
 		await fs.appendFile(tail, lines([discard("m3", "u3", "a3", capped)]));
 		await syncAllSessions({ workers: 1 });
-
 		expect(errors()).toEqual({ a1: null, a2: capped, a3: capped, a4: capped });
 	}, 30_000);
 });

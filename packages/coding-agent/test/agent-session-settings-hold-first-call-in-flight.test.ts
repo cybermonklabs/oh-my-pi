@@ -4,6 +4,7 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import pragmaticPersonality from "../src/prompts/system/personalities/pragmatic.md" with { type: "text" };
 import { createInMemoryAuthStorage, reloadOverlay } from "./helpers/agent-session-setup";
 import {
 	answer,
@@ -21,10 +22,12 @@ const LONG_ENTRIES = "providers:\n  cacheRetention: long\n";
 /** Past the longest a held settings change waits while requests keep the cache warm. */
 const PAST_HOLD_BOUND_MS = 6 * 60_000;
 
-// `task.maxConcurrency` renders into the system prompt ("Max N concurrent subagents") and no listener rebuilds the
-// prompt for it. While the session's first request is in flight, that request has sent the prompt and its reply binds
-// it: a change made then is held as one made after the reply, not left for a later rebuild to send a moment after the
-// prompt's first cache write.
+/** The first line the `pragmatic` personality renders into the system prompt. */
+const PRAGMATIC_TEXT = pragmaticPersonality.split("\n", 1)[0] ?? "";
+
+// `personality` renders into the system prompt only (it moves no tool definition). While the session's first request
+// is in flight, that request has sent the prompt and its reply binds it: a change made then is held as one made after
+// the reply, not left for a later rebuild to send a moment after the prompt's first cache write.
 describe("a setting only the system prompt renders, changed while the first request is in flight", () => {
 	afterEach(() => {
 		vi.restoreAllMocks();
@@ -68,7 +71,8 @@ describe("a setting only the system prompt renders, changed while the first requ
 		try {
 			const first = session.prompt("first");
 			await sent.promise;
-			await reloadOverlay({ session, settings, overlay }, `${LONG_ENTRIES}task:\n  maxConcurrency: 3\n`, [
+			await reloadOverlay({ session, settings, overlay }, `${LONG_ENTRIES}personality: pragmatic\n`, [
+				"refreshBaseSystemPrompt",
 				"holdToolDeclarationChange",
 			]);
 			released.resolve();
@@ -88,11 +92,11 @@ describe("a setting only the system prompt renders, changed while the first requ
 		const [first, second, third] = gateway.requests;
 		if (!first || !second || !third) throw new Error("Expected three requests");
 		// Precondition: the first request went out before the change.
-		expect(textOf(first.system)).not.toContain("Max 3 concurrent subagents");
+		expect(textOf(first.system)).not.toContain(PRAGMATIC_TEXT);
 		// The prompt the first reply bound stays: a new one would rewrite the whole cached prompt a moment after its
 		// first write.
 		expect(withoutCacheControl(second.system)).toBe(withoutCacheControl(first.system));
 		// Held, not lost: it goes out with the first request five minutes or more after it.
-		expect(textOf(third.system)).toContain("Max 3 concurrent subagents");
+		expect(textOf(third.system)).toContain(PRAGMATIC_TEXT);
 	}, 60_000);
 });

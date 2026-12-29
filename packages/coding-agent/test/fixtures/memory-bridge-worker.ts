@@ -5,6 +5,7 @@ import { TempDir } from "@oh-my-pi/pi-utils";
 import { ModelRegistry } from "../../src/config/model-registry";
 import { Settings } from "../../src/config/settings";
 import { hindsightBackend } from "../../src/hindsight/backend";
+import { viewMemoryInstructions } from "../../src/memory-backend/instructions";
 import type { HindsightMessage } from "../../src/hindsight/content";
 import type { HindsightSessionStateApi } from "../../src/hindsight/state";
 import { mnemopiBackend } from "../../src/mnemopi/backend";
@@ -97,7 +98,7 @@ function buildProbe(): MemoryProbe {
 			await alias.enqueueRetain("worker-retain", [{ content: fact, context: "from worker" }]);
 			await alias.flushRetainQueue();
 			const { context } = await alias.recallForContext(query);
-			const instructions = await hindsightBackend.buildDeveloperInstructions("/tmp", "/tmp", settings, session);
+			const instructions = await viewMemoryInstructions(hindsightBackend, "/tmp", "/tmp", settings, session);
 			const report: HindsightChildReport = {
 				childSessionId: session.sessionId,
 				aliasesRemoteParent: alias.aliasOf === parent && parent instanceof RemoteHindsightSessionState,
@@ -147,21 +148,21 @@ function buildProbe(): MemoryProbe {
 			const alias = session.getMnemopiSessionState();
 			if (!alias) throw new Error("mnemopi alias was not installed");
 			// The retain tool's write path.
-			const storedId = alias.rememberScoped(fact, { source: "worker-test", scope: "bank", extract: false });
+			const storedId = await alias.rememberScoped(fact, { source: "worker-test", scope: "bank", extract: false });
 			const recalled = await alias.recallResultsScoped(fact);
 			const status = await mnemopiBackend.status?.({ agentDir: "/tmp", cwd: "/tmp", session });
 			return {
 				aliasesRemoteParent: alias.aliasOf === parent && parent instanceof RemoteMnemopiSessionState,
 				storedId,
 				recalledIds: recalled.map(result => result.id),
-				readBack: alias.getScopedMemory(storedId)?.row.content,
+				readBack: (await alias.getScopedMemory(storedId))?.row.content,
 				workingCount: status?.workingCount,
 			};
 		},
 		mnemopiForget: async id => {
 			const alias = mnemopiChild?.getMnemopiSessionState();
 			if (!alias) throw new Error("no mnemopi child");
-			return alias.editScopedMemory("forget", id).status;
+			return (await alias.editScopedMemory("forget", id)).status;
 		},
 	};
 }

@@ -31,24 +31,32 @@ afterEach(async () => {
 	tempDir.removeSync();
 });
 
-/** A host tool whose call stays in flight until its signal aborts; `abortReason` settles with that signal's reason. */
-function heldTool(name: string): { tool: AgentTool; started: Promise<void>; abortReason: Promise<unknown> } {
-	const started = Promise.withResolvers<void>();
+/**
+ * A host tool whose call stays in flight until its signal aborts or the test releases it. `started` resolves with the
+ * call's signal; `abortReason` settles with that signal's reason; `release` ends the call with `text` as its result.
+ */
+function heldTool(name: string): {
+	tool: AgentTool;
+	started: Promise<AbortSignal | undefined>;
+	abortReason: Promise<unknown>;
+	release(text: string): void;
+} {
+	const started = Promise.withResolvers<AbortSignal | undefined>();
 	const abortReason = Promise.withResolvers<unknown>();
+	const result = Promise.withResolvers<AgentToolResult>();
 	const tool: AgentTool = {
 		name,
 		label: name,
 		description: "Holds its call until the call is aborted",
 		parameters: type({}),
 		async execute(_id, _args, signal) {
-			const result = Promise.withResolvers<AgentToolResult>();
 			const onAbort = () => {
 				abortReason.resolve(signal?.reason);
 				result.reject(signal?.reason);
 			};
 			if (signal?.aborted) onAbort();
 			else signal?.addEventListener("abort", onAbort, { once: true });
-			started.resolve();
+			started.resolve(signal);
 			try {
 				return await result.promise;
 			} finally {
@@ -56,7 +64,12 @@ function heldTool(name: string): { tool: AgentTool; started: Promise<void>; abor
 			}
 		},
 	};
-	return { tool, started: started.promise, abortReason: abortReason.promise };
+	return {
+		tool,
+		started: started.promise,
+		abortReason: abortReason.promise,
+		release: text => result.resolve({ content: [{ type: "text", text }] }),
+	};
 }
 
 function toolSession(...tools: AgentTool[]): ToolSession {
@@ -108,7 +121,36 @@ test("a kernel-defined tool's call that its caller's process exit aborted cuts o
 	expect(turnAbortKind(await delegated.abortReason)).toBe("cutOff");
 }, 15_000);
 
-test("a cell's abort for its process exit cuts off the tool.task of a kernel-defined tool's call on the same kernel", async () => {
+test("a cell's abort for its process exit cuts off its own tool.review and, as the cell unwinds, leaves a kernel-defined tool's call on the same kernel running", async () => {
+	// If this regresses, either the cell's own bridged call aborts with an error that reads to a sync subagent as a
+	// stop, so `omp --restore` leaves the work the exit cut off unfinished, or interrupting a cell that only waited on a
+	// host call kills its kernel and fails another agent's call of a kernel-defined tool that nothing aborted.
+	const delegated = heldTool("task");
+	const cellCall = heldTool("review");
+	const session = toolSession(delegated.tool, cellCall.tool);
+	await defineRelay(session);
+	const call = callRelay(session);
+	const taskSignal = await delegated.started;
+	const turn = new AbortController();
+	const cell = new EvalTool(session).execute(
+		"held-cell",
+		{ language: "js", code: "print(await tool.review({}))", timeout: 0 },
+		turn.signal,
+	);
+	const reviewSignal = await cellCall.started;
+	turn.abort(INTERRUPTED_TURN_ERROR);
+	// The cell unwinds once its call fails; what it reports is not this test's contract.
+	await Promise.allSettled([cell]);
+
+	expect(reviewSignal?.aborted).toBe(true);
+	expect(turnAbortKind(reviewSignal?.reason)).toBe("cutOff");
+	expect(taskSignal?.aborted).toBe(false);
+	delegated.release("the delegated task finished");
+	// Only a live worker can hand the task's result back to the relay it awaits.
+	expect(await call).toEqual({ ok: true, value: "the delegated task finished" });
+}, 15_000);
+
+test("a cell's abort for its process exit that kills the kernel cuts off the tool.task of a kernel-defined tool's call on the same kernel", async () => {
 	// If this regresses, the kill of the kernel aborts the bridged calls of its other runs with the cell's kill error,
 	// which reads to a sync subagent a kernel-defined tool started as a stop: `omp --restore` leaves the work the exit
 	// cut off unfinished.
@@ -117,18 +159,20 @@ test("a cell's abort for its process exit cuts off the tool.task of a kernel-def
 	const session = toolSession(delegated.tool, cellCall.tool);
 	await defineRelay(session);
 	const call = callRelay(session);
-	await delegated.started;
+	const taskSignal = await delegated.started;
 	const turn = new AbortController();
+	// The cell carries on after its call fails instead of unwinding, so only killing the worker stops it.
 	const cell = new EvalTool(session).execute(
-		"held-cell",
-		{ language: "js", code: "print(await tool.review({}))", timeout: 0 },
+		"spinning-cell",
+		{ language: "js", code: "try { await tool.review({}); } catch {} for (;;) {}", timeout: 0 },
 		turn.signal,
 	);
 	await cellCall.started;
 	turn.abort(INTERRUPTED_TURN_ERROR);
 
+	const stopped = await cell;
+	expect(stopped.details?.cells?.[0]?.output).toContain("JS worker killed, state gone");
 	expect(await call).toMatchObject({ ok: false });
-	expect(turnAbortKind(await delegated.abortReason)).toBe("cutOff");
-	// The cell ends on its own abort; what it reports is not this test's contract.
-	await Promise.allSettled([cell]);
+	expect(taskSignal?.aborted).toBe(true);
+	expect(turnAbortKind(taskSignal?.reason)).toBe("cutOff");
 }, 15_000);

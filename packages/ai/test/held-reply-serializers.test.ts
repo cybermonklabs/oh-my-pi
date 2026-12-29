@@ -32,6 +32,8 @@ import {
  */
 const FIELD = "heldByModelCallGuard";
 const EARLIER_TEXT = "EARLIER_REPLY_MARKER";
+// The stubbed fetch reads no key; each provider needs one to send.
+const placeholderKey = "test-key";
 
 const ZERO_USAGE: AssistantMessage["usage"] = {
 	input: 0,
@@ -116,25 +118,25 @@ const REQUEST_SERIALIZERS: Array<{
 	{
 		name: "Anthropic Messages",
 		model: () => getBundledModel("anthropic", "claude-sonnet-4-5") as Model<Api>,
-		apiKey: "test-key",
+		apiKey: placeholderKey,
 		fetch: captured => captureFetch(captured, anthropicChunks("ok")) as unknown as FetchImpl,
 	},
 	{
 		name: "OpenAI Chat Completions",
 		model: () => completionsModel,
-		apiKey: "test-key",
+		apiKey: placeholderKey,
 		fetch: captured => captureFetch(captured, completionsChunks("ok", completionsModel.id)) as unknown as FetchImpl,
 	},
 	{
 		name: "OpenAI Responses",
 		model: () => getBundledModel("openai", "gpt-5-mini") as Model<Api>,
-		apiKey: "test-key",
+		apiKey: placeholderKey,
 		fetch: captured => captureFetch(captured, responsesChunks("ok")) as unknown as FetchImpl,
 	},
 	{
 		name: "Google Generative AI",
 		model: () => getBundledModel("google", "gemini-2.5-flash") as Model<Api>,
-		apiKey: "test-key",
+		apiKey: placeholderKey,
 		fetch: captured => captureFetch(captured, geminiChunks("ok")) as unknown as FetchImpl,
 	},
 	{
@@ -146,7 +148,7 @@ const REQUEST_SERIALIZERS: Array<{
 	{
 		name: "pi-native client (the request to the gateway)",
 		model: () => piNativeModel,
-		apiKey: "test-key",
+		apiKey: placeholderKey,
 		fetch: captured => piNativeAnswer(captured),
 	},
 ];
@@ -173,7 +175,18 @@ describe("a reply that carries the held field, sent back in a later request", ()
 describe("the context an api receives from pi-ai's entry points", () => {
 	const API = "test-held-reply-entry" as Api;
 	const SOURCE = "test/held-reply-entry";
-	const model = { api: API, provider: "held-entry", id: "held-entry-model" } as Model<Api>;
+	const model = buildModel({
+		id: "held-entry-model",
+		name: "held-entry-model",
+		api: API,
+		provider: "held-entry",
+		baseUrl: "https://held-entry.invalid",
+		reasoning: false,
+		input: ["text"],
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+		contextWindow: 128_000,
+		maxTokens: 4096,
+	});
 	let received: Context[] = [];
 
 	beforeAll(() => {

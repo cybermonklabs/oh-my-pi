@@ -1,5 +1,5 @@
 /**
- * The rows of LINUX-2309's `c-member-tests` for the ninth review of the member (53d7e365) that concern the advisor:
+ * Model-route regression tests (round 9) that concern the advisor:
  * Kimi K3.1 Pro's finding 2, the advisor's history fitted to the route of its next batch with automatic compaction
  * off also when that route is the one the history grew on. Each row runs advisor batches through a session's prompts
  * and asserts the size of each advisor request against the window of the route that received it.
@@ -62,7 +62,7 @@ function expectSecondBatchFitsClaude(requests: readonly RouteRequest[]): void {
 	});
 }
 
-describe("c-member-tests rows: review round 9 of the member (53d7e365), advisor", () => {
+describe("model-route rows: review round 9, advisor", () => {
 	it("round 9, Kimi finding 2 (fit the advisor's history to its route with automatic compaction off, also the route it grew on): an advisor on a small-window Claude model whose history grows past the window on that route sends its next batch compacted to fit", async () => {
 		stubSummaries();
 		const { live, requests } = rows.session({

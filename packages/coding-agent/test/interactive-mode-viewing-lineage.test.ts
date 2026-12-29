@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, it } from "bun:test";
+import { afterAll, beforeAll, describe, expect, it, spyOn } from "bun:test";
 import * as path from "node:path";
 import { Agent } from "@oh-my-pi/pi-agent-core";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
@@ -8,7 +8,7 @@ import { AgentRegistry, MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { initTheme } from "@oh-my-pi/pi-tui/theme";
+import { initTheme } from "../src/ui/theme/service";
 import { TempDir } from "@oh-my-pi/pi-utils";
 
 describe("InteractiveMode viewing header", () => {
@@ -61,6 +61,12 @@ describe("InteractiveMode viewing header", () => {
 		registry.unregister("Lead.Helper");
 		Object.defineProperty(mode, "focusedAgentId", { value: "Lead.Helper.Worker", configurable: true });
 
-		expect(mode.editor.composerState().viewing).toEqual(["Lead", "Lead.Helper.Worker"]);
+		const publish = spyOn(mode.composer, "setState");
+		try {
+			mode.updateEditorBorderColor();
+			expect(publish).toHaveBeenLastCalledWith(expect.objectContaining({ viewing: ["Lead", "Lead.Helper.Worker"] }));
+		} finally {
+			publish.mockRestore();
+		}
 	});
 });

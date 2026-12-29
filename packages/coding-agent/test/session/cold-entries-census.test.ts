@@ -9,10 +9,12 @@
  * cut on, so no record kept whole holds a copy of a cold body; the ones a
  * build or a resume reads stay whole.
  */
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import { isColdEntry } from "@oh-my-pi/pi-coding-agent/session/cold-entries";
+import { ColdEntryStore } from "@oh-my-pi/pi-coding-agent/session/cold-entry-store";
+import { restorableTurnReducer, turnTailReducer } from "@oh-my-pi/pi-coding-agent/session/exit-diagnostics";
 import { CURRENT_SESSION_VERSION, type SessionHeader } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
@@ -170,17 +172,33 @@ describe("records that copy another entry's body", () => {
 			whole: ["n2", "keep", "rescue", "h2", "m4", "a1"],
 		};
 
+		const materialize = ColdEntryStore.prototype.materialize;
+		const read = new Map<string, string>();
+		vi.spyOn(ColdEntryStore.prototype, "materialize").mockImplementation(function (this: ColdEntryStore, record) {
+			const entry = materialize.call(this, record);
+			read.set(String(entry.id), `${String(entry.type)}:${String(entry.customType ?? "")}`);
+			return entry;
+		});
 		const resumed = await open(file);
 		cleanups.push(() => resumed.close());
 		expect(census(resumed)).toEqual(expected);
 		const readsBefore = resumed.coldStoreStats().materializations;
+		expect(readsBefore).toBe(1);
+		read.clear();
 		const context = resumed.buildSessionContext();
-		// Built from the newest notebook revision and the newest goal snapshot, reading no cold record.
+		// Built from the newest notebook revision and the newest goal snapshot. The build's first reducer read folds
+		// every core reducer, and the turn tail keeps the newest exit's pending call arguments, which no bounded mark
+		// holds: the exit records are the only cold records it reads.
 		expect(context.mode).toBe("goal");
 		expect(JSON.stringify(context.modeData)).toContain("m4 ");
 		expect(JSON.stringify(context.messages)).toContain("n2 ");
-		expect(resumed.coldStoreStats().materializations).toBe(readsBefore);
+		expect([...read.values()]).toEqual(["custom:session_exit", "custom:session_exit"]);
 		expect(census(resumed)).toEqual(expected);
+		// The first turn's reads at a resume read no more cold records than the folds of each reducer alone did.
+		resumed.readReducer(turnTailReducer, undefined);
+		resumed.readReducer(restorableTurnReducer);
+		expect(resumed.coldStoreStats().materializations).toBeLessThanOrEqual(3);
+		vi.restoreAllMocks();
 
 		// Live: a goal's completion record, and a new goal snapshot and HUD choice that supersede the
 		// newest, go to the store at the next cut.

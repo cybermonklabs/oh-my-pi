@@ -1,13 +1,16 @@
-import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
+import { ToolError } from "../../tools/tool-errors";
 import { isRecord } from "@oh-my-pi/pi-utils";
-import { JsRuntime, type RuntimeCallIdentity, type RuntimeHooks, shadowSnapshotDigest } from "./shared/runtime";
-import type {
-	RunErrorPayload,
-	SessionSnapshot,
-	ToolReply,
-	Transport,
-	WorkerInbound,
-	WorkerOutbound,
+import { JsRuntime, type RuntimeHooks } from "./shared/runtime";
+import { trackRun } from "./shared/file-tracking";
+import {
+	errorFromRunPayload,
+	evalErrorPayload,
+	type SessionSnapshot,
+	type RunTouchLog,
+	type ToolReply,
+	type Transport,
+	type WorkerInbound,
+	type WorkerOutbound,
 } from "./worker-protocol";
 
 interface PendingTool {
@@ -68,27 +71,6 @@ const RECENT_CELL_FILES_MAX = 256;
 /** Detailed late errors shown by the next cell before summarizing the remainder. */
 const LATE_REJECTION_NOTICES_MAX = 10;
 
-function errorPayload(error: unknown): RunErrorPayload {
-	if (error instanceof Error) {
-		return {
-			name: error.name,
-			message: error.message,
-			stack: error.stack,
-			isAbort: error.name === "AbortError" || error.name === "ToolAbortError",
-			isToolError: error.name === "ToolError" || error instanceof ToolError,
-		};
-	}
-	return { message: String(error) };
-}
-
-function errorFromPayload(payload: RunErrorPayload): Error {
-	const ctor = payload.isToolError ? ToolError : Error;
-	const error = new ctor(payload.message);
-	if (payload.name) error.name = payload.name;
-	if (payload.stack) error.stack = payload.stack;
-	return error;
-}
-
 /**
  * Fold rejections floated by cell code into the run result: an otherwise
  * successful run fails with the first floating rejection (an unawaited promise
@@ -101,13 +83,26 @@ function foldFloatingRejections(active: ActiveRun, result: RunResult, hooks: Run
 	let folded = result;
 	let reported = rejections;
 	if (result.ok) {
-		const error = errorPayload(rejections[0]);
-		error.message = `Unhandled rejection (missing await?): ${error.message}`;
+		const error = evalErrorPayload(rejections[0]);
+		const message = `Unhandled rejection (missing await?): ${error.message}`;
+		if (error.stack) {
+			const name = error.name ?? "Error";
+			const header = error.message ? `${name}: ${error.message}` : name;
+			const annotatedHeader = `${name}: ${message}`;
+			// A cached/custom stack may no longer describe the current message. Keep
+			// its diagnostics intact and append the annotation; the formatter then
+			// deliberately leaves that mismatched stack unfiltered.
+			error.stack =
+				error.stack === header || error.stack.startsWith(`${header}\n`)
+					? annotatedHeader + error.stack.slice(header.length)
+					: `${error.stack}\n${annotatedHeader}`;
+		}
+		error.message = message;
 		folded = { type: "result", runId: active.runId, ok: false, error };
 		reported = rejections.slice(1);
 	}
 	for (const reason of reported) {
-		const payload = errorPayload(reason);
+		const payload = evalErrorPayload(reason);
 		hooks.onText(`[unhandled rejection] ${payload.name ?? "Error"}: ${payload.message}\n`);
 	}
 	return folded;
@@ -121,15 +116,24 @@ export class WorkerCore {
 	#recentCellFiles = new Set<string>();
 	#lateRejections: string[] = [];
 	#omittedLateRejections = 0;
-	#unsubscribe: () => void;
+	#unsubscribe: () => void = () => {};
 	#uninstallRejectionGuard: () => void;
 	#options: WorkerCoreOptions;
+	/** Set by a close; a stopped core takes no more messages. */
+	#stopped = false;
 
 	constructor(transport: Transport, options: WorkerCoreOptions) {
 		this.#transport = transport;
 		this.#options = options;
-		this.#unsubscribe = transport.onMessage(msg => this.#handle(msg));
+		// The CLI host's inbox replays buffered messages synchronously inside `onMessage`, so a replayed close can stop
+		// the core before `onMessage` returns, while the replay goes on to the messages queued behind that close; the
+		// rejection guard must already be installed.
 		this.#uninstallRejectionGuard = this.#installRejectionGuard();
+		const unsubscribe = transport.onMessage(msg => {
+			if (!this.#stopped) this.#handle(msg);
+		});
+		if (this.#stopped) unsubscribe();
+		else this.#unsubscribe = unsubscribe;
 	}
 
 	/**
@@ -195,10 +199,10 @@ export class WorkerCore {
 				}
 			}
 			if (recent) {
-				const payload = errorPayload(reason);
+				const payload = evalErrorPayload(reason);
 				if (this.#lateRejections.length < LATE_REJECTION_NOTICES_MAX) {
 					this.#lateRejections.push(
-						`Unhandled rejection from finished eval cell ${recent} (missing await?): ${payload.stack ?? `${payload.name ?? "Error"}: ${payload.message}`}\n`,
+						`[unhandled rejection from finished cell ${recent}; missing await?] ${payload.stack ?? `${payload.name ?? "Error"}: ${payload.message}`}\n`,
 					);
 				} else {
 					this.#omittedLateRejections++;
@@ -225,7 +229,7 @@ export class WorkerCore {
 				type: "log",
 				level: "warn",
 				msg: "Unhandled rejection during concurrent eval runs; cannot attribute to a cell",
-				meta: { error: errorPayload(reason) },
+				meta: { error: evalErrorPayload(reason) },
 			});
 			return true;
 		}
@@ -242,67 +246,15 @@ export class WorkerCore {
 					// Same-realm harnesses deliver messages on a microtask. A sync throw
 					// from ensureRuntime/setCwd would otherwise become a process-fatal
 					// unhandledRejection on the main thread.
-					this.#transport.send({ type: "init-failed", error: errorPayload(error) });
+					this.#transport.send({ type: "init-failed", error: evalErrorPayload(error) });
 				}
 				return;
 			case "run":
-				void this.#runOne(msg.runId, msg.code, msg.filename, msg.snapshot);
+				void this.#runOne(msg.runId, msg.code, msg.filename, msg.snapshot, msg.touchLog);
 				return;
 			case "tool":
 				void this.#invokeTool(msg);
 				return;
-			case "shadow-snapshot": {
-				if (this.#runs.size > 0) {
-					this.#transport.send({
-						type: "shadow-snapshot",
-						id: msg.id,
-						eligible: false,
-						reason: "runtime is busy",
-					});
-					return;
-				}
-				try {
-					const runtime = this.#ensureRuntime(msg.snapshot);
-					this.#transport.send({
-						type: "shadow-snapshot",
-						id: msg.id,
-						eligible: true,
-						snapshot: runtime.snapshotUserGlobals(),
-					});
-				} catch (error) {
-					this.#transport.send({
-						type: "shadow-snapshot",
-						id: msg.id,
-						eligible: false,
-						reason: error instanceof Error ? error.message : String(error),
-					});
-				}
-				return;
-			}
-			case "run-if-snapshot-matches": {
-				if (this.#runs.size > 0) {
-					this.#transport.send({ type: "shadow-run", id: msg.id, eligible: false, reason: "runtime is busy" });
-					return;
-				}
-				try {
-					const runtime = this.#ensureRuntime(msg.snapshot);
-					const current = runtime.snapshotUserGlobals();
-					if (current.revision !== msg.expectedRevision || shadowSnapshotDigest(current) !== msg.expectedDigest) {
-						this.#transport.send({ type: "shadow-run", id: msg.id, eligible: false, reason: "snapshot changed" });
-						return;
-					}
-					this.#transport.send({ type: "shadow-run", id: msg.id, eligible: true });
-					void this.#runOne(msg.runId, msg.code, msg.filename, msg.snapshot);
-				} catch (error) {
-					this.#transport.send({
-						type: "shadow-run",
-						id: msg.id,
-						eligible: false,
-						reason: error instanceof Error ? error.message : String(error),
-					});
-				}
-				return;
-			}
 			case "tool-reply":
 				this.#deliverToolReply(msg.id, msg.reply);
 				return;
@@ -359,38 +311,47 @@ export class WorkerCore {
 				type: "log",
 				level: "warn",
 				msg: "JS eval subprocess could not enter the session cwd",
-				meta: { cwd, error: errorPayload(error) },
+				meta: { cwd, error: evalErrorPayload(error) },
 			});
 		}
 	}
 
-	async #runOne(runId: string, code: string, filename: string, snapshot: SessionSnapshot): Promise<void> {
+	async #runOne(
+		runId: string,
+		code: string,
+		filename: string,
+		snapshot: SessionSnapshot,
+		touchLog: RunTouchLog | undefined,
+	): Promise<void> {
 		const active: ActiveRun = { runId, filename, floatingRejections: [] };
 		this.#runs.set(runId, active);
 		const hooks: RuntimeHooks = {
 			onText: chunk => this.#transport.send({ type: "text", runId, chunk }),
 			onDisplay: output => this.#transport.send({ type: "display", runId, output }),
-			callTool: (name, args, identity) => this.#callTool(active, name, args, identity),
+			callTool: (name, args) => this.#callTool(active, name, args),
 		};
 		for (const notice of this.#lateRejections.splice(0)) hooks.onText(notice);
 		if (this.#omittedLateRejections > 0) {
-			hooks.onText(`… and ${this.#omittedLateRejections} more late rejections from finished eval cells.\n`);
+			hooks.onText(`[+${this.#omittedLateRejections} more late rejections]\n`);
 			this.#omittedLateRejections = 0;
 		}
 		let result: RunResult;
 		try {
 			const runtime = this.#ensureRuntime(snapshot, runId);
+			// An isolated worker owns its realm's modules; inline, the realm is the host's.
+			if (touchLog && this.#options.mode === "isolated") trackRun(touchLog, () => runtime.touchLog());
 			runtime.setCwd(snapshot.cwd);
 			runtime.syncPreludes(snapshot.preludes ?? []);
 			const value = await runtime.run(code, filename, hooks, {
 				runId,
 				cwd: snapshot.cwd,
 				localRoots: snapshot.localRoots ?? {},
+				touchLog,
 			});
 			runtime.echo(value, hooks);
 			result = { type: "result", runId, ok: true };
 		} catch (error) {
-			result = { type: "result", runId, ok: false, error: errorPayload(error) };
+			result = { type: "result", runId, ok: false, error: evalErrorPayload(error) };
 		}
 		try {
 			// One event-loop turn so rejections the cell already floated surface
@@ -454,7 +415,7 @@ export class WorkerCore {
 			}
 			this.#transport.send({ type: "result", runId: msg.runId, ok: true, value: envelope });
 		} catch (error) {
-			this.#transport.send({ type: "result", runId: msg.runId, ok: false, error: errorPayload(error) });
+			this.#transport.send({ type: "result", runId: msg.runId, ok: false, error: evalErrorPayload(error) });
 		} finally {
 			this.#runs.delete(msg.runId);
 			this.#rememberCellFile(active.filename);
@@ -470,12 +431,12 @@ export class WorkerCore {
 		}
 	}
 
-	async #callTool(active: ActiveRun, name: string, args: unknown, identity?: RuntimeCallIdentity): Promise<unknown> {
+	async #callTool(active: ActiveRun, name: string, args: unknown): Promise<unknown> {
 		const id = `tc-${active.runId}-${crypto.randomUUID()}`;
 		const { promise, resolve, reject } = Promise.withResolvers<unknown>();
 		this.#pendingTools.set(id, { resolve, reject });
 		try {
-			this.#transport.send({ type: "tool-call", id, runId: active.runId, name, args, identity });
+			this.#transport.send({ type: "tool-call", id, runId: active.runId, name, args });
 		} catch (error) {
 			// Non-serializable args (DataCloneError from postMessage / IPC send).
 			// No reply will ever arrive; fail this call instead of stranding a
@@ -508,10 +469,11 @@ export class WorkerCore {
 		if (!pending) return;
 		this.#pendingTools.delete(id);
 		if (reply.ok) pending.resolve(reply.value);
-		else pending.reject(errorFromPayload(reply.error));
+		else pending.reject(errorFromRunPayload(reply.error));
 	}
 
-	#close(): void {
+	/** Fails pending tool calls, forgets runs, and disposes the runtime: what closing and disposing share. */
+	#releaseRuntime(): void {
 		for (const pending of this.#pendingTools.values()) {
 			pending.reject(new ToolError("JS worker closed"));
 		}
@@ -519,6 +481,11 @@ export class WorkerCore {
 		this.#runs.clear();
 		this.#runtime?.dispose?.();
 		this.#runtime = null;
+	}
+
+	#close(): void {
+		this.#stopped = true;
+		this.#releaseRuntime();
 		this.#transport.send({ type: "closed" });
 		this.#uninstallRejectionGuard();
 		this.#unsubscribe();
@@ -526,13 +493,7 @@ export class WorkerCore {
 	}
 
 	dispose(): void {
-		for (const pending of this.#pendingTools.values()) {
-			pending.reject(new ToolError("JS worker closed"));
-		}
-		this.#pendingTools.clear();
-		this.#runs.clear();
-		this.#runtime?.dispose?.();
-		this.#runtime = null;
+		this.#releaseRuntime();
 		this.#uninstallRejectionGuard();
 		this.#unsubscribe();
 		try {

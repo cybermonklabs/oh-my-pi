@@ -6,6 +6,8 @@ import { Settings } from "../../src/config/settings";
 import { borrowVmContext, disposeAllVmContexts } from "../../src/eval/js/context-manager";
 import { executeJs } from "../../src/eval/js/executor";
 import { setSupersededKernelGraceMs } from "../../src/eval/superseded-reclaim";
+import { cfgEvalToolsEnabled } from "../../src/eval/settings";
+import { borrowEvalToolKernels, createEvalCustomTools, describeEvalTools } from "../../src/task/eval-tools";
 import { AgentOutputManager } from "../../src/task/output-manager";
 import type { ToolSession } from "../../src/tools";
 
@@ -41,6 +43,7 @@ function makeSession(cwd: string, sessionFile: string): ToolSession {
 async function contextId(cwd: string, sessionId: string, ownerId: string): Promise<string> {
 	const sessionFile = path.join(cwd, "session.jsonl");
 	const result = await executeJs(
+		// oxlint-disable-next-line no-template-curly-in-string -- the cell's source holds a template literal
 		"globalThis.__contextMark ??= `ctx-${Math.random()}`; return globalThis.__contextMark;",
 		{ cwd, sessionId, kernelOwnerId: ownerId, session: makeSession(cwd, sessionFile), timeoutMs: 30_000 },
 	);
@@ -107,5 +110,47 @@ describe("superseded JavaScript contexts", () => {
 		await Bun.sleep(TEST_GRACE_MS * 8);
 		expect(await contextId(firstDir.path(), firstKey, owner)).toBe(first);
 		release();
+	}, 60_000);
+
+	it("keeps borrowed tools bound to their defining context after the parent changes key", async () => {
+		setSupersededKernelGraceMs(TEST_GRACE_MS);
+		using firstDir = TempDir.createSync("@js-tool-borrow-a-");
+		using secondDir = TempDir.createSync("@js-tool-borrow-b-");
+		const owner = "agent-session:js-tool-borrow";
+		let key = `js:cwd:${firstDir.path()}`;
+		const session = makeSession(firstDir.path(), path.join(firstDir.path(), "session.jsonl"));
+		session.getEvalSessionId = () => key;
+		session.getEvalKernelOwnerId = () => owner;
+		cfgEvalToolsEnabled.set(session.settings, true);
+		const defined = await executeJs("tool(function held_probe() { return 'first context'; });", {
+			cwd: session.cwd,
+			sessionId: key,
+			kernelOwnerId: owner,
+			session,
+			timeoutMs: 30_000,
+		});
+		expect(defined.exitCode).toBe(0);
+		const descriptors = await describeEvalTools(session, ["held_probe"]);
+		const [probe] = createEvalCustomTools(session, descriptors);
+		const release = borrowEvalToolKernels(session, descriptors);
+		try {
+			key = `js:cwd:${secondDir.path()}`;
+			session.cwd = secondDir.path();
+			const moved = await executeJs("return 1;", {
+				cwd: session.cwd,
+				sessionId: key,
+				kernelOwnerId: owner,
+				session,
+				timeoutMs: 30_000,
+			});
+			expect(moved.exitCode).toBe(0);
+			// The workers use real subprocess IPC; keep the platform clock running
+			// through reclaim expiry and the subsequent kernel-tool reply.
+			await Bun.sleep(TEST_GRACE_MS * 8);
+			const result = await probe!.execute("borrowed-probe", {}, undefined, undefined as never, undefined);
+			expect(result.content).toEqual([{ type: "text", text: "first context" }]);
+		} finally {
+			release();
+		}
 	}, 60_000);
 });

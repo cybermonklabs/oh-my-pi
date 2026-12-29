@@ -77,7 +77,7 @@ describe("a forced tool-set apply that changes nothing, under a restored transcr
 		const resumed = await runProcess(dir, "Build with ninja.", live.sessionFile, async session => {
 			await session.setActiveToolPresentation(
 				session.getEnabledToolNames(),
-				session.getMountedXdevToolNames(),
+				session.getMountedToolCommandNames(),
 				true,
 			);
 			await session.prompt("second");

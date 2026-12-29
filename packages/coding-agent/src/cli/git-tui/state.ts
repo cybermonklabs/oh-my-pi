@@ -11,6 +11,7 @@ import { DiffSide, DiffStream, type DiffStreamProgress, rasterizeSvg } from "@oh
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { BINARY_SNIFF_BYTES, isEnoent, isProbablyBinaryHeader } from "@oh-my-pi/pi-utils";
 import type { NumstatEntry } from "../../commit/types";
+import { processRelativePaths, REPOSITORY_PATHSPEC } from "../../utils/git-pathspec";
 import {
 	DIFF_CONTEXT_LINES,
 	type ChangeKind,
@@ -21,7 +22,7 @@ import {
 	type FileContents,
 	type FileStreamUpdate,
 	type MediaRef,
-} from "@oh-my-pi/pi-tui/apps/git/state";
+} from "./model/state";
 
 /** SHA of git's canonical empty tree: diff base for a root commit. */
 const EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
@@ -285,7 +286,7 @@ export class GitModel {
 					.then(mapNumstat)
 					.catch(() => []),
 				this.#repo
-					.numstat({ cached: true })
+					.numstat({ cached: true, files: REPOSITORY_PATHSPEC })
 					.then(mapNumstat)
 					.catch(() => []),
 			]);
@@ -728,7 +729,9 @@ export class GitModel {
 		if (worktree.length > 0) await this.#repo.restore({ files: worktree, worktree: true });
 		if (staged.length > 0) await this.#repo.restore({ files: staged, source: "HEAD", staged: true, worktree: true });
 		const toClean = [...untracked, ...stagedNew];
-		if (toClean.length > 0) await this.#repo.clean({ paths: toClean });
+		if (toClean.length > 0) {
+			await this.#repo.clean({ paths: processRelativePaths(this.#repo.info().repoRoot, toClean) });
+		}
 	}
 
 	/** Create (or amend) a commit from the staged changes. */

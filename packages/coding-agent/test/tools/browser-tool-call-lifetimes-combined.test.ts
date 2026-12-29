@@ -1,9 +1,6 @@
 /**
- * Staging-only (the combined tree of three landings on Cut11): an inline tab's run awaits a session tool and times
- * out. Three changes meet on that path: the tab worker discards the run's runtime (the run is abandoned), the kill
- * aborts the run's pending host tool call, and the tool call's host side runs outside the run, so a write that host
- * code makes after the abort reaches the process's stdout. The write is in the tool's own continuation (after an
- * await), so it runs in the tool call's async context, not the aborter's.
+ * An inline run times out while awaiting a host tool. Its runtime releases the realm, the kill aborts the tool,
+ * and a write from the tool's own continuation must reach real stdout rather than the abandoned run's output.
  */
 import { expect, test } from "bun:test";
 import * as path from "node:path";
@@ -19,7 +16,6 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { acquireBrowser } from "@oh-my-pi/pi-coding-agent/tools/browser/registry";
 import { acquireTab, getTabsMapForTest, releaseTab, runInTab } from "@oh-my-pi/pi-coding-agent/tools/browser/tab-supervisor";
 
-// Refuse tab Workers, so the tab uses the inline worker in this realm.
 globalThis.Worker = function () {
 	throw new Error("this probe refuses tab Workers, so tabs use the inline worker");
 };
@@ -37,7 +33,6 @@ const tool = {
 			await aborted.promise;
 		} catch (reason) {
 			abortReason = reason instanceof Error ? reason.message : String(reason);
-			// This continuation runs in the tool call's async context.
 			process.stdout.write("HOST-WRITE-AFTER-KILL\\n");
 			throw reason;
 		}
@@ -61,14 +56,13 @@ const name = "combined-lifetimes";
 const browser = await acquireBrowser({ kind: "headless", headless: true }, { cwd: os.tmpdir() });
 const { tab } = await acquireTab(name, browser, { timeoutMs: 30_000 });
 const mode = tab.backend === "worker" ? tab.worker.mode : tab.backend;
-await runInTab(name, { code: "1 + 1;", timeoutMs: 30_000, session });
+await runInTab(name, { code: "return 1 + 1;", timeoutMs: 30_000, session });
 let runError = "resolved";
 try {
 	await runInTab(name, { code: "await tool.pending_probe({});", timeoutMs: 500, session });
 } catch (error) {
 	runError = error instanceof Error ? error.message : String(error);
 }
-// Let the tool's continuation run.
 for (let turn = 0; turn < 3; turn++) {
 	const next = Promise.withResolvers();
 	setImmediate(next.resolve);
@@ -106,7 +100,6 @@ test.skipIf(!CHROMIUM_AVAILABLE)(
 		expect(summary?.runError).toMatch(/Browser code execution (timed out after 500ms|hung past grace)/);
 		expect(summary?.abortReason).toContain("tab killed");
 		expect(summary?.tabAlive).toBe(false);
-		// The control write shows the probe can see stdout; the host write after the kill reaches it, first.
 		const lines = stdout.split("\n").filter(line => line.startsWith("HOST-") || line.startsWith("CONTROL-"));
 		expect(lines).toEqual(["HOST-WRITE-AFTER-KILL", "CONTROL-WRITE-OUTSIDE-ANY-RUN"]);
 	},

@@ -152,6 +152,7 @@ type OptionalStorageMethod = {
 }[keyof SessionStorage];
 
 const OPTIONAL_STORAGE_METHODS = {
+	drainSessions: true,
 	confirmWrites: true,
 	existsConfirmedSync: true,
 	writeLinesSync: true,
@@ -168,6 +169,7 @@ const OPTIONAL_STORAGE_METHODS = {
 	listUnderSync: true,
 	listAllSync: true,
 	findPathsById: true,
+	findPathsNamedFor: true,
 	findPathsByIdPrefix: true,
 	refreshAndFindPathsById: true,
 	readTextSync: true,
@@ -189,6 +191,7 @@ const OPTIONAL_STORAGE_METHODS = {
 	acquireSessionClaim: true,
 	sessionClaimLost: true,
 	sessionClaimHolder: true,
+	isSessionOwnedElsewhere: true,
 	retargetWriterClaim: true,
 	releaseHeldClaims: true,
 	deleteSessionWithArtifactsIf: true,
@@ -216,7 +219,7 @@ function isSessionStorage(value: unknown): value is SessionStorage {
 	for (const method of ["store", "sizes", "read", "repair", "reference", "sweep"]) {
 		if (typeof Reflect.get(tier, method) !== "function") return false;
 	}
-	for (const method of ["referencesComplete", "markReferencesComplete", "backfillReferences", "referenced"]) {
+	for (const method of ["blobParts", "readToFile"]) {
 		const capability = Reflect.get(tier, method);
 		if (capability !== undefined && typeof capability !== "function") return false;
 	}

@@ -5,6 +5,7 @@ import {
 	resolveCredentialIdentityKey,
 	type UsageReport,
 } from "@oh-my-pi/pi-ai";
+import { isManagedMCPOAuthCredentialId } from "../../mcp/oauth-flow";
 
 /** Identity slice of a stored credential, for "every account" coverage. */
 export interface UsageAccountIdentity {
@@ -24,6 +25,18 @@ export interface UsageAccountIdentity {
 	orgName?: string;
 	/** Epoch ms of the interactive login that minted the OAuth grant (see `OAuthCredentials.authorizedAt`). */
 	authorizedAt?: number;
+	/** Epoch ms the server says the grant ends (see `OAuthCredentials.refreshExpires`). */
+	refreshExpires?: number;
+	/** Epoch ms the OAuth access token expires; a long-lived login's outlasts its ~30d grant. */
+	expires?: number;
+	/** HTTP status (401/403) of this credential's latest rejected usage fetch; a re-login restores usage. */
+	usageAuthRejected?: number;
+}
+
+/** Re-login hint for an account whose usage fetch the provider rejected as unauthorized. */
+export function usageAuthRejectedHint(account: UsageAccountIdentity): string | undefined {
+	if (account.usageAuthRejected === undefined) return undefined;
+	return `usage auth rejected (${account.usageAuthRejected}); re-login to restore usage`;
 }
 
 /** Identity row of one stored credential, as the usage listings and `/logout` read it. */
@@ -40,6 +53,8 @@ export function toAccountIdentity(provider: string, credential: AuthCredential):
 		orgId: credential.orgId,
 		orgName: credential.orgName,
 		authorizedAt: credential.authorizedAt,
+		refreshExpires: credential.refreshExpires,
+		expires: credential.expires,
 	};
 }
 
@@ -62,6 +77,7 @@ export function hasActiveAccount(
 	const tombstone = TOMBSTONE_IDENTIFIERS.map(field => [field, summary[field]?.toLowerCase()] as const);
 	return accounts.some(account => {
 		if (account.provider !== summary.provider) return false;
+		if (account.type !== summary.type) return false;
 		if (summary.identityKey) return account.identityKey === summary.identityKey;
 		let shared = false;
 		for (const [field, ours] of tombstone) {
@@ -71,20 +87,22 @@ export function hasActiveAccount(
 			if (ours !== theirs) return false;
 			shared = true;
 		}
+		if (!shared && isManagedMCPOAuthCredentialId(summary.provider)) {
+			return !tombstone.some(([, value]) => value) && !TOMBSTONE_IDENTIFIERS.some(field => account[field]);
+		}
 		return shared;
 	});
 }
 
 /** Flatten every stored credential (OAuth and API key) into identity rows for unreported-account detection. */
 export function collectStoredAccounts(authStorage: AuthStorage): UsageAccountIdentity[] {
-	const accounts: UsageAccountIdentity[] = [];
-	const all = authStorage.credentials.all();
-	for (const provider in all) {
-		const entry = all[provider];
-		const credentials = Array.isArray(entry) ? entry : [entry];
-		for (const credential of credentials) accounts.push(toAccountIdentity(provider, credential));
-	}
-	return accounts;
+	return authStorage.credentials.snapshot().credentials.map(({ provider, id, credential }) => {
+		const usageAuthRejected = authStorage.usage.authRejection(provider, id);
+		return {
+			...toAccountIdentity(provider, credential),
+			...(usageAuthRejected !== undefined && { usageAuthRejected }),
+		};
+	});
 }
 
 /**
@@ -135,8 +153,7 @@ function reportIdentifiers(report: UsageReport): Set<string> {
  * no identity at all (or the credential is an API key alongside existing
  * reports), we can't attribute, so we don't claim the account is missing.
  * The tradeoff: once a provider returns any report, its identity-less rows
- * are never flagged, so a failed fetch for one of several identity-less
- * logins of the same provider (e.g. two Devin browser logins) goes unshown.
+ * need an explicit per-credential rejection to establish that their probe failed.
  */
 export function collectUnreportedAccounts(
 	reports: UsageReport[],
@@ -150,7 +167,7 @@ export function collectUnreportedAccounts(
 	}
 	return accounts.filter(account => {
 		const providerReports = byProvider.get(account.provider) ?? [];
-		if (providerReports.length === 0) return true;
+		if (account.usageAuthRejected !== undefined || providerReports.length === 0) return true;
 		if (account.type === "api_key") return false;
 		// Org-decisive attribution when EITHER side carries an org (Anthropic
 		// multi-subscription): two orgs share every other identifier, so an
@@ -165,8 +182,7 @@ export function collectUnreportedAccounts(
 		// subset (an org-only account, with no base identifiers, is covered by
 		// any same-org report). The email/account fallback below applies only
 		// when both sides are org-less. When both the account and a report carry
-		// an email, it decides: Codex Team seats share an account id and
-		// Antigravity accounts share one Google project.
+		// an email, it decides: Codex Team seats share an account id.
 		const accountOrg = account.orgId?.toLowerCase();
 		const email = account.email?.toLowerCase();
 		const ids = [account.email, account.accountId, account.projectId]

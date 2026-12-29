@@ -106,7 +106,7 @@ export function isStrings(value: unknown): value is string[] {
 
 interface HindsightRetainEntryData {
 	version: 1;
-	/** Server, bank and tags the retain wrote to; a marker counts only for the same ones. */
+	/** Server, account, bank and tags the retain wrote to; a marker counts only for the same ones. */
 	scope: string;
 	/** Id of the last session entry the retain sent. */
 	lastEntryId: string;
@@ -589,8 +589,8 @@ export function nextRetainWindow(
 
 /** A session's messages read back from its newest entry, as far as asked and no further. */
 class MessagesFromEnd {
-	/** The messages read, newest first, each with its index in `entries`. */
-	readonly records: (HindsightMessageEntry & { index: number })[] = [];
+	/** The messages read, newest first. */
+	readonly records: HindsightMessageEntry[] = [];
 	/** Positions in {@link records} of the user messages, newest first. */
 	readonly #userPositions: number[] = [];
 	/** Position in `entries` of the next entry to read. */
@@ -625,10 +625,9 @@ class MessagesFromEnd {
 	}
 
 	#readOne(): void {
-		const index = this.#next--;
-		const record = messageEntryAt(this.entries, index);
+		const record = messageEntryAt(this.entries, this.#next--);
 		if (!record) return;
 		if (record.message.role === "user") this.#userPositions.push(this.records.length);
-		this.records.push({ ...record, index });
+		this.records.push(record);
 	}
 }

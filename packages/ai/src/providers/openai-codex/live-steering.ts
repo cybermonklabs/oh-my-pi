@@ -54,8 +54,14 @@ export interface CodexSteerSocket {
 	 * rejects when the socket closes first. Calls `onSent` synchronously after a
 	 * successful send, before telling observers. The pump calls this method in the
 	 * same synchronous step as the dispatch hold's last check, without calling caller code before the send.
+	 * The transport also reports successful submission through `dispatch` after its send returns.
 	 */
-	steer(previousResponseId: string, input: InputItem[], onSent: () => void): Promise<CodexSteerAck>;
+	steer(
+		previousResponseId: string,
+		input: InputItem[],
+		dispatch?: DispatchHold,
+		onSent?: () => void,
+	): Promise<CodexSteerAck>;
 }
 
 /** Steering the server accepted, with the exact input items it queued. */
@@ -250,7 +256,10 @@ export class CodexSteerPump {
 	 */
 	async #submit(responseId: string, input: InputItem[], onSent: () => void): Promise<CodexSteerAck | undefined> {
 		try {
-			return await withTimeout(this.#socket.steer(responseId, input, onSent), STEER_ACK_TIMEOUT_MS);
+			return await withTimeout(
+				this.#socket.steer(responseId, input, this.#dispatch.hold, onSent),
+				STEER_ACK_TIMEOUT_MS,
+			);
 		} catch (error) {
 			logger.debug("Codex steering acknowledgement missing", {
 				responseId,

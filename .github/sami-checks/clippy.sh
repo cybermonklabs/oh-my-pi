@@ -4,7 +4,7 @@
 # -- --cap-lints warn, at the tree's pinned toolchain, with --message-format=json so each finding
 # carries its lint code. Every lint is capped at warn, not denied (-D warnings, the kit's deny
 # pass): a denied lint stops its unit's compile, and cargo builds no unit that needs it, so one
-# finding in a crate's lib hid every test and bin of the crate (pi-shell at Cut15, Cut16 and Cut17:
+# finding in a crate's lib hid every test and bin of the crate (omp-shell at Cut15, Cut16 and Cut17:
 # its 71 tests and obash). A lint at warn reports the same finding, by the same code and message,
 # and stops nothing; only a compile error still does. The verdict reads findings, not the exit: 0,
 # or 101 when a unit did not compile. One crate a run, so each crate has its own exit; with
@@ -20,7 +20,7 @@
 # input to regenerate the baseline from a release's run).
 #
 # A crate's verdict covers only what clippy linted. cargo builds no unit whose dependency did not
-# compile (at Cut15, Cut16 and Cut17 pi-shell's lib did not, and none of its 71 tests nor obash
+# compile (at Cut15, Cut16 and Cut17 omp-shell's lib did not, and none of its 71 tests nor obash
 # was linted), so sc.py compares the units its log shows linted (an artifact, or a unit that
 # stopped on lint errors only) with the crate's units in `cargo metadata`, and names each other
 # one UNKNOWN. A finding it read still fails the crate; it cannot read PASS or KNOWN; and it lists
@@ -35,17 +35,20 @@ read -ra crates <<< "$SC_CLIPPY_CRATES"
 echo "TOOLCHAIN $(rustc -V) | $(cargo clippy -V)"
 
 cargo metadata --no-deps --format-version 1 > "$SC/metadata.json" || exit 1
-declare -A dir lib rc secs
-while IFS=$'\t' read -r c d l; do
+declare -A dir lib feat rc secs
+while IFS=$'\t' read -r c d l f; do
 	dir[$c]=$d
 	lib[$c]=$l
+	feat[$c]=$f
 done < <(python3 "$tool/sc.py" clippy-crates "$SC/metadata.json" "${crates[@]}")
 
 lint() { # <crate> <log>: prints "<exit> <seconds>"
-	local s r
+	local s r f=()
 	if [ "${dir[$1]}" != - ]; then find "${dir[$1]}" -type f -name '*.rs' -exec touch {} +; fi
+	# `-p` alone does not turn on the features the crate's own tests need (sc.py clippy-crates).
+	if [ "${feat[$1]}" != - ]; then f=(--features "${feat[$1]}"); fi
 	s=$(date +%s)
-	timeout -k 30 2700 cargo clippy -p "$1" --tests --no-deps --keep-going --message-format=json -- --cap-lints warn > "$2" 2>&1
+	timeout -k 30 2700 cargo clippy -p "$1" "${f[@]}" --tests --no-deps --keep-going --message-format=json -- --cap-lints warn > "$2" 2>&1
 	r=$?
 	echo "$r $(($(date +%s) - s))"
 }

@@ -198,7 +198,7 @@ describe("AgentSession waits for its storage's append admission", () => {
 	}
 
 	it(
-		"waits before each model request and before appending a tool result from afterToolCall",
+		"waits for the storage's append admission before each model request and before it appends each tool result",
 		async () => {
 			// If this regresses, a process whose SQL store falls behind keeps sending model requests and
 			// queuing tool results, and the transcript lines it has queued grow its memory without bound.
@@ -260,6 +260,31 @@ describe("AgentSession waits for its storage's append admission", () => {
 		CASE_TIMEOUT_MS,
 	);
 
+	it("hands each tool result back at once, with nothing to await, on a storage that never makes turns wait", async () => {
+		// If this regresses, every tool result on file or in-memory session storage, which never makes turns
+		// wait on queued appends, takes extra promise hops before the agent loop appends it.
+		const plain = startSession(new MemorySessionStorage());
+		const afterToolCall = plain.session.agent.afterToolCall;
+		const returned: unknown[] = [];
+		plain.session.agent.afterToolCall = (ctx, signal) => {
+			const result = afterToolCall?.(ctx, signal);
+			returned.push(result);
+			return result;
+		};
+		await plain.session.prompt("read the fixture");
+		await plain.session.waitForIdle();
+
+		expect({
+			afterToolCalls: returned.length,
+			promises: returned.filter(result => result instanceof Promise).length,
+			saved: savedToolResults(plain.sessionManager),
+		}).toEqual({
+			afterToolCalls: 1,
+			promises: 0,
+			saved: [{ content: TOOL_OUTPUT, isError: false }],
+		});
+	}, 15_000);
+
 	it(
 		"keeps the completed tool result when its admission wait throws synchronously",
 		async () => {
@@ -281,35 +306,6 @@ describe("AgentSession waits for its storage's append admission", () => {
 				runs: 1,
 			});
 			expect(savedToolResults(sessionManager)).toEqual([{ content: TOOL_OUTPUT, isError: false }]);
-		},
-		CASE_TIMEOUT_MS,
-	);
-
-	it(
-		"hands each tool result back at once, with nothing to await, on a storage that never makes turns wait",
-		async () => {
-			// If this regresses, every tool result on file or in-memory session storage, which never makes turns
-			// wait on queued appends, takes extra promise hops before the agent loop appends it.
-			const plain = startSession(new MemorySessionStorage());
-			const afterToolCall = plain.session.agent.afterToolCall;
-			const returned: unknown[] = [];
-			plain.session.agent.afterToolCall = (ctx, signal) => {
-				const result = afterToolCall?.(ctx, signal);
-				returned.push(result);
-				return result;
-			};
-			await plain.session.prompt("read the fixture");
-			await plain.session.waitForIdle();
-
-			expect({
-				afterToolCalls: returned.length,
-				promises: returned.filter(result => result instanceof Promise).length,
-				saved: savedToolResults(plain.sessionManager),
-			}).toEqual({
-				afterToolCalls: 1,
-				promises: 0,
-				saved: [{ content: TOOL_OUTPUT, isError: false }],
-			});
 		},
 		CASE_TIMEOUT_MS,
 	);

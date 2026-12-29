@@ -9,7 +9,7 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AgentSession, type AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { initTheme } from "@oh-my-pi/pi-tui/theme";
+import { initTheme } from "@oh-my-pi/pi-coding-agent/ui/theme/service";
 import { TempDir } from "@oh-my-pi/pi-utils";
 
 type FallbackApplied = Extract<AgentSessionEvent, { type: "retry_fallback_applied" }>;
@@ -68,7 +68,7 @@ describe("a classifier refusal is retried on the model that refused it before th
 
 	beforeAll(async () => {
 		tempDir = TempDir.createSync("@pi-refusal-same-model-");
-		await initTheme();
+		initTheme();
 		authStorage = await AuthStorage.create(path.join(tempDir.path(), "testauth.db"));
 		authStorage.keys.setRuntime("anthropic", "anthropic-test-key");
 		authStorage.keys.setRuntime("openai", "openai-test-key");
@@ -217,10 +217,10 @@ describe("a classifier refusal is retried on the model that refused it before th
 		expect(result.retryEnds[0]).toMatchObject({ success: false, attempt: 2 });
 	});
 
-	it("keeps the same-model retries inside retry.maxRetries", async () => {
+	it.each(REFUSALS)("keeps the same-model retries inside retry.maxRetries: $name", async shape => {
 		const result = await run({
 			respond: model =>
-				selector(model) === selector(primary) ? refusal(REFUSALS[1]) : { content: ["fallback answered"] },
+				selector(model) === selector(primary) ? refusal(shape) : { content: ["fallback answered"] },
 			settings: { "retry.maxRetries": 1, "retry.fallbackChains": { default: [selector(firstFallback)] } },
 		});
 

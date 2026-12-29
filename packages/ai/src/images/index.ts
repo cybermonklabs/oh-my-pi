@@ -8,11 +8,11 @@ import {
 } from "@oh-my-pi/pi-catalog/types";
 import * as AIError from "../error";
 import { guardModelRequest } from "../model-call-guard";
+import { getProviderHooks } from "../provider-hooks";
 import { assertProviderEnabled } from "../registry/oauth";
 import { isFactoryDroidModel } from "../providers/factory-droid";
 import { isRedirectedOpenAIModel, withOpenAIVendorBaseUrl } from "../providers/openai-vendor-model";
 import { generateFactoryDroidImage } from "./factory-droid";
-import { generateAntigravityImage } from "./google-antigravity";
 import { generateGoogleImage } from "./google-generative-ai";
 import { generateOpenAIImage } from "./openai-images";
 import { generateHostedImage } from "./openai-hosted";
@@ -20,7 +20,6 @@ import { generateOpenRouterImage } from "./openrouter-images";
 import type { ImageGenerationOptions, ImageGenerationRequest, ImageGenerationResult } from "./types";
 
 export * from "./factory-droid";
-export * from "./google-antigravity";
 export * from "./google-generative-ai";
 export * from "./openai-hosted";
 export * from "./openai-images";
@@ -35,8 +34,9 @@ export function isImageGenerationApi(api: Api): api is ImageGenerationApi {
 }
 
 /**
- * Generate (or edit, when `request.inputImages` is set) images through the transport selected by the
- * model's `api`. The prompt is model-written text, so the request passes the process's model-call guard.
+ * Generate (or edit, when `request.inputImages` is set) images through the provider's hook, else the
+ * transport selected by the model's `api`. The prompt is model-written text, so the request passes the
+ * process's model-call guard.
  */
 export async function generateImage(
 	model: Model<Api>,
@@ -49,11 +49,8 @@ export async function generateImage(
 }
 
 /**
- * The fetch the image client that {@link generateImage} picks for `model` sends with when its caller passes
- * none. The hosted Responses client trusts `NODE_EXTRA_CA_CERTS` only when `OPENAI_BASE_URL` sends its
- * carrier's request away from OpenAI's own address; every other client uses Bun's own `fetch`. A caller that
- * must wrap the fetch it passes (the image tool's `/pause` hold) starts from this one, with the carrier it
- * passes, so the client sends the request it sends with no fetch.
+ * The image client's default fetch, for callers that wrap it before sending.
+ * Hosted Responses requests trust extra CAs only when their carrier is redirected.
  */
 export function defaultImageFetch(model: Model<Api>, carrier?: Model<Api>): FetchImpl {
 	if (!sendsToHostedImage(model)) return fetch;
@@ -61,7 +58,7 @@ export function defaultImageFetch(model: Model<Api>, carrier?: Model<Api>): Fetc
 	return vendorRequestFetch(undefined, redirected);
 }
 
-/** Whether {@link dispatchImage} sends `model` to {@link generateHostedImage}: Factory Droid claims its models first. */
+/** Factory Droid claims its image models before the hosted Responses client. */
 function sendsToHostedImage(model: Model<Api>): boolean {
 	return !isFactoryDroidModel(model) && (model.api === "openai-responses" || model.api === "openai-codex-responses");
 }
@@ -71,6 +68,8 @@ function dispatchImage(
 	request: ImageGenerationRequest,
 	options: ImageGenerationOptions,
 ): Promise<ImageGenerationResult> {
+	const hooks = getProviderHooks(model.provider);
+	if (hooks?.generateImage) return hooks.generateImage(model, request, options);
 	if (isFactoryDroidModel(model)) return generateFactoryDroidImage(model, request, options);
 	if (sendsToHostedImage(model)) return generateHostedImage(model, request, options);
 	switch (model.api) {
@@ -80,8 +79,6 @@ function dispatchImage(
 			return generateOpenRouterImage(model, request, options);
 		case "google-generative-ai":
 			return generateGoogleImage(model, request, options);
-		case "google-gemini-cli":
-			return generateAntigravityImage(model, request, options);
 		default:
 			throw new AIError.ValidationError(`Image generation does not support model API ${model.api}`);
 	}

@@ -3,7 +3,7 @@
  * tool first; a later session there under other extension roots gets a task tool that neither offers that agent nor
  * spawns it, as created and without a discovery being published.
  */
-import { afterAll, beforeAll, describe, expect, it, type Mock, spyOn } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, type Mock, spyOn } from "bun:test";
 import * as os from "node:os";
 import { AuthStorage } from "@oh-my-pi/pi-ai";
 import { closeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
@@ -17,25 +17,28 @@ import { __resetDirsFromEnvForTests, getAgentDir, setAgentDir, TempDir } from "@
 
 /** The agent of the first session's explicit extension root (`<root>/agents/*.md`). */
 const EXPLICIT_AGENT = "explicit-root-agent";
+/** The agent supplied only through the second session's extension-roots provider. */
+const CALLBACK_AGENT = "callback-root-agent";
 const ENV_KEYS = ["PI_CODING_AGENT_DIR", "OMP_PROFILE", "PI_PROFILE"] as const;
 
 /**
- * Whether a session's task tool lists the explicit root's agent, and what a task call naming it answers: `unknown
- * agent` where the call is refused for that, else the call's text.
+ * Whether a session's task tool lists the explicit root's agent, its callback-supplied agent, and what a task call
+ * naming the explicit agent answers: `unknown agent` where the call is refused for that, else the call's text.
  */
 interface TaskToolView {
 	readonly offers: boolean;
+	readonly callback: boolean;
 	readonly spawn?: string;
 }
 
 describe("a session's task tool after another session in its directory discovered an agent under other roots", () => {
-	let tempDir: TempDir;
+	let tempDir: TempDir | undefined;
 	let cwd: string;
 	let modelRegistry: ModelRegistry;
-	let authStorage: AuthStorage;
-	let homedirSpy: Mock<typeof os.homedir>;
+	let authStorage: AuthStorage | undefined;
+	let homedirSpy: Mock<typeof os.homedir> | undefined;
 	let first: AgentSession | undefined;
-	let firstView: TaskToolView | undefined;
+
 	const sessions: AgentSession[] = [];
 	const originalEnv = Object.fromEntries(ENV_KEYS.map(key => [key, process.env[key]]));
 
@@ -68,12 +71,13 @@ describe("a session's task tool after another session in its directory discovere
 		return session;
 	}
 
-	/** What `session`'s task tool offers; with `call`, also the answer to a task call naming the agent. */
+	/** What `session`'s task tool offers; with `call`, also the answer to a task call naming the explicit agent. */
 	async function view(session: AgentSession, call: boolean): Promise<TaskToolView> {
 		const tool = session.getToolByName("task");
 		if (!tool) throw new Error("The session has no task tool");
 		const offers = tool.description.includes(EXPLICIT_AGENT);
-		if (!call) return { offers };
+		const callback = tool.description.includes(CALLBACK_AGENT);
+		if (!call) return { offers, callback };
 		// A subagent the call would start ends at its build, before any model call.
 		const createSpy = spyOn(sdkModule, "createAgentSession").mockImplementation(async () => {
 			throw new Error("The task call started a subagent");
@@ -87,61 +91,78 @@ describe("a session's task tool after another session in its directory discovere
 			});
 			const text = result.content.map(part => (part.type === "text" ? part.text : "")).join("");
 			const unknown = result.isError === true && text.includes(`Unknown agent "${EXPLICIT_AGENT}"`);
-			return { offers, spawn: unknown ? "unknown agent" : text };
+			return { offers, callback, spawn: unknown ? "unknown agent" : text };
 		} finally {
 			createSpy.mockRestore();
 		}
 	}
 
-	beforeAll(async () => {
+	beforeEach(async () => {
 		tempDir = await TempDir.create("@task-tool-extension-roots-");
 		cwd = tempDir.join("project");
-		// User-level discovery reads the process-global agent dir and home: point both at the fixture.
+		// User-level discovery reads the process-global agent dir and home: point both at this test's fixture,
+		// and restore them when the test ends.
 		setAgentDir(tempDir.join("home/.omp/agent"));
 		homedirSpy = spyOn(os, "homedir").mockReturnValue(tempDir.join("home"));
-		await Promise.all([
-			Bun.write(
-				tempDir.join(`explicit-root/agents/${EXPLICIT_AGENT}.md`),
-				`---\nname: ${EXPLICIT_AGENT}\ndescription: Agent of the explicit root.\n---\n\nCheck the rows.\n`,
-			),
-			Bun.write(tempDir.join("project/README.md"), "The shared directory.\n"),
-		]);
+		for (const [root, agent] of [
+			["explicit-root", EXPLICIT_AGENT],
+			["callback-root", CALLBACK_AGENT],
+		]) {
+			await Bun.write(
+				tempDir.join(root, "agents", `${agent}.md`),
+				`---\nname: ${agent}\ndescription: Check rows.\n---\n\nCheck the rows.\n`,
+			);
+		}
+		await Bun.write(tempDir.join("project/README.md"), "The shared directory.\n");
 		authStorage = await AuthStorage.create(tempDir.join("auth.db"));
 		authStorage.keys.setRuntime("openai", "test-key");
 		modelRegistry = new ModelRegistry(authStorage, tempDir.join("models.yml"));
 		// The first task tool built in the directory: merge mode, with the explicit root.
 		first = await build({ additionalExtensionPaths: [tempDir.join("explicit-root")] });
-		firstView = await view(first, false);
 	}, 60_000);
 
-	afterAll(async () => {
-		await Promise.all(sessions.splice(0).map(session => session.dispose()));
-		authStorage.close();
-		closeModelCache();
-		homedirSpy.mockRestore();
-		for (const key of ENV_KEYS) {
-			if (originalEnv[key] === undefined) delete process.env[key];
-			else process.env[key] = originalEnv[key];
+	afterEach(async () => {
+		try {
+			await Promise.allSettled(sessions.splice(0).map(session => session.dispose()));
+			authStorage?.close();
+			authStorage = undefined;
+			closeModelCache();
+		} finally {
+			homedirSpy?.mockRestore();
+			homedirSpy = undefined;
+			for (const key of ENV_KEYS) {
+				if (originalEnv[key] === undefined) delete process.env[key];
+				else process.env[key] = originalEnv[key];
+			}
+			__resetDirsFromEnvForTests();
+			if (tempDir) await tempDir.remove();
+			tempDir = undefined;
+			first = undefined;
 		}
-		__resetDirsFromEnvForTests();
-		await tempDir.remove();
 	});
 
-	it("explicit-only with no explicit root: its task tool neither offers nor spawns the first session's explicit agent", async () => {
-		const explicitOnly = await build({ disableExtensionDiscovery: true });
-		expect({ first: firstView, explicitOnly: await view(explicitOnly, true) }).toEqual({
-			first: { offers: true },
-			explicitOnly: { offers: false, spawn: "unknown agent" },
-		});
-	}, 60_000);
+	it.each([false, true])(
+		"does not offer or launch a stale explicit agent (use callback roots: %s)",
+		async callback => {
+			if (!first || !tempDir) throw new Error("The first session was not built");
+			expect(await view(first, false)).toEqual({ offers: true, callback: false });
+			const firstRoots = first.effectiveExtensionRoots;
+			const callbackRoot = tempDir.join("callback-root");
+			const second = await build(
+				callback
+					? { extensionRoots: () => ({ ...firstRoots, explicit: [callbackRoot] }) }
+					: { disableExtensionDiscovery: true },
+			);
+			expect(await view(second, true)).toEqual({ offers: false, callback, spawn: "unknown agent" });
+		},
+		60_000,
+	);
 
-	it("a session's task tool offers its own roots' agents: under the first session's mode and configured list but no explicit list, it neither offers nor spawns the first session's explicit agent", async () => {
+	it("uses a callback's empty explicit roots rather than a previous session's roots", async () => {
 		if (!first) throw new Error("The first session was not built");
+		expect(await view(first, false)).toEqual({ offers: true, callback: false });
 		const firstRoots = first.effectiveExtensionRoots;
-		const ownRoots = await build({ extensionRoots: () => ({ ...firstRoots, explicit: [] }) });
-		expect({ first: firstView, ownRoots: await view(ownRoots, true) }).toEqual({
-			first: { offers: true },
-			ownRoots: { offers: false, spawn: "unknown agent" },
-		});
+		const second = await build({ extensionRoots: () => ({ ...firstRoots, explicit: [] }) });
+		expect(await view(second, true)).toEqual({ offers: false, callback: false, spawn: "unknown agent" });
 	}, 60_000);
 });

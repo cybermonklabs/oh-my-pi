@@ -1,0 +1,20 @@
+bun test v1.4.5 (a7733435c)
+
+test/steering-skip-render.test.ts:
+1 | import {test, expect, describe, it} from "bun:test";
+2 | test("renders the steering note", () => {
+3 | 	expect("a").toBe("b");
+                 ^
+error: expect(received).toBe(expected)
+
+Expected: "b"
+Received: "a"
+
+      at <anonymous> (/mnt/scratch/sami/session-tmp/bunfix.dK9u27/fail-skip-file/test/steering-skip-render.test.ts:3:14)
+(fail) renders the steering note [0.45ms]
+(pass) passes plain [0.04ms]
+
+ 1 pass
+ 1 fail
+ 2 expect() calls
+Ran 2 tests across 1 file. [25.00ms]

@@ -26,6 +26,7 @@ describe("emitResourcesDiscover result validation (PR #9379 review)", () => {
 
 	it("reports malformed result fields through onError and keeps well-formed contributions", async () => {
 		const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-resources-discover-validation-"));
+		const authStorage = createInMemoryAuthStorage();
 		try {
 			resetSettingsForTest();
 			await Settings.init({ inMemory: true, cwd: tempDir });
@@ -57,8 +58,6 @@ describe("emitResourcesDiscover result validation (PR #9379 review)", () => {
 				tempDir,
 			);
 			expect(loaded.errors).toEqual([]);
-
-			const authStorage = createInMemoryAuthStorage();
 			const modelRegistry = new ModelRegistry(authStorage, path.join(tempDir, "models.yml"));
 			const sessionManager = SessionManager.inMemory(tempDir);
 			const runner = new ExtensionRunner(loaded.extensions, loaded.runtime, tempDir, sessionManager, modelRegistry);
@@ -79,6 +78,7 @@ describe("emitResourcesDiscover result validation (PR #9379 review)", () => {
 			const promptPathError = reported.find(error => error.error.includes("promptPaths"));
 			expect(promptPathError?.extensionPath).toBe(malformedPath);
 		} finally {
+			authStorage.close();
 			await removeWithRetries(tempDir);
 		}
 	});

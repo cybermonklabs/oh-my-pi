@@ -1,0 +1,19 @@
+bun test v1.4.5 (a7733435c)
+
+case.test.ts:
+note case 71 | import assert from "node:assert"; export function helper() { assert.strictEqual(1, 2, "skipped value"); }
+                                                                        ^
+AssertionError: skipped value
+
+1 !== 2
+
+      at innerFail (node:assert:50:32)
+      at strictEqual (node:assert:181:14)
+      at helper (/mnt/scratch/sami/session-tmp/bunfx6.aGYMeL/retry-joined-node-frame/helper.ts:1:69)
+      at <anonymous> (/mnt/scratch/sami/session-tmp/bunfx6.aGYMeL/retry-joined-node-frame/case.test.ts:8:3)
+(pass) backs up (attempt 2) [0.03ms]
+
+ 1 pass
+ 0 fail
+ 1 expect() calls
+Ran 1 test across 1 file. [62.00ms]

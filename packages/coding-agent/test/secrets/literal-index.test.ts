@@ -20,4 +20,14 @@ describe("LiteralIndex", () => {
 		);
 		expect(found).toEqual([true, true, false]);
 	});
+
+	it("keeps Unicode probe folding distinct from ASCII folding, including beyond the key", () => {
+		const long = `${"orchard-".repeat(5)}key-suffix`;
+		const literals = ["key-secret", long];
+		const unicode = new LiteralIndex(literals, { ignoreCase: true, unicode: true });
+		const ascii = new LiteralIndex(literals, { ignoreCase: true });
+		const texts = ["\u212aey-\u017fecret", `${"ORCHARD-".repeat(5)}\u212aEY-\u017fUFFIX`];
+		expect(texts.map(text => unicode.test(text))).toEqual([true, true]);
+		expect(texts.map(text => ascii.test(text))).toEqual([false, false]);
+	});
 });

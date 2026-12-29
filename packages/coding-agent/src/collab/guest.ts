@@ -24,18 +24,19 @@ import type { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, AssistantMessageEvent, ImageContent } from "@oh-my-pi/pi-ai";
 import { getConfigRootDir, logger, toError } from "@oh-my-pi/pi-utils";
 import { isEntryPatchRecord } from "@oh-my-pi/pi-utils/entry-patches";
-import type { AgentHubRemote, AgentHubRemoteTranscript } from "@oh-my-pi/pi-tui/overlays/agent-hub";
+import { takeAutoRejoin } from "@oh-my-pi/pi-wire";
+import type { AgentHubRemote, AgentHubRemoteTranscript } from "../modes/view-model/overlays/agent-hub";
 import type { InteractiveModeContext } from "../modes/types";
 import { AgentRegistry } from "../registry/agent-registry";
 import { settingsStoreMask } from "../secrets/session-store-mask";
 import type { AgentSessionEvent } from "../session/agent-session";
-import { applyEntryPatches } from "../session/entry-patches";
+import { fromWireEvent } from "../session/loop-end-wire";
 import { type SessionEntry, sessionEntryLeafId } from "../session/session-entries";
 import { maskSessionEntry } from "../session/session-entry-mask";
 import { mintSessionId, SessionManager } from "../session/session-manager";
+import { shouldDisableReasoning, toReasoningEffort } from "../thinking/levels";
 import { defaultSessionStorage, FileSessionStorage } from "../session/session-storage";
 import { assertSessionsOnDisk, COLLAB_REPLICA_DISK_ONLY_REASON } from "../session/session-storage-config";
-import { shouldDisableReasoning, toReasoningEffort } from "@oh-my-pi/pi-tui/thinking";
 import { emitSubagentFrame } from "../utils/event-bus";
 import { GuestLifecycleEmitter } from "../extensibility/extensions/lifecycle-mirror";
 import { setSessionTerminalTitle } from "../utils/title-generator";
@@ -100,8 +101,7 @@ interface PendingSnapshot {
 /** Minimal context surface the idle-state reconciler mutates. */
 export interface GuestIdleReconcilerCtx {
 	statusLine: { markActivityEnd: () => void };
-	statusContainer: Pick<InteractiveModeContext["statusContainer"], "disposeChildren">;
-	loadingAnimation: { stop: () => void } | undefined;
+	clearWorking: InteractiveModeContext["clearWorking"];
 }
 
 /**
@@ -110,61 +110,32 @@ export interface GuestIdleReconcilerCtx {
  * dropped the event mid-stream. Reached via {@link reconcileGuestSnapshotHostState}
  * (the live `state`-frame and welcome/resync reconciler) when the host reports `isStreaming === false`:
  * folds the in-flight active-time window into the per-session meter (so
- * `time_spent` stops ticking) and stops the `Working…` loader if one is
- * still animating. No-op when the host is still streaming.
+ * `time_spent` stops ticking) and takes down the turn's `Working…` row if one
+ * still shows. No-op when the host is still streaming.
  *
- * Exported for direct unit testing; mutates the loader field on `ctx` so
- * the same loader is not stopped twice on subsequent reconciliations.
+ * Exported for direct unit testing.
  */
 export function reconcileGuestIdleHostState(ctx: GuestIdleReconcilerCtx, isStreaming: boolean): void {
 	if (isStreaming) return;
 	ctx.statusLine.markActivityEnd();
-	if (ctx.loadingAnimation) {
-		ctx.loadingAnimation.stop();
-		ctx.loadingAnimation = undefined;
-		ctx.statusContainer.disposeChildren();
-	}
+	ctx.clearWorking("turn");
 }
 
 /** Reconcile a welcome/resync snapshot's host activity state into the guest meter. */
 export interface GuestSnapshotActivityReconcilerCtx extends GuestIdleReconcilerCtx {
 	statusLine: GuestIdleReconcilerCtx["statusLine"] & { markActivityStart: () => void };
 	/**
-	 * Start (or re-attach) the live "Working…" loader. Mirrors
-	 * `InteractiveModeContext.ensureLoadingAnimation`, which is what
-	 * `EventController` calls on `agent_start`. Required so a guest that
-	 * missed an earlier `agent_start` (a reconnect dropped it mid-stream)
-	 * starts its spinner when the host later reports it is streaming.
+	 * Show the turn's "Working…" row unless a compaction or retry row holds the status row.
+	 * `EventController` calls it on `agent_start`; a guest that missed an earlier `agent_start`
+	 * (a reconnect dropped it mid-stream) needs it when the host later reports it is streaming.
 	 */
-	ensureLoadingAnimation: InteractiveModeContext["ensureLoadingAnimation"];
-	autoCompactionLoader: InteractiveModeContext["autoCompactionLoader"];
-	retryLoader: InteractiveModeContext["retryLoader"];
-}
-
-/** Status-area state which cannot outlive removal of its child components. */
-export interface GuestTransientStatusCtx {
-	statusContainer: Pick<InteractiveModeContext["statusContainer"], "clear">;
-	autoCompactionLoader: InteractiveModeContext["autoCompactionLoader"];
-	retryLoader: InteractiveModeContext["retryLoader"];
-}
-
-/** Stop and forget status-area loaders before detaching their components. */
-export function clearGuestTransientStatus(ctx: GuestTransientStatusCtx): void {
-	if (ctx.autoCompactionLoader) {
-		ctx.autoCompactionLoader.stop();
-		ctx.autoCompactionLoader = undefined;
-	}
-	if (ctx.retryLoader) {
-		ctx.retryLoader.stop();
-		ctx.retryLoader = undefined;
-	}
-	ctx.statusContainer.clear();
+	ensureWorkingRow: InteractiveModeContext["ensureWorkingRow"];
 }
 
 export function reconcileGuestSnapshotHostState(ctx: GuestSnapshotActivityReconcilerCtx, isStreaming: boolean): void {
 	if (isStreaming) {
 		ctx.statusLine.markActivityStart();
-		if (!ctx.autoCompactionLoader && !ctx.retryLoader) ctx.ensureLoadingAnimation();
+		ctx.ensureWorkingRow();
 		return;
 	}
 	reconcileGuestIdleHostState(ctx, false);
@@ -245,6 +216,7 @@ export class CollabGuestLink {
 	#applyChain: Promise<void> = Promise.resolve();
 	/** True after the initial snapshot has been written to disk and resumed. */
 	#welcomed = false;
+	#autoRejoins: number[] = [];
 	#left = false;
 	#replicaActivated = false;
 	/** One owner spans cancellation, queued snapshot work, and local restoration. */
@@ -257,13 +229,14 @@ export class CollabGuestLink {
 	#pendingSnapshot: PendingSnapshot | null = null;
 	/**
 	 * Fires `firstWelcome.reject` from a stalled welcome/snapshot during the
-	 * initial join. Set in {@link join}, cleared on resolve/reject; arming a
-	 * timer after that point is a no-op so reconnect-time stalls fall through
-	 * to the normal socket close handling instead of aborting the live session.
+	 * initial join. Set in {@link join}, cleared on resolve/reject; a stall after
+	 * that point rejoins instead.
 	 */
 	#joinReject: ((err: Error) => void) | null = null;
 	#welcomeTimer: Timer | null = null;
 	#snapshotProgressTimer: Timer | null = null;
+	/** Set in {@link join}: fails the first join, or rejoins once joined. */
+	#onSnapshotTimeout: (() => void) | null = null;
 	/** base64url write token from a full link; absent when joined via a view link. */
 	#writeToken: string | undefined;
 	/** True when the host marked this peer read-only (view link). */
@@ -296,7 +269,7 @@ export class CollabGuestLink {
 			if (this.#rejectReadOnly()) return;
 			this.#socket?.send({ t: "agent-cmd", cmd: "revive", agentId: id });
 		},
-		readTranscript: (id, fromByte) => {
+		readTranscript: (id, fromByte, options) => {
 			const socket = this.#socket;
 			if (!socket || this.#agentHasTranscript.get(id) === false) {
 				return Promise.resolve(null);
@@ -311,7 +284,14 @@ export class CollabGuestLink {
 				clearTimeout(timer);
 				resolve(result);
 			});
-			socket.send({ t: "fetch-transcript", reqId, agentId: id, fromByte });
+			socket.send({
+				t: "fetch-transcript",
+				reqId,
+				agentId: id,
+				fromByte,
+				atRecordStart: options?.atRecordStart ? true : undefined,
+				file: options?.file,
+			});
 			return promise;
 		},
 	};
@@ -369,22 +349,47 @@ export class CollabGuestLink {
 			firstWelcome.resolve();
 		};
 
-		socket.onOpen = () => {
-			if (this.#left) return;
-			// (Re)connect: re-introduce ourselves; the host answers with a fresh
-			// welcome which (re)syncs the replica. Discard any partially-streamed
-			// snapshot from a prior connection: the host will resend the full
-			// chunk train.
+		// Re-introduce ourselves; the host answers with a fresh welcome which
+		// (re)syncs the replica. Discard any partially-streamed snapshot: the host
+		// will resend the full chunk train.
+		const introduce = (): void => {
 			this.#welcomed = false;
 			this.#pendingSnapshot = null;
 			this.#clearSnapshotProgressTimer();
-			this.#armWelcomeTimer();
+			this.#armWelcomeTimer(onWelcomeTimeout);
 			socket.send({
 				t: "hello",
 				proto: COLLAB_PROTO,
 				name: collabDisplayName(this.#ctx),
 				writeToken: this.#writeToken,
 			});
+		};
+		// The host dropped us (or never answered) while the relay link stayed up: say
+		// hello again, within the auto-rejoin budget.
+		const rejoin = (message: string): void => {
+			if (this.#left) return;
+			if (!takeAutoRejoin(this.#autoRejoins)) {
+				this.#ctx.showError(`Collab host: ${message}`);
+				return;
+			}
+			this.#ctx.showStatus(`Collab host: ${message}; rejoining…`, { dim: true });
+			// The host no longer counts us as a recipient of its open dialogs.
+			this.#clearUiRequests();
+			introduce();
+		};
+		this.#onSnapshotTimeout = () => {
+			const message = "timed out waiting for the host's session snapshot";
+			if (joined) rejoin(message);
+			else firstWelcome.reject(new Error(message));
+		};
+		const onWelcomeTimeout = (): void => {
+			const message = "timed out waiting for the host's welcome";
+			if (joined) rejoin(message);
+			else firstWelcome.reject(new Error(message));
+		};
+		socket.onOpen = () => {
+			if (this.#left) return;
+			introduce();
 		};
 		socket.onFrame = frame => {
 			this.#applyChain = this.#applyChain
@@ -405,6 +410,11 @@ export class CollabGuestLink {
 							await this.#finalizeSnapshot();
 							finishJoin();
 						}
+						return;
+					}
+					if (frame.t === "error" && frame.resync) {
+						// A hello still awaiting its welcome is retried by the welcome timer.
+						if (this.#welcomeTimer === null) rejoin(frame.message);
 						return;
 					}
 					if (frame.t === "error" && !this.#welcomed && !this.#left) {
@@ -447,7 +457,7 @@ export class CollabGuestLink {
 		try {
 			socket.connect();
 			// Cover a blackholed WebSocket handshake too; onOpen resets the timer.
-			this.#armWelcomeTimer();
+			this.#armWelcomeTimer(onWelcomeTimeout);
 			await firstWelcome.promise;
 			if (this.#left) throw new Error("Collab join cancelled");
 		} catch (err) {
@@ -534,12 +544,11 @@ export class CollabGuestLink {
 			...pending.header,
 			id: this.#replicaId,
 			parentSession: pending.header.id,
+			forkTrigger: "collab",
 			providerPromptCacheKey: SessionManager.getInheritedProviderPromptCacheKey(pending.header),
 		};
-		// An entry whose parent the snapshot lacks goes on from the leaf the entries
-		// before it leave, as a live entry goes on from the replica's leaf (#applyFrame).
-		const held = new Set<string>();
-		for (const entry of pending.entries) held.add(entry.id);
+		// Older hosts linked entries through runtime-only parents guests never receive.
+		const held = new Set(pending.entries.map(entry => entry.id));
 		let leafId: string | null = null;
 		for (const entry of pending.entries) {
 			if (entry.parentId !== null && !held.has(entry.parentId)) entry.parentId = leafId;
@@ -631,12 +640,11 @@ export class CollabGuestLink {
 		);
 	}
 
-	#armWelcomeTimer(): void {
-		if (this.#joinReject === null) return;
+	#armWelcomeTimer(onTimeout: () => void): void {
 		this.#clearWelcomeTimer();
 		this.#welcomeTimer = setTimeout(() => {
 			this.#welcomeTimer = null;
-			this.#joinReject?.(new Error("timed out waiting for the host's welcome"));
+			onTimeout();
 		}, WELCOME_TIMEOUT_MS);
 	}
 
@@ -648,11 +656,12 @@ export class CollabGuestLink {
 	}
 
 	#armSnapshotProgressTimer(): void {
-		if (this.#joinReject === null) return;
+		const onTimeout = this.#onSnapshotTimeout;
+		if (this.#left || onTimeout === null) return;
 		this.#clearSnapshotProgressTimer();
 		this.#snapshotProgressTimer = setTimeout(() => {
 			this.#snapshotProgressTimer = null;
-			this.#joinReject?.(new Error("timed out waiting for the host's session snapshot"));
+			onTimeout();
 		}, SNAPSHOT_PROGRESS_TIMEOUT_MS);
 	}
 
@@ -668,17 +677,6 @@ export class CollabGuestLink {
 			case "entry": {
 				const entry = frame.entry;
 				const sessionManager = this.#ctx.sessionManager;
-				// A host of an older release sends each entry with the parent its
-				// own session gives it, and that parent can be an entry no host
-				// sends: the `tool_execution_start` record before each tool result,
-				// model usage, a mode change. (A newer host links the entry to the
-				// nearest earlier entry it sends: `nearestReplicatedId` in host.ts.)
-				// The replica's model context is built by walking parent links, so
-				// a link to an entry the replica lacks would end the walk there and
-				// drop all the history above it. The entries between the replica's
-				// leaf and this one on the host's path are ones guests never get,
-				// so it goes on from the leaf, the parent a newer host sends. The
-				// entry is the guest's own copy, parsed from the frame.
 				if (entry.parentId !== null && !sessionManager.getEntry(entry.parentId)) {
 					entry.parentId = sessionManager.getLeafId();
 				}
@@ -687,30 +685,20 @@ export class CollabGuestLink {
 				// message array (/dump, context estimates), and todos current.
 				sessionManager.ingestReplicatedEntry(entry);
 				if (isEntryPatchRecord(entry)) {
-					// An `entry_patch` record sets fields on entries the replica
-					// holds, as the host's patchEntries did (an elided `content`, a
-					// tool result's `prunedAt`), so the messages built from them
-					// change too. The record is a `custom` entry: never shown.
-					if (applyEntryPatches([entry], { get: id => sessionManager.getEntry(id) })) {
+					if (sessionManager.applyReplicatedPatches(entry)) {
 						this.#ctx.session.agent.replaceMessages(this.#ctx.session.buildDisplaySessionContext().messages);
 					}
 				} else if (entry.type === "message") {
 					this.#ctx.session.agent.replaceMessages([...this.#ctx.session.messages, entry.message]);
 				} else if (entry.type !== "model_change" && entry.type !== "thinking_level_change") {
-					// Every other entry changes the host's model context other than
-					// by appending one message: a compaction or branch summary
-					// collapses the history behind it, a `/clear` boundary drops it,
-					// and the builder places or leaves out a custom message and the
-					// context notebook. Appending the entry alone leaves the replica
-					// a stale context, so rebuild the message array from the
-					// ingested entries exactly as the host does after such an entry
-					// (session-maintenance.ts, agent-session.ts).
+					// Boundaries, summaries and context notes rebuild rather than append the model context.
 					this.#ctx.session.agent.replaceMessages(this.#ctx.session.buildDisplaySessionContext().messages);
 				}
 				break;
 			}
 			case "event":
-				this.#applyEvent(frame.event);
+				// Hosts send every stopped loop as a flagged `agent_end` (see loop-end-wire.ts).
+				this.#applyEvent(fromWireEvent(frame.event));
 				break;
 			case "state": {
 				this.state = frame.state;
@@ -719,8 +707,6 @@ export class CollabGuestLink {
 				this.#updateStatusSegment();
 				reconcileGuestSnapshotHostState(this.#ctx, frame.state.isStreaming);
 				this.#reconcileLifecycle(frame.state.isStreaming);
-				this.#ctx.statusLine.invalidate();
-				this.#ctx.ui.requestRender();
 				break;
 			}
 			case "bus":
@@ -743,7 +729,7 @@ export class CollabGuestLink {
 				const resolve = this.#pendingTranscripts.get(frame.reqId);
 				if (resolve) {
 					this.#pendingTranscripts.delete(frame.reqId);
-					resolve({ text: frame.text, newSize: frame.newSize, error: frame.error });
+					resolve({ text: frame.text, newSize: frame.newSize, error: frame.error, file: frame.file });
 				}
 				break;
 			}
@@ -765,7 +751,7 @@ export class CollabGuestLink {
 		// in-flight assistant message predates the snapshot. message_update
 		// carries the full accumulating message, so synthesize the missing start
 		// before the first orphaned update; every other handler is tolerant of
-		// unknown anchors (guarded by streamingComponent/pendingTools lookups).
+		// unknown anchors (guarded by streaming/pendingTools lookups).
 		if (event.type === "message_start" && event.message.role === "assistant") {
 			this.#assistantStreamSynced = true;
 			this.#streamedSnapshot = event.message;
@@ -838,11 +824,7 @@ export class CollabGuestLink {
 				this.#lifecycleEmitter.emit(runner, { type: "agent_start" });
 			}
 		} else if (this.#lifecycleEmitter.sawAgentStart) {
-			this.#lifecycleEmitter.emit(runner, {
-				type: "agent_end",
-				messages: [...this.#ctx.session.messages],
-				isTerminal: true,
-			});
+			this.#lifecycleEmitter.emit(runner, { type: "agent_end", messages: [...this.#ctx.session.messages] });
 		}
 	}
 
@@ -930,14 +912,19 @@ export class CollabGuestLink {
 		this.#pendingUiRequests.set(request.reqId, abort);
 		const dialog =
 			request.kind === "select"
-				? this.#ctx.showHookSelector(request.title, request.options, {
-						signal: abort.signal,
-						initialIndex: request.initialIndex,
-						selectionMarker: request.selectionMarker,
-						checkedIndices: request.checkedIndices,
-						markableCount: request.markableCount,
-						helpText: request.helpText,
-					})
+				? this.#ctx.showHookSelector(
+						request.title,
+						request.options,
+						{
+							signal: abort.signal,
+							initialIndex: request.initialIndex,
+							selectionMarker: request.selectionMarker,
+							checkedIndices: request.checkedIndices,
+							markableCount: request.markableCount,
+							helpText: request.helpText,
+						},
+						{ kind: request.approval ? "permission" : "question" },
+					)
 				: this.#ctx.showHookEditor(request.title, request.prefill, { signal: abort.signal });
 		dialog
 			.then(value => {
@@ -984,17 +971,11 @@ export class CollabGuestLink {
 
 	#clearTransientUi(): void {
 		this.#clearUiRequests();
-		clearGuestTransientStatus(this.#ctx);
-		this.#ctx.pendingShellContainer.clear();
-		this.#ctx.pendingMessagesContainer.clear();
+		// The view's transient rows, streaming state and pending tools go; the compaction queue
+		// belonged to the session being left, so it is dropped rather than handed to the editor.
+		this.#ctx.clearTransientSessionUi({ viewOnly: true });
 		this.#ctx.compactionQueuedMessages = [];
-		this.#ctx.streamingComponent = undefined;
-		this.#ctx.streamingMessage = undefined;
-		this.#ctx.pendingTools.clear();
-		if (this.#ctx.loadingAnimation) {
-			this.#ctx.loadingAnimation.stop();
-			this.#ctx.loadingAnimation = undefined;
-		}
+		this.#ctx.updatePendingMessagesDisplay();
 	}
 
 	#restoreAfterDisconnect(): void {
@@ -1062,13 +1043,11 @@ export class CollabGuestLink {
 			throw new Error("Local session restoration was cancelled");
 		}
 		setSessionTerminalTitle(this.#ctx.sessionManager.getSessionName(), this.#ctx.sessionManager.getCwd());
-		this.#ctx.statusLine.invalidate();
+		this.#ctx.statusLine.refresh();
 		this.#ctx.statusLine.resetActiveTime();
-		this.#ctx.ui.requestRender();
 		this.#ctx.updateEditorBorderColor();
 		await this.#ctx.renderInitialMessages({ clearTerminalHistory: true });
 		await this.#ctx.reloadTodos();
-		this.#ctx.ui.requestRender(true, { clearScrollback: true });
 	}
 
 	#updateStatusSegment(): void {

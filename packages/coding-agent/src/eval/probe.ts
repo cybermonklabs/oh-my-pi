@@ -15,12 +15,12 @@
  *
  * {@link runBoundedProbe} spawns with stdin/stdout/stderr detached, enforces a
  * wall-clock timeout, and honors an optional AbortSignal so a turn abort tears
- * the probe down instead of leaking the subprocess. The probe is a tool
- * process: on Linux it runs with the OOM adjustment of tool processes from
- * its first instruction (`ptree.spawnToolProcess`).
+ * the probe down instead of leaking the subprocess. It runs as a tool process:
+ * on Linux, its OOM adjustment and its nice value are set before the interpreter's first instruction.
  */
 
-import { ptree } from "@oh-my-pi/pi-utils";
+import { Process } from "@oh-my-pi/pi-natives";
+import { errorMessage, logger, ptree } from "@oh-my-pi/pi-utils";
 import type { Subprocess } from "bun";
 
 /** Wall-clock ceiling for a runtime-availability probe when no smaller bound is supplied. */
@@ -82,57 +82,38 @@ export async function runBoundedProbe(
 	const ceiling = Math.max(timeoutCeilingMs ?? 0, DEFAULT_PROBE_TIMEOUT_MS);
 	const bound = Math.min(timeoutMs && timeoutMs > 0 ? timeoutMs : ceiling, ceiling);
 	const detached = process.platform !== "win32";
-	// Ends the probe's start (its launcher) at the bound or on abort; the kill below ends the probe once started.
 	const starting = new AbortController();
 	let proc: Subprocess<"ignore", "ignore", "ignore"> | undefined;
+	let root: Process | null = null;
 	let timedOut = false;
 	let aborted = false;
-	const killDirectChild = (): void => {
-		try {
-			proc?.kill("SIGKILL");
-		} catch {
-			// Already exited; nothing to reap.
-		}
-	};
 	const forceKill = (): void => {
 		starting.abort();
 		if (!proc) return;
-		// Availability probes own no persistent state. Kill their whole process
-		// tree so a shim cannot strand the real interpreter after the bound.
 		if (detached) {
-			try {
-				process.kill(-proc.pid, "SIGKILL");
-				return;
-			} catch (error) {
-				if (typeof error === "object" && error !== null && "code" in error && error.code === "ESRCH") return;
-				// Fall back to the direct child if the group signal is denied.
-			}
+			// Bun makes the spawned PID the group ID. Signal it even if the
+			// leader has exited, because its interpreter can still be in the group.
+			if (Process.killGroup(proc.pid)) return;
 		} else {
 			try {
-				const killer = Bun.spawn(["taskkill.exe", "/PID", String(proc.pid), "/T", "/F"], {
-					stdin: "ignore",
-					stdout: "ignore",
-					stderr: "ignore",
-					windowsHide: true,
+				root?.killTree();
+			} catch (error) {
+				// A walk that could not read the whole tree (no descriptor left) still
+				// killed what it read; the root's status decides the fallback below.
+				logger.warn("Probe process tree killed, but part of it could not be read", {
+					pid: proc.pid,
+					error: errorMessage(error),
 				});
-				const fallback = setTimeout(killDirectChild, 1_000);
-				fallback.unref();
-				void killer.exited.then(
-					exitCode => {
-						clearTimeout(fallback);
-						if (exitCode !== 0) killDirectChild();
-					},
-					() => {
-						clearTimeout(fallback);
-						killDirectChild();
-					},
-				);
-				return;
-			} catch {
-				// taskkill unavailable; at least bound the direct child.
 			}
+			if (root?.status() === "exited") return;
 		}
-		killDirectChild();
+		// If native teardown could not reach the root, use the original Bun
+		// spawn handle rather than trying to reopen its numeric PID.
+		try {
+			proc.kill("SIGKILL");
+		} catch {
+			// Already exited; nothing to reap.
+		}
 	};
 	const timer = setTimeout(() => {
 		timedOut = true;
@@ -157,11 +138,11 @@ export async function runBoundedProbe(
 				killSignal: "SIGKILL",
 			});
 		} catch (error) {
-			// The bound or the abort came while it started, and ended the start: the probe never ran.
 			if (timedOut || aborted) return { exitCode: null, timedOut, aborted };
 			throw error;
 		}
-		// The bound or the abort came while it started.
+		root = detached ? null : Process.fromPid(proc.pid);
+		// The bound or the abort may have arrived while the launcher started.
 		if (timedOut || aborted) forceKill();
 		const exitCode = await proc.exited;
 		return { exitCode: timedOut || aborted ? null : exitCode, timedOut, aborted };
@@ -179,6 +160,12 @@ export interface ProbeCandidate {
 	env: Record<string, string | undefined>;
 	/** Human-readable identifier (typically the interpreter path). */
 	label: string;
+	/** Explains a non-zero exit code in failure messages (e.g. a rejected interpreter version). */
+	describeExit?: (exitCode: number) => string | undefined;
+}
+
+function describeProbeExit(candidate: ProbeCandidate, exitCode: number | null): string {
+	return (exitCode !== null && candidate.describeExit?.(exitCode)) || `exit code ${exitCode}`;
 }
 
 /** Outcome of probing an ordered candidate list under one shared deadline. */
@@ -225,7 +212,7 @@ export async function probeCandidates(
 			failures.push(
 				probe.timedOut
 					? `${candidate.label} (probe timed out)`
-					: `${candidate.label} (exit code ${probe.exitCode})`,
+					: `${candidate.label} (${describeProbeExit(candidate, probe.exitCode)})`,
 			);
 		} catch (err) {
 			failures.push(`${candidate.label} (${err instanceof Error ? err.message : String(err)})`);

@@ -1,3 +1,4 @@
+import { deserialize, serialize } from "bun:jsc";
 import * as path from "node:path";
 import type {
 	ApiKeyResolution,
@@ -16,6 +17,7 @@ import {
 	oauthAccountKey,
 } from "@oh-my-pi/pi-ai/auth-storage";
 import { registerCustomApi, unregisterCustomApis } from "@oh-my-pi/pi-ai/api-registry";
+import { getProviderHooks, type ProviderHooks, setProviderHooks } from "@oh-my-pi/pi-ai/provider-hooks";
 import {
 	providerPauseReason,
 	registerOAuthProvider,
@@ -26,6 +28,7 @@ import type { OAuthCredentials, OAuthLoginCallbacks } from "@oh-my-pi/pi-ai/oaut
 import { setCodexAttestationProvider } from "@oh-my-pi/pi-ai/providers/openai-codex-attestation";
 import { getProviderDefinition } from "@oh-my-pi/pi-ai/registry";
 import { getEnvApiKey } from "@oh-my-pi/pi-ai/env-api-key";
+import { serviceTierOffersByAccount } from "@oh-my-pi/pi-ai/types";
 import {
 	AccountPoolUnavailableError,
 	CredentialUnavailableError,
@@ -39,74 +42,124 @@ import type {
 	ModelSpec,
 	RemoteCompactionConfig,
 	SimpleStreamOptions,
+	StreamOptions,
 	ThinkingConfig,
 } from "@oh-my-pi/pi-ai/types";
+import type {
+	ImageGenerationOptions,
+	ImageGenerationRequest,
+	ImageGenerationResult,
+} from "@oh-my-pi/pi-ai/images/types";
 import type { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
+import { wrapFetchForProxy } from "@oh-my-pi/pi-ai/utils/proxy";
+import { litellmUsageProvider } from "@oh-my-pi/pi-ai/usage/litellm";
 import { buildDiscoveredModel, buildModel, nextBuildPriceChange } from "@oh-my-pi/pi-catalog/build";
-import { collapseBuiltVariantsSteps } from "@oh-my-pi/pi-catalog/compat/collapse";
 import { isProviderCatalogEndpointUrl, providerOwnsModelId } from "@oh-my-pi/pi-catalog/compat/catalog-endpoint";
+import {
+	cascadeRulesRevision,
+	catalogAxisProviders,
+	hasRuntimeProviderRules,
+	setRuntimeProviderRule,
+} from "@oh-my-pi/pi-catalog/compat/cascade";
+import { setFallbackProviderImageBudget } from "@oh-my-pi/snapcompact";
+import { collapseBuiltVariantsSteps, reviewedCollapseTable } from "@oh-my-pi/pi-catalog/compat/collapse";
+import { readEndpointTypeDetection, writeEndpointTypeDetection } from "@oh-my-pi/pi-catalog/compat/endpoint-detection";
 import {
 	clampCodexContextWindow,
 	clampsContextOverride,
 	resolveMaxContextWindow,
 } from "@oh-my-pi/pi-catalog/compat/context-window";
-import { classifyModel } from "@oh-my-pi/pi-catalog/compat/taxonomy";
-import { listedOnlySeedIds } from "@oh-my-pi/pi-catalog/discovery/own-prefix";
+import {
+	foundryBaseUrlFromEnv,
+	resolveAnthropicVendorBaseUrl,
+	resolveOpenAIVendorBaseUrl,
+} from "@oh-my-pi/pi-catalog/compat/vendor-base-url";
+import { providerLocalId, vendorSeedIds } from "@oh-my-pi/pi-catalog/discovery/own-prefix";
+import { hasVertexUrlTemplate, vertexUrlTemplateValues } from "@oh-my-pi/pi-catalog/hosts";
+import { classifyModel } from "@oh-my-pi/pi-catalog/identity";
+import { getBundledModelReferenceIndex } from "@oh-my-pi/pi-catalog/identity/bundled";
 import { applyCatalogMetricsSteps, CatalogMetricsIndex, catalogMetricsOf } from "@oh-my-pi/pi-catalog/identity/metrics";
 import {
+	areModelCacheRowsAbsent,
+	type CacheEntry,
+	claimLocalModelDiscoveryProbe,
+	type ComposedCatalogDescriptor,
 	getModelCacheWriteStats,
+	type ModelCachePayload,
+	readComposedCatalog,
+	readComposedCatalogDescriptor,
 	readModelCache,
 	readModelCacheSteps,
+	readModelCaches,
 	retainModelCacheConnection,
+	staticCatalogSources,
+	writeComposedCatalog,
 } from "@oh-my-pi/pi-catalog/model-cache";
 import {
 	createModelManager,
+	DEFAULT_CACHE_TTL_MS,
+	fingerprintStaticModels,
 	fingerprintStaticModelsSteps,
-	incompatibleSeedIds,
 	type ModelManagerOptions,
 	type ModelRefreshStrategy,
-	withoutListedModelCacheTag,
+	resolveProviderModels,
+	shouldFetchRemoteSources,
 } from "@oh-my-pi/pi-catalog/model-manager";
-import { getBundledModels, getBundledProviders, isGeneratedProvider } from "@oh-my-pi/pi-catalog/models";
+import {
+	getBundledCatalogHash,
+	getBundledModels,
+	getBundledModelSlice,
+	getBundledProviders,
+	isGeneratedProvider,
+} from "@oh-my-pi/pi-catalog/models";
 import { providerEntry } from "@oh-my-pi/pi-catalog/compat/providers";
 import {
 	getDefaultModelDiscoveryBaseUrl,
-	googleAntigravityModelManagerOptions,
-	googleGeminiCliModelManagerOptions,
 	isCredentialScopedModelCacheProvider,
+	kiroModelManagerOptions,
 	MODELS_DEV_CATALOG_PROVIDER_IDS,
 	modelsDevCatalogFallback,
 	openaiCodexModelManagerOptions,
 	PROVIDER_DESCRIPTORS,
+	piNativeModelManagerOptions,
+	type ProviderDescriptor,
 	resolveModelCacheProviderId,
 	resolveOllamaModelCacheProviderId,
+	resolvePiNativeModelCacheProviderId,
 } from "@oh-my-pi/pi-catalog/provider-models";
 import { toModelSpec } from "@oh-my-pi/pi-catalog/provider-models/bundled-references";
+import { withThinkingCapability } from "@oh-my-pi/pi-catalog/thinking-capability";
 import { apiServesKind, modelKind, type ModelKind } from "@oh-my-pi/pi-catalog/types";
 import { isOfficialCodexApiUrl } from "@oh-my-pi/pi-catalog/wire/codex";
 import {
 	getAgentDir,
 	isBunTestRuntime,
 	logger,
+	postmortem,
+	untilAborted,
+	wrapFetchForExtraCa,
+} from "@oh-my-pi/pi-utils";
+import {
 	mapInSlices,
 	nextSlice,
 	runInSlices,
 	runToCompletion,
 	sliceExpired,
-	untilAborted,
-	wrapFetchForExtraCa,
-} from "@oh-my-pi/pi-utils";
-import { resolveProviderModelReference } from "../config/model-resolver";
+} from "@oh-my-pi/pi-utils/event-loop-slice";
+import { groupModelCandidates, resolveProviderModelReference } from "../config/model-resolver";
 import { generateCodexAttestation } from "../live/attestation";
-import { redactUrlForLog } from "../mcp/json-rpc";
 import type { AuthStorage } from "../session/auth-storage";
+import { redactUrlForLog } from "../utils/redact-url";
+import { END_SLICE, runSlicedWork } from "../utils/sliced-work";
+import type { SearchParams } from "../web/search/providers/base";
+import type { SearchResponse } from "../web/search/types";
 import {
 	ApiKeyCommandError,
 	type ApiKeyResolverModel,
 	type ApiKeyResolverOptions,
 	createApiKeyResolver,
 } from "./api-key-resolver";
-import type { ConfigError, ConfigFile } from "./config-file";
+import { ConfigError, type ConfigFile, type LoadResult } from "./config-file";
 import {
 	buildCustomModelOverlay,
 	type CustomModelDefinitionLike,
@@ -124,22 +177,23 @@ import {
 	isCommandConfigValue,
 	resolveConfigHeaders,
 	resolveConfigValue,
+	resolveModelListHeaders,
 } from "./resolve-config-value";
 import {
+	buildLlamaCppModel,
 	DISCOVERY_DEFAULT_MAX_TOKENS,
 	type DiscoveryContext,
+	DiscoveryEndpointUnavailableError,
 	type DiscoveryProviderConfig,
 	discoverLlamaCppModelRuntimeMetadata,
 	discoverLmStudioModelRuntimeMetadata,
 	discoverModelsByProviderType,
-	ensureLlamaCppV1BaseUrl,
 	getImplicitOllamaBaseUrl,
 	getOllamaContextLengthOverride,
 	isDiscoveryAuthRejection,
 	LLAMA_CPP_DEFAULT_BASE_URLS,
 	normalizeBareDiscoveryBaseUrl,
 	normalizeLiteLLMDiscoveryBaseUrl,
-	normalizeLlamaCppBaseUrl,
 	VENDOR_LIST_PROTOCOLS,
 	type VendorListProtocol,
 } from "./model-discovery";
@@ -160,15 +214,12 @@ import {
 	unservedOverrideKind,
 } from "./model-patch";
 import {
-	BUILT_IN_DISCOVERY_CACHE_TTL_MS,
-	BUILT_IN_DISCOVERY_NON_AUTHORITATIVE_RETRY_MS,
 	type BuiltInDiscoveryResult,
-	extractGoogleOAuthProjectId,
-	extractGoogleOAuthToken,
 	getOAuthCredentialsForProvider,
 	isAuthenticated,
 	isDiscoveryBearerApiKey,
 	kNoAuth,
+	type OAuthDiscoveryAccount,
 	type ProviderDiscoveryState,
 	RUNTIME_DYNAMIC_MODEL_FETCH_TIMEOUT_MS,
 	resolveOAuthDiscoveryAccounts,
@@ -181,18 +232,27 @@ export { mergeDiscoveredModel } from "./model-patch";
 export {
 	isAuthenticated,
 	kNoAuth,
+	type OAuthDiscoveryAccount,
 	type ProviderDiscoveryState,
 	type ProviderDiscoveryStatus,
 } from "./model-provider-discovery";
 
 import {
+	gatewayProviderApi,
+	GATEWAY_PROVIDER_APIS,
 	getUnknownCompatKeys,
 	ModelsConfigFile,
 	type ProviderValidationModel,
+	SKIPPED_MODELS_CONFIG_ENTRIES_STAGE,
+	skippedModelsConfigEntries,
 	validateProviderConfiguration,
 } from "./models-config";
+import { probeEndpointType } from "./endpoint-type-probe";
+import { fetchGatewayModelList } from "./gateway-model-list";
+import { endpointTypeProbeBaseUrl, resolveProviderApi, resolveProviderEndpointType } from "./provider-endpoint-type";
 import type { ModelOverride, ModelsConfig, ProviderAuthMode } from "./models-config-schema";
 import { withTrimmedBaseUrl } from "./models-config-schema-bundle";
+import { setConfiguredProviderIcons } from "./provider-icons";
 import { type Settings, settings } from "./settings";
 
 import { cfgDisabledProviders } from "./model-settings";
@@ -209,19 +269,11 @@ setCodexAttestationProvider(generateCodexAttestation);
 
 /** One built-in discovery pass rewriting more payload rows than this is debug-logged. */
 const MODEL_CACHE_REWRITE_LOG_THRESHOLD = 5;
-/**
- * Sliced discovery merges (and sliced rebuilds of the full snapshot after a commit) a pass runs
- * before its last one runs in one step. Three: a reload during a merge is rare, and three in a
- * row means the configuration keeps changing, so waiting for a quiet moment may never end.
- */
-const MAX_SLICED_DISCOVERY_MERGES = 3;
-
-/** What a discovery commit changes in the full snapshot, for its rebuild. */
-interface CommittedSnapshotChange {
-	replacedProviderSet: ReadonlySet<string>;
-	authoritativeProviders: ReadonlySet<string>;
-	discoveredModels: Model<Api>[];
-}
+/** Minimum spacing of {@link ModelRegistry.retryUnavailableDiscovery} passes. */
+const DISCOVERY_RETRY_INTERVAL_MS = 60_000;
+/** Let another startup publish its local roster without waiting out a crashed owner's lease. */
+const LOCAL_PROBE_JOIN_MS = 750;
+const LOCAL_PROBE_POLL_MS = 25;
 /** `scheme://user:pass@` in free text (e.g. a fetch error echoing the request URL). */
 const URL_USERINFO_RE = /([a-z][a-z0-9+.-]*:\/\/)[^\s/@]+@/gi;
 const BUILT_IN_MODEL_MANAGER_PROVIDER_IDS: Readonly<Record<string, true>> = Object.freeze(
@@ -231,8 +283,17 @@ const BUILT_IN_MODEL_MANAGER_PROVIDER_IDS: Readonly<Record<string, true>> = Obje
 		),
 	),
 );
+
+const STANDARD_MODEL_LIST_PROVIDER_IDS = new Set(
+	PROVIDER_DESCRIPTORS.filter(descriptor => descriptor.usesStandardListCache !== false).map(
+		({ providerId }) => providerId,
+	),
+);
 const MODELS_DEV_CATALOG_PROVIDER_ID_LOOKUP: Readonly<Record<string, true>> = Object.freeze(
 	Object.fromEntries(MODELS_DEV_CATALOG_PROVIDER_IDS.map(providerId => [providerId, true as const])),
+);
+const SPECIAL_MODEL_MANAGER_PROVIDER_ID_LOOKUP: Readonly<Record<string, true>> = Object.freeze(
+	Object.fromEntries(SPECIAL_MODEL_MANAGER_PROVIDER_IDS.map(providerId => [providerId, true as const])),
 );
 const ADDITIVE_MODELS_DEV_CATALOG_PROVIDER_ID_LOOKUP: Readonly<Record<string, true>> = Object.freeze(
 	Object.fromEntries(
@@ -278,6 +339,9 @@ function vendorOrigins(providerId: string): ReadonlySet<string> {
 
 const ownAuthorityByProvider = new Map<string, boolean>();
 
+/** The placeholder a manager factory receives as the key while it is probed. */
+const AUTHORITY_PROBE = "authority-probe";
+
 /**
  * Whether a provider's own manager factory makes its keyed discovery
  * authoritative (TypeSafe). Such a provider keeps its own cache namespace and
@@ -290,7 +354,7 @@ function declaresOwnAuthority(providerId: string): boolean {
 		const descriptor = PROVIDER_DESCRIPTORS.find(candidate => candidate.providerId === providerId);
 		try {
 			declares =
-				descriptor?.createModelManagerOptions({ apiKey: "authority-probe" }).dynamicModelsAuthoritative === true;
+				descriptor?.createModelManagerOptions({ apiKey: AUTHORITY_PROBE }).dynamicModelsAuthoritative === true;
 		} catch {
 			declares = false;
 		}
@@ -304,6 +368,102 @@ function declaresOwnAuthority(providerId: string): boolean {
  * the period at which a running registry asks the endpoint again.
  */
 const ENDPOINT_ROSTER_CACHE_TTL_MS = 30 * 60 * 1000;
+
+/** A configured endpoint address as compared for its headers: trimmed, with no trailing slash. */
+function endpointAddress(baseUrl: string): string {
+	return baseUrl.trim().replace(/\/+$/, "");
+}
+
+/**
+ * Built-in providers whose endpoint list passes through at another endpoint with no model-family
+ * filter, as before: Ollama Cloud serves many vendors' models under tags of its own, and a proxy in
+ * front of it lists a team's private tags (`claude-acme:latest`) that no family rule owns.
+ */
+const FAMILY_UNFILTERED_PROVIDERS: ReadonlySet<string> = new Set(["ollama-cloud"]);
+
+/**
+ * `fetchImpl`, following each request's redirect chain itself (up to fetch's own limit of 20 hops).
+ * A hop that stays on the request's origin keeps every header and TLS option; from the first hop to
+ * another origin onward the request carries none of its own headers, so neither a configured header
+ * (a configured `User-Agent` included) nor a credential (`authorization`, `x-api-key`,
+ * `x-goog-api-key`, a cookie) follows it, even if a later hop returns; fetch adds its own defaults.
+ * Nor do a TLS client certificate, its key or its passphrase: the rest of `tls`, the certificate
+ * authorities it trusts included, goes on. fetch itself strips only `authorization` there.
+ */
+function withCredentialBoundary(
+	fetchImpl: FetchImpl,
+	configuredList?: { origin: string; headers: Readonly<Record<string, string>> },
+): FetchImpl {
+	const bounded = async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+		let target = input instanceof Request ? input.url : String(input);
+		const origin = URL.parse(target)?.origin;
+		const headers = new Headers(input instanceof Request ? input.headers : undefined);
+		for (const [name, value] of new Headers(init?.headers)) headers.set(name, value);
+		if (configuredList && origin === configuredList.origin) {
+			await resolveModelListHeaders(headers, configuredList.headers, init?.signal ?? undefined);
+		}
+		let options: BunFetchRequestInit = { ...init, headers, redirect: "manual" };
+		let left = false;
+		for (let hop = 0; hop <= 20; hop++) {
+			const response = await fetchImpl(target, options);
+			const { status } = response;
+			const location =
+				status === 301 || status === 302 || status === 303 || status === 307 || status === 308
+					? response.headers.get("location")
+					: null;
+			if (!location) return response;
+			const next = URL.parse(location, target);
+			await response.body?.cancel();
+			if (!next || (next.protocol !== "http:" && next.protocol !== "https:")) {
+				throw new Error("invalid model list redirect");
+			}
+			if (!left && next.origin !== origin) {
+				left = true;
+				options = { ...options, headers: new Headers() };
+				if (options.tls) {
+					const { cert: _cert, key: _key, passphrase: _passphrase, ...tls } = options.tls;
+					options.tls = tls;
+				}
+			}
+			target = next.toString();
+		}
+		throw new Error("too many redirects");
+	};
+	return Object.assign(bounded, { preconnect: fetchImpl.preconnect });
+}
+
+/** Gateway list passes still running (`ModelRegistry#atGateway`); a real process exit waits for them. */
+const gatewayListPasses = new Set<Promise<void>>();
+let gatewayListExitHold: (() => void) | undefined;
+/**
+ * How long an exit waits for them: well inside the exit cleanup's 10 s deadline, since a callback
+ * still running at that deadline keeps the `afterOthers` callbacks (the SQL session store's lease
+ * release) from starting at all.
+ */
+const GATEWAY_LIST_EXIT_WAIT_MS = 5_000;
+
+/**
+ * Holds a real process exit until `pass` settles, for at most {@link GATEWAY_LIST_EXIT_WAIT_MS}
+ * (`postmortem`): a print run ends right after its turn, and the gateway list its background
+ * refresh fetched would otherwise never reach its cache row.
+ */
+function holdExitForGatewayList(pass: Promise<unknown>): void {
+	const settled = pass.then(
+		() => {},
+		() => {},
+	);
+	gatewayListPasses.add(settled);
+	void settled.then(() => gatewayListPasses.delete(settled));
+	gatewayListExitHold ??= postmortem.register(
+		"model-registry-gateway-lists",
+		async () => {
+			await untilAborted(AbortSignal.timeout(GATEWAY_LIST_EXIT_WAIT_MS), Promise.all(gatewayListPasses)).catch(
+				() => {},
+			);
+		},
+		{ exitOnly: true },
+	);
+}
 
 /**
  * Bedrock provider-scoped fields to spread onto a model spec, dropping keys
@@ -331,18 +491,280 @@ interface CustomModelsResult {
 	found: boolean;
 }
 
+/** Hydrate every eligible credential-scoped provider, or only the named providers for this startup. */
+export type HydrateStartupModelCaches = (providers?: ReadonlySet<string>) => Promise<void>;
+
+interface StartupModelCacheHit {
+	state: ProviderDiscoveryState;
+	input: string;
+	revision: string;
+	runtimeManager: ModelManagerOptions<Api> | undefined;
+	fresh: boolean;
+}
+
+interface StartupModelCacheLaunch {
+	hits: Map<string, StartupModelCacheHit>;
+	inFlight: Map<string, Promise<void>>;
+}
+
+interface StartupModelCachePass {
+	launch: StartupModelCacheLaunch;
+	revision: string;
+	hits: StartupModelCacheHit[];
+}
+
+interface CredentialScopedCacheDiscovery {
+	startup?: StartupModelCachePass;
+}
+
+/** What answers for a provider's roster (`ModelRegistry#discoveryOwner`). */
+interface DiscoveryOwner {
+	/** The extension's own runtime model manager, when one lists the provider. */
+	manager: unknown;
+	/** The redirected endpoint and key whose list is the roster (`#endpointRosterIdentity`). */
+	endpoint: string | undefined;
+	/** Whether that endpoint is a LiteLLM gateway whose own list is the roster (`#atGateway`). */
+	atGateway: boolean;
+}
+
+/** The key built-in discovery lists with (`ModelRegistry#resolveBuiltInDiscoveryApiKey`). */
+interface BuiltInDiscoveryKey {
+	key: string | undefined;
+	/**
+	 * Whether `key` is a runtime key (`keys.setRuntime`, `--api-key`), read as it was selected:
+	 * its list is never stored, never filters what the provider offers and is no roster.
+	 */
+	runtime: boolean;
+}
+
+/** The manager namespace covers the credential and route; no fetch closure or bearer is retained. */
+function startupModelCacheInput(options: ModelManagerOptions<Api>): string {
+	return JSON.stringify([
+		options.cacheProviderId ?? options.providerId,
+		options.staticModels === undefined ? undefined : fingerprintStaticModels(options.staticModels),
+		options.cacheTtlMs,
+		options.dynamicModelsAuthoritative,
+		options.dynamicInputAuthoritative,
+		options.dynamicReasoningAuthoritative,
+		options.dynamicCostAuthoritative,
+		options.keepStaticNames,
+		options.dropCachedModelIdsOnStaticMismatch,
+		options.restorableHeaderFallback && Bun.hash(JSON.stringify(options.restorableHeaderFallback)).toString(36),
+		options.modelsDev?.additiveOnly,
+		options.modelsDev !== undefined,
+		options.fetchDynamicModels !== undefined,
+	]);
+}
+
+function startupModelCacheFresh(state: ProviderDiscoveryState, options: ModelManagerOptions<Api>): boolean {
+	const age = (options.now?.() ?? Date.now()) - (state.fetchedAt ?? Number.NEGATIVE_INFINITY);
+	return age >= 0 && age <= (options.cacheTtlMs ?? DEFAULT_CACHE_TTL_MS);
+}
+
 interface ConfiguredModelDiscoveryResult {
 	models: Model<Api>[];
 	replaceRuntimeModels: boolean;
+	/** The rows land beside the provider's running rows and remove none (a runtime key's list). */
+	additive?: boolean;
 }
 
-/** One built-in provider's cached catalog slice as read from the model cache. */
-interface CachedStandardProviderSlice {
-	/** Absent when the provider has no usable cache row. */
-	models?: Model<Api>[];
-	/** The authoritative row still stands: it is fresh, or an endpoint roster retained at any age. */
-	authoritativeFresh: boolean;
-	discoveryState?: ProviderDiscoveryState;
+/** One configured provider's discovery outcome within a discovery pass. */
+type ConfiguredDiscoveryPassResult = ConfiguredModelDiscoveryResult & { provider: DiscoveryProviderConfig };
+
+/** What a discovery pass lands against the current configuration. */
+interface RuntimeDiscoveryLanding {
+	/** Discovered rows in merge order: configured providers still configured, then built-in managers. */
+	discovered: Model<Api>[];
+	/** Configured providers whose runtime rows the pass replaces. */
+	replacedConfiguredProviders: string[];
+	/** Every provider whose runtime layer the pass rewrites. */
+	touchedProviders: Set<string>;
+	/** Touched providers whose running rows stay unless a landed row of the same id replaces them. */
+	additiveProviders: Set<string>;
+}
+
+/** References resolved during this discovery pass, never shared with another in-flight pass. */
+interface PreparedDiscoveryReferences {
+	ruleRevision: number;
+	pools: Map<string, Model<Api>[]>;
+	matches: Map<Model<Api>, Model<Api> | undefined>;
+}
+
+const emptyReferencePool: Model<Api>[] = [];
+
+/** Both context-window resolutions of one row, and its tiers when the extended window is larger. */
+interface ContextWindowResolution {
+	standard: Model<Api>;
+	extended: Model<Api>;
+	tiers: ContextWindowTiers | undefined;
+	/** First instant a rebuild could select another dated price card; the resolution holds until then. */
+	validUntil: number;
+}
+
+/** Static base before configured discovery, runtime discoveries and live projections. */
+interface StoredStaticBase {
+	/** A provider name is a slot filled by that provider's live, transport-bearing composition. */
+	rows: (Model<Api> | string)[];
+	cache: [string, Model<Api>[]][];
+	authoritative: string[];
+	states: ProviderDiscoveryState[];
+	tiers: [Model<Api>, ContextWindowTiers][];
+}
+
+/** Cache data is optional. Reject unknown formats and never accept stored request headers. */
+function decodeStaticBase(payload: Uint8Array): StoredStaticBase | undefined {
+	try {
+		const base = deserialize(payload) as StoredStaticBase;
+		const safe = (model: Model<Api>) =>
+			model &&
+			typeof model.provider === "string" &&
+			typeof model.id === "string" &&
+			model.identity !== undefined &&
+			model.cost !== undefined &&
+			!model.headers &&
+			!model.resolveHeaders;
+		if (
+			!Array.isArray(base.rows) ||
+			!base.rows.every(row => typeof row === "string" || safe(row)) ||
+			!Array.isArray(base.cache) ||
+			!base.cache.every(
+				([provider, rows]) =>
+					typeof provider === "string" &&
+					Array.isArray(rows) &&
+					rows.every(row => row.provider === provider && safe(row)),
+			) ||
+			!Array.isArray(base.authoritative) ||
+			!base.authoritative.every(provider => typeof provider === "string") ||
+			!Array.isArray(base.states) ||
+			!base.states.every(state => typeof state.provider === "string" && Array.isArray(state.models)) ||
+			!Array.isArray(base.tiers) ||
+			!base.tiers.every(([model, tiers]) => safe(model) && tiers.standard > 0 && tiers.extended > tiers.standard)
+		)
+			return undefined;
+		return base;
+	} catch {
+		return undefined;
+	}
+}
+
+/** Held only until this launch's first full static composition, never across a runtime update. */
+interface StartupCatalog {
+	descriptor: ComposedCatalogDescriptor | null;
+	providers: string[];
+	configHash: string;
+	observed: Map<string, string>;
+	policyInputs?: string;
+	startedAt: number;
+	nextPriceChange: number;
+}
+
+/** What the hardcoded window policies read besides the row, fixed for one composition. */
+interface HardcodedPolicyInputs {
+	extendedContext: boolean;
+	compactionPoints: unknown;
+	now: number;
+}
+
+/** A row rebuilt under an override object, valid while that object is the override in force. */
+interface OverrideBuild {
+	override: object;
+	built: Model<Api>;
+	ruleRevision: number;
+	validUntil: number;
+}
+
+/** A replacement row merged onto `existing` with the capacity fields it lacked. */
+interface CapacityMerge {
+	existing: Model<Api>;
+	merged: Model<Api>;
+}
+
+/** A discovered row merged over `reference` under `override`, valid until the next dated price card. */
+interface DiscoveredMerge {
+	reference: Model<Api> | undefined;
+	override: ProviderOverride | undefined;
+	merged: Model<Api>;
+	ruleRevision: number;
+	validUntil: number;
+}
+
+/** `#contextWindowResolution` of a row; depends on the row alone. */
+const kContextWindowResolution = Symbol("model-registry.contextWindowResolution");
+/** A bundled row rebuilt under its provider's models.yml override (`#overriddenBuiltInModel`). */
+const kProviderOverrideBuild = Symbol("model-registry.providerOverrideBuild");
+/** A row rebuilt by `#applyProviderTransportOverrideToModel`. */
+const kTransportOverrideBuild = Symbol("model-registry.transportOverrideBuild");
+/** A replacement row's capacity merge in `#mergeResolvedModelSteps`. */
+const kCapacityMerge = Symbol("model-registry.capacityMerge");
+/** A discovered row's `mergeDiscoveredModel` result (`#mergeDiscoveredModelMemoized`). */
+const kDiscoveredMerge = Symbol("model-registry.discoveredMerge");
+
+/**
+ * Composition results memoized on the row they derive from. Recomposing after
+ * a discovery lands re-derives every bundled and cached row; with these, only
+ * rows whose inputs changed resolve catalog policy again, and an unchanged row
+ * keeps its identity, which the discovered-merge memo keys references on. Each
+ * entry records the inputs besides the row it was derived from and is reused
+ * only while they hold, so registries sharing a bundled row stay correct.
+ */
+type TaggedModel = Model<Api> & {
+	[kContextWindowResolution]?: ContextWindowResolution;
+	[kProviderOverrideBuild]?: OverrideBuild;
+	[kTransportOverrideBuild]?: OverrideBuild;
+	[kCapacityMerge]?: CapacityMerge;
+	[kDiscoveredMerge]?: DiscoveredMerge;
+};
+
+/** A cache load is published only while its inputs still match the current composition. */
+interface CachedStandardLoad {
+	modelsByProvider: Map<string, Model<Api>[]>;
+	authoritativeProviders: Set<string>;
+	states: Map<string, ProviderDiscoveryState>;
+}
+
+interface CommittedSnapshotChange {
+	replacedProviderSet: ReadonlySet<string>;
+	authoritativeProviders: ReadonlySet<string>;
+	discoveredModels: Model<Api>[];
+}
+
+/** A built-in discovery pass, with the model-cache payload behind each provider's rows where one is known. */
+interface BuiltInDiscoveryPass extends BuiltInDiscoveryResult {
+	/** Per provider with one manager in the pass: the payload its manager reports its rows came from. */
+	payloads: ReadonlyMap<string, string>;
+}
+
+/** A provider's discovery rows as a landing left them, and the model-cache payload they came from. */
+interface LandedPayload {
+	payload: string;
+	rows: readonly Model<Api>[];
+}
+
+/**
+ * One model-cache payload row as a read reports it: namespace, content identity, authority and write time.
+ * Another writer that stores byte-identical rows with the same authority in the same millisecond produces
+ * the same key; that row's data and metadata are identical, so treating it as held loses nothing.
+ */
+function cachePayloadKey(namespace: string, payload: ModelCachePayload): string {
+	return JSON.stringify([namespace, payload.identity, payload.authoritative, payload.updatedAt]);
+}
+
+/**
+ * Three interrupted sliced rebuilds indicate continuing configuration churn;
+ * a final synchronous attempt guarantees completion without waiting for quiet.
+ */
+const MAX_SLICED_DISCOVERY_MERGES = 3;
+
+/** Age past which a cached provider slice reads as stale. */
+const STANDARD_MODEL_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
+
+/**
+ * Records `state` on `row` under `key`. Non-enumerable: object spreads that
+ * derive a new row from `row` must not carry its memo along.
+ */
+function tagModel<T>(row: Model<Api>, key: symbol, state: T): T {
+	Object.defineProperty(row, key, { value: state, writable: true, configurable: true });
+	return state;
 }
 
 /**
@@ -449,6 +871,28 @@ export interface ContextWindowTiers {
 	extended: number;
 }
 
+/** Input spellings that can survive composition as a literal ID or register a global wire alias. */
+function startupRoleRowCollision(
+	rows: readonly Pick<ModelSpec<Api>, "provider" | "id" | "requestModelId" | "thinking">[],
+	selectors: ReadonlySet<string>,
+	competes?: (provider: string) => boolean,
+): string | undefined {
+	for (const model of rows) {
+		if (competes && !competes(model.provider)) continue;
+		if (selectors.has(model.id.trim().toLowerCase())) return `collision:literal-id:${model.provider}`;
+		if (model.requestModelId && selectors.has(model.requestModelId.toLowerCase())) {
+			return `collision:wire-alias:${model.provider}`;
+		}
+		const routes: Readonly<Record<string, string | undefined>> | undefined = model.thinking?.effortRouting;
+		if (routes) {
+			for (const effort in routes) {
+				const id = routes[effort];
+				if (id && selectors.has(id.toLowerCase())) return `collision:wire-alias:${model.provider}`;
+			}
+		}
+	}
+}
+
 /** Rows of a registry layer owned by `providerFilter`, or the whole layer when unfiltered. */
 function selectProviderModels<T extends { provider: string }>(models: T[], providerFilter?: ReadonlySet<string>): T[] {
 	return providerFilter ? models.filter(model => providerFilter.has(model.provider)) : models;
@@ -461,7 +905,17 @@ function selectProviderModels<T extends { provider: string }>(models: T[], provi
  * `!command` helpers. Pass `refreshCommandCredentials` only for explicit user
  * refresh (`omp models refresh`, TUI F5).
  */
+/** A provider whose endpoint type may be fingerprinted (see {@link endpointTypeProbeBaseUrl}). */
+interface EndpointProbeTarget {
+	baseUrl: string;
+	/** Raw configured headers (`!command` values intact), resolved per probe like discovery's. */
+	headers: Record<string, string> | undefined;
+	/** The provider config {@link resolveProviderEndpointType} reads. */
+	config: { type?: string; discovery?: { type: string } };
+}
+
 export interface ModelRegistryRefreshOptions {
+	/** Explicit user refresh: re-mint command credentials and bypass implicit local discovery cooldowns. */
 	refreshCommandCredentials?: boolean;
 }
 
@@ -509,6 +963,22 @@ export async function probeModelApiKey(
 }
 
 /**
+ * A refusal notice names the provider a selector typed, and it must print an id the registry holds, never the typed
+ * text. An exact match wins over a case variant, so a models.yml `OpenRouter` beside the bundled `openrouter` keeps its
+ * own name; among case variants alone, one with credentials is the one the refusal was judged by.
+ */
+export function heldProviderId(
+	name: string,
+	held: Iterable<string>,
+	hasCredentials: (provider: string) => boolean,
+): string | undefined {
+	const lower = name.toLowerCase();
+	const spellings = [...held].filter(provider => provider.toLowerCase() === lower);
+	if (spellings.includes(name)) return name;
+	return spellings.find(hasCredentials) ?? spellings[0];
+}
+
+/**
  * Model registry - loads and manages models, resolves API keys via AuthStorage.
  */
 export class ModelRegistry {
@@ -522,13 +992,19 @@ export class ModelRegistry {
 	 */
 	#baseModels: Model<Api>[] = [];
 	#hasFullSnapshot = false;
-	/** Full compositions of the snapshot from current state; a commit's rebuild stops when one ran since the commit. */
+	// A fresh full composition already includes a landing; replaying it could resurrect removed rows.
 	#snapshotCompositions = 0;
+	// Sliced work must restart when a reload, registration or landing changes the inputs it read.
+	#compositionEpoch = 0;
+	#startupCatalog?: StartupCatalog;
 	#cachedStandardModelsByProvider: Map<string, Model<Api>[]> = new Map();
 	#pendingStandardCacheProviders: Set<string> = new Set();
 	#cachedDiscoverableModels: Model<Api>[] = [];
 	#cachedAuthoritativeProviders: Set<string> = new Set();
 	#runtimeDiscoveredModels: Model<Api>[] = [];
+	// Per provider, the cache payload its discovery rows were landed from. A startup hydration that reads that
+	// payload back while those rows are still the provider's rows does not land them again.
+	readonly #landedPayloads = new Map<string, LandedPayload>();
 	#runtimeAuthoritativeProviders: Set<string> = new Set();
 	// Providers whose cache-backed rows a discovery pass replaced since the last static reload.
 	#replacedCacheProviders: Set<string> = new Set();
@@ -549,6 +1025,14 @@ export class ModelRegistry {
 	#commandConfigsByProvider: Map<string, Set<string>> = new Map();
 	#keylessProviders: Set<string> = new Set();
 	#discoverableProviders: DiscoveryProviderConfig[] = [];
+	/** models.yml providers whose endpoint type may be fingerprinted, keyed by provider; rebuilt per load. */
+	#configEndpointProbes: Map<string, EndpointProbeTarget> = new Map();
+	/** Runtime-registered providers likewise; they survive static reloads. */
+	#runtimeEndpointProbes: Map<string, EndpointProbeTarget> = new Map();
+	/** Cached detections of probe targets: the last fallback of {@link resolveProviderEndpointType}. */
+	#detectedEndpointTypes: Map<string, string> = new Map();
+	/** The in-flight probe pass, shared by overlapping refreshes; resolves whether a type changed. */
+	#endpointProbePass: Promise<boolean> | undefined;
 	/**
 	 * Local providers registered without a models.yml entry (ollama, llama.cpp,
 	 * lm-studio, apple). Their models sort after every other provider's, so a
@@ -559,36 +1043,12 @@ export class ModelRegistry {
 	#implicitProviderEndpointEnv: Map<string, string> = new Map();
 	#customModelOverlays: CustomModelOverlay[] = [];
 	#providerOverrides: Map<string, ProviderOverride> = new Map();
-	/**
-	 * Last `mergeDiscoveredModel` result per discovered row. Every refresh
-	 * re-resolves each built-in provider, and offline (or unchanged online)
-	 * passes hand back the same bundled/cached row objects against the same
-	 * references, so re-running the full model build for thousands of rows is
-	 * pure repetition. A changed reference or provider override misses, and so
-	 * does reaching the next dated price card the build would select. Held per
-	 * registry (not tagged onto the rows): bundled rows outlive every registry,
-	 * so their merges must be collected with the registry.
-	 */
-	#discoveredMergeMemo = new WeakMap<
-		Model<Api>,
-		{
-			reference: Model<Api> | undefined;
-			override: ProviderOverride | undefined;
-			merged: Model<Api>;
-			validUntil: number;
-		}
-	>();
-	/**
-	 * Advances on every static reload and runtime registration change: the
-	 * inputs a discovery merge reads. A discovery pass merges in slices and
-	 * commits only when no such change landed between its merge and commit.
-	 */
-	#compositionEpoch = 0;
-	/**
-	 * Settles once every discovery pass whose fetches have resolved has
-	 * committed or stopped; each pass appends itself when its fetches resolve.
-	 */
-	#commitChain: Promise<void> = Promise.resolve();
+	// Provider overrides as last loaded; a reload keeps the object of every entry that reads the same,
+	// so memos keyed on override identity survive reloads that left the entry alone.
+	#loadedProviderOverrides: Map<string, ProviderOverride> = new Map();
+	// The latest discovery pass still preparing its land. A later pass lands after it, so
+	// passes land in the order their fetches finished.
+	#discoveryLandingTail: Promise<void> | undefined;
 	#modelOverrides: Map<string, Map<string, ModelOverride>> = new Map();
 	// `provider/id:kind` of modelOverrides kinds already reported as unserved, so
 	// every rebuild does not log the same ignored override again.
@@ -596,16 +1056,25 @@ export class ModelRegistry {
 	#configError: ConfigError | undefined = undefined;
 	#warnedCompatKeys = new Set<string>();
 	#configWarnings: string[] = [];
+	/** Cached models.yml load last copied into {@link #configWarnings}. */
+	#publishedModelsLoad?: LoadResult<ModelsConfig>;
+	/** Findings copied from {@link #publishedModelsLoad}, replaced when a new load is published. */
+	#publishedModelsFileWarnings: string[] = [];
 	#modelsConfigFile: ConfigFile<ModelsConfig>;
 	/** Last models config that loaded, served while a later edit fails to load. */
 	#lastLoadedModelsConfig: ModelsConfig | undefined;
-	#lastStaticLoadMtime: number | null = null;
+	/** `null` means no config file; `undefined` invalidates the static snapshot. */
+	#lastStaticLoadMtime: number | null | undefined;
 	#registeredProviderSources: Set<string> = new Set();
 	#providerDiscoveryStates: Map<string, ProviderDiscoveryState> = new Map();
 	#cacheDbPath?: string;
 	/** Each cooling route's cooldown ({@link SelectorCooldown}); the model router writes them (`model-router.ts`). */
 	#suppressedSelectors: Map<string, SelectorCooldown> = new Map();
 	#backgroundRefresh?: Promise<void>;
+	/** When the last catalog refresh that may reach the network started; undefined until one runs. */
+	#lastOnlineRefreshAt?: number;
+	#discoveryRetry?: Promise<void>;
+	#lastDiscoveryRetryAt = Number.NEGATIVE_INFINITY;
 	/** Whether the first background discovery has settled; latches once so a late-armed waiter still resolves. */
 	#initialRefreshSettled = false;
 	/** Waiter armed before the initial background refresh starts (CLI kicks it off after the session is built, #10048). */
@@ -614,17 +1083,30 @@ export class ModelRegistry {
 	#endpointRosterRefreshTimer?: NodeJS.Timeout;
 	/** An online pass has run; a restored endpoint roster can resume periodic refresh. */
 	#onlineDiscoverySeen = false;
-	/** Called after each discovery pass lands; see {@link onDiscoveryLanded}. */
-	readonly #discoveryLandedListeners = new Set<() => void>();
 	/**
 	 * Per provider, how many times the discovery that answers for its roster changed
 	 * (`#discoveryOwner`); a pass from before lands nothing.
 	 */
 	readonly #endpointGenerations = new Map<string, number>();
-	#credentialScopedCacheHydration?: Promise<void>;
+	/**
+	 * Per provider, the latest of those generations whose owner change had a gateway on
+	 * either side (`#atGateway`): a pass from before it sends no list request.
+	 */
+	readonly #gatewayOwnerGenerations = new Map<string, number>();
+	/**
+	 * The gateway-capable built-in providers whose environment lets them list at a LiteLLM
+	 * gateway (`#atGateway`): Anthropic not in Foundry mode, and OpenAI's configured address
+	 * not moved by `OPENAI_BASE_URL`. Read once per static load, so an environment change
+	 * moves a provider only at the next one.
+	 */
+	#gatewayEligibilitySnapshot: ReadonlySet<string> = new Set();
+	readonly #credentialScopedCacheHydrations = new Map<string, Promise<void>>();
+	readonly #landedStartupCacheStates = new WeakSet<ProviderDiscoveryState>();
+	#startupCacheResetEpoch = 0;
+	#credentialScopedCacheAuthPoll?: Promise<boolean | undefined>;
 	#configuredDiscoveryInFlight: Map<
 		DiscoveryProviderConfig,
-		Map<ModelRefreshStrategy, Promise<ConfiguredModelDiscoveryResult>>
+		Map<ModelRefreshStrategy | "forced-online", Promise<ConfiguredModelDiscoveryResult>>
 	> = new Map();
 	#policyReapply?: Promise<void>;
 	// Window tiers of models whose extended window is larger: per row as the
@@ -641,6 +1123,9 @@ export class ModelRegistry {
 	// `fallback` ranks the key below stored login credentials (see registerProvider).
 	#runtimeProviderApiKeys: Map<string, { keyConfig: string; fallback: boolean }> = new Map();
 	#runtimeProviderOverrides: Map<string, ProviderOverride> = new Map();
+	// An endpoint override registered without models survives replacement of the
+	// fixed models; a gateway URL supplied by those models' registration does not.
+	#independentRuntimeRoutes = new Map<string, Pick<ProviderOverride, "baseUrl" | "transport">>();
 	// Command-backed values from registerProvider (apiKey + provider/model
 	// headers). Separate from #commandConfigsByProvider because static reload
 	// rebuilds that map from models.yml only; runtime entries must survive.
@@ -652,6 +1137,10 @@ export class ModelRegistry {
 	// would silently revert the provider to its unprojected catalog.
 	#runtimeModelModifiers: Map<string, ModifyModelsHook> = new Map();
 	#lastModelModifierWarnings: Map<string, string> = new Map();
+	/** Extension web searches by provider ({@link ProviderConfigInput.webSearch}). */
+	#runtimeWebSearches = new Map<string, NonNullable<ProviderConfigInput["webSearch"]>>();
+	/** Extension discovery by built-in provider ({@link ProviderConfigInput.discoverModels}). */
+	#runtimeDiscoveries = new Map<string, NonNullable<ProviderConfigInput["discoverModels"]>>();
 	#runtimeProvidersBySource: Map<string, Set<string>> = new Map();
 	#runtimeProviderSourceByName: Map<string, string> = new Map();
 	// Runtime model managers registered by extensions via fetchDynamicModels.
@@ -660,6 +1149,8 @@ export class ModelRegistry {
 	// The options of every extension manager: its rows, fetched or restored from its cache, take
 	// their root from `#runtimeRowBaseUrl`.
 	readonly #runtimeManagerOptions = new WeakSet<ModelManagerOptions<Api>>();
+	/** Built-in managers whose list asks with a runtime key: their rows remove none of the provider's. */
+	readonly #runtimeKeyManagerOptions = new WeakSet<ModelManagerOptions<Api>>();
 	#ignoreLocalModelConfig: boolean;
 	#fetch: FetchImpl;
 	#settings: Settings | undefined;
@@ -678,6 +1169,8 @@ export class ModelRegistry {
 	#mirrorChangeDepth = 0;
 	// Discovery layer as last sent to mirrors; a flush resends it only when it moved.
 	#mirroredDiscovery: ModelRegistryDiscoveryLayer | undefined;
+	// Mirror only: the providers the owner lists at a gateway, as its last discovery layer sent them.
+	#mirroredGatewayProviders: ReadonlySet<string> = new Set();
 
 	#captureCatalogMetrics(models: readonly Model<Api>[], replace: boolean): void {
 		const scored = models.filter(model => catalogMetricsOf(model) !== undefined);
@@ -704,15 +1197,45 @@ export class ModelRegistry {
 		if (fresh.length > 0) this.#catalogMetricRows = [...this.#catalogMetricRows, ...fresh];
 	}
 
-	/** Final pass over every published model list: catalog metrics, then implicit local providers last. */
+	/** Final pass: learned thinking capabilities, catalog metrics, then implicit local providers last. */
 	#finalizeModels(models: Model<Api>[]): Model<Api>[] {
 		return runToCompletion(this.#finalizeModelSteps(models));
 	}
 
 	*#finalizeModelSteps(models: Model<Api>[]): Generator<void, Model<Api>[], undefined> {
-		const scored = yield* applyCatalogMetricsSteps(models, this.#catalogMetrics);
+		let learned = models;
+		for (let index = 0; index < models.length; index++) {
+			yield;
+			const model = models[index];
+			if (!model.thinking?.unverified && !model.thinking?.dialectUnverified) continue;
+			const projected = withThinkingCapability(model, this.#cacheDbPath);
+			if (projected === model) continue;
+			if (learned === models) learned = models.slice();
+			learned[index] = projected;
+		}
+		const scored = yield* applyCatalogMetricsSteps(learned, this.#catalogMetrics);
 		yield;
-		return this.#orderImplicitProvidersLast(scored);
+		return this.#orderImplicitProvidersLast(this.#dropUnaddressableModels(scored));
+	}
+
+	/**
+	 * Rows no request can address. A Vertex partner-model row carries its address
+	 * as a template (`https://{location}-aiplatform.googleapis.com/v1/projects/{project}/…`),
+	 * and only `GOOGLE_CLOUD_PROJECT`, `GCP_PROJECT` or `GCLOUD_PROJECT` with
+	 * `GOOGLE_VERTEX_LOCATION`, `GOOGLE_CLOUD_LOCATION` or `VERTEX_LOCATION` fill
+	 * it (`resolveVertexRequest`). With either unset the request goes to the host
+	 * `{location}-aiplatform.googleapis.com`, which resolves to nothing, so the
+	 * row cannot be used and is not offered.
+	 *
+	 * A row whose api composes its own URL from the same values (`google-vertex`,
+	 * which raises a configuration error naming what is missing, and serves an
+	 * API key without a project at all) is addressed without the template and
+	 * stays.
+	 */
+	#dropUnaddressableModels(models: Model<Api>[]): Model<Api>[] {
+		if (vertexUrlTemplateValues()) return models;
+		const kept = models.filter(model => model.api === "google-vertex" || !hasVertexUrlTemplate(model.baseUrl));
+		return kept.length === models.length ? models : kept;
 	}
 
 	/**
@@ -893,6 +1416,18 @@ export class ModelRegistry {
 		if (!this.#owner) this.authStorage.keys.setResolver(resolveConfigValue);
 		// Load config and cache-backed layers synchronously in the constructor.
 		this.#loadModels();
+		if (!hasRuntimeProviderRules()) {
+			this.#startupCatalog = {
+				descriptor: readComposedCatalogDescriptor(this.#cacheDbPath),
+				providers: [...this.#pendingStandardCacheProviders],
+				configHash: Bun.hash(
+					JSON.stringify(this.#ignoreLocalModelConfig ? false : (this.#publishedModelsLoad?.value ?? null)),
+				).toString(36),
+				observed: new Map(),
+				startedAt: Date.now(),
+				nextPriceChange: Number.POSITIVE_INFINITY,
+			};
+		}
 	}
 
 	/**
@@ -901,6 +1436,11 @@ export class ModelRegistry {
 	 */
 	mirrorInputs(): ModelRegistryMirrorInputs {
 		return this.#mirrorInputs;
+	}
+
+	/** Database shared by model discovery and request-time thinking capability probes. */
+	get modelsDbPath(): string | undefined {
+		return this.#cacheDbPath;
 	}
 
 	/**
@@ -913,6 +1453,9 @@ export class ModelRegistry {
 		snapshot: ModelRegistryMirrorBatch;
 		unsubscribe: () => void;
 	} {
+		// Mirrors share one last-sent layer, which batches are relative to (`reorder` is):
+		// bring the subscribed ones up to date so this snapshot starts from that layer.
+		if (this.#mirrorListeners.size > 0) this.#flushMirror();
 		const discovery = this.#discoveryLayer();
 		if (this.#mirrorListeners.size === 0) this.#mirroredDiscovery = discovery;
 		this.#mirrorListeners.add(listener);
@@ -970,6 +1513,9 @@ export class ModelRegistry {
 				return;
 			case "reload":
 				this.#reloadStaticModels({ force: true });
+				return;
+			case "invalidateProjections":
+				this.#dropComposedCatalog();
 				return;
 			case "invalidateCommands":
 				// Local caches only: forwarding to the owner would echo the invalidation back.
@@ -1029,18 +1575,27 @@ export class ModelRegistry {
 		const previous = this.#mirroredDiscovery;
 		this.#mirroredDiscovery = current;
 		let discovery: ModelRegistryDiscoveryLayer | undefined = current;
-		// A replayed change resets the mirror's layer (static reloads do), so it always gets the full layer.
-		// Otherwise only what moved crosses: re-running discovery over unchanged caches rebuilds equal
-		// states and rows, which must not cost every mirror a recompose.
-		if (changes.length === 0 && previous?.catalog && current.catalog) {
-			const catalogUnchanged =
+		// Projection invalidation leaves the discovery layer intact. Other replayed
+		// changes may reset it (static reloads do), so resend the layer with those.
+		if (changes.every(change => change.kind === "invalidateProjections") && previous?.catalog && current.catalog) {
+			// A pass that re-lands a provider moves its rows to the end of the layer; the
+			// mirror already holds those rows, so it gets their new order, not a copy.
+			const rows =
+				sameItems(previous.gatewayProviders ?? [], current.gatewayProviders ?? []) &&
 				sameItems(previous.catalog.metricRows, current.catalog.metricRows) &&
 				sameItems(previous.catalog.authoritativeProviders, current.catalog.authoritativeProviders) &&
-				sameItems(previous.catalog.replacedCacheProviders, current.catalog.replacedCacheProviders) &&
-				sameDiscoveredRows(previous.catalog.models, current.catalog.models);
-			const statesUnchanged = sameItems(previous.states, current.states);
-			if (catalogUnchanged && statesUnchanged) return;
-			discovery = catalogUnchanged ? { states: current.states } : current;
+				sameItems(previous.catalog.replacedCacheProviders, current.catalog.replacedCacheProviders)
+					? matchDiscoveredRows(previous.catalog.models, current.catalog.models)
+					: undefined;
+			if (rows !== undefined) {
+				const statesUnchanged = sameItems(previous.states, current.states);
+				if (rows === "same") {
+					if (statesUnchanged && changes.length === 0) return;
+					discovery = statesUnchanged ? undefined : { states: current.states };
+				} else {
+					discovery = { states: current.states, reorder: rows };
+				}
+			}
 		}
 		const batch: ModelRegistryMirrorBatch = { seq: this.#mirrorSeq, changes, discovery };
 		for (const listener of this.#mirrorListeners) {
@@ -1063,14 +1618,27 @@ export class ModelRegistry {
 				replacedCacheProviders: [...this.#replacedCacheProviders],
 				metricRows: this.#catalogMetricRows,
 			},
+			gatewayProviders: Object.keys(GATEWAY_PROVIDER_APIS).filter(providerId => this.#atGateway(providerId)),
 		};
 	}
 
 	/** Mirror only: adopt the owner's discovery layer, recomposing the catalog when it came along. */
 	#installDiscoveryLayer(layer: ModelRegistryDiscoveryLayer): void {
+		this.#startupCatalog = undefined;
 		this.#providerDiscoveryStates = new Map(layer.states.map(state => [state.provider, state]));
+		// A layer without the field (a partial one) keeps the providers installed before.
+		const gatewayMoved =
+			layer.gatewayProviders !== undefined && this.#installGatewayProviders(layer.gatewayProviders);
 		const catalog = layer.catalog;
-		if (!catalog) return;
+		if (!catalog) {
+			const reorder = layer.reorder;
+			if (reorder) {
+				const held = this.#runtimeDiscoveredModels;
+				this.#runtimeDiscoveredModels = Array.from(reorder, index => held[index]);
+			}
+			if (reorder || gatewayMoved) this.#recomposeMirrorCatalog();
+			return;
+		}
 		if (catalog.replacedCacheProviders.length > 0) {
 			const replaced = new Set(catalog.replacedCacheProviders);
 			for (const provider of replaced) {
@@ -1085,17 +1653,37 @@ export class ModelRegistry {
 		this.#runtimeAuthoritativeProviders = new Set(catalog.authoritativeProviders);
 		this.#catalogMetrics = new CatalogMetricsIndex(catalog.metricRows);
 		this.#catalogMetricRows = catalog.metricRows;
+		this.#recomposeMirrorCatalog();
+	}
+
+	/**
+	 * Mirror only: adopt the owner's gateway providers. Each provider that joined or left them
+	 * loaded its cached slice from the other row (`#resolveStartupModelCacheProviderId`), so that
+	 * slice and its authority are forgotten and read again before the catalog recomposes.
+	 * Returns whether any provider moved.
+	 */
+	#installGatewayProviders(providers: readonly string[]): boolean {
+		const installed = this.#mirroredGatewayProviders;
+		const next = new Set(providers);
+		let moved = false;
+		for (const providerId of new Set([...installed, ...next])) {
+			if (installed.has(providerId) === next.has(providerId)) continue;
+			moved = true;
+			this.#cachedStandardModelsByProvider.delete(providerId);
+			this.#cachedAuthoritativeProviders.delete(providerId);
+			if (STARTUP_MODEL_CACHE_PROVIDER_IDS.includes(providerId)) this.#pendingStandardCacheProviders.add(providerId);
+			this.#invalidateProviderModelCache(providerId);
+		}
+		this.#mirroredGatewayProviders = next;
+		return moved;
+	}
+
+	#recomposeMirrorCatalog(): void {
 		const recompose = this.#hasFullSnapshot;
-		this.#models = [];
-		this.#unprojectedModels = [];
-		this.#baseModels = [];
-		this.#hasFullSnapshot = false;
-		this.#internedStaticModels.clear();
-		this.#providerLookupSnapshots.clear();
+		this.#dropComposedCatalog();
 		// Like the owner after a discovery pass: a composed catalog is rebuilt as the update
 		// lands, not on the next session's model resolution.
 		if (recompose) this.#ensureFullSnapshot();
-		this.#notifyDiscoveryLanded();
 	}
 
 	/**
@@ -1111,7 +1699,103 @@ export class ModelRegistry {
 		// as a background reconcile, and must not spawn `!command` helpers.
 		this.#reloadStaticModelsForRefresh(options);
 		this.#dropExpiredSuppressedSelectors();
-		await this.#refreshRuntimeDiscoveries(strategy);
+		if (strategy !== "offline") this.#lastOnlineRefreshAt = Date.now();
+		const probes = strategy === "offline" ? undefined : this.#probeEndpointTypes();
+		await this.#refreshRuntimeDiscoveries(
+			strategy,
+			undefined,
+			undefined,
+			options?.refreshCommandCredentials === true,
+		);
+		// New detections re-type static overlays; discovered rows re-type at projection.
+		if (probes && (await probes)) this.#reloadStaticModels({ force: true, preserveRuntimeDiscovery: true });
+	}
+
+	/** Fingerprint every probe target without a fresh cached detection. */
+	#probeEndpointTypes(): Promise<boolean> {
+		this.#endpointProbePass ??= this.#runEndpointProbes().finally(() => {
+			this.#endpointProbePass = undefined;
+		});
+		return this.#endpointProbePass;
+	}
+
+	async #runEndpointProbes(): Promise<boolean> {
+		const pending: Promise<boolean>[] = [];
+		for (const targets of [this.#configEndpointProbes, this.#runtimeEndpointProbes]) {
+			for (const [provider, target] of targets) {
+				if (this.#isProviderDisabled(provider)) continue;
+				if (readEndpointTypeDetection(provider, target.baseUrl, this.#cacheDbPath)) continue;
+				pending.push(this.#probeEndpointType(provider, target));
+			}
+		}
+		if (pending.length === 0) return false;
+		return (await Promise.all(pending)).includes(true);
+	}
+
+	/** Probe one target with discovery's request auth and cache the outcome; resolves whether its type changed. */
+	async #probeEndpointType(provider: string, target: EndpointProbeTarget): Promise<boolean> {
+		try {
+			const headers: Record<string, string> = { ...(await resolveConfigHeaders(target.headers)) };
+			const apiKey = await this.getApiKeyForProvider(provider);
+			if (isDiscoveryBearerApiKey(apiKey)) headers.Authorization = `Bearer ${apiKey}`;
+			const detection = await probeEndpointType(this.#fetch, target.baseUrl, headers);
+			if (!detection) return false;
+			writeEndpointTypeDetection(provider, target.baseUrl, detection, this.#cacheDbPath);
+			if (detection.type === undefined) return false;
+			logger.debug("detected provider endpoint type", {
+				provider,
+				type: detection.type,
+				evidence: detection.evidence,
+			});
+			return this.#detectedEndpointTypes.get(provider) !== detection.type;
+		} catch (error) {
+			logger.debug("provider endpoint type probe failed", { provider, error: String(error) });
+			return false;
+		}
+	}
+
+	/**
+	 * Read every probe target's cached detection, then re-type the overlays of
+	 * those providers; static reloads call this so a mirror learns detections too.
+	 */
+	#loadDetectedEndpointTypes(): void {
+		this.#detectedEndpointTypes.clear();
+		for (const targets of [this.#configEndpointProbes, this.#runtimeEndpointProbes]) {
+			for (const [provider, target] of targets) {
+				const type = readEndpointTypeDetection(provider, target.baseUrl, this.#cacheDbPath)?.type;
+				if (type !== undefined) this.#detectedEndpointTypes.set(provider, type);
+			}
+		}
+		this.#customModelOverlays = this.#withDetectedEndpointTypes(
+			this.#customModelOverlays,
+			this.#configEndpointProbes,
+		);
+		this.#runtimeModelOverlays = this.#withDetectedEndpointTypes(
+			this.#runtimeModelOverlays,
+			this.#runtimeEndpointProbes,
+		);
+	}
+
+	#withDetectedEndpointTypes(
+		overlays: CustomModelOverlay[],
+		targets: ReadonlyMap<string, EndpointProbeTarget>,
+	): CustomModelOverlay[] {
+		if (targets.size === 0) return overlays;
+		let typed = overlays;
+		for (let index = 0; index < overlays.length; index++) {
+			const overlay = overlays[index];
+			const target = targets.get(overlay.provider);
+			if (!target) continue;
+			const providerType = resolveProviderEndpointType(
+				overlay.provider,
+				target.config,
+				this.#detectedEndpointTypes.get(overlay.provider),
+			);
+			if (overlay.providerType === providerType) continue;
+			if (typed === overlays) typed = overlays.slice();
+			typed[index] = { ...overlay, providerType };
+		}
+		return typed;
 	}
 
 	/**
@@ -1119,28 +1803,94 @@ export class ModelRegistry {
 	 *
 	 * The synchronous constructor cannot resolve credentials, so session startup
 	 * awaits this local-only, best-effort pass before validating model selectors.
+	 * An omitted scope loads every eligible provider; an empty scope does no work.
+	 * Only in-flight reads are shared: a later call must see cache rows written
+	 * by other registries or processes even when its auth/config hasn't changed.
 	 */
-	async hydrateCredentialScopedModelCaches(): Promise<void> {
-		if (this.#owner) return this.#owner.hydrateCredentialScopedModelCaches();
-		if (!this.#credentialScopedCacheHydration) {
-			const providerIds = new Set<string>();
-			for (const providerId of STARTUP_MODEL_CACHE_PROVIDER_IDS) {
-				if (isCredentialScopedModelCacheProvider(providerId)) providerIds.add(providerId);
+	hydrateCredentialScopedModelCaches(providers?: ReadonlySet<string>): Promise<void> {
+		return this.#hydrateCredentialScopedModelCaches(providers);
+	}
+
+	/**
+	 * Share successful offline cache reads within one launch, re-resolving the
+	 * current credential and manager options on every call. Do not retain this
+	 * callback for later sessions or explicitly requested refreshes.
+	 */
+	createStartupModelCacheHydrator(): HydrateStartupModelCaches {
+		const launch: StartupModelCacheLaunch = { hits: new Map(), inFlight: new Map() };
+		return providers => this.#hydrateCredentialScopedModelCaches(providers, launch);
+	}
+
+	async #hydrateCredentialScopedModelCaches(
+		providers?: ReadonlySet<string>,
+		launch?: StartupModelCacheLaunch,
+	): Promise<void> {
+		if (providers?.size === 0) return;
+		if (this.#owner) {
+			const owner = this.#owner;
+			return launch
+				? logger.time("hydrateCredentialScopedModelCaches", () =>
+						owner.hydrateCredentialScopedModelCaches(providers),
+					)
+				: owner.hydrateCredentialScopedModelCaches(providers);
+		}
+		const filter = providers && new Set(Array.from(providers, provider => provider.toLowerCase()));
+		const disabledProviders = getDisabledProviderIdsFromSettings(this.#settings);
+		const configuredDiscoveryProviders = new Set(this.#discoverableProviders.map(p => p.provider));
+		const pending = new Set<string>();
+		const hydrations = new Set<Promise<void>>();
+		// A plain call must not join a launch pass that may skip a model-cache read.
+		const inFlight = launch?.inFlight ?? this.#credentialScopedCacheHydrations;
+		for (const providerId of STARTUP_MODEL_CACHE_PROVIDER_IDS) {
+			if (filter && !filter.has(providerId)) continue;
+			if (!isCredentialScopedModelCacheProvider(providerId)) continue;
+			if (
+				disabledProviders.has(providerId) ||
+				configuredDiscoveryProviders.has(providerId) ||
+				(this.#runtimeProviderOverrides.get(providerId)?.transport ??
+					this.#providerOverrides.get(providerId)?.transport) === "pi-native"
+			) {
+				launch?.hits.delete(providerId);
+				continue;
 			}
-			this.#credentialScopedCacheHydration = this.#refreshRuntimeDiscoveries("offline", providerIds).catch(error => {
-				logger.debug("credential-scoped model cache hydration failed", {
-					error: error instanceof Error ? error.message : String(error),
+			const hydration = inFlight.get(providerId);
+			if (hydration) hydrations.add(hydration);
+			else pending.add(providerId);
+		}
+		if (pending.size > 0) {
+			const authPoll = this.#pollStartupCacheCredentials();
+			const refresh = () =>
+				authPoll.then(() =>
+					this.#refreshRuntimeDiscoveries("offline", pending, {
+						startup: launch && { launch, revision: this.#startupCacheRevision(), hits: [] },
+					}),
+				);
+			const hydration = (launch ? logger.time("hydrateCredentialScopedModelCaches", refresh) : refresh())
+				.catch(error => {
+					logger.debug("credential-scoped model cache hydration failed", {
+						error: error instanceof Error ? error.message : String(error),
+					});
+				})
+				.finally(() => {
+					for (const providerId of pending) inFlight.delete(providerId);
 				});
-			});
+			for (const providerId of pending) inFlight.set(providerId, hydration);
+			hydrations.add(hydration);
 		}
-		const hydration = this.#credentialScopedCacheHydration;
-		try {
-			await hydration;
-		} finally {
-			if (this.#credentialScopedCacheHydration === hydration) {
-				this.#credentialScopedCacheHydration = undefined;
-			}
-		}
+		if (hydrations.size > 0) await Promise.all(hydrations);
+	}
+
+	/** `peek` may be skipped for missing keys. Adopt external logins before checking the live pool. */
+	#pollStartupCacheCredentials(): Promise<boolean | undefined> {
+		return (this.#credentialScopedCacheAuthPoll ??= Promise.resolve()
+			.then(() => this.authStorage.credentials.poll())
+			.catch(error => {
+				logger.debug("External credential poll failed", { error: String(error) });
+				return undefined;
+			})
+			.finally(() => {
+				this.#credentialScopedCacheAuthPoll = undefined;
+			}));
 	}
 
 	/**
@@ -1158,7 +1908,7 @@ export class ModelRegistry {
 
 	async #runPolicyReapply(): Promise<void> {
 		try {
-			this.#lastStaticLoadMtime = null;
+			this.#lastStaticLoadMtime = undefined;
 			await this.refresh("offline");
 		} finally {
 			this.#policyReapply = undefined;
@@ -1173,15 +1923,40 @@ export class ModelRegistry {
 		this.#startBackgroundRefresh(() => this.refresh(strategy));
 	}
 
-	#startBackgroundRefresh(refresh: () => Promise<void>): void {
-		if (this.#backgroundRefresh) {
-			return;
-		}
+	/** Track the local CLI's deferred offline replay together with its normal background refresh. */
+	refreshInBackgroundAfterStartup(hydrateOffline: () => Promise<void>): void {
+		if (this.#owner) throw new Error("Deferred startup cache hydration belongs to the catalog owner");
+		this.#startBackgroundRefresh(() => this.refresh("online-if-uncached"), hydrateOffline);
+	}
+
+	/**
+	 * Runs `refresh` as the background refresh. Only a startup refresh (`settlesInitial`) settles
+	 * `awaitInitialBackgroundRefresh`: the session's one startup refinement waits on it, and a later
+	 * pass, such as the endpoint roster's periodic refresh, must not release it into a running session.
+	 */
+	#startBackgroundRefresh(
+		refresh: () => Promise<void>,
+		hydrateOffline?: () => Promise<void>,
+		settlesInitial = true,
+	): void {
+		const previousRefresh = this.#backgroundRefresh;
+		if (previousRefresh && !hydrateOffline) return;
 		// `refresh()` synchronously reloads static config, which can reset startup
 		// discovery states. Start it on a microtask so a caller can validate
 		// against the hydrated startup catalog right after kicking the refresh off.
-		const refreshPromise = Promise.resolve()
-			.then(refresh)
+		const refreshPromise = (previousRefresh ?? Promise.resolve())
+			.then(
+				hydrateOffline
+					? async () => {
+							try {
+								await hydrateOffline();
+							} catch (error) {
+								logger.debug("Deferred startup model cache hydration failed", { error: String(error) });
+							}
+							await refresh();
+						}
+					: refresh,
+			)
 			.catch(error => {
 				logger.warn("background model refresh failed", {
 					error: error instanceof Error ? error.message : String(error),
@@ -1190,8 +1965,8 @@ export class ModelRegistry {
 			.finally(() => {
 				if (this.#backgroundRefresh === refreshPromise) {
 					this.#backgroundRefresh = undefined;
+					if (settlesInitial) this.#markInitialRefreshSettled();
 				}
-				this.#markInitialRefreshSettled();
 			});
 		this.#backgroundRefresh = refreshPromise;
 	}
@@ -1227,16 +2002,28 @@ export class ModelRegistry {
 
 	/**
 	 * Catch the catalog up for a view that just read it, rebuilding only when it
-	 * is actually stale: waits out an in-flight background refresh, then runs an
-	 * offline {@link refresh} if models.yml changed on disk since the last load.
-	 * Resolves `true` when either may have changed the catalog (the view should
-	 * re-read it), `false` without any rebuild when the in-memory catalog is
-	 * already current. Rejects when the offline rebuild fails.
+	 * is actually stale: waits out an in-flight background refresh, then
+	 * re-runs discovery once the last online refresh is older than the
+	 * built-in discovery cache TTL (keeping {@link suppressSelector}
+	 * cooldowns; providers on a longer TTL replay rows another process
+	 * refreshed), or runs an offline {@link refresh} if models.yml
+	 * changed on disk since the last load. A registry that never refreshed
+	 * online stays offline. Resolves `true` when any of these may have changed
+	 * the catalog (the view should re-read it), `false` without any rebuild
+	 * when the in-memory catalog is already current. Rejects when the offline
+	 * rebuild fails.
 	 */
 	async refreshIfStale(): Promise<boolean> {
 		if (this.#owner) return this.#owner.refreshIfStale();
 		let changed = false;
 		if (this.#backgroundRefresh) {
+			await this.#backgroundRefresh;
+			changed = true;
+		}
+		if (this.#lastOnlineRefreshAt !== undefined && Date.now() - this.#lastOnlineRefreshAt >= DEFAULT_CACHE_TTL_MS) {
+			// Providers whose cache is still fresh (another process refreshed them)
+			// replay it; only expired ones fetch.
+			this.#startBackgroundRefresh(() => this.refresh("online-if-uncached"));
 			await this.#backgroundRefresh;
 			changed = true;
 		}
@@ -1296,7 +2083,12 @@ export class ModelRegistry {
 		// `!command` keys and headers for this provider.
 		this.#reloadStaticModelsForRefresh(options, providerId);
 		this.#dropExpiredSuppressedSelectors(providerId);
-		await this.#refreshRuntimeDiscoveries(strategy, new Set([providerId]));
+		await this.#refreshRuntimeDiscoveries(
+			strategy,
+			new Set([providerId]),
+			undefined,
+			options?.refreshCommandCredentials === true,
+		);
 		// #reloadStaticModels above may have rebuilt #models from static sources,
 		// dropping models previously discovered by OTHER runtime providers (their
 		// fetchDynamicModels results live only in #models + the SQLite cache, not
@@ -1312,10 +2104,10 @@ export class ModelRegistry {
 	}
 
 	/**
-	 * Refresh only named discovery providers (configured `models.yml` providers or
-	 * extension `fetchDynamicModels` managers). Unlike {@link refreshProvider},
-	 * this avoids a static reload and leaves unrelated runtime discovery alone.
-	 * Unknown ids have no effect.
+	 * Refresh only named discovery providers (built-in managers, configured
+	 * `models.yml` providers, or extension `fetchDynamicModels` managers). Unlike
+	 * {@link refreshProvider}, this avoids a static reload and leaves unrelated
+	 * runtime discovery alone. Unknown ids have no effect.
 	 */
 	async refreshDiscoverableProviders(
 		providerIds: Iterable<string>,
@@ -1325,6 +2117,45 @@ export class ModelRegistry {
 		const filter = new Set(providerIds);
 		if (filter.size === 0) return;
 		await this.#refreshRuntimeDiscoveries(strategy, filter);
+	}
+
+	/**
+	 * Re-run discovery for providers whose last attempt left them `unavailable`,
+	 * so a long-lived session recovers discovered models (Codex rosters, local
+	 * servers) after a startup failure instead of serving the bundled catalog
+	 * until restart. Views that list models (`^` mentions) call this as they
+	 * read the catalog. Single-flight and spaced by
+	 * {@link DISCOVERY_RETRY_INTERVAL_MS}; while the initial background refresh
+	 * runs it stands in for the retry.
+	 *
+	 * Returns the pass to wait for before re-reading the catalog, or `undefined`
+	 * when none is due. The pass never rejects.
+	 */
+	retryUnavailableDiscovery(): Promise<void> | undefined {
+		if (this.#discoveryRetry) return this.#discoveryRetry;
+		const now = Date.now();
+		if (now - this.#lastDiscoveryRetryAt < DISCOVERY_RETRY_INTERVAL_MS) return undefined;
+		const providers: string[] = [];
+		for (const state of this.#providerDiscoveryStates.values()) {
+			if (state.status === "unavailable") providers.push(state.provider);
+		}
+		if (providers.length === 0) return undefined;
+		this.#lastDiscoveryRetryAt = now;
+		const pass = this.isBackgroundRefreshPending()
+			? this.awaitBackgroundRefresh()
+			: this.refreshDiscoverableProviders(providers);
+		const retry = pass
+			.catch(error => {
+				logger.debug("model discovery retry failed", {
+					providers,
+					error: error instanceof Error ? error.message : String(error),
+				});
+			})
+			.finally(() => {
+				this.#discoveryRetry = undefined;
+			});
+		this.#discoveryRetry = retry;
+		return retry;
 	}
 
 	/**
@@ -1449,8 +2280,9 @@ export class ModelRegistry {
 	 * set without reloading static models, so dynamically-discovered models from
 	 * other providers are preserved. No-op when no runtime providers are registered.
 	 *
-	 * Drives the same SQLite model cache as built-in providers, so the default
-	 * `online-if-uncached` strategy fetches at most once per cache TTL (2 h).
+	 * Drives the same SQLite model cache as built-in providers, so under the default
+	 * `online-if-uncached` strategy a fresh authoritative roster is reused for the
+	 * cache TTL (2 h); a non-authoritative one is retried after five minutes.
 	 */
 	async refreshRuntimeProviders(strategy: ModelRefreshStrategy = "online-if-uncached"): Promise<void> {
 		if (this.#owner) return this.#owner.refreshRuntimeProviders(strategy);
@@ -1463,12 +2295,23 @@ export class ModelRegistry {
 	#reloadStaticModels(options?: { force?: boolean; preserveRuntimeDiscovery?: boolean }): void {
 		const currentMtime = this.#modelsConfigFile.getMtimeMs();
 		const staticConfigUnchanged = currentMtime === this.#lastStaticLoadMtime;
-		if (!options?.force && currentMtime !== null && staticConfigUnchanged) {
-			// Models config unchanged since last load; reloading would be redundant.
+		if (!options?.force && staticConfigUnchanged) {
+			// The loaded inputs still hold, but whole-catalog modifiers read live OAuth
+			// credentials (a login since the last composition, a rotated account).
+			// Recompose lazily so the next lookup reruns them, as a reload would.
+			if (this.#runtimeModelModifiers.size > 0) {
+				this.#dropComposedCatalog();
+				this.#recordMirrorChange({ kind: "invalidateProjections" });
+			}
 			return;
 		}
 		// Inside a runtime-change entry point the mirror replays the reload with the change itself.
 		if (this.#mirrorChangeDepth === 0) this.#recordMirrorChange({ kind: "reload" });
+		// A reload can move a provider onto, off or between gateways: its file key, address or key
+		// reference, or the environment its eligibility reads (`#supersedeGatewayOwners`).
+		const gatewayOwners = new Map<string, DiscoveryOwner>(
+			Object.keys(GATEWAY_PROVIDER_APIS).map(providerId => [providerId, this.#discoveryOwner(providerId)]),
+		);
 		let preservedRuntimeState:
 			| {
 					models: Model<Api>[];
@@ -1511,7 +2354,10 @@ export class ModelRegistry {
 		this.#configError = undefined;
 		this.#providerDiscoveryStates.clear();
 		this.#loadModels();
-		if (!preservedRuntimeState) return;
+		if (!preservedRuntimeState) {
+			this.#supersedeGatewayOwners(gatewayOwners);
+			return;
+		}
 
 		const preservedProviderIds = preservedRuntimeState.runtimeProviderIds;
 		const candidateProviderIds = new Set(preservedRuntimeState.models.map(model => model.provider));
@@ -1554,6 +2400,20 @@ export class ModelRegistry {
 		for (const [providerId, state] of preservedRuntimeState.discoveryStates) {
 			if (preservedProviderIds.has(providerId)) this.#providerDiscoveryStates.set(providerId, state);
 		}
+		this.#supersedeGatewayOwners(gatewayOwners);
+	}
+
+	/**
+	 * After a static load: each gateway-capable provider whose owner changed with a gateway on either
+	 * side moves to a new discovery generation, so a pass still running for the old owner asks and
+	 * lands nothing, and forgets the roster it held, the preserved one included, so the new owner's
+	 * row is read. A reload still leaves a change between two owners off a gateway alone.
+	 */
+	#supersedeGatewayOwners(before: ReadonlyMap<string, DiscoveryOwner>): void {
+		for (const [providerId, owner] of before) {
+			if (!owner.atGateway && !this.#atGateway(providerId)) continue;
+			if (this.#supersedeMovedDiscovery(providerId, owner)) this.#dropDiscoveredRoster(providerId);
+		}
 	}
 
 	/**
@@ -1574,6 +2434,28 @@ export class ModelRegistry {
 		return warnings;
 	}
 
+	#publishModelsFileWarnings(result: LoadResult<ModelsConfig>): void {
+		// The same cached load is what every registry in the process reads.
+		// Publish when that object changes, and replace the findings copied
+		// from the previous one: `omp models refresh` force-reparses before
+		// anything drains #configWarnings, and a second registry must still
+		// see the modality warning the first one already published.
+		if (result === this.#publishedModelsLoad) return;
+		this.#publishedModelsLoad = result;
+		if (this.#publishedModelsFileWarnings.length > 0) {
+			const published = new Set(this.#publishedModelsFileWarnings);
+			this.#configWarnings = this.#configWarnings.filter(warning => !published.has(warning));
+			this.#publishedModelsFileWarnings = [];
+		}
+		if (result.status !== "ok") return;
+		const prefix = `${this.#modelsConfigFile.path()}: `;
+		for (const warning of result.warnings) {
+			const message = `${prefix}${warning}`;
+			this.#publishedModelsFileWarnings.push(message);
+			this.#configWarnings.push(message);
+		}
+	}
+
 	#loadModels() {
 		this.#resetStaticComposition();
 		// Load custom config first (to know which providers to override).
@@ -1590,8 +2472,9 @@ export class ModelRegistry {
 		this.#keylessProviders = keylessProviders;
 		this.#discoverableProviders = discoverableProviders;
 		this.#customModelOverlays = customModels;
-		this.#providerOverrides = overrides;
+		this.#providerOverrides = this.#internProviderOverrides(overrides);
 		this.#modelOverrides = modelOverrides;
+		this.#gatewayEligibilitySnapshot = this.#readGatewayEligibility();
 
 		this.#addImplicitDiscoverableProviders(configuredProviders);
 		const configuredDiscoveryProviders = new Set(
@@ -1606,24 +2489,65 @@ export class ModelRegistry {
 		this.#cachedDiscoverableModels = logger.time("modelRegistry:loadDiscoverableModels", () =>
 			this.#applyHardcodedModelPolicies(this.#loadCachedDiscoverableModels()),
 		);
+		this.#loadDetectedEndpointTypes();
 		this.#lastStaticLoadMtime = this.#modelsConfigFile.getMtimeMs();
+		this.#syncLiteLLMUsage();
 	}
 
-	#resetStaticComposition(): void {
-		this.#compositionEpoch++;
+	/**
+	 * Swap each loaded provider override that reads the same as the previous
+	 * load's for that object: rows built under an override are memoized on its
+	 * identity, and a reload that left the entry alone must not rebuild them.
+	 */
+	#internProviderOverrides(overrides: Map<string, ProviderOverride>): Map<string, ProviderOverride> {
+		for (const [provider, override] of overrides) {
+			const previous = this.#loadedProviderOverrides.get(provider);
+			if (previous !== undefined && Bun.deepEquals(previous, override, true)) overrides.set(provider, previous);
+		}
+		this.#loadedProviderOverrides = new Map(overrides);
+		return overrides;
+	}
+
+	/**
+	 * Register LiteLLM budget usage for `litellm` and every `discovery.type: litellm`
+	 * provider not in `disabledProviders`. A mirror's owner already did this.
+	 */
+	#syncLiteLLMUsage(): void {
+		if (this.#owner) return;
+		const disabled = getDisabledProviderIdsFromSettings(this.#settings);
+		const providers = new Map<string, UsageProvider>();
+		for (const provider of [
+			"litellm",
+			...this.#discoverableProviders.filter(c => c.discovery.type === "litellm").map(c => c.provider),
+		]) {
+			if (!disabled.has(provider)) providers.set(provider, litellmUsageProvider);
+		}
+		this.authStorage.usage.replaceConfiguredProviders(providers);
+	}
+
+	/** Discard the composed catalog and its lookup memos; the next reader recomposes from the loaded inputs. */
+	#dropComposedCatalog(): void {
 		this.#models = [];
 		this.#unprojectedModels = [];
 		this.#baseModels = [];
 		this.#hasFullSnapshot = false;
+		this.#internedStaticModels.clear();
+		this.#providerLookupSnapshots.clear();
+	}
+
+	#resetStaticComposition(): void {
+		this.#compositionEpoch++;
+		this.#startupCatalog = undefined;
+		this.#dropComposedCatalog();
 		this.#cachedStandardModelsByProvider.clear();
 		this.#pendingStandardCacheProviders.clear();
 		this.#cachedAuthoritativeProviders.clear();
 		this.#replacedCacheProviders.clear();
 		this.#runtimeDiscoveredModels = [];
+		this.#landedPayloads.clear();
 		this.#runtimeAuthoritativeProviders.clear();
-		this.#internedStaticModels.clear();
-		this.#providerLookupSnapshots.clear();
 		this.#commandConfigsByProvider.clear();
+		this.#startupCacheResetEpoch++;
 	}
 
 	#knownStaticProviders(): string[] {
@@ -1655,6 +2579,14 @@ export class ModelRegistry {
 			}
 		}
 		this.#providerLookupSnapshots.delete(providerName);
+	}
+
+	/** A modifier runs only for a provider holding OAuth credentials; without one it cannot touch the catalog. */
+	#modelModifierCanApply(): boolean {
+		for (const providerName of this.#runtimeModelModifiers.keys()) {
+			if (this.authStorage.credentials.getOAuth(providerName)) return true;
+		}
+		return false;
 	}
 
 	/**
@@ -1737,39 +2669,225 @@ export class ModelRegistry {
 		logger.warn("extension model projection failed; serving unprojected catalog", { provider, error });
 	}
 
-	/**
-	 * Built-in and cached models, before runtime discoveries and every projection, with a slice unit
-	 * per built-in model, whose window policy resolves the rule cascade.
-	 */
+	/** Built-in and cached models, before runtime discoveries and every projection. */
 	*#cachedBaseModelSteps(providerFilter?: ReadonlySet<string>): Generator<void, Model<Api>[], undefined> {
-		const cachedStandardModels = this.#getCachedStandardModels(providerFilter);
+		const startup = providerFilter ? undefined : this.#startupCatalog;
 		yield;
-		const loadedBuiltInModels = yield* this.#builtInModelSteps(this.#providerOverrides, providerFilter);
-		let builtInModels = yield* this.#hardcodedModelPolicySteps(loadedBuiltInModels);
-		if (this.#cachedAuthoritativeProviders.size > 0) {
-			builtInModels = dropProviderModels(
-				builtInModels,
-				this.#dropsUnlistedChatRows(this.#cachedAuthoritativeProviders),
-				{ kind: "chat" },
-			);
-		}
-		yield;
-		const withCachedStandard = yield* this.#mergeResolvedModelSteps(builtInModels, cachedStandardModels);
+		const standard =
+			(startup && this.#startupStandardBase(startup, false)) ??
+			(yield* this.#standardBaseModelSteps(providerFilter));
 		return yield* this.#mergeResolvedModelSteps(
-			withCachedStandard,
+			standard,
 			selectProviderModels(this.#cachedDiscoverableModels, providerFilter),
 		);
 	}
 
-	/** The `#baseModels` stage: cached base models plus runtime discoveries. */
-	#composeBaseModels(providerFilter?: ReadonlySet<string>): Model<Api>[] {
-		return runToCompletion(this.#baseModelSteps(providerFilter));
+	#composeStandardBase(providerFilter?: ReadonlySet<string>): Model<Api>[] {
+		return runToCompletion(this.#standardBaseModelSteps(providerFilter));
 	}
 
-	*#baseModelSteps(providerFilter?: ReadonlySet<string>): Generator<void, Model<Api>[], undefined> {
-		let resolvedDefaults = yield* this.#cachedBaseModelSteps(providerFilter);
+	*#standardBaseModelSteps(providerFilter?: ReadonlySet<string>): Generator<void, Model<Api>[], undefined> {
+		const cachedStandardModels = this.#getCachedStandardModels(providerFilter);
+		const loaded = yield* this.#builtInModelSteps(this.#providerOverrides, providerFilter);
+		let bundled = yield* this.#hardcodedModelPolicySteps(loaded);
+		if (this.#cachedAuthoritativeProviders.size > 0) {
+			bundled = dropProviderModels(bundled, this.#dropsUnlistedChatRows(this.#cachedAuthoritativeProviders), {
+				kind: "chat",
+			});
+		}
+		return yield* this.#mergeResolvedModelSteps(bundled, cachedStandardModels);
+	}
+
+	/**
+	 * Keep lazy, provider-only lookups cheap. The constructor reads the descriptor;
+	 * the first full reader validates it and consumes the blob. All later runtime
+	 * projections/refreshes use the ordinary layers, not a saved final getAll().
+	 */
+	#startupStandardBase(startup: StartupCatalog, hitOnly: boolean): Model<Api>[] | undefined {
+		try {
+			if (hasRuntimeProviderRules() || this.#runtimeRegistrations.length) return undefined;
+			using _connection = retainModelCacheConnection(this.#cacheDbPath);
+			const namespaces = startup.providers.map(provider => this.#resolveStartupModelCacheProviderId(provider));
+			const now = Date.now();
+			const sources = staticCatalogSources(
+				namespaces.concat(
+					this.#discoverableProviders.map(config => this.#configuredDiscoveryCacheProviderId(config)),
+				),
+				STANDARD_MODEL_CACHE_TTL_MS,
+				now,
+				this.#cacheDbPath,
+			);
+			if (!sources) return undefined;
+			const policyInputs = this.#staticPolicyKey();
+			const disabled = getDisabledProviderIdsFromSettings(this.#settings);
+			const auth = startup.providers.map((provider, index) =>
+				this.#startupDiscoveryHasKey(provider, sources.members.has(namespaces[index]), disabled),
+			);
+			const inputs = [
+				"base-v1",
+				sources.identity,
+				`bundle-${getBundledCatalogHash()}`,
+				`config-${startup.configHash}`,
+				`settings-${Bun.hash(policyInputs).toString(36)}`,
+				`providers-${Bun.hash(JSON.stringify([startup.providers, auth])).toString(36)}`,
+			].join("/");
+			const observedMatch = () => {
+				if (
+					this.#startupCatalog !== startup ||
+					(startup.policyInputs !== undefined && startup.policyInputs !== policyInputs)
+				)
+					return false;
+				for (let index = 0; index < namespaces.length; index++) {
+					const observed = startup.observed.get(startup.providers[index]);
+					if (observed === undefined) continue;
+					if (observed !== `${namespaces[index]}:${sources.members.get(namespaces[index])}:${auth[index]}`)
+						return false;
+				}
+				return true;
+			};
+			const descriptor = startup.descriptor;
+			if (
+				descriptor?.inputs === inputs &&
+				descriptor.created_at <= now &&
+				now < descriptor.expires_at &&
+				observedMatch()
+			) {
+				const payload = readComposedCatalog(inputs, now, this.#cacheDbPath);
+				if (payload) {
+					const stored = decodeStaticBase(payload);
+					if (stored)
+						return this.#restoreStandardBase(
+							stored,
+							startup.providers,
+							namespaces,
+							sources.updatedAt,
+							observedMatch,
+						);
+				}
+			}
+			if (hitOnly) return undefined;
+			const rows = this.#composeStandardBase();
+			// Scoped readers may have observed older payloads. Never publish a mixed
+			// snapshot as if it came from the metadata we just read.
+			if (observedMatch()) this.#storeStandardBase(rows, startup, inputs);
+			return rows;
+		} finally {
+			if (!hitOnly) this.#startupCatalog = undefined;
+		}
+	}
+
+	#staticPolicyKey(): string {
+		const { extendedContext, compactionPoints } = this.#hardcodedPolicyInputs();
+		return JSON.stringify([
+			extendedContext,
+			compactionPoints,
+			[...getDisabledProviderIdsFromSettings(this.#settings)].sort(),
+		]);
+	}
+
+	#storeStandardBase(rows: Model<Api>[], startup: StartupCatalog, inputs: string): void {
+		// Never serialize transport-bearing/configured providers. An arbitrary header,
+		// request metadata field or custom base URL can contain credentials.
+		const live = new Set([...this.#providerOverrides.keys(), ...this.#modelOverrides.keys()]);
+		let expires = startup.nextPriceChange;
+		const inspect = (row: Model<Api>) => {
+			if (row.headers || row.resolveHeaders) live.add(row.provider);
+			expires = Math.min(expires, nextBuildPriceChange(row.cost, startup.startedAt));
+		};
+		for (const row of rows) inspect(row);
+		for (const models of this.#cachedStandardModelsByProvider.values()) for (const row of models) inspect(row);
+		if (expires <= Date.now()) return;
+		const cache = [...this.#cachedStandardModelsByProvider].filter(([provider]) => !live.has(provider));
+		const tiers = new Map<Model<Api>, ContextWindowTiers>();
+		const recordTiers = (model: Model<Api>) => {
+			const pair = this.#policyWindowTiers.get(model);
+			if (pair) tiers.set(model, pair);
+		};
+		for (const [, models] of cache) for (const model of models) recordTiers(model);
+		const stored: StoredStaticBase = {
+			cache,
+			rows: rows.map(model => {
+				if (live.has(model.provider)) return model.provider;
+				recordTiers(model);
+				return model;
+			}),
+			tiers: [...tiers],
+			authoritative: [...this.#cachedAuthoritativeProviders].filter(provider => !live.has(provider)),
+			states: startup.providers.flatMap(provider => {
+				const state = this.#providerDiscoveryStates.get(provider);
+				return !live.has(provider) && state ? [state] : [];
+			}),
+		};
+		try {
+			writeComposedCatalog(
+				inputs,
+				startup.startedAt,
+				expires,
+				serialize(stored, { binaryType: "nodebuffer" }),
+				this.#cacheDbPath,
+			);
+		} catch {
+			// A model supplied by an embedder may not be structured-cloneable.
+		}
+	}
+
+	#restoreStandardBase(
+		stored: StoredStaticBase,
+		providers: string[],
+		namespaces: string[],
+		updatedAt: Map<string, number>,
+		observedMatch: () => boolean,
+	): Model<Api>[] {
+		const live = new Set([...this.#providerOverrides.keys(), ...this.#modelOverrides.keys()]);
+		for (const row of stored.rows) if (typeof row === "string") live.add(row);
+		const byProvider = new Map<string, Model<Api>[]>();
+		for (const model of this.#composeStandardBase(live)) {
+			const group = byProvider.get(model.provider);
+			if (group) group.push(model);
+			else byProvider.set(model.provider, [model]);
+		}
+		if (!observedMatch()) return this.#composeStandardBase();
+		const offsets = new Map<string, number>();
+		const base: Model<Api>[] = [];
+		for (const row of stored.rows) {
+			if (typeof row !== "string") {
+				base.push(row);
+				continue;
+			}
+			const offset = offsets.get(row) ?? 0;
+			const model = byProvider.get(row)?.[offset];
+			if (!model) return this.#composeStandardBase();
+			base.push(model);
+			offsets.set(row, offset + 1);
+		}
+		for (const [provider, group] of byProvider) {
+			if (group.length !== offsets.get(provider)) return this.#composeStandardBase();
+		}
+		for (const [provider, models] of stored.cache) this.#cachedStandardModelsByProvider.set(provider, models);
+		for (const provider of providers) this.#pendingStandardCacheProviders.delete(provider);
+		for (const provider of stored.authoritative) this.#cachedAuthoritativeProviders.add(provider);
+		for (const [model, tiers] of stored.tiers) this.#policyWindowTiers.set(model, tiers);
+		for (const state of stored.states) {
+			if (state.fetchedAt !== undefined)
+				state.fetchedAt = updatedAt.get(namespaces[providers.indexOf(state.provider)]);
+			this.#providerDiscoveryStates.set(state.provider, state);
+		}
+		return base;
+	}
+
+	/** The `#baseModels` stage: cached base models plus runtime discoveries. */
+	#composeBaseModels(providerFilter?: ReadonlySet<string>, prewarmedStandard?: Model<Api>[]): Model<Api>[] {
+		return runToCompletion(this.#baseModelSteps(providerFilter, prewarmedStandard));
+	}
+
+	*#baseModelSteps(
+		providerFilter?: ReadonlySet<string>,
+		prewarmedStandard?: Model<Api>[],
+	): Generator<void, Model<Api>[], undefined> {
+		let resolvedDefaults = prewarmedStandard
+			? yield* this.#mergeResolvedModelSteps(prewarmedStandard, this.#cachedDiscoverableModels)
+			: yield* this.#cachedBaseModelSteps(providerFilter);
 		if (this.#runtimeAuthoritativeProviders.size > 0) {
-			yield;
 			resolvedDefaults = dropProviderModels(
 				resolvedDefaults,
 				this.#dropsUnlistedChatRows(this.#runtimeAuthoritativeProviders),
@@ -1788,16 +2906,23 @@ export class ModelRegistry {
 	 * projections. Referencing a projected or previously discovered row would
 	 * nest its header resolver one level deeper on every refresh.
 	 */
-	*#discoveryReferenceModelSteps(providerFilter: ReadonlySet<string>): Generator<void, Model<Api>[], undefined> {
-		const cachedBaseModels = yield* this.#cachedBaseModelSteps(providerFilter);
-		const withConfigModels = yield* this.#mergeCustomModelSteps(
-			cachedBaseModels,
+	#composeDiscoveryReferencePools(providerFilter: ReadonlySet<string>): Map<string, Model<Api>[]> {
+		return runToCompletion(this.#discoveryReferencePoolSteps(providerFilter));
+	}
+
+	*#discoveryReferencePoolSteps(
+		providerFilter: ReadonlySet<string>,
+	): Generator<void, Map<string, Model<Api>[]>, undefined> {
+		const cached = yield* this.#cachedBaseModelSteps(providerFilter);
+		const withCustom = yield* this.#mergeCustomModelSteps(
+			cached,
 			selectProviderModels(this.#customModelOverlays, providerFilter),
 		);
-		return yield* this.#mergeCustomModelSteps(
-			withConfigModels,
+		const rows = yield* this.#mergeCustomModelSteps(
+			withCustom,
 			selectProviderModels(this.#runtimeModelOverlays, providerFilter),
 		);
+		return groupModelCandidates(rows, "provider");
 	}
 
 	/** Applies custom overlays and every override projection to a `#baseModels` stage. */
@@ -1831,7 +2956,7 @@ export class ModelRegistry {
 	#composeStaticModels(providerFilter?: ReadonlySet<string>): Model<Api>[] {
 		// A modifier is a whole-catalog transform. Build and project the full catalog
 		// before narrowing a lazy lookup, matching getAll() followed by filtering.
-		const projectFullCatalog = providerFilter !== undefined && this.#runtimeModelModifiers.size > 0;
+		const projectFullCatalog = providerFilter !== undefined && this.#modelModifierCanApply();
 		const compositionFilter = projectFullCatalog ? undefined : providerFilter;
 		const unprojected = this.#projectBaseModels(this.#composeBaseModels(compositionFilter), compositionFilter);
 		const projected = this.#finalizeModels(this.#applyRuntimeModelModifiers(unprojected));
@@ -1839,9 +2964,9 @@ export class ModelRegistry {
 		return this.#internStaticModels(selected);
 	}
 
-	#ensureFullSnapshot(): Model<Api>[] {
+	#ensureFullSnapshot(prewarmedStandard?: Model<Api>[]): Model<Api>[] {
 		if (!this.#hasFullSnapshot) {
-			this.#baseModels = this.#composeBaseModels();
+			this.#baseModels = this.#composeBaseModels(undefined, prewarmedStandard);
 			this.#unprojectedModels = this.#projectBaseModels(this.#baseModels);
 			this.#models = this.#internStaticModels(
 				this.#finalizeModels(this.#applyRuntimeModelModifiers(this.#unprojectedModels)),
@@ -1853,46 +2978,45 @@ export class ModelRegistry {
 		return this.#models;
 	}
 
-	/**
-	 * Load built-in models, applying provider-level overrides only; per-model
-	 * overrides are applied later by #applyModelOverrides. One slice unit per
-	 * model that a provider override rebuilds: an override on a large catalog
-	 * rebuilds every model through the rule cascade.
-	 */
 	*#builtInModelSteps(
 		overrides: Map<string, ProviderOverride>,
 		providerFilter?: ReadonlySet<string>,
 	): Generator<void, Model<Api>[], undefined> {
+		const now = Date.now();
 		const out: Model<Api>[] = [];
 		for (const provider of getBundledProviders()) {
 			if (providerFilter && !providerFilter.has(provider)) continue;
-			let models = getBundledModels(provider as Parameters<typeof getBundledModels>[0]) as Model<Api>[];
+			const models = getBundledModels(provider as Parameters<typeof getBundledModels>[0]) as Model<Api>[];
 			const providerOverride = overrides.get(provider);
-			const listedOnly = listedOnlySeedIds(
-				provider,
-				this.#runtimeProviderOverrides.get(provider)?.baseUrl ?? providerOverride?.baseUrl,
-				this.#endpointApis(provider, providerOverride),
-			);
-			if (listedOnly) models = models.filter(model => !listedOnly.has(model.id));
 			if (!providerOverride) {
 				out.push(...models);
 				continue;
 			}
-			for (const m of models) {
+			for (const model of models) {
 				yield;
-				const withTransportOverride = this.#applyProviderTransportOverride(toModelSpec(m), providerOverride);
-				out.push(
-					buildModel({
-						...withTransportOverride,
-						compat: mergeCompat(m.compatConfig, providerOverride.compat),
-					} as ModelSpec<Api>),
-				);
+				out.push(this.#overriddenBuiltInModel(model, providerOverride, now));
 			}
 		}
 		return out;
 	}
 
-	/** Merge resolved models over a base, keeping a base model's limits where the replacement has none. */
+	/** `model`, a bundled row, rebuilt under its provider's models.yml override; memoized on the row. */
+	#overriddenBuiltInModel(model: Model<Api>, providerOverride: ProviderOverride, now: number): Model<Api> {
+		const ruleRevision = cascadeRulesRevision();
+		const memo = (model as TaggedModel)[kProviderOverrideBuild];
+		if (memo && memo.override === providerOverride && memo.ruleRevision === ruleRevision && now < memo.validUntil) {
+			return memo.built;
+		}
+		// Measured before the build: a card falling due mid-build expires the memo at once.
+		const validUntil = nextBuildPriceChange(model.cost, now);
+		const spec = toModelSpec(model);
+		this.#setProviderTransportOverride(spec, providerOverride);
+		spec.compat = mergeCompat(spec.compat, providerOverride.compat);
+		const built = buildModel(spec);
+		tagModel(model, kProviderOverrideBuild, { override: providerOverride, built, ruleRevision, validUntil });
+		return built;
+	}
+
 	*#mergeResolvedModelSteps(
 		baseModels: Model<Api>[],
 		replacementModels: Model<Api>[],
@@ -1911,13 +3035,17 @@ export class ModelRegistry {
 			) {
 				return replacementModel;
 			}
-			return {
+			// Same pair, same row: a recomposition hands it on unchanged.
+			const memo = (replacementModel as TaggedModel)[kCapacityMerge];
+			if (memo?.existing === existing) return memo.merged;
+			const merged: Model<Api> = {
 				...replacementModel,
 				contextWindow,
 				maxTokens,
 				omitMaxOutputTokens,
 				...(supportsTools !== undefined ? { supportsTools } : {}),
 			};
+			return tagModel(replacementModel, kCapacityMerge, { existing, merged }).merged;
 		});
 	}
 
@@ -1935,6 +3063,7 @@ export class ModelRegistry {
 							...existingModel,
 							id: customModel.id,
 							provider: customModel.provider,
+							providerType: customModel.providerType ?? existingModel.providerType,
 							api: customModel.api,
 							baseUrl: customModel.baseUrl,
 						},
@@ -1945,20 +3074,17 @@ export class ModelRegistry {
 			const override = this.#providerOverrides.get(model.provider);
 			// Custom composition already resolved headers and metadata. Reapply only
 			// the provider transport and its gateway URL, without rebuilding the model.
-			const merged = override?.transport
-				? this.#applyProviderTransportOverride(model, {
-						baseUrl: override.baseUrl,
-						transport: override.transport,
-					})
-				: model;
+			if (override?.transport) {
+				this.#setProviderTransportOverride(model, { baseUrl: override.baseUrl, transport: override.transport });
+			}
 			// An overlay that authors no window keeps the bundled row's window, so it
 			// keeps that row's policy tiers too; one that authors a window owns its own.
 			const inheritedTiers =
 				existingModel && customModel.contextWindow === undefined && customModel.maxContextWindow === undefined
 					? this.#policyWindowTiers.get(existingModel)
 					: undefined;
-			if (inheritedTiers) this.#policyWindowTiers.set(merged, inheritedTiers);
-			return merged;
+			if (inheritedTiers) this.#policyWindowTiers.set(model, inheritedTiers);
+			return model;
 		});
 	}
 
@@ -1981,6 +3107,21 @@ export class ModelRegistry {
 	}
 
 	/**
+	 * The authored seeds `providerId`'s current scope leaves at their vendor root while its
+	 * configured URL moves other APIs to another endpoint (`vendorSeedIds`). A scope change alone
+	 * does not change the cache key, so a row cached while that API went to the endpoint still
+	 * holds the endpoint's root: the bundled vendor row wins over it until a list lands.
+	 */
+	#vendorRootSeedIds(providerId: string): ReadonlySet<string> | undefined {
+		const providerOverride = this.#providerOverrides.get(providerId);
+		return vendorSeedIds(
+			providerId,
+			this.#runtimeProviderOverrides.get(providerId)?.baseUrl ?? providerOverride?.baseUrl,
+			this.#endpointApis(providerId, providerOverride),
+		);
+	}
+
+	/**
 	 * Credential-less cache namespace. Wrong for credential-scoped providers
 	 * (`isCredentialScopedModelCacheProvider`), whose discovery writes hash the
 	 * credential in; those load only through their model manager.
@@ -1989,14 +3130,18 @@ export class ModelRegistry {
 		// An extension that lists the provider itself reads the row its runtime model manager writes.
 		const runtimeCacheProviderId = this.#runtimeModelManagers.get(providerId)?.options.cacheProviderId;
 		if (runtimeCacheProviderId) return runtimeCacheProviderId;
+		const gateway = this.#piNativeGateway(providerId);
+		if (gateway) return resolvePiNativeModelCacheProviderId(providerId, gateway);
 		const baseUrl =
 			this.#runtimeProviderOverrides.get(providerId)?.baseUrl ??
 			this.#providerOverrides.get(providerId)?.baseUrl ??
 			(this.#hasFullSnapshot ? this.getProviderBaseUrl(providerId) : undefined);
 		const namespace = resolveModelCacheProviderId(providerId, { baseUrl });
+		// A gateway's list has its own row, which nothing but the gateway's manager writes or reads.
+		if (this.#atGateway(providerId)) return this.#gatewayRosterCacheProviderId(providerId, namespace);
 		return this.#takesRosterFromEndpoint(providerId)
 			? this.#endpointRosterCacheProviderId(providerId, namespace)
-			: namespace;
+			: this.#standardModelListCacheProviderId(providerId, baseUrl, namespace);
 	}
 
 	/**
@@ -2025,20 +3170,89 @@ export class ModelRegistry {
 	}
 
 	/**
+	 * Whether `providerId` lists its models at a LiteLLM gateway: a built-in `anthropic`,
+	 * `openai` or `google` entry of models config that sets `gateway: litellm` with a
+	 * `baseUrl` and an `apiKey`, at an address that is not its vendor's
+	 * (`#atRedirectedEndpoint`), with no runtime registration that changes its list, address
+	 * or key, and with an environment that sends its requests there
+	 * (`#gatewayEligibilitySnapshot`). Every other provider keeps its own discovery.
+	 *
+	 * A mirror takes its owner's answer (`#mirroredGatewayProviders`): the wire leaves an
+	 * extension's `discoverModels` hook on the owner, so a mirror cannot judge it, and its
+	 * cache row and picker scope must be the owner's.
+	 */
+	#atGateway(providerId: string): boolean {
+		if (this.#owner) return this.#mirroredGatewayProviders.has(providerId);
+		const config = this.#providerOverrides.get(providerId);
+		return (
+			config?.gateway === "litellm" &&
+			config.baseUrl !== undefined &&
+			config.apiKey !== undefined &&
+			gatewayProviderApi(providerId) !== undefined &&
+			!this.#runtimeModelManagers.has(providerId) &&
+			!this.#runtimeDiscoveries.has(providerId) &&
+			!this.#runtimeProviderApiKeys.has(providerId) &&
+			!this.#independentRuntimeRoutes.has(providerId) &&
+			this.#gatewayEligibilitySnapshot.has(providerId) &&
+			this.#atRedirectedEndpoint(providerId)
+		);
+	}
+
+	/**
+	 * The gateway-capable providers whose environment sends their requests to their configured
+	 * address: Anthropic outside Foundry mode (Foundry's requests carry its client certificate,
+	 * also at the same address), and OpenAI where `OPENAI_BASE_URL` leaves that address alone.
+	 */
+	#readGatewayEligibility(): ReadonlySet<string> {
+		const eligible = new Set<string>();
+		for (const providerId of Object.keys(GATEWAY_PROVIDER_APIS)) {
+			const baseUrl = this.#providerOverrides.get(providerId)?.baseUrl;
+			if (baseUrl === undefined) continue;
+			if (providerId === "anthropic" && foundryBaseUrlFromEnv() !== undefined) continue;
+			if (providerId === "openai" && resolveOpenAIVendorBaseUrl(providerId, baseUrl) !== baseUrl) continue;
+			eligible.add(providerId);
+		}
+		return eligible;
+	}
+
+	/**
 	 * Cache namespace of a provider that takes its roster from its endpoint. Its
 	 * discovery is authoritative, so a fresh roster answers for the whole cache
 	 * lifetime without a new request; the namespace therefore follows the
 	 * endpoint and its configured key and never answers for the vendor or for
-	 * another endpoint. `v2`: a stored list holds only what the endpoint listed,
-	 * of every kind.
+	 * another endpoint. `v3`: a stored list holds only what the endpoint listed
+	 * to the configured key, of every kind. A list a runtime key fetched is never
+	 * stored (`#createDescriptorModelManagerOptions`), and a `v2` row, which an
+	 * earlier build could write with one, is never read.
 	 */
 	#endpointRosterCacheProviderId(providerId: string, namespace: string): string {
+		// A Google row's root follows the scope (`fetchGeminiModels`' `apis`), so a scope change reads none
+		// of the rows an earlier scope stored.
+		const apis =
+			providerId === "google" ? this.#endpointApis(providerId, this.#providerOverrides.get(providerId)) : undefined;
+		const tag = apis === undefined ? "endpoint-v3" : `endpoint-v3:apis=${[...apis].sort().join(",")}`;
+		const baseUrl =
+			this.#runtimeProviderOverrides.get(providerId)?.baseUrl ??
+			this.#providerOverrides.get(providerId)?.baseUrl ??
+			"";
+		return this.#endpointScopedCacheProviderId(
+			this.#standardModelListCacheProviderId(providerId, baseUrl, namespace),
+			tag,
+			baseUrl,
+			providerId,
+		);
+	}
+
+	/**
+	 * Cache namespace of a provider at a LiteLLM gateway (`#atGateway`): the gateway's own
+	 * chat list for the configured key, a row apart from the endpoint's (`endpoint-v3`), so
+	 * neither path ever reads what the other wrote.
+	 */
+	#gatewayRosterCacheProviderId(providerId: string, namespace: string): string {
 		return this.#endpointScopedCacheProviderId(
 			namespace,
-			"endpoint-v2",
-			this.#runtimeProviderOverrides.get(providerId)?.baseUrl ??
-				this.#providerOverrides.get(providerId)?.baseUrl ??
-				"",
+			"gateway-litellm-v1",
+			this.#providerOverrides.get(providerId)?.baseUrl ?? "",
 			providerId,
 		);
 	}
@@ -2077,8 +3291,13 @@ export class ModelRegistry {
 	 * Ids offered by a provider that takes its roster from its endpoint, of every
 	 * kind: the ids its endpoint listed in the discovery pass or fresh cache that
 	 * made it authoritative, plus every model that models config or an extension
-	 * declares for it. Undefined while no such answer stands, so the catalog is
-	 * offered.
+	 * declares for it. An id listed under the provider's own prefix
+	 * (`openai/gpt-5.6-terra`) also offers the catalog's row of its bare id beside
+	 * the listing's own row: roles, agent files, fallback steps and `set_model` look
+	 * a name up among the offered rows, and without that row the exact name
+	 * `openai/gpt-5.6-terra` would read as the listing's id, which has no price.
+	 * Undefined while no such answer stands, or while a runtime key is in use away
+	 * from a gateway, so the catalog is offered.
 	 */
 	#endpointRoster(providerId: string): ReadonlySet<string> | undefined {
 		const listed = this.#runtimeAuthoritativeProviders.has(providerId)
@@ -2087,11 +3306,27 @@ export class ModelRegistry {
 				? this.#cachedStandardModelsByProvider.get(providerId)
 				: undefined;
 		if (!listed || !this.#takesRosterFromEndpoint(providerId)) return undefined;
+		// The roster is the configured key's list, which says nothing of what a runtime key (`--api-key`)
+		// reaches, and a runtime key's own list is never a roster (`#createDescriptorModelManagerOptions`).
+		// A gateway's list always asks with the configured key.
+		if (!this.#atGateway(providerId) && this.#runtimeKeyInUse(providerId)) return undefined;
 		const ids = new Set<string>();
-		for (const rows of [listed, this.#customModelOverlays, this.#runtimeModelOverlays]) {
+		for (const row of listed) {
+			if (row.provider === providerId) ids.add(row.id).add(providerLocalId(providerId, row.id));
+		}
+		for (const rows of [this.#customModelOverlays, this.#runtimeModelOverlays]) {
 			for (const row of rows) if (row.provider === providerId) ids.add(row.id);
 		}
 		return ids;
+	}
+
+	/**
+	 * Whether a key selected for `providerId` now is a runtime key (`keys.setRuntime`, `--api-key`).
+	 * An empty override is none: `currentSource`, unlike `source`, counts only an override that a
+	 * selection takes. A worker reads the owner's answer.
+	 */
+	#runtimeKeyInUse(providerId: string): boolean {
+		return this.authStorage.keys.currentSource(providerId)?.kind === "runtime";
 	}
 
 	/**
@@ -2099,8 +3334,10 @@ export class ModelRegistry {
 	 * an endpoint roster does not hold: the endpoint's list is the authority for
 	 * every kind it serves. A row of an API that an override scoped to other APIs
 	 * (`baseUrlApis`) leaves at its own root is not sent there, so that list does
-	 * not decide it. Undefined when it would keep every row. Build it after the
-	 * composition it filters, which loads the cached rosters it reads.
+	 * not decide it; a gateway's list (`#atGateway`, the decision that also chose
+	 * the row it came from) decides every row of its provider. Undefined when it
+	 * would keep every row. Build it after the composition it filters, which loads
+	 * the cached rosters it reads.
 	 */
 	#createAvailabilityFilter(kind: ModelKind | "all"): ((model: Model<Api>) => boolean) | undefined {
 		let found: Map<string, { roster: ReadonlySet<string>; apis: readonly Api[] | undefined }> | undefined;
@@ -2108,7 +3345,9 @@ export class ModelRegistry {
 			for (const providerId of overrides.keys()) {
 				const roster = this.#endpointRoster(providerId);
 				if (!roster) continue;
-				const apis = this.#endpointApis(providerId, this.#providerOverrides.get(providerId));
+				const apis = this.#atGateway(providerId)
+					? undefined
+					: this.#endpointApis(providerId, this.#providerOverrides.get(providerId));
 				(found ??= new Map()).set(providerId, { roster, apis });
 			}
 		}
@@ -2125,10 +3364,40 @@ export class ModelRegistry {
 		};
 	}
 
-	/** Explicit discovery wins over extensions; inferred vendor discovery does not. */
+	/**
+	 * Explicit discovery wins over extensions; inferred vendor discovery does not, and it yields to a
+	 * runtime registration that moves the provider to another address (`#vendorEntryMoved`). A
+	 * registration that only sets the key keeps it: the entry then lists its own address with that key,
+	 * as its model requests do.
+	 */
 	#activeConfiguredDiscoveries(): DiscoveryProviderConfig[] {
 		return this.#discoverableProviders.filter(
-			provider => !provider.vendorProtocol || !this.#runtimeModelManagers.has(provider.provider),
+			provider =>
+				!provider.vendorProtocol ||
+				(!this.#vendorEntryMoved(provider) && !this.#runtimeModelManagers.has(provider.provider)),
+		);
+	}
+
+	/**
+	 * Whether a runtime registration moved a vendor-protocol entry away from its models.yml address. Its
+	 * list asks that address with the provider's current key, so after such a move it would send the
+	 * registration's key to the old address.
+	 */
+	#vendorEntryMoved(provider: DiscoveryProviderConfig): boolean {
+		const runtimeAddress = this.#runtimeProviderOverrides.get(provider.provider)?.baseUrl;
+		return (
+			provider.vendorProtocol !== undefined &&
+			runtimeAddress !== undefined &&
+			endpointAddress(runtimeAddress) !== endpointAddress(provider.baseUrl ?? "")
+		);
+	}
+
+	/** The key a provider's list asks with as configured: a runtime registration's, else models.yml's. */
+	#configuredApiKey(providerId: string): string {
+		return (
+			this.#runtimeProviderApiKeys.get(providerId)?.keyConfig ??
+			this.#providerOverrides.get(providerId)?.apiKey ??
+			""
 		);
 	}
 
@@ -2147,9 +3416,9 @@ export class ModelRegistry {
 	}
 
 	/**
-	 * Ask every endpoint roster again one period after this online pass, so a
-	 * running session follows its endpoints' lists and descriptions without a
-	 * restart. Each online pass re-arms the timer; it never holds the process open.
+	 * Ask every endpoint roster again one period after this online pass, so the
+	 * next model pick, and the next session, see what each endpoint lists now.
+	 * Each online pass re-arms the timer; it never holds the process open.
 	 */
 	#scheduleEndpointRosterRefresh(): void {
 		clearTimeout(this.#endpointRosterRefreshTimer);
@@ -2160,205 +3429,263 @@ export class ModelRegistry {
 			// Read when it fires: the configuration may have moved since.
 			const providers = this.#endpointRosterProviders();
 			if (providers.length > 0) {
-				this.#startBackgroundRefresh(() => this.refreshDiscoverableProviders(providers, "online"));
+				// Not a startup refresh: it must not release the session's startup refinement (`settlesInitial`).
+				this.#startBackgroundRefresh(
+					() => this.refreshDiscoverableProviders(providers, "online"),
+					undefined,
+					false,
+				);
 			}
 		}, ENDPOINT_ROSTER_CACHE_TTL_MS);
 		this.#endpointRosterRefreshTimer.unref();
 	}
 
+	/**
+	 * Arm the endpoint-roster refresh when an online pass has run and none is pending:
+	 * after a reload or a registration adds the first roster. A pending refresh keeps its
+	 * deadline. A mirror runs no discovery.
+	 */
 	#resumeEndpointRosterRefresh(): void {
 		if (this.#owner || !this.#onlineDiscoverySeen || this.#endpointRosterRefreshTimer) return;
 		this.#scheduleEndpointRosterRefresh();
 	}
 
 	/**
-	 * Call `listener` after each discovery pass lands in this catalog (on a
-	 * mirror, after each owner's pass it applies), so a holder of a model can
-	 * re-read its description. Returns the unsubscribe function.
+	 * The auth gateway `providerId` rides under `transport: "pi-native"`, with its
+	 * configured (unresolved) bearer; undefined for a provider called directly.
 	 */
-	onDiscoveryLanded(listener: () => void): () => void {
-		this.#discoveryLandedListeners.add(listener);
-		return () => {
-			this.#discoveryLandedListeners.delete(listener);
-		};
+	#piNativeGateway(providerId: string): { baseUrl: string; apiKey?: string } | undefined {
+		const runtime = this.#runtimeProviderOverrides.get(providerId);
+		const config = this.#providerOverrides.get(providerId);
+		if ((runtime?.transport ?? config?.transport) !== "pi-native") return undefined;
+		const baseUrl = runtime?.baseUrl ?? config?.baseUrl;
+		return baseUrl
+			? { baseUrl, apiKey: this.#runtimeProviderApiKeys.get(providerId)?.keyConfig ?? config?.apiKey }
+			: undefined;
 	}
 
-	#notifyDiscoveryLanded(): void {
-		for (const listener of this.#discoveryLandedListeners) {
-			try {
-				listener();
-			} catch (error) {
-				logger.warn("model registry discovery listener failed", {
-					error: error instanceof Error ? error.message : String(error),
+	/** Only probe auth when it contributes to a startup discovery state, not for every cache hit. */
+	#startupDiscoveryHasKey(provider: string, cached: boolean, disabled: ReadonlySet<string>): boolean {
+		return (
+			!disabled.has(provider) &&
+			(SPECIAL_MODEL_MANAGER_PROVIDER_ID_LOOKUP[provider] === true ||
+				(!cached &&
+					MODELS_DEV_CATALOG_PROVIDER_ID_LOOKUP[provider] !== true &&
+					BUILT_IN_MODEL_MANAGER_PROVIDER_IDS[provider] === true)) &&
+			this.authStorage.keys.source(provider) !== undefined
+		);
+	}
+
+	#loadCachedStandardProviderModels(providerIds: readonly string[]): CachedStandardLoad {
+		const loaded = runToCompletion(this.#cachedStandardModelSteps(providerIds));
+		for (const [provider, state] of loaded.states) this.#providerDiscoveryStates.set(provider, state);
+		return loaded;
+	}
+
+	*#cachedStandardModelSteps(
+		providerIds: readonly string[],
+		caches?: ReadonlyMap<string, CacheEntry<Api>>,
+	): Generator<void, CachedStandardLoad, undefined> {
+		const states = new Map<string, ProviderDiscoveryState>();
+		const modelsByProvider = new Map<string, Model<Api>[]>();
+		const authoritativeProviders = new Set<string>();
+		const disabledProviders = getDisabledProviderIdsFromSettings(this.#settings);
+		using _cacheConnection = retainModelCacheConnection(this.#cacheDbPath);
+		const startup = this.#startupCatalog;
+		if (startup) {
+			const policy = this.#staticPolicyKey();
+			if (startup.policyInputs !== undefined && startup.policyInputs !== policy) this.#startupCatalog = undefined;
+			else startup.policyInputs = policy;
+		}
+		const namespaces = providerIds.map(id => this.#resolveStartupModelCacheProviderId(id));
+		caches ??= readModelCaches<Api>(namespaces, STANDARD_MODEL_CACHE_TTL_MS, Date.now, this.#cacheDbPath);
+		for (const [index, providerId] of providerIds.entries()) {
+			yield;
+			const cacheProviderId = namespaces[index];
+			const cache = caches.get(cacheProviderId);
+			const hasKey = this.#startupDiscoveryHasKey(providerId, cache !== undefined, disabledProviders);
+			if (startup) {
+				for (const model of cache?.models ?? []) {
+					if (model.cost.timeBased?.effectiveRates?.length) {
+						startup.nextPriceChange = Math.min(
+							startup.nextPriceChange,
+							nextBuildPriceChange(model.cost, startup.startedAt),
+						);
+					}
+				}
+				const member = cache ? `${cache.payloadIdentity}:${cache.authoritative}:${cache.fresh}` : undefined;
+				startup.observed.set(providerId, `${cacheProviderId}:${member}:${hasKey}`);
+			}
+			const sharedCatalogProvider = MODELS_DEV_CATALOG_PROVIDER_ID_LOOKUP[providerId] === true;
+			// A pi-native provider's cache holds its gateway's authoritative roster
+			// (`piNativeModelManagerOptions`), and a redirected endpoint's cache its own
+			// (`#collectBuiltInModelManagerOptions`), never an additive models.dev layer.
+			const piNativeGateway = this.#piNativeGateway(providerId) !== undefined;
+			const additiveSharedCatalogProvider =
+				!piNativeGateway &&
+				!this.#takesRosterFromEndpoint(providerId) &&
+				ADDITIVE_MODELS_DEV_CATALOG_PROVIDER_ID_LOOKUP[providerId] === true;
+			// An enabled, authenticated special provider runs its own discovery after startup.
+			const specialDiscovery =
+				SPECIAL_MODEL_MANAGER_PROVIDER_ID_LOOKUP[providerId] === true &&
+				!disabledProviders.has(providerId) &&
+				hasKey;
+			if (!cache) {
+				const descriptor = PROVIDER_DESCRIPTORS.find(candidate => candidate.providerId === providerId);
+				const discoveryExpected =
+					!disabledProviders.has(providerId) &&
+					(sharedCatalogProvider ||
+						(descriptor !== undefined &&
+							(hasKey || descriptor.allowUnauthenticated === true || this.#keylessProviders.has(providerId))) ||
+						specialDiscovery);
+				if (discoveryExpected && !this.#providerDiscoveryStates.has(providerId)) {
+					states.set(providerId, {
+						provider: providerId,
+						status: "idle",
+						optional: false,
+						stale: false,
+						source: "bundled",
+						models: [],
+					});
+				}
+				continue;
+			}
+			// A redirected endpoint's last listed roster stands, however old, until the
+			// endpoint answers again (`ModelResolutionResult.retainedRoster`).
+			if (
+				this.#takesRosterFromEndpoint(providerId) ? cache.payloadAuthoritative : cache.fresh && cache.authoritative
+			) {
+				authoritativeProviders.add(providerId);
+			}
+			// The model cache never persists request headers (#5780): restore
+			// them from the bundled static catalog, and drop cached rows whose
+			// headers cannot be rebuilt so the bundled fallback (which still
+			// carries its headers) wins the startup merge instead of a cached
+			// model with required transport headers missing.
+			const omittedHeaderIds = new Set(cache.headerOmittedModelIds);
+			const unrestorableHeaderIds = new Set(cache.unrestorableHeaderModelIds);
+			const bundledModels =
+				omittedHeaderIds.size > 0 || sharedCatalogProvider ? getBundledModelSlice(providerId) : undefined;
+			// A seed an API-scoped override leaves at its vendor root takes its bundled row.
+			const vendorRootSeeds = this.#vendorRootSeedIds(providerId);
+			// Mirror the writer's cache policy: a direct shared-catalog manager
+			// layers the catalog additively (`#collectBuiltInModelManagerOptions`),
+			// authoritative or not; a pi-native gateway manager is authoritative
+			// without a models.dev layer. Only compute the bundled fingerprint for
+			// shared-catalog providers (not header-only restoration, which never reads it).
+			const bundledFingerprint =
+				sharedCatalogProvider && bundledModels
+					? yield* fingerprintStaticModelsSteps(bundledModels, {
+							authoritative: !additiveSharedCatalogProvider,
+							additive: !piNativeGateway,
+						})
+					: undefined;
+			// A matching cache may contain provider-endpoint overrides. Strip
+			// same-id rows only across a bundled-catalog upgrade, where the
+			// additive shared catalog must not replace the new bundled metadata.
+			const additiveCacheStaticMismatch =
+				additiveSharedCatalogProvider &&
+				bundledFingerprint !== undefined &&
+				cache.staticFingerprint !== bundledFingerprint &&
+				!cache.staticFingerprint.startsWith(`${bundledFingerprint}:drop:`);
+			const bundledById =
+				bundledModels && (omittedHeaderIds.size > 0 || additiveSharedCatalogProvider)
+					? new Map(bundledModels.map(bundledModel => [bundledModel.id, bundledModel]))
+					: undefined;
+			const models: Model<Api>[] = [];
+			for (const cachedModel of cache.models) {
+				yield;
+				// A seed whose API this provider's scope no longer sends to the endpoint is served at its
+				// vendor root, while its cached row still holds the endpoint's: the bundled row wins.
+				if (vendorRootSeeds?.has(cachedModel.id)) continue;
+				// Shared catalog rows can be projected under another provider id.
+				// That changes policy inputs, so only this projection is rebuilt;
+				// same-provider materialized cache rows stay on the zero-build path.
+				const model =
+					cachedModel.provider === providerId
+						? cachedModel
+						: buildModel({ ...toModelSpec(cachedModel), provider: providerId });
+				if (additiveCacheStaticMismatch && bundledById?.has(model.id)) continue;
+				if (!omittedHeaderIds.has(model.id)) {
+					models.push(model);
+					continue;
+				}
+				// Current unrestorable markers prove that neither same-id nor
+				// request-model bundled headers matched the live model. Only markers
+				// from the old id-only writer may recover through `requestModelId`.
+				const unrestorable = unrestorableHeaderIds.has(model.id);
+				const bundledHeaders = (
+					unrestorable
+						? cache.legacyHeaderRestoreMarkers && model.requestModelId
+							? bundledById?.get(model.requestModelId)
+							: undefined
+						: (bundledById?.get(model.id) ??
+							(model.requestModelId ? bundledById?.get(model.requestModelId) : undefined))
+				)?.headers;
+				if (!bundledHeaders) continue;
+				models.push({ ...model, headers: bundledHeaders });
+			}
+			const providerOverride = this.#providerOverrides.get(providerId);
+			let withCompat = models;
+			if (providerOverride) {
+				withCompat = [];
+				for (const model of models) {
+					yield;
+					const spec = toModelSpec(model);
+					this.#setProviderTransportOverride(spec, providerOverride);
+					spec.compat = mergeCompat(spec.compat, providerOverride.compat);
+					withCompat.push(buildModel(spec));
+				}
+			}
+			const resolved = this.#applyProviderModelOverrides(providerId, withCompat);
+			const cachedModels = yield* this.#hardcodedModelPolicySteps(resolved);
+			modelsByProvider.set(providerId, cachedModels);
+			if (sharedCatalogProvider) {
+				let cacheContributed: boolean;
+				if (additiveSharedCatalogProvider) {
+					cacheContributed = cachedModels.some(model => bundledById?.has(model.id) !== true);
+				} else {
+					const cacheMatchesBundledFingerprint =
+						bundledFingerprint !== undefined &&
+						(cache.staticFingerprint === bundledFingerprint ||
+							cache.staticFingerprint.startsWith(`${bundledFingerprint}:drop:`));
+					const cachedSnapshotMatchesBundled =
+						cacheMatchesBundledFingerprint &&
+						bundledModels !== undefined &&
+						cache.models.length === bundledModels.length &&
+						(yield* fingerprintStaticModelsSteps(cache.models)) ===
+							(yield* fingerprintStaticModelsSteps(bundledModels));
+					cacheContributed = !(cacheMatchesBundledFingerprint && cachedSnapshotMatchesBundled);
+				}
+				// A redirected endpoint's list goes stale after its own, shorter period.
+				const fresh = this.#takesRosterFromEndpoint(providerId)
+					? Date.now() - cache.updatedAt <= ENDPOINT_ROSTER_CACHE_TTL_MS
+					: cache.fresh;
+				const stale = !fresh || !cache.authoritative;
+				states.set(providerId, {
+					provider: providerId,
+					status: cacheContributed ? "cached" : stale ? "unavailable" : "idle",
+					optional: false,
+					stale,
+					...(cacheContributed ? { fetchedAt: cache.updatedAt } : {}),
+					source: cacheContributed ? "cache" : "bundled",
+					models: cachedModels.map(model => model.id),
+				});
+			} else if (specialDiscovery && !this.#providerDiscoveryStates.has(providerId)) {
+				const hasCachedModels = cachedModels.length > 0;
+				const stale = !cache.fresh || !cache.authoritative || !hasCachedModels;
+				states.set(providerId, {
+					provider: providerId,
+					status: hasCachedModels ? "cached" : "unavailable",
+					optional: false,
+					stale,
+					...(hasCachedModels ? { fetchedAt: cache.updatedAt } : {}),
+					source: hasCachedModels ? "cache" : "bundled",
+					models: cachedModels.map(model => model.id),
 				});
 			}
 		}
-	}
-
-	/**
-	 * Reads one built-in provider's cached catalog slice. Each `yield` ends a
-	 * unit for {@link #loadCachedStandardModelsInSlices}: a slice holds up to
-	 * thousands of models, and each model's context-window policy resolves the
-	 * rule cascade.
-	 */
-	*#cachedStandardProviderSteps(providerId: string): Generator<void, CachedStandardProviderSlice, undefined> {
-		const cacheProviderId = this.#resolveStartupModelCacheProviderId(providerId);
-		const cache = yield* readModelCacheSteps<Api>(cacheProviderId, 24 * 60 * 60 * 1000, Date.now, this.#cacheDbPath);
-		const sharedCatalogProvider = MODELS_DEV_CATALOG_PROVIDER_ID_LOOKUP[providerId] === true;
-		// A redirected endpoint's cache holds its authoritative roster over the
-		// additive layer (`#collectBuiltInModelManagerOptions`).
-		const additiveSharedCatalogProvider =
-			!this.#takesRosterFromEndpoint(providerId) &&
-			ADDITIVE_MODELS_DEV_CATALOG_PROVIDER_ID_LOOKUP[providerId] === true;
-		if (!cache) {
-			const descriptor = PROVIDER_DESCRIPTORS.find(candidate => candidate.providerId === providerId);
-			const discoveryExpected =
-				sharedCatalogProvider ||
-				(descriptor !== undefined &&
-					(this.authStorage.keys.source(providerId) !== undefined ||
-						descriptor.allowUnauthenticated === true ||
-						this.#keylessProviders.has(providerId)));
-			return {
-				authoritativeFresh: false,
-				discoveryState: discoveryExpected
-					? { provider: providerId, status: "idle", optional: false, stale: false, source: "bundled", models: [] }
-					: undefined,
-			};
-		}
-		yield;
-		// The model cache never persists request headers (#5780): restore
-		// them from the bundled static catalog, and drop cached rows whose
-		// headers cannot be rebuilt so the bundled fallback (which still
-		// carries its headers) wins the startup merge instead of a cached
-		// model with required transport headers missing.
-		const omittedHeaderIds = new Set(cache.headerOmittedModelIds);
-		const unrestorableHeaderIds = new Set(cache.unrestorableHeaderModelIds);
-		const bundledModels =
-			omittedHeaderIds.size > 0 || sharedCatalogProvider
-				? (getBundledModels(providerId as Parameters<typeof getBundledModels>[0]) as Model<Api>[])
-				: undefined;
-		const listedOnly = listedOnlySeedIds(
-			providerId,
-			this.#descriptorBaseUrl(providerId),
-			this.#endpointApis(providerId, this.#providerOverrides.get(providerId)),
-		);
-		const incompatibleSeeds = incompatibleSeedIds(providerId, listedOnly, cache.staticFingerprint);
-		// Every shared-catalog manager layers the catalog additively
-		// (`#collectBuiltInModelManagerOptions`), authoritative or not.
-		const bundledFingerprint = bundledModels
-			? yield* fingerprintStaticModelsSteps(bundledModels, {
-					authoritative: sharedCatalogProvider && !additiveSharedCatalogProvider,
-					additive: sharedCatalogProvider,
-				})
-			: undefined;
-		// A matching cache may contain provider-endpoint overrides. Strip
-		// same-id rows only across a bundled-catalog upgrade, where the
-		// additive shared catalog must not replace the new bundled metadata.
-		// The listing tag records where seeds were sent, not the bundled catalog.
-		const cacheStaticFingerprint = withoutListedModelCacheTag(cache.staticFingerprint);
-		const cacheMatchesBundledFingerprint =
-			bundledFingerprint !== undefined &&
-			(cacheStaticFingerprint === bundledFingerprint ||
-				cacheStaticFingerprint.startsWith(`${bundledFingerprint}:drop:`));
-		const additiveCacheStaticMismatch =
-			additiveSharedCatalogProvider && bundledFingerprint !== undefined && !cacheMatchesBundledFingerprint;
-		const bundledById = bundledModels
-			? new Map(bundledModels.map(bundledModel => [bundledModel.id, bundledModel]))
-			: undefined;
-		const models: Model<Api>[] = [];
-		for (const cachedModel of cache.models) {
-			yield;
-			if (incompatibleSeeds?.has(cachedModel.id)) continue;
-			// Shared catalog rows can be projected under another provider id.
-			// That changes policy inputs, so only this projection is rebuilt;
-			// same-provider materialized cache rows stay on the zero-build path.
-			const model =
-				cachedModel.provider === providerId
-					? cachedModel
-					: buildModel({ ...toModelSpec(cachedModel), provider: providerId });
-			if (additiveCacheStaticMismatch && bundledById?.has(model.id)) continue;
-			if (!omittedHeaderIds.has(model.id)) {
-				models.push(model);
-				continue;
-			}
-			// Current unrestorable markers prove that neither same-id nor
-			// request-model bundled headers matched the live model. Only markers
-			// from the old id-only writer may recover through `requestModelId`.
-			const unrestorable = unrestorableHeaderIds.has(model.id);
-			const bundledHeaders = (
-				unrestorable
-					? cache.legacyHeaderRestoreMarkers && model.requestModelId
-						? bundledById?.get(model.requestModelId)
-						: undefined
-					: (bundledById?.get(model.id) ??
-						(model.requestModelId ? bundledById?.get(model.requestModelId) : undefined))
-			)?.headers;
-			if (!bundledHeaders) continue;
-			models.push({ ...model, headers: bundledHeaders });
-		}
-		const providerOverride = this.#providerOverrides.get(providerId);
-		let withCompat = models;
-		if (providerOverride) {
-			withCompat = [];
-			for (const model of models) {
-				yield;
-				const spec = this.#applyProviderTransportOverride(toModelSpec(model), providerOverride);
-				withCompat.push(buildModel({ ...spec, compat: mergeCompat(model.compatConfig, providerOverride.compat) }));
-			}
-		}
-		const resolved = this.#applyProviderModelOverrides(providerId, withCompat);
-		const cachedModels = yield* this.#hardcodedModelPolicySteps(resolved);
-		let discoveryState: ProviderDiscoveryState | undefined;
-		if (sharedCatalogProvider) {
-			yield;
-			let cachedSnapshotMatchesBundled = false;
-			if (bundledModels !== undefined) {
-				const cachedSnapshotFingerprint = yield* fingerprintStaticModelsSteps(cache.models);
-				cachedSnapshotMatchesBundled =
-					cachedSnapshotFingerprint === (yield* fingerprintStaticModelsSteps(bundledModels));
-			}
-			const cacheContributed = additiveSharedCatalogProvider
-				? cachedModels.some(model => bundledById?.has(model.id) !== true)
-				: !(cacheMatchesBundledFingerprint && cachedSnapshotMatchesBundled);
-			// A redirected endpoint's list goes stale after its own, shorter period.
-			const fresh = this.#takesRosterFromEndpoint(providerId)
-				? Date.now() - cache.updatedAt <= ENDPOINT_ROSTER_CACHE_TTL_MS
-				: cache.fresh;
-			const stale = !fresh || !cache.authoritative;
-			discoveryState = {
-				provider: providerId,
-				status: cacheContributed ? "cached" : stale ? "unavailable" : "idle",
-				optional: false,
-				stale,
-				...(cacheContributed ? { fetchedAt: cache.updatedAt } : {}),
-				source: cacheContributed ? "cache" : "bundled",
-				models: cachedModels.map(model => model.id),
-			};
-		}
-		return {
-			models: cachedModels,
-			// A redirected endpoint's last listed roster stands, however old, until the
-			// endpoint answers again (`ModelResolutionResult.retainedRoster`): it counts
-			// as fresh here.
-			authoritativeFresh: this.#takesRosterFromEndpoint(providerId)
-				? cache.payloadAuthoritative
-				: cache.fresh && cache.authoritative,
-			discoveryState,
-		};
-	}
-
-	#commitCachedStandardProvider(providerId: string, slice: CachedStandardProviderSlice): void {
-		if (slice.discoveryState) this.#providerDiscoveryStates.set(providerId, slice.discoveryState);
-		if (!slice.models) return;
-		this.#cachedStandardModelsByProvider.set(providerId, slice.models);
-		if (
-			slice.authoritativeFresh &&
-			(providersWithAuthoritativeProjectCatalog(slice.models).has(providerId) ||
-				AUTHORITATIVE_RUNTIME_CATALOG_PROVIDERS.has(providerId) ||
-				this.#takesRosterFromEndpoint(providerId))
-		) {
-			this.#cachedAuthoritativeProviders.add(providerId);
-		}
+		return { modelsByProvider, authoritativeProviders, states };
 	}
 
 	/**
@@ -2375,15 +3702,23 @@ export class ModelRegistry {
 		);
 		if (providerIds.length > 0) {
 			for (const providerId of providerIds) this.#pendingStandardCacheProviders.delete(providerId);
-			logger.time("modelRegistry:loadCachedStandardModels", () => {
-				using _cacheConnection = retainModelCacheConnection(this.#cacheDbPath);
-				for (const providerId of providerIds) {
-					this.#commitCachedStandardProvider(
-						providerId,
-						runToCompletion(this.#cachedStandardProviderSteps(providerId)),
-					);
+			const loaded = logger.time("modelRegistry:loadCachedStandardModels", () =>
+				this.#loadCachedStandardProviderModels(providerIds),
+			);
+			for (const [providerId, models] of loaded.modelsByProvider) {
+				this.#cachedStandardModelsByProvider.set(providerId, models);
+			}
+			for (const providerId of loaded.authoritativeProviders) {
+				const models = loaded.modelsByProvider.get(providerId) ?? [];
+				if (
+					providersWithAuthoritativeProjectCatalog(models).has(providerId) ||
+					AUTHORITATIVE_RUNTIME_CATALOG_PROVIDERS.has(providerId) ||
+					this.#piNativeGateway(providerId) !== undefined ||
+					this.#takesRosterFromEndpoint(providerId)
+				) {
+					this.#cachedAuthoritativeProviders.add(providerId);
 				}
-			});
+			}
 		}
 
 		const models: Model<Api>[] = [];
@@ -2395,23 +3730,37 @@ export class ModelRegistry {
 		return models;
 	}
 
-	/**
-	 * Loads the pending cached slices among `providerFilter` in slices, so a
-	 * discovery pass that composes them never reads them all in one step. A
-	 * slice that a synchronous lookup loaded meanwhile, or one read before a
-	 * reload reset the composition, is not recorded.
-	 */
-	#loadCachedStandardModelsInSlices(providerFilter: ReadonlySet<string>): Promise<void> {
-		return logger.time("modelRegistry:loadCachedStandardModels", async () => {
-			using _cacheConnection = retainModelCacheConnection(this.#cacheDbPath);
-			for (const providerId of STARTUP_MODEL_CACHE_PROVIDER_IDS) {
-				if (!providerFilter.has(providerId) || !this.#pendingStandardCacheProviders.has(providerId)) continue;
-				const epoch = this.#compositionEpoch;
-				const slice = await runInSlices(this.#cachedStandardProviderSteps(providerId));
-				if (epoch !== this.#compositionEpoch || !this.#pendingStandardCacheProviders.delete(providerId)) continue;
-				this.#commitCachedStandardProvider(providerId, slice);
+	*#loadCachedStandardModelsWork(providerFilter: ReadonlySet<string>): Generator<void, void, undefined> {
+		using _cacheConnection = retainModelCacheConnection(this.#cacheDbPath);
+		for (const provider of STARTUP_MODEL_CACHE_PROVIDER_IDS) {
+			if (!providerFilter.has(provider) || !this.#pendingStandardCacheProviders.has(provider)) continue;
+			const epoch = this.#compositionEpoch;
+			const state = this.#providerDiscoveryStates.get(provider);
+			const namespace = this.#resolveStartupModelCacheProviderId(provider);
+			const cache = yield* readModelCacheSteps<Api>(
+				namespace,
+				STANDARD_MODEL_CACHE_TTL_MS,
+				Date.now,
+				this.#cacheDbPath,
+			);
+			const caches = new Map<string, CacheEntry<Api>>();
+			if (cache) caches.set(namespace, cache);
+			const loaded = yield* this.#cachedStandardModelSteps([provider], caches);
+			if (epoch !== this.#compositionEpoch || !this.#pendingStandardCacheProviders.delete(provider)) continue;
+			for (const [id, rows] of loaded.modelsByProvider) this.#cachedStandardModelsByProvider.set(id, rows);
+			if (
+				loaded.authoritativeProviders.has(provider) &&
+				(providersWithAuthoritativeProjectCatalog(loaded.modelsByProvider.get(provider) ?? []).has(provider) ||
+					AUTHORITATIVE_RUNTIME_CATALOG_PROVIDERS.has(provider) ||
+					this.#piNativeGateway(provider) !== undefined ||
+					this.#takesRosterFromEndpoint(provider))
+			) {
+				this.#cachedAuthoritativeProviders.add(provider);
 			}
-		});
+			if (this.#providerDiscoveryStates.get(provider) === state) {
+				for (const [id, next] of loaded.states) this.#providerDiscoveryStates.set(id, next);
+			}
+		}
 	}
 
 	#canRestoreConfiguredDiscoveryHeaders(providerId: string): boolean {
@@ -2422,9 +3771,11 @@ export class ModelRegistry {
 	#loadCachedDiscoverableModels(): Model<Api>[] {
 		const cachedModels: Model<Api>[] = [];
 		using _cacheConnection = retainModelCacheConnection(this.#cacheDbPath);
-		for (const providerConfig of this.#activeConfiguredDiscoveries()) {
-			const cacheProviderId = this.#configuredDiscoveryCacheProviderId(providerConfig);
-			const cache = readModelCache<Api>(cacheProviderId, 24 * 60 * 60 * 1000, Date.now, this.#cacheDbPath);
+		const configs = this.#activeConfiguredDiscoveries();
+		const namespaces = configs.map(config => this.#configuredDiscoveryCacheProviderId(config));
+		const caches = readModelCaches<Api>(namespaces, STANDARD_MODEL_CACHE_TTL_MS, Date.now, this.#cacheDbPath);
+		for (const [index, providerConfig] of configs.entries()) {
+			const cache = caches.get(namespaces[index]);
 			if (!cache) {
 				this.#providerDiscoveryStates.set(providerConfig.provider, {
 					provider: providerConfig.provider,
@@ -2637,6 +3988,7 @@ export class ModelRegistry {
 	}
 
 	#loadCustomModels(): CustomModelsResult {
+		this.#configEndpointProbes = new Map();
 		// Gateway mode: serve bundled + broker-discovered catalog metadata only.
 		// Local models.yml provider overrides (baseUrl/apiKey/headers/transport),
 		// custom models, custom discovery, and config API keys are all client-side
@@ -2656,8 +4008,11 @@ export class ModelRegistry {
 			};
 		}
 		const loaded = this.#modelsConfigFile.tryLoad();
+		this.#publishModelsFileWarnings(loaded);
 		if (loaded.status === "not-found") {
 			this.#lastLoadedModelsConfig = undefined;
+			setConfiguredProviderIcons(this.#modelsConfigFile.path(), {});
+			setFallbackProviderImageBudget(undefined);
 			return {
 				models: [],
 				overrides: new Map(),
@@ -2709,6 +4064,8 @@ export class ModelRegistry {
 		const allModelOverrides = new Map<string, Map<string, ModelOverride>>();
 		const keylessProviders = new Set<string>();
 		const discoverableProviders: DiscoveryProviderConfig[] = [];
+		setConfiguredProviderIcons(this.#modelsConfigFile.path(), value.providerIcons ?? {});
+		setFallbackProviderImageBudget(value.fallbackImageCountBudget);
 		const providerEntries = Object.entries(value.providers ?? {});
 		const configuredProviders = new Set(Object.keys(value.providers ?? {}));
 		for (const [providerName, providerConfig] of providerEntries) {
@@ -2719,14 +4076,15 @@ export class ModelRegistry {
 			}
 			// Scope: effective APIs of models inheriting the provider URL; a
 			// provider-level api covers the override-only case; none is wide.
+			const providerApi = resolveProviderApi(providerConfig);
 			const baseUrlApis = new Set<Api>();
 			for (const modelDef of providerConfig.models ?? []) {
 				if (modelDef.baseUrl) continue;
-				const modelApi = modelDef.api ?? providerConfig.api;
+				const modelApi = modelDef.api ?? providerApi;
 				if (modelApi) baseUrlApis.add(modelApi);
 			}
-			if (providerConfig.api && (providerConfig.models?.length ?? 0) === 0) {
-				baseUrlApis.add(providerConfig.api);
+			if (providerApi && (providerConfig.models?.length ?? 0) === 0) {
+				baseUrlApis.add(providerApi);
 			}
 			const baseUrlScope = baseUrlApis.size > 0 ? [...baseUrlApis] : undefined;
 			// Always set overrides when baseUrl/headers/apiKey/authHeader/compat/disableStrictTools/guardrail*/transport are present
@@ -2762,12 +4120,26 @@ export class ModelRegistry {
 					guardrailVersion: providerConfig.guardrailVersion,
 					guardrailTrace: providerConfig.guardrailTrace,
 					requestMetadata: providerConfig.requestMetadata,
+					// Set only when present, so an entry without it reads exactly as before.
+					...(providerConfig.gateway !== undefined && { gateway: providerConfig.gateway }),
 				});
 			}
 
 			const authMode = (providerConfig.auth ?? "apiKey") as ProviderAuthMode;
 			if (authMode === "none") {
 				keylessProviders.add(providerName);
+			}
+
+			const probeBaseUrl =
+				providerConfig.models?.length || providerConfig.discovery
+					? endpointTypeProbeBaseUrl(providerName, providerConfig)
+					: undefined;
+			if (probeBaseUrl) {
+				this.#configEndpointProbes.set(providerName, {
+					baseUrl: probeBaseUrl,
+					headers: providerConfig.headers,
+					config: providerConfig,
+				});
 			}
 
 			// An entry that names a vendor protocol and an address but no list of its
@@ -2787,19 +4159,20 @@ export class ModelRegistry {
 					type: "openai-models-list" as const,
 					...(vendorProtocol === "anthropic-messages" ? {} : { injectV1: false }),
 				});
-			if (discovery && (providerConfig.api || discovery.type === "proxy")) {
+			if (discovery && (providerApi || discovery.type === "proxy")) {
 				const disableStrictCompat = providerConfig.disableStrictTools ? { disableStrictTools: true } : undefined;
 				discoverableProviders.push({
 					provider: providerName,
 					// Proxy discovery derives per-model api from /v1/models's
 					// supported_endpoint_types; the provider-level api is only a
 					// fallback for entries that don't advertise one.
-					api: (providerConfig.api ?? "openai-completions") as Api,
+					api: providerApi ?? "openai-completions",
 					baseUrl: providerConfig.baseUrl,
 					headers: providerConfig.headers,
 					compat: mergeCompat(providerConfig.compat, disableStrictCompat),
 					remoteCompaction: providerConfig.remoteCompaction,
 					discovery,
+					type: providerConfig.type,
 					optional: false,
 					...(vendorProtocol && { vendorProtocol: vendorProtocol satisfies VendorListProtocol }),
 				});
@@ -2827,6 +4200,15 @@ export class ModelRegistry {
 			if (commandConfigs.size > 0) this.#commandConfigsByProvider.set(providerName, commandConfigs);
 		}
 
+		// Skipped entries stay an error, so it reaches the user where a rejected file's does;
+		// the entries that passed still load.
+		const skipped = skippedModelsConfigEntries(value);
+		let skippedError: ConfigError | undefined;
+		if (skipped.length > 0) {
+			const err = new Error(skipped.join("\n"));
+			const stage = SKIPPED_MODELS_CONFIG_ENTRIES_STAGE;
+			skippedError = new ConfigError(this.#modelsConfigFile.id, undefined, { err, stage });
+		}
 		return {
 			models: this.#parseModels(value),
 			overrides,
@@ -2834,7 +4216,8 @@ export class ModelRegistry {
 			keylessProviders,
 			discoverableProviders,
 			configuredProviders,
-			error,
+			// A load error of the current file outranks the skipped entries of the config served in its place.
+			error: error ?? skippedError,
 			found: true,
 		};
 	}
@@ -2842,9 +4225,11 @@ export class ModelRegistry {
 	async #refreshRuntimeDiscoveries(
 		strategy: ModelRefreshStrategy,
 		providerFilter?: ReadonlySet<string>,
+		credentialScoped?: CredentialScopedCacheDiscovery,
+		forceLocalProbe = false,
 	): Promise<void> {
 		try {
-			await this.#runRuntimeDiscoveries(strategy, providerFilter);
+			await this.#runRuntimeDiscoveries(strategy, providerFilter, credentialScoped, forceLocalProbe);
 		} finally {
 			// Mirrors follow every discovery-layer change the pass made, including failure states.
 			this.#scheduleMirrorFlush();
@@ -2855,7 +4240,17 @@ export class ModelRegistry {
 		}
 	}
 
-	async #runRuntimeDiscoveries(strategy: ModelRefreshStrategy, providerFilter?: ReadonlySet<string>): Promise<void> {
+	async #runRuntimeDiscoveries(
+		strategy: ModelRefreshStrategy,
+		providerFilter: ReadonlySet<string> | undefined,
+		credentialScoped: CredentialScopedCacheDiscovery | undefined,
+		forceLocalProbe: boolean,
+	): Promise<void> {
+		// Credential-scoped hydration composes a separate runtime layer. It may
+		// precede getAll(), but cannot replace a synchronous standard-cache input.
+		if (!providerFilter || this.#startupCatalog?.providers.some(provider => providerFilter.has(provider))) {
+			this.#startupCatalog = undefined;
+		}
 		// One cache connection for the whole pass: every provider manager reads
 		// (and may write) its row, which would otherwise reopen the database each time.
 		using _cacheConnection = retainModelCacheConnection(this.#cacheDbPath);
@@ -2870,116 +4265,216 @@ export class ModelRegistry {
 				: Promise.all(
 						selectedDiscoverableProviders.map(async provider => ({
 							provider,
-							...(await this.#discoverProviderModelsCoalesced(provider, strategy)),
+							...(await this.#discoverProviderModelsCoalesced(provider, strategy, forceLocalProbe)),
 						})),
 					);
+		const startup = credentialScoped?.startup;
 		const generations = new Map(this.#endpointGenerations);
 		const [configuredDiscoveryResults, landedBuiltInDiscovery] = await Promise.all([
 			configuredDiscoveriesPromise,
-			this.#discoverBuiltInProviderModels(strategy, providerFilter, generations),
+			this.#discoverBuiltInProviderModels(strategy, providerFilter, credentialScoped, generations),
 		]);
-		// Before merges ran in slices, a pass committed in the step in which its
-		// fetches resolved, so passes committed in the order their fetches resolved.
-		// The commit chain keeps that order: a pass that finishes its merge early
-		// waits for every pass whose fetches resolved before its own to commit or stop.
-		const earlierCommits = this.#commitChain;
-		const { promise: ownCommit, resolve: releaseCommit } = Promise.withResolvers<void>();
-		this.#commitChain = earlierCommits.then(() => ownCommit);
+		const pass = this.#withoutSupersededProviders(landedBuiltInDiscovery, generations);
+		// A landing in flight may replace the rows the payload record checks before this pass lands.
+		const builtInDiscovery = credentialScoped && !this.#discoveryLandingTail ? this.#withoutHeldPayloads(pass) : pass;
+		if (
+			startup &&
+			configuredDiscoveryResults.length === 0 &&
+			builtInDiscovery.models.length === 0 &&
+			builtInDiscovery.authoritativeProviders.size === 0 &&
+			builtInDiscovery.replaceRuntimeProviders.size === 0
+		) {
+			// Only a held payload's hits can be pending here: a cache hit returns rows.
+			this.#rememberStartupCacheHits(startup);
+			return;
+		}
+		if (this.#runtimeDiscoveryLanding(configuredDiscoveryResults, builtInDiscovery).touchedProviders.size === 0) {
+			this.#captureCatalogMetrics(builtInDiscovery.models, providerFilter === undefined);
+			return;
+		}
+		// A pass whose fetch finished while an earlier one still prepares lands after it,
+		// preserving the land order of fetch completion.
+		const precedingLanding = this.#discoveryLandingTail;
+		const references: PreparedDiscoveryReferences = { ruleRevision: -1, pools: new Map(), matches: new Map() };
+		const preparing = precedingLanding
+			? undefined
+			: this.#prepareRuntimeDiscoveryLanding(configuredDiscoveryResults, builtInDiscovery, references);
+		// Keep the landing turn through the sliced snapshot rebuild as well.
+		const { promise: landing, resolve: landed } = Promise.withResolvers<void>();
+		this.#discoveryLandingTail = landing;
 		try {
-			this.#captureCatalogMetrics(
-				this.#withoutSupersededProviders(landedBuiltInDiscovery, generations).models,
-				providerFilter === undefined,
-			);
-			// The merge runs in slices so the pass never holds the event loop. A static
-			// reload, a provider registration or an earlier pass's commit between the
-			// merge and the commit changes what the merge read, so the pass merges
-			// again. After MAX_SLICED_DISCOVERY_MERGES merges that each saw such a
-			// change, the last merge runs in one synchronous step, as every merge did
-			// before slicing: the loop always ends, and the commit always matches the
-			// current configuration. Only a configuration that changes during every
-			// one of those merges pays that one blocking step.
-			for (let mergeCount = 1; ; mergeCount++) {
-				const epoch = this.#compositionEpoch;
-				// A registration may have moved a provider to another endpoint or key
-				// since the pass began (`#registerProvider`), also during an earlier
-				// merge: its answer is its old endpoint's and lands nothing.
-				const builtInDiscovery = this.#withoutSupersededProviders(landedBuiltInDiscovery, generations);
-				const currentDiscoverableProviders = new Set(this.#activeConfiguredDiscoveries());
-				const currentConfiguredDiscoveryResults = configuredDiscoveryResults.filter(result =>
-					currentDiscoverableProviders.has(result.provider),
-				);
-				const configuredDiscovered = currentConfiguredDiscoveryResults.flatMap(result => result.models);
-				const replacedConfiguredProviders = currentConfiguredDiscoveryResults.flatMap(result =>
-					result.replaceRuntimeModels ? [result.provider.provider] : [],
-				);
-				const discovered = [...configuredDiscovered, ...builtInDiscovery.models];
-				if (
-					discovered.length === 0 &&
-					builtInDiscovery.authoritativeProviders.size === 0 &&
-					builtInDiscovery.replaceRuntimeProviders.size === 0 &&
-					replacedConfiguredProviders.length === 0
-				) {
-					return;
-				}
-				const touchedProviders = new Set(discovered.map(model => model.provider));
-				for (const provider of replacedConfiguredProviders) touchedProviders.add(provider);
-				for (const provider of builtInDiscovery.replaceRuntimeProviders) touchedProviders.add(provider);
-				for (const provider of builtInDiscovery.authoritativeProviders) touchedProviders.add(provider);
-				const sliced = mergeCount <= MAX_SLICED_DISCOVERY_MERGES;
-				if (sliced) {
-					await this.#loadCachedStandardModelsInSlices(touchedProviders);
-					if (epoch !== this.#compositionEpoch) continue;
-				}
-				const referenceSteps = this.#discoveryReferenceModelSteps(touchedProviders);
-				const referenceModels = sliced ? await runInSlices(referenceSteps) : runToCompletion(referenceSteps);
-				const merge = (model: Model<Api>) =>
-					this.#mergeDiscoveredModelMemoized(
-						model,
-						resolveProviderModelReference(model.provider, model.id, referenceModels),
-						this.#providerOverrides.get(model.provider),
-					);
-				const discoveredModels = sliced
-					? await runInSlices(this.#hardcodedModelPolicySteps(await mapInSlices(discovered, merge)))
-					: this.#applyHardcodedModelPolicies(discovered.map(merge));
-				if (epoch !== this.#compositionEpoch) continue;
-				await earlierCommits;
-				if (epoch !== this.#compositionEpoch) continue;
-				const snapshotChange = this.#commitRuntimeDiscoveries(
-					builtInDiscovery,
-					replacedConfiguredProviders,
-					touchedProviders,
-					discoveredModels,
-				);
-				if (snapshotChange) await this.#rebuildCommittedSnapshot(snapshotChange, sliced, generations);
-				this.#notifyDiscoveryLanded();
-				return;
+			if (precedingLanding) {
+				await precedingLanding;
+				await this.#prepareRuntimeDiscoveryLanding(configuredDiscoveryResults, builtInDiscovery, references);
+			} else {
+				await preparing;
 			}
+			await this.#landRuntimeDiscoveries(
+				configuredDiscoveryResults,
+				builtInDiscovery,
+				generations,
+				providerFilter,
+				references,
+				startup,
+			);
 		} finally {
-			releaseCommit();
+			if (this.#discoveryLandingTail === landing) this.#discoveryLandingTail = undefined;
+			landed();
 		}
 	}
 
 	/**
-	 * Records a discovery pass's merged models in one synchronous step after the pass's last slice.
-	 * With a full snapshot composed, returns what rebuilding it takes: the pass rebuilds it while it
-	 * holds the commit chain, and readers keep the previous snapshot until the rebuilt one replaces it.
+	 * What a discovery pass lands against the current configuration. Results of
+	 * configured providers dropped from models.yml while the pass ran are left out.
 	 */
-	#commitRuntimeDiscoveries(
+	#runtimeDiscoveryLanding(
+		configuredDiscoveryResults: readonly ConfiguredDiscoveryPassResult[],
 		builtInDiscovery: BuiltInDiscoveryResult,
-		replacedConfiguredProviders: readonly string[],
+	): RuntimeDiscoveryLanding {
+		const currentDiscoverableProviders = new Set(this.#activeConfiguredDiscoveries());
+		const currentConfiguredDiscoveryResults = configuredDiscoveryResults.filter(result =>
+			currentDiscoverableProviders.has(result.provider),
+		);
+		const configuredDiscovered = currentConfiguredDiscoveryResults.flatMap(result => result.models);
+		const replacedConfiguredProviders = currentConfiguredDiscoveryResults.flatMap(result =>
+			result.replaceRuntimeModels ? [result.provider.provider] : [],
+		);
+		const discovered = [...configuredDiscovered, ...builtInDiscovery.models];
+		const touchedProviders = new Set(discovered.map(model => model.provider));
+		for (const provider of replacedConfiguredProviders) touchedProviders.add(provider);
+		for (const provider of builtInDiscovery.replaceRuntimeProviders) touchedProviders.add(provider);
+		for (const provider of builtInDiscovery.authoritativeProviders) touchedProviders.add(provider);
+		const additiveProviders = new Set([
+			...currentConfiguredDiscoveryResults.flatMap(result => (result.additive ? [result.provider.provider] : [])),
+			...(builtInDiscovery.additiveProviders ?? []),
+		]);
+		return { discovered, replacedConfiguredProviders, touchedProviders, additiveProviders };
+	}
+
+	/**
+	 * Builds, ahead of a discovery pass's land, everything the land would: the
+	 * touched providers' cached slices, their bundled rows with window policies,
+	 * and every discovered row merged onto its reference. The results stay in
+	 * the row memos, so the land repeats none of it while its inputs hold and
+	 * runs as one short synchronous step. The work runs in slices
+	 * ({@link runSlicedWork}) without touching the composed catalog: until the
+	 * pass lands, readers get the last landed catalog, as while the pass
+	 * fetched. Returns undefined when the work fit in the first slice.
+	 */
+	#prepareRuntimeDiscoveryLanding(
+		configuredDiscoveryResults: readonly ConfiguredDiscoveryPassResult[],
+		builtInDiscovery: BuiltInDiscoveryResult,
+		references: PreparedDiscoveryReferences,
+	): Promise<void> | undefined {
+		const { discovered, touchedProviders } = this.#runtimeDiscoveryLanding(
+			configuredDiscoveryResults,
+			builtInDiscovery,
+		);
+		if (touchedProviders.size === 0) return undefined;
+		const loading = logger.time("modelRegistry:loadCachedStandardModels", () =>
+			runSlicedWork(this.#loadCachedStandardModelsWork(touchedProviders)),
+		);
+		if (loading) {
+			return loading.then(() =>
+				runSlicedWork(this.#runtimeDiscoveryMergeWork(discovered, touchedProviders, references)),
+			);
+		}
+		return runSlicedWork(this.#runtimeDiscoveryMergeWork(discovered, touchedProviders, references));
+	}
+
+	/** The merge work after cache loading; it may pause at every `yield`. */
+	*#runtimeDiscoveryMergeWork(
+		discovered: readonly Model<Api>[],
 		touchedProviders: ReadonlySet<string>,
-		discoveredModels: Model<Api>[],
-	): CommittedSnapshotChange | undefined {
-		// A commit changes the cached and discovered slices that a concurrent
-		// pass's sliced merge reads, so that pass must merge again.
+		references: PreparedDiscoveryReferences,
+	): Generator<void, void, undefined> {
+		const now = Date.now();
+		for (const provider of getBundledProviders()) {
+			if (!touchedProviders.has(provider)) continue;
+			const providerOverride = this.#providerOverrides.get(provider);
+			for (const bundled of getBundledModels(provider as Parameters<typeof getBundledModels>[0]) as Model<Api>[]) {
+				const model = providerOverride ? this.#overriddenBuiltInModel(bundled, providerOverride, now) : bundled;
+				if (!model.contextWindowAuthoritative) this.#contextWindowResolution(model, now);
+				yield;
+			}
+		}
+		references.pools = yield* this.#discoveryReferencePoolSteps(touchedProviders);
+		references.ruleRevision = cascadeRulesRevision();
+		yield;
+		for (const model of discovered) {
+			const pool = references.pools.get(model.provider.trim().toLowerCase()) ?? emptyReferencePool;
+			const reference = resolveProviderModelReference(model.provider, model.id, pool);
+			references.matches.set(model, reference);
+			const merged = this.#mergeDiscoveredModelMemoized(
+				model,
+				reference,
+				this.#providerOverrides.get(model.provider),
+			);
+			if (!merged.contextWindowAuthoritative) this.#contextWindowResolution(merged, now);
+			yield;
+		}
+	}
+
+	/**
+	 * Lands a discovery pass atomically, then rebuilds a previously composed
+	 * snapshot in slices while readers retain the previous published snapshot.
+	 * The pass may have waited for its preparation or an earlier landing since it
+	 * read `generations`: a provider whose discovery moved meanwhile lands nothing.
+	 */
+	async #landRuntimeDiscoveries(
+		configuredDiscoveryResults: readonly ConfiguredDiscoveryPassResult[],
+		passBuiltInDiscovery: BuiltInDiscoveryPass,
+		generations: ReadonlyMap<string, number>,
+		providerFilter: ReadonlySet<string> | undefined,
+		references: PreparedDiscoveryReferences,
+		startup: StartupModelCachePass | undefined,
+	): Promise<void> {
+		const builtInDiscovery = this.#withoutSupersededProviders(passBuiltInDiscovery, generations);
+		this.#captureCatalogMetrics(builtInDiscovery.models, providerFilter === undefined);
+		const { discovered, replacedConfiguredProviders, touchedProviders, additiveProviders } =
+			this.#runtimeDiscoveryLanding(configuredDiscoveryResults, builtInDiscovery);
+		if (
+			discovered.length === 0 &&
+			builtInDiscovery.authoritativeProviders.size === 0 &&
+			builtInDiscovery.replaceRuntimeProviders.size === 0 &&
+			replacedConfiguredProviders.length === 0
+		) {
+			return;
+		}
+		// Recomposition sees live overrides, settings and dated price cards after a
+		// yield. Only providers whose ordered candidate rows changed need fresh lookups.
+		const pools = this.#composeDiscoveryReferencePools(touchedProviders);
+		const reusable = new Set<string>();
+		if (references.ruleRevision === cascadeRulesRevision()) {
+			for (const provider of touchedProviders) {
+				const key = provider.trim().toLowerCase();
+				const before = references.pools.get(key) ?? emptyReferencePool;
+				const after = pools.get(key) ?? emptyReferencePool;
+				if (before.length === after.length && before.every((model, i) => model === after[i])) reusable.add(key);
+			}
+		}
+		const discoveredModels = this.#applyHardcodedModelPolicies(
+			discovered.map(model => {
+				const key = model.provider.trim().toLowerCase();
+				const reference =
+					reusable.has(key) && references.matches.has(model)
+						? references.matches.get(model)
+						: resolveProviderModelReference(model.provider, model.id, pools.get(key) ?? emptyReferencePool);
+				return this.#mergeDiscoveredModelMemoized(model, reference, this.#providerOverrides.get(model.provider));
+			}),
+		);
 		this.#compositionEpoch++;
 		const authoritativeProviders = providersWithAuthoritativeProjectCatalog(discoveredModels);
 		for (const provider of builtInDiscovery.authoritativeProviders) {
 			authoritativeProviders.add(provider);
 		}
 
-		const replacedProviderSet = new Set(replacedConfiguredProviders);
+		// A runtime key's list (an additive one) says nothing of the configured key's cached rows.
+		const replacedProviderSet = new Set(
+			replacedConfiguredProviders.filter(provider => !additiveProviders.has(provider)),
+		);
 		for (const provider of builtInDiscovery.replaceRuntimeProviders) {
+			if (additiveProviders.has(provider)) continue;
 			replacedProviderSet.add(provider);
 			this.#replacedCacheProviders.add(provider);
 			this.#cachedStandardModelsByProvider.delete(provider);
@@ -2991,56 +4486,139 @@ export class ModelRegistry {
 				model => !replacedProviderSet.has(model.provider),
 			);
 		}
+		// An additive provider's running rows stay, except one a landed row of the same id replaces.
+		const landed = new Set(discoveredModels.map(model => `${model.provider}\0${model.id}`));
 		this.#runtimeDiscoveredModels = this.#runtimeDiscoveredModels.filter(
-			model => !touchedProviders.has(model.provider),
+			model =>
+				!touchedProviders.has(model.provider) ||
+				(additiveProviders.has(model.provider) && !landed.has(`${model.provider}\0${model.id}`)),
 		);
 		this.#runtimeDiscoveredModels.push(...discoveredModels);
+		const payloadRows = new Map<string, Model<Api>[]>();
+		for (const model of discoveredModels) {
+			if (!builtInDiscovery.payloads.has(model.provider)) continue;
+			const rows = payloadRows.get(model.provider);
+			if (rows) rows.push(model);
+			else payloadRows.set(model.provider, [model]);
+		}
 		for (const provider of touchedProviders) {
+			// An older pass can land after a newer pass recorded its discovery
+			// state. Invalidate the state's landing witness even in that order.
+			const state = this.#providerDiscoveryStates.get(provider);
+			if (state) this.#landedStartupCacheStates.delete(state);
 			if (authoritativeProviders.has(provider)) {
 				this.#runtimeAuthoritativeProviders.add(provider);
 			} else {
 				this.#runtimeAuthoritativeProviders.delete(provider);
 			}
 			this.#invalidateProviderModelCache(provider);
+			const payload = builtInDiscovery.payloads.get(provider);
+			if (payload === undefined) this.#landedPayloads.delete(provider);
+			else this.#landedPayloads.set(provider, { payload, rows: payloadRows.get(provider) ?? [] });
 		}
-		if (!this.#hasFullSnapshot) return undefined;
-		return { replacedProviderSet, authoritativeProviders, discoveredModels };
+		if (!this.#hasFullSnapshot) {
+			this.#rememberStartupCacheHits(startup);
+			return;
+		}
+		await this.#rebuildCommittedSnapshot({ replacedProviderSet, authoritativeProviders, discoveredModels });
+		this.#rememberStartupCacheHits(startup);
 	}
 
 	/**
-	 * Rebuilds the full snapshot after a commit, in slices on a sliced pass. A rebuild during whose
-	 * slices the composition or the snapshot changed starts over from the current snapshot; after
-	 * MAX_SLICED_DISCOVERY_MERGES of them the next runs in one synchronous step, so the loop ends.
-	 * A snapshot composed from current state after the commit already holds the commit, and the
-	 * change, applied to it again, would restore what a later change removed: the rebuild ends there.
+	 * `discovery` without the providers whose endpoint or key changed since the
+	 * pass read `generations`: their answers are their old endpoint's.
 	 */
-	async #rebuildCommittedSnapshot(
-		change: CommittedSnapshotChange,
-		sliced: boolean,
+	#withoutSupersededProviders(
+		discovery: BuiltInDiscoveryPass,
 		generations: ReadonlyMap<string, number>,
-	): Promise<void> {
+	): BuiltInDiscoveryPass {
+		const superseded = new Set<string>();
+		for (const [provider, generation] of this.#endpointGenerations) {
+			if (generation !== (generations.get(provider) ?? 0)) superseded.add(provider);
+		}
+		if (superseded.size === 0) return discovery;
+		const current = (provider: string) => !superseded.has(provider);
+		return {
+			models: discovery.models.filter(model => current(model.provider)),
+			authoritativeProviders: new Set([...discovery.authoritativeProviders].filter(current)),
+			replaceRuntimeProviders: new Set([...discovery.replaceRuntimeProviders].filter(current)),
+			additiveProviders: new Set([...(discovery.additiveProviders ?? [])].filter(current)),
+			payloads: new Map([...discovery.payloads].filter(([provider]) => current(provider))),
+		};
+	}
+
+	/**
+	 * `pass` without each provider whose rows it read from the payload recorded for the provider, while the
+	 * discovery layer still holds the rows landed with that record and the pass leaves the provider's
+	 * authority as it is. Those catalog rows are not landed again; the provider's discovery state stays as
+	 * the pass reported it. Composition inputs that changed meanwhile (learned thinking, the Vertex
+	 * environment, dated prices, learned variant aliases, disabled providers) wait for the next ordinary
+	 * landing or composition.
+	 */
+	#withoutHeldPayloads(pass: BuiltInDiscoveryPass): BuiltInDiscoveryPass {
+		const held = new Set<string>();
+		for (const [provider, payload] of pass.payloads) {
+			const landed = this.#landedPayloads.get(provider);
+			if (
+				landed?.payload !== payload ||
+				pass.replaceRuntimeProviders.has(provider) ||
+				!this.#holdsRows(provider, landed.rows)
+			) {
+				continue;
+			}
+			const authoritative =
+				pass.authoritativeProviders.has(provider) ||
+				providersWithAuthoritativeProjectCatalog(landed.rows).has(provider);
+			if (authoritative === this.#runtimeAuthoritativeProviders.has(provider)) held.add(provider);
+		}
+		if (held.size === 0) return pass;
+		return {
+			models: pass.models.filter(model => !held.has(model.provider)),
+			authoritativeProviders: new Set([...pass.authoritativeProviders].filter(provider => !held.has(provider))),
+			replaceRuntimeProviders: pass.replaceRuntimeProviders,
+			additiveProviders: pass.additiveProviders,
+			payloads: pass.payloads,
+		};
+	}
+
+	/**
+	 * Whether `rows`, in order, are exactly `provider`'s rows in the discovery layer. An additive provider's
+	 * earlier rows kept beside the landed ones fail it.
+	 */
+	#holdsRows(provider: string, rows: readonly Model<Api>[]): boolean {
+		let index = 0;
+		for (const row of this.#runtimeDiscoveredModels) {
+			if (row.provider !== provider) continue;
+			if (row !== rows[index]) return false;
+			index++;
+		}
+		return index === rows.length;
+	}
+
+	/**
+	 * Input changes during a slice require a retry, but a fresh full composition
+	 * already includes this landing and must not have its removals overwritten.
+	 * After three interrupted attempts a synchronous rebuild guarantees progress.
+	 */
+	async #rebuildCommittedSnapshot(change: CommittedSnapshotChange): Promise<void> {
 		const compositions = this.#snapshotCompositions;
 		for (let attempt = 1; ; attempt++) {
 			if (!this.#hasFullSnapshot || compositions !== this.#snapshotCompositions) return;
 			const epoch = this.#compositionEpoch;
+			const revision = this.#startupCacheRevision();
 			const baseModels = this.#baseModels;
 			const unprojectedModels = this.#unprojectedModels;
 			const models = this.#models;
-			// A registration can supersede a provider after the commit while this
-			// rebuild yields. Never replay that provider's old delta on retry.
-			const current = (provider: string) =>
-				(this.#endpointGenerations.get(provider) ?? 0) === (generations.get(provider) ?? 0);
-			const currentChange: CommittedSnapshotChange = {
-				replacedProviderSet: new Set([...change.replacedProviderSet].filter(current)),
-				authoritativeProviders: new Set([...change.authoritativeProviders].filter(current)),
-				discoveredModels: change.discoveredModels.filter(model => current(model.provider)),
-			};
-			const steps = this.#committedSnapshotSteps(baseModels, currentChange);
-			const inSlices = sliced && attempt <= MAX_SLICED_DISCOVERY_MERGES;
+			// The first attempt runs right after the landing; a retry follows a change
+			// that may have taken back part of what the pass landed.
+			const steps = this.#committedSnapshotSteps(baseModels, attempt === 1 ? change : this.#stillLanded(change));
+			const inSlices = attempt <= MAX_SLICED_DISCOVERY_MERGES;
 			const next = inSlices ? await runInSlices(steps) : runToCompletion(steps);
+			if (!this.#hasFullSnapshot || compositions !== this.#snapshotCompositions) return;
 			if (
 				inSlices &&
 				(epoch !== this.#compositionEpoch ||
+					revision !== this.#startupCacheRevision() ||
 					baseModels !== this.#baseModels ||
 					unprojectedModels !== this.#unprojectedModels ||
 					models !== this.#models)
@@ -3052,6 +4630,23 @@ export class ModelRegistry {
 			this.#models = next.models;
 			return;
 		}
+	}
+
+	/**
+	 * `change` without what a runtime change took back since it landed: rows no
+	 * longer in the discovery layer and rosters no longer authoritative. An
+	 * endpoint, key or extension that moves drops its provider's landed roster,
+	 * and a rebuild that merged it again would offer the old owner's models.
+	 */
+	#stillLanded(change: CommittedSnapshotChange): CommittedSnapshotChange {
+		const landed = new Set(this.#runtimeDiscoveredModels);
+		return {
+			replacedProviderSet: change.replacedProviderSet,
+			authoritativeProviders: new Set(
+				[...change.authoritativeProviders].filter(provider => this.#runtimeAuthoritativeProviders.has(provider)),
+			),
+			discoveredModels: change.discoveredModels.filter(model => landed.has(model)),
+		};
 	}
 
 	*#committedSnapshotSteps(
@@ -3071,50 +4666,68 @@ export class ModelRegistry {
 				kind: "chat",
 			});
 		}
-		const nextBaseModels = yield* this.#mergeResolvedModelSteps(baseModels, change.discoveredModels);
-		const unprojectedModels = yield* this.#projectBaseModelSteps(nextBaseModels);
+		const nextBase = yield* this.#mergeResolvedModelSteps(baseModels, change.discoveredModels);
+		const unprojectedModels = yield* this.#projectBaseModelSteps(nextBase);
 		yield;
 		const modified = this.#applyRuntimeModelModifiers(unprojectedModels);
 		const models = yield* this.#finalizeModelSteps(modified);
-		return { baseModels: nextBaseModels, unprojectedModels, models };
+		return { baseModels: nextBase, unprojectedModels, models };
+	}
+
+	#startupCacheRevision(): string {
+		return JSON.stringify([
+			this.#startupCacheResetEpoch,
+			this.#mirrorSeq,
+			cascadeRulesRevision(),
+			isExtendedContextEnabledFromSettings(this.#settings),
+			getModelCompactionPointsFromSettings(this.#settings),
+		]);
+	}
+
+	#rememberStartupCacheHits(startup: StartupModelCachePass | undefined): void {
+		if (!startup?.hits.length || startup.revision !== this.#startupCacheRevision()) return;
+		for (const hit of startup.hits) {
+			if (this.#providerDiscoveryStates.get(hit.state.provider) !== hit.state) continue;
+			this.#landedStartupCacheStates.add(hit.state);
+			startup.launch.hits.set(hit.state.provider, hit);
+		}
 	}
 
 	/**
-	 * `discovery` without the providers whose endpoint or key changed since the
-	 * pass read `generations`: their answers are their old endpoint's.
+	 * `mergeDiscoveredModel`, memoized on the discovered row. Every refresh
+	 * re-resolves each built-in provider, and offline (or unchanged online)
+	 * passes hand back the same bundled/cached row objects against the same
+	 * references, so re-running the full model build for thousands of rows is
+	 * pure repetition. A changed reference or provider override misses, and so
+	 * does reaching the next dated price card the build would select.
+	 *
+	 * Tagged on the row rather than held per registry, so every registry in the
+	 * process reading the same bundled rows or the same cache payload (parsed
+	 * once per payload hash in `model-cache.ts`) shares the build. The cost: a
+	 * row pins its latest merge, reference and override for as long as it lives,
+	 * which for a bundled row is the process.
 	 */
-	#withoutSupersededProviders(
-		discovery: BuiltInDiscoveryResult,
-		generations: ReadonlyMap<string, number>,
-	): BuiltInDiscoveryResult {
-		const superseded = new Set<string>();
-		for (const [provider, generation] of this.#endpointGenerations) {
-			if (generation !== (generations.get(provider) ?? 0)) superseded.add(provider);
-		}
-		if (superseded.size === 0) return discovery;
-		const current = (provider: string) => !superseded.has(provider);
-		return {
-			models: discovery.models.filter(model => current(model.provider)),
-			authoritativeProviders: new Set([...discovery.authoritativeProviders].filter(current)),
-			replaceRuntimeProviders: new Set([...discovery.replaceRuntimeProviders].filter(current)),
-		};
-	}
-
 	#mergeDiscoveredModelMemoized(
 		model: Model<Api>,
 		reference: Model<Api> | undefined,
 		override: ProviderOverride | undefined,
 	): Model<Api> {
 		const now = Date.now();
-		const memo = this.#discoveredMergeMemo.get(model);
-		if (memo && memo.reference === reference && memo.override === override && now < memo.validUntil) {
+		const ruleRevision = cascadeRulesRevision();
+		const memo = (model as TaggedModel)[kDiscoveredMerge];
+		if (
+			memo &&
+			memo.reference === reference &&
+			memo.override === override &&
+			memo.ruleRevision === ruleRevision &&
+			now < memo.validUntil
+		) {
 			return memo.merged;
 		}
 		const merged = mergeDiscoveredModel(model, reference, override);
 		// Measured before the build: a card falling due mid-build expires the memo at once.
 		const validUntil = nextBuildPriceChange(model.cost, now);
-		this.#discoveredMergeMemo.set(model, { reference, override, merged, validUntil });
-		return merged;
+		return tagModel(model, kDiscoveredMerge, { reference, override, merged, ruleRevision, validUntil }).merged;
 	}
 
 	/**
@@ -3124,38 +4737,33 @@ export class ModelRegistry {
 	#discoverProviderModelsCoalesced(
 		providerConfig: DiscoveryProviderConfig,
 		strategy: ModelRefreshStrategy,
+		forceLocalProbe: boolean,
 	): Promise<ConfiguredModelDiscoveryResult> {
+		const force = forceLocalProbe && strategy === "online" && providerConfig.optional === true;
+		const key = force ? "forced-online" : strategy;
 		let providerInFlight = this.#configuredDiscoveryInFlight.get(providerConfig);
-		const inFlight = providerInFlight?.get(strategy);
+		const inFlight = providerInFlight?.get(key);
 		if (inFlight) return inFlight;
 
 		providerInFlight ??= new Map();
-		const discovery = this.#discoverProviderModels(providerConfig, strategy).finally(() => {
-			if (providerInFlight.get(strategy) === discovery) {
-				providerInFlight.delete(strategy);
+		const discovery = this.#discoverProviderModels(providerConfig, strategy, force).finally(() => {
+			if (providerInFlight.get(key) === discovery) {
+				providerInFlight.delete(key);
 				if (providerInFlight.size === 0) {
 					this.#configuredDiscoveryInFlight.delete(providerConfig);
 				}
 			}
 		});
-		providerInFlight.set(strategy, discovery);
+		providerInFlight.set(key, discovery);
 		this.#configuredDiscoveryInFlight.set(providerConfig, providerInFlight);
 		return discovery;
-	}
-
-	/**
-	 * Namespace suffix for the `discovery.advertisedReasoning` opt-out. Rows built
-	 * under one mode must never satisfy the other's cache read: under the
-	 * `offline` strategy nothing else refetches them.
-	 */
-	advertisedReasoningCacheSuffix(providerConfig: DiscoveryProviderConfig): string {
-		return providerConfig.discovery.advertisedReasoning === false ? "advertised-off-context-v6" : "context-v6";
 	}
 
 	#configuredDiscoveryCacheProviderId(providerConfig: DiscoveryProviderConfig): string {
 		if (providerConfig.discovery.type === "ollama") {
 			return resolveOllamaModelCacheProviderId(providerConfig.provider, providerConfig.baseUrl);
 		}
+		const reasoning = providerConfig.discovery.advertisedReasoning === false ? "advertised-off-" : "";
 		if (providerConfig.discovery.type === "openai-models-list") {
 			// context-v3 invalidates rows cached before server-advertised input
 			// modalities were parsed from `/v1/models`; warm v2 rows pinned
@@ -3173,13 +4781,21 @@ export class ModelRegistry {
 			// model; warm v5 rows stayed without the aliases, so an unsupported
 			// requested effort kept clamping to the tier below and a thinking-off
 			// request could reach a route that rejects it.
+			// context-v7 invalidates rows cached before a row's OpenRouter-style
+			// `pricing` was read; warm v6 rows reported $0 cost (issue #15655).
+			// context-v8 respects explicit price units and embedding input rates.
+			// context-v9 invalidates rows cached before the OpenRouter-style
+			// `reasoning: { supported_efforts, default_effort, mandatory }` object
+			// was read; warm v8 rows kept the guessed ladder and no `none` off-switch.
+			// context-v10 invalidates rows cached before a row's flat `context_window`
+			// was read (warm v9 rows kept the 128K default for ids absent from the
+			// bundled catalog) and rows that borrowed another provider's
+			// `supportsReasoningEffort` pin.
 			// `injectV1: false` additionally splits off its own namespace: rows
 			// cached from the `/v1`-injected URL can hold a different (smaller)
 			// model set and must never satisfy a bare provider's cache read.
-			const namespace =
-				providerConfig.discovery.injectV1 === false
-					? `${providerConfig.provider}:openai-models-list-bare-${this.advertisedReasoningCacheSuffix(providerConfig)}`
-					: `${providerConfig.provider}:openai-models-list-${this.advertisedReasoningCacheSuffix(providerConfig)}`;
+			const bare = providerConfig.discovery.injectV1 === false ? "bare-" : "";
+			const namespace = `${providerConfig.provider}:openai-models-list-${bare}${reasoning}context-v10`;
 			// A vendor-protocol entry's list is one endpoint's answer, in its protocol's
 			// shape, to its configured key: another of any of these never reads it.
 			return providerConfig.vendorProtocol
@@ -3197,15 +4813,37 @@ export class ModelRegistry {
 			// provider id) pinned gateway ids at `reasoning: false`. The opt-out
 			// gets its own namespace for the same reason it does above: under the
 			// `offline` strategy nothing else would refetch the other mode's rows.
-			return `${providerConfig.provider}:proxy-v2-${this.advertisedReasoningCacheSuffix(providerConfig)}`;
+			// context-v7 invalidates rows cached before the `reasoning` object
+			// ladder was read, as context-v9 does for openai-models-list above.
+			// context-v8 invalidates rows cached before a row's flat
+			// `context_window` was read or that borrowed another provider's
+			// effort pin, as context-v10 does for openai-models-list above.
+			return `${providerConfig.provider}:proxy-v2-${reasoning}context-v8`;
+		}
+		if (providerConfig.discovery.type === "lm-studio") {
+			// LM Studio rows go through the openai-models-list parser. context-v2
+			// invalidates rows cached before a row's flat `context_window` was
+			// read or that borrowed another provider's effort pin; the opt-out
+			// splits off as above.
+			return `${providerConfig.provider}:lm-studio-${reasoning}context-v2`;
 		}
 		if (providerConfig.discovery.type === "litellm") {
+			// rich-v11 invalidates rows that borrowed another provider's
+			// reasoning-effort pin, and `/v1/models` fallback rows cached before a
+			// flat `context_window` was read or that borrowed its effort map.
+			// rich-v10 invalidates rows that took `/model_group/info`'s defaulted
+			// `supports_function_calling: false` as `supportsTools: false` (#21061).
+			// rich-v9 invalidates rows cached before `reasoning_effort_levels` was
+			// read from per-deployment `model_info`.
+			// rich-v8 invalidates rosters the `/v1/models` fallback cached before the
+			// `reasoning` object ladder was read. The namespace follows the config,
+			// not the path that answered, so rich rosters refetch once as well.
 			// rich-v7 invalidates incomplete /v2/model/info rosters cached before
 			// pagination. rich-v6 moved decisions-mode groups to the Decisions
 			// runner; rich-v5 filtered known non-conversational modes. Bump this
 			// namespace alongside the catalog package's `litellm:rich-vN` when
 			// discovery behavior changes.
-			return `${providerConfig.provider}:litellm-rich-v7`;
+			return `${providerConfig.provider}:litellm-rich-v12`;
 		}
 		return providerConfig.provider;
 	}
@@ -3218,19 +4856,44 @@ export class ModelRegistry {
 	async #discoverProviderModels(
 		providerConfig: DiscoveryProviderConfig,
 		strategy: ModelRefreshStrategy,
+		forceLocalProbe: boolean,
 	): Promise<ConfiguredModelDiscoveryResult> {
-		const cacheProviderId = this.#configuredDiscoveryCacheProviderId(providerConfig);
+		// Read with the cache name below, which for a vendor-protocol entry hashes the same key in
+		// (`#endpointScopedCacheProviderId`): a key set while the cache read waits then takes the pass off its
+		// route instead of storing that key's list under the old key's name.
+		const startKey = this.#configuredApiKey(providerConfig.provider);
+		// A vendor entry under a runtime key (`--api-key`) reads a namespace nothing writes, since a runtime
+		// key's list is never stored: neither a fresh row nor a failed refresh's fallback is the configured
+		// key's list, which says nothing of what the runtime key reaches.
+		const configuredCacheProviderId = this.#configuredDiscoveryCacheProviderId(providerConfig);
+		const cacheProviderId =
+			providerConfig.vendorProtocol !== undefined && this.#runtimeKeyInUse(providerConfig.provider)
+				? `${configuredCacheProviderId}:runtime-key`
+				: configuredCacheProviderId;
 		// A vendor-protocol entry's list stands as long as a redirected built-in provider's does.
-		const cacheTtlMs = providerConfig.vendorProtocol ? ENDPOINT_ROSTER_CACHE_TTL_MS : BUILT_IN_DISCOVERY_CACHE_TTL_MS;
+		const cacheTtlMs = providerConfig.vendorProtocol ? ENDPOINT_ROSTER_CACHE_TTL_MS : DEFAULT_CACHE_TTL_MS;
 		const cached = await runInSlices(
 			readModelCacheSteps<Api>(cacheProviderId, cacheTtlMs, Date.now, this.#cacheDbPath),
 		);
 		const cacheOlderThanConfig = cached !== null && this.#isDiscoveryCacheOlderThanModelsConfig(cached.updatedAt);
-		const bypassFreshCache = providerConfig.discovery.type === "llama.cpp" && strategy === "online-if-uncached";
-		const effectiveStrategy =
+		const bypassFreshCache = strategy === "online-if-uncached" && providerConfig.discovery.type === "llama.cpp";
+		let effectiveStrategy =
 			strategy === "online-if-uncached" && (cacheOlderThanConfig || bypassFreshCache) ? "online" : strategy;
-		const willFetch =
-			effectiveStrategy === "online" || (effectiveStrategy === "online-if-uncached" && cached === null);
+		// The manager's own rule: an expired row, or a non-authoritative one past its retry interval, is refetched.
+		const willFetch = shouldFetchRemoteSources(
+			effectiveStrategy,
+			cached?.fresh === true,
+			cached?.authoritative === true,
+			cached ? Date.now() - cached.updatedAt : Number.POSITIVE_INFINITY,
+		);
+		const providerId = providerConfig.provider;
+		// The pass asks the address and key it started with. A reload or registration that moves the entry
+		// or changes its key stops each later list request (a page, a retry) and the cache write before
+		// they start; a redirect hop of a request already sent, or a write already queued, still goes on.
+		const onRoute = () =>
+			this.#discoverableProviders.some(p => p.provider === providerId && p.baseUrl === providerConfig.baseUrl) &&
+			!this.#vendorEntryMoved(providerConfig) &&
+			this.#configuredApiKey(providerId) === startKey;
 		const requiresAuth = !this.#keylessProviders.has(providerConfig.provider);
 		if (requiresAuth && willFetch) {
 			const apiKey = await this.#peekApiKeyForProvider(providerConfig.provider);
@@ -3253,18 +4916,87 @@ export class ModelRegistry {
 			}
 		}
 
-		const providerId = providerConfig.provider;
+		const discoveryType = providerConfig.discovery.type;
+		const optionalLocal =
+			providerConfig.optional &&
+			(discoveryType === "ollama" || discoveryType === "llama.cpp" || discoveryType === "lm-studio");
+		let finishLocalProbe: ((cooldownMs: number) => void) | undefined;
+		let skipLocalProbe = false;
+		if (optionalLocal && willFetch) {
+			const key = JSON.stringify([
+				providerId,
+				discoveryType,
+				providerConfig.baseUrl,
+				providerConfig.fallbackBaseUrls,
+			]);
+			let reservation = claimLocalModelDiscoveryProbe(key, forceLocalProbe, this.#cacheDbPath);
+			if (reservation === "running") {
+				const deadline = performance.now() + LOCAL_PROBE_JOIN_MS;
+				do {
+					await Bun.sleep(LOCAL_PROBE_POLL_MS);
+					reservation = claimLocalModelDiscoveryProbe(key, false, this.#cacheDbPath);
+				} while (reservation === "running" && performance.now() < deadline);
+
+				if (typeof reservation === "function") {
+					// The leader releases only after the positive row lands. Replay it
+					// even for llama.cpp, whose normal refresh rechecks a warm roster.
+					const latest = await runInSlices(
+						readModelCacheSteps<Api>(cacheProviderId, DEFAULT_CACHE_TTL_MS, Date.now, this.#cacheDbPath),
+					);
+					if (
+						latest?.fresh &&
+						latest.authoritative &&
+						!this.#isDiscoveryCacheOlderThanModelsConfig(latest.updatedAt)
+					) {
+						effectiveStrategy = "online-if-uncached";
+					}
+				}
+			}
+			if (typeof reservation === "function") finishLocalProbe = reservation;
+			else skipLocalProbe = reservation !== undefined;
+		}
+		let localProbeUnavailable = false;
 		let discoveryError: string | undefined;
 		let discoveryAuthRejected = false;
+		// Whether the list asked with a runtime key (`--api-key`) at any attempt, the first or a retry. It is
+		// read where each attempt selects its bearer (`#discoveryContext`), not at the preflight above: the
+		// list resolves its own key after that, and again on a retry.
+		let runtimeKeyList = false;
+		const discoveryContext = this.#discoveryContext(() => {
+			runtimeKeyList = true;
+		});
+		// A vendor-protocol entry's list follows its redirects through the credential boundary. Each list
+		// request first checks that the entry is still on its route; the hops of a redirect it already
+		// follows are not checked again, and none takes a header to another origin.
+		const routed = providerConfig.vendorProtocol
+			? withCredentialBoundary(discoveryContext.fetch)
+			: discoveryContext.fetch;
+		const listContext: DiscoveryContext = {
+			...discoveryContext,
+			fetch: Object.assign(
+				async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+					if (!onRoute()) throw new DOMException("the provider entry moved", "AbortError");
+					return routed(input, init);
+				},
+				{ preconnect: routed.preconnect },
+			),
+		};
 		const fetchDynamicModels = async (): Promise<readonly ModelSpec<Api>[] | null> => {
 			try {
+				// A vendor entry's list carries only the entry's own configured headers, as before: a
+				// registration's headers are bound to no address there, so they never reach it.
 				const resolvedHeaders = await resolveConfigHeaders(providerConfig.headers);
 				const requestConfig = { ...providerConfig, headers: resolvedHeaders };
 				// The cache keeps the endpoint's own rows; user overrides apply to what is served.
-				const models = await discoverModelsByProviderType(requestConfig, this.#discoveryContext());
+				const models = await discoverModelsByProviderType(requestConfig, listContext);
 				this.#lastDiscoveryWarnings.delete(providerId);
 				return models.map(toModelSpec);
 			} catch (error) {
+				if (optionalLocal && error instanceof DiscoveryEndpointUnavailableError) {
+					localProbeUnavailable = true;
+					this.#lastDiscoveryWarnings.delete(providerId);
+					return null;
+				}
 				discoveryError = error instanceof Error ? error.message : String(error);
 				// A 401/403 means the endpoint is reachable but rejected the
 				// request's credentials (or the keyless assumption). Surface it
@@ -3290,27 +5022,44 @@ export class ModelRegistry {
 			cacheProviderId,
 			cacheTtlMs,
 			fetchDynamicModels,
+			// An inferred entry's row is named by its address and configured key: a list fetched with a
+			// runtime key (`--api-key`) is that key's and is never stored there. Nothing is ever stored
+			// under the `:runtime-key` name, also when the runtime key is removed after the pass chose
+			// that name and the list then asks with the configured key.
+			shouldWriteCache: () =>
+				onRoute() &&
+				!(providerConfig.vendorProtocol && runtimeKeyList) &&
+				cacheProviderId === configuredCacheProviderId,
 		});
-		const result = await manager.refresh(effectiveStrategy);
-		const status = discoveryError
-			? result.models.length > 0
-				? "cached"
-				: discoveryAuthRejected
-					? "unauthenticated"
-					: "unavailable"
-			: effectiveStrategy === "offline"
-				? cached
+		const result = await manager.refresh(skipLocalProbe ? "offline" : effectiveStrategy).finally(() => {
+			finishLocalProbe?.(localProbeUnavailable ? DISCOVERY_RETRY_INTERVAL_MS : 0);
+		});
+		// A move or key change this check sees drops the list. The landing drops it for a later move as well,
+		// but not for a later key-only registration, which leaves the entry active.
+		if (!onRoute()) return { models: [], replaceRuntimeModels: false };
+		const status =
+			discoveryError || localProbeUnavailable || skipLocalProbe
+				? result.models.length > 0
 					? "cached"
-					: "idle"
-				: result.models.length > 0
-					? "ok"
-					: "empty";
+					: discoveryAuthRejected
+						? "unauthenticated"
+						: "unavailable"
+				: effectiveStrategy === "offline"
+					? cached
+						? "cached"
+						: "idle"
+					: result.models.length > 0
+						? "ok"
+						: "empty";
 		this.#providerDiscoveryStates.set(providerId, {
 			provider: providerId,
 			status,
 			optional: providerConfig.optional ?? false,
 			stale: result.stale || status === "cached" || ((cacheOlderThanConfig || bypassFreshCache) && status !== "ok"),
-			fetchedAt: discoveryError ? cached?.updatedAt : Date.now(),
+			fetchedAt:
+				discoveryError || localProbeUnavailable || skipLocalProbe
+					? (result.updatedAt ?? cached?.updatedAt)
+					: Date.now(),
 			models: result.models.map(model => model.id),
 			error: discoveryError,
 		});
@@ -3322,10 +5071,17 @@ export class ModelRegistry {
 		return {
 			models: this.#applyProviderModelOverrides(providerId, normalized),
 			replaceRuntimeModels: result.source === "provider",
+			// A vendor entry's list fetched with a runtime key removes none of the rows it has: it adds its own.
+			...(providerConfig.vendorProtocol !== undefined && runtimeKeyList ? { additive: true } : {}),
 		};
 	}
 
-	#discoveryContext(): DiscoveryContext {
+	/**
+	 * `onRuntimeKey` runs when a list attempt, the first or a retry, selects a runtime key
+	 * (`keys.setRuntime`, `--api-key`) as its bearer. It is read as that attempt's key is selected,
+	 * so a key set or removed at another moment does not change the answer.
+	 */
+	#discoveryContext(onRuntimeKey?: () => void): DiscoveryContext {
 		return {
 			fetch: this.#fetch,
 			getBearerApiKeyResolver: async provider => {
@@ -3333,7 +5089,16 @@ export class ModelRegistry {
 				if (!isDiscoveryBearerApiKey(apiKey)) {
 					return undefined;
 				}
-				return this.resolver(provider);
+				return createApiKeyResolver(
+					{
+						authStorage: this.authStorage,
+						getApiKeyWithCredentialForProvider: (provider, sessionId, options) => {
+							if (this.#runtimeKeyInUse(provider)) onRuntimeKey?.();
+							return this.getApiKeyWithCredentialForProvider(provider, sessionId, options);
+						},
+					},
+					provider,
+				);
 			},
 		};
 	}
@@ -3374,22 +5139,64 @@ export class ModelRegistry {
 	async #discoverBuiltInProviderModels(
 		strategy: ModelRefreshStrategy,
 		providerFilter: ReadonlySet<string> | undefined,
+		credentialScoped: CredentialScopedCacheDiscovery | undefined,
 		generations: ReadonlyMap<string, number>,
-	): Promise<BuiltInDiscoveryResult> {
+	): Promise<BuiltInDiscoveryPass> {
 		// Skip providers already handled by configured discovery (e.g. user-configured ollama with discovery.type)
 		const configuredDiscoveryProviders = new Set(this.#activeConfiguredDiscoveries().map(p => p.provider));
 		const managerOptions = await this.#collectBuiltInModelManagerOptions(
 			strategy,
 			providerFilter,
 			configuredDiscoveryProviders,
+			credentialScoped,
+			generations,
 		);
 		if (managerOptions.length === 0) {
-			return { models: [], authoritativeProviders: new Set(), replaceRuntimeProviders: new Set() };
+			return {
+				models: [],
+				authoritativeProviders: new Set(),
+				replaceRuntimeProviders: new Set(),
+				payloads: new Map(),
+			};
 		}
 		const writesBefore = getModelCacheWriteStats();
+		// A provider with multiple managers (e.g. special discovery plus an
+		// extension override) lands a composite; no single cache hit or payload proves it.
+		const managerCounts = new Map<string, number>();
+		for (const { providerId } of managerOptions) {
+			managerCounts.set(providerId, (managerCounts.get(providerId) ?? 0) + 1);
+		}
+		const startup = credentialScoped?.startup;
+		const launchPass = startup && startup.revision === this.#startupCacheRevision() ? startup : undefined;
+		const tracksLaunchHit = (options: ModelManagerOptions<Api>) =>
+			Boolean(options.cacheProviderId) &&
+			managerCounts.get(options.providerId) === 1 &&
+			!options.restoreCachedHeaders;
+		const pending = launchPass
+			? managerOptions.filter(
+					options => !tracksLaunchHit(options) || !this.#reuseStartupModelCache(options, launchPass),
+				)
+			: managerOptions;
+		// Read this pass's exact credential namespaces together. An absent member is a
+		// confirmed miss, not an instruction for its manager to query SQLite again.
+		const snapshots =
+			strategy === "offline" && pending.length > 1
+				? readModelCaches<Api>(
+						pending.map(options => options.cacheProviderId ?? options.providerId),
+						DEFAULT_CACHE_TTL_MS,
+						Date.now,
+						this.#cacheDbPath,
+					)
+				: undefined;
 		const discoveries = await Promise.all(
-			managerOptions.map(options =>
-				this.#discoverWithModelManager(options, strategy, generations.get(options.providerId) ?? 0),
+			pending.map(options =>
+				this.#discoverWithModelManager(
+					options,
+					strategy,
+					generations.get(options.providerId) ?? 0,
+					snapshots,
+					launchPass && tracksLaunchHit(options) ? launchPass : undefined,
+				),
 			),
 		);
 		const writesAfter = getModelCacheWriteStats();
@@ -3407,8 +5214,10 @@ export class ModelRegistry {
 		}
 		const authoritativeProviders = new Set<string>();
 		const replaceRuntimeProviders = new Set<string>();
+		const additiveProviders = new Set<string>();
+		const payloads = new Map<string, string>();
 		const models: Model<Api>[] = [];
-		for (const discovery of discoveries) {
+		for (const [index, discovery] of discoveries.entries()) {
 			models.push(...discovery.models);
 			for (const provider of discovery.authoritativeProviders) {
 				authoritativeProviders.add(provider);
@@ -3416,36 +5225,47 @@ export class ModelRegistry {
 			for (const provider of discovery.replaceRuntimeProviders) {
 				replaceRuntimeProviders.add(provider);
 			}
+			for (const provider of discovery.additiveProviders ?? []) additiveProviders.add(provider);
+			const { providerId } = pending[index];
+			if (discovery.payload !== undefined && managerCounts.get(providerId) === 1) {
+				payloads.set(providerId, discovery.payload);
+			}
 		}
-		return { models, authoritativeProviders, replaceRuntimeProviders };
+		return { models, authoritativeProviders, replaceRuntimeProviders, additiveProviders, payloads };
 	}
 
 	/**
-	 * Resolve the key built-in discovery uses for `providerId`. `cacheProviderId`
-	 * is the namespace probed to skip an OAuth refresh while its cache is fresh;
-	 * `undefined` for a credential-scoped catalog, whose namespace only the
-	 * account's credential determines (the write side hashes it in).
+	 * Resolve the key built-in discovery uses for `providerId`, and whether it is a
+	 * runtime key. `cacheProviderId` is the namespace probed to skip an OAuth refresh
+	 * while its cache is fresh; `undefined` for a credential-scoped catalog, whose
+	 * namespace only the account's credential determines (the write side hashes it in).
 	 */
 	async #resolveBuiltInDiscoveryApiKey(
 		providerId: string,
 		strategy: ModelRefreshStrategy,
 		cacheProviderId: string | undefined,
 		authoritative: boolean,
-	): Promise<string | undefined> {
+	): Promise<BuiltInDiscoveryKey> {
+		// Each `runtime` is read immediately before the call that selects its key, so both see one
+		// runtime override: one set or removed while a peek or refresh waits does not relabel the key.
+		const peekedRuntime = this.#runtimeKeyInUse(providerId);
 		const peekedKey = await this.#peekApiKeyForProvider(providerId);
+		const peeked: BuiltInDiscoveryKey = { key: peekedKey, runtime: peekedRuntime };
 		if (isAuthenticated(peekedKey)) {
-			return peekedKey;
+			return peeked;
 		}
 		if (strategy === "offline") {
 			// Offline discovery only reads the cache. An expired access token still
 			// names its account (Cursor scopes rows on the JWT subject), so it keys
 			// the same row the last online pass wrote with the then-live token.
-			if (cacheProviderId !== undefined) return peekedKey;
-			return (await this.#peekApiKeyForProvider(providerId, { includeExpired: true })) ?? peekedKey;
+			if (cacheProviderId !== undefined) return peeked;
+			const expiredRuntime = this.#runtimeKeyInUse(providerId);
+			const expiredKey = await this.#peekApiKeyForProvider(providerId, { includeExpired: true });
+			return expiredKey === undefined ? peeked : { key: expiredKey, runtime: expiredRuntime };
 		}
 		const oauthCredentials = getOAuthCredentialsForProvider(this.authStorage, providerId);
 		if (oauthCredentials.length === 0) {
-			return peekedKey;
+			return peeked;
 		}
 		// Authoritative providers prune bundled models only when their manager is
 		// actually constructed, which needs an authenticated key. A fresh cache does
@@ -3456,45 +5276,227 @@ export class ModelRegistry {
 		// A credential-scoped catalog has no credential-less namespace to probe,
 		// and only its manager can load the account's rows, so it always refreshes.
 		if (strategy === "online-if-uncached" && !authoritative && cacheProviderId !== undefined) {
-			// Mirror shouldFetchRemoteSources: built-in managers use the catalog's
-			// default TTL, so only refresh when the manager will actually fetch.
+			// Built-in managers use the catalog's default TTL: only refresh when the manager will actually fetch.
 			const cache = await runInSlices(
-				readModelCacheSteps<Api>(cacheProviderId, BUILT_IN_DISCOVERY_CACHE_TTL_MS, Date.now, this.#cacheDbPath),
+				readModelCacheSteps<Api>(cacheProviderId, DEFAULT_CACHE_TTL_MS, Date.now, this.#cacheDbPath),
 			);
 			const cacheAgeMs = cache ? Date.now() - cache.updatedAt : Number.POSITIVE_INFINITY;
-			if (cache?.fresh && (cache.authoritative || cacheAgeMs < BUILT_IN_DISCOVERY_NON_AUTHORITATIVE_RETRY_MS)) {
-				return peekedKey;
+			if (!shouldFetchRemoteSources(strategy, cache?.fresh === true, cache?.authoritative === true, cacheAgeMs)) {
+				return peeked;
 			}
 		}
 		try {
-			return await this.getApiKeyForProvider(providerId);
+			const runtime = this.#runtimeKeyInUse(providerId);
+			return { key: await this.getApiKeyForProvider(providerId), runtime };
 		} catch (error) {
 			logger.debug("OAuth refresh failed during model discovery preflight", {
 				provider: providerId,
 				error: error instanceof Error ? error.message : String(error),
 			});
-			return peekedKey;
+			return peeked;
 		}
 	}
 
+	#hasStartupDiscoveryAuth(provider: string): boolean {
+		return (
+			this.#keylessProviders.has(provider) ||
+			this.authStorage.keys.source(provider, { env: "aliases" }) !== undefined ||
+			this.authStorage.keys.keyless(provider) ||
+			this.authStorage.credentials.hasOAuth(provider)
+		);
+	}
+
+	#canUseDescriptorWithoutAuth(descriptor: ProviderDescriptor): boolean {
+		const { providerId } = descriptor;
+		return (
+			descriptor.allowUnauthenticated === true ||
+			(MODELS_DEV_CATALOG_PROVIDER_ID_LOOKUP[providerId] === true && !descriptor.dynamicModelsAuthoritative) ||
+			(providerId === "vllm" &&
+				(this.#runtimeProviderOverrides.has(providerId) ||
+					this.#providerOverrides.has(providerId) ||
+					this.#keylessProviders.has(providerId)))
+		);
+	}
+
 	/**
-	 * Resolve the GCP project id for Gemini CLI quota discovery from the stored
-	 * OAuth credential matched to the token in use. Used only as a fallback for
-	 * the discovery fast path, where `peekApiKey` returns the bare access token
-	 * (stripping the structured identity); matching strictly by `access` avoids
-	 * attaching an unrelated account's project. Workspace/Standard accounts
-	 * require the id because project-less `loadCodeAssist` cannot resolve one.
+	 * `generation`: the discovery generation of the pass these options serve
+	 * (`#endpointGenerations`); the current one when no pass will run them.
+	 * `runtime`: `apiKey` is a runtime key (`#resolveBuiltInDiscoveryApiKey`).
 	 */
-	#resolveGeminiCliDiscoveryProjectId(oauthToken: string): string | undefined {
-		const credentials = getOAuthCredentialsForProvider(this.authStorage, "google-gemini-cli");
-		const projectId = credentials.find(credential => credential.access === oauthToken)?.projectId?.trim();
-		return projectId ? projectId : undefined;
+	#createDescriptorModelManagerOptions(
+		descriptor: ProviderDescriptor,
+		apiKey: string | undefined,
+		generation = this.#endpointGenerations.get(descriptor.providerId) ?? 0,
+		runtime = false,
+	): ModelManagerOptions<Api> {
+		// Residency belongs to the token selected for discovery, not another
+		// stored account that happens to appear first in the pool.
+		const identity = getOAuthCredentialsForProvider(this.authStorage, descriptor.providerId).find(
+			credential => credential.access === apiKey,
+		);
+		const providerBaseUrl = this.#descriptorBaseUrl(descriptor.providerId);
+		const redirected = this.#takesRosterFromEndpoint(descriptor.providerId);
+		const discoveryConfig = {
+			apiKey: isDiscoveryBearerApiKey(apiKey) ? apiKey : undefined,
+			baseUrl: providerBaseUrl,
+			baseUrlApis: this.#endpointApis(descriptor.providerId, this.#providerOverrides.get(descriptor.providerId)),
+			// Every list request follows its redirects through the credential boundary: a hop to another
+			// origin carries none of the request's headers, its key header (`x-api-key`, `x-goog-api-key`) included.
+			fetch: this.#builtInModelListFetch(descriptor.providerId, providerBaseUrl),
+			region: identity?.region,
+			inferenceRegion: identity?.inferenceRegion,
+			orgId: identity?.orgId,
+			redirected,
+		};
+		const preparedConfig =
+			getProviderDefinition(descriptor.providerId)?.prepareModelDiscovery?.(discoveryConfig) ?? discoveryConfig;
+		let managerOptions = this.#withRuntimeDiscovery(descriptor.createModelManagerOptions(preparedConfig), apiKey);
+		const fetchVendorModels = managerOptions.fetchDynamicModels;
+		// Redirected vendors keep only their own model classes; an endpoint whose list
+		// is the provider's roster (`#takesRosterFromEndpoint`) also keeps an id in no
+		// known class. Ollama Cloud keeps what its manager lists (`FAMILY_UNFILTERED_PROVIDERS`).
+		// They cache under the endpoint-scoped id the startup read names
+		// (`#resolveStartupModelCacheProviderId`), whether their rows come from a
+		// dynamic fetch or only from the shared catalog. Managers with an explicit
+		// namespace (aggregators and local servers) keep their full roster.
+		const isRedirectedBuiltIn =
+			providerBaseUrl !== undefined &&
+			managerOptions.cacheProviderId === undefined &&
+			isGeneratedProvider(descriptor.providerId) &&
+			!isProviderCatalogEndpointUrl(descriptor.providerId, providerBaseUrl);
+		if (isRedirectedBuiltIn) {
+			managerOptions = {
+				...managerOptions,
+				cacheProviderId: this.#standardModelListCacheProviderId(descriptor.providerId, providerBaseUrl),
+				...(fetchVendorModels &&
+					!FAMILY_UNFILTERED_PROVIDERS.has(descriptor.providerId) && {
+						fetchDynamicModels: async (signal?: AbortSignal) => {
+							const models = await fetchVendorModels(signal);
+							if (!models) return null;
+							// An id of another vendor's family is never offered, also where the endpoint's
+							// list is the roster. Ownership and class read the id with the provider's own
+							// prefix stripped (`openai/gpt-4o-mini` is OpenAI's); the row keeps the id the
+							// endpoint listed, and sends it.
+							const offered: ModelSpec<Api>[] = [];
+							for (const model of models) {
+								while (sliceExpired()) await nextSlice();
+								const localId = providerLocalId(descriptor.providerId, model.id);
+								if (
+									providerOwnsModelId(descriptor.providerId, localId) ||
+									(redirected &&
+										classifyModel(descriptor.providerId, localId, { lenient: true }).class === "unknown")
+								) {
+									offered.push(model);
+								}
+							}
+							return offered;
+						},
+					}),
+			};
+		}
+		// At a LiteLLM gateway the gateway's own list is the roster: only the list request changes.
+		if (this.#atGateway(descriptor.providerId)) {
+			managerOptions = this.#withGatewayModelList(managerOptions, descriptor.providerId, generation);
+		}
+		const modelsDev = managerOptions.modelsDev
+			? { ...managerOptions.modelsDev, additiveOnly: true }
+			: modelsDevCatalogFallback(descriptor.providerId, this.#fetch);
+		const shouldWriteCache = managerOptions.shouldWriteCache;
+		// A redirected roster's row is named by the configured key; a list fetched with a runtime key
+		// (`--api-key`) is that key's, so it is used for the session, never stored under the configured
+		// key's row and never the roster. `runtime` was read as the key was selected: a key set or removed
+		// while the list is in flight does not change it. A gateway's list always asks with the configured key.
+		const runtimeKeyList = redirected && !this.#atGateway(descriptor.providerId) && runtime;
+		const withModelsDev: ModelManagerOptions<Api> = {
+			...managerOptions,
+			...(modelsDev && { modelsDev }),
+			shouldWriteCache: () => !runtimeKeyList && (shouldWriteCache?.() ?? true),
+		};
+		if (!redirected) return withModelsDev;
+		// A redirected endpoint's model list is the roster: a successful fetch prunes
+		// the bundled slice to what it listed, of every kind, in its own namespace
+		// (the one startup reads), and what it says about a listed model replaces the
+		// catalog's. Every built-in manager that lists models records each row's
+		// description there (`"described"`), so a field the endpoint omits keeps the
+		// catalog's value, the shared catalog's included; the rows of any other
+		// manager replace the catalog's outright. A runtime key's manager also keeps only
+		// the rows its list named: a catalog row it did not name is not that key's list,
+		// and landing it would replace the description another list gave. Those rows
+		// prune nothing and set no roster: they land beside the provider's
+		// (`#discoverWithModelManager`). Its manager reads a namespace nothing writes, so
+		// a fresh row the configured key stored never stands in for asking the endpoint
+		// with the runtime key.
+		const cacheProviderId = this.#resolveStartupModelCacheProviderId(descriptor.providerId);
+		const options: ModelManagerOptions<Api> = {
+			...withModelsDev,
+			cacheProviderId: runtimeKeyList ? `${cacheProviderId}:runtime-key` : cacheProviderId,
+			dynamicModelsAuthoritative:
+				withModelsDev.dynamicModelsAuthoritative || withModelsDev.fetchDynamicModels !== undefined,
+			dynamicInputAuthoritative: withModelsDev.dynamicInputAuthoritative === "described" ? "described" : true,
+			dynamicReasoningAuthoritative:
+				withModelsDev.dynamicReasoningAuthoritative === "described" ? "described" : true,
+			retainedRowsAuthoritative: true,
+			dynamicKindsAuthoritative: true,
+			cacheTtlMs: ENDPOINT_ROSTER_CACHE_TTL_MS,
+		};
+		// Its rows land beside the provider's running rows (`#discoverWithModelManager`).
+		if (runtimeKeyList) this.#runtimeKeyManagerOptions.add(options);
+		return options;
+	}
+
+	#configuredModelListHeaders(providerId: string, baseUrl: string | undefined): Record<string, string> | undefined {
+		const file = this.#providerOverrides.get(providerId);
+		if (
+			!file?.headers ||
+			!file.baseUrl ||
+			!baseUrl ||
+			!STANDARD_MODEL_LIST_PROVIDER_IDS.has(providerId) ||
+			!isGeneratedProvider(providerId) ||
+			AUTHORITATIVE_RUNTIME_CATALOG_PROVIDERS.has(providerId) ||
+			isCredentialScopedModelCacheProvider(providerId) ||
+			this.#runtimeModelManagers.has(providerId) ||
+			this.#discoverableProviders.some(discovery => discovery.provider === providerId) ||
+			this.#atGateway(providerId)
+		)
+			return undefined;
+		const address = URL.parse(baseUrl)?.href.replace(/\/+$/, "");
+		if (
+			!address ||
+			URL.parse(file.baseUrl)?.href.replace(/\/+$/, "") !== address ||
+			isProviderCatalogEndpointUrl(providerId, address)
+		)
+			return undefined;
+		const effective = resolveOpenAIVendorBaseUrl(providerId, resolveAnthropicVendorBaseUrl(providerId, address));
+		return URL.parse(effective)?.href.replace(/\/+$/, "") === address ? file.headers : undefined;
+	}
+
+	#standardModelListCacheProviderId(
+		providerId: string,
+		baseUrl: string | undefined,
+		namespace = resolveModelCacheProviderId(providerId, { baseUrl }),
+	): string {
+		const headers = this.#configuredModelListHeaders(providerId, baseUrl);
+		// The same endpoint and key can list different models when a configured header selects an account.
+		return headers ? `${namespace}:list-headers:${Bun.hash(JSON.stringify(headers)).toString(36)}` : namespace;
+	}
+
+	/** Bind file headers to the list's first origin, before following any redirects. */
+	#builtInModelListFetch(providerId: string, baseUrl: string | undefined): FetchImpl {
+		const rawHeaders = this.#configuredModelListHeaders(providerId, baseUrl);
+		const origin = rawHeaders && baseUrl ? URL.parse(baseUrl)?.origin : undefined;
+		if (!rawHeaders || !origin) return withCredentialBoundary(this.#fetch);
+		const headers = Object.fromEntries(
+			Object.entries(rawHeaders).map(([name, value]) => [name.toLowerCase(), value]),
+		);
+		return withCredentialBoundary(this.#fetch, { origin, headers });
 	}
 
 	async #collectBuiltInModelManagerOptions(
 		strategy: ModelRefreshStrategy,
 		providerFilter: ReadonlySet<string> | undefined,
 		configuredDiscoveryProviders: ReadonlySet<string>,
+		credentialScoped: CredentialScopedCacheDiscovery | undefined,
+		generations: ReadonlyMap<string, number>,
 	): Promise<ModelManagerOptions<Api>[]> {
 		const specialProviderDescriptors: Array<{
 			providerId: string;
@@ -3502,36 +5504,20 @@ export class ModelRegistry {
 			createOptions: (key: string, raw: string | undefined) => ModelManagerOptions<Api>;
 		}> = [
 			{
-				providerId: "google-antigravity",
-				resolveKey: extractGoogleOAuthToken,
-				createOptions: oauthToken =>
-					googleAntigravityModelManagerOptions({
+				providerId: "kiro",
+				resolveKey: value => value,
+				createOptions: apiKey =>
+					kiroModelManagerOptions({
+						apiKey,
 						resolveAccounts: async () => {
-							const accounts = await resolveOAuthDiscoveryAccounts(
-								this.authStorage,
-								"google-antigravity",
-								oauthToken,
-							);
+							const accounts = await resolveOAuthDiscoveryAccounts(this.authStorage, "kiro", apiKey);
 							return (
 								accounts?.map(account => ({
-									accessToken: account.accessToken,
+									apiKey: account.apiKey,
 									accountKey: oauthAccountKey(account),
-									projectId: account.projectId,
 								})) ?? null
 							);
 						},
-						endpoint: this.#descriptorBaseUrl("google-antigravity"),
-						fetch: this.#fetch,
-					}),
-			},
-			{
-				providerId: "google-gemini-cli",
-				resolveKey: extractGoogleOAuthToken,
-				createOptions: (oauthToken, raw) =>
-					googleGeminiCliModelManagerOptions({
-						oauthToken,
-						projectId: extractGoogleOAuthProjectId(raw) ?? this.#resolveGeminiCliDiscoveryProjectId(oauthToken),
-						endpoint: this.#descriptorBaseUrl("google-gemini-cli"),
 						fetch: this.#fetch,
 					}),
 			},
@@ -3568,17 +5554,27 @@ export class ModelRegistry {
 			},
 		];
 		const disabledProviders = getDisabledProviderIdsFromSettings(this.#settings);
-		const standardProviderDescriptors = PROVIDER_DESCRIPTORS.filter(descriptor => {
-			if (disabledProviders.has(descriptor.providerId)) return false;
-			if (configuredDiscoveryProviders.has(descriptor.providerId)) return false;
-			if (this.#runtimeModelManagers.has(descriptor.providerId)) return false;
-			return providerFilter ? providerFilter.has(descriptor.providerId) : true;
-		});
-		const enabledSpecialProviderDescriptors = specialProviderDescriptors.filter(descriptor => {
-			if (disabledProviders.has(descriptor.providerId)) return false;
-			if (configuredDiscoveryProviders.has(descriptor.providerId)) return false;
-			return providerFilter ? providerFilter.has(descriptor.providerId) : true;
-		});
+		// A pi-native override routes the provider through a gateway, which is not
+		// the provider's listing API. Descriptors that ignore the override's base
+		// URL would also send the gateway key to the provider itself.
+		const discoverable = (providerId: string): boolean =>
+			!disabledProviders.has(providerId) &&
+			(this.#runtimeProviderOverrides.get(providerId)?.transport ??
+				this.#providerOverrides.get(providerId)?.transport) !== "pi-native" &&
+			!configuredDiscoveryProviders.has(providerId) &&
+			(providerFilter?.has(providerId) ?? true);
+		const standardProviderDescriptors = PROVIDER_DESCRIPTORS.filter(
+			descriptor => discoverable(descriptor.providerId) && !this.#runtimeModelManagers.has(descriptor.providerId),
+		);
+		const enabledSpecialProviderDescriptors = specialProviderDescriptors.filter(descriptor =>
+			discoverable(descriptor.providerId),
+		);
+		const resolveKey = (provider: string, cacheProviderId: string | undefined, authoritative: boolean) => {
+			// No credential-scoped key to look up. Still let unauthenticated
+			// descriptors and shared/runtime catalogs build their offline options.
+			if (credentialScoped && !this.#hasStartupDiscoveryAuth(provider)) return undefined;
+			return this.#resolveBuiltInDiscoveryApiKey(provider, strategy, cacheProviderId, authoritative);
+		};
 		const standardProviderKeys = await Promise.all(
 			standardProviderDescriptors.map(async descriptor => {
 				while (sliceExpired()) await nextSlice();
@@ -3586,9 +5582,8 @@ export class ModelRegistry {
 					? undefined
 					: this.#resolveStartupModelCacheProviderId(descriptor.providerId);
 				// A redirected endpoint's discovery is authoritative: its manager must be built to prune.
-				return this.#resolveBuiltInDiscoveryApiKey(
+				return resolveKey(
 					descriptor.providerId,
-					strategy,
 					cacheProviderId,
 					descriptor.dynamicModelsAuthoritative === true || this.#takesRosterFromEndpoint(descriptor.providerId),
 				);
@@ -3597,10 +5592,9 @@ export class ModelRegistry {
 		const specialKeys = await Promise.all(
 			enabledSpecialProviderDescriptors.map(async descriptor => {
 				while (sliceExpired()) await nextSlice();
-				return this.#resolveBuiltInDiscoveryApiKey(
+				return resolveKey(
 					descriptor.providerId,
-					strategy,
-					descriptor.providerId,
+					isCredentialScopedModelCacheProvider(descriptor.providerId) ? undefined : descriptor.providerId,
 					AUTHORITATIVE_RUNTIME_CATALOG_PROVIDERS.has(descriptor.providerId),
 				);
 			}),
@@ -3610,127 +5604,16 @@ export class ModelRegistry {
 			// Some descriptors build seed catalogs here, through the rule cascade.
 			while (sliceExpired()) await nextSlice();
 			const descriptor = standardProviderDescriptors[i];
-			const apiKey = standardProviderKeys[i];
-			const hasExplicitVllmConfig =
-				descriptor.providerId === "vllm" &&
-				(this.#runtimeProviderOverrides.has(descriptor.providerId) ||
-					this.#providerOverrides.has(descriptor.providerId) ||
-					this.#keylessProviders.has(descriptor.providerId));
-			const supportsSharedCatalog = MODELS_DEV_CATALOG_PROVIDER_ID_LOOKUP[descriptor.providerId] === true;
-			const canUseSharedCatalogWithoutAuth = supportsSharedCatalog && !descriptor.dynamicModelsAuthoritative;
-			if (
-				isAuthenticated(apiKey) ||
-				descriptor.allowUnauthenticated ||
-				hasExplicitVllmConfig ||
-				canUseSharedCatalogWithoutAuth
-			) {
-				// Residency belongs to the token selected for discovery, not another
-				// stored account that happens to appear first in the pool.
-				const identity = getOAuthCredentialsForProvider(this.authStorage, descriptor.providerId).find(
-					credential => credential.access === apiKey,
-				);
-				const providerBaseUrl = this.#descriptorBaseUrl(descriptor.providerId);
-				const redirected = this.#takesRosterFromEndpoint(descriptor.providerId);
-				const discoveryConfig = {
-					apiKey: isDiscoveryBearerApiKey(apiKey) ? apiKey : undefined,
-					baseUrl: providerBaseUrl,
-					baseUrlApis: this.#endpointApis(
-						descriptor.providerId,
-						this.#providerOverrides.get(descriptor.providerId),
-					),
-					fetch: this.#fetch,
-					region: identity?.region,
-					inferenceRegion: identity?.inferenceRegion,
-					orgId: identity?.orgId,
-					redirected,
-				};
-				const preparedConfig =
-					getProviderDefinition(descriptor.providerId)?.prepareModelDiscovery?.(discoveryConfig) ??
-					discoveryConfig;
-				let managerOptions = descriptor.createModelManagerOptions(preparedConfig);
-				const fetchVendorModels = managerOptions.fetchDynamicModels;
-				// A built-in generated provider redirected away from its own catalog
-				// endpoint (a vendor pointed at a proxy) caches under the endpoint-scoped
-				// id the startup read names (`#resolveStartupModelCacheProviderId`),
-				// whether its rows come from a dynamic fetch or only from the shared
-				// catalog, and filters its discovered roster to the families it owns, so
-				// a proxy's aggregate list cannot pollute the vendor namespace. Only a
-				// manager that sets no cacheProviderId of its own is rescoped here: a
-				// provider that pins its own namespace (an aggregator, a local server)
-				// keeps its full roster and its own cache id.
-				const isRedirectedBuiltIn =
-					providerBaseUrl !== undefined &&
-					managerOptions.cacheProviderId === undefined &&
-					isGeneratedProvider(descriptor.providerId) &&
-					!isProviderCatalogEndpointUrl(descriptor.providerId, providerBaseUrl);
-				if (isRedirectedBuiltIn) {
-					managerOptions = {
-						...managerOptions,
-						cacheProviderId: resolveModelCacheProviderId(descriptor.providerId, { baseUrl: providerBaseUrl }),
-						...(fetchVendorModels && {
-							fetchDynamicModels: async () => {
-								const models = await fetchVendorModels();
-								if (!models) return models;
-								// Discovery already maps a listing under the provider's own prefix to its
-								// bare id (`ListingRoster`). A provider that takes its roster from its
-								// endpoint (`redirected`) offers every id the endpoint lists, also one in no
-								// known family (an embedding model, a new id), but never one of another
-								// vendor's family. A built-in provider at another endpoint keeps an unnamed
-								// prefixed listing's listed id as its name, even where models.dev names the
-								// bare id: its `unnamedListing` mark is dropped here.
-								const offered: ModelSpec<Api>[] = [];
-								for (const model of models) {
-									if (
-										!providerOwnsModelId(descriptor.providerId, model.id) &&
-										!(
-											redirected &&
-											classifyModel(descriptor.providerId, model.id, { lenient: true }).class === "unknown"
-										)
-									) {
-										continue;
-									}
-									if (model.unnamedListing !== true) {
-										offered.push(model);
-										continue;
-									}
-									const { unnamedListing: _named, ...listed } = model;
-									offered.push(listed);
-								}
-								return offered;
-							},
-						}),
-					};
-				}
-				const modelsDev = managerOptions.modelsDev
-					? { ...managerOptions.modelsDev, additiveOnly: true }
-					: modelsDevCatalogFallback(descriptor.providerId, this.#fetch);
-				const withModelsDev = modelsDev ? { ...managerOptions, modelsDev } : managerOptions;
-				// A redirected endpoint's model list is the roster: a successful fetch
-				// prunes the bundled slice to what it listed, of every kind, in its own
-				// namespace, and what it says about a listed model replaces the catalog's.
-				// Every built-in manager that lists models records each row's description
-				// there (`"described"`), so a field the endpoint omits keeps the catalog's
-				// value, the shared catalog's included; the rows of any other manager
-				// replace the catalog's outright.
+			const resolved = standardProviderKeys[i];
+			const apiKey = resolved?.key;
+			const generation = generations.get(descriptor.providerId) ?? 0;
+			// A pass a gateway owner change superseded while it waited asks nothing: its list would be
+			// the old owner's. A change between two owners off a gateway keeps the request, whose answer
+			// the pass then drops (`#discoverWithModelManager`).
+			if ((this.#gatewayOwnerGenerations.get(descriptor.providerId) ?? 0) > generation) continue;
+			if (isAuthenticated(apiKey) || this.#canUseDescriptorWithoutAuth(descriptor)) {
 				options.push(
-					redirected
-						? {
-								...withModelsDev,
-								cacheProviderId: this.#endpointRosterCacheProviderId(
-									descriptor.providerId,
-									withModelsDev.cacheProviderId ?? descriptor.providerId,
-								),
-								dynamicModelsAuthoritative:
-									withModelsDev.dynamicModelsAuthoritative || withModelsDev.fetchDynamicModels !== undefined,
-								dynamicInputAuthoritative:
-									withModelsDev.dynamicInputAuthoritative === "described" ? "described" : true,
-								dynamicReasoningAuthoritative:
-									withModelsDev.dynamicReasoningAuthoritative === "described" ? "described" : true,
-								retainedRowsAuthoritative: true,
-								dynamicKindsAuthoritative: true,
-								cacheTtlMs: ENDPOINT_ROSTER_CACHE_TTL_MS,
-							}
-						: withModelsDev,
+					this.#createDescriptorModelManagerOptions(descriptor, apiKey, generation, resolved?.runtime === true),
 				);
 			}
 		}
@@ -3738,11 +5621,33 @@ export class ModelRegistry {
 		for (let i = 0; i < enabledSpecialProviderDescriptors.length; i++) {
 			while (sliceExpired()) await nextSlice();
 			const descriptor = enabledSpecialProviderDescriptors[i];
-			const key = descriptor.resolveKey(specialKeys[i]);
+			const raw = specialKeys[i]?.key;
+			const key = descriptor.resolveKey(raw);
 			if (!isAuthenticated(key)) {
 				continue;
 			}
-			options.push(descriptor.createOptions(key, specialKeys[i]));
+			options.push(this.#withRuntimeDiscovery(descriptor.createOptions(key, raw), key));
+		}
+
+		// A pi-native provider's roster is its gateway's: the gateway lists what it
+		// routes, including models it discovered that this install does not bundle.
+		for (const providerId of new Set([...this.#providerOverrides.keys(), ...this.#runtimeProviderOverrides.keys()])) {
+			const gateway = this.#piNativeGateway(providerId);
+			if (!gateway || disabledProviders.has(providerId) || configuredDiscoveryProviders.has(providerId)) continue;
+			if ((providerFilter && !providerFilter.has(providerId)) || this.#runtimeModelManagers.has(providerId))
+				continue;
+			const cacheProviderId = resolvePiNativeModelCacheProviderId(providerId, gateway);
+			// The same bearer the provider's pi-native streams carry.
+			const apiKey = (await this.#resolveBuiltInDiscoveryApiKey(providerId, strategy, cacheProviderId, true)).key;
+			options.push(
+				piNativeModelManagerOptions({
+					providerId,
+					baseUrl: gateway.baseUrl,
+					apiKey: isAuthenticated(apiKey) ? apiKey : undefined,
+					cacheProviderId,
+					fetch: this.#fetch,
+				}),
+			);
 		}
 
 		// Catalog-only providers have no endpoint manager. Give their bundled
@@ -3752,9 +5657,7 @@ export class ModelRegistry {
 		for (const providerId of MODELS_DEV_CATALOG_PROVIDER_IDS) {
 			if (BUILT_IN_MODEL_MANAGER_PROVIDER_IDS[providerId] === true) continue;
 			if (bundledProviderIds[providerId] !== true) continue;
-			if (disabledProviders.has(providerId) || configuredDiscoveryProviders.has(providerId)) continue;
-			if (providerFilter && !providerFilter.has(providerId)) continue;
-			if (this.#runtimeModelManagers.has(providerId)) continue;
+			if (!discoverable(providerId) || this.#runtimeModelManagers.has(providerId)) continue;
 			const modelsDev = modelsDevCatalogFallback(providerId, this.#fetch);
 			if (!modelsDev) continue;
 			options.push({
@@ -3778,11 +5681,86 @@ export class ModelRegistry {
 		return options;
 	}
 
+	/**
+	 * A built-in provider's discovery with an extension's `discoverModels` in place of its
+	 * roster fetch; caching, merging, and authority stay the built-in manager's.
+	 */
+	#withRuntimeDiscovery(options: ModelManagerOptions<Api>, apiKey: string | undefined): ModelManagerOptions<Api> {
+		const discover = this.#runtimeDiscoveries.get(options.providerId);
+		if (!discover) return options;
+		const providerId = options.providerId;
+		return {
+			...options,
+			fetchDynamicModels: async () => {
+				const accounts = isAuthenticated(apiKey)
+					? await resolveOAuthDiscoveryAccounts(this.authStorage, providerId, apiKey)
+					: [];
+				if (!accounts) return null;
+				const models = await discover({
+					accounts,
+					baseUrl: this.#descriptorBaseUrl(providerId),
+					fetch: this.#fetch,
+				});
+				return models && [...models];
+			},
+		};
+	}
+
+	/**
+	 * A built-in provider's discovery with its gateway's list request (`fetchGatewayModelList`)
+	 * in place of its own; caching, merging and authority stay the built-in manager's. The
+	 * request resolves the provider's configured key reference itself, so a runtime, stored or
+	 * other cascade credential never reaches it, and the key it sends is the one its cache row
+	 * names. A pass whose owner changed after `generation` stores no cache row, also when its
+	 * write had started: the row is no longer its owner's.
+	 */
+	#withGatewayModelList(
+		options: ModelManagerOptions<Api>,
+		providerId: string,
+		generation: number,
+	): ModelManagerOptions<Api> {
+		const config = this.#providerOverrides.get(providerId);
+		// `#atGateway` holds both.
+		if (config?.baseUrl === undefined || config.apiKey === undefined) return options;
+		const { baseUrl, apiKey: keyReference } = config;
+		// The gateway's list goes through the provider's own proxy (`PI_PROXY_<PROVIDER>`, then `PI_PROXY`), as
+		// its model requests do, and follows its redirects through the credential boundary (`withCredentialBoundary`).
+		const fetch = withCredentialBoundary(wrapFetchForProxy(this.#fetch, providerId));
+		const shouldWriteCache = options.shouldWriteCache;
+		return {
+			...options,
+			fetchDynamicModels: signal => fetchGatewayModelList({ providerId, baseUrl, keyReference, fetch, signal }),
+			shouldWriteCache: () =>
+				(this.#endpointGenerations.get(providerId) ?? 0) === generation && (shouldWriteCache?.() ?? true),
+		};
+	}
+
+	#reuseStartupModelCache(options: ModelManagerOptions<Api>, startup: StartupModelCachePass): boolean {
+		const { providerId } = options;
+		const runtimeManager = this.#runtimeModelManagers.get(providerId)?.options;
+		const previous = startup.launch.hits.get(providerId);
+		if (
+			previous &&
+			previous.revision === startup.revision &&
+			previous.runtimeManager === runtimeManager &&
+			this.#providerDiscoveryStates.get(providerId) === previous.state &&
+			this.#landedStartupCacheStates.has(previous.state) &&
+			previous.fresh === startupModelCacheFresh(previous.state, options) &&
+			previous.input === startupModelCacheInput(options)
+		)
+			return true;
+		startup.launch.hits.delete(providerId);
+		return false;
+	}
+
 	async #discoverWithModelManager(
 		options: ModelManagerOptions<Api>,
 		strategy: ModelRefreshStrategy,
 		generation: number,
-	): Promise<BuiltInDiscoveryResult> {
+		snapshots: ReadonlyMap<string, CacheEntry<Api>> | undefined,
+		startup: StartupModelCachePass | undefined,
+	): Promise<BuiltInDiscoveryResult & { payload?: string }> {
+		const runtimeManager = startup ? this.#runtimeModelManagers.get(options.providerId)?.options : undefined;
 		// The provider moved to another endpoint or key while this pass ran: its answer is the old endpoint's.
 		const superseded = () => (this.#endpointGenerations.get(options.providerId) ?? 0) !== generation;
 		const nothing: BuiltInDiscoveryResult = {
@@ -3792,10 +5770,12 @@ export class ModelRegistry {
 		};
 		let failure: string | undefined;
 		try {
-			const manager = createModelManager({ ...options, cacheDbPath: this.#cacheDbPath });
-			const result = await withModelDiscoveryTimeout(RUNTIME_DYNAMIC_MODEL_FETCH_TIMEOUT_MS, () =>
-				manager.refresh(strategy),
+			const resolving = withModelDiscoveryTimeout(RUNTIME_DYNAMIC_MODEL_FETCH_TIMEOUT_MS, signal =>
+				resolveProviderModels({ ...options, cacheDbPath: this.#cacheDbPath }, strategy, snapshots, signal),
 			);
+			// A gateway's list reaches its own row only as the pass ends: an exit waits for it.
+			if (this.#atGateway(options.providerId)) holdExitForGatewayList(resolving);
+			const result = await resolving;
 			// An extension's rows, fetched or restored from its cache, meet one root rule, row by
 			// row inside the sliced publication.
 			const runtimeRows = this.#runtimeManagerOptions.has(options);
@@ -3821,7 +5801,7 @@ export class ModelRegistry {
 								: "empty";
 			// A throwing fetcher still resolves (cache or bundled), but the failure must reach the state and the log.
 			failure = result.fetchError;
-			this.#providerDiscoveryStates.set(options.providerId, {
+			const state: ProviderDiscoveryState = {
 				provider: options.providerId,
 				status,
 				optional: false,
@@ -3830,19 +5810,38 @@ export class ModelRegistry {
 				source: result.source,
 				models: models.map(model => model.id),
 				...(failure !== undefined ? { error: failure } : {}),
-			});
+			};
+			this.#providerDiscoveryStates.set(options.providerId, state);
+			const runtimeKeyList = this.#runtimeKeyManagerOptions.has(options);
+			// A runtime key's list that did not answer lands nothing: the catalog rows its manager fell back to are
+			// not that key's list, and landing them would replace the rows and descriptions its last list gave.
+			if (runtimeKeyList && result.source !== "provider") return nothing;
 			const authoritativeProviders = new Set<string>();
-			// A redirected endpoint that did not answer keeps offering the roster it last listed.
+			// A redirected endpoint that did not answer keeps offering the roster it last listed. A runtime key's
+			// list is no roster, though its manager keeps only the rows that list named.
 			const listed =
 				!result.stale || (result.retainedRoster === true && this.#takesRosterFromEndpoint(options.providerId));
-			if (options.dynamicModelsAuthoritative && listed) {
+			if (options.dynamicModelsAuthoritative && listed && !runtimeKeyList) {
 				authoritativeProviders.add(options.providerId);
 			}
 			const replaceRuntimeProviders = new Set<string>();
 			if (result.source === "provider") {
 				replaceRuntimeProviders.add(options.providerId);
 			}
-			return { models, authoritativeProviders, replaceRuntimeProviders };
+			if (startup && result.source === "cache" && failure === undefined) {
+				startup.hits.push({
+					state,
+					input: startupModelCacheInput(options),
+					revision: startup.revision,
+					runtimeManager,
+					fresh: startupModelCacheFresh(state, options),
+				});
+			}
+			// A runtime key's list says nothing of the rows the provider has: it lands beside them.
+			const additiveProviders = new Set<string>(runtimeKeyList ? [options.providerId] : []);
+			const payload =
+				result.payload && cachePayloadKey(options.cacheProviderId ?? options.providerId, result.payload);
+			return { models, authoritativeProviders, replaceRuntimeProviders, additiveProviders, payload };
 		} catch (error) {
 			failure = error instanceof Error ? error.message : String(error);
 			if (superseded()) return nothing;
@@ -3884,21 +5883,31 @@ export class ModelRegistry {
 		});
 	}
 
-	// Reapply catalog policy after cache/config merges; native discovery URLs
-	// are not request roots, while custom transports own their URL suffixes.
+	// Reapply backend policy after cache/config merges so discovery roots do not
+	// overwrite the URLs required by each transport.
 	#applyDiscoveryPolicies(models: Model<Api>[]): Model<Api>[] {
-		const providers = new Map(this.#discoverableProviders.map(config => [config.provider, config.discovery.type]));
+		const providers = new Map<string, { providerType: string; llamaCpp: boolean }>();
+		for (const config of this.#discoverableProviders) {
+			const providerType = resolveProviderEndpointType(
+				config.provider,
+				config,
+				this.#detectedEndpointTypes.get(config.provider),
+			);
+			if (providerType === undefined) continue;
+			providers.set(config.provider, { providerType, llamaCpp: config.discovery.type === "llama.cpp" });
+		}
+		// Detected types also re-type rows fetched or cached before the detection (e.g. `fetchDynamicModels`).
+		for (const [provider, providerType] of this.#detectedEndpointTypes) {
+			if (!providers.has(provider)) providers.set(provider, { providerType, llamaCpp: false });
+		}
+		if (providers.size === 0) return models;
 		return models.map(model => {
-			const providerType = providers.get(model.provider);
-			if (providerType === "litellm" && model.providerType !== providerType) {
-				return buildDiscoveredModel(toModelSpec(model), providerType);
-			}
-			if (providerType !== "llama.cpp") return model;
-			const spec = toModelSpec(model);
-			if (!model.transport) {
-				spec.baseUrl = ensureLlamaCppV1BaseUrl(normalizeLlamaCppBaseUrl(model.baseUrl));
-			}
-			return buildDiscoveredModel(spec, providerType);
+			const policy = providers.get(model.provider);
+			if (!policy) return model;
+			// llama.cpp discovery also owns its request URL shape, so it rebuilds every time.
+			if (policy.llamaCpp) return buildLlamaCppModel(toModelSpec(model));
+			if (model.providerType === policy.providerType) return model;
+			return buildDiscoveredModel(toModelSpec(model), policy.providerType);
 		});
 	}
 
@@ -3933,21 +5942,15 @@ export class ModelRegistry {
 			""
 		);
 	}
-	#applyProviderTransportOverride<
-		T extends {
-			api: Api;
-			baseUrl?: string;
-			headers?: Record<string, string>;
-			resolveHeaders?: Model<Api>["resolveHeaders"];
-			remoteCompaction?: RemoteCompactionConfig<Api>;
-		},
-	>(
-		entry: T,
+
+	/** Apply to a fresh spec or custom row owned by this composition, never its source model. */
+	#setProviderTransportOverride(
+		entry: ModelSpec<Api> | Model<Api>,
 		override: Pick<
 			ProviderOverride,
 			"baseUrl" | "baseUrlApis" | "headers" | "authHeader" | "apiKey" | "remoteCompaction" | "transport"
 		>,
-	): T {
+	): void {
 		const changesHeaders =
 			override.headers !== undefined || (override.authHeader === true && override.apiKey !== undefined);
 		const resolveHeaders = changesHeaders
@@ -3959,16 +5962,11 @@ export class ModelRegistry {
 					override.apiKey,
 				)
 			: entry.resolveHeaders;
-		return {
-			...entry,
-			baseUrl: resolveProviderBaseUrl(entry.api, entry.baseUrl, override),
-			headers: changesHeaders || entry.resolveHeaders ? undefined : entry.headers,
-			resolveHeaders,
-			// Preserve the model's existing transport when the override omits one;
-			// providers without a `transport` field keep the default per-API dispatch.
-			...(override.transport !== undefined ? { transport: override.transport } : {}),
-			remoteCompaction: mergeProviderRemoteCompactionConfig(entry.remoteCompaction, override.remoteCompaction),
-		};
+		entry.baseUrl = resolveProviderBaseUrl(entry.api, entry.baseUrl, override);
+		entry.headers = changesHeaders || entry.resolveHeaders ? undefined : entry.headers;
+		entry.resolveHeaders = resolveHeaders;
+		if (override.transport !== undefined) entry.transport = override.transport;
+		entry.remoteCompaction = mergeProviderRemoteCompactionConfig(entry.remoteCompaction, override.remoteCompaction);
 	}
 	#applyProviderTransportOverrideToModel(
 		model: Model<Api>,
@@ -3977,7 +5975,21 @@ export class ModelRegistry {
 			"baseUrl" | "baseUrlApis" | "headers" | "authHeader" | "apiKey" | "remoteCompaction" | "transport"
 		>,
 	): Model<Api> {
-		return buildModel(this.#applyProviderTransportOverride(toModelSpec(model), override));
+		// Every projection rebuilds the rows of runtime-overridden providers; an
+		// unchanged row under the same override object reuses its last build.
+		const now = Date.now();
+		const ruleRevision = cascadeRulesRevision();
+		const memo = (model as TaggedModel)[kTransportOverrideBuild];
+		if (memo && memo.override === override && memo.ruleRevision === ruleRevision && now < memo.validUntil) {
+			return memo.built;
+		}
+		// Measured before the build: a card falling due mid-build expires the memo at once.
+		const validUntil = nextBuildPriceChange(model.cost, now);
+		const spec = toModelSpec(model);
+		this.#setProviderTransportOverride(spec, override);
+		const built = buildModel(spec);
+		tagModel(model, kTransportOverrideBuild, { override, built, ruleRevision, validUntil });
+		return built;
 	}
 
 	#applyProviderBedrockOverrides(models: Model<Api>[]): Model<Api>[] {
@@ -4189,64 +6201,94 @@ export class ModelRegistry {
 		return runToCompletion(this.#hardcodedModelPolicySteps(models));
 	}
 
-	/** {@link #applyHardcodedModelPolicies} with one slice unit per model: a window policy resolves the rule cascade. */
 	*#hardcodedModelPolicySteps(models: Model<Api>[]): Generator<void, Model<Api>[], undefined> {
-		const extendedContext = isExtendedContextEnabledFromSettings(this.#settings);
-		const compactionPoints = getModelCompactionPointsFromSettings(this.#settings);
+		const inputs = this.#hardcodedPolicyInputs();
 		const out: Model<Api>[] = [];
-		for (let index = 0; index < models.length; index++) {
+		for (const model of models) {
 			yield;
-			let model = models[index];
-			let tiers: ContextWindowTiers | undefined;
-			// Hosts whose context window is authoritative (subscription limits that
-			// carry public price tiers only as estimates) skip every inferred
-			// window policy.
-			if (!model.contextWindowAuthoritative) {
-				({ model, tiers } = this.#applyContextWindowPolicies(model, extendedContext, compactionPoints));
-			}
-			if (tiers) this.#policyWindowTiers.set(model, tiers);
-			out.push(model);
+			out.push(this.#applyHardcodedModelPolicy(model, inputs));
 		}
 		return out;
 	}
 
-	/**
-	 * Resolves both window tiers and picks one: extended when the setting is on
-	 * or the model's own compaction point reaches past its standard window
-	 * (an explicit per-model opt-in, confirmed in the model hub). `tiers` is
-	 * absent when no larger window exists.
-	 */
-	#applyContextWindowPolicies(
-		model: Model<Api>,
-		extendedContext: boolean,
-		compactionPoints: unknown,
-	): { model: Model<Api>; tiers?: ContextWindowTiers } {
-		// Without a maximum or a long-context tier both resolutions are identical.
-		if (resolveMaxContextWindow(model) === undefined && model.cost.longContext?.inputThreshold === undefined) {
-			return { model: this.#resolveContextWindowPolicies(model, false) };
-		}
-		const standard = this.#resolveContextWindowPolicies(model, false);
-		const extended = this.#resolveContextWindowPolicies(model, true);
-		const standardWindow = standard.contextWindow;
-		const extendedWindow = extended.contextWindow;
-		if (standardWindow === null || extendedWindow === null || extendedWindow <= standardWindow) {
-			return { model: extendedContext ? extended : standard };
-		}
-		const optedIn = extendedContext || compactionPointReaches(compactionPoints, model, standardWindow);
+	/** The settings and clock {@link #applyHardcodedModelPolicy} reads, captured once per composition. */
+	#hardcodedPolicyInputs(): HardcodedPolicyInputs {
 		return {
-			model: optedIn ? extended : standard,
-			tiers: { standard: standardWindow, extended: extendedWindow },
+			extendedContext: isExtendedContextEnabledFromSettings(this.#settings),
+			compactionPoints: getModelCompactionPointsFromSettings(this.#settings),
+			now: Date.now(),
 		};
 	}
 
-	#resolveContextWindowPolicies(model: Model<Api>, extendedContext: boolean): Model<Api> {
+	/**
+	 * Picks one of the row's window tiers: extended when the setting is on or
+	 * the model's own compaction point reaches past its standard window (an
+	 * explicit per-model opt-in, confirmed in the model hub). Records the tiers
+	 * of the picked row when a larger window exists.
+	 */
+	#applyHardcodedModelPolicy(model: Model<Api>, inputs: HardcodedPolicyInputs): Model<Api> {
+		// Hosts whose context window is authoritative (subscription limits that
+		// carry public price tiers only as estimates) skip every inferred
+		// window policy.
+		if (model.contextWindowAuthoritative) return model;
+		const { standard, extended, tiers } = this.#contextWindowResolution(model, inputs.now);
+		if (!tiers) return inputs.extendedContext ? extended : standard;
+		const optedIn = inputs.extendedContext || compactionPointReaches(inputs.compactionPoints, model, tiers.standard);
+		const resolved = optedIn ? extended : standard;
+		this.#policyWindowTiers.set(resolved, tiers);
+		return resolved;
+	}
+
+	/**
+	 * Both window resolutions of `model` and its tiers (absent when no larger
+	 * window exists), memoized on the row: they depend on the row alone, so a
+	 * recomposition re-resolves catalog policy only for rows that changed.
+	 * Expires when a rebuild could select another dated price card.
+	 */
+	#contextWindowResolution(model: Model<Api>, now: number): ContextWindowResolution {
+		const memo = (model as TaggedModel)[kContextWindowResolution];
+		if (memo && now < memo.validUntil) return memo;
+		// Without a maximum or a long-context tier both resolutions are the row
+		// itself; nothing is built, so the resolution never expires.
 		const maximum = resolveMaxContextWindow(model);
+		const longContextThreshold = model.cost.longContext?.inputThreshold;
+		if (maximum === undefined && longContextThreshold === undefined) {
+			return tagModel(model, kContextWindowResolution, {
+				standard: model,
+				extended: model,
+				tiers: undefined,
+				validUntil: Number.POSITIVE_INFINITY,
+			});
+		}
+		// Measured before the builds: a card falling due mid-build expires the memo at once.
+		const validUntil = nextBuildPriceChange(model.cost, now);
+		const standardBaseline =
+			maximum !== undefined && model.contextWindow !== null
+				? (buildModel(toModelSpec(model)).contextWindow ?? model.contextWindow)
+				: undefined;
+		const standard = this.#resolveContextWindowPolicies(model, false, maximum, standardBaseline);
+		const extended = this.#resolveContextWindowPolicies(model, true, maximum, standardBaseline);
+		const standardWindow = standard.contextWindow;
+		const extendedWindow = extended.contextWindow;
+		const tiers =
+			standardWindow === null || extendedWindow === null || extendedWindow <= standardWindow
+				? undefined
+				: { standard: standardWindow, extended: extendedWindow };
+		return tagModel(model, kContextWindowResolution, { standard, extended, tiers, validUntil });
+	}
+
+	#resolveContextWindowPolicies(
+		model: Model<Api>,
+		extendedContext: boolean,
+		maximum = resolveMaxContextWindow(model),
+		standardBaseline?: number,
+	): Model<Api> {
 		if (maximum !== undefined && model.contextWindow !== null) {
 			// Only extended-window models need a fresh policy baseline: a
 			// materialized cache row may carry an earlier applied window.
 			// Preserve valid standard capacity when an advertised maximum is
 			// smaller, without retaining an obsolete extended window.
-			const standardWindow = buildModel(toModelSpec(model)).contextWindow ?? model.contextWindow;
+			const standardWindow = standardBaseline ?? buildModel(toModelSpec(model)).contextWindow ?? model.contextWindow;
 			if (extendedContext) {
 				const window = Math.max(standardWindow, maximum);
 				if (window !== model.contextWindow) {
@@ -4288,7 +6330,7 @@ export class ModelRegistry {
 				const model = buildCustomModelOverlay(
 					providerName,
 					providerConfig.baseUrl!,
-					providerConfig.api as Api | undefined,
+					resolveProviderApi(providerConfig),
 					providerConfig.headers,
 					providerConfig.apiKey,
 					providerConfig.authHeader,
@@ -4296,6 +6338,7 @@ export class ModelRegistry {
 					(providerConfig.auth as ProviderAuthMode | undefined) ?? undefined,
 					providerConfig.remoteCompaction,
 					modelDef as CustomModelDefinitionLike,
+					resolveProviderEndpointType(providerName, providerConfig),
 				);
 				if (!model) continue;
 				models.push(model);
@@ -4316,6 +6359,88 @@ export class ModelRegistry {
 		const models = this.#composeStaticModels(matchingProviders);
 		this.#providerLookupSnapshots.set(normalizedProvider, models);
 		return models;
+	}
+
+	/**
+	 * Composes the full catalog ahead of its first reader (the model picker),
+	 * in slices ({@link runSlicedWork}) that yield the event loop: the cached
+	 * provider slices, then every bundled row's window policies (memoized on
+	 * the row), then the snapshot itself, which then reuses all of it. A reader
+	 * arriving first just does the rest. Undefined when the catalog is already
+	 * composed or the work fit in the first slice.
+	 */
+	prewarmCatalog(): Promise<void> | undefined {
+		if (this.#hasFullSnapshot) return undefined;
+		return runSlicedWork(this.#catalogPrewarmWork());
+	}
+
+	/** The work of {@link prewarmCatalog}; it may pause at every `yield` and stops once a reader composed the catalog. */
+	*#catalogPrewarmWork(): Generator<void | typeof END_SLICE, void, undefined> {
+		if (this.#startupCatalog?.descriptor) {
+			yield END_SLICE;
+			if (this.#hasFullSnapshot) return;
+			const standard = this.#startupCatalog && this.#startupStandardBase(this.#startupCatalog, true);
+			if (standard) {
+				this.#startupCatalog = undefined;
+				this.#ensureFullSnapshot(standard);
+				return;
+			}
+		}
+		const now = Date.now();
+		for (const providerId of STARTUP_MODEL_CACHE_PROVIDER_IDS) {
+			if (!this.#pendingStandardCacheProviders.has(providerId)) continue;
+			// The parse is memoized per payload, so the slice load below reads the same
+			// rows: their window policies are resolved here a row per step.
+			const cache = readModelCache<Api>(
+				this.#resolveStartupModelCacheProviderId(providerId),
+				STANDARD_MODEL_CACHE_TTL_MS,
+				Date.now,
+				this.#cacheDbPath,
+			);
+			yield;
+			for (const row of cache?.models ?? []) {
+				if (row.provider !== providerId) continue;
+				this.#prewarmModel(row, now);
+				yield;
+			}
+			if (this.#hasFullSnapshot) return;
+			if (this.#pendingStandardCacheProviders.has(providerId)) this.#getCachedStandardModels(new Set([providerId]));
+			yield;
+		}
+		for (const provider of getBundledProviders()) {
+			const providerOverride = this.#providerOverrides.get(provider);
+			for (const bundled of getBundledModels(provider as Parameters<typeof getBundledModels>[0]) as Model<Api>[]) {
+				this.#prewarmModel(
+					providerOverride ? this.#overriddenBuiltInModel(bundled, providerOverride, now) : bundled,
+					now,
+				);
+				yield;
+			}
+		}
+		for (const discovered of [...this.#cachedDiscoverableModels, ...this.#runtimeDiscoveredModels]) {
+			this.#prewarmModel(discovered, now);
+			yield;
+		}
+		getBundledModelReferenceIndex();
+		// The composition reuses all of the above but still runs as one step: let it start a slice.
+		yield END_SLICE;
+		if (!this.#hasFullSnapshot) this.#ensureFullSnapshot();
+	}
+
+	/** The memoized per-row work a composition does for `model`: its window policies and metric lookup keys. */
+	#prewarmModel(model: Model<Api>, now: number): void {
+		if (!model.contextWindowAuthoritative) this.#contextWindowResolution(model, now);
+		if (!this.#catalogMetrics.isEmpty) this.#catalogMetrics.resolve(model);
+	}
+
+	/** Identity of the current full catalog snapshot. Credential availability is checked separately. */
+	get catalogRevision(): object {
+		return this.#models;
+	}
+
+	/** The models.yml this registry reads (its YAML fallback when only that exists). */
+	modelsConfigPath(): string {
+		return this.#modelsConfigFile.path();
 	}
 
 	/**
@@ -4369,6 +6494,250 @@ export class ModelRegistry {
 	}
 
 	/**
+	 * True only if the offline startup catalog cannot contain an available
+	 * native judge. An uninspected cache, opaque projection, or possible
+	 * native row needs the authoritative startup matcher instead.
+	 * @internal
+	 */
+	async canRuleOutNativeJudgeAtStartup(isNativeApi: (api: Api) => boolean): Promise<boolean> {
+		if (
+			this.#owner ||
+			(await this.#pollStartupCacheCredentials()) !== false ||
+			this.#backgroundRefresh ||
+			this.#configuredDiscoveryInFlight.size > 0 ||
+			this.#discoveryLandingTail ||
+			this.#configError ||
+			hasRuntimeProviderRules() ||
+			this.#modelModifierCanApply()
+		) {
+			return false;
+		}
+
+		const isAvailable = this.#createProviderAvailabilityCheck();
+		const foldedAvailable = new Set<string>();
+		for (const provider of this.#knownStaticProviders()) {
+			if (isAvailable(provider)) foldedAvailable.add(provider.toLowerCase());
+		}
+		// A single-provider lookup can group differently cased provider names.
+		// Including them here can only make us fall back to the real matcher.
+		const mayBeAvailable = (provider: string) => isAvailable(provider) || foldedAvailable.has(provider.toLowerCase());
+		const pending: string[] = [];
+		const configured = new Set<string>();
+		const apiProjections = new Set<string>();
+		const discoveryApiProviders = catalogAxisProviders("discoveryApi");
+		for (const config of this.#discoverableProviders) {
+			const { provider } = config;
+			configured.add(provider);
+			if (!mayBeAvailable(provider)) continue;
+			if (discoveryApiProviders === null || discoveryApiProviders.has(config.discovery.type)) {
+				apiProjections.add(provider);
+			}
+			// A configured cache already loaded by the constructor is covered
+			// by the rows below. An unread (including failed) load isn't proof
+			// of an absent payload.
+			if (this.#providerDiscoveryStates.get(provider)?.status !== "cached") {
+				pending.push(this.#configuredDiscoveryCacheProviderId(config));
+			}
+		}
+		for (const provider of STARTUP_MODEL_CACHE_PROVIDER_IDS) {
+			if (!mayBeAvailable(provider) || configured.has(provider)) continue;
+			if (isCredentialScopedModelCacheProvider(provider)) {
+				// The provider can be absent from #knownStaticProviders until
+				// its current account's roster lands. Without peeking the key
+				// we cannot name that namespace or prove it has no judge.
+				const transport =
+					this.#runtimeProviderOverrides.get(provider)?.transport ??
+					this.#providerOverrides.get(provider)?.transport;
+				if (transport !== "pi-native") return false;
+			} else if (
+				!this.#hasFullSnapshot &&
+				!this.#cachedStandardModelsByProvider.has(provider) &&
+				!this.#replacedCacheProviders.has(provider)
+			) {
+				pending.push(this.#resolveStartupModelCacheProviderId(provider));
+			}
+		}
+		for (const provider of this.#runtimeModelManagers.keys()) {
+			if (mayBeAvailable(provider)) return false;
+		}
+		for (const [provider, overrides] of this.#modelOverrides) {
+			if (!mayBeAvailable(provider)) continue;
+			for (const { api } of overrides.values()) if (api !== undefined && isNativeApi(api)) return false;
+		}
+		if (!areModelCacheRowsAbsent(pending, this.#cacheDbPath)) return false;
+
+		if (this.#hasFullSnapshot) {
+			return !this.#models.some(model => isNativeApi(model.api) && mayBeAvailable(model.provider));
+		}
+
+		const couldBeNative = ({ provider, api }: Pick<Model<Api>, "provider" | "api">) =>
+			(isNativeApi(api) || apiProjections.has(provider)) && mayBeAvailable(provider);
+		// Over-approximate: merges, header restoration, kind checks and
+		// authoritative rosters can remove candidates but cannot invent a
+		// native API outside the overrides and projections checked above.
+		for (const rows of [
+			this.#cachedDiscoverableModels,
+			this.#runtimeDiscoveredModels,
+			this.#customModelOverlays,
+			this.#runtimeModelOverlays,
+		]) {
+			if (rows.some(couldBeNative)) return false;
+		}
+		for (const [provider, rows] of this.#cachedStandardModelsByProvider) {
+			if (mayBeAvailable(provider) && rows.some(couldBeNative)) return false;
+		}
+		for (const provider of getBundledProviders()) {
+			if (mayBeAvailable(provider) && getBundledModelSlice(provider).some(couldBeNative)) return false;
+		}
+		return true;
+	}
+
+	/**
+	 * Read a startup role's provider-local pool when no other available roster
+	 * can contribute a literal ID. Even an unavailable roster can register a
+	 * global bare variant alias; inspect its unkeyed sources without composing
+	 * them. A string identifies the first check requiring broader hydration.
+	 * @internal
+	 */
+	async withStartupModelRoleCatalog<T extends object>(
+		provider: string,
+		selectorIds: ReadonlySet<string>,
+		resolve: (models: Model<Api>[]) => T,
+	): Promise<T | string> {
+		// A newly adopted login could also have invalidated the startup cache
+		// scope that landed the named provider; let the full pass revalidate it.
+		if (this.#owner) return "conservative:mirror";
+		const changed = await this.#pollStartupCacheCredentials();
+		if (changed !== false)
+			return changed ? "conservative:credentials-changed" : "conservative:credential-poll-failed";
+		if (this.#runtimeRegistrations.length) return `conservative:registration:${this.#runtimeRegistrations[0].name}`;
+		if (this.#hasFullSnapshot) return "conservative:full-snapshot";
+		const isAvailable = this.#createProviderAvailabilityCheck();
+		const otherAvailable = new Set<string>();
+		for (const other of this.#knownStaticProviders()) {
+			if (other.toLowerCase() === provider || !isAvailable(other)) continue;
+			if (getBundledModelSlice(other).some(model => modelKind(model) === "chat")) {
+				return `conservative:available-roster:${other}`;
+			}
+			otherAvailable.add(other);
+		}
+
+		const disabled = getDisabledProviderIdsFromSettings(this.#settings);
+		using _cacheConnection = retainModelCacheConnection(this.#cacheDbPath);
+		for (const other of STARTUP_MODEL_CACHE_PROVIDER_IDS) {
+			if (other === provider || !isCredentialScopedModelCacheProvider(other) || disabled.has(other)) continue;
+			if (
+				this.#providerOverrides.get(other)?.transport === "pi-native" ||
+				this.#discoverableProviders.some(config => config.provider === other)
+			) {
+				continue;
+			}
+			if (isAvailable(other) || this.#hasStartupDiscoveryAuth(other))
+				return `conservative:credential-scoped:${other}`;
+			const descriptor = PROVIDER_DESCRIPTORS.find(candidate => candidate.providerId === other);
+			if (!descriptor) {
+				// Special managers require a key. Catalog-only managers may
+				// still have an offline source.
+				if (!BUILT_IN_MODEL_MANAGER_PROVIDER_IDS[other] && MODELS_DEV_CATALOG_PROVIDER_ID_LOOKUP[other]) {
+					return `conservative:offline-catalog:${other}`;
+				}
+				continue;
+			}
+			if (!this.#canUseDescriptorWithoutAuth(descriptor)) continue;
+			const table = reviewedCollapseTable(other);
+			if (table && (table.families.length > 0 || table.templates?.length))
+				return `conservative:reviewed-table:${other}`;
+			const options = this.#createDescriptorModelManagerOptions(descriptor, undefined);
+			// Without a reviewed collapse table the offline roster contributes
+			// only input IDs and recorded wire IDs as aliases. Read persisted
+			// rows directly, not the manager's merge, policies, or landing.
+			const staticCollision = startupRoleRowCollision(
+				options.staticModels ?? getBundledModelSlice(other),
+				selectorIds,
+			);
+			if (staticCollision) return staticCollision;
+			const cache = readModelCache(
+				options.cacheProviderId ?? other,
+				options.cacheTtlMs ?? DEFAULT_CACHE_TTL_MS,
+				Date.now,
+				this.#cacheDbPath,
+			);
+			const cachedCollision = cache && startupRoleRowCollision(cache.models, selectorIds);
+			if (cachedCollision) return cachedCollision;
+		}
+
+		// Keyless built-ins include runners and optional local endpoints with
+		// no bundled chat rows. Their cached/configured rows can still be chat.
+		const other = otherAvailable.size ? this.getAvailableForProviders(otherAvailable)[0] : undefined;
+		if (other) return `conservative:available-roster:${other.provider}`;
+		return resolve(this.getAvailableForProviders(new Set([provider])));
+	}
+
+	/**
+	 * After full credential-cache hydration, unavailable providers have already
+	 * contributed their discovery aliases. Check the inputs of the *available*
+	 * composition for remaining literal/alias shadows without projecting their
+	 * windows, overrides and metrics merely to select a role in another provider.
+	 * Undefined proves absence; otherwise return the first collision or conservative
+	 * rejection for the startup trace. Never log a selector, cache namespace or key.
+	 * @internal
+	 */
+	hydratedStartupRoleBlocker(provider: string, selectors: ReadonlySet<string>): string | undefined {
+		if (this.#owner) return "conservative:mirror";
+		if (this.#runtimeRegistrations.length) return `conservative:registration:${this.#runtimeRegistrations[0].name}`;
+		if (this.#hasFullSnapshot) return "conservative:full-snapshot";
+		if (hasRuntimeProviderRules()) return "conservative:runtime-provider-rules";
+		const isAvailable = this.#createProviderAvailabilityCheck();
+		const competes = (other: string) => other.toLowerCase() !== provider && isAvailable(other);
+		for (const rows of [
+			this.#customModelOverlays,
+			this.#runtimeModelOverlays,
+			this.#cachedDiscoverableModels,
+			this.#runtimeDiscoveredModels,
+		]) {
+			const collision = startupRoleRowCollision(rows, selectors, competes);
+			if (collision) return collision;
+		}
+		const pending: string[] = [];
+		for (const other of this.#knownStaticProviders()) {
+			if (other.toLowerCase() === provider) {
+				// A lookup snapshot groups case variants, while availability is
+				// keyed by the registered spelling. Let the full pool separate them.
+				if (!isAvailable(other)) return `conservative:provider-spelling:${other}`;
+				continue;
+			}
+			if (!isAvailable(other)) continue;
+			// Reviewed renames, Cursor's synthesized families and per-model
+			// overrides can contribute spellings beyond those on the input rows.
+			// Ordinary derived thinking pairs only combine two existing IDs.
+			const table = reviewedCollapseTable(other);
+			if (
+				other === "cursor" ||
+				table?.families.length ||
+				table?.templates?.length ||
+				this.#modelOverrides.has(other)
+			) {
+				const collision = startupRoleRowCollision(this.#modelsForProviderLookup(other), selectors);
+				if (collision) return collision;
+				continue;
+			}
+			const bundledCollision = startupRoleRowCollision(getBundledModelSlice(other), selectors);
+			if (bundledCollision) return bundledCollision;
+			const cached = this.#cachedStandardModelsByProvider.get(other);
+			const cachedCollision = cached && startupRoleRowCollision(cached, selectors);
+			if (cachedCollision) return cachedCollision;
+			if (this.#pendingStandardCacheProviders.has(other)) {
+				pending.push(this.#resolveStartupModelCacheProviderId(other));
+			}
+		}
+		const caches = readModelCaches<Api>(pending, STANDARD_MODEL_CACHE_TTL_MS, Date.now, this.#cacheDbPath);
+		for (const cache of caches.values()) {
+			const collision = startupRoleRowCollision(cache.models, selectors);
+			if (collision) return collision;
+		}
+	}
+
+	/**
 	 * Get available models for an explicit provider set without materializing
 	 * unrelated cached catalogs. Startup role resolution uses this before the
 	 * full model picker is needed. The default excludes role-specific runners;
@@ -4378,13 +6747,17 @@ export class ModelRegistry {
 		const requested = new Set([...providers].map(provider => provider.trim().toLowerCase()).filter(Boolean));
 		const isProviderAvailable = this.#createProviderAvailabilityCheck();
 		if (this.#hasFullSnapshot) {
+			// Both provider checks once per provider, not per model.
+			const listed = new Map<string, boolean>();
 			const include = this.#createAvailabilityFilter(kind);
-			return this.#models.filter(
-				model =>
-					requested.has(model.provider.toLowerCase()) &&
-					isProviderAvailable(model.provider) &&
-					(include?.(model) ?? true),
-			);
+			return this.#models.filter(model => {
+				let keep = listed.get(model.provider);
+				if (keep === undefined) {
+					keep = requested.has(model.provider.toLowerCase()) && isProviderAvailable(model.provider);
+					listed.set(model.provider, keep);
+				}
+				return keep && (include?.(model) ?? true);
+			});
 		}
 		const availableProviders = new Set(
 			this.#knownStaticProviders().filter(
@@ -4396,7 +6769,7 @@ export class ModelRegistry {
 		// owned by refresh, discovery and runtime provider registration. Whole-
 		// catalog modifiers can inspect live credentials, so keep reprojecting
 		// those rather than extending the lifetime of their output.
-		if (availableProviders.size === 1 && this.#runtimeModelModifiers.size === 0) {
+		if (availableProviders.size === 1 && !this.#modelModifierCanApply()) {
 			const models = this.#modelsForProviderLookup(availableProviders.values().next().value!);
 			const include = this.#createAvailabilityFilter(kind);
 			return include ? models.filter(include) : models.slice();
@@ -4437,12 +6810,76 @@ export class ModelRegistry {
 	 * ignores that alias so SuperGrok is not auto-selected from a paid key.
 	 */
 	hasConfiguredAuth(model: Model<Api>): boolean {
-		const keyConfig = this.#customProviderApiKeys.get(model.provider);
+		return this.hasConfiguredProviderAuth(model.provider);
+	}
+
+	/** {@link hasConfiguredAuth} for a provider, whatever models it currently lists. */
+	hasConfiguredProviderAuth(provider: string): boolean {
+		const keyConfig = this.#customProviderApiKeys.get(provider);
 		return (
 			keyConfig !== undefined ||
-			this.#keylessProviders.has(model.provider) ||
-			this.authStorage.keys.source(model.provider, { env: "aliases" }) !== undefined ||
-			this.authStorage.keys.keyless(model.provider)
+			this.#keylessProviders.has(provider) ||
+			this.authStorage.keys.source(provider, { env: "aliases" }) !== undefined ||
+			this.authStorage.keys.keyless(provider)
+		);
+	}
+
+	/**
+	 * {@link hasConfiguredProviderAuth} for a provider name a person typed, in any
+	 * case: true when the name as typed, or a registered spelling of it, has
+	 * credentials. Registered spellings are the configured providers (models.yml
+	 * keys and keyless providers), the discovery providers, the providers of
+	 * listed models, and the lowercase bundled id, so a models.yml `OpenAI`
+	 * whose roster is empty still counts when typed `openai`, and the bundled
+	 * `openai` when typed `OpenAI`.
+	 */
+	hasConfiguredProviderNameAuth(name: string): boolean {
+		if (this.hasConfiguredProviderAuth(name)) return true;
+		const lower = name.toLowerCase();
+		const spellings = new Set<string>([lower]);
+		const consider = (provider: string) => {
+			if (provider.toLowerCase() === lower) spellings.add(provider);
+		};
+		for (const provider of this.#customProviderApiKeys.keys()) consider(provider);
+		for (const provider of this.#keylessProviders) consider(provider);
+		for (const { provider } of this.#discoverableProviders) consider(provider);
+		for (const provider of this.#runtimeModelManagers.keys()) consider(provider);
+		for (const model of this.getAll()) consider(model.provider);
+		spellings.delete(name);
+		for (const spelling of spellings) {
+			if (this.hasConfiguredProviderAuth(spelling)) return true;
+		}
+		return false;
+	}
+
+	/**
+	 * The id the registry holds for a provider a person typed as `name`: `name`
+	 * itself where the registry holds it, else the id it holds in another case,
+	 * one with credentials first where it holds several; undefined where it holds
+	 * none ({@link heldProviderId}). The ids it holds are the bundled providers,
+	 * every provider models.yml configures (with a key, `auth: none`, provider or
+	 * model overrides, discovery, or models), the runtime providers with their
+	 * keys and overrides, and the providers of the models it lists. A refused
+	 * provider swap names the provider its selector names by this id. These ids
+	 * name a refusal only: {@link hasConfiguredProviderNameAuth} reads its own
+	 * spellings, so this lookup never changes which copies are refused.
+	 */
+	getProviderId(name: string): string | undefined {
+		return heldProviderId(
+			name,
+			[
+				...getBundledProviders(),
+				...this.#customProviderApiKeys.keys(),
+				...this.#keylessProviders,
+				...this.#providerOverrides.keys(),
+				...this.#modelOverrides.keys(),
+				...this.#discoverableProviders.map(({ provider }) => provider),
+				...this.#runtimeModelManagers.keys(),
+				...this.#runtimeProviderApiKeys.keys(),
+				...this.#runtimeProviderOverrides.keys(),
+				...this.getAll().map(model => model.provider),
+			],
+			provider => this.hasConfiguredProviderAuth(provider),
 		);
 	}
 
@@ -4484,7 +6921,12 @@ export class ModelRegistry {
 	 * False for a provider whose catalog dispatches without a key instead.
 	 */
 	retriesFailedCommandKey(provider: string): boolean {
-		return this.hasCommandBackedApiKey(provider) && !getProviderDefinition(provider)?.allowsMissingApiKey;
+		return (
+			this.hasCommandBackedApiKey(provider) &&
+			providerPauseReason(provider) === undefined &&
+			!this.#isKeylessProvider(provider) &&
+			!getProviderDefinition(provider)?.allowsMissingApiKey
+		);
 	}
 
 	/**
@@ -4528,6 +6970,7 @@ export class ModelRegistry {
 		if (
 			this.#isProviderDisabled(provider) ||
 			providerPauseReason(provider) !== undefined ||
+			this.#isKeylessProvider(provider) ||
 			getProviderDefinition(provider)?.allowsMissingApiKey
 		)
 			return undefined;
@@ -4595,6 +7038,21 @@ export class ModelRegistry {
 	}
 
 	/**
+	 * Canonical id of `requestedId` when it is a built-in provider at a LiteLLM gateway
+	 * (`#atGateway`), whose gateway list is the only account of some of its models. Only a cold
+	 * startup resume asks for it (`sessionModelDiscoveryProviders` with `gatewayProviders`): such
+	 * a resume would otherwise raise `SessionModelRestoreError` without asking the gateway for its
+	 * list. `getDiscoveryProviderId`, which the startup prewalk, the retired-selector migration and
+	 * a running session's switch use, does not name it.
+	 */
+	getGatewayProviderId(requestedId: string): string | undefined {
+		const normalized = requestedId.toLowerCase();
+		return Object.keys(GATEWAY_PROVIDER_APIS).find(
+			providerId => providerId === normalized && this.#atGateway(providerId),
+		);
+	}
+
+	/**
 	 * Whether `providerId` is known to the registry: it has at least one live
 	 * model, or it is configured for dynamic discovery (models.yml `discovery:`
 	 * or a runtime extension provider) and is not disabled. Discovery-only
@@ -4618,15 +7076,15 @@ export class ModelRegistry {
 	}
 
 	/**
-	 * Discovery states of extension providers (`fetchDynamicModels`) whose last
-	 * discovery attempt failed. `omp models` reports them so a failed fetch is
-	 * distinguishable from a provider with no models (issue #17925).
+	 * Failed discovery attempts. Regular model listings report extension provider
+	 * errors; an explicit refresh also reports built-in and configured providers.
 	 */
-	getRuntimeDiscoveryFailures(): ProviderDiscoveryState[] {
+	getDiscoveryFailures({ runtimeOnly }: { runtimeOnly: boolean }): ProviderDiscoveryState[] {
 		const failures: ProviderDiscoveryState[] = [];
-		for (const provider of this.#runtimeModelManagers.keys()) {
-			const state = this.#providerDiscoveryStates.get(provider);
-			if (state?.error !== undefined) failures.push(state);
+		for (const state of this.#providerDiscoveryStates.values()) {
+			if (state.error !== undefined && (!runtimeOnly || this.#runtimeModelManagers.has(state.provider))) {
+				failures.push(state);
+			}
 		}
 		return failures;
 	}
@@ -4680,8 +7138,8 @@ export class ModelRegistry {
 	}
 
 	/**
-	 * Provider-level base URL: explicit runtime/config overrides first, then any
-	 * discovered model that defines one.
+	 * Provider-level base URL: explicit runtime/config overrides first, then the
+	 * first chat model that defines one, then any model that does.
 	 *
 	 * The overrides lead because a model-derived answer is only available once
 	 * discovery has populated the registry. `omp usage` builds a `ModelRegistry`
@@ -4689,14 +7147,25 @@ export class ModelRegistry {
 	 * discovery-only (no bundled rows) have no model to read a URL from at that
 	 * point — so deriving solely from models returned `undefined` cache-cold and
 	 * let a usage probe send a proxy-scoped key to the provider's canonical host.
+	 *
+	 * Chat rows lead the model fallback because non-chat rows may live on their
+	 * own endpoint: OpenCode Go seeds its Jev judge on `/inference/systemone`,
+	 * which serves no `/v1/usage` (#20581). Judge-only providers still resolve
+	 * through their judge rows.
 	 */
 	getProviderBaseUrl(provider: string): string | undefined {
-		return (
-			this.#runtimeProviderOverrides.get(provider)?.baseUrl ??
-			this.#providerOverrides.get(provider)?.baseUrl ??
-			this.#modelsForProviderLookup(provider).find(m => m.provider === provider && m.baseUrl)?.baseUrl
-		);
+		const override =
+			this.#runtimeProviderOverrides.get(provider)?.baseUrl ?? this.#providerOverrides.get(provider)?.baseUrl;
+		if (override !== undefined) return override;
+		let fallback: string | undefined;
+		for (const model of this.#modelsForProviderLookup(provider)) {
+			if (model.provider !== provider || !model.baseUrl) continue;
+			if (modelKind(model) === "chat") return model.baseUrl;
+			fallback ??= model.baseUrl;
+		}
+		return fallback;
 	}
+
 	/**
 	 * Materialize provider-level config headers for one outbound request.
 	 * Catalog inspection never executes command-backed values.
@@ -4796,11 +7265,14 @@ export class ModelRegistry {
 		if (this.#isKeylessProvider(provider)) {
 			return { apiKey: kNoAuth };
 		}
-		const accountAccess = options?.modelId ? this.find(provider, options.modelId)?.accountAccess : undefined;
+		const model = options?.modelId ? this.find(provider, options.modelId) : undefined;
+		const accountAccess = model?.accountAccess;
 		return this.authStorage.keys.getWithCredential(provider, sessionId, {
 			baseUrl: options?.baseUrl,
 			modelId: options?.modelId,
 			accountIds: accountAccess && Object.keys(accountAccess),
+			serviceTier: options?.serviceTier,
+			serviceTierAccounts: model && serviceTierOffersByAccount(model, options?.serviceTier),
 			forceRefresh: options?.forceRefresh,
 			refreshReason: options?.refreshReason,
 			rejectedAccessToken: options?.rejectedAccessToken,
@@ -4911,6 +7383,11 @@ export class ModelRegistry {
 		return this.authStorage.keys.peek(provider, options);
 	}
 
+	/** The extension web search registered for `provider`'s models, which the web search tool runs in place of their grounding backend. */
+	getProviderWebSearch(provider: string): ProviderConfigInput["webSearch"] {
+		return this.#runtimeWebSearches.get(provider);
+	}
+
 	/** Whether a model uses OAuth credentials. Kept separate from subscription billing for cache-tier decisions. */
 	isUsingOAuth(model: Model<Api>): boolean {
 		return this.authStorage.credentials.hasOAuth(model.provider);
@@ -4925,13 +7402,14 @@ export class ModelRegistry {
 		const owner = this.#discoveryOwner(providerName);
 		this.#runtimeProviderApiKeys.delete(providerName);
 		this.#runtimeProviderOverrides.delete(providerName);
+		this.#independentRuntimeRoutes.delete(providerName);
 		this.#runtimeCommandConfigsByProvider.delete(providerName);
 		this.#runtimeModelOverlays = this.#runtimeModelOverlays.filter(overlay => overlay.provider !== providerName);
+		this.#runtimeEndpointProbes.delete(providerName);
+		if (!this.#configEndpointProbes.has(providerName)) this.#detectedEndpointTypes.delete(providerName);
 		this.#runtimeModelManagers.delete(providerName);
 		this.#runtimeModelModifiers.delete(providerName);
 		this.#lastModelModifierWarnings.delete(providerName);
-		// A pass still running for the removed endpoint or extension fetcher lands nothing.
-		this.#supersedeMovedDiscovery(providerName, owner);
 		// A credential-scoped built-in provider (e.g. opencode-go) populates its
 		// slice of #runtimeDiscoveredModels from startup cache hydration, not from
 		// this extension. #reloadStaticModels excludes credential-scoped providers
@@ -4944,10 +7422,20 @@ export class ModelRegistry {
 		if (!isCredentialScopedModelCacheProvider(providerName)) {
 			this.#runtimeDiscoveredModels = this.#runtimeDiscoveredModels.filter(model => model.provider !== providerName);
 			this.#runtimeAuthoritativeProviders.delete(providerName);
+			this.#landedPayloads.delete(providerName);
 			this.#providerDiscoveryStates.delete(providerName);
 		}
 		this.#invalidateProviderModelCache(providerName);
 		this.#runtimeRegistrations = this.#runtimeRegistrations.filter(change => change.name !== providerName);
+		// Hooks and rules are per-thread module state: a mirror drops its own copies too.
+		setProviderHooks(providerName, undefined);
+		this.#runtimeWebSearches.delete(providerName);
+		this.#runtimeDiscoveries.delete(providerName);
+		setRuntimeProviderRule(providerName, undefined);
+		// A pass still running for the removed endpoint or extension fetcher lands nothing. Compared
+		// once every runtime part is gone: removing a `discoverModels` hook can move the provider onto
+		// its gateway (`#atGateway`), and the hook's held answer must not land there.
+		this.#supersedeMovedDiscovery(providerName, owner);
 		if (this.#owner) return;
 		this.authStorage.keys.removeConfig(providerName);
 		this.authStorage.usage.removeProvider(providerName);
@@ -5081,6 +7569,12 @@ export class ModelRegistry {
 			!this.#discoverableProviders.some(p => p.provider === providerName && !p.vendorProtocol);
 		if (this.#endpointRosterIdentity(providerName) === endpoint && !inferredReplaced) return;
 		this.#dropDiscoveredRoster(providerName);
+		// A move onto or off a gateway changes the cache row that holds the roster
+		// (`#resolveStartupModelCacheProviderId`): read that row again, as a reload and a worker do.
+		const gatewayMove = owner.atGateway || this.#atGateway(providerName);
+		if (gatewayMove && STARTUP_MODEL_CACHE_PROVIDER_IDS.includes(providerName)) {
+			this.#pendingStandardCacheProviders.add(providerName);
+		}
 		if (this.#hasFullSnapshot) {
 			const providers = new Set([providerName]);
 			this.#baseModels = runToCompletion(
@@ -5095,8 +7589,12 @@ export class ModelRegistry {
 		this.#invalidateProviderModelCache(providerName);
 	}
 
-	/** Endpoint and key of a redirected provider, whether its list comes from the vendor manager or an extension. */
+	/**
+	 * Endpoint and key of a redirected provider, whether its list comes from the vendor manager or an
+	 * extension; at a LiteLLM gateway, the gateway's own row (`#gatewayRosterCacheProviderId`).
+	 */
 	#endpointRosterIdentity(providerId: string): string | undefined {
+		if (this.#atGateway(providerId)) return this.#gatewayRosterCacheProviderId(providerId, providerId);
 		return this.#atRedirectedEndpoint(providerId)
 			? this.#endpointRosterCacheProviderId(providerId, providerId)
 			: undefined;
@@ -5104,24 +7602,36 @@ export class ModelRegistry {
 
 	/**
 	 * What answers for a provider's roster: its extension's own `fetchDynamicModels` (a runtime model
-	 * manager), else the endpoint and key it takes its roster from, else (undefined) its vendor's catalog.
+	 * manager), else the endpoint and key it takes its roster from, else (undefined) its vendor's catalog;
+	 * and whether that endpoint is a LiteLLM gateway whose own list it takes (`#atGateway`).
 	 */
-	#discoveryOwner(providerId: string): { manager: unknown; endpoint: string | undefined } {
+	#discoveryOwner(providerId: string): DiscoveryOwner {
 		return {
 			manager: this.#runtimeModelManagers.get(providerId),
 			endpoint: this.#endpointRosterIdentity(providerId),
+			atGateway: this.#atGateway(providerId),
 		};
 	}
 
 	/**
 	 * Moves `providerId` to a new discovery generation when what answers for its roster is no longer
 	 * `before`: a pass still running for the old owner (the built-in manager, an earlier fetcher, an
-	 * endpoint now left) answers for it and lands nothing.
+	 * endpoint now left) answers for it and lands nothing. With a gateway on either side, a pass from
+	 * before does not ask for its list at all (`#gatewayOwnerGenerations`). Returns whether it moved.
 	 */
-	#supersedeMovedDiscovery(providerId: string, before: { manager: unknown; endpoint: string | undefined }): void {
+	#supersedeMovedDiscovery(providerId: string, before: DiscoveryOwner): boolean {
 		const after = this.#discoveryOwner(providerId);
-		if (after.manager === before.manager && after.endpoint === before.endpoint) return;
-		this.#endpointGenerations.set(providerId, (this.#endpointGenerations.get(providerId) ?? 0) + 1);
+		if (
+			after.manager === before.manager &&
+			after.endpoint === before.endpoint &&
+			after.atGateway === before.atGateway
+		) {
+			return false;
+		}
+		const generation = (this.#endpointGenerations.get(providerId) ?? 0) + 1;
+		this.#endpointGenerations.set(providerId, generation);
+		if (before.atGateway || after.atGateway) this.#gatewayOwnerGenerations.set(providerId, generation);
+		return true;
 	}
 
 	/** Forgets the provider's discovered roster, so its catalog is offered until its discovery answers again. */
@@ -5133,6 +7643,7 @@ export class ModelRegistry {
 		}
 		this.#runtimeDiscoveredModels = this.#runtimeDiscoveredModels.filter(model => model.provider !== providerName);
 		this.#runtimeAuthoritativeProviders.delete(providerName);
+		this.#landedPayloads.delete(providerName);
 		this.#cachedStandardModelsByProvider.delete(providerName);
 		this.#cachedAuthoritativeProviders.delete(providerName);
 		this.#providerDiscoveryStates.delete(providerName);
@@ -5150,6 +7661,7 @@ export class ModelRegistry {
 				headers: config.headers,
 				apiKey: config.apiKey,
 				api: config.api,
+				type: config.type,
 				oauthConfigured: Boolean(config.oauth),
 				models: (config.models ?? []) as ProviderValidationModel[],
 			},
@@ -5171,6 +7683,17 @@ export class ModelRegistry {
 			});
 		}
 
+		if (config.stream || config.generateImage) {
+			const hooks: ProviderHooks = { ...getProviderHooks(providerName) };
+			if (config.stream) hooks.stream = config.stream;
+			if (config.generateImage) hooks.generateImage = config.generateImage;
+			setProviderHooks(providerName, hooks);
+		}
+		if (config.webSearch) this.#runtimeWebSearches.set(providerName, config.webSearch);
+		if (config.discoverModels) this.#runtimeDiscoveries.set(providerName, config.discoverModels);
+		// Rules change how every model of the provider builds; the rebuild below re-resolves them.
+		if (config.rules) setRuntimeProviderRule(providerName, config.rules);
+
 		let sourceHandoff = false;
 		if (sourceId) {
 			this.#registeredProviderSources.add(sourceId);
@@ -5189,7 +7712,7 @@ export class ModelRegistry {
 			this.#runtimeProvidersBySource.set(sourceId, sourceProviders);
 			this.#runtimeProviderSourceByName.set(providerName, sourceId);
 		}
-		if (sourceHandoff) {
+		if (sourceHandoff || config.rules) {
 			this.#reloadStaticModels({ force: true, preserveRuntimeDiscovery: true });
 		}
 
@@ -5199,6 +7722,7 @@ export class ModelRegistry {
 		if (config.usage && !this.#owner) {
 			this.authStorage.usage.setProvider(providerName, config.usage, config.apiKey);
 		}
+		const previousGateway = config.models?.length ? this.#piNativeGateway(providerName) : undefined;
 		if (config.apiKey) {
 			// A provider that owns a /login flow must not let its default key
 			// reference shadow the credential that login stores. Its apiKey is
@@ -5211,6 +7735,50 @@ export class ModelRegistry {
 			this.#runtimeProviderApiKeys.set(providerName, { keyConfig: config.apiKey, fallback });
 		}
 		this.#recordRuntimeCommandConfigs(providerName, config);
+		const probeBaseUrl = endpointTypeProbeBaseUrl(providerName, config);
+		if (probeBaseUrl) {
+			this.#runtimeEndpointProbes.set(providerName, { baseUrl: probeBaseUrl, headers: config.headers, config });
+			const detected = readEndpointTypeDetection(providerName, probeBaseUrl, this.#cacheDbPath)?.type;
+			if (detected === undefined) this.#detectedEndpointTypes.delete(providerName);
+			else this.#detectedEndpointTypes.set(providerName, detected);
+		} else if (this.#runtimeEndpointProbes.delete(providerName) && !this.#configEndpointProbes.has(providerName)) {
+			this.#detectedEndpointTypes.delete(providerName);
+		}
+		let { baseUrl, transport } = config;
+		const independent = this.#independentRuntimeRoutes.get(providerName);
+		if (config.models?.length) {
+			// Keep ordinary per-model URLs on the overlays. Only a pi-native
+			// transport (provider-wide), or an independent override, replaces them.
+			const existing = this.#runtimeProviderOverrides.get(providerName);
+			transport ??= independent?.transport;
+			baseUrl = independent?.baseUrl ?? (transport ? baseUrl : undefined);
+			if (existing || transport) {
+				this.#runtimeProviderOverrides.set(providerName, {
+					...existing,
+					baseUrl,
+					transport,
+					apiKey: config.apiKey ?? existing?.apiKey,
+				});
+			}
+			const gateway = this.#piNativeGateway(providerName);
+			if (previousGateway?.baseUrl !== gateway?.baseUrl || previousGateway?.apiKey !== gateway?.apiKey) {
+				// An offline refresh may find no row for the new bearer. Don't keep
+				// the old gateway's authoritative roster in memory in that case.
+				this.#runtimeDiscoveredModels = this.#runtimeDiscoveredModels.filter(
+					model => model.provider !== providerName,
+				);
+				this.#runtimeAuthoritativeProviders.delete(providerName);
+				this.#landedPayloads.delete(providerName);
+				this.#cachedStandardModelsByProvider.delete(providerName);
+				this.#cachedAuthoritativeProviders.delete(providerName);
+				this.#providerDiscoveryStates.delete(providerName);
+			}
+		} else if (baseUrl !== undefined || transport !== undefined) {
+			this.#independentRuntimeRoutes.set(providerName, {
+				baseUrl: baseUrl ?? independent?.baseUrl,
+				transport: transport ?? independent?.transport,
+			});
+		}
 
 		if (config.models && config.models.length > 0) {
 			// Build model overlays that persist across refresh() cycles
@@ -5219,7 +7787,7 @@ export class ModelRegistry {
 				const overlay = buildCustomModelOverlay(
 					providerName,
 					config.baseUrl!,
-					config.api,
+					resolveProviderApi(config),
 					config.headers,
 					config.apiKey,
 					config.authHeader,
@@ -5227,6 +7795,7 @@ export class ModelRegistry {
 					undefined,
 					config.remoteCompaction,
 					modelDef as CustomModelDefinitionLike,
+					resolveProviderEndpointType(providerName, config, this.#detectedEndpointTypes.get(providerName)),
 				);
 				if (!overlay) {
 					throw new Error(`Provider ${providerName}, model ${modelDef.id}: no "api" specified.`);
@@ -5239,8 +7808,13 @@ export class ModelRegistry {
 
 			// A modifier is explicitly a whole-catalog transform and may throw
 			// based on another provider's models. Preserve registration-time
-			// execution/error reporting by materializing only for this case.
-			if (config.oauth?.modifyModels && !this.#hasFullSnapshot) {
+			// execution/error reporting by materializing only for this case, and
+			// only once a credential lets the hook run at all.
+			if (
+				config.oauth?.modifyModels &&
+				!this.#hasFullSnapshot &&
+				this.authStorage.credentials.getOAuth(providerName)
+			) {
 				logger.time(`modelRegistry:materializeModifier:${providerName}`, () => this.#ensureFullSnapshot());
 			}
 			if (config.oauth?.modifyModels) {
@@ -5288,7 +7862,7 @@ export class ModelRegistry {
 			const fetcher = config.fetchDynamicModels;
 			// The registration's own address, part of the cache's identity; rows take their root at each read.
 			const providerBaseUrl = config.baseUrl ?? "";
-			const providerApi = config.api;
+			const providerApi = resolveProviderApi(config);
 			const providerCompat = config.compat;
 			const keyConfig =
 				config.apiKey ??
@@ -5319,10 +7893,11 @@ export class ModelRegistry {
 						// A row with no API of its own or the registration's builds no model.
 						const api = row.api ?? providerApi;
 						if (!api) continue;
-						// Only the row's own root is cached. The provider's effective URL is applied to
-						// every fetched and restored row as it is published (`#discoverWithModelManager`),
-						// so a models.yml URL since scoped away or removed cannot survive in the cache.
-						const modelDef = { ...row, baseUrl: withTrimmedBaseUrl(row).baseUrl ?? "" };
+						// A row with no root of its own takes the registration's address, as before; it is
+						// part of this cache's identity, so a cached row cannot outlive it. A models.yml URL is
+						// applied to every fetched and restored row as it is published (`#discoverWithModelManager`),
+						// so one since scoped away or removed cannot survive in the cache.
+						const modelDef = { ...row, baseUrl: withTrimmedBaseUrl(row).baseUrl ?? providerBaseUrl };
 						// Provider-level headers/authHeader stay off live rows: this
 						// registration's #runtimeProviderOverrides entry applies them at
 						// projection. Baked in, every row would be header-bearing, which the
@@ -5339,6 +7914,7 @@ export class ModelRegistry {
 							undefined,
 							config.remoteCompaction,
 							modelDef as CustomModelDefinitionLike,
+							resolveProviderEndpointType(providerName, config, this.#detectedEndpointTypes.get(providerName)),
 						);
 						if (!overlay) continue;
 						// Static registrations fail validation on this mismatch; a live row is dropped instead.
@@ -5371,12 +7947,12 @@ export class ModelRegistry {
 			config.transport !== undefined
 		) {
 			const transportOverride = {
-				baseUrl: config.baseUrl,
+				baseUrl,
 				headers: config.headers,
 				apiKey: config.apiKey,
 				authHeader: config.authHeader,
 				remoteCompaction: config.remoteCompaction,
-				transport: config.transport,
+				transport,
 			};
 			const nextRuntimeOverride = this.#mergeProviderOverride(
 				this.#runtimeProviderOverrides.get(providerName),
@@ -5410,13 +7986,23 @@ export class ModelRegistry {
 	 * subagent in a worker thread and its root see each other's cooldowns. A mirror keeps, of the owner's cooldown
 	 * and its own for each selector, the one that stands: an owner change sent before the worker's write reached the
 	 * owner never hides that write, nor drops the owner's answer to it. A mirror whose link to the owner closed or
-	 * timed out keeps, of its own cooldown and the write, the one that stands.
+	 * timed out keeps, of its own cooldown and the write, the one that stands. `rateLimited` records that a rate
+	 * limit caused it ({@link SelectorCooldown.rateLimited}).
 	 */
-	suppressSelector(selector: string, untilMs: number, cause?: string, walkOnly?: true): SelectorCooldown {
+	suppressSelector(
+		selector: string,
+		untilMs: number,
+		cause?: string,
+		walkOnly?: true,
+		rateLimited?: true,
+	): SelectorCooldown {
 		const key = normalizeSuppressedSelector(selector, (provider, id) => this.find(provider, id) !== undefined);
-		const standing: SelectorCooldown =
-			this.#owner?.suppressSelector(key, untilMs, cause, walkOnly) ??
-			(walkOnly ? { untilMs, cause, walkOnly } : { untilMs, cause });
+		const standing: SelectorCooldown = this.#owner?.suppressSelector(key, untilMs, cause, walkOnly, rateLimited) ?? {
+			untilMs,
+			cause,
+			...(walkOnly && { walkOnly }),
+			...(rateLimited && { rateLimited }),
+		};
 		const existing = this.#suppressedSelectors.get(key);
 		if (existing && cooldownStands(existing, standing.untilMs, standing.walkOnly)) return existing;
 		this.#suppressedSelectors.set(key, standing);
@@ -5498,6 +8084,12 @@ export interface SelectorCooldown {
 	 * router records one for a usage limit of a model that has no other candidate (`model-router.ts`).
 	 */
 	readonly walkOnly?: true;
+	/**
+	 * A rate limit (an HTTP 429 that is not a usage limit) caused it: a turn that limits the sum of its rate-limit
+	 * waits counts a wait for it. Kept apart from `cause`, and recorded whether or not the writer's own session has
+	 * such a limit, because the sessions that share this record can have different settings.
+	 */
+	readonly rateLimited?: true;
 }
 
 /**
@@ -5522,15 +8114,21 @@ function cooldownStands(existing: SelectorCooldown, untilMs: number, walkOnly: t
 export interface ModelRegistryOwner {
 	/** Drop the owner's cached `!command` results for `provider` (every provider when omitted). */
 	invalidateCommandConfigs(provider?: string): void;
+	/** {@link ModelRegistry.commandKeyRetryAfterMs} on the owner. */
+	commandKeyRetryAfterMs(provider: string): Promise<number | undefined>;
 	/**
 	 * {@link ModelRegistry.suppressSelector} on the owner: one cooldown record for every thread. Answers with the
 	 * cooldown that stands there, or undefined when the owner could not answer (its link closed or timed out).
 	 */
-	suppressSelector(selector: string, untilMs: number, cause?: string, walkOnly?: true): SelectorCooldown | undefined;
+	suppressSelector(
+		selector: string,
+		untilMs: number,
+		cause?: string,
+		walkOnly?: true,
+		rateLimited?: true,
+	): SelectorCooldown | undefined;
 	/** {@link ModelRegistry.clearSuppressedSelectors} on the owner. */
 	clearSuppressedSelectors(): void;
-	/** {@link ModelRegistry.commandKeyRetryAfterMs} on the owner. */
-	commandKeyRetryAfterMs(provider: string): Promise<number | undefined>;
 	/** {@link ModelRegistry.refresh} on the owner. */
 	refresh(strategy: ModelRefreshStrategy, options?: ModelRegistryRefreshOptions): Promise<void>;
 	/** {@link ModelRegistry.refreshProvider} on the owner. */
@@ -5544,7 +8142,7 @@ export interface ModelRegistryOwner {
 	/** {@link ModelRegistry.refreshRuntimeProviders} on the owner. */
 	refreshRuntimeProviders(strategy: ModelRefreshStrategy): Promise<void>;
 	/** {@link ModelRegistry.hydrateCredentialScopedModelCaches} on the owner. */
-	hydrateCredentialScopedModelCaches(): Promise<void>;
+	hydrateCredentialScopedModelCaches(providers?: ReadonlySet<string>): Promise<void>;
 	/** {@link ModelRegistry.reapplyModelPolicies} on the owner. */
 	reapplyModelPolicies(): Promise<void>;
 	/** {@link ModelRegistry.refreshInBackground} on the owner. */
@@ -5583,6 +8181,8 @@ type ModelRegistryMirrorChangeInput =
 	| { readonly kind: "syncSources"; readonly activeSourceIds: readonly string[] }
 	/** A static (models.yml + cache) reload outside the other changes. */
 	| { readonly kind: "reload" }
+	/** A refresh invalidated credential-dependent projections without reloading the static or discovery inputs. */
+	| { readonly kind: "invalidateProjections" }
 	/** Owner dropped cached `!command` results (one provider's, or all when `provider` is undefined). */
 	| { readonly kind: "invalidateCommands"; readonly provider: string | undefined }
 	/** Cooldowns of the owner's record (`suppressSelector`): a mirror keeps the one that stands for each selector. */
@@ -5610,6 +8210,17 @@ export interface ModelRegistryDiscoveryLayer {
 		/** Scored rows the catalog metrics index was built from, in order. */
 		readonly metricRows: Model<Api>[];
 	};
+	/**
+	 * Sent instead of `catalog` when only the order of its rows moved: row `i` is the
+	 * mirror's current row `reorder[i]`.
+	 */
+	readonly reorder?: Uint32Array;
+	/**
+	 * The providers the owner lists at a LiteLLM gateway (`#atGateway`), a plain array: a mirror
+	 * reads each one's gateway row and scopes its picker by that list, as the owner does. Every
+	 * full layer carries it; a layer without it keeps the mirror's last one.
+	 */
+	readonly gatewayProviders?: readonly string[];
 }
 
 /** One delivery to a mirror: changes in order, then the discovery layer when it moved. */
@@ -5631,18 +8242,61 @@ function sameItems<T>(a: readonly T[], b: readonly T[]): boolean {
  * rows and provider overrides), and what changes those inputs reaches mirrors as a change of its
  * own (`reload`, `register`). Comparing them by identity made each pass recompose every mirror.
  */
-function sameDiscoveredRows(a: readonly Model<Api>[], b: readonly Model<Api>[]): boolean {
-	return (
-		a.length === b.length &&
-		a.every((row, index) => {
-			const other = b[index];
-			if (row === other) return true;
-			if ((row.resolveHeaders === undefined) !== (other.resolveHeaders === undefined)) return false;
-			const { resolveHeaders: _rowResolver, ...rowData } = row;
-			const { resolveHeaders: _otherResolver, ...otherData } = other;
-			return Bun.deepEquals(rowData, otherData);
-		})
-	);
+function sameDiscoveredRow(row: Model<Api>, other: Model<Api>): boolean {
+	if (row === other) return true;
+	if ((row.resolveHeaders === undefined) !== (other.resolveHeaders === undefined)) return false;
+	const { resolveHeaders: _rowResolver, ...rowData } = row;
+	const { resolveHeaders: _otherResolver, ...otherData } = other;
+	return Bun.deepEquals(rowData, otherData);
+}
+
+/**
+ * How `current` discovered rows relate to `previous` ones under {@link sameDiscoveredRow}:
+ * `"same"` pairwise; a permutation (`current[i]` matches `previous[order[i]]`) when only
+ * their order moved; `undefined` when the rows themselves differ.
+ */
+function matchDiscoveredRows(
+	previous: readonly Model<Api>[],
+	current: readonly Model<Api>[],
+): "same" | Uint32Array | undefined {
+	if (previous.length !== current.length) return undefined;
+	let index = 0;
+	while (index < current.length && sameDiscoveredRow(previous[index], current[index])) index++;
+	if (index === current.length) return "same";
+	// provider → id → unclaimed previous positions; ids repeat only across model kinds.
+	const positions = new Map<string, Map<string, number[]>>();
+	for (let i = index; i < previous.length; i++) {
+		const row = previous[i];
+		let ids = positions.get(row.provider);
+		if (!ids) {
+			ids = new Map();
+			positions.set(row.provider, ids);
+		}
+		const slots = ids.get(row.id);
+		if (slots) slots.push(i);
+		else ids.set(row.id, [i]);
+	}
+	const order = new Uint32Array(current.length);
+	for (let i = 0; i < index; i++) order[i] = i;
+	for (let i = index; i < current.length; i++) {
+		const row = current[i];
+		const slots = positions.get(row.provider)?.get(row.id);
+		if (!slots) return undefined;
+		const slot = slots.findIndex(position => sameDiscoveredRow(previous[position], row));
+		if (slot < 0) return undefined;
+		order[i] = slots[slot];
+		slots.splice(slot, 1);
+	}
+	return order;
+}
+
+/** What an extension's {@link ProviderConfigInput.discoverModels} receives. */
+export interface ProviderDiscoveryContext {
+	/** Signed-in accounts for the provider; a configured key appears as one account. */
+	accounts: OAuthDiscoveryAccount[];
+	/** Base URL configured for the provider, if any. */
+	baseUrl?: string;
+	fetch: FetchImpl;
 }
 
 /**
@@ -5652,6 +8306,8 @@ export interface ProviderConfigInput {
 	baseUrl?: string;
 	apiKey?: string;
 	api?: Api;
+	/** Serving engine or gateway whose catalog rules this provider's models resolve; `api` defaults to `openai-completions`. */
+	type?: string;
 	streamSimple?: (model: Model<Api>, context: Context, options?: SimpleStreamOptions) => AssistantMessageEventStream;
 	headers?: Record<string, string>;
 	compat?: ModelSpec<Api>["compat"];
@@ -5661,6 +8317,24 @@ export interface ProviderConfigInput {
 	transport?: Model<Api>["transport"];
 	/** Optional normalized usage fetcher; takes precedence over built-in usage providers. */
 	usage?: UsageProvider;
+	/** Streams every request to this provider's models in place of their api's adapter ({@link ProviderHooks.stream}). */
+	stream?(model: Model<Api>, context: Context, options: StreamOptions): AssistantMessageEventStream;
+	/** Generates images with this provider's image models ({@link ProviderHooks.generateImage}). */
+	generateImage?(
+		model: Model<Api>,
+		request: ImageGenerationRequest,
+		options: ImageGenerationOptions,
+	): Promise<ImageGenerationResult>;
+	/**
+	 * Fetches a built-in provider's model roster in place of its own discovery request, for every
+	 * signed-in account (or the configured key as one account). Resolves `null` to keep the cached
+	 * catalog. The built-in manager still caches, merges, and applies policy to the rows.
+	 */
+	discoverModels?(context: ProviderDiscoveryContext): Promise<readonly ModelSpec<Api>[] | null>;
+	/** Runs grounded web searches for this provider's models in place of their grounding backend's request. */
+	webSearch?(params: SearchParams): Promise<SearchResponse>;
+	/** Rule directives for every model of this provider, as a KDL `provider` block sets them (`{ "requires-native-tools": true }`). */
+	rules?: Readonly<Record<string, unknown>>;
 	oauth?: {
 		name: string;
 		login(callbacks: OAuthLoginCallbacks): Promise<OAuthCredentials | string>;
@@ -5671,7 +8345,8 @@ export interface ProviderConfigInput {
 	/**
 	 * Async factory that fetches the live model list from the provider endpoint.
 	 * When present, the result is run through the same SQLite model-cache as
-	 * built-in providers (keyed by provider name, default 24 h TTL).
+	 * built-in providers (keyed by provider name): a successful roster is reused
+	 * for two hours, a failed or partial one is retried after five minutes.
 	 * The factory receives the resolved API key (undefined when unauthenticated).
 	 */
 	fetchDynamicModels?: (
@@ -5683,12 +8358,17 @@ export interface ProviderConfigInput {
 		api?: Api;
 		kind?: ModelKind;
 		baseUrl?: string;
-		reasoning: boolean;
+		/** Reviewed capability; omitted when request-time discovery should determine support. */
+		reasoning?: boolean;
 		thinking?: ThinkingConfig;
 		input: ("text" | "image")[];
 		supportsTools?: boolean;
+		/** Snapcompact frame shape, replacing the model line's default (see `Model.snapcompactShape`). */
+		snapcompactShape?: Model<Api>["snapcompactShape"];
 		cost: { input: number; output: number; cacheRead: number; cacheWrite: number };
 		contextWindow: number;
+		/** Optional larger window selected by the extended-context policy. */
+		maxContextWindow?: number;
 		maxTokens: number;
 		promptCache?: Model<Api>["promptCache"];
 		/** WebSocket preference within catalog policy; explicit false disables transport selection. */

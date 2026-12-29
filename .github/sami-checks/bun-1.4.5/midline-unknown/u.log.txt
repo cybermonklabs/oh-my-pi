@@ -1,0 +1,11 @@
+bun test v1.4.5 (a7733435c)
+
+case.test.ts:
+checking filesystem... UNKNOWN: no sparse file here
+(pass) warns about a sparse file [35.67ms]
+(pass) passes plain [0.05ms]
+
+ 2 pass
+ 0 fail
+ 1 expect() calls
+Ran 2 tests across 1 file. [62.00ms]

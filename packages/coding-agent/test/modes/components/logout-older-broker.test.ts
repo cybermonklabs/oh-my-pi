@@ -5,10 +5,8 @@ import { TempDir } from "@oh-my-pi/pi-utils";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { SelectorController } from "@oh-my-pi/pi-coding-agent/modes/controllers/selector-controller";
-import type { Component } from "@oh-my-pi/pi-tui";
-import { LogoutAccountSelectorComponent } from "@oh-my-pi/pi-tui/overlays/logout-account-selector";
-import { initTheme } from "@oh-my-pi/pi-tui/theme";
-import { createInteractiveModeContext } from "../../helpers/interactive-mode-context";
+import { initTheme } from "../../../src/ui/theme/service";
+import { attachTerminal, createInteractiveModeContext } from "../../helpers/interactive-mode-context";
 
 beforeAll(async () => {
 	await initTheme();
@@ -60,22 +58,27 @@ describe("/logout through an auth broker older than the client", () => {
 			const reported = Promise.withResolvers<string>();
 			const ctx = createInteractiveModeContext({
 				session: { modelRegistry: registry, sessionId: "logout-session", refreshScopedModels: async () => {} },
-				present: () => reported.reject(new Error("logout reported success")),
 				showError: message => reported.resolve(message),
 			});
-			const controller = new SelectorController(ctx);
-			let selector: Component | undefined;
-			controller.showSelector = create => {
-				selector = create(() => {}).component;
+			const present = ctx.present.bind(ctx);
+			ctx.present = (factory, options) => {
+				const block = present(factory, options);
+				reported.reject(new Error("logout reported success"));
+				return block;
 			};
-			await controller.showOAuthSelector("logout", "anthropic");
-			expect(selector).toBeInstanceOf(LogoutAccountSelectorComponent);
-
-			selector!.handleInput?.("\n");
-
-			const message = await reported.promise;
-			expect(message).toContain(`did not record the removal of anthropic credential #${id}`);
-			expect(message).toContain("Upgrade the auth broker");
+			const controller = new SelectorController(ctx);
+			const term = attachTerminal(ctx);
+			try {
+				await controller.showOAuthSelector("logout", "anthropic");
+				term.render();
+				expect(term.screen().join("\n")).toContain("(disabled)");
+				term.press("enter");
+				const message = await reported.promise;
+				expect(message).toContain(`did not record the removal of anthropic credential #${id}`);
+				expect(message).toContain("Upgrade the auth broker");
+			} finally {
+				term.dispose();
+			}
 		} finally {
 			authStorage.close();
 			await broker.close();

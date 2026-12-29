@@ -115,8 +115,6 @@ describe("GitLab Duo direct_access token under a dispatch hold", () => {
 		expect(sent).toEqual(["Bearer token-1"]);
 	});
 
-	// The token request waits on the caller's hold like the request it authorizes, but it carries no conversation: a
-	// caller that reads `DispatchHold.onDispatch` as "the provider can have seen the model request" hears it once.
 	it("reports one dispatch for a Messages request, not one more for its token request", async () => {
 		const model = getGitLabDuoModels().find(candidate => candidate.id === "duo-chat-sonnet-4-5")!;
 		const posts: string[] = [];
@@ -272,7 +270,6 @@ describe("GitLab Duo Workflow token under a dispatch hold", () => {
 			if (url.includes("/api/v4/ai/duo_workflows/direct_access")) {
 				directAccessCalls++;
 				events.push("direct_access");
-				// Abort right after /direct_access completes and before any workflow frame goes out.
 				abort.abort(new Error("aborted after direct_access"));
 				return Response.json({ gitlab_rails: { token: "rails-aborted" } });
 			}
@@ -307,7 +304,6 @@ describe("GitLab Duo Workflow token under a dispatch hold", () => {
 			signal: abort.signal,
 		}).result();
 
-		// While the gate stays closed, /direct_access is held.
 		await gateEntered.promise;
 		expect(directAccessCalls).toBe(0);
 		expect(events).toEqual([]);
@@ -320,7 +316,6 @@ describe("GitLab Duo Workflow token under a dispatch hold", () => {
 		expect(socketFrames).toBe(0);
 		expect(events).toEqual(["direct_access"]);
 
-		// When the turn reaches the WebSocket and sends its model frame, dispatch is reported once, after the frame.
 		events.length = 0;
 		const sentFetch: FetchImpl = async (input, init) => {
 			const url = String(input);

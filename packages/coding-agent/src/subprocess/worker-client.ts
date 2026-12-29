@@ -4,6 +4,8 @@ import * as path from "node:path";
 import {
 	$env,
 	$which,
+	directoryIsEnterableSync,
+	getSafeProjectCwd,
 	isBunTestRuntime,
 	isCompiledBinary,
 	isExecutable,
@@ -17,6 +19,7 @@ import {
 import { NATIVES_DIR_HANDOFF_ENV_KEY, nativesDirHandoff, nativesDirHandoffDir } from "@oh-my-pi/pi-natives/natives-dir";
 import { filterChildShellEnv, setLaunchNativesDir, stripGitRepoLocationEnv } from "@oh-my-pi/pi-utils/env";
 import type { Subprocess } from "bun";
+import { restartLauncherArgv0 } from "../cli/restart-supervisor";
 
 /**
  * Shared lifecycle scaffolding for the ONNX inference subprocess clients
@@ -32,9 +35,6 @@ import type { Subprocess } from "bun";
  * teardown semantics.
  */
 
-/** Minimal inbound contract shared by every worker: a correlated `ping`. */
-export type WorkerInboundBase = { type: "ping"; id: string };
-
 /** Structured log line forwarded from a worker to the parent logger. */
 export type WorkerLogMessage = {
 	type: "log";
@@ -42,12 +42,6 @@ export type WorkerLogMessage = {
 	msg: string;
 	meta?: Record<string, unknown>;
 };
-
-/** Minimal outbound contract shared by every worker: `pong`, `error`, `log`. */
-export type WorkerOutboundBase =
-	| { type: "pong"; id: string }
-	| { type: "error"; id: string; error: string }
-	| WorkerLogMessage;
 
 /**
  * Parent-side view of a worker subprocess: send typed inbound messages,
@@ -58,17 +52,6 @@ export interface WorkerHandle<Inbound, Outbound> {
 	onMessage(handler: (message: Outbound) => void): () => void;
 	onError(handler: (error: Error) => void): () => void;
 	terminate(): Promise<void>;
-}
-
-/**
- * A {@link WorkerHandle} that can also be (un)referenced so a pending request
- * keeps the parent event loop alive while an idle worker never blocks exit.
- */
-export interface RefCountedWorkerHandle<Inbound, Outbound> extends WorkerHandle<Inbound, Outbound> {
-	/** Re-reference the subprocess so a pending request keeps the parent event loop alive. */
-	ref(): void;
-	/** Drop the reference once the worker is idle so it never blocks process exit. */
-	unref(): void;
 }
 
 /** The raw spawned subprocess plus the parent-side fan-out sets. */
@@ -146,7 +129,7 @@ export function resolveExecutablePath(): string {
 }
 
 /**
- * Bun's own `.env` loading, off for a subprocess worker and the launch broker that a
+ * Bun's own `.env` loading, off for subprocess workers and the shared daemon a
  * non-compiled omp starts (a compiled binary is built with it off). Such a child gets its
  * environment from its parent (the values Bun loaded at the parent's start included, for a
  * worker) and applies omp's own `.env` files itself (`@oh-my-pi/pi-utils/env`) after it resolves
@@ -173,6 +156,50 @@ export function resolveCliEntryCmd(): string[] {
 }
 
 /**
+ * Resolve the command that relaunches omp later: `/restart` re-execs it, and
+ * OSC 7577 reports it as the resume command a terminal may run after a reboot.
+ * A compiled binary's `process.execPath` is the realpath of the image that
+ * started this process; versioned installs (Homebrew kegs, mise, Nix, asdf)
+ * put it in a per-version directory behind a stable launcher, repoint the
+ * launcher on upgrade, and eventually delete the old directory. Naming
+ * `process.execPath` would bring the session back on the old version
+ * (issue #19454) or, once it is pruned, not at all (issue #21641). Name the
+ * launcher this process was started through instead, spelled as found and not
+ * resolved through symlinks: `argv0` itself when it is a full path, else its
+ * PATH lookup. Never a different `omp` on PATH: a build started by path
+ * restarts as itself. On Windows a bare `argv0` names no launcher: `cmd.exe`
+ * runs a copy in the current directory before PATH and still passes the bare
+ * name, while PowerShell passes the full path. Keep the entry command when no
+ * executable launcher is found, and leave workers on
+ * {@link resolveExecutablePath} so they stay pinned to the parent build
+ * (issues #16262, #19259).
+ */
+export function resolveRestartCmd(): string[] {
+	if (!isCompiledBinary()) return resolveCliEntryCmd();
+	const argv0 = stripWindowsExtendedLengthPathPrefix(restartLauncherArgv0());
+	const isPath = argv0.includes("/") || argv0.includes("\\") || argv0.includes(":");
+	const launcher = isPath
+		? isFullyQualifiedPath(argv0)
+			? argv0
+			: null
+		: process.platform === "win32"
+			? null
+			: $which(argv0, { requireAbsolutePaths: true, cache: WhichCachePolicy.Bypass });
+	return launcher && isExecutable(launcher) ? [launcher] : [resolveExecutablePath()];
+}
+
+/** Whether the file at `process.execPath` is no longer the image this process runs (replaced or unlinked). */
+function runningImageReplaced(): boolean {
+	try {
+		const running = fs.statSync("/proc/self/exe");
+		const onDisk = fs.statSync(process.execPath, { throwIfNoEntry: false });
+		return onDisk?.ino !== running.ino || onDisk.dev !== running.dev;
+	} catch {
+		return false;
+	}
+}
+
+/**
  * Resolve the command used to relaunch the agent CLI into worker mode. In a
  * compiled binary the entry point is the binary itself; otherwise re-enter the
  * declared worker-host entry by absolute path. Workers deliberately spawn
@@ -181,14 +208,30 @@ export function resolveCliEntryCmd(): string[] {
  * newest process in that group, so anchoring them to the install dir leaks
  * into newly opened terminal tabs. With no declared host entry (bun test, SDK
  * embedding) fall back to a cwd-relative `src/cli.ts`, which Bun subprocess
- * IPC handles more reliably under `bun test`.
+ * IPC handles more reliably under `bun test`. A compiled binary refuses to
+ * start in a deleted working directory, so once this process's cwd is gone
+ * (e.g. a removed worktree) the hosted branches pin {@link getSafeProjectCwd}.
+ *
+ * `sameBuild` keeps a worker that runs host-sent code (JS eval preludes) on
+ * this process's build: after an in-place upgrade the on-disk binary is a
+ * different one, but Linux can still exec the running image.
  */
-export function resolveWorkerSpawnCmd(workerArg: string): WorkerSpawnCommand {
-	const executable = resolveExecutablePath();
-	if (isCompiledBinary()) return { cmd: [executable, workerArg] };
+export function resolveWorkerSpawnCmd(workerArg: string, options?: { sameBuild?: boolean }): WorkerSpawnCommand {
+	const executable =
+		options?.sameBuild && process.platform === "linux" && isCompiledBinary() && runningImageReplaced()
+			? "/proc/self/exe"
+			: resolveExecutablePath();
+	// Bun caches `process.cwd()` on the main thread (it throws only in workers),
+	// so check the directory itself.
+	let inherited: string | undefined;
+	try {
+		inherited = process.cwd();
+	} catch {}
+	const cwd = inherited !== undefined && directoryIsEnterableSync(inherited) ? undefined : getSafeProjectCwd();
+	if (isCompiledBinary()) return { cmd: [executable, workerArg], cwd };
 	const hostEntry = workerHostEntry();
 	if (hostEntry) {
-		return { cmd: [executable, NO_BUN_ENV_FILE, hostEntry, workerArg] };
+		return { cmd: [executable, NO_BUN_ENV_FILE, hostEntry, workerArg], cwd };
 	}
 	const packageRoot = path.resolve(import.meta.dir, "..", "..");
 	return { cmd: [executable, NO_BUN_ENV_FILE, "src/cli.ts", workerArg], cwd: packageRoot };
@@ -206,68 +249,49 @@ function withNativesDirHandoff(env: Record<string, string>, dir?: string): Recor
 }
 
 /**
- * Snapshot the parent environment for the child. `process.env` carries
- * `undefined` slots that `Bun.spawn` rejects, so filter them out; an optional
- * `overlay` (e.g. the tiny-model device/dtype vars) wins over inherited keys.
- *
- * The worker is omp, so it takes this process's natives directory from a
- * handoff: it loads the addon and its grammars from the directory the parent
- * does, whatever directory variables a `.env` file set since the parent
- * resolved it. `PI_NATIVES_DIR` is as omp was started with it, so the programs
- * a worker starts (the JS eval kernel's, say) resolve their own.
+ * Complete environment for an ordinary child. Keep the launch PI_NATIVES_DIR,
+ * allow explicit overrides, and never pass omp's private directory handoff.
+ * Inherited Git repository-location overrides are removed; explicit ones win.
  */
-export function workerEnvFromParent(overlay?: Record<string, string>): Record<string, string> {
+export function commandEnvFromParent(overlay?: Record<string, string>): Record<string, string> {
 	const base = $env as Record<string, string | undefined>;
 	const merged: Record<string, string> = {};
 	for (const key in base) {
 		const value = base[key];
 		if (typeof value === "string") merged[key] = value;
 	}
-	// Inherited repo-location overrides must not reach a worker or the PTY
-	// daemons it hosts (issue #11082); an explicit overlay still wins below.
 	stripGitRepoLocationEnv(merged);
 	setLaunchNativesDir(merged);
 	if (overlay) {
 		for (const key in overlay) merged[key] = overlay[key];
 	}
-	return withNativesDirHandoff(merged);
+	delete merged[NATIVES_DIR_HANDOFF_ENV_KEY];
+	return merged;
+}
+
+/** An omp subprocess additionally inherits this process's frozen natives directory. */
+export function workerEnvFromParent(overlay?: Record<string, string>): Record<string, string> {
+	return withNativesDirHandoff(commandEnvFromParent(overlay));
 }
 
 /**
- * The environment of the launch broker. The broker runs the agent's services and
- * commands as well as omp's daemons, so its environment is a command's
- * (`filterChildShellEnv`: no value a project `.env` file set, `PI_NATIVES_DIR` as
- * omp was started with it), with `overlay` over it; being omp, it takes this
- * process's natives directory from a handoff.
+ * The shared omp daemon starts with a command's environment, not the spawning
+ * project's dotenv values, and inherits the caller's resolved natives directory.
+ * Every program it later starts receives its requesting client's complete env.
  */
-export function brokerEnvFromParent(overlay: Record<string, string>): Record<string, string> {
+export function daemonEnvFromParent(overlay?: Record<string, string>): Record<string, string> {
 	return withNativesDirHandoff(Object.assign(filterChildShellEnv($env), overlay));
 }
 
 /**
- * The spec environment of an omp daemon the launch broker runs (`DaemonSpec.env`):
- * `env` with a handoff of this process's natives directory, since the daemon is
- * omp. The broker, which starts the daemon, re-issues the handoff for the daemon's
- * own environment ({@link managedDaemonEnv}).
+ * Reissue an omp child's handoff with its actual spawning daemon as parent.
+ * Unlike the old broker, the unified daemon never merges its own environment:
+ * specEnv is the complete environment supplied by the requesting client.
+ * An ordinary child has no handoff and keeps that environment unchanged.
  */
-export function ompDaemonSpecEnv(env: Record<string, string>): Record<string, string> {
-	return withNativesDirHandoff({ ...env });
-}
-
-/**
- * The environment the launch broker gives a program it manages: the broker's own
- * environment as a command's (`filterChildShellEnv`: no value a project `.env`
- * file set, `PI_NATIVES_DIR` as the broker was started with it, no natives
- * handoff), with `specEnv` over it. A service's spec is the shell environment of
- * the session that asked for it, so the service gets what the bash tool's command
- * would. An omp daemon's spec carries a handoff of the asking session's natives
- * directory ({@link ompDaemonSpecEnv}); the broker re-issues it for the daemon's
- * environment, with itself as the parent.
- */
-export function managedDaemonEnv(specEnv: Record<string, string>): Record<string, string> {
-	const env = Object.assign(filterChildShellEnv($env), specEnv);
-	const handedOver = nativesDirHandoffDir(specEnv[NATIVES_DIR_HANDOFF_ENV_KEY]);
-	return handedOver ? withNativesDirHandoff(env, handedOver) : env;
+export function managedChildEnv(specEnv: Record<string, string>): Record<string, string> {
+	const dir = nativesDirHandoffDir(specEnv[NATIVES_DIR_HANDOFF_ENV_KEY]);
+	return dir ? withNativesDirHandoff({ ...specEnv }, dir) : specEnv;
 }
 
 /**
@@ -294,9 +318,8 @@ export function nativeLibraryPathOverlay(
 
 /**
  * Env for an ONNX inference worker: the parent env plus the native library
- * path. Only these workers get it — the daemon broker spawns user PTY sessions
- * and eval kernels through {@link managedDaemonEnv}, and rewriting the loader
- * search path of arbitrary user commands risks a `GLIBCXX` mismatch.
+ * path. Ordinary commands and services use command environments instead, so
+ * this never rewrites their loader search path and risks a GLIBCXX mismatch.
  */
 export function inferenceWorkerEnv(overlay?: Record<string, string>): Record<string, string> {
 	return workerEnvFromParent({ ...nativeLibraryPathOverlay($env, process.platform), ...overlay });
@@ -562,62 +585,32 @@ export function createWorkerHandle<Inbound, Outbound>(
 	};
 }
 
-/**
- * A stand-in handle used when the worker subprocess cannot be spawned. It
- * ponges `ping` (so the smoke probe and readiness checks still resolve) and
- * answers every other request with the spawn error so callers fail fast
- * instead of awaiting forever.
- */
-export function createUnavailableWorker<
-	Inbound extends { type: string; id: string },
-	Outbound extends { type: string },
->(error: unknown): WorkerHandle<Inbound, Outbound> {
-	const listeners = new Set<(message: Outbound) => void>();
-	const errorMessage = error instanceof Error ? error.message : String(error);
-	const emit = (message: WorkerOutboundBase): void => {
-		// The stub only ever emits pong/error — members of every concrete worker
-		// Outbound union — but the generic cannot prove it, hence the assertion.
-		for (const listener of listeners) listener(message as unknown as Outbound);
-	};
-	return {
-		send(message) {
-			queueMicrotask(() => {
-				if (message.type === "ping") {
-					emit({ type: "pong", id: message.id });
-					return;
-				}
-				emit({ type: "error", id: message.id, error: errorMessage });
-			});
-		},
-		onMessage(handler) {
-			listeners.add(handler);
-			return () => listeners.delete(handler);
-		},
-		onError() {
-			return () => {};
-		},
-		async terminate() {
-			listeners.clear();
-		},
-	};
+/** Builds the error {@link listenWorkerErrors} reports for each Worker failure event. */
+export interface WorkerErrorSources {
+	event(event: ErrorEvent): Error;
+	messageError(data: unknown): Error;
+	/** When set, the worker's `close` event is reported as this error. */
+	exit?(): Error;
 }
 
-/**
- * Spawn a worker handle, falling back to {@link createUnavailableWorker} (after
- * a warning) when the subprocess cannot be created so the feature degrades
- * gracefully instead of throwing into callers.
- */
-export function spawnWorkerOrUnavailable<Handle>(
-	spawn: () => Handle,
-	unavailable: (error: unknown) => Handle,
-	warnMessage: string,
-): Handle {
-	try {
-		return spawn();
-	} catch (error) {
-		logger.warn(warnMessage, { error: error instanceof Error ? error.message : String(error) });
-		return unavailable(error);
-	}
+/** Forwards a Worker's `error`, `messageerror` and (optionally) `close` events to `handler`; returns the unsubscribe. Shared by the in-thread worker handles. */
+export function listenWorkerErrors(
+	worker: Worker,
+	handler: (error: Error) => void,
+	sources: WorkerErrorSources,
+): () => void {
+	const onError = (event: ErrorEvent): void => handler(sources.event(event));
+	const onMessageError = (event: MessageEvent): void => handler(sources.messageError(event.data));
+	const exit = sources.exit;
+	const onClose = exit ? (): void => handler(exit()) : undefined;
+	worker.addEventListener("error", onError);
+	worker.addEventListener("messageerror", onMessageError);
+	if (onClose) worker.addEventListener("close", onClose);
+	return () => {
+		worker.removeEventListener("error", onError);
+		worker.removeEventListener("messageerror", onMessageError);
+		if (onClose) worker.removeEventListener("close", onClose);
+	};
 }
 
 /** Forward a worker's structured `log` message to the matching logger level. */
@@ -625,37 +618,4 @@ export function logWorkerMessage(message: WorkerLogMessage): void {
 	if (message.level === "debug") logger.debug(message.msg, message.meta);
 	else if (message.level === "warn") logger.warn(message.msg, message.meta);
 	else logger.error(message.msg, message.meta);
-}
-
-/**
- * Drive the ping/pong readiness probe wired into `omp --smoke-test`: send one
- * `ping`, resolve on the first `pong` (ignoring `log` chatter), and reject on
- * any other message, a worker error, or the timeout. Always tears the handle
- * down on the way out. `label` prefixes the failure messages.
- */
-export async function smokeTestWorker<Inbound extends { type: string; id: string }, Outbound extends { type: string }>(
-	handle: WorkerHandle<Inbound, Outbound>,
-	label: string,
-	timeoutMs: number,
-): Promise<void> {
-	const { promise, resolve, reject } = Promise.withResolvers<void>();
-	const timer = setTimeout(() => reject(new Error(`${label} did not pong within ${timeoutMs}ms`)), timeoutMs);
-	const unsubscribeMessage = handle.onMessage(message => {
-		if (message.type === "pong") {
-			resolve();
-			return;
-		}
-		if (message.type === "log") return;
-		reject(new Error(`${label}: expected pong, got ${JSON.stringify(message)}`));
-	});
-	const unsubscribeError = handle.onError(reject);
-	try {
-		handle.send({ type: "ping", id: "smoke" } as Inbound);
-		await promise;
-	} finally {
-		clearTimeout(timer);
-		unsubscribeMessage();
-		unsubscribeError();
-		await handle.terminate();
-	}
 }

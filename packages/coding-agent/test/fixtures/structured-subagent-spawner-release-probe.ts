@@ -10,13 +10,14 @@
 import { vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { cfgEvalToolsEnabled } from "@oh-my-pi/pi-coding-agent/eval/settings";
 import * as discoveryModule from "@oh-my-pi/pi-coding-agent/task/discovery";
 import { createEvalCustomTools } from "@oh-my-pi/pi-coding-agent/task/eval-tools";
 import * as executorModule from "@oh-my-pi/pi-coding-agent/task/executor";
 import { runStructuredSubagent } from "@oh-my-pi/pi-coding-agent/task/structured-subagent";
+import type { SingleResult } from "@oh-my-pi/pi-coding-agent/task/task-details";
 import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
-import type { SingleResult } from "@oh-my-pi/pi-tui/tools/task";
 
 const reference = process.argv[2];
 if (reference !== "dropped" && reference !== "held") {
@@ -91,6 +92,7 @@ const held: ToolSession[] = [];
 const spawners: WeakRef<ToolSession>[] = [];
 async function spawn(): Promise<void> {
 	const parent = session();
+	cfgEvalToolsEnabled.set(parent.settings, true);
 	Object.assign(parent, { effectiveExtensionRoots: extensionRoots, localProtocolOptions });
 	if (reference === "held") held.push(parent);
 	spawners.push(new WeakRef(parent));

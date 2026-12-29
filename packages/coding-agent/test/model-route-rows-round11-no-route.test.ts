@@ -1,6 +1,6 @@
 /**
- * The rows of LINUX-2309's no_route finding (INFRA-6536's architect, comment 8d71b9bb; the decision, comment
- * c4f901c8): a refusal of a run's route gives one result whichever check refuses it. The usage check before the run
+ * Model-route regression tests (round 11, no_route): a refusal of a run's route gives one result whichever check
+ * refuses it. The usage check before the run
  * under the `fail-closed` reserve policy, and the run's route hook after a `before_agent_start` handler switched the
  * model, each end the turn as a run no route may serve ends: the run records the prompt (in the state and the session
  * file), its `agent_end` carries the stop `no_route` (not retryable, naming the requested model, with no deadline),
@@ -151,7 +151,7 @@ function expectRouteHookResult(seen: RefusedTurn, caller: Caller, route: string)
 	if ("type" in seen.outcome) expect(seen.outcome.error?.message).toBe(seen.stop?.reason);
 }
 
-describe("c-member-tests rows: the no_route refusal of a run (LINUX-2309, finding 8d71b9bb)", () => {
+describe("model-route rows: the no_route refusal of a run", () => {
 	it("no_route, the usage check before the run: on Sol at its reserve under the fail-closed policy, prompt() resolves and the RPC prompt command reports no_route naming Sol, not retryable, with no deadline; the run keeps the prompt in the state and the session file, ends with that route stop and the model-router notice, and sends nothing", async () => {
 		solAtReserve();
 		for (const caller of CALLERS) {

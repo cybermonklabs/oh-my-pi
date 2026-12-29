@@ -1,0 +1,4 @@
+import {test, expect} from "bun:test";
+let n = 0;
+test("lists pages, skipping discarded ones", () => { n++; expect(n).toBe(2); }, { retry: 2 });
+test("passes plain", () => expect(1).toBe(1));

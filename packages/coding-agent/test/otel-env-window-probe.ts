@@ -14,13 +14,8 @@
  * - `init-log-none` / `init-disabled`: the same path with `OTEL_LOG_LEVEL=none`
  *   or `OTEL_SDK_DISABLED=true` in the agent `.env`, which omp itself must
  *   honor through `$otelEnv`.
- *
- * The probe runs as a test child (`PI_TEST_RUNTIME=1`), which exports only to a
- * receiver it declared, so it declares the test's receiver (its second argument)
- * in every mode: what then keeps a signal off is the configuration under test.
  */
 import {
-	allowTelemetryReceiverForTests,
 	flushTelemetryExport,
 	initTelemetryExport,
 	isTelemetryExportEnabled,
@@ -28,12 +23,9 @@ import {
 import { logger, withOmpOtelEnv } from "@oh-my-pi/pi-utils";
 import { metrics, trace } from "@opentelemetry/api";
 import { OTLPTraceExporter } from "@opentelemetry/exporter-trace-otlp-proto";
-import { SimpleSpanProcessor } from "@opentelemetry/sdk-trace-base";
-import { NodeTracerProvider } from "@opentelemetry/sdk-trace-node";
+import { SimpleSpanProcessor, TracerProvider } from "@opentelemetry/sdk-trace";
 
-const [mode, receiver] = process.argv.slice(2);
-if (!receiver) throw new Error("usage: otel-env-window-probe.ts <mode> <receiver-origin>");
-allowTelemetryReceiverForTests(receiver);
+const mode = process.argv[2];
 
 function leakedOtelNames(): string[] {
 	return Object.keys(process.env).filter(name => name.startsWith("OTEL_"));
@@ -42,7 +34,7 @@ function leakedOtelNames(): string[] {
 if (mode === "exporter") {
 	const exporter = withOmpOtelEnv(() => new OTLPTraceExporter());
 	const afterWindow = leakedOtelNames();
-	const provider = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] });
+	const provider = new TracerProvider({ spanProcessors: [new SimpleSpanProcessor({ exporter })] });
 	provider.getTracer("otel-env-window-probe").startSpan("probe-span").end();
 	await provider.forceFlush();
 	await provider.shutdown();

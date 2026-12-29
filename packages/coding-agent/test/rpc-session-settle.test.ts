@@ -2,37 +2,24 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { Agent } from "@oh-my-pi/pi-agent-core";
-import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
-import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
-import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
-import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
-import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
+import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
 import { RpcClient } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-client";
 import { RpcSessionSettleWatcher } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-session-settle";
 import type { RpcPromptResultFrame } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-types";
-import { AgentSession, type AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
-import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import type { AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { removeWithRetries, withTimeout } from "@oh-my-pi/pi-utils";
-import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 import { fakeSettleSession } from "./helpers/settle-session";
+import { createExtensionSession, createTestSession, disposeTestSessions } from "./helpers/t-agent-session-7";
 
 const agentStart: AgentSessionEvent = { type: "agent_start" };
-const terminalEnd: AgentSessionEvent = { type: "agent_end", messages: [], isTerminal: true };
+const yieldedPause: AgentSessionEvent = { type: "agent_pause", messages: [], yielded: true, awaiting: true };
+const agentEnd: AgentSessionEvent = { type: "agent_end", messages: [] };
 
-/** Session whose live-run and background-work state the test drives, with AgentSession's settle waits. */
-function createSession() {
-	const backgroundDone = Promise.withResolvers<void>();
-	const session = Object.assign(fakeSettleSession(), { pendingAsyncWork: false, settleCalls: 0 });
-	session.hasPendingAsyncWork = () => session.pendingAsyncWork;
-	session.settleAsyncWork = async () => {
-		session.settleCalls++;
-		await backgroundDone.promise;
-	};
-	return { session, finishBackgroundWork: backgroundDone.resolve };
+function harness(session = fakeSettleSession()) {
+	const frames: object[] = [];
+	const watcher = new RpcSessionSettleWatcher(session, frame => frames.push(frame));
+	return { session, frames, watcher };
 }
 
 function nextMacrotask(): Promise<void> {
@@ -45,84 +32,118 @@ async function settleLoop(): Promise<void> {
 	for (let hop = 0; hop < 4; hop++) await nextMacrotask();
 }
 
-function harness(session = fakeSettleSession()) {
-	const frames: object[] = [];
-	const watcher = new RpcSessionSettleWatcher(session, frame => frames.push(frame));
-	return { session, frames, watcher };
-}
-
 describe("RpcSessionSettleWatcher", () => {
-	test("a yield with background work pending settles only after that work wakes and ends the session", async () => {
-		const { session, finishBackgroundWork } = createSession();
-		const frames: object[] = [];
-		const watcher = new RpcSessionSettleWatcher(session, frame => frames.push(frame));
+	test("a paused run settles only at its agent_end", async () => {
+		const { session, frames, watcher } = harness();
 
 		// A transition check without agent activity owes no frame.
 		await watcher.check();
 		expect(frames).toEqual([]);
 
-		session.pendingAsyncWork = true;
+		// The model yields while a background job can still resume the run.
+		session.isRunActive = true;
 		watcher.observe(agentStart);
-		watcher.observe(terminalEnd);
+		watcher.observe(yieldedPause);
+		await watcher.check();
 		await settleLoop();
 		expect(frames).toEqual([]);
-		expect(session.settleCalls).toBe(1);
 
-		// The background job delivers: a follow-up run starts, yields, and nothing remains.
-		session.pendingAsyncWork = false;
+		// The job result resumes the run; the follow-up loop ends it.
 		watcher.observe(agentStart);
-		watcher.observe(terminalEnd);
-		finishBackgroundWork();
-		await settleLoop();
+		session.isRunActive = false;
+		watcher.observe(agentEnd);
 		await settleLoop();
 
 		expect(frames).toEqual([{ type: "session_settled" }]);
 	});
 
-	// A busy report owed only to background work, with no run and no check under way: nothing else
-	// re-checks once that work ends, so the report would never be closed.
 	test("isSettled() reporting false for pending background work settles once that work ends, with no agent_start", async () => {
-		const { session, finishBackgroundWork } = createSession();
-		const frames: object[] = [];
-		const watcher = new RpcSessionSettleWatcher(session, frame => frames.push(frame));
-		session.pendingAsyncWork = true;
+		const session = fakeSettleSession();
+		let waitCalls = 0;
+		let releaseCalls = 0;
+		const subscribeWakeState = session.subscribeWakeState;
+		session.subscribeWakeState = listener => {
+			waitCalls++;
+			const unsubscribe = subscribeWakeState(listener);
+			return () => {
+				releaseCalls++;
+				unsubscribe();
+			};
+		};
+		session.wakeSources = { jobs: ["background-job"], agents: [], queued: false };
+		const { frames, watcher } = harness(session);
 
+		expect(session.isRunActive).toBe(false);
 		expect(watcher.isSettled()).toBe(false);
-		expect(session.settleCalls).toBe(1);
+		expect(watcher.isSettled()).toBe(false);
+		expect(waitCalls).toBe(1);
 		await settleLoop();
 		expect(frames).toEqual([]);
 
-		session.pendingAsyncWork = false;
-		finishBackgroundWork();
+		// The result is still pending delivery: a wake-state change alone must not settle.
+		session.wakeSources = { jobs: ["background-job"], agents: [], queued: true };
 		await settleLoop();
+		expect(frames).toEqual([]);
+		expect(waitCalls).toBe(1);
+
+		// No run event or explicit check follows: background completion closes the busy answer.
+		session.wakeSources = undefined;
+		await settleLoop();
+		expect(frames).toEqual([{ type: "session_settled" }]);
+		expect(releaseCalls).toBe(1);
+		expect(session.isRunActive).toBe(false);
+		expect(watcher.isSettled()).toBe(true);
+		await watcher.check();
 		expect(frames).toEqual([{ type: "session_settled" }]);
 	});
 
-	test("does not settle while another run is live, then settles on that run's terminal end", async () => {
-		const { session } = createSession();
-		const frames: object[] = [];
-		const watcher = new RpcSessionSettleWatcher(session, frame => frames.push(frame));
+	test("disposing a background-only session releases its wake subscription without rearming", async () => {
+		const session = fakeSettleSession();
+		let waitCalls = 0;
+		let releaseCalls = 0;
+		const subscribeWakeState = session.subscribeWakeState;
+		session.subscribeWakeState = listener => {
+			waitCalls++;
+			const unsubscribe = subscribeWakeState(listener);
+			return () => {
+				releaseCalls++;
+				unsubscribe();
+			};
+		};
+		session.wakeSources = { jobs: ["background-job"], agents: [], queued: false };
+		const { frames, watcher } = harness(session);
+		expect(watcher.isSettled()).toBe(false);
+
+		session.isDisposed = true;
+		await settleLoop();
+		expect(waitCalls).toBe(1);
+		expect(releaseCalls).toBe(1);
+		expect(frames).toEqual([]);
+	});
+
+	test("does not settle while another run is live, then settles on that run's end once", async () => {
+		const { session, frames, watcher } = harness();
 
 		watcher.observe(agentStart);
+		session.isRunActive = true;
 		session.isStreaming = true;
-		watcher.observe(terminalEnd);
+		watcher.observe(agentEnd);
 		await settleLoop();
 		expect(frames).toEqual([]);
 
+		session.isRunActive = false;
 		session.isStreaming = false;
-		watcher.observe(terminalEnd);
+		watcher.observe(agentEnd);
 		await settleLoop();
-		watcher.observe(terminalEnd);
+		watcher.observe(agentEnd);
 		await settleLoop();
 
-		// One stretch of activity settles once, even with a repeated terminal end.
+		// One stretch of activity settles once, even with a repeated end.
 		expect(frames).toEqual([{ type: "session_settled" }]);
 	});
 
 	test("isSettled() reporting false for an admitted submission marks active so check() settles once cleared", async () => {
-		const { session } = createSession();
-		const frames: object[] = [];
-		const watcher = new RpcSessionSettleWatcher(session, frame => frames.push(frame));
+		const { session, frames, watcher } = harness();
 		session.hasAdmittedSubmission = true;
 
 		expect(watcher.isSettled()).toBe(false);
@@ -145,8 +166,7 @@ describe("RpcSessionSettleWatcher", () => {
 			return waitForAdmittedSubmissions();
 		};
 		session.hasAdmittedSubmission = true;
-		const frames: object[] = [];
-		const watcher = new RpcSessionSettleWatcher(session, frame => frames.push(frame));
+		const { frames, watcher } = harness(session);
 
 		expect(watcher.isSettled()).toBe(false);
 		expect(watcher.isSettled()).toBe(false);
@@ -161,13 +181,11 @@ describe("RpcSessionSettleWatcher", () => {
 	});
 
 	test("agent_end while another submission is admitted settles once that admitted submission exits without agent_start", async () => {
-		const session = fakeSettleSession();
-		const frames: object[] = [];
-		const watcher = new RpcSessionSettleWatcher(session, frame => frames.push(frame));
+		const { session, frames, watcher } = harness();
 
 		watcher.observe(agentStart);
 		session.hasAdmittedSubmission = true;
-		watcher.observe(terminalEnd);
+		watcher.observe(agentEnd);
 		await settleLoop();
 		expect(frames).toEqual([]);
 
@@ -185,8 +203,7 @@ describe("RpcSessionSettleWatcher", () => {
 			return waitForStreamEnd();
 		};
 		session.isStreaming = true;
-		const frames: object[] = [];
-		const watcher = new RpcSessionSettleWatcher(session, frame => frames.push(frame));
+		const { frames, watcher } = harness(session);
 		let checkCalls = 0;
 		const check = watcher.check.bind(watcher);
 		watcher.check = () => {
@@ -208,9 +225,7 @@ describe("RpcSessionSettleWatcher", () => {
 	});
 
 	test("a wait that ends inside a session transition settles nothing until it ends, then re-arms for the restored state", async () => {
-		const session = fakeSettleSession();
-		const frames: object[] = [];
-		const watcher = new RpcSessionSettleWatcher(session, frame => frames.push(frame));
+		const { session, frames, watcher } = harness();
 		session.queuedMessageCount = 1;
 		expect(watcher.isSettled()).toBe(false);
 
@@ -233,15 +248,13 @@ describe("RpcSessionSettleWatcher", () => {
 	});
 
 	test("holds write no session_settled until the last one is released, which settles once", async () => {
-		const session = fakeSettleSession();
-		const frames: object[] = [];
-		const watcher = new RpcSessionSettleWatcher(session, frame => frames.push(frame));
+		const { frames, watcher } = harness();
 		const releaseFirst = watcher.hold();
 		const releaseSecond = watcher.hold();
 
 		// A run ends and a host check runs while both holds are open.
 		watcher.observe(agentStart);
-		watcher.observe(terminalEnd);
+		watcher.observe(agentEnd);
 		await watcher.check();
 		await settleLoop();
 		expect(frames).toEqual([]);
@@ -261,9 +274,7 @@ describe("RpcSessionSettleWatcher", () => {
 	});
 
 	test("a hold opened and released while a check waits between its hops writes a frame queued meanwhile first", async () => {
-		const session = fakeSettleSession();
-		const frames: object[] = [];
-		const watcher = new RpcSessionSettleWatcher(session, frame => frames.push(frame));
+		const { frames, watcher } = harness();
 		watcher.observe(agentStart);
 		const checking = watcher.check();
 		// The check's first hop runs, and the check queues its second hop in the microtasks after it.
@@ -309,78 +320,39 @@ describe("RpcSessionSettleWatcher", () => {
 		expect(frames).toEqual([{ type: "session_settled" }]);
 	});
 
-	test("a transition that ends while a run is still live writes no frame, and the run's terminal agent_end settles the stretch once", async () => {
+	test("a transition that ends while a run is still open writes no frame, and the run's agent_end settles the stretch once", async () => {
 		const { session, frames, watcher } = harness();
 		session.isSessionTransitioning = true;
 		expect(watcher.isSettled()).toBe(false);
 
-		// A run is live when the transition ends.
-		session.isStreaming = true;
+		// A run is open when the transition ends.
+		session.isRunActive = true;
 		session.isSessionTransitioning = false;
 		await settleLoop();
 		expect(frames).toEqual([]);
 
-		session.isStreaming = false;
-		watcher.observe(terminalEnd);
+		session.isRunActive = false;
+		watcher.observe(agentEnd);
 		await settleLoop();
 		expect(frames).toEqual([{ type: "session_settled" }]);
 	});
 });
 
 describe("AgentSession settle waits on dispose", () => {
-	let directory: string;
-	let authStorage: AuthStorage;
-	let created: AgentSession | undefined;
-
-	beforeEach(async () => {
-		directory = await fs.mkdtemp(path.join(os.tmpdir(), "omp-settle-dispose-"));
-		authStorage = createInMemoryAuthStorage();
-		authStorage.keys.setRuntime("anthropic", "test-key");
-	});
-
 	afterEach(async () => {
-		await created?.dispose();
-		created = undefined;
-		authStorage.close();
-		await removeWithRetries(directory);
+		await disposeTestSessions();
 	});
 
 	test("waitForStreamEnd resolves when a session is disposed while a prompt is held in before_agent_start", async () => {
 		const entered = Promise.withResolvers<void>();
 		const release = Promise.withResolvers<void>();
-		const sessionManager = SessionManager.inMemory(directory);
-		const modelRegistry = new ModelRegistry(authStorage, path.join(directory, "models.yml"));
-		const runtime = new ExtensionRuntime();
-		const extension = await loadExtensionFromFactory(
-			pi => {
-				pi.on("before_agent_start", async () => {
-					entered.resolve();
-					await release.promise;
-					return undefined;
-				});
-			},
-			directory,
-			new EventBus(),
-			runtime,
-			"hold-agent-start",
-		);
-		const mock = createMockModel({ handler: () => ({ content: ["ok"] }) });
-		const session = new AgentSession({
-			agent: new Agent({
-				getApiKey: () => "test-key",
-				initialState: {
-					model: getBundledModel("anthropic", "claude-sonnet-4-5")!,
-					systemPrompt: ["Test"],
-					tools: [],
-				},
-				streamFn: mock.stream,
-			}),
-			sessionManager,
-			settings: Settings.isolated({ "compaction.enabled": false, "retry.enabled": false }),
-			modelRegistry,
-			extensionRunner: new ExtensionRunner([extension], runtime, directory, sessionManager, modelRegistry),
+		const { session } = await createExtensionSession(pi => {
+			pi.on("before_agent_start", async () => {
+				entered.resolve();
+				await release.promise;
+				return undefined;
+			});
 		});
-		created = session;
 
 		const prompt = session.prompt("hold in before_agent_start");
 		try {
@@ -393,6 +365,63 @@ describe("AgentSession settle waits on dispose", () => {
 		} finally {
 			release.resolve();
 			await prompt.catch(() => {});
+		}
+	});
+});
+
+describe("AgentSession background-only settlement", () => {
+	afterEach(async () => {
+		await disposeTestSessions();
+	});
+
+	test("an unowned default-sink delivery cannot hold a session without an agent id open", async () => {
+		const background = Promise.withResolvers<string>();
+		const deliveryEntered = Promise.withResolvers<void>();
+		const deliveryReleased = Promise.withResolvers<void>();
+		const deliveryCompleted = Promise.withResolvers<void>();
+		const jobs = new AsyncJobManager({
+			onJobComplete: async () => {
+				deliveryEntered.resolve();
+				await deliveryReleased.promise;
+				deliveryCompleted.resolve();
+			},
+		});
+		const { session } = createTestSession({ config: { ownedAsyncJobManager: jobs } });
+		const frames: object[] = [];
+		const runEvents: string[] = [];
+		const watcher = new RpcSessionSettleWatcher(session, frame => frames.push(frame));
+		const unsubscribe = session.subscribe(event => {
+			if (event.type === "agent_start" || event.type === "agent_end") runEvents.push(event.type);
+			watcher.observe(event);
+		});
+		jobs.register("bash", "background work before any run", () => background.promise);
+
+		try {
+			expect(session.isRunActive).toBe(false);
+			expect(session.wakeSources).toBeUndefined();
+			expect(watcher.isSettled()).toBe(true);
+			await settleLoop();
+			expect(frames).toEqual([]);
+
+			background.resolve("finished");
+			await withTimeout(deliveryEntered.promise, 1_000, "background delivery never started");
+			await settleLoop();
+			expect(session.wakeSources).toBeUndefined();
+			expect(watcher.isSettled()).toBe(true);
+			expect(frames).toEqual([]);
+
+			deliveryReleased.resolve();
+			expect(await jobs.drainDeliveries({ timeoutMs: 1_000 })).toBe(true);
+			await withTimeout(deliveryCompleted.promise, 1_000, "background delivery never completed");
+			await settleLoop();
+			expect(watcher.isSettled()).toBe(true);
+			expect(frames).toEqual([]);
+			expect(runEvents).toEqual([]);
+			expect(session.isRunActive).toBe(false);
+		} finally {
+			background.resolve("finished");
+			deliveryReleased.resolve();
+			unsubscribe();
 		}
 	});
 });
@@ -470,7 +499,7 @@ describe("RPC session settlement over RpcClient", () => {
 		[
 			"abort_and_restore_queue",
 			() => client.abortAndRestoreQueue(),
-			{ steering: [], followUp: [{ text: "keep me queued" }] },
+			{ steering: [], followUp: [{ text: "keep me queued", richText: ["keep me queued"] }] },
 		],
 	])(
 		"waitForSettled resolves after %s empties a follow-up the abort held",
@@ -569,11 +598,7 @@ describe("RPC session settlement over RpcClient", () => {
 		}
 	}, 30_000);
 
-	// RPC has no `resume` command; its nearest entry to a continuation is the queued-message drain.
-	// A follow-up sent to an idle session starts that drain: a continuation that streams before
-	// agent_start while its usage preflight runs. When the host takes the follow-up back, the
-	// preflight is cancelled with its only queued input: the continuation ends with no run, and
-	// no agent_end follows.
+	// Removing the only queued input cancels its preflight without starting a run.
 	test("waitForSettled resolves after remove_queued_message ends a queued-message drain held in the usage preflight", async () => {
 		await client.start();
 		const followUp = "hold-preflight: take me back";
@@ -581,18 +606,22 @@ describe("RPC session settlement over RpcClient", () => {
 		let removalSent = false;
 		let agentStartedAfterFollowUp = false;
 		let settledBeforeRemoval = false;
-		let settledAfterRemoval = false;
+		let settledAfterRemoval = 0;
+		const runEventsAfterFollowUp: string[] = [];
 		const firstRunSettled = Promise.withResolvers<void>();
 		const preflightHeld = Promise.withResolvers<void>();
 
 		const unsubEvent = client.onEvent(event => {
 			if (event.type === "agent_start" && followUpSent) agentStartedAfterFollowUp = true;
+			if (followUpSent && (event.type === "agent_start" || event.type === "agent_end")) {
+				runEventsAfterFollowUp.push(event.type);
+			}
 		});
 		const unsubSession = client.onSessionEvent(event => {
 			if (event.type === "notice" && event.message === "preflight held") preflightHeld.resolve();
 		});
 		const unsubSettled = client.onSessionSettled(() => {
-			if (removalSent) settledAfterRemoval = true;
+			if (removalSent) settledAfterRemoval++;
 			else if (followUpSent) settledBeforeRemoval = true;
 			else firstRunSettled.resolve();
 		});
@@ -625,9 +654,69 @@ describe("RPC session settlement over RpcClient", () => {
 			expect(await client.removeQueuedMessage(followUp, "followUp")).toEqual({ removed: true });
 			await settled;
 			expect(settledBeforeRemoval).toBe(false);
-			expect(settledAfterRemoval).toBe(true);
+			expect(settledAfterRemoval).toBe(1);
 			expect(agentStartedAfterFollowUp).toBe(false);
 			expect(await client.getState()).toMatchObject({ isSettled: true, isStreaming: false, queuedMessageCount: 0 });
+			await client.abort();
+			// A get_state round trip also drains frames queued before its reply.
+			expect(await client.getState()).toMatchObject({ isSettled: true, isStreaming: false, queuedMessageCount: 0 });
+			expect(settledAfterRemoval).toBe(1);
+			expect(agentStartedAfterFollowUp).toBe(false);
+			expect(runEventsAfterFollowUp).toEqual([]);
+		} finally {
+			unsubEvent();
+			unsubSession();
+			unsubSettled();
+		}
+	}, 30_000);
+
+	test("abort stops a queued-message drain held before agent_start without a phantom run", async () => {
+		await client.start();
+		const followUp = "hold-preflight: abort before dispatch";
+		const preflightHeld = Promise.withResolvers<void>();
+		const firstRunSettled = Promise.withResolvers<void>();
+		const runEvents: string[] = [];
+		let followUpSent = false;
+		let settledAfterFollowUp = 0;
+		const unsubEvent = client.onEvent(event => {
+			if (followUpSent && (event.type === "agent_start" || event.type === "agent_end")) runEvents.push(event.type);
+		});
+		const unsubSession = client.onSessionEvent(event => {
+			if (event.type === "notice" && event.message === "preflight held") preflightHeld.resolve();
+		});
+		const unsubSettled = client.onSessionSettled(() => {
+			if (followUpSent) settledAfterFollowUp++;
+			else firstRunSettled.resolve();
+		});
+		try {
+			await client.prompt("say hello");
+			await withTimeout(firstRunSettled.promise, 10_000, "the first run never settled");
+			followUpSent = true;
+			await client.followUp(followUp);
+			await withTimeout(preflightHeld.promise, 10_000, "the drain never reached the usage preflight");
+			expect(await client.getState()).toMatchObject({
+				isSettled: false,
+				isStreaming: true,
+				queuedMessageCount: 1,
+			});
+			expect(runEvents).toEqual([]);
+
+			await client.abort();
+			expect(await client.getState()).toMatchObject({
+				isSettled: false,
+				isStreaming: false,
+				queuedMessageCount: 1,
+			});
+			expect(runEvents).toEqual([]);
+			expect(settledAfterFollowUp).toBe(0);
+
+			const settled = client.waitForSettled(3000);
+			void settled.catch(() => {});
+			expect(await client.removeQueuedMessage(followUp, "followUp")).toEqual({ removed: true });
+			await settled;
+			expect(await client.getState()).toMatchObject({ isSettled: true, isStreaming: false, queuedMessageCount: 0 });
+			expect(runEvents).toEqual([]);
+			expect(settledAfterFollowUp).toBe(1);
 		} finally {
 			unsubEvent();
 			unsubSession();
@@ -721,6 +810,148 @@ describe("RPC session settlement over RpcClient", () => {
 			unsubSettled();
 		}
 	}, 30_000);
+	// `resume` on an idle session schedules a continuation. The fixture's before_agent_start handler could switch the
+	// model, so the resume's run starts and its first request's usage check holds at step 4 of the admission point;
+	// an RPC abort there ends that run before any request.
+	test("waitForSettled resolves after abort ends a resume held in its first request's usage check", async () => {
+		await client.start();
+		let resumeSent = false;
+		let secondAbortSent = false;
+		let agentStartedAfterResume = false;
+		let settledBeforeSecondAbort = false;
+		let settledAfterSecondAbort = false;
+		const turnStarted = Promise.withResolvers<void>();
+		const abortedRunSettled = Promise.withResolvers<void>();
+		const preflightHeld = Promise.withResolvers<void>();
+
+		const unsubEvent = client.onEvent(event => {
+			if (event.type === "turn_start") turnStarted.resolve();
+			else if (event.type === "agent_start" && resumeSent) agentStartedAfterResume = true;
+		});
+		const unsubSession = client.onSessionEvent(event => {
+			if (event.type === "notice" && event.message === "preflight held") preflightHeld.resolve();
+		});
+		const unsubSettled = client.onSessionSettled(() => {
+			if (secondAbortSent) settledAfterSecondAbort = true;
+			else if (resumeSent) settledBeforeSecondAbort = true;
+			else abortedRunSettled.resolve();
+		});
+
+		try {
+			await client.prompt("start a long turn hold-resume");
+			await withTimeout(turnStarted.promise, 10_000, "the long turn never started");
+			await client.abort();
+			// The aborted run's own stretch closes first, so a later session_settled belongs to the resume.
+			await withTimeout(abortedRunSettled.promise, 10_000, "the aborted run never settled");
+
+			resumeSent = true;
+			await client.resume();
+			await withTimeout(preflightHeld.promise, 10_000, "the resume never reached the usage preflight");
+			expect((await client.getState()).isSettled).toBe(false);
+			// The run started; its usage check holds at step 4, before the first request.
+			expect(agentStartedAfterResume).toBe(true);
+
+			const settled = client.waitForSettled(3000);
+			// Ensure waitForSettled's own get_state has already been answered before aborting.
+			expect((await client.getState()).isSettled).toBe(false);
+			void settled.catch(() => {});
+
+			// Set before sending: the client can read the response and the session_settled behind it in one chunk.
+			secondAbortSent = true;
+			await client.abort();
+			await settled;
+			expect(settledBeforeSecondAbort).toBe(false);
+			expect(settledAfterSecondAbort).toBe(true);
+			expect(agentStartedAfterResume).toBe(true);
+		} finally {
+			unsubEvent();
+			unsubSession();
+			unsubSettled();
+		}
+	}, 30_000);
+
+	// A paused run awaiting a background job can be the only busy settle input (isRunActive true;
+	// stream, admission, and queue clear). `/session delete` sent as an RPC prompt calls
+	// session.newSession({ drop: true }) directly, closing the run with no agent_end. A pinned provider
+	// session id keeps the session id, so the builtin answers locally and writes no prompt_result; without
+	// a pin the id changes and the prompt reports. Either way that report comes before session_settled.
+	test.each<[string, Record<string, string>, boolean]>([
+		["a pinned", { SETTLE_HOLD_PROVIDER_SESSION_ID: "pinned-provider-session" }, false],
+		["an unpinned", {}, true],
+	])(
+		"waitForSettled resolves after /session delete closes a paused run on %s provider session id",
+		async (_pin, pinEnv, deleteReports) => {
+			client = new RpcClient({
+				command: [process.execPath, path.join(import.meta.dir, "fixtures", "settle-hold-rpc-agent.ts")],
+				cwd: directory,
+				env: {
+					PI_CODING_AGENT_DIR: directory,
+					PI_NO_TITLE: "1",
+					SETTLE_HOLD_PERSIST: "1",
+					SETTLE_HOLD_PAUSED_JOB: "1",
+					...pinEnv,
+				},
+			});
+			await client.start();
+			let deleteSent = false;
+			let agentEndAfterDelete = false;
+			let settledBeforeDelete = 0;
+			const framesAfterDelete: string[] = [];
+			let firstPromptId = "";
+			const firstPromptResult = Promise.withResolvers<RpcPromptResultFrame>();
+
+			const unsubEvent = client.onEvent(event => {
+				if (event.type === "agent_end" && deleteSent) agentEndAfterDelete = true;
+			});
+			const unsubPromptResult = client.onPromptResult(result => {
+				if (result.id === firstPromptId) firstPromptResult.resolve(result);
+				else if (deleteSent) framesAfterDelete.push(`prompt_result:${result.id ?? ""}`);
+			});
+			const unsubSettled = client.onSessionSettled(() => {
+				if (deleteSent) framesAfterDelete.push("session_settled");
+				else settledBeforeDelete++;
+			});
+
+			try {
+				firstPromptId = await client.prompt("finish and pause");
+				const result = await withTimeout(firstPromptResult.promise, 10_000, "first prompt_result never arrived");
+				expect(result).toMatchObject({ id: firstPromptId, status: "completed", sessionSettled: false });
+
+				const beforeDelete = await client.getState();
+				expect(beforeDelete).toMatchObject({
+					isSettled: false,
+					isStreaming: false,
+					queuedMessageCount: 0,
+					hasPendingAsyncWork: true,
+				});
+				expect(beforeDelete.sessionFile).toBeTruthy();
+
+				const settled = client.waitForSettled(3000);
+				// Ensure waitForSettled's own get_state has already been answered before deleting the session.
+				expect((await client.getState()).isSettled).toBe(false);
+				void settled.catch(() => {});
+
+				// Set before sending: the client can read the response and the session_settled behind it in one chunk.
+				deleteSent = true;
+				const deleteId = await client.prompt("/session delete");
+				await settled;
+				const afterDelete = await client.getState();
+				expect(settledBeforeDelete).toBe(0);
+				expect(framesAfterDelete).toEqual(
+					deleteReports ? [`prompt_result:${deleteId}`, "session_settled"] : ["session_settled"],
+				);
+				expect(agentEndAfterDelete).toBe(false);
+				expect(afterDelete.isSettled).toBe(true);
+				expect(afterDelete.sessionFile).not.toBe(beforeDelete.sessionFile);
+				expect(afterDelete.sessionId).not.toBe(beforeDelete.sessionId);
+			} finally {
+				unsubEvent();
+				unsubPromptResult();
+				unsubSettled();
+			}
+		},
+		30_000,
+	);
 
 	// A switch moves the queues aside while it loads its target; a rejected cwd change rolls it back
 	// and restores them. A stretch that only a held follow-up keeps busy must not settle meanwhile.
@@ -775,7 +1006,7 @@ describe("RPC session settlement over RpcClient", () => {
 			void settled.catch(() => {});
 
 			phase = "switching";
-			expect(await client.switchSession(targetFile)).toEqual({ cancelled: true });
+			expect(await client.switchSession({ sessionPath: targetFile })).toEqual({ cancelled: true });
 			phase = "switched";
 			expect(settledIn).toEqual([]);
 			expect(await client.getState()).toMatchObject({ isSettled: false, queuedMessageCount: 1 });
@@ -849,7 +1080,7 @@ describe("RPC session settlement over RpcClient", () => {
 			expect((await client.getState()).isSettled).toBe(false);
 			void settled.catch(() => {});
 
-			const switched = client.switchSession(targetFile);
+			const switched = client.switchSession({ sessionPath: targetFile });
 			void switched.catch(() => {});
 			// The fixture's hook notifies only after a settle check due when it began could have written its frame.
 			await withTimeout(goalHookHeld.promise, 10_000, "the adopted goal's goal_updated hook never ran");
@@ -960,10 +1191,8 @@ describe("RPC session changes over RpcClient", () => {
 		expect((await rpc.getState()).isSettled).toBe(true);
 	}
 
-	// Stands in for upstream's two `/session delete` rows, which the fork cannot reach: its RPC `/session delete`
-	// only drops the session file. An extension's change made after its command returned, held in its setup step
-	// after the transition has ended: no admitted submission and no transition covers it, only the settlement hold
-	// of the change itself, and the RPC command queue does not order a get_state behind it.
+	// The kept context starts its change after the command returns. Its setup step runs
+	// after the session transition, so only the RPC session-change hold keeps it unsettled.
 	test("waitForSettled waits out newSession({ setup }) from a kept extension context held in setup after its transition ended, and settles once", async () => {
 		const rpc = await startClient({ SESSION_CHANGE_HOLD: "setup" });
 		using watch = watchFrames(rpc);
@@ -980,6 +1209,41 @@ describe("RPC session changes over RpcClient", () => {
 			{ type: "session_settled" },
 		]);
 		expect((await rpc.getState()).sessionId).not.toBe(before.sessionId);
+	}, 30_000);
+
+	// A builtin runs outside session.prompt(), so no admitted submission covers its session change, and the
+	// RPC command queue does not order a get_state behind the prompt that runs it. A new provider session id
+	// makes the prompt stale once the builtin returns, so it reports aborted.
+	test("waitForSettled waits out an unpinned /session delete held in its transition, and settles after its aborted prompt_result", async () => {
+		const rpc = await startClient();
+		using watch = watchFrames(rpc);
+		const before = await rpc.getState();
+		const deleted = rpc.prompt("/session delete");
+		void deleted.catch(() => {});
+		await watch.noticed("change held");
+
+		await expectBusyUntilReleased(rpc, watch.frames);
+		const deleteId = await deleted;
+		expect(watch.frames).toMatchObject([
+			{ type: "prompt_result", id: deleteId, status: "aborted", agentInvoked: false },
+			{ type: "session_settled" },
+		]);
+		expect((await rpc.getState()).sessionId).not.toBe(before.sessionId);
+	}, 30_000);
+
+	// A pinned provider session id keeps the prompt current, so the builtin answers locally and owes no prompt_result.
+	test("waitForSettled waits out a pinned /session delete held in its transition, and settles once", async () => {
+		const rpc = await startClient({ SESSION_CHANGE_PROVIDER_SESSION_ID: "pinned-provider-session" });
+		using watch = watchFrames(rpc);
+		const before = await rpc.getState();
+		const deleted = rpc.prompt("/session delete");
+		void deleted.catch(() => {});
+		await watch.noticed("change held");
+
+		await expectBusyUntilReleased(rpc, watch.frames);
+		await deleted;
+		expect(watch.frames).toEqual([{ type: "session_settled" }]);
+		expect((await rpc.getState()).sessionFile).not.toBe(before.sessionFile);
 	}, 30_000);
 
 	// An extension's change made after its command returned: no command or admitted submission covers it. It detaches
@@ -1024,7 +1288,7 @@ describe("RPC session changes over RpcClient", () => {
 		using watch = watchFrames(rpc);
 		const commandId = await rpc.prompt("/wait-gate");
 		await watch.noticed("command held");
-		const switched = rpc.switchSession(targetFile);
+		const switched = rpc.switchSession({ sessionPath: targetFile });
 		void switched.catch(() => {});
 		await watch.noticed("change held");
 		// The oldest hold is the command's: it returns while session_before_switch still holds the switch.

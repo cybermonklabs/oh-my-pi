@@ -21,6 +21,7 @@ import { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { useAgentDir } from "../helpers/settings-test-state";
 import { SQL } from "bun";
+import { openTestSqlClient } from "../helpers/sql-session-storage";
 
 /** The id the replaced file is named for, and the key's prefix. */
 const X = "0a1b2c3d-0000-7000-8000-0000000000a1";
@@ -71,7 +72,7 @@ describe("--resume by an id prefix, with a replaced file in another project's di
 	it("does not follow a replaced cross-project file to its continuation", async () => {
 		const db = home.join("sessions.db");
 		const open = async (): Promise<SqlSessionStorage> => {
-			const client = new SQL(`sqlite://${db}`);
+			const client = openTestSqlClient(`sqlite://${db}`);
 			clients.push(client);
 			return await SqlSessionStorage.create({ client });
 		};
