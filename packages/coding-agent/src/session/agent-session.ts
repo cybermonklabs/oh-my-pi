@@ -158,6 +158,7 @@ import {
 	type AsyncJobRegistrationRef,
 	type AsyncJobView,
 	DELIVERY_REFUSED,
+	DELIVERY_WITHHELD,
 } from "../async";
 import { holdsAnAsk } from "../irc/owner-report";
 import { classifyAutoPrewalk } from "../auto-prewalk/classifier";
@@ -7245,7 +7246,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * began another conversation, before the notice reached the transcript. The
 	 * manager then counts no delivery and sends the notice on to the next owner
 	 * captured with it. A result of any other kind goes with the conversation it
-	 * belonged to: its registration is retired with it.
+	 * belonged to: its registration is retired with it. A result whose push is
+	 * suppressed when the sink looks (acknowledged, silent, or watched by a live
+	 * `wait`) is withheld ({@link DELIVERY_WITHHELD}): nothing of it reaches the
+	 * transcript, and the manager counts no delivery for a push only a watch
+	 * suppressed, which stays owed for the wait or for the watch's end.
 	 */
 	async #deliverAsyncJobResult(
 		manager: AsyncJobManagerView,
@@ -7255,7 +7260,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	): Promise<AsyncJobDeliveryOutcome> {
 		const refused = job?.type === "message" ? DELIVERY_REFUSED : undefined;
 		if (this.#isDisposed) return refused;
-		if (manager.isDeliverySuppressed(jobId, job?.registration)) return;
+		if (manager.isDeliverySuppressed(jobId, job?.registration)) return DELIVERY_WITHHELD;
 		// A job of a transcript a switch committed away from: retired with it.
 		if (manager.isRegistrationRetired(job?.registration)) return;
 		// Snapshot the generation before the async format step: a `/new` during it
@@ -7266,7 +7271,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const formatted = await this.#formatAsyncResultForFollowUp(text, job?.latestDetails?.meta);
 		if (this.#isDisposed) return refused;
 		if (epoch !== this.#asyncDeliveryEpoch) return refused;
-		if (manager.isDeliverySuppressed(jobId, job?.registration)) return;
+		if (manager.isDeliverySuppressed(jobId, job?.registration)) return DELIVERY_WITHHELD;
 		if (manager.isRegistrationRetired(job?.registration)) return;
 		const durationMs = job ? Math.max(0, (job.endTime ?? Date.now()) - job.startTime) : undefined;
 		try {
