@@ -488,11 +488,10 @@ const PRUNE_CACHE_WARM_SUFFIX_TOKENS = 8_000;
  * provider cache is cold, so re-writing it is free). MUST exceed the maximum
  * Anthropic prompt-cache TTL — "long" retention (the OAuth default) is 1h — or a
  * still-warm prefix is busted by the flush. 90 min leaves margin over the 1h TTL.
+ * Also the age up to which another Claude model's reply holds back the prunes before
+ * it: the margin covers a cache write that a retry put after the reply's timestamp.
  */
 const PRUNE_IDLE_FLUSH_MS = 90 * 60_000;
-
-/** The longest Anthropic prompt-cache lifetime ("long" retention). */
-const CLAUDE_CACHE_TTL_MS = 60 * 60_000;
 
 /** Share of the room under the compaction trigger a snapcompact archive may fill; the rest is left for new turns. */
 const SNAPCOMPACT_ARCHIVE_SHARE = 0.5;
@@ -1408,10 +1407,11 @@ export class SessionMaintenance {
 
 	/**
 	 * The newest reply after `branch[cut]` that came over the Anthropic Messages API from a model other than `model` (by
-	 * provider and id), read or wrote the prompt cache, and is less than {@link CLAUDE_CACHE_TTL_MS} old. Its model can
-	 * still read the prompt it cached, and a session that fell back to `model` returns to it: a result blanked before
-	 * the reply would make the return write the conversation to the cache again. Replies up to the cut do not count: the
-	 * compaction or `/clear` there replaced the prompt they cached.
+	 * provider and id), read or wrote the prompt cache, and is less than {@link PRUNE_IDLE_FLUSH_MS} old. Its model may
+	 * still read the conversation up to that reply from its cache, and a session that fell back to `model` returns to
+	 * it: a result blanked there would make the return write the conversation again. The usage does not prove how much
+	 * is cached, or for how long; a prune held back for nothing only keeps its tokens. Replies up to the cut do not
+	 * count: the active model's context starts anew at the compaction or `/clear` there.
 	 */
 	#warmClaudeReplyId(branch: readonly SessionEntry[], cut: number, model: Model | undefined): string | undefined {
 		for (let index = branch.length - 1; index > cut; index--) {
@@ -1422,7 +1422,7 @@ export class SessionMaintenance {
 				api === "anthropic-messages" &&
 				(provider !== model?.provider || id !== model.id) &&
 				usage.cacheRead + usage.cacheWrite > 0 &&
-				Date.now() - timestamp < CLAUDE_CACHE_TTL_MS
+				Date.now() - timestamp < PRUNE_IDLE_FLUSH_MS
 			) {
 				return entry.id;
 			}

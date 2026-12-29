@@ -50,12 +50,12 @@ const MODELS_YML = `${gatewayModelsYml()}      - {id: ${FABLE}, name: Claude Fab
 
 const FALLBACKS = [
 	["a GPT model", `openai/${GPT}`],
-	["another Claude model, which caches the conversation too", `anthropic/${FABLE}`],
+	["a Claude model with a cache of its own", `anthropic/${FABLE}`],
 ] as const;
 
 /**
  * Opus reads notes.txt and answers. `idleMs` later it is rate limited, and `fallback` takes the prompt: it reads the
- * file twice and answers, which ends its run and prunes the reads its last one replaced. Ten minutes later Opus answers
+ * file twice and answers, which ends its run and prunes the reads its last one replaced. Two minutes later Opus answers
  * again. Returns the last prompt Opus cached before the rate limit and the first one it got after it.
  */
 async function detour(fallback: string, idleMs = 0): Promise<{ cached: MessagesRequest; back: MessagesRequest }> {
@@ -106,7 +106,7 @@ async function detour(fallback: string, idleMs = 0): Promise<{ cached: MessagesR
 		skills: [],
 	});
 	try {
-		for (const waitMs of [0, idleMs, 10 * MINUTE_MS]) {
+		for (const waitMs of [0, idleMs, 2 * MINUTE_MS]) {
 			aheadMs += waitMs;
 			await session.prompt("Read the notes.");
 			await session.waitForIdle();
@@ -136,11 +136,18 @@ describe("a return to a Claude model after a fallback model pruned", () => {
 		30_000,
 	);
 
-	// The same detours, so these also show that nothing but the cache's hour keeps the read whole in the rows above.
+	// Claude's hour starts when the request that wrote the cache went out. The reply's timestamp is taken before that
+	// request and its retries, so after a retry the cache is still warm an hour past the timestamp.
+	it("sends the prompt Claude cached when the rate limit comes 61 minutes after the reply's timestamp", async () => {
+		const { cached, back } = await detour(`openai/${GPT}`, 61 * MINUTE_MS);
+		expect(firstPromptDifference(cached, back)).toBeUndefined();
+	}, 30_000);
+
+	// The same detours, so these also show that nothing but the reply's age keeps the read whole in the rows above.
 	it.each(FALLBACKS)(
-		"sends its replaced read as blanked after a fallback to %s once its cache has lapsed",
+		"sends the replaced read as blanked after a fallback to %s once Claude's cache has lapsed",
 		async (_name, fallback) => {
-			const { back } = await detour(fallback, 61 * MINUTE_MS);
+			const { back } = await detour(fallback, 91 * MINUTE_MS);
 			expect(textOf(toolResultOf(back, "toolu_1"))).toContain(SUPERSEDED_NOTICE);
 		},
 		30_000,
