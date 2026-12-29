@@ -620,7 +620,7 @@ import { SessionHandoff, type SessionHandoffHost } from "./session-handoff";
 import {
 	COMPACTION_CHECK_NONE,
 	createCodexCompactionContext as createMaintenanceCodexCompactionContext,
-	type PostTurnCompactionOwner,
+	type PostTurnMaintenanceOwner,
 	SessionMaintenance,
 	type SessionMaintenanceHost,
 } from "./session-maintenance";
@@ -2151,8 +2151,21 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	// Cursor exec, TUI listeners) is held back. Without this, a client that resumes
 	// on `agent_end` can fire its next `prompt` before #promptWithMessage's finally
 	#promptGeneration = 0;
+	#promptGenerationAbortController = new AbortController();
 	// abort() can finish in a message_end listener before queued settle work runs.
 	#activeAgentPromptGeneration = this.#promptGeneration;
+
+	#advancePromptGeneration(): void {
+		const previous = this.#promptGenerationAbortController;
+		this.#promptGeneration++;
+		this.#promptGenerationAbortController = new AbortController();
+		previous.abort();
+	}
+
+	#retryTerminationSignal(): AbortSignal {
+		return AbortSignal.any([this.#promptGenerationAbortController.signal, this.#disposeAbortController.signal]);
+	}
+
 	/** Bumped by newSession()/switchSession() at the same point they clear the pending IRC/aside
 	 *  queue (restored on a rolled-back switchSession()). A message-queueing call that spans an
 	 *  await (image normalization, vision description) captures this before the await and checks
@@ -3786,7 +3799,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			runAutoCompaction: (reason, willRetry, options) =>
 				this.#maintenance.runAutoCompaction(reason, willRetry, options),
 			awaitManualHistoryWriter: () => this.#maintenance.awaitManualHistoryWriter(),
-			shakeForRequestBodyReadTimeout: generation => this.#maintenance.shakeForRequestBodyReadTimeout(generation),
+			shakeForRequestBodyReadTimeout: generation =>
+				this.#maintenance.shakeForRequestBodyReadTimeout(generation, this.#retryTerminationSignal()),
 			withBashBranchTransition: operation => this.#bash.withBranchTransition(operation),
 		};
 		this.#fallbackChainValidationDeferred = config.deferRetryFallbackValidation === true;
@@ -4504,8 +4518,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// A session held to its own chain never promotes to a model outside it.
 			modelFallbackDisabled: () => this.#disableModelFallback || config.exclusiveRetryFallbackRole !== undefined,
 			isStreaming: () => this.isStreaming,
-			isGeneratingHandoff: () => this.isGeneratingHandoff,
+			isGeneratingHandoffDocument: () => this.#handoff.isGeneratingDocument,
 			promptGeneration: () => this.#promptGeneration,
+			retryTerminationSignal: () => this.#retryTerminationSignal(),
 			capturePostTurnOwner: () => {
 				const generation = this.#promptGeneration;
 				const sequence = this.#promptSequence;
@@ -4564,8 +4579,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			scheduleAgentContinue: options => this.#scheduleAgentContinue(options),
 			scheduleCompactionContinuation: options => this.#scheduleCompactionContinuation(options),
 			hasDrainableQueuedMessages: () => this.#hasDrainableQueuedMessages(),
-			persistTurnMessagesForMidRunCompaction: context => this.#persistTurnMessagesForMidRunCompaction(context),
+			persistTurnMessagesForMidRunCompaction: (context, signal) =>
+				this.#persistTurnMessagesForMidRunCompaction(context, signal),
 			findLastAssistantMessage: () => this.#findLastAssistantMessage(),
+			applyPendingPromptForCompaction: () =>
+				this.#tools.hasPendingPromptApply ? this.applyPendingPrompt("stored prompt compact") : undefined,
 			disconnectFromAgent: () => this.#disconnectFromAgent(),
 			reconnectToAgent: () => this.#reconnectToAgent(),
 			drainStrandedQueuedMessages: () => this.#drainStrandedQueuedMessages(),
@@ -4668,13 +4686,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			retainsAppendOnlyPrefix: () => this.#appendOnlyResponses.retainsPrefix(),
 			getContextAnswer: reader => this.#stats.getContextAnswer(reader),
 			shake: (mode, options) => this.shake(mode, options),
-			dropImages: () => this.dropImages(),
+			dropImages: signal => this.dropImages(signal),
 			generateHandoffDocument: (customInstructions, options) =>
 				this.#handoff.generateDocument(customInstructions, options),
 			removeAssistantMessageFromActiveContext: message =>
 				this.#recovery.removeAssistantMessageFromActiveContext(message),
-			dropPersistedAssistantTurn: message => this.#recovery.dropPersistedAssistantTurn(message),
-			dropPersistedAssistantTurnDurably: message => this.#recovery.dropPersistedAssistantTurnDurably(message),
+			dropPersistedAssistantTurn: (message, owner) => this.#recovery.dropPersistedAssistantTurn(message, owner),
+			dropPersistedAssistantTurnDurably: (message, owner) =>
+				this.#recovery.dropPersistedAssistantTurnDurably(message, owner),
 			retainTerminalFailure: message => {
 				this.#prunedTerminalFailure = message;
 			},
@@ -4690,8 +4709,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		};
 		this.#maintenance = new SessionMaintenance(maintenanceHost);
 		this.addDisposer(
-			this.agent.addBeforeModelCallHook((_signal, context) =>
-				this.#maintenance.renderArchiveForModel(context.messages),
+			this.agent.addBeforeModelCallHook((signal, context) =>
+				this.#maintenance.renderArchiveForModel(context.messages, undefined, signal),
 			),
 		);
 		// A request waits for a model switch in progress, so the first request on the new model carries its prompt.
@@ -5525,7 +5544,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		walk: RefusalWalk = new RefusalWalk(),
 	): Promise<Model | undefined> {
 		for (;;) {
-			const answer = await this.#router.choose({ ...this.#sideRouteRequest(models, tried, walk), signal });
+			const answer = await untilAborted(signal, () =>
+				this.#router.choose({ ...this.#sideRouteRequest(models, tried, walk), signal }),
+			);
+			signal?.throwIfAborted();
 			switch (answer.kind) {
 				case "model":
 					return answer.candidate.model;
@@ -5745,7 +5767,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				tools.every((tool, index) => tool === previousTools[index])
 			);
 		};
-		await this.#recovery.onRouteInstalled(from, to, this.#requestedModel, surfaceKept, passedOver);
+		await this.#recovery.onRouteInstalled(from, to, this.#requestedModel, surfaceKept, passedOver, signal);
+		if (signal.aborted) return undefined;
 		const fits = await this.#maintenance.fitContextToRoute(to, signal);
 		if (signal.aborted) return undefined;
 		if (fits) {
@@ -6545,10 +6568,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const endSnapshot = {
 			messages: [...this.agent.state.messages],
 			turnId: Math.max(0, this.#turnIndex - 1),
-			lastAssistantMessage: this.#lastAssistantMessage,
 			postTurnOwner: this.#maintenance.capturePostTurnCompactionOwner(),
 		};
-		this.#lastAssistantMessage = undefined;
 		const stopState = this.#agentRunStopState;
 		const { promise, resolve } = Promise.withResolvers<void>();
 		this.#trackPostPromptTask(promise);
@@ -6798,6 +6819,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 							(await this.#sessionGenerationChanged(sessionGeneration))) ||
 						sessionManager.getSessionId() !== sessionId ||
 						sessionManager.getBranchSelectionVersion() !== branchSelectionVersion ||
+						ownsJournal?.() === false ||
 						this.#sessionMessageAlreadyPersisted(message)
 					)
 						return;
@@ -7054,11 +7076,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		};
 	}
 
-	async #persistTurnMessagesForMidRunCompaction(context: AgentTurnEndContext | undefined): Promise<boolean> {
-		if (!context) return true;
+	async #persistTurnMessagesForMidRunCompaction(context: AgentTurnEndContext, signal: AbortSignal): Promise<boolean> {
+		const ownsJournal = () => !signal.aborted;
 		const turnMessages = [context.message, ...context.toolResults, ...(context.additionalMessages ?? [])];
 		for (const message of turnMessages) {
-			await this.#waitForSessionMessagePersistence(message);
+			await untilAborted(signal, () => this.#waitForSessionMessagePersistence(message));
 		}
 		// One branch snapshot + one persistence-key index drives the entire
 		// planning pass. Pre-#3629 this re-walked the branch and structurally
@@ -7066,15 +7088,18 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// turned each `onTurnEnd` into a seconds-long sync block (the
 		// `ui.loop-blocked` warnings tagged `subagent:*` in the bug report).
 		const turnKeys = turnMessages.map(sessionMessagePersistenceKey);
-		const persistedKeys = await this.sessionManager.withHistory(() => {
-			const branchIndex = this.#ensurePersistedMessageKeys();
-			const keys = new Set<string>();
-			for (let index = 0; index < turnMessages.length; index++) {
-				const key = turnKeys[index];
-				if (key !== undefined && this.#persistedKeyOnBranch(branchIndex, key, turnMessages[index])) keys.add(key);
-			}
-			return keys;
-		});
+		const persistedKeys = await untilAborted(signal, () =>
+			this.sessionManager.withHistory(() => {
+				const branchIndex = this.#ensurePersistedMessageKeys();
+				const keys = new Set<string>();
+				for (let index = 0; index < turnMessages.length; index++) {
+					const key = turnKeys[index];
+					if (key !== undefined && this.#persistedKeyOnBranch(branchIndex, key, turnMessages[index]))
+						keys.add(key);
+				}
+				return keys;
+			}),
+		);
 		const plan = planTurnPersistence(turnKeys, persistedKeys);
 		if (plan.kind === "out-of-order") {
 			const message = turnMessages[plan.messageIndex];
@@ -7085,9 +7110,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			return false;
 		}
 		for (const index of plan.toPersist) {
-			await this.#persistSessionMessageIfMissing(turnMessages[index]);
+			await untilAborted(signal, () =>
+				this.#persistSessionMessageIfMissing(turnMessages[index], undefined, ownsJournal),
+			);
 		}
-		return true;
+		return ownsJournal();
 	}
 
 	/** Re-seed the rate meter from the last completed assistant turn after a conversation swap (resume, branch switch). */
@@ -7154,8 +7181,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		endSnapshot?: {
 			messages: AgentMessage[];
 			turnId: number;
-			lastAssistantMessage: AssistantMessage | undefined;
-			postTurnOwner: PostTurnCompactionOwner;
+			postTurnOwner: PostTurnMaintenanceOwner;
 		},
 	): Promise<void> => {
 		const eventPromptGeneration = this.#promptGeneration;
@@ -7491,7 +7517,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					);
 				}
 				this.#ttsr.onAssistantMessageEnd(assistantMsg);
-				if (this.#handoff.isGeneratingHandoff) {
+				// A pass applying its stored prompt has yet to claim the session and can coexist with post-turn work.
+				if (this.#handoff.isGeneratingDocument) {
 					const completion = this.#maintenance.runningSpeculationCompletion("handoff");
 					if (completion) {
 						this.#postTurnHandoffSpeculation = { timestamp: assistantMsg.timestamp, completion };
@@ -7622,7 +7649,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const fallbackAssistant = settledMessages.findLast(
 				(message): message is AssistantMessage => message.role === "assistant",
 			);
-			const msg = endSnapshot.lastAssistantMessage ?? fallbackAssistant;
+			const msg = this.#lastAssistantMessage ?? fallbackAssistant;
+			this.#lastAssistantMessage = undefined;
 			const end: DeferredAgentEnd = {
 				event,
 				messages: endSnapshot.messages,
@@ -10039,6 +10067,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// that already holds records keeps that end until its own end supersedes it.
 		this.#settleCancelledContinuation();
 		this.#disposeAbortController.abort(new Error("Session disposed"));
+		this.abortCompaction();
 		// Its runs are over from here, not from whenever the teardown that follows
 		// finishes: a wrapper that awaits other cleanup between the two leaves a
 		// window in which this session still claims to be running a call, and a
@@ -10217,7 +10246,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// Disposal may already be marked; only the captured prompt apply is allowed to finish for parked state.
 		let promptApplyError: { error: unknown } | undefined;
 		try {
-			await this.#tools.applyPendingPrompt("stored prompt dispose", true);
+			await this.sessionManager.waitForStoredPromptOnDispose(() =>
+				this.#tools.applyPendingPrompt("stored prompt dispose", true),
+			);
 		} catch (error) {
 			promptApplyError = { error };
 		}
@@ -10258,7 +10289,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// already running.
 		const stop = options.ownedJobsEnd === "stop" || options.reason === postmortem.Reason.SIGINT;
 		this.#recovery.abortRetry({ cutOff: !stop });
-		this.abortCompaction();
 		const processEnds = options.reason !== undefined && options.reason !== postmortem.Reason.MANUAL;
 		const abortReason = stop
 			? plainTurnAbortReason("stop")
@@ -10588,7 +10618,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		//   - cancel this agent's async bash/task jobs so their completions can't
 		//     re-deliver stale tool output into the cleared conversation
 		//     (mirrors newSession()).
-		this.#promptGeneration++;
+		this.#advancePromptGeneration();
 		await this.#cancelPostPromptTasks(plainTurnAbortReason("stop"));
 		this.#cancelOwnAsyncJobs(plainTurnAbortReason("stop"));
 
@@ -11770,26 +11800,18 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#maintenance.speculationState;
 	}
 	/** Strip image content from the current branch and persist the rewrite. */
-	async dropImages(): Promise<{ removed: number; tokensFreed: number }> {
-		// The rewrite writes every entry: those before the newest compaction's cut are read first.
-		if (this.sessionManager.isHistoryLoaded?.() === false) await this.sessionManager.loadHistory();
-		return this.#maintenance.dropImages();
+	dropImages(signal?: AbortSignal): Promise<{ removed: number; tokensFreed: number }> {
+		return this.#maintenance.dropImages(signal);
 	}
 
 	/** Reduce stored context with the selected shake strategy. */
-	async shake(mode: ShakeMode, opts: { config?: ShakeConfig; signal?: AbortSignal } = {}): Promise<ShakeResult> {
-		// A shake rewrites stored entries: those before the newest compaction's cut are read first.
-		if (this.sessionManager.isHistoryLoaded?.() === false) await this.sessionManager.loadHistory();
+	shake(mode: ShakeMode, opts: { config?: ShakeConfig; signal?: AbortSignal } = {}): Promise<ShakeResult> {
 		return this.#inLogContext(() => this.#maintenance.shake(mode, opts));
 	}
 
 	/** Compact the active session history. */
 	async compact(customInstructions?: string, options?: CompactOptions): Promise<CompactionResult> {
-		return this.#inLogContext(async () => {
-			// With no prompt to apply, the pass claims the session before this call returns, as handoff does.
-			if (this.#tools.hasPendingPromptApply) await this.applyPendingPrompt("stored prompt compact");
-			return this.#maintenance.compact(customInstructions, options);
-		});
+		return this.#inLogContext(() => this.#maintenance.compact(customInstructions, options));
 	}
 
 	/** Cancel active manual, automatic, and handoff maintenance, preserving an optional source reason. */
@@ -18138,7 +18160,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			for (const controller of this.#usagePreflightAbortControllers) controller.abort();
 			for (const controller of this.#imageDescriptionAbortControllers) controller.abort(options?.reason);
 			this.#recovery.abortRetry({ cutOff });
-			this.#promptGeneration++;
+			this.#advancePromptGeneration();
 			// Cancel any awaited pre-dispatch setup (e.g. Hindsight auto-recall) so the
 			// admitted submission unwinds now instead of at the recall timeout (#12668).
 			for (const controller of this.#turnSetupAbortControllers) controller.abort(options?.reason);
@@ -18477,7 +18499,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			try {
 				// No file means fork() is a no-op. Otherwise invalidate admitted
 				// prompt setup before the asynchronous identity rewrite begins.
-				if (previousSessionFile) this.#promptGeneration++;
+				if (previousSessionFile) this.#advancePromptGeneration();
 				forkResult = await this.sessionManager.fork();
 			} catch (error) {
 				this.#bash.finishSessionTransition(bashTransition, false);
@@ -18959,10 +18981,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
-	 * Check if handoff generation is in progress.
+	 * Check if a handoff pass can still be cancelled: one is registered (reading, generating or committing), or a
+	 * generation runs. Esc, the slash command's "already in progress", the busy state and the view all ask this.
 	 */
 	get isGeneratingHandoff(): boolean {
-		return this.#handoff.isGeneratingHandoff;
+		return this.#handoff.hasActivePass;
 	}
 
 	/**
@@ -18976,14 +18999,33 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	async handoff(customInstructions?: string, options?: SessionHandoffOptions): Promise<HandoffResult | undefined> {
 		return this.#inLogContext(async () => {
-			// No needless yield: with no prompt to apply, the handoff reaches SessionMaintenance in this tick, and
-			// that call claims the session before this one returns, so a prompt sent next waits for its compaction.
-			// The claim holds across the history read, and nothing admitted inside the call releases it:
-			// SessionMaintenance stores it before it cancels speculation, so a handoff that a speculation's abort
-			// listener calls back is refused. A pass already waiting for the same read is the one case the claim
-			// cannot refuse in advance; SessionMaintenance asks again for it after the read.
-			if (this.#tools.hasPendingPromptApply) await this.applyPendingPrompt("stored prompt handoff");
-			return this.#maintenance.handoff(customInstructions, options);
+			// One signal for this pass, registered before its first await, so Esc and a session abort reach it while
+			// it applies a stored prompt and while SessionMaintenance reads the history, before the generation it
+			// would otherwise wait for. The generation takes the pass's signal as its source signal.
+			const pass = this.#handoff.beginPass(options?.signal);
+			try {
+				// Avoid a yield when there is no stored prompt to apply. Maintenance claims the session on entry,
+				// before cancelling speculation or reading history, so a prompt submitted next waits for that claim.
+				// The pass remains cancellable during a pending prompt apply, before maintenance takes the claim.
+				// A pass already waiting for the same history read is the one case that claim cannot refuse in
+				// advance; maintenance asks again for it after the read.
+				if (this.#tools.hasPendingPromptApply) {
+					await untilAborted(pass.signal, () => this.applyPendingPrompt("stored prompt handoff"));
+				}
+				pass.throwIfAborted();
+				return await this.#maintenance.handoff(customInstructions, {
+					...options,
+					signal: pass.signal,
+					onCommitted: () => pass.markCommitted(),
+				});
+			} catch (error) {
+				// The pass signal supplies the caller's reason for a cancelled wait. Once the entry exists,
+				// a post-commit failure keeps its own error.
+				pass.throwIfAborted();
+				throw error;
+			} finally {
+				pass.end();
+			}
 		});
 	}
 
@@ -21090,7 +21132,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			try {
 				// A prompt admitted during the drain awaits above belongs to the history
 				// being replaced; the generation bump drops its pending setup.
-				this.#promptGeneration++;
+				this.#advancePromptGeneration();
 				if (!leafId) {
 					const title = this.sessionManager.getSessionName();
 					const titleSource = this.sessionManager.titleSource;
@@ -21249,7 +21291,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				}
 				// A prompt may have been admitted during the flush/drain awaits
 				// after the idle check. It still belongs to the pre-branch context.
-				this.#promptGeneration++;
+				this.#advancePromptGeneration();
 				imageDrops = recordedImageDrops(this.sessionManager.getEntries());
 				this.sessionManager.createBranchedSession(leafId);
 				this.#recordActivation();
@@ -21530,7 +21572,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 		// All cancellation/no-op exits are behind us. Invalidate prompt setup
 		// admitted on the abandoned branch before committing any tree changes.
-		this.#promptGeneration++;
+		this.#advancePromptGeneration();
 
 		// Determine the new leaf position based on target type
 		let newLeafId: string | null;

@@ -14,6 +14,7 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
+import { cfgCompactionThresholdTokens } from "@oh-my-pi/pi-coding-agent/session/context-settings";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import {
 	FileSessionStorage,
@@ -21,6 +22,7 @@ import {
 	type SessionStorageWriter,
 } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { TempDir, withTimeout } from "@oh-my-pi/pi-utils";
+import { settlesWhileHeld } from "./helpers/compaction-ownership";
 
 const NATIVE_REPLAY_BULK = "NATIVE_REPLAY_BULK_SENTINEL ".repeat(1000);
 const BODY_READ_TIMEOUT = "Timed out reading request body. Try again, or use a smaller request size.";
@@ -298,6 +300,108 @@ function assertTerminalErrorState(harness: SessionHarness): void {
 }
 
 describe("AgentSession Responses request-body timeout recovery", () => {
+	it.each([
+		{
+			name: "retries after compaction cancellation while Responses timeout allocation is held",
+			action: "compact",
+			requests: 2,
+		},
+		{ name: "releases Responses timeout allocation on turn abort without retrying", action: "abort", requests: 1 },
+		{
+			name: "keeps the Responses timeout request count after a successor loop in the same generation",
+			action: "successor",
+			requests: 2,
+		},
+		{
+			name: "ends overflow shake on compaction cancellation during artifact allocation",
+			action: "overflow-before",
+			requests: 1,
+		},
+		{
+			name: "keeps the overflow shake retry on cancellation after its rewrite",
+			action: "overflow-after",
+			requests: 2,
+		},
+	])(
+		"$name",
+		async ({ action, requests }) => {
+			const overflow = action === "overflow-before" || action === "overflow-after";
+			const harness = await createSessionHarness({
+				maxRetries: 1,
+				respond: (_body, requestNumber) => {
+					if (requestNumber !== 1) return completeResponse();
+					if (!overflow) return timeoutResponse();
+					return Response.json(
+						{ error: { code: "context_length_exceeded", message: "Input exceeds the context window." } },
+						{ status: 400 },
+					);
+				},
+			});
+			if (overflow) cfgCompactionThresholdTokens.override(harness.session.settings, 195_000);
+			const entered = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			const allocate = harness.sessionManager.allocateArtifactPath.bind(harness.sessionManager);
+			const held = vi.spyOn(harness.sessionManager, "allocateArtifactPath").mockImplementationOnce(async name => {
+				entered.resolve();
+				await release.promise;
+				return allocate(name);
+			});
+			if (action === "overflow-after") held.mockRestore();
+			const unsubscribe = harness.session.subscribe(async event => {
+				if (
+					action !== "overflow-after" ||
+					event.type !== "auto_compaction_end" ||
+					event.action !== "shake" ||
+					!event.willRetry
+				)
+					return;
+				entered.resolve();
+				await release.promise;
+			});
+			const work = runPrompt(harness);
+			let abort: Promise<void> | undefined;
+			let settled: boolean;
+			try {
+				try {
+					await withTimeout(entered.promise, 3000, "Expected recovery to allocate an artifact");
+					if (action === "abort") abort = harness.session.abort();
+					else if (action === "successor") {
+						await harness.session.agent.prompt({
+							role: "user",
+							content: "A successor loop",
+							timestamp: Date.now(),
+						});
+					} else harness.session.abortCompaction();
+					settled = await settlesWhileHeld(work);
+				} finally {
+					release.resolve();
+					await Promise.all([work, abort]);
+				}
+				expect(harness.requests).toHaveLength(requests);
+				if (overflow) return;
+				expect(settled).toBe(action === "abort");
+				if (action === "successor") return;
+				if (action !== "abort") {
+					expect(harness.requests.at(-1)).toContain("artifact://");
+					return;
+				}
+				assertTerminalErrorState(harness);
+				expect(
+					harness.sessionManager
+						.getBranch()
+						.some(
+							entry => entry.type === "message" && messageContainsText(entry.message, "historical tool result"),
+						),
+				).toBe(true);
+			} finally {
+				unsubscribe();
+				held.mockRestore();
+				await harness.cleanup();
+			}
+		},
+		30_000,
+	);
+
 	it("retries once with a mechanically smaller artifact-backed Responses request", async () => {
 		const harness = await createSessionHarness({ maxRetries: 1 });
 		try {

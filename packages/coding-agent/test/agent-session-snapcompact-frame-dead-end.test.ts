@@ -7,14 +7,20 @@ import type { Model } from "@oh-my-pi/pi-ai";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { loadExtensions } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
+import {
+	ExtensionRuntime,
+	loadExtensionFromFactory,
+	loadExtensions,
+} from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
 import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import { registerCarryRule } from "@oh-my-pi/pi-coding-agent/session/cold-entry-policy";
 import type { CompactionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { computeNonMessageTokens } from "@oh-my-pi/pi-tui/status-line/context-usage";
-import { getProjectAgentDir, TempDir } from "@oh-my-pi/pi-utils";
+import { getProjectAgentDir, TempDir, withTimeout } from "@oh-my-pi/pi-utils";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 
 /**
@@ -85,6 +91,7 @@ describe("AgentSession snapcompact frame dead-end rescue", () => {
 		preArchiveKeptText?: string;
 		/** Bundled model to run on instead of Claude Sonnet 4.5. */
 		model?: Model;
+		onCompaction?: () => Promise<void>;
 	}): Promise<void> {
 		tempDir = TempDir.createSync("@pi-snapcompact-frame-dead-end-");
 		sessionManager = SessionManager.inMemory(tempDir.path());
@@ -124,6 +131,17 @@ describe("AgentSession snapcompact frame dead-end rescue", () => {
 				sessionManager,
 				modelRegistry,
 			);
+		} else if (options.onCompaction) {
+			const runtime = new ExtensionRuntime();
+			const onCompaction = options.onCompaction;
+			const extension = await loadExtensionFromFactory(
+				pi => pi.on("session_compact", onCompaction),
+				tempDir.path(),
+				new EventBus(),
+				runtime,
+				"held-rescue-compaction",
+			);
+			extensionRunner = new ExtensionRunner([extension], runtime, tempDir.path(), sessionManager, modelRegistry);
 		}
 
 		const bundled = options.model ?? getBundledModel("anthropic", "claude-sonnet-4-5");
@@ -325,6 +343,86 @@ describe("AgentSession snapcompact frame dead-end rescue", () => {
 		expect(recovery[0].level).toBe("info");
 	});
 
+	it("releases a cancelled rescue while its published compaction hook is held", async () => {
+		const hookEntered = Promise.withResolvers<void>();
+		const releaseHook = Promise.withResolvers<void>();
+		await createSession({
+			frameCount: SEEDED_FRAME_COUNT,
+			onCompaction: async () => {
+				hookEntered.resolve();
+				await releaseHook.promise;
+			},
+		});
+		vi.spyOn(session.agent, "continue").mockResolvedValue();
+		vi.spyOn(session, "getContextUsage").mockReturnValue({ tokens: 190000, contextWindow: 200000, percent: 95 });
+		vi.spyOn(snapcompact, "compact").mockResolvedValue({
+			summary: "Rebuilt snapcompact archive",
+			shortSummary: undefined,
+			firstKeptEntryId: sessionManager.getBranch()[0].id,
+			tokensBefore: 150000,
+			details: { readFiles: [], modifiedFiles: [] },
+			preserveData: makeArchivePreserveData(4),
+		});
+
+		const notices = collectNotices();
+		const maintenance = triggerMaintenance();
+		try {
+			await withTimeout(hookEntered.promise, 1500, "the rebuilt archive did not reach session_compact");
+			session.abortCompaction();
+			await withTimeout(maintenance, 1500, "rescue waited for session_compact");
+			expect(sessionManager.getEntries().filter(entry => entry.type === "compaction")).toHaveLength(2);
+			expect(
+				notices.some(
+					notice => notice.level === "info" && notice.message.includes("rebuilt the trailing snapcompact archive"),
+				),
+			).toBe(true);
+		} finally {
+			releaseHook.resolve();
+			await maintenance;
+		}
+	});
+
+	it("releases session abort while the frame render is held", async () => {
+		const rendering = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const notified: string[] = [];
+		await createSession({
+			frameCount: SEEDED_FRAME_COUNT,
+			onCompaction: async () => {
+				notified.push("published");
+			},
+		});
+		vi.spyOn(session.agent, "continue").mockResolvedValue();
+		vi.spyOn(session, "getContextUsage").mockReturnValue({ tokens: 190000, contextWindow: 200000, percent: 95 });
+		const original = sessionManager.getEntries().find(entry => entry.type === "compaction");
+		if (!original) throw new Error("Expected the seeded archive");
+		vi.spyOn(snapcompact, "compact").mockImplementation(async () => {
+			rendering.resolve();
+			await release.promise;
+			return {
+				summary: "Rebuilt snapcompact archive",
+				shortSummary: undefined,
+				firstKeptEntryId: original.firstKeptEntryId,
+				tokensBefore: 150_000,
+				details: { readFiles: [], modifiedFiles: [] },
+				preserveData: makeArchivePreserveData(4),
+			};
+		});
+
+		const maintenance = triggerMaintenance();
+		let abort: Promise<void> | undefined;
+		try {
+			await withTimeout(rendering.promise, 1500, "rescue did not reach the renderer");
+			abort = session.abort();
+			await withTimeout(Promise.all([maintenance, abort]), 1500, "session abort waited for the renderer");
+			expect(sessionManager.getEntries().filter(entry => entry.type === "compaction")).toEqual([original]);
+			expect(notified).toEqual([]);
+		} finally {
+			release.resolve();
+			await Promise.allSettled([maintenance, abort]);
+		}
+	});
+
 	it("rebuilds the archive for a Claude reader without its reasoning", async () => {
 		// The rescue re-renders for the active model, so it must apply that
 		// model's reasoning policy: an Anthropic reader gets no `¶think:` scope.
@@ -459,17 +557,81 @@ describe("AgentSession snapcompact frame dead-end rescue", () => {
 		expect(hookWritten.summary).toBe("compacted");
 		expect(snapcompact.getPreservedArchive(hookWritten.preserveData)?.frames.length).toBe(SEEDED_FRAME_COUNT);
 		expect(snapcompact.getPreservedArchive(rebuilt.preserveData)?.frames.length).toBe(4);
-		// Extensions must be notified about the entry that is now active, not
-		// only the hook-written one the rescue superseded.
-		const compactEvents = emitSpy.mock.calls
-			.map(c => c[0] as { type?: string; compactionEntry?: CompactionEntry })
-			.filter(e => e.type === "session_compact");
-		expect(compactEvents.some(e => e.compactionEntry?.id === rebuilt.id)).toBe(true);
+		const notified = emitSpy.mock.calls.flatMap(([event]) =>
+			event.type === "session_compact" ? [event.compactionEntry.id] : [],
+		);
+		expect(notified).toEqual([hookWritten.id, rebuilt.id]);
 		expect(shakeSpy).not.toHaveBeenCalled();
 		const noProgress = notices.filter(n => n.source === NOTICE_SOURCE && n.message.includes(NO_PROGRESS_FRAGMENT));
 		expect(noProgress.length).toBe(0);
 		const recovery = notices.filter(n => n.source === NOTICE_SOURCE && n.message.includes("dead-end recovery"));
 		expect(recovery.length).toBe(1);
+	});
+
+	it("keeps the first compaction when a carry rule cancels frame recovery", async () => {
+		await createSession({ frameCount: 0, hookArchiveFrames: SEEDED_FRAME_COUNT });
+		vi.spyOn(session.agent, "continue").mockResolvedValue();
+		const replacement = "Rebuilt archive at a smaller frame budget.";
+		const kind = "frame-rescue-cancel-during-resume-record-test";
+		let appendingReplacement = false;
+		let entriesAtCancel: number | undefined;
+		registerCarryRule(kind, {
+			rule: "newest",
+			key: () => {
+				if (appendingReplacement && entriesAtCancel === undefined) {
+					entriesAtCancel = sessionManager.getEntries().filter(entry => entry.type === "compaction").length;
+					session.abortCompaction();
+				}
+				return "test";
+			},
+		});
+		try {
+			sessionManager.appendCustomEntry(kind, { tracked: true });
+			for (let i = 0; i < 5; i++) {
+				sessionManager.appendMessage({
+					role: "user",
+					content: "old conversation ".repeat(300),
+					timestamp: Date.now(),
+				});
+			}
+			const append = sessionManager.appendCompaction.bind(sessionManager);
+			vi.spyOn(sessionManager, "appendCompaction").mockImplementation((...args) => {
+				appendingReplacement = args[0] === replacement;
+				try {
+					return append(...args);
+				} finally {
+					appendingReplacement = false;
+				}
+			});
+			vi.spyOn(session, "getContextUsage").mockReturnValue({ tokens: 190000, contextWindow: 200000, percent: 95 });
+			vi.spyOn(snapcompact, "compact").mockImplementation(async () => {
+				sessionManager.appendCustomEntry(kind, { tracked: true });
+				const firstKeptEntryId = sessionManager.appendMessage({
+					role: "user",
+					content: "kept turn",
+					timestamp: Date.now(),
+				});
+				return {
+					summary: replacement,
+					shortSummary: undefined,
+					firstKeptEntryId,
+					tokensBefore: 150_000,
+					details: { readFiles: [], modifiedFiles: [] },
+					preserveData: makeArchivePreserveData(4),
+				};
+			});
+			const emits = vi.spyOn(ExtensionRunner.prototype, "emit");
+			await triggerMaintenance({ appendAssistant: true });
+			const entries = sessionManager.getEntries().filter(entry => entry.type === "compaction");
+			const notified = emits.mock.calls.flatMap(([event]) =>
+				event.type === "session_compact" ? [event.compactionEntry.id] : [],
+			);
+			expect(entriesAtCancel).toBe(1);
+			expect(entries.map(entry => entry.summary)).toEqual(["compacted"]);
+			expect(notified).toEqual([entries[0].id]);
+		} finally {
+			registerCarryRule(kind, "newest");
+		}
 	});
 
 	it("still runs the elide tiers and warns when the frame rebuild frees too little", async () => {

@@ -2399,14 +2399,10 @@ export class CommandController {
 			return;
 		}
 
-		const counted = this.#messageCountForCommand();
-		const messageCount = typeof counted === "number" ? counted : await counted;
-		if (messageCount === undefined) return;
-
-		if (messageCount < 2) {
-			this.ctx.showWarning("Nothing to hand off (no messages yet)");
-			return;
-		}
+		// No message count read out here: a session read from its newest compaction on reads the older entries
+		// first, and that read used to sit before `session.handoff()`, where Esc reached nothing and a cancellation
+		// could not stop it. The handoff does the same count inside the call this loader cancels, and refuses an
+		// empty session with the message below.
 
 		if (this.ctx.loadingAnimation) {
 			this.ctx.loadingAnimation.stop();
@@ -2459,6 +2455,10 @@ export class CommandController {
 			// as a real failure instead of a false "cancelled".
 			if (message === "Handoff cancelled") {
 				this.ctx.showError("Handoff cancelled");
+			} else if (message.startsWith("Nothing to hand off")) {
+				// The count the handoff takes inside the cancellable call; it is a warning here, as it was when
+				// this command counted the messages itself.
+				this.ctx.showWarning(message);
 			} else {
 				// Persist the real failure so it is debuggable after the transient
 				// TUI error clears (#7993).

@@ -1,4 +1,4 @@
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "bun:test";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, setSystemTime, vi } from "bun:test";
 import * as path from "node:path";
 import { Agent, type AgentMessage, type StreamFn } from "@oh-my-pi/pi-agent-core";
 import * as compactionModule from "@oh-my-pi/pi-agent-core/compaction";
@@ -13,15 +13,22 @@ import {
 	loadExtensionFromFactory,
 	loadExtensions,
 } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
+import { GoalRuntime } from "@oh-my-pi/pi-coding-agent/goals/runtime";
+import { CommandController } from "@oh-my-pi/pi-coding-agent/modes/controllers/command-controller";
+import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { SecretObfuscator } from "@oh-my-pi/pi-coding-agent/secrets";
 import { AgentSession, type AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import type { HandoffResult } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
+import { registerCarryRule } from "@oh-my-pi/pi-coding-agent/session/cold-entry-policy";
+import { SessionHandoff, type SessionHandoffHost } from "@oh-my-pi/pi-coding-agent/session/session-handoff";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { SessionMaintenance } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
+import { SessionTools } from "@oh-my-pi/pi-coding-agent/session/session-tools";
 import { TurnRecovery } from "@oh-my-pi/pi-coding-agent/session/turn-recovery";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
-import { TempDir } from "@oh-my-pi/pi-utils";
+import { getThemeByName, setThemeInstance } from "@oh-my-pi/pi-tui/theme";
+import { TempDir, withTimeout } from "@oh-my-pi/pi-utils";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 
 import {
@@ -1328,18 +1335,121 @@ describe("AgentSession handoff", () => {
 		expect(streamOptions.sessionId).not.toBe("shared-cache-key");
 	});
 
-	it("saves auto-handoff document to disk when enabled", async () => {
+	it("warns about an empty terminal handoff without a selected model", async () => {
+		await session.dispose();
+		sessionManager = SessionManager.create(tempDir.path(), tempDir.path());
+		session = new AgentSession({
+			agent: new Agent({
+				initialState: { model: undefined, systemPrompt: ["Test"], tools: [], messages: [] },
+				convertToLlm: compactionModule.defaultConvertToLlm,
+			}),
+			sessionManager,
+			settings: Settings.isolated({ "compaction.enabled": true }),
+			modelRegistry,
+		});
+		expect(session.model).toBeUndefined();
+		const theme = await getThemeByName("dark");
+		if (!theme) throw new Error("Expected dark theme");
+		setThemeInstance(theme);
+		const showWarning = vi.fn();
+		const showError = vi.fn();
+		const ctx = {
+			session,
+			sessionManager,
+			statusContainer: { children: [], addChild: vi.fn(), disposeChildren: vi.fn() },
+			showWarning,
+			showError,
+			keybindings: { getKeys: () => ["escape"] },
+			ui: { requestRender: vi.fn(), requestComponentRender: vi.fn() },
+			flushCompactionQueue: vi.fn(async () => undefined),
+		} as unknown as InteractiveModeContext;
+
+		await new CommandController(ctx).handleHandoffCommand();
+
+		expect(showWarning).toHaveBeenCalledWith("Nothing to hand off (no messages yet)");
+		expect(showError).not.toHaveBeenCalled();
+	});
+
+	it("saves an enabled auto-handoff file after the compaction entry is published", async () => {
 		cfgCompactionHandoffSaveToDisk.set(session.settings, true);
+		const firstDocument = "## Goal\nContinue from here";
+		const secondDocument = "## Goal\nContinue the next turn";
+		vi.spyOn(compactionModule, "generateHandoffFromContext")
+			.mockResolvedValueOnce(firstDocument)
+			.mockResolvedValueOnce(secondDocument);
+		const assistant = sessionManager
+			.getBranch()
+			.find(entry => entry.type === "message" && entry.message.role === "assistant");
+		if (assistant?.type !== "message" || assistant.message.role !== "assistant")
+			throw new Error("Expected a seed assistant message");
+		const started = Promise.withResolvers<string>();
+		const releaseWrite = Promise.withResolvers<void>();
+		const write = Bun.write.bind(Bun);
+		const entriesAtSave: number[] = [];
+		let firstWrite: Promise<number> | undefined;
+		vi.spyOn(Bun, "write").mockImplementation((...args) => {
+			const [target] = args;
+			if (typeof target !== "string" || !path.basename(target).startsWith("handoff-"))
+				return Reflect.apply(write, Bun, args);
+			entriesAtSave.push(sessionManager.getEntries().filter(entry => entry.type === "compaction").length);
+			if (firstWrite) return Reflect.apply(write, Bun, args);
+			firstWrite = releaseWrite.promise.then(() => Reflect.apply(write, Bun, args));
+			started.resolve(target);
+			return firstWrite;
+		});
 
-		const handoffText = "## Goal\nContinue from here";
-		vi.spyOn(compactionModule, "generateHandoffFromContext").mockResolvedValue(handoffText);
+		setSystemTime(new Date());
+		const source = new AbortController();
+		const first = session.handoff(undefined, { autoTriggered: true, signal: source.signal });
+		try {
+			const firstPath = await withTimeout(started.promise, 1500, "first Markdown write did not start");
+			source.abort();
+			expect(await withTimeout(first, 1500, "first handoff waited for Markdown")).toEqual({
+				document: firstDocument,
+				savedPath: undefined,
+			});
 
-		const result = await session.handoff(undefined, { autoTriggered: true });
-		expect(result?.savedPath).toBeDefined();
-		if (!result?.savedPath) throw new Error("Expected handoff document path");
-		expect(result.savedPath.endsWith(".md")).toBe(true);
-		const savedText = await Bun.file(result.savedPath).text();
-		expect(savedText).toContain(handoffText);
+			sessionManager.appendMessage({ role: "user", content: "next turn", timestamp: Date.now() });
+			sessionManager.appendMessage({ ...assistant.message, timestamp: Date.now() });
+			const second = await session.handoff(undefined, { autoTriggered: true });
+			if (!second?.savedPath) throw new Error("Expected second handoff document path");
+			expect(second.document).toBe(secondDocument);
+			expect(await Bun.file(second.savedPath).text()).toBe(`${secondDocument}\n`);
+
+			releaseWrite.resolve();
+			await firstWrite;
+			expect(entriesAtSave).toEqual([1, 2]);
+			expect(await Bun.file(second.savedPath).text()).toBe(`${secondDocument}\n`);
+			expect(second.savedPath).not.toBe(firstPath);
+			expect(await Bun.file(firstPath).text()).toBe(`${firstDocument}\n`);
+		} finally {
+			releaseWrite.resolve();
+			await Promise.allSettled([first, firstWrite]);
+			setSystemTime();
+		}
+	});
+
+	it("leaves no optional handoff file when cancellation prevents publication", async () => {
+		cfgCompactionHandoffSaveToDisk.set(session.settings, true);
+		const artifactsDir = sessionManager.getArtifactsDir();
+		if (!artifactsDir) throw new Error("Expected an artifact directory");
+		await Bun.write(path.join(artifactsDir, "unrelated.txt"), "unrelated artifact");
+		vi.spyOn(compactionModule, "generateHandoffFromContext").mockResolvedValue("## Goal\nContinue from here");
+		const source = new AbortController();
+		const append = sessionManager.appendCompaction.bind(sessionManager);
+		vi.spyOn(sessionManager, "appendCompaction").mockImplementation((...args) => {
+			source.abort(new Error("Cancelled before publication"));
+			return append(...args);
+		});
+
+		const outcome = await session.handoff(undefined, { autoTriggered: true, signal: source.signal }).then(
+			() => "the handoff committed",
+			(cause: unknown) => (cause instanceof Error ? cause.message : String(cause)),
+		);
+
+		expect([...new Bun.Glob("handoff-*.md").scanSync(artifactsDir)]).toEqual([]);
+		expect(outcome).toBe("Cancelled before publication");
+		expect(sessionManager.getBranch().filter(entry => entry.type === "compaction")).toHaveLength(0);
 	});
 
 	it("does not save manual handoff document when save setting is enabled", async () => {
@@ -1445,6 +1555,374 @@ describe("AgentSession handoff", () => {
 		const result = await session.handoff(undefined, { autoTriggered: true });
 		expect(result).toBeUndefined();
 	});
+
+	it("reports the cancellation, not the read that failed after it", async () => {
+		const generate = vi
+			.spyOn(compactionModule, "generateHandoffFromContext")
+			.mockResolvedValue("## Goal\nContinue from handoff");
+		const reading = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		vi.spyOn(sessionManager, "isHistoryLoaded").mockReturnValue(false);
+		vi.spyOn(sessionManager, "loadHistory").mockImplementation(async () => {
+			reading.resolve();
+			await release.promise;
+			throw new Error("history read failed");
+		});
+
+		const outcome = session.handoff().then(
+			() => "the handoff committed",
+			(cause: unknown) => (cause instanceof Error ? cause.message : String(cause)),
+		);
+		await reading.promise;
+		// Esc stops what this reports: the handoff holds the handoff state from its call on, through the read.
+		expect(session.isGeneratingHandoff).toBe(true);
+		session.abortHandoff();
+		release.resolve();
+
+		expect(await outcome).toBe("Handoff cancelled");
+		expect(generate).not.toHaveBeenCalled();
+	});
+
+	it("releases the handoff claim on Esc while the shared history read is still held", async () => {
+		const reading = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		vi.spyOn(sessionManager, "isHistoryLoaded").mockReturnValue(false);
+		vi.spyOn(sessionManager, "loadHistory").mockImplementation(async () => {
+			reading.resolve();
+			await release.promise;
+		});
+		const generate = vi.spyOn(compactionModule, "generateHandoffFromContext");
+		const result = session.handoff().then(
+			() => "the handoff committed",
+			(cause: unknown) => (cause instanceof Error ? cause.message : String(cause)),
+		);
+		try {
+			await reading.promise;
+			expect(session.isCompacting).toBe(true);
+			session.abortHandoff();
+			expect(await withTimeout(result, 1500, "Handoff stayed busy during the held history read")).toBe(
+				"Handoff cancelled",
+			);
+			expect(session.isCompacting).toBe(false);
+			expect(session.isBusyForSnapshot).toBe(false);
+			expect(generate).not.toHaveBeenCalled();
+			expect(sessionManager.getBranch().filter(entry => entry.type === "compaction")).toHaveLength(0);
+		} finally {
+			release.resolve();
+			await result;
+		}
+	});
+
+	it("settles on Esc during stored-prompt restore without entering maintenance", async () => {
+		const applying = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		vi.spyOn(session, "applyPendingPrompt").mockImplementationOnce(async () => {
+			applying.resolve();
+			await release.promise;
+		});
+		const maintenance = vi.spyOn(SessionMaintenance.prototype, "handoff");
+		const descriptor = Object.getOwnPropertyDescriptor(SessionTools.prototype, "hasPendingPromptApply");
+		if (!descriptor) throw new Error("Expected the stored prompt admission getter");
+		Object.defineProperty(SessionTools.prototype, "hasPendingPromptApply", { ...descriptor, get: () => true });
+		const result = session.handoff().then(
+			() => "the handoff committed",
+			(cause: unknown) => (cause instanceof Error ? cause.message : String(cause)),
+		);
+		Object.defineProperty(SessionTools.prototype, "hasPendingPromptApply", descriptor);
+		try {
+			await applying.promise;
+			expect(session.isBusyForSnapshot).toBe(true);
+			session.abortHandoff();
+			expect(await withTimeout(result, 1500, "Handoff stayed busy during the held prompt restore")).toBe(
+				"Handoff cancelled",
+			);
+			expect(session.isBusyForSnapshot).toBe(false);
+		} finally {
+			release.resolve();
+			await result;
+		}
+		expect(maintenance).not.toHaveBeenCalled();
+	});
+
+	it("cancels a manual handoff through abortCompaction while it reads history", async () => {
+		const generate = vi
+			.spyOn(compactionModule, "generateHandoffFromContext")
+			.mockResolvedValue("## Goal\nContinue from handoff");
+		const reading = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		vi.spyOn(sessionManager, "isHistoryLoaded").mockReturnValue(false);
+		vi.spyOn(sessionManager, "loadHistory").mockImplementation(async () => {
+			reading.resolve();
+			await release.promise;
+		});
+
+		const outcome = session.handoff().then(
+			() => "the handoff committed",
+			(cause: unknown) => (cause instanceof Error ? cause.message : String(cause)),
+		);
+		try {
+			await reading.promise;
+			session.abortCompaction();
+			expect(await withTimeout(outcome, 1500, "Handoff stayed active after abortCompaction")).toBe(
+				"Handoff cancelled",
+			);
+		} finally {
+			release.resolve();
+			await outcome;
+		}
+		expect(generate).not.toHaveBeenCalled();
+		expect(sessionManager.getBranch().some(entry => entry.type === "compaction" && entry.method === "handoff")).toBe(
+			false,
+		);
+	});
+
+	it("refuses a second handoff and still cancels the first while it reads history", async () => {
+		const generate = vi
+			.spyOn(compactionModule, "generateHandoffFromContext")
+			.mockResolvedValue("## Goal\nContinue from handoff");
+		const reading = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const secondRead = Promise.withResolvers<string>();
+		vi.spyOn(sessionManager, "isHistoryLoaded").mockReturnValue(false);
+		const loadHistory = vi.spyOn(sessionManager, "loadHistory").mockImplementation(async () => {
+			if (loadHistory.mock.calls.length === 1) reading.resolve();
+			else secondRead.resolve("the second handoff reached the history read");
+			await release.promise;
+		});
+		const report = (handoff: Promise<unknown>) =>
+			handoff.then(
+				() => "the handoff committed",
+				(cause: unknown) => (cause instanceof Error ? cause.message : String(cause)),
+			);
+
+		const first = report(session.handoff());
+		await reading.promise;
+		const second = report(session.handoff());
+		try {
+			expect(await Promise.race([second, secondRead.promise])).toBe("Compaction already in progress");
+		} finally {
+			session.abortHandoff();
+			release.resolve();
+			await Promise.all([first, second]);
+		}
+
+		expect(await first).toBe("Handoff cancelled");
+		expect(loadHistory).toHaveBeenCalledTimes(1);
+		expect(generate).not.toHaveBeenCalled();
+		expect(sessionManager.getBranch().filter(entry => entry.type === "compaction")).toHaveLength(0);
+	});
+
+	it("appends nothing when it is cancelled after the document and before the append", async () => {
+		const document = "## Goal\nContinue from handoff";
+		// Esc arrives while the document is delivered: the generation resolves, and the pass is cancelled before
+		// the append it would have made.
+		const generate = vi.spyOn(compactionModule, "generateHandoffFromContext").mockImplementation(async () => {
+			session.abortHandoff();
+			return document;
+		});
+
+		const outcome = await session.handoff().then(
+			() => "the handoff committed",
+			(cause: unknown) => (cause instanceof Error ? cause.message : String(cause)),
+		);
+
+		expect(generate).toHaveBeenCalledTimes(1);
+		expect(outcome).toBe("Handoff cancelled");
+		expect(sessionManager.getBranch().some(entry => entry.type === "compaction" && entry.method === "handoff")).toBe(
+			false,
+		);
+		expect(session.agent.state.messages.some(message => message.role === "compactionSummary")).toBe(false);
+	});
+
+	it("publishes nothing when a carry rule cancels the handoff during resume-record preparation", async () => {
+		const source = new AbortController();
+		const reason = new Error("Cancelled during resume-record preparation");
+		const kind = "handoff-cancel-during-resume-record-test";
+		let documentGenerated = false;
+		let entriesAtAbort: number | undefined;
+		registerCarryRule(kind, {
+			rule: "newest",
+			key: () => {
+				if (documentGenerated && !source.signal.aborted) {
+					entriesAtAbort = sessionManager.getBranch().filter(entry => entry.type === "compaction").length;
+					source.abort(reason);
+				}
+				return "test";
+			},
+		});
+		try {
+			sessionManager.appendCustomEntry(kind, { tracked: true });
+			const messages = sessionManager
+				.getBranch()
+				.filter(entry => entry.type === "message")
+				.map(entry => entry.message)
+				.filter(message => message.role === "user" || message.role === "assistant");
+			for (let repeat = 0; repeat < 4; repeat++) {
+				for (const message of messages) sessionManager.appendMessage(message);
+			}
+			vi.spyOn(compactionModule, "generateHandoffFromContext").mockImplementation(async () => {
+				documentGenerated = true;
+				return "## Goal\nContinue from handoff";
+			});
+			const outcome = await session.handoff(undefined, { signal: source.signal }).catch((error: unknown) => error);
+
+			expect(entriesAtAbort).toBe(0);
+			expect(outcome).toBe(reason);
+			expect(sessionManager.getBranch().filter(entry => entry.type === "compaction")).toHaveLength(0);
+		} finally {
+			registerCarryRule(kind, "newest");
+		}
+	});
+
+	async function installCompactionHook(onCompaction: (entryId: string) => void | Promise<void>) {
+		const extensionsResult = await loadExtensions([], tempDir.path());
+		const blocking = await loadExtensionFromFactory(
+			pi => {
+				pi.on("session_compact", event => onCompaction(event.compactionEntry.id));
+			},
+			tempDir.path(),
+			new EventBus(),
+			extensionsResult.runtime,
+			"blocking-session-compact",
+		);
+		const extensionRunner = new ExtensionRunner(
+			[blocking],
+			extensionsResult.runtime,
+			tempDir.path(),
+			sessionManager,
+			modelRegistry,
+		);
+		const agent = new Agent({
+			initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] },
+			convertToLlm: compactionModule.defaultConvertToLlm,
+		});
+		session = new AgentSession({
+			agent,
+			sessionManager,
+			settings: Settings.isolated({ "compaction.enabled": true, "compaction.keepRecentTokens": 1 }),
+			extensionRunner,
+			modelRegistry,
+			obfuscator,
+		});
+	}
+
+	it.each(["cancel", "abort", "dispose"] as const)(
+		"returns a committed handoff on %s while session_compact is held",
+		async action => {
+			const document = "## Goal\nContinue from handoff";
+			vi.spyOn(compactionModule, "generateHandoffFromContext").mockResolvedValue(document);
+			const hookRunning = Promise.withResolvers<void>();
+			const releaseHook = Promise.withResolvers<void>();
+			await installCompactionHook(async () => {
+				hookRunning.resolve();
+				await releaseHook.promise;
+			});
+
+			const outcome = session.handoff();
+			let teardown: Promise<void> | undefined;
+			try {
+				await withTimeout(hookRunning.promise, 1500, "session_compact did not run");
+				expect(
+					sessionManager.getEntries().filter(entry => entry.type === "compaction" && entry.method === "handoff"),
+				).toHaveLength(1);
+				if (action === "cancel") session.abortCompaction();
+				else teardown = action === "abort" ? session.abort() : session.dispose();
+
+				expect(await withTimeout(outcome, 1500, "handoff waited for session_compact")).toEqual({
+					document,
+					savedPath: undefined,
+				});
+				if (teardown) await withTimeout(teardown, 1500, `${action} waited for session_compact`);
+			} finally {
+				releaseHook.resolve();
+				await Promise.allSettled([outcome, teardown]);
+			}
+		},
+	);
+
+	it("reports what failed after the append, not a cancellation that landed with it", async () => {
+		vi.spyOn(compactionModule, "generateHandoffFromContext").mockResolvedValue("## Goal\nContinue from handoff");
+		const notified: string[] = [];
+		const releaseHook = Promise.withResolvers<void>();
+		await installCompactionHook(async entryId => {
+			notified.push(entryId);
+			await releaseHook.promise;
+		});
+		const append = sessionManager.appendCompaction.bind(sessionManager);
+		let published: string | undefined;
+		vi.spyOn(sessionManager, "appendCompaction").mockImplementation((...args) => {
+			published = append(...args);
+			return published;
+		});
+		const failure = new Error("post-commit bookkeeping failed");
+		const buildContext = session.buildDisplaySessionContext.bind(session);
+		vi.spyOn(session, "buildDisplaySessionContext").mockImplementation((...args) => {
+			if (!published) return buildContext(...args);
+			session.abortHandoff();
+			throw failure;
+		});
+
+		const outcome = session.handoff();
+		try {
+			await expect(withTimeout(outcome, 1500, "handoff waited for the failed commit's notification")).rejects.toBe(
+				failure,
+			);
+			if (!published) throw new Error("Expected a published compaction entry");
+			const entries = sessionManager.getEntries().filter(entry => entry.type === "compaction");
+			expect(entries.map(entry => entry.id)).toEqual([published]);
+			expect(notified).toEqual([published]);
+		} finally {
+			releaseHook.resolve();
+			await Promise.allSettled([outcome]);
+		}
+	});
+
+	it("runs post-turn maintenance after a cancelled handoff releases the history read", async () => {
+		const { mock, generateHandoffSpy } = await createThresholdHandoffSession(false);
+		const reading = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		vi.spyOn(sessionManager, "isHistoryLoaded").mockReturnValue(false);
+		vi.spyOn(sessionManager, "loadHistory").mockImplementation(async () => {
+			reading.resolve();
+			await release.promise;
+		});
+		const enteredAdmission = Promise.withResolvers<void>();
+		const waitForCleanup = SessionMaintenance.prototype.waitForMaintenanceCleanup;
+		vi.spyOn(SessionMaintenance.prototype, "waitForMaintenanceCleanup").mockImplementation(
+			function (this: SessionMaintenance) {
+				const waiting = waitForCleanup.call(this);
+				enteredAdmission.resolve();
+				return waiting;
+			},
+		);
+
+		const parked = session.handoff().then(
+			() => "the handoff committed",
+			(cause: unknown) => (cause instanceof Error ? cause.message : String(cause)),
+		);
+		await reading.promise;
+		const turn = session.prompt("Trigger threshold handoff");
+		try {
+			await enteredAdmission.promise;
+			expect(mock.calls).toHaveLength(0);
+			expect(generateHandoffSpy).not.toHaveBeenCalled();
+			expect(sessionManager.getBranch().filter(entry => entry.type === "compaction")).toHaveLength(0);
+		} finally {
+			session.abortHandoff();
+			release.resolve();
+			await Promise.all([parked, turn]);
+		}
+		await drainMaintenance();
+
+		expect(await parked).toBe("Handoff cancelled");
+		expect(mock.calls).toHaveLength(1);
+		expect(generateHandoffSpy).toHaveBeenCalledTimes(1);
+		expect(events.filter(event => event.type === "auto_compaction_start")).toHaveLength(1);
+		expect(
+			sessionManager.getBranch().filter(entry => entry.type === "compaction" && entry.method === "handoff"),
+		).toHaveLength(1);
+	});
+
 	it("refuses a handoff that a speculation's abort listener calls back", async () => {
 		// `cancelSpeculation()` fires the speculative side request's abort signal on the handoff's own stack. A
 		// listener on that signal can call `session.handoff()` back in. The claim is stored before the
@@ -1869,6 +2347,170 @@ describe("AgentSession handoff", () => {
 	function summaries(): string[] {
 		return sessionManager.getEntries().flatMap(entry => (entry.type === "compaction" ? [entry.summary] : []));
 	}
+
+	it("retries the overflowed prompt after cancellation during its published summary notification", async () => {
+		const { mock } = await createWriterRaceSession([
+			{ stopReason: "error", errorMessage: "context_length_exceeded: Your input exceeds the context window." },
+			{ content: ["Recovered"] },
+		]);
+		stubAutomaticSummary("automatic overflow summary");
+		const entered = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const unsubscribe = session.subscribe(async event => {
+			if (event.type !== "auto_compaction_end" || !event.result) return;
+			entered.resolve();
+			await release.promise;
+		});
+		const turn = session.prompt("Retry after the summary is published");
+		try {
+			await withTimeout(entered.promise, 3000, "Expected overflow recovery to publish");
+			session.abortCompaction();
+			release.resolve();
+			await turn;
+			await drainMaintenance();
+			expect(mock.calls).toHaveLength(2);
+			expect(JSON.stringify(mock.calls[1]?.context.messages)).toContain("automatic overflow summary");
+		} finally {
+			release.resolve();
+			unsubscribe();
+			await turn;
+		}
+	});
+
+	it("retries a below-window length stop after compaction cancellation during failed-turn cleanup", async () => {
+		const { mock } = await createWriterRaceSession([
+			{ stopReason: "length", content: [] },
+			{ content: ["Recovered"] },
+		]);
+		const entered = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const drop = TurnRecovery.prototype.dropPersistedAssistantTurn;
+		vi.spyOn(TurnRecovery.prototype, "dropPersistedAssistantTurn").mockImplementationOnce(async function (
+			this: TurnRecovery,
+			...args
+		) {
+			entered.resolve();
+			await release.promise;
+			return await drop.apply(this, args);
+		});
+		const turn = session.prompt("Retry the empty length stop");
+		try {
+			await withTimeout(entered.promise, 3000, "Expected cleanup of the incomplete turn");
+			session.abortCompaction();
+			release.resolve();
+			await turn;
+			await drainMaintenance();
+			expect(mock.calls).toHaveLength(2);
+			expect(JSON.stringify(mock.calls[1]?.context.messages)).toContain("Retry the empty length stop");
+		} finally {
+			release.resolve();
+			await turn;
+		}
+	});
+
+	it.each([
+		{
+			name: "overflow",
+			failed: {
+				stopReason: "error",
+				errorMessage: "context_length_exceeded: Your input exceeds the context window.",
+			},
+		},
+		{ name: "incomplete", failed: { stopReason: "length", content: [] } },
+	] satisfies { name: string; failed: MockResponse }[])(
+		"keeps the $name promotion retry after compaction cancellation",
+		async ({ failed }) => {
+			const { requests } = await createWriterRaceSession([failed, { content: ["Recovered"] }]);
+			cfgContextPromotionEnabled.override(session.settings, true);
+			const target = { ...model, id: "promotion-target", contextWindow: (model.contextWindow ?? 16_000) * 2 };
+			const entered = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			vi.spyOn(SessionMaintenance.prototype, "resolveContextPromotionTarget").mockImplementationOnce(async () => {
+				entered.resolve();
+				await release.promise;
+				return target;
+			});
+			const turn = session.prompt("Retry on the larger model");
+			try {
+				await withTimeout(entered.promise, 3000, "Expected context promotion");
+				session.abortCompaction();
+				release.resolve();
+				await turn;
+				await drainMaintenance();
+				expect(requests.map(request => request.id)).toEqual([model.id, target.id]);
+			} finally {
+				release.resolve();
+				await turn;
+			}
+		},
+	);
+
+	it.each(["first", "successor"] as const)(
+		"preserves the base request count when the %s of two overlapping agent ends failed",
+		async failed => {
+			const failure: MockResponse = { stopReason: "error", errorMessage: "503 Service Unavailable" };
+			const success: MockResponse = { content: ["Successful turn"] };
+			const { requests } = await createWriterRaceSession(
+				failed === "first" ? [failure, success, success] : [success, failure, success],
+			);
+			const firstEntered = Promise.withResolvers<void>();
+			const secondEntered = Promise.withResolvers<void>();
+			const releaseFirst = Promise.withResolvers<void>();
+			const releaseSecond = Promise.withResolvers<void>();
+			const onEnd = GoalRuntime.prototype.onAgentEnd;
+			vi.spyOn(GoalRuntime.prototype, "onAgentEnd")
+				.mockImplementationOnce(async function (this: GoalRuntime, ...args) {
+					firstEntered.resolve();
+					await releaseFirst.promise;
+					return onEnd.apply(this, args);
+				})
+				.mockImplementationOnce(async function (this: GoalRuntime, ...args) {
+					secondEntered.resolve();
+					await releaseSecond.promise;
+					return onEnd.apply(this, args);
+				});
+			const first = session.agent.prompt({ role: "user", content: "First", timestamp: Date.now() });
+			let second: Promise<void> | undefined;
+			try {
+				await withTimeout(firstEntered.promise, 3000, "Expected the first goal callback");
+				await first;
+				second = session.agent.prompt({ role: "user", content: "Second", timestamp: Date.now() });
+				await withTimeout(secondEntered.promise, 3000, "Expected the second goal callback");
+				await second;
+				releaseFirst.resolve();
+				const yieldToFirst = Promise.withResolvers<void>();
+				setImmediate(yieldToFirst.resolve);
+				await yieldToFirst.promise;
+				releaseSecond.resolve();
+				await drainMaintenance();
+				expect(requests).toHaveLength(2);
+			} finally {
+				releaseFirst.resolve();
+				releaseSecond.resolve();
+				await Promise.allSettled([first, second]);
+			}
+		},
+	);
+
+	it("sends the fitted route request after cancellation during its published summary notification", async () => {
+		const route = { ...model, id: "small-route", contextWindow: 16_000, maxTokens: 2_000 };
+		const { requests, mock } = await createWriterRaceSession([{ content: ["Answer on smaller route"] }], {
+			autoCompact: false,
+			route,
+		});
+		stubAutomaticSummary("route-fit summary");
+		const unsubscribe = session.subscribe(event => {
+			if (event.type === "auto_compaction_end" && event.result) session.abortCompaction();
+		});
+		try {
+			await session.prompt("Send through the fitted route");
+			await drainMaintenance();
+			expect(requests.map(request => request.id)).toEqual([route.id]);
+			expect(JSON.stringify(mock.calls[0]?.context.messages)).toContain("route-fit summary");
+		} finally {
+			unsubscribe();
+		}
+	});
 
 	it.each([
 		{
@@ -2351,5 +2993,46 @@ describe("AgentSession handoff", () => {
 		expect(result?.document).toContain("Continue from here");
 		expect(generateHandoffSpy).toHaveBeenCalledTimes(1);
 		expect(sessionManager.getEntries().filter(entry => entry.type === "compaction")).toHaveLength(1);
+	});
+});
+
+// A speculation the handoff cancelled can still reach generateDocument() after its history read, with its signal
+// already aborted. That call owns no handoff state: the generation that runs keeps it.
+describe("SessionHandoff refused generation", () => {
+	let refusedModel: Model;
+
+	beforeAll(() => {
+		const bundled = getBundledModel("anthropic", "claude-sonnet-4-5");
+		if (!bundled) throw new Error("Expected built-in anthropic model to exist");
+		refusedModel = bundled;
+	});
+
+	it("leaves a running generation's abort state in place", async () => {
+		const route = Promise.withResolvers<Model>();
+		const host = {
+			setSkipPostTurnMaintenance: vi.fn(),
+			model: () => refusedModel,
+			chooseSideRoute: () => route.promise,
+		};
+		const handoff = new SessionHandoff(host as unknown as SessionHandoffHost);
+		const outcome = handoff.generateDocument().then(
+			() => "the generation returned",
+			(cause: unknown) => (cause instanceof Error ? cause.message : String(cause)),
+		);
+		await Promise.resolve();
+		await Promise.resolve();
+		expect(handoff.hasActivePass).toBe(true);
+
+		const cancelled = new AbortController();
+		cancelled.abort();
+		await expect(handoff.generateDocument(undefined, { signal: cancelled.signal })).rejects.toThrow(
+			"Handoff cancelled",
+		);
+
+		// The refused call owned no state: Esc still reaches the generation that runs.
+		expect(handoff.hasActivePass).toBe(true);
+		handoff.abortHandoff(new Error("Handoff cancelled"));
+		route.resolve(refusedModel);
+		expect(await outcome).toBe("Handoff cancelled");
 	});
 });

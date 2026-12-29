@@ -735,6 +735,7 @@ export interface SendUserMessageOptions {
 /** Result from a handoff operation. */
 export interface HandoffResult {
 	document: string;
+	/** Set only if the optional Markdown write succeeds while the pass is still waiting. */
 	savedPath?: string;
 }
 
@@ -744,6 +745,12 @@ export interface SessionHandoffOptions {
 	signal?: AbortSignal;
 	/** `"outside"` when a person or an RPC client asked for this handoff; see {@link InputOrigin}. */
 	origin?: InputOrigin;
+	/**
+	 * Called by {@link SessionMaintenance.handoff} from the compaction append itself, before any post-commit hook
+	 * runs. `AgentSession.handoff()` passes its pass's `markCommitted` here, so a cancellation that arrives while a
+	 * hook still runs no longer turns a committed handoff into a cancellation.
+	 */
+	onCommitted?: () => void;
 }
 
 /** Result from cycleModel(). */

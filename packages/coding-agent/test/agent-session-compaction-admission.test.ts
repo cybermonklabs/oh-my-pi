@@ -142,7 +142,7 @@ describe("automatic compaction admission", () => {
 	);
 
 	it.each(["cancel", "abort"] as const)(
-		"releases overflow history on %s and records the failed turn",
+		"preserves overflow resend policy while pre-admission history is held on %s",
 		async action => {
 			using dir = TempDir.createSync("@pi-overflow-history-");
 			const { session, manager, provider, storage, close } = await createSession(
@@ -164,7 +164,7 @@ describe("automatic compaction admission", () => {
 				true,
 			);
 			useSoftCompaction(session);
-			provider.iterator = [overflow][Symbol.iterator]();
+			provider.iterator = [overflow, lowUsageResponse][Symbol.iterator]();
 			const check = pauseThreshold();
 			const turn = session.agent.prompt(user("Original request forces recovery"));
 			const recovery = vi.spyOn(TurnRecovery.prototype, "runRecoveryCompactionWithRollback");
@@ -196,6 +196,13 @@ describe("automatic compaction admission", () => {
 				await session.waitForIdle();
 				await manager.flush();
 				const afterRelease = await readJournal(file);
+				expect(provider.calls).toHaveLength(action === "abort" ? 1 : 2);
+				if (action === "cancel") {
+					expect(checkReleased).toBe(false);
+					expect(teardownReleased).toBe(false);
+					expect(await compactions(file)).toBe(1);
+					return;
+				}
 				const failed = afterRelease.find(
 					entry => isRecord(entry.message) && entry.message.errorMessage === overflow.errorMessage,
 				);

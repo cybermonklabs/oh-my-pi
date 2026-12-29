@@ -23,6 +23,7 @@ import { COST_GATE_NOTICE_SOURCE } from "@oh-my-pi/pi-coding-agent/session/cost-
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionMaintenance } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { SessionTools } from "@oh-my-pi/pi-coding-agent/session/session-tools";
 import { TodoTracker } from "@oh-my-pi/pi-coding-agent/session/todo-tracker";
 import { TurnRecovery } from "@oh-my-pi/pi-coding-agent/session/turn-recovery";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
@@ -1788,4 +1789,98 @@ it.each<{ name: string; content: AssistantMessage["content"] }>([
 	expect(f.session.compactionSpeculation).toBe("running");
 	expect(continueSpy).not.toHaveBeenCalled();
 	expect(f.events).toEqual([stop(""), end("")]);
+});
+
+it("runs a parked prompt's todo continuation after Esc releases the handoff", async () => {
+	const target = "The review is finished.";
+	const todoReply = "I checked the remaining item.";
+	const f = await setup([reply(SEED), reply(target, 40), reply(todoReply)], "observe", {
+		family: "anthropic-messages",
+		settings: { "todo.enabled": true, "todo.reminders": true, "todo.remindersMax": 1 },
+	});
+	await prompt(f, "Earlier context to summarize. ".repeat(100));
+	f.events.length = 0;
+	activateTodoTool(f.session, f.cwd);
+	f.session.setTodoPhases([{ name: "Review", tasks: [{ content: "Finish the review", status: "pending" }] }]);
+	const history = Promise.withResolvers<void>();
+	vi.spyOn(compaction, "generateHandoffFromContext").mockResolvedValue(SUMMARY);
+	const reading = Promise.withResolvers<void>();
+	const manager = f.session.sessionManager;
+	vi.spyOn(manager, "isHistoryLoaded").mockReturnValue(false);
+	vi.spyOn(manager, "loadHistory").mockImplementation(() => {
+		reading.resolve();
+		return history.promise;
+	});
+
+	const enteredAdmission = Promise.withResolvers<void>();
+	const waitForCleanup = SessionMaintenance.prototype.waitForMaintenanceCleanup;
+	vi.spyOn(SessionMaintenance.prototype, "waitForMaintenanceCleanup").mockImplementation(
+		function (this: SessionMaintenance) {
+			const waiting = waitForCleanup.call(this);
+			enteredAdmission.resolve();
+			return waiting;
+		},
+	);
+	const work = f.session.handoff(undefined, { origin: "outside" }).then(
+		() => "the handoff committed",
+		(cause: unknown) => (cause instanceof Error ? cause.message : String(cause)),
+	);
+	await reached(reading.promise, "the manual handoff's history read");
+	f.arm(todoReply);
+	const turn = f.session.prompt("Answer this request.");
+	try {
+		await reached(enteredAdmission.promise, "the prompt's maintenance admission");
+		expect(f.mock.calls).toHaveLength(1);
+		expect(f.sessionEvents.filter(event => event.type === "todo_reminder")).toHaveLength(0);
+	} finally {
+		f.session.abortHandoff();
+		history.resolve();
+		await Promise.all([work, turn]);
+	}
+	await idle(f);
+
+	expect(await work).toBe("Handoff cancelled");
+	expect(f.sessionEvents.filter(event => event.type === "todo_reminder")).toHaveLength(1);
+	expect(f.mock.calls).toHaveLength(3);
+	expect(f.session.getLastAssistantMessage()?.content).toEqual([{ type: "text", text: todoReply }]);
+});
+
+it("runs a todo continuation while a handoff is still applying its stored prompt", async () => {
+	const todoReply = "I checked the remaining item.";
+	const f = await setup([reply(SEED), reply("The review is finished."), reply(todoReply)], "observe", {
+		family: "anthropic-messages",
+		settings: { "todo.enabled": true, "todo.reminders": true, "todo.remindersMax": 1 },
+	});
+	await prompt(f, "Earlier context to summarize. ".repeat(100));
+	activateTodoTool(f.session, f.cwd);
+	f.session.setTodoPhases([{ name: "Review", tasks: [{ content: "Finish the review", status: "pending" }] }]);
+
+	const applying = Promise.withResolvers<void>();
+	const release = Promise.withResolvers<void>();
+	const applyPendingPrompt = f.session.applyPendingPrompt.bind(f.session);
+	vi.spyOn(f.session, "applyPendingPrompt").mockImplementation(label => {
+		if (label !== "stored prompt handoff") return applyPendingPrompt(label);
+		applying.resolve();
+		return release.promise;
+	});
+	const descriptor = Object.getOwnPropertyDescriptor(SessionTools.prototype, "hasPendingPromptApply");
+	if (!descriptor) throw new Error("Expected the stored prompt admission getter");
+	Object.defineProperty(SessionTools.prototype, "hasPendingPromptApply", { ...descriptor, get: () => true });
+	const handoff = f.session.handoff().then(
+		() => "the handoff committed",
+		(cause: unknown) => (cause instanceof Error ? cause.message : String(cause)),
+	);
+	Object.defineProperty(SessionTools.prototype, "hasPendingPromptApply", descriptor);
+
+	try {
+		await reached(applying.promise, "the handoff's stored prompt apply");
+		await prompt(f);
+		expect(f.sessionEvents.filter(event => event.type === "todo_reminder")).toHaveLength(1);
+		expect(f.mock.calls).toHaveLength(3);
+		expect(f.session.getLastAssistantMessage()?.content).toEqual([{ type: "text", text: todoReply }]);
+	} finally {
+		release.reject(new Error("stored prompt read failed"));
+		await handoff;
+	}
+	expect(await handoff).toBe("stored prompt read failed");
 });

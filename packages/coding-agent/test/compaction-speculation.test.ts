@@ -14,11 +14,13 @@ import { SessionMaintenance, type SessionMaintenanceHost } from "@oh-my-pi/pi-co
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { cfgMemoryBackend } from "@oh-my-pi/pi-coding-agent/memory-backend/settings";
 import { hindsightBackend } from "@oh-my-pi/pi-coding-agent/hindsight/backend";
+import { TempDir } from "@oh-my-pi/pi-utils";
 import * as snapcompactModule from "@oh-my-pi/snapcompact";
 
 import {
 	cfgCompaction,
 	cfgCompactionAsyncEnabled,
+	cfgCompactionHandoffSaveToDisk,
 	cfgCompactionMethodOrder,
 } from "@oh-my-pi/pi-coding-agent/session/context-settings";
 
@@ -120,7 +122,7 @@ describe("async speculative compaction", () => {
 			thinkingLevel: () => undefined,
 			isDisposed: () => false,
 			isStreaming: () => false,
-			isGeneratingHandoff: () => false,
+			isGeneratingHandoffDocument: () => false,
 			promptGeneration: () => 0,
 			hasExperimentalContextRolloverTools: () => options.recoveryTools ?? true,
 			queueExperimentalContextNotesReminder: () => events.push("notes-reminder"),
@@ -139,6 +141,7 @@ describe("async speculative compaction", () => {
 			scheduleCompactionContinuation: () => false,
 			persistTurnMessagesForMidRunCompaction: options.persistTurnMessagesForMidRunCompaction ?? (async () => false),
 			findLastAssistantMessage: () => undefined,
+			applyPendingPromptForCompaction: () => undefined,
 			disconnectFromAgent: () => {},
 			reconnectToAgent: () => {},
 			drainStrandedQueuedMessages: () => {},
@@ -1167,6 +1170,9 @@ describe("async speculative compaction", () => {
 	});
 
 	it("retains and claims an armed handoff summary when post-snapshot growth fits comfortably within recovery band", async () => {
+		using artifacts = TempDir.createSync("@pi-handoff-speculation-");
+		vi.spyOn(sessionManager, "getArtifactsDir").mockReturnValue(artifacts.path());
+		const handoffFiles = new Bun.Glob("handoff-*.md");
 		let handoffInvocation = 0;
 		const generateHandoffDocument = vi.fn(async () => ({
 			document: `handoff plan ${++handoffInvocation}`,
@@ -1175,10 +1181,12 @@ describe("async speculative compaction", () => {
 			methodOrder: ["handoff"],
 			generateHandoffDocument,
 		});
+		cfgCompactionHandoffSaveToDisk.set(maintenanceSettings, true);
 
 		maintenance.maybeStartSpeculativeCompaction(SPECULATION_BAND_START, CONTEXT_WINDOW);
 		await waitForState("armed");
 		expect(generateHandoffDocument).toHaveBeenCalledTimes(1);
+		expect([...handoffFiles.scanSync(artifacts.path())]).toHaveLength(0);
 
 		// A modest assistant turn is committed after the snapshot leaf
 		sessionManager.appendMessage(assistantMessage("brief acknowledgment", model));
@@ -1187,11 +1195,33 @@ describe("async speculative compaction", () => {
 
 		// The armed handoff summary is claimed without paying for another LLM generation
 		expect(generateHandoffDocument).toHaveBeenCalledTimes(1);
+		const files = [...handoffFiles.scanSync(artifacts.path())];
+		expect(files).toHaveLength(1);
+		expect(await Bun.file(artifacts.join(files[0]!)).text()).toBe("handoff plan 1\n");
 		const entry = sessionManager.getEntries().findLast(item => item.type === "compaction");
 		expect(entry?.type === "compaction" ? entry.summary : undefined).toContain("handoff plan 1");
 		expect(entry?.type === "compaction" ? entry.tokensAfter : undefined).toBe(
 			agent.tokenizer.countMessages(convertToLlm(agent.state.messages), { excludeEncryptedReasoning: true }),
 		);
+	});
+
+	it("appends nothing when the handoff is cancelled between its document and the append", async () => {
+		// The generation refuses an already cancelled pass itself, so this drives the maintenance guard directly:
+		// a generation that returns a document for a pass cancelled while it ran must not reach the append.
+		const cancelled = new AbortController();
+		maintenance = createMaintenance({
+			methodOrder: ["handoff"],
+			generateHandoffDocument: async () => {
+				cancelled.abort(new Error("Handoff cancelled"));
+				return { document: "## Goal\nContinue from handoff" };
+			},
+		});
+		appendSummarizableConversation();
+		const append = vi.spyOn(sessionManager, "appendCompaction");
+
+		await expect(maintenance.handoff(undefined, { signal: cancelled.signal })).rejects.toThrow();
+		expect(append).not.toHaveBeenCalled();
+		expect(sessionManager.getBranch().some(entry => entry.type === "compaction")).toBe(false);
 	});
 });
 

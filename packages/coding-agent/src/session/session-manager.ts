@@ -265,6 +265,7 @@ import {
 	sessionIdRowKey,
 	sessionLeaseId,
 	sessionLeaseRoot,
+	sessionWaitSaysAfterMs,
 } from "./session-storage";
 import { type SessionTitleUpdate, serializeTitleSlot } from "./session-title-slot";
 import {
@@ -8942,6 +8943,32 @@ export class SessionManager {
 		}
 	}
 
+	async #sayWhileWaiting<T>(wait: string, path: string | undefined, step: () => Promise<T>): Promise<T> {
+		const started = Date.now();
+		const timer = setInterval(() => {
+			const pending = this.#storage.pendingWritePaths?.() ?? [];
+			logger.warn(`A session is still waiting during ${wait}`, {
+				wait,
+				path,
+				waitedMs: Date.now() - started,
+				pending: pending.length,
+				pendingPaths: pending.slice(0, 5),
+				sessionFile: this.#sessionFile,
+			});
+		}, sessionWaitSaysAfterMs());
+		timer.unref();
+		try {
+			return await step();
+		} finally {
+			clearInterval(timer);
+		}
+	}
+
+	/** Report a stalled prompt apply before dispose reaches the store close. */
+	waitForStoredPromptOnDispose(apply: () => Promise<void>): Promise<void> {
+		return this.#sayWhileWaiting("stored prompt dispose", this.#sessionFile, apply);
+	}
+
 	/** Cancels work that belongs to the current open journal when closing begins. */
 	get closeSignal(): AbortSignal {
 		return this.#closeAbortController.signal;
@@ -10894,6 +10921,7 @@ export class SessionManager {
 	/**
 	 * Append a compaction as a child of the current leaf, then advance the leaf. The entry carries
 	 * its resume record, built before any reader sees the entry ({@link #resumeRecordFor}).
+	 * A supplied signal is checked after preparing the resume record, before publishing the entry.
 	 */
 	appendCompaction<T = unknown>(
 		summary: string,
@@ -10907,6 +10935,7 @@ export class SessionManager {
 			method?: CompactionMethod;
 			providerReplayThroughEntryId?: string;
 			tokensAfter?: number;
+			signal?: AbortSignal;
 		} = {},
 	): string {
 		if (this.#history) {
@@ -10936,6 +10965,7 @@ export class SessionManager {
 		};
 		const resume = this.#resumeRecordFor(entry);
 		if (resume) holdResumeRecord(entry, resume);
+		options.signal?.throwIfAborted();
 		this.#recordEntry(entry);
 		return entry.id;
 	}

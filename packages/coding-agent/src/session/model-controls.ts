@@ -466,11 +466,12 @@ export class ModelControls {
 	async setModelTemporary(
 		model: Model,
 		thinkingLevel?: ConfiguredThinkingLevel,
-		options?: { ephemeral?: boolean; prewalk?: boolean },
+		options?: { ephemeral?: boolean; prewalk?: boolean; selectionIsCurrent?: () => boolean },
 		selection: "explicit" | "automatic" = "explicit",
 	): Promise<void> {
 		const previousEditMode = this.#host.resolveActiveEditMode();
 		const targetModel = await this.prepareTemporaryModel(model);
+		if (options?.selectionIsCurrent?.() === false) return;
 		await this.setPreparedTemporaryModel(targetModel, thinkingLevel, options, selection, previousEditMode);
 	}
 
