@@ -4,7 +4,7 @@
    "id": "static",
    "os": "ubuntu-24.04",
    "addon": true,
-   "commit": "2fefc97d481b5102e08640267aef6a1434928d1a",
+   "commit": "45389b89e90239963f9e5ee49951cbc928f0783f",
    "steps": [
     {
      "name": "types",
@@ -58,12 +58,13 @@
        "after a commit on the same branch",
        "that a yielded run left waiting",
        "after a slow one that HEAD moved under",
-       "no old counts beside a new branch"
+       "no old counts beside a new branch",
+       "after a checkout made once the wait was over"
       ]
      },
      "tmp": 1,
      "from": [
-      "2fefc97d481b5102e08640267aef6a1434928d1a",
+      "45389b89e90239963f9e5ee49951cbc928f0783f",
       "packages/coding-agent/test/helpers/ucodingagen13.ts",
       "packages/coding-agent/test/status-line-vcs-refresh.test.ts",
       "packages/coding-agent/test/reduce-motion.test.ts",
@@ -89,7 +90,7 @@
      },
      "tmp": 1,
      "from": [
-      "2fefc97d481b5102e08640267aef6a1434928d1a",
+      "45389b89e90239963f9e5ee49951cbc928f0783f",
       "packages/coding-agent/test/helpers/ucodingagen13.ts",
       "packages/coding-agent/test/status-line-vcs-refresh.test.ts",
       "packages/coding-agent/test/reduce-motion.test.ts",
@@ -107,7 +108,7 @@
      "expect": "pass",
      "tmp": 1,
      "from": [
-      "2fefc97d481b5102e08640267aef6a1434928d1a",
+      "45389b89e90239963f9e5ee49951cbc928f0783f",
       "packages/coding-agent/test/helpers/ucodingagen13.ts",
       "packages/coding-agent/test/status-line-vcs-refresh.test.ts",
       "packages/coding-agent/test/reduce-motion.test.ts",
@@ -120,7 +121,7 @@
    "id": "green",
    "os": "ubuntu-24.04",
    "addon": true,
-   "commit": "2fefc97d481b5102e08640267aef6a1434928d1a",
+   "commit": "45389b89e90239963f9e5ee49951cbc928f0783f",
    "steps": [
     {
      "name": "new: status-line-vcs-refresh",
@@ -480,7 +481,7 @@
    "id": "broken",
    "os": "ubuntu-24.04",
    "addon": true,
-   "commit": "2fefc97d481b5102e08640267aef6a1434928d1a",
+   "commit": "45389b89e90239963f9e5ee49951cbc928f0783f",
    "steps": [
     {
      "name": "broken: HEAD is not read when an event marks the facts: status-line-vcs-refresh",
@@ -584,12 +585,49 @@
      "cwd": "packages/coding-agent",
      "expect": {
       "fail": [
-       "at the floor after a checkout, and measures its cost anew"
+       "at the floor after a checkout, and measures its cost anew",
+       "after a checkout made once the wait was over"
       ]
      },
      "tmp": 1,
      "files": {
       "packages/coding-agent/src/modes/interactive/status-line.ts": "broken-head-5.ts"
+     }
+    },
+    {
+     "name": "broken: HEAD is read at each event: status-line-vcs-refresh",
+     "cmd": [
+      "bun",
+      "test",
+      "test/status-line-vcs-refresh.test.ts"
+     ],
+     "cwd": "packages/coding-agent",
+     "expect": {
+      "fail": [
+       "reads HEAD once per status, and at no event between"
+      ]
+     },
+     "tmp": 1,
+     "files": {
+      "packages/coding-agent/src/modes/interactive/status-line.ts": "broken-head-6.ts"
+     }
+    },
+    {
+     "name": "broken: HEAD is read after each status: status-line-vcs-refresh",
+     "cmd": [
+      "bun",
+      "test",
+      "test/status-line-vcs-refresh.test.ts"
+     ],
+     "cwd": "packages/coding-agent",
+     "expect": {
+      "fail": [
+       "reads HEAD once per status, and at no event between"
+      ]
+     },
+     "tmp": 1,
+     "files": {
+      "packages/coding-agent/src/modes/interactive/status-line.ts": "broken-head-7.ts"
      }
     },
     {
@@ -607,7 +645,7 @@
      },
      "tmp": 1,
      "files": {
-      "packages/coding-agent/src/modes/interactive/status-line.ts": "broken-head-6.ts"
+      "packages/coding-agent/src/modes/interactive/status-line.ts": "broken-head-8.ts"
      }
     },
     {
@@ -628,7 +666,7 @@
      },
      "tmp": 1,
      "files": {
-      "packages/coding-agent/src/modes/interactive/status-line.ts": "broken-head-7.ts"
+      "packages/coding-agent/src/modes/interactive/status-line.ts": "broken-head-9.ts"
      }
     },
     {
@@ -646,7 +684,7 @@
      },
      "tmp": 1,
      "files": {
-      "packages/coding-agent/src/ui/styles/pickers/model-hub.ts": "broken-head-8.ts"
+      "packages/coding-agent/src/ui/styles/pickers/model-hub.ts": "broken-head-10.ts"
      }
     },
     {
@@ -664,7 +702,7 @@
      },
      "tmp": 1,
      "files": {
-      "packages/coding-agent/src/ui/styles/panels/mcp-add-wizard.ts": "broken-head-9.ts"
+      "packages/coding-agent/src/ui/styles/panels/mcp-add-wizard.ts": "broken-head-11.ts"
      }
     },
     {
@@ -682,7 +720,7 @@
      },
      "tmp": 1,
      "files": {
-      "packages/coding-agent/src/ui/styles/messages/mcp-connecting.ts": "broken-head-10.ts"
+      "packages/coding-agent/src/ui/styles/messages/mcp-connecting.ts": "broken-head-12.ts"
      }
     },
     {
@@ -700,7 +738,7 @@
      },
      "tmp": 1,
      "files": {
-      "packages/coding-agent/src/ui/styles/messages/mcp-connecting.ts": "broken-head-11.ts"
+      "packages/coding-agent/src/ui/styles/messages/mcp-connecting.ts": "broken-head-13.ts"
      }
     },
     {
@@ -718,7 +756,7 @@
      },
      "tmp": 1,
      "files": {
-      "packages/coding-agent/src/ui/styles/messages/mcp-connecting.ts": "broken-head-12.ts"
+      "packages/coding-agent/src/ui/styles/messages/mcp-connecting.ts": "broken-head-14.ts"
      }
     },
     {
@@ -736,7 +774,7 @@
      },
      "tmp": 1,
      "files": {
-      "packages/coding-agent/src/modes/view-model/chrome/live-board.ts": "broken-head-13.ts"
+      "packages/coding-agent/src/modes/view-model/chrome/live-board.ts": "broken-head-15.ts"
      }
     },
     {
@@ -754,7 +792,7 @@
      },
      "tmp": 1,
      "files": {
-      "packages/coding-agent/src/ui/print-rows.ts": "broken-head-14.ts"
+      "packages/coding-agent/src/ui/print-rows.ts": "broken-head-16.ts"
      }
     }
    ]

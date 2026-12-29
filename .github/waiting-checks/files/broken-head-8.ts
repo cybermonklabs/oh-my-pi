@@ -1,501 +1,1098 @@
 /**
- * The /models hub's terminal look (`picker` with `term.role =
- * "omp.model-hub"`): the hub frame (`hub-frame`) with the scope sidebar, a
- * body showing a status row over the Roles view, a signed-out provider's
- * pane or the kind tabs and the model list, and a footer of key hints or the
- * open strip (role chips, thinking levels, a name field).
+ * The status line's data (see {@link StatusLineModel}): one {@link StatusFacts}
+ * snapshot, recomputed when the viewed session emits an event, when the app
+ * moves a mode or a badge, when a background read (git, usage quota, pull
+ * request) lands, and on the wall clock while a segment shows time.
+ * Streaming deltas sample context usage and token rate; only changes propagate
+ * to the bar. Foreground tool progress samples the job badge, account status,
+ * speculation and rate without invalidating the transcript or compaction policy.
  *
- * Its widget routes the pointer to {@link ModelHubState.routeMouse}.
+ * Git/jj facts are read again when a run starts (edits made while idle) and
+ * when a turn ends (what its tools did), and after a user `!`/`$` command
+ * ({@link SessionStatusLine.refreshVcs}); nothing polls the repository. Those
+ * reads start at most {@link VCS_READ_INTERVAL_MS} apart: one skipped as too
+ * soon runs on a timer once the run yields, so the bar never stays stale.
+ * None of it happens while the terminal reads and shows the checkout itself
+ * ({@link SessionStatusLine.setCheckoutHomed}: Tern's `checkout` event).
+ *
+ * Session state is not reactive, so the session's events bump a revision the
+ * snapshot reads; {@link SessionStatusLine.refresh} does the same for changes
+ * that emit no event (a model switch through the API, a settings edit).
  */
-import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
-import type { UiNode } from "@oh-my-pi/pi-tui";
-import { defineRolePainter, type Hit, type PaintContext } from "@oh-my-pi/pi-tui/term/paint";
-import { spinnerFrame } from "@oh-my-pi/pi-tui/term/painters/spinner";
-import { defineRoleWidget } from "@oh-my-pi/pi-tui/term/widgets";
-import { padTo, truncate, visibleWidth } from "@oh-my-pi/pi-tui/text/width";
-import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
-import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
-import type { TspSpan } from "@oh-my-pi/pi-wire";
+import * as os from "node:os";
+import * as path from "node:path";
+import type { UsageReport } from "@oh-my-pi/pi-ai";
+import { getNextTimeBasedPricingTransition, getTimeBasedPricingPeriod } from "@oh-my-pi/pi-catalog/models";
+import type { ModelCost } from "@oh-my-pi/pi-catalog/types";
+import type { VcsHeadState } from "@oh-my-pi/pi-natives";
+import * as vcs from "@oh-my-pi/pi-natives/vcs";
+import { type Accessor, computed, type Signal, signal } from "@oh-my-pi/pi-tui";
+import { getActiveProfile, getProjectDir, logger } from "@oh-my-pi/pi-utils";
+import type { AgentViewSession } from "../../session/agent-session-handle";
+import { type AiuTotals, sessionAiu } from "../../session/aiu-billing";
+import { latestJobWidget } from "../../tools/details/job-widget";
 import {
-	COMPACTION_INPUT_HINT,
-	compactionConfirmPending,
-	MODEL_KIND_TABS,
-	type ModelHubState,
-	NAME_INPUT_HINT,
-	ROLE_TABS,
-	type SidebarEntry,
-	type StripState,
-} from "../../overlays/pickers/model-hub-state";
-import { getConfiguredThinkingLevelMetadata } from "../../../thinking/levels";
-import { keyLabel } from "../../keys/hints";
-import { bindingGlyph, keyLabels, selectNavGlyphs } from "../panels/common";
-import { caretField } from "./common";
+	BRAND_FADE_MS,
+	type StatusContext,
+	type StatusFacts,
+	type StatusLineSettings,
+	statusModel,
+} from "../../ui/status/facts";
+import { effectiveStatusSettings } from "../../ui/status/segments";
+import type { CollabStatus, StatusLineModel } from "../types";
+import { statusLineHost } from "../status-line-host";
+import type { LoopConditionConfig, LoopLimitRuntime } from "../view-model/status-line/loop";
 import {
-	type HubChipRange,
-	hubChipRow,
-	hubChipWindowStart,
-	hubFrameRows,
-	hubGeometry,
-	hubSidebarRows,
-} from "./hub-frame";
-import { modelBrowserRows, segmentTrack, themeThinkingGlyph } from "./model-browser";
+	type CodexResetFireworksEvent,
+	type CodexResetUsageSnapshot,
+	detectCodexResetFireworks,
+} from "../view-model/overlays/codex-reset-fireworks";
+import { codexResetSnapshot, quotaFromReports } from "./status-quota";
 
-/** What the hub's picker carries in `term`. */
-export type ModelHubTerm = {
-	readonly role: "omp.model-hub";
-	readonly hub: ModelHubState;
-};
+/** Least time between the starts of two git/jj reads asked for by run starts, turn ends and user commands. */
+const VCS_READ_INTERVAL_MS = 5_000;
+/** Back off on the smaller of two consecutive status durations, not a one-off index repair. */
+const GIT_STATUS_BACKOFF_FACTOR = 5;
+/** Report a slow status once per repository. */
+const GIT_STATUS_SLOW_LOG_MS = 1_000;
+/** With `usage.refreshInterval` off, cached usage is re-read at most this often (no endpoint polls). */
+const USAGE_TTL_MS = 5 * 60_000;
+/** First usage fetch waits this long so startup paints first. */
+const USAGE_START_DELAY_MS = 1_500;
+const USAGE_TIMEOUT_MS = 2_000;
+/** A streaming reply's deltas refresh the facts at most this often (tokens and rate move with it). */
+const STREAM_REFRESH_MS = 100;
+/** A pull request lookup is repeated at most this often per branch. */
+const PR_TTL_MS = 60_000;
 
-function spansText(theme: Theme, spans: readonly TspSpan[]): string {
-	return spans.map(span => (span.s ? theme.style(span.s, span.t) : span.t)).join("");
+/** Project and worktree directory names of a linked git worktree (the project from its primary checkout). */
+function linkedWorktreeNames(
+	linked: { readonly root: string; readonly primaryRoot: string } | null | undefined,
+): { projectName: string; worktreeName: string } | undefined {
+	if (!linked) return undefined;
+	const base = path.basename(linked.primaryRoot);
+	const projectName = base.endsWith(".git") ? base.slice(0, -4) : base;
+	return projectName ? { projectName, worktreeName: path.basename(linked.root) } : undefined;
 }
 
-function hubOf(node: UiNode): ModelHubState {
-	// The role is set only by `ModelHub`, which always gives `term.hub`.
-	const props = node.props() as { term: ModelHubTerm };
-	return props.term.hub;
+/** Which branch and commit HEAD is at; undefined when there is none to read. */
+function headKey(head: VcsHeadState | null | undefined): string | undefined {
+	return head ? `${head.kind}\0${head.refName ?? ""}\0${head.commit ?? ""}` : undefined;
 }
 
-/** A sidebar entry's icon, annotation and dimming. */
-function sidebarStyle(cx: PaintContext, hub: ModelHubState, entry: SidebarEntry, index: number) {
-	const theme = cx.theme;
-	const symbol = (key: string): string => theme.symbols.symbol(key);
-	const counts = hub.searchCounts;
-	let matches: number | undefined;
-	if (counts) {
-		if (entry.kind === "provider" && !entry.locked) matches = counts.get(entry.providerId ?? "") ?? 0;
-		else if (entry.kind === "recent") matches = hub.recentSearchCount;
-		else if (entry.kind === "all") matches = hub.searchTotal;
-	}
-	// Entries a search cannot reach dim but keep their place.
-	const muted = entry.locked === true || matches === 0 || (counts !== null && entry.kind === "roles");
-	const icon =
-		entry.kind === "recent"
-			? symbol("icon.time")
-			: entry.kind === "roles"
-				? symbol("icon.extensionSkill")
-				: entry.kind === "all"
-					? symbol("icon.model")
-					: symbol(muted ? "status.shadowed" : "status.enabled");
-	const annotation = hub.isRefreshing(entry.providerId)
-		? theme.style("warning", theme.symbols.spinnerFrames[Math.floor(cx.now() / 80) % theme.symbols.spinnerFrames.length] ?? "")
-		: theme.style("dim", matches !== undefined ? String(matches) : (entry.annotation ?? ""));
-	return {
-		icon: theme.style(muted ? "dim" : entry.kind === "provider" ? "success" : "accent", icon),
-		annotation,
-		muted,
-		hovered: index === hub.sidebarHover,
+/** Short machine name, resolved once (`os.hostname()` is a syscall). */
+let shortHostname: string | undefined;
+
+/** Session members the facts read beyond {@link AgentViewSession}; optional so collab replicas still draw. */
+interface StatusSessionExtras {
+	readonly isStreaming?: boolean;
+	getPromptCacheStatus?(nowMs: number, nextTokens?: number): StatusFacts["promptCache"];
+	getAdvisorStatusOverview?(): {
+		configured: boolean;
+		advisors: readonly { status: string; yielded: boolean }[];
 	};
 }
 
-/** The body's status row. */
-function statusRow(theme: Theme, hub: ModelHubState, width: number): string {
-	const cut = (text: string): string => truncate(text, width, theme.symbols.ellipsis);
-	if (hub.assignmentPending) return cut(theme.style("accent", " Applying model…"));
-	const assigning = hub.assigning;
-	if (assigning !== null) {
-		const enter = keyLabel(theme, "enter");
-		const cancel = bindingGlyph("tui.select.cancel", "escape", theme);
-		if (assigning.kind === "fallbackKey")
-			return cut(
-				theme.style("accent", ` New fallback chain — ${enter} picks the model it protects, ${cancel} cancels`),
-			);
-		const info = hub.source.getRoleInfo(assigning.role);
-		const label = theme.style("accent strong", info.tag ?? info.name ?? assigning.role);
-		if (assigning.kind === "fallback") {
-			const verb = assigning.index === null ? "Adding fallback for" : "Replacing fallback of";
-			return cut(
-				`${theme.style("accent", ` ${verb} `)}${label}${theme.style("accent", ` — ${enter} picks the fallback model, ${cancel} cancels`)}`,
-			);
-		}
-		return cut(
-			`${theme.style("accent", " Assigning ")}${label}${theme.style("accent", ` — ${enter} assigns, ${cancel} cancels`)}`,
-		);
-	}
-	const entry = hub.activeEntry();
-	const scoped = hub.scoped ? " · --models scope" : "";
-	if (hub.configError && entry.kind !== "provider") return cut(theme.style("error", ` ${hub.configError}`));
-	let text: string;
-	switch (entry.kind) {
-		case "recent":
-			text = `Recently used models${scoped}`;
-			break;
-		case "roles":
-			text = "Model roles — f adds a retry fallback, cleared roles fall back to auto-selection";
-			break;
-		case "provider":
-			text = entry.locked
-				? `${entry.label} · not configured`
-				: hub.isRefreshing(entry.providerId)
-					? `${entry.label} · refreshing model list…`
-					: `${entry.label} · ${entry.annotation ?? "0"} models${scoped}`;
-			break;
-		default:
-			text = `All available models${scoped}`;
-	}
-	return cut(theme.style("muted", ` ${text}`));
+type StatusSession = AgentViewSession & StatusSessionExtras;
+
+type SessionFacts = Omit<
+	StatusFacts,
+	"context" | "compaction" | "tokensPerSecond" | "promptCache" | "jobs" | "jobGlance" | "speculation" | "slowModeLabel"
+>;
+
+/** One viewed session's active-processing meter. */
+interface ActiveMeter {
+	/** Completed active windows since the last reset. */
+	activeMs: number;
+	/** The open window's start; undefined while idle. */
+	since: number | undefined;
+	/** The session file the meter counts for. */
+	file: string | undefined;
 }
 
-/** A Roles-view row cut to `width`; the hover band fills it. */
-function finishRow(theme: Theme, line: string, width: number, hovered: boolean): string {
-	const out = truncate(line, width, theme.symbols.ellipsis);
-	return hovered ? theme.bg("selectedBg", padTo(out, width)) : out;
+/** Modes and badges the interactive mode pushes. */
+export interface StatusModes {
+	plan?: boolean;
+	goal?: { enabled: boolean; paused: boolean };
+	vibe?: boolean;
+	loop?: { state: "waiting" | "running" | "paused"; limit?: LoopLimitRuntime; condition?: LoopConditionConfig };
+	vim?: StatusFacts["vim"];
+	stream?: { viewers: number };
+	recording?: boolean;
+	pinned?: boolean;
+	subagentTreeCost?: number;
+	/** AI credits of the subagent tree, from the same roll-up as {@link subagentTreeCost}. */
+	subagentTreeAiu?: AiuTotals;
+	vibeWorkerTokenRate?: () => number | null;
 }
 
-/** The Roles view under the status row: role tabs, the rows window, the cycle line. */
-function rolesView(theme: Theme, hub: ModelHubState, width: number, rows: number): string[] {
-	const symbol = (key: string): string => theme.symbols.symbol(key);
-	const cut = (text: string): string => truncate(text, width, theme.symbols.ellipsis);
-	const { names, active } = hub.presets();
-	const presetKeys =
-		hub.browser.query.length > 0
-			? keyLabels(theme, ["ctrl+left", "ctrl+right"])
-			: `${keyLabels(theme, ["ctrl+left", "ctrl+right"])} · ${keyLabels(theme, ["p", "shift+p"])}`;
-	const preset =
-		names.length > 0
-			? `   ${theme.style("dim", "Preset:")} ${active ? theme.style("accent", active) : theme.style("muted", "custom")}  ${theme.style("dim", presetKeys)}`
-			: "";
-	const tabs = segmentTrack(
-		theme,
-		ROLE_TABS.map(tab => (tab === "kind" ? "kinds" : tab)),
-		Math.max(0, ROLE_TABS.indexOf(hub.roleTab)),
-	);
-	const lines = [
-		cut(
-			`${theme.style("dim", " Roles:")} ${tabs}  ${theme.style("dim", keyLabels(theme, ["alt+left", "alt+right"]))}${preset}`,
-		),
-	];
-	let tagWidth = 0;
-	for (const row of hub.rolesRows) {
-		if (row.kind !== "role") continue;
-		const info = hub.source.getRoleInfo(row.role);
-		tagWidth = Math.max(tagWidth, visibleWidth(info.tag ?? info.name ?? row.role));
-	}
-	const cycle = hub.cycleOrder();
-	const listFocused = hub.focus === "list";
-	const window = hub.rolesWindow();
-	for (let i = window.start; i < window.end; i++) {
-		const row = hub.rolesRows[i]!;
-		const selected = i === hub.roleIndex;
-		const hovered = i === hub.roleHover;
-		// The unfocused pane draws no cursor; the accent text still marks the row.
-		const cursor = selected && listFocused ? theme.style("accent", symbol("nav.cursor")) : " ";
-		switch (row.kind) {
-			case "separator":
-				lines.push(`   ${theme.style("border", "─".repeat(Math.max(1, width - 6)))}`);
-				continue;
-			case "newRole":
-			case "newFallback": {
-				const label = row.kind === "newRole" ? "+ New role…" : "+ New fallback…";
-				lines.push(
-					finishRow(theme, ` ${cursor} ${theme.style(selected ? "accent" : "dim", label)}`, width, hovered),
-				);
-				continue;
-			}
-			case "chainKey": {
-				const slash = row.role.lastIndexOf("/");
-				const tail = row.role.slice(slash + 1);
-				const key = `${theme.style("dim", row.role.slice(0, slash + 1))}${selected ? theme.style("accent", tail) : tail}`;
-				lines.push(
-					finishRow(theme, ` ${cursor} ${theme.style("dim", symbol("status.shadowed"))} ${key}`, width, hovered),
-				);
-				continue;
-			}
-			case "fallback": {
-				const branch = theme.style("dim", `${"".padEnd(tagWidth + 3)}↳`);
-				const selector = theme.style(selected ? "accent" : "muted", row.selector);
-				lines.push(finishRow(theme, ` ${cursor} ${branch} ${selector}`, width, hovered));
-				continue;
-			}
-			case "role":
-				break;
-		}
-		const info = hub.source.getRoleInfo(row.role);
-		const assignment = hub.roles[row.role];
-		const tag = (info.tag ?? info.name ?? row.role).padEnd(tagWidth);
-		let dot: string;
-		let tagStyled: string;
-		let value: string;
-		let level = "";
-		if (assignment && !assignment.autoSelected) {
-			const color = info.color ?? "muted";
-			dot = theme.fg(color, symbol("status.enabled"));
-			tagStyled = theme.fg(color, tag);
-			value = `${theme.style("dim", `${assignment.model.provider}/`)}${selected ? theme.style("accent", assignment.model.id) : assignment.model.id}`;
-			if (assignment.thinkingLevel !== ThinkingLevel.Inherit) {
-				const glyph = themeThinkingGlyph(theme, assignment.thinkingLevel);
-				const label = getConfiguredThinkingLevelMetadata(assignment.thinkingLevel).label;
-				level = theme.style("dim", glyph ? `${glyph} ${label}` : label);
-			}
-		} else {
-			dot = theme.style("dim", symbol("status.shadowed"));
-			tagStyled = theme.style("dim", tag);
-			value = theme.style("dim", assignment ? `auto → ${assignment.model.provider}/${assignment.model.id}` : "—");
-		}
-		// Quick-cycle stop (`↻ 2` = second stop of the ctrl+p cycle).
-		const stop = cycle.indexOf(row.role);
-		const right = [level, stop >= 0 ? theme.style("accent", `${symbol("icon.loop")} ${stop + 1}`) : ""]
-			.filter(part => part.length > 0)
-			.join("  ");
-		let line = ` ${cursor} ${dot} ${tagStyled}  ${value}`;
-		const rightWidth = visibleWidth(right);
-		const lineWidth = visibleWidth(line);
-		if (rightWidth > 0 && lineWidth + rightWidth + 2 <= width)
-			line = `${line}${" ".repeat(width - lineWidth - rightWidth - 1)}${right}`;
-		lines.push(finishRow(theme, line, width, hovered));
-	}
-	if (window.overflow) {
-		const parts: string[] = [];
-		if (window.start > 0) parts.push(`↑ ${window.start} more`);
-		if (hub.rolesRows.length > window.end) parts.push(`↓ ${hub.rolesRows.length - window.end} more`);
-		lines.push(cut(theme.style("dim", `   ${parts.join("   ")}`)));
-	}
-	while (lines.length < rows - 1) lines.push("");
-	if (rows >= 2) {
-		const cycleKey = keyLabel(theme, "ctrl+p");
-		if (cycle.length > 0) {
-			const selectedRow = hub.rolesRows[hub.roleIndex];
-			const role =
-				selectedRow && (selectedRow.kind === "role" || selectedRow.kind === "fallback") ? selectedRow.role : "";
-			lines[rows - 1] = cut(
-				`  ${theme.style("dim", `${cycleKey} cycle:`)} ${segmentTrack(theme, cycle, cycle.indexOf(role))}`,
-			);
-		} else lines[rows - 1] = cut(theme.style("dim", `  ${cycleKey} cycle is empty — press c on a role to add it`));
-	}
-	return lines.slice(0, rows);
+interface VcsSnapshot {
+	readonly cwd: string;
+	readonly branch: string | null;
+	readonly status: { staged: number; unstaged: number; untracked: number } | null;
+	readonly pr: { number: number; url: string } | null;
+	readonly worktree?: { projectName: string; worktreeName: string };
+	readonly activeRepoRoot?: string;
 }
 
-/** A signed-out provider's pane: how to sign in, the login row, its catalog. */
-function lockedView(theme: Theme, hub: ModelHubState, entry: SidebarEntry, width: number, rows: number): string[] {
-	const cut = (text: string): string => truncate(text, width, theme.symbols.ellipsis);
-	const lines = ["", cut(theme.style("warning", `  ${entry.label} has no credentials configured`)), ""];
-	const envVars = hub.envVarsOf(entry.providerId);
-	lines.push(
-		cut(
-			theme.style(
-				"muted",
-				envVars.length > 0
-					? `  Set ${envVars.join(" or ")} in your environment, or add a key in config.`
-					: "  Add an API key for this provider in config.",
-			),
-		),
-	);
-	if (entry.oauth)
-		lines.push(
-			cut(
-				theme.style(
-					"accent",
-					`  ${theme.symbols.symbol("nav.cursor")} Log in with OAuth (${keyLabel(theme, "enter")})`,
-				),
-			),
-		);
-	lines.push("");
-	const catalogCount = entry.catalogCount ?? 0;
-	if (catalogCount > 0) {
-		lines.push(cut(theme.style("dim", `  ${catalogCount} models in catalog:`)));
-		for (const model of hub.lockedCatalog(entry)) {
-			if (lines.length >= rows) break;
-			lines.push(cut(theme.style("dim", `    ${model.id}`)));
-		}
-	}
-	while (lines.length < rows) lines.push("");
-	return lines.slice(0, rows);
-}
+/** See the module docs. */
+export class SessionStatusLine implements StatusLineModel {
+	readonly #revision = signal(0);
+	readonly #streamRevision = signal(0);
+	readonly #toolRevision = signal(0);
+	/** Wall clock, advanced once a second while a segment shows time. */
+	readonly #clock = signal(Date.now());
+	readonly #saved: Signal<StatusLineSettings>;
+	readonly #preview = signal<Partial<StatusLineSettings> | undefined>(undefined);
+	readonly #hooks = signal<ReadonlyMap<string, string>>(new Map());
+	readonly #awaiting = signal(false);
+	readonly #collab = signal<CollabStatus | null>(null);
+	/** The running subagents the agents badge counts. */
+	readonly #subagents = signal<ReadonlySet<string>>(new Set());
+	readonly #modes = signal<StatusModes>({});
+	readonly #autoCompact = signal(true);
+	readonly #vcs = signal<VcsSnapshot | undefined>(undefined);
+	readonly #quota = signal<StatusFacts["quota"]>(undefined);
 
-/** The body pane: status row, then the active view. */
-function bodyRows(theme: Theme, hub: ModelHubState, width: number, rows: number): string[] {
-	const lines = [statusRow(theme, hub, width)];
-	const entry = hub.activeEntry();
-	if (hub.rolesView()) lines.push(...rolesView(theme, hub, width, rows - 1));
-	else if (hub.lockedView()) lines.push(...lockedView(theme, hub, entry, width, rows - 1));
-	else {
-		const kinds = segmentTrack(theme, MODEL_KIND_TABS, Math.max(0, MODEL_KIND_TABS.indexOf(hub.modelKindTab)));
-		lines.push(
-			truncate(
-				` ${theme.style("dim", "Kind:")} ${kinds}  ${theme.style("dim", keyLabels(theme, ["alt+left", "alt+right"]))}`,
-				width,
-				theme.symbols.ellipsis,
-			),
-		);
-		lines.push(
-			...modelBrowserRows(
-				theme,
-				hub.browser.view(key => theme.symbols.symbol(key)),
-				width,
-			),
-		);
-	}
-	while (lines.length < rows) lines.push("");
-	return lines.slice(0, rows);
-}
+	#session: StatusSession;
+	#focusedAgentId: string | undefined;
+	#unsubscribe: (() => void) | undefined;
+	#bumpQueued: "session" | "tool" | undefined;
+	#streamBump: NodeJS.Timeout | undefined;
+	#clockTimer: NodeJS.Timeout | undefined;
+	/**
+	 * Active-processing time per viewed session (a focused subagent's turns never feed main's): the
+	 * completed windows since the last reset and the open one's start. A session whose file changed in
+	 * place (`/resume`, `/move`, a fork) starts a fresh meter ({@link #meter}).
+	 */
+	readonly #meters = new WeakMap<AgentViewSession, ActiveMeter>();
+	/** The active model's next tariff change, and the wakeup repainting the cost at it. */
+	#pricingTimer: NodeJS.Timeout | undefined;
+	#pricingAt: number | undefined;
+	/** When the working state last changed (the brand's color fades across it). */
+	#brandEdgeAt: number | undefined;
+	/** Drops {@link #brandEdgeAt} once its fade is over. */
+	#brandFade: NodeJS.Timeout | undefined;
+	/** The git/jj facts are read again on the next paint; cleared when a read starts. */
+	#vcsStale = true;
+	/** When the last git/jj read started. */
+	#vcsReadAt = 0;
+	/** Additional delay after a sustained slow git status, measured from its completion. */
+	#gitStatusReadAfter = 0;
+	#gitStatusCwd: string | undefined;
+	/** Where HEAD was when the last git status started (see {@link headKey}). */
+	#gitStatusHead: string | undefined;
+	#gitStatusPrevElapsedMs = 0;
+	#gitStatusSlowLogged = false;
+	/** A read was skipped as too soon after the last one; paid by {@link #settleVcs}. */
+	#vcsOwed = false;
+	/** Pays an owed read once {@link VCS_READ_INTERVAL_MS} has passed. */
+	#vcsTimer: NodeJS.Timeout | undefined;
+	#vcsInFlight = false;
+	/** Whether the last git/jj read asked for the branch's pull request. */
+	#vcsReadWantsPr = false;
+	#vcsGeneration = 0;
+	/** The terminal reads and shows this session's checkout itself (Tern): no git/jj read and no `gh` here. */
+	#checkoutHomed = false;
+	readonly #defaultBranches = new Map<string, string>();
+	/** Pull request lookups by `cwd\0branch`, each kept for {@link PR_TTL_MS}. */
+	readonly #prs = new Map<string, { at: number; pr: { number: number; url: string } | null }>();
+	#usageKey = "";
+	#usageFetchedAt = 0;
+	/** Timestamp of the failed turn the last forced usage refresh answered. */
+	#usageFailedAt: number | undefined;
+	#usageInFlight = false;
+	#usageTimer: NodeJS.Timeout | undefined;
+	/** Fires {@link #usagePoll} one refresh interval after a fetch, so an idle session's quota stays current. */
+	#usagePollTimer: NodeJS.Timeout | undefined;
+	readonly #usagePoll = signal(0);
+	/** Bumped per usage fetch. */
+	#usageSequence = 0;
+	/** The newest fetch whose answer applied: an older fetch's late answer is dropped. */
+	#usageApplied = 0;
+	#onResetExpiryNotice: ((notice: string) => void) | undefined;
+	/** The last Codex weekly/saved-reset snapshot per account (provider + identity, not model). */
+	readonly #codexResetSnapshots = new Map<string, CodexResetUsageSnapshot>();
+	#onCodexResetFireworks: ((event: CodexResetFireworksEvent) => void) | undefined;
+	#onPullRequest: ((pr: { number: number; url: string } | undefined) => void) | undefined;
+	#lastPr: { number: number; url: string } | undefined;
+	#disposed = false;
+	readonly #live: Signal<boolean>;
+	/** The context shown until startup reads begin (the prepainted bar's prediction); dropped on a session switch. */
+	#startupContext: StatusContext | undefined;
 
-/** The footer's key hints for the current view. */
-export function footerHint(theme: Theme, hub: ModelHubState): string {
-	const enter = keyLabel(theme, "enter");
-	const cancel = bindingGlyph("tui.select.cancel", "escape", theme);
-	const upDown = selectNavGlyphs(theme);
-	const left = keyLabel(theme, "left");
-	const enterRight = keyLabels(theme, ["enter", "right"]);
-	const kind = keyLabels(theme, ["alt+left", "alt+right"]);
-	const strip = hub.strip;
-	if (strip) {
-		if (strip.kind === "name") {
-			if (strip.purpose === "compaction")
-				return `${enter} ${compactionConfirmPending(strip) ? "accept" : "set"} compaction point · ${cancel} cancel`;
-			if (strip.purpose === "preset") return `${enter} save preset · ${cancel} cancel`;
-			return `${enter} create + pick model · ${cancel} cancel`;
-		}
-		const choose = keyLabels(theme, ["left", "right"]);
-		if (strip.kind === "role") return `${choose} choose · ${enter} assign/clear · ${cancel} cancel`;
-		if (strip.kind === "scope") return `${choose} save scope · ${enter} choose · ${cancel} cancel`;
-		return `${choose} thinking level · ${enter} apply · ${cancel} keep`;
-	}
-	const assigning = hub.assigning;
-	if (assigning !== null) {
-		if (hub.focus === "scope")
-			return `${enterRight} models · ${upDown} providers · type to search · ${kind} kind · ${cancel} cancel`;
-		const browse = `${upDown} models · ${left} providers · type to search · ${kind} kind · ${cancel} cancel`;
-		const pick =
-			assigning.kind === "fallback"
-				? "pick fallback"
-				: assigning.kind === "fallbackKey"
-					? "pick the protected model"
-					: "assign";
-		return `${enter} ${pick} · ${browse}`;
-	}
-	const entry = hub.activeEntry();
-	if (entry.kind === "roles") {
-		const presets = hub.presets().names.length > 0;
-		if (hub.focus !== "list")
-			return `${upDown} providers · ${enterRight} roles · ${kind} tabs${presets ? ` · ${keyLabels(theme, ["ctrl+left", "ctrl+right"])} preset` : ""} · ${cancel} close`;
-		// A live query takes printable keys, so the letter commands rest.
-		if (hub.browser.query.length > 0)
-			return `${upDown} rows · ${enter} pick · type to search · ${left} providers · ${cancel} close`;
-		const row = hub.rolesRows[hub.roleIndex];
-		const compaction = hub.callbacks.onCompactionPointChange && hub.roleRowModel() ? " · k compaction limit" : "";
-		if (row?.kind === "fallback") {
-			const thinking = hub.resolveFallbackEntry(row.role, row.chainIndex) ? " · t thinking" : "";
-			return `${upDown} rows · ${enter} replace · f add another · x remove${thinking}${compaction} · [/] reorder · ${left} providers`;
-		}
-		if (row?.kind === "chainKey")
-			return `${upDown} rows · ${keyLabels(theme, ["enter", "f"])} add fallback · x clear chain · ${left} providers`;
-		if (row?.kind === "newFallback")
-			return `${upDown} rows · ${enter} new model/provider fallback chain · ${left} providers`;
-		const thinking = row?.kind === "role" && hub.roleThinkingTarget(row.role) ? " · t thinking" : "";
-		const save = hub.callbacks.onSavePreset ? " · s save preset" : "";
-		const switchPreset = presets ? ` · ${keyLabels(theme, ["p", "shift+p"])} preset` : "";
-		return `${upDown} rows · ${enter} pick · f fallback · x clear${thinking}${compaction} · c cycle · [/] reorder · n new${save}${switchPreset}`;
-	}
-	if (entry.kind === "provider" && entry.locked)
-		return entry.oauth
-			? `${enter} log in · ${upDown} providers · ${cancel} close`
-			: `${upDown} providers · ${cancel} close`;
-	const refresh = entry.kind === "provider" ? ` · ${keyLabel(theme, "f5")} refresh` : "";
-	if (hub.focus === "scope")
-		return `${enterRight} models · ${upDown} providers · type to search · ${kind} kind${refresh} · ${cancel} close`;
-	return `${enter} assign roles · ${upDown} models · ${left} providers · type to search · ${kind} kind${refresh} · ${cancel} close`;
-}
+	readonly settings: Accessor<StatusLineSettings> = computed(() => ({ ...this.#saved(), ...this.#preview() }));
+	/** Segment ids the bar renders: a built-in preset's lists, not the stored custom ones (#20911). */
+	readonly #segments = computed(() => {
+		const { leftSegments, rightSegments } = effectiveStatusSettings(this.settings());
+		return [...leftSegments, ...rightSegments];
+	});
 
-/** The open strip's footer row (and its chips' columns). */
-export function stripRow(
-	theme: Theme,
-	hub: ModelHubState,
-	strip: StripState,
-	width: number,
-): { row: string; ranges: HubChipRange[] } {
-	if (strip.kind === "name") {
-		const label =
-			strip.purpose === "compaction"
-				? `${strip.model.id} limit:`
-				: strip.purpose === "preset"
-					? "Preset name:"
-					: "New role name:";
-		// A compaction point is a few characters: a narrow field leaves room for its notice.
-		const max = strip.purpose === "compaction" ? 10 : 32;
-		const fieldWidth = Math.max(8, Math.min(max, width - visibleWidth(label) - 24));
-		const field = padTo(caretField(theme, "> ", strip.field.text, strip.field.cursor, fieldWidth), fieldWidth);
-		const notice = strip.purpose === "compaction" ? compactionNotice(hub, strip) : nameNotice(strip);
-		const hint = theme.style(notice.style, notice.text);
+	readonly #sessionFacts = computed(() => this.#buildSessionFacts());
+	readonly #context = computed((previous: StatusFacts["context"] | undefined) => this.#readContext(previous));
+	readonly #jobs = computed((previous: Pick<StatusFacts, "jobs" | "jobGlance"> | undefined) => {
+		this.#revision();
+		this.#toolRevision();
+		const subagents = this.#subagents();
+		let jobs = 0;
+		for (const job of this.#session.getAsyncJobSnapshot({ recentLimit: 0 })?.running ?? []) {
+			if (job.type !== "task" || job.agentId === undefined || !subagents.has(job.agentId)) jobs++;
+		}
+		const jobGlance = jobs > 0 ? latestJobWidget(this.#session.getRunningJobWidgets?.() ?? [])?.view : undefined;
+		return previous?.jobs === jobs && previous.jobGlance === jobGlance
+			? previous
+			: { jobs, ...(jobGlance ? { jobGlance } : {}) };
+	});
+	// A long tool wait can cross a quota TTL or the active account's usage-limit reset.
+	readonly #accountLabel = computed(() => {
+		this.#sessionFacts();
+		this.#toolRevision();
+		this.#usagePoll();
+		const session = this.#session;
+		const model = session.state.model ?? session.model;
+		const last = session.state.messages.at(-1);
+		const failedAt = last?.role === "assistant" && last.stopReason === "error" ? last.timestamp : undefined;
+		if (this.#live()) this.#syncUsage(model?.provider, model?.id, failedAt);
+		return session.getAnthropicSlowModeLabel();
+	});
+	readonly #speculation = computed(() => {
+		this.#revision();
+		this.#toolRevision();
+		return this.#session.compactionSpeculation;
+	});
+	readonly #rate = computed(() => {
+		this.#revision();
+		this.#streamRevision();
+		this.#toolRevision();
+		this.#clock();
+		return this.#tokensPerSecond(this.#modes());
+	});
+
+	/** The composer's live meter, independent of whether any status-bar segment changed. */
+	readonly composerRate = computed(() => {
+		this.#revision();
+		this.#streamRevision();
+		this.#clock();
+		const rate = this.#session.tokenRate.rate();
+		return rate === null ? undefined : Math.round(rate * 10) / 10;
+	});
+	// Compaction boundaries depend on capacity, not on the growing token count.
+	readonly #contextWindow = computed(() => this.#context().window);
+	readonly #boundaries = computed(() => {
+		if (!this.#sessionFacts().autoCompact) return null;
+		const contextWindow = this.#contextWindow();
+		const session = this.#session;
+		return contextWindow > 0
+			? statusLineHost.computeCompactionBoundaries(session, contextWindow, session.state.model ?? session.model)
+			: null;
+	});
+
+	readonly facts: Accessor<StatusFacts> = computed(() => {
+		const sessionFacts = this.#sessionFacts();
+		const context = this.#context();
+		const boundaries = this.#boundaries();
+		const slowModeLabel = this.#accountLabel();
 		return {
-			row: truncate(`${theme.style("accent", label)} ${field} ${hint}`, width, theme.symbols.ellipsis),
-			ranges: [],
+			...sessionFacts,
+			context,
+			...(boundaries ? { compaction: boundaries } : {}),
+			...this.#jobs(),
+			...(slowModeLabel ? { slowModeLabel } : {}),
+			speculation: this.#speculation(),
+			tokensPerSecond: this.#rate(),
+			...(this.#segments().includes("cache")
+				? { promptCache: this.#session.getPromptCacheStatus?.(sessionFacts.now, context.tokens) }
+				: {}),
+		};
+	});
+
+	constructor(session: AgentViewSession, options?: { deferStartupReads?: boolean; startupContext?: StatusContext }) {
+		this.#session = session;
+		this.#live = signal(!options?.deferStartupReads);
+		this.#startupContext = options?.startupContext;
+		this.#saved = signal(statusLineHost.getSettings());
+		this.#attach(session);
+		this.#syncClock();
+	}
+
+	/** Start reading context, checkout and account usage once startup can spare the event loop. */
+	finishStartup(): void {
+		this.#live.set(true);
+	}
+
+	/** Called with the first PR the active branch resolves to (terminal title). */
+	set onPullRequest(handler: ((pr: { number: number; url: string } | undefined) => void) | undefined) {
+		this.#onPullRequest = handler;
+	}
+
+	/** Called with a warning about saved usage resets about to expire. */
+	set onResetExpiryNotice(handler: ((notice: string) => void) | undefined) {
+		this.#onResetExpiryNotice = handler;
+	}
+
+	/** Called when a Codex usage refresh shows a weekly reset arriving early or a saved reset banked. */
+	set onCodexResetFireworks(handler: ((event: CodexResetFireworksEvent) => void) | undefined) {
+		this.#onCodexResetFireworks = handler;
+	}
+
+	refresh(): void {
+		clearTimeout(this.#streamBump);
+		this.#streamBump = undefined;
+		this.#revision.set(this.#revision.peek() + 1);
+	}
+
+	/** A job widget or the running job roster changed independently of the conversation. */
+	refreshJobs(): void {
+		this.#queueBump("tool");
+	}
+
+	refreshVcs(): void {
+		this.#markVcsStale();
+		// No run follows a user command to yield: settle now.
+		this.#settleVcs();
+		this.refresh();
+	}
+
+	/**
+	 * Follow whether the terminal reads and shows this session's checkout
+	 * itself (Tern's `checkout` event). While it does, git/jj and the branch's
+	 * pull request are read from it, so none is read here and the title's pull
+	 * request is released; turning it off reads again.
+	 */
+	setCheckoutHomed(homed: boolean): void {
+		if (homed === this.#checkoutHomed) return;
+		this.#checkoutHomed = homed;
+		this.#vcsGeneration++;
+		this.#vcs.set(undefined);
+		this.#lastPr = undefined;
+		this.#onPullRequest?.(undefined);
+		this.refresh();
+	}
+
+	/** Zero the viewed session's active time; a running window is dropped too (its end then finds the meter idle). */
+	resetActiveTime(): void {
+		const meter = this.#meter();
+		if (meter.activeMs === 0 && meter.since === undefined) return;
+		meter.activeMs = 0;
+		meter.since = undefined;
+		this.#syncClock();
+		this.refresh();
+	}
+
+	markActivityStart(): void {
+		const meter = this.#meter();
+		if (meter.since !== undefined) return;
+		meter.since = Date.now();
+		this.#setBrandEdge(meter.since);
+		this.#syncClock();
+		this.refresh();
+	}
+
+	markActivityEnd(): void {
+		const meter = this.#meter();
+		if (meter.since === undefined) return;
+		meter.activeMs += Math.max(0, Date.now() - meter.since);
+		meter.since = undefined;
+		this.#setBrandEdge(Date.now());
+		this.#syncClock();
+		this.refresh();
+	}
+
+	/**
+	 * Mark the working-state edge and forget it once its fade is over. While a
+	 * stale edge stands the bar keeps reading the terminal clock to ease the
+	 * brand's color, which makes the renderer tick and repaint every frame for
+	 * the rest of the session; dropping it after {@link BRAND_FADE_MS} leaves
+	 * the same final color and stops the idle repaints.
+	 */
+	#setBrandEdge(at: number): void {
+		this.#brandEdgeAt = at;
+		clearTimeout(this.#brandFade);
+		this.#brandFade = setTimeout(() => {
+			this.#brandFade = undefined;
+			if (this.#disposed) return;
+			this.#brandEdgeAt = undefined;
+			this.refresh();
+		}, BRAND_FADE_MS);
+		this.#brandFade.unref?.();
+	}
+
+	/** The viewed session's active time at `now`, the open window included. */
+	activeMs(now = Date.now()): number {
+		const meter = this.#meter();
+		return meter.activeMs + (meter.since === undefined ? 0 : Math.max(0, now - meter.since));
+	}
+
+	#meter(): ActiveMeter {
+		const session = this.#session;
+		const file = session.sessionFile;
+		let meter = this.#meters.get(session);
+		if (!meter || (file !== undefined && meter.file !== undefined && meter.file !== file)) {
+			// An open window outlives a file change while the run goes on (a fork or `/wt` during a background
+			// wait), counted from this first read on the new file; its clock already ticks. A closed one
+			// stays closed: a run starting on the new file opens it.
+			const open = meter?.since !== undefined && session.runStartedAt !== undefined;
+			meter = { activeMs: 0, since: open ? Date.now() : undefined, file };
+			this.#meters.set(session, meter);
+		}
+		meter.file = file;
+		return meter;
+	}
+
+	setHookStatus(key: string, text: string | undefined): void {
+		const next = new Map(this.#hooks.peek());
+		if (text === undefined) next.delete(key);
+		else next.set(key, text);
+		this.#hooks.set(next);
+	}
+
+	setAwaitingAnswer(awaiting: boolean): void {
+		this.#awaiting.set(awaiting);
+	}
+
+	setCollabStatus(status: CollabStatus | null): void {
+		this.#collab.set(status);
+	}
+
+	setRunningSubagents(agentIds: readonly string[]): boolean {
+		const current = this.#subagents.peek();
+		if (current.size === agentIds.length && agentIds.every(id => current.has(id))) return false;
+		this.#subagents.set(new Set(agentIds));
+		return true;
+	}
+
+	/** Running subagents the badge counts. */
+	get subagentCount(): number {
+		return this.#subagents.peek().size;
+	}
+
+	setSession(session: AgentViewSession, focusedAgentId?: string): void {
+		this.#focusedAgentId = focusedAgentId;
+		if (session !== this.#session) {
+			this.#session = session;
+			this.#startupContext = undefined;
+			this.#attach(session);
+		}
+		this.refresh();
+	}
+
+	previewSettings(settings: Partial<StatusLineSettings> | undefined): void {
+		this.#preview.set(settings);
+		if (settings === undefined) this.#saved.set(statusLineHost.getSettings());
+		this.#syncClock();
+	}
+
+	/** Re-read the saved `statusLine.*` settings (after a settings change). */
+	reloadSettings(): void {
+		this.#saved.set(statusLineHost.getSettings());
+		this.#syncClock();
+	}
+
+	/** Merge mode and badge facts the app owns. */
+	setModes(update: Partial<StatusModes>): void {
+		this.#modes.set({ ...this.#modes.peek(), ...update });
+	}
+
+	setAutoCompactEnabled(enabled: boolean): void {
+		this.#autoCompact.set(enabled);
+	}
+
+	/** The cwd or child-repository policy changed: discard facts and reads for the old checkout. */
+	invalidateVcs(): void {
+		this.#vcsGeneration++;
+		this.#vcs.set(undefined);
+		this.#vcsStale = true;
+		this.#gitStatusReadAfter = 0;
+		this.#gitStatusPrevElapsedMs = 0;
+		if (this.#lastPr) {
+			this.#lastPr = undefined;
+			this.#onPullRequest?.(undefined);
+		}
+		this.refresh();
+	}
+
+	/** Context tokens and window as the bar shows them (the collab host broadcasts these). */
+	contextBreakdown(): { usedTokens: number; contextWindow: number } {
+		const usage = this.#session.getContextUsage();
+		return {
+			usedTokens: usage?.tokens ?? 0,
+			contextWindow: usage?.contextWindow ?? this.#session.model?.contextWindow ?? 0,
 		};
 	}
-	let prefix: string;
-	if (strip.kind === "role") prefix = `${theme.style("accent", strip.item.id)}${theme.style("dim", " →")} `;
-	else {
-		const info = hub.source.getRoleInfo(strip.role ?? "");
-		prefix = `${theme.fg(info.color ?? "muted", (info.tag ?? strip.role ?? "").toLowerCase())}${theme.style("dim", ` · ${strip.item.id} →`)} `;
+
+	dispose(): void {
+		this.#disposed = true;
+		this.#unsubscribe?.();
+		this.#unsubscribe = undefined;
+		clearTimeout(this.#streamBump);
+		clearInterval(this.#clockTimer);
+		clearTimeout(this.#usageTimer);
+		clearTimeout(this.#usagePollTimer);
+		clearTimeout(this.#pricingTimer);
+		clearTimeout(this.#brandFade);
+		clearTimeout(this.#vcsTimer);
 	}
-	const symbol = (key: string): string => theme.symbols.symbol(key);
-	const chips = strip.chips.map(chip => spansText(theme, hub.chipSpans(chip, symbol)));
-	const start = hubChipWindowStart(
-		chips.map(chip => visibleWidth(` ${chip} `)),
-		strip.index,
-		Math.max(1, width - visibleWidth(prefix)),
-	);
-	return hubChipRow(theme, width, prefix, chips, strip.index, start);
-}
 
-/** The compaction field's note: the last error, a pending warning, the host's preview, else the input syntax. */
-export function compactionNotice(
-	hub: ModelHubState,
-	strip: Extract<StripState, { purpose: "compaction" }>,
-): { text: string; style: "error" | "warning" | "dim" } {
-	if (strip.error) return { text: strip.error, style: "error" };
-	if (strip.confirm && compactionConfirmPending(strip)) return { text: strip.confirm.message, style: "warning" };
-	const value = strip.field.text;
-	if (value.trim().length > 0) {
-		const preview = hub.callbacks.previewCompactionPoint?.(strip.model, value);
-		if (preview) return { text: preview, style: "dim" };
+	/** Wake at the shown cost's next time-based tariff change (peak/off-peak), idle or not, to repaint it. */
+	#syncPricingTimer(cost: ModelCost | undefined, now: number): void {
+		const at = cost?.timeBased && !this.#disposed ? getNextTimeBasedPricingTransition(cost, now) : undefined;
+		if (at === this.#pricingAt) return;
+		clearTimeout(this.#pricingTimer);
+		this.#pricingTimer = undefined;
+		this.#pricingAt = at;
+		if (at === undefined) return;
+		this.#pricingTimer = setTimeout(
+			() => {
+				this.#pricingTimer = undefined;
+				this.#pricingAt = undefined;
+				if (!this.#disposed) this.#clock.set(Date.now());
+			},
+			Math.max(0, at - now),
+		);
+		this.#pricingTimer.unref?.();
 	}
-	return { text: COMPACTION_INPUT_HINT, style: "dim" };
-}
 
-/** A role or preset name field's note: why the last name was refused, else the naming rule. */
-export function nameNotice(strip: Extract<StripState, { purpose: "role" | "preset" }>): {
-	text: string;
-	style: "error" | "dim";
-} {
-	return strip.error ? { text: strip.error, style: "error" } : { text: NAME_INPUT_HINT, style: "dim" };
-}
-
-function paintHub(node: UiNode, cx: PaintContext) {
-	const theme = cx.theme;
-	const width = cx.width;
-	const hub = hubOf(node);
-	hub.version();
-	const rows = hub.contentRows();
-	const { sidebar, body } = hubGeometry(width, hub.entries);
-	const side = hubSidebarRows(
-		theme,
-		hub.entries,
-		sidebar,
-		rows,
-		{ activeId: hub.activeEntryId, focused: hub.focus === "scope", scroll: hub.sidebarScroll() },
-		(entry, index) => sidebarStyle(cx, hub, entry, index),
-	);
-	const pane = bodyRows(theme, hub, body, rows);
-	const strip = hub.strip;
-	const footer = strip
-		? stripRow(theme, hub, strip, width - 4).row
-		: truncate(theme.style("dim", footerHint(theme, hub)), width - 4, theme.symbols.ellipsis);
-	const out = hubFrameRows(theme, width, "Models", side, pane, footer, sidebar);
-	const hits: Hit[] = [{ row: 0, col: 0, width, height: out.length, node }];
-	return { rows: out, hits };
-}
-
-defineRolePainter("picker", "omp.model-hub", paintHub);
-
-defineRoleWidget("picker", "omp.model-hub", {
-	mouse(node, mouse, at, _cx, hit) {
-		const hub = hubOf(node);
-		const strip = hub.strip;
-		hub.routeMouse({ row: at.row, col: at.col, button: mouse.button, action: mouse.action }, hit.width, col => {
-			if (!strip || strip.kind === "name") return undefined;
-			const { ranges } = stripRow(currentTheme(), hub, strip, hit.width - 4);
-			return ranges.find(range => col >= range.start && col < range.end)?.index;
+	#attach(session: AgentViewSession): void {
+		this.#unsubscribe?.();
+		const unsubscribeEvents = session.subscribe(event => {
+			// Every delta would rebuild the facts (account, context usage, compaction) hundreds of times a second.
+			if (event.type === "message_update") {
+				this.#queueStreamBump();
+				return;
+			}
+			if (event.type === "tool_execution_update" || event.type === "tool_stream_update") {
+				this.#queueBump("tool");
+				return;
+			}
+			if (event.type === "agent_start" || event.type === "turn_end") this.#markVcsStale();
+			else if (event.type === "agent_end") this.#settleVcs();
+			this.#queueBump("session");
 		});
-		return true;
-	},
-});
+		// A run can settle before its agent_end is dispatched, or be abandoned without one.
+		const unsubscribeRunState = session.subscribeRunState(state => {
+			if (state === "idle") this.markActivityEnd();
+		});
+		this.#unsubscribe = () => {
+			unsubscribeRunState();
+			unsubscribeEvents();
+		};
+		this.#quota.set(undefined);
+		this.#usageKey = "";
+	}
+
+	/** A full session refresh also covers tool progress in the same event burst. */
+	#queueBump(kind: "session" | "tool"): void {
+		if (this.#bumpQueued) {
+			if (kind === "session") this.#bumpQueued = kind;
+			return;
+		}
+		this.#bumpQueued = kind;
+		queueMicrotask(() => {
+			const queued = this.#bumpQueued;
+			this.#bumpQueued = undefined;
+			if (this.#disposed) return;
+			if (queued === "tool") this.#toolRevision.set(this.#toolRevision.peek() + 1);
+			else this.refresh();
+		});
+	}
+
+	/** Refresh once {@link STREAM_REFRESH_MS} after a streaming delta, whatever arrives meanwhile. */
+	#queueStreamBump(): void {
+		if (this.#streamBump) return;
+		this.#streamBump = setTimeout(() => {
+			this.#streamBump = undefined;
+			this.#streamRevision.set(this.#streamRevision.peek() + 1);
+		}, STREAM_REFRESH_MS);
+		this.#streamBump.unref?.();
+	}
+
+	/** Tick the wall clock once a second while a segment shows time or a turn's active window is open. */
+	#syncClock(): void {
+		const segments = this.#segments();
+		const needs =
+			segments.includes("time") ||
+			(segments.includes("time_spent") && this.#meter().since !== undefined) ||
+			this.#modes.peek().loop?.limit?.kind === "duration";
+		if (needs && !this.#clockTimer) {
+			this.#clockTimer = setInterval(() => this.#clock.set(Date.now()), 1_000);
+			this.#clockTimer.unref?.();
+		} else if (!needs && this.#clockTimer) {
+			clearInterval(this.#clockTimer);
+			this.#clockTimer = undefined;
+		}
+	}
+
+	#readContext(previous: StatusFacts["context"] | undefined): StatusFacts["context"] {
+		// Also re-read on full refreshes: a settings edit may change live tool metadata.
+		this.#sessionFacts();
+		this.#streamRevision();
+		const session = this.#session;
+		const model = session.state.model ?? session.model;
+		const live = this.#live();
+		const usage = live ? session.getContextUsage() : undefined;
+		let contextWindow = usage?.contextWindow ?? model?.contextWindow ?? 0;
+		let tokens = usage?.tokens ?? 0;
+		let percent: number | null =
+			!live || usage?.percent === null || contextWindow === 0 ? null : (tokens / contextWindow) * 100;
+		const collab = this.#collab();
+		// Until startup reads begin, the prepainted bar's prediction stands in: the handoff keeps its meter.
+		const predicted = live ? undefined : this.#startupContext;
+		if (predicted) ({ tokens, window: contextWindow, percent } = predicted);
+		const override = collab?.stateOverride?.contextUsage;
+		if (override) {
+			contextWindow = override.contextWindow || contextWindow;
+			tokens = override.tokens ?? tokens;
+			percent = override.percent ?? percent;
+		}
+		const compactions = session.sessionManager.getCompactionCount();
+		return previous?.tokens === tokens &&
+			previous.window === contextWindow &&
+			previous.percent === percent &&
+			(previous.compactions ?? 0) === compactions
+			? previous
+			: { tokens, window: contextWindow, percent, ...(compactions > 0 ? { compactions } : {}) };
+	}
+
+	#buildSessionFacts(): SessionFacts {
+		this.#revision();
+		const now = this.#clock();
+		const session = this.#session;
+		const modes = this.#modes();
+		const model = session.state.model ?? session.model;
+		const segments = this.#segments();
+		const stats = session.sessionManager.getUsageStatistics();
+		const collab = this.#collab();
+		const autoCompact = this.#autoCompact();
+
+		const advisorOverview = session.getAdvisorStatusOverview?.();
+		const advisorStatuses = advisorOverview?.configured ? advisorOverview.advisors.map(a => a.status) : [];
+		const advisorCost = session.getAdvisorCost();
+		// Own calls plus the subagent tree, pushed with its dollars so the tree is summed once.
+		const aiu = sessionAiu(
+			{ nano: stats.aiuNano ?? 0, unknownCalls: stats.aiuUnknownCalls ?? 0 },
+			this.#focusedAgentId === undefined ? modes.subagentTreeAiu : undefined,
+		);
+		const vcsFacts = this.#vcsFacts(segments);
+		const goal = modes.goal ? session.getGoalModeState()?.goal : undefined;
+		const thinkingLevel = session.state.thinkingLevel;
+		const sessionManager = session.sessionManager;
+		const forkBaseline = sessionManager.getForkBaseline();
+		const subagents = this.#subagents();
+		const turnStartedAt = this.#meter().since;
+		const activeMs = this.activeMs(now);
+		this.#syncPricingTimer(segments.includes("cost") ? model?.cost : undefined, now);
+		const fastTier =
+			model && session.isFastModeActive()
+				? session.effectiveServiceTier(model) === "ultrafast"
+					? "ultrafast"
+					: "priority"
+				: undefined;
+
+		return {
+			...(model ? { model: statusModel(model) } : {}),
+			...(thinkingLevel ? { thinkingLevel } : {}),
+			...(session.isAutoThinking ? { autoThinking: true } : {}),
+			...(session.isAutoThinking && session.autoResolvedThinkingLevel()
+				? { autoResolvedLevel: session.autoResolvedThinkingLevel() }
+				: {}),
+			...(fastTier ? { fastTier } : {}),
+			...(advisorStatuses.length > 0
+				? {
+						advisor: {
+							status: advisorStatuses.includes("error")
+								? "error"
+								: advisorStatuses.includes("quota_exhausted")
+									? "quota_exhausted"
+									: advisorStatuses.includes("running")
+										? "running"
+										: "idle",
+							yielded: advisorOverview!.advisors.every(a => a.yielded),
+						},
+					}
+				: {}),
+			...(sessionManager.getSessionName() ? { sessionName: sessionManager.getSessionName() } : {}),
+			sessionId: sessionManager.getSessionId(),
+			...(modes.pinned ? { pinned: true } : {}),
+			...(this.#focusedAgentId ? { focusedAgentId: this.#focusedAgentId } : {}),
+			...(getActiveProfile() ? { profile: getActiveProfile() } : {}),
+			usage: {
+				input: stats.input,
+				output: stats.output,
+				cacheRead: stats.cacheRead,
+				cacheWrite: stats.cacheWrite,
+				orchestrationInput: stats.orchestrationInput,
+				orchestrationOutput: stats.orchestrationOutput,
+				premiumRequests: stats.premiumRequests,
+				cost: stats.cost,
+				subagentCost: stats.subagentCost,
+				...(aiu ? { aiu } : {}),
+			},
+			usingSubscription: model ? session.modelRegistry.isUsingSubscription(model) : false,
+			...(this.#focusedAgentId === undefined && modes.subagentTreeCost
+				? { subagentTreeCost: modes.subagentTreeCost }
+				: {}),
+			...(this.#focusedAgentId === undefined && forkBaseline ? { forkBaseline } : {}),
+			...(advisorCost
+				? { advisorCost: { cost: advisorCost, usingSubscription: session.isAdvisorUsingSubscription() } }
+				: {}),
+			...(model?.cost ? { pricingPeriod: getTimeBasedPricingPeriod(model.cost, now) } : {}),
+			autoCompact,
+			cwd: getProjectDir(),
+			home: os.homedir(),
+			...vcsFacts,
+			...(segments.includes("hostname") ? { hostname: (shortHostname ??= os.hostname().split(".")[0]) } : {}),
+			now,
+			...(modes.plan ? { plan: true } : {}),
+			...(session.getPrewalkState() ? { prewalk: true } : {}),
+			...(modes.goal
+				? {
+						goal: {
+							...modes.goal,
+							...(goal ? { status: goal.status, tokensUsed: goal.tokensUsed } : {}),
+							...(goal?.tokenBudget !== undefined ? { tokenBudget: goal.tokenBudget } : {}),
+							showBudget: statusLineHost.goalStatusInFooter(session),
+						},
+					}
+				: {}),
+			...(modes.vibe ? { vibe: true } : {}),
+			...(modes.loop ? { loop: modes.loop } : {}),
+			...(modes.vim ? { vim: modes.vim } : {}),
+			...(collab ? { collab: { role: collab.role, participantCount: collab.participantCount } } : {}),
+			...(modes.stream ? { stream: modes.stream } : {}),
+			...(modes.recording ? { recording: true } : {}),
+			subagents: subagents.size,
+			activeMs,
+			...(turnStartedAt !== undefined ? { turnStartedAt } : {}),
+			...(this.#brandEdgeAt !== undefined ? { brandEdgeAt: this.#brandEdgeAt } : {}),
+			...(this.#awaiting() ? { awaitingAnswer: true } : {}),
+			...(this.#focusedAgentId === undefined ? { treePosition: this.#treePosition() } : {}),
+			...(this.#quota() ? { quota: this.#quota() } : {}),
+			hooks: [...this.#hooks()].sort(([a], [b]) => a.localeCompare(b)).map(([, text]) => text),
+		};
+	}
+
+	/**
+	 * The `tree` segment's position; only the main session's tree has one. A session read from its newest compaction on
+	 * shows none until its older entries are read: the deepest fork can lie before the cut, and a render reads no
+	 * history.
+	 */
+	#treePosition(): StatusFacts["treePosition"] {
+		const manager = this.#session.sessionManager as {
+			getTreePosition?(): StatusFacts["treePosition"];
+			isHistoryLoaded?(): boolean;
+		};
+		if (manager.isHistoryLoaded?.() === false) return undefined;
+		return manager.getTreePosition?.();
+	}
+
+	#tokensPerSecond(modes: StatusModes): number | null {
+		const vibe = modes.vibe ? modes.vibeWorkerTokenRate?.() : null;
+		if (vibe !== null && vibe !== undefined) return vibe;
+		return statusLineHost.calculateTokensPerSecond(this.#session.messages, this.#session.isStreaming === true);
+	}
+
+	// ─── VCS ────────────────────────────────────────────────────────────────
+
+	/** Git facts for the bar when a git segment shows; starts a refresh when the cached ones are stale. */
+	#vcsFacts(segments: readonly string[]): Pick<StatusFacts, "git" | "worktree" | "activeRepoRoot"> {
+		// Tern reads and shows the checkout itself: nothing to read here.
+		if (!this.#live() || this.#checkoutHomed) return {};
+		const wantsGit = segments.includes("git") || segments.includes("pr");
+		const wantsPath = segments.includes("path");
+		if (!statusLineHost.gitEnabled() || (!wantsGit && !wantsPath)) return {};
+		const snapshot = this.#vcs();
+		const cwd = getProjectDir();
+		const wantsPr = segments.includes("pr");
+		// A preset switch can newly show `pr`: the cached snapshot was read without it.
+		// Read again now — the rate-limited stale path would leave the segment empty for seconds.
+		if (snapshot && snapshot.cwd === cwd && wantsPr && !this.#vcsReadWantsPr && !this.#vcsInFlight) {
+			void this.#readVcs(cwd, true);
+		}
+		if (!this.#vcsInFlight && (this.#vcsStale || snapshot?.cwd !== cwd)) {
+			void this.#readVcs(cwd, wantsPr);
+		}
+		if (!snapshot || snapshot.cwd !== cwd) return {};
+		return {
+			...(wantsGit ? { git: { branch: snapshot.branch, status: snapshot.status, pr: snapshot.pr } } : {}),
+			...(snapshot.worktree ? { worktree: snapshot.worktree } : {}),
+			...(snapshot.activeRepoRoot ? { activeRepoRoot: snapshot.activeRepoRoot } : {}),
+		};
+	}
+
+	/**
+	 * A checkout or commit since the last git status made the branch and counts shown wrong: drop the
+	 * slow-status delay, so that it no longer holds the next status back.
+	 */
+	#dropDelayIfHeadMoved(): void {
+		const cwd = this.#gitStatusCwd;
+		if (cwd === undefined || Date.now() >= this.#gitStatusReadAfter) return;
+		try {
+			const head = headKey((vcs.repoForDisplay(cwd) ?? vcs.repo(cwd))?.asGit()?.headSync());
+			if (head === undefined || head === this.#gitStatusHead) return;
+		} catch (error) {
+			throw error;
+		}
+		this.#gitStatusReadAfter = 0;
+		if (!this.#vcsTimer) return;
+		clearTimeout(this.#vcsTimer);
+		this.#vcsTimer = undefined;
+		this.#settleVcs();
+	}
+
+	/** Whether a slow git status holds the next read back beyond {@link VCS_READ_INTERVAL_MS}; a fast one's delay ends within it. */
+	#slowStatusHoldsBack(): boolean {
+		return this.#gitStatusReadAfter > this.#vcsReadAt + VCS_READ_INTERVAL_MS;
+	}
+
+	/** The repository may have changed: read again on the next paint, or owe the read when the last one started too recently. */
+	#markVcsStale(): void {
+		if (this.#slowStatusHoldsBack()) this.#dropDelayIfHeadMoved();
+		if (Date.now() >= Math.max(this.#vcsReadAt + VCS_READ_INTERVAL_MS, this.#gitStatusReadAfter)) {
+			this.#vcsStale = true;
+		} else this.#vcsOwed = true;
+	}
+
+	/** Nothing will mark the facts stale for a while (the run yielded): pay an owed read once the interval has passed. */
+	#settleVcs(): void {
+		if (!this.#vcsOwed || this.#vcsTimer || this.#disposed) return;
+		this.#vcsTimer = setTimeout(
+			() => {
+				this.#vcsTimer = undefined;
+				if (Date.now() < this.#gitStatusReadAfter) {
+					this.#settleVcs();
+					return;
+				}
+				if (this.#disposed) return;
+				this.#vcsStale = true;
+				this.refresh();
+			},
+			Math.max(0, Math.max(this.#vcsReadAt + VCS_READ_INTERVAL_MS, this.#gitStatusReadAfter) - Date.now()),
+		);
+		this.#vcsTimer.unref?.();
+	}
+
+	async #readVcs(cwd: string, wantsPr: boolean): Promise<void> {
+		const previousReadAt = this.#vcsReadAt;
+		const owed = this.#vcsOwed || this.#vcsStale;
+		const settling = this.#vcsTimer !== undefined || this.#vcsStale;
+		this.#vcsInFlight = true;
+		this.#vcsStale = false;
+		this.#vcsReadAt = Date.now();
+		this.#vcsOwed = false;
+		this.#vcsReadWantsPr = wantsPr;
+		clearTimeout(this.#vcsTimer);
+		this.#vcsTimer = undefined;
+		const generation = this.#vcsGeneration;
+		let next: VcsSnapshot | undefined;
+		try {
+			this.#dropDelayIfHeadMoved();
+			const active = statusLineHost.resolveActiveRepo(cwd);
+			const gitCwd = active?.repoRoot ?? cwd;
+			const repository = vcs.repoForDisplay(gitCwd) ?? vcs.repo(gitCwd);
+			const git = repository?.asGit();
+			const cached = git && this.#gitStatusCwd === gitCwd ? this.#vcs.peek() : undefined;
+			const reuseStatus = cached?.cwd === cwd && Date.now() < this.#gitStatusReadAfter;
+			// A newly visible PR can resolve now without repeating a slow status or clearing an owed refresh.
+			if (reuseStatus) {
+				this.#vcsReadAt = previousReadAt;
+				this.#vcsOwed = owed;
+				if (settling) this.#settleVcs();
+			}
+			if (!repository) {
+				next = { cwd, branch: null, status: null, pr: null };
+			} else {
+				const headBranch = (head: VcsHeadState | undefined) =>
+					head?.kind === "ref" ? (head.branch ?? head.refName ?? "HEAD") : head ? "detached" : null;
+				const head = git?.headSync();
+				const branch = git ? headBranch(head) : ((await repository.label()) ?? null);
+				// A colocated jj repository shows its own label; pull requests follow the git branch beneath it.
+				const operational = git ?? vcs.repo(gitCwd)?.asGit();
+				const prBranch = git ? branch : operational ? headBranch(operational.headSync()) : null;
+				if (this.#gitStatusCwd !== gitCwd) {
+					this.#gitStatusCwd = gitCwd;
+					this.#gitStatusPrevElapsedMs = 0;
+					this.#gitStatusReadAfter = 0;
+					this.#gitStatusSlowLogged = false;
+				}
+				let status = reuseStatus ? cached.status : null;
+				if (!reuseStatus) {
+					const at = headKey(head);
+					// A checkout rewrites the index, so what a status costs has likely changed: measure it anew.
+					if (at !== this.#gitStatusHead) this.#gitStatusPrevElapsedMs = 0;
+					this.#gitStatusHead = at;
+					const startedAt = Date.now();
+					status = (await repository.statusSummary().catch(() => null)) ?? null;
+					const elapsedMs = Date.now() - startedAt;
+					if (git && !this.#disposed && generation === this.#vcsGeneration) {
+						const sustainedMs = Math.min(elapsedMs, this.#gitStatusPrevElapsedMs);
+						this.#gitStatusPrevElapsedMs = elapsedMs;
+						this.#gitStatusReadAfter = Date.now() + sustainedMs * GIT_STATUS_BACKOFF_FACTOR;
+						if (this.#slowStatusHoldsBack()) this.#dropDelayIfHeadMoved();
+						if (elapsedMs >= GIT_STATUS_SLOW_LOG_MS && !this.#gitStatusSlowLogged) {
+							this.#gitStatusSlowLogged = true;
+							logger.warn("status-line.git-status-slow", {
+								cwd: gitCwd,
+								elapsedMs,
+								nextRefreshMs: Math.max(
+									0,
+									Math.max(this.#vcsReadAt + VCS_READ_INTERVAL_MS, this.#gitStatusReadAfter) - Date.now(),
+								),
+							});
+						}
+					}
+				}
+				const worktree = linkedWorktreeNames(git?.linkedWorktree());
+				// The default branch has no pull request of its own: no lookup for it.
+				const pr =
+					wantsPr && prBranch && prBranch !== "detached" && prBranch !== (await this.#defaultBranch(gitCwd))
+						? await this.#lookupPr(gitCwd, prBranch)
+						: null;
+				next = {
+					cwd,
+					branch,
+					status: status && { staged: status.staged, unstaged: status.unstaged, untracked: status.untracked },
+					pr,
+					...(worktree ? { worktree } : {}),
+					...(active ? { activeRepoRoot: active.relativeRepoRoot } : {}),
+				};
+			}
+		} catch {
+			next = { cwd, branch: null, status: null, pr: null };
+		} finally {
+			this.#vcsInFlight = false;
+		}
+		if (this.#disposed) return;
+		if (this.#vcsStale && Date.now() < this.#gitStatusReadAfter) {
+			this.#vcsStale = false;
+			this.#vcsOwed = true;
+			this.#settleVcs();
+		}
+		// Invalidated while this read ran (a turn ended, the cwd moved): read again.
+		if (this.#vcsStale) this.refresh();
+		if (generation !== this.#vcsGeneration) return;
+		const previous = this.#vcs.peek();
+		if (JSON.stringify(previous) !== JSON.stringify(next)) this.#vcs.set(next);
+		const pr = next.pr ?? undefined;
+		if (pr?.url !== this.#lastPr?.url) {
+			this.#lastPr = pr;
+			this.#onPullRequest?.(pr);
+		}
+	}
+
+	/** The repository's default branch (`main` until resolved), cached per directory. */
+	async #defaultBranch(cwd: string): Promise<string> {
+		let branch = this.#defaultBranches.get(cwd);
+		if (branch === undefined) {
+			branch =
+				(await vcs
+					.git(cwd)
+					?.defaultBranch()
+					.catch(() => undefined)) ?? "main";
+			this.#defaultBranches.set(cwd, branch);
+		}
+		return branch;
+	}
+
+	async #lookupPr(cwd: string, branch: string): Promise<{ number: number; url: string } | null> {
+		const key = `${cwd}\0${branch}`;
+		const cached = this.#prs.get(key);
+		if (cached && Date.now() - cached.at < PR_TTL_MS) return cached.pr;
+		const entry: { at: number; pr: { number: number; url: string } | null } = { at: Date.now(), pr: null };
+		this.#prs.set(key, entry);
+		try {
+			const result = await statusLineHost.lookupPullRequest(cwd);
+			if (result.exitCode !== 0) return null;
+			const parsed = JSON.parse(result.stdout) as { number?: unknown; url?: unknown };
+			entry.pr =
+				typeof parsed.number === "number" && typeof parsed.url === "string"
+					? { number: parsed.number, url: parsed.url }
+					: null;
+			return entry.pr;
+		} catch {
+			return null;
+		}
+	}
+
+	// ─── Usage quota ────────────────────────────────────────────────────────
+
+	/** Compare the account's Codex snapshot with the previous refresh's; a celebration-worthy change fires the handler. */
+	#noteCodexResets(reports: readonly UsageReport[], context: Parameters<typeof quotaFromReports>[1]): void {
+		const snapshot = codexResetSnapshot(reports, context.identity);
+		if (!snapshot) return;
+		const account = `${context.provider}\0${JSON.stringify(context.identity ?? {})}`;
+		const previous = this.#codexResetSnapshots.get(account);
+		this.#codexResetSnapshots.set(account, snapshot);
+		if (!previous || !statusLineHost.codexResetFireworksEnabled()) return;
+		const event = detectCodexResetFireworks(previous, snapshot);
+		if (event) this.#onCodexResetFireworks?.(event);
+	}
+
+	#syncUsage(provider: string | undefined, modelId: string | undefined, failedAt: number | undefined): void {
+		const session = this.#session;
+		if (this.#disposed || !provider || !statusLineHost.canFetchUsageReports(session)) return;
+		const identity = statusLineHost.activeAccount(session, provider);
+		const key = [provider, modelId ?? "", JSON.stringify(identity ?? {})].join("\0");
+		if (key !== this.#usageKey) {
+			this.#usageKey = key;
+			this.#usageFetchedAt = 0;
+			if (this.#quota.peek() !== undefined) queueMicrotask(() => this.#quota.set(undefined));
+		}
+		// A failed turn may have just recorded a usage limit (a retry-after block): refresh now, not at the TTL.
+		if (failedAt !== undefined && failedAt !== this.#usageFailedAt) {
+			this.#usageFailedAt = failedAt;
+			this.#usageFetchedAt = 0;
+		}
+		const ttl = statusLineHost.usageRefreshIntervalMs() ?? USAGE_TTL_MS;
+		if (this.#usageInFlight || (this.#usageFetchedAt > 0 && Date.now() - this.#usageFetchedAt < ttl)) return;
+		this.#usageInFlight = true;
+		this.#usageTimer = setTimeout(
+			() => void this.#fetchUsage(session, key, { provider, modelId, identity }),
+			USAGE_START_DELAY_MS,
+		);
+		this.#usageTimer.unref?.();
+	}
+
+	async #fetchUsage(
+		session: StatusSession,
+		key: string,
+		context: Parameters<typeof quotaFromReports>[1],
+	): Promise<void> {
+		const sequence = ++this.#usageSequence;
+		const controller = new AbortController();
+		// At the deadline the next refresh may run; a late answer still applies unless a newer one did.
+		// A fetch for a superseded key frees the slot but leaves the new key's TTL unstarted.
+		const release = (): void => {
+			if (this.#usageSequence !== sequence || !this.#usageInFlight) return;
+			this.#usageInFlight = false;
+			if (this.#usageKey === key) this.#usageFetchedAt = Date.now();
+		};
+		const deadline = setTimeout(() => {
+			controller.abort();
+			release();
+		}, USAGE_TIMEOUT_MS);
+		deadline.unref?.();
+		try {
+			const reports = await statusLineHost.fetchUsageReports(session, controller.signal);
+			if (this.#disposed || this.#session !== session || this.#usageKey !== key) return;
+			if (sequence < this.#usageApplied) return;
+			this.#usageApplied = sequence;
+			this.#quota.set(quotaFromReports(reports, context, statusLineHost, Date.now()));
+			if (this.#focusedAgentId === undefined && Array.isArray(reports) && this.#onResetExpiryNotice) {
+				const notice = statusLineHost.resetExpiryNotice?.(session, reports, Date.now());
+				if (notice) this.#onResetExpiryNotice(notice);
+			}
+			if (context.provider === "openai-codex" && Array.isArray(reports)) this.#noteCodexResets(reports, context);
+		} catch {
+			// A failed fetch keeps the last quota; the TTL retries.
+		} finally {
+			clearTimeout(deadline);
+			release();
+			const interval = statusLineHost.usageRefreshIntervalMs();
+			if (interval !== null && !this.#disposed) {
+				clearTimeout(this.#usagePollTimer);
+				this.#usagePollTimer = setTimeout(() => this.#usagePoll.set(this.#usagePoll.peek() + 1), interval);
+				this.#usagePollTimer.unref?.();
+			}
+		}
+	}
+}

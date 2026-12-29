@@ -821,8 +821,7 @@ export class SessionStatusLine implements StatusLineModel {
 
 	/**
 	 * A checkout or commit since the last git status made the branch and counts shown wrong: drop the
-	 * slow-status delay, so the next read waits only for {@link VCS_READ_INTERVAL_MS}. The cost sample
-	 * goes too: a checkout rewrites the index, so what a status costs has likely changed.
+	 * slow-status delay, so that it no longer holds the next status back.
 	 */
 	#dropDelayIfHeadMoved(): void {
 		const cwd = this.#gitStatusCwd;
@@ -830,15 +829,19 @@ export class SessionStatusLine implements StatusLineModel {
 		try {
 			const head = headKey((vcs.repoForDisplay(cwd) ?? vcs.repo(cwd))?.asGit()?.headSync());
 			if (head === undefined || head === this.#gitStatusHead) return;
-		} catch (error) {
-			throw error;
+		} catch {
+			return;
 		}
 		this.#gitStatusReadAfter = 0;
-		this.#gitStatusPrevElapsedMs = 0;
 		if (!this.#vcsTimer) return;
 		clearTimeout(this.#vcsTimer);
 		this.#vcsTimer = undefined;
 		this.#settleVcs();
+	}
+
+	/** Whether a slow git status holds the next read back beyond {@link VCS_READ_INTERVAL_MS}; a fast one's delay ends within it. */
+	#slowStatusHoldsBack(): boolean {
+		return this.#gitStatusReadAfter > this.#vcsReadAt + VCS_READ_INTERVAL_MS;
 	}
 
 	/** The repository may have changed: read again on the next paint, or owe the read when the last one started too recently. */
@@ -913,7 +916,10 @@ export class SessionStatusLine implements StatusLineModel {
 				}
 				let status = reuseStatus ? cached.status : null;
 				if (!reuseStatus) {
-					this.#gitStatusHead = headKey(head);
+					const at = headKey(head);
+					// A checkout rewrites the index, so what a status costs has likely changed: measure it anew.
+					if (at !== this.#gitStatusHead) this.#gitStatusPrevElapsedMs = 0;
+					this.#gitStatusHead = at;
 					const startedAt = Date.now();
 					status = (await repository.statusSummary().catch(() => null)) ?? null;
 					const elapsedMs = Date.now() - startedAt;
@@ -921,7 +927,7 @@ export class SessionStatusLine implements StatusLineModel {
 						const sustainedMs = Math.min(elapsedMs, this.#gitStatusPrevElapsedMs);
 						this.#gitStatusPrevElapsedMs = elapsedMs;
 						this.#gitStatusReadAfter = Date.now() + sustainedMs * GIT_STATUS_BACKOFF_FACTOR;
-						this.#dropDelayIfHeadMoved();
+						if (this.#slowStatusHoldsBack()) this.#dropDelayIfHeadMoved();
 						if (elapsedMs >= GIT_STATUS_SLOW_LOG_MS && !this.#gitStatusSlowLogged) {
 							this.#gitStatusSlowLogged = true;
 							logger.warn("status-line.git-status-slow", {

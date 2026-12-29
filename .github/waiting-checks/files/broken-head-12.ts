@@ -16,6 +16,6 @@ export interface McpConnectingTerm {
 defineRolePainter("row", "omp.mcp.connecting", (node, cx) => {
 	const { label = "" } = termOf<McpConnectingTerm>(node);
 	const paddingX = terminalPaddingX(1);
-	const text = cx.theme.fg("muted", `${spinnerFrame(cx) || "|"} ${label}`);
-	return { rows: wrap(text, Math.max(1, cx.width - paddingX * 2)).map(row => row) };
+	const text = cx.theme.fg("muted", `${cx.theme.symbols.spinnerFrames[Math.floor(cx.now() / 80) % cx.theme.symbols.spinnerFrames.length]} ${label}`);
+	return { rows: wrap(text, Math.max(1, cx.width - paddingX * 2)).map(row => " ".repeat(paddingX) + row) };
 });
