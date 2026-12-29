@@ -295,7 +295,14 @@ def other_values(exe):
         if kind == "boolean":
             values[key] = not value
         elif kind == "number":
-            values[key] = (value or 0) + 1
+            # The first other number the program takes: some keys want 0 to 1, some a least value.
+            tries = [(value or 0) + 1, (value or 0) + 100, (value or 0) / 2 + 0.1, 0.5]
+            choice = next((n for n in tries if omp(home, "config", "set", key, str(n), exe=exe)[0] == 0 and listing(home, exe=exe)[0]), None)
+            if choice is None:
+                skipped.append(key)
+            else:
+                values[key] = choice
+            omp(home, "config", "reset", key, exe=exe)
         elif kind == "enum":
             code, out, err = omp(home, "config", "set", key, "__none__", exe=exe)
             valid = re.search(r"Valid values: (.+)", out + err)
@@ -308,9 +315,31 @@ def other_values(exe):
             values[key] = "ct-text"
         elif kind == "array":
             values[key] = ["ct-one"]
+        elif key in RECORDS:
+            values[key] = RECORDS[key]
         else:
             skipped.append(key)
     return plain, values, skipped
+
+
+# One entry for each setting that holds a map.
+RECORDS = {
+    "modelRoles": {"default": "anthropic/claude-opus-5-5", "smol": "anthropic/claude-sonnet-5-5:low"},
+    "modelTags": {"ct": {"name": "CT", "color": "red"}},
+    "providers.maxInFlightRequests": {"anthropic": 3},
+    "retry.fallbackChains": {"anthropic/claude-opus-5-5": ["anthropic/claude-opus-5:xhigh"]},
+    "compaction.modelThresholds": {"anthropic/*": "f367000"},
+    "hindsight.retainMetadata": {"ct": "one"},
+    "edit.modelVariants": {"anthropic/*": "replace"},
+    "tools.approval": {"bash": "prompt"},
+    "eval.envPassthrough": {"names": ["CT_ONE"], "prefixes": ["CT_"]},
+    "task.agentSoftRequestBudget": {"scout": 7},
+    "task.agentModelOverrides": {"scout": ["anthropic/claude-sonnet-5-5"]},
+    "task.agentServiceTierOverrides": {"scout": "priority"},
+    "task.agentCompactionThresholdOverrides": {"scout": 120000},
+    "task.agentPrewalk": {"scout": True},
+    "task.agentAdvisor": {"scout": True},
+}
 
 
 def nested(flat_values):
@@ -338,13 +367,19 @@ def roundtrip():
     # Each chunk of keys is its own profile: a value that a program refuses, or a disabled provider, spoils no other key.
     keys, size = sorted(values), 60
     lost, new_reads, refused, moved, broken = {}, {}, [], 0, []
-    for at in range(0, len(keys), size):
-        chunk = {k: values[k] for k in keys[at:at + size]}
+    chunks = [keys[at:at + size] for at in range(0, len(keys), size)]
+    at = -1
+    while chunks:
+        part, at = chunks.pop(0), at + 1
+        chunk = {k: values[k] for k in part}
         home = home_for(f"roundtrip-{at}", config=nested(chunk))
         file = home / ".omp" / "agent" / "config.yml"
         before, err = listing(home, exe=OTHER)
         if not before:
-            broken.append([at, err[:300]])
+            if len(part) == 1:
+                broken.append([part[0], values[part[0]], err[-300:]])
+            else:
+                chunks += [part[:len(part) // 2], part[len(part) // 2:]]
             continue
         before = flat(before)
         refused += [k for k in chunk if before.get(k) != chunk[k]]
@@ -355,7 +390,7 @@ def roundtrip():
         (RES / f"roundtrip-{at}-after.yml").write_text(file.read_text())
         after, err = listing(home, exe=OTHER)
         if not after:
-            broken.append([at, err[:300]])
+            broken.append([part, "published fails after the new one saved", err[-300:]])
             continue
         lost.update(differ(before, flat(after)))
         fresh = home_for(f"roundtrip-new-{at}", config=nested(chunk))
