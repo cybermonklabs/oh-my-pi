@@ -826,7 +826,14 @@ export class InputController {
 		const km = this.ctx.keybindings;
 		const actions: [Keybinding, () => void][] = [
 			["app.plan.toggle", () => void this.ctx.handlePlanModeCommand()],
-			["app.session.new", () => void this.ctx.handleNewCommand()],
+			[
+				"app.session.new",
+				() => {
+					void this.ctx.handleNewCommand().catch((error: unknown) => {
+						this.ctx.showError(error instanceof Error ? error.message : String(error));
+					});
+				},
+			],
 			["app.session.tree", () => void this.ctx.showTreeSelector()],
 			["app.session.fork", () => void this.ctx.showUserMessageSelector()],
 			["app.session.resume", () => this.ctx.showSessionSelector()],
