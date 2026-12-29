@@ -70,16 +70,61 @@ while [ "$d" != / ]; do dirs="$(stat -c '%a %u:%g %n' "$d")${dirs:+; $dirs}" d=$
 # text match on the list accepted partial output, malformed output and another program printing
 # the same list.
 probe=$(cd "$(dirname "$0")" && pwd)/reach-probe.py
-built=$(sha256sum "$bin" | cut -d' ' -f1)
+# The digest is taken before anything runs. A sha256sum that fails, or an answer that is not 64
+# hex digits, leaves it empty, and the probe refuses an empty expected digest instead of reading
+# "reaches" for whatever file sits at this path.
+built=$(sha256sum "$bin" 2>/dev/null | cut -d' ' -f1) || built=
+case $built in *[!0-9a-f]* | "") built= ;; esac
+[ "${#built}" -eq 64 ] || built=
 ns=$("${as[@]}" unshare --user --map-root-user python3 "$probe" "$bin" "$built" 2>&1 | tr '\n' ' ')
+# A refusal is a result, not a log line: unreached carries it into every unit record this leg
+# writes, so sc.py reads those units UNKNOWN and the row with them. It used to be printed here
+# and dropped, and the row read as if the binary had been attested.
+unreached=()
 case $ns in
-	"reaches "* | "does not reach "*) echo "REACH $who: root of a user namespace $ns; directories: $dirs" ;;
+	"reaches "*) echo "REACH $who: root of a user namespace $ns; directories: $dirs" ;;
+	"does not reach "*)
+		echo "REACH $who: root of a user namespace $ns; directories: $dirs"
+		unreached=(--unreached "${ns#does not reach }")
+		echo "::warning::the REACH probe did not reach the binary: ${ns#does not reach }"
+		;;
 	*)
 		echo "REACH $who: UNKNOWN, no user namespace to read the path in: $ns; directories: $dirs"
 		echo "::error::the REACH probe could not make a user namespace: $ns"
 		exit 1
 		;;
 esac
+# What the probe's change test can see here: a write moves st_ctime_ns on this kernel, and no user
+# call puts it back, so an edit made and reverted while the binary runs still shows. Measured in
+# this sandbox, on gVisor's own filesystem, not read from a document.
+echo "CTIME $who (gVisor runsc): $("${as[@]}" python3 -c '
+import os, tempfile
+d = tempfile.mkdtemp()
+p = os.path.join(d, "ctime-probe")
+open(p, "wb").write(b"first\n")
+a = os.stat(p)
+open(p, "r+b").write(b"secnd")
+b = os.stat(p)
+open(p, "r+b").write(b"first")
+c = os.stat(p)
+print(f"a write moves ctime: {b.st_ctime_ns != a.st_ctime_ns}; the revert moves it again: "
+      f"{c.st_ctime_ns != b.st_ctime_ns}; same size either way: {a.st_size == c.st_size}; "
+      f"{a.st_ctime_ns} {b.st_ctime_ns} {c.st_ctime_ns}")
+# Does this kernel run a descriptor with execveat(AT_EMPTY_PATH) (os.execve of an fd)? If it
+# does, the probe can drop the by-name route here. /bin/true answers for the kernel, not for
+# obash, and the child says so by its exit alone.
+e = os.open("/bin/true", os.O_RDONLY)
+pid = os.fork()
+if pid == 0:
+    try:
+        os.execve(e, ["/bin/true"], {})
+    except OSError as x:
+        os._exit(60 if x.errno else 61)
+    os._exit(62)
+_, status = os.waitpid(pid, 0)
+code = os.waitstatus_to_exitcode(status)
+print("execveat on a descriptor: " + ("yes" if code == 0 else "no, exit " + str(code)))
+' 2>&1)"
 # The sticky-directory FIFO (host.sh's): mode 0666, uid 65534, in a 1777 directory of root's. The
 # test that opens it reads fs.protected_fifos first, which gVisor does not have, so it checks nothing
 # here (known-failures.txt lists its skip for the gVisor rows).
@@ -123,7 +168,7 @@ if [ "$part" = set ]; then
 		run_bin "$log" "$SC_BIN_BOUND" "${threads[@]}"
 		rc=$?
 		secs=$(python3 -c "import time; print(f'{time.time() - $s:.1f}')")
-		python3 "$tool/sc.py" libtest "$log" "$rc" "$secs" "gv-set-$who" "$ident" "$who" > "$res/$safe.json"
+		python3 "$tool/sc.py" libtest "$log" "$rc" "$secs" "gv-set-$who" "$ident" "$who" "${unreached[@]}" > "$res/$safe.json"
 		echo "BIN $ident $who exit=$rc ${secs}s $(python3 -c 'import json,sys; r=json.load(open(sys.argv[1])); print(r["status"], "passed", r["passed"], "failed", r["failed"], r["note"])' "$res/$safe.json")"
 		mapfile -t flaky < <(python3 "$tool/sc.py" flaky-failed "$res/$safe.json" "$tool/known-failures.txt")
 		for try in 1 2; do
