@@ -43,8 +43,9 @@ one() { # <row> <unit> <dir> <bound seconds> <bun test args...>
 	python3 "$tool/sc.py" bun "$junit" "$log" "$rc" "$secs" "$row" "$unit" > "$SC/res/$safe.json"
 	echo "BUN $row $unit exit=$rc ${secs}s $(grep -E '^Ran [0-9]+ tests? across' "$log" | tail -n 1)"
 	grep -E '^\(fail\)' "$log" | head -n 40 || true
-	local flaky left
-	mapfile -t flaky < <(python3 "$tool/sc.py" flaky-failed "$SC/res/$safe.json" "$known")
+	local flaky left flaky_read
+	flaky_read=$(python3 "$tool/sc.py" flaky-failed "$SC/res/$safe.json" "$known") || { echo "::error::sc.py flaky-failed could not read $known (above), so which failures of $unit to retry is not known"; exit 1; }
+	mapfile -t flaky < <(printf '%s' "$flaky_read")
 	for try in 1 2; do
 		[ "${#flaky[@]}" -gt 0 ] || break
 		rj=$SC/res/logs/$safe.retry$try.xml
