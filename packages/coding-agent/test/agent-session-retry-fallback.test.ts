@@ -4940,7 +4940,7 @@ describe("AgentSession retry fallback", () => {
 
 		await turn(session, "Fast refuses every request");
 
-		expect(requested).toEqual(row.expected);
+		expect(requested).toEqual([...row.expected]);
 	});
 
 	it("sends no over-window request when a run returns to a smaller-window requested model in the auto-continue path", async () => {
