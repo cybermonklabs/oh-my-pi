@@ -2606,7 +2606,7 @@ export class Composer {
 		if (disabled) return;
 		const refused = this.#refusedSubmit;
 		this.#refusedSubmit = undefined;
-		if (sendRefused && refused === this.#revision && !this.expandedText().trim().includes("\n")) this.submit();
+		if (sendRefused && refused === this.#revision && !this.expandedText().includes("\n")) this.submit();
 	}
 
 	/** The app's status facts in the native composer. */

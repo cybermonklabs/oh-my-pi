@@ -629,19 +629,22 @@ describe("startup prepaint frame", () => {
 		expect(mode.composer.text()).toBe("alpha beta");
 	});
 
-	it("keeps a pasted text of several lines in the composer when an Enter behind it was refused", async () => {
-		const lease = await prepaint();
-		const { mode, session } = await adopt(lease);
-		const prompt = vi.spyOn(session, "prompt").mockResolvedValue(true);
-		term.paste("alpha\nbeta");
-		term.press("enter");
-		// The start keeps a paste, and the keys behind it, for the mode: both are in before it takes them.
-		await term.settle();
-		await mode.init({ suppressWelcomeIntro: true });
-		await term.settle();
-		expect(prompt).not.toHaveBeenCalled();
-		expect(mode.composer.expandedText()).toBe("alpha\nbeta");
-	});
+	it.each(["alpha\nbeta", "\nalpha\n", "alpha\n"])(
+		"keeps the pasted %j in the composer when an Enter behind it was refused",
+		async text => {
+			const lease = await prepaint();
+			const { mode, session } = await adopt(lease);
+			const prompt = vi.spyOn(session, "prompt").mockResolvedValue(true);
+			term.paste(text);
+			term.press("enter");
+			// The start keeps a paste, and the keys behind it, for the mode: both are in before it takes them.
+			await term.settle();
+			await mode.init({ suppressWelcomeIntro: true });
+			await term.settle();
+			expect(prompt).not.toHaveBeenCalled();
+			expect(mode.composer.expandedText()).toBe(text);
+		},
+	);
 
 	it("accepts input while the initial CLI prompt's first turn is still running", async () => {
 		const lease = await prepaint();
