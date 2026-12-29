@@ -916,7 +916,7 @@ fn recv_fd(sock: RawFd) -> Received {
 	let mut control = Control { bytes: [0; FD_SPACE] };
 	let mut msg = message(&mut iov, &mut control);
 	// SAFETY: `msg` describes `iov` and `control`, live and writable.
-	if unsafe { receive(sock, &mut msg, libc::MSG_PEEK | libc::MSG_CMSG_CLOEXEC) } <= 0 {
+	if unsafe { receive(sock, &mut msg, libc::MSG_CMSG_CLOEXEC) } <= 0 {
 		return Received::End;
 	}
 	let listener = listener_of(&msg);
@@ -927,9 +927,6 @@ fn recv_fd(sock: RawFd) -> Received {
 	msg.msg_controllen = 0;
 	// A message that cannot be taken would be looked at again and again.
 	// SAFETY: `msg` describes `iov` alone now, live and writable.
-	if unsafe { receive(sock, &mut msg, 0) } <= 0 {
-		return Received::End;
-	}
 	listener.map_or(Received::Nothing(byte[0]), Received::Listener)
 }
 
