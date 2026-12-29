@@ -6,8 +6,10 @@ name: small losses tester, restore
 # subagent asks the model (pg-cut: when the second relaunch record leaves omp), run 3 (`omp --restore`) shows which
 # subagents are relaunched. Trees: green (e02821018319), red (the same with the commit's change to restore.ts taken
 # out), published (the release binary). Sessions in files, or in a PostgreSQL of this job through a proxy. Run
-# 52439773238 ran the modes file, pg-none, pg-all, pg-rec with three subagents; this matrix adds the cut in the record
-# window (pg-cut) and six subagents (-n6). Gates nothing.
+# 52439773238 ran the modes file, pg-none, pg-all, pg-rec with three subagents; 52442195830 the cut in the record
+# window (pg-cut) and six subagents (-n6). This matrix looks for why run 3 relaunches only 0 or 1 of 3 with sessions
+# in files on every tree: omp processes and file locks between run 2's kill and run 3, run 3 started at once and 30 s
+# later (file-d30), pg-none beside them. Gates nothing.
 on:
   push:
     branches: [infra-8609/small-losses-tester]
@@ -36,7 +38,7 @@ jobs:
       fail-fast: false
       matrix:
         tree: [green, red, published]
-        mode: [pg-cut, pg-all-n6, file-n6]
+        mode: [file, file-d30, pg-none]
     runs-on: ubuntu-24.04
     timeout-minutes: 70
     services:
@@ -67,6 +69,9 @@ jobs:
       - name: bun and the program (${{ matrix.tree }})
         run: bash tool/.github/slt/restore/prepare.sh "${{ matrix.tree }}"
       - name: three runs per round (${{ matrix.mode }})
+        env:
+          ROUNDS: "3"
+          RUN3_WAIT_MS: "60000"
         run: bash tool/.github/slt/restore/run.sh "${{ matrix.tree }}" "${{ matrix.mode }}"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ always() }}

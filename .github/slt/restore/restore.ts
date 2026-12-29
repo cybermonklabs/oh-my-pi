@@ -14,20 +14,28 @@
 //                 reaches the database): the window between the first record and the later ones
 //       a suffix -n<k> sets the number of subagents to k
 // The proxy logs, in every pg mode, each write that carries a relaunch record (time, connection, how many records).
-// env: OMP_CMD (JSON argv prefix of omp), RUNS, ROUNDS (3), N (3), PG_URL (pg modes), DELAY_ALL_MS (250), DELAY_REC_MS (4000)
+// env: OMP_CMD (JSON argv prefix of omp), RUNS, ROUNDS (3), N (3), PG_URL (pg modes), DELAY_ALL_MS (250), DELAY_REC_MS (4000),
+//      RUN3_WAIT_MS (240000: how long run 3 waits for every subagent)
+// a suffix -d<s> waits s seconds between run 2's kill and run 3. Between them the processes still alive that run omp
+// and the file locks held under the round are recorded; run 3's parent requests keep their last messages (`tail`), and
+// omp's own log files are copied to round-<k>/keep/ (the home itself is not in the artifact).
 import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import * as net from "node:net";
 import * as path from "node:path";
 import { SQL } from "bun";
 
 const [label, modeArg] = process.argv.slice(2);
-const mode = (modeArg ?? "").replace(/-n\d+$/, "");
-if (!label || !["file", "pg-none", "pg-all", "pg-rec", "pg-cut"].includes(mode)) throw new Error("usage: restore.ts <label> <file|pg-none|pg-all|pg-rec|pg-cut>[-n<k>]");
+/** The number of a mode suffix -<k><digits> (-n6, -d30), wherever it stands after the mode. */
+const suffix = (k: string) => new RegExp(`-${k}(\\d+)(?=-|$)`).exec(modeArg ?? "")?.[1];
+const mode = (modeArg ?? "").replace(/(-[nd]\d+)+$/, "");
+if (!label || !["file", "pg-none", "pg-all", "pg-rec", "pg-cut"].includes(mode)) throw new Error("usage: restore.ts <label> <file|pg-none|pg-all|pg-rec|pg-cut>[-n<k>][-d<s>]");
 const CMD: string[] = JSON.parse(process.env.OMP_CMD ?? "[]");
 if (CMD.length === 0) throw new Error("OMP_CMD not set");
 const RUNS = process.env.RUNS ?? "runs";
 const ROUNDS = Number(process.env.ROUNDS ?? 3);
-const N = Number(/-n(\d+)$/.exec(modeArg ?? "")?.[1] ?? process.env.N ?? 3);
+const N = Number(suffix("n") ?? process.env.N ?? 3);
+const RUN3_DELAY = Number(suffix("d") ?? 0) * 1000;
+const RUN3_WAIT = Number(process.env.RUN3_WAIT_MS ?? 240_000);
 const PG_URL = process.env.PG_URL ?? "";
 const DELAY_ALL = Number(process.env.DELAY_ALL_MS ?? 250);
 const DELAY_REC = Number(process.env.DELAY_REC_MS ?? 4000);
@@ -54,6 +62,8 @@ interface Req {
 	msgs: number;
 	taskProps?: string[];
 	answered: string;
+	/** Run 3's parent requests: their last messages, as sent (the end of the JSON, at most 8000 characters). */
+	tail?: string;
 }
 const reqs: Req[] = [];
 let phase = "idle";
@@ -138,6 +148,7 @@ const server = Bun.serve({
 			msgs: msgs.length,
 			taskProps: taskTool ? Object.keys(taskTool.input_schema?.properties ?? {}) : undefined,
 			answered: "",
+			tail: kind === "parent" && phase.endsWith("-run3") ? JSON.stringify(msgs.slice(-4)).slice(-8000) : undefined,
 		};
 		const usage = { input_tokens: 10, output_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 };
 		const start = { type: "message_start", message: { id: `m${no}`, type: "message", role: "assistant", model: body.model, content: [], stop_reason: null, stop_sequence: null, usage } };
@@ -413,6 +424,37 @@ function restoreLogLines(home: string): string[] {
 	return out;
 }
 
+/** Processes alive now that run the program under test (not this script), as `ps` lists them; first line: how many it saw. */
+function ompProcesses(): string[] {
+	const res = Bun.spawnSync(["ps", "-eo", "pid,ppid,pgid,sid,stat,etimes,args"]);
+	const lines = res.stdout.toString().split("\n").filter(Boolean);
+	if (res.exitCode !== 0 || lines.length < 2) return [`UNKNOWN: ps exit ${res.exitCode}, ${lines.length} lines`];
+	const prog = CMD.at(-1)!;
+	const ours = lines.filter(l => l.includes(prog) && !l.includes("restore.ts")).map(l => l.trim().slice(0, 300));
+	return [`processes seen: ${lines.length - 1}`, ...ours];
+}
+
+/** File locks held now, as `lslocks` lists them, under `dir` or in a path naming omp; first line: how many it saw. */
+function heldLocks(dir: string): string[] {
+	const res = Bun.spawnSync(["lslocks", "-n", "-o", "PID,COMMAND,TYPE,MODE,PATH"]);
+	const lines = res.stdout.toString().split("\n").filter(Boolean);
+	if (res.exitCode !== 0) return [`UNKNOWN: lslocks exit ${res.exitCode}: ${res.stderr.toString().slice(0, 200)}`];
+	const ours = lines.filter(l => l.includes(dir) || /omp|owners/.test(l)).map(l => l.trim().replace(/\s+/g, " ").slice(0, 300));
+	return [`locks seen: ${lines.length}`, ...ours];
+}
+
+/** Every file under `home` up to 5 MB (omp's logs, the session files, the lease sidecars), copied flat into `keep`. */
+function keepFiles(home: string, keep: string): void {
+	mkdirSync(keep, { recursive: true });
+	for (const f of filesUnder(home, () => true)) {
+		try {
+			if (statSync(f).size > 5 * 1024 * 1024) continue;
+			const name = path.relative(home, f).split(path.sep).join("__").replace(/[^A-Za-z0-9._-]/g, "_").replace(/^\./, "_");
+			writeFileSync(path.join(keep, name), readFileSync(f));
+		} catch {}
+	}
+}
+
 // ---- the rounds ----
 const COMMON = ["--model", "stub/a", "--no-extensions", "--no-skills", "--no-rules", "--no-lsp", "--no-title", "--no-prewalk"];
 const rows: any[] = [];
@@ -522,15 +564,28 @@ for (let round = 1; round <= ROUNDS; round++) {
 			row.run2.stored = { where: after2.where, activations: rec.activations, records: rec.records };
 			row.run2.recordsOfRun2 = rec.records.filter(x => x.at >= lastAct).map(x => x.id);
 		} else row.run2.stored = "session not found in the store";
+		// What could still hold the subagents' journals when run 3 starts: omp processes alive and the locks they hold.
+		row.run2.survivors = ompProcesses();
+		row.run2.locks = heldLocks(dir);
+		keepFiles(home, path.join(dir, "keep", "after-run2"));
+		if (RUN3_DELAY > 0) {
+			await sleep(RUN3_DELAY);
+			row.run2.survivorsAfterDelay = ompProcesses();
+			row.run2.locksAfterDelay = heldLocks(dir);
+		}
+		row.run2.run3StartsAfterKillMs = now() - killedAt;
 
 		// run 3
 		phase = `r${round}-run3`;
 		phaseStart = now();
 		const c = new Omp(["--restore", uuid, ...COMMON], env, ws, path.join(dir, "run3.pty.log"));
-		await until(() => markersIn(phase).length >= N || c.proc.exitCode !== null, 240_000);
+		await until(() => markersIn(phase).length >= N || c.proc.exitCode !== null, RUN3_WAIT);
 		const first3 = subsIn(phase)[0];
 		if (first3 && markersIn(phase).length < N) await until(() => markersIn(phase).length >= N, 30_000);
 		await sleep(2000);
+		// The control for the lock probe: run 3's own omp, alive here, holds leases the probe must list.
+		row.run3.locksWhileRunning = heldLocks(dir);
+		row.run3.processesWhileRunning = ompProcesses();
 		row.run3.exit = await c.end();
 		row.run3.relaunched = markersIn(phase);
 		row.run3.subs = subsIn(phase).map(r => ({ marker: r.marker, rel: r.rel }));
@@ -543,14 +598,17 @@ for (let round = 1; round <= ROUNDS; round++) {
 			row.run3.recordsOfRun3 = rec.records.filter(x => x.at >= lastAct).map(x => x.id);
 		}
 		row.logLines = restoreLogLines(home).slice(-30);
+		keepFiles(home, path.join(dir, "keep", "after-run3"));
 		row.verdict = `${row.run3.relaunched.length}/${N}`;
 	} catch (e) {
 		row.error = String(e);
 		row.verdict = "UNKNOWN";
 		row.logLines = restoreLogLines(home).slice(-30);
+		keepFiles(home, path.join(dir, "keep", "on-error"));
 	}
 	rows.push(row);
 	writeFileSync(path.join(base, "rows.json"), JSON.stringify(rows, null, 1));
+	say(`ROUND ${round} between run 2 and run 3: omp processes ${JSON.stringify(row.run2.survivors ?? "?")}; locks ${JSON.stringify(row.run2.locks ?? "?")}; after the delay: ${JSON.stringify(row.run2.survivorsAfterDelay ?? "-")} ${JSON.stringify(row.run2.locksAfterDelay ?? "-")}; run 3 starts ${row.run2.run3StartsAfterKillMs ?? "?"} ms after the kill; run 3's own locks (control) ${JSON.stringify(row.run3.locksWhileRunning ?? "?")}`);
 	say(
 		`ROUND ${round}: ${row.verdict} relaunched in run 3 ${JSON.stringify(row.run3.relaunched ?? [])}; run 1 subagents ${JSON.stringify(row.run1.subs ?? [])}; run 2 killed at ${row.run2.killedAtRel ?? "-"} ms after start (${row.run2.killedBy ?? "-"}), subagent requests before the kill ${JSON.stringify(row.run2.subsBeforeKill ?? [])}, record writes seen ${JSON.stringify((row.run2.recordWrites ?? []).map((e: { rel: number; records: number; held: number }) => `${e.rel}ms:${e.records}rec${e.held ? `/held${e.held}` : ""}`))}, first subagent request ${row.run2.firstSubAfterLastRecordPassedMs ?? "-"} ms after the last record write passed, records stored ${JSON.stringify(row.run2.recordsOfRun2 ?? "?")}; run 3 records ${JSON.stringify(row.run3.recordsOfRun3 ?? "?")}${row.error ? `; ERROR ${row.error}` : ""}`,
 	);
