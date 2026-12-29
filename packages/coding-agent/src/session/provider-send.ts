@@ -193,12 +193,23 @@ export interface SendGates {
 
 const scopedGates = new WeakMap<object, SendGates>();
 const runningGates = new AsyncLocalStorage<SendGates>();
+/** The scopes whose own model-call guard reads the cost cap of their gates ({@link installSendGates}). */
+const capGuardedScopes = new WeakSet<object>();
 
-/** Puts every no-conversation send made in model-call `scope` (a session's) under `gates`. Returns the removal. */
-export function installSendGates(scope: object, gates: SendGates): () => void {
+/**
+ * Puts every no-conversation send made in model-call `scope` (a session's) under `gates`. With `capGuarded`, a
+ * model-call guard of `scope` reads `gates`' cost cap in the step that sends each of its requests (the session's
+ * cost-cap guard), so a send whose transport reads the guards there meets that read alone ({@link capReadAtSend}).
+ * Returns the removal.
+ */
+export function installSendGates(scope: object, gates: SendGates, options?: { capGuarded?: boolean }): () => void {
 	scopedGates.set(scope, gates);
+	if (options?.capGuarded) capGuardedScopes.add(scope);
+	else capGuardedScopes.delete(scope);
 	return () => {
-		if (scopedGates.get(scope) === gates) scopedGates.delete(scope);
+		if (scopedGates.get(scope) !== gates) return;
+		scopedGates.delete(scope);
+		capGuardedScopes.delete(scope);
 	};
 }
 
@@ -228,6 +239,19 @@ function gatesOf(ticket: SendTicket): SendGates | undefined {
 function admitCost(gates: SendGates | undefined): void {
 	const refusal = gates?.costGate()?.check();
 	if (refusal) throw new CostCapError(refusal);
+}
+
+/**
+ * Whether the model-call scope this runs in reads `gates`' cost cap with a guard of its own in the step that sends
+ * ({@link installSendGates}). A send whose transport reads the guards after its hold then leaves the cap to that read:
+ * one read refuses it, with the guard's held reply and the session's one report of the cap, not a second refusal
+ * of another shape in the hold before it.
+ */
+function capReadAtSend(gates: SendGates | undefined): boolean {
+	const scope = currentModelCallScope();
+	if (scope === undefined || !capGuardedScopes.has(scope)) return false;
+	const gate = gates?.costGate();
+	return gate !== undefined && scopedGates.get(scope)?.costGate() === gate;
 }
 
 /** `providers.maxInFlightRequests` of `gates`' settings; `undefined` leaves pi-ai's process-wide limits. */
@@ -357,7 +381,9 @@ export function refusalOf(ticket: SendTicket): StaleRequestError | undefined {
  * ticket's check, and the transport reads it in the synchronous step that sends, after every payload hook: a check
  * that throws there fails the attempt with nothing sent. The cost gate of the send's `gates` is read in the same check
  * ({@link CostCapError}), so a request that waited for a slot, for `/pause` or for a retry is refused when it would go
- * out. `onRefusal` hears of each refusal the check throws.
+ * out; when `guardsReadAfter` says the transport reads the model-call guards after this hold, in the same step, and the
+ * scope's own guard reads that cap there ({@link capReadAtSend}), that read is the one. `onRefusal` hears of each
+ * refusal the check throws.
  */
 function ticketHold(
 	ticket: SendTicket,
@@ -365,11 +391,12 @@ function ticketHold(
 	next: DispatchHold | undefined,
 	onRefusal: ((error: unknown) => void) | undefined,
 	gates: SendGates | undefined = gatesOf(ticket),
+	guardsReadAfter = false,
 ): DispatchHold {
 	const check = (): void => {
 		try {
 			checkTicket(ticket);
-			admitCost(gates);
+			if (!guardsReadAfter || !capReadAtSend(gates)) admitCost(gates);
 		} catch (error) {
 			onRefusal?.(error);
 			throw error;
@@ -439,6 +466,8 @@ function beginSend(
 			queueMicrotask(() => stop.abort(error));
 		},
 		gates,
+		// pi-ai's transport reads the model-call guards in the step that sends each POST, after this hold.
+		true,
 	);
 	// The tree's `providers.maxInFlightRequests`, which pi-ai's chat dispatch applies; a caller's own wins.
 	const maxInFlightRequests = options?.maxInFlightRequests ?? inFlightLimits(gates);
@@ -764,7 +793,8 @@ export function ticketedFetch(ticket: SendTicket, fetchImpl: FetchImpl | undefin
 		let slotted = false;
 		let release: (() => void) | undefined;
 		const send = (): Promise<Response> =>
-			dispatchWhenOpen(ticketHold(ticket, signal, undefined, undefined, gates), signal, () => {
+			// With a model, the guards are read below, after the hold, in the step that sends.
+			dispatchWhenOpen(ticketHold(ticket, signal, undefined, undefined, gates, model !== undefined), signal, () => {
 				// Read here, from the request as it goes out: a caller that rewrites `init` while the request waits is
 				// judged on the method it sends, and `post` is a POST.
 				if (requestMethod(input, init) !== "POST") return sendFetch(input, init);
@@ -919,7 +949,8 @@ function sendProviderStream<TOptions extends { signal?: AbortSignal; beforeDispa
 		guardModelCall(model, () =>
 			open({
 				...options,
-				beforeDispatch: ticketHold(ticket, options.signal, options.beforeDispatch, undefined, gates),
+				// The provider's own transport reads the model-call guards in the step that sends, after this hold.
+				beforeDispatch: ticketHold(ticket, options.signal, options.beforeDispatch, undefined, gates, true),
 			}),
 		),
 	);
