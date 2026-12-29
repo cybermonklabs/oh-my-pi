@@ -1650,6 +1650,7 @@ interface ForkEntryOptions {
 /** Where `SessionManager.#loadTranscript` reads a transcript from and what it does to each entry. */
 interface TranscriptLoadOptions {
 	throwIfMissing?: boolean;
+	paced?: boolean;
 	/** Request a raw-byte fingerprint of this many post-header bytes, not a transcript read cap. */
 	contentSnapshotBytes?: number;
 	fork?: ForkEntryOptions;
@@ -7069,6 +7070,7 @@ export class SessionManager {
 					preloaded,
 					contentSnapshotBytes: restored?.lineage?.snapshot.bytes,
 					refresh: refreshWithRead,
+					paced: options?.opened !== undefined,
 				});
 				if (recovery.kind !== "none" && (loaded.invalidHeader || !loaded.header)) {
 					loaded.coldStore?.close();
@@ -7407,11 +7409,12 @@ export class SessionManager {
 		options: TranscriptLoadOptions,
 		visit: (entry: FileEntry) => void | boolean,
 	): Promise<SessionFileVisit> {
-		if (options.preloaded) return visitLoadedSession(options.preloaded, visit);
+		if (options.preloaded) return visitLoadedSession(options.preloaded, visit, options.paced);
 		return visitSessionFile(filePath, this.#storage, visit, {
 			throwIfMissing: options.throwIfMissing,
 			contentSnapshotBytes: options.contentSnapshotBytes,
 			refresh: options.refresh,
+			paced: options.paced,
 		});
 	}
 
@@ -12603,7 +12606,7 @@ export class SessionManager {
 		// streamed transcript yields only its header here (its first 4 KiB); its entries are read below.
 		let probed: { header: SessionHeader | undefined; loaded: SessionLoadResult | undefined };
 		if (recovery.kind !== "none") {
-			probed = await probeSessionFile(loadPath, storage, { throwIfMissing: true }).catch(error => {
+			probed = await probeSessionFile(loadPath, storage, { throwIfMissing: true, paced: true }).catch(error => {
 				throw SessionManager.#recoveryLoadError(key, recovery, error);
 			});
 			if (probed.loaded) {
@@ -12618,6 +12621,7 @@ export class SessionManager {
 			probed = await probeSessionFile(key, storage, {
 				throwIfMissing: options?.throwIfMissing,
 				digest: options?.throwIfMissing,
+				paced: true,
 			});
 		}
 		const probedCwd = probed.header?.cwd;

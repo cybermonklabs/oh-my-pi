@@ -1,13 +1,15 @@
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, spyOn } from "bun:test";
 import * as path from "node:path";
+import * as timers from "node:timers/promises";
 import {
 	CURRENT_SESSION_VERSION,
 	type SessionEntry,
 	type SessionHeader,
 } from "@oh-my-pi/pi-coding-agent/session/session-entries";
+import * as sessionLoader from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { loadSessionFile, probeSessionFile } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import { FileSessionStorage, MemorySessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { serializeTitleSlot } from "@oh-my-pi/pi-coding-agent/session/session-title-slot";
 import { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { TempDir } from "@oh-my-pi/pi-utils";
@@ -154,6 +156,122 @@ describe("SessionManager.open", () => {
 			});
 		} finally {
 			await manager.close();
+		}
+	});
+});
+
+describe("whole-text open pacing", () => {
+	function storedSession(cwd: string) {
+		const storage = new MemorySessionStorage();
+		const file = path.join(cwd, "paced.jsonl");
+		const entries = Array.from({ length: 10_000 }, (_, index) => ({
+			type: "custom",
+			customType: "test.pacing",
+			id: `p${index}`,
+			parentId: index === 0 ? null : `p${index - 1}`,
+			timestamp: TIMESTAMP,
+			data: "x".repeat(128),
+		}));
+		storage.writeTextSync(
+			file,
+			`${JSON.stringify({ type: "session", version: 3, id: "paced", timestamp: TIMESTAMP, cwd })}\n${entries.map(entry => JSON.stringify(entry)).join("\n")}\n`,
+		);
+		return { storage, file };
+	}
+
+	it.each(["parse", "intake"] as const)(
+		"keeps each open's snapshot when its owner appends, another open finishes and the owner closes during %s",
+		async phase => {
+			using dir = TempDir.createSync("@omp-open-pacing-");
+			const { storage, file } = storedSession(dir.path());
+			const owner = await SessionManager.open(file, dir.path(), storage, { suppressBreadcrumb: true });
+			const paused = Promise.withResolvers<void>();
+			const resume = Promise.withResolvers<void>();
+			const immediate = timers.setImmediate;
+			const visit = sessionLoader.visitLoadedSession;
+			let intake = false;
+			let gated = false;
+			const visiting = spyOn(sessionLoader, "visitLoadedSession").mockImplementation(((...args) => {
+				intake = true;
+				return visit(...args);
+			}) as typeof visit);
+			const scheduling = spyOn(timers, "setImmediate").mockImplementation((...args) => {
+				if (!gated && intake === (phase === "intake")) {
+					gated = true;
+					paused.resolve();
+					return resume.promise as Promise<never>;
+				}
+				return immediate(...args);
+			});
+			const opening = SessionManager.open(file, dir.path(), storage, { suppressBreadcrumb: true });
+			let first: SessionManager | undefined;
+			let second: SessionManager | undefined;
+			try {
+				const reached = await Promise.race([paused.promise.then(() => true), opening.then(() => false)]);
+				expect(reached).toBe(true);
+				const added = owner.appendCustomEntry("test.during-pause", { kept: true });
+				expect(owner.getEntry(added)?.parentId).toBe("p9999");
+				second = await SessionManager.open(file, dir.path(), storage, { suppressBreadcrumb: true });
+				expect(second.getLeafId()).toBe(added);
+				expect(second.getEntry(added)).toMatchObject({ parentId: "p9999", data: { kept: true } });
+				await owner.close();
+				resume.resolve();
+				first = await opening;
+				expect(first.getLeafId()).toBe("p9999");
+				expect(first.getEntry(added)).toBeUndefined();
+				await first.close();
+				await second.close();
+				const reopened = await SessionManager.open(file, dir.path(), storage, { suppressBreadcrumb: true });
+				try {
+					expect(reopened.getEntries()).toHaveLength(10_001);
+					expect(reopened.getLeafId()).toBe(added);
+					const next = reopened.appendCustomEntry("test.after-close", { kept: true });
+					expect(reopened.getEntry(next)?.parentId).toBe(added);
+					await reopened.flush();
+					const stored = await loadSessionFile(file, storage);
+					expect(stored.entries.slice(-2).map(entry => entry.id)).toEqual([added, next]);
+				} finally {
+					await reopened.close();
+				}
+			} finally {
+				resume.resolve();
+				scheduling.mockRestore();
+				visiting.mockRestore();
+				first ??= await opening;
+				await first.close();
+				await second?.close();
+				await owner.close();
+			}
+		},
+	);
+
+	it("finishes an existing manager's reload before queued append, second open and close", async () => {
+		using dir = TempDir.createSync("@omp-reload-pacing-");
+		const { storage, file } = storedSession(dir.path());
+		const owner = await SessionManager.open(file, dir.path(), storage, { suppressBreadcrumb: true });
+		const order: string[] = [];
+		let added: string | undefined;
+		let second: SessionManager | undefined;
+		const queued = timers.setImmediate().then(async () => {
+			order.push("append");
+			added = owner.appendCustomEntry("test.after-reload", { kept: true });
+			second = await SessionManager.open(file, dir.path(), storage, { suppressBreadcrumb: true });
+			await owner.close();
+		});
+		try {
+			await owner.setSessionFile(file);
+			order.push("reload");
+			await queued;
+			expect(order).toEqual(["reload", "append"]);
+			expect(owner.getLeafId()).toBe(added!);
+			expect(second?.getLeafId()).toBe(added);
+			expect(second?.getEntry(added!)?.parentId).toBe("p9999");
+			const stored = await loadSessionFile(file, storage);
+			expect(stored.entries.at(-1)).toMatchObject({ id: added, parentId: "p9999", data: { kept: true } });
+		} finally {
+			await queued;
+			await second?.close();
+			await owner.close();
 		}
 	});
 });

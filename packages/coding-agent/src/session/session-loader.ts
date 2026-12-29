@@ -12,9 +12,10 @@ import {
 	isRecord,
 	logger,
 	type NestedWalk,
-	parseJsonlLenient,
+	parseJsonlLenientSteps,
 	restoreSymbolTags,
 	runNested,
+	runToCompletion,
 	structuredCloneDeep,
 } from "@oh-my-pi/pi-utils";
 import * as snapcompact from "@oh-my-pi/snapcompact";
@@ -86,6 +87,8 @@ const LF = new Uint8Array([0x0a]);
 const STREAM_LOAD_THRESHOLD_BYTES = 8 * 1024 * 1024;
 const STREAM_YIELD_BYTES = 1 * 1024 * 1024;
 const STREAM_YIELD_ENTRIES = 8_192;
+const WHOLE_PARSE_CHARS = 256 * 1024;
+const WHOLE_VISIT_ENTRIES = 1024;
 /**
  * Bytes per read of the streaming loader: the first read is small so a scan
  * that stops after a few records parses little, and each later read doubles up
@@ -193,6 +196,8 @@ export interface VisitEntriesFromFileStreamOptions {
 
 /** Controls how a missing session file is handled. */
 export interface LoadSessionOptions {
+	/** @internal Only a first open may pause before adoption; a live manager can append or close meanwhile. */
+	paced?: boolean;
 	/** Propagate ENOENT instead of treating the path as a new empty session. */
 	throwIfMissing?: boolean;
 	/**
@@ -297,14 +302,26 @@ function keepOldRecordSizes(values: readonly unknown[], raw: string | Uint8Array
  * display bytes takes it from their slot. The entries, the header first, are the stored ones.
  */
 export function parseSessionContent(content: string, title?: SessionTitleUpdate): SessionLoadResult {
+	return runToCompletion(parseSessionContentSteps(content, title));
+}
+
+function* parseSessionContentSteps(
+	content: string,
+	title?: SessionTitleUpdate,
+	maxChars?: number,
+): Generator<void, SessionLoadResult> {
 	const { body, slot: storedSlot } = splitTitleSlot(content);
 	const slot = title ? slottedTitle(title) : storedSlot;
 	let malformedRecords = 0;
-	const entries = parseJsonlLenient<RawFileEntry>(body, {
-		onMalformedRecord: () => {
-			malformedRecords++;
+	const entries = (yield* parseJsonlLenientSteps<RawFileEntry>(
+		body,
+		{
+			onMalformedRecord: () => {
+				malformedRecords++;
+			},
 		},
-	}) as FileEntry[];
+		maxChars,
+	)) as FileEntry[];
 	const sourceSize = Buffer.byteLength(content, "utf8");
 	if (sourceSize >= TRANSCRIPT_READ_CAP) keepOldRecordSizes(entries, body, body.length);
 	for (const entry of entries) if (typeof entry === "object" && entry !== null) dropOldResumeRecord(entry);
@@ -1187,19 +1204,29 @@ async function fingerprintTranscriptPass(filePath: string, storage: SessionStora
 	return hasher.digest();
 }
 
+async function runPaced<T>(steps: Iterator<void, T>): Promise<T> {
+	for (;;) {
+		const step = steps.next();
+		if (step.done) return step.value;
+		await setImmediate();
+	}
+}
+
 /**
  * Parse a whole-text load once, retaining the digest and invalid-header policy of `loadSessionFile`: `text`, the
  * stored bytes, with `title`, the title the storage keeps beside them ({@link readStoredText}).
  */
-function loadSessionText(
+async function loadSessionText(
 	text: string,
 	title: SessionStorageReadTitle,
 	options?: LoadSessionOptions,
-): { loaded: SessionLoadResult; sourceSize: number } {
+): Promise<{ loaded: SessionLoadResult; sourceSize: number }> {
 	// Parse and count the stored bytes, with the title the storage keeps beside them. The digest is that of the
 	// display bytes, as `sessionContentDigest` reads them (a title can project a short stored transcript to a whole
 	// 256-byte slot); the fingerprint covers the stored bytes too, as `sessionSnapshotFingerprint` reads them.
-	const loaded = parseSessionContent(text, title);
+	const loaded = options?.paced
+		? await runPaced(parseSessionContentSteps(text, title, WHOLE_PARSE_CHARS))
+		: parseSessionContent(text, title);
 	if (options?.digest) {
 		const stored = new Bun.CryptoHasher(SNAPSHOT_DIGEST_ALGORITHM).update(text).digest("hex");
 		const display = title
@@ -1364,9 +1391,30 @@ async function missingSessionVisit(
 export function visitLoadedSession(
 	loaded: SessionLoadResult,
 	visit: (entry: FileEntry) => void | boolean,
-): SessionFileVisit {
+	paced?: false,
+): SessionFileVisit;
+export function visitLoadedSession(
+	loaded: SessionLoadResult,
+	visit: (entry: FileEntry) => void | boolean,
+	paced: boolean | undefined,
+): SessionFileVisit | Promise<SessionFileVisit>;
+export function visitLoadedSession(
+	loaded: SessionLoadResult,
+	visit: (entry: FileEntry) => void | boolean,
+	paced = false,
+): SessionFileVisit | Promise<SessionFileVisit> {
+	const steps = visitLoadedSessionSteps(loaded, visit);
+	return paced ? runPaced(steps) : runToCompletion(steps);
+}
+
+function* visitLoadedSessionSteps(
+	loaded: SessionLoadResult,
+	visit: (entry: FileEntry) => void | boolean,
+): Generator<void, SessionFileVisit> {
+	let visited = 0;
 	for (const entry of loaded.invalidHeader ? [] : loaded.entries) {
 		if (visit(entry) === false) break;
+		if (++visited % WHOLE_VISIT_ENTRIES === 0) yield;
 	}
 	return {
 		titleSlot: loaded.titleSlot,
@@ -1420,13 +1468,13 @@ export async function visitSessionFile(
 			return missingSessionVisit(caught, filePath, storage, options);
 		}
 		if (read !== undefined) {
-			const { loaded, sourceSize } = loadSessionText(read.text, read.title, options);
-			return visitLoadedSession({ ...loaded, sourceSize }, visit);
+			const { loaded, sourceSize } = await loadSessionText(read.text, read.title, options);
+			return visitLoadedSession({ ...loaded, sourceSize }, visit, options.paced);
 		}
 		size = Number.POSITIVE_INFINITY;
 	}
 	if (!shouldStreamEntries(storage, filePath, size))
-		return visitLoadedSession(await loadSessionFile(filePath, storage, options), visit);
+		return visitLoadedSession(await loadSessionFile(filePath, storage, options), visit, options.paced);
 
 	let malformedRecords = 0;
 	let sourceSize = 0;
@@ -1536,7 +1584,7 @@ export async function probeSessionFile(
 			};
 		}
 		if (read !== undefined) {
-			const { loaded, sourceSize } = loadSessionText(read.text, read.title, options);
+			const { loaded, sourceSize } = await loadSessionText(read.text, read.title, options);
 			const first = loaded.entries[0];
 			return {
 				header: isValidSessionHeader(first) ? first : undefined,

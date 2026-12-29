@@ -7,6 +7,7 @@ import { isOversizedEntry } from "@oh-my-pi/pi-coding-agent/session/oversized-li
 import type { FileEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import * as sessionLoader from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { serializeTitleSlot } from "@oh-my-pi/pi-coding-agent/session/session-title-slot";
+import { MemorySessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 
 // Parity contract for the ≥8MiB streaming loader: it must produce the SAME entries + titleSlot as
 // parseSessionContent on identical content. loadEntriesFromFileStream works on any file size (8MiB is only
@@ -293,6 +294,36 @@ describe("visitEntriesFromFile", () => {
 		// A collecting load reads the tail before the first callback and would still visit every entry.
 		expect(visited).toBeLessThan(10);
 		expect(header).toMatchObject({ title: "Visitor", titleSource: "user" });
+	});
+});
+
+describe("paced whole-text parsing", () => {
+	const edge = 256 * 1024;
+	const padding = `${HEADER_LINE}\n${msg("pad", "s1", "x".repeat(edge - HEADER_LINE.length - 100))}\n`;
+	it.each([
+		["a leading BOM", `\ufeff${HEADER_LINE}\n${msg("tail", "s1", "last")}`],
+		[
+			"a multibyte slice edge, malformed middle line and no final newline",
+			`${padding}${msg("edge", "pad", "日本語🚀".repeat(64))}\n{ malformed\n${msg("tail", "edge", "last")}`,
+		],
+		[
+			"a value unfinished across several slice edges",
+			`${HEADER_LINE}\n{\n"type":"custom","id":"wide","parentId":null,\n"data":"${"x".repeat(3 * edge)}"\n}\n${msg("tail", "wide", "last")}`,
+		],
+		["a title slot and a torn tail", `${slot("Paced")}${padding}{"type":"message","id":`],
+		["no valid header", `${" \n".repeat(edge)}{ malformed\n${msg("tail", "s1", "last")}`],
+	])("keeps the whole-string result for %s", async (_name, content) => {
+		const storage = new MemorySessionStorage();
+		const file = "/whole-text-parity.jsonl";
+		storage.writeTextSync(file, content);
+		const unpaced = await sessionLoader.loadSessionFile(file, storage);
+		const paced = await sessionLoader.loadSessionFile(file, storage, { paced: true });
+		expect(paced).toEqual(unpaced);
+		expect(paced).toEqual(
+			sessionLoader.parseSessionContent(content).invalidHeader
+				? { ...sessionLoader.parseSessionContent(content), entries: [] }
+				: sessionLoader.parseSessionContent(content),
+		);
 	});
 });
 

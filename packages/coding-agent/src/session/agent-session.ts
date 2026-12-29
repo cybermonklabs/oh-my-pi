@@ -765,6 +765,7 @@ import type { ShakeMode, ShakeResult } from "./shake-types";
 import { ProviderFallbackRecord } from "./provider-fallback-record";
 import { carryImageDrops, type RecordedImageDrop, recordedImageDrops } from "./provider-image-budget";
 import { SESSION_OPEN_CLAIM_WAIT_MS } from "./sql-session-storage";
+import { journaledPromptDigests } from "./stored-system-prompt";
 import { ToolChoiceQueue } from "./tool-choice-queue";
 import {
 	planTurnPersistence,
@@ -5062,6 +5063,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#watchWorkspaceAndPowerSettings();
 		this.#watchSessionSettings();
 		this.#watchModelAvailabilitySettings();
+		this.#branchPromptCacheObservation();
+		this.#ensurePersistedMessageKeys();
+		journaledPromptDigests(this.sessionManager);
 		// Last: makes the session addressable by its instance key (and, on a worker, published to main).
 		registerLocalSession(this);
 	}

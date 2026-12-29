@@ -1,6 +1,7 @@
 const trailingEvents = new WeakSet<ServerSentEvent>();
 
 import { abortableSource } from "./abortable";
+import { runToCompletion } from "./event-loop-slice";
 import { parseStreamingJson } from "./json-parse";
 import { isWhitespace } from "./json-lexer";
 
@@ -613,12 +614,28 @@ export async function* readSseEvents(
  * ```
  */
 export function parseJsonlLenient<T>(buffer: string, options: { onMalformedRecord?: () => void } = {}): T[] {
+	return runToCompletion(parseJsonlLenientSteps<T>(buffer, options));
+}
+
+/** The whole-string parse, pausing after `maxChars` consumed characters without splitting unfinished values. */
+export function* parseJsonlLenientSteps<T>(
+	buffer: string,
+	options: { onMalformedRecord?: () => void } = {},
+	maxChars = Number.POSITIVE_INFINITY,
+): Generator<void, T[]> {
 	let entries: T[] | undefined;
 	let cursor = 0;
 	const len = buffer.length;
+	let window = maxChars;
+	let nextPause = maxChars;
 
 	while (cursor < len) {
-		const { values, error, read, done } = Bun.JSONL.parseChunk(buffer, cursor);
+		if (cursor >= nextPause) {
+			nextPause = cursor + maxChars;
+			yield;
+		}
+		const end = window < len - cursor ? buffer.indexOf("\n", cursor + window) + 1 || len : len;
+		const { values, error, read, done } = Bun.JSONL.parseChunk(buffer, cursor, end);
 		if (values.length > 0) {
 			const ext = values as T[];
 			if (!entries) {
@@ -637,14 +654,23 @@ export function parseJsonlLenient<T>(buffer: string, options: { onMalformedRecor
 			if (buffer.substring(malformedStart, malformedEnd).trim().length > 0) options.onMalformedRecord?.();
 			if (nextNewline === -1) break;
 			cursor = nextNewline + 1;
+			window = maxChars;
 			continue;
 		}
 		if (read === cursor) {
+			if (end < len) {
+				window *= 2;
+				continue;
+			}
 			if (buffer.substring(cursor).trim().length > 0) options.onMalformedRecord?.();
 			break;
 		}
 		cursor = read;
-		if (done) break;
+		if (done) {
+			if (end === len) break;
+			cursor = end;
+		}
+		window = maxChars;
 	}
 	return entries ?? [];
 }
