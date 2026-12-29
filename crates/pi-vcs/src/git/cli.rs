@@ -13,9 +13,20 @@
 //! handling), `--no-optional-locks` for reads, ambient `GIT_DIR`-family vars
 //! stripped, bounded output capture, and deadline + SIGTERM→SIGKILL termination
 //! on both the async and sync runners (git releases its lock files from its
-//! SIGTERM handler only).
+//! SIGTERM handler only). The sync runner ends git's whole process tree (its
+//! process group on unix, a Job Object on Windows), and a [`GitCancel`] ends it
+//! at the moment the caller cancels.
 
-use std::{ffi::OsStr, path::Path, process::Stdio, time::Duration};
+use std::{
+	ffi::OsStr,
+	path::Path,
+	process::Stdio,
+	sync::{
+		Arc, Mutex, PoisonError,
+		atomic::{AtomicBool, Ordering},
+	},
+	time::Duration,
+};
 
 use tokio::io::AsyncReadExt;
 use tokio_util::sync::CancellationToken;
@@ -38,7 +49,233 @@ pub const SYNC_TIMEOUT: Duration = Duration::from_secs(5);
 pub const OUTPUT_LIMIT_BYTES: usize = 8 * 1024 * 1024;
 
 const TERMINATE_GRACE: Duration = Duration::from_secs(5);
+/// How long a synchronous call waits for its pipes once it killed git: a
+/// process that left git's process tree (a daemon git started) can hold a
+/// write end for as long as it lives, and the call must not wait for it.
+const PIPE_DRAIN: Duration = Duration::from_secs(5);
+/// The longest sleep between two checks of a synchronous call's child.
+const SYNC_POLL: Duration = Duration::from_millis(10);
 const TRUNCATION_MARKER: &str = "\n[git subprocess output truncated at the capture limit]\n";
+
+/// Cancels a synchronous git call, and ends what it runs at the moment it
+/// fires.
+///
+/// [`Self::cancel`] marks the call cancelled and, on the calling thread and
+/// before it returns, asks the process tree of the git child the call runs now
+/// to end (SIGTERM and SIGCONT to git's process group, so a stopped process
+/// runs its handler; on Windows the Job is ended). The call's own thread then
+/// sees the mark on its next poll, kills what is left of the tree after
+/// [`TERMINATE_GRACE`], and returns [`Error::Canceled`]. So the child ends
+/// even when the process that cancels exits right after the cancel, before
+/// the call's thread runs again.
+///
+/// A cancellable status runs the index-writing stat-cache refresh only on
+/// unix, where the SIGTERM lets git remove `index.lock` (see
+/// `GitRepo::status_porcelain_with_cancel`). That refresh is never killed: it
+/// gets the SIGTERM and SIGCONT and nothing more, its call returns at once,
+/// and git is waited for in the background, asked again at the call's own
+/// deadline (see [`wait_sync`] and [`reap_writer`]). So no cancel and no
+/// deadline strands that lock.
+#[derive(Clone, Debug, Default)]
+pub struct GitCancel(Arc<CancelState>);
+
+#[derive(Debug, Default)]
+struct CancelState {
+	cancelled: AtomicBool,
+	/// The tree of the git child the call runs now; `None` between children.
+	/// The runner clears it before it reaps the child, so a cancel never
+	/// signals a process group whose id another process may have taken.
+	running:   Mutex<Option<Arc<ProcessTree>>>,
+}
+
+impl GitCancel {
+	/// A cancel that has not fired.
+	pub fn new() -> Self {
+		Self::default()
+	}
+
+	/// Fire: see the type's documentation. Safe from any thread, and cheap
+	/// enough for a JS abort handler (one atomic store, one uncontended lock,
+	/// one `kill(2)` or `TerminateJobObject`).
+	pub fn cancel(&self) {
+		self.0.cancelled.store(true, Ordering::SeqCst);
+		if let Some(tree) = self.running().as_ref() {
+			tree.terminate();
+		}
+	}
+
+	/// Whether [`Self::cancel`] has run.
+	pub fn is_cancelled(&self) -> bool {
+		self.0.cancelled.load(Ordering::SeqCst)
+	}
+
+	fn running(&self) -> std::sync::MutexGuard<'_, Option<Arc<ProcessTree>>> {
+		self
+			.0
+			.running
+			.lock()
+			.unwrap_or_else(PoisonError::into_inner)
+	}
+
+	/// Record `tree` as the child's; a cancel that fired before the record
+	/// reaches it here. Stored before the check, so a cancel that fires during
+	/// the check finds the tree itself: each order signals the tree.
+	fn enter(&self, tree: &Arc<ProcessTree>) {
+		*self.running() = Some(Arc::clone(tree));
+		if self.is_cancelled() {
+			tree.terminate();
+		}
+	}
+
+	/// Forget the child's tree, before the child is reaped.
+	fn leave(&self) {
+		*self.running() = None;
+	}
+}
+
+/// The processes a git child and what it started make up: git's own process
+/// group on unix (git leads it: [`detach_from_terminal`] starts it in a new
+/// session), a Job Object on Windows. Signalling the tree reaches the hooks,
+/// filters, fsmonitor helpers and submodule `git status` children git started,
+/// which a signal to git alone leaves running (and holding git's pipes).
+///
+/// A unix group is signalled only while git is unreaped (see
+/// [`child_has_exited`]): git's pid, which is the group's id, cannot be taken
+/// by another process before that.
+#[derive(Debug)]
+struct ProcessTree {
+	#[cfg(unix)]
+	pgid: libc::pid_t,
+	#[cfg(windows)]
+	job:  std::os::windows::io::OwnedHandle,
+}
+
+impl ProcessTree {
+	/// The tree of a child started by [`run_sync_impl`]: in its own session on
+	/// unix, so its process group's id is its pid.
+	#[cfg(unix)]
+	fn of(child: &std::process::Child) -> Option<Self> {
+		libc::pid_t::try_from(child.id())
+			.ok()
+			.map(|pgid| Self { pgid })
+	}
+
+	/// The tree of a child started suspended by [`run_sync_impl`]: a new Job
+	/// Object it is put in before its first instruction runs, so every process
+	/// it starts is in the Job too. The child is resumed in every case; `None`
+	/// when the Job could not be made, and then a kill reaches git alone.
+	#[cfg(windows)]
+	fn of(child: &std::process::Child) -> Option<Self> {
+		use std::os::windows::{
+			io::{AsRawHandle, FromRawHandle, OwnedHandle},
+			process::ChildExt,
+		};
+
+		use windows_sys::Win32::System::{
+			JobObjects::{AssignProcessToJobObject, CreateJobObjectW},
+			Threading::ResumeThread,
+		};
+		// SAFETY: null attributes and name make an anonymous Job; a null
+		// return is a failure, handled below.
+		let raw = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+		let job = (!raw.is_null()).then(|| {
+			// SAFETY: a Job handle this call owns and nothing else closes.
+			unsafe { OwnedHandle::from_raw_handle(raw) }
+		});
+		// SAFETY: open Job and process handles; a zero return is a failure.
+		let job = job.filter(|job| unsafe {
+			AssignProcessToJobObject(job.as_raw_handle(), child.as_raw_handle()) != 0
+		});
+		// SAFETY: the child's primary thread, created suspended; it must run
+		// whether or not it is in the Job.
+		unsafe {
+			ResumeThread(child.main_thread_handle().as_raw_handle());
+		}
+		job.map(|job| Self { job })
+	}
+
+	/// Ask every process of the tree to end: SIGTERM to the group, then
+	/// SIGCONT. A process that is stopped (SIGSTOP, SIGTSTP, a debugger) runs
+	/// no handler until it is continued, so without the SIGCONT a stopped git
+	/// keeps `index.lock` until someone resumes it. Windows has no such
+	/// request, so there it is the kill.
+	fn terminate(&self) {
+		#[cfg(unix)]
+		{
+			self.signal(libc::SIGTERM);
+			self.signal(libc::SIGCONT);
+		}
+		#[cfg(windows)]
+		self.kill();
+	}
+
+	/// End every process of the tree at once (SIGKILL; `TerminateJobObject`).
+	fn kill(&self) {
+		#[cfg(unix)]
+		self.signal(libc::SIGKILL);
+		#[cfg(windows)]
+		{
+			use std::os::windows::io::AsRawHandle;
+
+			use windows_sys::Win32::System::JobObjects::TerminateJobObject;
+			// SAFETY: our Job handle; a Job whose processes all ended is a no-op.
+			unsafe {
+				TerminateJobObject(self.job.as_raw_handle(), 1);
+			}
+		}
+	}
+
+	#[cfg(unix)]
+	fn signal(&self, signal: libc::c_int) {
+		// SAFETY: kill(2) on a negative id signals that process group; the group
+		// is git's own and pinned while git is unreaped (see the type).
+		unsafe {
+			libc::kill(-self.pgid, signal);
+		}
+	}
+}
+
+/// Whether `child` has exited. On unix the child is left unreaped
+/// (`WNOWAIT`), so its pid, which is its process group's id, stays its own
+/// until [`std::process::Child::wait`] reaps it.
+#[cfg_attr(
+	unix,
+	allow(
+		clippy::needless_pass_by_ref_mut,
+		reason = "waitid needs only the pid on unix; `try_wait` elsewhere needs the `&mut`"
+	)
+)]
+fn child_has_exited(child: &mut std::process::Child) -> std::io::Result<bool> {
+	#[cfg(unix)]
+	{
+		let pid = libc::id_t::try_from(child.id()).map_err(std::io::Error::other)?;
+		loop {
+			// SAFETY: zeroed is a valid siginfo_t; waitid only writes it. `si_pid`
+			// stays 0 when no exit is waiting (WNOHANG), as POSIX advises
+			// checking.
+			let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+			// SAFETY: plain waitid(2) on a child this process started.
+			let rc = unsafe {
+				libc::waitid(
+					libc::P_PID,
+					pid,
+					&raw mut info,
+					libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+				)
+			};
+			if rc == 0 {
+				// SAFETY: waitid filled (or left zeroed) the record.
+				return Ok(unsafe { info.si_pid() } != 0);
+			}
+			let err = std::io::Error::last_os_error();
+			if err.kind() != std::io::ErrorKind::Interrupted {
+				return Err(err);
+			}
+		}
+	}
+	#[cfg(not(unix))]
+	Ok(child.try_wait()?.is_some())
+}
 
 /// Captured result of a completed git invocation.
 #[derive(Debug, Clone)]
@@ -323,7 +560,7 @@ pub(crate) fn prefers_in_process(err: &Error) -> bool {
 /// drained concurrently with capped retention, so output larger than the OS
 /// pipe buffer can never stall the child into a spurious timeout.
 pub(crate) fn run_sync(cwd: &Path, args: &[String], timeout: Duration) -> Result<CliOutput> {
-	run_sync_capped(cwd, args, timeout, OUTPUT_LIMIT_BYTES)
+	run_sync_capped(cwd, args, timeout, OUTPUT_LIMIT_BYTES, None)
 }
 
 /// Stdin and environment for a [`run_sync_write`] invocation.
@@ -342,20 +579,26 @@ pub(crate) fn run_sync_write(
 	timeout: Duration,
 	input: &SyncWrite<'_>,
 ) -> Result<CliOutput> {
-	run_sync_impl(cwd, args, timeout, OUTPUT_LIMIT_BYTES, Some(input), false)
+	run_sync_impl(cwd, args, timeout, OUTPUT_LIMIT_BYTES, Some(input), false, None)
 }
 
 /// [`run_sync`] with an explicit retention cap. The cap is a parameter rather
 /// than a constant read inside the reader threads so a test can exercise the
 /// truncation contract on one call without lowering the limit for every other
 /// invocation in the process.
+///
+/// `cancel` makes the call a cancellable read (see [`GitCancel`]): once it
+/// fires, git's process tree gets the deadline's termination (SIGTERM, grace,
+/// SIGKILL), and the call returns [`Error::Canceled`] after git is reaped and
+/// its pipes closed, or [`PIPE_DRAIN`] after the kill.
 pub(crate) fn run_sync_capped(
 	cwd: &Path,
 	args: &[String],
 	timeout: Duration,
 	limit: usize,
+	cancel: Option<&GitCancel>,
 ) -> Result<CliOutput> {
-	run_sync_impl(cwd, args, timeout, limit, None, false)
+	run_sync_impl(cwd, args, timeout, limit, None, false, cancel)
 }
 
 /// Write-capable runner with an explicit retention cap.
@@ -365,13 +608,22 @@ pub(crate) fn run_sync_capped(
 /// write is allowed would drop its extension from the rewritten index. Callers
 /// use this only after a lock-free read has established that the index stat
 /// cache needs a refresh.
+///
+/// The child may hold `index.lock`, which git removes only from its SIGTERM
+/// handler: a kill on Windows (no SIGTERM) or a SIGKILL leaves the lock, and
+/// every later write in the worktree fails. A fired `cancel` therefore sends
+/// the child's tree SIGTERM and nothing more while git runs; the call returns
+/// [`Error::Canceled`] at once and git is reaped in the background under
+/// `timeout` (see [`wait_sync`]). Windows has no SIGTERM, so pass a cancel
+/// only on unix.
 pub(crate) fn run_sync_writable_capped(
 	cwd: &Path,
 	args: &[String],
 	timeout: Duration,
 	limit: usize,
+	cancel: Option<&GitCancel>,
 ) -> Result<CliOutput> {
-	run_sync_impl(cwd, args, timeout, limit, None, true)
+	run_sync_impl(cwd, args, timeout, limit, None, true, cancel)
 }
 
 /// Shared synchronous runner behind [`run_sync_capped`], [`run_sync_write`]
@@ -379,7 +631,8 @@ pub(crate) fn run_sync_writable_capped(
 /// `allow_index_write` is false. `allow_index_write` passes the caller's argv
 /// unhardened and removes the `GIT_OPTIONAL_LOCKS=0` read policy, letting a
 /// command that modifies the index report a lock conflict through its exit
-/// status.
+/// status. `cancel` ends git's process tree as the deadline does (see
+/// [`wait_sync`]); a call cancelled before git starts starts none.
 fn run_sync_impl(
 	cwd: &Path,
 	args: &[String],
@@ -387,7 +640,11 @@ fn run_sync_impl(
 	limit: usize,
 	write: Option<&SyncWrite<'_>>,
 	allow_index_write: bool,
+	cancel: Option<&GitCancel>,
 ) -> Result<CliOutput> {
+	if cancel.is_some_and(GitCancel::is_cancelled) {
+		return Err(Error::Canceled);
+	}
 	let hardened = (!allow_index_write).then(|| hardened_args(args, write.is_none()));
 	let argv = hardened.as_deref().unwrap_or(args);
 	let mut cmd = std::process::Command::new("git");
@@ -402,6 +659,13 @@ fn run_sync_impl(
 		.stderr(Stdio::piped());
 	apply_env(&mut cmd);
 	detach_from_terminal(&mut cmd);
+	// Suspended until `ProcessTree::of` has put it in its Job: a process it
+	// started before that would be outside the Job, out of a kill's reach.
+	#[cfg(windows)]
+	std::os::windows::process::CommandExt::creation_flags(
+		&mut cmd,
+		windows_sys::Win32::System::Threading::CREATE_SUSPENDED,
+	);
 	if let Some(write) = write {
 		for (key, value) in write.env {
 			cmd.env(key, value);
@@ -413,6 +677,10 @@ fn run_sync_impl(
 		cmd.env_remove("GIT_OPTIONAL_LOCKS");
 	}
 	let mut child = cmd.spawn().map_err(|err| spawn_error(cwd, err))?;
+	let tree = ProcessTree::of(&child).map(Arc::new);
+	if let (Some(cancel), Some(tree)) = (cancel, &tree) {
+		cancel.enter(tree);
+	}
 	let stdout = spawn_sync_reader("git-cli-stdout", child.stdout.take(), limit);
 	let stderr = spawn_sync_reader("git-cli-stderr", child.stderr.take(), limit);
 	std::thread::scope(|scope| {
@@ -433,71 +701,295 @@ fn run_sync_impl(
 			if let Err(err) = writer {
 				// The dropped pipe reads as an empty input; the child must not
 				// act on it.
-				let _ = child.kill();
+				kill_tree(&mut child, tree.as_deref());
+				if let Some(cancel) = cancel {
+					cancel.leave();
+				}
 				let _ = child.wait();
 				return Err(Error::backend("git spawn stdin writer", err));
 			}
 		}
-		wait_sync(argv, child, stdout, stderr, timeout)
+		wait_sync(argv, child, tree.as_ref(), [stdout, stderr], timeout, cancel, allow_index_write)
 	})
 }
 
 /// Deadline loop and output collection for [`run_sync_impl`].
+///
+/// The loop checks the child, `cancel` and the deadline every [`SYNC_POLL`].
+/// A fired cancel or the deadline ends git's process tree
+/// ([`terminate_sync`]). A git that exited before the loop saw the fired
+/// cancel (the cancel's own SIGTERM ends it at once) still makes the call
+/// [`Error::Canceled`], and what it started is killed. The pipe readers are
+/// then waited on for at most [`PIPE_DRAIN`]: a process outside the tree can
+/// keep a pipe open, and a reader still blocked after that is left to end
+/// with it. After a normal exit the readers are waited on until git's pipes
+/// close, unless `cancel` fires meanwhile, which kills what is left of the
+/// tree and starts the [`PIPE_DRAIN`] bound. git is reaped last, after
+/// `cancel` stopped naming its tree.
+///
+/// An `index_writer` (the stat-cache refresh) that a cancel or the deadline
+/// finds running on unix is never killed: a SIGKILL can land while it holds
+/// `index.lock`, which git removes from its SIGTERM handler alone. It gets the
+/// cancel's SIGTERM and SIGCONT; the call returns [`Error::Canceled`] (or
+/// [`Error::CliTimeout`]) at once, and [`reap_writer`] waits for git off this
+/// thread, asking it again at the deadline.
 fn wait_sync(
 	argv: &[String],
 	mut child: std::process::Child,
-	stdout: Option<std::thread::JoinHandle<String>>,
-	stderr: Option<std::thread::JoinHandle<String>>,
+	tree: Option<&Arc<ProcessTree>>,
+	readers: [Option<std::thread::JoinHandle<String>>; 2],
 	timeout: Duration,
+	cancel: Option<&GitCancel>,
+	index_writer: bool,
 ) -> Result<CliOutput> {
+	enum End {
+		Exited,
+		Deadline,
+		Canceled,
+	}
+	let cancelled = || cancel.is_some_and(GitCancel::is_cancelled);
+	let group = tree.map(Arc::as_ref);
 	let deadline = std::time::Instant::now() + timeout;
-	let status = loop {
-		match child.try_wait()? {
-			Some(status) => break Some(status),
-			None if std::time::Instant::now() >= deadline => {
-				terminate_sync(&mut child, TERMINATE_GRACE);
-				break None;
+	let polled = loop {
+		match child_has_exited(&mut child) {
+			Ok(true) if cancelled() => {
+				// The caller gave up, and what git started may run on and hold
+				// its pipes.
+				kill_tree(&mut child, group);
+				break Ok(End::Canceled);
 			},
-			None => std::thread::sleep(Duration::from_millis(10)),
+			Ok(true) => break Ok(End::Exited),
+			Ok(false)
+				if index_writer
+					&& cfg!(unix)
+					&& (cancelled() || std::time::Instant::now() >= deadline) =>
+			{
+				let canceled = cancelled();
+				// The cancel signalled the group itself; without a tree it
+				// could not. Past the deadline the reaper asks at once.
+				if canceled && group.is_none() {
+					term_tree(&child, None);
+				}
+				if let Some(cancel) = cancel {
+					cancel.leave();
+				}
+				// The readers are detached: they end when git's pipes close.
+				drop(readers);
+				reap_writer(child, tree.cloned(), deadline);
+				return Err(if canceled {
+					Error::Canceled
+				} else {
+					Error::CliTimeout { command: format!("git {}", argv.join(" ")) }
+				});
+			},
+			Ok(false) if cancelled() => {
+				terminate_sync(&mut child, group, TERMINATE_GRACE);
+				break Ok(End::Canceled);
+			},
+			Ok(false) if std::time::Instant::now() >= deadline => {
+				terminate_sync(&mut child, group, TERMINATE_GRACE);
+				break Ok(End::Deadline);
+			},
+			Ok(false) => std::thread::sleep(SYNC_POLL),
+			Err(err) => {
+				kill_tree(&mut child, group);
+				break Err(err);
+			},
 		}
 	};
-	// The child has exited (or been killed), so the pipes reach EOF and the
-	// readers terminate; join can only block briefly on the final drain.
-	let stdout = stdout.map_or_default(|h| h.join().unwrap_or_default());
-	let stderr = stderr.map_or_default(|h| h.join().unwrap_or_default());
-	let Some(status) = status else {
-		return Err(Error::CliTimeout { command: format!("git {}", argv.join(" ")) });
+	let mut end = match polled {
+		Ok(end) => end,
+		Err(err) => {
+			if let Some(cancel) = cancel {
+				cancel.leave();
+			}
+			let _ = child.wait();
+			return Err(Error::Io(err));
+		},
 	};
-	Ok(CliOutput { exit_code: status.code().unwrap_or(-1), stdout, stderr })
+	let finished = || {
+		readers.iter().all(|reader| {
+			reader
+				.as_ref()
+				.is_none_or(std::thread::JoinHandle::is_finished)
+		})
+	};
+	let mut drain_by = (!matches!(end, End::Exited)).then(|| std::time::Instant::now() + PIPE_DRAIN);
+	while !finished() {
+		match drain_by {
+			Some(by) if std::time::Instant::now() >= by => break,
+			None if cancelled() => {
+				// git exited, but what it started still holds its pipes: the
+				// caller gave up, so end them too.
+				kill_tree(&mut child, group);
+				end = End::Canceled;
+				drain_by = Some(std::time::Instant::now() + PIPE_DRAIN);
+			},
+			_ => std::thread::sleep(SYNC_POLL),
+		}
+	}
+	if let Some(cancel) = cancel {
+		cancel.leave();
+	}
+	let status = child.wait()?;
+	// A reader still blocked is detached: it ends when the last holder of its
+	// pipe closes it.
+	let [stdout, stderr] = readers.map(|reader| {
+		reader
+			.filter(std::thread::JoinHandle::is_finished)
+			.map_or_default(|h| h.join().unwrap_or_default())
+	});
+	match end {
+		End::Exited => Ok(CliOutput { exit_code: status.code().unwrap_or(-1), stdout, stderr }),
+		End::Deadline => Err(Error::CliTimeout { command: format!("git {}", argv.join(" ")) }),
+		End::Canceled => Err(Error::Canceled),
+	}
 }
 
-/// SIGTERM, grace period, then SIGKILL — the synchronous twin of [`terminate`].
+/// Wait for a cancelled or timed-out index writer to exit after its SIGTERM,
+/// then reap it, on a thread of its own: its call has returned. Once git
+/// exits, what it started is killed, as [`wait_sync`] does for a cancelled
+/// tree.
+///
+/// This git is never killed. It may hold `index.lock`, which it removes from
+/// its SIGTERM handler alone: a SIGKILL strands the lock, and every later
+/// write in that worktree fails until a person deletes it. At `deadline`, the
+/// call's own, the tree is asked again (SIGTERM and SIGCONT, which a stopped
+/// writer needs to run the handler at all) and the pid of a git still alive
+/// after the grace is reported on stderr, so the one process that can still
+/// hold the lock can be found. The reaper thread then goes on waiting: the
+/// lock outlives this process, the wait does not.
+///
+/// When no thread can be started the wait runs here, and the call returns
+/// late rather than SIGKILL git mid-write: after the deadline's report it
+/// returns and leaves git unreaped.
+fn reap_writer(
+	child: std::process::Child,
+	tree: Option<Arc<ProcessTree>>,
+	deadline: std::time::Instant,
+) {
+	fn reap(
+		mut child: std::process::Child,
+		tree: Option<Arc<ProcessTree>>,
+		deadline: std::time::Instant,
+		detached: bool,
+	) {
+		let group = tree.as_deref();
+		let mut asked_again = false;
+		loop {
+			match child_has_exited(&mut child) {
+				Ok(true) | Err(_) => {
+					kill_tree(&mut child, group);
+					break;
+				},
+				Ok(false) if !asked_again && std::time::Instant::now() >= deadline => {
+					asked_again = true;
+					term_tree(&child, group);
+					let grace = std::time::Instant::now() + TERMINATE_GRACE;
+					while std::time::Instant::now() < grace
+						&& matches!(child_has_exited(&mut child), Ok(false))
+					{
+						std::thread::sleep(SYNC_POLL);
+					}
+					if matches!(child_has_exited(&mut child), Ok(false)) {
+						eprintln!(
+							"git {} still holds the index after its deadline; it was sent SIGTERM and \
+							 SIGCONT and is not killed, which would strand .git/index.lock",
+							child.id()
+						);
+						if !detached {
+							return;
+						}
+					}
+				},
+				Ok(false) => std::thread::sleep(SYNC_POLL),
+			}
+		}
+		let _ = child.wait();
+	}
+	let (send, receive) = std::sync::mpsc::channel();
+	let reaper = std::thread::Builder::new()
+		.name("git-cli-reap".into())
+		.spawn(move || {
+			if let Ok((child, tree)) = receive.recv() {
+				reap(child, tree, deadline, true);
+			}
+		});
+	match reaper {
+		Ok(_) => {
+			if let Err(std::sync::mpsc::SendError((child, tree))) = send.send((child, tree)) {
+				reap(child, tree, deadline, false);
+			}
+		},
+		Err(_) => reap(child, tree, deadline, false),
+	}
+}
+
+/// Ask git's process tree to end: SIGTERM and SIGCONT to the group, or to git
+/// alone without a tree (see [`ProcessTree::terminate`]). Off unix there is no
+/// SIGTERM, and nothing is sent.
+#[cfg_attr(
+	not(unix),
+	allow(
+		clippy::missing_const_for_fn,
+		reason = "off unix it sends nothing; the signature matches the unix one"
+	)
+)]
+fn term_tree(child: &std::process::Child, tree: Option<&ProcessTree>) {
+	#[cfg(unix)]
+	if let Some(tree) = tree {
+		tree.terminate();
+	} else {
+		// SAFETY: plain kill(2) on a pid we own and have not reaped.
+		unsafe {
+			libc::kill(child.id() as i32, libc::SIGTERM);
+			libc::kill(child.id() as i32, libc::SIGCONT);
+		}
+	}
+	#[cfg(not(unix))]
+	let _ = (child, tree);
+}
+
+/// SIGTERM, grace period, then SIGKILL — the synchronous twin of [`terminate`],
+/// sent to git's whole process tree.
 ///
 /// git unlinks its lock files (`index.lock`, ref locks) from its SIGTERM
 /// handler and cannot on SIGKILL. A deadline that only SIGKILLs leaves a stale
 /// lock behind, and every later write in that worktree fails until someone
 /// deletes it by hand.
-fn terminate_sync(child: &mut std::process::Child, grace: Duration) {
+///
+/// The tree gets the SIGTERM with git, and the SIGKILL once git has exited or
+/// the grace ended: a hook, filter or submodule `git status` that git started
+/// would otherwise run on, and hold git's pipes, after git is gone. The child
+/// is left unreaped (see [`child_has_exited`]). Without a tree (Windows when
+/// the Job could not be made) the signals reach git alone; off unix there is no
+/// SIGTERM to give `grace` to, so the kill is the only signal.
+fn terminate_sync(child: &mut std::process::Child, tree: Option<&ProcessTree>, grace: Duration) {
+	term_tree(child, tree);
 	#[cfg(unix)]
 	{
-		// SAFETY: plain kill(2) on a pid we own; no memory is touched.
-		unsafe {
-			libc::kill(child.id() as i32, libc::SIGTERM);
-		}
 		let deadline = std::time::Instant::now() + grace;
 		while std::time::Instant::now() < deadline {
-			if matches!(child.try_wait(), Ok(Some(_))) {
-				return;
+			if matches!(child_has_exited(child), Ok(true) | Err(_)) {
+				break;
 			}
-			std::thread::sleep(Duration::from_millis(10));
+			std::thread::sleep(SYNC_POLL);
 		}
 	}
-	// Off unix there is no SIGTERM to give `grace` to: the kill below is the
-	// only signal.
 	#[cfg(not(unix))]
 	let _ = grace;
-	let _ = child.kill();
-	let _ = child.wait();
+	kill_tree(child, tree);
+}
+
+/// End git's process tree at once (SIGKILL to the group; `TerminateJobObject`),
+/// or git alone without a tree. The child is not reaped.
+fn kill_tree(child: &mut std::process::Child, tree: Option<&ProcessTree>) {
+	match tree {
+		Some(tree) => tree.kill(),
+		None => {
+			let _ = child.kill();
+		},
+	}
 }
 
 /// Drain a child stream on a helper thread, mirroring [`read_capped`].
@@ -887,9 +1379,257 @@ wait $sleeper
 			.stderr(Stdio::null())
 			.spawn()?;
 		let started = std::time::Instant::now();
-		terminate_sync(&mut child, Duration::from_millis(200));
-		assert!(child.try_wait()?.is_some(), "child outlived the grace period");
+		terminate_sync(&mut child, None, Duration::from_millis(200));
+		// `terminate_sync` leaves the reap to its caller: the wait returns at
+		// once only when the kill already ended the child.
+		child.wait()?;
 		assert!(started.elapsed() < Duration::from_secs(5), "took {:?}", started.elapsed());
+		Ok(())
+	}
+
+	/// A `!` alias that stands in for a git holding `index.lock`: it takes the
+	/// lock, records its pid, and removes the lock from its SIGTERM handler,
+	/// as git does, after `$3` seconds (a large index write that is still
+	/// going). With `$4` it first starts that program, which stands for a
+	/// hook or filter git started. git runs the alias with `clean_on_exit`
+	/// and waits for it on SIGTERM, so git outlives the handler.
+	#[cfg(unix)]
+	const LOCK_WRITER: &str = r#"#!/bin/sh
+trap 'sleep "$3"; rm -f "$1"; kill $sleeper 2>/dev/null; exit 143' TERM
+: > "$1"
+[ -z "$4" ] || "$4" "$5" &
+echo $$ > "$2"
+sleep 120 & sleeper=$!
+wait $sleeper
+"#;
+
+	/// A process the lock writer starts that ignores SIGTERM: only a kill of
+	/// the whole tree ends it.
+	#[cfg(unix)]
+	const DEAF_CHILD: &str = r#"#!/bin/sh
+trap '' TERM
+echo $$ > "$1"
+exec sleep 120
+"#;
+
+	/// [`LOCK_WRITER`] run as git's `!` alias by the writable runner on a
+	/// thread of its own, with a cancel.
+	#[cfg(unix)]
+	struct LockWriter {
+		_dir:   tempfile::TempDir,
+		lock:   std::path::PathBuf,
+		pid:    libc::pid_t,
+		deaf:   Option<libc::pid_t>,
+		call:   std::thread::JoinHandle<Result<CliOutput>>,
+		cancel: GitCancel,
+	}
+
+	#[cfg(unix)]
+	impl LockWriter {
+		/// Start the alias and wait until it holds the lock and recorded its
+		/// pid (and its child's, with `deaf_child`).
+		fn start(timeout: Duration, handler_secs: u32, deaf_child: bool) -> std::io::Result<Self> {
+			let dir = tempfile::tempdir()?;
+			let [lock, pid_file, deaf_file] =
+				["index.lock", "writer.pid", "deaf.pid"].map(|name| dir.path().join(name));
+			let writer = dir.path().join("hold-index-lock.sh");
+			let deaf = dir.path().join("deaf-child.sh");
+			crate::testprog::write(&writer, LOCK_WRITER);
+			crate::testprog::write(&deaf, DEAF_CHILD);
+			let args = [
+				"-c".to_owned(),
+				format!("alias.hold-index-lock=!{}", writer.display()),
+				"hold-index-lock".to_owned(),
+				lock.display().to_string(),
+				pid_file.display().to_string(),
+				handler_secs.to_string(),
+				if deaf_child {
+					deaf.display().to_string()
+				} else {
+					String::new()
+				},
+				deaf_file.display().to_string(),
+			];
+			let cancel = GitCancel::new();
+			let call = {
+				let (cwd, cancel) = (dir.path().to_path_buf(), cancel.clone());
+				std::thread::spawn(move || {
+					run_sync_writable_capped(&cwd, &args, timeout, OUTPUT_LIMIT_BYTES, Some(&cancel))
+				})
+			};
+			let read_pid = |path: &std::path::Path| -> Option<libc::pid_t> {
+				std::fs::read_to_string(path).ok()?.trim().parse().ok()
+			};
+			let by = std::time::Instant::now() + Duration::from_secs(60);
+			loop {
+				let deaf = read_pid(&deaf_file);
+				if let Some(pid) = read_pid(&pid_file)
+					&& lock.exists()
+					&& (!deaf_child || deaf.is_some())
+				{
+					return Ok(Self { _dir: dir, lock, pid, deaf, call, cancel });
+				}
+				if std::time::Instant::now() >= by || call.is_finished() {
+					return Err(std::io::Error::other(
+						"UNKNOWN: the alias never took the lock; nothing was measured",
+					));
+				}
+				std::thread::sleep(Duration::from_millis(5));
+			}
+		}
+
+		/// The state letter `ps` reports for `pid` (`T` stopped, `Z` zombie),
+		/// or `None` when no such process exists.
+		fn state(pid: libc::pid_t) -> Option<char> {
+			if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+				return stat[stat.rfind(')')? + 1..].trim_start().chars().next();
+			}
+			let ps = std::process::Command::new("ps")
+				.args(["-o", "stat=", "-p", &pid.to_string()])
+				.output()
+				.ok()?;
+			String::from_utf8_lossy(&ps.stdout).trim().chars().next()
+		}
+
+		fn alive(pid: libc::pid_t) -> bool {
+			Self::state(pid).is_some_and(|state| state != 'Z')
+		}
+
+		/// Stop the writer, as a debugger or a job-control SIGTSTP would.
+		fn stop(&self) {
+			// SAFETY: plain kill(2) on a process this fixture started.
+			unsafe {
+				libc::kill(self.pid, libc::SIGSTOP);
+			}
+			assert!(
+				Self::wait_until(|| Self::state(self.pid) == Some('T'), Duration::from_secs(10)),
+				"UNKNOWN: the lock owner never stopped; nothing was measured"
+			);
+		}
+
+		fn wait_until(mut done: impl FnMut() -> bool, by: Duration) -> bool {
+			let until = std::time::Instant::now() + by;
+			while std::time::Instant::now() < until {
+				if done() {
+					return true;
+				}
+				std::thread::sleep(Duration::from_millis(20));
+			}
+			done()
+		}
+	}
+
+	#[cfg(unix)]
+	impl Drop for LockWriter {
+		fn drop(&mut self) {
+			for pid in std::iter::once(self.pid).chain(self.deaf) {
+				// SAFETY: plain kill(2) on a process this fixture started.
+				unsafe {
+					libc::kill(pid, libc::SIGKILL);
+				}
+			}
+		}
+	}
+
+	/// A cancelled index writer removes its own `index.lock`, also when it
+	/// was stopped as the cancel fired: a stopped process runs no handler
+	/// until it is continued, so the cancel sends SIGCONT with its SIGTERM.
+	/// A cancel that only sends SIGTERM leaves the lock as long as the
+	/// process stays stopped, and every later write in that worktree fails.
+	#[cfg(unix)]
+	fn cancelled_index_writer_removes_its_lock(
+		stopped: bool,
+	) -> std::result::Result<(), Box<dyn std::error::Error>> {
+		let writer = LockWriter::start(Duration::from_secs(120), 0, false)?;
+		if stopped {
+			writer.stop();
+		}
+		let cancelled_at = std::time::Instant::now();
+		writer.cancel.cancel();
+		let gone = LockWriter::wait_until(|| !writer.lock.exists(), Duration::from_secs(15));
+		assert!(
+			gone,
+			"the cancelled writer kept index.lock for {:?} (stopped: {stopped})",
+			cancelled_at.elapsed()
+		);
+		Ok(())
+	}
+
+	/// Control: the cancel of a running index writer removes the lock.
+	#[cfg(unix)]
+	#[test]
+	fn a_cancelled_index_writer_removes_its_lock()
+	-> std::result::Result<(), Box<dyn std::error::Error>> {
+		cancelled_index_writer_removes_its_lock(false)
+	}
+
+	/// A stopped index writer runs its SIGTERM handler once the cancel's
+	/// SIGCONT reaches it, and removes its own lock.
+	#[cfg(unix)]
+	#[test]
+	fn a_cancelled_index_writer_that_was_stopped_removes_its_lock()
+	-> std::result::Result<(), Box<dyn std::error::Error>> {
+		cancelled_index_writer_removes_its_lock(true)
+	}
+
+	/// An index writer is never killed, not even at its deadline: a SIGKILL
+	/// can land while it writes the index and strands `index.lock`. At the
+	/// deadline it is asked again (SIGTERM and SIGCONT, as it may be stopped)
+	/// and waited for, past the grace a call's other children get, and the
+	/// call returns its deadline error. The writer here is stopped and takes
+	/// 7 s on SIGTERM, more than [`TERMINATE_GRACE`].
+	#[cfg(unix)]
+	#[test]
+	fn an_index_writer_at_its_deadline_is_asked_again_and_never_killed()
+	-> std::result::Result<(), Box<dyn std::error::Error>> {
+		let writer = LockWriter::start(Duration::from_secs(3), 7, false)?;
+		writer.stop();
+		assert!(
+			!writer.call.is_finished(),
+			"UNKNOWN: the deadline passed before the writer stopped; nothing was measured"
+		);
+		let started = std::time::Instant::now();
+		let gone = LockWriter::wait_until(|| !writer.lock.exists(), Duration::from_secs(30));
+		assert!(
+			gone,
+			"index.lock stayed for {:?}: the writer was killed or never continued",
+			started.elapsed()
+		);
+		assert!(
+			LockWriter::wait_until(|| writer.call.is_finished(), Duration::from_secs(10)),
+			"the call never returned"
+		);
+		Ok(())
+	}
+
+	/// Once a cancelled index writer has exited, the reaper ends the rest of
+	/// its tree: a hook or filter it started would outlive it, and hold its
+	/// pipes. The fixture's child ignores SIGTERM, so only that kill ends it.
+	///
+	/// The writer takes 3 s to handle the SIGTERM, so the call is certain to
+	/// find it running on the poll after the cancel and hand it to the reaper.
+	/// A writer that exits first is killed by `wait_sync`'s own cancel arm,
+	/// which leaves the reaper's kill untested (on a fast runner that arm won
+	/// every time, and the row passed at a plant that removes the reaper's
+	/// kill: platform-checks 52508424575, Ubuntu).
+	#[cfg(unix)]
+	#[test]
+	fn the_reaper_kills_what_a_cancelled_index_writer_started()
+	-> std::result::Result<(), Box<dyn std::error::Error>> {
+		let writer = LockWriter::start(Duration::from_secs(120), 3, true)?;
+		let deaf = writer
+			.deaf
+			.ok_or("UNKNOWN: the fixture recorded no child pid")?;
+		assert!(LockWriter::alive(deaf), "UNKNOWN: the child was gone before the cancel");
+		writer.cancel.cancel();
+		assert!(
+			LockWriter::wait_until(|| !writer.lock.exists(), Duration::from_secs(15)),
+			"UNKNOWN: the writer never handled the cancel's SIGTERM"
+		);
+		assert!(
+			LockWriter::wait_until(|| !LockWriter::alive(deaf), Duration::from_secs(20)),
+			"the reaper left the SIGTERM-ignoring child of the writer running"
+		);
 		Ok(())
 	}
 }
