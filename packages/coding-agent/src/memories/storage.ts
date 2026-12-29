@@ -1,4 +1,5 @@
 import { Database } from "bun:sqlite";
+import { initializeSqliteSchema } from "@oh-my-pi/pi-utils";
 
 export interface MemoryThread {
 	id: string;
@@ -80,15 +81,7 @@ function missingThreadStampColumns(db: Database): Array<(typeof THREAD_STAMP_COL
 	return THREAD_STAMP_COLUMNS.filter(([name]) => !columns.has(name));
 }
 
-export function openMemoryDb(dbPath: string): Database {
-	const db = new Database(dbPath);
-	// Install the busy handler BEFORE any lock-taking statement. See #2421. It is 5 s, not getDbBusyTimeoutMs(): the
-	// 1 s a headless host gets would drop memory writes that another process's short write to agent.db delays.
-	db.exec("PRAGMA busy_timeout = 5000");
-	db.exec(`
-PRAGMA journal_mode=WAL;
-PRAGMA synchronous=NORMAL;
-
+const MEMORY_SCHEMA = `
 CREATE TABLE IF NOT EXISTS threads (
 	id TEXT PRIMARY KEY,
 	updated_at INTEGER NOT NULL,
@@ -131,18 +124,28 @@ CREATE TABLE IF NOT EXISTS jobs (
 	last_success_watermark INTEGER,
 	PRIMARY KEY (kind, job_key)
 );
-`);
+`;
+
+function applyMemorySchema(db: Database): void {
+	db.exec(MEMORY_SCHEMA);
 	// A store made before the startup scan reused thread rows gains their file stamps; its rows hold
-	// none, so each session's header is read once more and its row then records them. A migrated store
-	// is read without a lock, so its open never waits on another process's write. A missing column is
-	// read again under the write lock: two processes opening such a store at once would otherwise both
-	// find it missing, and the second ALTER would fail.
-	if (missingThreadStampColumns(db).length > 0) {
-		db.transaction(() => {
-			for (const [name, type] of missingThreadStampColumns(db)) {
-				db.exec(`ALTER TABLE threads ADD COLUMN ${name} ${type}`);
-			}
-		}).immediate();
+	// none, so each session's header is read once more and its row then records them.
+	for (const [name, type] of missingThreadStampColumns(db)) {
+		db.exec(`ALTER TABLE threads ADD COLUMN ${name} ${type}`);
+	}
+}
+
+export function openMemoryDb(dbPath: string): Database {
+	const db = new Database(dbPath);
+	try {
+		// Install the busy handler BEFORE any lock-taking statement. See #2421. It is 5 s, not getDbBusyTimeoutMs(): the
+		// 1 s a headless host gets would drop memory writes that another process's short write to agent.db delays.
+		db.exec("PRAGMA busy_timeout = 5000");
+		db.exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;");
+		initializeSqliteSchema(db, () => applyMemorySchema(db));
+	} catch (error) {
+		db.close();
+		throw error;
 	}
 	return db;
 }
@@ -489,6 +492,25 @@ WHERE kind = ? AND job_key = ?
 	);
 }
 
+/**
+ * Marks a running stage-1 job done (success watermark advanced) when `ownershipToken` still owns it.
+ * Returns false, writing nothing, once another worker has taken the lease.
+ */
+function completeOwnedStage1Job(db: Database, threadId: string, ownershipToken: string, nowSec: number): boolean {
+	const matched = db
+		.prepare("SELECT 1 AS ok FROM jobs WHERE kind = ? AND job_key = ? AND status = 'running' AND ownership_token = ?")
+		.get(STAGE1_KIND, threadId, ownershipToken) as { ok?: number } | undefined;
+	if (!matched?.ok) return false;
+
+	db.prepare(`
+UPDATE jobs
+SET status = 'done', finished_at = ?, lease_until = NULL, retry_at = NULL,
+	last_error = NULL, last_success_watermark = input_watermark
+WHERE kind = ? AND job_key = ? AND ownership_token = ?
+`).run(nowSec, STAGE1_KIND, threadId, ownershipToken);
+	return true;
+}
+
 export function markStage1SucceededWithOutput(
 	db: Database,
 	params: {
@@ -504,19 +526,7 @@ export function markStage1SucceededWithOutput(
 ): boolean {
 	const { threadId, ownershipToken, sourceUpdatedAt, rawMemory, rolloutSummary, rolloutSlug, nowSec, cwd } = params;
 	const tx = db.transaction(() => {
-		const matched = db
-			.prepare(
-				"SELECT 1 AS ok FROM jobs WHERE kind = ? AND job_key = ? AND status = 'running' AND ownership_token = ?",
-			)
-			.get(STAGE1_KIND, threadId, ownershipToken) as { ok?: number } | undefined;
-		if (!matched?.ok) return false;
-
-		db.prepare(`
-UPDATE jobs
-SET status = 'done', finished_at = ?, lease_until = NULL, retry_at = NULL,
-	last_error = NULL, last_success_watermark = input_watermark
-WHERE kind = ? AND job_key = ? AND ownership_token = ?
-`).run(nowSec, STAGE1_KIND, threadId, ownershipToken);
+		if (!completeOwnedStage1Job(db, threadId, ownershipToken, nowSec)) return false;
 
 		db.prepare(`
 INSERT INTO stage1_outputs (thread_id, source_updated_at, raw_memory, rollout_summary, rollout_slug, generated_at)
@@ -542,19 +552,7 @@ export function markStage1SucceededNoOutput(
 ): boolean {
 	const { threadId, ownershipToken, sourceUpdatedAt, nowSec, cwd } = params;
 	const tx = db.transaction(() => {
-		const matched = db
-			.prepare(
-				"SELECT 1 AS ok FROM jobs WHERE kind = ? AND job_key = ? AND status = 'running' AND ownership_token = ?",
-			)
-			.get(STAGE1_KIND, threadId, ownershipToken) as { ok?: number } | undefined;
-		if (!matched?.ok) return false;
-
-		db.prepare(`
-UPDATE jobs
-SET status = 'done', finished_at = ?, lease_until = NULL, retry_at = NULL,
-	last_error = NULL, last_success_watermark = input_watermark
-WHERE kind = ? AND job_key = ? AND ownership_token = ?
-`).run(nowSec, STAGE1_KIND, threadId, ownershipToken);
+		if (!completeOwnedStage1Job(db, threadId, ownershipToken, nowSec)) return false;
 
 		db.prepare("DELETE FROM stage1_outputs WHERE thread_id = ?").run(threadId);
 		enqueueGlobalWatermark(db, sourceUpdatedAt, cwd, { forceDirtyWhenNotAdvanced: true });
@@ -580,6 +578,24 @@ WHERE kind = ? AND job_key = ? AND status = 'running' AND ownership_token = ?
 	return Number(result.changes ?? 0) > 0;
 }
 
+interface GlobalJobState {
+	status: string;
+	lease_until: number | null;
+	input_watermark: number | null;
+	last_success_watermark: number | null;
+	retry_at: number | null;
+	retry_remaining: number;
+}
+
+/** The lease, watermark and retry columns of the global phase-2 job row, read to explain a failed claim. */
+function readGlobalJobState(db: Database, jobKey: string): GlobalJobState | undefined {
+	return db
+		.prepare(
+			"SELECT status, lease_until, input_watermark, last_success_watermark, retry_at, retry_remaining FROM jobs WHERE kind = ? AND job_key = ?",
+		)
+		.get(GLOBAL_KIND, jobKey) as GlobalJobState | undefined;
+}
+
 export function tryClaimGlobalPhase2Job(
 	db: Database,
 	params: { workerId: string; leaseSeconds: number; nowSec: number; cwd: string },
@@ -587,20 +603,7 @@ export function tryClaimGlobalPhase2Job(
 	const { workerId, leaseSeconds, nowSec, cwd } = params;
 	const jobKey = globalJobKey(cwd);
 	ensureGlobalJob(db, cwd);
-	const pre = db
-		.prepare(
-			"SELECT status, lease_until, input_watermark, last_success_watermark, retry_at, retry_remaining FROM jobs WHERE kind = ? AND job_key = ?",
-		)
-		.get(GLOBAL_KIND, jobKey) as
-		| {
-				status: string;
-				lease_until: number | null;
-				input_watermark: number | null;
-				last_success_watermark: number | null;
-				retry_at: number | null;
-				retry_remaining: number;
-		  }
-		| undefined;
+	const pre = readGlobalJobState(db, jobKey);
 	if (!pre) return { kind: "skipped_not_dirty" };
 	const ownershipToken = crypto.randomUUID();
 	const claimed = db
@@ -643,20 +646,7 @@ WHERE kind = ? AND job_key = ?
 		return { kind: "skipped_not_dirty" };
 	}
 
-	const post = db
-		.prepare(
-			"SELECT status, lease_until, input_watermark, last_success_watermark, retry_at, retry_remaining FROM jobs WHERE kind = ? AND job_key = ?",
-		)
-		.get(GLOBAL_KIND, jobKey) as
-		| {
-				status: string;
-				lease_until: number | null;
-				input_watermark: number | null;
-				last_success_watermark: number | null;
-				retry_at: number | null;
-				retry_remaining: number;
-		  }
-		| undefined;
+	const post = readGlobalJobState(db, jobKey);
 	if (!post) return { kind: "skipped_not_dirty" };
 	if (post.status === "running" && post.lease_until !== null && post.lease_until > nowSec) {
 		return { kind: "skipped_running" };

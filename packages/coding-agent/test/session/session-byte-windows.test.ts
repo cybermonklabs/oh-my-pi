@@ -13,16 +13,16 @@
  * every backend and window read (`byteOffset`, `byteLimit`): NaN or a limit
  * not above 0 covers no bytes, any other limit and any offset its whole part,
  * toward zero (an offset NaN as 0), before the read cuts its window. Every
- * caller passes whole numbers; one row of the window table
+ * caller passes whole numbers, so such a number is outside the rule that an
+ * answer equals the one the commit before gave; one row of the window table
  * ({@link NOT_WHOLE_WINDOW}) shows the rule.
  *
  * Memory, file and SQLite storage always run, and Redis storage over a fake
- * client (`test/helpers/fake-redis.ts`); PostgreSQL, MySQL (or
- * MariaDB) and a Redis server when `OMP_TEST_SQL_POSTGRES_URL`,
- * `OMP_TEST_SQL_MYSQL_URL` and `OMP_TEST_REDIS_URL` name one. Each backend's
- * clients, files, table and keys are released after its cases, each release
- * tried whatever the others did, and every case and hook has a timeout of its
- * own.
+ * client; PostgreSQL, MySQL (or MariaDB) and a Redis server when
+ * `OMP_TEST_SQL_POSTGRES_URL`, `OMP_TEST_SQL_MYSQL_URL` and
+ * `OMP_TEST_REDIS_URL` name one. Each backend's clients, files, table and
+ * keys are released after its cases, each release tried whatever the others
+ * did, and every case and hook has a timeout of its own.
  */
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
 import {
@@ -43,6 +43,7 @@ import {
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { RedisClient, SQL } from "bun";
 import { createFakeRedis } from "../helpers/fake-redis";
+import { openTestSqlClient } from "../helpers/sql-session-storage";
 
 const WRITTEN: SessionTitleUpdate = { title: "Written title", source: "auto", updatedAt: "2026-11-27T00:00:01.000Z" };
 const RENAMED: SessionTitleUpdate = {
@@ -148,7 +149,9 @@ const SQL_BACKENDS: readonly BackendName[] = ["sqlite", "postgres", "mysql"];
 const REDIS_BACKENDS: readonly BackendName[] = ["redis (fake)", "redis (server)"];
 const INDEXED_BACKENDS: readonly BackendName[] = [...SQL_BACKENDS, ...REDIS_BACKENDS];
 
-/** The answers a backend gives that the reference does not, each kept, with why. */
+/**
+ * The answers a backend gives that the reference does not, each kept, with why.
+ */
 const EXCEPTIONS: ReadonlyArray<{ backends: readonly BackendName[]; rules: Partial<Rules>; reason: string }> = [
 	{
 		backends: ["file"],
@@ -351,7 +354,8 @@ async function sqlStore(adapter: SqlSessionStorageAdapter, url: string, cleanup:
 	const table = `omp_byte_windows_${crypto.randomUUID().replaceAll("-", "").slice(0, 20)}`;
 	const dir = adapter === "sqlite" ? await TempDir.create("@omp-byte-windows-") : undefined;
 	if (dir) cleanup.defer(() => dir.remove());
-	const client = (): SQL => (dir ? new SQL({ adapter: "sqlite", filename: dir.join("sessions.db") }) : new SQL(url));
+	const client = (): SQL =>
+		dir ? openTestSqlClient({ adapter: "sqlite", filename: dir.join("sessions.db") }) : new SQL(url);
 	// Registered before any client the store opens, so they run after those end; the stack runs them last first, so
 	// the drops run in the order `_parts`, `_blobs`, `_refs`, the session table, and the dropping client ends after.
 	let dropper: SQL | undefined;

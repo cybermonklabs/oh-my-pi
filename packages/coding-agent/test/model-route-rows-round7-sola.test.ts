@@ -12,9 +12,9 @@ import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry
 import * as settingsStream from "@oh-my-pi/pi-coding-agent/session/settings-stream-fn";
 import * as discoveryModule from "@oh-my-pi/pi-coding-agent/task/discovery";
 import * as executorModule from "@oh-my-pi/pi-coding-agent/task/executor";
+import type { SingleResult } from "@oh-my-pi/pi-coding-agent/task/task-details";
 import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
-import type { SingleResult } from "@oh-my-pi/pi-tui/tools/task";
-import { modelSupportsEffortCeiling } from "@oh-my-pi/pi-tui/thinking";
+import { modelSupportsEffortCeiling } from "@oh-my-pi/pi-coding-agent/thinking/levels";
 import {
 	HOUR_MS,
 	OK,

@@ -20,12 +20,12 @@
 import {
 	canonicalJson,
 	type AgentToolCall,
-	type SpeculativeOperationSink,
+	type SpeculativeLaunchAuthorizer,
 	type SpeculativeToolReference,
-	type ToolSpeculationAssessmentContext,
+	type ToolSpeculationFinalizeContext,
 	type ToolSpeculationStreamSession,
 } from "@oh-my-pi/pi-agent-core";
-import type { TaskParams } from "@oh-my-pi/pi-tui/tools/task";
+import type { TaskParams } from "./task-details";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import type { SessionEntry } from "../session/session-entries";
 import type { SpawnRun } from "./spawn-run";
@@ -215,7 +215,7 @@ export interface TaskLauncher {
 }
 
 export interface TaskLaunchSessionOptions {
-	sink: SpeculativeOperationSink;
+	authorizer: SpeculativeLaunchAuthorizer;
 	tool: SpeculativeToolReference;
 	launcher: TaskLauncher;
 	/** Called once when the session stops owning launches (adopted or discarded). */
@@ -224,8 +224,6 @@ export interface TaskLaunchSessionOptions {
 
 /** One streamed `task` call's speculative launches; see the module docs. */
 export class TaskLaunchSession implements ToolSpeculationStreamSession {
-	/** The task tool routes adoption through its own session map, not the tool context. */
-	readonly contextIndependent = true;
 	readonly #options: TaskLaunchSessionOptions;
 	readonly #scanner = new BatchArgsScanner();
 	/** Canonical spawn params per planned index, set synchronously so reconciliation covers in-flight launches. */
@@ -262,7 +260,7 @@ export class TaskLaunchSession implements ToolSpeculationStreamSession {
 	}
 
 	/** The call finished streaming: abort on error or delta, else launch the remainder. */
-	finalize(context: ToolSpeculationAssessmentContext): void {
+	finalize(context: ToolSpeculationFinalizeContext): void {
 		if (this.#closed) return;
 		const spawns = this.#options.launcher.spawns(context.args);
 		if (!spawns) {
@@ -282,23 +280,6 @@ export class TaskLaunchSession implements ToolSpeculationStreamSession {
 	matchesFinalArgs(args: Readonly<Record<string, unknown>>): boolean {
 		const spawns = this.#options.launcher.spawns(args);
 		return spawns !== undefined && this.#matches(spawns);
-	}
-
-	/**
-	 * Settles once every launch queued so far has finished its launch step. Nothing in production
-	 * needs it — `adopt` awaits the same queue — but a test that asserts *no* launch was scheduled
-	 * has no event of its own to wait for, and waiting on time instead is the defect this seam
-	 * exists to remove: a bounded cap is indistinguishable from a pass whenever an await upstream of
-	 * the start grows past it, and a microtask drain is the same mistake in smaller units. The queue
-	 * is already resolved when nothing was scheduled, so the passing path costs nothing.
-	 *
-	 * It is honest about settling and says nothing about vacuity: it also resolves immediately when
-	 * a streamed prefix never closed an item, so a caller whose fixture stops short would pass having
-	 * proved nothing. What makes an assertion behind it meaningful is the mutation control around it
-	 * — the rows that use this red when the behaviour is reverted — not the barrier on its own.
-	 */
-	drained(): Promise<void> {
-		return this.#queue;
 	}
 
 	/**
@@ -358,8 +339,8 @@ export class TaskLaunchSession implements ToolSpeculationStreamSession {
 		index: number,
 	): Promise<void> {
 		if (this.#closed || this.#halted) return;
-		const { sink, tool, launcher } = this.#options;
-		const authorization = (await sink.authorizeLaunch?.({ tool, toolCall, args })) ?? { allowed: false };
+		const { authorizer, tool, launcher } = this.#options;
+		const authorization = await authorizer.authorizeLaunch({ tool, toolCall, args });
 		if (this.#closed) return;
 		if (!authorization.allowed) {
 			this.#halted = true;

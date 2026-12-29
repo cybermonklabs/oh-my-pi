@@ -1,27 +1,34 @@
 import { applyEntryPatches, isEntryPatchRecord } from "@oh-my-pi/pi-utils/entry-patches";
-import type { AgentHubDeps, AgentHubRemote } from "@oh-my-pi/pi-tui/overlays/agent-hub";
-import type { AgentRecordLike } from "@oh-my-pi/pi-tui/overlays/agent-hub-types";
-import { type AgentCostSnapshot, aggregateCost } from "@oh-my-pi/pi-tui/overlays/agent-hub-projection";
-import type { AgentTranscriptEntry, AgentTranscriptSource } from "@oh-my-pi/pi-tui/overlays/agent-transcript-viewer";
-import type { ObservableSession, SessionObserverRegistry } from "@oh-my-pi/pi-tui/overlays/session-observer-registry";
+import type { AgentHubRemote } from "./view-model/overlays/agent-hub";
+import { type AgentCostSnapshot, type AgentTreeSpend, aggregateCost } from "./view-model/overlays/agent-hub-projection";
+import type { AgentTranscriptEntry, AgentTranscriptSource } from "./view-model/overlays/agent-transcript-viewer";
+import type { ObservableSession, SessionObserverRegistry } from "../task/session-observer-registry";
 import { AgentActivityIndex } from "../activity";
 import { getRoleInfo } from "../config/model-roles";
 import type { Settings } from "../config/settings";
 import { IrcBus, type IrcBusApi } from "../irc/bus";
 import { type AgentLifecycleApi, AgentLifecycleManager } from "../registry/agent-lifecycle";
 import { type AgentRef, AgentRegistry, type AgentRegistryApi, MAIN_AGENT_ID } from "../registry/agent-registry";
-import { registerPersistedSubagents, sessionFileBelongsToRoot } from "../registry/persisted-agents";
+import { isSessionTreeRef, registerPersistedSubagents } from "../registry/persisted-agents";
+import { type AiuTotals, sessionAiu } from "../session/aiu-billing";
 import { WINDOW_ENTRY_PATCH_HOOKS } from "../session/entry-patches";
+import type { UsageStatistics } from "../session/session-entries";
 import { normalizeAssistantUsage, parseSessionEntries } from "../session/session-loader";
-import { defaultSessionStorage, readSessionLinesFrom, type SessionStorage } from "../session/session-storage";
+import { jobResultOf } from "../session/transcript/tool-execution";
+import type { AgentHubProps } from "../ui/overlays/pickers/agent-hub";
+
+import {
+	defaultSessionStorage,
+	readSessionLinesFrom,
+	readSessionTextFrom,
+	type SessionStorage,
+} from "../session/session-storage";
 
 /**
  * Transcript reads and parser used by local and host-backed transcript viewers.
  * Reads go through `storage()`, the session storage holding the transcripts:
  * under `session.storage: sql` a transcript is a row with no file behind it.
- * Each read is a window of at most 8 MiB, which the viewer reads on from. The
- * parser applies a window's `entry_patch` records to its entries and returns
- * the records too, for the viewer to apply to entries of earlier windows.
+ * Each read is a window of at most 8 MiB, which the viewer reads on from.
  */
 function transcriptSource(storage: () => SessionStorage): AgentTranscriptSource {
 	return {
@@ -32,7 +39,12 @@ function transcriptSource(storage: () => SessionStorage): AgentTranscriptSource 
 			if (current.isLoaded?.(file) === false) void current.load?.({ paths: [file] }).catch(() => undefined);
 			return current.statSync(file);
 		},
-		readFrom: async (file, offset) => (await readSessionLinesFrom(storage(), file, offset)).text,
+		// A read the viewer does not cap is a window of complete lines, so a long transcript is never read whole.
+		readFrom: async (file, offset, maxBytes) =>
+			(maxBytes === undefined
+				? await readSessionLinesFrom(storage(), file, offset)
+				: await readSessionTextFrom(storage(), file, offset, maxBytes)
+			).text,
 		parseEntries: text => {
 			const parsed = parseSessionEntries(text);
 			applyEntryPatches(parsed, WINDOW_ENTRY_PATCH_HOOKS);
@@ -41,7 +53,10 @@ function transcriptSource(storage: () => SessionStorage): AgentTranscriptSource 
 				if (entry.type === "message") {
 					if (entry.message.role === "assistant") normalizeAssistantUsage(entry.message);
 					entries.push(entry);
-				} else if (entry.type === "model_change" || isEntryPatchRecord(entry)) {
+				} else if (
+					entry.type === "model_change" ||
+					(entry.type === "custom" && (isEntryPatchRecord(entry) || jobResultOf(entry)))
+				) {
 					entries.push(entry);
 				}
 			}
@@ -53,7 +68,7 @@ function transcriptSource(storage: () => SessionStorage): AgentTranscriptSource 
 /** {@link transcriptSource} over the default session storage, for viewers without a session at hand. */
 export const agentTranscriptSource: AgentTranscriptSource = transcriptSource(defaultSessionStorage);
 
-/** Host services used by the roster, without exposing runtime implementation to tui. */
+/** Host services the Agent Hub reads (registry, lifecycle, IRC, activity), plus the transcript source its viewer reads. */
 export function createAgentHubRuntime(
 	options: {
 		registry?: AgentRegistryApi;
@@ -63,32 +78,35 @@ export function createAgentHubRuntime(
 		remote?: AgentHubRemote;
 		settings?: Settings;
 		sessionFile?: string | null;
+		/** Id of the session whose tree the hub lists; refs whose record names it are in scope. */
+		sessionId?: string | null;
 		/** Storage the session's subagent tree lives in (its session manager's); default: the default session storage. */
 		storage?: SessionStorage;
 	} = {},
 ): Pick<
-	AgentHubDeps<AgentRef>,
-	| "registry"
-	| "inSession"
-	| "lifecycle"
-	| "irc"
-	| "activity"
-	| "manageActivityLive"
-	| "transcript"
-	| "loadPersisted"
-	| "getRoleInfo"
-> {
+	AgentHubProps<AgentRef>,
+	"registry" | "inSession" | "lifecycle" | "irc" | "activity" | "manageActivityLive" | "loadPersisted" | "getRoleInfo"
+> & { transcript: AgentTranscriptSource } {
 	const registry = options.registry ?? AgentRegistry.global();
 	const { storage } = options;
 	const rootSessionFile = options.sessionFile?.endsWith(".jsonl") ? options.sessionFile : undefined;
-	const copied = new Set<AgentRecordLike>();
+	const rootSessionId = options.sessionId ?? undefined;
+	// Keyed by id and source transcript, not ref identity: reviving a killed copy
+	// (`AgentRegistry.reopen`) swaps in a new ref on the same transcript.
+	const copied = new Set<string>();
+	const copyKey = (ref: { id: string; sessionFile: string | null }): string => `${ref.id}\0${ref.sessionFile}`;
 	return {
 		registry,
 		// Local roster only: a collab guest mirrors the host's registry, whose
-		// transcript paths never sit under the guest's replica session.
+		// transcript paths never sit under the guest's replica session. A ref that
+		// names this session as its root belongs wherever its transcript lives
+		// (a security scan keeps its tree in the security store).
 		inSession:
 			rootSessionFile && !options.remote
-				? ref => !ref.sessionFile || sessionFileBelongsToRoot(ref.sessionFile, rootSessionFile) || copied.has(ref)
+				? ref =>
+						(rootSessionId !== undefined && ref.history?.rootSessionId === rootSessionId) ||
+						isSessionTreeRef(ref, rootSessionFile) ||
+						copied.has(copyKey(ref))
 				: undefined,
 		lifecycle: () => options.lifecycle ?? AgentLifecycleManager.global(),
 		irc: options.irc ?? IrcBus.global(),
@@ -99,49 +117,71 @@ export function createAgentHubRuntime(
 			registerPersistedSubagents(registry, options.sessionFile, {
 				shouldContinue,
 				storage,
-				onCopiedRef: ref => copied.add(ref),
+				onCopiedRef: ref => copied.add(copyKey(ref)),
 			}),
 		getRoleInfo: options.settings ? role => getRoleInfo(role, options.settings!) : undefined,
 	};
 }
 
 /**
- * Agent Hub cost total for the main session's subagent tree (descendants
- * included). Excludes the main session's own advisors, which the status line
- * bills separately. A ref whose record names its main session
- * (`history.rootSessionId`, written at spawn and restore) counts when that is
- * `rootSessionId`, with or without a transcript (a run with no session keeps
- * its subagents' transcripts outside any session tree). A record that names
- * none (written before records named it) counts by its transcript, only
- * inside `rootSessionFile`'s artifacts tree (the process-global registry keeps
- * earlier sessions' agents), and a file-less one only while this session's
- * observer tracks it.
+ * Agent Hub spend (dollars and AI credits) for the main session's subagent tree
+ * (descendants included). Excludes the main session's own advisors, which the
+ * status line bills separately. With `rootSessionId`, a ref whose record names
+ * its main session (`history.rootSessionId`, written at spawn and restore)
+ * counts when that is `rootSessionId`, with or without a transcript (a run with
+ * no session keeps its subagents' transcripts outside any session tree). Any
+ * other ref with a transcript counts only inside `rootSessionFile`'s artifacts
+ * tree (the process-global registry keeps earlier sessions' agents); a
+ * file-less one counts only while this session's observer tracks it, so
+ * without `observers` only transcript-backed refs count.
  */
 export function sumSubagentTreeCost(args: {
 	refs: readonly AgentRef[];
-	observers: SessionObserverRegistry;
+	observers?: SessionObserverRegistry;
 	rootSessionFile: string | undefined;
-	/** Id of the main session whose tree is summed. */
+	/** Id of the main session whose tree is summed; undefined for a subagent's own tree. */
 	rootSessionId?: string;
 	sessionCosts: WeakMap<object, AgentCostSnapshot>;
-}): number {
+}): AgentTreeSpend {
 	const { observers, rootSessionFile, rootSessionId, sessionCosts } = args;
 	const rows: AgentRef[] = [];
 	const observedById = new Map<string, ObservableSession>();
+	// Multi-session hosts (ACP, SDK) register each root as `kind: "main"` under
+	// its own id, not `MAIN_AGENT_ID`. A root and its advisors are billed apart
+	// from the tree, and a root's transcript always belongs to itself. A `main`
+	// session that names this tree's root (a security scan) is a member, not a root.
+	const mainIds = new Set([MAIN_AGENT_ID]);
 	for (const ref of args.refs) {
-		if (ref.id === MAIN_AGENT_ID) continue;
-		if (ref.kind === "advisor" && (ref.parentId ?? MAIN_AGENT_ID) === MAIN_AGENT_ID) continue;
-		const observed = observers.getSession(ref.id);
+		if (ref.kind === "main" && (rootSessionId === undefined || ref.history?.rootSessionId !== rootSessionId)) {
+			mainIds.add(ref.id);
+		}
+	}
+	for (const ref of args.refs) {
+		if (mainIds.has(ref.id)) continue;
+		if (ref.kind === "advisor" && mainIds.has(ref.parentId ?? MAIN_AGENT_ID)) continue;
+		const observed = observers?.getSession(ref.id);
 		const refRootSessionId = ref.history?.rootSessionId;
 		const inTree =
-			refRootSessionId !== undefined
+			rootSessionId !== undefined && refRootSessionId !== undefined
 				? refRootSessionId === rootSessionId
 				: ref.sessionFile
-					? rootSessionFile !== undefined && sessionFileBelongsToRoot(ref.sessionFile, rootSessionFile)
+					? Boolean(rootSessionFile) && isSessionTreeRef(ref, rootSessionFile)
 					: observed !== undefined;
 		if (!inTree) continue;
 		rows.push(ref);
 		if (observed) observedById.set(ref.id, observed);
 	}
 	return aggregateCost({ rows, observedById, sessionCosts });
+}
+
+/**
+ * A session's server-reported AI credits: its own recorded calls (`usage`, its usage index) plus
+ * its subagent tree's (`tree`, from {@link sumSubagentTreeCost}). Undefined until a call reported
+ * a charge or missed its frame.
+ */
+export function sessionTreeAiu(
+	usage: Pick<UsageStatistics, "aiuNano" | "aiuUnknownCalls">,
+	tree: AgentTreeSpend,
+): AiuTotals | undefined {
+	return sessionAiu({ nano: usage.aiuNano, unknownCalls: usage.aiuUnknownCalls }, tree.aiu);
 }

@@ -18,7 +18,7 @@ import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AgentSession, type AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
-import { ENTRY_PATCH_CUSTOM_TYPE } from "@oh-my-pi/pi-utils/entry-patches";
+import { ENTRY_PATCH_CUSTOM_TYPE } from "@oh-my-pi/pi-coding-agent/session/entry-patches";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import {
 	type CompactionEntry,
@@ -44,7 +44,7 @@ import { collectSubSessions } from "@oh-my-pi/pi-coding-agent/session/sub-sessio
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { SQL } from "bun";
 import { mockSchedulerWaitWithClock } from "../helpers/mock-scheduler-clock";
-import { dropSessionStoreTables } from "../helpers/sql-session-storage";
+import { dropSessionStoreTables, openTestSqlClient } from "../helpers/sql-session-storage";
 
 /** A value longer than this means a transcript was read, written or parsed whole. */
 const WHOLE_VALUE_LIMIT = 16 * 1024 * 1024;
@@ -264,18 +264,24 @@ async function watched<T>(
 			watch.noteValue("Bun.JSONL.parseChunk", input);
 			return parseChunk(input, start, end);
 		}),
-		vi
-			.spyOn(FileSessionStorage.prototype, "writeTextSync")
-			.mockImplementation(function (this: FileSessionStorage, fpath, content, options) {
-				watch.noteValue("storage.writeTextSync", content);
-				writeTextSync.call(this, fpath, content, options);
-			}),
-		vi
-			.spyOn(FileSessionStorage.prototype, "writeTextAtomic")
-			.mockImplementation(function (this: FileSessionStorage, fpath, content, options) {
-				watch.noteValue("storage.writeTextAtomic", content);
-				return writeTextAtomic.call(this, fpath, content, options);
-			}),
+		vi.spyOn(FileSessionStorage.prototype, "writeTextSync").mockImplementation(function (
+			this: FileSessionStorage,
+			fpath,
+			content,
+			options,
+		) {
+			watch.noteValue("storage.writeTextSync", content);
+			writeTextSync.call(this, fpath, content, options);
+		}),
+		vi.spyOn(FileSessionStorage.prototype, "writeTextAtomic").mockImplementation(function (
+			this: FileSessionStorage,
+			fpath,
+			content,
+			options,
+		) {
+			watch.noteValue("storage.writeTextAtomic", content);
+			return writeTextAtomic.call(this, fpath, content, options);
+		}),
 	];
 	try {
 		const result = await action();
@@ -988,7 +994,7 @@ describe.each(sqlTargets)("a 64 MiB transcript on $name SQL storage", ({ url }) 
 		const cwd = dir.join("project");
 		fs.mkdirSync(cwd, { recursive: true });
 		const transcript = await writeLongTranscript(cwd, dir.join("sessions"));
-		const client = new RecordingSqlClient(new SQL(url(dir.path())));
+		const client = new RecordingSqlClient(openTestSqlClient(url(dir.path())));
 		const table = `omp_bounded_${crypto.randomUUID().replaceAll("-", "").slice(0, 12)}`;
 		const storage = await SqlSessionStorage.create({ client, table });
 		cleanups.push(async () => {

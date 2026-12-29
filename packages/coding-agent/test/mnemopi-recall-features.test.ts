@@ -1,17 +1,9 @@
-/**
- * `mnemopi.polyphonicRecall` and `mnemopi.enhancedRecall` must change what the
- * memory tools return, end to end: Settings -> `loadMnemopiConfig` -> per-bank
- * Mnemopi instances -> `recallEnhanced`.
- */
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, expect, it, vi } from "bun:test";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { loadMnemopiConfig } from "@oh-my-pi/pi-coding-agent/mnemopi/config";
-import {
-	loadMnemopi,
-	loadMnemopiCore,
-	MnemopiSessionState,
-	setMnemopiSessionState,
-} from "@oh-my-pi/pi-coding-agent/mnemopi/state";
+import { loadMnemopi, loadMnemopiCore } from "@oh-my-pi/pi-coding-agent/mnemopi/module";
+import { MnemopiSessionState, setMnemopiSessionState } from "@oh-my-pi/pi-coding-agent/mnemopi/state";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools/index";
 import { MemoryRecallTool } from "@oh-my-pi/pi-coding-agent/tools/memory-recall";
 import { MemoryRetainTool } from "@oh-my-pi/pi-coding-agent/tools/memory-retain";
@@ -36,6 +28,17 @@ function startSession(overrides: Record<string, unknown>): { state: MnemopiSessi
 		"mnemopi.llmMode": "none",
 		...overrides,
 	});
+	// Reducer reads go through `getEntries`, so a test that stubs it gives the reducers the same entries. A retain
+	// records its cursor as a custom entry, which this double does not keep.
+	const sessionManager = {
+		getEntries: (): unknown[] => [],
+		getCwd: () => dir.path(),
+		appendCustomEntry: () => "",
+	};
+	Object.assign(
+		sessionManager,
+		sessionReducerReader(() => sessionManager.getEntries()),
+	);
 	const state = new MnemopiSessionState({
 		sessionId: SESSION_ID,
 		config: loadMnemopiConfig(settings, dir.path()),
@@ -46,9 +49,10 @@ function startSession(overrides: Record<string, unknown>): { state: MnemopiSessi
 				getApiKeyForProvider: async () => undefined,
 				resolver: () => async () => undefined,
 			} as never,
-			sessionManager: { ...sessionReducerReader(() => []), getEntries: () => [], getCwd: () => dir.path() } as never,
+			sessionManager: sessionManager as never,
 			emitNotice: () => {},
 			getHindsightSessionState: () => undefined,
+			getToolByName: () => undefined,
 			subscribe: () => () => {},
 		} as never,
 	});
@@ -78,44 +82,65 @@ async function recallText(tools: ToolSession, query: string): Promise<string> {
 }
 
 afterEach(async () => {
+	vi.restoreAllMocks();
 	for (const state of states.splice(0)) await state.dispose();
 	for (const dir of dirs.splice(0)) await dir.remove();
 });
 
-describe("mnemopi.polyphonicRecall", () => {
-	it("surfaces a graph-linked memory that the default recall misses", async () => {
-		const texts: Record<string, string> = {};
-		for (const polyphonicRecall of [false, true]) {
-			const { tools } = startSession({
-				"mnemopi.polyphonicRecall": polyphonicRecall,
-				"mnemopi.proactiveLinking": true,
-			});
-			await retain(
-				tools,
-				"Alice owns the durable launch checklist",
-				"The durable launch checklist lives in the Notion workspace",
-			);
-			texts[String(polyphonicRecall)] = await recallText(tools, "Alice");
-		}
-
-		expect(texts.false).toContain("Alice owns the durable launch checklist");
-		expect(texts.false).not.toContain("Notion workspace");
-		expect(texts.true).toContain("Alice owns the durable launch checklist");
-		expect(texts.true).toContain("The durable launch checklist lives in the Notion workspace");
-	});
+it.each([false, true])("follows graph-linked memories only with polyphonic recall (%s)", async polyphonicRecall => {
+	const { tools } = startSession({ "mnemopi.polyphonicRecall": polyphonicRecall, "mnemopi.proactiveLinking": true });
+	const owner = "Alice owns the durable launch checklist";
+	const linked = "The durable launch checklist lives in the Notion workspace";
+	await retain(tools, owner, linked);
+	const text = await recallText(tools, "Alice");
+	expect(text).toContain(owner);
+	if (polyphonicRecall) expect(text).toContain(linked);
+	else expect(text).not.toContain("Notion workspace");
 });
 
-describe("mnemopi.enhancedRecall", () => {
-	it("reaches recallEnhanced per instance: uncached when off, one hit when on", async () => {
-		for (const enhancedRecall of [false, true]) {
-			const { state, tools } = startSession({ "mnemopi.enhancedRecall": enhancedRecall });
-			await retain(tools, "The deploy runbook lives in the ops wiki");
-			await recallText(tools, "deploy runbook");
-			await recallText(tools, "deploy runbook");
+it.each([false, true])("only enhanced recall uses the per-instance query cache (%s)", async enhancedRecall => {
+	const { state, tools } = startSession({ "mnemopi.enhancedRecall": enhancedRecall });
+	await retain(tools, "The deploy runbook lives in the ops wiki");
+	const memory = state.getScopedRecallTargets()[0].memory;
+	// Each recall bumps the row's recall count; a cache hit replays the first recall's
+	// results, recorded before that bump, while a fresh ranking reads the bumped count.
+	const counts: number[] = [];
+	for (let i = 0; i < 2; i++) {
+		const [hit] = await memory.recallEnhanced("deploy runbook", 5);
+		counts.push(Number(hit?.recall_count));
+	}
+	expect(counts).toEqual(enhancedRecall ? [0, 0] : [0, 1]);
+});
 
-			const cache = state.getScopedRecallTargets()[0].memory.beam.caches.queryCache;
-			if (enhancedRecall) expect(cache?.stats()).toMatchObject({ hits: 1, misses: 1 });
-			else expect(cache).toBeUndefined();
-		}
-	});
+it("reloads the retained-turn cursor after restoring a conversation instead of duplicating retained turns", async () => {
+	const { state } = startSession({ "mnemopi.autoRetain": true, "mnemopi.retainEveryNTurns": 1 });
+	const manager = SessionManager.inMemory();
+	manager.appendMessage({ role: "user", content: "first", timestamp: 1 });
+	manager.appendMessage({ role: "user", content: "second", timestamp: 2 });
+	vi.spyOn(state.session.sessionManager, "getEntries").mockImplementation(() => manager.getEntries());
+	vi.spyOn(state.memory, "retentionCursorRows")
+		.mockResolvedValue([{ content: "", sourceId: SESSION_ID, retainedThroughUserTurn: 3 }])
+		.mockResolvedValueOnce([{ content: "", sourceId: SESSION_ID, retainedThroughUserTurn: 1 }])
+		.mockResolvedValueOnce([{ content: "", sourceId: SESSION_ID, retainedThroughUserTurn: 10 }]);
+	const writes = vi.spyOn(state, "retainMessages").mockResolvedValue(undefined);
+
+	await state.maybeRetainOnAgentEnd([]);
+	const tracking = state.conversationTracking();
+	state.resetConversationTracking();
+	// The failed switch's target has its own cursor, which must not survive rollback.
+	await state.maybeRetainOnAgentEnd([]);
+	state.restoreConversationTracking(tracking);
+
+	// Another process retained this turn while the switch was in progress.
+	manager.appendMessage({ role: "user", content: "third", timestamp: 3 });
+	await state.maybeRetainOnAgentEnd([]);
+	manager.appendMessage({ role: "user", content: "fourth", timestamp: 4 });
+	await state.maybeRetainOnAgentEnd([]);
+
+	expect(
+		writes.mock.calls.map(([messages]) =>
+			messages.filter(message => message.role === "user").map(message => message.content),
+		),
+	).toEqual([["second"], ["fourth"]]);
+	expect(state.lastRetainedTurn).toBe(4);
 });

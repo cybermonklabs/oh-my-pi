@@ -2,7 +2,6 @@ import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { addModelCallGuard } from "@oh-my-pi/pi-ai/model-call-guard";
 import { streamBedrock } from "@oh-my-pi/pi-ai/providers/amazon-bedrock";
 import { streamGoogle } from "@oh-my-pi/pi-ai/providers/google";
-import { streamGoogleGeminiCli } from "@oh-my-pi/pi-ai/providers/google-gemini-cli";
 import { streamGoogleVertex } from "@oh-my-pi/pi-ai/providers/google-vertex";
 import { streamOllama } from "@oh-my-pi/pi-ai/providers/ollama";
 import type { Api, AssistantMessage, Context, FetchImpl, Model } from "@oh-my-pi/pi-ai/types";
@@ -122,98 +121,6 @@ describe("Ollama: each fetchWithRetry attempt reads the model-call guards", () =
 		expect(requests).toBe(expectedRequests);
 		if (holdAfterFirst) expect(result.errorMessage).toContain(HOLD);
 		else expect(result.stopReason).toBe("stop");
-	});
-});
-
-describe("Gemini CLI: each endpoint attempt reads the model-call guards", () => {
-	const DAILY = "https://daily-cloudcode-pa.googleapis.com";
-	const model: Model<"google-gemini-cli"> = buildModel({
-		id: "gpt-oss-120b-medium",
-		name: "GPT-OSS 120B (Antigravity)",
-		api: "google-gemini-cli",
-		provider: "google-antigravity",
-		baseUrl: DAILY,
-		reasoning: false,
-		input: ["text"],
-		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-		contextWindow: 128_000,
-		maxTokens: 8192,
-	});
-	// Endpoint failover only: the pinned client version keeps the manifest lookup off the injected fetch.
-	const savedVersion = process.env.PI_AI_ANTIGRAVITY_VERSION;
-	beforeEach(() => {
-		process.env.PI_AI_ANTIGRAVITY_VERSION = "2.19.1";
-	});
-	afterEach(() => {
-		if (savedVersion === undefined) delete process.env.PI_AI_ANTIGRAVITY_VERSION;
-		else process.env.PI_AI_ANTIGRAVITY_VERSION = savedVersion;
-	});
-
-	it.each(CASES)("%s", async (_label, holdAfterFirst, expectedRequests) => {
-		const endpoints: string[] = [];
-		const result = await withHold(model, hold => {
-			const fetch: FetchImpl = async input => {
-				const url = input instanceof Request ? input.url : input.toString();
-				endpoints.push(new URL(url).origin);
-				if (endpoints.length === 1) {
-					if (holdAfterFirst) hold();
-					return unavailable();
-				}
-				const body = `data: ${JSON.stringify({
-					response: { candidates: [{ content: { parts: [{ text: "ok" }] }, finishReason: "STOP" }] },
-				})}\n\n`;
-				return new Response(body, { status: 200, headers: { "content-type": "text/event-stream" } });
-			};
-			return streamGoogleGeminiCli(model, context, {
-				apiKey: JSON.stringify({ token: "token", projectId: "proj-123" }),
-				antigravityEndpointMode: "auto",
-				fetch,
-			}).result();
-		});
-
-		expect(endpoints).toHaveLength(expectedRequests);
-		if (holdAfterFirst) expect(result.errorMessage).toContain(HOLD);
-		else expect(result.stopReason).toBe("stop");
-	});
-
-	// An endpoint that answers 200 with an empty stop is asked again, after a backoff, with the same body. That
-	// resend reads the guards right before it goes out: a hold that begins after the empty answer holds it, and the
-	// held call keeps the answer before the resend (its usage), since the output is reset only after the read.
-	it.each(CASES)("empty-response resend: %s", async (_label, holdAfterFirst, expectedRequests) => {
-		const urls: string[] = [];
-		const result = await withHold(model, hold => {
-			const fetch: FetchImpl = async input => {
-				const url = input instanceof Request ? input.url : input.toString();
-				urls.push(url);
-				const parts = urls.length === 1 ? [] : [{ text: "ok" }];
-				if (urls.length === 1 && holdAfterFirst) hold();
-				const body = `data: ${JSON.stringify({
-					response: {
-						candidates: [{ content: { parts }, finishReason: "STOP" }],
-						usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 0, totalTokenCount: 10 },
-					},
-				})}\n\n`;
-				const response = new Response(body, { status: 200, headers: { "content-type": "text/event-stream" } });
-				// The resend goes to the URL the first response came from.
-				Object.defineProperty(response, "url", { value: url });
-				return response;
-			};
-			return streamGoogleGeminiCli(model, context, {
-				apiKey: JSON.stringify({ token: "token", projectId: "proj-123" }),
-				antigravityEndpointMode: "production",
-				fetch,
-			}).result();
-		});
-
-		expect(urls).toHaveLength(expectedRequests);
-		if (holdAfterFirst) {
-			expect(result.errorMessage).toContain(HOLD);
-			expect(result.usage.input).toBe(10);
-		} else {
-			expect(result.stopReason).toBe("stop");
-			// The control's resend went to the same endpoint as the first request.
-			expect(urls[1]).toBe(urls[0]);
-		}
 	});
 });
 

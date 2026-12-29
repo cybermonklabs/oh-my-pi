@@ -1,37 +1,32 @@
-/**
- * An idle `display: true` custom append must appear in the interactive transcript
- * exactly once, whether it lands before, during, or after the initial transcript
- * render. Drives the real AgentSession, UiHelpers.renderInitialMessages, and
- * EventController together: EventController defers pre-render custom paints to
- * the replay, so the append is lost if the replay misses its entry and duplicated
- * if the preserved-chat replay also carries a live paint.
- */
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "bun:test";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
 import { Agent } from "@oh-my-pi/pi-agent-core";
+import type { Message } from "@oh-my-pi/pi-ai";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import type { ExtensionActions } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
 import { EventController } from "@oh-my-pi/pi-coding-agent/modes/controllers/event-controller";
+import { ExtensionUiController } from "@oh-my-pi/pi-coding-agent/modes/controllers/extension-ui-controller";
 import { UiHelpers } from "@oh-my-pi/pi-coding-agent/modes/utils/ui-helpers";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { Text } from "@oh-my-pi/pi-tui";
-import { initTheme } from "@oh-my-pi/pi-tui/theme";
+import { jsx } from "@oh-my-pi/pi-tui";
 import { TempDir } from "@oh-my-pi/pi-utils";
-import { createInteractiveModeContext } from "./helpers/interactive-mode-context";
+import { createAssistantMessage } from "./helpers/agent-session-setup";
+import { createInteractiveModeContext, renderTranscript } from "./helpers/interactive-mode-context";
+
+const IDLE_NOTICE = "IDLE_EXTENSION_NOTICE";
 
 let tempDir: TempDir;
 let authStorage: AuthStorage;
-let session: AgentSession | undefined;
 
 beforeAll(async () => {
 	resetSettingsForTest();
 	await Settings.init({ inMemory: true });
-	await initTheme();
 });
 
 afterAll(() => {
@@ -44,36 +39,41 @@ beforeEach(async () => {
 	authStorage.keys.setRuntime("openai", "openai-test-key");
 });
 
-afterEach(async () => {
-	await session?.dispose();
-	session = undefined;
+afterEach(() => {
+	vi.restoreAllMocks();
 	authStorage.close();
 	tempDir.removeSync();
 });
 
-/** Interactive transcript wired like InteractiveMode before its initial render, with a pre-render banner. */
-function createInteractiveTranscript() {
+function createInteractiveTranscript(history: Message[] = []) {
+	const sessionManager = SessionManager.inMemory(tempDir.path());
+	for (const message of history) sessionManager.appendMessage(message);
 	const model = createMockModel({ provider: "openai", id: "gpt-test" }).model;
 	const agent = new Agent({
 		getApiKey: () => "test-key",
-		initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] },
+		initialState: { model, systemPrompt: ["Test"], tools: [], messages: history },
 		convertToLlm,
 		streamFn: () => new AssistantMessageEventStream(),
 	});
-	const settings = Settings.isolated({ "compaction.enabled": false, "todo.enabled": false });
+	const settings = Settings.isolated({
+		"compaction.enabled": false,
+		"todo.enabled": false,
+	});
 	settings.setModelRole("default", `${model.provider}/${model.id}`);
 	const created = new AgentSession({
 		agent,
-		sessionManager: SessionManager.inMemory(tempDir.path()),
+		sessionManager,
 		settings,
 		modelRegistry: new ModelRegistry(authStorage),
 		toolRegistry: new Map(),
 	});
-	session = created;
 	const ctx = createInteractiveModeContext({
 		session: created,
-		sessionManager: created.sessionManager,
+		sessionManager,
 		initialChatRendered: false,
+		setToolUIContext: vi.fn(),
+		syncComposerShape: vi.fn(),
+		syncExtensionLinks: vi.fn(),
 	});
 	const helpers = new UiHelpers(ctx);
 	ctx.addMessageToChat = helpers.addMessageToChat.bind(helpers);
@@ -83,62 +83,199 @@ function createInteractiveTranscript() {
 	const controller = new EventController(ctx);
 	ctx.eventController = controller;
 	created.subscribe(event => controller.handleEvent(event));
-	// Pre-render chat content that renderInitialMessages({ preserveExistingChat: true }) carries over.
-	ctx.chatContainer.addChild(new Text("WELCOME_BANNER", 0, 0));
+	ctx.present(() => jsx("text", { spans: [{ t: "WELCOME_BANNER" }] }));
 	return {
 		ctx,
-		session: created,
+		created,
+		[Symbol.asyncDispose]: () => created.dispose(),
 		sendIdleDisplay: (body: string) =>
 			created.sendCustomMessage(
-				{ customType: "idle-status", content: body, display: true, attribution: "agent" },
+				{
+					customType: "idle-status",
+					content: body,
+					display: true,
+					attribution: "agent",
+				},
 				{ triggerTurn: false },
 			),
-		copiesOf: (text: string) => ctx.chatContainer.render(120).filter(line => line.includes(text)).length,
+		copiesOf: (text: string) => renderTranscript(ctx).filter(line => line.includes(text)).length,
 	};
 }
 
-describe("idle display custom message across the initial transcript render", () => {
-	it("appears exactly once after the preserved-chat replay when sent before the initial render", async () => {
-		const { ctx, sendIdleDisplay, copiesOf } = createInteractiveTranscript();
-
-		await sendIdleDisplay("BEFORE_RENDER_BODY");
-		await ctx.renderInitialMessages({ preserveExistingChat: true });
-
-		expect(ctx.initialChatRendered).toBe(true);
-		expect(copiesOf("BEFORE_RENDER_BODY")).toBe(1);
-		expect(copiesOf("WELCOME_BANNER")).toBe(1);
+describe("idle display messages during initial transcript render", () => {
+	it.each(["before", "after"])("paints exactly once when sent %s initial render", async timing => {
+		await using h = createInteractiveTranscript();
+		if (timing === "before") await h.sendIdleDisplay("NOTICE");
+		await h.ctx.renderInitialMessages({ preserveExistingChat: true });
+		if (timing === "after") await h.sendIdleDisplay("NOTICE");
+		expect(h.copiesOf("NOTICE")).toBe(1);
+		expect(h.copiesOf("WELCOME_BANNER")).toBe(1);
 	});
 
-	it("is replayed, not lost, when it lands as the final replay pass ends", async () => {
-		// Fires the append after the replay pass renders but before its entry-count check,
-		// across the microtask offsets at which the check can run. Before persisting ahead of
-		// the paint event, offset 1 committed a replay without the entry while the live paint
-		// was deferred to it, so the message vanished.
-		for (let offset = 0; offset < 6; offset++) {
-			const { ctx, session: current, sendIdleDisplay, copiesOf } = createInteractiveTranscript();
-			const renderPass = ctx.renderSessionContextIncrementally;
-			let sent: Promise<boolean> | undefined;
-			ctx.renderSessionContextIncrementally = async (context, options, renderChunk) => {
-				await renderPass(context, options, renderChunk);
-				if (sent) return;
-				sent = sendIdleDisplay(`FINAL_PASS_BODY_${offset}`);
-				for (let tick = 0; tick < offset; tick++) await Promise.resolve();
-			};
+	it.each([0, 1, 2, 3, 4, 5])("replays a message landing as the final pass ends (offset %s)", async offset => {
+		await using h = createInteractiveTranscript();
+		const render = h.ctx.renderSessionContextIncrementally;
+		let sent: Promise<boolean> | undefined;
+		h.ctx.renderSessionContextIncrementally = async (...args) => {
+			await render(...args);
+			if (sent) return;
+			sent = h.sendIdleDisplay("FINAL_PASS_BODY");
+			for (let tick = 0; tick < offset; tick++) await Promise.resolve();
+		};
+		await h.ctx.renderInitialMessages({ preserveExistingChat: true });
+		await sent;
+		expect(h.copiesOf("FINAL_PASS_BODY")).toBe(1);
+	});
+});
 
-			await ctx.renderInitialMessages({ preserveExistingChat: true });
-			await sent;
+it.each([true, false])("keeps existing transcript blocks when an extension sends display:%s", async display => {
+	await using h = createInteractiveTranscript([
+		{ role: "user", content: "FIRST_PROMPT", timestamp: 1 },
+		{
+			...createAssistantMessage(""),
+			content: [{ type: "toolCall", id: "call-1", name: "bash", arguments: { command: "echo hi" } }],
+			stopReason: "toolUse",
+		},
+		{
+			role: "toolResult",
+			toolCallId: "call-1",
+			toolName: "bash",
+			content: [{ type: "text", text: "hi" }],
+			isError: false,
+			timestamp: 3,
+		},
+		createAssistantMessage("FINAL_REPLY"),
+	]);
+	const { ctx, created } = h;
+	let actions: ExtensionActions | undefined;
+	const fakeRunner = {
+		initialize: (a: ExtensionActions) => {
+			actions = a;
+		},
+		onError: () => {},
+		emit: async () => undefined,
+		emitResourcesDiscover: async () => ({ skillPaths: [], promptPaths: [], themePaths: [] }),
+		hasHandlers: () => false,
+		setToolApprovalPreviewWaiter: () => () => {},
+		getMessageRenderer: () => undefined,
+		getAssistantThinkingRenderers: () => undefined,
+		getAssistantTextRenderers: () => [],
+		getComposerShapes: () => [],
+	};
+	Object.defineProperty(created, "extensionRunner", {
+		value: fakeRunner,
+		configurable: true,
+	});
 
-			expect(copiesOf(`FINAL_PASS_BODY_${offset}`)).toBe(1);
-			await current.dispose();
+	const rebuild = vi.fn();
+	ctx.rebuildChatFromMessages = rebuild;
+	await new ExtensionUiController(ctx).initHooksAndCustomTools();
+	await ctx.renderInitialMessages({ preserveExistingChat: true });
+	const before = [...ctx.shell.transcript.blocks()];
+	expect(before.some(block => ctx.transcriptEntry(block)?.kind === "tool")).toBe(true);
+
+	const send = vi.spyOn(created, "sendCustomMessage");
+	actions!.sendMessage(
+		{ customType: "example.notice", content: IDLE_NOTICE, display, attribution: "agent" },
+		{ deliverAs: "nextTurn", triggerTurn: false },
+	);
+	// The controller registered its paint continuation before this await.
+	await send.mock.results.at(-1)?.value;
+
+	const after = ctx.shell.transcript.blocks();
+	expect(rebuild).not.toHaveBeenCalled();
+	expect(after).toHaveLength(before.length + Number(display));
+	for (const [index, block] of before.entries()) expect(after[index]).toBe(block);
+	expect(h.copiesOf(IDLE_NOTICE)).toBe(Number(display));
+	if (display) {
+		const rendered = renderTranscript(ctx).join("\n");
+		expect(rendered.indexOf("FINAL_REPLY")).toBeLessThan(rendered.indexOf(IDLE_NOTICE));
+	}
+});
+
+/** A rendered transcript of one finished turn, with an extension's actions wired to it and the rebuild spied. */
+async function extensionTranscript() {
+	const h = createInteractiveTranscript([
+		{ role: "user", content: "FIRST_PROMPT", timestamp: 1 },
+		createAssistantMessage("FINAL_REPLY"),
+	]);
+	const { ctx, created } = h;
+	let actions: ExtensionActions | undefined;
+	const fakeRunner = {
+		initialize: (a: ExtensionActions) => {
+			actions = a;
+		},
+		onError: () => {},
+		emit: async () => undefined,
+		emitResourcesDiscover: async () => ({ skillPaths: [], promptPaths: [], themePaths: [] }),
+		hasHandlers: () => false,
+		setToolApprovalPreviewWaiter: () => () => {},
+		getMessageRenderer: () => undefined,
+		getAssistantThinkingRenderers: () => undefined,
+		getAssistantTextRenderers: () => [],
+		getComposerShapes: () => [],
+	};
+	Object.defineProperty(created, "extensionRunner", { value: fakeRunner, configurable: true });
+	const rebuild = vi.fn();
+	ctx.rebuildChatFromMessages = rebuild;
+	await new ExtensionUiController(ctx).initHooksAndCustomTools();
+	await ctx.renderInitialMessages({ preserveExistingChat: true });
+	const send = vi.spyOn(created, "sendCustomMessage");
+	return {
+		...h,
+		rebuild,
+		/** Starts an idle extension send of `content`; resolves once the controller's display callback has run. */
+		start: (display: boolean, options: { deliverAs?: "nextTurn" }, content: string): Promise<unknown> => {
+			actions!.sendMessage(
+				{ customType: "example.notice", content, display, attribution: "agent" },
+				{ ...options, triggerTurn: false },
+			);
+			// The controller registered its paint continuation on this promise before the caller's await.
+			return send.mock.results.at(-1)?.value as Promise<unknown>;
+		},
+	};
+}
+
+describe("an extension's idle display:true message with no deliverAs", () => {
+	it("is painted once from its message_start, with no rebuild", async () => {
+		await using h = await extensionTranscript();
+		const before = [...h.ctx.shell.transcript.blocks()];
+
+		await h.start(true, {}, IDLE_NOTICE);
+
+		expect(h.rebuild).not.toHaveBeenCalled();
+		const after = h.ctx.shell.transcript.blocks();
+		for (const [index, block] of before.entries()) expect(after[index]).toBe(block);
+		expect(h.copiesOf(IDLE_NOTICE)).toBe(1);
+		const rendered = renderTranscript(h.ctx).join("\n");
+		expect(rendered.indexOf("FINAL_REPLY")).toBeLessThan(rendered.indexOf(IDLE_NOTICE));
+	});
+
+	it("still lets a silent send beside it show: the controller rebuilds", async () => {
+		await using h = await extensionTranscript();
+
+		await Promise.all([
+			h.start(true, { deliverAs: "nextTurn" }, "SILENT-NOTICE"),
+			h.start(true, {}, "PAINTED-NOTICE"),
+		]);
+
+		expect(h.rebuild).toHaveBeenCalled();
+	});
+
+	it("leaves a silent send stamped in the same millisecond painted too", async () => {
+		await using h = await extensionTranscript();
+		const now = vi.spyOn(Date, "now").mockReturnValue(1_800_000_000_000);
+		try {
+			await h.start(true, {}, "PAINTED-NOTICE");
+			await h.start(true, { deliverAs: "nextTurn" }, "SILENT-NOTICE");
+		} finally {
+			now.mockRestore();
 		}
-	});
 
-	it("paints exactly once immediately when sent after the initial render", async () => {
-		const { ctx, sendIdleDisplay, copiesOf } = createInteractiveTranscript();
-		await ctx.renderInitialMessages({ preserveExistingChat: true });
-
-		await sendIdleDisplay("AFTER_RENDER_BODY");
-
-		expect(copiesOf("AFTER_RENDER_BODY")).toBe(1);
+		expect({
+			painted: h.copiesOf("PAINTED-NOTICE"),
+			silent: h.copiesOf("SILENT-NOTICE"),
+			rebuilt: h.rebuild.mock.calls.length,
+		}).toEqual({ painted: 1, silent: 1, rebuilt: 0 });
 	});
 });

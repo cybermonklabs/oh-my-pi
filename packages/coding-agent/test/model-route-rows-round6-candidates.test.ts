@@ -1,5 +1,5 @@
 /**
- * The rows of LINUX-2309's `c-member-tests` for the sixth review of the member (9aa51ddd, comment 95153588) that
+ * Model-route regression tests (round 6) that
  * concern a session's candidates: the candidates a list gives the requested model belong to the session that was
  * given the list (finding 4), a session switch takes the destination transcript's candidates and cooldowns and a
  * rolled-back one keeps the source's (finding 7), a warm revive keeps a parked task's candidates (finding 9), and a
@@ -75,7 +75,7 @@ async function afterSolFailed() {
 	return session;
 }
 
-describe("c-member-tests rows: review round 6 of the member (9aa51ddd, 95153588), a session's candidates", () => {
+describe("model-route rows: review round 6, a session's candidates", () => {
 	it("round 6, finding 4 (keep each sdk session's candidate list separate): two sessions started on one Settings object, given [A, B] and then [A, C], keep their own candidates: while A cools, the first serves on B and the second on C", async () => {
 		const shared = Settings.isolated({ "compaction.enabled": false, "retry.baseDelayMs": 1 });
 		const first = await rows.start({ modelPattern: `${OPUS_ROUTE},${SOL_ROUTE}`, settings: shared });
@@ -244,7 +244,6 @@ describe("c-member-tests rows: review round 6 of the member (9aa51ddd, 95153588)
 				id,
 				agent: fixtureAgent(),
 				message: "Report one more row.",
-				structured: false,
 				storeMaskCwd: env.cwd,
 			});
 

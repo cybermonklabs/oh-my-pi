@@ -134,6 +134,7 @@ export class AgentPauseGate {
 			return pending ? this.#holdUntilOpen(signal, next, pending) : undefined;
 		};
 		hold.isClosed = () => this.#gate !== undefined || signal?.aborted === true || next?.isClosed?.() === true;
+		hold.onDispatch = next?.onDispatch;
 		return hold;
 	}
 

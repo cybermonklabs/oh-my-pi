@@ -1,5 +1,7 @@
 import { getAgentDir, getDotenvEnvValues, logger } from "@oh-my-pi/pi-utils";
-import { builtinCredentialSecretEntries, collectEnvSecrets, loadSecrets } from "../secrets";
+import { builtinCredentialSecretEntries, loadSecrets } from "../secrets";
+import { readAuthBrokerFileBearers } from "../secrets/auth-broker-file-secret";
+import { collectEnvSecretValues } from "../secrets/env-secrets";
 import { CREDENTIAL_PREFIX_RULES } from "../secrets/patterns";
 
 const REDACTION = "••••••";
@@ -17,11 +19,18 @@ interface PlainSecret {
 /** Irreversible, deliberately conservative terminal-row redaction for public streams. */
 export class StreamRedactor {
 	#patterns: readonly RegExp[];
-	#plainSecrets: readonly PlainSecret[];
+	readonly #plainSecrets: PlainSecret[];
+	readonly #brokerBearers = new Set<string>();
+	readonly #readBrokerBearers: (() => Iterable<string>) | undefined;
 
-	constructor(patterns: readonly RegExp[], plainSecrets: readonly PlainSecret[]) {
+	constructor(
+		patterns: readonly RegExp[],
+		plainSecrets: readonly PlainSecret[],
+		readBrokerBearers?: () => Iterable<string>,
+	) {
 		this.#patterns = patterns;
-		this.#plainSecrets = plainSecrets;
+		this.#plainSecrets = [...plainSecrets];
+		this.#readBrokerBearers = readBrokerBearers;
 	}
 
 	/** Build a redactor from configured secrets, the environment, and user regex sources. */
@@ -54,15 +63,39 @@ export class StreamRedactor {
 		for (const entry of configured) {
 			if (entry.type === "plain" && entry.content.length >= MIN_PLAIN_SECRET_LENGTH) values.add(entry.content);
 		}
-		for (const entry of collectEnvSecrets()) {
-			if (entry.content.length >= MIN_PLAIN_SECRET_LENGTH) values.add(entry.content);
+		for (const { value } of collectEnvSecretValues(process.env)) {
+			if (value.length >= MIN_PLAIN_SECRET_LENGTH) values.add(value);
 		}
 		for (const value of getDotenvEnvValues(cwd)) {
 			if (value.length >= MIN_PLAIN_SECRET_LENGTH) values.add(value);
 		}
 
 		const plainSecrets = [...values].map(value => ({ value, prefix: value.slice(0, MIN_TYPED_PREFIX_LENGTH) }));
-		return new StreamRedactor(patterns, plainSecrets);
+		const redactor = new StreamRedactor(patterns, plainSecrets, readAuthBrokerFileBearers);
+		redactor.refreshSecrets();
+		return redactor;
+	}
+
+	/** Rotation must cover credentials retained in older screen rows. */
+	refreshSecrets(): boolean {
+		return this.#holdBrokerBearers(this.#readBrokerBearers?.() ?? []);
+	}
+
+	/** A reload must not make credentials in earlier screen rows public again. */
+	retainBrokerBearers(previous: StreamRedactor): void {
+		this.#holdBrokerBearers(previous.#brokerBearers);
+	}
+
+	#holdBrokerBearers(values: Iterable<string>): boolean {
+		let changed = false;
+		for (const value of values) {
+			if (value.length < MIN_PLAIN_SECRET_LENGTH || this.#brokerBearers.has(value)) continue;
+			this.#brokerBearers.add(value);
+			if (this.#plainSecrets.some(secret => secret.value === value)) continue;
+			this.#plainSecrets.push({ value, prefix: value.slice(0, MIN_TYPED_PREFIX_LENGTH) });
+			changed = true;
+		}
+		return changed;
 	}
 
 	/** Redact one ANSI terminal row, dropping styling whenever any sensitive span is found. */

@@ -19,10 +19,11 @@ import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
 import type { SingleResult } from "@oh-my-pi/pi-coding-agent/task";
 import { runSubprocess } from "@oh-my-pi/pi-coding-agent/task/executor";
 import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
-import { __resetDirsFromEnvForTests, removeWithRetries, setAgentDir } from "@oh-my-pi/pi-utils";
+import { __saveDirsForTests, removeWithRetries, setAgentDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import { withOfficialAnthropicEndpoint } from "../helpers/anthropic-endpoint";
 import { asGlobalFetch } from "../helpers/fetch-mock";
+import { restoreEnvValue } from "../helpers/settings-test-state";
 
 // A base URL in the environment would replace the gateway's.
 withOfficialAnthropicEndpoint();
@@ -31,15 +32,10 @@ const GATEWAY = "http://gateway.test.local:4000";
 const ENV_KEYS = ["HOME", "PI_CODING_AGENT_DIR", "OMP_PROFILE", "PI_PROFILE"] as const;
 let savedEnv: Record<string, string | undefined> = {};
 let root: string;
-
-function restoreEnvValue(key: string, value: string | undefined): void {
-	for (const env of [process.env, Bun.env]) {
-		if (value === undefined) delete env[key];
-		else env[key] = value;
-	}
-}
+let restoreDirs: () => void;
 
 beforeEach(async () => {
+	restoreDirs = __saveDirsForTests();
 	savedEnv = Object.fromEntries(ENV_KEYS.map(key => [key, process.env[key]]));
 	root = await fs.mkdtemp(path.join(os.tmpdir(), "omp-subagent-budget-wrap-up-"));
 	const home = path.join(root, "home");
@@ -57,7 +53,7 @@ afterEach(async () => {
 	AgentRegistry.resetGlobalForTests();
 	vi.restoreAllMocks();
 	for (const key of ENV_KEYS) restoreEnvValue(key, savedEnv[key]);
-	__resetDirsFromEnvForTests();
+	restoreDirs();
 	AgentStorage.close();
 	closeModelCache();
 	await removeWithRetries(root);
@@ -116,7 +112,7 @@ function report(): Response {
 /** The hidden reminder's own words: a request of a turn that takes no tool call asks for none in its messages. */
 const NO_TOOL_REMINDER = "Tools disabled for this reply";
 
-/** The report turn's prompt holds these words: `subagent-yield-reminder.md` with `budgetStop`, not `structured`. */
+/** The report turn's prompt holds these words: `subagent-yield-reminder.md` with `budgetStop` and no output schema. */
 const BUDGET_STOP_REMINDER = "Request budget crossed; in-flight turn stopped";
 
 /** A budget-stopped run: its result, the requests of its report turn, and the `read` calls that ran in that turn. */
@@ -184,7 +180,7 @@ async function budgetWrapUp(reportTurnReply: (turn: number) => Response): Promis
 			id: "WrapUp",
 			modelOverride: "anthropic/claude-opus-5-5",
 			// No `yield` tool: the run's last reply is its result.
-			structured: false,
+			outputSchema: undefined,
 			parentAgentId: MAIN_AGENT_ID,
 			authStorage,
 			modelRegistry,

@@ -126,7 +126,6 @@ function oneRoot(): {
 				authStorage,
 				modelRegistry,
 				settings,
-				structured: false,
 				enableLsp: false,
 				enableMCP: false,
 				enableIrc: false,

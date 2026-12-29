@@ -9,12 +9,10 @@
  * subscription per proxy, which is dropped once the last local listener
  * unsubscribes; events arrive asynchronously after the main-side change.
  *
- * A subagent this thread parks keeps its revive state here, in this thread's
- * one revive table, keyed by adoption token: main's adoption of it names its
- * entry as plain data, and main revives it and drops the entry through two
- * module-level functions (see `RemoteAgentLifecycle.adopt`).
+ * A subagent this thread parks keeps its revive state in this thread's
+ * token-keyed revive table. Main holds only the entry's plain-data identity
+ * and uses shared functions to revive it or drop it.
  */
-import type { IrcDeliveryReceipt, IrcMessage } from "@oh-my-pi/pi-tui/tools/irc";
 import { logger } from "@oh-my-pi/pi-utils";
 import type { AgentAwaitsApi } from "../../registry/agent-awaits";
 import {
@@ -22,29 +20,24 @@ import {
 	type AdoptOptions,
 	type AgentLifecycleApi,
 	type AgentLifecycleDisposeOptions,
-	type AgentReleaseOptions,
 	type AgentReviveState,
-	type ColdReviveOptions,
-	type LiveAgentTarget,
 	type PersistedSubagentReviverFactory,
 	runReviver,
 	WarmReviveInputsMissingError,
 } from "../../registry/agent-lifecycle";
 import type {
-	AgentHistorySummary,
-	AgentRef,
 	AgentRefExpectation,
+	AgentRef,
 	AgentRegistryApi,
-	AgentStatus,
 	RegisterInput,
 	RegistryEvent,
 	RegistryListener,
 } from "../../registry/agent-registry";
 import { kPersistedRosterOwner, type PersistedRosterOwner } from "../../registry/persisted-agents";
-import type { IrcBusApi, IrcSend, IrcWaitFilter, QueuedSendOptions, UnansweredSend } from "../../irc/bus";
+import type { IrcBusApi } from "../../irc/bus";
 import type { AgentSessionHandle } from "../../session/agent-session-handle";
 import { onSessionWriterRelease } from "../../session/session-storage";
-import type { RemoteObject } from "../rpc";
+import { type RemoteObject, remoteClass } from "../rpc";
 import type { AgentLifecycleProtocol, AgentRegistryProtocol, IrcBusProtocol } from "./agents-protocol";
 
 /**
@@ -82,6 +75,7 @@ class ForwardedListeners<A extends unknown[]> {
 	}
 
 	#emit(args: A): void {
+		// oxlint-disable-next-line unicorn/no-useless-spread -- snapshot: the loop body may add or remove listeners
 		for (const listener of [...this.#listeners]) {
 			try {
 				listener(...args);
@@ -93,21 +87,20 @@ class ForwardedListeners<A extends unknown[]> {
 }
 
 /** Worker proxy of main's agent awaits table. */
-export class RemoteAgentAwaits implements AgentAwaitsApi {
-	readonly #remote: RemoteObject<AgentRegistryProtocol>;
+export class RemoteAgentAwaits
+	extends remoteClass<AgentRegistryProtocol>()({
+		hold: ["callSync", "awaitsHold"],
+		blocksOn: ["callSync", "awaitsBlocksOn"],
+		blockedVia: ["callSync", "awaitsBlockedVia"],
+		waitersOn: ["callSync", "awaitsWaitersOn"],
+	})
+	implements AgentAwaitsApi
+{
 	readonly #listeners: ForwardedListeners<[]>;
 
 	constructor(remote: RemoteObject<AgentRegistryProtocol>) {
-		this.#remote = remote;
+		super(remote);
 		this.#listeners = new ForwardedListeners("agent-awaits", forward => remote.callSync("awaitsSubscribe", forward));
-	}
-
-	hold(waiter: string, awaited: readonly string[], options: { interruptible: boolean }): () => void {
-		return this.#remote.callSync("awaitsHold", waiter, awaited, options);
-	}
-
-	blocksOn(agent: string, target: string, sentAt: number): boolean {
-		return this.#remote.callSync("awaitsBlocksOn", agent, target, sentAt);
 	}
 
 	onChange(listener: () => void): () => void {
@@ -116,7 +109,29 @@ export class RemoteAgentAwaits implements AgentAwaitsApi {
 }
 
 /** Worker proxy of main's {@link AgentRegistryApi}. */
-export class RemoteAgentRegistry implements AgentRegistryApi {
+export class RemoteAgentRegistry
+	extends remoteClass<AgentRegistryProtocol>()({
+		reopen: "callSync",
+		reserveLaunch: "callSync",
+		releaseLaunch: "callSync",
+		setHistory: "callSync",
+		setStatus: "callSync",
+		markResultAccepted: "callSync",
+		markRunEnded: "callSync",
+		startRun: "callSync",
+		staleAcceptedRuns: "callSync",
+		setActivity: "notify",
+		attachSession: "callSync",
+		detachSession: "callSync",
+		unregister: "callSync",
+		bindLiveName: "callSync",
+		get: "callSync",
+		list: "callSync",
+		listVisibleTo: "callSync",
+		isRunning: "callSync",
+	})
+	implements AgentRegistryApi
+{
 	readonly awaits: AgentAwaitsApi;
 	readonly #remote: RemoteObject<AgentRegistryProtocol>;
 	readonly #listeners: ForwardedListeners<[RegistryEvent]>;
@@ -130,20 +145,20 @@ export class RemoteAgentRegistry implements AgentRegistryApi {
 	declare readonly [kPersistedRosterOwner]: PersistedRosterOwner;
 
 	constructor(remote: RemoteObject<AgentRegistryProtocol>) {
+		super(remote);
 		this.#remote = remote;
 		this.awaits = new RemoteAgentAwaits(remote);
 		this.#listeners = new ForwardedListeners("agent-registry", forward => remote.callSync("subscribe", forward));
 		this[kPersistedRosterOwner] = {
-			ensure: (sessionFileHint, verifyDirectories) =>
-				remote.call("rosterEnsure", sessionFileHint, verifyDirectories),
+			ensure: (sessionFileHint, reuse) => remote.call("rosterEnsure", sessionFileHint, reuse),
 			lookupMark: () => remote.callSync("rosterLookupMark"),
 			lookupWait: (scope, mark, waitMs) => remote.call("rosterLookupWait", scope, mark, waitMs),
-			settledRevision: (rootSessionFile, verifyDirectories) =>
-				remote.callSync("rosterSettledRevision", rootSessionFile, verifyDirectories),
+			settledRevision: (rootSessionFile, verify) =>
+				remote.callSync("rosterSettledRevision", rootSessionFile, verify),
 			restorePending: (rootSessionFile, id) => remote.callSync("rosterRestorePending", rootSessionFile, id),
 		};
 		// Main's roster cannot see this thread's journal leases: report each
-		// writer that stops or moves, once the lease is settled.
+		// writer that stops or moves, with its paths, once the lease is settled.
 		this.#stopWriterReports = onSessionWriterRelease((before, after) =>
 			remote.callSync("rosterWriterChanged", before, after),
 		);
@@ -153,90 +168,12 @@ export class RemoteAgentRegistry implements AgentRegistryApi {
 	[Symbol.dispose](): void {
 		this.#stopWriterReports();
 	}
-
 	register(input: RegisterInput): AgentRef {
 		return this.#remote.callSync("register", withoutStorage(input));
 	}
 
 	registerIfAvailable(input: RegisterInput, expected: AgentRef | null): AgentRef | undefined {
 		return this.#remote.callSync("registerIfAvailable", withoutStorage(input), expected);
-	}
-
-	reopen(id: string, expected: AgentRef): AgentRef | undefined {
-		return this.#remote.callSync("reopen", id, expected);
-	}
-
-	reserveLaunch(id: string, token?: string): string | undefined {
-		return this.#remote.callSync("reserveLaunch", id, token);
-	}
-
-	releaseLaunch(id: string, token: string): void {
-		this.#remote.callSync("releaseLaunch", id, token);
-	}
-
-	setHistory(id: string, history: AgentHistorySummary, expectedSessionFile?: string): boolean {
-		return this.#remote.callSync("setHistory", id, history, expectedSessionFile);
-	}
-
-	setStatus(id: string, status: AgentStatus, expected?: AgentRefExpectation): boolean {
-		return this.#remote.callSync("setStatus", id, status, expected);
-	}
-
-	markResultAccepted(id: string, expected?: AgentRefExpectation, responseAt?: number): boolean {
-		return this.#remote.callSync("markResultAccepted", id, expected, responseAt);
-	}
-
-	markRunEnded(id: string, expected?: AgentRefExpectation): boolean {
-		return this.#remote.callSync("markRunEnded", id, expected);
-	}
-
-	startRun(id: string, expected?: AgentRefExpectation): boolean {
-		return this.#remote.callSync("startRun", id, expected);
-	}
-
-	staleAcceptedRuns(): AgentRef[] {
-		return this.#remote.callSync("staleAcceptedRuns");
-	}
-
-	setActivity(id: string, activity: string): void {
-		this.#remote.notify("setActivity", id, activity);
-	}
-
-	attachSession(
-		id: string,
-		session: AgentSessionHandle,
-		sessionFile?: string | null,
-		expected?: AgentRefExpectation,
-	): boolean {
-		return this.#remote.callSync("attachSession", id, session, sessionFile, expected);
-	}
-
-	detachSession(id: string, expected?: AgentRefExpectation): boolean {
-		return this.#remote.callSync("detachSession", id, expected);
-	}
-
-	unregister(id: string, expected?: AgentRefExpectation): boolean {
-		return this.#remote.callSync("unregister", id, expected);
-	}
-
-	bindLiveName(name: string, targetId: string, sessionFile: string): boolean {
-		return this.#remote.callSync("bindLiveName", name, targetId, sessionFile);
-	}
-
-	get(id: string): AgentRef | undefined {
-		return this.#remote.callSync("get", id);
-	}
-
-	list(): AgentRef[] {
-		return this.#remote.callSync("list");
-	}
-
-	listVisibleTo(id: string): AgentRef[] {
-		return this.#remote.callSync("listVisibleTo", id);
-	}
-
-	isRunning(ref: AgentRef): boolean {
-		return this.#remote.callSync("isRunning", ref);
 	}
 
 	/** Subscribes on the session's own thread view and reports each transition to main in order. */
@@ -251,37 +188,31 @@ export class RemoteAgentRegistry implements AgentRegistryApi {
 	}
 }
 
-/** Plain data naming one entry of this thread's revive table: the parked agent, and which adoption of it. */
+/** Plain data naming one adoption's entry in this thread's revive table. */
 export interface ParkedReviveEntry {
 	readonly agentId: string;
-	/** The adoption's key in the table: each adopt of an agent id takes a new one. */
 	readonly token: number;
 }
 
-/** A table entry: the agent an adopt handed this thread the revive state of, and that revive state. */
 interface ParkedRevive {
 	readonly agentId: string;
 	readonly revive: AdoptedReviver;
 }
 
 /**
- * This thread's revive table, by adoption token: an entry stays until main drops that adoption's token, so main
- * refusing a later adopt of the same agent id leaves the entry of the adoption it holds.
+ * Entries are keyed by adoption token, not agent id: refusing a later adoption must leave the entry main holds.
  */
 const parkedRevives = new Map<number, ParkedRevive>();
 let nextParkedToken = 0;
 
-/** How many entries this thread's revive table holds for the agent `id`; test seam. */
+/** Number of revive-table entries held for an agent; test seam. */
 export function reviveTableEntriesForTests(id: string): number {
 	let entries = 0;
 	for (const parked of parkedRevives.values()) if (parked.agentId === id) entries++;
 	return entries;
 }
 
-/**
- * Revive `expected` from the table entry `entry` names. Main calls it for every adoption of this thread's agents.
- * An entry that is gone leaves nothing to revive warm: main's lifecycle then revives cold.
- */
+/** Revive from the named entry, or let main fall back to cold revival if it is gone. */
 async function reviveParked(
 	expected: AgentRef,
 	entry: ParkedReviveEntry,
@@ -294,16 +225,30 @@ async function reviveParked(
 	return runReviver(parked.revive, expected, wait);
 }
 
-/** Drop the table entry `entry` names, once main's adoption let go of it; every other adoption's entry stays. */
+/** Drop only the named adoption's entry. */
 function dropParked(entry: ParkedReviveEntry): void {
 	if (parkedRevives.get(entry.token)?.agentId === entry.agentId) parkedRevives.delete(entry.token);
 }
 
-/** Worker proxy of main's {@link AgentLifecycleApi}; the reviver factory and the process exit's teardown are main-only. */
-export class RemoteAgentLifecycle implements AgentLifecycleApi {
+/** Worker proxy of main's agent lifecycle; the reviver factory and teardown are main-only. */
+export class RemoteAgentLifecycle
+	extends remoteClass<AgentLifecycleProtocol>()({
+		has: "callSync",
+		reclaimDeadCorpse: "call",
+		isParking: "callSync",
+		isReleasing: "callSync",
+		whenReleased: "call",
+		park: "call",
+		ensureLive: "call",
+		ensureLiveTarget: "call",
+		release: "call",
+	})
+	implements AgentLifecycleApi
+{
 	readonly #remote: RemoteObject<AgentLifecycleProtocol>;
 
 	constructor(remote: RemoteObject<AgentLifecycleProtocol>) {
+		super(remote);
 		this.#remote = remote;
 	}
 
@@ -311,10 +256,7 @@ export class RemoteAgentLifecycle implements AgentLifecycleApi {
 		throw new Error("The persisted subagent reviver factory is owned by the main thread");
 	}
 
-	/**
-	 * A reviver stays on this thread with the session it rebuilds, in the revive table; main's adoption names its
-	 * entry, as plain data revived by {@link reviveParked} and dropped by {@link dropParked}.
-	 */
+	/** Keep revive state in the worker's table; send main only shared functions and the entry's identity. */
 	adopt(id: string, opts: AdoptOptions, expected?: AgentRefExpectation): void {
 		if (!opts.revive) {
 			this.#remote.notify("adopt", id, opts, expected);
@@ -329,46 +271,9 @@ export class RemoteAgentLifecycle implements AgentLifecycleApi {
 		};
 		this.#remote.notify("adopt", id, { ...opts, revive }, expected);
 	}
-
-	has(id: string, expected?: AgentRefExpectation): boolean {
-		return this.#remote.callSync("has", id, expected);
-	}
-
-	reclaimDeadCorpse(id: string, expected: AgentRef): Promise<boolean> {
-		return this.#remote.call("reclaimDeadCorpse", id, expected);
-	}
-
 	/** Identity across the link: only main's registry (this worker's proxy of it) is managed. */
 	manages(registry: AgentRegistryApi): boolean {
 		return registry instanceof RemoteAgentRegistry && this.#remote.callSync("manages", registry);
-	}
-
-	isParking(id: string, expected?: AgentRefExpectation): boolean {
-		return this.#remote.callSync("isParking", id, expected);
-	}
-
-	isReleasing(id: string): boolean {
-		return this.#remote.callSync("isReleasing", id);
-	}
-
-	whenReleased(id: string): Promise<void> {
-		return this.#remote.call("whenReleased", id);
-	}
-
-	park(id: string): Promise<void> {
-		return this.#remote.call("park", id);
-	}
-
-	ensureLive(id: string, coldRevive?: ColdReviveOptions): Promise<AgentSessionHandle> {
-		return this.#remote.call("ensureLive", id, coldRevive);
-	}
-
-	ensureLiveTarget(id: string, coldRevive?: ColdReviveOptions): Promise<LiveAgentTarget> {
-		return this.#remote.call("ensureLiveTarget", id, coldRevive);
-	}
-
-	release(id: string, expected?: AgentRefExpectation, options?: AgentReleaseOptions): Promise<boolean> {
-		return this.#remote.call("release", id, expected, options);
 	}
 
 	dispose(_options?: AgentLifecycleDisposeOptions): Promise<void> {
@@ -382,64 +287,21 @@ export class RemoteAgentLifecycle implements AgentLifecycleApi {
 }
 
 /** Worker proxy of main's {@link IrcBusApi}. */
-export class RemoteIrcBus implements IrcBusApi {
-	readonly #remote: RemoteObject<IrcBusProtocol>;
-
-	constructor(remote: RemoteObject<IrcBusProtocol>) {
-		this.#remote = remote;
-	}
-
-	send(msg: IrcSend, signal?: AbortSignal): Promise<IrcDeliveryReceipt> {
-		return this.#remote.call("send", msg, signal);
-	}
-
-	sentSince(from: string, to: string, sinceTs: number): boolean {
-		return this.#remote.callSync("sentSince", from, to, sinceTs);
-	}
-
-	unansweredSends(from: string, sinceTs: number): UnansweredSend[] {
-		return this.#remote.callSync("unansweredSends", from, sinceTs);
-	}
-
-	pendingReplyDeliveries(from: string, to: string, sinceTs: number): Promise<void>[] {
-		return this.#remote.callSync("pendingReplyDeliveries", from, to, sinceTs);
-	}
-
-	trackQueuedSend(from: string, targets: string[], settled: Promise<void>, options?: QueuedSendOptions): number {
-		return this.#remote.callSync("trackQueuedSend", from, targets, settled, options);
-	}
-
-	onQueuedSendSettled(to: string, listener: () => void): () => void {
-		return this.#remote.callSync("onQueuedSendSettled", to, listener);
-	}
-
-	wait(
-		agentId: string,
-		filter: IrcWaitFilter,
-		timeoutMs: number,
-		signal?: AbortSignal,
-		options?: { drainPending?: boolean },
-	): Promise<IrcMessage | null> {
-		return this.#remote.call("wait", agentId, filter, timeoutMs, signal, options);
-	}
-
-	take(agentId: string, from?: string): IrcMessage | undefined {
-		return this.#remote.callSync("take", agentId, from);
-	}
-
-	unreadCount(agentId: string): number {
-		return this.#remote.callSync("unreadCount", agentId);
-	}
-
-	recordReply(from: string, to: string): void {
-		this.#remote.notify("recordReply", from, to);
-	}
-
-	forgetAgent(agentId: string): void {
-		this.#remote.notify("forgetAgent", agentId);
-	}
-
-	holdSentMarks(agentId: string): () => void {
-		return this.#remote.callSync("holdSentMarks", agentId);
-	}
-}
+export class RemoteIrcBus
+	extends remoteClass<IrcBusProtocol>()({
+		send: "call",
+		sentSince: "callSync",
+		unansweredSends: "callSync",
+		trackQueuedSend: "callSync",
+		pendingReplyDeliveries: "callSync",
+		onQueuedSendSettled: "callSync",
+		lastMessageAt: "callSync",
+		wait: "call",
+		take: "callSync",
+		park: "callSync",
+		unreadCount: "callSync",
+		recordReply: "notify",
+		forgetAgent: "notify",
+		holdSentMarks: "callSync",
+	})
+	implements IrcBusApi {}

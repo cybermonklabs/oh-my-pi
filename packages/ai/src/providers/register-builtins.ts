@@ -79,14 +79,16 @@ interface StreamLimits {
 	 */
 	openAIIdleEnvFloorsFirstEvent?: boolean;
 }
+
 /**
- * Cloud Code Assist owns first-event detection because Antigravity can return
- * successful headers and then never emit an SSE event. Keeping the watchdog in
- * the provider lets it fail over before surfacing an error; the shared wrapper
- * still catches post-first-event stalls.
+ * Gemini Interactions turns may run up to Google's 3600 s deadline, and a
+ * signature-only thought step can be the only event for minutes (Google's SSE
+ * keep-alive comments are not events), so both watchdogs default to that
+ * deadline. Env and caller overrides still win.
  */
-const GOOGLE_GEMINI_CLI_STREAM_LIMITS: StreamLimits = {
-	providerHandlesFirstEventTimeouts: true,
+const GOOGLE_INTERACTIONS_STREAM_LIMITS: StreamLimits = {
+	defaultFirstEventTimeoutMs: 3_600_000,
+	defaultIdleTimeoutMs: 3_600_000,
 };
 
 const PROVIDER_HANDLED_STREAM_TIMEOUTS: StreamLimits = {
@@ -264,17 +266,28 @@ export const streamGoogle = createLazyProviderStream(
 	mod => mod.streamGoogle,
 );
 
-/** Stream Cloud Code Assist while retaining its first-event watchdog. */
-export const streamGoogleGeminiCli = createLazyProviderStream(
-	() => import("./google-gemini-cli"),
-	mod => mod.streamGoogleGeminiCli,
-	GOOGLE_GEMINI_CLI_STREAM_LIMITS,
+/** Stream Gemini Interactions (per-user quota) through the shared watchdog. */
+export const streamGoogleInteractions = createLazyProviderStream(
+	() => import("./google-interactions"),
+	mod => mod.streamGoogleInteractions,
+	GOOGLE_INTERACTIONS_STREAM_LIMITS,
 );
 
 /** Stream the Vertex API through the shared watchdog. */
 export const streamGoogleVertex = createLazyProviderStream(
 	() => import("./google-vertex"),
 	mod => mod.streamGoogleVertex,
+);
+
+/**
+ * Stream Kiro with provider-owned timeout handling. Loaded on first use like
+ * every other built-in provider in this table (see `createLazyProviderStream`):
+ * a static import would pull the Kiro transport into every process's startup.
+ */
+export const streamKiro = createLazyProviderStream(
+	() => import("./kiro/stream"),
+	(mod): ProviderStream<"kiro-api"> => mod.streamKiro,
+	PROVIDER_HANDLED_STREAM_TIMEOUTS,
 );
 
 /** Stream Codex with provider-owned timeout handling. */
@@ -310,6 +323,12 @@ export const streamCursor = createLazyProviderStream(
 export const streamDevin = createLazyProviderStream(
 	() => import("./devin"),
 	mod => mod.streamDevin,
+);
+
+/** Stream the Antigravity CLI (`agy acp`) through the shared watchdog. */
+export const streamAntigravityCli = createLazyProviderStream(
+	() => import("./antigravity-cli"),
+	mod => mod.streamAntigravityCli,
 );
 
 /** Stream Apple's on-device Foundation Model through the shared watchdog. */

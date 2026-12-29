@@ -9,7 +9,7 @@ import * as path from "node:path";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { type ExecutorOptions, runSubagentFollowUpTurn, runSubprocess } from "@oh-my-pi/pi-coding-agent/task/executor";
 import { readSpawnSpec } from "@oh-my-pi/pi-coding-agent/task/spawn-spec";
-import type { SingleResult } from "@oh-my-pi/pi-tui/tools/task";
+import type { SingleResult } from "@oh-my-pi/pi-coding-agent/task/task-details";
 import { fixtureAgent, openReviveEnv, type ReviveEnv, SPAWN_MODEL, spawnerOptions } from "./revive-harness";
 
 /** The model the spawn names: no model at spawn, a scripted model from the revives on. */
@@ -29,7 +29,6 @@ async function runAfterRevive(env: ReviveEnv): Promise<RevivedRun> {
 		id: ID,
 		agent: fixtureAgent(),
 		message: "Report one more row.",
-		structured: false,
 		storeMaskCwd: env.cwd,
 	});
 	return { result, requestModels: env.requests.slice(first).map(request => request.model) };

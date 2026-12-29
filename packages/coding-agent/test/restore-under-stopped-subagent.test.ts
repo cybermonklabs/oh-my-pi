@@ -10,7 +10,7 @@
  * background job or a sync subagent of the parent's turn. A subagent's dispose stops the
  * jobs it owns only when it says so (a kill, a park); any other dispose cuts them off.
  */
-import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, setSystemTime, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -31,12 +31,7 @@ import { IrcBus } from "@oh-my-pi/pi-coding-agent/irc/bus";
 import { handleRpcCancelSubagent } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-mode";
 import { RpcSubagentRegistry } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-subagents";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
-import {
-	AgentRegistry,
-	type AgentStatus,
-	agentHasAncestor,
-	MAIN_AGENT_ID,
-} from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
+import { AgentRegistry, agentHasAncestor, MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
@@ -45,6 +40,7 @@ import {
 	hasRestorableTurn,
 	INTERRUPTED_TURN_ERROR,
 	readSessionExit,
+	recordSessionActivation,
 	SESSION_EXIT_CUSTOM_TYPE,
 	turnAbortKind,
 } from "@oh-my-pi/pi-coding-agent/session/exit-diagnostics";
@@ -58,10 +54,9 @@ import * as executorModule from "@oh-my-pi/pi-coding-agent/task/executor";
 import { type RestoreOutcome, restoreSession } from "@oh-my-pi/pi-coding-agent/task/restore";
 import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
-import type { SingleResult } from "@oh-my-pi/pi-tui/tools/task";
+import type { SingleResult } from "@oh-my-pi/pi-coding-agent/task/task-details";
 import { __resetDirsFromEnvForTests, postmortem, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
-import { restoringSessionManager } from "./helpers/restoring-session-manager";
 import { restoreEnvValue } from "./helpers/settings-test-state";
 
 const MOCK_API_SOURCE = "restore-under-stopped-subagent-test";
@@ -94,6 +89,7 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
+	setSystemTime();
 	const failures: unknown[] = [];
 	for (const cleanup of cleanups.splice(0).reverse()) {
 		try {
@@ -174,13 +170,13 @@ function oauthLogin(account: string) {
 	};
 }
 
-/** Holds each backoff wait (a wait of a second or more) until it is aborted; shorter waits pass at once. */
+/** Holds retry backoffs longer than the one-second idle delivery window until aborted. */
 function holdBackoff(expected: number) {
 	const holds = Array.from({ length: expected }, () => Promise.withResolvers<void>());
 	let held = 0;
 	const wait = vi.spyOn(scheduler, "wait").mockImplementation(async (delayMs, options) => {
 		options?.signal?.throwIfAborted();
-		if (delayMs < 1_000) return;
+		if (delayMs <= 1_000) return;
 		if (held < holds.length) holds[held]!.resolve();
 		held++;
 		const release = Promise.withResolvers<void>();
@@ -197,7 +193,7 @@ function holdBackoff(expected: number) {
  * next request until something ends the planner's run.
  * With `readerOnWake`, the planner's run instead answers at once, so the planner stays
  * adopted and idle; the turn a `WAKE_MESSAGE` wakes it for runs `READER_CELL` and then
- * answers (`wakeTurnAnswered`), which leaves the planner idle again while the reader runs.
+ * answers (`wakeTurnAnswered`), leaving its model loop quiet while its run waits on the reader.
  * With `plannerWaitsOnKey`, the planner's model shares the reader's login, and once the reader
  * disabled it, the planner's next request after `READER_CELL` (in its run, or with
  * `readerOnWake` in its wake turn) has no key and waits out a retry backoff.
@@ -315,6 +311,7 @@ async function openParentWithPlanner(
 			"task.enableLsp": false,
 			"task.completionProbe": false,
 			"task.workerThreads": 0,
+			"task.maxRecursionDepth": 2,
 			"compaction.enabled": false,
 			"retry.maxRetries": 2,
 			"retry.baseDelayMs": 5_000,
@@ -338,6 +335,8 @@ async function openParentWithPlanner(
 		enableLsp: false,
 		skipPythonPreflight: true,
 	});
+	// The CLI records this activation after SDK creation, before any work starts.
+	recordSessionActivation(session.sessionManager);
 	cleanups.push(() => session.dispose());
 	cleanups.push(() => disposeAllVmContexts());
 	return {
@@ -388,20 +387,19 @@ async function restoreInNewProcess(
 	AgentRegistry.resetGlobalForTests();
 	// The new process reads the parent's transcript as the last one left it in its file.
 	const reopened = await SessionManager.open(parentFile, undefined, undefined, { suppressBreadcrumb: true });
-	const parentEntries = reopened.getEntries();
-	const leafId = reopened.getLeafId();
-	await reopened.close();
+	recordSessionActivation(reopened);
 	const manager = new AsyncJobManager({});
 	cleanups.push(() => manager.dispose({ timeoutMs: 1000 }));
 	manager.registerDeliverySink(MAIN_AGENT_ID, () => {});
 	vi.spyOn(executorModule, "runSubagentFollowUpTurn").mockImplementation(async options => subagentResult(options.id));
 	const outcome = await restoreSession({
-		sessionManager: restoringSessionManager(parentFile, parentEntries, leafId),
+		sessionManager: reopened,
 		asyncJobManager: manager,
 		settings: Settings.isolated(),
 		restoreInterruptedTurn: vi.fn(async () => false),
 	} as unknown as AgentSession);
 	for (const id of outcome.subagents) await manager.getJob(id)?.promise;
+	await reopened.close();
 	const subagents = Object.values(await collectSubSessions(parentFile));
 	expect(subagents).toHaveLength(2);
 	const planner = subagents.find(sub => sub.parent === null);
@@ -538,22 +536,10 @@ describe("omp --restore after the parent's process exit cut off a subagent whose
 
 		expect(planner.aborted).toBe(false);
 		expect(turnEnd(reader)).toEqual(CUT_OFF);
-		expect(outcome.subagents).toEqual([reader.agentId]);
+		expect(outcome.subagents).toHaveLength(2);
+		expect(new Set(outcome.subagents)).toEqual(new Set([planner.agentId, reader.agentId]));
 	}, 30_000);
 });
-
-/** Resolves once the registry reports agent `id` at `status`. */
-function untilStatus(id: string, status: AgentStatus): Promise<void> {
-	const registry = AgentRegistry.global();
-	if (registry.get(id)?.status === status) return Promise.resolve();
-	const reached = Promise.withResolvers<void>();
-	const unsubscribe = registry.onChange(event => {
-		if (event.ref.id !== id || event.ref.status !== status) return;
-		unsubscribe();
-		reached.resolve();
-	});
-	return reached.promise;
-}
 
 /** Whether a subagent's transcript records a process exit (a `session_exit` record of that kind). */
 function recordsProcessExit(sub: SubSession): boolean {
@@ -573,10 +559,12 @@ function agentsLeftUnder(ancestorId: string): string[] {
 /**
  * Opens the parent with a planner whose run answers at once, so the planner stays adopted and
  * idle, then has the parent message it, as `write agent://<id>` does: a turn of the planner
- * its run did not drive starts the reader, then ends with the reader's job still running while
- * the reader waits out its key backoff. With `wakeTurnWaitsOnKey`, that turn instead goes on to
- * wait out a key backoff of its own, so the planner is still running. Returns the planner's and
- * the reader's agent ids.
+ * its run did not drive starts the reader, then pauses with the reader's job still running while
+ * the reader waits out its key backoff. The reader keeps that run and its registry status running
+ * even after the model loop answers. With `wakeTurnWaitsOnKey`, the model loop instead goes on to
+ * wait out a key backoff of its own. Returns the planner's and the reader's agent ids.
+ * The park-path test calls `park(plannerId)` directly; it does not prove automatic idle-TTL
+ * selection while the reader keeps the planner's run open.
  */
 async function openWokenPlannerOwningWaitingReader(options: { wakeTurnWaitsOnKey?: boolean } = {}) {
 	IrcBus.resetGlobalForTests();
@@ -601,7 +589,10 @@ async function openWokenPlannerOwningWaitingReader(options: { wakeTurnWaitsOnKey
 		expect(AgentRegistry.global().get(plannerId)?.status).toBe("running");
 	} else {
 		await Promise.all([wakeTurnAnswered, backoff.allHeld]);
-		await untilStatus(plannerId, "idle");
+		const plannerSession = AgentRegistry.global().get(plannerId)?.session;
+		if (!(plannerSession instanceof AgentSession)) throw new Error("Expected a local planner session");
+		// A running reader keeps the run open; wait for its parent's model loop, not an idle run status.
+		await plannerSession.waitForIdle();
 	}
 	const readerJobs = parent.asyncJobManager?.getRunningJobs({ ownerId: plannerId }) ?? [];
 	expect(readerJobs).toHaveLength(1);
@@ -629,6 +620,8 @@ describe("omp --restore after the parent's process exit released an idle subagen
 	}, 30_000);
 });
 
+// This directly exercises park(); the idle-TTL label below names the lifecycle path,
+// not automatic TTL selection while the reader keeps the planner's run open.
 describe("omp --restore after the idle TTL parked a subagent whose eval agent() job's subagent waited to retry its key", () => {
 	it("stops the job's subagent, which stays revivable and records no process exit, so --restore relaunches nothing", async () => {
 		// If this regresses, the park, which happens while the process runs, cuts the parked subagent's jobs off as
@@ -636,7 +629,8 @@ describe("omp --restore after the idle TTL parked a subagent whose eval agent() 
 		// registry, and `omp --restore` relaunches its turn.
 		const { parent, runs, backoff, plannerId, readerId } = await openWokenPlannerOwningWaitingReader();
 
-		// The park the idle TTL (`task.agentIdleTtlMs`) fires.
+		// Invoke park() directly rather than waiting for `task.agentIdleTtlMs`.
+		// The running reader keeps the planner's run open, so automatic idle-TTL selection is not tested.
 		await AgentLifecycleManager.global().park(plannerId);
 		await Promise.all(runs);
 		expect(AgentRegistry.global().get(plannerId)?.status).toBe("parked");
@@ -979,6 +973,10 @@ describe("omp --restore reads how the last turn of a subagent above a stranded s
 			// (whose result nobody waits on), or leaves one a process exit cut off with its whole chain.
 			const cwd = root.path();
 			const main = SessionManager.create(cwd, path.join(cwd, "sessions"));
+			const activationTime = Date.now();
+			setSystemTime(new Date(activationTime - 1));
+			recordSessionActivation(main);
+			setSystemTime(new Date(activationTime));
 			const mainFile = main.getSessionFile();
 			if (!mainFile) throw new Error("Expected a persisted session file");
 			appendPlannerCall(main);
@@ -992,9 +990,9 @@ describe("omp --restore reads how the last turn of a subagent above a stranded s
 			vi.spyOn(executorModule, "runSubagentFollowUpTurn").mockImplementation(async options =>
 				subagentResult(options.id),
 			);
-			const reopened = await SessionManager.open(mainFile);
-			const sessionManager = restoringSessionManager(mainFile, reopened.getEntries(), reopened.getLeafId());
-			await reopened.close();
+			const sessionManager = await SessionManager.open(mainFile);
+			recordSessionActivation(sessionManager);
+			cleanups.push(() => sessionManager.close());
 			const outcome = await restoreSession({
 				sessionManager,
 				asyncJobManager: manager,

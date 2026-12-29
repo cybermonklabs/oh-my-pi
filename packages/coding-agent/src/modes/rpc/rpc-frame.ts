@@ -1,6 +1,11 @@
-import { type DeepJsonTextOptions, jsonDeepEquals, stringifyDeepJson } from "@oh-my-pi/pi-utils/json";
+import {
+	escapeJsonLineBreakers,
+	jsonDeepEquals,
+	stringifyDeepJson,
+	stringifyJsonIteratively,
+} from "@oh-my-pi/pi-utils/json";
 import { ContainerPath, type NestedWalk, runNested } from "@oh-my-pi/pi-utils/nested-walk";
-import { isNonNullObject, isRecord } from "@oh-my-pi/pi-utils/type-guards";
+import { isRecord } from "@oh-my-pi/pi-utils/type-guards";
 import type { RpcChunkFrame } from "./rpc-types";
 
 /** Maximum UTF-8 size of one newline-delimited RPC frame, including the newline. */
@@ -50,13 +55,14 @@ function isStructureHeavy(content: unknown): boolean {
 }
 
 /**
- * `JSON.stringify(value)` of a frame or a part of one, also where it nests
+ * `stringifyJsonLine(value)` of a frame or a part of one, also where it nests
  * deeper than `JSON.stringify` recurses (`get_tree` nests each entry of a long
- * session under its parent). Typed as `JSON.stringify` is: a frame is an
- * object, which has JSON text.
+ * session under its parent): its JSON text with the line breakers escaped, so
+ * one frame stays one line for every line reader. Typed as `JSON.stringify`
+ * is: a frame is an object, which has JSON text.
  */
-function frameJson(value: unknown, options?: DeepJsonTextOptions): string {
-	return stringifyDeepJson(value, options) as string;
+function frameJson(value: unknown): string {
+	return escapeJsonLineBreakers(stringifyDeepJson(value) as string);
 }
 
 /**
@@ -93,7 +99,7 @@ function isDeepTreeAnswer(frame: Record<string, unknown>): boolean {
 }
 
 /**
- * `JSON.stringify(frame)`, byte for byte. A `get_tree` answer deeper than
+ * `stringifyJsonLine(frame)`, byte for byte. A `get_tree` answer deeper than
  * {@link RPC_TREE_WRITER_DEPTH} is written by the iterative writer. A
  * streaming `message_update` aliases one cumulative snapshot as both `message`
  * and `assistantMessageEvent.partial`; when that snapshot is structure-heavy
@@ -101,7 +107,10 @@ function isDeepTreeAnswer(frame: Record<string, unknown>): boolean {
  * re-serialized per position on every token.
  */
 function serializeFrame(frame: object): string {
-	if (isRecord(frame) && isDeepTreeAnswer(frame)) return frameJson(frame, { deep: true });
+	// Typed as `frameJson`: a frame is an object, which has JSON text.
+	if (isRecord(frame) && isDeepTreeAnswer(frame)) {
+		return escapeJsonLineBreakers(stringifyJsonIteratively(frame) as string);
+	}
 	if (isRecord(frame) && frame.type === "message_update" && isRecord(frame.message)) {
 		const event = frame.assistantMessageEvent;
 		if (isRecord(event) && event.partial === frame.message && isStructureHeavy(frame.message.content)) {
@@ -111,7 +120,7 @@ function serializeFrame(frame: object): string {
 				message: SHARED_MESSAGE_PLACEHOLDER,
 				assistantMessageEvent: { ...event, partial: SHARED_MESSAGE_PLACEHOLDER },
 			});
-			return skeleton.split(SHARED_MESSAGE_PLACEHOLDER_JSON).join(messageJson);
+			return escapeJsonLineBreakers(skeleton.split(SHARED_MESSAGE_PLACEHOLDER_JSON).join(messageJson));
 		}
 	}
 	return frameJson(frame);
@@ -161,7 +170,12 @@ function shrinkString(value: string, cap: number): string {
  * result, as deep as a transcript line holds.
  */
 function shrinkValue(value: unknown, pass: ShrinkPass): unknown {
-	return isNonNullObject(value) ? runNested(shrunkNode(value, pass, new ContainerPath())) : shrunkLeaf(value, pass);
+	return isShrinkWalked(value) ? runNested(shrunkNode(value, pass, new ContainerPath())) : shrunkLeaf(value, pass);
+}
+
+/** Whether {@link shrinkValue} walks into `value`: an array or a record. */
+function isShrinkWalked(value: unknown): value is unknown[] | Record<string, unknown> {
+	return Array.isArray(value) || isRecord(value);
 }
 
 /** {@link shrinkValue} of `value`, no array or record: a string past the pass's cap shortened, anything else as it is. */
@@ -178,7 +192,7 @@ function* shrunkNode(value: object, pass: ShrinkPass, path: ContainerPath): Nest
 		const output: unknown[] = new Array(keep + (keep < value.length ? 1 : 0));
 		for (let index = 0; index < keep; index++) {
 			const item: unknown = value[index];
-			output[index] = isNonNullObject(item) ? yield shrunkNode(item, pass, path) : shrunkLeaf(item, pass);
+			output[index] = isShrinkWalked(item) ? yield shrunkNode(item, pass, path) : shrunkLeaf(item, pass);
 		}
 		if (keep < value.length) output[keep] = `…[${value.length - keep} items elided for RPC frame]`;
 		path.leave(value);
@@ -189,7 +203,7 @@ function* shrunkNode(value: object, pass: ShrinkPass, path: ContainerPath): Nest
 	const output: Record<string, unknown> = {};
 	for (let index = 0; index < keep; index++) {
 		const [key, item] = entries[index];
-		const child = isNonNullObject(item) ? yield shrunkNode(item, pass, path) : shrunkLeaf(item, pass);
+		const child = isShrinkWalked(item) ? yield shrunkNode(item, pass, path) : shrunkLeaf(item, pass);
 		// Assigning `__proto__` would swap the copy's prototype instead of
 		// creating the own data property JSON.parse produces.
 		if (key === "__proto__") {
@@ -367,6 +381,11 @@ function overflowFrame(frame: object): object {
 	};
 }
 
+/** Whether `line` is the frame sent in place of an event that exceeded the transport limits. */
+export function isRpcFrameErrorLine(line: string): boolean {
+	return line.startsWith('{"type":"rpc_frame_error"');
+}
+
 function encodeRpcFrameFromJson(
 	frame: object,
 	json: string,
@@ -407,10 +426,10 @@ export class RpcFrameEncoder {
 	}
 
 	/**
-	 * Largest UTF-8 JSON size (excluding the newline) of a `response` frame delivered intact under the
-	 * negotiated protocol. A larger response is replaced by a transport-limit error.
+	 * Largest UTF-8 JSON size (excluding the newline) of a frame delivered intact under the negotiated
+	 * protocol. A larger response is replaced by a transport-limit error; other frames are shrunk.
 	 */
-	get maxResponseBytes(): number {
+	get maxIntactFrameBytes(): number {
 		return this.#protocolVersion === 2 ? MAX_RPC_REASSEMBLED_BYTES : MAX_RPC_FRAME_BYTES - 1;
 	}
 

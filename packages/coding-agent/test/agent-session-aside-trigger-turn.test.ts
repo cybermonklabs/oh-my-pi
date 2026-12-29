@@ -23,8 +23,9 @@ import { TempDir } from "@oh-my-pi/pi-utils";
  * An extension aside sent with `triggerTurn` that no running turn consumes still gets a turn:
  * in plan mode, while an interrupt that stopped something keeps auto-resume suppressed, and when
  * the user interrupts after it was sent. Only an interrupt that stops the aside's own turn while
- * that turn is being prepared folds it. `agent_end` is tagged non-terminal only when a stranded
- * aside will start a turn.
+ * that turn is being prepared folds it. Outside ACP deferral, the run stays open until the
+ * promised turn finishes, folds, or is discarded with its transcript. An ACP-deferred aside
+ * cannot resume the run: only the client's next prompt can take it.
  */
 describe("AgentSession triggerTurn aside", () => {
 	let tempDir: TempDir;
@@ -49,8 +50,8 @@ describe("AgentSession triggerTurn aside", () => {
 		session: AgentSession;
 		mock: MockModel;
 		modelRegistry: ModelRegistry;
-		/** `isTerminal` of every `agent_end` the session published, in order. */
-		agentEnds: Array<boolean | undefined>;
+		/** Every agent_pause and agent_end the session published, in order. */
+		runEvents: Array<"pause" | "end">;
 	}
 
 	/**
@@ -102,23 +103,24 @@ describe("AgentSession triggerTurn aside", () => {
 			toolRegistry: new Map(),
 			extensionRunner,
 		});
-		const agentEnds: Array<boolean | undefined> = [];
+		const runEvents: Array<"pause" | "end"> = [];
 		session.subscribe(event => {
-			if (event.type === "agent_end") agentEnds.push(event.isTerminal);
+			if (event.type === "agent_pause") runEvents.push("pause");
+			if (event.type === "agent_end") runEvents.push("end");
 		});
-		return { session, mock, modelRegistry, agentEnds };
+		return { session, mock, modelRegistry, runEvents };
 	}
 
 	function card(content: string) {
 		return { customType: "ext-card", content, display: false, attribution: "agent" as const };
 	}
 
-	/** Waits until no run and no prompt setup or wake turn holds the session. */
+	/** Waits for loops, prompt setup and scheduled deliveries, not a held admission or a future pooled wake. */
 	async function settle(target: AgentSession): Promise<void> {
 		do {
 			await target.waitForIdle();
 			await setImmediate();
-		} while (target.isStreaming);
+		} while (target.isStreaming || target.wakeSources?.queued === true);
 	}
 
 	function requestsContaining(mock: MockModel, text: string): number {
@@ -190,7 +192,7 @@ describe("AgentSession triggerTurn aside", () => {
 	});
 
 	it("gets a turn when an Esc lands in the same setup window", async () => {
-		const { session, mock, modelRegistry, agentEnds } = await createHarness();
+		const { session, mock, modelRegistry, runEvents } = await createHarness();
 		await session.abort({ reason: USER_INTERRUPT_LABEL });
 		const keyLookup = holdNextKeyLookup(modelRegistry);
 		try {
@@ -209,17 +211,17 @@ describe("AgentSession triggerTurn aside", () => {
 		// The Esc dropped the prompt in setup, which never ran: the aside's turn is the only one.
 		expect(mock.calls).toHaveLength(1);
 		expect(requestsContaining(mock, "CARD_BEFORE_ESC")).toBe(1);
-		expect(agentEnds).toEqual([true]);
+		expect(runEvents).toEqual(["end"]);
 	});
 
-	it("gets a turn when it lands after a run's last aside poll, and that run's agent_end says so", async () => {
+	it("gets a turn when it lands after a run's last aside poll, and that run pauses for it", async () => {
 		let sent = false;
 		const harness = await createHarness(async () => {
 			if (sent) return;
 			sent = true;
 			await harness.session.sendCustomMessage(card("CARD_AFTER_POLL"), { deliverAs: "aside", triggerTurn: true });
 		});
-		const { session, mock, agentEnds, modelRegistry } = harness;
+		const { session, mock, runEvents, modelRegistry } = harness;
 		await interruptPromptInSetup(session, modelRegistry);
 
 		// An extension turn runs with the earlier interrupt's suppression still in effect.
@@ -229,17 +231,17 @@ describe("AgentSession triggerTurn aside", () => {
 		expect(mock.calls).toHaveLength(2);
 		expect(requestsContaining(mock, "CARD_AFTER_POLL")).toBe(1);
 		expect(JSON.stringify(mock.calls[1]!.context.messages)).toContain("CARD_AFTER_POLL");
-		expect(agentEnds).toEqual([false, true]);
+		expect(runEvents).toEqual(["pause", "end"]);
 	});
 
-	it("in plan mode, an aside without triggerTurn stranded after a run's last aside poll folds, and that run's agent_end is terminal", async () => {
+	it("in plan mode, an aside without triggerTurn stranded after a run's last aside poll folds, and that run ends", async () => {
 		let sent = false;
 		const harness = await createHarness(async () => {
 			if (sent) return;
 			sent = true;
 			await harness.session.sendCustomMessage(card("PASSIVE_AFTER_POLL"), { deliverAs: "aside" });
 		});
-		const { session, mock, agentEnds } = harness;
+		const { session, mock, runEvents } = harness;
 		session.setPlanModeState({ enabled: true, planFilePath: "local://PLAN.md" });
 
 		await session.sendCustomMessage(card("EXTENSION_TURN"), { triggerTurn: true });
@@ -247,7 +249,7 @@ describe("AgentSession triggerTurn aside", () => {
 
 		expect(mock.calls).toHaveLength(1);
 		expect(persisted(session, "PASSIVE_AFTER_POLL")).toBe(true);
-		expect(agentEnds).toEqual([true]);
+		expect(runEvents).toEqual(["end"]);
 	});
 
 	it("at idle under an interrupt's suppression, triggerTurn decides between a turn and a fold", async () => {
@@ -284,14 +286,14 @@ describe("AgentSession triggerTurn aside", () => {
 		expect(requestsContaining(mock, "PLAN_TRIGGER")).toBe(1);
 	});
 
-	it("in plan mode, a triggerTurn aside stranded after a run's last aside poll gets a turn and a non-terminal agent_end", async () => {
+	it("in plan mode, a triggerTurn aside stranded after a run's last aside poll gets a turn and its run pauses for it", async () => {
 		let sent = false;
 		const harness = await createHarness(async () => {
 			if (sent) return;
 			sent = true;
 			await harness.session.sendCustomMessage(card("PLAN_AFTER_POLL"), { deliverAs: "aside", triggerTurn: true });
 		});
-		const { session, mock, agentEnds } = harness;
+		const { session, mock, runEvents } = harness;
 		session.setPlanModeState({ enabled: true, planFilePath: "local://PLAN.md" });
 
 		await session.sendCustomMessage(card("EXTENSION_TURN"), { triggerTurn: true });
@@ -299,7 +301,7 @@ describe("AgentSession triggerTurn aside", () => {
 
 		expect(mock.calls).toHaveLength(2);
 		expect(JSON.stringify(mock.calls[1]!.context.messages)).toContain("PLAN_AFTER_POLL");
-		expect(agentEnds).toEqual([false, true]);
+		expect(runEvents).toEqual(["pause", "end"]);
 	});
 
 	it("of two sent at once to an idle session after an interrupt, the queued one gets a turn when the first run ends before its aside poll", async () => {
@@ -408,7 +410,7 @@ describe("AgentSession triggerTurn aside", () => {
 			sent = true;
 			await harness.session.sendCustomMessage(card("CARD_BEFORE_ESC"), { deliverAs: "aside", triggerTurn: true });
 		});
-		const { session, mock, agentEnds } = harness;
+		const { session, mock, runEvents } = harness;
 		// The stranded aside's turn joins a pending work-pool yield change before it starts: hold that change.
 		const turnWaiting = Promise.withResolvers<void>();
 		const yieldChange = Promise.withResolvers<void>();
@@ -433,8 +435,9 @@ describe("AgentSession triggerTurn aside", () => {
 		expect(mock.calls).toHaveLength(2);
 		expect(requestsContaining(mock, "CARD_BEFORE_ESC")).toBe(1);
 		expect(JSON.stringify(mock.calls[1]!.context.messages)).toContain("CARD_BEFORE_ESC");
-		// The run published its end non-terminal for the turn the aside asked for; that turn settles it.
-		expect(agentEnds).toEqual([false, true]);
+		// The run paused for the turn the aside asked for; that turn ends it.
+		expect(runEvents).toEqual(["pause", "end"]);
+		expect(session.isRunActive).toBe(false);
 	});
 
 	it("in an ACP session, one that lands after the run it was sent during has ended waits for the client's next turn", async () => {
@@ -540,20 +543,21 @@ describe("AgentSession triggerTurn aside", () => {
 		};
 	}
 
-	it("is dropped when a new session starts while its turn waits for a work-pool yield change, and the end it held open settles", async () => {
+	it("drops an aside when a new session abandons its run during the work-pool wait", async () => {
 		let sent = false;
 		const harness = await createHarness(async () => {
 			if (sent) return;
 			sent = true;
 			await harness.session.sendCustomMessage(card("CARD_BEFORE_NEW"), { deliverAs: "aside", triggerTurn: true });
 		});
-		const { session, mock, agentEnds } = harness;
+		const { session, mock, runEvents } = harness;
 		await session.abort({ reason: USER_INTERRUPT_LABEL });
 		const yieldWait = holdWorkPoolYieldWait(session);
 		try {
 			const extensionTurn = session.sendCustomMessage(card("EXTENSION_TURN"), { triggerTurn: true });
 			await yieldWait.reached;
-			expect(agentEnds).toEqual([false]);
+			expect(runEvents).toEqual([]);
+			expect(session.isRunActive).toBe(true);
 
 			// The new session clears the IRC queues and the transcript the aside belonged to.
 			await session.newSession();
@@ -567,11 +571,13 @@ describe("AgentSession triggerTurn aside", () => {
 
 		expect(mock.calls).toHaveLength(1);
 		expect(persisted(session, "CARD_BEFORE_NEW")).toBe(false);
-		// No queue and no run of the outgoing session remain to publish that end.
-		expect(agentEnds).toEqual([false, true]);
+		// A transcript replacement abandons the old run without emitting an agent_end.
+		expect(runEvents).toEqual([]);
+		expect(session.isRunActive).toBe(false);
+		await session.waitForRunEnd();
 	});
 
-	it("in an ACP session, one whose client prompt ends during the work-pool wait waits for the next client turn, and the end it held open settles", async () => {
+	it("in an ACP session, one whose client prompt ends during the work-pool wait waits for the next client turn, and the paused run ends", async () => {
 		let sent = false;
 		const harness = await createHarness(async () => {
 			if (sent) return;
@@ -581,7 +587,7 @@ describe("AgentSession triggerTurn aside", () => {
 				triggerTurn: true,
 			});
 		});
-		const { session, mock, agentEnds } = harness;
+		const { session, mock, runEvents } = harness;
 		session.setClientBridge({ capabilities: {}, deferAgentInitiatedTurns: true });
 		const yieldWait = holdWorkPoolYieldWait(session);
 		try {
@@ -600,7 +606,8 @@ describe("AgentSession triggerTurn aside", () => {
 
 		expect(mock.calls).toHaveLength(1);
 		// The record waits for a prompt only the client can send, so the completed run's end is final.
-		expect(agentEnds).toEqual([false, true]);
+		expect(runEvents).toEqual(["end"]);
+		expect(session.isRunActive).toBe(false);
 
 		await session.prompt("NEXT_CLIENT_PROMPT");
 		await settle(session);
@@ -608,7 +615,69 @@ describe("AgentSession triggerTurn aside", () => {
 		expect(requestsContaining(mock, "CARD_AFTER_CLIENT_TURN")).toBe(1);
 	});
 
-	it("keeps its run's agent_end open while image normalization outlasts the run", async () => {
+	it("in an ACP session, ends the run while aside normalization stays held for the next client turn", async () => {
+		const normalizeStarted = Promise.withResolvers<void>();
+		const releaseNormalize = Promise.withResolvers<void>();
+		const normalizeSpy = spyOn(imageLoading, "normalizeModelContextImages").mockImplementation(async images => {
+			if (!images?.length) return images;
+			normalizeStarted.resolve();
+			await releaseNormalize.promise;
+			return images;
+		});
+		let asideSend: Promise<boolean> | undefined;
+		const harness = await createHarness(async () => {
+			if (asideSend) return;
+			asideSend = harness.session.sendCustomMessage(imageCard("CARD_HELD_AFTER_CLIENT_LOOP"), {
+				deliverAs: "aside",
+				triggerTurn: true,
+			});
+			await normalizeStarted.promise;
+		});
+		const { session, mock, runEvents } = harness;
+		// Constant-true bridge models the deferral state the real ACP adapter reports once the
+		// client's prompt has settled or been cancelled, or when no client prompt is open.
+		session.setClientBridge({ capabilities: {}, deferAgentInitiatedTurns: true });
+		let agentStarts = 0;
+		const unsubscribe = session.subscribe(event => {
+			if (event.type === "agent_start") agentStarts++;
+		});
+		try {
+			await session.prompt("CLIENT_PROMPT");
+			await settle(session);
+
+			expect(session.hasAdmittedSubmission).toBe(true);
+			expect(session.isStreaming).toBe(false);
+			expect(session.isRunActive).toBe(false);
+			expect(runEvents).toEqual(["end"]);
+			expect(agentStarts).toBe(1);
+			expect(mock.calls).toHaveLength(1);
+			await session.waitForRunEnd();
+
+			releaseNormalize.resolve();
+			expect(await asideSend).toBe(false);
+			await session.waitForAdmittedSubmissions();
+			await settle(session);
+
+			expect(session.hasAdmittedSubmission).toBe(false);
+			expect(session.isRunActive).toBe(false);
+			expect(runEvents).toEqual(["end"]);
+			expect(agentStarts).toBe(1);
+			expect(mock.calls).toHaveLength(1);
+		} finally {
+			releaseNormalize.resolve();
+			await asideSend?.catch(() => {});
+			normalizeSpy.mockRestore();
+			unsubscribe();
+		}
+
+		await session.prompt("NEXT_CLIENT_PROMPT");
+		await settle(session);
+		expect(mock.calls).toHaveLength(2);
+		expect(requestsContaining(mock, "CARD_HELD_AFTER_CLIENT_LOOP")).toBe(1);
+		expect(runEvents).toEqual(["end", "end"]);
+	});
+
+	it("keeps its run open while image normalization outlasts the loop", async () => {
 		const normalizeStarted = Promise.withResolvers<void>();
 		const releaseNormalize = Promise.withResolvers<void>();
 		const normalizeSpy = spyOn(imageLoading, "normalizeModelContextImages").mockImplementation(async images => {
@@ -627,7 +696,7 @@ describe("AgentSession triggerTurn aside", () => {
 				triggerTurn: true,
 			});
 		});
-		const { session, mock, agentEnds } = harness;
+		const { session, mock, runEvents } = harness;
 		try {
 			await session.abort({ reason: USER_INTERRUPT_LABEL });
 			await session.sendCustomMessage(card("EXTENSION_TURN"), { triggerTurn: true });
@@ -636,7 +705,8 @@ describe("AgentSession triggerTurn aside", () => {
 
 			// The turn the aside asked for is still being prepared, so that run did not end the work.
 			expect(mock.calls).toHaveLength(1);
-			expect(agentEnds).toEqual([false]);
+			expect(runEvents).toEqual([]);
+			expect(session.isRunActive).toBe(true);
 
 			releaseNormalize.resolve();
 			await settle(session);
@@ -647,7 +717,7 @@ describe("AgentSession triggerTurn aside", () => {
 
 		expect(mock.calls).toHaveLength(2);
 		expect(requestsContaining(mock, "CARD_SLOW_IMAGE")).toBe(1);
-		expect(agentEnds).toEqual([false, true]);
+		expect(runEvents).toEqual(["pause", "end"]);
 	});
 
 	it("folds when an Esc lands while its idle turn waits for the usage preflight", async () => {
@@ -680,7 +750,7 @@ describe("AgentSession triggerTurn aside", () => {
 	});
 
 	it("in plan mode, gets a turn when an Esc lands while startup-deferred extensions are still loading", async () => {
-		const { session, mock, agentEnds } = await createHarness();
+		const { session, mock, runEvents } = await createHarness();
 		session.setPlanModeState({ enabled: true, planFilePath: "local://PLAN.md" });
 		const loadStarted = Promise.withResolvers<void>();
 		const releaseLoad = Promise.withResolvers<void>();
@@ -705,11 +775,11 @@ describe("AgentSession triggerTurn aside", () => {
 
 		expect(mock.calls).toHaveLength(1);
 		expect(requestsContaining(mock, "CARD_BEFORE_LOAD_ESC")).toBe(1);
-		expect(agentEnds).toEqual([true]);
+		expect(runEvents).toEqual(["end"]);
 	});
 
 	it("gets a turn when an idle Esc lands during that load with no plan mode", async () => {
-		const { session, mock, agentEnds } = await createHarness();
+		const { session, mock, runEvents } = await createHarness();
 		const loadStarted = Promise.withResolvers<void>();
 		const releaseLoad = Promise.withResolvers<void>();
 		session.setDeferredExtensionLoader(async () => {
@@ -733,7 +803,7 @@ describe("AgentSession triggerTurn aside", () => {
 
 		expect(mock.calls).toHaveLength(1);
 		expect(requestsContaining(mock, "CARD_BEFORE_IDLE_ESC")).toBe(1);
-		expect(agentEnds).toEqual([true]);
+		expect(runEvents).toEqual(["end"]);
 	});
 
 	it("stays parked for a monitored wake when a rolled-back transition and a pooled contract catch its turn in the work-pool wait", async () => {
@@ -840,7 +910,7 @@ describe("AgentSession triggerTurn aside", () => {
 		expect(requestsContaining(mock, "CARD_ROLLED_BACK")).toBe(1);
 	});
 
-	it("holds no agent_end of the session that replaced its own open", async () => {
+	it("holds no run of the session that replaced its own open", async () => {
 		const normalizeStarted = Promise.withResolvers<void>();
 		const releaseNormalize = Promise.withResolvers<void>();
 		const normalizeSpy = spyOn(imageLoading, "normalizeModelContextImages").mockImplementation(async images => {
@@ -849,7 +919,7 @@ describe("AgentSession triggerTurn aside", () => {
 			await releaseNormalize.promise;
 			return images;
 		});
-		const { session, mock, agentEnds } = await createHarness();
+		const { session, mock, runEvents } = await createHarness();
 		try {
 			await session.abort({ reason: USER_INTERRUPT_LABEL });
 			const sent = session.sendCustomMessage(imageCard("CARD_OLD_SESSION"), {
@@ -864,7 +934,8 @@ describe("AgentSession triggerTurn aside", () => {
 			await settle(session);
 
 			// That turn ended the work of the new session: nothing of the old send follows it.
-			expect(agentEnds).toEqual([true]);
+			expect(runEvents).toEqual(["end"]);
+			expect(session.isRunActive).toBe(false);
 
 			releaseNormalize.resolve();
 			expect(await sent).toBe(false);
@@ -878,7 +949,7 @@ describe("AgentSession triggerTurn aside", () => {
 		expect(requestsContaining(mock, "CARD_OLD_SESSION")).toBe(0);
 	});
 
-	it("keeps the agent_end of the session it lands in open when a new session starts during startup extension loading", async () => {
+	it("keeps the run of the session it lands in open when a new session starts during startup extension loading", async () => {
 		const normalizeStarted = Promise.withResolvers<void>();
 		const releaseNormalize = Promise.withResolvers<void>();
 		const normalizeSpy = spyOn(imageLoading, "normalizeModelContextImages").mockImplementation(async images => {
@@ -887,7 +958,7 @@ describe("AgentSession triggerTurn aside", () => {
 			await releaseNormalize.promise;
 			return images;
 		});
-		const { session, mock, agentEnds } = await createHarness();
+		const { session, mock, runEvents } = await createHarness();
 		const loadStarted = Promise.withResolvers<void>();
 		const releaseLoad = Promise.withResolvers<void>();
 		session.setDeferredExtensionLoader(async () => {
@@ -911,7 +982,8 @@ describe("AgentSession triggerTurn aside", () => {
 			await settle(session);
 
 			// The aside's turn in this session is still being prepared, so that run did not end the work.
-			expect(agentEnds).toEqual([false]);
+			expect(runEvents).toEqual([]);
+			expect(session.isRunActive).toBe(true);
 
 			releaseNormalize.resolve();
 			await sent;
@@ -924,7 +996,7 @@ describe("AgentSession triggerTurn aside", () => {
 
 		expect(mock.calls).toHaveLength(2);
 		expect(requestsContaining(mock, "CARD_AFTER_LOAD")).toBe(1);
-		expect(agentEnds).toEqual([false, true]);
+		expect(runEvents).toEqual(["pause", "end"]);
 	});
 
 	/** Strands a `triggerTurn` aside, then parks its wake as a deferred wake behind a pooled contract. */
@@ -937,19 +1009,21 @@ describe("AgentSession triggerTurn aside", () => {
 		await settle(target);
 	}
 
-	it("gives a parked aside its turn when an idle Esc lands before the pool clears, and that turn settles the end held open for it", async () => {
+	it("gives a parked aside its turn when an idle Esc lands before the pool clears, in a run of its own", async () => {
 		let sent = false;
 		const harness = await createHarness(async () => {
 			if (sent) return;
 			sent = true;
 			await harness.session.sendCustomMessage(card("CARD_PARKED"), { deliverAs: "aside", triggerTurn: true });
 		});
-		const { session, mock, agentEnds } = harness;
+		const { session, mock, runEvents } = harness;
 		const yieldWait = holdWorkPoolYieldWait(session);
 		try {
 			await parkStrandedAsideBehindPool(session, yieldWait);
 			expect(session.ircWakesPending).toBe(true);
-			expect(agentEnds).toEqual([false]);
+			// Upstream assigns deferred wakes to a later run, so this run has already ended.
+			expect(runEvents).toEqual(["end"]);
+			expect(session.isRunActive).toBe(false);
 
 			await session.abort({ reason: USER_INTERRUPT_LABEL });
 			await session.setWorkPoolYieldItems([]);
@@ -961,21 +1035,23 @@ describe("AgentSession triggerTurn aside", () => {
 
 		expect(mock.calls).toHaveLength(2);
 		expect(requestsContaining(mock, "CARD_PARKED")).toBe(1);
-		expect(agentEnds).toEqual([false, true]);
+		expect(runEvents).toEqual(["end", "end"]);
+		expect(session.isRunActive).toBe(false);
 	});
 
-	it("settles that end when plan mode folds every parked record as the pool clears", async () => {
+	it("folds every parked record in plan mode as the pool clears without starting another run", async () => {
 		let sent = false;
 		const harness = await createHarness(async () => {
 			if (sent) return;
 			sent = true;
 			await harness.session.sendCustomMessage(card("CARD_PARKED_PLAN"), { deliverAs: "aside" });
 		});
-		const { session, mock, agentEnds } = harness;
+		const { session, mock, runEvents } = harness;
 		const yieldWait = holdWorkPoolYieldWait(session);
 		try {
 			await parkStrandedAsideBehindPool(session, yieldWait);
-			expect(agentEnds).toEqual([false]);
+			expect(runEvents).toEqual(["end"]);
+			expect(session.isRunActive).toBe(false);
 
 			session.setPlanModeState({ enabled: true, planFilePath: "local://PLAN.md" });
 			await session.setWorkPoolYieldItems([]);
@@ -987,10 +1063,11 @@ describe("AgentSession triggerTurn aside", () => {
 
 		expect(mock.calls).toHaveLength(1);
 		expect(persisted(session, "CARD_PARKED_PLAN")).toBe(true);
-		expect(agentEnds).toEqual([false, true]);
+		expect(runEvents).toEqual(["end"]);
+		expect(session.isRunActive).toBe(false);
 	});
 
-	it("settles the replacement session's end while an aside of the session it replaced is still admitted", async () => {
+	it("ends the replacement session's run while an aside of the session it replaced is still admitted", async () => {
 		const normalizeStarted = Promise.withResolvers<void>();
 		const releaseNormalize = Promise.withResolvers<void>();
 		const normalizeSpy = spyOn(imageLoading, "normalizeModelContextImages").mockImplementation(async images => {
@@ -1005,17 +1082,23 @@ describe("AgentSession triggerTurn aside", () => {
 			sent = true;
 			await harness.session.sendCustomMessage(card("CARD_PARKED_NEW"), { deliverAs: "aside", triggerTurn: true });
 		});
-		const { session, mock, agentEnds } = harness;
+		const { session, mock, runEvents } = harness;
 		const yieldWait = holdWorkPoolYieldWait(session);
+		// The image-bearing send belongs to the transcript the new session replaces, and stays
+		// admitted across it: it promises the replacement nothing.
+		const oldSend = session.sendCustomMessage(imageCard("CARD_OLD_SESSION"), {
+			deliverAs: "aside",
+			triggerTurn: true,
+		});
 		try {
-			// The image-bearing send belongs to the transcript the new session replaces, and stays
-			// admitted across it: it promises the replacement nothing.
-			void session.sendCustomMessage(imageCard("CARD_OLD_SESSION"), { deliverAs: "aside", triggerTurn: true });
 			await normalizeStarted.promise;
 			expect(await session.newSession()).toBe(true);
 
 			await parkStrandedAsideBehindPool(session, yieldWait);
-			expect(agentEnds).toEqual([false]);
+			expect(runEvents).toEqual(["end"]);
+			expect(session.isRunActive).toBe(false);
+			await session.waitForRunEnd();
+			expect(session.hasAdmittedSubmission).toBe(true);
 
 			await session.abort({ reason: USER_INTERRUPT_LABEL });
 			await session.setWorkPoolYieldItems([]);
@@ -1027,13 +1110,22 @@ describe("AgentSession triggerTurn aside", () => {
 			normalizeSpy.mockRestore();
 		}
 
-		// The parked aside's own turn settles the replacement session's end.
+		// The full admission drain still tracks the old work, which drops its record on completion.
+		expect(await oldSend).toBe(false);
+		await session.waitForAdmittedSubmissions();
+		await settle(session);
+		expect(session.hasAdmittedSubmission).toBe(false);
+		expect(requestsContaining(mock, "CARD_OLD_SESSION")).toBe(0);
+		expect(JSON.stringify(session.agent.state.messages)).not.toContain("CARD_OLD_SESSION");
+
+		// The parked aside's own turn runs in a run of its own, which ends as the replacement session's first did.
 		expect(mock.calls).toHaveLength(2);
 		expect(requestsContaining(mock, "CARD_PARKED_NEW")).toBe(1);
-		expect(agentEnds).toEqual([false, true]);
+		expect(runEvents).toEqual(["end", "end"]);
+		expect(session.isRunActive).toBe(false);
 	});
 
-	it("settles that end when an Esc in the usage preflight folds the aside its run waited for", async () => {
+	it("ends its run when an Esc in the usage preflight folds the aside the run waited for", async () => {
 		const normalizeStarted = Promise.withResolvers<void>();
 		const releaseNormalize = Promise.withResolvers<void>();
 		const normalizeSpy = spyOn(imageLoading, "normalizeModelContextImages").mockImplementation(async images => {
@@ -1064,12 +1156,13 @@ describe("AgentSession triggerTurn aside", () => {
 				triggerTurn: true,
 			});
 		});
-		const { session, mock, agentEnds } = harness;
+		const { session, mock, runEvents } = harness;
 		try {
 			await session.sendCustomMessage(card("EXTENSION_TURN"), { triggerTurn: true });
 			await normalizeStarted.promise;
 			await settle(session);
-			expect(agentEnds).toEqual([false]);
+			expect(runEvents).toEqual([]);
+			expect(session.isRunActive).toBe(true);
 
 			// The aside leaves normalization and reaches the preflight of the turn it was promised.
 			holdPreflight = true;
@@ -1087,7 +1180,8 @@ describe("AgentSession triggerTurn aside", () => {
 
 		expect(mock.calls).toHaveLength(1);
 		expect(JSON.stringify(session.agent.state.messages)).toContain("CARD_IN_PREFLIGHT_ESC");
-		expect(agentEnds).toEqual([false, true]);
+		expect(runEvents).toEqual(["end"]);
+		expect(session.isRunActive).toBe(false);
 	});
 
 	interface HeldSessionTransition {
@@ -1186,7 +1280,7 @@ describe("AgentSession triggerTurn aside", () => {
 		expect(persisted(session, "CARD_MID_TRANSITION")).toBe(false);
 	});
 
-	it("settles the run's end when a new session drops the aside its admission held open", async () => {
+	it("abandons its run when a new session drops the aside its admission held open", async () => {
 		const normalizeStarted = Promise.withResolvers<void>();
 		const releaseNormalize = Promise.withResolvers<void>();
 		const normalizeSpy = spyOn(imageLoading, "normalizeModelContextImages").mockImplementation(async images => {
@@ -1205,13 +1299,14 @@ describe("AgentSession triggerTurn aside", () => {
 				triggerTurn: true,
 			});
 		});
-		const { session, mock, agentEnds } = harness;
+		const { session, mock, runEvents } = harness;
 		try {
 			await session.sendCustomMessage(card("EXTENSION_TURN"), { triggerTurn: true });
 			await normalizeStarted.promise;
 			await settle(session);
-			// The run ended non-terminal for the turn the admitted aside asked for.
-			expect(agentEnds).toEqual([false]);
+			// The loop stopped, but the admitted aside still promises this run another turn.
+			expect(runEvents).toEqual([]);
+			expect(session.isRunActive).toBe(true);
 
 			// The new session owns the transcript now, so the send lands nowhere: no record is
 			// queued, folded or prompted, and only its admission closes.
@@ -1225,10 +1320,12 @@ describe("AgentSession triggerTurn aside", () => {
 
 		expect(mock.calls).toHaveLength(1);
 		expect(persisted(session, "CARD_DROPPED_BY_NEW")).toBe(false);
-		expect(agentEnds).toEqual([false, true]);
+		expect(runEvents).toEqual([]);
+		expect(session.isRunActive).toBe(false);
+		await session.waitForRunEnd();
 	});
 
-	it("settles the end it held open when a new session commits after its wake re-queued the records", async () => {
+	it("abandons its run when a new session commits after its wake re-queued the records", async () => {
 		let sent = false;
 		const harness = await createHarness(async () => {
 			if (sent) return;
@@ -1238,14 +1335,15 @@ describe("AgentSession triggerTurn aside", () => {
 				triggerTurn: true,
 			});
 		});
-		const { session, mock, agentEnds } = harness;
+		const { session, mock, runEvents } = harness;
 		await session.abort({ reason: USER_INTERRUPT_LABEL });
 		const yieldWait = holdWorkPoolYieldWait(session);
 		const transition = holdSessionTransition(session);
 		try {
 			const extensionTurn = session.sendCustomMessage(card("EXTENSION_TURN"), { triggerTurn: true });
 			await yieldWait.reached;
-			expect(agentEnds).toEqual([false]);
+			expect(runEvents).toEqual([]);
+			expect(session.isRunActive).toBe(true);
 
 			// The wake leaves its yield wait while the new session has disconnected the agent and
 			// has not yet bumped the generation, so it re-queues its records for the transition.
@@ -1264,13 +1362,15 @@ describe("AgentSession triggerTurn aside", () => {
 			transition.restore();
 		}
 
-		// The commit cleared the queue, so no record and no turn remain to publish that end.
+		// The committed transcript replacement abandoned the run and cleared its queued record.
 		expect(mock.calls).toHaveLength(1);
 		expect(persisted(session, "CARD_REQUEUED_BY_NEW")).toBe(false);
-		expect(agentEnds).toEqual([false, true]);
+		expect(runEvents).toEqual([]);
+		expect(session.isRunActive).toBe(false);
+		await session.waitForRunEnd();
 	});
 
-	it("settles the end it held open when a new session commits while its wake waits out an idle compaction", async () => {
+	it("abandons its run when a new session commits while its wake waits out an idle compaction", async () => {
 		const compaction = holdIdleCompaction();
 		let sent = false;
 		const harness = await createHarness(async () => {
@@ -1283,14 +1383,15 @@ describe("AgentSession triggerTurn aside", () => {
 			// From here the only waitForContextReplacement() call left in this settle is the wake's.
 			compaction.arm();
 		});
-		const { session, mock, agentEnds } = harness;
+		const { session, mock, runEvents } = harness;
 		try {
 			await session.sendCustomMessage(card("EXTENSION_TURN"), { triggerTurn: true });
 			await compaction.reached;
-			expect(agentEnds).toEqual([false]);
+			expect(runEvents).toEqual([]);
+			expect(session.isRunActive).toBe(true);
 
-			// The new session clears the IRC queues and the transcript the aside belonged to; the
-			// wake's records live only in the parked closure, so the commit leaves nothing to wake.
+			// The wake is in upstream's idle-delivery window waiting for compaction; replacing
+			// the transcript clears its queued records and cancels the window.
 			expect(await session.newSession()).toBe(true);
 			compaction.release();
 			await setImmediate();
@@ -1302,22 +1403,25 @@ describe("AgentSession triggerTurn aside", () => {
 
 		expect(mock.calls).toHaveLength(1);
 		expect(persisted(session, "CARD_BEFORE_COMPACTION")).toBe(false);
-		expect(agentEnds).toEqual([false, true]);
+		expect(runEvents).toEqual([]);
+		expect(session.isRunActive).toBe(false);
+		await session.waitForRunEnd();
 	});
 
-	it("settles the end it held open when a new session discards the parked record that promised the turn", async () => {
+	it("discards the future-run parked record when a new session starts", async () => {
 		let sent = false;
 		const harness = await createHarness(async () => {
 			if (sent) return;
 			sent = true;
 			await harness.session.sendCustomMessage(card("CARD_PARKED_POOL"), { deliverAs: "aside", triggerTurn: true });
 		});
-		const { session, mock, agentEnds } = harness;
+		const { session, mock, runEvents } = harness;
 		const yieldWait = holdWorkPoolYieldWait(session);
 		try {
 			await parkStrandedAsideBehindPool(session, yieldWait);
 			expect(session.ircWakesPending).toBe(true);
-			expect(agentEnds).toEqual([false]);
+			expect(runEvents).toEqual(["end"]);
+			expect(session.isRunActive).toBe(false);
 
 			// The record waits for the pool to clear; the new session discards it instead.
 			expect(await session.newSession()).toBe(true);
@@ -1329,10 +1433,11 @@ describe("AgentSession triggerTurn aside", () => {
 
 		expect(mock.calls).toHaveLength(1);
 		expect(persisted(session, "CARD_PARKED_POOL")).toBe(false);
-		expect(agentEnds).toEqual([false, true]);
+		expect(runEvents).toEqual(["end"]);
+		expect(session.isRunActive).toBe(false);
 	});
 
-	it("settles the end it held open when a session switch discards the parked record that promised the turn", async () => {
+	it("discards the future-run parked record when a session switch commits", async () => {
 		let sent = false;
 		const harness = await createHarness(async () => {
 			if (sent) return;
@@ -1342,11 +1447,12 @@ describe("AgentSession triggerTurn aside", () => {
 				triggerTurn: true,
 			});
 		});
-		const { session, mock, agentEnds } = harness;
+		const { session, mock, runEvents } = harness;
 		const yieldWait = holdWorkPoolYieldWait(session);
 		try {
 			await parkStrandedAsideBehindPool(session, yieldWait);
-			expect(agentEnds).toEqual([false]);
+			expect(runEvents).toEqual(["end"]);
+			expect(session.isRunActive).toBe(false);
 
 			expect(await session.switchSession(path.join(tempDir.path(), "switch-target.jsonl"))).toBe(true);
 			await settle(session);
@@ -1356,10 +1462,11 @@ describe("AgentSession triggerTurn aside", () => {
 		}
 
 		expect(mock.calls).toHaveLength(1);
-		expect(agentEnds).toEqual([false, true]);
+		expect(runEvents).toEqual(["end"]);
+		expect(session.isRunActive).toBe(false);
 	});
 
-	it("settles the end it held open when a context reset discards the parked record that promised the turn", async () => {
+	it("discards the future-run parked record when the context resets", async () => {
 		let sent = false;
 		const harness = await createHarness(async () => {
 			if (sent) return;
@@ -1369,11 +1476,12 @@ describe("AgentSession triggerTurn aside", () => {
 				triggerTurn: true,
 			});
 		});
-		const { session, agentEnds } = harness;
+		const { session, runEvents } = harness;
 		const yieldWait = holdWorkPoolYieldWait(session);
 		try {
 			await parkStrandedAsideBehindPool(session, yieldWait);
-			expect(agentEnds).toEqual([false]);
+			expect(runEvents).toEqual(["end"]);
+			expect(session.isRunActive).toBe(false);
 
 			// A context reset bumps the session generation like /new, so the parked record belongs
 			// to a transcript that no longer exists and no turn of this run's can follow.
@@ -1384,8 +1492,9 @@ describe("AgentSession triggerTurn aside", () => {
 			yieldWait.restore();
 		}
 
-		expect(agentEnds).toEqual([false, true]);
-		// The reset discarded the record itself, not only the end it held open.
+		expect(runEvents).toEqual(["end"]);
+		expect(session.isRunActive).toBe(false);
+		// The reset discarded the record itself, not just the run it would have started.
 		expect(session.ircWakesPending).toBe(false);
 	});
 
@@ -1513,15 +1622,15 @@ describe("AgentSession triggerTurn aside", () => {
 	});
 
 	interface HeldAbortCleanup {
-		/** Settles once an abort has begun and not yet flushed the run's end. */
+		/** Settles once an abort has begun and not yet released its run-check barrier. */
 		reached: Promise<void>;
 		release(): void;
 		restore(): void;
 	}
 
 	/** Holds the first abort in `SessionMaintenance.abortCompaction()`, which `abort()` awaits
-	 *  before `#resetInFlight()` flushes the deferred `agent_end`. That window is where a
-	 *  background send reaches the session while the interrupt is in flight. */
+	 *  before it releases its run-check barrier. That window is where a background send reaches
+	 *  the session while the interrupt is in flight. */
 	function holdAbortCleanup(): HeldAbortCleanup {
 		const reached = Promise.withResolvers<void>();
 		const release = Promise.withResolvers<void>();
@@ -1535,8 +1644,8 @@ describe("AgentSession triggerTurn aside", () => {
 		return { reached: reached.promise, release: () => release.resolve(), restore: () => spy.mockRestore() };
 	}
 
-	it("keeps the end of the run an Esc stopped open for one sent while that abort unwinds", async () => {
-		const { session, mock, agentEnds } = await createHarness();
+	it("keeps the run an Esc stopped open for one sent while that abort unwinds", async () => {
+		const { session, mock, runEvents } = await createHarness();
 		const streamReached = Promise.withResolvers<void>();
 		const releaseStream = Promise.withResolvers<void>();
 		mock.push(async () => {
@@ -1568,13 +1677,64 @@ describe("AgentSession triggerTurn aside", () => {
 			await aborted?.catch(() => {});
 		}
 
-		// The stopped run's end is published before that turn starts, so it must say a
-		// continuation follows; the turn then settles it.
+		// The interrupted loop pauses for the new aside, whose turn closes the run.
 		expect(requestsContaining(mock, "CARD_DURING_ABORT")).toBe(1);
-		expect(agentEnds).toEqual([false, true]);
+		expect(runEvents).toEqual(["pause", "end"]);
 	});
 
-	it("keeps the end of a run inside a mode-exit teardown open for the aside that teardown parks", async () => {
+	it("keeps an interrupted run open for an ordinary peer queued while drains are paused", async () => {
+		const { session, mock, runEvents } = await createHarness();
+		const streamReached = Promise.withResolvers<void>();
+		const releaseStream = Promise.withResolvers<void>();
+		mock.push(async () => {
+			streamReached.resolve();
+			await releaseStream.promise;
+			return { content: ["Interrupted."] };
+		});
+		let run: Promise<unknown> | undefined;
+		let aborted: Promise<void> | undefined;
+		try {
+			await session.withQueueDrainPaused(async () => {
+				run = session.prompt("LIVE_RUN");
+				await streamReached.promise;
+				aborted = session.abort({ reason: USER_INTERRUPT_LABEL });
+				// The peer arrives after suppression latches, before the aborted loop can stop.
+				expect(
+					await session.deliverIrcMessage({
+						id: "peer-during-abort",
+						from: "Peer",
+						to: "Main",
+						body: "PEER_DURING_ABORT",
+						ts: Date.now(),
+					}),
+				).toBe("injected");
+				releaseStream.resolve();
+				await aborted;
+				await run;
+				await session.waitForIdle();
+				await setImmediate();
+
+				expect(session.getLastAssistantMessage()?.stopReason).toBe("aborted");
+				expect(mock.calls).toHaveLength(1);
+				expect(session.wakeSources).toEqual({ jobs: [], agents: [], queued: true });
+				expect(session.isRunActive).toBe(true);
+				expect(runEvents).toEqual(["pause"]);
+			});
+			await settle(session);
+			await session.waitForRunEnd();
+		} finally {
+			releaseStream.resolve();
+			await aborted?.catch(() => {});
+			await run?.catch(() => {});
+		}
+
+		expect(mock.calls).toHaveLength(2);
+		expect(requestsContaining(mock, "PEER_DURING_ABORT")).toBe(1);
+		expect(runEvents).toEqual(["pause", "end"]);
+		expect(session.isRunActive).toBe(false);
+	});
+
+	it("keeps a run inside a mode-exit teardown open for the aside that teardown parks", async () => {
 		let sent = false;
 		const harness = await createHarness(async () => {
 			if (sent) return;
@@ -1584,21 +1744,22 @@ describe("AgentSession triggerTurn aside", () => {
 				triggerTurn: true,
 			});
 		});
-		const { session, mock, agentEnds } = harness;
+		const { session, mock, runEvents } = harness;
 
 		// Leaving a mode (Vibe, plan) runs its teardown with both drains suppressed. The turn below
 		// ends inside that window, so the aside stranded after its last poll is parked, not dropped:
 		// the teardown resumes it as soon as the suppression lifts.
-		await session.runModeExitTeardown(async () => {
+		await session.withQueueDrainPaused(async () => {
 			await session.sendCustomMessage(card("EXTENSION_TURN"), { triggerTurn: true });
+			expect(runEvents).not.toContain("end");
+			expect(session.isRunActive).toBe(true);
 		});
 		await settle(session);
 
 		expect(mock.calls).toHaveLength(2);
 		expect(requestsContaining(mock, "CARD_AT_MODE_EXIT")).toBe(1);
-		// That parked turn runs after the teardown, so the run's own end must not have claimed to
-		// be the last one: a subscriber that stopped waiting there would miss the turn.
-		expect(agentEnds).toEqual([false, true]);
+		// The run cannot end until the teardown releases the parked turn and it finishes.
+		expect(runEvents).toEqual(["pause", "end"]);
 	});
 
 	it("gets its turn when a rolled-back switch restores the record that was already queued behind the run", async () => {
@@ -1654,7 +1815,7 @@ describe("AgentSession triggerTurn aside", () => {
 			sent = true;
 			await harness.session.sendCustomMessage(card("CARD_IN_WAKE"), { deliverAs: "aside", triggerTurn: true });
 		});
-		const { session, mock, agentEnds } = harness;
+		const { session, mock, runEvents } = harness;
 		// Hold the stranded aside's turn at the work-pool yield join: its record has left every IRC
 		// queue and lives only inside the wake, where nothing else can see that it still owes a turn.
 		const turnWaiting = Promise.withResolvers<void>();
@@ -1688,6 +1849,8 @@ describe("AgentSession triggerTurn aside", () => {
 					{ deliverAs: "aside", triggerTurn: true },
 				),
 			).rejects.toThrow("image normalization failed");
+			expect(runEvents).not.toContain("end");
+			expect(session.isRunActive).toBe(true);
 
 			yieldChange.resolve();
 			await extensionTurn;
@@ -1701,12 +1864,11 @@ describe("AgentSession triggerTurn aside", () => {
 
 		expect(mock.calls).toHaveLength(2);
 		expect(requestsContaining(mock, "CARD_IN_WAKE")).toBe(1);
-		// One terminal end, published by the turn that actually ran. A second one from the failed
-		// send would tell every subscriber the run was over while that turn was still coming.
-		expect(agentEnds).toEqual([false, true]);
+		// Exactly one end: the failed send must not close a run that still owes the wake a turn.
+		expect(runEvents).toEqual(["pause", "end"]);
 	});
 
-	it("gets a terminal end when disposal cancels the turn a mode exit had parked", async () => {
+	it("abandons the run when disposal cancels the turn a mode exit had parked", async () => {
 		let sent = false;
 		const harness = await createHarness(async () => {
 			if (sent) return;
@@ -1716,19 +1878,22 @@ describe("AgentSession triggerTurn aside", () => {
 				triggerTurn: true,
 			});
 		});
-		const { session, mock, agentEnds } = harness;
+		const { session, mock, runEvents } = harness;
 
-		// The teardown's suppression parks the stranded record; disposing inside it is the one
-		// cancellation no resume follows, so nothing else is left to publish the end.
-		await session.runModeExitTeardown(async () => {
+		// Disposal abandons the run and saves its queued context; it emits no agent_end.
+		await session.withQueueDrainPaused(async () => {
 			await session.sendCustomMessage(card("EXTENSION_TURN"), { triggerTurn: true });
+			expect(runEvents).not.toContain("end");
+			expect(session.isRunActive).toBe(true);
 			session.beginDispose();
 		});
 		await settle(session);
 
 		expect(mock.calls).toHaveLength(1);
 		expect(persisted(session, "CARD_AT_DISPOSE")).toBe(true);
-		expect(agentEnds).toEqual([false, true]);
+		expect(runEvents.filter(event => event === "end")).toEqual([]);
+		expect(session.isRunActive).toBe(false);
+		await session.waitForRunEnd();
 	});
 
 	it("is not ended by a send that fails while the turn its records went to is still running", async () => {
@@ -1741,7 +1906,7 @@ describe("AgentSession triggerTurn aside", () => {
 				triggerTurn: true,
 			});
 		});
-		const { session, mock, agentEnds } = harness;
+		const { session, mock, runEvents } = harness;
 		// The extension turn answers at once; the wake turn its stranded aside starts is held
 		// mid-stream, which is past the point where the wake gave its records to that turn.
 		const wakeStreamReached = Promise.withResolvers<void>();
@@ -1775,7 +1940,8 @@ describe("AgentSession triggerTurn aside", () => {
 				),
 			).rejects.toThrow("image normalization failed");
 			// The turn the first record was handed to is still streaming: nothing has ended the run.
-			expect(agentEnds).toEqual([false]);
+			expect(runEvents).toEqual(["pause"]);
+			expect(session.isRunActive).toBe(true);
 
 			releaseWakeStream.resolve();
 			await settle(session);
@@ -1786,7 +1952,7 @@ describe("AgentSession triggerTurn aside", () => {
 
 		expect(mock.calls).toHaveLength(2);
 		expect(requestsContaining(mock, "CARD_IN_RUNNING_WAKE")).toBe(1);
-		expect(agentEnds).toEqual([false, true]);
+		expect(runEvents).toEqual(["pause", "end"]);
 	});
 
 	it("is not ended by a resume that runs while the turn the send itself started is streaming", async () => {
@@ -1810,7 +1976,7 @@ describe("AgentSession triggerTurn aside", () => {
 				triggerTurn: true,
 			});
 		});
-		const { session, mock, agentEnds } = harness;
+		const { session, mock, runEvents } = harness;
 		mock.push(async () => ({ content: ["Acknowledged."] }));
 		mock.push(async () => {
 			asideStreamReached.resolve();
@@ -1821,7 +1987,8 @@ describe("AgentSession triggerTurn aside", () => {
 			await session.sendCustomMessage(card("EXTENSION_TURN"), { triggerTurn: true });
 			await normalizeStarted.promise;
 			await settle(session);
-			expect(agentEnds).toEqual([false]);
+			expect(runEvents).toEqual([]);
+			expect(session.isRunActive).toBe(true);
 
 			// The aside's own turn starts and is held mid-stream. Its record is in no queue now: it
 			// belongs to that turn, which is the continuation the end above was left open for.
@@ -1832,7 +1999,8 @@ describe("AgentSession triggerTurn aside", () => {
 			// finds nothing queued that owes a turn — and must still not end the run.
 			session.setPlanModeState({ enabled: true, planFilePath: "local://PLAN.md" });
 			expect(await session.sendCustomMessage(card("PLAIN_ASIDE"), { deliverAs: "aside" })).toBe(false);
-			expect(agentEnds).toEqual([false]);
+			expect(runEvents).toEqual(["pause"]);
+			expect(session.isRunActive).toBe(true);
 
 			releaseAsideStream.resolve();
 			await settle(session);
@@ -1845,10 +2013,10 @@ describe("AgentSession triggerTurn aside", () => {
 		// The aside got the turn it asked for (the plain one rode that turn as a step-boundary
 		// aside), and that turn's end is the only one that closed the run.
 		expect(JSON.stringify(mock.calls[1]?.context.messages)).toContain("CARD_SLOW_IMAGE");
-		expect(agentEnds).toEqual([false, true]);
+		expect(runEvents).toEqual(["pause", "end"]);
 	});
 
-	it("keeps the end open across the park a cancelled preflight makes on a running transition", async () => {
+	it("keeps the run open across the park a cancelled preflight makes on a running transition", async () => {
 		const normalizeStarted = Promise.withResolvers<void>();
 		const releaseNormalize = Promise.withResolvers<void>();
 		const normalizeSpy = spyOn(imageLoading, "normalizeModelContextImages").mockImplementation(async images => {
@@ -1879,7 +2047,7 @@ describe("AgentSession triggerTurn aside", () => {
 				triggerTurn: true,
 			});
 		});
-		const { session, mock, agentEnds } = harness;
+		const { session, mock, runEvents } = harness;
 		// Plan mode proves the parked record still carries its turn request: an aside without one
 		// folds into context here instead of waking.
 		session.setPlanModeState({ enabled: true, planFilePath: "local://PLAN.md" });
@@ -1898,7 +2066,8 @@ describe("AgentSession triggerTurn aside", () => {
 			await normalizeStarted.promise;
 			await settle(session);
 			// That run's end is held open for the turn the still-normalizing aside asked for.
-			expect(agentEnds).toEqual([false]);
+			expect(runEvents).toEqual([]);
+			expect(session.isRunActive).toBe(true);
 
 			// Released at idle, the aside goes to its own prompt, whose preflight is held.
 			holdPreflight = true;
@@ -1913,7 +2082,8 @@ describe("AgentSession triggerTurn aside", () => {
 			await setImmediate();
 			// The record is parked with the transition, which still owes it a turn, so the run must
 			// not have been declared over in the gap between the cancelled prompt and that park.
-			expect(agentEnds).toEqual([false]);
+			expect(runEvents).toEqual([]);
+			expect(session.isRunActive).toBe(true);
 
 			releaseSwitch.resolve();
 			await expect(switched).rejects.toThrow("forced switch failure");
@@ -1931,7 +2101,7 @@ describe("AgentSession triggerTurn aside", () => {
 
 		expect(mock.calls).toHaveLength(2);
 		expect(requestsContaining(mock, "CARD_PARKED_BY_SWITCH")).toBe(1);
-		expect(agentEnds).toEqual([false, true]);
+		expect(runEvents).toEqual(["pause", "end"]);
 	});
 
 	/** Where the aside's own wake turn is held: mid-stream, or in the preparation the claimed turn
@@ -1944,8 +2114,8 @@ describe("AgentSession triggerTurn aside", () => {
 	 * waits for the work-pool yield change, before its turn starts.
 	 *
 	 * The extension turn spends a goal's whole token budget. A budget-limited goal keeps its
-	 * accounting through an Esc, so every later `agent_end` awaits the goal ledger before it
-	 * publishes the end, as a session with a goal does.
+	 * accounting through an Esc, so the maintenance of every later `agent_end` awaits the goal
+	 * ledger, as a session with a goal does.
 	 */
 	async function holdOwnAsideTurn(
 		hold: OwnTurnHold,
@@ -1997,9 +2167,9 @@ describe("AgentSession triggerTurn aside", () => {
 		return { harness, releaseStream: () => releaseStream.resolve() };
 	}
 
-	it("publishes one terminal end when an Esc stops the turn it got after an Esc in its wait", async () => {
+	it("ends its run once when an Esc stops the turn it got after an Esc in its wait", async () => {
 		const { harness, releaseStream } = await holdOwnAsideTurn("stream", true);
-		const { session, mock, agentEnds } = harness;
+		const { session, mock, runEvents } = harness;
 		const aborted = session.abort({ reason: USER_INTERRUPT_LABEL });
 		releaseStream();
 		await aborted;
@@ -2007,25 +2177,24 @@ describe("AgentSession triggerTurn aside", () => {
 
 		expect(mock.calls).toHaveLength(2);
 		expect(requestsContaining(mock, "CARD_OWN_TURN")).toBe(1);
-		// The stopped turn's own end closes the run: the end held open for it must not also be
-		// published terminal ahead of it.
-		expect(agentEnds).toEqual([false, true]);
+		// The run paused for the aside's turn, and the stopped turn's own loop end ends it, once.
+		expect(runEvents).toEqual(["pause", "end"]);
 	});
 
-	it("publishes one terminal end when an Esc stops that turn in its preparation before the model call", async () => {
+	it("ends its run once when an Esc stops that turn in its preparation before the model call", async () => {
 		const { harness } = await holdOwnAsideTurn("preparation", true);
-		const { session, mock, agentEnds } = harness;
+		const { session, mock, runEvents } = harness;
 		await session.abort({ reason: USER_INTERRUPT_LABEL });
 		await settle(session);
 
 		expect(mock.calls).toHaveLength(1);
 		expect(JSON.stringify(session.agent.state.messages)).toContain("CARD_OWN_TURN");
-		expect(agentEnds).toEqual([false, true]);
+		expect(runEvents).toEqual(["pause", "end"]);
 	});
 
-	it("publishes one terminal end when an Esc stops its turn with no earlier interrupt", async () => {
+	it("ends its run once when an Esc stops its turn with no earlier interrupt", async () => {
 		const { harness, releaseStream } = await holdOwnAsideTurn("stream", false);
-		const { session, mock, agentEnds } = harness;
+		const { session, mock, runEvents } = harness;
 		const aborted = session.abort({ reason: USER_INTERRUPT_LABEL });
 		releaseStream();
 		await aborted;
@@ -2033,7 +2202,7 @@ describe("AgentSession triggerTurn aside", () => {
 
 		expect(mock.calls).toHaveLength(2);
 		expect(requestsContaining(mock, "CARD_OWN_TURN")).toBe(1);
-		expect(agentEnds).toEqual([false, true]);
+		expect(runEvents).toEqual(["pause", "end"]);
 	});
 
 	/** Queues a second `triggerTurn` aside behind the aside's own held turn, then an Esc stops that turn. */
@@ -2050,29 +2219,29 @@ describe("AgentSession triggerTurn aside", () => {
 		return harness;
 	}
 
-	it("keeps a stopped turn's end open for a triggerTurn aside queued while it ran, after an Esc in its wait", async () => {
-		const { mock, agentEnds } = await stopOwnTurnWithSuccessorQueued(true);
+	it("keeps a stopped turn's run open for a triggerTurn aside queued while it ran, after an Esc in its wait", async () => {
+		const { mock, runEvents } = await stopOwnTurnWithSuccessorQueued(true);
 
 		expect(mock.calls).toHaveLength(3);
 		expect(JSON.stringify(mock.calls[2]!.context.messages)).toContain("CARD_SUCCESSOR");
-		// The stopped turn's end comes while the queued aside still owes its turn: only the end of
-		// that turn is terminal.
-		expect(agentEnds).toEqual([false, false, true]);
+		// The stopped turn's loop ends while the queued aside still owes its turn: the run pauses
+		// for it, and only that turn's end ends the run.
+		expect(runEvents).toEqual(["pause", "pause", "end"]);
 	});
 
-	it("keeps a stopped turn's end open for a triggerTurn aside queued while it ran", async () => {
-		const { mock, agentEnds } = await stopOwnTurnWithSuccessorQueued(false);
+	it("keeps a stopped turn's run open for a triggerTurn aside queued while it ran", async () => {
+		const { mock, runEvents } = await stopOwnTurnWithSuccessorQueued(false);
 
 		expect(mock.calls).toHaveLength(3);
 		expect(JSON.stringify(mock.calls[2]!.context.messages)).toContain("CARD_SUCCESSOR");
-		expect(agentEnds).toEqual([false, false, true]);
+		expect(runEvents).toEqual(["pause", "pause", "end"]);
 	});
 
-	it("publishes a disposed session's last end terminal although a steer stays queued", async () => {
-		const { session, mock, agentEnds } = await createHarness(undefined, [
+	it("abandons a disposed session's run although a steer stays queued", async () => {
+		const { session, mock, runEvents } = await createHarness(undefined, [
 			{ content: ["Acknowledged."], usage: { input: 10, output: 5 } },
 		]);
-		// The first turn spends the goal's budget, so later ends await the goal ledger (see holdOwnAsideTurn).
+		// The first turn spends the goal's budget, as in holdOwnAsideTurn.
 		await session.goalRuntime.createGoal({ objective: "Ship it", tokenBudget: 1 });
 		await session.prompt("FIRST_TURN");
 		expect(session.getGoalModeState()?.goal.status).toBe("budget-limited");
@@ -2109,19 +2278,22 @@ describe("AgentSession triggerTurn aside", () => {
 		await aborted;
 		await session.dispose();
 
-		// No turn takes the steer once the session is disposed, so the stopped wake's end is the last.
+		// No turn takes the steer once the session is disposed, and disposal abandons the stopped wake's run with no
+		// end: the first run's end is the last.
 		expect(mock.calls).toHaveLength(2);
-		expect(agentEnds).toEqual([true, true]);
+		expect(runEvents).toEqual(["end"]);
+		expect(session.isRunActive).toBe(false);
 	});
 
 	/** Disposes the session while the aside's own wake turn, started after an Esc in its wait, holds its records mid-stream. */
 	async function disposeDuringOwnTurn(queueSteer: boolean): Promise<Harness> {
 		const { harness, releaseStream } = await holdOwnAsideTurn("stream", true);
-		const { session, agentEnds } = harness;
+		const { session, runEvents } = harness;
 		if (queueSteer) expect(await session.sendCustomMessage(card("QUEUED_STEER"))).toBe(false);
 		session.beginDispose();
-		// That turn still holds its records: disposal leaves the end held open for it to that turn's own end.
-		expect(agentEnds).toEqual([false]);
+		// Disposal abandons the run that turn paused, with no end, while the turn still holds its records.
+		expect(runEvents).toEqual(["pause"]);
+		expect(session.isRunActive).toBe(false);
 		const aborted = session.abort();
 		releaseStream();
 		await aborted;
@@ -2129,33 +2301,43 @@ describe("AgentSession triggerTurn aside", () => {
 		return harness;
 	}
 
-	it("leaves the end it held open to the aside's own turn when disposal stops that turn", async () => {
-		const { mock, agentEnds } = await disposeDuringOwnTurn(false);
+	it("abandons the run the aside's own turn paused when disposal stops that turn", async () => {
+		const { mock, runEvents } = await disposeDuringOwnTurn(false);
 
 		expect(mock.calls).toHaveLength(2);
-		expect(agentEnds).toEqual([false, true]);
+		expect(runEvents).toEqual(["pause"]);
 	});
 
-	it("leaves the end it held open to the aside's own turn when disposal stops it with a steer queued", async () => {
-		const { mock, agentEnds } = await disposeDuringOwnTurn(true);
+	it("abandons the run the aside's own turn paused when disposal stops it with a steer queued", async () => {
+		const { mock, runEvents } = await disposeDuringOwnTurn(true);
 
 		expect(mock.calls).toHaveLength(2);
-		expect(agentEnds).toEqual([false, true]);
+		expect(runEvents).toEqual(["pause"]);
 	});
 
-	it("leaves no end open once dispose completes before the aside's own turn has published its end", async () => {
+	it("leaves no run open once dispose completes before the aside's own turn has finished its end", async () => {
 		const { harness, releaseStream } = await holdOwnAsideTurn("stream", true);
-		const { session, agentEnds } = harness;
-		// That turn's agent_end maintenance outlasts dispose's drains, so its own end never reaches subscribers.
+		const { session, runEvents } = harness;
+		// That turn's agent_end maintenance outlasts dispose's drains.
 		const maintenance = Promise.withResolvers<void>();
 		const onAgentEndSpy = spyOn(session.goalRuntime, "onAgentEnd").mockImplementation(() => maintenance.promise);
 		try {
 			session.beginDispose();
-			expect(agentEnds).toEqual([false]);
+			expect(runEvents).toEqual(["pause"]);
 			const disposed = session.dispose({ drainTimeoutMs: 50 });
 			releaseStream();
 			await disposed;
-			expect(agentEnds).toEqual([false, true]);
+			expect(runEvents).toEqual(["pause"]);
+			expect(session.isRunActive).toBe(false);
+
+			// The held maintenance finishes after dispose and routes that turn's loop end. Without the disposal guard
+			// in #openRun that routing reopens a run on the disposed session, which #checkRun never ends, and the
+			// assertions below fail.
+			maintenance.resolve();
+			await session.waitForIdle();
+			await setImmediate();
+			expect(runEvents).toEqual(["pause"]);
+			expect(session.isRunActive).toBe(false);
 		} finally {
 			releaseStream();
 			maintenance.resolve();
@@ -2163,7 +2345,7 @@ describe("AgentSession triggerTurn aside", () => {
 		}
 	}, 30_000);
 
-	it("settles the end it held open once when disposal cancels a wake that has not started its turn", async () => {
+	it("abandons its run when disposal cancels a wake that has not started its turn", async () => {
 		let sent = false;
 		const harness = await createHarness(async () => {
 			if (sent) return;
@@ -2173,16 +2355,18 @@ describe("AgentSession triggerTurn aside", () => {
 				triggerTurn: true,
 			});
 		});
-		const { session, mock, agentEnds } = harness;
+		const { session, mock, runEvents } = harness;
 		const yieldWait = holdWorkPoolYieldWait(session);
 		try {
 			const extensionTurn = session.sendCustomMessage(card("EXTENSION_TURN"), { triggerTurn: true });
 			await yieldWait.reached;
-			expect(agentEnds).toEqual([false]);
+			expect(runEvents).toEqual([]);
+			expect(session.isRunActive).toBe(true);
 
-			// The wake holds its records but has claimed no turn: disposal cancels it.
+			// The wake holds its records but has claimed no turn: disposal cancels it, and abandons the run.
 			session.beginDispose();
-			expect(agentEnds).toEqual([false, true]);
+			expect(runEvents).toEqual([]);
+			expect(session.isRunActive).toBe(false);
 			yieldWait.release();
 			await extensionTurn;
 			await session.dispose();
@@ -2192,10 +2376,10 @@ describe("AgentSession triggerTurn aside", () => {
 		}
 
 		expect(mock.calls).toHaveLength(1);
-		expect(agentEnds).toEqual([false, true]);
+		expect(runEvents).toEqual([]);
 	});
 
-	it("gives an aside admitted before disposal its one turn when disposal comes during its normalization, and ends the run once", async () => {
+	it("gives an aside admitted before disposal its one turn when disposal comes during its normalization, and abandons the run", async () => {
 		const normalizeStarted = Promise.withResolvers<void>();
 		const releaseNormalize = Promise.withResolvers<void>();
 		const normalizeSpy = spyOn(imageLoading, "normalizeModelContextImages").mockImplementation(async images => {
@@ -2211,16 +2395,17 @@ describe("AgentSession triggerTurn aside", () => {
 				.sendCustomMessage(imageCard("CARD_ADMITTED_AT_DISPOSE"), { deliverAs: "aside", triggerTurn: true })
 				.catch(() => false);
 		});
-		const { session, mock, agentEnds } = harness;
+		const { session, mock, runEvents } = harness;
 		try {
 			await session.sendCustomMessage(card("EXTENSION_TURN"), { triggerTurn: true });
 			await normalizeStarted.promise;
 			await settle(session);
-			expect(agentEnds).toEqual([false]);
+			expect(runEvents).toEqual([]);
+			expect(session.isRunActive).toBe(true);
 
-			// A send admitted before disposal still runs to a settled turn: the end held open for it stays open.
+			// A send admitted before disposal still runs to a settled turn; disposal abandons the run it held open.
 			session.beginDispose();
-			expect(agentEnds).toEqual([false]);
+			expect(session.isRunActive).toBe(false);
 			releaseNormalize.resolve();
 			expect(await admitted).toBe(true);
 			await session.dispose();
@@ -2231,7 +2416,7 @@ describe("AgentSession triggerTurn aside", () => {
 
 		expect(mock.calls).toHaveLength(2);
 		expect(JSON.stringify(mock.calls[1]!.context.messages)).toContain("CARD_ADMITTED_AT_DISPOSE");
-		expect(agentEnds).toEqual([false, true]);
+		expect(runEvents).toEqual([]);
 	});
 
 	it("starts no turn for a wake whose turn observer disposes the session", async () => {
@@ -2243,13 +2428,14 @@ describe("AgentSession triggerTurn aside", () => {
 				deliverAs: "aside",
 				triggerTurn: true,
 			});
+			// The observer runs just before the wake claims its turn, and can end the session from there. It is
+			// installed only now: the extension turn's own setup observes that turn too.
+			harness.session.setIrcWakeTurnObserver(() => {
+				harness.session.beginDispose();
+				return () => {};
+			});
 		});
-		const { session, mock, agentEnds } = harness;
-		// The observer runs just before the wake claims its turn, and can end the session from there.
-		session.setIrcWakeTurnObserver(() => {
-			session.beginDispose();
-			return () => {};
-		});
+		const { session, mock, runEvents } = harness;
 		const yieldWait = holdWorkPoolYieldWait(session);
 		let context = "";
 		try {
@@ -2269,7 +2455,7 @@ describe("AgentSession triggerTurn aside", () => {
 		// The records are discarded with the disposed session, as a dispose discards what its wakes still hold.
 		expect(mock.calls).toHaveLength(1);
 		expect(context).not.toContain("CARD_OBSERVED_DISPOSE");
-		expect(agentEnds).toEqual([false, true]);
+		expect(runEvents).toEqual([]);
 	});
 
 	/** Registers an idle background delivery kind whose `build` runs `onBuild` before returning its message. */
@@ -2290,7 +2476,7 @@ describe("AgentSession triggerTurn aside", () => {
 	}
 
 	it("starts no idle delivery turn when the delivery's builder disposes the session", async () => {
-		const { session, mock, agentEnds } = await createHarness();
+		const { session, mock, runEvents } = await createHarness();
 		registerDelivery(session, () => session.beginDispose());
 		const discarded = expect(
 			session.yieldQueue.enqueueWithReceipt("test-delivery", "DELIVERY_BUILT_AT_DISPOSE"),
@@ -2302,11 +2488,11 @@ describe("AgentSession triggerTurn aside", () => {
 		expect(persisted(session, "DELIVERY_BUILT_AT_DISPOSE")).toBe(false);
 		await session.dispose();
 		expect(mock.calls).toHaveLength(0);
-		expect(agentEnds).toEqual([]);
+		expect(runEvents).toEqual([]);
 	});
 
 	it("starts no idle delivery turn when its turn observer disposes the session", async () => {
-		const { session, mock, agentEnds } = await createHarness();
+		const { session, mock, runEvents } = await createHarness();
 		registerDelivery(session);
 		session.setIrcWakeTurnObserver(() => {
 			session.beginDispose();
@@ -2321,73 +2507,78 @@ describe("AgentSession triggerTurn aside", () => {
 		expect(persisted(session, "DELIVERY_OBSERVED_AT_DISPOSE")).toBe(false);
 		await session.dispose();
 		expect(mock.calls).toHaveLength(0);
-		expect(agentEnds).toEqual([]);
+		expect(runEvents).toEqual([]);
 	});
 
-	it("starts no queued resume when its turn observer disposes the session, and ends the run once", async () => {
+	it("starts no queued resume when its turn observer disposes the session, and abandons the run", async () => {
 		let queued = false;
 		const harness = await createHarness(async () => {
 			if (queued) return;
 			queued = true;
 			// After the run's last queue poll: only a queued resume delivers this steer.
 			await harness.session.sendCustomMessage(card("STEER_AT_STOP"));
+			// Installed only now: the extension turn's own setup observes that turn too.
+			harness.session.setIrcWakeTurnObserver(() => {
+				harness.session.beginDispose();
+				return undefined;
+			});
 		});
-		const { session, mock, agentEnds } = harness;
-		session.setIrcWakeTurnObserver(() => {
-			session.beginDispose();
-			return undefined;
-		});
+		const { session, mock, runEvents } = harness;
 		await session.sendCustomMessage(card("EXTENSION_TURN"), { triggerTurn: true });
 		await settle(session);
 		await session.dispose();
 
-		// The run's end was left open for the resume; disposal cancelled it, so that end settles.
+		// The run waited for the resume; disposal cancelled that resume and abandons the run, with no end.
 		expect(mock.calls).toHaveLength(1);
-		expect(agentEnds).toEqual([false, true]);
+		expect(runEvents).toEqual([]);
 	});
 
-	it("settles the end a queued steer held open when an interrupt withdraws that steer before its resume starts", async () => {
+	it("ends its run once when an interrupt withdraws a queued steer before its resume starts", async () => {
 		let queued = false;
 		const harness = await createHarness(async () => {
 			if (queued) return;
 			queued = true;
 			await harness.session.sendCustomMessage(card("STEER_WITHDRAWN"));
 		});
-		const { session, mock, agentEnds } = harness;
-		// Holds the resume in its preparation (the stored prompt it settles before continuing), before it claims a
-		// turn. The extension turn's own preparation settles it before the first request, so only a later call holds.
+		const { session, mock, runEvents } = harness;
+		// Holds the resume before it takes the steer from the queue, so before its turn starts. The extension turn polls
+		// the queue only before the steer is queued, so only the resume holds here.
 		const resumeReached = Promise.withResolvers<void>();
 		const releaseResume = Promise.withResolvers<void>();
-		const applyPendingPrompt = session.applyPendingPrompt.bind(session);
-		const restoreSpy = spyOn(session, "applyPendingPrompt").mockImplementation(async reason => {
-			if (reason === "stored prompt first request" && mock.calls.length > 0) {
-				resumeReached.resolve();
-				await releaseResume.promise;
-			}
-			await applyPendingPrompt(reason);
+		let held = false;
+		const removeHook = session.agent.addBeforeQueuedMessageDequeueHook(async () => {
+			if (!queued || held) return;
+			held = true;
+			resumeReached.resolve();
+			await releaseResume.promise;
 		});
+		let extensionTurn: Promise<boolean> | undefined;
 		try {
-			await session.sendCustomMessage(card("EXTENSION_TURN"), { triggerTurn: true });
+			// The send may wait for the resume it leaves behind, so it is awaited only once that resume is released.
+			extensionTurn = session.sendCustomMessage(card("EXTENSION_TURN"), { triggerTurn: true });
 			await resumeReached.promise;
-			expect(agentEnds).toEqual([false]);
+			expect(runEvents).toEqual([]);
+			expect(session.isRunActive).toBe(true);
 
 			// An editor-restoring Esc takes the steer back: nothing is left for the resume to run.
 			session.clearQueue({ forInterrupt: true });
 			const aborted = session.abort({ reason: USER_INTERRUPT_LABEL });
 			releaseResume.resolve();
 			await aborted;
+			await extensionTurn;
 			await settle(session);
 		} finally {
 			releaseResume.resolve();
-			restoreSpy.mockRestore();
+			removeHook();
+			await extensionTurn?.catch(() => {});
 		}
 
 		expect(mock.calls).toHaveLength(1);
-		expect(agentEnds).toEqual([false, true]);
+		expect(runEvents).toEqual(["end"]);
 	});
 
 	it("starts no turn for a triggerTurn aside sent after disposal began", async () => {
-		const { session, mock, agentEnds } = await createHarness();
+		const { session, mock, runEvents } = await createHarness();
 		session.beginDispose();
 		const sent = await session.sendCustomMessage(card("CARD_AFTER_DISPOSE"), {
 			deliverAs: "aside",
@@ -2397,11 +2588,12 @@ describe("AgentSession triggerTurn aside", () => {
 
 		expect(sent).toBe(false);
 		expect(mock.calls).toHaveLength(0);
-		expect(agentEnds).toEqual([]);
+		expect(runEvents).toEqual([]);
 	});
 
+	// A turn that runs on a disposing session opens a run disposal abandons: it publishes no end.
 	it("gives a triggerTurn aside sent just before disposal began its one turn", async () => {
-		const { session, mock, agentEnds } = await createHarness();
+		const { session, mock, runEvents } = await createHarness();
 		const sending = session.sendCustomMessage(card("CARD_BEFORE_DISPOSE"), { deliverAs: "aside", triggerTurn: true });
 		session.beginDispose();
 		expect(await sending).toBe(true);
@@ -2409,11 +2601,11 @@ describe("AgentSession triggerTurn aside", () => {
 
 		expect(mock.calls).toHaveLength(1);
 		expect(JSON.stringify(mock.calls[0]!.context.messages)).toContain("CARD_BEFORE_DISPOSE");
-		expect(agentEnds).toEqual([true]);
+		expect(runEvents).toEqual([]);
 	});
 
 	it("drops a prompt made after disposal began, with no turn", async () => {
-		const { session, mock, agentEnds } = await createHarness();
+		const { session, mock, runEvents } = await createHarness();
 		session.beginDispose();
 		const refused = await session.prompt("PROMPT_AFTER_DISPOSE", { throwOnDrop: true }).then(
 			() => undefined,
@@ -2422,12 +2614,12 @@ describe("AgentSession triggerTurn aside", () => {
 		await session.dispose();
 
 		expect(mock.calls).toHaveLength(0);
-		expect(agentEnds).toEqual([]);
+		expect(runEvents).toEqual([]);
 		expect(refused).toBeInstanceOf(PromptDroppedError);
 	});
 
 	it("finishes a prompt admitted just before disposal began", async () => {
-		const { session, mock, agentEnds } = await createHarness();
+		const { session, mock, runEvents } = await createHarness();
 		const prompting = session.prompt("PROMPT_BEFORE_DISPOSE", { throwOnDrop: true });
 		session.beginDispose();
 		expect(await prompting).toBe(true);
@@ -2435,11 +2627,11 @@ describe("AgentSession triggerTurn aside", () => {
 
 		expect(mock.calls).toHaveLength(1);
 		expect(JSON.stringify(mock.calls[0]!.context.messages)).toContain("PROMPT_BEFORE_DISPOSE");
-		expect(agentEnds).toEqual([true]);
+		expect(runEvents).toEqual([]);
 	});
 
 	it("drops a custom prompt made after disposal began, with no turn", async () => {
-		const { session, mock, agentEnds } = await createHarness();
+		const { session, mock, runEvents } = await createHarness();
 		session.beginDispose();
 		const refused = await session.promptCustomMessage(card("CUSTOM_AFTER_DISPOSE"), { throwOnDrop: true }).then(
 			() => undefined,
@@ -2448,12 +2640,12 @@ describe("AgentSession triggerTurn aside", () => {
 		await session.dispose();
 
 		expect(mock.calls).toHaveLength(0);
-		expect(agentEnds).toEqual([]);
+		expect(runEvents).toEqual([]);
 		expect(refused).toBeInstanceOf(PromptDroppedError);
 	});
 
 	it("finishes a custom prompt admitted just before disposal began", async () => {
-		const { session, mock, agentEnds } = await createHarness();
+		const { session, mock, runEvents } = await createHarness();
 		const prompting = session.promptCustomMessage(card("CUSTOM_BEFORE_DISPOSE"), { throwOnDrop: true });
 		session.beginDispose();
 		expect(await prompting).toBe(true);
@@ -2461,19 +2653,19 @@ describe("AgentSession triggerTurn aside", () => {
 
 		expect(mock.calls).toHaveLength(1);
 		expect(JSON.stringify(mock.calls[0]!.context.messages)).toContain("CUSTOM_BEFORE_DISPOSE");
-		expect(agentEnds).toEqual([true]);
+		expect(runEvents).toEqual([]);
 	});
 
-	/** Runs `onFirst` inside the first preparation's stored-prompt step of the next turn this session prepares. */
+	/** Runs `onFirst` inside the first preparation of the next turn this session prepares, at its MCP discovery step. */
 	function interruptFirstPreparation(target: AgentSession, onFirst: () => void): () => void {
-		const applyPendingPrompt = target.applyPendingPrompt.bind(target);
+		const startPendingMCPDiscovery = target.startPendingMCPDiscovery.bind(target);
 		let fired = false;
-		const spy = spyOn(target, "applyPendingPrompt").mockImplementation(async reason => {
-			if (!fired && reason === "stored prompt first request") {
+		const spy = spyOn(target, "startPendingMCPDiscovery").mockImplementation(() => {
+			if (!fired) {
 				fired = true;
 				onFirst();
 			}
-			await applyPendingPrompt(reason);
+			return startPendingMCPDiscovery();
 		});
 		return () => spy.mockRestore();
 	}
@@ -2485,7 +2677,7 @@ describe("AgentSession triggerTurn aside", () => {
 			? "gives an aside sent with triggerTurn its one turn when disposal begins in its first preparation"
 			: "starts no turn for an aside sent without triggerTurn when disposal begins in its first preparation";
 		it(name, async () => {
-			const { session, mock, agentEnds } = await createHarness();
+			const { session, mock, runEvents } = await createHarness();
 			const restore = interruptFirstPreparation(session, () => session.beginDispose());
 			try {
 				const sent = await session.sendCustomMessage(card("CARD_DISPOSED_IN_PREPARATION"), {
@@ -2501,11 +2693,10 @@ describe("AgentSession triggerTurn aside", () => {
 			if (triggerTurn) {
 				expect(mock.calls).toHaveLength(1);
 				expect(JSON.stringify(mock.calls[0]!.context.messages)).toContain("CARD_DISPOSED_IN_PREPARATION");
-				expect(agentEnds).toEqual([true]);
 			} else {
 				expect(mock.calls).toHaveLength(0);
-				expect(agentEnds).toEqual([]);
 			}
+			expect(runEvents).toEqual([]);
 		});
 	}
 
@@ -2532,7 +2723,7 @@ describe("AgentSession triggerTurn aside", () => {
 	});
 
 	it("gives a triggerTurn aside that waits out a history replacement its turn", async () => {
-		const { session, mock, agentEnds } = await createHarness();
+		const { session, mock, runEvents } = await createHarness();
 		const compaction = holdIdleCompaction();
 		try {
 			compaction.arm();
@@ -2547,11 +2738,11 @@ describe("AgentSession triggerTurn aside", () => {
 		}
 
 		expect(mock.calls).toHaveLength(1);
-		expect(agentEnds).toEqual([true]);
+		expect(runEvents).toEqual(["end"]);
 	});
 
 	it("keeps the turn of a triggerTurn aside an Esc meets while it waits out a history replacement", async () => {
-		const { session, mock, agentEnds } = await createHarness();
+		const { session, mock, runEvents } = await createHarness();
 		const compaction = holdIdleCompaction();
 		try {
 			compaction.arm();
@@ -2573,6 +2764,6 @@ describe("AgentSession triggerTurn aside", () => {
 
 		expect(mock.calls).toHaveLength(1);
 		expect(JSON.stringify(mock.calls[0]!.context.messages)).toContain("CARD_ESC_AT_BARRIER");
-		expect(agentEnds).toEqual([true]);
+		expect(runEvents).toEqual(["end"]);
 	});
 });

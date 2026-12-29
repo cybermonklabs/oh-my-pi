@@ -1,5 +1,5 @@
 /**
- * The rows of LINUX-2309's round-7 triage of the member (e23d9142, review comment f447384e) that hold how a
+ * Model-route regression tests (round 7) that hold how a
  * turn ends for the caller that asked for it: findings 18 to 20 and earlier finding 15, each named after it
  * (`round 7, finding N (...)`). Each row drives a production entry point (startup's extension initialization,
  * the extension API as an extension calls it, a triggerTurn aside, print mode) and fails at e23d9142 for the
@@ -136,7 +136,7 @@ async function sendWhileAnotherPromptStops() {
 	return { PROBE, requests, reported, returned, outcome, reached, otherStop };
 }
 
-describe("c-member-tests rows: review round 7 of the member (e23d9142, f447384e), the blocked turn's ending", () => {
+describe("model-route rows: review round 7, the blocked turn's ending", () => {
 	it(
 		"round 7, finding 18 (break the startup-handler delivery cycle): a resources_discover handler that awaits pi.sendMessage before it returns its skill directory finishes inside the handler timeout, its skill is the session's, and its message is delivered",
 		async () => {
@@ -204,11 +204,13 @@ describe("c-member-tests rows: review round 7 of the member (e23d9142, f447384e)
 		const ASIDE = "An aside with a screenshot";
 		const cooldownEnd = coolEveryRoute();
 		const { live, requests } = rows.session({ model: rows.sol, chains: SOL_TO_OPUS, answer: () => OK });
-		// What a UI or RPC client reads off each run: its start, and whether its end is terminal.
+		// What a UI or RPC client reads off each run: its start, and whether its end is terminal (`agent_end`, emitted
+		// only once nothing can resume the run) or not (`agent_pause`, a loop that stops while the run goes on).
 		const timeline: string[] = [];
 		live.subscribe(event => {
 			if (event.type === "agent_start") timeline.push("start");
-			else if (event.type === "agent_end") timeline.push(event.isTerminal === false ? "end" : "terminal end");
+			else if (event.type === "agent_pause") timeline.push("end");
+			else if (event.type === "agent_end") timeline.push("terminal end");
 		});
 		const held = holdImageNormalization();
 		// An extension's triggerTurn aside, sent as the prompt's run starts: it is admitted at once, and its

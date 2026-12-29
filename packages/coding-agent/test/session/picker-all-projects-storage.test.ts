@@ -10,6 +10,7 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import { FileSessionStorage, type SessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { getSessionsDir, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
+import { openTestSqlClient } from "../helpers/sql-session-storage";
 import { beginSettingsTest, restoreSettingsTestState, type SettingsTestState } from "../helpers/settings-test-state";
 
 const clients: SQL[] = [];
@@ -33,7 +34,7 @@ const backends: [string, (dir: TempDir) => Promise<SessionStorage>][] = [
 	[
 		"sql",
 		async dir => {
-			const client = new SQL(`sqlite:${dir.join("sessions.db")}`);
+			const client = openTestSqlClient(`sqlite:${dir.join("sessions.db")}`);
 			clients.push(client);
 			return SqlSessionStorage.create({ client });
 		},

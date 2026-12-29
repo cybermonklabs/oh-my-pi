@@ -107,6 +107,9 @@ export function streamOpenAIAnthropicShim(
 					? (options?.thinkingBudgets?.[reasoningEffort] ?? ANTHROPIC_THINKING[reasoningEffort])
 					: undefined;
 
+				// As in the OpenAI transports, the setting only shortens the client's own limit of a minute: a longer
+				// wait goes to the caller's retry at once. 0 and below leave that minute.
+				const maxRetryDelayMs = options?.maxRetryDelayMs ?? 0;
 				const innerStream = streamAnthropic(requestModel, context, {
 					apiKey,
 					temperature: options?.temperature,
@@ -115,15 +118,19 @@ export function streamOpenAIAnthropicShim(
 					minP: options?.minP,
 					presencePenalty: options?.presencePenalty,
 					repetitionPenalty: options?.repetitionPenalty,
+					stopSequences: options?.stopSequences,
 					maxTokens: options?.maxTokens ?? model.maxTokens ?? undefined,
 					signal: options?.signal,
 					retryRateLimits: options?.retryRateLimits,
+					maxRetryDelayMs: maxRetryDelayMs > 0 ? Math.min(maxRetryDelayMs, 60_000) : undefined,
 					headers: mergedHeaders,
 					cacheRetention: config.forwardCacheOptions ? options?.cacheRetention : undefined,
 					metadata: config.forwardCacheOptions ? options?.metadata : undefined,
 					sessionId: options?.sessionId,
 					parentSessionId: options?.parentSessionId,
 					promptCacheKey: options?.promptCacheKey,
+					omitDemotedReasoning: options?.omitDemotedReasoning,
+					relocateDemotedReasoning: options?.relocateDemotedReasoning,
 					onPayload: options?.onPayload,
 					onResponse: options?.onResponse,
 					onSseEvent: options?.onSseEvent,
@@ -150,10 +157,13 @@ export function streamOpenAIAnthropicShim(
 					minP: options?.minP,
 					presencePenalty: options?.presencePenalty,
 					repetitionPenalty: options?.repetitionPenalty,
+					stopSequences: options?.stopSequences,
+					frequencyPenalty: options?.frequencyPenalty,
 					maxTokens: options?.maxTokens ?? model.maxTokens ?? undefined,
 					maxHttpAttempts: options?.maxHttpAttempts,
 					signal: options?.signal,
 					retryRateLimits: options?.retryRateLimits,
+					maxRetryDelayMs: options?.maxRetryDelayMs,
 					headers: mergedHeaders,
 					cacheRetention: config.forwardCacheOptions ? options?.cacheRetention : undefined,
 					metadata: config.forwardCacheOptions ? options?.metadata : undefined,

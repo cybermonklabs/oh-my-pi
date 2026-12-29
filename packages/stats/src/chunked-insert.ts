@@ -43,9 +43,8 @@ export interface ChunkedInsertSpec {
 	/** SQL expressions naming one logical entry; fork copies repeat them under another `session_file`. */
 	identity: readonly string[];
 	/**
-	 * Physical-row column, besides `session_file`. With it, the first stored row (lowest rowid) of a logical
-	 * identity owns it in any transcript, and a writer that learns two physical rows share an identity removes
-	 * the later one: an incoming row that loses drops its own stored copy, and an owner drops later duplicates.
+	 * Physical-row column, besides `session_file`. The first stored row (lowest rowid) owns a logical
+	 * identity, including same-file copies. Learning a copied row's origin removes later duplicates.
 	 */
 	rowIdentity?: string;
 	/** Trailing `ON CONFLICT … DO UPDATE` clause, if any. */
@@ -61,9 +60,8 @@ export interface ChunkedInsertSpec {
  * Every row passes a first-writer-wins guard: a row whose logical identity
  * another physical row already stored is skipped. By default only another
  * `session_file` claims an entry; `rowIdentity` also distinguishes same-file
- * copies from re-syncs of their own row and reconciles duplicates an older
- * writer stored. A buffered collision flushes first, so the stored outcome
- * equals writing row by row.
+ * copies from re-syncs of their own row and reconciles older writers' duplicates.
+ * A buffered collision flushes first, preserving row-by-row ownership.
  */
 export class ChunkedInsert {
 	readonly #database: Database;
@@ -71,7 +69,6 @@ export class ChunkedInsert {
 	readonly #chunkRows: number;
 	readonly #chunkSql: string;
 	readonly #claimed: string;
-	/** Statements of the `rowIdentity` guard; absent when the spec names none. */
 	readonly #rowGuard: RowGuard | undefined;
 	#params: SQLQueryBindings[] = [];
 	#rows = 0;
@@ -119,18 +116,13 @@ export class ChunkedInsert {
 		if (++this.#rows === this.#chunkRows) this.#flush();
 	}
 
-	/** Write the remaining rows; returns how many stored rows the writer inserted, updated or deleted. */
+	/** Write remaining rows; return how many stored rows were inserted, updated or deleted. */
 	finish(): number {
 		this.#flush();
 		return this.#changes;
 	}
 
-	/**
-	 * Whether the physical row (`sessionFile`, `rowId`) owns `identity`: no row stores it yet, or this row was
-	 * stored first (lowest rowid). This row's stored copy can carry another identity, its own id, when a
-	 * writer stored it before it knew the identity. A row that loses drops that stored copy; an owner drops
-	 * the later rows that share its identity.
-	 */
+	/** Reconcile older writers' physical rows while retaining the earliest stored owner. */
 	#ownsIdentity(
 		guard: RowGuard,
 		identity: readonly SQLQueryBindings[],
@@ -174,23 +166,16 @@ export class ChunkedInsert {
 	}
 }
 
-/** The statements {@link ChunkedInsertSpec.rowIdentity} adds. */
+/** Statements used by the physical-row guard. */
 interface RowGuard {
-	/** Index of the row-identity column in the inserted values. */
 	index: number;
-	/** The stored rows of an identity, the first written first. */
 	owners: string;
-	/** The stored row of one physical row, whatever identity it carries. */
 	findRow: string;
-	/** Removes one physical row. */
 	dropRow: string;
-	/** Removes the rows of an identity other than one physical row. */
 	dropOthers: string;
 }
 
-/** A stored row of an identity, as {@link RowGuard.owners} reads it. */
 interface StoredRow {
-	/** Rowid: the order rows were stored in. */
 	position: number;
 	session_file: string;
 	row: SQLQueryBindings;

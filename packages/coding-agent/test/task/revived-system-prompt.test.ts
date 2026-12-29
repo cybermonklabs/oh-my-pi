@@ -6,8 +6,8 @@
  */
 import { describe, expect, it } from "bun:test";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import type { PersistedSessionInit } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { revivedSystemPrompt } from "@oh-my-pi/pi-coding-agent/task/persisted-revive";
+import type { PersistedSessionInit } from "@oh-my-pi/pi-coding-agent/session/session-entries";
+import { revivedSystemPrompt } from "@oh-my-pi/pi-coding-agent/task/subagent-session-options";
 
 const BUILD = ["prompt that lists grep, and scout as disabled"];
 const BASE = ["prompt the session sent before the change"];

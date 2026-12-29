@@ -8,8 +8,6 @@ import {
 	type AgentToolContext,
 	type AgentToolResult,
 	type AgentToolUpdateCallback,
-	currentToolExecution,
-	type ToolExecution,
 	isNonBlankContext,
 	joinAdditionalContext,
 } from "@oh-my-pi/pi-agent-core";
@@ -17,6 +15,7 @@ import type {
 	AssistantMessage,
 	CredentialDisabledEvent,
 	ImageContent,
+	Judge,
 	Model,
 	ProviderResponseMetadata,
 	TextContent,
@@ -27,34 +26,52 @@ import {
 	markPerCallContextMessage,
 	setContextHistoryIndex,
 } from "@oh-my-pi/pi-ai/utils/block-symbols";
-import { addKeyAliases, canonicalKeyId, type KeyId, type Keybinding } from "@oh-my-pi/pi-tui";
-import { KEYBINDINGS, KeybindingsManager } from "@oh-my-pi/pi-tui/app-keybindings";
-import { appApproveKeys, appFollowUpKeys } from "@oh-my-pi/pi-tui/keybinding-matchers";
-import { jsonDeepEquals, logger, structuredCloneDeep } from "@oh-my-pi/pi-utils";
+import { canonicalKeyId, type KeyId } from "../../config/keybindings/key-id";
+import { KeybindingsManager } from "../../config/keybindings/keybindings";
+import { KEYBINDINGS, type Keybinding } from "../../config/keybindings/app-keybindings";
+import { appApproveKeys, appFollowUpKeys } from "../../config/keybindings/matchers";
+import {
+	deepEqualsAnyDepth,
+	isRecord,
+	jsonDeepEquals,
+	logger,
+	restoreSymbolTags,
+	structuredCloneDeep,
+} from "@oh-my-pi/pi-utils";
 import { refreshShellConfigCache } from "@oh-my-pi/pi-utils/procmgr";
 import { MAIN_AGENT_RULE_NAME } from "../../capability/rule";
 import type { ModelRegistry } from "../../config/model-registry";
 import { Settings, withActiveSettings } from "../../config/settings";
 import type { LocalProtocolOptions } from "../../internal-urls/local-protocol";
 import type { MemoryRuntimeContext } from "../../memory-backend";
-import { type Theme, theme } from "@oh-my-pi/pi-tui/theme";
-import type { AsyncJobSnapshot, SendUserMessageOptions } from "../../session/agent-session";
+import type { ComposerShape } from "../../ui/styles/composer/shapes";
+import type { SendUserMessageOptions } from "../../session/agent-session";
 import { MAIN_AGENT_ID } from "../../registry/agent-registry";
 import type { SessionManager } from "../../session/session-manager";
+import type { ApprovalRecordSink } from "../../session/tool-approval-records";
+import { ApprovalBroker } from "../../tools/approval";
 import { addFileDeleteFallback, addFileWriteFallback } from "../../tools/file-write-fallback";
 import type { BranchHandler, NavigateTreeHandler, NewSessionHandler } from "../session-handler-types";
-import { accumulateToolCallResult, buildAggregatedToolCallResult } from "../shared-events";
+import {
+	accumulateToolCallResult,
+	buildAggregatedToolCallResult,
+	dropMalformedContextMessages,
+} from "../shared-events";
+import { readonlySkillCopy, type Skill } from "../skills";
+import { aggregateExtensionFlags } from "./flags";
 import { ManagedTimers } from "./managed-timers";
 import { createExtensionModelQuery, type ExtensionModelCooldowns } from "./model-api";
 import { ModelRouter } from "../../session/model-router";
 import { ExtensionSendQueue } from "./send-queue";
-import { trackUserWaits, type UserWaitOwner, type UserWaitTracker } from "./user-wait";
-import type { ComposerShapeDefinition } from "@oh-my-pi/pi-tui/overlays/composer-shape-registry";
-import { extensionLinkClicksAvailable } from "@oh-my-pi/pi-tui/render/extension-links";
+import { trackUserWaits, type UserWaitTracker } from "./user-wait";
+import { sanitizeDisplayLine } from "../inventory/display-text";
+import type { TodoApplyOutcome, TodoPhase } from "../../tools/details/todo";
+import { extensionLinkClicksAvailable } from "./link-clicks";
+import { createNoOpUIContext } from "./noop-ui-context";
 import {
 	notifyTranscriptPresentersChanged,
 	readTranscriptPresentation,
-} from "@oh-my-pi/pi-tui/chat/transcript-presentation";
+} from "../../session/transcript/transcript-presentation";
 import type {
 	AfterProviderResponseEvent,
 	AssistantMessageRewriteEvent,
@@ -68,18 +85,22 @@ import type {
 	BeforeSubagentSpawnEvent,
 	BeforeSubagentSpawnEventResult,
 	CompactOptions,
+	ContextBreakdown,
 	ContextEvent,
 	ContextEventResult,
 	ContextUsage,
 	Extension,
 	ExtensionActions,
 	ExtensionAgentIdentity,
+	ExtensionAsyncJobAccess,
 	ExtensionAnnotationsAPI,
 	ExtensionAnnotationsFactory,
 	ExtensionCommandContext,
 	ExtensionCommandContextActions,
 	ExtensionContext,
 	ExtensionContextActions,
+	ExtensionCustomFactory,
+	ExtensionCustomOptions,
 	ExtensionError,
 	ExtensionEvent,
 	ExtensionFlag,
@@ -88,6 +109,8 @@ import type {
 	ExtensionShortcut,
 	ExtensionUIContext,
 	ExtensionUIDialogOptions,
+	ExtensionWidgetContent,
+	ExtensionWidgetOptions,
 	InputEvent,
 	InputEventResult,
 	CacheWarmingAction,
@@ -103,12 +126,15 @@ import type {
 	SendUserInputResult,
 	SessionBeforeBranchResult,
 	SessionBeforeCompactResult,
+	SessionBeforeShutdownResult,
 	SessionBeforeSwitchResult,
 	SessionBeforeTreeResult,
 	SessionCompactingResult,
 	SessionStopEvent,
 	SessionStopEventResult,
 	ShortcutConflict,
+	TodoBackendChange,
+	TodoBackendDefinition,
 	ToolCallEvent,
 	ToolCallEventResult,
 	ToolRegistrationListener,
@@ -149,6 +175,7 @@ export interface ToolCallPreflight {
 		context?: AgentToolContext,
 	) => Promise<AgentToolResult | undefined> | AgentToolResult | undefined;
 	cancel?: (toolCallId: string) => void;
+	judge?: (purpose: string, settings?: Settings) => Judge | undefined;
 }
 
 export const EXTENSION_HANDLER_TIMEOUT_MS = 30_000;
@@ -206,6 +233,32 @@ const SESSION_IDENTITY_EVENTS: Record<string, true> = {
 	session_branch: true,
 };
 
+/**
+ * Cancellable pre-events. Each may veto its operation, so — like `tool_call` —
+ * each is a gate whose handlers may consult the operator: time spent in host
+ * dialogs does not count against the handler budget.
+ */
+const SESSION_BEFORE_EVENTS: Record<string, true> = {
+	session_before_switch: true,
+	session_before_branch: true,
+	session_before_compact: true,
+	session_before_tree: true,
+	session_before_shutdown: true,
+};
+
+/**
+ * Events whose `signal` releases the dispatch: on abort the emitter stops
+ * waiting, pending handler dialogs close, and late results are dropped. Other
+ * events' signals (`session_before_compact`, `session_before_tree`) are
+ * cooperative: handlers should honor them, but their operation still awaits
+ * the handlers so nothing runs alongside a handler that ignores the abort.
+ */
+const RELEASING_SIGNAL_EVENTS: Record<string, true> = {
+	tool_approval_requested: true,
+	session_stop: true,
+	session_before_shutdown: true,
+};
+
 interface HandlerTimeoutBudget {
 	pause(): void;
 	resume(): void;
@@ -228,6 +281,7 @@ function createHandlerUIContext(
 ): ExtensionUIContext {
 	const askDialog = ui.askDialog;
 	const formDialog = ui.formDialog;
+	const declinableFormDialog = ui.declinableFormDialog;
 	const approve = ui.approve;
 	const runDialog = async <T>(dialog: () => Promise<T>): Promise<T> => {
 		timeoutBudget?.pause();
@@ -251,6 +305,10 @@ function createHandlerUIContext(
 		formDialog: formDialog
 			? (html, dialogOptions) =>
 					runDialog(() => formDialog.call(ui, html, attachHandlerSignal(dialogOptions, handlerSignal)))
+			: undefined,
+		declinableFormDialog: declinableFormDialog
+			? (html, dialogOptions) =>
+					runDialog(() => declinableFormDialog.call(ui, html, attachHandlerSignal(dialogOptions, handlerSignal)))
 			: undefined,
 		approve: approve
 			? (prompt, dialogOptions) =>
@@ -283,7 +341,15 @@ function createHandlerUIContext(
 			runDialog(() => ui.editor(title, prefill, attachHandlerSignal(dialogOptions, handlerSignal), editorOptions)),
 	} satisfies Pick<
 		ExtensionUIContext,
-		"select" | "confirm" | "input" | "askDialog" | "formDialog" | "approve" | "custom" | "editor"
+		| "select"
+		| "confirm"
+		| "input"
+		| "askDialog"
+		| "formDialog"
+		| "declinableFormDialog"
+		| "approve"
+		| "custom"
+		| "editor"
 	>;
 	const delegatedMethods = new Map<PropertyKey, unknown>();
 
@@ -311,12 +377,13 @@ function createHandlerUIContext(
  */
 function createHandlerContext(
 	ctx: ExtensionContext,
+	ui: ExtensionUIContext,
 	handlerSignal: AbortSignal,
 	timeoutBudget?: HandlerTimeoutBudget,
 ): ExtensionContext {
 	const scoped: ExtensionContext = Object.create(ctx);
 	Object.defineProperty(scoped, "ui", {
-		value: createHandlerUIContext(ctx.ui, handlerSignal, timeoutBudget),
+		value: createHandlerUIContext(ui, handlerSignal, timeoutBudget),
 		enumerable: true,
 		configurable: true,
 	});
@@ -425,44 +492,20 @@ async function raceHandlerWithTimeout<T>(
 
 /**
  * Wait for an extension's earlier deliveries until `deadline` (a
- * `performance.now()` instant). Resolves `false` when the deadline passes
- * first; an already-settled `ready` wins even at a past deadline.
+ * `performance.now()` instant). Resolves `false` when the deadline passes or
+ * `signal` aborts first; an already-settled `ready` wins even at a past deadline.
  */
-async function awaitDeliveryTurn(ready: Promise<void>, deadline: number): Promise<boolean> {
+async function awaitDeliveryTurn(ready: Promise<void>, deadline: number, signal?: AbortSignal): Promise<boolean> {
+	if (signal?.aborted) return false;
 	const { promise: expired, resolve } = Promise.withResolvers<boolean>();
 	const timer = setTimeout(resolve, Math.max(0, deadline - performance.now()), false);
+	const onAbort = () => resolve(false);
+	signal?.addEventListener("abort", onAbort, { once: true });
 	try {
 		return await Promise.race([ready.then(() => true), expired]);
 	} finally {
 		clearTimeout(timer);
-	}
-}
-
-/**
- * Copies the enumerable symbol-keyed tags of `original` and of every object nested in it (a message's session entry
- * id, a streamed tool call's parse state on its block) onto `clone`, its `structuredClone`, which drops them.
- * `Bun.deepEquals` compares them: without them a clone a context hook leaves untouched reads as changed and goes out
- * per-call. Binary data is skipped, and each object once (`visited`), as the clone shares what the original shares.
- * The walk keeps its own stack: a tool call's arguments nest as deep as a transcript line holds, past where a
- * recursive walk runs out of stack.
- */
-function restoreSymbolTags(original: object, clone: object, visited: Set<object>): void {
-	const pending: Array<readonly [object, object]> = [[original, clone]];
-	for (let pair = pending.pop(); pair !== undefined; pair = pending.pop()) {
-		const [from, to] = pair;
-		if (visited.has(from)) continue;
-		visited.add(from);
-		for (const key of Object.getOwnPropertySymbols(from)) {
-			if (Object.prototype.propertyIsEnumerable.call(from, key)) {
-				Reflect.set(to, key, Reflect.get(from, key));
-			}
-		}
-		for (const key of Object.keys(from)) {
-			const value: unknown = Reflect.get(from, key);
-			const copy: unknown = Reflect.get(to, key);
-			if (typeof value !== "object" || value === null || typeof copy !== "object" || copy === null) continue;
-			if (!ArrayBuffer.isView(value)) pending.push([value, copy]);
-		}
+		signal?.removeEventListener("abort", onAbort);
 	}
 }
 
@@ -496,14 +539,22 @@ type RunnerEmitEvent = Exclude<
 
 type SessionBeforeEvent = Extract<
 	RunnerEmitEvent,
-	{ type: "session_before_switch" | "session_before_branch" | "session_before_compact" | "session_before_tree" }
+	{
+		type:
+			| "session_before_switch"
+			| "session_before_branch"
+			| "session_before_compact"
+			| "session_before_tree"
+			| "session_before_shutdown";
+	}
 >;
 
 type SessionBeforeEventResult =
 	| SessionBeforeSwitchResult
 	| SessionBeforeBranchResult
 	| SessionBeforeCompactResult
-	| SessionBeforeTreeResult;
+	| SessionBeforeTreeResult
+	| SessionBeforeShutdownResult;
 
 type RunnerEmitResult<TEvent extends RunnerEmitEvent> = TEvent extends { type: "session_before_switch" }
 	? SessionBeforeSwitchResult | undefined
@@ -513,11 +564,13 @@ type RunnerEmitResult<TEvent extends RunnerEmitEvent> = TEvent extends { type: "
 			? SessionBeforeCompactResult | undefined
 			: TEvent extends { type: "session_before_tree" }
 				? SessionBeforeTreeResult | undefined
-				: TEvent extends { type: "session.compacting" }
-					? SessionCompactingResult | undefined
-					: TEvent extends { type: "session_stop" }
-						? SessionStopEventResult | undefined
-						: undefined;
+				: TEvent extends { type: "session_before_shutdown" }
+					? SessionBeforeShutdownResult | undefined
+					: TEvent extends { type: "session.compacting" }
+						? SessionCompactingResult | undefined
+						: TEvent extends { type: "session_stop" }
+							? SessionStopEventResult | undefined
+							: undefined;
 
 // Session-lifecycle handler types live once in session-handler-types (imported
 // above for local use); re-exported here to keep this module's public API stable.
@@ -549,40 +602,9 @@ export async function emitSessionShutdownEvent(extensionRunner: ExtensionRunner 
 	}
 }
 
-const noOpUIContext: ExtensionUIContext = {
-	select: async (_title, _options, _dialogOptions) => undefined,
-	confirm: async (_title, _message, _dialogOptions) => false,
-	input: async (_title, _placeholder, _dialogOptions) => undefined,
-	notify: () => {},
-	onTerminalInput: () => () => {},
-	rerenderMessage: () => {},
-	refreshTranscript: () => {},
-	// A subagent's runner has no UI of its own, yet its links are picked from the interactive screen
-	// while its transcript is focused: answer as the interactive UI does.
-	getLinkClicksAvailable: extensionLinkClicksAvailable,
-	setStatus: () => {},
-	setWorkingMessage: () => {},
-	setWidget: () => {},
-	setFooter: () => {},
-	setHeader: () => {},
-	setTitle: () => {},
-	custom: async () => undefined as never,
-	setEditorText: () => {},
-	pasteToEditor: () => {},
-	getEditorText: () => "",
-	editor: async () => undefined,
-	addAutocompleteProvider: () => {},
-	setEditorComponent: () => {},
-	getEditorComponent: () => undefined,
-	get theme() {
-		return theme;
-	},
-	getAllThemes: () => Promise.resolve([]),
-	getTheme: () => Promise.resolve(undefined),
-	setTheme: (_theme: string | Theme) => Promise.resolve({ success: false, error: "UI not available" }),
-	getToolsExpanded: () => false,
-	setToolsExpanded: () => {},
-};
+// A subagent's runner has no UI of its own, yet its links are picked from the interactive screen
+// while its transcript is focused: answer as the interactive UI does.
+const noOpUIContext = createNoOpUIContext(extensionLinkClicksAvailable);
 
 interface ToolRegistrationScope {
 	pending: Set<Promise<void>>;
@@ -606,6 +628,30 @@ interface DeliveryTurn {
 	release: () => void;
 }
 
+/** A todo list on its way to a backend: what the session committed, for which backend and session. */
+interface TodoBackendList {
+	backend: string;
+	sessionId: string;
+	phases: TodoPhase[];
+}
+
+/** Longest a backend gets to answer `apply`; the extension handler timeout caps it further. */
+const TODO_APPLY_TIMEOUT_MS = 10_000;
+
+const NOTHING_SAVED_SUFFIX = "; nothing was saved.";
+const TODO_APPLY_EVENT = "todo_backend_apply";
+
+interface TodoApplyRequest {
+	backend: string;
+	change: TodoBackendChange;
+	current(): TodoPhase[];
+	commit(): void;
+	closing(): boolean;
+	/** The selected todo backend id, or undefined for native. */
+	selected(): string | undefined;
+	signal?: AbortSignal;
+}
+
 /** Identity reported by a session that is not a subagent and received no explicit identity. */
 export const TOP_LEVEL_AGENT: ExtensionAgentIdentity = Object.freeze({
 	kind: "main",
@@ -620,16 +666,32 @@ export const UNAVAILABLE_ANNOTATIONS: ExtensionAnnotationsAPI = Object.freeze({
 	open: () => Promise.reject(new Error("ctx.annotations is not available in this host.")),
 });
 
+/** Internal presentation options; extensions use `ExtensionCustomOptions`. */
+export interface ExtensionHostCustomOptions extends ExtensionCustomOptions {
+	/** The caller reports its own working/waiting transitions instead of holding blocked while mounted. */
+	managesStatus?: boolean;
+}
+
+/** Host UI seams for presentation and widget ownership without extending the public UI API. */
+export interface ExtensionHostUIContext extends ExtensionUIContext {
+	custom<T>(factory: ExtensionCustomFactory<T>, options?: ExtensionHostCustomOptions): Promise<T>;
+	/** Set an editor widget attributed to a resolved extension entry path. */
+	setOwnedWidget?(owner: string, key: string, content: ExtensionWidgetContent, options?: ExtensionWidgetOptions): void;
+}
+
 export class ExtensionRunner {
-	#uiContext: ExtensionUIContext;
-	/** The host's own `ui`, before tracking: a per-call wrapper is built from this. */
-	#rawUiContext: ExtensionUIContext | undefined;
-	/** The last per-call wrapper handed out, so repeated contexts for one call share it. */
-	#callUiContext: { owner: UserWaitOwner; ui: ExtensionUIContext } | undefined;
+	#uiContext: ExtensionHostUIContext;
+	#ownedUi = new Map<string, ExtensionUIContext>();
 	#mode: ExtensionMode = "print";
 	#toolApprovalPreviewWaiter?: (toolCallId: string) => Promise<void>;
 	/** Grant keys (see `sessionApprovalScope`) approved "for this session", each prefixed by the session it covers. */
 	#sessionApprovals = new Set<string>();
+	/** Tool approvals open right now, answered by the host's dialog or by an extension, reported to handlers and the journal. */
+	readonly approvalBroker = new ApprovalBroker({
+		hasHandlers: type => this.hasHandlers(type),
+		emit: event => this.emit(event),
+		records: () => this.approvalRecords,
+	});
 	#trackUserWait?: UserWaitTracker;
 	#errorListeners: Set<ExtensionErrorListener> = new Set();
 	#getModel: () => Model | undefined = () => undefined;
@@ -643,10 +705,19 @@ export class ExtensionRunner {
 	#getContextUsageFn: () => ContextUsage | undefined = () => undefined;
 	#compactFn: (instructionsOrOptions?: string | CompactOptions) => Promise<void> = async () => {};
 	#getSystemPromptFn: () => string[] = () => [];
+	#getSkillsFn: () => readonly Skill[] = () => [];
+
+	/** The session's skills as frozen copies: an extension can read them but never edit the records `skill://` resolves. */
+	#skillsView(): readonly Readonly<Skill>[] {
+		return this.#getSkillsFn().map(readonlySkillCopy);
+	}
+	#setSkillHiddenFn: ExtensionContextActions["setSkillHidden"] = async () => {};
+	#getContextBreakdownFn: () => Promise<ContextBreakdown | undefined> = async () => undefined;
 	#runEphemeralTurnFn?: ExtensionContextActions["runEphemeralTurn"];
 	#startLiveFn?: ExtensionContextActions["startLive"];
 	#ephemeralTurnBlocker = new AsyncLocalStorage<string | undefined>();
-	#getAsyncJobSnapshotFn: () => AsyncJobSnapshot | null = () => null;
+	#asyncJobs?: ExtensionAsyncJobAccess;
+	#pendingWork: ExtensionContext["pendingWork"] | undefined;
 	#newSessionHandler: NewSessionHandler = async () => ({ cancelled: false });
 	#branchHandler: BranchHandler = async () => ({ cancelled: false });
 	#navigateTreeHandler: NavigateTreeHandler = async () => ({ cancelled: false });
@@ -673,8 +744,46 @@ export class ExtensionRunner {
 	#suspendedExtensions = new Set<Extension>();
 	/** Per-extension listener factories from {@link onToolRegistered}, applied to late-added extensions too. */
 	#toolRegistrationSubscribers = new Set<(extension: Extension) => ToolRegistrationListener>();
+	/**
+	 * What each persisted history message looked like on the previous
+	 * {@link emitContext} pass, keyed by the history message itself: the hash of
+	 * a hook's rewrite, or `null` when no hook touched it. A hook that rewrites a
+	 * message the same way every call (e.g. a stable tag prefix) leaves its bytes
+	 * unchanged across requests, so that message is not per-call.
+	 */
+	#contextProjections = new WeakMap<AgentMessage, number | bigint | null>();
 	/** Latest `session_start` broadcast, replayed to extensions added afterwards. */
 	#sessionStartEvent: RunnerEmitEvent | undefined;
+	/** The newest todo list not yet handed to its backend; see {@link syncTodoBackend}. */
+	#todoPending: TodoBackendList | undefined;
+	/** Tail of the todo backend calls, which run one at a time. Never rejects. */
+	#todoCalls: Promise<void> = Promise.resolve();
+	/** A delivery is queued and has not started: a list set meanwhile goes out with it. */
+	#todoQueued = false;
+	/**
+	 * The list the backend last took, which is not sent again, and the registration that took it:
+	 * an id can pass to another extension, which has not seen that list, also when both registered
+	 * one shared object. `undefined` while a call runs and after one failed, so the next list is
+	 * sent whatever it holds; `"none"` until the first call, when an empty list has nothing to tell
+	 * a backend.
+	 */
+	#todoSent: { list: TodoBackendList; extension: Extension; definition: TodoBackendDefinition } | "none" | undefined =
+		"none";
+	/** Set by {@link closeTodoBackend}: the session is going away and takes no more lists to its backend. */
+	#todoClosed = false;
+	/** Aborted when {@link closeTodoBackend} stops waiting: a call still running is given up, and its handler timer with it. */
+	#todoGivenUp = new AbortController();
+	/**
+	 * Holders asked by `apply`, by definition, until their next list goes out: it is sent even when it
+	 * equals the last one they took, since the answer may have written something else.
+	 */
+	#todoUnsynced = new WeakMap<TodoBackendDefinition, Set<Extension>>();
+	/** The `resync` of each asked call not run yet: still deciding, or failed and waiting for its apply to settle. */
+	#todoResyncs = new Set<() => void>();
+	/** The selected `todo.backend` id last reported as unregistered; cleared once a selected id resolves. */
+	#reportedTodoBackend: string | undefined;
+	/** Selected todo backend ids whose shadowed registrations were already reported. */
+	#shadowedTodoBackends = new Set<string>();
 	/** Notified after {@link setSuspendedExtensions} suspends or resumes any extension. */
 	#suspensionListeners = new Set<() => void>();
 	/** Fail-open wrappers of transcript presenters, kept so their identity is stable. */
@@ -742,9 +851,9 @@ export class ExtensionRunner {
 	 * The agent loop emits `tool_call` at arg-prep time (before scheduling and
 	 * `tool_execution_start`) via the session's `beforeToolCall` wiring; the
 	 * marker tells `ExtensionToolWrapper.execute` not to emit a second event for
-	 * the same dispatch. Keyed by call id + tool name because a nested xd://
-	 * device dispatch reuses the model's toolCallId under a different tool name
-	 * and must still emit its own event. Bounded: markers for calls whose
+	 * the same dispatch. Keyed by call id + tool name because a tool command run
+	 * inside a `bash` call reuses the model's toolCallId while dispatching under
+	 * its own name and must still emit its own event. Bounded: markers for calls whose
 	 * execute path never runs (policy deny, validation failure) would otherwise
 	 * accumulate for the session's lifetime.
 	 */
@@ -845,6 +954,18 @@ export class ExtensionRunner {
 	}
 
 	/**
+	 * Whether the native built-in of `name` must run this call itself rather than the same-name
+	 * extension replacement: a `bash` line made only of session tool commands, which only the
+	 * native transport host can dispatch (see {@link AgentTool.servesToolCommandLine}). False for
+	 * every other call and whenever no native built-in of `name` exists.
+	 */
+	servesToolCommandLine(name: string, params: unknown): boolean {
+		const command = isRecord(params) ? params.command : undefined;
+		if (typeof command !== "string") return false;
+		return this.#nativeToolResolver?.(name)?.tool.servesToolCommandLine?.(command) === true;
+	}
+
+	/**
 	 * Run the native built-in of `name` with `params` and return its result — the delegation target
 	 * of a same-tool `ctx.invokeTool`. Calls the unwrapped native `execute` directly with the loop's
 	 * ordinary tool context, so it inherits the caller's already-granted approval (the caller is the
@@ -894,17 +1015,17 @@ export class ExtensionRunner {
 		getMemory?: () => MemoryRuntimeContext | undefined,
 		private readonly settings?: Settings,
 		private readonly localProtocolOptions?: LocalProtocolOptions,
-		getAsyncJobSnapshot?: () => AsyncJobSnapshot | null,
+		/** The owning session's async jobs; absent outside a session. */
+		asyncJobs?: ExtensionAsyncJobAccess,
 		/** Identity of the agent this runner's session runs; defaults to the top-level agent. */
 		private readonly agent: ExtensionAgentIdentity = TOP_LEVEL_AGENT,
 		/** Builds `ctx.annotations`; supplied by the host that wires the bundled `/annotate` command. */
 		createAnnotations?: ExtensionAnnotationsFactory,
-		private readonly promoteToolCall?: (sessionId: string, toolCallId: string) => string | undefined,
 	) {
 		this.#uiContext = noOpUIContext;
 		this.#getMemoryFn = getMemory;
 		this.#createAnnotations = createAnnotations;
-		this.#getAsyncJobSnapshotFn = getAsyncJobSnapshot ?? (() => null);
+		this.#asyncJobs = asyncJobs;
 		this.runtime.getShortcutConflict = (shortcut, extensionPath) => this.getShortcutConflict(shortcut, extensionPath);
 	}
 
@@ -964,6 +1085,15 @@ export class ExtensionRunner {
 	}
 
 	/**
+	 * Writer for the records the approval gate keeps in this session's file. The gate scopes its
+	 * grants to this runner's session, so its records belong to that same file; the tool context
+	 * only carries a read-only view.
+	 */
+	get approvalRecords(): ApprovalRecordSink {
+		return this.sessionManager;
+	}
+
+	/**
 	 * Session settings this runner was constructed with. Used when a direct
 	 * `tool.execute()` omits execute-time context so approval still sees the
 	 * user's configured mode (schema default `yolo`) instead of fail-closed.
@@ -972,11 +1102,19 @@ export class ExtensionRunner {
 		return this.settings;
 	}
 
+	/**
+	 * Resolve a {@link Judge} for session-owned preflight checks (`toolInterceptor`),
+	 * billed to this session's usage ledger and backed by the shared judgment cache.
+	 */
+	getJudge(purpose = "tool-interceptor", settingsOverride?: Settings): Judge | undefined {
+		return this.#toolCallPreflight?.judge?.(purpose, settingsOverride);
+	}
+
 	initialize(
 		actions: ExtensionActions,
 		contextActions: ExtensionContextActions,
 		commandContextActions?: ExtensionCommandContextActions,
-		uiContext?: ExtensionUIContext,
+		uiContext?: ExtensionHostUIContext,
 		mode: ExtensionMode = "print",
 	): void {
 		// Copy actions into the shared runtime (all extension APIs reference this)
@@ -1026,6 +1164,9 @@ export class ExtensionRunner {
 		this.#getContextUsageFn = contextActions.getContextUsage;
 		this.#compactFn = contextActions.compact;
 		this.#getSystemPromptFn = contextActions.getSystemPrompt;
+		this.#getSkillsFn = contextActions.getSkills;
+		this.#setSkillHiddenFn = contextActions.setSkillHidden;
+		this.#getContextBreakdownFn = contextActions.getContextBreakdown ?? (async () => undefined);
 		this.#runEphemeralTurnFn = contextActions.runEphemeralTurn;
 		this.#startLiveFn = contextActions.startLive;
 
@@ -1041,12 +1182,11 @@ export class ExtensionRunner {
 			this.#compactFn = commandContextActions.compact;
 		}
 
-		this.#rawUiContext = uiContext;
-		this.#callUiContext = undefined;
 		this.#uiContext =
 			uiContext && this.#trackUserWait
 				? trackUserWaits(uiContext, this.#trackUserWait)
 				: (uiContext ?? noOpUIContext);
+		this.#ownedUi.clear();
 		this.#mode = mode;
 		this.#initialized = true;
 
@@ -1142,7 +1282,7 @@ export class ExtensionRunner {
 		await this.emit({ type: "mcp_notification", ...event });
 	}
 
-	/** Emits a session stop pass that can be cancelled with the active settle signal. */
+	/** Emits a cancellable stop pass; notification-only passes ignore decisions and reach every handler. */
 	async emitSessionStop(
 		event: Omit<SessionStopEvent, "type">,
 		options?: { runEveryHandler?: boolean },
@@ -1205,35 +1345,28 @@ export class ExtensionRunner {
 		this.#sessionApprovals.add(`${this.sessionId}\0${key}`);
 	}
 
-	/** Every key {@link hasSessionApproval} holds for the current session, in grant order. */
-	sessionApprovalKeys(): string[] {
-		const prefix = `${this.sessionId}\0`;
-		const keys: string[] = [];
-		for (const entry of this.#sessionApprovals) if (entry.startsWith(prefix)) keys.push(entry.slice(prefix.length));
-		return keys;
-	}
-
 	getUIContext(): ExtensionUIContext {
 		return this.#uiContext;
 	}
 
-	/**
-	 * The `ui` a tool call's own context gets: dialogs it raises name the run that context was
-	 * built for, so the wait each one opens says whose it is and a surface tracking the call sees
-	 * its own dialog settle — while a holder that keeps the `ui` past that run names nothing with
-	 * it, not even when a later run of the same call is executing. A context built for no call
-	 * keeps the session-wide wrapper, which names none.
-	 */
-	#uiForCall(toolCallId: string | undefined, execution: ToolExecution | undefined): ExtensionUIContext {
-		const raw = this.#rawUiContext;
-		if (!raw || !this.#trackUserWait || toolCallId === undefined) return this.#uiContext;
-		const run = execution ?? currentToolExecution();
-		const cached = this.#callUiContext;
-		if (cached && cached.owner.toolCallId === toolCallId && cached.owner.execution === run) return cached.ui;
-		const owner: UserWaitOwner = { toolCallId, execution: run, settled: run !== undefined };
-		const ui = trackUserWaits(raw, this.#trackUserWait, owner);
-		this.#callUiContext = { owner, ui };
-		return ui;
+	#uiForPath(extensionPath: string): ExtensionUIContext {
+		if (!this.#uiContext.setOwnedWidget) return this.#uiContext;
+		const owner = this.getLoadedExtensions().find(extension => extension.path === extensionPath);
+		return owner ? this.#uiForOwner(this.#uiContext, owner.resolvedPath) : this.#uiContext;
+	}
+
+	#uiForOwner(ui: ExtensionHostUIContext, owner: string): ExtensionUIContext {
+		if (!ui.setOwnedWidget) return ui;
+		const cache = ui === this.#uiContext ? this.#ownedUi : undefined;
+		const existing = cache?.get(owner);
+		if (existing) return existing;
+		const setWidget: ExtensionUIContext["setWidget"] = (key, content, options) =>
+			ui.setOwnedWidget?.(owner, key, content, options);
+		const bound: ExtensionUIContext = Object.create(ui, {
+			setWidget: { value: setWidget, writable: true, enumerable: true, configurable: true },
+		});
+		cache?.set(owner, bound);
+		return bound;
 	}
 
 	hasUI(): boolean {
@@ -1250,10 +1383,8 @@ export class ExtensionRunner {
 	 * extension that only brokers writes never appears in the delete registry.
 	 *
 	 * One trampoline per extension per seam, not per handler: the list is walked
-	 * at mutation time so a handler this extension adds later still takes effect,
-	 * and `createContext()` takes no extension argument, so within one invocation
-	 * a single context is all any of this extension's handlers would have
-	 * received anyway.
+	 * at mutation time so a handler this extension adds later still takes effect.
+	 * All of an extension's handlers in the same invocation share one context.
 	 *
 	 * The context is built PER INVOCATION rather than captured here, matching
 	 * every other dispatch site. `createContext()` materializes `cwd` and
@@ -1276,6 +1407,7 @@ export class ExtensionRunner {
 				addFileWriteFallback(async req => {
 					if (this.#suspendedExtensions.has(ext)) return false;
 					const ctx = this.createContext();
+					ctx.ui = this.#uiForOwner(this.#uiContext, ext.resolvedPath);
 					for (const handler of ext.fileWriteFallbackHandlers) {
 						try {
 							if (await handler(req, ctx)) return true;
@@ -1295,6 +1427,7 @@ export class ExtensionRunner {
 				addFileDeleteFallback(async req => {
 					if (this.#suspendedExtensions.has(ext)) return false;
 					const ctx = this.createContext();
+					ctx.ui = this.#uiForOwner(this.#uiContext, ext.resolvedPath);
 					for (const handler of ext.fileDeleteFallbackHandlers) {
 						try {
 							if (await handler(req, ctx)) return true;
@@ -1514,8 +1647,8 @@ export class ExtensionRunner {
 	}
 
 	/** Composer shapes registered during extension load, with later extensions winning id collisions. */
-	getComposerShapes(): ComposerShapeDefinition[] {
-		const shapes = new Map<string, ComposerShapeDefinition>();
+	getComposerShapes(): ComposerShape[] {
+		const shapes = new Map<string, ComposerShape>();
 		for (const extension of this.extensions) {
 			for (const [id, shape] of extension.composerShapes) shapes.set(id, shape);
 		}
@@ -1524,18 +1657,10 @@ export class ExtensionRunner {
 
 	/**
 	 * Aggregate the registered CLI flags across a set of extensions (last write
-	 * wins on name collision). Static so callers that need the flag set before a
-	 * runner exists — e.g. the CLI resolving `@file`/flag args before session
-	 * creation — share this exact logic instead of duplicating it.
+	 * wins on name collision).
 	 */
 	static aggregateFlags(extensions: readonly Extension[]): Map<string, ExtensionFlag> {
-		const allFlags = new Map<string, ExtensionFlag>();
-		for (const ext of extensions) {
-			for (const [name, flag] of ext.flags) {
-				allFlags.set(name, flag);
-			}
-		}
-		return allFlags;
+		return aggregateExtensionFlags(extensions);
 	}
 
 	getFlags(): Map<string, ExtensionFlag> {
@@ -1586,15 +1711,11 @@ export class ExtensionRunner {
 
 	/** Backs `ExtensionAPI.getShortcutConflict`; `extensionPath`'s own registrations are not conflicts. */
 	getShortcutConflict(shortcut: KeyId, extensionPath?: string): ShortcutConflict | undefined {
-		const lowered = shortcut.toLowerCase() as KeyId;
-		if (ExtensionRunner.#RESERVED_SHORTCUTS.has(canonicalKeyId(lowered))) return { kind: "reserved" };
-		// Compare alias sets, as the TUI matches keys: a bare shifted symbol also fires on `shift+`.
-		const wanted = new Set<string>();
-		addKeyAliases(wanted, lowered);
+		// Compare event ids, as the keymap matches keys: every spelling of a chord shares one id.
+		const wanted = canonicalKeyId(shortcut.toLowerCase());
+		if (ExtensionRunner.#RESERVED_SHORTCUTS.has(wanted)) return { kind: "reserved" };
 		const holds = (bound: Iterable<KeyId>): boolean => {
-			const keys = new Set<string>();
-			for (const key of bound) addKeyAliases(keys, key.toLowerCase() as KeyId);
-			for (const key of wanted) if (keys.has(key)) return true;
+			for (const key of bound) if (canonicalKeyId(key.toLowerCase()) === wanted) return true;
 			return false;
 		};
 		const keymap = this.#keybindings ?? (ExtensionRunner.#defaultKeybindings ??= KeybindingsManager.inMemory());
@@ -1605,7 +1726,7 @@ export class ExtensionRunner {
 					? appApproveKeys(keymap)
 					: action === "app.message.followUp"
 						? appFollowUpKeys(keymap)
-						: keymap.getKeys(action),
+						: keymap.keysFor(action),
 			),
 		);
 		if (keybindings.length > 0) return { kind: "keybinding", keybindings };
@@ -1616,14 +1737,15 @@ export class ExtensionRunner {
 
 	getShortcuts(): Map<KeyId, ExtensionShortcut> {
 		const allShortcuts = new Map<KeyId, ExtensionShortcut>();
-		// Each match key (alias) to the registration holding it: a later registration of the same chord,
+		// Each chord's event id to the registration holding it: a later registration of the same chord,
 		// in any spelling, replaces the earlier one, so the editor binds exactly one handler per chord.
 		const holders = new Map<string, KeyId>();
 		for (const ext of this.extensions) {
 			for (const [key, shortcut] of ext.shortcuts) {
 				const normalizedKey = key.toLowerCase() as KeyId;
+				const id = canonicalKeyId(normalizedKey);
 
-				if (ExtensionRunner.#RESERVED_SHORTCUTS.has(canonicalKeyId(normalizedKey))) {
+				if (ExtensionRunner.#RESERVED_SHORTCUTS.has(id)) {
 					logger.warn("Extension shortcut conflicts with built-in shortcut", {
 						key,
 						extensionPath: shortcut.extensionPath,
@@ -1631,12 +1753,9 @@ export class ExtensionRunner {
 					continue;
 				}
 
-				const aliases = new Set<string>();
-				addKeyAliases(aliases, normalizedKey);
-				for (const alias of aliases) {
-					const held = holders.get(alias);
-					const existing = held === undefined ? undefined : allShortcuts.get(held);
-					if (held === undefined || existing === undefined) continue;
+				const held = holders.get(id);
+				const existing = held === undefined ? undefined : allShortcuts.get(held);
+				if (held !== undefined && existing !== undefined) {
 					logger.warn("Extension shortcut conflict", {
 						key,
 						extensionPath: shortcut.extensionPath,
@@ -1644,7 +1763,7 @@ export class ExtensionRunner {
 					});
 					allShortcuts.delete(held);
 				}
-				for (const alias of aliases) holders.set(alias, normalizedKey);
+				holders.set(id, normalizedKey);
 				allShortcuts.set(normalizedKey, shortcut);
 			}
 		}
@@ -1672,11 +1791,7 @@ export class ExtensionRunner {
 		return false;
 	}
 
-	/**
-	 * Whether any active extension whose handlers may switch the session's model has a handler for `eventType`.
-	 * Built-in extensions known to keep the model are skipped by {@link createAgentSession}'s internal runner
-	 * subclass; direct `ExtensionRunner` instances count every active handler.
-	 */
+	/** Whether an active handler can change the model during preparation. */
 	hasHandlersThatMaySwitchModel(eventType: string): boolean {
 		return this.hasHandlers(eventType);
 	}
@@ -1790,6 +1905,245 @@ export class ExtensionRunner {
 		return [...owners.keys()];
 	}
 
+	/** Todo backends by id. When extensions reuse an id, the first one loaded keeps it. */
+	getTodoBackends(): Map<string, { extension: Extension; definition: TodoBackendDefinition }> {
+		const backends = new Map<string, { extension: Extension; definition: TodoBackendDefinition }>();
+		for (const extension of this.extensions) {
+			for (const [id, definition] of extension.todoBackends ?? []) {
+				if (!backends.has(id)) backends.set(id, { extension, definition });
+			}
+		}
+		return backends;
+	}
+
+	/**
+	 * Hand a todo list the session just committed to the backend `todo.backend` selects. Calls run
+	 * one at a time, and a list set while one runs replaces the one still waiting. Until
+	 * `session_start` has gone out the list only waits: handlers and the error listener are not
+	 * wired before then.
+	 */
+	syncTodoBackend(backend: string, phases: TodoPhase[]): void {
+		if (this.#todoClosed) return;
+		this.#todoPending = { backend, phases, sessionId: this.sessionManager.getSessionId() };
+		if (this.#sessionStartEvent) this.#queueTodoBackendCall();
+	}
+
+	/**
+	 * Resolves once the todo backend calls queued so far have settled, or when the `session_shutdown`
+	 * handler budget runs out: a hung backend must not hold exit.
+	 */
+	async todoBackendSettled(): Promise<void> {
+		await awaitDeliveryTurn(this.#todoCalls, performance.now() + handlerTimeoutForEvent("session_shutdown"));
+	}
+
+	/**
+	 * Take no more lists for the todo backend, then wait as {@link todoBackendSettled} does. A list
+	 * still waiting when that wait ends is dropped, so no call starts once `session_shutdown` is out,
+	 * and a call still running is given up: the handler timeout it was raced against would keep a
+	 * host's process alive long after the session is gone.
+	 */
+	async closeTodoBackend(): Promise<void> {
+		// Calls still deciding, or waiting for a late apply, resync now, before the closed flag drops them: a
+		// late write after this can still land, but the shutdown budget allows no longer wait.
+		const resyncs = [...this.#todoResyncs];
+		this.#todoResyncs.clear();
+		for (const resync of resyncs) resync();
+		this.#todoClosed = true;
+		await this.todoBackendSettled();
+		this.#todoPending = undefined;
+		this.#todoGivenUp.abort();
+	}
+
+	/**
+	 * Ask the backend `todo.backend` selects to accept a `todo` call's change. `request.commit`
+	 * runs in the same synchronous step as the checks of the answer. `apply` is not queued behind
+	 * `replace`. `closing` is read here and again at commit: the dispose wrappers await before
+	 * `closeTodoBackend`.
+	 */
+	applyTodoBackend(request: TodoApplyRequest): TodoApplyOutcome | Promise<TodoApplyOutcome> {
+		const owner = this.#sessionStartEvent ? this.getTodoBackends().get(request.backend) : undefined;
+		if (!owner?.definition.apply) {
+			request.commit();
+			return { kind: "committed" };
+		}
+		// A backend that decides still decides while closing, so the call fails; nothing is resent here.
+		if (this.#todoClosed || request.closing())
+			return {
+				kind: "stale",
+				message: `The session is closing; todo backend "${sanitizeDisplayLine(request.backend)}" was not asked${NOTHING_SAVED_SUFFIX}`,
+			};
+		return this.#askTodoBackend(owner.extension, owner.definition, request);
+	}
+
+	async #askTodoBackend(
+		extension: Extension,
+		definition: TodoBackendDefinition,
+		{ backend, change, current, commit, closing, selected, signal }: TodoApplyRequest,
+	): Promise<TodoApplyOutcome> {
+		const sessionId = this.sessionManager.getSessionId();
+		const timeoutMs = Math.min(TODO_APPLY_TIMEOUT_MS, extensionHandlerTimeoutMs);
+		const answered = Promise.withResolvers<void>();
+		// Whatever `apply` wrote is undone by the next list its holder takes, even one equal to the last: at
+		// once if it is still selected, else when it is selected again.
+		const resync = () => {
+			const holders = this.#todoUnsynced.get(definition) ?? new Set<Extension>();
+			this.#todoUnsynced.set(definition, holders.add(extension));
+			const now = selected();
+			if (now !== undefined) this.syncTodoBackend(now, current());
+		};
+		let asked = false;
+		const verdict = await this.#runHandlerWithTimeout<
+			{ type: typeof TODO_APPLY_EVENT; change: TodoBackendChange },
+			| { kind: "accepted" }
+			| { kind: "refused"; message: string }
+			| { kind: "failed"; message: string }
+			| { kind: "timeout" }
+		>(
+			async (event, ctx) => {
+				asked = true;
+				this.#todoResyncs.add(resync);
+				// A throw is an extension error, not a refusal (`onFailure` below makes its message text); a non-text reason is dropped.
+				try {
+					const answer = await definition.apply?.(event.change, ctx);
+					if (!answer?.block) return { kind: "accepted" };
+					return { kind: "refused", message: typeof answer.reason === "string" ? answer.reason : "" };
+				} finally {
+					answered.resolve();
+				}
+			},
+			{ type: TODO_APPLY_EVENT, change: structuredClone(change) },
+			this.createContext(),
+			extension,
+			timeoutMs,
+			(kind, failure) => (kind === "timeout" ? { kind: "timeout" } : { kind: "failed", message: String(failure) }),
+			signal ? AbortSignal.any([signal, this.#todoGivenUp.signal]) : this.#todoGivenUp.signal,
+		);
+		// Why the change can no longer commit, checked in the same synchronous step as the commit.
+		const owner = this.getTodoBackends().get(backend);
+		const staleCause = signal?.aborted
+			? "The call was aborted"
+			: this.#todoClosed || closing()
+				? "The session closed"
+				: this.sessionManager.getSessionId() !== sessionId
+					? "The session changed"
+					: selected() !== backend || owner?.extension !== extension || owner.definition !== definition
+						? "The todo backend changed"
+						: !Bun.deepEquals(current(), change.previous)
+							? "The todo list changed"
+							: undefined;
+		if (verdict?.kind === "accepted" && staleCause === undefined) {
+			this.#todoResyncs.delete(resync);
+			commit();
+			resync();
+			return { kind: "committed" };
+		}
+		const id = sanitizeDisplayLine(backend);
+		let result: { kind: "refused" | "stale"; message: string };
+		switch (verdict?.kind) {
+			case "refused":
+				result = {
+					kind: "refused",
+					message: `Todo backend "${id}" did not accept this change: ${sanitizeDisplayLine(verdict.message) || "no reason given"}`,
+				};
+				break;
+			case "timeout":
+				result = {
+					kind: "stale",
+					message: `Todo backend "${id}" did not answer within ${timeoutMs} ms${NOTHING_SAVED_SUFFIX}`,
+				};
+				break;
+			case "failed":
+				result = {
+					kind: "stale",
+					message: `Todo backend "${id}" failed: ${sanitizeDisplayLine(verdict.message) || "no reason given"}${NOTHING_SAVED_SUFFIX}`,
+				};
+				break;
+			default:
+				// No verdict only after an abort of the call or of the session's wait, both named above.
+				result = {
+					kind: "stale",
+					message: `${staleCause ?? "The call was aborted"} while todo backend "${id}" decided${NOTHING_SAVED_SUFFIX}`,
+				};
+		}
+		// A failed call resyncs once its apply settles, so a late write lands first, and outside the call queue, so
+		// a later commit is not held behind it. One that never answers resyncs when the session closes.
+		if (asked)
+			void answered.promise
+				.then(() => {
+					if (this.#todoResyncs.delete(resync)) resync();
+				})
+				.catch((error: unknown) => logger.warn("Todo backend call failed", { error: String(error) }));
+		return result;
+	}
+
+	#queueTodoBackendCall(): void {
+		if (this.#todoQueued) return;
+		this.#todoQueued = true;
+		this.#todoCalls = this.#todoCalls
+			.then(() => this.#sendTodoList())
+			.catch((error: unknown) => logger.warn("Todo backend call failed", { error: String(error) }));
+	}
+
+	async #sendTodoList(): Promise<void> {
+		this.#todoQueued = false;
+		const pending = this.#todoPending;
+		this.#todoPending = undefined;
+		// A list set before the session changed belongs to the session left behind; the change sets its own.
+		if (!pending || pending.sessionId !== this.sessionManager.getSessionId()) return;
+		const owner = this.getTodoBackends().get(pending.backend);
+		if (!owner) {
+			if (this.#reportedTodoBackend === pending.backend) return;
+			this.#reportedTodoBackend = pending.backend;
+			this.emitError({
+				extensionPath: "<todo.backend>",
+				event: "todo_backend",
+				error: `No enabled extension registers the todo backend "${sanitizeDisplayLine(pending.backend)}"; the todo list is not mirrored.`,
+			});
+			return;
+		}
+		this.#reportedTodoBackend = undefined;
+		const { extension, definition } = owner;
+		this.#reportShadowedTodoBackends(pending.backend, extension);
+		const sent = this.#todoSent;
+		const unsynced = this.#todoUnsynced.get(definition)?.delete(extension) === true;
+		if (
+			!unsynced &&
+			(sent === "none"
+				? pending.phases.length === 0
+				: sent?.extension === extension && sent.definition === definition && Bun.deepEquals(sent.list, pending))
+		)
+			return;
+		this.#todoSent = undefined;
+		const taken = await this.#runHandlerWithTimeout(
+			async (event, ctx) => {
+				await definition.replace(event.phases, ctx);
+				return true;
+			},
+			{ type: "todo_backend", phases: structuredClone(pending.phases) },
+			this.createContext(),
+			extension,
+			extensionHandlerTimeoutMs,
+			undefined,
+			this.#todoGivenUp.signal,
+		);
+		if (taken) this.#todoSent = { list: pending, extension, definition };
+	}
+
+	/** Report, once per id, the extensions whose registration of the selected id loses to `owner`. */
+	#reportShadowedTodoBackends(id: string, owner: Extension): void {
+		if (this.#shadowedTodoBackends.has(id)) return;
+		const shadowed = this.extensions.filter(extension => extension !== owner && extension.todoBackends?.has(id));
+		if (shadowed.length === 0) return;
+		this.#shadowedTodoBackends.add(id);
+		for (const extension of shadowed) {
+			this.emitError({
+				extensionPath: extension.path,
+				event: "todo_backend",
+				error: `This extension's todo backend "${sanitizeDisplayLine(id)}" is ignored: an extension loaded earlier registers the same id.`,
+			});
+		}
+	}
+
 	/**
 	 * Deliver a click on `url` as `link_activate` to the extension that claimed its scheme (the first
 	 * one in load order, when several did). Returns whether an extension owns the link.
@@ -1815,7 +2169,8 @@ export class ExtensionRunner {
 		const event: LinkActivateEvent = { type: "link_activate", url, scheme };
 		const base = this.createContext();
 		const ctx: ExtensionContext =
-			ui && ui !== this.#uiContext ? Object.create(base, { ui: { value: ui }, hasUI: { value: true } }) : base;
+			ui && ui !== this.#uiContext ? Object.create(base, { hasUI: { value: true } }) : base;
+		ctx.ui = this.#uiForOwner(ui ?? this.#uiContext, owner.resolvedPath);
 		for (const handler of handlers) {
 			try {
 				await this.runScoped(() => handler(event, ctx));
@@ -1897,12 +2252,11 @@ export class ExtensionRunner {
 		model?: Model,
 		delegation?: {
 			toolName: string;
+			extensionPath?: string;
 			depth?: number;
 			context?: AgentToolContext;
 			signal?: AbortSignal;
 			onUpdate?: AgentToolUpdateCallback;
-			/** The call this context executes, so dialogs it raises name that call. */
-			toolCallId?: string;
 		},
 		agent: ExtensionAgentIdentity = this.agent,
 	): ExtensionContext {
@@ -1914,16 +2268,26 @@ export class ExtensionRunner {
 			void this.runtime.sendUserMessage(text, options);
 		};
 		const getSessionModes = () => this.#sessionModes;
-		const sessionId = this.promoteToolCall ? this.sessionManager.getSessionId() : undefined;
+		const getSkills = () => this.#skillsView();
+		const backgroundToolCall = this.#asyncJobs?.backgroundToolCall;
+		const sessionId = backgroundToolCall ? this.sessionManager.getSessionId() : undefined;
 		const runner = this;
 		return {
-			ui: this.#uiForCall(delegation?.toolCallId, delegation?.context?.toolCall?.execution),
+			ui: delegation?.extensionPath ? this.#uiForPath(delegation.extensionPath) : this.#uiContext,
 			mode: this.#mode,
 			getContextUsage: () => this.#getContextUsageFn(),
+			getContextBreakdown: () => this.#getContextBreakdownFn(),
 			compact: instructionsOrOptions => this.#compactFn(instructionsOrOptions),
-			getAsyncJobSnapshot: () => this.#getAsyncJobSnapshotFn(),
+			getAsyncJobSnapshot: () => this.#asyncJobs?.getSnapshot() ?? null,
+			cancelAsyncJob: id => this.#asyncJobs?.cancel(id) ?? false,
+			pendingWork: () =>
+				this.#pendingWork?.() ?? {
+					turnRunning: !this.#isIdleFn(),
+					backgroundJobs: 0,
+					earliestWakeup: this.earliestManagedWakeup,
+				},
 			backgroundToolCall: toolCallId =>
-				sessionId === undefined ? undefined : this.promoteToolCall?.(sessionId, toolCallId),
+				sessionId === undefined ? undefined : backgroundToolCall?.(sessionId, toolCallId),
 			hasUI: this.hasUI(),
 			cwd: this.cwd,
 			sessionManager: this.sessionManager,
@@ -1947,11 +2311,19 @@ export class ExtensionRunner {
 			resolvePlanReview: (reviewId, choice, input) => this.#resolvePlanReviewFn(reviewId, choice, input),
 			getPendingPlanReview: () => this.#getPendingPlanReviewFn(),
 			openPlanReview: () => this.#openPlanReviewFn(),
+			resolveToolApproval: (approvalId, answer) => this.approvalBroker.resolve(approvalId, answer),
+			getPendingToolApprovals: () => this.approvalBroker.list(),
 			// Live: a context saved before or across a host rebind sees the current controls.
 			get sessionModes() {
 				return getSessionModes();
 			},
 			getSystemPrompt: () => this.#getSystemPromptFn(),
+			// Live: the session's list after a reload or re-point.
+			get skills() {
+				return getSkills();
+			},
+			hideSkill: name => this.#setSkillHiddenFn(name, true),
+			unhideSkill: name => this.#setSkillHiddenFn(name, false),
 			runEphemeralTurn: runEphemeralTurn
 				? async options => {
 						if (this.#ephemeralTurnBlocker.getStore()) {
@@ -1971,6 +2343,8 @@ export class ExtensionRunner {
 						const onTextDelta = options.onTextDelta;
 						const request = {
 							...options,
+							// Unnamed extension turns still journal their spend.
+							purpose: options.purpose ?? "extension",
 							onTextDelta: onTextDelta
 								? (delta: string) => this.#ephemeralTurnBlocker.exit(() => onTextDelta(delta))
 								: undefined,
@@ -1991,6 +2365,11 @@ export class ExtensionRunner {
 			setTimeout: (callback, ms, ...args) => this.#managedTimers.setTimeout(callback, ms, ...args),
 			clearTimer: timer => this.#managedTimers.clear(timer),
 			addAdditionalContext: delegation?.context?.addAdditionalContext,
+			toolContext: delegation?.context && {
+				ui: delegation.context.ui,
+				hasUI: delegation.context.hasUI,
+				toolCall: delegation.context.toolCall,
+			},
 			invokeTool:
 				delegation !== undefined && this.hasNativeTool(delegation.toolName)
 					? (params, options) =>
@@ -2023,6 +2402,16 @@ export class ExtensionRunner {
 		this.#managedTimers.clearAll();
 	}
 
+	/** Read `ctx.pendingWork()` from the session this runner serves. */
+	bindPendingWork(read: ExtensionContext["pendingWork"]): void {
+		this.#pendingWork = read;
+	}
+
+	/** The earliest deadline of a `ctx.setTimeout` / `ctx.setInterval` timer, or null. */
+	get earliestManagedWakeup(): string | null {
+		return this.#managedTimers.earliestWakeup;
+	}
+
 	/**
 	 * Remove every file write and delete fallback this runner installed into the
 	 * process-wide registries. Called on session shutdown (and before reinstalling
@@ -2033,14 +2422,20 @@ export class ExtensionRunner {
 		for (const dispose of this.#fileFallbackDisposers.splice(0)) dispose();
 	}
 
-	createCommandContext(): ExtensionCommandContext {
+	/** Build the context for a command or shortcut, attributing widgets when it has an extension owner. */
+	createCommandContext(extensionPath?: string): ExtensionCommandContext {
+		const getSkills = () => this.#skillsView();
 		const runner = this;
 		return {
 			...this.createContext(),
-			// The spread snapshots the other context properties, but withdrawal follows abort's binding.
+			// Both capabilities follow the current host binding after a reload.
+			get skills() {
+				return getSkills();
+			},
 			get withdrawQueued() {
 				return runner.#withdrawQueuedFn;
 			},
+			ui: extensionPath ? this.#uiForPath(extensionPath) : this.#uiContext,
 			getContextUsage: () => this.#getContextUsageFn(),
 			waitForIdle: () => this.#waitForIdleFn(),
 			newSession: options => this.#newSessionHandler(options),
@@ -2053,12 +2448,7 @@ export class ExtensionRunner {
 	}
 
 	#isSessionBeforeEvent(event: RunnerEmitEvent): event is SessionBeforeEvent {
-		return (
-			event.type === "session_before_switch" ||
-			event.type === "session_before_branch" ||
-			event.type === "session_before_compact" ||
-			event.type === "session_before_tree"
-		);
+		return SESSION_BEFORE_EVENTS[event.type] === true;
 	}
 	#isSessionShutdownEvent(event: RunnerEmitEvent): event is Extract<RunnerEmitEvent, { type: "session_shutdown" }> {
 		return event.type === "session_shutdown";
@@ -2116,15 +2506,16 @@ export class ExtensionRunner {
 		onFailure?: (kind: "timeout" | "error", message: string) => R,
 		outerSignal?: AbortSignal,
 	): Promise<R | undefined> {
-		// `session_stop` carries its own signal on the event; `tool_call` receives
-		// the outer dispatch signal (loop request or wrapper execute) so an abort
-		// while a handler awaits a human dialog cancels the dialog and settles the
-		// gate without executing the underlying tool. Compose whichever apply.
-		const sessionStopSignal =
-			event.type === "session_stop" && "signal" in event && event.signal instanceof AbortSignal
+		// Releasing events (RELEASING_SIGNAL_EVENTS) carry their own signal;
+		// `tool_call` receives the outer dispatch signal (loop request or wrapper
+		// execute). Either way an abort while a handler awaits a human dialog
+		// cancels the dialog and settles the dispatch even when the handler
+		// ignores the signal.
+		const ownSignal =
+			RELEASING_SIGNAL_EVENTS[event.type] && "signal" in event && event.signal instanceof AbortSignal
 				? event.signal
 				: undefined;
-		const signals = [outerSignal, sessionStopSignal].filter((s): s is AbortSignal => s !== undefined);
+		const signals = [...new Set([outerSignal, ownSignal])].filter((s): s is AbortSignal => s !== undefined);
 		const signal = signals.length === 0 ? undefined : signals.length === 1 ? signals[0] : AbortSignal.any(signals);
 		if (signal?.aborted) return undefined;
 		const startup = this.#prepareStartup(event.type);
@@ -2142,8 +2533,13 @@ export class ExtensionRunner {
 						try {
 							const handlerContext = createHandlerContext(
 								ctx,
+								this.#uiForOwner(ctx.ui, ext.resolvedPath),
 								handlerSignal,
-								event.type === "tool_call" ? budget : undefined,
+								event.type === "tool_call" ||
+									event.type === TODO_APPLY_EVENT ||
+									SESSION_BEFORE_EVENTS[event.type] === true
+									? budget
+									: undefined,
 							);
 							result = await this.#toolRegistrationScope.run(registrationScope, () =>
 								handler(event, handlerContext),
@@ -2203,7 +2599,10 @@ export class ExtensionRunner {
 		const result = await this.#emitTo(this.extensions, event);
 		// Recorded once the broadcast ends: an extension added mid-broadcast is
 		// reached by the live iteration, one added later gets the replay.
-		if (event.type === "session_start") this.#sessionStartEvent = event;
+		if (event.type === "session_start") {
+			this.#sessionStartEvent = event;
+			if (this.#todoPending && !this.#todoClosed) this.#queueTodoBackendCall();
+		}
 		return result;
 	}
 
@@ -2248,13 +2647,17 @@ export class ExtensionRunner {
 		}
 
 		const timeoutMs = handlerTimeoutForEvent(event.type);
+		const signal =
+			RELEASING_SIGNAL_EVENTS[event.type] && "signal" in event && event.signal instanceof AbortSignal
+				? event.signal
+				: undefined;
 		const turns = this.#reserveDeliveryTurns(extensions, event.type, timeoutMs);
 		try {
 			for (const ext of extensions) {
 				const handlers = ext.handlers.get(event.type);
 				if (!handlers || handlers.length === 0) continue;
 				const turn = turns?.get(ext);
-				if (turn?.ready && !(await awaitDeliveryTurn(turn.ready, turn.deadline))) {
+				if (turn?.ready && !(await awaitDeliveryTurn(turn.ready, turn.deadline, signal)) && !signal?.aborted) {
 					logger.warn("Extension still handling an earlier event; delivering out of order", {
 						extensionPath: ext.path,
 						event: event.type,
@@ -2264,7 +2667,17 @@ export class ExtensionRunner {
 				ctx ??= this.createContext();
 
 				for (const handler of handlers) {
-					const handlerResult = await this.#runHandlerWithTimeout(handler, event, ctx, ext, timeoutMs);
+					// `signal` was read before any handler ran: one that deletes or replaces `event.signal`
+					// cannot stop later handlers from releasing on the original.
+					const handlerResult = await this.#runHandlerWithTimeout(
+						handler,
+						event,
+						ctx,
+						ext,
+						timeoutMs,
+						undefined,
+						signal,
+					);
 
 					if (this.#isSessionBeforeEvent(event) && handlerResult) {
 						result = handlerResult as SessionBeforeEventResult;
@@ -2274,7 +2687,22 @@ export class ExtensionRunner {
 					}
 
 					if (event.type === "session.compacting" && handlerResult) {
-						result = handlerResult as SessionCompactingResult;
+						const next = handlerResult as SessionCompactingResult;
+						const prior = result as SessionCompactingResult | undefined;
+						// context: concatenated in handler order. prompt: last handler that sets it wins.
+						// preserveData: shallow-merged by key, later handlers win on a colliding key.
+						const context =
+							prior?.context || next.context ? [...(prior?.context ?? []), ...(next.context ?? [])] : undefined;
+						const prompt = next.prompt ?? prior?.prompt;
+						result = {
+							...prior,
+							...next,
+							...(context ? { context } : {}),
+							...(prompt !== undefined ? { prompt } : {}),
+							...(prior?.preserveData || next.preserveData
+								? { preserveData: { ...prior?.preserveData, ...next.preserveData } }
+								: {}),
+						};
 					}
 
 					if (event.type === "session_stop" && handlerResult && !runEveryHandler) {
@@ -2365,10 +2793,8 @@ export class ExtensionRunner {
 	 *
 	 * Handlers see a structured clone, but the result is rebuilt from the
 	 * original blocks: unchanged blocks keep their identity and symbol-keyed
-	 * provider markers (e.g. `kCursorExecResolved`, which a copy drops and
-	 * without which agent-loop re-runs Cursor-settled tool calls). The copies
-	 * and comparisons reach any depth: a tool call's arguments are any JSON,
-	 * as deep as a transcript line holds.
+	 * provider markers (e.g. `kCursorExecResolved`, which `structuredClone`
+	 * drops and without which agent-loop re-runs Cursor-settled tool calls).
 	 */
 	async emitAssistantMessage(
 		message: AssistantMessage,
@@ -2423,11 +2849,11 @@ export class ExtensionRunner {
 					replacement.some((block, index) => {
 						const previous = expected[index];
 						if (!block || typeof block !== "object" || block.type !== previous?.type) return true;
-						if (block.type !== "text") return !jsonDeepEquals(block, previous);
+						if (block.type !== "text") return !deepEqualsAnyDepth(block, previous);
 						return (
 							typeof block.text !== "string" ||
 							previous?.type !== "text" ||
-							!jsonDeepEquals(textMetadata(block), textMetadata(previous))
+							!deepEqualsAnyDepth(textMetadata(block), textMetadata(previous))
 						);
 					})
 				) {
@@ -2608,6 +3034,7 @@ export class ExtensionRunner {
 	async emitResourcesDiscover(
 		cwd: string,
 		reason: ResourcesDiscoverEvent["reason"],
+		extensions: readonly Extension[] = this.extensions,
 	): Promise<{
 		skillPaths: Array<{ path: string; extensionPath: string }>;
 		promptPaths: Array<{ path: string; extensionPath: string }>;
@@ -2649,7 +3076,7 @@ export class ExtensionRunner {
 			return strings;
 		};
 
-		for (const ext of this.extensions) {
+		for (const ext of extensions) {
 			const handlers = ext.handlers.get("resources_discover");
 			if (!handlers || handlers.length === 0) continue;
 
@@ -2703,8 +3130,8 @@ export class ExtensionRunner {
 					| InputEventResult
 					| undefined;
 				if (result?.handled) return result;
-				if (result?.text !== undefined) currentText = result.text;
-				if (result?.images !== undefined) currentImages = result.images;
+				if (typeof result?.text === "string") currentText = result.text;
+				if (Array.isArray(result?.images)) currentImages = result.images;
 			}
 		}
 		const transformed: InputEventResult = {};
@@ -2769,7 +3196,14 @@ export class ExtensionRunner {
 						setContextHistoryIndex(message, historyIndex);
 						if (!jsonDeepEquals(message, previousMessage)) clearContextHistoryIndex(message);
 					}
-					currentMessages = nextMessages;
+					// Dropped after pairing, so a dropped entry does not shift later ones off their history slot.
+					currentMessages = dropMalformedContextMessages(nextMessages, count =>
+						this.emitError({
+							extensionPath: ext.path,
+							event: "context",
+							error: `context handler returned ${count} message(s) without valid content; they were not sent`,
+						}),
+					);
 				}
 			}
 		}
@@ -2781,13 +3215,38 @@ export class ExtensionRunner {
 			const unchanged = historyMessage !== undefined && jsonDeepEquals(message, historyMessage);
 			clearContextHistoryIndex(message);
 			if (historyMessage) clearContextHistoryIndex(historyMessage);
-			if (!unchanged) markPerCallContextMessage(message);
+			if (unchanged) {
+				this.#contextProjections.set(historyMessage, null);
+				continue;
+			}
+			if (!historyMessage || !this.#isRepeatedProjection(historyMessage, message)) {
+				markPerCallContextMessage(message);
+			}
 		}
 		for (const message of messages) clearContextHistoryIndex(message);
 		// An aborted handler is skipped and its input kept unchanged. Never hand that
 		// untransformed (possibly unredacted) context back to a caller as if every hook ran.
 		signal?.throwIfAborted();
 		return currentMessages;
+	}
+
+	/**
+	 * Whether a hook-rewritten history message carries the same bytes it carried
+	 * on the previous pass. A first sighting counts as repeated: the message is
+	 * new to the tail, and treating it as volatile would keep the rolling
+	 * Anthropic breakpoint off every message a tool loop appends. A projection
+	 * that later differs is marked per-call from then on, call by call.
+	 */
+	#isRepeatedProjection(historyMessage: AgentMessage, message: AgentMessage): boolean {
+		let projection: number | bigint;
+		try {
+			projection = Bun.hash(JSON.stringify(message));
+		} catch {
+			return false;
+		}
+		const previous = this.#contextProjections.get(historyMessage);
+		this.#contextProjections.set(historyMessage, projection);
+		return previous === undefined || previous === projection;
 	}
 
 	/** Runs request payload hooks with the model used for that provider request. */

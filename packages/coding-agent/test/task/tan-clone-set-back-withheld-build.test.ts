@@ -12,6 +12,7 @@ import { type CreateAgentSessionOptions, createAgentSession } from "@oh-my-pi/pi
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import pragmaticPersonality from "../../src/prompts/system/personalities/pragmatic.md" with { type: "text" };
 import {
 	createInMemoryAuthStorage,
 	personalityOverlay,
@@ -28,7 +29,7 @@ import {
 } from "../helpers/anthropic-gateway";
 
 /** The first line the `pragmatic` personality renders into the system prompt. */
-const PRAGMATIC_TEXT = "Pragmatic, effective senior engineer.";
+const PRAGMATIC_TEXT = pragmaticPersonality.split("\n", 1)[0] ?? "";
 
 const MINUTE_MS = 60_000;
 

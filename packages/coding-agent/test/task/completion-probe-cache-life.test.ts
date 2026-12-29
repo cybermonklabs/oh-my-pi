@@ -2,6 +2,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "bun:te
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { Agent, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
+import { invalidateMessageCache } from "@oh-my-pi/pi-agent-core/compaction";
 import type { AssistantMessage, Message, Model, Usage } from "@oh-my-pi/pi-ai";
 import { NO_AUTH_SENTINEL } from "@oh-my-pi/pi-ai/auth-retry";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
@@ -132,7 +133,10 @@ describe("completion probe and the agent's prompt cache", () => {
 	});
 
 	afterAll(() => authStorage.close());
-	afterEach(() => vi.useRealTimers());
+	afterEach(() => {
+		vi.useRealTimers();
+		vi.restoreAllMocks();
+	});
 
 	/**
 	 * Starts a probe on a streaming session whose last request is `lastReply`, then advances the clock to each
@@ -185,7 +189,9 @@ describe("completion probe and the agent's prompt cache", () => {
 		} finally {
 			controller.abort();
 			session.agent.state.isStreaming = false;
+			vi.useRealTimers();
 			await session.dispose();
+			await sessionManager.close();
 		}
 		return counts;
 	}
@@ -275,8 +281,43 @@ describe("completion probe and the agent's prompt cache", () => {
 	});
 
 	it.each([
+		{ name: "text", content: [{ type: "text", text: LARGE_TOOL_OUTPUT }], probes: 0 },
+		{ name: "unsigned Claude thinking", content: [{ type: "thinking", thinking: LARGE_TOOL_OUTPUT }], probes: 1 },
+		{
+			name: "signed thinking",
+			content: [{ type: "thinking", thinking: LARGE_TOOL_OUTPUT, thinkingSignature: "signature" }],
+			probes: 0,
+		},
+		{
+			name: "tool-call arguments",
+			content: [{ type: "toolCall", id: "streaming-call", name: "write", arguments: { input: LARGE_TOOL_OUTPUT } }],
+			probes: 1,
+		},
+	] satisfies { name: string; content: AssistantMessage["content"]; probes: number }[])(
+		"counts only the streaming blocks the side request preserves: $name",
+		async ({ content, probes }) => {
+			const counts = await probesSent(declared, usage({ cacheWrite: 40_000, cttl: { ephemeral5m: 40_000 } }), [2], {
+				prepare: session => {
+					session.agent.state.streamMessage = { ...reply(declared, usage({})), content };
+				},
+			});
+			expect(counts).toEqual([probes]);
+		},
+	);
+
+	it.each([
 		{ name: "nothing", change: () => {}, probes: [1] },
 		{ name: "its tools", change: (session: AgentSession) => session.agent.setTools([LOOKUP_TOOL]), probes: [0] },
+		{
+			name: "its history in place",
+			change: (session: AgentSession) => {
+				const message = session.messages[0];
+				if (message?.role !== "user") throw new Error("Expected the task prompt");
+				message.content = "Rewritten task";
+				invalidateMessageCache(message);
+			},
+			probes: [0],
+		},
 		{
 			name: "its thinking level",
 			before: (session: AgentSession) => session.setThinkingLevel(ThinkingLevel.Low),
@@ -301,6 +342,7 @@ describe("completion probe and the agent's prompt cache", () => {
 
 	it.each([
 		{ beforeEnd: 31, probes: [1] },
+		{ beforeEnd: 30, probes: [0] },
 		{ beforeEnd: 29, probes: [0] },
 	])("a probe due $beforeEnd s before the entry ends gives probes $probes", async ({ beforeEnd, probes }) => {
 		// A probe still waits for its provider slot and builds its request after the check: none goes out in the

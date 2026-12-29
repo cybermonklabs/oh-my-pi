@@ -46,7 +46,8 @@ const MODELS_YML = `providers:
 const TURNS = 200;
 const FACT = "HISTORY-FACT";
 const PROMPT = "Go on with the proof";
-const HANDOFF_DOCUMENT = "Handoff: the proof is half done; the next lemma is the bound.";
+// A handoff document needs its `## Goal` section: one without it is rejected and maintenance tries the next method.
+const HANDOFF_DOCUMENT = "## Goal\nHandoff: the proof is half done; the next lemma is the bound.";
 
 /** `turns` GPT turns of plain history, about 90k tokens: over a 64k window, far under a 922k one. */
 function seedHistory(sessionManager: SessionManager, gpt: Model): void {

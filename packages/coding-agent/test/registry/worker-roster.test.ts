@@ -254,7 +254,7 @@ describe("a subagent worker's roster", () => {
 			const workerStorage = new FileSessionStorage();
 			const workerHit = await lookOnceMore(worker, () => settledRosterRevision(worker, root, workerStorage), {
 				sessionFile: root,
-				verifyDirectories: true,
+				reuse: "verified",
 			});
 			const workerState = { revision: settledRosterRevision(main, root), listings: listings.count() };
 			expect((await router.resolve(url, context)).content).toBe("foreign output");
@@ -279,7 +279,7 @@ describe("a subagent worker's roster", () => {
 		const workerFile = await writeTranscript(rootDir, "Worker", tempDir.path());
 		class OtherStorage extends FileSessionStorage {}
 		const original = new FileSessionStorage();
-		await ensurePersistedRoster(main, root, original, true);
+		await ensurePersistedRoster(main, root, original, "verified");
 		expect(main.get("Worker")?.sessionFile).toBe(workerFile);
 
 		const revision = settledRosterRevision(main, root);
@@ -289,9 +289,32 @@ describe("a subagent worker's roster", () => {
 		const isolated = new MemorySessionStorage();
 		expect(settledRosterRevision(main, root, isolated)).toBeUndefined();
 		isolated.writeTextSync(root, await original.readText(root));
-		await ensurePersistedRoster(main, root, isolated, true);
+		await ensurePersistedRoster(main, root, isolated, "verified");
 		expect(settledRosterRevision(main, root)).not.toBe(revision);
 	});
+
+	it("keeps main's settled roster after a worker reports a writer that stopped in another tree, by its path", async () => {
+		using tempDir = TempDir.createSync("@omp-worker-roster-report-path-");
+		const dir = tempDir.path();
+		const rootFile = await writeTranscript(dir, "root", dir);
+		const otherTree = tempDir.join("other");
+		const file = await writeTranscript(otherTree, "Lane", dir);
+		const calls: string[] = [];
+		using _worker = workerProxyOf(main, calls);
+		await ensurePersistedRoster(main, rootFile);
+		const revision = settledRosterRevision(main, rootFile);
+		expect(revision).toBeDefined();
+
+		const manager = await SessionManager.open(file, otherTree, new FileSessionStorage(), {
+			suppressBreadcrumb: true,
+			throwIfMissing: true,
+		});
+		manager.claimForWriting();
+		await manager.close();
+		expect(calls.filter(method => method === "rosterWriterChanged").length).toBe(1);
+		// The report names the journal, outside the root's tree: the roster stays settled.
+		expect(settledRosterRevision(main, rootFile)).toBe(revision);
+	}, 30_000);
 
 	it("reports each journal writer that stops on a worker to the main thread before the release returns", async () => {
 		using tempDir = TempDir.createSync("@omp-worker-roster-report-");

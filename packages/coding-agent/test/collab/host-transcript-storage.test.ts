@@ -6,15 +6,11 @@
  * an error instead of the transcript's bytes.
  */
 import { SQL } from "bun";
-import { afterAll, afterEach, beforeAll, describe, expect, it } from "bun:test";
+import { afterAll, afterEach, beforeAll, describe, expect, it, spyOn } from "bun:test";
+import * as fs from "node:fs/promises";
 import { FETCH_TRANSCRIPT_FROM_BYTE_REFUSAL, importRoomKey } from "@oh-my-pi/pi-coding-agent/collab/crypto";
-import { CollabHost } from "@oh-my-pi/pi-coding-agent/collab/host";
-import {
-	COLLAB_PROTO,
-	type CollabFrame,
-	parseCollabLink,
-	TRANSCRIPT_READ_CAP,
-} from "@oh-my-pi/pi-coding-agent/collab/protocol";
+import { CollabHost, TRANSCRIPT_READ_CAP } from "@oh-my-pi/pi-coding-agent/collab/host";
+import { COLLAB_PROTO, type CollabFrame, parseCollabLink } from "@oh-my-pi/pi-coding-agent/collab/protocol";
 import { CollabSocket } from "@oh-my-pi/pi-coding-agent/collab/relay-client";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
@@ -54,6 +50,7 @@ function makeHostContext(): InteractiveModeContext {
 		sessionManager: {
 			getStorage: () => hostStorage,
 			getSessionId: () => "sess-transcript-storage",
+			getSessionFile: () => "/tmp/sess-transcript-storage.jsonl",
 			getCwd: () => "/tmp",
 			snapshotForReplication: () => ({
 				header: {
@@ -80,10 +77,8 @@ function makeHostContext(): InteractiveModeContext {
 		eventBus: undefined,
 		statusLine: {
 			setCollabStatus: () => {},
-			invalidate: () => {},
-			getCachedContextBreakdown: () => ({ usedTokens: 0, contextWindow: 0 }),
+			facts: () => ({ context: { tokens: 0, window: 0, percent: null } }),
 		},
-		ui: { requestRender: () => {} },
 		showStatus: () => {},
 		collabHost: undefined,
 	} as unknown as InteractiveModeContext;
@@ -158,6 +153,13 @@ describe("collab host transcript fetch storage", () => {
 		const id = `Sub-${kind}-${crypto.randomUUID()}`;
 		const sessionFile = dir.join("main", `${id}.jsonl`);
 		await storage.writeText(sessionFile, text);
+		const file: Record<string, string> = {};
+		if (kind === "file") {
+			const stat = await fs.stat(sessionFile, { bigint: true });
+			for (const field of ["dev", "ino", "birthtimeNs"] as const) {
+				if (stat[field] > 0n) file[field] = String(stat[field]);
+			}
+		}
 		const registry = AgentRegistry.global();
 		const ref = registry.register({ id, displayName: id, kind: "sub", session: null, sessionFile });
 		cleanups.push(() => {
@@ -168,27 +170,41 @@ describe("collab host transcript fetch storage", () => {
 		const welcome = await guest.nextFrame();
 		if (welcome.t !== "welcome") throw new Error(`expected welcome, got ${welcome.t}`);
 		let reqId = 0;
-		// A peer may send any JSON as the offset; the wire type admits only a number, so the frame goes out cast.
-		return async (fromByte: number | string) => {
-			guest.socket.send({ t: "fetch-transcript", reqId: ++reqId, agentId: id, fromByte } as unknown as CollabFrame);
-			const reply = await guest.nextFrame();
-			if (reply.t !== "transcript") throw new Error(`expected transcript, got ${reply.t}`);
-			return reply;
+		return {
+			file,
+			async fetchPage(fromByte: number | string) {
+				guest.socket.send({
+					t: "fetch-transcript",
+					reqId: ++reqId,
+					agentId: id,
+					fromByte,
+				} as unknown as CollabFrame);
+				const reply = await guest.nextFrame();
+				if (reply.t !== "transcript") throw new Error(`expected transcript, got ${reply.t}`);
+				return reply;
+			},
 		};
 	}
 
 	for (const kind of ["file", "sql"] as const) {
 		it(`serves the bytes of a transcript held by ${kind} storage`, async () => {
 			const text = `${JSON.stringify({ type: "session", id: "sub", cwd: "/tmp" })}\n${JSON.stringify({ type: "message", content: "héllo 😀" })}\n`;
-			const fetchPage = await serve(kind, text);
+			const { fetchPage, file } = await serve(kind, text);
 
-			expect(await fetchPage(0)).toEqual({ t: "transcript", reqId: 1, text, newSize: Buffer.byteLength(text) });
+			expect(await fetchPage(0)).toEqual({
+				t: "transcript",
+				reqId: 1,
+				text,
+				newSize: Buffer.byteLength(text),
+				file,
+			});
 			// A guest caught up to the end gets nothing new and the size it already has.
 			expect(await fetchPage(Buffer.byteLength(text))).toEqual({
 				t: "transcript",
 				reqId: 2,
 				text: "",
 				newSize: Buffer.byteLength(text),
+				file,
 			});
 		});
 
@@ -197,7 +213,7 @@ describe("collab host transcript fetch storage", () => {
 			// three bytes into a character.
 			const line = `${JSON.stringify({ type: "message", content: "😀".repeat(4_000) })}\n`;
 			const text = line.repeat(Math.ceil((TRANSCRIPT_READ_CAP * 1.5) / Buffer.byteLength(line)));
-			const fetchPage = await serve(kind, text);
+			const { fetchPage } = await serve(kind, text);
 
 			const first = await fetchPage(0);
 			expect(first.error).toBeUndefined();
@@ -215,22 +231,32 @@ describe("collab host transcript fetch storage", () => {
 	it("answers a fetch-transcript whose fromByte is not a safe integer with an error at once, reading nothing, then serves the next", async () => {
 		const text = `${JSON.stringify({ type: "session", id: "sub", cwd: "/tmp" })}\n`;
 		const storage = new CountingFileStorage();
-		const fetchPage = await serve("file", text, storage);
-		const refusals = [await fetchPage(1.5), await fetchPage(Number.NaN)];
-		const readsAfterRefusals = storage.reads;
-
-		expect({ refusals, readsAfterRefusals, next: await fetchPage(0), reads: storage.reads }).toEqual({
-			refusals: [1, 2].map(reqId => ({
-				t: "transcript",
-				reqId,
-				text: "",
-				newSize: 0,
-				error: FETCH_TRANSCRIPT_FROM_BYTE_REFUSAL,
-			})),
-			readsAfterRefusals: 0,
-			next: { t: "transcript", reqId: 3, text, newSize: Buffer.byteLength(text) },
-			reads: 1,
+		const { fetchPage, file } = await serve("file", text, storage);
+		let fileOpens = 0;
+		const realOpen = fs.open.bind(fs);
+		const spy = spyOn(fs, "open").mockImplementation((...args) => {
+			fileOpens++;
+			return realOpen(...args);
 		});
+		try {
+			const refusals = [await fetchPage(1.5), await fetchPage(Number.NaN)];
+			const readsAfterRefusals = storage.reads + fileOpens;
+
+			expect({ refusals, readsAfterRefusals, next: await fetchPage(0), reads: storage.reads + fileOpens }).toEqual({
+				refusals: [1, 2].map(reqId => ({
+					t: "transcript",
+					reqId,
+					text: "",
+					newSize: 0,
+					error: FETCH_TRANSCRIPT_FROM_BYTE_REFUSAL,
+				})),
+				readsAfterRefusals: 0,
+				next: { t: "transcript", reqId: 3, text, newSize: Buffer.byteLength(text), file },
+				reads: 1,
+			});
+		} finally {
+			spy.mockRestore();
+		}
 	}, 5_000);
 
 	// If this regresses, the host's refusal echoes the offset a peer sent, so a guest makes it send back as much as
@@ -238,22 +264,32 @@ describe("collab host transcript fetch storage", () => {
 	it("answers a fetch-transcript whose fromByte is a long string with the fixed short reason, reading nothing, then serves the next", async () => {
 		const text = `${JSON.stringify({ type: "session", id: "sub", cwd: "/tmp" })}\n`;
 		const storage = new CountingFileStorage();
-		const fetchPage = await serve("file", text, storage);
-		const refusal = await fetchPage("x".repeat(256 * 1024));
-		const readsAfterRefusal = storage.reads;
-
-		expect({
-			refusal,
-			short: JSON.stringify(refusal).length < 256,
-			readsAfterRefusal,
-			next: await fetchPage(0),
-			reads: storage.reads,
-		}).toEqual({
-			refusal: { t: "transcript", reqId: 1, text: "", newSize: 0, error: FETCH_TRANSCRIPT_FROM_BYTE_REFUSAL },
-			short: true,
-			readsAfterRefusal: 0,
-			next: { t: "transcript", reqId: 2, text, newSize: Buffer.byteLength(text) },
-			reads: 1,
+		const { fetchPage, file } = await serve("file", text, storage);
+		let fileOpens = 0;
+		const realOpen = fs.open.bind(fs);
+		const spy = spyOn(fs, "open").mockImplementation((...args) => {
+			fileOpens++;
+			return realOpen(...args);
 		});
+		try {
+			const refusal = await fetchPage("x".repeat(256 * 1024));
+			const readsAfterRefusal = storage.reads + fileOpens;
+
+			expect({
+				refusal,
+				short: JSON.stringify(refusal).length < 256,
+				readsAfterRefusal,
+				next: await fetchPage(0),
+				reads: storage.reads + fileOpens,
+			}).toEqual({
+				refusal: { t: "transcript", reqId: 1, text: "", newSize: 0, error: FETCH_TRANSCRIPT_FROM_BYTE_REFUSAL },
+				short: true,
+				readsAfterRefusal: 0,
+				next: { t: "transcript", reqId: 2, text, newSize: Buffer.byteLength(text), file },
+				reads: 1,
+			});
+		} finally {
+			spy.mockRestore();
+		}
 	}, 5_000);
 });

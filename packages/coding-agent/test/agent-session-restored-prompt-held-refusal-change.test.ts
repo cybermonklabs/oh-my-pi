@@ -1,5 +1,5 @@
 /**
- * A process suspended an extension under a bound prompt, and the held rebuild took its tool, an `xd://` device, off
+ * A process suspended an extension under a bound prompt, and the held rebuild took its tool, a tool command, off
  * the prompt; it then resumed the extension, held again, and the settings notice told the model that the tool comes
  * with the rebuild. The process exits before that rebuild. A process that resumes the session with the extension
  * enabled keeps the stored prompt, and suspends the extension again: that change is held on the kept prompt, its
@@ -33,7 +33,7 @@ const LONG_ENTRIES = "providers:\n  cacheRetention: long\n";
 /** {@link LONG_ENTRIES} with the extension below disabled. */
 const GUARD_DISABLED = `${LONG_ENTRIES}disabledExtensions:\n  - extension-module:guard\n`;
 
-/** A project extension with one tool of its own, mounted as an `xd://` device. */
+/** A project extension with one tool of its own, mounted as a tool command. */
 const GUARD_EXTENSION = `export default function (pi) {
 	const { Type } = pi.typebox;
 	pi.registerTool({
@@ -76,7 +76,7 @@ describe("a call refused by a held rebuild started on a kept restored prompt", (
 		const settings = await Settings.loadIsolated({ cwd: dir.path(), agentDir: dir.path(), configFiles: [overlay] });
 		const { requests, restore } = mockGatewayFetch(turn =>
 			turn === callAt
-				? toolCallAnswer(turn, "write", { path: "xd://guard_audit", content: "{}" }, { cacheWriteTokens: 100 })
+				? toolCallAnswer(turn, "bash", { command: "guard_audit" }, { cacheWriteTokens: 100 })
 				: answer(turn, { cacheWriteTokens: 100 }),
 		);
 		const authStorage = createInMemoryAuthStorage();
@@ -94,8 +94,8 @@ describe("a call refused by a held rebuild started on a kept restored prompt", (
 			modelRegistry,
 			settings,
 			model,
-			// `write` selected: without the extension's device it would otherwise leave the tool definitions.
-			toolNames: ["read", "write"],
+			// `bash` selected: it carries the extension's command; without it the tool would leave the tool definitions.
+			toolNames: ["read", "bash"],
 			contextFiles: [],
 			skills: [],
 		});

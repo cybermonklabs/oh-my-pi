@@ -22,7 +22,7 @@
 - `packages/natives/scripts/gen-enums.ts`
 - `packages/natives/scripts/gen-npm-packages.ts`
 - `scripts/bazel-natives.ts`
-- `crates/pi-natives/src/lib.rs` and its modules
+- `crates/natives/src/lib.rs` and its modules
 
 ## Package entrypoints
 
@@ -31,12 +31,12 @@ The package exports five entrypoints:
 | Import                           | Runtime               | Types                   | Load behavior                                                                           |
 | -------------------------------- | --------------------- | ----------------------- | --------------------------------------------------------------------------------------- |
 | `@oh-my-pi/pi-natives`           | `native/index.js`     | `native/index.d.ts`     | Loads the addon immediately, then binds every generated class/function and enum object. |
-| `@oh-my-pi/pi-natives/desktop`   | `native/desktop.js`   | `native/desktop.d.ts`   | Exposes `createDesktopSession(options)` and defers addon loading until it is called.    |
+| `@oh-my-pi/pi-natives/desktop`   | `native/desktop.js`   | `native/desktop.d.ts`   | Exposes `createDesktopSession(options)`, `desktopEscapeStops(key)`, `forgetDesktopEscapeStops(key)`, `closeDesktopEventTaps()`, and `desktopWindowRoster()`; addon loading is deferred until invocation. |
 | `@oh-my-pi/pi-natives/clipboard` | `native/clipboard.js` | `native/clipboard.d.ts` | Exposes lazy `copyToClipboard` and `readImageFromClipboard` wrappers.                   |
 
 The other lazy entrypoints are `@oh-my-pi/pi-natives/path` (`native/path.js` / `path.d.ts`) and `@oh-my-pi/pi-natives/vcs` (`native/vcs.js` / `vcs.d.ts`). The path wrapper loads only for Windows path operations and returns its input unchanged elsewhere. The VCS wrapper memoizes bindings on its first native-backed operation; its error predicates and watch helper can be imported without loading the addon.
 
-There is no `packages/natives/src` wrapper layer. Most root exports bind N-API values directly; `DesktopSession` passes through `desktop-adapter.js`, which adapts older capture/execute/close addons and leaves current classes unchanged. The lazy subpaths defer loading until native functionality is needed.
+There is no `packages/natives/src` wrapper layer. Most root exports bind N-API values directly; `DesktopSession` passes through `desktop-adapter.js`, which returns current classes unchanged and otherwise substitutes an `UnsupportedDesktopSession` class that throws on construction. Outdated-addon errors are therefore deferred until `new DesktopSession()`, without legacy ABI emulation, so non-desktop root imports remain usable. The lazy subpaths defer loading until native functionality is needed.
 
 Current root capabilities include:
 
@@ -57,13 +57,9 @@ Current root capabilities include:
 - `win32-x64`
 - `win32-arm64`
 
-x64 builds have `modern` (x86-64-v3/AVX2) and `baseline` (x86-64-v2) variants. `PI_NATIVE_VARIANT=modern|baseline` overrides automatic detection. Automatic detection reads `/proc/cpuinfo` on Linux, calls `sysctl` on macOS, or uses `IsProcessorFeaturePresent(40)` through Bun FFI on Windows, falling back to PowerShell when FFI is unavailable. Its result is inherited by subsequent workers and child processes through the private `__PI_NATIVE_VARIANT_CACHE` environment entry. Non-x64 builds use an unsuffixed filename.
+Every platform ships one addon named `pi_natives.<platform>-<arch>.node`. x64 addons are built for the x86-64-v2 floor; hot paths pick AVX2 and newer extensions at runtime through CPU-feature detection inside the Rust code. The linux-x64 release binary alone also embeds `pi_natives.linux-x64-modern.node`, built for x86-64-v3, and loads it where `/proc/cpuinfo` lists `avx2` ([CPU variant of the linux-x64 binary](natives-addon-loader-runtime.md#cpu-variant-of-the-linux-x64-binary)).
 
-Filename fallback is:
-
-- modern x64: `-modern.node`, then `-baseline.node`, then unsuffixed `.node`;
-- baseline x64: `-baseline.node`, then unsuffixed `.node`;
-- non-x64: unsuffixed `.node` only.
+Workspace loads, package installs and Windows staging probe only `pi_natives.<platform>-<arch>.node`.
 
 The published core package contains loader JS, declarations, and metadata but no `.node` files. Release publishing generates `@oh-my-pi/pi-natives-<platform>-<arch>` optional-dependency leaf packages and injects them at the same version into the core manifest. `LEAF_TARGETS` in `gen-npm-packages.ts` is the authoritative publish target list. Each leaf's `package.json` records its addons (`nativeAddons`): each one's size and SHA-256 and the set's digest, computed when the leaf is generated.
 
@@ -73,9 +69,9 @@ For a normal installed package, the platform leaf is probed before the core pack
 
 Compiled mode is detected by a populated embedded manifest, `PI_COMPILED`, or a Bun embedded marker in `import.meta.url`. It probes the versioned cache and legacy user-data directory before package/executable locations. `getNativesDir()` (`@oh-my-pi/pi-natives/natives-dir`, shared with pi-utils) names the natives directory; [The natives directory](natives-addon-loader-runtime.md#the-natives-directory) has the rule.
 
-A populated manifest references one `<addon>.node.zst` zstd frame per embedded variant, with each addon's SHA-256 and a `digest` of the set, both computed when the binary is built. Extraction accepts only basename manifest filenames and decompresses missing or wrong-sized files into `<getNativesDir()>/<version>-<first 12 hex digits of digest>`, checking each file's size and SHA-256, and writes each through a temporary file synced before its rename, then syncs the directory where the platform allows. That directory belongs to one build: every build of a release carries the same version, so a build must never read a file another build extracted, and two builds run in turn each keep their own copy. On Windows `node_modules` installs, the loader instead stages the leaf package's addons in `<getNativesDir()>/<version>-<first 12 hex digits of the leaf's digest>`, checked and written the same way, so a running process does not lock the copy Bun must replace during an update; a leaf that records no addons is loaded where it is installed.
+A populated manifest references one `<addon>.node.zst` frame and its build-time SHA-256, and in the linux-x64 release a second, `modern`, for the x86-64-v3 addon. Extraction accepts only a basename filename, verifies decompressed size and SHA-256, and durably publishes into `<getNativesDir()>/<version>/embedded-<sha256>/`. Same-size builds of one release therefore never share an extracted file. Windows `node_modules` installs instead stage the leaf's addon into `<version>-<first 12 hex digits of its build-time digest>`, with the same checks and durable writes, leaving the package-manager copy unlocked. A leaf without valid addon records loads in place.
 
-After an addon loads successfully, the loader best-effort removes the `<major.minor.patch>` and `<major.minor.patch>-<digest prefix>` cache directories whose modification time is more than a day old, whatever their version, except its own. Every start refreshes the timestamp of the directory it loads from, so a build in use, and a directory a concurrent start is populating, keep theirs: cleanup renames a stale directory to a private name, checks its time again, and renames it back when a start marked it meanwhile. `grammars`, prerelease, other names, and files remain.
+After a successful load, the main thread best-effort removes caches idle for a day, regardless of version, while preserving its own directory, recent or in-use copies, grammars, prerelease/non-cache names and ordinary files. Cleanup claims directories by rename and rechecks activity and kernel holders before deletion. A start whose own candidate disappears during a claim restores and retries it once. Complete cached addons also load when their cache is read-only.
 
 ## Load validation and runtime initialization
 
@@ -87,20 +83,20 @@ Set `PI_DEBUG_STARTUP` to emit synchronous `[startup]` markers to stderr around 
 
 ## Rust module ownership
 
-`crates/pi-natives/src/lib.rs` registers the current modules:
+`crates/natives/src/lib.rs` registers the current modules:
 
-- platform/runtime: `appearance`, `clipboard`, `crash_handler`, `desktop`, `devicecheck`, `file_lock`, `oauth_callback`, `power`, `prof`, `ps`, `pty`, `shell`, `spelling`, `tty_writer`, `vcs`;
+- platform/runtime: `appearance`, `clipboard`, `crash_handler`, `desktop`, `devicecheck`, `file_lock`, `oauth_callback`, `power`, `prof`, `ps`, `pty`, `shell`, `spelling`, `vcs`;
 - media/live/model: `applefm`, `audio`, `live`, `predict`, `sixel`, `snapcompact`, `svg`;
 - code/data: `ast`, `block`, `diff`, `edit`, `fd`, `glob`, `grep`, `highlight`, `html`, `keys`, `mermaid`, `pdf`, `summary`, `text`, `tokens`, `utok`, `vectors`, `workspace`;
 - isolation/task support: `iso`, `task`, plus N-API boundary/conversion helpers (`js`, crate-private `utils`, test-only `testing`);
-- language metadata re-exported from `pi_ast::language`.
+- language metadata re-exported from `omp_ast::language`.
 
 Rust `#[napi]` functions, classes, objects, and enums generate the declaration surface. Default snake_case Rust names become camelCase JavaScript names.
 
 ## Ownership boundaries
 
-- **Package/scripts** own binary selection, CPU variants, optional leaf resolution, embedded extraction, Windows staging, desktop ABI adaptation, declarations, and explicit ESM exports.
-- **`pi-natives` and supporting crates** own algorithms, native resources, platform behavior, cancellation, and N-API conversion.
+- **Package/scripts** own binary selection, optional leaf resolution, embedded extraction, Windows staging, desktop ABI validation, declarations, and explicit ESM exports.
+- **`omp-natives` and supporting crates** own algorithms, native resources, platform behavior, cancellation, and N-API conversion.
 - **Consumers** own higher-level tool policy, rendering, artifacts, and user-facing fallbacks not encoded in a primitive.
 
 For the supporting-crate map, see [`native-crates.md`](./native-crates.md). For exact loader diagnostics, see [`natives-addon-loader-runtime.md`](./natives-addon-loader-runtime.md).
@@ -108,8 +104,8 @@ For the supporting-crate map, see [`native-crates.md`](./native-crates.md). For 
 ## Runtime flow
 
 1. A consumer imports the eager root or a lazy subpath.
-2. `loadNative()` computes mode, platform, variant, filenames, and ordered candidates.
-3. Embedded extraction or Windows staging may prepend a cache candidate.
+2. `loadNative()` computes mode, platform, the single addon filename, the CPU variant of a binary that embeds a modern addon, and ordered candidates.
+3. Embedded extraction or Windows staging may prepend a cache candidate; a modern addon's x86-64-v2 fallback follows it, and is extracted only if the modern addon fails to load.
 4. Candidates are required in order and install/compiled loads are release-stamp-validated.
 5. The optional post-load runtime hook runs, then cache directories unused for a day are cleaned up best-effort.
 6. The root binds generated named exports; lazy subpaths invoke selected bindings through wrappers.

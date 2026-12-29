@@ -15,7 +15,7 @@ const writer = new RpcOutputWriter(
 		process.stderr.write(`${JSON.stringify({ failure: error.message })}\n`);
 		process.exit(2);
 	},
-	budget,
+	{ memoryBacklogBytes: budget },
 );
 const payload = "x".repeat(frameBytes);
 Bun.gc(true);

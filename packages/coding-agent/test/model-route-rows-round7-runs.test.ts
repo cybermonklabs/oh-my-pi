@@ -1,5 +1,5 @@
 /**
- * The rows of LINUX-2309's `c-member-tests` for the seventh review of the member (e23d9142, GPT-6.2 Astra) that
+ * Model-route regression tests (round 7) that
  * concern a choice made inside a run: finding 7 (a plan-yolo approval hands the implementation to the executor),
  * finding 8 (a mid-run context promotion keeps every request inside the window of the route that receives it) and
  * finding 14 (the receipt of an answer a fallback produced names that fallback, whatever is selected while it
@@ -72,7 +72,7 @@ function tool(name: string, text: string): AgentTool {
 /** A rough token count of what a request carried: four characters a token. */
 const estimatedTokens = (request: RouteRequest): number => Math.ceil(requestText(request).length / 4);
 
-describe("c-member-tests rows: review round 7 of the member (e23d9142), a choice made inside a run", () => {
+describe("model-route rows: review round 7, a choice made inside a run", () => {
 	it("round 7, finding 7 (end the planner run when plan-yolo hands off): a plan Sol proposes and plan-yolo approves is implemented by the executor: every request that carries the implementation instructions goes to Opus", async () => {
 		// A line of the plan-yolo hand-off (`prompts/system/plan-yolo-handoff.md`): the implementation instructions.
 		const HANDOFF = "Implement plan now, exactly as written";
@@ -331,7 +331,6 @@ async function runFallbackTask(): Promise<FallbackTaskRun> {
 				"advisor.enabled": false,
 			}),
 			sessionFile,
-			structured: false,
 			enableLsp: false,
 			enableMCP: false,
 			enableIrc: false,

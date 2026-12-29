@@ -3,70 +3,56 @@
  * it ended ({@link restoreSession}): the turn it was in
  * ({@link AgentSession.restoreInterruptedTurn}) and the subagents it was running.
  *
- * Only the subagents active in the session's last run go on ({@link readLastRun}). Each
- * process start, and each switch to the session, records an activation. A subagent whose
- * last message was written before the activation that precedes the restoring process's own,
- * and that no restore in that run relaunched, was left by an earlier process: it stays as
- * it is, however its transcript ends. A session with no such activation (an older omp
- * wrote it) has no subagent restored.
- *
- * Every subagent transcript of the last run under the session ({@link readRestoreTranscripts})
+ * The parent's latest activation before this restore limits recovery to
+ * subagents active since that boundary, including revivals registered before
+ * a second crash; older interrupted work is not restarted.
+ * Every persisted subagent transcript under the session ({@link readRestoreTranscripts})
  * that its process left mid-turn, or whose turn ended because its provider key could
  * not be resolved ({@link hasRestorableTurn}), was not killed (no tombstone), has no
  * subagent above it that was killed or stopped, nor one parked at a terminal `yield` that
- * restore does not go on with (see {@link restoreSubagents}), belongs
+ * restore does not go on with (see {@link findRevivals}), belongs
  * to its parent's current conversation (not to work a `/clear` or a move to another
  * branch left behind, {@link SpawnRecords}) and can be revived (a `session_init`
  * contract, not isolated) runs one
  * more monitored turn as a background job of its parent: the lifecycle reviver
  * rebuilds it from its transcript, {@link runSubagentFollowUpTurn} goes on with the
- * cut-off turn and drives it to `yield`, and the parent receives the result as the
+ * cut-off turn and drives it to `yield` (then through the steps a stepped run had not
+ * sent yet), and the parent receives the result as the
  * ordinary `async-result` of a job with the subagent's id, the id its first run's
- * job had, so a parent waiting on that job finds it again. A turn that ended because
- * its key could not be resolved handed its parent the failure at once: it goes on only
- * on a record that its parent still waits on that turn ({@link SpawnRecords.parentStillWaits}).
- * A parent that holds the failure acts on it, and a missing record proves nothing: a parent can
- * background a cell, leave a branch, or take a result through another tool.
+ * job had, so a parent waiting on that job finds it again. A credential-unavailable turn
+ * goes on only on a record that its parent still waits on that turn. A parent holding
+ * its failure acts on it. `/restart` and crash recovery retain the activation boundary.
  */
 import * as path from "node:path";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { isRecord, logger, stringProperty } from "@oh-my-pi/pi-utils";
-import { isTaskToolDetails, taskCardAgentIds } from "@oh-my-pi/pi-tui/tools/task";
 import { AsyncJobError, type AsyncJobManagerApi } from "../async";
+import { type AgentRef, AgentRegistry, MAIN_AGENT_ID } from "../registry/agent-registry";
 import { readEvalAgentJobRecord } from "../eval/agent-job-records";
 import { EVAL_STATE_CONTEXT_TYPE, isEvalStateContext } from "../eval/state";
-import {
-	registerRestoreTranscript,
-	type RestoreTranscriptOwner,
-	type RestoreTranscriptRegistration,
-} from "../registry/persisted-agents";
+import { registerRestoreTranscript, type RestoreTranscriptOwner } from "../registry/persisted-scan";
 import { persistedVibeChildIds } from "../vibe/lifecycle";
-import { AgentRegistry, MAIN_AGENT_ID } from "../registry/agent-registry";
 import type { AgentSession } from "../session/agent-session";
 import { ASYNC_RESULT_MESSAGE_TYPE } from "../session/async-job-delivery";
 import {
+	SESSION_ACTIVATION_CUSTOM_TYPE,
 	conversationTail,
 	createInterruptedToolResults,
 	createInterruptedTurnAbortMessage,
 	endsOnCredentialUnavailableTurn,
 	hasRestorableTurn,
+	lastBatchStarted,
 	isInterruptedToolResult,
 	isInterruptedTurnAbort,
 	isRestoreSkippedCallResult,
 	type RestoreSkippedCalls,
-	SESSION_ACTIVATION_CUSTOM_TYPE,
 	TOOL_EXECUTION_START_CUSTOM_TYPE,
 } from "../session/exit-diagnostics";
 import { isReasonlessAbort, isUserInterruptAbort } from "../session/messages";
 import { buildSessionContext } from "../session/session-context";
-import { activeBranch, type SessionEntry } from "../session/session-entries";
+import { activeBranch, type PersistedSessionInit, type SessionEntry } from "../session/session-entries";
 import { readSessionHeaderId } from "../session/session-loader";
-import {
-	DISCARDED_ENTRY_BRANCH_MARKER,
-	extractSessionInit,
-	type PersistedSessionInit,
-	type SessionManager,
-} from "../session/session-manager";
+import { DISCARDED_ENTRY_BRANCH_MARKER, extractSessionInit, type SessionManager } from "../session/session-manager";
 import { defaultSessionStorage, type SessionStorage } from "../session/session-storage";
 import type { SubSession, SubSessionFile } from "../session/sub-sessions";
 import { RETRY_CANCELLED, toolReplayAnchor } from "../session/turn-recovery";
@@ -74,11 +60,62 @@ import type { EventBus } from "../utils/event-bus";
 import { yieldEndsRun } from "../tools/yield";
 import { runSubagentFollowUpTurn, softRequestBudgetFor } from "./executor";
 import { persistedAgentDefinition, persistedAgentName, tighterLimit } from "./persisted-revive";
+import { readStepProgress, type StepProgress } from "./steps";
 import { formatTaskResultSummary } from "./result-summary";
 import { readRestoreSpawnCall, readRestoreTranscripts } from "./restore-transcripts";
+import { isTaskToolDetails, taskCardAgentIds } from "./task-details";
 import { cfgTaskMaxRuntimeMs } from "./settings";
 import { readSpawnSpec } from "./spawn-spec";
 import { readDiscardedLaunch } from "./speculative-launch";
+
+const SUBAGENT_REACTIVATION_CUSTOM_TYPE = "subagent_reactivation";
+
+function previousActivation(
+	entries: readonly SessionEntry[],
+): { start: number; reactivated: Set<string>; currentId: string } | undefined {
+	let current: SessionEntry | undefined;
+	const reactivated = new Set<string>();
+	for (let index = entries.length - 1; index >= 0; index--) {
+		const entry = entries[index]!;
+		if (entry.type !== "custom") continue;
+		if (entry.customType === SESSION_ACTIVATION_CUSTOM_TYPE) {
+			if (!current) {
+				current = entry;
+				continue;
+			}
+			const start = Date.parse(entry.timestamp);
+			return Number.isFinite(start) ? { start, reactivated, currentId: current.id } : undefined;
+		}
+		if (current && entry.customType === SUBAGENT_REACTIVATION_CUSTOM_TYPE && typeof entry.data === "string") {
+			reactivated.add(entry.data);
+		}
+	}
+	return undefined;
+}
+
+/**
+ * When the branch `entries` was last active, in epoch ms: when its last message was written, undefined with none or
+ * an unreadable time. A later process that only opens a subagent (to show it, say) runs exit recovery on a turn an
+ * earlier process cut off: it writes interrupted results for the pending calls ({@link isInterruptedToolResult}), which
+ * are passed over, then the interrupted-turn record ({@link isInterruptedTurnAbort}), which counts at the time it gives
+ * for the cut, not when it was written. Either can be the last that process wrote.
+ */
+function lastMessageTime(entries: readonly SessionEntry[]): number | undefined {
+	for (let index = entries.length - 1; index >= 0; index--) {
+		const entry = entries[index]!;
+		if (entry.type !== "message" || isInterruptedToolResult(entry.message)) continue;
+		const { message } = entry;
+		// Exit recovery writes its interrupted-turn record without `completedAt` and gives it the cut's time. A running
+		// process that shuts down writes the same record live, with `completedAt`; its timestamp can be when the cut
+		// request started, before the activation of the run that cut it, so that record counts when it was written.
+		const timestamp =
+			message.role === "assistant" && message.completedAt === undefined && isInterruptedTurnAbort(message)
+				? message.timestamp
+				: Date.parse(entry.timestamp);
+		return Number.isFinite(timestamp) ? timestamp : undefined;
+	}
+	return undefined;
+}
 
 /** Where restored subagents' lifecycle and progress frames go, as a live run's do. */
 export interface RestoreOptions {
@@ -104,37 +141,53 @@ export interface RestoreOutcome {
  * relaunched, now or at an earlier restore ({@link relaunchedByCutOffCall}).
  */
 export async function restoreSession(session: AgentSession, options: RestoreOptions = {}): Promise<RestoreOutcome> {
-	const { ids, skippedByCall } = await restoreSubagents(session, options);
-	const turn = await session.restoreInterruptedTurn(skippedByCall);
+	const manager = session.asyncJobManager;
+	let found: { revivals: Revival[]; skipped: RestoreSkippedCalls } = { revivals: [], skipped: {} };
+	if (manager) {
+		found = await findRevivals(session, options.storage);
+		// Persist every relaunch before the first starts: a revived subagent's transcript may remain unchanged if
+		// the process dies before its turn writes, and the next restore then knows it only by this record.
+		for (const { id } of found.revivals) {
+			session.sessionManager.appendCustomEntry(SUBAGENT_REACTIVATION_CUSTOM_TYPE, id);
+		}
+		if (found.revivals.length > 0) await session.sessionManager.flush();
+		for (const revival of found.revivals) startRevival(session, manager, revival, options);
+	}
+	const ids = found.revivals.map(revival => revival.id);
+	if (ids.length > 0) logger.info("Restored interrupted subagents", { ids });
+	const turn = await session.restoreInterruptedTurn(found.skipped);
 	return { turn, subagents: ids };
 }
 
-/** A subagent `--restore` goes on with, and what its job needs. */
-interface Relaunch {
+/** A subagent its last process left mid-turn that can go on. */
+interface Revival {
 	key: string;
+	restoreSkipped: RestoreSkippedCalls;
 	id: string;
 	displayName: string;
-	sessionFile: string;
 	ownerId: string | undefined;
+	sessionFile: string;
 	init: PersistedSessionInit;
+	steps: StepProgress | undefined;
 }
 
-/** The facts restore needs after it releases a transcript's entries and active branch. */
+/** The facts restore needs after it releases a journal's entries and active branch. */
 interface RestoreSubject {
 	agentId: string;
 	parent: string | null;
 	spawnedAt: number;
 	spawnCallId: string | undefined;
+	parentToolCallId: string | undefined;
 	stopped: boolean;
 	parked: boolean;
 	restorable: boolean;
 	stranded: boolean;
-	turnStartedAt: number | undefined;
-	/** When the last message of its selected branch was written ({@link lastMessageTime}); read only when restorable. */
 	lastMessageAt: number | undefined;
+	turnStartedAt: number | undefined;
 	init: PersistedSessionInit | null;
-	spawned?: SpawnedSubagents;
-	cutOffBatch?: CutOffCallBatch;
+	steps: StepProgress | undefined;
+	spawned: SpawnedSubagents | undefined;
+	cutOffBatch: CutOffCallBatch | undefined;
 }
 
 function summarizeRestoreSubject(
@@ -145,126 +198,61 @@ function summarizeRestoreSubject(
 	transcript: string,
 ): RestoreSubject {
 	const stranded = restorable && endsOnCredentialUnavailableTurn(branch);
+	const init = restorable ? extractSessionInit(branch) : null;
+	const spawn = sub.entries.findLast(entry => entry.type === "session_init");
 	return {
 		agentId: sub.agentId,
 		parent: sub.parent,
 		spawnedAt: sub.header ? Date.parse(sub.header.timestamp) : Number.NaN,
-		spawnCallId: sub.entries.findLast(entry => entry.type === "session_init")?.spawnCallId,
+		spawnCallId: spawn?.spawnCallId,
+		parentToolCallId: spawn?.parentToolCallId,
 		stopped: sub.aborted || endsOnStop(branch),
 		parked: hasChildren && isParkedRun(branch),
 		restorable,
 		stranded,
-		turnStartedAt: stranded ? lastTurnStartedAt(branch) : undefined,
 		lastMessageAt: restorable ? lastMessageTime(branch) : undefined,
-		init: restorable ? extractSessionInit(sub.entries) : null,
+		turnStartedAt: stranded ? lastTurnStartedAt(branch) : undefined,
+		init,
+		steps: init ? readStepProgress(branch) : undefined,
 		spawned: hasChildren ? readSpawnedSubagents(sub.entries, sub.leafId, transcript) : undefined,
 		cutOffBatch: restorable && hasChildren ? cutOffCallBatch(branch) : undefined,
 	};
 }
 
-/** The record a restore writes in the session for each subagent it relaunches, before the relaunch starts. */
-const SUBAGENT_REACTIVATION_CUSTOM_TYPE = "subagent_reactivation";
-
-/** The session's last run before the restoring process ({@link readLastRun}). */
-interface LastRun {
-	/** When it began: its activation's time, in epoch ms. */
-	startedAt: number;
-	/** The ids of the subagents a restore in that run relaunched. */
-	reactivated: ReadonlySet<string>;
-}
-
 /**
- * The session's last run before the process that restores it, read from the session's `entries`: it
- * began at the activation before the newest one, which the restoring process wrote as it started
- * (`recordSessionActivation`), and holds the reactivation records written between the two. Undefined
- * when the session holds no such activation.
+ * Every subagent of `session` that its last process left mid-turn and that can go on
+ * (see the module docs), parents before their children. None for a session without a file.
  */
-function readLastRun(entries: readonly SessionEntry[]): LastRun | undefined {
-	let current = false;
-	const reactivated = new Set<string>();
-	for (let index = entries.length - 1; index >= 0; index--) {
-		const entry = entries[index]!;
-		if (entry.type !== "custom") continue;
-		if (entry.customType === SESSION_ACTIVATION_CUSTOM_TYPE) {
-			if (!current) {
-				current = true;
-				continue;
-			}
-			const startedAt = Date.parse(entry.timestamp);
-			return Number.isFinite(startedAt) ? { startedAt, reactivated } : undefined;
-		}
-		if (current && entry.customType === SUBAGENT_REACTIVATION_CUSTOM_TYPE && typeof entry.data === "string") {
-			reactivated.add(entry.data);
-		}
-	}
-	return undefined;
-}
-
-/**
- * Whether `sub` was active in the session's last run: a restore in that run relaunched it, or its selected branch's
- * last message is newer than the run's start ({@link lastMessageTime}). Only a process that runs a subagent writes
- * its messages, but for exit recovery's record of a turn an earlier process cut off, and a process starts after its
- * predecessor's last write, so such a turn, which the last run neither relaunched nor woke, ended before that run.
- */
-function activeInLastRun(sub: RestoreSubject, lastRun: LastRun | undefined): boolean {
-	if (!lastRun) return false;
-	if (lastRun.reactivated.has(sub.agentId)) return true;
-	return sub.lastMessageAt !== undefined && sub.lastMessageAt > lastRun.startedAt;
-}
-
-/**
- * When the last message of `branch` was written, in epoch ms; undefined with none or an unreadable time. A later
- * process that only opens a subagent (to show it, say) runs exit recovery on a turn an earlier process cut off: it
- * writes interrupted results for the pending calls ({@link isInterruptedToolResult}), which are passed over, then the
- * interrupted-turn record ({@link isInterruptedTurnAbort}), which counts at the time it gives for the cut, not when it
- * was written. Either can be the last that process wrote.
- */
-function lastMessageTime(branch: readonly SessionEntry[]): number | undefined {
-	for (let index = branch.length - 1; index >= 0; index--) {
-		const entry = branch[index]!;
-		if (entry.type !== "message" || isInterruptedToolResult(entry.message)) continue;
-		const at = isInterruptedTurnAbort(entry.message) ? entry.message.timestamp : Date.parse(entry.timestamp);
-		return Number.isFinite(at) ? at : undefined;
-	}
-	return undefined;
-}
-
-/**
- * Has every subagent of `session` that its last process left mid-turn go on with that
- * turn (see the module docs). Nothing is restored for a session without a file, or
- * without background jobs (the `async.enabled` setting off), which could not deliver
- * the results. Returns the relaunched ids, and for `session`'s own cut-off batch the
- * calls not to run again ({@link relaunchedByCutOffCall}).
- */
-async function restoreSubagents(
+async function findRevivals(
 	session: AgentSession,
-	options: RestoreOptions,
-): Promise<{ ids: string[]; skippedByCall: RestoreSkippedCalls }> {
+	storage: SessionStorage = defaultSessionStorage(),
+): Promise<{ revivals: Revival[]; skipped: RestoreSkippedCalls }> {
 	const sessionFile = session.sessionManager.getSessionFile();
-	const manager = session.asyncJobManager;
-	if (!sessionFile || !manager) return { ids: [], skippedByCall: { relaunched: {} } };
+	if (!sessionFile) return { revivals: [], skipped: {} };
 	// The spawn records and the cut-off branch it reads lie anywhere in the session: the entries before its newest
 	// compaction's cut are read first.
 	if (session.sessionManager.isHistoryLoaded?.() === false) await session.sessionManager.loadHistory();
-	const lastRun = readLastRun(session.sessionManager.getEntries());
-	const storage = options.storage ?? defaultSessionStorage();
+	const previous = previousActivation(session.sessionManager.getEntries());
+	if (previous === undefined) {
+		logger.debug("Previous session activation unknown; subagents not restored");
+		return { revivals: [], skipped: {} };
+	}
 	const registry = AgentRegistry.global();
-	const { files, subSessions, spawnCalls } = await readRestoreTranscripts(
+	const { files, byKey, subSessions, spawnCalls } = await readRestoreTranscripts(
 		sessionFile,
 		storage,
 		summarizeRestoreSubject,
 	);
-	const byKey = new Map(files.map(file => [file.key, file]));
 	// Parents first: a child's result is delivered to its parent's session.
 	const keys = files.filter(file => subSessions[file.key]).map(file => file.key);
 	keys.sort((a, b) => a.split("/").length - b.split("/").length);
-	const spawns = new SpawnRecords(session.sessionManager, subSessions);
+	const spawns = new SpawnRecords(session.sessionManager, subSessions, previous.currentId);
 	// Vibe mode keeps its workers: their lifecycle records claim them, and interactive mode rehydrates them as
 	// subagent refs before `--restore` runs, so the persisted roster's own vibe check cannot tell them apart.
 	const vibeWorkers = persistedVibeChildIds(session.sessionManager.getEntries());
 	let rootId: Promise<string | undefined> | undefined;
 	const readRootId = () => (rootId ??= readSessionHeaderId(sessionFile, storage));
-	const registered = new Map<string, { owner: RestoreTranscriptOwner; registration: RestoreTranscriptRegistration }>();
+	const registered = new Map<string, { owner: RestoreTranscriptOwner; ref: AgentRef | null | undefined }>();
 	const register = async (file: SubSessionFile) => {
 		const missing: SubSessionFile[] = [];
 		let current: SubSessionFile | undefined = file;
@@ -273,32 +261,27 @@ async function restoreSubagents(
 			current = current.parent === null ? undefined : byKey.get(current.parent);
 		}
 		let parent = current ? registered.get(current.key) : undefined;
+		if (parent && parent.ref === undefined) return undefined;
 		for (let i = missing.length - 1; i >= 0; i--) {
 			const ancestor = missing[i]!;
-			const registration: RestoreTranscriptRegistration =
-				parent?.registration === "ownership-conflict"
-					? "ownership-conflict"
-					: await registerRestoreTranscript(
-							registry,
-							{ id: ancestor.agentId, sessionFile: ancestor.file, parentId: parent?.owner.id ?? MAIN_AGENT_ID },
-							sessionFile,
-							storage,
-							readRootId,
-							parent?.owner,
-						);
-			// An unavailable parent still owns its children. A conflicting owner
-			// blocks the whole subtree, including grandchildren across absent refs.
+			const ref = await registerRestoreTranscript(
+				registry,
+				{ id: ancestor.agentId, sessionFile: ancestor.file, parentId: parent?.owner.id ?? MAIN_AGENT_ID },
+				sessionFile,
+				storage,
+				readRootId,
+				parent?.owner,
+			);
+			// An unregistered ancestor still owns its children, so each child checks its journal with the rest of
+			// the chain; a conflicting owner blocks the chain.
 			parent = {
-				owner: {
-					id: typeof registration === "object" ? registration.id : ancestor.agentId,
-					sessionFile: ancestor.file,
-					parent: parent?.owner,
-				},
-				registration,
+				owner: { id: ref?.id ?? ancestor.agentId, sessionFile: ancestor.file, parent: parent?.owner },
+				ref,
 			};
 			registered.set(ancestor.key, parent);
+			if (ref === undefined) return undefined;
 		}
-		return parent?.registration === "ownership-conflict" ? undefined : parent?.registration;
+		return parent?.ref;
 	};
 	/**
 	 * Per sub-session key, the nearest subagent at or above it that was killed (its tombstone,
@@ -315,6 +298,7 @@ async function restoreSubagents(
 	 * nothing above it.
 	 */
 	const stoppedAtOrAbove = new Map<string, string>();
+	const revivals: Revival[] = [];
 	/**
 	 * The sub-session keys below a subagent whose run a terminal `yield` ended (over, or parked there
 	 * on async work it had pending) when restore does not go on with that run ({@link isParkedRun}).
@@ -323,7 +307,6 @@ async function restoreSubagents(
 	 * one an ordinary request failure cut off.
 	 */
 	const underParked = new Set<string>();
-	const relaunches: Relaunch[] = [];
 	for (const key of keys) {
 		const sub = subSessions[key]!;
 		const stopped = sub.parent === null ? undefined : stoppedAtOrAbove.get(sub.parent);
@@ -334,7 +317,7 @@ async function restoreSubagents(
 		if (parked) underParked.add(key);
 		if (!sub.restorable) continue;
 		const id = sub.agentId;
-		if (!activeInLastRun(sub, lastRun)) {
+		if (!previous.reactivated.has(id) && !(sub.lastMessageAt !== undefined && sub.lastMessageAt > previous.start)) {
 			logger.debug("Interrupted subagent was not active in the session's last run; not restored", { id });
 			continue;
 		}
@@ -377,19 +360,25 @@ async function restoreSubagents(
 		const file = byKey.get(key)!;
 		const init = sub.init;
 		if (!init || init.isolated) continue;
-		// A Vibe worker not already rehydrated by Vibe remains Vibe's to recover.
-		if (file.parent === null && vibeWorkers.has(id) && registry.get(id)?.sessionFile !== file.file) continue;
+		// Vibe workers not already rehydrated by Vibe remain Vibe's to recover.
+		if (sub.parent === null && vibeWorkers.has(id) && registry.get(id)?.sessionFile !== file.file) continue;
 		const ref = await register(file);
 		if (ref?.sessionFile !== file.file || ref.kind !== "sub") {
 			logger.debug("Interrupted subagent cannot be revived; not restored", { id });
 			continue;
 		}
-		relaunches.push({ key, id, displayName: ref.displayName, ownerId: ref.parentId, sessionFile: file.file, init });
+		revivals.push({
+			key,
+			id,
+			displayName: ref.displayName,
+			ownerId: ref.parentId,
+			sessionFile: file.file,
+			init,
+			steps: sub.steps,
+			restoreSkipped: {},
+		});
 	}
-	// Each parent's resumed turn learns which of its cut-off calls started subagents before any relaunch
-	// starts, so a relaunched parent does not run such a call again either: the relaunched subagents, and
-	// the parent's other subagents for a call an earlier restore already did not run again.
-	const relaunchedKeys = new Set(relaunches.map(({ key }) => key));
+	const relaunchedKeys = new Set(revivals.map(revival => revival.key));
 	const childrenOf = new Map<string | null, SubSessionFile[]>();
 	for (const file of files) {
 		if (file.parent !== null && !relaunchedKeys.has(file.parent)) continue;
@@ -397,7 +386,7 @@ async function restoreSubagents(
 		if (children) children.push(file);
 		else childrenOf.set(file.parent, [file]);
 	}
-	const skippedByCallOf = async (parentKey: string | null): Promise<RestoreSkippedCalls> => {
+	const skippedFor = async (parentKey: string | null): Promise<RestoreSkippedCalls> => {
 		const children = childrenOf.get(parentKey);
 		if (!children) return { relaunched: {} };
 		let batch: CutOffCallBatch | undefined;
@@ -414,42 +403,36 @@ async function restoreSubagents(
 		for (const child of children) {
 			const didRelaunch = relaunchedKeys.has(child.key);
 			if (!didRelaunch && batch.skippedBefore.size === 0) continue;
-			const ids = await readRestoreSpawnCall(child, storage, spawnCalls.get(child.key), spawns.owedCallsOf(child));
-			if (!ids) continue;
-			(didRelaunch ? relaunched : others).push({ agentId: child.agentId, spawnCallIds: ids });
+			const callIds = await readRestoreSpawnCall(
+				child,
+				storage,
+				spawnCalls.get(child.key),
+				spawns.owedCallsOf(child),
+			);
+			if (callIds) (didRelaunch ? relaunched : others).push({ agentId: child.agentId, spawnCallIds: callIds });
 		}
 		return skippedCallsInBatch(batch, relaunched, others);
 	};
-	// Finish inspecting the saved branches before any newly restored job can write to them.
-	const skippedByCall = await skippedByCallOf(null);
-	const childSkips = new Map<string, RestoreSkippedCalls>();
-	for (const { key } of relaunches) childSkips.set(key, await skippedByCallOf(key));
-	// Persist each relaunch before it starts: should this process end before a relaunched subagent writes its
-	// transcript, the next restore still reads it as active in this run.
-	for (const { id } of relaunches) session.sessionManager.appendCustomEntry(SUBAGENT_REACTIVATION_CUSTOM_TYPE, id);
-	if (relaunches.length > 0) await session.sessionManager.flush();
-	for (const relaunch of relaunches) {
-		registerRelaunch(session, options, manager, relaunch, childSkips.get(relaunch.key)!);
-	}
-	const ids = relaunches.map(({ id }) => id);
-	if (ids.length > 0) logger.info("Restored interrupted subagents", { ids });
-	return { ids, skippedByCall };
+	for (const revival of revivals) revival.restoreSkipped = await skippedFor(revival.key);
+	return { revivals, skipped: await skippedFor(null) };
 }
 
 /**
- * Registers the job with its exact journal path, not just the process-wide agent id.
+ * Register `revival`'s interrupted turn as a background job of its parent, telling it
+ * which of its own children in `revivals` go on beside it.
+ *
+ * Keep this long-lived callback out of {@link findRevivals}: its scope holds everything read from
+ * the restored transcripts, and a closure there would keep all of it until the relaunched turn ends.
  */
-function registerRelaunch(
+function startRevival(
 	session: AgentSession,
-	options: RestoreOptions,
 	manager: AsyncJobManagerApi,
-	{ id, sessionFile, displayName, ownerId, init }: Relaunch,
-	restoreSkipped: RestoreSkippedCalls,
+	revival: Revival,
+	options: RestoreOptions,
 ): void {
+	const { id, displayName, ownerId, sessionFile, init, steps, restoreSkipped } = revival;
 	const agentName = persistedAgentName(displayName, init);
-	const structured = init.tools.includes("yield");
-	// The spawn's own wake inputs where the record stores them, its wake limit never looser than the live
-	// setting; a record an older omp wrote keeps the runtime-neutral agent and the live wake limit.
+	// Restore the spawn's wake contract without relaxing the restoring process's runtime limit.
 	const wake = readSpawnSpec(init).wake;
 	manager.register(
 		"task",
@@ -461,11 +444,11 @@ function registerRelaunch(
 				message: init.task,
 				restore: true,
 				expectedSessionFile: sessionFile,
-				restoreSkipped,
 				index: wake?.index,
 				description: wake?.description,
 				parentToolCallId: wake?.parentToolCallId,
-				structured,
+				restoreSkipped,
+				steps,
 				workPoolYieldItems: init.workPoolYieldItems,
 				outputSchema: init.outputSchema,
 				outputSchemaMode: init.outputSchemaMode,
@@ -488,33 +471,141 @@ function registerRelaunch(
 	);
 }
 
-/** A subagent of a parent's transcript, and the calls its current run was requested under. */
+/**
+ * Whether the branch's last message, after its last `/clear`, is a record only a stop
+ * writes: the user's interrupt ({@link isUserInterruptAbort}), or the record that ends a
+ * turn whose retry was stopped ({@link RETRY_CANCELLED}, which carries no other mark).
+ */
+function endsOnStop(branch: readonly SessionEntry[]): boolean {
+	const message = conversationTail(branch)?.message;
+	return (
+		message?.role === "assistant" &&
+		message.stopReason === "aborted" &&
+		(isUserInterruptAbort(message) || message.errorMessage === RETRY_CANCELLED)
+	);
+}
+
+/** What the selected conversation and earlier tool replays record of the parent's subagents. */
+interface SpawnedSubagents {
+	current: Set<string>;
+	inConversation: Set<string>;
+	named: Set<string>;
+	discardedAt: Map<string, number>;
+	settled: Map<string, number>;
+	settledElsewhere: Map<string, number>;
+	owedJobs: Set<string>;
+	owedCalls: Map<string, string[]>;
+	clearedAt: number | undefined;
+	conversationCalls: Set<string>;
+	savedCalls: Set<string>;
+	cutOffWindows: CutOffWindow[];
+}
+
+function settle(settled: Map<string, number>, id: string, at: number): void {
+	const prior = settled.get(id);
+	if (prior === undefined || (Number.isFinite(at) && !(prior >= at))) settled.set(id, at);
+}
+
+interface CutOffWindow {
+	startedAt: number;
+	endedAt: number;
+	excluded?: {
+		calls: ReadonlySet<string>;
+		spans: ReadonlyArray<{ startedAt: number; endedAt: number }>;
+	};
+}
+
+function recordedAgentIds(entry: SessionEntry): string[] {
+	const job = readEvalAgentJobRecord(entry);
+	return [
+		...taskResultAgentIds(entry),
+		...heldResults(entry, true).map(held => held.id),
+		...(job ? [job.agentId] : []),
+	];
+}
+
+/** The subagent ids a persisted `task` tool result names: its settled results and its spawns' progress. */
+function taskResultAgentIds(entry: SessionEntry): string[] {
+	if (entry.type !== "message" || entry.message.role !== "toolResult" || entry.message.toolName !== "task") return [];
+	return taskCardAgentIds(entry.message.details);
+}
+
+interface HeldResult {
+	id: string;
+	handedAt?: number;
+}
+
+/** Results the parent or its eval cell holds, with the time of each handover when known. */
+function heldResults(entry: SessionEntry, wentOn: boolean): HeldResult[] {
+	if (entry.type === "custom_message") {
+		return entry.customType === ASYNC_RESULT_MESSAGE_TYPE ? settledJobResults(entry.details, wentOn) : [];
+	}
+	if (entry.type !== "message" || entry.message.role !== "toolResult") return [];
+	const { toolName, details } = entry.message;
+	if (toolName === "task") {
+		if (!isTaskToolDetails(details)) return [];
+		return details.results
+			.filter(result => wentOn || (!result.aborted && !result.workerLost))
+			.map(result => ({ id: result.id }));
+	}
+	if (toolName === "eval") return isRecord(details) ? agentResultsHeld(details.agentResults, wentOn) : [];
+	if (toolName === "wait") return settledJobResults(details, wentOn);
+	return settledJobResults(killJobReport(entry.message), wentOn);
+}
+
+/** A settled job's kill hands over the same job report as a wait. */
+function killJobReport(message: { toolName: string; details?: unknown }): unknown {
+	const { details } = message;
+	if (message.toolName !== "write" || !isRecord(details) || !isRecord(details.proc)) return undefined;
+	return details.proc.op === "cancel" ? details.proc : undefined;
+}
+
+function agentResultsHeld(agentResults: unknown, wentOn: boolean): HeldResult[] {
+	if (!Array.isArray(agentResults)) return [];
+	const held: HeldResult[] = [];
+	for (const result of agentResults) {
+		if (!isRecord(result)) continue;
+		const id = stringProperty(result, "id");
+		if (!id || (!wentOn && (result.aborted === true || result.workerLost === true))) continue;
+		const handedAt = typeof result.handedAt === "number" ? result.handedAt : undefined;
+		held.push(handedAt === undefined ? { id } : { id, handedAt });
+	}
+	return held;
+}
+
+function parentWentOn(entry: SessionEntry): boolean {
+	return entry.type === "message" && entry.message.role === "assistant" && !isProcessExitRecord(entry.message);
+}
+
+function isProcessExitRecord(message: AgentMessage): boolean {
+	return (
+		isInterruptedTurnAbort(message) ||
+		(message.role === "assistant" && message.stopReason === "aborted" && isReasonlessAbort(message))
+	);
+}
+
+function settledJobResults(details: unknown, wentOn: boolean): HeldResult[] {
+	if (!isRecord(details) || !Array.isArray(details.jobs)) return [];
+	const held: HeldResult[] = [];
+	for (const job of details.jobs) {
+		if (!isRecord(job) || job.status === "running") continue;
+		const id =
+			stringProperty(job, "agentId") ??
+			stringProperty(job, "agentUrlId") ??
+			stringProperty(job, "jobId") ??
+			stringProperty(job, "id");
+		if (id) held.push({ id });
+		held.push(...agentResultsHeld(job.agentResults, wentOn));
+	}
+	return held;
+}
+
 interface SpawnedChild {
 	agentId: string;
 	spawnCallIds: readonly string[];
 }
 
-/**
- * The calls of a parent's cut-off batch that `--restore` does not run again, each with the
- * subagents it started. The batch is the last reply with tool calls on the parent's current
- * conversation (`branch` selected, after its last `/clear`). A call started each subagent whose
- * current run was requested under it ({@link readRestoreSpawnCall}): the call its `session_init`
- * names (`spawnCallId`: a `task` call, also for a streamed launch made before its
- * `tool_execution_start`, or the `eval` call whose cell spawned it with a bridged `tool.task`, an
- * `agent()` job or a work pool), or, for a kept-alive work pool worker's later batch, the calls
- * that pushed that batch's items, which its latest `owed` record names. Such a call is
- * not run again:
- * - when restore relaunches a subagent it started (`relaunched`);
- * - when an earlier restore did not run it again, which its result on `branch` says
- *   ({@link isRestoreSkippedCallResult}): the subagents it started that restore does not
- *   relaunch now (`others`, which ran since that restore) go in `ran`, so a call whose
- *   relaunched subagent finished before the next process end still does not start it again.
- * A subagent another call or a job of an earlier turn started is no call's of the batch, nor is
- * one whose transcript names no call (an older version wrote it): the batch's calls run again,
- * and so does a call whose subagents an earlier restore relaunched under such a transcript.
- * The record is the spawn's own, so a second restore inside the resumed batch reads the same
- * call for a subagent it relaunches again.
- */
+/** Calls whose restored subagents already do their work, including skips recorded by an earlier restore. */
 export function relaunchedByCutOffCall(
 	branch: readonly SessionEntry[],
 	relaunched: readonly SpawnedChild[],
@@ -524,7 +615,6 @@ export function relaunchedByCutOffCall(
 	return batch ? skippedCallsInBatch(batch, relaunched, others) : { relaunched: {} };
 }
 
-/** The current conversation's last batch, including calls a previous restore already skipped. */
 interface CutOffCallBatch {
 	callIds: ReadonlySet<string>;
 	skippedBefore: ReadonlySet<string>;
@@ -580,11 +670,7 @@ function skippedCallsInBatch(
 	return Object.keys(ran).length > 0 ? { relaunched: byCall, ran } : { relaunched: byCall };
 }
 
-/**
- * Whether the branch's last turn, after its last `/clear`, ended at a terminal `yield`
- * ({@link yieldEndsRun}) and is not restorable ({@link hasRestorableTurn}): the run is over or
- * parked on async work it had pending, and restore does not go on with it.
- */
+/** A terminal yield with no restorable turn leaves no recipient for restored child results. */
 function isParkedRun(branch: readonly SessionEntry[]): boolean {
 	if (hasRestorableTurn(branch)) return false;
 	for (let index = branch.length - 1; index >= 0; index--) {
@@ -596,248 +682,9 @@ function isParkedRun(branch: readonly SessionEntry[]): boolean {
 			if (message.toolName === "yield" && !message.isError && yieldEndsRun(message.details)) return true;
 			continue;
 		}
-		// The executor's abort that stops a parked run, or a process exit, follows its `yield`.
 		if (message.role === "assistant" && !isProcessExitRecord(message)) return false;
 	}
 	return false;
-}
-
-/**
- * Whether the branch's last message, after its last `/clear`, is a record only a stop
- * writes: the user's interrupt ({@link isUserInterruptAbort}), or the record that ends a
- * turn whose retry was stopped ({@link RETRY_CANCELLED}, which carries no other mark).
- */
-function endsOnStop(branch: readonly SessionEntry[]): boolean {
-	const message = conversationTail(branch)?.message;
-	return (
-		message?.role === "assistant" &&
-		message.stopReason === "aborted" &&
-		(isUserInterruptAbort(message) || message.errorMessage === RETRY_CANCELLED)
-	);
-}
-
-/**
- * What a parent transcript records of the subagents it spawned and of their results. Its
- * current conversation is its active branch after its last `/clear` (`reset_boundary`).
- */
-interface SpawnedSubagents {
-	/** Those its `task` results in the current conversation name, settled or not (a background spawn's "started" result names it only in its progress). */
-	current: Set<string>;
-	/** Those any record of the current conversation names ({@link recordedAgentIds}). */
-	inConversation: Set<string>;
-	/** Those any record names, on any branch, before or after the last `/clear`. */
-	named: Set<string>;
-	/**
-	 * Spawns the parent discarded, each with when its discard record was written (epoch ms): a
-	 * streamed launch nobody adopted, and each worker of a work pool the parent stopped (a kill, the
-	 * user's stop), whose failed batch the stop cannot cancel. Read on the selected branch from the
-	 * root on: a discard record ({@link readDiscardedLaunch}) stands until a later record takes the
-	 * run up again (a `task` result or an `owed` record that names the id: a later spawn of a reused
-	 * id) or hands over a run of it that was not aborted at or after the discard. A handover from
-	 * before the discard does not: the `eval` result of the cell that stopped a pool is written after
-	 * the stop and names the workers the cell got results of earlier. Never the parent's work, but
-	 * only for a subagent whose transcript began by the discard: a later process can allocate the id
-	 * of a launch discarded before it wrote a transcript again, and that spawn may have written no
-	 * record yet.
-	 */
-	discardedAt: Map<string, number>;
-	/**
-	 * Those whose result the current conversation holds ({@link heldResults}) or whose eval job
-	 * has a `delivered` record, each with when its latest handover happened, in epoch ms
-	 * ({@link settle}). `delivered` is written before the result reaches the cell, so a process
-	 * that went away between the two leaves it; it says when the handover happened when that was
-	 * earlier than the record (a work pool's drain, whose result a bridged `tool.wait` or kill
-	 * takes later).
-	 */
-	settled: Map<string, number>;
-	/**
-	 * The handovers the parent's transcript holds on the branches a tool replay left
-	 * ({@link replayLeftEntryIds}), as `settled` reads them, but a run handed over only as aborted
-	 * (or lost with its worker) settles nothing here: the parent took no turn on that branch's
-	 * result. Read only for a subagent placed by the call its spawn record names
-	 * ({@link spawnedInCurrentConversation}): a restored turn, or `/retry`, that runs its cut-off
-	 * calls again leaves their first results, and the handovers they held, on a branch of their
-	 * own, and a parent that got the subagent's failure there acts on it. A branch a person left by
-	 * their own navigation is not read: the conversation they went on with never got those results.
-	 */
-	settledElsewhere: Map<string, number>;
-	/** Eval jobs (an `agent()` job, a bridged `tool.task` background spawn) whose latest record in the current conversation is `owed`: a result still owed to the parent. */
-	owedJobs: Set<string>;
-	/**
-	 * The calls each subagent's latest `owed` record that names any calls names, on any branch: a
-	 * kept-alive work pool worker's later batch, whose items later calls pushed.
-	 */
-	owedCalls: Map<string, string[]>;
-	/** When that last `/clear` was written, in epoch ms; undefined without one. */
-	clearedAt: number | undefined;
-	/**
-	 * The ids of the tool calls the replies of the current conversation made (the selected branch,
-	 * after the last `/clear`), and of those every saved reply made, on any branch: a subagent whose
-	 * spawn record names a call of the first is that conversation's, and of the second only, work the
-	 * parent left.
-	 */
-	conversationCalls: Set<string>;
-	savedCalls: Set<string>;
-	/** The windows of the calls the parent's process ended inside ({@link cutOffWindows}). */
-	cutOffWindows: CutOffWindow[];
-}
-
-/**
- * Records in `settled` that subagent `id`'s result was handed over at `at` (epoch ms), keeping
- * its latest handover: the one that settles the turn before it. An unreadable time is kept only
- * while nothing else is known; it then judges nothing, and the result stands.
- */
-function settle(settled: Map<string, number>, id: string, at: number): void {
-	const prior = settled.get(id);
-	if (prior === undefined || (Number.isFinite(at) && !(prior >= at))) settled.set(id, at);
-}
-
-/**
- * When (epoch ms) a call the parent's process ended inside started, and when its turn ended
- * (`Infinity`: it never did). A finished call's own spawns are not this window's (`excluded`):
- * a subagent whose `session_init` names the call it was spawned under is left out when that call
- * is one of `calls`; one whose transcript names no call (an older version wrote it), when its
- * transcript began inside one of `spans`, those calls' runs.
- */
-interface CutOffWindow {
-	startedAt: number;
-	endedAt: number;
-	excluded?: {
-		calls: ReadonlySet<string>;
-		spans: ReadonlyArray<{ startedAt: number; endedAt: number }>;
-	};
-}
-
-/**
- * The subagent ids a parent's transcript entry names: a `task` result's (its settled results and
- * its spawns' progress), the ones an `eval` result's `agentResults`, a job delivery, a `wait` or a
- * kill hands it, and an eval job record's.
- */
-function recordedAgentIds(entry: SessionEntry): string[] {
-	const job = readEvalAgentJobRecord(entry);
-	return [
-		...taskResultAgentIds(entry),
-		...heldResults(entry, true).map(held => held.id),
-		...(job ? [job.agentId] : []),
-	];
-}
-
-/** The subagent ids a persisted `task` tool result names: its settled results and its spawns' progress. */
-function taskResultAgentIds(entry: SessionEntry): string[] {
-	if (entry.type !== "message" || entry.message.role !== "toolResult" || entry.message.toolName !== "task") return [];
-	return taskCardAgentIds(entry.message.details);
-}
-
-/** A subagent whose result a parent's transcript entry hands it, and when it was handed over when the entry says (epoch ms). */
-interface HeldResult {
-	id: string;
-	handedAt?: number;
-}
-
-/**
- * The subagents whose result a parent's transcript entry hands it: a `task` result's
- * results that settle their runs (a sync spawn's; a background spawn's "started" result
- * names it only in its progress), and the settled jobs a background job's delivery
- * (`async-result`), a `wait` or a kill of a job that had settled (a `write` to
- * `proc://<id>/kill`, {@link killJobReport}) returned, with the subagents such a job reports it
- * hands over (a work pool's workers, its `agentResults`). A run its abort ended (`aborted`) or
- * that was lost with its worker thread (`workerLost`) settles only when the parent took a turn
- * after the result (`wentOn`, {@link parentWentOn}), since it then read it, as after a worker
- * crashed while the parent ran on. When the parent's process goes away inside the call, the
- * agent loop still records such a result, but the parent takes no turn after it, and the
- * subagent's turn stays as its transcript left it (a stop of the run left an aborted record
- * there, which `--restore` leaves anyway). An `eval` result and a work pool's report say when their
- * handovers happened (`agentResults[].handedAt`): a cell's handovers, and the pool's drain, come
- * before the entry that holds them (the cell ends later; the owner takes the pool's result later).
- */
-function heldResults(entry: SessionEntry, wentOn: boolean): HeldResult[] {
-	if (entry.type === "custom_message") {
-		return entry.customType === ASYNC_RESULT_MESSAGE_TYPE ? settledJobResults(entry.details, wentOn) : [];
-	}
-	if (entry.type !== "message" || entry.message.role !== "toolResult") return [];
-	const { toolName, details } = entry.message;
-	if (toolName === "task") {
-		if (!isTaskToolDetails(details)) return [];
-		return details.results
-			.filter(result => wentOn || (!result.aborted && !result.workerLost))
-			.map(result => ({ id: result.id }));
-	}
-	if (toolName === "eval") return isRecord(details) ? agentResultsHeld(details.agentResults, wentOn) : [];
-	if (toolName === "wait") return settledJobResults(details, wentOn);
-	return settledJobResults(killJobReport(entry.message), wentOn);
-}
-
-/**
- * The job report a `write` result holds when it killed a job (`write proc://<id>/kill`): its
- * `proc` details, which list the jobs as a `wait` does; a kill of a job that had settled hands
- * its result over.
- */
-function killJobReport(message: { toolName: string; details?: unknown }): unknown {
-	const { details } = message;
-	if (message.toolName !== "write" || !isRecord(details) || !isRecord(details.proc)) return undefined;
-	return details.proc.op === "cancel" ? details.proc : undefined;
-}
-
-/** The subagents an `agentResults` list names (an `eval` result's, a settled job's), read as a `task` result's ({@link heldResults}), with the handover times it gives. */
-function agentResultsHeld(agentResults: unknown, wentOn: boolean): HeldResult[] {
-	if (!Array.isArray(agentResults)) return [];
-	const held: HeldResult[] = [];
-	for (const result of agentResults) {
-		if (!isRecord(result)) continue;
-		const id = stringProperty(result, "id");
-		if (!id || (!wentOn && (result.aborted === true || result.workerLost === true))) continue;
-		const handedAt = typeof result.handedAt === "number" ? result.handedAt : undefined;
-		held.push(handedAt === undefined ? { id } : { id, handedAt });
-	}
-	return held;
-}
-
-/**
- * Whether a parent's transcript entry is a turn it took, so it read the results before it
- * on its branch: an assistant message, other than the record that ends a turn when its
- * process goes away ({@link isProcessExitRecord}). A stop the session makes itself (`/new`,
- * the task executor ending a parent subagent's run) leaves that record too, but it stops the
- * turn's sync subagents with it, and `--restore` leaves their turns anyway. The user's stop
- * gives its own reason: the parent lived on and chose to stop there.
- */
-function parentWentOn(entry: SessionEntry): boolean {
-	return entry.type === "message" && entry.message.role === "assistant" && !isProcessExitRecord(entry.message);
-}
-
-/**
- * Whether `message` is the record a turn ends on when its process goes away: the
- * interrupted-turn abort ({@link isInterruptedTurnAbort}), which exit recovery writes and a
- * dispose for the process exit leaves, or the abort without a reason ({@link isReasonlessAbort})
- * that a dispose for anything else leaves (a quit, `/restart`, a signal). An abort that gives a
- * reason (the user's stop, a stopped retry, a caller's own reason) ended a turn that lived on.
- */
-function isProcessExitRecord(message: AgentMessage): boolean {
-	return (
-		isInterruptedTurnAbort(message) ||
-		(message.role === "assistant" && message.stopReason === "aborted" && isReasonlessAbort(message))
-	);
-}
-
-/**
- * The results the settled jobs of a job report hand over: an `async-result` delivery's, a
- * `wait` snapshot's or a kill's. Each settled job hands over its own agent's (`agentId`, else
- * `agentUrlId`, `jobId` or `id`) and those of the subagents it lists in its `agentResults` (a work
- * pool's workers, read as {@link heldResults} reads them). A running job hands over none.
- */
-function settledJobResults(details: unknown, wentOn: boolean): HeldResult[] {
-	if (!isRecord(details) || !Array.isArray(details.jobs)) return [];
-	const held: HeldResult[] = [];
-	for (const job of details.jobs) {
-		if (!isRecord(job) || job.status === "running") continue;
-		const id =
-			stringProperty(job, "agentId") ??
-			stringProperty(job, "agentUrlId") ??
-			stringProperty(job, "jobId") ??
-			stringProperty(job, "id");
-		if (id) held.push({ id });
-		held.push(...agentResultsHeld(job.agentResults, wentOn));
-	}
-	return held;
 }
 
 /**
@@ -897,9 +744,10 @@ function cutOffWindows(
 	entries: readonly SessionEntry[],
 	continued: boolean,
 	onCycle: () => void,
+	currentActivationId?: string,
 ): CutOffWindow[] {
 	const windows: CutOffWindow[] = [];
-	const live = liveCallWindow(conversation, entries, continued, onCycle);
+	const live = liveCallWindow(conversation, entries, continued, onCycle, currentActivationId);
 	if (live) windows.push(live);
 	const answered = new Set<string>();
 	for (const entry of conversation) {
@@ -925,12 +773,15 @@ function liveCallWindow(
 	entries: readonly SessionEntry[],
 	continued: boolean,
 	onCycle: () => void,
+	currentActivationId?: string,
 ): CutOffWindow | undefined {
 	const open = (startedAt: number | undefined): CutOffWindow | undefined =>
 		startedAt === undefined ? undefined : { startedAt, endedAt: Number.POSITIVE_INFINITY };
 	for (let index = conversation.length - 1; index >= 0; index--) {
 		const entry = conversation[index]!;
-		if (isTurnInput(entry)) return open(replyStreamStartedAt(conversation, entries, index, onCycle));
+		if (isTurnInput(entry)) {
+			return open(replyStreamStartedAt(conversation, entries, index, onCycle, currentActivationId));
+		}
 		if (entry.type !== "message") continue;
 		const { message } = entry;
 		if (message.role === "toolResult") {
@@ -1042,6 +893,7 @@ function replyStreamStartedAt(
 	entries: readonly SessionEntry[],
 	inputIndex: number,
 	onCycle: () => void,
+	currentActivationId?: string,
 ): number | undefined {
 	const onBranch = new Map(conversation.map((entry, index) => [entry.id, index]));
 	const parentOf = new Map(entries.map(entry => [entry.id, entry.parentId]));
@@ -1064,13 +916,15 @@ function replyStreamStartedAt(
 		if (forkedAt !== undefined && forkedAt >= inputIndex && forkedAt > forkIndex) forkIndex = forkedAt;
 	}
 	if (forkIndex < 0) return Date.parse(conversation[inputIndex]!.timestamp);
+	// This restore's activation cannot date a branch return in the old process.
+	// An earlier activation on that branch remains valid recorded evidence.
 	const next = conversation[forkIndex + 1];
-	return next ? Date.parse(next.timestamp) : undefined;
+	return next && next.id !== currentActivationId ? Date.parse(next.timestamp) : undefined;
 }
 
 /**
  * The entries off the selected `branch` that a tool replay left there. A replay (a restored
- * turn's, or `/retry`'s, of a batch whose every result is an error) moves the leaf back to the
+ * turn's, or `/retry`'s, of a batch whose results prove no call ran) moves the leaf back to the
  * batch's reply and runs its calls again, so the batch's first run lies on a branch of its own
  * that forks at that reply. A branch off the selected one is a replay's when both sides say so:
  * - its own contents: it forks at a reply with tool calls, holds a result of one of them, and holds
@@ -1183,7 +1037,7 @@ function replayedAfter(branch: readonly SessionEntry[], forkIndex: number, calls
  * is relaunched beside the batch. No test builds that shape, and no writer of it there is traced.
  */
 export function restoreRunsBatchAgain(branch: readonly SessionEntry[], calls: ReadonlySet<string>): boolean {
-	if (!hasRestorableTurn(branch)) return false;
+	if (!hasRestorableTurn(branch) || lastBatchStarted(branch)) return false;
 	const closed: SessionEntry[] = [...branch];
 	const abort = createInterruptedTurnAbortMessage(branch, undefined, { assumeExit: true });
 	if (abort) {
@@ -1244,15 +1098,15 @@ function isDroppedReply(entry: SessionEntry): boolean {
 /**
  * Whether `entry` is one a tool replay leaves on the branch of the batch's first run, where
  * `calls` are the calls of the batch's reply and of the dropped replies there: a result of one of
- * those calls, an error (the replay runs a batch only when every result is an error, and the calls
- * of a dropped reply have error results: a cut-off's placeholders, or a `length` stop's); a dropped
- * reply ({@link isDroppedReply}), with or without calls; the empty-stop retry's marker (the empty
- * `branch_summary` `discardEntryDurably` writes); a compaction (an overflow or length-stop
- * recovery's, or a retry's before its request); or a record that is no turn of the conversation
- * (execution starts, job, exit and discard records, a retry's model and thinking changes, usage,
- * labels, eval snapshots). A turn input (a prompt, a delivery, an IRC message), a `/clear`, another
- * branch summary, a reply that completed, and a result that is no error or of another call are
- * turns the conversation took on that branch.
+ * those calls, an error (the replay runs a batch only when every result is an error proving its
+ * call never ran, and the calls of a dropped reply have error results: a cut-off's placeholders,
+ * or a `length` stop's); a dropped reply ({@link isDroppedReply}), with or without calls; the
+ * empty-stop retry's marker (the empty `branch_summary` `discardEntryDurably` writes); a
+ * compaction (an overflow or length-stop recovery's, or a retry's before its request); or a record
+ * that is no turn of the conversation (execution starts, job, exit and discard records, a retry's
+ * model and thinking changes, usage, labels, eval snapshots). A turn input (a prompt, a delivery,
+ * an IRC message), a `/clear`, another branch summary, a reply that completed, and a result that
+ * is no error or of another call are turns the conversation took on that branch.
  */
 function leftByReplay(entry: SessionEntry, calls: ReadonlySet<string>): boolean {
 	if (entry.type === "message") {
@@ -1279,10 +1133,17 @@ function branchRunsIntoCycle(branch: readonly SessionEntry[]): boolean {
 	return branch.some(entry => entry.id === parentId);
 }
 
+/**
+ * What a parent's transcript records of its subagents ({@link SpawnedSubagents}), read from its `entries` and the
+ * branch `leafId` selects. When a walk over those entries' parents meets a cycle (from the leaf, to place the branches
+ * off the selected one, or to where a streaming reply's branch forked), restore logs one warning naming `transcript`,
+ * the transcript's stored path.
+ */
 function readSpawnedSubagents(
 	entries: readonly SessionEntry[],
 	leafId: string | null,
 	transcript: string | undefined,
+	currentActivationId?: string,
 ): SpawnedSubagents {
 	let parentCycle = false;
 	const onCycle = () => {
@@ -1371,7 +1232,7 @@ function readSpawnedSubagents(
 		}
 		return ids;
 	};
-	const windows = cutOffWindows(conversation, entries, hasRestorableTurn(branch), onCycle);
+	const windows = cutOffWindows(conversation, entries, hasRestorableTurn(branch), onCycle, currentActivationId);
 	if (parentCycle) {
 		logger.warn("Transcript holds entries whose parents run in a cycle; restore stops at the first repeat", {
 			transcript,
@@ -1406,7 +1267,7 @@ function readSpawnedSubagents(
  * that `/clear`.
  */
 function spawnedInCurrentConversation(sub: RestoreSubject, spawned: SpawnedSubagents): boolean {
-	const { spawnCallId } = sub;
+	const spawnCallId = sub.spawnCallId ?? sub.parentToolCallId;
 	if (spawnCallId !== undefined && spawned.conversationCalls.has(spawnCallId)) return true;
 	if (spawnCallId !== undefined && spawned.savedCalls.has(spawnCallId)) return false;
 	if (spawned.inConversation.has(sub.agentId)) return true;
@@ -1423,16 +1284,20 @@ function spawnedInCurrentConversation(sub: RestoreSubject, spawned: SpawnedSubag
 class SpawnRecords {
 	readonly #sessionManager: SessionManager;
 	readonly #subSessions: Record<string, RestoreSubject>;
+	readonly #currentActivationId: string;
 	#session: SpawnedSubagents | undefined;
 
-	constructor(sessionManager: SessionManager, subSessions: Record<string, RestoreSubject>) {
+	constructor(
+		sessionManager: SessionManager,
+		subSessions: Record<string, RestoreSubject>,
+		currentActivationId: string,
+	) {
 		this.#sessionManager = sessionManager;
 		this.#subSessions = subSessions;
+		this.#currentActivationId = currentActivationId;
 	}
 
-	/**
-	 * The parent's latest recorded calls for a kept-alive worker's batch, when there are any.
-	 */
+	/** The parent's latest recorded calls for a kept-alive worker's batch, when there are any. */
 	owedCallsOf(sub: Pick<RestoreSubject, "parent" | "agentId">): readonly string[] | undefined {
 		return this.#ofParent(sub.parent)?.owedCalls.get(sub.agentId);
 	}
@@ -1490,7 +1355,12 @@ class SpawnRecords {
 		const parent = this.#ofParent(sub.parent);
 		if (!parent) return false;
 		if (this.discardedByParent(sub)) return false;
-		const { spawnCallId, spawnedAt } = sub;
+		const { parentToolCallId, spawnedAt } = sub;
+		// Legacy eval bridges named their host call, not a saved parent reply's
+		// call. Unknown legacy ids must use the finished calls' time spans.
+		const spawnCallId =
+			sub.spawnCallId ??
+			(parentToolCallId !== undefined && parent.savedCalls.has(parentToolCallId) ? parentToolCallId : undefined);
 		let settledAt = parent.settled.get(sub.agentId);
 		const elsewhere =
 			spawnCallId !== undefined && parent.conversationCalls.has(spawnCallId)
@@ -1523,6 +1393,7 @@ class SpawnRecords {
 				this.#sessionManager.getEntries(),
 				this.#sessionManager.getLeafId(),
 				this.#sessionManager.getSessionFile(),
+				this.#currentActivationId,
 			);
 			return this.#session;
 		}

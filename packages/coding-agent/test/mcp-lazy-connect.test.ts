@@ -1,463 +1,550 @@
-/**
- * Tests for `lazy: true` MCP server configs.
- *
- * Contract: a lazy server never spawns at startup. `connectServers` registers
- * the tool definitions cached from the last successful connect as
- * `DeferredMCPTool`s, and the first invocation connects on demand through the
- * tool's reconnect fallback (`waitForConnection` throws while nothing is in
- * flight → `reconnectServer` → `#doReconnect` from `#serverConfigs`). A lazy
- * server with no cache stays tool-less (seeded later by `/mcp reconnect`),
- * and an invalid lazy config still surfaces a startup failure event even when
- * no eager server put a name on the status list.
- */
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
-import * as fs from "node:fs";
-import * as os from "node:os";
-import * as path from "node:path";
+import { AuthStorage } from "@oh-my-pi/pi-ai";
 import { clearCache as clearFsCache } from "@oh-my-pi/pi-coding-agent/capability/fs";
-import { getConfigRootDir, removeSyncWithRetries, removeWithRetries, setAgentDir } from "@oh-my-pi/pi-utils";
-import { loadAllMCPConfigs } from "../src/mcp/config";
-import "../src/discovery/builtin";
+import { invalidateCommandConfig } from "@oh-my-pi/pi-coding-agent/config/resolve-config-value";
+import { loadAllMCPConfigs } from "@oh-my-pi/pi-coding-agent/mcp/config";
+import { buildServerSpec } from "@oh-my-pi/pi-coding-agent/mcp/client";
+import { MCPTransportError } from "@oh-my-pi/pi-coding-agent/mcp/errors";
+import { mcpIdentity, mcpPublicIdentity } from "@oh-my-pi/pi-coding-agent/mcp/host/contract";
+import { LocalMcpHost } from "@oh-my-pi/pi-coding-agent/mcp/host/local";
+import { cacheParamsKey, McpStore } from "@oh-my-pi/pi-coding-agent/mcp/host/store";
+import { MCPManager } from "@oh-my-pi/pi-coding-agent/mcp/manager";
+import * as oauthFlow from "@oh-my-pi/pi-coding-agent/mcp/oauth-flow";
+import type { McpConnectionStatusEvent } from "@oh-my-pi/pi-coding-agent/mcp/startup-events";
+import type { MCPTool } from "@oh-my-pi/pi-coding-agent/mcp/tool-bridge";
+import type { MCPServerConfig, MCPStdioServerConfig } from "@oh-my-pi/pi-coding-agent/mcp/types";
+import { __saveDirsForTests, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
+import { ScriptedUpstreams, settle } from "./mcp-host/scripted";
 
-const originalAgentDirEnv = process.env.PI_CODING_AGENT_DIR;
-const fallbackAgentDir = path.join(getConfigRootDir(), "agent");
+const noCtx = {} as Parameters<MCPTool["execute"]>[3];
+const day = 24 * 60 * 60 * 1000;
 
-import type { CustomToolContext } from "../src/extensibility/custom-tools/types";
-import { MCPManager } from "../src/mcp/manager";
-import type { McpConnectionStatusEvent } from "../src/mcp/startup-events";
-import { DeferredMCPTool } from "../src/mcp/tool-bridge";
-import { MCPToolCache } from "../src/mcp/tool-cache";
-import type { MCPStdioServerConfig, MCPToolDefinition } from "../src/mcp/types";
-import type { AgentStorage } from "../src/session/agent-storage";
-import { LOADED_TOOL, LOADER_TOOL } from "./fixtures/lazy-loader-mcp";
-import { TOOL_NAME, TOOL_RESULT } from "./fixtures/lazy-mcp";
-
-const FIXTURE_PATH = path.join(import.meta.dir, "fixtures", "lazy-mcp.ts");
-const BUN_EXEC = process.execPath;
-
-const TOOL_DEF: MCPToolDefinition = {
-	name: TOOL_NAME,
-	description: "Fixture tool served by the lazy-connect fixture.",
-	inputSchema: { type: "object", properties: {}, additionalProperties: false },
-};
-
-function fakeStorage(): AgentStorage {
-	const store = new Map<string, string>();
-	return {
-		getCache: (key: string) => store.get(key) ?? null,
-		setCache: (key: string, value: string, _expiresAtSec: number) => {
-			store.set(key, value);
-		},
-	} as unknown as AgentStorage;
-}
-
-/** Honors each entry's expiry against `Date.now()`, the way agent.db's cache table does. */
-function expiringStorage(): AgentStorage {
-	const store = new Map<string, { value: string; expiresAtSec: number }>();
-	return {
-		getCache: (key: string) => {
-			const entry = store.get(key);
-			return entry && entry.expiresAtSec > Date.now() / 1000 ? entry.value : null;
-		},
-		setCache: (key: string, value: string, expiresAtSec: number) => {
-			store.set(key, { value, expiresAtSec });
-		},
-	} as unknown as AgentStorage;
-}
-
-function lazyConfig(markerPath: string): MCPStdioServerConfig {
-	return {
-		type: "stdio",
-		command: BUN_EXEC,
-		args: [FIXTURE_PATH],
-		env: { LAZY_MCP_SPAWN_MARKER: markerPath },
-		lazy: true,
-	};
-}
-
-describe("MCP lazy connect", () => {
-	let workDir: string;
+describe("MCP lazy connect through the host store", () => {
+	let dir: TempDir;
+	let store: McpStore;
+	let upstreams: ScriptedUpstreams;
+	let host: LocalMcpHost;
+	let manager: MCPManager;
+	let config: MCPStdioServerConfig;
+	let restoreDirs: () => void;
 
 	beforeEach(() => {
-		workDir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-mcp-lazy-"));
-	});
-
-	afterEach(() => {
-		removeSyncWithRetries(workDir);
-	});
-
-	it("registers cached tools at startup without spawning the server", async () => {
-		const marker = path.join(workDir, "spawned.marker");
-		const config = lazyConfig(marker);
-		const cache = new MCPToolCache(fakeStorage());
-		await cache.set("lazyfixture", config, [TOOL_DEF]);
-		const manager = new MCPManager(workDir, cache);
-
-		try {
-			const result = await manager.connectServers({ lazyfixture: config }, {});
-
-			expect(result.errors.size).toBe(0);
-			const tools = result.tools.filter(tool => tool.mcpServerName === "lazyfixture");
-			expect(tools).toHaveLength(1);
-			expect(tools[0]).toBeInstanceOf(DeferredMCPTool);
-			expect((tools[0] as DeferredMCPTool).mcpToolName).toBe(TOOL_NAME);
-
-			// The whole point: nothing spawned, nothing connecting.
-			expect(await Bun.file(marker).exists()).toBe(false);
-			expect(manager.getConnectionStatus("lazyfixture")).toBe("disconnected");
-		} finally {
-			await manager.disconnectAll();
-		}
-	});
-
-	it("connects on demand when a deferred tool is first invoked", async () => {
-		const marker = path.join(workDir, "spawned.marker");
-		const config = lazyConfig(marker);
-		const cache = new MCPToolCache(fakeStorage());
-		await cache.set("lazyfixture", config, [TOOL_DEF]);
-		const manager = new MCPManager(workDir, cache);
-
-		try {
-			const result = await manager.connectServers({ lazyfixture: config }, {});
-			const tool = result.tools.find(candidate => candidate.mcpServerName === "lazyfixture");
-			expect(tool).toBeInstanceOf(DeferredMCPTool);
-
-			const outcome = await (tool as DeferredMCPTool).execute(
-				"call-1",
-				{},
-				undefined,
-				{} as CustomToolContext,
-				undefined,
-			);
-
-			expect(JSON.stringify(outcome)).toContain(TOOL_RESULT);
-			expect(await Bun.file(marker).exists()).toBe(true);
-			expect(manager.getConnectionStatus("lazyfixture")).toBe("connected");
-		} finally {
-			await manager.disconnectAll();
-		}
-	});
-
-	it("grants a tool loaded on the first cached call only to the calling session", async () => {
-		const config: MCPStdioServerConfig = {
-			type: "stdio",
-			command: BUN_EXEC,
-			args: [path.join(import.meta.dir, "fixtures", "lazy-loader-mcp.ts")],
-			lazy: true,
-		};
-		const cache = new MCPToolCache(fakeStorage());
-		await cache.set("alpha", config, [{ name: LOADER_TOOL, inputSchema: { type: "object", properties: {} } }]);
-		const manager = new MCPManager(workDir, cache);
-		try {
-			await manager.connectServers({ alpha: config }, {});
-			const refreshed = Promise.withResolvers<void>();
-			manager.addNotificationListener((server, method) => {
-				if (server === "alpha" && method === "notifications/tools/list_changed") refreshed.resolve();
-			});
-			manager.openToolScope("child");
-			const loader = manager.getTools("child").find(tool => tool.mcpToolName === LOADER_TOOL)!;
-			const release = manager.trackToolCall("child", "cached-load");
-			try {
-				await loader.execute("cached-load", {}, undefined, {} as CustomToolContext, undefined);
-			} finally {
-				release();
-			}
-			await refreshed.promise;
-			expect(manager.getTools("child").map(tool => tool.mcpToolName)).toContain(LOADED_TOOL);
-			expect(manager.getTools().map(tool => tool.mcpToolName)).not.toContain(LOADED_TOOL);
-		} finally {
-			await manager.disconnectAll();
-		}
-	}, 10_000);
-
-	it("stays tool-less without cached tools and reports no error", async () => {
-		const marker = path.join(workDir, "spawned.marker");
-		const config = lazyConfig(marker);
-		const manager = new MCPManager(workDir, new MCPToolCache(fakeStorage()));
-
-		try {
-			const result = await manager.connectServers({ lazyfixture: config }, {});
-
-			expect(result.errors.size).toBe(0);
-			expect(result.tools.filter(tool => tool.mcpServerName === "lazyfixture")).toHaveLength(0);
-			expect(await Bun.file(marker).exists()).toBe(false);
-			expect(manager.getConnectionStatus("lazyfixture")).toBe("disconnected");
-		} finally {
-			await manager.disconnectAll();
-		}
-	});
-
-	it("regression: an identity edit on a dormant lazy server drops its stale deferred tools (PR #9793 round-5 review)", async () => {
-		const marker = path.join(workDir, "spawned.marker");
-		const config = lazyConfig(marker);
-		const cache = new MCPToolCache(fakeStorage());
-		await cache.set("lazyfixture", config, [TOOL_DEF]);
-		const manager = new MCPManager(workDir, cache);
-
-		try {
-			// First connect: cache hit installs the deferred catalog.
-			await manager.connectServers({ lazyfixture: config }, {});
-			expect(manager.getTools().filter(tool => tool.mcpServerName === "lazyfixture")).toHaveLength(1);
-
-			// The user edits the server's connection identity (different args);
-			// the cache no longer matches, so the old catalog belongs to the
-			// previous identity and must not stay registered — otherwise
-			// `/mcp test`'s seeding path sees "tools exist" and never seeds,
-			// and invoking the stale name connects the new server just to fail.
-			const editedConfig: MCPStdioServerConfig = {
-				...config,
-				args: [FIXTURE_PATH, "--edited"],
-			};
-			await manager.connectServers({ lazyfixture: editedConfig }, {});
-
-			expect(manager.getTools().filter(tool => tool.mcpServerName === "lazyfixture")).toHaveLength(0);
-			// Still lazy: nothing spawned throughout.
-			expect(await Bun.file(marker).exists()).toBe(false);
-			expect(manager.getConnectionStatus("lazyfixture")).toBe("disconnected");
-		} finally {
-			await manager.disconnectAll();
-		}
-	});
-
-	it("regression: /mcp disable racing the lazy cache lookup does not resurrect the server's tools", async () => {
-		const marker = path.join(workDir, "spawned.marker");
-		const config = lazyConfig(marker);
-		const cache = new MCPToolCache(fakeStorage());
-		await cache.set("lazyfixture", config, [TOOL_DEF]);
-		const manager = new MCPManager(workDir, cache);
-
-		const { promise: gate, resolve: releaseGate } = Promise.withResolvers<void>();
-		const originalGet = cache.get.bind(cache);
-		const getSpy = vi.spyOn(cache, "get").mockImplementation(async (name, cfg) => {
-			await gate;
-			return originalGet(name, cfg);
-		});
-
-		try {
-			const connectPromise = manager.connectServers({ lazyfixture: config }, {});
-			// `connectServers` runs synchronously up through the pending cache
-			// lookup mocked above; disable the server while that lookup is still
-			// in flight, then let the lookup resolve.
-			await manager.disconnectServer("lazyfixture");
-			releaseGate();
-			const result = await connectPromise;
-
-			expect(result.tools.filter(tool => tool.mcpServerName === "lazyfixture")).toHaveLength(0);
-		} finally {
-			getSpy.mockRestore();
-			await manager.disconnectAll();
-		}
-	});
-
-	it("regression: a reconnect completing during the lazy cache lookup keeps its live tools on a cache hit", async () => {
-		const marker = path.join(workDir, "spawned.marker");
-		const config = lazyConfig(marker);
-		const cache = new MCPToolCache(fakeStorage());
-		await cache.set("lazyfixture", config, [TOOL_DEF]);
-		const manager = new MCPManager(workDir, cache);
-
-		const { promise: gate, resolve: releaseGate } = Promise.withResolvers<void>();
-		const originalGet = cache.get.bind(cache);
-		const getSpy = vi.spyOn(cache, "get").mockImplementation(async (name, cfg) => {
-			await gate;
-			return originalGet(name, cfg);
-		});
-
-		try {
-			const connectPromise = manager.connectServers({ lazyfixture: config }, {});
-			// A first use connects the server while the startup lookup is still
-			// pending; the older cache snapshot must not replace its live catalog.
-			await manager.reconnectServer("lazyfixture");
-			expect(manager.getConnectionStatus("lazyfixture")).toBe("connected");
-			releaseGate();
-			await connectPromise;
-
-			const tools = manager.getTools().filter(tool => tool.mcpServerName === "lazyfixture");
-			expect(tools).toHaveLength(1);
-			expect(tools[0]).not.toBeInstanceOf(DeferredMCPTool);
-		} finally {
-			getSpy.mockRestore();
-			await manager.disconnectAll();
-		}
-	});
-
-	it("regression: a reconnect completing during the lazy cache lookup keeps its live tools on a cache miss", async () => {
-		const marker = path.join(workDir, "spawned.marker");
-		const config = lazyConfig(marker);
-		const cache = new MCPToolCache(fakeStorage());
-		await cache.set("lazyfixture", config, [TOOL_DEF]);
-		const manager = new MCPManager(workDir, cache);
-
-		try {
-			// Cache hit installs the deferred catalog.
-			await manager.connectServers({ lazyfixture: config }, {});
-
-			const { promise: gate, resolve: releaseGate } = Promise.withResolvers<void>();
-			const originalGet = cache.get.bind(cache);
-			const getSpy = vi.spyOn(cache, "get").mockImplementation(async (name, cfg) => {
-				await gate;
-				return originalGet(name, cfg);
-			});
-			try {
-				// An identity edit misses the cache; while that lookup is pending,
-				// a first use connects the edited server and installs its live
-				// catalog, which the miss must not clear.
-				const editedConfig: MCPStdioServerConfig = { ...config, args: [FIXTURE_PATH, "--edited"] };
-				const connectPromise = manager.connectServers({ lazyfixture: editedConfig }, {});
-				await manager.reconnectServer("lazyfixture");
-				expect(manager.getConnectionStatus("lazyfixture")).toBe("connected");
-				releaseGate();
-				await connectPromise;
-			} finally {
-				getSpy.mockRestore();
-			}
-
-			const tools = manager.getTools().filter(tool => tool.mcpServerName === "lazyfixture");
-			expect(tools).toHaveLength(1);
-			expect(tools[0]).not.toBeInstanceOf(DeferredMCPTool);
-		} finally {
-			await manager.disconnectAll();
-		}
-	});
-
-	it("regression: a lazy server that starts dormant keeps its cached catalog past the cache TTL since its last connect", async () => {
-		// PR #9793 review (Codex, manager.ts:818): a lazy server's catalog
-		// was written only by a real connect, so one that sat dormant for
-		// longer than the 30-day cache TTL lost it and had no tool left to
-		// trigger the first-use connect.
-		const day = 24 * 60 * 60 * 1000;
-		const start = Date.now();
-		const clock = vi.spyOn(Date, "now").mockReturnValue(start);
-		const marker = path.join(workDir, "spawned.marker");
-		const config = lazyConfig(marker);
-		const cache = new MCPToolCache(expiringStorage());
-		const writes: Promise<void>[] = [];
-		const originalSet = cache.set.bind(cache);
-		const setSpy = vi.spyOn(cache, "set").mockImplementation((name, cfg, tools) => {
-			const write = originalSet(name, cfg, tools);
-			writes.push(write);
-			return write;
-		});
-
-		try {
-			await cache.set("lazyfixture", config, [TOOL_DEF]);
-
-			clock.mockReturnValue(start + 20 * day);
-			const dayTwenty = new MCPManager(workDir, cache);
-			await dayTwenty.connectServers({ lazyfixture: config }, {});
-			await Promise.all(writes);
-			await dayTwenty.disconnectAll();
-
-			clock.mockReturnValue(start + 40 * day);
-			const dayForty = new MCPManager(workDir, cache);
-			try {
-				const result = await dayForty.connectServers({ lazyfixture: config }, {});
-				expect(result.tools.filter(tool => tool.mcpServerName === "lazyfixture")).toHaveLength(1);
-				expect(await Bun.file(marker).exists()).toBe(false);
-			} finally {
-				await dayForty.disconnectAll();
-			}
-		} finally {
-			setSpy.mockRestore();
-			clock.mockRestore();
-		}
-	});
-
-	it("reports a startup failure for an invalid lazy config even with no eager servers", async () => {
-		const config: MCPStdioServerConfig = { type: "stdio", command: "", lazy: true };
-		const manager = new MCPManager(workDir, new MCPToolCache(fakeStorage()));
-		const events: McpConnectionStatusEvent[] = [];
-
-		try {
-			const result = await manager.connectServers({ broken: config }, {}, event => events.push(event));
-
-			expect(result.errors.get("broken")).toContain('requires "command"');
-			expect(events.some(event => event.type === "failed" && event.serverName === "broken")).toBe(true);
-		} finally {
-			await manager.disconnectAll();
-		}
-	});
-
-	it("regression: the headless startup barrier does not report a dormant lazy server as unavailable", async () => {
-		// Print mode warns on stderr for every server `waitForStartup` lists as
-		// pending or failed, and exits 1 under OMP_MCP_REQUIRE_READY=1. A lazy
-		// server is dormant on purpose; only an invalid lazy config is a failure.
-		const marker = path.join(workDir, "spawned.marker");
-		const config = lazyConfig(marker);
-		const cache = new MCPToolCache(fakeStorage());
-		await cache.set("lazyfixture", config, [TOOL_DEF]);
-		const manager = new MCPManager(workDir, cache);
-
-		try {
-			await manager.connectServers({ lazyfixture: config, broken: { type: "stdio", command: "", lazy: true } }, {});
-			const status = await manager.waitForStartup(1_000);
-
-			expect(status.pending).toEqual([]);
-			expect(status.failed.map(entry => entry.name)).toEqual(["broken"]);
-			expect(status.failed[0]?.error).toContain('requires "command"');
-			expect(await Bun.file(marker).exists()).toBe(false);
-		} finally {
-			await manager.disconnectAll();
-		}
-	});
-});
-
-/**
- * Regression: `lazy` must survive the discovery pipeline, not just direct
- * `connectServers` calls. The builtin provider owns `~/.omp/agent/mcp.json`
- * and project `.omp/mcp.json` with its own field-by-field parse; dropping the
- * flag there silently turns a lazy server eager and re-fires its launch side
- * effects on every session boot (the deel secrets-wrapper incident).
- */
-describe("lazy survives config discovery", () => {
-	let tempHome = "";
-	let projectDir = "";
-	let userAgentDir = "";
-	let originalHome: string | undefined;
-
-	beforeEach(async () => {
-		originalHome = process.env.HOME;
-		tempHome = await fs.promises.mkdtemp(path.join(os.tmpdir(), "omp-mcp-lazy-home-"));
-		projectDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "omp-mcp-lazy-project-"));
-		userAgentDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "omp-mcp-lazy-agent-"));
-		process.env.HOME = tempHome;
-		vi.spyOn(os, "homedir").mockReturnValue(tempHome);
-		setAgentDir(userAgentDir);
-		clearFsCache();
-		await fs.promises.mkdir(path.join(projectDir, ".omp"), { recursive: true });
-		await Bun.write(
-			path.join(projectDir, ".omp", "mcp.json"),
-			JSON.stringify({ mcpServers: { projlazy: { command: "proj-lazy-cmd", lazy: true } } }),
-		);
-		await Bun.write(
-			path.join(userAgentDir, "mcp.json"),
-			JSON.stringify({
-				mcpServers: {
-					userlazy: { command: "user-lazy-cmd", lazy: true },
-					usereager: { command: "user-eager-cmd" },
-				},
-			}),
-		);
+		dir = TempDir.createSync("@omp-mcp-lazy-");
+		restoreDirs = __saveDirsForTests();
+		setAgentDir(dir.join("agent"));
+		store = McpStore.open(dir.join("cache"));
+		upstreams = new ScriptedUpstreams();
+		upstreams.capabilities = { tools: { listChanged: true } };
+		host = new LocalMcpHost({ store, upstreams });
+		manager = new MCPManager(dir.path(), undefined, undefined, host);
+		config = { type: "stdio", command: "scripted", lazy: true };
 	});
 
 	afterEach(async () => {
 		vi.restoreAllMocks();
-		clearFsCache();
-		if (originalAgentDirEnv) {
-			setAgentDir(originalAgentDirEnv);
-		} else {
-			setAgentDir(fallbackAgentDir);
-			delete process.env.PI_CODING_AGENT_DIR;
+		await manager.disconnectAll();
+		await host.dispose();
+		restoreDirs();
+		await dir.remove();
+	});
+
+	function seed(era: "modern" | "legacy" = "modern", server: MCPServerConfig = config): void {
+		const spec = buildServerSpec(server, dir.path());
+		store.setEra(mcpPublicIdentity(spec), era);
+		const key = mcpIdentity(spec);
+		store.put(key, "server/discover", cacheParamsKey(undefined), upstreams.discoverResult(), 0);
+		store.put(
+			key,
+			"tools/list",
+			cacheParamsKey(undefined),
+			{
+				resultType: "complete",
+				tools: upstreams.tools.map(name => ({ name, inputSchema: { type: "object" } })),
+			},
+			0,
+		);
+	}
+
+	it.each(["modern", "legacy"] as const)(
+		"serves stale %s tools without probing or starting, then starts on first call",
+		async era => {
+			seed(era);
+			const result = await manager.connectServers({ lazyfixture: config }, {});
+			expect(result.errors.size).toBe(0);
+			expect(result.connectedServers).toEqual([]);
+			expect(result.tools.map(tool => tool.mcpToolName)).toEqual(["alpha"]);
+			expect(manager.getConnectionStatus("lazyfixture")).toBe("disconnected");
+			expect(manager.getConnectedServers()).toEqual([]);
+			await settle();
+			expect(upstreams.probes).toBe(0);
+			expect(upstreams.startAttempts).toBe(0);
+
+			const outcome = await result.tools[0]!.execute("first-use", { value: "demand" }, undefined, noCtx);
+			expect(outcome.details?.isError).not.toBe(true);
+			expect(JSON.stringify(outcome)).toContain("demand");
+			expect(upstreams.startAttempts).toBe(1);
+			expect(manager.getConnectionStatus("lazyfixture")).toBe("connected");
+		},
+	);
+
+	it("attributes a tool loaded by the first cached call only to its calling session", async () => {
+		upstreams.tools = ["loader"];
+		seed();
+		await manager.connectServers({ lazyfixture: config }, {});
+		expect(upstreams.startAttempts).toBe(0);
+		const refreshed = Promise.withResolvers<void>();
+		const unsubscribe = manager.addNotificationListener((server, method) => {
+			if (server === "lazyfixture" && method === "notifications/tools/list_changed") refreshed.resolve();
+		});
+		upstreams.handler = async method => {
+			if (method !== "tools/call") return undefined;
+			upstreams.tools = ["loader", "loaded"];
+			upstreams.last.listens[0].sink("notifications/tools/list_changed", {});
+			// The server announces the tool before replying, without relying on a guessed delay.
+			await refreshed.promise;
+			return { resultType: "complete", content: [{ type: "text", text: "ok" }] };
+		};
+		manager.openToolScope("child");
+		const loader = manager.getTools("child").find(tool => tool.mcpToolName === "loader");
+		if (!loader) throw new Error("expected cached loader");
+		const release = manager.trackToolCall("child", "cached-load");
+		try {
+			await loader.execute("cached-load", {}, undefined, noCtx);
+			expect(manager.getTools("child").map(tool => tool.mcpToolName)).toContain("loaded");
+			expect(manager.getTools().map(tool => tool.mcpToolName)).not.toContain("loaded");
+			expect(upstreams.startAttempts).toBe(1);
+		} finally {
+			release();
+			unsubscribe();
 		}
-		if (originalHome === undefined) delete process.env.HOME;
-		else process.env.HOME = originalHome;
-		await removeWithRetries(tempHome);
-		await removeWithRetries(projectDir);
-		await removeWithRetries(userAgentDir);
+	});
+
+	it.each([false, true])(
+		"stays tool-less without a complete cache (era stored: %s), then manual reconnect seeds tools",
+		async eraStored => {
+			if (eraStored) {
+				const spec = buildServerSpec(config, dir.path());
+				store.setEra(mcpPublicIdentity(spec), "modern");
+				store.put(mcpIdentity(spec), "server/discover", cacheParamsKey(undefined), upstreams.discoverResult(), 0);
+			}
+			const result = await manager.connectServers({ lazyfixture: config }, {});
+			expect(result.errors.size).toBe(0);
+			expect(result.tools).toEqual([]);
+			expect(manager.getConnectionStatus("lazyfixture")).toBe("disconnected");
+			expect(upstreams.probes).toBe(0);
+			expect(upstreams.startAttempts).toBe(0);
+			expect(await manager.reconnectServer("lazyfixture", { manual: true })).not.toBeNull();
+			expect(manager.getTools().map(tool => tool.mcpToolName)).toEqual(["alpha"]);
+		},
+	);
+
+	it.each(["stdio", "http"] as const)(
+		"does not run a dormant %s credential helper on a cache miss",
+		async transport => {
+			const marker = dir.join("credential-ran");
+			const helper = dir.join("credential-helper.ts");
+			await Bun.write(
+				helper,
+				`await Bun.write(${JSON.stringify(marker)}, "ran"); process.stdout.write("fixture-credential");`,
+			);
+			const command = `!${JSON.stringify(process.execPath)} ${JSON.stringify(helper)}`;
+			const server: MCPServerConfig =
+				transport === "stdio"
+					? { ...config, env: { OMP_LAZY_TEST_CREDENTIAL: command } }
+					: { type: "http", url: "https://lazy.example/mcp", headers: { Authorization: command }, lazy: true };
+			try {
+				const result = await manager.connectServers({ lazyfixture: server }, {}, undefined, 0);
+				expect(result.errors.size).toBe(0);
+				expect(result.tools).toEqual([]);
+				expect(manager.getConnectionStatus("lazyfixture")).toBe("disconnected");
+				expect(await Bun.file(marker).exists()).toBe(false);
+				expect(upstreams.probes).toBe(0);
+				expect(upstreams.startAttempts).toBe(0);
+				expect(await manager.reconnectServer("lazyfixture", { manual: true })).not.toBeNull();
+				expect(await Bun.file(marker).text()).toBe("ran");
+				expect(manager.getConnectionStatus("lazyfixture")).toBe("connected");
+			} finally {
+				invalidateCommandConfig(command);
+			}
+		},
+	);
+
+	it.each(["stdio", "http"] as const)(
+		"restores a cold %s command catalog without helper output and resolves fresh credentials before first use",
+		async transport => {
+			const marker = dir.join("credential-ran");
+			const helper = dir.join("credential-helper.ts");
+			await Bun.write(
+				helper,
+				`await Bun.write(${JSON.stringify(marker)}, "ran"); process.stdout.write("old-account");`,
+			);
+			const command = `!${JSON.stringify(process.execPath)} ${JSON.stringify(helper)}`;
+			const server: MCPServerConfig =
+				transport === "stdio"
+					? { ...config, env: { API_TOKEN: command } }
+					: { type: "http", url: "https://lazy.example/mcp", headers: { Authorization: command }, lazy: true };
+			try {
+				await manager.connectServers({ lazyfixture: { ...server, lazy: false } }, {}, undefined, 0);
+				await manager.disconnectAll();
+				await host.dispose();
+				invalidateCommandConfig(command);
+				await Bun.write(marker, "dormant");
+				await Bun.write(
+					helper,
+					`await Bun.write(${JSON.stringify(marker)}, "ran"); process.stdout.write("new-account");`,
+				);
+				upstreams = new ScriptedUpstreams();
+				upstreams.capabilities = { tools: { listChanged: true } };
+				store = McpStore.open(dir.join("cache"));
+				host = new LocalMcpHost({ store, upstreams });
+				manager = new MCPManager(dir.path(), undefined, undefined, host);
+				const start = vi.spyOn(upstreams, "start");
+				const result = await manager.connectServers({ lazyfixture: server }, {}, undefined, 0);
+				expect(result.tools.map(tool => tool.mcpToolName)).toEqual(["alpha"]);
+				expect(manager.getConnection("lazyfixture")?.catalogState).toBe("seed");
+				expect(manager.getConnection("lazyfixture")?.transport.connected).toBe(false);
+				expect(manager.getConnectionStatus("lazyfixture")).toBe("disconnected");
+				expect(await Bun.file(marker).text()).toBe("dormant");
+				expect(upstreams.probes).toBe(0);
+				expect(upstreams.startAttempts).toBe(0);
+				// Another consumer cached this command after startup; first use must still refresh it.
+				await manager.prepareConfig(server);
+				await Bun.write(
+					helper,
+					`await Bun.write(${JSON.stringify(marker)}, "ran"); process.stdout.write("first-use-account");`,
+				);
+				await Bun.write(marker, "primed");
+				const catalogStarted = Promise.withResolvers<void>();
+				const releaseCatalog = Promise.withResolvers<void>();
+				upstreams.handler = async method => {
+					if (method === "tools/list") {
+						catalogStarted.resolve();
+						await releaseCatalog.promise;
+					}
+					return undefined;
+				};
+				const call = result.tools[0]!.execute("first-use", { value: "demand" }, undefined, noCtx);
+				try {
+					await catalogStarted.promise;
+					expect(upstreams.count("tools/call")).toBe(0);
+					expect(manager.getConnectionStatus("lazyfixture")).toBe("connecting");
+				} finally {
+					releaseCatalog.resolve();
+				}
+				const outcome = await call;
+				expect(outcome.details?.isError).not.toBe(true);
+				expect(JSON.stringify(outcome)).toContain("demand");
+				expect(await Bun.file(marker).text()).toBe("ran");
+				const spec = start.mock.calls[0]?.[0];
+				expect(spec?.transport === "stdio" ? spec.env.API_TOKEN : spec?.headers.Authorization).toBe(
+					"first-use-account",
+				);
+				expect(upstreams.count("tools/call")).toBe(1);
+				expect(manager.getConnection("lazyfixture")?.catalogState).toBe("discovered");
+				expect(manager.getConnectionStatus("lazyfixture")).toBe("connected");
+			} finally {
+				invalidateCommandConfig(command);
+			}
+		},
+	);
+
+	it("retries a retryable upstream start failure without duplicating the first invocation", async () => {
+		seed();
+		const result = await manager.connectServers({ lazyfixture: config }, {});
+		upstreams.startError = new MCPTransportError({
+			transport: "stdio",
+			stage: "connect",
+			failure: "connect",
+			message: "temporary start failure",
+			retryable: true,
+		});
+		const start = upstreams.start.bind(upstreams);
+		vi.spyOn(upstreams, "start").mockImplementation(async (...args) => {
+			try {
+				return await start(...args);
+			} finally {
+				upstreams.startError = undefined;
+			}
+		});
+		const outcome = await result.tools[0]!.execute("retry-first-use", { value: "retried" }, undefined, noCtx);
+		expect(outcome.details?.isError).not.toBe(true);
+		expect(JSON.stringify(outcome)).toContain("retried");
+		expect(upstreams.startAttempts).toBe(2);
+		expect(upstreams.count("tools/call")).toBe(1);
+	});
+
+	it.each(["helper", "declared account", "cwd", "profile", "literal policy", "command policy", "auth binding"])(
+		"does not expose another command catalog after changing %s",
+		async boundary => {
+			const command = "!printf fixture-token";
+			const otherCommand = "!printf other-token";
+			config = { ...config, env: { API_TOKEN: command, ACCOUNT: "one" } };
+			if (boundary === "command policy") config = { ...config, envPolicy: "literal" };
+			try {
+				await manager.connectServers({ lazyfixture: { ...config, lazy: false } }, {}, undefined, 0);
+				await manager.disconnectAll();
+				invalidateCommandConfig(command);
+				const starts = upstreams.startAttempts;
+				const probes = upstreams.probes;
+				let changed = config;
+				if (boundary === "helper") changed = { ...config, env: { ...config.env, API_TOKEN: otherCommand } };
+				if (boundary === "declared account") changed = { ...config, env: { ...config.env, ACCOUNT: "two" } };
+				if (boundary === "cwd") changed = { ...config, cwd: "elsewhere" };
+				if (boundary === "profile") setAgentDir(dir.join("other-profile"));
+				if (boundary === "literal policy") changed = { ...config, envPolicy: "literal" };
+				if (boundary === "command policy") changed = { ...config, envPolicy: undefined };
+				if (boundary === "auth binding") changed = { ...config, auth: { type: "oauth", credentialId: "another" } };
+				const result = await manager.connectServers({ lazyfixture: changed }, {}, undefined, 0);
+				expect(result.tools).toEqual([]);
+				expect(result.errors.size).toBe(0);
+				expect(manager.getConnectionStatus("lazyfixture")).toBe("disconnected");
+				expect(upstreams.startAttempts).toBe(starts);
+				expect(upstreams.probes).toBe(probes);
+			} finally {
+				invalidateCommandConfig(command);
+				invalidateCommandConfig(otherCommand);
+			}
+		},
+	);
+
+	it("reads stored OAuth credentials without refreshing until a dormant tool is used", async () => {
+		const auth = await AuthStorage.create(":memory:");
+		const credentialId = "mcp_lazy_test";
+		const staleAccess = "stale-access";
+		await auth.credentials.set(credentialId, {
+			type: "oauth",
+			access: staleAccess,
+			refresh: "refresh-token",
+			expires: Date.now() - 60_000,
+		});
+		manager.setAuthStorage(auth);
+		config = { ...config, auth: { type: "oauth", credentialId, tokenUrl: "https://lazy.example/token" } };
+		seed("modern", { ...config, env: { OAUTH_ACCESS_TOKEN: staleAccess } });
+		const refresh = vi.spyOn(oauthFlow, "refreshMCPOAuthToken").mockResolvedValue({
+			access: "fresh-access",
+			refresh: "fresh-refresh",
+			expires: Date.now() + 3_600_000,
+		});
+		const start = vi.spyOn(upstreams, "start");
+		const catalogStarted = Promise.withResolvers<void>();
+		const releaseCatalog = Promise.withResolvers<void>();
+		const connected = Promise.withResolvers<void>();
+		const connectedStates: string[] = [];
+		const stop = manager.addConnectionStatusListener(event => {
+			if (event.type !== "connected" || event.serverName !== "lazyfixture") return;
+			connectedStates.push(manager.getConnectionStatus("lazyfixture"));
+			connected.resolve();
+		});
+		try {
+			const result = await manager.connectServers({ lazyfixture: config }, {}, undefined, 0);
+			expect(result.tools.map(tool => tool.mcpToolName)).toEqual(["alpha"]);
+			expect(refresh).not.toHaveBeenCalled();
+			expect(upstreams.probes).toBe(0);
+			expect(upstreams.startAttempts).toBe(0);
+			upstreams.tools = ["alpha", "fresh_tool"];
+			upstreams.handler = async method => {
+				if (method === "tools/list") {
+					catalogStarted.resolve();
+					await releaseCatalog.promise;
+				}
+				return undefined;
+			};
+			const outcome = await result.tools[0]!.execute("first-use", { value: "demand" }, undefined, noCtx);
+			expect(outcome.details?.isError).not.toBe(true);
+			expect(refresh).toHaveBeenCalledTimes(1);
+			const spec = start.mock.calls[0]?.[0];
+			expect(spec?.transport === "stdio" ? spec.env.OAUTH_ACCESS_TOKEN : undefined).toBe("fresh-access");
+			await catalogStarted.promise;
+			expect(connectedStates).toEqual([]);
+			expect(manager.getConnectionStatus("lazyfixture")).toBe("connecting");
+			releaseCatalog.resolve();
+			await connected.promise;
+			expect(manager.getConnectionStatus("lazyfixture")).toBe("connected");
+			expect(connectedStates).toEqual(["connected"]);
+			expect(manager.getTools().map(tool => tool.mcpToolName)).toEqual(["alpha", "fresh_tool"]);
+		} finally {
+			releaseCatalog.resolve();
+			stop();
+			await manager.disconnectAll();
+			auth.close();
+		}
+	});
+
+	it("drops a dormant server's old tools when its connection identity changes", async () => {
+		seed();
+		await manager.connectServers({ lazyfixture: config }, {});
+		expect(manager.getTools()).toHaveLength(1);
+		await manager.connectServers({ lazyfixture: { ...config, args: ["edited"] } }, {});
+		expect(manager.getTools()).toEqual([]);
+		expect(manager.getConnectionStatus("lazyfixture")).toBe("disconnected");
+		expect(upstreams.startAttempts).toBe(0);
+		expect(upstreams.probes).toBe(0);
+	});
+
+	it.each([false, true])("supersedes a pending lazy lookup with the newer config (new cache hit: %s)", async hit => {
+		seed();
+		const newer = { ...config, command: "edited" };
+		if (hit) {
+			upstreams.tools = ["fresh_tool"];
+			seed("modern", newer);
+		}
+		const entered = Promise.withResolvers<void>();
+		const gate = Promise.withResolvers<void>();
+		const resolve = host.resolve.bind(host);
+		vi.spyOn(host, "resolve").mockImplementation(async (spec, signal) => {
+			if (spec.transport === "stdio" && spec.command === config.command && spec.cacheOnly) {
+				entered.resolve();
+				await gate.promise;
+			}
+			return resolve(spec, signal);
+		});
+		const startup = manager.connectServers({ lazyfixture: config }, {}, undefined, 0);
+		let repeated: Promise<unknown> | undefined;
+		let readiness: Promise<unknown> | undefined;
+		try {
+			await entered.promise;
+			repeated = manager.connectServers({ lazyfixture: { ...config } }, {});
+			let ready = false;
+			readiness = manager.waitForStartup(0).then(status => {
+				ready = true;
+				return status;
+			});
+			await settle();
+			expect(ready).toBe(false);
+			await manager.connectServers({ lazyfixture: newer }, {}, undefined, 0);
+		} finally {
+			gate.resolve();
+			await Promise.all([startup, repeated, readiness]);
+		}
+		expect(manager.getServerConfig("lazyfixture")).toEqual(newer);
+		expect(manager.getTools().map(tool => tool.mcpToolName)).toEqual(hit ? ["fresh_tool"] : []);
+		expect(manager.getConnectionStatus("lazyfixture")).toBe("disconnected");
+		expect(await manager.waitForStartup(0)).toEqual({ connected: [], pending: [], failed: [] });
+		expect(upstreams.probes).toBe(0);
+		expect(upstreams.startAttempts).toBe(0);
+	});
+
+	it.each(["server", "all"])("does not resurrect tools after disconnecting %s during a store lookup", async scope => {
+		seed();
+		const entered = Promise.withResolvers<void>();
+		const gate = Promise.withResolvers<void>();
+		const resolve = host.resolve.bind(host);
+		vi.spyOn(host, "resolve").mockImplementation(async (spec, signal) => {
+			if (spec.cacheOnly) {
+				entered.resolve();
+				await gate.promise;
+			}
+			return resolve(spec, signal);
+		});
+		const startup = manager.connectServers({ lazyfixture: config }, {});
+		await entered.promise;
+		if (scope === "server") await manager.disconnectServer("lazyfixture");
+		else await manager.disconnectAll();
+		gate.resolve();
+		await startup;
+		expect(manager.getTools()).toEqual([]);
+		expect(upstreams.startAttempts).toBe(0);
+	});
+
+	it.each([false, true])(
+		"keeps a reconnect's live catalog when a stale lazy lookup settles (cache hit: %s)",
+		async hit => {
+			if (hit) seed();
+			const entered = Promise.withResolvers<void>();
+			const gate = Promise.withResolvers<void>();
+			const resolve = host.resolve.bind(host);
+			vi.spyOn(host, "resolve").mockImplementation(async (spec, signal) => {
+				if (spec.cacheOnly) {
+					entered.resolve();
+					await gate.promise;
+				}
+				return resolve(spec, signal);
+			});
+			const startup = manager.connectServers({ lazyfixture: config }, {});
+			await entered.promise;
+			expect(await manager.reconnectServer("lazyfixture", { manual: true })).not.toBeNull();
+			gate.resolve();
+			await startup;
+			expect(manager.getConnectionStatus("lazyfixture")).toBe("connected");
+			expect(manager.getConnection("lazyfixture")?.transport.cacheOnly).toBe(false);
+			expect(manager.getTools().map(tool => tool.mcpToolName)).toEqual(["alpha"]);
+		},
+	);
+
+	it("keeps catalogs beyond 30 days since the last connect when dormant sessions still use them", async () => {
+		const start = Date.now();
+		const clock = vi.spyOn(Date, "now").mockReturnValue(start);
+		seed("legacy");
+		clock.mockReturnValue(start + 20 * day);
+		await manager.connectServers({ lazyfixture: config }, {});
+		expect(manager.getTools()).toHaveLength(1);
+		await manager.disconnectAll();
+		await host.dispose();
+		clock.mockReturnValue(start + 40 * day);
+		store = McpStore.open(dir.join("cache"));
+		host = new LocalMcpHost({ store, upstreams });
+		manager = new MCPManager(dir.path(), undefined, undefined, host);
+		await manager.connectServers({ lazyfixture: config }, {});
+		expect(manager.getTools()).toHaveLength(1);
+		expect(upstreams.startAttempts).toBe(0);
+		expect(upstreams.probes).toBe(0);
+	});
+
+	it("excludes valid dormant servers from readiness but reports an invalid lazy config", async () => {
+		seed();
+		const events: McpConnectionStatusEvent[] = [];
+		const result = await manager.connectServers(
+			{
+				lazyfixture: config,
+				broken: { type: "stdio", command: "", lazy: true },
+			},
+			{},
+			event => events.push(event),
+		);
+		expect(result.errors.get("broken")).toContain('requires "command"');
+		expect(events.some(event => event.type === "failed" && event.serverName === "broken")).toBe(true);
+		const status = await manager.waitForStartup(1000);
+		expect(status.pending).toEqual([]);
+		expect(status.connected).toEqual([]);
+		expect(status.failed.map(entry => entry.name)).toEqual(["broken"]);
+		expect(upstreams.startAttempts).toBe(0);
+	});
+});
+
+// The native provider parses user and project `mcp.json` field by field; dropping `lazy` there
+// turns a lazy server eager and repeats its launch side effects in every session.
+describe("lazy survives config discovery", () => {
+	let dir: TempDir;
+	let restoreDirs: () => void;
+
+	beforeEach(() => {
+		restoreDirs = __saveDirsForTests();
+		dir = TempDir.createSync("@omp-mcp-lazy-discovery-");
+		setAgentDir(dir.join("agent"));
+		clearFsCache();
+	});
+
+	afterEach(async () => {
+		clearFsCache();
+		restoreDirs();
+		await dir.remove();
 	});
 
 	it("carries lazy from user and project mcp.json into server configs", async () => {
-		const result = await loadAllMCPConfigs(projectDir, { filterExa: false });
+		await Bun.write(
+			dir.join("project", ".omp", "mcp.json"),
+			JSON.stringify({ mcpServers: { projlazy: { command: "proj-lazy-cmd", lazy: true } } }),
+		);
+		await Bun.write(
+			dir.join("agent", "mcp.json"),
+			JSON.stringify({
+				mcpServers: {
+					userlazy: { command: "user-lazy-cmd", lazy: "1" },
+					usereager: { command: "user-eager-cmd" },
+				},
+			}),
+		);
+		const result = await loadAllMCPConfigs(dir.join("project"), { filterExa: false });
 		expect(result.configs.userlazy?.lazy).toBe(true);
 		expect(result.configs.projlazy?.lazy).toBe(true);
 		expect(result.configs.usereager?.lazy).toBeUndefined();

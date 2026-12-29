@@ -2,15 +2,18 @@ import { expect, test } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { CURRENT_SESSION_VERSION } from "../../src/session/session-entries";
 import { answer, GATEWAY, gatewayModelsYml } from "../helpers/anthropic-gateway";
 
 const MODEL = "claude-opus-5-5";
 const KEY = `sk-proj-${"A1b2".repeat(11)}`;
 const DESTINATION = "gs://capture-fixture/fixtures";
+const CLOUD_TOKEN = "test-cloud-token";
 
 function intercept(afterManifest?: () => Promise<void>) {
 	const objects = new Map<string, Buffer>();
 	const sent: { pathname: string; body: Buffer }[] = [];
+	let directMetadataRequests = 0;
 	let metadataDenied = false;
 	const server = Bun.serve({
 		hostname: "127.0.0.1",
@@ -18,16 +21,17 @@ function intercept(afterManifest?: () => Promise<void>) {
 		async fetch(request) {
 			const url = new URL(request.url);
 			if (url.pathname.startsWith("/computeMetadata/")) {
+				directMetadataRequests++;
 				return metadataDenied
 					? new Response(null, { status: 403 })
 					: Response.json(
-							{ access_token: "test-cloud-token", expires_in: 300 },
+							{ access_token: CLOUD_TOKEN, expires_in: 300 },
 							{ headers: { "Metadata-Flavor": "Google" } },
 						);
 			}
 			if (url.pathname === "/storage/v1/b/capture-fixture/o") {
 				const prefix = url.searchParams.get("prefix");
-				if (!prefix || request.headers.get("authorization") !== "Bearer test-cloud-token")
+				if (!prefix || request.headers.get("authorization") !== `Bearer ${CLOUD_TOKEN}`)
 					return new Response(null, { status: 403 });
 				return Response.json({
 					items: Array.from(objects, ([name, body]) => ({
@@ -48,7 +52,7 @@ function intercept(afterManifest?: () => Promise<void>) {
 				const name = url.searchParams.get("name");
 				if (
 					!name ||
-					request.headers.get("authorization") !== "Bearer test-cloud-token" ||
+					request.headers.get("authorization") !== `Bearer ${CLOUD_TOKEN}` ||
 					url.searchParams.get("ifGenerationMatch") !== "0"
 				) {
 					return new Response(null, { status: 403 });
@@ -69,6 +73,9 @@ function intercept(afterManifest?: () => Promise<void>) {
 		server,
 		objects,
 		sent,
+		get directMetadataRequests() {
+			return directMetadataRequests;
+		},
 		denyMetadata: (denied = true) => {
 			metadataDenied = denied;
 		},
@@ -82,11 +89,14 @@ async function runSession(
 	inject: string,
 	options: {
 		hook?: string;
+		metadataHost?: string;
 		credential?: string;
 		resume?: string;
+		resumeFile?: string;
 		opaque?: boolean;
 		fileReference?: boolean;
 		brokenLease?: boolean;
+		project?: string;
 		onSpawn?: (kill: () => Promise<number>) => void;
 	} = {},
 ) {
@@ -101,6 +111,8 @@ async function runSession(
 		path.join(root, "config.yml"),
 		`session:\n  captureProviderRequests: ${enabled}\n  providerCaptureDestination: ${DESTINATION}\n`,
 	);
+	const project = path.join(root, "project");
+	if (options.project !== undefined) await Bun.write(path.join(project, ".omp", "config.yml"), options.project);
 	await Bun.write(
 		path.join(root, "models.yml"),
 		gatewayModelsYml()
@@ -136,26 +148,29 @@ globalThis.fetch = Object.assign((input, init) => {
 			"--session-dir",
 			sessions,
 			...(options.resume ? ["--session-id", options.resume] : []),
+			...(options.resumeFile ? ["--resume", options.resumeFile, "--resume-in-cwd"] : []),
 			"--no-extensions",
 			"--extension",
 			extension,
 			"--no-skills",
 			"--no-rules",
 			"--no-lsp",
-			"--no-tools",
+			"--tools",
+			"read",
 			"--model",
 			`anthropic/${MODEL}`,
 			"-p",
 			"Reply once.",
 		],
 		{
-			cwd: root,
+			cwd: options.project === undefined ? root : project,
 			env: {
 				PATH: process.env.PATH,
 				HOME: root,
 				TERM: "dumb",
 				PI_CODING_AGENT_DIR: root,
 				OMP_SESSION_STORAGE: "file",
+				...(options.metadataHost === undefined ? {} : { GCE_METADATA_HOST: options.metadataHost }),
 				...(options.brokenLease ? { PI_TEST_SESSION_OWNERS_DIR: leasePath } : {}),
 			},
 			stdout: "pipe",
@@ -188,6 +203,52 @@ globalThis.fetch = Object.assign((input, init) => {
 	expect(turns).toHaveLength(options.resume ? 2 : 1);
 	return { sessionId: journal.find(row => row.type === "session")!.id, status: turns.at(-1)!.message!.requestCapture };
 }
+
+test.each([
+	["legacy ID", "synthetic-legacy-id", "safe request", undefined],
+	["UUIDv4", "00000000-0000-4000-8000-000000000001", "safe request", undefined],
+	["legacy ID and a credential", "synthetic-legacy-id", KEY, "credential-match"],
+])(
+	"a resumed header with a %s still answers without writing capture objects",
+	async (_label, sessionId, inject, expectedStop) => {
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "capture-invalid-session-id-"));
+		const fixture = intercept();
+		try {
+			const resumeFile = path.join(root, "sessions", "fixture.jsonl");
+			await fs.mkdir(path.dirname(resumeFile));
+			const timestamp = new Date().toISOString();
+			const header = { type: "session", version: CURRENT_SESSION_VERSION, id: sessionId, timestamp, cwd: root };
+			const savedMessage = {
+				type: "message",
+				id: "fixture",
+				parentId: null,
+				timestamp,
+				message: { role: "user", content: "Synthetic saved turn.", timestamp: Date.parse(timestamp) },
+			};
+			await Bun.write(resumeFile, `${JSON.stringify(header)}\n${JSON.stringify(savedMessage)}\n`);
+
+			const turn = await runSession(root, fixture.server.url.origin, true, inject!, { resumeFile });
+			expect(turn.sessionId).toBe(sessionId);
+			expect(fixture.sent).toHaveLength(1);
+			expect(fixture.objects.size).toBe(0);
+			expect(turn.status).toEqual({ status: "UNCAPTURED", reason: "invalid-capture-session-id" });
+			const persisted = (
+				Bun.JSONL.parse(await Bun.file(resumeFile).text()) as {
+					type: string;
+					requestCaptureStop?: string;
+					requestCaptureDestination?: string;
+				}[]
+			).find(row => row.type === "session");
+			expect(persisted).toBeDefined();
+			expect(persisted?.requestCaptureStop).toBe(expectedStop);
+			expect(persisted?.requestCaptureDestination).toBeUndefined();
+		} finally {
+			fixture.server.stop(true);
+			await fs.rm(root, { recursive: true, force: true });
+		}
+	},
+	{ timeout: 60_000 },
+);
 
 function readCapture(objects: Map<string, Buffer>, manifest: string) {
 	const key = new URL(manifest).pathname.slice(1);
@@ -296,6 +357,48 @@ test(
 );
 
 test(
+	"a refusing metadata relay leaves the turn uncaptured without trying direct metadata",
+	async () => {
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "capture-metadata-relay-refusal-"));
+		const fixture = intercept();
+		const relayRequests: { path: string; method: string; flavor: string | null }[] = [];
+		const relay = Bun.serve({
+			hostname: "127.0.0.1",
+			port: 0,
+			fetch(request) {
+				relayRequests.push({
+					path: new URL(request.url).pathname,
+					method: request.method,
+					flavor: request.headers.get("Metadata-Flavor"),
+				});
+				return new Response(null, { status: 403 });
+			},
+		});
+		try {
+			const turn = await runSession(root, fixture.server.url.origin, true, "safe request", {
+				metadataHost: relay.url.host,
+			});
+			expect(fixture.sent).toHaveLength(1);
+			expect(fixture.directMetadataRequests).toBe(0);
+			expect(relayRequests).toEqual([
+				{
+					path: "/computeMetadata/v1/instance/service-accounts/default/token",
+					method: "GET",
+					flavor: "Google",
+				},
+			]);
+			expect(fixture.objects.size).toBe(0);
+			expect(turn.status).toEqual({ status: "UNCAPTURED", reason: "capture-store-unavailable" });
+		} finally {
+			relay.stop(true);
+			fixture.server.stop(true);
+			await fs.rm(root, { recursive: true, force: true });
+		}
+	},
+	{ timeout: 120_000 },
+);
+
+test(
 	"an opaque provider attachment is sent but never stored in a capture",
 	async () => {
 		const root = await fs.mkdtemp(path.join(os.tmpdir(), "capture-cloud-attachment-"));
@@ -378,12 +481,43 @@ test.skipIf(process.platform === "win32")(
 		const root = await fs.mkdtemp(path.join(os.tmpdir(), "capture-cloud-lock-failure-"));
 		const fixture = intercept();
 		try {
-			const result = await runSession(root, fixture.server.url.origin, true, "safe fixture", { brokenLease: true });
-			expect(fixture.sent).toHaveLength(1);
+			const endpoint = fixture.server.url.origin;
+			// A new session's draft claim fails closed; only an existing journal is claimed fail-open.
+			const first = await runSession(root, endpoint, false, "safe fixture");
+			const result = await runSession(root, endpoint, true, "safe fixture", {
+				brokenLease: true,
+				resume: first.sessionId,
+			});
+			expect(fixture.sent).toHaveLength(2);
 			expect(result.status).toEqual({
 				status: "UNCAPTURED",
 				reason: "capture destination changed or writer lease unavailable",
 			});
+			expect(fixture.objects.size).toBe(0);
+		} finally {
+			fixture.server.stop(true);
+			await fs.rm(root, { recursive: true, force: true });
+		}
+	},
+	{ timeout: 60_000 },
+);
+
+test(
+	"project settings can neither turn capture on nor choose its destination",
+	async () => {
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "capture-cloud-project-"));
+		const fixture = intercept();
+		try {
+			const endpoint = fixture.server.url.origin;
+			const enabled = await runSession(path.join(root, "enable"), endpoint, false, "project opt-in", {
+				project: `session:\n  captureProviderRequests: true\n  providerCaptureDestination: ${DESTINATION}\n`,
+			});
+			expect(enabled.status).toBeUndefined();
+			const redirected = await runSession(path.join(root, "destination"), endpoint, true, "project destination", {
+				project: "session:\n  providerCaptureDestination: gs://capture-fixture/project-choice\n",
+			});
+			expect(redirected.status).toEqual({ status: "UNCAPTURED", reason: "capture-destination-unavailable" });
+			expect(fixture.sent).toHaveLength(2);
 			expect(fixture.objects.size).toBe(0);
 		} finally {
 			fixture.server.stop(true);

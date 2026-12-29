@@ -1,5 +1,5 @@
 /**
- * The rows of LINUX-2309's `c-member-tests` for the ninth review of the member (53d7e365, Kimi K3.1 Pro) that
+ * Model-route regression tests (round 9) that
  * concern the record site after a failure (`TurnRecovery.#routeAfterFailure`): finding 1, a usage limit of a
  * model that has no other candidate. Kimi's row asked for the route to cool and the next prompt to go elsewhere.
  * The head keeps what `sami`'s tip (ba438879) does in that case instead, each fact in a row of its own: the turn
@@ -52,7 +52,7 @@ async function afterUsageLimit() {
 	return { ...session, fallbacks, failedAt: Date.now() };
 }
 
-describe("c-member-tests rows: review round 9 of the member (53d7e365), recovery", () => {
+describe("model-route rows: review round 9, recovery", () => {
 	// Rewritten to what sami's tip does (the root architect's decision on this finding): Kimi's row asked for the next
 	// prompt not to go to Sol, which the tip sends, so this row holds the record and the prompt the tip still sends.
 	it("round 9, Kimi finding 1 (cool a route a usage limit leaves when no other candidate exists, as sami's tip does): a 429 usage limit on Sol with no fallback and retry.maxRetries 0 records Sol's cooldown for at least five minutes, and the next prompt inside it still goes to Sol, which answers it", async () => {

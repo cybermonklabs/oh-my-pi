@@ -9,7 +9,7 @@ import type { Model } from "@oh-my-pi/pi-ai";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { requireMnemopiCore } from "@oh-my-pi/pi-coding-agent/mnemopi/state";
+import { requireMnemopiCore } from "@oh-my-pi/pi-coding-agent/mnemopi/module";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";

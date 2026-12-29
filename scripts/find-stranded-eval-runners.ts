@@ -1,5 +1,5 @@
 /**
- * List Python eval runners on this Linux host that no live kernel will use again.
+ * List possible stranded Python eval runners on this Linux host.
  *
  * Read-only: it reads `/proc` and prints. It signals nothing and kills nothing.
  * Linux only — it needs `/proc/<pid>/{stat,status,environ,cwd}`.
@@ -12,12 +12,9 @@
  *             when it is reparented, so a persistent orphan means that poll
  *             never ran.
  *
- *   stranded  the spawning parent is alive, and another runner under that same
- *             parent serves the same agent session. A retained kernel is keyed
- *             by (eval session id, cwd, interpreter) and the eval session id
- *             ends in `:cwd:<cwd>`, so one agent session has at most one kernel
- *             its next cell will use. Every other runner in that group is heap
- *             the host will not reclaim before it exits.
+ *   stranded  the spawning parent is alive and a newer runner under that same
+ *             parent has the same session file. These are candidates only:
+ *             subagents can share a session file while holding separate kernels.
  *
  * What does NOT work, measured rather than assumed: the control channel between
  * the host and a runner it has walked away from stays open at both ends — `ss
@@ -28,8 +25,8 @@
  *
  * False positives, stated plainly because output invites a `kill`:
  *
- *   - A stranded group of N runners means N-1 are unreclaimable. That part is
- *     exact. An orphan is unreclaimable outright.
+ *   - Multiple runners for one session file do not prove a leak. Registered
+ *     co-owners, borrowed tools and active cells can keep every member live.
  *   - WHICH member of a stranded group is still reachable cannot be read from
  *     outside the host process. This script assumes the newest-started member
  *     is the live one. An agent that returns to a directory it used earlier
@@ -90,7 +87,7 @@ interface RunnerGroup {
 interface Finding {
 	kind: "orphan" | "stranded";
 	runner: RunnerProcess;
-	/** The runner this script believes the session is using, for stranded findings. */
+	/** Newest runner in the same group, not proof of which runner is live. */
 	liveSibling?: number;
 }
 
@@ -218,9 +215,7 @@ if (args.has("--json")) {
 }
 
 const reclaimable = findings.reduce((total, finding) => total + finding.runner.rss, 0);
-console.log(
-	`scanned ${runners.length} runner(s); ${findings.length} unreclaimable holding ${formatBytes(reclaimable)}`,
-);
+console.log(`scanned ${runners.length} runner(s); ${findings.length} candidate(s) holding ${formatBytes(reclaimable)}`);
 
 if (findings.length > 0) {
 	console.log("");
@@ -252,7 +247,7 @@ for (const finding of findings) {
 			.concat(`  ${runner.cwd}`),
 	);
 	if (finding.liveSibling !== undefined) {
-		console.log(`${" ".repeat(9)}superseded by pid ${finding.liveSibling} in ${path.basename(runner.sessionFile)}`);
+		console.log(`${" ".repeat(9)}newer sibling pid ${finding.liveSibling} in ${path.basename(runner.sessionFile)}`);
 	}
 }
 

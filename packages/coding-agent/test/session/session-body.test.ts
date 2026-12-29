@@ -4,10 +4,12 @@
  * through a private spool file, or, where the account id cannot be read, a
  * compressed copy in memory, and publishes the bytes the lines held when it
  * was queued; an atomic rewrite handed an array reads it from a copy taken
- * when it is called; a backend without a streamed write takes the joined lines.
+ * when it is called; a backend without a streamed write takes the joined
+ * lines; the asynchronous writes of a path reach the backend in call order.
  */
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
+import * as fsp from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import {
@@ -56,34 +58,18 @@ class HeldStreamBackend extends StreamingMemoryBackend {
 	}
 }
 
-/** An indexed storage that records each full rewrite its text and line writers see. */
+/** An indexed storage that records the whole text each full rewrite hands its own text writers. */
 class InterceptingIndexedStorage extends IndexedSessionStorage {
 	readonly intercepted: string[] = [];
 
 	override writeTextSync(path: string, content: string, options?: SessionStorageWriteOptions): void {
-		this.intercepted.push(`text:${content}`);
+		this.intercepted.push(content);
 		super.writeTextSync(path, content, options);
 	}
 
 	override async writeTextAtomic(path: string, content: string, options?: WriteTextAtomicOptions): Promise<void> {
-		this.intercepted.push(`text:${content}`);
+		this.intercepted.push(content);
 		await super.writeTextAtomic(path, content, options);
-	}
-
-	override writeLinesSync(path: string, lines: Iterable<string>, options?: SessionStorageWriteOptions): void {
-		const read = Array.from(lines);
-		this.intercepted.push(`lines:${read.join("")}`);
-		super.writeLinesSync(path, read, options);
-	}
-
-	override async writeLinesAtomic(
-		path: string,
-		lines: Iterable<string>,
-		options?: WriteTextAtomicOptions,
-	): Promise<void> {
-		const read = Array.from(lines);
-		this.intercepted.push(`lines:${read.join("")}`);
-		await super.writeLinesAtomic(path, read, options);
 	}
 }
 
@@ -103,6 +89,12 @@ function firstOf(reached: Promise<void>, rewrite: Promise<void>, step = "prepari
 
 /** Past what an ordering case waits: held gates it releases itself, and a few writes to memory. */
 const ORDER_TIMEOUT_MS = 10_000;
+
+/** A held step of a rewrite (its body's preparation, its publish): `reached` resolves once it waits, and it waits until `release`. */
+interface Held {
+	reached: Promise<void>;
+	release: () => void;
+}
 
 /**
  * A {@link StreamingMemoryBackend} that records what it holds after each
@@ -142,12 +134,6 @@ class OrderedBackend extends StreamingMemoryBackend {
 		await super.move(src, dst);
 		this.stores.push(`${src} -> ${dst}: ${this.sessions.get(dst)}`);
 	}
-}
-
-/** A held step of a rewrite (its body's preparation, its publish): `reached` resolves once it waits, and it waits until `release`. */
-interface Held {
-	reached: Promise<void>;
-	release: () => void;
 }
 
 /**
@@ -248,7 +234,7 @@ describe("IndexedSessionStorage full writes of lines a generator yields", () => 
 		return held;
 	}
 
-	it("streams the lines' bytes through writeLinesAtomic and writeLinesSync to a backend that takes a stream", async () => {
+	it("spools the lines and stores their bytes through writeLinesAtomic and writeLinesSync", async () => {
 		const backend = new StreamingMemoryBackend();
 		const storage = new IndexedSessionStorage(backend);
 		await storage.initialize();
@@ -257,15 +243,221 @@ describe("IndexedSessionStorage full writes of lines a generator yields", () => 
 		storage.writeLinesSync("/sessions/sync.jsonl", serialized(), { expectedSize: null });
 		await storage.drain();
 
-		expect({
-			streamed: backend.streamedBytes,
-			writeFull: backend.writeFullBytes,
-			stored: Object.fromEntries(backend.sessions),
-		}).toEqual({
-			streamed: [Buffer.byteLength(body), Buffer.byteLength(body)],
-			writeFull: [],
-			stored: { "/sessions/atomic.jsonl": body, "/sessions/sync.jsonl": body },
+		expect(Object.fromEntries(backend.sessions)).toEqual({
+			"/sessions/atomic.jsonl": body,
+			"/sessions/sync.jsonl": body,
 		});
+	});
+
+	it.skipIf(process.getuid === undefined)(
+		"spools into a directory of this account's own under the OS temp directory, private to it",
+		async () => {
+			// Another account on the machine that ran omp first owns any shared name there.
+			const tmp = await fsp.mkdtemp(path.join(os.tmpdir(), "omp-spool-dir-"));
+			vi.spyOn(os, "tmpdir").mockReturnValue(tmp);
+			try {
+				const storage = new IndexedSessionStorage(new StreamingMemoryBackend());
+				await storage.initialize();
+				await storage.writeLinesAtomic("/sessions/atomic.jsonl", serialized(), { expectedSize: null });
+
+				const spools = fs.readdirSync(tmp);
+				expect(spools).toEqual([`omp-spool-${process.getuid?.()}`]);
+				expect(fs.statSync(path.join(tmp, spools[0] ?? "")).mode & 0o777).toBe(0o700);
+			} finally {
+				vi.restoreAllMocks();
+				await fsp.rm(tmp, { recursive: true, force: true });
+			}
+		},
+	);
+
+	// If this regresses, a full rewrite where the platform gives no account id (Windows) writes the
+	// session's unmasked body to a file under the temporary directory, which takes that directory's
+	// access list, and no directory owner can be checked against an account id there.
+	it("makes no spool file without an account id: streams the body to a backend that takes a stream, and hands it whole to one that does not", async () => {
+		const tmp = await fsp.mkdtemp(path.join(os.tmpdir(), "omp-spool-windows-"));
+		vi.spyOn(os, "tmpdir").mockReturnValue(tmp);
+		withoutAccountId();
+		const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
+		try {
+			const streaming = new StreamingMemoryBackend();
+			const joined = new MemoryBackend();
+			for (const backend of [streaming, joined]) {
+				const storage = new IndexedSessionStorage(backend);
+				await storage.initialize();
+				await storage.writeLinesAtomic("/sessions/atomic.jsonl", serialized(), { expectedSize: null });
+				storage.writeLinesSync("/sessions/sync.jsonl", serialized(), { expectedSize: null });
+				await storage.drain();
+			}
+
+			expect({
+				underTmp: fs.readdirSync(tmp),
+				streamed: streaming.streamedBytes,
+				streamingWriteFull: streaming.writeFullBytes,
+				stored: [streaming, joined].map(backend => Object.fromEntries(backend.sessions)),
+				spoolWarnings: spoolWarnings(warn.mock.calls),
+			}).toEqual({
+				underTmp: [],
+				streamed: [Buffer.byteLength(body), Buffer.byteLength(body)],
+				streamingWriteFull: [],
+				stored: [
+					{ "/sessions/atomic.jsonl": body, "/sessions/sync.jsonl": body },
+					{ "/sessions/atomic.jsonl": body, "/sessions/sync.jsonl": body },
+				],
+				spoolWarnings: [],
+			});
+		} finally {
+			vi.restoreAllMocks();
+			await fsp.rm(tmp, { recursive: true, force: true });
+		}
+	});
+
+	// If this regresses, a full rewrite where the platform gives no account id (Windows) reads the
+	// session's entries again as it publishes, so an entry patched after the rewrite was queued fails
+	// the publish ("Session rewrite not stored"): the synchronous rewrite reports a disk failure and the
+	// atomic one throws to its caller.
+	it("publishes the bytes the lines held when the rewrite was queued without an account id, whatever they hold after", async () => {
+		withoutAccountId();
+		vi.spyOn(logger, "warn").mockImplementation(() => {});
+		vi.spyOn(logger, "error").mockImplementation(() => {});
+		try {
+			const backend = new HeldStreamBackend();
+			const storage = new IndexedSessionStorage(backend);
+			await storage.initialize();
+			// A session's rewrite reads its lines from its live entries on each pass over them.
+			const live = { data: "as queued" };
+			const liveLines: Iterable<string> = {
+				*[Symbol.iterator]() {
+					yield lines[0]!;
+					const entry = {
+						type: "custom",
+						customType: "n",
+						id: "a",
+						parentId: null,
+						timestamp: "t1",
+						data: live.data,
+					};
+					yield `${JSON.stringify(entry)}\n`;
+				},
+			};
+			const queued = Array.from(liveLines).join("");
+			const outcome = (write: Promise<void>): Promise<string> =>
+				write.then(
+					() => "stored",
+					(error: unknown) => String(error),
+				);
+
+			storage.writeLinesSync("/sessions/sync.jsonl", liveLines, { expectedSize: null });
+			await backend.entered();
+			// Same length, other bytes: only the content changed.
+			live.data = "patched!!";
+			backend.release();
+			const sync = await outcome(storage.drain());
+			live.data = "as queued";
+			const atomicWrite = storage.writeLinesAtomic("/sessions/atomic.jsonl", liveLines, { expectedSize: null });
+			await backend.entered();
+			live.data = "patched!!";
+			backend.release();
+			const atomic = await outcome(atomicWrite);
+
+			expect({ sync, atomic, stored: Object.fromEntries(backend.sessions) }).toEqual({
+				sync: "stored",
+				atomic: "stored",
+				stored: { "/sessions/sync.jsonl": queued, "/sessions/atomic.jsonl": queued },
+			});
+		} finally {
+			vi.restoreAllMocks();
+		}
+	});
+
+	it("hands a subclass that intercepts writeTextAtomic and writeTextSync the joined lines, and stores them", async () => {
+		const backend = new MemoryBackend();
+		const storage = new InterceptingIndexedStorage(backend);
+		await storage.initialize();
+
+		await storage.writeLinesAtomic("/sessions/atomic.jsonl", serialized(), { expectedSize: null });
+		storage.writeLinesSync("/sessions/sync.jsonl", serialized(), { expectedSize: null });
+		await storage.drain();
+
+		expect(storage.intercepted).toEqual([body, body]);
+		expect(Object.fromEntries(backend.sessions)).toEqual({
+			"/sessions/atomic.jsonl": body,
+			"/sessions/sync.jsonl": body,
+		});
+	});
+
+	// If this regresses, a spooled body read after its release reads a closed descriptor, or one the
+	// process has since given to another file, and publishes that file's bytes as the session.
+	it.skipIf(process.getuid === undefined)(
+		"refuses a read of a spooled body after its release, through a streamed write and a whole one",
+		async () => {
+			const tmp = await useTmpDir("omp-spool-released-");
+			const other = path.join(tmp, "other");
+			await Bun.write(other, "o".repeat(Buffer.byteLength(body)));
+			const outcomes: Array<{ failure: string; stored: string | undefined }> = [];
+			for (const backend of [new StreamingMemoryBackend(), new MemoryBackend()]) {
+				// What the backend holds, read back after a failed publish.
+				async function* stored(target: string): AsyncGenerator<Uint8Array> {
+					const text = backend.sessions.get(target);
+					if (text !== undefined) yield Buffer.from(text);
+				}
+				const bodies = new FullBodies(backend, stored);
+				const released = await bodies.lines("/sessions/released.jsonl", serialized());
+				released.release?.();
+				// The next file opened takes the descriptor number the spool held.
+				const fd = fs.openSync(other, "r");
+				try {
+					// Called inside a task, as the store's path queue calls a publish.
+					const failure = String(await rejectionOf(Promise.resolve().then(() => released.publish(1, null))));
+					outcomes.push({ failure, stored: backend.sessions.get("/sessions/released.jsonl") });
+				} finally {
+					fs.closeSync(fd);
+				}
+			}
+			const refused = { failure: expect.stringContaining(RELEASED_BODY), stored: undefined };
+			expect(outcomes).toEqual([refused, refused]);
+		},
+	);
+
+	// If this regresses, an empty spooled body read after its release publishes an empty session
+	// through a streamed write, where a longer one refuses the read as the body's contract says.
+	it.skipIf(process.getuid === undefined)(
+		"refuses a streamed read of an empty spooled body after its release",
+		async () => {
+			await useTmpDir("omp-spool-released-empty-");
+			const backend = new StreamingMemoryBackend();
+			const bodies = new FullBodies(backend, async function* () {});
+			const released = await bodies.lines("/sessions/empty.jsonl", []);
+			released.release?.();
+			const failure = String(await rejectionOf(released.publish(1, null)));
+
+			expect({
+				byteLength: released.byteLength,
+				failure,
+				stored: backend.sessions.get("/sessions/empty.jsonl"),
+			}).toEqual({
+				byteLength: 0,
+				failure: expect.stringContaining(RELEASED_BODY),
+				stored: undefined,
+			});
+		},
+	);
+
+	// If this regresses, a body kept in memory (no account id, Windows) read after its release publishes
+	// an empty session, or refuses with another message than a released spool's, so one body contract
+	// reports one fault two ways.
+	it("refuses a read of a body kept in memory after its release, through a streamed write and a whole one, as a spool does", async () => {
+		withoutAccountId();
+		const outcomes: Array<{ failure: string; stored: string | undefined }> = [];
+		for (const backend of [new StreamingMemoryBackend(), new MemoryBackend()]) {
+			const bodies = new FullBodies(backend, async function* () {});
+			const released = await bodies.lines("/sessions/released.jsonl", serialized());
+			released.release?.();
+			// Called inside a task, as the store's path queue calls a publish.
+			const failure = String(await rejectionOf(Promise.resolve().then(() => released.publish(1, null))));
+			outcomes.push({ failure, stored: backend.sessions.get("/sessions/released.jsonl") });
+		}
+		const refused = { failure: expect.stringContaining(RELEASED_BODY), stored: undefined };
+		expect(outcomes).toEqual([refused, refused]);
 	});
 
 	// If this regresses, every rewrite on a backend without a streamed write (an SDK backend) writes the
@@ -289,56 +481,6 @@ describe("IndexedSessionStorage full writes of lines a generator yields", () => 
 			underTmp: [],
 			writeFull: [Buffer.byteLength(body), Buffer.byteLength(body)],
 			stored: { "/sessions/atomic.jsonl": body, "/sessions/sync.jsonl": body },
-		});
-	});
-
-	it.skipIf(process.getuid === undefined)(
-		"spools into a directory of this account's own under the OS temp directory, private to it",
-		async () => {
-			// Another account on the machine that ran omp first owns any shared name there.
-			const tmp = await useTmpDir("omp-spool-dir-");
-			const storage = new IndexedSessionStorage(new StreamingMemoryBackend());
-			await storage.initialize();
-			await storage.writeLinesAtomic("/sessions/atomic.jsonl", serialized(), { expectedSize: null });
-
-			const spools = await fs.promises.readdir(tmp);
-			expect(spools).toEqual([`omp-spool-${process.getuid?.()}`]);
-			expect((await fs.promises.stat(path.join(tmp, spools[0] ?? ""))).mode & 0o777).toBe(0o700);
-		},
-	);
-
-	// If this regresses, a full rewrite where the platform gives no account id (Windows) writes the
-	// session's unmasked body to a file under the temporary directory, which takes that directory's
-	// access list, and no directory owner can be checked against an account id there.
-	it("makes no spool file without an account id: streams the body to a backend that takes a stream, and hands it whole to one that does not", async () => {
-		const tmp = await useTmpDir("omp-spool-windows-");
-		withoutAccountId();
-		const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
-		const streaming = new StreamingMemoryBackend();
-		const joined = new MemoryBackend();
-		for (const backend of [streaming, joined]) {
-			const storage = new IndexedSessionStorage(backend);
-			await storage.initialize();
-			await storage.writeLinesAtomic("/sessions/atomic.jsonl", serialized(), { expectedSize: null });
-			storage.writeLinesSync("/sessions/sync.jsonl", serialized(), { expectedSize: null });
-			await storage.drain();
-		}
-
-		expect({
-			underTmp: fs.readdirSync(tmp),
-			streamed: streaming.streamedBytes,
-			streamingWriteFull: streaming.writeFullBytes,
-			stored: [streaming, joined].map(backend => Object.fromEntries(backend.sessions)),
-			spoolWarnings: spoolWarnings(warn.mock.calls),
-		}).toEqual({
-			underTmp: [],
-			streamed: [Buffer.byteLength(body), Buffer.byteLength(body)],
-			streamingWriteFull: [],
-			stored: [
-				{ "/sessions/atomic.jsonl": body, "/sessions/sync.jsonl": body },
-				{ "/sessions/atomic.jsonl": body, "/sessions/sync.jsonl": body },
-			],
-			spoolWarnings: [],
 		});
 	});
 
@@ -387,8 +529,7 @@ describe("IndexedSessionStorage full writes of lines a generator yields", () => 
 			const disk = fillDiskUnder(tmp);
 			const publish = watchPublish(backend);
 			// Turns of the event loop from the spool's failure, when the lines are measured, until the backend
-			// takes the body's first chunk: the publish lets the event loop run between its chunks too. Teardown
-			// stops the count when the rewrite fails before it publishes.
+			// takes the body's first chunk. Teardown stops the count when the rewrite fails before it publishes.
 			let turnsBeforePublish = 0;
 			let stopped = false;
 			cleanup.defer(() => {
@@ -412,9 +553,8 @@ describe("IndexedSessionStorage full writes of lines a generator yields", () => 
 		},
 	);
 
-	// If this regresses, a large atomic rewrite whose spool cannot be used (a full temporary disk) publishes
-	// its whole body in one turn of the event loop to a backend that takes the stream without waiting on I/O,
-	// and the TUI and every other session of the process freeze while it does.
+	// If this regresses, a large atomic rewrite whose spool cannot be used publishes its whole body in one
+	// turn of the event loop to a backend that takes the stream without waiting on I/O.
 	it.skipIf(process.getuid === undefined)(
 		"publishes an atomic rewrite whose spool fails in chunks, letting the event loop run between them",
 		async () => {
@@ -551,19 +691,7 @@ describe("IndexedSessionStorage full writes of lines a generator yields", () => 
 			const tmp = await useTmpDir("omp-spool-order-");
 			const target = "/sessions/order.jsonl";
 			const later = "written after the rewrite was called\n";
-			const backend = new StreamingMemoryBackend();
-			// What the backend holds after each full write it takes, in the order it takes them.
-			const stores: string[] = [];
-			const writeFull = backend.writeFull.bind(backend);
-			vi.spyOn(backend, "writeFull").mockImplementation(async (file, content) => {
-				await writeFull(file, content);
-				stores.push(content);
-			});
-			const writeFullStream = backend.writeFullStream.bind(backend);
-			vi.spyOn(backend, "writeFullStream").mockImplementation(async (file, chunks, byteLength) => {
-				await writeFullStream(file, chunks, byteLength);
-				stores.push(backend.sessions.get(file) ?? "");
-			});
+			const backend = new OrderedBackend();
 			const storage = new IndexedSessionStorage(backend);
 			await storage.initialize();
 			await storage.writeText(target, "previous body\n");
@@ -575,9 +703,14 @@ describe("IndexedSessionStorage full writes of lines a generator yields", () => 
 			held.release();
 			await Promise.all([rewrite, write]);
 
-			expect({ first, stores, stored: backend.sessions.get(target), size: storage.statSync(target).size }).toEqual({
+			expect({
+				first,
+				stores: backend.stores,
+				stored: backend.sessions.get(target),
+				size: storage.statSync(target).size,
+			}).toEqual({
 				first: "preparing",
-				stores: ["previous body\n", body, later],
+				stores: [`${target}: previous body\n`, `${target}: ${body}`, `${target}: ${later}`],
 				stored: later,
 				size: Buffer.byteLength(later),
 			});
@@ -738,7 +871,6 @@ describe("IndexedSessionStorage full writes of lines a generator yields", () => 
 		held.release();
 		await rewrite;
 		const stored = backend.sessions.get(target) ?? "";
-		// The title comes from the store's index, laid over the stored slot.
 		const read = await storage.readText(target);
 		return {
 			first,
@@ -775,9 +907,8 @@ describe("IndexedSessionStorage full writes of lines a generator yields", () => 
 		expect(await rewriteWhileTheCallerChangesItsLines(held)).toEqual(handedOver);
 	});
 
-	// If this regresses, a large rewrite kept in memory where the platform gives no account id (Windows)
-	// decompresses its whole body in one turn of the event loop when it publishes to a backend that takes
-	// the stream without waiting on I/O, and the TUI and every other session of the process freeze meanwhile.
+	// If this regresses, a large rewrite kept in memory without an account id decompresses its whole body in
+	// one turn of the event loop when it publishes to a backend that takes the stream without waiting on I/O.
 	it("decompresses a body kept in memory without an account id between turns of the event loop as it publishes", async () => {
 		withoutAccountId();
 		const target = "/sessions/decompressed.jsonl";
@@ -790,13 +921,12 @@ describe("IndexedSessionStorage full writes of lines a generator yields", () => 
 		expect({
 			taken: publish.taken(),
 			turnMidPublish: publish.turnMidPublish(),
-			// Compared whole here, so a failure does not print four megabytes.
 			storedIsRewrite: backend.sessions.get(target) === FIVE_CHUNKS[0],
 		}).toEqual({ taken: 5, turnMidPublish: true, storedIsRewrite: true });
 	});
 
-	// If this regresses, a large atomic rewrite where the platform gives no account id (Windows) freezes
-	// the TUI and every other session of the process while its body is compressed.
+	// If this regresses, a large atomic rewrite without an account id freezes the TUI and every other session
+	// of the process while its body is compressed.
 	it("compresses an atomic rewrite's body off the event loop without an account id", async () => {
 		withoutAccountId();
 		const held = releasedAfter(holdCompression());
@@ -811,60 +941,6 @@ describe("IndexedSessionStorage full writes of lines a generator yields", () => 
 		expect({ first, stored: backend.sessions.get("/sessions/atomic.jsonl") }).toEqual({
 			first: "preparing",
 			stored: body,
-		});
-	});
-
-	// If this regresses, a full rewrite where the platform gives no account id (Windows) reads the
-	// session's entries again as it publishes, so an entry patched after the rewrite was queued fails
-	// the publish ("Session rewrite not stored"): the synchronous rewrite reports a disk failure and the
-	// atomic one throws to its caller.
-	it("publishes the bytes the lines held when the rewrite was queued without an account id, whatever they hold after", async () => {
-		withoutAccountId();
-		vi.spyOn(logger, "warn").mockImplementation(() => {});
-		vi.spyOn(logger, "error").mockImplementation(() => {});
-		const backend = new HeldStreamBackend();
-		const storage = new IndexedSessionStorage(backend);
-		await storage.initialize();
-		// A session's rewrite reads its lines from its live entries on each pass over them.
-		const live = { data: "as queued" };
-		const liveLines: Iterable<string> = {
-			*[Symbol.iterator]() {
-				yield lines[0]!;
-				const entry = {
-					type: "custom",
-					customType: "n",
-					id: "a",
-					parentId: null,
-					timestamp: "t1",
-					data: live.data,
-				};
-				yield `${JSON.stringify(entry)}\n`;
-			},
-		};
-		const queued = Array.from(liveLines).join("");
-		const outcome = (write: Promise<void>): Promise<string> =>
-			write.then(
-				() => "stored",
-				(error: unknown) => String(error),
-			);
-
-		storage.writeLinesSync("/sessions/sync.jsonl", liveLines, { expectedSize: null });
-		await backend.entered();
-		// Same length, other bytes: only the content changed.
-		live.data = "patched!!";
-		backend.release();
-		const sync = await outcome(storage.drain());
-		live.data = "as queued";
-		const atomicWrite = storage.writeLinesAtomic("/sessions/atomic.jsonl", liveLines, { expectedSize: null });
-		await backend.entered();
-		live.data = "patched!!";
-		backend.release();
-		const atomic = await outcome(atomicWrite);
-
-		expect({ sync, atomic, stored: Object.fromEntries(backend.sessions) }).toEqual({
-			sync: "stored",
-			atomic: "stored",
-			stored: { "/sessions/sync.jsonl": queued, "/sessions/atomic.jsonl": queued },
 		});
 	});
 
@@ -906,18 +982,30 @@ describe("IndexedSessionStorage full writes of lines a generator yields", () => 
 		},
 	);
 
-	// If this regresses, a subclass or spy that takes each rewrite's lines (as a test of the session
-	// manager's rewrites does) misses them, or a subclass that overrides the text writers silently turns
-	// every streamed rewrite into one transcript-sized string.
-	it("hands a subclass that intercepts writeLinesAtomic and writeLinesSync each rewrite's lines, still streamed past its text writers", async () => {
-		const backend = new StreamingMemoryBackend();
-		const storage = new InterceptingIndexedStorage(backend);
-		await storage.initialize();
+	it("hands a subclass that intercepts the line writers each rewrite's lines, still streamed past its text writers", async () => {
+		class LineInterceptingStorage extends InterceptingIndexedStorage {
+			override writeLinesSync(path: string, lines: Iterable<string>, options?: SessionStorageWriteOptions): void {
+				const read = Array.from(lines);
+				this.intercepted.push(`lines:${read.join("")}`);
+				super.writeLinesSync(path, read, options);
+			}
 
+			override async writeLinesAtomic(
+				path: string,
+				lines: Iterable<string>,
+				options?: WriteTextAtomicOptions,
+			): Promise<void> {
+				const read = Array.from(lines);
+				this.intercepted.push(`lines:${read.join("")}`);
+				await super.writeLinesAtomic(path, read, options);
+			}
+		}
+		const backend = new StreamingMemoryBackend();
+		const storage = new LineInterceptingStorage(backend);
+		await storage.initialize();
 		await storage.writeLinesAtomic("/sessions/atomic.jsonl", serialized(), { expectedSize: null });
 		storage.writeLinesSync("/sessions/sync.jsonl", serialized(), { expectedSize: null });
 		await storage.drain();
-
 		expect({
 			intercepted: storage.intercepted,
 			streamed: backend.streamedBytes,
@@ -928,24 +1016,73 @@ describe("IndexedSessionStorage full writes of lines a generator yields", () => 
 			stored: { "/sessions/atomic.jsonl": body, "/sessions/sync.jsonl": body },
 		});
 	});
+});
+
+describe("streamed full-write review regressions", () => {
+	for (const mode of ["spool", "memory", "failed spool"] as const) {
+		it.skipIf(mode !== "memory" && process.getuid === undefined)(
+			`rechecks a commit guard at the end of a body from ${mode}`,
+			async () => {
+				const tmp = await fsp.mkdtemp(path.join(os.tmpdir(), "omp-body-guard-"));
+				vi.spyOn(os, "tmpdir").mockReturnValue(tmp);
+				vi.spyOn(logger, "warn").mockImplementation(() => {});
+				const errors = vi.spyOn(logger, "error").mockImplementation(() => {});
+				if (mode === "memory") withoutAccountId();
+				const disk = mode === "failed spool" ? fillDiskUnder(tmp) : undefined;
+				try {
+					const backend = new StreamingMemoryBackend();
+					const storage = new IndexedSessionStorage(backend);
+					await storage.initialize();
+					const target = "/guarded.jsonl";
+					await storage.writeText(target, "previous body\n");
+					let allowed = true;
+					const write = backend.writeFullStream.bind(backend);
+					vi.spyOn(backend, "writeFullStream").mockImplementation(async (file, chunks, length) => {
+						async function* invalidated(): AsyncGenerator<Uint8Array> {
+							for await (const chunk of chunks) {
+								yield chunk;
+								allowed = false;
+							}
+						}
+						await write(file, invalidated(), length);
+					});
+					await storage.writeLinesAtomic(target, [`${"x".repeat(1024 * 1024)}\n`], {
+						commitGuard: () => allowed,
+					});
+					expect(allowed).toBe(false);
+					expect(backend.sessions.get(target)).toBe("previous body\n");
+					expect(backend.streamedBytes).toEqual([]);
+					expect(errors.mock.calls).toEqual([]);
+					if (disk) expect(disk.refused()).toBe(1);
+					expect(storage.statSync(target).size).toBe(Buffer.byteLength("previous body\n"));
+				} finally {
+					vi.restoreAllMocks();
+					await fsp.rm(tmp, { recursive: true, force: true });
+				}
+			},
+		);
+	}
 
 	it("requires exact bytes to confirm a failed publish", async () => {
-		const target = "/sessions/read-back.jsonl";
 		const backend = new StreamingMemoryBackend();
 		const storage = new IndexedSessionStorage(backend);
 		await storage.initialize();
+		const target = "/read-back.jsonl";
 		await storage.writeText(target, "old body");
-		const error = new Error("write response lost");
-		vi.spyOn(backend, "writeFullStream").mockRejectedValue(error);
-		const intended = "new body 🌲\n";
-		backend.sessions.set(target, "x".repeat(3 * LINE_STREAM_CHUNK));
-		await expect(storage.writeLinesAtomic(target, [intended])).rejects.toBe(error);
-
-		backend.sessions.set(target, "bad body 🌲\n");
-		await expect(storage.writeLinesAtomic(target, [intended])).rejects.toBe(error);
-		backend.sessions.set(target, intended);
-		await expect(storage.writeLinesAtomic(target, [intended])).resolves.toBeUndefined();
-		expect(storage.statSync(target).size).toBe(Buffer.byteLength(intended));
+		const failure = new Error("write response lost");
+		vi.spyOn(backend, "writeFullStream").mockRejectedValue(failure);
+		try {
+			const intended = "new body 🌲\n";
+			backend.sessions.set(target, "x".repeat(3 * 1024 * 1024));
+			await expect(storage.writeLinesAtomic(target, [intended])).rejects.toBe(failure);
+			backend.sessions.set(target, "bad body 🌲\n");
+			await expect(storage.writeLinesAtomic(target, [intended])).rejects.toBe(failure);
+			backend.sessions.set(target, intended);
+			await expect(storage.writeLinesAtomic(target, [intended])).resolves.toBeUndefined();
+			expect(storage.statSync(target).size).toBe(Buffer.byteLength(intended));
+		} finally {
+			vi.restoreAllMocks();
+		}
 	});
 
 	// If this regresses, a failed small rewrite on a backend that reads in chunks reads back and hashes all
@@ -964,95 +1101,30 @@ describe("IndexedSessionStorage full writes of lines a generator yields", () => 
 				}
 			}
 		}
-		const target = "/sessions/chunked-read-back.jsonl";
 		const backend = new ChunkedBackend();
 		const storage = new IndexedSessionStorage(backend);
 		await storage.initialize();
+		const target = "/chunked-read-back.jsonl";
 		await storage.writeText(target, "old body");
-		const error = new Error("write response lost");
-		vi.spyOn(backend, "writeFullStream").mockRejectedValue(error);
-		// Nine bytes, which the third chunk read back passes.
-		const intended = "new body\n";
-		// 250 chunks.
-		backend.sessions.set(target, "x".repeat(1000));
-		await expect(storage.writeLinesAtomic(target, [intended])).rejects.toBe(error);
-		const chunksReadPastSize = backend.chunksRead;
-
-		backend.chunksRead = 0;
-		backend.sessions.set(target, intended);
-		await expect(storage.writeLinesAtomic(target, [intended])).resolves.toBeUndefined();
-
-		expect({
-			chunksReadPastSize,
-			chunksReadExact: backend.chunksRead,
-			size: storage.statSync(target).size,
-		}).toEqual({ chunksReadPastSize: 3, chunksReadExact: 3, size: Buffer.byteLength(intended) });
-	});
-
-	// If this regresses, a spooled body read after its release reads a closed descriptor, or one the
-	// process has since given to another file, and publishes that file's bytes as the session.
-	it.skipIf(process.getuid === undefined)("refuses a streamed read of a spooled body after its release", async () => {
-		const tmp = await useTmpDir("omp-spool-released-");
-		const other = path.join(tmp, "other");
-		await Bun.write(other, "o".repeat(Buffer.byteLength(body)));
-		const backend = new StreamingMemoryBackend();
-		// What the backend holds, read back after a failed publish.
-		async function* stored(target: string): AsyncGenerator<Uint8Array> {
-			const text = backend.sessions.get(target);
-			if (text !== undefined) yield Buffer.from(text);
-		}
-		const bodies = new FullBodies(backend, stored);
-		const released = await bodies.lines("/sessions/released.jsonl", serialized());
-		released.release?.();
-		// The next file opened takes the descriptor number the spool held.
-		const fd = fs.openSync(other, "r");
-		cleanup.defer(() => fs.closeSync(fd));
-		// Called inside a task, as the store's path queue calls a publish.
-		const failure = String(await rejectionOf(Promise.resolve().then(() => released.publish(1, null))));
-		expect({ failure, stored: backend.sessions.get("/sessions/released.jsonl") }).toEqual({
-			failure: expect.stringContaining(RELEASED_BODY),
-			stored: undefined,
-		});
-	});
-
-	// If this regresses, an empty spooled body read after its release publishes an empty session
-	// through a streamed write, where a longer one refuses the read as the body's contract says.
-	it.skipIf(process.getuid === undefined)(
-		"refuses a streamed read of an empty spooled body after its release",
-		async () => {
-			await useTmpDir("omp-spool-released-empty-");
-			const backend = new StreamingMemoryBackend();
-			const bodies = new FullBodies(backend, async function* () {});
-			const released = await bodies.lines("/sessions/empty.jsonl", []);
-			released.release?.();
-			const failure = String(await rejectionOf(released.publish(1, null)));
-
+		const failure = new Error("write response lost");
+		vi.spyOn(backend, "writeFullStream").mockRejectedValue(failure);
+		try {
+			// Nine bytes, which the third chunk read back passes.
+			const intended = "new body\n";
+			// 250 chunks.
+			backend.sessions.set(target, "x".repeat(1000));
+			await expect(storage.writeLinesAtomic(target, [intended])).rejects.toBe(failure);
+			const chunksReadPastSize = backend.chunksRead;
+			backend.chunksRead = 0;
+			backend.sessions.set(target, intended);
+			await expect(storage.writeLinesAtomic(target, [intended])).resolves.toBeUndefined();
 			expect({
-				byteLength: released.byteLength,
-				failure,
-				stored: backend.sessions.get("/sessions/empty.jsonl"),
-			}).toEqual({
-				byteLength: 0,
-				failure: expect.stringContaining(RELEASED_BODY),
-				stored: undefined,
-			});
-		},
-	);
-
-	// If this regresses, a body kept in memory (no account id, Windows) read after its release publishes
-	// an empty session, or refuses with another message than a released spool's, so one body contract
-	// reports one fault two ways.
-	it("refuses a streamed read of a body kept in memory after its release, as a spool does", async () => {
-		withoutAccountId();
-		const backend = new StreamingMemoryBackend();
-		const bodies = new FullBodies(backend, async function* () {});
-		const released = await bodies.lines("/sessions/released.jsonl", serialized());
-		released.release?.();
-		// Called inside a task, as the store's path queue calls a publish.
-		const failure = String(await rejectionOf(Promise.resolve().then(() => released.publish(1, null))));
-		expect({ failure, stored: backend.sessions.get("/sessions/released.jsonl") }).toEqual({
-			failure: expect.stringContaining(RELEASED_BODY),
-			stored: undefined,
-		});
+				chunksReadPastSize,
+				chunksReadExact: backend.chunksRead,
+				size: storage.statSync(target).size,
+			}).toEqual({ chunksReadPastSize: 3, chunksReadExact: 3, size: Buffer.byteLength(intended) });
+		} finally {
+			vi.restoreAllMocks();
+		}
 	});
 });

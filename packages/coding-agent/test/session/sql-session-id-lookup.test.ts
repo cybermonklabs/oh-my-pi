@@ -244,9 +244,26 @@ describe.skipIf(!POSTGRES_URL)("the whole-id lookup by the id table, on PostgreS
 		const fresh = await createSessionManager(parseArgs(["--session-id", W]), w.roleCwd, settings);
 		try {
 			expect(fresh?.getSessionId()).toBe(W);
-			expect(ids, "one read before the claim, one in the check after it").toHaveBeenCalledTimes(2);
+			expect(
+				ids,
+				"one read before the claim, one in the check after it, one for another stored session of the id",
+			).toHaveBeenCalledTimes(3);
 		} finally {
 			await fresh?.close();
+		}
+	});
+
+	it("reads the id table once for a stored id", async () => {
+		await using w = await world(home);
+		const settings = Settings.isolated({ "marketplace.autoUpdate": "off" });
+		const stored = await w.store(w.roleDir, fileName(1, X), sessionText(X, w.roleCwd));
+		const ids = spyOn(w.storage, "findPathsById");
+		const manager = await createSessionManager(parseArgs(["--session-id", X]), w.roleCwd, settings);
+		try {
+			expect(manager?.getSessionFile()).toBe(stored);
+			expect(ids, "the target lookup takes the answer the check read").toHaveBeenCalledTimes(1);
+		} finally {
+			await manager?.close();
 		}
 	});
 

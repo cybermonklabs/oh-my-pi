@@ -16,17 +16,23 @@ const defaultNativeDir = path.join(import.meta.dir, "../native");
  */
 export const EMBEDDED_ADDON_ZSTD_LEVEL = 19;
 
-/** Platform/architecture pair whose addons a standalone binary embeds. */
+/** Platform/architecture pair whose addon a standalone binary embeds. */
 export interface NativeEmbedTarget {
 	readonly platform: string;
 	readonly arch: string;
+	/**
+	 * Also embed `pi_natives.<platform>-<arch>-modern.node`, the x86-64-v3 build the
+	 * loader picks on a CPU with AVX2, and fail when it is missing. The linux-x64
+	 * release sets it; a build without it embeds the one addon.
+	 */
+	readonly modern?: boolean;
 }
 
 /** Inputs for {@link embeddedAddonFiles}. */
 export interface EmbedOptions extends NativeEmbedTarget {
 	/** Directory holding the built `pi_natives.*.node` addons; defaults to this package's `native/`. */
 	readonly nativeDir?: string;
-	/** Release every embedded addon must be stamped with; defaults to this package's version. */
+	/** Release the embedded addon must be stamped with; defaults to this package's version. */
 	readonly version?: string;
 }
 
@@ -38,10 +44,11 @@ export interface AddonDigestEntry {
 }
 
 /**
- * The identity of a set of addons, computed when a binary or a native npm package
- * is built: SHA-256 over each `<filename>\0<sha256>\n`, in the order given, hex.
- * The loader names the directory it extracts or stages that set into
- * `<natives dir>/<version>-<first 12 hex digits>` and never computes it itself.
+ * The identity of a native npm package's addon set: SHA-256 over each
+ * `<filename>\0<sha256>\n`, in the order given, hex. The loader stages Windows
+ * packages into `<natives dir>/<version>-<first 12 hex digits>` of this digest.
+ * Compiled binaries instead extract each addon they embed into
+ * `<natives dir>/<version>/embedded-<sha256>`, using that addon's full SHA-256.
  */
 export function addonSetDigest(files: readonly AddonDigestEntry[]): string {
 	return new Bun.CryptoHasher("sha256")
@@ -49,96 +56,108 @@ export function addonSetDigest(files: readonly AddonDigestEntry[]): string {
 		.digest("hex");
 }
 
+/** One addon's embedded form: its zstd frame and the manifest entry that names it. */
+interface EmbeddedAddonEntry {
+	readonly filename: string;
+	readonly size: number;
+	readonly sha256: string;
+	readonly frame: Uint8Array;
+}
+
+/**
+ * @throws when the addon is missing, or carries neither the `@oh-my-pi/pi-natives@<version>`
+ * version stamp nor its legacy sentinel.
+ */
+async function embeddedAddonEntry(
+	dir: string,
+	filename: string,
+	platformTag: string,
+	version: string,
+): Promise<EmbeddedAddonEntry> {
+	const addonPath = path.join(dir, filename);
+	let bytes: Buffer;
+	try {
+		bytes = await fs.readFile(addonPath);
+	} catch (err) {
+		if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+		throw new Error(`No native addon found for ${platformTag}: expected ${addonPath}`);
+	}
+	// Pre-stamp addons (npm releases and main builds before the stamp slot)
+	// identify their release by the legacy export, which the loader accepts.
+	if (!containsVersionStamp(bytes, version) && !containsLegacyVersionSentinel(bytes, version)) {
+		throw new Error(
+			`Native addon ${addonPath} does not carry the @oh-my-pi/pi-natives@${version} version stamp ` +
+				`\`${VERSION_STAMP_MAGIC}${version}\`. Rebuild it (installs stamp automatically), run ` +
+				`\`bun scripts/stamp-native-version.ts ${addonPath}\`, or fetch @oh-my-pi/pi-natives-${platformTag}@${version} before embedding.`,
+		);
+	}
+	return {
+		filename,
+		size: bytes.length,
+		sha256: new Bun.CryptoHasher("sha256").update(bytes).digest("hex"),
+		frame: await Bun.zstdCompress(bytes, { level: EMBEDDED_ADDON_ZSTD_LEVEL }),
+	};
+}
+
+/** The manifest's object literal for `entry`; `zstdPathProperty` names its frame. */
+function manifestEntry(entry: EmbeddedAddonEntry, zstdPathProperty: string): string {
+	return `{ filename: ${JSON.stringify(entry.filename)}, size: ${entry.size}, sha256: ${JSON.stringify(entry.sha256)}, ${zstdPathProperty} }`;
+}
+
 /**
  * Build the in-memory `Bun.build({ files })` overrides that embed one target's
- * addons into a standalone binary: one `<addon>.node.zst` zstd frame per addon
- * variant and a replacement for the checked-in null `native/embedded-addon.js`
- * manifest that points at them. Output is a pure function of the addon bytes
- * (no timestamps, no container), which keeps release-to-release binary patches
- * small.
+ * addon into a standalone binary: its `<addon>.node.zst` zstd frame and a
+ * replacement for the checked-in null `native/embedded-addon.js` manifest that
+ * points at it. With `modern`, the target's `-modern` addon gets a frame of its
+ * own and the manifest's `modern` entry. Output is a pure function of the addon
+ * bytes (no timestamps, no container), which keeps release-to-release binary
+ * patches small.
  *
- * The manifest carries each addon's SHA-256 and a `digest` of the whole set,
- * computed here so a start never hashes an addon it does not extract. The
- * loader extracts into `<natives dir>/<version>-<first 12 hex of digest>`, so
- * two builds of one release never share an extracted file.
+ * The manifest carries each addon's SHA-256, computed here so a start never
+ * hashes a cached addon. Each build extracts below its version into its own
+ * `embedded-<sha256>` directory per addon.
  *
  * Nothing is written to disk. Bun.build shares the runtime's directory cache
- * and never re-reads it on a miss, so a process that imported pi-natives before
- * writing the frames cannot resolve them; in-memory files bypass that lookup.
+ * and never re-reads it on a miss, so a process that imported omp-natives before
+ * writing the frame cannot resolve it; in-memory files bypass that lookup.
  *
- * @throws when no addon exists for the target, or when an addon lacks the
+ * @throws when a target addon is missing, or when it lacks the
  * `@oh-my-pi/pi-natives@<version>` version stamp and legacy sentinel.
  */
 export async function embeddedAddonFiles({
 	platform,
 	arch,
+	modern = false,
 	nativeDir = defaultNativeDir,
 	version = packageJson.version,
 }: EmbedOptions): Promise<Record<string, string | Uint8Array>> {
 	const platformTag = `${platform}-${arch}`;
-	const candidates =
-		arch === "x64"
-			? [
-					{ variant: "modern", filename: `pi_natives.${platformTag}-modern.node` },
-					{ variant: "baseline", filename: `pi_natives.${platformTag}-baseline.node` },
-				]
-			: [{ variant: "default", filename: `pi_natives.${platformTag}.node` }];
-
 	// Override keys must equal the bundler's symlink-resolved module paths.
 	const dir = await fs.realpath(nativeDir);
-	const present = new Set(await fs.readdir(dir));
-	const available = await Promise.all(
-		candidates
-			.filter(candidate => present.has(candidate.filename))
-			.map(async candidate => ({ ...candidate, bytes: await fs.readFile(path.join(dir, candidate.filename)) })),
-	);
-	if (available.length === 0) {
-		const expected = candidates.map(candidate => `  - ${candidate.filename}`).join("\n");
-		throw new Error(`No native addons found for ${platformTag}. Expected one of:\n${expected}`);
+	const [file, modernFile] = await Promise.all([
+		embeddedAddonEntry(dir, `pi_natives.${platformTag}.node`, platformTag, version),
+		modern ? embeddedAddonEntry(dir, `pi_natives.${platformTag}-modern.node`, platformTag, version) : null,
+	]);
+	const imports = [`import zstdPath from ${JSON.stringify(`./${file.filename}.zst`)} with { type: "file" };`];
+	const entries = [`	file: ${manifestEntry(file, "zstdPath")},`];
+	if (modernFile) {
+		imports.push(
+			`import zstdPathModern from ${JSON.stringify(`./${modernFile.filename}.zst`)} with { type: "file" };`,
+		);
+		entries.push(`	modern: ${manifestEntry(modernFile, "zstdPath: zstdPathModern")},`);
 	}
-	for (const { filename, bytes } of available) {
-		// Pre-stamp addons (npm releases and main builds before the stamp slot)
-		// identify their release by the legacy export, which the loader accepts.
-		if (!containsVersionStamp(bytes, version) && !containsLegacyVersionSentinel(bytes, version)) {
-			const addonPath = path.join(dir, filename);
-			throw new Error(
-				`Native addon ${addonPath} does not carry the @oh-my-pi/pi-natives@${version} version stamp ` +
-					`\`${VERSION_STAMP_MAGIC}${version}\`. Rebuild it (installs stamp automatically), run ` +
-					`\`bun scripts/stamp-native-version.ts ${addonPath}\`, or fetch @oh-my-pi/pi-natives-${platformTag}@${version} before embedding.`,
-			);
-		}
-	}
-
-	// Variants compress concurrently on Bun's thread pool.
-	const frames = await Promise.all(
-		available.map(({ bytes }) => Bun.zstdCompress(bytes, { level: EMBEDDED_ADDON_ZSTD_LEVEL })),
-	);
-	const sha256s = available.map(({ bytes }) => new Bun.CryptoHasher("sha256").update(bytes).digest("hex"));
-	const imports = available.map(
-		({ filename }, index) =>
-			`import zstdPath${index} from ${JSON.stringify(`./${filename}.zst`)} with { type: "file" };`,
-	);
-	const files = available.map(
-		({ variant, filename, bytes }, index) =>
-			`{ variant: ${JSON.stringify(variant)}, filename: ${JSON.stringify(filename)}, size: ${bytes.length}, sha256: ${JSON.stringify(sha256s[index])}, zstdPath: zstdPath${index} }`,
-	);
-	const digest = addonSetDigest(available.map(({ filename }, index) => ({ filename, sha256: sha256s[index] })));
 	const manifest = `${imports.join("\n")}
 
 export const embeddedAddon = {
 	platformTag: ${JSON.stringify(platformTag)},
 	version: ${JSON.stringify(version)},
-	digest: ${JSON.stringify(digest)},
-	files: [
-		${files.join(",\n\t\t")},
-	],
+${entries.join("\n")}
 };
 `;
 
-	const overrides: Record<string, string | Uint8Array> = {};
-	available.forEach(({ filename }, index) => {
-		overrides[path.join(dir, `${filename}.zst`)] = frames[index];
-	});
-	overrides[path.join(dir, "embedded-addon.js")] = manifest;
-	return overrides;
+	return {
+		[path.join(dir, `${file.filename}.zst`)]: file.frame,
+		...(modernFile ? { [path.join(dir, `${modernFile.filename}.zst`)]: modernFile.frame } : {}),
+		[path.join(dir, "embedded-addon.js")]: manifest,
+	};
 }

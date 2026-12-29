@@ -4,12 +4,17 @@ import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
 import { EvalKernelNotRunningError } from "../eval/executor-base";
 import { borrowVmContext, invokeJsTool } from "../eval/js/context-manager";
 import { resolveJsKernelIdentity } from "../eval/js";
-import { borrowPythonKernelSession, callPythonTool, describePythonTools } from "../eval/py/executor";
+import {
+	borrowPythonKernelSession,
+	callPythonTool,
+	describePythonTools,
+	type PythonToolInvokeOptions,
+} from "../eval/py/executor";
 import { resolvePythonKernelIdentity } from "../eval/py";
 import type { EvalToolDescriptor, EvalToolInvokeResult } from "../eval/types";
 import type { CustomTool } from "../extensibility/custom-tools/types";
 import type { ToolSession } from "../tools";
-import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
+import { ToolError } from "../tools/tool-errors";
 import { schemaDeclaresIntentField } from "../utils/tool-schema";
 import { recordEvalToolDescriptor } from "./spawn-spec";
 
@@ -18,6 +23,11 @@ import { cfgEvalToolsEnabled } from "../eval/settings";
 interface EvalToolQueryResult {
 	tools: EvalToolDescriptor[];
 	missing: string[];
+}
+
+interface EvalToolKernelIdentity {
+	python: Omit<PythonToolInvokeOptions, "toolSession" | "parentToolCallId" | "signal">;
+	js: { sessionKey: string };
 }
 
 async function queryPythonTools(
@@ -165,10 +175,10 @@ export function borrowEvalToolKernels(session: ToolSession, descriptors: readonl
 /**
  * Materialize kernel-defined descriptors as custom tools for a child session.
  *
- * A child keeps these tools in its revive capture for as long as it can be revived,
- * so they hold `session`, whose kernel they call, only weakly: holding it strongly
- * kept the whole spawning session in memory after it parked. Its kernel is gone by
- * then anyway; a call after that reports the tool unavailable. Each tool's descriptor
+ * A child can retain tools after it parks (its revive capture keeps them for as long as it can be
+ * revived), so the spawning session stays weak: holding it strongly kept the whole spawning session
+ * in memory after it parked. Kernel identities are captured by value: moving the parent to another
+ * key must not redirect a borrowed tool away from the kernel that defined it. Each tool's descriptor
  * is recorded (`evalToolDescriptor`) for the child's spawn spec.
  */
 export function createEvalCustomTools(session: ToolSession, descriptors: EvalToolDescriptor[]): CustomTool[] {
@@ -176,8 +186,12 @@ export function createEvalCustomTools(session: ToolSession, descriptors: EvalToo
 		throw new ToolError("Eval-defined tools are disabled; set eval.tools.enabled=true to expose them to subagents.");
 	}
 	const owner = new WeakRef(session);
+	const identity: EvalToolKernelIdentity = {
+		python: resolvePythonKernelIdentity(session),
+		js: resolveJsKernelIdentity(session),
+	};
 	return descriptors.map(descriptor => {
-		const tool = evalCustomTool(owner, descriptor);
+		const tool = evalCustomTool(owner, descriptor, identity);
 		recordEvalToolDescriptor(tool, descriptor);
 		return tool;
 	});
@@ -208,22 +222,27 @@ export async function definedEvalCustomTools(
  * to it answers that the tool is unavailable.
  */
 export function unavailableEvalCustomTool(descriptor: EvalToolDescriptor): CustomTool {
-	return evalCustomTool(undefined, descriptor);
+	return evalCustomTool(undefined, descriptor, undefined);
 }
 
 /**
- * One kernel-defined tool, served by `owner`'s kernel; with no owner, unavailable. Module-level so its closure
- * holds nothing but `owner` and `descriptor`.
+ * One kernel-defined tool, served by `owner`'s kernel, the one `identity` names; with no owner, unavailable.
+ * Module-level so its closure holds only a weak session reference, the defining kernel's identity and
+ * `descriptor`.
  */
-function evalCustomTool(owner: WeakRef<ToolSession> | undefined, descriptor: EvalToolDescriptor): CustomTool {
+function evalCustomTool(
+	owner: WeakRef<ToolSession> | undefined,
+	descriptor: EvalToolDescriptor,
+	identity: EvalToolKernelIdentity | undefined,
+): CustomTool {
 	return {
 		name: descriptor.name,
 		label: descriptor.name,
 		description: descriptor.description,
 		parameters: descriptor.parameters,
 		loadMode: "essential",
-		async execute(_toolCallId, rawParams, _onUpdate, _ctx, signal) {
-			if (!owner) {
+		async execute(toolCallId, rawParams, _onUpdate, _ctx, signal) {
+			if (!owner || !identity) {
 				return errorResult(
 					descriptor.name,
 					descriptor.language,
@@ -244,14 +263,15 @@ function evalCustomTool(owner: WeakRef<ToolSession> | undefined, descriptor: Eva
 			try {
 				if (descriptor.language === "python") {
 					result = await callPythonTool(descriptor.name, args, {
-						...resolvePythonKernelIdentity(session),
+						...identity.python,
 						toolSession: session,
+						parentToolCallId: toolCallId,
 						signal,
 					});
 				} else {
 					const jsResult = await invokeJsTool(
 						{ op: "call", name: descriptor.name, args },
-						{ ...resolveJsKernelIdentity(session), session, signal },
+						{ ...identity.js, session, parentToolCallId: toolCallId, signal },
 					);
 					result =
 						"tools" in jsResult ? { ok: false, error: "JavaScript tool call returned a descriptor" } : jsResult;

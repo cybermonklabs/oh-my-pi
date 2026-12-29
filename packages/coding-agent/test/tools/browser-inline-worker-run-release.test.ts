@@ -1,7 +1,6 @@
 /**
- * A Puppeteer tab on the inline tab worker runs its code in omp's own realm, like a cmux or Tern tab. A run that
- * times out with its code still pending must give the realm back, or every later runtime in the process fails
- * with "another same-realm JS runtime is running".
+ * An inline tab worker shares the process's realm. A run that times out with pending code must give it back,
+ * or every later runtime fails with "another same-realm JS runtime is running".
  */
 import { afterEach, describe, expect, it, spyOn, vi } from "bun:test";
 import * as os from "node:os";
@@ -35,9 +34,8 @@ function makeSession(): ToolSession {
 	};
 }
 
-/** Each tab worker the supervisor spawns falls back to the inline worker in omp's realm. */
+/** Each tab worker falls back to an inline core in this realm. */
 function refuseWorkers(): void {
-	// The `Worker` class seen as a plain function, so the spy can throw in its place.
 	const workerGlobal = globalThis as unknown as { Worker: () => never };
 	spyOn(workerGlobal, "Worker").mockImplementation(() => {
 		throw new Error("this test refuses tab Workers, so tabs use the inline worker");
@@ -66,7 +64,6 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("an inline tab worker's run that never sett
 			runInTab("inline-stuck", { code: "await new Promise(() => {});", timeoutMs: 300, session }),
 		).rejects.toThrow("Browser code execution timed out after 300ms");
 
-		// Another runtime in this realm can start: the stuck run's runtime was discarded.
 		let probe: JsRuntime | undefined;
 		try {
 			probe = new JsRuntime({ initialCwd: os.tmpdir(), sessionId: "after-inline-timeout" });
@@ -74,6 +71,8 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("an inline tab worker's run that never sett
 			probe?.dispose();
 		}
 		await openInlineTab("inline-next");
-		expect((await runInTab("inline-next", { code: "1 + 1;", timeoutMs: 30_000, session })).returnValue).toBe(2);
+		expect((await runInTab("inline-next", { code: "return 1 + 1;", timeoutMs: 30_000, session })).returnValue).toBe(
+			2,
+		);
 	}, 120_000);
 });

@@ -1,11 +1,7 @@
 import { expect, it } from "bun:test";
 import { RedisClient } from "bun";
 import { RedisSessionStorage } from "@oh-my-pi/pi-coding-agent/session/redis-session-storage";
-import {
-	resolveResumableSession,
-	findSessionContinuation,
-	findRecentSessionContinuation,
-} from "@oh-my-pi/pi-coding-agent/session/session-listing";
+import { resolveResumableSession } from "@oh-my-pi/pi-coding-agent/session/session-listing";
 import { computeDefaultSessionDir } from "@oh-my-pi/pi-coding-agent/session/session-paths";
 import {
 	FileSessionStorage,
@@ -15,8 +11,7 @@ import {
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { useAgentDir } from "../helpers/settings-test-state";
 import { openLeaseDb } from "./sql-session-lease-fixture";
-const X = "06a6fb00-6666-7000-8000-000000000006",
-	Y = "07b7fc00-7777-7000-8000-000000000007";
+const X = "06a6fb00-6666-7000-8000-000000000006";
 const header = (id: string, extra = {}) =>
 	JSON.stringify({ type: "session", version: 3, id, cwd: "/rv", timestamp: "2026-12-06T00:00:00.000Z", ...extra }) +
 	"\n";
@@ -42,7 +37,7 @@ for (const [kind, url] of configs)
 			`PHYSICAL ${kind} ${shape}: lookup uses the physical header before display title overlay`,
 			async () => {
 				await using scope = new AsyncDisposableStack();
-				const tmp = scope.adopt(TempDir.createSync("sol6-physical-"), t => t.remove());
+				const tmp = scope.adopt(TempDir.createSync("@sol6-physical-"), t => t.remove());
 				useAgentDir(scope, tmp.join("agent"));
 				let s: SessionStorage, truth: (p: string) => Promise<string | undefined>;
 				if (kind === "file") {

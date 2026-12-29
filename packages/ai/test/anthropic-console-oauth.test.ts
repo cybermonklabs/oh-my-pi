@@ -1,13 +1,18 @@
 import { Database } from "bun:sqlite";
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import { AuthStorage, SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai/auth-storage";
+import { PASTE_CODE_LOGIN_PROVIDERS } from "@oh-my-pi/pi-ai/registry";
 import { refreshOAuthToken } from "@oh-my-pi/pi-ai/registry/oauth";
 import type { FetchImpl } from "@oh-my-pi/pi-ai/types";
 
 const CONSOLE_CLIENT_ID = "41077d10-94b8-4194-be48-d251e9eb21b4";
 const CONSOLE_TOKEN_URL = "https://platform.claude.com/v1/oauth/token";
 
+let storage: AuthStorage | undefined;
+
 afterEach(() => {
+	storage?.close();
+	storage = undefined;
 	vi.restoreAllMocks();
 });
 
@@ -27,6 +32,7 @@ function tokenResponse(suffix: string): Response {
 
 describe("anthropic console oauth", () => {
 	it("stores the Console grant under anthropic and refreshes it through the Console client", async () => {
+		expect(PASTE_CODE_LOGIN_PROVIDERS.has("anthropic-console")).toBe(true);
 		let authUrl = "";
 		const exchangeBodies: Record<string, string>[] = [];
 		const fetchMock: FetchImpl = vi.fn(async (input, init) => {
@@ -35,7 +41,7 @@ describe("anthropic console oauth", () => {
 			return tokenResponse("login");
 		});
 		const store = new SqliteAuthCredentialStore(new Database(":memory:"));
-		const storage = new AuthStorage(store);
+		storage = new AuthStorage(store, { usageProviderResolver: () => undefined });
 		await storage.credentials.reload();
 
 		await storage.oauth.login("anthropic-console", {
@@ -79,7 +85,34 @@ describe("anthropic console oauth", () => {
 			refresh_token: "refresh-login",
 		});
 		expect(refreshed.access).toBe("access-refreshed");
+	});
 
-		store.close();
+	it("keeps non-refreshing aliased logins on the storing provider's refresh validation", async () => {
+		const store = new SqliteAuthCredentialStore(new Database(":memory:"));
+		storage = new AuthStorage(store, { usageProviderResolver: () => undefined });
+		await storage.credentials.reload();
+		let authUrl = "";
+		await storage.oauth.login("anthropic-long-lived", {
+			onAuth: info => {
+				authUrl = info.url;
+			},
+			onPrompt: async () => "",
+			onManualCodeInput: async () => `code-123#${new URL(authUrl).searchParams.get("state")}`,
+			fetch: async () => tokenResponse("long-lived"),
+		});
+		await storage.credentials.reload();
+		const stored = storage.credentials.get("anthropic");
+		if (stored?.type !== "oauth") throw new Error("expected an anthropic oauth credential");
+		const resolved = await storage.keys.getWithCredential("anthropic", "session-long-lived");
+		const expectedAccess = "access-long-lived";
+		expect(resolved).toMatchObject({
+			apiKey: expectedAccess,
+			credentialType: "oauth",
+			loginProvider: "anthropic-long-lived",
+		});
+		const fetchSpy = vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("unexpected refresh request"));
+
+		await expect(refreshOAuthToken("anthropic", stored)).rejects.toThrow();
+		expect(fetchSpy).not.toHaveBeenCalled();
 	});
 });

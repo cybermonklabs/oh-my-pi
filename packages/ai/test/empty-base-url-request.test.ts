@@ -22,6 +22,11 @@ import { generateImage } from "@oh-my-pi/pi-ai/images";
 import { downloadVideo, pollVideo, submitVideo } from "@oh-my-pi/pi-ai/video";
 import { withEnv } from "./helpers";
 
+// The stubbed fetch reads no key; each transport needs one to build its request.
+const placeholderKey = "probe-key";
+// The transports retry a 5xx with backoff past a test's deadline; a 400 ends the request at once.
+const refusedStatus = 400;
+
 const request = {
 	state: "Decide the request.",
 	questions: { urgent: { type: "noul", instructions: "Urgent?" } },
@@ -47,12 +52,12 @@ describe("a transport with no base URL of its own refuses before it sends", () =
 		const urls: string[] = [];
 		const fetch = async (input: string | URL | Request) => {
 			urls.push(input instanceof Request ? input.url : String(input));
-			return new Response("{}", { status: 599 });
+			return new Response("{}", { status: refusedStatus });
 		};
 		const result = await stream(
 			rootlessModel(api, "rootless-probe"),
 			{ messages: [{ role: "user", content: "hi", timestamp: 0 }] },
-			{ apiKey: "probe-key", fetch },
+			{ apiKey: placeholderKey, fetch },
 		).result();
 		expect({ urls, error: result.errorMessage }).toEqual({
 			urls: [],
@@ -67,12 +72,12 @@ describe("a transport with no base URL of its own refuses before it sends", () =
 				const urls: string[] = [];
 				const fetch = async (input: string | URL | Request) => {
 					urls.push(input instanceof Request ? input.url : String(input));
-					return new Response("{}", { status: 599 });
+					return new Response("{}", { status: refusedStatus });
 				};
 				await stream(
 					{ ...rootlessModel("openai-responses", "openai"), baseUrl },
 					{ messages: [{ role: "user", content: "hi", timestamp: 0 }] },
-					{ apiKey: "probe-key", fetch },
+					{ apiKey: placeholderKey, fetch },
 				).result();
 				expect({ baseUrl, urls: [...new Set(urls)] }).toEqual({
 					baseUrl,
@@ -162,15 +167,24 @@ describe("a transport with no base URL of its own refuses before it sends", () =
 					options,
 				)) as Send,
 		},
+		{
+			api: "xai-stt",
+			send: ((model, options) =>
+				transcribeAudio(
+					model,
+					{ audio: new Uint8Array([1, 2, 3]), mimeType: "audio/wav", responseFormat: "json" } as never,
+					options,
+				)) as Send,
+		},
 	] as const)("an $api request throws and sends nothing", async ({ api, send }) => {
 		const urls: string[] = [];
 		const fetch = (async (input: string | URL | Request) => {
 			urls.push(input instanceof Request ? input.url : String(input));
-			return new Response("{}", { status: 599 });
+			return new Response("{}", { status: refusedStatus });
 		}) as typeof globalThis.fetch;
 		for (const baseUrl of ["", "   "]) {
 			const model = { ...rootlessModel(api, "rootless-probe"), baseUrl };
-			const failure = await send(model, { apiKey: "probe-key", fetch }).then(
+			const failure = await send(model, { apiKey: placeholderKey, fetch }).then(
 				() => undefined,
 				(error: unknown) => error,
 			);
@@ -208,10 +222,10 @@ describe("a transport with no base URL of its own refuses before it sends", () =
 					const urls: string[] = [];
 					const fetch = (async (input: string | URL | Request) => {
 						urls.push(input instanceof Request ? input.url : String(input));
-						return new Response("{}", { status: 599 });
+						return new Response("{}", { status: refusedStatus });
 					}) as typeof globalThis.fetch;
 					const model = { ...rootlessModel(api, "openai"), baseUrl };
-					const failure = await send(model, { apiKey: "probe-key", fetch }).then(
+					const failure = await send(model, { apiKey: placeholderKey, fetch }).then(
 						() => undefined,
 						(error: unknown) => error,
 					);
@@ -235,10 +249,10 @@ describe("a transport with no base URL of its own refuses before it sends", () =
 			const urls: string[] = [];
 			const fetch = (async (input: string | URL | Request) => {
 				urls.push(input instanceof Request ? input.url : String(input));
-				return new Response("{}", { status: 599 });
+				return new Response("{}", { status: refusedStatus });
 			}) as typeof globalThis.fetch;
 			const model = { ...rootlessModel(api, "rootless-probe"), baseUrl: "   ", kind: "image" as const };
-			const failure = await generateImage(model, { prompt: "probe" }, { apiKey: "probe-key", fetch }).then(
+			const failure = await generateImage(model, { prompt: "probe" }, { apiKey: placeholderKey, fetch }).then(
 				() => undefined,
 				(error: unknown) => error,
 			);
@@ -260,7 +274,7 @@ describe("a transport with no base URL of its own refuses before it sends", () =
 		}) as typeof globalThis.fetch;
 		const carrier = { ...rootlessModel("openai-responses", "openai"), id: "gpt-6-luna", baseUrl: "   " };
 		const image = { ...rootlessModel("openai-responses", "openai"), id: "gpt-image-2", kind: "image" as const };
-		const result = await generateImage(image, { prompt: "probe" }, { apiKey: "probe-key", carrier, fetch });
+		const result = await generateImage(image, { prompt: "probe" }, { apiKey: placeholderKey, carrier, fetch });
 		expect({ images: result.images.length, urls }).toEqual({
 			images: 1,
 			urls: ["https://api.openai.com/v1/responses"],

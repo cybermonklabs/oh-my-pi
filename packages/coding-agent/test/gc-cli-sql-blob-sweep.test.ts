@@ -1,0 +1,443 @@
+/**
+ * `omp gc --blobs` under `session.storage: sql`: it reads every stored transcript, after it has loaded every
+ * stored session's path, size and time, also into a store that had loaded only one directory, and deletes no
+ * blob a stored transcript names. A parted blob (one larger than a row takes, stored as parts) a transcript
+ * names keeps every part its row lists, at every depth, whatever references the table holds, and a part a
+ * transcript names stays when its parted blob goes. A references mark an earlier build wrote
+ * (`#omp-refs-complete`) is not trusted, and `--apply` deletes it. SQLite always; PostgreSQL and MySQL when
+ * `OMP_TEST_SQL_POSTGRES_URL` and `OMP_TEST_SQL_MYSQL_URL` name throwaway databases.
+ */
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
+import { createHash } from "node:crypto";
+import * as fs from "node:fs/promises";
+import * as os from "node:os";
+import * as path from "node:path";
+import { runGcCommand } from "@oh-my-pi/pi-coding-agent/cli/gc-cli";
+import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
+import * as sessionStorageConfig from "@oh-my-pi/pi-coding-agent/session/session-storage-config";
+import type { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
+import { getSessionsDir } from "@oh-my-pi/pi-utils";
+import { agedBlob, hashFor } from "./helpers/gc-blob-fixture";
+import { beginSettingsTest, restoreSettingsTestState, type SettingsTestState } from "./helpers/settings-test-state";
+import { LEASE_BACKENDS, type LeaseDb, openLeaseDb } from "./session/sql-session-lease-fixture";
+import { recordingClient, type SentStatement } from "./session/sql-statement-recorder";
+
+let root: string;
+let settingsState: SettingsTestState | undefined;
+let stdoutSpy: { mockRestore(): void } | undefined;
+let resolveSpy: { mockRestore(): void } | undefined;
+
+beforeEach(async () => {
+	settingsState = beginSettingsTest();
+	root = await fs.mkdtemp(path.join(os.tmpdir(), "omp-gc-sql-sweep-"));
+	stdoutSpy = spyOn(process.stdout, "write").mockImplementation(() => true);
+});
+
+afterEach(async () => {
+	stdoutSpy?.mockRestore();
+	stdoutSpy = undefined;
+	resolveSpy?.mockRestore();
+	resolveSpy = undefined;
+	restoreSettingsTestState(settingsState);
+	settingsState = undefined;
+	AgentStorage.close();
+	await fs.rm(root, { recursive: true, force: true });
+});
+
+function sessionFile(name: string): string {
+	return path.join(getSessionsDir(root), "--project--", `2026-12-05T00-00-00-000Z_${name}.jsonl`);
+}
+
+function transcript(id: string, text: string): string {
+	return `${[
+		JSON.stringify({ type: "session", version: 3, id, timestamp: "2026-12-05T00:00:00.000Z", cwd: root }),
+		JSON.stringify({
+			type: "message",
+			id: "m1",
+			parentId: null,
+			timestamp: "2026-12-05T00:00:01.000Z",
+			message: { role: "user", content: text, timestamp: 1 },
+		}),
+	].join("\n")}\n`;
+}
+
+const localBlob = (label: string): Promise<string> => agedBlob(root, label);
+
+const THREE_DAYS_AGO = (): number => Date.now() - 3 * 86_400_000;
+
+/** A blob-table row of `label`, three days old. */
+async function tableBlob(db: LeaseDb, label: string): Promise<void> {
+	await db.sql(
+		`INSERT INTO ${db.table}_blobs (sha256, content, byte_len, mime_type, created_ms) VALUES (@1, @2, @3, @4, @5)`,
+		[hashFor(label), Buffer.from(label), label.length, "image/png", THREE_DAYS_AGO()],
+	);
+}
+
+/** A session row written as a writer that keeps its rows itself writes it, whole in the row, with no reference. */
+async function directSession(db: LeaseDb, file: string, text: string): Promise<void> {
+	await db.sql(`INSERT INTO ${db.table} (path, content, mtime_ms, byte_len) VALUES (@1, @2, @3, @4)`, [
+		file,
+		text,
+		Date.now(),
+		Buffer.byteLength(text),
+	]);
+}
+
+async function tableHashes(db: LeaseDb): Promise<string[]> {
+	return (await db.sql(`SELECT sha256 FROM ${db.table}_blobs`)).map(row => String(row.sha256)).sort();
+}
+
+async function refRows(db: LeaseDb): Promise<string[]> {
+	return (await db.sql(`SELECT path, sha256 FROM ${db.table}_refs`))
+		.map(row => `${String(row.path)} ${String(row.sha256)}`)
+		.sort();
+}
+
+async function present(file: string): Promise<boolean> {
+	return Bun.file(file).exists();
+}
+
+function sha256Hex(data: Uint8Array): string {
+	return createHash("sha256").update(data).digest("hex");
+}
+
+/** `length` bytes that differ with `seed`, so no two parts of a fixture share a hash. */
+function seededBytes(seed: number, length: number): Buffer {
+	const bytes = Buffer.alloc(length);
+	let state = (seed * 2_654_435_761) >>> 0 || 1;
+	for (let index = 0; index < length; index++) {
+		state ^= state << 13;
+		state ^= state >>> 17;
+		state ^= state << 5;
+		bytes[index] = state & 0xff;
+	}
+	return bytes;
+}
+
+/** Store `data` through the store's own writer, which parts it when it is larger than the store's `maxBlobBytes`. */
+async function writeBlob(store: SqlSessionStorage, data: Buffer): Promise<string> {
+	const hash = sha256Hex(data);
+	store.blobTier.store(hash, data, "image/png");
+	await store.drain();
+	return hash;
+}
+
+/** Make every blob row three days old, so gc may take any of them. */
+async function ageBlobs(db: LeaseDb): Promise<void> {
+	await db.sql(`UPDATE ${db.table}_blobs SET created_ms = @1`, [THREE_DAYS_AGO()]);
+}
+
+/** The keys the row of the parted blob `hash` lists, in order. */
+async function listedParts(db: LeaseDb, hash: string): Promise<string[]> {
+	const [row] = await db.sql(`SELECT content FROM ${db.table}_blobs WHERE sha256 = @1`, [hash]);
+	return (
+		Buffer.from(row?.content as Uint8Array)
+			.toString("latin1")
+			.match(/[0-9a-f]{64}/g) ?? []
+	);
+}
+
+/** Drop the parted blob `parent`'s reference to its part `part`, as a row copied in without it lacks it. */
+async function dropPartReference(db: LeaseDb, parent: string, part: string): Promise<void> {
+	await db.sql(`DELETE FROM ${db.table}_refs WHERE path = @1 AND sha256 = @2`, [`blob:sha256:${parent}`, part]);
+}
+
+/** The bytes the store reads back for `hash`, or `undefined` when it holds no row of it. */
+async function readBack(store: SqlSessionStorage, hash: string): Promise<Buffer | undefined> {
+	let found: Buffer | undefined;
+	await store.blobTier.read([hash], async (_hash, data) => {
+		found = Buffer.from(data);
+	});
+	return found;
+}
+
+/** A store's read of every session row's path, size and time: its whole refresh, which reads no transcript. */
+const WHOLE_LOAD = /^SELECT path, mtime_ms, byte_len FROM \S+$/;
+
+/** The mark an earlier build's `omp gc --blobs --backfill-refs` wrote. */
+const LEGACY_MARK = { path: "#omp-refs-complete", sha256: "0".repeat(64) };
+
+/**
+ * The store gc resolves for `session.storage: sql`, recording its statements in `sent`; with `loaded`, one that
+ * has loaded only the sessions under that directory, where it otherwise has loaded every row.
+ */
+async function gcStore(
+	db: LeaseDb,
+	sent: SentStatement[],
+	{ loaded }: { loaded?: string } = {},
+): Promise<SqlSessionStorage> {
+	const store = await db.open({
+		claims: false,
+		load: loaded === undefined,
+		wrap: client => recordingClient(client, sent),
+	});
+	if (loaded !== undefined) await store.refresh({ dirs: [loaded] });
+	resolveSpy?.mockRestore();
+	resolveSpy = spyOn(sessionStorageConfig, "resolveSessionStorage").mockResolvedValue(store);
+	return store;
+}
+
+/** A transcript whose user turn's content is the reference to `hash`, written with its first colon escaped (`\u003a`). */
+function escapedTranscript(id: string, hash: string): string {
+	const text = transcript(id, `blob:sha256:${hash}`);
+	return text.replace(`"blob:sha256:${hash}"`, `"blob\\u003asha256:${hash}"`);
+}
+
+describe("omp gc --blobs under SQL session storage", () => {
+	for (const { adapter, url } of LEASE_BACKENDS) {
+		test.skipIf(!url)(`reads every stored transcript, on ${adapter}`, async () => {
+			await using db = await openLeaseDb(adapter, url ?? "");
+			const sent: SentStatement[] = [];
+			const store = await gcStore(db, sent);
+			const diskOnly = await localBlob("disk-only");
+			await store.writeText(
+				sessionFile("disk-only"),
+				transcript("disk-only", `blob:sha256:${hashFor("disk-only")}`),
+			);
+			await store.writeText(sessionFile("plain"), transcript("plain", "no blob"));
+			await store.drain();
+			const loose = await localBlob("loose");
+			await tableBlob(db, "orphan");
+			const orphan = await localBlob("orphan");
+
+			const readChunks = spyOn(store, "readChunks");
+			const result = await runGcCommand({ flags: { agentDir: root, blobs: true, apply: true } });
+
+			expect(result.blobs?.errors).toEqual([]);
+			expect(new Set(readChunks.mock.calls.map(call => call[0]))).toEqual(
+				new Set([sessionFile("disk-only"), sessionFile("plain")]),
+			);
+			// The sweep keeps what a transcript names, and deletes an unnamed local file the table lacks.
+			expect({
+				diskOnly: await present(diskOnly),
+				loose: await present(loose),
+				orphan: await present(orphan),
+			}).toEqual({ diskOnly: true, loose: false, orphan: false });
+			expect(await tableHashes(db)).toEqual([]);
+		});
+
+		test.skipIf(!url)(
+			`a sweep of a store that loaded one directory loads every row first, keeps a blob named outside it and deletes the orphan, on ${adapter}`,
+			async () => {
+				await using db = await openLeaseDb(adapter, url ?? "");
+				const seeder = await gcStore(db, []);
+				const aDir = path.join(getSessionsDir(root), "--scope-a--");
+				const aFile = path.join(aDir, "2026-12-05T00-00-00-000Z_a.jsonl");
+				const bFile = path.join(getSessionsDir(root), "--scope-b--", "2026-12-05T00-00-00-000Z_b.jsonl");
+				await tableBlob(db, "scope-a");
+				await tableBlob(db, "scope-b");
+				await tableBlob(db, "orphan");
+				const local = {
+					a: await localBlob("scope-a"),
+					b: await localBlob("scope-b"),
+					orphan: await localBlob("orphan"),
+				};
+				await seeder.writeText(aFile, transcript("a", `blob:sha256:${hashFor("scope-a")}`));
+				await seeder.writeText(bFile, transcript("b", `blob:sha256:${hashFor("scope-b")}`));
+				await seeder.drain();
+
+				const sent: SentStatement[] = [];
+				const store = await gcStore(db, sent, { loaded: aDir });
+				// The premise: the store gc receives has loaded directory A and nothing of B.
+				expect({ a: store.isLoaded(aFile), b: store.isLoaded(bFile) }).toEqual({ a: true, b: false });
+				sent.length = 0;
+				const readChunks = spyOn(store, "readChunks");
+				const result = await runGcCommand({ flags: { agentDir: root, blobs: true, apply: true } });
+
+				expect(result.blobs?.errors).toEqual([]);
+				// One whole load, before gc's first statement on the blob table or on a transcript's parts.
+				const wholeLoads = sent.flatMap((statement, at) => (WHOLE_LOAD.test(statement.sql) ? [at] : []));
+				const firstDecision = sent.findIndex(
+					({ sql }) => sql.includes(`${db.table}_blobs`) || sql.includes(`${db.table}_parts`),
+				);
+				expect(wholeLoads).toHaveLength(1);
+				expect(firstDecision).toBeGreaterThan(wholeLoads[0]);
+				// That load listed B, which the store had not loaded, and gc read both transcripts.
+				expect(store.listAllSync().sort()).toEqual([aFile, bFile].sort());
+				expect(new Set(readChunks.mock.calls.map(call => call[0]))).toEqual(new Set([aFile, bFile]));
+				// B's blob stays on disk and in the table; the orphan goes from both.
+				expect({
+					a: await present(local.a),
+					b: await present(local.b),
+					orphan: await present(local.orphan),
+				}).toEqual({ a: true, b: true, orphan: false });
+				expect(await tableHashes(db)).toEqual([hashFor("scope-a"), hashFor("scope-b")].sort());
+			},
+		);
+
+		test.skipIf(!url)(
+			`does not trust a mark an earlier build wrote: reads every transcript, keeps a blob only a transcript names, and --apply deletes the mark, on ${adapter}`,
+			async () => {
+				await using db = await openLeaseDb(adapter, url ?? "");
+				const store = await gcStore(db, []);
+				// A session an older build wrote: its blob has no reference row, so a gc that trusted the mark took it.
+				await tableBlob(db, "named");
+				await directSession(db, sessionFile("older"), transcript("older", `blob:sha256:${hashFor("named")}`));
+				await tableBlob(db, "orphan");
+				const orphanFile = await localBlob("orphan");
+				await db.sql(`INSERT INTO ${db.table}_refs (path, sha256) VALUES (@1, @2)`, [
+					LEGACY_MARK.path,
+					LEGACY_MARK.sha256,
+				]);
+				const readChunks = spyOn(store, "readChunks");
+
+				// A dry run writes nothing: no reference, no mark, and it deletes no row.
+				const before = { refs: await refRows(db), blobs: await tableHashes(db) };
+				const dry = await runGcCommand({ flags: { agentDir: root, blobs: true } });
+				expect(dry.blobs?.errors).toEqual([]);
+				expect({ refs: await refRows(db), blobs: await tableHashes(db) }).toEqual(before);
+				expect(readChunks.mock.calls.map(call => call[0])).toContain(sessionFile("older"));
+
+				readChunks.mockClear();
+				const result = await runGcCommand({ flags: { agentDir: root, blobs: true, apply: true } });
+				expect(result.blobs?.errors).toEqual([]);
+				expect(readChunks.mock.calls.map(call => call[0])).toContain(sessionFile("older"));
+				expect(await tableHashes(db)).toEqual([hashFor("named")]);
+				expect(await present(orphanFile)).toBe(false);
+				expect(await refRows(db)).not.toContain(`${LEGACY_MARK.path} ${LEGACY_MARK.sha256}`);
+			},
+		);
+
+		test.skipIf(!url)(
+			`keeps every part of a parted blob a transcript names, though its reference to one part is missing, on ${adapter}`,
+			async () => {
+				await using db = await openLeaseDb(adapter, url ?? "");
+				const store = await gcStore(db, []);
+				const writer = await db.open({ claims: false, maxBlobBytes: 128 });
+				const data = seededBytes(1, 256);
+				const hash = await writeBlob(writer, data);
+				const parts = await listedParts(db, hash);
+				// The premise: two parts of 128 bytes, the parted blob's own row listing them.
+				expect(parts).toHaveLength(2);
+				await store.writeText(sessionFile("parted"), transcript("parted", `blob:sha256:${hash}`));
+				await store.drain();
+				await dropPartReference(db, hash, parts[1] ?? "");
+				await tableBlob(db, "orphan");
+				const orphanFile = await localBlob("orphan");
+				await ageBlobs(db);
+
+				const result = await runGcCommand({ flags: { agentDir: root, blobs: true, apply: true } });
+
+				expect(result.blobs?.errors).toEqual([]);
+				// Every byte reads back, and the unrelated orphan goes: the sweep ran.
+				const read = await readBack(store, hash);
+				expect({ bytes: read?.byteLength, hash: read && sha256Hex(read) }).toEqual({ bytes: 256, hash });
+				expect(await tableHashes(db)).toEqual([hash, ...parts].sort());
+				expect(await present(orphanFile)).toBe(false);
+			},
+		);
+
+		test.skipIf(!url)(
+			`keeps every part, at every depth, of a parted blob a transcript names whose part is itself parted, on ${adapter}`,
+			async () => {
+				await using db = await openLeaseDb(adapter, url ?? "");
+				const store = await gcStore(db, []);
+				// A blob of 320 bytes parted at 128, then one of 640 parted at 320 whose first part is that blob: the
+				// writer finds its row and lists it, so the outer blob's first part is itself parted.
+				const inner = seededBytes(2, 320);
+				const innerHash = await writeBlob(await db.open({ claims: false, maxBlobBytes: 128 }), inner);
+				const outer = Buffer.concat([inner, seededBytes(3, 320)]);
+				const outerHash = await writeBlob(await db.open({ claims: false, maxBlobBytes: 320 }), outer);
+				const outerParts = await listedParts(db, outerHash);
+				const innerParts = await listedParts(db, innerHash);
+				expect({ first: outerParts[0], outer: outerParts.length, inner: innerParts.length }).toEqual({
+					first: innerHash,
+					outer: 2,
+					inner: 3,
+				});
+				// Only the outer blob is named, and the inner one's reference to its middle part is missing.
+				await store.writeText(sessionFile("nested"), transcript("nested", `blob:sha256:${outerHash}`));
+				await store.drain();
+				await dropPartReference(db, innerHash, innerParts[1] ?? "");
+				await tableBlob(db, "orphan");
+				const orphanFile = await localBlob("orphan");
+				await ageBlobs(db);
+
+				const result = await runGcCommand({ flags: { agentDir: root, blobs: true, apply: true } });
+
+				expect(result.blobs?.errors).toEqual([]);
+				expect(await tableHashes(db)).toEqual([outerHash, ...outerParts, ...innerParts].sort());
+				expect(await present(orphanFile)).toBe(false);
+				const read = await readBack(store, innerHash);
+				expect({ bytes: read?.byteLength, hash: read && sha256Hex(read) }).toEqual({ bytes: 320, hash: innerHash });
+			},
+		);
+
+		test.skipIf(!url)(
+			`keeps a part a transcript names when the parted blob that lists it goes, on ${adapter}`,
+			async () => {
+				await using db = await openLeaseDb(adapter, url ?? "");
+				const store = await gcStore(db, []);
+				const writer = await db.open({ claims: false, maxBlobBytes: 128 });
+				const data = seededBytes(4, 256);
+				const hash = await writeBlob(writer, data);
+				const [first, second] = await listedParts(db, hash);
+				// A transcript an older build wrote names the first part on its own, with no reference row; nothing
+				// names the parted blob, so the sweep takes it, and with it every part only it references.
+				await directSession(db, sessionFile("part"), transcript("part", `blob:sha256:${first}`));
+				const orphanFile = await localBlob("orphan");
+				await ageBlobs(db);
+
+				const result = await runGcCommand({ flags: { agentDir: root, blobs: true, apply: true } });
+
+				expect(result.blobs?.errors).toEqual([]);
+				expect({ kept: await tableHashes(db), second: second !== undefined }).toEqual({
+					kept: [first],
+					second: true,
+				});
+				expect(await present(orphanFile)).toBe(false);
+				const read = await readBack(store, first ?? "");
+				expect(read && sha256Hex(read)).toBe(first);
+				expect(read?.equals(data.subarray(0, 128))).toBe(true);
+			},
+		);
+
+		test.skipIf(!url)(
+			`keeps the only copy of a blob a transcript names with its colon escaped as \\u003a, which the loader resolves, on ${adapter}`,
+			async () => {
+				await using db = await openLeaseDb(adapter, url ?? "");
+				await gcStore(db, []);
+				// JSON lets a writer escape any character; the loader decodes the line before it reads the reference.
+				const imageFile = await localBlob("escaped image");
+				await directSession(db, sessionFile("escaped"), escapedTranscript("escaped", hashFor("escaped image")));
+				const orphanFile = await localBlob("orphan");
+
+				const result = await runGcCommand({ flags: { agentDir: root, blobs: true, apply: true } });
+
+				expect(result.blobs?.errors).toEqual([]);
+				expect({ image: await present(imageFile), orphan: await present(orphanFile) }).toEqual({
+					image: true,
+					orphan: false,
+				});
+			},
+		);
+
+		test.skipIf(!url)(
+			`keeps the valid local copy of a blob a transcript names with an escaped colon, whose table row is corrupt, on ${adapter}`,
+			async () => {
+				await using db = await openLeaseDb(adapter, url ?? "");
+				await gcStore(db, []);
+				const hash = hashFor("escaped image");
+				const imageFile = await localBlob("escaped image");
+				const file = sessionFile("escaped");
+				await directSession(db, file, escapedTranscript("escaped", hash));
+				// The table holds the session's reference and bytes that do not hash to the key.
+				await db.sql(
+					`INSERT INTO ${db.table}_blobs (sha256, content, byte_len, mime_type, created_ms) VALUES (@1, @2, @3, @4, @5)`,
+					[hash, Buffer.from("corrupt bytes"), 13, "image/png", THREE_DAYS_AGO()],
+				);
+				await db.sql(`INSERT INTO ${db.table}_refs (path, sha256) VALUES (@1, @2)`, [file, hash]);
+				const orphanFile = await localBlob("orphan");
+
+				const result = await runGcCommand({ flags: { agentDir: root, blobs: true, apply: true } });
+
+				expect(result.blobs?.errors).toEqual([]);
+				expect({
+					image: await present(imageFile),
+					orphan: await present(orphanFile),
+					row: await tableHashes(db),
+				}).toEqual({ image: true, orphan: false, row: [hash] });
+			},
+		);
+	}
+});

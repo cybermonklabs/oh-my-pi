@@ -1,24 +1,29 @@
 /**
  * Subagent worker entry for the agents-bridge tests: the real link wiring of
- * `subagent-worker-entry` with the identity, agents and async job services, plus a
+ * `subagent-worker-entry` with only the identity and agents services, plus a
  * probe service that hands the test functions driving real `AgentSession`s
  * homed on this worker.
  */
 import { MessagePort, parentPort } from "node:worker_threads";
 import { Agent, type AgentMessage } from "@oh-my-pi/pi-agent-core";
+import type { Effort } from "@oh-my-pi/pi-ai";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import type { AsyncJobManagerApi } from "../../src/async/job-manager";
 import { ModelRegistry } from "../../src/config/model-registry";
 import { Settings } from "../../src/config/settings";
+import type { EffectiveExtensionRoots } from "../../src/capability/types";
+import { IrcBus } from "../../src/irc/bus";
 import { AgentLifecycleManager } from "../../src/registry/agent-lifecycle";
 import { type AgentRef, AgentRegistry } from "../../src/registry/agent-registry";
 import { AgentSession } from "../../src/session/agent-session";
-import { IrcBridge, type IrcBridgeHost } from "../../src/session/irc-bridge";
 import type { QueuedMessageTarget } from "../../src/session/agent-session-types";
+import type { AiuTotals } from "../../src/session/aiu-billing";
+import { IrcBridge, type IrcBridgeHost } from "../../src/session/irc-bridge";
 import { AuthStorage } from "../../src/session/auth-storage";
 import { convertToLlm } from "../../src/session/messages";
 import { SessionManager } from "../../src/session/session-manager";
+import { attachIrcWakeTurnMonitor } from "../../src/task/executor";
 import { isThreadId, setCurrentThreadId } from "../../src/thread/identity";
 import { PeerAgentSession } from "../../src/thread/peer-agent-session";
 import type { SubagentWorkerInit, SubagentWorkerReady, WorkerThreadLink } from "../../src/thread/protocol";
@@ -40,21 +45,42 @@ export interface PeerReport {
 	casBySession: boolean;
 }
 
+/** Identity and run options of a test worker session. */
+export interface AgentsProbeOpenOptions {
+	/** Persist the session under this directory (its transcript becomes the registered session file). */
+	sessionDir?: string;
+	/** Extension-root policy the session inherits (a main function, as a worker spawn's). */
+	extensionRoots?: () => EffectiveExtensionRoots;
+	sessionFile?: string;
+	gated?: boolean;
+	monitored?: boolean;
+	parentId?: string;
+	parentSessionKey?: string;
+}
+
 /** Operations the test drives on the worker. */
 export interface AgentsProbe {
 	threadId(): Promise<string>;
 	/** Build a real session (mock model) and register it as `id` in the (remote) registry. */
-	open(id: string, options: { sessionFile?: string; gated?: boolean; parentId?: string }): Promise<string>;
-	/** Run a prompt on the local session to completion. */
-	prompt(id: string, text: string): Promise<void>;
+	open(id: string, options: AgentsProbeOpenOptions): Promise<string>;
+	/** What the worker-homed session of `id` itself reports: tree-inclusive credits and extension roots. */
+	localSpend(id: string): Promise<{ aiu: AiuTotals | undefined; extensionRoots: EffectiveExtensionRoots }>;
+	/** Run a prompt and report the actual model and effort passed to its provider. */
+	prompt(id: string, text: string): Promise<ProviderSelection | undefined>;
+	writePeer(manager: AsyncJobManagerApi, from: string, to: string, body: string): Promise<string | undefined>;
+	registerPeerNoticeSink(manager: AsyncJobManagerApi, ownerId: string): Promise<void>;
+	/** Listen for `to`'s queued sends with a listener that throws; reports how many replies from `from` are pending. */
+	listenForReplies(from: string, to: string): Promise<number>;
+	/** Once the replies `listenForReplies` found have settled: how often its listener ran. */
+	repliesSettled(): Promise<number>;
+	/** Emit a tool call on a specific session, even after another session takes its id. */
+	toolCall(key: string, toolName: string): Promise<void>;
 	/** Let gated model calls answer. */
 	openGate(): Promise<void>;
 	/** Rewrite the second message's text through `replaceMessages`, keeping the first and last objects (as pruning does). */
 	rewriteInterior(id: string, text: string): Promise<void>;
 	/** Custom message types of the local session's transcript. */
 	localCustomTypes(id: string): Promise<string[]>;
-	writePeer(manager: AsyncJobManagerApi, from: string, to: string, body: string): Promise<string | undefined>;
-	registerPeerNoticeSink(manager: AsyncJobManagerApi, ownerId: string): Promise<void>;
 	/** Keep the current ref object for `id`. */
 	grab(id: string): Promise<number>;
 	/** CAS `setStatus` with the grabbed ref, then with a fresh one. */
@@ -80,17 +106,6 @@ export interface AgentsProbe {
 	disposed(key: string): Promise<boolean>;
 	/** Whether the worker's lifecycle proxy manages the worker's registry proxy. */
 	manages(): Promise<boolean>;
-	/** Release, through this worker's lifecycle proxy, the agents under `ancestorId` as a helper session's end here does. */
-	releaseUnder(ancestorId: string): Promise<void>;
-	/** Whether, through this worker's lifecycle proxy, a release of `id` is in flight. */
-	isReleasing(id: string): Promise<boolean>;
-	/** Wait, through this worker's lifecycle proxy, until no release of `id` is in flight. */
-	whenReleased(id: string): Promise<void>;
-	/**
-	 * Whether a message from `from`, delivered here to a running `to` that is not its parent, is one
-	 * `to`'s run sees (from its descendant), not a peer's that waits for a turn of its own.
-	 */
-	inRunFrom(to: string, from: string): Promise<boolean>;
 	/** Once the local session of `id` settled: its message count and the texts on its steering queue. */
 	settled(id: string): Promise<{ messageCount: number; steering: string[] }>;
 	/**
@@ -132,6 +147,17 @@ export interface AgentsProbe {
 	takeBackReceived(): Promise<void>;
 	/** Dispose the local session of `id`. */
 	disposeLocal(id: string): Promise<void>;
+	/** Release, through this worker's lifecycle proxy, the agents under `ancestorId` as a helper session's end here does. */
+	releaseUnder(ancestorId: string): Promise<void>;
+	/** Whether, through this worker's lifecycle proxy, a release of `id` is in flight. */
+	isReleasing(id: string): Promise<boolean>;
+	/** Wait, through this worker's lifecycle proxy, until no release of `id` is in flight. */
+	whenReleased(id: string): Promise<void>;
+	/**
+	 * Whether a message from `from`, delivered here to a running `to` that is not its parent, is one
+	 * `to`'s run sees (from its descendant), not a peer's that waits for a turn of its own.
+	 */
+	inRunFrom(to: string, from: string): Promise<boolean>;
 }
 
 /** Test-only boot globals of the probe service. */
@@ -142,6 +168,12 @@ export interface AgentsProbeGlobals {
 const port = parentPort;
 if (!port) throw new Error("fixture must run in a worker");
 
+interface ProviderSelection {
+	model: string;
+	effort: Effort | undefined;
+}
+
+const selections = new Map<string, ProviderSelection>();
 const sessions = new Map<string, AgentSession>();
 const byKey = new Map<string, AgentSession>();
 const grabbed = new Map<string, AgentRef>();
@@ -174,7 +206,7 @@ async function heldUntilReleased(wait?: AbortSignal): Promise<void> {
 	}
 }
 
-async function makeSession(id: string, gated: boolean): Promise<AgentSession> {
+async function makeSession(id: string, gated: boolean, options: AgentsProbeOpenOptions = {}): Promise<AgentSession> {
 	const model = getBundledModel("anthropic", "claude-sonnet-4-5");
 	if (!model) throw new Error("bundled model missing");
 	const mock = createMockModel({
@@ -187,13 +219,19 @@ async function makeSession(id: string, gated: boolean): Promise<AgentSession> {
 		getApiKey: () => "test-key",
 		initialState: { model, systemPrompt: ["Test"], tools: [] },
 		convertToLlm,
-		streamFn: mock.stream,
+		streamFn: (model, context, options) => {
+			selections.set(id, { model: model.id, effort: options?.reasoning });
+			return mock.stream(model, context, options);
+		},
 	});
 	const authStorage = await AuthStorage.create(":memory:");
 	authStorage.keys.setRuntime("anthropic", "test-key");
 	const session = new AgentSession({
 		agent,
-		sessionManager: SessionManager.inMemory(),
+		sessionManager: options.sessionDir
+			? SessionManager.create(options.sessionDir, options.sessionDir)
+			: SessionManager.inMemory(),
+		extensionRoots: options.extensionRoots,
 		settings: Settings.isolated(),
 		modelRegistry: new ModelRegistry(authStorage),
 		agentId: id,
@@ -216,41 +254,43 @@ function userText(message: AgentMessage): string | undefined {
 	return message.content.map(part => (part.type === "text" ? part.text : "")).join("");
 }
 
+let replyDeliveries: Promise<void>[] = [];
+let replyListenerCalls = 0;
+
 const probe: AgentsProbe = {
 	threadId: async () => threadName,
 	open: async (id, options) => {
-		const session = await makeSession(id, options.gated === true);
+		const session = await makeSession(id, options.gated === true, options);
 		const registry = AgentRegistry.global();
 		registry.register({
 			id,
 			displayName: id,
 			kind: "sub",
 			parentId: options.parentId,
+			parentSessionKey: options.parentSessionKey,
 			session,
-			sessionFile: options.sessionFile ?? null,
+			sessionFile: options.sessionFile ?? session.sessionFile ?? null,
 			status: "idle",
 		});
 		registry.syncSessionStatus(id, session);
+		if (options.monitored) {
+			attachIrcWakeTurnMonitor(session, {
+				id,
+				agent: { name: id, description: "test", systemPrompt: "test", source: "bundled" },
+				storeMaskCwd: session.sessionManager.getCwd(),
+			});
+		}
 		return session.instanceKey;
 	},
+	localSpend: async id => ({
+		aiu: local(id).getSessionStats().aiu,
+		extensionRoots: local(id).effectiveExtensionRoots,
+	}),
 	prompt: async (id, text) => {
+		selections.delete(id);
 		await local(id).prompt(text);
+		return selections.get(id);
 	},
-	rewriteInterior: async (id, text) => {
-		const session = local(id);
-		const messages = [...session.messages];
-		const interior = messages[1];
-		if (messages.length < 3 || interior?.role !== "assistant") throw new Error("need [user, assistant, …] history");
-		messages[1] = { ...interior, content: [{ type: "text", text }] };
-		session.agent.replaceMessages(messages);
-	},
-	openGate: async () => {
-		gateOpen = true;
-		gate.resolve();
-		gate = Promise.withResolvers<void>();
-	},
-	localCustomTypes: async id =>
-		local(id).messages.flatMap(message => (message.role === "custom" ? [message.customType] : [])),
 	writePeer: async (manager, from, to, body) => {
 		const session = local(from);
 		const write = new WriteTool({
@@ -270,6 +310,42 @@ const probe: AgentsProbe = {
 	registerPeerNoticeSink: async (manager, ownerId) => {
 		manager.registerDeliverySink(ownerId, () => {});
 	},
+	listenForReplies: async (from, to) => {
+		const bus = IrcBus.global();
+		replyListenerCalls = 0;
+		bus.onQueuedSendSettled(to, () => {
+			replyListenerCalls++;
+			throw new Error("the worker's reply listener failed");
+		});
+		replyDeliveries = bus.pendingReplyDeliveries(from, to, 0);
+		return replyDeliveries.length;
+	},
+	repliesSettled: async () => {
+		await Promise.all(replyDeliveries);
+		return replyListenerCalls;
+	},
+	toolCall: async (key, toolName) => {
+		const session = byKey.get(key);
+		if (!session) throw new Error(`no session ${key}`);
+		const call = { toolCallId: `${key}-${toolName}`, toolName };
+		session.agent.emitExternalEvent({ type: "tool_execution_start", ...call, args: {} });
+		session.agent.emitExternalEvent({ type: "tool_execution_end", ...call, result: { content: [] } });
+	},
+	rewriteInterior: async (id, text) => {
+		const session = local(id);
+		const messages = [...session.messages];
+		const interior = messages[1];
+		if (messages.length < 3 || interior?.role !== "assistant") throw new Error("need [user, assistant, …] history");
+		messages[1] = { ...interior, content: [{ type: "text", text }] };
+		session.agent.replaceMessages(messages);
+	},
+	openGate: async () => {
+		gateOpen = true;
+		gate.resolve();
+		gate = Promise.withResolvers<void>();
+	},
+	localCustomTypes: async id =>
+		local(id).messages.flatMap(message => (message.role === "custom" ? [message.customType] : [])),
 	grab: async id => {
 		const ref = AgentRegistry.global().get(id);
 		if (!ref) throw new Error(`no ref ${id}`);
@@ -345,21 +421,6 @@ const probe: AgentsProbe = {
 		return session.isDisposed;
 	},
 	manages: async () => AgentLifecycleManager.global().manages(AgentRegistry.global()),
-	releaseUnder: async ancestorId => AgentLifecycleManager.global().releaseUnder(ancestorId, { ownedJobsEnd: "stop" }),
-	isReleasing: async id => AgentLifecycleManager.global().isReleasing(id),
-	whenReleased: async id => AgentLifecycleManager.global().whenReleased(id),
-	inRunFrom: async (to, from) => {
-		const host = {
-			isDisposed: () => false,
-			isStreaming: () => true,
-			planModeEnabled: () => false,
-			emitSessionEvent: async () => {},
-			wakeForIrc: () => {},
-		} as unknown as IrcBridgeHost;
-		const bridge = new IrcBridge(host);
-		await bridge.deliver({ id: "probe", from, to, body: "question?", ts: 1 });
-		return bridge.drainPending({ keepPeerMessages: true }).length === 1;
-	},
 	settled: async id => {
 		const session = local(id);
 		await session.waitForIdle();
@@ -441,6 +502,21 @@ const probe: AgentsProbe = {
 	takeBackReceived: () => takeBack.promise,
 	disposeLocal: async id => {
 		await local(id).dispose();
+	},
+	releaseUnder: async ancestorId => AgentLifecycleManager.global().releaseUnder(ancestorId, { ownedJobsEnd: "stop" }),
+	isReleasing: async id => AgentLifecycleManager.global().isReleasing(id),
+	whenReleased: async id => AgentLifecycleManager.global().whenReleased(id),
+	inRunFrom: async (to, from) => {
+		const host = {
+			isDisposed: () => false,
+			isStreaming: () => true,
+			planModeEnabled: () => false,
+			emitSessionEvent: async () => {},
+			wakeForIrc: () => {},
+		} as unknown as IrcBridgeHost;
+		const bridge = new IrcBridge(host);
+		await bridge.deliver({ id: "probe", from, to, body: "question?", ts: 1 });
+		return bridge.drainPending({ keepPeerMessages: true }).length === 1;
 	},
 };
 

@@ -66,9 +66,9 @@ def _seed_repo(root: Path, *, with_all_inputs: bool = True) -> Path:
     if with_all_inputs:
         (root / "Cargo.toml").write_text("[workspace]\nmembers = ['crates/*']\n")
         (root / "rust-toolchain.toml").write_text('[toolchain]\nchannel = "1.85.0"\n')
-        crates = root / "crates" / "pi-natives"
+        crates = root / "crates" / "omp-natives"
         crates.mkdir(parents=True)
-        (crates / "Cargo.toml").write_text('[package]\nname = "pi-natives"\n')
+        (crates / "Cargo.toml").write_text('[package]\nname = "omp-natives"\n')
         (crates / "src.rs").write_text("// source\n")
         natives = root / "packages" / "natives"
         natives.mkdir(parents=True)
@@ -125,7 +125,7 @@ def test_compute_key_changes_when_each_input_changes(tmp_path: Path) -> None:
 
     # Touching a file under each key path must shift the key.
     mutations: dict[str, tuple[str, str]] = {
-        "crates": ("crates/pi-natives/src.rs", "// new comment\n"),
+        "crates": ("crates/natives/src.rs", "// new comment\n"),
         "Cargo.lock": ("Cargo.lock", "# lock v2\n"),
         "Cargo.toml": ("Cargo.toml", "[workspace]\nmembers = ['crates/*', 'extra']\n"),
         "rust-toolchain.toml": ("rust-toolchain.toml", '[toolchain]\nchannel = "1.86.0"\n'),
@@ -151,7 +151,7 @@ def test_compute_key_changes_when_each_input_changes(tmp_path: Path) -> None:
 def test_compute_key_target_triple_changes_key(tmp_path: Path) -> None:
     repo = _seed_repo(tmp_path / "repo")
     arm = compute_key(repo, target="linux-arm64")
-    x64 = compute_key(repo, target="linux-x64-modern")
+    x64 = compute_key(repo, target="linux-x64")
     assert arm != x64
 
 
@@ -161,7 +161,7 @@ def test_compute_key_handles_missing_inputs(tmp_path: Path) -> None:
     # Lock-only repo: should compute without error, and adding a tracked
     # crates/ subtree shifts the key.
     key_before = compute_key(repo, target="linux-arm64")
-    crates = repo / "crates" / "pi-natives"
+    crates = repo / "crates" / "omp-natives"
     crates.mkdir(parents=True)
     (crates / "lib.rs").write_text("// new\n")
     _git(["-C", str(repo), "add", "."], cwd=repo.parent)
@@ -195,6 +195,26 @@ def test_compute_key_uses_all_documented_paths() -> None:
         ".cargo",
         "packages/natives",
     )
+
+
+def test_image_seed_key_matches_the_workspace_inputs_in_order(tmp_path: Path) -> None:
+    # A seed computed from different inputs cannot serve a workspace of the same commit.
+    repo = _seed_repo(tmp_path / "repo")
+    (repo / ".cargo").mkdir()
+    (repo / ".cargo" / "config.toml").write_text('[build]\nrustflags = ["-C", "target-cpu=x86-64-v2"]\n')
+    _git(["add", "."], cwd=repo)
+    _git(["commit", "-m", "cargo configuration"], cwd=repo)
+    records = _image_seed_records(repo)
+    expected = subprocess.run(
+        ["git", "cat-file", "--batch-check"],
+        input="".join(f"HEAD:{path}\n" for path in CACHE_KEY_PATHS),
+        check=True,
+        cwd=repo,
+        capture_output=True,
+        text=True,
+    ).stdout.splitlines()
+    assert records == expected
+    assert natives_cache._key_from_lines(expected, "linux-arm64") == compute_key(repo, target="linux-arm64")
 
 
 def _dockerignore_excludes(patterns: list[str], rel: str) -> bool:
@@ -241,42 +261,26 @@ def _dockerignore_excludes(patterns: list[str], rel: str) -> bool:
     return excluded
 
 
-def _dockerfile_key_step() -> str:
-    """The Dockerfile's RUN step that writes the image seed's `trees.txt`, as one shell script."""
-    dockerfile = (Path(__file__).resolve().parents[3] / "Dockerfile").read_text(encoding="utf-8")
+def _image_seed_records(context: Path) -> list[str]:
+    """Exercise Dockerfile wiring as well as the shared producer's input selection."""
+    root = Path(__file__).resolve().parents[3]
+    dockerfile = (root / "Dockerfile").read_text(encoding="utf-8")
     steps = [
         line.removeprefix("RUN ")
         for line in dockerfile.replace("\\\n", " ").splitlines()
         if line.startswith("RUN ") and "natives-seed/trees.txt" in line
     ]
     assert len(steps) == 1, f"the Dockerfile has {len(steps)} RUN steps that write natives-seed/trees.txt, not 1"
-    return steps[0]
-
-
-def _image_seed_trees(context: Path, trees: Path) -> None:
-    """The Dockerfile's own key step, run over a build context in place of its `/pi`.
-
-    The step's commands are the Dockerfile's, not a copy of them: a path list
-    there that drifts from `CACHE_KEY_PATHS` (one left out, one added, two
-    swapped in the `printf`) gives the image seed a key no robomp workspace
-    computes, and the seed is never served.
-    """
-    script = _dockerfile_key_step()
-    git_dir = context.parent / f"{context.name}.key.git"
-    out = context.parent / f"{context.name}.seed"
-    for old, new in (
-        ("/tmp/native-key.git", str(git_dir)),
-        ("GIT_WORK_TREE=/pi;", f"GIT_WORK_TREE={context};"),
-        ("/out/natives-seed", str(out)),
-    ):
-        assert old in script, f"the Dockerfile's key step no longer names {old}: {script}"
-        script = script.replace(old, new)
+    context = context.resolve()
+    shutil.copytree(root / "scripts", context / "scripts")
+    image_paths = {"/pi": context, "/out": context.parent / f"{context.name}.out"}
+    step = re.sub(r"(?<![\w.-])/(?:pi|out)(?![\w.-])", lambda found: str(image_paths[found[0]]), steps[0])
     config = {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
     ran = subprocess.run(
-        ["sh", "-c", script], cwd=context, env=os.environ | config, capture_output=True, text=True, check=False
+        ["sh", "-c", step], cwd=context, env=os.environ | config, capture_output=True, text=True, check=False
     )
-    assert ran.returncode == 0, f"the Dockerfile's key step exited {ran.returncode}:\n{ran.stderr}"
-    shutil.copyfile(out / "trees.txt", trees)
+    assert ran.returncode == 0, f"the Dockerfile's seed-key step exited {ran.returncode}: {step}\n{ran.stderr}"
+    return (image_paths["/out"] / "natives-seed" / "trees.txt").read_text(encoding="utf-8").splitlines()
 
 
 @pytest.mark.parametrize("dockerignore", [".dockerignore", "Dockerfile.dockerignore"])
@@ -288,12 +292,9 @@ def test_image_seed_key_ignores_a_host_sources_record_in_the_context(tmp_path: P
     # sources record at any depth (the second one, in `crates/x/`, no build writes) and keeps
     # the crate sources.
     repo = _seed_repo(tmp_path / "repo")
-    lib = repo / "crates" / "pi-natives" / "src" / "lib.rs"
-    lib.parent.mkdir()
+    lib = repo / "crates" / "natives" / "src" / "lib.rs"
+    lib.parent.mkdir(parents=True, exist_ok=True)
     lib.write_text("// crate source\n")
-    # Every input of the key, as in the repository: the Dockerfile's step adds each by name.
-    (repo / ".cargo").mkdir()
-    (repo / ".cargo" / "config.toml").write_text("[build]\n")
     _git(["-C", str(repo), "add", "."], cwd=repo.parent)
     _git(["-C", str(repo), "commit", "-m", "crate source"], cwd=repo.parent)
     (repo / "packages" / "natives" / "native" / SOURCES_RECORD).write_text('{"addon":{}}\n')
@@ -309,12 +310,9 @@ def test_image_seed_key_ignores_a_host_sources_record_in_the_context(tmp_path: P
             continue
         (context / rel).parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(source, context / rel)
-    trees = tmp_path / "trees.txt"
-    _image_seed_trees(context, trees)
+    records = _image_seed_records(context)
 
-    assert natives_cache._key_from_lines(trees.read_text().splitlines(), "linux-arm64") == compute_key(
-        repo, target="linux-arm64"
-    )
+    assert natives_cache._key_from_lines(records, "linux-arm64") == compute_key(repo, target="linux-arm64")
 
 
 def test_compute_key_raises_on_non_repo(tmp_path: Path) -> None:

@@ -1,12 +1,11 @@
 import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import type { ImageContent, TextContent } from "@oh-my-pi/pi-ai";
-import type { OutputSummary, TruncationResult } from "@oh-my-pi/pi-tui/tools/streaming-output";
-import type { MinimizedMeta, OutputMeta } from "@oh-my-pi/pi-tui/tools/output-meta";
-import type { LimitsInput, TruncationMetaInput, TruncationSummaryOptions, TruncationTextOptions } from "./output-meta";
+import type { OutputSummary, TruncationResult } from "./streaming-output";
+import type { MinimizedMeta, OutputMeta } from "./output-meta-format";
+import type { LimitsInput, TruncationMetaInput, TruncationSummaryOptions } from "./output-meta";
 import { outputMeta } from "./output-meta";
 
 type ToolContent = Array<TextContent | ImageContent>;
-
 type DetailsWithMeta = { meta?: OutputMeta };
 
 export class ToolResultBuilder<TDetails extends DetailsWithMeta> {
@@ -40,11 +39,6 @@ export class ToolResultBuilder<TDetails extends DetailsWithMeta> {
 		return this;
 	}
 
-	truncationFromText(text: string, options: TruncationTextOptions): this {
-		this.#meta.truncationFromText(text, options);
-		return this;
-	}
-
 	limits(limits: LimitsInput): this {
 		this.#meta.limits(limits);
 		return this;
@@ -71,8 +65,8 @@ export class ToolResultBuilder<TDetails extends DetailsWithMeta> {
 		return this;
 	}
 
-	diagnostics(summary: string, messages: string[]): this {
-		this.#meta.diagnostics(summary, messages);
+	diagnostics(summary: string, messages: string[], incomplete = false): this {
+		this.#meta.diagnostics(summary, messages, incomplete);
 		return this;
 	}
 
@@ -96,11 +90,8 @@ export class ToolResultBuilder<TDetails extends DetailsWithMeta> {
 
 	done(): AgentToolResult<TDetails> {
 		const meta = this.#meta.get();
-		if (meta) {
-			this.#details.meta = meta;
-		}
-		const hasDetails = Object.entries(this.#details).some(([, value]) => value !== undefined);
-
+		if (meta) this.#details.meta = meta;
+		const hasDetails = Object.values(this.#details).some(value => value !== undefined);
 		return {
 			content: this.#content,
 			details: hasDetails ? this.#details : undefined,

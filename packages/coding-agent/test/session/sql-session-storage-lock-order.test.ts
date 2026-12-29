@@ -17,7 +17,7 @@ import type {
 	SqlSessionStorageClient,
 	SqlSessionStorageTransaction,
 } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
-import { getAgentDir, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
+import { __saveDirsForTests, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
 import { LEASE_BACKENDS, openLeaseDb, reserveWrapped, transcript } from "./sql-session-lease-fixture";
 
 const ID = "01a1f500-0000-7000-8000-000000000001";
@@ -150,14 +150,15 @@ function describeLocks(locks: readonly Lock[]): string {
 }
 
 describe("SqlSessionStorage lock order", () => {
-	const originalAgentDir = getAgentDir();
+	let restoreDirs: (() => void) | undefined;
 	let agentDir: TempDir | undefined;
 	beforeEach(() => {
+		restoreDirs = __saveDirsForTests();
 		agentDir = TempDir.createSync("@omp-sql-lock-order-");
 		setAgentDir(agentDir.path());
 	});
 	afterEach(() => {
-		setAgentDir(originalAgentDir);
+		restoreDirs?.();
 		agentDir?.removeSync();
 	});
 

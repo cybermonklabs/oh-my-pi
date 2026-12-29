@@ -20,7 +20,7 @@ import {
 	RACED_READ_RETRIES,
 	SessionReadConflictError,
 } from "@oh-my-pi/pi-coding-agent/session/session-storage";
-import * as ttyid from "@oh-my-pi/pi-tui/ttyid";
+import * as ttyid from "@oh-my-pi/pi-coding-agent/utils/ttyid";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { useAgentDir } from "../helpers/settings-test-state";
 
@@ -232,11 +232,12 @@ describe("a session manager's load that a full rewrite races", () => {
 			opened => opened.close(),
 		);
 
-		expect({ held: held(manager), sessionId: manager.getSessionId(), wholeReads: wholeReads() }).toEqual({
-			held: [["custom", 9 * MiB]],
-			sessionId: "raced",
-			wholeReads: 0,
-		});
+		expect({
+			held: held(manager),
+			sessionId: manager.getSessionId(),
+			passes: storage.passes,
+			wholeReads: wholeReads(),
+		}).toEqual({ held: [["custom", 9 * MiB]], sessionId: "raced", passes: 3, wholeReads: 0 });
 	}, 30_000);
 
 	it("switches to the session with every entry, streaming the load again from its start", async () => {
@@ -290,6 +291,7 @@ describe("a session manager's load that a full rewrite races", () => {
 			opened => opened.close(),
 		);
 		const closes = spyOn(ColdEntryStore.prototype, "close");
+		cleanup.defer(() => closes.mockRestore());
 		// The header probe reads a prefix slice; the first stream is the load's first.
 		const { storage } = racedStorage(pass => pass === 1, COMPACTED_BODY);
 
@@ -405,12 +407,15 @@ describe("a session manager's load that a full rewrite races", () => {
 			pads: entries.flatMap(entry =>
 				entry.type === "custom" && entry.customType === "pad" ? [String(entry.data).charAt(0)] : [],
 			),
+			passes: storage.passes,
 		}).toEqual({
 			entries: [
 				["p0", null],
 				["n1", "p0"],
 			],
 			pads: ["i"],
+			// The three streams above, then the load again: the rewrite it read changed which entries had ids.
+			passes: 4,
 		});
 	}, 30_000);
 
@@ -471,18 +476,21 @@ describe("a session file load that a delete races", () => {
 	it("reads the replacement from its start instead of returning the prefix read before ENOENT", async () => {
 		// If this regresses, an export or other read-only load of a long transcript
 		// deleted or replaced mid-read gets its first chunk's entries as the whole session.
+		const replacement = shortTranscript("replacement");
 		const { storage, wholeReads } = racedStorage(pass => pass === 1, shortTranscript("partial"));
-		replaceMidReadWithEnoent(storage, shortTranscript("replacement"));
+		replaceMidReadWithEnoent(storage, replacement);
 
 		const loaded = await loadSessionFile(FILE, storage);
 
 		expect({
 			ids: loaded.entries.map(entry => entry.id),
 			sourceSize: loaded.sourceSize,
+			passes: storage.passes,
 			wholeReads: wholeReads(),
 		}).toEqual({
 			ids: ["replacement", "replacement-entry"],
-			sourceSize: Buffer.byteLength(shortTranscript("replacement")),
+			sourceSize: Buffer.byteLength(replacement),
+			passes: 2,
 			wholeReads: 0,
 		});
 	}, 30_000);

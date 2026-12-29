@@ -287,6 +287,47 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 			expect((await other.run({ op: "claim", sessionId: id, path: file })).held).toBe(true);
 		}, 60_000);
 
+		it("keeps a detached switch claim through a SQL-only reload and a write during its load", async () => {
+			await using db = await openLeaseDb(adapter, url ?? "");
+			const base = await db.open({ lease: STILL });
+			const id = Bun.randomUUIDv7();
+			const file = fileOf(db, id);
+			await base.writeText(file, transcript(id, "the session", db.dir.path()));
+			await base.drain();
+			const reload = writeWhileReloading(base, file);
+			const manager = await SessionManager.open(file, path.dirname(file), reload.store, {
+				suppressBreadcrumb: true,
+			});
+			reload.manager = manager;
+			await manager.claimOpenedSession();
+			const notices: SessionPersistenceNotice[] = [];
+			manager.onPersistenceNotice(notice => notices.push(notice));
+			try {
+				expect(await Bun.file(file).exists()).toBe(false);
+				const previousClaim = manager.takeSessionClaim();
+				reload.armed = true;
+				await manager.setSessionFile(file, { claim: { waitMs: 0 } });
+				manager.commitSessionClaim(previousClaim);
+				await manager.flush();
+
+				expect({
+					written: reload.written,
+					id: manager.getSessionId(),
+					file: manager.getSessionFile(),
+					notices,
+					onBranch: JSON.stringify(manager.getBranch()).includes(WRITTEN_DURING_RELOAD),
+					inRow: ((await db.row(file))?.content ?? "").includes(WRITTEN_DURING_RELOAD),
+				}).toEqual({ written: true, id, file, notices: [], onBranch: true, inRow: true });
+			} finally {
+				await manager.close();
+			}
+			await using other = await LeaseProcess.start(
+				{ dsn: db.dsn, table: db.table, leaseTable: db.leaseTable, lease: STILL },
+				db.dir.join("other"),
+			);
+			expect((await other.run({ op: "claim", sessionId: id, path: file })).held).toBe(true);
+		}, 60_000);
+
 		it("does not stop an OMP_SESSION_EXCLUSIVE=1 session for a write made while a reload loads", async () => {
 			// If this regresses, the write while the reload loads is refused as above, and the exclusive session stops
 			// (it seals itself at once, then ends the process).

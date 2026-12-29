@@ -10,7 +10,8 @@
  * - each context file under `<repo-rules>`, whole;
  * - the `<skills>` list, whole;
  * - each rules block, whole: the template's `<generic-rules>` (the rule files every request carries) and
- *   `<domain-rules>` (the rulebook), and the project prompt's `<dir-context>` (the context files of subdirectories).
+ *   `<domain-rules>` (the rulebook), and the project prompt's `<dir-context>` (the list of subdirectory context
+ *   files).
  *
  * The rest of the prompt (the workspace tree, `<workstation>`, the environment lines, the template's own text) is no
  * instruction text: it stays as stored until the stored prompt is released.
@@ -68,9 +69,7 @@ const CRITICAL_CLOSE = "</critical>";
 const REPO_RULES_OPEN = "<repo-rules>";
 const REPO_RULES_CLOSE = "</repo-rules>";
 const SKILLS_OPEN = "<skills>";
-/** The opening lines of the template block's tag sections: the skills list and the rules blocks. */
 const TEMPLATE_TAG_OPENS: readonly string[] = [SKILLS_OPEN, "<generic-rules>", "<domain-rules>"];
-/** The opening lines of the project prompt's tag sections, after its context files. */
 const PROJECT_TAG_OPENS: readonly string[] = ["<dir-context>"];
 
 /** The skills list's section: a prompt holds one at most. */
@@ -174,10 +173,7 @@ function addContextFiles(list: SectionList, lines: readonly string[], end: numbe
 	}
 }
 
-/**
- * Adds each tag section in `lines[from, end)` whose opening line is one of `opens`, through its closing line, in the
- * order they come: the skills list as its own kind, any other as a tag section named by its opening tag.
- */
+/** Adds complete instruction tag sections in their prompt order. */
 function addTagSections(
 	list: SectionList,
 	lines: readonly string[],

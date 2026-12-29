@@ -14,10 +14,11 @@ import { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mod
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { initTheme } from "@oh-my-pi/pi-coding-agent/ui/theme/service";
 import { resumeCommand } from "@oh-my-pi/pi-coding-agent/utils/resume-command";
 import * as natives from "@oh-my-pi/pi-natives";
-import { initTheme } from "@oh-my-pi/pi-tui/theme";
 import { postmortem, TempDir } from "@oh-my-pi/pi-utils";
+import { createModeTerminal } from "./helpers/mode-terminal";
 import { assistant } from "./helpers/refusing-session-stores";
 import { LEASE_BACKENDS, type LeaseDb, openLeaseDb, transcript, userTurn } from "./session/sql-session-lease-fixture";
 
@@ -76,9 +77,16 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 				settings: Settings.isolated(),
 				modelRegistry,
 			});
-			const mode = new InteractiveMode(session, "test");
-			mode.ui.requestRender = () => {};
-			mode.ui.terminal.drainInput = async () => {};
+			// The mode renders to an in-memory terminal, so it neither draws on nor drains the test process's terminal.
+			const mode = new InteractiveMode(
+				session,
+				"test",
+				undefined,
+				undefined,
+				undefined,
+				undefined,
+				createModeTerminal().frame,
+			);
 			return { mode, file };
 		}
 
@@ -92,7 +100,8 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 			vi.spyOn(postmortem, "drainStdout").mockResolvedValue();
 			vi.spyOn(postmortem, "quit").mockResolvedValue();
 			await mode.restart();
-			const command = process.platform === "win32" ? spawn.mock.calls[0]?.[0] : exec.mock.calls[0]?.[0];
+			// `execReplace(program, argv, env, fds)` takes the argv second.
+			const command = process.platform === "win32" ? spawn.mock.calls[0]?.[0] : exec.mock.calls[0]?.[1];
 			if (!Array.isArray(command)) throw new Error("expected replacement command");
 			expect(command[command.indexOf("--restore") + 1]).toBe(path.resolve(file));
 		});

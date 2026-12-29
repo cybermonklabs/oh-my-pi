@@ -38,10 +38,7 @@ fn group_members(pgid: libc::pid_t) -> Vec<String> {
 }
 
 fn repo_root() -> PathBuf {
-	Path::new(env!("CARGO_MANIFEST_DIR"))
-		.join("../../..")
-		.canonicalize()
-		.unwrap()
+	Path::new("../../..").canonicalize().unwrap()
 }
 
 /// A directory of the test's own under the temp dir, removed on drop. It is
@@ -176,9 +173,8 @@ fn smoke_real_server() {
 			phases: vec![TodoPhase {
 				name:  "Smoke".into(),
 				tasks: vec![TodoItem {
-					content: "blocked task".into(),
-					status:  TodoStatus::Blocked,
-					blocker: Some("waiting".into()),
+					content: "active task".into(),
+					status:  TodoStatus::InProgress,
 					details: None,
 					notes:   None,
 				}],
@@ -196,7 +192,7 @@ fn smoke_real_server() {
 				.collect::<Vec<_>>())
 			.collect::<Vec<_>>()
 	);
-	assert_eq!(phases[0].tasks[0].status, TodoStatus::Blocked);
+	assert_eq!(phases[0].tasks[0].status, TodoStatus::InProgress);
 
 	let filter = client
 		.call(&SetEventFilterCommand { events: None })
@@ -314,7 +310,9 @@ fn smoke_scripted_model() {
 			"fake/fake-model",
 		])
 		.current_dir(&repo)
-		.env("PI_CODING_AGENT_DIR", &agent_dir);
+		.env("PI_CODING_AGENT_DIR", &agent_dir)
+		// The edit mode decides how a read prints, as asserted below.
+		.env("PI_EDIT_VARIANT", "hashline");
 	let reads: Arc<Mutex<Vec<String>>> = Arc::default();
 	let writes: Arc<Mutex<Vec<(String, String)>>> = Arc::default();
 	let (seen_reads, seen_writes) = (Arc::clone(&reads), Arc::clone(&writes));
@@ -367,7 +365,9 @@ fn smoke_scripted_model() {
 		.prompt_and_wait(&prompt("please read_uri notes://today"), DEFAULT_PROMPT_TIMEOUT)
 		.unwrap();
 	println!("read_uri: {:?} reads {:?}", turn.assistant_text, reads.lock().unwrap());
-	assert_eq!(turn.assistant_text.as_deref(), Some("tool said: 1:note body"));
+	// A writable host URI is text `edit` can patch, so its read opens with the
+	// snapshot header that names it; 2F7C is the content tag of "note body".
+	assert_eq!(turn.assistant_text.as_deref(), Some("tool said: [notes://today#2F7C]\n1:note body"));
 	assert_eq!(*reads.lock().unwrap(), ["notes://today"]);
 
 	let turn = client
@@ -442,8 +442,9 @@ fn prompt(message: &str) -> PromptCommand {
 }
 
 /// More entries than any limit a decoder once stopped at: `serde_json` reads
-/// 128 levels (64 entries, since `get_tree` nests each entry two levels under
-/// its parent), and decoding or dropping a `Value` recurses once per level.
+/// 127 levels (about 60 entries, since `get_tree` nests each entry two levels
+/// under its parent), and decoding or dropping a `Value` recurses once per
+/// level.
 const DEEP_CHAIN_ENTRIES: usize = 100_000;
 
 /// Writes, as `test/rpc-get-tree.test.ts` does, a session that is one chain of

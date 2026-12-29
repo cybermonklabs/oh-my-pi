@@ -1,9 +1,16 @@
 import type * as fs from "node:fs";
 import * as path from "node:path";
+import {
+	AUTH_BROKER_CREDENTIAL_FILE_MAX_BYTES,
+	AUTH_BROKER_TOKEN_FILE_ENV,
+	observeAuthBrokerFileBearer,
+	observedAuthBrokerFileBearers,
+} from "@oh-my-pi/pi-ai/auth-broker/credential-file-bearers";
 import { isEnoent, isEnotdir, isFsError, logger, toError } from "@oh-my-pi/pi-utils";
 import type { Settings } from "../config/settings";
 import { RACY_STAMP_WINDOW_MS } from "../tools/racy-stamp";
 import {
+	authBrokerFileBearer,
 	collectEnvSecretValues,
 	connectionUrlPasswords,
 	type Env,
@@ -151,10 +158,6 @@ interface ProjectState {
 	round: number;
 	/** A mask was handed out for the cwd. */
 	served: boolean;
-	/** The cwd's own last snapshot, once its project secrets.yml holds something. */
-	mask?: SessionStoreMask;
-	/** The additions of the held sets that snapshot was built from. */
-	additions: number;
 }
 
 /**
@@ -174,10 +177,11 @@ function stampOf(filePath: string, stat: fs.BigIntStats): string {
 const STAMP_SETTLE_NS = BigInt(RACY_STAMP_WINDOW_MS) * 1_000_000n;
 
 /**
- * The stamp to keep for the file `stat` describes, read at `readAtMs` on the masker's clock: none while
- * its last change is within {@link STAMP_SETTLE_NS} of the read, so the next refresh reads it again, as
- * git reads again a file whose index entry was written in the tick of its last change. Otherwise a
- * value rotated in the tick of the read before it would never be read.
+ * The stamp to keep for the file `stat` describes, read at `readAtMs` on the masker's clock: none when
+ * its last change is less than {@link STAMP_SETTLE_NS} before the read; at exactly the window, the
+ * stamp is kept. Until then, the next refresh reads it again, as git reads again a file whose index
+ * entry was written in the tick of its last change. Otherwise a value rotated in the tick of the
+ * read before it would never be read.
  *
  * The file's times come from the filesystem's clock and the read time from the masker's. Where the
  * filesystem's clock runs {@link STAMP_SETTLE_NS} or more behind (an NFS or SMB server, a VM share whose
@@ -226,8 +230,8 @@ function exposesSecret(
 /**
  * Holds every secret value Oh My Pi knows — secret-named environment variables,
  * the files `_FILE` variables name, and the project and global secrets.yml — and
- * hands out {@link SessionStoreMask} snapshots of them for each cwd: its own for a
- * cwd whose project secrets.yml holds something, one shared by every other cwd.
+ * hands out {@link SessionStoreMask} snapshots of them for the cwds of a session: one
+ * for each list of cwds whose project secrets.yml holds something, one shared by every other cwd.
  * Values are only ever added: a rotated secret's old value stays masked.
  */
 export class SessionStoreMasker {
@@ -245,9 +249,11 @@ export class SessionStoreMasker {
 	readonly #global = new HeldSet();
 	/** Each cwd's project secrets.yml, by resolved cwd. */
 	readonly #projects = new Map<string, ProjectState>();
-	/** The mask of every cwd whose project secrets.yml holds nothing, and the additions it was built from. */
-	#shared: SessionStoreMask | undefined;
-	#sharedAdditions = 0;
+	/**
+	 * The last mask of each list of cwds whose project secrets.yml holds something, and the additions of the held sets
+	 * it was built from. Every cwd whose project secrets.yml holds nothing shares the mask of the empty list.
+	 */
+	readonly #masks = new Map<string, { mask: SessionStoreMask; additions: number }>();
 	readonly #namedSources = new Map<string, HeldSource>();
 	/** Env and file sources held so far, by kind: the last `#<n>` position given. */
 	readonly #namedCounts = { env: 0, file: 0 };
@@ -265,9 +271,9 @@ export class SessionStoreMasker {
 	}
 
 	/**
-	 * The mask for a writer in `cwd`: the environment values, the `_FILE` values, the global
-	 * secrets.yml and the project secrets.yml of `cwd`, never that of another cwd. Every cwd whose
-	 * project secrets.yml holds nothing shares one mask. A mask is built at the first call that
+	 * The mask for a writer in `cwds`: the environment values, the `_FILE` values, the global
+	 * secrets.yml and the project secrets.yml of each of `cwds`, never that of another cwd. Every cwd
+	 * whose project secrets.yml holds nothing shares one mask. A mask is built at the first call that
 	 * needs it and again once a source it holds has given a new value; the sources are read again
 	 * at most once a minute, never twice in one synchronous run.
 	 *
@@ -275,51 +281,64 @@ export class SessionStoreMasker {
 	 * mask that lacks a value the masker has taken in is never returned, and the next call builds
 	 * again.
 	 */
-	snapshot(cwd: string): SessionStoreMask {
-		const dir = path.resolve(cwd);
+	snapshot(...cwds: string[]): SessionStoreMask {
 		if (this.#round === 0 || (!this.#handedOut && this.#now() - this.#refreshedAt >= REFRESH_INTERVAL_MS)) {
 			this.#refreshedAt = this.#now();
 			this.#round++;
 			this.#collect();
 		}
-		let project = this.#projects.get(dir);
-		if (project === undefined) {
-			project = { held: new HeldSet(), round: 0, served: false, additions: 0 };
-			this.#projects.set(dir, project);
+		// A running broker can replace this file between writes without changing its stat.
+		collectSafely("file", () => {
+			const value = this.#env()[AUTH_BROKER_TOKEN_FILE_ENV];
+			if (!value) return;
+			this.#collectFile(AUTH_BROKER_TOKEN_FILE_ENV, value);
+			for (const bearer of observedAuthBrokerFileBearers(value)) {
+				if (bearer.length >= MIN_ENV_VALUE_LENGTH) this.#holdNamed("file", AUTH_BROKER_TOKEN_FILE_ENV, bearer);
+			}
+		});
+		const projects: ProjectState[] = [];
+		const sets = [this.#named];
+		let key = "";
+		for (const dir of new Set(cwds.map(cwd => path.resolve(cwd)))) {
+			const project = this.#project(dir);
+			projects.push(project);
+			if (project.held.additions === 0) continue;
+			sets.push(project.held);
+			key += `${dir}\0`;
 		}
-		const { held } = project;
-		// Once per refresh, at the cwd's first write after it; a new cwd's file is read at once.
-		if (project.round !== this.#round) {
-			project.round = this.#round;
-			collectSafely("secrets.yml", () => this.#collectSecretsFile(projectSecretsFilePath(dir), "project", held));
-		}
+		sets.push(this.#global);
 		// Each mask is built whole before it replaces the last one: after a build that throws, the
 		// additions still count as not built, so the next call builds again.
-		const stage = project.served ? "refresh" : "build";
-		let mask: SessionStoreMask;
-		if (held.additions === 0) {
-			const additions = this.#named.additions + this.#global.additions;
-			if (this.#shared === undefined || this.#sharedAdditions !== additions) {
-				this.#shared = this.#build([this.#named, this.#global], stage);
-				this.#sharedAdditions = additions;
-			}
-			mask = this.#shared;
-		} else {
-			const additions = this.#named.additions + held.additions + this.#global.additions;
-			if (project.mask === undefined || project.additions !== additions) {
-				project.mask = this.#build([this.#named, held, this.#global], stage);
-				project.additions = additions;
-			}
-			mask = project.mask;
+		const additions = sets.reduce((sum, set) => sum + set.additions, 0);
+		let built = this.#masks.get(key);
+		if (built?.additions !== additions) {
+			const stage = projects.every(project => project.served) ? "refresh" : "build";
+			built = { mask: this.#build(sets, stage), additions };
+			this.#masks.set(key, built);
 		}
-		project.served = true;
+		for (const project of projects) project.served = true;
 		if (!this.#handedOut) {
 			this.#handedOut = true;
 			queueMicrotask(() => {
 				this.#handedOut = false;
 			});
 		}
-		return mask;
+		return built.mask;
+	}
+
+	/** The part of cwd `dir`. Its file is read at once for a new cwd, then once per refresh, at the cwd's first write after it. */
+	#project(dir: string): ProjectState {
+		let project = this.#projects.get(dir);
+		if (project === undefined) {
+			project = { held: new HeldSet(), round: 0, served: false };
+			this.#projects.set(dir, project);
+		}
+		const { held } = project;
+		if (project.round !== this.#round) {
+			project.round = this.#round;
+			collectSafely("secrets.yml", () => this.#collectSecretsFile(projectSecretsFilePath(dir), "project", held));
+		}
+		return project;
 	}
 
 	/** Reads the sources every cwd shares: the environment, the `_FILE` files and the global secrets.yml. */
@@ -335,7 +354,8 @@ export class SessionStoreMasker {
 		});
 		collectSafely("file", () => {
 			for (const [name, value] of Object.entries(env)) {
-				if (value && isSecretFileEnvName(name)) this.#collectFile(name, value);
+				if (value && name !== AUTH_BROKER_TOKEN_FILE_ENV && isSecretFileEnvName(name))
+					this.#collectFile(name, value);
 			}
 		});
 		collectSafely("secrets.yml", () =>
@@ -345,13 +365,14 @@ export class SessionStoreMasker {
 
 	#collectFile(name: string, value: string): void {
 		const filePath = path.resolve(value);
+		const brokerFile = name === AUTH_BROKER_TOKEN_FILE_ENV;
 		const readAt = this.#now();
 		let read: SecretFileRead | UnchangedSecretFile;
 		try {
 			// A file whose stamp has not changed is neither opened nor read: what it gave still holds.
 			read = readSecretFileSync(filePath, {
-				maxBytes: MAX_FILE_SOURCE_BYTES,
-				unchanged: stat => this.#fileStamps.get(name) === stampOf(filePath, stat),
+				maxBytes: brokerFile ? AUTH_BROKER_CREDENTIAL_FILE_MAX_BYTES : MAX_FILE_SOURCE_BYTES,
+				unchanged: stat => !brokerFile && this.#fileStamps.get(name) === stampOf(filePath, stat),
 			});
 		} catch (err) {
 			// Not stamped, so the next refresh tries again even when the file has not changed.
@@ -360,7 +381,7 @@ export class SessionStoreMasker {
 			return;
 		}
 		if ("unchanged" in read) return;
-		keepStamp(this.#fileStamps, name, settledStampOf(filePath, read.stat, readAt));
+		if (!brokerFile) keepStamp(this.#fileStamps, name, settledStampOf(filePath, read.stat, readAt));
 		if ("skip" in read) {
 			this.#skipFile(name, read.skip, read.oversized);
 			return;
@@ -372,6 +393,10 @@ export class SessionStoreMasker {
 		}
 		this.#loggedReasons.delete(this.#reasonKey("file", name));
 		this.#holdNamed("file", name, content);
+		if (brokerFile) {
+			const bearer = authBrokerFileBearer(content);
+			if (bearer !== undefined) observeAuthBrokerFileBearer(filePath, bearer);
+		}
 		for (const line of content.split("\n")) {
 			for (const password of connectionUrlPasswords(line.trim())) this.#holdNamed("file", name, password);
 		}
@@ -566,18 +591,6 @@ export function processSessionStoreMasker(agentDir: string): SessionStoreMasker 
 }
 
 /**
- * The mask a session's stored writes apply for `where.cwd`, or `null` while its setting is off; off,
- * no masker is built. `where.agentDir` is the session's own, whose secrets.yml its provider obfuscator
- * reads. `null`, not `undefined`, as `SessionManager.storeMask` documents.
- */
-export function sessionStoreMaskFor(
-	enabled: boolean,
-	where: { readonly cwd: string; readonly agentDir: string },
-): SessionStoreMask | null {
-	return enabled ? processSessionStoreMasker(where.agentDir).snapshot(where.cwd) : null;
-}
-
-/**
  * Makes the history.db `record` write of session `owner.getSessionId()`: `write` gets `text` through
  * the mask `owner.storeMask()` gives (`text` itself while masking is off). A mask that cannot be
  * built, or that fails on `text`, skips that write and logs it: it is never made with the value
@@ -618,5 +631,6 @@ export function storeMaskingOf(settings: Settings): StoreMaskingBinding {
 
 /** The mask a writer for `cwd` applies under `settings` now, or `null` while their `secrets.maskSessionStore` is off. */
 export function settingsStoreMask(settings: Settings, cwd: string): SessionStoreMask | null {
-	return sessionStoreMaskFor(cfgSecretsMaskSessionStore.get(settings), { cwd, agentDir: settings.getAgentDir() });
+	const { enabled, agentDir } = storeMaskingOf(settings);
+	return enabled() ? processSessionStoreMasker(agentDir).snapshot(cwd) : null;
 }

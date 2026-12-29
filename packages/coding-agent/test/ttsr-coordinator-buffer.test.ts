@@ -1,5 +1,5 @@
-import { describe, expect, it, type Mock, vi } from "bun:test";
-import type { Agent, AgentEvent, AgentMessage } from "@oh-my-pi/pi-agent-core";
+import { afterEach, describe, expect, it, type Mock, setSystemTime, vi } from "bun:test";
+import type { AfterToolCallContext, Agent, AgentEvent, AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, AssistantMessageEvent, ToolCall } from "@oh-my-pi/pi-ai";
 import type { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { Rule } from "@oh-my-pi/pi-coding-agent/capability/rule";
@@ -7,6 +7,7 @@ import { TtsrManager } from "@oh-my-pi/pi-coding-agent/export/ttsr";
 import type { AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session-events";
 import { TtsrCoordinator, type TtsrCoordinatorHost } from "@oh-my-pi/pi-coding-agent/session/ttsr-coordinator";
 import type { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import type { TtsrTool } from "@oh-my-pi/pi-coding-agent/session/ttsr-outputs";
 import { nestedChain } from "../../ai/test/helpers/deep-nesting";
 
 const CONDITION = "FORBIDDEN";
@@ -35,25 +36,29 @@ interface CoordinatorHostBundle {
 	hasQueuedMessages: Mock<() => boolean>;
 	scheduleAgentContinue: Mock<(options: Parameters<TtsrCoordinatorHost["scheduleAgentContinue"]>[0]) => void>;
 	appendMessage: Mock<(message: AgentMessage) => void>;
-	schedulePostPromptTask: Mock<(task: (signal: AbortSignal) => Promise<void>, options?: { delayMs?: number }) => void>;
+	replaceMessages: Mock<(messages: AgentMessage[]) => void>;
+	waitForIdle: Mock<() => Promise<void>>;
+	schedulePostPromptTask: Mock<TtsrCoordinatorHost["schedulePostPromptTask"]>;
 }
 
-function makeHost(): CoordinatorHostBundle {
+function makeHost(tools: readonly TtsrTool[] = []): CoordinatorHostBundle {
 	const emitSessionEvent = vi.fn(async (_event: AgentSessionEvent) => undefined);
 	const followUp = vi.fn((_message: AgentMessage) => undefined);
 	const hasQueuedMessages = vi.fn(() => true);
-	const scheduleAgentContinue = vi.fn(
-		(_options: Parameters<TtsrCoordinatorHost["scheduleAgentContinue"]>[0]) => undefined,
-	);
-	const state = { messages: [] as AgentMessage[], tools: [] };
-	const appendMessage = vi.fn((message: AgentMessage) => {
-		state.messages.push(message);
-	});
+	const appendMessage = vi.fn((_message: AgentMessage) => undefined);
+	const state = { messages: [] as AgentMessage[], tools };
 	const replaceMessages = vi.fn((messages: AgentMessage[]) => {
 		state.messages = messages.slice();
 	});
+	const waitForIdle = vi.fn(async () => undefined);
 	const schedulePostPromptTask = vi.fn(
-		(_task: (signal: AbortSignal) => Promise<void>, _options?: { delayMs?: number }) => undefined,
+		(
+			_task: (signal: AbortSignal) => Promise<void>,
+			_options?: Parameters<TtsrCoordinatorHost["schedulePostPromptTask"]>[1],
+		) => undefined,
+	);
+	const scheduleAgentContinue = vi.fn(
+		(_options: Parameters<TtsrCoordinatorHost["scheduleAgentContinue"]>[0]) => undefined,
 	);
 	const host = {
 		agent: {
@@ -63,12 +68,18 @@ function makeHost(): CoordinatorHostBundle {
 			hasQueuedMessages,
 			appendMessage,
 			replaceMessages,
+			waitForIdle,
 		} as unknown as Agent,
-		sessionManager: { getCwd: () => "/tmp", appendTtsrInjection: vi.fn() } as unknown as SessionManager,
+		sessionManager: {
+			getCwd: () => "/tmp",
+			appendTtsrInjection: vi.fn(),
+			appendCustomMessage: vi.fn(),
+		} as unknown as SessionManager,
 		settings: {} as Settings,
 		emitSessionEvent,
 		schedulePostPromptTask,
 		scheduleAgentContinue,
+		hasDrainableQueuedMessages: hasQueuedMessages,
 		promptGeneration: () => 0,
 		persistAppendedMessage: vi.fn(),
 		recordDroppedTurn: vi.fn(),
@@ -80,6 +91,8 @@ function makeHost(): CoordinatorHostBundle {
 		hasQueuedMessages,
 		scheduleAgentContinue,
 		appendMessage,
+		replaceMessages,
+		waitForIdle,
 		schedulePostPromptTask,
 	};
 }
@@ -128,8 +141,8 @@ function toolDelta(message: AgentMessage, delta: string): AgentEvent {
 	});
 }
 
-function coordinatorFor(scope: string) {
-	const { host, emitSessionEvent } = makeHost();
+function coordinatorFor(scope: string, tools: readonly TtsrTool[] = []) {
+	const { host, emitSessionEvent } = makeHost(tools);
 	const manager = new TtsrManager({
 		enabled: true,
 		contextMode: "discard",
@@ -269,6 +282,39 @@ describe("TTSR stream buffers", () => {
 		expect(host.agent.followUp).toHaveBeenCalledTimes(2);
 	});
 
+	it("does not continue for held-only steers after its deferred injection leaves the queue", async () => {
+		const { host, followUp, scheduleAgentContinue } = makeHost();
+		let drainable = true;
+		host.hasDrainableQueuedMessages = () => drainable;
+		const manager = new TtsrManager({
+			enabled: true,
+			contextMode: "discard",
+			interruptMode: "never",
+			repeatMode: "after-gap",
+			repeatGap: 6,
+		});
+		expect(manager.addRule(makeRule("text"))).toBe(true);
+		const coordinator = new TtsrCoordinator(host, manager);
+		const queueMatch = async () => {
+			const message = assistantMessage();
+			coordinator.onAssistantMessageStart();
+			await coordinator.checkMessageUpdate(textDelta(message, CONDITION));
+			coordinator.onAssistantMessageEnd({ ...message, stopReason: "stop" } as AssistantMessage);
+		};
+		await queueMatch();
+
+		// Its follow-up has left the queue, but a held steer remains. No turn may start for that steer alone.
+		drainable = false;
+		expect(host.agent.hasQueuedMessages()).toBe(true);
+		expect(scheduleAgentContinue.mock.calls[0]?.[0].shouldContinue?.()).toBe(false);
+
+		// Skipping that continuation releases the old delivery's reservation, so a later match still injects.
+		drainable = true;
+		await queueMatch();
+		expect(followUp).toHaveBeenCalledTimes(2);
+		expect(scheduleAgentContinue.mock.calls[1]?.[0].shouldContinue?.()).toBe(true);
+	});
+
 	it("releases a reservation when a queued delivery is discarded", async () => {
 		const { host, followUp } = makeHost();
 		const manager = new TtsrManager({
@@ -404,11 +450,225 @@ describe("TTSR stream buffers", () => {
 
 		expect(emitSessionEvent.mock.calls.filter(([event]) => event.type === "ttsr_triggered")).toHaveLength(1);
 	});
+
+	it("reminds a tool call of a non-interrupting rule when its toolcall_end never arrived", async () => {
+		const { host } = makeHost();
+		const manager = new TtsrManager({ enabled: true, contextMode: "discard", interruptMode: "never" });
+		expect(manager.addRule(makeRule("tool:bash"))).toBe(true);
+		const coordinator = new TtsrCoordinator(host, manager);
+		const toolCall: ToolCall = {
+			type: "toolCall",
+			id: "call-1",
+			name: "bash",
+			arguments: { command: `echo ${CONDITION}` },
+		};
+		const message = assistantMessage([toolCall]);
+
+		coordinator.onAssistantMessageStart();
+		await coordinator.checkMessageUpdate(toolDelta(message, JSON.stringify(toolCall.arguments)));
+		coordinator.onAssistantMessageEnd({ ...message, stopReason: "toolUse" } as AssistantMessage);
+
+		const result = coordinator.afterToolCall({ toolCall } as AfterToolCallContext);
+		expect(result?.additionalContext).toContain("Test reminder");
+	});
+});
+
+/**
+ * Every partial check of a tool call re-derives its whole arguments, so checking
+ * each streamed delta of a large edit wedged the event loop for minutes.
+ */
+describe("TTSR tool stream pacing", () => {
+	afterEach(() => setSystemTime());
+
+	it("re-inspects a streaming edit only after a completed line and the check interval", async () => {
+		const matcherPaths = vi.fn((_args: unknown) => ["src/a.ts"]);
+		const { coordinator } = coordinatorFor("tool:edit", [{ name: "edit", matcherPaths }]);
+		const block: ToolCall = { type: "toolCall", id: "call-1", name: "edit", arguments: {} };
+		const message = assistantMessage([block]);
+		let input = "";
+		const stream = async (delta: string) => {
+			input += delta;
+			block.arguments = { input };
+			await coordinator.checkMessageUpdate(toolDelta(message, delta));
+		};
+
+		setSystemTime(1_000);
+		coordinator.onAssistantMessageStart();
+		for (let line = 0; line < 200; line++) await stream(`const v${line} = ${line};\\n`);
+		expect(matcherPaths).toHaveBeenCalledTimes(1);
+
+		setSystemTime(1_250);
+		await stream("next");
+		expect(matcherPaths).toHaveBeenCalledTimes(2);
+	});
+
+	it("matches a condition split across deltas a paced check skipped", async () => {
+		const { coordinator, emitSessionEvent } = coordinatorFor("tool:bash");
+		const message = assistantMessage([{ type: "toolCall", id: "call-1", name: "bash", arguments: {} }]);
+
+		setSystemTime(1_000);
+		coordinator.onAssistantMessageStart();
+		await coordinator.checkMessageUpdate(toolDelta(message, '{"command":"echo FOR'));
+		await coordinator.checkMessageUpdate(toolDelta(message, "BIDDEN\\n"));
+		expect(emitSessionEvent).not.toHaveBeenCalled();
+
+		setSystemTime(1_250);
+		await coordinator.checkMessageUpdate(toolDelta(message, "ls"));
+		expect(emitSessionEvent).toHaveBeenCalledTimes(1);
+	});
+});
+
+/**
+ * AST rules match whole-file structure, so they run once on the finalized
+ * tool call — never per streamed delta. Awaiting native `astMatch` per delta
+ * serialized hundreds of milliseconds onto the streaming event path and
+ * wedged the loop (ui.loop-blocked on large edits).
+ */
+describe("TTSR AST deferral", () => {
+	function astRule(): Rule {
+		return {
+			name: "no-inline-cast",
+			path: "no-inline-cast.md",
+			content: "Test reminder",
+			astCondition: ["($X as { $$$BODY }).$PROP"],
+			scope: ["tool:edit(*.ts)"],
+			_source: { provider: "test", providerName: "test", path: "no-inline-cast.md", level: "project" },
+		};
+	}
+
+	function messageWithEditCall(id: string, args: Record<string, unknown>): AgentMessage {
+		return assistantMessage([{ type: "toolCall", id, name: "edit", arguments: args }]);
+	}
+
+	it("does not run AST matching on toolcall deltas", async () => {
+		const { host } = makeHost();
+		const manager = new TtsrManager({
+			enabled: true,
+			contextMode: "discard",
+			interruptMode: "never",
+			repeatMode: "after-gap",
+			repeatGap: 0,
+		});
+		expect(manager.addRule(astRule())).toBe(true);
+		const coordinator = new TtsrCoordinator(host, manager);
+		const checkAst = vi.spyOn(manager, "checkAstSnapshot");
+
+		const message = messageWithEditCall("call-1", { path: "src/foo.ts", input: "const a = 1;" });
+		coordinator.onAssistantMessageStart();
+		await coordinator.checkMessageUpdate(toolDelta(message, '{"path":"src/foo.ts"'));
+		await coordinator.checkMessageUpdate(toolDelta(message, ',"input":"const a = 1;"'));
+
+		expect(checkAst).not.toHaveBeenCalled();
+	});
+});
+
+/**
+ * A non-interrupting prose rule leaves the output in place, so the deferred
+ * notice must say the rule did not interrupt it — the interrupting template
+ * ("Output interrupted") is only true where the rule actually halted work.
+ * The notice must also claim nothing about the output having completed: a
+ * `length` stop truncates it and a `toolUse` stop continues into tool calls.
+ */
+describe("TTSR injection notice", () => {
+	it("renders the prose notice for a deferred non-interrupting prose rule", async () => {
+		const { host, followUp } = makeHost();
+		const manager = new TtsrManager({
+			enabled: true,
+			contextMode: "discard",
+			interruptMode: "never",
+			repeatMode: "after-gap",
+			repeatGap: 0,
+		});
+		expect(manager.addRule(makeRule("text"))).toBe(true);
+		const coordinator = new TtsrCoordinator(host, manager);
+		const message = assistantMessage();
+
+		coordinator.onAssistantMessageStart();
+		await coordinator.checkMessageUpdate(textDelta(message, CONDITION));
+		coordinator.onAssistantMessageEnd({ ...message, stopReason: "stop" } as AssistantMessage);
+
+		const delivery = followUp.mock.calls[0]?.[0];
+		if (delivery?.role !== "custom") throw new Error("Expected a custom TTSR delivery");
+		expect(delivery.content).toContain('<system-reminder reason="rule_violation"');
+		expect(delivery.content).toContain("the output was not interrupted by the rule");
+		expect(delivery.content).toContain(JSON.stringify(CONDITION));
+		expect(delivery.content).not.toContain("Output interrupted");
+	});
+
+	it("keeps the interrupt template on the abort/retry injection", async () => {
+		const { host, appendMessage, schedulePostPromptTask } = makeHost();
+		const manager = new TtsrManager({
+			enabled: true,
+			contextMode: "discard",
+			interruptMode: "always",
+			repeatMode: "after-gap",
+			repeatGap: 0,
+		});
+		expect(manager.addRule(makeRule("text"))).toBe(true);
+		const coordinator = new TtsrCoordinator(host, manager);
+		const message = assistantMessage();
+		host.agent.state.messages.push(message);
+
+		coordinator.onAssistantMessageStart();
+		expect(await coordinator.checkMessageUpdate(textDelta(message, CONDITION))).toBe(true);
+
+		const task = schedulePostPromptTask.mock.calls[0]?.[0];
+		if (!task) throw new Error("Expected a scheduled retry task");
+		await task(new AbortController().signal);
+
+		const injection = appendMessage.mock.calls[0]?.[0];
+		if (injection?.role !== "custom") throw new Error("Expected a custom TTSR injection");
+		expect(injection.content).toContain('<system-interrupt reason="rule_violation"');
+		expect(injection.content).toContain("Output interrupted: violated user-defined rule.");
+		expect(injection.content).not.toContain("was not interrupted");
+	});
 });
 
 describe("TTSR interrupt retry", () => {
+	it("appends the injection only after the interrupted run settles its aborted tail", async () => {
+		const { host, appendMessage, waitForIdle, schedulePostPromptTask, scheduleAgentContinue } = makeHost();
+		const manager = new TtsrManager({
+			enabled: true,
+			contextMode: "keep",
+			interruptMode: "always",
+			repeatMode: "after-gap",
+			repeatGap: 0,
+		});
+		expect(manager.addRule(makeRule("text"))).toBe(true);
+		const coordinator = new TtsrCoordinator(host, manager);
+		const messages = host.agent.state.messages;
+		appendMessage.mockImplementation(message => {
+			host.agent.state.messages.push(message);
+		});
+		const interrupted = assistantMessage();
+		messages.push(interrupted);
+		coordinator.onAssistantMessageStart();
+		expect(await coordinator.checkMessageUpdate(textDelta(interrupted, CONDITION))).toBe(true);
+
+		// The interrupted run (e.g. a tool still executing after a `toolUse` stop)
+		// is still unwinding when the delayed retry task fires.
+		const run = Promise.withResolvers<void>();
+		waitForIdle.mockImplementation(() => run.promise);
+		const task = schedulePostPromptTask.mock.calls[0]?.[0];
+		if (!task) throw new Error("Expected a scheduled retry task");
+		const retry = task(new AbortController().signal);
+		await Promise.resolve();
+		expect(appendMessage).not.toHaveBeenCalled();
+		expect(scheduleAgentContinue).not.toHaveBeenCalled();
+
+		// The loop ends the run by appending a fresh aborted assistant.
+		const abortedTail = { ...assistantMessage(), stopReason: "aborted" } as AgentMessage;
+		messages.push(abortedTail);
+		run.resolve();
+		await retry;
+
+		expect(messages.at(-2)).toBe(abortedTail);
+		expect(messages.at(-1)).toMatchObject({ role: "custom", customType: "ttsr-injection" });
+		expect(scheduleAgentContinue).toHaveBeenCalledTimes(1);
+	});
+
 	it("discards the interrupted assistant and its owned tool results while preserving trailing messages (#20052)", async () => {
-		const { host, schedulePostPromptTask, scheduleAgentContinue } = makeHost();
+		const { host, appendMessage, schedulePostPromptTask, scheduleAgentContinue } = makeHost();
 		const manager = new TtsrManager({
 			enabled: true,
 			contextMode: "discard",
@@ -418,6 +678,9 @@ describe("TTSR interrupt retry", () => {
 		expect(manager.addRule(makeRule("text"))).toBe(true);
 		const coordinator = new TtsrCoordinator(host, manager);
 		const messages = host.agent.state.messages;
+		appendMessage.mockImplementation(message => {
+			host.agent.state.messages.push(message);
+		});
 
 		const userPrompt = { role: "user", content: "run tool", timestamp: 1 } as AgentMessage;
 		const toolCall: ToolCall = {
@@ -474,54 +737,177 @@ describe("TTSR interrupt retry", () => {
 		expect(finalMessages[1]).toBe(queuedFollowUp);
 		expect(finalMessages[2]).toMatchObject({ role: "custom", customType: "ttsr-injection" });
 		expect(scheduleAgentContinue).toHaveBeenCalledTimes(1);
-		// The follow-up stays between the dropped turn and the injection: the drop itself is recorded, so a rebuild
-		// drops the turn whatever row follows it.
 		expect(host.recordDroppedTurn).toHaveBeenCalledTimes(2);
 		expect(host.recordDroppedTurn).toHaveBeenCalledWith(interrupted);
 		expect(host.recordDroppedTurn).toHaveBeenCalledWith(abortedTail);
 	});
-});
 
-/**
- * AST rules match whole-file structure, so they run once on the finalized
- * tool call — never per streamed delta. Awaiting native `astMatch` per delta
- * serialized hundreds of milliseconds onto the streaming event path and
- * wedged the loop (ui.loop-blocked on large edits).
- */
-describe("TTSR AST deferral", () => {
-	function astRule(): Rule {
-		return {
-			name: "no-inline-cast",
-			path: "no-inline-cast.md",
-			content: "Test reminder",
-			astCondition: ["($X as { $$$BODY }).$PROP"],
-			scope: ["tool:edit(*.ts)"],
-			_source: { provider: "test", providerName: "test", path: "no-inline-cast.md", level: "project" },
-		};
-	}
-
-	function messageWithEditCall(id: string, args: Record<string, unknown>): AgentMessage {
-		return assistantMessage([{ type: "toolCall", id, name: "edit", arguments: args }]);
-	}
-
-	it("does not run AST matching on toolcall deltas", async () => {
-		const { host } = makeHost();
+	/**
+	 * A discard-mode interrupt of a reply, its retry task started on `signal`, and the record of the dropped reply held
+	 * until the test resolves `record`. Returns once the task has called the recorder.
+	 */
+	async function heldDropRecord(signal: AbortSignal = new AbortController().signal) {
+		const bundle = makeHost();
+		const { host, appendMessage, schedulePostPromptTask } = bundle;
 		const manager = new TtsrManager({
 			enabled: true,
 			contextMode: "discard",
-			interruptMode: "never",
-			repeatMode: "after-gap",
-			repeatGap: 0,
+			interruptMode: "always",
+			repeatMode: "once",
 		});
-		expect(manager.addRule(astRule())).toBe(true);
+		expect(manager.addRule(makeRule("text"))).toBe(true);
 		const coordinator = new TtsrCoordinator(host, manager);
-		const checkAst = vi.spyOn(manager, "checkAstSnapshot");
-
-		const message = messageWithEditCall("call-1", { path: "src/foo.ts", input: "const a = 1;" });
+		appendMessage.mockImplementation(message => {
+			host.agent.state.messages.push(message);
+		});
+		const record = Promise.withResolvers<void>();
+		const recorderCalled = Promise.withResolvers<void>();
+		(host.recordDroppedTurn as Mock<TtsrCoordinatorHost["recordDroppedTurn"]>).mockImplementation(() => {
+			recorderCalled.resolve();
+			return record.promise;
+		});
+		const prompt = { role: "user", content: "write it", timestamp: 1 } as AgentMessage;
+		const interrupted = assistantMessage();
+		host.agent.state.messages.push(prompt, interrupted);
 		coordinator.onAssistantMessageStart();
-		await coordinator.checkMessageUpdate(toolDelta(message, '{"path":"src/foo.ts"'));
-		await coordinator.checkMessageUpdate(toolDelta(message, ',"input":"const a = 1;"'));
+		expect(await coordinator.checkMessageUpdate(textDelta(interrupted, CONDITION))).toBe(true);
+		const task = schedulePostPromptTask.mock.calls[0]?.[0];
+		if (!task) throw new Error("Expected a scheduled retry task");
+		const retry = task(signal);
+		// Without a wait on the record, the task stores the injection and schedules the retry in the same synchronous
+		// step that calls the recorder, so both have happened by the time this resumes.
+		await recorderCalled.promise;
+		return { ...bundle, coordinator, prompt, interrupted, record, retry };
+	}
 
-		expect(checkAst).not.toHaveBeenCalled();
+	it("stores the injection and schedules the retry only after the dropped reply's record settles", async () => {
+		const { host, appendMessage, scheduleAgentContinue, prompt, record, retry } = await heldDropRecord();
+		expect(host.agent.state.messages).toEqual([prompt]);
+		expect(appendMessage).not.toHaveBeenCalled();
+		expect(host.persistAppendedMessage).not.toHaveBeenCalled();
+		expect(scheduleAgentContinue).not.toHaveBeenCalled();
+
+		record.resolve();
+		await retry;
+
+		const injected = host.agent.state.messages[1];
+		expect(host.agent.state.messages).toHaveLength(2);
+		expect(injected).toMatchObject({ role: "custom", customType: "ttsr-injection" });
+		expect(host.persistAppendedMessage).toHaveBeenCalledWith(injected);
+		expect(scheduleAgentContinue).toHaveBeenCalledTimes(1);
+	});
+
+	const supersessions: Array<[string, (host: TtsrCoordinatorHost, controller: AbortController) => void]> = [
+		[
+			"a newer prompt starts",
+			host => {
+				host.promptGeneration = () => 1;
+			},
+		],
+		["its task is cancelled", (_host, controller) => controller.abort()],
+	];
+	it.each(supersessions)("neither injects nor retries when %s during the record", async (_name, supersede) => {
+		const controller = new AbortController();
+		const { host, coordinator, appendMessage, scheduleAgentContinue, prompt, record, retry } = await heldDropRecord(
+			controller.signal,
+		);
+		supersede(host, controller);
+		record.resolve();
+		await retry;
+
+		expect(host.agent.state.messages).toEqual([prompt]);
+		expect(appendMessage).not.toHaveBeenCalled();
+		expect(host.persistAppendedMessage).not.toHaveBeenCalled();
+		expect(scheduleAgentContinue).not.toHaveBeenCalled();
+		expect(coordinator.resumeGate).toBeUndefined();
+		expect(coordinator.abortPending).toBe(false);
+	});
+
+	it.each(["aborted", "error"] as const)(
+		"keeps the injection and the resume gate when the interrupted reply's %s end arrives during the record",
+		async stopReason => {
+			const { host, coordinator, scheduleAgentContinue, interrupted, record, retry } = await heldDropRecord();
+			// The session calls `onAssistantMessageEnd` after its own awaits on the reply's `message_end`, so the
+			// interrupted reply's end can arrive after the agent went idle and the retry task started.
+			coordinator.onAssistantMessageEnd({ ...interrupted, stopReason } as AssistantMessage);
+			expect(coordinator.abortPending).toBe(true);
+			expect(coordinator.resumeGate).toBeDefined();
+
+			record.resolve();
+			await retry;
+
+			const injected = host.agent.state.messages[1];
+			expect(injected).toMatchObject({
+				role: "custom",
+				customType: "ttsr-injection",
+				details: { rules: ["stream-boundary-text"] },
+			});
+			expect(host.persistAppendedMessage).toHaveBeenCalledWith(injected);
+			expect(scheduleAgentContinue).toHaveBeenCalledTimes(1);
+			expect(scheduleAgentContinue.mock.calls[0]?.[0]).toMatchObject({ source: "ttsr-interrupt" });
+			expect(coordinator.abortPending).toBe(false);
+			expect(coordinator.resumeGate).toBeDefined();
+		},
+	);
+
+	it("ends the interrupt when the host skips its retry task before the task starts", async () => {
+		const { host, followUp, appendMessage, schedulePostPromptTask, scheduleAgentContinue } = makeHost();
+		const manager = new TtsrManager({
+			enabled: true,
+			contextMode: "discard",
+			interruptMode: "always",
+			repeatMode: "once",
+		});
+		expect(manager.addRule(makeRule("text"))).toBe(true);
+		const coordinator = new TtsrCoordinator(host, manager);
+		const interrupted = assistantMessage();
+		host.agent.state.messages.push(interrupted);
+		coordinator.onAssistantMessageStart();
+		expect(await coordinator.checkMessageUpdate(textDelta(interrupted, CONDITION))).toBe(true);
+
+		// A cancellation during the task's start delay: the host calls `onSkip` and never runs the task.
+		schedulePostPromptTask.mock.calls[0]?.[1]?.onSkip?.();
+		expect(coordinator.abortPending).toBe(false);
+		expect(coordinator.resumeGate).toBeUndefined();
+
+		// A later reply that ends normally finds no pending injection left to deliver as a notice.
+		coordinator.onAssistantMessageStart();
+		coordinator.onAssistantMessageEnd({ ...assistantMessage(), stopReason: "stop" } as AssistantMessage);
+		expect(followUp).not.toHaveBeenCalled();
+		expect(appendMessage).not.toHaveBeenCalled();
+		expect(scheduleAgentContinue).not.toHaveBeenCalled();
+	});
+
+	it("keeps a newer interrupt's state when the host skips an older interrupt's retry task", async () => {
+		const { host, appendMessage, schedulePostPromptTask, scheduleAgentContinue } = makeHost();
+		const manager = new TtsrManager({
+			enabled: true,
+			contextMode: "keep",
+			interruptMode: "always",
+			repeatMode: "once",
+		});
+		expect(manager.addRule(makeRule("text"))).toBe(true);
+		const coordinator = new TtsrCoordinator(host, manager);
+		appendMessage.mockImplementation(message => {
+			host.agent.state.messages.push(message);
+		});
+		const first = { ...assistantMessage(), timestamp: 1 } as AgentMessage;
+		const second = { ...assistantMessage(), timestamp: 2 } as AgentMessage;
+		host.agent.state.messages.push(first);
+		coordinator.onAssistantMessageStart();
+		expect(await coordinator.checkMessageUpdate(textDelta(first, CONDITION))).toBe(true);
+		host.agent.state.messages.push(second);
+		coordinator.onAssistantMessageStart();
+		expect(await coordinator.checkMessageUpdate(textDelta(second, CONDITION))).toBe(true);
+		const secondTask = schedulePostPromptTask.mock.calls[1]?.[0];
+		if (!secondTask) throw new Error("Expected the newer interrupt's retry task");
+
+		schedulePostPromptTask.mock.calls[0]?.[1]?.onSkip?.();
+		expect(coordinator.abortPending).toBe(true);
+		expect(coordinator.resumeGate).toBeDefined();
+
+		await secondTask(new AbortController().signal);
+		expect(host.agent.state.messages.at(-1)).toMatchObject({ role: "custom", customType: "ttsr-injection" });
+		expect(scheduleAgentContinue).toHaveBeenCalledTimes(1);
 	});
 });

@@ -2,6 +2,7 @@ import type { Api, FetchImpl, Model, Usage } from "@oh-my-pi/pi-catalog/types";
 import { type } from "@oh-my-pi/omptype";
 import { type ApiKey, withAuth } from "../auth-retry";
 import * as AIError from "../error";
+import { readOpenAIErrorEnvelope } from "../utils/openai-http";
 import { requestBaseUrl } from "../utils/request-base-url";
 import type {
 	VideoAudioReference,
@@ -36,7 +37,7 @@ const videoJobSchema = type({
 });
 
 async function responseError(response: Response, model: Model<Api>): Promise<VideoApiError> {
-	const { detail, code } = AIError.responseErrorDetail(await response.text());
+	const { detail, code } = await readOpenAIErrorEnvelope(response);
 	return new VideoApiError(
 		`${model.provider}/${model.id} video API error (${response.status}): ${detail || response.statusText}`,
 		response.status,

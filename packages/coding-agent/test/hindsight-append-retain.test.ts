@@ -9,6 +9,7 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
+import { scheduler } from "node:timers/promises";
 import { loadHindsightConfig } from "@oh-my-pi/pi-coding-agent/hindsight/config";
 import { BUILTIN_TOOLS, HIDDEN_TOOLS, MemoryRecallTool, type ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { logger, type TempDir } from "@oh-my-pi/pi-utils";
@@ -79,6 +80,18 @@ function headerIdOf(omp: Process): string {
 	const id = omp.sessionManager.getHeader()?.id;
 	if (!id) throw new Error("session has no header id");
 	return id;
+}
+
+/** Observes the real retry timer being armed for this remaining request without replacing its wait. */
+function observeRemainingRetry(signal: AbortSignal): Promise<void> {
+	const { promise, resolve } = Promise.withResolvers<void>();
+	const wait = scheduler.wait.bind(scheduler);
+	vi.spyOn(scheduler, "wait").mockImplementation((delay, options) => {
+		const pending = wait(delay, options);
+		if (options?.signal === signal) resolve();
+		return pending;
+	});
+	return promise;
 }
 
 /** Runs git in `cwd` and throws with stderr on non-zero exit. */
@@ -1110,6 +1123,114 @@ describe("Hindsight append retain", () => {
 		}
 	});
 
+	it.each(["before the final request", "while the final request is held", "after the final request"] as const)(
+		"a held remaining append retains one below-cadence final turn with disposal %s",
+		async disposeAt => {
+			const bank = new FakeBank();
+			const omp = new Process(newSession(tempDir()), bank, appendConfig({ "hindsight.retainEveryNTurns": 3 }));
+			omp.userTurn("question one");
+			await omp.endTurn();
+			omp.userTurn("question two");
+			await omp.endTurn();
+			const pending = bank.next("pending-retry", { hold: true });
+			omp.userTurn("question three");
+			const autoRetain = omp.endTurn();
+			await arrival(pending, "the in-flight auto-retain of the first three turns");
+			const operationId = expectUuid(heldRequest(pending).operationId);
+			const documentId = heldRequest(pending).documentId;
+			pending.release();
+			await autoRetain;
+			await omp.sessionManager.flush();
+			omp.userTurn("question four");
+			omp.emitEnd();
+			if (disposeAt === "before the final request") omp.state.dispose();
+
+			vi.useFakeTimers();
+			const cancel = new AbortController();
+			const retryArmed = observeRemainingRetry(cancel.signal);
+			let settled = false;
+			const remaining = omp.state.retainRemainingTurns(cancel.signal).then(() => {
+				settled = true;
+			});
+			try {
+				await retryArmed;
+				expect(omp.state.lastRetainedTurn).toBe(3);
+				expect(bank.requests).toHaveLength(1);
+				expect(
+					bank.operationReads.some(read => read.operationId === operationId && read.status === "pending"),
+				).toBe(true);
+				expect(settled).toBe(false);
+				if (disposeAt === "while the final request is held") omp.state.dispose();
+
+				bank.runOperation(operationId);
+				const readsBeforeRetry = bank.operationReads.length;
+				const expectedAppend = bank.next("answer");
+				vi.advanceTimersByTime(250);
+				vi.useRealTimers();
+				await arrival(expectedAppend, "the remaining append of the single final turn");
+				await remaining;
+				if (disposeAt === "after the final request") omp.state.dispose();
+
+				const append = heldRequest(expectedAppend);
+				const completedRead = bank.operationReads
+					.slice(readsBeforeRetry)
+					.find(read => read.operationId === operationId && read.status === "completed");
+				expect(completedRead).toBeDefined();
+				expect(completedRead!.seq).toBeLessThan(append.seq);
+				expect(append.documentId).toBe(documentId);
+				expect(append.updateMode).toBe("append");
+				expect(messageTexts(append.content)).toEqual(turn("four"));
+				expect(bank.requests).toHaveLength(2);
+				expect(bank.maxInFlight).toBe(1);
+				expect(omp.state.lastRetainedTurn).toBe(4);
+				expectEachOnce(bank, [...turn("one"), ...turn("two"), ...turn("three"), ...turn("four")]);
+			} finally {
+				cancel.abort();
+				pending.release();
+				vi.useRealTimers();
+				await remaining;
+				await omp.exit();
+			}
+		},
+	);
+
+	it("cancels a disposed state's held remaining append without sending it later", async () => {
+		const bank = new FakeBank();
+		const omp = new Process(newSession(tempDir()), bank, appendConfig({ "hindsight.retainEveryNTurns": 3 }));
+		omp.userTurn("question one");
+		omp.userTurn("question two");
+		omp.userTurn("question three");
+		const pending = bank.next("pending-retry");
+		await omp.endTurn();
+		const operationId = expectUuid(heldRequest(pending).operationId);
+		omp.userTurn("question four");
+		omp.state.dispose();
+
+		vi.useFakeTimers();
+		const cancel = new AbortController();
+		const retryArmed = observeRemainingRetry(cancel.signal);
+		const remaining = omp.state.retainRemainingTurns(cancel.signal);
+		try {
+			await retryArmed;
+			expect(bank.operationReads.some(read => read.operationId === operationId && read.status === "pending")).toBe(
+				true,
+			);
+			cancel.abort();
+			await remaining;
+			expect(vi.getTimerCount()).toBe(0);
+			bank.runOperation(operationId);
+			vi.advanceTimersByTime(60_000);
+			vi.useRealTimers();
+			expect(bank.requests).toHaveLength(1);
+			expect(omp.state.lastRetainedTurn).toBe(3);
+		} finally {
+			cancel.abort();
+			vi.useRealTimers();
+			await remaining;
+			await omp.exit();
+		}
+	});
+
 	it("a retry held for one session sends nothing after a switch to another session", async () => {
 		const dir = tempDir();
 		const otherFile = await otherSession(dir, appendConfig());
@@ -1163,7 +1284,6 @@ describe("Hindsight append retain", () => {
 		expectEachOnce(bank, turn("one"));
 	});
 
-	// K2
 	it("with the store mask on, an append stopped after its send is resent after the resume with the same request body and operation id", async () => {
 		const textSecret = "k2-body-secret-9b4e";
 		const metaSecret = "k2-meta-secret";
@@ -1620,6 +1740,13 @@ describe("Hindsight append retain: actions, metadata and cut texts", () => {
 				expectedFileEntities: [],
 			},
 			{
+				tool: "gitlab",
+				caseName: "gitlab file path",
+				args: { op: "file_read", repo: "acme/demo", path: "src/gitlab-target.ts" },
+				expectedAction: "gitlab src/gitlab-target.ts",
+				expectedFileEntities: [],
+			},
+			{
 				tool: "security_scan",
 				caseName: "security_scan no target",
 				args: { action: "status", scan_id: "scan-1" },
@@ -1638,13 +1765,6 @@ describe("Hindsight append retain: actions, metadata and cut texts", () => {
 				caseName: "debug no target",
 				args: { action: "status" },
 				expectedAction: "debug",
-				expectedFileEntities: [],
-			},
-			{
-				tool: "ida",
-				caseName: "ida no target",
-				args: { action: "list" },
-				expectedAction: "ida",
 				expectedFileEntities: [],
 			},
 			{

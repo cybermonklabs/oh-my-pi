@@ -24,6 +24,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { openTestSqlClient } from "../helpers/sql-session-storage";
 import { line, MiB, raceAfterFirstChunk, TIMESTAMP } from "../session/chunked-read-race";
 import { LEASE_BACKENDS, openLeaseDb, STILL } from "../session/sql-session-lease-fixture";
 
@@ -161,13 +162,13 @@ describe("loadAdvisorTranscriptCosts", () => {
 	it("lists the transcripts from the SQL store's index as it stands with refresh off, and refreshes it by default", async () => {
 		using tmp = TempDir.createSync("@omp-advisor-costs-refresh-");
 		const url = `sqlite://${tmp.join("sessions.db")}`;
-		const [readerClient, writerClient] = [new SQL(url), new SQL(url)];
+		const [readerClient, writerClient] = [openTestSqlClient(url), openTestSqlClient(url)];
 		clients.push(readerClient, writerClient);
 		const reader = await SqlSessionStorage.create({ client: readerClient });
 		const writer = await SqlSessionStorage.create({ client: writerClient });
+		// The store loads no row when it opens: the reader loads the directory the session writes in first.
+		await reader.refresh({ dirs: [tmp.path()] });
 		const sessionFile = tmp.join("sess.jsonl");
-		// The reader's view holds the session's subdirectory from before the other client writes in it.
-		await reader.refresh({ dirs: [sessionFile.slice(0, -".jsonl".length)] });
 		const record = async (storage: SessionStorage, slug: string, cost: number): Promise<void> => {
 			const recorder = new AdvisorTranscriptRecorder(
 				() => sessionFile,

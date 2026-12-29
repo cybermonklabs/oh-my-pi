@@ -560,7 +560,9 @@ describe("features that read older entries, on a session whose older bodies are 
 				return { executed, sent: wireUndated(mock.calls.map(call => call.context.messages)) };
 			};
 			const fromCold = await restored(cold);
-			expect(fromCold.executed).toEqual(["again"]);
+			// The cut-off call's outcome is unknown, so the model answers from it instead of the call running again.
+			expect(fromCold.executed).toEqual([]);
+			expect(fromCold.sent).toHaveLength(1);
 			expect(fromCold).toEqual(await restored(whole));
 		},
 		CASE_TIMEOUT_MS,
@@ -612,22 +614,24 @@ describe("features that read older entries, on a session whose older bodies are 
 	);
 
 	it(
-		"opens a seance of it (forkFrom with seance) with the history every entry held gives",
+		// The canonical row forked a seance; this tree retired that consultation, so it forks the whole file as a
+		// side question (`btw`) without its artifacts, as the seance did, and asserts the same equality.
+		"opens a side-question fork of it (forkFrom without artifacts) with the history every entry held gives",
 		async () => {
 			const root = tempRoot();
 			const written = await writeSession(root, "session");
-			const seance = async (coldStore: boolean) => {
+			const fork = async (coldStore: boolean) => {
 				const forked = await SessionManager.forkFrom(
 					written.file,
 					written.cwd,
-					path.join(root, coldStore ? "cold-seance" : "whole-seance"),
+					path.join(root, coldStore ? "cold-fork" : "whole-fork"),
 					new FileSessionStorage(),
-					{ seance: true, suppressBreadcrumb: true, coldStore },
+					{ trigger: "btw", copyArtifacts: false, suppressBreadcrumb: true, coldStore },
 				);
 				cleanups.push(() => forked.close());
 				return { entries: wire(forked.getEntries()), context: wire(forked.buildSessionContext().messages) };
 			};
-			expect(await seance(true)).toEqual(await seance(false));
+			expect(await fork(true)).toEqual(await fork(false));
 		},
 		CASE_TIMEOUT_MS,
 	);

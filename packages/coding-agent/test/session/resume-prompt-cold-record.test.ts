@@ -26,7 +26,7 @@ import {
 	systemPromptDigest,
 } from "@oh-my-pi/pi-coding-agent/session/append-only-system-prompt";
 import { isColdEntry } from "@oh-my-pi/pi-coding-agent/session/cold-entries";
-import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
+import type { SessionEntry, WritableEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionHistoryNotLoadedError } from "@oh-my-pi/pi-coding-agent/session/session-history-error";
 import { SessionManager, type SessionReducerBranchSnapshot } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import {
@@ -46,9 +46,9 @@ import {
 	fullReadSessionReducer,
 	pastReducerBound,
 } from "@oh-my-pi/pi-coding-agent/session/session-reducers";
-import { storedPromptDigestOf } from "@oh-my-pi/pi-coding-agent/session/stored-system-prompt";
+import { storedPromptSummaryOf } from "@oh-my-pi/pi-coding-agent/session/stored-system-prompt";
 import { isRecord, logger, TempDir } from "@oh-my-pi/pi-utils";
-import type { ContextUsage } from "@oh-my-pi/pi-tui/status-line/types";
+import type { ContextUsage } from "@oh-my-pi/pi-coding-agent/modes/view-model/status-line/types";
 import type { CreateAgentSessionOptions } from "@oh-my-pi/pi-coding-agent/sdk";
 import {
 	installMemoryTranscript,
@@ -74,6 +74,8 @@ import {
 	withoutResumeRecords,
 } from "./resume-tail-fixture";
 
+const storedPromptDigestOf = (entry: SessionEntry): string | undefined => storedPromptSummaryOf(entry)?.digest;
+
 const ROLE = "You review the parser changes of this repository.";
 const BODY = "x".repeat(4096);
 const requireAllStores = process.env.OMP_TEST_MEMORY_REQUIRE_ALL_STORES === "1";
@@ -86,7 +88,7 @@ const cachedAnswer = (turn: number) => answer(turn, { cacheWriteTokens: 100, cac
 const answerFrom = (base: number) => (turn: number) => cachedAnswer(base + turn);
 
 /** Deliberately damaged responses of an exact-range reader; the fallback sees the real stored transcript. */
-const DAMAGED_PROMPT_RANGES: Record<string, (entry: SessionEntry) => void> = {
+const DAMAGED_PROMPT_RANGES: Record<string, (entry: WritableEntry) => void> = {
 	"another entry id": entry => {
 		entry.id = "bad-id00";
 	},
@@ -1569,7 +1571,8 @@ async function seedPromptPair(dir: TempDir, extensions?: ExtensionFactory[]) {
 		const bId = manager.appendCustomEntry("system-prompt", {
 			...b,
 			toolNames: ["stored-only-tool"],
-			xdevNames: ["stored-only-device"],
+			// The stored listing's commands; an older record's `xdevNames` is read only when this field is absent.
+			toolCommandNames: ["stored-only-device"],
 			skills: [{ name: "stored-only-skill", description: "The skill this recorded prompt listed." }],
 		});
 		await opened.session.setActiveToolPresentation([], [], true);

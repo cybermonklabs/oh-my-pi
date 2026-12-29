@@ -1,13 +1,12 @@
 /**
- * The rows of LINUX-2309's `c-member-tests` for the third review of the member (7f9a840a), one for each
+ * Model-route regression tests (round 3), one for each
  * finding, each named after it (`round 3, finding N (...)`). The design that replaced that member
  * removes most of these paths: a session keeps its requested model apart from the route that serves
  * it, one choice at each run's start writes the route, one record site cools a failed route, and an
  * extension records a failure and makes no switch (`ctx.models.recordFailure`). Each row holds the
  * behaviour its finding asked for through the entry points a session has now (a prompt, an
  * extension's record, startup, resume, the advisor), and fails at 7f9a840a, where the finding holds.
- * The finding on the safety of the cross-provider continuation is not a row: the owner decided that a
- * refused turn goes on on the next model (dispatch://LINUX-1863/comment/52e41250-07ea-467b-84e0-73756d2e370f).
+ * Cross-provider continuation after a content refusal proceeds on the next model of another family.
  */
 import { describe, expect, it, vi } from "bun:test";
 import type { ExtensionFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
@@ -57,7 +56,7 @@ interface FilterRecord {
 
 /**
  * An extension that reads a reply carrying {@link FILTERED} as a content filter's failure and records it
- * on the serving route (`ctx.models.recordFailure(ctx.models.current())`, as pi-legion does); `handled`
+ * on the serving route (`ctx.models.recordFailure(ctx.models.current())`); `handled`
  * resolves with what it did once it handled such a reply.
  */
 function filterRecorder(): { extension: ExtensionFactory; handled: () => Promise<FilterRecord> } {
@@ -96,7 +95,7 @@ function latestCooldown(routes: readonly string[], fallback: number): number {
 	return Math.max(fallback, ...ends);
 }
 
-describe("c-member-tests rows: review round 3 of the member (7f9a840a)", () => {
+describe("model-route rows: review round 3", () => {
 	it("round 3, finding 1 (an extension's setModel loses the return target and saves the fallback as the default): after a host failure and an extension's record, the session asks for its own model, saves it as the default, and returns to it", async () => {
 		const dir = TempDir.createSync("@pi-model-route-rows-r3f1-");
 		rows.onCleanup(() => dir.removeSync());

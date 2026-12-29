@@ -57,7 +57,6 @@ const ACCEPTED_DIFFERENCES = [
 	"3. A family cache candidate that the parent stashed at spawn and that no request promoted yet (pendingCacheCandidate): the warm revive holds it in memory; the cold revive does not have it.",
 	"4. On a later build, the IRC roster: the warm revive can keep the roster that the live prompt showed; the cold revive collects it again.",
 	"5. A live input of a parent that is not live, and a discovery list whose contents changed on disk since the spawn and the root has not moved (difference 8).",
-	"6. A seance consult writes no spec, so its cold revive stays on its own route.",
 	"7. A custom tool that the cold revive cannot build again: both revives keep it in the tool list; on the cold revive a call to it answers that it is unavailable.",
 	"9. The extension roots on a route whose spawner passes none (a vibe worker): the warm revive passes none; the cold revive passes the live parent's (the root's where the parent is not live) with an empty explicit list, so its task tool offers no agent of an explicit root.",
 ] as const;
@@ -73,7 +72,8 @@ let acceptedDifferencesPrinted = false;
  * parent settings by identity; `session`, the reopened session by its file; `ref`, the claimed registry
  * ref by its id; `tools`, tools by name, label, description, parameters and load mode; `roots`, a provider
  * function by what it returns; `prompt`, the system prompt builder by its output on one default prompt
- * right after the revive; `accepted`, an accepted difference, named and not compared.
+ * right after the revive; `callback`, a build-local function's presence, with its behavior tested below;
+ * `accepted`, an accepted difference, named and not compared.
  */
 type Compare =
 	| "data"
@@ -86,6 +86,7 @@ type Compare =
 	| "tools"
 	| "roots"
 	| "prompt"
+	| "callback"
 	| "accepted";
 
 /**
@@ -116,8 +117,7 @@ const OPTION_COMPARES = {
 	taskDepth: "data",
 	parentTaskPrefix: "data",
 	parentAgentId: "data",
-	// Stored in the agent's registry record, which both revives read; a cold revive of a record that names none takes
-	// the live root's session id.
+	parentSessionKey: "data",
 	rootSessionId: "data",
 	agentId: "data",
 	agentDisplayName: "data",
@@ -130,12 +130,13 @@ const OPTION_COMPARES = {
 	exclusiveRetryFallbackRole: "data",
 	// Replaced at a revive by the stored model.
 	modelPattern: "data",
-	modelPatternAuthFallback: "data",
+	modelPatternParentFallback: "data",
+	modelPatternFromAgentDefinition: "flag",
 	modelPatternFallbackRole: "data",
 	modelPatternDefaultFallbackChain: "data",
 	modelPatternChainFallback: "flag",
 	taskEffort: "data",
-	// Derived from the stored per-call flag, and server-side fallback from the stored hold too.
+	// Derived from the stored per-call flag.
 	disableModelFallback: "flag",
 	disableServerSideFallback: "flag",
 	// Set at a cold revive only, to the cwd of the session its live inputs come from (the live parent, else the root)
@@ -155,10 +156,14 @@ const OPTION_COMPARES = {
 	customSystemPrompt: "data",
 	deadline: "data",
 	deferRetryFallbackValidation: "data",
-	deferSkillDescriptionCompression: "data",
+	deferHintCompression: "data",
 	deferUsageReserveConfirmation: "data",
 	deferredExtensionPaths: "data",
+	deferredPlanYolo: "data",
 	deferredPrewalk: "data",
+	hydrateStartupModelCaches: "data",
+	deferStartupModelCacheHydration: "data",
+	deferInteractiveStartupWork: "data",
 	eventBus: "data",
 	extensions: "data",
 	interactivePrompts: "data",
@@ -166,6 +171,8 @@ const OPTION_COMPARES = {
 	jobWidgetAuthor: "data",
 	lspReadOnly: "data",
 	modelRole: "data",
+	modelSpeed: "data",
+	onModelRoleSelected: "data",
 	onPrewalkWarning: "data",
 	openAIServiceTier: "data",
 	planYolo: "data",
@@ -175,20 +182,28 @@ const OPTION_COMPARES = {
 	providerSessionId: "data",
 	rebindModelAfterDiscovery: "data",
 	scopedModels: "data",
+	scopedModelsFromSettings: "data",
 	settingsApproval: "data",
 	settingsManager: "data",
 	slashCommands: "data",
 	suppressAutoPrewalk: "data",
 	systemPromptTemplate: "data",
+	topLevelExtensions: "data",
+	skillPaths: "data",
+	tanFork: "data",
+	advertiseVibeTools: "data",
+	hasEditTool: "data",
+	printMode: "data",
+	showsTitle: "data",
+	taskPromptCacheKey: "data",
+	titleSystemPrompt: "data",
+	tuiTranscript: "data",
 	// Set only by `/tan` for its clone.
 	tanParent: "data",
 	// Held: the live build the session parked with (`session_init.livePromptBuild`), read at a revive from the newest
 	// parking record; `/tan` passes its parent's to a clone.
 	livePromptBuild: "data",
-	taskPromptCacheKey: "data",
-	titleSystemPrompt: "data",
-	tuiTranscript: "data",
-	// Set only for a seance consult.
+	// Not set by subagent builds.
 	disableExtensionDiscovery: "data",
 	// Constants of every spawn.
 	excludeAgentsMd: "flag",
@@ -200,9 +215,12 @@ const OPTION_COMPARES = {
 	getApiKey: "data",
 	oauthAccountPools: "data",
 	inheritedSessionAgents: "data",
+	inheritedNamedSecrets: "data",
+	inheritedSecretKeyDir: "data",
 	assertDispatchModel: "accepted",
 	contextFiles: "data",
 	skills: "data",
+	inheritedHiddenSkillNames: "data",
 	promptTemplates: "data",
 	workspaceTree: "data",
 	rules: "data",
@@ -210,6 +228,7 @@ const OPTION_COMPARES = {
 	preloadedExtensionPaths: "data",
 	preloadedPreparedExtensions: "data",
 	preloadedCustomToolPaths: "data",
+	allowRestrictedExtensionTools: "data",
 	subagentEventBus: "data",
 	parentHindsightSessionState: "data",
 	parentMnemopiSessionState: "data",
@@ -219,6 +238,7 @@ const OPTION_COMPARES = {
 	telemetry: "data",
 	mcpTools: "tools",
 	mcpToolScope: "data",
+	syncMCPTools: "callback",
 	sessionManager: "session",
 	expectedAgentRef: "ref",
 	// Stored descriptors, built over the live parent's eval kernel.
@@ -227,6 +247,8 @@ const OPTION_COMPARES = {
 	settings: "settings",
 	// Stored prompt inputs, the held base prompt and the live default blocks.
 	systemPrompt: "prompt",
+	systemPromptRequestSwitches: "data",
+	systemPromptSources: "data",
 	// Passed by the spawn's first build only.
 	resolveServiceTierByFamily: "data",
 	onFirstChatDispatch: "data",
@@ -288,9 +310,15 @@ function normalized(value: unknown, tags: Tags, seen = new Set<object>()): unkno
 	if (typeof value !== "object" || value === null) return value;
 	if (!isPlainData(value) || seen.has(value)) return tag(value, tags);
 	seen.add(value);
-	if (Array.isArray(value)) return value.map(item => normalized(item, tags, seen));
-	const members = Object.entries(value).filter(([, member]) => member !== undefined);
-	return Object.fromEntries(members.map(([key, member]) => [key, normalized(member, tags, seen)]));
+	const result = Array.isArray(value)
+		? value.map(item => normalized(item, tags, seen))
+		: Object.fromEntries(
+				Object.entries(value)
+					.filter(([, member]) => member !== undefined)
+					.map(([key, member]) => [key, normalized(member, tags, seen)]),
+			);
+	seen.delete(value);
+	return result;
 }
 
 function toolShapes(tools: unknown, tags: Tags): unknown {
@@ -332,6 +360,8 @@ function optionValue(revived: RevivedSubagent, option: OptionName, compare: Comp
 			return normalized(options.extensionRoots?.(), tags);
 		case "prompt":
 			return normalized(revived.prompt, tags);
+		case "callback":
+			return typeof options[option];
 		case "accepted":
 			return undefined;
 	}
@@ -472,6 +502,7 @@ const ROUTES: ParityRoute[] = [
 	},
 	{
 		title: "a vibe worker",
+		settings: { "task.maxRecursionDepth": 2 },
 		// The root's explicit extension root holds an agent (`<root>/agents/*.md`) its own spawns can name.
 		roots: async env => {
 			const explicitRoot = path.join(env.root, "explicit-root");
@@ -771,3 +802,75 @@ describe("builds after the first model call of a revive", () => {
 		expect(newest?.spawnSpec).toEqual(first?.spawnSpec);
 	}, 30_000);
 });
+
+it("warm and cold MCP sync updates only the revived session's scoped tools and catalog", async () => {
+	const env = await openReviveEnv({ "tools.commands": true });
+	const id = "McpSync";
+	const siblingId = "McpSyncSibling";
+	const initialName = "mcp__fixture__initial";
+	const siblingName = "mcp__fixture__sibling";
+	const inventory = (session: RevivedSubagent["session"]) => ({
+		enabled: session.getEnabledToolNames().filter(name => name.startsWith("mcp__fixture__")),
+		mounted: session
+			.getToolCommandEntries()
+			.map(entry => entry.name)
+			.filter(name => name.startsWith("mcp__fixture__")),
+	});
+	try {
+		const root = env.createLiveParent();
+		env.installColdReviver(root);
+		env.mcp.setFixtureTools(["initial"]);
+		for (const agentId of [id, siblingId]) {
+			await env.spawn({ ...spawnerOptions(root.toolSession), ...env.subagentInputs(agentId) });
+			await env.park(agentId);
+		}
+		const sibling = await env.revive(siblingId);
+		const siblingScope = sibling.build.options.mcpToolScope;
+		const syncSibling = sibling.build.options.syncMCPTools;
+		if (siblingScope === undefined || !syncSibling) throw new Error("The sibling has no scoped MCP sync");
+		expect(siblingScope).toBe(sibling.session.sessionManager.getSessionId());
+		env.mcp.setFixtureToolsForScope(siblingScope, ["sibling"]);
+		await syncSibling();
+		const siblingInventory = { enabled: [siblingName], mounted: [siblingName] };
+		expect(inventory(sibling.session)).toEqual(siblingInventory);
+
+		let previousName = initialName;
+		for (const cold of [false, true]) {
+			if (cold) env.dropWarmReviver(id);
+			const revived = await env.revive(id);
+			const { syncMCPTools, mcpToolScope } = revived.build.options;
+			if (mcpToolScope === undefined || !syncMCPTools) throw new Error("The revive has no scoped MCP sync");
+			expect(mcpToolScope).toBe(revived.session.sessionManager.getSessionId());
+			expect(mcpToolScope).not.toBe(siblingScope);
+			const before = { enabled: [previousName], mounted: [previousName] };
+			expect(inventory(revived.session)).toEqual(before);
+			const tool = cold ? "cold" : "warm";
+			const currentName = `mcp__fixture__${tool}`;
+			// No notification can update either session before its own real callback runs.
+			env.mcp.setFixtureToolsForScope(mcpToolScope, [tool]);
+			expect(inventory(revived.session)).toEqual(before);
+			expect(inventory(sibling.session)).toEqual(siblingInventory);
+
+			await syncMCPTools();
+			const after = { enabled: [currentName], mounted: [currentName] };
+			expect(inventory(revived.session)).toEqual(after);
+			expect(inventory(sibling.session)).toEqual(siblingInventory);
+			const ownRequest = await env.wake(revived.session, id);
+			const siblingRequest = await env.wake(sibling.session, siblingId);
+			// A revived prompt may keep its stored blocks; the actual request must still advertise
+			// the changed command through its catalog/notice, never the sibling scope's command.
+			const ownCatalog = JSON.stringify(ownRequest);
+			const siblingCatalog = JSON.stringify(siblingRequest);
+			expect(ownCatalog).toContain(currentName);
+			expect(ownCatalog).not.toContain(siblingName);
+			expect(siblingCatalog).toContain(siblingName);
+			expect(siblingCatalog).not.toContain(currentName);
+			expect(inventory(revived.session)).toEqual(after);
+			expect(inventory(sibling.session)).toEqual(siblingInventory);
+			await env.park(id);
+			previousName = currentName;
+		}
+	} finally {
+		await env.close();
+	}
+}, 30_000);

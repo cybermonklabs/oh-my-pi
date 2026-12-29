@@ -1,286 +1,322 @@
-/**
- * A snapcompact archive is rendered for the model that compacted, and the
- * model reading it later may differ:
- * - The archive keeps its `¶think:` sections and reasoning legend. Claude
- *   refuses requests that replay them (`reasoning_extraction`), so whatever
- *   brings a Claude model to such an archive (a model switch, a resume, a side
- *   request) must send the archive's no-reasoning view.
- * - A model without image input reads frames as image-omitted placeholders, so
- *   it must get the archive's kept text in place of the frames.
- * The original stays intact for other readers.
- */
-import { afterAll, afterEach, beforeAll, describe, expect, it, setSystemTime, vi } from "bun:test";
-import * as fs from "node:fs/promises";
-import * as os from "node:os";
+// A snapcompact archive rendered under GPT keeps its `¶think:` reasoning, which Claude refuses to replay
+// (`reasoning_extraction`): a switch, resume, or side request bringing Claude to it must send its no-reasoning view.
+// A model without image input must get the archive's kept text in place of frames, as must one whose catalog rule says
+// it reads that text better (DeepSeek V4.1 Flash), and a model that reads another frame shape best the archive
+// re-rendered in its own. The original stays intact.
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, setSystemTime, vi } from "bun:test";
 import * as path from "node:path";
-import { Agent, type AgentMessage } from "@oh-my-pi/pi-agent-core";
-import type { AssistantMessage, Context, Message, Model } from "@oh-my-pi/pi-ai";
-import { createMockModel, type MockModel } from "@oh-my-pi/pi-ai/providers/mock";
-import { getLeftOutTurns, isReplyLeftOut } from "@oh-my-pi/pi-ai/utils/block-symbols";
-import { type GeneratedProvider, getBundledModel } from "@oh-my-pi/pi-catalog/models";
-import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import { Agent, type CompactionSummaryMessage, Tokenizer } from "@oh-my-pi/pi-agent-core";
+import type { AssistantMessage, Message, Model } from "@oh-my-pi/pi-ai";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { deobfuscateAgentMessages } from "@oh-my-pi/pi-coding-agent/secrets/message-transform";
-import type { SecretObfuscator } from "@oh-my-pi/pi-coding-agent/secrets/obfuscator";
-import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
-import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
-import { compactionSummaryEntry } from "@oh-my-pi/pi-coding-agent/session/compaction-summary-entry";
+import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
-import {
-	type CompactionEntry,
-	CURRENT_SESSION_VERSION,
-	type SessionHeader,
-} from "@oh-my-pi/pi-coding-agent/session/session-entries";
-import { SessionHistoryNotLoadedError } from "@oh-my-pi/pi-coding-agent/session/session-history-error";
-import { SessionManager, type SessionPersistenceNotice } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
-import { getAgentDir, setAgentDir } from "@oh-my-pi/pi-utils";
+import { SessionMaintenance, type SessionMaintenanceHost } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { TempDir } from "@oh-my-pi/pi-utils";
 import * as snapcompact from "@oh-my-pi/snapcompact";
+import { createAssistantMessage } from "./helpers/agent-session-setup";
+import { useAgentDir } from "./helpers/settings-test-state";
+import * as harness from "./helpers/t-agent-session-7";
 
 const REASONING = "PRIVATE-REASONING";
+const NO_REASONING = ["¶think:", REASONING];
 const PLAIN_LEGEND = "`¶user:`, `¶ai:`, `¶call:`: user, assistant reply, tool call.";
 const FRAME_LEGEND = "Some middle sections: images, not text.";
+const OMITTED = "middle history omitted above";
+// An extension may write its own summary over an archive, without the `¶think:` legend, while the archive's kept
+// source still carries GPT's reasoning. The fact only that summary holds must survive the swap.
+const EXTENSION_FACT = "deployment is paused";
+const EXTENSION_SUMMARY = `Earlier work, summarized by an extension: ${EXTENSION_FACT}.`;
+const gpt = getBundledModel("openai", "gpt-5.4")!;
+const claude = getBundledModel("anthropic", "claude-opus-5-5")!;
+const deepseek = getBundledModel("fireworks", "deepseek-v4-flash")!; // No image input.
+// Takes image input, but reads an archive's text better than its frames (catalog `snapcompact-text-archive`).
+const deepseekFlash = getBundledModel("opencode-go", "deepseek-v4.1-flash")!;
+const gemini = getBundledModel("google", "gemini-3.5-flash")!;
+const textOnlyClaude: Model = { ...claude, input: ["text"] };
+const textOnlyFlash: Model = { ...deepseekFlash, input: ["text"] };
+const IMAGE = {
+	type: "image",
+	mimeType: "image/png",
+	data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==",
+} as const;
 
-function bundled(provider: GeneratedProvider, modelId: string): Model {
-	const model = getBundledModel(provider, modelId);
-	if (!model) throw new Error(`Expected bundled ${provider}/${modelId}`);
-	return model;
+interface Reader extends Pick<harness.TestSession, "session" | "mock" | "sessionManager"> {
+	original: snapcompact.CompactionResult;
+	archive: snapcompact.Archive;
 }
 
-const gpt = bundled("openai", "gpt-5.4");
-const claude = bundled("anthropic", "claude-opus-5-5");
-// Takes no image input.
-const deepseek = bundled("deepseek", "deepseek-v4-flash");
+/** `frames`: `variant` = every frame of the stored no-reasoning variant (or these payloads); `original` = the newest. */
+interface Expected {
+	contains?: string[];
+	absent?: string[];
+	frames: "variant" | "original" | "none" | string[];
+}
 
-function assistant(model: Model, content: AssistantMessage["content"]): AssistantMessage {
+const VARIANT: Expected = { contains: ["HISTORY", PLAIN_LEGEND], absent: NO_REASONING, frames: "variant" };
+const EXTENSION_VARIANT: Expected = { contains: [EXTENSION_FACT], absent: NO_REASONING, frames: "variant" };
+const TEXT_ONLY_EXTENSION: Expected = { ...EXTENSION_VARIANT, frames: "none" };
+// DeepSeek may read reasoning: the archive keeps it.
+const TEXT_WITH_REASONING: Expected = { contains: ["HISTORY", REASONING], absent: [FRAME_LEGEND], frames: "none" };
+
+function gptReply(content: AssistantMessage["content"]): AssistantMessage {
+	return { ...createAssistantMessage(""), api: gpt.api, provider: gpt.provider, model: gpt.id, content };
+}
+
+/** Every text block and image payload the request's user turns carry. */
+function requestContent(messages: readonly Message[] = []): { text: string; images: string[] } {
+	const blocks = messages.flatMap(message =>
+		message.role === "user" && typeof message.content !== "string" ? message.content : [],
+	);
 	return {
-		role: "assistant",
-		content,
-		api: model.api,
-		provider: model.provider,
-		model: model.id,
-		stopReason: "stop",
-		usage: {
-			input: 0,
-			output: 0,
-			cacheRead: 0,
-			cacheWrite: 0,
-			totalTokens: 0,
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-		},
-		timestamp: Date.now(),
+		text: blocks.flatMap(block => (block.type === "text" ? [block.text] : [])).join("\n"),
+		images: blocks.flatMap(block => (block.type === "text" ? [] : [block.data])),
 	};
 }
 
-/** Archived turns long enough to image the middle even without their reasoning. */
-function archivedTurns(): Message[] {
+function expectText(text: string, contains: string[], absent: string[] = []): void {
+	for (const part of contains) expect(text).toContain(part);
+	for (const part of absent) expect(text).not.toContain(part);
+}
+
+async function sideRequestText(session: AgentSession, model?: Model): Promise<string> {
+	return requestContent(await session.convertMessagesToLlm(session.messages, undefined, model)).text;
+}
+
+function storedArchive(sessionManager: SessionManager) {
+	const entry = sessionManager.getBranch().findLast(entry => entry.type === "compaction");
+	if (entry?.type !== "compaction") throw new Error("Expected a compaction entry");
+	return { summary: entry.summary, archive: snapcompact.getPreservedArchive(entry.preserveData)! };
+}
+
+/** A reply marker the archive keeps only on its frames, not in its plain text edges. */
+function imagedReply({ text, textHead, textTail }: snapcompact.Archive): string {
+	const marker = Array.from({ length: 40 }, (_, i) => `reply ${i}:`).find(
+		marker => !textHead?.includes(marker) && !textTail?.includes(marker) && text?.includes(marker),
+	);
+	if (!marker) throw new Error("Expected a reply kept only on frames");
+	return marker;
+}
+
+function expectOriginalIntact({ sessionManager, original }: Reader): void {
+	const { summary, archive } = storedArchive(sessionManager);
+	const expected = snapcompact.getPreservedArchive(original.preserveData)!;
+	expect(summary).toBe(original.summary);
+	const shape = ({ frames, ...rest }: snapcompact.Archive) => ({ ...rest, frames: frames.length, withoutThinking: 0 });
+	expect(shape(archive)).toEqual(shape(expected));
+	archive.frames.forEach((frame, index) => {
+		if (!frame.data.startsWith("blob:sha256:")) expect(frame.data).toBe(expected.frames[index]!.data);
+	});
+}
+
+/** Prompts `reader` (after switching to `model`), checks the request and that the stored original is untouched. */
+async function turn(reader: Reader, model: Model | undefined, expected: Expected) {
+	if (model) await reader.session.setModel(model);
+	await reader.session.prompt("Continue.");
+	const { text, images } = requestContent(reader.mock.calls.at(-1)?.context.messages);
+	expectText(text, expected.contains ?? [], expected.absent);
+	expectOriginalIntact(reader);
+	expect(images.length > 0).toBe(expected.frames !== "none");
+	if (expected.frames === "original") {
+		expect(images).toEqual(reader.archive.frames.slice(-images.length).map(frame => frame.data));
+	} else if (expected.frames !== "none") {
+		const variant = storedArchive(reader.sessionManager).archive.withoutThinking!;
+		expect(variant.summary).not.toContain("¶think:");
+		expect(snapcompact.archiveSourceText(variant.archive)).not.toContain(REASONING);
+		const variantFrames = variant.archive.frames.map(frame => frame.data);
+		expect(images).toEqual(expected.frames === "variant" ? variantFrames : expected.frames);
+	}
+	return { text, images };
+}
+
+function startSession(
+	sessionManager: SessionManager,
+	model: Model,
+	settings?: Record<string, unknown>,
+): harness.TestSession {
+	const registry = harness.createTestRegistry();
+	for (const provider of ["openai", "fireworks", "opencode-go", "google"])
+		registry.authStorage.keys.setRuntime(provider, "test-key");
+	const mock = { handler: { content: ["ok"] } };
+	return harness.createTestSession({ model, sessionManager, registry, mock, settings, agent: { convertToLlm } });
+}
+
+/** Seeds an archive rendered under `archiveModel` into `sessionManager` (`summary` replaces its summary, as an
+ *  extension may). */
+async function seedArchive(sessionManager: SessionManager, summary?: string, archiveModel: Model = gpt) {
+	const keptId = sessionManager.appendMessage({ role: "user", content: "Kept turn.", timestamp: Date.now() });
 	const filler = "the quick brown fox jumps over the lazy dog. ".repeat(20);
-	return Array.from({ length: 40 }, (_, i) => [
-		{ role: "user" as const, content: `turn ${i}: ${filler}`, timestamp: Date.now() },
-		assistant(gpt, [
+	const messagesToSummarize = Array.from({ length: 40 }, (_, i): Message[] => [
+		{ role: "user", content: `turn ${i}: ${filler}`, timestamp: Date.now() },
+		gptReply([
 			{ type: "thinking", thinking: `${REASONING} ${i}: ${filler}\n\n${REASONING} ${i} continued: ${filler}` },
 			{ type: "text", text: `reply ${i}: ${filler}` },
 		]),
 	]).flat();
+	const fileOps = snapcompact.createFileOps();
+	const rendered = await snapcompact.compact(
+		{ firstKeptEntryId: keptId, messagesToSummarize, turnPrefixMessages: [], tokensBefore: 100_000, fileOps },
+		{ model: archiveModel },
+	);
+	const archive = snapcompact.getPreservedArchive(rendered.preserveData)!;
+	expect(archive.frames.length).toBeGreaterThan(0);
+	expect(rendered.summary).toContain("¶think:");
+	const original = { ...rendered, summary: summary ?? rendered.summary };
+	sessionManager.appendCompaction(original.summary, original.shortSummary, keptId, original.tokensBefore, {
+		details: original.details,
+		preserveData: original.preserveData,
+		method: "snapcompact",
+	});
+	sessionManager.appendMessage(gptReply([{ type: "text", text: "Kept reply." }]));
+	return { original, archive };
 }
 
-/** Every text block and image payload the request's user turns carry. */
-function requestContent(messages: readonly Message[] | undefined): { text: string; images: string[] } {
-	const texts: string[] = [];
-	const images: string[] = [];
-	for (const message of messages ?? []) {
-		if (message.role !== "user" || typeof message.content === "string") continue;
-		for (const block of message.content) {
-			if (block.type === "text") texts.push(block.text);
-			else images.push(block.data);
-		}
+/** Seeds an archive rendered under `archiveModel` and starts `model` on it. */
+async function setup(
+	model: Model,
+	summary?: string,
+	sessionManager = SessionManager.inMemory(),
+	archiveModel: Model = gpt,
+): Promise<Reader> {
+	const seeded = await seedArchive(sessionManager, summary, archiveModel);
+	return { ...startSession(sessionManager, model), ...seeded };
+}
+
+/** A one-frame archive whose kept source carries `marker`: a reader of its text in place of frames reads it, while the
+ *  summary as built for frames shows only the frame. */
+function frameArchive(marker: string): Record<string, unknown> {
+	const text = `archived history line: ${marker}\n`;
+	const frame = { data: "ZmFrZQ==", mimeType: "image/png", cols: 4, rows: 2, chars: 8 };
+	return { [snapcompact.PRESERVE_KEY]: { frames: [frame], text, totalChars: text.length + 8, truncatedChars: 0 } };
+}
+
+/** An archive of forty turns whose user text carries `marker`, rendered for `model`. With `thinking` its replies carry
+ *  reasoning and its summary declares it; without, neither does, as in a stored no-reasoning view. */
+async function renderArchive(marker: string, model: Model, thinking = true): Promise<snapcompact.CompactionResult> {
+	const filler = "the quick brown fox jumps over the lazy dog. ".repeat(20);
+	const messagesToSummarize = Array.from({ length: 40 }, (_, i): Message[] => [
+		{ role: "user", content: `turn ${i}: ${marker} ${filler}`, timestamp: Date.now() },
+		gptReply([
+			...(thinking ? [{ type: "thinking" as const, thinking: `${REASONING} ${i}: ${filler}` }] : []),
+			{ type: "text", text: `reply ${i}: ${filler}` },
+		]),
+	]).flat();
+	const fileOps = snapcompact.createFileOps();
+	return snapcompact.compact(
+		{ firstKeptEntryId: "kept", messagesToSummarize, turnPrefixMessages: [], tokensBefore: 100_000, fileOps },
+		{ model, includeThinking: thinking },
+	);
+}
+
+function liveSummary(session: AgentSession): CompactionSummaryMessage {
+	const summary = session.messages.find(message => message.role === "compactionSummary");
+	if (summary?.role !== "compactionSummary") throw new Error("Expected a compaction summary in the live context");
+	return summary;
+}
+
+/** The text `model`, by default a reader of an archive's text in place of its frames, reads for `summary`. */
+async function textRead(session: AgentSession, summary: CompactionSummaryMessage, model = deepseek): Promise<string> {
+	return requestContent(await session.convertMessagesToLlm([summary], undefined, model)).text;
+}
+
+/** Counts, from now on, the entries of `branch` the archive lookup visits: each read of an entry's type it makes. */
+function countArchiveLookupVisits(branch: readonly SessionEntry[]): () => number {
+	let visits = 0;
+	for (const entry of branch) {
+		const { type } = entry;
+		Object.defineProperty(entry, "type", {
+			get() {
+				if (new Error().stack?.includes("archiveEntry")) visits++;
+				return type;
+			},
+			configurable: true,
+			enumerable: true,
+		});
 	}
-	return { text: texts.join("\n"), images };
+	return () => visits;
 }
 
-function latestCompaction(sessionManager: SessionManager): CompactionEntry {
-	const entry = sessionManager.getBranch().findLast(entry => entry.type === "compaction");
-	if (entry?.type !== "compaction") throw new Error("Expected a compaction entry");
-	return entry;
+/** Appends a compaction holding `archived`'s archive after a kept turn, and a reply; the compaction's id. */
+function appendArchive(sessionManager: SessionManager, archived: snapcompact.CompactionResult): string {
+	const keptId = sessionManager.appendMessage({ role: "user", content: "Kept turn.", timestamp: Date.now() });
+	const compactionId = sessionManager.appendCompaction(
+		archived.summary,
+		archived.shortSummary,
+		keptId,
+		archived.tokensBefore,
+		{ details: archived.details, preserveData: archived.preserveData, method: "snapcompact" },
+	);
+	sessionManager.appendMessage(gptReply([{ type: "text", text: "Kept reply." }]));
+	return compactionId;
 }
 
-/** A reply marker the archive keeps only on its frames, not in its plain text edges. */
-function imagedReply(archive: snapcompact.Archive): string {
-	for (let i = 0; i < 40; i++) {
-		const marker = `reply ${i}:`;
-		if (archive.textHead?.includes(marker) || archive.textTail?.includes(marker)) continue;
-		if (archive.text?.includes(marker)) return marker;
-	}
-	throw new Error("Expected a reply kept only on frames");
+/** A session on GPT whose compaction holds `archived`'s archive, with the compaction's id and the live summary. */
+function archivedSession(archived: snapcompact.CompactionResult) {
+	const sessionManager = SessionManager.inMemory();
+	const compactionId = appendArchive(sessionManager, archived);
+	const started = startSession(sessionManager, gpt);
+	return { ...started, compactionId, summary: liveSummary(started.session) };
+}
+
+/** Counts the archive renders from now on. */
+function countRenders(): () => number {
+	const compact = snapcompact.compact;
+	let renders = 0;
+	vi.spyOn(snapcompact, "compact").mockImplementation(async (...args) => {
+		renders++;
+		return compact(...args);
+	});
+	return () => renders;
+}
+
+/** The archive slot `compactionId`'s compaction holds now. */
+function archiveSlot(sessionManager: SessionManager, compactionId: string): Record<string, unknown> {
+	const entry = sessionManager.getEntry(compactionId);
+	if (entry?.type !== "compaction") throw new Error("Expected the compaction");
+	return entry.preserveData![snapcompact.PRESERVE_KEY] as Record<string, unknown>;
 }
 
 describe("snapcompact archive read by another model", () => {
-	const originalAgentDir = getAgentDir();
-	let tempDir: string;
-	let authStorage: AuthStorage;
-	let modelRegistry: ModelRegistry;
-	const sessions: AgentSession[] = [];
-
-	beforeAll(async () => {
-		tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-snapcompact-reader-"));
-		setAgentDir(path.join(tempDir, "agent"));
-		authStorage = await AuthStorage.create(":memory:");
-		authStorage.keys.setRuntime("anthropic", "test-key");
-		authStorage.keys.setRuntime("openai", "test-key");
-		authStorage.keys.setRuntime("deepseek", "test-key");
-		modelRegistry = new ModelRegistry(authStorage);
+	let cleanup: AsyncDisposableStack;
+	beforeEach(() => {
+		cleanup = new AsyncDisposableStack();
+		useAgentDir(cleanup, harness.harnessDir().join("agent"));
 	});
-
 	afterEach(async () => {
-		vi.restoreAllMocks();
-		await Promise.all(sessions.splice(0).map(session => session.dispose()));
+		try {
+			vi.restoreAllMocks();
+			await harness.disposeTestSessions();
+		} finally {
+			await cleanup.disposeAsync();
+		}
 	});
 
-	afterAll(async () => {
-		authStorage.close();
-		setAgentDir(originalAgentDir);
-		await fs.rm(tempDir, { recursive: true, force: true });
-	});
-
-	/** An archive of {@link archivedTurns} rendered under GPT, reasoning included, that keeps `keptId` on. */
-	async function renderArchive(keptId: string): Promise<snapcompact.CompactionResult> {
-		const rendered = await snapcompact.compact(
-			{
-				firstKeptEntryId: keptId,
-				messagesToSummarize: archivedTurns(),
-				turnPrefixMessages: [],
-				tokensBefore: 100_000,
-				fileOps: snapcompact.createFileOps(),
-			},
-			{ model: gpt },
-		);
-		expect(snapcompact.getPreservedArchive(rendered.preserveData)?.frames.length).toBeGreaterThan(0);
-		expect(rendered.summary).toContain("¶think:");
-		return rendered;
-	}
-
-	/** Appends an archive rendered under GPT (reasoning included) and a kept reply; `withoutMethod`
-	 *  records it as a legacy or extension-provided entry would, with no method, and `summary`
-	 *  stands in for one an extension wrote over the archive. */
-	async function seedArchive(
-		sessionManager: SessionManager,
-		{ withoutMethod = false, summary }: { withoutMethod?: boolean; summary?: string } = {},
-	): Promise<snapcompact.CompactionResult> {
-		const keptId = sessionManager.appendMessage({ role: "user", content: "Kept turn.", timestamp: Date.now() });
-		const rendered = await renderArchive(keptId);
-		const archive = summary === undefined ? rendered : { ...rendered, summary };
-		sessionManager.appendCompaction(archive.summary, archive.shortSummary, keptId, archive.tokensBefore, {
-			details: archive.details,
-			preserveData: archive.preserveData,
-			...(withoutMethod ? {} : { method: "snapcompact" }),
-		});
-		sessionManager.appendMessage(assistant(gpt, [{ type: "text", text: "Kept reply." }]));
-		return archive;
-	}
-
-	/** A session on `model` whose requests the returned mock answers, stamped as `replyAs` when given ("mock" else). */
-	function startSession(
-		sessionManager: SessionManager,
-		model: Model,
-		options: { settings?: Settings; maxFrameDataBytes?: number; replyAs?: Model } = {},
-	): { session: AgentSession; mock: MockModel } {
-		const { replyAs } = options;
-		const mock = createMockModel({
-			handler: { content: ["ok"] },
-			...(replyAs ? { id: replyAs.id, provider: replyAs.provider } : {}),
-		});
-		const agent = new Agent({
-			initialState: {
-				model,
-				systemPrompt: ["Test"],
-				tools: [],
-				messages: sessionManager.buildSessionContext({ maxFrameDataBytes: options.maxFrameDataBytes }).messages,
-			},
-			convertToLlm,
-			streamFn: mock.stream,
-		});
-		const session = new AgentSession({
-			agent,
-			sessionManager,
-			settings: options.settings ?? Settings.isolated({ "compaction.enabled": false }),
-			modelRegistry,
-		});
-		sessions.push(session);
-		return { session, mock };
-	}
-
-	/**
-	 * The request carries the stored no-reasoning variant (`frames`, or the
-	 * entry's own when its payloads are loaded), and the original archive is
-	 * untouched. Returns the variant's frame payloads.
-	 */
-	function expectVariantSent(
-		sessionManager: SessionManager,
-		original: snapcompact.CompactionResult,
-		context: Context | undefined,
-		frames?: string[],
-	): string[] {
-		const { text, images } = requestContent(context?.messages);
-		expect(text).toContain("HISTORY");
-		expect(text).toContain(PLAIN_LEGEND);
-		expect(text).not.toContain("¶think:");
-		expect(text).not.toContain(REASONING);
-		const entry = latestCompaction(sessionManager);
-		const archive = snapcompact.getPreservedArchive(entry.preserveData)!;
-		const variant = archive.withoutThinking!;
-		expect(variant.summary).not.toContain("¶think:");
-		expect(snapcompact.archiveSourceText(variant.archive)).not.toContain(REASONING);
-		expect(images.length).toBeGreaterThan(0);
-		expect(images).toEqual(frames ?? variant.archive.frames.map(frame => frame.data));
-		expectOriginalIntact(entry, original);
-		return images;
-	}
-
-	function expectOriginalIntact(entry: CompactionEntry, original: snapcompact.CompactionResult): void {
-		const stored = snapcompact.getPreservedArchive(entry.preserveData)!;
-		const expected = snapcompact.getPreservedArchive(original.preserveData)!;
-		expect(entry.summary).toBe(original.summary);
-		expect({ ...stored, frames: stored.frames.length, withoutThinking: undefined }).toEqual({
-			...expected,
-			frames: expected.frames.length,
-			withoutThinking: undefined,
-		});
-		stored.frames.forEach((frame, index) => {
-			if (!frame.data.startsWith("blob:sha256:")) expect(frame.data).toBe(expected.frames[index]!.data);
-		});
-	}
-
-	it("sends the no-reasoning variant after a switch to Claude, and the original after a switch back", async () => {
-		const sessionManager = SessionManager.inMemory();
-		const original = await seedArchive(sessionManager);
-		const { session, mock } = startSession(sessionManager, gpt);
-
-		await session.setModel(claude);
-		await session.prompt("Continue.");
-		expectVariantSent(sessionManager, original, mock.calls[0]?.context);
-
-		await session.setModel(gpt);
-		await session.prompt("Continue again.");
-		const { text, images } = requestContent(mock.calls[1]?.context.messages);
-		expect(text).toContain("¶think:");
-		expect(text).toContain(REASONING);
-		expect(images).toEqual(snapcompact.getPreservedArchive(original.preserveData)!.frames.map(frame => frame.data));
+	it.each([
+		["Claude the no-reasoning variant", undefined, claude, VARIANT],
+		["a model without image input the archive's text", undefined, deepseek, TEXT_WITH_REASONING],
+		["Claude no reasoning under an extension's summary", EXTENSION_SUMMARY, claude, EXTENSION_VARIANT],
+		["a text-only Claude the same, as text", EXTENSION_SUMMARY, textOnlyClaude, TEXT_ONLY_EXTENSION],
+	] as const)("sends %s after a switch, then GPT the original", async (_, summary, model, expected) => {
+		const reader = await setup(gpt, summary);
+		const marker = imagedReply(reader.archive);
+		// A text-only reader gets the frames' text in their place.
+		const contains = [...(expected.contains ?? []), ...(expected.frames === "none" ? [marker] : [])];
+		await turn(reader, model, { ...expected, contains });
+		// An extension's summary carries neither the `¶think:` legend nor the frame legend.
+		const original = summary ? [REASONING] : [...NO_REASONING, FRAME_LEGEND];
+		await turn(reader, gpt, { contains: original, absent: [marker], frames: "original" });
 	});
 
 	it("sends the no-reasoning variant on resume under Claude, persisted beside the original", async () => {
-		const cwd = path.join(tempDir, "resume");
-		const sessionDir = path.join(cwd, "sessions");
-		const sessionManager = SessionManager.create(cwd, sessionDir);
-		const original = await seedArchive(sessionManager);
-		const { session, mock } = startSession(sessionManager, claude);
+		const sessionDir = harness.harnessDir().join("sessions");
+		const reader = await setup(claude, undefined, SessionManager.create(harness.harnessDir().path(), sessionDir));
+		const { images } = await turn(reader, undefined, VARIANT);
 
-		await session.prompt("Continue.");
-		const variantFrames = expectVariantSent(sessionManager, original, mock.calls[0]?.context);
-
-		// Both archives' frames persist as blob references, and a resume reads
-		// the stored variant without rendering it again.
-		await sessionManager.flush();
-		const sessionFile = sessionManager.getSessionFile()!;
+		// Both archives' frames persist as blob references, and a resume reads the stored variant without re-rendering.
+		await reader.sessionManager.flush();
+		const sessionFile = reader.sessionManager.getSessionFile()!;
 		type ArchiveSlot = { frames: { data: string }[]; withoutThinking: { archive: { frames: { data: string }[] } } };
 		type Line = {
 			type: string;
@@ -302,1024 +338,759 @@ describe("snapcompact archive read by another model", () => {
 		expect(refs.length).toBeGreaterThan(slot.frames.length);
 		expect(refs.every(data => data.startsWith("blob:sha256:"))).toBe(true);
 
-		const resumedManager = await SessionManager.open(sessionFile, sessionDir, undefined, {
-			suppressBreadcrumb: true,
-		});
+		const resumed = await SessionManager.open(sessionFile, sessionDir, undefined, { suppressBreadcrumb: true });
 		const render = vi.spyOn(snapcompact, "compact");
-		const resumed = startSession(resumedManager, claude);
-		await resumed.session.prompt("Continue.");
+		await turn({ ...reader, ...startSession(resumed, claude) }, undefined, { ...VARIANT, frames: images });
 		expect(render).not.toHaveBeenCalled();
-		expectVariantSent(resumedManager, original, resumed.mock.calls[0]?.context, variantFrames);
 	});
 
-	/**
-	 * Turns before a compaction's cut that make the journal long enough to resume from that compaction on: the cut
-	 * falls in a suffix window that starts after half the journal (session-loader.ts canReadSessionTail).
-	 */
-	function appendOlderTurns(sessionManager: SessionManager): void {
-		const older = "older turn ".repeat(6 * 1024);
-		for (let turn = 0; turn < 64; turn++) {
-			sessionManager.appendMessage({ role: "user", content: `${turn}: ${older}`, timestamp: Date.now() });
-		}
-	}
-
-	/** `sessionManager`'s file opened again, read from its newest compaction on. */
-	async function openFromCut(sessionManager: SessionManager, sessionDir: string): Promise<SessionManager> {
-		await sessionManager.flush();
-		const opened = await SessionManager.open(sessionManager.getSessionFile()!, sessionDir, new FileSessionStorage(), {
-			suppressBreadcrumb: true,
-		});
-		expect(opened.isHistoryLoaded()).toBe(false);
-		return opened;
-	}
-
-	it("reads a resumed session's branch from the cut at each Claude conversion, so its history bound still applies", async () => {
-		const cwd = path.join(tempDir, "bound");
-		const sessionDir = path.join(cwd, "sessions");
-		const sessionManager = SessionManager.create(cwd, sessionDir);
-		appendOlderTurns(sessionManager);
-		const original = await seedArchive(sessionManager);
-		// Stores the no-reasoning variant, which the resumed session reads.
-		const live = startSession(sessionManager, claude);
-		await live.session.prompt("Continue.");
-		const variantFrames = expectVariantSent(sessionManager, original, live.mock.calls[0]?.context);
-
-		const resumedManager = await openFromCut(sessionManager, sessionDir);
-		const { session } = startSession(resumedManager, gpt);
-		// The first conversion finds the archive's entry and keeps it.
-		const first = requestContent(await session.convertMessagesToLlm(session.messages, undefined, claude));
-		expect(first.text).not.toContain(REASONING);
-		expect(first.images).toEqual(variantFrames);
-		expect(resumedManager.isHistoryLoaded()).toBe(false);
-		// A later one reads the branch from the cut again, whose check refuses once the model context needs entries
-		// before the bound (as a replicated compaction can make it).
-		vi.spyOn(resumedManager, "getBranchFromCut").mockImplementation(() => {
-			throw new SessionHistoryNotLoadedError("read the branch from the cut");
-		});
-		await expect(session.convertMessagesToLlm(session.messages, undefined, claude)).rejects.toThrow(
-			SessionHistoryNotLoadedError,
-		);
-	});
-
-	it("looks up a resumed session's summary that no archive backs once, checking its history bound each time", async () => {
-		const cwd = path.join(tempDir, "bound-miss");
-		const sessionDir = path.join(cwd, "sessions");
-		const sessionManager = SessionManager.create(cwd, sessionDir);
-		appendOlderTurns(sessionManager);
-		const keptId = sessionManager.appendMessage({ role: "user", content: "Kept turn.", timestamp: Date.now() });
-		sessionManager.appendCompaction(EXTENSION_SUMMARY, "Earlier work.", keptId, 100);
-		sessionManager.appendMessage(assistant(gpt, [{ type: "text", text: "Kept reply." }]));
-
-		const resumedManager = await openFromCut(sessionManager, sessionDir);
-		const { session } = startSession(resumedManager, gpt);
-		const lookups = vi.spyOn(resumedManager.getLoadedBranch(), "findLast");
-		const boundChecks = vi.spyOn(resumedManager, "getBranchFromCut");
-		for (let call = 0; call < 3; call++) {
-			const sent = requestContent(await session.convertMessagesToLlm(session.messages, undefined, claude));
-			expect(sent.text).toContain(EXTENSION_FACT);
-		}
-		expect(lookups).toHaveBeenCalledTimes(1);
-		expect(boundChecks).toHaveBeenCalledTimes(3);
-		expect(resumedManager.isHistoryLoaded()).toBe(false);
-	});
-
-	it("gives a side request to Claude the no-reasoning view while GPT stays active", async () => {
-		const sessionManager = SessionManager.inMemory();
-		const original = await seedArchive(sessionManager);
-		const { session } = startSession(sessionManager, gpt);
+	it.each([
+		["an archive", undefined, PLAIN_LEGEND],
+		["an archive whose summary declares none", EXTENSION_SUMMARY, EXTENSION_FACT],
+	])("gives Claude side requests the no-reasoning view of %s, deciding it once", async (_, summary, kept) => {
+		const reader = await setup(gpt, summary);
+		const { session } = reader;
 		const messages = session.messages;
+		const archiveScans = vi.spyOn(snapcompact, "archiveIncludesThinking");
 
-		const forClaude = requestContent(await session.convertMessagesToLlm(messages, undefined, claude));
-		expect(forClaude.text).toContain(PLAIN_LEGEND);
-		expect(forClaude.text).not.toContain("¶think:");
-		expect(forClaude.text).not.toContain(REASONING);
+		expectText(await sideRequestText(session, claude), [kept], NO_REASONING);
+
 		// A copy: the caller's array and the live context keep the original.
 		expect(session.messages).toBe(messages);
-		expect(requestContent(await session.convertMessagesToLlm(messages)).text).toContain(REASONING);
-		expectOriginalIntact(latestCompaction(sessionManager), original);
+		expect(await sideRequestText(session)).toContain(REASONING);
+		expectOriginalIntact(reader);
+		// Later side requests read the same view without scanning the archive's text again.
+		const firstScans = archiveScans.mock.calls.length;
+		for (let call = 0; call < 3; call++) expect(await sideRequestText(session, claude)).not.toContain(REASONING);
+		expect(archiveScans).toHaveBeenCalledTimes(firstScans);
+	});
+
+	it("looks up a summary no archive backs once per branch, not once per side request", async () => {
+		const sessionManager = SessionManager.inMemory();
+		const keptId = sessionManager.appendMessage({ role: "user", content: "Kept turn.", timestamp: Date.now() });
+		sessionManager.appendCompaction(EXTENSION_SUMMARY, "Earlier work.", keptId, 100);
+		const { session } = startSession(sessionManager, gpt);
+		const lookupVisits = countArchiveLookupVisits(sessionManager.getBranchView());
+		expect(await sideRequestText(session, claude)).toContain(EXTENSION_FACT);
+		const first = lookupVisits();
+		expect(first).toBeGreaterThan(0);
+		for (let call = 0; call < 2; call++) expect(await sideRequestText(session, claude)).toContain(EXTENSION_FACT);
+		expect(lookupVisits()).toBe(first);
+	});
+
+	it("visits only the branch's compactions to find the archive behind a summary, however long the branch", async () => {
+		const lookupVisits = async (turns: number) => {
+			const sessionManager = SessionManager.inMemory();
+			const keptId = sessionManager.appendMessage({ role: "user", content: "Kept turn.", timestamp: Date.now() });
+			sessionManager.appendCompaction("Archived onto frames.", undefined, keptId, 40_000, {
+				method: "snapcompact",
+				preserveData: frameArchive("ARCHIVED-MARKER"),
+			});
+			for (let turn = 0; turn < turns; turn++) {
+				sessionManager.appendMessage({ role: "user", content: `request ${turn}`, timestamp: Date.now() });
+				sessionManager.appendMessage(gptReply([{ type: "text", text: `answer ${turn}` }]));
+			}
+			const { session } = startSession(sessionManager, gpt);
+			const branch = sessionManager.getLoadedBranch();
+			const visits = countArchiveLookupVisits(branch);
+			expect(await textRead(session, liveSummary(session))).toContain("ARCHIVED-MARKER");
+			expect(sessionManager.getLoadedBranch()).toBe(branch);
+			return visits();
+		};
+
+		expect({ short: await lookupVisits(100), long: await lookupVisits(1_000) }).toEqual({ short: 1, long: 1 });
+	});
+
+	it("finds an archive a patch added to a summary's compaction after a lookup found none", async () => {
+		const sessionManager = SessionManager.inMemory();
+		const keptId = sessionManager.appendMessage({ role: "user", content: "Kept turn.", timestamp: Date.now() });
+		const compactionId = sessionManager.appendCompaction("Archived onto frames.", undefined, keptId, 40_000, {
+			method: "snapcompact",
+		});
+		sessionManager.appendMessage(gptReply([{ type: "text", text: "Kept reply." }]));
+		const { session } = startSession(sessionManager, gpt);
+		const summary = liveSummary(session);
+		expect(await textRead(session, summary)).not.toContain("PATCHED-MARKER");
+
+		await sessionManager.patchEntries([
+			{ entryId: compactionId, entry: { preserveData: frameArchive("PATCHED-MARKER") } },
+		]);
+
+		expect(await textRead(session, summary)).toContain("PATCHED-MARKER");
+	});
+
+	it("drops the archive it found once the branch moves off that compaction", async () => {
+		const sessionManager = SessionManager.inMemory();
+		const keptId = sessionManager.appendMessage({ role: "user", content: "Kept turn.", timestamp: Date.now() });
+		sessionManager.appendCompaction("Archived onto frames.", undefined, keptId, 40_000, {
+			method: "snapcompact",
+			preserveData: frameArchive("LEFT-MARKER"),
+		});
+		sessionManager.appendMessage(gptReply([{ type: "text", text: "Kept reply." }]));
+		const { session } = startSession(sessionManager, gpt);
+		const summary = liveSummary(session);
+		expect(await textRead(session, summary)).toContain("LEFT-MARKER");
+
+		sessionManager.branch(keptId);
+		sessionManager.appendMessage({ role: "user", content: "Another direction.", timestamp: Date.now() });
+
+		expect(sessionManager.getLoadedBranch().some(entry => entry.type === "compaction")).toBe(false);
+		expect(await textRead(session, summary)).not.toContain("LEFT-MARKER");
+	});
+
+	it("reads a summary's own compaction once a newer one with its text and time joins the branch", async () => {
+		const sessionManager = SessionManager.inMemory();
+		// Both compactions get one timestamp and one text, the summary's; only the entry it was made from is its own.
+		const at = new Date();
+		const compactAt = (keptId: string, marker: string) => {
+			setSystemTime(at);
+			try {
+				return sessionManager.appendCompaction("Archived onto frames.", undefined, keptId, 40_000, {
+					method: "snapcompact",
+					preserveData: frameArchive(marker),
+				});
+			} finally {
+				setSystemTime();
+			}
+		};
+		compactAt(sessionManager.appendMessage({ role: "user", content: "Kept turn.", timestamp: Date.now() }), "OLDER");
+		sessionManager.appendMessage(gptReply([{ type: "text", text: "Kept reply." }]));
+		const { session } = startSession(sessionManager, gpt);
+		const summary = liveSummary(session);
+		expect(await textRead(session, summary)).toContain("OLDER");
+
+		const newer = compactAt(
+			sessionManager.appendMessage({ role: "user", content: "Next turn.", timestamp: Date.now() }),
+			"NEWER",
+		);
+
+		const matching = sessionManager
+			.getLoadedBranch()
+			.findLast(
+				entry =>
+					entry.type === "compaction" &&
+					entry.summary === summary.summary &&
+					new Date(entry.timestamp).getTime() === summary.timestamp,
+			);
+		expect(matching?.id).toBe(newer);
+		const text = await textRead(session, summary);
+		expect(text).toContain("OLDER");
+		expect(text).not.toContain("NEWER");
+	});
+
+	it.each([
+		["the text in place of its frames", deepseek],
+		["the no-reasoning view", claude],
+		["the frames in its own shape", gemini],
+	] as const)("gives a reader %s of an archive a patch replaced after it read the one before", async (_, model) => {
+		const sessionManager = SessionManager.inMemory();
+		const keptId = sessionManager.appendMessage({ role: "user", content: "Kept turn.", timestamp: Date.now() });
+		const first = await renderArchive("FIRST-SOURCE", gpt);
+		const compactionId = sessionManager.appendCompaction(
+			first.summary,
+			first.shortSummary,
+			keptId,
+			first.tokensBefore,
+			{ details: first.details, preserveData: first.preserveData, method: "snapcompact" },
+		);
+		sessionManager.appendMessage(gptReply([{ type: "text", text: "Kept reply." }]));
+		const { session } = startSession(sessionManager, gpt);
+		const summary = liveSummary(session);
+		expect(await textRead(session, summary, model)).toContain("FIRST-SOURCE");
+
+		const second = await renderArchive("SECOND-SOURCE", gpt);
+		await sessionManager.patchEntries([{ entryId: compactionId, entry: { preserveData: second.preserveData } }]);
+
+		expectText(await textRead(session, summary, model), ["SECOND-SOURCE"], ["FIRST-SOURCE"]);
+	});
+
+	it.each([
+		["variant", (frame: snapcompact.Frame): object => ({ ...frame, variant: "metadata-test" })],
+		["lineRepeat", (frame: snapcompact.Frame): object => ({ ...frame, lineRepeat: 7 })],
+		["columns", (frame: snapcompact.Frame): object => ({ ...frame, columns: 9 })],
+		["stopwordDim", (frame: snapcompact.Frame): object => ({ ...frame, stopwordDim: !(frame.stopwordDim ?? false) })],
+	] as const)(
+		"decides again how a reader of another shape reads frames whose %s a patch changed",
+		async (_, change) => {
+			const { session, sessionManager, compactionId, summary } = archivedSession(
+				await renderArchive("GEMINI-SOURCE", gemini, false),
+			);
+			await textRead(session, summary, gemini);
+			const renders = countRenders();
+			const slot = archiveSlot(sessionManager, compactionId) as unknown as snapcompact.Archive;
+			await sessionManager.patchEntries([
+				{
+					entryId: compactionId,
+					entry: { preserveData: { [snapcompact.PRESERVE_KEY]: { ...slot, frames: slot.frames.map(change) } } },
+				},
+			]);
+
+			await textRead(session, summary, gemini);
+
+			// Frames no longer drawn in the reader's shape are drawn again in it.
+			expect(renders()).toBe(1);
+		},
+	);
+
+	it.each([
+		["replaced", true],
+		["removed", false],
+	] as const)("gives Claude the archive's stored no-reasoning view after a patch %s it", async (_, replace) => {
+		const other = await renderArchive("OTHER-SOURCE", claude, false);
+		const { session, sessionManager, compactionId, summary } = archivedSession(
+			await renderArchive("FIRST-SOURCE", gpt),
+		);
+		expectText(await textRead(session, summary, claude), ["FIRST-SOURCE"], NO_REASONING);
+		const { withoutThinking, ...archive } = archiveSlot(sessionManager, compactionId);
+		expect(withoutThinking).toBeDefined();
+		const renders = countRenders();
+		const otherVariant = { summary: other.summary, archive: other.preserveData![snapcompact.PRESERVE_KEY] };
+		await sessionManager.patchEntries([
+			{
+				entryId: compactionId,
+				entry: {
+					preserveData: {
+						[snapcompact.PRESERVE_KEY]: replace ? { ...archive, withoutThinking: otherVariant } : archive,
+					},
+				},
+			},
+		]);
+
+		const text = await textRead(session, summary, claude);
+
+		if (replace) {
+			expectText(text, ["OTHER-SOURCE"], [...NO_REASONING, "FIRST-SOURCE"]);
+			expect(renders()).toBe(0);
+		} else {
+			expectText(text, ["FIRST-SOURCE"], NO_REASONING);
+			expect(renders()).toBe(1);
+		}
+	});
+
+	it("keeps the no-reasoning view it stored beside an archive: the next read renders nothing", async () => {
+		const { session, summary } = archivedSession(await renderArchive("FIRST-SOURCE", gpt));
+		const renders = countRenders();
+		const read = await textRead(session, summary, claude);
+		expect(renders()).toBe(1);
+
+		expect(await textRead(session, summary, claude)).toBe(read);
+		expect(renders()).toBe(1);
+	});
+
+	it("keeps an archive's views across a prune and a patch of another entry", async () => {
+		const { session, sessionManager, summary } = archivedSession(await renderArchive("FIRST-SOURCE", gpt));
+		const renders = countRenders();
+		const read = await textRead(session, summary, claude);
+		const reply = sessionManager.appendMessage(gptReply([{ type: "text", text: "Another reply." }]));
+		sessionManager.notifyPruned([{ entryId: reply }]);
+		await sessionManager.patchEntries([{ entryId: reply, message: { continued: true } }]);
+
+		expect(await textRead(session, summary, claude)).toBe(read);
+		expect(renders()).toBe(1);
+	});
+
+	it("stores no no-reasoning view beside an archive a patch put in place while the view rendered, and reads the new one", async () => {
+		const second = await renderArchive("SECOND-SOURCE", gpt);
+		const { session, sessionManager, compactionId, summary } = archivedSession(
+			await renderArchive("FIRST-SOURCE", gpt),
+		);
+		// The first render, the no-reasoning view of the first archive, waits until the patch below has landed.
+		const compact = snapcompact.compact;
+		const rendering = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		let renders = 0;
+		vi.spyOn(snapcompact, "compact").mockImplementation(async (...args) => {
+			if (renders++ === 0) {
+				rendering.resolve();
+				await release.promise;
+			}
+			return compact(...args);
+		});
+
+		const pending = textRead(session, summary, claude);
+		await rendering.promise;
+		await sessionManager.patchEntries([{ entryId: compactionId, entry: { preserveData: second.preserveData } }]);
+		release.resolve();
+
+		expectText(await pending, ["SECOND-SOURCE"], [...NO_REASONING, "FIRST-SOURCE"]);
+		const variant = storedArchive(sessionManager).archive.withoutThinking;
+		expect(variant ? snapcompact.archiveSourceText(variant.archive) : "").not.toContain("FIRST-SOURCE");
+		expectText(await textRead(session, summary, claude), ["SECOND-SOURCE"], [...NO_REASONING, "FIRST-SOURCE"]);
+	});
+
+	it.each([
+		["as the flush starts", false],
+		["once the flush has yielded", true],
+	] as const)(
+		"reads the archive a patch put in place %s, while the no-reasoning view it rendered was being stored",
+		async (_, yielded) => {
+			const second = await renderArchive("SECOND-SOURCE", gpt);
+			const { session, sessionManager, compactionId, summary } = archivedSession(
+				await renderArchive("FIRST-SOURCE", gpt),
+			);
+			// The write of the stored view flushes once the view is set; the other patch lands during that flush,
+			// before the write's call returns or after.
+			const flush = sessionManager.flush.bind(sessionManager);
+			let replaced = false;
+			vi.spyOn(sessionManager, "flush").mockImplementation(async () => {
+				if (!replaced && archiveSlot(sessionManager, compactionId).withoutThinking) {
+					replaced = true;
+					if (yielded) await Promise.resolve();
+					await sessionManager.patchEntries([
+						{ entryId: compactionId, entry: { preserveData: second.preserveData } },
+					]);
+				}
+				return flush();
+			});
+
+			expectText(await textRead(session, summary, claude), ["SECOND-SOURCE"], [...NO_REASONING, "FIRST-SOURCE"]);
+			expect(replaced).toBe(true);
+			const variant = storedArchive(sessionManager).archive.withoutThinking;
+			expect(variant ? snapcompact.archiveSourceText(variant.archive) : "").not.toContain("FIRST-SOURCE");
+		},
+	);
+
+	it("leaves a re-drawn view settled before a frame was written in place out of a synchronous count", async () => {
+		const sessionManager = SessionManager.inMemory();
+		const compactionId = appendArchive(sessionManager, await renderArchive("FIRST-SOURCE", gpt));
+		const messages = sessionManager.buildSessionContext().messages;
+		const summary = messages.find(message => message.role === "compactionSummary");
+		if (summary?.role !== "compactionSummary") throw new Error("Expected a compaction summary");
+		const agent = new Agent({ initialState: { model: gpt, systemPrompt: [], tools: [], messages } });
+		const maintenance = new SessionMaintenance({
+			agent,
+			settings: Settings.isolated(),
+			model: () => gpt,
+			messages: () => agent.state.messages,
+			nonMessageTokenSource: () => ({}),
+			sessionManager,
+			buildDisplaySessionContext: (model: Model = gpt) => sessionManager.buildSessionContext({ model }),
+			getContextUsage: () => undefined,
+			getContextAnswer: () => undefined,
+		} as unknown as SessionMaintenanceHost);
+		// Re-drawn in Gemini's frame shape, and settled for synchronous counts.
+		await maintenance.messagesForModel([summary], gemini);
+		const counts = vi.spyOn(Tokenizer.prototype, "countMessages");
+		const countedSummary = () =>
+			counts.mock.calls.flatMap(([counted]) => counted).findLast(message => message.role === "compactionSummary");
+		maintenance.contextFitsModel(gemini);
+		expect(countedSummary()).not.toBe(summary);
+		counts.mockClear();
+
+		sessionManager.updateEntryBody(compactionId, entry => {
+			if (entry.type !== "compaction") throw new Error("Expected the compaction");
+			(entry.preserveData![snapcompact.PRESERVE_KEY] as snapcompact.Archive).frames[0]!.data = "ZmFrZQ==";
+		});
+		maintenance.contextFitsModel(gemini);
+
+		expect(countedSummary()).toBe(summary);
+		const renders = countRenders();
+		await maintenance.messagesForModel([summary], gemini);
+		expect(renders()).toBe(1);
+	});
+
+	it("keeps Claude on a legendless summary's own archive once a newer one with reasoning, its text and time follows", async () => {
+		const sessionManager = SessionManager.inMemory();
+		const older = await renderArchive("OLDER-SOURCE", claude, false);
+		const newer = await renderArchive("NEWER-SOURCE", claude);
+		// Both compactions get one timestamp and the extension's summary; only the first is the live summary's own.
+		const at = new Date();
+		const compactAt = (keptId: string, preserveData: Record<string, unknown> | undefined) => {
+			setSystemTime(at);
+			try {
+				sessionManager.appendCompaction(EXTENSION_SUMMARY, "Earlier work.", keptId, 100_000, {
+					preserveData,
+					method: "snapcompact",
+				});
+			} finally {
+				setSystemTime();
+			}
+		};
+		compactAt(
+			sessionManager.appendMessage({ role: "user", content: "Kept turn.", timestamp: Date.now() }),
+			older.preserveData,
+		);
+		sessionManager.appendMessage(gptReply([{ type: "text", text: "Kept reply." }]));
+		const { session } = startSession(sessionManager, gpt);
+		const summary = liveSummary(session);
+		const own = await textRead(session, summary, claude);
+		expect(own).toContain("OLDER-SOURCE");
+
+		compactAt(
+			sessionManager.appendMessage({ role: "user", content: "Next turn.", timestamp: Date.now() }),
+			newer.preserveData,
+		);
+
+		expect(await textRead(session, summary, claude)).toBe(own);
+		expectText(own, [], [...NO_REASONING, "NEWER-SOURCE"]);
+	});
+
+	it("sends the archive a patch adds to the summary's compaction during a tool loop at the loop's next model call", async () => {
+		const sessionManager = SessionManager.inMemory();
+		const keptId = sessionManager.appendMessage({ role: "user", content: "Kept turn.", timestamp: Date.now() });
+		const compactionId = sessionManager.appendCompaction("Archived onto frames.", undefined, keptId, 40_000, {
+			method: "snapcompact",
+		});
+		sessionManager.appendMessage(gptReply([{ type: "text", text: "Kept reply." }]));
+		const { session, mock } = startSession(sessionManager, deepseek);
+		const sent: string[] = [];
+		let patched: Promise<void> | undefined;
+		mock.push(context => {
+			sent.push(requestContent(context.messages).text);
+			patched = sessionManager.patchEntries([
+				{ entryId: compactionId, entry: { preserveData: frameArchive("LOOP-MARKER") } },
+			]);
+			return { content: [{ type: "toolCall" as const, name: "missing_tool", arguments: {} }] };
+		});
+		mock.push(context => {
+			sent.push(requestContent(context.messages).text);
+			return { content: ["done"] };
+		});
+
+		await session.prompt("Continue.");
+		await patched;
+
+		expect(sent).toHaveLength(2);
+		expect(sent[0]).not.toContain("LOOP-MARKER");
+		expect(sent[1]).toContain("LOOP-MARKER");
 	});
 
 	it("sends text without reasoning and no frames when the variant cannot be rendered", async () => {
-		const sessionManager = SessionManager.inMemory();
-		const original = await seedArchive(sessionManager);
-		const { session, mock } = startSession(sessionManager, gpt);
+		const reader = await setup(gpt);
 		vi.spyOn(snapcompact, "compact").mockRejectedValue(new Error("renderer unavailable"));
 
-		await session.setModel(claude);
-		await session.prompt("Continue.");
-
-		const { text, images } = requestContent(mock.calls[0]?.context.messages);
-		expect(text).toContain("HISTORY");
-		expect(text).toContain(PLAIN_LEGEND);
-		expect(text).not.toContain("¶think:");
-		expect(text).not.toContain(REASONING);
+		const { text } = await turn(reader, claude, { ...VARIANT, frames: "none" });
 		expect(text).toContain("reply 39");
-		expect(images).toEqual([]);
-		const entry = latestCompaction(sessionManager);
-		expect(snapcompact.getPreservedArchive(entry.preserveData)?.withoutThinking).toBeUndefined();
-		expectOriginalIntact(entry, original);
+		expect(storedArchive(reader.sessionManager).archive.withoutThinking).toBeUndefined();
 	});
 
 	it("checks only messages appended since the previous model call of a tool loop", async () => {
-		const sessionManager = SessionManager.inMemory();
-		const original = await seedArchive(sessionManager);
-		const { session, mock } = startSession(sessionManager, claude);
+		const reader = await setup(claude);
 		const summaryChecks = vi.spyOn(snapcompact, "summaryIncludesThinking");
 		const checksAtCall: number[] = [];
 		for (let call = 0; call < 4; call++) {
-			mock.push(() => {
+			reader.mock.push(() => {
 				checksAtCall.push(summaryChecks.mock.calls.length);
-				return call < 3
-					? { content: [{ type: "toolCall", name: "missing_tool", arguments: {} }] }
-					: { content: ["done"] };
+				const toolCall = { type: "toolCall" as const, name: "missing_tool", arguments: {} };
+				return { content: call < 3 ? [toolCall] : ["done"] };
 			});
 		}
 
-		await session.prompt("Continue.");
+		await turn(reader, undefined, VARIANT);
 
 		expect(checksAtCall).toHaveLength(4);
-		// The swap replaces the agent's message list once, which the next call
-		// checks in full; after that only the appended tool turns are visited.
+		// The swap replaces the message list once, which the next call checks in full; then only appended turns are.
 		expect(checksAtCall[3]).toBe(checksAtCall[2]);
-		expectVariantSent(sessionManager, original, mock.calls[3]?.context);
 	});
 
-	it("sends a model without image input the archive's text in place of its frames, and frames after a switch back", async () => {
-		const sessionManager = SessionManager.inMemory();
-		const original = await seedArchive(sessionManager);
-		const archive = snapcompact.getPreservedArchive(original.preserveData)!;
-		const marker = imagedReply(archive);
-		const { session, mock } = startSession(sessionManager, gpt);
+	it.each([
+		["a model that reads another frame shape best", gpt, gemini],
+		// Equal 192x192 grids at another edge, read after a cached scan by the same model id configured differently.
+		[
+			"the same model configured to read another frame shape",
+			{ ...gpt, snapcompactShape: { variant: "6x6u-bw", frameSize: 1152 } },
+			{ ...gpt, snapcompactShape: { variant: "8x8u-bw", frameSize: 1536 } },
+		],
+	] as const)(
+		"re-renders the archive for %s, and sends the original frames after a switch back",
+		async (_, archiveModel, model) => {
+			const reader = await setup(archiveModel, undefined, undefined, archiveModel);
+			const edge = snapcompact.resolveShape(model).frameSize;
+			expect(edge).not.toBe(snapcompact.resolveShape(archiveModel).frameSize);
+			// PNG IHDR width: the frame edge (a frame's height stops at its last grid row).
+			const expectEdge = (images: string[]) => {
+				expect(images.length).toBeGreaterThan(0);
+				expect(images.map(data => Buffer.from(data, "base64").readUInt32BE(16))).toEqual(images.map(() => edge));
+			};
+			// The compacting model's own scan of the live context is cached first.
+			await turn(reader, undefined, { contains: [REASONING], frames: "original" });
 
-		await session.setModel(deepseek);
-		await session.prompt("Continue.");
-		const textOnly = requestContent(mock.calls[0]?.context.messages);
-		expect(textOnly.images).toEqual([]);
-		expect(textOnly.text).toContain("HISTORY");
-		expect(textOnly.text).toContain(marker);
-		expect(textOnly.text).not.toContain(FRAME_LEGEND);
-		// DeepSeek may read reasoning: the archive keeps it.
-		expect(textOnly.text).toContain(REASONING);
-		expectOriginalIntact(latestCompaction(sessionManager), original);
+			// The switch itself swaps the re-rendered frames into the live context, before any call.
+			await reader.session.setModel(model);
+			expectEdge(requestContent(convertToLlm(reader.session.agent.state.messages)).images);
+			await reader.session.prompt("Continue.");
+			const { text, images } = requestContent(reader.mock.calls.at(-1)?.context.messages);
+			expectText(text, ["¶think:", REASONING]);
+			expectEdge(images);
+			expectOriginalIntact(reader);
 
-		await session.setModel(gpt);
-		await session.prompt("Continue again.");
-		const vision = requestContent(mock.calls[1]?.context.messages);
-		expect(vision.images).toEqual(archive.frames.map(frame => frame.data));
-		expect(vision.text).toContain(FRAME_LEGEND);
-		expect(vision.text).not.toContain(marker);
+			await turn(reader, archiveModel, { contains: [REASONING], frames: "original" });
+		},
+	);
+
+	it("keeps reasoning from an alias that newly points at Claude after a side request warmed it under GPT", async () => {
+		const reader = await setup(gpt);
+		const alias: Model = {
+			...getBundledModel("openrouter", "anthropic/claude-opus-4.6")!,
+			id: "alias",
+			snapcompactShape: { variant: "8on22-bw", frameSize: 1024 },
+		};
+
+		expect(await sideRequestText(reader.session, { ...alias, requestModelId: "openai/gpt-5.4" })).toContain(
+			REASONING,
+		);
+		const forClaude = await sideRequestText(reader.session, {
+			...alias,
+			requestModelId: "anthropic/claude-opus-4.6",
+		});
+		expectText(forClaude, [], NO_REASONING);
 	});
+
+	it.each([
+		["no installed font covers it", (capacity: number) => "abcd0123\u0378".repeat(4 * capacity)],
+		[
+			"its frames would hold the glyphs no font covers",
+			(capacity: number) =>
+				`${"abcd0123".repeat((35 * capacity) / 8)}${"\u0378".repeat(capacity / 2)}${"abcd0123".repeat(capacity / 8)}`,
+		],
+	])(
+		"sends a model that reads another frame shape the archive as text within its window share when %s",
+		async (_, source) => {
+			const reader = await setup(gpt);
+			// Two frames of this shape fit the archive share (0.6 of the compaction threshold, less the text edges) of
+			// either window, so both readers share one render, and the smaller reads after the larger warmed it.
+			const reader43k: Model = {
+				...gemini,
+				snapcompactShape: { variant: "8on22-bw", frameSize: 1024 },
+				contextWindow: 43_000,
+			};
+			// The source as kept where an installed font covered it, so the frames were drawn there.
+			const text = source(snapcompact.geometry(snapcompact.resolveShape(reader43k)).capacity);
+			const entry = reader.sessionManager.getBranch().findLast(entry => entry.type === "compaction");
+			if (entry?.type !== "compaction") throw new Error("Expected a compaction entry");
+			(entry.preserveData![snapcompact.PRESERVE_KEY] as snapcompact.Archive).text = text;
+			const read = async (model: Model) =>
+				requestContent(await reader.session.convertMessagesToLlm(reader.session.messages, undefined, model));
+
+			const warmed = await read({ ...reader43k, contextWindow: 50_000 });
+			const { text: sent, images } = await read(reader43k);
+			expect([...warmed.images, ...images]).toEqual([]);
+			expect(sent).toContain(OMITTED);
+			expect(sent.length).toBeLessThan(warmed.text.length);
+			expect(reader.session.agent.tokenizer.countTokens(sent)).toBeLessThan(43_000 * 0.6);
+			expect(storedArchive(reader.sessionManager).archive.text).toBe(text);
+		},
+	);
 
 	it("keeps both ends of an archive's text that would crowd a small window, and all of it in a large one", async () => {
-		const sessionManager = SessionManager.inMemory();
-		const original = await seedArchive(sessionManager);
-		const archive = snapcompact.getPreservedArchive(original.preserveData)!;
-		const smallWindow = 20_000;
-		const small: Model = { ...deepseek, contextWindow: smallWindow };
-		const { session, mock } = startSession(sessionManager, small);
+		const reader = await setup({ ...deepseek, contextWindow: 20_000 });
 
-		await session.prompt("Continue.");
-		const { text, images } = requestContent(mock.calls[0]?.context.messages);
-		expect(images).toEqual([]);
-		expect(text).toContain("turn 0:");
-		expect(text).toContain("reply 39:");
-		expect(text).toContain("middle history omitted above");
+		const { text } = await turn(reader, undefined, { contains: ["turn 0:", "reply 39:", OMITTED], frames: "none" });
 		// The archive takes at most its share of the window (0.6 of the compaction threshold).
-		const summaryTokens = session.agent.tokenizer.countTokens(text);
-		expect(summaryTokens).toBeLessThan(smallWindow * 0.6);
-		expect(text.length).toBeLessThan(archive.text!.length);
+		expect(reader.session.agent.tokenizer.countTokens(text)).toBeLessThan(20_000 * 0.6);
+		expect(text.length).toBeLessThan(reader.archive.text!.length);
 
-		await session.setModel(deepseek);
-		await session.prompt("Continue again.");
-		const large = requestContent(mock.calls[1]?.context.messages);
-		expect(large.text).toContain(imagedReply(archive));
-		expect(large.text).not.toContain("middle history omitted above");
+		await turn(reader, deepseek, { contains: [imagedReply(reader.archive)], absent: [OMITTED], frames: "none" });
 	});
 
-	// An extension or custom template may write its own summary over a snapcompact archive, without
-	// the `¶think:` legend, while the archive's kept source still carries GPT's reasoning. The fact it
-	// alone holds must survive the swap.
-	const EXTENSION_FACT = "deployment is paused";
-	const EXTENSION_SUMMARY = `Earlier work, summarized by an extension: ${EXTENSION_FACT}.`;
+	it.each([
+		// Already in the shape DeepSeek would read: text still wins over keeping the frames.
+		["GPT", gpt, true],
+		// Drawn at Claude's 1932px, not the shape DeepSeek would read: text still wins over a re-render.
+		["Claude Opus 5.5", claude, false],
+	] as const)(
+		"sends DeepSeek V4.1 Flash the archive's text in place of its frames after %s, and the user's image as an image",
+		async (_, archiveModel, sameShape) => {
+			const edge = snapcompact.resolveShape(deepseekFlash).frameSize;
+			expect(snapcompact.resolveShape(archiveModel).frameSize === edge).toBe(sameShape);
+			const reader = await setup(archiveModel, undefined, undefined, archiveModel);
 
-	it("sends Claude no reasoning from an archive whose summary declares none, keeping that summary", async () => {
+			await reader.session.setModel(deepseekFlash);
+			await reader.session.prompt("What is in this image?", { images: [IMAGE] });
+			const sent = reader.mock.calls.at(-1)?.context.messages ?? [];
+			const { text, images } = requestContent(sent);
+			// The image the user attached, in the user's own turn; no archive frames beside it.
+			expect(images).toHaveLength(1);
+			expect(requestContent(sent.slice(-1)).images).toEqual(images);
+			expectText(text, [...TEXT_WITH_REASONING.contains!, imagedReply(reader.archive)], TEXT_WITH_REASONING.absent);
+			expectOriginalIntact(reader);
+		},
+	);
+
+	// Written before `Archive.text` (or by an extension): its middle exists only as frames, or not at all.
+	const framesOnly = (archive: snapcompact.Archive) => delete archive.text;
+	const edgesOnly = (archive: snapcompact.Archive) => {
+		delete archive.text;
+		archive.frames = [];
+		archive.textHead = "edge line of archived history\n".repeat(4_000);
+	};
+	const smallFlash: Model = { ...deepseekFlash, contextWindow: 20_000 };
+	it.each([
+		["its frames to the image profile, then text to the text-only one", framesOnly, [deepseekFlash, textOnlyFlash]],
+		["text to the text-only profile, then its frames to the image one", framesOnly, [textOnlyFlash, deepseekFlash]],
+		["text within a small window's share when it has no frames either", edgesOnly, [smallFlash]],
+	] as const)("sends DeepSeek V4.1 Flash an archive with no kept source text: %s", async (_, legacy, models) => {
 		const sessionManager = SessionManager.inMemory();
-		const original = await seedArchive(sessionManager, { summary: EXTENSION_SUMMARY });
-		const { session, mock } = startSession(sessionManager, gpt);
+		const { archive } = await seedArchive(sessionManager);
+		const entry = sessionManager.getBranch().findLast(entry => entry.type === "compaction");
+		const stored = entry?.type === "compaction" ? entry.preserveData?.[snapcompact.PRESERVE_KEY] : undefined;
+		if (!stored) throw new Error("Expected a stored snapcompact archive");
+		legacy(stored as snapcompact.Archive);
+		const { session, mock } = startSession(sessionManager, models[0]);
 
-		await session.setModel(claude);
-		await session.prompt("Continue.");
-		const { text, images } = requestContent(mock.calls[0]?.context.messages);
-		expect(text).toContain(EXTENSION_FACT);
-		expect(text).not.toContain("¶think:");
-		expect(text).not.toContain(REASONING);
-		const entry = latestCompaction(sessionManager);
-		const variant = snapcompact.getPreservedArchive(entry.preserveData)!.withoutThinking!;
-		expect(snapcompact.archiveSourceText(variant.archive)).not.toContain(REASONING);
-		expect(images.length).toBeGreaterThan(0);
-		expect(images).toEqual(variant.archive.frames.map(frame => frame.data));
-		expectOriginalIntact(entry, original);
-	});
-
-	it("sends a model without image input that refuses quoted reasoning no reasoning from an archive whose summary declares none", async () => {
-		const sessionManager = SessionManager.inMemory();
-		const original = await seedArchive(sessionManager, { summary: EXTENSION_SUMMARY });
-		const archive = snapcompact.getPreservedArchive(original.preserveData)!;
-		const textOnlyClaude: Model = { ...claude, input: ["text"] };
-		const { session, mock } = startSession(sessionManager, textOnlyClaude);
-
-		await session.prompt("Continue.");
-		const { text, images } = requestContent(mock.calls[0]?.context.messages);
-		expect(images).toEqual([]);
-		expect(text).toContain(imagedReply(archive));
-		expect(text).toContain(EXTENSION_FACT);
-		expect(text).not.toContain("¶think:");
-		expect(text).not.toContain(REASONING);
-		expectOriginalIntact(latestCompaction(sessionManager), original);
-	});
-
-	it("gives side requests to Claude no reasoning from an archive whose summary declares none, deciding it once", async () => {
-		const sessionManager = SessionManager.inMemory();
-		await seedArchive(sessionManager, { summary: EXTENSION_SUMMARY });
-		const { session } = startSession(sessionManager, gpt);
-		const archiveScans = vi.spyOn(snapcompact, "archiveIncludesThinking");
-		const forClaude = requestContent(await session.convertMessagesToLlm(session.messages, undefined, claude));
-		expect(forClaude.text).toContain(EXTENSION_FACT);
-		expect(forClaude.text).not.toContain(REASONING);
-		expect(requestContent(await session.convertMessagesToLlm(session.messages)).text).toContain(REASONING);
-		// Each side request reads the same view without scanning the archive's text again.
-		const firstScans = archiveScans.mock.calls.length;
-		for (let call = 0; call < 3; call++) {
-			const again = requestContent(await session.convertMessagesToLlm(session.messages, undefined, claude));
-			expect(again.text).not.toContain(REASONING);
+		for (const model of models) {
+			await session.setModel(model);
+			await session.prompt("Continue.");
+			const { text, images } = requestContent(mock.calls.at(-1)?.context.messages);
+			if (model.input.includes("image") && legacy === framesOnly) {
+				expect(images).toEqual(archive.frames.map(frame => frame.data));
+				expect(text).toContain(FRAME_LEGEND);
+			} else {
+				expect(images).toEqual([]);
+				expect(text).not.toContain(FRAME_LEGEND);
+				// The archive takes at most its share of the window (0.6 of the compaction threshold).
+				expect(session.agent.tokenizer.countTokens(text)).toBeLessThan((model.contextWindow ?? 0) * 0.6);
+			}
 		}
-		expect(archiveScans).toHaveBeenCalledTimes(firstScans);
+	});
 
-		// A summary no archive backs is looked up once per branch, not once per request.
-		const plain = SessionManager.inMemory();
-		const keptId = plain.appendMessage({ role: "user", content: "Kept turn.", timestamp: Date.now() });
-		const compactionId = plain.appendCompaction(EXTENSION_SUMMARY, "Earlier work.", keptId, 100);
+	it("judges DeepSeek V4.1 Flash's first pass after a resume against the archive text it reads", async () => {
+		const sessionManager = SessionManager.inMemory();
+		await seedArchive(sessionManager);
+		sessionManager.appendMessage({ role: "user", content: "A newer task. ".repeat(100), timestamp: Date.now() });
+		sessionManager.appendMessage(gptReply([{ type: "text", text: "New task done." }]));
+		sessionManager.appendMessage({ role: "user", content: "Current turn.", timestamp: Date.now() });
+		// No model call yet, so the live summary still carries GPT's frames.
+		const { session } = startSession(sessionManager, deepseekFlash, {
+			"compaction.keepRecentTokens": 1,
+			"compaction.thresholdTokens": 60_000,
+		});
+
+		await session.compact(undefined, { mode: "snapcompact" });
+		expect(sessionManager.getBranch().filter(entry => entry.type === "compaction")).toHaveLength(2);
+	});
+
+	it.each([
+		// One frame in front of ~33,000 tokens of kept source: the text DeepSeek reads costs more than the frame.
+		{ side: "compacts first once", frameCount: 1, lines: 6_000, atRequest: { attempts: 1, compactions: 2 } },
+		// Four frames in front of ~1,100 tokens: the text costs less than the frames.
+		{ side: "does not compact first until", frameCount: 4, lines: 200, atRequest: { attempts: 0, compactions: 1 } },
+	])(
+		"$side the archive text DeepSeek V4.1 Flash reads after a resume crosses the trigger",
+		async ({ frameCount, lines, atRequest }) => {
+			const sessionManager = SessionManager.inMemory();
+			const keptId = sessionManager.appendMessage({ role: "user", content: "Kept turn.", timestamp: Date.now() });
+			const text = "archived history line\n".repeat(lines);
+			const frame = { data: "ZmFrZQ==", mimeType: "image/png", cols: 4, rows: 2, chars: 8 };
+			sessionManager.appendCompaction("Archived onto frames.", undefined, keptId, 40_000, {
+				method: "snapcompact",
+				preserveData: {
+					snapcompact: {
+						frames: Array.from({ length: frameCount }, () => frame),
+						text,
+						textHead: text.slice(0, 100),
+						textTail: text.slice(-100),
+						totalChars: 200 + 8 * frameCount,
+						truncatedChars: 0,
+					},
+				},
+			});
+			sessionManager.appendMessage(gptReply([{ type: "text", text: "Kept reply." }]));
+			const { session, agent, mock } = startSession(sessionManager, deepseekFlash, {
+				"compaction.enabled": true,
+				"compaction.thresholdTokens": 40_000,
+				"compaction.methodOrder": ["snapcompact"],
+				"compaction.autoContinue": false,
+				"compaction.asyncEnabled": false,
+				"compaction.keepRecentTokens": 1,
+				"contextPromotion.enabled": false,
+			});
+			// No model call yet, so the live summary still carries the frames.
+			const framed = agent.tokenizer.countMessages(session.messages);
+			const read = agent.tokenizer.countMessages(
+				await session.convertMessagesToLlm(session.messages, undefined, deepseekFlash),
+			);
+			// A prompt that crosses the trigger counted one way and not the other.
+			expect(Math.abs(read - framed)).toBeGreaterThan(4_000);
+			expect(read > framed).toBe(atRequest.attempts === 1);
+			const sentence = "the quick brown fox jumps over the lazy dog. ";
+			const promptTokens = 40_000 - Math.round((framed + read) / 2);
+			const prompt = sentence.repeat(Math.ceil(promptTokens / agent.tokenizer.countTokens(sentence)));
+			let attempts = 0;
+			session.subscribe(event => {
+				if (event.type === "auto_compaction_start") attempts++;
+			});
+			let seen: { attempts: number; compactions: number } | undefined;
+			mock.push(() => {
+				seen = {
+					attempts,
+					compactions: sessionManager.getBranch().filter(entry => entry.type === "compaction").length,
+				};
+				return { content: ["ok"] };
+			});
+
+			await session.prompt(prompt);
+			expect(seen).toEqual(atRequest);
+		},
+	);
+
+	// A large session resumes read from its newest compaction on: the entries before the cut stay unread, and a
+	// path walk that reaches them throws. Side requests must decide the same way there, without reading them. Beside
+	// a snapcompact archive the context also keeps the user prompts from before its kept entries, which the resume
+	// record does not hold, so the first context build of that session reads the older history, as a resume's does.
+	it("gives side requests to Claude no reasoning after a resume read from the newest compaction on, reading no history and deciding once", async () => {
+		const tempDir = TempDir.createSync("@omp-partial-side-requests-");
+		onTestFinished(() => tempDir.removeSync());
+		const cwd = path.join(tempDir.absolute(), "partial-side-requests");
+		const sessionDir = path.join(cwd, "sessions");
+		/** Stores a session whose older turns fill most of its file, then `seed`'s compaction, and resumes it alone. */
+		async function resume(seed: (manager: SessionManager) => Promise<unknown>): Promise<SessionManager> {
+			const manager = SessionManager.create(cwd, sessionDir);
+			const older = "o".repeat(100_000);
+			for (let turn = 0; turn < 12; turn++) {
+				manager.appendMessage({ role: "user", content: `older turn ${turn}: ${older}`, timestamp: Date.now() });
+				manager.appendMessage(gptReply([{ type: "text", text: `older reply ${turn}` }]));
+			}
+			await seed(manager);
+			await manager.flush();
+			const sessionFile = manager.getSessionFile()!;
+			await manager.close();
+			const resumed = await SessionManager.open(sessionFile, sessionDir, undefined, { suppressBreadcrumb: true });
+			expect(resumed.isHistoryLoaded()).toBe(false);
+			return resumed;
+		}
+
+		const archived = await resume(manager => seedArchive(manager, EXTENSION_SUMMARY));
+		await archived.withHistory(() => archived.buildSessionContext());
+		expect(archived.isHistoryLoaded()).toBe(true);
+		const { session } = startSession(archived, gpt);
+		const archiveScans = vi.spyOn(snapcompact, "archiveIncludesThinking");
+		const scansAtCall: number[] = [];
+		const imagesAtCall: string[][] = [];
+		for (let call = 0; call < 3; call++) {
+			const sent = requestContent(await session.convertMessagesToLlm(session.messages, undefined, claude));
+			scansAtCall.push(archiveScans.mock.calls.length);
+			imagesAtCall.push(sent.images);
+			expect(sent.text).toContain(EXTENSION_FACT);
+			expect(sent.text).toContain("older turn 11:");
+			expect(sent.text).not.toContain(REASONING);
+		}
+		expect(scansAtCall[0]).toBeGreaterThan(0);
+		expect(scansAtCall.slice(1)).toEqual([scansAtCall[0]!, scansAtCall[0]!]);
+		// The frames sent are the no-reasoning variant's.
+		const compaction = archived.getLoadedBranch().findLast(entry => entry.type === "compaction");
+		if (compaction?.type !== "compaction") throw new Error("Expected the resumed compaction entry");
+		const variant = snapcompact.getPreservedArchive(compaction.preserveData)?.withoutThinking;
+		if (!variant) throw new Error("Expected the archive's no-reasoning variant");
+		expect(snapcompact.archiveSourceText(variant.archive)).not.toContain(REASONING);
+		const variantFrames = variant.archive.frames.map(frame => frame.data);
+		expect(variantFrames.length).toBeGreaterThan(0);
+		expect(imagesAtCall).toEqual([variantFrames, variantFrames, variantFrames]);
+
+		const plain = await resume(async manager => {
+			const keptId = manager.appendMessage({ role: "user", content: "Kept turn.", timestamp: Date.now() });
+			manager.appendCompaction(EXTENSION_SUMMARY, "Earlier work.", keptId, 100);
+			manager.appendMessage(gptReply([{ type: "text", text: "Kept reply." }]));
+		});
 		const plainSession = startSession(plain, gpt).session;
-		const view = plain.getBranchView();
-		const branchLookups = vi.spyOn(view, "findLast");
+		// The branch as far back as the manager holds it: the whole branch once the history is loaded. The lookup reads
+		// only its compactions, and decides once while the branch stays as it is.
+		const lookupVisits = countArchiveLookupVisits(plain.getLoadedBranch());
 		for (let call = 0; call < 3; call++) {
 			const sent = requestContent(await plainSession.convertMessagesToLlm(plainSession.messages, undefined, claude));
 			expect(sent.text).toContain(EXTENSION_FACT);
 		}
-		expect(branchLookups).toHaveBeenCalledTimes(1);
-		// A turn appended to the branch grows the same array and keeps that answer; once the leaf moves, the
-		// summary is looked up again, once.
-		plain.appendMessage({ role: "user", content: "Next turn.", timestamp: Date.now() });
-		expect(plain.getBranchView()).toBe(view);
-		await plainSession.convertMessagesToLlm(plainSession.messages, undefined, claude);
-		expect(branchLookups).toHaveBeenCalledTimes(1);
-		plain.branch(compactionId);
-		const movedLookups = vi.spyOn(plain.getBranchView(), "findLast");
-		for (let call = 0; call < 2; call++) {
-			await plainSession.convertMessagesToLlm(plainSession.messages, undefined, claude);
-		}
-		expect(movedLookups).toHaveBeenCalledTimes(1);
-	});
-
-	it("gives Claude the no-reasoning view of an archive a patch adds after a request found none", async () => {
-		const sessionManager = SessionManager.inMemory();
-		const keptId = sessionManager.appendMessage({ role: "user", content: "Kept turn.", timestamp: Date.now() });
-		const compactionId = sessionManager.appendCompaction(EXTENSION_SUMMARY, "Earlier work.", keptId, 100);
-		const { session } = startSession(sessionManager, gpt);
-		const before = requestContent(await session.convertMessagesToLlm(session.messages, undefined, claude));
-		expect(before.text).toContain(EXTENSION_FACT);
-		expect(before.images).toEqual([]);
-
-		// The patch changes the entry in place: the branch keeps its array, and the summary message stays the same.
-		const branch = sessionManager.getBranchView();
-		const rendered = await renderArchive(keptId);
-		await sessionManager.patchEntries([{ entryId: compactionId, entry: { preserveData: rendered.preserveData } }]);
-		expect(sessionManager.getBranchView()).toBe(branch);
-		const after = requestContent(await session.convertMessagesToLlm(session.messages, undefined, claude));
-		expect(after.text).toContain(EXTENSION_FACT);
-		expect(after.text).not.toContain(REASONING);
-		const variant = snapcompact.getPreservedArchive(latestCompaction(sessionManager).preserveData)!.withoutThinking!;
-		expect(after.images.length).toBeGreaterThan(0);
-		expect(after.images).toEqual(variant.archive.frames.map(frame => frame.data));
-	});
-
-	// Compactions written in the same millisecond with the same text: the reader goes by the summary's own entry.
-	const SAME_MILLISECOND = new Date("2026-12-25T00:00:00.000Z");
-
-	it("gives a summary its own compaction's archive only, not an older one's with the same text and time", async () => {
-		setSystemTime(SAME_MILLISECOND);
-		try {
-			const sessionManager = SessionManager.inMemory();
-			await seedArchive(sessionManager, { summary: EXTENSION_SUMMARY });
-			const keptId = sessionManager.appendMessage({ role: "user", content: "Later turn.", timestamp: Date.now() });
-			sessionManager.appendCompaction(EXTENSION_SUMMARY, "Earlier work.", keptId, 100);
-			const [older, newer] = sessionManager.getBranch().filter(entry => entry.type === "compaction");
-			expect(newer!.timestamp).toBe(older!.timestamp);
-			const { session } = startSession(sessionManager, gpt);
-
-			const sent = requestContent(await session.convertMessagesToLlm(session.messages, undefined, claude));
-			expect(sent.text).toContain(EXTENSION_FACT);
-			expect(sent.images).toEqual([]);
-		} finally {
-			setSystemTime();
-		}
-	});
-
-	it("reads a summary and a copy of it alike after a compaction with its text, its time and an archive follows", async () => {
-		setSystemTime(SAME_MILLISECOND);
-		try {
-			const sessionManager = SessionManager.inMemory();
-			const keptId = sessionManager.appendMessage({ role: "user", content: "Kept turn.", timestamp: Date.now() });
-			sessionManager.appendCompaction(EXTENSION_SUMMARY, "Earlier work.", keptId, 100);
-			const { session } = startSession(sessionManager, gpt);
-			const summary = session.messages[0]!;
-			expect(summary.role).toBe("compactionSummary");
-			const first = requestContent(await session.convertMessagesToLlm([summary], undefined, claude));
-			expect(first.images).toEqual([]);
-
-			// Appended in place: the branch keeps its array and the body revision, so the first answer still holds.
-			const branch = sessionManager.getBranchView();
-			const bodyRevision = sessionManager.bodyRevision;
-			const rendered = await renderArchive(keptId);
-			sessionManager.appendCompaction(EXTENSION_SUMMARY, "Earlier work.", keptId, 100, {
-				preserveData: rendered.preserveData,
-			});
-			expect(sessionManager.getBranchView()).toBe(branch);
-			expect(sessionManager.bodyRevision).toBe(bodyRevision);
-			const cached = requestContent(await session.convertMessagesToLlm([summary], undefined, claude));
-			const copy = requestContent(await session.convertMessagesToLlm([{ ...summary }], undefined, claude));
-			expect(cached).toEqual(first);
-			expect(copy).toEqual(cached);
-		} finally {
-			setSystemTime();
-		}
-	});
-
-	it("reads no older compaction's body back from the store to find that a summary has no archive", async () => {
-		const dir = path.join(tempDir, "cold");
-		await fs.mkdir(dir, { recursive: true });
-		const file = path.join(dir, "session.jsonl");
-		// Larger than any value a cold entry keeps in memory.
-		const body = "x".repeat(4096);
-		const at = (second: number) => new Date(Date.UTC(2026, 0, 1, 0, 0, second)).toISOString();
-		const turn = (id: string, parentId: string | null, second: number) => ({
-			type: "message",
-			id,
-			parentId,
-			timestamp: at(second),
-			message: { role: "user", content: `${id} ${body}`, timestamp: second },
-		});
-		const header: SessionHeader = {
-			type: "session",
-			version: CURRENT_SESSION_VERSION,
-			id: "cold-session",
-			timestamp: at(0),
-			cwd: dir,
-		};
-		// c0 lies before c1's cut (u2), so its body goes to the cold store; c1, the summary's own, holds no archive.
-		const entries = [
-			turn("u1", null, 1),
-			{
-				type: "compaction",
-				id: "c0",
-				parentId: "u1",
-				timestamp: at(2),
-				summary: `${EXTENSION_SUMMARY} ${body}`,
-				firstKeptEntryId: "u1",
-				tokensBefore: 1000,
-			},
-			turn("u2", "c0", 3),
-			{
-				type: "compaction",
-				id: "c1",
-				parentId: "u2",
-				timestamp: at(4),
-				summary: EXTENSION_SUMMARY,
-				firstKeptEntryId: "u2",
-				tokensBefore: 1000,
-			},
-			turn("u3", "c1", 5),
-		];
-		await Bun.write(file, [header, ...entries].map(entry => `${JSON.stringify(entry)}\n`).join(""));
-		const manager = await SessionManager.open(file, undefined, new FileSessionStorage(), {
-			suppressBreadcrumb: true,
-			coldStore: true,
-		});
-		expect(manager.coldStoreStats().coldEntries).toBeGreaterThan(0);
-		const { session } = startSession(manager, gpt);
-		const before = manager.coldStoreStats();
-
-		const sent = requestContent(await session.convertMessagesToLlm(session.messages, undefined, claude));
-		expect(sent.text).toContain(EXTENSION_FACT);
-		const after = manager.coldStoreStats();
-		expect([after.materializations, after.hydrations]).toEqual([before.materializations, before.hydrations]);
-		// The control: c0's summary is read back from the store, and the count shows it.
-		expect((manager.getEntry("c0") as CompactionEntry).summary).toContain(EXTENSION_FACT);
-		expect(manager.coldStoreStats().materializations).toBeGreaterThan(after.materializations);
-	});
-
-	it("sends Claude no blocks of a copied summary that lost which compaction made it, as they may hold reasoning", async () => {
-		const sessionManager = SessionManager.inMemory();
-		const original = await seedArchive(sessionManager, { summary: EXTENSION_SUMMARY });
-		const { session } = startSession(sessionManager, gpt);
-		// A structured copy (a caller's snapshot) keeps the summary's text, time and blocks, but not its compaction.
-		const detached = structuredClone(session.messages);
-
-		const { text, images } = requestContent(await session.convertMessagesToLlm(detached, undefined, claude));
-		expect(text).toContain(EXTENSION_FACT);
-		expect(text).not.toContain(REASONING);
-		const frames = snapcompact.getPreservedArchive(original.preserveData)!.frames.map(frame => frame.data);
-		expect(images.filter(image => frames.includes(image))).toEqual([]);
-	});
-
-	/**
-	 * A failed turn the compaction keeps first, so the rebuild carries it on the summary (`getLeftOutTurns`). With
-	 * `archive: false` the compaction holds none, and its summary no blocks, until {@link expectPatchedArchiveSent}.
-	 */
-	async function seedCompactionAfterFailedTurn(
-		sessionManager: SessionManager,
-		{ archive = true }: { archive?: boolean } = {},
-	): Promise<{ failedId: string; compactionId: string }> {
-		const failed: AssistantMessage = { ...assistant(gpt, []), stopReason: "error", errorMessage: "overloaded" };
-		const failedId = sessionManager.appendMessage(failed);
-		if (!archive) {
-			const compactionId = sessionManager.appendCompaction(EXTENSION_SUMMARY, "Earlier work.", failedId, 100);
-			return { failedId, compactionId };
-		}
-		const rendered = await renderArchive(failedId);
-		const compactionId = sessionManager.appendCompaction(
-			EXTENSION_SUMMARY,
-			rendered.shortSummary,
-			failedId,
-			rendered.tokensBefore,
-			{ details: rendered.details, preserveData: rendered.preserveData, method: "snapcompact" },
-		);
-		return { failedId, compactionId };
-	}
-
-	/** Claude's view of `messages`: the summary's own text and the no-reasoning frames of its compaction's archive. */
-	function expectVariantFrames(sessionManager: SessionManager, messages: Message[] | undefined): void {
-		const { text, images } = requestContent(messages);
-		expect(text).toContain(EXTENSION_FACT);
-		expect(text).not.toContain(REASONING);
-		const variant = snapcompact.getPreservedArchive(latestCompaction(sessionManager).preserveData)!.withoutThinking!;
-		expect(images.length).toBeGreaterThan(0);
-		expect(images).toEqual(variant.archive.frames.map(frame => frame.data));
-	}
-
-	/**
-	 * Patches an archive into a compaction that had none (as an extension can), then expects Claude to get its frames
-	 * for the live messages. A summary copy with no blocks is known by nothing but the compaction it names, so this
-	 * fails for a copy that lost it.
-	 */
-	async function expectPatchedArchiveSent(
-		sessionManager: SessionManager,
-		session: AgentSession,
-		{ failedId, compactionId }: { failedId: string; compactionId: string },
-	): Promise<void> {
-		const before = requestContent(await session.convertMessagesToLlm(session.messages, undefined, claude));
-		expect(before.images).toEqual([]);
-		const rendered = await renderArchive(failedId);
-		await sessionManager.patchEntries([{ entryId: compactionId, entry: { preserveData: rendered.preserveData } }]);
-		expectVariantFrames(sessionManager, await session.convertMessagesToLlm(session.messages, undefined, claude));
-	}
-
-	/**
-	 * Retries, under Claude, the empty failed turn the summary carries, and has the retried request cut off before any
-	 * text. The rebuild marks the summary for that failed turn, and Retry hands it out again without the mark; the
-	 * turn's check then drops the cut-off reply and marks the summary, which the request ended with, on a new copy.
-	 * The session needs `replyAs: claude`: the length-stop path passes over a reply from another model, and the mock
-	 * stamps its replies "mock/mock-model" otherwise.
-	 */
-	async function retryIntoCutOffReply(session: AgentSession, mock: MockModel): Promise<void> {
-		await session.setModel(claude);
-		expect(isReplyLeftOut(session.messages[0]!)).toBe(true);
-		let markedAtRequest: boolean | undefined;
-		mock.push(() => {
-			markedAtRequest = isReplyLeftOut(session.messages[0]!);
-			return { content: [], stopReason: "length" };
-		});
-		expect(await session.retry()).toBe(true);
-		await session.waitForIdle();
-		expect(markedAtRequest).toBe(false);
-		// The cut-off reply left the context, and the summary it answered is marked again, without the failed turn.
-		expect(session.messages.map(message => message.role)).toEqual(["compactionSummary"]);
-		expect(getLeftOutTurns(session.messages[0])).toBeUndefined();
-		expect(isReplyLeftOut(session.messages[0]!)).toBe(true);
-	}
-
-	it("finds the archive of a summary that carries a turn the rebuild left out right after it", async () => {
-		const sessionManager = SessionManager.inMemory();
-		await seedCompactionAfterFailedTurn(sessionManager);
-		sessionManager.appendMessage({ role: "user", content: "Next turn.", timestamp: Date.now() });
-		const { session } = startSession(sessionManager, gpt);
-		// The failed turn rides on the summary, which the rebuild hands out as a copy.
-		expect(getLeftOutTurns(session.messages[0])).toHaveLength(1);
-
-		expectVariantFrames(sessionManager, await session.convertMessagesToLlm(session.messages, undefined, claude));
-	});
-
-	it("finds an archive patched in later behind a blockless summary the rebuild carries a left-out turn on", async () => {
-		const sessionManager = SessionManager.inMemory();
-		const ids = await seedCompactionAfterFailedTurn(sessionManager, { archive: false });
-		sessionManager.appendMessage({ role: "user", content: "Next turn.", timestamp: Date.now() });
-		const { session } = startSession(sessionManager, gpt);
-		expect(getLeftOutTurns(session.messages[0])).toHaveLength(1);
-
-		await expectPatchedArchiveSent(sessionManager, session, ids);
-	});
-
-	it("still sends Claude the no-reasoning frames after a Retry drops the failed turn the summary carries", async () => {
-		const sessionManager = SessionManager.inMemory();
-		await seedCompactionAfterFailedTurn(sessionManager);
-		const { session, mock } = startSession(sessionManager, gpt);
-		// The switch puts the no-reasoning copy of the summary in the live context, the failed turn riding on it.
-		await session.setModel(claude);
-		expect(getLeftOutTurns(session.messages[0])).toHaveLength(1);
-
-		// Retry drops that turn from a new copy of the summary, then asks again.
-		expect(await session.retry()).toBe(true);
-		await session.waitForIdle();
-		expect(getLeftOutTurns(session.messages[0])).toBeUndefined();
-		expectVariantFrames(sessionManager, mock.calls.at(-1)?.context.messages);
-	});
-
-	it("finds an archive patched in later behind a blockless summary whose carried turn a Retry dropped", async () => {
-		const sessionManager = SessionManager.inMemory();
-		const ids = await seedCompactionAfterFailedTurn(sessionManager, { archive: false });
-		const { session } = startSession(sessionManager, gpt);
-		await session.setModel(claude);
-		expect(await session.retry()).toBe(true);
-		await session.waitForIdle();
-		expect(getLeftOutTurns(session.messages[0])).toBeUndefined();
-
-		await expectPatchedArchiveSent(sessionManager, session, ids);
-	});
-
-	it("still sends Claude the no-reasoning frames after the context drops a cut-off reply to the summary", async () => {
-		const sessionManager = SessionManager.inMemory();
-		await seedCompactionAfterFailedTurn(sessionManager);
-		const { session, mock } = startSession(sessionManager, gpt, { replyAs: claude });
-		await retryIntoCutOffReply(session, mock);
-
-		expectVariantFrames(sessionManager, await session.convertMessagesToLlm(session.messages, undefined, claude));
-	});
-
-	it("finds an archive patched in later behind a blockless summary marked for a cut-off reply", async () => {
-		const sessionManager = SessionManager.inMemory();
-		const ids = await seedCompactionAfterFailedTurn(sessionManager, { archive: false });
-		const { session, mock } = startSession(sessionManager, gpt, { replyAs: claude });
-		await retryIntoCutOffReply(session, mock);
-
-		await expectPatchedArchiveSent(sessionManager, session, ids);
-	});
-
-	it("reads a spread copy of an archived summary, which keeps its blocks, as the summary itself", async () => {
-		const sessionManager = SessionManager.inMemory();
-		await seedArchive(sessionManager, { summary: EXTENSION_SUMMARY });
-		const { session } = startSession(sessionManager, gpt);
-		const [summary, ...rest] = session.messages;
-
-		const copy = { ...summary! };
-		expectVariantFrames(sessionManager, await session.convertMessagesToLlm([copy, ...rest], undefined, claude));
-	});
-
-	it("keeps a summary's compaction through the copy that puts its secrets back", () => {
-		const sessionManager = SessionManager.inMemory();
-		const keptId = sessionManager.appendMessage({ role: "user", content: "Kept turn.", timestamp: Date.now() });
-		const compactionId = sessionManager.appendCompaction(`${EXTENSION_SUMMARY} #S#`, "Earlier work.", keptId, 100);
-		const [summary] = sessionManager.buildSessionContext().messages;
-		if (summary?.role !== "compactionSummary") throw new Error("Expected the compaction summary");
-		const obfuscator = {
-			deobfuscate: (text: string) => text.replace("#S#", "hunter2"),
-		} as unknown as SecretObfuscator;
-
-		const [restored] = deobfuscateAgentMessages(obfuscator, [summary]);
-		if (restored?.role !== "compactionSummary") throw new Error("Expected the compaction summary");
-		expect(restored).not.toBe(summary);
-		expect(restored.summary).toContain("hunter2");
-		expect(compactionSummaryEntry(summary)?.journal).toBe(sessionManager.getJournal());
-		expect(compactionSummaryEntry(summary)?.entryId).toBe(compactionId);
-		expect(compactionSummaryEntry(restored)).toBe(compactionSummaryEntry(summary));
-	});
-
-	it("sends Claude the no-reasoning frames of a summary whose stored text holds a secret placeholder", async () => {
-		const sessionManager = SessionManager.inMemory();
-		await seedArchive(sessionManager, { summary: `${EXTENSION_SUMMARY} #S#` });
-		const { session } = startSession(sessionManager, gpt);
-		const obfuscator = {
-			deobfuscate: (text: string) => text.replace("#S#", "hunter2"),
-		} as unknown as SecretObfuscator;
-		// The session reads the summary with its secret put back, so its text is not the stored one.
-		const [stored, ...rest] = session.messages;
-		const [summary] = deobfuscateAgentMessages(obfuscator, [stored!]);
-		if (summary?.role !== "compactionSummary") throw new Error("Expected the compaction summary");
-		expect(summary.summary).toContain("hunter2");
-
-		const sent = await session.convertMessagesToLlm([summary, ...rest], undefined, claude);
-		expectVariantFrames(sessionManager, sent);
-		// The variant is built from the stored summary, placeholder included.
-		expect(requestContent(sent).text).toContain("#S#");
-	});
-
-	/** A journal another process wrote: a kept turn and a compaction under `compactionId`, with no archive. */
-	async function writeJournal(
-		file: string,
-		sessionId: string,
-		compactionId: string,
-		summary: string,
-		second: number,
-	): Promise<void> {
-		const at = (offset: number) => new Date(Date.UTC(2026, 0, 1, 0, 0, second + offset)).toISOString();
-		const header: SessionHeader = {
-			type: "session",
-			version: CURRENT_SESSION_VERSION,
-			id: sessionId,
-			timestamp: at(0),
-			cwd: path.dirname(file),
-		};
-		const entries = [
-			{
-				type: "message",
-				id: "kept",
-				parentId: null,
-				timestamp: at(1),
-				message: { role: "user", content: "Kept turn.", timestamp: 1 },
-			},
-			{
-				type: "compaction",
-				id: compactionId,
-				parentId: "kept",
-				timestamp: at(2),
-				summary,
-				firstKeptEntryId: "kept",
-				tokensBefore: 1000,
-			},
-		];
-		await fs.mkdir(path.dirname(file), { recursive: true });
-		await Bun.write(file, [header, ...entries].map(entry => `${JSON.stringify(entry)}\n`).join(""));
-	}
-
-	function openJournal(file: string): Promise<SessionManager> {
-		return SessionManager.open(file, path.dirname(file), new FileSessionStorage(), { suppressBreadcrumb: true });
-	}
-
-	function summaryOf(sessionManager: SessionManager): AgentMessage {
-		return sessionManager.buildSessionContext().messages.find(message => message.role === "compactionSummary")!;
-	}
-
-	it("gives a summary held from before a fork none of the archive the fork's copy of its compaction takes", async () => {
-		const sessionManager = SessionManager.create(tempDir, path.join(tempDir, "fork-held"));
-		const keptId = sessionManager.appendMessage({ role: "user", content: "Parent turn.", timestamp: Date.now() });
-		const compactionId = sessionManager.appendCompaction(EXTENSION_SUMMARY, "Earlier work.", keptId, 100);
-		sessionManager.appendMessage(assistant(gpt, [{ type: "text", text: "Parent reply." }]));
-		await sessionManager.flush();
-		const parentSessionId = sessionManager.getSessionId();
-		const held = summaryOf(sessionManager);
-		const rendered = await renderArchive(keptId);
-
-		// The fork holds the entries under the same ids; its copy of the compaction then takes other text and an archive.
-		expect(await sessionManager.fork()).toBeDefined();
-		expect(sessionManager.getSessionId()).not.toBe(parentSessionId);
-		const forked = latestCompaction(sessionManager);
-		expect(forked.id).toBe(compactionId);
-		forked.summary = "The fork's own summary.";
-		forked.preserveData = rendered.preserveData;
-		await sessionManager.rewriteEntries();
-		const { session } = startSession(sessionManager, gpt);
-
-		const own = requestContent(await session.convertMessagesToLlm(session.messages, undefined, claude));
-		expect(own.images.length).toBeGreaterThan(0);
-		const fromParent = requestContent(await session.convertMessagesToLlm([held], undefined, claude));
-		expect(fromParent.images).toEqual([]);
-		expect(fromParent.text).toContain(EXTENSION_FACT);
-	});
-
-	it("gives a summary none of the archive another journal keeps under its compaction's id", async () => {
-		const other = SessionManager.inMemory();
-		await seedArchive(other, { summary: EXTENSION_SUMMARY });
-		const reusedId = latestCompaction(other).id;
-		// Other text and another time under the same id.
-		const file = path.join(tempDir, "reused-id", "session.jsonl");
-		await writeJournal(file, "reused-id-session", reusedId, "Another journal's summary: the build is green.", 10);
-		const held = summaryOf(await openJournal(file));
-		const { session } = startSession(other, gpt);
-
-		const own = requestContent(await session.convertMessagesToLlm(session.messages, undefined, claude));
-		expect(own.images.length).toBeGreaterThan(0);
-		const sent = requestContent(await session.convertMessagesToLlm([held], undefined, claude));
-		expect(sent.images).toEqual([]);
-		expect(sent.text).toContain("the build is green");
-	});
-
-	it("gives a summary none of the archive a copy of its journal under the same header id takes", async () => {
-		const file = path.join(tempDir, "same-id", "session.jsonl");
-		await writeJournal(file, "same-id-session", "c-same", EXTENSION_SUMMARY, 20);
-		const copyFile = path.join(tempDir, "same-id-copy", "session.jsonl");
-		await fs.mkdir(path.dirname(copyFile), { recursive: true });
-		await fs.copyFile(file, copyFile);
-		const journal = await openJournal(file);
-		const held = summaryOf(journal);
-		const copy = await openJournal(copyFile);
-		expect(copy.getSessionId()).toBe(journal.getSessionId());
-		const rendered = await renderArchive("kept");
-		await copy.patchEntries([{ entryId: "c-same", entry: { preserveData: rendered.preserveData } }]);
-		const { session } = startSession(copy, gpt);
-
-		const own = requestContent(await session.convertMessagesToLlm(session.messages, undefined, claude));
-		expect(own.images.length).toBeGreaterThan(0);
-		const sent = requestContent(await session.convertMessagesToLlm([held], undefined, claude));
-		expect(sent.images).toEqual([]);
-		expect(sent.text).toContain(EXTENSION_FACT);
-	});
-
-	it("still finds a summary's archive after its journal moves to another directory", async () => {
-		const cwdA = path.join(tempDir, "move-a");
-		const cwdB = path.join(tempDir, "move-b");
-		await fs.mkdir(cwdA, { recursive: true });
-		await fs.mkdir(cwdB, { recursive: true });
-		const sessionManager = SessionManager.create(cwdA, path.join(tempDir, "move-sessions-a"));
-		await seedArchive(sessionManager, { summary: EXTENSION_SUMMARY });
-		// Built before the move.
-		const { session } = startSession(sessionManager, gpt);
-		await sessionManager.ensureOnDisk();
-		const before = sessionManager.getSessionFile();
-		const sessionId = sessionManager.getSessionId();
-
-		await sessionManager.moveTo(cwdB, path.join(tempDir, "move-sessions-b"));
-		expect(sessionManager.getSessionFile()).not.toBe(before);
-		expect(sessionManager.getSessionId()).toBe(sessionId);
-		expectVariantFrames(sessionManager, await session.convertMessagesToLlm(session.messages, undefined, claude));
-	});
-
-	it("keeps the live conversation's archive through a fork, and none for a copy of its summary held from before", async () => {
-		const sessionManager = SessionManager.create(tempDir, path.join(tempDir, "fork-live"));
-		await seedArchive(sessionManager, { summary: EXTENSION_SUMMARY });
-		const { session } = startSession(sessionManager, gpt);
-		await sessionManager.ensureOnDisk();
-		// A copy that shares the summary's blocks, as an extension could keep one.
-		const held = { ...session.messages[0]! };
-		expect(held.role).toBe("compactionSummary");
-		expectVariantFrames(sessionManager, await session.convertMessagesToLlm([held], undefined, claude));
-		const sessionId = sessionManager.getSessionId();
-
-		expect(await session.fork()).toBe(true);
-		expect(sessionManager.getSessionId()).not.toBe(sessionId);
-		expectVariantFrames(sessionManager, await session.convertMessagesToLlm(session.messages, undefined, claude));
-		const fromBefore = requestContent(await session.convertMessagesToLlm([held], undefined, claude));
-		expect(fromBefore.images).toEqual([]);
-		expect(fromBefore.text).toContain(EXTENSION_FACT);
-		expect(fromBefore.text).not.toContain(REASONING);
-	});
-
-	it("writes no variant into a journal the session took up while it rendered one for another", async () => {
-		const sessionManager = SessionManager.create(tempDir, path.join(tempDir, "render-switch"));
-		await seedArchive(sessionManager, { summary: EXTENSION_SUMMARY });
-		await sessionManager.ensureOnDisk();
-		const file = sessionManager.getSessionFile()!;
-		// A copy of the journal: the same entries under the same ids, no variant yet.
-		const copyFile = path.join(tempDir, "render-switch-copy", path.basename(file));
-		await fs.mkdir(path.dirname(copyFile), { recursive: true });
-		await fs.copyFile(file, copyFile);
-		const { session } = startSession(sessionManager, gpt);
-		const compact = snapcompact.compact;
-		const started = Promise.withResolvers<void>();
-		const release = Promise.withResolvers<void>();
-		vi.spyOn(snapcompact, "compact").mockImplementation(async (...args) => {
-			started.resolve();
-			await release.promise;
-			return compact(...args);
-		});
-
-		const converting = session.convertMessagesToLlm(session.messages, undefined, claude);
-		await started.promise;
-		await sessionManager.setSessionFile(copyFile);
-		release.resolve();
-		await converting;
-		const stored = snapcompact.getPreservedArchive(latestCompaction(sessionManager).preserveData);
-		expect(stored?.frames.length).toBeGreaterThan(0);
-		expect(stored?.withoutThinking).toBeUndefined();
-	});
-
-	it("keeps the frames through a tool turn its journal is copied in, and after it", async () => {
-		const sessionManager = SessionManager.create(tempDir, path.join(tempDir, "fork-mid-turn"));
-		await seedArchive(sessionManager, { summary: EXTENSION_SUMMARY });
-		await sessionManager.ensureOnDisk();
-		const { session, mock } = startSession(sessionManager, claude);
-		const sessionId = sessionManager.getSessionId();
-		// The first request forks the journal under the running turn, which nothing tells the session of.
-		mock.push(async () => {
-			await sessionManager.fork();
-			return { content: [{ type: "toolCall", name: "missing_tool", arguments: {} }] };
-		});
-		await session.prompt("Continue.");
-		await session.waitForIdle();
-		expect(sessionManager.getSessionId()).not.toBe(sessionId);
-		expect(mock.calls.length).toBeGreaterThanOrEqual(2);
-
-		expectVariantFrames(sessionManager, mock.calls[1]?.context.messages);
-		expectVariantFrames(sessionManager, await session.convertMessagesToLlm(session.messages, undefined, claude));
-	});
-
-	/**
-	 * A session on `sessionManager` whose persistence listeners `notify` calls as a subagent transcript's follow of its
-	 * parent's copy does: a notice that names no moved-off session, from `from` to the manager's file now.
-	 */
-	function startNotifiedSession(sessionManager: SessionManager): {
-		session: AgentSession;
-		notify: (from: string) => void;
-	} {
-		const listeners: ((notice: SessionPersistenceNotice) => void)[] = [];
-		const subscribe = sessionManager.onPersistenceNotice.bind(sessionManager);
-		vi.spyOn(sessionManager, "onPersistenceNotice").mockImplementation(listener => {
-			listeners.push(listener);
-			return subscribe(listener);
-		});
-		const { session } = startSession(sessionManager, gpt);
-		expect(listeners.length).toBeGreaterThan(0);
-		const notify = (from: string) => {
-			const notice: SessionPersistenceNotice = {
-				reason: "open-elsewhere",
-				from,
-				to: sessionManager.getSessionFile()!,
-			};
-			expect(sessionManager.movedOffSessionId(notice)).toBeUndefined();
-			for (const listener of listeners) listener(notice);
-		};
-		return { session, notify };
-	}
-
-	it("follows a copy a persistence notice names no moved-off session for, before the next model call", async () => {
-		const sessionManager = SessionManager.create(tempDir, path.join(tempDir, "follow-notice"));
-		await seedArchive(sessionManager, { summary: EXTENSION_SUMMARY });
-		await sessionManager.ensureOnDisk();
-		const { session, notify } = startNotifiedSession(sessionManager);
-		const file = sessionManager.getSessionFile()!;
-		// The transcript goes on in a copy of its journal, and the notice names no session moved off.
-		await sessionManager.fork();
-		notify(file);
-
-		// A side request before the next model call.
-		expectVariantFrames(sessionManager, await session.convertMessagesToLlm(session.messages, undefined, claude));
-	});
-
-	it("follows a copy again into messages installed after it with summaries linked to the journal left", async () => {
-		const sessionManager = SessionManager.create(tempDir, path.join(tempDir, "follow-installed"));
-		await seedArchive(sessionManager, { summary: EXTENSION_SUMMARY });
-		await sessionManager.ensureOnDisk();
-		const { session, notify } = startNotifiedSession(sessionManager);
-		// A context built before the copy, as a session switch builds one before it installs it.
-		const builtBefore = session.agent.state.messages.slice();
-		expect(builtBefore[0]?.role).toBe("compactionSummary");
-		const file = sessionManager.getSessionFile()!;
-		await sessionManager.fork();
-		notify(file);
-		expect(session.agent.state.messages[0]).not.toBe(builtBefore[0]);
-
-		// Installed after the follow, its summary still names the journal left behind; the next notice moves it too.
-		session.agent.replaceMessages(builtBefore);
-		expect(session.agent.state.messages[0]).toBe(builtBefore[0]);
-		notify(file);
-		expect(session.agent.state.messages[0]).not.toBe(builtBefore[0]);
-		expectVariantFrames(sessionManager, await session.convertMessagesToLlm(session.messages, undefined, claude));
-
-		// The control: an append grows the same array, and nothing is followed again.
-		const live = session.agent.state.messages;
-		const replace = vi.spyOn(session.agent, "replaceMessages");
-		session.agent.appendMessage({ role: "user", content: "Next turn.", timestamp: Date.now() });
-		notify(file);
-		expect(replace).not.toHaveBeenCalled();
-		expect(session.agent.state.messages).toBe(live);
-	});
-
-	/** Weak references to the session's live message array, its compaction summary, and that summary's blocks. */
-	function weakRefsToLiveHistory(session: AgentSession): {
-		messages: WeakRef<object>;
-		summary: WeakRef<object>;
-		blocks: WeakRef<object>;
-	} {
-		const messages = session.agent.state.messages;
-		const summary = messages.find(message => message.role === "compactionSummary");
-		if (summary?.role !== "compactionSummary" || !summary.blocks) throw new Error("Expected a summary with blocks");
-		return { messages: new WeakRef(messages), summary: new WeakRef(summary), blocks: new WeakRef(summary.blocks) };
-	}
-
-	/** A weak reference to an object nothing else holds: the control that a full collection runs. */
-	function weakRefToUnattached(): WeakRef<object> {
-		return new WeakRef({ unattached: true });
-	}
-
-	it("keeps none of the history a manual snapcompact replaced alive after a model call followed it", async () => {
-		const sessionManager = SessionManager.create(tempDir, path.join(tempDir, "retention"));
-		await seedArchive(sessionManager);
-		for (const message of archivedTurns()) sessionManager.appendMessage(message);
-		const { session, mock } = startSession(sessionManager, gpt, {
-			settings: Settings.isolated({ "compaction.enabled": false, "compaction.keepRecentTokens": 1 }),
-		});
-		// One model call: the reader marks the live message array it followed the journal in.
-		await session.prompt("Continue.");
-		await session.waitForIdle();
-		// The mock keeps each request's context, which holds the history; nothing here reads it.
-		mock.calls.splice(0);
-		const before = session.agent.state.messages.length;
-		const history = weakRefsToLiveHistory(session);
-		const control = weakRefToUnattached();
-
-		await session.compact(undefined, { mode: "snapcompact" });
-		await sessionManager.flush();
-		expect(before).toBeGreaterThan(80);
-		expect(session.agent.state.messages.length).toBeLessThan(5);
-		Bun.gc(true);
-		expect(control.deref()).toBeUndefined();
-		expect(history.messages.deref()).toBeUndefined();
-		expect(history.summary.deref()).toBeUndefined();
-		expect(history.blocks.deref()).toBeUndefined();
-	});
-
-	/** Weak references to the manager's loaded branch, its first entry, and the body of the message entry `keptId`. */
-	function weakRefsToLoadedBranch(
-		sessionManager: SessionManager,
-		keptId: string,
-	): { branch: WeakRef<object>; first: WeakRef<object>; keptBody: WeakRef<object> } {
-		const branch = sessionManager.getLoadedBranch();
-		const kept = branch.find(entry => entry.id === keptId);
-		if (kept?.type !== "message" || !branch[0]) throw new Error("Expected the kept turn on the branch");
-		return { branch: new WeakRef(branch), first: new WeakRef(branch[0]), keptBody: new WeakRef(kept.message) };
-	}
-
-	it("keeps none of the branch /new left alive after a text-only request looked for a summary's archive", async () => {
-		const sessionManager = SessionManager.create(tempDir, path.join(tempDir, "retention-new"));
-		for (const message of archivedTurns()) sessionManager.appendMessage(message);
-		const keptId = sessionManager.appendMessage({ role: "user", content: "Kept turn.", timestamp: Date.now() });
-		// A legacy compaction: no method and no archive, so a reader without image input looks for one and finds none.
-		sessionManager.appendCompaction("Earlier work.", "Earlier work.", keptId, 100);
-		sessionManager.appendMessage(assistant(deepseek, [{ type: "text", text: "Kept reply." }]));
-		await sessionManager.ensureOnDisk();
-		const { session, mock } = startSession(sessionManager, deepseek);
-		await session.prompt("Continue.");
-		await session.waitForIdle();
-		// The mock keeps each request's context, which holds the history; nothing here reads it.
-		mock.calls.splice(0);
-		const left = weakRefsToLoadedBranch(sessionManager, keptId);
-		const control = weakRefToUnattached();
-
-		// /new empties the live message array in place and leaves the branch.
-		expect(await session.newSession()).toBe(true);
-		expect(session.agent.state.messages).toEqual([]);
-		Bun.gc(true);
-		expect(control.deref()).toBeUndefined();
-		expect(left.branch.deref()).toBeUndefined();
-		expect(left.first.deref()).toBeUndefined();
-		expect(left.keptBody.deref()).toBeUndefined();
-	});
-
-	it("keeps the frames of a run's first request when its journal is copied while its route is chosen", async () => {
-		const sessionManager = SessionManager.create(tempDir, path.join(tempDir, "fork-route"));
-		await seedArchive(sessionManager, { summary: EXTENSION_SUMMARY });
-		await sessionManager.ensureOnDisk();
-		const { session, mock } = startSession(sessionManager, claude);
-		const sessionId = sessionManager.getSessionId();
-		// The run holds its own copy of the messages while its route is chosen; the journal is forked meanwhile.
-		session.agent.setRouteHook(async request => {
-			await sessionManager.fork();
-			return { model: request.model };
-		});
-		await session.prompt("Continue.");
-		await session.waitForIdle();
-		expect(sessionManager.getSessionId()).not.toBe(sessionId);
-
-		expectVariantFrames(sessionManager, mock.calls[0]?.context.messages);
-	});
-
-	it("gives a summary held from before a move off its file none of the archive the sibling's compaction takes", async () => {
-		const file = path.join(tempDir, "move-off", "session.jsonl");
-		await writeJournal(file, "move-off-session", "c-move", EXTENSION_SUMMARY, 30);
-		// Another manager in this process writes the journal first.
-		const owner = await openJournal(file);
-		owner.appendMessage({ role: "user", content: "Owner turn.", timestamp: Date.now() });
-		await owner.flush();
-		try {
-			const second = await openJournal(file);
-			// Built while the second manager still names the file the first one writes.
-			expect(second.getSessionFile()).toBe(file);
-			const held = summaryOf(second);
-			const sessionId = second.getSessionId();
-			second.appendMessage({ role: "user", content: "Second turn.", timestamp: Date.now() });
-			await second.flush();
-			// Moved off to a sibling under a new id; the sibling's compaction then takes an archive.
-			expect(second.getSessionFile()).not.toBe(file);
-			expect(second.getSessionId()).not.toBe(sessionId);
-			const rendered = await renderArchive("kept");
-			await second.patchEntries([{ entryId: "c-move", entry: { preserveData: rendered.preserveData } }]);
-			const { session } = startSession(second, gpt);
-
-			const own = requestContent(await session.convertMessagesToLlm(session.messages, undefined, claude));
-			expect(own.images.length).toBeGreaterThan(0);
-			const fromBefore = requestContent(await session.convertMessagesToLlm([held], undefined, claude));
-			expect(fromBefore.images).toEqual([]);
-			expect(fromBefore.text).toContain(EXTENSION_FACT);
-		} finally {
-			await owner.close();
-		}
+		expect(lookupVisits()).toBe(1);
+		expect(plain.isHistoryLoaded()).toBe(false);
 	});
 });

@@ -316,6 +316,23 @@ describe("the route that serves a run, chosen at the run boundary", () => {
 		for (const request of requests.slice(1))
 			expect(requestText(request.context)).not.toContain("The route is cooling");
 		expect(JSON.stringify(live.messages)).not.toContain("The route is cooling");
+		const branch = live.sessionManager.getBranch();
+		for (const entry of branch) {
+			if (entry.type === "model_change" && (entry.model === claudeRoute || entry.fallback !== undefined)) {
+				expect(entry.resolvedModelIsFallback).toBe(true);
+			}
+		}
+		// U records the failure's text as the `reason` of a flagged fallback install's cause, never as replayable
+		// conversation; its `from` and `trigger` stay in the scan.
+		expect(
+			JSON.stringify(
+				branch.map(entry =>
+					entry.type === "model_change" && entry.resolvedModelIsFallback === true && entry.fallback
+						? { ...entry, fallback: { ...entry.fallback, reason: undefined } }
+						: entry,
+				),
+			),
+		).not.toContain("The route is cooling");
 		expect(live.messages.findLast(message => message.role === "assistant")?.stopReason).toBe("stop");
 		// The compaction for Claude ran on Claude and sent nothing to OpenAI.
 		expect(summarizers.length).toBeGreaterThan(0);

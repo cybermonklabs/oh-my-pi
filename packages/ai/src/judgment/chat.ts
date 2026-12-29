@@ -81,10 +81,9 @@ export function chatTextBackend(model: Model<Api>, options: ChatTextBackendOptio
 							toolChoice: prompt.retry ? { type: "function", name: SUBMIT_JUDGMENT.name } : undefined,
 							signal: judge.signal,
 							beforeDispatch: judge.beforeDispatch,
-							onAttempt: options.onAttempt,
 						},
 					),
-				{ signal: judge.signal, provider: model.provider },
+				{ signal: judge.signal, provider: model.provider, baseUrl: model.baseUrl, onAttempt: options.onAttempt },
 			);
 			if (response.stopReason === "aborted" || judge.signal?.aborted) {
 				throw judge.signal?.reason instanceof Error

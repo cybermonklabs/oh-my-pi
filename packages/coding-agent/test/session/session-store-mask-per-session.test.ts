@@ -23,7 +23,7 @@ const HELD_VALUE = "zq9-synthetic-service-4821";
 const MARKER = "[REDACTED:env:SERVICE_API_KEY]";
 /** Listed only in the secrets.yml of one session's own agent dir (`createAgentSession`'s `agentDir`). */
 const AGENT_DIR_VALUE = "kx7-synthetic-agent-dir-3958";
-/** Listed only in the secrets.yml of the agent dir of the session that owns a seance fork. */
+/** Listed only in the secrets.yml of the agent dir of the session that owns a pre-session fork. */
 const OWNER_AGENT_DIR_VALUE = "mv4-synthetic-owner-dir-6172";
 const NOW = 1_700_000_000_000;
 /** The first `createAgentSession` in a process loads most of the agent, and each case opens two sessions. */
@@ -189,10 +189,9 @@ async function writeSourceSession(value: string): Promise<string> {
 	return file;
 }
 
-describe("secrets.maskSessionStore in a seance fork", () => {
-	// `forkFrom` writes the consult's transcript before the subagent's session exists, so only the
-	// binding of the session that starts the consult can mask it: without it the transcript stores
-	// the value as written while that session masks.
+describe("secrets.maskSessionStore in a fork written before its session exists", () => {
+	// `forkFrom` writes before an AgentSession binds the manager. The supplied owner's binding
+	// must mask that initial write instead of the process defaults or the source session's.
 	for (const ownerMasks of [true, false]) {
 		it(
 			`stores the forked session's lines ${ownerMasks ? "masked" : "as they are"} with the owner's setting ${ownerMasks ? "on" : "off"}`,
@@ -211,12 +210,12 @@ describe("secrets.maskSessionStore in a seance fork", () => {
 				const cwd = tmp.join("owner", "project");
 				await fs.mkdir(cwd, { recursive: true });
 				const sourceFile = await writeSourceSession(OWNER_AGENT_DIR_VALUE);
-				// The owner's binding as the task executor builds it from the run settings.
+				// The owner supplies its setting and agent directory before the fork's first write.
 				const owner = Settings.isolated({ "secrets.maskSessionStore": ownerMasks });
 				const storage = new FileSessionStorage();
 				const forkFile = tmp.join("owner", "sessions", "Consult.jsonl");
 				const fork = await SessionManager.forkFrom(sourceFile, cwd, tmp.join("owner", "sessions"), storage, {
-					seance: true,
+					copyArtifacts: false,
 					suppressBreadcrumb: true,
 					sessionFile: forkFile,
 					resetInheritedCost: true,

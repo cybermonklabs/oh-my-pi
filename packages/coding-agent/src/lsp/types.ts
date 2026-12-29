@@ -1,5 +1,7 @@
 import { type } from "@oh-my-pi/omptype";
 import { TOOL_TIMEOUTS } from "../tools/tool-timeouts";
+import type { LspIdentitySplit } from "./mux/protocol";
+import type { WatchedFilesForwarder } from "./watched-files";
 
 // =============================================================================
 // Tool Schema
@@ -228,35 +230,6 @@ export type SymbolKind =
 	| 25 // Operator
 	| 26; // TypeParameter
 
-export const SYMBOL_KIND_NAMES: Record<SymbolKind, string> = {
-	1: "File",
-	2: "Module",
-	3: "Namespace",
-	4: "Package",
-	5: "Class",
-	6: "Method",
-	7: "Property",
-	8: "Field",
-	9: "Constructor",
-	10: "Enum",
-	11: "Interface",
-	12: "Function",
-	13: "Variable",
-	14: "Constant",
-	15: "String",
-	16: "Number",
-	17: "Boolean",
-	18: "Array",
-	19: "Object",
-	20: "Key",
-	21: "Null",
-	22: "EnumMember",
-	23: "Struct",
-	24: "Event",
-	25: "Operator",
-	26: "TypeParameter",
-};
-
 export interface DocumentSymbol {
 	name: string;
 	detail?: string;
@@ -303,13 +276,17 @@ export interface Hover {
  */
 export interface LinterClient {
 	/** Format file content. Returns formatted content. */
-	format(filePath: string, content: string): Promise<string>;
+	format(filePath: string, content: string, signal?: AbortSignal): Promise<string>;
 
-	/** Get diagnostics for a file. Content should already be written to disk. */
-	lint(filePath: string, signal?: AbortSignal): Promise<Diagnostic[]>;
+	/**
+	 * Get diagnostics for a file. Content should already be written to disk. `budgetMs` is how long the caller waits
+	 * for the result: a client that bounds its own runs must not end one sooner. A run the client ends at a bound of
+	 * its own rejects, so that the caller does not read the file as clean.
+	 */
+	lint(filePath: string, signal?: AbortSignal, budgetMs?: number): Promise<Diagnostic[]>;
 
 	/** Dispose of any resources (e.g., LSP connection) */
-	dispose?(): void;
+	dispose?(): void | Promise<void>;
 }
 
 /** Factory function to create a LinterClient */
@@ -352,11 +329,19 @@ export interface ServerConfig {
 	capabilities?: ServerCapabilities;
 	/**
 	 * Marks a dedicated linter/formatter server (e.g. Biome, efm-langserver, ruff).
-	 * Excluded from type-intelligence (definition, hover, references), but preferred
-	 * over type-checkers when selecting the `formatOnWrite` formatter, so a configured
-	 * external formatter wins for file types a type-checker also claims.
+	 * Ranked after other matching servers for single-server actions (definition, hover,
+	 * references, …), so it serves them only when no non-linter server claims the file; such
+	 * requests then fail with the server's own error if it does not implement the method.
+	 * Preferred over type-checkers when selecting the `formatOnWrite` formatter, so a
+	 * configured external formatter wins for file types a type-checker also claims.
 	 */
 	isLinter?: boolean;
+	/**
+	 * Advertise `workspace/didChangeWatchedFiles` dynamic registration, so the
+	 * server hands file watching to omp instead of running its own watcher.
+	 * On unless `false`.
+	 */
+	watchFiles?: boolean;
 	/** Resolved absolute path to the command binary (set during config loading) */
 	resolvedCommand?: string;
 	/**
@@ -378,8 +363,8 @@ export interface LspWriteSink {
 
 /**
  * Byte transport carrying one LSP JSON-RPC link. Structurally satisfied by
- * `ptree.ChildProcess<"pipe">` (local server spawn) and by the IPC link adapter
- * in `mux/daemon.ts` (broker-shared server). `exited` may reject (ptree kill).
+ * `ptree.ChildProcess<"pipe">` (local server spawn) and by the daemon `lsp` unit
+ * tunnel adapter in `client.ts` (daemon-shared server). `exited` may reject (ptree kill).
  */
 export interface LspTransport {
 	readonly stdin: LspWriteSink;
@@ -387,8 +372,10 @@ export interface LspTransport {
 	readonly exited: Promise<number>;
 	readonly exitCode: number | null;
 	readonly pid?: number;
-	/** Present and true on broker-shared mux links; `lsp reload` uses it to request a shared-server restart. */
+	/** Present and true on daemon-shared links; `lsp reload` uses it to request a shared-server restart. */
 	readonly sharedMux?: boolean;
+	/** Daemon-shared links only: why the daemon started a new identity next to a unit of the same command. */
+	readonly identitySplit?: LspIdentitySplit;
 	kill(): void;
 	peekStderr(): string;
 }
@@ -476,6 +463,8 @@ export interface LspClient {
 	buildStatusSeq?: number;
 	/** Dynamic capability registrations keyed by the server-provided registration ID. */
 	dynamicCapabilityRegistrations?: Map<string, string>;
+	/** Reports changes to the files the server registered to watch; absent on mux-shared servers, whose mux owns it. */
+	watchedFiles?: WatchedFilesForwarder;
 	openFiles: Map<string, OpenFile>;
 	/**
 	 * Documents OMP closed and will reopen (for idleness, or mid diagnostics reopen),
@@ -497,12 +486,32 @@ export interface LspClient {
 	writeQueue: Promise<void>;
 	/** Watchers of the edits the server applies through `workspace/applyEdit` (see {@link ServerEditWatcher}). */
 	serverEditWatchers?: Set<ServerEditWatcher>;
-	/** Tracks active work-done progress tokens from the server */
-	activeProgressTokens: Set<string | number>;
+	/** Open work-done progress tasks from the server (`$/progress` begun, not yet ended), by token. */
+	activeProgressTokens: Map<string | number, LspWorkProgress>;
 	/** Resolves when the server's initial project loading completes (or after timeout) */
 	projectLoaded: Promise<void>;
 	/** Call to signal that project loading has completed */
 	resolveProjectLoaded: () => void;
+}
+
+/** A work-done progress task a server has begun and not yet ended (e.g. project import, indexing). */
+export interface LspWorkProgress {
+	title: string;
+	message?: string;
+	percentage?: number;
+}
+
+/** LSP `FileChangeType` values for workspace/didChangeWatchedFiles notifications. */
+export enum FileChangeType {
+	Created = 1,
+	Changed = 2,
+	Deleted = 3,
+}
+
+/** One entry of a workspace/didChangeWatchedFiles notification. */
+export interface FileEvent {
+	uri: string;
+	type: FileChangeType;
 }
 
 // =============================================================================

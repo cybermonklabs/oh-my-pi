@@ -1,33 +1,96 @@
-import { afterAll, afterEach, beforeAll, describe, expect, it } from "bun:test";
-import * as path from "node:path";
+import { afterAll, afterEach, describe, expect, it } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
-import { Agent, type AgentMessage, type AgentTool } from "@oh-my-pi/pi-agent-core";
-import type { AssistantMessage, Model } from "@oh-my-pi/pi-ai";
-import { createMockModel, type MockModel } from "@oh-my-pi/pi-ai/providers/mock";
+import { Agent, type AgentMessage, type AgentOptions, type AgentTool } from "@oh-my-pi/pi-agent-core";
+import type { AssistantMessage, UserMessage } from "@oh-my-pi/pi-ai";
+import { createMockModel, type MockModel, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
+import { getLeftOutTurns, setLeftOutTurns } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
-import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
-import { convertToLlm, USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
+import {
+	convertToLlm,
+	kPersistedSessionEntryId,
+	type PersistedAssistantMessage,
+	USER_INTERRUPT_LABEL,
+} from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { TempDir } from "@oh-my-pi/pi-utils";
+import { createAssistantMessage, createInMemoryAuthStorage } from "./helpers/agent-session-setup";
+
+const model = getBundledModel("anthropic", "claude-sonnet-4-5");
+const refusal: MockResponse = {
+	stopReason: "error",
+	stopDetails: { type: "refusal", category: "cyber", explanation: "Declined." },
+	errorMessage: "Refusal (cyber): Declined.",
+};
+// The stream fails after a tool call streamed; the loop appends a synthetic result for the unrun call.
+const stalledWrite: MockResponse = {
+	content: [{ type: "toolCall", name: "write", arguments: { path: "plan.md", content: "x" } }],
+	stopReason: "error",
+	errorMessage: "OpenAI completions stream stalled while waiting for the next event",
+};
+
+const isAssistant = (message: AgentMessage): message is AssistantMessage => message.role === "assistant";
+const user = (content: string): UserMessage => ({ role: "user", content, timestamp: Date.now() });
+const assistant = (overrides: Partial<AssistantMessage>): AssistantMessage => ({
+	...createAssistantMessage(""),
+	content: [],
+	...overrides,
+});
+const abortedBoundary = () =>
+	assistant({ content: [{ type: "text", text: "" }], stopReason: "aborted", errorMessage: "Interrupted by user" });
+
+/** Esc during tool execution: the tool-calling turn, its result, then the aborted boundary. */
+function interruptedToolTurn(
+	name: string,
+	args: Record<string, unknown>,
+	resultText: string,
+	isError = true,
+	details?: Record<string, unknown>,
+) {
+	return [
+		assistant({ content: [{ type: "toolCall", id: "call_1", name, arguments: args }], stopReason: "toolUse" }),
+		{
+			role: "toolResult",
+			toolCallId: "call_1",
+			toolName: name,
+			content: [{ type: "text", text: resultText }],
+			isError,
+			details,
+			timestamp: Date.now(),
+		},
+		abortedBoundary(),
+	] satisfies AgentMessage[];
+}
+
+const valueSchema = type({ value: type("string") });
+function recordingTool(name: string, executed: string[]): AgentTool<typeof valueSchema, { value: string }> {
+	return {
+		name,
+		label: name,
+		description: `${name} tool`,
+		parameters: valueSchema,
+		async execute(_toolCallId, params) {
+			executed.push(params.value);
+			return { content: [{ type: "text", text: `ok:${params.value}` }], details: params };
+		},
+	};
+}
+
+function bareTool(name: string, execute: AgentTool["execute"]): AgentTool {
+	return { name, label: name, description: `${name} tool`, parameters: type({}), execute };
+}
 
 function lastAgentMessage(session: AgentSession): AssistantMessage {
 	const message = session.agent.state.messages.at(-1);
-	if (message?.role !== "assistant") {
-		throw new Error("Expected trailing assistant message");
-	}
-	return message as AssistantMessage;
+	if (message?.role !== "assistant") throw new Error("Expected trailing assistant message");
+	return message;
 }
 
-const ZERO_USAGE = {
-	input: 0,
-	output: 0,
-	cacheRead: 0,
-	cacheWrite: 0,
-	totalTokens: 0,
-	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+type StartOptions = Pick<AgentOptions, "getToolChoice" | "convertToLlm"> & {
+	tools?: AgentTool[];
+	messages?: AgentMessage[];
+	sessionManager?: SessionManager;
 };
 
 /**
@@ -52,379 +115,325 @@ function startedTurnRow(customType: string, content: string): AgentMessage {
 	};
 }
 
-/** Esc during the `ask` tool: the tool-calling turn, its cancelled result, then the aborted boundary. */
-function interruptedAskTurn(model: Model): AgentMessage[] {
-	return [
-		{
-			role: "assistant",
-			content: [{ type: "toolCall", id: "call_1", name: "ask", arguments: { value: "which?" } }],
-			api: model.api,
-			provider: model.provider,
-			model: model.id,
-			usage: ZERO_USAGE,
-			stopReason: "toolUse",
-			timestamp: Date.now(),
-		},
-		{
-			role: "toolResult",
-			toolCallId: "call_1",
-			toolName: "ask",
-			content: [{ type: "text", text: "Ask tool was cancelled by the user" }],
-			isError: true,
-			timestamp: Date.now(),
-		},
-		{
-			role: "assistant",
-			content: [{ type: "text", text: "" }],
-			api: model.api,
-			provider: model.provider,
-			model: model.id,
-			usage: ZERO_USAGE,
-			stopReason: "aborted",
-			errorMessage: "Interrupted by user",
-			timestamp: Date.now(),
-		},
-	];
-}
-
-const valueSchema = type({ value: type("string") });
-function recordingTool(name: string, executed: string[]): AgentTool<typeof valueSchema, { value: string }> {
-	return {
-		name,
-		label: name,
-		description: `${name} tool`,
-		parameters: valueSchema,
-		async execute(_toolCallId, params) {
-			executed.push(params.value);
-			return { content: [{ type: "text", text: `ok:${params.value}` }], details: params };
-		},
-	};
-}
-
 describe("AgentSession manual retry", () => {
-	let tempDir: TempDir;
-	let authStorage: AuthStorage;
-	let session: AgentSession | undefined;
-	let modelRegistry: ModelRegistry;
-
-	beforeAll(async () => {
-		tempDir = TempDir.createSync("@pi-manual-retry-");
-		authStorage = await AuthStorage.create(path.join(tempDir.path(), "testauth.db"));
-		authStorage.keys.setRuntime("anthropic", "test-key");
-		modelRegistry = new ModelRegistry(authStorage);
-	});
+	const authStorage = createInMemoryAuthStorage();
+	authStorage.keys.setRuntime("anthropic", "test-key");
+	const modelRegistry = new ModelRegistry(authStorage);
+	const sessions: AgentSession[] = [];
 
 	afterEach(async () => {
-		if (session) {
+		for (const session of sessions.splice(0)) await session.dispose();
+	});
+
+	afterAll(() => authStorage.close());
+
+	function startSession(
+		mock: MockModel,
+		{ tools = [], messages = [], sessionManager = SessionManager.inMemory(), ...agentOptions }: StartOptions = {},
+	): AgentSession {
+		const agent = new Agent({
+			getApiKey: requested => `${requested.provider}-test-key`,
+			initialState: { model, systemPrompt: ["Test"], tools, messages },
+			streamFn: mock.stream,
+			...agentOptions,
+		});
+		const session = new AgentSession({
+			agent,
+			sessionManager,
+			settings: Settings.isolated({
+				"compaction.enabled": false,
+				"retry.enabled": false,
+				"retry.modelFallback": false,
+			}),
+			modelRegistry,
+			toolRegistry: new Map(tools.map(tool => [tool.name, tool])),
+		});
+		session.subscribe(() => {});
+		sessions.push(session);
+		return session;
+	}
+
+	async function prompt(session: AgentSession, text: string): Promise<void> {
+		await session.prompt(text);
+		await session.waitForIdle();
+	}
+
+	it("retries only the selected carried reply when masking changed its text, preserving an identical earlier entry", async () => {
+		const manager = SessionManager.inMemory();
+		const promptMessage = user("retry the latest failed custom turn");
+		manager.appendMessage(promptMessage);
+		const failed = assistant({
+			content: [{ type: "text", text: "masked partial reply" }],
+			stopReason: "error",
+			errorMessage: "request failed",
+			timestamp: 2,
+		});
+		const firstId = manager.appendMessage(failed);
+		manager.appendCustomMessageEntry(
+			"peer-card",
+			"another turn",
+			false,
+			undefined,
+			"agent",
+			3,
+			undefined,
+			undefined,
+			true,
+		);
+		const selectedId = manager.appendMessage({ ...failed });
+		const restoredContent = [{ type: "text" as const, text: "restored partial reply" }];
+		const first: PersistedAssistantMessage = {
+			...failed,
+			content: restoredContent,
+			[kPersistedSessionEntryId]: firstId,
+		};
+		const selected: PersistedAssistantMessage = {
+			...failed,
+			content: restoredContent,
+			[kPersistedSessionEntryId]: selectedId,
+		};
+		const carrier = { ...promptMessage };
+		const custom = startedTurnRow("peer-card", "another turn");
+		setLeftOutTurns(carrier, [first]);
+		setLeftOutTurns(custom, [selected]);
+		const mock = createMockModel({ responses: [{ content: ["recovered"], stopReason: "stop" }] });
+		const session = startSession(mock, { sessionManager: manager, messages: [carrier, custom] });
+
+		expect(await session.retry()).toBe(true);
+		await session.waitForIdle();
+
+		const remaining = getLeftOutTurns(session.agent.state.messages[0]);
+		expect(remaining).toEqual([first]);
+		expect(getLeftOutTurns(session.agent.state.messages[1])).toBeUndefined();
+		const markers = manager
+			.getBranch()
+			.flatMap(entry => (entry.type === "custom" && entry.customType === "retry-replaced-turn" ? [entry.data] : []));
+		expect(markers).toEqual([{ entryId: selectedId }]);
+		expect(mock.calls).toHaveLength(1);
+		expect(lastAgentMessage(session).content).toEqual([{ type: "text", text: "recovered" }]);
+	});
+
+	// The custom row is the last row. It is context the aborted turn trails, as it is for a row that started no turn,
+	// so the session offers the Retry of the aborted tool call and retries it with the custom row kept.
+	it.each(STARTED_TURN_ROWS)(
+		"retries an aborted tool-call turn past %s no answer followed",
+		async (_label, customType, content) => {
+			const executed: string[] = [];
+			const mock = createMockModel({ responses: [{ content: ["retried past the row"], stopReason: "stop" }] });
+			const session = startSession(mock, {
+				tools: [recordingTool("ask", executed)],
+				messages: [
+					user("ask me"),
+					...interruptedToolTurn("ask", { value: "which?" }, "Ask tool was cancelled by the user"),
+					startedTurnRow(customType, content),
+				],
+			});
+			expect(session.hasAbortedToolCallTail).toBe(true);
+			await expect(session.retry()).resolves.toBe(true);
+			await session.waitForIdle();
+			expect(executed).toEqual([]);
+			expect(mock.calls).toHaveLength(1);
+			const messages = session.agent.state.messages;
+			expect(messages.map(message => message.role)).toEqual([
+				"user",
+				"assistant",
+				"toolResult",
+				"custom",
+				"assistant",
+			]);
+			const kept = messages[3];
+			expect(kept.role === "custom" ? kept.customType : undefined).toBe(customType);
+			expect(lastAgentMessage(session).content).toContainEqual({ type: "text", text: "retried past the row" });
+		},
+	);
+
+	// The same after a reopen. The rebuild leaves the failed tool-call turn and its result out of the active context and
+	// carries them on the prompt: the Retry picks the carried turn. The "Retry" offer reads the stored transcript, which
+	// ends with the custom row.
+	it.each(STARTED_TURN_ROWS)(
+		"retries a stored failed tool-call turn past %s no answer followed, after a reopen",
+		async (_label, customType, content) => {
+			const mock = createMockModel({
+				responses: [stalledWrite, { content: ["recovered past the row"], stopReason: "stop" }],
+			});
+			const sessionManager = SessionManager.inMemory();
+			let session = startSession(mock, { sessionManager });
+			await prompt(session, "write before the row");
+			sessionManager.appendCustomMessageEntry(
+				customType,
+				content,
+				false,
+				undefined,
+				"agent",
+				Date.now(),
+				undefined,
+				undefined,
+				true,
+			);
+			const reopenedManager = SessionManager.inMemory();
+			reopenedManager.restoreState(sessionManager.captureState());
 			await session.dispose();
-			session = undefined;
-		}
-	});
+			const restoredMessages = reopenedManager.buildSessionContext().messages;
+			// The failed turn left the active context: the rebuild ends with the prompt and the custom row (stored with
+			// `startedTurn: true` where the session records that mark).
+			expect(restoredMessages.map(message => message.role)).toEqual(["user", "custom"]);
+			session = startSession(mock, { sessionManager: reopenedManager, messages: restoredMessages });
+			expect(session.hasAbortedToolCallTail).toBe(true);
+			await expect(session.retry()).resolves.toBe(true);
+			await session.waitForIdle();
+			expect(mock.calls).toHaveLength(2);
+			expect(lastAgentMessage(session).content).toContainEqual({ type: "text", text: "recovered past the row" });
+		},
+	);
 
-	afterAll(() => {
-		authStorage.close();
-		tempDir.removeSync();
-	});
+	it.each([
+		{
+			failure: "a thrown request",
+			response: { throw: "manual retry test failure" },
+			tail: "assistant",
+			aborted: false,
+		},
+		{ failure: "a mid-tool-call stream stall", response: stalledWrite, tail: "toolResult", aborted: true },
+	] satisfies Array<{ failure: string; response: MockResponse; tail: AgentMessage["role"]; aborted: boolean }>)(
+		"replaces the turn failed by $failure with a fresh attempt",
+		async ({ response, tail, aborted }) => {
+			const mock = createMockModel({ responses: [response, { content: ["recovered"], stopReason: "stop" }] });
+			const session = startSession(mock);
+			await prompt(session, "fail once");
 
-	it("removes the failed assistant turn and continues with a fresh attempt", async () => {
-		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
-		if (!model) {
-			throw new Error("Expected bundled Anthropic test model to exist");
-		}
+			const messages = session.agent.state.messages;
+			expect(messages.at(-1)?.role).toBe(tail);
+			expect(messages.findLast(isAssistant)?.stopReason).toBe("error");
+			expect(session.hasAbortedToolCallTail).toBe(aborted);
 
+			await expect(session.retry()).resolves.toBe(true);
+			await session.waitForIdle();
+			expect(mock.calls).toHaveLength(2);
+			expect(lastAgentMessage(session).stopReason).toBe("stop");
+			expect(lastAgentMessage(session).content).toContainEqual({ type: "text", text: "recovered" });
+		},
+	);
+
+	it.each(["retry", "new", "clear", "tree"])("handles a pruned refusal before %s", async action => {
 		const mock = createMockModel({
 			responses: [
-				{ throw: "manual retry test failure" },
-				{ content: ["recovered after manual retry"], stopReason: "stop" },
+				{ content: ["previous answer"], stopReason: "stop" },
+				refusal,
+				{ content: ["retried answer"], stopReason: "stop" },
 			],
 		});
-		const agent = new Agent({
-			getApiKey: model => `${model.provider}-test-key`,
-			initialState: {
-				model,
-				systemPrompt: ["Test"],
-				tools: [],
-				messages: [],
-			},
-			streamFn: mock.stream,
-		});
-		session = new AgentSession({
-			agent,
-			sessionManager: SessionManager.inMemory(),
-			settings: Settings.isolated({ "compaction.enabled": false, "retry.enabled": false }),
-			modelRegistry,
-		});
-		session.subscribe(() => {});
+		const session = startSession(mock);
+		await prompt(session, "first prompt");
+		const previousLeaf = session.sessionManager.getLeafId();
+		if (!previousLeaf) throw new Error("Expected the previous answer to be persisted");
 
-		await session.prompt("fail once");
-		await session.waitForIdle();
-		expect(lastAgentMessage(session).stopReason).toBe("error");
+		await prompt(session, "second prompt");
+		expect(session.getLastAssistantMessage()?.stopReason).toBe("error");
+		expect(session.agent.state.messages.at(-1)?.role).toBe("user");
+		expect(
+			session.sessionManager
+				.buildSessionContext({ transcript: true })
+				.messages.some(message => message.role === "assistant" && message.stopReason === "error"),
+		).toBe(false);
 
-		await expect(session.retry()).resolves.toBe(true);
-		await session.waitForIdle();
+		if (action === "retry") {
+			await expect(session.retry()).resolves.toBe(true);
+			await session.waitForIdle();
 
-		expect(mock.calls.length).toBe(2);
-		expect(lastAgentMessage(session).stopReason).toBe("stop");
-		expect(lastAgentMessage(session).content).toContainEqual({ type: "text", text: "recovered after manual retry" });
-	});
-
-	it("returns false when the trailing assistant turn succeeded", async () => {
-		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
-		if (!model) {
-			throw new Error("Expected bundled Anthropic test model to exist");
+			expect(mock.calls).toHaveLength(3);
+			const request = mock.calls[2].context.messages;
+			expect(request.filter(message => message.role === "user").map(message => message.content)).toEqual([
+				[{ type: "text", text: "first prompt" }],
+				[{ type: "text", text: "second prompt" }],
+			]);
+			expect(request.filter(message => message.role === "assistant").map(message => message.content)).toEqual([
+				[{ type: "text", text: "previous answer" }],
+			]);
+			expect(session.getLastAssistantMessage()?.content).toEqual([{ type: "text", text: "retried answer" }]);
+		} else if (action === "new") {
+			await session.newSession();
+		} else if (action === "clear") {
+			await session.resetSessionContext();
+		} else {
+			await session.navigateTree(previousLeaf, { summarize: false });
 		}
-
-		const mock = createMockModel({
-			responses: [{ content: ["already done"], stopReason: "stop" }],
-		});
-		const agent = new Agent({
-			getApiKey: model => `${model.provider}-test-key`,
-			initialState: {
-				model,
-				systemPrompt: ["Test"],
-				tools: [],
-				messages: [],
-			},
-			streamFn: mock.stream,
-		});
-		session = new AgentSession({
-			agent,
-			sessionManager: SessionManager.inMemory(),
-			settings: Settings.isolated({ "compaction.enabled": false }),
-			modelRegistry,
-		});
-		session.subscribe(() => {});
-
-		await session.prompt("succeed");
-		await session.waitForIdle();
 
 		await expect(session.retry()).resolves.toBe(false);
-		expect(mock.calls.length).toBe(1);
-		expect(lastAgentMessage(session).content).toContainEqual({ type: "text", text: "already done" });
+		expect(mock.calls).toHaveLength(action === "retry" ? 3 : 2);
 	});
 
-	it("retries past synthetic tool results left by a mid-tool-call stream stall", async () => {
-		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
-		if (!model) {
-			throw new Error("Expected bundled Anthropic test model to exist");
-		}
-
-		// First turn stalls mid-tool-call: the assistant emits a `write` tool call
-		// but the stream ends with an error before it runs, so `stopReason: "error"`.
-		// The agent loop then appends a synthetic tool_result for the un-run call,
-		// which trails the failed assistant turn in agent state.
+	it("prunes a refused turn together with the synthetic results of its unrun tool calls", async () => {
 		const mock = createMockModel({
 			responses: [
 				{
-					content: [{ type: "toolCall", name: "write", arguments: { path: "plan.md", content: "x" } }],
-					stopReason: "error",
-					errorMessage: "OpenAI completions stream stalled while waiting for the next event",
+					...refusal,
+					content: [{ type: "toolCall", id: "refused-call", name: "read", arguments: { path: "a.txt" } }],
 				},
-				{ content: ["recovered after stalled tool call"], stopReason: "stop" },
+				{ content: ["next answer"], stopReason: "stop" },
 			],
 		});
-		const agent = new Agent({
-			getApiKey: model => `${model.provider}-test-key`,
-			initialState: {
-				model,
-				systemPrompt: ["Test"],
-				tools: [],
-				messages: [],
-			},
-			streamFn: mock.stream,
-		});
-		session = new AgentSession({
-			agent,
-			sessionManager: SessionManager.inMemory(),
-			settings: Settings.isolated({ "compaction.enabled": false, "retry.enabled": false }),
-			modelRegistry,
-		});
-		session.subscribe(() => {});
-
-		await session.prompt("write the plan");
-		await session.waitForIdle();
-
-		// The failed assistant turn is shadowed by a trailing synthetic tool_result.
-		const messages = session.agent.state.messages;
-		expect(messages.at(-1)?.role).toBe("toolResult");
-		const failedAssistant = messages.findLast(m => m.role === "assistant") as AssistantMessage;
-		expect(failedAssistant.stopReason).toBe("error");
+		const session = startSession(mock);
+		await prompt(session, "refused prompt");
+		expect(session.getLastAssistantMessage()?.stopReason).toBe("error");
+		expect(session.agent.state.messages.map(message => message.role)).toEqual(["user"]);
 		expect(session.hasAbortedToolCallTail).toBe(true);
 
-		await expect(session.retry()).resolves.toBe(true);
-		await session.waitForIdle();
-
-		expect(mock.calls.length).toBe(2);
-		expect(lastAgentMessage(session).stopReason).toBe("stop");
-		expect(lastAgentMessage(session).content).toContainEqual({
-			type: "text",
-			text: "recovered after stalled tool call",
-		});
+		await prompt(session, "next prompt");
+		expect(mock.calls[1].context.messages.map(message => message.role)).toEqual(["user", "user"]);
+		expect(session.hasAbortedToolCallTail).toBe(false);
 	});
 
-	it("reports an aborted tool-call tail only when the failed turn ended on a tool call", async () => {
-		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
-		if (!model) {
-			throw new Error("Expected bundled Anthropic test model to exist");
-		}
+	it("returns false when the trailing assistant turn succeeded", async () => {
+		const mock = createMockModel({ responses: [{ content: ["already done"], stopReason: "stop" }] });
+		const session = startSession(mock);
+		await prompt(session, "succeed");
 
-		const mock = createMockModel({ responses: [] });
-		const agent = new Agent({
-			getApiKey: model => `${model.provider}-test-key`,
-			initialState: {
-				model,
-				systemPrompt: ["Test"],
-				tools: [],
-				messages: [],
-			},
-			streamFn: mock.stream,
-		});
-		session = new AgentSession({
-			agent,
-			sessionManager: SessionManager.inMemory(),
-			settings: Settings.isolated({ "compaction.enabled": false, "retry.enabled": false }),
-			modelRegistry,
-		});
-		session.subscribe(() => {});
+		await expect(session.retry()).resolves.toBe(false);
+		expect(mock.calls).toHaveLength(1);
+		expect(lastAgentMessage(session).content).toContainEqual({ type: "text", text: "already done" });
+	});
 
-		const zeroUsage = {
-			input: 0,
-			output: 0,
-			cacheRead: 0,
-			cacheWrite: 0,
-			totalTokens: 0,
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-		};
-		const user = { role: "user", content: "run the tool", timestamp: Date.now() } as const;
-		const toolTurn: AssistantMessage = {
-			role: "assistant",
-			content: [{ type: "toolCall", id: "call_1", name: "bash", arguments: { command: "ls" } }],
-			api: model.api,
-			provider: model.provider,
-			model: model.id,
-			usage: zeroUsage,
-			stopReason: "toolUse",
-			timestamp: Date.now(),
-		};
-		const abortedBoundary: AssistantMessage = {
-			role: "assistant",
-			content: [{ type: "text", text: "" }],
-			api: model.api,
-			provider: model.provider,
-			model: model.id,
-			usage: zeroUsage,
-			stopReason: "aborted",
-			errorMessage: "Stopped before model call",
-			timestamp: Date.now(),
-		};
-		const toolResult = (isError: boolean) => ({
-			role: "toolResult" as const,
-			toolCallId: "call_1",
-			toolName: "bash",
-			content: [{ type: "text" as const, text: isError ? "aborted" : "ok" }],
-			isError,
-			timestamp: Date.now(),
-		});
-
-		// Esc landed during tool execution: errored result right before the boundary.
-		agent.replaceMessages([user, toolTurn, toolResult(true), abortedBoundary]);
-		expect(session.hasAbortedToolCallTail).toBe(true);
-
+	it.each([
+		{
+			tail: "an errored tool result",
+			messages: interruptedToolTurn("bash", { command: "ls" }, "aborted"),
+			expected: true,
+		},
 		// The tool completed; the abort only killed the next model call.
-		agent.replaceMessages([user, toolTurn, toolResult(false), abortedBoundary]);
-		expect(session.hasAbortedToolCallTail).toBe(false);
-
-		// Abort with no tool activity in the turn at all.
-		agent.replaceMessages([user, abortedBoundary]);
-		expect(session.hasAbortedToolCallTail).toBe(false);
+		{
+			tail: "a completed tool result",
+			messages: interruptedToolTurn("bash", { command: "ls" }, "ok", false),
+			expected: false,
+		},
+		{ tail: "no tool activity", messages: [abortedBoundary()], expected: false },
+	])("reports hasAbortedToolCallTail=$expected for an aborted boundary after $tail", ({ messages, expected }) => {
+		const session = startSession(createMockModel(), { messages: [user("run the tool"), ...messages] });
+		expect(session.hasAbortedToolCallTail).toBe(expected);
 	});
 
-	it("re-executes the aborted tool call instead of re-issuing it via the model", async () => {
-		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
-		if (!model) {
-			throw new Error("Expected bundled Anthropic test model to exist");
-		}
-
-		const toolSchema = type({ value: type("string") });
+	it("executes a tool skipped before dispatch instead of re-issuing it via the model", async () => {
 		const executed: string[] = [];
-		const probeTool: AgentTool<typeof toolSchema, { value: string }> = {
-			name: "probe",
-			label: "Probe",
-			description: "Probe tool",
-			parameters: toolSchema,
-			async execute(_toolCallId, params) {
-				executed.push(params.value);
-				return { content: [{ type: "text", text: `ok:${params.value}` }], details: params };
-			},
-		};
 		// One response only: the retry must re-run the tool directly, spending the
 		// single model call on the continuation after the fresh result.
 		const mock = createMockModel({ responses: [{ content: ["done after replay"], stopReason: "stop" }] });
-		const zeroUsage = {
-			input: 0,
-			output: 0,
-			cacheRead: 0,
-			cacheWrite: 0,
-			totalTokens: 0,
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-		};
-		// Esc landed during tool execution: complete tool-calling turn, errored
-		// result, aborted boundary.
-		const toolTurn: AssistantMessage = {
-			role: "assistant",
-			content: [{ type: "toolCall", id: "call_1", name: "probe", arguments: { value: "again" } }],
-			api: model.api,
-			provider: model.provider,
-			model: model.id,
-			usage: zeroUsage,
-			stopReason: "toolUse",
-			timestamp: Date.now(),
-		};
-		const agent = new Agent({
-			getApiKey: model => `${model.provider}-test-key`,
-			initialState: {
-				model,
-				systemPrompt: ["Test"],
-				tools: [probeTool],
-				messages: [
-					{ role: "user", content: "run the probe", timestamp: Date.now() },
-					toolTurn,
-					{
-						role: "toolResult",
-						toolCallId: "call_1",
-						toolName: "probe",
-						content: [{ type: "text", text: "Execution interrupted" }],
-						isError: true,
-						timestamp: Date.now(),
-					},
-					{
-						role: "assistant",
-						content: [{ type: "text", text: "" }],
-						api: model.api,
-						provider: model.provider,
-						model: model.id,
-						usage: zeroUsage,
-						stopReason: "aborted",
-						errorMessage: "Interrupted by user",
-						timestamp: Date.now(),
-					},
-				],
-			},
-			streamFn: mock.stream,
+		const session = startSession(mock, {
+			tools: [recordingTool("probe", executed)],
+			messages: [
+				user("run the probe"),
+				// Esc landed after the arguments finished streaming but before the tool started.
+				...interruptedToolTurn("probe", { value: "again" }, "Execution interrupted", true, {
+					__synthetic: true,
+					executed: false,
+					source: "interrupt_skipped",
+				}),
+			],
 		});
-		session = new AgentSession({
-			agent,
-			sessionManager: SessionManager.inMemory(),
-			settings: Settings.isolated({ "compaction.enabled": false, "retry.enabled": false }),
-			modelRegistry,
-		});
-		session.subscribe(() => {});
 
 		await expect(session.retry()).resolves.toBe(true);
 		await session.waitForIdle();
 
 		expect(executed).toEqual(["again"]);
-		expect(mock.calls.length).toBe(1);
+		expect(mock.calls).toHaveLength(1);
 		const messages = session.agent.state.messages;
 		expect(messages.map(message => message.role)).toEqual(["user", "assistant", "toolResult", "assistant"]);
 		const replayResult = messages[2];
@@ -496,12 +505,13 @@ describe("AgentSession manual retry", () => {
 			},
 			streamFn: mock.stream,
 		});
-		session = new AgentSession({
+		const session = new AgentSession({
 			agent,
 			sessionManager: SessionManager.inMemory(),
 			settings: Settings.isolated({ "compaction.enabled": false, "retry.enabled": false }),
 			modelRegistry,
 		});
+		sessions.push(session);
 		session.subscribe(() => {});
 
 		await expect(session.retry()).resolves.toBe(false);
@@ -512,90 +522,89 @@ describe("AgentSession manual retry", () => {
 		expect(session.agent.state.messages.map(message => message.role)).toEqual(["user", "assistant", "toolResult"]);
 	});
 
-	it("retries an aborted tool-call turn past a background-job result folded in after the interrupt", async () => {
-		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
-		if (!model) {
-			throw new Error("Expected bundled Anthropic test model to exist");
-		}
+	const probeCall = (id: string, value: string): MockResponse => ({
+		content: [{ type: "toolCall", id, name: "probe", arguments: { value } }],
+	});
 
-		const toolSchema = type({ question: type("string") });
-		const executed: string[] = [];
-		const askTool: AgentTool<typeof toolSchema, { question: string }> = {
-			name: "ask",
-			label: "Ask",
-			description: "Ask tool",
-			parameters: toolSchema,
-			async execute(_toolCallId, params) {
-				executed.push(params.question);
-				return { content: [{ type: "text", text: "answered" }], details: params };
-			},
-		};
-		const mock = createMockModel({ responses: [{ content: ["retried with job result"], stopReason: "stop" }] });
-		const zeroUsage = {
-			input: 0,
-			output: 0,
-			cacheRead: 0,
-			cacheWrite: 0,
-			totalTokens: 0,
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-		};
-		// #17266: the user cancelled `ask`, then a background job finished while
-		// idle and its async-result was folded in behind the aborted boundary.
-		const agent = new Agent({
-			getApiKey: model => `${model.provider}-test-key`,
-			initialState: {
-				model,
-				systemPrompt: ["Test"],
-				tools: [askTool],
-				messages: [
-					{ role: "user", content: "start the job, then ask me", timestamp: Date.now() },
-					{
-						role: "assistant",
-						content: [{ type: "toolCall", id: "call_ask", name: "ask", arguments: { question: "which?" } }],
-						api: model.api,
-						provider: model.provider,
-						model: model.id,
-						usage: zeroUsage,
-						stopReason: "toolUse",
-						timestamp: Date.now(),
-					},
-					{
-						role: "toolResult",
-						toolCallId: "call_ask",
-						toolName: "ask",
-						content: [{ type: "text", text: "Ask tool was cancelled by the user" }],
-						isError: true,
-						timestamp: Date.now(),
-					},
-					{
-						role: "assistant",
-						content: [{ type: "text", text: "" }],
-						api: model.api,
-						provider: model.provider,
-						model: model.id,
-						usage: zeroUsage,
-						stopReason: "aborted",
-						errorMessage: "Interrupted by user",
-						timestamp: Date.now(),
-					},
-					{
-						role: "custom",
-						customType: "async-result",
-						content: "Background job bg_1 finished: build ok",
-						display: true,
-						timestamp: Date.now(),
-					},
+	it.each([
+		{
+			ending: "the loop aborts after the forced turns",
+			// The reminded turn and all three forced turns call `probe` instead.
+			failedTurns: [
+				probeCall("call_1", "first"),
+				probeCall("call_2", "second"),
+				probeCall("call_3", "third"),
+				probeCall("call_4", "refused"),
+			],
+		},
+		{
+			ending: "the forced turn after a refusal fails",
+			failedTurns: [
+				probeCall("call_1", "refused"),
+				{ content: [], stopReason: "error", errorMessage: "invalid_request_error: bad request" },
+			],
+		},
+	] satisfies Array<{ ending: string; failedTurns: MockResponse[] }>)(
+		"does not replay a call the soft tool requirement refused when retrying after $ending",
+		async ({ failedTurns }) => {
+			const executed: string[] = [];
+			let pending = true;
+			const resolveTool = bareTool("resolve", async () => {
+				pending = false;
+				return { content: [{ type: "text", text: "resolved" }] };
+			});
+			const mock = createMockModel({
+				responses: [
+					...failedTurns,
+					{ content: [{ type: "toolCall", id: "call_5", name: "resolve", arguments: {} }] },
+					{ content: ["done"], stopReason: "stop" },
 				],
-			},
-			streamFn: mock.stream,
+			});
+			const session = startSession(mock, {
+				tools: [recordingTool("probe", executed), resolveTool],
+				getToolChoice: () =>
+					pending
+						? {
+								soft: true,
+								id: "preview-1",
+								toolName: "resolve",
+								reminder: [user("Resolve the pending preview.")],
+							}
+						: undefined,
+			});
+
+			await session.prompt("rename the greeting");
+			expect(lastAgentMessage(session).stopReason).toBe("error");
+			// The turn's last tool results are refusals, not tools that died mid-run, so no retry hint.
+			expect(session.hasAbortedToolCallTail).toBe(false);
+
+			await expect(session.retry()).resolves.toBe(true);
+			await session.waitForIdle();
+			expect(executed).toEqual([]);
+			expect(pending).toBe(false);
+			expect(lastAgentMessage(session).content).toContainEqual({ type: "text", text: "done" });
+		},
+	);
+
+	it("retries an aborted tool-call turn past a background-job result folded in after the interrupt (#17266)", async () => {
+		const executed: string[] = [];
+		const mock = createMockModel({ responses: [{ content: ["retried with job result"], stopReason: "stop" }] });
+		// The user cancelled `ask`, then a background job finished while idle and
+		// its async-result was folded in behind the aborted boundary.
+		const session = startSession(mock, {
+			tools: [recordingTool("ask", executed)],
+			messages: [
+				user("start the job, then ask me"),
+				...interruptedToolTurn("ask", { value: "which?" }, "Ask tool was cancelled by the user"),
+				{
+					role: "custom",
+					customType: "async-result",
+					content: "Background job bg_1 finished: build ok",
+					display: true,
+					timestamp: Date.now(),
+				},
+			],
 		});
-		session = new AgentSession({
-			agent,
-			sessionManager: SessionManager.inMemory(),
-			settings: Settings.isolated({ "compaction.enabled": false, "retry.enabled": false }),
-			modelRegistry,
-		});
-		session.subscribe(() => {});
 
 		expect(session.hasAbortedToolCallTail).toBe(true);
 		await expect(session.retry()).resolves.toBe(true);
@@ -604,7 +613,7 @@ describe("AgentSession manual retry", () => {
 		// A tool replay would cut the job result out of history; the retry
 		// re-attempts the model call with the result still in context instead.
 		expect(executed).toEqual([]);
-		expect(mock.calls.length).toBe(1);
+		expect(mock.calls).toHaveLength(1);
 		const messages = session.agent.state.messages;
 		expect(messages.map(message => message.role)).toEqual(["user", "assistant", "toolResult", "custom", "assistant"]);
 		const delivery = messages[3];
@@ -612,205 +621,32 @@ describe("AgentSession manual retry", () => {
 		expect(lastAgentMessage(session).content).toContainEqual({ type: "text", text: "retried with job result" });
 	});
 
-	/** An Anthropic session over `mock` with `messages` as its context, retries and compaction off. */
-	function startedTurnSession(
-		mock: MockModel,
-		{
-			tools = [],
-			messages = [],
-			sessionManager = SessionManager.inMemory(),
-		}: { tools?: AgentTool[]; messages?: AgentMessage[]; sessionManager?: SessionManager } = {},
-	): AgentSession {
-		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
-		if (!model) throw new Error("Expected bundled Anthropic test model to exist");
-		const agent = new Agent({
-			getApiKey: requested => `${requested.provider}-test-key`,
-			initialState: { model, systemPrompt: ["Test"], tools, messages },
-			streamFn: mock.stream,
-		});
-		const started = new AgentSession({
-			agent,
-			sessionManager,
-			settings: Settings.isolated({ "compaction.enabled": false, "retry.enabled": false }),
-			modelRegistry,
-			toolRegistry: new Map(tools.map(tool => [tool.name, tool])),
-		});
-		started.subscribe(() => {});
-		return started;
-	}
-
-	// The custom row is the last row. It is context the aborted turn trails, as it is for a row that started no turn,
-	// so the session offers the Retry of the aborted tool call and retries it with the custom row kept.
-	it.each(STARTED_TURN_ROWS)(
-		"retries an aborted tool-call turn past %s no answer followed",
-		async (_label, customType, content) => {
-			const model = getBundledModel("anthropic", "claude-sonnet-4-5");
-			if (!model) throw new Error("Expected bundled Anthropic test model to exist");
-			const executed: string[] = [];
-			const mock = createMockModel({ responses: [{ content: ["retried past the row"], stopReason: "stop" }] });
-			session = startedTurnSession(mock, {
-				tools: [recordingTool("ask", executed)],
-				messages: [
-					{ role: "user", content: "ask me", timestamp: Date.now() },
-					...interruptedAskTurn(model),
-					startedTurnRow(customType, content),
-				],
-			});
-
-			expect(session.hasAbortedToolCallTail).toBe(true);
-			await expect(session.retry()).resolves.toBe(true);
-			await session.waitForIdle();
-
-			expect(executed).toEqual([]);
-			expect(mock.calls).toHaveLength(1);
-			const messages = session.agent.state.messages;
-			expect(messages.map(message => message.role)).toEqual([
-				"user",
-				"assistant",
-				"toolResult",
-				"custom",
-				"assistant",
-			]);
-			const kept = messages[3];
-			expect(kept.role === "custom" ? kept.customType : undefined).toBe(customType);
-			expect(lastAgentMessage(session).content).toContainEqual({ type: "text", text: "retried past the row" });
-		},
-	);
-
-	// The same after a reopen. The rebuild leaves the failed tool-call turn and its result out of the active context and
-	// carries them on the prompt, since the custom row after them started a turn: the Retry picks the carried turn. The
-	// "Retry" offer reads the stored transcript, which ends with the custom row.
-	it.each(STARTED_TURN_ROWS)(
-		"retries a stored failed tool-call turn past %s no answer followed, after a reopen",
-		async (_label, customType, content) => {
-			const mock = createMockModel({
-				responses: [
-					{
-						content: [{ type: "toolCall", name: "write", arguments: { path: "plan.md", content: "x" } }],
-						stopReason: "error",
-						errorMessage: "OpenAI completions stream stalled while waiting for the next event",
-					},
-					{ content: ["recovered past the row"], stopReason: "stop" },
-				],
-			});
-			const sessionManager = SessionManager.inMemory();
-			session = startedTurnSession(mock, { sessionManager });
-			await session.prompt("write before the row");
-			await session.waitForIdle();
-			sessionManager.appendCustomMessageEntry(
-				customType,
-				content,
-				false,
-				undefined,
-				"agent",
-				Date.now(),
-				undefined,
-				true,
-			);
-
-			const reopenedManager = SessionManager.inMemory();
-			reopenedManager.restoreState(sessionManager.captureState());
-			await session.dispose();
-			session = undefined;
-			const restoredMessages = reopenedManager.buildSessionContext().messages;
-			// The failed turn left the active context: the rebuild ends with the prompt and the custom row (stored with
-			// `startedTurn: true` where the session records that mark).
-			expect(restoredMessages.map(message => message.role)).toEqual(["user", "custom"]);
-
-			session = startedTurnSession(mock, { sessionManager: reopenedManager, messages: restoredMessages });
-			expect(session.hasAbortedToolCallTail).toBe(true);
-			await expect(session.retry()).resolves.toBe(true);
-			await session.waitForIdle();
-			expect(mock.calls).toHaveLength(2);
-			expect(lastAgentMessage(session).content).toContainEqual({ type: "text", text: "recovered past the row" });
-		},
-	);
-
 	it("retries a persisted failed turn after rebuilding provider context", async () => {
-		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
-		if (!model) {
-			throw new Error("Expected bundled Anthropic test model to exist");
-		}
-
 		const mock = createMockModel({
-			responses: [
-				{
-					content: [{ type: "toolCall", name: "write", arguments: { path: "plan.md", content: "x" } }],
-					stopReason: "error",
-					errorMessage: "stream stalled before the tool ran",
-				},
-				{ content: ["recovered after session reopen"], stopReason: "stop" },
-			],
+			responses: [stalledWrite, { content: ["recovered after session reopen"], stopReason: "stop" }],
 		});
 		const sessionManager = SessionManager.inMemory();
-		const agent = new Agent({
-			getApiKey: model => `${model.provider}-test-key`,
-			initialState: {
-				model,
-				systemPrompt: ["Test"],
-				tools: [],
-				messages: [],
-			},
-			streamFn: mock.stream,
-		});
-		session = new AgentSession({
-			agent,
-			sessionManager,
-			settings: Settings.isolated({ "compaction.enabled": false, "retry.enabled": false }),
-			modelRegistry,
-		});
-		session.subscribe(() => {});
-
-		await session.prompt("write before reopen");
-		await session.waitForIdle();
-		const failedAssistant = session.agent.state.messages.findLast(
-			(message): message is AssistantMessage => message.role === "assistant",
-		);
-		expect(failedAssistant?.stopReason).toBe("error");
+		const original = startSession(mock, { sessionManager });
+		await prompt(original, "write before reopen");
+		expect(original.agent.state.messages.findLast(isAssistant)?.stopReason).toBe("error");
 
 		const reopenedManager = SessionManager.inMemory();
 		reopenedManager.restoreState(sessionManager.captureState());
-		await session.dispose();
-		session = undefined;
-
+		// The failed tool-call turn AND its synthetic tool result both leave provider
+		// context: a stranded tool result with no tool_use is rejected by converters.
 		const restoredMessages = reopenedManager.buildSessionContext().messages;
-		// The failed tool-call turn AND its paired synthetic tool result are both
-		// dropped from provider context — leaving a stranded tool result with no
-		// preceding tool_use would be rejected by provider converters.
 		expect(restoredMessages.map(message => message.role)).toEqual(["user"]);
 		const transcriptMessages = reopenedManager.buildSessionContext({ transcript: true }).messages;
 		expect(transcriptMessages.at(-1)?.role).toBe("toolResult");
-		const transcriptAssistant = transcriptMessages.findLast(
-			(message): message is AssistantMessage => message.role === "assistant",
-		);
-		expect(transcriptAssistant?.stopReason).toBe("error");
+		expect(transcriptMessages.findLast(isAssistant)?.stopReason).toBe("error");
 
-		const reopenedAgent = new Agent({
-			getApiKey: model => `${model.provider}-test-key`,
-			initialState: {
-				model,
-				systemPrompt: ["Test"],
-				tools: [],
-				messages: restoredMessages,
-			},
-			streamFn: mock.stream,
-		});
-		session = new AgentSession({
-			agent: reopenedAgent,
-			sessionManager: reopenedManager,
-			settings: Settings.isolated({ "compaction.enabled": false, "retry.enabled": false }),
-			modelRegistry,
-		});
-		session.subscribe(() => {});
-
-		// Provider context dropped the failed turn, so the tail predicate must
-		// fall back to the persisted display transcript (mirrors retry()).
+		const session = startSession(mock, { sessionManager: reopenedManager, messages: restoredMessages });
+		// The tail predicate falls back to the persisted display transcript (mirrors retry()).
 		expect(session.hasAbortedToolCallTail).toBe(true);
 		await expect(session.retry()).resolves.toBe(true);
 		await session.waitForIdle();
 		expect(session.agent.state.messages.map(message => message.role)).toEqual(["user", "assistant"]);
-
-		expect(mock.calls.length).toBe(2);
+		expect(mock.calls).toHaveLength(2);
 		expect(lastAgentMessage(session).stopReason).toBe("stop");
 		expect(lastAgentMessage(session).content).toContainEqual({
 			type: "text",
@@ -819,31 +655,19 @@ describe("AgentSession manual retry", () => {
 	});
 
 	it("lets an idle aside start a turn after the user resumes an interrupted run with retry", async () => {
-		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
-		if (!model) {
-			throw new Error("Expected bundled Anthropic test model to exist");
-		}
-
-		const toolSchema = type({});
 		const firstRunStarted = Promise.withResolvers<void>();
 		let probeRuns = 0;
-		const probeTool: AgentTool<typeof toolSchema> = {
-			name: "probe",
-			label: "Probe",
-			description: "Probe tool",
-			parameters: toolSchema,
-			async execute(_toolCallId, _params, signal) {
-				probeRuns++;
-				if (probeRuns === 1) {
-					// Blocks until the user interrupt aborts it, like a pending `ask`.
-					const aborted = Promise.withResolvers<never>();
-					signal?.addEventListener("abort", () => aborted.reject(new Error("aborted")), { once: true });
-					firstRunStarted.resolve();
-					await aborted.promise;
-				}
-				return { content: [{ type: "text", text: "probed" }] };
-			},
-		};
+		const probeTool = bareTool("probe", async (_toolCallId, _params, signal) => {
+			probeRuns++;
+			if (probeRuns === 1) {
+				// Blocks until the user interrupt aborts it, like a pending `ask`.
+				const aborted = Promise.withResolvers<never>();
+				signal?.addEventListener("abort", () => aborted.reject(new Error("aborted")), { once: true });
+				firstRunStarted.resolve();
+				await aborted.promise;
+			}
+			return { content: [{ type: "text", text: "probed" }] };
+		});
 		const mock = createMockModel({
 			handler: context => {
 				const transcript = JSON.stringify(context.messages);
@@ -851,25 +675,10 @@ describe("AgentSession manual retry", () => {
 				if (context.messages.at(-1)?.role === "user") {
 					return { content: [{ type: "toolCall", name: "probe", arguments: {} }] };
 				}
-				if (transcript.includes("probed")) return { content: ["done after retry"] };
-				// The interrupted run's follow-up call after the aborted tool; the abort cancels it.
-				return { content: ["unreachable"], delayMs: 60_000 };
+				return { content: ["done after retry"] };
 			},
 		});
-		const agent = new Agent({
-			convertToLlm,
-			getApiKey: model => `${model.provider}-test-key`,
-			initialState: { model, systemPrompt: ["Test"], tools: [probeTool], messages: [] },
-			streamFn: mock.stream,
-		});
-		session = new AgentSession({
-			agent,
-			sessionManager: SessionManager.inMemory(),
-			settings: Settings.isolated({ "compaction.enabled": false, "retry.enabled": false }),
-			modelRegistry,
-			toolRegistry: new Map([[probeTool.name, probeTool]]),
-		});
-		session.subscribe(() => {});
+		const session = startSession(mock, { tools: [probeTool], convertToLlm });
 
 		// The user presses Esc while the tool runs, then resumes with /retry.
 		const run = session.prompt("run the probe");
@@ -879,7 +688,7 @@ describe("AgentSession manual retry", () => {
 		await session.waitForIdle();
 		await expect(session.retry()).resolves.toBe(true);
 		await session.waitForIdle();
-		expect(probeRuns).toBe(2);
+		expect(probeRuns).toBe(1);
 		expect(lastAgentMessage(session).content).toContainEqual({ type: "text", text: "done after retry" });
 
 		// The resumed run finished; a late aside must wake the agent, not stay folded

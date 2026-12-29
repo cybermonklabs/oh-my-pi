@@ -5,13 +5,14 @@ This document explains how MCP server definitions become callable `mcp__*` tools
 ## Architecture at a glance
 
 ```text
-Config sources (.omp/.claude/.cursor/.vscode/mcp.json, mcp.json, etc.)
+Config sources (.omp/.claude/.codex/opencode.json, mcp.json, etc.)
   -> discovery providers normalize to canonical MCPServer
   -> loadAllMCPConfigs supplies scope filters and user enablement suppression
   -> capability loader dedupes by server name and equivalent connection (higher priority wins)
-  -> MCPManager connects/listTools (with auth/header/env resolution)
+  -> MCPManager reads dormant catalogs, or resolves credentials and attaches a host link to discover the server
+  -> the host (omp daemon, or in-process) owns the server process or connection and shares it between sessions
   -> manager best-effort loads resources/prompts and subscribes to resource updates when enabled
-  -> MCPTool/DeferredMCPTool bridge exposes tools as mcp__<server>_<tool>
+  -> MCPTool bridge exposes tools as mcp__<server>_<tool>
   -> AgentSession.refreshMCPTools replaces live MCP tools immediately
 ```
 
@@ -24,9 +25,10 @@ Config sources (.omp/.claude/.cursor/.vscode/mcp.json, mcp.json, etc.)
 - `sse`: requires `url`, optional `headers` (legacy HTTP+SSE transport)
 - shared fields: `enabled`, `lazy` (`boolean`, default `false`: dormant until first use), `timeout`, `requestIdFormat` (`"number"` or `"string"`), `instructions` (`boolean`, default `true`), `auth`, `oauth`
 
-`timeout` is in milliseconds, defaults to 30,000, and accepts `0` to disable
-client-side timeouts. A valid `OMP_MCP_TIMEOUT_MS` environment value overrides
-the per-server timeout. `requestIdFormat` and `instructions` are OMP-specific;
+`timeout` is in milliseconds and accepts `0` to disable client-side deadlines.
+Defaults are 30,000 ms for discovery and lists, and 10 minutes for tool calls.
+A valid `OMP_MCP_TIMEOUT_MS` overrides the per-server timeout.
+`requestIdFormat` and `instructions` are OMP-specific;
 native configs, standalone MCP JSON, and OMP plugins parse them, while foreign
 tool-format providers generally do not.
 
@@ -103,7 +105,7 @@ Key behavior:
 
 OMP-native MCP config (`.omp/mcp.json`, `~/.omp/agent/mcp.json`, plus their `.mcp.json` variants) expands `${VAR}` and `${VAR:-default}` placeholders recursively before converting to runtime config. It also accepts boolean/string forms for `enabled` (`true`, `false`, `1`, `0`) and numeric strings for `timeout`. `requestIdFormat` accepts only `"number"` or `"string"`; other values warn and fall back to numeric IDs.
 
-The standalone fallback provider in `src/discovery/mcp-json.ts` reads project-root `mcp.json` and `.mcp.json`, expands the same `${...}` placeholders in endpoint/auth fields, and type-checks `enabled`/`timeout` without coercing string values. Both providers require a finite, non-negative timeout and validate `requestIdFormat` and boolean `instructions`.
+The standalone fallback provider in `src/discovery/mcp-json.ts` reads project-root `mcp.json` and `.mcp.json`, expands `${...}` before parsing, and accepts the same boolean/string forms for `enabled` and `lazy`. Both providers require a finite, non-negative timeout and validate `requestIdFormat` and boolean `instructions`.
 
 Invalid `enabled`/`timeout` values are ignored with warnings rather than failing the whole file.
 
@@ -146,6 +148,8 @@ Before connect, manager normally resolves stdio `env` values and HTTP/SSE `heade
 - value starting with `!` => execute a shell command with a 10-second timeout, use trimmed stdout; successful output is cached, concurrent requests share one execution, and failures back off for 30 seconds. `MCPManager` invalidates a server's command values on every reconnect, on `disconnectAll()`, and on an HTTP/SSE 401/403 (`onAuthError`, which then retries once with the re-resolved headers)
 - failed, timed-out, or whitespace-only commands produce `undefined`, so that entry is omitted
 - otherwise, use a non-empty exact-name environment value, falling back to the literal value; empty resolved entries are omitted
+
+With `lazy: true`, startup keeps command references unresolved and reads stored OAuth without refreshing. Cached tools, including imported old caches, can supply tool-only availability without a protocol era or capabilities. First use resolves real credentials and discovery before invoking those tools; see [MCP runtime lifecycle](mcp-runtime-lifecycle.md#connect-pipeline).
 
 Plugin-origin policy markers change this behavior: `envPolicy: "literal"` keeps
 all env values verbatim, and `envLiteralKeys` preserves specified keys (including
@@ -212,7 +216,7 @@ candidate is never carried forward solely because it changed.
 
 ### Outbound argument normalization
 
-Before either live or deferred tools send `tools/call`, the bridge normalizes
+Before tools send `tools/call`, the bridge normalizes
 the call's arguments in this order:
 
 1. Non-object values, `null`, and arrays at the top level become an empty
@@ -223,7 +227,7 @@ the call's arguments in this order:
 3. For a property declared by the MCP schema but not listed in `required`, a
    value of `undefined`, an empty string, or an empty non-array object is
    omitted. Required properties, undeclared properties, `0`, `false`, `null`,
-   and arrays (including empty arrays) are preserved.
+   and arrays (including empty arrays) are preserved. By this point shared validation has already removed a `null` on an optional property whose schema does not accept `null`; a `null` the property's schema accepts (for example `type: ["string", "null"]`) reaches the server.
 4. String values are walked recursively through nested objects and arrays.
    Registered file-backed internal URLs (not only `local://`) are passed
    through `InternalUrlRouter.locate()` and become backing filesystem paths
@@ -238,7 +242,7 @@ assume that every field present in the model-generated call reaches the server.
 
 ### Execution mapping
 
-`MCPTool.execute()` / `DeferredMCPTool.execute()`:
+`MCPTool.execute()`:
 
 - calls MCP `tools/call`
 - combines text/resource content while preserving image blocks
@@ -246,7 +250,7 @@ assume that every field present in the model-generated call reaches the server.
 - preserves `structuredContent` in details and adds a fenced JSON text block unless an existing text block already contains the same JSON value
 - maps server-reported `isError` to an `Error:` prefix and `isError: true`
 - handles an `isError` result with `_meta["mcp/www_authenticate"]` by reconnecting with the auth challenge and retrying once when a reconnect callback exists
-- attempts reconnect + one retry for retriable connection errors; deferred tools can also reconnect after initial connection lookup fails
+- attempts reconnect + one retry for failures the host marks retryable (the request never reached the server)
 - formats caught transport/runtime failures as `MCP failure` with server/tool, transport, stage, failure, retryability, message, and next-step fields
 - preserves abort semantics by translating AbortError into `ToolAbortError`
 
@@ -265,7 +269,6 @@ Supported operations:
 - `reconnect`
 - `reload`
 - `resources`, `prompts`, `notifications`
-- Smithery search/login/logout flows
 
 Config writes are atomic (`writeMCPConfigFile`: unique temp file + rename), and
 read-modify-write operations hold a per-file lock.
@@ -280,13 +283,16 @@ Full reloads use `MCPCommandController.reloadServers()`:
 Some mutations reconnect or disconnect only the affected server and then refresh
 tools. `refreshMCPTools()` serializes registry mutations, reconciles
 manager-owned and extension-owned MCP tools, and enables connected manager
-tools immediately (mounted under `xd://` when applicable). Extension-owned MCP
-tools retain their prior selection. Changes take effect without restarting.
+tools immediately (mounted as a bash tool command when the `bash` tool is
+active, listed in the system-prompt catalog by its bare
+`mcp__<server>__<tool>` name with a one-line summary, and `<name> --help`
+prints schema-derived usage). Extension-owned MCP tools retain their prior
+selection. Changes take effect without restarting.
 
 ### Mode differences
 
 - **Interactive/TUI mode**: `/mcp` gives in-app UX (wizard, OAuth flow, connection status text, immediate runtime rebinding).
-- **SDK/headless integration**: `discoverAndLoadMCPTools()` (`src/mcp/loader.ts`) returns the manager, loaded tools, per-server errors, connected server names, and extracted Exa keys; no `/mcp` command UX. Cached definitions may be returned as deferred tools while connections continue in the background.
+- **SDK/headless integration**: `discoverAndLoadMCPTools()` (`src/mcp/loader.ts`) returns the manager, loaded tools, per-server errors, connected server names, and extracted Exa keys; no `/mcp` command UX. Lazy catalog reads finish before this result, without starting the server. Tool-only seeds use ordinary MCP tools and establish real discovery on first use.
 
 ## 6) User-visible error surfaces
 
@@ -322,6 +328,15 @@ For robust MCP authoring in this codebase:
 5. For remote OAuth servers, a valid explicit `credentialId` is optional: a definition-only `http`/`sse` entry can use the active profile's credential bound to the same URL. Use an explicit `Authorization` header when that URL-keyed fallback must be suppressed.
 6. If using command-based secret resolution (`!cmd`), verify command output is stable and non-empty.
 
+## 8) What the protocol revision of your server changes
+
+OMP probes each server once: `server/discover` identifies MCP 2026-07-28, while an `initialize` handshake identifies the handshake-era protocol (see [`mcp-protocol-transports.md`](./mcp-protocol-transports.md)). A probe failure, including an authentication challenge, is an error rather than a guessed era.
+
+- A 2026-07-28 server runs as **one process for all of a user's sessions** with the same configuration, is started on first use, and is stopped after `mcp.idleStopMinutes` idle. It must keep no per-connection state: return explicit handles from tools and accept them as arguments, as the specification requires. State kept in process memory is lost on an idle stop and is visible to every session sharing the process.
+- Declare honest `ttlMs` on `tools/list`, `prompts/list` and `resources/list`. OMP serves fresh lists without starting your server. A stale list, including one with `ttlMs: 0`, requests background revalidation during eager startup; `lazy: true` still keeps the server dormant.
+- Send `notifications/tools/list_changed` on a `subscriptions/listen` stream when your tool set changes; OMP fans it out to every attached session.
+- A handshake-era server gets one process per manager. Its last lease stops it; list-only use can also idle-stop it before the process holds session state. A real call or a resource subscription keeps that state in the manager's process.
+
 ## Implementation files
 
 - [`src/mcp/types.ts`](../packages/coding-agent/src/mcp/types.ts)
@@ -331,6 +346,8 @@ For robust MCP authoring in this codebase:
 - [`src/discovery/mcp-json.ts`](../packages/coding-agent/src/discovery/mcp-json.ts)
 - [`src/modes/controllers/mcp-command-controller.ts`](../packages/coding-agent/src/modes/controllers/mcp-command-controller.ts)
 - [`src/mcp/manager.ts`](../packages/coding-agent/src/mcp/manager.ts)
+- [`src/mcp/host/endpoint.ts`](../packages/coding-agent/src/mcp/host/endpoint.ts)
+- [`src/mcp/host/peers.ts`](../packages/coding-agent/src/mcp/host/peers.ts)
 - [`src/capability/index.ts`](../packages/coding-agent/src/capability/index.ts)
 - [`src/config/resolve-config-value.ts`](../packages/coding-agent/src/config/resolve-config-value.ts)
 - [`src/mcp/loader.ts`](../packages/coding-agent/src/mcp/loader.ts)

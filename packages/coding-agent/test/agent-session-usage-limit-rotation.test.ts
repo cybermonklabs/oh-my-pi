@@ -36,8 +36,8 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage, SqliteAuthCredentialStore } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { initTheme } from "@oh-my-pi/pi-tui/theme";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { initTheme } from "../src/ui/theme/service";
 import { asGlobalFetch, type FetchInput, mockFetch } from "./helpers/fetch-mock";
 import { mockSchedulerWaitWithClock } from "./helpers/mock-scheduler-clock";
 import { getTestModel } from "./helpers/model-fixtures";
@@ -176,8 +176,8 @@ async function runUsageLimitSaga(scenario: Scenario): Promise<SagaResult> {
 			cacheDbPath: MODEL_CACHE_DB,
 		});
 		if (scenario.accountAccess) {
-			// The bundled model's own account list names neither account, and under it
-			// the saga ends the same way, so check the cached list is the one served.
+			// Without the cached list (the bundled row names neither account) the saga
+			// ends the same way, so check the cached list is the one served.
 			const listed = modelRegistry.find(PROVIDER, scenario.modelId)?.accountAccess;
 			expect(Object.keys(listed ?? {})).toEqual(scenario.accountAccess);
 		}
@@ -249,8 +249,8 @@ async function runUsageLimitSaga(scenario: Scenario): Promise<SagaResult> {
 	}
 }
 
-beforeAll(async () => {
-	await initTheme();
+beforeAll(() => {
+	initTheme();
 });
 
 afterEach(() => {

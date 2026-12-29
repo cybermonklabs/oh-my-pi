@@ -1,18 +1,15 @@
 import { stringifyDeepJson } from "./json";
 import { ContainerPath, isStackOverflow, type NestedWalk, runNested } from "./nested-walk";
-import { isJsonRecord } from "./type-guards";
+import { isJsonRecord, isNonNullObject } from "./type-guards";
 
 function isPlainObject(val: object): val is Record<string, unknown> {
 	return Object.getPrototypeOf(val) === Object.prototype || Array.isArray(val);
 }
 
 /**
- * A copy of `value`: an array or an object whose prototype is
- * `Object.prototype` as {@link structuredCloneDeep} copies it, so a `Map` or
- * `Date` inside stays one; any other object, or one that `structuredClone`
- * cannot copy (it holds a function or a symbol), as `JSON.parse` reads the
- * JSON {@link stringifyDeepJson} writes of it, which leaves that member out.
- * Both copy a value of any depth `JSON.parse` reads.
+ * Copy arrays and plain objects through `structuredCloneDeep`, preserving a
+ * Date or Map inside them. Values structuredClone refuses fall back to JSON,
+ * which drops function and symbol members, at any depth JSON.parse reads.
  */
 export function structuredCloneJSON<T>(value: T): T {
 	// primitives|null|undefined, copy
@@ -82,6 +79,33 @@ export function structuredCloneDeep<T>(value: T): T {
 	}
 }
 
+/**
+ * `structuredClone` drops enumerable symbol-keyed state, including session entry
+ * identity and tool-call parser state. Comparing a clone without that state can
+ * mark untouched history as changed. State values stay shared because they may
+ * contain functions or identity-sensitive provider state. Binary data is skipped.
+ * This walk keeps its own stack for transcript-depth JSON.
+ */
+export function restoreSymbolTags(original: object, clone: object, visited: Set<object> = new Set()): void {
+	const pending: Array<readonly [object, object]> = [[original, clone]];
+	for (let pair = pending.pop(); pair !== undefined; pair = pending.pop()) {
+		const [from, to] = pair;
+		if (visited.has(from)) continue;
+		visited.add(from);
+		for (const key of Object.getOwnPropertySymbols(from)) {
+			if (Object.prototype.propertyIsEnumerable.call(from, key)) {
+				Reflect.set(to, key, Reflect.get(from, key));
+			}
+		}
+		for (const key of Object.keys(from)) {
+			const value: unknown = Reflect.get(from, key);
+			const copy: unknown = Reflect.get(to, key);
+			if (typeof value !== "object" || value === null || typeof copy !== "object" || copy === null) continue;
+			if (!ArrayBuffer.isView(value)) pending.push([value, copy]);
+		}
+	}
+}
+
 /** An array or plain object {@link structuredCloneIteratively} is filling: its source, its copy, and the source's keys from `index` on still to read. */
 interface CloneFrame {
 	readonly source: object;
@@ -112,7 +136,7 @@ function structuredCloneIteratively(root: unknown): unknown {
 	const stack: CloneFrame[] = [];
 	// An array or plain object is copied empty here and filled by the loop below, before the key after it is read.
 	const copyOf = (value: unknown): unknown => {
-		if (typeof value !== "object" || value === null) {
+		if (!isNonNullObject(value)) {
 			return typeof value === "function" || typeof value === "symbol" ? structuredClone(value) : value;
 		}
 		// A copy is never `undefined`: an array, a plain object, or what `structuredClone` makes of an object.

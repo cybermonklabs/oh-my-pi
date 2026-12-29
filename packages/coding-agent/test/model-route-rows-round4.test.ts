@@ -1,5 +1,5 @@
 /**
- * The rows of LINUX-2309's `c-member-tests` for the fourth review of the member (d7d62f1e), one for each
+ * Model-route regression tests (round 4), one for each
  * finding, each named after it (`round 4, finding N (...)`). Under the design that replaced that member a
  * session keeps its requested model apart from the route that serves it, startup and resume write only
  * the requested model (a list `[A, B]` makes A requested and the list its candidates), one choice at
@@ -12,7 +12,7 @@ import * as compactionModule from "@oh-my-pi/pi-agent-core/compaction";
 import { Effort, type ModelUsageHealth } from "@oh-my-pi/pi-ai";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { modelSupportsEffortCeiling } from "@oh-my-pi/pi-tui/thinking";
+import { modelSupportsEffortCeiling } from "@oh-my-pi/pi-coding-agent/thinking/levels";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import {
 	advisorBatch,
@@ -88,7 +88,7 @@ function usageSpentUntil(resets: Record<string, number>): void {
 	});
 }
 
-describe("c-member-tests rows: review round 4 of the member (d7d62f1e)", () => {
+describe("model-route rows: review round 4", () => {
 	it("round 4, finding 1 (task preflight answers a later list entry and hides the failed primary): a task on [A, B] whose A has no working key serves on B and keeps A as its own model", async () => {
 		const run = await runTaskSubagent({
 			modelOverride: ["mock/route-a", "mock/route-b"],
@@ -121,7 +121,7 @@ describe("c-member-tests rows: review round 4 of the member (d7d62f1e)", () => {
 			rows.authStorage.keys.removeRuntime("anthropic");
 			const { live, requests } = await rows.start({
 				modelPattern: OPUS_ROUTE,
-				modelPatternAuthFallback: MINI_ROUTE,
+				modelPatternParentFallback: MINI_ROUTE,
 			});
 
 			await turn(live, "The model has no key");

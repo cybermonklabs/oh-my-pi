@@ -25,7 +25,7 @@ SYNC_PATH = Path(__file__).resolve().parent / "sync.py"
 # message reads; every reader of a session file reads it (the TypeScript readers in `packages/utils` and
 # `packages/stats`).
 DUPLICATE_ID_FIXTURE = (
-    Path(__file__).resolve().parents[2] / "crates" / "pi-natives" / "fixtures" / "entry-patch-duplicate-id.json"
+    Path(__file__).resolve().parents[2] / "crates" / "natives" / "fixtures" / "entry-patch-duplicate-id.json"
 )
 
 OUTPUT = "heavy output " * 200

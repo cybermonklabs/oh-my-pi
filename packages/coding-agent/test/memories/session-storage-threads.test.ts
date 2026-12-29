@@ -12,7 +12,10 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { buildStage1RolloutItems, collectThreads } from "@oh-my-pi/pi-coding-agent/memories";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
-import { IndexedSessionStorage } from "@oh-my-pi/pi-coding-agent/session/indexed-session-storage";
+import {
+	IndexedSessionStorage,
+	type SessionStorageReadTitle,
+} from "@oh-my-pi/pi-coding-agent/session/indexed-session-storage";
 import {
 	defaultSessionStorage,
 	FileSessionStorage,
@@ -87,7 +90,7 @@ function messageLine(index: number, body: string): string {
 
 /** Sessions in a map, read only whole as an SDK backend without `readChunks` reads them. */
 class WholeReadBackend extends MemoryBackend {
-	override readSlices(): Promise<[string, string, undefined]> {
+	override readSlices(): Promise<[prefix: string, suffix: string, title: SessionStorageReadTitle]> {
 		return Promise.reject(new Error("stage 1 reads no slices"));
 	}
 	override move(): Promise<void> {
@@ -195,7 +198,6 @@ describe("memories over the session storage", () => {
 			expect({ limit, fullReads: backend.readFullPaths.length }).toEqual({ limit, fullReads: 1 });
 		}
 	});
-
 	it("builds one body's stage-1 input when a full write replaces a chunked rollout between its two reads", async () => {
 		// If this regresses, a memory extracted from a session another process rewrote between the
 		// read of its records and the read of its messages applies the old transcript's records to the

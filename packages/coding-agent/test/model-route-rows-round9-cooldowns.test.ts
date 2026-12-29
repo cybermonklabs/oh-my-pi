@@ -1,5 +1,5 @@
 /**
- * The rows of LINUX-2309's `c-member-tests` for finding 1 of GPT-6.1 Sol's review of the member (53d7e365): a worker
+ * Model-route regression tests (round 9, cooldowns): a worker
  * thread's mirror that already holds a cooldown for a route, and records a shorter one, still asks its owner, so it
  * keeps (and its session writes to its transcript) the later deadline the owner holds before the owner's update
  * reaches the worker. Each row joins a worker's mirror registry to the file's registry (`joinWorker`), holds the
@@ -49,7 +49,7 @@ async function ownerHoldsLonger(thread: { worker: ModelRegistry; deliverToOwner(
 	return t;
 }
 
-describe("c-member-tests rows: review round 9 of the member (53d7e365), cooldowns", () => {
+describe("model-route rows: review round 9, cooldowns", () => {
 	it("round 9, Sol finding 1 (a worker asks its owner whatever it holds): a worker holding Sol until T+10m that records T+5m while the owner holds T+60m, its update not received, gets and keeps T+60m", async () => {
 		const thread = joinWorker(rows, rows.registry);
 		const t = await ownerHoldsLonger(thread);

@@ -1,102 +1,62 @@
-import { afterAll, afterEach, describe, expect, it, vi } from "bun:test";
-import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { afterAll, afterEach, expect, it, vi } from "bun:test";
 import { disposeAllVmContexts } from "@oh-my-pi/pi-coding-agent/eval/js/context-manager";
-import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { EvalTool } from "@oh-my-pi/pi-coding-agent/tools/eval";
 import * as toolTimeouts from "@oh-my-pi/pi-coding-agent/tools/tool-timeouts";
+import { toolSession } from "../helpers/tcodingagen12";
 
-function makeSession(): ToolSession {
-	return {
-		cwd: process.cwd(),
-		hasUI: false,
-		getSessionFile: () => null,
-		getSessionSpawns: () => null,
-		settings: Settings.isolated(),
-	} as unknown as ToolSession;
+const makeTool = () => new EvalTool(toolSession({ cwd: process.cwd(), getSessionSpawns: () => null }));
+
+async function run(tool: EvalTool, code: string, timeout = 30) {
+	const result = await tool.execute("call", { language: "js", code, timeout });
+	const text = result.content.flatMap(block => (block.type === "text" ? [block.text] : [])).join("\n");
+	return { text, cell: result.details?.cells?.[0] };
 }
 
-/**
- * Defends the contract that a cell which does not delegate to an `agent()`/
- * `completion()` bridge call is bounded by a *plain wall-clock* timeout — not the
- * activity watchdog, which now only extends the budget while a bridge call is in
- * flight. Regression guard for the watchdog killing ordinary compute cells and
- * surfacing a misleading "of inactivity" message.
- */
-describe("EvalTool timeout semantics", () => {
-	afterAll(async () => {
-		await disposeAllVmContexts();
-	});
-	afterEach(() => {
-		// Also after a timed-out test, so afterAll's worker teardown runs on the real clock.
-		vi.useRealTimers();
-		vi.restoreAllMocks();
-	});
+afterAll(async () => {
+	await disposeAllVmContexts();
+});
+afterEach(() => {
+	vi.useRealTimers();
+	vi.restoreAllMocks();
+});
 
-	it("disables the cell timeout when timeout is zero", async () => {
-		// Keep the integration path real while making a mistakenly armed timeout
-		// fail quickly. Fake timers cannot drive the isolated worker's clock, and
-		// a zero timeout must bypass the production clamp entirely.
-		vi.spyOn(toolTimeouts, "clampTimeout").mockReturnValue(0.05);
-		const tool = new EvalTool(makeSession());
-		const result = await tool.execute("call-unlimited-timeout", {
-			language: "js",
-			code: "await Bun.sleep(100); print('completed');",
-			timeout: 0,
-		});
+// Fake timers cannot drive the worker's clock; shrink the clamp so a wrongly armed timeout fails fast.
+it("disables the cell timeout when timeout is zero", async () => {
+	vi.spyOn(toolTimeouts, "clampTimeout").mockReturnValue(0.05);
+	const { text, cell } = await run(makeTool(), "await Bun.sleep(100); print('completed');", 0);
+	expect(text).toContain("completed");
+	expect(cell?.status).toBe("complete");
+});
 
-		expect(result.content.some(block => block.type === "text" && block.text.includes("completed"))).toBe(true);
-		expect(result.details?.cells?.[0]?.status).toBe("complete");
-	});
+// Regression: the activity watchdog killed plain compute cells with a misleading "of inactivity" message.
+it("bounds a compute cell (no agent/completion) by a plain wall-clock timeout", async () => {
+	vi.spyOn(toolTimeouts, "clampTimeout").mockReturnValue(0.05);
+	const { text, cell } = await run(makeTool(), "await Bun.sleep(2000); return 'never';", 1);
+	expect(text).toContain("timed out after 1s");
+	expect(text).not.toContain("inactivity");
+	expect(text).not.toContain("never");
+	expect(cell?.exitCode).toBeUndefined();
+});
 
-	it("bounds a compute cell (no agent/completion) by a plain wall-clock timeout", async () => {
-		// Exercise the real worker cancellation path without spending a full
-		// second waiting for the requested public timeout.
-		vi.spyOn(toolTimeouts, "clampTimeout").mockReturnValue(0.05);
-		const tool = new EvalTool(makeSession());
-		const result = await tool.execute("call-compute-timeout", {
-			language: "js",
-			code: "await Bun.sleep(2000); return 'never';",
-			timeout: 1,
-		});
+it("reports a dead JS worker instead of waiting for the cell timeout", async () => {
+	// Freeze the host watchdog until the independently clocked worker exits.
+	vi.useFakeTimers();
+	const { text, cell } = await run(makeTool(), "process.exit(0);", 1);
+	expect(text).toContain("JS eval worker exited");
+	expect(text).not.toContain("timed out");
+	expect(cell?.status).toBe("error");
+	expect(cell?.exitCode).toBe(1);
+});
 
-		const text = result.content
-			.filter((block): block is { type: "text"; text: string } => block.type === "text")
-			.map(block => block.text)
-			.join("\n");
-		expect(text).toContain("timed out after 1 seconds");
-		// The new wording is a plain wall-clock timeout, not an inactivity stall.
-		expect(text).not.toContain("inactivity");
-		expect(text).not.toContain("never");
-
-		const cell = result.details?.cells?.[0];
-		expect(cell?.exitCode).toBeUndefined();
-	});
-
-	it("reports a dead JS worker instead of waiting for the cell timeout", async () => {
-		// The cell's 1 s watchdog (IdleTimeout) runs on the host clock and is armed before the
-		// worker is spawned, so on the real clock a cold start that a loaded host stretches past
-		// 1 s times the cell out before `process.exit` runs. Freeze the host clock instead: the
-		// watchdog stays armed but cannot expire, so only the worker's death can end the cell. A
-		// dead worker that went unreported would leave the cell waiting on a watchdog that never
-		// fires, and the test fails on its own timeout. The worker is a separate process on its
-		// own clock, so its start and exit are untouched.
-		vi.useFakeTimers();
-		const tool = new EvalTool(makeSession());
-		const result = await tool.execute("call-worker-exit", {
-			language: "js",
-			code: "process.exit(0);",
-			timeout: 1,
-		});
-
-		const text = result.content
-			.filter((block): block is { type: "text"; text: string } => block.type === "text")
-			.map(block => block.text)
-			.join("\n");
-		expect(text).toContain("JS eval worker exited");
-		expect(text).not.toContain("timed out");
-
-		const cell = result.details?.cells?.[0];
-		expect(cell?.status).toBe("error");
-		expect(cell?.exitCode).toBe(1);
-	});
+// Functions are not structured-cloneable: the clone failure must reject the awaiting call, not kill the kernel.
+it("fails a tool call with non-serializable args inside the cell and keeps kernel state alive", async () => {
+	const tool = makeTool();
+	expect((await run(tool, "globalThis.__cloneProbe = 41; console.log('seeded');")).text).toContain("seeded");
+	const bad = await run(
+		tool,
+		'try { await __omp_call_tool__("read", { path: () => "x" }); } catch (error) { console.log("caught " + error.name); }',
+	);
+	expect(bad.text).toContain("caught DataCloneError");
+	expect(bad.text).not.toContain("JS eval worker exited");
+	expect((await run(tool, "console.log('probe=' + (globalThis.__cloneProbe + 1));")).text).toContain("probe=42");
 });

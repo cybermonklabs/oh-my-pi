@@ -14,6 +14,22 @@ export function tryParseJson<T = unknown>(content: string): T | null {
 }
 
 /**
+ * The strings of `text` when it is a JSON-encoded string array (`'["a.ts","b.ts"]'`), else undefined; lets
+ * path-list arguments arrive as one JSON string and still render as the list the tool used.
+ */
+export function parseJsonStringArray(text: string): string[] | undefined {
+	const trimmed = text.trim();
+	if (!trimmed.startsWith("[") || !trimmed.endsWith("]")) return undefined;
+	try {
+		const parsed: unknown = JSON.parse(trimmed);
+		if (Array.isArray(parsed) && parsed.every((item): item is string => typeof item === "string")) return parsed;
+	} catch {
+		// Not valid JSON: a literal string that happens to look like a list.
+	}
+	return undefined;
+}
+
+/**
  * Index just past the JSON object or array that opens at `text[start]`, or -1
  * when it does not close within `text`. String inputs use UTF-16 offsets; byte
  * inputs use byte offsets. String literals are skipped, honoring escapes, so
@@ -116,6 +132,36 @@ export function stringifyJson(value: unknown, space?: string | number): string |
 	}
 }
 
+/**
+ * Characters `JSON.stringify` leaves raw that `str.splitlines()`-style line readers
+ * (Python, httpx `iter_lines`) treat as line breaks: NEL, LINE SEPARATOR, PARAGRAPH SEPARATOR.
+ */
+const JSON_LINE_BREAKERS = /[\u0085\u2028\u2029]/g;
+
+/**
+ * Rewrite U+0085, U+2028 and U+2029 in serialized JSON as `\u` escapes so one JSON
+ * document stays one line for every line reader. JSON emits these characters only
+ * inside string literals, where the escape decodes to the same value. Returns `json`
+ * itself when none is present.
+ */
+export function escapeJsonLineBreakers(json: string): string {
+	return json.replace(JSON_LINE_BREAKERS, char =>
+		char === "\u0085" ? "\\u0085" : char === "\u2028" ? "\\u2028" : "\\u2029",
+	);
+}
+
+/**
+ * Serialize one JSON-lines record (without the trailing newline): `JSON.stringify(value)`
+ * with the line breakers {@link escapeJsonLineBreakers} rewrites. Use for every
+ * newline-delimited JSON stream another process reads, so a tool result containing NEL
+ * cannot split a record for consumers that read lines with `str.splitlines()` semantics.
+ */
+export function stringifyJsonLine(value: unknown): string {
+	const json = JSON.stringify(value);
+	if (json === undefined) throw new TypeError("Value is not JSON-serializable");
+	return escapeJsonLineBreakers(json);
+}
+
 /** What {@link stringifyDeepJson} and {@link stringifyJsonIteratively} write that `JSON.stringify` does not. */
 export interface DeepJsonOptions {
 	/** Write a bigint as its decimal string, as {@link stringifyJson} does, where `JSON.stringify` throws. */
@@ -150,14 +196,9 @@ export interface DeepJsonTextOptions extends DeepJsonOptions {
 	readonly deep?: boolean;
 }
 
-/** {@link DeepJsonOptions} of {@link stringifyJsonIteratively}, which can also stop early. */
+/** Options for a one-line writer that can stop after the requested display prefix. */
 export interface IterativeJsonOptions extends DeepJsonOptions {
-	/**
-	 * Stop once the text passes `limit` characters: the result is then the
-	 * start of the JSON, longer than `limit` (the member that passed it is
-	 * written whole), for a label that shows only a value's head; a text no
-	 * longer than `limit` is written whole.
-	 */
+	/** Stop after passing this many characters, writing the member that crosses the limit whole. */
 	readonly limit?: number;
 }
 
@@ -233,7 +274,6 @@ const JSON_PIECES_PER_CHUNK = 1024;
  * long as `JSON.stringify` on a shallow value, but Bun's slows with depth:
  * {@link stringifyDeepJson} runs this writer where `JSON.stringify` runs out
  * of stack, and a caller that knows a value is deep can call it directly.
- * With `limit`, it stops once the text passes that many characters.
  */
 export function stringifyJsonIteratively(value: unknown, options?: IterativeJsonOptions): string | undefined {
 	const bigintAsString = options?.bigintAsString === true;
@@ -409,6 +449,25 @@ export function jsonDeepEquals(a: unknown, b: unknown): boolean {
 	return isWalkedContainer(a) && isWalkedContainer(b)
 		? runNested(equalContainers(a, b, new ContainerPairPath()))
 		: Bun.deepEquals(a, b);
+}
+
+/**
+ * `Bun.deepEquals(a, b)` (not strict), also for a value nested deeper than its
+ * recursion allows: on that stack overflow ({@link isStackOverflow}), near
+ * 16,000 levels and sooner on a deep call stack, {@link jsonDeepEquals}
+ * answers, so the getters ahead of the overflow run twice on that path. Any
+ * other error is its own. Where `Bun.deepEquals` answers, this is its answer,
+ * without the step per container that the walk of {@link jsonDeepEquals}
+ * takes; past its stack, the answer of {@link jsonDeepEquals}, which is the
+ * same but for a cycle through a `Map`, `Set`, `Date` or class instance.
+ */
+export function deepEqualsAnyDepth(a: unknown, b: unknown): boolean {
+	try {
+		return Bun.deepEquals(a, b);
+	} catch (error) {
+		if (!isStackOverflow(error)) throw error;
+		return jsonDeepEquals(a, b);
+	}
 }
 
 /** Whether {@link jsonDeepEquals} walks `value` itself: an array, or an object whose prototype is `Object.prototype` or `null`. */

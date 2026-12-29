@@ -6,7 +6,7 @@ import { expandAtImports } from "../discovery/at-imports";
 import activeRepoWatchdogTemplate from "../prompts/advisor/active-repo-watchdog.md" with { type: "text" };
 import contextFilesTemplate from "../prompts/advisor/context-files.md" with { type: "text" };
 import memoryContextTemplate from "../prompts/advisor/memory-context.md" with { type: "text" };
-import type { ActiveRepoContext } from "@oh-my-pi/pi-tui/status-line/host";
+import type { ActiveRepoContext } from "../modes/view-model/status-line/host";
 import { normalizePromptPath } from "../utils/prompt-path";
 
 export function formatActiveRepoWatchdogPrompt(activeRepoContext: ActiveRepoContext): string {
@@ -32,11 +32,11 @@ export function formatAdvisorContextPrompt(
 }
 
 /**
- * Wrap the active memory backend's developer instructions (the same block the
- * primary agent gets appended to its system prompt) for an advisor's system
- * prompt. The wrapper marks the block as shared background knowledge and warns
- * that memory tools mentioned inside may be absent from the advisor's own tool
- * list. Returns undefined when the backend injected nothing.
+ * Wrap the active memory backend's developer instructions (the block the
+ * primary agent gets appended to its system prompt, rendered to name no tool:
+ * an advisor's tools are its own) for an advisor's system prompt. The wrapper
+ * marks the block as shared background knowledge. Returns undefined when the
+ * backend injected nothing.
  */
 export function formatAdvisorMemoryPrompt(memoryInstructions: string | undefined): string | undefined {
 	if (!memoryInstructions?.trim()) return undefined;

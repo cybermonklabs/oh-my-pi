@@ -1,6 +1,9 @@
 import { describe, expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs";
-import { TempDir } from "@oh-my-pi/pi-utils";
+import * as os from "node:os";
+import * as path from "node:path";
+import { ptree, TempDir } from "@oh-my-pi/pi-utils";
+import { TOOL_NICE } from "@oh-my-pi/pi-utils/oom-score";
 import type { Subprocess } from "bun";
 import { Settings } from "../../src/config/settings";
 import { disposeAllVmContexts, executeInVmContext } from "../../src/eval/js/context-manager";
@@ -8,99 +11,50 @@ import { runBoundedProbe } from "../../src/eval/probe";
 import { checkPythonKernelAvailability, PythonKernel } from "../../src/eval/py/kernel";
 import { consoleAttached, shouldDetachKernel, shouldHideKernelWindow } from "../../src/eval/py/spawn-options";
 import {
+	BELOW_TOOL_NICE,
 	BELOW_TOOL_SCORE,
 	BELOW_TOOL_SCORE_TIMEOUT_MS,
 	belowToolScore,
 	spawnFailure,
+	threadNices,
 } from "../../../utils/test/helpers/tool-process";
 
-/** The timeout of a case that starts interpreters: their runs, and the cleanup that ends them. */
+/** Bounds interpreter startup and cleanup in the spawn-failure regressions. */
 const RUN_TIMEOUT_MS = 20_000;
 
-describe("shouldDetachKernel", () => {
-	it("starts POSIX kernels in a new session", () => {
-		expect(shouldDetachKernel("darwin")).toBe(true);
-		expect(shouldDetachKernel("linux")).toBe(true);
-	});
-
-	it("leaves Windows console inheritance to windowsHide", () => {
-		expect(shouldDetachKernel("win32")).toBe(false);
-	});
+it("shouldDetachKernel starts POSIX kernels in a new session and leaves Windows to windowsHide", () => {
+	expect(shouldDetachKernel("darwin")).toBe(true);
+	expect(shouldDetachKernel("linux")).toBe(true);
+	expect(shouldDetachKernel("win32")).toBe(false);
 });
 
 /**
- * `shouldHideKernelWindow` decides whether the long-lived Python kernel
- * subprocess is spawned with `windowsHide: true`. On Windows, Bun maps that
- * option to `CREATE_NO_WINDOW`, which detaches the child from any inherited
- * console — breaking both (a) `LoadLibraryExW` for NumPy/pandas native
- * extensions and (b) SIGINT delivery via `GenerateConsoleCtrlEvent`. See
- * issue #1960. The tests below pin the two layered concerns:
- *
- * 1. `shouldHideKernelWindow` — pure predicate over the combined detection.
- * 2. `consoleAttached` — native HWND and stdio TTY evidence; either wins.
+ * On Windows, `windowsHide: true` maps to `CREATE_NO_WINDOW`, which detaches the kernel from any inherited
+ * console — breaking `LoadLibraryExW` for NumPy/pandas native extensions and SIGINT delivery (#1960).
+ * So the kernel hides only when the host has no console at all (service/daemon), and never off-Windows.
  */
-describe("shouldHideKernelWindow", () => {
-	it("inherits the host console on Windows when one is attached", () => {
-		// Reporter's repro: omp launched in Windows Terminal, host has a
-		// console, kernel must inherit so `import pandas` doesn't deadlock in
-		// `_multiarray_umath` and SIGINT can recover the cell.
-		expect(shouldHideKernelWindow({ platform: "win32", hostHasInheritableConsole: true })).toBe(false);
-	});
-
-	it("hides on Windows only when the host has no console at all (true service / daemon)", () => {
-		// CREATE_NO_WINDOW here suppresses the console window Windows would
-		// otherwise auto-allocate for the console-app Python kernel.
-		expect(shouldHideKernelWindow({ platform: "win32", hostHasInheritableConsole: false })).toBe(true);
-	});
-
-	it("never sets windowsHide off-Windows (the option is a Win32-only flag)", () => {
-		// On POSIX `windowsHide` is a no-op; the predicate must return false
-		// everywhere off-Windows so the spawn site matches pre-fix behavior.
-		expect(shouldHideKernelWindow({ platform: "linux", hostHasInheritableConsole: true })).toBe(false);
-		expect(shouldHideKernelWindow({ platform: "linux", hostHasInheritableConsole: false })).toBe(false);
-		expect(shouldHideKernelWindow({ platform: "darwin", hostHasInheritableConsole: true })).toBe(false);
-		expect(shouldHideKernelWindow({ platform: "darwin", hostHasInheritableConsole: false })).toBe(false);
-	});
+it.each([
+	["win32", true, false],
+	["win32", false, true],
+	["linux", true, false],
+	["linux", false, false],
+	["darwin", true, false],
+	["darwin", false, false],
+] as const)("shouldHideKernelWindow(%s, console=%p) is %p", (platform, hostHasInheritableConsole, hide) => {
+	expect(shouldHideKernelWindow({ platform, hostHasInheritableConsole })).toBe(hide);
 });
 
-describe("consoleAttached", () => {
-	it("treats a ConPTY TTY as attached when GetConsoleWindow returns null", () => {
-		expect(
-			consoleAttached({
-				nativeConsole: false,
-				stdinIsTTY: true,
-				stdoutIsTTY: true,
-				stderrIsTTY: true,
-			}),
-		).toBe(true);
-	});
-
-	it("trusts the native console for fully redirected stdio", () => {
-		expect(
-			consoleAttached({
-				nativeConsole: true,
-				stdinIsTTY: false,
-				stdoutIsTTY: false,
-				stderrIsTTY: false,
-			}),
-		).toBe(true);
-	});
-
-	it("treats `omp -p '...' > out.txt` (stdout-only redirect) as console-attached", () => {
-		expect(consoleAttached({ stdinIsTTY: true, stdoutIsTTY: false, stderrIsTTY: true })).toBe(true);
-	});
-
-	it("returns false without native-console or TTY evidence", () => {
-		expect(
-			consoleAttached({
-				nativeConsole: false,
-				stdinIsTTY: false,
-				stdoutIsTTY: false,
-				stderrIsTTY: false,
-			}),
-		).toBe(false);
-	});
-});
+it.each([
+	["a ConPTY TTY when GetConsoleWindow returns null", { nativeConsole: false, tty: [true, true, true] }, true],
+	["the native console for fully redirected stdio", { nativeConsole: true, tty: [false, false, false] }, true],
+	["`omp -p '...' > out.txt` (stdout-only redirect)", { tty: [true, false, true] }, true],
+	["no native-console or TTY evidence", { nativeConsole: false, tty: [false, false, false] }, false],
+] as const)(
+	"consoleAttached: %s → %p",
+	(_label, { tty: [stdinIsTTY, stdoutIsTTY, stderrIsTTY], ...rest }, attached) => {
+		expect(consoleAttached({ ...rest, stdinIsTTY, stdoutIsTTY, stderrIsTTY })).toBe(attached);
+	},
+);
 
 const interpreter = Bun.which("python3");
 const SCORE = "/proc/self/oom_score_adj";
@@ -138,6 +92,81 @@ it.skipIf(!BELOW_TOOL_SCORE || !interpreter)(
 		});
 	},
 	BELOW_TOOL_SCORE_TIMEOUT_MS,
+);
+
+// Failure mode: a Python kernel started where its launcher could not run (`spawnToolProcess` then spawns the
+// interpreter itself) keeps Oh My Pi's nice value on one of its threads, or a process its cells start does, so they
+// take CPU from Oh My Pi's own threads; or the start lowers the priority of one of this process's threads. Its
+// `sitecustomize` starts a thread just after the kernel's first code has read its list of threads: one set from that
+// list alone keeps Oh My Pi's value.
+it.skipIf(!BELOW_TOOL_NICE || !interpreter)(
+	"sets the tool nice value on each thread of a Python kernel started without its launcher, and on its child",
+	async () => {
+		const before = os.getPriority();
+		using temp = TempDir.createSync("@python-nice-");
+		const site = temp.join("site");
+		await fs.promises.mkdir(site);
+		await Bun.write(
+			`${site}/sitecustomize.py`,
+			[
+				"import os, threading",
+				"_listdir = os.listdir",
+				"def _start_a_thread_once(path='.'):",
+				"    tasks = _listdir(path)",
+				"    if path == '/proc/self/task':",
+				"        os.listdir = _listdir",
+				"        threading.Thread(target=threading.Event().wait, daemon=True).start()",
+				"    return tasks",
+				"os.listdir = _start_a_thread_once",
+				"",
+			].join("\n"),
+		);
+		const spawn = spyOn(ptree, "spawnToolProcess").mockImplementation((async (cmd: string[], options?: object) =>
+			Bun.spawn(cmd, options as never)) as unknown as typeof ptree.spawnToolProcess);
+		let kernel: PythonKernel | undefined;
+		try {
+			kernel = await PythonKernel.start({
+				cwd: temp.path(),
+				interpreter: interpreter ?? undefined,
+				env: { PYTHONPATH: site },
+			});
+			expect(spawn).toHaveBeenCalled();
+			let output = "";
+			const result = await kernel.execute(
+				[
+					"import json, os, subprocess",
+					"def nice(stat):",
+					'    return int(stat[stat.rindex(")") + 1:].split()[19 - 3])',
+					"threads = []",
+					'for task in os.listdir("/proc/self/task"):',
+					"    try:",
+					'        threads.append(nice(open(f"/proc/self/task/{task}/stat").read()))',
+					"    except OSError:",
+					"        pass",
+					'child = nice(subprocess.check_output(["/bin/cat", "/proc/self/stat"], text=True))',
+					'print(json.dumps({"threads": threads, "child": child}))',
+				].join("\n"),
+				{
+					onChunk: chunk => {
+						output += chunk;
+					},
+				},
+			);
+			expect(result.status).toBe("ok");
+			const { threads, child } = JSON.parse(output) as { threads: number[]; child: number };
+			expect(threads.length).toBeGreaterThan(0);
+			expect({ threads: threads.filter(nice => nice !== TOOL_NICE), child }).toEqual({
+				threads: [],
+				child: TOOL_NICE,
+			});
+			expect(threadNices().filter(nice => nice !== before)).toEqual([]);
+		} finally {
+			// The spy first: a kernel that failed to start, or a shutdown that fails, must not leave later tests on it.
+			spawn.mockRestore();
+			await kernel?.shutdown();
+		}
+	},
+	RUN_TIMEOUT_MS,
 );
 
 /**
@@ -422,6 +451,123 @@ it.skipIf(!BELOW_TOOL_SCORE)(
 			// Another pid: the cell ran in the kernel subprocess, not in a Worker of this process.
 			expect(pid).not.toBe(process.pid);
 			expect(scores).toEqual({ kernel: "1000", spawn: "1000", shell: "1000", childProcess: "1000" });
+		});
+	},
+	BELOW_TOOL_SCORE_TIMEOUT_MS,
+);
+
+// Failure mode: the JS kernel subprocess, which runs its cells on its own threads, keeps Oh My Pi's nice value on one
+// of them, or a process its cells start does, so they take CPU from Oh My Pi's own threads; or the start lowers the
+// priority of one of this process's threads.
+it.skipIf(!BELOW_TOOL_NICE)(
+	"sets the tool nice value on each thread of the JS kernel subprocess and on the processes its cells start",
+	async () => {
+		const before = os.getPriority();
+		using temp = TempDir.createSync("@js-nice-");
+		const sessionKey = `js-nice:${crypto.randomUUID()}`;
+		let output = "";
+		try {
+			await executeInVmContext({
+				sessionKey,
+				sessionId: sessionKey,
+				cwd: temp.path(),
+				session: {
+					cwd: temp.path(),
+					hasUI: false,
+					getSessionFile: () => null,
+					getSessionSpawns: () => null,
+					settings: Settings.isolated(),
+				},
+				code: [
+					// The cell's own module loader in the kernel subprocess, not imports of this test.
+					'const fs = await import("node:fs");',
+					'const { execFileSync } = await import("node:child_process");',
+					"// Field 19 of a stat, counted after the name.",
+					'const nice = stat => Number(stat.slice(stat.lastIndexOf(")") + 1).trim().split(" ")[16]);',
+					"const threads = [];",
+					'for (const task of fs.readdirSync("/proc/self/task")) {',
+					"\ttry {",
+					'\t\tthreads.push(nice(fs.readFileSync("/proc/self/task/" + task + "/stat", "utf8")));',
+					"\t} catch {}",
+					"}",
+					"console.log(JSON.stringify({",
+					"\tpid: process.pid,",
+					"\tthreads,",
+					'\tchild: nice(execFileSync("/bin/cat", ["/proc/self/stat"], { encoding: "utf8" })),',
+					"}));",
+				].join("\n"),
+				filename: "nice.js",
+				timeoutMs: 30_000,
+				runState: {
+					onText: chunk => {
+						output += chunk;
+					},
+				},
+			});
+		} finally {
+			await disposeAllVmContexts();
+		}
+		const { pid, threads, child } = JSON.parse(output) as { pid: number; threads: number[]; child: number };
+		// Another pid: the cell ran in the kernel subprocess, not in a Worker of this process.
+		expect(pid).not.toBe(process.pid);
+		expect(threads.length).toBeGreaterThan(1);
+		expect({ threads: threads.filter(nice => nice !== TOOL_NICE), child }).toEqual({ threads: [], child: TOOL_NICE });
+		expect(threadNices().filter(nice => nice !== before)).toEqual([]);
+	},
+	RUN_TIMEOUT_MS,
+);
+
+// Failure mode: a program that imports `runCli` and passes it the JS eval selector in its own process (an SDK
+// embedding, a test) lowers the priority of its own threads, or raises its own OOM adjustment, as the JS kernel
+// subprocess does.
+const SELECTOR_EMBED = "keeps the values of a program that passes the JS eval selector to runCli in its own process";
+it.skipIf(!BELOW_TOOL_NICE || !BELOW_TOOL_SCORE)(
+	SELECTOR_EMBED,
+	async () => {
+		await belowToolScore(import.meta.path, SELECTOR_EMBED, async score => {
+			const before = os.getPriority();
+			using temp = TempDir.createSync("@js-selector-embed-");
+			const script = temp.join("embed.ts");
+			await Bun.write(
+				script,
+				[
+					`const { runCli } = await import(${JSON.stringify(path.join(import.meta.dir, "..", "..", "src", "cli.ts"))});`,
+					"// The selector's handler listens for the parent's messages once its synchronous start has run.",
+					"const listening = Promise.withResolvers();",
+					"const on = process.on.bind(process);",
+					"process.on = (event, listener) => {",
+					'\tif (event === "message") listening.resolve();',
+					"\treturn on(event, listener);",
+					"};",
+					'void runCli(["__omp_worker_js_eval_process"]);',
+					"await listening.promise;",
+					'console.log("dispatched");',
+				].join("\n"),
+			);
+			// An IPC channel, as the parent of a JS kernel gives it: without one the selector's handler ends the process.
+			const child = Bun.spawn([process.execPath, script], {
+				cwd: temp.path(),
+				ipc() {},
+				stdout: "pipe",
+				stderr: "pipe",
+			});
+			try {
+				const reader = child.stdout.getReader();
+				const decoder = new TextDecoder();
+				let printed = "";
+				while (!printed.includes("dispatched\n")) {
+					const { value, done } = await reader.read();
+					if (done) break;
+					printed += decoder.decode(value, { stream: true });
+				}
+				expect(printed).toContain("dispatched\n");
+				const threads = threadNices(child.pid).filter(nice => nice !== before);
+				const childScore = fs.readFileSync(`/proc/${child.pid}/oom_score_adj`, "utf8");
+				expect({ threads, score: childScore }).toEqual({ threads: [], score });
+			} finally {
+				child.kill("SIGKILL");
+				await child.exited;
+			}
 		});
 	},
 	BELOW_TOOL_SCORE_TIMEOUT_MS,

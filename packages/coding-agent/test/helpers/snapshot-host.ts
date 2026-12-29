@@ -4,7 +4,8 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { cfgIdaAvailable, locateIdaInstall } from "@oh-my-pi/pi-coding-agent/ida/install";
+import { cfgDisasmBackend } from "@oh-my-pi/pi-coding-agent/disasm/active";
+import { locateIdaInstall } from "@oh-my-pi/pi-coding-agent/ida/install";
 import { hasObsidian, VaultProtocolHandler } from "@oh-my-pi/pi-coding-agent/internal-urls/vault-protocol";
 import * as judgment from "@oh-my-pi/pi-coding-agent/judgment";
 import * as taskSettings from "@oh-my-pi/pi-coding-agent/task/settings";
@@ -17,21 +18,26 @@ import { restoreEnvValue } from "./settings-test-state";
 
 /** Unset on the recording workstation. `buildSystemPrompt()` reads the first two, `BashTool.description` the third. */
 const UNSET_ENV = ["NULL_PROMPT", "PI_INTENT_PROMPT", "PI_DISABLE_UUTILS_BUILTINS"] as const;
-/** The home and Oh My Pi directory variables the pin's empty home replaces (`setAgentDir()` deletes the profiles). */
-const HOME_ENV = ["HOME", "OMP_CONFIG_ROOT", "PI_CODING_AGENT_DIR", "OMP_PROFILE", "PI_PROFILE"] as const;
+/**
+ * The home and config root variables the pin's empty home replaces. `__saveDirsForTests()` restores the agent
+ * directory, the profiles and their variables, which `setAgentDir()` replaces.
+ */
+const HOME_ENV = ["HOME", "OMP_CONFIG_ROOT"] as const;
 /** Taken before any pin, so neither the record nor an unpinned lookup reads a pinned answer. */
 const realWhich = piUtils.$which;
 const realXSearchAvailable = xaiSearch.xSearchAvailable;
 const realHasNativeJudge = judgment.hasNativeJudge;
+const realDisasmBackend = cfgDisasmBackend.get.bind(cfgDisasmBackend);
 let hostFactsRecorded = false;
 
 /**
  * Writes this process's real host facts to stderr, once, before its first pins: whether `gh`, `glab`,
  * `ssh`, `obsidian` and `ovnfs` are on PATH, whether vault:// would be advertised, whether a local IDA
- * install is found, whether `web_search` would advertise X search and a native judge would enable `find`
- * (credentials in the environment), whether the home holds `.omp/agent/agents`, `.agent` or `.agents`,
- * and the platform, architecture and kernel. A run's log then shows how its host differs from the
- * recording workstation. No path, credential or setting is printed.
+ * install is found and which disassembler backend would serve binary views, whether `web_search` would
+ * advertise X search and a native judge would enable `find` (credentials in the environment), whether
+ * the home holds `.omp/agent/agents`, `.agent` or `.agents`, and the platform, architecture and kernel.
+ * A run's log then shows how its host differs from the recording workstation. No path, credential or
+ * setting is printed.
  */
 function recordHostFacts(): void {
 	if (hostFactsRecorded) return;
@@ -58,6 +64,7 @@ function recordHostFacts(): void {
 		vault: hasObsidian(),
 		ovnfs: realWhich("ovnfs") !== null,
 		ida: locateIdaInstall(undefined) !== undefined,
+		disassembler: realDisasmBackend(Settings.isolated()) ?? "none",
 		xsearch,
 		nativeJudge,
 		homeAgentDirs: [".omp/agent/agents", ".agent", ".agents"].some(dir => fs.existsSync(path.join(home, dir))),
@@ -78,8 +85,9 @@ function recordHostFacts(): void {
  *   alone; every other lookup reaches the real PATH), and no `issue://` (`github.available()`, which also
  *   gates the `github` tool), `mr://` (`gitlab.available()`) or `vault://` line
  *   (`VaultProtocolHandler.promptDoc()`);
- * - no ovnfs separate-checkout guidance (`ovnfsCommand()`) and no IDA binary views in the `read`
- *   description or `ida` tool (`cfgIdaAvailable`);
+ * - no ovnfs separate-checkout guidance (`ovnfsCommand()`), and binary views served by Ghidra
+ *   (`cfgDisasmBackend`: auto picks Ghidra on linux x64 without a local IDA install), so the `read`
+ *   sources topic lists the analysis selectors and eval offers its `dsm` namespace;
  * - no X search operators in the `web_search` description (`xSearchAvailable()`, true where xAI
  *   credentials are in the environment); the description keeps the value of its first read in a process;
  * - no `find` tool or `find` wording in the `bash`, `glob` and `grep` descriptions, and no judge
@@ -99,6 +107,7 @@ export function pinSnapshotHost(): () => void {
 	if (!platform) throw new Error("process.platform descriptor is unavailable");
 	const env = UNSET_ENV.map(key => [key, process.env[key]] as const);
 	const homeEnv = HOME_ENV.map(key => [key, process.env[key]] as const);
+	const restoreDirs = piUtils.__saveDirsForTests();
 	const home = piUtils.TempDir.createSync("@snapshot-host-home-");
 	fs.mkdirSync(home.join(".omp", "agent"), { recursive: true });
 	const spies: Array<{ mockRestore(): void }> = [
@@ -113,7 +122,7 @@ export function pinSnapshotHost(): () => void {
 		vi.spyOn(gitlab, "available").mockReturnValue(false),
 		vi.spyOn(VaultProtocolHandler.prototype, "promptDoc").mockReturnValue(undefined),
 		vi.spyOn(taskSettings, "ovnfsCommand").mockReturnValue(undefined),
-		vi.spyOn(cfgIdaAvailable, "get").mockReturnValue(false),
+		vi.spyOn(cfgDisasmBackend, "get").mockReturnValue("ghidra"),
 		vi.spyOn(xaiSearch, "xSearchAvailable").mockReturnValue(false),
 		vi.spyOn(judgment, "hasNativeJudge").mockReturnValue(false),
 		vi.spyOn(os, "homedir").mockReturnValue(home.path()),
@@ -129,8 +138,8 @@ export function pinSnapshotHost(): () => void {
 		for (const [key, value] of homeEnv) restoreEnvValue(key, value);
 		Object.defineProperty(process, "platform", platform);
 		for (const spy of spies) spy.mockRestore();
-		// After `os.homedir()` is the host's again: a config root without OMP_CONFIG_ROOT resolves under it.
-		piUtils.__resetDirsFromEnvForTests();
+		// The agent directory and profile state from before `setAgentDir()`, not one derived again from the env.
+		restoreDirs();
 		home.removeSync();
 	};
 }

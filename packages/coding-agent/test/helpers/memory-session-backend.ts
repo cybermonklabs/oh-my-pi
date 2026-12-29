@@ -3,13 +3,16 @@
  * for tests of what a full write hands its backend and what a read takes from
  * it: one with only a whole write, and one that also takes a streamed write.
  * Both record the bytes of each whole full write and each path a whole read
- * reads. A test that needs a backend which differs in a few methods extends
- * {@link MemoryBackend} and overrides only those.
+ * reads. Neither keeps title metadata, so every read reports none, and neither
+ * reads in chunks: the storage reads them whole, as an SDK backend without
+ * `readChunks`. A test that needs a backend which differs in a few methods
+ * extends {@link MemoryBackend} and overrides only those.
  */
 import type {
 	SessionStorageBackend,
 	SessionStorageFullRead,
 	SessionStorageIndexEntry,
+	SessionStorageReadTitle,
 } from "@oh-my-pi/pi-coding-agent/session/indexed-session-storage";
 
 /**
@@ -28,12 +31,13 @@ export class MemoryBackend implements SessionStorageBackend {
 	loadIndex(): Promise<Iterable<SessionStorageIndexEntry>> {
 		return Promise.resolve([]);
 	}
+	/** The stored text as it is, with no title metadata; `null` for a path that holds no session, "" kept as text. */
 	readFull(path: string): Promise<SessionStorageFullRead | null> {
 		this.readFullPaths.push(path);
 		const text = this.sessions.get(path);
 		return Promise.resolve(text === undefined ? null : { text, title: undefined });
 	}
-	readSlices(): Promise<[string, string, undefined]> {
+	readSlices(): Promise<[prefix: string, suffix: string, title: SessionStorageReadTitle]> {
 		return Promise.resolve(["", "", undefined]);
 	}
 	writeFull(path: string, content: string): Promise<void> {

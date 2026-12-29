@@ -2,7 +2,7 @@ import type { IncomingMessage } from "node:http";
 import * as AIError from "../error";
 import { assertModelCallAllowed } from "../model-call-guard";
 import type { Api, DispatchHold, Model, RawSseEvent } from "../types";
-import { dispatchWhenOpen, observeWireRequest, reportDispatch } from "../utils/dispatch-hold";
+import { dispatchWhenOpen, notifyRequestDispatched, observeWireRequest } from "../utils/dispatch-hold";
 import { createRequestDebugSession, isRequestDebugEnabled, type RequestDebugResponseLog } from "../utils/request-debug";
 import { notifyRawSseEvent } from "../utils/sse-debug";
 import {
@@ -179,10 +179,6 @@ export class ResponsesWebSocketConnection {
 
 	hasActiveRequest(): boolean {
 		return this.#activeRequest;
-	}
-
-	isBusy(): boolean {
-		return this.#activeRequest || this.isConnecting();
 	}
 
 	isHealthyForReuse(): boolean {
@@ -462,17 +458,8 @@ export class ResponsesWebSocketConnection {
 				await dispatchWhenOpen(exchange.hold, signal, () => {
 					assertModelCallAllowed(model);
 					onOwned?.();
-					this.sendControl(frame, payload => {
-						reportDispatch(exchange.hold);
-						observeWireRequest(
-							exchange.hold,
-							"websocket",
-							model,
-							this.#options.url,
-							this.#options.headers,
-							payload,
-						);
-					});
+					const payload = this.sendControl(frame, exchange.hold);
+					observeWireRequest(exchange.hold, "websocket", model, this.#options.url, this.#options.headers, payload);
 				});
 			}
 			let sawFirstEvent = false;
@@ -559,13 +546,15 @@ export class ResponsesWebSocketConnection {
 	}
 
 	/**
-	 * Hand `frame` to the socket, mark the successful send, then tell the raw-stream observer.
+	 * Hand `frame` to the socket, mark the successful send, then tell the raw-stream observer, and return the text sent.
 	 * Callers run this in the same synchronous step as a dispatch hold's last
 	 * check, and the observer is caller code: told before the send, it could
 	 * close the gate on a frame that goes out anyway, and it would hear of a
-	 * frame the socket then refused. A send that throws tells it nothing.
+	 * frame the socket then refused. A send that throws tells it nothing. The
+	 * hold hears the time read just before `socket.send`: what the send and
+	 * `onSent` run is after the frame went out.
 	 */
-	sendControl(frame: Record<string, unknown>, onSent?: (payload: string) => void): void {
+	sendControl(frame: Record<string, unknown>, dispatch?: DispatchHold, onSent?: () => void): string {
 		const payload = JSON.stringify(frame);
 		const socket = this.#socket;
 		if (!socket || socket.readyState !== WebSocket.OPEN || this.#closedError) {
@@ -576,6 +565,7 @@ export class ResponsesWebSocketConnection {
 		const arrived: (() => void)[] = [];
 		this.#reportsAfterSend = arrived;
 		try {
+			const sentAt = Date.now();
 			try {
 				socket.send(payload);
 			} catch (error) {
@@ -586,12 +576,14 @@ export class ResponsesWebSocketConnection {
 					{ cause: error },
 				);
 			}
-			onSent?.(payload);
+			onSent?.();
+			notifyRequestDispatched(dispatch, sentAt);
 			notifyFrame(this.#streamObserver, frame, payload, "→");
 		} finally {
 			this.#reportsAfterSend = undefined;
 			for (const report of arrived) report();
 		}
+		return payload;
 	}
 
 	/**

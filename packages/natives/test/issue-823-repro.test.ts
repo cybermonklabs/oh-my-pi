@@ -32,8 +32,8 @@ import * as path from "node:path";
 import {
 	detectCompiledBinary,
 	type EmbeddedAddonFile,
-	extractEmbeddedAddons,
-	getAddonFilenames,
+	embeddedAddonPath,
+	extractEmbeddedAddon,
 	resolveLoaderCandidates,
 } from "../native/loader-state.js";
 
@@ -51,16 +51,12 @@ describe("issue 823: standalone-binary native loader path resolution", () => {
 				embeddedAddon: {
 					platformTag: "linux-x64",
 					version: "14.5.2",
-					digest: "0".repeat(64),
-					files: [
-						{
-							variant: "modern",
-							filename: "pi_natives.linux-x64-modern.node",
-							size: 1,
-							sha256: "0".repeat(64),
-							zstdPath: "/$bunfs/root/pi_natives.linux-x64-modern-a1b2c3d4.node.zst",
-						},
-					],
+					file: {
+						filename: "pi_natives.linux-x64.node",
+						size: 1,
+						sha256: "0".repeat(64),
+						zstdPath: "/$bunfs/root/pi_natives.linux-x64-a1b2c3d4.node.zst",
+					},
 				},
 				env: {},
 				importMetaUrl: "/home/u/build-host/packages/natives/native/index.js",
@@ -101,7 +97,7 @@ describe("issue 823: standalone-binary native loader path resolution", () => {
 		const nativeDir = "/build-host/packages/natives/native";
 		const execDir = "/home/u/.local/bin";
 		const candidates = resolveLoaderCandidates({
-			addonFilenames: getAddonFilenames({ tag: "linux-x64", arch: "x64", variant: "modern" }),
+			addonFilename: "pi_natives.linux-x64.node",
 			isCompiledBinary: true,
 			nativeDir,
 			execDir,
@@ -109,28 +105,26 @@ describe("issue 823: standalone-binary native loader path resolution", () => {
 			userDataDir,
 		});
 
-		const versionedModern = path.join(versionedDir, "pi_natives.linux-x64-modern.node");
-		const versionedBaseline = path.join(versionedDir, "pi_natives.linux-x64-baseline.node");
-		const userDataModern = path.join(userDataDir, "pi_natives.linux-x64-modern.node");
-		const buildHostModern = path.join(nativeDir, "pi_natives.linux-x64-modern.node");
+		const versionedAddon = path.join(versionedDir, "pi_natives.linux-x64.node");
+		const userDataAddon = path.join(userDataDir, "pi_natives.linux-x64.node");
+		const buildHostAddon = path.join(nativeDir, "pi_natives.linux-x64.node");
 
 		// Versioned cache and user-data dir candidates must exist for compiled binaries —
 		// these are where the embedded-addon extraction lands (~/.omp/natives/<v>) and where
 		// `omp update` writes the standalone binary on linux (~/.local/bin).
-		expect(candidates).toContain(versionedModern);
-		expect(candidates).toContain(versionedBaseline);
-		expect(candidates).toContain(userDataModern);
+		expect(candidates).toContain(versionedAddon);
+		expect(candidates).toContain(userDataAddon);
 
 		// Order matters: embedded-extracted destinations must be probed before the
 		// (potentially-missing) build-host nativeDir path from the bundled module location.
-		expect(candidates.indexOf(versionedModern)).toBeLessThan(candidates.indexOf(buildHostModern));
+		expect(candidates.indexOf(versionedAddon)).toBeLessThan(candidates.indexOf(buildHostAddon));
 	});
 
 	it("prefers platform leaf package candidates ahead of core nativeDir candidates on npm installs", () => {
 		const leafPackageDir = "/app/node_modules/@oh-my-pi/pi-natives-linux-x64";
 		const nativeDir = "/app/node_modules/@oh-my-pi/pi-natives/native";
 		const candidates = resolveLoaderCandidates({
-			addonFilenames: getAddonFilenames({ tag: "linux-x64", arch: "x64", variant: "baseline" }),
+			addonFilename: "pi_natives.linux-x64.node",
 			isCompiledBinary: false,
 			leafPackageDir,
 			nativeDir,
@@ -139,10 +133,10 @@ describe("issue 823: standalone-binary native loader path resolution", () => {
 			userDataDir: "/home/u/.local/bin",
 		});
 
-		const leafBaseline = path.join(leafPackageDir, "pi_natives.linux-x64-baseline.node");
-		const coreBaseline = path.join(nativeDir, "pi_natives.linux-x64-baseline.node");
-		expect(candidates).toContain(leafBaseline);
-		expect(candidates.indexOf(leafBaseline)).toBeLessThan(candidates.indexOf(coreBaseline));
+		const leafAddon = path.join(leafPackageDir, "pi_natives.linux-x64.node");
+		const coreAddon = path.join(nativeDir, "pi_natives.linux-x64.node");
+		expect(candidates).toContain(leafAddon);
+		expect(candidates.indexOf(leafAddon)).toBeLessThan(candidates.indexOf(coreAddon));
 	});
 
 	it("keeps Windows staging ahead of leaf package and core nativeDir candidates", () => {
@@ -150,7 +144,7 @@ describe("issue 823: standalone-binary native loader path resolution", () => {
 		const leafPackageDir = "/app/node_modules/@oh-my-pi/pi-natives-win32-x64";
 		const nativeDir = "/app/node_modules/@oh-my-pi/pi-natives/native";
 		const candidates = resolveLoaderCandidates({
-			addonFilenames: getAddonFilenames({ tag: "win32-x64", arch: "x64", variant: "baseline" }),
+			addonFilename: "pi_natives.win32-x64.node",
 			isCompiledBinary: false,
 			stageFromNodeModules: true,
 			leafPackageDir,
@@ -160,19 +154,19 @@ describe("issue 823: standalone-binary native loader path resolution", () => {
 			userDataDir: "/home/u/AppData/Local/omp",
 		});
 
-		const stagedBaseline = path.join(versionedDir, "pi_natives.win32-x64-baseline.node");
-		const leafBaseline = path.join(leafPackageDir, "pi_natives.win32-x64-baseline.node");
-		const coreBaseline = path.join(nativeDir, "pi_natives.win32-x64-baseline.node");
-		expect(candidates.indexOf(stagedBaseline)).toBeLessThan(candidates.indexOf(leafBaseline));
-		expect(candidates.indexOf(leafBaseline)).toBeLessThan(candidates.indexOf(coreBaseline));
+		const stagedAddon = path.join(versionedDir, "pi_natives.win32-x64.node");
+		const leafAddon = path.join(leafPackageDir, "pi_natives.win32-x64.node");
+		const coreAddon = path.join(nativeDir, "pi_natives.win32-x64.node");
+		expect(candidates.indexOf(stagedAddon)).toBeLessThan(candidates.indexOf(leafAddon));
+		expect(candidates.indexOf(leafAddon)).toBeLessThan(candidates.indexOf(coreAddon));
 	});
 
 	it("keeps the development candidate list unchanged when no leaf package is installed", () => {
 		const nativeDir = "/repo/packages/natives/native";
 		const execDir = "/usr/bin";
-		const addonFilenames = getAddonFilenames({ tag: "linux-x64", arch: "x64", variant: "baseline" });
+		const addonFilename = "pi_natives.linux-x64.node";
 		const candidates = resolveLoaderCandidates({
-			addonFilenames,
+			addonFilename,
 			isCompiledBinary: false,
 			nativeDir,
 			execDir,
@@ -180,49 +174,27 @@ describe("issue 823: standalone-binary native loader path resolution", () => {
 			userDataDir: "/home/u/.local/bin",
 		});
 
-		expect(candidates).toEqual(
-			addonFilenames.flatMap(filename => [path.join(nativeDir, filename), path.join(execDir, filename)]),
-		);
+		expect(candidates).toEqual([path.join(nativeDir, addonFilename), path.join(execDir, addonFilename)]);
 	});
 
-	it("extracts every bundled native variant from its zstd frame and skips current files", async () => {
+	it("extracts the bundled native addon from its zstd frame and skips its current copy", async () => {
 		const testDir = await fs.mkdtemp(path.join(os.tmpdir(), "natives-embedded-zstd-"));
 		try {
+			const content = Buffer.from("native addon");
+			const filename = "pi_natives.linux-x64.node";
+			const zstdPath = path.join(testDir, `${filename}.zst`);
+			await Bun.write(zstdPath, Bun.zstdCompressSync(content));
+			const file: EmbeddedAddonFile = {
+				filename,
+				size: content.length,
+				sha256: new Bun.CryptoHasher("sha256").update(content).digest("hex"),
+				zstdPath,
+			};
 			const targetDir = path.join(testDir, "cache");
-			await fs.mkdir(targetDir);
-
-			const modern = Buffer.from("modern native addon");
-			const baseline = Buffer.from("baseline native addon");
-			const modernFilename = "pi_natives.linux-x64-modern.node";
-			const baselineFilename = "pi_natives.linux-x64-baseline.node";
-			const modernZstdPath = path.join(testDir, `${modernFilename}.zst`);
-			const baselineZstdPath = path.join(testDir, `${baselineFilename}.zst`);
-			await Bun.write(modernZstdPath, Bun.zstdCompressSync(modern));
-			await Bun.write(baselineZstdPath, Bun.zstdCompressSync(baseline));
-
-			const files: EmbeddedAddonFile[] = [
-				{
-					variant: "modern",
-					filename: modernFilename,
-					size: modern.length,
-					sha256: new Bun.CryptoHasher("sha256").update(modern).digest("hex"),
-					zstdPath: modernZstdPath,
-				},
-				{
-					variant: "baseline",
-					filename: baselineFilename,
-					size: baseline.length,
-					sha256: new Bun.CryptoHasher("sha256").update(baseline).digest("hex"),
-					zstdPath: baselineZstdPath,
-				},
-			];
-
-			const written = extractEmbeddedAddons({ files, targetDir });
-			expect(written.map(filePath => path.basename(filePath)).sort()).toEqual([baselineFilename, modernFilename]);
-			expect(await fs.readFile(path.join(targetDir, modernFilename), "utf8")).toBe("modern native addon");
-			expect(await fs.readFile(path.join(targetDir, baselineFilename), "utf8")).toBe("baseline native addon");
-
-			expect(extractEmbeddedAddons({ files, targetDir })).toEqual([]);
+			const written = extractEmbeddedAddon({ file, targetDir });
+			expect(written).toBe(embeddedAddonPath(targetDir, file));
+			expect(await fs.readFile(written!, "utf8")).toBe("native addon");
+			expect(extractEmbeddedAddon({ file, targetDir })).toBeNull();
 		} finally {
 			await fs.rm(testDir, { recursive: true, force: true });
 		}
@@ -233,20 +205,17 @@ describe("issue 823: standalone-binary native loader path resolution", () => {
 		try {
 			const zstdPath = path.join(testDir, "pi_natives.linux-arm64.node.zst");
 			await Bun.write(zstdPath, Bun.zstdCompressSync(Buffer.from("addon")));
-			const files: EmbeddedAddonFile[] = [
-				{
-					variant: "default",
-					filename: "pi_natives.linux-arm64.node",
-					size: 6,
-					sha256: new Bun.CryptoHasher("sha256").update("addon").digest("hex"),
-					zstdPath,
-				},
-			];
+			const file: EmbeddedAddonFile = {
+				filename: "pi_natives.linux-arm64.node",
+				size: 6,
+				sha256: new Bun.CryptoHasher("sha256").update("addon").digest("hex"),
+				zstdPath,
+			};
 
-			expect(() => extractEmbeddedAddons({ files, targetDir: testDir })).toThrow(
+			expect(() => extractEmbeddedAddon({ file, targetDir: testDir })).toThrow(
 				"Embedded addon size mismatch for pi_natives.linux-arm64.node: expected 6, got 5",
 			);
-			expect(await fs.exists(path.join(testDir, "pi_natives.linux-arm64.node"))).toBe(false);
+			expect(await fs.exists(embeddedAddonPath(testDir, file))).toBe(false);
 		} finally {
 			await fs.rm(testDir, { recursive: true, force: true });
 		}

@@ -26,11 +26,13 @@ import {
 	collectAgentFamily,
 	MAIN_AGENT_ID,
 } from "../registry/agent-registry";
-import { registerPersistedSubagents } from "../registry/persisted-agents";
+import { isSessionTreeRef, registerPersistedSubagents } from "../registry/persisted-agents";
 import type { AgentSession } from "../session/agent-session";
+import { computeSessionContextBreakdownWithSavings } from "../session/context-usage-runtime";
 import { ModelCooldownError } from "../session/model-router";
 import type { SlashCommandHost } from "../slash-commands/types";
 import { USER_INTERRUPT_LABEL } from "../session/messages";
+import type { SessionStorage } from "../session/session-storage";
 
 function toExtensionAgentInfo(ref: AgentRef): ExtensionAgentInfo {
 	return {
@@ -71,6 +73,13 @@ export interface ExtensionAgentActionsScope {
 	 */
 	getScopeSessionFile?: () => string | null;
 	/**
+	 * Storage holding this session's transcript tree, where `ensureLive`'s
+	 * `parentSessionFile` rescan reads its persisted children. Resolved on
+	 * every rescan, like {@link getScopeSessionFile}. Omitted, the rescan reads
+	 * the default session storage.
+	 */
+	getScopeStorage?: () => SessionStorage | undefined;
+	/**
 	 * Session-scoped cold-revive support for a host that cannot install one
 	 * process-global {@link PersistedSubagentReviverFactory} (ACP: concurrent
 	 * top-level sessions each need their own ambient auth/model/settings).
@@ -78,7 +87,10 @@ export interface ExtensionAgentActionsScope {
 	 * only; never touches process-global lifecycle state.
 	 */
 	reviverFactory?: PersistedSubagentReviverFactory;
-	/** TTL applied when {@link reviverFactory} cold-revives a ref. Ignored without a reviverFactory; defaults to 0 (immediately re-parkable). */
+	/**
+	 * TTL applied to call-scoped cold revivals, fixed per session by a host without a global factory
+	 * (ACP). Omitted, it is 0: automatic parking is disabled.
+	 */
 	idleTtlMs?: number;
 }
 
@@ -87,7 +99,7 @@ export function createExtensionAgentActions(
 	scope: ExtensionAgentActionsScope = {},
 ): Required<Pick<ExtensionActions, "agentsList" | "agentsGet" | "agentsEnsureLive" | "agentsPrompt">> {
 	const registry = AgentRegistry.global();
-	const { scopeAgentId, getScopeSessionFile, reviverFactory, idleTtlMs } = scope;
+	const { scopeAgentId, getScopeSessionFile, getScopeStorage, reviverFactory, idleTtlMs } = scope;
 	const inScope = (id: string): boolean =>
 		scopeAgentId === undefined || collectAgentFamily(registry, scopeAgentId).has(id);
 	/**
@@ -100,8 +112,8 @@ export function createExtensionAgentActions(
 	 * more levels deep, e.g. `owner/Parent/Child` when `Parent` collided too.
 	 * Rather than probing only the single-level `${scopeAgentId}/${id}` form,
 	 * walk this session's own family for the member whose bare, unqualified
-	 * leaf name (peeling off exactly one `${itsOwnParentId}/` prefix, however
-	 * qualified that parent id itself is) equals `id`.
+	 * leaf name (after its own parent qualifier and any collision ordinal)
+	 * equals `id`.
 	 */
 	const resolveInScope = (id: string): string => {
 		if (scopeAgentId === undefined || inScope(id)) return id;
@@ -124,25 +136,10 @@ export function createExtensionAgentActions(
 		return own != null && path.resolve(file) === path.resolve(own);
 	};
 	/**
-	 * Whether `ref`'s backing transcript is still reachable under
-	 * `parentSessionFile`'s own directory tree (`<parentSessionFile without
-	 * .jsonl>/**`). A ref with no persisted transcript yet (a live agent
-	 * spawned this run, never scanned from disk) always passes — it has no
-	 * stale generation to compare against. A ref whose transcript sits
-	 * outside that tree is a same-family sibling kept alive only because it
-	 * shares `scopeAgentId` across a `/new` or `ctx.switchSession()`
-	 * transition, not an actual child of the CURRENT transcript.
-	 */
-	const isCurrentTranscriptRef = (ref: AgentRef, parentSessionFile: string): boolean => {
-		if (ref.sessionFile === null) return true;
-		const root = parentSessionFile.endsWith(".jsonl") ? parentSessionFile.slice(0, -6) : parentSessionFile;
-		return path.resolve(ref.sessionFile).startsWith(`${path.resolve(root)}${path.sep}`);
-	};
-	/**
 	 * Resolve `id` through {@link resolveInScope}, but first prefer a family
 	 * member whose backing transcript is still reachable under
 	 * `preferredSessionFile`'s own directory tree (see
-	 * {@link isCurrentTranscriptRef}) over a stale same-family sibling left
+	 * {@link isSessionTreeRef}) over a stale same-family sibling left
 	 * over from a `/new` or `ctx.switchSession()` transition. `scopeAgentId`
 	 * stays the same across such a transition, so a persisted child
 	 * registered from an OLD transcript remains this scope's descendant
@@ -157,11 +154,7 @@ export function createExtensionAgentActions(
 		if (scopeAgentId !== undefined && preferredSessionFile !== null) {
 			for (const memberId of collectAgentFamily(registry, scopeAgentId)) {
 				const ref = registry.get(memberId);
-				if (
-					ref &&
-					bareAgentId(memberId, ref.parentId) === id &&
-					isCurrentTranscriptRef(ref, preferredSessionFile)
-				) {
+				if (ref && bareAgentId(memberId, ref.parentId) === id && isSessionTreeRef(ref, preferredSessionFile)) {
 					return memberId;
 				}
 			}
@@ -204,13 +197,13 @@ export function createExtensionAgentActions(
 			// Compare the resolved match's own lineage against the CURRENT
 			// `parentSessionFile` instead of trusting any in-scope id as already
 			// registered for the current transcript.
-			const priorMatch = resolveInScope(id);
+			const priorMatch = resolveCurrent(id, scanEligible ? parentSessionFile : null);
 			const priorRef = inScope(priorMatch) ? registry.get(priorMatch) : undefined;
 			const stale =
 				scopeAgentId !== undefined &&
 				scanEligible &&
 				priorRef !== undefined &&
-				!isCurrentTranscriptRef(priorRef, parentSessionFile);
+				!isSessionTreeRef(priorRef, parentSessionFile);
 			// Scan whenever `id` resolves to no in-scope agent yet, or its only
 			// in-scope match is stale: a foreign session can already hold the
 			// bare id, or a same-family sibling from a superseded transcript can,
@@ -228,6 +221,7 @@ export function createExtensionAgentActions(
 				await registerPersistedSubagents(registry, parentSessionFile, {
 					rootParentId: scopeAgentId,
 					shouldContinue: ownsCurrentTranscript,
+					storage: getScopeStorage?.(),
 				});
 			}
 			// Revalidate after the scan: a scan the predicate above cut short can
@@ -304,13 +298,6 @@ export interface InitializeExtensionsOptions {
 		options: { detachesRun: boolean },
 	) => Promise<T>;
 	/**
-	 * How the built-ins an extension runs through `sendUserInput` reach the host's client: the
-	 * {@link SlashCommandHost} the host's own typed input passes them (RPC; print mode passes the
-	 * headless host with its MCP hooks). Omitted (subagents), a built-in's output only returns to the
-	 * extension.
-	 */
-	slashCommandHost?: SlashCommandHost;
-	/**
 	 * Runs inside the startup hold, after `discoverStartupSkillPaths()` and before
 	 * any held extension send dispatches. A task subagent appends a newer
 	 * `session_init` here when discovery changed its prompt, so the latest revival
@@ -334,17 +321,26 @@ export interface InitializeExtensionsOptions {
 	 * cold revival of a subagent, or a warm re-init after `/new`/reload — or that
 	 * call's own `api.agents.ensureLive` for ITS persisted children fails with
 	 * "no reviver registered".
+	 * Retained on the session for same-lineage re-initialization and descendant task spawns.
 	 */
 	agentActionsScope?: Pick<ExtensionAgentActionsScope, "reviverFactory" | "idleTtlMs">;
+	/**
+	 * How the built-ins an extension runs through `sendUserInput` reach the host's client: the
+	 * {@link SlashCommandHost} the host's own typed input passes them (RPC; print mode passes the
+	 * headless host with its MCP hooks). Omitted (subagents), a built-in's output only returns to the
+	 * extension.
+	 */
+	slashCommandHost?: SlashCommandHost;
 }
 
 /**
  * Initialize the session's extension runner with the standard action set
  * shared by non-interactive modes, then emit `session_start`.
  *
- * No-op when the session was constructed without an extension runner.
+ * Without an extension runner, only retains a supplied descendant revival scope.
  */
 export async function initializeExtensions(session: AgentSession, options: InitializeExtensionsOptions): Promise<void> {
+	if (options.agentActionsScope !== undefined) session.agentActionsScope = options.agentActionsScope;
 	const runner = session.extensionRunner;
 	if (!runner) return;
 
@@ -359,10 +355,10 @@ export async function initializeExtensions(session: AgentSession, options: Initi
 		trackExtensionSend,
 		filterActiveTools,
 		wrapSessionChange = change => change(),
-		slashCommandHost,
 		afterStartupDiscovery,
 		drainSends = true,
-		agentActionsScope,
+		agentActionsScope = session.agentActionsScope,
+		slashCommandHost,
 	} = options;
 	const shutdown = onShutdown ?? (() => {});
 
@@ -455,9 +451,10 @@ export async function initializeExtensions(session: AgentSession, options: Initi
 				session.sessionManager.appendCustomEntry(customType, data);
 			},
 			...createExtensionAgentActions({
+				...agentActionsScope,
 				scopeAgentId: session.getAgentId() ?? MAIN_AGENT_ID,
 				getScopeSessionFile: () => session.sessionManager?.getSessionFile?.() ?? null,
-				...agentActionsScope,
+				getScopeStorage: () => session.sessionManager?.getStorage?.(),
 			}),
 			setLabel: (targetId, label) => {
 				session.sessionManager.appendLabelChange(targetId, label);
@@ -486,6 +483,9 @@ export async function initializeExtensions(session: AgentSession, options: Initi
 			shutdown,
 			getContextUsage: () => session.getContextUsage(),
 			getSystemPrompt: () => session.systemPrompt,
+			getSkills: () => session.skills,
+			setSkillHidden: (name, hidden) => session.setSkillHidden(name, hidden),
+			getContextBreakdown: () => computeSessionContextBreakdownWithSavings(session),
 			runEphemeralTurn: args => session.runEphemeralTurn(args),
 			withdrawQueued: (tags, options) => session.withdrawQueued(tags, options),
 			compact: instructionsOrOptions => runExtensionCompact(session, instructionsOrOptions),

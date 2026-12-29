@@ -5,11 +5,13 @@ import * as path from "node:path";
 import { initLoaderContext, prepareNativeVersionDir } from "../native/loader-state.js";
 import {
 	__resetNativesDirForTests,
+	__saveNativesDirForTests,
 	getNativesDir,
 	nativesDirHandoff,
 	nativesDirHandoffDir,
 } from "../native/natives-dir.js";
 import packageJson from "../package.json" with { type: "json" };
+import { useTempDirs } from "./helpers/tnatives1";
 
 const ENV_KEYS = [
 	"HOME",
@@ -18,16 +20,15 @@ const ENV_KEYS = [
 	"PI_CONFIG_DIR",
 	"OMP_CONFIG_ROOT",
 	"OMP_DOWNLOAD_ROOT",
+	"XDG_DATA_HOME",
+	"XDG_STATE_HOME",
 	"XDG_CACHE_HOME",
-	"PI_NATIVE_VARIANT",
-	"__PI_NATIVE_VARIANT_CACHE",
+	"__PI_NATIVES_DIR_HANDOFF",
 ] as const;
+const tempDir = useTempDirs();
 const xdgPlatform = process.platform === "linux" || process.platform === "darwin";
 
-/**
- * The loader's versioned directory under the rule, from the environment as it is now. A
- * process keeps its first answer, so each read of the rule resolves afresh.
- */
+/** Resolve the rule afresh only when a test deliberately changes its inputs. */
 function versionedDirNow() {
 	__resetNativesDirForTests();
 	return initLoaderContext({ isCompiledBinary: true }).versionedDir;
@@ -36,33 +37,31 @@ function versionedDirNow() {
 describe("native addon directory override", () => {
 	let tempRoot = "";
 	let home = "";
-	let originalEnv: Partial<Record<(typeof ENV_KEYS)[number], string>> = {};
+	let restoreNatives: () => void;
+	const originalEnv: Record<string, string | undefined> = {};
 
 	beforeEach(async () => {
-		originalEnv = {};
+		restoreNatives = __saveNativesDirForTests();
 		for (const key of ENV_KEYS) {
 			originalEnv[key] = process.env[key];
 			delete process.env[key];
 		}
-		tempRoot = await fs.mkdtemp(path.join(os.tmpdir(), "omp-natives-dir-"));
+		tempRoot = tempDir("omp-natives-dir-");
 		home = path.join(tempRoot, "home");
 		await fs.mkdir(home);
 		process.env.HOME = home;
 		process.env.USERPROFILE = home;
-		process.env.PI_NATIVE_VARIANT = "baseline";
 		vi.spyOn(os, "homedir").mockReturnValue(home);
 		__resetNativesDirForTests();
 	});
 
-	afterEach(async () => {
+	afterEach(() => {
 		vi.restoreAllMocks();
 		for (const key of ENV_KEYS) {
-			const value = originalEnv[key];
-			if (value === undefined) delete process.env[key];
-			else process.env[key] = value;
+			if (originalEnv[key] === undefined) delete process.env[key];
+			else process.env[key] = originalEnv[key];
 		}
-		__resetNativesDirForTests();
-		await fs.rm(tempRoot, { recursive: true, force: true });
+		restoreNatives();
 	});
 
 	it("places the versioned cache outside a fresh HOME and takes precedence over initialized XDG", async () => {
@@ -70,25 +69,22 @@ describe("native addon directory override", () => {
 		const xdgCache = path.join(tempRoot, "cache");
 		await fs.mkdir(path.join(xdgCache, "omp"), { recursive: true });
 		process.env.PI_NATIVES_DIR = ` ${shared} `;
-
-		__resetNativesDirForTests();
-		const ctx = initLoaderContext({ isCompiledBinary: true });
-		prepareNativeVersionDir(ctx.versionedDir);
-
-		expect(ctx.versionedDir).toBe(path.join(shared, packageJson.version));
+		const dir = versionedDirNow();
+		prepareNativeVersionDir(dir);
+		expect(dir).toBe(path.join(shared, packageJson.version));
 		process.env.XDG_CACHE_HOME = xdgCache;
-		expect(versionedDirNow()).toBe(ctx.versionedDir);
+		expect(versionedDirNow()).toBe(dir);
 		expect(await fs.readdir(shared)).toEqual([packageJson.version]);
 		expect(await fs.readdir(home)).toEqual([]);
 		expect(await fs.readdir(path.join(xdgCache, "omp"))).toEqual([]);
 	});
 
-	it("expands home-relative overrides before appending the package version", () => {
-		process.env.PI_NATIVES_DIR = "~";
-		expect(versionedDirNow()).toBe(path.join(home, packageJson.version));
-
-		process.env.PI_NATIVES_DIR = " ~/unused/../shared ";
-		expect(versionedDirNow()).toBe(path.join(home, "shared", packageJson.version));
+	it.each([
+		["~", []],
+		[" ~/unused/../shared ", ["shared"]],
+	])("expands the home-relative override %p before appending the package version", (override, segments) => {
+		process.env.PI_NATIVES_DIR = override;
+		expect(versionedDirNow()).toBe(path.join(home, ...segments, packageJson.version));
 	});
 
 	it.each([
@@ -100,7 +96,6 @@ describe("native addon directory override", () => {
 		await fs.mkdir(path.join(xdgCache, "omp"), { recursive: true });
 		process.env.XDG_CACHE_HOME = xdgCache;
 		process.env.PI_NATIVES_DIR = override;
-
 		expect(versionedDirNow()).toBe(
 			path.join(xdgPlatform ? path.join(xdgCache, "omp") : path.join(home, ".omp"), "natives", packageJson.version),
 		);
@@ -110,26 +105,27 @@ describe("native addon directory override", () => {
 		const downloads = path.join(tempRoot, "downloads");
 		const configRoot = path.join(tempRoot, "config");
 		const xdgCache = path.join(tempRoot, "cache");
-		const versioned = versionedDirNow;
 		process.env.OMP_CONFIG_ROOT = configRoot;
-		expect(versioned()).toBe(path.join(configRoot, "natives", packageJson.version));
+		expect(versionedDirNow()).toBe(path.join(configRoot, "natives", packageJson.version));
 		await fs.mkdir(path.join(xdgCache, "omp"), { recursive: true });
 		process.env.XDG_CACHE_HOME = xdgCache;
-		expect(versioned()).toBe(
+		expect(versionedDirNow()).toBe(
 			path.join(xdgPlatform ? path.join(xdgCache, "omp") : configRoot, "natives", packageJson.version),
 		);
 		process.env.OMP_DOWNLOAD_ROOT = downloads;
-		expect(versioned()).toBe(path.join(downloads, "natives", packageJson.version));
+		expect(versionedDirNow()).toBe(path.join(downloads, "natives", packageJson.version));
 		process.env.PI_NATIVES_DIR = path.join(tempRoot, "shared");
-		expect(versioned()).toBe(path.join(tempRoot, "shared", packageJson.version));
+		expect(versionedDirNow()).toBe(path.join(tempRoot, "shared", packageJson.version));
 	});
 });
 
 describe("one natives directory per process", () => {
 	let tempRoot = "";
 	let saved: string | undefined;
+	let restoreNatives: () => void;
 
 	beforeEach(async () => {
+		restoreNatives = __saveNativesDirForTests();
 		tempRoot = await fs.mkdtemp(path.join(os.tmpdir(), "omp-natives-dir-process-"));
 		saved = process.env.PI_NATIVES_DIR;
 		process.env.PI_NATIVES_DIR = path.join(tempRoot, "first");
@@ -139,7 +135,7 @@ describe("one natives directory per process", () => {
 	afterEach(async () => {
 		if (saved === undefined) delete process.env.PI_NATIVES_DIR;
 		else process.env.PI_NATIVES_DIR = saved;
-		__resetNativesDirForTests();
+		restoreNatives();
 		await fs.rm(tempRoot, { recursive: true, force: true });
 	});
 

@@ -65,7 +65,12 @@ describe("AgentSession turn started by a triggered custom message or a backgroun
 			agent,
 			sessionManager: SessionManager.inMemory(),
 			settings: Settings.isolated({ "compaction.enabled": false, "todo.enabled": false }),
-			modelRegistry: { getApiKey: async () => "test-key", selectorSuppression: () => undefined } as never,
+			modelRegistry: {
+				getApiKey: async () => "test-key",
+				find: () => undefined,
+				selectorSuppression: () => undefined,
+				getAvailable: () => [],
+			} as never,
 			extensionRunner: {
 				emitBeforeAgentStart: async (
 					_prompt: string,
@@ -77,6 +82,7 @@ describe("AgentSession turn started by a triggered custom message or a backgroun
 					return beforeAgentStart(reason);
 				},
 				emit: async () => undefined,
+				hasHandlersThatMaySwitchModel: () => true,
 			} as unknown as ExtensionRunner,
 			rebuildSystemPrompt: async () => ({ systemPrompt: ["base"] }),
 		});
@@ -250,9 +256,9 @@ describe("AgentSession turn started by a triggered custom message or a backgroun
 			messages => (messages.includes("other work") ? flushed.promise : undefined),
 		);
 		const flush = session.yieldQueue.flush.bind(session.yieldQueue);
-		vi.spyOn(session.yieldQueue, "flush").mockImplementation(async mode => {
+		vi.spyOn(session.yieldQueue, "flush").mockImplementation(async (mode, signal) => {
 			try {
-				await flush(mode);
+				await flush(mode, signal);
 			} finally {
 				flushed.resolve();
 			}

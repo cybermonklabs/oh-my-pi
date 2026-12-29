@@ -1,8 +1,4 @@
 import { afterEach, beforeEach, describe, expect, it, setSystemTime, spyOn } from "bun:test";
-import * as fs from "node:fs/promises";
-import * as os from "node:os";
-import * as path from "node:path";
-import { scheduler } from "node:timers/promises";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { type AuthGatewayServerHandle, startAuthGateway } from "../src/auth-gateway";
 import { buildGatewayApiKeyResolver, resolveGatewayAccount, resolveGatewayApiKey } from "../src/auth-gateway/dispatch";
@@ -17,18 +13,18 @@ import { nextTurn, ProbedGate } from "./helpers/probed-gate";
 /**
  * The gateway hands a pi-ai client a resolver seeded with the credential it
  * resolved for the request, and the client asks that resolver again later:
- * each re-sample of a completion that stalled in a thinking loop is a new
- * operation that resolves afresh, and a request that waited before dispatch
- * past the time a resolved key is trusted for (behind a provider's in-flight
- * cap, or a dispatch hold) is resolved again at the chokepoint. The resolver
+ * each thinking-loop continuation resolves afresh, and a request that waited
+ * before dispatch past the time a resolved key is trusted for (behind a
+ * provider's in-flight cap, or a dispatch hold) is resolved again at the
+ * chokepoint. The resolver
  * used to answer every such ask with the seed, so a request sent after its
  * token's expiry carried the expired token and only the 401 it drew recovered
  * it. It now asks storage for the session's credential again, which keeps a
  * token with life left and refreshes one without.
  *
  * `omp auth-gateway serve` never applies `providers.maxInFlightRequests`: it
- * reads settings without binding them to effects. The re-sample is the ask it
- * makes; the in-flight cap is the one `omp auth-gateway stdio` adds.
+ * reads settings without binding them to effects. The loop continuation is
+ * the ask it makes; the in-flight cap is the one `omp auth-gateway stdio` adds.
  */
 
 const PROVIDER = "gateway-credential-after-wait";
@@ -113,7 +109,6 @@ async function until(ready: () => boolean): Promise<void> {
 
 describe("a gateway request that waits past its token's life", () => {
 	let storage: AuthStorage;
-	let inFlightRoot: string;
 	let refreshCalls = 0;
 
 	beforeEach(async () => {
@@ -141,22 +136,17 @@ describe("a gateway request that waits past its token's life", () => {
 			refresh: "refresh-0",
 			expires: MINTED + TOKEN_LIFE_MS,
 		});
-		inFlightRoot = await fs.mkdtemp(path.join(os.tmpdir(), "gateway-credential-after-wait-"));
-		__providerInFlightForTesting.setRoot(inFlightRoot);
 	});
 
-	afterEach(async () => {
+	afterEach(() => {
 		setSystemTime();
 		configureProviderMaxInFlightRequests(undefined);
 		__providerInFlightForTesting.setWaitObserver(undefined);
-		__providerInFlightForTesting.setRoot(undefined);
 		unregisterOAuthProviders(SOURCE_ID);
 		storage.close();
-		await fs.rm(inFlightRoot, { recursive: true, force: true });
 	});
 
-	it("through the chat route: a completion re-sampled after a thinking-loop stall sends a live token", async () => {
-		const backoff = spyOn(scheduler, "wait").mockResolvedValue(undefined);
+	it("through the chat route: a thinking-loop continuation sends a live token", async () => {
 		const wire: WireRequest[] = [];
 		const gateway = startAuthGateway({
 			bind: "127.0.0.1:0",
@@ -180,7 +170,6 @@ describe("a gateway request that waits past its token's life", () => {
 			]);
 			expect(refreshCalls).toBe(1);
 		} finally {
-			backoff.mockRestore();
 			await gateway.close();
 		}
 	});

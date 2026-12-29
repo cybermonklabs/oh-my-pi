@@ -1,0 +1,41 @@
+bun test v1.4.5 (a7733435c)
+
+case.test.ts:
+1 | function anonymous(
+2 | ) {
+RangeError: from eval, skipping
+      at anonymous (file:///mnt/scratch/sami/session-tmp/bunfix.dK9u27/fail-shapes/case.test.ts:3:44)
+      at <anonymous> (/mnt/scratch/sami/session-tmp/bunfix.dK9u27/fail-shapes/case.test.ts:2:88)
+(fail) new Function [0.29ms]
+1 | import {test, expect, describe, beforeAll} from "bun:test";
+2 | test("new Function", () => { new Function("throw new RangeError('from eval, skipping')")(); });
+3 | test("multi-line message", () => { throw new Error("line one\nline two skipped: x"); });
+                                                                                      ^
+error: line one
+line two skipped: x
+      at <anonymous> (/mnt/scratch/sami/session-tmp/bunfix.dK9u27/fail-shapes/case.test.ts:3:83)
+(fail) multi-line message [0.13ms]
+1 | import {test, expect, describe, beforeAll} from "bun:test";
+2 | test("new Function", () => { new Function("throw new RangeError('from eval, skipping')")(); });
+3 | test("multi-line message", () => { throw new Error("line one\nline two skipped: x"); });
+4 | test("custom error", () => { class MyThing extends Error { name = "MyThing"; }; throw new MyThing("Skipping"); });
+                                                                                                                ^
+MyThing: Skipping
+      at <anonymous> (/mnt/scratch/sami/session-tmp/bunfix.dK9u27/fail-shapes/case.test.ts:4:109)
+(fail) custom error [0.31ms]
+(pass) passes plain [0.03ms]
+1 | import {test, expect, describe, beforeAll} from "bun:test";
+2 | test("new Function", () => { new Function("throw new RangeError('from eval, skipping')")(); });
+3 | test("multi-line message", () => { throw new Error("line one\nline two skipped: x"); });
+4 | test("custom error", () => { class MyThing extends Error { name = "MyThing"; }; throw new MyThing("Skipping"); });
+5 | test("passes plain", () => { expect(1).toBe(1); });
+6 | describe("hooked", () => { beforeAll(() => { throw new Error("hook skipped: z"); }); test("inner", () => { expect(1).toBe(1); }); });
+                                                                                  ^
+error: hook skipped: z
+      at <anonymous> (/mnt/scratch/sami/session-tmp/bunfix.dK9u27/fail-shapes/case.test.ts:6:79)
+(fail) hooked > (unnamed) [0.04ms]
+
+ 1 pass
+ 4 fail
+ 1 expect() calls
+Ran 5 tests across 1 file. [127.00ms]

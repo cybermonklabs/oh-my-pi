@@ -112,7 +112,7 @@ const agent = new Agent({
 const session = new AgentSession({
 	agent,
 	sessionManager,
-	settings: Settings.isolated({ "compaction.enabled": false }),
+	settings: Settings.isolated({ "compaction.enabled": false, "title.icons": "boring" }),
 	modelRegistry,
 	extensionRunner,
 });

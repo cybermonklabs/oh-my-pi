@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuites name="bun test" tests="2" assertions="1" failures="0" skipped="1" time="0.05245516">
+  <testsuite name="case.test.ts" file="case.test.ts" tests="2" assertions="1" failures="0" skipped="1" time="0.003904116" hostname="sami-devbox">
+    <testsuite name="on a PostgreSQL server" file="case.test.ts" line="4" tests="1" assertions="0" failures="0" skipped="1" time="0" hostname="sami-devbox">
+      <testcase name="transaction_timeout: a left value ends no store transaction" classname="on a PostgreSQL server" time="0" file="case.test.ts" line="5" assertions="0">
+        <skipped />
+      </testcase>
+    </testsuite>
+    <testcase name="reads the store&apos;s server once" classname="" time="0.00007" file="case.test.ts" line="7" assertions="1" />
+  </testsuite>
+</testsuites>

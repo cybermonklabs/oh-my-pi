@@ -70,11 +70,11 @@ it("keeps the first turn's Mnemopi recall after a session switch that fails", as
 		await started.promise;
 		const state = getMnemopiSessionState(session);
 		if (!state) throw new Error("Expected Mnemopi to start");
-		const recalled = state.rememberScoped("The deploy host is alpha-7.");
+		const recalled = await state.rememberScoped("The deploy host is alpha-7.");
 
 		await session.prompt("Where is the deploy host?");
 		// The recalled memory is forgotten since: a recall made again would report it gone.
-		state.editScopedMemory("forget", recalled);
+		await state.editScopedMemory("forget", recalled);
 		const target = SessionManager.create(tempDir.path(), sessionDir);
 		target.appendMessage({ role: "user", content: "Another task.", timestamp: Date.now() });
 		await target.flush();

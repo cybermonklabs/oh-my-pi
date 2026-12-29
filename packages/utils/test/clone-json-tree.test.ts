@@ -201,8 +201,8 @@ describe("structuredCloneDeep", () => {
 });
 
 describe("isStackOverflow", () => {
-	// A copy or a writer falls back on the engine's stack overflow only; a RangeError the value's own code throws (a
-	// getter, a `toJSON`) must surface as it is, where a fallback would run that code again.
+	// A copy or a comparison falls back on the engine's stack overflow only; a RangeError the value's own code throws
+	// (a getter, a `toJSON`) must surface as it is, where a fallback would run that code again.
 	test("answers true for the engine's stack overflow and false for a RangeError code threw", () => {
 		const deep = nestedChain();
 		const overflows: unknown[] = [];
@@ -221,31 +221,21 @@ describe("isStackOverflow", () => {
 	});
 });
 
-describe("structuredCloneJSON", () => {
-	// A tool call's arguments are copied before a repair writes to them: arguments nested past `structuredClone`'s
-	// stack must still be copied as it copies them, a Map beside them included, not fail the call.
-	test("copies a value nested 50,000 levels as structuredClone does, keeping a Map beside it", () => {
-		const deep = nestedChain();
-
-		const copy = structuredCloneJSON({ deep, map: new Map([["x", 1]]) });
-
-		expect({ deep: nestingOf(copy.deep), map: copy.map }).toEqual({
-			deep: { levels: DEEP_LEVELS, bottom: { leaf: "bottom" } },
-			map: new Map([["x", 1]]),
-		});
-		expect(copy.map).toBeInstanceOf(Map);
+describe("structuredCloneJSON at transcript depth", () => {
+	test("keeps structured values next to a deep JSON branch when structured cloning accepts the value", () => {
+		const source = { deep: nestedChain(), date: new Date(0), map: new Map([["x", 1]]) };
+		const copied = structuredCloneJSON(source);
+		source.map.set("x", 2);
+		expect(copied.date).toBeInstanceOf(Date);
+		expect(copied.date.getTime()).toBe(0);
+		expect(copied.map).toEqual(new Map([["x", 1]]));
+		expect(nestingOf(copied.deep)).toEqual({ levels: DEEP_LEVELS, bottom: { leaf: "bottom" } });
 	});
 
-	// An in-process caller's arguments can hold a function, which `structuredClone` refuses: the copy leaves it out,
-	// as the JSON copy always has, also when the arguments nest past `JSON.stringify`'s stack.
-	test("copies a value nested 50,000 levels that holds a function, leaving the function out as the JSON copy does", () => {
-		const deep = nestedChain();
-
-		const copy = structuredCloneJSON({ deep, run: () => 1 });
-
-		expect({ deep: nestingOf(copy.deep), keys: Object.keys(copy) }).toEqual({
-			deep: { levels: DEEP_LEVELS, bottom: { leaf: "bottom" } },
-			keys: ["deep"],
-		});
-	}, 30_000);
+	test("drops an uncloneable function through the JSON fallback even beside a deep branch", () => {
+		const copied = structuredCloneJSON({ deep: nestedChain(), omitted: () => 1, kept: "text" });
+		expect(Object.hasOwn(copied, "omitted")).toBe(false);
+		expect(copied.kept).toBe("text");
+		expect(nestingOf(copied.deep)).toEqual({ levels: DEEP_LEVELS, bottom: { leaf: "bottom" } });
+	});
 });

@@ -4,31 +4,19 @@
  * restores; and the writes its runs make beyond the spawn's, which only a warm revive holds.
  */
 import type { ServiceTierByFamily } from "@oh-my-pi/pi-ai";
+import { SERVICE_TIER_FAMILIES } from "@oh-my-pi/pi-ai/types";
 import type { CompactionThresholdPair } from "../config/compaction-threshold";
 import { cfgModelRoles } from "../config/model-settings";
 import { all as allSettings } from "../config/registry";
-import { buildServiceTierByFamily, isServiceTierForFamily, resolveSubagentServiceTier } from "../config/service-tier";
-import {
-	deleteByPath,
-	getByPath,
-	type OverlayLayers,
-	type RawSettings,
-	type Settings,
-	setOwn,
-} from "../config/settings";
+import { isServiceTierForFamily, resolveSubagentServiceTier } from "../config/service-tier";
+import { deleteByPath, getByPath, type OverlayLayers, type RawSettings, type Settings } from "../config/settings";
 import {
 	cfgCompactionModelThresholdsEnabled,
 	cfgCompactionThresholdPercent,
 	cfgCompactionThresholdTokens,
 } from "../session/context-settings";
-import {
-	cfgDefaultThinkingLevel,
-	cfgRetryFallbackChains,
-	cfgTierAnthropic,
-	cfgTierGoogle,
-	cfgTierOpenai,
-	cfgTierSubagent,
-} from "../session/settings";
+import { cfgDefaultThinkingLevel, cfgRetryFallbackChains, cfgTiers, cfgTierSubagent } from "../session/settings";
+import { cfgTaskEnableLsp } from "./settings";
 import { type SpawnSpecSettings, spawnSpecSettings } from "./spawn-spec";
 
 /**
@@ -41,14 +29,10 @@ export function inheritedSubagentServiceTiers(
 	inheritedServiceTier?: ServiceTierByFamily | null,
 ): ServiceTierByFamily {
 	if (inheritedServiceTier === undefined) {
-		return buildServiceTierByFamily(
-			cfgTierOpenai.get(baseSettings),
-			cfgTierAnthropic.get(baseSettings),
-			cfgTierGoogle.get(baseSettings),
-		);
+		return cfgTiers.get(baseSettings);
 	}
 	const tiers: ServiceTierByFamily = {};
-	for (const family of ["openai", "anthropic", "google"] as const) {
+	for (const family of SERVICE_TIER_FAMILIES) {
 		const tier = inheritedServiceTier?.[family];
 		if (isServiceTierForFamily(family, tier)) tiers[family] = tier;
 	}
@@ -91,6 +75,23 @@ export function compactionThresholdSettings(
 			};
 }
 
+/**
+ * Settings a subagent's edits and writes skip LSP formatting and diagnostics
+ * under, unless `task.enableLsp` opts in: the per-edit writethrough is the cost
+ * that setting gates, while the `lsp` tool itself stays available on demand.
+ */
+export function subagentLspWritethroughSettings(settings: Settings): Readonly<SubagentOverlayOverrides> | undefined {
+	return cfgTaskEnableLsp.get(settings)
+		? undefined
+		: { "lsp.formatOnWrite": false, "lsp.diagnosticsOnWrite": false, "lsp.diagnosticsOnEdit": false };
+}
+
+/** Overrides for an agent with `memory: false`: no recall, memory tools, or autolearn writes into the bank. */
+export const MEMORY_OFF_SETTINGS = {
+	"memory.backend": "off",
+	"autolearn.enabled": false,
+} as const satisfies Readonly<SubagentOverlayOverrides>;
+
 export function createSubagentSettings(
 	baseSettings: SubagentChainSettings,
 	overrides?: Readonly<SubagentOverlayOverrides>,
@@ -124,6 +125,7 @@ export function createSubagentSettings(
 		"tier.openai": subagentTiers.openai ?? "none",
 		"tier.anthropic": subagentTiers.anthropic ?? "none",
 		"tier.google": subagentTiers.google ?? "none",
+		"tier.devin": subagentTiers.devin ?? "none",
 		// Async jobs and bash/eval auto-backgrounding are inherited from the parent:
 		// background jobs are owner-routed to the subagent's own session, and
 		// the run driver's quiescence barrier + teardown reap guarantee no
@@ -169,9 +171,15 @@ export const SUBAGENT_OVERLAY_SETTINGS = [
 	"tier.openai",
 	"tier.anthropic",
 	"tier.google",
+	"tier.devin",
 	"tools.approvalMode",
 	"advisor.enabled",
 	"read.summarize.enabled",
+	"lsp.formatOnWrite",
+	"lsp.diagnosticsOnWrite",
+	"lsp.diagnosticsOnEdit",
+	"memory.backend",
+	"autolearn.enabled",
 	// `installRetryFallbackRole` writes the `subagent:<id>` role through setting handles, so these two are its
 	// handles' ids, each typed as its literal id.
 	cfgModelRoles.id,
@@ -256,38 +264,46 @@ export interface SettingsLayerWrites {
 }
 
 /**
- * Settings writes a subagent's runs made to its overlay's own layers beyond the layers its spawn spec stores. JSON
- * data, as the stored layers are; only a warm revive holds them (class `S+P` of the spawn input inventory).
+ * Settings writes a subagent's runs made to its overlay's own layers beyond the layers its spawn spec stores, the
+ * values JSON changes or cannot write among them; only a warm revive holds them (class `S+P` of the spawn input
+ * inventory).
  */
 export interface SubagentSettingsWrites {
 	readonly global?: SettingsLayerWrites;
 	readonly overrides?: SettingsLayerWrites;
 }
 
-/** The top-level keys whose value in `layer` differs from `baseline`'s; `undefined` when none does. */
+/** Sets `key` of `target` as an own data property: assigning an own `__proto__` key would set the prototype. */
+function defineOwn(target: Record<string, unknown>, key: string, value: unknown): void {
+	Object.defineProperty(target, key, { value, writable: true, enumerable: true, configurable: true });
+}
+
+/**
+ * The top-level keys whose value in `layer` differs from `baseline`'s; `undefined` when none does. A key is removed
+ * only where `layer` holds no own key; an own key holding `undefined` is set. Values compare strictly, so a nested
+ * undefined member, a class or a sparse array JSON would flatten is a write.
+ */
 export function layerWrites(baseline: RawSettings, layer: RawSettings): SettingsLayerWrites | undefined {
 	let set: Record<string, unknown> | undefined;
 	let removed: string[] | undefined;
 	for (const key of new Set([...Object.keys(baseline), ...Object.keys(layer)])) {
-		// Own fields only: a layer without a `__proto__` key would read its prototype there.
-		const before = Object.hasOwn(baseline, key) ? baseline[key] : undefined;
-		const after = Object.hasOwn(layer, key) ? layer[key] : undefined;
-		if (Bun.deepEquals(before, after)) continue;
-		if (after === undefined) (removed ??= []).push(key);
-		else setOwn((set ??= {}), key, after);
+		const present = Object.hasOwn(layer, key);
+		if (present === Object.hasOwn(baseline, key) && Bun.deepEquals(baseline[key], layer[key], true)) continue;
+		if (!present) (removed ??= []).push(key);
+		else defineOwn((set ??= {}), key, layer[key]);
 	}
 	return set || removed ? { set, removed } : undefined;
 }
 
-/** `layer` with `writes` applied. */
+/** `layer` with `writes` applied: each set key an own key of the result, an explicit `undefined` too. */
 export function withLayerWrites(layer: RawSettings, writes: SettingsLayerWrites | undefined): RawSettings {
 	if (!writes) return layer;
 	const set = writes.set ?? {};
 	const removed = new Set(writes.removed);
 	const written: RawSettings = {};
 	for (const key of new Set([...Object.keys(layer), ...Object.keys(set)])) {
-		const value = Object.hasOwn(set, key) ? set[key] : removed.has(key) ? undefined : layer[key];
-		if (value !== undefined) setOwn(written, key, value);
+		if (Object.hasOwn(set, key)) defineOwn(written, key, set[key]);
+		else if (!removed.has(key) && Object.hasOwn(layer, key)) defineOwn(written, key, layer[key]);
 	}
 	return written;
 }

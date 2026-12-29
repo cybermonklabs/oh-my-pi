@@ -1,5 +1,5 @@
 /**
- * The rows of LINUX-2309's `c-member-tests` for GPT-6.1 Sol's verdict on the member (e23d9142, comment 2fb0c639)
+ * Model-route regression tests (round 7, slice solb)
  * that hold findings S2 (the stop of a steer queued while a run chooses its route), S4 (an advisor's context fitted
  * to the route that serves it) and S6 (fallback attribution when the route a person's choice is served on between
  * runs is already installed), each named after it (`round 7, verdict finding SN (...)`). Each row drives a
@@ -173,7 +173,7 @@ async function chooseCoolingSolBetweenRuns() {
 	return { live, requests, between };
 }
 
-describe("c-member-tests rows: GPT-6.1 Sol's verdict on the member (e23d9142, 2fb0c639), slice solb", () => {
+describe("model-route rows: review round 7, slice solb", () => {
 	describe("round 7, verdict finding S2 (report the stop for steering queued during route selection)", () => {
 		it("round 7, verdict finding S2 (report the stop for steering queued during route selection): an RPC prompt with streamingBehavior steer queued while the run's route choice reads Opus's key, Opus then keyless and Sol cooling past the bound: both prompts' prompt_result is the retryable stop naming Sol and its deadline, and the RPC session settles", async () => {
 			const outcome = await steerDuringRouteChoice();

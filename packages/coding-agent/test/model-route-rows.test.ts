@@ -1,9 +1,9 @@
 /**
- * The rows of LINUX-2309's `c-member-tests`: when a model fails a turn with an error that walks, the turn
+ * Model-route integration tests: when a model fails a turn with an error that walks, the turn
  * goes on in the same session on the next model of the session's fallback chain that is not cooling; the
  * failed model takes a fixed cooldown, and the session returns to its own model when that cooldown ends.
  * A cyber_policy refusal walks too, but the failed request's own walk skips OpenAI and unknown-family routes and
- * cools none (INFRA-9170, `refusal-walk.ts`).
+ * cools none (`refusal-walk.ts`).
  *
  * Rows run on a chain openai/gpt-6.2-sol -> anthropic/claude-opus-5-5 unless a row names another; the rows
  * `open item N` hold the spike's open items (the route a run takes after a rebuild, when no route can serve,
@@ -94,7 +94,7 @@ function expectReadableFittingClaudeRequest(request: RouteRequest | undefined): 
 const failsOnceOnSol = (model: Model, attempt: number) =>
 	model.identity.class === "openai" ? (attempt === 1 ? OVERLOADED : OK) : { content: ["answered by Claude"] };
 
-describe("c-member-tests rows: a failed turn goes on on the next model of its chain that is not cooling", () => {
+describe("model-route rows: a failed turn goes on on the next model of its chain that is not cooling", () => {
 	it("row (a): a cyber_policy refusal walks past OpenAI to the Anthropic chain model, with one OpenAI send", async () => {
 		const { live, requests } = rows.session({
 			model: rows.sol,
@@ -163,6 +163,12 @@ describe("c-member-tests rows: a failed turn goes on on the next model of its ch
 				// The route stayed Claude for its run: the tool ran and the run's next request went to Claude.
 				expect(executed).toHaveLength(1);
 				expect(requests[2]!.run).toBe(requests[1]!.run);
+				const branch = live.sessionManager.getBranch();
+				for (const entry of branch) {
+					if (entry.type === "model_change" && (entry.model === OPUS_ROUTE || entry.fallback !== undefined)) {
+						expect(entry.resolvedModelIsFallback).toBe(true);
+					}
+				}
 				expect(lastAssistant(live)?.stopReason).toBe("stop");
 				expect(summarizers.filter(model => model.identity.class !== "anthropic")).toEqual([]);
 				expect(requestedOf(live)?.id).toBe(rows.sol.id);

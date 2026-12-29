@@ -83,11 +83,11 @@ function sha256Hex(data: Uint8Array): string {
 	return new Bun.SHA256().update(data).digest("hex");
 }
 
-/** An image longer than 16 bytes, so a store whose rows hold 16 stores it as parts. */
-const IMAGE = Buffer.from("the bytes of a session image, kept as three parts or more");
+/** An image longer than 256 bytes, so a store whose rows hold 128 stores it as three parts or more. */
+const IMAGE = Buffer.from("the bytes of a session image, kept as three parts or more; ".repeat(5));
 const IMAGE_HASH = sha256Hex(IMAGE);
 const IMAGE_LINE = `{"type":"message","image":"blob:sha256:${IMAGE_HASH}"}\n`;
-/** An image of at most 16 bytes, stored whole. */
+/** An image of at most 128 bytes, stored whole. */
 const ICON = Buffer.from("an icon");
 const ICON_HASH = sha256Hex(ICON);
 
@@ -124,11 +124,13 @@ const NO_RESERVE =
 const PROBE = /^SELECT name FROM pg_catalog\.pg_settings WHERE name\b/;
 const LOOK = /^SELECT pg_catalog\.to_regclass\(\$1\) IS NOT NULL AS session, /;
 const TITLE_UPDATE = /^UPDATE "public"\.omp_session_files SET title = /;
-/** The index load: each session's path, size and time, and no title. */
+/** The index load: every session row's path, time and size. */
 const INDEX_LOAD = /^SELECT path, mtime_ms, byte_len FROM "public"\.omp_session_files$/;
-/** A whole read: the session row's content, with its title columns, then its parts. */
+/** A whole read: the session row's content, then its parts. */
 const FULL_READ = /^SELECT 0 AS kind, 0 AS start_offset, content\b/;
 const SLICES = /^SELECT 0 AS kind, 0 AS start_offset, CASE /;
+/** A window read: the session row with its size, then the parts the window covers. */
+const WINDOW_READ = /^SELECT 0 AS kind, 0 AS start_offset, byte_len, /;
 /** An append or a batch of appends: one statement, every value bound (its size check, row, parts and references). */
 const APPEND = /^WITH size AS MATERIALIZED \(SELECT byte_len FROM "public"\.omp_session_files /;
 const UPSERT = /^INSERT INTO "public"\.omp_session_files \(path, content, .* ON CONFLICT \(path\) DO UPDATE SET /;
@@ -165,8 +167,6 @@ const CHUNKS_PAGE =
 	/^SELECT start_offset, content FROM "public"\.omp_session_files_parts WHERE path = \$1 AND start_offset >= /;
 /** An exact range read: only the bytes of the range, cut in the query from the row and the parts it overlaps. */
 const RANGE_READ = /^SELECT bytes FROM \(SELECT 0 AS range_start, /;
-/** The title columns of a session row no title update or titled full write set, as each read of the row gives them. */
-const UNTITLED = { title: null, title_source: null, title_updated_at: null };
 
 /** The statements that make the store's tables, exactly as buildQueries gives them. */
 const SCHEMA = [
@@ -443,10 +443,8 @@ function answer(
 	if (sql.startsWith("SELECT pg_catalog.has_schema_privilege(")) {
 		return reply([{ can_create: false, owns: false, indexed: server.ids }]);
 	}
-	// A title update answers the row it updated, the path it was bound (its last value); with no row the store throws
-	// `ENOENT`, which this file's transactions do not test.
-	if (TITLE_UPDATE.test(sql)) return reply([{ path: bound.at(-1) }]);
 
+	// The index load: each session's path, time and size.
 	if (INDEX_LOAD.test(sql)) {
 		return reply([...server.sessions].map(([path, size]) => ({ path, mtime_ms: 1, byte_len: size })));
 	}
@@ -461,17 +459,19 @@ function answer(
 				.map(([path, size]) => ({ path, mtime_ms: 1, byte_len: size })),
 		);
 	}
+	// The session row of a whole read, of a head and tail read, and of a window read, each with its title columns.
+	const untitled = { title: null, title_source: null, title_updated_at: null };
 	if (FULL_READ.test(sql)) {
-		return reply(session === undefined ? [] : [{ kind: 0, start_offset: 0, content: "", ...UNTITLED }]);
+		return reply(session === undefined ? [] : [{ kind: 0, start_offset: 0, content: "", ...untitled }]);
 	}
 	if (SLICES.test(sql)) {
 		return reply(
 			session === undefined
 				? []
-				: [{ kind: 0, start_offset: 0, head: new Uint8Array(), tail: new Uint8Array(), ...UNTITLED }],
+				: [{ kind: 0, start_offset: 0, head: new Uint8Array(), tail: new Uint8Array(), ...untitled }],
 		);
 	}
-	if (sql.startsWith("SELECT 0 AS kind, 0 AS start_offset, byte_len, ")) {
+	if (WINDOW_READ.test(sql)) {
 		return reply(
 			session === undefined
 				? []
@@ -481,7 +481,7 @@ function answer(
 							start_offset: 0,
 							byte_len: server.sessions.get(session),
 							bytes: new Uint8Array(),
-							...UNTITLED,
+							...untitled,
 						},
 					],
 		);
@@ -504,7 +504,6 @@ function answer(
 			{
 				byte_len: size,
 				content_len: 0,
-				...UNTITLED,
 				head: new Uint8Array(),
 				first_part: size > 0 ? 0 : -1,
 				first_id: size > 0 ? "1" : null,
@@ -589,6 +588,11 @@ function answer(
 		server.sessions.delete(String(bound[2]));
 		server.sessions.set(first, size);
 		return reply([{ path: first }]);
+	}
+	if (TITLE_UPDATE.test(sql)) {
+		// A title update: values title, title source, title time, mtime, path; it answers the row it updated.
+		const path = String(bound[4]);
+		return reply(server.sessions.has(path) ? [{ path }] : []);
 	}
 
 	if (CLAIM_LOCK.test(sql)) {
@@ -1578,7 +1582,11 @@ describe("the lease", () => {
 		expect(error).toMatchObject({ cause: { errno: "55P03" } });
 		const [refused, ...more] = fake.connections.slice(from);
 		expect(more).toEqual([]);
-		expect(sqls(refused).slice(1)).toEqual(["COMMIT"]);
+		const [first, ...rest] = sqls(refused);
+		const begun = `${CLAIM_WRITE_OPENING}; ${READ_ONLY_CHECK}; ${FENCE_BOUND}; `;
+		expect(first?.startsWith(begun)).toBe(true);
+		expect(first?.slice(begun.length).split("; ")).toEqual([expect.stringMatching(HELD_LITERAL), FENCE_RESET]);
+		expect(rest).toEqual(["COMMIT"]);
 		expect(ends(refused)).toEqual({ releases: 1, closes: 0 });
 		expect(repairs()).toEqual([]);
 		expect(storage.sessionClaimLost?.(ID)).toBe(false);
@@ -1927,7 +1935,7 @@ type MethodKeys<T> = {
  */
 type Operation =
 	| Exclude<MethodKeys<SessionStorageBackend>, "claimsPath" | "loadIndexAndFindPathsById" | "readFullCapped">
-	| MethodKeys<SessionBlobTier>
+	| Exclude<MethodKeys<SessionBlobTier>, "readToFile">
 	| "claim"
 	| "acquire"
 	| "heartbeat"
@@ -2008,7 +2016,7 @@ const OPERATIONS = {
 		async drive(fake) {
 			await (await claiming(fake)).readTextFrom(FILE, 0, 64);
 		},
-		sites: [[/^SELECT 0 AS kind, 0 AS start_offset, byte_len, /, "read"]],
+		sites: [[WINDOW_READ, "read"]],
 	},
 	writeFull: {
 		async drive(fake) {
@@ -2188,7 +2196,7 @@ const OPERATIONS = {
 	},
 	store: {
 		async drive(fake) {
-			const storage = await claiming(fake, { maxBlobBytes: 16 });
+			const storage = await claiming(fake, { maxBlobBytes: 128 });
 			storage.blobTier.store(IMAGE_HASH, IMAGE, "image/png");
 			await storage.drain();
 		},
@@ -2208,7 +2216,7 @@ const OPERATIONS = {
 	},
 	read: {
 		async drive(fake) {
-			const storage = await claiming(fake, { maxBlobBytes: 16 });
+			const storage = await claiming(fake, { maxBlobBytes: 128 });
 			storage.blobTier.store(IMAGE_HASH, IMAGE, "image/png");
 			storage.blobTier.store(ICON_HASH, ICON, "image/png");
 			await storage.drain();
@@ -2272,36 +2280,23 @@ const OPERATIONS = {
 			[/^DELETE FROM "public"\.omp_session_files_blobs WHERE sha256 IN /, "write"],
 		],
 	},
-	referencesComplete: {
+	blobParts: {
 		async drive(fake) {
-			expect(await (await claiming(fake)).blobTier.referencesComplete?.()).toBe(false);
-		},
-		sites: [[/^SELECT sha256, path FROM "public"\.omp_session_files_refs WHERE path IN /, "read"]],
-	},
-	markReferencesComplete: {
-		async drive(fake) {
-			await (await claiming(fake)).blobTier.markReferencesComplete?.();
-		},
-		sites: [[INSERT_REF, "write"]],
-	},
-	backfillReferences: {
-		async drive(fake) {
-			fake.server.blobs.set(ICON_HASH, { content: ICON, byteLen: ICON.byteLength });
-			await (await claiming(fake)).blobTier.backfillReferences?.(FILE, [ICON_HASH]);
-		},
-		sites: [
-			[LOCK_BLOBS_SHARED, "write"],
-			[INSERT_REF, "write"],
-		],
-	},
-	referenced: {
-		async drive(fake) {
-			fake.server.refs.push({ path: FILE, sha256: ICON_HASH });
-			expect(await (await claiming(fake)).blobTier.referenced?.([ICON_HASH, IMAGE_HASH])).toEqual(
-				new Set([ICON_HASH]),
+			// A parted blob of the icon, whose row lists one part, the image, whose row holds it whole.
+			const list = new TextEncoder().encode(IMAGE_HASH);
+			fake.server.blobs
+				.set(ICON_HASH, { content: list, byteLen: list.byteLength + 1 })
+				.set(IMAGE_HASH, { content: IMAGE, byteLen: IMAGE.byteLength });
+			expect(await (await claiming(fake)).blobTier.blobParts?.([ICON_HASH, IMAGE_HASH])).toEqual(
+				new Map([[ICON_HASH, [IMAGE_HASH]]]),
 			);
 		},
-		sites: [[REFERENCED, "read"]],
+		sites: [
+			[
+				/^SELECT sha256, content, byte_len FROM "public"\.omp_session_files_blobs WHERE sha256 IN .* AND byte_len <> /,
+				"read",
+			],
+		],
 	},
 	claim: {
 		async drive(fake) {
@@ -2372,6 +2367,12 @@ const OPERATIONS = {
 			expect(await (await claiming(fake)).findPathsById(ID)).toEqual([]);
 		},
 		sites: [[/^SELECT f\.path AS path, .* WHERE i\.session_id = \$1$/, "read"]],
+	},
+	findPathsNamedFor: {
+		async drive(fake) {
+			expect(await (await claiming(fake)).findPathsNamedFor(ID)).toEqual([]);
+		},
+		sites: [[/^SELECT path, .* WHERE path COLLATE "C" LIKE \$1 ESCAPE '!'$/, "read"]],
 	},
 	findPathsByIdPrefix: {
 		async drive(fake) {

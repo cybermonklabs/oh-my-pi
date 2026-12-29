@@ -3,15 +3,15 @@
  * leaves the filesystem runtime free for the next call.
  *
  * Walks run on the `pi-fs-worker` runtime. Its walker tasks list directories
- * with syscalls that never suspend, so a timeout that only aborted the walk's
- * task had to wait for a worker to poll that task again; with every worker in
- * a walker, none did, and the walk ran on over the whole tree after the
- * promise had rejected, holding its paths and starving every later search.
- * Each case ends with that later search: a grep of a small tree.
+ * with syscalls that never suspend, and aborting the walk's task takes effect
+ * only when a worker polls that task again. Walkers that never yield would
+ * hold every worker and none would poll it: the walk would run on over the
+ * whole tree after the promise rejected, holding its paths and starving every
+ * later search. Each case ends with that later search: a grep of a small tree.
  *
  * A parallel grep also hands each directory's result to a bounded channel,
- * which yields, so its own walk stopped before as well; its case guards that
- * path.
+ * which yields, so its walk stops even where its walkers do not; its case
+ * guards that path.
  *
  * Each case runs in a child with two filesystem workers (`TOKIO_WORKER_THREADS`),
  * fewer than one walk's walker tasks, as on a box with that many CPUs.
@@ -93,7 +93,7 @@ const settledRss = residentKiB();
 await Bun.sleep(2_000);
 const after = workers();
 const afterRss = residentKiB();
-// The incident's follow-up: a search of a small tree must still get a worker.
+// The follow-up: a search of a small tree must still get a worker.
 const followUp = await outcome(grep({ pattern: "needle", path: small, maxCount: 100, timeoutMs: 10_000 }));
 console.log(JSON.stringify({
 	timedOut,

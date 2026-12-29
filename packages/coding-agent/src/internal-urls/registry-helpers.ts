@@ -85,7 +85,8 @@ export function artifactsDirsFromRegistry(options?: { preferredDir?: string }): 
  * the first hit wins (registry dirs are scanned first; a `preferredDir` from
  * the caller root is scanned before them), and within one directory a
  * transcript beats a nested same-id copy. `preserveDuplicates` retains every
- * candidate path per id for ambiguity checks.
+ * candidate path per id for ambiguity checks. `onlyPreferred` limits discovery
+ * to the supplied directory and its descendants, excluding registered roots.
  */
 export function sessionFilesFromDisk(
 	preferredDir: string | undefined,
@@ -101,6 +102,7 @@ export async function sessionFilesFromDisk(
 ): Promise<Map<string, string> | Map<string, string[]>> {
 	const storage = options?.storage ?? defaultSessionStorage();
 	const dirs = options?.onlyPreferred ? [] : artifactsDirsFromRegistry();
+	await storage.refresh?.();
 	if (preferredDir) dirs.unshift(preferredDir);
 	const snapshot = options?.directorySnapshot;
 
@@ -125,8 +127,7 @@ export async function sessionFilesFromDisk(
 		seenDirs.add(dir);
 		snapshot?.observe(dir);
 		for (const file of storage.listFilesSync(dir, "*.jsonl")) recordFile(file);
-		const children = storage.listDirsSync(dir, snapshot);
-		for (const name of children) scan(path.join(dir, name), depth + 1);
+		for (const name of storage.listDirsSync(dir, snapshot)) scan(path.join(dir, name), depth + 1);
 	};
 	// A key-indexed store lists only directories it loaded; each artifacts dir is loaded once, with its subtree.
 	await storage.load?.({ dirs });
@@ -134,8 +135,7 @@ export async function sessionFilesFromDisk(
 		// Most registered agents are leaves whose artifacts dir never got a
 		// child: a store that knows a listing of one names nothing is spared
 		// listing it, and the dir counts as walked, as a listing would leave it.
-		// A snapshot walk observes every dir it is given.
-		if (!snapshot && !seenDirs.has(dir) && storage.listsNothingSync?.(dir)) {
+		if (!seenDirs.has(dir) && storage.listsNothingSync?.(dir)) {
 			seenDirs.add(dir);
 			continue;
 		}

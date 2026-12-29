@@ -5,11 +5,17 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { InternalUrlRouter } from "@oh-my-pi/pi-coding-agent/internal-urls";
 import { resetRegisteredArtifactDirsForTests } from "@oh-my-pi/pi-coding-agent/internal-urls/registry-helpers";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
+import {
+	ensurePersistedRoster,
+	settledRosterRevision,
+	waitForPersistedRosterRefresh,
+} from "@oh-my-pi/pi-coding-agent/registry/persisted-agents";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { CURRENT_SESSION_VERSION } from "@oh-my-pi/pi-coding-agent/session/session-entries";
-import { FileSessionStorage, sessionWriterClaimGeneration } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import { FileSessionStorage, MemorySessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { resourceText } from "../helpers/resource-text";
 
 let temp: TempDir;
 let rootFile: string;
@@ -32,6 +38,16 @@ function transcript(id: string, text: string): string {
 	].join("\n");
 }
 
+/**
+ * A session id no concurrent test process claims: leases are shared across
+ * processes, and a claim must name the journal's header id.
+ */
+function uniqueSessionId(label: string): string {
+	return `${label}-${process.pid}-${Bun.nanoseconds()}`;
+}
+
+const otherWriterId = uniqueSessionId("other-writer");
+
 function rootListings(): number {
 	return listFiles.mock.calls.filter(([dir, pattern]) => dir === artifactsDir && pattern === "*.jsonl").length;
 }
@@ -43,7 +59,7 @@ async function readText(url: string): Promise<string> {
 		getSessionFile: () => rootFile,
 		getSessionSpawns: () => "*",
 		getArtifactsDir: () => artifactsDir,
-		allocateOutputArtifact: async toolType => ({ id: "roster-read", path: temp.join(`roster-read.${toolType}.log`) }),
+		allocateOutputArtifact: async () => ({ id: "roster-read", path: temp.join("roster-read.log") }),
 		settings: Settings.isolated(),
 	});
 	const result = await tool.execute("roster-read", { path: url });
@@ -73,12 +89,11 @@ beforeAll(async () => {
 	}
 	await Bun.write(path.join(artifactsDir, "Registered.jsonl"), transcript("registered", "registered transcript"));
 	await Bun.write(path.join(artifactsDir, "Registered.md"), "registered output\n");
-	await Bun.write(path.join(artifactsDir, "Idle.jsonl"), transcript("idle", "idle agent progress"));
 	await Bun.write(temp.join("foreign.jsonl"), transcript("foreign", "other root"));
 	foreignFile = temp.join("foreign", "Older2047.jsonl");
 	await Bun.write(foreignFile, transcript("foreign-older", "other root's Older2047 transcript"));
 	await Bun.write(temp.join("foreign", "ForeignOnly.jsonl"), transcript("foreign-only", "foreign-only progress"));
-	await Bun.write(temp.join("foreign", "OtherWriter.jsonl"), transcript("other-writer", "unrelated journal"));
+	await Bun.write(temp.join("foreign", "OtherWriter.jsonl"), transcript(otherWriterId, "unrelated journal"));
 }, 60_000);
 
 beforeEach(() => {
@@ -119,12 +134,12 @@ it("reads registered agent:// output without listing the persisted roster", asyn
 	expect({ listings: rootListings(), parked: parked.length }).toEqual({ listings: 0, parked: 0 });
 });
 
-it("reads progress from a registered in-root agent without output or roster listings", async () => {
-	registerAgent("Idle", path.join(artifactsDir, "Idle.jsonl"), "idle");
+it("reports progress for a registered agent without output or roster discovery", async () => {
+	registerAgent("Older2047", path.join(artifactsDir, "Older2047.jsonl"), "idle");
 
-	const text = await readText("agent://Idle");
-	expect(text).toContain("Idle (idle)");
-	expect(text).toContain("idle agent progress");
+	const output = await readText("agent://Older2047");
+	expect(output).toContain("No final output yet");
+	expect(output).toContain("earlier work by Older2047");
 	expect(rootListings()).toBe(0);
 });
 
@@ -146,8 +161,35 @@ it("lists the persisted roster on an agent:// miss and reads the newly parked ag
 
 it("lists the persisted roster for the bare history:// index", async () => {
 	const index = await InternalUrlRouter.instance().resolve("history://", { sessionFile: rootFile });
-	expect(index.content).toContain("| Older2047 | parked |");
+	expect(resourceText(index)).toContain("| Older2047 | parked |");
 	expect(rootListings()).toBeGreaterThan(0);
+});
+
+it("reuses a settled roster for callers that are not lookups after a caller-tree writer change", async () => {
+	const registry = AgentRegistry.global();
+	const storage = new FileSessionStorage();
+	await ensurePersistedRoster(registry, rootFile, storage);
+	const scanned = rootListings();
+	expect(scanned).toBe(1);
+	const release = storage.claimSession(
+		uniqueSessionId("caller-writer"),
+		path.join(artifactsDir, "CallerWriter.jsonl"),
+		{ writer: true },
+	);
+	if (!release) throw new Error("Expected to claim the caller tree writer");
+	release();
+	// A lookup may not skip discovery on this roster any more.
+	expect(settledRosterRevision(registry, rootFile)).toBeUndefined();
+
+	// The bare index, IRC sends and restore only need a roster.
+	const index = await InternalUrlRouter.instance().resolve("history://", { sessionFile: rootFile, storage });
+	expect(resourceText(index)).toContain("| Older2047 | parked |");
+	await ensurePersistedRoster(registry, rootFile, storage);
+	// One listing for the index's own transcript list; neither call scanned the roster again.
+	expect(rootListings() - scanned).toBe(1);
+	// The writer change made the roster old, so the calls above also started one
+	// background re-scan; it ends here instead of listing during the next test.
+	expect(await waitForPersistedRosterRefresh(registry)).toBe(true);
 });
 
 it("lists the caller's roster when history:// finds a same-named parked ref from another root", async () => {
@@ -156,7 +198,8 @@ it("lists the caller's roster when history:// finds a same-named parked ref from
 	const text = await readText("history://Older2047");
 	expect(text).toContain("earlier work by Older2047");
 	expect(text).not.toContain("other root's Older2047 transcript");
-	expect(rootListings()).toBeGreaterThan(0);
+	// One scan; the caller ref it registers answers without a second listing of the tree.
+	expect(rootListings()).toBe(1);
 	expect(AgentRegistry.global().get("Older2047")?.sessionFile).toBe(path.join(artifactsDir, "Older2047.jsonl"));
 });
 
@@ -183,11 +226,11 @@ it.each([
 		expect(firstReadListings).toBeGreaterThan(0);
 
 		const storage = new FileSessionStorage();
-		const generation = sessionWriterClaimGeneration();
-		const release = storage.claimSession("other-writer", temp.join("foreign", "OtherWriter.jsonl"), { writer: true });
+		const unrelated = temp.join("foreign", "OtherWriter.jsonl");
+		const release = storage.claimSession(otherWriterId, unrelated, { writer: true });
 		if (!release) throw new Error("Expected to claim the unrelated writer");
 		try {
-			expect(sessionWriterClaimGeneration()).toBeGreaterThan(generation);
+			expect(storage.claimSession(otherWriterId, unrelated, { writer: true })).toBeNull();
 			expect(await readText(url)).toContain("foreign-only progress");
 			expect(rootListings() - firstReadListings).toBe(0);
 			if (scheme === "history") {
@@ -195,7 +238,7 @@ it.each([
 					sessionFile: rootFile,
 					storage: new FileSessionStorage(),
 				});
-				expect(history.content).toContain("foreign-only progress");
+				expect(resourceText(history)).toContain("foreign-only progress");
 				expect(rootListings() - firstReadListings).toBe(0);
 			}
 		} finally {
@@ -204,9 +247,10 @@ it.each([
 
 		if (scheme === "history") {
 			const local = path.join(artifactsDir, "ForeignOnly.jsonl");
-			await Bun.write(local, transcript("new-local", "new caller transcript"));
+			const localId = uniqueSessionId("new-local");
+			await Bun.write(local, transcript(localId, "new caller transcript"));
 			try {
-				const releaseLocal = storage.claimSession("new-local", local, { writer: true });
+				const releaseLocal = storage.claimSession(localId, local, { writer: true });
 				if (!releaseLocal) throw new Error("Expected to claim the caller tree writer");
 				releaseLocal();
 				expect(await readText(url)).toContain("new caller transcript");
@@ -217,3 +261,57 @@ it.each([
 		}
 	},
 );
+
+it.each(["agent", "history"] as const)("reuses settled %s:// lookups across plain file storage views", async scheme => {
+	registerAgent("ForeignOnly", temp.join("foreign", "ForeignOnly.jsonl"), "parked");
+	const router = InternalUrlRouter.instance();
+	const url = `${scheme}://ForeignOnly`;
+	const context = { sessionFile: rootFile, storage: new FileSessionStorage() };
+	expect(resourceText(await router.resolve(url, context))).toContain("foreign-only progress");
+	const enumerations = rootListings();
+	expect(enumerations).toBeGreaterThan(0);
+
+	const otherView = { ...context, storage: new FileSessionStorage() };
+	expect(resourceText(await router.resolve(url, otherView))).toContain("foreign-only progress");
+	expect(rootListings()).toBe(enumerations);
+});
+
+it("does not share a verified roster with unrelated stores using the same tree path", async () => {
+	class FileStorageSubclass extends FileSessionStorage {}
+	const registry = AgentRegistry.global();
+	const fileStorage = new FileSessionStorage();
+	await ensurePersistedRoster(registry, rootFile, fileStorage, "verified");
+	expect(registry.get("Older2047")?.sessionFile).toBe(path.join(artifactsDir, "Older2047.jsonl"));
+	const revision = settledRosterRevision(registry, rootFile, fileStorage);
+	expect(revision).toBeDefined();
+	expect(settledRosterRevision(registry, rootFile, new FileStorageSubclass())).toBeUndefined();
+
+	const memory = new MemorySessionStorage();
+	expect(settledRosterRevision(registry, rootFile, memory)).toBeUndefined();
+	memory.writeTextSync(rootFile, await fileStorage.readText(rootFile));
+	await ensurePersistedRoster(registry, rootFile, memory, "verified");
+	expect(settledRosterRevision(registry, rootFile)).not.toBe(revision);
+});
+
+it("prefers a caller transcript written by another process after the foreign fallback", async () => {
+	registerAgent("ForeignOnly", temp.join("foreign", "ForeignOnly.jsonl"), "parked");
+	const url = "history://ForeignOnly";
+	expect(await readText(url)).toContain("foreign-only progress");
+	expect(await readText(url)).toContain("foreign-only progress");
+
+	const local = path.join(artifactsDir, "ForeignOnly.jsonl");
+	const header = transcript("external-caller", "").split("\n", 1)[0];
+	try {
+		const writer = Bun.spawn(
+			[process.execPath, "-e", "await Bun.write(Bun.argv.at(-2), Bun.argv.at(-1));", local, `${header}\n`],
+			{ stderr: "pipe", stdout: "ignore" },
+		);
+		const [exitCode, stderr] = await Promise.all([writer.exited, new Response(writer.stderr).text()]);
+		expect(exitCode, stderr).toBe(0);
+		const router = InternalUrlRouter.instance();
+		expect(await router.locate(url, { sessionFile: rootFile })).toBe(local);
+		expect(await readText(url)).toContain("# ForeignOnly (on disk)");
+	} finally {
+		await fs.rm(local, { force: true });
+	}
+});

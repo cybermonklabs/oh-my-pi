@@ -25,7 +25,11 @@ import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
-import { endsOnCredentialUnavailableTurn, hasRestorableTurn } from "@oh-my-pi/pi-coding-agent/session/exit-diagnostics";
+import {
+	endsOnCredentialUnavailableTurn,
+	hasRestorableTurn,
+	recordSessionActivation,
+} from "@oh-my-pi/pi-coding-agent/session/exit-diagnostics";
 import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { FileSessionStorage, type SessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
@@ -38,10 +42,9 @@ import {
 	TASK_LAUNCH_DISCARDED_CUSTOM_TYPE,
 } from "@oh-my-pi/pi-coding-agent/task/speculative-launch";
 import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
-import type { SingleResult } from "@oh-my-pi/pi-tui/tools/task";
+import type { SingleResult } from "@oh-my-pi/pi-coding-agent/task/task-details";
 import * as piUtils from "@oh-my-pi/pi-utils";
 import { $which, __resetDirsFromEnvForTests, isRecord, logger, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
-import { restoringSessionManager } from "./helpers/restoring-session-manager";
 import { restoreEnvValue } from "./helpers/settings-test-state";
 
 const MOCK_API_SOURCE = "restore-after-eval-cell-result-test";
@@ -271,6 +274,7 @@ async function runParent(
 		enableLsp: false,
 		skipPythonPreflight: true,
 	});
+	recordSessionActivation(session.sessionManager);
 	cleanups.push(() => session.dispose());
 	if (call.name === "eval") cleanups.push(() => disposeAllVmContexts());
 	if (options.beforePrompt) await options.beforePrompt(session);
@@ -305,9 +309,9 @@ async function restoreInNewProcess(parent: AgentSession, parentFile = parent.ses
 	AgentLifecycleManager.resetGlobalForTests();
 	AgentRegistry.resetGlobalForTests();
 	const reopened = await SessionManager.open(parentFile, undefined, undefined, { suppressBreadcrumb: true });
+	recordSessionActivation(reopened);
 	const parentEntries = reopened.getEntries();
 	const leafId = reopened.getLeafId();
-	await reopened.close();
 	const manager = new AsyncJobManager({});
 	cleanups.push(() => manager.dispose({ timeoutMs: 1000 }));
 	manager.registerDeliverySink(MAIN_AGENT_ID, () => {});
@@ -315,12 +319,19 @@ async function restoreInNewProcess(parent: AgentSession, parentFile = parent.ses
 		async options => ({ index: 0, id: options.id, exitCode: 0, output: "the notes" }) as SingleResult,
 	);
 	const outcome = await restoreSession({
-		sessionManager: restoringSessionManager(parentFile, parentEntries, leafId),
+		sessionManager: {
+			getSessionFile: () => parentFile,
+			getEntries: () => parentEntries,
+			getLeafId: () => leafId,
+			appendCustomEntry: reopened.appendCustomEntry.bind(reopened),
+			flush: reopened.flush.bind(reopened),
+		},
 		asyncJobManager: manager,
 		settings: Settings.isolated(),
 		restoreInterruptedTurn: vi.fn(async () => false),
 	} as unknown as AgentSession);
 	for (const id of outcome.subagents) await manager.getJob(id)?.promise;
+	await reopened.close();
 	// What `--restore` could go on with: a subagent whose own transcript is restorable, and whether its turn ended on
 	// its key (so `--restore` judges it by its parent's records, not as a cut-off turn).
 	const subagents = Object.values(await collectSubSessions(parentFile)).map(sub => ({

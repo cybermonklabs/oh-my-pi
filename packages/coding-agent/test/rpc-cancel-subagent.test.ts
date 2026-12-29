@@ -5,6 +5,7 @@ import * as path from "node:path";
 import { AgentBusyError } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, UserMessage } from "@oh-my-pi/pi-ai";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { LoadExtensionsResult } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import {
 	handleRpcCancelSubagent,
@@ -88,12 +89,13 @@ describe("handleRpcCancelSubagent", () => {
 		} satisfies SubagentLifecyclePayload);
 	}
 
-	/** Register a live subagent whose session records abort/dispose calls. */
-	function registerLiveAgent(id: string, sessionFile = ownSessionFile): void {
+	function registerLiveAgent(id: string, sessionFile = ownSessionFile, overrides: Partial<AgentSession> = {}) {
 		AgentRegistry.global().register({
 			id,
 			displayName: id,
 			kind: "sub",
+			sessionFile,
+			status: "running",
 			session: {
 				abort: async () => {
 					calls.push(`abort:${id}`);
@@ -101,9 +103,8 @@ describe("handleRpcCancelSubagent", () => {
 				dispose: async () => {
 					calls.push(`dispose:${id}`);
 				},
-			} as never,
-			sessionFile,
-			status: "running",
+				...overrides,
+			} as AgentSession,
 		});
 	}
 
@@ -234,13 +235,14 @@ describe("handleRpcCancelSubagent", () => {
 		const session = {
 			applyPendingPrompt: async (_reason: string) => {},
 			state: { messages: [] },
+			settings: Settings.isolated(),
 			agent: { state: { systemPrompt: ["test"] } },
 			model: undefined,
 			extensionRunner: undefined,
 			sessionManager: { appendSessionInit: () => {} },
 			getActiveToolNames: () => ["eval", "yield"],
 			getEnabledToolNames: () => (options.setupFails ? ["eval", "yield", "todo"] : ["eval", "yield"]),
-			getMountedXdevToolNames: () => [],
+			getMountedToolCommandNames: () => [],
 			getToolByName: () => undefined,
 			setActiveToolsByName: async () => {
 				if (options.setupFails) throw new Error("tool registry unavailable");
@@ -292,9 +294,12 @@ describe("handleRpcCancelSubagent", () => {
 			prepareForHeadlessAdvisorDrain: () => {},
 			waitForAdvisorCatchup: async () => true,
 			getLastAssistantMessage: () => lastAssistant,
-			hasPendingAsyncWork: () => manager.getRunningJobs({ ownerId: id }).length > 0,
-			getAsyncJobSnapshot: () => ({ running: [], recent: [] }),
-			settleAsyncWork: async () => {
+			// The base's run lifecycle (canonical's `hasPendingAsyncWork`/`settleAsyncWork`): the run stays active while
+			// a turn streams or an owned job can still wake it, and the executor waits for its end between turns.
+			get isRunActive() {
+				return streaming || manager.getRunningJobs({ ownerId: id }).length > 0;
+			},
+			waitForRunEnd: async () => {
 				awaitingJob.resolve();
 				await manager.waitForOwnerJobs(id, { excludeSuppressed: true });
 				// The job's delivered result wakes the subagent; that turn yields.
@@ -304,6 +309,7 @@ describe("handleRpcCancelSubagent", () => {
 			dispose: async () => {},
 			setIrcWakeTurnObserver: () => {},
 			holdIrcWakes: () => () => {},
+			ownContinuations: () => () => {},
 			trackIrcReply: () => {},
 			subscribeRunState: (listener: (state: "running" | "idle") => void) => {
 				runStateListeners.add(listener);
@@ -311,7 +317,8 @@ describe("handleRpcCancelSubagent", () => {
 			},
 			addDisposer: () => {},
 		} as unknown as AgentSession;
-		// Session creation registers the id, as the SDK does: the run reserved it first.
+		// Session creation registers the ref running, as `createAgentSession` does: the launch reserves the id first,
+		// which a ref registered earlier would hold.
 		vi.spyOn(sdkModule, "createAgentSession").mockImplementation(async () => {
 			AgentRegistry.global().register({
 				id,
@@ -340,6 +347,9 @@ describe("handleRpcCancelSubagent", () => {
 			eventBus,
 			artifactsDir: sessionDir,
 			asyncJobManager: manager,
+			// A schema-bound run returns through `yield`, as canonical's default (`structured`) run does; this base
+			// derives that from the output schema (`usesYield`).
+			outputSchema: { type: "object" },
 			signal: teardown.signal,
 			// Long enough that the test, not the deadline, ends the cleanup the stubborn job holds.
 			cleanupGraceMs: options.firstTurnFails ? 60_000 : undefined,
@@ -391,34 +401,28 @@ describe("handleRpcCancelSubagent", () => {
 		expect(ref?.session).toBeNull();
 	}, 30_000);
 
-	test("does not touch another session's same-name subagent", async () => {
-		// This session's roster lists SubagentA, but the process-global registry
-		// now holds a different session's agent under the same id.
-		emitLifecycle("SubagentA", "started");
-		registerLiveAgent("SubagentA", path.join(sessionDir, "other-session", "SubagentA.jsonl"));
-
-		await expect(handleRpcCancelSubagent(registry, "SubagentA")).resolves.toBe(false);
-
-		expect(calls).toEqual([]);
-		expect(AgentRegistry.global().get("SubagentA")?.status).toBe("running");
-	});
+	test.each(["different session", "accepted result", "unreported", "completed"] as const)(
+		"does not abort a live agent with %s",
+		async state => {
+			const id = "SubagentA";
+			if (state !== "unreported") emitLifecycle(id, "started");
+			const file = state === "different session" ? path.join(sessionDir, "other", `${id}.jsonl`) : ownSessionFile;
+			registerLiveAgent(id, file);
+			if (state === "accepted result") AgentRegistry.global().markResultAccepted(id);
+			if (state === "completed") emitLifecycle(id, "completed");
+			await expect(handleRpcCancelSubagent(registry, id)).resolves.toBe(false);
+			expect(calls).toEqual([]);
+			expect(AgentRegistry.global().get(id)?.status).toBe(state === "accepted result" ? "idle" : "running");
+		},
+	);
 
 	test("does not let the run's result be accepted while the abort settles", async () => {
 		emitLifecycle("SubagentA", "started");
 		let acceptedDuringAbort: boolean | undefined;
-		AgentRegistry.global().register({
-			id: "SubagentA",
-			displayName: "SubagentA",
-			kind: "sub",
-			session: {
-				// The executor may accept a yield that lands while the abort is in flight.
-				abort: async () => {
-					acceptedDuringAbort = AgentRegistry.global().markResultAccepted("SubagentA");
-				},
-				dispose: async () => {},
-			} as never,
-			sessionFile: ownSessionFile,
-			status: "running",
+		registerLiveAgent("SubagentA", ownSessionFile, {
+			abort: async () => {
+				acceptedDuringAbort = AgentRegistry.global().markResultAccepted("SubagentA");
+			},
 		});
 
 		await expect(handleRpcCancelSubagent(registry, "SubagentA")).resolves.toBe(true);
@@ -428,37 +432,34 @@ describe("handleRpcCancelSubagent", () => {
 	}, 30_000);
 
 	test("reports a failed tombstone write as an error while the abort is still settling", async () => {
-		// The tombstone sidecar lands next to the transcript; a missing directory
-		// makes the write fail with ENOENT. release() disposes the session after
-		// that failure and then rejects, so the abort stays pending until dispose
-		// ran plus one macrotask hop: the release rejection lands mid-abort.
-		const missingDirSessionFile = path.join(sessionDir, "missing", "SubagentA.jsonl");
+		// The tombstone sidecar lands next to the transcript, and its directory is
+		// created first (under `session.storage: sql` the transcript is a row, so
+		// that directory need not exist). A path component that is a regular file
+		// makes that creation fail with ENOTDIR. release() disposes the session
+		// after that failure and then rejects, so the abort stays pending until
+		// dispose ran plus one macrotask hop: the release rejection lands mid-abort.
+		const blocker = path.join(sessionDir, "blocked");
+		fs.writeFileSync(blocker, "");
+		const missingDirSessionFile = path.join(blocker, "sub", "SubagentA.jsonl");
 		emitLifecycle("SubagentA", "started", missingDirSessionFile);
 		const disposed = Promise.withResolvers<void>();
 		const nextMacrotask = () => new Promise<void>(resolve => setImmediate(resolve));
-		AgentRegistry.global().register({
-			id: "SubagentA",
-			displayName: "SubagentA",
-			kind: "sub",
-			session: {
-				abort: async () => {
-					await disposed.promise;
-					await nextMacrotask();
-					calls.push("abort:SubagentA");
-				},
-				dispose: async () => {
-					calls.push("dispose:SubagentA");
-					disposed.resolve();
-				},
-			} as never,
-			sessionFile: missingDirSessionFile,
-			status: "running",
+		registerLiveAgent("SubagentA", missingDirSessionFile, {
+			abort: async () => {
+				await disposed.promise;
+				await nextMacrotask();
+				calls.push("abort:SubagentA");
+			},
+			dispose: async () => {
+				calls.push("dispose:SubagentA");
+				disposed.resolve();
+			},
 		});
 		const unhandled: unknown[] = [];
 		const onUnhandled = (reason: unknown) => unhandled.push(reason);
 		process.on("unhandledRejection", onUnhandled);
 		try {
-			await expect(handleRpcCancelSubagent(registry, "SubagentA")).rejects.toMatchObject({ code: "ENOENT" });
+			await expect(handleRpcCancelSubagent(registry, "SubagentA")).rejects.toMatchObject({ code: "ENOTDIR" });
 			await nextMacrotask();
 		} finally {
 			process.off("unhandledRejection", onUnhandled);
@@ -479,36 +480,6 @@ describe("handleRpcCancelSubagent", () => {
 		expect(calls).toEqual([]);
 	}, 30_000);
 
-	test("does not tombstone a subagent whose result was accepted before its terminal frame", async () => {
-		emitLifecycle("SubagentA", "started");
-		registerLiveAgent("SubagentA");
-		// Yield acceptance flips the ref to idle while the roster still lists it.
-		AgentRegistry.global().markResultAccepted("SubagentA");
-
-		await expect(handleRpcCancelSubagent(registry, "SubagentA")).resolves.toBe(false);
-
-		expect(calls).toEqual([]);
-		expect(AgentRegistry.global().get("SubagentA")?.status).toBe("idle");
-	});
-
-	test("does not touch a live agent this session never reported", async () => {
-		registerLiveAgent("Stranger");
-
-		await expect(handleRpcCancelSubagent(registry, "Stranger")).resolves.toBe(false);
-
-		expect(calls).toEqual([]);
-		expect(AgentRegistry.global().get("Stranger")?.status).toBe("running");
-	});
-
-	test("does not touch a subagent that already finished", async () => {
-		emitLifecycle("SubagentA", "started");
-		registerLiveAgent("SubagentA");
-		emitLifecycle("SubagentA", "completed");
-
-		await expect(handleRpcCancelSubagent(registry, "SubagentA")).resolves.toBe(false);
-		expect(calls).toEqual([]);
-	});
-
 	test("settles a foreground nested task run as aborted and emits the aborted lifecycle frame", async () => {
 		const id = "Worker.Child";
 		const artifactsDir = sessionDir;
@@ -518,13 +489,14 @@ describe("handleRpcCancelSubagent", () => {
 		const session = {
 			applyPendingPrompt: async (_reason: string) => {},
 			state: { messages: [] },
+			settings: Settings.isolated(),
 			agent: { state: { systemPrompt: ["test"] } },
 			model: undefined,
 			extensionRunner: undefined,
 			sessionManager: { appendSessionInit: () => {} },
 			getActiveToolNames: () => ["read", "yield"],
 			getEnabledToolNames: () => ["read", "yield"],
-			getMountedXdevToolNames: () => [],
+			getMountedToolCommandNames: () => [],
 			getToolByName: () => undefined,
 			setActiveToolsByName: async () => {},
 			setWorkPoolYieldItems: () => {},
@@ -541,19 +513,21 @@ describe("handleRpcCancelSubagent", () => {
 			prepareForHeadlessAdvisorDrain: () => {},
 			waitForAdvisorCatchup: async () => true,
 			getLastAssistantMessage: () => undefined,
-			hasPendingAsyncWork: () => false,
+			isRunActive: false,
+			wakeSources: undefined,
+			waitForRunEnd: async () => {},
 			getAsyncJobSnapshot: () => ({ running: [], recent: [] }),
-			settleAsyncWork: async () => {},
 			abort: async () => {},
 			dispose: async () => {},
 			setIrcWakeTurnObserver: () => {},
 			holdIrcWakes: () => () => {},
+			ownContinuations: () => () => {},
 			trackIrcReply: () => {},
 			subscribeRunState: () => () => {},
 			addDisposer: () => {},
 		} as unknown as AgentSession;
-		// Session creation registers the id, as the SDK does: the run reserved it first.
 		vi.spyOn(sdkModule, "createAgentSession").mockImplementation(async () => {
+			// Session creation registers the spawned agent.
 			AgentRegistry.global().register({
 				id,
 				displayName: id,
@@ -921,6 +895,7 @@ describe("handleRpcCancelSubagent", () => {
 		// A follow-up turn whose first turn never starts on its own: its prompt waits until aborted.
 		const session = {
 			state: { messages: [] },
+			settings: Settings.isolated(),
 			agent: { state: { systemPrompt: ["test"] } },
 			model: undefined,
 			extensionRunner: undefined,
@@ -928,7 +903,7 @@ describe("handleRpcCancelSubagent", () => {
 			sessionManager: { appendSessionInit: () => {} },
 			getActiveToolNames: () => ["read", "yield"],
 			getEnabledToolNames: () => ["read", "yield"],
-			getMountedXdevToolNames: () => [],
+			getMountedToolCommandNames: () => [],
 			getToolByName: () => undefined,
 			setActiveToolsByName: async () => {},
 			setWorkPoolYieldItems: async () => {},
@@ -955,6 +930,7 @@ describe("handleRpcCancelSubagent", () => {
 			dispose: async () => {},
 			setIrcWakeTurnObserver: () => {},
 			holdIrcWakes: () => () => {},
+			ownContinuations: () => () => {},
 			trackIrcReply: () => {},
 			isParentIrcSteer: () => false,
 			subscribeRunState: () => () => {},

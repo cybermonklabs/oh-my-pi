@@ -1,8 +1,7 @@
+import { CONNECTION_URL_PASSWORD_RE, SECRET_ENV_PATTERNS } from "./patterns";
+
 /** Minimum env var value length to consider as a secret. */
 export const MIN_ENV_VALUE_LENGTH = 8;
-
-/** Env var name patterns that indicate secret values. */
-const SECRET_ENV_PATTERNS = /(?:KEY|SECRET|TOKEN|PASSWORD|PASS|AUTH|CREDENTIAL|PRIVATE|OAUTH)(?:_|$)/i;
 
 /** Variables that hold configuration rather than secrets, though `GIT_CONFIG_KEY_<n>` and `SSH_ASKPASS` match the name rule. */
 const NON_SECRET_ENV_NAMES = /^(?:GIT_CONFIG_KEY_\d+|SSH_ASKPASS)$/;
@@ -12,9 +11,6 @@ const NON_SECRET_ENV_NAMES = /^(?:GIT_CONFIG_KEY_\d+|SSH_ASKPASS)$/;
  * session transcript: it changes every minute, and a whole transcript never occurs verbatim in a row.
  */
 const NON_SECRET_FILE_ENV_NAMES = /^PI_SESSION_FILE$/;
-
-/** Extracts the password group from a connection URL that carries a user and password before its host. */
-const CONNECTION_URL_PASSWORD_RE = /^[a-z][a-z0-9+.-]*:\/\/[^/:@?#\s]*:([^/?#\s]+)@/i;
 
 /** A read-only view of environment variables, such as `process.env`. */
 export type Env = Readonly<Record<string, string | undefined>>;
@@ -47,6 +43,18 @@ export function connectionUrlPasswords(value: string): string[] {
 /** Whether `name` is a `_FILE` variable whose file may hold a secret. */
 export function isSecretFileEnvName(name: string): boolean {
 	return name.endsWith("_FILE") && !NON_SECRET_FILE_ENV_NAMES.test(name);
+}
+
+export function authBrokerFileBearer(text: string): string | undefined {
+	try {
+		const config: unknown = JSON.parse(text);
+		if (config && typeof config === "object" && "token" in config && typeof config.token === "string") {
+			return config.token.length >= MIN_ENV_VALUE_LENGTH ? config.token : undefined;
+		}
+	} catch {
+		// A parser error can quote the credential. Never preserve it.
+	}
+	return undefined;
 }
 
 /** Collect environment values that look like secrets, deduplicated by value (the first variable wins). */

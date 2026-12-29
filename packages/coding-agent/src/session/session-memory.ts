@@ -25,7 +25,7 @@ import type { MemoryBackendId, MemoryBackendStartOptions } from "../memory-backe
 import { loadMnemopiBankConfig } from "../mnemopi/config";
 import { getMnemopiRecallScope, type MnemopiConversationTracking, type MnemopiSessionState } from "../mnemopi/state";
 import { releaseSharpshooterSession } from "../sharpshooter/backend";
-import type { SettingsChangeOptions } from "./session-tools";
+import type { BaseSystemPromptState, SettingsChangeOptions } from "./session-tools";
 
 import { cfgMemoryBackend } from "../memory-backend/settings";
 
@@ -87,7 +87,7 @@ export function memoryRecallScope(settings: Settings, cwd: string, agentDir: str
  * of the transcript.
  */
 export interface ConversationTracking {
-	readonly promotionSnapshot: string[] | undefined;
+	readonly promotionSnapshot: BaseSystemPromptState | undefined;
 	readonly recall: ConversationRecall | undefined;
 	readonly recallChanges: readonly RecallChangesReport[];
 	readonly hindsight: HindsightConversationTracking | undefined;
@@ -110,13 +110,13 @@ export interface SessionMemoryHost {
 	setHindsightSessionState(state: HindsightSessionState | undefined): void;
 	getMnemopiSessionState(): MnemopiSessionState | undefined;
 	takeMnemopiSessionState(): MnemopiSessionState | undefined;
-	setBaseSystemPrompt(prompt: string[]): void;
+	/** Restores the prompt, sources and request decisions captured before a memory promotion. */
+	restoreBaseSystemPromptBeforeMemoryPromotion(state: BaseSystemPromptState): void;
 	/**
-	 * Rebuilds the base prompt; with `settingsChange` (the memory settings a backend apply took in) a bound prompt
-	 * holds the rebuild (`SessionTools.refreshBaseSystemPrompt`).
+	 * Rebuilds the base prompt; with `settingsChange` a bound prompt holds the rebuild.
 	 */
 	refreshBaseSystemPrompt(options?: SettingsChangeOptions): Promise<void>;
-	/** Swaps the memory tools; with `settingsChange` a bound prompt holds the swap (`SessionTools.replaceMemoryTools`). */
+	/** Swaps memory tools, holding a settings-driven change while the prompt is bound. */
 	replaceMemoryTools(tools: AgentTool[], options?: SettingsChangeOptions): Promise<void>;
 }
 
@@ -128,7 +128,7 @@ export class SessionMemory {
 	readonly #createMemoryTools: (() => Promise<AgentTool[]>) | undefined;
 	#memoryBackendTransition: Promise<void> = Promise.resolve();
 	#localMemoryStartupAbort: AbortController | undefined;
-	#baseSystemPromptBeforeMemoryPromotion: string[] | undefined;
+	#baseSystemPromptBeforeMemoryPromotion: BaseSystemPromptState | undefined;
 	/**
 	 * The recall the memory backend adopted that the conversation carries itself, as a hidden `memory-recall` message
 	 * (`MEMORY_RECALL_MESSAGE_TYPE`), which each request sends where its context lacks it, or as the system prompt's own
@@ -282,8 +282,8 @@ export class SessionMemory {
 	}
 
 	/** Captures the canonical prompt before the first per-turn memory promotion. */
-	capturePromotionSnapshot(prompt: string[]): void {
-		this.#baseSystemPromptBeforeMemoryPromotion ??= prompt;
+	capturePromotionSnapshot(state: BaseSystemPromptState): void {
+		this.#baseSystemPromptBeforeMemoryPromotion ??= state;
 	}
 
 	/** The recall the conversation carries as a hidden message; undefined when its recall, if any, is a system block. */
@@ -404,7 +404,7 @@ export class SessionMemory {
 		const resetHindsight = this.#resetHindsightConversationTrackingIfHindsight();
 		const resetMnemopi = this.#resetMnemopiConversationTrackingIfMnemopi();
 		if (hadPromotedMemoryPrompt) {
-			this.#host.setBaseSystemPrompt(this.#baseSystemPromptBeforeMemoryPromotion!);
+			this.#host.restoreBaseSystemPromptBeforeMemoryPromotion(this.#baseSystemPromptBeforeMemoryPromotion!);
 			this.#baseSystemPromptBeforeMemoryPromotion = undefined;
 		}
 		if (resetHindsight || resetMnemopi || hadPromotedMemoryPrompt) {

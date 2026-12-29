@@ -1,9 +1,8 @@
 // Evaluated before the real entry. Answers a heap-snapshot request posted on the channel (the heap tests
 // under test/thread post it): after full collections, this worker writes a V8-format heap snapshot of its
 // thread to the request's `path` and posts `{ written: path, threadId }` back. A request that names a
-// `threadId` is answered only by that worker; the request, with its `control` string, stays alive here until
-// the snapshot is written. Tests import this module's types only: importing it would make the importing
-// thread answer requests too.
+// `threadId` is answered only by that worker. Tests import this module's types only: importing it would
+// make the importing thread answer requests too.
 import { currentThreadId } from "../../src/thread/identity";
 import { collectGarbage } from "../helpers/heap-snapshot";
 
@@ -14,7 +13,7 @@ const SUBAGENT_HEAP_CHANNEL = "omp-test-subagent-heap";
 export interface SubagentHeapRequest {
 	readonly path: string;
 	readonly threadId?: string;
-	/** A string the worker holds through its snapshot, which a test counts to know the snapshot shows string text. */
+	/** Held through the snapshot so a test can check that its string text is present. */
 	readonly control?: string;
 }
 
@@ -37,7 +36,6 @@ channel.addEventListener("message", event => {
 	void (async () => {
 		await collectGarbage();
 		await Bun.write(data.path, Bun.generateHeapSnapshot("v8"));
-		// Read after the snapshot, so that the request and its `control` string are in it.
 		const written: SubagentHeapWritten = { written: data.path, threadId };
 		channel.postMessage(written);
 	})();

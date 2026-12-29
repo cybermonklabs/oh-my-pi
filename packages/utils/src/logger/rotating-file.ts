@@ -5,12 +5,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { localDay } from "../dirs";
 
-/**
- * Runs a function in the async context this module was loaded in, before any caller's store was set. A timer keeps
- * the async context it is set in (the value of every `AsyncLocalStorage` store then) until it runs, and the batch flush
- * timer is set by whichever write starts a batch: set there, it would keep that writer's stores, and all they reach,
- * for up to a flush interval.
- */
+// A batch timer must not retain the logging caller's async stores or the session objects they reach.
 const inLoadContext = AsyncLocalStorage.snapshot();
 
 /** Write batching for {@link RotatingFileSink}. */
@@ -91,6 +86,11 @@ export class RotatingFileSink {
 		this.#maxFiles = options.maxFiles;
 		this.#batch = options.batch;
 		this.#onRotate = options.onRotate;
+	}
+
+	/** The file currently open for records, including any size-rotation suffix. */
+	get currentPath(): string | undefined {
+		return this.#fd === undefined ? undefined : this.#activePath;
 	}
 
 	#openFd(filePath: string): void {

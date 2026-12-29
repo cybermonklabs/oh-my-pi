@@ -1,11 +1,9 @@
 /**
- * The row of LINUX-2309's `c-member-tests` for the `@upstream` start (dispatch comment 25a83c57): a session whose
- * `enabledModels` scope holds an OpenRouter model, and whose remembered `default` role names that model pinned to one
- * upstream (`provider/id@upstream`), starts on the pinned route and keeps it. The row runs the CLI's startup as
- * `main.ts` does (`resolveScopedModels`, `buildSessionOptions`, then `createAgentSession` with the options they give)
- * and asserts the route and the upstream allowlist of the session's requests, before and after discovery refreshes
- * the model's catalog row. At 54e755b0 `buildSessionOptions` took the scoped model of the role's provider/id, so the
- * session started and served on the unpinned model.
+ * Verifies the `@upstream` start contract: a session whose `enabledModels` scope holds an OpenRouter model, and whose
+ * remembered `default` role names that model pinned to one upstream (`provider/id@upstream`), starts on the pinned
+ * route and keeps it. The row runs the CLI's startup as `main.ts` does (`resolveScopedModels`, `buildSessionOptions`,
+ * then `createAgentSession` with the options they give) and asserts the route and the upstream allowlist of the
+ * session's requests, before and after discovery refreshes the model's catalog row.
  */
 import { describe, expect, it, vi } from "bun:test";
 import type { Model } from "@oh-my-pi/pi-ai";
@@ -71,7 +69,7 @@ function holdDiscovery(refreshed: Model): () => Promise<void> {
 	};
 }
 
-describe("c-member-tests rows: review round 11 of the member (comment 25a83c57), the @upstream start", () => {
+describe("model-route rows: review round 11, the @upstream start", () => {
 	it("round 11, the @upstream start (start a scoped session on its default role's @upstream route): with enabledModels [GLM, Opus] and a remembered default role GLM@cerebras, the CLI's startup starts the session on GLM@cerebras, sends its first request there with the cerebras allowlist, and keeps the next request there after discovery refreshes GLM's catalog row", async () => {
 		const glm = rows.model("openrouter", "z-ai/glm-4.7");
 		// Discovery reports another context window for GLM's catalog row (`main.ts` starts it after the session).

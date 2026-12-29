@@ -8,7 +8,6 @@
  */
 import { describe, expect, it } from "bun:test";
 import { HINDSIGHT_APPEND_ENTRY_TYPE } from "@oh-my-pi/pi-coding-agent/hindsight/append-entry";
-import type { HindsightMessage } from "@oh-my-pi/pi-coding-agent/hindsight/content";
 import {
 	findRetainedThrough,
 	findUnfinishedRecord,
@@ -18,23 +17,17 @@ import {
 	type RetainWindowOptions,
 	unfinishedRetainOf,
 } from "@oh-my-pi/pi-coding-agent/hindsight/retain-entry";
-import { messageEntryAt } from "@oh-my-pi/pi-coding-agent/hindsight/transcript";
+import { type HindsightMessageEntry, messageEntryAt } from "@oh-my-pi/pi-coding-agent/hindsight/transcript";
 import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 
 const SCOPE = "scope-a";
 const TIMESTAMP = "2026-01-01T00:00:00.000Z";
 
-interface ForwardRecord {
-	entryId: string;
-	index: number;
-	message: HindsightMessage;
-}
-
 /**
  * Index of the `turns`-th user message counted back from just before `end`, or 0 when fewer
  * user messages precede `end`; `end` itself when `turns` is 0.
  */
-function startOfLastUserTurns(records: readonly ForwardRecord[], turns: number, end: number): number {
+function startOfLastUserTurns(records: readonly HindsightMessageEntry[], turns: number, end: number): number {
 	if (turns <= 0) return end;
 	let seen = 0;
 	for (let index = end - 1; index >= 0; index--) {
@@ -85,10 +78,10 @@ function forwardRefusedThrough(entries: readonly SessionEntry[]): number {
 
 /** The window read forward over every entry, as the retain marker first computed it: the reference. */
 function forwardWindow(entries: readonly SessionEntry[], options: RetainWindowOptions) {
-	const records: ForwardRecord[] = [];
+	const records: HindsightMessageEntry[] = [];
 	for (let index = 0; index < entries.length; index++) {
 		const record = messageEntryAt(entries, index);
-		if (record) records.push({ ...record, index });
+		if (record) records.push(record);
 	}
 	if (records.length === 0) return { window: undefined, floored: false };
 	const retainedThrough = findRetainedThrough(entries, SCOPE);

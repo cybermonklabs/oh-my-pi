@@ -36,7 +36,6 @@ function mysqlResult(affectedRows: number, rows: unknown[] = []): SqlSessionStor
 /**
  * In-memory session rows and parts speaking just enough MySQL wire behavior for the test, `path`
  * columns of `VARCHAR(512)` included; `partPaths` lists the path of every part inserted, in order.
- * `put` sets a session row as another client's committed write does, and `row` reads one.
  */
 function mysqlFake(): {
 	client: SqlSessionStorageClient;
@@ -88,12 +87,10 @@ function mysqlFake(): {
 			if (sql.startsWith("SELECT 1 AS found FROM omp_session_files_parts")) {
 				return mysqlResult(0, orderedParts(values[0] as string).length > 0 ? [{ found: 1 }] : []);
 			}
-			// Whether a session row is at a path: a same-path move's look for its row.
 			if (sql === "SELECT path FROM omp_session_files WHERE path = ?") {
 				const path = values[0] as string;
 				return mysqlResult(0, rows.has(path) ? [{ path }] : []);
 			}
-			// A title update's look for its row, made when MySQL counted no changed row: the values the update sets.
 			if (sql === "SELECT title, title_source, title_updated_at, mtime_ms FROM omp_session_files WHERE path = ?") {
 				const row = rows.get(values[0] as string);
 				if (!row) return mysqlResult(0);
@@ -208,9 +205,7 @@ function mysqlFake(): {
 			}
 			throw new Error(`mysqlFake: unhandled statement: ${sql.slice(0, 60)}`);
 		},
-		async transaction(callback) {
-			return callback(client);
-		},
+		transaction: async callback => callback(client),
 	};
 	return {
 		client,
@@ -229,6 +224,7 @@ function mysqlFake(): {
 }
 
 const BODY = "title-slot-line\nheader-line\nentry-one\n";
+const SIZE = Buffer.byteLength(BODY, "utf8");
 
 describe("SqlSessionStorage (MySQL no-op replace)", () => {
 	it("does not latch a false conflict when affectedRows is 0 for a byte-identical body", async () => {
@@ -238,11 +234,10 @@ describe("SqlSessionStorage (MySQL no-op replace)", () => {
 		const { client, stored } = mysqlFake();
 		const storage = await SqlSessionStorage.create({ client });
 		expect(storage.adapter).toBe("mysql");
-
 		await storage.writeText("/s/n.jsonl", BODY);
-		const size = Buffer.byteLength(BODY, "utf8");
 
-		storage.writeTextSync("/s/n.jsonl", BODY, { expectedSize: size });
+		// `writeTextSync` has no content readback: a backend conflict would land in the drain error latch.
+		storage.writeTextSync("/s/n.jsonl", BODY, { expectedSize: SIZE });
 		await storage.drain();
 		expect(stored("/s/n.jsonl")).toBe(BODY);
 	});
@@ -293,8 +288,7 @@ describe("SqlSessionStorage (MySQL no-op replace)", () => {
 const TITLE: SessionTitleUpdate = { title: "Renamed", source: "user", updatedAt: "2026-01-01T00:00:00.000Z" };
 
 // MySQL counts 0 changed rows both for a title update that matched no row and for one that set what the row
-// already held, so on 0 the store must read the row before it reports the session gone: only a row holding every
-// value the update set counts as stored.
+// already held, so on 0 the store must look for the row before it reports the session gone.
 describe("SqlSessionStorage (MySQL title update)", () => {
 	it("resolves a title update that MySQL counts as 0 changed rows when the row exists", async () => {
 		const { client, stored } = mysqlFake();
@@ -333,9 +327,7 @@ describe("SqlSessionStorage (MySQL title update)", () => {
 		expect(stored("/s/title-gone.jsonl")).toBeUndefined();
 	}, 10_000);
 
-	// If this regresses, a title update on MySQL that matched no row reports the title stored when another client
-	// created the session's row between the update and the store's look for it: the caller's title is never stored,
-	// and every reader shows the other client's.
+	// A replacement row after an absent-row update must not make the caller believe its title was stored.
 	const OTHER_ROWS: ReadonlyArray<{ differs: string; row: (update: FakeRow) => FakeRow }> = [
 		{ differs: "title", row: update => ({ ...update, title: ["Another title", update.title[1], update.title[2]] }) },
 		{ differs: "title source", row: update => ({ ...update, title: [update.title[0], "auto", update.title[2]] }) },
@@ -353,7 +345,6 @@ describe("SqlSessionStorage (MySQL title update)", () => {
 				client: racingTitleUpdate(client, async (update, _query, values) => {
 					const result = await update();
 					const [title, source, updatedAt, mtimeMs, path] = values as [unknown, unknown, unknown, number, string];
-					// Another client creates the session's row after the update matched none, before the store looks.
 					created = row({ byteLen: 0, mtimeMs, title: [title, source, updatedAt] });
 					put(path, created);
 					return result;

@@ -1,14 +1,14 @@
 <system-notice id="system-prompt-change">
 The following sections of your system prompt changed. Sections not listed here remain in effect.
-{{#each changes}}
+{% for change in changes %}
 
-Section: `{{name}}`{{#if occurrence}} (occurrence {{occurrence}}){{/if}}
-{{#if removed}}
+Section: `{{ change.name }}`{% if change.occurrence %} (occurrence {{ change.occurrence }}){% endif %}
+{% if change.removed %}
 This section was removed. Disregard its earlier text.
-{{else}}
+{% else %}
 Use this text in place of the earlier section of the same name, if any:
 
-{{text}}
-{{/if}}
-{{/each}}
+{{ change.text }}
+{% endif %}
+{% endfor %}
 </system-notice>

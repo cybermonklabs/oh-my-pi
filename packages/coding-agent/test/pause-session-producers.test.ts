@@ -220,6 +220,8 @@ describe("memory extraction and consolidation under /pause", () => {
 				getSessionId: () => "current-thread",
 				getCwd: () => agentDir,
 				getStorage: () => new FileSessionStorage(),
+				readReducer: () => undefined,
+				appendCustomEntry: () => "",
 			},
 			settings,
 			model,
@@ -422,11 +424,15 @@ describe("connection prewarm under /pause", () => {
 // A cache-warm refresh replayed the main turn's own request options, hold
 // included: a hook bound to a turn that had ended, reporting its pause state.
 describe("cache warming under /pause", () => {
-	test("a refresh carries a hold of its own that parks at the gate", async () => {
+	test.each(["prewarm", "replay"] as const)("%s refresh waits and cancels on the warmer's lifetime", async method => {
 		vi.useFakeTimers();
 		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
 		if (!model) throw new Error("Expected bundled anthropic/claude-sonnet-4-5");
-		const warmModel = { ...model, promptCache: { short: 300, long: 3600 } } as Model;
+		const warmModel = {
+			...model,
+			...(method === "replay" ? { baseUrl: "https://claude-gateway.example.com" } : {}),
+			promptCache: { short: 300, long: 3600 },
+		} as Model;
 		const replays: SimpleStreamOptions[] = [];
 		const message = reply(warmModel, "");
 		message.usage = { ...message.usage, cacheRead: 100_000, totalTokens: 100_004 };
@@ -454,6 +460,7 @@ describe("cache warming under /pause", () => {
 		vi.advanceTimersByTime(4.5 * 60_000);
 		for (let i = 0; i < 100; i++) await Promise.resolve();
 		expect(replays).toHaveLength(1);
+		expect(replays[0]?.prewarm).toBe(method === "prewarm" ? true : undefined);
 		const replayHold = replays[0]?.beforeDispatch;
 		expect(replayHold).toBeDefined();
 		expect(replayHold).not.toBe(loopHold);

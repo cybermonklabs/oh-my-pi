@@ -40,11 +40,7 @@ const DEFAULT_MAX_RETRIES = 2;
 const DEFAULT_BASE_URL = "https://api.anthropic.com";
 const INITIAL_RETRY_DELAY_S = 0.5;
 const MAX_RETRY_DELAY_S = 8;
-/**
- * Each request writes the whole conversation, whose tool calls' arguments are any JSON: a body
- * nested past `JSON.stringify`'s recursion skips the attempt that would run out of stack (1.5 s or
- * more each time) and goes to the deep writer.
- */
+/** Probe replayed tool arguments before serializing a request that can exceed the native writer's stack. */
 const REQUEST_BODY_JSON = { probeDepth: true } as const;
 
 /** Per-request options accepted by {@link AnthropicMessages.create}. */
@@ -222,6 +218,11 @@ export class AnthropicMessagesClient implements AnthropicMessagesClientLike {
 
 	request(path: string, params: MessageCreateParams, options?: AnthropicRequestOptions): AnthropicApiRequest {
 		return new AnthropicApiRequest(() => this.#http.request("POST", path, params, options));
+	}
+
+	/** POST a JSON body to a non-Messages route (e.g. `/v1/messages/cache_touch`) with this client's auth and headers. */
+	post(path: string, body: unknown, options?: AnthropicRequestOptions): Promise<Response> {
+		return this.#http.request("POST", path, body, options);
 	}
 }
 

@@ -109,15 +109,16 @@ describe("real resume through SDK, hooks and the first provider request", () => 
 		undo();
 		const original = SessionManager.prototype.buildSessionContext;
 		const seen = new WeakSet<SessionManager>();
-		vi.spyOn(SessionManager.prototype, "buildSessionContext").mockImplementation(
-			function (this: SessionManager, options) {
-				if (!this.isHistoryLoaded() && !seen.has(this)) {
-					seen.add(this);
-					this.getEntries();
-				}
-				return original.call(this, options);
-			},
-		);
+		vi.spyOn(SessionManager.prototype, "buildSessionContext").mockImplementation(function (
+			this: SessionManager,
+			options,
+		) {
+			if (!this.isHistoryLoaded() && !seen.has(this)) {
+				seen.add(this);
+				this.getEntries();
+			}
+			return original.call(this, options);
+		});
 		const requests: string[] = [];
 		for (const storage of [new FileSessionStorage(), new FullReadStorage()]) {
 			await Bun.write(fixture.file, storage instanceof FullReadStorage ? withoutResumeRecords(bytes) : bytes);

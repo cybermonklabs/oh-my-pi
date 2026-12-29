@@ -17,7 +17,8 @@
  *   assistant message, so a resumed turn that continues its tool loop must
  *   replay each response's reasoning unmodified.
  * - Replay state that carries context found nowhere else: reasoning source
- *   markers ({@link isReasoningSourceSignature}), text signatures (OpenAI
+ *   markers ({@link isReasoningSourceSignature}, also the one a
+ *   `reasoning_details` envelope carries), text signatures (OpenAI
  *   message phase), Anthropic message controls and native compaction blocks,
  *   OpenAI snapshot histories, and compaction entries (an OpenAI remote
  *   compaction's stored summary is a placeholder for its encrypted history).
@@ -27,8 +28,7 @@
  * with the transcript's `entry_patch` records applied, as a resume applies
  * them, and a record that sets the `content` of a message outside that turn
  * loses its replay data as the message's own line does: a resume sets that
- * content over the stripped line. A record every reader skips stays as written,
- * so the strip never turns it into one they apply.
+ * content over the stripped line. A record every reader skips stays as written.
  */
 import type { BigIntStats } from "node:fs";
 import * as fsSync from "node:fs";
@@ -38,7 +38,7 @@ import { createGzip } from "node:zlib";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { ProviderPayload } from "@oh-my-pi/pi-ai";
 import { isReplayTurnBoundary, isSurvivingAssistant } from "@oh-my-pi/pi-ai/providers/transform-messages";
-import { isReasoningSourceSignature } from "@oh-my-pi/pi-ai/utils/reasoning-source";
+import { isReasoningSourceSignature, parseReasoningDetailsSignature } from "@oh-my-pi/pi-ai/utils/reasoning-source";
 import { isRecord, readLines, stringifyDeepJson, tryParseJson } from "@oh-my-pi/pi-utils";
 import { isEntryPatchData, isEntryPatchRecord } from "@oh-my-pi/pi-utils/entry-patches";
 import { applyEntryPatches } from "../session/entry-patches";
@@ -66,7 +66,7 @@ export interface StripPlan {
 	stat: BigIntStats;
 	/** Line indices whose replay data is removed. */
 	strip: ReadonlySet<number>;
-	/** Ids of the messages of the latest replay turn: a record's patch of one keeps its replay data. */
+	/** Messages in the latest replay turn, whose patched content must retain replay data. */
 	protectedIds: ReadonlySet<string>;
 	/** Records that lose replay data. */
 	records: number;
@@ -114,8 +114,13 @@ function stripBlock(block: Record<string, unknown>): boolean {
 	switch (block.type) {
 		case "thinking": {
 			const signature = block.thinkingSignature;
-			const opaque = typeof signature === "string" && !isReasoningSourceSignature(signature);
-			return drop(block, opaque ? ["thinkingSignature", "itemId"] : ["itemId"]);
+			if (typeof signature !== "string" || isReasoningSourceSignature(signature)) return drop(block, ["itemId"]);
+			// A `reasoning_details` envelope reduces to the reasoning field marker it carries.
+			const field = parseReasoningDetailsSignature(signature)?.field;
+			if (field) block.thinkingSignature = field;
+			else delete block.thinkingSignature;
+			drop(block, ["itemId"]);
+			return true;
 		}
 		case "toolCall":
 			// `partialArgs`/`streamIndex`: streaming state an interrupted openai-completions stream left behind.
@@ -127,11 +132,10 @@ function stripBlock(block: Record<string, unknown>): boolean {
 	}
 }
 
-/** Remove replay data from `holder.content`, a message's content or a patch of it, in place; whether any was removed. */
+/** Remove replay data from a message's content, or from a record's patch of that content. */
 function stripContent(holder: Record<string, unknown>): boolean {
 	if (!Array.isArray(holder.content)) return false;
 	let changed = false;
-	// Redacted thinking is nothing but the encrypted reasoning.
 	const content = holder.content.filter(block => !isRecord(block) || block.type !== "redactedThinking");
 	if (content.length !== holder.content.length) {
 		holder.content = content;
@@ -143,13 +147,7 @@ function stripContent(holder: Record<string, unknown>): boolean {
 	return changed;
 }
 
-/**
- * Remove provider replay data from one parsed session record, in place: a
- * message, or an `entry_patch` record's patches of the content of messages
- * outside `protectedIds`. Returns whether anything was removed; other records
- * are never touched, nor is an `entry_patch` record whose `data` the readers
- * skip whole (`isEntryPatchData`).
- */
+/** Leave malformed records intact: stripping must not turn a skipped record into an applicable one. */
 function stripRecord(record: unknown, protectedIds: ReadonlySet<string>): boolean {
 	if (!isRecord(record)) return false;
 	if (isEntryPatchRecord(record)) {
@@ -274,7 +272,6 @@ export async function planStrip(file: string, idleBeforeMs: number): Promise<Str
 	}
 	if (candidates.length === 0) return undefined;
 	migrateToCurrentVersion(fileEntries);
-	// The turn a resume replays: a failed turn a continuation marked stays in its context.
 	applyEntryPatches(fileEntries);
 	const entries = fileEntries.filter((entry): entry is SessionEntry => entry.type !== "session");
 	const keep = protectedTurnLines(entries);

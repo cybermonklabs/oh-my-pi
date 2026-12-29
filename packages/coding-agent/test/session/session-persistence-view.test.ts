@@ -91,7 +91,7 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 		it.skipIf(!url)(
 			`a forced exit after the close of a session in ${where} finds it ${own ? "confirmed and prints its hint" : "unknown and prints no hint"} (${adapter})`,
 			async () => {
-				await using db = await openLeaseDb(adapter, url!);
+				await using db = await openLeaseDb(adapter, url!, { durable: true });
 				const roleDir = db.dir.join("sessions", "role");
 				const file = path.join(
 					own ? roleDir : db.dir.join("sessions", "other"),

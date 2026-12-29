@@ -4,9 +4,63 @@
 
 ### Fixed
 
-- The web view's agent drawer applies a subagent transcript's `entry_patch` records: an entry a later read of the transcript patched (an elided tool output, a corrected compaction) shows its new value instead of the value from before the patch, a record read before its entry applies when the entry arrives, and the record itself is no longer counted as a transcript row
-- A web guest applies an `entry_patch` record the host sends live to the entry on screen, so an entry the host patched after the guest received it (an elided tool output) shows the patched value without a rejoin; a record that arrives while the welcome snapshot loads applies to the snapshot's entries, and no record is listed as an entry
-- Task results from a structured subagent that replied without calling `yield` now show a warning callout in the web view and HTML export; without an output schema such a result succeeds and the footer counts it as succeeded instead of failed, while with an output schema (or with empty output) it fails and counts as failed, as before; report text that only looks like that warning is shown as ordinary output ([#16928](https://github.com/can1357/oh-my-pi/pull/16928) by [@sjawhar](https://github.com/sjawhar))
+- Shared sessions and HTML exports retain incomplete-server reasons beside parsed LSP diagnostic findings, and show home directories in diagnostic reasons, summaries and late-diagnostics messages as `~` ([#22572](https://github.com/can1357/oh-my-pi/pull/22572) by [@sjawhar](https://github.com/sjawhar)).
+- Live sessions and subagent drawers replay entry patches across frames and polling windows, repaint shortened content, and hide patch records.
+- Generic tool cards show bounded JSON for deeply nested arguments rather than overflowing the browser's stack.
+- Task cards in shared sessions and HTML exports now show metadata-backed missing-yield warnings without mistaking warning-looking report text for a protocol failure; outcome counts still follow the subagent's exit status ([#16928](https://github.com/can1357/oh-my-pi/pull/16928) by [@sjawhar](https://github.com/sjawhar))
+
+## [19.3.0] - 2026-11-28
+
+### Added
+
+- Shared sessions and HTML exports now display GitLab tool activity.
+- Edit cards in shared sessions and HTML exports now indicate when an edit modifies a sibling Git worktree ([#20823](https://github.com/can1357/oh-my-pi/pull/20823) by [@Quantum-Quasar](https://github.com/Quantum-Quasar)).
+
+## [19.1.0] - 2026-11-21
+
+### Added
+
+- Enhanced guest collaboration APIs: `GuestClient.sendPrompt` now supports sending images, while `sendResume`, `sendDeliverQueue`, and the `followUp` option enable continuing the host’s agent, interrupting it to deliver queued messages, or queueing a follow-up prompt.
+
+### Changed
+
+- Tool commands run inside a bash call render as nested cards under the bash card
+- Tool cards in shared sessions and HTML exports show brief intent labels instead of detailed ranking instructions.
+
+## [19.0.0] - 2026-11-18
+
+### Fixed
+
+- Fixed web search cards without a synthesized answer displaying raw numbered result lists; they now show a concise excerpt for each source instead.
+
+## [18.22.0] - 2026-11-16
+
+### Fixed
+
+- Improved streaming performance in the collab viewer, preventing long replies from becoming progressively slower as they are received.
+
+## [18.20.1] - 2026-11-14
+
+### Fixed
+
+- Fixed guests retaining stale agents, tool cards, and working state after a failed rejoin; guests now reliably restore the current session state when reconnecting.
+
+## [18.19.0] - 2026-11-12
+
+### Fixed
+
+- Fixed `task` tool cards so spawned tasks consistently display their name, assigned agent, and instructions, with `steps` spawns shown as numbered stages.
+
+## [18.18.8] - 2026-11-11
+
+### Changed
+
+- Ask result cards render saved notes beneath their matching selected answers ([#18779](https://github.com/can1357/oh-my-pi/pull/18779) by [@Shadorain](https://github.com/Shadorain))
+
+## [18.18.6-sami.20261125-164517] - 2026-11-25
+
+### Fixed
+
 - An HTML export's trace view shows a span's raw entry nested more than 1,000 levels deep on one line instead of indented; an entry nested past the browser's `JSON.stringify` stack limit is shown, and its copy buttons copy it, instead of failing to render the span's details; a shallower entry is indented as before
 
 ## [18.18.3] - 2026-11-09

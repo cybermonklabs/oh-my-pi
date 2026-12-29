@@ -10,8 +10,8 @@ import { plainTurnAbortReason, turnAbortKind } from "../session/exit-diagnostics
 import type { CustomMessage } from "../session/messages";
 import { SessionManager } from "../session/session-manager";
 import type { ToolSession } from "../tools";
-import { isIrcEnabled } from "../irc/messaging";
-import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
+import { isSessionIrcEnabled } from "../irc/messaging";
+import { ToolError } from "../tools/tool-errors";
 import { isCompletionProbeEnabled } from "./completion-probe";
 import { runSubagentFollowUpTurn, softRequestBudgetFor } from "./executor";
 import {
@@ -19,8 +19,8 @@ import {
 	reserveStructuredSubagentId,
 	runStructuredSubagent,
 } from "./structured-subagent";
-import { type AgentProgress, oneLineLabel, type SingleResult, type TaskToolDetails } from "@oh-my-pi/pi-tui/tools/task";
-import type { EvalHeldAgentResult } from "@oh-my-pi/pi-tui/tools/eval";
+import { type AgentProgress, oneLineLabel, type SingleResult, type TaskToolDetails } from "./task-details";
+import type { EvalHeldAgentResult } from "../tools/details/eval";
 import { TASK_LAUNCH_DISCARDED_CUSTOM_TYPE } from "./speculative-launch";
 import { buildWorkPoolOutputSchema, type WorkPoolYieldItem } from "./workpool-yield";
 
@@ -104,12 +104,9 @@ export interface WorkPoolCreateOptions {
 	policy: EffectiveSubagentPolicy;
 	context?: string;
 	customTools?: CustomTool[];
-	/**
-	 * Run once the pool can no longer start a turn, whether it drained, was
-	 * closed, or its owning session ended. Releases whatever the creating cell
-	 * held for the pool's workers, such as the retained eval kernel their
-	 * kernel-defined tools run on.
-	 */
+	/** Per-pool override of `eval.workpool.freshAgents`; omitted reads the setting at creation. */
+	freshAgents?: boolean;
+	/** Release resources once the pool is closed or drained and its running turns have settled. */
 	onRelease?: () => void;
 }
 
@@ -195,9 +192,9 @@ export class WorkPool {
 		this.#model = options.model;
 		this.context = options.context;
 		this.customTools = options.customTools ?? [];
-		this.#onRelease = options.onRelease;
-		this.freshAgents = cfgEvalWorkpoolFreshAgents.get(session.settings);
+		this.freshAgents = options.freshAgents ?? cfgEvalWorkpoolFreshAgents.get(session.settings);
 		this.#leftSessionsMark = session.sessionManager?.getLeftSessionsMark?.() ?? 0;
+		this.#onRelease = options.onRelease;
 		if (!session.asyncJobManager) {
 			throw new ToolError("workpool() needs the session's async job manager; unavailable here");
 		}
@@ -366,6 +363,7 @@ export class WorkPool {
 
 	#notifyDrained(): void {
 		if (!this.#isDrained()) return;
+		if (this.closed) this.#release();
 		for (const waiter of this.#drainWaiters.splice(0)) waiter.resolve();
 	}
 
@@ -552,7 +550,7 @@ export class WorkPool {
 							workPoolYieldItems,
 							keepAlive: true,
 							retainArtifacts: true,
-							enableIrc: isIrcEnabled(this.session.settings, this.session.taskDepth ?? 0),
+							enableIrc: isSessionIrcEnabled(this.session),
 							signal,
 							onProgress,
 						});
@@ -767,7 +765,6 @@ export class WorkPool {
 	/** Stop accepting work and cancel items not yet assigned to a turn. */
 	close(): { dropped: string[] } {
 		this.closed = true;
-		this.#release();
 		const dropped: string[] = [];
 		for (const item of this.items) {
 			if (item.status !== "queued") continue;

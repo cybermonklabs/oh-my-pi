@@ -25,9 +25,9 @@ const never = "await new Promise(() => {});";
 
 const timedOut = tab("timed-out");
 await report("timed-out", runInProcessTab(timedOut, { code: never, timeoutMs: 100, session, snapshot: { cwd } }));
-// Control: the same tab's runtime runs again (it owns the slot), so only another runtime shows the slot is held.
-await report("same-tab", runInProcessTab(timedOut, { code: "3;", timeoutMs: 10_000, session, snapshot: { cwd } }));
-await report("after-timeout", runInProcessTab(tab("after-timeout"), { code: "1 + 1;", timeoutMs: 10_000, session, snapshot: { cwd } }));
+// Control: the same tab can reuse its runtime, so only another runtime shows whether the slot was released.
+await report("same-tab", runInProcessTab(timedOut, { code: "return 3;", timeoutMs: 10_000, session, snapshot: { cwd } }));
+await report("after-timeout", runInProcessTab(tab("after-timeout"), { code: "return 1 + 1;", timeoutMs: 10_000, session, snapshot: { cwd } }));
 
 const cancel = new AbortController();
 globalThis.cancelThisRun = () => cancel.abort();
@@ -41,10 +41,9 @@ await report(
 		snapshot: { cwd },
 	}),
 );
-await report("after-cancel", runInProcessTab(tab("after-cancel"), { code: "2 + 3;", timeoutMs: 10_000, session, snapshot: { cwd } }));
+await report("after-cancel", runInProcessTab(tab("after-cancel"), { code: "return 2 + 3;", timeoutMs: 10_000, session, snapshot: { cwd } }));
 
-// Floating code of a timed-out run that wakes after the run ended is refused, and its unhandled rejection names
-// the run's guest file, so it is logged rather than ending the process.
+// Floating code of a timed-out run is refused when it wakes; its guest stack keeps the rejection nonfatal.
 const lateGate = Promise.withResolvers();
 globalThis.lateGate = lateGate.promise;
 await report(
@@ -63,11 +62,11 @@ for (let turn = 0; turn < 2; turn++) {
 	await next.promise;
 }
 process.stdout.write(\`late-ran:\${globalThis.lateRan === true}\\n\`);
-await report("after-late", runInProcessTab(tab("after-late"), { code: "6;", timeoutMs: 10_000, session, snapshot: { cwd } }));
+await report("after-late", runInProcessTab(tab("after-late"), { code: "return 6;", timeoutMs: 10_000, session, snapshot: { cwd } }));
 `;
 
-// A run its code starts (here a host function the code calls; in omp, a tool call) runs at once: it must not wait
-// for the turn of the run that started it, which waits for it. The nested run's own 2 s budget bounds the test.
+// A run started by a host function called from guest code must not wait on the run that awaits it.
+// The nested run's own 2 s budget bounds the test.
 const nestedProbe = `
 import { CmuxTab } from "@oh-my-pi/pi-coding-agent/tools/browser/cmux/cmux-tab";
 import { runInProcessTab } from "@oh-my-pi/pi-coding-agent/tools/browser/in-process-run";
@@ -88,9 +87,9 @@ const report = async (label, run) => {
 
 const outer = tab("outer");
 globalThis.startNested = async () =>
-	(await runInProcessTab(outer, { code: "21 * 2;", timeoutMs: 2_000, session, snapshot: { cwd } })).returnValue;
-await report("outer", runInProcessTab(outer, { code: "await startNested();", timeoutMs: 10_000, session, snapshot: { cwd } }));
-await report("after", runInProcessTab(tab("after-nested"), { code: "5;", timeoutMs: 10_000, session, snapshot: { cwd } }));
+	(await runInProcessTab(outer, { code: "return 21 * 2;", timeoutMs: 2_000, session, snapshot: { cwd } })).returnValue;
+await report("outer", runInProcessTab(outer, { code: "return await startNested();", timeoutMs: 10_000, session, snapshot: { cwd } }));
+await report("after", runInProcessTab(tab("after-nested"), { code: "return 5;", timeoutMs: 10_000, session, snapshot: { cwd } }));
 `;
 
 async function runProbe(source: string): Promise<{ exitCode: number; stdout: string; stderr: string }> {

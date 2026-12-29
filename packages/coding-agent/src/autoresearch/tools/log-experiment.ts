@@ -1,4 +1,3 @@
-import { logExperimentToolRenderer } from "@oh-my-pi/pi-tui/tools/autoresearch";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
@@ -8,18 +7,13 @@ import type { ToolDefinition } from "../../extensibility/extensions";
 
 import { computeRunModifiedPaths, getCurrentAutoresearchBranch, parseWorkDirDirtyPaths } from "../git";
 import { ensureNumericMetricMap, mergeAsi, pathMatchesSpec, sanitizeAsi, tryGitPrefix, tryGitStatus } from "../helpers";
-import { formatNum } from "@oh-my-pi/pi-tui/tools/autoresearch";
-import { currentResults, findBaselineSecondary } from "@oh-my-pi/pi-tui/apps/autoresearch-data";
+import { formatNum } from "../tool-details";
+import { currentResults, findBaselineSecondary } from "../results-data";
 import { buildExperimentState, computeConfidence, findBestKeptMetric } from "../state";
-import { openAutoresearchStorageIfExists, type SessionRow } from "../storage";
-import type {
-	ASIData,
-	ExperimentResult,
-	ExperimentState,
-	LogDetails,
-	NumericMetricMap,
-} from "@oh-my-pi/pi-tui/tools/autoresearch";
+import { NO_ACTIVE_SESSION_ERROR, openActiveSession, type SessionRow } from "../storage";
+import type { ASIData, ExperimentResult, ExperimentState, LogDetails, NumericMetricMap } from "../tool-details";
 import type { AutoresearchToolFactoryOptions } from "../types";
+import { topPathspec } from "../../utils/git-pathspec";
 
 const EXPERIMENT_TOOL_NAMES = ["init_experiment", "run_experiment", "log_experiment", "update_notes"];
 
@@ -43,27 +37,16 @@ export function createLogExperimentTool(
 	options: AutoresearchToolFactoryOptions,
 ): ToolDefinition<typeof logExperimentSchema, LogDetails> {
 	return {
-		...logExperimentToolRenderer,
 		name: "log_experiment",
 		label: "Log Experiment",
 		description:
-			"Log the result of the latest run_experiment. Records the metric, optional ASI metadata, modified paths, and scope deviations. On `keep`, modified files are committed; on `discard`/`crash`/`checks_failed`, the worktree is reverted. Pass `flag_runs` to mark earlier runs as suspect; flagged runs are excluded from baseline and best-metric math.",
+			"Log the result of the latest run_experiment. Records the metric, optional ASI metadata, modified paths, and scope deviations. On `keep` on an `autoresearch/*` branch, modified files are committed; on `discard`/`crash`/`checks_failed`, the worktree is reverted. Pass `flag_runs` to mark earlier runs as suspect; flagged runs are excluded from baseline and best-metric math.",
 		parameters: logExperimentSchema,
 		defaultInactive: true,
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-			const storage = await openAutoresearchStorageIfExists(ctx.cwd);
-			const currentBranch = (await vcs.git(ctx.cwd)?.currentBranch()) ?? null;
-			const session = storage?.getActiveSessionForBranch(currentBranch) ?? null;
-			if (!storage || !session) {
-				return {
-					content: [
-						{
-							type: "text",
-							text: "Error: no active autoresearch session for the current branch. Call init_experiment first.",
-						},
-					],
-				};
-			}
+			const active = await openActiveSession(ctx.cwd);
+			if (!active) return { content: [{ type: "text", text: NO_ACTIVE_SESSION_ERROR }] };
+			const { storage, session } = active;
 			const pendingRun = storage.getPendingRun(session.id);
 			if (!pendingRun) {
 				return {
@@ -287,12 +270,14 @@ async function commitKeptExperiment(
 ): Promise<KeepCommitResult> {
 	if (files.length === 0) return { note: "nothing to commit" };
 	const repository = vcs.requireGit(cwd);
+	const workDirPrefix = repository.prefixOf(cwd) ?? "";
+	const repoPaths = files.map(file => path.posix.join(workDirPrefix, file));
 	try {
-		await repository.stageFiles(files);
+		await repository.stageFiles(repoPaths);
 	} catch (err) {
 		return { error: `git add failed: ${err instanceof Error ? err.message : String(err)}` };
 	}
-	if (!(await repository.hasDiff({ cached: true, files }))) {
+	if (!(await repository.hasDiff({ cached: true, files: repoPaths.map(topPathspec) }))) {
 		return { note: "nothing to commit" };
 	}
 	const payload: { [key: string]: string | number } = {
@@ -304,7 +289,7 @@ async function commitKeptExperiment(
 	}
 	const commitMessage = `${description}\n\nResult: ${JSON.stringify(payload)}`;
 	try {
-		const commitSha = await repository.commitCreate(commitMessage, { files });
+		const commitSha = await repository.commitCreate(commitMessage, { files: repoPaths });
 		return { note: `committed ${commitSha.slice(0, 12)}` };
 	} catch (err) {
 		return { error: `git commit failed: ${err instanceof Error ? err.message : String(err)}` };
@@ -337,7 +322,12 @@ async function revertFailedExperiment(
 	if (total === 0) return { note: "nothing to revert" };
 	if (tracked.length > 0) {
 		try {
-			await vcs.requireGit(cwd).restore({ files: tracked, source: "HEAD", staged: true, worktree: true });
+			await vcs.requireGit(cwd).restore({
+				files: tracked.map(file => path.posix.join(workDirPrefix, file)),
+				source: "HEAD",
+				staged: true,
+				worktree: true,
+			});
 		} catch (err) {
 			return { error: `git restore failed: ${err instanceof Error ? err.message : String(err)}` };
 		}

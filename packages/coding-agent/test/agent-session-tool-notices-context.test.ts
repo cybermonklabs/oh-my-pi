@@ -1,5 +1,5 @@
 /**
- * A tool-roster or `xd://` mount change on a prompt that keeps its bytes reaches the model as a hidden notice after a
+ * A tool-roster or tool-command mount change on a prompt that keeps its bytes reaches the model as a hidden notice after a
  * request's newest content. These cases check that a request whose context no longer carries that notice (a `/tree`
  * move to a branch without it, a compaction between tool calls that summarized it) sends it again once, that the
  * request after it adds no second copy, and that consecutive requests keep their cache-order prefix.
@@ -25,7 +25,7 @@ import {
 	withoutCacheControl,
 } from "./helpers/anthropic-gateway";
 
-/** An MCP tool that connects mid-session; the session mounts it as an `xd://` device. */
+/** An MCP tool that connects mid-session; the session mounts it as a tool command. */
 const LOOKUP: CustomTool = {
 	name: "mcp__docs_lookup",
 	label: "docs/lookup",
@@ -52,9 +52,9 @@ const CASES: NoticeCase[] = [
 		marker: "No longer available: bash",
 	},
 	{
-		label: "xd:// mount",
+		label: "tool-command mount",
 		change: session => session.refreshMCPTools([LOOKUP]),
-		marker: "- xd://mcp__docs_lookup —",
+		marker: "- `mcp__docs_lookup` —",
 	},
 ];
 
@@ -100,7 +100,7 @@ async function openSession(
 	};
 }
 
-describe("tool-roster and xd:// mount notices a request's context lacks", () => {
+describe("tool-roster and tool-command mount notices a request's context lacks", () => {
 	afterEach(() => {
 		vi.restoreAllMocks();
 	});

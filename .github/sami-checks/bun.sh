@@ -6,17 +6,17 @@
 #                 gate kit's place_addon checks.
 # bun.sh chrome   the Chrome for Testing build the tree's puppeteer-core pins (chrome.ts), as
 #                 PUPPETEER_EXECUTABLE_PATH for the later steps: the browser tests run against the
-#                 Chrome the tree targets. The runner's own google-chrome launches with the tree's
-#                 --enable-features=WebMCPTesting,DevToolsWebMCPSupport and still gives pages no
-#                 WebMCP (9 browser-webmcp tests failed on it in runs 45231893264 and 45245119907).
+#                 Chrome the tree targets. The runner's own google-chrome gave pages no WebMCP when
+#                 the tree's flags were --enable-features=WebMCPTesting,DevToolsWebMCPSupport (9
+#                 browser-webmcp tests failed on it in runs 45231893264 and 45245119907); launch.ts
+#                 now adds WebMCP, which Chrome 157 no longer implies from WebMCPTesting.
 set -euo pipefail
 case "${1:-install}" in
 install)
+	# The fork's own copy first, then the release (.github/sami/fetch-verified.sh).
 	zip=$RUNNER_TEMP/bun-linux-x64.zip
-	url=https://github.com/oven-sh/bun/releases/download/bun-v1.4.5/bun-linux-x64.zip
-	curl -fsSL --retry 3 --retry-delay 5 -o "$zip" "$url"
-	echo "94559b3b528995a49452f9f2404cec74f2efd7d06e0a000a8cd214b02c3666eb  $zip" | sha256sum -c - ||
-		{ echo "::error title=bun::$url does not have the pinned sha256"; exit 1; }
+	bash "$(dirname "$0")/../sami/fetch-verified.sh" "bun 1.4.5" "$zip" 94559b3b528995a49452f9f2404cec74f2efd7d06e0a000a8cd214b02c3666eb \
+		https://github.com/oven-sh/bun/releases/download/bun-v1.4.5/bun-linux-x64.zip
 	unzip -q -o -d "$RUNNER_TEMP/bun" "$zip"
 	mkdir -p "$HOME/.bun/bin"
 	install -m 0755 "$RUNNER_TEMP/bun/bun-linux-x64/bun" "$HOME/.bun/bin/bun"
@@ -29,7 +29,7 @@ addon)
 	n=$(printf '%s\n' "$found" | grep -c . || true)
 	echo "ADDONS $n: $found"
 	[ "$n" = 1 ] || { echo "::error title=Addon::expected exactly one addon where the loader looks, found $n"; exit 1; }
-	sha256sum $found
+	sha256sum "$found"
 	;;
 chrome)
 	exe=$(bun "$(dirname "$0")/chrome.ts" "$SC_TREE" "$RUNNER_TEMP/chrome" | tail -n 1)

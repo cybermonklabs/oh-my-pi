@@ -64,6 +64,17 @@ export function contextNotesEntriesRead(entries: readonly SessionEntry[]): Custo
 }
 
 /**
+ * What {@link contextNotesEntriesRead} gives once `entry` is appended to entries whose read notebook entries were
+ * `read`, each as its `item` (newest first): a reset boundary empties it, a valid revision starts it again, and any
+ * other notebook entry joins it as the newest.
+ */
+export function contextNotesReadAfter<T>(read: readonly T[], entry: SessionEntry, item: T): readonly T[] {
+	if (entry.type === "reset_boundary") return [];
+	if (!isContextNotesEntry(entry)) return read;
+	return isContextNotesData(entry.data) ? [item] : [item, ...read];
+}
+
+/**
  * Renders the context injection for the latest visible non-empty notebook revision.
  * An absent or explicitly cleared notebook returns an empty string so callers add no context.
  */

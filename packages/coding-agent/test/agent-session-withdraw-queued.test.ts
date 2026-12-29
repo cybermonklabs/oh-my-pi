@@ -14,6 +14,7 @@ import {
 import { Effort, type Model } from "@oh-my-pi/pi-ai";
 import { createMockModel, type MockHandler, type MockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import * as parallelPlanner from "@oh-my-pi/pi-coding-agent/auto-parallel/planner";
 import * as autoThinkingClassifier from "@oh-my-pi/pi-coding-agent/auto-thinking/classifier";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -28,6 +29,7 @@ import {
 	cfgCompactionEnabled,
 	cfgCompactionKeepRecentTokens,
 } from "@oh-my-pi/pi-coding-agent/session/context-settings";
+import { promptSourcesForBlocks } from "@oh-my-pi/pi-coding-agent/session/context-usage";
 import { IrcBridge } from "@oh-my-pi/pi-coding-agent/session/irc-bridge";
 import {
 	convertToLlm,
@@ -37,9 +39,10 @@ import {
 import { readModelMentions } from "@oh-my-pi/pi-coding-agent/session/model-mentions";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { SessionMaintenance } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
-import { cfgTaskDisabledAgents } from "@oh-my-pi/pi-coding-agent/task/settings";
+import { cfgTaskAutoParallel, cfgTaskDisabledAgents } from "@oh-my-pi/pi-coding-agent/task/settings";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
-import { AUTO_THINKING, type ConfiguredThinkingLevel } from "@oh-my-pi/pi-tui/thinking";
+import { AUTO_THINKING } from "@oh-my-pi/pi-coding-agent/thinking/levels";
+import type { ConfiguredThinkingLevel } from "@oh-my-pi/pi-coding-agent/utils/render-utils";
 import { TempDir, withTimeout } from "@oh-my-pi/pi-utils";
 import {
 	assertDelivery,
@@ -60,6 +63,7 @@ import {
 	TARGET,
 	TYPED,
 } from "./fixtures/queued-withdrawal";
+import { fixedAdvisorTools } from "./helpers/agent-session-setup";
 import { asGlobalFetch } from "./helpers/fetch-mock";
 
 interface Harness {
@@ -156,6 +160,7 @@ describe("AgentSession tagged queue withdrawal", () => {
 			transformContext?: AgentOptions["transformContext"];
 			beforeCompact?: () => Promise<void>;
 			advisorStreamFn?: StreamFn;
+			tools?: AgentTool[];
 			nativeJudge?: boolean;
 		},
 	): Promise<Harness> {
@@ -174,7 +179,7 @@ describe("AgentSession tagged queue withdrawal", () => {
 			initialState: {
 				model: getBundledModel("anthropic", options?.modelId ?? "claude-sonnet-4-5")!,
 				systemPrompt: ["Test"],
-				tools: [],
+				tools: options?.tools ?? [],
 			},
 			convertToLlm,
 			transformContext: options?.transformContext,
@@ -233,11 +238,15 @@ describe("AgentSession tagged queue withdrawal", () => {
 			settings,
 			modelRegistry,
 			extensionRunner,
+			...(options?.tools && {
+				toolRegistry: new Map(options.tools.map(tool => [tool.name, tool])),
+				builtInToolNames: options.tools.map(tool => tool.name),
+			}),
 			thinkingLevel: options?.thinkingLevel,
 			providerPromptCacheKeySource: options?.inheritedCacheKey ? "fork" : undefined,
 			...(options?.advisorStreamFn && {
 				advisorConfigs: [{ name: "reviewer", model: "openai/gpt-5.5" }],
-				advisorTools: [],
+				advisorTools: fixedAdvisorTools(),
 				advisorStreamFn: options.advisorStreamFn,
 			}),
 		});
@@ -823,8 +832,6 @@ describe("AgentSession tagged queue withdrawal", () => {
 			},
 		);
 		const classify = classifyWithUsage(session.model!, Effort.High);
-		const originalEffort = session.thinkingLevel;
-		const baseline = effortEntries(manager);
 		const effortEvents: (ThinkingLevel | undefined)[] = [];
 		const unsubscribe = session.subscribe(event => {
 			if (event.type === "thinking_level_changed") effortEvents.push(event.thinkingLevel);
@@ -844,6 +851,10 @@ describe("AgentSession tagged queue withdrawal", () => {
 		const running = session.agent.prompt("first task");
 		try {
 			await withTimeout(firstRequest.promise, 2_000, "the first request did not reach the provider");
+			// U settles auto on the level an unclassified run starts at (`52a616d261`); the baseline is that run's.
+			const originalEffort = session.thinkingLevel;
+			const baseline = effortEntries(manager);
+			effortEvents.length = 0;
 			await queueInput(session, "steer", relaxText, TAG, skill);
 			await queueInput(session, "steer", OTHER, OTHER_TAG);
 			hold = true;
@@ -944,6 +955,7 @@ describe("AgentSession tagged queue withdrawal", () => {
 		const running = agent.prompt("first task");
 		try {
 			await withTimeout(firstRequest.promise, 2_000, "the first request did not reach the provider");
+			const settled = session.autoResolvedThinkingLevel();
 			await queueInput(session, "followUp", relaxText, TAG);
 			const original = agent.peekFollowUpQueue().find(message => tagOf(message) === TAG);
 			expect(original).toBeDefined();
@@ -951,7 +963,8 @@ describe("AgentSession tagged queue withdrawal", () => {
 			releaseFirst.resolve();
 			const signal = await withTimeout(resolving.promise, 2_000, "the follow-up did not reach credentials");
 			expect(agent.peekUndeliveredQueuedMessages().some(message => message === original)).toBe(true);
-			expect(session.autoResolvedThinkingLevel()).toBeUndefined();
+			// U settles auto on the opening run's level (`52a616d261`); the provisional chillax resolves nothing.
+			expect(session.autoResolvedThinkingLevel()).toBe(settled);
 			const aborting = session.abort(interrupt);
 			hold = false;
 			credential.resolve("test-key");
@@ -1344,8 +1357,13 @@ describe("AgentSession tagged queue withdrawal", () => {
 			};
 			const draftTool = { ...originalTool, name: "aside_only_tool", description: "Unsent aside declaration" };
 			agent.setTools([originalTool]);
+			// A model call compares its request switches and prompt sources with the latest `session_init` too, so the
+			// seed records them from the base build the call compares (`#recordModelCallSystemPrompt`).
+			const { pruneToolDescriptions, intentTracing, sources } = session.baseSystemPromptState;
 			manager.appendSessionInit({
 				systemPrompt: session.baseSystemPrompt,
+				systemPromptRequestSwitches: { pruneToolDescriptions, intentTracing },
+				systemPromptSources: promptSourcesForBlocks(session.baseSystemPrompt, sources),
 				task: "seed task",
 				tools: [originalTool.name],
 			});
@@ -1509,7 +1527,7 @@ describe("AgentSession tagged queue withdrawal", () => {
 			try {
 				// Mode teardown holds the continuation until its original run settles, so
 				// the three asides reach one wake while compaction is replacing the context.
-				await session.runModeExitTeardown(async () => {
+				await session.withQueueDrainPaused(async () => {
 					const running = session.prompt("now working");
 					try {
 						await withTimeout(streamStarted.promise, 2_000, "the original run did not reach its model");
@@ -1520,11 +1538,15 @@ describe("AgentSession tagged queue withdrawal", () => {
 						session.agent.abort();
 						await running;
 					}
-					cfgCompactionEnabled.set(session.settings, true);
-					cfgCompactionKeepRecentTokens.set(session.settings, 1);
-					compacting = session.runIdleCompaction();
-					await withTimeout(compactionStarted.promise, 2_000, "idle compaction did not start");
 				});
+				// U runs idle compaction only once nothing can resume the session (`0730879325`), and these asides
+				// can. The pause's end holds them as one wake for the idle delivery window; a manual compaction
+				// started before that window closes cancels it and replaces the context while the wake waits, which
+				// the compaction's reconnect then delivers.
+				cfgCompactionEnabled.set(session.settings, true);
+				cfgCompactionKeepRecentTokens.set(session.settings, 1);
+				compacting = session.compact().then(() => {});
+				await withTimeout(compactionStarted.promise, 2_000, "manual compaction did not start");
 				if (!target) throw new Error("the tagged aside did not enter the original run's queue");
 				expect(session.agent.hasQueuedAsides?.()).toBe(false);
 				expect(session.ircWakesPending).toBe(true);
@@ -1817,8 +1839,10 @@ describe("AgentSession tagged queue withdrawal", () => {
 			expect(readModelMentions(manager.getBranch())).toEqual([
 				expect.objectContaining({ agent: "m1", selector: mentionedSelector }),
 			]);
+			// U keeps the authored `^selector` in the stored text and the alias as a rich-text atom (U `ed93236f4a`);
+			// the provider view renders the atom.
 			expect(persistedTranscript(manager).filter(message => message.tag === TAG)).toEqual([
-				expect.objectContaining({ text: expect.stringContaining(`${TARGET} <model agent="m1"`) }),
+				{ text: `${TARGET} ^${mentionedSelector}`, tag: TAG },
 			]);
 			expect(agentNotices(manager)).toHaveLength(disabled ? 0 : 1);
 			if (dispose) {
@@ -1830,6 +1854,7 @@ describe("AgentSession tagged queue withdrawal", () => {
 				expect(tagIndex).toBeGreaterThan(-1);
 				expect(notices).toHaveLength(disabled ? 0 : 1);
 				if (!disabled) {
+					expect(texts[tagIndex]).toContain('agent="m1"');
 					expect(texts.indexOf(notices[0]!)).toBeLessThan(tagIndex);
 					expect(notices[0]).toContain("Now available:");
 				}
@@ -1939,6 +1964,59 @@ describe("AgentSession tagged queue withdrawal", () => {
 		}
 	});
 
+	// If this regresses, the outgoing session's rollback snapshot outlives a committed switch: a withdrawal in the
+	// session that replaced it reports the outgoing session's discarded aside as queued and discards its receipt again.
+	it("W18: a committed switch leaves no tagged aside of the outgoing session for a withdrawal in the session that replaced it", async () => {
+		const targetStarted = Promise.withResolvers<void>();
+		const harness = await createParkedSession(
+			[
+				() => {
+					targetStarted.resolve();
+					return { content: ["working in the target"], delayMs: 60_000 };
+				},
+			],
+			undefined,
+			true,
+		);
+		const { session, manager, temp, streamStarted } = harness;
+		const targetManager = SessionManager.create(temp.path(), temp.join("sessions"));
+		targetManager.appendMessage({ role: "user", content: "target", timestamp: Date.now() });
+		await targetManager.ensureOnDisk();
+		const targetFile = targetManager.getSessionFile();
+		if (!targetFile) throw new Error("Expected a target session file");
+		await targetManager.close();
+		const running = session.prompt("first task");
+		let targetRunning: Promise<boolean> | undefined;
+		try {
+			await streamStarted;
+			const outgoing = await queueTarget(session, "aside", { companion: true });
+			const receipted = [...outgoing.companions, outgoing.message];
+			const discarded: AgentMessage[] = [];
+			for (const record of receipted) {
+				Object.defineProperty(record, ASIDE_MESSAGE_DISCARD, { value: () => discarded.push(record) });
+			}
+			expect(await session.switchSession(targetFile)).toBe(true);
+			expect(manager.getSessionFile()).toBe(targetFile);
+			expect(discarded).toEqual(receipted);
+			expect(withdraw(session, [TAG])).toEqual({ withdrawn: [], taken: [] });
+			expect(discarded).toEqual(receipted);
+
+			// The same tag on the target session's own aside withdraws that aside alone.
+			targetRunning = session.prompt("second task");
+			await targetStarted.promise;
+			const own = await queueTarget(session, "aside", { companion: true });
+			expect(withdraw(session, [TAG])).toEqual({
+				withdrawn: [{ tag: TAG, queue: "aside", state: "queued", ...own }],
+				taken: [],
+			});
+			assertTagGone(session, own.companions);
+		} finally {
+			if (session.isStreaming) await session.abort(interrupt);
+			await running;
+			await targetRunning;
+		}
+	});
+
 	it("does not report a drained aside after a session switch joins its disconnected run", async () => {
 		const firstStarted = Promise.withResolvers<void>();
 		const finishFirst = Promise.withResolvers<void>();
@@ -2010,4 +2088,81 @@ describe("AgentSession tagged queue withdrawal", () => {
 			await running;
 		}
 	});
+	it.each([false, true])(
+		"keeps a queued task's parallel suggestion owned until delivery (withdraw: %s)",
+		async cancel => {
+			const first = Promise.withResolvers<void>();
+			const releaseFirst = Promise.withResolvers<void>();
+			const prepared = Promise.withResolvers<void>();
+			const releasePrepared = Promise.withResolvers<void>();
+			const plan = { items: ["first task", "second task"], context: [], wrapup: [], subtasks: [[0], [1]] };
+			const classify = spyOn(parallelPlanner, "planParallel").mockImplementation(async request =>
+				request.includes(TARGET) ? plan : undefined,
+			);
+			const task: AgentTool = {
+				name: "task",
+				label: "Task",
+				description: "Delegate a task",
+				parameters: type({}),
+				execute: async () => ({ content: [{ type: "text", text: "done" }] }),
+			};
+			const { session, manager, mock } = await createSession(
+				[
+					async () => {
+						first.resolve();
+						await releaseFirst.promise;
+						return { content: ["opening reply"] };
+					},
+					{ content: ["task reply"] },
+				],
+				undefined,
+				false,
+				{ tools: [task] },
+			);
+			cfgTaskAutoParallel.override(session.settings, "suggest");
+			const notices: string[] = [];
+			const unsubscribe = session.subscribe(event => {
+				if (event.type === "notice" && event.source === "task") notices.push(event.message);
+			});
+			const removeGate = session.agent.addBeforeModelCall(async context => {
+				if (!context.messages.some(message => contentText(message).includes(TARGET))) return;
+				prepared.resolve();
+				await releasePrepared.promise;
+			});
+			const running = session.prompt("opening work");
+			try {
+				await withTimeout(first.promise, 2_000, "the opening request did not start");
+				expect(await sendSessionUserInput(session, TARGET, { tag: TAG, deliverAs: "followUp" })).toEqual({
+					handled: "prompt",
+				});
+				releaseFirst.resolve();
+				await withTimeout(prepared.promise, 2_000, "the queued task did not finish preparing");
+				expect(notices).toEqual([]);
+				if (cancel) {
+					expect(session.withdrawQueued([TAG], { forInterrupt: true }).withdrawn).toEqual([
+						expect.objectContaining({ tag: TAG, state: "dequeued" }),
+					]);
+					const aborting = session.abort(interrupt);
+					releasePrepared.resolve();
+					await aborting;
+				} else releasePrepared.resolve();
+				await running;
+				await session.waitForIdle();
+				expect(notices).toEqual(cancel ? [] : ["Auto-parallel: 2 subtasks: first task | second task"]);
+				expect(mock.calls).toHaveLength(cancel ? 1 : 2);
+				expect(persistedTranscript(manager).filter(message => message.tag === TAG)).toEqual(
+					cancel ? [] : [{ text: TARGET, tag: TAG }],
+				);
+				if (!cancel) expect(JSON.stringify(mock.calls[1]?.context.messages)).toContain(TARGET);
+			} finally {
+				releaseFirst.resolve();
+				releasePrepared.resolve();
+				removeGate();
+				unsubscribe();
+				classify.mockRestore();
+				if (session.isStreaming) await session.abort(interrupt);
+				await running;
+			}
+		},
+	);
 });

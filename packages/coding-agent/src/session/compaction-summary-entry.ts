@@ -5,9 +5,8 @@
  * on it, so it never persists and never changes how the message compares (an extension `context` hook's unchanged
  * copy keeps its place in the cached prefix). It is kept by the message and by its blocks array, so any spread copy of
  * a summary with blocks keeps it. The copies this package makes carry it on through {@link copyCompactionSummaryEntry}
- * (a carrier of left-out turns, a Retry's copy, the mark of a dropped cut-off reply, the copy that puts secrets back,
- * the reader's view), which a summary with no blocks needs. Any other copy reads as a summary whose compaction is
- * unknown.
+ * (a carrier of left-out turns, a Retry's copy, the mark of a dropped cut-off reply, the reader's view), which a summary
+ * with no blocks needs. Any other copy reads as a summary whose compaction is unknown.
  */
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { CompactionSummaryMessage } from "@oh-my-pi/pi-agent-core/compaction/messages";
@@ -20,6 +19,8 @@ import type { CompactionSummaryMessage } from "@oh-my-pi/pi-agent-core/compactio
  */
 export interface Journal {
 	readonly copiedFrom?: Journal;
+	/** The working directories it had in this process, whose `secrets.yml` files mask it (`SessionManager.storeMask`). */
+	projects?: Set<string>;
 }
 
 /** Whether `journal` was copied, at any remove, from `ancestor`. */

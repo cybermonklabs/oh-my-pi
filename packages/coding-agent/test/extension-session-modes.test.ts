@@ -2,6 +2,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, onTes
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async";
+import { getActiveRules } from "@oh-my-pi/pi-coding-agent/capability/rule";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import * as discovery from "@oh-my-pi/pi-coding-agent/discovery";
@@ -19,14 +20,13 @@ import { AgentRegistry, MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry
 import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import {
-	notifyTranscriptPresentersChanged,
-	TranscriptPresentationState,
-} from "@oh-my-pi/pi-tui/chat/transcript-presentation";
-import { initTheme } from "@oh-my-pi/pi-tui/theme";
+import { notifyTranscriptPresentersChanged } from "@oh-my-pi/pi-coding-agent/session/transcript/transcript-presentation";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
+import { initTheme } from "../src/ui/theme/service";
+import { createModeTerminal, transcriptText } from "./helpers/mode-terminal";
 import { rejectionOf } from "./helpers/rejection";
+import { bareSessionOptions } from "./helpers/sdk-bare-session";
 
 function refusal(result: SessionModeResult): string {
 	if (result.ok) throw new Error("Expected the transition to be refused");
@@ -200,16 +200,10 @@ describe("ctx.sessionModes in the interactive TUI", () => {
 				"compaction.enabled": false,
 				...settings,
 			}),
-			disableExtensionDiscovery: true,
+			...bareSessionOptions(),
 			extensions: [extension],
-			skills: [],
-			contextFiles: [],
-			promptTemplates: [],
-			slashCommands: [],
 			rules: [],
-			enableMCP: false,
-			enableLsp: false,
-			cacheWarming: false,
+			cacheWarming: "off",
 			workspaceTree: { rootPath: dir.path(), rendered: "", truncated: false, totalLines: 0, agentsMdFiles: [] },
 			expectedAgentRef: null,
 		});
@@ -238,7 +232,15 @@ describe("ctx.sessionModes in the interactive TUI", () => {
 					events.push(event);
 				});
 			}, settings);
-			const mode = new InteractiveMode(session, "test");
+			const mode = new InteractiveMode(
+				session,
+				"test",
+				undefined,
+				undefined,
+				undefined,
+				undefined,
+				createModeTerminal().frame,
+			);
 			const initHooksAndCustomTools = mode.initHooksAndCustomTools.bind(mode);
 			// Keep the fence on this instance when the file's global mocks are restored.
 			mode.initHooksAndCustomTools = async () => {
@@ -247,7 +249,6 @@ describe("ctx.sessionModes in the interactive TUI", () => {
 				// new global listeners or presenter state after another TUI has taken over.
 				if (ended()) throw new Error(CASE_ENDED);
 			};
-			vi.spyOn(mode.statusLine, "watchBranch").mockImplementation(() => {});
 			cleanups.push(() => mode.stop());
 			await mode.init();
 			const modes = ctx?.sessionModes;
@@ -256,18 +257,37 @@ describe("ctx.sessionModes in the interactive TUI", () => {
 		});
 	}
 
-	it("a /mission command enters plan, sends its own prompt, and exits without approving or deleting the draft", async () => {
-		let planActiveDuringTurn: boolean | undefined;
-		const { session, provider, modes, events } = await tui(pi => {
-			pi.registerCommand("mission", {
-				description: "plan a mission",
+	function command(name: string, mode: "plan" | "loop"): ExtensionFactory {
+		return pi =>
+			pi.registerCommand(name, {
+				description: `Enter ${mode} and submit an extension prompt`,
 				handler: async (args, ctx) => {
-					const entered = await ctx.sessionModes!.set({ mode: "plan", action: "enter" });
+					const entered = await ctx.sessionModes!.set(
+						mode === "loop" ? { mode, action: "enter", prompt: args } : { mode, action: "enter" },
+					);
 					if (!entered.ok) throw new Error(entered.message);
 					pi.sendUserMessage(args);
 				},
 			});
+	}
+
+	async function observeGoal(onInactive?: () => void) {
+		const seen: Array<[string, boolean]> = [];
+		const live: { session?: AgentSession } = {};
+		const host = await tui(pi => {
+			pi.on("mode_changed", event => {
+				const status = event.state.goal.status;
+				seen.push([status, live.session!.getEnabledToolNames().includes("goal")]);
+				if (status === "inactive") onInactive?.();
+			});
 		});
+		live.session = host.session;
+		return { ...host, seen };
+	}
+
+	it("a /mission command enters plan, sends its own prompt, and exits without approving or deleting the draft", async () => {
+		let planActiveDuringTurn: boolean | undefined;
+		const { session, provider, modes, events } = await tui(command("mission", "plan"));
 		const turnEnded = Promise.withResolvers<void>();
 		provider.fallback = () => {
 			planActiveDuringTurn = session.getPlanModeState()?.enabled === true;
@@ -316,6 +336,23 @@ describe("ctx.sessionModes in the interactive TUI", () => {
 		expect(session.getEnabledToolNames()).toEqual(tools);
 		expect(changed(await modes.set({ mode: "vibe", action: "exit" }))).toBe(false);
 		expect(events).toHaveLength(2);
+	});
+
+	it.each(["vibe", "goal"] as const)("unblocks /%s after a single /plan exit", async target => {
+		const { mode, modes } = await tui();
+		// Use the slash path so the test covers both the mode transition and the slash command's guard.
+		const enter = () =>
+			target === "vibe" ? mode.handleVibeModeCommand() : mode.handleGoalModeCommand("set Ship the release");
+
+		await mode.handlePlanModeCommand();
+		await enter();
+		expect(modes.getState()[target].status).toBe("inactive");
+
+		await mode.handlePlanModeCommand();
+		await enter();
+
+		expect(modes.getState().plan.status).toBe("inactive");
+		expect(modes.getState()[target].status).toBe("active");
 	});
 
 	it("refuses a transition during a turn without touching it, then applies once idle", async () => {
@@ -379,16 +416,9 @@ describe("ctx.sessionModes in the interactive TUI", () => {
 	});
 
 	it("reports native /goal transitions only after the goal tool has been toggled", async () => {
-		const seen: Array<[string, boolean]> = [];
-		const live: { session?: AgentSession } = {};
-		const harness = await tui(pi => {
-			pi.on("mode_changed", event => {
-				seen.push([event.state.goal.status, live.session!.getEnabledToolNames().includes("goal")]);
-			});
-		});
-		live.session = harness.session;
-		await harness.mode.handleGoalModeCommand("set Ship gamma");
-		await harness.mode.handleGoalModeCommand("pause");
+		const { mode, seen } = await observeGoal();
+		await mode.handleGoalModeCommand("set Ship gamma");
+		await mode.handleGoalModeCommand("pause");
 		expect(seen).toEqual([
 			["active", true],
 			["paused", false],
@@ -408,16 +438,8 @@ describe("ctx.sessionModes in the interactive TUI", () => {
 	});
 
 	it("reports automatic goal completion only once the goal tool is gone", async () => {
-		const seen: Array<[string, boolean]> = [];
-		const live: { session?: AgentSession } = {};
 		const completed = Promise.withResolvers<void>();
-		const { session, provider, modes } = await tui(pi => {
-			pi.on("mode_changed", event => {
-				seen.push([event.state.goal.status, live.session!.getEnabledToolNames().includes("goal")]);
-				if (event.state.goal.status === "inactive") completed.resolve();
-			});
-		});
-		live.session = session;
+		const { session, provider, modes, seen } = await observeGoal(completed.resolve);
 		let calls = 0;
 		provider.fallback = () =>
 			calls++ === 0
@@ -553,16 +575,7 @@ describe("ctx.sessionModes in the interactive TUI", () => {
 	});
 
 	it("repeats an extension's loop prompt after the turn it sent, and resumes a paused loop", async () => {
-		const { session, mode, modes } = await tui(pi => {
-			pi.registerCommand("grind", {
-				description: "loop a prompt",
-				handler: async (args, ctx) => {
-					const entered = await ctx.sessionModes!.set({ mode: "loop", action: "enter", prompt: args });
-					if (!entered.ok) throw new Error(entered.message);
-					pi.sendUserMessage(args);
-				},
-			});
-		});
+		const { session, mode, modes } = await tui(command("grind", "loop"));
 		// The TUI sits idle waiting for input while the extension's turn runs.
 		const nextInput = mode.getUserInput();
 		await session.prompt("/grind polish the docs");
@@ -586,7 +599,7 @@ describe("ctx.sessionModes in the interactive TUI", () => {
 				ctx = context;
 			});
 		});
-		await initializeExtensions(session as AgentSession, {
+		await initializeExtensions(session, {
 			mode: "print",
 			reportSendError: (_action, error) => {
 				throw error;
@@ -595,8 +608,8 @@ describe("ctx.sessionModes in the interactive TUI", () => {
 				throw new Error(error.error);
 			},
 		});
-		expect(ctx).toBeDefined();
-		expect(ctx?.sessionModes).toBeUndefined();
+		if (!ctx) throw new Error("session_start did not run");
+		expect(ctx.sessionModes).toBeUndefined();
 	});
 
 	it.each<[string, (held: Promise<void>, entered: () => void) => Promise<unknown>]>([
@@ -764,6 +777,7 @@ describe("ctx.sessionModes in the interactive TUI", () => {
 				const next = await createSession(() => {});
 				const nextSettings = Settings.instance;
 				const nextWrite = process.stdout.write;
+				const nextRules = getActiveRules();
 
 				gate.resolve();
 				await ending;
@@ -772,8 +786,9 @@ describe("ctx.sessionModes in the interactive TUI", () => {
 				expect(process.stdout.write).toBe(nextWrite);
 				expect(AgentRegistry.global().get(MAIN_AGENT_ID)?.session).toBe(next.session);
 				expect(next.session.isDisposed).toBe(false);
-				// skill:// reads the skills the live top-level session published, and the async job pointer names the
-				// first live root: a late startup takes neither from the next fixture's session.
+				// skill:// and rule:// read the snapshots the live top-level session published, and the async job
+				// pointer names the first live root: a late startup takes none of them from the next fixture's session.
+				expect(getActiveRules()).toBe(nextRules);
 				expect(getActiveSkills()).toBe(next.session.skills);
 				expect(next.session.asyncJobManager).toBe(AsyncJobManager.instance());
 				await next.session.prompt("use the next fixture's model");
@@ -811,7 +826,7 @@ describe("ctx.sessionModes in the interactive TUI", () => {
 		// The next file's TUI owns presentation before the old session_start hook returns.
 		lifetime = { startups: [], cleanups: [] };
 		await begin();
-		await tui(
+		const { mode } = await tui(
 			pi => {
 				pi.registerTranscriptPresenter(block =>
 					block.type === "toolCall" ? { compact: { label: "next TUI" } } : undefined,
@@ -819,28 +834,33 @@ describe("ctx.sessionModes in the interactive TUI", () => {
 			},
 			{ "extensionRenderers.transcriptPresenters": true },
 		);
-		const presentation = new TranscriptPresentationState(
-			() => ({
-				type: "toolCall",
-				id: "next-tool",
-				toolName: "bash",
-				args: { command: "echo next" },
-				isError: false,
-				isPartial: false,
-			}),
-			() => false,
-		);
-		expect(presentation.shown).toEqual({ mode: "compact", label: "next TUI", rows: [] });
+		const card = mode.presentToolCall({
+			name: "bash",
+			args: { command: "echo next" },
+			tool: undefined,
+			id: "next-tool",
+			cwd: "/tmp",
+		});
+		card.setArgsComplete("next-tool");
+		card.setExecutionStarted("next-tool");
+		card.updateResult({ content: [{ type: "text", text: "OUTPUT-next-tool" }], isError: false }, false, "next-tool");
+		/** The next TUI draws its tool call as its own presenter's compact row, not omp's full card. */
+		const expectNextPresenter = () => {
+			const shown = transcriptText(mode.shell);
+			expect(shown).toContain("next TUI");
+			expect(shown).not.toContain("OUTPUT-next-tool");
+		};
+		expectNextPresenter();
 
 		gate.resolve();
 		await ending;
 		expect(await outcome).toBe(CASE_ENDED);
-		presentation.markStale();
-		expect(presentation.shown).toEqual({ mode: "compact", label: "next TUI", rows: [] });
+		mode.refreshTranscriptPresentation();
+		expectNextPresenter();
 		// A later extension registration must not notify a leaked listener belonging to the stopped TUI.
 		notifyTranscriptPresentersChanged();
-		presentation.markStale();
-		expect(presentation.shown).toEqual({ mode: "compact", label: "next TUI", rows: [] });
+		mode.refreshTranscriptPresentation();
+		expectNextPresenter();
 	});
 
 	it("keeps a setup Bun gave up on from changing the next file's consumer once the case it waited for settles", async () => {

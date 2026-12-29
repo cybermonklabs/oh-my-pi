@@ -1,56 +1,46 @@
 import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
-import type { IrcDeliveryReceipt, IrcMessage } from "@oh-my-pi/pi-tui/tools/irc";
-import type { CoordinationDetails } from "@oh-my-pi/pi-tui/tools/wait";
 import type { AsyncJobManagerApi } from "../async/job-manager";
+import type { IrcDeliveryReceipt } from "./irc-types";
+import type { CoordinationDetails } from "../tools/details/wait";
 import type { Settings } from "../config/settings";
+import { IrcBus, resolveLocalIrcRecipient } from "./bus";
 import { agentAncestors, type AgentRegistryApi } from "../registry/agent-registry";
+import type { ToolSession } from "../tools/registry";
 import {
 	ensurePersistedRoster,
 	lookOnceMore,
 	resolveRosterRoot,
 	rosterRestorePending,
 } from "../registry/persisted-agents";
-import { FileSessionStorage, type SessionStorage } from "../session/session-storage";
+import { defaultSessionStorage, FileSessionStorage, type SessionStorage } from "../session/session-storage";
 import { canSpawnAtDepth } from "../task/types";
-import { IrcBus } from "./bus";
 
-import { cfgTaskMaxRecursionDepth } from "../task/settings";
+import { cfgTaskMaxRecursionDepth, cfgTaskPeerMessaging } from "../task/settings";
 
 function coordinationErrorResult(text: string, details: CoordinationDetails): AgentToolResult<CoordinationDetails> {
 	return { content: [{ type: "text", text }], details, isError: true };
 }
 
-/** Messaging is available to subagents and to top-level sessions able to spawn peers. */
-export function isIrcEnabled(settings: Settings, taskDepth: number): boolean {
-	if (taskDepth > 0) return true;
+/**
+ * Messaging is available to subagents (unless `task.peerMessaging` is off) and to top-level sessions able
+ * to spawn peers. `subagent` marks a subagent at depth 0 (a `/tan` clone), which depth alone misses.
+ */
+export function isIrcEnabled(settings: Settings, taskDepth: number, subagent?: boolean): boolean {
+	if (taskDepth > 0 || subagent) return cfgTaskPeerMessaging.get(settings);
 	const maxDepth = cfgTaskMaxRecursionDepth.get(settings);
 	return canSpawnAtDepth(maxDepth, taskDepth);
 }
 
-export function formatIncoming(msg: IrcMessage): string {
-	const replyTag = msg.replyTo ? ` (reply to ${msg.replyTo})` : "";
-	const progressTag = msg.progress ? " (progress; reply follows)" : "";
-	return `[${msg.id}] ${msg.from}${replyTag}${progressTag}: ${msg.body}`;
+type SessionIdentity = Pick<ToolSession, "taskDepth" | "tanFork" | "advisor">;
+
+/** Whether a tool session acts as a subagent: nested, a `/tan` clone, or an advisor of the primary. */
+export function isSubagentToolSession(session: SessionIdentity): boolean {
+	return (session.taskDepth ?? 0) > 0 || session.tanFork === true || session.advisor === true;
 }
 
-/** Takes every message buffered in `senderId`'s session inbox before automatic injection; with `ifAny`, none unless one satisfies it. */
-export function drainPendingInbox(
-	registry: AgentRegistryApi,
-	senderId: string,
-	ifAny?: (msg: IrcMessage) => boolean,
-): IrcMessage[] {
-	const session = registry.get(senderId)?.session;
-	return typeof session?.drainPendingIrcInboxMessages === "function"
-		? session.drainPendingIrcInboxMessages(senderId, ifAny ? { ifAny } : undefined)
-		: [];
-}
-
-/** `wait` result carrying the consumed messages, oldest first. */
-export function messageResult(senderId: string, waited: IrcMessage[]): AgentToolResult<CoordinationDetails> {
-	return {
-		content: [{ type: "text", text: waited.map(formatIncoming).join("\n\n") }],
-		details: { op: "wait", from: senderId, waited },
-	};
+/** {@link isIrcEnabled} for a tool session, recognizing every kind of subagent it may be. */
+export function isSessionIrcEnabled(session: SessionIdentity & Pick<ToolSession, "settings">): boolean {
+	return isIrcEnabled(session.settings, session.taskDepth ?? 0, isSubagentToolSession(session));
 }
 
 interface SendContext {
@@ -58,66 +48,98 @@ interface SendContext {
 	senderId: string;
 	sessionFileHint?: string | null;
 	storage?: SessionStorage;
+	resolveLocalNames?: boolean;
 }
 
 interface SendParams {
 	to: string;
 	message: string;
 	progress?: boolean;
+	remote?: boolean;
 }
 
 interface SendOrder {
 	sequence: number;
 	targets: string[];
+	manager: AsyncJobManagerApi;
 	signal: AbortSignal;
+}
+
+interface PendingSend {
+	at: number;
+	settled: Promise<void>;
+}
+
+const outboxes = new WeakMap<AgentRegistryApi, Map<string, Set<PendingSend>>>();
+
+/** Settlements a wake turn must let its peers' reply waits observe: every message it queued, whoever it is for. */
+export function pendingMessageDeliveries(registry: AgentRegistryApi, from: string, since: number): Promise<void>[] {
+	const deliveries: Promise<void>[] = [];
+	for (const send of outboxes.get(registry)?.get(from) ?? []) {
+		if (send.at >= since) deliveries.push(send.settled);
+	}
+	return deliveries;
 }
 
 /** Reserve routing order before a remote manager can start the job body. */
 export function enqueueSend(
-	manager: AsyncJobManagerApi | undefined,
+	manager: AsyncJobManagerApi,
 	deps: SendContext,
 	params: SendParams,
 ): AgentToolResult<CoordinationDetails> {
 	const invalid = validateSend(deps, params);
 	if (invalid) return invalid;
-	const { registry, senderId: from, sessionFileHint, storage } = deps;
+	const { registry, senderId: from, storage = defaultSessionStorage() } = deps;
 	const to = params.to.trim();
 	const details: CoordinationDetails = { op: "send", from, to };
-	if (!manager) return coordinationErrorResult("Peer messaging requires a background job manager.", details);
 
+	let senders = outboxes.get(registry);
+	if (!senders) outboxes.set(registry, (senders = new Map()));
+	let pending = senders.get(from);
+	if (!pending) senders.set(from, (pending = new Set()));
 	const settled = Promise.withResolvers<void>();
+	const send: PendingSend = { at: Date.now(), settled: settled.promise };
+	pending.add(send);
+	const finish = () => {
+		pending.delete(send);
+		if (pending.size === 0) senders.delete(from);
+		settled.resolve();
+	};
 	let jobId: string;
 	const broadcast = to === "all";
 	try {
 		const targets = broadcast ? registry.listVisibleTo(from).map(ref => ref.id) : [to];
+		// Delivery looks a name up in the sender's tree only for a direct local message.
+		const sessionFileHint = broadcast || params.remote ? undefined : deps.sessionFileHint;
 		const lookupRoot =
-			!broadcast && sessionFileHint && storage && !(storage instanceof FileSessionStorage) && !registry.get(to)
+			sessionFileHint && !(storage instanceof FileSessionStorage) && !registry.get(to)
 				? () => resolveRosterRoot(registry, sessionFileHint, storage)
 				: undefined;
 		const sequence = IrcBus.global().trackQueuedSend(from, targets, settled.promise, {
 			broadcast,
-			sessionFileHint: broadcast ? undefined : sessionFileHint,
+			sessionFileHint,
 			lookupRoot,
+			resolveLocalNames: deps.resolveLocalNames === true && Boolean(sessionFileHint),
 		});
 		jobId = manager.register(
 			"message",
-			broadcast ? "Broadcast message" : `Message to ${to}`,
+			to === "all" ? "Broadcast message" : `Message to ${to}`,
 			async ({ signal }) => {
 				try {
-					const result = await deliverSend(deps, params, { sequence, targets, signal });
+					const result = await deliverSend(deps, params, { sequence, targets, manager, signal });
 					const text = result.content.find(part => part.type === "text")?.text ?? "Message delivery failed.";
 					if (result.isError || result.details?.receipts?.some(receipt => receipt.outcome === "failed")) {
 						throw new Error(text);
 					}
 					return { text, silent: true };
 				} finally {
-					settled.resolve();
+					finish();
 				}
 			},
 			{ ownerId: from, queued: true, messageFailureOwners: agentAncestors(registry, registry.get(from)) },
 		);
 	} catch (error) {
-		settled.resolve();
+		finish();
 		return coordinationErrorResult(error instanceof Error ? error.message : String(error), details);
 	}
 	return {
@@ -159,63 +181,68 @@ function validateSend(deps: SendContext, params: SendParams): AgentToolResult<Co
 }
 
 async function deliverSend(
-	{ registry, senderId, sessionFileHint, storage }: SendContext,
+	{ registry, senderId, sessionFileHint, storage, resolveLocalNames }: SendContext,
 	params: SendParams,
 	order?: SendOrder,
 ): Promise<AgentToolResult<CoordinationDetails>> {
-	const to = params.to.trim();
-	const isBroadcast = to === "all";
+	const requestedTo = params.to.trim();
+	let to = requestedTo;
+	const isBroadcast = requestedTo === "all";
 	order?.signal.throwIfAborted();
-	// Restore parked recipients only when needed; never delay delivery to a live peer.
-	if (!isBroadcast && sessionFileHint) {
-		const recipient = registry.get(to);
+	const recipient = !isBroadcast && !params.remote ? registry.get(to) : undefined;
+	// A task still opening its session takes this message from the mailbox when it starts.
+	const startingJob =
+		!isBroadcast && !params.remote && !recipient?.session && (!recipient || recipient.status === "running")
+			? order?.manager.getJob(to)
+			: undefined;
+	const parkIfStarting = startingJob?.agentId === to && startingJob.status === "running";
+	if (!parkIfStarting && !isBroadcast && sessionFileHint && !params.remote) {
 		if (!recipient || recipient.status === "parked") {
 			const root = await ensurePersistedRoster(registry, sessionFileHint, storage);
-			// The recipient's ref is what delivery needs: a miss waits until the
-			// roster covers every writer change from before this send, so an
-			// agent that just ended is offered as parked.
-			await lookOnceMore(registry, () => registry.get(to), { sessionFile: sessionFileHint, storage });
-			// A re-scan of this root that may add it outlasted the lookup's
-			// bound: say that, and neither that no such agent exists nor that
-			// the re-scan will add it.
-			if (root !== undefined && !registry.get(to) && rosterRestorePending(registry, root, to))
+			const findRecipient = () => {
+				if (resolveLocalNames) to = resolveLocalIrcRecipient(registry, senderId, requestedTo);
+				return registry.get(to);
+			};
+			await lookOnceMore(registry, findRecipient, { sessionFile: sessionFileHint, storage });
+			if (root !== undefined && !registry.get(to) && rosterRestorePending(registry, root, to)) {
 				return coordinationErrorResult(
 					`No agent "${to}" is in the roster yet, and a roster re-scan that may add it is pending; send again in a moment.`,
 					{ op: "send", from: senderId, to },
 				);
+			}
 		}
 	}
-
 	order?.signal.throwIfAborted();
 	const targets = order?.targets ?? (isBroadcast ? registry.listVisibleTo(senderId).map(ref => ref.id) : [to]);
 	const bus = IrcBus.global();
-	const receipts = await Promise.all(
-		targets.map(async (target): Promise<IrcDeliveryReceipt> => {
-			try {
-				return await bus.send(
-					{
-						from: senderId,
-						to: target,
-						body: params.message,
-						sequence: order?.sequence,
-						...(isBroadcast ? { broadcast: true } : {}),
-						...(params.progress ? { progress: true } : {}),
-					},
-					order?.signal,
-				);
-			} catch (error) {
-				if (!order) throw error;
-				return { to: target, outcome: "failed", error: error instanceof Error ? error.message : String(error) };
-			}
-		}),
-	);
+	const deliveries = targets.map(async (target): Promise<IrcDeliveryReceipt> => {
+		try {
+			return await bus.send(
+				{
+					from: senderId,
+					to: target,
+					body: params.message,
+					localOnly: !params.remote,
+					sequence: order?.sequence,
+					...(to !== requestedTo ? { resolvedTo: to } : {}),
+					...(parkIfStarting ? { parkIfStarting } : {}),
+					...(isBroadcast ? { broadcast: true } : {}),
+					...(params.progress ? { progress: true } : {}),
+				},
+				order?.signal,
+			);
+		} catch (error) {
+			return { to: target, outcome: "failed", error: error instanceof Error ? error.message : String(error) };
+		}
+	});
+	const receipts = await Promise.all(deliveries);
 	const delivered = receipts.filter(receipt => receipt.outcome !== "failed");
 	let text: string;
 	if (isBroadcast) {
 		text =
-			targets.length === 0
+			receipts.length === 0
 				? "No live peers to broadcast to."
-				: `Broadcast delivered to ${delivered.length} of ${targets.length} peer(s).`;
+				: `Broadcast delivered to ${delivered.length} of ${receipts.length} peer(s).`;
 		if (receipts.length) {
 			text += `\n${receipts
 				.map(receipt =>
@@ -229,16 +256,24 @@ async function deliverSend(
 		const receipt = receipts[0]!;
 		const recipient = registry.get(to);
 		const unavailable = !recipient || recipient.status === "aborted" || !recipient.session;
-		text =
-			receipt.outcome === "failed"
-				? `Failed: ${to} ${unavailable ? "is not running" : "could not receive the message"}. ${receipt.error ?? ""}`.trimEnd()
-				: receipt.outcome === "revived"
-					? `Queued for ${to} (was parked; revived).`
-					: `Delivered to ${to}.`;
+		switch (receipt.outcome) {
+			case "failed":
+				text =
+					`Failed: ${to} ${unavailable ? "is not running" : "could not receive the message"}. ${receipt.error ?? ""}`.trimEnd();
+				break;
+			case "queued":
+				text = `Queued for ${to} (not started yet; delivered when it starts).`;
+				break;
+			case "revived":
+				text = `Queued for ${to} (was parked; revived).`;
+				break;
+			default:
+				text = `Delivered to ${to}.`;
+		}
 	}
 	return {
 		content: [{ type: "text", text }],
 		details: { op: "send", from: senderId, to, receipts },
-		isError: delivered.length === 0 && targets.length > 0,
+		isError: delivered.length === 0 && receipts.length > 0,
 	};
 }

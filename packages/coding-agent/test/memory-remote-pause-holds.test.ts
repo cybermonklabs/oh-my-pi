@@ -1,3 +1,4 @@
+import { Database } from "bun:sqlite";
 import { afterEach, describe, expect, test, vi } from "bun:test";
 import * as path from "node:path";
 import { Agent, agentPauseGate } from "@oh-my-pi/pi-agent-core";
@@ -15,12 +16,10 @@ import { getMnemopiSessionState, type MnemopiSessionState } from "@oh-my-pi/pi-c
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { embed } from "@oh-my-pi/pi-mnemopi/core/embeddings";
-import { complete } from "@oh-my-pi/pi-mnemopi/core/local-llm";
-import { withMnemopiRuntimeOptions } from "@oh-my-pi/pi-mnemopi/core/runtime-options";
 import { TempDir } from "@oh-my-pi/pi-utils";
 
-const MEMORY_HOST = "memory.test";
+const MEMORY_FACT = "Sam works at Globex";
+const EMBEDDING = Array.from({ length: 1536 }, () => 0.5);
 const HINDSIGHT_HOST = "hindsight.test";
 
 interface SentRequest {
@@ -56,6 +55,17 @@ async function settles(promise: Promise<unknown>, turns = 200): Promise<boolean>
 	);
 	for (let i = 0; i < turns && !settled; i++) await tick();
 	return settled;
+}
+
+/** Resolves only once the requested operations have actually reached the process pause. */
+function observePauseParks(count = 1): Promise<void> {
+	const parked = Promise.withResolvers<void>();
+	const wait = agentPauseGate.waitUntilResumed.bind(agentPauseGate);
+	vi.spyOn(agentPauseGate, "waitUntilResumed").mockImplementation(signal => {
+		if (--count === 0) parked.resolve();
+		return wait(signal);
+	});
+	return parked.promise;
 }
 
 /** Records every request to `host` with the gate's state at the instant it was sent. */
@@ -101,7 +111,24 @@ async function createSession(
 }
 
 /** A real Mnemopi backend on a real session, in the explicitly configured remote mode. */
-async function startRemoteMnemopi(): Promise<{ session: AgentSession; state: MnemopiSessionState }> {
+async function startRemoteMnemopi(): Promise<{
+	session: AgentSession;
+	state: MnemopiSessionState;
+	sent: SentRequest[];
+}> {
+	// Banks run on the store worker, whose fetch realm cannot see a main-thread spy.
+	const sent: SentRequest[] = [];
+	const server = Bun.serve({
+		hostname: "127.0.0.1",
+		port: 0,
+		async fetch(request) {
+			const pathname = new URL(request.url).pathname;
+			sent.push({ path: pathname, paused: agentPauseGate.paused });
+			return memoryReply(pathname, await request.json());
+		},
+	});
+	cleanups.push(() => server.stop(true));
+	const baseUrl = `http://127.0.0.1:${server.port}/v1`;
 	const dir = TempDir.createSync("@memory-remote-pause-db-");
 	cleanups.push(() => dir.removeSync());
 	const settings = Settings.isolated({
@@ -110,30 +137,68 @@ async function startRemoteMnemopi(): Promise<{ session: AgentSession; state: Mne
 		"mnemopi.dbPath": dir.join("memory.db"),
 		"mnemopi.autoRetain": false,
 		"mnemopi.llmMode": "remote",
-		"mnemopi.llmBaseUrl": `http://${MEMORY_HOST}/v1`,
+		"mnemopi.llmBaseUrl": baseUrl,
 		"mnemopi.llmApiKey": "fake",
 		"mnemopi.llmModel": "review-model",
 		"mnemopi.embeddingModel": "openai/text-embedding-3-small",
-		"mnemopi.embeddingApiUrl": `http://${MEMORY_HOST}/v1`,
+		"mnemopi.embeddingApiUrl": baseUrl,
 		"mnemopi.embeddingApiKey": "fake",
 	});
 	const { session, registry } = await createSession(settings);
 	await mnemopiBackend.start({ session, settings, agentDir: dir.path(), modelRegistry: registry, taskDepth: 0 });
 	const state = getMnemopiSessionState(session);
 	if (!state) throw new Error("Expected a Mnemopi session state");
-	return { session, state };
+	return { session, state, sent };
 }
 
 function memoryReply(pathname: string, body: unknown): Response {
 	if (pathname.endsWith("/embeddings")) {
 		const { input } = body as { input: string[] };
-		return Response.json({ data: input.map(() => ({ embedding: [1, 2, 3] })) });
+		return Response.json({ data: input.map(() => ({ embedding: EMBEDDING })) });
 	}
-	return Response.json({ choices: [{ message: { content: "summary" } }] });
+	return Response.json({ choices: [{ message: { content: JSON.stringify({ facts: [MEMORY_FACT] }) } }] });
 }
 
-function inMemoryScope<T>(state: MnemopiSessionState, fn: () => T): T {
-	return withMnemopiRuntimeOptions(state.memory.runtimeOptions, fn);
+/**
+ * Stores a memory with extraction on and starts waiting for that extraction. Both calls reach
+ * the store worker before a test can close the bank: the worker may ask for the completion,
+ * and the completion may park, before `remember` answers.
+ */
+async function startExtraction(state: MnemopiSessionState): Promise<{ extracted: Promise<void> }> {
+	await state.memory.remember("Sam works at Globex.", { extract: true, embedText: "" });
+	return { extracted: state.memory.flushExtractions() };
+}
+
+function extractedFacts(state: MnemopiSessionState): unknown[] {
+	using db = new Database(state.memory.dbPath!, { readonly: true });
+	return db.query("SELECT object FROM facts ORDER BY fact_id").all();
+}
+
+/** The query embeddings `state`'s bank is asked for, each as the promise its caller received. */
+function recordQueryEmbeddings(state: MnemopiSessionState): Promise<number[] | null>[] {
+	const embeddings: Promise<number[] | null>[] = [];
+	const memory = state.memory;
+	const embedQuery = memory.embedQuery.bind(memory);
+	vi.spyOn(memory, "embedQuery").mockImplementation((query, signal) => {
+		const embedding = embedQuery(query, signal);
+		embeddings.push(embedding);
+		return embedding;
+	});
+	return embeddings;
+}
+
+/** Starts a recall whose own deadline cannot fire, so only `signal` can end its wait before resume. */
+function recallWithoutDeadline(
+	state: MnemopiSessionState,
+	query: string,
+	signal: AbortSignal,
+): Promise<string | undefined> {
+	const deadline = vi.spyOn(AbortSignal, "timeout").mockReturnValue(new AbortController().signal);
+	try {
+		return state.recallForContext(query, signal);
+	} finally {
+		deadline.mockRestore();
+	}
 }
 
 // With `mnemopi.llmMode: remote` the library got a bare endpoint and no hold,
@@ -141,18 +206,19 @@ function inMemoryScope<T>(state: MnemopiSessionState, fn: () => T): T {
 // while `/pause` was engaged.
 describe("Mnemopi remote completion and embeddings under /pause", () => {
 	test("send nothing until resume", async () => {
-		const sent = recordFetches(MEMORY_HOST, memoryReply);
-		const { state } = await startRemoteMnemopi();
+		const { state, sent } = await startRemoteMnemopi();
+		const parked = observePauseParks(2);
 
 		agentPauseGate.pause();
-		const text = inMemoryScope(state, () => complete("summarize these memories"));
-		const rows = inMemoryScope(state, () => embed(["review paused memory"]));
-		await untilSentOrIdle(sent);
+		const { extracted } = await startExtraction(state);
+		const rows = state.memory.embedQuery("review paused memory");
+		await parked;
 		expect(sent).toEqual([]);
 
 		agentPauseGate.resume();
-		expect(await text).toBe("summary");
-		expect((await rows)?.length).toBe(1);
+		await extracted;
+		expect(extractedFacts(state)).toEqual([{ object: MEMORY_FACT }]);
+		expect(await rows).toEqual(EMBEDDING);
 		// Held requests are released together; which one reaches the wire first is not ordered.
 		expect(sent.toSorted((a, b) => a.path.localeCompare(b.path))).toEqual([
 			{ path: "/v1/chat/completions", paused: false },
@@ -161,53 +227,59 @@ describe("Mnemopi remote completion and embeddings under /pause", () => {
 	});
 
 	test("a held request fails without sending when the session is disposed", async () => {
-		const sent = recordFetches(MEMORY_HOST, memoryReply);
-		const { session, state } = await startRemoteMnemopi();
+		const { session, state, sent } = await startRemoteMnemopi();
+		const parked = observePauseParks(2);
 
 		agentPauseGate.pause();
-		const text = inMemoryScope(state, () => complete("summarize these memories"));
-		const rows = inMemoryScope(state, () => embed(["review paused memory"]));
-		await untilSentOrIdle(sent);
+		const { extracted } = await startExtraction(state);
+		const rows = state.memory.embedQuery("review paused memory");
+		await parked;
 		await session.dispose();
 
-		expect(await settles(text)).toBe(true);
-		expect(await text).toBeNull();
+		// Awaited while still paused: a hold the disposal did not end would wait for resume.
+		await extracted;
+		expect(extractedFacts(state)).toEqual([]);
 		expect(await rows).toBeNull();
 		agentPauseGate.resume();
-		await untilSentOrIdle(sent);
+		// Both held operations have settled, and the server records a request when it arrives.
 		expect(sent).toEqual([]);
 	});
 
 	test("a held request fails without sending when its memory closes", async () => {
-		const sent = recordFetches(MEMORY_HOST, memoryReply);
-		const { state } = await startRemoteMnemopi();
+		const { state, sent } = await startRemoteMnemopi();
+		const parked = observePauseParks();
 
 		agentPauseGate.pause();
-		const rows = inMemoryScope(state, () => embed(["review paused memory"]));
-		await untilSentOrIdle(sent);
+		const rows = state.memory.embedQuery("review paused memory");
+		await parked;
 		await state.dispose({ consolidate: false });
 
-		expect(await settles(rows)).toBe(true);
+		// Awaited while still paused: a hold the closing memory did not end would wait for resume.
 		expect(await rows).toBeNull();
 		agentPauseGate.resume();
-		await untilSentOrIdle(sent);
+		// The held embedding has settled, and the server records a request when it arrives.
 		expect(sent).toEqual([]);
 	});
 
 	test("a turn's abort releases a recall held at its query embedding, without sending it", async () => {
-		const sent = recordFetches(MEMORY_HOST, memoryReply);
-		const { state } = await startRemoteMnemopi();
+		const { state, sent } = await startRemoteMnemopi();
+		await state.memory.remember("The deploy host is prod.");
+		await state.memory.flushExtractions();
+		sent.length = 0;
+		const queryEmbeddings = recordQueryEmbeddings(state);
+		const parked = observePauseParks();
 		const turn = new AbortController();
 
 		agentPauseGate.pause();
-		const recalled = state.recallForContext("deploy host", turn.signal);
-		await untilSentOrIdle(sent);
+		const recalled = recallWithoutDeadline(state, "deploy host", turn.signal);
+		await parked;
 		turn.abort(new Error("turn cancelled"));
 
-		expect(await settles(recalled)).toBe(true);
+		// Awaited while still paused: the recall must not wait for the held query embedding.
 		expect(await recalled).toBeUndefined();
 		agentPauseGate.resume();
-		await untilSentOrIdle(sent);
+		// The abandoned embedding settles with no vector; anything it sent reached the server first.
+		expect(await Promise.all(queryEmbeddings)).toEqual([null]);
 		expect(sent).toEqual([]);
 	});
 });
@@ -215,7 +287,7 @@ describe("Mnemopi remote completion and embeddings under /pause", () => {
 function memoryModelReply(model: Model<Api>): AssistantMessage {
 	return {
 		role: "assistant",
-		content: [{ type: "text", text: "Sam works at Globex." }],
+		content: [{ type: "text", text: JSON.stringify({ facts: [MEMORY_FACT] }) }],
 		api: model.api,
 		provider: model.provider,
 		model: model.id,
@@ -268,29 +340,33 @@ describe("Mnemopi managed completion under /pause", () => {
 
 	test("sends nothing until resume", async () => {
 		const { state, sent } = await startManagedMnemopi();
+		const parked = observePauseParks();
 
 		agentPauseGate.pause();
-		const text = inMemoryScope(state, () => complete("Sam works at Globex."));
-		await untilSentOrIdle(sent);
+		const { extracted } = await startExtraction(state);
+		await parked;
 		expect(sent).toEqual([]);
 
 		agentPauseGate.resume();
-		expect(await text).toBe("Sam works at Globex.");
+		await extracted;
+		expect(extractedFacts(state)).toEqual([{ object: MEMORY_FACT }]);
 		expect(sent).toEqual([false]);
 	});
 
 	test("a held completion fails without sending when its memory closes", async () => {
 		const { state, sent } = await startManagedMnemopi();
+		const parked = observePauseParks();
 
 		agentPauseGate.pause();
-		const text = inMemoryScope(state, () => complete("Sam works at Globex."));
-		await untilSentOrIdle(sent);
+		const { extracted } = await startExtraction(state);
+		await parked;
 		await state.dispose({ consolidate: false });
 
-		expect(await settles(text)).toBe(true);
-		expect(await text).toBeNull();
+		// Awaited while still paused: a hold the closing memory did not end would wait for resume.
+		await extracted;
+		expect(extractedFacts(state)).toEqual([]);
 		agentPauseGate.resume();
-		await untilSentOrIdle(sent);
+		// The held completion has settled with the extraction.
 		expect(sent).toEqual([]);
 	});
 });

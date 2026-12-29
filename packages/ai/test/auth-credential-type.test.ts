@@ -6,7 +6,7 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { AuthStorage, SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai/auth-storage";
 
-const ENV_KEYS = ["ANTHROPIC_API_KEY", "ANTHROPIC_OAUTH_TOKEN"] as const;
+const ENV_KEYS = ["ANTHROPIC_API_KEY", "ANTHROPIC_OAUTH_TOKEN", "XAI_OAUTH_TOKEN"] as const;
 
 describe("KeyCascade.getWithCredential credentialType", () => {
 	const saved: Partial<Record<(typeof ENV_KEYS)[number], string>> = {};
@@ -29,7 +29,9 @@ describe("KeyCascade.getWithCredential credentialType", () => {
 	});
 
 	const open = async (): Promise<AuthStorage> => {
-		storage = new AuthStorage(await SqliteAuthCredentialStore.open(":memory:"));
+		storage = new AuthStorage(await SqliteAuthCredentialStore.open(":memory:"), {
+			usageProviderResolver: () => undefined,
+		});
 		return storage;
 	};
 
@@ -77,6 +79,16 @@ describe("KeyCascade.getWithCredential credentialType", () => {
 		const resolved = await auth.keys.getWithCredential("anthropic", "session");
 		expect(resolved?.apiKey).toBe("sk-ant-api-env");
 		expect(resolved?.credentialType).toBe("api_key");
+	});
+
+	it("marks an environment OAuth token as oauth", async () => {
+		const auth = await open();
+		const fixtureValue = "xai-oauth-env";
+		process.env.XAI_OAUTH_TOKEN = fixtureValue;
+
+		const resolved = await auth.keys.getWithCredential("xai-oauth", "session");
+		expect(resolved?.apiKey).toBe("xai-oauth-env");
+		expect(resolved?.credentialType).toBe("oauth");
 	});
 
 	it("leaves a runtime override unclassified", async () => {

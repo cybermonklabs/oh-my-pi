@@ -42,6 +42,13 @@ name: sami rust tests
 on:
   workflow_call:
     inputs:
+      # The calling job's call path, which each job of this file states as its first step
+      # (.github/sami-checks/job-identity.py); a dispatch leaves it empty.
+      sc_call:
+        description: "Leave it empty: the calling job's call path, which a caller sets"
+        required: false
+        default: ""
+        type: string
       # Which job this call runs: linux (rust_test) or macos (rust_test_macos).
       job:
         description: "linux (rust_test) or macos (rust_test_macos)"
@@ -115,7 +122,7 @@ jobs:
     # run of it is cancelled and no sami release ran a Rust test. This job runs
     # the same `bazel test //crates/...` on a GitHub-hosted runner, uncached,
     # and reports: it holds no release.
-    # The omp-rpc smoke tests' server loads the linux-x64-modern native addon
+    # The omp-rpc smoke tests' server loads the linux-x64 native addon
     # that sami-checks.yml's natives job built from the same commit, so the
     # job that calls this workflow starts when that job ends, and a run
     # without that addon fails here.
@@ -153,6 +160,15 @@ jobs:
       contents: read
       actions: read
     steps:
+      # This job's identity, which main's runner retry reads (.github/sami-checks/job-identity.py).
+      - name: Job identity
+        working-directory: ${{ github.workspace }}
+        env:
+          SC_JOB: "${{ inputs.sc_call && format('{0}>', inputs.sc_call) || '' }}sami-rust-test.yml:rust_test"
+          SC_MATRIX: ${{ toJSON(matrix) }}
+          SC_INDEX: ${{ strategy.job-index }}
+          SC_TOTAL: ${{ strategy.job-total }}
+        run: 'printf ''::notice title=sami job identity::{"job":"%s","matrix":%s,"index":%s,"total":%s}\n'' "$SC_JOB" "$(printf ''%s'' "$SC_MATRIX" | tr -d ''\r\n'')" "$SC_INDEX" "$SC_TOTAL"'
       - name: Check out the gate's scripts and actions
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -178,7 +194,7 @@ jobs:
           echo "the tree's .github/sami against the gate's ($(git -C ../tool rev-parse HEAD)):"
           git status --short -- .github/sami
       # The omp-rpc smoke tests' server loads packages/natives/native's
-      # pi_natives.linux-x64-modern.node: the one sami-checks.yml's natives job
+      # pi_natives.linux-x64.node: the one sami-checks.yml's natives job
       # built from this commit in this run, a cargo build for its host
       # (`bun run build:native` with OMP_NATIVE_BUILD_BACKEND=cargo). It is
       # not the released addon, which release_binary builds with Bazel and
@@ -192,7 +208,7 @@ jobs:
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: sc-natives
-          path: ${{ runner.temp }}/natives/natives-linux-x64-modern
+          path: ${{ runner.temp }}/natives/natives-linux-x64
       - name: Check the addon the natives job built
         shell: bash
         env:
@@ -202,13 +218,8 @@ jobs:
           WANT_SHA256: ${{ inputs.addon-sha256 }}
         run: |
           fail() { echo "::error title=Native addon::$1"; exit 1; }
-          # The loader takes the modern addon only where /proc/cpuinfo names
-          # avx2 (detectAvx2Support, packages/natives/native/loader-state.js);
-          # elsewhere it looks for a baseline addon, which this job has not.
-          grep -qiw avx2 /proc/cpuinfo ||
-            fail "this runner's CPU has no AVX2, so the loader would not load the linux-x64-modern addon, and the job has no baseline addon"
-          file=pi_natives.linux-x64-modern.node
-          dir="$RUNNER_TEMP/natives/natives-linux-x64-modern"
+          file=pi_natives.linux-x64.node
+          dir="$RUNNER_TEMP/natives/natives-linux-x64"
           ls -l "$dir"
           [ -f "$dir/$file" ] || fail "the sc-natives artifact holds no $file"
           [ -n "$WANT_SHA256" ] || fail "the natives job gave no addon-sha256 output"
@@ -286,7 +297,7 @@ jobs:
       # would restore and judge the tests with. The three builds take about
       # 2 min 15 s (run 44987520746). A harness case (W6) keeps the gate's
       # jobs off the cache.
-      # pi-builtins' rsync conformance and daemon tests compare the builtin
+      # omp-builtins' rsync conformance and daemon tests compare the builtin
       # byte for byte with rsync 3.5.1 built with every checksum and
       # compressor the builtin offers, and skip without one; the runner's
       # rsync is 3.2.7, so they ran nowhere. The test step puts this build
@@ -333,7 +344,7 @@ jobs:
           for need in zstd lz4; do
             case " $compressors " in *" $need "*) ;; *) echo "::error title=Reference rsync::built without the $need compressor"; exit 1 ;; esac
           done
-      # pi-shell's zsh completion and zsh-oracle tests compare obash with zsh
+      # omp-shell's zsh completion and zsh-oracle tests compare obash with zsh
       # 5.9: its own completion functions (/usr/share/zsh/5.9/functions, or
       # the real zsh's $fpath) and /bin/zsh itself, which must print
       # `zsh 5.9 `. The runner has no zsh, so they skipped. zsh 5.9 is built
@@ -375,21 +386,27 @@ jobs:
             [ -f "/usr/share/zsh/5.9/functions/$f" ] || { echo "::error title=zsh 5.9::no $f in /usr/share/zsh/5.9/functions"; exit 1; }
           done
           /bin/zsh -f -c 'print -rl -- $fpath'
-      # pi-shell's bash-oracle tests compare obash with bash 5.2 or later
+      # omp-shell's bash-oracle tests compare obash with bash 5.2 or later
       # (they were measured with 5.2.21), and report a bash older than that
       # as uncompared, which the skip scan fails; the runner's /bin/bash is
       # 5.1.16. bash 5.2.21 is built from the GNU tarball whose sha256 is
       # pinned here (ftp.gnu.org and its mirror network gave the same bytes,
       # signed by its maintainer's key 7C0135FB088AAF6C66C650B9BB5869F064EA74AB),
       # into ~/bash-ref, and the tests get it as PI_TEST_REAL_BASH; the
-      # runner's own bash, which runs every step, stays as it is.
+      # runner's own bash, which runs every step, stays as it is. The tarball
+      # comes from the fork's own copy first (fetch-verified.sh), then from
+      # gnu.org, then from two mirrors of the GNU network: ftpmirror.gnu.org
+      # and ftp.gnu.org both timed out in run 50081658008, and this job failed
+      # before its first test.
       - name: Build bash 5.2.21
         shell: bash
         run: |
           bash .github/sami/fetch-verified.sh "bash 5.2.21" "$RUNNER_TEMP/bash-5.2.21.tar.gz" \
             c8e31bdc59b69aaffc5b36509905ba3e5cbb12747091d27b4b977f078560d5b8 \
             https://ftpmirror.gnu.org/gnu/bash/bash-5.2.21.tar.gz \
-            https://ftp.gnu.org/gnu/bash/bash-5.2.21.tar.gz
+            https://ftp.gnu.org/gnu/bash/bash-5.2.21.tar.gz \
+            https://mirrors.ocf.berkeley.edu/gnu/bash/bash-5.2.21.tar.gz \
+            https://mirror.csclub.uwaterloo.ca/gnu/bash/bash-5.2.21.tar.gz
           mkdir -p "$RUNNER_TEMP/bash-build"
           tar -xzf "$RUNNER_TEMP/bash-5.2.21.tar.gz" -C "$RUNNER_TEMP/bash-build"
           cd "$RUNNER_TEMP/bash-build/bash-5.2.21" || exit 1
@@ -407,40 +424,40 @@ jobs:
             ;;
           esac
           echo "the runner's bash: $(/bin/bash --version | sed -n 1p)"
-      # pi-vcs's jj tests compare its jj-lib with the jj CLI, and return
-      # without a word where there is no `jj`. jj 0.46.0, the jj-lib version
+      # omp-vcs's jj tests compare its jj-lib with the jj CLI, and return
+      # without a word where there is no `jj`. jj 0.47.1, the jj-lib version
       # Cargo.lock pins (checked here), is the release's static Linux build,
       # pinned by the sha256 GitHub gives for that asset; the test step puts
       # ~/jj-ref/bin on the tests' PATH.
-      - name: jj 0.46.0
+      - name: jj 0.47.1
         shell: bash
         run: |
           echo "the runner's jj: $(command -v jj || echo none)"
           locked="$(awk '$0 == "name = \"jj-lib\"" { getline; print }' Cargo.lock)"
-          if [ "$locked" != 'version = "0.46.0"' ]; then
-            echo "::error title=jj 0.46.0::Cargo.lock pins jj-lib [$locked], not 0.46.0: pin the jj CLI of that version here"
+          if [ "$locked" != 'version = "0.47.1"' ]; then
+            echo "::error title=jj 0.47.1::Cargo.lock pins jj-lib [$locked], not 0.47.1: pin the jj CLI of that version here"
             exit 1
           fi
-          bash .github/sami/fetch-verified.sh "jj 0.46.0" "$RUNNER_TEMP/jj-0.46.0.tar.gz" \
-            fce0271158e665ceb82dc66c5eb95b1728649094e9133074f3b5baece345fc08 \
-            https://github.com/jj-vcs/jj/releases/download/v0.46.0/jj-v0.46.0-x86_64-unknown-linux-musl.tar.gz
+          bash .github/sami/fetch-verified.sh "jj 0.47.1" "$RUNNER_TEMP/jj-0.47.1.tar.gz" \
+            d4b657f622ee50929c8916466dfa3d6a6c17a0a32b50e7b2c793707ec9ebcad7 \
+            https://github.com/jj-vcs/jj/releases/download/v0.47.1/jj-v0.47.1-x86_64-unknown-linux-musl.tar.gz
           mkdir -p "$HOME/jj-ref/bin"
-          tar -xzf "$RUNNER_TEMP/jj-0.46.0.tar.gz" -C "$HOME/jj-ref/bin" ./jj
+          tar -xzf "$RUNNER_TEMP/jj-0.47.1.tar.gz" -C "$HOME/jj-ref/bin" ./jj
           version="$("$HOME/jj-ref/bin/jj" --version)"
           echo "$version"
-          case "$version" in "jj 0.46.0-"*) ;; *)
-            echo "::error title=jj 0.46.0::$HOME/jj-ref/bin/jj is not jj 0.46.0"
+          case "$version" in "jj 0.47.1-"*) ;; *)
+            echo "::error title=jj 0.47.1::$HOME/jj-ref/bin/jj is not jj 0.47.1"
             exit 1
             ;;
           esac
-      # pi-builtins' sort tests compare collation and numbers under
+      # omp-builtins' sort tests compare collation and numbers under
       # sv_SE.UTF-8, en_US.UTF-8 and de_DE.UTF-8, and skipped the locales the
       # runner had not generated (run 44803069963).
       - name: Locales the tests compare under
         run: |
           sudo locale-gen sv_SE.UTF-8 en_US.UTF-8 de_DE.UTF-8
           locale -a
-      # pi-iso clones a tree with reflinks (FICLONE), and pi-vcs's
+      # omp-iso clones a tree with reflinks (FICLONE), and omp-vcs's
       # worktree_clone_carry tests skip without them; the runner's ext4 has
       # none. The tests' temporary files go on a loop-mounted XFS with
       # reflink=1, checked here; the test step gives each test action a
@@ -468,7 +485,7 @@ jobs:
         shell: bash
         run: |
           fail() { echo "::error title=Test precondition::$1"; exit 1; }
-          # pi-shell's zftp tests listen on a TCP port in 20000-60000 that
+          # omp-shell's zftp tests listen on a TCP port in 20000-60000 that
           # /etc/services names (zftp opens only named services).
           n="$(awk '$2 ~ /\/tcp$/ { split($2, p, "/"); if (p[1] >= 20000 && p[1] <= 60000) n++ } END { print n + 0 }' /etc/services)"
           [ "$n" -gt 0 ] || fail "/etc/services names no TCP port in 20000-60000"
@@ -478,7 +495,7 @@ jobs:
           for l in en_US.utf8 sv_SE.utf8 de_DE.utf8; do
             locale -a | grep -qx "$l" || fail "locale $l is not generated"
           done
-          # pi-builtins' locale tests build their own locales with localedef.
+          # omp-builtins' locale tests build their own locales with localedef.
           d="$(mktemp -d)"
           localedef -i en_US -f ISO-8859-1 "$d/probe" || fail "localedef cannot build en_US ISO-8859-1"
           rm -rf -- "$d"
@@ -493,7 +510,7 @@ jobs:
           # (the main invocation runs as the runner's user).
           [ "$(id -u)" != 0 ] || fail "the job runs as root, so nothing is unreadable to it"
           echo "user: $(id -un) ($(id -u)); user xattrs and localedef work"
-          # The sticky-directory FIFO tests (pi-shell's and pi-vfs's) check
+          # The sticky-directory FIFO tests (omp-shell's and omp-vfs's) check
           # that fs.protected_fifos refuses an open that may create of a FIFO
           # another user owns in a world-writable sticky directory that user
           # does not own. The test step runs each as root, and as the
@@ -516,7 +533,7 @@ jobs:
           sys.exit("the open went ahead")' /mnt/reflink/sticky/report.txt ||
             fail "an open that may create of /mnt/reflink/sticky/report.txt was not refused, so fs.protected_fifos does not hold here"
           echo "fs.protected_fifos: $(cat /proc/sys/fs/protected_fifos); the sticky directory's FIFO is refused to $(id -un)"
-      # pi-vcs's #[ignore]d mount and ownership tests (rust-test-ignored.txt)
+      # omp-vcs's #[ignore]d mount and ownership tests (rust-test-ignored.txt)
       # need places only root can make: a tmpfs, which the runner's user can
       # write, mounted inside a directory that user owns; a file bind-mounted
       # inside another; and an empty directory another user (65534) owns
@@ -525,10 +542,10 @@ jobs:
       # 45325297653 its parent was the runner's, and the add made it
       # again). They go under /mnt/reflink/tmp, and the test step passes
       # their names on to the tests (--test_env).
-      - name: The places pi-vcs's ignored tests need
+      - name: The places omp-vcs's ignored tests need
         shell: bash
         run: |
-          base=/mnt/reflink/tmp/pi-vcs-places
+          base=/mnt/reflink/tmp/omp-vcs-places
           install -d "$base/mount-tree/m" "$base/file-tree" "$base/sources"
           sudo mount -t tmpfs -o "size=4m,mode=0755,uid=$(id -u),gid=$(id -g)" tmpfs "$base/mount-tree/m"
           echo 'a file of someone else' >"$base/sources/file"
@@ -601,10 +618,10 @@ jobs:
             echo "::error title=bun::$(command -v bun) is bun $(bun --version), not the pinned 1.4.5"
             exit 1
           fi
-          bun scripts/bazel-natives.ts linux-x64-modern --source "$RUNNER_TEMP/natives" --dest packages/natives/native
-          installed="$(sha256sum packages/natives/native/pi_natives.linux-x64-modern.node | cut -d ' ' -f 1)"
+          bun scripts/bazel-natives.ts linux-x64 --source "$RUNNER_TEMP/natives" --dest packages/natives/native
+          installed="$(sha256sum packages/natives/native/pi_natives.linux-x64.node | cut -d ' ' -f 1)"
           if [ "$installed" != "$WANT_SHA256" ]; then
-            echo "::error title=Native addon::the installed pi_natives.linux-x64-modern.node has sha256 $installed, not the natives job's $WANT_SHA256"
+            echo "::error title=Native addon::the installed pi_natives.linux-x64.node has sha256 $installed, not the natives job's $WANT_SHA256"
             exit 1
           fi
           ls -l packages/natives/native
@@ -631,8 +648,8 @@ jobs:
           RUST_TEST_OFFLINE_UNDER: ${{ github.workspace }}/tree/.github/sami/rust-test-offline.sh
           # The kernel this job runs the tests on, named from where it runs,
           # never from uname: runs-on above is a GitHub-hosted ubuntu VM, whose
-          # own Linux kernel runs them, not gVisor. pi-vfs's and pi-shell's FIFO
-          # read-open tests compare pi-vfs's gVisor probe (uname's release) with
+          # own Linux kernel runs them, not gVisor. omp-vfs's and omp-shell's FIFO
+          # read-open tests compare omp-vfs's gVisor probe (uname's release) with
           # it, and without it check nothing (rust-test.sh refuses to start).
           PI_VFS_TEST_KERNEL: linux
         run: |
@@ -680,7 +697,7 @@ jobs:
           if-no-files-found: warn
       - name: Every Rust test has a Bazel test target
         # `bazel test //crates/...` runs only Bazel test targets, and most of
-        # pi-edit's, pi-shell's and pi-vcs's tests/*.rs files, obash's unit
+        # omp-edit's, omp-shell's and omp-vcs's tests/*.rs files, obash's unit
         # tests and every doctest had none, so they ran nowhere. This fails
         # while any target of the repo's own suite (`bun run test:rs`) lacks
         # one, and names it. It runs after the tests, even when they failed,
@@ -710,7 +727,7 @@ jobs:
     # The tests only macOS can run: those compiled only on macOS (in a macOS
     # test binary's listing and not in the Linux listing of the same target,
     # which sami-checks.yml's build job wrote from its cargo test binaries:
-    # artifact rust-test-early-listings), and the twelve pi-shell tests that
+    # artifact rust-test-early-listings), and the twelve omp-shell tests that
     # expect macOS's libc, libm or terminfo and are #[ignore]d on other
     # targets (.github/sami/rust-test-macos.txt). This job builds every test
     # target on macos-15, the host release_binary builds darwin-arm64 on,
@@ -730,6 +747,15 @@ jobs:
       contents: read
       actions: read
     steps:
+      # This job's identity, which main's runner retry reads (.github/sami-checks/job-identity.py).
+      - name: Job identity
+        working-directory: ${{ github.workspace }}
+        env:
+          SC_JOB: "${{ inputs.sc_call && format('{0}>', inputs.sc_call) || '' }}sami-rust-test.yml:rust_test_macos"
+          SC_MATRIX: ${{ toJSON(matrix) }}
+          SC_INDEX: ${{ strategy.job-index }}
+          SC_TOTAL: ${{ strategy.job-total }}
+        run: 'printf ''::notice title=sami job identity::{"job":"%s","matrix":%s,"index":%s,"total":%s}\n'' "$SC_JOB" "$(printf ''%s'' "$SC_MATRIX" | tr -d ''\r\n'')" "$SC_INDEX" "$SC_TOTAL"'
       - name: Check out the gate's scripts and actions
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -767,7 +793,9 @@ jobs:
           bash .github/sami/fetch-verified.sh "bash 5.2.21" "$RUNNER_TEMP/bash-5.2.21.tar.gz" \
             c8e31bdc59b69aaffc5b36509905ba3e5cbb12747091d27b4b977f078560d5b8 \
             https://ftpmirror.gnu.org/gnu/bash/bash-5.2.21.tar.gz \
-            https://ftp.gnu.org/gnu/bash/bash-5.2.21.tar.gz
+            https://ftp.gnu.org/gnu/bash/bash-5.2.21.tar.gz \
+            https://mirrors.ocf.berkeley.edu/gnu/bash/bash-5.2.21.tar.gz \
+            https://mirror.csclub.uwaterloo.ca/gnu/bash/bash-5.2.21.tar.gz
           mkdir -p "$RUNNER_TEMP/bash-build"
           tar -xzf "$RUNNER_TEMP/bash-5.2.21.tar.gz" -C "$RUNNER_TEMP/bash-build"
           cd "$RUNNER_TEMP/bash-build/bash-5.2.21" || exit 1
@@ -854,7 +882,7 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/tests" "$(dirname "$SAMI_FINDINGS")"
           RUST_TEST_ONLY="$RUNNER_TEMP/macos-inventory.txt" \
-            RUST_TEST_CANARY="//crates/pi-shell:pi-shell_test sys::spawn::unix::tests::abandoned_external_is_killed_after_a_short_grace" \
+            RUST_TEST_CANARY="//crates/shell:shell_test sys::spawn::unix::tests::abandoned_external_is_killed_after_a_short_grace" \
             RUST_TEST_PATH=/usr/bin:/bin:/usr/sbin:/sbin \
             RUST_TEST_TMPDIR="$RUNNER_TEMP/tests" \
             PI_TEST_REAL_BASH=/bin/bash \

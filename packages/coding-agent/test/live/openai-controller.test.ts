@@ -11,6 +11,7 @@ import { extractVisibleAssistantText } from "@oh-my-pi/pi-coding-agent/modes/rpc
 /** Transport double: connects at once and records the options it was made with. */
 class FakeTransport {
 	readonly sdpAnswer = "v=0 answer";
+	readonly connected = true;
 	constructor(readonly options: OpenAILiveTransportOptions | LiveTransportOptions) {}
 	async connect(): Promise<void> {}
 	async setMuted(): Promise<void> {}
@@ -39,7 +40,7 @@ function fakeTransports(module: object, name: string): FakeTransport[] {
 
 function call(settings: Record<string, unknown>) {
 	const openai = fakeTransports(openaiTransport, "OpenAILiveTransport");
-	const codex = fakeTransports(codexTransport, "CodexLiveTransport");
+	const codex = fakeTransports(codexTransport, "LiveTransport");
 	const session = {
 		modelRegistry: {
 			authStorage: {} as AuthStorage,

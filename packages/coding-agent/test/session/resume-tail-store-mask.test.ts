@@ -1325,7 +1325,7 @@ for (const kind of MEMORY_STORES.filter(store => store.kind !== "redis")) {
 			}, 120_000);
 		}
 
-		for (const change of ["runtime cwd", "recorded cwd", "setting off", "setting on"] as const) {
+		for (const change of ["runtime cwd", "setting off", "setting on"] as const) {
 			it(`omits a record after ${change} changes its snapshot without rewriting the older lines`, async () => {
 				const dir = directory();
 				const configuration = await settings(dir);
@@ -1334,13 +1334,11 @@ for (const kind of MEMORY_STORES.filter(store => store.kind !== "redis")) {
 				const manager = await openManager(store.target, store.storage, dir, configuration);
 				const other = dir.join("other-cwd");
 				await Bun.write(path.join(other, ".omp", "secrets.yml"), plainYml(JOINED));
-				if (change === "recorded cwd") manager.setCwdWithoutRelocation(other);
 				if (change === "setting on") cfgSecretsMaskSessionStore.override(configuration, false);
 				manager.appendMessage(user("written under the previous snapshot"));
 				await manager.flush();
 				const before = SessionManager.storeMaskRecordOmissions["written-entry-epoch"];
 				if (change === "runtime cwd") manager.setCwdWithoutRelocation(other);
-				if (change === "recorded cwd") manager.adoptRecordedCwd();
 				if (change === "setting off") cfgSecretsMaskSessionStore.override(configuration, false);
 				if (change === "setting on") cfgSecretsMaskSessionStore.override(configuration, true);
 				const kept = manager.appendMessage(user("kept after the snapshot changed"));
@@ -1352,6 +1350,31 @@ for (const kind of MEMORY_STORES.filter(store => store.kind !== "redis")) {
 				await fullParity(store.target, store.storage, dir, configuration, true);
 			}, 120_000);
 		}
+
+		it("keeps a record after the recorded cwd is adopted again, whose snapshot still holds the other cwd's values", async () => {
+			const dir = directory();
+			const configuration = await settings(dir);
+			const data = await seed(dir, configuration, { record: false });
+			const store = await seededStore(kind.kind, kind.url, data.bytes);
+			const manager = await openManager(store.target, store.storage, dir, configuration);
+			const other = dir.join("other-cwd");
+			await Bun.write(path.join(other, ".omp", "secrets.yml"), plainYml(JOINED));
+			manager.setCwdWithoutRelocation(other);
+			manager.appendMessage(user(`written in the other cwd ${JOINED}`));
+			await manager.flush();
+			const before = SessionManager.storeMaskRecordOmissions["written-entry-epoch"];
+			manager.adoptRecordedCwd();
+			const kept = manager.appendMessage(user(`kept in the recorded cwd ${JOINED}`));
+			const id = manager.appendCompaction("adopted-cwd summary", undefined, kept, 100);
+			await manager.flush();
+			const stored = (await store.storage.readText(store.target))!;
+			expect(record(stored, id).resume).toBeDefined();
+			expect(SessionManager.storeMaskRecordOmissions["written-entry-epoch"]).toBe(before);
+			noRaw(stored);
+			noRawRecords(stored);
+			await manager.close();
+			await fullParity(store.target, store.storage, dir, configuration, false);
+		}, 120_000);
 
 		it("persisted moveTo masks destination storage, drops its loaded record, then writes a fresh record with full-open parity", async () => {
 			const dir = directory();

@@ -1,79 +1,25 @@
-/**
- * Contracts: speculative subagent launch for streamed batch `task` calls.
- *
- * 1. The scanner surfaces a `tasks[]` item only once its object closes —
- *    braces/quotes inside strings never close it early.
- * 2. An item's subagent starts while later items still stream; dispatch
- *    adopts the running agents instead of spawning duplicates.
- * 3. A finished call that is invalid, or whose items differ from what was
- *    launched, aborts every speculative agent.
- * 4. The host only authorizes launches under auto-allow approval with no
- *    extension lifecycle handlers.
- */
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import {
 	type AgentToolCall,
 	type AgentTool,
-	type SpeculativeOperationSink,
+	type SpeculativeLaunchAuthorizer,
 	validateAgentToolArguments,
 } from "@oh-my-pi/pi-agent-core";
-import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
+import type { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
-import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { createSpeculativeToolExecutionConfig } from "@oh-my-pi/pi-coding-agent/speculation/host";
 import { TaskTool } from "@oh-my-pi/pi-coding-agent/task";
-import { loadBundledAgents } from "@oh-my-pi/pi-coding-agent/task/agents";
-import * as discoveryModule from "@oh-my-pi/pi-coding-agent/task/discovery";
 import * as executorModule from "@oh-my-pi/pi-coding-agent/task/executor";
 import { BatchArgsScanner, type TaskLaunchSession } from "@oh-my-pi/pi-coding-agent/task/speculative-launch";
-import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
-import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
-import type { SingleResult, TaskParams } from "@oh-my-pi/pi-tui/tools/task";
+import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
+import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
+import { mockDiscovery, taskResult, taskSession, testAgent, useJobManagers } from "../helpers/Ucodingagen10";
+import { fakeSession, mockCreateAgentSession } from "../helpers/ucodingagen9";
+import type { TaskParams } from "@oh-my-pi/pi-coding-agent/task/task-details";
 
-const taskAgent: AgentDefinition = {
-	name: "task",
-	description: "General-purpose task agent",
-	systemPrompt: "You are a task agent.",
-	source: "bundled",
-};
-
-const sink: SpeculativeOperationSink = {
-	maxInFlight: 2,
-	admit: async () => undefined,
+const authorizer: SpeculativeLaunchAuthorizer = {
 	authorizeLaunch: async () => ({ allowed: true }),
-	close: () => {},
 };
-
-function createSession(manager: AsyncJobManager, extraSettings: Record<string, unknown> = {}): ToolSession {
-	return {
-		cwd: "/tmp",
-		hasUI: false,
-		settings: Settings.isolated({ "async.enabled": true, "task.batch": true, ...extraSettings }),
-		getSessionFile: () => null,
-		getSessionSpawns: () => "*",
-		getAgentId: () => null,
-		asyncJobManager: manager,
-	} as unknown as ToolSession;
-}
-
-function makeResult(id: string): SingleResult {
-	return {
-		index: 0,
-		id,
-		agent: "task",
-		agentSource: "bundled",
-		task: "task prompt",
-		assignment: "Do the thing.",
-		exitCode: 0,
-		output: `${id} output.`,
-		stderr: "",
-		truncated: false,
-		durationMs: 5,
-		tokens: 0,
-		requests: 1,
-	};
-}
 
 /** Observable lifecycle of one mocked subagent run, keyed by agent id. */
 interface SpawnEvents {
@@ -135,7 +81,6 @@ describe("BatchArgsScanner", () => {
 });
 
 describe("task speculative launch", () => {
-	const managers: AsyncJobManager[] = [];
 	const spawns = new Map<string, SpawnEvents>();
 	const startedIds = new Set<string>();
 	const spawn = (id: string): SpawnEvents => {
@@ -154,18 +99,23 @@ describe("task speculative launch", () => {
 	async function openSession(
 		extraSettings: Record<string, unknown> = {},
 	): Promise<{ tool: TaskTool; manager: AsyncJobManager; session: TaskLaunchSession }> {
-		const manager = new AsyncJobManager({ onJobComplete: () => {} });
-		managers.push(manager);
-		const tool = await TaskTool.create(createSession(manager, extraSettings));
-		const session = await tool.speculation.stream?.open({ coordinator: sink, parentToolCallId: toolCall.id });
+		const manager = createManager();
+		const tool = await TaskTool.create(
+			taskSession(
+				{ "async.enabled": true, "task.batch": true, ...extraSettings },
+				{
+					asyncJobManager: manager,
+					getAgentId: () => null,
+				},
+			),
+		);
+		const session = await tool.speculation.stream.open({ coordinator: authorizer, parentToolCallId: toolCall.id });
 		if (!session) throw new Error("expected a task launch session");
 		return { tool, manager, session: session as TaskLaunchSession };
 	}
 
 	beforeEach(() => {
-		AgentRegistry.resetGlobalForTests();
-		AgentLifecycleManager.resetGlobalForTests();
-		vi.spyOn(discoveryModule, "discoverAgents").mockResolvedValue({ agents: [taskAgent], projectAgentsDir: null });
+		mockDiscovery([testAgent()]);
 		vi.spyOn(executorModule, "runSubprocess").mockImplementation(async options => {
 			const id = options.id ?? "?";
 			const events = spawn(id);
@@ -180,19 +130,17 @@ describe("task speculative launch", () => {
 			);
 			events.started.resolve();
 			await events.release.promise;
-			return makeResult(id);
+			return taskResult(id);
 		});
 	});
 
-	afterEach(async () => {
+	afterEach(() => {
 		for (const events of spawns.values()) events.release.resolve();
 		spawns.clear();
 		startedIds.clear();
-		vi.restoreAllMocks();
-		for (const manager of managers.splice(0)) await manager.dispose({ timeoutMs: 1000 });
-		AgentLifecycleManager.resetGlobalForTests();
-		AgentRegistry.resetGlobalForTests();
 	});
+
+	const createManager = useJobManagers();
 
 	it("starts each item as it closes and dispatch adopts the running agents", async () => {
 		const { tool, manager, session } = await openSession();
@@ -235,45 +183,26 @@ describe("task speculative launch", () => {
 		expect(manager.getJob("Alpha")!.status).toBe("completed");
 	});
 
-	it("aborts launched agents when the finished call is invalid", async () => {
-		const { session } = await openSession();
-		session.update(toolCall, alphaClosed);
-		await spawn("Alpha").started.promise;
-
-		session.finalize({
-			toolCall,
-			args: {
-				context: "ctx",
-				tasks: [
-					{ name: "Alpha", task: "Do A." },
-					{ name: "alpha", task: "dup" },
-				],
-			},
-		});
-
-		await spawn("Alpha").aborted.promise;
-		expect([...startedIds]).toEqual(["Alpha"]);
-	});
-
-	it("aborts launched agents when finished items differ from what launched", async () => {
-		const { session } = await openSession();
-		session.update(toolCall, alphaClosed);
-		await spawn("Alpha").started.promise;
-
-		const changed = {
-			context: "ctx",
+	it.each([
+		{
+			label: "contains duplicate names",
 			tasks: [
-				{ name: "Alpha", agent: "task", task: "Do something else." },
-				{ name: "Beta", agent: "task", task: "Do B." },
+				{ name: "Alpha", task: "Do A." },
+				{ name: "alpha", task: "dup" },
 			],
-		};
-		expect(session.matchesFinalArgs(changed)).toBe(false);
-		session.finalize({ toolCall, args: changed });
+		},
+		{ label: "changes after launch", tasks: [{ ...args.tasks[0], task: "Do something else." }, args.tasks[1]] },
+	])("aborts started agents when the final call $label", async ({ label, tasks }) => {
+		const { session } = await openSession();
+		session.update(toolCall, alphaClosed);
+		await spawn("Alpha").started.promise;
+		const finalArgs = { ...args, tasks };
+		if (label === "changes after launch") expect(session.matchesFinalArgs(finalArgs)).toBe(false);
+		session.finalize({ toolCall, args: finalArgs });
 
 		await spawn("Alpha").aborted.promise;
 		expect([...startedIds]).toEqual(["Alpha"]);
 	});
-
 	// A duplicate is invisible in `runSubprocess` call counts read at the moment `tool.execute`
 	// returns: for an async batch it returns once the jobs are registered, before any *replacement*
 	// run has reached the mocked executor. Both signals these tests use are settled by then — a
@@ -292,9 +221,7 @@ describe("task speculative launch", () => {
 	it("adopts a speculatively launched item whose fields are only placeholders, running it once", async () => {
 		const placeholders = {
 			context: "ctx",
-			tasks: [
-				{ name: "Alpha", agent: "task", solutionSpace: "one way", task: "Do A.", model: "", sourceSession: "" },
-			],
+			tasks: [{ name: "Alpha", agent: "task", solutionSpace: "one way", task: "Do A.", model: "" }],
 		};
 		const raw = JSON.stringify(placeholders);
 		const { tool, manager, session } = await openSession();
@@ -327,7 +254,7 @@ describe("task speculative launch", () => {
 			context: "ctx",
 			tasks: [
 				{ name: "Alpha", agent: "task", solutionSpace: "one way", task: "Do A." },
-				{ name: "Beta", agent: "task", solutionSpace: "one way", task: "Do B.", model: "", sourceSession: "" },
+				{ name: "Beta", agent: "task", solutionSpace: "one way", task: "Do B.", model: "" },
 			],
 		};
 		const raw = JSON.stringify(mixed);
@@ -352,6 +279,99 @@ describe("task speculative launch", () => {
 		expect(duplicateJobs(manager, ["Alpha", "Beta"])).toEqual([]);
 		expect([...startedIds].sort()).toEqual(["Alpha", "Beta"]);
 	});
+
+	it.each([
+		{ stepsEnabled: false, work: { task: "Do B.", steps: [] } },
+		{ stepsEnabled: true, work: { task: "", steps: ["Do B."] } },
+	])("adopts a blank unadvertised work field with task.steps=$stepsEnabled", async ({ stepsEnabled, work }) => {
+		const submitted = {
+			context: "ctx",
+			tasks: [
+				{
+					name: "Alpha",
+					agent: "task",
+					solutionSpace: "one way",
+					...(stepsEnabled ? { steps: ["Do A."] } : { task: "Do A." }),
+				},
+				{ name: "Beta", agent: "task", solutionSpace: "one way", model: "", outputSchema: "  ", ...work },
+			],
+		};
+		const raw = JSON.stringify(submitted);
+		const { tool, manager, session } = await openSession({
+			"task.steps": stepsEnabled,
+			"task.structured": true,
+		});
+
+		session.update(toolCall, raw.slice(0, raw.indexOf('{"name":"Beta"') + 10));
+		await spawn("Alpha").started.promise;
+		session.update(toolCall, raw);
+		session.finalize({ toolCall, args: submitted });
+		const validated = validateAgentToolArguments(tool as unknown as AgentTool, {
+			type: "toolCall",
+			id: toolCall.id,
+			name: tool.name,
+			arguments: submitted,
+		});
+		const result = await tool.execute(toolCall.id, validated as TaskParams);
+		await spawn("Beta").started.promise;
+
+		expect(result.isError).toBeFalsy();
+		expect(result.details?.progress?.map(progress => progress.id)).toEqual(["Alpha", "Beta"]);
+		expect(duplicateJobs(manager, ["Alpha", "Beta"])).toEqual([]);
+		expect([...startedIds]).toEqual(["Alpha", "Beta"]);
+		spawn("Alpha").release.resolve();
+		spawn("Beta").release.resolve();
+		await manager.getJob("Alpha")!.promise;
+		await manager.getJob("Beta")!.promise;
+	});
+
+	it.each([
+		{ stepsEnabled: true, work: { task: "Do B.", steps: [] }, refusal: /invalid `steps`/i },
+		{ stepsEnabled: false, work: { task: "", steps: ["Do B."] }, refusal: /missing `task`/i },
+	])(
+		"does not start an item whose advertised work is blank (task.steps=$stepsEnabled)",
+		async ({ stepsEnabled, work, refusal }) => {
+			const submitted = {
+				context: "ctx",
+				tasks: [
+					{
+						name: "Alpha",
+						agent: "task",
+						solutionSpace: "one way",
+						...(stepsEnabled ? { steps: ["Do A."] } : { task: "Do A." }),
+					},
+					{ name: "Beta", agent: "task", solutionSpace: "one way", ...work },
+				],
+			};
+			const raw = JSON.stringify(submitted);
+			const { tool, manager, session } = await openSession({ "task.steps": stepsEnabled });
+
+			session.update(toolCall, raw.slice(0, raw.indexOf('{"name":"Beta"') + 10));
+			await spawn("Alpha").started.promise;
+			session.update(toolCall, raw);
+			session.finalize({ toolCall, args: submitted });
+			// Finalization discards Alpha when the raw work fields conflict. If planning instead
+			// drops the advertised field, Beta starts before dispatch can refuse the validated call.
+			// Either event settles this boundary without a delay or a test-only launch-queue API.
+			const outcome = await Promise.race([
+				spawn("Alpha").aborted.promise.then(() => "discarded"),
+				spawn("Beta").started.promise.then(() => "started"),
+			]);
+			const validated = validateAgentToolArguments(tool as unknown as AgentTool, {
+				type: "toolCall",
+				id: toolCall.id,
+				name: tool.name,
+				arguments: submitted,
+			});
+			const result = await tool.execute(toolCall.id, validated as TaskParams);
+
+			expect(result.isError).toBe(true);
+			expect(result.content.find(part => part.type === "text")?.text).toMatch(refusal);
+			expect(outcome).toBe("discarded");
+			expect([...startedIds]).toEqual(["Alpha"]);
+			expect(manager.getJob("Beta")).toBeUndefined();
+		},
+	);
 
 	// PRE-EXISTING ROUTE, pinned so a fix flips this test rather than going unnoticed. Reproduces at
 	// the inherited head `d6358699c872` with no placeholder in the call, and this change neither
@@ -462,81 +482,75 @@ describe("task speculative launch", () => {
 		expect(result.details?.progress?.map(progress => progress.id)).toEqual(["Alpha", "Beta"]);
 		expect(duplicateJobs(manager, ["Alpha", "Beta"])).toEqual([]);
 	});
+});
 
-	// Regression for the whole of `ARRAY_BLANKABLE_KEYS`, not one member of it. A key is
-	// array-blankable only if (a) a populated array there yields an actionable refusal and (b) its
-	// declared wire type admits an array, so the raw streamed arguments and the validated ones carry
-	// the same value. `sourceSession` and `taskFile` both fail (b): validation rewrites their arrays
-	// to JSON text, so the launcher drops the raw array and starts the child while dispatch keeps the
-	// string and refuses the whole call — the run is started, does work, and is discarded.
-	//
-	// Both keys are covered because fixing one and leaving the other was the actual history here:
-	// `sourceSession` was removed from the set in round 10, and a review round then measured that
-	// putting `taskFile` in left the entire branch suite green. A set whose forbidden members no test
-	// can distinguish is a set no test is guarding.
-	//
-	// Every row runs with both configurations enabled — seance advertised *and* `task.file` on — and
-	// each key needs its own: `sourceSession` is declared only where seance is advertised, `taskFile`
-	// only where `task.file` is on. Outside those, validation deletes the key rather than rewriting
-	// it, the two planners then agree, and there is no defect to catch; both were measured to be
-	// load-bearing for their own row.
-	it.each([
-		["sourceSession", "an empty array", [] as unknown],
-		["sourceSession", "an array of blanks", ["", "  "]],
-		["taskFile", "an empty array", []],
-		["taskFile", "an array of blanks", ["", "  "]],
-	] as const)("starts nothing for a streamed call whose %s is %s", async (key, _label, value) => {
-		const seance = loadBundledAgents().find(agent => agent.name === "seance");
-		if (!seance) throw new Error("Expected the bundled seance agent");
-		vi.spyOn(discoveryModule, "discoverAgents").mockResolvedValue({
-			agents: [taskAgent, seance],
-			projectAgentsDir: null,
+describe("discarded speculative launch", () => {
+	const createManager = useJobManagers();
+	beforeEach(() => mockDiscovery([testAgent()]));
+
+	// #22001: an agent aborted mid-turn because its call changed after launch
+	// has no job and no call result, so nothing ever reports it. It must end
+	// killed, not idle → parked as a resumable child that never reported back.
+	it("kills the agent it started instead of leaving it resumable", async () => {
+		const manager = createManager();
+		const tool = await TaskTool.create(
+			taskSession(
+				{ "async.enabled": true, "task.batch": true },
+				{
+					asyncJobManager: manager,
+					getAgentId: () => "Main",
+					agentRegistry: AgentRegistry.global(),
+					agentLifecycle: () => AgentLifecycleManager.global(),
+				},
+			),
+		);
+		const session = (await tool.speculation.stream.open({
+			coordinator: authorizer,
+			parentToolCallId: toolCall.id,
+		})) as TaskLaunchSession;
+
+		const reading = Promise.withResolvers<void>();
+		const aborted = Promise.withResolvers<void>();
+		const fake = fakeSession({
+			onPrompt: async child => {
+				child.say({
+					role: "assistant",
+					content: [{ type: "toolCall", id: "read-1", name: "read", arguments: { path: "src" } }],
+					stopReason: "toolUse",
+				});
+				reading.resolve();
+				await aborted.promise;
+			},
+			onAbort: () => aborted.resolve(),
+			extra: { model: { api: "anthropic-messages" } },
 		});
-		const call = {
-			context: "ctx",
-			tasks: [
-				{ name: "Alpha", agent: "task", solutionSpace: "one way", task: "Do A.", [key]: value },
-				{ name: "Beta", agent: "task", solutionSpace: "one way", task: "Do B." },
-			],
-		};
-		const raw = JSON.stringify(call);
-		// Wait on an event, not a duration. `#launch` asks `sink.authorizeLaunch` before its first
-		// await, so the spy is the earliest observable proof that a launch was scheduled — and it
-		// records the asking, so delaying the answer cannot hide it.
-		//
-		// `drained()` is what makes that honest. Two timing-based barriers were tried here and both
-		// were green for the wrong reason: a 400 ms cap, which a 650 ms authorization delay defeats
-		// while the launch still happens at 651–661 ms; and before it a 50-microtask drain, shorter
-		// still. A cap cannot prove settling whatever its margin, because the margin is a proxy for
-		// every await upstream of the start. The drain that replaced the cap was honest only while
-		// `#launch` happened to reach authorization with no macrotask in front of it — a review arm
-		// measured that inserting one `await Bun.sleep(0)` there turns both rows green. Awaiting the
-		// session's own launch queue binds this to the thing it measures rather than to that accident.
-		const authorize = vi.spyOn(sink, "authorizeLaunch");
-		const { tool, session } = await openSession({ "task.file": true });
-
-		session.update(toolCall, raw.slice(0, raw.indexOf('{"name":"Beta"') + 10));
-		await session.drained();
-		expect(authorize).not.toHaveBeenCalled();
-		expect([...startedIds]).toEqual([]);
-
-		session.finalize({ toolCall, args: call });
-		const validated = validateAgentToolArguments(tool as unknown as AgentTool, {
-			type: "toolCall",
-			id: toolCall.id,
-			name: tool.name,
-			arguments: call,
+		mockCreateAgentSession(() => {
+			AgentRegistry.global().register({
+				id: "Alpha",
+				displayName: "Alpha",
+				kind: "sub",
+				parentId: "Main",
+				session: fake.session,
+				status: "running",
+			});
+			return fake.session;
 		});
-		const result = await tool.execute(toolCall.id, validated as TaskParams);
+		const killed = Promise.withResolvers<void>();
+		AgentRegistry.global().onChange(event => {
+			if (event.ref.id === "Alpha" && event.ref.status === "aborted") killed.resolve();
+		});
 
-		// Dispatch refuses the call. `startedIds` is deliberately not re-asserted here, and the reason
-		// is not that the run was discarded — nothing removes an id from that set. It is that
-		// `startedIds` is written by the `runSubprocess` mock, which the launch chain does not await:
-		// `launcher.start` resolves before the executor runs, so no `startedIds` line in this test can
-		// red under the revert without a wait, and a wait is the thing this test exists to avoid.
-		// `authorize` is the observable. The line above it is kept only as a cheap guard against a
-		// launcher that reaches the executor synchronously.
-		expect(result.isError).toBe(true);
+		session.update(toolCall, alphaClosed);
+		await reading.promise;
+		session.finalize({
+			toolCall,
+			args: { ...args, tasks: [{ ...args.tasks[0], task: "Do something else." }, args.tasks[1]] },
+		});
+		await killed.promise;
+
+		expect(AgentRegistry.global().get("Alpha")?.session).toBeFalsy();
+		expect(AgentLifecycleManager.global().has("Alpha")).toBe(false);
+		expect(fake.disposes).toBe(1);
 	});
 });
 
@@ -554,7 +568,7 @@ describe("speculative launch authorization", () => {
 			};
 			return createSpeculativeToolExecutionConfig(settings, session, {
 				hasHandlers: event => handlers && event === "tool_call",
-			}).host?.authorizeLaunch?.(launch);
+			}).host?.authorizeLaunch(launch);
 		};
 
 		expect(await authorize("yolo", false)).toMatchObject({ allowed: true });

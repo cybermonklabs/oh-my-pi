@@ -24,15 +24,13 @@
  *   its lanes from main's, so every thread shares one state per account.
  */
 import { AuthStorage, type SessionRestrictionLease, type UsageProvider } from "@oh-my-pi/pi-ai";
-import {
-	AuthBrokerError,
-	AuthBrokerRemovalNotRecordedError,
-	AuthBrokerStreamUnsupportedError,
-} from "@oh-my-pi/pi-ai/auth-broker";
+import { AuthBrokerRemovalNotRecordedError } from "@oh-my-pi/pi-ai/auth-broker/remote-store";
 import { getBundledProviders } from "@oh-my-pi/pi-catalog/models";
 import {
 	AccountPoolUnavailableError,
 	ApiKeyRequiredError,
+	AuthBrokerError,
+	AuthBrokerStreamUnsupportedError,
 	ConfigurationError,
 	LoginCancelledError,
 	MissingApiKeyError,
@@ -162,6 +160,7 @@ function usageProviderView(provider: UsageProvider): UsageProvider {
 		validatesCredentials: provider.validatesCredentials,
 		retainLastGoodOnFailure: provider.retainLastGoodOnFailure,
 		failureBackoffMs: provider.failureBackoffMs,
+		usesRequestKey: provider.usesRequestKey,
 		fetchUsage: (params, ctx) => provider.fetchUsage(params, ctx),
 	};
 	const parse = provider.parseRateLimitHeaders;
@@ -177,6 +176,7 @@ function usageProviderView(provider: UsageProvider): UsageProvider {
 function providerAvailability(storage: AuthStorage, provider: string): ProviderAuthAvailability {
 	return {
 		source: storage.keys.source(provider),
+		currentSourceKind: storage.keys.currentSource(provider)?.kind,
 		keyless: storage.keys.keyless(provider),
 		oauth: storage.credentials.hasOAuth(provider),
 	};
@@ -217,6 +217,8 @@ function serveAuthStorage(state: PeerAuthState): RpcServe<AuthStorage, AuthStora
 		"credentials.remove": (storage, provider) => storage.credentials.remove(provider),
 		"credentials.removeById": (storage, provider, id) => storage.credentials.removeById(provider, id),
 		"credentials.disable": (storage, id, cause) => storage.credentials.disable(id, cause),
+		"credentials.disableIfWireMatches": (storage, id, expectedWireData, cause) =>
+			storage.credentials.disableIfWireMatches(id, expectedWireData, cause),
 		"credentials.listDisabled": (storage, provider, signal) => storage.credentials.listDisabled(provider, signal),
 		"credentials.snapshot": storage => storage.credentials.snapshot(),
 
@@ -246,6 +248,7 @@ function serveAuthStorage(state: PeerAuthState): RpcServe<AuthStorage, AuthStora
 		"oauth.identity": (storage, provider, sessionId) => storage.oauth.identity(provider, sessionId),
 		"oauth.policy": (storage, provider, identity) => storage.oauth.policy(provider, identity),
 		"oauth.refresh": (storage, id, signal, options) => storage.oauth.refresh(id, signal, options),
+		"oauth.signOut": (storage, provider, id, options) => storage.oauth.signOut(provider, id, options),
 
 		"sessions.pin": (storage, provider, sessionId, credentialId, options) =>
 			storage.sessions.pin(provider, sessionId, credentialId, options),
@@ -295,11 +298,15 @@ function serveAuthStorage(state: PeerAuthState): RpcServe<AuthStorage, AuthStora
 			const usageProvider = storage.usage.providerFor(provider);
 			return usageProvider ? usageProviderView(usageProvider) : undefined;
 		},
+		"usage.authRejection": (storage, provider, credentialId) => storage.usage.authRejection(provider, credentialId),
 		"usage.reportingModelIds": (storage, provider, modelIds, reports) =>
 			storage.usage.reportingModelIds(provider, modelIds, reports),
 		"usage.setProvider": (storage, provider, usageProvider, apiKey) =>
 			storage.usage.setProvider(provider, usageProvider, apiKey),
+		"usage.setRefreshInterval": (storage, intervalMs) => storage.usage.setRefreshInterval(intervalMs),
 		"usage.removeProvider": (storage, provider) => storage.usage.removeProvider(provider),
+		"usage.replaceConfiguredProviders": (storage, providers) =>
+			storage.usage.replaceConfiguredProviders(new Map(providers)),
 
 		"health.model": (storage, provider, options) => storage.health.model(provider, options),
 		"health.check": (storage, options) => {
@@ -308,9 +315,15 @@ function serveAuthStorage(state: PeerAuthState): RpcServe<AuthStorage, AuthStora
 			return storage.health.check({ ...rest, baseUrlResolver: tableResolver(baseUrls) });
 		},
 
+		"limits.credentialBlocks": (storage, provider, sessionId, modelId) =>
+			storage.limits.credentialBlocks(provider, sessionId, modelId),
 		"limits.markReached": (storage, provider, sessionId, options) =>
 			storage.limits.markReached(provider, sessionId, options),
 		"limits.rotate": (storage, provider, sessionId, options) => storage.limits.rotate(provider, sessionId, options),
+		"limits.markServiceTierUnavailable": (storage, provider, options) =>
+			storage.limits.markServiceTierUnavailable(provider, options),
+		"limits.rearmServiceTier": (storage, provider, serviceTier, modelId) =>
+			storage.limits.rearmServiceTier(provider, serviceTier, modelId),
 		"limits.invalidateMatching": (storage, provider, apiKey, options) =>
 			storage.limits.invalidateMatching(provider, apiKey, options),
 
@@ -363,18 +376,18 @@ function serveModelRegistry(state: PeerAuthState): RpcServe<ModelRegistry, Model
 	return {
 		mirror: (registry, listener) => {
 			const { snapshot, unsubscribe } = registry.subscribeMirror(batch =>
-				settleQuietly(listener(toWireMirrorBatch(batch))),
+				settleQuietly(listener(toWireMirrorBatch(batch, registry))),
 			);
 			trackWorkerSubscription(state.subscriptions, unsubscribe);
 			return {
 				...registry.mirrorInputs(),
 				authStorage: registry.authStorage,
-				snapshot: toWireMirrorBatch(snapshot),
+				snapshot: toWireMirrorBatch(snapshot, registry),
 			};
 		},
 		invalidateCommandConfigs: (registry, provider) => registry.invalidateCommandConfigs(provider),
-		suppressSelector: (registry, selector, untilMs, cause, walkOnly) =>
-			registry.suppressSelector(selector, untilMs, cause, walkOnly),
+		suppressSelector: (registry, selector, untilMs, cause, walkOnly, rateLimited) =>
+			registry.suppressSelector(selector, untilMs, cause, walkOnly, rateLimited),
 		clearSuppressedSelectors: registry => registry.clearSuppressedSelectors(),
 		commandKeyRetryAfterMs: (registry, provider) => registry.commandKeyRetryAfterMs(provider),
 		refresh: (registry, strategy, options) => registry.refresh(strategy, options),
@@ -383,7 +396,8 @@ function serveModelRegistry(state: PeerAuthState): RpcServe<ModelRegistry, Model
 		refreshDiscoverableProviders: (registry, providerIds, strategy) =>
 			registry.refreshDiscoverableProviders(providerIds, strategy),
 		refreshRuntimeProviders: (registry, strategy) => registry.refreshRuntimeProviders(strategy),
-		hydrateCredentialScopedModelCaches: registry => registry.hydrateCredentialScopedModelCaches(),
+		hydrateCredentialScopedModelCaches: (registry, providers) =>
+			registry.hydrateCredentialScopedModelCaches(providers === undefined ? undefined : new Set(providers)),
 		reapplyModelPolicies: registry => registry.reapplyModelPolicies(),
 		refreshInBackground: (registry, strategy) => registry.refreshInBackground(strategy),
 		isBackgroundRefreshPending: registry => registry.isBackgroundRefreshPending(),

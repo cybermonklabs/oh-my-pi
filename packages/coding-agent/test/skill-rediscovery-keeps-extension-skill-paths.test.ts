@@ -103,8 +103,6 @@ describe("skill rediscovery keeps the skill folders resources_discover returned"
 			settings: Settings.isolated({
 				"compaction.enabled": false,
 				"skills.enabled": true,
-				"skills.enableCodexUser": false,
-				"skills.enableClaudeUser": false,
 				"skills.enableClaudeProject": false,
 			}),
 			modelRegistry,

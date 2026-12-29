@@ -1,6 +1,6 @@
 /**
- * The rows of LINUX-2309's `c-member-tests` for the fifth review of the member (756d44ac, comment
- * f540e584), one for each of its 22 findings, each named after it (`round 5, finding N (...)`). The design
+ * Model-route regression tests (round 5), one for each of its 22 findings, each named after it
+ * (`round 5, finding N (...)`). The design
  * that replaced that member removes most of them by construction: the requested model and the serving
  * route are two fields, one choice at each run's start writes the route (for a session, its advisor, a
  * task subagent and the side requests), one record site cools a failed route after the same-model retry
@@ -16,7 +16,7 @@ import { parseModelPattern } from "@oh-my-pi/pi-coding-agent/config/model-resolv
 import type { ExtensionFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { modelSupportsEffortCeiling } from "@oh-my-pi/pi-tui/thinking";
+import { modelSupportsEffortCeiling } from "@oh-my-pi/pi-coding-agent/thinking/levels";
 import { TempDir, withTimeout } from "@oh-my-pi/pi-utils";
 import {
 	advisorBatch,
@@ -85,7 +85,7 @@ async function afterSolFailed() {
 	return { ...session, cooldownEnd };
 }
 
-describe("c-member-tests rows: review round 5 of the member (756d44ac, f540e584)", () => {
+describe("model-route rows: review round 5", () => {
 	it("round 5, finding 1 (keep the later deadline on the owning thread): of two records of one route reaching the owner, an hour and then a worker's five minutes that crossed an older owner broadcast, the hour stands and no run goes to the route before it", async () => {
 		const thread = joinWorker(rows, rows.registry);
 		const hourLater = Date.now() + HOUR_MS;
@@ -222,13 +222,18 @@ describe("c-member-tests rows: review round 5 of the member (756d44ac, f540e584)
 		const customBefore = live.messages.filter(message => message.role === "custom").length;
 
 		await live.queueLaunchCompletion({
-			event: "daemon-completed",
+			ev: "completed",
 			completionId: "idle-completion",
 			owner,
-			daemon: {
-				name: "route-rows-worker",
+			unit: {
 				id: "daemon-id",
+				kind: "proc",
+				scope: { kind: "session", id: owner },
+				key: "route-rows-worker",
+				label: "route-rows-worker",
+				generation: "1",
 				state: "exited",
+				pids: [],
 				createdAt: 1,
 				startedAt: 1,
 				exitedAt: 2,
@@ -236,8 +241,9 @@ describe("c-member-tests rows: review round 5 of the member (756d44ac, f540e584)
 				restartCount: 0,
 				outputBytes: 0,
 				owner,
-				persist: false,
-				detached: false,
+				leases: 0,
+				policy: { hold: "leases", idleMs: 0, onIdle: "stop", restart: "no", survive: "none" },
+				supervised: true,
 			},
 		});
 		await live.waitForIdle();

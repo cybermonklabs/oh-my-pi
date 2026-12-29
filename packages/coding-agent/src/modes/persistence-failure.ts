@@ -1,7 +1,8 @@
 import { sanitizeText } from "@oh-my-pi/pi-utils";
-import { replaceTabs, shortenPath, TRUNCATE_LENGTHS, truncateToWidth } from "@oh-my-pi/pi-tui/render/render-utils";
+import { replaceTabs, truncateToWidth } from "../utils/text-width";
+import { shortenPath, TRUNCATE_LENGTHS } from "../utils/render-utils";
 import type { SessionContinuation } from "../session/session-listing";
-import type { SessionPersistenceNotice } from "../session/session-manager";
+import type { SessionStorageNotice } from "../session/session-manager";
 
 /**
  * First-failure notice. The store keeps the unlanded entries in memory and
@@ -26,24 +27,49 @@ export function formatPersistenceDurabilityFailure(message: string): string {
 }
 
 /**
- * A {@link SessionPersistenceNotice}: saving continues, so this claims no
- * failure. Not truncated, because the notice names the session files the user
- * may need to find.
+ * Write one persistence diagnostic line to stderr and resolve once it is handed off: `process.stderr.write` is
+ * fire-and-forget, so a line buffered behind a backpressured pipe would otherwise be lost when the process exits.
+ * Rejects when the write itself throws (EPIPE).
  */
-export function formatPersistenceNotice(notice: SessionPersistenceNotice): string {
-	const from = shortenPath(notice.from);
-	const to = shortenPath(notice.to);
+export async function writeStderrLineFlushed(line: string): Promise<void> {
+	if (process.stderr.write(`${line}\n`)) return;
+	const { promise, resolve } = Promise.withResolvers<void>();
+	// A closed stream never emits `drain`; resolve on error/close too so an undeliverable line cannot strand the caller.
+	const settle = (): void => {
+		process.stderr.off("drain", settle);
+		process.stderr.off("error", settle);
+		process.stderr.off("close", settle);
+		resolve();
+	};
+	process.stderr.on("drain", settle);
+	process.stderr.on("error", settle);
+	process.stderr.on("close", settle);
+	await promise;
+}
+
+/**
+ * A {@link SessionStorageNotice} describes a usable transcript, not a failed
+ * transcript write. Not truncated, because it names files and recovery commands
+ * the user may need.
+ */
+export function formatPersistenceNotice(notice: SessionStorageNotice): string {
 	let message: string;
-	switch (notice.reason) {
-		case "open-elsewhere":
-			message = `Session ${from} is open for writing in another omp process, so this session now saves to ${to} instead of mixing its entries into that file.`;
-			break;
-		case "replaced":
-			message = `Session ${from} changed on disk and no longer reads as this session; it is left untouched and this session now saves to ${to}.`;
-			break;
-		case "contested":
-			message = `Another program kept writing to session ${from}; it is left to that writer and this session now saves to ${to}.`;
-			break;
+	if (notice.reason === "archive-recovery") {
+		message = `Session ${shortenPath(notice.sessionFile)} is open, but these archived artifacts are not restored: ${notice.unrestoredArtifacts.map(file => shortenPath(file)).join(", ")}. Could not restore ${notice.notRestored.join("; ")}. The archive sources are kept. Retry with \`${notice.restoreCommand}\`.`;
+	} else {
+		const from = shortenPath(notice.from);
+		const to = shortenPath(notice.to);
+		switch (notice.reason) {
+			case "open-elsewhere":
+				message = `Session ${from} is open for writing in another omp process, so this session now saves to ${to} instead of mixing its entries into that file.`;
+				break;
+			case "replaced":
+				message = `Session ${from} changed on disk and no longer reads as this session; it is left untouched and this session now saves to ${to}.`;
+				break;
+			case "contested":
+				message = `Another program kept writing to session ${from}; it is left to that writer and this session now saves to ${to}.`;
+				break;
+		}
 	}
 	return replaceTabs(sanitizeText(message)).replace(/[\r\n]+/g, " ");
 }
@@ -67,5 +93,15 @@ export function formatSessionContinuationNotice(continuation: SessionContinuatio
 	} else {
 		message = `Session ${from} went on in ${to}; resuming ${to}.`;
 	}
+	return replaceTabs(sanitizeText(message)).replace(/[\r\n]+/g, " ");
+}
+
+/**
+ * Resume of a newer copy stored elsewhere (another machine's sessions root, another project's directory) whose
+ * recorded directory does not exist on this machine: the copy opens with the launch directory `cwd` as its directory,
+ * and is not moved.
+ */
+export function formatResumedInLaunchDirectoryNotice(sessionFile: string, recordedCwd: string, cwd: string): string {
+	const message = `Session ${shortenPath(sessionFile)} last ran in ${shortenPath(recordedCwd)}, which does not exist here; resuming it in ${shortenPath(cwd)}.`;
 	return replaceTabs(sanitizeText(message)).replace(/[\r\n]+/g, " ");
 }

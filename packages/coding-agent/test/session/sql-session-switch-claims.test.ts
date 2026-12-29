@@ -7,6 +7,7 @@
  */
 import { describe, expect, it } from "bun:test";
 import * as path from "node:path";
+import { parseSessionContent } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { SessionManager, type SessionPersistenceNotice } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import type { SessionAcquireOptions, SessionStorageWriter } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import type { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
@@ -576,6 +577,109 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 			}).toEqual({ id: targetId, notices: [], leftFree: true, inLeft: true, inTarget: false });
 		}, 60_000);
 
+		it("lands a write under the outgoing detached SQL claim while a transactional switch loads", async () => {
+			await using db = await openLeaseDb(adapter, url ?? "");
+			const base = await db.open({ lease: STILL });
+			const ownId = Bun.randomUUIDv7();
+			const own = fileOf(db, ownId);
+			const targetId = Bun.randomUUIDv7();
+			const target = fileOf(db, targetId);
+			await base.writeText(own, transcript(ownId, "the session it leaves"));
+			await base.writeText(target, transcript(targetId, "the session it switches to"));
+			await base.drain();
+			const gate = Promise.withResolvers<void>();
+			const live: { manager?: SessionManager } = {};
+			const store = slowLoad(base, target, gate.promise, () => {
+				live.manager?.appendMessage({ role: "user", content: "written during the load", timestamp: Date.now() });
+				void live.manager?.flush().finally(() => gate.resolve());
+			});
+			const manager = await SessionManager.open(own, path.dirname(own), store, { suppressBreadcrumb: true });
+			live.manager = manager;
+			await manager.claimOpenedSession();
+			const notices: SessionPersistenceNotice[] = [];
+			manager.onPersistenceNotice(notice => notices.push(notice));
+			try {
+				expect(await Bun.file(own).exists()).toBe(false);
+				const previousClaim = manager.takeSessionClaim();
+				await manager.setSessionFile(target, { claim: { waitMs: 0 } });
+				manager.commitSessionClaim(previousClaim);
+				await manager.flush();
+
+				expect({
+					id: manager.getSessionId(),
+					notices,
+					inLeft: ((await db.row(own))?.content ?? "").includes("written during the load"),
+					inTarget: ((await db.row(target))?.content ?? "").includes("written during the load"),
+				}).toEqual({ id: targetId, notices: [], inLeft: true, inTarget: false });
+			} finally {
+				await manager.close();
+			}
+			await using other = await LeaseProcess.start(
+				{ dsn: db.dsn, table: db.table, leaseTable: db.leaseTable, lease: STILL },
+				db.dir.join("other"),
+			);
+			expect((await other.run({ op: "claim", sessionId: ownId, path: own })).held).toBe(true);
+		}, 60_000);
+
+		it("keeps the outgoing claim through the load and late-write drain until a switch settles", async () => {
+			await using db = await openLeaseDb(adapter, url ?? "");
+			const base = await db.open({ lease: STILL });
+			const ownId = Bun.randomUUIDv7();
+			const own = fileOf(db, ownId);
+			const targetId = Bun.randomUUIDv7();
+			const target = fileOf(db, targetId);
+			await base.writeText(own, transcript(ownId, "the session it leaves"));
+			await base.writeText(target, transcript(targetId, "the session it switches to"));
+			await base.drain();
+			await using other = await LeaseProcess.start(
+				{ dsn: db.dsn, table: db.table, leaseTable: db.leaseTable, lease: STILL },
+				db.dir.join("other"),
+			);
+			const gate = Promise.withResolvers<void>();
+			const loadAsked = Promise.withResolvers<void>();
+			const store = slowLoad(base, target, gate.promise, () => loadAsked.resolve());
+			const manager = await SessionManager.open(own, path.dirname(own), store, { suppressBreadcrumb: true });
+			await manager.claimOpenedSession();
+			const notices: SessionPersistenceNotice[] = [];
+			manager.onPersistenceNotice(notice => notices.push(notice));
+			const mark = manager.getLeftSessionsMark();
+			const switching = manager.setSessionFile(target, { claim: { waitMs: 0 } });
+			let settled = false;
+			void switching.then(
+				() => {
+					settled = true;
+				},
+				() => {
+					settled = true;
+				},
+			);
+			try {
+				await loadAsked.promise;
+				expect((await other.run({ op: "claim", sessionId: ownId, path: own })).held).toBe(false);
+				manager.appendMessage({ role: "user", content: "written during the load", timestamp: Date.now() });
+				await manager.flush();
+				expect((await other.run({ op: "claim", sessionId: ownId, path: own })).held).toBe(false);
+				expect(settled).toBe(false);
+
+				gate.resolve();
+				await switching;
+				await manager.flush();
+				expect({
+					settled,
+					id: manager.getSessionId(),
+					notices,
+					left: manager.getLeftSessions(mark).map(entry => entry.file),
+					inLeft: ((await db.row(own))?.content ?? "").includes("written during the load"),
+					inTarget: ((await db.row(target))?.content ?? "").includes("written during the load"),
+				}).toEqual({ settled: true, id: targetId, notices: [], left: [own], inLeft: true, inTarget: false });
+				expect((await other.run({ op: "claim", sessionId: ownId, path: own })).held).toBe(true);
+			} finally {
+				gate.resolve();
+				await switching.catch(() => undefined);
+				await manager.close();
+			}
+		}, 60_000);
+
 		it("records the sibling a write made while a switch loaded its target moved to, when another process took the session left", async () => {
 			// If this regresses, the write in the gap finds the session left held by another process and moves it to a
 			// sibling, but the switch records only what it read before the load: the sibling, which holds the write, is
@@ -595,11 +699,24 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 			);
 			const gate = Promise.withResolvers<void>();
 			const live: { manager?: SessionManager } = {};
+			let takeover: Promise<boolean> | undefined;
 			const store = slowLoad(base, target, gate.promise, () => {
-				// The switch gave the session's claim up at its drain; another process takes it, then a write lands.
-				void other.run({ op: "claim", sessionId: ownId, path: own }).then(() => {
-					live.manager?.appendMessage({ role: "user", content: "written during the load", timestamp: Date.now() });
-				});
+				if (takeover) return;
+				// Force a real lease release in this fixture, not the obsolete drain gap.
+				takeover = (async () => {
+					const current = live.manager;
+					if (!current) throw new Error("Expected the outgoing session manager");
+					current.giveUpSessionClaim(ownId);
+					await base.drain();
+					const held = (await other.run({ op: "claim", sessionId: ownId, path: own })).held === true;
+					if (held) {
+						current.appendMessage({ role: "user", content: "written during the load", timestamp: Date.now() });
+					} else {
+						gate.resolve();
+					}
+					return held;
+				})();
+				void takeover.catch(() => gate.resolve());
 			});
 			const manager = await SessionManager.open(own, path.dirname(own), store, { suppressBreadcrumb: true });
 			live.manager = manager;
@@ -623,6 +740,7 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 				left: manager.getLeftSessions(mark).map(entry => entry.file),
 			};
 			await manager.close();
+			expect(await takeover).toBe(true);
 			expect({
 				...before,
 				inSibling: ((await db.row(sibling))?.content ?? "").includes("written during the load"),
@@ -1000,6 +1118,280 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 				}),
 			}).toEqual({ releasedWithInFlight: [], unclosed: 0, misplaced: [] });
 		}, 60_000);
+
+		it("frees the claim of the session left only once a write made while the switch waits for an earlier one is confirmed", async () => {
+			// The store confirms the first write, made while the target loads, only after the second one was made: the
+			// switch then waits for the first one's confirmation, and the second one's comes later still.
+			await using db = await openLeaseDb(adapter, url ?? "");
+			const base = await db.open({ lease: STILL });
+			const ownId = Bun.randomUUIDv7();
+			const own = fileOf(db, ownId);
+			const targetId = Bun.randomUUIDv7();
+			const target = fileOf(db, targetId);
+			await base.writeText(own, transcript(ownId, "the session it leaves"));
+			await base.writeText(target, transcript(targetId, "the session it switches to"));
+			await base.drain();
+			const live: { manager?: SessionManager } = {};
+			const write = (content: string) => live.manager?.appendMessage({ role: "user", content, timestamp: 2 });
+			const first = Promise.withResolvers<void>();
+			const second = Promise.withResolvers<void>();
+			const held = [first.promise, second.promise];
+			let targetRead = false;
+			let secondWritten = false;
+			let inFlight = 0;
+			const inFlightAtRelease: number[] = [];
+			const watchRelease = (release: (() => void) | null): (() => void) | null =>
+				release &&
+				(() => {
+					if (secondWritten) inFlightAtRelease.push(inFlight);
+					release();
+				});
+			const store = new Proxy(base, {
+				get(t, property) {
+					const value: unknown = Reflect.get(t, property, t);
+					if (typeof value !== "function") return value;
+					if (property === "readText") {
+						return (readPath: string, ...rest: unknown[]) => {
+							if (live.manager && !targetRead && path.resolve(readPath) === path.resolve(target)) {
+								targetRead = true;
+								write("first");
+							}
+							return value.call(t, readPath, ...rest);
+						};
+					}
+					if (property === "drain") {
+						return async (...args: unknown[]) => {
+							await value.apply(t, args);
+							if (!targetRead || secondWritten) return;
+							secondWritten = true;
+							// By then the switch waits for the first write's confirmation, all that is left to wait for.
+							setImmediate(() => {
+								write("second");
+								first.resolve();
+							});
+						};
+					}
+					if (property === "claimSession") {
+						return (sessionId: string, ...rest: unknown[]) => {
+							const release = value.call(t, sessionId, ...rest) as (() => void) | null;
+							return sessionId === ownId ? watchRelease(release) : release;
+						};
+					}
+					if (property === "acquireSessionClaim") {
+						return async (sessionId: string, ...rest: unknown[]) => {
+							const release = (await value.call(t, sessionId, ...rest)) as (() => void) | null;
+							return sessionId === ownId ? watchRelease(release) : release;
+						};
+					}
+					if (property === "openWriter") {
+						return (writerPath: string, ...rest: unknown[]) => {
+							const writer = value.call(t, writerPath, ...rest) as SessionStorageWriter;
+							if (path.resolve(writerPath) !== path.resolve(own)) return writer;
+							return new Proxy(writer, {
+								get(w, key) {
+									const member: unknown = Reflect.get(w, key, w);
+									if (typeof member !== "function") return member;
+									if (key === "append" || key === "flush") {
+										return async (...args: unknown[]) => {
+											const confirmed = targetRead ? held.shift() : undefined;
+											inFlight++;
+											try {
+												await member.apply(w, args);
+												await confirmed;
+											} finally {
+												inFlight--;
+											}
+										};
+									}
+									if (key !== "close") return member.bind(w);
+									return () => {
+										// The switch closes the writer of the second write whether or not it waits for it.
+										if (held.length === 0) second.resolve();
+										return member.call(w);
+									};
+								},
+							});
+						};
+					}
+					return value.bind(t);
+				},
+			}) as SqlSessionStorage;
+			const manager = await SessionManager.open(own, path.dirname(own), store, { suppressBreadcrumb: true });
+			live.manager = manager;
+			await manager.claimOpenedSession();
+
+			await manager.setSessionFile(target, { claim: { waitMs: 0 } });
+			await manager.close();
+
+			expect(inFlightAtRelease).toEqual([0]);
+			const [left, adopted] = await Promise.all(
+				[own, target].map(async file => (await db.row(file))?.content ?? ""),
+			);
+			expect([left, adopted].map(text => [text?.includes('"first"'), text?.includes('"second"')])).toEqual([
+				[true, true],
+				[false, false],
+			]);
+		}, 60_000);
+
+		it("keeps a write during the final storage drain in the old file and the next write only in the adopted file", async () => {
+			await using db = await openLeaseDb(adapter, url ?? "");
+			const base = await db.open({ lease: STILL });
+			const ownId = Bun.randomUUIDv7();
+			const own = fileOf(db, ownId);
+			const targetId = Bun.randomUUIDv7();
+			const target = fileOf(db, targetId);
+			await base.writeText(own, transcript(ownId, "old conversation"));
+			await base.writeText(target, transcript(targetId, "new conversation"));
+			await base.drain();
+			const before = await db.paths();
+			const reached = Promise.withResolvers<void>();
+			const resume = Promise.withResolvers<void>();
+			let targetRead = false;
+			let gated = false;
+			const store = new Proxy(base, {
+				get(t, property) {
+					const value: unknown = Reflect.get(t, property, t);
+					if (typeof value !== "function") return value;
+					if (property === "readText") {
+						return (readPath: string, ...rest: unknown[]) => {
+							if (path.resolve(readPath) === path.resolve(target)) targetRead = true;
+							return value.call(t, readPath, ...rest);
+						};
+					}
+					if (property === "drain") {
+						return async () => {
+							await value.call(t);
+							if (!targetRead || gated) return;
+							gated = true;
+							reached.resolve();
+							await resume.promise;
+						};
+					}
+					return value.bind(t);
+				},
+			}) as SqlSessionStorage;
+			const manager = await SessionManager.open(own, path.dirname(own), store, { suppressBreadcrumb: true });
+			await manager.claimOpenedSession();
+			const during = { role: "user" as const, content: "during final storage drain", timestamp: 2 };
+			const after = { role: "user" as const, content: "after adoption", timestamp: 3 };
+			const switching = manager.setSessionFile(target, { claim: { waitMs: 0 } });
+			try {
+				await reached.promise;
+				expect({ id: manager.getSessionId(), file: manager.getSessionFile() }).toEqual({ id: ownId, file: own });
+				manager.appendMessage(during);
+				resume.resolve();
+				await switching;
+				expect({ id: manager.getSessionId(), file: manager.getSessionFile() }).toEqual({
+					id: targetId,
+					file: target,
+				});
+				manager.appendMessage(after);
+				await manager.flush();
+			} finally {
+				resume.resolve();
+				await switching.catch(() => {});
+				await manager.close();
+			}
+			const messages = await Promise.all(
+				[own, target].map(async file =>
+					parseSessionContent((await db.row(file))?.content ?? "").entries.flatMap(entry =>
+						entry.type === "message" ? [entry.message] : [],
+					),
+				),
+			);
+			expect(messages).toEqual([
+				[{ role: "user", content: "old conversation", timestamp: 1 }, during],
+				[{ role: "user", content: "new conversation", timestamp: 1 }, after],
+			]);
+			expect(await db.paths()).toEqual(before);
+		}, 60_000);
+
+		for (const when of ["before borrowing", "during the borrowed load"] as const) {
+			it(`refuses an earlier-session append when the store reports its detached lease lost ${when}`, async () => {
+				await using db = await openLeaseDb(adapter, url ?? "");
+				const base = await db.open({ lease: STILL });
+				const ownId = Bun.randomUUIDv7();
+				const own = fileOf(db, ownId);
+				const targetId = Bun.randomUUIDv7();
+				const target = fileOf(db, targetId);
+				await base.writeText(own, transcript(ownId, "the session left"));
+				await base.writeText(target, transcript(targetId, "the current session"));
+				await base.drain();
+				const before = await db.row(own);
+				const paths = await db.paths();
+				let lost = false;
+				let loading = false;
+				let readAsked = false;
+				let onLost: (() => void) | undefined;
+				const readReached = Promise.withResolvers<void>();
+				const resumeRead = Promise.withResolvers<void>();
+				const store = new Proxy(base, {
+					get(t, property) {
+						const value: unknown = Reflect.get(t, property, t);
+						if (typeof value !== "function") return value;
+						if (property === "sessionClaimLost") {
+							return (id: string) => (id === ownId && lost) || value.call(t, id);
+						}
+						if (property === "acquireSessionClaim") {
+							return (id: string, file: string, options?: SessionAcquireOptions) => {
+								if (id === ownId) onLost = options?.onLost;
+								return value.call(t, id, file, options);
+							};
+						}
+						if (property === "readText") {
+							return async (file: string, ...rest: unknown[]) => {
+								if (loading && path.resolve(file) === path.resolve(own)) {
+									readAsked = true;
+									readReached.resolve();
+									await resumeRead.promise;
+								}
+								return value.call(t, file, ...rest);
+							};
+						}
+						return value.bind(t);
+					},
+				}) as SqlSessionStorage;
+				const manager = await SessionManager.open(own, path.dirname(own), store, { suppressBreadcrumb: true });
+				await manager.claimOpenedSession();
+				const claim = manager.takeSessionClaim();
+				await manager.setSessionFile(target, { claim: { waitMs: 0 } });
+				if (!onLost) throw new Error("Expected the outgoing lease's loss callback");
+				loading = true;
+				if (when === "before borrowing") {
+					lost = true;
+					onLost();
+				}
+				const appending = manager.appendCustomEntriesToSession(ownId, own, RECORDS);
+				try {
+					if (when === "during the borrowed load") {
+						await readReached.promise;
+						lost = true;
+						onLost();
+						resumeRead.resolve();
+					}
+					expect(await appending).toBe("refused");
+					await store.drain();
+					expect({
+						readAsked,
+						id: manager.getSessionId(),
+						file: manager.getSessionFile(),
+						unchanged: Bun.deepEquals(await db.row(own), before),
+						paths: await db.paths(),
+					}).toEqual({
+						readAsked: when === "during the borrowed load",
+						id: targetId,
+						file: target,
+						unchanged: true,
+						paths,
+					});
+				} finally {
+					resumeRead.resolve();
+					await appending.catch(() => {});
+					manager.commitSessionClaim(claim);
+					await manager.close();
+				}
+			}, 60_000);
+		}
 
 		it("lets the follow of a first adoption not fork a transcript a switch came back to under its claim", async () => {
 			// If this regresses, the follow the first adoption started outlives a switch away and back: once the

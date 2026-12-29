@@ -2,7 +2,7 @@ import * as AIError from "../error";
 import { getEnvApiKey } from "../env-api-key";
 import type { Context, Model, StreamFunction } from "../types";
 import type { AssistantMessageEventStream } from "../utils/event-stream";
-import { applyInferenceHeaders, conversationSessionId } from "./inference-headers";
+import { applyInferenceHeaders } from "./inference-headers";
 import {
 	buildGoogleGenerateContentParams,
 	type GoogleGenAIRequestPlan,
@@ -29,6 +29,7 @@ export const streamGoogle: StreamFunction<"google-generative-ai"> = (
 
 	return streamGoogleGenAI({
 		model,
+		context,
 		options,
 		api: "google-generative-ai",
 		prepare: (): GoogleGenAIRequestPlan => {
@@ -47,7 +48,8 @@ export const streamGoogle: StreamFunction<"google-generative-ai"> = (
 				provider: model.provider,
 				providerType: model.providerType,
 				protocol: "google",
-				sessionId: conversationSessionId(options) ?? options?.promptCacheKey,
+				sessionId: options?.sessionId ?? options?.promptCacheKey,
+				parentSessionId: options?.parentSessionId,
 			});
 			return { params, url, headers, fetch: options?.fetch };
 		},

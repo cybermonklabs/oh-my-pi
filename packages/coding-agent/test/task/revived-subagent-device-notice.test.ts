@@ -1,9 +1,9 @@
 /**
  * A parked subagent revived by a restarted process sends the system prompt it was spawned with, stored in its session.
- * That prompt's catalog lists the `xd://` devices the subagent was parked with. Once a fresh build renders differently
- * (here a skill installed before the restart), the stored prompt's first block no longer matches the current render;
- * a rebuild that reproduces the stored prompt (a tool an extension registers at the first turn) must still credit the
- * devices it lists, so the wake's request tells the model of no inventory change.
+ * That prompt's catalog lists the bash tool commands the subagent was parked with. Once a fresh build renders
+ * differently (here a skill installed before the restart), the stored prompt's first block no longer matches the
+ * current render. A first-turn extension registration that reproduces the stored catalog must still credit its
+ * commands, so the wake's request tells the model of no inventory change.
  */
 import { afterEach, beforeEach, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
@@ -30,7 +30,7 @@ import { restoreEnvValue } from "../helpers/settings-test-state";
 
 const AGENT_ID = "ReviveDevices";
 const MOCK_API_SOURCE = "test/revived-subagent-device-notice";
-const MOUNT_NOTICE = "xd:// device inventory changed";
+const MOUNT_NOTICE = "Tool command inventory changed.";
 const ENV_KEYS = ["HOME", "PI_CODING_AGENT_DIR", "OMP_PROFILE", "PI_PROFILE"] as const;
 let savedEnv: Record<string, string | undefined> = {};
 let root: string;
@@ -69,7 +69,7 @@ const registersAtFirstTurn: ExtensionFactory = pi => {
 		registered = true;
 		pi.registerTool({
 			name: "late_tool",
-			loadMode: "essential",
+			loadMode: "discoverable",
 			label: "late_tool",
 			description: "Tool registered at the first turn",
 			parameters: type({}),
@@ -96,7 +96,7 @@ interface RecordedRequest {
 	messages: string;
 }
 
-it("sends no device inventory notice from a cold-revived subagent whose stored prompt lists its devices", async () => {
+it("sends no command inventory notice from a cold-revived subagent whose stored prompt lists its commands", async () => {
 	const cwd = path.join(root, "home", "work");
 	const artifactsDir = path.join(root, "artifacts");
 	await fs.mkdir(cwd, { recursive: true });
@@ -136,7 +136,13 @@ it("sends no device inventory notice from a cold-revived subagent whose stored p
 		modelRoles: { default: "mock/mock-model" },
 	});
 	const preparedExtensions = [
-		{ path: "<inline-0>", resolvedPath: "<inline-0>", factory: registersAtFirstTurn, error: null },
+		{
+			path: "<inline-0>",
+			scope: "inline" as const,
+			resolvedPath: "<inline-0>",
+			factory: registersAtFirstTurn,
+			error: null,
+		},
 	];
 	let revived: AgentSession | undefined;
 	try {
@@ -170,7 +176,7 @@ it("sends no device inventory notice from a cold-revived subagent whose stored p
 			sessionManager: {
 				getCwd: () => cwd,
 				getArtifactManager: () => undefined,
-				getSessionId: () => "root-session",
+				getSessionId: () => "live-session",
 			},
 			effectiveExtensionRoots: { explicit: [], mode: "merge", configured: [], configuredLevel: "user" },
 			preparedExtensions,
@@ -184,7 +190,7 @@ it("sends no device inventory notice from a cold-revived subagent whose stored p
 			settings,
 			enableLsp: false,
 		})(ref);
-		if (!reviver) throw new Error("Expected a persisted reviver");
+		if (typeof reviver !== "function") throw new Error("Expected a persisted reviver");
 		revived = localSession(await reviver(ref));
 
 		requested = Promise.withResolvers<void>();
@@ -194,11 +200,12 @@ it("sends no device inventory notice from a cold-revived subagent whose stored p
 		await revived.agent.waitForIdle();
 		const wake = requests[before];
 		if (!wake) throw new Error("Expected the wake's request");
-		// Preconditions: the wake sends the stored prompt, which lists the devices, and the spawn sent no notice.
+		// Preconditions: the wake sends the stored catalog, and the spawn sent no notice.
 		expect(wake.systemPrompt).toBe(parked.systemPrompt);
-		expect(wake.systemPrompt).toContain("xd://");
+		expect(revived.getMountedToolCommandNames()).toContain("late_tool");
+		expect(wake.systemPrompt).toContain("`late_tool`");
 		expect(parked.messages).not.toContain(MOUNT_NOTICE);
-		// No device was mounted or unmounted since that prompt was built.
+		// No command was mounted or unmounted since that prompt was built.
 		expect(wake.messages).not.toContain(MOUNT_NOTICE);
 	} finally {
 		await revived?.dispose();

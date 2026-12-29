@@ -1,9 +1,8 @@
 /**
- * Mnemopi recalls for the first turn when a turn's prompt is prepared, and once more in the background when the run
- * starts if that recall has not landed yet. On a model that binds thinking to its prompt the run's request is on its
- * way by then: a recall that succeeds this late must not rebuild the system prompt (the provider would write the
- * whole cached conversation again), but go out as a hidden message after the newest content, as every recall that
- * lands after the model answered does.
+ * Mnemopi recalls while a turn's prompt is prepared. On a model that binds thinking to its prompt, the background
+ * agent_start hook defers rather than starting a lookup whose result could rebuild an in-flight prefix. A failed
+ * preparation stays pending for the next turn, and a success after the model answered goes out as a hidden message
+ * after the newest content, without rebuilding the system prompt.
  */
 import { afterEach, expect, it, vi } from "bun:test";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
@@ -37,16 +36,8 @@ it("sends a recall that lands only when a later run starts after the newest cont
 		await start.call(mnemopiBackend, options);
 		started.resolve();
 	});
-	// The memory store fails the first two lookups: the recalls of the first two turns' prompt preparations (the first
-	// run's background recall finds no earlier user message to recall for, so it looks nothing up).
+	// Fail the actual bank lookups used by automatic recall, not the public explicit-search wrapper.
 	let failures = 2;
-	const lookup = MnemopiSessionState.prototype.collectScopedRecallResults;
-	vi.spyOn(MnemopiSessionState.prototype, "collectScopedRecallResults").mockImplementation(function (
-		this: MnemopiSessionState,
-		query: string,
-	) {
-		return failures-- > 0 ? Promise.reject(new Error("memory store unavailable")) : lookup.call(this, query);
-	});
 	const agentStartRecalls = vi.spyOn(MnemopiSessionState.prototype, "maybeRecallOnAgentStart");
 	const settings = Settings.isolated({
 		"providers.cacheRetention": "long",
@@ -77,11 +68,19 @@ it("sends a recall that lands only when a later run starts after the newest cont
 		await started.promise;
 		const state = getMnemopiSessionState(session);
 		if (!state) throw new Error("Expected Mnemopi to start");
-		state.rememberScoped("The deploy host is alpha-7.");
+		await state.rememberScoped("The deploy host is alpha-7.");
+		const bank = state.getScopedRecallTargets()[0]?.memory;
+		if (!bank) throw new Error("Expected the global recall bank");
+		const lookup = bank.recallEnhanced.bind(bank);
+		vi.spyOn(bank, "recallEnhanced").mockImplementation((...args) =>
+			failures-- > 0 ? Promise.reject(new Error("memory store unavailable")) : lookup(...args),
+		);
 
 		await session.prompt("Where is the deploy host?");
+		expect(state.hasRecalledForFirstTurn).toBe(false);
 		await session.prompt("Is it still there?");
-		// The background recall the second run started with has finished.
+		expect(state.hasRecalledForFirstTurn).toBe(false);
+		// The background hooks have settled without starting a lookup against the bound prompt.
 		await Promise.all(agentStartRecalls.mock.results.map(result => result.value));
 		await session.prompt("And where is the deploy host now?");
 

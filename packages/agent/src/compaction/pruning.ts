@@ -69,11 +69,7 @@ export interface PruneConfig extends CacheLookbackConfig {
 	 * whole branch is sent).
 	 */
 	keepBoundaryId?: string;
-	/**
-	 * The session's cache of the tool calls before {@link keepBoundaryId}, kept
-	 * across passes (see {@link PrefixToolCallCache}). Undefined = each pass
-	 * indexes those calls itself on its first miss.
-	 */
+	/** Session-owned index of calls before the compaction boundary. */
 	prefixToolCalls?: PrefixToolCallCache;
 	/**
 	 * Prompt-cache guard. When set, a tool result whose all-message suffix
@@ -114,19 +110,39 @@ export interface PruneResult {
 	 * loaded copy of its entry.
 	 */
 	pruned: readonly ToolResultPrune[];
+	/**
+	 * Restore every result this pass blanked. Pruning mutates entries in place,
+	 * so a caller whose persistence of the pruned history fails calls this to keep
+	 * memory matching what is durable.
+	 */
+	undo(): void;
 }
 
-const NOTHING_PRUNED: PruneResult = { prunedCount: 0, tokensSaved: 0, pruned: [] };
+const NOTHING_PRUNED: PruneResult = { prunedCount: 0, tokensSaved: 0, pruned: [], undo: () => {} };
 
 /**
  * Replace `message`'s content with `notice` in place and stamp `prunedAt`: the
  * single shape every tool-result prune (both passes, their session replay,
- * advisor eviction) produces.
+ * advisor eviction) produces. Returns the step that restores it; a session's
+ * `tool_result_prune` record replays one onto a freshly loaded copy of its entry.
  */
-export function blankToolResult(message: ToolResultMessage, notice: string, prunedAt: number): void {
+export function blankToolResult(message: ToolResultMessage, notice: string, prunedAt: number): () => void {
+	const { content, prunedAt: previousPrunedAt } = message;
 	message.content = [{ type: "text", text: notice }];
 	message.prunedAt = prunedAt;
 	invalidateMessageCache(message as AgentMessage);
+	return () => {
+		message.content = content;
+		message.prunedAt = previousPrunedAt;
+		invalidateMessageCache(message as AgentMessage);
+	};
+}
+
+/** Combine per-message restore steps into one {@link PruneResult.undo}. */
+function undoAll(steps: Array<() => void>): () => void {
+	return () => {
+		for (const step of steps) step();
+	};
 }
 
 /** Exact placeholder written over a superseded tool result. */
@@ -193,7 +209,7 @@ export interface SupersedePruneConfig extends CacheLookbackConfig {
 	 * Undefined = no compaction (the whole branch is sent).
 	 */
 	keepBoundaryId?: string;
-	/** The session's cache of the tool calls before {@link keepBoundaryId} (same contract as {@link PruneConfig.prefixToolCalls}). */
+	/** Session-owned index of calls before the compaction boundary. */
 	prefixToolCalls?: PrefixToolCallCache;
 	/** Tool-result protection matchers (same contract as {@link PruneConfig.protectedTools}). */
 	protectedTools: ProtectedToolMatcher[];
@@ -510,11 +526,12 @@ export function pruneSupersededToolResults(
 	for (const candidate of toPrune) tokensSaved += estimatePrunedSavings(candidate.tokens, candidate.notice);
 
 	const prunedAt = Date.now();
+	const steps: Array<() => void> = [];
 	const pruned = toPrune.map(candidate => {
-		blankToolResult(candidate.message, candidate.notice, prunedAt);
+		steps.push(blankToolResult(candidate.message, candidate.notice, prunedAt));
 		return { entryId: candidate.entry.id, notice: candidate.notice, prunedAt };
 	});
-	return { prunedCount: pruned.length, tokensSaved, pruned };
+	return { prunedCount: pruned.length, tokensSaved, pruned, undo: undoAll(steps) };
 }
 
 export function pruneToolOutputs(
@@ -638,17 +655,18 @@ export function pruneToolOutputs(
 	}
 
 	const prunedAt = Date.now();
+	const steps: Array<() => void> = [];
 	const pruned = candidates.map(candidate => {
 		const notice = candidate.superseded
 			? SUPERSEDED_NOTICE
 			: candidate.useless
 				? USELESS_NOTICE
 				: createPrunedNotice(candidate.tokens);
-		blankToolResult(candidate.entry.message as ToolResultMessage, notice, prunedAt);
+		steps.push(blankToolResult(candidate.entry.message as ToolResultMessage, notice, prunedAt));
 		return { entryId: candidate.entry.id, notice, prunedAt };
 	});
 
-	return { prunedCount: pruned.length, tokensSaved, pruned };
+	return { prunedCount: pruned.length, tokensSaved, pruned, undo: undoAll(steps) };
 }
 
 /**

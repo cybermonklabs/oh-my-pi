@@ -22,13 +22,14 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import { entryRecordText } from "@oh-my-pi/pi-coding-agent/session/session-persistence";
 import { copyTranscript } from "@oh-my-pi/pi-coding-agent/session/session-transcript-tree";
 import {
+	BLOB_PART_DEPTH,
 	SessionRenameRaceError,
 	SqlSessionStorage,
 	type SqlSessionStorageClient,
 	type SqlSessionStorageResult,
 	type SqlSessionStorageTransaction,
 } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
-import { getAgentDir, getBlobsDir, logger, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
+import { __saveDirsForTests, getBlobsDir, logger, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 import { SQL } from "bun";
 import {
@@ -44,7 +45,7 @@ import {
 	transcript,
 	until,
 } from "./sql-session-lease-fixture";
-import { recordingClient } from "./sql-statement-recorder";
+import { recordingClient, type SentStatement } from "./sql-statement-recorder";
 
 const ID = "01a1f400-0000-7000-8000-000000000001";
 /** An image payload long enough for persistence to put it in the blob store. */
@@ -140,8 +141,8 @@ interface InFlight {
 	connection: number;
 }
 
-/** A client from {@link inFlightClient} and the statements its transactions wait on. */
-interface TrackedClient {
+/** A MySQL-family client with the statements its transactions have in flight. */
+interface InFlightClient {
 	client: SqlSessionStorageClient;
 	/** The latest statement in flight, and how long it has been. */
 	waiting(): { query: string; ms: number; connection: number } | undefined;
@@ -154,7 +155,7 @@ interface TrackedClient {
  * not come, each with the server's id of the connection it runs on. Each transaction first reads `CONNECTION_ID()`,
  * which reads no table, so it opens no read view and takes no lock.
  */
-function inFlightClient(client: SqlSessionStorageClient): TrackedClient {
+function inFlightClient(client: SqlSessionStorageClient): InFlightClient {
 	const sent = new Set<InFlight>();
 	const wrap = (executor: SqlSessionStorageTransaction): SqlSessionStorageTransaction => {
 		let connection: number | undefined;
@@ -208,7 +209,7 @@ function waitedIn(query: string): string {
  */
 async function lockWaitOf(
 	db: LeaseDb,
-	tracked: TrackedClient | undefined,
+	tracked: InFlightClient | undefined,
 	settled: Promise<unknown>,
 	ms = 2500,
 ): Promise<string> {
@@ -283,6 +284,43 @@ function imageBytes(seed: number, size = 4096): Buffer {
 	const data = Buffer.alloc(size);
 	for (let index = 0; index < size; index++) data[index] = (index * 31 + seed * 17) % 251;
 	return data;
+}
+
+/** Store `data` through `storage`'s own writer, which parts it when it is larger than the store's `maxBlobBytes`. */
+async function storeBlob(storage: SqlSessionStorage, data: Buffer): Promise<string> {
+	storage.blobTier.store(sha256(data), data, "image/png");
+	await storage.drain();
+	return sha256(data);
+}
+
+/** The keys the row of `hash` lists, in order: none for a row that holds its blob whole. */
+async function partKeys(db: LeaseDb, hash: string): Promise<string[]> {
+	const [row] = await db.sql(`SELECT content, byte_len FROM ${db.table}_blobs WHERE sha256 = @1`, [hash]);
+	const content = Buffer.from(row?.content as Uint8Array);
+	if (Number(row?.byte_len) === content.byteLength) return [];
+	return content.toString("latin1").match(/[0-9a-f]{64}/g) ?? [];
+}
+
+/** The bytes `storage` reads back for each of `hashes` the table holds. */
+async function readBack(storage: SqlSessionStorage, hashes: readonly string[]): Promise<Map<string, Buffer>> {
+	const read = new Map<string, Buffer>();
+	await storage.blobTier.read(hashes, async (hash, data) => {
+		read.set(hash, Buffer.from(data));
+	});
+	return read;
+}
+
+/** A blob row of `hash` with `content` and `byteLen` as given, as a damaged copy or a hand-built chain has it. */
+async function blobRow(db: LeaseDb, hash: string, content: Buffer, byteLen: number): Promise<void> {
+	await db.sql(
+		`INSERT INTO ${db.table}_blobs (sha256, content, byte_len, mime_type, created_ms) VALUES (@1, @2, @3, @4, @5)`,
+		[hash, content, byteLen, null, Date.now()],
+	);
+}
+
+/** A parted blob row's list of `parts`, as the writer stores it. */
+function partList(parts: readonly string[]): Buffer {
+	return Buffer.from(parts.join(""), "latin1");
 }
 
 /** A closed session, written through `storage`, whose one user turn carries `images`; answers its file. */
@@ -391,17 +429,18 @@ async function writeSession(db: LeaseDb): Promise<{ sessionFile: string; session
 }
 
 describe("session blobs in the SQL session storage", () => {
-	const originalAgentDir = getAgentDir();
+	let restoreDirs: (() => void) | undefined;
 	let agentDir: TempDir | undefined;
 
 	beforeEach(() => {
+		restoreDirs = __saveDirsForTests();
 		agentDir = TempDir.createSync("@omp-sql-blobs-agent-");
 		setAgentDir(agentDir.path());
 	});
 
 	afterEach(() => {
 		vi.restoreAllMocks();
-		setAgentDir(originalAgentDir);
+		restoreDirs?.();
 		agentDir?.removeSync();
 	});
 
@@ -709,6 +748,135 @@ describe("session blobs in the SQL session storage", () => {
 				expect(await blobHashes(db)).toEqual([]);
 			});
 
+			it("gives back whole a parted blob whose part an earlier write with a smaller limit stored in parts", async () => {
+				await using db = await openLeaseDb(adapter, url ?? "");
+				// 320 bytes stored at a limit of 128, as three parts; then 640 bytes whose first 320 are those, at a limit
+				// of 320: the writer finds that blob's row and lists it, so the outer blob's first part is itself parted.
+				const inner = imageBytes(6, 320);
+				const outer = Buffer.concat([inner, imageBytes(7, 320)]);
+				const innerHash = await storeBlob(await db.open({ claims: false, maxBlobBytes: 128 }), inner);
+				const outerHash = await storeBlob(await db.open({ claims: false, maxBlobBytes: 320 }), outer);
+				const outerParts = await partKeys(db, outerHash);
+				expect({
+					first: outerParts[0],
+					outer: outerParts.length,
+					inner: (await partKeys(db, innerHash)).length,
+				}).toEqual({ first: innerHash, outer: 2, inner: 3 });
+
+				const read = await readBack(await db.open({ claims: false }), [outerHash, innerHash]);
+				const got = (hash: string) => ({
+					bytes: read.get(hash)?.byteLength,
+					hash: sha256(read.get(hash) ?? Buffer.alloc(0)),
+				});
+				expect([got(outerHash), got(innerHash)]).toEqual([
+					{ bytes: 640, hash: outerHash },
+					{ bytes: 320, hash: innerHash },
+				]);
+			});
+
+			it("ends the read of a part list that loops back to a blob it is part of, reading each row once", async () => {
+				await using db = await openLeaseDb(adapter, url ?? "");
+				const queries: string[] = [];
+				const storage = await db.open({
+					claims: false,
+					wrap: client =>
+						recordingClient(client, (statement: SentStatement) => {
+							queries.push(statement.sql);
+						}),
+				});
+				// Two damaged rows, each listing the other and then a whole part of its own.
+				const first = imageBytes(8, 200);
+				const second = imageBytes(9, 200);
+				const a = sha256(Buffer.from("loop a"));
+				const b = sha256(Buffer.from("loop b"));
+				await blobRow(db, sha256(first), first, first.byteLength);
+				await blobRow(db, sha256(second), second, second.byteLength);
+				await blobRow(db, a, partList([b, sha256(first)]), 1000);
+				await blobRow(db, b, partList([a, sha256(second)]), 1000);
+				queries.length = 0;
+
+				const read = await readBack(storage, [a]);
+
+				// a's own part, and b's: a, which b lists, is the blob being read, so it reads as missing.
+				expect(read.get(a)).toEqual(Buffer.concat([second, first]));
+				// The row of a; then b and a's own part; then b's own part.
+				expect(queries.filter(query => query.includes("SELECT sha256, content, byte_len FROM"))).toHaveLength(3);
+			});
+
+			it(`gives back a blob whose parts nest ${BLOB_PART_DEPTH} parted rows deep, and reads one nested deeper as missing`, async () => {
+				await using db = await openLeaseDb(adapter, url ?? "");
+				const storage = await db.open({ claims: false });
+				// A chain built by hand: each level's blob is the one below it and 16 bytes of its own, listed as two parts.
+				let whole = imageBytes(10, 200);
+				await blobRow(db, sha256(whole), whole, whole.byteLength);
+				const levels: string[] = [];
+				for (let level = 1; level <= BLOB_PART_DEPTH + 1; level++) {
+					const own = imageBytes(10 + level, 16);
+					await blobRow(db, sha256(own), own, own.byteLength);
+					const below = sha256(whole);
+					whole = Buffer.concat([whole, own]);
+					await blobRow(db, sha256(whole), partList([below, sha256(own)]), whole.byteLength);
+					levels.push(sha256(whole));
+				}
+				const atDepth = levels[BLOB_PART_DEPTH - 1] ?? "";
+				const deeper = levels[BLOB_PART_DEPTH] ?? "";
+
+				const read = await readBack(storage, [atDepth, deeper]);
+
+				expect({
+					atDepth: sha256(read.get(atDepth) ?? Buffer.alloc(0)) === atDepth,
+					deeperRead: read.has(deeper),
+					deeper: sha256(read.get(deeper) ?? Buffer.alloc(0)) === deeper,
+				}).toEqual({ atDepth: true, deeperRead: true, deeper: false });
+			});
+
+			it("reads as missing a parted blob whose parts come to more bytes than its byte_len", async () => {
+				await using db = await openLeaseDb(adapter, url ?? "");
+				const storage = await db.open({ claims: false });
+				// A damaged row listing one 200-byte part three times, as a blob of 400 bytes.
+				const part = imageBytes(12, 200);
+				const damaged = sha256(Buffer.from("too long"));
+				await blobRow(db, sha256(part), part, part.byteLength);
+				await blobRow(db, damaged, partList([sha256(part), sha256(part), sha256(part)]), 400);
+
+				const read = await readBack(storage, [damaged]);
+
+				expect(read.get(damaged)?.byteLength).toBe(0);
+			});
+
+			it("reads each row of a parted blob once, however many parts list it: one read a level of distinct keys", async () => {
+				await using db = await openLeaseDb(adapter, url ?? "");
+				const queries: string[] = [];
+				const storage = await db.open({
+					claims: false,
+					wrap: client =>
+						recordingClient(client, (statement: SentStatement) => {
+							queries.push(statement.sql);
+						}),
+				});
+				// Two parted rows a level, each listing both rows of the level below, in opposite orders; at the bottom
+				// one whole part and one missing, so the blob reads as missing. Three levels: omp's writer nests a part only
+				// when its limit dropped between writes (on MySQL and MariaDB), so two levels, and one more.
+				const levels = 3;
+				const present = imageBytes(13, 200);
+				await blobRow(db, sha256(present), present, present.byteLength);
+				let below = [sha256(present), sha256(Buffer.from("absent part"))];
+				for (let level = 1; level <= levels; level++) {
+					const pair = [sha256(Buffer.from(`level ${level} a`)), sha256(Buffer.from(`level ${level} b`))];
+					await blobRow(db, pair[0] ?? "", partList([below[0] ?? "", below[1] ?? ""]), 100_000);
+					await blobRow(db, pair[1] ?? "", partList([below[1] ?? "", below[0] ?? ""]), 100_000);
+					below = pair;
+				}
+				const top = below[0] ?? "";
+				queries.length = 0;
+				const read = await readBack(storage, [top]);
+				expect(read.has(top) && sha256(read.get(top) ?? Buffer.alloc(0)) !== top).toBe(true);
+				// The top row, then one read for each level below it: two keys a level, read once each.
+				expect(queries.filter(query => query.includes("SELECT sha256, content, byte_len FROM"))).toHaveLength(
+					levels + 1,
+				);
+			});
+
 			it("never stores local bytes that do not hash to their key, and rewrites a wrong row from the right bytes only", async () => {
 				await using db = await openLeaseDb(adapter, url ?? "");
 				const { sessionFile, sessionDir } = await writeSession(db);
@@ -751,13 +919,13 @@ describe("session blobs in the SQL session storage", () => {
 				plain.appendMessage({ role: "user", content: "no image here", timestamp: 1 });
 				plain.appendMessage(assistant("fine"));
 
-				// A flush drains the whole store, whose first failed write (the image session's) it may report;
+				// A flush may report the store's first failed write (the image session's) while no write landed since;
 				// what this test holds is that the plain session's transcript landed.
 				await plain.flush().catch(() => undefined);
 				expect((await db.row(plain.getSessionFile() ?? ""))?.content ?? "").toContain("no image here");
 				await withImage.flush().catch(() => undefined);
 				expect((await db.row(withImage.getSessionFile() ?? ""))?.content ?? "").not.toContain(IMAGE_HASH);
-				// Closing drains the shared store, which reports the image session's failed write again.
+				// The close may report the image session's failed write again.
 				await withImage.close().catch(() => undefined);
 				await plain.close().catch(() => undefined);
 				// Each blob write that fails is tried 3 times, 250 and 500 ms apart, and this test waits on four
@@ -1920,7 +2088,7 @@ describe("session blobs in the SQL session storage", () => {
 							return gate.client;
 						},
 					});
-					let trackedDeleter: TrackedClient | undefined;
+					let trackedDeleter: InFlightClient | undefined;
 					const deleter = await db.open({
 						claims: false,
 						wrap: client => {
@@ -1987,7 +2155,7 @@ describe("session blobs in the SQL session storage", () => {
 							return gate.client;
 						},
 					});
-					let trackedDeleter: TrackedClient | undefined;
+					let trackedDeleter: InFlightClient | undefined;
 					const deleter = await db.open({
 						claims: false,
 						wrap: client => {
@@ -2044,7 +2212,7 @@ describe("session blobs in the SQL session storage", () => {
 					await using db = await openLeaseDb(adapter, url ?? "");
 					const deadlocks: string[] = [];
 					let gate: GatedClient | undefined;
-					let tracked: TrackedClient | undefined;
+					let tracked: InFlightClient | undefined;
 					const renamer = await db.open({
 						claims: false,
 						wrap: client => {
@@ -2152,7 +2320,7 @@ describe("session blobs in the SQL session storage", () => {
 							return gate.client;
 						},
 					});
-					let trackedDeleter: TrackedClient | undefined;
+					let trackedDeleter: InFlightClient | undefined;
 					const deleter = await db.open({
 						claims: false,
 						wrap: client => {
@@ -2223,7 +2391,7 @@ describe("session blobs in the SQL session storage", () => {
 							return gate.client;
 						},
 					});
-					let trackedDeleter: TrackedClient | undefined;
+					let trackedDeleter: InFlightClient | undefined;
 					const deleter = await db.open({
 						claims: false,
 						wrap: client => {
@@ -2290,7 +2458,7 @@ describe("session blobs in the SQL session storage", () => {
 								return gate.client;
 							},
 						});
-						let trackedDeleter: TrackedClient | undefined;
+						let trackedDeleter: InFlightClient | undefined;
 						const deleter = await db.open({
 							claims: false,
 							wrap: client => {
@@ -2311,7 +2479,12 @@ describe("session blobs in the SQL session storage", () => {
 						const renaming = renamer.renameNoReplace(source, target);
 						const renamed = renaming.then(
 							() => "ok",
-							(error: unknown) => String((error as { code?: unknown }).code ?? error),
+							(error: unknown) =>
+								String(
+									typeof error === "object" && error !== null && "code" in error
+										? (error.code ?? error)
+										: error,
+								),
 						);
 						let deleting: Promise<void> | undefined;
 						let deleteWaits = "none";

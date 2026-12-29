@@ -137,6 +137,8 @@ describe("chunks written to a file", () => {
 		yield new TextEncoder().encode(text);
 	}
 
+	// If this regresses, an unpack staging a member over a longer file keeps that file's tail after the
+	// member's bytes.
 	test("truncates a longer existing file to exactly the chunks written", async () => {
 		using dir = TempDir.createSync("@omp-chunk-file-");
 		const dest = dir.join("dest.bin");

@@ -1,5 +1,5 @@
 /**
- * The rows of LINUX-2309's `c-member-tests` for the sixth review of the member (9aa51ddd, comment 95153588) on
+ * Model-route regression tests (round 6) on
  * what startup, a task spawn and a headless resume make the requested model: findings 5 and 8, and the review's
  * note on child inheritance. A is the requested model and B another route. Each row runs through a production
  * entry point (`createAgentSession`, `runSubprocess` and a follow-up turn, the task tool as the model calls it)
@@ -16,8 +16,8 @@ import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-sessi
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import * as discoveryModule from "@oh-my-pi/pi-coding-agent/task/discovery";
 import * as executorModule from "@oh-my-pi/pi-coding-agent/task/executor";
+import type { SingleResult } from "@oh-my-pi/pi-coding-agent/task/task-details";
 import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
-import type { SingleResult } from "@oh-my-pi/pi-tui/tools/task";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import {
 	OPUS_ROUTE,
@@ -93,7 +93,7 @@ function subprocessResult(id: string): SingleResult {
 	};
 }
 
-describe("c-member-tests rows: review round 6, startup", () => {
+describe("model-route rows: review round 6, startup", () => {
 	it("round 6, finding 5 (keep the declared primary at default-role and task startup): a default role A without a key whose chain names keyed B starts requesting A, serves on B, goes to A once A has a key, and saves A", async () => {
 		rows.authStorage.keys.removeRuntime("anthropic");
 		const { live, requests, sessionManager } = await rows.start(

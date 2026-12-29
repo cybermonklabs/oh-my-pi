@@ -742,12 +742,6 @@ export function transcriptOf(messages: [role: string, text: string][]): string {
 	return messages.map(([role, text]) => `[role: ${role}]\n${text}\n[${role}:end]`).join("\n\n");
 }
 
-/** The state's `maybeRetainOnAgentEnd()`, the call its `agent_end` listener makes, where the state has one. */
-interface AgentEndRetain {
-	readonly sessionId: string;
-	maybeRetainOnAgentEnd?(): Promise<void>;
-}
-
 /** Optional routing and settings overrides for {@link Process}. */
 export interface ProcessOptions {
 	bankId?: string;
@@ -759,7 +753,7 @@ export interface ProcessOptions {
 /** One omp process's Hindsight state over `sessionManager`, with its listener on turn ends. */
 export class Process {
 	readonly state: HindsightSessionState;
-	readonly #listeners = new Set<(event: AgentSessionEvent) => void>();
+	readonly #listeners = new Set<(event: AgentSessionEvent) => void | Promise<void>>();
 
 	constructor(
 		readonly sessionManager: SessionManager,
@@ -770,7 +764,7 @@ export class Process {
 		const session = {
 			sessionManager,
 			settings: options.settings ?? Settings.isolated(),
-			subscribe: (listener: (event: AgentSessionEvent) => void) => {
+			subscribe: (listener: (event: AgentSessionEvent) => void | Promise<void>) => {
 				this.#listeners.add(listener);
 				return () => this.#listeners.delete(listener);
 			},
@@ -806,33 +800,22 @@ export class Process {
 		this.sessionManager.appendMessage(assistantMessage([{ type: "text", text }], "stop"));
 	}
 
-	/**
-	 * The run's `agent_end`, and the retain it starts run to completion: the state's own
-	 * agent-end retain where it has one, so a retain that awaits the session's flush has ended.
-	 */
+	/** The run's `agent_end`, awaited until the transcript retain and its queued follow-up settle. */
 	async endTurn(): Promise<void> {
 		tick();
-		const state: AgentEndRetain = this.state;
-		if (state.maybeRetainOnAgentEnd) {
-			await state.maybeRetainOnAgentEnd();
-			return;
-		}
-		this.#emitEnd();
-		await settle();
+		await this.#emitEnd();
 	}
 
 	/** The run's `agent_end` alone: the retain it starts goes on while the caller does not wait. */
 	emitEnd(): void {
 		tick();
-		this.#emitEnd();
+		void this.#emitEnd();
 	}
 
 	/** Waits for the retain in flight and the one queued behind it. */
 	async retainsSettled(): Promise<void> {
 		tick();
-		const state: AgentEndRetain = this.state;
-		if (state.maybeRetainOnAgentEnd) await state.maybeRetainOnAgentEnd();
-		else await settle();
+		await this.#emitEnd();
 	}
 
 	/** `/memory enqueue`. */
@@ -861,17 +844,18 @@ export class Process {
 		await this.sessionManager.close();
 	}
 
-	#emitEnd(): void {
-		for (const listener of this.#listeners) listener({ type: "agent_end", messages: [] });
+	async #emitEnd(): Promise<void> {
+		await Promise.all([...this.#listeners].map(listener => listener({ type: "agent_end", messages: [] })));
 	}
 }
 
-/**
- * Listeners start retains without exposing a promise; each `Bun.sleep(0)` drains every
- * microtask the fake bank chains, and five bound the wait.
- */
+/** Drains microtasks and I/O over five real event-loop turns, even with fake timers. */
 export async function settle(): Promise<void> {
-	for (let i = 0; i < 5; i++) await Bun.sleep(0);
+	for (let i = 0; i < 5; i++) {
+		const { promise, resolve } = Promise.withResolvers<void>();
+		setImmediate(resolve);
+		await promise;
+	}
 }
 
 /** How long a test waits for a held call: a client that never makes it fails the test on an assertion. */

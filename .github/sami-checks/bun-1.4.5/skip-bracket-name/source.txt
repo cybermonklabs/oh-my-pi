@@ -1,0 +1,2 @@
+import {test, expect} from "bun:test";
+test("accepts timeout [15ms]", () => expect(1).toBe(1)); test.skip("never called, skipping optional path [15ms]", () => { throw 1; });

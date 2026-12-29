@@ -33,9 +33,10 @@ async function settle(): Promise<void> {
 // long session that runs many subagents grows its memory with every finished subagent and never gets it back.
 it("the IRC bus keeps no per-agent state for task jobs that have settled and been evicted", async () => {
 	IrcBus.global();
-	const manager = new AsyncJobManager({ retentionMs: 0, maxRunningJobs: 0, onJobComplete: () => {} });
+	const jobs = 2_000;
+	// The cap is at least 1; one slot per job lets every job run at once.
+	const manager = new AsyncJobManager({ retentionMs: 0, maxRunningJobs: jobs + 1, onJobComplete: () => {} });
 	try {
-		const jobs = 2_000;
 		// One job first, so state created once per process is not counted against the jobs.
 		manager.register("task", "warm-up", async () => ({ text: "done" }), { agentId: "WarmUp", ownerId: "0-Main" });
 		await manager.waitForAll();

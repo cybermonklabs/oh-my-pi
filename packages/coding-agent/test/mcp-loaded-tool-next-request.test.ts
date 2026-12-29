@@ -221,8 +221,12 @@ describe("the request after a lazy MCP loader's call", () => {
 			"todo.reminders": false,
 			"advisor.enabled": false,
 			"async.enabled": false,
-			// Every tool top-level, so each request lists the MCP tools the session offers, not xd:// devices.
-			"tools.xdev": false,
+			// Declare MCP tools directly rather than mounting them as shell commands.
+			"tools.commands": false,
+			// An owner session hosts its servers in this process, not in a shared daemon the test would start, and
+			// its creation waits for them to connect, so its first request already offers their tools.
+			"mcp.shared": false,
+			"mcp.startupTimeoutMs": 0,
 			modelRoles: { default: MODEL },
 		});
 	}
@@ -268,6 +272,7 @@ describe("the request after a lazy MCP loader's call", () => {
 			await session.dispose();
 			MCPManager.setInstance(undefined);
 		});
+		expect(session.getActiveToolNames()).toContain(createMCPToolName("alpha", LOADER_TOOL));
 		return session;
 	}
 
@@ -376,7 +381,6 @@ describe("the request after a lazy MCP loader's call", () => {
 				id: "Loader",
 				description: "lazy load",
 				modelOverride: MODEL,
-				structured: false,
 				settings: runSettings(),
 				authStorage,
 				modelRegistry,

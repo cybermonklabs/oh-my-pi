@@ -1,13 +1,13 @@
 /**
- * The rows of LINUX-2309's `c-member-tests` for findings 1, 2, 4, 5 and 6 of the seventh review of the member
- * (e23d9142, comment f447384e), each named after its finding (`round 7, finding N (...)`): which candidates a
- * consult, a startup, a session switch and a headless resume give the model a session requests. A is the requested
- * model, B the candidate it is given, C a model the session was not given. Each row runs through a production entry
- * point (`createAgentSession`, `AgentSession.switchSession`, `runSubprocess` with a consult's prepared fork) and
- * fails at e23d9142 for the reason its finding gives.
+ * Model-route regression tests (round 7, findings 1, 2, 4, 5 and 6), each named after its finding
+ * (`round 7, finding N (...)`): which candidates a
+ * held spawn, a startup, a session switch and a headless resume give the model a session requests. A is the
+ * requested model, B the candidate it is given, C a model the session was not given. Each row runs through a
+ * production entry point (`createAgentSession`, `AgentSession.switchSession`, `runSubprocess`) and fails at
+ * e23d9142 for the reason its finding gives. Finding 1 was found on a consult's prepared fork; historical-session
+ * consultation is retired on this base, so its row holds a plain spawn to its list.
  */
 import { describe, expect, it } from "bun:test";
-import * as path from "node:path";
 import { registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { runSubprocess } from "@oh-my-pi/pi-coding-agent/task/executor";
@@ -111,7 +111,7 @@ async function transcriptWithSiblingList(dir: TempDir): Promise<{ file: string; 
 	return { file, ownRoutes: routesOf(y.requests) };
 }
 
-describe("c-member-tests rows: review round 7 of the member (e23d9142, f447384e), startup and candidates", () => {
+describe("model-route rows: review round 7, startup and candidates", () => {
 	it("round 7, finding 2 (keep the startup model scope at run admission): with enabledModels [A, B], a default A without a key whose chain names keyed C, outside that scope, then keyed B, sends the first prompt to B and nothing to C", async () => {
 		rows.authStorage.keys.removeRuntime("anthropic");
 		const { live, requests } = await rows.start(
@@ -216,7 +216,7 @@ describe("c-member-tests rows: review round 7 of the member (e23d9142, f447384e)
 	});
 
 	// Last in the file: the revive harness registers the mock API under its own source and removes it on close.
-	it("round 7, finding 1 (keep a consult inside its own model list): a consult held to A that opens a copy of a task's transcript, whose task asked for keyless A and served on its parent's B, sends none of the copied conversation to B while A, keyed again, cools", async () => {
+	it("round 7, finding 1 (keep a held spawn inside its own model list): a spawn held to A, after a task that asked for keyless A served on its parent's B, sends nothing to B while A, keyed again, cools", async () => {
 		const routeA = "keyless-a/route-a";
 		const parentB = "mock/route-b";
 		const env = await openReviveEnv({ "task.namedModelFallback": true, "retry.modelFallback": true });
@@ -234,11 +234,10 @@ describe("c-member-tests rows: review round 7 of the member (e23d9142, f447384e)
 				models: [...new Set(env.requests.map(request => request.model))],
 			}).toEqual({ exitCode: 0, error: undefined, models: [parentB] });
 			await env.park("Source");
-			const sourceFile = path.join(env.artifactsDir, "Source.jsonl");
 			// A has a key again, and cools for an hour.
 			env.authStorage.keys.setRuntime("keyless-a", "test-key");
 			env.modelRegistry.suppressSelector(routeA, Date.now() + HOUR_MS, "error: 503 Service Unavailable");
-			// The consult answers at once with its result.
+			// The held spawn answers at once with its result.
 			env.respond = request =>
 				request.messages.at(-1)?.role === "toolResult"
 					? { content: ["done"] }
@@ -246,21 +245,17 @@ describe("c-member-tests rows: review round 7 of the member (e23d9142, f447384e)
 			const before = env.requests.length;
 
 			await runSubprocess(
-				taskSpawn(env, root.toolSession, "Consult", {
+				taskSpawn(env, root.toolSession, "Held", {
 					modelOverride: [routeA],
 					parentActiveModelPattern: SPAWN_MODEL,
-					// `task.namedModelFallback` off: the consult walks only its own list, [A].
+					// `task.namedModelFallback` off: the spawn walks only its own list, [A].
 					settings: env.createSettings({ "task.namedModelFallback": false, "retry.modelFallback": true }),
-					preparedSession: {
-						fork: { sourceFile },
-						promptSuffix: () => "Consult the source task's transcript.",
-					},
 				}),
 			);
 
-			// The models the consult sent the copied conversation to.
-			const consultModels = [...new Set(env.requests.slice(before).map(request => request.model))];
-			expect({ outsideItsList: consultModels.filter(model => model !== routeA) }).toEqual({ outsideItsList: [] });
+			// The models the held spawn sent its conversation to.
+			const heldModels = [...new Set(env.requests.slice(before).map(request => request.model))];
+			expect({ outsideItsList: heldModels.filter(model => model !== routeA) }).toEqual({ outsideItsList: [] });
 		} finally {
 			await env.close();
 			registerMockApi(`test/${ROWS_SOURCE}`);

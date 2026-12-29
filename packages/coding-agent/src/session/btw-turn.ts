@@ -55,8 +55,8 @@ export function patchLatestBtwTurn(record: BtwHistoryRecord, patch: Partial<BtwH
 }
 
 /**
- * Run one `/btw` question as an ephemeral turn; earlier turns of its topic are replayed as context, each after the
- * instruction-section notices it was sent with. Save the result's `notices` with the topic for its next turn.
+ * Run one `/btw` question as an ephemeral turn; earlier turns of its topic are replayed as context.
+ * Its call is billed at once; the reply's `btwUsageOrigin` names that billing row for `branchFromBtw`.
  * Not `async`: returns the session's own promise so callers settle on the same tick as the turn.
  */
 export function runBtwTurn(
@@ -69,9 +69,7 @@ export function runBtwTurn(
 		/** Ask for steering prompts in an `<inject>` block (the `btw.inject` setting). */
 		inject?: boolean;
 		conversationKey: string;
-		/** The topic's record id, by which its notices outlive a rotation of `conversationKey` (else kept by that key). */
 		topicId?: string;
-		/** The notices the topic's earlier turns sent, as saved with it (`BtwHistoryStore.getNotices`). */
 		notices?: SideConversationNotices;
 		onTextDelta: (delta: string) => void;
 		signal: AbortSignal;
@@ -121,6 +119,7 @@ export function runBtwTurn(
 		// /btw answers are read in full and saved to history: keep the
 		// repeated-line collapse, but not the 4 KiB cap meant for one-liners.
 		replyMaxBytes: Number.POSITIVE_INFINITY,
+		purpose: "btw",
 		onTextDelta: args.onTextDelta,
 		signal: args.signal,
 	});

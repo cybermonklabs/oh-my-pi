@@ -1,25 +1,34 @@
 import {
+	errorMessage,
 	getProjectDir,
 	getPuppeteerDir,
 	logger,
 	postmortem,
+	prompt,
 	Snowflake,
 	untilAborted,
 	withTimeout,
 	workerHostEntry,
 } from "@oh-my-pi/pi-utils";
-import type { CDPSession, Page, Target } from "puppeteer-core";
+import type { Model } from "@oh-my-pi/pi-ai";
+import { resolveImageMaxEdge, resolveImageTokenization } from "@oh-my-pi/pi-catalog/compat/image-tokenization";
+import type { Browser, CDPSession, Target, Viewport } from "puppeteer-core";
 import { callSessionTool } from "../../eval/js/tool-bridge";
-import { webpExclusionForModel } from "@oh-my-pi/pi-tui/chat/image-loading";
+import { listenWorkerErrors, logWorkerMessage } from "../../subprocess/worker-client";
+import { TOOL_TIMEOUTS } from "../tool-timeouts";
+import { webpExclusionForModel } from "../../utils/image-input";
+import hiddenFramesNotice from "../../prompts/tools/browser-hidden-frames.md" with { type: "text" };
 import type { ToolSession } from "../index";
 import { expandPath } from "../path-utils";
 import { CELL_BUDGET_SLACK_MS } from "../run-scope";
 import { ToolAbortError, toWorkerErrorPayload } from "../tool-errors";
-import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
+import { ToolError } from "../tool-errors";
 import { gracefulKillTreeOnce, isChromiumBrowserExecutable, pickElectronTarget } from "./attach";
 import type * as Cmux from "./cmux/cmux-tab";
-import { mapWaitUntil } from "./cmux/rpc";
-import { browserConnection, DEFAULT_VIEWPORT } from "./launch";
+import { CmuxUnavailableError, mapWaitUntil } from "./cmux/rpc";
+import { browserConnection, DEFAULT_VIEWPORT, privateTargetId, targetIdForPage } from "./launch";
+import { cfgComputerEnabled } from "../settings";
+import type { FrontTabSource, NativeTabWindow, PopupTab } from "./native-windows";
 import {
 	closeCdpTarget,
 	closeRelayTarget,
@@ -35,16 +44,25 @@ import {
 	type BrowserKindTag,
 	type CmuxBrowserHandle,
 	holdBrowser,
+	killParkedSpawnedApps,
 	type PuppeteerBrowserHandle,
+	type PuppeteerBrowserKind,
 	releaseBrowser,
+	sharedTargetScopeOf,
 	type TernBrowserHandle,
+	type WebKitBrowserHandle,
 } from "./registry";
+import { isLoopbackRelayUrl } from "./relay/kind";
+import type { HiddenFrame, TabNavigation } from "./relay/protocol";
+import { describeWithheldPage, detachedToPage, PDF_FETCH_HINT, type WithheldPage } from "./relay/withheld";
 import {
 	type AttachPage,
+	isMissingPageGlobal,
 	ownsPage,
 	type ReadyInfo,
 	type RunErrorPayload,
 	type RunResultOk,
+	type ScreenshotLimits,
 	type SessionSnapshot,
 	type Transferable,
 	type Transport,
@@ -54,9 +72,12 @@ import {
 } from "./tab-protocol";
 
 import { cfgBrowserScreenshotDir } from "./settings";
+import { renderTabCall, type TabCallStep } from "./tab-call";
 import { listTernBlocks, noTernBlockError, pickTernBlock } from "./tern/blocks";
 import type * as Tern from "./tern/tern-tab";
+import { TernError } from "./tern/wire";
 import { newUploadStagingDir, removeUploadStaging, sweepUploadStaging } from "./upload-files";
+import { WebKitUnavailableError } from "./webkit/host";
 
 // Coding-agent binary/bundle workers route through the CLI entrypoint with a
 // hidden argv mode, so compiled/npm builds only need one JavaScript entry.
@@ -87,10 +108,16 @@ export interface PendingRun {
 	 * timeout. `pending.reject` still fires first so the awaiting caller
 	 * sees the tab-close error immediately; `closeAc` propagates the
 	 * cancellation into the still-running `runInProcessTab` body (issue #4499).
+	 * It also stops an in-process run that outlived its call's bound
+	 * (`boundInProcessRun`).
 	 */
 	closeAc?: AbortController;
 	/** A direct `tab.waitForDownload()` call: it holds the tab until a download finishes. */
 	waitsForDownload?: boolean;
+	/** The worker failed this run and could not restore tab state after it; the tab must be recycled. */
+	recoverTab?: boolean;
+	/** Shows the caller what the tab raised while this run goes on ({@link RunInTabOptions.onNotice}). */
+	onNotice?: (text: string) => void;
 }
 
 interface TabSessionBase<TBrowser extends BrowserHandle = BrowserHandle> {
@@ -111,22 +138,36 @@ interface TabSessionBase<TBrowser extends BrowserHandle = BrowserHandle> {
 	 * Undefined when the acquirer did not identify itself.
 	 */
 	ownerSessionId?: string;
+	/** Registry id of the agent that created the tab, which a refused open names. */
+	ownerAgentId?: string;
+	/** Live session key (`instanceKey`) of the agent that created the tab; see `claimTabName`. */
+	ownerAgentKey?: string;
 	/**
 	 * Opt out of settle-freeze and idle-close reaping, and keep a page omp
 	 * opened in the user's Chrome (relay) open when the session ends. Set at
 	 * creation or explicit reuse by the owning session; another session's
-	 * reuse cannot change the tab's lifetime.
+	 * reuse cannot change the tab's lifetime. Leaving the conversation (`/new`,
+	 * `/delete`, `/resume` of another session, `/clear`) clears it on
+	 * omp-launched tabs so the idle sweep can reclaim them; forks and branches
+	 * continue the conversation and keep it (see `demotePersistTabsForOwner`).
 	 */
 	persist?: boolean;
 	/** Wall-clock (`Date.now()`) last use: create, reuse, or run start. Drives idle-close. */
 	lastActivityAt: number;
 	/**
-	 * True after a successful settle-freeze (`Page.setWebLifecycleState`
-	 * frozen). Cleared on unfreeze/create. Freeze pauses rAF/timers so an
-	 * idle animated page stops burning CPU/GPU; the renderer, worker, and
-	 * DOM state stay alive for millisecond resume.
+	 * The page's settle-freeze state (`Page.setWebLifecycleState`): true once Chromium confirmed `frozen`, false once it
+	 * confirmed `active` (and on create), "unknown" when a lifecycle command got no answer in time, so it may or may not
+	 * have landed. Freeze pauses rAF/timers so an idle animated page stops burning CPU/GPU; the renderer, worker, and
+	 * DOM state stay alive for millisecond resume. A run resumes a page in either state but false; a settle freezes a
+	 * page in either state but true, so an unconfirmed transition is checked again by the next one.
 	 */
-	frozen: boolean;
+	frozen: boolean | "unknown";
+	/**
+	 * The tab's lifecycle transition still running (a freeze or a resume, with the reconciliation of a command already
+	 * sent), settled when it has; undefined when none runs. Transitions run one at a time, in order, so a resume or a
+	 * later freeze never acts on a `frozen` flag that a command still in flight will change (see `inLifecycleLane`).
+	 */
+	lifecycle?: Promise<void>;
 }
 
 export interface WorkerTabSession extends TabSessionBase<PuppeteerBrowserHandle> {
@@ -134,6 +175,15 @@ export interface WorkerTabSession extends TabSessionBase<PuppeteerBrowserHandle>
 	worker: WorkerHandle;
 	/** omp created this page (headless, or a relay open without a target): closing the tab closes it. */
 	ownsPage: boolean;
+	/**
+	 * omp created this page on a CDP endpoint that keeps pages per connection (Lightpanda): the page closes with its
+	 * worker's connection, so a replacement worker opens a new page and loads the last URL instead of re-adopting it.
+	 */
+	connectionScoped?: boolean;
+	/** The URL the page was on before a recycle re-created it (see `connectionScoped`), for the result reporting it. */
+	recreatedFrom?: string;
+	/** What a re-created connection-scoped page needs before it loads the old URL again: the open's page options. */
+	openOptions?: Pick<AcquireTabOptions, "viewport" | "initScripts" | "downloadsPath" | "userAgent">;
 	/**
 	 * The tab's upload staging folder. It outlives the tab's workers, since Chrome reads a picked file only when the page
 	 * does, and goes with the page when omp closes it; a page left open in the user's browser keeps it until the sweep.
@@ -145,8 +195,17 @@ export interface WorkerTabSession extends TabSessionBase<PuppeteerBrowserHandle>
 	workerExitedAt?: number;
 	/** Set when a worker exited with no run in flight and the tab was reattached; the next call reports it. */
 	workerExitNotice?: string;
-	/** The tab was opened with `ignore_https_errors`; a replacement worker re-applies it. */
-	ignoreHttpsErrors?: boolean;
+	/**
+	 * Chrome refused the tab's re-adoption over what it shows (its PDF viewer, another extension's page or frame),
+	 * which this names. The tab stays open with no worker driving it, and the next call on it re-adopts it first.
+	 */
+	heldOut?: WithheldPage;
+	/** Other extensions' frames the omp relay hid in the tab that no call has reported yet. */
+	hiddenFrames?: HiddenFrame[];
+	/** The tab was opened with `insecure`; a replacement worker re-applies it. */
+	insecure?: boolean;
+	/** Where the tab's browser window is on screen, as its worker last located it (macOS, visible browsers). */
+	nativeWindow?: NativeTabWindow;
 }
 
 export interface CmuxTabSession extends TabSessionBase<CmuxBrowserHandle> {
@@ -163,12 +222,19 @@ export interface TernTabSession extends TabSessionBase<TernBrowserHandle> {
 	ternTab: Tern.TernTab;
 }
 
-export type TabSession = WorkerTabSession | CmuxTabSession | TernTabSession;
+/** A tab that is one block (a headless web view) of omp's own WebKit host process. */
+export interface WebKitTabSession extends TabSessionBase<WebKitBrowserHandle> {
+	backend: "webkit";
+	/** The block's driver: the host speaks Tern's browser protocol, so it is the Tern tab driver. */
+	ternTab: Tern.TernTab;
+}
+
+export type TabSession = WorkerTabSession | CmuxTabSession | TernTabSession | WebKitTabSession;
 
 export interface AcquireTabOptions {
 	url?: string;
 	waitUntil?: "load" | "domcontentloaded" | "networkidle0" | "networkidle2";
-	viewport?: { width: number; height: number; deviceScaleFactor?: number };
+	viewport?: Viewport;
 	target?: string;
 	signal?: AbortSignal;
 	timeoutMs: number;
@@ -191,7 +257,13 @@ export interface AcquireTabOptions {
 	/** Explicit tab user agent override. */
 	userAgent?: string;
 	/** Ignore invalid HTTPS certificates for this page. */
-	ignoreHttpsErrors?: boolean;
+	insecure?: boolean;
+	/**
+	 * Whether the tab should have a window, for a browser that can give or take
+	 * one while the tab lives (omp's WebKit host). Omitted leaves a reused tab
+	 * as it is; other browsers decide visibility when they launch.
+	 */
+	visible?: boolean;
 	cmuxSurface?: string;
 	/**
 	 * Owner id (the agent's kernel owner id) of the acquirer. Recorded on the tab when created (never on
@@ -199,10 +271,19 @@ export interface AcquireTabOptions {
 	 * dispose. Optional — omitting it opts the tab out of session-scoped reap.
 	 */
 	ownerSessionId?: string;
+	/** Registry id of the acquiring agent, recorded on a tab it creates. */
+	ownerAgentId?: string;
+	/** Session key (`instanceKey`) of the acquiring agent, recorded on a tab it creates. */
+	ownerAgentKey?: string;
+	/** Session keys of the acquiring agent's ancestors, parent first; see `claimTabName`. */
+	ancestorAgentKeys?: readonly string[];
 	/**
 	 * Keep the tab live across turn settle and idle close, and open in the
 	 * user's Chrome (relay) after the session ends. Set at creation or explicit
-	 * reuse by the owning session, never by another session's reuse.
+	 * reuse by the owning session, never by another session's reuse. The opt-out
+	 * lasts for its conversation: `/new`, `/delete`, `/resume` of another session
+	 * and `/clear` hand omp-launched persist tabs back to the idle sweep; forks and
+	 * branches keep them, and only a relay page outlives them.
 	 */
 	persist?: boolean;
 }
@@ -214,14 +295,19 @@ export interface AcquireTabResult {
 	note?: string;
 }
 
-export interface RunInTabOptions {
-	code: string;
+/** Input for {@link runInTab}: either arbitrary JS `code` or an allowlisted helper `callChain`. */
+export type RunInTabOptions = {
 	timeoutMs: number;
 	signal?: AbortSignal;
 	session: ToolSession;
 	/** The call is a direct `tab.waitForDownload()`. */
 	waitsForDownload?: boolean;
-}
+	/**
+	 * Hears what the tab raised while the run goes on (a native popup, an in-page dialog, a blocked download), at
+	 * once rather than with the run's result, so a run that later fails or hangs still shows it.
+	 */
+	onNotice?: (text: string) => void;
+} & ({ code: string; callChain?: undefined } | { callChain: readonly TabCallStep[]; code?: undefined });
 
 export interface ReleaseTabOptions {
 	kill?: boolean;
@@ -246,6 +332,7 @@ type ExitTrackedWorker = WorkerHandle & { [kWorkerExited]?: true };
 // awaits) cannot interleave and leak a worker + browser refCount.
 const acquireChains = new Map<string, Promise<void>>();
 const GRACE_MS = 750;
+const WORKER_RECOVERY_TIMEOUT_MS = 5_000;
 // Staging folders of closed tabs are swept at most this often (see `sweepUploadStaging`).
 const UPLOAD_SWEEP_INTERVAL_MS = 60 * 60 * 1000;
 let lastUploadSweep = 0;
@@ -271,21 +358,79 @@ const killedTabs = new Map<string, string>();
 const DEFAULT_TAB_CLOSE_TIMEOUT_MS = 5_000;
 // What every worker replacement resets, for results that report one.
 const WORKER_RESETS =
-	"Tab state set since it was opened was reset (tab.route routes, emulation and user agent, init scripts, element ids, the request log, HAR recording, run globals)";
+	"Tab state set since it was opened was reset (tab.route routes, emulation and user agent, init scripts, element ids, the mapping of positions on a scaled screenshot, the request log, HAR recording, run globals)";
 // What a worker recycle (`recycleTimedOutWorkerTab`) resets, for results that report one.
 const RECYCLE_RESETS = `${WORKER_RESETS}, any open dialog was dismissed, and any page still loading was stopped.`;
+// How to give a call that ran out of time a longer budget; nothing once it had the browser tool's maximum.
+function longerBudgetHint(timeoutMs: number): string {
+	if (timeoutMs >= TOOL_TIMEOUTS.browser.max * 1000) return "";
+	return ` To give long page work more time, raise the Eval cell's \`timeout\` or pass \`timeout\` to \`tab.run\` (seconds, at most ${TOOL_TIMEOUTS.browser.max}); also raise or disable \`tools.maxTimeout\` if it caps that budget.`;
+}
+/** Reports the recycle after a run whose request interception could not be reset. */
+function interceptionResetNote(reattached: boolean | Error): string {
+	return reattached === true
+		? `Browser request interception could not be reset after this run; the tab was reattached to a new worker. ${RECYCLE_RESETS}`
+		: reattached === false
+			? "Browser request interception could not be reset after this run; the tab was closed."
+			: `Browser request interception could not be reset after this run. ${reattached.message}`;
+}
 const RENDERER_RELOADED_NOTE = `This tab's renderer had crashed, so the tab was reattached to a new worker and its page reloaded. ${RECYCLE_RESETS}`;
+/** What a recycle of a connection-scoped tab (see `WorkerTabSession.connectionScoped`) did to its page. */
+function recreatedPageNote(tab: WorkerTabSession): string {
+	const from = tab.recreatedFrom;
+	const landed =
+		!from || from === "about:blank"
+			? "which starts on about:blank"
+			: tab.info.url === from
+				? `and loaded ${from} again`
+				: `but could not load ${from} again; it is on ${tab.info.url}`;
+	return `This CDP endpoint keeps each page on the connection that opened it, so the tab's page closed with its old worker: omp opened a new page for the tab on a new worker, ${landed}. The old page's JavaScript state, and the cookies and storage its connection held, are gone.`;
+}
 const DEBUGGER_DETACH_CAUSE =
 	"Chrome does this when another extension's frame loads in the tab, such as a password manager's inline autofill menu";
 const DEBUGGER_DETACH_REFUSAL =
 	"Chrome refuses the attach while another extension's frame, such as a password manager's inline autofill menu, is open in it";
+
+/** Most hidden frames one notice names; the rest are counted. */
+const MAX_HIDDEN_FRAMES_NAMED = 5;
+
+/** Record frames the omp relay reports it hid in `tab`, for the next call on it to report. */
+function noteHiddenFrames(tab: WorkerTabSession, frames: HiddenFrame[] | undefined): void {
+	if (frames && frames.length > 0) (tab.hiddenFrames ??= []).push(...frames);
+}
+
+/**
+ * What the omp relay hid in `tab` since a call last said so, worded for the agent to pass on to the user, who lost
+ * the frame too; `undefined` when nothing was hidden. Clears the record.
+ */
+function takeHiddenFramesNotice(tab: TabSession | undefined): string | undefined {
+	if (tab?.backend !== "worker" || !tab.hiddenFrames) return undefined;
+	const frames = new Map<string, { extensionId: string; path: string; title?: string }>();
+	for (const { extensionId, path, title } of tab.hiddenFrames) {
+		// Quoted: the path is the page's text and the title the other extension's, which the notice labels as such
+		// rather than as a name Chrome vouches for.
+		const frame = { extensionId, path: JSON.stringify(path), ...(title ? { title: JSON.stringify(title) } : {}) };
+		frames.set(JSON.stringify(frame), frame);
+	}
+	tab.hiddenFrames = undefined;
+	const named = [...frames.values()].slice(0, MAX_HIDDEN_FRAMES_NAMED);
+	return prompt
+		.render(hiddenFramesNotice, { frames: named, more: frames.size - named.length, several: frames.size > 1 })
+		.trim();
+}
+
 /** Chrome's `chrome.debugger.onDetach` reason when the user pressed Cancel on its debugging bar. */
 const USER_CANCELLED_DEBUGGER = "canceled_by_user";
 // Init budget for the worker that replaces one that exited on its own; adopting a live page takes well under a second.
 const WORKER_EXIT_REATTACH_TIMEOUT_MS = 10_000;
 // A replacement worker that exits on its own this soon after the previous exit closes the tab instead of looping.
 const WORKER_EXIT_RETRY_WINDOW_MS = 10_000;
-class RecoverableWorkerError extends ToolError {}
+// Bound on a whole target lookup: listing, Chromium's answer, and the wait for this connection to list a page Chromium
+// still has (the tab worker bounds its own wait the same). The lookup waits on no cleanup. Overridable in tests.
+const TARGET_LOOKUP_TIMEOUT_MS = 5_000;
+let targetLookupTimeoutMs = TARGET_LOOKUP_TIMEOUT_MS;
+/** Chromium's reply for a target it does not have (content/browser/devtools/protocol/target_handler.cc, kTargetNotFound). */
+const NO_SUCH_TARGET = "No target with given id found";
 /** A message from a tab worker failed to deserialize; the worker keeps running. */
 class WorkerMessageError extends ToolError {}
 /** A worker `tab.goto` outlasted its budget; the page stays on what loaded. */
@@ -309,9 +454,68 @@ class DebuggerDetachedError extends ToolError {
 		readonly when: "during" | "before",
 		/** Chrome's reason for the detach (`target_closed`, `canceled_by_user`). */
 		readonly reason: string,
+		/** Where the tab was going when Chrome detached, as the relay reported it. */
+		readonly url: string | undefined,
 	) {
 		super(message);
 	}
+}
+/** A relay tab's new worker could not adopt it: Chrome keeps omp out of it over what it shows. */
+class TabWithheldError extends ToolError {
+	constructor(
+		message: string,
+		readonly page: WithheldPage,
+	) {
+		super(message);
+	}
+}
+/** The worker's page no longer reached its target (detached main frame, closed session); the tab is re-adopted. */
+class PageSessionLostError extends ToolError {
+	constructor(
+		message: string,
+		/** `during`: the run's code had started, so its input may already have landed. */
+		readonly when: "during" | "before",
+		/** The page itself closed: re-adopting it fails, and a connection-scoped tab must not re-create it. */
+		readonly closed: boolean,
+	) {
+		super(message);
+	}
+}
+/**
+ * Chrome refused a relay tab's re-adoption over what it shows (its PDF viewer, another extension's page or frame).
+ * The tab is not closed for that: it stays open as it is, and the next call on it re-adopts it.
+ */
+class TabHeldOutError extends ToolError {
+	constructor(
+		context: string | undefined,
+		readonly page: WithheldPage,
+	) {
+		super(`${context ? `${context}. ` : ""}${heldOutReport(page)}`);
+	}
+}
+function heldOutReport(page: WithheldPage): string {
+	if (page.kind === "frame") {
+		return `omp could not reattach to the tab: ${DEBUGGER_DETACH_REFUSAL}, and that frame was still there after omp cleared it. omp kept the tab open as it is, and the next call on it reattaches to it; if that call fails the same way, the frame stays until the user closes it in Chrome (Escape, or a click elsewhere on the page). ${HELD_OUT_RECOVERY}. If the tab shows a PDF, Chrome's PDF viewer is that frame and stays until the tab leaves the PDF; ${PDF_FETCH_HINT}`;
+	}
+	return `omp could not reattach to the tab: it shows ${describeWithheldPage(page)}, where Chrome lets no other extension debug. omp kept the tab as it is: the relay attaches to it again once the tab leaves that page, and the next call on it then works. ${HELD_OUT_RECOVERY}${page.kind === "pdf" ? `; ${PDF_FETCH_HINT}` : ""}`;
+}
+/** How the agent gets a held-out tab back without the user. */
+const HELD_OUT_RECOVERY =
+	"To move it off that page, call tab.back() or tab.goto(url) on it (tab.forward() and tab.reload() too): omp makes those with Chrome's tab API, which needs no debugger, then reattaches";
+/** Rethrow a {@link TabHeldOutError} with what the call was doing when the tab was lost, and any other error as is. */
+function heldOutWith(context: string): (error: unknown) => never {
+	return error => {
+		throw error instanceof TabHeldOutError ? new TabHeldOutError(context, error.page) : error;
+	};
+}
+/**
+ * What made Chrome detach omp from a relay tab going to `url`: the page it went to when its URL names one no other
+ * extension may debug (Chrome's PDF viewer, another extension's page), else the likelier frame of another extension.
+ */
+function detachCause(url: string | undefined): string {
+	const page = detachedToPage(url);
+	if (!page) return DEBUGGER_DETACH_CAUSE;
+	return `The tab went to ${describeWithheldPage(page)}, where Chrome lets no other extension debug${page.kind === "pdf" ? `; ${PDF_FETCH_HINT}` : ""}`;
 }
 const REPORTED_INIT_FAILURE = Symbol("reported-init-failure");
 
@@ -341,6 +545,16 @@ async function waitForTabCleanup<T>(
 	}
 }
 
+/** The live worker tabs whose browser can raise native popups, for `browser.chromeDialogs()`. */
+export function popupTabs(): PopupTab[] {
+	const found: PopupTab[] = [];
+	for (const [name, tab] of tabs) {
+		if (tab.backend !== "worker" || tab.state !== "alive") continue;
+		found.push({ name, window: tab.nativeWindow, browserPid: tab.browser.pid });
+	}
+	return found;
+}
+
 export function getTab(name: string): TabSession | undefined {
 	return tabs.get(name);
 }
@@ -363,16 +577,70 @@ export interface ManagedTabInfo {
 
 /** List the currently alive tabs in the managed-tab registry. */
 export function listTabs(): ManagedTabInfo[] {
-	return [...tabs.values()]
-		.filter(tab => tab.state === "alive")
-		.map(tab => ({
-			name: tab.name,
-			url: tab.info.url,
-			title: tab.info.title ?? "",
-			targetId: tab.targetId,
-			kind: tab.kindTag,
-			persist: tab.persist ?? false,
-		}));
+	const live: TabSession[] = [];
+	for (const tab of tabs.values()) {
+		if (tab.state !== "alive") continue;
+		if (!workerTargetGone(tab)) {
+			live.push(tab);
+			continue;
+		}
+		// The browser no longer lists the tab's page: release the name rather than list a tab every call fails on.
+		void forceKillTab(tab, `Tab ${JSON.stringify(tab.name)}'s page closed outside omp`).catch(() => undefined);
+	}
+	return live.map(tab => ({
+		name: tab.name,
+		url: tab.info.url,
+		title: tab.info.title ?? "",
+		targetId: tab.targetId,
+		kind: tab.kindTag,
+		persist: tab.persist ?? false,
+	}));
+}
+
+/**
+ * Whether a worker tab's page is gone from its browser's target list. Only a connected browser whose targets
+ * Puppeteer discovers itself answers; the relay lists the tabs its extension reports, so its tabs are never judged,
+ * and no other connection lists a connection-scoped page.
+ */
+function workerTargetGone(tab: TabSession): boolean {
+	if (tab.backend !== "worker" || tab.kindTag === "relay" || tab.connectionScoped) return false;
+	const browser = tab.browser.browser;
+	if (!browser.connected) return false;
+	return !browser.targets().some(target => privateTargetId(target) === tab.targetId);
+}
+
+/** The agent opening a tab, as `acquireTab` records it on a tab it creates and `claimTabName` checks it. */
+export type TabOpener = Pick<
+	AcquireTabOptions,
+	"ownerSessionId" | "ownerAgentId" | "ownerAgentKey" | "ancestorAgentKeys"
+>;
+
+/**
+ * Refuses an open naming `tab` that would take over another agent's tab. Tab names are one namespace across the agents
+ * on a thread, so an open may reuse its own tab, an unowned one, or one an ancestor opened (a parent hands its tab to a
+ * subagent by name), and is refused any other: it would drive or close a page that agent is still using. An ancestor's
+ * tab is only reused as it is: an open that would close it to reopen it (`"replace"`) is refused, since the reopened
+ * tab would belong to the caller and close the page the ancestor may still be using. A tab already being closed holds
+ * no claim: the open joins its release and opens its own, as on any dead tab.
+ *
+ * The tab's creator is an ancestor when its session key is among the caller's ancestors (`ancestorAgentKeys`).
+ *
+ * Ownerless tabs and ownerless openers (an SDK host that passes no `ownerSessionId`) are not checked: names are then
+ * shared as before ownership existed, and the caller keeps them apart.
+ */
+export function claimTabName(tab: TabSession, opener: TabOpener, use: "reuse" | "replace"): void {
+	if (tab.state !== "alive" || !tab.ownerSessionId || !opener.ownerSessionId) return;
+	if (tab.ownerSessionId === opener.ownerSessionId) return;
+	const owner = tab.ownerAgentId === undefined ? "" : ` (${tab.ownerAgentId})`;
+	if (tab.ownerAgentKey !== undefined && opener.ancestorAgentKeys?.includes(tab.ownerAgentKey)) {
+		if (use === "reuse") return;
+		throw new ToolError(
+			`Tab ${JSON.stringify(tab.name)} was opened by an agent this one descends from${owner}; reopen it with the app and options it was opened with to reuse it, or open your own tab under another name.`,
+		);
+	}
+	throw new ToolError(
+		`Tab ${JSON.stringify(tab.name)} is open in another agent${owner}; open your own tab under another name.`,
+	);
 }
 
 export function acquireTab(name: string, browser: BrowserHandle, opts: AcquireTabOptions): Promise<AcquireTabResult> {
@@ -388,11 +656,14 @@ export function acquireTab(name: string, browser: BrowserHandle, opts: AcquireTa
 		async value => {
 			await releaseBrowser(browser, { kill: false });
 			// A worker that exited with no run in flight left the reset unreported; reusing its tab reports it.
+			const notes: string[] = [];
 			if (!value.created && value.tab.backend === "worker" && value.tab.workerExitNotice) {
-				const notice = value.tab.workerExitNotice;
+				notes.push(value.tab.workerExitNotice);
 				value.tab.workerExitNotice = undefined;
-				return { ...value, note: value.note ? `${notice}\n${value.note}` : notice };
 			}
+			const hidden = takeHiddenFramesNotice(value.tab);
+			if (hidden) notes.push(hidden);
+			if (notes.length > 0) return { ...value, note: [...notes, value.note].filter(Boolean).join("\n") };
 			return value;
 		},
 		async error => {
@@ -440,13 +711,19 @@ async function acquireTabImpl(
 	if (reattaching) await reattaching;
 	const existing = tabs.get(name);
 	if (existing) {
+		claimTabName(existing, opts, "reuse");
+		if (existing.backend === "webkit" && existing.ternTab.rendererFailure) {
+			throw existing.ternTab.rendererFailure;
+		}
 		if (existing.browser === browser && existing.state === "alive") {
 			const requestedCmuxSurface = "client" in browser ? (opts.cmuxSurface ?? browser.surface) : undefined;
 			if (existing.backend === "cmux" && existing.cmuxAttachedSurface !== requestedCmuxSurface) {
+				claimTabName(existing, opts, "replace");
 				holdBrowser(browser);
 				tempHold = true;
 				await releaseTab(name, { kill: false });
 			} else if (opts.dialogs !== undefined && opts.dialogs !== existing.dialogPolicy) {
+				claimTabName(existing, opts, "replace");
 				holdBrowser(browser);
 				tempHold = true;
 				await releaseTab(name, { kill: false });
@@ -454,25 +731,37 @@ async function acquireTabImpl(
 				(opts.allowedDomains !== undefined && !sameAllowedDomains(opts.allowedDomains, existing.allowedDomains)) ||
 				(existing.backend === "tern" && opts.target !== undefined && !(await adoptsSameBlock(existing, opts)))
 			) {
+				claimTabName(existing, opts, "replace");
 				holdBrowser(browser);
 				tempHold = true;
 				await releaseTab(name, { kill: false });
 			} else {
+				// Worker-init options cannot reach a live tab. An open recycles its own tab for them before it is
+				// queued; an ancestor's tab that was published while the open waited is not its to recycle.
+				if (
+					(opts.initScripts?.length ?? 0) > 0 ||
+					opts.downloadsPath !== undefined ||
+					opts.userAgent !== undefined ||
+					opts.insecure === true
+				) {
+					claimTabName(existing, opts, "replace");
+				}
+				readoptHeldOutTab(name, opts.timeoutMs);
+				const readopting = awaitWorkerRecovery(name, opts, "Browser tab open aborted");
+				if (readopting) await readopting;
 				// Reuse counts as use: refresh the idle clock and resume a
 				// settle-frozen page before driving it again. A refused
 				// resume fails the open here with the same actionable
 				// error a run would raise, instead of reporting a reuse
 				// that can never execute.
 				existing.lastActivityAt = Date.now();
-				// Resume BEFORE applying `persist` below: flipping the flag
-				// first would make `isSettleManaged` reject this very
-				// resume, so reopening a frozen tab with `persist: true`
-				// would always fail.
-				if (!(await unfreezeTabSession(existing))) {
-					throw new ToolError(
-						`Tab ${JSON.stringify(name)} is frozen and could not be resumed. Close and reopen it.`,
-					);
-				}
+				// Resume BEFORE applying `persist` below: the resume waits
+				// for a freeze still in flight to be reconciled, so the tab
+				// never turns persistent over a page that freeze is about
+				// to leave frozen.
+				const resume = await unfreezeTabSession(existing, opts.signal);
+				if (opts.signal?.aborted) throw new ToolAbortError("Browser tab open aborted");
+				if (!resume.resumed) throw frozenTabError(name, resume);
 				// The worker may have exited while the resume awaited Chrome: once its reattach settles, start over, so
 				// the open reuses the reattached tab or opens a fresh one, as an open arriving during a reattach does.
 				const reattachingMeanwhile = awaitWorkerRecovery(name, opts, "Browser tab open aborted");
@@ -487,31 +776,48 @@ async function acquireTabImpl(
 				if (opts.persist !== undefined && existing.ownerSessionId === opts.ownerSessionId) {
 					existing.persist = opts.persist;
 				}
-				const reuseSteps: string[] = [];
-				if (opts.viewport && browser.kind.kind !== "cmux" && browser.kind.kind !== "tern") {
-					// Only a hidden headless tab has an emulated scale to fall back on; other windows keep their own (0).
-					const ownScale = browser.kind.kind === "headless" && browser.kind.headless ? undefined : 0;
-					const dsf = opts.viewport.deviceScaleFactor ?? ownScale;
-					reuseSteps.push(
-						`await page.setViewport({ width: ${opts.viewport.width}, height: ${opts.viewport.height}, deviceScaleFactor: ${dsf === undefined ? "undefined" : String(dsf)} });`,
-					);
+				// A re-created connection-scoped page takes the size the tab last asked for.
+				if (opts.viewport && existing.backend === "worker" && existing.openOptions) {
+					existing.openOptions.viewport = opts.viewport;
 				}
-				if (opts.viewport && existing.backend === "tern") {
-					reuseSteps.push(
-						`await tab.emulate({ viewport: ${JSON.stringify({ width: opts.viewport.width, height: opts.viewport.height, scale: opts.viewport.deviceScaleFactor })} });`,
-					);
-				}
-				const reuse = async (): Promise<string | undefined> => {
-					if (reuseSteps.length) {
-						await runInTabWithSnapshot(
-							name,
-							{
-								code: reuseSteps.join("\n"),
+				const reuseViewportCall: RunTabOptions | undefined = !opts.viewport
+					? undefined
+					: existing.backend === "tern" || existing.backend === "webkit"
+						? {
+								callChain: [
+									{
+										method: "emulate",
+										args: [
+											{
+												viewport: {
+													width: opts.viewport.width,
+													height: opts.viewport.height,
+													scale: opts.viewport.deviceScaleFactor,
+													isMobile: opts.viewport.isMobile,
+													hasTouch: opts.viewport.hasTouch,
+												},
+											},
+										],
+									},
+								],
 								timeoutMs: opts.timeoutMs,
 								signal: opts.signal,
-							},
-							{ cwd: getProjectDir() },
-						);
+							}
+						: existing.backend === "worker"
+							? (() => {
+									// Only a hidden headless tab has an emulated scale to fall back on; other windows keep their own (0).
+									const ownScale = browser.kind.kind === "headless" && browser.kind.headless ? undefined : 0;
+									const dsf = opts.viewport.deviceScaleFactor ?? ownScale;
+									return {
+										code: `await page.setViewport({ width: ${opts.viewport.width}, height: ${opts.viewport.height}, deviceScaleFactor: ${dsf === undefined ? "undefined" : String(dsf)}, isMobile: ${opts.viewport.isMobile === true}, hasTouch: ${opts.viewport.hasTouch === true} });`,
+										timeoutMs: opts.timeoutMs,
+										signal: opts.signal,
+									};
+								})()
+							: undefined;
+				const reuse = async (): Promise<string | undefined> => {
+					if (reuseViewportCall) {
+						await runInTabWithSnapshot(name, reuseViewportCall, { cwd: getProjectDir() });
 					}
 					if (opts.url) return await navigateOpenedTab(name, opts.url, opts, startedAt);
 				};
@@ -530,10 +836,18 @@ async function acquireTabImpl(
 					if (navigationNote) note += `\n${navigationNote}`;
 				}
 				// The user may have navigated or switched tabs since: the result reports where the page is now.
-				if (existing.backend === "tern") existing.info = await existing.ternTab.readyInfo();
+				if (existing.backend === "tern" || existing.backend === "webkit") {
+					existing.info = await existing.ternTab.readyInfo();
+				} else if (existing.backend === "worker") {
+					await refreshWorkerInfo(existing);
+				}
+				if (existing.backend === "webkit" && opts.visible !== undefined) {
+					await setWebKitTabShown(existing, opts.visible);
+				}
 				return { tab: tabs.get(name)!, created: false, note };
 			}
 		} else {
+			claimTabName(existing, opts, "replace");
 			if (existing.browser === browser) {
 				holdBrowser(browser);
 				tempHold = true;
@@ -542,10 +856,14 @@ async function acquireTabImpl(
 		}
 	}
 
-	if ("client" in browser || "tern" in browser) {
+	if ("client" in browser || "tern" in browser || "webkit" in browser) {
 		try {
 			const result =
-				"client" in browser ? await acquireCmuxTab(name, browser, opts) : await acquireTernTab(name, browser, opts);
+				"client" in browser
+					? await acquireCmuxTab(name, browser, opts)
+					: "tern" in browser
+						? await acquireTernTab(name, browser, opts)
+						: await acquireWebKitTab(name, browser, opts);
 			if (tempHold) await releaseBrowser(browser, { kill: false });
 			return result;
 		} catch (error) {
@@ -611,6 +929,13 @@ async function acquireTabImpl(
 		}
 	}
 
+	// Probed before the abort check below, so an open cancelled meanwhile still leaves nothing behind. Only a target
+	// list that answers without the page marks it connection-scoped; a probe that fails says nothing about scoping.
+	const connectionScoped =
+		browser.kind.kind === "connected" &&
+		ownsPage(initPayload) &&
+		(await listedOnSupervisorConnection(browser, info.targetId)) === false;
+
 	// If the caller aborted while we were spawning/initializing the worker, tear
 	// the freshly-built worker down before publishing the tab so the browser
 	// refCount (which `holdBrowser` below would take) never grows for a tab
@@ -641,18 +966,30 @@ async function acquireTabImpl(
 		kindTag: browser.kind.kind,
 		ownsPage: ownsPage(initPayload),
 		ownerSessionId: opts.ownerSessionId,
+		ownerAgentId: opts.ownerAgentId,
+		ownerAgentKey: opts.ownerAgentKey,
 		persist: opts.persist ?? false,
 		lastActivityAt: Date.now(),
 		frozen: false,
 		uploadDir: initPayload.uploadDir,
-		ignoreHttpsErrors: opts.ignoreHttpsErrors,
+		insecure: opts.insecure,
+		connectionScoped,
+		openOptions: connectionScoped
+			? {
+					viewport: opts.viewport,
+					initScripts: opts.initScripts,
+					downloadsPath: opts.downloadsPath,
+					userAgent: opts.userAgent,
+				}
+			: undefined,
 	};
 	attachTabWorker(tab, worker);
+	noteHiddenFrames(tab, info.hiddenFrames);
 	tabs.set(name, tab);
 	sweepClosedTabUploads();
 	// Durably record ownership so another live omp process can reap this page if
 	// this process dies abnormally before its own teardown closes the tab.
-	const scope = sharedScopeOf(browser);
+	const scope = sharedTargetScopeOf(browser);
 	if (scope) void recordSharedTarget(scope, info.targetId);
 	const note = opts.url ? await navigateOpenedTab(name, opts.url, opts, startedAt, tab) : undefined;
 	return { tab, created: true, note };
@@ -662,9 +999,10 @@ async function acquireTabImpl(
  * Navigate a tab for an open, within what is left of the open's budget. A
  * page that outlasts it fails with goto's own report while the tab stays on
  * what loaded, instead of losing to the open's bare deadline. A tab this open
- * created (`created`) is kept for that timeout or a successfully recovered relay
- * detach: other navigation failures, or an open cancelled or past its deadline,
- * close it again so the failed open leaves nothing behind.
+ * created (`created`) is kept for that timeout, a successfully recovered relay
+ * detach, or one Chrome refused over another extension's frame: other
+ * navigation failures, or an open cancelled or past its deadline, close it
+ * again so the failed open leaves nothing behind.
  */
 async function navigateOpenedTab(
 	name: string,
@@ -679,7 +1017,7 @@ async function navigateOpenedTab(
 		await runInTabWithSnapshot(
 			name,
 			{
-				code: `await tab.goto(${JSON.stringify(url)}, { waitUntil: ${JSON.stringify(opts.waitUntil ?? "load")} });`,
+				callChain: [{ method: "goto", args: [url, { waitUntil: opts.waitUntil ?? "load" }] }],
 				// tab.goto bounds itself to the cell budget less CELL_BUDGET_SLACK_MS.
 				timeoutMs: gotoMs + CELL_BUDGET_SLACK_MS,
 				signal: opts.signal,
@@ -693,13 +1031,18 @@ async function navigateOpenedTab(
 		if (
 			created &&
 			(opts.signal?.aborted ||
-				!(error instanceof NavigationTimeoutError || error instanceof DebuggerReattachedError))
+				!(
+					error instanceof NavigationTimeoutError ||
+					error instanceof DebuggerReattachedError ||
+					error instanceof TabHeldOutError
+				))
 		) {
 			await rollBackCreatedTab(name, created);
 			throw error;
 		}
 		if (
 			error instanceof ToolAbortError ||
+			error instanceof TabHeldOutError ||
 			error instanceof RendererCrashedError ||
 			!(error instanceof Error) ||
 			tabs.get(name)?.state !== "alive"
@@ -734,6 +1077,7 @@ async function acquireCmuxTab(
 	browser: CmuxBrowserHandle,
 	opts: AcquireTabOptions,
 ): Promise<AcquireTabResult> {
+	assertNoMobileViewport(opts.viewport);
 	if (opts.allowedDomains?.length) {
 		throw new ToolError("browser.open allowed_domains is not supported on the cmux backend");
 	}
@@ -752,9 +1096,16 @@ async function acquireCmuxTab(
 			const params: Record<string, unknown> = { url: opts.url ?? "about:blank", focus: false };
 			if (process.env.CMUX_WORKSPACE_ID) params.workspace_id = process.env.CMUX_WORKSPACE_ID;
 			if (process.env.CMUX_SURFACE_ID) params.surface_id = process.env.CMUX_SURFACE_ID;
-			const result = await browser.client.request("browser.open_split", params, { timeoutMs: opts.timeoutMs });
+			const result = await browser.client
+				.request("browser.open_split", params, { timeoutMs: opts.timeoutMs })
+				.catch((error: unknown) => {
+					if (error instanceof ToolError && !(error instanceof ToolAbortError)) {
+						throw new CmuxUnavailableError(error.message);
+					}
+					throw error;
+				});
 			if (typeof result.surface_id !== "string" || result.surface_id.length === 0) {
-				throw new ToolError("cmux browser.open_split did not return a surface_id");
+				throw new CmuxUnavailableError("cmux browser.open_split did not return a surface_id");
 			}
 			surfaceId = result.surface_id;
 			ownsSurface = true;
@@ -799,6 +1150,8 @@ async function acquireCmuxTab(
 			kindTag: browser.kind.kind,
 			cmuxAttachedSurface: attachedSurface,
 			ownerSessionId: opts.ownerSessionId,
+			ownerAgentId: opts.ownerAgentId,
+			ownerAgentKey: opts.ownerAgentKey,
 			persist: opts.persist ?? false,
 			lastActivityAt: Date.now(),
 			frozen: false,
@@ -838,11 +1191,40 @@ async function adoptsSameBlock(existing: TernTabSession, opts: AcquireTabOptions
  * with `opts.target` adopt the user's browser block it names (released again,
  * never closed, on failure and on close).
  */
+/** Session fields of a freshly opened Tern-driver block (a Tern PiP or an omp WebKit block). */
+function ternDriverTabFields<TBrowser extends TernBrowserHandle | WebKitBrowserHandle>(
+	name: string,
+	browser: TBrowser,
+	ternTab: Tern.TernTab,
+	info: ReadyInfo,
+	opts: AcquireTabOptions,
+): TabSessionBase<TBrowser> & { ternTab: Tern.TernTab } {
+	return {
+		name,
+		browser,
+		targetId: String(ternTab.block),
+		ternTab,
+		state: "alive",
+		info,
+		pending: new Map(),
+		dialogPolicy: opts.dialogs,
+		allowedDomains: opts.allowedDomains ? [...opts.allowedDomains] : undefined,
+		kindTag: browser.kind.kind,
+		ownerSessionId: opts.ownerSessionId,
+		ownerAgentId: opts.ownerAgentId,
+		ownerAgentKey: opts.ownerAgentKey,
+		persist: opts.persist ?? false,
+		lastActivityAt: Date.now(),
+		frozen: false,
+	};
+}
+
 async function acquireTernTab(
 	name: string,
 	browser: TernBrowserHandle,
 	opts: AcquireTabOptions,
 ): Promise<AcquireTabResult> {
+	assertNoMobileViewport(opts.viewport);
 	// Tern's driver stays out of sessions that never open a Tern tab.
 	const { TernTab } = await import("./tern/tern-tab");
 	const settings = {
@@ -856,7 +1238,7 @@ async function acquireTernTab(
 		initScripts: opts.initScripts,
 		downloadsPath: opts.downloadsPath,
 		userAgent: opts.userAgent,
-		ignoreHttpsErrors: opts.ignoreHttpsErrors,
+		insecure: opts.insecure,
 	};
 	let ternTab: Tern.TernTab;
 	if (opts.target === undefined) {
@@ -876,23 +1258,7 @@ async function acquireTernTab(
 		const info = await ternTab.readyInfo();
 		if (opts.signal?.aborted) throw new ToolAbortError("Browser tab open aborted");
 		holdBrowser(browser);
-		const tab: TernTabSession = {
-			name,
-			browser,
-			targetId: String(ternTab.block),
-			backend: "tern",
-			ternTab,
-			state: "alive",
-			info,
-			pending: new Map(),
-			dialogPolicy: opts.dialogs,
-			allowedDomains: opts.allowedDomains ? [...opts.allowedDomains] : undefined,
-			kindTag: browser.kind.kind,
-			ownerSessionId: opts.ownerSessionId,
-			persist: opts.persist ?? false,
-			lastActivityAt: Date.now(),
-			frozen: false,
-		};
+		const tab: TernTabSession = { ...ternDriverTabFields(name, browser, ternTab, info, opts), backend: "tern" };
 		tabs.set(name, tab);
 		return { tab, created: true };
 	} catch (error) {
@@ -901,22 +1267,164 @@ async function acquireTernTab(
 	}
 }
 
-export async function runInTab(name: string, opts: RunInTabOptions): Promise<RunResultOk> {
-	const result = await runInTabWithSnapshot(
-		name,
-		{
-			code: opts.code,
+/**
+ * Open a block of omp's WebKit host through the Tern tab driver: a blank
+ * block configured like a Tern PiP (plus the host's `identity` noise seed,
+ * one per session), then the first real navigation. The block closes again
+ * when anything after its open fails. A host that cannot open and configure
+ * even its first blank block is unusable here ({@link WebKitUnavailableError},
+ * so the open falls back to Chromium); a failed navigation is the page's
+ * failure and stays one. `opts.target` names nothing: the host has no pages
+ * of the user's.
+ */
+async function acquireWebKitTab(
+	name: string,
+	browser: WebKitBrowserHandle,
+	opts: AcquireTabOptions,
+): Promise<AcquireTabResult> {
+	assertNoMobileViewport(opts.viewport);
+	// Loaded on first use, like `acquireTernTab`: the driver stays out of sessions that never open such a tab.
+	const { TernTab } = await import("./tern/tern-tab");
+	const startedAt = performance.now();
+	let firstTab = true;
+	for (const tab of tabs.values()) {
+		if (tab.browser === browser && tab.state === "alive") firstTab = false;
+	}
+	let ternTab: Tern.TernTab;
+	try {
+		ternTab = await TernTab.open(browser.webkit.client, {
+			name,
+			// The host has no panes: it accepts and ignores the owner.
+			pane: 0,
+			viewport: opts.viewport ?? DEFAULT_VIEWPORT,
 			timeoutMs: opts.timeoutMs,
 			signal: opts.signal,
-			session: opts.session,
-			waitsForDownload: opts.waitsForDownload,
-		},
-		{
-			cwd: opts.session.cwd,
-			browserScreenshotDir: expandBrowserScreenshotDir(opts.session),
-			excludeWebP: webpExclusionForModel(opts.session.getActiveModel?.()),
-		},
-	);
+			dialogs: opts.dialogs,
+			allowedDomains: opts.allowedDomains,
+			initScripts: opts.initScripts,
+			downloadsPath: opts.downloadsPath,
+			userAgent: opts.userAgent,
+			insecure: opts.insecure,
+			identitySeed: browser.webkit.identitySeed(opts.ownerSessionId),
+		});
+	} catch (error) {
+		// A timeout spent the open's budget: nothing is left for Chromium to open in.
+		if (firstTab && error instanceof TernError && error.kind !== "timeout" && !opts.signal?.aborted) {
+			throw new WebKitUnavailableError(error.message);
+		}
+		throw error;
+	}
+	try {
+		// Before the navigation below: documents loaded afterwards see it.
+		await ternTab.setFileAccess(true);
+		if (opts.url && opts.url !== "about:blank") {
+			try {
+				await ternTab.goto(opts.url, {
+					waitUntil: opts.waitUntil ?? "load",
+					timeoutMs: Math.max(1, opts.timeoutMs - (performance.now() - startedAt)),
+				});
+			} catch (error) {
+				// An engine built without TLS (ABKit on Windows) cannot load any https page: the open goes to Chromium.
+				const message = error instanceof Error ? error.message : String(error);
+				if (WEBKIT_NO_TLS.test(message))
+					throw new WebKitUnavailableError(`its engine has no TLS support: ${message}`);
+				throw error;
+			}
+		}
+		const info = await ternTab.readyInfo();
+		if (opts.signal?.aborted) throw new ToolAbortError("Browser tab open aborted");
+		if (opts.visible) {
+			await browser.webkit.show(ternTab.block, webKitWindowTitle(name));
+		}
+		holdBrowser(browser);
+		const tab: WebKitTabSession = { ...ternDriverTabFields(name, browser, ternTab, info, opts), backend: "webkit" };
+		tabs.set(name, tab);
+		return { tab, created: true };
+	} catch (error) {
+		await ternTab.close({ timeoutMs: DEFAULT_TAB_CLOSE_TIMEOUT_MS }).catch(() => undefined);
+		throw error;
+	}
+}
+
+/** Tern, WebKit and cmux pages take a size only: a mobile or touch viewport needs Chromium. */
+function assertNoMobileViewport(viewport: Viewport | undefined): void {
+	if (viewport?.isMobile || viewport?.hasTouch) {
+		throw new ToolError('This browser cannot emulate a mobile or touch viewport; open the tab with app: "chromium".');
+	}
+}
+
+/** The WebKit engine's navigation error when it was built without TLS. */
+const WEBKIT_NO_TLS = /TLS support is not available/i;
+
+/** The title of a WebKit tab's window: the tab's name, which is how the user and the agent both know it. */
+function webKitWindowTitle(name: string): string {
+	return `${name} — omp browser`;
+}
+
+/** Give a live WebKit tab its window, or take it away; the page goes on either way. */
+async function setWebKitTabShown(tab: WebKitTabSession, shown: boolean): Promise<void> {
+	const host = tab.browser.webkit;
+	const block = tab.ternTab.block;
+	if (shown === host.isShown(block)) return;
+	if (shown) await host.show(block, webKitWindowTitle(tab.name));
+	else await host.hide(block);
+}
+
+/**
+ * Apply a browser mode change to the WebKit tabs that are open now: each one
+ * whose host can show windows gains its window, or loses it. Tabs of a host
+ * that cannot are left as they are. Throws the first failure after trying
+ * every tab.
+ */
+export async function setWebKitTabsShown(shown: boolean): Promise<void> {
+	let failure: unknown;
+	// oxlint-disable-next-line unicorn/no-useless-spread -- snapshot: the loop body may add or remove tabs
+	for (const tab of [...tabs.values()]) {
+		if (tab.backend !== "webkit" || tab.state !== "alive" || !tab.browser.webkit.canShow) continue;
+		try {
+			await setWebKitTabShown(tab, shown);
+		} catch (error) {
+			failure ??= error;
+		}
+	}
+	if (failure !== undefined) throw failure;
+}
+
+function notAliveMessage(name: string): string {
+	const quoted = JSON.stringify(name);
+	return `Tab ${quoted} is not open (never opened, or closed since). Open it with await browser.open({ name: ${quoted} }) (Python: await browser.open(name=${quoted})), passing the url and app it was opened with.`;
+}
+
+export async function runInTab(name: string, opts: RunInTabOptions): Promise<RunResultOk> {
+	const model = opts.session.getActiveModel?.();
+	const invocation: RunTabOptions = opts.callChain
+		? {
+				callChain: opts.callChain,
+				timeoutMs: opts.timeoutMs,
+				signal: opts.signal,
+				session: opts.session,
+				waitsForDownload: opts.waitsForDownload,
+				onNotice: opts.onNotice,
+			}
+		: {
+				code: opts.code,
+				timeoutMs: opts.timeoutMs,
+				signal: opts.signal,
+				session: opts.session,
+				waitsForDownload: opts.waitsForDownload,
+				onNotice: opts.onNotice,
+			};
+	const result = await runInTabWithSnapshot(name, invocation, {
+		cwd: opts.session.cwd,
+		browserScreenshotDir: expandBrowserScreenshotDir(opts.session),
+		excludeWebP: webpExclusionForModel(model),
+		screenshotLimits: model && screenshotLimits(model),
+		computerWindows: cfgComputerEnabled.get(opts.session.settings),
+	}).catch(error => {
+		// A worker's run reports this through its payload; an in-process (cmux, Tern) run throws the original.
+		if (isMissingPageGlobal(error)) addPageGlobalHint(error);
+		throw error;
+	});
 	// A worker that exited with no run in flight left the reset unreported; this call reports it. Runs an open
 	// makes on the tab leave it for the open to report.
 	const tab = tabs.get(name);
@@ -924,22 +1432,54 @@ export async function runInTab(name: string, opts: RunInTabOptions): Promise<Run
 		result.displays.unshift({ type: "text", text: tab.workerExitNotice });
 		tab.workerExitNotice = undefined;
 	}
+	const hidden = takeHiddenFramesNotice(tab);
+	if (hidden) result.displays.unshift({ type: "text", text: hidden });
 	return result;
+}
+
+type RunTabOptions = {
+	timeoutMs: number;
+	/** The timeout the caller asked for; `timeoutMs` is what a worker reattach or a retry left of it. */
+	requestedTimeoutMs?: number;
+	signal?: AbortSignal;
+	session?: ToolSession;
+	/** This run follows a re-adoption that a detach before the previous attempt caused; it is not retried again. */
+	readopted?: boolean;
+	waitsForDownload?: boolean;
+	onNotice?: (text: string) => void;
+} & ({ code: string; callChain?: undefined } | { callChain: readonly TabCallStep[]; code?: undefined });
+
+/** A call registered in its tab's `pending`. */
+interface RegisteredRun {
+	id: string;
+	pending: PendingRun;
+	/** Settles with the run's outcome, or with `releaseTab`'s close error when the tab closes first. */
+	promise: Promise<RunResultOk>;
+	closeAc: AbortController;
+	/** `performance.now()` when the call registered. */
+	startedAt: number;
 }
 
 async function runInTabWithSnapshot(
 	name: string,
-	opts: {
-		code: string;
-		timeoutMs: number;
-		signal?: AbortSignal;
-		session?: ToolSession;
-		/** This run follows a re-adoption that a detach before the previous attempt caused; it is not retried again. */
-		readopted?: boolean;
-		waitsForDownload?: boolean;
-	},
+	opts: RunTabOptions,
 	snapshot: SessionSnapshot,
 ): Promise<RunResultOk> {
+	// Chrome kept omp out of this tab at its last re-adoption: re-adopt it first, a reattach this call and any beside it
+	// wait for as for one after a worker exit. A call that navigates it moves it with Chrome's tab API first, which
+	// needs no debugger, and is answered by that navigation.
+	const navigation = heldOutNavigation(name, opts);
+	readoptHeldOutTab(name, opts.timeoutMs, navigation);
+	if (navigation) {
+		const result = await runInTabWithSnapshot(
+			name,
+			{ ...opts, code: undefined, callChain: [{ method: "url", args: [] }] },
+			snapshot,
+		);
+		// `tab.goto` answers nothing; the history moves and the reload answer the URL they land on.
+		if (navigation.action === "goto") result.returnValue = undefined;
+		return result;
+	}
 	// A worker that exited on its own is being replaced: wait for that within this call's budget, and run only on the
 	// same tab. A tab closed and reopened under this name meanwhile is not the one this call was meant for.
 	const waitStartedAt = performance.now();
@@ -950,24 +1490,40 @@ async function runInTabWithSnapshot(
 		if (current && current !== recovered) {
 			throw new ToolError(`Tab ${JSON.stringify(name)} was closed while its worker was being reattached.`);
 		}
-		opts = { ...opts, timeoutMs: Math.max(1, opts.timeoutMs - Math.round(performance.now() - waitStartedAt)) };
+		opts = {
+			...opts,
+			requestedTimeoutMs: opts.requestedTimeoutMs ?? opts.timeoutMs,
+			timeoutMs: Math.max(1, opts.timeoutMs - Math.round(performance.now() - waitStartedAt)),
+		};
 	}
 	const tab = tabs.get(name);
 	if (!tab || tab.state === "dead") {
 		const killed = killedTabs.get(name);
 		throw new ToolError(
-			killed
-				? `Tab ${JSON.stringify(name)} was killed: ${killed}. Reopen it.`
-				: `Tab ${JSON.stringify(name)} is not alive. Open it first with action:"open".`,
+			killed ? `Tab ${JSON.stringify(name)} was killed: ${killed}. Reopen it.` : notAliveMessage(name),
 		);
 	}
 	if (tab.pending.size > 0) {
-		const waitingForDownload = [...tab.pending.values()].some(run => run.waitsForDownload);
-		throw new ToolError(
-			waitingForDownload
-				? `Tab ${JSON.stringify(name)} is busy: tab.waitForDownload() holds the tab until a download finishes, so the step that starts the download cannot run beside it. Start the wait and that step in one run: await tab.run("const download = tab.waitForDownload(); await tab.click('#export'); return await download;")`
-				: `Tab ${JSON.stringify(name)} is busy: another call on this tab is still running. Await each call before starting the next instead of running them together (Promise.all, asyncio.gather), or group the steps in one tab.run(...)`,
-		);
+		const runs = [...tab.pending.values()];
+		const caller = opts.session?.getEvalKernelOwnerId?.() ?? undefined;
+		// Tabs are shared by name across agents: a subagent's sequential calls collide with its parent's.
+		const otherAgent =
+			caller !== undefined &&
+			runs.some(run => {
+				const owner = run.session.getEvalKernelOwnerId?.() ?? undefined;
+				return owner !== undefined && owner !== caller;
+			});
+		let reason: string;
+		if (runs.some(run => run.waitsForDownload)) {
+			reason = `tab.waitForDownload() holds the tab until a download finishes, so the step that starts the download cannot run beside it. Start the wait and that step in one run: await tab.run("const download = tab.waitForDownload(); await tab.click('#export'); return await download;")`;
+		} else if (otherAgent) {
+			reason =
+				"another agent is driving it and its call is still running. Tabs are shared by name: wait for that agent to finish, or open a tab of your own under another name.";
+		} else {
+			reason =
+				"another call on this tab is still running. Await each call before starting the next instead of running them together (Promise.all, asyncio.gather), or group the steps in one tab.run(...)";
+		}
+		throw new ToolError(`Tab ${JSON.stringify(name)} is busy: ${reason}`);
 	}
 	// An already-aborted call never runs: without this early exit the worker
 	// branch below would send `abort` before `run`, which the worker ignores
@@ -989,7 +1545,7 @@ async function runInTabWithSnapshot(
 	//      rejection would fire `unhandledRejection` and the CLI's
 	//      top-level handler would tear the whole session down, killing
 	//      every other tab and subagent sharing the process (issue #4499).
-	// The in-process (cmux, Tern) branch also composes `closeAc.signal` into
+	// The in-process (cmux, Tern, WebKit) branch also composes `closeAc.signal` into
 	// the run's abort signal so `wait(...)`, backend socket calls, and the
 	// facade proxies unwind promptly when the tab is closed — otherwise a
 	// `wait(60_000)` with no in-flight socket request would keep
@@ -1003,6 +1559,7 @@ async function runInTabWithSnapshot(
 		toolCalls: new Map(),
 		closeAc,
 		waitsForDownload: opts.waitsForDownload,
+		onNotice: opts.onNotice,
 	};
 	// Register BEFORE the unfreeze await below. Settle-freeze guards on
 	// `pending` (and undoes a transition already in flight when it observes
@@ -1016,20 +1573,41 @@ async function runInTabWithSnapshot(
 	// attach their consumers, and an unobserved `pending.reject` would fire
 	// `unhandledRejection` and tear the whole session down (issue #4499).
 	promise.catch(() => undefined);
+	// A call that returned or threw holds no pending entry, whatever way it ended, so the tab takes the next call.
+	try {
+		return await dispatchRun(tab, name, opts, snapshot, { id, pending, promise, closeAc, startedAt });
+	} finally {
+		tab.pending.delete(id);
+	}
+}
+
+/** Drive registered call `run` on its tab's backend; {@link runInTabWithSnapshot} removes its pending entry. */
+async function dispatchRun(
+	tab: TabSession,
+	name: string,
+	opts: RunTabOptions,
+	snapshot: SessionSnapshot,
+	run: RegisteredRun,
+): Promise<RunResultOk> {
+	const { id, pending, promise, closeAc, startedAt } = run;
+	// The timeout a timed-out run reports: the caller's, not what is left of it.
+	const requestedMs = opts.requestedTimeoutMs ?? opts.timeoutMs;
 	const dispatchWorker = tab.backend === "worker" ? tab.worker : undefined;
 	// Resume a settle-frozen page before driving it — frozen rAF/timers would
 	// otherwise hang the execution below. A refused resume fails the run
-	// here with an actionable error instead of stalling to timeout.
-	if (!(await unfreezeTabSession(tab))) {
-		tab.pending.delete(id);
-		throw new ToolError(`Tab ${JSON.stringify(name)} is frozen and could not be resumed. Close and reopen it.`);
-	}
+	// here with an actionable error instead of stalling to timeout. The
+	// resume can wait for a freeze of this tab still in flight; that wait
+	// spends this call's budget, so it ends at the call's timeout and the
+	// code gets only what is left, and a close of the tab ends it at once.
+	const budget = AbortSignal.timeout(Math.max(1, opts.timeoutMs));
+	const resume = await unfreezeTabSession(
+		tab,
+		AbortSignal.any(opts.signal ? [opts.signal, budget, closeAc.signal] : [budget, closeAc.signal]),
+	);
 	// An abort that landed during the resume roundtrip must not dispatch:
-	// the worker ignores `abort` for a run that was never started.
-	if (opts.signal?.aborted) {
-		tab.pending.delete(id);
-		throw new ToolAbortError();
-	}
+	// the worker ignores `abort` for a run that was never started. It ends
+	// the resume too, so it is checked before the outcome.
+	if (opts.signal?.aborted) throw new ToolAbortError();
 	const current = tabs.get(name);
 	if (current !== tab || current.state === "dead") {
 		// A teardown won the race with our unfreeze roundtrip. Prefer its
@@ -1037,73 +1615,117 @@ async function runInTabWithSnapshot(
 		// synchronously, so it is already settled here); otherwise surface
 		// the closure. `race` — not a bare `await promise` — so a teardown
 		// that never settled the run cannot hang us.
-		tab.pending.delete(id);
-		const notAlive = new ToolError(`Tab ${JSON.stringify(name)} is not alive. Open it first with action:"open".`);
+		const notAlive = new ToolError(notAliveMessage(name));
 		return await Promise.race([promise, Promise.reject(notAlive)]);
 	}
+	const runTimeoutMs = Math.ceil(opts.timeoutMs - (performance.now() - startedAt));
+	if (budget.aborted || runTimeoutMs <= 0) {
+		throw new ToolError(
+			`Browser code execution timed out after ${requestedMs}ms while tab ${JSON.stringify(name)} was being resumed; the code did not run.`,
+		);
+	}
+	if (!resume.resumed) throw frozenTabError(name, resume);
 	// A worker that exited during the resume already failed this run (its exit handler rejected it) and is being
 	// replaced; dispatching now would run the code on the replacement after the caller was told it failed.
 	if (tab.backend === "worker" && (tab.worker !== dispatchWorker || tab.workerRecovery)) {
-		tab.pending.delete(id);
 		const replaced = new ToolError(
 			`Tab ${JSON.stringify(name)}'s worker was replaced while the tab was being resumed; retry the call.`,
 		);
 		return await Promise.race([promise, Promise.reject(replaced)]);
 	}
-	if (tab.backend === "cmux" || tab.backend === "tern") {
+	if (tab.backend === "cmux" || tab.backend === "tern" || tab.backend === "webkit") {
 		const runSignal = opts.signal ? AbortSignal.any([opts.signal, closeAc.signal]) : closeAc.signal;
 		try {
 			// In-process runners stay out of worker-backed tabs. A close during
 			// this import aborts `runSignal` and rejects `promise` first.
-			const { runInProcessTab } = await import("./in-process-run");
+			const { callInProcessTab, runInProcessTab } = await import("./in-process-run");
 			if (afterInProcessImportForTest) await afterInProcessImportForTest();
-			// A close or cancel during the import: start no run, so no runtime is built on a tab that has ended.
+			// A close during the import must not build a runtime on a tab that already ended.
 			if (runSignal.aborted) {
-				reject(
+				pending.reject(
 					runSignal.reason instanceof ToolAbortError
 						? runSignal.reason
 						: new ToolAbortError(undefined, { cause: runSignal.reason }),
 				);
 				return await promise;
 			}
-			// `runInProcessTab.then(resolve, reject)` publishes the run's real
-			// outcome to `promise`, but `releaseTab` may have already
-			// rejected it — `Promise.withResolvers` settles on the first
-			// call and later resolve/reject are no-ops, so the tab-close
-			// error still wins the race.
-			runInProcessTab(tab.backend === "cmux" ? tab.cmuxTab : tab.ternTab, {
-				code: opts.code,
-				timeoutMs: opts.timeoutMs,
-				signal: runSignal,
-				session: pending.session,
-				snapshot,
-			}).then(resolve, reject);
-			return await promise;
+			// The import spends this call's budget too: the runner gets what is left at dispatch, and a call with
+			// nothing left starts no run.
+			const inProcessTimeoutMs = Math.ceil(opts.timeoutMs - (performance.now() - startedAt));
+			if (inProcessTimeoutMs <= 0) {
+				pending.reject(
+					new ToolError(
+						`Browser code execution timed out after ${requestedMs}ms before tab ${JSON.stringify(name)} started it; the code did not run.`,
+					),
+				);
+				return await promise;
+			}
+			const targetTab = tab.backend === "cmux" ? tab.cmuxTab : tab.ternTab;
+			// `.then(resolve, reject)` publishes the call's real outcome to
+			// `promise`, but `releaseTab` may have already rejected it —
+			// `Promise.withResolvers` settles on the first call and later
+			// resolve/reject are no-ops, so the tab-close error still wins the race.
+			const execution = opts.callChain
+				? callInProcessTab(targetTab, {
+						chain: opts.callChain,
+						timeoutMs: inProcessTimeoutMs,
+						reportedTimeoutMs: requestedMs,
+						signal: runSignal,
+						snapshot,
+					})
+				: runInProcessTab(targetTab, {
+						code: opts.code,
+						timeoutMs: inProcessTimeoutMs,
+						reportedTimeoutMs: requestedMs,
+						signal: runSignal,
+						session: pending.session,
+						snapshot,
+						tabName: name,
+					});
+			execution.then(pending.resolve, pending.reject);
+			return await boundInProcessRun(promise, closeAc, name, opts.timeoutMs, opts.signal).catch((error: unknown) => {
+				// A worker's timed-out run says how to raise the budget; so does an in-process one.
+				if (error instanceof ToolError && error.message.startsWith("Browser code execution timed out after ")) {
+					const sentence = error.message.endsWith(".") ? error.message : `${error.message}.`;
+					throw new ToolError(`${sentence}${longerBudgetHint(opts.timeoutMs)}`);
+				}
+				throw error;
+			});
 		} finally {
-			tab.pending.delete(id);
 			// Completion is use too: a run outlasting the idle timeout must
 			// not look stale to the sweep right after it finishes.
 			tab.lastActivityAt = Date.now();
-			// Tern pages report url/title through the tab itself (no worker `ready`).
-			if (tab.backend === "tern") {
+			// Tern and WebKit pages report url/title through the tab itself (no worker `ready`).
+			if (tab.backend === "tern" || tab.backend === "webkit") {
 				tab.info = { ...tab.info, url: tab.ternTab.url(), title: tab.ternTab.lastTitle };
+				// The backend no longer has the tab's block: drop the stale handle, so later calls say why
+				// and a reopen under this name opens afresh instead of reusing it.
+				const gone = tab.ternTab.gone;
+				if (gone !== undefined && tabs.get(name) === tab && tab.state === "alive") {
+					await forceKillTab(tab, gone);
+				}
 			}
 		}
 	}
+	const cancellation = new AbortController();
+	let abortTimer: Timer | undefined;
 	const abort = (): void => {
 		safeSend(tab, { type: "abort", id });
 		for (const ctrl of pending.toolCalls.values()) ctrl.abort(opts.signal?.reason);
+		abortTimer = setTimeout(() => cancellation.abort(new ToolAbortError()), GRACE_MS);
 	};
 	if (opts.signal?.aborted) abort();
 	else opts.signal?.addEventListener("abort", abort, { once: true });
-	try {
+	const execute = async (): Promise<RunResultOk> => {
 		try {
+			const code = opts.callChain ? renderTabCall(opts.callChain) : opts.code;
 			tab.worker.send({
 				type: "run",
 				id,
 				name,
-				code: opts.code,
-				timeoutMs: opts.timeoutMs,
+				code,
+				timeoutMs: runTimeoutMs,
+				reportedTimeoutMs: requestedMs,
 				session: snapshot,
 			});
 		} catch (error) {
@@ -1113,11 +1735,12 @@ async function runInTabWithSnapshot(
 				`Tab ${JSON.stringify(name)}'s worker exited before this call reached it; omp reattaches the tab to a new worker, so retry the call.`,
 			);
 		}
+		const hungReason = `Browser code execution hung past its ${opts.timeoutMs}ms budget`;
 		try {
 			const result = await raceWithTimeout(
 				promise,
-				opts.timeoutMs + GRACE_MS,
-				"Browser code execution hung past grace; tab killed",
+				runTimeoutMs + GRACE_MS,
+				hungReason,
 				async reason => await forceKillTab(tab, reason),
 			);
 			if (result.recoverTab) {
@@ -1126,16 +1749,20 @@ async function runInTabWithSnapshot(
 					name,
 					opts.timeoutMs,
 					"Browser request interception cleanup failed; tab killed",
-				);
-				result.displays.push({
-					type: "text",
-					text: reattached
-						? `Browser request interception could not be reset after this run; the tab was reattached to a new worker. ${RECYCLE_RESETS}`
-						: "Browser request interception could not be reset after this run; the tab was closed.",
+					{ signal: cancellation.signal },
+				).catch((error: unknown) => {
+					if (error instanceof TabHeldOutError) return error;
+					throw error;
 				});
+				result.displays.push({ type: "text", text: interceptionResetNote(reattached) });
 			}
 			return result;
 		} catch (error) {
+			if (error instanceof ToolError && error.message === hungReason) {
+				throw new ToolError(
+					`${hungReason}, so omp released tab ${JSON.stringify(name)} (closing its page if omp opened it); open it again with browser.open().${longerBudgetHint(opts.timeoutMs)}`,
+				);
+			}
 			if (error instanceof RendererCrashedError) {
 				let notReattached = "";
 				const reattached = await recoverWorkerTab(
@@ -1143,8 +1770,8 @@ async function runInTabWithSnapshot(
 					name,
 					opts.timeoutMs,
 					"Browser tab's renderer crashed; tab killed",
-					{ onNotReattached: why => (notReattached = why) },
-				);
+					{ signal: cancellation.signal, onNotReattached: why => (notReattached = why) },
+				).catch(heldOutWith(error.message));
 				throw new RendererCrashedError(
 					reattached
 						? `${error.message}. The tab was reattached to a new worker and its page reloaded. ${RECYCLE_RESETS}`
@@ -1164,39 +1791,89 @@ async function runInTabWithSnapshot(
 					await closed;
 				}
 				if (error.reason === USER_CANCELLED_DEBUGGER) {
-					// The relay hides a tab whose debugging bar the user cancelled, so a re-adoption cannot succeed.
-					const cancelled = `${error.message}. The user cancelled Chrome's debugging bar${landed}. omp released the tab; the relay hides it until its URL changes, so navigate it in Chrome, then open it again`;
+					// The relay hides a tab whose debugging bar the user cancelled, so a re-adoption cannot succeed. The kill
+					// below attempts to close a tab omp opened; only a borrowed one is deliberately kept open.
+					const cancelled = tab.ownsPage
+						? `${error.message}. The user cancelled Chrome's debugging bar${landed}. omp tried to close the tab it had opened; open a new one to continue`
+						: `${error.message}. The user cancelled Chrome's debugging bar${landed}. omp released the tab; the relay hides it until its URL changes, so navigate it in Chrome, then open it again`;
 					if (tabs.get(name) === tab && tab.state === "alive") await forceKillTab(tab, cancelled);
 					if (opts.signal?.aborted) throw new ToolAbortError();
 					throw new ToolError(cancelled);
 				}
 				// Re-adopt the same Chrome tab on a new worker. No `recover` pass: the page is healthy, and stopping
 				// its loading would cancel a navigation the call itself started. Chrome reports the same reason when the
-				// tab itself closes, so only a re-adoption that worked names another extension's frame as the cause.
-				const detached = `${error.message}. ${DEBUGGER_DETACH_CAUSE}${landed}`;
-				const lost = `${error.message}${landed}. omp could not reattach to the tab, so it was released: either the tab was closed, or ${DEBUGGER_DETACH_REFUSAL}. If the tab is still open, open it again once that frame is gone; if Chrome refused the attach, the relay hides the tab until its URL changes, so navigate it in Chrome first`;
+				// tab itself closes, so only a re-adoption that worked, or one Chrome refused over such a frame (the tab
+				// is then kept), names another extension's frame as the cause.
+				const cause = detachCause(error.url);
+				const detached = `${error.message}. ${cause}${landed}`;
+				const lost = tab.ownsPage
+					? `${error.message}${landed}. omp could not reattach to the tab it had opened, so it tried to close it: either the tab had closed, or ${DEBUGGER_DETACH_REFUSAL}. Open a new tab to continue; if another extension's frame was the cause, it can detach omp there again`
+					: `${error.message}${landed}. omp could not reattach to the tab, so it was released: either the tab was closed, or ${DEBUGGER_DETACH_REFUSAL}. If the tab is still open, open it again once that frame is gone; if Chrome refused the attach, the relay hides the tab until its URL changes, so navigate it in Chrome first`;
 				const reattached = await recoverWorkerTab(tab, name, opts.timeoutMs, lost, {
 					recover: false,
 					failedReason: lost,
-				});
+					signal: cancellation.signal,
+				}).catch(heldOutWith(`${error.message}${landed}`));
 				// A cancel that landed while the tab was re-adopted wins over the detach report and the retry.
 				if (opts.signal?.aborted) throw new ToolAbortError();
 				if (!reattached) throw new ToolError(lost);
 				if (error.when === "during" || opts.readopted) {
+					const hidden = takeHiddenFramesNotice(tab);
 					throw new DebuggerReattachedError(
-						`${detached}. omp reattached to the same tab on a new worker without reloading it, so the next call works; check the page before repeating this one. ${WORKER_RESETS}.`,
+						`${detached}. ${hidden ? `${hidden} ` : ""}omp reattached to the same tab on a new worker without reloading it, so the next call works; check the page before repeating this one. ${WORKER_RESETS}.`,
 						error.when,
 					);
 				}
 				// Nothing ran: run the call on the new worker, within what the re-adoption left of its budget.
 				const remainingMs = Math.floor(opts.timeoutMs - (performance.now() - startedAt));
 				if (remainingMs <= 0) {
+					const hidden = takeHiddenFramesNotice(tab);
 					throw new DebuggerReattachedError(
-						`${detached}. omp reattached to the same tab on a new worker without reloading it, but that used up this call's ${opts.timeoutMs}ms budget, so the call was not run again; repeat it. ${WORKER_RESETS}.`,
+						`${detached}. ${hidden ? `${hidden} ` : ""}omp reattached to the same tab on a new worker without reloading it, but that used up this call's ${requestedMs}ms budget, so the call was not run again; repeat it. ${WORKER_RESETS}.`,
 						error.when,
 					);
 				}
 				// Its pending entry must go first, or the tab reads as busy.
+				tab.pending.delete(id);
+				const result = await runInTabWithSnapshot(
+					name,
+					{ ...opts, timeoutMs: remainingMs, requestedTimeoutMs: requestedMs, readopted: true },
+					snapshot,
+				);
+				result.displays.unshift({
+					type: "text",
+					text: `Chrome had detached omp from this tab since the last call (${cause}); omp reattached to the same tab on a new worker, without reloading it, and then ran this call. ${WORKER_RESETS}.`,
+				});
+				return result;
+			}
+			if (error instanceof PageSessionLostError) {
+				for (const ctrl of pending.toolCalls.values()) ctrl.abort(error);
+				// A connection-scoped page that closed was closed outside omp: release the tab, as `listTabs` does for a
+				// page the target list no longer shows, instead of re-creating it.
+				if (error.closed && tab.connectionScoped) {
+					const closedOutside = `Tab ${JSON.stringify(name)}'s page closed outside omp`;
+					if (tabs.get(name) === tab && tab.state === "alive") await forceKillTab(tab, closedOutside);
+					throw new ToolError(
+						`${error.message}. ${closedOutside}, so omp released the tab; open it again with browser.open()`,
+					);
+				}
+				const lost = `${error.message}. omp could not reattach to the tab's page (it may have closed), so it released the tab. Open it again with browser.open()`;
+				// A new worker connects afresh and adopts the same target, page untouched (a connection-scoped page is
+				// re-created instead); a target that is gone kills the tab.
+				const reattached = await recoverWorkerTab(tab, name, opts.timeoutMs, lost, {
+					recover: false,
+					failedReason: lost,
+					signal: cancellation.signal,
+				}).catch(heldOutWith(error.message));
+				if (opts.signal?.aborted) throw new ToolAbortError();
+				if (!reattached) throw new ToolError(lost);
+				const remainingMs = Math.floor(opts.timeoutMs - (performance.now() - startedAt));
+				if (error.when === "during" || opts.readopted || remainingMs <= 0) {
+					throw new ToolError(
+						`${error.message}. ${tab.connectionScoped ? `${recreatedPageNote(tab)} The next call works` : "omp reattached to the same page on a new worker without reloading it, so the next call works"}; ${error.when === "during" ? "check the page before repeating this one" : "repeat this call"}. ${WORKER_RESETS}.`,
+					);
+				}
+				// Nothing ran: run the call on the new worker, within what the reattach left of its budget.
 				tab.pending.delete(id);
 				const result = await runInTabWithSnapshot(
 					name,
@@ -1205,23 +1882,50 @@ async function runInTabWithSnapshot(
 				);
 				result.displays.unshift({
 					type: "text",
-					text: `Chrome had detached omp from this tab since the last call (${DEBUGGER_DETACH_CAUSE}); omp reattached to the same tab on a new worker, without reloading it, and then ran this call. ${WORKER_RESETS}.`,
+					text: tab.connectionScoped
+						? `omp had lost its connection to this tab's page since the last call. ${recreatedPageNote(tab)} It then ran this call. ${WORKER_RESETS}.`
+						: `omp had lost its connection to this tab's page since the last call; it reattached to the same page on a new worker, without reloading it, and then ran this call. ${WORKER_RESETS}.`,
 				});
 				return result;
 			}
 			const runTimedOut =
 				error instanceof ToolError && error.message.startsWith("Browser code execution timed out after ");
-			if (runTimedOut || error instanceof RecoverableWorkerError) {
+			if (runTimedOut || pending.recoverTab) {
 				const reason = runTimedOut
 					? "Browser code execution timed out; tab killed"
 					: "Browser request interception cleanup failed; tab killed";
-				await recoverWorkerTab(tab, name, opts.timeoutMs, reason);
+				const recoveryTimeoutMs = runTimedOut
+					? Math.min(opts.timeoutMs, WORKER_RECOVERY_TIMEOUT_MS - GRACE_MS)
+					: opts.timeoutMs;
+				const reattached = await recoverWorkerTab(tab, name, recoveryTimeoutMs, reason, {
+					signal: cancellation.signal,
+				}).catch(heldOutWith(errorMessage(error)));
+				if (runTimedOut) {
+					throw new ToolError(
+						reattached
+							? `${error.message}. ${tab.connectionScoped ? `${recreatedPageNote(tab)} ${WORKER_RESETS}.` : `omp reattached the tab to a new worker without reloading its page. ${RECYCLE_RESETS}`}${longerBudgetHint(opts.timeoutMs)}`
+							: `${error.message}. The tab could not be reattached and was released; open it again with browser.open().${longerBudgetHint(opts.timeoutMs)}`,
+					);
+				}
+				// The run's own error stands; the note says what the recycle did.
+				if (error instanceof Error) error.message = `${error.message}\n${interceptionResetNote(reattached)}`;
 			}
 			throw error;
 		}
+	};
+	try {
+		const result = await untilAborted(cancellation.signal, execute);
+		if (opts.signal?.aborted) throw new ToolAbortError();
+		return result;
+	} catch (error) {
+		if (cancellation.signal.aborted) {
+			if (tabs.get(name) === tab) await forceKillTab(tab, "Browser code execution did not stop after cancellation");
+			throw new ToolAbortError();
+		}
+		throw error;
 	} finally {
+		clearTimeout(abortTimer);
 		opts.signal?.removeEventListener("abort", abort);
-		tab.pending.delete(id);
 		// Completion is use too: a run outlasting the idle timeout must
 		// not look stale to the sweep right after it finishes.
 		tab.lastActivityAt = Date.now();
@@ -1230,7 +1934,8 @@ async function runInTabWithSnapshot(
 
 /**
  * Recycle a worker whose tab state is unknown; an inline worker shares this process, so its tab is killed instead.
- * Resolves `true` when the tab was reattached to a new worker, `false` when it was killed or closed meanwhile.
+ * Resolves `true` when the tab was reattached to a new worker, `false` when it was killed or closed meanwhile. Rejects
+ * with {@link TabHeldOutError}, the tab kept, when Chrome refused the re-adoption over another extension's frame.
  */
 async function recoverWorkerTab(
 	tab: WorkerTabSession,
@@ -1242,11 +1947,12 @@ async function recoverWorkerTab(
 		recover?: boolean;
 		/** Kill reason when the recycle fails; defaults to a generic recovery failure. */
 		failedReason?: string;
-		/** Told why the tab was not reattached, when it was not. */
+		/** Explain why the tab could not be reattached. */
 		onNotReattached?: (why: string) => void;
+		signal?: AbortSignal;
 	} = {},
 ): Promise<boolean> {
-	// The kills name this tab: a tab closed meanwhile may have been reopened under its name, and that one is not ours to kill.
+	// Kills name this tab itself: a tab reopened under its name is not ours to kill.
 	const killTab = async (killReason: string): Promise<false> => {
 		if (tabs.get(name) === tab && tab.state === "alive") await forceKillTab(tab, killReason);
 		return false;
@@ -1256,12 +1962,34 @@ async function recoverWorkerTab(
 			opts.onNotReattached?.("the tab ran on the inline worker, which shares this process and cannot be reattached");
 			return await killTab(reason);
 		}
-		const reattached = await recycleTimedOutWorkerTab(tab, timeoutMs + GRACE_MS, { recover: opts.recover });
-		if (!reattached) opts.onNotReattached?.("the tab was closed while its new worker started");
+		const reattached = await recycleTimedOutWorkerTab(tab, timeoutMs + GRACE_MS, {
+			recover: opts.recover,
+			signal: opts.signal,
+		});
+		if (reattached) tab.heldOut = undefined;
+		else opts.onNotReattached?.("the tab was closed while its new worker started");
 		return reattached;
 	} catch (recycleError) {
+		const errors = [recycleError, recycleError instanceof Error ? recycleError.cause : undefined];
 		const message = recycleError instanceof Error ? recycleError.message : String(recycleError);
 		opts.onNotReattached?.(message);
+		// Chrome keeps omp out over what the tab shows (its PDF viewer, another extension's page or frame): the tab is
+		// still there, and the user's. Keep it, with no worker, for the next call to re-adopt.
+		const withheld = errors.find(error => error instanceof TabWithheldError)?.page;
+		if (
+			tab.kindTag === "relay" &&
+			!opts.signal?.aborted &&
+			withheld &&
+			tabs.get(name) === tab &&
+			tab.state === "alive"
+		) {
+			logger.warn("Chrome refused to reattach a relay tab over what it shows; keeping it", {
+				error: message,
+				kind: withheld.kind,
+			});
+			tab.heldOut = withheld;
+			throw new TabHeldOutError(undefined, withheld);
+		}
 		logger.warn("Failed to recycle browser tab worker; killing tab", { error: message });
 		return await killTab(opts.failedReason ?? "Browser tab worker recovery failed; tab killed");
 	}
@@ -1297,8 +2025,8 @@ export async function releaseTab(name: string, opts: ReleaseTabOptions = {}): Pr
 		if (!opts.keepPage && joined === "kept" && tab.backend === "worker") {
 			// The first release already decided to keep the page and may have disconnected.
 			// Reconnect to its browser, not a same-name tab which could now belong to another caller;
-			// a close never starts or replaces the relay that kept the page.
-			const browser = await acquireBrowser(tab.browser.kind, { cwd: getProjectDir(), startRelay: false });
+			// a close never restarts the relay that kept the page.
+			const browser = await acquireBrowser(tab.browser.kind, { cwd: getProjectDir(), restartRelay: false });
 			holdBrowser(browser);
 			try {
 				const timeoutMs = opts.timeoutMs ?? DEFAULT_TAB_CLOSE_TIMEOUT_MS;
@@ -1351,6 +2079,30 @@ export function ensureSpawnedKilledForTest(browser: BrowserHandle): Promise<void
 	return ensureSpawnedKilled(browser);
 }
 
+/** Release a closed tab's browser hold and forget the tab; rethrows the first of `closeError` and a release failure. */
+async function releaseClosedTab(
+	tab: TabSession,
+	name: string,
+	opts: ReleaseTabOptions,
+	timeoutMs: number,
+	closeError: unknown,
+): Promise<"released"> {
+	try {
+		await releaseBrowser(tab.browser, {
+			kill: opts.kill ?? false,
+			ownerId: tab.ownerSessionId,
+			timeoutMs,
+			resource: `tab ${JSON.stringify(name)}`,
+		});
+	} catch (error) {
+		closeError ??= error;
+	} finally {
+		tabs.delete(name);
+	}
+	if (closeError) throw closeError;
+	return "released";
+}
+
 async function releaseTabInner(tab: TabSession, name: string, opts: ReleaseTabOptions): Promise<"released" | "kept"> {
 	const wasAlive = tab.state === "alive";
 	tab.state = "dead";
@@ -1376,7 +2128,7 @@ async function releaseTabInner(tab: TabSession, name: string, opts: ReleaseTabOp
 	}
 	tab.pending.clear();
 	const timeoutMs = opts.timeoutMs ?? DEFAULT_TAB_CLOSE_TIMEOUT_MS;
-	if (tab.backend === "tern") {
+	if (tab.backend === "tern" || tab.backend === "webkit") {
 		// Its runtime would otherwise keep any run ownership of this process's realm a hung run left behind.
 		tab.ternTab.discardRuntime();
 		let closeError: unknown;
@@ -1385,26 +2137,14 @@ async function releaseTabInner(tab: TabSession, name: string, opts: ReleaseTabOp
 				await waitForTabCleanup(
 					tab,
 					timeoutMs,
-					`Tern browser block ${tab.targetId} (close)`,
+					`${tab.ternTab.product} browser block ${tab.targetId} (close)`,
 					tab.ternTab.close({ timeoutMs }),
 				);
 			} catch (err) {
 				closeError = err;
 			}
 		}
-		try {
-			await releaseBrowser(tab.browser, {
-				kill: opts.kill ?? false,
-				timeoutMs,
-				resource: `tab ${JSON.stringify(name)}`,
-			});
-		} catch (error) {
-			closeError ??= error;
-		} finally {
-			tabs.delete(name);
-		}
-		if (closeError) throw closeError;
-		return "released";
+		return await releaseClosedTab(tab, name, opts, timeoutMs, closeError);
 	}
 	if (tab.backend === "cmux") {
 		tab.cmuxTab.discardRuntime();
@@ -1427,23 +2167,12 @@ async function releaseTabInner(tab: TabSession, name: string, opts: ReleaseTabOp
 				}
 			}
 		}
-		try {
-			await releaseBrowser(tab.browser, {
-				kill: opts.kill ?? false,
-				timeoutMs,
-				resource: `tab ${JSON.stringify(name)}`,
-			});
-		} catch (error) {
-			closeError ??= error;
-		} finally {
-			tabs.delete(name);
-		}
-		if (closeError) throw closeError;
-		return "released";
+		return await releaseClosedTab(tab, name, opts, timeoutMs, closeError);
 	}
 	let cleanupError: unknown;
 	let targetCloseFailed = false;
-	if (wasAlive && !(tab.worker as ExitTrackedWorker)[kWorkerExited]) {
+	// A held-out tab's worker was terminated with its failed re-adoption: nothing answers a close.
+	if (wasAlive && !tab.heldOut && !(tab.worker as ExitTrackedWorker)[kWorkerExited]) {
 		try {
 			tab.worker.send({ type: "close", keepPage: opts.keepPage });
 			await waitForClosed(tab);
@@ -1453,15 +2182,17 @@ async function releaseTabInner(tab: TabSession, name: string, opts: ReleaseTabOp
 	}
 	await tab.worker.terminate().catch(() => undefined);
 	// Decided after the worker is gone, so a close that joined meanwhile still closes the page by id below. A page
-	// kept open stays the user's: its staged uploads wait for the sweep like a borrowed page's.
-	const closesPage = tab.ownsPage && !opts.keepPage;
+	// kept open stays the user's: its staged uploads wait for the sweep like a borrowed page's. A connection-scoped
+	// page cannot be kept: it closed with its worker's connection.
+	const closesPage = tab.ownsPage && (!opts.keepPage || tab.connectionScoped === true);
 	// omp closes the pages it owns, and with them goes the last reader of their staged uploads.
 	if (closesPage) await removeUploadStaging(tab.uploadDir);
 	// Close a live tab's owned page by id as well, which confirms it is gone: a worker's own
 	// close can fail and still report `closed` (its CDP socket broke), and the relay retracts a
 	// target whose debugger the user dismissed, so the worker cannot close it at all. A dead
-	// tab's page was closed by the teardown that killed it.
-	if (closesPage && wasAlive) {
+	// tab's page was closed by the teardown that killed it. No other connection can see a connection-scoped page,
+	// which closed with the worker's connection.
+	if (closesPage && wasAlive && !tab.connectionScoped) {
 		try {
 			// `false` is "not confirmed closed" (the CDP session could not be
 			// created, or `Target.getTargets` failed) — the same unconfirmed
@@ -1480,6 +2211,7 @@ async function releaseTabInner(tab: TabSession, name: string, opts: ReleaseTabOp
 	try {
 		await releaseBrowser(tab.browser, {
 			kill: opts.kill ?? false,
+			ownerId: tab.ownerSessionId,
 			timeoutMs,
 			resource: `tab ${JSON.stringify(name)}`,
 		});
@@ -1487,7 +2219,7 @@ async function releaseTabInner(tab: TabSession, name: string, opts: ReleaseTabOp
 		cleanupError ??= error;
 	} finally {
 		tabs.delete(name);
-		const scope = sharedScopeOf(tab.browser);
+		const scope = sharedTargetScopeOf(tab.browser);
 		if (scope) {
 			if (targetCloseFailed) {
 				// The target's close was not confirmed, so it may still be open in
@@ -1518,6 +2250,7 @@ export async function releaseAllTabs(opts: ReleaseTabOptions = {}): Promise<numb
 	for (const name of names) {
 		if (await releaseTab(name, opts)) count++;
 	}
+	if (opts.kill) await killParkedSpawnedApps();
 	return count;
 }
 
@@ -1553,7 +2286,33 @@ export async function releaseTabsForOwner(ownerId: string, opts: ReleaseTabOptio
 		const keepPage = tab?.persist === true && tab.kindTag === "relay";
 		if (await releaseTab(name, { ...opts, keepPage })) count++;
 	}
+	// Apps this owner spawned and left running after their last tab close die with it too (issue #15953).
+	if (opts.kill) await killParkedSpawnedApps(ownerId);
 	return count;
+}
+
+/**
+ * Conversation end for `persist` tabs (issue #21359). `/new`, `/delete`, `/resume` of
+ * another session and `/clear` leave the conversation that opted a tab out of turn settle
+ * and idle close; an omp-launched tab must not then pin its host — and WebKit's renderer
+ * and network processes — for the rest of the process. Forks and branches continue the
+ * conversation and keep the flag. Clears the flag instead of
+ * closing, so the normal idle sweep reaps the tab once it has no run in flight, and a
+ * reuse by the same owner can opt back in. A persist page omp opened in the user's
+ * Chrome through the relay is the user's: it is left as it is.
+ */
+export function demotePersistTabsForOwner(ownerId: string): number {
+	if (!ownerId) return 0;
+	let demoted = 0;
+	for (const tab of tabs.values()) {
+		if (tab.ownerSessionId !== ownerId || tab.persist !== true) continue;
+		if (tab.kindTag !== "headless" && tab.kindTag !== "webkit" && tab.kindTag !== "tern") continue;
+		// An adopted Tern block is the user's own PiP: releasing it hands the block back, it is not ours to reap.
+		if (tab.backend === "tern" && tab.ternTab.adopted !== undefined) continue;
+		tab.persist = false;
+		demoted++;
+	}
+	return demoted;
 }
 
 /**
@@ -1572,151 +2331,466 @@ function isSettleManaged(tab: TabSession): boolean {
 /**
  * Tabs idle-close may reap: every settle-managed tab plus Tern tabs (live,
  * visible pages never frozen, but closed when abandoned like headless tabs;
- * an adopted user block is released, not closed), minus `persist` opt-outs.
+ * an adopted user block is released, not closed) and WebKit tabs (never
+ * frozen either: the host protocol has no lifecycle op and the page always
+ * sees a visible window, so rAF keeps running while idle — idle-close is
+ * their only bound; the host process exits with its last tab), minus
+ * `persist` opt-outs.
  */
 function isIdleManaged(tab: TabSession): boolean {
-	return isSettleManaged(tab) || (tab.backend === "tern" && tab.state === "alive" && !tab.persist);
+	return (
+		isSettleManaged(tab) ||
+		((tab.backend === "tern" || tab.backend === "webkit") && tab.state === "alive" && !tab.persist)
+	);
 }
 
 /**
- * Find the live puppeteer target backing a tab. Mirrors the tab worker's
- * attach scan: fast `_targetId` path first, CDP comparison across targets
- * otherwise. Returns undefined when the target is already gone.
+ * What a target lookup learned: the target; Chromium's own word that it no longer has it; or no answer (the lookup's
+ * bound or the caller's cancel ended it, or a protocol call failed), in which case the page may still be there.
  */
-async function findTargetForTab(tab: WorkerTabSession): Promise<Target | undefined> {
-	for (const target of tab.browser.browser.targets()) {
-		if ((await targetIdForTarget(target).catch(() => "")) !== tab.targetId) continue;
-		return target;
-	}
-	return undefined;
-}
+type TargetLookup = { kind: "found"; target: Target } | { kind: "absent" } | { kind: "unknown"; reason: string };
 
 /**
- * Set a tab's web lifecycle state through a supervisor-owned CDP session —
- * no worker-protocol change needed; CDP allows multiple sessions per target.
- * `frozen` pauses rAF/timers (the SwiftShader burn in #8246); `active`
- * resumes. Best-effort in the safe direction: false when the tab is gone or
- * the protocol call fails, leaving `frozen` untouched so the next checkpoint
- * retries and close paths still apply.
- *
- * Race protocol (all flag reads/writes below run atomically between awaits):
- * runs register `pending` before driving the page, so a freeze that starts
- * after a run began stands down at the guard. A freeze already past the
- * guard when a run registers rechecks `pending` after its CDP roundtrip and
- * re-asserts `active` on the same session — a frozen frame already sent
- * cannot be unsent, so the undo guarantees the run never executes on a
- * frozen page. Unfreezing always proceeds: resuming is safe under any
- * pending state.
+ * Find the live puppeteer target backing a tab, within {@link TARGET_LOOKUP_TIMEOUT_MS} for the whole lookup, or
+ * sooner when `signal` aborts. Mirrors the tab worker's attach scan: fast `_targetId` path first, CDP comparison
+ * across targets otherwise. The worker drives the page over its own connection, so this connection can list a page
+ * the worker already reported only later, once its own `Target.attachedToTarget` arrives: while Chromium still has
+ * the target, wait for it. Only Chromium's reply that it has no such target makes the lookup `absent`. `listedOnly`
+ * scans this connection's targets and nothing else: a page not listed yet is `unknown`.
  */
-async function setTabFrozen(tab: TabSession, frozen: boolean): Promise<boolean> {
-	if (!isSettleManaged(tab) || tab.backend !== "worker") return false;
-	if (tab.frozen === frozen) return false;
-	if (frozen && tab.pending.size > 0) return false;
-	const target = await findTargetForTab(tab).catch(() => undefined);
-	if (!target) return false;
-	const session = await target.createCDPSession().catch(() => null);
-	if (!session) return false;
+async function findTargetForTab(
+	tab: WorkerTabSession,
+	signal?: AbortSignal,
+	listedOnly = false,
+): Promise<TargetLookup> {
+	const timeoutMs = targetLookupTimeoutMs;
+	const deadline = AbortSignal.timeout(timeoutMs);
+	const bound = signal ? AbortSignal.any([signal, deadline]) : deadline;
 	try {
-		await session.send("Page.enable").catch(() => undefined);
-		await session.send("Page.setWebLifecycleState", { state: frozen ? "frozen" : "active" });
-		if (tab.state !== "alive") return false;
-		if (frozen) {
-			if (tab.frozen) return false;
-			if (tab.pending.size > 0 || tab.persist) {
-				// A run registered, or the owner opted out with `persist`,
-				// while our CDP roundtrip was in flight. Either way the
-				// frozen frame may already have landed, so re-assert
-				// `active` instead of recording frozen — a persist tab left
-				// frozen could never resume (unfreeze is rejected by the
-				// same persist eligibility gate).
-				if (await sendLifecycleState(session, "active")) return false;
-				// One retry for the in-flight run's sake: a brief frozen
-				// blip is harmless (rAF just skips frames), but an
-				// indefinite freeze stalls it to timeout.
-				await Bun.sleep(100);
-				if (await sendLifecycleState(session, "active")) return false;
-				tab.frozen = true;
-				return false;
-			}
-			tab.frozen = true;
-			return true;
+		return await untilAborted(bound, () => lookUpTarget(tab, bound, listedOnly));
+	} catch (error) {
+		const reason = signal?.aborted
+			? "the lookup was cancelled"
+			: deadline.aborted
+				? `no answer within ${timeoutMs}ms`
+				: error instanceof Error
+					? error.message
+					: String(error);
+		return { kind: "unknown", reason };
+	}
+}
+
+/**
+ * The lookup's own steps. `findTargetForTab` stops waiting for them when `signal` aborts; each step checks `signal`
+ * before it starts, so none starts after that: no session, no probe, and no wait, which Puppeteer would leave
+ * subscribed to the browser's target events (its `waitForTarget` listens for an abort to come, and never notices
+ * one that already happened). `listedOnly` matches listed targets only by the id Puppeteer holds, with no CDP call.
+ */
+async function lookUpTarget(tab: WorkerTabSession, signal: AbortSignal, listedOnly: boolean): Promise<TargetLookup> {
+	const browser = tab.browser.browser;
+	const isTabTarget = async (target: Target) =>
+		(await targetIdForTarget(target, signal).catch(() => "")) === tab.targetId;
+	for (const target of browser.targets()) {
+		signal.throwIfAborted();
+		const held = privateTargetId(target);
+		if (held !== undefined ? held === tab.targetId : !listedOnly && (await isTabTarget(target))) {
+			return { kind: "found", target };
 		}
-		tab.frozen = false;
+	}
+	if (listedOnly) return { kind: "unknown", reason: "not listed on this connection yet" };
+	signal.throwIfAborted();
+	if (!(await chromiumHasTarget(browser, tab.targetId, signal))) return { kind: "absent" };
+	signal.throwIfAborted();
+	// No timeout of Puppeteer's own: the lookup's bound ends this wait through `signal`.
+	return { kind: "found", target: await browser.waitForTarget(isTabTarget, { timeout: 0, signal }) };
+}
+
+/**
+ * Whether Chromium still has the target, whether or not this connection lists it yet: false only on Chromium's reply
+ * for an unknown target ({@link NO_SUCH_TARGET}); any other failure throws, so a probe that got no answer is never
+ * taken for a closed page. A session that opens after `signal` aborted sends no probe, and a probe still awaiting its
+ * answer when `signal` aborts is given up. The session is detached without waiting for the reply.
+ */
+async function chromiumHasTarget(browser: Browser, targetId: string, signal: AbortSignal): Promise<boolean> {
+	const session = await browser.target().createCDPSession();
+	try {
+		await startCommand(signal, () => session.send("Target.getTargetInfo", { targetId }));
 		return true;
 	} catch (error) {
-		logger.debug("Browser tab lifecycle transition failed; leaving tab lifecycle state unchanged", {
+		if (isNoSuchTargetReply(error)) return false;
+		throw error;
+	} finally {
+		closeSession(session);
+	}
+}
+
+/** Whether `error` is Puppeteer's error for Chromium's protocol reply {@link NO_SUCH_TARGET}, and nothing else. */
+function isNoSuchTargetReply(error: unknown): boolean {
+	return error instanceof Error && "originalMessage" in error && error.originalMessage === NO_SUCH_TARGET;
+}
+
+/** Detach a supervisor-owned CDP session without waiting for Chromium's answer. */
+function closeSession(session: CDPSession): void {
+	void session.detach().catch(() => undefined);
+}
+
+/** Open a CDP session on `target` unless `signal` aborts first; a session that opens after that is closed unused. */
+async function openSession(target: Target, signal?: AbortSignal): Promise<CDPSession | null> {
+	if (signal?.aborted) return null;
+	const opening = target.createCDPSession();
+	try {
+		return await untilAborted(signal, opening);
+	} catch {
+		void opening.then(closeSession, () => undefined);
+		return null;
+	}
+}
+
+/**
+ * Start a CDP command unless `signal` has aborted: the check and the send are one synchronous step, so a cancel that
+ * lands while the caller waited on an earlier step (a session opening) starts nothing. The caller stops waiting for
+ * the reply when `signal` aborts.
+ */
+function startCommand<T>(signal: AbortSignal | undefined, send: () => Promise<T>): Promise<T> {
+	signal?.throwIfAborted();
+	return untilAborted(signal, sendSafely(send));
+}
+
+/**
+ * Send a CDP command so that a send which throws synchronously (Puppeteer's callback registry rethrows a transport
+ * error from the send itself) comes back as a rejected promise, the same as a refused reply.
+ */
+function sendSafely<T>(send: () => Promise<T>): Promise<T> {
+	try {
+		return send();
+	} catch (error) {
+		return Promise.reject(error);
+	}
+}
+
+/**
+ * Send `Page.setWebLifecycleState` and wait for Chromium's answer (see {@link replyTo}). A command never sent is
+ * "refused", since Chromium cannot have applied it: its session had already closed (Puppeteer would reject it with
+ * a `TargetCloseError` that says nothing about the page), or the send threw synchronously.
+ */
+async function lifecycleCommand(session: CDPSession, state: "frozen" | "active"): Promise<Reply> {
+	if (session.detached) return "refused";
+	let sent: Promise<unknown>;
+	try {
+		sent = session.send("Page.setWebLifecycleState", { state });
+	} catch {
+		return "refused";
+	}
+	return await replyTo(sent);
+}
+
+/** The caller's signal joined with a fresh {@link targetLookupTimeoutMs} bound: for the steps before a lifecycle command. */
+function boundSteps(signal?: AbortSignal): AbortSignal {
+	const deadline = AbortSignal.timeout(targetLookupTimeoutMs);
+	return signal ? AbortSignal.any([signal, deadline]) : deadline;
+}
+
+/**
+ * Chromium's answer to a command: applied; refused (Chromium replied with an error, or the command was never sent);
+ * or no answer (none within {@link targetLookupTimeoutMs}, or the reply was lost), after which the command may or may
+ * not have been applied.
+ */
+type Reply = "ok" | "refused" | "no-answer";
+
+/** Chromium's answer to a command already sent, waited for at most {@link targetLookupTimeoutMs}. */
+async function replyTo(sent: Promise<unknown>): Promise<Reply> {
+	const deadline = AbortSignal.timeout(targetLookupTimeoutMs);
+	try {
+		await untilAborted(deadline, sent);
+		return "ok";
+	} catch (error) {
+		return deadline.aborted || isLostReply(error) ? "no-answer" : "refused";
+	}
+}
+
+/**
+ * Whether a command's rejection carries no reply text, which is how Puppeteer (25.3) exposes a reply it gave up on:
+ * the session or connection closed while the command was pending (`TargetCloseError`), or its protocol timeout fired.
+ * Chromium's lifecycle refusals carry their text. Two rejections read the same way although nothing was applied: an
+ * error reply with empty text, and Chromium's "Session with given id not found", which Puppeteer rewrites into an empty
+ * `TargetCloseError`. Both err on the safe side: the next transition sends its command again.
+ */
+function isLostReply(error: unknown): boolean {
+	return error instanceof Error && "originalMessage" in error && !error.originalMessage;
+}
+
+/** Test hook: bound the target lookup at `ms` instead of {@link TARGET_LOOKUP_TIMEOUT_MS}; `undefined` restores it. */
+export function setTargetLookupTimeoutForTest(ms: number | undefined): void {
+	targetLookupTimeoutMs = ms ?? TARGET_LOOKUP_TIMEOUT_MS;
+}
+
+/** Tabs whose page omp can freeze and resume: worker-backed headless tabs that are alive, `persist` or not. */
+function isResumable(tab: TabSession): tab is WorkerTabSession {
+	return tab.backend === "worker" && tab.kindTag === "headless" && tab.state === "alive";
+}
+
+/**
+ * Run `transition` as the tab's next lifecycle transition (see `TabSessionBase.lifecycle`): once every earlier one has
+ * settled, its reconciliation included, and only if `signal` has not aborted by then. So a resume or a freeze always
+ * reads a `frozen` flag that no command in flight will change, and an older freeze's undo cannot cancel a newer
+ * freeze. The caller waits at most until `signal` aborts and then gets `fallback`; the transition starts no command
+ * after that except the undo it owes for a freeze already sent (`freezeTab`). Each of its steps is bounded at
+ * {@link TARGET_LOOKUP_TIMEOUT_MS} (5 s), so when Chromium answers nothing at all a transition holds the lane at most
+ * about 35 s for a freeze (the lookup, the steps before its command, the reply, then the undo and its retry 100 ms
+ * later, each on a fresh session if the one before closed) and about 30 s for a resume (the lookup, the crash check,
+ * then two attempts of a session and `active`). A run waits for the lane within its own timeout, and its code gets what
+ * is left; a run that registers while a settle freeze still looks up its page waits for that freeze the same way.
+ */
+function inLifecycleLane<T>(
+	tab: TabSession,
+	signal: AbortSignal | undefined,
+	fallback: T,
+	transition: () => Promise<T>,
+): Promise<T> {
+	const previous = tab.lifecycle;
+	const running = (async () => {
+		await previous;
+		return signal?.aborted ? fallback : await transition();
+	})();
+	const settled = running.then(
+		() => undefined,
+		() => undefined,
+	);
+	tab.lifecycle = settled;
+	void settled.then(() => {
+		if (tab.lifecycle === settled) tab.lifecycle = undefined;
+	});
+	return untilAborted(signal, running).catch(() => fallback);
+}
+
+/**
+ * Freeze a tab's page through a supervisor-owned CDP session — no worker-protocol change needed; CDP allows multiple
+ * sessions per target. `frozen` pauses rAF/timers (the SwiftShader burn in #8246). Runs only in the tab's lifecycle
+ * lane. Best-effort in the safe direction: false when the target lookup does not find the page (gone, or no answer
+ * within its bound) or Chromium refuses a command, leaving `frozen` untouched so the next checkpoint retries and close
+ * paths still apply. `listedOnly` freezes only a page this connection already lists, with no CDP call to find it.
+ *
+ * Before the `frozen` command, every step is bounded and checks `signal`: once it aborts, no further command starts.
+ * The guards are checked again right before the send, in the same step as the send: a run that registered meanwhile,
+ * a `persist` opt-out or a closed tab gets no freeze. Once the command is sent it cannot be unsent, so the transition
+ * records where the page is whatever its caller does: frozen when Chromium confirms it, "unknown" when Chromium does
+ * not answer in time or the reply is lost with its session (the next settle freezes again, the next run resumes), or,
+ * when nobody wants the freeze any more (its caller gave up, a run registered, the tab opted out), the one undo it
+ * owes. Until the undo is confirmed the tab says the page may be frozen; the run that registered resumes it next, in
+ * this lane.
+ */
+async function freezeTab(tab: TabSession, signal: AbortSignal | undefined, listedOnly: boolean): Promise<boolean> {
+	if (tab.backend !== "worker" || !isSettleManaged(tab) || tab.frozen === true || tab.pending.size > 0) return false;
+	const lookup = await findTargetForTab(tab, signal, listedOnly);
+	if (lookup.kind !== "found") return false;
+	const steps = boundSteps(signal);
+	const session = await openSession(lookup.target, steps);
+	if (!session) return false;
+	try {
+		await startCommand(steps, () => session.send("Page.enable")).catch(() => undefined);
+		// Only this lane changes `frozen`, so the guards that can change meanwhile are the tab's and its runs'.
+		if (steps.aborted || !isSettleManaged(tab) || tab.pending.size > 0) return false;
+		const reply = await lifecycleCommand(session, "frozen");
+		if (reply === "refused" || tab.state !== "alive") return false;
+		if (!signal?.aborted && tab.pending.size === 0 && isSettleManaged(tab)) {
+			tab.frozen = reply === "ok" ? true : "unknown";
+			return reply === "ok";
+		}
+		tab.frozen = "unknown";
+		const undo = await undoFreeze(tab, lookup.target, session);
+		if (tab.state !== "alive") return false;
+		// Only a confirmed `active` clears the freeze. Both attempts refused after a confirmed freeze: the page is frozen.
+		// Any attempt unanswered, or a freeze that was never confirmed: it may or may not be.
+		tab.frozen = undo.applied ? false : !undo.unanswered && reply === "ok" ? true : "unknown";
+		return false;
+	} catch (error) {
+		logger.debug("Browser tab freeze failed; leaving tab lifecycle state unchanged", {
 			name: tab.name,
-			frozen,
 			error: error instanceof Error ? error.message : String(error),
 		});
 		return false;
 	} finally {
-		await session.detach().catch(() => undefined);
+		closeSession(session);
 	}
 }
 
-/** Best-effort lifecycle write on an owned CDP session; false when the call fails. */
-async function sendLifecycleState(session: CDPSession, state: "frozen" | "active"): Promise<boolean> {
-	try {
-		await session.send("Page.setWebLifecycleState", { state });
-		return true;
-	} catch {
-		return false;
-	}
-}
-
-/** Test hook for the lifecycle transition without a tabs-map entry. */
-export function setTabFrozenForTest(tab: TabSession, frozen: boolean): Promise<boolean> {
-	return setTabFrozen(tab, frozen);
+/** What the `active` attempts of a thaw or an undo learned: applied by one of them, or not; any of them unanswered. */
+interface ThawResult {
+	applied: boolean;
+	unanswered: boolean;
 }
 
 /**
- * Resume a tab before driving it. Returns false only when the page target
- * exists but refuses the `active` transition even after one retry — the
- * page is most likely still paused, so the caller must not dispatch onto
- * it. A vanished target returns true: the run proceeds and surfaces the
- * real page error immediately instead of hanging to timeout.
+ * Undo a freeze already sent: `active`, and once more after 100 ms if Chromium refuses it or does not answer (a brief
+ * frozen blip is harmless, an indefinite freeze stalls a run to its timeout). A refused retry does not show that an
+ * earlier unanswered attempt failed, so the result keeps whether any attempt went unanswered. The undo uses the
+ * freeze's session while it is open; once that session has closed, an attempt opens a fresh one, under a bound of its
+ * own (the undo is owed after its caller gave up), while the tab is alive: before the attach and again after it.
  */
-async function unfreezeTabSession(tab: TabSession): Promise<boolean> {
-	if (!tab.frozen) return true;
-	if (tab.backend === "worker") {
-		const target = await findTargetForTab(tab).catch(() => undefined);
-		// Page target gone: let the run proceed and surface the real page
-		// error immediately instead of hanging to timeout.
-		if (!target) return true;
-		// A crashed renderer answers no lifecycle call. The run goes ahead: its worker refuses it as crashed, and
-		// the recycle that follows brings the page back on a new renderer, which is not frozen.
-		if (await rendererCrashed(target)) {
-			tab.frozen = false;
-			return true;
+async function undoFreeze(tab: TabSession, target: Target, session: CDPSession): Promise<ThawResult> {
+	let unanswered = false;
+	let current: CDPSession | null = session;
+	const opened: CDPSession[] = [];
+	try {
+		for (let attempt = 0; attempt < 2; attempt++) {
+			if (attempt > 0) await Bun.sleep(100);
+			if (tab.state !== "alive") break;
+			if (!current || current.detached) {
+				current = await openSession(target, boundSteps());
+				if (!current) continue;
+				opened.push(current);
+				// The tab can be released while the session attaches: send nothing to a page that is being closed.
+				if (tab.state !== "alive") break;
+			}
+			const reply = await lifecycleCommand(current, "active");
+			if (reply === "ok") return { applied: true, unanswered };
+			if (reply === "no-answer") unanswered = true;
 		}
+		return { applied: false, unanswered };
+	} finally {
+		for (const fresh of opened) closeSession(fresh);
 	}
-	if (await setTabFrozen(tab, false).catch(() => false)) return true;
-	await Bun.sleep(100);
-	return await setTabFrozen(tab, false).catch(() => false);
 }
 
-/** Whether the target's renderer is dead: Chromium answers `Inspector.enable` itself and reports a crash first. */
-async function rendererCrashed(target: Target): Promise<boolean> {
-	const session = await target.createCDPSession().catch(() => null);
+/** Freeze a tab in its lifecycle lane; false at once when `signal` aborts first. */
+function freezeTabInLane(tab: TabSession, signal?: AbortSignal, listedOnly = false): Promise<boolean> {
+	return inLifecycleLane(tab, signal, false, () => freezeTab(tab, signal, listedOnly));
+}
+
+/** Test hook for one lifecycle transition, in the tab's lane, without a tabs-map entry: whether it took place. */
+export function setTabFrozenForTest(tab: TabSession, frozen: boolean, signal?: AbortSignal): Promise<boolean> {
+	if (frozen) return freezeTabInLane(tab, signal);
+	if (!tab.frozen || !isResumable(tab)) return Promise.resolve(false);
+	return unfreezeTabSession(tab, signal).then(outcome => outcome.resumed);
+}
+
+/**
+ * What a resume did: resumed (or found the page gone), or not; `unfound` then gives why omp could not find the page,
+ * and `unconfirmed` says Chromium did not answer `active` in time. Neither: Chromium refused the `active` transition,
+ * or the caller cancelled.
+ */
+type ResumeOutcome = { resumed: true } | { resumed: false; unfound?: string; unconfirmed?: true };
+
+const RESUMED: ResumeOutcome = { resumed: true };
+const NOT_RESUMED: ResumeOutcome = { resumed: false };
+
+/**
+ * Resume a tab before driving it, in its lifecycle lane, so a freeze still in flight is reconciled first. Resumed when
+ * the page is resumed, or when Chromium says its target is gone: the run then proceeds and surfaces the real page error
+ * at once instead of hanging to timeout. Not resumed when the page may still be paused, so the caller must not
+ * dispatch onto it: the target refuses the `active` transition even after one retry, Chromium does not answer it in
+ * time (the tab's state is then "unknown", so the next run or settle sends its command again), the lookup got no
+ * answer (its bound or a protocol failure) and cannot tell a frozen page from a closed one, or `signal` aborted, after
+ * which no further command starts. A resume Chromium applies after that, within the reply bound, is still recorded.
+ */
+async function unfreezeTabSession(tab: TabSession, signal?: AbortSignal): Promise<ResumeOutcome> {
+	if (!tab.frozen && !tab.lifecycle) return RESUMED;
+	return await inLifecycleLane(tab, signal, NOT_RESUMED, () => resumeTab(tab, signal));
+}
+
+async function resumeTab(tab: TabSession, signal: AbortSignal | undefined): Promise<ResumeOutcome> {
+	if (!tab.frozen) return RESUMED;
+	if (!isResumable(tab)) return NOT_RESUMED;
+	const lookup = await findTargetForTab(tab, signal);
+	if (lookup.kind === "absent") return RESUMED;
+	if (lookup.kind === "unknown") {
+		logger.debug("Browser tab resume could not find its page; not dispatching onto a page that may be frozen", {
+			name: tab.name,
+			reason: lookup.reason,
+		});
+		return { resumed: false, unfound: lookup.reason };
+	}
+	// A crashed renderer answers no lifecycle call. The run goes ahead: its worker refuses it as crashed, and the
+	// recycle that follows brings the page back on a new renderer, which is not frozen. The check is optional, so it
+	// has a bound of its own: the resume waits for it at most that long, and its time does not count against `active`.
+	if (await rendererCrashed(lookup.target, boundSteps(signal))) {
+		tab.frozen = false;
+		return RESUMED;
+	}
+	const thaw = await thawPage(tab, lookup.target, signal);
+	if (thaw.applied) return RESUMED;
+	return thaw.unanswered ? { resumed: false, unconfirmed: true } : NOT_RESUMED;
+}
+
+/**
+ * Send `active` to the tab's page: an attempt, and once more after 100 ms if Chromium refuses it, does not answer, or
+ * the attempt's session does not open. Each attempt opens a session of its own, so a failed attach or a session that
+ * died is retried on a new one. `Page.enable` is sent first but not waited for: the browser process answers
+ * `Page.setWebLifecycleState` itself (content/browser/devtools/protocol/page_handler.cc), with no Page domain enabled.
+ * As soon as an attempt goes unanswered, or its reply is lost with its session, the tab says "unknown": that `active`
+ * may still land, so the next settle freezes the page again and the next run resumes it, whatever the retry or a
+ * cancel does after. Only a confirmed `active` marks the tab active. Once `signal` aborts, no further session opens and
+ * no further command is sent.
+ */
+async function thawPage(tab: TabSession, target: Target, signal: AbortSignal | undefined): Promise<ThawResult> {
+	let unanswered = false;
+	for (let attempt = 0; attempt < 2; attempt++) {
+		if (attempt > 0) await Bun.sleep(100);
+		if (signal?.aborted) break;
+		const session = await openSession(target, boundSteps(signal));
+		if (!session) continue;
+		try {
+			if (signal?.aborted) break;
+			void sendSafely(() => session.send("Page.enable")).catch(() => undefined);
+			const reply = await lifecycleCommand(session, "active");
+			if (tab.state !== "alive") break;
+			if (reply === "ok") {
+				tab.frozen = false;
+				return { applied: true, unanswered };
+			}
+			if (reply === "no-answer") {
+				unanswered = true;
+				tab.frozen = "unknown";
+			}
+		} finally {
+			closeSession(session);
+		}
+	}
+	return { applied: false, unanswered };
+}
+
+/** The error for a run or open onto a frozen tab that its resume left frozen, or did not confirm. */
+function frozenTabError(name: string, outcome: ResumeOutcome): ToolError {
+	const tab = JSON.stringify(name);
+	if (!outcome.resumed && outcome.unfound) {
+		return new ToolError(
+			`Tab ${tab} is frozen and could not be resumed: omp could not find its page (${outcome.unfound}). Retry the call, or close and reopen the tab.`,
+		);
+	}
+	if (!outcome.resumed && outcome.unconfirmed) {
+		return new ToolError(
+			`Tab ${tab} is frozen and its resume was not confirmed: Chromium did not answer in time. Retry the call, or close and reopen the tab.`,
+		);
+	}
+	return new ToolError(`Tab ${tab} is frozen and could not be resumed. Close and reopen it.`);
+}
+
+/**
+ * Whether the target's renderer is dead: Chromium answers `Inspector.enable` itself and reports a crash first. False
+ * when `signal` aborts first. The crash listener is removed whether or not the session's detach succeeds.
+ */
+async function rendererCrashed(target: Target, signal: AbortSignal): Promise<boolean> {
+	const session = await openSession(target, signal);
 	if (!session) return false;
 	let crashed = false;
-	session.once("Inspector.targetCrashed", () => {
+	const onCrash = (): void => {
 		crashed = true;
-	});
+	};
+	session.once("Inspector.targetCrashed", onCrash);
 	try {
-		await session.send("Inspector.enable");
+		await startCommand(signal, () => session.send("Inspector.enable"));
 		return crashed;
 	} catch {
 		return false;
 	} finally {
-		await session.detach().catch(() => undefined);
+		session.off("Inspector.targetCrashed", onCrash);
+		closeSession(session);
 	}
 }
 
-/** Test hook for the pre-run resume without a tabs-map entry. */
-export function unfreezeTabSessionForTest(tab: TabSession): Promise<boolean> {
-	return unfreezeTabSession(tab);
+/** Test hook for the pre-run resume without a tabs-map entry: whether it resumed. */
+export async function unfreezeTabSessionForTest(tab: TabSession, signal?: AbortSignal): Promise<boolean> {
+	return (await unfreezeTabSession(tab, signal)).resumed;
 }
 
 /**
@@ -1724,17 +2798,50 @@ export function unfreezeTabSessionForTest(tab: TabSession): Promise<boolean> {
  * checkpoint: an idle animated page stops burning CPU/GPU while keeping its
  * renderer, worker, and DOM state for millisecond resume on next use. Tabs
  * with in-flight runs are skipped at the guard; a freeze already past the
- * guard when a run registers undoes itself at completion (see
- * `setTabFrozen`), so neither path can stall a run mid-execution.
+ * guard when a run registers undoes itself (see `freezeTab`), so neither
+ * path can stall a run mid-execution.
+ *
+ * Tabs whose page this connection already lists, matched by the id
+ * Puppeteer holds, are frozen first, with no CDP call to find them; then the
+ * others, each looked up as `findTargetForTab` does. A tab whose earlier
+ * transition still runs also waits for the second pass. So no single tab can
+ * use up the caller's budget before the others are frozen. `signal` stops
+ * the sweep: once it aborts, no further command starts (see `freezeTab` for
+ * one already sent).
  */
-export async function freezeTabsForOwner(ownerId: string): Promise<number> {
+export async function freezeTabsForOwner(ownerId: string, signal?: AbortSignal): Promise<number> {
 	if (!ownerId) return 0;
+	const owned = [...tabs.values()].filter(tab => tab.ownerSessionId === ownerId);
 	let count = 0;
-	for (const tab of tabs.values()) {
-		if (tab.ownerSessionId !== ownerId) continue;
-		if (await setTabFrozen(tab, true).catch(() => false)) count++;
+	for (const listedOnly of [true, false]) {
+		for (const tab of owned) {
+			if (signal?.aborted) return count;
+			if (listedOnly && tab.lifecycle) continue;
+			if (await freezeTabInLane(tab, signal, listedOnly)) count++;
+		}
 	}
 	return count;
+}
+
+/** How long turn settle waits for its freeze sweep. */
+export const SETTLE_FREEZE_BUDGET_MS = 3_000;
+
+/**
+ * Turn settle's freeze: {@link freezeTabsForOwner} within {@link SETTLE_FREEZE_BUDGET_MS}. The sweep stops when the
+ * wait does, so no tab lookup or freeze goes on in the background (a freeze already sent is still reconciled, in its
+ * tab's lane). Rejects when the budget runs out; the tabs frozen by then stay frozen.
+ */
+export async function freezeTabsAtSettle(ownerId: string): Promise<number> {
+	const sweep = new AbortController();
+	try {
+		return await withTimeout(
+			freezeTabsForOwner(ownerId, sweep.signal),
+			SETTLE_FREEZE_BUDGET_MS,
+			"Timed out freezing owned browser tabs at turn settle",
+		);
+	} finally {
+		sweep.abort(new Error("Turn settle stopped waiting for the browser tab freeze"));
+	}
 }
 /**
  * Idle-close eligibility: owned, settle-managed, no in-flight run, and idle
@@ -1883,19 +2990,15 @@ export function getTabsMapForTest(): Map<string, TabSession> {
 	return tabs;
 }
 
-/** Test hook: awaited after a cmux or Tern run's import of the in-process runner, before the run starts. */
+/** Test hook: awaited after the in-process runner loads, before a cmux, Tern or WebKit run starts. */
 let afterInProcessImportForTest: (() => Promise<void>) | undefined;
 
-/** Test-only: set (or clear) {@link afterInProcessImportForTest}, so a test can land a close in that window. */
+/** Test-only: place a close between importing the runner and building its runtime. */
 export function setAfterInProcessImportForTest(hook: (() => Promise<void>) | undefined): void {
 	afterInProcessImportForTest = hook;
 }
 
-/**
- * Test-only: recycle a Worker-backed tab's worker, as the supervisor does after a run of it timed out. Under the Bun test
- * runner the worker's own run timeout cannot be relied on to fire (see {@link raceWithTimeout}), so a test of what the
- * recycle does to the run it replaces calls it directly.
- */
+/** Test-only: exercise worker recycling without relying on a Worker's timeout under the test runner. */
 export async function recycleTimedOutWorkerTabForTest(name: string, timeoutMs: number): Promise<boolean> {
 	const tab = tabs.get(name);
 	if (tab?.backend !== "worker") throw new Error(`recycleTimedOutWorkerTabForTest: ${name} is not a worker tab`);
@@ -1907,7 +3010,7 @@ function isLastSurfaceCloseError(err: unknown): boolean {
 	return /last/i.test(message);
 }
 
-function sameAllowedDomains(left: readonly string[], right: readonly string[] | undefined): boolean {
+export function sameAllowedDomains(left: readonly string[], right: readonly string[] | undefined): boolean {
 	if (!right || left.length !== right.length) return false;
 	return left.every((domain, index) => domain === right[index]);
 }
@@ -1922,6 +3025,25 @@ function sweepClosedTabUploads(): void {
 	void sweepUploadStaging(live, now).catch(() => undefined);
 }
 
+/**
+ * The tab list that says whether a call's tab is the one in front of its window, for a browser that draws its windows
+ * on the user's screen; undefined names no native window. omp's own Chromium (the managed launch, or a Chromium browser
+ * omp spawned) ranks its `/json/list` by when each tab was last shown; the loopback relay's marks the extension's active
+ * tab of each window. A headless browser keeps that through a tab's recycle. A connected endpoint may be remote,
+ * headless or a build whose list was never measured, and a spawned app's windows are not browser tabs.
+ */
+export function frontTabSource(kind: PuppeteerBrowserKind): FrontTabSource | undefined {
+	switch (kind.kind) {
+		case "headless":
+			return kind.headless ? undefined : "chrome";
+		case "spawned":
+			return isChromiumBrowserExecutable(kind.path) ? "chrome" : undefined;
+		case "relay":
+			return isLoopbackRelayUrl(kind.cdpUrl) ? "relay" : undefined;
+		case "connected":
+			return undefined;
+	}
+}
 async function buildInitPayload(browser: PuppeteerBrowserHandle, opts: AcquireTabOptions): Promise<WorkerInitPayload> {
 	const safeDir = getPuppeteerDir();
 	const uploadDir = newUploadStagingDir();
@@ -1935,13 +3057,15 @@ async function buildInitPayload(browser: PuppeteerBrowserHandle, opts: AcquireTa
 			// Visible launches still need an OMP-owned page, stealth setup, and
 			// independent lifecycle; only their fixed device emulation is disabled.
 			emulateViewport: browser.kind.headless,
+			frontTab: frontTabSource(browser.kind),
+			browserPid: browser.pid,
 			viewport: opts.viewport,
 			dialogs: opts.dialogs,
 			allowedDomains: opts.allowedDomains,
 			initScripts: opts.initScripts,
 			downloadsPath: opts.downloadsPath,
 			userAgent: opts.userAgent,
-			ignoreHttpsErrors: opts.ignoreHttpsErrors,
+			insecure: opts.insecure,
 		};
 	}
 
@@ -1951,20 +3075,27 @@ async function buildInitPayload(browser: PuppeteerBrowserHandle, opts: AcquireTa
 		// A relay open without a target gets its own background tab, leaving the user's
 		// selected tab alone, in the browser of the tab omp used last on this relay.
 		page = { kind: "create", nearTargetId: lastUsedTargetOn(browser) };
-	} else if (browser.kind.kind === "spawned" && !opts.target && isChromiumBrowserExecutable(browser.kind.path)) {
-		// A dedicated Chrome profile can start with no pages; never navigate its
-		// welcome tab (or another user's tab on a reused endpoint).
+	} else if (
+		!opts.target &&
+		(browser.kind.kind === "connected" ||
+			(browser.kind.kind === "spawned" && isChromiumBrowserExecutable(browser.kind.path)))
+	) {
+		// A CDP endpoint is often the user's own browser, and a dedicated Chrome profile can start with no pages:
+		// a new name opens its own page there and never navigates one it found (or one another name drives).
+		// Only `target` borrows an existing page.
 		page = { kind: "create" };
 	} else {
-		// A connected browser without a target adopts the tab the user is looking at
-		// rather than whichever CDP lists first; an explicit target is borrowed.
+		// A spawned app (Electron) without a target adopts its first window; an explicit target is borrowed.
 		const picked = await pickElectronTarget(browser.browser, {
 			matcher: opts.target,
-			preferVisible: userDriven && !opts.target,
 			relayJson: browser.kind.kind === "relay" ? browser.kind.cdpUrl : undefined,
 			signal: opts.signal,
 		});
-		page = { kind: "borrowed", targetId: await targetIdForPage(picked) };
+		const targetId = await targetIdForPage(picked);
+		// A `target` naming a page another tab drives shares it on purpose; an app window picked for a name
+		// that asked for none would silently alias the other tab.
+		if (!opts.target) assertTargetUnbound(browser, targetId);
+		page = { kind: "borrowed", targetId };
 	}
 	return {
 		mode: "attach",
@@ -1979,9 +3110,11 @@ async function buildInitPayload(browser: PuppeteerBrowserHandle, opts: AcquireTa
 		initScripts: opts.initScripts,
 		downloadsPath: opts.downloadsPath,
 		userAgent: opts.userAgent,
-		ignoreHttpsErrors: opts.ignoreHttpsErrors,
+		insecure: opts.insecure,
 		userDriven,
 		relay: browser.kind.kind === "relay",
+		frontTab: frontTabSource(browser.kind),
+		browserPid: browser.pid,
 	};
 }
 
@@ -1997,6 +3130,20 @@ function adoptEndpoint(endpoint: string, browser: PuppeteerBrowserHandle, target
 	return url.toString();
 }
 
+/**
+ * Two names bound to one page alias: navigating either moves the other. A page picked for a name that named no
+ * `target`, which another live tab already drives, fails, naming that tab.
+ */
+function assertTargetUnbound(browser: PuppeteerBrowserHandle, targetId: string): void {
+	for (const tab of tabs.values()) {
+		if (tab.backend !== "worker" || tab.browser !== browser || tab.state !== "alive" || tab.targetId !== targetId)
+			continue;
+		throw new ToolError(
+			`Tab ${JSON.stringify(tab.name)} already drives that page (${targetId}). Reuse that name, pass target to share or pick a page (browser.targets() lists them), or close ${JSON.stringify(tab.name)} first.`,
+		);
+	}
+}
+
 /** The tab most recently used on `browser`, for a new relay tab to open beside. */
 function lastUsedTargetOn(browser: PuppeteerBrowserHandle): string | undefined {
 	let last: WorkerTabSession | undefined;
@@ -2009,6 +3156,7 @@ function lastUsedTargetOn(browser: PuppeteerBrowserHandle): string | undefined {
 
 function handleTabMessage(tab: WorkerTabSession, msg: WorkerOutbound): void {
 	if (msg.type === "result") {
+		noteHiddenFrames(tab, msg.hiddenFrames);
 		const pending = tab.pending.get(msg.id);
 		if (!pending) return;
 		// The run's own `finally` drops the entry: a recovery after its result still holds the tab busy.
@@ -2016,6 +3164,7 @@ function handleTabMessage(tab: WorkerTabSession, msg: WorkerOutbound): void {
 			pending.resolve(msg.payload);
 			return;
 		}
+		pending.recoverTab = msg.error.recoverTab;
 		pending.reject(errorFromPayload(msg.error));
 		return;
 	}
@@ -2025,6 +3174,14 @@ function handleTabMessage(tab: WorkerTabSession, msg: WorkerOutbound): void {
 	}
 	if (msg.type === "tool-call") {
 		void dispatchToolCall(tab, msg);
+		return;
+	}
+	if (msg.type === "notice") {
+		tab.pending.get(msg.id)?.onNotice?.(msg.text);
+		return;
+	}
+	if (msg.type === "native-window") {
+		tab.nativeWindow = msg.window;
 		return;
 	}
 	if (msg.type === "log") logWorkerMessage(msg);
@@ -2069,6 +3226,104 @@ async function dispatchToolCall(
 	}
 }
 
+/** A navigation a call on a held-out relay tab asks for, which Chrome's tab API can make without the debugger. */
+interface HeldOutNavigation {
+	action: TabNavigation;
+	url?: string;
+	/** How the call read, for the notice. */
+	call: string;
+}
+
+/**
+ * The navigation the call `opts` makes when it is a single `tab.goto(url)`, `tab.back()`, `tab.forward()` or
+ * `tab.reload()` on relay tab `name` while Chrome keeps omp out of it, with no re-adoption already under way.
+ */
+function heldOutNavigation(name: string, opts: RunTabOptions): HeldOutNavigation | undefined {
+	const tab = tabs.get(name);
+	if (tab?.backend !== "worker" || !tab.heldOut || tab.workerRecovery || opts.callChain?.length !== 1)
+		return undefined;
+	const [step] = opts.callChain;
+	switch (step.method) {
+		case "goto": {
+			const url = step.args[0];
+			return typeof url === "string" ? { action: "goto", url, call: `tab.goto(${JSON.stringify(url)})` } : undefined;
+		}
+		case "back":
+		case "forward":
+		case "reload":
+			return { action: step.method, call: `tab.${step.method}()` };
+		default:
+			return undefined;
+	}
+}
+
+/**
+ * Move held-out relay tab `tab` with Chrome's tab API (the relay's `OMP.navigateTab`), within `timeoutMs`; resolves
+ * once the tab finished loading there, or the budget ran out.
+ */
+async function navigateHeldOutTab(
+	tab: WorkerTabSession,
+	navigation: HeldOutNavigation,
+	timeoutMs: number,
+): Promise<void> {
+	try {
+		await browserConnection(tab.browser.browser).send("OMP.navigateTab", {
+			targetId: tab.targetId,
+			action: navigation.action,
+			...(navigation.url === undefined ? {} : { url: navigation.url }),
+			timeoutMs,
+		});
+	} catch (error) {
+		throw new ToolError(
+			`${navigation.call} could not move the tab with Chrome's tab API: ${error instanceof Error ? error.message : String(error)}`,
+		);
+	}
+}
+
+/**
+ * Re-adopt a tab Chrome kept omp out of, published as the tab's `workerRecovery` so the call that started it and any
+ * beside it wait for it; `navigation` first moves the tab with Chrome's tab API. A refusal again rejects them with
+ * {@link TabHeldOutError}, the tab still kept; a re-adoption that works is reported by the next result.
+ */
+function readoptHeldOutTab(name: string, timeoutMs: number, navigation?: HeldOutNavigation): void {
+	const tab = tabs.get(name);
+	if (tab?.backend !== "worker" || !tab.heldOut || tab.workerRecovery) return;
+	const heldOut = tab.heldOut;
+	// The navigation takes at most half the call's budget: the re-adoption and the call's answer need the rest.
+	const navigationMs = Math.max(1_000, Math.floor(timeoutMs / 2));
+	const startedAt = performance.now();
+	const readoption: Promise<boolean> = (
+		navigation ? navigateHeldOutTab(tab, navigation, navigationMs) : Promise.resolve()
+	)
+		.then(() =>
+			recoverWorkerTab(
+				tab,
+				tab.name,
+				Math.max(1, Math.floor(timeoutMs - (performance.now() - startedAt))),
+				"Browser tab worker lost; tab killed",
+				{
+					// The page is as the user left it; stopping its loading would cancel a navigation they started.
+					recover: false,
+					failedReason: "omp could not reattach to the tab after Chrome had refused it, so the tab was released",
+				},
+			),
+		)
+		.then(reattached => {
+			if (reattached) {
+				const shown = heldOut.kind === "frame" ? undefined : describeWithheldPage(heldOut);
+				tab.workerExitNotice = navigation
+					? `Chrome had kept omp out of this tab since an earlier call (${shown ? `it showed ${shown}` : DEBUGGER_DETACH_REFUSAL}); omp made ${navigation.call} with Chrome's tab API, which needs no debugger, and reattached to the tab on a new worker once it had loaded. ${WORKER_RESETS}.`
+					: `Chrome had kept omp out of this tab since an earlier call (${shown ? `the tab showed ${shown}; omp reattached when it left` : DEBUGGER_DETACH_REFUSAL}); omp reattached to it on a new worker before this call, without reloading it. ${WORKER_RESETS}.`;
+			}
+			return reattached;
+		})
+		.catch(heldOutWith(`Chrome still keeps omp out of tab ${JSON.stringify(tab.name)}`))
+		.finally(() => {
+			if (tab.workerRecovery === readoption) tab.workerRecovery = undefined;
+		});
+	tab.workerRecovery = readoption;
+}
+
 /**
  * The wait, within `opts`' timeout and abort signal, for the reattach of the tab `name` whose worker exited on its
  * own; it resolves to the tab waited on. `undefined` when none is being reattached, so a caller with nothing to wait
@@ -2111,7 +3366,17 @@ function safeSend(tab: WorkerTabSession, msg: WorkerInbound): void {
  * when the new worker exits too within {@link WORKER_EXIT_RETRY_WINDOW_MS}.
  */
 function attachTabWorker(tab: WorkerTabSession, worker: WorkerHandle): void {
-	worker.onMessage(msg => handleTabMessage(tab, msg));
+	worker.onMessage(msg => {
+		if (msg.type !== "page-closed") {
+			handleTabMessage(tab, msg);
+			return;
+		}
+		// The target list `listTabs` checks never shows a connection-scoped page, so its worker reports the close.
+		if (tabs.get(tab.name) !== tab || tab.worker !== worker || tab.state !== "alive" || releaseInflight.has(tab))
+			return;
+		if (!tab.connectionScoped) return;
+		void forceKillTab(tab, `Tab ${JSON.stringify(tab.name)}'s page closed outside omp`).catch(() => undefined);
+	});
 	let lastError: Error | undefined;
 	worker.onError(error => {
 		// A message that failed to deserialize leaves the worker running, so it is no exit's cause.
@@ -2138,7 +3403,9 @@ function attachTabWorker(tab: WorkerTabSession, worker: WorkerHandle): void {
 		};
 		const reason = looping
 			? `${exited} again right after being replaced; tab closed`
-			: `${exited}; the tab is being reattached to a new worker on the same page. ${WORKER_RESETS}.`;
+			: tab.connectionScoped
+				? `${exited}; the tab's page closed with it, so omp is opening a new page for the tab on a new worker. ${WORKER_RESETS}.`
+				: `${exited}; the tab is being reattached to a new worker on the same page. ${WORKER_RESETS}.`;
 		const error = postmortem.markExpectedCleanupError(new ToolError(reason));
 		// Host tool calls the dead run started would otherwise keep running, and reply to a replacement worker.
 		const idle = tab.pending.size === 0;
@@ -2158,7 +3425,9 @@ function attachTabWorker(tab: WorkerTabSession, worker: WorkerHandle): void {
 			.then(reattached => {
 				// No run was in flight to report the reset, so the next call on the tab does.
 				if (reattached && idle) {
-					tab.workerExitNotice = `${exited} since the last call; omp reattached the tab to a new worker on the same page, without reloading it. ${WORKER_RESETS}.`;
+					tab.workerExitNotice = tab.connectionScoped
+						? `${exited} since the last call. ${recreatedPageNote(tab)} ${WORKER_RESETS}.`
+						: `${exited} since the last call; omp reattached the tab to a new worker on the same page, without reloading it. ${WORKER_RESETS}.`;
 				}
 				return reattached;
 			})
@@ -2174,13 +3443,13 @@ function attachTabWorker(tab: WorkerTabSession, worker: WorkerHandle): void {
 async function recycleTimedOutWorkerTab(
 	tab: WorkerTabSession,
 	timeoutMs: number,
-	opts: { recover?: boolean } = {},
+	opts: { recover?: boolean; signal?: AbortSignal } = {},
 ): Promise<boolean> {
 	// Same deadline carry-over as acquireTabImpl: the inline-fallback retry
 	// must not restart the recycle's init budget.
 	const startedAt = performance.now();
 	const oldWorker = tab.worker;
-	// Host tool calls the replaced worker's run started would otherwise keep running, and reply to the new worker.
+	// Calls from the replaced run must not keep running or reply to the replacement worker.
 	const recycled = postmortem.markExpectedCleanupError(
 		new ToolError("Browser tab worker was replaced; the run that started this tool call has ended"),
 	);
@@ -2189,21 +3458,36 @@ async function recycleTimedOutWorkerTab(
 	}
 	await oldWorker.terminate().catch(() => undefined);
 	const browserWSEndpoint = tab.browser.wsEndpoint;
+	// A connection-scoped page closed with the old worker's connection, and no other connection can adopt it: the
+	// new worker opens a new page and loads the old one's URL, within half the budget so its report still lands.
+	const lastUrl = tab.info.url;
+	if (tab.connectionScoped) tab.recreatedFrom = lastUrl;
+	const reload =
+		lastUrl && lastUrl !== "about:blank" ? { url: lastUrl, timeoutMs: Math.floor(timeoutMs / 2) } : undefined;
 	const payload: WorkerInitPayload = {
 		mode: "attach",
-		browserWSEndpoint: adoptEndpoint(browserWSEndpoint, tab.browser, tab.targetId),
+		browserWSEndpoint: tab.connectionScoped
+			? browserWSEndpoint
+			: adoptEndpoint(browserWSEndpoint, tab.browser, tab.targetId),
 		safeDir: getPuppeteerDir(),
 		uploadDir: tab.uploadDir,
-		page: { kind: tab.ownsPage ? "owned" : "borrowed", targetId: tab.targetId },
+		page: tab.connectionScoped
+			? { kind: "create", reload }
+			: { kind: tab.ownsPage ? "owned" : "borrowed", targetId: tab.targetId },
 		dialogs: tab.dialogPolicy,
 		allowedDomains: tab.allowedDomains,
 		// The override's CDP session died with the old worker.
-		ignoreHttpsErrors: tab.ignoreHttpsErrors,
+		insecure: tab.insecure,
+		// A re-created page gets the open's size, document-start scripts, downloads folder and user agent back.
+		...(tab.connectionScoped ? tab.openOptions : undefined),
 		// Unblock a wedged page (open JS dialog, hung navigation) before adopting it —
 		// otherwise init stalls, times out, and the tab gets force-killed.
 		recover: opts.recover ?? true,
 		userDriven: tab.kindTag === "connected" || tab.kindTag === "relay",
 		relay: tab.kindTag === "relay",
+		frontTab: frontTabSource(tab.browser.kind),
+		openedInFront: tab.kindTag === "headless",
+		browserPid: tab.browser.pid,
 	};
 	// A release can land while the new worker starts: it tore down the worker it saw, so a
 	// replacement published after it would drive a closed tab.
@@ -2214,15 +3498,19 @@ async function recycleTimedOutWorkerTab(
 		}
 		tab.worker = replacement;
 		tab.info = info;
+		// A re-created connection-scoped page is a new target.
+		tab.targetId = info.targetId;
+		noteHiddenFrames(tab, info.hiddenFrames);
 		tab.state = "alive";
 		attachTabWorker(tab, replacement);
 		return true;
 	};
 	let worker = await spawnTabWorker();
 	try {
-		return await publish(worker, await initializeTabWorker(worker, payload, timeoutMs, startedAt));
+		return await publish(worker, await initializeTabWorker(worker, payload, timeoutMs, startedAt, opts.signal));
 	} catch (error) {
 		await worker.terminate().catch(() => undefined);
+		if (opts.signal?.aborted) throw error;
 		// The page crashed again as this attach brought it back; a second attach would only revive it once more.
 		if (error instanceof RendererCrashedError) throw error;
 		// The recycle's budget is exhausted: the run caller already timed out, so a
@@ -2233,7 +3521,7 @@ async function recycleTimedOutWorkerTab(
 		}
 		worker = await spawnInlineWorker();
 		try {
-			return await publish(worker, await initializeTabWorker(worker, payload, timeoutMs, startedAt));
+			return await publish(worker, await initializeTabWorker(worker, payload, timeoutMs, startedAt, opts.signal));
 		} catch (inlineError) {
 			await worker.terminate().catch(() => undefined);
 			const finalError = new ToolError(
@@ -2246,11 +3534,10 @@ async function recycleTimedOutWorkerTab(
 }
 
 /**
- * Kill a worker tab whose state is unknown. It takes the tab itself, never a name: a tab closed meanwhile may have
- * been reopened under its name, and that one is not ours to kill. Only a worker tab can be killed: a cmux or Tern tab
- * ends only by a release, which discards its runtime.
+ * Kill this tab, never a replacement reopened under its name. Surface tabs still need this path when the backend
+ * reports their block gone; their teardown disposes the runtime just as a release does.
  */
-async function forceKillTab(tab: WorkerTabSession, reason: string): Promise<void> {
+async function forceKillTab(tab: TabSession, reason: string): Promise<void> {
 	const name = tab.name;
 	if (tabs.get(name) !== tab) return;
 	// A release already owns this tab's teardown. Joining it keeps one worker
@@ -2266,10 +3553,9 @@ async function forceKillTab(tab: WorkerTabSession, reason: string): Promise<void
 	tab.state = "dead";
 	const error = postmortem.markExpectedCleanupError(new ToolError(reason));
 	for (const pending of tab.pending.values()) {
-		// Host tool calls the run started would otherwise keep running with no one to answer, as on a release.
 		for (const ctrl of pending.toolCalls.values()) ctrl.abort(error);
-		// As a release does. Only cmux and Tern runs listen to closeAc, and they never reach a kill; the worker's
-		// terminate below ends a worker run.
+		// As a release does. A run of any backend that still waits in the tab's lifecycle lane, before dispatch,
+		// listens to closeAc: the abort wakes it, and it ends with this kill's error and dispatches nothing.
 		pending.closeAc?.abort(error);
 		pending.reject(error);
 	}
@@ -2278,7 +3564,7 @@ async function forceKillTab(tab: WorkerTabSession, reason: string): Promise<void
 	// below joins instead of tearing the same tab down a second time. The
 	// published result is the release contract — the tab is gone either way; a
 	// target that could not be closed stays in the ownership registry instead.
-	const teardown = forceKillTabTeardown(tab);
+	const teardown = tab.backend === "worker" ? forceKillTabTeardown(tab) : forceKillSurfaceTab(tab, name);
 	const entry = { promise: teardown.then((): "released" => "released"), opts: { kill: false } };
 	releaseInflight.set(tab, entry);
 	try {
@@ -2286,6 +3572,21 @@ async function forceKillTab(tab: WorkerTabSession, reason: string): Promise<void
 	} finally {
 		if (releaseInflight.get(tab) === entry) releaseInflight.delete(tab);
 	}
+}
+
+/** Teardown half of {@link forceKillTab} for a cmux or Tern surface or a WebKit block, published through the release single-flight. */
+async function forceKillSurfaceTab(
+	tab: CmuxTabSession | TernTabSession | WebKitTabSession,
+	name: string,
+): Promise<void> {
+	if (tab.backend === "tern" || tab.backend === "webkit") {
+		tab.ternTab.discardRuntime();
+		await tab.ternTab.close({ timeoutMs: DEFAULT_TAB_CLOSE_TIMEOUT_MS }).catch(() => undefined);
+	} else {
+		tab.cmuxTab.discardRuntime();
+	}
+	await releaseBrowser(tab.browser, { kill: false });
+	tabs.delete(name);
 }
 
 /**
@@ -2302,7 +3603,8 @@ async function forceKillTabTeardown(tab: WorkerTabSession): Promise<void> {
 	await tab.worker.terminate().catch(() => undefined);
 	if (tab.ownsPage) await removeUploadStaging(tab.uploadDir);
 	let targetClosed = true;
-	if (tab.ownsPage) {
+	// A connection-scoped page closed with the worker's connection, and no other connection can see it.
+	if (tab.ownsPage && !tab.connectionScoped) {
 		targetClosed = await waitForTabCleanup(
 			tab,
 			DEFAULT_TAB_CLOSE_TIMEOUT_MS,
@@ -2312,7 +3614,7 @@ async function forceKillTabTeardown(tab: WorkerTabSession): Promise<void> {
 	}
 	await releaseBrowser(tab.browser, { kill: false });
 	tabs.delete(tab.name);
-	const scope = sharedScopeOf(tab.browser);
+	const scope = sharedTargetScopeOf(tab.browser);
 	if (scope) {
 		if (targetClosed) void forgetSharedTarget(scope, tab.targetId);
 		else recheckSharedBrowser(scope);
@@ -2320,8 +3622,28 @@ async function forceKillTabTeardown(tab: WorkerTabSession): Promise<void> {
 }
 
 /**
+ * Whether `browser`'s supervisor connection lists `targetId`, a page a tab worker created on its own connection.
+ * Chromium shares targets across CDP connections; engines such as Lightpanda list only the pages a connection created.
+ * `undefined` when the endpoint did not answer.
+ */
+async function listedOnSupervisorConnection(
+	browser: PuppeteerBrowserHandle,
+	targetId: string,
+): Promise<boolean | undefined> {
+	try {
+		const { targetInfos } = await browserConnection(browser.browser).send("Target.getTargets");
+		return targetInfos.some(info => info.targetId === targetId);
+	} catch (error) {
+		logger.debug("Could not list a CDP endpoint's targets; treating its pages as shared across connections", {
+			error: error instanceof Error ? error.message : String(error),
+		});
+		return undefined;
+	}
+}
+
+/**
  * Best-effort close of a specific page target in the browser. Close through
- * the browser CDP session rather than `page.close()`: a page whose navigation
+ * the root CDP connection rather than `page.close()`: a page whose navigation
  * wedged during initialization can make Puppeteer's page close wait for the
  * protocol timeout, retaining the cleanup hold for tens of seconds.
  */
@@ -2332,17 +3654,6 @@ async function closeTargetById(
 ): Promise<boolean> {
 	if (browser.kind.kind === "relay") return await closeRelayTarget(browserConnection(browser.browser), targetId);
 	return await closeCdpTarget(browser.browser, targetId, confirmTimeoutMs);
-}
-
-/**
- * Durable-ownership scope for a browser handle, or undefined when the handle is
- * not the project-shared broker-owned Chromium (the only browser whose targets
- * outlive their creating process and thus need cross-process orphan reaping).
- */
-function sharedScopeOf(browser: BrowserHandle): SharedTargetScope | undefined {
-	if (!("browser" in browser)) return undefined;
-	if (browser.kind.kind !== "headless" || !browser.sharedDaemon) return undefined;
-	return { projectDir: browser.sharedDaemon.projectDir, daemonName: browser.sharedDaemon.name };
 }
 
 /**
@@ -2410,58 +3721,153 @@ async function waitForClosed(tab: WorkerTabSession): Promise<void> {
 	}
 }
 
+/** How long a reuse waits for the worker to say where its page is now before reporting what it last knew. */
+const INFO_REFRESH_TIMEOUT_MS = 2_000;
+
+/**
+ * Bring `tab.info` to where the page is now: the page may have redirected or been navigated in the user's browser
+ * since its worker last reported (at adoption). A worker that cannot say in time leaves the info as it was.
+ */
+async function refreshWorkerInfo(tab: WorkerTabSession): Promise<void> {
+	if (tab.state !== "alive") return;
+	const id = Snowflake.next();
+	const { promise, resolve } = Promise.withResolvers<ReadyInfo | null>();
+	const worker = tab.worker;
+	const unsubscribe = worker.onMessage(msg => {
+		if (msg.type === "info" && msg.id === id) resolve(msg.info);
+	});
+	try {
+		safeSend(tab, { type: "info", id });
+		const info = await raceWithTimeout(promise, INFO_REFRESH_TIMEOUT_MS, "Timed out reading the tab's page").catch(
+			() => null,
+		);
+		// A recycle meanwhile published a newer worker, whose ready info is current.
+		if (info && tab.worker === worker && tab.state === "alive") tab.info = info;
+	} finally {
+		unsubscribe();
+	}
+}
+
+/** What rescales an image on its way to `model`, for sizing screenshots that reach it untouched. */
+function screenshotLimits(model: Model): ScreenshotLimits {
+	const compat = model.compat;
+	return {
+		tokenization: resolveImageTokenization(model),
+		maxEdge: resolveImageMaxEdge(model),
+		detail:
+			compat && "supportsImageDetailOriginal" in compat && compat.supportsImageDetailOriginal
+				? "original"
+				: undefined,
+	};
+}
+
 function expandBrowserScreenshotDir(session: ToolSession): string | undefined {
 	const value = cfgBrowserScreenshotDir.get(session.settings);
 	return value ? expandPath(value) : undefined;
 }
 
-async function targetIdForPage(page: Page): Promise<string> {
-	return await targetIdForTarget(page.target());
+/** Say where `tab.run` code runs, after it failed reaching for a page global. */
+function addPageGlobalHint(error: Error): void {
+	const original = `${error.name}: ${error.message}`;
+	error.message += ": tab.run code runs in omp's Bun runtime, not in the page; run page code with tab.evaluate(...)";
+	if (error.stack?.startsWith(original))
+		error.stack = `${error.name}: ${error.message}${error.stack.slice(original.length)}`;
 }
 
-async function targetIdForTarget(target: Target): Promise<string> {
-	const raw = target as unknown as { _targetId?: unknown };
-	if (typeof raw._targetId === "string") return raw._targetId;
+/**
+ * The target's id: the one Puppeteer holds, else Chromium's answer on a CDP session of the target's own. Once `signal`
+ * aborts, no session opens, no command is sent, and an answer still awaited is given up; the session is detached
+ * without waiting for the reply.
+ */
+async function targetIdForTarget(target: Target, signal?: AbortSignal): Promise<string> {
+	const held = privateTargetId(target);
+	if (held !== undefined) return held;
+	signal?.throwIfAborted();
 	const session = await target.createCDPSession();
 	try {
-		const info = (await session.send("Target.getTargetInfo")) as { targetInfo?: { targetId?: string } };
+		const info = (await startCommand(signal, () => session.send("Target.getTargetInfo"))) as {
+			targetInfo?: { targetId?: string };
+		};
 		if (info.targetInfo?.targetId) return info.targetInfo.targetId;
 		throw new ToolError("Target id unavailable from CDP target info");
 	} finally {
-		await session.detach().catch(() => undefined);
+		closeSession(session);
 	}
 }
 
 function errorFromPayload(payload: RunErrorPayload): Error {
+	if (payload.pageLost) {
+		const error = new PageSessionLostError(payload.message, payload.pageLost.when, payload.pageLost.closed);
+		if (payload.stack) error.stack = payload.stack;
+		return error;
+	}
 	if (payload.debuggerDetached) {
 		const error = new DebuggerDetachedError(
 			payload.message,
 			payload.debuggerDetached.when,
 			payload.debuggerDetached.reason,
+			payload.debuggerDetached.url,
 		);
+		if (payload.stack) error.stack = payload.stack;
+		return error;
+	}
+	if (payload.withheld) {
+		const error = new TabWithheldError(payload.message, payload.withheld);
 		if (payload.stack) error.stack = payload.stack;
 		return error;
 	}
 	const error = payload.rendererCrashed
 		? new RendererCrashedError(payload.message)
-		: payload.recoverTab
-			? new RecoverableWorkerError(payload.message)
-			: payload.isAbort
-				? new ToolAbortError()
-				: payload.navigationTimeout
-					? new NavigationTimeoutError(payload.message)
-					: payload.isToolError
-						? new ToolError(payload.message)
-						: new Error(payload.message);
+		: payload.isAbort
+			? new ToolAbortError()
+			: payload.navigationTimeout
+				? new NavigationTimeoutError(payload.message)
+				: payload.isToolError
+					? new ToolError(payload.message)
+					: new Error(payload.message);
 	error.name = payload.name;
 	if (payload.stack) error.stack = payload.stack;
+	if (payload.missingPageGlobal) addPageGlobalHint(error);
 	return error;
 }
 
-function logWorkerMessage(msg: Extract<WorkerOutbound, { type: "log" }>): void {
-	if (msg.level === "debug") logger.debug(msg.msg, msg.meta);
-	else if (msg.level === "warn") logger.warn(msg.msg, msg.meta);
-	else logger.error(msg.msg, msg.meta);
+/**
+ * Await in-process run `promise` on the supervisor's own timers. `runInProcessTab` ends at its budget and on abort;
+ * should it not (a backend call that never settles and ignores the abort), the call still ends `GRACE_MS` past its
+ * budget or its abort, and `cancel` stops the run, so a run that never settles cannot hold the tab busy.
+ */
+async function boundInProcessRun(
+	promise: Promise<RunResultOk>,
+	cancel: AbortController,
+	name: string,
+	timeoutMs: number,
+	signal: AbortSignal | undefined,
+): Promise<RunResultOk> {
+	// Plain timers, as in `raceWithTimeout`: `AbortSignal.timeout` may not fire beside a promise that never settles.
+	const { promise: expired, reject } = Promise.withResolvers<never>();
+	const expire = (error: Error): void => {
+		cancel.abort(error);
+		reject(error);
+	};
+	let timer = setTimeout(() => {
+		expire(
+			new ToolError(
+				`Browser code execution did not stop at its ${timeoutMs}ms budget, so omp ended the call; tab ${JSON.stringify(name)} takes new calls, but what the call started in the page may still be running.${longerBudgetHint(timeoutMs)}`,
+			),
+		);
+	}, timeoutMs + GRACE_MS);
+	const onAbort = (): void => {
+		clearTimeout(timer);
+		timer = setTimeout(() => expire(new ToolAbortError()), GRACE_MS);
+	};
+	if (signal?.aborted) onAbort();
+	else signal?.addEventListener("abort", onAbort, { once: true });
+	try {
+		return await Promise.race([promise, expired]);
+	} finally {
+		clearTimeout(timer);
+		signal?.removeEventListener("abort", onAbort);
+	}
 }
 
 async function raceWithTimeout<T>(
@@ -2517,15 +3923,10 @@ function wrapBunWorker(worker: Worker): WorkerHandle {
 			return () => worker.removeEventListener("message", wrap);
 		},
 		onError(handler) {
-			const onError = (event: ErrorEvent): void => handler(errorFromWorkerEvent(event));
-			const onMessageError = (event: MessageEvent): void =>
-				handler(new WorkerMessageError(`Tab worker message error: ${String(event.data)}`));
-			worker.addEventListener("error", onError);
-			worker.addEventListener("messageerror", onMessageError);
-			return () => {
-				worker.removeEventListener("error", onError);
-				worker.removeEventListener("messageerror", onMessageError);
-			};
+			return listenWorkerErrors(worker, handler, {
+				event: errorFromWorkerEvent,
+				messageError: data => new WorkerMessageError(`Tab worker message error: ${String(data)}`),
+			});
 		},
 		onExit(handler) {
 			const onClose = (event: CloseEvent): void => {
@@ -2610,6 +4011,7 @@ async function initializeTabWorker(
 	payload: WorkerInitPayload,
 	timeoutMs: number,
 	deadlineStart: number = performance.now(),
+	signal?: AbortSignal,
 ): Promise<ReadyInfo> {
 	// Derive both phase budgets from the remaining caller budget so a
 	// retried attempt (inline fallback) cannot outlive the caller's timeout.
@@ -2645,12 +4047,20 @@ async function initializeTabWorker(
 	});
 	try {
 		worker.send({ type: "init", payload });
-		await raceWithTimeout(setup.promise, setupBudgetMs, "Timed out waiting for tab worker setup");
+		await raceWithTimeout(
+			untilAborted(signal, setup.promise),
+			setupBudgetMs,
+			"Timed out waiting for tab worker setup",
+		);
 		// The ready wait gets only what is left of the caller's budget at
 		// this point; the floor covers sub-3s budgets where the 2s setup
 		// floor alone exceeds it.
 		const readyBudgetMs = Math.max(READY_BUDGET_FLOOR_MS, timeoutMs - Math.round(performance.now() - deadlineStart));
-		return await raceWithTimeout(ready.promise, readyBudgetMs, "Timed out initializing browser tab worker");
+		return await raceWithTimeout(
+			untilAborted(signal, ready.promise),
+			readyBudgetMs,
+			"Timed out initializing browser tab worker",
+		);
 	} finally {
 		unlisten();
 		unlistenError();

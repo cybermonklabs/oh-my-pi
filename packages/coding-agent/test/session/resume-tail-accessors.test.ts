@@ -1,6 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import { memoryTranscriptReducer, memoryTranscriptWindow } from "@oh-my-pi/pi-coding-agent/hindsight/memory-transcript";
-import { extractMessagesFrom } from "@oh-my-pi/pi-coding-agent/hindsight/transcript";
+import { extractMessages } from "@oh-my-pi/pi-coding-agent/hindsight/transcript";
 import { branchFactsReducer } from "@oh-my-pi/pi-coding-agent/session/open-facts";
 import { SessionHistoryNotLoadedError } from "@oh-my-pi/pi-coding-agent/session/session-history-error";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -32,7 +32,6 @@ const METADATA: Record<string, true> = {
 	getLeftSessions: true,
 	getSessionFile: true,
 	getArtifactsDir: true,
-	getSeanceSourceArtifactsDir: true,
 	getArtifactManager: true,
 	getArtifactPath: true,
 	getArtifactContent: true,
@@ -41,6 +40,9 @@ const METADATA: Record<string, true> = {
 	getLeafId: true,
 	getHeader: true,
 	getTaskSiblingCandidate: true,
+	getForkBaseline: true,
+	getRecapJournalPath: true,
+	getSessionStorageDirs: true,
 };
 
 // A reader may answer asynchronously (`readReducerWindow`, `readFullRetentionMessages`); the census compares what it
@@ -78,6 +80,8 @@ const REDUCED: Record<string, Read> = {
 	getInjectedTtsrRules: manager => manager.getInjectedTtsrRules(),
 	getCredentialPins: manager => [...manager.getCredentialPins()],
 	getLastModelChangeRole: manager => manager.getLastModelChangeRole(),
+	getLastModelChange: manager => manager.getLastModelChange(),
+	getAfterLastModelChange: manager => manager.getAfterLastModelChange(),
 	getSessionLocalModelChange: manager => manager.getSessionLocalModelChange(),
 	getConversationTip: manager => manager.getConversationTip(),
 	getLeafEntry: manager => manager.getLeafEntry(),
@@ -86,6 +90,24 @@ const REDUCED: Record<string, Read> = {
 	// The branch as far back as the manager holds it, never fenced: a partial open holds fewer entries before the cut
 	// by design, and each ends with the branch from the cut.
 	getLoadedBranch: manager => manager.getLoadedBranch().slice(-manager.getBranchFromCut().length),
+	// The facts of that branch as the entries they name. Their indices are positions in `getLoadedBranch()`, which a
+	// partial open starts later by design, so each is read on the branch from the cut; a newest entry of a kind before
+	// it, or none, reads as null.
+	getLoadedBranchFacts: manager => {
+		const branch = manager.getLoadedBranch();
+		const facts = manager.getLoadedBranchFacts();
+		const from = branch.length - manager.getBranchFromCut().length;
+		const named = (index: number) => (index >= from ? branch[index]!.id : null);
+		const namedFromCut = (indices: readonly number[]) => indices.filter(index => index >= from).map(named);
+		return {
+			compactions: namedFromCut(facts.compactions),
+			positions: branch.slice(from).map(entry => [entry.id, facts.positions.get(entry.id)! - from]),
+			newestKept: Object.fromEntries(Object.entries(facts.newestKept).map(([kind, index]) => [kind, named(index)])),
+			newestReset: named(facts.newestReset),
+			notes: namedFromCut(facts.notes),
+			requests: namedFromCut(facts.requests),
+		};
+	},
 	buildTranscriptSinceCompaction: manager => manager.buildTranscriptSinceCompaction(),
 	// A read time after the records were built, the same for both opens: the answer's document time is the read's.
 	readReducerWindow: manager =>
@@ -99,8 +121,18 @@ const REDUCED: Record<string, Read> = {
 	readReducerBranchFallback: readFrozenBranchFallback,
 	// The messages a full-session Hindsight retain sends, as it extracts them (`hindsight/state.ts`). Its resident tail
 	// and their versions are the manager's own loaded entries, which a partial open holds fewer of by design.
-	readFullRetentionMessages: async manager =>
-		extractMessagesFrom((await manager.readFullRetentionMessages()).messages, 0),
+	readFullRetentionMessages: async manager => extractMessages((await manager.readFullRetentionMessages()).messages, 0),
+	getSamplingOverrides: manager => manager.getSamplingOverrides(),
+	getCompactionCount: manager => manager.getCompactionCount(),
+	// The entries as far back as the manager holds them, never fenced: a partial open holds none before its cut by
+	// design, and each holds every entry in file order from the first entry of the branch from the cut on.
+	getEntriesView: manager => {
+		const entries = manager.getEntriesView();
+		const from = manager.getBranchFromCut()[0];
+		const start = entries.findIndex(entry => entry.id === from?.id);
+		if (start < 0) throw new Error("getEntriesView holds no first entry of the branch from the cut");
+		return entries.slice(start);
+	},
 };
 
 describe("partial session entry-accessor census", () => {
@@ -121,6 +153,7 @@ describe("partial session entry-accessor census", () => {
 			snapshotForReplication: manager => manager.snapshotForReplication(),
 			buildSessionContext: manager => manager.buildSessionContext({ transcript: true }),
 			captureState: manager => manager.captureState().entries,
+			getTreePosition: manager => manager.getTreePosition(),
 		};
 		const methods = Object.getOwnPropertyNames(SessionManager.prototype).filter(name => {
 			const descriptor = Object.getOwnPropertyDescriptor(SessionManager.prototype, name);

@@ -134,9 +134,9 @@ interface OmpDirsProbe {
 /**
  * Starts a test process the way `bun test` starts one (the repository's preload, then code),
  * with `home` as its home directory. It makes the real omp calls that write state, data and
- * caches: the install id, a state database, the extension parse cache, mnemopi's banks, cost
- * log and default triples store, and a log line from a child it runs as production (the
- * marker removed, as a test does to run an omp CLI as a user would). It reports the download
+ * caches: the install id, a state database, the extension parse cache, mnemopi's banks and
+ * default triples store, and a log line from a child it runs as production (the marker
+ * removed, as a test does to run an omp CLI as a user would). It reports the download
  * directories it would use.
  */
 async function probeOmpDirs(home: string, cwd: string): Promise<OmpDirsProbe> {
@@ -154,21 +154,17 @@ async function probeOmpDirs(home: string, cwd: string): Promise<OmpDirsProbe> {
 		'import * as path from "node:path";',
 		`import * as dirs from ${module("utils", "src", "dirs.ts")};`,
 		`import { BankManager } from ${module("mnemopi", "src", "core", "banks.ts")};`,
-		`import { initCostLog } from ${module("mnemopi", "src", "core", "cost-log.ts")};`,
 		`import { resolveDefaultTripleDb } from ${module("mnemopi", "src", "core", "triples.ts")};`,
 		"const openDb = file => { fs.mkdirSync(path.dirname(file), { recursive: true }); new Database(file).close(); return file; };",
 		"const installId = path.join(dirs.getBaseConfigRoot(), 'install-id');",
 		"dirs.getInstallId();",
 		"const banks = new BankManager().banksDir;",
-		"initCostLog();",
-		"const costLog = fs.readdirSync(process.env.OMP_CONFIG_ROOT, { recursive: true }).find(entry => entry.endsWith('cost_log.db'));",
 		"const wrote = {",
 		"  installId,",
 		"  statsDb: openDb(dirs.getStatsDbPath()),",
 		"  extensionCache: openDb(dirs.getLegacyPiExtensionCacheDbPath()),",
 		"  agentDb: openDb(dirs.getAgentDbPath()),",
 		"  mnemopiBanks: banks,",
-		"  costLog: costLog === undefined ? 'cost_log.db not under OMP_CONFIG_ROOT' : path.join(process.env.OMP_CONFIG_ROOT, costLog),",
 		`  productionLog: Bun.spawnSync([process.execPath, "--no-install", "--no-env-file", "--eval", ${JSON.stringify(logScript)}], { env: { ...process.env, PI_TEST_RUNTIME: undefined }, stdout: "pipe" }).stdout.toString(),`,
 		"};",
 		"const triples = resolveDefaultTripleDb();",
@@ -344,18 +340,31 @@ describe("test environment", () => {
 	it("removes the machine's names and keeps what a process needs to run", () => {
 		for (const name of [
 			"PI_CONFIG_FILES",
+			"PI_PYTHON_SKIP_CHECK",
 			"OMP_AUTH_BROKER_TOKEN",
 			"CLAUDE_CONFIG_DIR",
+			// Provider credentials now declared in catalog KDL, not literal TS environment reads.
+			"MODAL_PROXY_TOKEN",
+			"XIAOMI_TOKEN_PLAN_AMS_API_KEY",
 			"TMUX",
 			"SSH_CONNECTION",
 			"GIT_CONFIG_COUNT",
 			"GIT_EDITOR",
 			"JJ_CONFIG",
 			"EMAIL",
+			"COLUMNS",
+			"LINES",
 		]) {
 			expect({ name, removed: isMachineEnvName(name) }).toEqual({ name, removed: true });
 		}
-		for (const name of ["PATH", "HOME", "PI_TEST_RUNTIME", "OMP_TEST_TIMEOUT", "GITHUB_ACTIONS"]) {
+		for (const name of [
+			"PATH",
+			"HOME",
+			"PI_TEST_RUNTIME",
+			"OMP_TEST_TIMEOUT",
+			"GITHUB_ACTIONS",
+			"PI_PYTHON_INTEGRATION",
+		]) {
 			expect({ name, removed: isMachineEnvName(name) }).toEqual({ name, removed: false });
 		}
 	});
@@ -632,7 +641,7 @@ describe("test environment", () => {
 				fs.mkdirSync(home);
 				// As a test starts one: RpcClient runs `bun <cli>` by name, here the mock RPC agent.
 				const script = [
-					`const { RpcClient } = await import(${JSON.stringify(path.join(REPO_ROOT, "packages/coding-agent/src/modes/rpc/rpc-client.ts"))});`,
+					`import { RpcClient } from ${JSON.stringify(path.join(REPO_ROOT, "packages/coding-agent/src/modes/rpc/rpc-client.ts"))};`,
 					`const client = new RpcClient({ cliPath: ${JSON.stringify(path.join(REPO_ROOT, "packages/coding-agent/test/fixtures/mock-rpc-agent.ts"))}, cwd: ${JSON.stringify(home)}, env: { HOME: ${JSON.stringify(home)}, USERPROFILE: ${JSON.stringify(home)} } });`,
 					"let started;",
 					"try { await client.start(); started = 'started'; } catch (error) { started = String(error?.message ?? error).split('\\n')[0]; }",
@@ -744,9 +753,8 @@ describe("test environment", () => {
 				const version = Bun.spawnSync(["git", "--version"], { stdout: "pipe" }).stdout.toString().trim();
 				expect(version).toMatch(/^git version /);
 				expect(result.versions).toEqual({ defaultEnv: version, homeEnv: version, nodeChild: version });
-				// One directory of the child's own went first, holding the git it ran (and this Bun as
-				// `bun`, when the first bun on the PATH it was given is not this Bun); then every entry
-				// of the PATH it was given, in order. Native children see the same PATH.
+				// One directory of the child's own went first, holding the git it ran; every entry
+				// of the PATH it was given follows, in order, and native children see the same PATH.
 				const [first, ...rest] = result.processPath.split(path.delimiter);
 				expect(rest.join(path.delimiter)).toBe(searchPath);
 				expect(result.which).toBe(path.join(first, "git"));
@@ -759,7 +767,7 @@ describe("test environment", () => {
 	);
 
 	it.skipIf(process.platform === "win32")(
-		"finds the real git past each kind of wrapper, links it alone, and changes nothing else",
+		"finds the real git past each kind of wrapper and changes nothing else",
 		() => {
 			const dir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-test-git-path-"));
 			const made = [dir];
@@ -779,12 +787,9 @@ describe("test environment", () => {
 				const [first, ...rest] = testPath.split(path.delimiter);
 				made.push(first);
 				expect(rest.join(path.delimiter)).toBe(searchPath);
-				// The developer's own PATH may wrap jj, or start with another bun; their links then sit
-				// beside git's.
+				// Other wrapped tools and this Bun share the directory without shadowing their neighbours.
 				expect(fs.readdirSync(first).filter(name => !["jj", "bun", "bunx"].includes(name))).toEqual(["git"]);
 				expect(fs.realpathSync(path.join(first, "git"))).toBe(realGit);
-				// A PATH whose first git is already the real one, and whose first bun is this Bun, stays as
-				// it is, and so does the PATH this made.
 				const gitOnly = path.join(dir, "git-only");
 				fs.mkdirSync(gitOnly);
 				fs.symlinkSync(realGit, path.join(gitOnly, "git"));
@@ -884,8 +889,6 @@ describe("test environment", () => {
 			kind: "launcher",
 			file: "C:\\Users\\dev\\scoop\\apps\\jj\\current\\jj.exe",
 		});
-		// node with no real one past mise's shim, as on a login PATH: the shim is asked which node it
-		// runs. An answer that is itself a wrapper, or no answer, changes nothing.
 		const loginPath = "/home/dev/.mise/shims:/usr/bin";
 		const shimOnly = fakeProbe("linux", { "/home/dev/.mise/shims": ["node", "jj"], "/usr/bin": ["ls"] });
 		const answering = (answer: string | null): PathProbe => ({
@@ -899,7 +902,6 @@ describe("test environment", () => {
 		expect(planTestPath(loginPath, "linux", answering("/home/dev/.mise/shims/node"), "node")).toBeUndefined();
 		expect(planTestPath(loginPath, "linux", answering(null), "node")).toBeUndefined();
 		expect(planTestPath(loginPath, "linux", shimOnly, "node")).toBeUndefined();
-		// A real node past the shim is taken as git's is, and the shim is never asked.
 		const pastShim = fakeProbe("linux", { "/home/dev/.mise/shims": ["node"], "/usr/bin": ["node"] });
 		const neverAsked: PathProbe = {
 			...pastShim,

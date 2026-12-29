@@ -16,7 +16,7 @@ export function resolveAutoBackgroundWaitMs(thresholdMs: number, timeoutMs: numb
 	return Math.max(0, Math.min(thresholdMs, timeoutMs - timeoutBufferMs));
 }
 
-/** Keep promotion requests separate for sessions that share a manager and tool-call IDs. */
+/** Keep promotion requests separate for sessions that share a job manager. */
 export class ToolCallBackgrounder {
 	static readonly #sessions = new WeakMap<ToolSession, ToolCallBackgrounder>();
 	readonly #calls = new Map<string, { sessionId: string; request: () => string | undefined }>();
@@ -81,18 +81,24 @@ interface ToolCallPromotion {
 	onBackground(): void;
 }
 
+/** Non-settled outcomes of {@link raceJobSettlement}. */
 export type JobWaitInterrupt = { kind: "running" } | { kind: "steer" } | { kind: "aborted" } | { kind: "promoted" };
 
-/** Wait for the native result, cancellation, steering, threshold, or exact-call promotion. */
+/** Wait for the job's result, cancellation, steering, the native threshold, or an explicit promotion. */
 export async function raceJobSettlement<C>(
 	completion: Promise<C>,
-	thresholdMs: number,
+	thresholdMs: number | undefined,
 	signal?: AbortSignal,
 	steeringSignal?: AbortSignal,
 	promotion?: ToolCallPromotion,
 ): Promise<C | JobWaitInterrupt> {
-	if (signal?.aborted) return { kind: "aborted" };
-	if (steeringSignal?.aborted) return { kind: "steer" };
+	if (signal?.aborted) {
+		return { kind: "aborted" };
+	}
+	if (steeringSignal?.aborted) {
+		return { kind: "steer" };
+	}
+
 	const { promise, resolve, reject } = Promise.withResolvers<C | JobWaitInterrupt>();
 	let waiting = true;
 	const settle = (result: C | JobWaitInterrupt): void => {
@@ -105,9 +111,12 @@ export async function raceJobSettlement<C>(
 		waiting = false;
 		reject(error);
 	});
-	// Preserve the order in which completion and interrupts reached the race.
-	const queueInterrupt = (result: JobWaitInterrupt): void => queueMicrotask(() => settle(result));
-	const thresholdTimer = setTimeout(() => queueInterrupt({ kind: "running" }), thresholdMs);
+	// Preserve the order in which native completion and interrupts reached the promise race.
+	const queueInterrupt = (result: JobWaitInterrupt): void => {
+		queueMicrotask(() => settle(result));
+	};
+	const thresholdTimer =
+		thresholdMs === undefined ? undefined : setTimeout(() => queueInterrupt({ kind: "running" }), thresholdMs);
 	const onAbort = () => queueInterrupt({ kind: "aborted" });
 	const onSteer = () => queueInterrupt({ kind: "steer" });
 	signal?.addEventListener("abort", onAbort, { once: true });
@@ -115,7 +124,7 @@ export async function raceJobSettlement<C>(
 	const unregister = promotion?.backgrounder.register(promotion.sessionId, promotion.toolCallId, () => {
 		if (!waiting || signal?.aborted || steeringSignal?.aborted || !promotion.canPromote()) return;
 		const { manager, jobId } = promotion;
-		// Job publication can call observers synchronously.
+		// Publishing a job can call observers synchronously. Reserve the result before notifying them.
 		waiting = false;
 		let accepted = false;
 		try {

@@ -1,12 +1,10 @@
-import { afterAll, describe, expect, it, spyOn } from "bun:test";
-import * as fs from "node:fs/promises";
+import { afterAll, describe, expect, it, type Mock, spyOn } from "bun:test";
 import * as path from "node:path";
 import type { ImageContent, TextContent } from "@oh-my-pi/pi-ai";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { daemonClient } from "@oh-my-pi/pi-coding-agent/daemon/client";
 import { disposeAllVmContexts } from "@oh-my-pi/pi-coding-agent/eval/js/context-manager";
 import * as toolBridge from "@oh-my-pi/pi-coding-agent/eval/js/tool-bridge";
-import * as brokerClients from "@oh-my-pi/pi-coding-agent/launch/client";
-import { daemonRuntimeDir } from "@oh-my-pi/pi-coding-agent/launch/paths";
 import { createBrowserPrelude } from "@oh-my-pi/pi-coding-agent/tools/browser";
 import {
 	getTab,
@@ -14,13 +12,14 @@ import {
 	releaseAllTabs,
 	releaseTab,
 	runInTab,
+	type WorkerTabSession,
 } from "@oh-my-pi/pi-coding-agent/tools/browser/tab-supervisor";
 import type { WorkerInbound } from "@oh-my-pi/pi-coding-agent/tools/browser/tab-protocol";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools/index";
 import { Process, ProcessStatus } from "@oh-my-pi/pi-natives";
 import * as utils from "@oh-my-pi/pi-utils";
+import { IsolatedDaemon } from "../fixtures/daemon-harness";
 import { rejectionOf } from "../helpers/rejection";
-import { expectOwnBroker, startBroker } from "../launch/helpers";
 import { chromiumAvailable } from "./chromium-probe";
 
 const CHROMIUM_AVAILABLE = await chromiumAvailable();
@@ -31,6 +30,8 @@ const session: ToolSession = {
 	getSessionFile: () => null,
 	getSessionSpawns: () => "*",
 	settings: Settings.isolated({
+		// Managed Chromium, whether or not omp's WebKit engine is installed on this machine.
+		"browser.webkit": false,
 		"browser.enabled": true,
 		"browser.headless": true,
 		"browser.cmux": false,
@@ -65,26 +66,65 @@ const UNOWNED_REJECTION = `
 	await Promise.withResolvers().promise;
 `;
 
-/** Crash `name`'s worker and hold its reattachment until the returned `release` is called. */
-async function crashAndHoldRecovery(name: string): Promise<{ crash: string; release: () => void }> {
+function workerTab(name: string): WorkerTabSession {
 	const tab = getTab(name);
 	if (tab?.backend !== "worker") throw new Error("expected a worker tab");
-	const gate = Promise.withResolvers<void>();
+	return tab;
+}
+
+/**
+ * The reattach starts by terminating the exited worker: resolves once it gets there, parking it until `gate` settles
+ * so the recovery stays in flight.
+ */
+function interceptTerminate(worker: { terminate(): Promise<void> }, gate?: Promise<void>): Promise<void> {
 	const entered = Promise.withResolvers<void>();
-	const worker = tab.worker;
 	const terminate = worker.terminate.bind(worker);
-	// The reattach starts by terminating the exited worker; parking it there keeps the recovery in flight.
 	let calls = 0;
 	worker.terminate = async () => {
 		if (calls++ === 0) {
 			entered.resolve();
-			await gate.promise;
+			await gate;
 		}
 		await terminate();
 	};
+	return entered.promise;
+}
+
+/**
+ * Records `name`'s runs and returns a trigger replaying the last one as a run the supervisor never registered: its
+ * rejection ends the worker with nothing pending.
+ */
+async function armUnownedCrash(name: string): Promise<() => void> {
+	const { worker } = workerTab(name);
+	let lastRun: Extract<WorkerInbound, { type: "run" }> | undefined;
+	const send = worker.send.bind(worker);
+	worker.send = (msg, transferList) => {
+		if (msg.type === "run") lastRun = msg;
+		send(msg, transferList);
+	};
+	expect(await run(name, "return 1;")).toBe(1);
+	return () => send({ ...lastRun!, id: `${lastRun!.id}-crash`, code: UNOWNED_REJECTION });
+}
+
+/** Crash `name`'s worker and hold its reattachment until the returned `release` is called. */
+async function crashAndHoldRecovery(name: string): Promise<{ crash: string; release: () => void }> {
+	const gate = Promise.withResolvers<void>();
+	const entered = interceptTerminate(workerTab(name).worker, gate.promise);
 	const crash = await messageOf(run(name, UNOWNED_REJECTION));
-	await entered.promise;
+	await entered;
 	return { crash, release: () => gate.resolve() };
+}
+
+/** Make the next resume's first CDP roundtrip run `during` first, as if the worker crashed mid-resume. */
+function crashOnResume(tab: WorkerTabSession, marker: string, during: () => Promise<void>): void {
+	const target = tab.browser.browser.targets().find(t => t.type() === "page" && t.url().includes(marker))!;
+	const createCDPSession = target.createCDPSession.bind(target);
+	target.createCDPSession = async () => {
+		target.createCDPSession = createCDPSession;
+		await during();
+		return await createCDPSession();
+	};
+	tab.frozen = true;
 }
 
 /**
@@ -121,27 +161,11 @@ function textOf(parts: ReadonlyArray<TextContent | ImageContent>): string {
 
 /** End `name`'s worker while no run is in flight, as a late Puppeteer event rejection would, and wait out the reattach. */
 async function crashWhileIdle(name: string): Promise<void> {
-	const tab = getTab(name);
-	if (tab?.backend !== "worker") throw new Error("expected a worker tab");
-	const worker = tab.worker;
-	let lastRun: Extract<WorkerInbound, { type: "run" }> | undefined;
-	const send = worker.send.bind(worker);
-	worker.send = (msg, transferList) => {
-		if (msg.type === "run") lastRun = msg;
-		send(msg, transferList);
-	};
-	expect(await run(name, "return 1;")).toBe(1);
-	if (!lastRun) throw new Error("expected a recorded run");
-	// The reattach starts by terminating the exited worker.
-	const replacing = Promise.withResolvers<void>();
-	const terminate = worker.terminate.bind(worker);
-	worker.terminate = async () => {
-		replacing.resolve();
-		await terminate();
-	};
-	// A run the supervisor never registered: its rejection ends the worker with nothing pending.
-	send({ ...lastRun, id: `${lastRun.id}-idle-crash`, code: UNOWNED_REJECTION });
-	await replacing.promise;
+	const tab = workerTab(name);
+	const crash = await armUnownedCrash(name);
+	const replacing = interceptTerminate(tab.worker);
+	crash();
+	await replacing;
 	await tab.workerRecovery;
 	expect(tab.state).toBe("alive");
 }
@@ -196,20 +220,17 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser tab worker exit", () => {
 				return;
 			}
 
-			using dir = utils.TempDir.createSync("@omp-browser-disconnected-owner-");
-			const project = path.join(dir.path(), "project");
-			await fs.mkdir(project);
-			const runtime = daemonRuntimeDir(project);
-			const client = await brokerClients.createDaemonBrokerClient(project);
-			const previousTitle = process.title;
-			const broker = await startBroker(client, project, runtime);
-			// Select the real shared-browser path without declaring this test file a CLI
-			// worker host. Chromium discovery, launch, CDP, and tab workers stay real.
-			const shared = spyOn(utils, "isCompiledBinary").mockReturnValue(true);
-			const route = spyOn(brokerClients, "daemonClientForProject").mockResolvedValue(client);
+			const daemon = await IsolatedDaemon.create();
+			let shared: Mock<typeof utils.isCompiledBinary> | undefined;
 			try {
+				// The client starts the daemon with the command resolveWorkerSpawnCmd builds, so it runs before the spy:
+				// with isCompiledBinary true that command is the bun running this test plus the daemon's worker argument,
+				// which never serves the socket.
+				const client = await daemonClient();
 				await client.request({ op: "ping" });
-				await expectOwnBroker(runtime);
+				// Select the real shared-browser path without declaring this test file a CLI
+				// worker host. Chromium discovery, launch, CDP, and tab workers stay real.
+				shared = spyOn(utils, "isCompiledBinary").mockReturnValue(true);
 				const nameA = "disconnected-owner-a";
 				const nameB = "disconnected-owner-b";
 				const readMarker = "return await tab.evaluate(() => document.body.dataset.mark);";
@@ -222,9 +243,11 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser tab worker exit", () => {
 				const worker = a.worker;
 				expect(worker.mode).toBe("worker");
 				const lease = a.browser.daemonLease;
-				const daemon = lease.daemon;
-				if (daemon.pid === undefined) throw new Error("expected a broker-owned Chromium process");
-				const browserProcess = Process.fromPid(daemon.pid);
+				const unit = lease.unit;
+				const pid = unit.pids[0];
+				if (pid === undefined) throw new Error("expected a daemon-owned Chromium process");
+				daemon.track(pid);
+				const browserProcess = Process.fromPid(pid);
 				if (!browserProcess) throw new Error("Chromium exited before the disconnect");
 
 				// Disconnect only the supervisor: A's worker keeps its own CDP connection.
@@ -241,17 +264,15 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser tab worker exit", () => {
 				expect(b.browser).not.toBe(original);
 				expect(b.targetId).not.toBe(a.targetId);
 				expect(b.browser.wsEndpoint).toBe(original.wsEndpoint);
-				expect(b.browser.daemonLease.daemon.id).toBe(daemon.id);
-				expect(b.browser.daemonLease.daemon.startedAt).toBe(daemon.startedAt);
-				expect(b.browser.daemonLease.generation).toBe(lease.generation);
+				expect(b.browser.daemonLease.unit.id).toBe(unit.id);
+				expect(b.browser.daemonLease.unit.startedAt).toBe(unit.startedAt);
+				expect(b.browser.daemonLease.unit.generation).toBe(unit.generation);
 				await prelude.invoke({ action: "close", name: nameB }, context);
 
-				// The real client sends unitLeases:true, so wait does not adopt a legacy
-				// keeper. Outwait the 3,000 ms idle policy and the broker's 2,000 ms stop
-				// budget, so a premature stop cannot pass while Chromium is still exiting.
-				const held = await client.request({ op: "wait", name: daemon.name, for: "exit", timeoutMs: 6_000 });
-				if (held.op !== "wait") throw new Error(`Unexpected ${held.op}`);
-				expect(held.timedOut, "A must keep Chromium alive after B closes").toBe(true);
+				// Outwait the 3,000 ms idle policy and the daemon's stop, so a premature stop cannot pass while
+				// Chromium is still exiting. A wait that ends without the exit is not matched.
+				const held = await client.request({ op: "wait", unit: unit.id, for: "exit", timeoutMs: 6_000 });
+				expect(held.matched, "A must keep Chromium alive after B closes").toBe(false);
 				expect(browserProcess.status()).toBe(ProcessStatus.Running);
 				expect(await run(nameA, readMarker)).toBe("kept");
 				expect(getTab(nameA)).toBe(a);
@@ -260,21 +281,15 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser tab worker exit", () => {
 				expect(listTabs().map(tab => tab.name)).toEqual([nameA]);
 
 				await prelude.invoke({ action: "close", name: nameA }, context);
-				const exited = await client.request({ op: "wait", name: daemon.name, for: "exit", timeoutMs: 8_000 });
-				if (exited.op !== "wait") throw new Error(`Unexpected ${exited.op}`);
-				expect(exited.timedOut).toBe(false);
-				expect(exited.daemon.id).toBe(daemon.id);
-				expect(["exited", "failed"]).toContain(exited.daemon.state);
+				const exited = await client.request({ op: "wait", unit: unit.id, for: "exit", timeoutMs: 8_000 });
+				expect(exited.matched).toBe(true);
+				expect(exited.unit.id).toBe(unit.id);
+				expect(["exited", "failed"]).toContain(exited.unit.state);
 				expect(await browserProcess.waitForExit({ timeoutMs: 2_000 })).toBe(true);
 			} finally {
 				await releaseAllTabs({ kill: false }).catch(() => undefined);
-				route.mockRestore();
-				shared.mockRestore();
-				await client.request({ op: "shutdown" }).catch(() => undefined);
-				client.close();
-				await broker.finished;
-				process.title = previousTitle;
-				await fs.rm(runtime, { recursive: true, force: true });
+				shared?.mockRestore();
+				await daemon.dispose();
 			}
 		},
 		105_000,
@@ -291,6 +306,15 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser tab worker exit", () => {
 
 		expect(listTabs().some(tab => tab.name === name)).toBe(true);
 		expect(await run(name, "return await tab.evaluate(() => document.body.dataset.mark);")).toBe("kept");
+	}, 30_000);
+
+	it("fails a run that throws a non-Error value with its message", async () => {
+		const name = "worker-exit-non-error";
+		await open(name, "alive");
+		// Before: a thrown CDP-style error read as "[object Object]".
+		expect(await messageOf(run(name, `throw { code: -32000, message: "Could not find node with given id" };`))).toBe(
+			"Could not find node with given id (code -32000)",
+		);
 	}, 30_000);
 
 	it("does not name an earlier message error as the cause of a later exit", async () => {
@@ -385,6 +409,16 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser tab worker exit", () => {
 		expect(await run(name, "return 2;")).toBe(2);
 	}, 30_000);
 
+	it("reports the timeout a call asked for when it waited on the reattach and then timed out", async () => {
+		const name = "worker-exit-timeout";
+		await open(name, "original");
+		const { release } = await crashAndHoldRecovery(name);
+		// The reattach spends part of the call's budget, so the code gets less than 3000 ms.
+		const timedOut = messageOf(runInTab(name, { code: "await new Promise(() => {});", timeoutMs: 3_000, session }));
+		release();
+		expect(await timedOut).toStartWith("Browser code execution timed out after 3000ms");
+	}, 30_000);
+
 	it("does not run a call waiting on the reattach on a tab reopened under the same name", async () => {
 		const name = "worker-exit-reopened";
 		await open(name, "original");
@@ -403,8 +437,7 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser tab worker exit", () => {
 		const name = "worker-exit-reuse";
 		await open(name, "original");
 		await run(name, `await tab.evaluate(() => { document.body.dataset.mark = "kept"; });`);
-		const before = getTab(name);
-		if (before?.backend !== "worker") throw new Error("expected a worker tab");
+		const before = workerTab(name);
 		const oldWorker = before.worker;
 		const { release } = await crashAndHoldRecovery(name);
 		const waiting = reattachAwaited(before);
@@ -425,8 +458,7 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser tab worker exit", () => {
 	it("opens a fresh tab when the tab is closed while an open waits on its reattach", async () => {
 		const name = "worker-exit-reuse-closed";
 		await open(name, "original");
-		const before = getTab(name);
-		if (before?.backend !== "worker") throw new Error("expected a worker tab");
+		const before = workerTab(name);
 		const { release } = await crashAndHoldRecovery(name);
 		const waiting = reattachAwaited(before);
 		const reopened = prelude.invoke({ action: "open", name }, context);
@@ -444,36 +476,16 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser tab worker exit", () => {
 	it("does not run a call on the new worker when the old one exits while the tab is being resumed", async () => {
 		const name = "worker-exit-during-resume";
 		await open(name, "resume-target");
-		const tab = getTab(name);
-		if (tab?.backend !== "worker") throw new Error("expected a worker tab");
+		const tab = workerTab(name);
 		const oldWorker = tab.worker;
-		let lastRun: Extract<WorkerInbound, { type: "run" }> | undefined;
-		const send = oldWorker.send.bind(oldWorker);
-		oldWorker.send = (msg, transferList) => {
-			if (msg.type === "run") lastRun = msg;
-			send(msg, transferList);
-		};
-		await run(name, "return 1;");
-		const target = tab.browser.browser.targets().find(t => t.type() === "page" && t.url().includes("resume-target"));
-		if (!target) throw new Error("expected the tab's target");
-		const createCDPSession = target.createCDPSession.bind(target);
+		const crash = await armUnownedCrash(name);
 		// The resume's first CDP roundtrip crashes the old worker and returns once its replacement took over.
-		target.createCDPSession = async () => {
-			target.createCDPSession = createCDPSession;
-			if (!lastRun) throw new Error("expected a recorded run");
-			// The reattach starts by terminating the exited worker, which also mutes that worker's exit listeners.
-			const replacing = Promise.withResolvers<void>();
-			const terminate = oldWorker.terminate.bind(oldWorker);
-			oldWorker.terminate = async () => {
-				replacing.resolve();
-				await terminate();
-			};
-			send({ ...lastRun, id: `${lastRun.id}-crash`, code: UNOWNED_REJECTION });
-			await replacing.promise;
+		crashOnResume(tab, "resume-target", async () => {
+			const replacing = interceptTerminate(oldWorker);
+			crash();
+			await replacing;
 			await tab.workerRecovery;
-			return await createCDPSession();
-		};
-		tab.frozen = true;
+		});
 
 		const failed = await messageOf(run(name, `await tab.evaluate(() => { document.body.dataset.ran = "yes"; });`));
 		expect(failed).toContain("Browser tab worker exited unexpectedly");
@@ -504,39 +516,16 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser tab worker exit", () => {
 	it("waits for a reattach that starts while an open resumes the tab", async () => {
 		const name = "worker-exit-open-resume";
 		await open(name, "open-resume-target");
-		const tab = getTab(name);
-		if (tab?.backend !== "worker") throw new Error("expected a worker tab");
+		const tab = workerTab(name);
 		const oldWorker = tab.worker;
-		let lastRun: Extract<WorkerInbound, { type: "run" }> | undefined;
-		const send = oldWorker.send.bind(oldWorker);
-		oldWorker.send = (msg, transferList) => {
-			if (msg.type === "run") lastRun = msg;
-			send(msg, transferList);
-		};
-		await run(name, "return 1;");
-		// The reattach starts by terminating the exited worker; parking it there keeps the reattach in flight.
-		const entered = Promise.withResolvers<void>();
+		const crash = await armUnownedCrash(name);
 		const gate = Promise.withResolvers<void>();
-		const terminate = oldWorker.terminate.bind(oldWorker);
-		oldWorker.terminate = async () => {
-			entered.resolve();
-			await gate.promise;
-			await terminate();
-		};
-		const target = tab.browser.browser
-			.targets()
-			.find(t => t.type() === "page" && t.url().includes("open-resume-target"));
-		if (!target) throw new Error("expected the tab's target");
-		const createCDPSession = target.createCDPSession.bind(target);
+		const entered = interceptTerminate(oldWorker, gate.promise);
 		// The resume's first CDP roundtrip crashes the worker and returns while its reattach is still held.
-		target.createCDPSession = async () => {
-			target.createCDPSession = createCDPSession;
-			if (!lastRun) throw new Error("expected a recorded run");
-			send({ ...lastRun, id: `${lastRun.id}-crash`, code: UNOWNED_REJECTION });
-			await entered.promise;
-			return await createCDPSession();
-		};
-		tab.frozen = true;
+		crashOnResume(tab, "open-resume-target", async () => {
+			crash();
+			await entered;
+		});
 
 		// The open reads the reattach once the resume brought it about; one returning early never waits on it.
 		const waiting = reattachAwaited(tab);
@@ -547,8 +536,7 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser tab worker exit", () => {
 		await Promise.race([waiting, reopened]);
 		expect(settled).toBe(false);
 		gate.resolve();
-		const text = textOf((await reopened).content);
-		expect(text).toContain("since the last call; omp reattached the tab");
+		expect(textOf((await reopened).content)).toContain("since the last call; omp reattached the tab");
 		expect(getTab(name)).toBe(tab);
 		expect(tab.worker).not.toBe(oldWorker);
 		expect(await run(name, "return 4;")).toBe(4);

@@ -6,8 +6,9 @@
  * pause is `recallCooldownMs`. Each further failure in a row doubles it, up to 30 minutes,
  * or up to `recallCooldownMs` when that is longer. `0` or less turns the pause off.
  *
- * An automatic recall that answers ends the pause, and the next pause starts again at
- * `recallCooldownMs`. The `recall` tool neither waits for the pause nor ends it.
+ * Only a current automatic recall's answer ends the pause: a superseded answer must not
+ * erase a newer failure's backoff. The next failure then starts at `recallCooldownMs`.
+ * The `recall` tool neither waits for the pause nor ends it.
  *
  * The pause belongs to a primary session state and to the subagent aliases started from it,
  * on this thread or on a worker: an alias's compaction recall waits it out, and its outcome
@@ -106,9 +107,8 @@ export class RecallFailureWait implements RecallWait {
 	/**
 	 * A failure starts a pause, or a doubled one when the previous pause has ended. A failure
 	 * during a running pause changes nothing, and the end of that pause is returned. An
-	 * answered recall (`ok`) ends the pause, also one that a conversation reset made stale, so
-	 * the next failure starts again at the first pause. An aborted recall has neither and
-	 * records nothing.
+	 * answered recall (`ok`) ends the pause, so the next failure starts again at the first
+	 * pause. Aborted or superseded recalls record nothing.
 	 */
 	record(outcome: RecallWaitOutcome): number | undefined {
 		if (this.#cooldownMs <= 0) return undefined;
