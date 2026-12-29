@@ -39,15 +39,20 @@ async function defaultConfigValueResolver(config: string): Promise<string | unde
 	return envValue || config;
 }
 
-/** Runtime (--api-key) and config (models.yml) key overrides plus the config-value resolver. */
+/**
+ * Runtime (--api-key) and config (models.yml) key overrides plus the config-value resolver.
+ * Every write calls `onChange` after it applies (see `AuthStorage.revision`).
+ */
 export class KeyOverrides {
 	#runtimeOverrides: Map<string, string> = new Map();
 	#configOverrides: Map<string, string> = new Map();
 	#configFallbacks: Map<string, string> = new Map();
 	#configValueResolver: (config: string) => Promise<string | undefined>;
+	readonly #onChange: () => void;
 
-	constructor(resolver?: (config: string) => Promise<string | undefined>) {
+	constructor(resolver?: (config: string) => Promise<string | undefined>, onChange: () => void = () => {}) {
 		this.#configValueResolver = resolver ?? defaultConfigValueResolver;
+		this.#onChange = onChange;
 	}
 
 	has(provider: string): boolean {
@@ -89,6 +94,7 @@ export class KeyOverrides {
 	 */
 	setRuntime(provider: string, apiKey: string): void {
 		this.#runtimeOverrides.set(provider, apiKey);
+		this.#onChange();
 	}
 
 	/**
@@ -96,6 +102,7 @@ export class KeyOverrides {
 	 */
 	removeRuntime(provider: string): void {
 		this.#runtimeOverrides.delete(provider);
+		this.#onChange();
 	}
 
 	/**
@@ -121,6 +128,7 @@ export class KeyOverrides {
 			this.#configFallbacks.delete(provider);
 			this.#configOverrides.set(provider, apiKeyConfig);
 		}
+		this.#onChange();
 	}
 
 	/**
@@ -129,6 +137,7 @@ export class KeyOverrides {
 	removeConfig(provider: string): void {
 		this.#configOverrides.delete(provider);
 		this.#configFallbacks.delete(provider);
+		this.#onChange();
 	}
 
 	/**
@@ -138,6 +147,7 @@ export class KeyOverrides {
 	clearConfig(): void {
 		this.#configOverrides.clear();
 		this.#configFallbacks.clear();
+		this.#onChange();
 	}
 
 	/**
@@ -148,6 +158,7 @@ export class KeyOverrides {
 	 */
 	setResolver(resolver: (config: string) => Promise<string | undefined>): void {
 		this.#configValueResolver = resolver;
+		this.#onChange();
 	}
 }
 

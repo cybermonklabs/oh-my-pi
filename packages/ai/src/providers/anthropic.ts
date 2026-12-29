@@ -14,7 +14,6 @@ import { isAnthropicOAuthToken } from "@oh-my-pi/pi-catalog/utils";
 import { parseGitHubCopilotApiKey } from "@oh-my-pi/pi-catalog/wire/github-copilot";
 import {
 	$env,
-	$flag,
 	ContainerPath,
 	cloneJsonTree,
 	isNonNullObject,
@@ -115,6 +114,7 @@ import {
 	parseAnthropicSlowModeHeaders,
 } from "./anthropic-slow-mode";
 import { notifyProviderResponse } from "../utils/provider-response";
+import { rateLimitForCaller as rateLimitReturned } from "../utils/rate-limit-for-caller";
 import { getHeadersFromError, getRetryAfterMsFromHeaders } from "../utils/retry-after";
 import { createSdkStreamRequestOptions } from "../utils/sdk-stream-timeout";
 import { notifyRawSseEvent } from "../utils/sse-debug";
@@ -4101,7 +4101,7 @@ const streamAnthropicOnce = (
 						AIError.isProviderRetryableError(streamFailure);
 					// A caller that can send the request to another model gets a rate
 					// limit after one request: its fallback, not this loop, owns the wait.
-					const rateLimitForCaller = options?.retryRateLimits === false && AIError.status(streamFailure) === 429;
+					const rateLimitForCaller = rateLimitReturned(options?.retryRateLimits, AIError.status(streamFailure));
 					if (
 						activeAbortTracker.wasCallerAbort() ||
 						providerRetryAttempt >= PROVIDER_MAX_RETRIES ||

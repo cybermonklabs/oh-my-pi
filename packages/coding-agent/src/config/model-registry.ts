@@ -96,7 +96,7 @@ import {
 	untilAborted,
 	wrapFetchForExtraCa,
 } from "@oh-my-pi/pi-utils";
-import { resolveProviderModelReference } from "../config/model-resolver";
+import { freezeModelList, resolveProviderModelReference } from "../config/model-resolver";
 import { generateCodexAttestation } from "../live/attestation";
 import { redactUrlForLog } from "../mcp/json-rpc";
 import type { AuthStorage } from "../session/auth-storage";
@@ -426,6 +426,41 @@ function getModelCompactionPointsFromSettings(settingsInstance?: Settings): unkn
 	}
 }
 
+/** Objects {@link deepFreeze} has frozen to their full depth. */
+const deepFrozen = new WeakSet<object>();
+
+/**
+ * Freezes `root` and every object reachable from it through own data properties, so a write anywhere in a
+ * published model throws instead of leaving a memo or a resolver index stale. Functions (header resolvers,
+ * an extension's hooks) are capabilities, not catalog data, and are left as they are.
+ */
+function deepFreeze<T>(root: T): T {
+	if (root === null || typeof root !== "object" || deepFrozen.has(root)) return root;
+	const stack: object[] = [root];
+	while (stack.length > 0) {
+		const value = stack.pop()!;
+		if (deepFrozen.has(value)) continue;
+		deepFrozen.add(value);
+		for (const key of Reflect.ownKeys(value)) {
+			const child = Object.getOwnPropertyDescriptor(value, key)?.value;
+			if (child !== null && typeof child === "object") stack.push(child);
+		}
+		Object.freeze(value);
+	}
+	return root;
+}
+
+/**
+ * Every setting a composition of the catalog reads (`#hardcodedModelPolicySteps`, `#applyModelOverrides`),
+ * as one comparable string. Availability reads its settings (`disabledProviders`) live on every call.
+ */
+function policySettingsKey(settingsInstance?: Settings): string {
+	return JSON.stringify([
+		isExtendedContextEnabledFromSettings(settingsInstance),
+		getModelCompactionPointsFromSettings(settingsInstance) ?? null,
+	]);
+}
+
 /**
  * Whether `model`'s `compaction.modelThresholds` token entry needs more than
  * `window`. A base entry stands in for the window, so it needs a larger one
@@ -508,11 +543,89 @@ export async function probeModelApiKey(
 	}
 }
 
+/** Moves a registry's generation; set by {@link ModelRegistry}'s static block for `GENERATION_MUTATORS`. */
+let bumpGeneration: (registry: ModelRegistry) => void;
+
 /**
  * Model registry - loads and manages models, resolves API keys via AuthStorage.
  */
 export class ModelRegistry {
-	#models: Model<Api>[] = [];
+	#modelsValue: Model<Api>[] = [];
+	/**
+	 * Moves on every write of registry state a composition reads, and when the settings the composition
+	 * policies read change ({@link #observePolicySettings}). Each memo of a pure function of that state (the
+	 * rows memo, the lazy provider slices, the interned models) is keyed by it, so no memo is dropped by name.
+	 */
+	#stateGeneration = 0;
+	/** See {@link generation}. */
+	#generation = 0;
+	/** Rows of one available provider set, a pure function of registry state and that set. */
+	#availableRows: { key: string; generation: number; rows: Model<Api>[] } | undefined;
+	#distinctProviders: { generation: number; providers: string[] } | undefined;
+	/** The state generation `#providerLookupSnapshots` and `#internedStaticModels` were built at. */
+	#lazyViewsGeneration = 0;
+	/** The settings revision and composition-policy inputs ({@link policySettingsKey}) last observed. */
+	#policySettingsRevision: number | undefined;
+	#policySettings: string | undefined;
+	get #models(): Model<Api>[] {
+		return this.#modelsValue;
+	}
+	set #models(models: Model<Api>[]) {
+		// The full catalog is published through `getAll("all")` and every lookup: freeze it to its full depth.
+		this.#modelsValue = freezeModelList(deepFreeze(models));
+		this.#bump();
+	}
+	/**
+	 * Moves whenever an answer of this registry may change: on every write of registry state, on a change of
+	 * the settings its composition reads, and before and after every run of extension code the registry
+	 * calls (a `modifyModels` hook), whose writes, to credentials or the environment, the registry cannot
+	 * see. A reader may reuse an answer only while this, and the credential revision of `authStorage`, stay
+	 * where they were before and after the read that produced it.
+	 */
+	get generation(): number {
+		this.#observePolicySettings();
+		return this.#generation;
+	}
+	#bump(): void {
+		this.#stateGeneration++;
+		this.#generation++;
+	}
+	/** Drops the lazy provider slices and interned models when registry state moved since they were built. */
+	#syncLazyViews(): void {
+		if (this.#lazyViewsGeneration === this.#stateGeneration) return;
+		this.#providerLookupSnapshots.clear();
+		this.#internedStaticModels.clear();
+		this.#lazyViewsGeneration = this.#stateGeneration;
+	}
+	/**
+	 * Compares the registry's settings with those its catalog was composed under, at every read that serves
+	 * composed rows. When an input of the composition policies changed (extended context, compaction points),
+	 * the generation moves, so every memo recomposes under the new settings, and a composed full catalog is
+	 * reprojected now, so the read that sees the change already returns the new rows. Without a change this
+	 * is one integer compare. Rows loaded from a model cache or a discovery pass keep the policies they were
+	 * loaded under until `reapplyModelPolicies()` reloads them, as before.
+	 */
+	#observePolicySettings(): void {
+		let revision: number | undefined;
+		try {
+			revision = (this.#settings ?? settings).revision;
+		} catch {
+			// No settings source yet (early boot, SDK embedding): compare the values themselves.
+			revision = undefined;
+		}
+		if (revision !== undefined && revision === this.#policySettingsRevision) return;
+		this.#policySettingsRevision = revision;
+		const key = policySettingsKey(this.#settings);
+		if (key === this.#policySettings) return;
+		const first = this.#policySettings === undefined;
+		this.#policySettings = key;
+		if (first) return;
+		this.#bump();
+		if (this.#hasFullSnapshot) {
+			this.#hasFullSnapshot = false;
+			this.#ensureFullSnapshot();
+		}
+	}
 	#unprojectedModels: Model<Api>[] = [];
 	/**
 	 * Full-snapshot input to `#projectBaseModels`: resolved built-in, cached, and
@@ -680,6 +793,7 @@ export class ModelRegistry {
 	#mirroredDiscovery: ModelRegistryDiscoveryLayer | undefined;
 
 	#captureCatalogMetrics(models: readonly Model<Api>[], replace: boolean): void {
+		this.#bump();
 		const scored = models.filter(model => catalogMetricsOf(model) !== undefined);
 		if (replace) {
 			if (scored.length > 0) {
@@ -882,6 +996,7 @@ export class ModelRegistry {
 			settings: options?.settings,
 		};
 		this.#settings = options?.settings;
+		this.#observePolicySettings();
 		this.#fetch =
 			options?.fetch ??
 			(isBunTestRuntime()
@@ -999,6 +1114,7 @@ export class ModelRegistry {
 		} finally {
 			this.#mirrorChangeDepth--;
 			this.#compositionEpoch++;
+			this.#bump();
 		}
 		if (outermost) this.#recordMirrorChange(change);
 	}
@@ -1090,8 +1206,7 @@ export class ModelRegistry {
 		this.#unprojectedModels = [];
 		this.#baseModels = [];
 		this.#hasFullSnapshot = false;
-		this.#internedStaticModels.clear();
-		this.#providerLookupSnapshots.clear();
+		this.#bump();
 		// Like the owner after a discovery pass: a composed catalog is rebuilt as the update
 		// lands, not on the next session's model resolution.
 		if (recompose) this.#ensureFullSnapshot();
@@ -1621,9 +1736,8 @@ export class ModelRegistry {
 		this.#replacedCacheProviders.clear();
 		this.#runtimeDiscoveredModels = [];
 		this.#runtimeAuthoritativeProviders.clear();
-		this.#internedStaticModels.clear();
-		this.#providerLookupSnapshots.clear();
 		this.#commandConfigsByProvider.clear();
+		this.#bump();
 	}
 
 	#knownStaticProviders(): string[] {
@@ -1637,24 +1751,21 @@ export class ModelRegistry {
 		return [...providers];
 	}
 
+	/**
+	 * One object per `provider\0id` within a state generation, so lazy slices and the full catalog share it.
+	 * A model is published here: it is deep-frozen, so a write into it throws instead of leaving a memo or a
+	 * resolver index stale.
+	 */
 	#internStaticModels(models: Model<Api>[]): Model<Api>[] {
+		this.#syncLazyViews();
 		return models.map(model => {
 			const key = `${model.provider}\u0000${model.id}`;
 			const interned = this.#internedStaticModels.get(key);
 			if (interned) return interned;
+			deepFreeze(model);
 			this.#internedStaticModels.set(key, model);
 			return model;
 		});
-	}
-
-	#invalidateProviderModelCache(providerName: string): void {
-		const prefix = `${providerName}\u0000`;
-		for (const key of this.#internedStaticModels.keys()) {
-			if (key.startsWith(prefix)) {
-				this.#internedStaticModels.delete(key);
-			}
-		}
-		this.#providerLookupSnapshots.delete(providerName);
 	}
 
 	/**
@@ -1699,7 +1810,16 @@ export class ModelRegistry {
 				// reader crashes, or an identity left over from a different id.
 				// Rows of other providers pass through untouched; rebuilding a
 				// full catalog on every projection costs more than it can fix.
-				projected = modifyModels(snapshot, credential).map(model => {
+				// Extension code: whatever it writes (credentials, the environment) the registry cannot see, so the
+				// generation moves around it and no reader keeps an answer read across it.
+				this.#generation++;
+				let modified: ReturnType<ModifyModelsHook>;
+				try {
+					modified = modifyModels(snapshot, credential);
+				} finally {
+					this.#generation++;
+				}
+				projected = modified.map(model => {
 					const withHeaders =
 						model.resolveHeaders && model.headers
 							? {
@@ -1840,6 +1960,7 @@ export class ModelRegistry {
 	}
 
 	#ensureFullSnapshot(): Model<Api>[] {
+		this.#observePolicySettings();
 		if (!this.#hasFullSnapshot) {
 			this.#baseModels = this.#composeBaseModels();
 			this.#unprojectedModels = this.#projectBaseModels(this.#baseModels);
@@ -1848,7 +1969,8 @@ export class ModelRegistry {
 			);
 			this.#hasFullSnapshot = true;
 			this.#snapshotCompositions++;
-			this.#providerLookupSnapshots.clear();
+			// Lazy slices answer from `#models` from now on.
+			this.#bump();
 		}
 		return this.#models;
 	}
@@ -2348,6 +2470,12 @@ export class ModelRegistry {
 	}
 
 	#commitCachedStandardProvider(providerId: string, slice: CachedStandardProviderSlice): void {
+		// The first load of a provider's cached slice adds that provider's rows and changes no answer already
+		// given: every composition that reaches the provider loads its slice first (`#getCachedStandardModels`
+		// before `#cachedAuthoritativeProviders` is read), and the slow path records only a slice still pending.
+		// So the state generation stays, and with it the interned models, which keep their identity across a
+		// later full composition as at the base. Only the walk token moves, conservatively.
+		this.#generation++;
 		if (slice.discoveryState) this.#providerDiscoveryStates.set(providerId, slice.discoveryState);
 		if (!slice.models) return;
 		this.#cachedStandardModelsByProvider.set(providerId, slice.models);
@@ -2973,6 +3101,7 @@ export class ModelRegistry {
 		// A commit changes the cached and discovered slices that a concurrent
 		// pass's sliced merge reads, so that pass must merge again.
 		this.#compositionEpoch++;
+		this.#bump();
 		const authoritativeProviders = providersWithAuthoritativeProjectCatalog(discoveredModels);
 		for (const provider of builtInDiscovery.authoritativeProviders) {
 			authoritativeProviders.add(provider);
@@ -3001,7 +3130,7 @@ export class ModelRegistry {
 			} else {
 				this.#runtimeAuthoritativeProviders.delete(provider);
 			}
-			this.#invalidateProviderModelCache(provider);
+			this.#bump();
 		}
 		if (!this.#hasFullSnapshot) return undefined;
 		return { replacedProviderSet, authoritativeProviders, discoveredModels };
@@ -4305,15 +4434,20 @@ export class ModelRegistry {
 	}
 
 	#modelsForProviderLookup(provider: string): Model<Api>[] {
+		this.#observePolicySettings();
 		if (this.#hasFullSnapshot) return this.#models;
 		const normalizedProvider = provider.trim().toLowerCase();
 		if (!normalizedProvider) return [];
+		this.#syncLazyViews();
 		const cached = this.#providerLookupSnapshots.get(normalizedProvider);
 		if (cached) return cached;
 		const matchingProviders = new Set(
 			this.#knownStaticProviders().filter(candidate => candidate.toLowerCase() === normalizedProvider),
 		);
-		const models = this.#composeStaticModels(matchingProviders);
+		const models = freezeModelList(this.#composeStaticModels(matchingProviders));
+		// Kept at the generation after the composition: a pending cache it loaded is already in these rows,
+		// and a write it made drops every slice built before it.
+		this.#syncLazyViews();
 		this.#providerLookupSnapshots.set(normalizedProvider, models);
 		return models;
 	}
@@ -4334,7 +4468,7 @@ export class ModelRegistry {
 		}
 		const cached = snapshots[kind];
 		if (cached) return cached;
-		const filtered = models.filter(model => modelKind(model) === kind);
+		const filtered = freezeModelList(models.filter(model => modelKind(model) === kind));
 		snapshots[kind] = filtered;
 		return filtered;
 	}
@@ -4375,35 +4509,69 @@ export class ModelRegistry {
 	 * pass `"all"` when the caller is intentionally selecting across kinds.
 	 */
 	getAvailableForProviders(providers: ReadonlySet<string>, kind: ModelKind | "all" = "chat"): Model<Api>[] {
+		this.#observePolicySettings();
 		const requested = new Set([...providers].map(provider => provider.trim().toLowerCase()).filter(Boolean));
+		// Availability (credentials, disabled providers) and the kind and endpoint filter run live on every
+		// call. Only the rows of the available providers, a pure function of registry state and that set,
+		// are memoized, keyed by both.
 		const isProviderAvailable = this.#createProviderAvailabilityCheck();
-		if (this.#hasFullSnapshot) {
+		// The endpoint filter reads the cached rosters that the lookup or composition below loads, so it is
+		// built only after the rows it filters exist (see `#createAvailabilityFilter`).
+		const filtered = (models: readonly Model<Api>[]) => {
 			const include = this.#createAvailabilityFilter(kind);
-			return this.#models.filter(
-				model =>
-					requested.has(model.provider.toLowerCase()) &&
-					isProviderAvailable(model.provider) &&
-					(include?.(model) ?? true),
+			return include ? models.filter(include) : models.slice();
+		};
+		if (this.#hasFullSnapshot) {
+			let distinct = this.#distinctProviders;
+			if (distinct?.generation !== this.#stateGeneration) {
+				distinct = {
+					generation: this.#stateGeneration,
+					providers: [...new Set(this.#models.map(model => model.provider))],
+				};
+				this.#distinctProviders = distinct;
+			}
+			const chosen = distinct.providers.filter(
+				provider => requested.has(provider.toLowerCase()) && isProviderAvailable(provider),
 			);
+			const key = `full\u0001${chosen.sort().join("\u0000")}`;
+			let memo = this.#availableRows;
+			if (memo?.key !== key || memo.generation !== this.#stateGeneration) {
+				const set = new Set(chosen);
+				memo = {
+					key,
+					generation: this.#stateGeneration,
+					rows: this.#models.filter(model => set.has(model.provider)),
+				};
+				this.#availableRows = memo;
+			}
+			return filtered(memo.rows);
 		}
 		const availableProviders = new Set(
 			this.#knownStaticProviders().filter(
 				provider => requested.has(provider.toLowerCase()) && isProviderAvailable(provider),
 			),
 		);
-		// Reuse the same provider snapshot as find()/getProviderModels(). The
-		// availability gate above stays live, while catalog invalidation remains
-		// owned by refresh, discovery and runtime provider registration. Whole-
-		// catalog modifiers can inspect live credentials, so keep reprojecting
-		// those rather than extending the lifetime of their output.
+		// Reuse the same provider snapshot as find()/getProviderModels(). Whole-catalog modifiers can inspect
+		// live credentials, so keep reprojecting those rather than extending the lifetime of their output.
 		if (availableProviders.size === 1 && this.#runtimeModelModifiers.size === 0) {
-			const models = this.#modelsForProviderLookup(availableProviders.values().next().value!);
-			const include = this.#createAvailabilityFilter(kind);
-			return include ? models.filter(include) : models.slice();
+			const provider = availableProviders.values().next().value!;
+			// The slice matches the id case-insensitively, so it can hold rows of another spelling of it (a
+			// provider of its own, possibly unavailable): keep the available provider's rows only.
+			return filtered(this.#modelsForProviderLookup(provider).filter(model => model.provider === provider));
+		}
+		// The composition of the available providers; never reused while a whole-catalog modifier, which
+		// reads live credentials, is registered.
+		const key = `lazy\u0001${[...availableProviders].sort().join("\u0000")}`;
+		const memo = this.#availableRows;
+		if (memo?.key === key && memo.generation === this.#stateGeneration && this.#runtimeModelModifiers.size === 0) {
+			return filtered(memo.rows);
 		}
 		const models = this.#composeStaticModels(availableProviders);
-		const include = this.#createAvailabilityFilter(kind);
-		return include ? models.filter(include) : models;
+		if (this.#runtimeModelModifiers.size === 0) {
+			// Kept at the generation after the composition: a pending cache it loaded is already in these rows.
+			this.#availableRows = { key, generation: this.#stateGeneration, rows: models };
+		}
+		return filtered(models);
 	}
 
 	/**
@@ -4946,7 +5114,7 @@ export class ModelRegistry {
 			this.#runtimeAuthoritativeProviders.delete(providerName);
 			this.#providerDiscoveryStates.delete(providerName);
 		}
-		this.#invalidateProviderModelCache(providerName);
+		this.#bump();
 		this.#runtimeRegistrations = this.#runtimeRegistrations.filter(change => change.name !== providerName);
 		if (this.#owner) return;
 		this.authStorage.keys.removeConfig(providerName);
@@ -5092,7 +5260,7 @@ export class ModelRegistry {
 			this.#unprojectedModels = this.#projectBaseModels(this.#baseModels);
 			this.#models = this.#finalizeModels(this.#applyRuntimeModelModifiers(this.#unprojectedModels));
 		}
-		this.#invalidateProviderModelCache(providerName);
+		this.#bump();
 	}
 
 	/** Endpoint and key of a redirected provider, whether its list comes from the vendor manager or an extension. */
@@ -5239,8 +5407,15 @@ export class ModelRegistry {
 
 			// A modifier is explicitly a whole-catalog transform and may throw
 			// based on another provider's models. Preserve registration-time
-			// execution/error reporting by materializing only for this case.
-			if (config.oauth?.modifyModels && !this.#hasFullSnapshot) {
+			// execution/error reporting by materializing only for this case, and
+			// only once a credential lets the hook run at all: without one the
+			// registry stays lazy, and a lazy read reprojects with the credential
+			// a later login stores.
+			if (
+				config.oauth?.modifyModels &&
+				!this.#hasFullSnapshot &&
+				this.authStorage.credentials.getOAuth(providerName)
+			) {
 				logger.time(`modelRegistry:materializeModifier:${providerName}`, () => this.#ensureFullSnapshot());
 			}
 			if (config.oauth?.modifyModels) {
@@ -5249,15 +5424,10 @@ export class ModelRegistry {
 				this.#runtimeModelModifiers.delete(providerName);
 			}
 			if (!this.#hasFullSnapshot) {
-				// Lazy compositions read runtime overlays directly. A whole-catalog
-				// modifier can affect providers beyond its owner, so discard every
-				// provider slice; an ordinary overlay only invalidates its provider.
-				if (config.oauth?.modifyModels) {
-					this.#providerLookupSnapshots.clear();
-					this.#internedStaticModels.clear();
-				} else {
-					this.#invalidateProviderModelCache(providerName);
-				}
+				// Lazy compositions read runtime overlays directly: the state generation drops every lazy slice
+				// and interned model built before this write, whichever providers the overlay or a whole-catalog
+				// modifier reaches.
+				this.#bump();
 				if (!config.fetchDynamicModels) return;
 			}
 
@@ -5280,7 +5450,7 @@ export class ModelRegistry {
 			this.#unprojectedModels = this.#applyProviderBedrockOverrides(nextModelsWithTransport);
 
 			this.#models = this.#finalizeModels(this.#applyRuntimeModelModifiers(this.#unprojectedModels));
-			this.#invalidateProviderModelCache(providerName);
+			this.#bump();
 			if (!config.fetchDynamicModels) return;
 		}
 
@@ -5392,7 +5562,7 @@ export class ModelRegistry {
 				);
 				this.#models = this.#finalizeModels(this.#applyRuntimeModelModifiers(this.#unprojectedModels));
 			}
-			this.#invalidateProviderModelCache(providerName);
+			this.#bump();
 		}
 	}
 
@@ -5483,6 +5653,57 @@ export class ModelRegistry {
 		this.#owner?.clearSuppressedSelectors();
 		this.#recordMirrorChange({ kind: "clearCooldowns" });
 	}
+
+	static {
+		bumpGeneration = registry => registry.#bump();
+	}
+}
+
+/**
+ * The public mutators of {@link ModelRegistry}. Each moves the generation before it runs and again when it
+ * returns (an async one: when its promise settles), so no memo built while it ran outlives it. Writes an async
+ * pass makes later move it where they land. `model-registry-cache-free.test.ts` lists the class's public
+ * members by reflection: a new member is either named here or listed there as a reader.
+ */
+const GENERATION_MUTATORS = [
+	"invalidateCommandConfigs",
+	"applyMirrorBatch",
+	"refresh",
+	"hydrateCredentialScopedModelCaches",
+	"reapplyModelPolicies",
+	"refreshInBackground",
+	"refreshIfStale",
+	"refreshProvider",
+	"refreshDiscoverableProviders",
+	"refreshSelectedModelMetadata",
+	"refreshRuntimeProviders",
+	"clearSourceRegistrations",
+	"unregisterProvider",
+	"syncExtensionSources",
+	"registerProvider",
+	"suppressSelector",
+	"clearSuppressedSelectors",
+] as const satisfies readonly (keyof ModelRegistry)[];
+
+for (const name of GENERATION_MUTATORS) {
+	const method = ModelRegistry.prototype[name] as (this: ModelRegistry, ...args: unknown[]) => unknown;
+	const mutator = function (this: ModelRegistry, ...args: unknown[]): unknown {
+		bumpGeneration(this);
+		let result: unknown;
+		try {
+			result = method.apply(this, args);
+		} catch (error) {
+			bumpGeneration(this);
+			throw error;
+		}
+		if (result instanceof Promise) {
+			return result.finally(() => bumpGeneration(this));
+		}
+		bumpGeneration(this);
+		return result;
+	};
+	Object.defineProperty(mutator, "name", { value: name });
+	Object.defineProperty(ModelRegistry.prototype, name, { value: mutator, writable: true, configurable: true });
 }
 
 /** A selector's cooldown, as {@link ModelRegistry.suppressSelector} records it. */

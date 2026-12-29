@@ -711,8 +711,11 @@ export interface StreamOptions {
 	 * GitLab Duo's routes to them. A 429
 	 * that Anthropic Messages answers by changing the request (dropping fast
 	 * mode, or the subscription's slow lane) still sends that changed request.
+	 *
+	 * A function is called only when a 429 arrives, and its answer is used as the value then. A request that
+	 * leaves the process carries the function's answer at send time.
 	 */
-	retryRateLimits?: boolean;
+	retryRateLimits?: boolean | (() => boolean);
 	/**
 	 * Optional metadata to include in API requests.
 	 * Providers extract the fields they understand and ignore the rest.

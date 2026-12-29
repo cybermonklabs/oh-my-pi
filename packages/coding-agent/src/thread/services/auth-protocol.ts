@@ -279,6 +279,8 @@ export type AuthStorageProtocol = {
 	"blocks.deleteAll": RpcMethod<[credentialId: number], void>;
 
 	setAccountPolicies: RpcMethod<[config: AuthAccountPolicyConfig], void>;
+	/** Main calls `listener` on each move of its `AuthStorage.revision`. Returns a sync unsubscribe (`rpcSync`). */
+	onRevision: RpcMethod<[listener: (revision: number) => void], () => void>;
 };
 
 /**

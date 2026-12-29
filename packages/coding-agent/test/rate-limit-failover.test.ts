@@ -412,3 +412,81 @@ describe("a rate limit under a session that cannot go elsewhere", () => {
 		expect(fixture.requests[C] ?? 0).toBe(0);
 	});
 });
+
+// The session's stream gives the provider a check, not an answer: the provider runs it when a 429 arrives, so a
+// request that gets none makes no route walk (`AgentSession.hasRateLimitFallback`).
+describe("the session's route check for a rate limit", () => {
+	/** Counts the session's route checks: each entry is the requests A had received when one ran. */
+	function recordRouteChecks(fixture: Fixture): number[] {
+		const at: number[] = [];
+		const check = fixture.session.hasRateLimitFallback.bind(fixture.session);
+		vi.spyOn(fixture.session, "hasRateLimitFallback").mockImplementation(model => {
+			at.push(fixture.requests[A] ?? 0);
+			return check(model);
+		});
+		return at;
+	}
+
+	it("makes no check for a request that gets no 429", async () => {
+		mockSchedulerWaitWithClock();
+		const fixture = await createFixture({
+			settings: { "retry.rateLimitWalksChain": true, "retry.fallbackChains": chainTo(PROVIDER) },
+		});
+		fixture.refusing.delete(A);
+		const at = recordRouteChecks(fixture);
+
+		await promptThenIdle(fixture.session, "only task");
+
+		expect(fixture.served[A]).toBe(1);
+		expect(at).toEqual([]);
+	});
+
+	it("checks at the 429, which returns after one request when another route serves", async () => {
+		mockSchedulerWaitWithClock();
+		const fixture = await createFixture({
+			settings: { "retry.rateLimitWalksChain": true, "retry.fallbackChains": chainTo(PROVIDER) },
+		});
+		fixture.refusing.delete(B);
+		const at = recordRouteChecks(fixture);
+
+		await promptThenIdle(fixture.session, "only task");
+
+		expect(fixture.requests[A]).toBe(1);
+		expect(fixture.served[B]).toBe(1);
+		// One check, after A's refusal arrived; B's served request made none.
+		expect(at).toEqual([1]);
+	});
+
+	it("checks at each 429 and leaves the resends to the provider when no other route serves", async () => {
+		mockSchedulerWaitWithClock();
+		const fixture = await createFixture({ settings: {}, refuseAForMs: 20_000 });
+		const at = recordRouteChecks(fixture);
+
+		await promptThenIdle(fixture.session, "only task");
+
+		const requests = fixture.requests[A] ?? 0;
+		expect(fixture.served[A]).toBe(1);
+		expect(requests).toBeGreaterThan(1);
+		// One check after each refused request; the served one made none.
+		expect(at).toEqual(Array.from({ length: requests - 1 }, (_, index) => index + 1));
+	});
+
+	it("keeps a caller's explicit false, with no check", async () => {
+		mockSchedulerWaitWithClock();
+		// No other route: a check would answer "resend", so a single request shows the false was kept.
+		const fixture = await createFixture({ settings: {} });
+		const at = recordRouteChecks(fixture);
+		const model = fixture.session.modelRegistry.find(PROVIDER, A) as Model;
+
+		const stream = await fixture.session.agent.streamFn(
+			model,
+			{ messages: [{ role: "user", content: "only task", timestamp: Date.now() }] },
+			{ apiKey: "fixture-key", retryRateLimits: false },
+		);
+		const result = await stream.result();
+
+		expect(result.errorStatus).toBe(429);
+		expect(fixture.requests[A]).toBe(1);
+		expect(at).toEqual([]);
+	});
+});

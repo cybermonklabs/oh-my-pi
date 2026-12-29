@@ -67,6 +67,10 @@ function withSessionsWithoutPermitsIdentity(local: AuthStorage): AuthStorage {
 		get blocks() {
 			return local.blocks;
 		},
+		get revision() {
+			return local.revision;
+		},
+		onRevision: listener => local.onRevision(listener),
 		setAccountPolicies: config => local.setAccountPolicies(config),
 		replaceStore: (store, options) => local.replaceStore(store, options),
 		close: () => local.close(),

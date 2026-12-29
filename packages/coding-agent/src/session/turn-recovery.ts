@@ -2958,7 +2958,9 @@ export class TurnRecovery {
 			candidates.push(candidate);
 			return true;
 		};
-		const registry = this.#host.modelRegistry;
+		// One read of the available models serves every entry of the walk while nothing it depends on moves
+		// ({@link walkScoped}); every registry read below goes through this view.
+		const registry = walkScoped(this.#host.modelRegistry);
 		if (
 			this.#exclusiveRetryFallbackRole === undefined &&
 			requested.provider === "fireworks" &&
@@ -2976,8 +2978,8 @@ export class TurnRecovery {
 			const { selector, model: from } = walked[index];
 			const roles =
 				index === 0 && sessionRole
-					? this.retryFallbackChainKeys(selector, from, { pinnedRole: sessionRole })
-					: this.retryFallbackChainKeys(selector, from);
+					? this.retryFallbackChainKeys(selector, from, { pinnedRole: sessionRole, registry })
+					: this.retryFallbackChainKeys(selector, from, { registry });
 			for (const role of roles) {
 				for (const entry of this.findRetryFallbackCandidates(role, selector, from)) {
 					const model =
@@ -3322,6 +3324,7 @@ export class TurnRecovery {
 		currentSelector: string,
 		currentModel: Model | null | undefined = this.#host.model(),
 		roleHint?: string,
+		registry: ModelRegistry = this.#host.modelRegistry,
 	): string | undefined {
 		if (roleHint === undefined && this.#exclusiveRetryFallbackRole !== undefined) {
 			return this.#exclusiveRetryFallbackRole;
@@ -3330,7 +3333,7 @@ export class TurnRecovery {
 			this.#getRetryFallbackResolutionContext(),
 			currentSelector,
 			currentModel,
-			roleHint ?? this.#liveRetryRoleHint(currentModel),
+			roleHint ?? this.#liveRetryRoleHint(currentModel, registry),
 		);
 	}
 
@@ -3354,10 +3357,15 @@ export class TurnRecovery {
 	retryFallbackChainKeys(
 		currentSelector: string,
 		currentModel: Model | null | undefined = this.#host.model(),
-		options?: { pinnedRole?: string; roleHint?: string },
+		options?: { pinnedRole?: string; roleHint?: string; registry?: ModelRegistry },
 	): string[] {
 		const pinned = options?.pinnedRole;
-		const current = this.resolveRetryFallbackRole(currentSelector, currentModel, options?.roleHint);
+		const current = this.resolveRetryFallbackRole(
+			currentSelector,
+			currentModel,
+			options?.roleHint,
+			options?.registry,
+		);
 		if (!pinned) return current ? [current] : [];
 		return current && current !== pinned ? [pinned, current] : [pinned];
 	}
@@ -3367,12 +3375,15 @@ export class TurnRecovery {
 	 * Temporary switches record the `fallback` role; skipping them keeps the assigned role (e.g. a
 	 * subagent's own, possibly empty, chain) once the session is back on that role's model.
 	 */
-	#liveRetryRoleHint(currentModel: Model | null | undefined): string | undefined {
+	#liveRetryRoleHint(
+		currentModel: Model | null | undefined,
+		registry: ModelRegistry = this.#host.modelRegistry,
+	): string | undefined {
 		const role = this.#host.sessionManager?.getLastModelChangeRole?.({ skipEphemeral: true });
 		if (!role || !currentModel) return undefined;
 		const configured = this.#roleSelector(role);
 		if (!configured) return undefined;
-		const resolved = resolveModelOverride([configured], this.#host.modelRegistry, this.#host.settings);
+		const resolved = resolveModelOverride([configured], registry, this.#host.settings);
 		return resolved.model && modelsAreEqual(resolved.model, currentModel) ? role : undefined;
 	}
 
@@ -5293,4 +5304,40 @@ export class TurnRecovery {
 		}
 		this.#host.agent.replaceMessages(messages.slice(0, replayStart));
 	}
+}
+
+type AvailableKind = Parameters<ModelRegistry["getAvailable"]>[0];
+
+/**
+ * A view of `registry` for one route walk. The walk passes it explicitly to each of its reads (entry
+ * resolution, the role hint, the tail's spawn identities), so a nested walk has a view of its own.
+ * `getAvailable(kind)` is read on first use and answered again while the walk's token stays where it was: the
+ * registry's `generation` (every registry write, a change of the settings its composition reads, every run of
+ * extension code) and its AuthStorage's credential `revision` (every stored-credential and runtime-key write).
+ * The token is taken before the read that produces an answer, so a read that wrote (a lazy composition that
+ * loaded a cache, an extension hook that set a key) moved it, its answer is never served, and the next read is
+ * live. Inputs with no revision (environment variables, AWS credential files, the host's offline state) are read
+ * once per walk. A registry without both revisions (a test's stub) is read live. The walk's readers (the
+ * resolver) never write into the list they get, so one list serves every read of the walk.
+ */
+function walkScoped(registry: ModelRegistry): ModelRegistry {
+	const answers = new Map<AvailableKind, { generation: number; revision: number; models: Model[] }>();
+	const getAvailable = (kind: AvailableKind = "chat"): Model[] => {
+		const generation = registry.generation;
+		// `authStorage` is absent on some hosts' registry stubs.
+		const revision = registry.authStorage?.revision;
+		if (typeof generation !== "number" || typeof revision !== "number") return registry.getAvailable(kind);
+		const seen = answers.get(kind);
+		if (seen?.generation === generation && seen.revision === revision) return seen.models;
+		const models = registry.getAvailable(kind);
+		answers.set(kind, { generation, revision, models });
+		return models;
+	};
+	return new Proxy(registry, {
+		get(obj, prop) {
+			if (prop === "getAvailable") return getAvailable;
+			const value = Reflect.get(obj, prop, obj);
+			return typeof value === "function" ? value.bind(obj) : value;
+		},
+	});
 }

@@ -5440,8 +5440,17 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					// The warmer's tool-choice rule reads the model the request goes out as in this format.
 					kimiApiFormat: resolveKimiApiFormat(settings, streamOptions?.kimiApiFormat),
 					// With another route for this model, a rate limit reaches turn recovery
-					// after one request instead of the provider resending it.
-					...(session?.hasRateLimitFallback(streamModel) ? { retryRateLimits: false } : {}),
+					// after one request instead of the provider resending it. The provider
+					// runs this check when a 429 arrives, not before every request; a
+					// caller's explicit `false` stays.
+					...(session
+						? {
+								retryRateLimits:
+									streamOptions?.retryRateLimits === false
+										? false
+										: () => !session.hasRateLimitFallback(streamModel),
+							}
+						: {}),
 				};
 				const request = {
 					provider: streamModel.provider,

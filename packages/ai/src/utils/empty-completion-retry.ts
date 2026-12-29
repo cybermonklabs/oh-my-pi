@@ -17,6 +17,7 @@ import * as AIError from "../error";
 import { heldModelCall } from "../model-call-guard";
 import type { Api, AssistantMessage, AssistantMessageEvent, Context, Model } from "../types";
 import { AssistantMessageEventStream } from "./event-stream";
+import { rateLimitForCaller } from "./rate-limit-for-caller";
 import { waitForRetry } from "./retry-wait";
 
 export const MAX_EMPTY_COMPLETION_RETRIES = 2;
@@ -62,7 +63,7 @@ interface StreamRetryOptions {
 	signal?: AbortSignal;
 	providerRetryWait?: (delayMs: number, signal?: AbortSignal) => Promise<void>;
 	acceptEmptyResponse?: boolean;
-	retryRateLimits?: boolean;
+	retryRateLimits?: boolean | (() => boolean);
 }
 
 /** Controls which replay-safe provider results may issue a fresh request. */
@@ -165,7 +166,7 @@ export function withReplaySafeStreamRetry<M extends Model<Api>, O extends Stream
 				failedMessage?.stopReason === "error" &&
 				failedMessage.errorMessage !== undefined &&
 				providerErrorRetries < (policy.maxProviderErrorRetries ?? 0) &&
-				!(options?.retryRateLimits === false && failedMessage.errorStatus === 429) &&
+				!rateLimitForCaller(options?.retryRateLimits, failedMessage.errorStatus) &&
 				AIError.isProviderRetryableError(
 					new FinalizedProviderStreamError(failedMessage.errorMessage, failedMessage.errorStatus),
 				);

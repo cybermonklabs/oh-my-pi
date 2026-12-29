@@ -112,6 +112,10 @@ export interface AuthStorageBackend {
 	readonly resets: ResetsApi;
 	/** Persisted rate-limit blocks (auth-broker server seam). */
 	readonly blocks: BlocksApi;
+	/** See {@link AuthStorage.revision}. */
+	readonly revision: number;
+	/** See {@link AuthStorage.onRevision}. */
+	onRevision(listener: (revision: number) => void): () => void;
 	/** See {@link AuthStorage.setAccountPolicies}. */
 	setAccountPolicies(config: AuthAccountPolicyConfig): void;
 	/** See {@link AuthStorage.replaceStore}. */
@@ -185,6 +189,25 @@ export class AuthStorage {
 	}
 
 	/**
+	 * Credential revision: a reader keeps an answer derived from credentials (`keys.source`,
+	 * `keys.keyless`, `credentials.getOAuth`, ...) only while `revision` is unchanged.
+	 * It only grows, and it moves on every write that can change such an answer: each stored
+	 * credential write (each move of `credentials.generation`), a store replacement, and each
+	 * `keys` write (runtime and config keys, fallback keys, the config resolver). Reads never
+	 * move it. Environment variables are not tracked. On a worker thread it also moves when
+	 * the main thread's revision moves, which main pushes; reading it there costs no call to
+	 * main. Its value means nothing across instances or threads.
+	 */
+	get revision(): number {
+		return this.#backend.revision;
+	}
+
+	/** Call `listener` with the new {@link AuthStorage.revision} on each move; returns an unsubscribe. */
+	onRevision(listener: (revision: number) => void): () => void {
+		return this.#backend.onRevision(listener);
+	}
+
+	/**
 	 * Apply new account routing policy (live `auth.accountPolicies` /
 	 * `retry.usageReservePct` change). Throws a configuration error, leaving the
 	 * active policy untouched, when a policy is malformed, a selector matches
@@ -246,14 +269,40 @@ class LocalAuthStorageBackend implements AuthStorageBackend {
 	readonly #overrides: KeyOverrides;
 	readonly #policies: AccountPolicies;
 	readonly #restrictions: SessionRestrictions = new Map();
+	readonly #revisionListeners = new Set<(revision: number) => void>();
+	#revision = 0;
 	#modules: AuthStorageModules;
 
 	constructor(store: AuthCredentialStore, options: AuthStorageOptions) {
 		this.#options = options;
-		this.#overrides = new KeyOverrides(options.configValueResolver);
+		this.#overrides = new KeyOverrides(options.configValueResolver, () => this.#advanceRevision("keys"));
 		this.#policies = new AccountPolicies(options.accountPolicies ?? [], options.defaultReservePct);
 		this.#modules = this.#compose(store, options.sourceLabel);
+		// A replacement pool adopts this listener set (`adoptSubscribers`), so store swaps keep it.
+		this.#modules.pool.onGeneration(() => this.#advanceRevision("credentials"));
 		if (options.onCredentialDisabled) this.#modules.pool.onDisabled(options.onCredentialDisabled);
+	}
+
+	get revision(): number {
+		return this.#revision;
+	}
+
+	onRevision(listener: (revision: number) => void): () => void {
+		this.#revisionListeners.add(listener);
+		return () => {
+			this.#revisionListeners.delete(listener);
+		};
+	}
+
+	#advanceRevision(reason: string): void {
+		this.#revision += 1;
+		for (const listener of Array.from(this.#revisionListeners)) {
+			try {
+				listener(this.#revision);
+			} catch (error) {
+				logger.debug("AuthStorage revision listener failed", { reason, error: String(error) });
+			}
+		}
 	}
 
 	get credentials(): CredentialsApi {

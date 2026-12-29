@@ -76,6 +76,7 @@ import type {
 	UsageReport,
 } from "@oh-my-pi/pi-ai";
 import { DEFAULT_USAGE_PROVIDERS } from "@oh-my-pi/pi-ai/usage/registry";
+import { logger } from "@oh-my-pi/pi-utils";
 import type {
 	AnthropicSlowModeAvailability,
 	AnthropicSlowModeEndReason,
@@ -116,8 +117,9 @@ function remoteUnsubscribe(unsubscribe: () => void): () => void {
 /**
  * Main's auth state of every provider it reports (bundled ones, stored ones, and those asked
  * about here), fetched in one blocking call on first use and kept until it may have changed:
- * a credential generation bump on main, an override set through this worker, a model
- * registry mirror batch, or a new run here ({@link invalidateRemoteAuthAvailability}).
+ * a revision push from main (any credential or key write there), a key written through this
+ * worker, a model registry mirror batch, or a new run here ({@link invalidateRemoteAuthAvailability}).
+ * Each drop moves the worker's {@link RemoteAuthAvailability.revision}.
  * Catalog availability asks `keys.source`/`keys.keyless` for every provider of the catalog,
  * and sync callbacks need a provider domain, so one call each would cost a round trip apiece.
  * A provider the table lacks costs one small call for its own entry, kept with the table.
@@ -129,16 +131,44 @@ class RemoteAuthAvailability {
 	readonly #otherSources = new Map<string, AuthSource | undefined>();
 	/** Providers that missed the table here; every fetch includes them. */
 	readonly #askedProviders = new Set<string>();
-	#watchingGenerations = false;
+	readonly #revisionListeners = new Set<(revision: number) => void>();
+	#revision = 0;
+	#watchingRevisions = false;
 
 	constructor(remote: AuthRemote) {
 		this.#remote = remote;
 	}
 
-	/** Drop the table; the next read refetches it. */
+	/**
+	 * The worker's `AuthStorage.revision`: its own count of drops, so a key write here moves it
+	 * before main has applied it. The first read subscribes to main's pushes, the one call the
+	 * table's first fetch makes otherwise.
+	 */
+	get revision(): number {
+		this.#watchRevisions();
+		return this.#revision;
+	}
+
+	onRevision(listener: (revision: number) => void): () => void {
+		this.#watchRevisions();
+		this.#revisionListeners.add(listener);
+		return () => {
+			this.#revisionListeners.delete(listener);
+		};
+	}
+
+	/** Drop the table and move the revision; the next read refetches it. */
 	invalidate(): void {
 		this.#table = undefined;
 		this.#otherSources.clear();
+		this.#revision += 1;
+		for (const listener of Array.from(this.#revisionListeners)) {
+			try {
+				listener(this.#revision);
+			} catch (error) {
+				logger.debug("Worker AuthStorage revision listener failed", { error: String(error) });
+			}
+		}
 	}
 
 	/** `keys.source(provider, { env })`: the table answers the default mode, other modes cost one call each. */
@@ -146,7 +176,7 @@ class RemoteAuthAvailability {
 		if (env === "dedicated") return this.of(provider).source;
 		const key = `${env}:${provider}`;
 		if (this.#otherSources.has(key)) return this.#otherSources.get(key);
-		this.#watchGenerations();
+		this.#watchRevisions();
 		const source = this.#remote.callSync("keys.source", provider, { env });
 		this.#otherSources.set(key, source);
 		return source;
@@ -175,15 +205,15 @@ class RemoteAuthAvailability {
 		return (this.#table ?? this.#fetch()).keys();
 	}
 
-	#watchGenerations(): void {
-		if (this.#watchingGenerations) return;
-		this.#watchingGenerations = true;
+	#watchRevisions(): void {
+		if (this.#watchingRevisions) return;
+		this.#watchingRevisions = true;
 		// Lives as long as the worker's view of this storage; the link closing drops it.
-		this.#remote.callSync("credentials.onGeneration", () => this.invalidate());
+		this.#remote.callSync("onRevision", () => this.invalidate());
 	}
 
 	#fetch(): Map<string, ProviderAuthAvailability> {
-		this.#watchGenerations();
+		this.#watchRevisions();
 		const wire = this.#remote.callSync("keys.availability", [...this.#askedProviders]);
 		const table = new Map<string, ProviderAuthAvailability>();
 		for (const name in wire) table.set(name, wire[name]);
@@ -294,7 +324,7 @@ class RemoteKeys implements KeysApi {
 		this.#availability = availability;
 	}
 
-	/** Drop the cached auth availability; the next read refetches it from main. */
+	/** Drop the cached auth availability and move the revision; the next read refetches it from main. */
 	invalidate(): void {
 		this.#availability.invalidate();
 	}
@@ -345,6 +375,7 @@ class RemoteKeys implements KeysApi {
 		this.#remote.notify("keys.clearConfig");
 	}
 	setResolver(resolver: (config: string) => Promise<string | undefined>): void {
+		this.invalidate();
 		this.#remote.notify("keys.setResolver", resolver);
 	}
 	resolver(provider: string, options?: { sessionId?: string; baseUrl?: string; modelId?: string }): ApiKeyResolver {
@@ -647,10 +678,12 @@ export class RemoteAuthStorageBackend implements AuthStorageBackend {
 	readonly resets: ResetsApi;
 	readonly blocks: BlocksApi;
 	readonly #remote: AuthRemote;
+	readonly #availability: RemoteAuthAvailability;
 
 	constructor(remote: AuthRemote) {
 		this.#remote = remote;
 		const availability = new RemoteAuthAvailability(remote);
+		this.#availability = availability;
 		this.credentials = new RemoteCredentials(remote);
 		this.keys = new RemoteKeys(remote, availability);
 		this.oauth = new RemoteOAuth(remote, availability);
@@ -660,6 +693,14 @@ export class RemoteAuthStorageBackend implements AuthStorageBackend {
 		this.limits = new RemoteLimits(remote);
 		this.resets = new RemoteResets(remote, availability);
 		this.blocks = new RemoteBlocks(remote);
+	}
+
+	get revision(): number {
+		return this.#availability.revision;
+	}
+
+	onRevision(listener: (revision: number) => void): () => void {
+		return this.#availability.onRevision(listener);
 	}
 
 	setAccountPolicies(config: AuthAccountPolicyConfig): void {
@@ -679,7 +720,8 @@ export class RemoteAuthStorageBackend implements AuthStorageBackend {
 
 /**
  * Drop the worker-side auth availability table of `storage` (a worker `AuthStorage`; any other
- * is left alone), so its next `keys.source`/`keys.keyless` reads main's current state.
+ * is left alone) and move its revision, so its next `keys.source`/`keys.keyless` reads main's
+ * current state.
  */
 export function invalidateRemoteAuthAvailability(storage: AuthStorage): void {
 	const keys = storage.keys;

@@ -379,14 +379,79 @@ function applyUpstreamRouting(model: Model<Api>, upstream: string): Model<Api> {
 	} as ModelSpec<Api>);
 }
 
-const kProviderModelIndex = Symbol("model-resolver.providerIndex");
-const kProviderExactIndex = Symbol("model-resolver.providerExactIndex");
-const kProviderSpellingIndex = Symbol("model-resolver.providerSpellingIndex");
-type ModelsWithProviderIndex = readonly Model<Api>[] & {
-	[kProviderModelIndex]?: Map<string, Model<Api> | null>;
-	[kProviderExactIndex]?: Map<string, Model<Api> | null>;
-	[kProviderSpellingIndex]?: Map<string, Model<Api> | null>;
-};
+/**
+ * Lookup indexes over one sequence of models, each a pure function of `elements`, built on first use.
+ * `elements` copies the model references the indexes describe. The copy never leaves this module, so
+ * nothing can write to it; it is not `Object.freeze`d because JSC reads a frozen array about ten times
+ * slower, and every reuse reads all of it.
+ */
+interface ModelIndexes {
+	readonly elements: readonly Model<Api>[];
+	providerModel?: Map<string, Model<Api> | null>;
+	providerExact?: Map<string, Model<Api> | null>;
+	providerSpelling?: Map<string, Model<Api> | null>;
+	wireRoute?: Map<string, Model<Api> | null>;
+	modelOrder?: Map<string, number>;
+}
+
+/** The indexes each array was last matched to. Never written onto the array: published arrays are frozen. */
+const modelIndexesByArray = new WeakMap<readonly Model<Api>[], ModelIndexes>();
+/** Most recently used first, so a fresh array of the same models (one per `getAvailable()`) reuses them. */
+let recentModelIndexes: WeakRef<ModelIndexes>[] = [];
+const MAX_RECENT_MODEL_INDEXES = 4;
+/** Arrays frozen by {@link freezeModelList}. */
+const frozenModelLists = new WeakSet<readonly Model<Api>[]>();
+
+/**
+ * Freezes the array `models` (not its elements) and records that it is frozen, so the resolver reuses the
+ * indexes it built for that array without comparing its elements again: a frozen array cannot change.
+ * `Object.isFrozen` cannot stand in for the record, because on an array it reads every element, and JSC reads
+ * a frozen array's elements tens of times slower than a plain array's.
+ */
+export function freezeModelList<T extends readonly Model<Api>[]>(models: T): T {
+	Object.freeze(models);
+	frozenModelLists.add(models);
+	return models;
+}
+
+function holdsElements(models: readonly Model<Api>[], elements: readonly Model<Api>[]): boolean {
+	if (models.length !== elements.length) return false;
+	for (let i = 0; i < models.length; i += 1) {
+		if (models[i] !== elements[i]) return false;
+	}
+	return true;
+}
+
+function findRecentModelIndexes(models: readonly Model<Api>[]): ModelIndexes | undefined {
+	for (const ref of recentModelIndexes) {
+		const recent = ref.deref();
+		if (recent !== undefined && holdsElements(models, recent.elements)) return recent;
+	}
+	return undefined;
+}
+
+/**
+ * The indexes over the models `models` holds now. An array matches indexes by its elements, compared on
+ * every call (O(n) pointer compares), so an array written to after it was indexed never answers from the
+ * indexes built for its old elements. An array frozen by {@link freezeModelList} is matched once.
+ */
+function modelIndexes(models: readonly Model<Api>[]): ModelIndexes {
+	let indexes = modelIndexesByArray.get(models);
+	if (indexes !== undefined && frozenModelLists.has(models)) return indexes;
+	if (indexes === undefined || !holdsElements(models, indexes.elements)) {
+		indexes = findRecentModelIndexes(models) ?? { elements: models.slice() };
+		modelIndexesByArray.set(models, indexes);
+	}
+	if (recentModelIndexes[0]?.deref() !== indexes) {
+		const current = indexes;
+		const others = recentModelIndexes.filter(ref => {
+			const recent = ref.deref();
+			return recent !== undefined && recent !== current;
+		});
+		recentModelIndexes = [new WeakRef(current), ...others.slice(0, MAX_RECENT_MODEL_INDEXES - 1)];
+	}
+	return indexes;
+}
 
 /**
  * Collapse the dotted revision spelling aggregators use (`claude-fable-5.1`,
@@ -414,13 +479,9 @@ function buildProviderIndex(
 	return index;
 }
 
-function getProviderModelIndex(availableModels: readonly Model<Api>[]): Map<string, Model<Api> | null> {
-	const tagged = availableModels as ModelsWithProviderIndex;
-	const cached = tagged[kProviderModelIndex];
-	if (cached) return cached;
-	const index = buildProviderIndex(availableModels, id => id.toLowerCase());
-	tagged[kProviderModelIndex] = index;
-	return index;
+function getProviderModelIndex(indexes: ModelIndexes): Map<string, Model<Api> | null> {
+	indexes.providerModel ??= buildProviderIndex(indexes.elements, id => id.toLowerCase());
+	return indexes.providerModel;
 }
 
 /**
@@ -429,29 +490,16 @@ function getProviderModelIndex(availableModels: readonly Model<Api>[]): Map<stri
  * `MiMo-V2.6-Pro` beside the bundled `mimo-v2.6-pro`), which the
  * case-insensitive {@link getProviderModelIndex} marks ambiguous.
  */
-function getProviderExactIndex(availableModels: readonly Model<Api>[]): Map<string, Model<Api> | null> {
-	const tagged = availableModels as ModelsWithProviderIndex;
-	const cached = tagged[kProviderExactIndex];
-	if (cached) return cached;
-	const index = buildProviderIndex(availableModels, id => id);
-	tagged[kProviderExactIndex] = index;
-	return index;
+function getProviderExactIndex(indexes: ModelIndexes): Map<string, Model<Api> | null> {
+	indexes.providerExact ??= buildProviderIndex(indexes.elements, id => id);
+	return indexes.providerExact;
 }
 
 /** `provider\0revisionSpellingKey(id)` → model; the dot/dash-tolerant twin of {@link getProviderModelIndex}. */
-function getProviderSpellingIndex(availableModels: readonly Model<Api>[]): Map<string, Model<Api> | null> {
-	const tagged = availableModels as ModelsWithProviderIndex;
-	const cached = tagged[kProviderSpellingIndex];
-	if (cached) return cached;
-	const index = buildProviderIndex(availableModels, revisionSpellingKey);
-	tagged[kProviderSpellingIndex] = index;
-	return index;
+function getProviderSpellingIndex(indexes: ModelIndexes): Map<string, Model<Api> | null> {
+	indexes.providerSpelling ??= buildProviderIndex(indexes.elements, revisionSpellingKey);
+	return indexes.providerSpelling;
 }
-
-const kProviderWireRouteIndex = Symbol("model-resolver.wireRouteIndex");
-type ModelsWithWireRouteIndex = readonly Model<Api>[] & {
-	[kProviderWireRouteIndex]?: Map<string, Model<Api> | null>;
-};
 
 /**
  * Reverse index over collapsed models' `thinking.effortRouting`:
@@ -461,12 +509,10 @@ type ModelsWithWireRouteIndex = readonly Model<Api>[] & {
  * (two logical models routing to one uid) map to the `null` sentinel and
  * resolve to nothing, exactly like the exact-id index.
  */
-function getProviderWireRouteIndex(availableModels: readonly Model<Api>[]): Map<string, Model<Api> | null> {
-	const tagged = availableModels as ModelsWithWireRouteIndex;
-	const cached = tagged[kProviderWireRouteIndex];
-	if (cached) return cached;
+function getProviderWireRouteIndex(indexes: ModelIndexes): Map<string, Model<Api> | null> {
+	if (indexes.wireRoute) return indexes.wireRoute;
 	const index = new Map<string, Model<Api> | null>();
-	for (const m of availableModels) {
+	for (const m of indexes.elements) {
 		const routing = m.thinking?.effortRouting;
 		if (routing === undefined) continue;
 		const providerKey = m.provider.toLowerCase();
@@ -482,7 +528,7 @@ function getProviderWireRouteIndex(availableModels: readonly Model<Api>[]): Map<
 			}
 		}
 	}
-	tagged[kProviderWireRouteIndex] = index;
+	indexes.wireRoute = index;
 	return index;
 }
 
@@ -498,12 +544,13 @@ export function resolveProviderModelReference(
 		return undefined;
 	}
 
-	const exactCase = getProviderExactIndex(availableModels).get(`${normalizedProvider}\u0000${trimmedModelId}`);
+	const indexes = modelIndexes(availableModels);
+	const exactCase = getProviderExactIndex(indexes).get(`${normalizedProvider}\u0000${trimmedModelId}`);
 	if (exactCase) {
 		return exactCase;
 	}
 
-	const index = getProviderModelIndex(availableModels);
+	const index = getProviderModelIndex(indexes);
 	const exact = index.get(`${normalizedProvider}\u0000${normalizedModelId}`);
 	if (exact === null) {
 		return undefined; // ambiguous
@@ -530,7 +577,7 @@ export function resolveProviderModelReference(
 	// per-effort wire ids the live model routes to, so a raw upstream uid still
 	// selects its logical model. The exact lookup above keeps a live raw model
 	// winning over the collapsed carrier.
-	const routed = getProviderWireRouteIndex(availableModels).get(`${normalizedProvider}\u0000${normalizedModelId}`);
+	const routed = getProviderWireRouteIndex(indexes).get(`${normalizedProvider}\u0000${normalizedModelId}`);
 	if (routed) {
 		return routed;
 	}
@@ -545,7 +592,7 @@ export function resolveProviderModelReference(
 	// provider, keeps the selector from falling through to the exact-bare-id
 	// phase, where the dotted form is verbatim an aggregator id (OpenRouter's
 	// `anthropic/claude-fable-5.1`) and would silently re-bind the request.
-	const spelled = getProviderSpellingIndex(availableModels).get(
+	const spelled = getProviderSpellingIndex(indexes).get(
 		`${normalizedProvider}\u0000${revisionSpellingKey(normalizedModelId)}`,
 	);
 	if (spelled) {
@@ -600,21 +647,14 @@ type CliModelRegistry = Pick<ModelRegistry, "getAll" | "getAvailable"> & Partial
 type InitialModelRegistry = Pick<ModelRegistry, "getAvailable" | "find" | "hasConcreteAuth">;
 type RestorableModelRegistry = Pick<ModelRegistry, "getAvailable" | "find" | "getApiKey" | "hasConcreteAuth">;
 
-const kModelOrderIndex = Symbol("model-resolver.modelOrderIndex");
-type ModelsWithOrderIndex = readonly Model<Api>[] & {
-	[kModelOrderIndex]?: Map<string, number>;
-};
-
-/** `provider/id` → last position in `availableModels`; cached on the array like the provider indexes. */
-function getModelOrderIndex(availableModels: readonly Model<Api>[]): Map<string, number> {
-	const tagged = availableModels as ModelsWithOrderIndex;
-	const cached = tagged[kModelOrderIndex];
-	if (cached) return cached;
+/** `provider/id` → last position in the models; held with the provider indexes. */
+function getModelOrderIndex(indexes: ModelIndexes): Map<string, number> {
+	if (indexes.modelOrder) return indexes.modelOrder;
 	const index = new Map<string, number>();
-	for (let i = 0; i < availableModels.length; i += 1) {
-		index.set(formatModelString(availableModels[i]), i);
+	for (let i = 0; i < indexes.elements.length; i += 1) {
+		index.set(formatModelString(indexes.elements[i]), i);
 	}
-	tagged[kModelOrderIndex] = index;
+	indexes.modelOrder = index;
 	return index;
 }
 
@@ -646,7 +686,7 @@ function buildPreferenceContext(
 	}
 	const providerPriorityRank = buildModelProviderPriorityRank(preferences?.providerOrder);
 	const deprioritizedProviders = new Set(preferences?.deprioritizeProviders ?? []);
-	const modelOrder = getModelOrderIndex(availableModels);
+	const modelOrder = getModelOrderIndex(modelIndexes(availableModels));
 
 	return {
 		modelUsageRank,

@@ -1,5 +1,6 @@
 import * as AIError from "./error";
 import type { AssistantMessage } from "./types";
+import { rateLimitForCaller as rateLimitReturned } from "./utils/rate-limit-for-caller";
 import {
 	extractProviderRetryHint,
 	getHeadersFromError,
@@ -83,7 +84,7 @@ export interface OneshotRetryOptions {
 	 * {@link StreamOptions.retryRateLimits}, and the caller's own list decides
 	 * what happens next.
 	 */
-	retryRateLimits?: boolean;
+	retryRateLimits?: boolean | (() => boolean);
 	/** Observability hook. Fires immediately before sleeping. */
 	onRetry?: (info: OneshotRetryInfo) => void;
 }
@@ -204,7 +205,7 @@ export async function retryTransientCompletion(
 		const lastAttempt = attempt >= maxAttempts;
 		// A caller that can send the request to another model takes the rate limit
 		// after one attempt: its own list, not this loop, owns the wait.
-		const rateLimitForCaller = options?.retryRateLimits === false && errorStatus === 429;
+		const rateLimitForCaller = rateLimitReturned(options?.retryRateLimits, errorStatus);
 		if (lastAttempt || rateLimitForCaller || !isRetryableOneshotFailure(errorId, errorStatus, errorMessage)) {
 			if (thrown !== undefined) throw thrown;
 			return message as AssistantMessage;

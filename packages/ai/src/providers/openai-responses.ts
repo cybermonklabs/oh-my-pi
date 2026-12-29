@@ -49,6 +49,7 @@ import {
 import { OpenAIHttpError, postOpenAIStream } from "../utils/openai-http";
 import { notifyProviderResponse } from "../utils/provider-response";
 import { getProxyForUrl } from "../utils/proxy";
+import { rateLimitForCaller } from "../utils/rate-limit-for-caller";
 import { toolNamesByWire } from "../utils/tool-names";
 import { isOpenAIResponsesProgressEvent } from "../utils/websocket";
 import { wrapFetchForRequestCompression } from "../utils/request-compression";
@@ -1593,7 +1594,7 @@ const streamOpenAIResponsesOnce = (
 						!requestSignal.aborted &&
 						!abortTracker.wasCallerAbort() &&
 						transientStreamRetryAttempt < OPENAI_RESPONSES_MAX_TRANSIENT_STREAM_RETRIES &&
-						!(options?.retryRateLimits === false && AIError.status(streamFailure) === 429) &&
+						!rateLimitForCaller(options?.retryRateLimits, AIError.status(streamFailure)) &&
 						isRetryableOpenAIResponsesStreamFailure(streamFailure);
 					if (!canRetry) {
 						forwardAttemptEvents();

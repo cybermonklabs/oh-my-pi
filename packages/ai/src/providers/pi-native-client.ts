@@ -36,6 +36,7 @@ import {
 	iterateWithIdleTimeout,
 } from "../utils/idle-iterator";
 import { notifyProviderResponse } from "../utils/provider-response";
+import { resolveRetryRateLimits } from "../utils/rate-limit-for-caller";
 
 /**
  * Fields that must not cross the wire — either non-serializable (functions,
@@ -71,7 +72,8 @@ function buildWireOptions(options: SimpleStreamOptions | undefined): Record<stri
 	for (const [k, v] of Object.entries(options)) {
 		if (v === undefined) continue;
 		if (NON_WIRE_KEYS.has(k as keyof SimpleStreamOptions)) continue;
-		wire[k] = v;
+		// A function cannot cross the wire: the request carries its answer at send time.
+		wire[k] = k === "retryRateLimits" ? resolveRetryRateLimits(options.retryRateLimits) : v;
 	}
 	return wire;
 }
