@@ -27,6 +27,22 @@ describe("the shared reader of a provider response body", () => {
 		expect(responseErrorCode({ error: { code: "cyber_policy" }, code: "server_error" })).toBe("cyber_policy");
 	});
 
+	// The body's own `cyber_policy` code is a refusal beside an error object with another code: a Codex stream error
+	// built from such a frame stays a refusal, so the provider's recovery never sends the request again.
+	it("keeps the body's own cyber_policy code a refusal beside an error object with another code", () => {
+		const frame = {
+			type: "response.failed",
+			error: "Request rejected.",
+			code: "cyber_policy",
+			response: { error: { code: "server_error", message: "Request rejected." } },
+		};
+		expect(responseErrorCode(frame)).toBe("cyber_policy");
+		expect(responseErrorCode({ error: { code: "server_error" }, code: "cyber_policy" })).toBe("cyber_policy");
+		expect(isCyberPolicyRefusal(createCodexProviderStreamError(frame))).toBe(true);
+		// Control: another flat code keeps the error object's code.
+		expect(responseErrorCode({ ...frame, code: "bad_request" })).toBe("server_error");
+	});
+
 	it("counts a failed reply as a failure when it carries no code", () => {
 		expect(responseFailure({ id: "resp", status: "failed", error: { message: "flagged" } })).toEqual({
 			code: undefined,

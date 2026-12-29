@@ -1,7 +1,10 @@
 import { describe, expect, it } from "bun:test";
+import * as AIError from "@oh-my-pi/pi-ai/error";
+import { isCyberPolicyRefusal } from "@oh-my-pi/pi-ai/error";
 import { addModelCallGuard } from "@oh-my-pi/pi-ai/model-call-guard";
 import { type OpenAIResponsesOptions, streamOpenAIResponses } from "@oh-my-pi/pi-ai/providers/openai-responses";
-import type { AssistantMessageEvent, Context, FetchImpl, Model } from "@oh-my-pi/pi-ai/types";
+import { throwOpenAIResponsesEventError } from "@oh-my-pi/pi-ai/providers/openai-shared";
+import type { AssistantMessage, AssistantMessageEvent, Context, FetchImpl, Model } from "@oh-my-pi/pi-ai/types";
 import { postOpenAIStream } from "@oh-my-pi/pi-ai/utils/openai-http";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { type ResponsesWireEvent, sse, textEvents, toolEvents } from "./fixtures/openai-responses-server";
@@ -379,5 +382,112 @@ describe("OpenAI Responses transient stream retry", () => {
 			expect(result.stopReason).toBe("stop");
 			expect(bodies.slice(sent).map(body => body.previous_response_id)).toEqual([previousId, previousId]);
 		}
+	});
+});
+
+// A failed event can name OpenAI's refusal by its own flat `code`, beside a `response.error` whose message reads as a
+// transient outage. No retry cures a refusal: the request is sent once, the error keeps the refusal's code, and a 429
+// or 5xx status the in-band reader recognizes stays the error's status.
+describe("an OpenAI Responses refusal named by the failed event's own code", () => {
+	const outage = { code: "server_error", message: "Service temporarily unavailable." };
+	const refusal = { code: "cyber_policy", error: "boom" };
+	const failed = (error: unknown, flat: Record<string, unknown> = {}) => ({
+		type: "response.failed",
+		...flat,
+		response: { id: "resp_failed", status: "failed", error },
+	});
+
+	for (const [label, event, attempts, status] of [
+		["is not retried", failed(outage, refusal), 1, undefined],
+		["keeps a reported 503", failed({ ...outage, status: 503 }, refusal), 1, 503],
+		[
+			"keeps the 503 of a double-wrapped outage error",
+			failed({ error: { ...outage, status: 503 } }, refusal),
+			1,
+			503,
+		],
+		["keeps a numeric 429 code", failed({ code: 429, message: outage.message }, refusal), 1, 429],
+		[
+			"keeps the 429 of a refusal named on response.error",
+			failed({ code: "cyber_policy", message: "Request rejected.", status: 429 }),
+			1,
+			429,
+		],
+		[
+			"keeps the 429 a rate_limit_error implies in an error event",
+			{ type: "error", code: "cyber_policy", error: { code: "rate_limit_error", message: "Rate limit reached." } },
+			1,
+			429,
+		],
+		[
+			"keeps the 503 an overloaded_error implies in an error event",
+			{ type: "error", code: "cyber_policy", error: { code: "overloaded_error", message: "Overloaded." } },
+			1,
+			503,
+		],
+		[
+			"keeps the 429 a flat rate_limit_error implies when the message is the refusal",
+			{
+				type: "error",
+				code: "rate_limit_error",
+				message: "This content was flagged for possible cybersecurity risk.",
+			},
+			1,
+			429,
+		],
+		[
+			"keeps the 503 a flat overloaded_error implies when the message is the refusal",
+			{
+				type: "error",
+				code: "overloaded_error",
+				message: "This content was flagged for possible cybersecurity risk.",
+			},
+			1,
+			503,
+		],
+		[
+			"keeps the 429 a nested rate_limit_error type implies past the refusal code",
+			{ type: "error", code: "cyber_policy", error: { type: "rate_limit_error", message: "Rate limit reached." } },
+			1,
+			429,
+		],
+		[
+			"retries the outage beside a plain-text error without the refusal (control)",
+			failed(outage, { error: "boom" }),
+			2,
+		],
+		["retries the outage alone (control)", failed(outage), 2],
+	] as Array<[string, Record<string, unknown>, number, number?]>) {
+		it(label, async () => {
+			const { fetch, bodies } = scriptedFetch(
+				() => sse([event as ResponsesWireEvent]),
+				() => text("recovered", "resp_recovered"),
+			);
+			const { result } = await run(fetch);
+
+			expect(bodies).toHaveLength(attempts);
+			expect(result.stopReason).toBe(attempts === 2 ? "stop" : "error");
+			if (status !== undefined) expect(result.errorStatus).toBe(status);
+		});
+	}
+
+	it("keeps the refusal's code on the error the failed event throws", () => {
+		const thrownBy = (event: unknown): unknown => {
+			try {
+				throwOpenAIResponsesEventError(
+					event as Parameters<typeof throwOpenAIResponsesEventError>[0],
+					{} as AssistantMessage,
+					"openai",
+				);
+			} catch (error) {
+				return error;
+			}
+			throw new Error("no error thrown");
+		};
+		const thrown = thrownBy(failed(outage, refusal));
+
+		expect((thrown as { code?: string }).code).toBe("cyber_policy");
+		expect(isCyberPolicyRefusal(thrown)).toBe(true);
+		expect(AIError.retriable(AIError.classify(thrown))).toBe(false);
 	});
 });

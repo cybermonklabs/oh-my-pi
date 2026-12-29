@@ -105,8 +105,13 @@ export function responseFailure(body: unknown): ResponseFailure | undefined {
 	// does. Both messages are read, so a refusal sentence in either still wins over that code.
 	const coded = errors.find(isRecord);
 	const messages = [isRecord(error) ? error.message : (error ?? parsed.message), coded?.message];
-	const refused = messages.some(message => typeof message === "string" && isCyberPolicyRefusal(message));
-	const code = refused ? "cyber_policy" : (usableCode(coded?.code) ?? usableCode(parsed.code));
+	// The body's own code names the refusal too, beside an error object with another code (a Responses event's flat
+	// `code: "cyber_policy"` beside its `response.error`): a refusal is `cyber_policy` whatever other code the body names.
+	const flatCode = usableCode(parsed.code);
+	const refused =
+		messages.some(message => typeof message === "string" && isCyberPolicyRefusal(message)) ||
+		(flatCode !== undefined && isCyberPolicyRefusal({ code: flatCode }));
+	const code = refused ? "cyber_policy" : (usableCode(coded?.code) ?? flatCode);
 	const failed = parsed.status === "failed" || error !== undefined;
 	return failed || code ? { code } : undefined;
 }

@@ -5255,7 +5255,13 @@ export function throwOpenAIResponsesEventError(
 			? statusDetails.error
 			: undefined;
 	const details = isRecord(response?.incomplete_details) ? response.incomplete_details : undefined;
-	const inBand = details ? undefined : AIError.createInBandProviderError({ ...response, error });
+	// The in-band reading reads `response.error` alone, so a refusal the event names outside it (its own flat `code`,
+	// read above) would be retried as that error's code when its message reads transient. The code read from the whole
+	// envelope goes with the frame: the refusal is one here too, and the status still comes from the frame's fields.
+	const refused = AIError.isCyberPolicyRefusal({ code });
+	const inBand = details
+		? undefined
+		: AIError.createInBandProviderError({ ...response, error }, refused ? code : undefined);
 	if (inBand) throw inBand;
 	const message = error
 		? `${error.code || "unknown"}: ${error.message || "no message"}`
