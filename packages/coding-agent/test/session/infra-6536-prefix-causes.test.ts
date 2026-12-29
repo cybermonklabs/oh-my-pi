@@ -2088,13 +2088,14 @@ describe("an extension's before_agent_start system prompt at every kind of run s
 		await Bun.write(dir.join("models.yml"), gatewayModelsYml());
 		let sessionRef: AgentSession | undefined;
 		let disposedInStep4 = false;
-		let healthCalls = 0;
+		let promptSettled = false;
 		const { requests } = await runProcess(
 			dir,
 			undefined,
 			async session => {
 				sessionRef = session;
 				await session.prompt("task");
+				promptSettled = true;
 				await session.refreshBaseSystemPrompt();
 				expect(await session.retry()).toBe(true);
 				await session.waitForIdle();
@@ -2109,9 +2110,9 @@ describe("an extension's before_agent_start system prompt at every kind of run s
 				},
 				setupAuth: authStorage => {
 					vi.spyOn(authStorage.health, "model").mockImplementation(async () => {
-						healthCalls++;
-						// First call is prompt()'s usage check; second call is retry()'s step 4 check inside #admitModelCall.
-						if (healthCalls === 2 && sessionRef && !disposedInStep4) {
+						// The prompt reads usage before its run and again in its route choice. The session is disposed at
+						// the retry's first read, before its request goes out.
+						if (promptSettled && sessionRef && !disposedInStep4) {
 							disposedInStep4 = true;
 							sessionRef.beginDispose();
 						}

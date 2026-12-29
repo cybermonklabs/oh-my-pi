@@ -559,6 +559,13 @@ export interface DispatchHold {
 	onDispatch?: () => void;
 	/** Observe the exact body handed to the sender for this dispatch, not nested requests. */
 	onWireRequest?: WireRequestObserver;
+	/**
+	 * Set on a hold whose probe ({@link isClosed}) must be read in the synchronous step that puts the request on the
+	 * wire, after every payload hook (`onPayload`) and every await: a coding-agent session's check that the request
+	 * still carries the conversation the session publishes. A transport that cannot read the probe there refuses the
+	 * request instead of sending it.
+	 */
+	requiresWireRead?: true;
 }
 
 export type WireRequestObserver = (

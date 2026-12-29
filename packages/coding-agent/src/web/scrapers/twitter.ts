@@ -1,6 +1,9 @@
 import { prompt } from "@oh-my-pi/pi-utils";
+import type { ModelRegistry } from "../../config/model-registry";
 import { settings } from "../../config/settings";
 import xReadPrompt from "../../prompts/system/x-read.md" with { type: "text" };
+import { noConversation, type SendTicket } from "../../session/provider-send";
+import { StaleRequestError } from "../../session/session-request-census";
 import { ToolAbortError } from "../../tools/tool-errors";
 import { SEARCH_HARD_TIMEOUT_MS } from "../search/providers/utils";
 import {
@@ -13,6 +16,9 @@ import {
 import { parseXUrl, type XProfileTab, type XTarget } from "../x";
 import type { RenderResult, SpecialHandler } from "./types";
 import { buildResult } from "./types";
+
+/** The X reader's request ticket: it carries the X URL the read tool was given, no conversation text. */
+const TICKET = noConversation("x-reader");
 
 /** Search operators narrowing `from:<handle>` to what each profile tab shows. */
 const PROFILE_TAB_FILTERS: Record<XProfileTab, string> = {
@@ -57,7 +63,20 @@ function unavailable(url: string, fetchedAt: string, reason: string): RenderResu
  * scraping. Needs `xai-oauth` or `xai` credentials; tries the models of
  * {@link xaiModelChain} in order until one answers.
  */
-export const handleTwitter: SpecialHandler = async (url, timeout, signal, _storage, modelRegistry) => {
+export const handleTwitter: SpecialHandler = (url, timeout, signal, _storage, modelRegistry) =>
+	readX(url, timeout, signal, modelRegistry, TICKET);
+
+/**
+ * {@link handleTwitter} with the ticket its requests go out with: the X reader's no-conversation ticket, or one a test
+ * passes. A refused ticket ends the read with its refusal; the next model would be refused too.
+ */
+export async function readX(
+	url: string,
+	timeout: number,
+	signal: AbortSignal | undefined,
+	modelRegistry: ModelRegistry | undefined,
+	ticket: SendTicket,
+): Promise<RenderResult | null> {
 	const target = parseXUrl(url);
 	if (!target) return null;
 	const fetchedAt = new Date().toISOString();
@@ -102,6 +121,7 @@ export const handleTwitter: SpecialHandler = async (url, timeout, signal, _stora
 					max_turns: XAI_SEARCH_MAX_TURNS,
 					reasoning: { effort: XAI_SEARCH_REASONING_EFFORT },
 				},
+				ticket,
 			);
 			const content = parseXAIAnswer(response);
 			if (!content) {
@@ -119,8 +139,9 @@ export const handleTwitter: SpecialHandler = async (url, timeout, signal, _stora
 			});
 		} catch (error) {
 			if (signal?.aborted) throw new ToolAbortError();
+			if (error instanceof StaleRequestError) throw error;
 			failures.push(`${model.provider}/${model.id}: ${error instanceof Error ? error.message : String(error)}`);
 		}
 	}
 	return unavailable(url, fetchedAt, `Grok's X tools failed for ${url}: ${failures.join("; ")}`);
-};
+}

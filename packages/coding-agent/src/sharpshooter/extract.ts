@@ -1,7 +1,7 @@
 import { type } from "@oh-my-pi/omptype";
 import { errorDisplayText } from "@oh-my-pi/pi-ai/error";
-import { type AgentMessage, agentPauseGate } from "@oh-my-pi/pi-agent-core";
-import { completeSimple, Effort, type Model, retryTransientCompletion } from "@oh-my-pi/pi-ai";
+import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
+import { Effort, type Model, retryTransientCompletion } from "@oh-my-pi/pi-ai";
 import { clampThinkingLevelForModel } from "@oh-my-pi/pi-catalog/model-thinking";
 import { getSegmenter } from "@oh-my-pi/pi-tui";
 import { logger, prompt } from "@oh-my-pi/pi-utils";
@@ -11,6 +11,8 @@ import type { Settings } from "../config/settings";
 import extractInputTemplate from "../prompts/memories/sharpshooter-extract-input.md" with { type: "text" };
 import extractSystemTemplate from "../prompts/memories/sharpshooter-extract-system.md" with { type: "text" };
 import type { AgentSession } from "../session/agent-session";
+import type { SessionSend } from "../session/provider-send";
+import { StaleRequestError } from "../session/session-request-census";
 import { customMessageContentText } from "../session/checkpoint-entries";
 import { appendSharpshooterDelta } from "./queue";
 import type { SharpshooterDelta, SharpshooterDeltaKind, SharpshooterDeltaSource, SharpshooterFriction } from "./types";
@@ -112,7 +114,7 @@ function cleanEnvelopeContext(text: string, maxChars: number): string | undefine
 
 /** Build the extraction prompt and its bounded referent context from a transcript snapshot. */
 export function buildSharpshooterEnvelope(
-	messages: AgentMessage[],
+	messages: readonly AgentMessage[],
 	current?: AgentMessage,
 ): SharpshooterEnvelope | undefined {
 	// The triggering message may not be in `messages` yet (message_start fires
@@ -183,32 +185,46 @@ export async function resolveSharpshooterModel(
 	return fallback;
 }
 
-/** Start best-effort extraction for one committed user prompt without blocking the caller. */
-export function maybeStartSharpshooterExtraction(options: {
+interface ExtractionOptions {
 	session: AgentSession;
 	settings: Settings;
 	modelRegistry: ModelRegistry;
 	agentDir: string;
-	/** The just-committed user message; falls back to the transcript's latest user message. */
-	message?: AgentMessage;
-}): void {
+	/** The just-committed user message: the prompt the extraction reads. */
+	message: AgentMessage;
+}
+
+/**
+ * Start best-effort extraction for one committed user prompt without blocking the caller. The prompt is gated first
+ * (no slash command, at least `sharpshooter.minPromptLength` characters); the conversation around it comes from the
+ * request builder ({@link runSharpshooterExtraction}).
+ */
+export function maybeStartSharpshooterExtraction(options: ExtractionOptions): void {
 	try {
-		const { session } = options;
+		const { session, settings, message } = options;
 		if (session.isDisposed || (session as ExtractionHost)[kExtractionInFlight]) return;
-		const envelope = buildSharpshooterEnvelope(session.messages, options.message);
-		if (!envelope) return;
-		const trimmedPrompt = envelope.prompt.trim();
-		if (trimmedPrompt.startsWith("/")) return;
+		if (message.role !== "user") return;
+		const trimmedPrompt = visibleMessageText(message).trim();
+		if (!trimmedPrompt || trimmedPrompt.startsWith("/")) return;
 		// Count user-perceived characters, not UTF-16 units: `.length` reports 2 for "👍".
-		const minLength = Math.max(MIN_PROMPT_LENGTH_FLOOR, cfgSharpshooterMinPromptLength.get(options.settings));
+		const minLength = Math.max(MIN_PROMPT_LENGTH_FLOOR, cfgSharpshooterMinPromptLength.get(settings));
 		let characters = 0;
 		for (const _grapheme of getSegmenter().segment(trimmedPrompt)) {
 			if (++characters >= minLength) break;
 		}
 		if (characters < minLength) return;
 
-		const run = runSharpshooterExtraction(options, envelope)
+		const run = session
+			.sendFromCommitted("sharpshooter-extraction", request => runSharpshooterExtraction(options, request))
 			.catch(error => {
+				// Refused as stale after the one rebuild: nothing was sent, and the user hears the cause.
+				if (error instanceof StaleRequestError) {
+					session.emitNotice(
+						"warning",
+						`The sharpshooter extraction was not sent: ${error.message}`,
+						"sharpshooter",
+					);
+				}
 				logger.debug("Sharpshooter extraction failed", {
 					error: String(error),
 					providerSessionId: session.sessionId,
@@ -223,23 +239,24 @@ export function maybeStartSharpshooterExtraction(options: {
 	}
 }
 
-async function runSharpshooterExtraction(
-	options: {
-		session: AgentSession;
-		settings: Settings;
-		modelRegistry: ModelRegistry;
-		agentDir: string;
-	},
-	envelope: SharpshooterEnvelope,
-): Promise<void> {
+/**
+ * One extraction of `request`, the request builder's build of the conversation: the envelope's referents come from its
+ * messages, never from a history a committed transition left behind, and the request goes out through the session's
+ * sender under its ticket.
+ */
+async function runSharpshooterExtraction(options: ExtractionOptions, request: SessionSend): Promise<void> {
 	const { session, settings, modelRegistry, agentDir } = options;
+	const envelope = buildSharpshooterEnvelope(request.messages, options.message);
+	if (!envelope) return;
+
 	const model = await resolveSharpshooterModel(settings, modelRegistry);
 	if (!model || session.isDisposed) return;
 
 	const input = prompt.render(extractInputTemplate, { ...envelope });
+	// The session's sender holds the request under `/pause` and ends the wait when the session is disposed.
 	const response = await retryTransientCompletion(
 		() =>
-			completeSimple(
+			request.completeImpl(
 				model,
 				{
 					systemPrompt: [prompt.render(extractSystemTemplate)],
@@ -252,12 +269,6 @@ async function runSharpshooterExtraction(
 					maxTokens: 2048,
 					reasoning: clampThinkingLevelForModel(model, Effort.Low),
 					toolChoice: "required",
-					// Extraction runs beside the agent loop, so `/pause` holds it
-					// here. It has no signal to end the wait, so a session disposed
-					// while it was held fails the request instead of paying for it.
-					beforeDispatch: agentPauseGate.dispatchHold(undefined, () => {
-						if (session.isDisposed) throw new Error("Session disposed before sharpshooter extraction was sent.");
-					}),
 				},
 			),
 		{ provider: model.provider },

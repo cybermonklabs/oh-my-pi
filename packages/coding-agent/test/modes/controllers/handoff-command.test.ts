@@ -11,6 +11,7 @@ import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionMaintenance } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { MaintenanceBusyError, type ManualPass } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
+import { FailuresAfterCommit } from "@oh-my-pi/pi-coding-agent/session/failures-after-commit";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { getThemeByName, setThemeInstance } from "@oh-my-pi/pi-tui/theme";
 import type { CompactionQueuedMessage, InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
@@ -130,7 +131,11 @@ describe("/handoff command", () => {
 			signal: undefined,
 			releaseOwner: "terminal",
 		});
-		expect(ctx.session.handoff).toHaveBeenCalledWith("focus on tests", { origin: "outside", pass });
+		expect(ctx.session.handoff).toHaveBeenCalledWith("focus on tests", {
+			origin: "outside",
+			pass,
+			failuresAfterCommit: expect.any(FailuresAfterCommit),
+		});
 		expect(pass.release).toHaveBeenCalledTimes(1);
 		expect(ctx.releaseCompactionQueue).toHaveBeenCalledTimes(1);
 	});

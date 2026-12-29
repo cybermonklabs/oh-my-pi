@@ -1,4 +1,3 @@
-import type { StreamFn } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessageEventStream } from "@oh-my-pi/pi-ai";
 import { logger } from "@oh-my-pi/pi-utils";
 import type { Settings } from "../config/settings";
@@ -126,23 +125,6 @@ export class CostGate implements CostGateApi {
 		);
 		return stream;
 	}
-}
-
-/**
- * Wraps a stream function so each request passes the gate current when it is
- * sent, and adds its cost to that gate. Wrap the function that sends one
- * provider attempt (inside concurrency slots and retry loops), so a request
- * that waited for a slot or retries is checked when it actually goes out.
- */
-export function guardStreamFn(streamFn: StreamFn, currentGate: () => CostGateApi | undefined): StreamFn {
-	return (model, context, options) => {
-		const gate = currentGate();
-		if (!gate) return streamFn(model, context, options);
-		const refusal = gate.check();
-		if (refusal) return Promise.reject(new CostCapError(refusal));
-		const stream = streamFn(model, context, options);
-		return stream instanceof Promise ? stream.then(sent => gate.meter(sent)) : gate.meter(stream);
-	};
 }
 
 /** The session journal a side request's cost is written to, as a `model_usage` entry of the session that asked. */

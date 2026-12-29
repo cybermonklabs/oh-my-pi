@@ -369,7 +369,9 @@ export async function withAuth<T>(
 	attempt: (key: string) => Promise<T>,
 	opts?: { isAuthError?: (error: unknown) => boolean; signal?: AbortSignal; missingKeyMessage?: string },
 ): Promise<T> {
-	const isAuthError = opts?.isAuthError ?? isAuthRetryableError;
+	// A dispatch hold's refusal sent nothing, and no other key sends it again.
+	const authCheck = opts?.isAuthError ?? isAuthRetryableError;
+	const isAuthError = (error: unknown): boolean => !AIError.isDispatchRefusal(error) && authCheck(error);
 	const missingKey = (): Error => new AIError.MissingApiKeyError(undefined, opts?.missingKeyMessage);
 
 	if (!isApiKeyResolver(key)) {

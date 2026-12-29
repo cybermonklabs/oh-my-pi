@@ -9,6 +9,7 @@ import { deterministicUuid } from "../../utils/deterministic-id";
 import {
 	type AuthGatewayRouteOptions,
 	buildGatewayApiKeyResolver,
+	gatewayModelFetch,
 	gatewayRequestLogFields,
 	mirrorRequestAbort,
 	resolveGatewayApiKey,
@@ -71,7 +72,7 @@ function videoOptions(bootOpts: AuthGatewayRouteOptions, resolved: ResolvedVideo
 			"video",
 			peer,
 		),
-		fetch: bootOpts.fetch,
+		fetch: gatewayModelFetch(bootOpts, resolved.model),
 		signal: resolved.controller.signal,
 	};
 }
@@ -156,7 +157,7 @@ export async function handleVideoSubmit(
 	try {
 		const job = await submitVideo(model, parsed.request, {
 			apiKey: buildGatewayApiKeyResolver(bootOpts, model, sessionId, apiKey, controller.signal, "video", peer),
-			fetch: bootOpts.fetch,
+			fetch: gatewayModelFetch(bootOpts, model),
 			signal: controller.signal,
 		});
 		const gatewayId = videoServer.encodeGatewayJobId({

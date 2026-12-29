@@ -1504,7 +1504,8 @@ export class Agent {
 		{
 			model = this.#state.model,
 			systemPrompt = this.#state.systemPrompt,
-		}: { model?: Model; systemPrompt?: string[] } = {},
+			ticket,
+		}: { model?: Model; systemPrompt?: string[]; ticket?: object } = {},
 	): Promise<Context> {
 		if (!model) throw new Error("No active model on agent");
 		const tools = this.normalizeNativeTools(model);
@@ -1514,7 +1515,11 @@ export class Agent {
 		// transform too, so a request-size clamp in it measures them.
 		context = this.#sentToolDefinitions.withInactiveTools(context);
 		if (this.#transformProviderContext) {
-			context = await this.#transformProviderContext(context, model, SIDE_REQUEST);
+			context = await this.#transformProviderContext(
+				context,
+				model,
+				ticket ? { ...SIDE_REQUEST, ticket } : SIDE_REQUEST,
+			);
 		}
 		context = this.#sentToolDefinitions.withInactiveTools(context);
 		const sent = this.encodeDialectHistory(context.messages, model);
@@ -3980,10 +3985,11 @@ export class Agent {
 			options?.dequeued?.onClaimed?.();
 			// A request a superseded run left unanswered is not this run's.
 			this.#unansweredRequest = undefined;
+			const streamFn = this.streamFn;
 			const stream = executingRun.run({ agent: this, ordinal: runOrdinal }, () =>
 				messages
-					? agentLoop(messages, context, config, loopSignal, this.streamFn)
-					: agentLoopContinue(context, config, loopSignal, this.streamFn),
+					? agentLoop(messages, context, config, loopSignal, streamFn)
+					: agentLoopContinue(context, config, loopSignal, streamFn),
 			);
 
 			for await (let event of stream) {

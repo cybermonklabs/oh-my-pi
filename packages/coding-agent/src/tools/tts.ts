@@ -5,7 +5,7 @@ import { type } from "@oh-my-pi/omptype";
 import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import type { Model } from "@oh-my-pi/pi-ai";
 import { MissingApiKeyError, ProviderHttpError } from "@oh-my-pi/pi-ai/error";
-import { DEFAULT_XAI_VOICE_ID, synthesizeSpeech, XAI_MAX_TEXT_LENGTH } from "@oh-my-pi/pi-ai/speech";
+import { DEFAULT_XAI_VOICE_ID, XAI_MAX_TEXT_LENGTH } from "@oh-my-pi/pi-ai/speech";
 import { prompt } from "@oh-my-pi/pi-utils";
 import { assertNotHeldOpen } from "@oh-my-pi/pi-utils/held-file";
 import type { ModelRegistry } from "../config/model-registry";
@@ -20,8 +20,8 @@ import { encodeWav } from "../tts/wav";
 import { RefusalWalk } from "@oh-my-pi/pi-ai/refusal-walk";
 import { formatPathRelativeToCwd, resolveToCwd } from "./path-utils";
 
-import { pauseHeldFetch } from "./pause-held-fetch";
 import { cfgTtsLocalSpeed, cfgTtsLocalVoice } from "../tts/settings";
+import { noConversation, sendSpeech } from "../session/provider-send";
 
 // Built-in voices per xAI Tier-1 docs (2026-05-16). xAI also accepts custom voice IDs,
 // so the schema does NOT enum-restrict voice_id; this constant only drives the description.
@@ -106,7 +106,7 @@ async function synthesizeCloud(
 	signal: AbortSignal | undefined,
 ): Promise<AgentToolResult<TtsToolDetails, TtsSchemaType>> {
 	const sessionId = ctx.sessionManager.getSessionId();
-	const result = await synthesizeSpeech(
+	const result = await sendSpeech(
 		model,
 		{
 			text: params.text,
@@ -120,9 +120,10 @@ async function synthesizeCloud(
 			apiKey: ctx.modelRegistry.resolver(model, sessionId),
 			// The synthesis request waits out `/pause`, like every other request, and reads the
 			// model-call guards again as it goes out.
-			fetch: pauseHeldFetch(ctx.fetch ?? fetch, model),
+			fetch: ctx.fetch ?? fetch,
 			signal,
 		},
+		noConversation("tts-tool"),
 	);
 	// Overwriting a live SQLite database or `-shm` destroys it (issue #15586).
 	assertNotHeldOpen(outputPath);

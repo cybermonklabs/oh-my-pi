@@ -2463,6 +2463,13 @@ export interface ProviderConfig {
 	api?: Api;
 	/** Custom streaming function for non-built-in APIs. */
 	streamSimple?: (model: Model<Api>, context: Context, options?: SimpleStreamOptions) => AssistantMessageEventStream;
+	/**
+	 * `streamSimple` reads the request's dispatch hold (`options.beforeDispatch`) in the synchronous step that sends
+	 * the request, after every payload hook and every await (pi-ai's `dispatchWhenOpen`, or the fetch it is given). Without
+	 * it, the last read is the one pi-ai makes in the step that calls `streamSimple`: a hold that refuses there calls
+	 * it zero times.
+	 */
+	readsDispatchHoldAtWire?: boolean;
 	/** Custom headers to include in requests. */
 	headers?: Record<string, string>;
 	/** If true, adds Authorization: Bearer header with the resolved API key. */
