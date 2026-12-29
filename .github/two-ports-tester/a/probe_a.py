@@ -658,7 +658,14 @@ def case_r3():
         one_r3(attempt)
 
 
-def one_r3(attempt):
+def case_r3c():
+    """The control of r3's instrument: Answerer answers QUESTION with its turn's text alone (no write). The automatic
+    answer must reach Asker once on every tree; if it does not, r3 cannot see an automatic answer at all."""
+    for attempt in range(2):
+        one_r3(attempt, silent=True)
+
+
+def one_r3(attempt, silent=False):
     st = {"ready": None, "asked": None, "write_at": None, "wake_at": None, "linked": None, "fillers": 0,
           "asker": [], "last_change": None, "write_result": None, "t0": None}
     holder = {}
@@ -687,6 +694,9 @@ def one_r3(attempt):
             if name == "write":
                 st["write_result"] = text
                 st["wake_at"] = time.time()
+                return Reply("WAKE-TEXT-R3")
+            if silent:
+                st["write_at"] = st["wake_at"] = time.time()
                 return Reply("WAKE-TEXT-R3")
             link_and_fill()
             st["write_at"] = time.time()
@@ -718,12 +728,14 @@ def one_r3(attempt):
             return Reply(calls=[("bash", {"command": "sleep 4; echo LINGER"})])
         return Reply(calls=[("wait", {})])
 
-    model = Model(scripted(script), f"r3-{attempt}")
-    home = Home(f"r3-{attempt}", model.url, {})
+    tag = f"r3{'c' if silent else ''}-{attempt}"
+    model = Model(scripted(script), tag)
+    home = Home(tag, model.url, {})
     holder["home"] = home
     res = run_main(home, "SCENARIO:R3", 240)
     final = st["asker"][-1]["counts"] if st["asker"] else {}
-    rows.add("r3 answer by the asker's journal name while its binding scan runs", attempt=attempt, linked=st["linked"],
+    rows.add("r3c control: no explicit answer, the turn's text only" if silent else
+             "r3 answer by the asker's journal name while its binding scan runs", attempt=attempt, linked=st["linked"],
              fillers=st["fillers"], fill_seconds=st.get("fill_seconds"),
              answers=final.get("ANSWER-R3"), automatic_answers=final.get("WAKE-TEXT-R3"),
              answers_in_tool_results=final.get("ANSWER-R3@tool"), automatic_in_tool_results=final.get("WAKE-TEXT-R3@tool"),
@@ -731,7 +743,7 @@ def one_r3(attempt):
              wake_turn_end_after_write_s=round(st["wake_at"] - st["write_at"], 3) if st["wake_at"] and st["write_at"] else None,
              asker_timeline=[{**a, "t": round(a["t"] - (st["write_at"] or a["t"]), 3)} for a in st["asker"]],
              requests=len(model.log), **res)
-    home.keep(f"r3-{attempt}")
+    home.keep(tag)
 
 
 def case_r4():
