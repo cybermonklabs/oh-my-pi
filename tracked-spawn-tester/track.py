@@ -289,12 +289,12 @@ def limit_cases():
     for r in range(ROUNDS):
         g = f"low-{r}"
         loop = lambda n, body: f"for i in $(seq {n}); do {body} & done; wait; echo ended"
-        add(f"{g}-many", loop(200, '/bin/sh -c "echo $i > m$i"'), group=g, truth=False, timeout=120)
-        add(f"{g}-held", loop(200, '/bin/sh -c "/bin/sleep 0.5; echo $i > m$i"'), group=g, truth=False, timeout=120)
-        add(f"{g}-pipes", loop(80, '/bin/sh -c "echo $i > m$i; echo t" | /bin/sh -c "/bin/cat > b$i"'), group=g, truth=False, timeout=120)
-        add(f"{g}-python", loop(60, '/usr/bin/python3 -I -c "open(\'m$i\',\'w\').write(\'x\')"'), group=g, truth=False, timeout=120)
+        add(f"{g}-many", loop(200, '/bin/sh -c "echo $i > m$i"'), group=g, truth=False, timeout=40)
+        add(f"{g}-held", loop(200, '/bin/sh -c "/bin/sleep 0.5; echo $i > m$i"'), group=g, truth=False, timeout=40)
+        add(f"{g}-pipes", loop(80, '/bin/sh -c "echo $i > m$i; echo t" | /bin/sh -c "/bin/cat > b$i"'), group=g, truth=False, timeout=40)
+        add(f"{g}-python", loop(60, '/usr/bin/python3 -I -c "open(\'m$i\',\'w\').write(\'x\')"'), group=g, truth=False, timeout=40)
         for s in range(4):
-            add(f"low-sub-{r}-{s}", loop(100, '/bin/sh -c "/bin/sleep 0.3; echo $i > m$i"'), group=f"low-subs-{r}-{s}", truth=False, timeout=120)
+            add(f"low-sub-{r}-{s}", loop(100, '/bin/sh -c "/bin/sleep 0.3; echo $i > m$i"'), group=f"low-subs-{r}-{s}", truth=False, timeout=40)
         groups[f"low-subs-{r}"] = [{"task": [f"low-subs-{r}-{s}" for s in range(4)]}]
     add("low-after", "/bin/sh -c 'echo x > made'; echo status $?", {}, group="low-after")
 
@@ -682,7 +682,12 @@ try:
         for r in range(ROUNDS):
             for g in (f"low-{r}", f"low-subs-{r}"):
                 t0 = time.monotonic()
-                prompt(g, 700)
+                try:
+                    prompt(g, 200)
+                except TimeoutError as error:
+                    state(f"stuck in {g}")
+                    out("error", error=f"stuck in {g}: {error!r}"[:1500])
+                    raise
                 out("round", group=g, seconds=round(time.monotonic() - t0, 2))
         state("after the many", settle=10)
         prompt("low-after")
