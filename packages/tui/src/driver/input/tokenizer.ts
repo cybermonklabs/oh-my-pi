@@ -65,8 +65,8 @@ export interface TokenizerOptions {
 const ESC = "\x1b";
 /** Enter as the kitty keyboard protocol reports a plain press of it. */
 const KITTY_ENTER = /^\x1b\[13(?:;1(?::1)?)?u$/;
-/** A read that is one control key, not text or the line break of a paste. */
-const LONE_CONTROL = /^[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]$/;
+/** A control key; a tab or a line break is text of a paste. */
+const CONTROL_KEY = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/;
 const PASTE_START = "\x1b[200~";
 const PASTE_END = "\x1b[201~";
 
@@ -731,21 +731,19 @@ export class InputTokenizer {
 
 	/** Returns whether the read was taken by burst handling. */
 	#feedBurst(data: string): boolean {
-		// Ctrl+C right behind an unmarked paste is that key.
-		if (this.#gathering && LONE_CONTROL.test(data)) {
-			this.#releaseBurst();
-			return false;
-		}
 		const escape = data.indexOf(ESC);
-		if (escape >= 0) {
-			if (this.#gathers(this.#burst + data.slice(0, escape))) {
-				this.#burst += data.slice(0, escape);
-				this.#releaseBurst();
-				this.#append(data.slice(escape));
-				return true;
-			}
+		// An escape sequence ends an unmarked paste, and so does a key such as Ctrl+C right behind it.
+		let end = escape < 0 ? data.length : escape;
+		while (end > 0 && CONTROL_KEY.test(data[end - 1]!)) end--;
+		if (end < data.length && this.#gathers(this.#burst + data.slice(0, end))) {
+			this.#burst += data.slice(0, end);
+			this.#releaseBurst();
+			this.#append(data.slice(end));
+			return true;
+		}
+		if (escape >= 0 || (this.unmarkedRest !== undefined && end < data.length)) {
 			if (this.#burst === "") return false;
-			// An escape sequence is no part of a paste: the held keys and this read go on as one batch.
+			// Such a key is no part of a paste: the held keys and this read go on as one batch.
 			this.#cancelBurst?.();
 			this.#cancelBurst = null;
 			const held = this.#burst;

@@ -231,13 +231,35 @@ describe("ProcessTerminalInput lifecycle", () => {
 			it.each([
 				["up", "\x1b[A"],
 				["ctrl+c", "\x03"],
-			])("starts behind a typed line and ends before %s", (id, key) => {
-				const h = begin();
-				h.feed("typed\r");
-				h.clock.advance(20);
-				h.feed("one\rtwo\rth", "ree", key);
-				expect(typed(h)).toBe(`typed\none\ntwo\nthree${key}`);
-				expect(h.ids().slice(-2)).toEqual(["paste", id]);
+				["ctrl+d", "\x04"],
+				["escape", "\x1b"],
+			])("starts behind a typed line and ends before %s, whatever shares its read", (id, key) => {
+				for (const last of [["ree", key], [`ree${key}`], [`ree${key}${DA1}`]]) {
+					const h = begin();
+					h.feed("typed\r");
+					h.clock.advance(20);
+					h.feed("one\rtwo\rth", ...last);
+					turn(h);
+					expect(typed(h)).toBe(`typed\none\ntwo\nthree${key}`);
+					expect(h.ids().slice(-2)).toEqual(["paste", id]);
+				}
+			});
+
+			it.each(["one\r", "one\rtwo\r"])("reads ctrl+c behind %j as that key", text => {
+				for (const isLoopStalled of [() => false, () => true]) {
+					for (const reads of [[text, "\x03"], [`${text}\x03`], [`${text}\x03${DA1}`]]) {
+						const h = begin({ isLoopStalled });
+						h.feed(...reads);
+						turn(h);
+						expect(typed(h)).toBe(`${text.replaceAll("\r", "\n")}\x03`);
+						expect(h.ids().at(-1)).toBe("ctrl+c");
+					}
+				}
+			});
+
+			it("is not sent by an Enter right behind it, whatever shares its read", () => {
+				for (const last of [["ee", "\r"], ["ee\r"], [`ee\r${DA1}`]])
+					expect(start(["one\rtwo\rthr", ...last])).toBe("one\ntwo\nthree\n");
 			});
 
 			it("reaches the editor when nothing answers, also on a loop that is late every time", () => {
