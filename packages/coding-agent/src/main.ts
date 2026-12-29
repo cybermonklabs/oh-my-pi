@@ -887,7 +887,7 @@ async function runInteractiveMode(
 			show[notify.kind].call(mode, notify.message);
 		}
 
-		if (offersStartupWorktree) await mode.maybeAutoCreateWorktree();
+		const askedForWorktree = offersStartupWorktree && (await mode.maybeAutoCreateWorktree());
 
 		if (foreignConfigTools.length > 0) {
 			try {
@@ -896,8 +896,11 @@ async function runInteractiveMode(
 				mode.showWarning(`Could not offer to keep inherited config: ${errorMessage(error)}`);
 			}
 		}
-		// What was typed before the questions stays in the editor, for the user to send.
-		if (asksFirst) mode.composer.setDisableSubmit(false, false);
+		// What was typed before a question stays in the editor, for the user to send.
+		if (asksFirst) {
+			const asked = setupScenes.length > 0 || foreignConfigTools.length > 0 || askedForWorktree;
+			mode.composer.setDisableSubmit(false, !asked);
+		}
 
 		// `omp join <link>` dispatches like a typed `/join`, keeping collab guards and errors in one place.
 		if (joinLink !== undefined) {
