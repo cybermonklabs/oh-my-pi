@@ -1,0 +1,102 @@
+[
+ {
+  "name": "terminal tests, as committed",
+  "dir": "packages/tui",
+  "file": "test/terminal-settle-output.test.ts",
+  "show": [
+   "does not wait for the frame that a resize holds back"
+  ]
+ },
+ {
+  "name": "transcript rebuild, as committed",
+  "file": "test/session-focus-transcript-rebuild.test.ts",
+  "show": [
+   "opened from its newest compaction"
+  ]
+ },
+ {
+  "name": "focus controller, as committed",
+  "file": "test/session-focus-controller.test.ts"
+ },
+ {
+  "name": "focus view, as committed",
+  "file": "test/thread/focus-view.test.ts"
+ },
+ {
+  "name": "handoff test of the app, as committed",
+  "file": "test/interactive-mode-handoff.test.ts"
+ },
+ {
+  "name": "the held frame is not written before the second wait",
+  "dir": "packages/tui",
+  "file": "test/terminal-settle-output.test.ts",
+  "edits": [
+   [
+    "packages/tui/src/host.ts",
+    "\t\t\t\t\t\tdriver.finishDeferredFrame();\n",
+    ""
+   ]
+  ],
+  "expect": [
+   "does not wait for the frame that a resize holds back"
+  ]
+ },
+ {
+  "name": "the resize still settles after the held frame was written",
+  "dir": "packages/tui",
+  "file": "test/terminal-settle-output.test.ts",
+  "edits": [
+   [
+    "packages/tui/src/driver/output/writer.ts",
+    "\t\tconst resizing = this.#resize;\n\t\tresizing?.cancel?.();\n\t\tthis.#resize = undefined;\n\t\tthis.#deferred = undefined;\n\t\tthis.#paintDeferred(",
+    "\t\tconst resizing = this.#resize;\n\t\tthis.#deferred = undefined;\n\t\tthis.#paintDeferred("
+   ]
+  ],
+  "expect": [
+   "resize"
+  ]
+ },
+ {
+  "name": "the held frame is written and kept",
+  "dir": "packages/tui",
+  "file": "test/terminal-settle-output.test.ts",
+  "edits": [
+   [
+    "packages/tui/src/driver/output/writer.ts",
+    "\t\tthis.#resize = undefined;\n\t\tthis.#deferred = undefined;\n\t\tthis.#paintDeferred(",
+    "\t\tthis.#resize = undefined;\n\t\tthis.#paintDeferred("
+   ]
+  ],
+  "expect": [
+   "resize"
+  ]
+ },
+ {
+  "name": "the newest entry is read from the entries again",
+  "file": "test/session-focus-transcript-rebuild.test.ts",
+  "edits": [
+   [
+    "packages/coding-agent/src/modes/controllers/session-focus-controller.ts",
+    "target.sessionManager.getLeafId();",
+    "target.sessionManager.getEntries().at(-1)?.id ?? null;"
+   ]
+  ],
+  "expect": [
+   "opened from its newest compaction"
+  ]
+ },
+ {
+  "name": "entries behind the divider are not counted as shown",
+  "file": "test/session-focus-transcript-rebuild.test.ts",
+  "edits": [
+   [
+    "packages/coding-agent/src/modes/controllers/session-focus-controller.ts",
+    "\t\t\t\t\tif (message) recordReplayed(message);\n",
+    ""
+   ]
+  ],
+  "expect": [
+   "does not draw below the divider"
+  ]
+ }
+]

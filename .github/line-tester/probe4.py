@@ -267,6 +267,73 @@ def case_start():
         t.stop()
 
 
+def case_start_suspend():
+    """Ctrl+Z while the terminal still reads the history that a start with --continue writes; then fg"""
+    t = Term("suspend", {})
+    t.stored()
+    t.start()
+    t.rate.write_text(str(SLOW))
+    t.omp()
+    try:
+        t.wait("the first rows", lambda: re.search(r"row-\d+-\d+", t.screen()), 120)
+        time.sleep(1)
+        before = t.passed()
+        pressed = t.keys("C-z")
+        t.wait("omp to stop", lambda: (t.pid() or (0, ""))[1].startswith("T"), 200, 0.02)
+        held, got = round(time.time() - pressed, 2), t.passed() - before
+        t.rate.write_text("0")
+        t.wait("the shell", lambda: "SHELL-READY>" in "\n".join(t.composer()[-3:]), 60)
+        t.keys("echo IN-THE-SHELL-$((40+2))", literal=True)
+        t.keys("Enter")
+        t.wait("the shell's answer", lambda: "IN-THE-SHELL-42" in t.screen(), 20)
+        shell_screen = [x for x in t.screen().splitlines() if x.strip()][:6]
+        t.keys("fg", literal=True)
+        t.keys("Enter")
+        t.wait("the transcript again", lambda: f"row-{TURNS - 1}-{ROWS - 1}" in t.screen(), 60)
+        t.quiet()
+        row("Ctrl+Z during the history of a start", held=held, bytes_read_while_held=got, first_lines_of_the_shell_screen=shell_screen, **t.counted())
+    except RuntimeError as e:
+        row("Ctrl+Z during the history of a start", error=str(e)[:900])
+    finally:
+        t.stop()
+
+
+def case_start_resize():
+    """a start with --continue, then a resize and Ctrl+G in one go, at 25 moments of the start: the frame with the
+    transcript may be the one that the resize holds back"""
+    tries = []
+    for k in range(25):
+        after = round(0.06 * k, 2)
+        t = Term(f"startresize{k}", {})
+        try:
+            t.stored()
+            t.start()
+            t.rate.write_text(str(SLOW))
+            t.omp()
+            time.sleep(0.3)
+            base = t.passed()
+            t.wait("omp's first bytes", lambda: t.passed() > base, 60, 0.004)
+            time.sleep(after)
+            before = t.passed()
+            pressed = time.time()
+            t.tmux("resize-window", "-x", "90", "-y", "32", ";", "send-keys", "C-g")
+            one = {"after": after, "read_when_pressed": before - base}
+            try:
+                t.wait("an editor", lambda: t.editors(), 45, 0.02)
+                one["held"] = round(float(t.editors()[0][1]) - pressed, 2)
+                one["read_while_held"] = t.passed() - before
+            except RuntimeError:
+                one["held"] = "no editor in 45 s"
+            tries.append(one)
+        except RuntimeError as e:
+            tries.append({"after": after, "error": str(e)[:300]})
+        finally:
+            t.stop()
+    held = [x["held"] for x in tries if isinstance(x.get("held"), float)]
+    row("a resize and Ctrl+G during a start", tries=len(tries), with_an_editor=len(held), longest=max(held, default="UNKNOWN"),
+        over_3_s=sum(h > 3 for h in held), each=tries)
+
+
 def case_resize():
     """a resize followed at once by Ctrl+G, at a slow and at an unlimited terminal"""
     for label, rate in (("slow terminal", SLOW), ("terminal at full speed", 0)):
@@ -331,16 +398,12 @@ def case_xterm():
                          env=env, cwd=t.work, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
     xdo = lambda *a: subprocess.run(["xdotool", *a], env={**os.environ, "DISPLAY": ":99"}, capture_output=True, text=True)
     try:
-        t.wait("bytes for xterm", lambda: t.passed() > 100000, 60)
-        s = time.time()
-        t.quiet()
-        size = t.passed()
+        t.wait("xterm's window", lambda: xdo("search", "--class", "xterm").stdout.split(), 30)
         win = xdo("search", "--class", "xterm").stdout.split()
         xdo("windowfocus", win[0])
-        n = len(t.editors())
-        xdo("key", "ctrl+t")
-        time.sleep(0.7)
-        read = t.passed() - size
+        n, size = len(t.editors()), 0
+        t.wait("bytes for xterm", lambda: t.passed() > 30000, 60, 0.01)
+        read = t.passed()
         pressed = time.time()
         xdo("key", "ctrl+g")
         t.wait("an editor in xterm", lambda: len(t.editors()) > n, 120, 0.02)
@@ -353,10 +416,10 @@ def case_xterm():
         t.wait("vim to end", lambda: t.editors("end"), 30)
         t.quiet()
         subprocess.run(["import", "-window", "root", str(RES / f"xterm-{VARIANT}-after.png")], env={**os.environ, "DISPLAY": ":99"})
-        row("xterm +j, Ctrl+G during a history redraw", held=held, history_bytes=size, read_when_pressed=read, read_when_the_editor_started=got,
+        row("xterm +j, Ctrl+G during the history of a start", held=held, history_bytes=t.passed(), read_when_pressed=read, read_when_the_editor_started=got,
             editors=len(t.editors()) - n)
     except (RuntimeError, IndexError) as e:
-        row("xterm +j, Ctrl+G during a history redraw", error=str(e)[:900])
+        row("xterm +j, Ctrl+G during the history of a start", error=str(e)[:900])
     finally:
         p = t.pid()
         if p:
@@ -367,7 +430,7 @@ def case_xterm():
 def main():
     (RES / "logs").mkdir(parents=True, exist_ok=True)
     only = os.environ.get("LT_CASES")
-    for fn in (case_history_redraw, case_start, case_resize, case_image_paste, case_xterm):
+    for fn in (case_history_redraw, case_start, case_start_suspend, case_start_resize, case_resize, case_image_paste, case_xterm):
         if only and fn.__name__ not in only.split(","):
             continue
         say(f"\n== {fn.__name__}: {fn.__doc__}")
@@ -384,4 +447,5 @@ def main():
     sys.exit(0 if rows else 1)
 
 
-main()
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,104 @@
+[
+ {
+  "name": "listed wire ids, as committed",
+  "dir": "packages/catalog",
+  "file": "test/listed-wire-ids.test.ts",
+  "show": [
+   "listed alias is the endpoint"
+  ]
+ },
+ {
+  "name": "model discovery, as committed",
+  "file": "test/model-discovery.test.ts",
+  "show": [
+   "decisions judge bare"
+  ]
+ },
+ {
+  "name": "the target is sent again (listed-wire-ids.test.ts)",
+  "dir": "packages/catalog",
+  "file": "test/listed-wire-ids.test.ts",
+  "edits": [
+   [
+    "packages/catalog/src/discovery/own-prefix.ts",
+    "(this.roster ? this.#rowListings.get(row.id) : undefined)",
+    "(this.roster ? aliasTarget : undefined)"
+   ]
+  ],
+  "expect": [
+   "alias"
+  ]
+ },
+ {
+  "name": "the target is sent again (model-discovery.test.ts)",
+  "file": "test/model-discovery.test.ts",
+  "edits": [
+   [
+    "packages/catalog/src/discovery/own-prefix.ts",
+    "(this.roster ? this.#rowListings.get(row.id) : undefined)",
+    "(this.roster ? aliasTarget : undefined)"
+   ]
+  ],
+  "expect": [
+   "decisions judge bare"
+  ]
+ },
+ {
+  "name": "such an alias is not offered (listed-wire-ids.test.ts)",
+  "dir": "packages/catalog",
+  "file": "test/listed-wire-ids.test.ts",
+  "edits": [
+   [
+    "packages/catalog/src/discovery/own-prefix.ts",
+    "(this.roster ? this.#rowListings.get(row.id) : undefined)",
+    "undefined"
+   ]
+  ],
+  "expect": [
+   "alias"
+  ]
+ },
+ {
+  "name": "such an alias is not offered (model-discovery.test.ts)",
+  "file": "test/model-discovery.test.ts",
+  "edits": [
+   [
+    "packages/catalog/src/discovery/own-prefix.ts",
+    "(this.roster ? this.#rowListings.get(row.id) : undefined)",
+    "undefined"
+   ]
+  ],
+  "expect": [
+   "decisions judge bare"
+  ]
+ },
+ {
+  "name": "the listed id everywhere, also outside a roster (listed-wire-ids.test.ts)",
+  "dir": "packages/catalog",
+  "file": "test/listed-wire-ids.test.ts",
+  "edits": [
+   [
+    "packages/catalog/src/discovery/own-prefix.ts",
+    "(this.roster ? this.#rowListings.get(row.id) : undefined)",
+    "this.#rowListings.get(row.id)"
+   ]
+  ],
+  "expect": [
+   "alias"
+  ]
+ },
+ {
+  "name": "the listed id everywhere, also outside a roster (model-discovery.test.ts)",
+  "file": "test/model-discovery.test.ts",
+  "edits": [
+   [
+    "packages/catalog/src/discovery/own-prefix.ts",
+    "(this.roster ? this.#rowListings.get(row.id) : undefined)",
+    "this.#rowListings.get(row.id)"
+   ]
+  ],
+  "expect": [
+   "decisions judge bare"
+  ]
+ }
+]
