@@ -113,7 +113,7 @@ describe("a session that could not be left", () => {
 				return Object.assign(
 					refusing,
 					reserveWrapped(client, connection => ({
-						unsafe: (query, values) => (refusing.refusal ? refusing : connection).unsafe(query, values),
+						unsafe: (query, values) => refusing.unsafe(query, values, connection),
 					})),
 				);
 			},
@@ -487,7 +487,6 @@ describe("a session that could not be left", () => {
 		);
 	}
 
-	// The rollback clears the failure that names the refused entry, and this session has no stored file to append it to.
 	it("stores an entry the disk refused just before a switch that was rolled back", async () => {
 		const left = await stored(undefined, undefined, {
 			refusedFrom: "the first entry after a load that owes a whole write",

@@ -483,7 +483,7 @@ const JOURNAL_STORES: Array<{ name: string; missing: boolean; open(dir: TempDir)
 						return Object.assign(
 							refusing,
 							reserveWrapped(client, connection => ({
-								unsafe: (query, values) => (refusing.refusal ? refusing : connection).unsafe(query, values),
+								unsafe: (query, values) => refusing.unsafe(query, values, connection),
 							})),
 						);
 					},

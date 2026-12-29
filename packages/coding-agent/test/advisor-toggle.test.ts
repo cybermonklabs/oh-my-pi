@@ -556,8 +556,8 @@ describe("AgentSession advisor toggle", () => {
 			name: "a session switch fails before reset",
 			arrange: () => {
 				const setSessionFile = sessionManager.setSessionFile.bind(sessionManager);
-				vi.spyOn(sessionManager, "setSessionFile").mockImplementation(async file => {
-					await setSessionFile(file);
+				vi.spyOn(sessionManager, "setSessionFile").mockImplementation(async (file, options) => {
+					await setSessionFile(file, options);
 					throw new Error("switch failed before advisor reset");
 				});
 			},

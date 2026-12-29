@@ -8081,16 +8081,23 @@ export class SessionManager {
 	 * Entries of the session left that wait for a key-indexed store to load
 	 * its file are written to it first; when that load fails, the switch
 	 * rejects with the failure and changes nothing.
+	 *
+	 * `onLeave` must stay synchronous with target adoption: a rollback snapshot
+	 * taken before the final drain misses outgoing writes, and one taken
+	 * after adoption holds the target instead.
 	 */
 	async setSessionFile(
 		sessionFile: string,
-		options?: { claim?: { waitMs?: number; onWait?: (holder: SessionClaimHolder) => void } },
+		options?: {
+			claim?: { waitMs?: number; onWait?: (holder: SessionClaimHolder) => void };
+			onLeave?: () => void;
+		},
 	): Promise<void> {
 		if (this.#exclusiveStop) await this.#refuseSwitchAfterStop(this.#exclusiveStop);
 		this.#refuseSwitchWhileHeld();
 		const previousSessionFile = this.#sessionFile;
 		const leftMark = this.#leftSessionsMark;
-		const switched: { left?: { id: string; file: string } } = {};
+		const switched: { left?: { id: string; file: string }; onLeave?: () => void } = { onLeave: options?.onLeave };
 		await this.#setSessionFileClaiming(sessionFile, options?.claim, switched);
 		const left = switched.left;
 		if (left && this.#sessionId !== left.id) this.#recordLeftSession(left.id, left.file);
@@ -8129,7 +8136,7 @@ export class SessionManager {
 	async #setSessionFileClaiming(
 		sessionFile: string,
 		claim: { waitMs?: number; onWait?: (holder: SessionClaimHolder) => void } | undefined,
-		switched: { left?: { id: string; file: string } },
+		switched: { left?: { id: string; file: string }; onLeave?: () => void },
 	): Promise<void> {
 		const storage = this.#storage;
 		if (!claim || !storage.acquireSessionClaim || !this.#persist) {
@@ -8366,7 +8373,7 @@ export class SessionManager {
 			 * {@link setSessionFile}): a write the drain runs, or a lease loss while the claim waited, can move the
 			 * session to a sibling, and that sibling is the session left.
 			 */
-			switched?: { left?: { id: string; file: string } };
+			switched?: { left?: { id: string; file: string }; onLeave?: () => void };
 			/**
 			 * {@link open}'s choice of workspace: the cwd of the header it probed, and the session dir and launch
 			 * cwd it chose from. A transcript replaced since records its own, which then chooses.
@@ -8546,6 +8553,7 @@ export class SessionManager {
 		} finally {
 			if (switching) this.#activeSwitch = undefined;
 		}
+		options?.switched?.onLeave?.();
 		// Only a target that loaded with a valid header clears the outgoing session's latched failure.
 		this.#clearDiskError();
 		this.#draftOnlySessionCleanupArmed = false;

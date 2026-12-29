@@ -133,6 +133,9 @@ export function installFullDisk(watches: (fpath: string) => boolean, full = true
 /** How the SQL seam fails: two refusals, and one write error that is not a refusal (42501). */
 export type SqlRefusal = "read-only" | "connection" | "permission";
 
+const SESSION_WRITE =
+	/^\s*(?:(?:INSERT|UPDATE|DELETE)\b|WITH size AS MATERIALIZED \(SELECT byte_len FROM \S+ WHERE .+? FOR UPDATE\), grown AS \(INSERT INTO \S+ \()/i;
+
 /**
  * SQLite behind the client interface the SQL store drives, failing as a PostgreSQL store behind a
  * pooler does while `refusal` is set: "read-only" refuses every write with 25006 (a pooled backend left
@@ -161,7 +164,7 @@ export class RefusingSqlClient implements SqlSessionStorageClient {
 		if (this.refusal === undefined) return false;
 		if (this.refusesPath && (sessionPath === undefined || !this.refusesPath(sessionPath))) return false;
 		if (this.refusal === "connection") return true;
-		return query === undefined || /^\s*(INSERT|UPDATE|DELETE)\b/i.test(query);
+		return query === undefined || SESSION_WRITE.test(query);
 	}
 
 	#error(): Error {
@@ -184,17 +187,21 @@ export class RefusingSqlClient implements SqlSessionStorageClient {
 		});
 	}
 
-	async unsafe(query: string, values?: unknown[]): Promise<SqlSessionStorageResult> {
+	async unsafe(
+		query: string,
+		values?: unknown[],
+		connection: SqlSessionStorageTransaction = this.#client,
+	): Promise<SqlSessionStorageResult> {
 		const sessionPath = values?.find(value => typeof value === "string" && value.endsWith(".jsonl")) as
 			| string
 			| undefined;
-		if (sessionPath !== undefined && /^\s*(INSERT|UPDATE|DELETE)\b/i.test(query)) {
+		if (sessionPath !== undefined && SESSION_WRITE.test(query)) {
 			this.writes.push(sessionPath);
 			for (const wake of this.#writeWaiters) wake();
 			this.#writeWaiters.clear();
 		}
 		if (this.#refuses(query, sessionPath)) throw this.#error();
-		return (await this.#client.unsafe(query, values)) as SqlSessionStorageResult;
+		return (await connection.unsafe(query, values)) as SqlSessionStorageResult;
 	}
 
 	/**

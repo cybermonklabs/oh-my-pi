@@ -22407,7 +22407,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			await this.#reconcileModeAfterTransition();
 			throw error;
 		}
-		const previousSessionState = this.sessionManager.captureState();
+		// Outgoing entries can still arrive until the loaded target is adopted.
+		let previousSessionState = this.sessionManager.captureState();
+		let leftSession = false;
 		const previousObfuscator = this.#obfuscator;
 		const bashTransition = this.#bash.beginSessionTransition();
 		// Only same-session reloads compare against the prior context to detect
@@ -22509,6 +22511,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 							host: holder.host,
 							pid: holder.pid,
 						}),
+				},
+				onLeave: () => {
+					previousSessionState = this.sessionManager.captureState();
+					leftSession = true;
 				},
 			});
 			this.#bash.markSessionTransition(bashTransition);
@@ -22802,10 +22808,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// The stop keeps the manager's entries, including turns appended during the switch.
 			// Its outgoing claim stays held until the stop releases the store's claims.
 			if (!(error instanceof SessionExclusiveStopError)) {
+				if (!leftSession) previousSessionState = this.sessionManager.captureState();
 				if (claimTaken) {
-					this.sessionManager.restoreSessionClaim(previousSessionClaim, previousSessionState.sessionFile);
+					if (!leftSession && previousSessionClaim?.sessionId !== previousSessionState.sessionId) {
+						// Recovery already owns the outgoing sibling; restoring the old claim would release that ownership.
+						this.sessionManager.commitSessionClaim(previousSessionClaim);
+					} else {
+						this.sessionManager.restoreSessionClaim(previousSessionClaim, previousSessionState.sessionFile);
+					}
 				}
-				this.sessionManager.restoreState(previousSessionState);
+				if (leftSession) this.sessionManager.restoreState(previousSessionState);
 			}
 			this.#secrets.restore(previousObfuscator);
 			this.#restoreSamplingOverrides();

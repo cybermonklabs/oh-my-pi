@@ -66,7 +66,7 @@ const STORES: Array<{ name: string; missing: boolean; make(dir: TempDir): Promis
 						return Object.assign(
 							refusing,
 							reserveWrapped(client, connection => ({
-								unsafe: (query, values) => (refusing.refusal ? refusing : connection).unsafe(query, values),
+								unsafe: (query, values) => refusing.unsafe(query, values, connection),
 							})),
 						);
 					},
