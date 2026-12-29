@@ -30,20 +30,16 @@ jobs:
       matrix:
         include:
           # What is typed or pasted while omp starts, and pasted file paths.
-          - { probe: typing, variant: final-typed, commit: a89bdccfbf2a9e4ed96b2703a496dd6232d86a5b, plan: "", cases: "typed" }
-          - { probe: typing, variant: final-asked, commit: a89bdccfbf2a9e4ed96b2703a496dd6232d86a5b, plan: "", cases: "asked" }
-          - { probe: typing, variant: final-asked2, commit: a89bdccfbf2a9e4ed96b2703a496dd6232d86a5b, plan: "", cases: "asked2" }
-          - { probe: typing, variant: final-pasted, commit: a89bdccfbf2a9e4ed96b2703a496dd6232d86a5b, plan: "", cases: "pasted" }
-          - { probe: typing, variant: final-huge, commit: a89bdccfbf2a9e4ed96b2703a496dd6232d86a5b, plan: "", cases: "huge" }
-          - { probe: typing, variant: final-edges, commit: a89bdccfbf2a9e4ed96b2703a496dd6232d86a5b, plan: "", cases: "edges" }
-          - { probe: typing, variant: final-sizes, commit: a89bdccfbf2a9e4ed96b2703a496dd6232d86a5b, plan: "", cases: "sizes" }
-          - { probe: typing, variant: final-direct, commit: a89bdccfbf2a9e4ed96b2703a496dd6232d86a5b, plan: "", cases: "direct" }
-          - { probe: typing, variant: before-edges, commit: 426285d1e5633b363c02bfada881ae26a045c83a, plan: "", cases: "edges" }
-          - { probe: typing, variant: before-sizes, commit: 426285d1e5633b363c02bfada881ae26a045c83a, plan: "", cases: "sizes" }
-          - { probe: typing, variant: before-direct, commit: 426285d1e5633b363c02bfada881ae26a045c83a, plan: "", cases: "direct" }
-          - { probe: typing, variant: published-edges, commit: a89bdccfbf2a9e4ed96b2703a496dd6232d86a5b, plan: "", cases: "edges" }
-          - { probe: typing, variant: published-sizes, commit: a89bdccfbf2a9e4ed96b2703a496dd6232d86a5b, plan: "", cases: "sizes" }
-          - { probe: typing, variant: published-direct, commit: a89bdccfbf2a9e4ed96b2703a496dd6232d86a5b, plan: "", cases: "direct" }
+          - { probe: jobs, variant: line, commit: d486e90d302f1aa917d045d30fcd4c1ba3a99b6c, plan: "", cases: "" }
+          - { probe: jobs, variant: published, commit: d486e90d302f1aa917d045d30fcd4c1ba3a99b6c, plan: "", cases: "" }
+          - { probe: view, variant: repaired-clock, commit: 69b806caa73055e14117323db58b5d9529a5e399, plan: "", cases: "clock" }
+          - { probe: view, variant: before-clock, commit: d486e90d302f1aa917d045d30fcd4c1ba3a99b6c, plan: "", cases: "clock" }
+          - { probe: view, variant: published-clock, commit: d486e90d302f1aa917d045d30fcd4c1ba3a99b6c, plan: "", cases: "clock" }
+          - { probe: view, variant: repaired-follows, commit: 69b806caa73055e14117323db58b5d9529a5e399, plan: "", cases: "follows" }
+          - { probe: view, variant: before-follows, commit: d486e90d302f1aa917d045d30fcd4c1ba3a99b6c, plan: "", cases: "follows" }
+          - { probe: view, variant: published-follows, commit: d486e90d302f1aa917d045d30fcd4c1ba3a99b6c, plan: "", cases: "follows" }
+          - { probe: race, variant: repaired, commit: 69b806caa73055e14117323db58b5d9529a5e399, plan: "", cases: "" }
+          - { probe: race, variant: before, commit: d486e90d302f1aa917d045d30fcd4c1ba3a99b6c, plan: "", cases: "" }
     runs-on: ubuntu-24.04
     timeout-minutes: 75
     env:
@@ -82,7 +78,7 @@ jobs:
           bash tool/.github/sami-checks/bun.sh chrome
           PUPPETEER_EXECUTABLE_PATH=$(sed -n 's/^PUPPETEER_EXECUTABLE_PATH=//p' "$GITHUB_ENV" | tail -n 1) bash tool/.github/line-tester/setup-browsers.sh
       - name: Terminals and an editor
-        if: matrix.probe == 'handoff' || matrix.probe == 'focus' || matrix.probe == 'race' || matrix.probe == 'typing'
+        if: matrix.probe == 'handoff' || matrix.probe == 'focus' || matrix.probe == 'race' || matrix.probe == 'typing' || matrix.probe == 'view' || matrix.probe == 'jobs'
         run: |
           sudo apt-get update -q > /dev/null
           sudo apt-get install -y -q tmux xterm xdotool vim imagemagick fonts-dejavu-core xvfb > "$RUNNER_TEMP/apt.log" 2>&1 || { tail -n 20 "$RUNNER_TEMP/apt.log"; exit 1; }
@@ -113,6 +109,11 @@ jobs:
         run: |
           export PATH="$HOME/.bun/bin:$PATH"
           python3 -I tool/.github/line-tester/probe10.py
+      - name: A subagent's view, a subagent's job
+        if: matrix.probe == 'view' || matrix.probe == 'jobs'
+        run: |
+          export PATH="$HOME/.bun/bin:$PATH"
+          python3 -I tool/.github/line-tester/probe_${{ matrix.probe }}.py
       - name: Workers that are closed while they start
         if: matrix.probe == 'workers'
         run: |
