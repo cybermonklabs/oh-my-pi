@@ -3,12 +3,8 @@
 //! On macOS `/dev/fd/N` duplicates the descriptor and shares its
 //! description, so a second description of an anonymous pipe's end cannot be
 //! opened. A FIFO can be opened as often as one likes: [`fifo_descriptions`]
-//! makes one in a private directory and opens it four times. Its name stays
-//! there while the [`FifoName`] it returns lives, so the feed can open it for
-//! writing again ([`FifoName::kick`]); dropping that removes the FIFO and
-//! the directory, and the pipe lives on only in its open file descriptions.
-//! A process that dies before then leaves the empty FIFO in its directory
-//! under the temporary directory.
+//! makes one in a private directory, opens it four times and removes it, so
+//! the pipe lives on only in those four open file descriptions.
 //!
 //! After `mkdtemp`, the directory is opened without following a symbolic
 //! link and checked to be ours with no access for anyone else, and each end
@@ -32,11 +28,11 @@ use std::{
 const NAME: &CStr = c"pipe";
 
 /// Four open file descriptions of a new FIFO: the shell's non-blocking
-/// read and write ones, then the externals' blocking read and write ones,
-/// all close-on-exec; and the FIFO's name in its directory (mode 0700,
-/// under `tmp`), which the [`FifoName`] removes, with the directory, when
-/// it is dropped. On a failure nothing stays behind.
-pub(crate) fn fifo_descriptions(tmp: &Path) -> io::Result<([fs::File; 4], FifoName)> {
+/// read and write ones, then the externals' blocking read and write ones.
+/// The FIFO and its directory (mode 0700, under `tmp`) are removed before
+/// this returns, whatever the outcome; the pipe lives on in its open
+/// descriptions, all close-on-exec.
+pub(crate) fn fifo_descriptions(tmp: &Path) -> io::Result<[fs::File; 4]> {
 	let template = CString::new(tmp.join("obash-pipe.XXXXXX").as_os_str().as_bytes())?;
 	let mut name = template.into_bytes_with_nul();
 	// SAFETY: `name` is a NUL-terminated template that `mkdtemp` fills in
@@ -46,63 +42,14 @@ pub(crate) fn fifo_descriptions(tmp: &Path) -> io::Result<([fs::File; 4], FifoNa
 	}
 	name.pop();
 	let dir_path = PathBuf::from(OsString::from_vec(name));
-	let dir = match private_dir(&dir_path) {
-		Ok(dir) => dir,
-		Err(e) => {
-			let _ = fs::remove_dir(&dir_path);
-			return Err(e);
-		},
-	};
-	match fifo_ends(&dir, &dir_path.join("pipe")) {
-		Ok((ends, made)) => Ok((ends, FifoName { dir, dir_path, made })),
-		Err(e) => {
-			remove(&dir, &dir_path);
-			Err(e)
-		},
-	}
-}
-
-/// The name of a FIFO [`fifo_descriptions`] made, in its private directory.
-/// Dropped, it removes the FIFO and the directory.
-pub(crate) struct FifoName {
-	/// The private directory, held open.
-	dir:      OwnedFd,
-	/// Its path, for its removal.
-	dir_path: PathBuf,
-	/// The FIFO made there (device and inode), which [`Self::kick`] checks.
-	made:     libc::stat,
-}
-
-impl FifoName {
-	/// Open the FIFO for writing and close it at once. With no other writer
-	/// left, XNU's `fifo_close` marks its read socket at end of file again
-	/// and wakes every reader asleep in it (`socantrcvmore`,
-	/// `bsd/miscfs/fifofs/fifo_vnops.c` 511-518 in xnu-12377.121.6); the
-	/// first of them to return takes the end of file, which `fifo_read` then
-	/// clears (359-366). The open takes the mark away first (`fifo_open`,
-	/// 242-253) and does not block; it would fail with `ENXIO` with no read
-	/// description left (268-273), which cannot be while the feed's drain
-	/// holds one.
-	///
-	/// # Errors
-	///
-	/// When the FIFO cannot be opened, or what opens is not the FIFO made.
-	pub(crate) fn kick(&self) -> io::Result<()> {
-		open_end(&self.dir, &self.made, libc::O_WRONLY).map(drop)
-	}
-}
-
-impl Drop for FifoName {
-	fn drop(&mut self) {
-		remove(&self.dir, &self.dir_path);
-	}
-}
-
-/// Remove the FIFO from the directory `dir` and the directory at `dir_path`.
-fn remove(dir: &OwnedFd, dir_path: &Path) {
-	// SAFETY: a descriptor we own and a NUL-terminated name.
-	unsafe { libc::unlinkat(dir.as_raw_fd(), NAME.as_ptr(), 0) };
-	let _ = fs::remove_dir(dir_path);
+	let opened = private_dir(&dir_path).and_then(|dir| {
+		let ends = fifo_ends(&dir, &dir_path.join("pipe"));
+		// SAFETY: a descriptor we own and a NUL-terminated name.
+		unsafe { libc::unlinkat(dir.as_raw_fd(), NAME.as_ptr(), 0) };
+		ends
+	});
+	let _ = fs::remove_dir(&dir_path);
+	opened
 }
 
 /// The directory at `path`, opened without following a symbolic link and
@@ -134,15 +81,23 @@ fn private_dir(path: &Path) -> io::Result<OwnedFd> {
 }
 
 /// The four ends of a FIFO made at `path`, whose directory is `dir`: each
-/// opened through `dir` and checked to be that FIFO ([`open_end`]); and
-/// the FIFO's status as made.
-fn fifo_ends(dir: &OwnedFd, path: &Path) -> io::Result<([fs::File; 4], libc::stat)> {
+/// opened through `dir` and checked to be that FIFO ([`open_end`]).
+fn fifo_ends(dir: &OwnedFd, path: &Path) -> io::Result<[fs::File; 4]> {
 	let c = CString::new(path.as_os_str().as_bytes())?;
 	// SAFETY: a NUL-terminated path.
 	if unsafe { libc::mkfifo(c.as_ptr(), 0o600) } < 0 {
 		return Err(io::Error::last_os_error());
 	}
-	let made = stat_at(dir)?;
+	let mut made = MaybeUninit::<libc::stat>::uninit();
+	// SAFETY: fstatat fills `made` for a name in a directory we hold open.
+	if unsafe {
+		libc::fstatat(dir.as_raw_fd(), NAME.as_ptr(), made.as_mut_ptr(), libc::AT_SYMLINK_NOFOLLOW)
+	} < 0
+	{
+		return Err(io::Error::last_os_error());
+	}
+	// SAFETY: filled by the successful call.
+	let made = unsafe { made.assume_init() };
 	// The shell's read end first: a FIFO's non-blocking read open needs no
 	// writer, and every write open after it finds a reader (one with none
 	// fails with `ENXIO`).
@@ -150,27 +105,13 @@ fn fifo_ends(dir: &OwnedFd, path: &Path) -> io::Result<([fs::File; 4], libc::sta
 	let ours_write = open_end(dir, &made, libc::O_WRONLY)?;
 	let theirs_read = blocking(open_end(dir, &made, libc::O_RDONLY)?)?;
 	let theirs_write = blocking(open_end(dir, &made, libc::O_WRONLY)?)?;
-	Ok(([ours_read, ours_write, theirs_read, theirs_write], made))
+	Ok([ours_read, ours_write, theirs_read, theirs_write])
 }
 
 /// `pipe` in `dir`, opened non-blocking with `access`, without following a
 /// symbolic link, and checked to be the FIFO `made` describes (same device
-/// and inode) twice: by its name before the open, so a name already put in
-/// the FIFO's place is not opened (an open of a device or another FIFO has
-/// effects of its own); and by the open descriptor after it, which decides,
-/// as the name can change between the look and the open. The first look
-/// narrows that window; it does not close it.
+/// and inode).
 fn open_end(dir: &OwnedFd, made: &libc::stat, access: libc::c_int) -> io::Result<fs::File> {
-	let same = |st: &libc::stat| {
-		st.st_mode & libc::S_IFMT == libc::S_IFIFO
-			&& st.st_dev == made.st_dev
-			&& st.st_ino == made.st_ino
-	};
-	let refused =
-		|| io::Error::new(io::ErrorKind::PermissionDenied, "pipe: not the FIFO made for the pipe");
-	if !same(&stat_at(dir)?) {
-		return Err(refused());
-	}
 	let flags = access | libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_CLOEXEC;
 	// SAFETY: a descriptor we own and a NUL-terminated name; the new
 	// descriptor is owned below.
@@ -180,24 +121,17 @@ fn open_end(dir: &OwnedFd, made: &libc::stat, access: libc::c_int) -> io::Result
 	}
 	// SAFETY: `openat` returned a new descriptor that nothing else owns.
 	let file = unsafe { fs::File::from_raw_fd(fd) };
-	if !same(&fstat(file.as_raw_fd())?) {
-		return Err(refused());
+	let st = fstat(file.as_raw_fd())?;
+	if st.st_mode & libc::S_IFMT != libc::S_IFIFO
+		|| st.st_dev != made.st_dev
+		|| st.st_ino != made.st_ino
+	{
+		return Err(io::Error::new(
+			io::ErrorKind::PermissionDenied,
+			"pipe: not the FIFO made for the pipe",
+		));
 	}
 	Ok(file)
-}
-
-/// The status of `pipe` in `dir`, not following a symbolic link.
-fn stat_at(dir: &OwnedFd) -> io::Result<libc::stat> {
-	let mut st = MaybeUninit::<libc::stat>::uninit();
-	// SAFETY: fstatat fills `st` for a name in a directory we hold open.
-	if unsafe {
-		libc::fstatat(dir.as_raw_fd(), NAME.as_ptr(), st.as_mut_ptr(), libc::AT_SYMLINK_NOFOLLOW)
-	} < 0
-	{
-		return Err(io::Error::last_os_error());
-	}
-	// SAFETY: filled by the successful call.
-	Ok(unsafe { st.assume_init() })
 }
 
 /// The status of the open descriptor `fd`.
@@ -254,7 +188,7 @@ mod tests {
 	#[test]
 	fn the_shells_descriptions_are_nonblocking_the_externals_blocking_all_close_on_exec() {
 		let tmp = tempfile::tempdir().unwrap();
-		let (ends, _name) = fifo_descriptions(tmp.path()).unwrap();
+		let ends = fifo_descriptions(tmp.path()).unwrap();
 		let nonblocking: Vec<bool> = ends
 			.iter()
 			.map(|f| status(f) & libc::O_NONBLOCK != 0)
@@ -272,7 +206,7 @@ mod tests {
 	#[test]
 	fn the_four_descriptions_are_one_pipe() {
 		let tmp = tempfile::tempdir().unwrap();
-		let ([mut ours_read, mut ours_write, mut theirs_read, mut theirs_write], _name) =
+		let [mut ours_read, mut ours_write, mut theirs_read, mut theirs_write] =
 			fifo_descriptions(tmp.path()).unwrap();
 		// The bytes waiting in the pipe of `file`, a read description.
 		let waiting = |file: &fs::File| {
@@ -296,44 +230,17 @@ mod tests {
 		assert_eq!(got, b"to the shell");
 	}
 
-	// Failure mode: the FIFO or its directory stays behind once its name is
-	// dropped, or after a failure; or the name goes while the feed may still
-	// need to open the FIFO again (`FifoName::kick`).
+	// Failure mode: the FIFO or its directory stays behind, after a success
+	// or a failure.
 	#[test]
-	fn nothing_stays_behind_once_the_name_is_dropped() {
+	fn nothing_stays_behind() {
 		let tmp = tempfile::tempdir().unwrap();
 		let left = || fs::read_dir(tmp.path()).unwrap().count();
-		let ([_, mut ours_write, mut theirs_read, ..], name) = fifo_descriptions(tmp.path()).unwrap();
-		assert_eq!(left(), 1, "the directory, with the FIFO, stays while the name lives");
-		name.kick().expect("the FIFO opens for writing again");
-		drop(name);
-		assert_eq!(left(), 0, "the FIFO and its directory go with the name");
-		ours_write.write_all(b"still one pipe").unwrap();
-		let mut got = [0u8; 14];
-		theirs_read.read_exact(&mut got).unwrap();
-		assert_eq!(&got, b"still one pipe", "the open descriptions outlive the name");
+		let ends = fifo_descriptions(tmp.path()).unwrap();
+		assert_eq!(left(), 0, "the FIFO and its directory are removed at once");
+		drop(ends);
 		assert!(fifo_descriptions(&tmp.path().join("missing")).is_err());
-		assert_eq!(left(), 0, "a failure leaves nothing");
-	}
-
-	// Failure mode: a name put in the FIFO's place before the kick is opened
-	// before it is found to be another file, so its open's own effects (a
-	// writer that comes and goes for its readers, a device opened) happen.
-	// Here the name is another FIFO, with no reader: an open for writing of
-	// it would fail with `ENXIO`; refused before any open, the kick fails as
-	// refused. (A name changed between the look and the open is opened, and
-	// refused by the look at the open descriptor: `open_end`.)
-	#[test]
-	fn a_name_replaced_before_the_look_is_not_opened() {
-		let tmp = tempfile::tempdir().unwrap();
-		let (_ends, name) = fifo_descriptions(tmp.path()).unwrap();
-		let pipe = name.dir_path.join("pipe");
-		fs::remove_file(&pipe).unwrap();
-		let c = CString::new(pipe.as_os_str().as_bytes()).unwrap();
-		// SAFETY: a NUL-terminated path.
-		assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0, "another FIFO in its place");
-		let err = name.kick().unwrap_err();
-		assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "refused before it is opened: {err}");
+		assert_eq!(left(), 0, "a failure leaves nothing either");
 	}
 
 	// Failure mode: the directory is opened through a symbolic link put in
