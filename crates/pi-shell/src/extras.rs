@@ -45,7 +45,8 @@
 
 #![deny(
 	clippy::disallowed_methods,
-	reason = "input this code holds goes through pi_builtins::held, the one bounded buffer (clippy.toml)"
+	reason = "input this code holds goes through pi_builtins::held, the one bounded buffer \
+	          (clippy.toml)"
 )]
 
 use std::{
@@ -222,16 +223,14 @@ pub(crate) fn invocation(
 }
 
 /// The descriptor an extra gets for the engine fd object `fd`, as its
-/// input or its `output` (see the module docs).
+/// input or its `output` (see the module docs). An object the shell refused
+/// for passing the input limit is lent through the engine, never as its
+/// descriptor ([`FdRef::handle_to_hand_out`]).
 fn open_fd(fd: &FdRef, output: bool) -> Fd {
 	if !fd.is_open() {
 		return Fd::Closed;
 	}
-	let handle = if output {
-		fd.os_output_handle()
-	} else {
-		fd.os_handle()
-	};
+	let handle = fd.handle_to_hand_out(output);
 	if let Some(handle) = handle
 		&& let Ok(file) = duplicate(handle)
 	{

@@ -2002,6 +2002,7 @@ export class CommandController {
 					minimized: result.minimized,
 					images: result.images,
 					showImages: cfgTerminalShowImages.get(this.ctx.settings),
+					stopUnconfirmed: result.stopUnconfirmed,
 				});
 			}
 			try {

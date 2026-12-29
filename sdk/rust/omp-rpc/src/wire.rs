@@ -1227,6 +1227,8 @@ pub struct BashExecutionMessage {
 	pub truncated: Option<bool>,
 	pub timestamp: Option<f64>,
 	pub exit_code: Option<i64>,
+	/// Cancelled, but the run had not ended 5 seconds after the cancel: its stop is not confirmed (`cancelled` is false).
+	pub stop_unconfirmed: Option<bool>,
 	pub images: Option<Vec<ImageContent>>,
 	pub meta: Option<Map<String, Value>>,
 	pub exclude_from_context: Option<bool>,
@@ -1255,6 +1257,9 @@ impl Serialize for BashExecutionMessage {
 		if let Some(value) = &self.exit_code {
 			map.serialize_entry("exitCode", value)?;
 		}
+		if let Some(value) = &self.stop_unconfirmed {
+			map.serialize_entry("stopUnconfirmed", value)?;
+		}
 		if let Some(value) = &self.images {
 			map.serialize_entry("images", value)?;
 		}
@@ -1272,6 +1277,7 @@ impl Serialize for BashExecutionMessage {
 				"truncated" if self.truncated.is_some() => continue,
 				"timestamp" if self.timestamp.is_some() => continue,
 				"exitCode" if self.exit_code.is_some() => continue,
+				"stopUnconfirmed" if self.stop_unconfirmed.is_some() => continue,
 				"images" if self.images.is_some() => continue,
 				"meta" if self.meta.is_some() => continue,
 				"excludeFromContext" if self.exclude_from_context.is_some() => continue,
@@ -1293,6 +1299,7 @@ impl<'de> Deserialize<'de> for BashExecutionMessage {
 			truncated: take(&mut extra, "truncated"),
 			timestamp: take(&mut extra, "timestamp"),
 			exit_code: take(&mut extra, "exitCode"),
+			stop_unconfirmed: take(&mut extra, "stopUnconfirmed"),
 			images: take(&mut extra, "images"),
 			meta: take(&mut extra, "meta"),
 			exclude_from_context: take(&mut extra, "excludeFromContext"),
@@ -3182,6 +3189,7 @@ pub struct SessionState {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BashResult {
 	pub output: String,
+	/// False for a cancel whose stop is not confirmed: see `stopUnconfirmed`.
 	pub cancelled: bool,
 	pub truncated: bool,
 	#[serde(rename = "totalLines")]
@@ -3196,6 +3204,9 @@ pub struct BashResult {
 	pub exit_code: Option<i64>,
 	#[serde(rename = "timedOut", default, skip_serializing_if = "Option::is_none")]
 	pub timed_out: Option<bool>,
+	/// The command was cancelled, but its run had not ended 5 seconds after the cancel: its stop is not confirmed and the run may still go on (`abort_bash` fails with `stop_unconfirmed` then).
+	#[serde(rename = "stopUnconfirmed", default, skip_serializing_if = "Option::is_none")]
+	pub stop_unconfirmed: Option<bool>,
 	#[serde(rename = "artifactId", default, skip_serializing_if = "Option::is_none")]
 	pub artifact_id: Option<String>,
 	#[serde(rename = "artifactElidedBytes", default, skip_serializing_if = "Option::is_none")]
@@ -7111,7 +7122,7 @@ impl Command for BashCommand {
 	}
 }
 
-/// Abort the running shell command.
+/// Abort the running shell command. Answers once its run has ended; fails with code `stop_unconfirmed` when it had not ended 5 seconds after the cancel.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct AbortBashCommand {}
 

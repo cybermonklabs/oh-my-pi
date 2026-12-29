@@ -158,6 +158,10 @@ export const messageDefs = {
 		output: "string",
 		"exitCode?": "number.integer",
 		cancelled: "boolean",
+		"stopUnconfirmed?": doc(
+			"boolean",
+			"Cancelled, but the run had not ended 5 seconds after the cancel: its stop is not confirmed (`cancelled` is false).",
+		),
 		truncated: "boolean",
 		"images?": "ImageContent[]",
 		"meta?": JSON_OBJECT,

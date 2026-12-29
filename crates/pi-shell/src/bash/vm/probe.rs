@@ -64,16 +64,16 @@ pub fn too_long() -> BString {
 /// cancel itself.
 ///
 /// - The deadline of bash's `read -t` (the timer in `sc.live`, armed by the
-///   first part and kept through every part): once it has passed the read
-///   is expired ([`ReadProgress::expired`](super::proc::ReadProgress::expired)),
-///   and the probe in flight or the next one answers `timed_out` with what
-///   it holds. Polling the timer also wakes the op at the deadline.
+///   first part and kept through every part): once it has passed the read is
+///   expired ([`ReadProgress::expired`](super::proc::ReadProgress::expired)),
+///   and the probe in flight or the next one answers `timed_out` with what it
+///   holds. Polling the timer also wakes the op at the deadline.
 /// - A pending control request (a cancel, a signal, a pause, a suspend; the
 ///   control word, `ctl`) parks the op on `key` and wakes it at once, so the
 ///   dispatch loop's safepoint applies it before the op reads on.
-/// - The turn's reads and bytes spent (counted over every part of the op)
-///   park the op the same way, so the scheduler runs: it applies a cancel
-///   the host gives it between steps and runs the other jobs.
+/// - The turn's reads and bytes spent (counted over every part of the op) park
+///   the op the same way, so the scheduler runs: it applies a cancel the host
+///   gives it between steps and runs the other jobs.
 ///
 /// Under CPU load a cancel reached the session late on the Windows runners
 /// (two spinning threads per CPU): the session's `run_with` task, woken
@@ -383,6 +383,11 @@ pub fn perform(
 							io.turn_bytes += n;
 							if io.input.extend_from_slice(&buf[..n]).is_err() {
 								drop(io.input.take());
+								// The rest of this object is the tail of an input the
+								// shell refused: mark it, so no later read (the script
+								// parser's included) takes those bytes for a message of
+								// its own.
+								handle.mark_input_too_long();
 								break ProbeResult::Bytes(Err(too_long()));
 							}
 						},
@@ -569,11 +574,15 @@ pub fn perform(
 							}
 						}
 						if keep < n {
-							let _ = handle.seek(crate::bash::fs::SeekFrom::Current(keep as i64 - n as i64));
+							let _ =
+								handle.seek(crate::bash::fs::SeekFrom::Current(keep as i64 - n as i64));
 						}
 						let start = io.input.len();
 						if io.input.extend_from_slice(&buf[..keep]).is_err() {
 							drop(io.input.take());
+							// As above: every later read of this object gives end of
+							// file.
+							handle.mark_input_too_long();
 							break ProbeResult::Bytes(Err(too_long()));
 						}
 						if squeeze {

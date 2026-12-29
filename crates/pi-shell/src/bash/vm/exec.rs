@@ -2268,8 +2268,20 @@ fn read_script_line(
 			},
 		},
 	};
-	let ProbeResult::Input { data, eof, .. } = answer else {
-		return None;
+	let (data, eof) = match answer {
+		ProbeResult::Input { data, eof, .. } => (data, eof),
+		// A read error, the input limit included: report it and stop reading this
+		// input. Without the stop the parser would start again inside the refused
+		// line and run the text after it.
+		ProbeResult::Bytes(Err(msg)) => {
+			k.diag(cx, vp, 0, Diag::Usage { msg: format!("read error: 0: {msg}").into() });
+			if let FrameKind::Script { stdin, .. } = &mut top_frame(vp).kind {
+				*stdin = false;
+			}
+			vp.status = 2;
+			return None;
+		},
+		_ => return None,
 	};
 	let mut text = data;
 	if zhist && !text.is_empty() {

@@ -66,7 +66,7 @@ describe.skipIf(process.platform !== "linux")("RPC abort_bash answers once the r
 		client = new RpcClient({
 			command: [process.execPath, FIXTURE],
 			cwd: directory,
-			env: { PI_CODING_AGENT_DIR: directory, PI_NO_TITLE: "1" },
+			env: { PI_CODING_AGENT_DIR: directory, PI_NO_TITLE: "1", PI_TEST_RUN_ENDS: path.join(directory, "run-ends") },
 		});
 	});
 
@@ -82,12 +82,19 @@ describe.skipIf(process.platform !== "linux")("RPC abort_bash answers once the r
 	test("read x < /dev/zero: abort_bash after 3 s, then memory stays flat and the next command runs", async () => {
 		await client.start();
 		const pid = agentPid(directory);
+		const runEnds = path.join(directory, "run-ends");
+		const endsSoFar = (): number =>
+			fs.existsSync(runEnds) ? fs.readFileSync(runEnds, "utf8").split("\n").length - 1 : 0;
 		const running = client.bash("read x < /dev/zero");
 		// Real time on purpose: the field read ran in a real agent process for seconds before the cancel.
 		await Bun.sleep(3_000);
+		const endsBefore = endsSoFar();
 		const sent = performance.now();
 		await client.abortBash();
 		const answeredMs = performance.now() - sent;
+		// The read's native run must have settled before the answer: an answer that comes first (the
+		// field defect's shape, whatever the run does next) fails here.
+		const endsAtAnswer = endsSoFar();
 		const readings = await rssReadings(pid, 2_000);
 		const growthKiB = Math.max(...readings) - readings[0]!;
 		const result = await running;
@@ -95,8 +102,11 @@ describe.skipIf(process.platform !== "linux")("RPC abort_bash answers once the r
 		console.error(
 			`read x < /dev/zero: abort_bash answered ${answeredMs.toFixed(1)} ms after it was sent; ` +
 				`RssAnon from the answer on ${readings[0]}..${Math.max(...readings)} KiB in ${readings.length} readings over 2 s; ` +
-				`cancelled ${result.cancelled}; next command output ${JSON.stringify(next.output)}`,
+				`cancelled ${result.cancelled}; native run ends before the abort ${endsBefore}, at the answer ${endsAtAnswer}; ` +
+				`next command output ${JSON.stringify(next.output)}`,
 		);
+		expect(endsBefore).toBe(0);
+		expect(endsAtAnswer).toBe(1);
 		expect(result.cancelled).toBe(true);
 		expect(growthKiB).toBeLessThan(16 * 1024);
 		expect(next.output).toBe("next");

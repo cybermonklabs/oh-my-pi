@@ -991,8 +991,9 @@ exit 64
 
 		expect(raced.type).toBe("result");
 		if (raced.type === "result") {
-			expect(raced.result.cancelled).toBe(true);
-			expect(raced.result.output).toContain("Command cancelled");
+			// The third state: a cancel whose run had not ended is not a stopped command.
+			expect(raced.result.cancelled).toBe(false);
+			expect(raced.result.stopUnconfirmed).toBe(true);
 			expect(raced.result.output).toContain("its stop is not confirmed");
 		}
 		expect(abortSpy).toHaveBeenCalled();
@@ -1213,11 +1214,14 @@ exit 64
 			sessionKey: "explicit-timeout-keeps-native-signal",
 		});
 
-		expect(result.cancelled).toBe(true);
+		// The watchdog won while the native run was still going: the same third state, not a
+		// stopped command (#10308).
+		expect(result.cancelled).toBe(false);
+		expect(result.stopUnconfirmed).toBe(true);
+		expect(result.timedOut).toBe(true);
 		expect(result.output).toContain("streamed-before-timeout");
 		expect(result.output).toContain("Command timed out after 1 seconds");
-		// Watchdog-win path: native never returned, so the result must be
-		// distinguishable from a confirmed empty run (#10308).
+		expect(result.output).toContain("its stop is not confirmed");
 		expect(result.output).toContain("the shell backend did not respond");
 		expect(nativeSignal?.aborted).toBe(false);
 		expect(abortSpy).toHaveBeenCalledTimes(1);
@@ -1260,7 +1264,12 @@ exit 64
 		await isolatedDispatched.promise;
 
 		const result = await overlapping;
-		expect(result.cancelled).toBe(true);
+		// The abort went out and the native run never answered it: the third state, not a
+		// command known to have stopped (#10308).
+		expect(result.cancelled).toBe(false);
+		expect(result.stopUnconfirmed).toBe(true);
+		expect(result.timedOut).toBe(true);
+		expect(result.output).toContain("its stop is not confirmed");
 		expect(abortSpy).toHaveBeenCalledTimes(1);
 
 		isolatedResult.resolve({ exitCode: undefined, cancelled: true, timedOut: true });

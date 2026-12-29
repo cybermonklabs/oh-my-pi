@@ -361,10 +361,14 @@ fn a_cancel_ends_a_waiting_read_under_cpu_load() {
 /// only while that run runs, so a run that already ended takes nothing from
 /// it. A cancel sent straight to the engine at that point
 /// ([`ControlHandle::cancel`]) finds no run to stop: the engine keeps it and
-/// applies it at its next step, which is the start of the next run, and that
-/// run then ends at once with status 143 before its first command. Here run
-/// 1's script ends while its future is not polled, `await_run` stops it on an
-/// abort, and run 2 on the same session must run to its end.
+/// applies it at its next step. If that step is the start of the next run,
+/// the run ends at once with status 143 before its first command; if the
+/// driver takes an idle turn first, the turn absorbs the cancel and nothing
+/// shows it. That race let a plant of the direct cancel pass this row (2 of 2
+/// runs on Ubuntu, 1 of 2 on Windows). So the driver runs on a runtime of its
+/// own with one worker, and the row holds that worker from the end of run 1's
+/// script until run 2 is queued: the driver's next step is then the start of
+/// run 2, and a cancel kept from run 1 always lands on it.
 ///
 /// [`ControlHandle::cancel`]: crate::bash::ControlHandle::cancel
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -374,12 +378,36 @@ async fn a_stop_after_the_run_ended_does_not_cancel_the_next_run() {
 		.map(|(k, v)| (BString::from(k), BString::from(v)))
 		.collect();
 	let cwd = BString::from(dir.path().to_string_lossy().replace('\\', "/"));
+	// The driver's own runtime: one worker, which the row can hold. It is shut
+	// down without waiting, also when the row panics: a runtime dropped inside
+	// the test's own runtime would panic again.
+	struct DriverRuntime(Option<tokio::runtime::Runtime>);
+	impl Drop for DriverRuntime {
+		fn drop(&mut self) {
+			if let Some(rt) = self.0.take() {
+				rt.shutdown_background();
+			}
+		}
+	}
+	let driver_rt = DriverRuntime(Some(
+		tokio::runtime::Builder::new_multi_thread()
+			.worker_threads(1)
+			.enable_all()
+			.build()
+			.expect("the driver's runtime"),
+	));
+	let driver = driver_rt
+		.0
+		.as_ref()
+		.expect("the driver's runtime")
+		.handle()
+		.clone();
 	let session = Session::new(SessionConfig {
 		env,
 		cwd,
 		fs: Box::new(crate::sys::StdFs::default()),
 		vfs: None,
-		runtime: tokio::runtime::Handle::current(),
+		runtime: driver.clone(),
 		output_decoding: None,
 		term_grace: crate::host::TERM_GRACE,
 	})
@@ -418,6 +446,17 @@ async fn a_stop_after_the_run_ended_does_not_cancel_the_next_run() {
 		}
 	});
 	ended_rx.await.expect("run 1's script ended");
+	// Hold the driver's worker: until it is released, the driver takes no
+	// step, so no idle turn can take a cancel before run 2 is queued.
+	let (held_tx, held_rx) = std::sync::mpsc::channel::<()>();
+	let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+	driver.spawn(async move {
+		let _ = held_tx.send(());
+		let _ = release_rx.recv();
+	});
+	held_rx
+		.recv_timeout(Duration::from_secs(20))
+		.expect("the driver's worker is held");
 	let mut ct = CancelToken::default();
 	let abort = ct.emplace_abort_token();
 	abort.abort(AbortReason::User);
@@ -432,17 +471,24 @@ async fn a_stop_after_the_run_ended_does_not_cancel_the_next_run() {
 	let outcome = outcome.expect("run 1");
 	assert_eq!(outcome.status, 0, "run 1: {outcome:?}");
 	let ran2 = dir.path().join("ran2");
-	let run2 = tokio::time::timeout(
-		Duration::from_secs(10),
-		session.run_with(
-			RunOptions::new(": > ran2; echo after"),
-			RunStdio::default(),
-			CancellationToken::new(),
-		),
-	)
-	.await
-	.expect("run 2 reports within 10 s")
-	.expect("run 2");
+	let run2 = session.run_with(
+		RunOptions::new(": > ran2; echo after"),
+		RunStdio::default(),
+		CancellationToken::new(),
+	);
+	tokio::pin!(run2);
+	// The first poll queues run 2; no reply can come while the driver is held.
+	assert!(
+		tokio::time::timeout(Duration::from_millis(50), &mut run2)
+			.await
+			.is_err(),
+		"run 2 reported while the driver was held"
+	);
+	release_tx.send(()).expect("release the driver's worker");
+	let run2 = tokio::time::timeout(Duration::from_secs(10), run2)
+		.await
+		.expect("run 2 reports within 10 s")
+		.expect("run 2");
 	eprintln!(
 		"run 2: status {}, cancelled {}, ran2 exists {}",
 		run2.status,

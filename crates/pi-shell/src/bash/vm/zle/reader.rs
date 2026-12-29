@@ -1074,7 +1074,12 @@ impl Reader {
 	}
 
 	/// Read a line without ZLE.
-	fn read_plain(&mut self, k: &Kernel, cx: &mut Cx<'_>, vp: &mut Vproc) -> Result<Line, WaitKey> {
+	fn read_plain(
+		&mut self,
+		k: &mut Kernel,
+		cx: &mut Cx<'_>,
+		vp: &mut Vproc,
+	) -> Result<Line, WaitKey> {
 		if std::mem::take(&mut self.interrupted) {
 			self.sc.recycle();
 			vp.status = 130;
@@ -1095,6 +1100,16 @@ impl Reader {
 		self.tmout = None;
 		Ok(match answer {
 			ProbeResult::Input { data, .. } if !data.is_empty() => Line::Text(data),
+			// The line passed the input limit. An end of input here would leave
+			// the prompt exiting 0 in silence, as if the user had typed nothing:
+			// say what happened and end non-zero ([`Line::Lost`], status 1), the
+			// way a failed read of the terminal does.
+			ProbeResult::Bytes(Err(msg)) => {
+				k.diag(cx, vp, 0, crate::bash::diag::Diag::Usage {
+					msg: format!("read error: 0: {msg}").into(),
+				});
+				Line::Lost
+			},
 			_ => Line::Eof,
 		})
 	}

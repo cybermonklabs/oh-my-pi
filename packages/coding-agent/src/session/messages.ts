@@ -440,6 +440,7 @@ function normalizeSessionMessageForProviderReplay(message: AgentMessage): unknow
 				output: message.output,
 				exitCode: message.exitCode,
 				cancelled: message.cancelled,
+				...(message.stopUnconfirmed ? { stopUnconfirmed: true } : {}),
 				images: message.images ? normalizeProviderReplayValue(message.images) : undefined,
 				meta: message.meta
 					? {
@@ -1022,6 +1023,8 @@ export function bashExecutionToText(msg: BashExecutionMessage): string {
 	}
 	if (msg.cancelled) {
 		text += "\n\n(command cancelled)";
+	} else if (msg.stopUnconfirmed) {
+		text += "\n\n(command cancelled, but its stop is not confirmed: it may still be running)";
 	} else if (msg.exitCode !== null && msg.exitCode !== undefined && msg.exitCode !== 0) {
 		text += `\n\nCommand exited with code ${msg.exitCode}`;
 	}

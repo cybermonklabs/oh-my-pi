@@ -152,6 +152,31 @@ fn read_t_in_a_loop_ends_each_time() {
 	assert_eq!(ran.output, "timed out 142\ntimed out 142\n");
 }
 
+/// `read -t` with `-n 1` and `-N 1` of `/dev/zero` ends at its deadline too.
+/// Each probe of such a read takes one byte (a NUL, which bash drops) and ends
+/// before the turn boundary that looks at the timer; with counters that start
+/// again with each probe, the deadline was never seen. The line read in the
+/// same run is the control: it ended at its deadline before this fix as well.
+#[cfg(unix)]
+#[test]
+fn read_t_with_a_char_count_ends_at_its_deadline_on_an_always_ready_fd() {
+	let ran = run_bounded(
+		"read -t .15 x < /dev/zero; echo \"line=$?\"; read -t .15 -n 1 x < /dev/zero; echo \"n=$? \
+		 x=[$x]\"; read -t .15 -N 1 x < /dev/zero; echo \"N=$? x=[$x]\"",
+		None,
+		CancelToken::default(),
+	);
+	// 142 = 128 + SIGALRM: bash 5.3 builtins/read.def:552 "retval =
+	// 128+SIGALRM;".
+	assert_eq!(ran.output, "line=142\nn=142 x=[]\nN=142 x=[]\n");
+	assert!(
+		ran.elapsed >= Duration::from_millis(450),
+		"ended before its deadlines: {:?}",
+		ran.elapsed
+	);
+	assert!(ran.elapsed < Duration::from_secs(10), "missed its deadlines: {:?}", ran.elapsed);
+}
+
 /// The CPU time this process used, user and system.
 #[cfg(unix)]
 pub(super) fn cpu_time() -> Duration {

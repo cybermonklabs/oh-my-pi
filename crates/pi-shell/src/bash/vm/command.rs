@@ -3331,7 +3331,10 @@ fn interpreter_path_too_long(path: &[u8], cwd: &[u8]) -> bool {
 		return false;
 	};
 	let mut head = Vec::with_capacity(256);
-	#[expect(clippy::disallowed_methods, reason = "take(256) bounds it: the first bytes of a script, for its #! line")]
+	#[expect(
+		clippy::disallowed_methods,
+		reason = "take(256) bounds it: the first bytes of a script, for its #! line"
+	)]
 	if file.take(256).read_to_end(&mut head).is_err() {
 		return false;
 	}
@@ -6642,13 +6645,11 @@ fn spawn_error(name: BString, err: std::io::Error) -> (Diag, i32) {
 
 /// How an external gets fd object `h`, as its input or its `output`: a
 /// slot the script closed stays closed (bash's child inherits it so); an
-/// object a restore lost reads as the null device.
+/// object a restore lost reads as the null device; an object the shell
+/// refused for passing the input limit goes through a pump, never as its
+/// descriptor ([`FdRef::handle_to_hand_out`]).
 fn stdio_spec(h: &FdRef, output: bool) -> StdioSpec {
-	let os = if output {
-		h.os_output_handle()
-	} else {
-		h.os_handle()
-	};
+	let os = h.handle_to_hand_out(output);
 	if h.origin() == FdOrigin::Closed {
 		StdioSpec::Closed
 	} else if !h.is_open() {

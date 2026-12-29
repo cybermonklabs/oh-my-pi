@@ -270,7 +270,10 @@ export const rpcCommands: readonly RpcCommandSpec[] = [
 		params: { command: "string", "excludeFromContext?": "boolean" },
 		result: "BashResult",
 	},
-	{ name: "abort_bash", doc: "Abort the running shell command." },
+	{
+		name: "abort_bash",
+		doc: "Abort the running shell command. Answers once its run has ended; fails with code `stop_unconfirmed` when it had not ended 5 seconds after the cancel.",
+	},
 
 	{ name: "get_session_stats", doc: "Session statistics.", result: "SessionStats" },
 	{

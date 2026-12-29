@@ -21027,12 +21027,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// to the turn and to a continuation already running, which aborts first (`AbortSignal.any` keeps it).
 			// An eval cell of the turn aborts first too, from the eval abort below: it gets the same reason.
 			const turnAbortReason = options?.reason ?? plainTurnAbortReason(cutOff ? "cutOff" : "stop");
-			this.abortBash();
+			// A manual bash command is not part of the turn: wait for its stop too (bounded), so an abort's answer
+			// does not come while the command still runs.
+			const bashStop = this.#bash.stop();
 			this.abortEval(turnAbortReason);
 			const computerControlRevocation = revokeComputerControlForOwner(this.#eval.getKernelOwnerId());
 			const postPromptDrain = this.#cancelPostPromptTasks(turnAbortReason, stop);
 			this.agent.abort(turnAbortReason);
-			await Promise.all([postPromptDrain, computerControlRevocation]);
+			await Promise.all([postPromptDrain, computerControlRevocation, bashStop]);
 			await this.agent.waitForIdle();
 			// The run has ended. A path that disconnects before it aborts (`/compact`, `/new`, a session switch) sees no
 			// `agent_end` of that run, so what the run's preparation committed ends here: a batch of agent messages that

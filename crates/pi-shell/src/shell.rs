@@ -202,17 +202,23 @@ pub struct MinimizerResult {
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ShellRunResult {
-	pub exit_code:      Option<i32>,
-	pub cancelled:      bool,
-	pub timed_out:      bool,
-	pub minimized:      Option<MinimizerResult>,
-	pub working_dir:    Option<String>,
+	pub exit_code:        Option<i32>,
+	pub cancelled:        bool,
+	pub timed_out:        bool,
+	pub minimized:        Option<MinimizerResult>,
+	pub working_dir:      Option<String>,
 	/// Output the command wrote was dropped: past the run's deadline, the
 	/// consumer of its output took no chunk for `DRAIN_STALL` (2 s, 5 s on
 	/// Windows), and what it had not taken was dropped. The exit status is
 	/// still the command's.
 	#[serde(default)]
-	pub output_dropped: bool,
+	pub output_dropped:   bool,
+	/// The run was stopped, but it did not wind down within
+	/// `CANCEL_RUN_GRACE`: its future was dropped and its command sent
+	/// `KILL`, with no word from the session that the run ended. Its stop is
+	/// not confirmed. `cancelled` and `timed_out` still say why it was stopped.
+	#[serde(default)]
+	pub stop_unconfirmed: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -483,12 +489,13 @@ struct CommandResult {
 impl CommandResult {
 	fn into_run_result(self) -> ShellRunResult {
 		ShellRunResult {
-			exit_code:      Some(self.status),
-			cancelled:      false,
-			timed_out:      false,
-			minimized:      self.minimized,
-			working_dir:    Some(self.working_dir),
-			output_dropped: false,
+			exit_code:        Some(self.status),
+			cancelled:        false,
+			timed_out:        false,
+			minimized:        self.minimized,
+			working_dir:      Some(self.working_dir),
+			output_dropped:   false,
+			stop_unconfirmed: false,
 		}
 	}
 }
@@ -496,12 +503,13 @@ impl CommandResult {
 /// The result of a run cancelled by `reason`.
 const fn cancelled_result(reason: AbortReason) -> ShellRunResult {
 	ShellRunResult {
-		exit_code:      None,
-		cancelled:      matches!(reason, AbortReason::Signal),
-		timed_out:      matches!(reason, AbortReason::Timeout),
-		minimized:      None,
-		working_dir:    None,
-		output_dropped: false,
+		exit_code:        None,
+		cancelled:        matches!(reason, AbortReason::Signal),
+		timed_out:        matches!(reason, AbortReason::Timeout),
+		minimized:        None,
+		working_dir:      None,
+		output_dropped:   false,
+		stop_unconfirmed: false,
 	}
 }
 
@@ -719,7 +727,11 @@ async fn run_shell_session(
 				*guard = None;
 				*active.lock() = None;
 			}
-			return Ok(cancelled_result(reason));
+			// A dropped run (`ended` is `None`) gave no word that it ended.
+			return Ok(ShellRunResult {
+				stop_unconfirmed: ended.is_none(),
+				..cancelled_result(reason)
+			});
 		},
 	};
 	let res =

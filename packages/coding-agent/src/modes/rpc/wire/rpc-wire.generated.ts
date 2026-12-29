@@ -169,6 +169,8 @@ export interface BashExecutionMessage {
 	truncated: boolean;
 	timestamp: number;
 	exitCode?: number;
+	/** Cancelled, but the run had not ended 5 seconds after the cancel: its stop is not confirmed (`cancelled` is false). */
+	stopUnconfirmed?: boolean;
 	images?: ImageContent[];
 	meta?: Record<string, unknown>;
 	excludeFromContext?: boolean;
@@ -536,6 +538,7 @@ export interface SessionState {
 
 export interface BashResult {
 	output: string;
+	/** False for a cancel whose stop is not confirmed: see `stopUnconfirmed`. */
 	cancelled: boolean;
 	truncated: boolean;
 	totalLines: number;
@@ -544,6 +547,8 @@ export interface BashResult {
 	outputBytes: number;
 	exitCode?: number;
 	timedOut?: boolean;
+	/** The command was cancelled, but its run had not ended 5 seconds after the cancel: its stop is not confirmed and the run may still go on (`abort_bash` fails with `stop_unconfirmed` then). */
+	stopUnconfirmed?: boolean;
 	artifactId?: string;
 	artifactElidedBytes?: number;
 	/** Bytes dropped from the middle of `output`, which keeps the head and tail. */

@@ -552,7 +552,7 @@
 			},
 			{
 				"name": "abort_bash",
-				"doc": "Abort the running shell command.",
+				"doc": "Abort the running shell command. Answers once its run has ended; fails with code `stop_unconfirmed` when it had not ended 5 seconds after the cancel.",
 				"params": null,
 				"result": null,
 				"nullable": false,
@@ -1418,6 +1418,10 @@
 				},
 				"exitCode": {
 					"type": "integer"
+				},
+				"stopUnconfirmed": {
+					"type": "boolean",
+					"description": "Cancelled, but the run had not ended 5 seconds after the cancel: its stop is not confirmed (`cancelled` is false)."
 				},
 				"images": {
 					"type": "array",
@@ -2792,7 +2796,8 @@
 					"type": "string"
 				},
 				"cancelled": {
-					"type": "boolean"
+					"type": "boolean",
+					"description": "False for a cancel whose stop is not confirmed: see `stopUnconfirmed`."
 				},
 				"truncated": {
 					"type": "boolean"
@@ -2814,6 +2819,10 @@
 				},
 				"timedOut": {
 					"type": "boolean"
+				},
+				"stopUnconfirmed": {
+					"type": "boolean",
+					"description": "The command was cancelled, but its run had not ended 5 seconds after the cancel: its stop is not confirmed and the run may still go on (`abort_bash` fails with `stop_unconfirmed` then)."
 				},
 				"artifactId": {
 					"type": "string"

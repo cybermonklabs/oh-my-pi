@@ -5,7 +5,7 @@ use std::{
 	fmt, io,
 	sync::{
 		Arc,
-		atomic::{AtomicU8, Ordering},
+		atomic::{AtomicBool, AtomicU8, Ordering},
 	},
 	task::{Context, Poll},
 };
@@ -59,10 +59,20 @@ const _: () = assert!(size_of::<FdRef>() == size_of::<usize>(), "FdRef must rema
 const OUTPUT_TAGGED: u8 = 1 << 7;
 
 pub struct FdObj {
-	state:  Mutex<FdState>,
-	origin: FdOrigin,
+	state:   Mutex<FdState>,
+	origin:  FdOrigin,
 	/// [`FdFlags`] bits.
-	flags:  AtomicU8,
+	flags:   AtomicU8,
+	/// Set once a read of this object passed the input limit
+	/// ([`crate::bash::vm::probe::INPUT_MAX`]): the shell dropped what it held,
+	/// and the rest of the stream is the TAIL of something it refused. Every
+	/// later read gives end of file; without this the next reader takes those
+	/// bytes for a message of its own, and when the reader is the script
+	/// parser it runs them. Shared by the object and every duplicate of it
+	/// ([`FdRef::dup`]), whichever was made first: they share the position, so
+	/// they hold the same tail. A fresh open of the same path is a new stream
+	/// and does not share it.
+	refused: Arc<AtomicBool>,
 }
 
 /// Per-descriptor flags of an fd object ([`FdRef::flags`]).
@@ -150,21 +160,18 @@ impl FdState {
 }
 
 impl FdRef {
+	/// A new fd object holding `state`, sharing the refusal mark `refused`.
+	fn with_state(state: FdState, origin: FdOrigin, refused: Arc<AtomicBool>) -> Self {
+		Self(Arc::new(FdObj { state: Mutex::new(state), origin, flags: AtomicU8::new(0), refused }))
+	}
+
 	pub(crate) fn open(file: Box<dyn File>, origin: FdOrigin) -> Self {
-		Self(Arc::new(FdObj {
-			state: Mutex::new(FdState::Open(file)),
-			origin,
-			flags: AtomicU8::new(0),
-		}))
+		Self::with_state(FdState::Open(file), origin, Arc::default())
 	}
 
 	/// An fd for an engine memory object.
 	pub(crate) fn mem(file: impl Into<MemFile>) -> Self {
-		Self(Arc::new(FdObj {
-			state:  Mutex::new(FdState::Mem(file.into())),
-			origin: FdOrigin::Mem,
-			flags:  AtomicU8::new(0),
-		}))
+		Self::with_state(FdState::Mem(file.into()), FdOrigin::Mem, Arc::default())
 	}
 
 	/// Tests elsewhere in the crate: the read and write ends of a new engine
@@ -198,15 +205,11 @@ impl FdRef {
 	}
 
 	pub(crate) fn closed() -> Self {
-		Self(Arc::new(FdObj {
-			state:  Mutex::new(FdState::Closed),
-			origin: FdOrigin::Closed,
-			flags:  AtomicU8::new(0),
-		}))
+		Self::with_state(FdState::Closed, FdOrigin::Closed, Arc::default())
 	}
 
 	pub(crate) fn lost(origin: FdOrigin) -> Self {
-		Self(Arc::new(FdObj { state: Mutex::new(FdState::Lost), origin, flags: AtomicU8::new(0) }))
+		Self::with_state(FdState::Lost, origin, Arc::default())
 	}
 
 	/// A handle that does not keep the object alive: whether some fd still
@@ -235,6 +238,19 @@ impl FdRef {
 		} else {
 			self.0.flags.store(flags.0, Ordering::Relaxed);
 		}
+	}
+
+	/// Mark this object, and every duplicate of it, as holding the tail of an
+	/// input the shell refused for passing the limit ([`FdObj::refused`]).
+	/// Every later read of any of them gives end of file.
+	pub(crate) fn mark_input_too_long(&self) {
+		self.0.refused.store(true, Ordering::Relaxed);
+	}
+
+	/// Whether [`Self::mark_input_too_long`] marked this object or a
+	/// duplicate of it.
+	pub(crate) fn input_too_long(&self) -> bool {
+		self.0.refused.load(Ordering::Relaxed)
 	}
 
 	pub(crate) fn origin(&self) -> FdOrigin {
@@ -279,12 +295,15 @@ impl FdRef {
 	}
 
 	/// A new handle to a duplicate of the underlying object (a pipe end
-	/// keeps the pipe open while any duplicate lives).
+	/// keeps the pipe open while any duplicate lives). The duplicate shares
+	/// the position, so it holds the same refused tail: the two share one
+	/// refusal mark ([`FdObj::refused`]).
 	pub fn dup(&self) -> io::Result<Self> {
+		let refused = self.0.refused.clone();
 		match &*self.0.state.lock() {
-			FdState::Open(f) => Ok(Self::open(f.dup()?, self.0.origin)),
+			FdState::Open(f) => Ok(Self::with_state(FdState::Open(f.dup()?), self.0.origin, refused)),
 			FdState::Tagged(f) => Ok(f.base.dup()?.with_tag(f.tag)),
-			FdState::Mem(m) => Ok(Self::mem(m.dup_end())),
+			FdState::Mem(m) => Ok(Self::with_state(FdState::Mem(m.dup_end()), FdOrigin::Mem, refused)),
 			FdState::Lost | FdState::Closed => Err(bad_fd()),
 		}
 	}
@@ -306,6 +325,14 @@ impl FdRef {
 	/// pipe each have one (a `/dev/fd/N` duplicate), the first is read first
 	/// even when the second holds older bytes.
 	pub fn poll_read(&self, cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<usize>> {
+		// A read of this object already passed the input limit, so what is
+		// left is the tail of something the shell refused. Handing it to the
+		// next reader puts the shell in the middle of a message it never
+		// saw the start of, and when that reader is the script parser the
+		// tail runs as commands.
+		if self.input_too_long() {
+			return Poll::Ready(Ok(0));
+		}
 		let feeds = self
 			.with_mem(|m| match m {
 				MemFile::PipeRead(r) => r.feeds(),
@@ -324,12 +351,17 @@ impl FdRef {
 	}
 
 	/// Read into `buf` from the object itself, past any feed: the host's
-	/// pump filling a feed reads this way.
+	/// pump filling a feed reads this way. A marked object
+	/// ([`FdObj::refused`]) gives end of file here too, so the pump hands an
+	/// external none of the refused tail.
 	pub(crate) fn poll_read_direct(
 		&self,
 		cx: &mut Context<'_>,
 		buf: &mut [u8],
 	) -> Poll<io::Result<usize>> {
+		if self.input_too_long() {
+			return Poll::Ready(Ok(0));
+		}
 		match self.0.state.lock().file() {
 			Some(f) => f.poll_read(cx, buf),
 			None => Poll::Ready(Ok(0)),
@@ -378,10 +410,13 @@ impl FdRef {
 			return self;
 		}
 		let origin = self.0.origin;
+		// The wrapper shares its base's refusal mark: both are one stream.
+		let refused = self.0.refused.clone();
 		Self(Arc::new(FdObj {
 			state: Mutex::new(FdState::Tagged(Box::new(TaggedOutput { base: self, tag }))),
 			origin,
 			flags: AtomicU8::new(OUTPUT_TAGGED),
+			refused,
 		}))
 	}
 
@@ -509,6 +544,23 @@ impl FdRef {
 	/// ([`File::os_output_handle`]).
 	pub fn os_output_handle(&self) -> Option<OsHandle> {
 		self.inheritable(|f| f.os_output_handle())
+	}
+
+	/// The OS handle a process the shell starts may take over as fd object
+	/// `self`, as its input or its `output`: [`Self::os_handle`] or
+	/// [`Self::os_output_handle`], but none for an object the shell refused
+	/// ([`FdObj::refused`]). Its descriptor would give the process the
+	/// refused tail straight from the kernel; without a handle the object
+	/// goes through a pump, which reads it as end of file
+	/// ([`Self::poll_read_direct`]).
+	pub(crate) fn handle_to_hand_out(&self, output: bool) -> Option<OsHandle> {
+		if self.input_too_long() {
+			None
+		} else if output {
+			self.os_output_handle()
+		} else {
+			self.os_handle()
+		}
 	}
 
 	/// `handle` of the object, unless the engine observes its output.
