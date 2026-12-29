@@ -1,0 +1,47 @@
+# Scratch, not for a merge (INFRA-8609): two tests of omp-shell that failed once each, repeated under load.
+name: infra-8609 two shell tests
+on:
+  push:
+    branches: ["infra-8609/scratch-tool-nice-test-*"]
+permissions:
+  contents: read
+jobs:
+  repeat:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: nice-before, mode: nice, commit: "839fae2f31e652002ad8497f604c557cefe22168" }
+          - { name: nice-after, mode: nice, commit: "c77083305cbf0a1980ae1f99d3c2f6b099119385" }
+          - { name: nice-after-faults, mode: nice-faults, commit: "c77083305cbf0a1980ae1f99d3c2f6b099119385" }
+          - { name: watch-line, mode: watch, commit: "8250b3feae8985f3bc3a2377da37bb2f166577df" }
+          - { name: watch-ours, mode: watch, commit: "c77083305cbf0a1980ae1f99d3c2f6b099119385" }
+    env:
+      SC_TREE: ${{ github.workspace }}/tree
+      OUT: ${{ github.workspace }}/out
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: tool
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: tree
+          ref: ${{ matrix.commit }}
+          persist-credentials: false
+      - name: The tree's Rust toolchain
+        run: |
+          ch=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' "$SC_TREE/rust-toolchain.toml" | head -n 1)
+          rustup toolchain install "$ch" --profile minimal --no-self-update
+          echo "RUSTUP_TOOLCHAIN=$ch" >> "$GITHUB_ENV"
+      - name: Repeat
+        run: bash tool/.github/infra-8609/run.sh "${{ matrix.mode }}"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ always() }}
+        with:
+          name: two-tests-${{ matrix.name }}
+          path: ${{ github.workspace }}/out/
+          retention-days: 14
