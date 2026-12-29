@@ -393,17 +393,29 @@ interface DialectQueries {
 	deleteRow: Statement;
 	/** Whether `path` has any parts, read without locking. */
 	hasParts: Statement;
+	/**
+	 * Delete `@path`'s parts. On MySQL and MariaDB by the parts key's prefix,
+	 * held to it by `FORCE INDEX (PRIMARY)`: without it, with 50 of the
+	 * path's parts deleted and not yet purged (InnoDB counts them in the
+	 * prefix's row estimate, not in the table's), MySQL 8.4 planned the
+	 * `DELETE` of a small parts table as a read of the whole table, which
+	 * locks every session's parts and the gaps between them until COMMIT.
+	 */
 	deleteParts: Statement;
 	/**
-	 * Delete the session rows of `count` paths, bound as `@p0` to
-	 * `@p<count - 1>`, and exactly those rows' parts, each by its key: the
-	 * rows under a directory that its delete locked (on SQLite read, inside
-	 * `BEGIN IMMEDIATE`, where no other writer runs). PostgreSQL and MySQL
-	 * delete them in one statement, SQLite in two. A row another client
+	 * PostgreSQL and SQLite: delete the session rows of `count` paths, bound
+	 * as `@p0` to `@p<count - 1>`, and exactly those rows' parts, each by its
+	 * key: the rows under a directory that its delete locked (on SQLite read,
+	 * inside `BEGIN IMMEDIATE`, where no other writer runs). PostgreSQL
+	 * deletes them in one statement, SQLite in two. A row another client
 	 * commits under the directory after the delete's lock is none of these:
-	 * it keeps its row, its parts, its id row and its references.
+	 * it keeps its row, its parts, its id row and its references. MySQL and
+	 * MariaDB delete each such row by {@link deleteRow} and its parts by
+	 * {@link deleteParts}, one path per statement: MySQL 8.4 planned a
+	 * `DELETE` of 24 named rows of a 26-row session table, joined to their
+	 * parts, as a read of the whole table, which locks every row and gap.
 	 */
-	deleteRowsOf(count: number): Statement[];
+	deleteRowsOf: ((count: number) => Statement[]) | undefined;
 	/**
 	 * SQLite: the paths of the session rows under `@dir`, by the primary key's
 	 * range from `@stem` (`@dir` without its final "/") up to `@dir_end`
@@ -436,8 +448,29 @@ interface DialectQueries {
 	 * order would not. A part whose row another client commits before this
 	 * statement keeps its row, so it stays; one it commits after is not in
 	 * the statement's view.
+	 *
+	 * On MySQL and MariaDB two statements do it: `find` reads, without a
+	 * lock, the parts in that range, the prefix compared, whose path has no
+	 * session row, and `deleteOne` deletes one of them by its key (`@path`,
+	 * `@offset`) while its path still has no session row: it locks no part
+	 * whose path had a session row when `find` read. A locking read, or one `DELETE`,
+	 * of the range locks more: with parts deleted and not yet purged in the
+	 * range, MySQL 8.4 planned the `DELETE` joined to the session table as a
+	 * read of the whole parts table, whatever index hint it had, which under
+	 * REPEATABLE READ locks every session's parts until COMMIT; and a lock of
+	 * the range holds the parts of a session another client creates under
+	 * the directory after the delete's lock (at READ COMMITTED, where no gap
+	 * lock holds it back), whose writer then waits for those parts while
+	 * holding the session row the `DELETE`'s check reads: a deadlock. The
+	 * delete runs `find` where the one `DELETE` ran, after the rows under the
+	 * directory and their parts go, and before any other read of its
+	 * transaction without a lock (it deletes those rows' parts without
+	 * #deleteParts' look), so at REPEATABLE READ `find` opens the
+	 * transaction's snapshot and sees every part committed before it (a
+	 * killed or racing writer's staging), as the one `DELETE`'s read of the
+	 * latest rows did.
 	 */
-	deleteStagedUnder: Statement;
+	deleteStagedUnder: Statement | { find: Statement; deleteOne: Statement };
 	/**
 	 * Delete the staging parts named from `@low` (a path's staging prefix,
 	 * `<path>#staging-` or its hashed form, see `#stagingPrefix`) up to, not
@@ -447,7 +480,8 @@ interface DialectQueries {
 	 * finds two paths equal, can never reach another path's parts. A staging
 	 * name has a digit after `@low`, and a "-" after the epoch `@high` ends
 	 * with, both above the space, so MySQL's PAD SPACE orders these names as
-	 * code-point order does.
+	 * code-point order does. On MySQL and MariaDB held to that key range by
+	 * `FORCE INDEX (PRIMARY)`, as {@link deleteParts} is to its prefix.
 	 */
 	deleteStaging: Statement;
 	/** Whether {@link deleteStaging} would find any part, read without locking. */
@@ -635,7 +669,20 @@ interface DialectQueries {
 	 * `@dir_end`, with the prefix compared as bytes too. A compare as bytes is
 	 * no key range, and an `OR` with no key range on one side scans the whole
 	 * session table, on MySQL and MariaDB locking every row and gap until
-	 * COMMIT. The rows it returns are the only ones the delete takes.
+	 * COMMIT. The rows it returns are the only ones the delete takes. On
+	 * MySQL and MariaDB the statement with `under` reads the session table
+	 * alone with `FORCE INDEX (PRIMARY)`, and MySQL then takes the range
+	 * without estimating its rows (its optimizer trace shows the range's rows
+	 * and cost as "not applicable"). Without the hint MySQL 8.4 weighed the
+	 * range against a read of the whole primary key, and InnoDB counts rows
+	 * deleted and not yet purged in the range's estimate but not in the
+	 * table's: in a small table whose deleted subagent rows still filled a
+	 * parent's range, the delete of the parent read, and locked, every row
+	 * and gap. With `under` MySQL's caller names only the paths not under the
+	 * directory (`count` may be 0): the range returns every row under it,
+	 * and an `IN` list of 4,000 paths of about 120 characters outgrew the
+	 * range optimizer's memory (`range_optimizer_max_mem_size`, warning
+	 * 3170), and MySQL then read the whole primary key.
 	 */
 	lockSessionRowsForWrite: ((count: number, under: boolean) => Statement) | undefined;
 	/** MySQL: the paths of `count` paths that have a session row, read without a lock. */
@@ -1156,6 +1203,12 @@ interface HashRow {
 /** A row with only a path column. */
 interface PathRow {
 	path: string;
+}
+
+/** A part's key: MySQL's read of the rowless parts under a directory (`DialectQueries.deleteStagedUnder`) answers these. */
+interface PartKeyRow {
+	path: string;
+	start_offset: number | bigint | string;
 }
 
 /** An id row (see `IdQueries`). */
@@ -2358,41 +2411,49 @@ function buildQueries(
 	const nextRowid =
 		`CASE WHEN coalesce(max(rowid), 0) < ${SQLITE_MAX_ROWID} ` +
 		"THEN max(coalesce(max(rowid), 0) + 1, CAST(@now AS INTEGER) * 1024) END";
-	// The session rows of `count` locked paths and exactly their parts, by their keys (DialectQueries.deleteRowsOf).
-	const deleteRowsOf = (count: number): Statement[] => {
-		if (adapter === "postgres") {
-			return [
-				sql(
-					`WITH gone AS (DELETE FROM ${table} WHERE path IN (${inList("p", count)})) ` +
-						`DELETE FROM ${parts} WHERE path IN (${inList("p", count)})`,
-				),
-			];
-		}
-		if (adapter === "mysql") {
-			return [
-				sql(
-					`DELETE r, p FROM ${table} AS r LEFT JOIN ${parts} AS p ON p.path = r.path ` +
-						`WHERE r.path IN (${inList("p", count)})`,
-				),
-			];
-		}
-		return [
-			sql(`DELETE FROM ${parts} WHERE path IN (${inList("p", count)})`),
-			sql(`DELETE FROM ${table} WHERE path IN (${inList("p", count)})`),
-		];
-	};
+	// PostgreSQL and SQLite: the session rows of `count` locked paths and exactly their parts, by their keys; MySQL
+	// deletes them one path per statement (DialectQueries.deleteRowsOf).
+	const deleteRowsOf =
+		adapter === "mysql"
+			? undefined
+			: (count: number): Statement[] =>
+					adapter === "postgres"
+						? [
+								sql(
+									`WITH gone AS (DELETE FROM ${table} WHERE path IN (${inList("p", count)})) ` +
+										`DELETE FROM ${parts} WHERE path IN (${inList("p", count)})`,
+								),
+							]
+						: [
+								sql(`DELETE FROM ${parts} WHERE path IN (${inList("p", count)})`),
+								sql(`DELETE FROM ${table} WHERE path IN (${inList("p", count)})`),
+							];
+	// MySQL and MariaDB: what holds a locking read of one table to its key range, whatever rows deleted and not yet
+	// purged do to the range's estimate (see DialectQueries.lockSessionRowsForWrite).
+	const forcePrimary = " FORCE INDEX (PRIMARY)";
 	// The parts under `@dir` that have no session row (DialectQueries.deleteStagedUnder).
-	const deleteStagedUnder = {
-		postgres:
-			`DELETE FROM ${parts} AS p WHERE ${underDirectory("p.path")} ` +
-			`AND NOT EXISTS (SELECT 1 FROM ${table} AS r WHERE r.path = p.path)`,
-		mysql:
-			`DELETE p FROM ${parts} AS p LEFT JOIN ${table} AS r ON r.path = p.path ` +
-			`WHERE ${underDirectory("p.path")} AND r.path IS NULL`,
-		sqlite:
-			`DELETE FROM ${parts} WHERE ${underDirectory("path")} ` +
-			`AND NOT EXISTS (SELECT 1 FROM ${table} AS r WHERE r.path = ${parts}.path)`,
-	}[adapter];
+	const deleteStagedUnder: DialectQueries["deleteStagedUnder"] =
+		adapter === "postgres"
+			? sql(
+					`DELETE FROM ${parts} AS p WHERE ${underDirectory("p.path")} ` +
+						`AND NOT EXISTS (SELECT 1 FROM ${table} AS r WHERE r.path = p.path)`,
+				)
+			: adapter === "mysql"
+				? {
+						find: sql(
+							`SELECT p.path, p.start_offset FROM ${parts} AS p WHERE ${underDirectory("p.path")} ` +
+								`AND NOT EXISTS (SELECT 1 FROM ${table} AS r WHERE r.path = p.path) ` +
+								"ORDER BY p.path, p.start_offset",
+						),
+						deleteOne: sql(
+							`DELETE p FROM ${parts} AS p LEFT JOIN ${table} AS r ON r.path = p.path ` +
+								"WHERE p.path = @path AND p.start_offset = @offset AND r.path IS NULL",
+						),
+					}
+				: sql(
+						`DELETE FROM ${parts} WHERE ${underDirectory("path")} ` +
+							`AND NOT EXISTS (SELECT 1 FROM ${table} AS r WHERE r.path = ${parts}.path)`,
+					);
 	// PostgreSQL: the id rows a delete takes, which it may have to put back (IdQueries.restoreLive).
 	const takenRows = adapter === "postgres" ? " RETURNING path, session_id" : "";
 	// The newlines of `@path`'s bytes before byte `start` (an expression): its row's own content, then its parts.
@@ -2617,12 +2678,20 @@ function buildQueries(
 		),
 		deleteRow: sql(`DELETE FROM ${table} WHERE path = @path`),
 		hasParts: sql(`SELECT 1 AS found FROM ${parts} WHERE path = @path LIMIT 1`),
-		deleteParts: sql(`DELETE FROM ${parts} WHERE path = @path`),
+		deleteParts: sql(
+			mysql
+				? `DELETE p FROM ${parts} AS p${forcePrimary} WHERE p.path = @path`
+				: `DELETE FROM ${parts} WHERE path = @path`,
+		),
 		deleteRowsOf,
 		sessionRowsUnder:
 			adapter === "sqlite" ? sql(`SELECT path FROM ${table} WHERE ${underDirectory("path")}`) : undefined,
-		deleteStagedUnder: sql(deleteStagedUnder),
-		deleteStaging: sql(`DELETE FROM ${parts} WHERE path >= @low AND path < @high AND ${startsWith("path", "@low")}`),
+		deleteStagedUnder,
+		deleteStaging: sql(
+			mysql
+				? `DELETE p FROM ${parts} AS p${forcePrimary} WHERE p.path >= @low AND p.path < @high AND ${startsWith("p.path", "@low")}`
+				: `DELETE FROM ${parts} WHERE path >= @low AND path < @high AND ${startsWith("path", "@low")}`,
+		),
 		hasStaging: sql(
 			`SELECT 1 AS found FROM ${parts} WHERE path >= @low AND path < @high AND ${startsWith("path", "@low")} LIMIT 1`,
 		),
@@ -2837,15 +2906,18 @@ function buildQueries(
 		lockSessionRowsForWrite:
 			adapter === "sqlite"
 				? undefined
-				: (count, under) =>
-						sql(
-							`SELECT path FROM ${table} WHERE path IN (${inList("p", count)})` +
-								// The rows under `@dir`, the only ones the directory delete takes: those whose prefix is
-								// exactly `@dir`, by the directory's range (on PostgreSQL of `path COLLATE "C"`), so the lock
-								// reads and locks only those rows (on MySQL and MariaDB, and the gaps around them).
-								(under ? ` OR (${underDirectory("path")})` : "") +
-								" ORDER BY path FOR UPDATE",
-						),
+				: (count, under) => {
+						const named = count > 0 || !under ? [`path IN (${inList("p", count)})`] : [];
+						// The rows under `@dir`, the only ones the directory delete takes: those whose prefix is exactly
+						// `@dir`, by the directory's range (on PostgreSQL of `path COLLATE "C"`), so the lock reads and
+						// locks only those rows (on MySQL and MariaDB, and the gaps around them, held to the range by the
+						// hint).
+						const range = under ? [`(${underDirectory("path")})`] : [];
+						return sql(
+							`SELECT path FROM ${table}${mysql && under ? forcePrimary : ""} ` +
+								`WHERE ${[...named, ...range].join(" OR ")} ORDER BY path FOR UPDATE`,
+						);
+					},
 		sessionRowsOf: mysql
 			? count => sql(`SELECT path FROM ${table} WHERE path IN (${inList("p", count)})`)
 			: undefined,
@@ -7700,14 +7772,37 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			if (under) {
 				if (this.#sqliteWrites) this.#sqliteWrites.every++;
 				for (const path of lockedUnder) if (this.#hashesStaging(path)) staged.add(path);
-				// The rows under `dir` the lock took and their parts, by their keys; then the parts under `dir` that
-				// have no row (a killed first write's staging).
-				for (const batch of batches(lockedUnder.sort(), BLOB_READ_BATCH)) {
-					for (const query of this.#q.deleteRowsOf(batch.length)) {
-						await run(transaction, query, listValues("p", batch));
+				// The rows under `dir` the lock took and their parts, by their keys (on MySQL and MariaDB one path per
+				// statement, see DialectQueries.deleteRowsOf); then the parts under `dir` that have no row (a killed
+				// first write's staging): on MySQL and MariaDB each by its key, found without a lock (see
+				// DialectQueries.deleteStagedUnder).
+				const stagedUnder = this.#q.deleteStagedUnder;
+				const deleteRowsOf = this.#q.deleteRowsOf;
+				if (deleteRowsOf) {
+					for (const batch of batches(lockedUnder.sort(), BLOB_READ_BATCH)) {
+						for (const query of deleteRowsOf(batch.length)) {
+							await run(transaction, query, listValues("p", batch));
+						}
+					}
+				} else {
+					// MySQL and MariaDB. Each row's parts go without #deleteParts' look: that look is a read without a
+					// lock, and at REPEATABLE READ the transaction's first such read fixes its snapshot. The read of the
+					// parts with no row below must be that first read, so that it holds every part committed before it,
+					// as the one `DELETE` of the range that read the latest rows did at this point. A delete of a row's
+					// parts that finds none locks the gap where they would be, between the keys either side of it, as the
+					// one `DELETE` of the range locked every gap in and next to it; no writer adds parts to a path whose
+					// row this delete holds.
+					for (const path of lockedUnder.sort()) {
+						await run(transaction, this.#q.deleteRow, { path });
+						await run(transaction, this.#q.deleteParts, { path });
 					}
 				}
-				await run(transaction, this.#q.deleteStagedUnder, under);
+				if ("find" in stagedUnder) {
+					const rowless = (await run(transaction, stagedUnder.find, under)) as PartKeyRow[];
+					for (const part of rowless) {
+						await run(transaction, stagedUnder.deleteOne, { path: part.path, offset: part.start_offset });
+					}
+				} else await run(transaction, stagedUnder, under);
 			}
 			for (const path of owned) await this.#deleteParts(transaction, path);
 			// In ascending order of the key ranges they lock, each from a path's staging prefix (#stagingPrefix),
@@ -8016,13 +8111,20 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * would wait for it. Then it answers, as `present`, the paths whose rows
 	 * it locked, and the caller changes only those. Otherwise (PostgreSQL, and
 	 * MySQL with `under`) it answers, as `locked`, every row it locked, and no
-	 * `present`: the caller changes every path. On MySQL and MariaDB the rows under the directory are read
-	 * by the directory's key range (see
-	 * {@link DialectQueries.lockSessionRowsForWrite}): the lock takes those
-	 * rows, the gaps between them and the gaps at either end of the range, up
-	 * to the nearest row outside it (MariaDB locks the first row past the
-	 * range too), and no other row or gap. PostgreSQL locks no gap.
-	 * Elsewhere nothing is answered; SQLite runs one writer at a time.
+	 * `present`: the caller changes every path. On MySQL and MariaDB the rows
+	 * under the directory are read by the directory's key range, held to it
+	 * by `FORCE INDEX (PRIMARY)` (see
+	 * {@link DialectQueries.lockSessionRowsForWrite}), with only the paths
+	 * not under it named: the lock takes every row in that range, the gaps
+	 * between them and the gaps at either end of the range, up to the
+	 * nearest row outside it (MariaDB locks the first row past the range
+	 * too), and no other row or gap. Besides the rows under the directory
+	 * the range holds every path that continues `@stem` with a character
+	 * from the space up to "." (the session's own `<stem>.jsonl`, a sibling
+	 * `<stem>-x/…`): at REPEATABLE READ InnoDB locks such a row as it reads
+	 * it, though the prefix compare leaves it out of the answer. PostgreSQL
+	 * locks no gap. Elsewhere nothing is answered; SQLite runs one writer at
+	 * a time.
 	 */
 	async #lockSessionRowsForWrite(
 		transaction: SqlSessionStorageTransaction,
@@ -8034,8 +8136,10 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		if (!lock) return { present: undefined, locked: [] };
 		const ordered = [...new Set(paths)].sort();
 		if (!there || under) {
-			const rows = (await run(transaction, lock(ordered.length, under !== undefined), {
-				...listValues("p", ordered),
+			const named =
+				under && this.#adapter === "mysql" ? ordered.filter(path => !path.startsWith(under.dir)) : ordered;
+			const rows = (await run(transaction, lock(named.length, under !== undefined), {
+				...listValues("p", named),
 				...under,
 			})) as PathRow[];
 			return { present: undefined, locked: rows };
@@ -8200,6 +8304,9 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * (or, on a small table, scans the primary key) into other blobs'
 	 * entries, which other transactions change under their own blob locks.
 	 * This one's row lock alone keeps every reference to it from changing.
+	 * MySQL also deletes one blob row per statement, by its key: an `IN` list
+	 * of 24 hashes in a table of 25 blobs read the whole table, locking a
+	 * blob another session names until this commits.
 	 */
 	async #deleteOrphans(transaction: SqlSessionStorageTransaction, locked: readonly string[]): Promise<string[]> {
 		if (locked.length === 0) return [];
@@ -8223,7 +8330,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		if (orphans.length === 0) return [];
 		const partPaths = orphans.map(hash => `${BLOB_PARTS_PATH}${hash}`);
 		const parts = await this.#takeRefs(transaction, partPaths);
-		for (const batch of batches(orphans, BLOB_READ_BATCH)) {
+		for (const batch of batches(orphans, this.#adapter === "mysql" ? 1 : BLOB_READ_BATCH)) {
 			await run(transaction, this.#q.deleteBlobs(batch.length), listValues("h", batch));
 		}
 		this.blobs.forget(orphans);

@@ -177,7 +177,8 @@ function mysqlFake(): {
 				const unchanged = JSON.stringify(existing) === JSON.stringify(next);
 				return mysqlResult(unchanged ? 0 : 2);
 			}
-			if (sql.startsWith("DELETE FROM omp_session_files_parts")) {
+			// MySQL deletes parts through the parts key (`DELETE p FROM ... AS p FORCE INDEX (PRIMARY) WHERE p.path`).
+			if (/^DELETE (?:p )?FROM omp_session_files_parts /.test(sql)) {
 				parts.delete(values[0] as string);
 				return mysqlResult(1);
 			}

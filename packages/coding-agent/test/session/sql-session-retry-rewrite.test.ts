@@ -55,7 +55,7 @@ const SECOND_ANSWER = "MARKER-SECOND-TURN-ANSWER";
 const NEXT_REPLY_OUTPUT_TOKENS = 7;
 
 /** A statement of a full write that an append never runs: the full write replaces the session's parts. */
-const FULL_WRITE_STATEMENT = /^DELETE FROM \S+_parts WHERE path = /;
+const FULL_WRITE_STATEMENT = /^DELETE (?:p )?FROM \S+_parts (?:AS p FORCE INDEX \(PRIMARY\) )?WHERE (?:p\.)?path = /;
 
 interface Hold {
 	readonly client: SqlSessionStorageClient;

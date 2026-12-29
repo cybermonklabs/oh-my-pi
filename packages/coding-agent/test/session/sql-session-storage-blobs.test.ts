@@ -2057,7 +2057,9 @@ describe("session blobs in the SQL session storage", () => {
 						wrap: client => {
 							gate = gatedClient(
 								deadlockLog(client, deadlocks),
-								new RegExp(`^SELECT path FROM \\S*\\b${db.table}\\b WHERE path IN \\(.*FOR UPDATE$`),
+								new RegExp(
+									`^SELECT path FROM \\S*\\b${db.table}\\b(?: FORCE INDEX \\(PRIMARY\\))? WHERE path IN \\(.*FOR UPDATE$`,
+								),
 								"after",
 							);
 							return gate.client;
@@ -2353,7 +2355,9 @@ describe("session blobs in the SQL session storage", () => {
 						wrap: client => {
 							gate = gatedClient(
 								client,
-								new RegExp(`^SELECT path FROM \\S*\\b${db.table} WHERE path IN \\(.* FOR UPDATE$`),
+								new RegExp(
+									`^SELECT path FROM \\S*\\b${db.table}(?: FORCE INDEX \\(PRIMARY\\))? WHERE path IN \\(.* FOR UPDATE$`,
+								),
 							);
 							return gate.client;
 						},
