@@ -1,6 +1,7 @@
 import { logger } from "@oh-my-pi/pi-utils";
 import { VERSION } from "@oh-my-pi/pi-utils/dirs";
 import type { Settings } from "../config/settings";
+import type { CostGateApi } from "../session/cost-gate";
 import type { CustomEntry } from "../session/session-entries";
 import type { SessionManager } from "../session/session-manager";
 import intentField from "../prompts/spotlight/intent-field.md" with { type: "text" };
@@ -188,14 +189,16 @@ export class SpotlightExperiment implements SpotlightSession {
 
 /**
  * Starts the experiment for a session when `spotlight.experiment.enabled`: journals the `spotlight:session` entry
- * and wakes Spotlight, which ranks both shaping and `find`.
+ * and wakes Spotlight, which ranks both shaping and `find`. `costGate` is the session tree's current gate, read
+ * before each ranking.
  */
 export function startSpotlightExperiment(
 	settings: Settings,
 	sessionManager: SessionManager,
+	costGate?: () => CostGateApi | undefined,
 ): SpotlightExperiment | undefined {
 	if (!cfgSpotlightExperimentEnabled.get(settings)) return undefined;
-	const client = spotlightClient(settings);
+	const client = spotlightClient(settings, costGate);
 	const experiment = new SpotlightExperiment(client, cfgSpotlightThinking.get(settings), sessionManager, {
 		holdout: cfgSpotlightExperimentHoldout.get(settings),
 		scoreFree: cfgSpotlightExperimentScoreFree.get(settings),
@@ -215,11 +218,12 @@ export function standaloneFindSpotlight(settings: Settings): Pick<SpotlightSessi
 	return { client: spotlightClient(settings), thinking: cfgSpotlightThinking.get(settings) };
 }
 
-function spotlightClient(settings: Settings): SpotlightClient {
+function spotlightClient(settings: Settings, costGate?: () => CostGateApi | undefined): SpotlightClient {
 	return new SpotlightClient({
 		url: cfgSpotlightUrl.get(settings),
 		model: cfgSpotlightModel.get(settings),
 		timeoutMs: cfgSpotlightTimeoutMs.get(settings),
+		costGate,
 	});
 }
 

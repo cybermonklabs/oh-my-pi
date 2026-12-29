@@ -1,4 +1,5 @@
 import { logger } from "@oh-my-pi/pi-utils";
+import type { CostGateApi } from "../session/cost-gate";
 import { StencilCredential } from "../stencil/credential";
 import { DEFAULT_SPOTLIGHT_MODEL, DEFAULT_SPOTLIGHT_URL, type SpotlightThinking } from "./types";
 
@@ -60,6 +61,11 @@ export interface SpotlightClientOptions {
 	timeoutMs: number;
 	credential?: StencilCredential;
 	fetch?: typeof fetch;
+	/**
+	 * The cost gate of the session the rankings serve: read right before each request leaves, so a session past
+	 * `session.maxCost` sends none (`CostCapError`). Unset outside a session (`omp find`).
+	 */
+	costGate?: () => CostGateApi | undefined;
 }
 
 /**
@@ -74,6 +80,7 @@ export class SpotlightClient {
 	/** The credential was created here, so close() releases its auth store; an injected one stays the caller's. */
 	#ownsCredential: boolean;
 	#fetch: typeof fetch;
+	readonly #costGate: (() => CostGateApi | undefined) | undefined;
 	#warming?: Promise<void>;
 
 	constructor(options: SpotlightClientOptions) {
@@ -83,6 +90,7 @@ export class SpotlightClient {
 		this.#credential = options.credential ?? new StencilCredential();
 		this.#ownsCredential = options.credential === undefined;
 		this.#fetch = options.fetch ?? fetch;
+		this.#costGate = options.costGate;
 	}
 
 	/**
@@ -108,6 +116,8 @@ export class SpotlightClient {
 		const deadline = AbortSignal.timeout(timeoutMs);
 		const started = performance.now();
 		let response: Response;
+		// Each ranking is priced per call: the session's cap is read after the credential wait, in the step that sends.
+		this.#costGate?.()?.admit();
 		try {
 			response = await this.#fetch(this.url, {
 				method: "POST",
@@ -138,9 +148,14 @@ export class SpotlightClient {
 			throw new SpotlightError(`spotlight HTTP ${response.status}: ${message}`, response.status, code);
 		}
 		const reply = parseReply(text, Object.keys(request.questions), request.items.length);
+		const costUsd = Number(response.headers.get("stencil-cost-usd") ?? 0) || 0;
+		// What the ranking cost goes on the session tree's spend, so these calls bring the cap nearer as the session's
+		// own requests do. An account Stencil exempts is charged nothing and reports the would-be price, so its gate
+		// counts a ceiling, never less than it spent.
+		this.#costGate?.()?.record(costUsd);
 		return {
 			...reply,
-			costUsd: Number(response.headers.get("stencil-cost-usd") ?? 0) || 0,
+			costUsd,
 			ms,
 			requestId: response.headers.get("x-request-id"),
 		};

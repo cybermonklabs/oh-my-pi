@@ -88,6 +88,8 @@ export const sharpshooterBackend: MemoryBackend = {
 				settings,
 				modelRegistry,
 				sessionId: session.sessionId,
+				// The pass spends this session's money while it holds the timer, so it reads this session's gate.
+				costGate: () => session.costGate,
 			});
 			try {
 				const unsubscribe = session.subscribe(event => {
@@ -148,6 +150,7 @@ export const sharpshooterBackend: MemoryBackend = {
 			settings: session.settings,
 			modelRegistry: session.modelRegistry,
 			sessionId: session.sessionId,
+			costGate: () => session.costGate,
 			force: true,
 		});
 	},

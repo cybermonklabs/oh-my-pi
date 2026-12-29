@@ -7,6 +7,7 @@ import { logger } from "@oh-my-pi/pi-utils";
 import { type RoleChainCandidate, resolveConfiguredModelPatterns, resolveRoleChain } from "../config/model-resolver";
 import { roleCandidatePool } from "../config/model-roles";
 import { type Settings, settings } from "../config/settings";
+import type { CostGateApi } from "../session/cost-gate";
 import { type SttStreamHandle, sttClient } from "./asr-client";
 import { downloadSttModel, isSttModelCached } from "./downloader";
 import { resolveSttModelSpec, type SttModelKey } from "./models";
@@ -49,6 +50,13 @@ export interface STTControllerDependencies {
 	settings: Settings;
 	registry: SttRegistry;
 	getSessionId?: () => string;
+	/**
+	 * The cost gate of the session the dictation is typed into. A cloud transcription is billed
+	 * (`TranscriptionResult.usage`), so the session's cap holds it and is charged what it cost. It still passes no
+	 * model-call guard (`pi-ai/transcription`): a cooling route must not keep a person from dictating, but a session
+	 * that reached `session.maxCost` sends nothing more, dictation included.
+	 */
+	costGate?: () => CostGateApi | undefined;
 }
 
 /** Coordinates native microphone capture with streaming local or buffered cloud transcription. */
@@ -64,6 +72,7 @@ export class STTController {
 	readonly #settings: Settings;
 	readonly #registry: SttRegistry | undefined;
 	readonly #getSessionId: (() => string) | undefined;
+	readonly #costGate: (() => CostGateApi | undefined) | undefined;
 
 	// Live streaming capture.
 	#stream: SttStreamHandle | null = null;
@@ -94,11 +103,13 @@ export class STTController {
 			this.#settings = dependencies?.settings ?? settings;
 			this.#registry = dependencies?.registry;
 			this.#getSessionId = dependencies?.getSessionId;
+			this.#costGate = dependencies?.costGate;
 		} else {
 			this.#createCapture = onAudio => new AudioCapture(16_000, onAudio);
 			this.#settings = createCaptureOrDependencies?.settings ?? settings;
 			this.#registry = createCaptureOrDependencies?.registry;
 			this.#getSessionId = createCaptureOrDependencies?.getSessionId;
+			this.#costGate = createCaptureOrDependencies?.costGate;
 		}
 	}
 
@@ -336,6 +347,8 @@ export class STTController {
 		let failed = false;
 		let finalText = "";
 		try {
+			// A session past its cap sends nothing more, dictation included: refused here with the cap's error.
+			this.#costGate?.()?.admit();
 			const language = cfgSttLanguage.get(this.#settings);
 			const result = await transcribeAudio(
 				model,
@@ -352,6 +365,7 @@ export class STTController {
 				},
 			);
 			finalText = result.text.trim();
+			this.#costGate?.()?.record(result.usage.cost.total);
 		} catch (err) {
 			failed = true;
 			if (!this.#disposed) {
