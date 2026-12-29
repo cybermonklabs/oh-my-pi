@@ -677,6 +677,8 @@ def skip_verdict(res):
 
 
 EVENT_START = re.compile(r'\{\s*"type"\s*:')
+# A line of a report that starts a JSON object, whether or not it reaches the `type` key.
+OBJECT_START = re.compile(r'\s*\{\s*"')
 
 
 def libtest_event(line):
@@ -1711,10 +1713,12 @@ def passing_outputs(results_dir, unreadable):
     """(report, test, output) of each test that passed in a results directory: the passing cases of
     each JUnit report (nextest, bun) and the `ok` events of each libtest log (the pi-shell set).
     Nothing read here is a list the tested commit is judged by, so nothing here stops sc.py: a
-    report that does not parse, one that cannot be read, and an event whose `stdout` is not text
-    are each named in `unreadable` (the file, and the line where one line is what could not be
-    read) and left out, so the unit reads UNKNOWN by name rather than passing, or raising and
-    taking the other rows' verdicts with it."""
+    report that does not parse, one that cannot be read, a report line that does not parse
+    (wherever the write stopped), and an event whose `stdout` is present and is not a JSON string
+    (`null` included), are each named in `unreadable` (the file, and the line where one line is
+    what could not be read) and left out,
+    so the unit reads UNKNOWN by name rather than passing on what was read, or raising and taking
+    the other rows' verdicts with it."""
     for dp, dirs, files in os.walk(results_dir):
         dirs.sort()
         for f in sorted(files):
@@ -1737,9 +1741,20 @@ def passing_outputs(results_dir, unreadable):
                     with open(p, encoding="utf-8", errors="replace") as fh:
                         for n, line in enumerate(fh, 1):
                             ev = libtest_event(line)
-                            if ev and ev.get("type") == "test" and ev.get("event") == "ok":
-                                out = ev.get("stdout") or ""
+                            if ev is None:
+                                # A line that starts a JSON object and does not parse (a write
+                                # that stopped mid-line, wherever it stopped) is this run's
+                                # report, not a test's output: name it, rather than read the unit
+                                # without it. A line that starts no object is the binary's text.
+                                if EVENT_START.search(line) or OBJECT_START.match(line):
+                                    unreadable.append(f"{rel}:{n} (a report line that does not parse)")
+                                continue
+                            if ev.get("type") == "test" and ev.get("event") == "ok":
+                                out = ev["stdout"] if "stdout" in ev else ""
                                 if not isinstance(out, str):
+                                    # `false`, `0`, `[]`, `{}` and `null` are output this scan
+                                    # cannot read, not output it read as empty; only `stdout`
+                                    # absent is a test that printed nothing.
                                     unreadable.append(f"{rel}:{n} (`stdout` is {type(out).__name__}, not text)")
                                     continue
                                 yield p, ev.get("name", "?"), out
@@ -4510,13 +4525,18 @@ def selftest():
     def tested_tree(tree, files=None, links=None):
         """tree/, the tested commit's checkout: the repository's own lists (.github/sami-checks/*.txt
         and .github/sami/*.txt), each a regular file, but each of files {rel: text} holding its text,
-        and each of links {rel: text} a link to a file outside tree/ that holds text."""
+        or holding no file at all where its text is None, and each of links {rel: text} a link to a
+        file outside tree/ that holds text."""
         for sub in (".github/sami-checks", ".github/sami"):
             os.makedirs(os.path.join(tree, sub))
             for name in os.listdir(os.path.join(tool_root, sub)):
                 if name.endswith(".txt"):
                     shutil.copyfile(os.path.join(tool_root, sub, name), os.path.join(tree, sub, name))
         for rel, text in (files or {}).items():
+            if text is None:
+                if os.path.lexists(os.path.join(tree, rel)):
+                    os.remove(os.path.join(tree, rel))
+                continue
             put(tree, rel, text)
         for rel, text in (links or {}).items():
             target = os.path.join(os.path.dirname(tree), "outside-the-tree-" + rel.replace("/", "-"))
@@ -4645,6 +4665,32 @@ def selftest():
     step_cases["an object stdout, the row not planned"] = ({}, False, None, None, None, "set-runner,checkts", {probe_log: object_out})
     step_cases["a report that is not there, the row planned"] = ({}, False, None, None, None, planned, {gone_log: None})
     step_cases["a report that is not there, the row not planned"] = ({}, False, None, None, None, "set-runner,checkts", {gone_log: None})
+    # A report line that does not parse, wherever the write stopped (after the key and its colon,
+    # or inside the `type` key itself), and an event whose `stdout` is present and is not a JSON
+    # string are this run's report too, whatever their type: each reads UNKNOWN by file and line,
+    # rather than the unit passing on what was read around them. The controls: a line that starts
+    # no JSON object is the binary's own text and is read by nobody, an event with no `stdout` at
+    # all is a test that printed nothing and passes, and a skip line no list names is a fault,
+    # which outranks a report that could not be read.
+    cut_line = '{"type": "test", "event": "ok", "name": "probe::cut", "stdout": "the writer stopp'
+    key_cut_line = '{"type'
+    truncated_out = text_out + cut_line + "\n"
+    key_cut_out = text_out + key_cut_line + "\n"
+    falsey_out = "".join(json.dumps(dict(probe_ok, stdout=v)) + "\n" for v in (False, 0, [], {}, None))
+    plain_out = "running 2 tests\n" + text_out + "test probe::prints ... ok\n" + text_out
+    silent_out = json.dumps(probe_ok) + "\n" + text_out
+    fault_out = json.dumps(dict(probe_ok, stdout=nm_said + "\n")) + "\n" + cut_line + "\n"
+    step_cases["a truncated event, the row planned"] = ({}, False, None, None, None, planned, {probe_log: truncated_out})
+    step_cases["a truncated event, the row not planned"] = ({}, False, None, None, None, "set-runner,checkts", {probe_log: truncated_out})
+    step_cases["an event cut inside the type key, the row planned"] = ({}, False, None, None, None, planned, {probe_log: key_cut_out})
+    step_cases["false, 0, [], {} and null as stdout, the row planned"] = ({}, False, None, None, None, planned, {probe_log: falsey_out})
+    step_cases["ordinary text beside the events, the row planned"] = ({}, False, None, None, None, planned, {probe_log: plain_out})
+    step_cases["no stdout at all, the row planned"] = ({}, False, None, None, None, planned, {probe_log: silent_out})
+    step_cases["a fault beside an unreadable event, the row planned"] = ({}, False, None, None, None, planned, {probe_log: fault_out})
+    # A skip-forms list the step cannot read stops it on any plan: the tested commit holding no such
+    # file at all stops a run that plans only checkts, where the tree's own regular file leaves it
+    # passing (the control above).
+    step_cases["skip-lines, no list at all"] = ({}, False, None, ({}, {not_markers_rel: None}), nm_said)
     import concurrent.futures
     with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
         ran = dict(zip(step_cases, pool.map(lambda a: run_step(*a), step_cases.values())))
@@ -4657,10 +4703,14 @@ def selftest():
     check("summary step: skip-lines reads the tested commit's skip-forms-not-markers.txt (tree/), not the dispatch branch's",
           {k: ran[k][6] for k in ("skip-lines, the tree's list", "skip-lines, the tool's list")},
           {"skip-lines, the tree's list": "PASS", "skip-lines, the tool's list": "FAIL"})
-    check("summary step: a skip-forms list the step cannot read stops it by name, with no verdict",
-          {k: (ran[k][0], ran[k][2], ran[k][6], "is a link, so" in ran[k][1])
-           for k in ("skip-lines, the tree's list", "skip-lines, a link")},
-          {"skip-lines, the tree's list": (0, "PASS", "PASS", False), "skip-lines, a link": (2, None, None, True)})
+    check("summary step: a skip-forms list the step cannot read stops it by name, with no verdict, on any plan",
+          {k: (ran[k][0], ran[k][2], ran[k][6], said in ran[k][1])
+           for k, said in (("skip-lines, the tree's list", "is a link, so"),
+                           ("skip-lines, a link", "is a link, so"),
+                           ("skip-lines, no list at all", "no skip-forms exception list at"))},
+          {"skip-lines, the tree's list": (0, "PASS", "PASS", False),
+           "skip-lines, a link": (2, None, None, True),
+           "skip-lines, no list at all": (2, None, None, True)})
     check("summary step: a run-time report the scan cannot read reads UNKNOWN by name, keeps every other row's verdict, and is not read at all for a row the run does not plan",
           {k: (ran[k][0], ran[k][2], ran[k][6], (ran[k][7] or {}).get("checkts"), name in ran[k][3])
            for k, name in (("a text stdout, the row planned", "probe.log"),
@@ -4673,6 +4723,25 @@ def selftest():
            "an object stdout, the row not planned": (0, "PASS", None, "PASS", False),
            "a report that is not there, the row planned": (2, "UNKNOWN", "UNKNOWN", "PASS", True),
            "a report that is not there, the row not planned": (0, "PASS", None, "PASS", False)})
+    check("summary step: a report line the scan cannot read is named by file and line wherever the write stopped, where the binary's own text and a test that printed nothing are read as they are and a fault outranks what could not be read",
+          {k: (ran[k][0], ran[k][2], ran[k][6], (ran[k][7] or {}).get("checkts"), all(n in ran[k][3] for n in names))
+           for k, names in (("a truncated event, the row planned", ("probe.log:2 (a report line that does not parse)",)),
+                            ("a truncated event, the row not planned", ("probe.log",)),
+                            ("an event cut inside the type key, the row planned", ("probe.log:2 (a report line that does not parse)",)),
+                            ("false, 0, [], {} and null as stdout, the row planned",
+                             ("5 report(s) could not be read", "probe.log:1 (`stdout` is bool, not text)",
+                              "probe.log:2 (`stdout` is int, not text)", "probe.log:3 (`stdout` is list, not text)",
+                              "probe.log:4 (`stdout` is dict, not text)", "probe.log:5 (`stdout` is NoneType, not text)")),
+                            ("ordinary text beside the events, the row planned", ("report(s) could not be read",)),
+                            ("no stdout at all, the row planned", ("report(s) could not be read",)),
+                            ("a fault beside an unreadable event, the row planned", ("report(s) could not be read",)))},
+          {"a truncated event, the row planned": (2, "UNKNOWN", "UNKNOWN", "PASS", True),
+           "a truncated event, the row not planned": (0, "PASS", None, "PASS", False),
+           "an event cut inside the type key, the row planned": (2, "UNKNOWN", "UNKNOWN", "PASS", True),
+           "false, 0, [], {} and null as stdout, the row planned": (2, "UNKNOWN", "UNKNOWN", "PASS", True),
+           "ordinary text beside the events, the row planned": (0, "PASS", "PASS", "PASS", False),
+           "no stdout at all, the row planned": (0, "PASS", "PASS", "PASS", False),
+           "a fault beside an unreadable event, the row planned": (1, "FAIL", "FAIL", "PASS", False)})
     # The rust-test-compare job's comparison step, run as that job runs it, reads the tested commit's
     # rust-test-known-failures.txt (tree/), the list the seeded and cold gates ran with (the gate
     # rows below), not the dispatch branch's (tool/). The two runs' attempts differ for a test of a
