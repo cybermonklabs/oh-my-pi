@@ -1023,9 +1023,8 @@ setting. The file is then rewritten for its roots only where these changed, a ro
 subagent took from a live edit of that setting during its run stays while the setting holds
 it, and a root that only the header holds is not kept. A spec whose policy part is missing or
 holds a shape that no spawn writes takes the policy of a file without `spawnSpec`, with the
-cache-warming cap `streaming`, but still takes its credential source and workspace roots from
-the live parent (the root session where the parent is not live). Its header's roots are written
-as above, from that policy and the live setting, never from the malformed part or the old header.
+cache-warming cap `streaming`: no credential source and no workspace roots of the live parent.
+Its header's roots are written as above, from the live setting alone.
 Where the working directory of the session its live inputs come from is not the file's,
 both builds of the secret mask, when the session is created and when `secrets.enabled` turns on
 later, load the project secrets (`.omp/secrets.yml`) of that session's directory beside those

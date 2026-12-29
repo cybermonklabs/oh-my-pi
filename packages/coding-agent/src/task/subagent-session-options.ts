@@ -448,11 +448,11 @@ export async function buildSubagentSession(input: SubagentBuildInput): Promise<A
 		}
 		// A revive of a record that holds a spawn spec (the warm revive too) writes its file header's workspace roots
 		// once, before the build, as the roots the build uses: the policy's (at a cold revive, the live parent's, or the
-		// root's where the parent is not live) and the live settings'. A cold spec whose policy part is missing or
-		// malformed also takes the live parent's policy roots. The SDK's merge then changes nothing, so a warm revive
-		// rewrites the file for its roots only where these changed, and a root the run took from a live settings edit
-		// stays while the setting holds it. A root only the reopened header holds, which a writer of the session store
-		// can edit, is not kept. A record with no spec keeps its header's roots, as before spawn specs.
+		// root's where the parent is not live) and the live settings'. A spec whose policy part is missing or malformed
+		// brings no policy roots, so only the live setting's roots are written. The SDK's merge then changes nothing, so
+		// a warm revive rewrites the file for its roots only where these changed, and a root the run took from a live
+		// settings edit stays while the setting holds it. A root only the reopened header holds, which a writer of the
+		// session store can edit, is not kept. A record with no spec keeps its header's roots, as before spawn specs.
 		if (revive && !revive.legacy?.keepHeaderRoots) {
 			await sessionManager.setAdditionalDirectories([
 				...(spec.policy.additionalDirectories ?? []),

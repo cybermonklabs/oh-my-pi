@@ -4,7 +4,8 @@
  * artifacts dir, settings overlay, list of live inputs and wake limits, the shape of its policy part, and the
  * workspace roots of its file's header); the cold revive builds the subagent from the live values instead: the
  * depth of the live parent chain, the ids of the registry ref, the live parent's credential source, roots, cost
- * gate and extensions, the constants every spawn writes, and limits no looser than the live settings. It builds in
+ * gate and extensions, the constants every spawn writes, and limits no looser than the live settings. A policy part
+ * no spawn writes gets neither the parent's credential source nor its roots. The cold revive builds in
  * the cwd of its file's header, where its tools run, not the cwd of the edited policy. A revive writes the header's
  * workspace roots once, as the roots its session uses, so a warm revive rewrites no file for unchanged roots and a
  * root the run took from the live settings stays.
@@ -580,6 +581,7 @@ describe("a cold revive of a record whose stored soft request budget was edited 
 describe("a cold revive of a record whose stored policy part has a shape no spawn writes, and whose header's roots were edited", () => {
 	const id = "MalformedPolicy";
 	let env: ReviveEnv | undefined;
+	let root: LiveParent | undefined;
 	let revived: RevivedSubagent | undefined;
 	let failure: string | undefined;
 	let changed = 0;
@@ -598,6 +600,7 @@ describe("a cold revive of a record whose stored policy part has a shape no spaw
 			},
 		);
 		env = opened.env;
+		root = opened.root;
 		elsewhere = path.join(env.root, "elsewhere");
 		await fs.mkdir(elsewhere, { recursive: true });
 		changed = await editStoredSpawnSpecs(opened.sessionFile, spec => {
@@ -637,7 +640,49 @@ describe("a cold revive of a record whose stored policy part has a shape no spaw
 		if (!revived) throw new Error(`The revive built no session: ${failure}`);
 		expect(revived.session.sessionManager.getAdditionalDirectories()).not.toContain(elsewhere);
 	});
+
+	it("policy.additionalDirectories and policy.credentialSourceSessionId: neither, though the live parent has both", () => {
+		if (!revived || !root) throw new Error(`The revive built no session: ${failure}`);
+		expect(root.toolSession.additionalDirectories).toHaveLength(1);
+		expect(root.toolSession.getCredentialSourceSessionId?.()).toBeString();
+		expect(takenFromParent(revived)).toEqual(NEITHER);
+	});
 });
+
+/** What a revive took from the live parent: its extra workspace folders and its credential source. */
+const takenFromParent = ({ build: { options } }: RevivedSubagent) => ({
+	additionalDirectories: options.additionalDirectories,
+	credentialSourceSessionId: options.credentialSourceSessionId,
+});
+const NEITHER = { additionalDirectories: undefined, credentialSourceSessionId: undefined };
+
+// `vibe/runtime.ts` passes a worker neither of the two. With the parent's credential source, a worker would copy an
+// account a person pinned there, and go on spending that account's reserve.
+it.each(["healthy", "damaged"])(
+	"a cold revive of a vibe worker whose stored policy part is %s takes neither its live parent's folders nor its credential source",
+	async state => {
+		const id = "VibePolicy";
+		const env = await openReviveEnv();
+		try {
+			const root = env.createLiveParent();
+			env.installColdReviver(root);
+			const spawned = await env.spawn(taskSpawn(env, root.toolSession, id, NEITHER));
+			await env.park(id);
+			if (state === "damaged") {
+				const changed = await editStoredSpawnSpecs(spawned.sessionFile, spec => {
+					part(spec, "policy").taskDepth = "x";
+				});
+				expect(changed).toBeGreaterThan(0);
+			}
+			env.dropWarmReviver(id);
+
+			expect(takenFromParent(await env.revive(id))).toEqual(NEITHER);
+		} finally {
+			await env.close();
+		}
+	},
+	60_000,
+);
 
 describe("a warm revive of a subagent whose spawner has a workspace root", () => {
 	const id = "WarmRoots";
