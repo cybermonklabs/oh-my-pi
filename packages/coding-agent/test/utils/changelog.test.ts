@@ -55,6 +55,16 @@ const PTY_MARKER_DEADLINE_MS = 60_000;
 const PTY_POST_MARKER_OBSERVE_MS = 5_000;
 /** Marker deadline plus observation window, with slack for spawn and `script` teardown. */
 const PTY_TEST_TIMEOUT_MS = PTY_MARKER_DEADLINE_MS + PTY_POST_MARKER_OBSERVE_MS + 30_000;
+/**
+ * Environment variable carrying this run's private marker into the PTY child
+ * tree, so the teardown below and its row count this spawn's processes and
+ * never another file's `bun src/cli.ts`.
+ */
+const PTY_CHILD_MARKER_VAR = "PI_TEST_CHANGELOG_PTY_MARKER";
+/** How long the teardown waits for the marked processes to end after SIGTERM. */
+const PTY_CHILD_TERM_GRACE_MS = 5_000;
+/** How long it then waits after SIGKILL before it reports what is still running. */
+const PTY_CHILD_KILL_GRACE_MS = 2_000;
 
 function release(major: number, minor: number, patch: number, body: string): ChangelogEntry {
 	const heading = `## [${major}.${minor}.${patch}] - 2026-07-11`;
@@ -393,6 +403,107 @@ async function waitForChangelogMarker(
 	return await readLastChangelogVersion(agentDir);
 }
 
+/** A process of the PTY tree, pinned by its kernel start mark so a reused pid is not mistaken for it. */
+interface PtyProcess {
+	readonly pid: number;
+	/** `/proc/<pid>/stat` field 22, the 20th after the comm field: the start in clock ticks since boot. */
+	readonly start: string;
+}
+
+/** `/proc/<pid>/stat` after the comm field, which may itself hold spaces and parentheses. */
+async function statFields(pid: number): Promise<string[] | undefined> {
+	let stat: string;
+	try {
+		stat = await fs.readFile(`/proc/${pid}/stat`, "utf8");
+	} catch {
+		return undefined;
+	}
+	return stat.slice(stat.lastIndexOf(")") + 2).split(" ");
+}
+
+/**
+ * Every live process whose environment carries `marker`.
+ *
+ * `script` runs the CLI in a session of its own, and that session is reparented
+ * away from this test as soon as `script` exits, so a walk from the spawned pid
+ * stops naming it. The marker names it wherever it lands.
+ */
+async function processesWithMarker(marker: string): Promise<PtyProcess[]> {
+	const found: PtyProcess[] = [];
+	for (const entry of await fs.readdir("/proc")) {
+		if (!/^\d+$/.test(entry)) continue;
+		const pid = Number(entry);
+		let environ: Buffer;
+		try {
+			environ = await fs.readFile(`/proc/${pid}/environ`);
+		} catch {
+			continue; // Gone, or another user's: neither can be this spawn's.
+		}
+		if (!environ.toString("utf8").includes(marker)) continue;
+		const fields = await statFields(pid);
+		// A zombie holds no code and cannot write: its parent has yet to reap it.
+		if (!fields || fields[0] === "Z" || fields[0] === "X") continue;
+		found.push({ pid, start: String(fields[19]) });
+	}
+	return found.sort((left, right) => left.pid - right.pid);
+}
+
+/** The processes of `tree` that still run under the same start mark. */
+async function stillRunning(tree: readonly PtyProcess[]): Promise<PtyProcess[]> {
+	const alive: PtyProcess[] = [];
+	for (const process_ of tree) {
+		const fields = await statFields(process_.pid);
+		if (!fields || fields[0] === "Z" || fields[0] === "X") continue;
+		if (String(fields[19]) !== process_.start) continue; // The pid came round again.
+		alive.push(process_);
+	}
+	return alive;
+}
+
+/**
+ * What `tree` left running: the known processes first, which costs three reads
+ * and so reports a teardown that returned before its signals landed, then a
+ * walk for a marked process that forked after `tree` was taken.
+ */
+async function ptyProcessesLeft(tree: readonly PtyProcess[], marker: string): Promise<PtyProcess[]> {
+	const alive = await stillRunning(tree);
+	if (alive.length > 0) return alive;
+	return await processesWithMarker(marker);
+}
+
+/**
+ * Ends every process this spawn started and returns the ones still running.
+ *
+ * Polite first, then hard: the CLI answers SIGHUP and SIGTERM with its own
+ * asynchronous shutdown, which has taken more than a minute on a loaded runner
+ * (`postmortem.ts`), while `proc.kill()` alone waits for nothing under
+ * `script`. Each pass re-reads the marker, so a process forked between the
+ * passes is signalled too.
+ */
+async function endPtyProcessTree(tree: readonly PtyProcess[], marker: string): Promise<PtyProcess[]> {
+	for (const [signal, graceMs] of [
+		["SIGTERM", PTY_CHILD_TERM_GRACE_MS],
+		["SIGKILL", PTY_CHILD_KILL_GRACE_MS],
+	] as const) {
+		let alive = await ptyProcessesLeft(tree, marker);
+		if (alive.length === 0) return [];
+		for (const process_ of alive) {
+			try {
+				process.kill(process_.pid, signal);
+			} catch {} // It exited between the walk and the signal.
+		}
+		// Integration teardown: the only event here is the kernel reaping a
+		// process in another session, which no fake clock produces.
+		const deadline = Date.now() + graceMs;
+		while (Date.now() < deadline) {
+			alive = await stillRunning(alive);
+			if (alive.length === 0) break;
+			await Bun.sleep(50);
+		}
+	}
+	return await ptyProcessesLeft(tree, marker);
+}
+
 describe.skipIf(!hasPtyHarness)("interactive startup changelog PTY smoke", () => {
 	test(
 		"does not dump packaged changelog history on first install with uncollapsed notes",
@@ -409,6 +520,10 @@ describe.skipIf(!hasPtyHarness)("interactive startup changelog PTY smoke", () =>
 						path.join(agentDir, "config.yml"),
 						`setupVersion: ${CURRENT_SETUP_VERSION}\ncollapseChangelog: false\n`,
 					);
+
+					// A marker private to this spawn, so the teardown and its row below
+					// name these processes and nothing else on the runner.
+					const childMarker = `changelog-pty-${process.pid}-${crypto.randomUUID()}`;
 
 					const proc = Bun.spawn(
 						[
@@ -443,6 +558,7 @@ describe.skipIf(!hasPtyHarness)("interactive startup changelog PTY smoke", () =>
 								PI_NO_TITLE: "1",
 								NO_COLOR: "1",
 								TERM: "xterm-256color",
+								[PTY_CHILD_MARKER_VAR]: childMarker,
 							},
 						},
 					);
@@ -454,6 +570,7 @@ describe.skipIf(!hasPtyHarness)("interactive startup changelog PTY smoke", () =>
 
 					let marker: string | undefined;
 					let exitedBeforeStop: boolean;
+					let left: PtyProcess[] = [];
 					try {
 						// Cold-start time tracks runner load, so wait for the marker the first-run
 						// path persists rather than racing it against a fixed window.
@@ -469,12 +586,21 @@ describe.skipIf(!hasPtyHarness)("interactive startup changelog PTY smoke", () =>
 						}
 						exitedBeforeStop = exited;
 					} finally {
-						proc.kill();
+						// `script` is the only process this test can name by its pid, and it
+						// is not the one that outlives the test: it starts the shell, and the
+						// CLI under it, in a session of its own. Take the tree while it is
+						// still whole, then end all of it.
+						const tree = await processesWithMarker(childMarker);
+						left = await endPtyProcessTree(tree, childMarker);
 					}
 					const [stdout, stderr] = await outputs;
 					await proc.exited;
 					const output = Buffer.from(stdout).toString("utf8");
 
+					// The row for the leak: the teardown above returns only once every
+					// process it started is gone, so a `bun src/cli.ts` of this spawn can
+					// never outlive the test.
+					expect(left.map(process_ => process_.pid)).toEqual([]);
 					expect(exitedBeforeStop).toBe(false);
 					expect(Buffer.byteLength(output)).toBeLessThan(PTY_STARTUP_OUTPUT_CEILING);
 					expect(output).not.toContain("## [");
