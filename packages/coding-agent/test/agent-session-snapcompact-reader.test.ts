@@ -438,9 +438,9 @@ describe("snapcompact archive read by another model", () => {
 		expect(await textRead(session, summary)).not.toContain("LEFT-MARKER");
 	});
 
-	it("finds the newest compaction a summary matches once a newer one joins the branch", async () => {
+	it("reads a summary's own compaction once a newer one with its text and time joins the branch", async () => {
 		const sessionManager = SessionManager.inMemory();
-		// Both compactions get one timestamp, the summary's, so the summary matches each.
+		// Both compactions get one timestamp and one text, the summary's; only the entry it was made from is its own.
 		const at = new Date();
 		const compactAt = (keptId: string, marker: string) => {
 			setSystemTime(at);
@@ -474,8 +474,8 @@ describe("snapcompact archive read by another model", () => {
 			);
 		expect(matching?.id).toBe(newer);
 		const text = await textRead(session, summary);
-		expect(text).toContain("NEWER");
-		expect(text).not.toContain("OLDER");
+		expect(text).toContain("OLDER");
+		expect(text).not.toContain("NEWER");
 	});
 
 	it.each([
@@ -689,11 +689,11 @@ describe("snapcompact archive read by another model", () => {
 		expect(renders()).toBe(1);
 	});
 
-	it("gives Claude the no-reasoning view of a newer archive with reasoning that a legendless summary matches", async () => {
+	it("keeps Claude on a legendless summary's own archive once a newer one with reasoning, its text and time follows", async () => {
 		const sessionManager = SessionManager.inMemory();
 		const older = await renderArchive("OLDER-SOURCE", claude, false);
 		const newer = await renderArchive("NEWER-SOURCE", claude);
-		// Both compactions get one timestamp and the extension's summary, so the live summary matches each.
+		// Both compactions get one timestamp and the extension's summary; only the first is the live summary's own.
 		const at = new Date();
 		const compactAt = (keptId: string, preserveData: Record<string, unknown> | undefined) => {
 			setSystemTime(at);
@@ -713,14 +713,16 @@ describe("snapcompact archive read by another model", () => {
 		sessionManager.appendMessage(gptReply([{ type: "text", text: "Kept reply." }]));
 		const { session } = startSession(sessionManager, gpt);
 		const summary = liveSummary(session);
-		expect(await textRead(session, summary, claude)).toContain("OLDER-SOURCE");
+		const own = await textRead(session, summary, claude);
+		expect(own).toContain("OLDER-SOURCE");
 
 		compactAt(
 			sessionManager.appendMessage({ role: "user", content: "Next turn.", timestamp: Date.now() }),
 			newer.preserveData,
 		);
 
-		expectText(await textRead(session, summary, claude), ["NEWER-SOURCE"], [...NO_REASONING, "OLDER-SOURCE"]);
+		expect(await textRead(session, summary, claude)).toBe(own);
+		expectText(own, [], [...NO_REASONING, "NEWER-SOURCE"]);
 	});
 
 	it("sends the archive a patch adds to the summary's compaction during a tool loop at the loop's next model call", async () => {

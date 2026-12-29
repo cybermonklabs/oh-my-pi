@@ -74,6 +74,7 @@ import { type ConfiguredThinkingLevel } from "../utils/render-utils";
 import type { EditModeSetting } from "../edit/settings";
 import type { AgentSessionEvent } from "./agent-session-events";
 import type { ResetRecoveryResult } from "./codex-auto-reset";
+import { copyCompactionSummaryEntry } from "./compaction-summary-entry";
 import { createTurnAbortRecord } from "./exit-diagnostics";
 import type { UsageFallbackConfirmation, UsageFallbackConfirmer } from "./agent-session-types";
 import { isModelCooldownHold } from "./model-cooldown-guard";
@@ -5953,10 +5954,12 @@ export class TurnRecovery {
 			if (remaining.length === 0) {
 				const bare: AgentMessage & ReplyLeftOutCarrier = { ...withoutLeftOutTurns(message) };
 				delete bare[kReplyLeftOut];
+				copyCompactionSummaryEntry(bare, message);
 				return bare;
 			}
 			const updated: AgentMessage & LeftOutTurnsCarrier = { ...withoutLeftOutTurns(message) };
 			setLeftOutTurns(updated, remaining);
+			copyCompactionSummaryEntry(updated, message);
 			return updated;
 		});
 		return changed ? next : undefined;

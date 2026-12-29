@@ -104,6 +104,7 @@ import {
 import { contextNotesEntriesRead, contextNotesReadAfter } from "./context-notes";
 import { ColdEntryStore } from "./cold-entry-store";
 import type { CompactionMethod } from "./compaction-methods";
+import type { Journal } from "./compaction-summary-entry";
 import {
 	type BashExecutionMessage,
 	type CustomMessage,
@@ -1537,9 +1538,6 @@ export interface EntryReference {
 export interface DurableEntry extends EntryReference {
 	readonly [durableEntryBrand]: true;
 }
-
-/** The identity of one journal in this process. A move, a rename and a reload keep it, and each copy gets its own. */
-type Journal = object;
 
 /** The live journal each binding was made for: ids alone would accept a journal this process has since left. */
 const boundJournals = new WeakMap<JournalBinding, Journal>();
@@ -4035,7 +4033,7 @@ export class SessionManager {
 		this.#sessionClaim = undefined;
 		this.#sessionFile = next;
 		// The parent's copy holds a copy of this transcript, which this manager goes on in.
-		this.#journal = {};
+		this.#journal = { copiedFrom: this.#journal };
 		this.#header = { ...this.#header, journalId: undefined };
 		this.#storedJournalId = undefined;
 		this.#heldAdoptionFile = undefined;
@@ -4788,7 +4786,8 @@ export class SessionManager {
 		this.#storedJournalId = undefined;
 		this.#closeWriterEventually();
 		this.#sessionFile = to;
-		this.#journal = {};
+		// The sibling is a copy of the journal left behind.
+		this.#journal = { copiedFrom: this.#journal };
 		this.#moveOffOwed = undefined;
 		// A switch loading its new file leaves this sibling, not the session moved off (see #activeSwitch).
 		if (this.#activeSwitch) this.#activeSwitch.left = { id: this.#sessionId, file: to };
@@ -9788,7 +9787,7 @@ export class SessionManager {
 		this.#artifactManagerLocalRoot = null;
 		this.#rememberBreadcrumb(this.#cwd, this.#sessionFile);
 		this.#storedJournalId = undefined;
-		this.#resetJournalProvenance();
+		this.#resetJournalProvenance(undefined, undefined, { copiedFrom: this.#journal });
 
 		const reservedCopy = options?.copyArtifacts ? reserveArtifactCopy(this.#sessionFile) : undefined;
 		if (reservedCopy) this.#pendingArtifactCopy = reservedCopy;
@@ -12339,6 +12338,17 @@ export class SessionManager {
 	}
 
 	/**
+	 * The journal this manager holds, which a compaction summary's link to its compaction names: kept through a move,
+	 * a rename and a reload of this journal, and shared with a clone it is handed to, and new for another one, even a
+	 * copy under the same header id. A copy this manager goes on in (a fork, a branch, a move off a file another
+	 * process writes, a subagent's transcript following its parent's copy) names the journal it was copied from
+	 * ({@link Journal.copiedFrom}).
+	 */
+	getJournal(): Journal {
+		return this.#journal;
+	}
+
+	/**
 	 * Check a caller-chosen id for a session this manager would start: in `sessionDir`, else its own
 	 * directory, listed through its storage. Session-starting entry points run it before taking a caller's id.
 	 */
@@ -13870,7 +13880,11 @@ export class SessionManager {
 			// The entries the cut keeps, made whole just now: no write made them whole.
 			this.#coldStore?.takeHydrated(this.#owns);
 		}
-		const buildOptions = { resolveFrameData: (data: string) => this.resolveFrameData(data), ...options };
+		const buildOptions = {
+			resolveFrameData: (data: string) => this.resolveFrameData(data),
+			journal: this.#journal,
+			...options,
+		};
 		const context = options?.transcript
 			? buildSessionContext(this.#entries, this.#index.leafId(), this.#index.entriesById(), {
 					...buildOptions,
@@ -14466,7 +14480,7 @@ export class SessionManager {
 		this.#storedJournalId = undefined;
 		this.#reindexEntries();
 		if (options?.subagentTree) header.forkBaseline = this.#forkBaseline(options.subagentTree);
-		this.#resetJournalProvenance();
+		this.#resetJournalProvenance(undefined, undefined, { copiedFrom: this.#journal });
 		this.#artifactManager = null;
 		this.#artifactManagerLocalRoot = null;
 		this.#forceFileCreation = this.#persist;

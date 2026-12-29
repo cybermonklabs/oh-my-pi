@@ -54,6 +54,7 @@ import {
 	coldRolloverRequestMark,
 	inMemoryEntryField,
 } from "./cold-message";
+import { copyCompactionSummaryEntry, type Journal, setCompactionSummaryEntry } from "./compaction-summary-entry";
 import {
 	CONTEXT_NOTES_ENTRY_TYPE,
 	contextNotesEntriesRead,
@@ -355,6 +356,12 @@ export interface BuildSessionContextOptions {
 	 * A compaction that saved {@link RETAINED_PROMPT_BUDGET_KEY} keeps at most that many.
 	 */
 	retainedMessageTokenBudget?: number;
+	/**
+	 * The journal the entries belong to (`SessionManager.getJournal`). Each compaction summary the build makes is linked
+	 * to its compaction in that journal, for the reader of the compaction's snapcompact archive; unset, a summary is
+	 * linked to none.
+	 */
+	journal?: Journal;
 	/**
 	 * The fence the path walk meets at entries the caller did not read: a `SessionManager` that read its session from
 	 * a compaction's cut on passes one that throws there ({@link PathFence}).
@@ -854,6 +861,7 @@ export function buildSessionContext(
 				setLeftOutTurns(carrier, [...(getLeftOutTurns(previous) ?? []), ...leftOutTurns]);
 			}
 			if (replyLeftOut) markReplyLeftOut(carrier);
+			copyCompactionSummaryEntry(carrier, previous);
 			messages[messages.length - 1] = carrier;
 		}
 		leftOutTurns = [];
@@ -1060,6 +1068,10 @@ export function buildSessionContext(
 				historyRewriteAt,
 			},
 		);
+		// The archive's reader finds this compaction, in this journal, through the message or a copy that keeps its blocks.
+		if (options?.journal !== undefined) {
+			setCompactionSummaryEntry(compactionSummaryMsg, { journal: options.journal, entryId: compaction.id });
+		}
 		// A live-ended notice paired with a kept prompt belongs to the tail,
 		// not to the summarized prefix. Rebuild the converter state at the cut
 		// so that the kept answer (including signed thinking) replays unchanged.
@@ -1308,6 +1320,7 @@ export function buildSessionContext(
 				if (shouldDropTruncatedThinkingOnlyAssistant(message)) markReplyLeftOut(carrier);
 				const turns = [...(getLeftOutTurns(previous) ?? []), ...removed.flatMap(withTurnsLeftOutAfter)];
 				setLeftOutTurns(carrier, turnsHeldBefore(turns, messageAfterLeftOutTurns(messages, i - 1)));
+				copyCompactionSummaryEntry(carrier, previous);
 				messages[i - 1] = carrier;
 			}
 		}
