@@ -120,21 +120,24 @@ pub fn run_slice(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, slice: u32, op
 		}
 		// A builtin parked on its take-in (`Kernel::asking`) is still in its
 		// command, with the command's redirections: a trap waits until the
-		// command is over, as bash runs a trap between commands. A command
-		// that parks with its own redirections applied
-		// ([`command_holds_redirections`]) holds a `CHLD` trap back the same
-		// way: bash and zsh 5.9 run that trap once the command's
-		// redirections are restored, so the trap writes to the shell's own
-		// fds. The other signals' traps run where they are: both shells run
-		// an `INT` or `USR1` trap inside the parked command, through its
-		// redirections.
+		// command is over, as bash runs a trap between commands. A `CHLD`
+		// trap waits for any command that is still running in this vproc
+		// ([`command_in_flight`]), redirections or none: bash and zsh 5.9
+		// run it once the command it interrupted has returned, so its
+		// output goes to the fds of the code it interrupts, and a `read`
+		// that the trap would feed times out first. A trap of another
+		// signal that runs meanwhile does not release it: its frame is one
+		// of this vproc's trap frames, and the command below it is still
+		// running. The other signals' traps run where they are: both
+		// shells run an `INT` or `USR1` trap inside the parked command,
+		// through its redirections.
 		if vp.pending_traps != crate::bash::signal::SigSet::EMPTY
 			&& !vp.waiting_foreground()
 			&& !k.asking(vp.vpid)
 		{
-			let redirected = command_holds_redirections(vp);
+			let in_command = command_in_flight(vp);
 			let pending = vp.pending_traps.iter().find(|sig| {
-				if redirected && *sig == crate::bash::signal::Signal::Chld {
+				if in_command && *sig == crate::bash::signal::Signal::Chld {
 					return false;
 				}
 				!vp.frames.iter().any(|frame| {
@@ -2563,28 +2566,34 @@ pub fn restore(vp: &mut Vproc, saves: Vec<Saved>) {
 	}
 }
 
-/// Whether the command running in the top frame holds its own
-/// redirections: they are applied, and its end restores them
-/// ([`drop_scratch`], `command::undo_own_redirections`). A frame below may
-/// hold redirections of its own (a function's or a compound command's,
-/// which stay in place for everything they run), and those do not count:
-/// bash and zsh run a trap through them. Nor does `wait`, which runs a
-/// pending trap while it waits, through its own redirections (zsh's
-/// `bin_wait`, bash's `wait_for`): `wait $q 2>/dev/null` with another job
-/// that ends during it sends the trap's `wait` warning to /dev/null in zsh
-/// 5.9.
-fn command_holds_redirections(vp: &Vproc) -> bool {
-	let Some(sc) = vp.frames.last().and_then(|f| f.scratch.as_ref()) else {
-		return false;
-	};
-	if sc
-		.exec
-		.as_ref()
-		.is_some_and(|e| e.target == Some(Target::Intrinsic(crate::bash::ids::IntrinsicId::Wait)))
-	{
-		return false;
+/// Whether a command of this vproc is still running: the innermost frame
+/// that is no trap action has one in flight (its [`Scratch::exec`]), so
+/// its end is still to come. A frame below that one may hold a command of
+/// its own (a function call, a `.` file, a compound command's own
+/// redirections), and those do not count: both shells run a trap in what
+/// such a command runs. Nor does `wait`, which runs a pending trap while
+/// it waits, through its own redirections (zsh's `bin_wait`, bash's
+/// `wait_for`): `wait $q 2>/dev/null` with another job that ends during it
+/// sends the trap's `wait` warning to /dev/null in zsh 5.9.
+///
+/// The trap frames above are skipped: a trap of another signal that runs
+/// while a `CHLD` trap waits does not release it (zsh 5.9: a `USR1` trap
+/// whose action is `exec` replaces the shell with the `CHLD` trap still
+/// unrun).
+fn command_in_flight(vp: &Vproc) -> bool {
+	for frame in vp.frames.iter().rev() {
+		if matches!(frame.kind, FrameKind::Script { what: ScriptKind::Trap { .. }, .. }) {
+			continue;
+		}
+		return frame
+			.scratch
+			.as_ref()
+			.and_then(|sc| sc.exec.as_ref())
+			.is_some_and(|e| {
+				e.target != Some(Target::Intrinsic(crate::bash::ids::IntrinsicId::Wait))
+			});
 	}
-	sc.io.as_ref().is_some_and(|io| !io.saved.is_empty())
+	false
 }
 
 /// Current script line of `node` in the top frame.

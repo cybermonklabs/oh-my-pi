@@ -3623,97 +3623,175 @@ fn zsh_runs_its_chld_trap_with_its_own_job_out_of_the_table() {
 	assert!(wrong.is_empty(), "{} of the cases differ:\n{}", wrong.len(), wrong.join("\n"));
 }
 
-/// bash and zsh 5.9 run a pending `CHLD` trap once the command's own
-/// redirections are restored: the trap's own output goes to the shell's
-/// standard output and standard error, not through the redirections of the
-/// command that was running. A command that parks holds them for as long
-/// as it runs (`read -t 1 x <>fifo 2>/dev/null`), so a shell that runs the
-/// trap there sends the trap's output to the command's file. Another
-/// signal's trap does run inside the parked command, through its
-/// redirections: both shells act on `USR1` and `INT` where the shell
-/// stands. Measured with zsh 5.9 and bash 5.2.37, each row 3 of 3 runs.
-/// Each row runs as zsh with its own fifo and is compared live with a zsh
-/// 5.9 ([`zsh_oracle::is_zsh_5_9`]); a row whose shell is still running
-/// after [`EVENT_LIMIT`] fails.
+/// bash 5.2.37 and zsh 5.9 run a pending `CHLD` trap once the command it
+/// interrupted has returned, with redirections or without: the trap's
+/// output goes to the fds of the code it interrupts and not through the
+/// parked command's own redirections, and a `read` the trap itself would
+/// feed times out first (the row with the fifo on fd 3, which has no
+/// redirection of its own). A trap of another signal runs where the shell
+/// stands, inside the parked command and through its redirections, and
+/// running one does not release the `CHLD` trap: a `USR1` action that is
+/// `exec` replaces the shell with the `CHLD` trap unrun.
+///
+/// Each trap here writes to one stream only, so no row depends on the
+/// order in which the shell interleaves the trap's output with the next
+/// command's, which zsh varies. Each row runs as zsh and as bash, with
+/// its own fifo and capture file, and is compared live with that shell
+/// ([`zsh_oracle::is_zsh_5_9`], [`real_bash`]); a row whose shell is
+/// still running after [`EVENT_LIMIT`] fails. Measured 3 of 3 runs per
+/// row and shell.
 #[test]
-fn a_chld_trap_waits_for_the_commands_own_redirections_to_be_restored() {
-	let dir = tempfile::tempdir().expect("a directory for the fifo");
-	let path = dir.path().join("fifo");
-	let c = CString::new(path.as_os_str().as_bytes()).expect("a fifo path");
-	// SAFETY: `mkfifo` takes a C string and a mode, and makes that file.
-	assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0, "mkfifo {}", path.display());
-	let fifo = path.display();
-	// The trap writes a line to each stream, so a row shows both where the
-	// trap's output went and when it ran.
-	let trap = "print t-out; print -u2 t-err";
-	let ends = "/bin/sh -c 'sleep 0.2; exit 3' & p=$!";
-	let signals = "/bin/sh -c 'sleep 0.2; kill -USR1 $PPID' & p=$!";
-	let rows: Vec<(String, &str, &str)> = vec![
-		// The trap's standard error is the shell's, not the command's.
-		(
-			format!(
-				"trap '{trap}' CHLD; {ends}; read -t 1 x <>{fifo} 2>/dev/null; print read=$?; wait \
-				 $p; print st=$?"
+fn a_chld_trap_waits_for_the_command_it_interrupted_to_return() {
+	// A child ends while the `read` parks; `SIGNALS` also sends `USR1`
+	// from that child, `AWAY` from one that holds no stream of the shell.
+	const TRAP_ERR: &str = "trap 'printf \"t-err\\n\" >&2' CHLD";
+	const TRAP_OUT: &str = "trap 'printf \"t-out\\n\"' CHLD";
+	const USR: &str = "trap 'printf \"u-err\\n\" >&2' USR1";
+	const KID: &str = "/bin/sh -c 'sleep 0.3; exit 3' & p=$!";
+	const SIGNALS: &str = "/bin/sh -c 'sleep 0.3; kill -USR1 \"$PPID\"; sleep 0.3; exit 3' & p=$!";
+	const AWAY: &str = "/bin/sh -c 'sleep 0.6; kill -USR1 \"$PPID\"; sleep 2' >/dev/null 2>&1 &";
+	const AFTER: &str = "printf 'read:%s\\n' \"$?\"; wait \"$p\"; printf 'st:%s\\n' \"$?\"";
+	// Each row: the script, where `FIFO` and `CAPTURE` are the run's own
+	// paths, then the shell's standard output, its standard error, the
+	// capture file (`None`: the row writes none) and how it ends.
+	let rows = |timed_out: &str| {
+		vec![
+			// The trap's standard error is the shell's, not the command's.
+			(
+				format!("{TRAP_ERR}; {KID}; read -t 2 x <>FIFO 2>CAPTURE; {AFTER}"),
+				format!("read:{timed_out}\nst:3\n"),
+				"t-err\n",
+				Some(""),
+				Exit(0),
 			),
-			"t-out\nread=1\nst=3\n",
-			"t-err\n",
-		),
-		// Its standard output alike.
-		(
-			format!(
-				"trap '{trap}' CHLD; {ends}; read -t 1 x <>{fifo} >/dev/null; print -u2 read=$?; wait \
-				 $p; print -u2 st=$?"
+			// Its standard output alike.
+			(
+				format!("{TRAP_OUT}; {KID}; read -t 2 x <>FIFO >CAPTURE; wait \"$p\""),
+				"t-out\n".to_owned(),
+				"",
+				Some(""),
+				Exit(3),
 			),
-			"t-out\n",
-			"t-err\nread=1\nst=3\n",
-		),
-		// The control: the same with no redirection on the parked command,
-		// where the trap's output reaches the shell's fds whenever it runs.
-		(
-			format!(
-				"trap '{trap}' CHLD; {ends}; read -t 1 x <>{fifo}; print read=$?; wait $p; print st=$?"
+			// The control: the same command with no redirection of its own,
+			// where the trap's output reaches the shell's fds whenever it runs.
+			(
+				format!("{TRAP_ERR}; {KID}; read -t 2 x <>FIFO; {AFTER}"),
+				format!("read:{timed_out}\nst:3\n"),
+				"t-err\n",
+				None,
+				Exit(0),
 			),
-			"t-out\nread=1\nst=3\n",
-			"t-err\n",
-		),
-		// The control for the signal: a `USR1` trap runs inside the parked
-		// command, so its standard error is the command's /dev/null.
-		(
-			format!(
-				"trap '{trap}' USR1; {signals}; read -t 1 x <>{fifo} 2>/dev/null; print read=$?; wait \
-				 $p; print st=$?"
+			// The control for the signal: a `USR1` trap runs inside the parked
+			// command, so its standard error is the command's capture file.
+			(
+				format!("{USR}; {SIGNALS}; read -t 2 x <>FIFO 2>CAPTURE; {AFTER}"),
+				format!("read:{timed_out}\nst:3\n"),
+				"",
+				Some("u-err\n"),
+				Exit(0),
 			),
-			"t-out\nread=1\nst=0\n",
-			"",
-		),
-	];
-	let zsh_5_9 = zsh_oracle::is_zsh_5_9();
+			// The trap writes into the fifo the parked `read` reads, and
+			// neither has a redirection: the first read times out all the
+			// same, and the second takes what the trap wrote.
+			(
+				format!(
+					"exec 3<>FIFO; trap 'printf \"from-trap\\n\" >&3' CHLD; {KID}; read -t 2 -u 3 x; \
+					 printf 'first:%s:%s\\n' \"$?\" \"${{x-}}\"; read -t 2 -u 3 y; printf \
+					 'second:%s:%s\\n' \"$?\" \"${{y-}}\""
+				),
+				format!("first:{timed_out}:\nsecond:0:from-trap\n"),
+				"",
+				None,
+				Exit(0),
+			),
+			// A `USR1` trap whose action is `exec` replaces the shell while
+			// the `CHLD` trap waits: the trap never runs, and the program's
+			// output is all that is left.
+			(
+				format!(
+					"trap 'exec /usr/bin/printf \"replaced\\n\"' USR1; {TRAP_ERR}; {KID}; {AWAY} read \
+					 -t 2 x <>FIFO 2>CAPTURE; printf 'unreachable\\n'"
+				),
+				"replaced\n".to_owned(),
+				"",
+				Some(""),
+				Exit(0),
+			),
+			// A `USR1` trap that returns does not release the `CHLD` trap
+			// either: the `USR1` trap's output is the command's, the `CHLD`
+			// trap's the shell's.
+			(
+				format!("{USR}; {TRAP_ERR}; {SIGNALS}; read -t 2 x <>FIFO 2>CAPTURE; {AFTER}"),
+				format!("read:{timed_out}\nst:3\n"),
+				"t-err\n",
+				Some("u-err\n"),
+				Exit(0),
+			),
+		]
+	};
 	let mut wrong = Vec::new();
-	for (script, out, err) in rows {
-		let start = |program: &OsStr| Run::script(program, "zsh", &script).spawn();
-		let ours = match start(OsStr::new(env!("CARGO_BIN_EXE_obash"))).ended_within(EVENT_LIMIT) {
-			Ok(ours) => ours,
-			Err(killed) => {
-				wrong
-					.push(format!("zsh: {script:?}\n  still running after {EVENT_LIMIT:?}: {killed:?}"));
-				continue;
-			},
+	for mode in ["zsh", "bash"] {
+		let other = if mode == "zsh" {
+			zsh_oracle::is_zsh_5_9().then(zsh_oracle::path)
+		} else {
+			real_bash()
 		};
-		let got = (
-			String::from_utf8_lossy(&ours.stdout).into_owned(),
-			String::from_utf8_lossy(&ours.stderr).into_owned(),
-			ours.end(),
-		);
-		let want = (out.to_owned(), err.to_owned(), Some(Exit(0)));
-		if got != want {
-			wrong.push(format!("zsh: {script:?}\n  got:  {got:?}\n  want: {want:?}"));
+		if other.is_none() {
+			zsh_oracle::uncompared(&format!("no real {mode} to compare the rows with"));
 		}
-		if zsh_5_9 {
-			let real = start(zsh_oracle::path().as_os_str()).end_within(EVENT_LIMIT, &script);
+		// The status `read` ends with when its time runs out.
+		let timed_out = if mode == "zsh" { "1" } else { "142" };
+		for (template, out, err, capture, end) in rows(timed_out) {
+			let run = |program: &OsStr| {
+				let dir = tempfile::tempdir().expect("a directory for the fifo");
+				let fifo = dir.path().join("fifo");
+				let c = CString::new(fifo.as_os_str().as_bytes()).expect("a fifo path");
+				// SAFETY: `mkfifo` takes a C string and a mode, and makes that
+				// file.
+				assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0, "mkfifo {}", fifo.display());
+				let script = template
+					.replace("FIFO", &fifo.display().to_string())
+					.replace("CAPTURE", &dir.path().join("capture").display().to_string());
+				let ended = Run::script(program, mode, &script)
+					.spawn()
+					.ended_within(EVENT_LIMIT);
+				(script, ended, fs::read_to_string(dir.path().join("capture")).ok())
+			};
+			let (script, ended, got_capture) = run(OsStr::new(env!("CARGO_BIN_EXE_obash")));
+			let ours = match ended {
+				Ok(ours) => ours,
+				Err(killed) => {
+					wrong.push(format!(
+						"{mode}: {script:?}\n  still running after {EVENT_LIMIT:?}: {killed:?}"
+					));
+					continue;
+				},
+			};
+			let got = (
+				String::from_utf8_lossy(&ours.stdout).into_owned(),
+				String::from_utf8_lossy(&ours.stderr).into_owned(),
+				got_capture.clone(),
+				ours.end(),
+			);
+			let want = (out, err.to_owned(), capture.map(ToOwned::to_owned), Some(end));
+			if got != want {
+				wrong.push(format!("{mode}: {script:?}\n  got:  {got:?}\n  want: {want:?}"));
+			}
+			let Some(path) = other.as_ref() else { continue };
+			let (real_script, real_ended, real_capture) = run(path.as_os_str());
+			let theirs = match real_ended {
+				Ok(theirs) => theirs,
+				Err(killed) => {
+					panic!(
+						"{mode}: {real_script:?}\n  {mode} still running after {EVENT_LIMIT:?}: \
+						 {killed:?}"
+					)
+				},
+			};
 			assert_eq!(
-				(&ours.stdout, &ours.stderr, ours.end()),
-				(&real.stdout, &real.stderr, real.end()),
-				"zsh: {script:?}"
+				(&ours.stdout, &ours.stderr, &got_capture, ours.end()),
+				(&theirs.stdout, &theirs.stderr, &real_capture, theirs.end()),
+				"{mode}: {script:?}"
 			);
 		}
 	}
