@@ -4,7 +4,7 @@
    "id": "static",
    "os": "ubuntu-24.04",
    "addon": true,
-   "commit": "614edd5af743ce6eadd2f901b6f64ed5de95ca7c",
+   "commit": "9331b3799c08e2e18acd5e6b1f1c7631be75bdbe",
    "steps": [
     {
      "name": "types",
@@ -23,7 +23,7 @@
      "cmd": [
       "bash",
       "-c",
-      "export PATH=$(dirname $(ls -d /opt/hostedtoolcache/node/*/x64/bin/node | sort -V | tail -1)):$PATH; node node_modules/oxlint/bin/oxlint packages/coding-agent/src/async/auto-background.ts packages/coding-agent/src/async/job-manager.ts packages/coding-agent/src/irc/bus.ts packages/coding-agent/src/irc/messaging.ts packages/coding-agent/src/registry/persisted-agents.ts packages/coding-agent/src/task/executor.ts packages/coding-agent/src/thread/services/agents-protocol.ts packages/coding-agent/src/thread/services/agents-remote.ts packages/coding-agent/src/thread/services/agents.ts packages/coding-agent/src/thread/services/async-jobs-protocol.ts packages/coding-agent/src/thread/services/async-jobs.ts packages/coding-agent/src/tools/eval.ts packages/coding-agent/src/tools/wait.ts packages/coding-agent/test/async-job-manager.test.ts packages/coding-agent/test/fixtures/agents-bridge-worker.ts packages/coding-agent/test/fixtures/runtime-service-worker.ts packages/coding-agent/test/internal-urls/agent-message-jobs.test.ts packages/coding-agent/test/registry/live-session-not-revivable.test.ts packages/coding-agent/test/sdk-async-job-manager-singleton.test.ts packages/coding-agent/test/thread/agents-bridge.test.ts packages/coding-agent/test/thread/async-jobs-remote.test.ts packages/coding-agent/test/tools/irc.test.ts packages/coding-agent/test/tools/wait.test.ts"
+      "export PATH=$(dirname $(ls -d /opt/hostedtoolcache/node/*/x64/bin/node | sort -V | tail -1)):$PATH; node node_modules/oxlint/bin/oxlint packages/coding-agent/src/modes/interactive/status-line.ts packages/coding-agent/test/interactive-mode-view-switch-status.test.ts packages/coding-agent/test/status-line-restored-meters.test.ts"
      ],
      "expect": "exit0"
     },
@@ -32,7 +32,7 @@
      "cmd": [
       "bash",
       "-c",
-      "export PATH=$(dirname $(ls -d /opt/hostedtoolcache/node/*/x64/bin/node | sort -V | tail -1)):$PATH; node node_modules/oxfmt/bin/oxfmt packages/coding-agent/src/async/auto-background.ts packages/coding-agent/src/async/job-manager.ts packages/coding-agent/src/irc/bus.ts packages/coding-agent/src/irc/messaging.ts packages/coding-agent/src/registry/persisted-agents.ts packages/coding-agent/src/task/executor.ts packages/coding-agent/src/thread/services/agents-protocol.ts packages/coding-agent/src/thread/services/agents-remote.ts packages/coding-agent/src/thread/services/agents.ts packages/coding-agent/src/thread/services/async-jobs-protocol.ts packages/coding-agent/src/thread/services/async-jobs.ts packages/coding-agent/src/tools/eval.ts packages/coding-agent/src/tools/wait.ts packages/coding-agent/test/async-job-manager.test.ts packages/coding-agent/test/fixtures/agents-bridge-worker.ts packages/coding-agent/test/fixtures/runtime-service-worker.ts packages/coding-agent/test/internal-urls/agent-message-jobs.test.ts packages/coding-agent/test/registry/live-session-not-revivable.test.ts packages/coding-agent/test/sdk-async-job-manager-singleton.test.ts packages/coding-agent/test/thread/agents-bridge.test.ts packages/coding-agent/test/thread/async-jobs-remote.test.ts packages/coding-agent/test/tools/irc.test.ts packages/coding-agent/test/tools/wait.test.ts && git diff --exit-code"
+      "export PATH=$(dirname $(ls -d /opt/hostedtoolcache/node/*/x64/bin/node | sort -V | tail -1)):$PATH; node node_modules/oxfmt/bin/oxfmt packages/coding-agent/src/modes/interactive/status-line.ts packages/coding-agent/test/interactive-mode-view-switch-status.test.ts packages/coding-agent/test/status-line-restored-meters.test.ts && git diff --exit-code"
      ],
      "expect": "exit0"
     }
@@ -42,229 +42,52 @@
    "id": "red",
    "os": "ubuntu-24.04",
    "addon": true,
-   "commit": "71f4d29a7cb38e79748f6a3009d0610f57b7ac48",
+   "commit": "d486e90d302f1aa917d045d30fcd4c1ba3a99b6c",
    "steps": [
     {
-     "name": "parent: internal-urls/agent-message-jobs",
+     "name": "parent: status-line-restored-meters",
      "cmd": [
       "bun",
       "test",
-      "test/internal-urls/agent-message-jobs.test.ts"
+      "test/status-line-restored-meters.test.ts"
      ],
      "cwd": "packages/coding-agent",
      "expect": {
       "fail": [
-       "while all execution slots are occupied"
+       "is idle on the return to a session",
+       "keeps a run's start over a look",
+       "counts a run first seen under way",
+       "shows the later run's start",
+       "closes an idle subagent's open active-time meter",
+       "leaves no listener on a session"
       ]
      },
      "tmp": 1,
      "from": [
-      "614edd5af743ce6eadd2f901b6f64ed5de95ca7c",
-      "packages/coding-agent/test/async-job-manager.test.ts",
-      "packages/coding-agent/test/fixtures/agents-bridge-worker.ts",
-      "packages/coding-agent/test/fixtures/runtime-service-worker.ts",
-      "packages/coding-agent/test/internal-urls/agent-message-jobs.test.ts",
-      "packages/coding-agent/test/registry/live-session-not-revivable.test.ts",
-      "packages/coding-agent/test/sdk-async-job-manager-singleton.test.ts",
-      "packages/coding-agent/test/thread/agents-bridge.test.ts",
-      "packages/coding-agent/test/thread/async-jobs-remote.test.ts",
-      "packages/coding-agent/test/tools/irc.test.ts",
-      "packages/coding-agent/test/tools/wait.test.ts"
+      "9331b3799c08e2e18acd5e6b1f1c7631be75bdbe",
+      "packages/coding-agent/test/interactive-mode-view-switch-status.test.ts",
+      "packages/coding-agent/test/status-line-restored-meters.test.ts"
      ]
     },
     {
-     "name": "parent: async-job-manager",
+     "name": "parent: interactive-mode-view-switch-status",
      "cmd": [
       "bun",
       "test",
-      "test/async-job-manager.test.ts"
-     ],
-     "cwd": "packages/coding-agent",
-     "expect": "pass",
-     "tmp": 1,
-     "from": [
-      "614edd5af743ce6eadd2f901b6f64ed5de95ca7c",
-      "packages/coding-agent/test/async-job-manager.test.ts",
-      "packages/coding-agent/test/fixtures/agents-bridge-worker.ts",
-      "packages/coding-agent/test/fixtures/runtime-service-worker.ts",
-      "packages/coding-agent/test/internal-urls/agent-message-jobs.test.ts",
-      "packages/coding-agent/test/registry/live-session-not-revivable.test.ts",
-      "packages/coding-agent/test/sdk-async-job-manager-singleton.test.ts",
-      "packages/coding-agent/test/thread/agents-bridge.test.ts",
-      "packages/coding-agent/test/thread/async-jobs-remote.test.ts",
-      "packages/coding-agent/test/tools/irc.test.ts",
-      "packages/coding-agent/test/tools/wait.test.ts"
-     ]
-    },
-    {
-     "name": "parent: thread/async-jobs-remote",
-     "cmd": [
-      "bun",
-      "test",
-      "test/thread/async-jobs-remote.test.ts"
+      "test/interactive-mode-view-switch-status.test.ts"
      ],
      "cwd": "packages/coding-agent",
      "expect": {
       "fail": [
-       "which main cancels before it handles"
+       "is idle after the return to a main session",
+       "shows each running session's own start"
       ]
      },
      "tmp": 1,
      "from": [
-      "614edd5af743ce6eadd2f901b6f64ed5de95ca7c",
-      "packages/coding-agent/test/async-job-manager.test.ts",
-      "packages/coding-agent/test/fixtures/agents-bridge-worker.ts",
-      "packages/coding-agent/test/fixtures/runtime-service-worker.ts",
-      "packages/coding-agent/test/internal-urls/agent-message-jobs.test.ts",
-      "packages/coding-agent/test/registry/live-session-not-revivable.test.ts",
-      "packages/coding-agent/test/sdk-async-job-manager-singleton.test.ts",
-      "packages/coding-agent/test/thread/agents-bridge.test.ts",
-      "packages/coding-agent/test/thread/async-jobs-remote.test.ts",
-      "packages/coding-agent/test/tools/irc.test.ts",
-      "packages/coding-agent/test/tools/wait.test.ts"
-     ]
-    },
-    {
-     "name": "parent: sdk-async-job-manager-singleton",
-     "cmd": [
-      "bun",
-      "test",
-      "test/sdk-async-job-manager-singleton.test.ts"
-     ],
-     "cwd": "packages/coding-agent",
-     "expect": {
-      "fail": [
-       "(stopped)"
-      ]
-     },
-     "tmp": 1,
-     "from": [
-      "614edd5af743ce6eadd2f901b6f64ed5de95ca7c",
-      "packages/coding-agent/test/async-job-manager.test.ts",
-      "packages/coding-agent/test/fixtures/agents-bridge-worker.ts",
-      "packages/coding-agent/test/fixtures/runtime-service-worker.ts",
-      "packages/coding-agent/test/internal-urls/agent-message-jobs.test.ts",
-      "packages/coding-agent/test/registry/live-session-not-revivable.test.ts",
-      "packages/coding-agent/test/sdk-async-job-manager-singleton.test.ts",
-      "packages/coding-agent/test/thread/agents-bridge.test.ts",
-      "packages/coding-agent/test/thread/async-jobs-remote.test.ts",
-      "packages/coding-agent/test/tools/irc.test.ts",
-      "packages/coding-agent/test/tools/wait.test.ts"
-     ]
-    },
-    {
-     "name": "parent: tools/wait",
-     "cmd": [
-      "bun",
-      "test",
-      "test/tools/wait.test.ts"
-     ],
-     "cwd": "packages/coding-agent",
-     "expect": {
-      "fail": [
-       "settles before it reads whom it waits for"
-      ]
-     },
-     "tmp": 1,
-     "from": [
-      "614edd5af743ce6eadd2f901b6f64ed5de95ca7c",
-      "packages/coding-agent/test/async-job-manager.test.ts",
-      "packages/coding-agent/test/fixtures/agents-bridge-worker.ts",
-      "packages/coding-agent/test/fixtures/runtime-service-worker.ts",
-      "packages/coding-agent/test/internal-urls/agent-message-jobs.test.ts",
-      "packages/coding-agent/test/registry/live-session-not-revivable.test.ts",
-      "packages/coding-agent/test/sdk-async-job-manager-singleton.test.ts",
-      "packages/coding-agent/test/thread/agents-bridge.test.ts",
-      "packages/coding-agent/test/thread/async-jobs-remote.test.ts",
-      "packages/coding-agent/test/tools/irc.test.ts",
-      "packages/coding-agent/test/tools/wait.test.ts"
-     ]
-    },
-    {
-     "name": "parent: tools/irc",
-     "cmd": [
-      "bun",
-      "test",
-      "test/tools/irc.test.ts"
-     ],
-     "cwd": "packages/coding-agent",
-     "expect": {
-      "fail": [
-       "through an unbound hard-link journal",
-       "tells a waiter that a queued send under an unknown name"
-      ]
-     },
-     "tmp": 1,
-     "from": [
-      "614edd5af743ce6eadd2f901b6f64ed5de95ca7c",
-      "packages/coding-agent/test/async-job-manager.test.ts",
-      "packages/coding-agent/test/fixtures/agents-bridge-worker.ts",
-      "packages/coding-agent/test/fixtures/runtime-service-worker.ts",
-      "packages/coding-agent/test/internal-urls/agent-message-jobs.test.ts",
-      "packages/coding-agent/test/registry/live-session-not-revivable.test.ts",
-      "packages/coding-agent/test/sdk-async-job-manager-singleton.test.ts",
-      "packages/coding-agent/test/thread/agents-bridge.test.ts",
-      "packages/coding-agent/test/thread/async-jobs-remote.test.ts",
-      "packages/coding-agent/test/tools/irc.test.ts",
-      "packages/coding-agent/test/tools/wait.test.ts"
-     ]
-    },
-    {
-     "name": "parent: thread/agents-bridge",
-     "cmd": [
-      "bun",
-      "test",
-      "test/thread/agents-bridge.test.ts"
-     ],
-     "cwd": "packages/coding-agent",
-     "expect": {
-      "fail": [
-       "drops a reply listener that fails there"
-      ]
-     },
-     "tmp": 1,
-     "from": [
-      "614edd5af743ce6eadd2f901b6f64ed5de95ca7c",
-      "packages/coding-agent/test/async-job-manager.test.ts",
-      "packages/coding-agent/test/fixtures/agents-bridge-worker.ts",
-      "packages/coding-agent/test/fixtures/runtime-service-worker.ts",
-      "packages/coding-agent/test/internal-urls/agent-message-jobs.test.ts",
-      "packages/coding-agent/test/registry/live-session-not-revivable.test.ts",
-      "packages/coding-agent/test/sdk-async-job-manager-singleton.test.ts",
-      "packages/coding-agent/test/thread/agents-bridge.test.ts",
-      "packages/coding-agent/test/thread/async-jobs-remote.test.ts",
-      "packages/coding-agent/test/tools/irc.test.ts",
-      "packages/coding-agent/test/tools/wait.test.ts"
-     ]
-    },
-    {
-     "name": "parent: registry/live-session-not-revivable",
-     "cmd": [
-      "bun",
-      "test",
-      "test/registry/live-session-not-revivable.test.ts"
-     ],
-     "cwd": "packages/coding-agent",
-     "expect": {
-      "fail": [
-       "(held root storage)",
-       "(hard link with held storage)",
-       "(hard link with failed storage)"
-      ]
-     },
-     "tmp": 1,
-     "from": [
-      "614edd5af743ce6eadd2f901b6f64ed5de95ca7c",
-      "packages/coding-agent/test/async-job-manager.test.ts",
-      "packages/coding-agent/test/fixtures/agents-bridge-worker.ts",
-      "packages/coding-agent/test/fixtures/runtime-service-worker.ts",
-      "packages/coding-agent/test/internal-urls/agent-message-jobs.test.ts",
-      "packages/coding-agent/test/registry/live-session-not-revivable.test.ts",
-      "packages/coding-agent/test/sdk-async-job-manager-singleton.test.ts",
-      "packages/coding-agent/test/thread/agents-bridge.test.ts",
-      "packages/coding-agent/test/thread/async-jobs-remote.test.ts",
-      "packages/coding-agent/test/tools/irc.test.ts",
-      "packages/coding-agent/test/tools/wait.test.ts"
+      "9331b3799c08e2e18acd5e6b1f1c7631be75bdbe",
+      "packages/coding-agent/test/interactive-mode-view-switch-status.test.ts",
+      "packages/coding-agent/test/status-line-restored-meters.test.ts"
      ]
     }
    ]
@@ -273,179 +96,102 @@
    "id": "green",
    "os": "ubuntu-24.04",
    "addon": true,
-   "commit": "614edd5af743ce6eadd2f901b6f64ed5de95ca7c",
+   "commit": "9331b3799c08e2e18acd5e6b1f1c7631be75bdbe",
    "steps": [
     {
-     "name": "new: internal-urls/agent-message-jobs",
+     "name": "new: status-line-restored-meters",
      "cmd": [
       "bun",
       "test",
-      "test/internal-urls/agent-message-jobs.test.ts"
+      "test/status-line-restored-meters.test.ts"
      ],
      "cwd": "packages/coding-agent",
      "expect": "pass",
      "tmp": 1
     },
     {
-     "name": "new: async-job-manager",
+     "name": "new: interactive-mode-view-switch-status",
      "cmd": [
       "bun",
       "test",
-      "test/async-job-manager.test.ts"
+      "test/interactive-mode-view-switch-status.test.ts"
      ],
      "cwd": "packages/coding-agent",
      "expect": "pass",
      "tmp": 1
     },
     {
-     "name": "new: thread/async-jobs-remote",
+     "name": "new: status-line-time-spent",
      "cmd": [
       "bun",
       "test",
-      "test/thread/async-jobs-remote.test.ts"
+      "test/status-line-time-spent.test.ts"
      ],
      "cwd": "packages/coding-agent",
      "expect": "pass",
      "tmp": 1
     },
     {
-     "name": "new: sdk-async-job-manager-singleton",
+     "name": "new: session-focus-controller",
      "cmd": [
       "bun",
       "test",
-      "test/sdk-async-job-manager-singleton.test.ts"
+      "test/session-focus-controller.test.ts"
      ],
      "cwd": "packages/coding-agent",
      "expect": "pass",
      "tmp": 1
     },
     {
-     "name": "new: tools/wait",
+     "name": "new: session-focus-transcript-rebuild",
      "cmd": [
       "bun",
       "test",
-      "test/tools/wait.test.ts"
+      "test/session-focus-transcript-rebuild.test.ts"
      ],
      "cwd": "packages/coding-agent",
      "expect": "pass",
      "tmp": 1
     },
     {
-     "name": "new: tools/irc",
+     "name": "new: interactive-mode-working-label",
      "cmd": [
       "bun",
       "test",
-      "test/tools/irc.test.ts"
+      "test/interactive-mode-working-label.test.ts"
      ],
      "cwd": "packages/coding-agent",
      "expect": "pass",
      "tmp": 1
     },
     {
-     "name": "new: thread/agents-bridge",
+     "name": "new: thread/focus-view",
      "cmd": [
       "bun",
       "test",
-      "test/thread/agents-bridge.test.ts"
+      "test/thread/focus-view.test.ts"
      ],
      "cwd": "packages/coding-agent",
      "expect": "pass",
      "tmp": 1
     },
     {
-     "name": "new: registry/live-session-not-revivable",
+     "name": "new: interactive-mode-tray",
      "cmd": [
       "bun",
       "test",
-      "test/registry/live-session-not-revivable.test.ts"
+      "test/interactive-mode-tray.test.ts"
      ],
      "cwd": "packages/coding-agent",
      "expect": "pass",
      "tmp": 1
     },
     {
-     "name": "new: tools/agent-message",
+     "name": "new: interactive-mode-viewing-lineage",
      "cmd": [
       "bun",
       "test",
-      "test/tools/agent-message.test.ts"
-     ],
-     "cwd": "packages/coding-agent",
-     "expect": "pass",
-     "tmp": 1
-    },
-    {
-     "name": "new: tools/eval-auto-background",
-     "cmd": [
-      "bun",
-      "test",
-      "test/tools/eval-auto-background.test.ts"
-     ],
-     "cwd": "packages/coding-agent",
-     "expect": "pass",
-     "tmp": 1
-    },
-    {
-     "name": "new: task/peer-message-after-report",
-     "cmd": [
-      "bun",
-      "test",
-      "test/task/peer-message-after-report.test.ts"
-     ],
-     "cwd": "packages/coding-agent",
-     "expect": "pass",
-     "tmp": 1
-    },
-    {
-     "name": "new: irc-bus-parked-state",
-     "cmd": [
-      "bun",
-      "test",
-      "test/irc-bus-parked-state.test.ts"
-     ],
-     "cwd": "packages/coding-agent",
-     "expect": "pass",
-     "tmp": 1
-    },
-    {
-     "name": "new: async-job-id",
-     "cmd": [
-      "bun",
-      "test",
-      "test/async-job-id.test.ts"
-     ],
-     "cwd": "packages/coding-agent",
-     "expect": "pass",
-     "tmp": 1
-    },
-    {
-     "name": "new: extension-context-async-jobs",
-     "cmd": [
-      "bun",
-      "test",
-      "test/extension-context-async-jobs.test.ts"
-     ],
-     "cwd": "packages/coding-agent",
-     "expect": "pass",
-     "tmp": 1
-    },
-    {
-     "name": "new: task/persisted-revive",
-     "cmd": [
-      "bun",
-      "test",
-      "test/task/persisted-revive.test.ts"
-     ],
-     "cwd": "packages/coding-agent",
-     "expect": "pass",
-     "tmp": 1
-    },
-    {
-     "name": "new: registry/persisted-roster-latch",
-     "cmd": [
-      "bun",
-      "test",
-      "test/registry/persisted-roster-latch.test.ts"
+      "test/interactive-mode-viewing-lineage.test.ts"
      ],
      "cwd": "packages/coding-agent",
      "expect": "pass",
@@ -457,219 +203,184 @@
    "id": "broken",
    "os": "ubuntu-24.04",
    "addon": true,
-   "commit": "614edd5af743ce6eadd2f901b6f64ed5de95ca7c",
+   "commit": "9331b3799c08e2e18acd5e6b1f1c7631be75bdbe",
    "steps": [
     {
-     "name": "broken: track instead of forward: thread/agents-bridge",
+     "name": "broken: an opened window is not watched: status-line-restored-meters",
      "cmd": [
       "bun",
       "test",
-      "test/thread/agents-bridge.test.ts"
+      "test/status-line-restored-meters.test.ts"
      ],
      "cwd": "packages/coding-agent",
      "expect": {
       "fail": [
-       "drops a reply listener that fails there"
+       "is idle on the return to a session",
+       "shows the later run's start",
+       "leaves no listener on a session"
       ]
      },
      "tmp": 1,
      "files": {
-      "packages/coding-agent/src/thread/services/agents.ts": "broken-peer-0.ts"
+      "packages/coding-agent/src/modes/interactive/status-line.ts": "broken-view-0.ts"
      }
     },
     {
-     "name": "broken: a wake answer counts as an explicit reply: tools/irc",
+     "name": "broken: the view closes no window: status-line-restored-meters",
      "cmd": [
       "bun",
       "test",
-      "test/tools/irc.test.ts"
+      "test/status-line-restored-meters.test.ts"
      ],
      "cwd": "packages/coding-agent",
      "expect": {
       "fail": [
-       "tells a waiter that a queued send under an unknown name"
+       "closes an idle subagent's open active-time meter"
       ]
      },
      "tmp": 1,
      "files": {
-      "packages/coding-agent/src/irc/bus.ts": "broken-peer-1.ts"
+      "packages/coding-agent/src/modes/interactive/status-line.ts": "broken-view-1.ts"
      }
     },
     {
-     "name": "broken: a settled send tells no probed recipient: tools/irc",
+     "name": "broken: neither watched nor closed: status-line-restored-meters",
      "cmd": [
       "bun",
       "test",
-      "test/tools/irc.test.ts"
-     ],
-     "cwd": "packages/coding-agent",
-     "expect": {
-      "fail": [
-       "tells a waiter that a queued send under an unknown name"
-      ]
-     },
-     "tmp": 1,
-     "files": {
-      "packages/coding-agent/src/irc/bus.ts": "broken-peer-2.ts"
-     }
-    },
-    {
-     "name": "broken: a missed probe tells nobody: tools/irc",
-     "cmd": [
-      "bun",
-      "test",
-      "test/tools/irc.test.ts"
-     ],
-     "cwd": "packages/coding-agent",
-     "expect": {
-      "fail": [
-       "tells a waiter that a queued send under an unknown name"
-      ]
-     },
-     "tmp": 1,
-     "files": {
-      "packages/coding-agent/src/irc/bus.ts": "broken-peer-3.ts"
-     }
-    },
-    {
-     "name": "broken: names in another case do not count: tools/irc",
-     "cmd": [
-      "bun",
-      "test",
-      "test/tools/irc.test.ts"
-     ],
-     "cwd": "packages/coding-agent",
-     "expect": {
-      "fail": [
-       "tells a waiter that a queued send under an unknown name",
-       "miscased"
-      ]
-     },
-     "tmp": 1,
-     "files": {
-      "packages/coding-agent/src/irc/bus.ts": "broken-peer-4.ts"
-     }
-    },
-    {
-     "name": "broken: names in another case do not count: tools/agent-message",
-     "cmd": [
-      "bun",
-      "test",
-      "test/tools/agent-message.test.ts"
-     ],
-     "cwd": "packages/coding-agent",
-     "expect": {
-      "fail": [
-       "miscased cold write"
-      ]
-     },
-     "tmp": 1,
-     "files": {
-      "packages/coding-agent/src/irc/bus.ts": "broken-peer-4.ts"
-     }
-    },
-    {
-     "name": "broken: no check for a copy: registry/live-session-not-revivable",
-     "cmd": [
-      "bun",
-      "test",
-      "test/registry/live-session-not-revivable.test.ts"
-     ],
-     "cwd": "packages/coding-agent",
-     "expect": {
-      "fail": [
-       "(hard link with held storage)"
-      ]
-     },
-     "tmp": 1,
-     "files": {
-      "packages/coding-agent/src/registry/persisted-agents.ts": "broken-peer-5.ts"
-     }
-    },
-    {
-     "name": "broken: no local root when the store fails: registry/live-session-not-revivable",
-     "cmd": [
-      "bun",
-      "test",
-      "test/registry/live-session-not-revivable.test.ts"
-     ],
-     "cwd": "packages/coding-agent",
-     "expect": {
-      "fail": [
-       "(hard link with failed storage)"
-      ]
-     },
-     "tmp": 1,
-     "files": {
-      "packages/coding-agent/src/registry/persisted-agents.ts": "broken-peer-6.ts"
-     }
-    },
-    {
-     "name": "broken: main drops the condition: thread/async-jobs-remote",
-     "cmd": [
-      "bun",
-      "test",
-      "test/thread/async-jobs-remote.test.ts"
-     ],
-     "cwd": "packages/coding-agent",
-     "expect": {
-      "fail": [
-       "which main cancels before it handles"
-      ]
-     },
-     "tmp": 1,
-     "files": {
-      "packages/coding-agent/src/thread/services/async-jobs.ts": "broken-peer-7.ts"
-     }
-    },
-    {
-     "name": "broken: every queued job passes the cap: internal-urls/agent-message-jobs",
-     "cmd": [
-      "bun",
-      "test",
-      "test/internal-urls/agent-message-jobs.test.ts"
-     ],
-     "cwd": "packages/coding-agent",
-     "expect": {
-      "fail": [
-       "while all execution slots are occupied"
-      ]
-     },
-     "tmp": 1,
-     "files": {
-      "packages/coding-agent/src/async/job-manager.ts": "broken-peer-8.ts"
-     }
-    },
-    {
-     "name": "broken: no second look: tools/wait",
-     "cmd": [
-      "bun",
-      "test",
-      "test/tools/wait.test.ts"
-     ],
-     "cwd": "packages/coding-agent",
-     "expect": {
-      "fail": [
-       "settles before it reads whom it waits for"
-      ]
-     },
-     "tmp": 1,
-     "files": {
-      "packages/coding-agent/src/tools/wait.ts": "broken-peer-9.ts"
-     }
-    },
-    {
-     "name": "broken: an aborted call can move: sdk-async-job-manager-singleton",
-     "cmd": [
-      "bun",
-      "test",
-      "test/sdk-async-job-manager-singleton.test.ts"
+      "test/status-line-restored-meters.test.ts"
      ],
      "cwd": "packages/coding-agent",
      "expect": "report",
      "tmp": 1,
      "files": {
-      "packages/coding-agent/src/async/auto-background.ts": "broken-peer-10.ts"
+      "packages/coding-agent/src/modes/interactive/status-line.ts": "broken-view-2.ts"
+     }
+    },
+    {
+     "name": "broken: neither watched nor closed: interactive-mode-view-switch-status",
+     "cmd": [
+      "bun",
+      "test",
+      "test/interactive-mode-view-switch-status.test.ts"
+     ],
+     "cwd": "packages/coding-agent",
+     "expect": "report",
+     "tmp": 1,
+     "files": {
+      "packages/coding-agent/src/modes/interactive/status-line.ts": "broken-view-2.ts"
+     }
+    },
+    {
+     "name": "broken: a run first seen counts from the view: status-line-restored-meters",
+     "cmd": [
+      "bun",
+      "test",
+      "test/status-line-restored-meters.test.ts"
+     ],
+     "cwd": "packages/coding-agent",
+     "expect": {
+      "fail": [
+       "counts a run first seen under way",
+       "shows the later run's start"
+      ]
+     },
+     "tmp": 1,
+     "files": {
+      "packages/coding-agent/src/modes/interactive/status-line.ts": "broken-view-3.ts"
+     }
+    },
+    {
+     "name": "broken: a run first seen counts from the view: interactive-mode-view-switch-status",
+     "cmd": [
+      "bun",
+      "test",
+      "test/interactive-mode-view-switch-status.test.ts"
+     ],
+     "cwd": "packages/coding-agent",
+     "expect": {
+      "fail": [
+       "shows each running session's own start"
+      ]
+     },
+     "tmp": 1,
+     "files": {
+      "packages/coding-agent/src/modes/interactive/status-line.ts": "broken-view-3.ts"
+     }
+    },
+    {
+     "name": "broken: a run first seen is not watched: status-line-restored-meters",
+     "cmd": [
+      "bun",
+      "test",
+      "test/status-line-restored-meters.test.ts"
+     ],
+     "cwd": "packages/coding-agent",
+     "expect": {
+      "fail": [
+       "counts a run first seen under way"
+      ]
+     },
+     "tmp": 1,
+     "files": {
+      "packages/coding-agent/src/modes/interactive/status-line.ts": "broken-view-4.ts"
+     }
+    },
+    {
+     "name": "broken: the clock is not set: status-line-restored-meters",
+     "cmd": [
+      "bun",
+      "test",
+      "test/status-line-restored-meters.test.ts"
+     ],
+     "cwd": "packages/coding-agent",
+     "expect": {
+      "fail": [
+       "keeps a run's start over a look",
+       "counts a run first seen under way",
+       "shows the later run's start"
+      ]
+     },
+     "tmp": 1,
+     "files": {
+      "packages/coding-agent/src/modes/interactive/status-line.ts": "broken-view-5.ts"
+     }
+    },
+    {
+     "name": "broken: the timer is not set: status-line-restored-meters",
+     "cmd": [
+      "bun",
+      "test",
+      "test/status-line-restored-meters.test.ts"
+     ],
+     "cwd": "packages/coding-agent",
+     "expect": {
+      "fail": [
+       "keeps a run's start over a look",
+       "counts a run first seen under way"
+      ]
+     },
+     "tmp": 1,
+     "files": {
+      "packages/coding-agent/src/modes/interactive/status-line.ts": "broken-view-6.ts"
+     }
+    },
+    {
+     "name": "broken: dispose leaves the listeners: status-line-restored-meters",
+     "cmd": [
+      "bun",
+      "test",
+      "test/status-line-restored-meters.test.ts"
+     ],
+     "cwd": "packages/coding-agent",
+     "expect": {
+      "fail": [
+       "leaves no listener on a session"
+      ]
+     },
+     "tmp": 1,
+     "files": {
+      "packages/coding-agent/src/modes/interactive/status-line.ts": "broken-view-7.ts"
      }
     }
    ]
