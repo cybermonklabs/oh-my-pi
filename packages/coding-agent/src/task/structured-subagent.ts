@@ -29,7 +29,7 @@ import type { EffectiveExtensionRoots } from "../capability/types";
 import type { CustomTool } from "../extensibility/custom-tools/types";
 import { spawnedSubagentSkills } from "../extensibility/skills";
 import { sessionLocalProtocolOptions } from "../internal-urls/context";
-import { registerArtifactsDir } from "../internal-urls/registry-helpers";
+import { type HeldArtifactsDir, registerHeldArtifactsDir } from "../internal-urls/registry-helpers";
 import { MCPManager } from "../mcp/manager";
 import { loadOverallPlanReference } from "../plan-mode/plan-handoff";
 import planModeSubagentPrompt from "../prompts/system/plan-mode-subagent.md" with { type: "text" };
@@ -785,7 +785,12 @@ interface ArtifactLease {
 	/** Where the leased subagents' transcripts are written: see {@link sessionTreeStorage}. */
 	storage: SessionStorage;
 	temporary: boolean;
-	unregister: (() => void) | undefined;
+	/**
+	 * A temporary lease's place in the artifacts-dir set, which `agent://`, `history://` and `artifact://` read. Its
+	 * parent session holds it until it ends: a message to the parent can point into the lease (a retained result, a
+	 * salvaged failure, an isolation recovery). Removing the lease ends it at once.
+	 */
+	registration: HeldArtifactsDir | undefined;
 }
 
 async function leaseArtifacts(
@@ -801,14 +806,16 @@ async function leaseArtifacts(
 		// failure is logged. A store that refuses writes never fails the launch
 		// here.
 		const artifactsDir = sessionFile.slice(0, -6);
-		return { sessionFile, artifactsDir, storage, temporary: false, unregister: undefined };
+		return { sessionFile, artifactsDir, storage, temporary: false, registration: undefined };
 	}
 	const artifactsDir = path.join(
 		os.tmpdir(),
 		`${invocationKind === "eval" ? "omp-eval-agent" : "omp-task"}-${Snowflake.next()}`,
 	);
 	await fs.mkdir(artifactsDir, { recursive: true });
-	return { sessionFile: null, artifactsDir, storage, temporary: true, unregister: registerArtifactsDir(artifactsDir) };
+	const registration = registerHeldArtifactsDir(artifactsDir);
+	registration.holdUntilDisposed(session);
+	return { sessionFile: null, artifactsDir, storage, temporary: true, registration };
 }
 
 /**
@@ -820,18 +827,22 @@ async function leaseArtifacts(
  * the database.
  */
 async function removeTemporaryLease(lease: ArtifactLease): Promise<void> {
-	const { storage } = lease;
-	// A key-indexed store lists only directories it loaded: the lease's, which its subagents wrote through this store.
-	await storage.load?.({ dirs: [lease.artifactsDir] });
-	for (const transcript of listTranscriptTree(storage, lease.artifactsDir)) {
-		try {
-			await storage.unlink(transcript);
-		} catch (err) {
-			if (!isEnoent(err)) throw err;
+	try {
+		const { storage } = lease;
+		// A key-indexed store lists only directories it loaded: the lease's, which its subagents wrote through this store.
+		await storage.load?.({ dirs: [lease.artifactsDir] });
+		for (const transcript of listTranscriptTree(storage, lease.artifactsDir)) {
+			try {
+				await storage.unlink(transcript);
+			} catch (err) {
+				if (!isEnoent(err)) throw err;
+			}
 		}
+		await fs.rm(lease.artifactsDir, { recursive: true, force: true });
+	} finally {
+		// Also when a removal step failed: the lease is no longer anyone's to read.
+		lease.registration?.end();
 	}
-	await fs.rm(lease.artifactsDir, { recursive: true, force: true });
-	lease.unregister?.();
 }
 
 /**
@@ -1133,6 +1144,35 @@ function describeSalvagedWork(result: SingleResult): string {
 }
 
 /**
+ * The release hook of a run whose kept-alive agent holds its temporary lease: let go of that hold, then run `then` (a
+ * seance's own release) when there is one. Made here, not in {@link runStructuredSubagent}, whose scope holds the parent
+ * session: the lifecycle keeps the hook for the agent's life, and a parked child keeps nothing of its spawner.
+ */
+function leaseHoldRelease(releaseAgentHold: () => void, then: (() => Promise<void>) | undefined): () => Promise<void> {
+	return () => {
+		releaseAgentHold();
+		return then ? then() : Promise.resolve();
+	};
+}
+
+/** Whether the lifecycle took a run's release hook with its agent; `onAdopted` says it did. */
+interface HookAdoption {
+	adopted: boolean;
+	readonly onAdopted: () => void;
+}
+
+/** A {@link HookAdoption} made here, not in {@link runStructuredSubagent}, for the reason {@link leaseHoldRelease} is. */
+function hookAdoption(): HookAdoption {
+	const adoption: HookAdoption = {
+		adopted: false,
+		onAdopted: () => {
+			adoption.adopted = true;
+		},
+	};
+	return adoption;
+}
+
+/**
  * Execute a validated subagent. Preflight errors occur before any artifact
  * lease or child dispatch; callers keep responsibility for their result text.
  */
@@ -1145,6 +1185,13 @@ export async function runStructuredSubagent(request: StructuredSubagentRequest):
 	// finishes removes them only once this run has ended.
 	const artifactsRelease =
 		policy.preparedSession !== undefined && lease.temporary ? releaseAfterRunEnd(cleanupArtifacts) : undefined;
+	// A kept-alive agent goes on being read at its lease after this run, also once the parent session ends (a parked
+	// subagent's session ends while its child lives on), so it holds the lease until its lifecycle's final release.
+	// The lifecycle calls the release hook then, when it adopted this run's agent with it (`onReleaseAdopted`); the
+	// executor calls it on each other path that ends the run's session, and the `finally` lets go for the rest (a launch
+	// refused because another agent holds the id never has a session).
+	const releaseAgentHold = lease.registration?.hold();
+	const adoption = hookAdoption();
 	let changesApplied: boolean | null = null;
 	let mergeSummary = "";
 	let requiresRecoveryArtifacts = false;
@@ -1172,7 +1219,12 @@ export async function runStructuredSubagent(request: StructuredSubagentRequest):
 		baseOptions.onCleanupDeferred = completion => {
 			deferredCleanup = completion;
 		};
-		baseOptions.onRelease = artifactsRelease?.onRelease;
+		if (releaseAgentHold) {
+			baseOptions.onRelease = leaseHoldRelease(releaseAgentHold, artifactsRelease?.onRelease);
+			baseOptions.onReleaseAdopted = adoption.onAdopted;
+		} else {
+			baseOptions.onRelease = artifactsRelease?.onRelease;
+		}
 		baseOptions.planReference = await loadPlanReference(request, policy);
 		let isolationContext: IsolationContext | null = null;
 		if (policy.isIsolated) {
@@ -1333,6 +1385,9 @@ export async function runStructuredSubagent(request: StructuredSubagentRequest):
 				request.onArtifactsRetained(removeArtifacts);
 			}
 		}
+		// Only an adoption of this run's agent with its hook releases the agent's hold later; a release the hook already
+		// ran makes this a no-op.
+		if (releaseAgentHold && !adoption.adopted) releaseAgentHold();
 	}
 }
 
