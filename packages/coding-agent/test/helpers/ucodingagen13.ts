@@ -44,8 +44,8 @@ export const CLEAN: GitStatus = { staged: 0, unstaged: 0, untracked: 0 };
 
 export const PR_7 = { exitCode: 0, stdout: '{"number":7,"url":"https://example.test/x/7"}', stderr: "" };
 
-export function refHead(branch: string): VcsHeadState {
-	return { kind: "ref", branch, refName: `refs/heads/${branch}`, commit: undefined };
+export function refHead(branch: string, commit?: string): VcsHeadState {
+	return { kind: "ref", branch, refName: `refs/heads/${branch}`, commit };
 }
 
 /** A git checkout at `root` whose HEAD is read from `head` at every read; `git` extends the git handle. */
