@@ -12513,8 +12513,56 @@ export class SessionManager {
 		storage: SessionStorage = defaultSessionStorage(),
 		options?: { holding?: readonly string[] },
 	): Promise<CustomEntriesAppend> {
+		return SessionManager.#appendToFile(sessionId, sessionPath, storage, manager => {
+			const holding = options?.holding;
+			if (holding && !holding.some(entryId => manager.getEntry(entryId) !== undefined)) return "no-records";
+			for (const entry of entries) manager.appendCustomEntry(entry.customType, entry.data);
+			return "appended";
+		});
+	}
+
+	/**
+	 * Journal a side request's reported `usage` (a request the session's own stream did not send) in the session
+	 * `owner.sessionId` it was admitted in, under the entry it ran from (the session's leaf when that entry is gone):
+	 * here, at once, when this manager holds that session; else in the file this manager last left it at, as
+	 * {@link appendCustomEntriesToFile} writes. A reply that comes after `/new` or a switch is spend of the session
+	 * that asked, which a gate seeded from that session's usage must count; a reopen of the file waits for the write.
+	 *
+	 * Resolves "refused", and writes nothing, for a session this manager neither holds nor left at a file (an
+	 * in-memory one), once this session stopped under `OMP_SESSION_EXCLUSIVE=1`, when another live process owns the
+	 * session now, or when the file holds another session.
+	 */
+	async appendSideCallUsage(
+		usage: Pick<ModelUsageEntry, "purpose" | "api" | "provider" | "model" | "usage" | "stopReason" | "errorMessage">,
+		owner: { sessionId: string; parentId: string | null },
+	): Promise<"appended" | "refused"> {
+		const underEntry = (manager: SessionManager) => ({
+			sessionId: owner.sessionId,
+			parentId: owner.parentId !== null && manager.getEntry(owner.parentId) ? owner.parentId : manager.getLeafId(),
+		});
+		if (this.#sessionId === owner.sessionId) {
+			return this.appendModelUsage(usage, underEntry(this)) === undefined ? "refused" : "appended";
+		}
+		const left = this.#leftSessions.get(owner.sessionId);
+		if (!left || this.#exclusiveStop) return "refused";
+		return SessionManager.#appendToFile(owner.sessionId, left.file, this.#storage, manager =>
+			manager.appendModelUsage(usage, underEntry(manager)) === undefined ? "refused" : "appended",
+		);
+	}
+
+	/**
+	 * The write {@link appendCustomEntriesToFile} describes, with `write` choosing what to append to the loaded
+	 * session: resolves what `write` returns, or "refused" under the lease and id checks that method names. A load of
+	 * the same path in this process waits until it settles.
+	 */
+	static #appendToFile<T extends string>(
+		sessionId: string,
+		sessionPath: string,
+		storage: SessionStorage,
+		write: (manager: SessionManager) => T,
+	): Promise<T | "refused"> {
 		const resolvedPath = path.resolve(sessionPath);
-		const append = async (): Promise<CustomEntriesAppend> => {
+		const append = async (): Promise<T | "refused"> => {
 			// The claim and the load both take the key the store keeps the session under (#sessionKey), never another
 			// session's absolute key.
 			const key = await SessionManager.#sessionKey(sessionPath, storage);
@@ -12535,11 +12583,9 @@ export class SessionManager {
 					{ awaitPendingAppends: false },
 				);
 				if (manager.getSessionId() !== sessionId || manager.getSessionFile() !== key) return "refused";
-				const holding = options?.holding;
-				if (holding && !holding.some(entryId => manager?.getEntry(entryId) !== undefined)) return "no-records";
-				for (const entry of entries) manager.appendCustomEntry(entry.customType, entry.data);
+				const outcome = write(manager);
 				await manager.flush();
-				return "appended";
+				return outcome;
 			} finally {
 				try {
 					await manager?.close();
