@@ -812,8 +812,8 @@ impl TrackedDir {
 	}
 
 	/// Where a spawn reports its tree's changes.
-	fn sink(&self) -> Option<SpawnChanges> {
-		Some(SpawnChanges::Shared(self.collector.clone()))
+	fn sink(&self) -> SpawnChanges {
+		SpawnChanges::Shared(self.collector.clone())
 	}
 
 	/// The changes reported so far, sorted.
@@ -856,7 +856,7 @@ impl TrackedStart {
 		}
 		let mut p = if self == Self::Measured {
 			let own: Vec<_> = sp.extra_fds.iter().map(|(fd, _)| *fd).collect();
-			let p = s.spawn_measured_tracked(sp, dir.sink())?;
+			let p = s.spawn_measured_tracked(sp, Some(dir.sink()))?;
 			// The spawner's child is the helper, or the program itself where that
 			// has a descriptor of the number of the helper's image.
 			let direct = proc::info(p.pid() as i32).unwrap().name == "sh";
@@ -870,7 +870,7 @@ impl TrackedStart {
 			);
 			p
 		} else {
-			s.spawn_tracked(sp, dir.sink())?
+			s.spawn_tracked(sp, Some(dir.sink()))?
 		};
 		Ok(wait(&mut p))
 	}
@@ -935,7 +935,7 @@ fn a_busy_tracked_program_is_tracked_once_it_runs() {
 	let mut sp = spec(&a, &env, NEW);
 	sp.cwd = dir.root.as_os_str().as_encoded_bytes().as_bstr();
 	let mut holder = Some(Holder::new(&program));
-	let started = NativeSpawner::default().start_tracked(sp, false, dir.sink());
+	let started = NativeSpawner::default().start_tracked(sp, false, Some(dir.sink()));
 	let spawned = settle_now(started, |_| {
 		drop(holder.take());
 		Box::new(Fired)
