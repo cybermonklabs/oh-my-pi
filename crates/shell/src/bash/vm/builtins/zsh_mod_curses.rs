@@ -1585,6 +1585,86 @@ mod tests {
 		);
 	}
 
+	/// `zcurses input >fifo` that is interrupted while the writer thread holds
+	/// the screen: once the redirection is undone and the thread has written,
+	/// the reader gets the end of the file. Curses kept the descriptor, so the
+	/// reader waited until the next `zcurses` output. That output goes to the
+	/// new file without waiting for the closed one.
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn an_interrupted_input_leaves_its_output_file_closed() {
+		crate::sys::in_blocking_writer_process(
+			concat!(module_path!(), "::an_interrupted_input_leaves_its_output_file_closed"),
+			|| {
+				use std::{
+					io::Read as _,
+					os::unix::net::UnixStream,
+					time::{Duration, Instant},
+				};
+
+				use crate::bash::{
+					Engine, EngineConfig, MemStore,
+					fd::FdTable,
+					ids::Vpid,
+					signal::SigSet,
+					vm::{Kernel, proc::Vproc, state},
+				};
+
+				let output = || {
+					let (ours, peer) = UnixStream::pair().unwrap();
+					peer
+						.set_read_timeout(Some(Duration::from_secs(10)))
+						.unwrap();
+					let file =
+						crate::sys::StdFile::new(std::fs::File::from(std::os::fd::OwnedFd::from(ours)));
+					(FdRef::open(Box::new(file), crate::bash::fd::FdOrigin::Host), peer)
+				};
+				let mut store = MemStore::new();
+				let root = state::Root::load(&mut store).unwrap();
+				let engine = Engine::new(EngineConfig::default());
+				let mut k = Kernel::new(&engine, root, BString::from("zsh"), std::process::id());
+				let mut host = crate::process::NativeHost::new(
+					None,
+					false,
+					Vec::new(),
+					SigSet::default(),
+					0,
+					false,
+				);
+				let mut cx = crate::bash::vm::Cx { host: &mut host, store: &mut store };
+				let mut vp =
+					Vproc::new(Vpid(1), None, FdTable::default(), BString::from("/"), None, false);
+				let (fifo, mut reader) = output();
+				vp.fds.set(1, Some(fifo));
+				let mut ctx = Ctx::new(&mut k, &mut cx, &mut vp, &[], 0, "zcurses");
+				let mut c = Curses::new(BString::from("xterm"), 24, 80);
+				c.pending = b"abc".to_vec();
+				let held = crate::sys::hold_writers();
+				assert!(matches!(flush_now(&ctx, &mut c), Err(Need::Park(_))));
+				// The interrupt ends the command, and with it the redirection.
+				ctx.vp.fds.set(1, None);
+				drop(held);
+				let mut got = Vec::new();
+				reader
+					.read_to_end(&mut got)
+					.expect("the reader waits: the write end is still open");
+				assert_eq!(got, b"abc");
+
+				let (terminal, mut reader) = output();
+				ctx.vp.fds.set(1, Some(terminal));
+				c.pending = b"def".to_vec();
+				let deadline = Instant::now() + Duration::from_secs(10);
+				while flush_now(&ctx, &mut c).is_err() {
+					assert!(Instant::now() < deadline, "DEADLINE: the screen was not done within 10 s");
+					std::thread::sleep(Duration::from_millis(1));
+				}
+				let mut next = [0; 3];
+				reader.read_exact(&mut next).unwrap();
+				assert_eq!(&next, b"def");
+			},
+		);
+	}
+
 	/// `zcurses refresh` from a trap while `input` waits for the writer
 	/// thread to write the screen it took: the bytes the thread holds are not
 	/// queued again, so the terminal gets them once. The flush queued all of
