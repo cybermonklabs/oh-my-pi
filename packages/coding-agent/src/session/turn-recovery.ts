@@ -1006,7 +1006,8 @@ export class TurnRecovery {
 	 */
 	#rateLimitWaitedMs = 0;
 	#rateLimitEnd: RateLimitEnd | undefined;
-	#stoppedTurn: AssistantMessage | undefined;
+	/** Weak, because a compaction cannot release what is held here: a refused attempt is not in the transcript as such. */
+	readonly #stoppedAttempts = new WeakSet<AssistantMessage>();
 	/** Per-model account walk allowance, snapshotted once and cleared when the retry saga ends. */
 	readonly #accountPolicyRotationsRemaining = new Map<string, number>();
 	#requestBodyReadTimeoutRecoveryPromptSequence: number | undefined;
@@ -1513,9 +1514,9 @@ export class TurnRecovery {
 		return this.#rateLimitEnd;
 	}
 
-	/** The failed attempt of the latest turn that a stop ended during its wait for a retry; the turn is aborted, not failed. */
-	get stoppedTurn(): AssistantMessage | undefined {
-		return this.#stoppedTurn;
+	/** Whether `message` is a failed attempt that a stop ended during its wait for a retry; its turn is aborted, not failed. */
+	isStoppedAttempt(message: AssistantMessage): boolean {
+		return this.#stoppedAttempts.has(message);
 	}
 
 	/** Handles empty terminal assistant turns and schedules bounded recovery. */
@@ -5603,7 +5604,7 @@ export class TurnRecovery {
 	 * follows it in the session file.
 	 */
 	async #recordStoppedTurn(failed: AssistantMessage): Promise<void> {
-		this.#stoppedTurn = failed;
+		this.#stoppedAttempts.add(failed);
 		await this.persistTerminalEmptyErrorTurn(failed);
 		this.#host.appendSessionMessage(createTurnAbortRecord(failed, RETRY_CANCELLED, Date.now()));
 	}

@@ -5905,12 +5905,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
-	 * Whether `message`, as a run's end carries it, is the failed attempt of the latest turn that a stop ended during
-	 * its wait for a retry; RPC mode reports that turn as aborted.
+	 * Whether `message`, as a run's end carries it, is a failed attempt that a stop ended during its wait for a retry;
+	 * RPC mode reports that turn as aborted.
 	 */
 	isStoppedAttempt(message: AssistantMessage): boolean {
-		const stopped = this.#recovery.stoppedTurn;
-		return stopped !== undefined && (stopped === message || this.#loopAnswers.get(stopped) === message);
+		return this.#recovery.isStoppedAttempt(this.#loopAnswers.get(message) ?? message);
 	}
 
 	/** Records and announces a refused request of this session's own agent loop. */
@@ -6960,8 +6959,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	// Track last assistant message for auto-compaction check
 	#lastAssistantMessage: AssistantMessage | undefined = undefined;
 	/**
-	 * The loop's own object for the last answer of each ended loop, by the copy live history holds. A history rewrite
-	 * can change that copy's content, so only the pair tells which answer a loop's end carries.
+	 * The copy live history holds of the last answer of each ended loop, by the loop's own object. A history rewrite
+	 * can change that copy's content, so only the pair tells which answer a loop's end carries. The loop's object is
+	 * the key because only the end carries it: the copy stays in the transcript after a compaction moved its body to
+	 * the cold store, and as the key it would keep the loop's whole body in memory.
 	 */
 	readonly #loopAnswers = new WeakMap<AssistantMessage, AssistantMessage>();
 	/**
@@ -7115,7 +7116,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			(message): message is AssistantMessage => message.role === "assistant",
 		);
 		const lastAssistantMessage = this.#lastAssistantMessage ?? loopAnswer;
-		if (lastAssistantMessage && loopAnswer) this.#loopAnswers.set(lastAssistantMessage, loopAnswer);
+		if (lastAssistantMessage && loopAnswer) this.#loopAnswers.set(loopAnswer, lastAssistantMessage);
 		this.#lastAssistantMessage = undefined;
 		const endSnapshot: DeferredAgentEnd = {
 			event,
