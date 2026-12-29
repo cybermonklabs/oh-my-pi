@@ -61,15 +61,17 @@ while [ "$d" != / ]; do
 done
 bin=$CARGO_TARGET_DIR/debug/obash d=$CARGO_TARGET_DIR/debug dirs=
 while [ "$d" != / ]; do dirs="$(stat -c '%a %u:%g %n' "$d")${dirs:+; $dirs}" d=$(dirname "$d"); done
-# shellcheck disable=SC2016 # the inner sh expands $1
-probe='out=$(timeout -k 2 20 python3 -c "import os,sys
-try: os.execv(sys.argv[1], [sys.argv[1], \"--supported\"])
-except OSError as e: sys.exit(\"the kernel refused it: %s\" % e)" "$1" 2>&1); rc=$?
-case $out in \[\"*\"job-control\"*\]) v=yes ;; *) v=no ;; esac
-if [ "$rc" = 0 ] && [ "$v" = yes ]; then echo "reaches $1: $out"
-elif [ "$rc" = 0 ]; then echo "does not reach $1: it exited 0 without the feature list of an obash of this tree: ${out:-no output}"
-else echo "does not reach $1: exit $rc: ${out:-$(ls -l "$1" 2>&1)}"; fi'
-ns=$("${as[@]}" unshare --user --map-root-user /bin/sh -c "$probe" sh "$bin" 2>&1 | tr '\n' ' ')
+# The probe (reach-probe.py beside this script, the same text as the platform-checks leg's) opens
+# the binary once without following a link, hashes that one descriptor and runs it through
+# /proc/self/fd, so the digest it reports is the digest of what ran. It reads "reaches" only when
+# the file is the one this row recorded before it ran anything (sha256) and its answer to obash's
+# own --supported flag decodes whole, as JSON, into a list of feature names holding job-control.
+# Weaker readings each let something else through: a version line is printed by any bash, and a
+# text match on the list accepted partial output, malformed output and another program printing
+# the same list.
+probe=$(cd "$(dirname "$0")" && pwd)/reach-probe.py
+built=$(sha256sum "$bin" | cut -d' ' -f1)
+ns=$("${as[@]}" unshare --user --map-root-user python3 "$probe" "$bin" "$built" 2>&1 | tr '\n' ' ')
 case $ns in
 	"reaches "* | "does not reach "*) echo "REACH $who: root of a user namespace $ns; directories: $dirs" ;;
 	*)
