@@ -114,6 +114,7 @@ describe("AnthropicSlowModeController", () => {
 		expect(await failSlow({ signal: long, waitedMs: 119_000, attempts: 3 })).toEqual({
 			delayMs: 1_000,
 			capacityWait: true,
+			statedMs: 600_000,
 		});
 
 		expect(await failSlow({ signal: busy, waitedMs: 120_000, attempts: 6 })).toBeUndefined();
@@ -358,9 +359,10 @@ describe("a session whose slow lane is busy", () => {
 
 	/**
 	 * One prompt of a whole session on a Claude subscription. Its first request meets the session limit, whose offer
-	 * takes the slow lane; the lane then has no capacity once, and says in its own header alone when to ask again.
+	 * takes the slow lane; the lane then has no capacity once for each of `statedS`, and says in its own header alone
+	 * when to ask again (`null`: does not say).
 	 */
-	async function promptThroughBusyLane(statedS: number, retry: Record<string, unknown>) {
+	async function promptThroughBusyLane(statedS: Array<number | null>, retry: Record<string, unknown>) {
 		mockSchedulerWaitWithClock();
 		const root = TempDir.createSync("@pi-slow-lane-session-");
 		cleanups.push(() => root.removeSync());
@@ -402,11 +404,13 @@ describe("a session whose slow lane is busy", () => {
 					"anthropic-ratelimit-unified-reset": String(nowSec() + 3_600),
 					"anthropic-ratelimit-unified-representative-claim": "five_hour",
 				}),
-			() =>
-				refused("Number of requests has exceeded the rate limit.", {
-					"anthropic-ratelimit-unified-slow-status": "slot_busy",
-					"anthropic-ratelimit-unified-slow-retry-after": String(statedS),
-				}),
+			...statedS.map(
+				seconds => () =>
+					refused("Number of requests has exceeded the rate limit.", {
+						"anthropic-ratelimit-unified-slow-status": "slot_busy",
+						...(seconds !== null && { "anthropic-ratelimit-unified-slow-retry-after": String(seconds) }),
+					}),
+			),
 		];
 		/** Each HTTP request: when it was sent, and whether it asked for the slow lane. */
 		const requests: { atMs: number; slow: boolean }[] = [];
@@ -436,7 +440,7 @@ describe("a session whose slow lane is busy", () => {
 	}
 
 	it("waits as long as the lane said, and counts it, when the turn limits its waits", async () => {
-		const run = await promptThroughBusyLane(100, { "retry.rateLimitMaxTotalDelayMs": 310_000 });
+		const run = await promptThroughBusyLane([100], { "retry.rateLimitMaxTotalDelayMs": 310_000 });
 
 		expect(run.error).toBeUndefined();
 		expect(run.slow).toEqual([false, true, true]);
@@ -445,8 +449,17 @@ describe("a session whose slow lane is busy", () => {
 		expect(run.waitedMs).toBeLessThan(105_000);
 	});
 
+	it("keeps to the time the lane said before when its next refusal names none", async () => {
+		const run = await promptThroughBusyLane([300, null], { "retry.rateLimitMaxTotalDelayMs": 400_000 });
+
+		// Another 300 s do not fit the 100 s that are left, so the turn ends at the second refusal.
+		expect(run.slow).toEqual([false, true, true]);
+		expect(run.sessionWaits).toEqual([300_000]);
+		expect(run.error).toContain("rate limit");
+	});
+
 	it("leaves the wait to the lane when the turn has no limit", async () => {
-		const run = await promptThroughBusyLane(100, {});
+		const run = await promptThroughBusyLane([100], {});
 
 		expect(run.error).toBeUndefined();
 		expect(run.slow).toEqual([false, true, true]);

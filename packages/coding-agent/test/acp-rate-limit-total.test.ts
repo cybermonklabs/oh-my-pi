@@ -25,6 +25,8 @@ const API: Api = "test-acp-rate-limit-total";
 const PROVIDER = "limits";
 const ROUTE = `${PROVIDER}/model-a`;
 const TOTAL_MS = 5_000;
+/** How a stored cooldown says that a rate limit caused it. */
+const RATE_LIMITED_KEY = ',"rateLimited":true';
 /** A session whose turns leave model-a for model-b at its first refusal, and so record that model-a cools. */
 const WALKS = { rateLimitWalksChain: true, fallbackChains: { [ROUTE]: [`${PROVIDER}/model-b`] } };
 
@@ -126,9 +128,15 @@ async function startProgram(refusals: Array<number | null>) {
 	return {
 		/** The models asked since the last call, in order. */
 		asked: () => requests.splice(0),
-		/** Ends the program and starts another over the same stored sessions, with a record of cooling models of its own. */
-		async restart() {
+		/**
+		 * Ends the program and starts another over the same stored sessions, with a record of cooling models of its own.
+		 * `stored` rewrites the session files in between.
+		 */
+		async restart(stored?: (text: string) => string) {
 			await program.stop();
+			for await (const file of new Bun.Glob("**/*.jsonl").scan({ cwd: agentDir, absolute: true })) {
+				if (stored) await Bun.write(file, stored(await Bun.file(file).text()));
+			}
 			program = connect();
 		},
 		/** A project directory whose configuration sets `retry`. */
@@ -213,25 +221,39 @@ describe("a model another ACP session's rate limit cools", () => {
 		expect(tookMs).toBeGreaterThan(10_000);
 	});
 
-	it("still cools for a rate limit after a restart resumes the session that was refused", async () => {
-		const program = await startProgram([14]);
-		const cwd = await program.project("off", WALKS);
-		const { sessionId, prompt } = await program.open(cwd);
-		await prompt();
-		await program.project("off", { rateLimitMaxTotalDelayMs: TOTAL_MS });
-		await program.restart();
-		program.asked();
+	it.each([
+		{ writer: "this version", withFlag: true },
+		{ writer: "a version that did not name the rate limit", withFlag: false },
+	])(
+		"still cools for a rate limit after a restart resumes the session that was refused, stored by $writer",
+		async ({ withFlag }) => {
+			const program = await startProgram([14]);
+			const cwd = await program.project("off", WALKS);
+			const { sessionId, prompt } = await program.open(cwd);
+			await prompt();
+			await program.project("off", { rateLimitMaxTotalDelayMs: TOTAL_MS });
+			let flags = 0;
+			await program.restart(text => {
+				flags += text.split(RATE_LIMITED_KEY).length - 1;
+				return withFlag ? text : text.replaceAll(RATE_LIMITED_KEY, "");
+			});
+			expect(flags).toBe(1);
+			program.asked();
 
-		const resumed = await program.open(cwd, sessionId);
-		expect(await rejectionOf(resumed.prompt())).toMatchObject({ data: { code: "model_cooldown", route: ROUTE } });
-		expect(program.asked()).toEqual([]);
-	});
+			const resumed = await program.open(cwd, sessionId);
+			expect(await rejectionOf(resumed.prompt())).toMatchObject({ data: { code: "model_cooldown", route: ROUTE } });
+			expect(program.asked()).toEqual([]);
+		},
+	);
 });
 
 describe("the error of an ACP prompt whose turn ends after a provider's rate limit", () => {
-	it("names the time to try again when the limit on the turn's waits ended it", async () => {
+	it.each([
+		["the limit on the turn's waits ended it", {}],
+		["that limit and the number of attempts ended it together", { maxRetries: 1 }],
+	])("names the time to try again when %s", async (_end, attempts) => {
 		const program = await startProgram([3, 3, null]);
-		const on = await program.open(await program.project("on", { rateLimitMaxTotalDelayMs: TOTAL_MS }));
+		const on = await program.open(await program.project("on", { rateLimitMaxTotalDelayMs: TOTAL_MS, ...attempts }));
 
 		const { outcome, tookMs } = await timed(rejectionOf(on.prompt()));
 		const endedAt = Date.now();
@@ -257,12 +279,20 @@ describe("the error of an ACP prompt whose turn ends after a provider's rate lim
 		expect(next).not.toHaveProperty("data.retryAtMs");
 	});
 
-	it("names no time in a session without a limit", async () => {
-		const program = await startProgram([3]);
-		const off = await program.open(await program.project("off", { maxDelayMs: 2_000 }));
+	it.each([
+		["in a session without a limit", [3], { maxDelayMs: 2_000 }],
+		[
+			"when the attempts ended it and the next wait fits",
+			[1, 1],
+			{ maxRetries: 1, rateLimitMaxTotalDelayMs: TOTAL_MS },
+		],
+	])("names no time %s", async (_case, refusals, retry) => {
+		const program = await startProgram([...refusals]);
+		const session = await program.open(await program.project("project", retry));
 
-		const outcome = await rejectionOf(off.prompt());
+		const outcome = await rejectionOf(session.prompt());
 
+		expect(program.asked()).toHaveLength(refusals.length);
 		expect(outcome).toMatchObject({ data: { httpStatus: 429, retryable: true } });
 		expect(Object.keys((outcome as { data: object }).data).sort()).toEqual([
 			"httpStatus",
