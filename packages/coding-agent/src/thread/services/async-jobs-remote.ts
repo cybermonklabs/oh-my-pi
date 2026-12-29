@@ -444,16 +444,16 @@ export class RemoteAsyncJobManager implements AsyncJobManagerApi {
 
 	/**
 	 * Taken on main, which holds the row and every claim, by one synchronous call. Whether the claimant's branch
-	 * still holds the asking turn is read here first, on the claimant's own thread, where its branch is: the
-	 * thread does nothing else until main answers, so that read and main's compare-and-set act as one step.
+	 * still holds the asking turn is read here, on the claimant's own thread, where its branch is, and sent with
+	 * the call: the thread does nothing else until main answers, so that read and main's compare-and-set act as
+	 * one step, and main — which knows a lost report's result is open to any conversation of the owner's name —
+	 * decides as it does for a claimant of its own.
 	 */
 	claimResult(ref: AsyncJobResultRef, claimant: ResultClaimant): ResultClaim {
-		if (claimant.route !== "report" && !holdsAnAsk(this.getJob(ref.id)?.ownerConversation, claimant.holdsEntry)) {
-			return { won: false, reason: "left" };
-		}
 		const wire: ResultClaimWire = this.#remote.callSync("claimResult", ref, {
 			route: claimant.route,
 			instanceId: claimant.instanceId,
+			holdsAsk: this.#holdsAsk(ref, claimant.holdsEntry),
 			...(claimant.holder !== undefined ? { holder: claimant.holder } : {}),
 		});
 		if (!wire.won) return wire;
@@ -471,17 +471,29 @@ export class RemoteAsyncJobManager implements AsyncJobManagerApi {
 		this.#remote.callSync("settleResultClaim", ref, delivered);
 	}
 
-	/** Read on main, as {@link claimResult} is; the asking turn is checked here first, on the viewer's thread. */
-	inspectResult(ref: AsyncJobResultRef, viewer: ResultViewer): ResultInspection {
-		if (!holdsAnAsk(this.getJob(ref.id)?.ownerConversation, viewer.holdsEntry))
-			return { visible: false, reason: "left" };
-		return this.#remote.callSync("inspectResult", ref, { instanceId: viewer.instanceId });
+	/** Whether the branch of this thread still holds one of the asks the row names; read here, decided on main. */
+	#holdsAsk(ref: AsyncJobResultRef, holdsEntry: ((entryId: string) => boolean) | undefined): boolean {
+		// With no entry test, every ask of the row counts as the caller's ({@link holdsAnAsk}), so the row itself is
+		// not read: a report's claim and a sink's view ask nothing of the owner's conversation, and this thread
+		// makes no call over the wire for them.
+		if (!holdsEntry) return true;
+		return holdsAnAsk(this.getJob(ref.id)?.ownerConversation, holdsEntry);
 	}
 
-	/** Read on main, as {@link inspectResult} is; the asking turn is checked here first, on the viewer's thread. */
+	/** Read on main, as {@link claimResult} is; the asking turn is read here, on the viewer's thread. */
+	inspectResult(ref: AsyncJobResultRef, viewer: ResultViewer): ResultInspection {
+		return this.#remote.callSync("inspectResult", ref, {
+			instanceId: viewer.instanceId,
+			holdsAsk: this.#holdsAsk(ref, viewer.holdsEntry),
+		});
+	}
+
+	/** Read on main, as {@link inspectResult} is; the asking turn is read here, on the viewer's thread. */
 	resultIsOpenTo(ref: AsyncJobResultRef, viewer: ResultViewer): boolean {
-		if (!holdsAnAsk(this.getJob(ref.id)?.ownerConversation, viewer.holdsEntry)) return false;
-		return this.#remote.callSync("resultIsOpenTo", ref, { instanceId: viewer.instanceId });
+		return this.#remote.callSync("resultIsOpenTo", ref, {
+			instanceId: viewer.instanceId,
+			holdsAsk: this.#holdsAsk(ref, viewer.holdsEntry),
+		});
 	}
 
 	resultClaimHolder(jobId: string, registration?: string): ResultClaimHolder | undefined {

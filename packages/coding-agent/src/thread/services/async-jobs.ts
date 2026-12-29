@@ -250,6 +250,15 @@ function workerRunContext(ctx: AsyncJobRunContext, feed: JobFeedMirror | undefin
 /** Everything workers registered on main managers (sinks, listeners, subscriptions). */
 const cleanups = new PeerCleanups(ASYNC_JOB_MANAGER_KIND);
 
+/**
+ * The branch read a wire claimant or viewer sends ({@link ResultClaimantWire}), as the manager reads one of its
+ * own thread: a thread that found no ask of its branch denies every entry here, and one that found an ask, or
+ * could not read its branch, leaves the manager's own check to decide (`holdsAnAsk`).
+ */
+function branchOf(holdsAsk: boolean | undefined): ((entryId: string) => boolean) | undefined {
+	return holdsAsk === false ? () => false : undefined;
+}
+
 function serveManager(threadId: ThreadId): RpcServe<AsyncJobManager, AsyncJobManagerProtocol> {
 	return {
 		hasWidgets: manager => manager.widgets !== undefined,
@@ -308,7 +317,7 @@ function serveManager(threadId: ThreadId): RpcServe<AsyncJobManager, AsyncJobMan
 		consumeJobResults: (manager, jobIds) => manager.consumeJobResults(jobIds),
 		isJobResultConsumed: (manager, jobId) => manager.isJobResultConsumed(jobId),
 		claimResult: (manager, ref, claimant): ResultClaimWire => {
-			const claim = manager.claimResult(ref, { ...claimant, holdsEntry: undefined });
+			const claim = manager.claimResult(ref, { ...claimant, holdsEntry: branchOf(claimant.holdsAsk) });
 			if (!claim.won) return claim;
 			// A report this worker sends: main holds its custody, and the worker's end, while no copy of the report is
 			// in main's bus, loses the report. A custody that ended first ignores the exit, and one that ends later
@@ -326,8 +335,10 @@ function serveManager(threadId: ThreadId): RpcServe<AsyncJobManager, AsyncJobMan
 			};
 		},
 		settleResultClaim: (manager, ref, delivered) => manager.settleResultClaim(ref, delivered),
-		inspectResult: (manager, ref, viewer) => manager.inspectResult(ref, { ...viewer, holdsEntry: undefined }),
-		resultIsOpenTo: (manager, ref, viewer) => manager.resultIsOpenTo(ref, { ...viewer, holdsEntry: undefined }),
+		inspectResult: (manager, ref, viewer) =>
+			manager.inspectResult(ref, { instanceId: viewer.instanceId, holdsEntry: branchOf(viewer.holdsAsk) }),
+		resultIsOpenTo: (manager, ref, viewer) =>
+			manager.resultIsOpenTo(ref, { instanceId: viewer.instanceId, holdsEntry: branchOf(viewer.holdsAsk) }),
 		resultClaimHolder: (manager, jobId, registration) => manager.resultClaimHolder(jobId, registration),
 		cancelAll: (manager, filter, reason) => manager.cancelAll(filter, fromWireReason(reason)),
 		evictCompletedJobs: (manager, filter) => manager.evictCompletedJobs(filter),

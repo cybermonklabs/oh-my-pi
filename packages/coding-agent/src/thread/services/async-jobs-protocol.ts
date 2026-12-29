@@ -44,8 +44,15 @@ import type { JobWidgetBrief } from "../../job-widgets/types";
 import type { RpcMethod } from "../rpc";
 import type { WireCallback, WireUnsubscribe } from "./support";
 
-/** A {@link ResultClaimant} as it crosses to main: without `holdsEntry`, which the claimant's thread checks. */
-export type ResultClaimantWire = Omit<ResultClaimant, "holdsEntry">;
+/**
+ * A {@link ResultClaimant} as it crosses to main: `holdsEntry` is a branch of the claimant's own thread, so that
+ * thread reads it and sends the answer ({@link ViewerWire}). Main decides on the answer, which lets it keep the
+ * decisions a branch does not reach — a lost report's result is open to any conversation of the owner's name.
+ */
+export type ResultClaimantWire = Omit<ResultClaimant, "holdsEntry"> & { holdsAsk?: boolean };
+
+/** A {@link ResultViewer} as it crosses to main; `holdsAsk` as {@link ResultClaimantWire} carries it. */
+export type ViewerWire = { instanceId: string | undefined; holdsAsk?: boolean };
 
 /**
  * A `ResultClaim` as main returns it: the worker's `settle` is a call back to main, made with the claimed
@@ -199,14 +206,15 @@ export type AsyncJobManagerProtocol = {
 	consumeJobResults: RpcMethod<[jobIds: string[]], number>;
 	isJobResultConsumed: RpcMethod<[jobId: string], boolean>;
 	/**
-	 * Synchronous on main, which holds every claim: one compare-and-set. The worker checks its own branch first
-	 * (`holdsEntry` stays on its thread), so the wire claimant names only the route, the instance and the holder.
+	 * Synchronous on main, which holds every claim: one compare-and-set. The worker reads its own branch first
+	 * (`holdsEntry` stays on its thread) and sends the answer as `holdsAsk`, so main decides as it does for a
+	 * claimant of its own.
 	 */
 	claimResult: RpcMethod<[ref: AsyncJobResultRef, claimant: ResultClaimantWire], ResultClaimWire>;
 	settleResultClaim: RpcMethod<[ref: AsyncJobResultRef, delivered: boolean], void>;
-	inspectResult: RpcMethod<[ref: AsyncJobResultRef, viewer: { instanceId: string | undefined }], ResultInspection>;
-	/** Read on main, as {@link inspectResult} is; it hands over no result, so a wire viewer names only its instance. */
-	resultIsOpenTo: RpcMethod<[ref: AsyncJobResultRef, viewer: { instanceId: string | undefined }], boolean>;
+	inspectResult: RpcMethod<[ref: AsyncJobResultRef, viewer: ViewerWire], ResultInspection>;
+	/** Read on main, as {@link inspectResult} is; it hands over no result, so the wire viewer takes no holder. */
+	resultIsOpenTo: RpcMethod<[ref: AsyncJobResultRef, viewer: ViewerWire], boolean>;
 	resultClaimHolder: RpcMethod<[jobId: string, registration?: string], ResultClaimHolder | undefined>;
 	cancelAll: RpcMethod<[filter: AsyncJobFilter | undefined, reason: unknown], void>;
 	evictCompletedJobs: RpcMethod<[filter: AsyncJobFilter | undefined], number>;
