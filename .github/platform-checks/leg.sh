@@ -72,6 +72,40 @@ echo "list_exit=$rc" >> "$meta"
 [ "$rc" = 0 ] || fail "nextest list failed (exit $rc): a bad filter, or an archive this runner cannot run"
 [ -d "$CARGO_TARGET_DIR/debug" ] || fail "the archive did not extract to $CARGO_TARGET_DIR"
 
+# Every directory above the leg's paths open to every user to search, as the sami-checks host
+# rows' host.sh opens a host's. GitHub's /home/runner is 0750 and the runner user's, and $PC
+# and the tree sit under it. Root's capabilities reach a file only in a user namespace where
+# that file's owner is mapped, so root in a namespace of its own (`unshare --user
+# --map-root-user`, where pi-shell's process_shell and zsh_mod_watch start their shells) could
+# not search /home/runner, and its exec of a test binary read "Permission denied" on every
+# ubuntu root leg (run 52429026533). The REACH line names each directory above the test
+# binaries with its mode and owner, and whether this leg's user, as root of a user namespace of
+# its own, reaches them. skip_path_open is this fix's control: the loop then stops below the
+# runner's home, which leaves the root legs failing the same way.
+if [ "${RUNNER_OS:-}" = Linux ]; then
+	stop=/
+	[ "${PC_SKIP_PATH_OPEN:-}" = true ] && stop=$HOME
+	d=$CARGO_TARGET_DIR
+	while [ "$d" != "$stop" ] && [ "$d" != / ]; do
+		sudo chmod o+x "$d" || fail "cannot open $d to every user"
+		d=$(dirname "$d")
+	done
+	bin=$CARGO_TARGET_DIR/debug/obash
+	[ -e "$bin" ] || bin=$CARGO_TARGET_DIR/debug
+	d=$CARGO_TARGET_DIR/debug dirs=
+	while [ "$d" != / ]; do dirs="$(stat -c '%a %u:%g %n' "$d")${dirs:+; $dirs}" d=$(dirname "$d"); done
+	# shellcheck disable=SC2016 # the inner sh expands $1
+	ns=$(as_who unshare --user --map-root-user /bin/sh -c \
+		'if test -x "$1"; then echo "reaches $1"; else echo "does not reach $1: $(ls -d "$1" 2>&1)"; fi' \
+		sh "$bin" 2>&1 | tr '\n' ' ')
+	# A probe that did not run reads UNKNOWN, never as a reading: GitHub's runner user cannot
+	# write /proc/self/uid_map here, so its legs report the refusal (the tests that need such a
+	# namespace skip themselves there; the root legs are the ones this opens the path for).
+	case $ns in "reaches "* | "does not reach "*) ;; *) ns="UNKNOWN, the probe did not run: $ns" ;; esac
+	echo "REACH $PC_WHO: root of a user namespace $ns; directories: $dirs"
+	echo "reach=$ns" >> "$meta"
+fi
+
 stress=()
 [ "$PC_COUNT" -gt 1 ] && stress=(--stress-count "$PC_COUNT")
 # nextest writes its store under the workspace root, which --workspace-remap made $PC/tree.
