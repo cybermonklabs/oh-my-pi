@@ -27,6 +27,14 @@ MARKERS = ("trap", "kill", "job-control")
 BOUND = 20
 
 
+def run_it(program, fd):
+    """obash's answer to --supported, or None when it did not answer inside the bound."""
+    try:
+        return subprocess.run([program, "--supported"], capture_output=True, text=True, timeout=BOUND, pass_fds=(fd,))
+    except subprocess.TimeoutExpired:
+        return None
+
+
 def reading(path, want):
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
@@ -45,18 +53,38 @@ def reading(path, want):
     got = digest.hexdigest()
     if want and got != want:
         return f"it is not the obash this job built: it holds sha256 {got}, the build wrote {want}"
+    # The program run is the descriptor that was hashed, /proc/<pid>/fd/N of this process, which
+    # needs the descriptor open past the fork (pass_fds), so no second open by name can put another
+    # file in between. gVisor refuses that path for a user mapped into the namespace (uid 1000's
+    # gVisor leg reads EACCES on /proc/<pid>/fd/N, run 52586523264), so the probe then runs the
+    # path itself and reads the descriptor again afterwards: the bytes it hashed are still the
+    # bytes of that inode, and the line says which of the two routes ran.
+    by = "descriptor"
     try:
-        # The child is the descriptor that was hashed: /proc/self/fd/N of its own process, which
-        # needs that descriptor open past the fork (pass_fds), so no second open by name can slip
-        # another file in between.
-        r = subprocess.run([f"/proc/{os.getpid()}/fd/{fd}", "--supported"], capture_output=True, text=True,
-                           timeout=BOUND, pass_fds=(fd,))
+        r = run_it(f"/proc/{os.getpid()}/fd/{fd}", fd)
+    except OSError:
+        by = "name"
+        try:
+            r = run_it(path, fd)
+        except OSError as e:
+            os.close(fd)
+            return f"the kernel refused it: {e}"
     except subprocess.TimeoutExpired:
-        return f"it did not answer --supported within {BOUND} s"
-    except OSError as e:
-        return f"the kernel refused it: {e}"
-    finally:
         os.close(fd)
+        return f"it did not answer --supported within {BOUND} s"
+    if r is None:
+        os.close(fd)
+        return f"it did not answer --supported within {BOUND} s"
+    again = hashlib.sha256()
+    os.lseek(fd, 0, os.SEEK_SET)
+    while True:
+        block = os.read(fd, 1 << 20)
+        if not block:
+            break
+        again.update(block)
+    os.close(fd)
+    if again.hexdigest() != got:
+        return f"the file changed while it ran: {got} became {again.hexdigest()}"
     out = (r.stdout or "") + (r.stderr or "")
     if r.returncode != 0:
         return f"exit {r.returncode}: {out.strip()[:200] or 'no output'}"
@@ -70,7 +98,7 @@ def reading(path, want):
     if missing:
         return (f"it exited 0 and its feature list is no obash list: it holds none of {missing}: "
                 f"{r.stdout.strip()[:200]}")
-    return None, got, features
+    return None, got, features, by
 
 
 def stat_is_regular(mode):
@@ -84,8 +112,8 @@ def main(argv):
     if isinstance(got, str):
         print(f"does not reach {path}: {got}")
         return 0
-    _, digest, features = got
-    print(f"reaches {path}: sha256 {digest}, {len(features)} features: {json.dumps(features)}")
+    _, digest, features, by = got
+    print(f"reaches {path}: sha256 {digest} (run by {by}), {len(features)} features: {json.dumps(features)}")
     return 0
 
 
