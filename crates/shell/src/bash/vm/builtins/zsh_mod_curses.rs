@@ -1643,7 +1643,7 @@ mod tests {
 					Vproc::new(Vpid(1), None, FdTable::default(), BString::from("/"), None, false);
 				let (fifo, mut reader) = output();
 				vp.fds.set(1, Some(fifo));
-				let mut ctx = Ctx::new(&mut k, &mut cx, &mut vp, &[], 0, "zcurses");
+				let ctx = Ctx::new(&mut k, &mut cx, &mut vp, &[], 0, "zcurses");
 				let mut c = Curses::new(BString::from("xterm"), 24, 80);
 				c.pending = b"abc".to_vec();
 				let held = crate::sys::hold_writers();
