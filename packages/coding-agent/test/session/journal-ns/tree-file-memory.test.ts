@@ -126,12 +126,12 @@ async function killedAdmission(step: string) {
 	const rootKey = fx.key("root.jsonl");
 	await fx.put(rootKey, header("root"));
 	await fx.nest(rootKey);
-	const childKey = path.join(stem(rootKey), "child.jsonl");
+	const childKey = `${stem(rootKey)}/child.jsonl`;
 	const capability = await admitted(fx.scopeOf(childKey) as ManagedChild, "p-child");
 	const published = await fx.publishChild(childKey, header("child"), capability);
 	if (!("receipt" in published)) throw new Error(`child not published: ${JSON.stringify(published)}`);
 	await fx.nest(childKey);
-	const grandchild = fx.scopeOf(path.join(stem(childKey), "grandchild.jsonl")) as ManagedChild;
+	const grandchild = fx.scopeOf(`${stem(childKey)}/grandchild.jsonl`) as ManagedChild;
 	const child = spawnNsChild(`
 nsHooks.__setJournalNsHooksForTests({
 	treeStep(step: string) {
@@ -140,7 +140,7 @@ nsHooks.__setJournalNsHooksForTests({
 		holdUntilFile("/nonexistent/never");
 	},
 });
-const family = ns.resolveFamily(${JSON.stringify(path.join(stem(childKey), "grandchild.jsonl"))}, "mutate");
+const family = ns.resolveFamily(${JSON.stringify(`${stem(childKey)}/grandchild.jsonl`)}, "mutate");
 say({ admitted: await ns.admitProducer(ns.classifySlotScope(family), { producerId: "p-grandchild" }) });
 `);
 	const first = (await child.next()) as { step?: string };
@@ -340,10 +340,10 @@ async function childTree(fx: TreeFixture): Promise<ChildTree> {
 	const incarnation = await fx.put(rootKey, header("root"));
 	await fx.nest(rootKey);
 	await begin(fx, rootKey, incarnation);
-	const c1 = path.join(stem(rootKey), "c1.jsonl");
+	const c1 = `${stem(rootKey)}/c1.jsonl`;
 	const capability = await admitted(fx.scopeOf(c1) as ManagedChild, "p1");
 	publishedChild(await fx.publishChild(c1, header("c1"), capability));
-	const c2 = path.join(stem(rootKey), "c2.jsonl");
+	const c2 = `${stem(rootKey)}/c2.jsonl`;
 	const holder = await admitted(fx.scopeOf(c2) as ManagedChild, "p2");
 	const first = publishedChild(await fx.publishChild(c2, header("c2"), holder));
 	const frontier = await capture(fx, c2, first.incarnation, header("c2"));
@@ -457,11 +457,11 @@ async function grandchildTree(fx: TreeFixture): Promise<GrandchildTree> {
 	const incarnation = await fx.put(rootKey, header("root"));
 	await fx.nest(rootKey);
 	await begin(fx, rootKey, incarnation);
-	const childKey = path.join(stem(rootKey), "child.jsonl");
+	const childKey = `${stem(rootKey)}/child.jsonl`;
 	const childCapability = await admitted(fx.scopeOf(childKey) as ManagedChild, "p-child");
 	publishedChild(await fx.publishChild(childKey, header("child"), childCapability));
 	await fx.nest(childKey);
-	const grandchildKey = path.join(stem(childKey), "grandchild.jsonl");
+	const grandchildKey = `${stem(childKey)}/grandchild.jsonl`;
 	const capability = await admitted(fx.scopeOf(grandchildKey) as ManagedChild, "p-grandchild");
 	const text = header("grandchild") + record("a");
 	publishedChild(await fx.publishChild(grandchildKey, text, capability));
@@ -547,7 +547,7 @@ say(ns.tryWithGates(${JSON.stringify(tree.dirs)}.map((dir: string) => ns.resolve
 						expect(retried).toMatchObject({ kind: "not-admitted", reason: "sealed-epoch" });
 						expect(await fx.read(tree.grandchildKey)).toBe(tree.text);
 					} else {
-						expect(isRefusal(retried)).toBe(false);
+						expect(isRefusal(retried) ? retried : "replaced").toBe("replaced");
 						expect(await fx.read(tree.grandchildKey)).toBe(tree.text + record("replaced"));
 					}
 				},
@@ -575,7 +575,10 @@ say(ns.tryWithGates(${JSON.stringify(tree.dirs)}.map((dir: string) => ns.resolve
 							outcome: { kind: "not-admitted", reason: "sealed-epoch" },
 						});
 					} else {
-						expect({ step, refused: isRefusal(outcome) }).toEqual({ step, refused: false });
+						expect({ step, outcome: isRefusal(outcome) ? outcome : "replaced" }).toEqual({
+							step,
+							outcome: "replaced",
+						});
 					}
 				},
 			);
@@ -591,7 +594,7 @@ say(ns.tryWithGates(${JSON.stringify(tree.dirs)}.map((dir: string) => ns.resolve
 		// A seal changes one scope record, so it has one copy; a nested admission writes the root's and the child's
 		// records, so it has the innermost copy and one other.
 		const tree = await grandchildTree(fx);
-		const sibling = path.join(stem(tree.childKey), "sibling.jsonl");
+		const sibling = `${stem(tree.childKey)}/sibling.jsonl`;
 		await replacing(
 			tree,
 			() =>
@@ -602,7 +605,8 @@ say(ns.tryWithGates(${JSON.stringify(tree.dirs)}.map((dir: string) => ns.resolve
 			async replace => {
 				expect(intentCopies(path.dirname(tree.rootKey)).length + intentCopies(stem(tree.rootKey)).length).toBe(2);
 				expect(slotRecord(tree.grandchildKey).pendingTreeIntent).toBeUndefined();
-				expect(isRefusal(tryWithGates([mutableFamily(tree.grandchildKey)], replace))).toBe(false);
+				const outcome = tryWithGates([mutableFamily(tree.grandchildKey)], replace);
+				expect(isRefusal(outcome) ? outcome : "replaced").toBe("replaced");
 			},
 		);
 		const outer = bound(await resolveTreeBinding(fx.store, tree.rootKey));
@@ -721,7 +725,7 @@ for (const [kind, factory] of [
 			const rootKey = fx.key("r1.jsonl");
 			await fx.put(rootKey, header("r1"));
 			await fx.nest(rootKey);
-			const childKey = path.join(stem(rootKey), "c1.jsonl");
+			const childKey = `${stem(rootKey)}/c1.jsonl`;
 			const scope = fx.scopeOf(childKey) as ManagedChild;
 			const capability = await admitted(scope, "p1");
 			const text = header("c1") + record("x");
@@ -841,7 +845,7 @@ describe("journal-ns tree ledger on file: retirement of a child the tree still o
 		const rootKey = fx.key("root.jsonl");
 		await begin(fx, rootKey, await fx.put(rootKey, header("root")));
 		await fx.nest(rootKey);
-		const key = path.join(stem(rootKey), "c1.jsonl");
+		const key = `${stem(rootKey)}/c1.jsonl`;
 		const capability = await admitted(fx.scopeOf(key) as ManagedChild, "p1");
 		publishedChild(await fx.publishChild(key, header("c1"), capability));
 		// The maintenance binding is taken before the seal, with the capability current then.
@@ -875,7 +879,7 @@ describe("journal-ns tree ledger on file: retirement of a child the tree still o
 		const rootKey = fx.key("root.jsonl");
 		await begin(fx, rootKey, await fx.put(rootKey, header("root")));
 		await fx.nest(rootKey);
-		const key = path.join(stem(rootKey), "c2.jsonl");
+		const key = `${stem(rootKey)}/c2.jsonl`;
 		const capability = await admitted(fx.scopeOf(key) as ManagedChild, "p2");
 		publishedChild(await fx.publishChild(key, header("c2"), capability));
 		expect(await deleteKind(key, "c2", capability)).toBe("retired");
