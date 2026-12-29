@@ -720,7 +720,7 @@ fn job_terminal(place: Place, pgroup: PgroupSpec) -> io::Result<Option<RawFd>> {
 /// `crate::sys::try_restore_mask`, which keeps a block of glibc's signals
 /// 32 and 33. Fails where the block or the restore is refused.
 /// Async-signal-safe: the fork path's `pre_exec` calls it through
-/// [`hand_over_in_child`], which gives the terminal back where a restore
+/// `hand_over_in_child`, which gives the terminal back where a restore
 /// refused after the handover, or a later step, fails the spawn.
 fn attach_tty(tty: RawFd, pgid: i32) -> io::Result<()> {
 	attach_tty_reporting(tty, pgid, &mut false)
