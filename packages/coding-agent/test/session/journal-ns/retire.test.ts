@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
 import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
@@ -39,6 +39,7 @@ import {
 import {
 	type DecisionBody,
 	type DecisionRecord,
+	type MoveRecord,
 	readDecision,
 	writeDecision,
 } from "../../../src/session/journal-ns/decision-record";
@@ -66,6 +67,10 @@ function ok<T extends object>(value: T | NsRefusal | Unknown): T {
 		throw new Error(`refused: ${JSON.stringify(value)}`);
 	}
 	return value as T;
+}
+
+function errno(code: string): Error {
+	return Object.assign(new Error(code), { code });
 }
 
 /** The reason of a `changed` refusal; anything else fails the row. */
@@ -303,6 +308,186 @@ say(ns.tryWithGates([fam], gates => ns.retireOwned(gates, writer, { kind: "delet
 			expect(fs.readFileSync(file, "utf8")).toBe(initial + message(2));
 			expect(recordOf(file).disposition).toBe("active");
 			expect(await selectForDelete(file, randomUUID())).toMatchObject({ kind: "changed" });
+		});
+
+		it("move cleanup requires a committed move to that destination", async () => {
+			const source = live(path.join(scratch.dir, "source.jsonl"));
+			const target = scratch.domain("target").dir;
+			const wrongId = live(path.join(target, "other-session.jsonl"));
+			const sameId = path.join(target, "same-id-unrelated.jsonl");
+			const unrelatedBytes = sessionHeader(source.sessionId) + message(42);
+			publishJournal(sameId, source.sessionId, unrelatedBytes);
+			const writer = await bound(source.file, source.sessionId, "owner");
+			const clean = async (file: string) => {
+				const family = mutableFamily(file);
+				const destination = await resolveBinding(family);
+				if (destination.kind !== "active") throw new Error(JSON.stringify(destination));
+				return tryWithGates([source.family, family], gates =>
+					retireOwned(gates, writer, { kind: "move-cleanup", destination: destination.receipt }),
+				);
+			};
+			expect(await clean(wrongId.file)).toMatchObject({ kind: "changed" });
+			expect(fs.readFileSync(source.file, "utf8")).toBe(source.initial);
+			expect(recordOf(source.file).move).toBeUndefined();
+			const result = await clean(sameId);
+			expect({
+				result,
+				sourceRetained: fs.existsSync(source.file),
+				target: fs.readFileSync(sameId, "utf8"),
+			}).toMatchObject({ result: { kind: "changed" }, sourceRetained: true, target: unrelatedBytes });
+		});
+
+		it("an owner's move cleanup citing an unrelated active journal of its session refuses", async () => {
+			const a = path.join(scratch.dir, "unmoved.jsonl");
+			const b = path.join(scratch.domain("copy").dir, "unmoved.jsonl");
+			const sessionId = randomUUID();
+			const initial = sessionHeader(sessionId) + message(1);
+			publishJournal(a, sessionId, initial);
+			// Another slot holds an active journal of the same session (a copy; no move of a to b ever happened).
+			publishJournal(b, sessionId, initial);
+			const owner = await bound(a, sessionId, "owner");
+			ok(appendOwned(owner, Buffer.from(message(2))));
+			const destination = await resolveBinding(mutableFamily(b));
+			if (destination.kind !== "active") throw new Error(JSON.stringify(destination));
+			expect(recordOf(a).move).toBeUndefined();
+			const result = tryWithGates([mutableFamily(a), destination.receipt.family], gates =>
+				retireOwned(gates, owner, { kind: "move-cleanup", destination: destination.receipt }),
+			);
+			expect({ result: isRefusal(result) ? result.kind : "retired", exists: fs.existsSync(a) }).toEqual({
+				result: "changed",
+				exists: true,
+			});
+			expect(fs.readFileSync(a, "utf8")).toBe(initial + message(2));
+		});
+
+		it("move cleanup retires the source only for its committed move's own verified destination", async () => {
+			const source = live(path.join(scratch.dir, "moved.jsonl"));
+			const target = scratch.domain("target").dir;
+			const destination = path.join(target, "moved.jsonl");
+			const forged = path.join(target, "forged.jsonl");
+			publishJournal(destination, source.sessionId, source.initial);
+			publishJournal(forged, source.sessionId, source.initial);
+			const writer = await bound(source.file, source.sessionId, "owner");
+			const before = recordOf(source.file);
+			const move: Omit<MoveRecord, "role" | "phase"> = {
+				operationId: randomUUID(),
+				sessionId: source.sessionId,
+				source: {
+					path: source.file,
+					slotKey: source.family.slotKey,
+					incarnation: before.incarnation!,
+					installation: before.installation!.id,
+					version: before.version!,
+				},
+				destination: { path: destination, slotKey: mutableFamily(destination).slotKey },
+			};
+			/** The slot's record carries the move in `role` and `phase` (none: no move record). */
+			const carry = (file: string, role: MoveRecord["role"], phase?: MoveRecord["phase"]) =>
+				rewriteRecord(mutableFamily(file), record => ({
+					...record,
+					move: phase ? { ...move, role, phase } : undefined,
+				}));
+			const clean = async (file: string) => {
+				const resolved = await resolveBinding(mutableFamily(file));
+				if (resolved.kind !== "active") throw new Error(JSON.stringify(resolved));
+				return tryWithGates([source.family, resolved.receipt.family], gates =>
+					retireOwned(gates, writer, { kind: "move-cleanup", destination: resolved.receipt }),
+				);
+			};
+			// A move that never committed: the destination's record alone proves nothing.
+			carry(source.file, "source", "prepared");
+			carry(destination, "destination", "destination-active");
+			expect(await clean(destination)).toMatchObject({ kind: "changed" });
+			// The committed move names one destination: another slot that claims the move is not it.
+			carry(source.file, "source", "destination-active");
+			carry(forged, "destination", "destination-active");
+			expect(await clean(forged)).toMatchObject({ kind: "changed" });
+			// The named destination must carry this move.
+			carry(destination, "destination");
+			expect(await clean(destination)).toMatchObject({ kind: "changed" });
+			expect(fs.readFileSync(source.file, "utf8")).toBe(source.initial);
+			carry(destination, "destination", "destination-active");
+			// A denied unlink cancels the cleanup to the moved source's read-only snapshot (M.3), never to active, and
+			// the same binding retires that snapshot on its retry.
+			__setJournalNsHooksForTests({
+				retireUnlink: target => {
+					if (target === source.file) throw errno("EPERM");
+				},
+			});
+			expect(await clean(destination)).toMatchObject({ kind: "io" });
+			__setJournalNsHooksForTests(undefined);
+			expect(recordOf(source.file)).toMatchObject({
+				disposition: "read-only",
+				move: { phase: "destination-active" },
+			});
+			expect(recordOf(source.file).retired).toBeUndefined();
+			expect(await clean(destination)).toMatchObject({ incarnation: before.incarnation, reason: "move-cleanup" });
+			expect(fs.existsSync(source.file)).toBe(false);
+			expect(fs.readFileSync(destination, "utf8")).toBe(source.initial);
+		});
+
+		it("an unlink that took effect before a failed directory flush settles the retirement", async () => {
+			const { file, sessionId } = live(path.join(scratch.dir, "flush.jsonl"));
+			const incarnation = recordOf(file).incarnation;
+			const selection = ok(await selectForDelete(file, sessionId));
+			const writer = await bound(file, sessionId, "maintenance");
+			const realFsync = fs.fsyncSync;
+			let armed = false;
+			let fired = false;
+			const spy = spyOn(fs, "fsyncSync").mockImplementation(((fd: number) => {
+				if (armed) {
+					armed = false;
+					fired = true;
+					throw errno("EIO");
+				}
+				return realFsync(fd);
+			}) as typeof fs.fsyncSync);
+			__setJournalNsHooksForTests({
+				retireUnlink: target => {
+					if (target === file) armed = true;
+				},
+			});
+			let result: unknown;
+			try {
+				result = tryWithGates([mutableFamily(file)], gates =>
+					retireOwned(gates, writer, { kind: "delete", selection }),
+				);
+			} finally {
+				spy.mockRestore();
+				__setJournalNsHooksForTests(undefined);
+			}
+			// The instrument: the fault fired inside the module, after its unlink, and the name is gone.
+			expect(fired).toBe(true);
+			expect(fs.existsSync(file)).toBe(false);
+			const after = recordOf(file);
+			const resolution = await resolveBinding(mutableFamily(file));
+			expect({ result, disposition: after.disposition, resolution }).toMatchObject({
+				result: { incarnation, reason: "delete" },
+				disposition: "retired",
+				resolution: { kind: "vacant", why: "retired", retired: { incarnation, reason: "delete" } },
+			});
+		});
+
+		it("a denied unlink (the name still present) cancels the intent back to active", async () => {
+			const { file, sessionId, initial } = live(path.join(scratch.dir, "denied.jsonl"));
+			const selection = ok(await selectForDelete(file, sessionId));
+			const writer = await bound(file, sessionId, "maintenance");
+			__setJournalNsHooksForTests({
+				retireUnlink: target => {
+					if (target === file) throw errno("EPERM");
+				},
+			});
+			const result = tryWithGates([mutableFamily(file)], gates =>
+				retireOwned(gates, writer, { kind: "delete", selection }),
+			);
+			__setJournalNsHooksForTests(undefined);
+			expect({
+				result: isRefusal(result) ? result.kind : "retired",
+				disposition: recordOf(file).disposition,
+				retired: recordOf(file).retired,
+				bytes: fs.readFileSync(file, "utf8"),
+			}).toEqual({ result: "io", disposition: "active", retired: undefined, bytes: initial });
+			expect(await resolveBinding(mutableFamily(file))).toMatchObject({ kind: "active" });
 		});
 	});
 
@@ -560,6 +745,32 @@ say(ns.tryWithGates([fam], gates => ns.retireOwned(gates, writer, { kind: "delet
 				),
 			).toStartWith("child-not-archived");
 			check();
+		});
+
+		it("a root whose artifact directory is uninitialized and holds only ordinary output retires", async () => {
+			const root = live(path.join(scratch.dir, "tree.jsonl"));
+			fs.mkdirSync(path.join(scratch.dir, "tree"));
+			fs.writeFileSync(path.join(scratch.dir, "tree", "0.bash.log"), "output\n");
+			expect(directory(path.join(scratch.dir, "tree")).gateOnly).toBe(true);
+			const archived = await archiveRoot(root.file, archive);
+			let result: unknown;
+			try {
+				result = await retireRoot(root.file, root.sessionId, archived, []);
+			} catch (error) {
+				result = { threw: String(error) };
+			}
+			expect(result).toMatchObject({ reason: "archive" });
+			expect(fs.existsSync(root.file)).toBe(false);
+		});
+
+		it("the same root with an initialized artifact directory retires", async () => {
+			const root = live(path.join(scratch.dir, "tree.jsonl"));
+			const artifacts = createInitializedDirectory(path.join(scratch.dir, "tree"), "sessions");
+			if (isRefusal(artifacts)) throw new Error(JSON.stringify(artifacts));
+			fs.writeFileSync(path.join(scratch.dir, "tree", "0.bash.log"), "output\n");
+			const archived = await archiveRoot(root.file, archive);
+			expect(await retireRoot(root.file, root.sessionId, archived, [])).toMatchObject({ reason: "archive" });
+			expect(fs.existsSync(root.file)).toBe(false);
 		});
 	});
 

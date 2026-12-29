@@ -14,6 +14,7 @@ import {
 	decisionPath,
 	readDecision,
 	type RetireRecord,
+	retiredFrom,
 	type SlotMark,
 	type WriteIntent,
 	writeDecision,
@@ -22,6 +23,7 @@ import { identityOfStat, O_NOFOLLOW, type SlotRecord, sameIdentity } from "./dom
 import { ioRefusal, isRefusal, JournalNsUsageError, type NsRefusal, type Unknown } from "./errors";
 import { domainUnderGate, type FamilyRef, type GateToken, gateCovers, resolveFamily, withGatesRetrying } from "./gates";
 import { journalNsHooks } from "./hooks";
+import { settleCommittedMove } from "./move";
 import type { FileIdentity } from "./native";
 import { type ByteProof, proofOfFile, sameProof } from "./proof";
 import { probeSlotLease } from "./slots";
@@ -403,7 +405,7 @@ function stepPendingRetire(
 		if (!name.regular || !sameIdentity(name.identity, installed.identity)) {
 			return needsRecovery(family.path, "another file holds the name of a pending retirement", evidence);
 		}
-		const body = { ...bodyOf(record), disposition: "active" as const, retired: undefined };
+		const body = { ...bodyOf(record), disposition: retiredFrom(record), retired: undefined };
 		const cancelled = writeDecision(domain, slot, record, body, retired.operationId);
 		return isRefusal(cancelled) ? cancelled : settledResolution(family, cancelled, slot, domain.dir);
 	}
@@ -487,7 +489,11 @@ function stepMoveDestination(
 	return isRefusal(rolled) ? rolled : settledResolution(family, rolled, slot, domain.dir);
 }
 
-type LookupStep = { readonly kind: "done"; readonly resolution: BindingResolution } | Widen | PinnedCandidate;
+/** `moved`: the record carried a move record, whose committed tree ledger half `resolveBinding` settles. */
+type LookupStep =
+	| { readonly kind: "done"; readonly resolution: BindingResolution; readonly moved?: boolean }
+	| Widen
+	| PinnedCandidate;
 
 function lookupUnderGate(gates: GateToken, family: FamilyRef): LookupStep {
 	const done = (resolution: BindingResolution): LookupStep => ({ kind: "done", resolution });
@@ -501,23 +507,42 @@ function lookupUnderGate(gates: GateToken, family: FamilyRef): LookupStep {
 	}
 	const { slot, record } = found;
 	const dir = domainUnderGate(gates, family).dir;
+	const settled = (resolution: BindingResolution): LookupStep =>
+		record.move ? { kind: "done", resolution, moved: true } : done(resolution);
 	if (record.write) {
 		const pinned = stepPendingWrite(gates, family, slot, record);
 		return isRefusal(pinned) ? done(pinned) : pinned;
 	}
 	if (record.disposition === "retire-pending") {
 		const step = stepPendingRetire(gates, family, slot, record);
-		return !isRefusal(step) && step.kind === "widen" ? step : done(step);
+		return !isRefusal(step) && step.kind === "widen" ? step : settled(step);
 	}
 	if (record.disposition !== "create-pending") {
 		const moved = stepMoveDestination(gates, family, slot, record);
 		if (moved !== undefined && !isRefusal(moved) && moved.kind === "widen") return moved;
-		return done(moved ?? settledResolution(family, record, slot, dir));
+		return settled(moved ?? settledResolution(family, record, slot, dir));
 	}
 	const step = stepPendingCreate(gates, family, slot, record);
 	if (isRefusal(step)) return done(step);
 	if (step.kind === "pinned") return step;
-	return done(settledResolution(family, step.record, slot, dir));
+	return settled(settledResolution(family, step.record, slot, dir));
+}
+
+/**
+ * A slot that carries a committed move (design M.3, L Follow; D.9): the tree ledger's half of the move (the prepared
+ * rebind and the root's tree record) is settled from the move record before the binding is reported. While it cannot
+ * be settled, the slot stays pending (`needs-recovery`), so the moved root and its old tree record never answer as two
+ * owners.
+ */
+async function afterCommittedMove(family: FamilyRef, resolution: BindingResolution): Promise<BindingResolution> {
+	if (isRefusal(resolution)) return resolution;
+	const current = await withGatesRetrying([family], gates => decisionUnderGate(gates, family));
+	const move = current === undefined || isRefusal(current) || "kind" in current ? undefined : current.record.move;
+	if (move?.phase !== "destination-active") return resolution;
+	const owed = await settleCommittedMove(move);
+	if (!owed) return resolution;
+	const reason = `the committed move ${move.operationId} still owes its tree ledger handoff: ${owed}`;
+	return needsRecovery(family.path, reason, [move.source.path, move.destination.path]);
 }
 
 /** An answer the gate could not determine is never read as vacant: it blocks with its reason. */
@@ -546,7 +571,7 @@ export async function resolveBinding(family: FamilyRef): Promise<BindingResoluti
 	}
 	if (isRefusal(step)) return step;
 	if (step.kind === "unknown") return unknownAsRecovery(step, family.path);
-	if (step.kind === "done") return step.resolution;
+	if (step.kind === "done") return step.moved ? afterCommittedMove(family, step.resolution) : step.resolution;
 	try {
 		const proof = await proveCandidate(step);
 		const settled = await withGatesRetrying([family], (gates): BindingResolution => {

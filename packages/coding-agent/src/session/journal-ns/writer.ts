@@ -28,6 +28,7 @@ import {
 	type DecisionRecord,
 	decisionPath,
 	type Installation,
+	isCommittedMoveSource,
 	newId,
 	type WriteExtent,
 	type WriteIntent,
@@ -662,7 +663,11 @@ export function revalidateWrite(
 	const mark = record.pendingTreeIntent;
 	if (mark) return { kind: "pending-tree-intent", path: family.path, operationId: mark.operationId, dirs: mark.dirs };
 	if (record.write) return needsRecovery(family.path, `a ${record.write.kind} is pending at this slot`, evidence);
-	if (record.disposition !== "active") return changed(family.path, `the slot is ${record.disposition}`);
+	// The one retirement of a read-only slot: a committed move's source, which its own move cleanup retires (M.3).
+	const movedSource = purpose === "retire" && record.disposition === "read-only" && isCommittedMoveSource(record);
+	if (record.disposition !== "active" && !movedSource) {
+		return changed(family.path, `the slot is ${record.disposition}`);
+	}
 	const capability =
 		purpose === "write" && record.capability ? capabilityStateRefusal(family.path, record.capability) : undefined;
 	if (capability) return capability;

@@ -1049,6 +1049,95 @@ say(receipt);`);
 				for (const cleanup of cleanups.splice(0).reverse()) cleanup();
 			}
 		});
+
+		it("a backup recovery neither records into nor publishes at a slot a stopped move reserved", async () => {
+			const sessionId = randomUUID();
+			const src = path.join(scratch.dir, "moving.jsonl");
+			publishJournal(src, sessionId, sessionHeader(sessionId) + message(1));
+			const dst = path.join(scratch.domain("dest").dir, "moving.jsonl");
+			// The mover stops inside its drain, after the preparation commit reserved the destination slot.
+			const mover = spawnNsChild(
+				childBinding(
+					src,
+					sessionId,
+					`const settled = await ns.moveOwnedNoReplace({
+	writer, destination: ${JSON.stringify(dst)}, reservation, drainAtSource: async () => (${stopAt("prepared")})(),
+});
+say({ settled: settled.disposition, diagnostics: settled.diagnostics });`,
+				),
+			);
+			expect(await mover.next()).toBe("prepared");
+			await mover.kill();
+			expect(recordOf(dst)).toMatchObject({
+				disposition: "vacant",
+				move: { role: "destination", phase: "prepared" },
+			});
+			const family = mutableFamily(dst);
+			// Control: an ordinary publication honours the reservation.
+			{
+				const reservation = reserved(sessionId);
+				const sealed = sealedStage(family, sessionHeader(sessionId));
+				try {
+					expect(
+						tryWithGates([family], gates =>
+							publishAbsent(gates, family, sealed, {
+								kind: "journal",
+								sessionId,
+								reservation,
+								reason: "create",
+							}),
+						),
+					).toMatchObject({
+						kind: "needs-recovery",
+						reason: "an interrupted move reserved this slot; its recovery settles it",
+					});
+				} finally {
+					releaseStage(sealed);
+					reservation.release();
+				}
+			}
+			expect(fs.existsSync(dst)).toBe(false);
+			const backup = `${dst}.1.bak`;
+			fs.writeFileSync(backup, sessionHeader(sessionId) + message(9));
+			const recorded = await recordBackupRecovery(migration(), dst, backup);
+			if (!isRefusal(recorded)) {
+				const candidate = (await candidates(dst)).find(found => found.provenance === "recorded");
+				if (candidate) recover(dst, sessionId, candidate);
+			}
+			expect(recorded).toMatchObject({ kind: "changed" });
+			expect(fs.existsSync(dst)).toBe(false);
+		});
+
+		it("a recorded backup recovery refuses at publication once its slot carries a move redirect", async () => {
+			const { primary, backup, sessionId } = await renamedToBackup("redirected.jsonl");
+			const held = migration();
+			ok(await recordBackupRecovery(held, primary, backup));
+			const [candidate] = await candidates(primary);
+			expect(candidate).toMatchObject({ provenance: "recorded" });
+			// After the recovery was recorded, the slot became the source of a committed move (a record written before the
+			// commit marked its source read-only): another slot holds the journal's authority now.
+			const family = mutableFamily(primary);
+			rewriteRecord(family, record => ({
+				...bodyOf(record),
+				move: {
+					operationId: randomUUID(),
+					role: "source",
+					phase: "destination-active",
+					sessionId,
+					source: {
+						path: primary,
+						slotKey: family.slotKey,
+						incarnation: record.incarnation!,
+						installation: record.installation!.id,
+						version: record.version!,
+					},
+					destination: { path: path.join(scratch.domain("moved").dir, "redirected.jsonl"), slotKey: "redirected" },
+				},
+			}));
+			expect(await recordBackupRecovery(held, primary, backup)).toMatchObject({ kind: "changed" });
+			expect(recover(primary, sessionId, candidate!)).toMatchObject({ kind: "changed" });
+			expect(fs.existsSync(primary)).toBe(false);
+		});
 	});
 
 	describe("first installation", () => {

@@ -7,6 +7,7 @@
  * through W2 (`move-cleanup`) and binds the destination. It never links or renames the writable source.
  */
 import * as fs from "node:fs";
+import * as path from "node:path";
 import { type BindingReceipt, bindingReceiptOf, decisionUnderGate, nameState } from "./decision";
 import {
 	bodyOf,
@@ -28,10 +29,10 @@ import { createStage, releaseStage, type SealedStage, sealStage } from "./stage"
 import { admissionTargets, coveredAdmissionCheck, fileTreeStore, physicalKey } from "./tree/file-store";
 import {
 	abandonProducerRebind,
-	activateProducerRebind,
 	classifySlotScope,
 	prepareProducerRebind,
 	resolveTreeBinding,
+	resumeProducerRebind,
 	retargetTree,
 } from "./tree/ops";
 import { isProblem, notAdmitted } from "./tree/store";
@@ -105,7 +106,7 @@ function prepareUnderGate(
 	state: WriterState,
 	destination: FamilyRef,
 	moveId: string,
-	producerId: string | undefined,
+	admission: { readonly producerId?: string; readonly rebind: boolean },
 ): { readonly lease: SlotLease } | NsRefusal {
 	const checked = revalidateWrite(gates, state);
 	if (isRefusal(checked)) return checked;
@@ -141,7 +142,8 @@ function prepareUnderGate(
 			version: checked.record.version!,
 		},
 		destination: { path: destination.path, slotKey: destination.slotKey },
-		...(producerId ? { producerId } : {}),
+		...(admission.producerId ? { producerId: admission.producerId } : {}),
+		...(admission.rebind ? { rebind: true } : {}),
 	};
 	const recorded = writeDecision(
 		checked.domain,
@@ -233,6 +235,8 @@ type Committed =
 			readonly writer: WriterBinding;
 			readonly receipt: PublishReceipt;
 			readonly sourceRetained: boolean;
+			/** The committed move record (the source's, phase `destination-active`): the tree ledger settles from it. */
+			readonly move: MoveRecord;
 			readonly diagnostics: string[];
 	  }
 	| { readonly kind: "unresolved"; readonly refusal: NsRefusal; readonly receipt: PublishReceipt };
@@ -307,12 +311,14 @@ function commitUnderGate(
 		};
 	}
 	hooks.beforeActivate?.();
-	// destination-active: the source record first (the move's commit point), then the destination's.
+	// destination-active: the source record first (the move's commit point), then the destination's. The commit also
+	// marks the source read-only (design M.3): no reader of its disposition alone takes it for a writable binding.
+	const committedMove: MoveRecord = { ...move, phase: "destination-active" };
 	const committed = writeDecision(
 		checked.domain,
 		checked.slot,
 		checked.record,
-		{ ...bodyOf(checked.record), move: { ...move, phase: "destination-active" } },
+		{ ...bodyOf(checked.record), disposition: "read-only", move: committedMove },
 		moveId,
 	);
 	if (isRefusal(committed)) {
@@ -365,7 +371,14 @@ function commitUnderGate(
 		lease.release();
 		return { kind: "unresolved", refusal: bound, receipt: published.receipt };
 	}
-	return { kind: "moved", writer: bound, receipt: published.receipt, sourceRetained, diagnostics };
+	return {
+		kind: "moved",
+		writer: bound,
+		receipt: published.receipt,
+		sourceRetained,
+		move: committedMove,
+		diagnostics,
+	};
 }
 
 /** The destination name's `lstat`, for the single-link check after publication. */
@@ -429,7 +442,7 @@ export async function moveOwnedNoReplace(request: MoveRequest): Promise<MoveSett
 	const targets = [...routeTargets(state.route), destination, ...scopes];
 	const producerId = (rebindAtCommit ?? destinationAdmission)?.producerId;
 	const prepared = await withGatesRetrying(targets, gates =>
-		prepareUnderGate(gates, state, destination, moveId, producerId),
+		prepareUnderGate(gates, state, destination, moveId, { producerId, rebind: rebindAtCommit !== undefined }),
 	);
 	if (isRefusal(prepared) || "kind" in prepared) return refused(prepared);
 	const { lease } = prepared;
@@ -501,14 +514,10 @@ export async function moveOwnedNoReplace(request: MoveRequest): Promise<MoveSett
 		case "moved": {
 			releaseStage(sealed);
 			const diagnostics = [...committed.diagnostics];
-			// destination-active activates the destination entries and revokes the source capability together.
-			if (rebinding) {
-				const activated = await activateProducerRebind(rebinding, moveId);
-				if (isProblem(activated))
-					diagnostics.push(`the prepared rebind was not activated (${describe(activated)})`);
-			}
-			const followed = await followTree(source, destination, committed.writer.receipt.incarnation, moveId);
-			if (followed) diagnostics.push(followed);
+			// destination-active decided the prepared rebind and the tree record's handoff: both settle from the committed
+			// move record, by the same steps recovery runs after a stop.
+			const unsettled = await settleCommittedMove(committed.move);
+			if (unsettled) diagnostics.push(unsettled);
 			return settle(committed.sourceRetained ? "moved-source-retained" : "moved", committed.writer, {
 				sourceReceipt,
 				destinationReceipt: committed.receipt,
@@ -519,18 +528,87 @@ export async function moveOwnedNoReplace(request: MoveRequest): Promise<MoveSett
 	}
 }
 
-/** L "Follow": a moved root's file tree record moves to the destination root key in one commit; a diagnostic if not. */
-async function followTree(
-	source: FamilyRef,
+/** Under the gates: the incarnation the move installed at its destination, while the destination record names it. */
+function destinationIncarnation(
+	gates: GateToken,
+	move: MoveRecord,
 	destination: FamilyRef,
-	incarnation: string,
-	moveId: string,
-): Promise<string | undefined> {
-	const binding = await resolveTreeBinding(fileTreeStore(), source.path);
-	if ("kind" in binding) {
-		if (binding.kind === "no-record") return undefined;
-		return `the tree record was not read (${describe(binding)})`;
+): { readonly incarnation?: string } | NsRefusal {
+	const found = decisionUnderGate(gates, destination);
+	if (isRefusal(found)) return found;
+	const record = found?.record;
+	const holds = record?.move?.operationId === move.operationId && record.move.role === "destination";
+	return holds && record.incarnation ? { incarnation: record.incarnation } : {};
+}
+
+/**
+ * The tree ledger's half of a committed move (D.6, D.9; design L Follow), settled from what the move persisted: the
+ * prepared rebind of `rebindAtCommit` turns `rebound` with its source entries `revoked`, and a moved root's tree record
+ * follows to the destination incarnation. The move runs it after its commit, and `resolveBinding` runs it on either
+ * slot after a stop; each step is idempotent. Returns `undefined` when nothing is owed (or the record is of a move
+ * that never committed), else why the ledger still owes the handoff.
+ */
+export async function settleCommittedMove(move: MoveRecord): Promise<string | undefined> {
+	// Only a committed move's records say `destination-active`: the source's is the commit point, and the
+	// destination's is written by that commit or rolled forward from it.
+	if (move.phase !== "destination-active") return undefined;
+	const owed: string[] = [];
+	if (move.rebind && move.producerId) {
+		const destination = resolveFamily(move.destination.path, "read");
+		const scope = isRefusal(destination) ? destination : classifySlotScope(destination);
+		const resumed = isProblem(scope)
+			? scope
+			: scope.kind === "managed-child"
+				? await resumeProducerRebind(scope, move.producerId, move.operationId)
+				: undefined;
+		if (resumed && isProblem(resumed)) owed.push(`the prepared rebind was not activated (${describe(resumed)})`);
 	}
-	const followed = await retargetTree(binding, { rootKey: destination.path, incarnation, moveId });
-	return isProblem(followed) ? `the tree record did not follow the move (${describe(followed)})` : undefined;
+	const followed = await followTree(move);
+	if (followed) owed.push(followed);
+	return owed.length > 0 ? owed.join("; ") : undefined;
+}
+
+/**
+ * L "Follow": a moved root's file tree record moves to the destination root key in one commit, under the gates of
+ * both directories. Only the record that still names the moved incarnation (the matching root token) is this move's;
+ * a record of another incarnation at the source name is left. A handoff another process races is read again.
+ */
+async function followTree(move: MoveRecord): Promise<string | undefined> {
+	let last = "";
+	for (let attempt = 0; attempt < 3; attempt++) {
+		const binding = await resolveTreeBinding(fileTreeStore(), move.source.path);
+		if ("kind" in binding) {
+			// The record lives in the source's directory: a directory that is gone holds none.
+			if (binding.kind === "no-record" || directoryGone(path.dirname(move.source.path))) return undefined;
+			return `the tree record was not read (${describe(binding)})`;
+		}
+		if (binding.record.root.incarnation !== move.source.incarnation) return undefined;
+		const source = resolveFamily(move.source.path, "read");
+		if (isRefusal(source)) return `the moved source cannot be resolved (${describe(source)})`;
+		const destination = resolveFamily(move.destination.path, "read");
+		if (isRefusal(destination)) return `the move's destination cannot be resolved (${describe(destination)})`;
+		const target = await withGatesRetrying([source, destination], gates =>
+			destinationIncarnation(gates, move, destination),
+		);
+		if (isRefusal(target) || "kind" in target) return `the destination record was not read (${describe(target)})`;
+		if (!target.incarnation) {
+			return "the tree record names the moved incarnation, and the destination slot no longer holds this move";
+		}
+		const followed = await retargetTree(binding, {
+			rootKey: move.destination.path,
+			incarnation: target.incarnation,
+			moveId: move.operationId,
+		});
+		if (!isProblem(followed)) return undefined;
+		last = describe(followed);
+	}
+	return `the tree record did not follow the move (${last})`;
+}
+
+function directoryGone(dir: string): boolean {
+	try {
+		return fs.statSync(dir, { throwIfNoEntry: false }) === undefined;
+	} catch {
+		return false;
+	}
 }

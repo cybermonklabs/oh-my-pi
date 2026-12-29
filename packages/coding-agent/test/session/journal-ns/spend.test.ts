@@ -237,6 +237,23 @@ describe("journal-ns spend", () => {
 		expect(fs.readFileSync(sidecar, "latin1")).toBe(foreign);
 	});
 
+	it("a publication receipt the journal moved past (a title edit of the same length) binds no summary", async () => {
+		const { file, sessionId, receipt, sidecar } = live(
+			"a.jsonl",
+			id => titleSlot("old") + sessionHeader(id) + message(1),
+		);
+		const writer = await bound(file, sessionId);
+		ok(updateTitleOwned(writer, { offset: 0, bytes: Buffer.from(titleSlot("new")) }));
+		releaseWriter(writer);
+		// The same length at the same file: only the record's version tells the receipt is stale.
+		expect(fs.statSync(file).size).toBe(receipt.proof.length);
+		expect(fs.readFileSync(file, "utf8").startsWith(titleSlot("new"))).toBe(true);
+		expect({ outcome: spend(file, receipt, 9, "fresh"), sidecar: fs.existsSync(sidecar) }).toEqual({
+			outcome: kept("unproven"),
+			sidecar: false,
+		});
+	});
+
 	it("retireSpend removes only a proven summary", async () => {
 		const retire = async (file: string, sessionId: string) => {
 			const selection = ok(await selectForDelete(file, sessionId));
