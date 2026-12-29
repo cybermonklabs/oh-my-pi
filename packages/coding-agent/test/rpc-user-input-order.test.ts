@@ -98,6 +98,70 @@ test("dispatch captures the frame before its handler runs, including while an ea
 	expect(started).toEqual(["set_model", "prompt", "abort"]);
 });
 
+test("an abort acts as it is read while an earlier command is blocked, then answers at its place in the queue", async () => {
+	const steps: string[] = [];
+	const release = Promise.withResolvers<void>();
+	const dispatcher = new RpcInputDispatcher({
+		deps: deps(async command => {
+			steps.push(`start:${command.type}`);
+			if (command.type === "set_model") await release.promise;
+			return { id: command.id, type: "response", command: command.type, success: true } as RpcResponse;
+		}),
+		acceptInput: (command: RpcCommand) => steps.push(`accept:${command.type}`),
+		actOnRead: (command: RpcCommand) => steps.push(`act:${command.type}`),
+	});
+
+	dispatcher.dispatch({ id: "s", type: "set_model", provider: "mock", model: "mock" });
+	await flush();
+	dispatcher.dispatch({ id: "p", type: "prompt", message: "X" });
+	dispatcher.dispatch({ id: "a", type: "abort" });
+	// Acted on synchronously, as it is read, while `set_model` still runs; only `abort` is.
+	expect(steps).toEqual(["accept:set_model", "start:set_model", "accept:prompt", "accept:abort", "act:abort"]);
+	await flush();
+	expect(steps.at(-1)).toBe("act:abort");
+
+	release.resolve();
+	await dispatcher.drain();
+	expect(steps.slice(5)).toEqual(["start:prompt", "start:abort"]);
+});
+
+test("an abort read in one chunk after a command runs after it, and a command read after the abort runs after the abort", async () => {
+	const steps: string[] = [];
+	const dispatcher = new RpcInputDispatcher({
+		deps: deps(async command => {
+			steps.push(`start:${command.type}`);
+			return { id: command.id, type: "response", command: command.type, success: true } as RpcResponse;
+		}),
+		actOnRead: (command: RpcCommand) => steps.push(`act:${command.type}`),
+	});
+
+	dispatcher.dispatch({ id: "g", type: "get_state" });
+	dispatcher.dispatch({ id: "a", type: "abort" });
+	dispatcher.dispatch({ id: "m", type: "get_messages" });
+	await dispatcher.drain();
+	expect(steps).toEqual(["act:abort", "start:get_state", "start:abort", "start:get_messages"]);
+});
+
+test("an abort whose act on read throws is still answered at its place in the queue", async () => {
+	const outputs: RpcResponse[] = [];
+	const dispatcher = new RpcInputDispatcher({
+		deps: {
+			...deps(
+				async command =>
+					({ id: command.id, type: "response", command: command.type, success: true }) as RpcResponse,
+			),
+			output: frame => outputs.push(frame as RpcResponse),
+		},
+		actOnRead: () => {
+			throw new Error("act failed");
+		},
+	});
+
+	dispatcher.dispatch({ id: "a", type: "abort" });
+	await dispatcher.drain();
+	expect(outputs).toEqual([{ id: "a", type: "response", command: "abort", success: true }]);
+});
+
 test("abort starts immediately and is not stuck behind steer waiting on an admitting prompt", async () => {
 	const gate = new RpcUserInputGate();
 	const visionDescription = Promise.withResolvers<void>();

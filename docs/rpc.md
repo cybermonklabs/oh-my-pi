@@ -30,7 +30,7 @@ Behavior notes:
 - RPC/ACP pin neutral defaults for settings declaring the corresponding `protocolDefault`, including task isolation/execution, memory, advisor, and advisor tier settings. RPC additionally pins async-job and bash/eval auto-background defaults. Explicit project/global config, `--config`, and isolated settings remain authoritative; on-disk config changes are watched in long-lived CLI RPC processes. Todo settings are not host-defaulted.
 - The process claims stdin before extension discovery, then parses it one non-empty JSONL line at a time. Malformed JSON emits a recoverable `command: "parse"` failure and does not terminate the loop.
 - At startup it writes a `ready` frame before processing commands. The frame advertises supported protocol versions and transport limits.
-- Extension startup (`session_start`) runs after `ready`. Every frame is dispatched as it arrives, so a command sent during startup is answered while startup still runs (a malformed line still gets its `parse` failure at once). A frame that starts a turn, changes the session, changes goal state, or drives the live voice session — `prompt`, `steer`, `follow_up`, `abort_and_prompt`, `new_session`, `switch_session`, `branch`, `fork`, `open_session`, `compact`, `navigate_tree`, `handoff`, `live_start`, `live_connect`, `live_stop`, `live_mute`, and `goal` with any op but `get` — waits for startup to finish. Startup finishes once the `session_start` and `resources_discover` handlers have returned, goal state is reconciled and the first `available_commands_update` is written. It does not wait for a turn that one of those handlers started, so a waiting frame runs while that turn still streams: a `prompt` without `streamingBehavior` then fails as on any streaming turn (see [While streaming](#while-streaming)), and a `steer` goes into that turn. All four live frames wait, and the ones read while startup ran resume in the order they were read: a `live_stop` sent during startup stops the `live_start` sent before it, and a `live_start` sent after a `live_stop` is the request that survives. What orders them is that all four are dispatched off the serial queue, so each begins its wait for startup as it is read, and the four resume in that order when startup ends. Every waiting frame except those four is ordered with the other commands and keeps the place it arrived in; the four live frames take no place in the serial queue at all — after startup as well as during it, so a `live_stop` or `live_mute` sent at any time is answered without waiting behind the commands queued ahead of it. Of the waiting frames, only the four user-input ones and `new_session`, `switch_session`, `branch`, `fork`, `open_session` and `navigate_tree` are numbered as they are read, and only a numbered frame can be withdrawn by an `abort`, `abort_and_prompt` or `abort_and_restore_queue` read after it. An `abort` sent after one of the four user-input frames withdraws it; after an `abort_and_prompt` it withdraws the prompt half only, while the abort half still runs and the frame still answers success. An `abort`, `abort_and_prompt` or `abort_and_restore_queue` read while a waiting `new_session`, `switch_session`, `fork` or `navigate_tree` is still held withdraws that frame too: when startup finishes it is answered `cancelled` instead of running. The withdrawal covers exactly the frames read while startup ran, including one that comes to its turn only after startup because another held frame was ahead of it; a `new_session`, `switch_session`, `fork` or `navigate_tree` read after startup always runs, whatever abort follows it. `branch` and `open_session` are not withdrawn, because their answers carry the branch text and the opened session's id besides `cancelled`; they run when startup finishes, as do the held frames with no cancelled answer at all — `compact`, `handoff`, `goal`, and the four live frames — whether or not an `abort` followed them. A command the dispatcher serializes behind one of the waiting frames it runs inline — `abort_and_prompt`, `new_session`, `switch_session`, `branch`, `fork`, `open_session`, `compact`, `navigate_tree`, `handoff`, and a `goal` that changes goal state — waits with it, while a command sent behind a waiting `prompt`, `steer`, `follow_up`, `live_start`, `live_connect`, `live_stop` or `live_mute` is answered at once, because those seven are dispatched in the background. `set_ask_dialog` is ordered with every other command rather than answered out of band, so a host that wants the ask dialog for a prompt sends it before that prompt. An `extension_ui_response` still reaches the dialog a startup handler awaits; if stdin closes during startup, dialogs the extension awaits are rejected so startup can finish.
+- Extension startup (`session_start`) runs after `ready`. Every frame is dispatched as it arrives, so a command sent during startup is answered while startup still runs (a malformed line still gets its `parse` failure at once). A frame that starts a turn, changes the session, changes goal state, or drives the live voice session — `prompt`, `steer`, `follow_up`, `abort_and_prompt`, `new_session`, `switch_session`, `branch`, `fork`, `open_session`, `compact`, `navigate_tree`, `handoff`, `live_start`, `live_connect`, `live_stop`, `live_mute`, and `goal` with any op but `get` — waits for startup to finish. Startup finishes once the `session_start` and `resources_discover` handlers have returned, goal state is reconciled and the first `available_commands_update` is written. It does not wait for a turn that one of those handlers started, so a waiting frame runs while that turn still streams: a `prompt` without `streamingBehavior` then fails as on any streaming turn (see [While streaming](#while-streaming)), and a `steer` goes into that turn. All four live frames wait, and the ones read while startup ran resume in the order they were read: a `live_stop` sent during startup stops the `live_start` sent before it, and a `live_start` sent after a `live_stop` is the request that survives. What orders them is that all four are dispatched off the serial queue, so each begins its wait for startup as it is read, and the four resume in that order when startup ends. Every waiting frame except those four is ordered with the other commands and keeps the place it arrived in; the four live frames take no place in the serial queue at all — after startup as well as during it, so a `live_stop` or `live_mute` sent at any time is answered without waiting behind the commands queued ahead of it. Of the waiting frames, only the four user-input ones and `new_session`, `switch_session`, `branch`, `fork`, `open_session` and `navigate_tree` are numbered as they are read, and only a numbered frame can be withdrawn by an `abort`, `abort_and_prompt` or `abort_and_restore_queue` read after it. An `abort` sent after one of the four user-input frames withdraws it; after an `abort_and_prompt` it withdraws the prompt half only, while the abort half still runs and the frame still answers success. An `abort`, `abort_and_prompt` or `abort_and_restore_queue` read while a waiting `new_session`, `switch_session`, `fork` or `navigate_tree` is still held withdraws that frame too: when startup finishes it is answered `cancelled` instead of running. The withdrawal covers exactly the frames read while startup ran, including one that comes to its turn only after startup because another held frame was ahead of it; a `new_session`, `switch_session`, `fork` or `navigate_tree` read after startup always runs, whatever abort follows it. `branch` and `open_session` are not withdrawn, because their answers carry the branch text and the opened session's id besides `cancelled`; they run when startup finishes, as do the held frames with no cancelled answer at all — `compact`, `handoff`, `goal`, and the four live frames — whether or not an `abort` followed them. A command the dispatcher serializes behind one of the waiting frames it runs inline — `abort_and_prompt`, `new_session`, `switch_session`, `branch`, `fork`, `open_session`, `compact`, `navigate_tree`, `handoff`, and a `goal` that changes goal state — waits with it (an `abort` also acts on the running work as soon as it is read, then answers at its place in the queue, see [Prompt/Queue Concurrency and Ordering](#promptqueue-concurrency-and-ordering)), while a command sent behind a waiting `prompt`, `steer`, `follow_up`, `live_start`, `live_connect`, `live_stop` or `live_mute` is answered at once, because those seven are dispatched in the background. `set_ask_dialog` is ordered with every other command rather than answered out of band, so a host that wants the ask dialog for a prompt sends it before that prompt. An `extension_ui_response` still reaches the dialog a startup handler awaits; if stdin closes during startup, dialogs the extension awaits are rejected so startup can finish.
 - When stdin closes, pending extension UI, host-tool, and host-URI requests are rejected; accepted commands are drained, the session is disposed, pending stdout is delivered, and normal shutdown exits with code `0`. A session-persistence failure still latched at disposal exits with code `1` after delivering its `notice` frame.
 - Responses/events are written as one JSON object per line.
 
@@ -194,6 +194,72 @@ Important edge behavior from runtime:
 `compact` answers with the `CompactionResult` once the compaction ends. Progress
 arrives as `manual_compaction_start` and `manual_compaction_end` events (see
 [Progress events](#progress-events)).
+
+#### Idle compaction
+
+With `compaction.idleEnabled` on (the default is off), the server compacts a quiet
+session as interactive mode does. Once the session has settled after a run and its
+context is at or above `compaction.idleThresholdTokens`, a pass starts after
+`compaction.idleTimeoutSeconds`, or just before a live 1-hour prompt cache entry is
+due for a refresh. The pass sends `auto_compaction_start` and
+`auto_compaction_end` with `reason: "idle"` on the start event. A model whose
+prompt cache never expires (a logged-in Codex session) gets no idle pass, since
+it would only discard a warm cache; threshold compaction still runs for it.
+
+- No pass starts while startup runs, after an extension requested shutdown, or
+  while a command read through the serial queue is in flight. A command is in
+  flight from the moment it is read until it is answered; for `prompt`, `steer`,
+  `follow_up`, `dictation_start` and `steer_subagent` that includes their
+  admission. When such a command ends, a stretch that still owes a pass is
+  armed again with a new delay.
+- Each frame that starts a turn, changes the session or rewrites history stops a
+  running idle pass before the frame runs: `prompt`, `steer`, `follow_up`,
+  `abort_and_prompt`, `new_session`, `switch_session`, `branch`, `fork`,
+  `open_session`, `compact`, `navigate_tree`, `handoff`, and `goal` with any op
+  but `get`. An `abort` stops a running idle pass too, as soon as it is read (see
+  [Prompt/Queue Concurrency and Ordering](#promptqueue-concurrency-and-ordering)).
+  A pass stopped before it has written its summary adds no summary to
+  the transcript, and its `auto_compaction_end` reports `aborted: true`, or
+  `skipped: true` when the pass found nothing to summarize. With
+  `compaction.handoffSaveToDisk` on, a handoff document that the pass already
+  wrote to disk stays there. A pass that has already written its summary ends
+  normally. When a method of the pass fails or would not reduce the context and
+  a later method can still run, its `auto_compaction_end` (with
+  `aborted: false`) has an `errorMessage` that says the pass is trying the next
+  preferred compaction method; when the last method that can run fails, its
+  `auto_compaction_end` ends the pass. A stop that arrives while the handlers of
+  either event still run starts no later method, so that event is the last one
+  of the pass.
+- A stopped pass waits for none of its extension handlers. A
+  `session_before_compact` or `session.compacting` handler that still runs when
+  the stop arrives is cut off: the pass stops waiting for it and uses nothing it
+  returns, its open dialogs are cancelled through its handler signal, and no
+  later handler gets that event. Nor does the pass wait for the work the
+  extension runner does before it delivers one of those two events (applying a
+  stored system prompt): a handler not reached yet then never runs. The
+  handlers of `auto_compaction_start`, `auto_compaction_end` and
+  `session_compact` all still run, but neither the stopped pass nor any later
+  event of an extension waits for them to return: the `session_before_switch`
+  of a `new_session` that stopped the pass, for one, reaches each extension
+  without waiting for them. From the stop on, each of those handlers not called
+  yet is called once its extension's earlier events let it, without waiting for
+  the extensions loaded before it; an extension's later event waits only until
+  they have been called, which takes the same preparation work that event needs
+  itself. A handler that awaits `ctx.compact()` therefore does not hold the stop.
+  Other compactions wait for their handlers as before.
+- The frame waits for the stopped pass to end and for nothing else. The stop
+  does not abort a threshold, overflow or manual compaction, including a manual
+  one that an extension starts during the idle pass; an `abort` reaches such a
+  compaction at once.
+- A session change ends the quiet stretch as it starts, before an extension can
+  veto it. A vetoed `new_session` (or other session change) therefore does not
+  arm the stretch again, and neither does the end of a later command that starts
+  no turn: the next pass waits for the next run to end.
+- When stdin closes during a pass, the normal teardown disposes the session, and
+  that aborts the pass.
+- RPC mode runs no idle recap. It sets `recap.enabled` to `false` as a runtime
+  override for its process, which it never writes to `config.yml`: no frame
+  carries a recap, and each recap is a model request over the whole context.
 
 ### Cache warming
 
@@ -1359,6 +1425,28 @@ running.
 await admission in the background, and `dictation_start` likewise answers only
 once recording has started, so their responses may also arrive after later
 commands'.
+`abort` acts twice. As soon as it is read it stops the work running then,
+without waiting in the queue: an earlier command may still run or wait there (a
+`compact`, a session change, or a command that waits for a stopped idle
+compaction pass to end), and the abort reaches the work that command does at
+once. Then it takes its place in the queue like any other command: once the
+commands read before it have run, it aborts again, which reaches the work they
+started (a goal that a `goal create` read before it started is paused), and it
+answers once both aborts have ended. Input read before the `abort` is still
+cancelled (see [Immediate ack vs completion](#immediate-ack-vs-completion)). A
+command read before it that was running when it was read answers when it ends,
+which for a `compact` is once the abort has stopped it; one that had not started
+yet runs before the `abort` answers. Frames that arrive in one read of stdin
+(several lines of one write, usually) are all read before any of them that goes
+through the queue starts, so a command sent in the same write ahead of an
+`abort` has not started when the `abort` is read. That holds for the work of
+the queue only: a frame that bypasses the queue starts as it is read, and so
+does the first action of an `abort`. Ordinary commands read after the `abort`
+start only once it has been answered; the frames that bypass the queue do not
+wait for it, and a later `abort` acts as it is read too. Each `abort` answers
+once its own aborts have ended, not those of a later `abort`.
+`abort_and_prompt` and `abort_and_restore_queue` keep their place in the queue
+and act only there.
 
 ### Immediate ack vs completion
 

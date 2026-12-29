@@ -425,16 +425,40 @@ async function raceHandlerWithTimeout<T>(
 
 /**
  * Wait for an extension's earlier deliveries until `deadline` (a
- * `performance.now()` instant). Resolves `false` when the deadline passes
- * first; an already-settled `ready` wins even at a past deadline.
+ * `performance.now()` instant) or until `signal` aborts. Resolves `false`
+ * when either comes first; an already-settled `ready` wins even at a past
+ * deadline.
  */
-async function awaitDeliveryTurn(ready: Promise<void>, deadline: number): Promise<boolean> {
+async function awaitDeliveryTurn(ready: Promise<void>, deadline: number, signal?: AbortSignal): Promise<boolean> {
 	const { promise: expired, resolve } = Promise.withResolvers<boolean>();
 	const timer = setTimeout(resolve, Math.max(0, deadline - performance.now()), false);
+	const onAbort = () => resolve(false);
+	signal?.addEventListener("abort", onAbort, { once: true });
 	try {
 		return await Promise.race([ready.then(() => true), expired]);
 	} finally {
 		clearTimeout(timer);
+		signal?.removeEventListener("abort", onAbort);
+	}
+}
+
+/**
+ * Wait for `work` unless `signal` aborts first. Resolves `true` once `work` fulfils, `false` when `signal` aborts
+ * first (already aborted included), and rejects when `work` rejects first.
+ */
+async function settlesBeforeAbort(work: Promise<void>, signal: AbortSignal | undefined): Promise<boolean> {
+	if (!signal) {
+		await work;
+		return true;
+	}
+	if (signal.aborted) return false;
+	const { promise: aborted, resolve } = Promise.withResolvers<boolean>();
+	const onAbort = () => resolve(false);
+	signal.addEventListener("abort", onAbort, { once: true });
+	try {
+		return await Promise.race([work.then(() => true), aborted]);
+	} finally {
+		signal.removeEventListener("abort", onAbort);
 	}
 }
 
@@ -504,6 +528,29 @@ type SessionBeforeEventResult =
 	| SessionBeforeBranchResult
 	| SessionBeforeCompactResult
 	| SessionBeforeTreeResult;
+
+/** Options of {@link ExtensionRunner.emit}. */
+export interface RunnerEmitOptions {
+	/**
+	 * Bounds the caller's wait. Once it aborts, `emit` returns without waiting further: the handler running then is
+	 * left to finish on its own (its dialogs are cancelled through its handler signal) and counts as having returned
+	 * nothing, and no later handler gets the event. The wait for delivery preparation (see `setBeforeEventDelivery`)
+	 * ends too. An extension that did not get the event still holds its later events behind its earlier ones, as if
+	 * this event had reached it. An event emitted with an aborted signal reaches no handler.
+	 * Without it the caller waits for each handler up to the handler timeout.
+	 */
+	signal?: AbortSignal;
+	/**
+	 * For an event whose caller may stop waiting for it and whose handlers return nothing the caller reads (an idle
+	 * compaction pass's own notifications); the emit then returns nothing. Until it aborts, the event is delivered as
+	 * without it. Once it aborts, no wait depends on a handler of this event any longer, neither the caller's nor any
+	 * extension's later event: the handler running then goes on alone, its extension's place in its queue is released,
+	 * and the extensions not reached yet stop waiting for the ones before them. Every handler still gets the event, each
+	 * once its extension's earlier events let it (as without it, up to the handler timeout) and the handler before it in
+	 * the extension has been called, without waiting for any handler to return. Ignored when `signal` is set.
+	 */
+	releaseTurnOn?: AbortSignal;
+}
 
 type RunnerEmitResult<TEvent extends RunnerEmitEvent> = TEvent extends { type: "session_before_switch" }
 	? SessionBeforeSwitchResult | undefined
@@ -603,7 +650,12 @@ interface DeliveryTurn {
 	ready: Promise<void> | undefined;
 	/** `performance.now()` instant after which the event stops waiting for earlier deliveries. */
 	deadline: number;
-	release: () => void;
+	/**
+	 * Ends this turn: later events of the extension stop waiting for it. With `after`, it ends once `after` settles
+	 * instead, for a delivery that called none of the extension's handlers: it then still holds a later event behind
+	 * the earlier ones.
+	 */
+	release: (after?: Promise<void>) => void;
 }
 
 /** Identity reported by a session that is not a subagent and received no explicit identity. */
@@ -2115,6 +2167,12 @@ export class ExtensionRunner {
 		timeoutMs: number,
 		onFailure?: (kind: "timeout" | "error", message: string) => R,
 		outerSignal?: AbortSignal,
+		delivery?: {
+			/** {@link RunnerEmitOptions.signal}: the one signal that ends the wait for delivery preparation. */
+			preparationSignal?: AbortSignal;
+			/** Runs as the handler is called, which preparation and an abort before it can prevent. */
+			onCall?: () => void;
+		},
 	): Promise<R | undefined> {
 		// `session_stop` carries its own signal on the event; `tool_call` receives
 		// the outer dispatch signal (loop request or wrapper execute) so an abort
@@ -2127,8 +2185,10 @@ export class ExtensionRunner {
 		const signals = [outerSignal, sessionStopSignal].filter((s): s is AbortSignal => s !== undefined);
 		const signal = signals.length === 0 ? undefined : signals.length === 1 ? signals[0] : AbortSignal.any(signals);
 		if (signal?.aborted) return undefined;
+		// Preparation waits on host work (a credential or MCP apply) an abort does not end. An emit's own signal ends the
+		// caller's wait for it; any other signal is looked at only after it, as before emits took a signal.
 		const startup = this.#prepareStartup(event.type);
-		if (startup) await startup;
+		if (startup && !(await settlesBeforeAbort(startup, delivery?.preparationSignal))) return undefined;
 		const registrationScope: ToolRegistrationScope = { pending: new Set(), closed: false };
 		let handlerResult: R | typeof EXTENSION_HANDLER_TIMEOUT | typeof EXTENSION_HANDLER_ABORTED | undefined;
 		let handlerFailure: { error: unknown } | undefined;
@@ -2145,9 +2205,10 @@ export class ExtensionRunner {
 								handlerSignal,
 								event.type === "tool_call" ? budget : undefined,
 							);
-							result = await this.#toolRegistrationScope.run(registrationScope, () =>
-								handler(event, handlerContext),
-							);
+							result = await this.#toolRegistrationScope.run(registrationScope, () => {
+								delivery?.onCall?.();
+								return handler(event, handlerContext);
+							});
 						} catch (error) {
 							handlerFailure = { error };
 						} finally {
@@ -2199,8 +2260,11 @@ export class ExtensionRunner {
 		return handlerResult as R | undefined;
 	}
 
-	async emit<TEvent extends RunnerEmitEvent>(event: TEvent): Promise<RunnerEmitResult<TEvent>> {
-		const result = await this.#emitTo(this.extensions, event);
+	async emit<TEvent extends RunnerEmitEvent>(
+		event: TEvent,
+		options?: RunnerEmitOptions,
+	): Promise<RunnerEmitResult<TEvent>> {
+		const result = await this.#emitTo(this.extensions, event, false, options);
 		// Recorded once the broadcast ends: an extension added mid-broadcast is
 		// reached by the live iteration, one added later gets the replay.
 		if (event.type === "session_start") this.#sessionStartEvent = event;
@@ -2211,7 +2275,10 @@ export class ExtensionRunner {
 		extensions: readonly Extension[],
 		event: TEvent,
 		runEveryHandler = false,
+		/** The shutdown broadcast takes none. */
+		options?: RunnerEmitOptions,
 	): Promise<RunnerEmitResult<TEvent>> {
+		const signal = options?.signal;
 		if (SESSION_IDENTITY_EVENTS[event.type]) await this.sessionManager.admitHistory?.();
 		// Hooks can claim resources or accept messages. Load first; never replay a hook after a fence.
 		if (
@@ -2249,12 +2316,21 @@ export class ExtensionRunner {
 
 		const timeoutMs = handlerTimeoutForEvent(event.type);
 		const turns = this.#reserveDeliveryTurns(extensions, event.type, timeoutMs);
+		const releaseTurnOn = signal ? undefined : options?.releaseTurnOn;
+		if (releaseTurnOn) {
+			await this.#deliverReleasable(extensions, event, turns, timeoutMs, releaseTurnOn);
+			return undefined as RunnerEmitResult<TEvent>;
+		}
+		/** Extensions whose handlers this emit has called. */
+		const called = new Set<Extension>();
 		try {
 			for (const ext of extensions) {
+				if (signal?.aborted) break;
 				const handlers = ext.handlers.get(event.type);
 				if (!handlers || handlers.length === 0) continue;
 				const turn = turns?.get(ext);
-				if (turn?.ready && !(await awaitDeliveryTurn(turn.ready, turn.deadline))) {
+				if (turn?.ready && !(await awaitDeliveryTurn(turn.ready, turn.deadline, signal))) {
+					if (signal?.aborted) break;
 					logger.warn("Extension still handling an earlier event; delivering out of order", {
 						extensionPath: ext.path,
 						event: event.type,
@@ -2264,7 +2340,17 @@ export class ExtensionRunner {
 				ctx ??= this.createContext();
 
 				for (const handler of handlers) {
-					const handlerResult = await this.#runHandlerWithTimeout(handler, event, ctx, ext, timeoutMs);
+					if (signal?.aborted) break;
+					const handlerResult = await this.#runHandlerWithTimeout(
+						handler,
+						event,
+						ctx,
+						ext,
+						timeoutMs,
+						undefined,
+						signal,
+						{ preparationSignal: signal, onCall: () => called.add(ext) },
+					);
 
 					if (this.#isSessionBeforeEvent(event) && handlerResult) {
 						result = handlerResult as SessionBeforeEventResult;
@@ -2296,10 +2382,13 @@ export class ExtensionRunner {
 						}
 					}
 				}
-				turn?.release();
+				turn?.release(called.has(ext) ? undefined : turn.ready);
 			}
 		} finally {
-			if (turns) for (const turn of turns.values()) turn.release();
+			// An extension none of whose handlers this event called (an abort, also during delivery preparation, a
+			// cancelling handler, a throw) keeps a later event behind its earlier deliveries; one whose handler was called
+			// releases its place now, whether that handler returned or was left running.
+			if (turns) for (const [ext, turn] of turns) turn.release(called.has(ext) ? undefined : turn.ready);
 		}
 
 		// Handlers for these events export session-scoped environment (a session
@@ -2315,6 +2404,81 @@ export class ExtensionRunner {
 		}
 
 		return result as RunnerEmitResult<TEvent>;
+	}
+
+	/**
+	 * The delivery of an emit with {@link RunnerEmitOptions.releaseTurnOn} (`release`). Each extension gets the event
+	 * in its own task, which until `release` aborts runs only after the extension before it has finished: load order,
+	 * each handler waited for, as in {@link #emitTo}. Once `release` aborts, a task stops waiting for the extension
+	 * before it and for the handler it runs, and calls its remaining handlers one after another as each previous one
+	 * has been called. An extension's place in its queue is released once its handlers have all been called (or once
+	 * its earlier deliveries are, if none was).
+	 */
+	async #deliverReleasable(
+		extensions: readonly Extension[],
+		event: RunnerEmitEvent,
+		turns: Map<Extension, DeliveryTurn> | undefined,
+		timeoutMs: number,
+		release: AbortSignal,
+	): Promise<void> {
+		let ctx: ExtensionContext | undefined;
+		let previous: Promise<void> = Promise.resolve();
+		const deliveries: Promise<void>[] = [];
+		for (const ext of extensions) {
+			const handlers = ext.handlers.get(event.type);
+			if (!handlers || handlers.length === 0) continue;
+			ctx ??= this.createContext();
+			const handlerContext = ctx;
+			const turn = turns?.get(ext);
+			const before = previous;
+			const delivery = (async () => {
+				let called = false;
+				try {
+					await settlesBeforeAbort(before, release);
+					if (turn?.ready && !(await awaitDeliveryTurn(turn.ready, turn.deadline))) {
+						logger.warn("Extension still handling an earlier event; delivering out of order", {
+							extensionPath: ext.path,
+							event: event.type,
+							timeoutMs,
+						});
+					}
+					for (const handler of handlers) {
+						const handlerCalled = Promise.withResolvers<void>();
+						const run = this.#runHandlerWithTimeout(
+							handler,
+							event,
+							handlerContext,
+							ext,
+							timeoutMs,
+							undefined,
+							undefined,
+							{
+								onCall: () => {
+									called = true;
+									handlerCalled.resolve();
+								},
+							},
+						);
+						const returned = run.then(() => undefined);
+						if (await settlesBeforeAbort(returned, release)) continue;
+						// Released: the handler goes on alone, and a failure it ends with is logged.
+						void run.catch(error => {
+							logger.warn("Extension handler failed after its emit released its delivery turn", {
+								extensionPath: ext.path,
+								event: event.type,
+								error: error instanceof Error ? error.message : String(error),
+							});
+						});
+						await Promise.race([handlerCalled.promise, returned.catch(() => undefined)]);
+					}
+				} finally {
+					turn?.release(called ? undefined : turn.ready);
+				}
+			})();
+			deliveries.push(delivery);
+			previous = delivery;
+		}
+		await Promise.all(deliveries);
 	}
 
 	/**
@@ -2348,7 +2512,11 @@ export class ExtensionRunner {
 			const ready = this.#deliveryTails.get(ext);
 			const { promise, resolve } = Promise.withResolvers<void>();
 			this.#deliveryTails.set(ext, promise);
-			const release = () => {
+			const release = (after?: Promise<void>) => {
+				if (after) {
+					void after.then(() => release());
+					return;
+				}
 				resolve();
 				if (this.#deliveryTails.get(ext) === promise) this.#deliveryTails.delete(ext);
 			};

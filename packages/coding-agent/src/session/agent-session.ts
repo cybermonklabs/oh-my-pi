@@ -6308,7 +6308,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 	}
 
-	async #emitSessionEvent(event: AgentSessionEvent, options: { detachExtensions?: boolean } = {}): Promise<void> {
+	async #emitSessionEvent(
+		event: AgentSessionEvent,
+		options: { detachExtensions?: boolean; releaseExtensionTurnsOn?: AbortSignal } = {},
+	): Promise<void> {
 		if (event.type === "tool_execution_start") {
 			// A call that runs again under the same id is a different run, and a
 			// record parked against the one before it does not describe this one.
@@ -6351,7 +6354,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		} else {
 			this.#emit(event);
 		}
-		const extensionEmit = this.#emitExtensionEvent(event);
+		const extensionEmit = this.#emitExtensionEvent(event, options.releaseExtensionTurnsOn);
 		if (options.detachExtensions) {
 			void extensionEmit.catch(error => {
 				logger.warn("Detached session event extension emit failed", {
@@ -9165,8 +9168,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return true;
 	}
 
-	/** Emit extension events based on session events */
-	async #emitExtensionEvent(event: AgentSessionEvent): Promise<void> {
+	/** Emit extension events based on session events; `releaseTurnOn` goes to the extension emit (`RunnerEmitOptions`). */
+	async #emitExtensionEvent(event: AgentSessionEvent, releaseTurnOn?: AbortSignal): Promise<void> {
 		if (!this.#extensionRunner) return;
 		if (event.type === "agent_start") {
 			this.#turnIndex = 0;
@@ -9184,7 +9187,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const mapped = extensionEventFromSessionEvent(event, this.#turnIndex);
 		if (!mapped) return;
 		if (event.type === "turn_end") this.#turnIndex++;
-		await this.#extensionRunner.emit(mapped);
+		await this.#extensionRunner.emit(mapped, releaseTurnOn ? { releaseTurnOn } : undefined);
 	}
 
 	/**
@@ -11759,6 +11762,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// A streaming session owns a live run whose warming must survive.
 		if (!this.isStreaming && !this.isCompacting) this.#cacheWarmer?.cancel();
 		await this.#inLogContext(() => this.#maintenance.runIdleCompaction());
+	}
+
+	/** Stop a running idle compaction pass and no other maintenance; no later method of it starts. Resolves when it ends. */
+	stopIdleCompaction(): Promise<void> | undefined {
+		return this.#maintenance.stopIdleCompaction();
 	}
 
 	/** Override cache warming for this session only, never writing config.yml; returns the effective mode. */

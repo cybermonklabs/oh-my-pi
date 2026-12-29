@@ -1554,7 +1554,7 @@ describe("AgentSession auto-compaction queue resume", () => {
 		});
 	}
 
-	it("lets an abort settle while a launch completion waits out idle compaction, and delivers it afterwards", async () => {
+	it("an abort ends an idle compaction whose handler still runs, and a launch completion waiting it out is delivered afterwards", async () => {
 		const held = await holdIdleCompaction();
 		const delivered = queueLaunchCompletion(session);
 		// The idle flush reaches the barrier first; abort() must not wait for the compaction behind it.
@@ -1564,8 +1564,11 @@ describe("AgentSession auto-compaction queue resume", () => {
 			aborted = true;
 		});
 		try {
-			await until(() => aborted, "the abort to settle while idle compaction holds");
-			expect(held.order).toEqual([]);
+			await until(() => aborted, "the abort to settle while the idle pass's handler still holds");
+			// The stopped idle pass waits for none of its handlers: it ends while its session_before_compact handler
+			// is still parked on the gate.
+			await until(() => held.order.includes("compaction ended"), "the stopped idle pass to end");
+			expect(held.order[0]).toBe("compaction ended");
 		} finally {
 			await held.finish();
 			await aborting;
@@ -1617,7 +1620,7 @@ describe("AgentSession auto-compaction queue resume", () => {
 		expect(session.ircWakesPending).toBe(false);
 	});
 
-	it("still wakes for an IRC message held by idle compaction when an abort lands meanwhile", async () => {
+	it("still wakes for an IRC message held by idle compaction when an abort ends the pass meanwhile", async () => {
 		const held = await holdIdleCompaction();
 		await session.deliverIrcMessage({ id: "m1", from: "peer", to: MAIN_AGENT_ID, body: "ping", ts: Date.now() });
 		await scheduler.yield();
@@ -1626,8 +1629,11 @@ describe("AgentSession auto-compaction queue resume", () => {
 			aborted = true;
 		});
 		try {
-			await until(() => aborted, "the abort to settle while idle compaction holds");
-			expect(held.order).toEqual([]);
+			await until(() => aborted, "the abort to settle while the idle pass's handler still holds");
+			// The stopped idle pass waits for none of its handlers: it ends while its session_before_compact handler
+			// is still parked on the gate.
+			await until(() => held.order.includes("compaction ended"), "the stopped idle pass to end");
+			expect(held.order[0]).toBe("compaction ended");
 		} finally {
 			await held.finish();
 			await aborting;
@@ -1635,7 +1641,7 @@ describe("AgentSession auto-compaction queue resume", () => {
 		await until(() => held.order.includes("agent_start"), "the IRC wake to start its turn");
 		await session.waitForIdle();
 		await flushEventLoop();
-		// The abort cancelled the pass itself too; what matters is that the wake ran once it had ended.
+		// The abort cancelled the pass itself; what matters is that the wake ran once it had ended.
 		expect(held.order).toEqual(["compaction ended", "agent_start"]);
 		expect(held.compactedAtRequest).toHaveLength(1);
 		expect(session.ircWakesPending).toBe(false);

@@ -204,6 +204,71 @@ describe("RPC goal command", () => {
 		expect(state.isSettled).toBe(true);
 	}, 30_000);
 
+	// An `abort` acts on the running work as it is read, then answers at its place in the queue: it still reaches the
+	// goal a `goal create` read ahead of it starts, and a `goal get` read after it sees that goal paused.
+	test("goal create, abort and goal get in one write: the abort pauses the goal the create started", async () => {
+		directory = await fs.mkdtemp(path.join(os.tmpdir(), "omp-rpc-goal-"));
+		const child = Bun.spawn([process.execPath, path.join(import.meta.dir, "fixtures", "goal-rpc-agent.ts")], {
+			cwd: directory,
+			env: {
+				...Bun.env,
+				PI_CODING_AGENT_DIR: directory,
+				PI_NO_TITLE: "1",
+				GOAL_RPC_CONTINUATION: "1",
+				GOAL_RPC_SCRIPT: "slow",
+				GOAL_RPC_PLAN: "0",
+				GOAL_RPC_PERSIST: "0",
+			},
+			stdin: "pipe",
+			stdout: "pipe",
+			stderr: "ignore",
+		});
+		const frames: Array<{ type: string; id?: string; success?: boolean; data?: { goal?: { status?: string } } }> = [];
+		const reading = (async () => {
+			let pending = "";
+			for await (const chunk of child.stdout.pipeThrough(new TextDecoderStream())) {
+				pending += chunk;
+				const lines = pending.split("\n");
+				pending = lines.pop() ?? "";
+				for (const line of lines) if (line) frames.push(JSON.parse(line));
+			}
+		})();
+		const response = (id: string) => frames.find(frame => frame.type === "response" && frame.id === id);
+		const until = async (condition: () => boolean, ms: number): Promise<boolean> => {
+			const deadline = performance.now() + ms;
+			while (!condition()) {
+				if (performance.now() > deadline) return false;
+				await Bun.sleep(10);
+			}
+			return true;
+		};
+		try {
+			expect(await until(() => frames.some(frame => frame.type === "ready"), 20_000)).toBe(true);
+			// One write, so the agent reads the three frames from one chunk.
+			child.stdin.write(
+				[
+					{ type: "goal", op: "create", objective: "Review the parser", id: "create" },
+					{ type: "abort", id: "abort" },
+					{ type: "goal", op: "get", id: "get" },
+				]
+					.map(command => `${JSON.stringify(command)}\n`)
+					.join(""),
+			);
+			child.stdin.flush();
+			expect(await until(() => response("get") !== undefined, 10_000)).toBe(true);
+			expect({
+				answered: frames.filter(frame => frame.type === "response").map(frame => frame.id),
+				status: response("get")?.data?.goal?.status,
+			}).toEqual({ answered: ["create", "abort", "get"], status: "paused" });
+			expect(response("create")?.success).toBe(true);
+			expect(response("abort")?.success).toBe(true);
+		} finally {
+			if (child.exitCode === null) child.kill("SIGKILL");
+			await child.exited;
+			await reading;
+		}
+	}, 30_000);
+
 	test("a new session leaves the previous session's goal, goal tool and continuation behind", async () => {
 		const rpc = await start({ continuation: true, script: "idle" });
 		const toolsBefore = (await rpc.getState()).dumpTools?.map(tool => tool.name) ?? [];

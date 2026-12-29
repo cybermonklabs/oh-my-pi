@@ -83,8 +83,10 @@ session.executeBash = (...args) => {
 const waitForIdle = session.waitForIdle.bind(session);
 let heldGoalIdle = false;
 session.waitForIdle = async () => {
+	// Only the goal continuation's wait (rpc-goal.ts) is held: idle maintenance waits for idle too.
+	const fromGoal = new Error().stack?.includes("rpc-goal") === true;
 	await waitForIdle();
-	if (heldGoalIdle || !session.getGoalModeState()?.enabled) return;
+	if (!fromGoal || heldGoalIdle || !session.getGoalModeState()?.enabled) return;
 	heldGoalIdle = true;
 	await summaryStarted.promise;
 };

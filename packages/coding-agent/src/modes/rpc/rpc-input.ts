@@ -1,4 +1,4 @@
-import { readLines } from "@oh-my-pi/pi-utils";
+import { ConcatSink } from "@oh-my-pi/pi-utils";
 
 /**
  * Claims Bun's singleton stdin reader immediately and exposes a separately readable stream.
@@ -41,7 +41,10 @@ export function claimRpcInput(): ReadableStream<Uint8Array> {
 
 /**
  * Parses newline-delimited RPC input without letting one malformed line stop
- * subsequent protocol frames.
+ * subsequent protocol frames. Every complete line of a chunk is handed to `onFrame`
+ * in one synchronous pass, so the frames that arrive together are all read before
+ * any of them starts: an `abort` among them acts before a command read ahead of it
+ * in the same chunk has begun (see `RpcInputDispatcher`).
  */
 export async function readRpcInputFrames(
 	input: ReadableStream<Uint8Array>,
@@ -49,17 +52,26 @@ export async function readRpcInputFrames(
 	onParseError: (message: string) => void,
 ): Promise<void> {
 	const decoder = new TextDecoder();
-	for await (const line of readLines(input)) {
+	const readLine = (line: Uint8Array): void => {
 		const text = decoder.decode(line).trim();
-		if (!text) continue;
+		if (!text) return;
 		let parsed: unknown;
 		try {
 			parsed = JSON.parse(text);
 		} catch (error: unknown) {
 			const message = error instanceof Error ? error.message : String(error);
 			onParseError(`Failed to parse command: ${message}`);
-			continue;
+			return;
 		}
 		onFrame(parsed);
+	};
+	const buffer = new ConcatSink();
+	for await (const chunk of input) {
+		for (const line of buffer.appendAndFlushLines(chunk)) readLine(line);
+	}
+	if (!buffer.isEmpty) {
+		// Decoded at once, so the sink's view of its bytes need not be copied.
+		const tail = buffer.flush();
+		if (tail) readLine(tail);
 	}
 }

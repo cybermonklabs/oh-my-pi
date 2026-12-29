@@ -574,7 +574,14 @@ export interface SessionMaintenanceHost {
 	takeExperimentalContextRolloverRequest(context: AgentTurnEndContext | undefined): boolean;
 	queueExperimentalContextNotesReminder(prompt: string): void;
 	memoryBackendSession(): MemoryBackendOperationContext["session"];
-	emitSessionEvent(event: AgentSessionEvent, options?: { detachExtensions?: boolean }): Promise<void>;
+	emitSessionEvent(
+		event: AgentSessionEvent,
+		options?: {
+			detachExtensions?: boolean;
+			/** Passed to the extension emit as its `releaseTurnOn` (see `ExtensionRunner.emit`). */
+			releaseExtensionTurnsOn?: AbortSignal;
+		},
+	): Promise<void>;
 	emitNotice(level: "info" | "warning" | "error", message: string, source?: string): void;
 	scheduleAgentContinue(options: {
 		source: string;
@@ -728,6 +735,33 @@ function mayHoldArchive(message: CompactionSummaryMessage): boolean {
 }
 
 /** Owns compaction, pruning, shake, promotion, and automatic context maintenance. */
+/**
+ * Wait for an extension delivery until `stop` fires. From then on the delivery goes on without the caller, and a
+ * failure it ends with is logged, as for a detached delivery.
+ */
+async function waitUnlessStopped(delivery: Promise<void>, stop: AbortSignal, eventType: string): Promise<void> {
+	const logLateFailure = () =>
+		void delivery.catch(error => {
+			logger.warn("Extension delivery failed after a stopped idle pass stopped waiting for it", {
+				type: eventType,
+				error: error instanceof Error ? error.message : String(error),
+			});
+		});
+	if (stop.aborted) {
+		logLateFailure();
+		return;
+	}
+	const stopped = Promise.withResolvers<void>();
+	const onStop = () => stopped.resolve();
+	stop.addEventListener("abort", onStop, { once: true });
+	try {
+		await Promise.race([delivery, stopped.promise]);
+	} finally {
+		stop.removeEventListener("abort", onStop);
+	}
+	if (stop.aborted) logLateFailure();
+}
+
 export class SessionMaintenance {
 	#compactionAbortController: AbortController | undefined;
 	/** Resolves after an active manual compaction has reconnected the agent subscription. */
@@ -736,6 +770,13 @@ export class SessionMaintenance {
 	#handoffCleanup: Promise<void> | undefined;
 	/** Resolves after an idle pass finishes rewriting history; holds new prompt setup outside that pass. */
 	#idleCompactionCleanup: Promise<void> | undefined;
+	/**
+	 * Set when the running idle pass is stopped or aborted ({@link stopIdleCompaction}, {@link abortCompaction},
+	 * {@link abortAutomaticCompaction}) until the next idle pass starts: the pass starts no further method.
+	 */
+	#idleCompactionStopped = false;
+	/** The automatic controllers that idle passes installed: whose events {@link #emitLifecycleEvent} emits. */
+	readonly #idlePassControllers = new WeakSet<AbortController>();
 	/** Dispatches holding an unreleased claim from {@link waitForMaintenanceCleanup}/{@link claimPendingResume}; any one may supersede the interrupted-turn resume. */
 	#promptsAwaitingCleanup = 0;
 	/** Interrupted-turn resume withheld from a compaction `finally` because a claim was open; consumed by `release(false)`, {@link noteTurnStarted}, or the next manual pass. */
@@ -1043,7 +1084,21 @@ export class SessionMaintenance {
 	 * before maintenance returns.
 	 */
 	#emitLifecycleEvent(event: AgentSessionEvent, detach: boolean): Promise<void> {
-		return this.#host.emitSessionEvent(event, detach ? { detachExtensions: true } : undefined);
+		// An idle pass's own events: once the pass is stopped, it waits for none of their extension handlers, which still
+		// all run, and no extension's later event waits for them either (`releaseTurnOn`). The automatic controller
+		// installed now says whose events these are.
+		const current = this.#autoCompactionAbortController;
+		const stop =
+			current &&
+			this.#idlePassControllers.has(current) &&
+			(event.type === "auto_compaction_start" || event.type === "auto_compaction_end")
+				? current.signal
+				: undefined;
+		if (detach || stop?.aborted) {
+			return this.#host.emitSessionEvent(event, { detachExtensions: true, releaseExtensionTurnsOn: stop });
+		}
+		const emitted = this.#host.emitSessionEvent(event, { releaseExtensionTurnsOn: stop });
+		return stop ? waitUnlessStopped(emitted, stop, event.type) : emitted;
 	}
 	/**
 	 * Append plan-read protection to a prune/shake config so the active plan
@@ -2288,7 +2343,10 @@ export class SessionMaintenance {
 		this.#autoCompactionAbortController?.abort();
 		const controller = new AbortController();
 		this.#autoCompactionAbortController = controller;
+		if (reason === "idle") this.#idlePassControllers.add(controller);
 		const signal = controller.signal;
+		// An idle pass that is stopped stops waiting for the extension handlers it runs; other passes wait as before.
+		const idleHookStop = reason === "idle" ? signal : undefined;
 		const generation = this.#host.promptGeneration();
 		const suppressContinuation = options.suppressContinuation === true;
 		const shouldAutoContinue =
@@ -2315,13 +2373,16 @@ export class SessionMaintenance {
 			let hookCompaction: CompactionResult | undefined;
 			let fromExtension = false;
 			if (this.#host.extensionRunner?.hasHandlers("session_before_compact")) {
-				const hookResult = (await this.#host.extensionRunner.emit({
-					type: "session_before_compact",
-					preparation,
-					branchEntries: this.#host.sessionManager.getBranch(),
-					customInstructions: undefined,
-					signal,
-				})) as SessionBeforeCompactResult | undefined;
+				const hookResult = (await this.#host.extensionRunner.emit(
+					{
+						type: "session_before_compact",
+						preparation,
+						branchEntries: this.#host.sessionManager.getBranch(),
+						customInstructions: undefined,
+						signal,
+					},
+					{ signal: idleHookStop },
+				)) as SessionBeforeCompactResult | undefined;
 				if (hookResult?.cancel) {
 					await this.#emitLifecycleEvent(
 						{
@@ -2355,7 +2416,7 @@ export class SessionMaintenance {
 				return COMPACTION_CHECK_NONE;
 			}
 
-			const prepared = await this.#prepareCompactionFromHooks(preparation, hookCompaction, signal);
+			const prepared = await this.#prepareCompactionFromHooks(preparation, hookCompaction, signal, idleHookStop);
 			if (
 				signal.aborted ||
 				!this.#usesExperimentalContextManagement() ||
@@ -2406,6 +2467,7 @@ export class SessionMaintenance {
 				codexCompaction: undefined,
 				advisorResetReason: "experimental-context-rollover",
 				detachExtensionEmit: detachPostCommit,
+				extensionStop: idleHookStop,
 			});
 			this.#experimentalNotesReminderBoundaryId = undefined;
 
@@ -2505,13 +2567,13 @@ export class SessionMaintenance {
 	}
 
 	/**
-	 * Cancel in-progress context maintenance and return the active manual pass's
-	 * cleanup barrier. The barrier resolves only after its agent subscription reconnects.
+	 * Cancel in-progress context maintenance, a running idle pass whole (no later method of it starts), and return the
+	 * active manual pass's cleanup barrier. The barrier resolves only after its agent subscription reconnects.
 	 */
 	abortCompaction(reason?: unknown): Promise<void> | undefined {
 		const manualCompactionCleanup = this.#manualCompactionCleanup ?? this.#handoffCleanup;
 		this.#compactionAbortController?.abort(reason);
-		this.#autoCompactionAbortController?.abort(reason);
+		this.#abortAutomaticPass(reason);
 		this.#host.abortHandoff();
 		return manualCompactionCleanup;
 	}
@@ -2606,9 +2668,33 @@ export class SessionMaintenance {
 		this.#deferredResumeGeneration = undefined;
 	}
 
-	/** Cancel only automatic maintenance while preserving a manual compaction. */
+	/** Cancel only automatic maintenance, a running idle pass whole, while preserving a manual compaction. */
 	abortAutomaticCompaction(): void {
-		this.#autoCompactionAbortController?.abort();
+		this.#abortAutomaticPass();
+	}
+
+	/**
+	 * Abort the running automatic pass. When it is an idle pass, no later method of it starts either: each method after
+	 * a failed or non-reducing one starts again at {@link runAutoCompaction}, which returns.
+	 */
+	#abortAutomaticPass(reason?: unknown): void {
+		if (this.#idleCompactionCleanup) this.#idleCompactionStopped = true;
+		this.#autoCompactionAbortController?.abort(reason);
+	}
+
+	/**
+	 * Stop the running idle compaction pass, and nothing else: abort its method, and start no later method of it (each
+	 * method after a failed or non-reducing one starts again at {@link runAutoCompaction}, which returns). A manual
+	 * compaction or handoff keeps running. While an idle pass runs, turns wait for it, so the automatic controller is
+	 * the idle pass's or none. Returns the promise that resolves once the stopped pass has ended, which waits neither
+	 * for another compaction nor for the extension handlers the stopped pass runs, or `undefined` when no idle pass was
+	 * running.
+	 */
+	stopIdleCompaction(): Promise<void> | undefined {
+		const cleanup = this.#idleCompactionCleanup;
+		if (!cleanup) return undefined;
+		this.#abortAutomaticPass();
+		return cleanup;
 	}
 
 	/** Trigger idle compaction through the auto-compaction flow (with UI events). */
@@ -2616,6 +2702,7 @@ export class SessionMaintenance {
 		if (this.#host.isStreaming() || this.isCompacting || this.#idleCompactionCleanup) return;
 		const cleanup = Promise.withResolvers<void>();
 		this.#idleCompactionCleanup = cleanup.promise;
+		this.#idleCompactionStopped = false;
 		try {
 			await this.runAutoCompaction("idle", false);
 		} finally {
@@ -3073,6 +3160,8 @@ export class SessionMaintenance {
 		providerReplayThroughEntryId?: string;
 		advisorResetReason: string;
 		detachExtensionEmit?: boolean;
+		/** An idle pass's stop: once it fires, the pass stops waiting for `session_compact` handlers. */
+		extensionStop?: AbortSignal;
 	}): Promise<CompactionEntry | undefined> {
 		const entryId = this.#host.sessionManager.appendCompaction(
 			args.summary,
@@ -3114,17 +3203,23 @@ export class SessionMaintenance {
 			| CompactionEntry
 			| undefined;
 		if (this.#host.extensionRunner && savedCompactionEntry) {
-			const compactEmit = this.#host.extensionRunner.emit({
-				type: "session_compact",
-				compactionEntry: savedCompactionEntry,
-				fromExtension: args.fromExtension,
-			});
+			// An idle pass's stop releases the handlers' delivery turns too, so no extension's later event waits for them.
+			const compactEmit = this.#host.extensionRunner.emit(
+				{
+					type: "session_compact",
+					compactionEntry: savedCompactionEntry,
+					fromExtension: args.fromExtension,
+				},
+				{ releaseTurnOn: args.extensionStop },
+			);
 			if (args.detachExtensionEmit) {
 				void compactEmit.catch(error => {
 					logger.warn("Detached session_compact emit failed", {
 						error: error instanceof Error ? error.message : String(error),
 					});
 				});
+			} else if (args.extensionStop) {
+				await waitUnlessStopped(compactEmit, args.extensionStop, "session_compact");
 			} else {
 				await compactEmit;
 			}
@@ -4330,6 +4425,8 @@ export class SessionMaintenance {
 		hookCompaction: CompactionResult | undefined,
 		/** Aborts backend recall when compaction is cancelled or superseded. */
 		signal: AbortSignal,
+		/** An idle pass's stop: once it fires, the pass stops waiting for `session.compacting` handlers. */
+		hookStop?: AbortSignal,
 	): Promise<
 		| {
 				kind: "fromHook";
@@ -4355,11 +4452,14 @@ export class SessionMaintenance {
 
 		if (!hookCompaction && this.#host.extensionRunner?.hasHandlers("session.compacting")) {
 			const compactMessages = preparation.messagesToSummarize.concat(preparation.turnPrefixMessages);
-			const result = (await this.#host.extensionRunner.emit({
-				type: "session.compacting",
-				sessionId: this.#host.sessionId(),
-				messages: compactMessages,
-			})) as { context?: string[]; prompt?: string; preserveData?: Record<string, unknown> } | undefined;
+			const result = (await this.#host.extensionRunner.emit(
+				{
+					type: "session.compacting",
+					sessionId: this.#host.sessionId(),
+					messages: compactMessages,
+				},
+				{ signal: hookStop },
+			)) as { context?: string[]; prompt?: string; preserveData?: Record<string, unknown> } | undefined;
 
 			hookContext = result?.context;
 			hookPrompt = result?.prompt;
@@ -5924,6 +6024,8 @@ export class SessionMaintenance {
 			visibleOnly ||= this.#requiresVisibleCompaction();
 			compactionSettings = this.#resolveCompactionSettings(visibleOnly);
 		}
+		// A stopped idle pass starts no further method: every method after a failed or non-reducing one comes back here.
+		if (reason === "idle" && this.#idleCompactionStopped) return COMPACTION_CHECK_NONE;
 		// Every threshold caller and strategy goes through here, so the fixed-context gate lives here once.
 		if (reason === "threshold" && !explicitNewContextRequest) {
 			const deadEnd = this.#thresholdFixedContextDeadEnd();
@@ -6047,7 +6149,10 @@ export class SessionMaintenance {
 		this.#autoCompactionAbortController?.abort();
 		const autoCompactionAbortController = new AbortController();
 		this.#autoCompactionAbortController = autoCompactionAbortController;
+		if (reason === "idle") this.#idlePassControllers.add(autoCompactionAbortController);
 		const autoCompactionSignal = autoCompactionAbortController.signal;
+		// An idle pass that is stopped stops waiting for the extension handlers it runs; other passes wait as before.
+		const idleHookStop = reason === "idle" ? autoCompactionSignal : undefined;
 
 		let compactionCommitted = false;
 		try {
@@ -6288,13 +6393,16 @@ export class SessionMaintenance {
 			let providerReplayThroughEntryId: string | undefined;
 
 			if (this.#host.extensionRunner?.hasHandlers("session_before_compact")) {
-				const hookResult = (await this.#host.extensionRunner.emit({
-					type: "session_before_compact",
-					preparation,
-					branchEntries: pathEntriesForCompaction,
-					customInstructions: undefined,
-					signal: autoCompactionSignal,
-				})) as SessionBeforeCompactResult | undefined;
+				const hookResult = (await this.#host.extensionRunner.emit(
+					{
+						type: "session_before_compact",
+						preparation,
+						branchEntries: pathEntriesForCompaction,
+						customInstructions: undefined,
+						signal: autoCompactionSignal,
+					},
+					{ signal: idleHookStop },
+				)) as SessionBeforeCompactResult | undefined;
 
 				if (hookResult?.cancel) {
 					await this.#emitLifecycleEvent(
@@ -6320,7 +6428,24 @@ export class SessionMaintenance {
 				preparation,
 				hookCompaction,
 				autoCompactionSignal,
+				idleHookStop,
 			);
+
+			// A stopped idle pass cut its hooks off and uses nothing they return; it ends here, before a local method
+			// such as snapcompact can report a method failure and look like a pass that went on.
+			if (idleHookStop?.aborted) {
+				await this.#emitLifecycleEvent(
+					{
+						type: "auto_compaction_end",
+						action,
+						result: undefined,
+						aborted: true,
+						willRetry: false,
+					},
+					options.detachPostCommit === true,
+				);
+				return COMPACTION_CHECK_NONE;
+			}
 
 			// Handoff runs as a summary source: generate the document off the live
 			// context (cache-friendly side request), then commit it like any other
@@ -7112,6 +7237,7 @@ export class SessionMaintenance {
 			providerReplayThroughEntryId: args.providerReplayThroughEntryId,
 			advisorResetReason: "auto-compaction",
 			detachExtensionEmit: detachPostCommit,
+			extensionStop: reason === "idle" ? autoCompactionSignal : undefined,
 		});
 
 		const result: CompactionResult = {
@@ -7282,6 +7408,7 @@ export class SessionMaintenance {
 		this.#autoCompactionAbortController?.abort();
 		const controller = new AbortController();
 		this.#autoCompactionAbortController = controller;
+		if (reason === "idle") this.#idlePassControllers.add(controller);
 		const signal = controller.signal;
 		try {
 			await this.#emitLifecycleEvent({ type: "auto_compaction_start", reason, action }, false);

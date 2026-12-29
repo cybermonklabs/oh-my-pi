@@ -4667,7 +4667,7 @@ describe("ExtensionRunner", () => {
 
 	describe("event delivery order", () => {
 		type Handler = (event: { type: string; toolCallId?: string }) => unknown;
-		const inlineExtension = (name: string, handlers: Record<string, Handler>): Extension => {
+		const inlineExtension = (name: string, handlers: Record<string, Handler | Handler[]>): Extension => {
 			const extensionPath = path.join(extensionsDir, `${name}.ts`);
 			return {
 				path: extensionPath,
@@ -4675,7 +4675,11 @@ describe("ExtensionRunner", () => {
 				handlers: new Map(
 					Object.entries(handlers).map(([type, handler]) => [
 						type,
-						[async (...args: unknown[]) => handler(args[0] as { type: string; toolCallId?: string })],
+						(Array.isArray(handler) ? handler : [handler]).map(
+							one =>
+								async (...args: unknown[]) =>
+									one(args[0] as { type: string; toolCallId?: string }),
+						),
 					]),
 				),
 				tools: new Map(),
@@ -4820,6 +4824,733 @@ describe("ExtensionRunner", () => {
 			} finally {
 				stall.resolve();
 				testSetExtensionHandlerTimeoutMs(EXTENSION_HANDLER_TIMEOUT_MS);
+			}
+		});
+
+		/** Whether `promise` settles within `ms`; the handler timeout these tests run under is 30 s. */
+		const settlesWithin = (promise: Promise<unknown>, ms: number): Promise<boolean> =>
+			Promise.race([promise.then(() => true), Bun.sleep(ms).then(() => false)]);
+
+		/** Wires the runner's context, which `setBeforeEventDelivery` preparation needs to run. */
+		const initializeForDelivery = (runner: ExtensionRunner): void =>
+			runner.initialize(
+				{
+					sendMessage: () => {},
+					sendUserMessage: async () => {},
+					appendEntry: () => {},
+					setLabel: () => {},
+					getActiveTools: () => [],
+					getAllTools: () => [],
+					setActiveTools: async () => {},
+					getCommands: () => [],
+					setModel: async () => false,
+					getThinkingLevel: () => undefined,
+					setThinkingLevel: () => {},
+					getSessionName: () => undefined,
+					setSessionName: async () => {},
+				},
+				{
+					getModel: () => undefined,
+					isIdle: () => true,
+					abort: () => {},
+					hasPendingMessages: () => false,
+					shutdown: () => {},
+					getContextUsage: () => undefined,
+					compact: async () => {},
+					getSystemPrompt: () => [],
+				},
+			);
+
+		it("an emit's signal ends the wait on a running handler, and no later handler gets the event", async () => {
+			const entered = Promise.withResolvers<void>();
+			const held = Promise.withResolvers<void>();
+			const seen: string[] = [];
+			const hung = inlineExtension("hung", {
+				agent_end: async () => {
+					seen.push("hung");
+					entered.resolve();
+					await held.promise;
+				},
+			});
+			const later = inlineExtension("later", { agent_end: () => seen.push("later") });
+			const runner = new ExtensionRunner(
+				[hung, later],
+				new ExtensionRuntime(),
+				tempDir.path(),
+				sessionManager,
+				modelRegistry,
+			);
+			try {
+				const stop = new AbortController();
+				const emitted = runner.emit({ type: "agent_end", messages: [] }, { signal: stop.signal });
+				await entered.promise;
+				expect(await settlesWithin(emitted, 200)).toBe(false);
+				stop.abort();
+				expect(await settlesWithin(emitted, 2_000)).toBe(true);
+				expect(seen).toEqual(["hung"]);
+
+				// Emitted with a signal that has already aborted, the event reaches no handler.
+				await runner.emit({ type: "agent_end", messages: [] }, { signal: stop.signal });
+				expect(seen).toEqual(["hung"]);
+			} finally {
+				held.resolve();
+			}
+		});
+
+		it("an emit's signal ends the wait for the extension's earlier delivery", async () => {
+			const held = Promise.withResolvers<void>();
+			const seen: string[] = [];
+			const slow = inlineExtension("slow-start", {
+				tool_execution_start: async () => {
+					seen.push("slow:start");
+					await held.promise;
+				},
+				tool_execution_end: () => seen.push("slow:end"),
+			});
+			const runner = new ExtensionRunner(
+				[slow],
+				new ExtensionRuntime(),
+				tempDir.path(),
+				sessionManager,
+				modelRegistry,
+			);
+			try {
+				const started = runner.emit({
+					type: "tool_execution_start",
+					toolCallId: "call-1",
+					toolName: "read",
+					args: {},
+				});
+				const stop = new AbortController();
+				const ended = runner.emit(
+					{ type: "tool_execution_end", toolCallId: "call-1", toolName: "read", result: {}, isError: false },
+					{ signal: stop.signal },
+				);
+				expect(await settlesWithin(ended, 200)).toBe(false);
+				stop.abort();
+				expect(await settlesWithin(ended, 2_000)).toBe(true);
+				held.resolve();
+				await started;
+				expect(seen).toEqual(["slow:start"]);
+			} finally {
+				held.resolve();
+			}
+		});
+
+		it("an event emitted with a signal that has already aborted waits for no earlier delivery and reaches no handler", async () => {
+			const held = Promise.withResolvers<void>();
+			const seen: string[] = [];
+			const slow = inlineExtension("slow-start-aborted", {
+				tool_execution_start: async () => {
+					seen.push("slow:start");
+					await held.promise;
+				},
+				tool_execution_end: () => seen.push("slow:end"),
+			});
+			const runner = new ExtensionRunner(
+				[slow],
+				new ExtensionRuntime(),
+				tempDir.path(),
+				sessionManager,
+				modelRegistry,
+			);
+			try {
+				const started = runner.emit({
+					type: "tool_execution_start",
+					toolCallId: "call-1",
+					toolName: "read",
+					args: {},
+				});
+				const ended = runner.emit(
+					{ type: "tool_execution_end", toolCallId: "call-1", toolName: "read", result: {}, isError: false },
+					{ signal: AbortSignal.abort() },
+				);
+				expect(await settlesWithin(ended, 2_000)).toBe(true);
+				held.resolve();
+				await started;
+				expect(seen).toEqual(["slow:start"]);
+			} finally {
+				held.resolve();
+			}
+		});
+
+		it("an event whose wait an emit's signal ended still holds the extension's later events behind the earlier delivery", async () => {
+			const entered = Promise.withResolvers<void>();
+			const held = Promise.withResolvers<void>();
+			const seen: string[] = [];
+			const slow = inlineExtension("slow-start-held", {
+				tool_execution_start: async () => {
+					seen.push("slow:start");
+					entered.resolve();
+					await held.promise;
+					seen.push("slow:start-returned");
+				},
+				"session.compacting": () => seen.push("slow:compacting"),
+				tool_execution_end: () => seen.push("slow:end"),
+			});
+			const runner = new ExtensionRunner(
+				[slow],
+				new ExtensionRuntime(),
+				tempDir.path(),
+				sessionManager,
+				modelRegistry,
+			);
+			try {
+				const started = runner.emit({
+					type: "tool_execution_start",
+					toolCallId: "call-1",
+					toolName: "read",
+					args: {},
+				});
+				await entered.promise;
+				const stop = new AbortController();
+				const compacting = runner.emit(
+					{ type: "session.compacting", sessionId: "held", messages: [] },
+					{ signal: stop.signal },
+				);
+				stop.abort();
+				expect(await settlesWithin(compacting, 2_000)).toBe(true);
+				const ended = runner.emit({
+					type: "tool_execution_end",
+					toolCallId: "call-1",
+					toolName: "read",
+					result: {},
+					isError: false,
+				});
+				// Only a version that lets the end overtake the start still running delivers it in this time.
+				expect(await settlesWithin(ended, 200)).toBe(false);
+				expect(seen).toEqual(["slow:start"]);
+				held.resolve();
+				await Promise.all([started, ended]);
+				expect(seen).toEqual(["slow:start", "slow:start-returned", "slow:end"]);
+			} finally {
+				held.resolve();
+			}
+		});
+
+		it("an event delivered out of order after its budget that cancels does not hold the extension's next event behind the stalled earlier one", async () => {
+			// Real timers: an event runs out of order once the handler budget has passed.
+			const budgetMs = 1_000;
+			testSetExtensionHandlerTimeoutMs(budgetMs);
+			const stall = Promise.withResolvers<void>();
+			try {
+				const seen: string[] = [];
+				const stalled = inlineExtension("stalled-then-cancels", {
+					tool_execution_start: async () => {
+						seen.push("start");
+						await stall.promise;
+					},
+					session_before_compact: () => {
+						seen.push("before_compact");
+						return { cancel: true };
+					},
+					tool_execution_end: () => seen.push("end"),
+				});
+				const runner = new ExtensionRunner(
+					[stalled],
+					new ExtensionRuntime(),
+					tempDir.path(),
+					sessionManager,
+					modelRegistry,
+				);
+				const timeouts: string[] = [];
+				runner.onError(error => timeouts.push(error.error));
+				const start = (toolCallId: string) =>
+					runner.emit({ type: "tool_execution_start", toolCallId, toolName: "read", args: {} });
+				// The first start runs out its budget; the second waits for it until its own deadline, then starts.
+				const starts = [start("call-1"), start("call-2")];
+				// Its deadline passes while the second start still runs: it runs out of order and cancels.
+				const cancelled = await runner.emit({
+					type: "session_before_compact",
+					preparation: {} as never,
+					branchEntries: [],
+					customInstructions: undefined,
+					signal: new AbortController().signal,
+				});
+				expect(cancelled).toMatchObject({ cancel: true });
+				expect(seen).toEqual(["start", "start", "before_compact"]);
+				const ended = runner.emit({
+					type: "tool_execution_end",
+					toolCallId: "call-2",
+					toolName: "read",
+					result: {},
+					isError: false,
+				});
+				// Only a version that holds the end behind the second start delivers it about one budget later.
+				expect(await settlesWithin(ended, 300)).toBe(true);
+				expect(seen).toEqual(["start", "start", "before_compact", "end"]);
+				await Promise.all(starts);
+				expect(timeouts).toHaveLength(2);
+			} finally {
+				stall.resolve();
+				testSetExtensionHandlerTimeoutMs(EXTENSION_HANDLER_TIMEOUT_MS);
+			}
+		});
+
+		it("an emit's signal ends the wait for delivery preparation, and the handler never runs", async () => {
+			const preparing = Promise.withResolvers<void>();
+			const prepared = Promise.withResolvers<void>();
+			const seen: string[] = [];
+			const observer = inlineExtension("prepared-before-compact", {
+				session_before_compact: () => seen.push("before_compact"),
+			});
+			const runner = new ExtensionRunner(
+				[observer],
+				new ExtensionRuntime(),
+				tempDir.path(),
+				sessionManager,
+				modelRegistry,
+			);
+			initializeForDelivery(runner);
+			runner.setBeforeEventDelivery(type => {
+				if (type !== "session_before_compact") return undefined;
+				preparing.resolve();
+				return prepared.promise;
+			});
+			try {
+				const stop = new AbortController();
+				const emitted = runner.emit(
+					{
+						type: "session_before_compact",
+						preparation: {} as never,
+						branchEntries: [],
+						customInstructions: undefined,
+						signal: stop.signal,
+					},
+					{ signal: stop.signal },
+				);
+				await preparing.promise;
+				expect(await settlesWithin(emitted, 200)).toBe(false);
+				stop.abort();
+				// Only a version that waits out the preparation before it looks at the signal stays here.
+				expect(await settlesWithin(emitted, 2_000)).toBe(true);
+				prepared.resolve();
+				await Bun.sleep(0);
+				expect(seen).toEqual([]);
+			} finally {
+				prepared.resolve();
+			}
+		});
+
+		it("without the option an emit waits for its handlers, even after the event's own signal aborts", async () => {
+			const entered = Promise.withResolvers<void>();
+			const held = Promise.withResolvers<void>();
+			const seen: string[] = [];
+			const hung = inlineExtension("hung-before-compact", {
+				session_before_compact: async () => {
+					seen.push("hung");
+					entered.resolve();
+					await held.promise;
+				},
+			});
+			const later = inlineExtension("later-before-compact", { session_before_compact: () => seen.push("later") });
+			const runner = new ExtensionRunner(
+				[hung, later],
+				new ExtensionRuntime(),
+				tempDir.path(),
+				sessionManager,
+				modelRegistry,
+			);
+			try {
+				const eventSignal = new AbortController();
+				const emitted = runner.emit({
+					type: "session_before_compact",
+					preparation: {} as never,
+					branchEntries: [],
+					customInstructions: undefined,
+					signal: eventSignal.signal,
+				});
+				await entered.promise;
+				eventSignal.abort();
+				expect(await settlesWithin(emitted, 500)).toBe(false);
+				held.resolve();
+				expect(await settlesWithin(emitted, 2_000)).toBe(true);
+				expect(seen).toEqual(["hung", "later"]);
+			} finally {
+				held.resolve();
+			}
+		});
+
+		it("an aborted tool_call still waits for delivery preparation, as without an emit's signal, then blocks without calling the handler", async () => {
+			const preparing = Promise.withResolvers<void>();
+			const prepared = Promise.withResolvers<void>();
+			let handlerCalls = 0;
+			const gate = inlineExtension("prepared-tool-call", {
+				tool_call: () => {
+					handlerCalls++;
+				},
+			});
+			const runner = new ExtensionRunner(
+				[gate],
+				new ExtensionRuntime(),
+				tempDir.path(),
+				sessionManager,
+				modelRegistry,
+			);
+			initializeForDelivery(runner);
+			runner.setBeforeEventDelivery(type => {
+				if (type !== "tool_call") return undefined;
+				preparing.resolve();
+				return prepared.promise;
+			});
+			try {
+				const dispatch = new AbortController();
+				const call = runner.emitToolCall(
+					{ type: "tool_call", toolCallId: "call-1", toolName: "read", input: {} },
+					dispatch.signal,
+				);
+				await preparing.promise;
+				dispatch.abort();
+				// Only a version that ends the wait for preparation on the dispatch signal answers in this time.
+				expect(await settlesWithin(call, 300)).toBe(false);
+				prepared.resolve();
+				expect(await call).toMatchObject({ block: true });
+				expect(handlerCalls).toBe(0);
+			} finally {
+				prepared.resolve();
+			}
+		});
+
+		it("an event whose signal cuts it off in delivery preparation, after its wait for an earlier delivery ran out, still holds the extension's later events behind that delivery", async () => {
+			// Real timers: an event goes on out of order once the handler budget has passed.
+			const budgetMs = 1_000;
+			testSetExtensionHandlerTimeoutMs(budgetMs);
+			const startPreparing = Promise.withResolvers<void>();
+			const startPrepared = Promise.withResolvers<void>();
+			const compactPreparing = Promise.withResolvers<void>();
+			const compactPrepared = Promise.withResolvers<void>();
+			const seen: string[] = [];
+			const ext = inlineExtension("prepared-out-of-order", {
+				tool_execution_start: () => seen.push("start"),
+				session_before_compact: () => {
+					seen.push("before_compact");
+					return { cancel: true };
+				},
+				tool_execution_end: () => seen.push("end"),
+			});
+			const runner = new ExtensionRunner(
+				[ext],
+				new ExtensionRuntime(),
+				tempDir.path(),
+				sessionManager,
+				modelRegistry,
+			);
+			initializeForDelivery(runner);
+			runner.setBeforeEventDelivery(type => {
+				if (type === "tool_execution_start") {
+					startPreparing.resolve();
+					return startPrepared.promise;
+				}
+				if (type === "session_before_compact") {
+					compactPreparing.resolve();
+					return compactPrepared.promise;
+				}
+				return undefined;
+			});
+			try {
+				const started = runner.emit({
+					type: "tool_execution_start",
+					toolCallId: "call-1",
+					toolName: "read",
+					args: {},
+				});
+				await startPreparing.promise;
+				const stop = new AbortController();
+				const compacting = runner.emit(
+					{
+						type: "session_before_compact",
+						preparation: {} as never,
+						branchEntries: [],
+						customInstructions: undefined,
+						signal: stop.signal,
+					},
+					{ signal: stop.signal },
+				);
+				// Its wait for the start runs out after one budget; it goes on out of order to its own preparation.
+				await compactPreparing.promise;
+				stop.abort();
+				expect(await settlesWithin(compacting, 2_000)).toBe(true);
+				const ended = runner.emit({
+					type: "tool_execution_end",
+					toolCallId: "call-1",
+					toolName: "read",
+					result: {},
+					isError: false,
+				});
+				// Only a version that counts the cut-off event as delivered lets the end overtake the start here.
+				expect(await settlesWithin(ended, 300)).toBe(false);
+				expect(seen).toEqual([]);
+				startPrepared.resolve();
+				await Promise.all([started, ended]);
+				expect(seen).toEqual(["start", "end"]);
+			} finally {
+				startPrepared.resolve();
+				compactPrepared.resolve();
+				testSetExtensionHandlerTimeoutMs(EXTENSION_HANDLER_TIMEOUT_MS);
+			}
+		});
+
+		it("once an emit's releaseTurnOn aborts, no later event waits for a handler of it, in that extension or a later one, and every handler still gets it", async () => {
+			const entered = Promise.withResolvers<void>();
+			const held = Promise.withResolvers<void>();
+			const seen: string[] = [];
+			const holder = inlineExtension("holds-compaction-start", {
+				auto_compaction_start: async () => {
+					seen.push("holder:start");
+					entered.resolve();
+					await held.promise;
+					seen.push("holder:start-returned");
+				},
+				session_before_switch: () => seen.push("holder:switch"),
+			});
+			const later = inlineExtension("later-compaction-start", {
+				auto_compaction_start: () => seen.push("later:start"),
+				session_before_switch: () => seen.push("later:switch"),
+			});
+			const runner = new ExtensionRunner(
+				[holder, later],
+				new ExtensionRuntime(),
+				tempDir.path(),
+				sessionManager,
+				modelRegistry,
+			);
+			try {
+				const stop = new AbortController();
+				const compactionStarted = runner.emit(
+					{ type: "auto_compaction_start", reason: "idle", action: "context-full" },
+					{ releaseTurnOn: stop.signal },
+				);
+				await entered.promise;
+				const switched = runner.emit({ type: "session_before_switch", reason: "new" });
+				// Until it aborts, the event is delivered as without it: in load order, each handler waited for.
+				expect(await settlesWithin(switched, 200)).toBe(false);
+				expect(seen).toEqual(["holder:start"]);
+				stop.abort();
+				// Only a version that holds a later event behind the held handler, in its extension or through the
+				// later extension's delivery that waits for it, keeps the switch waiting here.
+				expect(await settlesWithin(switched, 2_000)).toBe(true);
+				expect(seen).toContain("holder:switch");
+				expect(seen.filter(entry => entry.startsWith("later:"))).toEqual(["later:start", "later:switch"]);
+				expect(seen).not.toContain("holder:start-returned");
+				expect(await settlesWithin(compactionStarted, 2_000)).toBe(true);
+				held.resolve();
+				await Bun.sleep(0);
+				expect(seen).toContain("holder:start-returned");
+			} finally {
+				held.resolve();
+			}
+		});
+
+		it("an event emitted with a releaseTurnOn that has already aborted reaches every handler and waits for none of them to return", async () => {
+			const held = Promise.withResolvers<void>();
+			const seen: string[] = [];
+			const holder = inlineExtension("holds-compaction-end", {
+				auto_compaction_end: async () => {
+					seen.push("holder:end");
+					await held.promise;
+				},
+			});
+			const later = inlineExtension("later-compaction-end", { auto_compaction_end: () => seen.push("later:end") });
+			const runner = new ExtensionRunner(
+				[holder, later],
+				new ExtensionRuntime(),
+				tempDir.path(),
+				sessionManager,
+				modelRegistry,
+			);
+			try {
+				const ended = runner.emit(
+					{
+						type: "auto_compaction_end",
+						action: "context-full",
+						result: undefined,
+						aborted: true,
+						willRetry: false,
+					},
+					{ releaseTurnOn: AbortSignal.abort() },
+				);
+				// Only a version that waits for the held handler, or skips the handlers, differs here.
+				expect(await settlesWithin(ended, 2_000)).toBe(true);
+				expect(seen).toEqual(["holder:end", "later:end"]);
+			} finally {
+				held.resolve();
+			}
+		});
+
+		it("an event whose releaseTurnOn has aborted still starts in each extension only after that extension's earlier deliveries", async () => {
+			const entered = Promise.withResolvers<void>();
+			const held = Promise.withResolvers<void>();
+			const seen: string[] = [];
+			const slow = inlineExtension("slow-start-then-compaction", {
+				tool_execution_start: async () => {
+					seen.push("start");
+					entered.resolve();
+					await held.promise;
+					seen.push("start-returned");
+				},
+				auto_compaction_start: () => seen.push("compaction-start"),
+			});
+			const runner = new ExtensionRunner(
+				[slow],
+				new ExtensionRuntime(),
+				tempDir.path(),
+				sessionManager,
+				modelRegistry,
+			);
+			try {
+				const started = runner.emit({
+					type: "tool_execution_start",
+					toolCallId: "call-1",
+					toolName: "read",
+					args: {},
+				});
+				await entered.promise;
+				const compactionStarted = runner.emit(
+					{ type: "auto_compaction_start", reason: "idle", action: "context-full" },
+					{ releaseTurnOn: AbortSignal.abort() },
+				);
+				// Only a version that lets the released event overtake the earlier delivery delivers it in this time.
+				expect(await settlesWithin(compactionStarted, 200)).toBe(false);
+				expect(seen).toEqual(["start"]);
+				held.resolve();
+				await Promise.all([started, compactionStarted]);
+				expect(seen).toEqual(["start", "start-returned", "compaction-start"]);
+			} finally {
+				held.resolve();
+			}
+		});
+
+		it("an extension's later event waits until the handlers of an event whose releaseTurnOn aborted have been called", async () => {
+			const preparing = Promise.withResolvers<void>();
+			const prepared = Promise.withResolvers<void>();
+			const seen: string[] = [];
+			const ext = inlineExtension("prepared-compaction-start", {
+				auto_compaction_start: () => seen.push("compaction-start"),
+				session_before_switch: () => seen.push("switch"),
+			});
+			const runner = new ExtensionRunner(
+				[ext],
+				new ExtensionRuntime(),
+				tempDir.path(),
+				sessionManager,
+				modelRegistry,
+			);
+			initializeForDelivery(runner);
+			runner.setBeforeEventDelivery(type => {
+				if (type !== "auto_compaction_start") return undefined;
+				preparing.resolve();
+				return prepared.promise;
+			});
+			try {
+				const compactionStarted = runner.emit(
+					{ type: "auto_compaction_start", reason: "idle", action: "context-full" },
+					{ releaseTurnOn: AbortSignal.abort() },
+				);
+				await preparing.promise;
+				const switched = runner.emit({ type: "session_before_switch", reason: "new" });
+				// Only a version that releases the extension's place before its handler was called delivers the switch here.
+				expect(await settlesWithin(switched, 200)).toBe(false);
+				expect(seen).toEqual([]);
+				prepared.resolve();
+				await Promise.all([compactionStarted, switched]);
+				expect(seen).toEqual(["compaction-start", "switch"]);
+			} finally {
+				prepared.resolve();
+			}
+		});
+
+		it("an event whose releaseTurnOn has aborted reaches a later extension while the one before it is still held by its own earlier delivery", async () => {
+			const entered = Promise.withResolvers<void>();
+			const held = Promise.withResolvers<void>();
+			const seen: string[] = [];
+			const busy = inlineExtension("busy-before-compaction-start", {
+				tool_execution_start: async () => {
+					seen.push("busy:start");
+					entered.resolve();
+					await held.promise;
+					seen.push("busy:start-returned");
+				},
+				auto_compaction_start: () => seen.push("busy:compaction-start"),
+			});
+			const free = inlineExtension("free-after-compaction-start", {
+				auto_compaction_start: () => seen.push("free:compaction-start"),
+			});
+			const runner = new ExtensionRunner(
+				[busy, free],
+				new ExtensionRuntime(),
+				tempDir.path(),
+				sessionManager,
+				modelRegistry,
+			);
+			try {
+				const started = runner.emit({
+					type: "tool_execution_start",
+					toolCallId: "call-1",
+					toolName: "read",
+					args: {},
+				});
+				await entered.promise;
+				const compactionStarted = runner.emit(
+					{ type: "auto_compaction_start", reason: "idle", action: "context-full" },
+					{ releaseTurnOn: AbortSignal.abort() },
+				);
+				// Only a version whose released delivery still waits for the extension before it holds the second
+				// extension behind the first one's earlier delivery here.
+				expect(await settlesWithin(compactionStarted, 200)).toBe(false);
+				expect(seen).toEqual(["busy:start", "free:compaction-start"]);
+				held.resolve();
+				await Promise.all([started, compactionStarted]);
+				expect(seen).toEqual([
+					"busy:start",
+					"free:compaction-start",
+					"busy:start-returned",
+					"busy:compaction-start",
+				]);
+			} finally {
+				held.resolve();
+			}
+		});
+
+		it("once an emit's releaseTurnOn aborts, the remaining handlers of the extension that held one still get the event", async () => {
+			const entered = Promise.withResolvers<void>();
+			const held = Promise.withResolvers<void>();
+			const seen: string[] = [];
+			const holder = inlineExtension("two-compaction-start-handlers", {
+				auto_compaction_start: [
+					async () => {
+						seen.push("first");
+						entered.resolve();
+						await held.promise;
+						seen.push("first-returned");
+					},
+					() => seen.push("second"),
+				],
+			});
+			const runner = new ExtensionRunner(
+				[holder],
+				new ExtensionRuntime(),
+				tempDir.path(),
+				sessionManager,
+				modelRegistry,
+			);
+			try {
+				const stop = new AbortController();
+				const compactionStarted = runner.emit(
+					{ type: "auto_compaction_start", reason: "idle", action: "context-full" },
+					{ releaseTurnOn: stop.signal },
+				);
+				await entered.promise;
+				expect(seen).toEqual(["first"]);
+				stop.abort();
+				// Only a version that leaves an extension's remaining handlers out once one of them was released
+				// ends the emit without calling the second handler.
+				expect(await settlesWithin(compactionStarted, 2_000)).toBe(true);
+				expect(seen).toEqual(["first", "second"]);
+				held.resolve();
+				await Bun.sleep(0);
+				expect(seen).toEqual(["first", "second", "first-returned"]);
+			} finally {
+				held.resolve();
 			}
 		});
 	});

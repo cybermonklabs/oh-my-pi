@@ -80,7 +80,7 @@ import {
 	formatPersistenceNotice,
 } from "../persistence-failure";
 import { initializeExtensions } from "../runtime-init";
-import { cfgSpellingAutocomplete } from "../settings";
+import { cfgRecapEnabled, cfgSpellingAutocomplete } from "../settings";
 import { isRpcHostToolResult, isRpcHostToolUpdate, RpcHostToolBridge } from "./host-tools";
 import { isRpcHostUriResult, RpcHostUriBridge } from "./host-uris";
 import { rpcBusyCode } from "./rpc-busy-code";
@@ -418,6 +418,17 @@ const BACKGROUND_COMMANDS: ReadonlySet<string> = new Set<RpcCommand["type"]>([
 ]);
 
 /**
+ * Ordinary commands that act on the running work as soon as {@link RpcInputDispatcher.dispatch} reads them, then
+ * take their place in the serial queue like any other ordinary command. `abort` must reach the work it stops at
+ * once: that work can be the serial command still running (a `compact`, or a frame waiting for an idle compaction
+ * pass to end). At its place in the queue it acts again and answers, so a command read before it still runs before
+ * it (an `abort` reaches a `goal create` read ahead of it, as before) and a command read after it runs after it.
+ * Input read before the abort is withdrawn by {@link RpcUserInputGate}, which numbers frames when they are read.
+ * A Set, not a Record: `type` is untrusted input and must not hit prototype keys.
+ */
+const READ_AHEAD_COMMANDS: ReadonlySet<string> = new Set<RpcCommand["type"]>(["abort"]);
+
+/**
  * Dispatch a single parsed frame from the RPC input stream.
  *
  * Every {@link BACKGROUND_COMMANDS} type, and `prompt`, `steer`, `dictation_start`,
@@ -642,23 +653,33 @@ export class RpcUserInputGate {
 /** Starts prompts, steers, follow-ups, `dictation_start` and `steer_subagent` after earlier
  * ordinary commands, without awaiting admission. Control frames and every
  * {@link BACKGROUND_COMMANDS} type dispatch immediately (see {@link dispatchRpcInputFrame}).
+ * Every {@link READ_AHEAD_COMMANDS} type (`abort`) is first handed to `actOnRead` as soon as it is
+ * read, beside the ordinary command still running, then queued like any ordinary command.
  * `acceptInput` runs synchronously in {@link dispatch}, before the handler is queued, so an abort
  * can invalidate a frame that has not started yet. */
 export class RpcInputDispatcher {
 	#tail: Promise<void> = Promise.resolve();
 	#tasks = new Set<Promise<void>>();
 	readonly #deps: RpcInputFrameDeps;
+	readonly #beforeSerialCommand: ((command: RpcCommand) => Promise<void>) | undefined;
 	readonly #afterSerialCommand: (() => Promise<void>) | undefined;
 	readonly #acceptInput: ((command: RpcCommand) => void) | undefined;
+	readonly #actOnRead: ((command: RpcCommand) => void) | undefined;
 
 	constructor(options: {
 		deps: RpcInputFrameDeps;
+		/** Runs on the serial tail before each serial frame is dispatched; later frames wait for it. */
+		beforeSerialCommand?: (command: RpcCommand) => Promise<void>;
 		afterSerialCommand?: () => Promise<void>;
 		acceptInput?: (command: RpcCommand) => void;
+		/** Runs synchronously when a {@link READ_AHEAD_COMMANDS} frame is read, before it is queued. */
+		actOnRead?: (command: RpcCommand) => void;
 	}) {
 		this.#deps = options.deps;
+		this.#beforeSerialCommand = options.beforeSerialCommand;
 		this.#afterSerialCommand = options.afterSerialCommand;
 		this.#acceptInput = options.acceptInput;
+		this.#actOnRead = options.actOnRead;
 	}
 
 	/** Accept a parsed input frame without blocking the stdin reader. */
@@ -675,6 +696,14 @@ export class RpcInputDispatcher {
 				return;
 			}
 
+			// An `abort` acts on the running work now, then waits its turn in the queue, where it acts again and answers.
+			if (READ_AHEAD_COMMANDS.has(command.type)) {
+				try {
+					this.#actOnRead?.(command);
+				} catch (err: unknown) {
+					logger.warn("RPC command failed to act as it was read", { command: command.type, error: String(err) });
+				}
+			}
 			const task = this.#tail.then(
 				() => this.#dispatchSerialCommand(command),
 				() => this.#dispatchSerialCommand(command),
@@ -699,6 +728,7 @@ export class RpcInputDispatcher {
 
 	async #dispatchSerialCommand(command: RpcCommand): Promise<void> {
 		try {
+			await this.#beforeSerialCommand?.(command);
 			const awaited = dispatchRpcInputFrame(command, this.#deps);
 			if (awaited) await awaited;
 		} catch (err: unknown) {
@@ -2215,6 +2245,11 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 		builtinCommandAborts.clear();
 	};
 
+	// The `session.abort()` call each `abort` frame made as it was read (`interruptOnRead`), by frame. The frame answers
+	// only once its own call has ended, so a command read after it never runs beside that call's cleanup; it does not
+	// wait for the call a later `abort` made.
+	const abortsOnRead = new WeakMap<RpcCommand, Promise<void>>();
+
 	// Handle a single command
 	const handleCommandImpl = async (command: RpcCommand): Promise<RpcResponse> => {
 		const id = command.id;
@@ -2279,9 +2314,14 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			}
 
 			case "abort": {
+				// At its place in the serial queue, after the commands read before it. `interruptOnRead` has already
+				// acted on the work that ran when the frame was read; this reaches what those commands started.
+				// session.abort() also ends a running idle compaction pass whole.
 				goalController.stopForHostAbort();
 				abortBuiltinCommands("RPC command aborted by host");
 				await session.abort({ reason: USER_INTERRUPT_LABEL });
+				await abortsOnRead.get(command);
+				abortsOnRead.delete(command);
 				return success(id, "abort");
 			}
 
@@ -3174,8 +3214,25 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 		},
 	});
 
+	// Idle compaction runs here as in interactive mode, under `compaction.idle*`. A frame read through the serial queue
+	// counts from the moment it is read until its handler has answered, which for `prompt`, `steer`, `follow_up`,
+	// `dictation_start` and `steer_subagent` includes the admission they await off the queue. No pass starts while one
+	// is in flight, and the end of each one arms the quiet stretch again: a frame that ran past the moment a pass was
+	// due, and started no turn, would otherwise leave the pass unarmed until the next turn ends.
+	const framesInFlight = new WeakSet<object>();
+	let framesInFlightCount = 0;
+
 	const dispatchFrameDeps: RpcInputFrameDeps = {
-		handleCommand,
+		handleCommand: async command => {
+			try {
+				return await handleCommand(command);
+			} finally {
+				if (framesInFlight.delete(command)) {
+					framesInFlightCount--;
+					session.refreshIdleMaintenance();
+				}
+			}
+		},
 		output,
 		errorResponse: error,
 		trackBackgroundTask: task => shutdownCoordinator.track(task),
@@ -3194,18 +3251,53 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	// covers. Weak: a frame is a one-shot object and nothing here may keep it alive.
 	const framesReadDuringStartup = new WeakSet<object>();
 
-	// Side-channel frames dispatch immediately, ordinary commands serialize through inputDispatcher, and bash
-	// remains background-dispatched so abort_bash can overtake it.
+	// When an `abort` is read, it first stops the work running now, without waiting in the queue: the command still
+	// running (a `compact`, or a frame waiting for an idle compaction pass to end) and a running idle pass. Its frame
+	// then takes its place in the serial queue, where `handleCommand` aborts again and answers.
+	const interruptOnRead = (command: RpcCommand): void => {
+		goalController.stopForHostAbort();
+		abortBuiltinCommands("RPC command aborted by host");
+		const aborted = session.abort({ reason: USER_INTERRUPT_LABEL }).catch((error: unknown) => {
+			logger.warn("RPC abort failed while acting on the running work", { error: String(error) });
+		});
+		abortsOnRead.set(command, aborted);
+	};
+
+	// Side-channel frames dispatch immediately, ordinary commands serialize through inputDispatcher, `abort` also acts
+	// as it is read (READ_AHEAD_COMMANDS), and bash remains background-dispatched so abort_bash can overtake it.
 	const inputDispatcher = new RpcInputDispatcher({
 		deps: dispatchFrameDeps,
+		// A frame that starts a turn, changes the session or rewrites history (the frames `waitsForStartup` holds) first
+		// stops an idle compaction pass, as `/new` and `/clear` stop compaction in interactive mode: the frame would
+		// otherwise wait for the whole pass. The stop covers the whole pass, the methods after a failed one included,
+		// and nothing else, and the frame waits for that pass to end and for nothing else: not for the extension
+		// handlers the stopped pass runs, and not for a threshold, overflow or manual compaction, which is left to run.
+		// An `abort` read meanwhile does not wait for this: it ends the pass as it is read (`interruptOnRead`).
+		beforeSerialCommand: async command => {
+			const idlePassEnded = waitsForStartup(command) ? session.stopIdleCompaction() : undefined;
+			if (idlePassEnded) await idlePassEnded;
+		},
 		afterSerialCommand: () => shutdownCoordinator.checkShutdownRequested(),
+		actOnRead: interruptOnRead,
 		acceptInput: command => {
 			inputGate.accept(command);
 			// `isRecord` because a frame is untrusted input: a primitive one cannot key a weak
 			// collection, and `handleCommandImpl` answers it as an unknown command anyway.
-			if (startupComplete || !isRecord(command)) return;
+			if (!isRecord(command)) return;
+			if (!BACKGROUND_COMMANDS.has(command.type)) {
+				framesInFlight.add(command);
+				framesInFlightCount++;
+			}
+			if (startupComplete) return;
 			framesReadDuringStartup.add(command);
 		},
+	});
+
+	// RPC shows no idle recap, and a recap is a model request over the whole context each quiet stretch: keep it off in
+	// this process. A runtime override, so nothing is written to config.yml.
+	cfgRecapEnabled.override(session.settings, false);
+	session.enableIdleMaintenance({
+		isBlocked: () => !startupComplete || framesInFlightCount > 0 || shutdownState.requested,
 	});
 
 	// Read stdin from now on: `session_start` may be waiting on a dialog only the client can answer. Every frame
@@ -3291,6 +3383,8 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	// rejecting the dialogs startup was awaiting. Frames `handleCommand` held on startup run from here.
 	startupComplete = true;
 	startupSettled.resolve();
+	// A turn startup ran (a `session_start` handler's) may have settled while startup held idle work back.
+	session.refreshIdleMaintenance();
 
 	await inputRead;
 
