@@ -4997,22 +4997,27 @@ const BLOCKS: &str = "/bin/cat \"$F.fifo\"";
 /// code that never blocks, and each shell gets it once it waits for the
 /// copies of itself it forked ([`Run::when_it_waits`]): bash that has
 /// forked a subshell and not yet reached `wait_for` takes an `INT` as one
-/// that came while it ran shell code, and dies of it at once.
+/// that came while it ran shell code, and dies of it at once. With
+/// `running`, each shell gets it only once a process below it, in its
+/// group, runs that program, before the readings above
+/// ([`Run::when_running`]): a stage that `$F` does not show started.
 struct SentCase {
-	shell:  &'static str,
-	script: String,
-	sig:    libc::c_int,
-	group:  bool,
-	stdout: &'static [u8],
-	end:    End,
-	waits:  bool,
+	shell:   &'static str,
+	script:  String,
+	sig:     libc::c_int,
+	group:   bool,
+	stdout:  &'static [u8],
+	end:     End,
+	waits:   bool,
+	running: Option<&'static str>,
 }
 
 /// One run of `script` as `shell` by `program`, which gets `sig` (to its
 /// process group with `group`) once the command it waits for has made
 /// `$F`; with `blocked`, only once the shell has also blocked
 /// ([`Run::when_blocked`]), else once it waits for the copies of itself it
-/// forked ([`Run::when_it_waits`]).
+/// forked ([`Run::when_it_waits`]); with `running`, only once that program
+/// also runs below it, in its group ([`Run::when_running`]).
 fn sent(
 	program: &OsStr,
 	shell: &'static str,
@@ -5020,6 +5025,7 @@ fn sent(
 	sig: libc::c_int,
 	group: bool,
 	blocked: bool,
+	running: Option<&str>,
 ) -> Outcome {
 	let dir = tempfile::tempdir().expect("a directory for the start file");
 	let started = dir.path().join("started");
@@ -5029,6 +5035,10 @@ fn sent(
 		run.when_blocked()
 	} else {
 		run.when_it_waits()
+	};
+	let run = match running {
+		Some(program) => run.when_running(program),
+		None => run,
 	};
 	run.go_signalled(&started, sig, group)
 }
@@ -5049,8 +5059,9 @@ fn run_sent_raced(cases: Vec<SentCase>, raced: &[(String, &[u8], End)]) {
 			.all(|(row, ..)| cases.iter().any(|c| c.script == *row)),
 		"each raced row is a case"
 	);
-	for SentCase { shell, script, sig, group, stdout, end, waits } in cases {
-		let ours = sent(OsStr::new(env!("CARGO_BIN_EXE_obash")), shell, &script, sig, group, waits);
+	for SentCase { shell, script, sig, group, stdout, end, waits, running } in cases {
+		let obash = OsStr::new(env!("CARGO_BIN_EXE_obash"));
+		let ours = sent(obash, shell, &script, sig, group, waits, running);
 		let shown = format!(
 			"{shell}: {script}, signal {sig} to the {}",
 			if group { "group" } else { "shell" }
@@ -5061,7 +5072,7 @@ fn run_sent_raced(cases: Vec<SentCase>, raced: &[(String, &[u8], End)]) {
 			"{shown}: {ours:?}"
 		);
 		if let Some(real) = real(shell) {
-			let theirs = sent(real.as_os_str(), shell, &script, sig, group, waits);
+			let theirs = sent(real.as_os_str(), shell, &script, sig, group, waits, running);
 			let other = raced
 				.iter()
 				.find(|(row, ..)| *row == script)
@@ -5106,6 +5117,7 @@ fn a_signal_to_the_shell_reaches_the_program_it_runs_in_place() {
 		stdout,
 		end,
 		waits: true,
+		running: None,
 	};
 	run_sent(vec![
 		case("zsh", program.clone(), libc::SIGHUP, b"", Signal(libc::SIGHUP)),
@@ -5310,12 +5322,16 @@ fn bash_acts_on_int_only_once_its_foreground_command_died_of_it() {
 		stdout,
 		end,
 		waits: true,
+		running: None,
 	};
 	let died = Signal(libc::SIGINT);
 	// A pipeline's last stage: it makes `$F` once the first has made `$F.a`,
 	// which it removes for the next run.
 	let last = "/bin/sh -c 'until [ -e \"$F.a\" ]; do /bin/sleep 0.01; done; rm -f \"$F.a\"; : > \
 	            \"$F\"; exec /bin/cat'";
+	// A last stage that ignores the `INT` for half a second (it and its
+	// `sleep`), then runs `/bin/cat` with the `INT` at its default.
+	let late = "/bin/sh -c 'trap \"\" INT; /bin/sleep 0.5; trap - INT; exec /bin/cat'";
 	// Shell code that makes `$F`, then runs on, never blocking, until the run
 	// has sent the signal.
 	let busy = ": > \"$F\"; until [ -e \"$F.sent\" ]; do :; done";
@@ -5408,12 +5424,38 @@ fn bash_acts_on_int_only_once_its_foreground_command_died_of_it() {
 				Exit(0),
 			)
 		},
-		case(
-			format!("trap 'echo x' EXIT; {{ {quiet}; }} | cat; echo after"),
-			true,
-			b"after\nx\n",
-			Exit(0),
-		),
+		// A last stage that the shell starts after the stage that makes `$F`:
+		// the signal waits until it runs its program ([`Run::when_running`]),
+		// so that `cat` dies of the `INT` and the command that caught it ends
+		// last. Sent once the shell read as blocked alone, the signal came
+		// before `cat` existed 1 time in 12 set-root runs at `0e1148e6`, and
+		// `cat` printed what the command wrote after it (`child-done`); and
+		// on `gVisor` that reading can take work handed between threads for a
+		// wait ([`pty_support::wait_running_below`]).
+		SentCase {
+			running: Some("/bin/cat"),
+			..case(
+				format!("trap 'echo x' EXIT; {{ {quiet}; }} | /bin/cat; echo after"),
+				true,
+				b"after\nx\n",
+				Exit(0),
+			)
+		},
+		// The same with a last stage that starts `cat` half a second after it
+		// starts, while each process of the job waits: until then it and its
+		// `sleep` ignore the `INT`, so a signal sent before `cat` runs leaves
+		// `cat` to print what the command writes after it
+		// (`child-done\nafter\nx\n`), as a signal sent once the shell read as
+		// blocked did.
+		SentCase {
+			running: Some("/bin/cat"),
+			..case(
+				format!("trap 'echo x' EXIT; {{ {quiet}; }} | {late}; echo after"),
+				true,
+				b"after\nx\n",
+				Exit(0),
+			)
+		},
 		case(
 			format!("trap 'echo x' EXIT; ( {hold}; echo more ); echo after"),
 			true,
@@ -6049,6 +6091,140 @@ fn a_thread_reads_as_running_whatever_its_name() {
 	}
 }
 
+/// The variable that makes this test binary, started again by
+/// [`a_program_below_the_shell_is_found_in_its_group_alone`], the process
+/// it reads ([`group_fixture`]).
+#[cfg(target_os = "linux")]
+const GROUP_MODE: &str = "PI_SHELL_GROUP_MODE";
+
+/// [`pty_support::running_below`] reads the process below a shell, in the
+/// shell's own process group, that runs a program: what a signal to that
+/// group reaches, and what [`Run::when_running`] waits for before it
+/// signals. This test binary again starts a `/bin/cat` in a process group
+/// of its own and then one in its own group, and names each in a file as it
+/// does ([`group_fixture`]): the one in a group of its own is not found, as
+/// the group's signal would not reach it; the one in its group is. The test
+/// runs in sami checks' `gVisor` rows too, where the threads' states cannot
+/// show that a shell waits ([`pty_support::wait_running_below`]).
+#[cfg(target_os = "linux")]
+#[test]
+fn a_program_below_the_shell_is_found_in_its_group_alone() {
+	const NAME: &str = "a_program_below_the_shell_is_found_in_its_group_alone";
+	if std::env::var_os(GROUP_MODE).is_some() {
+		group_fixture();
+	}
+	let cat = Path::new("/bin/cat");
+	let real_cat = fs::canonicalize(cat).expect("the path of /bin/cat");
+	let dir = tempfile::tempdir().expect("a directory for the start files");
+	let started = dir.path().join("started");
+	let mut child = std::process::Command::new(std::env::current_exe().expect("this test binary"))
+		.args(["--exact", NAME, "--test-threads", "1"])
+		.env(GROUP_MODE, "1")
+		.env("F", &started)
+		.stdin(std::process::Stdio::piped())
+		.stdout(std::process::Stdio::null())
+		.stderr(std::process::Stdio::null())
+		.spawn()
+		.expect("start this test binary again");
+	let pid = libc::pid_t::try_from(child.id()).expect("a pid");
+	// A field of `/proc/PID/stat` after COMM, STATE being 0, PPID 1 and
+	// PGRP 2; `None` where it cannot be read.
+	let field = |pid: libc::pid_t, n: usize| -> Option<i64> {
+		let stat = fs::read(format!("/proc/{pid}/stat")).ok()?;
+		let close = stat.iter().rposition(|&b| b == b')')?;
+		String::from_utf8_lossy(&stat[close + 1..])
+			.split_whitespace()
+			.nth(n)?
+			.parse()
+			.ok()
+	};
+	let named = |mark: &str| -> libc::pid_t {
+		let path = started.with_extension(mark);
+		let deadline = Instant::now() + TIMEOUT;
+		loop {
+			if let Some(pid) = fs::read_to_string(&path)
+				.ok()
+				.and_then(|text| text.trim().parse().ok())
+			{
+				return pid;
+			}
+			assert!(Instant::now() < deadline, "no {} after {TIMEOUT:?}", path.display());
+			std::thread::sleep(Duration::from_millis(5));
+		}
+	};
+	let apart = named("apart");
+	// The reading finds what it is given: this test binary again, running
+	// `/bin/cat` in a group of its own, below `pid`.
+	assert_eq!(
+		fs::read_link(format!("/proc/{apart}/exe"))
+			.and_then(fs::canonicalize)
+			.ok(),
+		Some(real_cat.clone()),
+		"the process {apart} below {pid} runs {}",
+		real_cat.display()
+	);
+	assert_eq!(field(apart, 1), Some(i64::from(pid)), "{apart} is a child of {pid}");
+	assert_ne!(field(apart, 2), field(pid, 2), "{apart} is in a process group of its own");
+	assert_eq!(
+		pty_support::running_below(pid, cat),
+		None,
+		"{apart} runs {} below {pid} in a group of its own, which the group's signal would not reach",
+		real_cat.display()
+	);
+	child
+		.stdin
+		.as_mut()
+		.expect("its standard input")
+		.write_all(b"+")
+		.expect("let it start the second /bin/cat");
+	let together = named("together");
+	assert_eq!(field(together, 2), field(pid, 2), "{together} is in {pid}'s process group");
+	pty_support::wait_running_below(pid, cat);
+	let found = pty_support::running_below(pid, cat);
+	child.kill().expect("end the child");
+	child.wait().expect("wait for the child");
+	assert_eq!(
+		found,
+		Some(together),
+		"{together} runs {} below {pid} in its group",
+		real_cat.display()
+	);
+}
+
+/// The process [`a_program_below_the_shell_is_found_in_its_group_alone`]
+/// starts ([`GROUP_MODE`]): it starts a `/bin/cat` in a process group of
+/// its own, names it in `$F.apart`, and, once a byte comes on its standard
+/// input, starts another in its own group and names it in `$F.together`.
+/// Each `cat` reads a pipe this process holds open until it ends. Each name
+/// is written beside its file and renamed onto it, so a reader never reads
+/// half of it.
+#[cfg(target_os = "linux")]
+fn group_fixture() -> ! {
+	use std::{io::Read as _, os::unix::process::CommandExt as _};
+	let started = std::path::PathBuf::from(std::env::var_os("F").expect("F"));
+	for mark in ["apart", "together"] {
+		if mark == "together" {
+			let _ = io::stdin().read(&mut [0; 1]);
+		}
+		let mut cat = std::process::Command::new("/bin/cat");
+		cat.stdin(std::process::Stdio::piped())
+			.stdout(std::process::Stdio::null())
+			.stderr(std::process::Stdio::null());
+		if mark == "apart" {
+			cat.process_group(0);
+		}
+		let cat = cat.spawn().expect("start /bin/cat");
+		let staged = started.with_extension("part");
+		fs::write(&staged, cat.id().to_string()).expect("write the pid of /bin/cat");
+		fs::rename(staged, started.with_extension(mark)).expect("name the pid file");
+		// Its pipe stays open while this process lives.
+		std::mem::forget(cat);
+	}
+	loop {
+		std::thread::park();
+	}
+}
+
 /// A command that must die of the group's `INT` only after shell work of its
 /// own: its `/bin/sh` traps the `INT`, and its trap forks and waits for a
 /// `/bin/sleep 0.2`, resets `INT` and sends it to itself, so it dies of the
@@ -6087,6 +6263,7 @@ fn bash_acts_on_int_once_a_command_that_works_after_it_dies_of_it() {
 		stdout,
 		end,
 		waits: true,
+		running: None,
 	};
 	let died = Signal(libc::SIGINT);
 	let pipeline = format!("trap 'echo x' EXIT; {} | {last}; echo after", dies_later(Some("$F.a")));
@@ -6247,6 +6424,7 @@ fn a_trapped_signal_runs_its_trap_while_the_shell_runs_builtins() {
 		stdout,
 		end: Exit(0),
 		waits: false,
+		running: None,
 	};
 	run_sent(vec![
 		case("USR1", libc::SIGUSR1, "; echo after", b"USR1\nafter\n"),
@@ -6350,6 +6528,7 @@ fn a_caught_signal_that_ends_the_shell_leaves_its_foreground_command_running() {
 		stdout,
 		end,
 		waits: true,
+		running: None,
 	};
 	run_sent(vec![
 		case(
@@ -6431,14 +6610,15 @@ fn a_caught_signal_that_ends_the_shell_leaves_its_foreground_command_running() {
 		("zsh", format!("{child} | cat; print after"), libc::SIGHUP, "child-done\n", "", Exit(1)),
 	] {
 		let shown = format!("{shell}: {script}, signal {sig} to the shell");
-		let lost = sent(OsStr::new(env!("CARGO_BIN_EXE_obash")), shell, &script, sig, false, false);
+		let lost =
+			sent(OsStr::new(env!("CARGO_BIN_EXE_obash")), shell, &script, sig, false, false, None);
 		assert_eq!(
 			(String::from_utf8_lossy(&lost.stdout), lost.end()),
 			(ours.into(), Some(end)),
 			"{shown}"
 		);
 		if let Some(real) = real(shell) {
-			let kept = sent(real.as_os_str(), shell, &script, sig, false, true);
+			let kept = sent(real.as_os_str(), shell, &script, sig, false, true, None);
 			assert_eq!(
 				(String::from_utf8_lossy(&kept.stdout), kept.end()),
 				(theirs.into(), Some(end)),

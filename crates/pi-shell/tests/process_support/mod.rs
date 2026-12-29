@@ -16,7 +16,9 @@ use std::{
 };
 
 use crate::{
-	pty_support::{every_signal_at_its_default, wait_blocked, wait_until_it_waits},
+	pty_support::{
+		every_signal_at_its_default, wait_blocked, wait_running_below, wait_until_it_waits,
+	},
 	zsh_oracle,
 };
 
@@ -90,6 +92,9 @@ pub struct Run {
 	/// [`Self::go_signalled`] signals only once the shell waits for the
 	/// copies of itself it forked ([`Self::when_it_waits`]).
 	forks:   bool,
+	/// [`Self::go_signalled`] signals only once a process below the shell,
+	/// in its group, runs this program ([`Self::when_running`]).
+	running: Option<PathBuf>,
 	/// The file its standard input reads ([`Self::input`]); else the test's.
 	input:   Option<PathBuf>,
 }
@@ -108,6 +113,7 @@ impl Run {
 			group: false,
 			blocked: false,
 			forks: false,
+			running: None,
 			input: None,
 		}
 	}
@@ -196,6 +202,21 @@ impl Run {
 	#[must_use]
 	pub const fn when_it_waits(mut self) -> Self {
 		self.forks = true;
+		self
+	}
+
+	/// [`Self::go_signalled`] sends its signal only once a process below the
+	/// shell, in its process group, runs `program` ([`wait_running_below`]),
+	/// and only then waits as [`Self::when_blocked`] or
+	/// [`Self::when_it_waits`] says: for a stage of the command that the
+	/// file the command makes does not show started, such as the `/bin/cat`
+	/// of `{ … } | /bin/cat`, which the shell starts after the stage that
+	/// makes the file. Where the threads' states cannot show that the shell
+	/// waits (`gVisor`: [`wait_running_below`]), that stage's program running
+	/// still can.
+	#[must_use]
+	pub fn when_running(mut self, program: impl AsRef<Path>) -> Self {
+		self.running = Some(program.as_ref().to_owned());
 		self
 	}
 
@@ -298,6 +319,11 @@ impl Run {
 			std::thread::sleep(Duration::from_millis(5));
 		}
 		let pid = libc::pid_t::try_from(child.id()).expect("a pid");
+		// The stage the file does not show started runs its program
+		// ([`Self::when_running`]).
+		if let Some(program) = &self.running {
+			wait_running_below(pid, program);
+		}
 		// The shell blocked waiting for the command ([`Self::when_blocked`]),
 		// or for the copies of itself it forked ([`Self::when_it_waits`]).
 		if self.blocked {

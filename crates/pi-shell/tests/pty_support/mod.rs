@@ -1305,6 +1305,78 @@ fn program_path(pid: i32) -> Option<std::path::PathBuf> {
 	fs::read_link(format!("/proc/{pid}/exe")).ok()
 }
 
+/// Wait until a process below `pid`, in `pid`'s process group, runs
+/// `program` ([`running_below`]): a signal to the group then reaches that
+/// program. That a stage of a shell's job runs its program is a fact that
+/// work handed from thread to thread cannot fake, as on `gVisor` it can fake
+/// the threads' states ([`blocked_now`]): there a thread that was woken and
+/// has not run yet reads as asleep, a sleep counts no switch, and CPU time
+/// counts in clock ticks, so a thread can take work from another between two
+/// looks that read each of them asleep with the same marks (19 of 80 such
+/// handoffs read as blocked there, 0 of 80 on Linux). Bounded as every wait
+/// ([`TIMEOUT`]): then it fails, naming each process below `pid` with its
+/// group and program.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub fn wait_running_below(pid: i32, program: &Path) {
+	let deadline = Instant::now() + TIMEOUT;
+	while running_below(pid, program).is_none() {
+		assert!(
+			Instant::now() < deadline,
+			"after {TIMEOUT:?}, no process below {pid} in its group runs {} (pid, group, program): \
+			 {:?}",
+			program.display(),
+			programs_below(pid)
+		);
+		thread::sleep(Duration::from_millis(5));
+	}
+}
+
+/// `wait_running_below` where no process can be read: it returns at once.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub const fn wait_running_below(_pid: i32, _program: &Path) {}
+
+/// A process below `pid`, in `pid`'s process group, whose program is the
+/// file `program` ([`program_path`], both paths with their links resolved):
+/// it has `exec`ed it, as a process between its `fork` and its `exec` runs
+/// its parent's program; `None` while none does, or when `pid` is gone.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub fn running_below(pid: i32, program: &Path) -> Option<i32> {
+	let want = fs::canonicalize(program).ok()?;
+	let group = group_of(pid)?;
+	programs_below(pid)
+		.into_iter()
+		.find_map(|(kid, kid_group, path)| {
+			let runs = path.and_then(|p| fs::canonicalize(p).ok()).as_ref() == Some(&want);
+			(runs && kid_group == Some(group)).then_some(kid)
+		})
+}
+
+/// Each process below `pid` (its children, theirs, and so on), as (pid,
+/// process group, program), each `None` where it cannot be read.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn programs_below(pid: i32) -> Vec<(i32, Option<i32>, Option<PathBuf>)> {
+	let mut out = Vec::new();
+	let mut todo = children(pid);
+	while let Some(kid) = todo.pop() {
+		out.push((kid, group_of(kid), program_path(kid)));
+		todo.extend(children(kid));
+	}
+	out
+}
+
+/// The process group of `pid` (`/proc/PID/stat`); `None` when it is gone.
+#[cfg(target_os = "linux")]
+fn group_of(pid: i32) -> Option<i32> {
+	proc_stat(pid).map(|(proc, _)| proc.pgid)
+}
+
+/// The process group of `pid` (`proc_pidinfo`'s `PROC_PIDTBSDINFO`); `None`
+/// when it is gone.
+#[cfg(target_os = "macos")]
+fn group_of(pid: i32) -> Option<i32> {
+	bsd_info(pid).and_then(|info| i32::try_from(info.pbi_pgid).ok())
+}
+
 /// Wait until the shell `pid` blocks, before a key the terminal turns
 /// into a signal (`^C`): a shell still running then (returning from a
 /// `zle -F` handler) can leave the signal unanswered. On Linux this is
