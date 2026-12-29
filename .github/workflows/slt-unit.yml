@@ -1,0 +1,128 @@
+name: small losses tester, own tests
+
+# Scratch branch infra-8609/small-losses-tester only (INFRA-8609, tester SmallLossesTester). Each repair of
+# e02821018319 (infra-8609/small-losses-release): its own test files at e02821018319 (green), then the same files
+# after the repair's change to the source is taken out of that tree (red). Gates nothing.
+on:
+  push:
+    branches: [infra-8609/small-losses-tester]
+    paths:
+      - .github/workflows/slt-unit.yml
+      - .github/slt/unit.sh
+      - .github/slt/noon.sh
+
+permissions:
+  contents: read
+  actions: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  GH_TOKEN: ${{ github.token }}
+  RUNS: ${{ github.workspace }}/runs
+  HEAD_SHA: e02821018319f6c3535b6aa84728a985aab6790b
+
+jobs:
+  unit:
+    name: ${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: h147-schema
+            commit: f0f80cd8e61c420ba578d7fae18266cb0b18b5f1
+            src: packages/coding-agent/src/task/spawn-spec.ts
+            tests: packages/coding-agent/test/task/subagent-spawn-runtime-values.test.ts
+          - name: h87-picture
+            commit: b18d4a06d081d1fd9eefc5e5f0d6f6a15a4e846d
+            src: packages/coding-agent/src/utils/image-vision-fallback.ts
+            tests: packages/coding-agent/test/utils/image-vision-fallback.test.ts
+          - name: h53-fast
+            commit: e24fc8d4e13df4aedd63d501b1dca8195a917408
+            src: packages/coding-agent/src/session/turn-recovery.ts
+            tests: packages/coding-agent/test/agent-session-retry-fallback.test.ts
+          - name: h68-policy
+            commit: a24892b4eedda4aeabb7badf6c9962bd76039500
+            src: packages/coding-agent/src/task/persisted-revive.ts packages/coding-agent/src/task/subagent-session-options.ts
+            tests: packages/coding-agent/test/task/subagent-revive-stored-authority.test.ts
+          - name: h113-deep
+            commit: b6dd44ae13ca98caa168998451c51b7e6250573c
+            src: packages/coding-agent/src/export/html/payload.ts
+            tests: packages/coding-agent/test/share.test.ts
+          - name: h9066-exit
+            commit: 5069d6123b285736967f27f4f22d2f8c26c69a12
+            src: packages/tui/src/driver/index.ts packages/tui/src/driver/output/writer.ts
+            tests: packages/tui/test/terminal-settle-output.test.ts
+          - name: restore
+            commit: 5ea95175e20857db8c9e31428826bb3db1a66ee6
+            src: packages/coding-agent/src/task/restore.ts
+            tests: packages/coding-agent/test/task/restore.test.ts
+          - name: index-revert
+            commit: e02821018319f6c3535b6aa84728a985aab6790b
+            src: packages/coding-agent/src/internal-urls/registry-helpers.ts packages/coding-agent/src/registry/persisted-scan.ts
+            tests: packages/coding-agent/test/internal-urls/history-index-scaling.test.ts packages/coding-agent/test/internal-urls/indexed-roster-lookups.test.ts packages/coding-agent/test/registry/persisted-agents-sql-read-race.test.ts
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: tool
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: tree
+          ref: ${{ env.HEAD_SHA }}
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: sc-natives
+          run-id: "52408205399"
+          github-token: ${{ github.token }}
+          path: ${{ github.workspace }}/tree/packages/natives/native
+      - name: bun and packages
+        run: bash tool/.github/slt/setup.sh "$GITHUB_WORKSPACE/tree"
+      - name: green, then red
+        run: bash tool/.github/slt/unit.sh "$GITHUB_WORKSPACE/tree" "${{ matrix.name }}" "${{ matrix.commit }}" "${{ matrix.src }}" "${{ matrix.tests }}" 3
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ always() }}
+        with:
+          name: slt-unit-${{ matrix.name }}
+          path: ${{ github.workspace }}/runs/
+          retention-days: 14
+
+  noon:
+    name: model-switch case near midnight (1c208cc984e3)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: tool
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: tree
+          ref: ${{ env.HEAD_SHA }}
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: sc-natives
+          run-id: "52408205399"
+          github-token: ${{ github.token }}
+          path: ${{ github.workspace }}/tree/packages/natives/native
+      - name: bun, packages, libfaketime
+        run: |
+          sudo apt-get update -q && sudo apt-get install -y -q faketime
+          bash tool/.github/slt/setup.sh "$GITHUB_WORKSPACE/tree"
+      - name: old and new case at 23:53 and 12:00
+        run: bash tool/.github/slt/noon.sh "$GITHUB_WORKSPACE/tree"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ always() }}
+        with:
+          name: slt-unit-noon
+          path: ${{ github.workspace }}/runs/
+          retention-days: 14
