@@ -34,6 +34,7 @@ import type { SkillsSettings } from "../extensibility/settings";
 import type { CursorMcpResourceAdapter } from "../cursor";
 import type { RawSseDebugBuffer } from "@oh-my-pi/pi-tui/apps/debug/raw-sse-buffer";
 import type { EvalPreludeDefinition } from "../eval/preludes";
+import type { HandoffJournalProgress } from "./handoff-publication";
 import type { TtsrManager } from "../export/ttsr";
 import type { LoadedCustomCommand } from "../extensibility/custom-commands";
 import type { CustomTool } from "../extensibility/custom-tools/types";
@@ -745,10 +746,9 @@ export interface SessionHandoffOptions {
 	signal?: AbortSignal;
 	/** `"outside"` when a person or an RPC client asked for this handoff; see {@link InputOrigin}. */
 	origin?: InputOrigin;
+	onJournalProgress?: (progress: HandoffJournalProgress) => void;
 	/**
-	 * Called by {@link SessionMaintenance.handoff} from the compaction append itself, before any post-commit hook
-	 * runs. `AgentSession.handoff()` passes its pass's `markCommitted` here, so a cancellation that arrives while a
-	 * hook still runs no longer turns a committed handoff into a cancellation.
+	 * Called after the verified branch and its live context have been installed.
 	 */
 	onCommitted?: () => void;
 }

@@ -1,0 +1,1810 @@
+/** Real partial opens exercise the memory readers, exact stored ranges, refusal/retry, and concurrent appends. */
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "bun:test";
+import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import {
+	appendDocumentId,
+	persistAppendClaim,
+	persistAppendMarker,
+} from "@oh-my-pi/pi-coding-agent/hindsight/append-entry";
+import {
+	FIRST_APPEND_PAST_KEPT_RESULTS,
+	MEMORY_TRANSCRIPT_RANGE_LIMIT,
+	memoryTranscriptReducer,
+	memoryTranscriptBodyDigest,
+	memoryTranscriptSettings,
+	memoryTranscriptWindow,
+	readMemoryTranscript,
+	type MemoryTranscriptState,
+} from "@oh-my-pi/pi-coding-agent/hindsight/memory-transcript";
+import { persistRetainedThrough, toCodes } from "@oh-my-pi/pi-coding-agent/hindsight/retain-entry";
+import type { HindsightConversationTracking } from "@oh-my-pi/pi-coding-agent/hindsight/state";
+import { loadMnemopiConfig } from "@oh-my-pi/pi-coding-agent/mnemopi/config";
+import {
+	loadMnemopi,
+	loadMnemopiCore,
+	MnemopiSessionState,
+	setMnemopiSessionState,
+} from "@oh-my-pi/pi-coding-agent/mnemopi/state";
+import type { AgentSession, AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { registerCarryRule } from "@oh-my-pi/pi-coding-agent/session/cold-entry-policy";
+import type { CompactionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
+import { SessionHistoryNotLoadedError } from "@oh-my-pi/pi-coding-agent/session/session-history-error";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import {
+	decodeReducerState,
+	encodeReducerState,
+	fullReadSessionReducer,
+	pastReducerBound,
+	readSessionReducer,
+	registerSessionReducer,
+} from "@oh-my-pi/pi-coding-agent/session/session-reducers";
+import { loadSessionReducers } from "@oh-my-pi/pi-coding-agent/session/session-reducer-loaders";
+import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import { isRecord, logger, TempDir } from "@oh-my-pi/pi-utils";
+import {
+	assistantMessage,
+	FakeBank,
+	Process,
+	retainScope,
+	startClock,
+	stopClock,
+	transcriptOf,
+} from "../hindsight-retain-harness";
+import {
+	installMemoryTranscript,
+	MEMORY_STORES,
+	memoryWindowStore,
+	type MemoryWindowStore,
+} from "../helpers/memory-window-store";
+import { entriesReader, recordTail } from "./reducer-readers";
+import { openAgentSession, openFullReference } from "./resume-tail-fixture";
+
+await Promise.all([loadMnemopi(), loadMnemopiCore()]);
+registerCarryRule("test.memory-window-padding", "none");
+
+type Engine = "hindsight-last-turn" | "hindsight-append" | "hindsight-full-session" | "mnemopi";
+type Mutation = "patch-u4" | "patch-u5" | "patch-u4-twice" | "prune-u4" | "forward-u5";
+const ENGINES: readonly Engine[] = ["hindsight-last-turn", "hindsight-append", "hindsight-full-session", "mnemopi"];
+const cleanup: Array<() => void | Promise<void>> = [];
+const TARGET = "__MEMORY_WINDOW_TARGET__";
+/** The text of the older of `patch-u4-twice`'s two patches of U4's content, which the newer one replaces. */
+const OLDER_U4_PATCH = "older U4 patch";
+const PROMPT = "question 6: use the earlier conversation";
+const admissions = { generated: 0, rejected: 0 };
+const requireAllStores = process.env.OMP_TEST_MEMORY_REQUIRE_ALL_STORES === "1";
+beforeAll(() => {
+	if (!requireAllStores) return;
+	const present = {
+		postgres: Boolean(process.env.OMP_TEST_SQL_POSTGRES_URL?.trim()),
+		mysql: Boolean(process.env.OMP_TEST_SQL_MYSQL_URL?.trim()),
+		redis: Boolean(process.env.OMP_TEST_REDIS_URL?.trim()),
+	};
+	console.log(`MEMORY_REQUIRED_STORES_POST_SCRUB ${JSON.stringify(present)}`);
+	if (!present.postgres || !present.mysql || !present.redis) {
+		throw new Error(
+			"All-store verification requires isolated OMP_TEST_SQL_POSTGRES_URL, OMP_TEST_SQL_MYSQL_URL and OMP_TEST_REDIS_URL in the test process after the runner scrub",
+		);
+	}
+});
+afterAll(() => {
+	console.log(`MEMORY_RANGE_ADMISSION ${JSON.stringify(admissions)}`);
+	expect(admissions.rejected).toBe(0);
+});
+
+function directory(): TempDir {
+	const dir = TempDir.createSync("@omp-real-memory-reader-");
+	cleanup.push(() => dir.remove());
+	return dir;
+}
+
+beforeEach(startClock);
+afterEach(async () => {
+	vi.restoreAllMocks();
+	for (const close of cleanup.splice(0).reverse()) await close();
+	resetSettingsForTest();
+	stopClock();
+});
+
+function settingsFor(engine: Engine): Record<string, unknown> {
+	return {
+		"memory.backend": engine === "mnemopi" ? "mnemopi" : "hindsight",
+		"hindsight.retainMode":
+			engine === "hindsight-full-session" ? "full-session" : engine === "hindsight-append" ? "append" : "last-turn",
+		"hindsight.retainEveryNTurns": 2,
+		"hindsight.retainOverlapTurns": 0,
+		"hindsight.recallContextTurns": 3,
+		"hindsight.recallMaxQueryChars": 100_000,
+		"mnemopi.recallContextTurns": 3,
+		"mnemopi.recallMaxQueryChars": 100_000,
+		"mnemopi.retainEveryNTurns": 2,
+	};
+}
+
+async function initSettings(engine: Engine): Promise<void> {
+	resetSettingsForTest();
+	await Settings.init({ agentDir: directory().path(), inMemory: true, overrides: settingsFor(engine) });
+}
+
+function question(turn: number): string {
+	return `question ${turn}: ${`stored-user-${turn} `.repeat(80)}`;
+}
+
+function turn(manager: SessionManager, number: number): { user: string; result: string; answer: string } {
+	const user = manager.appendMessage({ role: "user", content: question(number), timestamp: Date.now() });
+	manager.appendMessage(
+		assistantMessage(
+			[{ type: "toolCall", id: `read-${number}`, name: "read", arguments: { path: `file-${number}.txt` } }],
+			"toolUse",
+		),
+	);
+	const result = manager.appendMessage({
+		role: "toolResult",
+		toolCallId: `read-${number}`,
+		toolName: "read",
+		content: [{ type: "text", text: `tool result ${number}` }],
+		details: {},
+		isError: false,
+		timestamp: Date.now(),
+	});
+	const answer = manager.appendMessage(assistantMessage([{ type: "text", text: `answer ${number}` }], "stop"));
+	return { user, result, answer };
+}
+
+interface Fixture {
+	dir: TempDir;
+	file: string;
+	bytes: Uint8Array;
+	compaction: CompactionEntry;
+	turns: Array<{ user: string; result: string; answer: string }>;
+	seedText: string;
+	scope: string;
+}
+
+async function fixture(engine: Engine, mutation?: Mutation): Promise<Fixture> {
+	await initSettings(engine);
+	const dir = directory();
+	const storage = new FileSessionStorage();
+	let manager = SessionManager.create(dir.path(), dir.path(), storage, { suppressBreadcrumb: true });
+	manager.appendSessionInit({ systemPrompt: ["system"], task: "task", tools: ["read"] });
+	manager.appendModelChange("anthropic/claude-sonnet-4-6");
+	const scope = retainScope();
+	if (mutation && mutation !== "patch-u5") {
+		// A session's first write is whole, and a whole write folds each `entry_patch` into its target's line: this
+		// placeholder names no entry yet, so the record would be stored empty. On disk first, it is appended as is.
+		await manager.ensureOnDisk();
+		manager.appendCustomEntry(
+			mutation === "prune-u4" ? "tool_result_prune" : "entry_patch",
+			mutation === "prune-u4"
+				? { results: [{ entryId: TARGET, notice: "U4 result pruned before the cut", prunedAt: Date.now() }] }
+				: {
+						patches: [
+							{
+								entryId: TARGET,
+								message: {
+									content: [
+										{
+											type: "text",
+											text:
+												mutation === "forward-u5"
+													? "forward U5 target"
+													: mutation === "patch-u4-twice"
+														? OLDER_U4_PATCH
+														: "patched U4 target",
+										},
+									],
+								},
+							},
+						],
+					},
+		);
+	}
+	// These bytes precede every window. A range reader must skip them, including on SQL append-part stores.
+	for (let index = 0; index < 4; index++)
+		manager.appendCustomEntry("test.memory-window-padding", { value: "x".repeat(400_000) });
+	const turns: Fixture["turns"] = [];
+	let seedText = "";
+	for (let number = 1; number <= 5; number++) {
+		turns.push(turn(manager, number));
+		if (number === 4 && (mutation === "patch-u5" || mutation === "patch-u4-twice")) {
+			manager.appendCustomEntry("entry_patch", {
+				patches: [{ entryId: TARGET, message: { content: [{ type: "text", text: "patched U4 target" }] } }],
+			});
+		}
+		if (number !== 2) continue;
+		seedText = transcriptOf([
+			["user", question(1)],
+			["assistant", "answer 1"],
+			["user", question(2)],
+			["assistant", "answer 2"],
+		]);
+		if (engine === "hindsight-last-turn") persistRetainedThrough(manager, scope, turns[1]!.answer, Date.now());
+		if (engine === "hindsight-append") {
+			const document = appendDocumentId(manager.getSessionId(), scope);
+			const operation = crypto.randomUUID();
+			persistAppendClaim(manager, {
+				version: 1,
+				scopeCodes: toCodes(scope),
+				documentCodes: toCodes(document),
+				operationCodes: toCodes(operation),
+				lastEntryCodes: toCodes(turns[1]!.answer),
+				firstEntryCodes: toCodes(turns[0]!.user),
+				replace: false,
+				parts: [seedText],
+				sourceTime: Date.now(),
+				sessionIdCodes: toCodes(manager.getSessionId()),
+				metadata: {},
+				entities: [],
+			});
+			persistAppendMarker(manager, {
+				version: 1,
+				scopeCodes: toCodes(scope),
+				documentCodes: toCodes(document),
+				lastEntryCodes: toCodes(turns[1]!.answer),
+				lastOperationCodes: toCodes(operation),
+				openOperationCodes: [],
+				replaceNext: false,
+				refused: false,
+			});
+		}
+	}
+	await manager.flush();
+	const file = manager.getSessionFile();
+	if (!file) throw new Error("Expected the source session to be stored");
+	if (mutation) {
+		await manager.close();
+		const target =
+			mutation === "prune-u4" ? turns[3]!.result : mutation === "forward-u5" ? turns[4]!.user : turns[3]!.user;
+		const stored = await Bun.file(file).text();
+		await storage.writeText(file, stored.replaceAll(TARGET, target));
+		manager = await SessionManager.open(file, dir.path(), storage, { suppressBreadcrumb: true });
+		await manager.loadHistory();
+	}
+	const id = manager.appendCompaction("summary before turn five", undefined, turns[4]!.user, 100);
+	await manager.flush();
+	const compaction = manager.getEntry(id);
+	if (compaction?.type !== "compaction") throw new Error("Expected the source compaction");
+	const bytes = await Bun.file(file).bytes();
+	await manager.close();
+	if (mutation === undefined) {
+		admissions.generated++;
+		if (!compaction.resume) admissions.rejected++;
+	}
+	return {
+		dir,
+		file,
+		bytes,
+		compaction: JSON.parse(JSON.stringify(compaction)) as CompactionEntry,
+		turns,
+		seedText,
+		scope,
+	};
+}
+
+async function pair(
+	data: Pick<Fixture, "dir" | "file" | "bytes">,
+	store: MemoryWindowStore,
+): Promise<{ partial: SessionManager; full: SessionManager }> {
+	await installMemoryTranscript(store, data.bytes);
+	const partial = await SessionManager.open(store.target, undefined, store.storage, { suppressBreadcrumb: true });
+	cleanup.push(() => partial.close());
+	// The reference is a full open: every entry, no record, no bound. On memory storage it claims no session id, so it
+	// does not move the partial session's next write to a sibling, as a file-backed writer of the same id would.
+	const full = await openFullReference(data.file, data.dir.path(), await Bun.file(data.file).text());
+	cleanup.push(() => full.close());
+	expect(partial.isHistoryLoaded()).toBe(false);
+	return { partial, full };
+}
+
+async function newStore(kind: (typeof MEMORY_STORES)[number]): Promise<MemoryWindowStore> {
+	const store = await memoryWindowStore(kind.kind, kind.url);
+	cleanup.push(() => store.close());
+	return store;
+}
+
+/** The warning a memory operation's whole read logs where the record disagrees with the transcript: a defect. */
+const DISAGREEMENT = "Session memory window disagrees with transcript";
+/** What a memory operation's whole read logs at info where its window reached past the record's bound, as planned. */
+const PLANNED_WHOLE_READ = "Session memory window past the record's bound: planned whole read";
+
+/** The reasons of the memory-transcript whole reads that `calls`, a logger spy's, logged under `message`. */
+function memoryReadReasons(calls: readonly (readonly unknown[])[], message?: string): unknown[] {
+	return calls.flatMap(([logged, detail]) =>
+		(message === undefined || logged === message) && isRecord(detail) && detail.reducer === memoryTranscriptReducer.id
+			? [detail.reason]
+			: [],
+	);
+}
+
+/** The record/transcript disagreements `calls`, a `logger.warn` spy's, logged: defects only. */
+function defectCount(calls: readonly (readonly unknown[])[]): number {
+	return memoryReadReasons(calls, DISAGREEMENT).length;
+}
+
+interface MnemopiProcess {
+	state: MnemopiSessionState;
+	start(): Promise<void>;
+	end(): Promise<void>;
+}
+
+function mnemopi(manager: SessionManager): MnemopiProcess {
+	const dir = directory();
+	const settings = Settings.isolated({
+		...settingsFor("mnemopi"),
+		"mnemopi.scoping": "global",
+		"mnemopi.dbPath": dir.join("memory.db"),
+		"mnemopi.noEmbeddings": true,
+		"mnemopi.llmMode": "none",
+	});
+	const listeners = new Set<(event: AgentSessionEvent) => void>();
+	const session = {
+		sessionId: manager.getSessionId(),
+		settings,
+		sessionManager: manager,
+		modelRegistry: { getApiKeyForProvider: async () => undefined, resolver: () => async () => undefined },
+		getXdevToolEntries: () => [],
+		getHindsightSessionState: () => undefined,
+		emitNotice: () => {},
+		subscribe: (listener: (event: AgentSessionEvent) => void) => {
+			listeners.add(listener);
+			return () => listeners.delete(listener);
+		},
+		refreshBaseSystemPrompt: async () => {},
+		isDisposed: false,
+		addDisposer: () => {},
+	} as unknown as AgentSession;
+	const state = new MnemopiSessionState({
+		sessionId: manager.getSessionId(),
+		config: loadMnemopiConfig(settings, dir.path()),
+		session,
+		lastRetainedTurn: 2,
+	});
+	setMnemopiSessionState(session, state);
+	const started = vi.spyOn(state, "maybeRecallOnAgentStart");
+	const ended = vi.spyOn(state, "maybeRetainOnAgentEnd");
+	state.attachSessionListeners();
+	cleanup.push(() => state.dispose({ consolidate: false }));
+	return {
+		state,
+		start: async () => {
+			const index = started.mock.calls.length;
+			for (const listener of listeners) listener({ type: "agent_start" });
+			const call = started.mock.results[index];
+			if (!call || call.type !== "return") throw new Error("Expected the agent-start listener to start a recall");
+			// The production listener handles and reports the rejection before this observer settles.
+			await call.value.catch(() => {});
+		},
+		end: async () => {
+			const index = ended.mock.calls.length;
+			for (const listener of listeners) listener({ type: "agent_end", messages: [] });
+			const call = ended.mock.results[index];
+			if (!call || call.type !== "return") throw new Error("Expected the agent-end listener to start retention");
+			await call.value.catch(() => {});
+		},
+	};
+}
+
+async function reader(engine: Engine, manager: SessionManager, data: Fixture) {
+	if (engine === "mnemopi") {
+		const binding = mnemopi(manager);
+		const { state } = binding;
+		const query = vi.spyOn(state, "collectScopedRecallResults");
+		const retain = vi.spyOn(state, "rememberInScope");
+		return {
+			state,
+			recall: (prompt: string) => state.beforeAgentStartPrompt(prompt),
+			retain: () => binding.end(),
+			position: () => state.lastRetainedTurn,
+			force: () => state.forceRetainCurrentSession({ extract: false }),
+			queries: () => query.mock.calls.map(([text]) => text),
+			transcripts: () =>
+				retain.mock.calls
+					.filter(([, options]) => options?.source === "coding-agent-transcript")
+					.map(([text]) => (typeof text === "string" ? text : text.content)),
+		};
+	}
+	return hindsightReader(engine, manager, data);
+}
+
+/** The Hindsight state of `engine`'s retain mode over `manager` ({@link reader}), with the bank it retains to. */
+function hindsightReader(engine: Exclude<Engine, "mnemopi">, manager: SessionManager, data: Fixture) {
+	const bank = new FakeBank();
+	if (engine === "hindsight-append")
+		bank.documents.set(appendDocumentId(manager.getSessionId(), data.scope), data.seedText);
+	// The harness config leaves recall off; these readers recall on the first turn, as `hindsight.autoRecall` does.
+	const process = new Process(manager, bank, {
+		autoRecall: true,
+		retainMode: engine.slice("hindsight-".length) as "last-turn" | "append" | "full-session",
+		retainEveryNTurns: 2,
+		retainOverlapTurns: 0,
+		recallContextTurns: 3,
+		recallMaxQueryChars: 100_000,
+	});
+	process.state.lastRetainedTurn = 2;
+	const query = vi.spyOn(bank, "recall");
+	cleanup.push(() => process.state.dispose());
+	return {
+		state: process.state,
+		bank,
+		recall: (prompt: string) => process.state.beforeAgentStartPrompt(prompt),
+		retain: () => process.state.maybeRetainOnAgentEnd(),
+		position: () => process.state.lastRetainedTurn,
+		force: () => process.state.forceRetainCurrentSession(),
+		queries: () => query.mock.calls.map(([, text]) => text),
+		transcripts: () => bank.retains.map(request => request.transcript),
+	};
+}
+
+/**
+ * The global settings of the reused-call session: append mode, a first append's 2 turns, no overlap, and a recall
+ * query of 4 turns, which makes the record keep 2 turns before the first-append reach.
+ */
+const REUSED_CALL_SETTINGS = {
+	...settingsFor("hindsight-append"),
+	"hindsight.recallContextTurns": 4,
+	"mnemopi.recallContextTurns": 4,
+};
+
+interface ReusedCallFixture extends Pick<Fixture, "dir" | "file" | "bytes" | "compaction"> {
+	/** Turn 1's result of `call-a`, which names `out-a.ts`. */
+	resultA: string;
+	/** Turn 2's result of `call-b`, which names `out-b.ts`. */
+	resultB: string;
+}
+
+/**
+ * Seven turns under {@link REUSED_CALL_SETTINGS}, with no retain yet, and a compaction that keeps turn 7 on. Turns 1
+ * and 2 each `write` a file, under the call ids `call-a` and `call-b`, whose results name `out-a.ts` and `out-b.ts`.
+ * Turn 4 calls `call-b` again and turn 6 calls `call-a` again, neither with a result, as an interrupted call leaves
+ * it, so a whole read gives each of them its call's earlier result. The record keeps turns 3 on, and its first-append
+ * reach is turn 5: it keeps `call-a`'s result, which turn 6 names at the reach or after it, and drops `call-b`'s, which
+ * only turn 4, before the reach, names.
+ */
+async function reusedCallFixture(): Promise<ReusedCallFixture> {
+	resetSettingsForTest();
+	await Settings.init({ agentDir: directory().path(), inMemory: true, overrides: REUSED_CALL_SETTINGS });
+	const dir = directory();
+	const storage = new FileSessionStorage();
+	const manager = SessionManager.create(dir.path(), dir.path(), storage, { suppressBreadcrumb: true });
+	manager.appendSessionInit({ systemPrompt: ["system"], task: "task", tools: ["read", "write"] });
+	manager.appendModelChange("anthropic/claude-sonnet-4-6");
+	// These bytes precede every window: a whole read reads them, a range read never does.
+	for (let index = 0; index < 4; index++)
+		manager.appendCustomEntry("test.memory-window-padding", { value: "x".repeat(400_000) });
+	/**
+	 * Turn `number`: its question and a `write` of `target` under `callId`; with `resolvedPath`, the call's result,
+	 * which names that file, and the answer; without it neither, as an interrupted call leaves it. The result's id.
+	 */
+	const writeTurn = (number: number, callId: string, target: string, resolvedPath?: string) => {
+		manager.appendMessage({ role: "user", content: question(number), timestamp: Date.now() });
+		manager.appendMessage(
+			assistantMessage([{ type: "toolCall", id: callId, name: "write", arguments: { path: target } }], "toolUse"),
+		);
+		if (resolvedPath === undefined) return undefined;
+		const result = manager.appendMessage({
+			role: "toolResult",
+			toolCallId: callId,
+			toolName: "write",
+			content: [{ type: "text", text: "written" }],
+			details: { resolvedPath },
+			isError: false,
+			timestamp: Date.now(),
+		});
+		manager.appendMessage(assistantMessage([{ type: "text", text: `answer ${number}` }], "stop"));
+		return result;
+	};
+	const resultA = writeTurn(1, "call-a", "/work/first-a.ts", "/work/out-a.ts")!;
+	const resultB = writeTurn(2, "call-b", "/work/first-b.ts", "/work/out-b.ts")!;
+	turn(manager, 3);
+	writeTurn(4, "call-b", "/work/again-b.ts");
+	turn(manager, 5);
+	writeTurn(6, "call-a", "/work/again-a.ts");
+	const kept = turn(manager, 7);
+	await manager.flush();
+	const id = manager.appendCompaction("summary before turn seven", undefined, kept.user, 100);
+	await manager.flush();
+	const compaction = manager.getEntry(id);
+	const file = manager.getSessionFile();
+	if (compaction?.type !== "compaction" || !file) throw new Error("Expected the reused-call session");
+	const bytes = await Bun.file(file).bytes();
+	await manager.close();
+	return {
+		dir,
+		file,
+		bytes,
+		compaction: JSON.parse(JSON.stringify(compaction)) as CompactionEntry,
+		resultA,
+		resultB,
+	};
+}
+
+/** A Hindsight `append` state over `manager` that retains to bank `bankId`, a scope no record names, every `everyNTurns` turns. */
+function appendProcess(manager: SessionManager, bankId: string, everyNTurns: number) {
+	const bank = new FakeBank();
+	const omp = new Process(
+		manager,
+		bank,
+		{
+			retainMode: "append",
+			retainEveryNTurns: everyNTurns,
+			retainOverlapTurns: 0,
+			recallContextTurns: 4,
+			recallMaxQueryChars: 100_000,
+		},
+		{ bankId },
+	);
+	cleanup.push(() => omp.state.dispose());
+	return {
+		retain: () => omp.state.maybeRetainOnAgentEnd(),
+		transcripts: () => bank.retains.map(request => request.transcript),
+	};
+}
+
+/** The memory operations' whole reads since `before` ({@link SessionManager.historyFallbacks}), by reason. */
+function fallbacksSince(before: Readonly<Record<string, number>>): Record<string, number> {
+	const since: Record<string, number> = {};
+	for (const [reason, count] of Object.entries(SessionManager.historyFallbacks)) {
+		if (count !== (before[reason] ?? 0)) since[reason] = count - (before[reason] ?? 0);
+	}
+	return since;
+}
+
+for (const kind of MEMORY_STORES) {
+	const available = kind.kind === "file" || kind.kind === "sqlite" || kind.url !== undefined;
+	// Redis refreshes on read, so it resumes by a whole read and has no range read ("Resume from the newest
+	// compaction" in docs/session.md). The partial-open, byte-count and pre-cut patch cases run on the other stores.
+	if (kind.kind === "redis") {
+		describe.skipIf(!available && !requireAllStores)(`${kind.kind}: memory readers after a whole open`, () => {
+			for (const engine of ENGINES) {
+				it(`${engine} opens whole despite a usable record and answers as the full open does, with no range read`, async () => {
+					const data = await fixture(engine);
+					expect(data.compaction.resume).toBeDefined();
+					const store = await newStore(kind);
+					await installMemoryTranscript(store, data.bytes);
+					const opened = await SessionManager.open(store.target, undefined, store.storage, {
+						suppressBreadcrumb: true,
+					});
+					cleanup.push(() => opened.close());
+					expect(opened.isHistoryLoaded()).toBe(true);
+					// No backend range read, so indexed storage exposes none: no memory window can read a range.
+					expect(store.storage.readBytesRange).toBeUndefined();
+					const actual = await reader(engine, opened, data);
+					const full = await openFullReference(data.file, data.dir.path(), data.bytes);
+					cleanup.push(() => full.close());
+					const reference = await reader(engine, full, data);
+					await reference.recall(PROMPT);
+					await reference.retain();
+					await actual.recall(PROMPT);
+					await actual.retain();
+					expect(actual.queries()).toEqual(reference.queries());
+					expect(actual.queries().join("\n")).toContain("question 4:");
+					expect(actual.transcripts()).toEqual(reference.transcripts());
+					expect(actual.transcripts().join("\n")).toContain("answer 5");
+					expect(actual.position()).toBe(reference.position());
+				});
+			}
+		});
+		continue;
+	}
+	describe.skipIf(!available && !requireAllStores)(`${kind.kind}: memory readers after a real partial open`, () => {
+		for (const engine of ENGINES) {
+			it(`${engine} recalls the full open's older messages and preserves the open's own reads`, async () => {
+				const data = await fixture(engine);
+				expect(data.compaction.resume).toBeDefined();
+				const store = await newStore(kind);
+				await installMemoryTranscript(store, data.bytes);
+				store.counter.start();
+				const baseline = await SessionManager.open(store.target, undefined, store.storage, {
+					suppressBreadcrumb: true,
+				});
+				const baselineReads = store.counter.stop();
+				expect(baseline.isHistoryLoaded()).toBe(false);
+				await baseline.close();
+				store.counter.start();
+				const partial = await SessionManager.open(store.target, undefined, store.storage, {
+					suppressBreadcrumb: true,
+				});
+				cleanup.push(() => partial.close());
+				const actual = await reader(engine, partial, data);
+				expect(store.counter.stop()).toEqual(baselineReads);
+				const full = await openFullReference(data.file, data.dir.path(), data.bytes);
+				cleanup.push(() => full.close());
+				const reference = await reader(engine, full, data);
+				await reference.recall(PROMPT);
+				const ranges = vi.spyOn(store.storage, "readBytesRange");
+				const load = vi.spyOn(partial, "loadHistory");
+				const chunks = vi.spyOn(store.storage, "readChunks");
+				const warn = vi.spyOn(logger, "warn");
+				store.counter.start(true);
+				await actual.recall(PROMPT);
+				const reads = store.counter.stop();
+				expect(actual.queries()).toEqual(reference.queries());
+				expect(actual.queries().join("\n")).toContain("question 4:");
+				expect(actual.queries().join("\n")).toContain("answer 5");
+				const requested = ranges.mock.calls.map(([, , bytes]) => bytes);
+				expect(requested.length).toBeGreaterThan(0);
+				expect(reads.perCallBytes).toEqual(requested);
+				expect(reads.bytes).toBe(requested.reduce((sum, bytes) => sum + bytes, 0));
+				expect(reads.bytes).toBeLessThanOrEqual(MEMORY_TRANSCRIPT_RANGE_LIMIT);
+				expect(reads.bytes).toBeLessThan(data.bytes.byteLength);
+				expect(chunks).not.toHaveBeenCalled();
+				expect(load).not.toHaveBeenCalled();
+				expect(defectCount(warn.mock.calls)).toBe(0);
+				expect(partial.isHistoryLoaded()).toBe(false);
+			});
+		}
+
+		for (const engine of ["hindsight-last-turn", "hindsight-append", "mnemopi"] as const) {
+			it(`${engine} retains the full open's window and user-turn cadence without loading history`, async () => {
+				const data = await fixture(engine);
+				const store = await newStore(kind);
+				const { partial, full } = await pair(data, store);
+				const actual = await reader(engine, partial, data);
+				const reference = await reader(engine, full, data);
+				await reference.retain();
+				const load = vi.spyOn(partial, "loadHistory");
+				const warn = vi.spyOn(logger, "warn");
+				const ranges = vi.spyOn(store.storage, "readBytesRange");
+				const fallbacks = { ...SessionManager.historyFallbacks };
+				store.counter.start(true);
+				await actual.retain();
+				const reads = store.counter.stop();
+				expect(actual.transcripts()).toEqual(reference.transcripts());
+				expect(actual.transcripts().join("\n")).toContain("question 3:");
+				expect(actual.transcripts().join("\n")).toContain("answer 5");
+				expect(actual.position()).toBe(5);
+				expect(reads.perCallBytes).toEqual(ranges.mock.calls.map(([, , bytes]) => bytes));
+				expect(reads.bytes).toBeLessThan(data.bytes.byteLength);
+				expect(load).not.toHaveBeenCalled();
+				expect(defectCount(warn.mock.calls)).toBe(0);
+				expect(fallbacksSince(fallbacks)).toEqual({});
+				expect(partial.isHistoryLoaded()).toBe(false);
+			});
+		}
+
+		it("Mnemopi's unawaited agent-start recall keeps its captured answer while a turn appends", async () => {
+			const data = await fixture("mnemopi");
+			const store = await newStore(kind);
+			const { partial, full } = await pair(data, store);
+			const actual = mnemopi(partial);
+			const reference = mnemopi(full);
+			const expectedQuery = vi.spyOn(reference.state, "collectScopedRecallResults");
+			await reference.start();
+			const query = vi.spyOn(actual.state, "collectScopedRecallResults");
+			const arrived = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			const original = store.storage.readBytesRange!.bind(store.storage);
+			let held = false;
+			vi.spyOn(store.storage, "readBytesRange").mockImplementation(async (file, start, bytes) => {
+				if (!held) {
+					held = true;
+					arrived.resolve();
+					await release.promise;
+				}
+				return original(file, start, bytes);
+			});
+			const load = vi.spyOn(partial, "loadHistory");
+			const chunks = vi.spyOn(store.storage, "readChunks");
+			const warn = vi.spyOn(logger, "warn");
+			const pending = actual.start();
+			try {
+				expect(await Promise.race([arrived.promise.then(() => "reading"), pending.then(() => "settled")])).toBe(
+					"reading",
+				);
+				turn(partial, 6);
+				await partial.flush();
+			} finally {
+				release.resolve();
+				await pending;
+			}
+			expect(query.mock.calls.map(([text]) => text)).toEqual(expectedQuery.mock.calls.map(([text]) => text));
+			expect(query.mock.calls[0]?.[0]).toContain("question 3:");
+			expect(query.mock.calls[0]?.[0]).not.toContain("question 6:");
+			expect(partial.readReducer(memoryTranscriptReducer, {}).userTurns).toBe(6);
+			expect(load).not.toHaveBeenCalled();
+			expect(chunks).not.toHaveBeenCalled();
+			expect(defectCount(warn.mock.calls)).toBe(0);
+			expect(partial.isHistoryLoaded()).toBe(false);
+		});
+
+		for (const engine of ["hindsight-last-turn", "hindsight-append", "mnemopi"] as const) {
+			it(`${engine} forced retain reads the same older suffix as a full open`, async () => {
+				const data = await fixture(engine);
+				const store = await newStore(kind);
+				const { partial, full } = await pair(data, store);
+				const actual = await reader(engine, partial, data);
+				const reference = await reader(engine, full, data);
+				const load = vi.spyOn(partial, "loadHistory");
+				const warn = vi.spyOn(logger, "warn");
+				await reference.force();
+				const fallbacks = { ...SessionManager.historyFallbacks };
+				await actual.force();
+				expect(actual.transcripts()).toEqual(reference.transcripts());
+				expect(actual.transcripts().join("\n")).toContain("question 3:");
+				expect(actual.position()).toBe(5);
+				expect(load).not.toHaveBeenCalled();
+				expect(defectCount(warn.mock.calls)).toBe(0);
+				expect(fallbacksSince(fallbacks)).toEqual({});
+				expect(partial.isHistoryLoaded()).toBe(false);
+			});
+		}
+
+		for (const mutation of ["patch-u4", "patch-u5", "prune-u4"] as const) {
+			it(`${mutation} replays a genuine pre-cut mutation in exact separate ranges, as a full open does`, async () => {
+				const data = await fixture("hindsight-append", mutation);
+				expect(data.compaction.resume).toBeDefined();
+				const store = await newStore(kind);
+				const { partial, full } = await pair(data, store);
+				const query = {
+					scope: data.scope,
+					append: {
+						everyNTurns: 2,
+						options: { cwd: data.dir.path(), excludePatterns: [], editMode: "replace" as never },
+					},
+					documentId: appendDocumentId(partial.getSessionId(), data.scope),
+				};
+				const expected = fullReadSessionReducer(
+					memoryTranscriptReducer,
+					full.getEntries(),
+					full.getBranch(),
+					Date.now(),
+					query,
+				);
+				const warn = vi.spyOn(logger, "warn");
+				const ranges = vi.spyOn(store.storage, "readBytesRange");
+				const chunks = vi.spyOn(store.storage, "readChunks");
+				store.counter.start(true);
+				const answer = await readMemoryTranscript(partial, query);
+				const reads = store.counter.stop();
+				expect(answer.appendWindow).toEqual(expected.appendWindow);
+				if (mutation === "prune-u4") {
+					const result = full.getEntry(data.turns[3]!.result);
+					if (!result) throw new Error("Expected the independently loaded pruned result");
+					expect(JSON.stringify(result)).toContain("U4 result pruned before the cut");
+					const state = decodeReducerState(
+						data.compaction.resume!.reducers,
+						memoryTranscriptReducer.id,
+					) as MemoryTranscriptState;
+					expect(state.items[result.id]?.digest).toBe(memoryTranscriptBodyDigest(result));
+				} else {
+					const named = answer.appendWindow!.find(entry => entry.entryId === data.turns[3]!.user);
+					expect(JSON.stringify(named)).toContain("patched U4 target");
+				}
+				if (mutation === "patch-u5") {
+					// The patch's line follows the window's last line, so one exact read covers both, with no gap byte.
+					const state = decodeReducerState(
+						data.compaction.resume!.reducers,
+						memoryTranscriptReducer.id,
+					) as MemoryTranscriptState;
+					const first = state.journal.findIndex(entry => entry.id === data.turns[2]!.user);
+					const last = state.journal.findIndex(entry => entry.id === data.turns[3]!.answer);
+					const patch = state.mutations.find(item => item.targets.includes(data.turns[3]!.user));
+					if (first === -1 || last === -1 || !patch) throw new Error("Expected the record's window and patch");
+					const ids = [...state.journal.slice(first, last + 1).map(entry => entry.id), patch.id];
+					const stored = ids.reduce((sum, id) => sum + state.items[id]!.line!.bytes, 0);
+					expect(ranges.mock.calls.map(([, , requested]) => requested)).toEqual([stored]);
+				} else {
+					expect(ranges.mock.calls.length).toBeGreaterThanOrEqual(2);
+				}
+				expect(reads.perCallBytes).toEqual(ranges.mock.calls.map(([, , bytes]) => bytes));
+				expect(reads.bytes).toBeLessThan(100_000);
+				expect(chunks).not.toHaveBeenCalled();
+				expect(defectCount(warn.mock.calls)).toBe(0);
+			});
+		}
+
+		it("patch-u4-twice applies two pre-cut patches of one field in file order, as a full open does", async () => {
+			const data = await fixture("hindsight-append", "patch-u4-twice");
+			expect(data.compaction.resume).toBeDefined();
+			const target = data.turns[3]!.user;
+			const state = decodeReducerState(
+				data.compaction.resume!.reducers,
+				memoryTranscriptReducer.id,
+			) as MemoryTranscriptState;
+			// Both patches set U4's content before the cut, and the record keeps both, the older first.
+			const patches = state.mutations.filter(item => item.targets.includes(target));
+			expect(patches).toHaveLength(2);
+			expect(state.items[patches[0]!.id]!.line!.start).toBeLessThan(state.items[patches[1]!.id]!.line!.start);
+			const store = await newStore(kind);
+			const { partial, full } = await pair(data, store);
+			// A full open applies the records in file order: the newer patch's content stands.
+			expect(JSON.stringify(full.getEntry(target))).toContain("patched U4 target");
+			expect(JSON.stringify(full.getEntry(target))).not.toContain(OLDER_U4_PATCH);
+			const query = {
+				scope: data.scope,
+				append: {
+					everyNTurns: 2,
+					options: { cwd: data.dir.path(), excludePatterns: [], editMode: "replace" as never },
+				},
+				documentId: appendDocumentId(partial.getSessionId(), data.scope),
+			};
+			const expected = fullReadSessionReducer(
+				memoryTranscriptReducer,
+				full.getEntries(),
+				full.getBranch(),
+				Date.now(),
+				query,
+			);
+			const warn = vi.spyOn(logger, "warn");
+			const ranges = vi.spyOn(store.storage, "readBytesRange");
+			const chunks = vi.spyOn(store.storage, "readChunks");
+			store.counter.start(true);
+			const answer = await readMemoryTranscript(partial, query);
+			const reads = store.counter.stop();
+			// The window reader answers from its own ranges only with the patches applied in file order: in another order
+			// U4's body disagrees with the record's digest, which reports a defect and answers from a full read.
+			expect(defectCount(warn.mock.calls)).toBe(0);
+			expect(chunks).not.toHaveBeenCalled();
+			expect(answer.appendWindow).toEqual(expected.appendWindow);
+			const named = answer.appendWindow!.find(entry => entry.entryId === target);
+			expect(JSON.stringify(named)).toContain("patched U4 target");
+			expect(JSON.stringify(named)).not.toContain(OLDER_U4_PATCH);
+			expect(ranges.mock.calls.length).toBeGreaterThanOrEqual(2);
+			expect(reads.perCallBytes).toEqual(ranges.mock.calls.map(([, , bytes]) => bytes));
+			expect(reads.bytes).toBeLessThan(100_000);
+		});
+
+		it("full-session Hindsight reads the prefix once into its own cache, then extends it without splicing manager history", async () => {
+			const data = await fixture("hindsight-full-session");
+			const store = await newStore(kind);
+			const { partial, full } = await pair(data, store);
+			const actual = await reader("hindsight-full-session", partial, data);
+			const reference = await reader("hindsight-full-session", full, data);
+			const chunks = vi.spyOn(store.storage, "readChunks");
+			const ranges = vi.spyOn(store.storage, "readBytesRange");
+			const load = vi.spyOn(partial, "loadHistory");
+			await reference.retain();
+			await actual.retain();
+			expect(actual.transcripts()).toEqual(reference.transcripts());
+			expect(actual.transcripts()[0]).toContain("question 1:");
+			expect(chunks.mock.calls.filter(([, from, view]) => from === 0 && view === "stored")).toHaveLength(1);
+			chunks.mockClear();
+			ranges.mockClear();
+			for (const number of [6, 7]) {
+				turn(partial, number);
+				turn(full, number);
+			}
+			await reference.retain();
+			await actual.retain();
+			expect(actual.transcripts()).toEqual(reference.transcripts());
+			expect(actual.transcripts()[1]).toContain("question 1:");
+			expect(actual.transcripts()[1]).toContain("answer 7");
+			expect(chunks).not.toHaveBeenCalled();
+			expect(ranges).not.toHaveBeenCalled();
+			expect(load).not.toHaveBeenCalled();
+			expect(partial.isHistoryLoaded()).toBe(false);
+		});
+
+		it("full-session Hindsight extends its cache across a compaction written between two retains, reading no byte before the cut", async () => {
+			const data = await fixture("hindsight-full-session");
+			const store = await newStore(kind);
+			const { partial, full } = await pair(data, store);
+			const actual = await reader("hindsight-full-session", partial, data);
+			const reference = await reader("hindsight-full-session", full, data);
+			await reference.retain();
+			await actual.retain();
+			expect(actual.transcripts()).toEqual(reference.transcripts());
+			turn(partial, 6);
+			turn(full, 6);
+			const seven = { partial: turn(partial, 7), full: turn(full, 7) };
+			await partial.flush();
+			await full.flush();
+			// A compaction in this process keeps from turn 7, as an auto-compaction does: its cut moves past the entry the
+			// first retain's cache covers through, and past turn 6, which no retain sent yet.
+			const compaction = partial.appendCompaction("summary before turn seven", undefined, seven.partial.user, 100);
+			full.appendCompaction("summary before turn seven", undefined, seven.full.user, 100);
+			await partial.flush();
+			await full.flush();
+			const written = partial.getEntry(compaction);
+			expect(written?.type === "compaction" ? written.resume?.cutEntryId : undefined).toBe(seven.partial.user);
+			turn(partial, 8);
+			turn(full, 8);
+			await partial.flush();
+			await full.flush();
+			const chunks = vi.spyOn(store.storage, "readChunks");
+			const ranges = vi.spyOn(store.storage, "readBytesRange");
+			const load = vi.spyOn(partial, "loadHistory");
+			await reference.retain();
+			await actual.retain();
+			expect(actual.transcripts()).toHaveLength(2);
+			expect(actual.transcripts()).toEqual(reference.transcripts());
+			expect(actual.transcripts()[1]).toContain("question 1:");
+			expect(actual.transcripts()[1]).toContain("answer 6");
+			expect(actual.transcripts()[1]).toContain("answer 8");
+			// Only the first retain after a partial resume reads the whole transcript; a later one extends that cache
+			// from the entries the manager holds, and reads no stored byte before the cut.
+			expect(chunks).not.toHaveBeenCalled();
+			expect(ranges).not.toHaveBeenCalled();
+			expect(load).not.toHaveBeenCalled();
+			expect(partial.isHistoryLoaded()).toBe(false);
+		});
+
+		for (const patched of ["answer", "result"] as const) {
+			it(`full-session Hindsight sends the full open's transcript after a covered ${patched} is patched before a same-process compaction`, async () => {
+				const data = await fixture("hindsight-full-session");
+				const store = await newStore(kind);
+				const { partial, full } = await pair(data, store);
+				const actual = await reader("hindsight-full-session", partial, data);
+				const reference = await reader("hindsight-full-session", full, data);
+				await reference.retain();
+				await actual.retain();
+				expect(actual.transcripts()).toEqual(reference.transcripts());
+				expect(actual.transcripts()[0]).toContain("answer 5");
+				const patchedText = `patched covered ${patched} before compaction`;
+				for (const manager of [partial, full]) {
+					await manager.patchEntries([
+						{ entryId: data.turns[4]![patched], message: { content: [{ type: "text", text: patchedText }] } },
+					]);
+				}
+				turn(partial, 6);
+				turn(full, 6);
+				const seven = { partial: turn(partial, 7), full: turn(full, 7) };
+				await partial.flush();
+				await full.flush();
+				// The cut passes both the patched message and the last entry the first retain covered.
+				const compaction = partial.appendCompaction(
+					"summary before turn seven",
+					undefined,
+					seven.partial.user,
+					100,
+				);
+				full.appendCompaction("summary before turn seven", undefined, seven.full.user, 100);
+				await partial.flush();
+				await full.flush();
+				const written = partial.getEntry(compaction);
+				expect(written?.type === "compaction" ? written.resume?.cutEntryId : undefined).toBe(seven.partial.user);
+				turn(partial, 8);
+				turn(full, 8);
+				await partial.flush();
+				await full.flush();
+				const chunks = vi.spyOn(store.storage, "readChunks");
+				const ranges = vi.spyOn(store.storage, "readBytesRange");
+				const load = vi.spyOn(partial, "loadHistory");
+				await reference.retain();
+				await actual.retain();
+				expect(actual.transcripts()).toHaveLength(2);
+				expect(actual.transcripts()).toEqual(reference.transcripts());
+				expect(actual.transcripts()[1]).toContain("question 1:");
+				expect(actual.transcripts()[1]).toContain("answer 8");
+				if (patched === "answer") {
+					expect(actual.transcripts()[1]).toContain(patchedText);
+					expect(actual.transcripts()[1]).not.toContain("answer 5");
+					// The changed covered text requires the existing operation-local full read, not stale cache reuse.
+					expect(chunks.mock.calls.filter(([, from, view]) => from === 0 && view === "stored")).toHaveLength(1);
+				} else {
+					// Tool-result text is not retained in full-session mode: its body revision leaves this cache valid.
+					expect(actual.transcripts()[1]).toContain("answer 5");
+					expect(actual.transcripts()[1]).not.toContain(patchedText);
+					expect(chunks).not.toHaveBeenCalled();
+				}
+				expect(ranges).not.toHaveBeenCalled();
+				expect(load).not.toHaveBeenCalled();
+				expect(partial.isHistoryLoaded()).toBe(false);
+			});
+		}
+
+		it("full-session Hindsight's first forced retain sends the full open's whole transcript from one read, then a forced retain extends that cache with no stored read", async () => {
+			const data = await fixture("hindsight-full-session");
+			const store = await newStore(kind);
+			const { partial, full } = await pair(data, store);
+			const actual = await reader("hindsight-full-session", partial, data);
+			const reference = await reader("hindsight-full-session", full, data);
+			const chunks = vi.spyOn(store.storage, "readChunks");
+			const load = vi.spyOn(partial, "loadHistory");
+			const warn = vi.spyOn(logger, "warn");
+			await reference.force();
+			await actual.force();
+			expect(actual.transcripts()).toEqual(reference.transcripts());
+			expect(actual.transcripts()[0]).toContain("question 1:");
+			expect(actual.transcripts()[0]).toContain("answer 5");
+			expect(actual.position()).toBe(5);
+			expect(chunks.mock.calls.filter(([, from, view]) => from === 0 && view === "stored")).toHaveLength(1);
+			chunks.mockClear();
+			const ranges = vi.spyOn(store.storage, "readBytesRange");
+			turn(partial, 6);
+			turn(full, 6);
+			// `/memory enqueue` sends the whole document again: the cache it built, then the turn after it.
+			await reference.force();
+			await actual.force();
+			expect(actual.transcripts()).toEqual(reference.transcripts());
+			expect(actual.transcripts()[1]).toContain("question 1:");
+			expect(actual.transcripts()[1]).toContain("answer 6");
+			expect(actual.position()).toBe(6);
+			expect(chunks).not.toHaveBeenCalled();
+			expect(ranges).not.toHaveBeenCalled();
+			expect(load).not.toHaveBeenCalled();
+			expect(defectCount(warn.mock.calls)).toBe(0);
+			expect(partial.isHistoryLoaded()).toBe(false);
+		});
+
+		it("omits a record whose pre-cut patch names a post-cut target, instead of admitting an incorrect range plan", async () => {
+			const data = await fixture("hindsight-append", "forward-u5");
+			expect(data.compaction.resume).toBeUndefined();
+			const store = await newStore(kind);
+			await installMemoryTranscript(store, data.bytes);
+			const opened = await SessionManager.open(store.target, undefined, store.storage, { suppressBreadcrumb: true });
+			cleanup.push(() => opened.close());
+			expect(opened.isHistoryLoaded()).toBe(true);
+			const answer = await readMemoryTranscript(opened, { recallTurns: 3 });
+			expect(
+				answer.recallMessages!.find(message => message.role === "user" && message.content === "forward U5 target"),
+			).toBeDefined();
+		});
+
+		it("a new scope's first append after the trim reads the kept result by its range, with no whole read, and answers as a full open does", async () => {
+			const data = await reusedCallFixture();
+			expect(data.compaction.resume).toBeDefined();
+			const store = await newStore(kind);
+			const { partial, full } = await pair(data, store);
+			// Another bank: a scope no record names, whose first append reads the last 2 turns, from turn 6.
+			const actual = appendProcess(partial, "bank-b", 2);
+			const reference = appendProcess(full, "bank-b", 2);
+			await reference.retain();
+			const fallbacks = { ...SessionManager.historyFallbacks };
+			const warn = vi.spyOn(logger, "warn");
+			const ranges = vi.spyOn(store.storage, "readBytesRange");
+			const chunks = vi.spyOn(store.storage, "readChunks");
+			const load = vi.spyOn(partial, "loadHistory");
+			await actual.retain();
+			expect(actual.transcripts()).toHaveLength(1);
+			expect(actual.transcripts()).toEqual(reference.transcripts());
+			// Turn 6's call takes its result from turn 1, as a whole read gives it.
+			expect(actual.transcripts()[0]).toContain("out-a.ts");
+			// No whole read: the exact ranges of the window's older entries and of the kept result, and nothing else.
+			expect(chunks).not.toHaveBeenCalled();
+			expect(load).not.toHaveBeenCalled();
+			expect(defectCount(warn.mock.calls)).toBe(0);
+			expect(fallbacksSince(fallbacks)).toEqual({});
+			expect(ranges.mock.calls.reduce((sum, [, , bytes]) => sum + bytes, 0)).toBeLessThan(100_000);
+			expect(partial.isHistoryLoaded()).toBe(false);
+			// The trim kept the result turn 6 names at the reach, and the window read it by its own range; it dropped the
+			// result that only turn 4, before the reach, names.
+			const state = decodeReducerState(
+				data.compaction.resume!.reducers,
+				memoryTranscriptReducer.id,
+			) as MemoryTranscriptState;
+			expect(state.toolResultsKept).toBeDefined();
+			expect(state.toolResults["call-a"]).toBe(data.resultA);
+			expect(state.toolResults["call-b"]).toBeUndefined();
+			expect(state.items[data.resultB]).toBeUndefined();
+			const kept = state.items[data.resultA]!.line!;
+			expect(
+				ranges.mock.calls.some(
+					([, start, bytes]) => start <= kept.start && kept.start + kept.bytes <= start + bytes,
+				),
+			).toBe(true);
+		});
+
+		it("a first append under a larger cadence than the record's, past its kept results, reads the whole transcript once, then its next append no byte before the cut", async () => {
+			const data = await reusedCallFixture();
+			const store = await newStore(kind);
+			const { partial, full } = await pair(data, store);
+			// Another bank under 4 turns, twice the record's 2: its first append reads from turn 4, whose call of `call-b`
+			// the record no longer answers.
+			const actual = appendProcess(partial, "bank-c", 4);
+			const reference = appendProcess(full, "bank-c", 4);
+			await reference.retain();
+			const reason = pastReducerBound(memoryTranscriptReducer, FIRST_APPEND_PAST_KEPT_RESULTS).message;
+			const fallbacks = { ...SessionManager.historyFallbacks };
+			const warn = vi.spyOn(logger, "warn");
+			const info = vi.spyOn(logger, "info");
+			const chunks = vi.spyOn(store.storage, "readChunks");
+			const load = vi.spyOn(partial, "loadHistory");
+			await actual.retain();
+			// Exactly one whole read, in this one append, reported under its own reason.
+			expect(chunks.mock.calls.filter(([, from, view]) => from === 0 && view === "stored")).toHaveLength(1);
+			expect(fallbacksSince(fallbacks)).toEqual({ [reason]: 1 });
+			// A refusal past the record's bound, as planned: logged at info with its reason, and no warning at all.
+			expect(memoryReadReasons(info.mock.calls, PLANNED_WHOLE_READ)).toEqual([reason]);
+			expect(memoryReadReasons(warn.mock.calls)).toEqual([]);
+			// The document a full open gives: turn 4's call takes its result from turn 2.
+			expect(actual.transcripts()).toHaveLength(1);
+			expect(actual.transcripts()).toEqual(reference.transcripts());
+			expect(actual.transcripts()[0]).toContain("out-b.ts");
+			expect(load).not.toHaveBeenCalled();
+			expect(partial.isHistoryLoaded()).toBe(false);
+			// The append left the scope its position: the next append reads no byte before the cut.
+			for (const number of [8, 9, 10, 11]) {
+				turn(partial, number);
+				turn(full, number);
+			}
+			await partial.flush();
+			await full.flush();
+			await reference.retain();
+			chunks.mockClear();
+			const ranges = vi.spyOn(store.storage, "readBytesRange");
+			const before = { ...SessionManager.historyFallbacks };
+			await actual.retain();
+			expect(actual.transcripts()).toHaveLength(2);
+			expect(actual.transcripts()).toEqual(reference.transcripts());
+			expect(actual.transcripts()[1]).toContain("answer 11");
+			expect(chunks).not.toHaveBeenCalled();
+			expect(ranges).not.toHaveBeenCalled();
+			expect(load).not.toHaveBeenCalled();
+			expect(fallbacksSince(before)).toEqual({});
+			expect(partial.isHistoryLoaded()).toBe(false);
+		});
+	});
+}
+
+describe("memory refusal and later delivery", () => {
+	for (const engine of ["hindsight-last-turn", "hindsight-append", "mnemopi"] as const) {
+		it(`${engine} keeps its position on a real range-read refusal and later delivers each owed turn once`, async () => {
+			const data = await fixture(engine);
+			const store = await newStore({ kind: "file" });
+			const { partial } = await pair(data, store);
+			const actual = await reader(engine, partial, data);
+			const before = await store.storage.readText(store.target);
+			const warn = vi.spyOn(logger, "warn");
+			const original = store.storage.readBytesRange!.bind(store.storage);
+			vi.spyOn(store.storage, "readBytesRange")
+				.mockRejectedValueOnce(new Error("record-named body is temporarily unavailable"))
+				.mockImplementation(original);
+			await actual.retain();
+			expect(actual.position()).toBe(2);
+			expect(actual.transcripts()).toEqual([]);
+			expect(await store.storage.readText(store.target)).toBe(before);
+			expect(
+				warn.mock.calls.some(
+					([, detail]) =>
+						isRecord(detail) &&
+						typeof detail.error === "string" &&
+						detail.error.includes("record-named body is temporarily unavailable"),
+				),
+			).toBe(true);
+			turn(partial, 6);
+			await actual.retain();
+			expect(actual.position()).toBe(6);
+			const delivered = actual.transcripts().join("\n");
+			for (const number of [3, 4, 5, 6]) {
+				expect(delivered.split(`question ${number}:`).length - 1).toBe(1);
+				expect(delivered.split(`answer ${number}`).length - 1).toBe(1);
+			}
+			expect(partial.isHistoryLoaded()).toBe(false);
+		});
+	}
+
+	for (const engine of ["hindsight-last-turn", "mnemopi"] as const) {
+		it(`${engine} reports a refused recall without persisting a recall or changing retention state`, async () => {
+			const data = await fixture(engine);
+			const store = await newStore({ kind: "file" });
+			const { partial } = await pair(data, store);
+			const actual = await reader(engine, partial, data);
+			const before = await store.storage.readText(store.target);
+			const warn = vi.spyOn(logger, "warn");
+			vi.spyOn(store.storage, "readBytesRange").mockRejectedValue(new Error("recall body temporarily absent"));
+			expect(await actual.recall(PROMPT)).toBeUndefined();
+			expect(actual.queries()).toEqual([]);
+			expect(actual.state.hasRecalledForFirstTurn).toBe(false);
+			expect(actual.position()).toBe(2);
+			expect(await store.storage.readText(store.target)).toBe(before);
+			expect(
+				warn.mock.calls.some(
+					([, detail]) =>
+						isRecord(detail) &&
+						typeof detail.error === "string" &&
+						detail.error.includes("recall body temporarily absent"),
+				),
+			).toBe(true);
+			// The next turn can still be appended and delivered by the owning turn loop.
+			const next = turn(partial, 6);
+			await partial.flush();
+			expect(partial.getEntry(next.answer)).toMatchObject({
+				type: "message",
+				message: { role: "assistant", stopReason: "stop" },
+			});
+			expect(partial.readReducer(memoryTranscriptReducer, {}).userTurns).toBe(6);
+		});
+	}
+
+	it("a queued Mnemopi retain stays with the session that queued it", async () => {
+		const data = await fixture("mnemopi");
+		const store = await newStore({ kind: "file" });
+		const { partial } = await pair(data, store);
+		const actual = mnemopi(partial);
+		const remembered = vi.spyOn(actual.state, "rememberInScope");
+		const arrived = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const original = store.storage.readBytesRange!.bind(store.storage);
+		let held = false;
+		vi.spyOn(store.storage, "readBytesRange").mockImplementation(async (file, start, bytes) => {
+			if (!held) {
+				held = true;
+				arrived.resolve();
+				await release.promise;
+			}
+			return original(file, start, bytes);
+		});
+		const current = SessionManager.inMemory(data.dir.path());
+		cleanup.push(() => current.close());
+		turn(current, 1);
+		turn(current, 2);
+		const first = actual.end();
+		let queued: Promise<void> | undefined;
+		try {
+			expect(await Promise.race([arrived.promise.then(() => "reading"), first.then(() => "settled")])).toBe(
+				"reading",
+			);
+			queued = actual.end();
+			Object.defineProperty(actual.state.session, "sessionManager", { value: current, configurable: true });
+			actual.state.setSessionId(current.getSessionId());
+		} finally {
+			release.resolve();
+			await first;
+			await queued;
+		}
+		expect(remembered).not.toHaveBeenCalled();
+		await actual.end();
+		expect(remembered.mock.calls).toHaveLength(1);
+		expect(remembered.mock.calls[0]?.[1]?.metadata).toMatchObject({
+			session_id: current.getSessionId(),
+			retained_through_user_turn: 2,
+		});
+	});
+
+	for (const damage of ["digest", "line-start", "line-size", "entry-id"] as const) {
+		it(`${damage} disagreement reports one defect and uses one operation-local full read, never a persistent refusal`, async () => {
+			const data = await fixture("mnemopi");
+			const record = data.compaction.resume;
+			if (!record) throw new Error("Expected a valid source record");
+			const state = decodeReducerState(record.reducers, memoryTranscriptReducer.id) as MemoryTranscriptState;
+			const id = data.turns[3]!.user;
+			if (damage === "digest") state.items[id]!.digest = "0".repeat(64);
+			if (damage === "line-start")
+				state.items[id]!.line = { ...state.items[id]!.line!, start: state.items[id]!.line!.start + 1 };
+			if (damage === "line-size")
+				state.items[id]!.line = { ...state.items[id]!.line!, bytes: state.items[id]!.line!.bytes - 1 };
+			if (damage === "entry-id") {
+				const replacement = "not-the-stored-entry";
+				state.journal.find(entry => entry.id === id)!.id = replacement;
+				state.items[replacement] = state.items[id]!;
+				delete state.items[id];
+			}
+			record.reducers.states[memoryTranscriptReducer.id] = encodeReducerState(state);
+			const rows = new TextDecoder().decode(data.bytes).split("\n");
+			const at = rows.findIndex(line => {
+				try {
+					return JSON.parse(line).id === data.compaction.id;
+				} catch {
+					return false;
+				}
+			});
+			rows[at] = JSON.stringify(data.compaction);
+			data.bytes = new TextEncoder().encode(rows.join("\n"));
+			const store = await newStore({ kind: "file" });
+			const { partial, full } = await pair(data, store);
+			const query = { recallTurns: 3 };
+			const expected = fullReadSessionReducer(
+				memoryTranscriptReducer,
+				full.getEntries(),
+				full.getBranch(),
+				Date.now(),
+				query,
+			);
+			const warn = vi.spyOn(logger, "warn");
+			const info = vi.spyOn(logger, "info");
+			const chunks = vi.spyOn(store.storage, "readChunks");
+			const before = await store.storage.readText(store.target);
+			const actual = await readMemoryTranscript(partial, query);
+			expect(actual.recallMessages).toEqual(expected.recallMessages);
+			// A defect: the disagreement warning, once, and no planned whole read at info.
+			expect(defectCount(warn.mock.calls)).toBe(1);
+			expect(memoryReadReasons(info.mock.calls, PLANNED_WHOLE_READ)).toEqual([]);
+			expect(chunks.mock.calls.filter(([, from, view]) => from === 0 && view === "stored")).toHaveLength(1);
+			expect(await store.storage.readText(store.target)).toBe(before);
+			expect(partial.isHistoryLoaded()).toBe(false);
+		});
+	}
+
+	for (const refusal of [
+		{
+			kind: "admission",
+			message: "Session memory record admission changed: whole read",
+			reason: "record admission changed",
+		},
+		{
+			kind: "capability",
+			message: "Session memory range reader unavailable: whole read",
+			reason: "storage lacks an exact range reader",
+		},
+		{
+			kind: "byte-limit",
+			message: "Session memory ranges exceed read-byte limit: whole read",
+			reason: "memory ranges exceed byte limit",
+		},
+	] as const) {
+		it(`${refusal.kind} refusal logs its whole-read reason at info without reporting a transcript defect`, async () => {
+			const data = await fixture("mnemopi");
+			const store = await newStore({ kind: "file" });
+			const { partial, full } = await pair(data, store);
+			if (refusal.kind === "capability") {
+				Object.defineProperty(store.storage, "readBytesRange", { value: undefined, configurable: true });
+			}
+			const now = refusal.kind === "admission" ? data.compaction.resume!.builtAt - 1 : Date.now();
+			const query = { recallTurns: 3 };
+			const expected = fullReadSessionReducer(
+				memoryTranscriptReducer,
+				full.getEntries(),
+				full.getBranch(),
+				now,
+				query,
+			);
+			const before = { ...SessionManager.historyFallbacks };
+			const info = vi.spyOn(logger, "info");
+			const warn = vi.spyOn(logger, "warn");
+			const actual = await partial.readReducerWindow(
+				memoryTranscriptReducer,
+				query,
+				(state, asked) => {
+					const plan = memoryTranscriptWindow(state, asked);
+					return refusal.kind === "byte-limit" ? { ...plan, byteLimit: 0 } : plan;
+				},
+				now,
+			);
+			expect(actual.recallMessages).toEqual(expected.recallMessages);
+			expect(memoryReadReasons(info.mock.calls, refusal.message)).toEqual([refusal.reason]);
+			expect(memoryReadReasons(warn.mock.calls)).toEqual([]);
+			expect(fallbacksSince(before)).toEqual({ [refusal.reason]: 1 });
+			expect(partial.isHistoryLoaded()).toBe(false);
+		});
+	}
+});
+
+describe("Hindsight full-session retain on a real partial open: failures, a queued retain and a reset", () => {
+	/** The warning a failed retain logs, by who asked for it, as on a manager that holds every entry. */
+	const FAILED = { auto: "Hindsight: auto-retain failed", forced: "Hindsight: forced retain failed" } as const;
+
+	/** Whether `calls`, a `logger.warn` spy's, logged `message` with an error that names `cause`. */
+	function loggedFailure(calls: readonly (readonly unknown[])[], message: string, cause: string): boolean {
+		return calls.some(([logged, detail]) => {
+			if (logged !== message || !isRecord(detail)) return false;
+			return typeof detail.error === "string" && detail.error.includes(cause);
+		});
+	}
+
+	for (const consumer of ["auto", "forced"] as const) {
+		for (const failure of ["read", "send"] as const) {
+			it(`a ${consumer} retain whose ${failure} of the whole transcript fails is logged, moves neither cache nor position, and a later retain sends the full open's transcript`, async () => {
+				const data = await fixture("hindsight-full-session");
+				const store = await newStore({ kind: "file" });
+				const { partial, full } = await pair(data, store);
+				const actual = hindsightReader("hindsight-full-session", partial, data);
+				const reference = hindsightReader("hindsight-full-session", full, data);
+				const run = consumer === "forced" ? actual.force : actual.retain;
+				const runReference = consumer === "forced" ? reference.force : reference.retain;
+				const cause = failure === "read" ? "whole transcript temporarily unavailable" : "HTTP 503";
+				const before = actual.state.conversationTracking();
+				const stored = await store.storage.readText(store.target);
+				const warn = vi.spyOn(logger, "warn");
+				const load = vi.spyOn(partial, "loadHistory");
+				const chunks = vi.spyOn(store.storage, "readChunks");
+				if (failure === "read") {
+					chunks.mockImplementationOnce(() => {
+						throw new Error(cause);
+					});
+				} else {
+					actual.bank.next("status:503");
+				}
+				await run();
+				expect(actual.position()).toBe(2);
+				expect(actual.transcripts()).toEqual([]);
+				expect(actual.state.conversationTracking()).toEqual(before);
+				expect(loggedFailure(warn.mock.calls, FAILED[consumer], cause)).toBe(true);
+				expect(await store.storage.readText(store.target)).toBe(stored);
+				// The next retain reads the whole transcript again and sends what a full open sends.
+				await runReference();
+				await run();
+				expect(actual.transcripts()).toEqual(reference.transcripts());
+				expect(actual.transcripts()[0]).toContain("question 1:");
+				expect(actual.position()).toBe(5);
+				expect(chunks.mock.calls.filter(([, from, view]) => from === 0 && view === "stored")).toHaveLength(2);
+				// The retain after it extends that cache and reads no stored byte before the cut.
+				chunks.mockClear();
+				const ranges = vi.spyOn(store.storage, "readBytesRange");
+				for (const number of [6, 7]) {
+					turn(partial, number);
+					turn(full, number);
+				}
+				await runReference();
+				await run();
+				expect(actual.transcripts()).toEqual(reference.transcripts());
+				expect(actual.transcripts()[1]).toContain("answer 7");
+				expect(actual.position()).toBe(7);
+				expect(chunks).not.toHaveBeenCalled();
+				expect(ranges).not.toHaveBeenCalled();
+				expect(load).not.toHaveBeenCalled();
+				expect(partial.isHistoryLoaded()).toBe(false);
+			});
+		}
+	}
+
+	// The first retain fails where it is held; a turn end and a `/memory enqueue` queued behind it coalesce into one
+	// forced retain.
+	for (const [consumer, held] of [
+		["auto", "read"],
+		["forced", "send"],
+	] as const) {
+		it(`a ${consumer} retain whose held ${held} fails lets the retain queued behind it run, and every waiter settles`, async () => {
+			const data = await fixture("hindsight-full-session");
+			const store = await newStore({ kind: "file" });
+			const { partial, full } = await pair(data, store);
+			const actual = hindsightReader("hindsight-full-session", partial, data);
+			const reference = hindsightReader("hindsight-full-session", full, data);
+			await reference.force();
+			const cause = `held ${held} failed`;
+			const arrived = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			const readChunks = store.storage.readChunks!;
+			let holdRead = held === "read";
+			const chunks = vi.spyOn(store.storage, "readChunks");
+			chunks.mockImplementation((path: string, ...rest: unknown[]) =>
+				(async function* () {
+					if (holdRead) {
+						holdRead = false;
+						arrived.resolve();
+						await release.promise;
+						throw new Error(cause);
+					}
+					yield* Reflect.apply(readChunks, store.storage, [path, ...rest]);
+				})(),
+			);
+			const bank = actual.bank;
+			if (held === "send") {
+				bank.onRequest = async () => {
+					bank.onRequest = undefined;
+					arrived.resolve();
+					await release.promise;
+					throw new Error(cause);
+				};
+			}
+			const warn = vi.spyOn(logger, "warn");
+			const load = vi.spyOn(partial, "loadHistory");
+			const first = consumer === "forced" ? actual.force() : actual.retain();
+			const waiters = [first];
+			try {
+				const reached = await Promise.race([arrived.promise.then(() => "held"), first.then(() => "settled")]);
+				expect(reached).toBe("held");
+				waiters.push(actual.retain(), actual.force());
+			} finally {
+				release.resolve();
+			}
+			const settled = await Promise.allSettled(waiters);
+			expect(settled.map(result => result.status)).toEqual(["fulfilled", "fulfilled", "fulfilled"]);
+			expect(loggedFailure(warn.mock.calls, FAILED[consumer], cause)).toBe(true);
+			// The coalesced forced retain read the whole transcript again and sent what a full open sends.
+			expect(actual.transcripts()).toEqual(reference.transcripts());
+			expect(actual.position()).toBe(5);
+			expect(chunks.mock.calls.filter(([, from, view]) => from === 0 && view === "stored")).toHaveLength(2);
+			expect(load).not.toHaveBeenCalled();
+			expect(partial.isHistoryLoaded()).toBe(false);
+		});
+	}
+
+	for (const [consumer, held] of [
+		["forced", "send"],
+		["auto", "read"],
+	] as const) {
+		it(`a conversation reset during a ${consumer} retain's held ${held} keeps the tracking it set, and the next retain reads the whole transcript again`, async () => {
+			const data = await fixture("hindsight-full-session");
+			const store = await newStore({ kind: "file" });
+			const { partial, full } = await pair(data, store);
+			const actual = hindsightReader("hindsight-full-session", partial, data);
+			const reference = hindsightReader("hindsight-full-session", full, data);
+			await reference.retain();
+			const arrived = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			const readChunks = store.storage.readChunks!;
+			let holdRead = held === "read";
+			const chunks = vi.spyOn(store.storage, "readChunks");
+			chunks.mockImplementation((path: string, ...rest: unknown[]) =>
+				(async function* () {
+					if (holdRead) {
+						holdRead = false;
+						arrived.resolve();
+						await release.promise;
+					}
+					yield* Reflect.apply(readChunks, store.storage, [path, ...rest]);
+				})(),
+			);
+			const bank = actual.bank;
+			if (held === "send") {
+				bank.onRequest = async () => {
+					bank.onRequest = undefined;
+					arrived.resolve();
+					await release.promise;
+				};
+			}
+			const load = vi.spyOn(partial, "loadHistory");
+			const first = consumer === "forced" ? actual.force() : actual.retain();
+			let reset: HindsightConversationTracking | undefined;
+			try {
+				const reached = await Promise.race([arrived.promise.then(() => "held"), first.then(() => "settled")]);
+				expect(reached).toBe("held");
+				// The same session's conversation starts again: its session id, and so its document id, stay.
+				actual.state.resetConversationTracking();
+				reset = actual.state.conversationTracking();
+			} finally {
+				release.resolve();
+			}
+			await first;
+			expect(actual.state.conversationTracking()).toEqual(reset);
+			// A send under way goes out as it was built; a read the reset overtook sends nothing.
+			const documents = bank.requests.map(request => request.documentId);
+			expect(documents).toEqual(held === "send" ? [actual.state.sessionId] : []);
+			expect(actual.transcripts()).toEqual(held === "send" ? reference.transcripts() : []);
+			// No turn is retained now: the next turn end is due at once, and reads the whole transcript again.
+			await actual.retain();
+			expect(actual.transcripts().at(-1)).toBe(reference.transcripts()[0]);
+			expect(actual.position()).toBe(5);
+			expect(chunks.mock.calls.filter(([, from, view]) => from === 0 && view === "stored")).toHaveLength(2);
+			expect(load).not.toHaveBeenCalled();
+			expect(partial.isHistoryLoaded()).toBe(false);
+		});
+	}
+
+	it("tracking a failed session switch puts back during an auto retain's held read stays as put back, and its cache still serves the next retain", async () => {
+		const data = await fixture("hindsight-full-session");
+		const store = await newStore({ kind: "file" });
+		const { partial, full } = await pair(data, store);
+		const actual = hindsightReader("hindsight-full-session", partial, data);
+		const reference = hindsightReader("hindsight-full-session", full, data);
+		await reference.retain();
+		await actual.retain();
+		// What a session switch takes before it resets the tracking, and puts back when it fails.
+		const restored = actual.state.conversationTracking();
+		actual.state.resetConversationTracking();
+		const arrived = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const readChunks = store.storage.readChunks!;
+		let holdRead = true;
+		const chunks = vi.spyOn(store.storage, "readChunks");
+		chunks.mockImplementation((path: string, ...rest: unknown[]) =>
+			(async function* () {
+				if (holdRead) {
+					holdRead = false;
+					arrived.resolve();
+					await release.promise;
+				}
+				yield* Reflect.apply(readChunks, store.storage, [path, ...rest]);
+			})(),
+		);
+		// With no turn retained after the reset, this retain reads the whole transcript again.
+		const second = actual.retain();
+		try {
+			const reached = await Promise.race([arrived.promise.then(() => "held"), second.then(() => "settled")]);
+			expect(reached).toBe("held");
+			actual.state.restoreConversationTracking(restored);
+		} finally {
+			release.resolve();
+		}
+		await second;
+		expect(actual.state.conversationTracking()).toEqual(restored);
+		expect(actual.transcripts()).toEqual(reference.transcripts());
+		// The put-back cache covers turns 1 to 5: the next due retain extends it and reads no stored byte.
+		chunks.mockClear();
+		const ranges = vi.spyOn(store.storage, "readBytesRange");
+		const load = vi.spyOn(partial, "loadHistory");
+		for (const number of [6, 7]) {
+			turn(partial, number);
+			turn(full, number);
+		}
+		await reference.retain();
+		await actual.retain();
+		expect(actual.transcripts()).toEqual(reference.transcripts());
+		expect(actual.transcripts()[1]).toContain("answer 7");
+		expect(actual.position()).toBe(7);
+		expect(chunks).not.toHaveBeenCalled();
+		expect(ranges).not.toHaveBeenCalled();
+		expect(load).not.toHaveBeenCalled();
+		expect(partial.isHistoryLoaded()).toBe(false);
+	});
+});
+
+describe("SDK memory readers and range admission", () => {
+	for (const engine of ["hindsight-last-turn", "mnemopi"] as const) {
+		it(`${engine} reports missing recall bodies while the real provider still completes the turn`, async () => {
+			const data = await fixture(engine);
+			const store = await newStore({ kind: "file" });
+			const { partial } = await pair(data, store);
+			const settings = Settings.isolated({
+				...settingsFor(engine),
+				"compaction.enabled": false,
+				"retry.enabled": false,
+				"hindsight.autoRetain": false,
+				"hindsight.mentalModelsEnabled": false,
+				"hindsight.mentalModelAutoSeed": false,
+				"mnemopi.autoRetain": false,
+				"mnemopi.scoping": "global",
+				"mnemopi.dbPath": directory().join("memory.db"),
+				"mnemopi.noEmbeddings": true,
+				"mnemopi.llmMode": "none",
+			});
+			const opened = await openAgentSession(store.target, data.dir.path(), store.storage, {
+				sessionManager: partial,
+				settings,
+			});
+			cleanup.push(() => opened.close());
+			expect(partial.isHistoryLoaded()).toBe(false);
+			const position = partial.readReducer(memoryTranscriptReducer, {
+				scope: data.scope,
+				metadataOnly: true,
+			}).retained;
+			const warn = vi.spyOn(logger, "warn");
+			vi.spyOn(store.storage, "readBytesRange").mockRejectedValue(new Error("SDK recall body temporarily absent"));
+			await opened.session.prompt("Complete this new user turn despite the missing older memory.");
+			await opened.session.waitForIdle();
+			expect(opened.requests).toHaveLength(1);
+			const reply = opened.session.messages.findLast(message => message.role === "assistant");
+			expect(reply).toMatchObject({
+				role: "assistant",
+				stopReason: "stop",
+				content: [{ type: "text", text: "seen 1" }],
+			});
+			expect(
+				partial.readReducer(memoryTranscriptReducer, { scope: data.scope, metadataOnly: true }).retained,
+			).toEqual(position);
+			expect(
+				warn.mock.calls.some(
+					([, detail]) =>
+						isRecord(detail) &&
+						typeof detail.error === "string" &&
+						detail.error.includes("SDK recall body temporarily absent"),
+				),
+			).toBe(true);
+			await partial.flush();
+			const records = (await store.storage.readText(store.target))!.split("\n").flatMap(line => {
+				try {
+					return [JSON.parse(line) as { type?: string; customType?: string }];
+				} catch {
+					return [];
+				}
+			});
+			expect(records.filter(entry => entry.type === "custom" && entry.customType === "memory_recall")).toEqual([]);
+			expect(partial.isHistoryLoaded()).toBe(false);
+		}, 120_000);
+	}
+
+	it("admits the same custom-backend consumer only after it supplies the exact-range capability", async () => {
+		const data = await fixture("mnemopi");
+		const store = await newStore({ kind: "file" });
+		await installMemoryTranscript(store, data.bytes);
+		const readBytesRange = store.storage.readBytesRange;
+		Object.defineProperty(store.storage, "readBytesRange", { value: undefined, configurable: true, writable: true });
+		const run = async () => {
+			const manager = await SessionManager.open(store.target, undefined, store.storage, {
+				suppressBreadcrumb: true,
+			});
+			try {
+				const state = await reader("mnemopi", manager, data);
+				await state.recall(PROMPT);
+				return { full: manager.isHistoryLoaded(), queries: state.queries() };
+			} finally {
+				await manager.close();
+			}
+		};
+		const oldBackend = await run();
+		expect(oldBackend.full).toBe(true);
+		expect(oldBackend.queries.join("\n")).toContain("question 4:");
+		Object.defineProperty(store.storage, "readBytesRange", {
+			value: readBytesRange,
+			configurable: true,
+			writable: true,
+		});
+		const capableBackend = await run();
+		expect(capableBackend.full).toBe(false);
+		expect(capableBackend.queries).toEqual(oldBackend.queries);
+		const full = await openFullReference(data.file, data.dir.path(), await Bun.file(data.file).text());
+		cleanup.push(() => full.close());
+		const reference = await reader("mnemopi", full, data);
+		await reference.recall(PROMPT);
+		expect(oldBackend.queries).toEqual(reference.queries());
+		expect(capableBackend.queries).toEqual(reference.queries());
+	});
+
+	it("refuses version 3 by version alone and opens the complete transcript for the new reader", async () => {
+		await initSettings("mnemopi");
+		loadSessionReducers();
+		registerSessionReducer({ ...memoryTranscriptReducer, version: 3 }, { settings: memoryTranscriptSettings });
+		let data: Fixture;
+		try {
+			data = await fixture("mnemopi");
+		} finally {
+			registerSessionReducer(memoryTranscriptReducer, { settings: memoryTranscriptSettings });
+		}
+		const opened = await SessionManager.open(data.file, data.dir.path(), new FileSessionStorage(), {
+			suppressBreadcrumb: true,
+		});
+		cleanup.push(() => opened.close());
+		await opened.admitHistory();
+		expect(opened.isHistoryLoaded()).toBe(true);
+		const query = { recallTurns: 3 };
+		const { all, tail, tailPath } = recordTail(opened, data.compaction.id);
+		expect(() =>
+			readSessionReducer(
+				memoryTranscriptReducer,
+				tail,
+				tailPath,
+				Date.now(),
+				query,
+				opened.getSessionId(),
+				entriesReader(all),
+			),
+		).toThrow(SessionHistoryNotLoadedError);
+		const expected = fullReadSessionReducer(
+			memoryTranscriptReducer,
+			opened.getEntries(),
+			opened.getBranch(),
+			Date.now(),
+			query,
+		);
+		expect((await readMemoryTranscript(opened, query)).recallMessages).toEqual(expected.recallMessages);
+	});
+
+	it("refuses an older memory-transcript record at the SDK's own start, so a resumed role's first memory read answers as a full open", async () => {
+		// Without this refusal, a role resuming an older record would answer from a state it cannot read.
+		await initSettings("mnemopi");
+		loadSessionReducers();
+		registerSessionReducer({ ...memoryTranscriptReducer, version: 3 }, { settings: memoryTranscriptSettings });
+		let data: Fixture;
+		try {
+			data = await fixture("mnemopi");
+		} finally {
+			registerSessionReducer(memoryTranscriptReducer, { settings: memoryTranscriptSettings });
+		}
+		const store = await newStore({ kind: "file" });
+		const { partial, full } = await pair(data, store);
+		const opened = await openAgentSession(store.target, data.dir.path(), store.storage, { sessionManager: partial });
+		cleanup.push(() => opened.close());
+		expect(partial.isHistoryLoaded()).toBe(true);
+		const warn = vi.spyOn(logger, "warn");
+		const query = { recallTurns: 3 };
+		const expected = fullReadSessionReducer(
+			memoryTranscriptReducer,
+			full.getEntries(),
+			full.getBranch(),
+			Date.now(),
+			query,
+		);
+		expect((await readMemoryTranscript(partial, query)).recallMessages).toEqual(expected.recallMessages);
+		expect(defectCount(warn.mock.calls)).toBe(0);
+	});
+
+	it("counts a genuinely over-limit generated window as an omitted record, rather than a false partial admission", async () => {
+		await initSettings("mnemopi");
+		const dir = directory();
+		const storage = new FileSessionStorage();
+		const manager = SessionManager.create(dir.path(), dir.path(), storage, { suppressBreadcrumb: true });
+		let cut = "";
+		// Persistence shortens any one string past 500,000 characters (`MAX_PERSIST_CHARS`, session-persistence.ts), so
+		// each turn's 800,000 characters go in two text blocks that the writer stores whole.
+		for (let number = 1; number <= 24; number++) {
+			cut = manager.appendMessage({
+				role: "user",
+				content: [
+					{ type: "text", text: `oversized window turn ${number}: ${"x".repeat(400_000)}` },
+					{ type: "text", text: "x".repeat(400_000) },
+				],
+				timestamp: Date.now(),
+			});
+			manager.appendMessage(assistantMessage([{ type: "text", text: `answer ${number}` }], "stop"));
+		}
+		const compactionId = manager.appendCompaction("large-window summary", undefined, cut, 100);
+		await manager.flush();
+		const compaction = manager.getEntry(compactionId);
+		const file = manager.getSessionFile();
+		if (compaction?.type !== "compaction" || !file) throw new Error("Expected the generated session");
+		expect(storage.statSync(file).size).toBeGreaterThan(MEMORY_TRANSCRIPT_RANGE_LIMIT);
+		expect(compaction.resume).toBeUndefined();
+		console.log(
+			`MEMORY_RANGE_LIMIT ${JSON.stringify({ generated: 1, rejected: 1, bound: MEMORY_TRANSCRIPT_RANGE_LIMIT })}`,
+		);
+		await manager.close();
+		const opened = await SessionManager.open(file, dir.path(), storage, { suppressBreadcrumb: true });
+		cleanup.push(() => opened.close());
+		expect(opened.isHistoryLoaded()).toBe(true);
+		expect(
+			(await readMemoryTranscript(opened, { recallTurns: 1 })).recallMessages!.map(
+				message => message.content.split(":")[0],
+			),
+		).toEqual(["oversized window turn 24", "answer 24"]);
+	}, 120_000);
+});

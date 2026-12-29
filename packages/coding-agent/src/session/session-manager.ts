@@ -27,6 +27,7 @@ import {
 	stringifyJson,
 	structuredCloneDeep,
 	toError,
+	untilAborted,
 } from "@oh-my-pi/pi-utils";
 import {
 	applyEntryPatches as applyStoredEntryPatches,
@@ -85,6 +86,8 @@ import {
 import { ColdEntryStore } from "./cold-entry-store";
 import type { CompactionMethod } from "./compaction-methods";
 import type { Journal } from "./compaction-summary-entry";
+import { HandoffJournalConflictError, type HandoffJournalProgress, observeHandoffWrite } from "./handoff-publication";
+import { type JournalSnapshot, JournalWrite, sameJournalRevision } from "./journal-publication";
 import {
 	type BashExecutionMessage,
 	type CustomMessage,
@@ -136,12 +139,14 @@ import {
 	type ResumeIdSet,
 	type ResumeRecord,
 	type ServiceTierChangeEntry,
+	resolveSessionLeafId,
 	sessionEntryLeafId,
 	type SessionEntry,
 	type SessionHeader,
 	type SessionInitEntry,
 	type SessionMessageEntry,
 	type SessionTitleSource,
+	type SessionTitleSlotEntry,
 	type SessionTreeNode,
 	type ThinkingLevelChangeEntry,
 	TITLE_CHANGE_ENTRY_TYPE,
@@ -300,6 +305,40 @@ const JSONL_SUFFIX_LENGTH = ".jsonl".length;
 const utf8Encoder = new TextEncoder();
 /** UTF-8 bytes of the intended body encoded per step when verifying a failed acknowledgement. */
 const ACK_COMPARE_WINDOW_BYTES = 1 << 16;
+
+interface CompactionAppendOptions<T> {
+	details?: T;
+	fromExtension?: boolean;
+	preserveData?: Record<string, unknown>;
+	method?: CompactionMethod;
+	providerReplayThroughEntryId?: string;
+	tokensAfter?: number;
+	signal?: AbortSignal;
+}
+
+export interface HandoffJournalSource {
+	readonly file: string;
+	readonly snapshot: JournalSnapshot;
+	readonly leaf: string | null;
+	current(): boolean;
+}
+
+interface HandoffAdoption {
+	source?: HandoffJournalSource;
+	prepare(
+		entries: readonly SessionEntry[],
+		entry: CompactionEntry,
+	): {
+		evalSnapshot?: CustomMessage;
+		install(): void;
+	};
+	committed(entry: CompactionEntry): void;
+	progress?(status: HandoffJournalProgress): void;
+}
+
+interface HandoffJournalWrite {
+	settled: PromiseWithResolvers<void>;
+}
 /**
  * UTF-8 bytes of whole entries one append carries when it writes a backlog
  * of entries the session file is missing; an entry larger than this goes
@@ -1276,6 +1315,8 @@ interface SessionManagerStateSnapshot {
 	needsRewrite: boolean;
 	/** Entries and bytes the session file durably held, when that was known exactly. */
 	durable: { count: number; size: number } | undefined;
+	handoffJournalWrite: HandoffJournalWrite | undefined;
+	handoffJournalConflict: HandoffJournalConflictError | undefined;
 	draftOnlySessionCleanupArmed: boolean;
 	fallbackRuntimeOnly: boolean;
 	/** Stashed sibling family candidate; moveTo drops it, so a rollback must restore it. */
@@ -2420,6 +2461,7 @@ export class SessionManager {
 	#diskTail: Promise<void> = Promise.resolve();
 	#diskFailure: Error | undefined;
 	#diskFailureLogged = false;
+	#handoffJournalWrite: HandoffJournalWrite | undefined;
 	/** FIFO reservation for atomic batches and authoritative recovery. */
 	#atomicPersistenceTail: Promise<void> = Promise.resolve();
 	/** Observer notifications withheld until their entries are proven durable. */
@@ -5223,6 +5265,7 @@ export class SessionManager {
 	 */
 	#rewriteSynchronously(): void {
 		if (this.#released) return;
+		if (this.#handoffJournalWrite) return;
 		if (!this.#persist || !this.#shouldHaveSessionFile()) return;
 		if (this.#deferRewriteForPendingDrop()) return;
 		const livePath = this.#liveRelocationWritePath();
@@ -5411,6 +5454,7 @@ export class SessionManager {
 	async #rewriteAtomically(queuedRecovery = false): Promise<void> {
 		if (!this.#persist || !this.#sessionFile) return;
 		if (this.#released) return;
+		if (this.#handoffJournalWrite) await this.waitForHandoffJournal();
 		// The body is the whole file: the entries before the newest compaction's cut of a session read from it on are
 		// read first, or the body's serialization refuses (SessionHistoryNotLoadedError).
 		if (this.#history) await this.loadHistory();
@@ -5646,6 +5690,7 @@ export class SessionManager {
 	 * retried by the next append.
 	 */
 	#appendToCurrentSessionFile(): void {
+		if (this.#handoffJournalWrite) return;
 		if (this.#pendingDropOfSessionFile()) return;
 		// Atomic replacement / move window: do not open a fresh append writer that
 		// a Windows EPERM replace could detach from the current JSONL path.
@@ -5937,6 +5982,8 @@ export class SessionManager {
 	}
 
 	#resetToNewSession(options?: NewSessionOptions, forcedSessionFile?: string): string | undefined {
+		this.#detachHandoffJournal();
+		this.#handoffJournalConflict = undefined;
 		const previousSessionFile = this.#sessionFile;
 		this.#diskTail = Promise.resolve();
 		this.#forgetMoveOffs();
@@ -6166,12 +6213,15 @@ export class SessionManager {
 		}
 	}
 
-	#recordEntry(entry: SessionEntry): void {
+	#recordEntry(entry: SessionEntry, alreadyStored = false): void {
 		if (this.#released) {
 			logger.warn("Dropped session entry appended after terminal release", { type: entry.type });
 			// A flush or close of a stopped session reports it unsaved (see #stopLeftEntriesUnsaved).
 			if (this.#exclusiveStop) this.#exclusiveStop.dropped = true;
 			return;
+		}
+		if (!alreadyStored && (this.#handoffJournalWrite || this.#handoffJournalConflict)) {
+			throw this.#handoffJournalConflict ?? new Error("Waiting for handoff journal confirmation");
 		}
 		if (entry.type === "message" && entry.message.role === "assistant" && normalizeAssistantUsage(entry.message)) {
 			logger.warn("Assistant message recorded with incomplete usage", { id: entry.id });
@@ -6193,6 +6243,7 @@ export class SessionManager {
 			// An off-branch entry replays to the leaf it captured, not to itself.
 			batch.externalLeafId = sessionEntryLeafId(entry);
 		}
+		if (alreadyStored) return;
 		this.#appendToSessionFile(entry);
 		if (batch) batch.deferredNotifications.push(entry);
 		else this.#notifyEntryAppended(entry);
@@ -6393,6 +6444,8 @@ export class SessionManager {
 				this.#durable?.generation === this.#entriesGeneration && this.#durable.issued === this.#durable.confirmed
 					? { count: this.#durable.confirmed, size: this.#durable.confirmedSize }
 					: undefined,
+			handoffJournalWrite: this.#handoffJournalWrite,
+			handoffJournalConflict: this.#handoffJournalConflict,
 			draftOnlySessionCleanupArmed: this.#draftOnlySessionCleanupArmed,
 			fallbackRuntimeOnly: this.#fallbackRuntimeOnly,
 			taskSiblingCandidate: this.#taskSiblingCandidate,
@@ -6486,6 +6539,11 @@ export class SessionManager {
 		this.#cwd = snapshot.cwd;
 		this.#sessionDir = snapshot.sessionDir;
 		this.#sessionFile = snapshot.sessionFile;
+		this.#handoffJournalConflict = snapshot.handoffJournalConflict;
+		if (snapshot.handoffJournalWrite && snapshot.handoffJournalWrite !== this.#handoffJournalWrite) {
+			// A switch rollback restores in-memory entries from before the detached write could be read.
+			this.#handoffJournalConflict = new HandoffJournalConflictError();
+		}
 		this.#expectedDiskSize = snapshot.expectedDiskSize;
 		this.#oversizedLines = new Set(snapshot.oversizedLines);
 		this.#fileIsCurrent = snapshot.onDisk;
@@ -6645,6 +6703,9 @@ export class SessionManager {
 		options?: { claim?: { waitMs?: number; onWait?: (holder: SessionClaimHolder) => void } },
 	): Promise<void> {
 		if (this.#exclusiveStop) await this.#refuseSwitchAfterStop(this.#exclusiveStop);
+		for (const retired of this.#retiredHandoffJournals) {
+			if (sameSessionKey(this.#storage, retired, sessionFile)) throw new HandoffJournalConflictError();
+		}
 		const previousSessionFile = this.#sessionFile;
 		const switched: { left?: { id: string; file: string } } = {};
 		await this.#setSessionFileClaiming(sessionFile, options?.claim, switched);
@@ -6798,6 +6859,7 @@ export class SessionManager {
 		// as owning it. A reread of the same session under its claim keeps it. A
 		// manager a running agent loop owns re-claims the new file below.
 		if (!options?.keepClaim) {
+			this.#detachHandoffJournal();
 			this.#sessionClaim?.release?.();
 			this.#sessionClaim = undefined;
 			this.#forgetMoveOffs();
@@ -7109,6 +7171,7 @@ export class SessionManager {
 
 	/** Make a {@link LoadedTranscript} this manager's entries, under `header`. */
 	#adoptLoadedTranscript(header: SessionHeader, loaded: LoadedTranscript): void {
+		this.#handoffJournalConflict = undefined;
 		this.#adoptHeader(header);
 		this.#history = loaded.history;
 		this.#historyLoad = undefined;
@@ -7868,6 +7931,7 @@ export class SessionManager {
 	 *   the ones the file is missing, so it writes nothing to it.
 	 */
 	async dropSession(sessionPath: string): Promise<void> {
+		if (this.#handoffJournalWrite) await this.waitForHandoffJournal();
 		const sessionFile = this.#sessionFile;
 		// Another key, though it resolves to this session's path on a store that keeps keys as given, is another session.
 		if (sessionFile === undefined || !sameSessionKey(this.#storage, sessionFile, sessionPath)) {
@@ -8225,6 +8289,7 @@ export class SessionManager {
 		targetSessionDir: string | undefined,
 		exactSessionFile: string | undefined,
 	): Promise<void> {
+		await this.waitForHandoffJournal();
 		// A move rewrites the header, so the file whole: the entries before the newest compaction's cut are read first.
 		if (this.#history) await this.loadHistory();
 		const previousSessionFile = this.#sessionFile;
@@ -8731,6 +8796,7 @@ export class SessionManager {
 		// included: another process holds its file.
 		if (this.#exclusiveStop) return;
 		if ((this.#released && !afterSeal) || this.#entriesReleased || this.#atomicEntryBatch) return;
+		if (this.#handoffJournalWrite) return;
 		if (this.#pendingDropOfSessionFile()) return;
 		if (this.#sessionFileRelocating || this.#atomicRewriteFenceEpoch === this.#diskEpoch) return;
 		// A queued write's conflict recovery publishes the whole transcript (see #recoverQueuedConflict).
@@ -8751,6 +8817,11 @@ export class SessionManager {
 		await Promise.all(this.#pendingAppendConfirmations);
 	}
 
+	/** A submitted handoff owns the remaining writes to the old journal. */
+	async flushForSessionReplacement(): Promise<void> {
+		if (!this.#handoffJournalWrite) await this.flush();
+	}
+
 	/**
 	 * Flush pending writes. Call before switching sessions or on shutdown.
 	 * Entries storage is missing (an append that failed, a snapshot restored
@@ -8764,6 +8835,7 @@ export class SessionManager {
 	 * A queued whole rewrite settles first along with any sibling's artifact copy.
 	 */
 	async flush(): Promise<void> {
+		if (this.#handoffJournalWrite) await this.waitForHandoffJournal();
 		await this.#pendingDrop?.settled.promise;
 		// Entries waiting for the store to load the session's directory are written once it has.
 		if (this.#scopeLoad) await this.#scopeSettled();
@@ -8991,6 +9063,19 @@ export class SessionManager {
 		this.#closes++;
 		const closing = this.#closeAbortController;
 		this.#closeAbortController = new AbortController();
+		const handoff = this.#handoffJournalWrite;
+		if (handoff) {
+			this.seal();
+			// Cancel the caller's wait while the storage receipt settles under the existing claim.
+			closing.abort();
+			this.#closeWriterEventually();
+			this.#releaseColdStore();
+			this.#releaseHeldPaths();
+			const claim = this.#sessionClaim;
+			this.#sessionClaim = undefined;
+			void handoff.settled.promise.then(() => claim?.release?.());
+			return;
+		}
 		closing.abort();
 		await this.#pendingDrop?.settled.promise;
 		if (this.#scopeLoad) await this.#scopeSettled();
@@ -10916,6 +11001,263 @@ export class SessionManager {
 		return entry.id;
 	}
 
+	#handoffJournalConflict: HandoffJournalConflictError | undefined;
+	readonly #retiredHandoffJournals = new Set<string>();
+
+	#detachHandoffJournal(): void {
+		const write = this.#handoffJournalWrite;
+		if (!write) return;
+		const claim = this.#sessionClaim;
+		this.#sessionClaim = undefined;
+		this.#handoffJournalWrite = undefined;
+		const file = this.#sessionFile!;
+		this.#retiredHandoffJournals.add(file);
+		void write.settled.promise.then(() => {
+			this.#retiredHandoffJournals.delete(file);
+			claim?.release?.();
+		});
+	}
+
+	/** A caller can send only from the last confirmed and installed branch. */
+	waitForHandoffJournal(): Promise<void> | undefined {
+		if (this.#handoffJournalConflict) return Promise.reject(this.#handoffJournalConflict);
+		return this.#handoffJournalWrite?.settled.promise.then(() => {
+			if (this.#handoffJournalConflict) throw this.#handoffJournalConflict;
+		});
+	}
+
+	async captureHandoffJournal(signal?: AbortSignal): Promise<HandoffJournalSource | undefined> {
+		if (!this.#persist || !this.#sessionFile) return undefined;
+		await untilAborted(signal, async () => {
+			if (this.#scopeLoad) await this.#scopeSettled();
+			if (this.#pendingWholeRewrite) await this.#pendingWholeRewrite;
+			signal?.throwIfAborted();
+			if (!this.#shouldHaveSessionFile()) await this.ensureOnDisk();
+			else if (this.#hasUnsavedEntries()) this.#appendToCurrentSessionFile();
+			if (this.#unconfirmedPublishPath) await this.#storage.confirmWrites?.(this.#unconfirmedPublishPath);
+			if (this.#pendingAppendConfirmations.size > 0) await Promise.all(this.#pendingAppendConfirmations);
+		});
+		await untilAborted(signal, async () => this.waitForHandoffJournal());
+		const file = this.#sessionFile;
+		const frontier = this.#frontierMatchingSessionFile();
+		const count = this.#entries.length;
+		if (!this.#storage.readJournalSnapshot || !this.#storage.appendJournal || !this.#storage.withJournalSnapshot) {
+			throw new Error("This storage cannot conditionally publish a handoff journal");
+		}
+		if (!frontier || frontier.confirmed !== count || frontier.issued !== count) {
+			throw this.#diskFailure ?? new Error("The handoff journal prefix is not confirmed");
+		}
+		const cell = this.#journalProvenance;
+		const whole = cell.wholeRevision;
+		const patch = cell.patchRevision;
+		const leaf = this.#index.leafId();
+		const current = () =>
+			this.#sessionFile === file &&
+			!this.#released &&
+			this.#journalProvenance === cell &&
+			cell.wholeRevision === whole &&
+			cell.patchRevision === patch &&
+			cell.activeWholeWrites === 0 &&
+			cell.activePatches === 0;
+		const snapshot = await untilAborted(signal, () => this.#storage.readJournalSnapshot!(file));
+		if (!current() || this.#index.leafId() !== leaf || this.#entries.length !== count) {
+			throw new HandoffJournalConflictError();
+		}
+		if (!snapshot || snapshot.bytes.length !== frontier.confirmedSize) {
+			throw (this.#handoffJournalConflict = new HandoffJournalConflictError());
+		}
+		return { file, snapshot, leaf, current };
+	}
+
+	async appendConfirmedCompaction<T>(
+		summary: string,
+		shortSummary: string | undefined,
+		firstKeptEntryId: string,
+		tokensBefore: number,
+		options: CompactionAppendOptions<T>,
+		adoption: HandoffAdoption,
+	): Promise<string> {
+		const signal = options.signal ?? new AbortController().signal;
+		const active = await this.captureHandoffJournal(signal);
+		const source = adoption.source ?? active;
+		const branch = this.getBranch();
+		if (
+			source &&
+			(!active ||
+				!source.current() ||
+				source.file !== active.file ||
+				source.snapshot.identity !== active.snapshot.identity ||
+				!active.snapshot.bytes.subarray(0, source.snapshot.bytes.length).equals(source.snapshot.bytes) ||
+				!branch.some(entry => entry.id === source.leaf))
+		) {
+			const error = new HandoffJournalConflictError();
+			if (source.current() && source.file === active?.file) this.#handoffJournalConflict = error;
+			throw error;
+		}
+		if (firstKeptEntryId && !branch.some(entry => entry.id === firstKeptEntryId)) {
+			throw new HandoffJournalConflictError();
+		}
+		const entry = this.#prepareCompactionEntry(summary, shortSummary, firstKeptEntryId, tokensBefore, options);
+		const count = this.#entries.length;
+		const prepared = adoption.prepare([...this.#entries, entry], entry);
+		const batch: SessionEntry[] = [entry];
+		if (prepared.evalSnapshot) {
+			const snapshot = prepared.evalSnapshot;
+			let id: string;
+			do id = generateId(this.#takenIds());
+			while (id === entry.id);
+			batch.push({
+				type: "custom_message",
+				id,
+				parentId: entry.id,
+				timestamp: new Date(snapshot.timestamp).toISOString(),
+				runtime: entry.runtime,
+				customType: snapshot.customType,
+				content: snapshot.content,
+				display: snapshot.display,
+				attribution: snapshot.attribution,
+			});
+		}
+		const install = () => {
+			for (const next of batch) this.#recordEntry(next, true);
+			prepared.install();
+		};
+		const notify = () => {
+			for (const next of batch) this.#notifyEntryAppended(next);
+			adoption.committed(entry);
+		};
+		signal.throwIfAborted();
+		if (!active) {
+			install();
+			notify();
+			return entry.id;
+		}
+		const frontier = this.#frontierMatchingSessionFile()!;
+		const layout: SessionLineLayout = {
+			lines: new Map(),
+			maskEpochs: new Map(),
+			resumes: new Map(),
+			complete: false,
+		};
+		let end = active.snapshot.bytes.length;
+		const lines = batch.map(next => {
+			const line = this.#lineFor(next, undefined, false, layout, end);
+			end += Buffer.byteLength(line);
+			return line;
+		});
+		const write: HandoffJournalWrite = { settled: Promise.withResolvers() };
+		const release = () => {
+			if (this.#handoffJournalWrite === write) this.#handoffJournalWrite = undefined;
+			write.settled.resolve();
+		};
+		await observeHandoffWrite(
+			submitted =>
+				this.#storage.appendJournal!(active.file, active.snapshot, lines, {
+					entryId: entry.id,
+					signal,
+					receipt: new JournalWrite(),
+					beforeSubmit: () => {
+						if (
+							!active.current() ||
+							this.#pendingDropOfSessionFile() ||
+							this.#sessionFileRelocating ||
+							this.#atomicEntryBatch ||
+							(this.#handoffJournalWrite !== undefined && this.#handoffJournalWrite !== write) ||
+							this.#handoffJournalConflict ||
+							this.#durable !== frontier ||
+							this.#entries.length !== count ||
+							this.#index.leafId() !== entry.parentId
+						) {
+							throw new HandoffJournalConflictError();
+						}
+						if (!this.#handoffJournalWrite) {
+							this.#handoffJournalWrite = write;
+							submitted();
+						}
+					},
+				}),
+			async (outcome, installed) => {
+				if (this.#released || (this.#handoffJournalWrite !== write && outcome.kind !== "refused")) {
+					release();
+					return;
+				}
+				try {
+					if (outcome.kind === "superseded") throw new HandoffJournalConflictError();
+					if (outcome.kind === "refused") {
+						if (
+							!signal.aborted &&
+							!sameJournalRevision(active.snapshot, await this.#storage.readJournalSnapshot!(active.file))
+						) {
+							throw new HandoffJournalConflictError();
+						}
+						throw outcome.error;
+					}
+					const adopted = await this.#storage.withJournalSnapshot!(active.file, snapshot => {
+						if (this.#released || this.#handoffJournalWrite !== write) return false;
+						if (!sameJournalRevision(outcome.read.journal, snapshot)) throw new HandoffJournalConflictError();
+						if (!active.current() || this.#entries.length !== count || this.#index.leafId() !== entry.parentId) {
+							throw new HandoffJournalConflictError();
+						}
+						const stored = (
+							Bun.JSONL.parse(outcome.read.journal.bytes.toString()) as (FileEntry | SessionTitleSlotEntry)[]
+						).filter((item): item is SessionEntry => item.type !== "session" && item.type !== "title");
+						const retained = activeBranch(stored);
+						if (
+							resolveSessionLeafId(stored) !== batch.at(-1)!.id ||
+							retained.find(item => item.id === entry.id)?.parentId !== entry.parentId ||
+							(firstKeptEntryId !== "" && !retained.some(item => item.id === firstKeptEntryId)) ||
+							stored.length !== count + batch.length ||
+							stored.some(
+								(item, index) => item.id !== (index < count ? this.#entries[index] : batch[index - count])?.id,
+							)
+						) {
+							throw new HandoffJournalConflictError();
+						}
+						let start = outcome.read.start;
+						for (const [index, next] of batch.entries()) {
+							const bytes = Buffer.byteLength(lines[index]);
+							const range = { start, bytes };
+							this.#storedLines.set(next.id, range);
+							rememberStoredSessionLine(next, range);
+							this.#lineMaskEpochs.set(next, {
+								epoch: layout.maskEpochs.get(next.id)!,
+								wholeRevision: this.#provenanceWholeRevision,
+							});
+							if (bytes > TRANSCRIPT_READ_CAP) this.#oversizedLines.add(next.id);
+							start += bytes;
+						}
+						if (layout.resumes.has(entry.id)) entry.resume = layout.resumes.get(entry.id);
+						this.#loadRevision++;
+						const size = outcome.read.journal.bytes.byteLength;
+						this.#durable = durableFrontier(this.#entriesGeneration, count + batch.length, size);
+						this.#expectedDiskSize = size;
+						install();
+						installed();
+						return true;
+					});
+					if (!adopted || this.#released || this.#handoffJournalWrite !== write) return;
+				} catch (error) {
+					if (
+						!this.#released &&
+						active.current() &&
+						(outcome.kind !== "refused" || error instanceof HandoffJournalConflictError)
+					) {
+						this.#handoffJournalConflict = new HandoffJournalConflictError();
+					}
+					throw error;
+				} finally {
+					release();
+				}
+				notify();
+				SessionManager.#storeAccepted(this.#storage, this);
+				if (signal.aborted) adoption.progress?.("saved");
+			},
+			signal,
+			adoption.progress,
+		);
+		return entry.id;
+	}
+
 	/**
 	 * Append a compaction as a child of the current leaf, then advance the leaf. The entry carries
 	 * its resume record, built before any reader sees the entry ({@link #resumeRecordFor}).
@@ -10926,16 +11268,20 @@ export class SessionManager {
 		shortSummary: string | undefined,
 		firstKeptEntryId: string,
 		tokensBefore: number,
-		options: {
-			details?: T;
-			fromExtension?: boolean;
-			preserveData?: Record<string, unknown>;
-			method?: CompactionMethod;
-			providerReplayThroughEntryId?: string;
-			tokensAfter?: number;
-			signal?: AbortSignal;
-		} = {},
+		options: CompactionAppendOptions<T> = {},
 	): string {
+		const entry = this.#prepareCompactionEntry(summary, shortSummary, firstKeptEntryId, tokensBefore, options);
+		this.#recordEntry(entry);
+		return entry.id;
+	}
+
+	#prepareCompactionEntry<T>(
+		summary: string,
+		shortSummary: string | undefined,
+		firstKeptEntryId: string,
+		tokensBefore: number,
+		options: CompactionAppendOptions<T>,
+	): CompactionEntry<T> {
 		if (this.#history) {
 			const kept = firstKeptEntryId || options.providerReplayThroughEntryId;
 			if (kept && !this.#index.has(kept)) this.#fence("compact from an entry before the loaded cut");
@@ -10964,8 +11310,7 @@ export class SessionManager {
 		const resume = this.#resumeRecordFor(entry);
 		if (resume) holdResumeRecord(entry, resume);
 		options.signal?.throwIfAborted();
-		this.#recordEntry(entry);
-		return entry.id;
+		return entry;
 	}
 
 	/**
@@ -11089,6 +11434,7 @@ export class SessionManager {
 	 */
 	async patchEntries(patches: readonly EntryPatch[]): Promise<void> {
 		if (patches.length === 0) return;
+		await this.waitForHandoffJournal();
 		const data = toEntryPatchData(patches);
 		const changes = patches.map(patch => {
 			const target = this.#index.get(patch.entryId);
@@ -11621,6 +11967,9 @@ export class SessionManager {
 	 * Existing entries are never modified or deleted.
 	 */
 	branch(branchFromId: string): void {
+		if (this.#handoffJournalWrite || this.#handoffJournalConflict) {
+			throw this.#handoffJournalConflict ?? new Error("Waiting for handoff journal confirmation");
+		}
 		if (!this.#index.has(branchFromId)) throw new Error(`Entry ${branchFromId} not found`);
 		if (this.#index.leafId() !== branchFromId) this.#branchSelectionVersion++;
 		this.#setLeaf(branchFromId);
@@ -11628,6 +11977,9 @@ export class SessionManager {
 
 	/** Reset the leaf to null so the next append creates a new root entry. */
 	resetLeaf(): void {
+		if (this.#handoffJournalWrite || this.#handoffJournalConflict) {
+			throw this.#handoffJournalConflict ?? new Error("Waiting for handoff journal confirmation");
+		}
 		if (this.#index.leafId() !== null) this.#branchSelectionVersion++;
 		this.#setLeaf(null);
 	}

@@ -1,0 +1,41 @@
+{
+  "request": {
+    "method": "POST",
+    "path": "/v1/default/banks/alpha/memories",
+    "body": {
+      "async": true,
+      "items": [
+        {
+          "document_id": "acme-doc-1",
+          "content": "The Acme widget compiler writes deterministic object archives to dist/widget.a during release builds.",
+          "update_mode": "replace",
+          "metadata": {
+            "issue": "ACME-1",
+            "repository": "acme/demo",
+            "commit": "1111111111111111111111111111111111111111"
+          },
+          "entities": [
+            {
+              "text": "ACME-1",
+              "type": "issue"
+            },
+            {
+              "text": "src/a.ts",
+              "type": "file"
+            }
+          ]
+        }
+      ]
+    }
+  },
+  "status": 200,
+  "response": {
+    "success": true,
+    "bank_id": "alpha",
+    "items_count": 1,
+    "async": true,
+    "operation_id": "bcdf33f8-e70d-4297-a004-d4e8943e9cca",
+    "operation_ids": null,
+    "usage": null
+  }
+}

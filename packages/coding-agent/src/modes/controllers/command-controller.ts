@@ -2419,36 +2419,64 @@ export class CommandController {
 		);
 		this.ctx.statusContainer.addChild(handoffLoader);
 		this.ctx.ui.requestRender();
+		const session = this.ctx.session;
+		let stoppedWaiting = false;
 
 		try {
-			// Handoff generation runs as a oneshot request; the document is then
-			// committed as a compaction entry on this session.
-			const result = await this.ctx.session.handoff(customInstructions, { origin: "outside" });
+			const result = await session.handoff(customInstructions, {
+				origin: "outside",
+				onJournalProgress: status => {
+					if (this.ctx.session !== session) return;
+					switch (status) {
+						case "waiting":
+							handoffLoader.setMessage(
+								`Waiting to save handoff. ${appKey(this.ctx.keybindings, "app.interrupt")} to cancel.`,
+							);
+							break;
+						case "checking":
+							handoffLoader.setMessage("Checking whether the handoff was saved");
+							break;
+						case "interrupted":
+							stoppedWaiting = true;
+							this.ctx.showStatus("Stopped waiting. The handoff may still be saved.");
+							break;
+						case "saved":
+							this.ctx.showStatus("The handoff was saved.");
+							break;
+					}
+				},
+			});
 
 			if (!result) {
 				this.ctx.showError("Handoff cancelled");
 				return;
 			}
 
-			// Rebuild chat from the session, which now shows the handoff compaction divider.
 			this.ctx.clearTransientSessionUi();
-			await this.ctx.renderInitialMessages();
-			this.ctx.statusLine.invalidate();
-			this.ctx.updateEditorBorderColor();
-			await this.ctx.reloadTodos();
-
-			this.ctx.present([
-				new Spacer(1),
-				new Text(
-					`${theme.fg("accent", `${theme.status.success} Context handed off and compacted in place`)}`,
-					1,
-					1,
-				),
-			]);
-			if (result.savedPath) {
-				this.ctx.showStatus(`Handoff document saved to: ${result.savedPath}`);
-			}
+			void (async () => {
+				await this.ctx.renderInitialMessages();
+				if (this.ctx.session !== session) return;
+				this.ctx.statusLine.invalidate();
+				this.ctx.updateEditorBorderColor();
+				await this.ctx.reloadTodos();
+				if (this.ctx.session !== session) return;
+				this.ctx.present([
+					new Spacer(1),
+					new Text(
+						`${theme.fg("accent", `${theme.status.success} Context handed off and compacted in place`)}`,
+						1,
+						1,
+					),
+				]);
+				if (result.savedPath) this.ctx.showStatus(`Handoff document saved to: ${result.savedPath}`);
+				this.ctx.ui.requestRender(true, { clearScrollback: true });
+			})().catch(error => {
+				logger.warn("Could not render the committed handoff", {
+					error: error instanceof Error ? error.message : String(error),
+				});
+			});
 		} catch (error) {
+			if (stoppedWaiting) return;
 			const message = error instanceof Error ? error.message : String(error);
 			// `session.handoff()` normalizes genuine cancellations to this exact message; a
 			// provider error (even one named AbortError) is re-thrown verbatim so it surfaces
