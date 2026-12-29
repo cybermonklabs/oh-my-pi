@@ -119,7 +119,8 @@ test.each([
 			await withTimeout(Promise.all(sent), 10_000, "a notice never left the bus");
 			await nextTurn(actualTimer);
 			expect(bus.unreadCount(ownerId)).toBe(mode === "unread" ? mailboxCap : 0);
-			expect(timers.length).toBe(notices);
+			// A notice a reader took gives its row a window that starts at the read, so a read row has two.
+			expect(timers.length).toBe(mode === "unread" ? notices : notices * 2);
 			for (const fire of timers) fire();
 			const viewer = { instanceId: "owner-conversation", holdsEntry: undefined };
 			const readable = refs.filter(ref => manager.inspectResult(ref, viewer).visible);

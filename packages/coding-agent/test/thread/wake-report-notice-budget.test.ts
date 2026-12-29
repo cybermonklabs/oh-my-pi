@@ -17,8 +17,8 @@ const rows = useRouteRows({ name: "wake-report-notice-budget" });
 const payload = "WAKE-R22-NOTICE-BUDGET-RESULT";
 const ownerId = "ReportOwner";
 const rootOwner = "RootOwner";
-/** `HELD_RESULT_BUDGET` in `src/async/job-manager.ts`: what the promises of lost reports hold at once. */
-const budget = 100;
+/** `HELD_RESULT_BUDGET` in `src/async/job-manager.ts`: the mailbox cap less the slot kept for withdrawals. */
+const budget = 99;
 
 afterEach(() => {
 	vi.restoreAllMocks();
@@ -178,8 +178,8 @@ test("notices waiting for a session to admit them cost the same as notices in a 
 			readable: readable.length,
 			first: manager.getJob(refs[0]!.id) !== undefined,
 			withdrawn: withdrawn.length,
-			withdrawnNames: withdrawn.filter(body => body.includes(`Job ${refs[0]!.id} `)).length,
-		}).toEqual({ readable: budget, first: false, withdrawn: 1, withdrawnNames: 1 });
+			named: withdrawn.some(body => new RegExp(`\\b${refs[0]!.id}\\b`).test(body)),
+		}).toEqual({ readable: budget, first: false, withdrawn: 1, named: true });
 	} finally {
 		for (const admit of admissions) admit();
 		vi.restoreAllMocks();

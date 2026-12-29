@@ -65,6 +65,7 @@ type ManagerKind = "local" | "remote";
 function serveTestBus(): RpcServe<IrcBus, IrcBusProtocol> {
 	return {
 		send: (bus, msg, signal, onKept) => bus.send(msg, signal, onKept),
+		retract: (bus, agentId, from, bodyIncludes) => bus.retract(agentId, from, bodyIncludes),
 		sentSince: (bus, from, to, sinceTs, toInstance) => bus.sentSince(from, to, sinceTs, toInstance),
 		sentRunsSince: (bus, from, to, sinceTs, sessionKey, toInstance) =>
 			bus.sentRunsSince(from, to, sinceTs, sessionKey, toInstance),
