@@ -4,14 +4,14 @@ import type {
 	SqlSessionStorageTransaction,
 } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { openLeaseDb, reserveWrapped } from "./sql-session-lease-fixture";
-const URL = process.env.OMP_TEST_SQL_MYSQL_URL!;
+const URL = process.env.OMP_TEST_SQL_MYSQL_URL;
 const P = "/sessions/project/current.jsonl";
 const A = "01a1f600-0000-7000-8000-00000000000a";
 const B = "01a1f600-0000-7000-8000-00000000000b";
 const header = (id: string) => `${JSON.stringify({ type: "session", id })}\n`;
 for (const isolation of ["READ COMMITTED", "REPEATABLE READ"]) {
-	it(`a stale path delete preserves a newly written file and its row at ${isolation}`, async () => {
-		await using db = await openLeaseDb("mysql", URL);
+	it.skipIf(!URL)(`a stale path delete preserves a newly written file and its row at ${isolation}`, async () => {
+		await using db = await openLeaseDb("mysql", URL!);
 		const [before] = await db.sql("SELECT @@global.transaction_isolation AS level");
 		await db.sql(`SET GLOBAL TRANSACTION ISOLATION LEVEL ${isolation}`);
 		try {
