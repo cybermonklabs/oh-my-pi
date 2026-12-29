@@ -9618,7 +9618,8 @@ export class SessionManager {
 		// Stored states match the stored prefix, not the live values a masked write leaves in memory. Never jump to a
 		// compaction appended here: a partial manager keeps its loaded cut, and a whole manager folds from init().
 		const records = this.storeMask() === null ? true : (this.#history?.compactionId ?? false);
-		const revision = `${this.#bodyRevision}:${this.#loadRevision}:${sessionReducersDigest()}:${records}`;
+		// The read compares the declaration/settings digest itself, so the revision leaves it out: one digest per read.
+		const revision = `${this.#bodyRevision}:${this.#loadRevision}:${records}`;
 		const branch = this.#index.branchView(false);
 		try {
 			const record = this.#history?.record;
