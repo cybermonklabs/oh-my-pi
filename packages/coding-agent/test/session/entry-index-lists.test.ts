@@ -10,8 +10,8 @@
  * 120,000 entries the two hold less than 4 bytes an entry.
  */
 import { afterEach, beforeEach, describe, expect, it, type Mock, spyOn } from "bun:test";
-import { heapStats } from "bun:jsc";
 import * as fs from "node:fs";
+import * as path from "node:path";
 import type { AssistantMessage, ToolResultMessage, UserMessage } from "@oh-my-pi/pi-ai";
 import * as coldEntries from "@oh-my-pi/pi-coding-agent/session/cold-entries";
 import { type ColdMarkChanges, coldMarkChanges } from "@oh-my-pi/pi-coding-agent/session/cold-mark-changes";
@@ -36,7 +36,6 @@ import {
 } from "@oh-my-pi/pi-coding-agent/session/transcript/tool-execution";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { ZERO_USAGE } from "../helpers/agent-session-9";
-import { collectGarbage } from "../helpers/heap-snapshot";
 
 const T0 = Date.parse("2026-12-01T08:00:00.000Z");
 /** The custom type of an entry no index records a fact of: what a change turns into a job frame. */
@@ -46,12 +45,27 @@ const CALLS = ["c0", "c1", "c2", "c3"];
 const LONG = 120_000;
 /**
  * The bytes for each entry the two indexes the appends fed may hold. An index that keeps an array of a slot per entry
- * holds 8 bytes an entry or more. A count holds what it counts alive through its collections ({@link held}), and the
- * count after a release waits until weak references show the released targets gone. The control counts one array of a
- * slot per entry by the same protocol and must find more than 6 bytes an entry, 8 less the collections' noise: above
- * this bound, so either index keeping such an array fails it.
+ * holds 8 bytes an entry or more. A count holds what it counts alive through its collections, and the count after a
+ * release waits until weak references show the released targets gone. The control counts one array of a slot per entry
+ * by the same protocol and must find more than 6 bytes an entry, 8 less the collections' noise: above this bound, so
+ * either index keeping such an array fails it.
  */
 const BYTES_PER_ENTRY = 4;
+/** Counts those bytes in a process of its own: here the counts would include what other test files left behind. */
+const BYTES_PROBE = path.join(import.meta.dir, "../fixtures/entry-index-bytes-probe.ts");
+
+/** The probe's JSON line: bytes of its whole heap, and whether what it let go was gone at the next count. */
+interface ProbedBytes {
+	entries: number;
+	withCopy: number;
+	copyGone: boolean;
+	withoutCopy: number;
+	replaced: boolean;
+	withIndexes: number;
+	indexesGone: boolean;
+	withoutIndexes: number;
+}
+
 let clock = 0;
 
 function prompt(text: string): UserMessage {
@@ -381,52 +395,6 @@ function check(manager: SessionManager, label: string): void {
 		if (!Bun.deepEquals(factsOf(control.facts, ids, length), expected)) diverge(control.name, label);
 	}
 	where = `since ${label}`;
-}
-
-async function settledBytes(): Promise<number> {
-	await collectGarbage();
-	return heapStats().heapSize;
-}
-
-/**
- * What a count of the heap holds alive through the collections before it. A module binding stays rooted across every
- * await; a local the test no longer reads need not, as the engine saves across a suspension only the locals read
- * after it.
- */
-const held: {
-	manager?: SessionManager;
-	indexes?: readonly SessionEntryIndexHooks[];
-	copy?: readonly SessionEntry[];
-} = {};
-
-/**
- * Full collections until every target of `refs` is gone, at most 20; whether they all went. Each round starts in a
- * fresh task ({@link collectGarbage}): a target a round finds alive stays alive to the end of the task that read it.
- */
-async function collected(refs: readonly WeakRef<object>[]): Promise<boolean> {
-	for (let round = 0; round < 20; round++) {
-		await collectGarbage(1);
-		if (refs.every(ref => ref.deref() === undefined)) return true;
-	}
-	return false;
-}
-
-/**
- * An array of a slot per entry of `entries`, built by appends as an index keeping one would, held in `held.copy`. Built
- * in a call that returns only a weak reference, so once `held` lets go nothing else holds it.
- */
-function holdCopyOf(entries: readonly SessionEntry[]): WeakRef<object> {
-	const copy: SessionEntry[] = [];
-	for (let position = 0; position < entries.length; position++) copy[position] = entries[position]!;
-	held.copy = copy;
-	return new WeakRef(copy);
-}
-
-/** The session's tool facts and cold-mark indexes, held in `held.indexes`; weak references to them, as for a copy. */
-function holdIndexesOf(manager: SessionManager): WeakRef<object>[] {
-	const indexes = [manager.entryIndex(toolFactsIndex), manager.entryIndex(coldMarkChanges)];
-	held.indexes = indexes;
-	return indexes.map(index => new WeakRef(index));
 }
 
 describe("the tool facts and cold-mark indexes over the session's own entry list", () => {
@@ -804,36 +772,35 @@ describe("the tool facts and cold-mark indexes over the session's own entry list
 });
 
 describe("the bytes the tool facts and cold-mark indexes hold", () => {
-	afterEach(() => {
-		held.manager = undefined;
-		held.indexes = undefined;
-		held.copy = undefined;
-	});
-
 	// Every full collection scans each slot of a per-entry array: on a long session, at each one a compaction forces.
 	it("hold no slot per entry for a branch of 120,000 entries the session appended", async () => {
-		const manager = SessionManager.inMemory(process.cwd());
-		held.manager = manager;
-		for (let n = 0; n < LONG; n++) manager.appendCustomEntry(STEP);
-		expect(manager.getLoadedBranch().length).toBe(LONG);
+		using dir = TempDir.createSync("@omp-entry-index-bytes-");
+		const child = Bun.spawn([process.execPath, BYTES_PROBE, String(LONG)], {
+			env: {
+				...process.env,
+				HOME: path.join(dir.path(), "home"),
+				USERPROFILE: path.join(dir.path(), "home"),
+				PI_CODING_AGENT_DIR: path.join(dir.path(), "agent"),
+			},
+			stdout: "pipe",
+			stderr: "pipe",
+		});
+		const [stdout, stderr, exitCode] = await Promise.all([
+			new Response(child.stdout).text(),
+			new Response(child.stderr).text(),
+			child.exited,
+		]);
+		expect(exitCode, stderr).toBe(0);
+		const probed = JSON.parse(stdout) as ProbedBytes;
+		expect(probed.entries).toBe(LONG);
 
 		// The control comes first, so it holds where the bound below fails: the counts see one array of a slot per entry.
-		const copy = holdCopyOf(manager.getEntriesView());
-		const withCopy = await settledBytes();
-		held.copy = undefined;
-		expect(await collected([copy])).toBe(true);
-		const withoutCopy = await settledBytes();
-		expect((withCopy - withoutCopy) / LONG).toBeGreaterThan(6);
+		expect(probed.copyGone, stdout).toBe(true);
+		expect((probed.withCopy - probed.withoutCopy) / LONG, stdout).toBeGreaterThan(6);
 
-		// The instances the appends fed. A change naming no entry replaces them, and then only `held` holds them.
-		const indexes = holdIndexesOf(manager);
-		manager.notifyBodyMutated();
-		expect(held.indexes?.includes(manager.entryIndex(toolFactsIndex))).toBe(false);
-		expect(held.indexes?.includes(manager.entryIndex(coldMarkChanges))).toBe(false);
-		const holding = await settledBytes();
-		held.indexes = undefined;
-		expect(await collected(indexes)).toBe(true);
-		const released = await settledBytes();
-		expect((holding - released) / LONG).toBeLessThan(BYTES_PER_ENTRY);
+		// The instances the appends fed, which fresh ones had replaced in the session when they were counted.
+		expect(probed.replaced, stdout).toBe(true);
+		expect(probed.indexesGone, stdout).toBe(true);
+		expect((probed.withIndexes - probed.withoutIndexes) / LONG, stdout).toBeLessThan(BYTES_PER_ENTRY);
 	}, 120_000);
 });
