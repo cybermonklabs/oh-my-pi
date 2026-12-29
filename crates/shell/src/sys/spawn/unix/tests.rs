@@ -933,6 +933,45 @@ fn a_busy_tracked_program_is_tracked_once_it_runs() {
 	assert_eq!(dir.reported(), ["made: - -> new"]);
 }
 
+/// Failure mode: the socket a tracked program's child passes its filter's
+/// listener on by has the number of a descriptor the program gets (`5>log`,
+/// the 63 of a `<(…)`), of the measuring helper's, or of one its redirections
+/// change: installing that descriptor closes the socket, and the program ends
+/// with status 126 before it runs. The socket's number is the lowest free one,
+/// so each number near that is tried; alone, as other tests open descriptors.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_tracked_programs_descriptors_leave_its_tracking_socket() {
+	if !alone("a_tracked_programs_descriptors_leave_its_tracking_socket") {
+		return;
+	}
+	if !super::seccomp::supported() {
+		say_skip("seccomp tracking is unavailable here");
+		return;
+	}
+	let s = spawner(Sessions::Detach, Duration::from_secs(2));
+	let env = EnvView::default();
+	let a = sh("echo new > made");
+	let mut failed = Vec::new();
+	for start in TrackedStart::ALL {
+		let next = std::fs::File::open("/dev/null").unwrap().as_raw_fd();
+		for target in next.max(3)..next + 16 {
+			let dir = TrackedDir::new(&[]);
+			let mut sp = spec(&a, &env, NEW);
+			sp.cwd = dir.root.as_os_str().as_encoded_bytes().as_bstr();
+			if start != TrackedStart::Redirected {
+				sp.extra_fds = vec![(target, StdioSpec::Null)];
+			}
+			let status = start.run(&s, sp, &dir, target).map_err(|e| e.to_string());
+			let reported = dir.reported();
+			if status != Ok(ExitStatus::Exited(0)) || reported != ["made: - -> new"] {
+				failed.push(format!("{start:?} with fd {target}: {status:?}, {reported:?}"));
+			}
+		}
+	}
+	assert!(failed.is_empty(), "{failed:#?}");
+}
+
 /// Failure mode: a child the shell starts has another command's output pipe
 /// until its exec is over, which beside busy CPUs takes over a second at a
 /// low priority: a cancelled command waits as long for the end of its own
