@@ -25253,23 +25253,19 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		await this.#modelRegistry.awaitInitialBackgroundRefresh(this.#modelDiscoveryAbortController.signal);
 		if (this.#isDisposed) return;
 		// Only silently re-metadata the startup-bound route: bail if the user
-		// switched models while discovery was in flight.
-		if (
-			requestedAtStartup &&
-			this.#requestedModel &&
-			formatModelStringWithRouting(this.#requestedModel) === formatModelStringWithRouting(requestedAtStartup)
-		) {
-			const refreshedRequested = this.#refitModelMetadata(this.#requestedModel);
-			if (describesDifferently(this.#requestedModel, refreshedRequested)) this.#requestedModel = refreshedRequested;
-		}
+		// switched models while discovery was in flight. A model requested while
+		// that route still serves a run takes its own row's description too: the
+		// next run installs it.
+		const isSameRoute = (model: Model | undefined, other: Model | undefined): boolean =>
+			!!model && !!other && formatModelStringWithRouting(model) === formatModelStringWithRouting(other);
 		const current = this.model;
-		if (
-			!boundAtStartup ||
-			!current ||
-			formatModelStringWithRouting(current) !== formatModelStringWithRouting(boundAtStartup)
-		) {
-			return;
+		const servesStartupRoute = isSameRoute(current, boundAtStartup);
+		const requested = this.#requestedModel;
+		if (requested && (servesStartupRoute || isSameRoute(requested, requestedAtStartup))) {
+			const refreshedRequested = this.#refitModelMetadata(requested);
+			if (describesDifferently(requested, refreshedRequested)) this.#requestedModel = refreshedRequested;
 		}
+		if (!current || !servesStartupRoute) return;
 		const refreshed = this.#refitModelMetadata(current);
 		if (!describesDifferently(current, refreshed) || !this.agent.refitModel(refreshed)) return;
 		await this.#reconcileModelDependentState(refreshed);
