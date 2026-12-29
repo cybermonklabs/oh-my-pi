@@ -36,7 +36,8 @@ type Source = { messages: Message[]; model?: string; folder: string };
 /** A method of omp's session manager that its type for extensions leaves out. */
 type ImageReader = { resolveReadOnlyImages?(messages: Message[]): Promise<Message[]> };
 
-const ADDRESS = /^(artifact|local|history|agent):\/\/([^:]*)(:.*)?$/;
+// In each spelling that omp takes: any case, one slash (`local:/x`), and behind a folder (`/repo/local://x`).
+const ADDRESS = /^(?:.*\/)?(artifact|local|history|agent):\/\/?([^:]*)(:.*)?$/i;
 
 const messageOf = (error: unknown): string => (error instanceof Error ? error.message : String(error));
 
@@ -50,12 +51,15 @@ export default function seance(pi: ExtensionAPI, readLimitMs = READ_LIMIT_MS): v
 	// session: a later edit of the `extensions` setting takes effect in the next one.
 	const roots = cfgExtensions.get(omp.settings);
 	if (!roots.includes(AGENT_ROOT)) cfgExtensions.override(omp.settings, [...roots, AGENT_ROOT]);
+	// omp's interface loads an extension it has seen before only after the `task` tool has listed the agents, unless
+	// the extension has a handler for this event.
+	pi.on("resources_discover", () => undefined);
 
 	const locate = async (name: string, cwd: string): Promise<string> => {
 		if (/[/\\]|\.jsonl$/.test(name)) return resolve(cwd, name.replace(/^~(?=\/)/, homedir()));
 		const found = await omp.resolveResumableSession(name, cwd);
 		if (found?.session.id === name) return found.session.path;
-		throw new Error(`No stored session has the ID ${name}. Give the whole ID, or the path of the session's .jsonl file.`);
+		throw new Error(`omp's own session store has no session with the ID ${name}. Give the whole ID, or for a session stored elsewhere the path of its .jsonl file.`);
 	};
 
 	// Where omp keeps the subagents and stored outputs of the session at `path`: the folder of the session a person
@@ -88,12 +92,11 @@ export default function seance(pi: ExtensionAPI, readLimitMs = READ_LIMIT_MS): v
 		await storage.load?.({ prefixes: [`${folder}/`] });
 		return storage.listUnderSync?.(`${folder}/`, "*.jsonl") ?? [];
 	};
-	const copies = new Map<string, string>();
-	const copyOf = async (row: string, ctx: ExtensionContext): Promise<string> => {
-		const id = copies.has(row) ? undefined : await ctx.sessionManager.saveArtifact(await omp.defaultSessionStorage().readText(row));
-		const copy = copies.get(row) ?? (id && (await ctx.sessionManager.getArtifactPath(id)));
+	const copies = new Map<string, Promise<string>>();
+	const copyRow = async (row: string, ctx: ExtensionContext): Promise<string> => {
+		const id = await ctx.sessionManager.saveArtifact(await omp.defaultSessionStorage().readText(row));
+		const copy = id && (await ctx.sessionManager.getArtifactPath(id));
 		if (!copy) throw new Error(`The transcript ${basename(row)} could not be copied out of the session database.`);
-		copies.set(row, copy);
 		return copy;
 	};
 
@@ -116,7 +119,11 @@ export default function seance(pi: ExtensionAPI, readLimitMs = READ_LIMIT_MS): v
 		}
 		const id = name.split(/[/?#]/)[0];
 		const row = rows.find(key => basename(key) === `${id}.jsonl`);
-		if (row) return copyOf(row, ctx);
+		if (row) {
+			const copy = copies.get(row) ?? copyRow(row, ctx);
+			copies.set(row, copy);
+			return copy;
+		}
 		const file = files.find(entry =>
 			scheme === "artifact" ? entry.startsWith(`${id}.`) && dirname(entry) === "."
 			: scheme === "local" ? entry === join("local", name)
@@ -130,7 +137,7 @@ export default function seance(pi: ExtensionAPI, readLimitMs = READ_LIMIT_MS): v
 	const inSource = async (folder: string, path: string, ctx: ExtensionContext): Promise<string> => {
 		const parts = path.split(";").map(async part => {
 			const [, scheme, name = "", lines = ""] = ADDRESS.exec(part.trim()) ?? [];
-			return scheme ? (await fileAt(folder, scheme, name, ctx)) + lines : part;
+			return scheme ? (await fileAt(folder, scheme.toLowerCase(), name, ctx)) + lines : part;
 		});
 		return (await Promise.all(parts)).join(";");
 	};

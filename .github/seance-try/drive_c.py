@@ -1,6 +1,6 @@
 """The finished seance extension, linked into the agent directory as the installer links it, in both real programs.
 usage: python3 -I drive_c.py WORKDIR (new, empty) [CASE...]"""
-import glob, hashlib, json, os, random, shutil, sqlite3, struct, subprocess, sys, time, zlib
+import fcntl, glob, hashlib, json, os, pty, random, re, select, shutil, signal, sqlite3, struct, subprocess, sys, termios, time, zlib
 
 W = os.path.abspath(sys.argv[1])
 ONLY = sys.argv[2:]
@@ -302,6 +302,84 @@ def case_sql():
     for t in tables:
         lost = [r for r in rows[t] if r not in set(later[t])]
         check(f"every row of {t} from before is unchanged", not lost, [l[:300] for l in lost])
+
+
+def screen(prompt, seconds=60):
+    """One session in omp's interface: types `prompt` once the screen is quiet, and gives the main agent's requests."""
+    before = len(os.listdir(f"{W}/log"))
+    pid, fd = pty.fork()
+    if pid == 0:
+        os.chdir(f"{W}/proj")
+        os.execvpe(NEW[0], [*NEW, "--auto-approve", "--model", "fake/caller-model"], {**ENV, "TERM": "xterm-256color"})
+    fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 50, 160, 0, 0))
+    seen, sent, last, start, q = b"", False, time.time(), time.time(), []
+    while time.time() - start < seconds:
+        if select.select([fd], [], [], 0.2)[0]:
+            try:
+                data = os.read(fd, 65536)
+            except OSError:
+                break
+            seen += data
+            last = time.time()
+        if not sent and time.time() - start > 8 and (time.time() - last > 1.5 or time.time() - start > 20):
+            os.write(fd, prompt.encode())
+            time.sleep(0.5)
+            os.write(fd, b"\r")
+            sent = True
+        try:
+            q = [x for x in requests(before) if x.get("tools")]
+        except json.JSONDecodeError:
+            continue
+        if q:
+            break
+    os.kill(pid, signal.SIGKILL)
+    os.waitpid(pid, 0)
+    os.close(fd)
+    if not q:
+        print("  screen:", re.sub(rb"\x1b[^a-zA-Z]*[a-zA-Z]", b"", seen)[-600:])
+    return q
+
+
+def case_screen():
+    # omp loads an extension it has seen before after the session exists, unless it is needed at the start.
+    for n in (1, 2, 3):
+        q = screen("ASK one")
+        task = [t for t in q[0]["tools"] if t["function"]["name"] == "task"] if q else []
+        check(f"interface, start {n}: the task tool lists the agent", "sourceSession: <session ID" in json.dumps(task), f"control, lists reviewer: {'reviewer' in json.dumps(task)}")
+
+
+def case_large():
+    small = make_source("large-seed", f"REMEMBER the code word {WORD}")
+    lines = [json.loads(l) for l in open(small)]
+    head = [l for l in lines if l["type"] != "message"]
+    user, reply = [l for l in lines if l["type"] == "message"][:2]
+    path, last, n = f"{W}/large.jsonl", head[-1].get("id"), 0
+    with open(path, "w") as f:
+        for l in head:
+            f.write(json.dumps(l) + "\n")
+
+        def add(entry):
+            nonlocal last, n
+            n += 1
+            entry = {**entry, "id": f"{n:08x}", "parentId": last}
+            last = entry["id"]
+            f.write(json.dumps(entry) + "\n")
+
+        filler = {**user, "message": {**user["message"], "content": [{"type": "text", "text": "old talk " * 11000}]}}
+        while f.tell() < 250_000_000:
+            add(filler)
+            add(reply)
+        add(user)
+        kept = last
+        add(reply)
+        add({"type": "compaction", "timestamp": user["timestamp"], "summary": "The old talk was about nothing.", "firstKeptEntryId": kept, "tokensBefore": 1000})
+        add(user)
+        add(reply)
+    before, at = digest(path), time.time()
+    q, kids, got = consult("large", [item(path)])
+    check(f"a source of {os.path.getsize(path) >> 20} MB: known", any("known=yes" in g for g in got), f"{time.time() - at:.1f} s for the whole consult; {[g[:200] for g in got[-1:]]}")
+    check("the large source is unchanged", digest(path) == before)
+    os.remove(path)
 
 
 def case_sql_subagent():
