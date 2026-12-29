@@ -14,9 +14,12 @@
 use bstr::BString;
 use serde::{Deserialize, Serialize};
 
-use crate::bash::vm::zsh::{
-	terminfo_db::{TParm, TermInfo, tparm, tputs},
-	wcwidth::wcwidth,
+use crate::bash::{
+	FdRef, Mark,
+	vm::zsh::{
+		terminfo_db::{TParm, TermInfo, tparm, tputs},
+		wcwidth::wcwidth,
+	},
 };
 
 /// `A_BLINK`.
@@ -150,6 +153,20 @@ impl Screen {
 	}
 }
 
+/// The part of the screen `zcurses input` writes that a writer thread took
+/// last and that has not settled, with the descriptor it went to. Live state
+/// of that file: not saved, and not part of any value it sits in.
+#[derive(Clone, Debug, Default)]
+pub struct Unsettled(pub Option<(FdRef, Mark)>);
+
+impl PartialEq for Unsettled {
+	fn eq(&self, _: &Self) -> bool {
+		true
+	}
+}
+
+impl Eq for Unsettled {}
+
 /// The state of curses (ncurses' `SCREEN`, its windows, and zsh's tables).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Curses {
@@ -198,6 +215,9 @@ pub struct Curses {
 	pub fifo:        Vec<u8>,
 	/// Output not written yet (ncurses' output buffer).
 	pub pending:     Vec<u8>,
+	/// The part before `pending`, while a writer thread still writes it.
+	#[serde(skip)]
+	pub unsettled:   Unsettled,
 	/// The terminal modes before `zcurses init` (zsh `saved_tty_state`).
 	pub saved_tty:   Option<crate::bash::Termios>,
 	/// The terminal modes curses set (zsh `curses_tty_state`).
@@ -238,6 +258,7 @@ impl Curses {
 			keypad_xmit: false,
 			fifo: Vec::new(),
 			pending: Vec::new(),
+			unsettled: Unsettled::default(),
 			saved_tty: None,
 			prog_tty: None,
 			mouse_on: false,
