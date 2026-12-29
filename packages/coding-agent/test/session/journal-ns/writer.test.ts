@@ -541,9 +541,20 @@ ns.tryWithGates([fam], gates => ns.replaceOwned(gates, writer, sealed, writer.re
 			const successor = sessionHeader(sessionId) + message(3);
 			const sealed = sealedStage(family, successor);
 			cleanups.push(() => releaseStage(sealed));
-			ok(tryWithGates([family], gates => replaceOwned(gates, second, sealed, second.receipt.version)));
-			fs.writeSync(oldFd, message(4), Buffer.byteLength(initial));
-			fs.closeSync(oldFd);
+			const replace = () =>
+				tryWithGates([family], gates => replaceOwned(gates, second, sealed, second.receipt.version));
+			if (renameNeedsClosedTarget()) {
+				// The host claims the name while any process holds a descriptor on it: the replacement is refused until
+				// this raw descriptor is closed, so no descriptor opened before a replacement reaches past it here.
+				expect(replace()).toMatchObject({ kind: "io", path: file, code: "EPERM" });
+				expect(fs.readFileSync(file, "utf8")).toBe(initial);
+				fs.closeSync(oldFd);
+				ok(replace());
+			} else {
+				ok(replace());
+				fs.writeSync(oldFd, message(4), Buffer.byteLength(initial));
+				fs.closeSync(oldFd);
+			}
 			expect(fs.readFileSync(file, "utf8")).toBe(successor);
 			expect(appendOwned(first, bytes(message(5)))).toMatchObject({ kind: "changed" });
 			ok(appendOwned(second, bytes(message(6))));

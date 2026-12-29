@@ -576,7 +576,7 @@ say(ns.tryWithGates([fam], gates => ns.retireOwned(gates, writer, { kind: "delet
 			const sealed = sealedStage(target, fs.readFileSync(file));
 			cleanups.push(() => releaseStage(sealed));
 			const destinationFamily = mutableFamily(destination.path);
-			return ok(
+			const receipt = ok(
 				tryWithGates([target, source.family, destinationFamily], gates =>
 					publishAbsent(gates, target, sealed, {
 						kind: "archive-member",
@@ -586,6 +586,10 @@ say(ns.tryWithGates([fam], gates => ns.retireOwned(gates, writer, { kind: "delet
 					}),
 				),
 			);
+			// The stage's pinned descriptor followed its bytes to the published name. A host that claims a name through
+			// every open descriptor would refuse a later replacement of that name, so the copy is left held by nobody.
+			releaseStage(sealed);
+			return receipt;
 		}
 
 		function rootGates(file: string, archiveReceipt: PublishReceipt): GateTarget[] {
