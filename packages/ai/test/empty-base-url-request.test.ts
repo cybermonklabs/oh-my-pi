@@ -65,16 +65,18 @@ describe("a transport with no base URL of its own refuses before it sends", () =
 		await withEnv({ OPENAI_BASE_URL: undefined }, async () => {
 			for (const baseUrl of ["", "   "]) {
 				const urls: string[] = [];
+				// A status the transport does not retry, so each root is sent once: a transient one (408, 429, 5xx)
+				// is sent again on a 0.5-8 s backoff, about 15 s for each root, and this case reads only the address.
 				const fetch = async (input: string | URL | Request) => {
 					urls.push(input instanceof Request ? input.url : String(input));
-					return new Response("{}", { status: 599 });
+					return new Response("{}", { status: 400 });
 				};
 				await stream(
 					{ ...rootlessModel("openai-responses", "openai"), baseUrl },
 					{ messages: [{ role: "user", content: "hi", timestamp: 0 }] },
 					{ apiKey: "probe-key", fetch },
 				).result();
-				expect({ baseUrl, urls: [...new Set(urls)] }).toEqual({
+				expect({ baseUrl, urls }).toEqual({
 					baseUrl,
 					urls: ["https://api.openai.com/v1/responses"],
 				});

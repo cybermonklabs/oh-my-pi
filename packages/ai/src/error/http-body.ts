@@ -60,14 +60,21 @@ function usableCode(value: unknown): string | undefined {
 }
 
 /**
- * The error object a body or stream frame carries: its `error`, else a Responses event's `response.error` (or
- * `response.status_details.error`), each unwrapped from at most two more `error` wrappings (an Azure-compatible gate
- * double-wraps `{ error: { error: { code, message } } }`). Bounded, so a deep payload cannot extend the read.
+ * The places a body or stream frame can carry its error, in order: its `error`, a Responses event's
+ * `response.error`, then `response.status_details.error`.
  */
-function bodyError(parsed: Record<string, unknown>): unknown {
+function bodyErrorPlaces(parsed: Record<string, unknown>): unknown[] {
 	const response = isRecord(parsed.response) ? parsed.response : undefined;
 	const statusDetails = isRecord(response?.status_details) ? response.status_details : undefined;
-	let error: unknown = parsed.error ?? response?.error ?? statusDetails?.error;
+	return [parsed.error, response?.error, statusDetails?.error];
+}
+
+/**
+ * An error from one of {@link bodyErrorPlaces}, unwrapped from at most two more `error` wrappings (an
+ * Azure-compatible gate double-wraps `{ error: { error: { code, message } } }`). Bounded, so a deep payload cannot
+ * extend the read.
+ */
+function unwrapError(error: unknown): unknown {
 	for (let depth = 0; depth < 2 && isRecord(error) && isRecord(error.error); depth++) error = error.error;
 	return error;
 }
@@ -77,11 +84,13 @@ function bodyError(parsed: Record<string, unknown>): unknown {
  * (`status: "failed"`, or an `error` object) is one, with or without a code. `body` is the raw response text or
  * its parsed JSON, or a parsed stream frame. Every provider path that turns a response or a frame into an error
  * decides here, so none reads the body its own way (`scripts/error-code-census.ts` finds every site and
- * `test/error-code-census.test.ts` holds each to this reader): the code is the error's (`error.code`, also nested
- * as {@link bodyError} reads it), else the body's own (`code`, as a flat frame carries it), and the error carries
- * it on so the shared classifiers (`isCyberPolicyRefusal`, `classify`) see it, `cyber_policy` included. OpenAI can
- * name its refusal by its sentence alone: the error's message is read by the shared message classifier, and a
- * refusal is `cyber_policy` whatever other code the body names. The message itself never leaves this reader.
+ * `test/error-code-census.test.ts` holds each to this reader): the error is the first of {@link bodyErrorPlaces}
+ * that holds a value, and the code is the error's (`error.code`), else the body's own (`code`, as a flat frame
+ * carries it), else, when that error is a bare value, the code of an error object in a later place. The error
+ * carries the code on so the shared classifiers (`isCyberPolicyRefusal`, `classify`) see it, `cyber_policy`
+ * included. OpenAI can name its refusal by its sentence alone: the error's message is read by the shared message
+ * classifier, and a refusal is `cyber_policy` whatever other code the body names. The message itself never leaves
+ * this reader.
  */
 export function responseFailure(body: unknown): ResponseFailure | undefined {
 	let parsed: unknown = body;
@@ -93,12 +102,18 @@ export function responseFailure(body: unknown): ResponseFailure | undefined {
 		}
 	}
 	if (!isRecord(parsed)) return undefined;
-	const error = bodyError(parsed);
+	const places = bodyErrorPlaces(parsed);
+	const error = unwrapError(places.find(place => place !== undefined && place !== null));
 	const message = isRecord(error) ? error.message : (error ?? parsed.message);
 	const refused = typeof message === "string" && isCyberPolicyRefusal(message);
+	// A bare value cannot name a code: a proxied Codex frame sends `error: "boom"` beside the event's own
+	// `response.error` object, which can. It is read only when neither the bare value nor the body names one.
+	const laterObject = isRecord(error) ? undefined : unwrapError(places.find(isRecord));
 	const code = refused
 		? "cyber_policy"
-		: ((isRecord(error) ? usableCode(error.code) : undefined) ?? usableCode(parsed.code));
+		: ((isRecord(error) ? usableCode(error.code) : undefined) ??
+			usableCode(parsed.code) ??
+			(isRecord(laterObject) ? usableCode(laterObject.code) : undefined));
 	const failed = parsed.status === "failed" || (error !== undefined && error !== null);
 	return failed || code ? { code } : undefined;
 }

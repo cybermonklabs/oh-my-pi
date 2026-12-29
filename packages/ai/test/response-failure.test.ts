@@ -61,6 +61,45 @@ describe("the shared reader of a provider response body", () => {
 			code: undefined,
 		});
 	});
+
+	// A proxied stream frame can carry a bare `error` value beside the event's own `response.error` object (the
+	// Codex shape `openai-codex-error.test.ts` pins). The bare value names no code, so the object's code is read.
+	it("reads the code of a later error object when the first error is a bare value", () => {
+		const body = { error: "boom", response: { error: { code: "server_error", message: "nested boom" } } };
+		expect(responseErrorCode(body)).toBe("server_error");
+		expect(
+			responseErrorCode({ error: "boom", response: { status_details: { error: { code: "server_error" } } } }),
+		).toBe("server_error");
+		expect(responseErrorCode({ error: "boom", response: { error: { error: { code: "server_error" } } } })).toBe(
+			"server_error",
+		);
+	});
+
+	// The later object only fills a code nothing else names: the body's own code, OpenAI's refusal sentence in the
+	// bare value, and a first error that is an object all keep the code they named before.
+	it("keeps the code the bare value or the body names over a later error object", () => {
+		const nested = { response: { error: { code: "server_error", message: "upstream temporarily unavailable" } } };
+		expect(responseErrorCode({ ...nested, code: "cyber_policy", error: "upstream temporarily unavailable" })).toBe(
+			"cyber_policy",
+		);
+		expect(responseErrorCode({ ...nested, error: "This content was flagged for possible cybersecurity risk." })).toBe(
+			"cyber_policy",
+		);
+		expect(
+			responseErrorCode({
+				error: { code: "server_error", message: "upstream temporarily unavailable" },
+				response: { error: "The trusted access for cyber service is temporarily unavailable." },
+			}),
+		).toBe("server_error");
+	});
+
+	it("keeps a bare error as the failure when no error object is present", () => {
+		expect(responseFailure({ error: "upstream unavailable" })).toEqual({ code: undefined });
+		expect(responseFailure({ error: "upstream unavailable", code: "server_error" })).toEqual({
+			code: "server_error",
+		});
+		expect(responseFailure({ error: "boom", response: { error: "nested boom" } })).toEqual({ code: undefined });
+	});
 });
 
 // The one-line reason and code a provider error built from a failed response body carries: the code through the

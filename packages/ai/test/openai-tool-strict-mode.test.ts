@@ -7,6 +7,7 @@ import { restoreOpenAIResponsesStrictToolsFallback } from "@oh-my-pi/pi-ai/provi
 import { providerFallbacks } from "@oh-my-pi/pi-ai/providers/provider-fallbacks";
 import type {
 	Api,
+	AssistantMessage,
 	Context,
 	FetchImpl,
 	Model,
@@ -149,26 +150,39 @@ function createResponsesTextSseResponse(text: string): Response {
 	]);
 }
 
+// A stream that ends before it builds a request body (a request that refuses before it sends, see
+// `empty-base-url-request.test.ts`) never calls `onPayload`: reject with the stream's error, so the test fails at
+// once with the reason instead of waiting out the test timeout. After a payload has resolved, the reject is a no-op.
+function rejectWithoutPayload(result: Promise<AssistantMessage>, reject: (reason: Error) => void): void {
+	result.then(
+		message =>
+			reject(new Error(`the stream ended without a request body: ${message.errorMessage ?? message.stopReason}`)),
+		reject,
+	);
+}
+
 function captureCompletionsPayload(
 	model: Model<"openai-completions">,
 	context: Context = testContext,
 ): Promise<unknown> {
-	const { promise, resolve } = Promise.withResolvers<unknown>();
-	streamOpenAICompletions(model, context, {
+	const { promise, resolve, reject } = Promise.withResolvers<unknown>();
+	const result = streamOpenAICompletions(model, context, {
 		apiKey: "test-key",
 		signal: createAbortedSignal(),
 		onPayload: payload => resolve(payload),
-	});
+	}).result();
+	rejectWithoutPayload(result, reject);
 	return promise;
 }
 
 function captureResponsesPayload(model: Model<"openai-responses">, context: Context = testContext): Promise<unknown> {
-	const { promise, resolve } = Promise.withResolvers<unknown>();
-	streamOpenAIResponses(model, context, {
+	const { promise, resolve, reject } = Promise.withResolvers<unknown>();
+	const result = streamOpenAIResponses(model, context, {
 		apiKey: "test-key",
 		signal: createAbortedSignal(),
 		onPayload: payload => resolve(payload),
-	});
+	}).result();
+	rejectWithoutPayload(result, reject);
 	return promise;
 }
 
@@ -954,7 +968,13 @@ describe("OpenAI tool strict mode", () => {
 			maxTokens: 8192,
 		} as ModelSpec<"openai-responses">);
 
-		const payload = (await captureResponsesPayload(model)) as {
+		expect(model.compat.supportsStrictMode).toBe(true);
+
+		// The generic `openai-responses` transport refuses a blank root before it builds the request body
+		// (`empty-base-url-request.test.ts`); bundled Azure entries use `azure-openai-responses`, which resolves the
+		// deployment root itself. So the body is captured on a root set after `buildModel` resolved the compat from
+		// the blank one. That root names no Azure host, so only the provider id can have kept `strict: true`.
+		const payload = (await captureResponsesPayload({ ...model, baseUrl: "https://gateway.example.com/v1" })) as {
 			tools?: Array<{ strict?: boolean }>;
 		};
 
