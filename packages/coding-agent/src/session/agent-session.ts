@@ -487,8 +487,11 @@ import { IdleMaintenance, type IdleMaintenanceOptions } from "./idle-maintenance
 import {
 	commitRecordReceipts,
 	discardRecordReceipts,
+	forgetIrcHolds,
 	IrcBridge,
 	type IrcBridgeHost,
+	type IrcDiscardReason,
+	type IrcHoldReason,
 	type IrcPendingSnapshot,
 } from "./irc-bridge";
 import {
@@ -1835,6 +1838,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#lastPublishedWorkPoolYieldItems: readonly WorkPoolYieldItem[] = [];
 	/** Serialized tail of pooled-turn yield contract transitions; never rejects. */
 	#workPoolYieldTransition: Promise<void> = Promise.resolve();
+	/** Pooled-turn yield transitions whose prompt rebuild has not settled: an IRC wake waits for them. */
+	#workPoolYieldRebuilds = 0;
 	#titleRefreshInFlight: Promise<void> | undefined = undefined;
 	/** Resolved TITLE_SYSTEM.md override applied to every automatic session-title
 	 *  generation path. Refresh via {@link AgentSession.setTitleSystemPrompt} when
@@ -2533,7 +2538,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 *  Runs whenever the session settles; the guard makes it a no-op when the
 	 *  queue was consumed normally or a new turn already started. */
 	#drainStrandedQueuedMessages(): void {
-		if (this.#abortInProgress) return;
+		if (this.#abortInProgress) {
+			// The abort's own settle step drains again once its cleanup ends; until then it holds what the queues hold.
+			this.#logIrcHold("abort-in-progress");
+			return;
+		}
 		// Session transitions (newSession/`/new`, compact, model-switch, session-switch,
 		// dispose) call #disconnectFromAgent() BEFORE `await abort()`, so abort's own
 		// finally lands here with no listener attached. Auto-resuming now would snapshot
@@ -2544,7 +2553,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// clearAllQueues), so nothing survives; compaction preserves it and re-drains itself
 		// after #reconnectToAgent (see compact()'s finally); an explicit prompt flushes it
 		// in every case.
-		if (this.#unsubscribeAgent === undefined) return;
+		if (this.#unsubscribeAgent === undefined) {
+			// The agent is disconnected: a transition, a manual compaction or a dispose owns the records this session's
+			// queues still hold. A transition's bump discards them and its rollback restores them
+			// ({@link #resumeIrcRecordsAfterSessionTransition}).
+			this.#logIrcHold("agent-disconnected");
+			return;
+		}
 		// A concern steered into a resumed streaming run after a user interrupt can
 		// strand at the turn tail (steered past the loop's final boundary poll). While
 		// that interrupt's suppression is still in effect, reclaim such advisor steers
@@ -2573,35 +2588,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// `agent_end` behind it nor publish one another carrier still owes.
 		const custody = this.#takeRecordCustody();
 		try {
-			if (
-				this.#modeExitDrainSuppressionDepth > 0 ||
-				this.#isDisposed ||
-				this.isStreaming ||
-				!this.#irc.hasPending()
-			) {
+			if (this.#isDisposed || !this.#irc.hasPending()) return;
+			const hold = this.#strandedIrcHold();
+			if (hold !== undefined) {
+				this.#logIrcHold(hold);
 				return;
 			}
-			// A pooled yield contract means a pool turn owns this worker (installed,
-			// dispatching, or dispatch-imminent). Waking here would either emit keyed
-			// yields against its items or re-queue into the deferral path forever, so
-			// leave the records pending until the contract clears.
-			if (this.#workPoolYieldItems.length > 0) {
-				return;
-			}
-			// Session transitions call #disconnectFromAgent() BEFORE `await abort()`, and only bump
-			// #sessionGeneration/clear the IRC queue several awaits later once they reach agent.reset().
-			// A normalization await that resolves in that gap sees an unchanged generation and an idle,
-			// non-streaming session, so without this guard it would wake/fold into the still-old context
-			// and race the transition's own reset — same rationale as #drainStrandedQueuedMessages.
-			if (this.#unsubscribeAgent === undefined) return;
-			// The last run ended on a route stop: a wake now would end on it again (see #routeStopped).
-			if (this.#routeStopped) return;
-			// An ACP client that defers agent-initiated turns owns the turn lifecycle: with no client
-			// prompt in flight it can neither show nor cancel a turn started here, and ACP v1 cannot
-			// represent one after its client turn ended. Leave the records queued, as the aside branches
-			// of #dispatchCustomMessage do; the client's next turn takes them at its first aside poll.
-			if (this.#acpDefersAgentInitiatedTurns()) return;
-			if (this.#canAutoContinueForFollowUp()) return;
 			// Parked wake records resume alongside ordinary stranded asides; they were
 			// already decided wake-intended at deferral time. From the drain until the release the
 			// records are in no queue, so only this bracket can see what they still owe.
@@ -2611,6 +2603,37 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		} finally {
 			custody.release();
 		}
+	}
+
+	/** Why {@link #resumeStrandedIrcAsides} leaves the pending records where they are, or nothing when they may wake now. */
+	#strandedIrcHold(): IrcHoldReason | undefined {
+		if (this.#modeExitDrainSuppressionDepth > 0) return "mode-exit";
+		if (this.isStreaming) return "streaming";
+		// A pooled yield contract means a pool turn owns this worker (installed,
+		// dispatching, or dispatch-imminent). Waking here would either emit keyed
+		// yields against its items or re-queue into the deferral path forever, so
+		// leave the records pending until the contract clears.
+		if (this.#workPoolYieldItems.length > 0) return "pooled";
+		// Session transitions call #disconnectFromAgent() BEFORE `await abort()`, and only bump
+		// #sessionGeneration/clear the IRC queue several awaits later once they reach agent.reset().
+		// A normalization await that resolves in that gap sees an unchanged generation and an idle,
+		// non-streaming session, so without this guard it would wake/fold into the still-old context
+		// and race the transition's own reset — same rationale as #drainStrandedQueuedMessages.
+		if (this.#unsubscribeAgent === undefined) return "agent-disconnected";
+		// The last run ended on a route stop: a wake now would end on it again (see #routeStopped).
+		if (this.#routeStopped) return "route-stopped";
+		// An ACP client that defers agent-initiated turns owns the turn lifecycle: with no client
+		// prompt in flight it can neither show nor cancel a turn started here, and ACP v1 cannot
+		// represent one after its client turn ended. Leave the records queued, as the aside branches
+		// of #dispatchCustomMessage do; the client's next turn takes them at its first aside poll.
+		if (this.#acpDefersAgentInitiatedTurns()) return "acp-defers-agent-turns";
+		if (this.#canAutoContinueForFollowUp()) return "follow-up";
+		return undefined;
+	}
+
+	/** Logs records held at `reason` ({@link IrcBridge.logHold}); by default, every record pending. */
+	#logIrcHold(reason: IrcHoldReason, records: readonly AgentMessage[] = this.#irc.pendingRecords()): void {
+		this.#irc.logHold(reason, records);
 	}
 
 	/**
@@ -2634,6 +2657,22 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// they carried open. A record that still wakes, or a wake that now holds them, makes
 			// this a no-op.
 			.finally(() => this.#settleCancelledContinuation());
+	}
+
+	/**
+	 * Hands a wake's records back to the queue while the agent is disconnected and the session is neither disposed nor
+	 * re-keyed. A transition that has not reached its reset owns what the queues hold: it clears them on success and
+	 * restores them on rollback. A manual compaction keeps the transcript and the queues, and drains them when it
+	 * reconnects. A pooled contract still owns this worker, so the records park where its turns cannot flush them
+	 * unobserved, exactly as the pooled branch of the wake and its AgentBusyError path do. Logged here: the drain at the
+	 * wake's bracket end logs them too, but only once no other bracket is in flight, and a transition can discard them
+	 * before that.
+	 */
+	#handBackWakeRecords(records: AgentMessage[], sessionGeneration: number): void {
+		if (this.#workPoolYieldItems.length > 0) this.#irc.queueDeferredWake(records);
+		else this.#irc.queueAside(records);
+		this.#logIrcHold("agent-disconnected", records);
+		this.#resumeIrcRecordsAfterSessionTransition(sessionGeneration);
 	}
 
 	/**
@@ -2692,7 +2731,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#recordWithoutTurn(records: readonly AgentMessage[]): void {
 		if (records.length === 0) return;
 		if (!this.#unsubscribeAgent) {
-			this.#discardIrcRecords(records, new Error(RECORDS_LEFT_WITH_SESSION));
+			this.#discardAndLogIrcRecords(records, "agent-disconnected");
 			return;
 		}
 		const replacements = this.#prepareInputMessages(records);
@@ -2731,6 +2770,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
+	 * Whether records a wake captured at `sessionGeneration` can still reach a turn: the session is not disposed, and
+	 * its generation is unchanged or changed by a switch that can still restore it. A hold line is written only then,
+	 * since records past either are dropped at the wake's next check ({@link #sessionGenerationChanged}).
+	 */
+	#wakeRecordsDeliverable(sessionGeneration: number): boolean {
+		if (this.#isDisposed) return false;
+		return this.#sessionGeneration === sessionGeneration || this.#pendingSessionGenerationChanges.size > 0;
+	}
+
+	/**
 	 * Records a generation change a switch may still undo, for {@link #sessionGenerationChanged}.
 	 * The switch settles it once it commits or restores the previous generation; disposing settles
 	 * it too, so no exit path leaves it pending for good.
@@ -2756,6 +2805,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 *  Every way {@link #runIrcWake} can end reaches that release: a park, a drop, a deferral, a
 	 *  fold of every record, a prompt that fails. */
 	#wakeForIrc(wakeRecords: AgentMessage[]): void {
+		// The records left their queue for this wake: a hold it makes is a new one, with a wait of its own to report.
+		forgetIrcHolds(wakeRecords);
 		const custody = this.#takeRecordCustody();
 		void this.#runIrcWake(wakeRecords, custody)
 			.catch(error => logger.warn("IRC wake failed before its turn", { error: String(error) }))
@@ -2771,6 +2822,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	async #runIrcWake(wakeRecords: AgentMessage[], custody: RecordCustody): Promise<void> {
 		if (this.#modeExitDrainSuppressionDepth > 0) {
 			this.#irc.queueAside(wakeRecords);
+			this.#logIrcHold("mode-exit", wakeRecords);
 			return;
 		}
 		// The owner has not prompted the assignment yet: a wake turn now would run on the
@@ -2782,6 +2834,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				if (this.#irc.isPeerMessage(record)) this.#irc.queueDeferredWake([record]);
 				else this.#irc.queueAside([record]);
 			}
+			this.#logIrcHold("awaiting-assignment", wakeRecords);
 			return;
 		}
 		// Compaction replaces history without this wake owning the turn. Wait without
@@ -2793,23 +2846,29 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#ircWakesAwaitingCompaction++;
 			this.#parkedIrcWakes.add(wakeRecords);
 			this.#notifyIrcWakeHolds();
+			this.#logIrcHold("context-replacement", wakeRecords);
 			try {
 				await contextReplacement;
 				// A transition (/new, /clear, a switch) aborts long before it replaces the transcript, so
 				// let it settle first: only then does the session generation say which transcript is live.
-				if (this.isSessionTransitioning) await this.waitForSessionTransition();
+				if (this.isSessionTransitioning) {
+					// One that has already replaced the records' transcript for good holds nothing: the check below drops
+					// them with it, as the wake below drops its own.
+					if (this.#wakeRecordsDeliverable(sessionGeneration)) this.#logIrcHold("session-transition", wakeRecords);
+					await this.waitForSessionTransition();
+				}
 				// The transcript these records were sent to was replaced (/new, /clear, a switch): drop them with it.
 				if (
 					this.#sessionGeneration !== sessionGeneration &&
 					(await this.#sessionGenerationChanged(sessionGeneration))
 				) {
-					this.#discardIrcRecords(wakeRecords, new Error(RECORDS_LEFT_WITH_SESSION));
+					this.#discardAndLogIrcRecords(wakeRecords, "transcript-replaced");
 					return;
 				}
 				// The record can be withdrawn while either wait above holds the wake.
 				if (wakeRecords.length === 0) return;
 				if (this.#isDisposed) {
-					this.#discardIrcRecords(wakeRecords, new Error(RECORDS_LEFT_WITH_DISPOSED_SESSION));
+					this.#discardAndLogIrcRecords(wakeRecords, "session-disposed");
 					return;
 				}
 				this.#parkedIrcWakes.delete(wakeRecords);
@@ -2817,6 +2876,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					// Input admitted during the compaction goes first. Prompt setup folds pending IRC
 					// into its turn; whatever is still pending once it settles wakes as usual.
 					this.#irc.queueAside(wakeRecords);
+					this.#logIrcHold("admitted-submission", wakeRecords);
 					await this.waitForAdmittedSubmissions();
 					this.#resumeStrandedIrcAsides();
 					return;
@@ -2824,7 +2884,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				if (this.#promptGeneration !== promptGeneration) {
 					// An abort during the wait never saw this wake start, so it does not cancel it: the records
 					// take the stranded-aside path, which wakes for IRC messages as a delivery right after the
-					// abort would, and folds asides without `triggerTurn` while the user's interrupt holds.
+					// abort would, and folds asides without `triggerTurn` while the user's interrupt holds. That
+					// resume logs them if it holds them.
 					this.#irc.queueAside(wakeRecords);
 					this.#resumeStrandedIrcAsides();
 					return;
@@ -2847,6 +2908,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const held = records.filter(record => this.#irc.isPeerMessage(record));
 			if (held.length > 0) {
 				this.#irc.queueDeferredWake(held);
+				this.#logIrcHold("wake-hold", held);
 				// Classify what is left again: a record that only rode a held peer's wake folds.
 				records = this.#foldStrandedIrcAsidesBeforeWake(records.filter(record => !this.#irc.isPeerMessage(record)));
 				if (records.length === 0) return;
@@ -2897,14 +2959,22 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const setupAbort = new AbortController();
 		this.#turnSetupAbortControllers.add(setupAbort);
 		let prompted = false;
+		// Set once the preparation throws: its catch has already written the records to the transcript, discarded them,
+		// or handed them back to the queue (`handedBack`).
+		let setupFailed = false;
+		let handedBack = false;
 		try {
 			// A pooled-turn yield transition (item-set mutation + prompt rebuild) may be
 			// in flight when the wake lands. Starting the turn on the stale prompt would
 			// advertise one yield schema while the runtime enforces the other, so join
 			// the transition before building the turn from a consistent contract.
+			if (this.#workPoolYieldRebuilds > 0) this.#logIrcHold("pool-rebuild", records);
 			await this.whenWorkPoolYieldSettled();
 			// The turn applies the extensions' system prompt, as every run start does. Its preparation awaits, so it runs
-			// before the checks below, and it commits right before the dispatch.
+			// before the checks below, and it commits right before the dispatch. Whatever it waits on (deferred
+			// extensions, MCP discovery, hooks, the prompt rebuild), the records wait in this wake's hands, unless the
+			// rebuild wait above outlasted their session.
+			if (this.#wakeRecordsDeliverable(sessionGeneration)) this.#logIrcHold("turn-setup", records);
 			let preparation: QueuedMessagePreparation;
 			try {
 				preparation = await this.#prepareAgentStart(
@@ -2917,8 +2987,25 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					"wake",
 				);
 			} catch (error) {
-				// The records keep their place in the transcript, without a turn.
-				this.#recordWithoutTurn(records);
+				setupFailed = true;
+				// As after a setup that succeeds (below): a transition that bumped the generation and can still roll back
+				// holds the records until it settles, and one that commits takes them with the outgoing transcript.
+				if (this.#sessionGeneration !== sessionGeneration && this.#pendingSessionGenerationChanges.size > 0) {
+					this.#logIrcHold("session-transition", records);
+				}
+				if (
+					this.#sessionGeneration !== sessionGeneration &&
+					(await this.#sessionGenerationChanged(sessionGeneration))
+				) {
+					this.#discardAndLogIrcRecords(records, "transcript-replaced");
+				} else if (!this.#unsubscribeAgent && !this.#isDisposed) {
+					// Whatever disconnected the agent takes the records from the queue.
+					handedBack = true;
+					this.#handBackWakeRecords(records, sessionGeneration);
+				} else {
+					// The records keep their place in the transcript, without a turn.
+					this.#recordWithoutTurn(records);
+				}
 				throw error;
 			} finally {
 				this.#turnSetupAbortControllers.delete(setupAbort);
@@ -2928,30 +3015,32 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// records stay out of the new one. These records left those queues before the wait,
 			// so drop them here instead of prompting them into the new session. A rolled-back
 			// switch restores the generation, so wait that transition out before deciding.
+			// A transition that has not settled holds the records here, in this wake's hands, where no queue recheck
+			// can see them: the line comes before the wait, as the pooled rebuild's does. One that has settled holds
+			// nothing: the check below drops the records with it at once.
+			if (this.#sessionGeneration !== sessionGeneration && this.#pendingSessionGenerationChanges.size > 0) {
+				this.#logIrcHold("session-transition", records);
+			}
 			if (
 				this.#sessionGeneration !== sessionGeneration &&
 				(await this.#sessionGenerationChanged(sessionGeneration))
 			) {
 				releaseOpeners?.();
 				logger.debug("IRC wake turn dropped with its session");
-				this.#discardIrcRecords(records, new Error(RECORDS_LEFT_WITH_SESSION));
+				this.#discardAndLogIrcRecords(records, "transcript-replaced");
 				return;
 			}
 			// A dispose during the wait above leaves no turn to take the records: a disposed session resumes none,
 			// and its own discard of what its queues held may have run already. Discard them here.
 			if (this.#isDisposed) {
-				this.#discardIrcRecords(records, new Error(RECORDS_LEFT_WITH_DISPOSED_SESSION));
+				this.#discardAndLogIrcRecords(records, "session-disposed");
 				return;
 			}
-			// A transition that disconnected the agent has not reached its reset yet: leave the
-			// records queued, where it clears them on success and restores them on rollback. A
-			// pooled contract still owns this worker, so park them where its turns cannot flush
-			// them unobserved, exactly as the pooled branch below and the AgentBusyError path do.
+			// A transition that disconnected the agent has not reached its reset yet, or a manual compaction has: leave
+			// the records queued ({@link #handBackWakeRecords}).
 			if (this.#unsubscribeAgent === undefined) {
 				releaseOpeners?.();
-				if (this.#workPoolYieldItems.length > 0) this.#irc.queueDeferredWake(records);
-				else this.#irc.queueAside(records);
-				this.#resumeIrcRecordsAfterSessionTransition(sessionGeneration);
+				this.#handBackWakeRecords(records, sessionGeneration);
 				return;
 			}
 			// The checks below are synchronous and atomic with the dispatch:
@@ -2966,13 +3055,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				// Flushing them as ordinary asides would feed them to the batch
 				// with no observer to reply to the sender.
 				this.#irc.queueDeferredWake(records);
-				logger.debug("IRC wake turn parked while pooled");
+				this.#logIrcHold("pooled", records);
 				return;
 			}
 			if (this.agent.state.isStreaming) {
 				releaseOpeners?.();
 				this.#irc.queueAside(records);
-				logger.debug("IRC wake turn deferred behind the running turn");
+				this.#logIrcHold("streaming", records);
 				return;
 			}
 			// The client prompt that owned the session can have released ownership during the
@@ -2982,11 +3071,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (this.#acpDefersAgentInitiatedTurns()) {
 				releaseOpeners?.();
 				this.#irc.queueAside(records);
-				logger.debug("IRC wake turn deferred to the ACP client's next turn");
+				this.#logIrcHold("acp-defers-agent-turns", records);
 				return;
 			}
 			// An abort during the preparation supersedes what it prepared: as after an abort during the compaction
-			// wait above, the records take the stranded-aside path.
+			// wait above, the records take the stranded-aside path, which logs them if it holds them.
 			if (preparation.commit() === undefined) {
 				releaseOpeners?.();
 				this.#irc.queueAside(records);
@@ -2998,7 +3087,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// The observer is an outside callback and can end the session: the turn is still
 			// unclaimed here, so disposal discards the records as the check above does.
 			if (this.#isDisposed) {
-				this.#discardIrcRecords(records, new Error(RECORDS_LEFT_WITH_DISPOSED_SESSION));
+				this.#discardAndLogIrcRecords(records, "session-disposed");
 				return;
 			}
 			// The turn owns the records from here, and its own `agent_end` is what a subscriber
@@ -3011,22 +3100,25 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			await run;
 		} catch (error) {
 			releaseOpeners?.();
-			if (error instanceof AgentBusyError) {
+			// Only the prompt can lose its race here: a setup that throws, whatever it throws, has written the records to
+			// the transcript or handed them back to the queue already, and queueing them again would deliver them twice.
+			if (error instanceof AgentBusyError && !setupFailed) {
 				// Lost the prompt race after passing the checks above: an
 				// ordinary running turn takes these as asides, but a pooled
 				// turn must not flush them, so park them instead.
 				if (this.#workPoolYieldItems.length > 0) {
 					this.#irc.queueDeferredWake(records);
-					logger.debug("IRC wake turn parked while pooled");
+					this.#logIrcHold("pooled", records);
 				} else {
 					this.#irc.queueAside(records);
-					logger.debug("IRC wake turn deferred behind the running turn");
+					this.#logIrcHold("streaming", records);
 				}
 			} else {
 				turnError = error;
 				logger.warn("IRC wake turn failed", { error: String(error) });
-				// A record the failed turn never wrote to the transcript is discarded; one it wrote settled there.
-				this.#discardIrcRecords(records, toError(error));
+				// A record the failed turn never wrote to the transcript is discarded; one it wrote or discarded settled
+				// already, and one it handed back waits in the queue.
+				if (!handedBack) this.#discardIrcRecords(records, toError(error));
 			}
 		} finally {
 			releaseOpeners?.();
@@ -3291,7 +3383,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * because a rollback restores the records and they wake again.
 	 */
 	#discardOutgoingIrcRecords(settle: boolean): IrcPendingSnapshot {
-		const discarded = this.#irc.clearPending();
+		const discarded = settle ? this.#irc.clearPending() : this.#irc.clearPendingForRollback();
 		if (settle) this.#settleDiscardedIrcRecords(discarded);
 		return discarded;
 	}
@@ -3301,17 +3393,23 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * delivery among them is discarded with `reason`, since it never reached the transcript, and the end
 	 * an earlier run left open for a turn one of them promised is published.
 	 */
-	#settleDiscardedIrcRecords(discarded: IrcPendingSnapshot, reason = RECORDS_LEFT_WITH_SESSION): void {
-		this.#discardIrcRecords(
-			[...discarded.interrupts, ...discarded.asides, ...discarded.deferredWakes],
-			new Error(reason),
-		);
+	#settleDiscardedIrcRecords(discarded: IrcPendingSnapshot, reason: IrcDiscardReason = "transcript-replaced"): void {
+		this.#discardAndLogIrcRecords([...discarded.interrupts, ...discarded.asides, ...discarded.deferredWakes], reason);
 		this.#settleCancelledContinuation();
 	}
 
 	#discardIrcRecords(records: readonly AgentMessage[], error: Error): void {
 		this.#discardInputReservations(records);
 		discardRecordReceipts(records, error);
+	}
+
+	/** Discards records that will not reach the transcript, and logs the IRC ones with what the discarding branch read. */
+	#discardAndLogIrcRecords(records: readonly AgentMessage[], reason: IrcDiscardReason): void {
+		this.#irc.logDiscard(reason, records);
+		this.#discardIrcRecords(
+			records,
+			new Error(reason === "session-disposed" ? RECORDS_LEFT_WITH_DISPOSED_SESSION : RECORDS_LEFT_WITH_SESSION),
+		);
 	}
 
 	/**
@@ -10416,7 +10514,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// `flushPending` does not take, and work still unwinding then can queue records after it (an extension aside
 		// whose send was still normalizing its images, say). No turn takes them from here, so they are discarded with
 		// their receipts, as `/new` discards what the outgoing session leaves.
-		this.#settleDiscardedIrcRecords(this.#irc.clearPending(), RECORDS_LEFT_WITH_DISPOSED_SESSION);
+		this.#settleDiscardedIrcRecords(this.#irc.clearPending(), "session-disposed");
 		if (closeError) throw closeError.error;
 		if (promptApplyError) throw promptApplyError.error;
 	}
@@ -17427,6 +17525,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 		const applied = items.map(item => ({ ...item }));
 		this.#workPoolYieldItems = applied;
+		this.#workPoolYieldRebuilds++;
+		// The rebuild ends before this transition's own resume: a wake that resume starts waits for no rebuild of it.
+		let rebuilding = true;
+		const rebuilt = (): void => {
+			if (!rebuilding) return;
+			rebuilding = false;
+			this.#workPoolYieldRebuilds--;
+		};
 		const run = this.#workPoolYieldTransition.then(async () => {
 			try {
 				await this.refreshBaseSystemPrompt();
@@ -17453,6 +17559,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						});
 						throw error;
 					}
+					rebuilt();
 					this.#resumeStrandedIrcAsides();
 				}
 				throw error;
@@ -17469,8 +17576,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 			// A deferred wake may be parked while pooled; now that the fresh
 			// contract is published, let it wake (or stay parked when pooled).
+			rebuilt();
 			this.#resumeStrandedIrcAsides();
 		});
+		void run.then(rebuilt, rebuilt);
 		this.#workPoolYieldTransition = run.catch(() => {});
 		return run;
 	}
@@ -20723,18 +20832,19 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#notifySessionChangeCallbacks();
 			}
 			generationChange.settle();
-			// Past the rollback window: the records this switch cleared are not coming back, so
-			// settle them as newSession does: discard a background delivery's receipt among them, and
-			// an end an earlier run left open for a turn one of them promised. Before this point a
-			// rollback would restore them and they still wake.
 			this.#ircRollbackSnapshots.delete(previousIrcPending);
 			this.#nextTurnQueueRollbacks.delete(previousNextTurnQueue);
-			this.#settleDiscardedIrcRecords(previousIrcPending);
 			if (modelFallbackWarning) {
 				if (options?.onModelFallback) options.onModelFallback(modelFallbackWarning);
 				else this.emitNotice("warning", modelFallbackWarning);
 			}
 			if (switchingToDifferentSession) this.#recordActivation();
+			// Past the rollback window, which ends here: the fallback callback above and the activation entry can each
+			// still throw and roll the switch back, restoring these records to the queue, where they still wake. From
+			// here the records this switch cleared are not coming back, so settle them as newSession does: discard a
+			// background delivery's receipt among them, and an end an earlier run left open for a turn one of them
+			// promised.
+			this.#settleDiscardedIrcRecords(previousIrcPending);
 			return true;
 		} catch (error) {
 			// A switch an OMP_SESSION_EXCLUSIVE=1 stop refused changed nothing in the manager, which holds the stopped

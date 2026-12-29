@@ -5,7 +5,7 @@ import {
 	ASIDE_MESSAGE_DISCARD,
 	type CommittableAsideMessage,
 } from "@oh-my-pi/pi-agent-core";
-import { isRecord, prompt } from "@oh-my-pi/pi-utils";
+import { isRecord, logger, prompt } from "@oh-my-pi/pi-utils";
 import { type IrcMessage } from "@oh-my-pi/pi-tui/tools/irc";
 import parentIrcSteerTemplate from "../prompts/steering/parent-irc.md" with { type: "text" };
 import ircIncomingTemplate from "../prompts/system/irc-incoming.md" with { type: "text" };
@@ -45,6 +45,89 @@ export function commitRecordReceipts(records: readonly AgentMessage[]): void {
  *  never reach the transcript. */
 export function discardRecordReceipts(records: readonly AgentMessage[], error: Error): void {
 	for (const record of records) (record as CommittableAsideMessage)[ASIDE_MESSAGE_DISCARD]?.(error);
+}
+
+/**
+ * The gate that stopped an incoming IRC record from reaching a turn, at the moment a branch decided it. A held record
+ * and a delivered one otherwise leave the same log: each branch that holds a record logs one of these
+ * ({@link IrcBridge.logHold}).
+ *
+ * A line is true when it is written: its reason is what the deciding branch read, and its place is read from the
+ * queues. It says nothing about later events. A queue's state can change under a record with no branch deciding, so
+ * what holds or moves the record afterwards may leave no line, and a record with no later line may have moved. A record
+ * the session discards from this bridge's custody logs {@link IRC_DISCARDED_MESSAGE}. `stop-poll-kept` names its own
+ * moment: that stop poll left the peer record queued.
+ */
+export const IRC_HOLD_REASONS = [
+	"streaming",
+	"abort-in-progress",
+	"stop-poll-kept",
+	"mode-exit",
+	"awaiting-assignment",
+	"context-replacement",
+	"admitted-submission",
+	"wake-hold",
+	"agent-disconnected",
+	"session-transition",
+	"pooled",
+	"pool-rebuild",
+	"turn-setup",
+	"acp-defers-agent-turns",
+	"route-stopped",
+	"follow-up",
+] as const;
+
+/** A gate in {@link IRC_HOLD_REASONS}. */
+export type IrcHoldReason = (typeof IRC_HOLD_REASONS)[number];
+
+/**
+ * Where a held record is, read from the queues themselves ({@link IrcBridge.logHold}), so an operator can see which
+ * queue owns it: `bridge-interrupt` and `bridge-aside` are this bridge's queues, which a turn's boundary poll reads;
+ * `parked-wake` is the deferred-wake queue, which no boundary poll reads; `rollback-snapshot` is the snapshot a
+ * session transition that can still roll back took of them ({@link IrcBridge.clearPendingForRollback});
+ * `wake-batch` is a record in the hands of a running wake, in no queue.
+ */
+export const IRC_HOLD_LOCATIONS = [
+	"bridge-interrupt",
+	"bridge-aside",
+	"parked-wake",
+	"rollback-snapshot",
+	"wake-batch",
+] as const;
+
+/** A place in {@link IRC_HOLD_LOCATIONS}. */
+export type IrcHoldLocation = (typeof IRC_HOLD_LOCATIONS)[number];
+
+/** The event of a record held, and of the one record this bridge hands to another queue (a parent's steer). */
+export const IRC_HELD_MESSAGE = "IRC records held";
+export const IRC_HANDED_OFF_MESSAGE = "IRC record handed off";
+/**
+ * The event of records the session discarded before they reached the transcript ({@link IrcBridge.logDiscard}), and
+ * what the discarding branch read: the generation the records were sent under has changed (a committed `/new` or
+ * switch, or a context clear), the session is disposed, or the agent is disconnected (a transition, a manual compaction
+ * or a dispose disconnects it). Like a hold's reason, it says what the branch read, not why.
+ */
+export const IRC_DISCARDED_MESSAGE = "IRC records discarded";
+export const IRC_DISCARD_REASONS = ["transcript-replaced", "session-disposed", "agent-disconnected"] as const;
+export type IrcDiscardReason = (typeof IRC_DISCARD_REASONS)[number];
+
+/** The transcript an incoming IRC record was delivered to, read at receipt: a transition can re-key the session first. */
+const ircRecordOwners = new WeakMap<object, string>();
+/** The IRC message id of each record {@link IrcBridge.deliver} built, read once from the envelope at receipt. A record
+ *  is logged only if it is in here, so a log line reads nothing a sender wrote and names no record this bridge did not
+ *  make: an extension's own send carries any `details` it likes, and a session holds those too (not logged by this
+ *  commit; see its message). */
+const ircRecordIds = new WeakMap<object, string>();
+/** What each record was last logged as held by, so a recheck that finds it in the same state stays quiet. */
+const loggedHolds = new WeakMap<object, string>();
+/** Records in a snapshot {@link IrcBridge.clearPendingForRollback} took, until {@link IrcBridge.restorePending} puts
+ *  them back. A transition that commits discards them, so a mark left on one is never read again. */
+const rollbackRecords = new WeakSet<object>();
+
+/** Ends the logged holds of records a wake took out of their queue or their parked wait (the session's IRC wake):
+ *  whatever holds them next is a new hold, so it logs, with the time its own wait began. */
+export function forgetIrcHolds(records: readonly object[]): void {
+	for (const record of records) loggedHolds.delete(record);
 }
 
 /** Owns incoming IRC queues and the session's non-interrupting aside queue. */
@@ -98,6 +181,11 @@ export class IrcBridge {
 		return this.#interrupts.length > 0 || this.#asides.length > 0 || this.#deferredWakes.length > 0;
 	}
 
+	/** Every undelivered IRC record still queued: interrupts, asides, then parked wakes. */
+	pendingRecords(): AgentMessage[] {
+		return [...this.#interrupts, ...this.#asides, ...this.#deferredWakes];
+	}
+
 	/** Whether any undelivered IRC record (interrupt, aside or parked wake) satisfies `predicate`. */
 	somePending(predicate: (record: AgentMessage) => boolean): boolean {
 		return this.#interrupts.some(predicate) || this.#asides.some(predicate) || this.#deferredWakes.some(predicate);
@@ -142,6 +230,81 @@ export class IrcBridge {
 		void pending.finally(() => this.#pendingReplies.delete(pending));
 	}
 
+	/**
+	 * Logs the IRC records among `records` that this bridge built ({@link deliver}), held at `reason`: one line per
+	 * transcript they were delivered to and place they are in, read from the queues themselves ({@link #locationOf}).
+	 * A record whose last line names the same gate and place adds nothing; a wake that takes a record out of its queue
+	 * clears that ({@link forgetIrcHolds}).
+	 */
+	logHold(reason: IrcHoldReason, records: readonly AgentMessage[]): void {
+		const groups = new Map<string, { transcript: string | undefined; location: IrcHoldLocation; ids: string[] }>();
+		for (const record of records) {
+			const id = ircRecordIds.get(record);
+			if (id === undefined) continue;
+			const location = this.#locationOf(record);
+			const hold = `${reason} ${location}`;
+			if (loggedHolds.get(record) === hold) continue;
+			loggedHolds.set(record, hold);
+			// A batch can hold messages delivered before and after a transition re-keyed the session: one line per
+			// transcript.
+			const transcript = ircRecordOwners.get(record);
+			const key = `${transcript ?? ""} ${location}`;
+			const group = groups.get(key);
+			if (group) group.ids.push(id);
+			else groups.set(key, { transcript, location, ids: [id] });
+		}
+		for (const { transcript, location, ids } of groups.values()) {
+			logger.debug(IRC_HELD_MESSAGE, {
+				// A host without a session manager records no transcript; the enclosing log context names the session.
+				...(transcript === undefined ? {} : { sessionId: transcript }),
+				reason,
+				location,
+				records: ids.length,
+				ids,
+			});
+		}
+	}
+
+	/**
+	 * Logs the IRC records among `records` that this bridge built ({@link deliver}), discarded before they reached the
+	 * transcript, with what the discarding branch read: one line per transcript.
+	 */
+	logDiscard(reason: IrcDiscardReason, records: readonly AgentMessage[]): void {
+		const groups = new Map<string | undefined, string[]>();
+		for (const record of records) {
+			const id = ircRecordIds.get(record);
+			if (id === undefined) continue;
+			const transcript = ircRecordOwners.get(record);
+			const ids = groups.get(transcript);
+			if (ids) ids.push(id);
+			else groups.set(transcript, [id]);
+		}
+		for (const [transcript, ids] of groups) {
+			logger.debug(IRC_DISCARDED_MESSAGE, {
+				...(transcript === undefined ? {} : { sessionId: transcript }),
+				reason,
+				records: ids.length,
+				ids,
+			});
+		}
+	}
+
+	/** Which of this bridge's queues holds `record`, or the rollback snapshot; one in none is in the hands of a running
+	 *  wake. */
+	#locationOf(record: AgentMessage): IrcHoldLocation {
+		if (this.#interrupts.includes(record)) return "bridge-interrupt";
+		if (this.#asides.includes(record)) return "bridge-aside";
+		if (this.#deferredWakes.includes(record)) return "parked-wake";
+		if (rollbackRecords.has(record)) return "rollback-snapshot";
+		return "wake-batch";
+	}
+
+	/** This session's transcript id, for the records it receives. A host built for a test can carry no session manager
+	 *  (the `as unknown as IrcBridgeHost` hosts), and a log without the id is better than a throw on delivery. */
+	#transcriptId(): string | undefined {
+		return (this.#host.sessionManager as SessionManager | undefined)?.getSessionId();
+	}
+
 	/** Takes queued IRC records in interrupt-before-aside order; `keepPeerMessages` leaves a
 	 *  subagent's non-parent messages queued for their own wake turn. */
 	drainPending(options?: { keepPeerMessages?: boolean }): AgentMessage[] {
@@ -150,6 +313,7 @@ export class IrcBridge {
 			const records = [...this.#interrupts, ...this.#asides].filter(record => !isPeer(record));
 			this.#interrupts = this.#interrupts.filter(isPeer);
 			this.#asides = this.#asides.filter(isPeer);
+			this.logHold("stop-poll-kept", [...this.#interrupts, ...this.#asides]);
 			return records;
 		}
 		const records = [...this.#interrupts, ...this.#asides];
@@ -173,15 +337,29 @@ export class IrcBridge {
 		return snapshot;
 	}
 
+	/** {@link clearPending} for a session transition that can still roll back: the records are in its snapshot until it
+	 *  restores them ({@link restorePending}) or commits and discards them, and their hold names that place. */
+	clearPendingForRollback(): IrcPendingSnapshot {
+		const snapshot = this.clearPending();
+		const records = [...snapshot.interrupts, ...snapshot.asides, ...snapshot.deferredWakes];
+		for (const record of records) rollbackRecords.add(record);
+		this.logHold("session-transition", records);
+		return snapshot;
+	}
+
 	/** Restores a snapshot taken by `clearPending`, for a rolled-back session transition. Merges
 	 *  ahead of whatever queued in the meantime (e.g. an in-flight IRC auto-reply appending while
 	 *  the rolled-back switch's async load/hooks were still running) instead of overwriting it, so
 	 *  those newly arrived records aren't silently discarded — snapshot records precede them since
-	 *  they arrived first. */
+	 *  they arrived first. The transition that restores them has not settled yet, and it still holds
+	 *  them, now in the queue each is back in. */
 	restorePending(snapshot: IrcPendingSnapshot): void {
+		const records = [...snapshot.interrupts, ...snapshot.asides, ...snapshot.deferredWakes];
+		for (const record of records) rollbackRecords.delete(record);
 		this.#interrupts = [...snapshot.interrupts, ...this.#interrupts];
 		this.#asides = [...snapshot.asides, ...this.#asides];
 		this.#deferredWakes = [...snapshot.deferredWakes, ...this.#deferredWakes];
+		this.logHold("session-transition", records);
 	}
 
 	/** Take matching asides and their hidden companions, leaving unrelated IRC records queued. */
@@ -296,22 +474,27 @@ export class IrcBridge {
 		// harness envelope it is rendered into or open a forged one, e.g. a parent
 		// steer. `details.message` keeps the raw body for the transcript card and inbox.
 		const envelopeBody = escapeHarnessTags(msg.body);
+		const content = prompt.render(ircIncomingTemplate, {
+			from: msg.from,
+			message: envelopeBody,
+			replyTo: msg.replyTo ?? "",
+			progress: msg.progress === true,
+			interrupting: streaming && !quiet,
+			relayOnStop,
+		});
+		// Read once, where the record has always read it: the sender's envelope decides what the record carries, and a
+		// second read of the same field could answer differently, or throw where the first did not, after the record is
+		// already queued. An earlier read would change which of the envelope's fields the rendered content sees first.
+		const id = msg.id;
 		const record: CustomMessage = {
 			role: "custom",
 			customType: "irc:incoming",
-			content: prompt.render(ircIncomingTemplate, {
-				from: msg.from,
-				message: envelopeBody,
-				replyTo: msg.replyTo ?? "",
-				progress: msg.progress === true,
-				interrupting: streaming && !quiet,
-				relayOnStop,
-			}),
+			content,
 			// The parent steer becomes the transcript card when consumed; keep this
 			// observation available to listeners without also painting a live card.
 			display: !(streaming && fromParent && !peerMessage),
 			details: {
-				id: msg.id,
+				id,
 				from: msg.from,
 				message: msg.body,
 				...(msg.replyTo ? { replyTo: msg.replyTo } : {}),
@@ -323,6 +506,9 @@ export class IrcBridge {
 			attribution: "agent",
 			timestamp: msg.ts,
 		};
+		const transcript = this.#transcriptId();
+		if (transcript !== undefined) ircRecordOwners.set(record, transcript);
+		ircRecordIds.set(record, id);
 		if (peerMessage) this.#peerMessages.add(record);
 		void this.#host.emitSessionEvent({ type: "irc_message", message: record });
 		if (streaming) {
@@ -337,9 +523,22 @@ export class IrcBridge {
 				};
 				this.#parentSteers.add(steer);
 				this.#host.agent.steer(steer);
+				// The steer is in the agent's steering queue from here on, out of this bridge: this is its only line.
+				// Whatever takes it from that queue or clears it, a turn or a transition's reset, logs nothing here. A
+				// queue subscriber can take it out again inside `steer()`; then nothing holds it, and nothing logs.
+				if (this.#host.agent.peekSteeringQueue().includes(steer)) {
+					logger.debug(IRC_HANDED_OFF_MESSAGE, {
+						...(transcript === undefined ? {} : { sessionId: transcript }),
+						reason: "parent-steer",
+						location: "agent-steering",
+						records: 1,
+						ids: [id],
+					});
+				}
 			} else {
 				if (quiet) this.#quietRecords.add(record);
 				this.#interrupts.push(record);
+				this.logHold("streaming", [record]);
 			}
 			return "injected";
 		}
