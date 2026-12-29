@@ -3,8 +3,10 @@
  * alternates cool past `retry.maxDelayMs`, and only for the serving route it walked from: a turn ends on
  * `model_cooldown` unless a usable route was left, and then the attempt budget ends it with the provider's text.
  * These rows pin the bounds of that hand-back: a same-route 429 retry, the reasons that prohibit another send, the
- * end of the saga, an account rotation on one route, a retry that a model resolver moves to another API under
- * the same selector, and two retries it moves to another API and back.
+ * end of the saga (after a recovered turn, and a new session or a session switch while a retry is in flight), an
+ * account rotation on one route, a retry that a model resolver moves to another API under the same selector, two
+ * retries it moves to another API and back, and a walk that switches away from a handed-back route, which empties
+ * the saga's handed-back routes before it comes back to that route.
  */
 import { expect, it, vi } from "bun:test";
 import { Agent } from "@oh-my-pi/pi-agent-core";
@@ -16,6 +18,7 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { cfgRetryMaxRetries } from "@oh-my-pi/pi-coding-agent/session/settings";
+import { withTimeout } from "@oh-my-pi/pi-utils";
 import {
 	CONTEXT_OVERFLOW,
 	expectCooldownStop,
@@ -325,4 +328,126 @@ it.each([
 	// A walk of this saga handed back every route that fails last (walk 1 handed back X before walk 2 handed back
 	// Y), so a usable route was left and the attempt budget ends the turn, not the alternate's cooldown.
 	expectBudget(result, 2);
+});
+
+it.each(["new", "switch"])("a hand-back cannot cross a mid-retry session transition via %s", async transition => {
+	const { live } = rows.session({
+		model: rows.sol,
+		chains: { [SOL_ROUTE]: [OPUS_ROUTE] },
+		maxRetries: 1,
+		settings: { "retry.maxDelayMs": cap },
+		answer: () => OVERLOADED,
+	});
+	const target = transition === "switch" ? SessionManager.createEmptySessionFile(rows.dir) : undefined;
+	const originalStream = live.agent.streamFn;
+	const secondStarted = Promise.withResolvers<void>();
+	const outbound: string[] = [];
+	const retries: number[] = [];
+	live.subscribe(event => {
+		if (event.type === "auto_retry_start") retries.push(event.attempt);
+	});
+	// The same-route retry's request waits until the transition aborts it, so the transition lands mid-saga.
+	live.agent.streamFn = async (model, context, options) => {
+		outbound.push(routeOf(model));
+		if (outbound.length === 2) {
+			const signal = options?.signal;
+			if (!signal) throw new Error("retry has no abort signal");
+			const aborted = Promise.withResolvers<void>();
+			signal.addEventListener("abort", () => aborted.resolve(), { once: true });
+			if (signal.aborted) aborted.resolve();
+			secondStarted.resolve();
+			await aborted.promise;
+		}
+		return originalStream(model, context, options);
+	};
+	const oldId = live.sessionManager.getSessionId();
+	keepCold(OPUS_ROUTE);
+	const oldTurn = live.prompt("Hold the retry while the session changes").then(
+		() => {},
+		() => {},
+	);
+	try {
+		await withTimeout(secondStarted.promise, 5_000, "no same-route retry started");
+		// Walk 1 handed the route back to the policy, and its same-route retry is in flight.
+		expect(retries).toEqual([1]);
+		expect(outbound).toEqual([SOL_ROUTE, SOL_ROUTE]);
+		const changed = target
+			? await live.switchSession(target, { keepModel: true, preserveLocalCwd: true })
+			: await live.newSession();
+		expect(changed).toBe(true);
+		expect(live.sessionManager.getSessionId()).not.toBe(oldId);
+		await oldTurn;
+		cfgRetryMaxRetries.override(live.settings, 0);
+		const deadline = keepCold(OPUS_ROUTE);
+		const fresh = await terminalTurn(live, "Fail the new session's first and only attempt");
+		expect(outbound).toEqual([SOL_ROUTE, SOL_ROUTE, SOL_ROUTE]);
+		// The transition ended the old saga, so its hand-back does not reach the new session's turn.
+		expect(fresh.prompt.error?.code).toBe("model_cooldown");
+		expectCooldownStop(lastRouteStopOf(live), OPUS_ROUTE, deadline);
+	} finally {
+		live.agent.abort();
+		await oldTurn;
+	}
+});
+
+it("a walk that switched away clears this saga's hand-back of the route it comes back to", async () => {
+	const third = routeOf(rows.model("anthropic", "claude-sonnet-4-5"));
+	const { live, requests } = rows.session({
+		model: rows.sol,
+		chains: { [SOL_ROUTE]: [OPUS_ROUTE, third] },
+		maxRetries: 3,
+		settings: { "retry.maxDelayMs": cap },
+		answer: () => OVERLOADED,
+	});
+	// Walk 1 finds every alternate a dead end, so it hands the requested route back to the policy.
+	keepCold(OPUS_ROUTE);
+	let deadline = keepCold(third);
+	let retry = 0;
+	live.subscribe(event => {
+		if (event.type !== "auto_retry_start") return;
+		retry++;
+		// Before requests 3 and 4 every route but the third can serve: walk 2 switches to the alternate, and walk 3
+		// comes back to the requested route (`#heldRoutes` holds the requested route only until the next walk). The
+		// third route stays a dead end, so at walk 4 it is the only alternate left: walk 3 held back the one it left.
+		if (retry === 1 || retry === 2) {
+			rows.registry.clearSuppressedSelectors();
+			deadline = keepCold(third);
+		}
+		if (retry === 3) keepCold(OPUS_ROUTE);
+	});
+	const result = await terminalTurn(live, "Walk away from the requested route and come back to it");
+	expect(routesOf(requests)).toEqual([SOL_ROUTE, SOL_ROUTE, OPUS_ROUTE, SOL_ROUTE]);
+	// Walk 2 switched, which emptied this saga's handed-back routes, so no usable route is left when walk 4 finds
+	// the attempts spent, and the third route's cooldown ends the turn.
+	expect(result.prompt.error?.code).toBe("model_cooldown");
+	expectCooldownStop(lastRouteStopOf(live), third, deadline);
+});
+
+it("a walk that switches away and back revokes the original hand-back", async () => {
+	const thirdRoute = "anthropic/claude-haiku-4-5-20251001";
+	let calls = 0;
+	let deadline = 0;
+	const { live, requests } = rows.session({
+		model: rows.sol,
+		chains: { [SOL_ROUTE]: [OPUS_ROUTE, thirdRoute] },
+		maxRetries: 4,
+		settings: { "retry.maxDelayMs": cap },
+		answer: () => {
+			calls++;
+			// Calls 2 to 4 find every route usable but the third: walk 2 switches to the alternate and walk 3 back to
+			// the requested route. Call 4 leaves no retry, so walk 4 finds only the third route, cooling past the cap.
+			if (calls === 2 || calls === 3 || calls === 4) {
+				rows.registry.clearSuppressedSelectors();
+				deadline = keepCold(thirdRoute);
+				if (calls === 4) cfgRetryMaxRetries.override(live.settings, 0);
+			}
+			return OVERLOADED;
+		},
+	});
+	keepCold(OPUS_ROUTE);
+	keepCold(thirdRoute);
+	const result = await terminalTurn(live, "Use the first route again after two fallback switches");
+	expect(routesOf(requests)).toEqual([SOL_ROUTE, SOL_ROUTE, OPUS_ROUTE, SOL_ROUTE]);
+	expect(result.prompt.error?.code).toBe("model_cooldown");
+	expectCooldownStop(lastRouteStopOf(live), thirdRoute, deadline);
 });
