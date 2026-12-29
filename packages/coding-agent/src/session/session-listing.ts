@@ -4161,7 +4161,11 @@ export async function findSessionByIdTable(
 	const sessionsRoot = `${path.resolve(getSessionsDir())}${path.sep}`;
 	const candidates = [...new Set(copies)].filter(file => {
 		if (file === session.path || file.endsWith(".bak")) return false;
-		if (listed(file)) return true;
+		if (
+			path.dirname(path.resolve(file)) === path.resolve(localDir) ||
+			inProjectDirs([file], getSessionsDir()).length > 0
+		)
+			return true;
 		const resolved = path.resolve(file);
 		const lease = sessionLeaseRoot(file);
 		if (lease && resolved.startsWith(`${lease.stem}${path.sep}`)) return false;

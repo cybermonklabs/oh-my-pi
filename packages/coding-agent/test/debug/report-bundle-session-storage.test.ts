@@ -140,12 +140,20 @@ describe("debug report bundle over the session storage", () => {
 			const unrelatedChild = path.join(here, "other", "Child.jsonl");
 			const excluded = `${here}${path.sep}odd${path.sep}..${path.sep}n${path.sep}Excluded.jsonl`;
 			const escaping = `.${path.sep}n${path.sep}..${path.sep}m${path.sep}Escaping.jsonl`;
+			const unlistable =
+				path.sep === "/"
+					? [
+							`.${path.sep}n${path.sep}local\\copied.jsonl`,
+							`.${path.sep}n${path.sep}Own${path.sep}local\\..\\escaped.jsonl`,
+						]
+					: [];
 			await writer.writeText(sessionFile, '{"type":"session","id":"RELATIVE"}\n');
 			for (const [key, content] of children) await writer.writeText(key, content);
 			await writer.writeText(unrelated, '{"type":"session","id":"OTHER"}\n');
 			await writer.writeText(unrelatedChild, '{"type":"session","id":"OTHER-CHILD"}\n');
 			await writer.writeText(excluded, '{"type":"session","id":"Excluded"}\n');
 			await writer.writeText(escaping, '{"type":"session","id":"Escaping"}\n');
+			for (const key of unlistable) await writer.writeText(key, '{"type":"session","id":"UNLISTABLE"}\n');
 			await Bun.write(path.join(here, "n", "Own", "1.bash.log"), "nested tool output");
 			await writer.drain();
 			const readerClient = openTestSqlClient(`sqlite:${databasePath}`);
@@ -182,12 +190,13 @@ describe("debug report bundle over the session storage", () => {
 				nested: '{"type":"session","id":"Nested"}\n',
 				tool: "nested tool output",
 			});
-			expect(new Set(loadedPaths)).toEqual(new Set([sessionFile, ...children.keys(), escaping]));
+			expect(new Set(loadedPaths)).toEqual(new Set([sessionFile, ...children.keys(), escaping, ...unlistable]));
 			expect(reader.isLoaded(unrelated)).toBe(false);
 			expect(reader.isLoaded(unrelatedChild)).toBe(false);
 			expect(reader.isLoaded(excluded)).toBe(false);
 			expect(texts.has("artifacts/Excluded.jsonl")).toBe(false);
 			expect([...texts.values()].some(text => text.includes('"id":"Escaping"'))).toBe(false);
+			expect([...texts.values()].some(text => text.includes('"id":"UNLISTABLE"'))).toBe(false);
 			await reader.refresh({ paths: [excluded] });
 			expect(reader.isLoaded(excluded)).toBe(true);
 			loadedPaths.length = 0;
@@ -199,7 +208,8 @@ describe("debug report bundle over the session storage", () => {
 			expect(new Map(warmTree)).toEqual(new Map(coldTree));
 			expect(warmTexts.has("artifacts/Excluded.jsonl")).toBe(false);
 			expect([...warmTexts.values()].some(text => text.includes('"id":"Escaping"'))).toBe(false);
-			expect(new Set(loadedPaths)).toEqual(new Set([sessionFile, ...children.keys(), escaping]));
+			expect([...warmTexts.values()].some(text => text.includes('"id":"UNLISTABLE"'))).toBe(false);
+			expect(new Set(loadedPaths)).toEqual(new Set([sessionFile, ...children.keys(), escaping, ...unlistable]));
 			expect(reader.isLoaded(excluded)).toBe(true);
 		} finally {
 			process.chdir(cwd);

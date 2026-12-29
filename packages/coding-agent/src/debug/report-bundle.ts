@@ -165,7 +165,7 @@ export async function createReportBundle(options: ReportBundleOptions): Promise<
 		if (listUnder) selectedTranscripts = new Map();
 		for (const transcript of transcripts) {
 			const relativePath = relativePathWithinNormalizedRoot(artifactsDir, transcript);
-			if (relativePath === null) continue;
+			if (relativePath === null || relativePath.split(path.sep).some(name => name.includes("\\"))) continue;
 			selectedTranscripts?.set(relativePath, transcript);
 			const content = await readTranscript(storage, transcript);
 			if (content === undefined) continue;
