@@ -11734,7 +11734,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** Compact the active session history. */
 	async compact(customInstructions?: string, options?: CompactOptions): Promise<CompactionResult> {
 		return this.#inLogContext(async () => {
-			await this.applyPendingPrompt("stored prompt compact");
+			// No needless yield: with no prompt to apply, the pass reaches SessionMaintenance in this tick and claims
+			// the session there, as handoff does.
+			if (this.#tools.hasPendingPromptApply) await this.applyPendingPrompt("stored prompt compact");
 			return this.#maintenance.compact(customInstructions, options);
 		});
 	}
@@ -18915,7 +18917,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	async handoff(customInstructions?: string, options?: SessionHandoffOptions): Promise<HandoffResult | undefined> {
 		return this.#inLogContext(async () => {
-			await this.applyPendingPrompt("stored prompt handoff");
+			// No needless yield: with no prompt to apply, the handoff reaches SessionMaintenance in this tick, and
+			// that call claims the session before this one returns, so a prompt sent next waits for its compaction.
+			// The claim holds across the history read, and nothing admitted inside the call releases it:
+			// SessionMaintenance stores it before it cancels speculation, so a handoff that a speculation's abort
+			// listener calls back is refused. A pass already waiting for the same read is the one case the claim
+			// cannot refuse in advance; SessionMaintenance asks again for it after the read.
+			if (this.#tools.hasPendingPromptApply) await this.applyPendingPrompt("stored prompt handoff");
 			return this.#maintenance.handoff(customInstructions, options);
 		});
 	}
