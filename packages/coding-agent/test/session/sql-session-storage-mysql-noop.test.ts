@@ -129,7 +129,7 @@ function mysqlFake(): {
 					staged.map(([, content]) => ({ len: Buffer.byteLength(content) })),
 				);
 			}
-			if (sql.startsWith("UPDATE omp_session_files_parts SET path")) {
+			if (/^UPDATE omp_session_files_parts (?:FORCE INDEX \(PRIMARY\) )?SET path /.test(sql)) {
 				const [dst, src] = values as [string, string];
 				const moved = parts.get(src);
 				parts.delete(src);

@@ -486,11 +486,27 @@ interface DialectQueries {
 	deleteStaging: Statement;
 	/** Whether {@link deleteStaging} would find any part, read without locking. */
 	hasStaging: Statement;
-	/** The byte length of each staging part of `@path`, row-locked where the dialect can, so no peer deletes one before the swap. */
+	/**
+	 * The byte length of each staging part of `@path`, row-locked where the
+	 * dialect can, so no peer deletes one before the swap. On MySQL and
+	 * MariaDB by the parts key's prefix, held to it by `FORCE INDEX
+	 * (PRIMARY)`, as {@link deleteParts} is: when a rename or delete of the
+	 * session has deleted the staging parts (50 of them, not yet purged),
+	 * MySQL 8.4 planned the locking read of a small parts table as a read of
+	 * the whole table, which locks every session's parts until the swap ends.
+	 */
 	stagedBytes: Statement;
 	/** Insert a part; on SQLite with a rowid from `@now` (see {@link partRowids}). */
 	insertPart: Statement;
 	renameRow: Statement;
+	/**
+	 * Move `@src`'s parts to `@dst`: a rename's of the session's parts, and a
+	 * staged write's swap of its staging parts. On MySQL and MariaDB by the
+	 * parts key's prefix, held to it by `FORCE INDEX (PRIMARY)`: without it,
+	 * with 50 deleted parts of `@src` not yet purged, MySQL 8.4 planned the
+	 * update as a scan of the whole primary key, which at REPEATABLE READ
+	 * locks every session's parts and the gaps until COMMIT.
+	 */
 	renameParts: Statement;
 	exists: Statement;
 	/**
@@ -2696,7 +2712,8 @@ function buildQueries(
 			`SELECT 1 AS found FROM ${parts} WHERE path >= @low AND path < @high AND ${startsWith("path", "@low")} LIMIT 1`,
 		),
 		stagedBytes: sql(
-			`SELECT ${contentByteLength} AS len FROM ${parts} WHERE path = @path${adapter === "sqlite" ? "" : " FOR UPDATE"}`,
+			`SELECT ${contentByteLength} AS len FROM ${parts}${mysql ? forcePrimary : ""} WHERE path = @path` +
+				(adapter === "sqlite" ? "" : " FOR UPDATE"),
 		),
 		insertPart: sql(
 			adapter === "sqlite"
@@ -2707,7 +2724,7 @@ function buildQueries(
 		renameRow: sql(
 			`UPDATE ${table} SET path = @dst, mtime_ms = @mtime WHERE path = @src${mysql ? "" : " RETURNING path"}`,
 		),
-		renameParts: sql(`UPDATE ${parts} SET path = @dst WHERE path = @src`),
+		renameParts: sql(`UPDATE ${parts}${mysql ? forcePrimary : ""} SET path = @dst WHERE path = @src`),
 		exists: sql(`SELECT path FROM ${table} WHERE path = @path`),
 		updateTitle: sql(
 			`UPDATE ${table} SET title = @title, title_source = @title_source, title_updated_at = @title_updated_at, ` +

@@ -859,7 +859,9 @@ describe("session blobs in the SQL session storage", () => {
 				await storage.writeLinesAtomic(file, body.split(/(?<=\n)/));
 				await storage.drain();
 				// The staged swap ran: its rename of the staging parts is the only `UPDATE … SET path` here.
-				expect(queries.filter(query => /^UPDATE \S*_parts SET path\b/.test(query))).toHaveLength(1);
+				expect(
+					queries.filter(query => /^UPDATE \S*_parts (?:FORCE INDEX \(PRIMARY\) )?SET path\b/.test(query)),
+				).toHaveLength(1);
 				expect((await db.row(file))?.content).toBe(body);
 				const refs = await db.sql(`SELECT sha256 FROM ${db.table}_refs WHERE path = @1`, [file]);
 				expect(refs.map(row => String(row.sha256))).toEqual([sha256(named)]);
@@ -892,8 +894,12 @@ describe("session blobs in the SQL session storage", () => {
 				await storage.drain();
 				expect((await db.row(file))?.content).toBe("");
 				// The swap ran (its look at the staged parts), and renamed nothing.
-				expect(queries.filter(query => /AS len FROM \S*_parts WHERE path = /.test(query))).toHaveLength(1);
-				expect(queries.filter(query => /^UPDATE \S*_parts SET path\b/.test(query))).toEqual([]);
+				expect(
+					queries.filter(query => /AS len FROM \S*_parts (?:FORCE INDEX \(PRIMARY\) )?WHERE path = /.test(query)),
+				).toHaveLength(1);
+				expect(
+					queries.filter(query => /^UPDATE \S*_parts (?:FORCE INDEX \(PRIMARY\) )?SET path\b/.test(query)),
+				).toEqual([]);
 			});
 
 			// A copy (`copyTranscript`, as a session's subagent transcripts are copied to a fork) appends the source's
