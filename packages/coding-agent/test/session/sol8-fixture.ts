@@ -43,6 +43,12 @@ export function hidden(cwd: string) {
 		turn("physical turn")
 	);
 }
+/**
+ * A store of `kind`, a read of its stored bytes, and `seed`, which stores a session for a case to open as another
+ * process stored it: a store that claims sessions writes no id-less session it holds no claim on, so on SQL a writer
+ * that claims nothing (another process, an older build) stores it and the store reads it in. `seedWith` runs any
+ * writes (a title update too) on that writer and reads `paths` in.
+ */
 export async function fixture(scope: AsyncDisposableStack, kind: string, url: string) {
 	const tmp = scope.adopt(TempDir.createSync("@sol8-"), t => t.remove());
 	useAgentDir(scope, tmp.join("agent"));
@@ -51,6 +57,8 @@ export async function fixture(scope: AsyncDisposableStack, kind: string, url: st
 	fs.mkdirSync(a);
 	fs.mkdirSync(b);
 	let storage: SessionStorage, raw: (p: string) => Promise<string | undefined>;
+	let seedWith = (_paths: readonly string[], write: (writer: SessionStorage) => Promise<void>): Promise<void> =>
+		write(storage);
 	if (kind === "file") {
 		storage = new FileSessionStorage();
 		raw = async p => {
@@ -78,8 +86,16 @@ export async function fixture(scope: AsyncDisposableStack, kind: string, url: st
 		const db = scope.use(
 			await openLeaseDb(kind === "postgres C" ? "postgres" : (kind as "sqlite" | "postgres" | "mysql"), url),
 		);
-		storage = await db.open({ claims: true, lease: STILL });
+		const sql = await db.open({ claims: true, lease: STILL });
+		const seeder = await db.open({ claims: false });
+		storage = sql;
 		raw = async p => (await db.row(p))?.content;
+		seedWith = async (paths, write) => {
+			await write(seeder);
+			await seeder.drain();
+			await sql.refresh({ paths: [...paths] });
+		};
 	}
-	return { tmp, storage, a, b, raw };
+	const seed = (p: string, content: string): Promise<void> => seedWith([p], writer => writer.writeText(p, content));
+	return { tmp, storage, a, b, raw, seed, seedWith };
 }

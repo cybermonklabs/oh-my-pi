@@ -26,15 +26,15 @@ for (const [kind, url] of configs) {
 		`SOL8 CONSUMERS ${kind}: RPC switch, reload, export and fork use the stored id`,
 		async () => {
 			await using scope = new AsyncDisposableStack();
-			const { tmp, storage } = await fixture(scope, kind, url!);
+			const { tmp, storage, seed } = await fixture(scope, kind, url!);
 			const previous = defaultSessionStorage();
 			setDefaultSessionStorage(storage);
 			scope.defer(() => setDefaultSessionStorage(previous));
 			const dir = tmp.join("sessions"),
 				file = path.join(dir, "hidden.jsonl"),
 				start = tmp.join("start.jsonl");
-			await storage.writeText(file, hidden("/"));
-			await storage.writeText(start, transcript(X, "/"));
+			await seed(file, hidden("/"));
+			await seed(start, transcript(X, "/"));
 			await storage.drain();
 			const manager = await SessionManager.open(start, dir, storage, { suppressBreadcrumb: true });
 			scope.defer(() => manager.close());
@@ -77,13 +77,13 @@ for (const [kind, url] of configs) {
 		`SOL8 ACP ${kind}: load, resume and fork resolve only the stored header id`,
 		async () => {
 			await using scope = new AsyncDisposableStack();
-			const { storage } = await fixture(scope, kind, url!);
+			const { storage, seed } = await fixture(scope, kind, url!);
 			const previous = defaultSessionStorage();
 			setDefaultSessionStorage(storage);
 			scope.defer(() => setDefaultSessionStorage(previous));
 			const dir = SessionManager.getDefaultSessionDir("/", undefined, storage),
 				file = path.join(dir, "hidden.jsonl");
-			await storage.writeText(file, hidden("/"));
+			await seed(file, hidden("/"));
 			await storage.drain();
 			// Stop precisely after the public ACP method resolves its source, before creating a runtime session.
 			const marker = new Error("LOOKUP_REACHED_FACTORY");
@@ -115,10 +115,10 @@ for (const [kind, url] of configs) {
 		`SOL8 PICKER ${kind}: the listed id can claim the session its row names`,
 		async () => {
 			await using scope = new AsyncDisposableStack();
-			const { tmp, storage } = await fixture(scope, kind, url!);
+			const { tmp, storage, seed } = await fixture(scope, kind, url!);
 			const dir = tmp.join("sessions"),
 				file = path.join(dir, "hidden.jsonl");
-			await storage.writeText(file, hidden("/"));
+			await seed(file, hidden("/"));
 			await storage.drain();
 			const listing = await listSessions(dir, storage),
 				item = listing.find(s => s.path === file);

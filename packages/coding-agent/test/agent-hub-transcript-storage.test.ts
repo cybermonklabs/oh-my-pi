@@ -264,7 +264,13 @@ describe("Agent Hub transcript viewer storage", () => {
 						`${userLine(`u${n}`, marker(tag, n))}\n`,
 					]).flat(),
 				];
+				// The holder stands for the subagent's process: it claims the transcript before it writes it, as a
+				// session does, since a store that claims sessions writes no id-less transcript it holds no claim on.
 				const holder = await db.open({ lease: STILL });
+				const releaseHolder = await holder.acquireSessionClaim?.(AGENT_ID, sessionFile, { writer: true });
+				if (!releaseHolder) throw new Error("The holder could not claim the transcript.");
+				// Released before the database closes (disposed in reverse order).
+				await using _holderClaim = { [Symbol.asyncDispose]: async () => releaseHolder() };
 				await holder.writeLinesAtomic(sessionFile, body("a"));
 				await holder.drain();
 				const reader = await db.open({ lease: STILL });

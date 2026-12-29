@@ -69,7 +69,10 @@ describe.skipIf(!POSTGRES_DSN || POSTGRES_TRANSACTION_POOLER)("SQL session stora
 				settings: Settings.isolated({ "session.storage": "sql", "session.sql.dsnFile": dsnFile }),
 				env: {},
 			});
-			const sessionPath = "/sessions/project/session.jsonl";
+			// Named by its session id, so the store fences each write by that id's lease without a claim held: a claim's
+			// heartbeat would keep the pool's connections busy, and a store that claims sessions writes no id-less
+			// session it holds no claim on.
+			const sessionPath = `/sessions/project/2026-12-01T00-00-00-000Z_${Bun.randomUUIDv7()}.jsonl`;
 			await storage.writeText(sessionPath, "first\n");
 			await storage.drain();
 

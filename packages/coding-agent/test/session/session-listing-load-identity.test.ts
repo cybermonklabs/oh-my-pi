@@ -76,14 +76,17 @@ async function titledSession(
 	body: string,
 	title: SessionTitleUpdate | null = OVERRIDE,
 ) {
-	const { storage } = await fixture(scope, kind, url);
+	const { storage, seedWith } = await fixture(scope, kind, url);
 	const previous = defaultSessionStorage();
 	setDefaultSessionStorage(storage);
 	scope.defer(() => setDefaultSessionStorage(previous));
 	const dir = SessionManager.getDefaultSessionDir("/", undefined, storage),
 		file = path.join(dir, name);
-	await storage.writeText(file, body);
-	if (title) await storage.updateSessionTitle(file, title);
+	// Stored as another process stored it: a store that claims sessions writes no id-less session it holds no claim on.
+	await seedWith([file], async writer => {
+		await writer.writeText(file, body);
+		if (title) await writer.updateSessionTitle(file, title);
+	});
 	await storage.drain();
 	return { storage, dir, file };
 }

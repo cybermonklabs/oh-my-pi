@@ -27,7 +27,9 @@ const REL = "target.jsonl";
 /**
  * A database of its own on `kind`'s server, with two stores on it that claim sessions (two lease holders, as two
  * processes are), and the process in a new directory, `here`: X stored under {@link REL}, and, unless `heldAbsolute`
- * is false, Y under `abs`, the absolute key {@link REL} resolves to there.
+ * is false, Y under `abs`, the absolute key {@link REL} resolves to there. A store that claims sessions writes no
+ * id-less session it holds no claim on, so `seed` stores those sessions, and any a case adds, with a writer that
+ * claims nothing (another process, an older build), and both stores read them in.
  */
 async function aliasedKeys(scope: AsyncDisposableStack, kind: string, url: string, heldAbsolute = true) {
 	const tmp = scope.adopt(TempDir.createSync("@sql-relative-key-"), dir => dir.remove());
@@ -41,12 +43,17 @@ async function aliasedKeys(scope: AsyncDisposableStack, kind: string, url: strin
 	);
 	const storage = await db.open({ claims: true, lease: STILL });
 	const other = await db.open({ claims: true, lease: STILL });
+	const seeder = await db.open({ claims: false });
+	const seed = async (file: string, content: string): Promise<void> => {
+		await seeder.writeText(file, content);
+		await seeder.drain();
+		await storage.refresh();
+		await other.refresh();
+	};
 	const abs = path.resolve(REL);
-	await storage.writeText(REL, transcript(X, here));
-	if (heldAbsolute) await storage.writeText(abs, transcript(Y, here));
-	await storage.drain();
-	await other.refresh();
-	return { tmp, here, db, storage, other, abs };
+	await seed(REL, transcript(X, here));
+	if (heldAbsolute) await seed(abs, transcript(Y, here));
+	return { tmp, here, db, storage, other, abs, seed };
 }
 
 /** Append the user turn `text` to `file` through a writer of `storage`, as a session's writer appends. */
@@ -199,7 +206,8 @@ for (const [kind, url] of configs) {
 				(err: unknown) => err,
 			);
 			const held = await Promise.race([landed.promise.then(() => true), move.then(() => false)]);
-			// Another client writes a session of its own at the vacated key, and this store sees it there.
+			// Another client claims a session of its own at the vacated key and writes it there, and this store sees it.
+			expect(typeof (await other.acquireSessionClaim?.(Y, REL))).toBe("function");
 			await other.writeText(REL, transcript(Y, tmp.path()));
 			await other.drain();
 			await storage.refresh();
@@ -231,13 +239,13 @@ for (const [kind, url] of configs) {
 		`a move on ${kind} from a relative key to its own absolute key in the same cwd and directory carries its stored tree`,
 		async () => {
 			await using scope = new AsyncDisposableStack();
-			const { here, db, storage, abs } = await aliasedKeys(scope, kind, url!, false);
+			const { here, db, storage, abs, seed } = await aliasedKeys(scope, kind, url!, false);
 			// The absolute key's artifacts directory, which the relative key's (`target`) resolves to.
 			const artifacts = abs.slice(0, -".jsonl".length);
 			const subagent = header("subagent", here) + turn("subagent turn");
 			const nested = header("nested", here) + turn("nested turn");
-			await storage.writeText(path.join("target", "Sub.jsonl"), subagent);
-			await storage.writeText(path.join("target", "Sub", "Grand.jsonl"), nested);
+			await seed(path.join("target", "Sub.jsonl"), subagent);
+			await seed(path.join("target", "Sub", "Grand.jsonl"), nested);
 			await storage.drain();
 			fs.mkdirSync(artifacts);
 			fs.writeFileSync(path.join(artifacts, "1.bash.log"), "tool output");

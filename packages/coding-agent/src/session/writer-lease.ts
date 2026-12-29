@@ -43,11 +43,13 @@ import {
 } from "./journal-raw-writes";
 import {
 	FileSessionStorage,
+	SESSION_HEADER_PREFIX_BYTES,
 	SessionLeaseLostError,
 	type SessionStorage,
 	type SessionStorageWriteOptions,
 	type SessionStorageWriter,
 	SessionWriterUnprovenError,
+	sessionHeaderIdInPrefix,
 	sessionLeaseId,
 	unleasedClaimError,
 	type WriteTextAtomicOptions,
@@ -996,11 +998,14 @@ const inspectionDirs = new Set<string>();
 
 /**
  * Copy the session journal `from` of `storage` for inspection (`omp render` reads a session that may be live in
- * another process from such a copy), under no lease: inspection never claims, and the copy is written only where no
- * session's journal can be. It lands in a private directory this function made itself (`mkdtemp`, mode 0700): at
- * `to` when `to` is directly inside one it made and has not removed, else at `from`'s name inside a new one. Any
- * other `to` is refused and nothing is written. On a store that keeps journals as rows, the copy is a row under the
- * directory's key. `undefined` when `from` is gone.
+ * another process from such a copy), under no lease of the session it copies: inspection never claims that session,
+ * and the copy is written only where no session's journal can be. It lands in a private directory this function
+ * made itself (`mkdtemp`, mode 0700): at `to` when `to` is directly inside one it made and has not removed, else at
+ * `from`'s name inside a new one. Any other `to` is refused and nothing is written. On a store that keeps journals
+ * as rows, the copy is a row under the directory's key; on one whose writes are fenced by key, it is the one writer
+ * of that key, so it declares a lease of its own there before it writes anything
+ * ({@link SessionStorage.declareInspectionLease}), and its every write and its removal go under that lease, which
+ * ends once the copy is removed. `undefined` when `from` is gone.
  */
 export async function copyJournalForInspection(
 	storage: SessionStorage,
@@ -1023,13 +1028,27 @@ export async function copyJournalForInspection(
 		}
 	}
 	const file = to;
+	let releaseLease: (() => void) | undefined;
 	const removeDir = async (): Promise<void> => {
+		releaseLease?.();
+		releaseLease = undefined;
 		if (!made) return;
 		inspectionDirs.delete(dir);
 		await fs.promises.rm(dir, { recursive: true, force: true });
 	};
 	let copied: boolean;
 	try {
+		if (storage.declareInspectionLease) {
+			// The copy's header names the session it copies: the lease expects it at the copy's key.
+			const head = (await storage.readStoredHeads?.([from], SESSION_HEADER_PREFIX_BYTES))?.get(from);
+			const declared = await storage.declareInspectionLease(sessionHeaderIdInPrefix(head ?? ""), file);
+			if (!declared) {
+				throw new Error(
+					`Cannot copy ${from} for inspection to ${file}: the store refused the copy a lease of its own. Nothing was written.`,
+				);
+			}
+			releaseLease = declared;
+		}
 		copied = await rawCopyJournal(storage, from, file);
 	} catch (err) {
 		await removeDir();
@@ -1044,7 +1063,8 @@ export async function copyJournalForInspection(
 		dir,
 		async remove() {
 			// A file copy goes with its directory. A copy the store holds as rows is deleted from the store first, its
-			// key as well where the store's session delete keeps it (memory storage deletes no session).
+			// key as well where the store's session delete keeps it (memory storage deletes no session), under the
+			// copy's own lease, which ends after that.
 			try {
 				if (!(storage instanceof FileSessionStorage)) {
 					await rawDeleteSessionWithArtifacts(storage, file);

@@ -264,8 +264,9 @@ async function loadSessionPicker(init?: { foreign?: boolean }): Promise<SessionP
 				const history = HistoryStorage.open();
 				return query => history.matchingSessionIds(query);
 			},
+			// A delete is a journal write: it goes under the session's claim, refused while another process holds it.
 			deleteSession: async session => {
-				await storage.deleteSessionWithArtifacts(session.path);
+				await SessionManager.deleteSessionFile(session.path, storage);
 				return true;
 			},
 			// Foreign import pickers list source-owned sessions, so rename and

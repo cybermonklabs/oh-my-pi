@@ -1083,14 +1083,9 @@ describe("a refused same-id launch in an isolated run leaves the owner's workspa
 						timestamp: "2026-01-01T00:00:00.000Z",
 						cwd: ownerWorkspace.mergedDir,
 					};
-					await leg.storage.writeText(artifact("jsonl"), `${JSON.stringify(header)}\n`);
-					await leg.storage.drain();
-					await Bun.write(artifact("md"), "The owner's report.\n");
-					await Bun.write(artifact("json"), '{\n  "owner": true\n}\n');
-					await Bun.write(artifact("patch"), "diff --git a/lesson.txt b/lesson.txt\n-before\n+after\n");
-					await Bun.write(artifact("nested-0-vendor_lib.patch"), "diff --git a/lib.txt b/lib.txt\n-old\n+new\n");
-					// The owner holds its session's claim as the journal's writer, as a session that has written its
-					// transcript does, and hears when the claim is lost.
+					// The owner holds its session's claim as the journal's writer, as a session that writes its
+					// transcript does, and hears when the claim is lost. It claims before it writes: a store that
+					// claims sessions writes no id-less transcript it holds no claim on.
 					let ownerClaimLost = 0;
 					const ownerClaim = {
 						writer: true,
@@ -1103,6 +1098,12 @@ describe("a refused same-id launch in an isolated run leaves the owner's workspa
 						: (leg.storage.claimSession?.(OWNER_SESSION_ID, artifact("jsonl"), ownerClaim) ?? null);
 					if (!releaseOwnerClaim) throw new Error("The owner could not claim its session.");
 					cleanups.add(releaseOwnerClaim);
+					await leg.storage.writeText(artifact("jsonl"), `${JSON.stringify(header)}\n`);
+					await leg.storage.drain();
+					await Bun.write(artifact("md"), "The owner's report.\n");
+					await Bun.write(artifact("json"), '{\n  "owner": true\n}\n');
+					await Bun.write(artifact("patch"), "diff --git a/lesson.txt b/lesson.txt\n-before\n+after\n");
+					await Bun.write(artifact("nested-0-vendor_lib.patch"), "diff --git a/lib.txt b/lib.txt\n-old\n+new\n");
 					// The owner is live and kept alive: a session is attached, and the lifecycle holds it, so its
 					// workspace stays.
 					const registry = AgentRegistry.global();
@@ -1242,8 +1243,9 @@ describe("a refused same-id launch in an isolated run leaves the owner's workspa
 						timestamp: "2026-01-01T00:00:00.000Z",
 						cwd: ownerWorkspace.mergedDir,
 					};
-					await leg.storage.writeText(artifact("jsonl"), `${JSON.stringify(header)}\n`);
-					await leg.storage.drain();
+					// Parked, the owner holds no claim: its session wrote the transcript earlier and let it go, so it
+					// is seeded through a writer that claims nothing.
+					await leg.seed(artifact("jsonl"), `${JSON.stringify(header)}\n`);
 					await Bun.write(artifact("md"), "The owner's report.\n");
 					await Bun.write(artifact("json"), '{\n  "owner": true\n}\n');
 					await Bun.write(artifact("patch"), "diff --git a/lesson.txt b/lesson.txt\n-before\n+after\n");

@@ -13,6 +13,8 @@ const Z='08c8fd00-8888-7000-8000-000000000008';
 for(const[kind,url]of configs){if(kind==='file')continue;it.skipIf(!url)(`SOL10 OPTIMISTIC ${kind}: a peer created destination is not overwritten by an in-flight flush`,async()=>{
  await using scope=new AsyncDisposableStack();const tmp=scope.adopt(TempDir.createSync('@sol10-optimistic-'),t=>t.remove());useAgentDir(scope,tmp.join('agent'));const old=process.cwd();scope.defer(()=>process.chdir(old));process.chdir(tmp.path());
  const source='target.jsonl',dest=tmp.join('destination','target.jsonl');let storage:SessionStorage,other:SessionStorage,raw:(p:string)=>Promise<string|undefined>,armed=false;
+ // A store that claims sessions writes no id-less session it holds no claim on: on SQL the sessions the case starts from are stored by a writer that claims nothing (another process, an older build), and the peer claims the session it creates before it writes it, as a process creating a session does.
+ let seed=(p:string,content:string):Promise<void>=>storage.writeText(p,content);
  const paused=Promise.withResolvers<void>(),release=Promise.withResolvers<void>();scope.defer(()=>release.resolve());
  const hold=async()=>{if(armed&&!storage.existsSync(source)&&storage.existsSync(dest)){armed=false;paused.resolve();await release.promise;}};
  if(kind==='redis'){
@@ -22,16 +24,18 @@ for(const[kind,url]of configs){if(kind==='file')continue;it.skipIf(!url)(`SOL10 
   // SQLite: every store of one process sends its calls on a database file through one queue (sqliteQueue), so the peer that writes the destination is another process, on the same file, tables and options, and the pause comes before BEGIN IMMEDIATE, where this store holds no write lock.
   const db=scope.use(await openLeaseDb('sqlite',url!)),peer=await LeaseProcess.start({dsn:db.dsn,table:db.table,leaseTable:db.leaseTable,lease:STILL},db.dir.join('peer'));scope.defer(async()=>{await peer[Symbol.asyncDispose]();const code=await peer.exited;if(code!==0)throw Error('SQLite peer '+peer.pid+' exited '+code+': '+await peer.stderr());});
   const wrap=(client:SqlSessionStorageClient):SqlSessionStorageClient=>{const exec=(c:SqlSessionStorageTransaction):SqlSessionStorageTransaction=>({unsafe:async(q,v)=>{if(q.startsWith('BEGIN IMMEDIATE'))await hold();return c.unsafe(q,v);}});return {options:client.options,unsafe:exec(client).unsafe,transaction:cb=>client.transaction(tx=>cb(exec(tx))),...reserveWrapped(client,exec),end:()=>client.end?.()??Promise.resolve()};};
-  storage=await db.open({claims:true,lease:STILL,wrap});other={writeText:async(p:string,content:string)=>{const r=await peer.run({op:'write',path:p,content});if(r.error)throw Error(r.error);},drain:async()=>{}} as Pick<SessionStorage,'writeText'|'drain'> as SessionStorage;raw=async p=>(await db.row(p))?.content;
+  storage=await db.open({claims:true,lease:STILL,wrap});other={acquireSessionClaim:async(id:string,p:string)=>{const r=await peer.run({op:'claim',sessionId:id,path:p});if(r.error)throw Error(r.error);return r.held?()=>{}:undefined;},writeText:async(p:string,content:string)=>{const r=await peer.run({op:'write',path:p,content});if(r.error)throw Error(r.error);},drain:async()=>{}} as Pick<SessionStorage,'acquireSessionClaim'|'writeText'|'drain'> as SessionStorage;raw=async p=>(await db.row(p))?.content;
+  const seeder=await db.open({claims:false});seed=async(p,content)=>{await seeder.writeText(p,content);await seeder.drain();};
  }else{
   const db=scope.use(await openLeaseDb(kind==='postgres C'?'postgres':kind as 'sqlite'|'postgres'|'mysql',url!));
   const wrap=(client:SqlSessionStorageClient):SqlSessionStorageClient=>{const exec=(c:SqlSessionStorageTransaction):SqlSessionStorageTransaction=>({unsafe:async(q,v)=>{await hold();return c.unsafe(q,v);}});return {options:client.options,unsafe:exec(client).unsafe,transaction:cb=>client.transaction(tx=>cb(exec(tx))),...reserveWrapped(client,exec),end:()=>client.end?.()??Promise.resolve()};};
   storage=await db.open({claims:true,lease:STILL,wrap});other=await db.open({claims:true,lease:STILL});raw=async p=>(await db.row(p))?.content;
+  const seeder=await db.open({claims:false});seed=async(p,content)=>{await seeder.writeText(p,content);await seeder.drain();};
  }
- for(const[key,id]of [[source,X],['./target.jsonl',Z],[path.resolve(source),Y]])await storage.writeText(key!,transcript(id!,tmp.path()));await storage.drain();await other.refresh?.();
+ for(const[key,id]of [[source,X],['./target.jsonl',Z],[path.resolve(source),Y]])await seed(key!,transcript(id!,tmp.path()));await storage.drain();await storage.refresh?.();await other.refresh?.();
  const m=await SessionManager.open(source,tmp.path(),storage,{suppressBreadcrumb:true});scope.defer(()=>m.close());armed=true;
  const moving=m.moveTo(tmp.join('new-cwd'),path.dirname(dest)).then(()=>undefined,e=>String(e));const reached=await Promise.race([paused.promise.then(()=>true),moving.then(()=>false)]);expect(reached).toBe(true);
- await other.writeText(dest,transcript(Y,tmp.path()));await other.drain();const before=await raw(dest);const index={source:storage.existsSync(source),dest:storage.existsSync(dest)};
+ if(other.acquireSessionClaim)expect(typeof await other.acquireSessionClaim(Y,dest)).toBe('function');await other.writeText(dest,transcript(Y,tmp.path()));await other.drain();const before=await raw(dest);const index={source:storage.existsSync(source),dest:storage.existsSync(dest)};
  m.appendMessage({role:'user',content:'during-optimistic-rename',timestamp:2});m.flushSync();release.resolve();const error=await moving;let flushError:string|undefined;try{await m.flush();}catch(e){flushError=String(e);}await storage.drain().catch(()=>{});
  const peerKept=(await raw(dest))===before,sourceTurn=(await raw(source))?.includes('during-optimistic-rename');console.log('SOL10_OPTIMISTIC',JSON.stringify({kind,index,error,flushError,file:m.getSessionFile(),peerKept,sourceTurn,destHoldsX:(await raw(dest))?.includes(X),destHoldsY:(await raw(dest))?.includes(Y)}));
  expect(peerKept).toBe(true);expect(sourceTurn).toBe(true);expect(error).toBeDefined();

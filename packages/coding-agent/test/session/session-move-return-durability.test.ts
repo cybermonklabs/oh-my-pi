@@ -9,13 +9,18 @@ import * as path from "node:path";
 import type { IndexedSessionStorage } from "@oh-my-pi/pi-coding-agent/session/indexed-session-storage";
 import { RedisSessionStorage } from "@oh-my-pi/pi-coding-agent/session/redis-session-storage";
 import { SessionManager, SessionMoveRefusedError } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import type { SessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { RedisClient } from "bun";
 import { useAgentDir } from "../helpers/settings-test-state";
 import { configs, transcript, X, Y } from "./sol8-fixture";
 import { openLeaseDb, STILL } from "./sql-session-lease-fixture";
 
-/** Two stores on the same disposable backend, and an independent read of its stored bytes. */
+/**
+ * Two stores on the same disposable backend, and an independent read of its stored bytes. A store that claims
+ * sessions writes no id-less session it holds no claim on, so on SQL a writer that claims nothing (another process, an
+ * older build) stores the session the case moves.
+ */
 async function moveFixture(scope: AsyncDisposableStack, kind: string, url: string) {
 	const tmp = scope.adopt(TempDir.createSync("@move-return-"), dir => dir.remove());
 	useAgentDir(scope, tmp.join("agent"));
@@ -25,6 +30,7 @@ async function moveFixture(scope: AsyncDisposableStack, kind: string, url: strin
 	let storage: IndexedSessionStorage;
 	let other: IndexedSessionStorage;
 	let raw: (file: string) => Promise<string | undefined>;
+	let seed = (file: string, content: string): Promise<void> => storage.writeText(file, content);
 	if (kind === "redis") {
 		const a = new RedisClient(url);
 		const b = new RedisClient(url);
@@ -48,14 +54,27 @@ async function moveFixture(scope: AsyncDisposableStack, kind: string, url: strin
 		storage = await db.open({ claims: true, lease: STILL });
 		other = await db.open({ claims: true, lease: STILL });
 		raw = async file => (await db.row(file))?.content;
+		const seeder = await db.open({ claims: false });
+		seed = async (file, content) => {
+			await seeder.writeText(file, content);
+			await seeder.drain();
+			await storage.refresh({ paths: [file] });
+		};
 	}
 	const source = "target.jsonl";
 	const dest = tmp.join("destination", source);
-	await storage.writeText(source, transcript(X, tmp.path()));
+	await seed(source, transcript(X, tmp.path()));
 	await storage.drain();
 	const manager = await SessionManager.open(source, tmp.path(), storage, { suppressBreadcrumb: true });
 	scope.defer(() => manager.close());
 	return { tmp, storage, other, source, dest, manager, raw };
+}
+
+/** As a process that creates session `id` at `file` does: claim it where the store claims sessions, then store it. */
+async function createAsPeer(other: SessionStorage, file: string, id: string, content: string): Promise<void> {
+	if (other.acquireSessionClaim) expect(typeof (await other.acquireSessionClaim(id, file))).toBe("function");
+	await other.writeText(file, content);
+	await other.drain();
 }
 
 /** Pause before the real no-replace rename, so entries arrive while the move waits on it. */
@@ -109,8 +128,7 @@ for (const [kind, url] of configs) {
 			);
 			expect(await Promise.race([gate.promise.then(() => true), move.then(() => false)])).toBe(true);
 			const peer = transcript(Y, tmp.path());
-			await other.writeText(dest, peer);
-			await other.drain();
+			await createAsPeer(other, dest, Y, peer);
 			await storage.refresh();
 			manager.appendMessage({ role: "user", content: "waited-during-rename", timestamp: 3 });
 			manager.flushSync();
@@ -263,8 +281,7 @@ for (const [kind, url] of configs) {
 			);
 			expect(await Promise.race([gate.promise.then(() => true), move.then(() => false)])).toBe(true);
 			const peer = transcript(Y, tmp.path());
-			await other.writeText(dest, peer);
-			await other.drain();
+			await createAsPeer(other, dest, Y, peer);
 			await storage.refresh();
 			const failure = new Error("move-return source writer refused");
 			const errors: Error[] = [];

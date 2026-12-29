@@ -686,8 +686,11 @@ describe("resolveSessionStorage with openOnFirstUse", () => {
 		const holder = new Database(databasePath, { create: true });
 		holder.run("BEGIN EXCLUSIVE");
 		let released = false;
+		// The configured store claims sessions, so the file is named by its session id: a store that claims sessions
+		// refuses a write to an id-less session it holds no claim on.
+		const file = `/sessions/p/2026-12-01T00-00-00-000Z_${Bun.randomUUIDv7()}.jsonl`;
 		try {
-			const first = await rejection(storage.writeText("/sessions/p/a.jsonl", "first\n"));
+			const first = await rejection(storage.writeText(file, "first\n"));
 			expect(first.message).toStartWith(
 				`OMP_SESSION_SQL_DSN_FILE names ${dsnFile}, but the session database could not be opened: `,
 			);
@@ -697,10 +700,10 @@ describe("resolveSessionStorage with openOnFirstUse", () => {
 			expect(sqliteTables(databasePath)).toEqual([]);
 
 			// The failed open is not kept: this use opens the database, and its write lands.
-			await storage.writeText("/sessions/p/a.jsonl", "second\n");
+			await storage.writeText(file, "second\n");
 			await storage.drain();
 			expect(sqliteTables(databasePath)).toContain("omp_session_files");
-			expect(await storage.readText("/sessions/p/a.jsonl")).toBe("second\n");
+			expect(await storage.readText(file)).toBe("second\n");
 		} finally {
 			if (!released) holder.run("ROLLBACK");
 			holder.close();
@@ -748,20 +751,25 @@ describe("resolveSessionStorage with openOnFirstUse", () => {
 		// may create the empty file when the client is made; that runs no statement.)
 		expect(sqliteTables(databasePath)).toEqual([]);
 
+		// The configured store claims sessions, so the file is named by its session id: a store that claims sessions
+		// refuses a write to an id-less session it holds no claim on.
+		const id = Bun.randomUUIDv7();
+		const file = `/sessions/p/2026-12-01T00-00-00-000Z_${id}.jsonl`;
+		const body = `${JSON.stringify({ type: "session", id })}\n`;
 		// A synchronous call before any load refuses the path: the store answers only for what it loaded.
-		expect(() => storage.writeTextSync("/sessions/p/a.jsonl", "x\n")).toThrow(SessionIndexScopeError);
+		expect(() => storage.writeTextSync(file, "x\n")).toThrow(SessionIndexScopeError);
 		expect(sqliteTables(databasePath)).toEqual([]);
 		// The load of the directory is the first use; it opens the store, and the write after it lands.
 		await storage.load?.({ dirs: ["/sessions/p"] });
-		storage.writeTextSync("/sessions/p/a.jsonl", '{"type":"session","id":"a"}\n');
+		storage.writeTextSync(file, body);
 		await storage.drain();
-		expect(await storage.readText("/sessions/p/a.jsonl")).toBe('{"type":"session","id":"a"}\n');
+		expect(await storage.readText(file)).toBe(body);
 
 		// Another client sees the row, so it is in the database and not only in this process's view.
 		const otherClient = new SQL(`sqlite://${databasePath}`);
 		try {
 			const other = await SqlSessionStorage.create({ client: otherClient });
-			expect(await other.exists("/sessions/p/a.jsonl")).toBe(true);
+			expect(await other.exists(file)).toBe(true);
 		} finally {
 			await otherClient.end();
 		}

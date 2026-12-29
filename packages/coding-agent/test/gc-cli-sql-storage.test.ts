@@ -275,7 +275,10 @@ describe("omp gc --blobs under session.storage: sql", () => {
 						...paddedTranscript("root", "first", fill, 3),
 						`${JSON.stringify({ type: "message", id: "m2", parentId: "m1", timestamp: "2026-10-01T00:00:02.000Z", message: { role: "user", content: `blob:sha256:${hashFor("raced by a store")}`, timestamp: 2 } })}\n`,
 					];
+					// The process that compacts the session holds its claim: its writes go under that claim's lease.
 					const holder = await db.open({ lease: STILL });
+					const held = await holder.acquireSessionClaim?.("root", file);
+					expect(held).toBeFunction();
 					await holder.writeLinesAtomic(file, body("a"));
 					await holder.drain();
 					const reader = await db.open({ lease: STILL });

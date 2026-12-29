@@ -379,7 +379,13 @@ describe("readRpcSubagentTranscript", () => {
 				// Past 8 MiB, so a read pages; the rewrite puts an entry of 1.5 MiB before the turns, and one after them.
 				const before = [header, ...turns];
 				const after = [header, entry("inserted", 1536 * 1024), ...turns, entry("m12")];
+				// The holder stands for the subagent's process: it claims the transcript before it writes it, as a
+				// session does, since a store that claims sessions writes no id-less transcript it holds no claim on.
 				const holder = await db.open({ lease: STILL });
+				const releaseHolder = await holder.acquireSessionClaim?.("worker", sessionFile, { writer: true });
+				if (!releaseHolder) throw new Error("The holder could not claim the transcript.");
+				// Released before the database closes (disposed in reverse order).
+				await using _holderClaim = { [Symbol.asyncDispose]: async () => releaseHolder() };
 				await holder.writeLinesAtomic(sessionFile, before);
 				await holder.drain();
 				const reader = await db.open({ lease: STILL });

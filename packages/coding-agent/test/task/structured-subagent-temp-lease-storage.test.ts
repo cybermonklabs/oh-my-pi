@@ -153,9 +153,18 @@ describe("temporary subagent artifacts lease", () => {
 		vi.spyOn(executorModule, "runSubprocess").mockImplementation(async options => {
 			artifactsDir = options.artifactsDir ?? "";
 			const own = path.join(artifactsDir, `${options.id}.jsonl`);
-			await storage.writeText(own, '{"type":"session","id":"child"}\n');
-			transcripts.push(own);
-			if (storage.existsSync(own)) presentDuringRun.push(own);
+			// The mock stands for the subagent's session: it claims its transcript before it writes it and lets the
+			// claim go as it ends, since a store that claims sessions writes no id-less transcript it holds no claim on.
+			const release = await storage.acquireSessionClaim?.("child", own, { writer: true });
+			if (!release) throw new Error("The subagent could not claim its transcript.");
+			try {
+				await storage.writeText(own, '{"type":"session","id":"child"}\n');
+				await storage.drain();
+				transcripts.push(own);
+				if (storage.existsSync(own)) presentDuringRun.push(own);
+			} finally {
+				release();
+			}
 			return result(options.id);
 		});
 

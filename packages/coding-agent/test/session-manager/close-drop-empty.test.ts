@@ -4,7 +4,7 @@ import * as path from "node:path";
 import { openAnnotationDraft } from "@oh-my-pi/pi-coding-agent/extensibility/custom-commands/bundled/annotate/draft-store";
 import type { AnnotationOverlay } from "@oh-my-pi/pi-tui/overlays/annotation-overlay";
 import { recordSessionActivation } from "@oh-my-pi/pi-coding-agent/session/exit-diagnostics";
-import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import { FileSessionStorage, SessionLeaseLostError } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { isEnoent, TempDir } from "@oh-my-pi/pi-utils";
 import { UnleasedSessionStorage } from "../helpers/unleased-session-storage";
@@ -174,7 +174,10 @@ describe("SessionManager close() drops empty metadata-only sessions", () => {
 
 		const termB = SessionManager.create(tempDir.path(), tempDir.path());
 		await termB.setSessionFile(sessionFile);
-		expect(await termB.consumeDraft()).toBe("draft in terminal A");
+		// The draft's delete goes under the session's claim, as a journal write does: terminal A holds it, so terminal
+		// B's is refused and the draft stays for its holder, which consumes it.
+		expect(await termB.consumeDraft().catch((err: unknown) => err)).toBeInstanceOf(SessionLeaseLostError);
+		expect(await termA.consumeDraft()).toBe("draft in terminal A");
 
 		const appender = Bun.spawn(
 			[

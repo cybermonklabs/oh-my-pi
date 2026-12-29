@@ -224,7 +224,14 @@ describe("loadAdvisorTranscriptCosts", () => {
 						}),
 					),
 				];
+				// The holder stands for the session's process, which writes its advisor's transcript under the session's
+				// claim: it claims the session first, as a store that claims sessions writes no id-less transcript it
+				// holds no claim on.
 				const holder = await db.open({ lease: STILL });
+				const releaseHolder = await holder.acquireSessionClaim?.("sess", sessionFile, { writer: true });
+				if (!releaseHolder) throw new Error("The holder could not claim the session.");
+				// Released before the database closes (disposed in reverse order).
+				await using _holderClaim = { [Symbol.asyncDispose]: async () => releaseHolder() };
 				await holder.writeLinesAtomic(advisorFile, body("a", [0.25, 0.5]));
 				await holder.drain();
 				const reader = await db.open({ lease: STILL });

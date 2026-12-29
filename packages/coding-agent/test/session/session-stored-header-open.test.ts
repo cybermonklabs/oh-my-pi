@@ -81,17 +81,30 @@ function prompts(entries: readonly SessionEntry[]): unknown[] {
 	return texts;
 }
 
-/** A store of `kind`, the stored bytes of a path as its backend holds them, and a session directory of its own. */
+/**
+ * A store of `kind`, the stored bytes of a path as its backend holds them, and a session directory of its own.
+ * `seed` stores a session for a case to open: on a store that claims sessions, which writes no id-less session it
+ * holds no claim on, a writer that claims nothing (another process, an older build) stores it first.
+ */
 async function openStore(
 	scope: AsyncDisposableStack,
 	kind: (typeof STORES)[number][0],
 	url: string,
 	claims = false,
-): Promise<{ storage: SessionStorage; stored(file: string): Promise<string | undefined>; cwd: string; dir: string }> {
+): Promise<{
+	storage: SessionStorage;
+	stored(file: string): Promise<string | undefined>;
+	seed(file: string, content: string): Promise<void>;
+	cwd: string;
+	dir: string;
+}> {
 	const tmp = scope.adopt(TempDir.createSync("@omp-stored-header-open-"), dir => dir.remove());
 	useAgentDir(scope, tmp.join("agent"));
 	let storage: SessionStorage;
 	let stored: (file: string) => Promise<string | undefined>;
+	let seed = async (file: string, content: string): Promise<void> => {
+		await storage.writeText(file, content);
+	};
 	if (kind === "file") {
 		storage = new FileSessionStorage();
 		stored = async file => Bun.file(file).text();
@@ -111,14 +124,23 @@ async function openStore(
 		stored = async file => (await client.get(`${prefix}file:${file}`)) ?? undefined;
 	} else {
 		const db = scope.use(await openLeaseDb(kind === "postgres C" ? "postgres" : kind, url));
-		storage = await db.open(claims ? { claims: true, lease: STILL } : { claims: false });
+		const sql = await db.open(claims ? { claims: true, lease: STILL } : { claims: false });
+		storage = sql;
 		stored = async file => (await db.row(file))?.content;
+		if (claims) {
+			const seeder = await db.open({ claims: false });
+			seed = async (file, content) => {
+				await seeder.writeText(file, content);
+				await seeder.drain();
+				await sql.refresh({ paths: [file] });
+			};
+		}
 	}
 	const cwd = tmp.join("role");
 	fs.mkdirSync(cwd, { recursive: true });
 	const dir = computeDefaultSessionDir(cwd, storage);
 	storage.ensureDirSync(dir);
-	return { storage, stored, cwd, dir };
+	return { storage, stored, seed, cwd, dir };
 }
 
 for (const [kind, url] of STORES) {
@@ -305,12 +327,12 @@ for (const [kind, url] of STORES) {
 		`appends custom entries to a session opened by a relative key and reads them back, on ${kind}`,
 		async () => {
 			await using scope = new AsyncDisposableStack();
-			const { storage, stored, cwd, dir } = await openStore(scope, kind, url ?? "", true);
+			const { storage, stored, seed, cwd, dir } = await openStore(scope, kind, url ?? "", true);
 			const file = path.relative(process.cwd(), path.join(dir, "left.jsonl"));
 			expect(file).not.toBe(path.resolve(file));
 			const other = path.join(dir, "next.jsonl");
-			await storage.writeText(file, header(X, cwd) + turn(1));
-			await storage.writeText(other, header(Y, cwd) + turn(1));
+			await seed(file, header(X, cwd) + turn(1));
+			await seed(other, header(Y, cwd) + turn(1));
 			await storage.drain();
 
 			const records = [

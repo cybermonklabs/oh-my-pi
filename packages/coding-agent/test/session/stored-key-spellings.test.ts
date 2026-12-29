@@ -5,7 +5,10 @@
  * the shared `path.join` and resolved spellings keep the answer those versions gave for read, consume, move, fork and
  * delete; a rollback returns to the snapshot's own key; and a move's writes follow its confirmed rename. SQLite always;
  * PostgreSQL, MariaDB and Redis where `OMP_TEST_SQL_POSTGRES_URL`, `OMP_TEST_SQL_MYSQL_URL` and `OMP_TEST_REDIS_URL`
- * name throwaway ones.
+ * name throwaway ones. A store that claims sessions refuses a write to a session no lease was declared for, so the
+ * state an earlier version or another client left is written by a store that claims nothing ({@link World.seed}),
+ * another client's new session is claimed before it is written, and a store-level delete runs under the session's
+ * lease, as a session manager's does.
  */
 import { expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs/promises";
@@ -24,7 +27,7 @@ import { RedisClient } from "bun";
 import { useAgentDir } from "../helpers/settings-test-state";
 import { cleanupRedisPrefix } from "../helpers/redis-session-fixture";
 import { type LeaseDb, openLeaseDb, STILL, transcript, userTurn } from "./sql-session-lease-fixture";
-import { copyTreeUnderLease, moveTreeUnderLease } from "./tree-under-lease";
+import { copyTreeUnderLease, leaseOn, moveTreeUnderLease } from "./tree-under-lease";
 
 const STORES = [
 	{ name: "sqlite", kind: "sqlite", url: "sqlite" },
@@ -47,6 +50,15 @@ interface World {
 	db: LeaseDb | undefined;
 	/** Another client of the same store, which loads no session when it opens. */
 	peer(): Promise<SessionStorage>;
+	/** Another client of the same store that claims nothing, as an earlier version did; it loads no session. */
+	older(): Promise<SessionStorage>;
+	/**
+	 * Write `entries` in order as an earlier version (or a client of one) left them, through one client that claims
+	 * nothing, then read them into `storage`'s view.
+	 */
+	seed(entries: ReadonlyArray<readonly [key: string, text: string]>): Promise<void>;
+	/** The client {@link seed} writes through. */
+	seeder(): Promise<SessionStorage>;
 	/** Whether the store holds each of `keys`, as a client of its own reads it. */
 	held(keys: readonly string[]): Promise<boolean[]>;
 	/** The stored text of `key`, as a client of its own reads it; `undefined` when the store holds none. */
@@ -61,16 +73,20 @@ async function world(scope: AsyncDisposableStack, store: (typeof STORES)[number]
 	scope.defer(() => process.chdir(cwd));
 	process.chdir(tmp.path());
 	let open: () => Promise<SessionStorage>;
+	let older: () => Promise<SessionStorage>;
 	let db: LeaseDb | undefined;
 	if (store.kind === "redis") {
 		const client = new RedisClient(store.url ?? "");
 		const prefix = `omp-test:stored-key-spellings:${crypto.randomUUID()}:`;
 		scope.defer(() => cleanupRedisPrefix(client, prefix));
 		open = () => RedisSessionStorage.create({ client, prefix });
+		// Redis claims nothing.
+		older = open;
 	} else {
 		const leaseDb = scope.use(await openLeaseDb(store.kind, store.url ?? ""));
 		db = leaseDb;
 		open = () => leaseDb.open({ lease: STILL, load: false });
+		older = () => leaseDb.open({ claims: false, load: false });
 	}
 	const storage = await open();
 	let observer: SessionStorage | undefined;
@@ -80,11 +96,24 @@ async function world(scope: AsyncDisposableStack, store: (typeof STORES)[number]
 		await observer.refresh?.();
 		return observer;
 	};
+	let seeder: SessionStorage | undefined;
+	const seederOf = async (): Promise<SessionStorage> => {
+		seeder ??= db ? await older() : storage;
+		return seeder;
+	};
 	return {
 		here: process.cwd(),
 		storage,
 		db,
 		peer: open,
+		older,
+		seeder: seederOf,
+		async seed(entries) {
+			const writer = await seederOf();
+			for (const [key, text] of entries) await writer.writeText(key, text);
+			await writer.drain();
+			await storage.refresh?.({ paths: entries.map(([key]) => key) });
+		},
 		async held(keys) {
 			const fresh = await view();
 			return Promise.all(keys.map(key => fresh.exists(key)));
@@ -99,7 +128,7 @@ async function world(scope: AsyncDisposableStack, store: (typeof STORES)[number]
 /** A session at `key` exactly as spelled, made as an SDK caller makes one at a path it picks, with one user turn. */
 async function sessionAt(w: World, key: string, text = "first turn"): Promise<SessionManager> {
 	const source = path.join(w.here, "sources", `${crypto.randomUUID()}.jsonl`);
-	await w.storage.writeText(source, transcript(crypto.randomUUID(), text, w.here));
+	await w.seed([[source, transcript(crypto.randomUUID(), text, w.here)]]);
 	const manager = await SessionManager.forkFrom(source, w.here, undefined, w.storage, {
 		sessionFile: key,
 		copyArtifacts: false,
@@ -129,10 +158,12 @@ async function seedOldTree(w: World, key: string, n: string): Promise<OldTree> {
 		// `SessionManager.open` resolved a new child's key.
 		opened: path.resolve(n, "Abs.jsonl"),
 	};
-	await w.storage.writeText(old.draft, "old draft");
-	await w.storage.writeText(old.marker, "");
-	await w.storage.writeText(old.forked, transcript(crypto.randomUUID(), "forked child", w.here));
-	await w.storage.writeText(old.opened, transcript(crypto.randomUUID(), "opened child", w.here));
+	await w.seed([
+		[old.draft, "old draft"],
+		[old.marker, ""],
+		[old.forked, transcript(crypto.randomUUID(), "forked child", w.here)],
+		[old.opened, transcript(crypto.randomUUID(), "opened child", w.here)],
+	]);
 	return old;
 }
 
@@ -176,7 +207,7 @@ async function readsDuring(storage: SessionStorage, run: () => Promise<unknown>)
 
 /** A child transcript under each of `children`, written as an earlier writer or another session left it. */
 async function seedChildren(w: World, children: readonly string[]): Promise<void> {
-	for (const child of children) await w.storage.writeText(child, transcript(crypto.randomUUID(), child, w.here));
+	await w.seed(children.map(child => [child, transcript(crypto.randomUUID(), child, w.here)] as const));
 }
 
 for (const store of STORES) {
@@ -355,7 +386,7 @@ for (const store of STORES) {
 			const w = await world(scope, store);
 			const absolute = path.resolve("n.jsonl");
 			const absoluteBody = transcript(crypto.randomUUID(), "absolute session", w.here);
-			await w.storage.writeText(absolute, absoluteBody);
+			await w.seed([[absolute, absoluteBody]]);
 			const manager = await sessionAt(w, "n.jsonl");
 			scope.defer(() => manager.close());
 			await manager.saveDraft("draft of n");
@@ -394,8 +425,12 @@ for (const store of STORES) {
 			const snapshot = manager.captureState();
 			const destination = path.resolve("moved", "n.jsonl");
 			await manager.moveTo(w.here, path.dirname(destination));
-			const takerBody = transcript(crypto.randomUUID(), "taker", w.here);
+			// Another client's new session takes the key: it claims the session before it writes it.
+			const takerId = crypto.randomUUID();
+			const takerBody = transcript(takerId, "taker", w.here);
 			const peer = await w.peer();
+			const taker = await peer.acquireSessionClaim?.(takerId, "n.jsonl");
+			scope.defer(() => taker?.());
 			await peer.writeText("n.jsonl", takerBody);
 			await peer.drain();
 			const error = await manager.rollbackMove(snapshot).then(
@@ -423,7 +458,7 @@ for (const store of STORES) {
 			const source = path.resolve("a", "s.jsonl");
 			const destination = path.resolve("b", "s.jsonl");
 			const destinationBody = transcript(crypto.randomUUID(), "destination session", w.here);
-			await w.storage.writeText(destination, destinationBody);
+			await w.seed([[destination, destinationBody]]);
 			const manager = await sessionAt(w, source);
 			scope.defer(() => manager.close());
 			const atRename = Promise.withResolvers<void>();
@@ -485,8 +520,12 @@ for (const store of STORES) {
 			scope.defer(() => spy.mockRestore());
 			const move = manager.moveTo(w.here, path.dirname(destination));
 			await atChild.promise;
-			const otherBody = transcript(crypto.randomUUID(), "another client's session", w.here);
+			// Another client's new session takes the old key: it claims the session before it writes it.
+			const otherId = crypto.randomUUID();
+			const otherBody = transcript(otherId, "another client's session", w.here);
 			const peer = await w.peer();
+			const other = await peer.acquireSessionClaim?.(otherId, source);
+			scope.defer(() => other?.());
 			await peer.writeText(source, otherBody);
 			await peer.drain();
 			await w.storage.refresh?.({ paths: [source] });
@@ -511,11 +550,11 @@ for (const store of STORES) {
 		async () => {
 			await using scope = new AsyncDisposableStack();
 			const w = await world(scope, store);
-			await w.storage.writeText("n/A.jsonl", transcript(crypto.randomUUID(), "a", w.here));
+			await w.seed([["n/A.jsonl", transcript(crypto.randomUUID(), "a", w.here)]]);
 			await w.storage.drain();
 			await w.storage.refresh?.({ dirs: [w.here] });
 			const kept = w.storage.existsSync("n/A.jsonl");
-			const peer = await w.peer();
+			const peer = await w.older();
 			await peer.writeText("n/B.jsonl", transcript(crypto.randomUUID(), "b", w.here));
 			await peer.drain();
 			expect({ kept, found: await w.storage.exists("n/B.jsonl") }).toEqual({ kept: true, found: true });
@@ -557,8 +596,10 @@ for (const store of STORES) {
 			const w = await world(scope, store);
 			const id = crypto.randomUUID();
 			const body = transcript(id, "the session", w.here);
-			await w.storage.writeText("n.jsonl", body);
-			await w.storage.writeText(path.resolve("n.jsonl"), body);
+			await w.seed([
+				["n.jsonl", body],
+				[path.resolve("n.jsonl"), body],
+			]);
 			await w.storage.drain();
 			const first = await SessionManager.open("n.jsonl", undefined, w.storage, { suppressBreadcrumb: true });
 			scope.defer(() => first.close());
@@ -591,9 +632,16 @@ for (const store of STORES) {
 			const relative = "n.jsonl";
 			const absolute = path.resolve(relative);
 			const id = crypto.randomUUID();
-			await w.storage.writeText(relative, transcript(id, "relative session", w.here));
-			await w.storage.writeText(absolute, transcript(crypto.randomUUID(), "absolute session", w.here));
+			const absoluteId = crypto.randomUUID();
+			await w.seed([
+				[relative, transcript(id, "relative session", w.here)],
+				[absolute, transcript(absoluteId, "absolute session", w.here)],
+			]);
 			await w.storage.drain();
+			// The absolute key's session is claimed first, as its writer claims it, so a relative claim that landed on
+			// the absolute key would take its place there.
+			const absoluteHeld = await w.storage.acquireSessionClaim?.(absoluteId, absolute, { writer: true });
+			scope.defer(() => absoluteHeld?.());
 			const held = await w.storage.acquireSessionClaim?.(id, relative, { writer: true });
 			scope.defer(() => held?.());
 			await db.ageLease(id, STILL.expiryMs + 1000);
@@ -642,13 +690,19 @@ for (const store of STORES) {
 			const stem = key.slice(0, -".jsonl".length);
 			const manager = await sessionAt(w, key);
 			await manager.close();
-			await w.storage.writeText(path.join(stem, "Child.jsonl"), transcript(crypto.randomUUID(), "own", w.here));
+			await w.seed([[path.join(stem, "Child.jsonl"), transcript(crypto.randomUUID(), "own", w.here)]]);
 			const relative = `n${path.sep}Other.jsonl`;
-			const writer = await w.peer();
+			const writer = await w.older();
 			await writer.writeText(relative, transcript(crypto.randomUUID(), "other spelling", w.here));
 			await writer.drain();
 
-			await w.storage.deleteSessionWithArtifacts(key);
+			// A session manager deletes a session under its lease.
+			const { release } = await leaseOn(w.storage, key);
+			try {
+				await w.storage.deleteSessionWithArtifacts(key);
+			} finally {
+				release();
+			}
 			const reader = await w.peer();
 			await reader.refresh?.({ prefixes: [`${stem}${path.sep}`] });
 			expect({
@@ -672,7 +726,7 @@ for (const store of STORES) {
 			const w = await world(scope, store);
 			const dir = `.${path.sep}n`;
 			const child = `${dir}${path.sep}Child.jsonl`;
-			await w.storage.writeText(child, transcript(crypto.randomUUID(), "child", w.here));
+			await w.seed([[child, transcript(crypto.randomUUID(), "child", w.here)]]);
 			await w.storage.drain();
 			const peer = await w.peer();
 			await peer.load?.({ dirs: [dir] });
@@ -847,7 +901,7 @@ for (const store of STORES) {
 			const bsFile = `${stem}/a\\b.jsonl`;
 			const bsDirFile = `${stem}/sub\\dir/c.jsonl`;
 			const sibling = `${stem}-keep.jsonl`;
-			await w.storage.writeText(sessionKey, transcript(crypto.randomUUID(), "parent", w.here));
+			await w.seed([[sessionKey, transcript(crypto.randomUUID(), "parent", w.here)]]);
 			await seedChildren(w, [plain, bsFile, bsDirFile, sibling]);
 			await w.storage.drain();
 
@@ -863,7 +917,7 @@ for (const store of STORES) {
 				await w.held([`${copyDest}/plain.jsonl`, `${copyDest}/a\\b.jsonl`, `${copyDest}/sub\\dir/c.jsonl`]),
 			).toEqual([true, true, true]);
 
-			const peerWriter = await w.peer();
+			const peerWriter = await w.older();
 			await peerWriter.unlink(bsFile);
 			await peerWriter.drain();
 			await reader.refresh?.({ prefixes: [`${stem}/`] });
@@ -879,7 +933,8 @@ for (const store of STORES) {
 			]);
 
 			await seedChildren(w, [bsFile, bsDirFile]);
-			await w.storage.deleteSessionWithArtifacts(sessionKey);
+			// The store that left this state deletes it: the delete is the store's own, with no session's lease.
+			await (await w.seeder()).deleteSessionWithArtifacts(sessionKey);
 			expect(await w.held([sessionKey, bsFile, bsDirFile, sibling])).toEqual([false, false, false, true]);
 		},
 		60_000,
@@ -896,8 +951,10 @@ for (const store of STORES) {
 			const absoluteKey = path.resolve("same.jsonl");
 			await Bun.write(absoluteKey, "unrelated local disk file\n");
 			const dotChild = `.${path.sep}same${path.sep}Dot.jsonl`;
-			await w.storage.writeText(relativeKey, transcript(crypto.randomUUID(), "dot", w.here));
-			await w.storage.writeText(dotChild, transcript(crypto.randomUUID(), "dot child", w.here));
+			await w.seed([
+				[relativeKey, transcript(crypto.randomUUID(), "dot", w.here)],
+				[dotChild, transcript(crypto.randomUUID(), "dot child", w.here)],
+			]);
 			await w.storage.drain();
 
 			const fork = await SessionManager.forkFrom(relativeKey, w.here, w.here, w.storage, {

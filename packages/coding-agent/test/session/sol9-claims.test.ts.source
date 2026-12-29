@@ -18,8 +18,9 @@ for(const[kind,url]of configs){
    const db=scope.use(await openLeaseDb(kind==='postgres C'?'postgres':kind as 'sqlite'|'postgres'|'mysql',url!));
    const storage=await db.open({claims:true,lease:STILL}),other=await db.open({claims:true,lease:STILL});
    const rel='target.jsonl',abs=path.resolve(rel),dot='./target.jsonl';
-   await storage.writeText(rel,transcript(X,tmp.path()));await storage.writeText(abs,transcript(Y,tmp.path()));
-   if(mode==='two-spellings')await storage.writeText(dot,transcript(Z,tmp.path()));await storage.drain();await other.refresh();
+   // Stored as another process stored them: a store that claims sessions writes no id-less session it holds no claim on.
+   const seeder=await db.open({claims:false});await seeder.writeText(rel,transcript(X,tmp.path()));await seeder.writeText(abs,transcript(Y,tmp.path()));
+   if(mode==='two-spellings')await seeder.writeText(dot,transcript(Z,tmp.path()));await seeder.drain();await storage.refresh();await other.refresh();
    if(mode==='release-retake'){
     for(const[s,text]of [[storage,'first'],[storage,'retaken'],[other,'other-holder']]as const){
      await s.refresh();

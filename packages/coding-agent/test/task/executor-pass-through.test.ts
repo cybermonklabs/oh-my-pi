@@ -73,6 +73,7 @@ import {
 	recordFrames,
 	recordOf,
 	startHomedParentWorker,
+	type StorageLeg,
 	storedEntries,
 	treeEntries,
 } from "../helpers/launch-fixtures";
@@ -1498,10 +1499,11 @@ describe("runSubprocess refused for an id a live agent owns", () => {
 	}
 
 	/**
-	 * The main-thread parent's session in `storage`, the session the consults below read, and its artifacts directory,
-	 * where the agents it spawns keep their files.
+	 * The main-thread parent's session in `leg`'s storage, the session the consults below read, and its artifacts
+	 * directory, where the agents it spawns keep their files. The parent wrote it earlier: it is seeded through a writer
+	 * that claims nothing ({@link StorageLeg.seed}).
 	 */
-	async function writeHostSession(storage: SessionStorage, cwd: string) {
+	async function writeHostSession(leg: Pick<StorageLeg, "seed">, cwd: string) {
 		const timestamp = "2026-01-01T00:00:00.000Z";
 		const sourceFile = path.join(scratch, "sessions", "host.jsonl");
 		const artifactsDir = sourceFile.slice(0, -".jsonl".length);
@@ -1516,8 +1518,7 @@ describe("runSubprocess refused for an id a live agent owns", () => {
 				message: { role: "user", content: "The host's request", timestamp: 1 },
 			},
 		];
-		await storage.writeText(sourceFile, entries.map(entry => `${JSON.stringify(entry)}\n`).join(""));
-		await storage.drain();
+		await leg.seed(sourceFile, entries.map(entry => `${JSON.stringify(entry)}\n`).join(""));
 		return { sourceFile, artifactsDir };
 	}
 
@@ -1579,12 +1580,9 @@ describe("runSubprocess refused for an id a live agent owns", () => {
 					timestamp: "2026-01-01T00:00:00.000Z",
 					cwd,
 				};
-				await leg.storage.writeText(sessionFile, `${JSON.stringify(header)}\n`);
-				await leg.storage.drain();
-				await Bun.write(path.join(artifactsDir, `${OWNER_ID}.md`), "The owner's report.\n");
-				await Bun.write(path.join(artifactsDir, `${OWNER_ID}.json`), '{\n  "owner": true\n}\n');
-				// The owner holds its session's claim as the journal's writer, as a session that has written its
-				// transcript does, and hears when the claim is lost.
+				// The owner holds its session's claim as the journal's writer, as a session that writes its transcript
+				// does, and hears when the claim is lost. It claims before it writes: a store that claims sessions
+				// writes no id-less transcript it holds no claim on.
 				let ownerClaimLost = 0;
 				const ownerClaim = {
 					writer: true,
@@ -1597,6 +1595,10 @@ describe("runSubprocess refused for an id a live agent owns", () => {
 					: (leg.storage.claimSession?.(OWNER_SESSION_ID, sessionFile, ownerClaim) ?? null);
 				if (!releaseOwnerClaim) throw new Error("The owner could not claim its session.");
 				cleanups.add(releaseOwnerClaim);
+				await leg.storage.writeText(sessionFile, `${JSON.stringify(header)}\n`);
+				await leg.storage.drain();
+				await Bun.write(path.join(artifactsDir, `${OWNER_ID}.md`), "The owner's report.\n");
+				await Bun.write(path.join(artifactsDir, `${OWNER_ID}.json`), '{\n  "owner": true\n}\n');
 				const registry = registerLiveOwner(sessionFile, path.join(artifactsDir, `${OWNER_ID}.md`));
 				// The owner's observer row, built from the owner's own frames: its turn started, then reported progress.
 				const eventBus = new EventBus();
@@ -1774,7 +1776,8 @@ describe("runSubprocess refused for an id a live agent owns", () => {
 				cleanups.add(() => leg.close());
 				const heldClaims = recordClaims(leg.storage, scratch);
 				// The owner ran under another parent, whose directory holds its transcript, in the storage the launch
-				// shares, and its output and structured sidecar, on disk.
+				// shares, and its output and structured sidecar, on disk. Parked, it holds no claim: its session wrote
+				// the transcript earlier and let it go, so it is seeded through a writer that claims nothing.
 				const ownerDir = path.join(scratch, "other-parent");
 				const sessionFile = path.join(ownerDir, `${OWNER_ID}.jsonl`);
 				const header = {
@@ -1784,8 +1787,7 @@ describe("runSubprocess refused for an id a live agent owns", () => {
 					timestamp: "2026-01-01T00:00:00.000Z",
 					cwd,
 				};
-				await leg.storage.writeText(sessionFile, `${JSON.stringify(header)}\n`);
-				await leg.storage.drain();
+				await leg.seed(sessionFile, `${JSON.stringify(header)}\n`);
 				await Bun.write(path.join(ownerDir, `${OWNER_ID}.md`), "The owner's report.\n");
 				await Bun.write(path.join(ownerDir, `${OWNER_ID}.json`), '{\n  "owner": true\n}\n');
 				const { owner, reviver } = await parkRevivableOwner(
@@ -1911,7 +1913,8 @@ describe("runSubprocess refused for an id a live agent owns", () => {
 				const leg = await openStorageLeg(backend, ownersDir, OWNER_SESSION_ID);
 				cleanups.add(() => leg.close());
 				const timestamp = "2026-01-01T00:00:00.000Z";
-				// The consulted session; its artifacts directory holds the files of the agents it spawned.
+				// The consulted session; its artifacts directory holds the files of the agents it spawned. Its parent
+				// wrote it earlier: it is seeded through a writer that claims nothing.
 				const sourceFile = path.join(scratch, "sessions", "host.jsonl");
 				const artifactsDir = sourceFile.slice(0, -".jsonl".length);
 				await fs.promises.mkdir(artifactsDir, { recursive: true });
@@ -1925,13 +1928,12 @@ describe("runSubprocess refused for an id a live agent owns", () => {
 						message: { role: "user", content: "The host's request", timestamp: 1 },
 					},
 				];
-				await leg.storage.writeText(sourceFile, sourceEntries.map(entry => `${JSON.stringify(entry)}\n`).join(""));
-				// The owner's transcript, in the storage the launch shares; a tool output in its artifacts directory and
-				// its report, on disk.
+				await leg.seed(sourceFile, sourceEntries.map(entry => `${JSON.stringify(entry)}\n`).join(""));
+				// The owner's transcript, in the storage the launch shares, as the owner wrote it (this case holds no
+				// claim for the owner); a tool output in its artifacts directory and its report, on disk.
 				const sessionFile = path.join(artifactsDir, `${OWNER_ID}.jsonl`);
 				const header = { type: "session", version: CURRENT_SESSION_VERSION, id: OWNER_SESSION_ID, timestamp, cwd };
-				await leg.storage.writeText(sessionFile, `${JSON.stringify(header)}\n`);
-				await leg.storage.drain();
+				await leg.seed(sessionFile, `${JSON.stringify(header)}\n`);
 				await Bun.write(path.join(artifactsDir, OWNER_ID, "0.read.log"), "The owner's tool output.\n");
 				await Bun.write(path.join(artifactsDir, `${OWNER_ID}.md`), "The owner's report.\n");
 				const registry = registerLiveOwner(sessionFile, path.join(artifactsDir, `${OWNER_ID}.md`));
@@ -2064,7 +2066,7 @@ describe("runSubprocess refused for an id a live agent owns", () => {
 					await fs.promises.mkdir(cwd, { recursive: true });
 					const leg = await openStorageLeg(backend, ownersDir, OWNER_SESSION_ID);
 					cleanups.add(() => leg.close());
-					const { sourceFile, artifactsDir } = await writeHostSession(leg.storage, cwd);
+					const { sourceFile, artifactsDir } = await writeHostSession(leg, cwd);
 					// The worker-homed parent's children keep their files in that parent's own artifacts directory.
 					const homedParentArtifactsDir = path.join(artifactsDir, "HomedParent");
 					const homedParent = parent.homed ? await startHomedParentWorker(cleanups) : undefined;
@@ -2180,7 +2182,7 @@ describe("runSubprocess refused for an id a live agent owns", () => {
 				await fs.promises.mkdir(cwd, { recursive: true });
 				const leg = await openStorageLeg(backend, ownersDir, OWNER_SESSION_ID);
 				cleanups.add(() => leg.close());
-				const { sourceFile, artifactsDir } = await writeHostSession(leg.storage, cwd);
+				const { sourceFile, artifactsDir } = await writeHostSession(leg, cwd);
 				const registry = AgentRegistry.global();
 				const models = launchModels();
 				const setupFailure = "The first consult's setup failed before it was ready.";
@@ -2532,7 +2534,11 @@ describe("runSubprocess refused for an id a live agent owns", () => {
 		const cwd = path.join(scratch, "home", "work");
 		await fs.promises.mkdir(cwd, { recursive: true });
 		const storage = new FileSessionStorage();
-		const { sourceFile, artifactsDir } = await writeHostSession(storage, cwd);
+		// File storage claims nothing: the parent's session is written through it.
+		const { sourceFile, artifactsDir } = await writeHostSession(
+			{ seed: (file, text) => storage.writeText(file, text) },
+			cwd,
+		);
 		const registry = AgentRegistry.global();
 		const tokenOf = recordReservations(registry);
 		const models = launchModels();

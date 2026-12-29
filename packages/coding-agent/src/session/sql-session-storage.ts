@@ -30,6 +30,8 @@ import { SESSION_TITLE_SLOT_BYTES, SESSION_TITLE_SLOT_ENTRY_TYPE } from "./sessi
 import { CANONICAL_SESSION_ID_RE } from "./session-id-format";
 import { STALE_STAGING_MS, utf8PartEnd, utf8Parts } from "./session-staging";
 import {
+	artifactsKeyPrefix,
+	artifactsTreeStems,
 	canonicalSessionIdPrefixEnd,
 	clearUnleasedClaim,
 	isCanonicalSessionIdPrefix,
@@ -40,6 +42,7 @@ import {
 	type SessionClaimHolder,
 	type SessionClaimOptions,
 	SessionLeaseLostError,
+	SessionLeaseUndeclaredError,
 	SessionReadConflictError,
 	type SessionStorage,
 	SessionWriteConflictError,
@@ -56,6 +59,19 @@ import {
 import { eexist, enoent } from "./session-storage-errors";
 import type { SessionTitleUpdate } from "./session-title-slot";
 import { PG_CONDITIONAL_PARAMETERS, PG_REPAIR_RETRIES, pgOpening } from "./sql-session-postgres-settings";
+
+/** The key suffix of a session journal: what a session's artifact tree is named after. */
+const JOURNAL_SUFFIX = ".jsonl";
+
+/**
+ * Whether `file` is in the artifact tree of the session stem `stem`: under the stem as its key spells it (`own`),
+ * else under one of the other spellings whose ranges a move or a copy of that tree takes ({@link artifactsTreeStems}),
+ * where earlier versions stored a draft, a marker and children.
+ */
+function inSessionTree(stem: string, file: string, own: boolean): boolean {
+	if (own) return file.startsWith(artifactsKeyPrefix(stem));
+	return artifactsTreeStems(stem).some(spelling => spelling !== stem && file.startsWith(artifactsKeyPrefix(spelling)));
+}
 
 /**
  * Supported `bun:sql` adapter dialects. `Bun.SQL` reports this string on
@@ -3400,6 +3416,8 @@ export class SqlSessionStorage extends IndexedSessionStorage {
 	readonly confirmSessionClaim: SessionStorage["confirmSessionClaim"];
 	/** {@link SessionStorage.proveWriterClaim}, set as {@link claimSession} is. */
 	readonly proveWriterClaim: SessionStorage["proveWriterClaim"];
+	/** {@link SessionStorage.declareInspectionLease}, set as {@link claimSession} is. */
+	readonly declareInspectionLease: SessionStorage["declareInspectionLease"];
 	/** {@link SessionStorage.sessionClaimHolder}, set as {@link claimSession} is. */
 	readonly sessionClaimHolder: SessionStorage["sessionClaimHolder"];
 	/** {@link SessionStorage.retargetWriterClaim}, set as {@link claimSession} is. */
@@ -3484,6 +3502,21 @@ export class SqlSessionStorage extends IndexedSessionStorage {
 			const slot = writers.get(sessionId);
 			if (!slot || slot.count <= 0) return unproven("this process no longer holds its writer claim");
 			return unleasedClaimError(release) === undefined ? "confirmed" : "unproven";
+		};
+		// A copy for inspection is the one writer of its private key: it is claimed under an id minted for it, never
+		// under the session its name or header carries, so its writes meet its own fence and no other session's. A
+		// claim that holds no lease row fences nothing: it is given back, and the store's failure refuses the copy.
+		this.declareInspectionLease = async (sessionId, file) => {
+			const leaseId = Bun.randomUUIDv7();
+			// The claim expects the copy's header to name `sessionId`; a copy whose header names none meets no such check.
+			const acquired = await backend.acquire(sessionId ?? leaseId, file, {}, settle, leaseId);
+			if (!acquired) return null;
+			const release = releaser(acquired.claim, file, undefined);
+			if (acquired.unleased) {
+				release();
+				throw acquired.unleased.cause;
+			}
+			return release;
 		};
 		// Confirming a claim waits for its statement, running it again when an earlier one failed. One that fails
 		// rather than answers holds no lease row, as `acquireSessionClaim`'s does: its release is marked unleased.
@@ -3800,6 +3833,7 @@ class SqlBlobTier implements SessionBlobTier {
 	}
 
 	async reference(sessionPath: string, hashes: readonly string[]): Promise<void> {
+		this.#backend.assertLeaseDeclared([sessionPath]);
 		await this.land(hashes);
 		await this.#backend.addReferences(sessionPath, hashes);
 	}
@@ -3936,6 +3970,12 @@ interface LeaseClaim {
 	/** The release of this session's previous claim, in flight when this one was made: its delete lands first. */
 	readonly after: Promise<void> | undefined;
 	readonly listeners: Set<() => void>;
+	/**
+	 * The artifact trees (a journal key without `.jsonl`) a journal under this claim moved away from: a move carries
+	 * the journal first and the tree's keys after it, so those keys stay under this claim's lease while it is this
+	 * store's, as the keys of a tree whose name holds the session id stay under that session's.
+	 */
+	readonly movedTrees: Set<string>;
 }
 
 /** One OS lock of a SQLite session claim, counted across this process's stores. */
@@ -4052,6 +4092,13 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * references to the claim remain; the claim's last release removes the rest once its queued writes settle.
 	 */
 	readonly #leasedPaths = new Map<string, LeaseClaim>();
+	/**
+	 * The lease each session's journal key is written under, as the manager declared it when it claimed the session
+	 * ({@link #declareLease}): the only thing that names the session of a journal whose name carries no id, and of
+	 * every path under its artifact tree. A key's declaration is kept exactly as long as this store's claim on that
+	 * key, and moves with it, so a store that runs many sessions keeps no record of the ones it let go.
+	 */
+	readonly #declaredLeases = new Map<string, string>();
 	/** Claim releases in flight, by session id; a new claim of the id waits for its release. */
 	readonly #releases = new Map<string, Promise<void>>();
 	/**
@@ -4285,15 +4332,19 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * Register a claim of `sessionId` at `file` and start its claim statement
 	 * unless this store already claimed the session; `null` when a SQLite
 	 * claim's OS lock is held by another process. `onLost` is called when the
-	 * claim is found lost, at once when it already is.
+	 * claim is found lost, at once when it already is. The lease is the
+	 * session `file`'s name belongs to (see {@link sessionLeaseId}), else
+	 * `sessionId`'s, unless `leaseId` pins it: a copy for inspection is
+	 * claimed under an id minted for it, whatever its name carries
+	 * (`declareInspectionLease`).
 	 */
 	claim(
 		sessionId: string,
 		file: string,
 		onLost: (() => void) | undefined,
 		lockBoundMs = LEASE_CLAIM_LOCK_BOUND_MS,
+		leaseId = sessionLeaseId(file) ?? sessionId,
 	): LeaseClaim | null {
-		const leaseId = sessionLeaseId(file) ?? sessionId;
 		let claim = this.#leases.get(leaseId);
 		if (!claim) {
 			let lock: SqliteLock | undefined;
@@ -4316,6 +4367,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				lock,
 				after: this.#releases.get(leaseId),
 				listeners: new Set(),
+				movedTrees: new Set(),
 			};
 			this.#leases.set(leaseId, claim);
 			if (this.#gate === "row") {
@@ -4334,6 +4386,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		claim.paths.set(file, (claim.paths.get(file) ?? 0) + 1);
 		claim.headers.set(file, sessionId);
 		this.#leasedPaths.set(file, claim);
+		this.#declareLease(file, leaseId);
 		claim.refs++;
 		if (onLost) {
 			claim.listeners.add(onLost);
@@ -4370,6 +4423,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		file: string,
 		options: SessionAcquireOptions,
 		settle: (paths: readonly string[]) => Promise<void>,
+		leaseId?: string,
 	): Promise<AcquiredLeaseClaim | null> {
 		const started = performance.now();
 		const deadline = started + (options.waitMs ?? 0);
@@ -4378,7 +4432,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		let waiting = false;
 		for (;;) {
 			const lockBound = options.waitMs === undefined ? LEASE_CLAIM_LOCK_BOUND_MS : deadline - performance.now();
-			const claim = this.claim(sessionId, file, options.onLost, lockBound);
+			const claim = this.claim(sessionId, file, options.onLost, lockBound, leaseId);
 			if (!claim) {
 				// Only a SQLite claim's OS lock refuses here: another process holds it, and may be letting it go.
 				const left = lockDeadline - performance.now();
@@ -4455,10 +4509,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			claim.headers.delete(file);
 		}
 		if (--claim.refs > 0) {
-			if (count <= 0 && this.#leasedPaths.get(file) === claim) {
-				this.#leasedPaths.delete(file);
-				this.#pathUnclaimed?.(file);
-			}
+			if (count <= 0) this.#unleasePath(file, claim);
 			return;
 		}
 		const { sessionId } = claim;
@@ -4469,11 +4520,8 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				await settle([...new Set([file, ...claim.paths.keys()])]);
 				if (claim.refs > 0 || this.#leases.get(sessionId) !== claim) return;
 				this.#leases.delete(sessionId);
-				for (const [leased, owner] of this.#leasedPaths) {
-					if (owner === claim) {
-						this.#leasedPaths.delete(leased);
-						this.#pathUnclaimed?.(leased);
-					}
+				for (const [leased, owner] of [...this.#leasedPaths]) {
+					if (owner === claim) this.#unleasePath(leased, claim);
 				}
 				this.#stopHeartbeatIfIdle();
 				if (claim.lock) {
@@ -5029,20 +5077,107 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	/**
 	 * The lease each of `files` is written under, once each: this store's
 	 * claim on the path, by the key it was claimed under (a relative key is
-	 * its own path, not the absolute one it resolves to), else the session the
-	 * path belongs to by its name (see {@link sessionLeaseId}), which this
-	 * store may hold no claim on. A path with neither (no session's file or
-	 * artifact) is under no lease.
+	 * its own path, not the absolute one it resolves to), else the lease a
+	 * manager declared for that session when it claimed it
+	 * ({@link #declareLease}), which covers the session's artifact tree as
+	 * well as its journal, else the session the path belongs to by its name
+	 * (see {@link sessionLeaseId}), which this store may hold no claim on.
+	 * A move's destination (`movedFrom` names its source) that none of the
+	 * three names is the moved key's new place: it is written under the
+	 * source's lease while it is free. A move that would replace a row there
+	 * would write that row's session with no lease of its own, so it is
+	 * refused with {@link SessionLeaseUndeclaredError} (see {@link move}).
+	 *
+	 * Every key a session store holds is a session journal, or a file of a
+	 * journal's artifact tree or beside it, so a path that none of them names
+	 * is a session's no lease was declared for: an id-less session
+	 * (`current.jsonl`, a `--session-file` name, a handoff file) this store
+	 * never claimed, or whose claim it has released. A store that claims
+	 * sessions refuses such a write with {@link SessionLeaseUndeclaredError},
+	 * naming the path, before anything is written: it would run with no fence
+	 * at all. A store that claims nothing fences no write, so it writes it.
 	 */
-	#fencesOf(files: readonly string[]): LeaseFence[] {
+	#fencesOf(files: readonly string[], movedFrom?: string): LeaseFence[] {
 		const fences: LeaseFence[] = [];
 		for (const file of files) {
-			const claim = this.#leasedPaths.get(file);
-			const sessionId = claim?.sessionId ?? sessionLeaseId(file);
-			if (sessionId === undefined || fences.some(fence => fence.sessionId === sessionId)) continue;
-			fences.push({ claim: claim ?? this.#leases.get(sessionId), sessionId, file });
+			const fence =
+				this.#fenceOf(file) ??
+				(movedFrom !== undefined && file !== movedFrom ? this.#fenceOf(movedFrom) : undefined);
+			if (!fence) {
+				if (this.#gate === undefined) continue;
+				throw new SessionLeaseUndeclaredError(file);
+			}
+			if (fences.some(other => other.sessionId === fence.sessionId)) continue;
+			fences.push(fence);
 		}
 		return fences;
+	}
+
+	/** The fence of `file` by its claim, its declared lease or its name (see {@link #fencesOf}); none of the three, none. */
+	#fenceOf(file: string): LeaseFence | undefined {
+		const claim = this.#leasedPaths.get(file);
+		const sessionId = claim?.sessionId ?? this.#declaredLease(file) ?? sessionLeaseId(file);
+		if (sessionId === undefined) return undefined;
+		return { claim: claim ?? this.#leases.get(sessionId), sessionId, file };
+	}
+
+	/**
+	 * Refuse, before anything is written, a write to `files` no lease was declared for (see {@link #fencesOf}): for a
+	 * write whose first step is not its fenced transaction, such as landing the blobs a session's references name.
+	 */
+	assertLeaseDeclared(files: readonly string[]): void {
+		this.#fencesOf(files);
+	}
+
+	/**
+	 * `file` leaves `claim`, which no longer holds it: it goes on under another claim of this store's that still
+	 * holds that key, with that claim's declaration, else under none, and the indexed view hears it is unclaimed.
+	 * A declaration lasts exactly as long as this store's claim on that key.
+	 */
+	#unleasePath(file: string, claim: LeaseClaim): void {
+		if (this.#leasedPaths.get(file) !== claim) return;
+		this.#leasedPaths.delete(file);
+		this.#declaredLeases.delete(file);
+		for (const other of this.#leases.values()) {
+			if (other === claim || other.state === "lost" || !other.paths.has(file)) continue;
+			this.#leasedPaths.set(file, other);
+			this.#declareLease(file, other.sessionId);
+			return;
+		}
+		this.#pathUnclaimed?.(file);
+	}
+
+	/**
+	 * Record the lease `leaseId` a manager declared for the session at the journal key `file` when it claimed it.
+	 * It lasts exactly as long as this store's claim on that key: a release takes it away ({@link #unleasePath}) and
+	 * a move carries it to the new key ({@link #moveLease}). Once it is gone, a write to an id-less session's journal or
+	 * under its tree names no session, and a store that claims sessions refuses it ({@link #fencesOf}).
+	 */
+	#declareLease(file: string, leaseId: string): void {
+		if (file.endsWith(JOURNAL_SUFFIX)) this.#declaredLeases.set(file, leaseId);
+	}
+
+	/**
+	 * The declared lease of the journal key `file`, or of the session whose artifact tree holds it: a declared
+	 * journal's tree, else a tree that a journal of a live claim of this store's moved away from
+	 * ({@link LeaseClaim.movedTrees}). A tree is every range a move or a copy of it takes ({@link inSessionTree}); a
+	 * key under a tree's own spelling goes to that tree's session first.
+	 */
+	#declaredLease(file: string): string | undefined {
+		const own = this.#declaredLeases.get(file);
+		if (own !== undefined) return own;
+		for (const spelledOwn of [true, false]) {
+			for (const [journal, leaseId] of this.#declaredLeases) {
+				if (inSessionTree(journal.slice(0, -JOURNAL_SUFFIX.length), file, spelledOwn)) return leaseId;
+			}
+			for (const claim of this.#leases.values()) {
+				if (claim.state === "lost") continue;
+				for (const tree of claim.movedTrees) {
+					if (inSessionTree(tree, file, spelledOwn)) return claim.sessionId;
+				}
+			}
+		}
+		return undefined;
 	}
 
 	/**
@@ -5219,7 +5354,9 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	#moveLease(src: string, dst: string): void {
 		const claim = this.#leasedPaths.get(src);
 		if (!claim) return;
+		const declared = this.#declaredLeases.get(src);
 		this.#leasedPaths.delete(src);
+		this.#declaredLeases.delete(src);
 		this.#pathUnclaimed?.(src);
 		const count = claim.paths.get(src);
 		if (count === undefined) return;
@@ -5229,6 +5366,12 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		claim.paths.set(dst, (claim.paths.get(dst) ?? 0) + count);
 		if (header !== undefined) claim.headers.set(dst, header);
 		this.#leasedPaths.set(dst, claim);
+		if (declared !== undefined) this.#declareLease(dst, declared);
+		// The journal's tree moves after it, key by key: the keys it left stay this claim's while they move.
+		if (src.endsWith(JOURNAL_SUFFIX) && dst.endsWith(JOURNAL_SUFFIX)) {
+			claim.movedTrees.add(src.slice(0, -JOURNAL_SUFFIX.length));
+			claim.movedTrees.delete(dst.slice(0, -JOURNAL_SUFFIX.length));
+		}
 	}
 
 	/**
@@ -6785,6 +6928,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		// The blobs this content names land first (see SqlBlobTier). A blob queued before them whose write's
 		// repairs are spent ends that land's pass, so this write is rejected for a named blob the pass did not try.
 		const named = namedBlobHashes(content);
+		this.assertLeaseDeclared([path]);
 		await this.blobs.land(named);
 		const fences = this.#fencesOf([path]);
 		await this.#awaitClaims(fences);
@@ -7014,6 +7158,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		// The blobs this line names land first (see SqlBlobTier). A blob queued before them whose write's
 		// repairs are spent ends that land's pass, so this write is rejected for a named blob the pass did not try.
 		const named = namedBlobHashes(line);
+		this.assertLeaseDeclared([path]);
 		await this.blobs.land(named);
 		const fences = this.#fencesOf([path]);
 		await this.#awaitClaims(fences);
@@ -7644,6 +7789,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		// The blobs these lines name land first (see SqlBlobTier), as each line's own append lands its own.
 		const named = new Set<string>();
 		for (const line of lines) for (const hash of namedBlobHashes(line)) named.add(hash);
+		this.assertLeaseDeclared([path]);
 		await this.blobs.land(named);
 		const fences = this.#fencesOf([path]);
 		await this.#awaitClaims(fences);
@@ -7950,7 +8096,10 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			if (rows.length === 0) throw enoent(src);
 			return;
 		}
-		const fences = this.#fencesOf([src, dst]);
+		const fences = this.#fencesOf([src, dst], src);
+		// A destination with no lease of its own (no claim, declaration or id in its name) is written under the
+		// source's only while it is free: the move's transaction refuses to replace a row there (see #moveOnce).
+		const dstUnleased = this.#gate !== undefined && this.#fenceOf(dst) === undefined;
 		await this.#awaitClaims(fences);
 		// A replacing rename whose `dst` another client creates after the read of which rows there are (on MySQL a
 		// `dst` with no row is not locked; PostgreSQL locks no row that is not there) meets that row in its
@@ -7959,7 +8108,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		// rejects with EEXIST instead.
 		for (let attempt = 1; ; attempt++) {
 			try {
-				await this.#moveOnce(src, dst, mtimeMs, noReplace, fences);
+				await this.#moveOnce(src, dst, mtimeMs, noReplace, fences, dstUnleased);
 				break;
 			} catch (err) {
 				if (!isPrimaryKeyViolation(err)) throw err;
@@ -7976,6 +8125,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		mtimeMs: number,
 		noReplace: boolean,
 		fences: readonly LeaseFence[],
+		dstUnleased: boolean,
 	): Promise<void> {
 		const there = await this.#sessionRowsThere("move", [src, dst]);
 		await this.#fencedTransaction("move", fences, async transaction => {
@@ -7983,8 +8133,14 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			this.#wrote(dst);
 			// Both session rows first, in path order, before either changes; only rows there are change. A `dst`
 			// with no row is taken by the UPDATE below, after `src`'s (see docs/session.md, "Races").
-			const { present } = await this.#lockSessionRowsForWrite(transaction, [src, dst], there);
+			const rows = await this.#lockSessionRowsForWrite(transaction, [src, dst], there);
+			const { present } = rows;
 			if (present && !present.has(src)) throw enoent(src);
+			// Replacing a row at `dst` writes that row's session, so it goes under `dst`'s own lease: with none
+			// declared, the move is refused before anything changes, never run under the source's lease alone.
+			if (dstUnleased && !noReplace && (await this.#rowLocked(transaction, dst, rows))) {
+				throw new SessionLeaseUndeclaredError(dst);
+			}
 			if (!noReplace && (!present || present.has(dst))) await run(transaction, this.#q.deleteRow, { path: dst });
 			// One statement renames the row, so the primary key refuses a `dst`
 			// row that exists, or that another client inserts concurrently (the
@@ -8135,6 +8291,21 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			for (const row of rows) present.add(row.path);
 		}
 		return { present, locked: [] };
+	}
+
+	/**
+	 * Whether `path` has a session row, as `rows` ({@link #lockSessionRowsForWrite} on `transaction`) answered it:
+	 * a row it locked. SQLite answers nothing and runs one writer at a time, so the row is read in `transaction`.
+	 * A row another client inserts after the locks meets the caller's own statement on the primary key.
+	 */
+	async #rowLocked(
+		transaction: SqlSessionStorageTransaction,
+		path: string,
+		rows: LockedSessionRows,
+	): Promise<boolean> {
+		if (rows.present) return rows.present.has(path);
+		if (this.#q.lockSessionRowsForWrite) return rows.locked.some(row => row.path === path);
+		return ((await run(transaction, this.#q.exists, { path })) as PathRow[]).length > 0;
 	}
 
 	/** The references of `paths`, read without a lock. */

@@ -411,7 +411,10 @@ export interface LeftLogLine {
 export interface LeftLogVerdict {
 	/** The lines of the store's backends that the rule does not allow. */
 	readonly flagged: LeftLogLine[];
-	/** Each store backend whose `statement:` and `execute` lines, less the test's own, are not one per message. */
+	/**
+	 * Each store backend whose `statement:` and `execute` lines, less the test's own, are not one per message. A
+	 * message PostgreSQL refused before it ran has neither line: its error's `STATEMENT` record stands for it.
+	 */
 	readonly counts: Array<{ readonly pid: number; readonly lines: number; readonly messages: number }>;
 	/** The allowed openings that appear on the store's backends. */
 	readonly openings: string[];
@@ -429,6 +432,8 @@ const DEBUG_PRINT_MESSAGES = ["parse tree:", "rewritten parse tree:", "plan:"];
  * the tree or plan as `DETAIL`, then the query as `STATEMENT`.
  */
 const DEBUG_PRINT_FOLLOWERS = ["DETAIL", "STATEMENT"];
+/** The records PostgreSQL may write between an `ERROR` record and the `STATEMENT` record that names its statement. */
+const ERROR_DETAILS = ["DETAIL", "HINT", "CONTEXT"];
 
 interface ParsedLine extends LeftLogLine {
 	/** The message after the level, continuation lines joined with newlines. */
@@ -473,8 +478,12 @@ function* logLines(log: string): Generator<ParsedLine> {
  * allowed too, with the `DETAIL` and `STATEMENT` records that directly follow
  * it on that backend. Every other line of those backends is flagged. Each
  * backend's `statement:` and `execute` lines, less those that begin with
- * `marker`, must number its recorded messages. Lines of other backends are
- * not read.
+ * `marker`, must number its recorded messages. A message PostgreSQL refused
+ * before it ran (an extended-protocol statement refused at its parse or bind,
+ * a simple one that does not parse) has neither line: the `STATEMENT` record
+ * of its error counts for it when it names a statement other than the last
+ * one that backend's lines counted, so a statement that ran and then failed
+ * counts once. Lines of other backends are not read.
  */
 export function checkServerLog(
 	log: string,
@@ -490,15 +499,33 @@ export function checkServerLog(
 	/** For a backend whose last record was part of an accepted debug print: the levels its next record may have. */
 	const follows = new Map<number, readonly string[]>();
 	const lines = new Map<number, number>();
+	/** The text of the last statement each backend's lines counted. */
+	const counted = new Map<number, string>();
+	/** The backends whose last record was an `ERROR`, or a detail of one: its `STATEMENT` record may follow. */
+	const afterError = new Set<number>();
+	const count = (pid: number, text: string) => {
+		lines.set(pid, (lines.get(pid) ?? 0) + 1);
+		counted.set(pid, text);
+	};
 	for (const parsed of logLines(log)) {
 		const store = pids.get(parsed.pid);
 		if (!store) continue;
 		const { message, ...line } = parsed;
 		const statement = line.level === "LOG" && message.startsWith("statement: ") ? message.slice(11) : undefined;
+		const executed = line.level === "LOG" && EXECUTE.test(message) ? message.replace(EXECUTE, "") : undefined;
 		const own = statement?.startsWith(marker) === true;
-		if ((statement !== undefined || (line.level === "LOG" && EXECUTE.test(message))) && !own) {
-			lines.set(line.pid, (lines.get(line.pid) ?? 0) + 1);
+		const ran = statement ?? executed;
+		if (ran !== undefined && !own) count(line.pid, ran);
+		if (
+			line.level === "STATEMENT" &&
+			afterError.has(line.pid) &&
+			!message.startsWith(marker) &&
+			counted.get(line.pid) !== message
+		) {
+			count(line.pid, message);
 		}
+		if (line.level === "ERROR") afterError.add(line.pid);
+		else if (!ERROR_DETAILS.includes(line.level)) afterError.delete(line.pid);
 		if (line.level === "ERROR") errors.push(line);
 		let opening: string | undefined;
 		if (statement !== undefined) {

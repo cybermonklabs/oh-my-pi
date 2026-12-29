@@ -26,10 +26,11 @@ function shape(name:string,cwd:string){
 for(const [kind,url]of configs){
  for(const name of ['hidden','split-slot','past-1MiB','BOM-before-slot','BOM-after-slot','damaged-first','pretty-boundary','invalid-first','streamed-BOM-before-slot','streamed-BOM-after-slot','streamed-past-1MiB','streamed-damaged-first']){
   it.skipIf(!url)(`SOL9 LIST ${kind} ${name}: every listing names the session the load adopts`,async()=>{
-   await using scope=new AsyncDisposableStack();const{tmp,storage}=await fixture(scope,kind,url!);
+   await using scope=new AsyncDisposableStack();const{tmp,storage,seedWith}=await fixture(scope,kind,url!);
    const prev=defaultSessionStorage();setDefaultSessionStorage(storage);scope.defer(()=>setDefaultSessionStorage(prev));
    const cwd=tmp.join('a'),dir=SessionManager.getDefaultSessionDir(cwd,undefined,storage),file=path.join(dir,'edge.jsonl');
-   await storage.writeText(file,shape(name,cwd));await storage.updateSessionTitle(file,{title:'shown title',source:'user',updatedAt:'t1'});await storage.drain();
+   // Stored as another process stored it: a store that claims sessions writes no id-less session it holds no claim on.
+   await seedWith([file],async w=>{await w.writeText(file,shape(name,cwd));await w.updateSessionTitle(file,{title:'shown title',source:'user',updatedAt:'t1'});});await storage.drain();
    const probe=await probeSessionFile(file,storage);const actual=probe.header?.id;
    if(name==='split-slot'&&actual){const opened=await SessionManager.open(file,dir,storage,{suppressBreadcrumb:true});scope.defer(()=>opened.close());console.log('SOL9_OPEN',JSON.stringify({kind,name,id:opened.getSessionId()}));expect(opened.getSessionId()).toBe(actual);}
    const [head]=storage.readStoredSlices?await storage.readStoredSlices(file,4096,0):[''];

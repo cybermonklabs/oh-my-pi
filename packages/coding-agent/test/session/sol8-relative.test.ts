@@ -18,7 +18,7 @@ for (const [kind, url] of configs)
 				`SOL8 KEY ${kind} ${way} ${shape}`,
 				async () => {
 					await using scope = new AsyncDisposableStack();
-					const { tmp, storage, a, b, raw } = await fixture(scope, kind, url!);
+					const { tmp, storage, a, b, raw, seed } = await fixture(scope, kind, url!);
 					const originalCwd = process.cwd();
 					scope.defer(() => process.chdir(originalCwd));
 					process.chdir(a);
@@ -26,26 +26,23 @@ for (const [kind, url] of configs)
 						absA = path.join(a, rel),
 						absB = path.join(b, rel),
 						start = tmp.join("start.jsonl");
-					await storage.writeText(start, transcript(Y, originalCwd));
+					await seed(start, transcript(Y, originalCwd));
 					let target: string, expected: string | undefined;
 					if (shape === "collision") {
-						await storage.writeText(rel, transcript(X, originalCwd));
-						await storage.writeText(absA, transcript(Y, originalCwd));
+						await seed(rel, transcript(X, originalCwd));
+						await seed(absA, transcript(Y, originalCwd));
 						target = rel;
 						expected = X;
 					} else if (shape === "abs-only") {
-						await storage.writeText(absA, transcript(X, originalCwd));
+						await seed(absA, transcript(X, originalCwd));
 						target = absA;
 						expected = X;
 					} else if (shape === "missing") {
 						target = absA;
 						expected = undefined;
 					} else {
-						await storage.writeText(
-							shape === "cwd-relative" && kind !== "file" ? rel : absA,
-							transcript(X, originalCwd),
-						);
-						await storage.writeText(absB, transcript(Y, originalCwd));
+						await seed(shape === "cwd-relative" && kind !== "file" ? rel : absA, transcript(X, originalCwd));
+						await seed(absB, transcript(Y, originalCwd));
 						process.chdir(b);
 						target = shape === "cwd-relative" && kind !== "file" ? rel : absB;
 						expected = target === rel ? X : Y;

@@ -192,6 +192,12 @@ export interface StorageLeg {
 	lease(sessionId?: string): Promise<unknown>;
 	/** Whether the storage records the owner's lease as held, where it keeps one beyond the store's own claims. */
 	readonly held?: () => Promise<boolean | null>;
+	/**
+	 * Store `text` at `file` as a process wrote it earlier and let go of it: through a writer that claims nothing, and
+	 * then loaded into {@link storage}'s view. A store that claims sessions writes no id-less session (an agent's
+	 * transcript named by its agent id, a `host.jsonl`) it holds no claim on.
+	 */
+	seed(file: string, text: string): Promise<void>;
 	close(): PromiseLike<void>;
 }
 
@@ -214,10 +220,12 @@ export async function openStorageLeg(
 ): Promise<StorageLeg> {
 	const { adapter, url } = backend;
 	if (!adapter) {
+		const storage = new FileSessionStorage();
 		return {
-			storage: new FileSessionStorage(),
+			storage,
 			lease: (id = sessionId) => leaseOf(ownersDir, id),
 			held: async () => isSessionLeaseHeld(sessionId),
+			seed: (file, text) => storage.writeText(file, text),
 			close: async () => {},
 		};
 	}
@@ -225,10 +233,18 @@ export async function openStorageLeg(
 	const db = await openLeaseDb(adapter, url);
 	try {
 		const storage = await db.open({ lease: STILL });
+		let seeder: SessionStorage | undefined;
+		const seed = async (file: string, text: string) => {
+			seeder ??= await db.open({ claims: false });
+			await seeder.writeText(file, text);
+			await seeder.drain();
+			await storage.refresh?.({ paths: [file] });
+		};
 		if (adapter === "sqlite") {
 			return {
 				storage,
 				lease: async (id = sessionId) => ({ lost: storage.sessionClaimLost?.(id) ?? false }),
+				seed,
 				close: () => db[Symbol.asyncDispose](),
 			};
 		}
@@ -237,6 +253,7 @@ export async function openStorageLeg(
 			storage,
 			lease: async (id = sessionId) => ({ rows: await rows(id), lost: storage.sessionClaimLost?.(id) ?? false }),
 			held: async () => (await rows(sessionId)).length > 0,
+			seed,
 			close: () => db[Symbol.asyncDispose](),
 		};
 	} catch (error) {

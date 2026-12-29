@@ -16,10 +16,11 @@ export function hidden(cwd:string){
  const title=JSON.stringify({type:'title',v:1,title:'t',updatedAt:'t0',pad:''})+'\n';
  return title+header(Y,cwd,'p'.repeat(256-Buffer.byteLength(title+header(Y,cwd))))+header(X,cwd)+turn('physical turn');
 }
+// `seed` stores a session for a case to open as another process stored it: a store that claims sessions writes no id-less session it holds no claim on, so on SQL a writer that claims nothing (another process, an older build) stores it and the store reads it in. `seedWith` runs any writes (a title update too) on that writer and reads `paths` in.
 export async function fixture(scope:AsyncDisposableStack,kind:string,url:string){
  const tmp=scope.adopt(TempDir.createSync('@sol8-'),t=>t.remove());useAgentDir(scope,tmp.join('agent'));
  const a=tmp.join('a'),b=tmp.join('b');fs.mkdirSync(a);fs.mkdirSync(b);
- let storage:SessionStorage,raw:(p:string)=>Promise<string|undefined>;
+ let storage:SessionStorage,raw:(p:string)=>Promise<string|undefined>;let seedWith=(_paths:readonly string[],write:(writer:SessionStorage)=>Promise<void>):Promise<void>=>write(storage);
  if(kind==='file'){storage=new FileSessionStorage();raw=async p=>{try{return await fs.promises.readFile(p,'utf8');}catch(e){if((e as NodeJS.ErrnoException).code==='ENOENT')return undefined;throw e;}};}
  else if(kind==='redis'){
   const client=new RedisClient(url),prefix='sol8:'+crypto.randomUUID()+':';
@@ -28,8 +29,10 @@ export async function fixture(scope:AsyncDisposableStack,kind:string,url:string)
   raw=async p=>(await client.get(prefix+'file:'+p))??undefined;
  }else{
   const db=scope.use(await openLeaseDb(kind==='postgres C'?'postgres':kind as 'sqlite'|'postgres'|'mysql',url));
-  storage=await db.open({claims:true,lease:STILL});
+  const sql=await db.open({claims:true,lease:STILL}),seeder=await db.open({claims:false});storage=sql;
   raw=async p=>(await db.row(p))?.content;
+  seedWith=async(paths,write)=>{await write(seeder);await seeder.drain();await sql.refresh({paths:[...paths]});};
  }
- return {tmp,storage,a,b,raw};
+ const seed=(p:string,content:string):Promise<void>=>seedWith([p],writer=>writer.writeText(p,content));
+ return {tmp,storage,a,b,raw,seed,seedWith};
 }

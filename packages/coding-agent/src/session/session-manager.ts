@@ -11056,15 +11056,19 @@ export class SessionManager {
 
 	/**
 	 * Save the unsent prompt draft at this session's own key ({@link #draftKey}); an empty `text` deletes the draft
-	 * a later {@link consumeDraft} would read ({@link #storedDraftKey}).
+	 * a later {@link consumeDraft} would read ({@link #storedDraftKey}). Either goes under the session's claim
+	 * ({@link #claimForSideFile}).
 	 */
 	async saveDraft(text: string): Promise<void> {
 		const draftPath = this.#draftKey(SESSION_DRAFT_NAME);
 		if (!draftPath || !this.#persist) return;
 
 		if (text.length === 0) {
+			const stored = (await this.#storedDraftKey(SESSION_DRAFT_NAME)) ?? draftPath;
+			if (!(await this.#storage.exists(stored))) return;
+			await this.#claimForSideFile();
 			try {
-				await removeSideFile(this.#leaseSource, (await this.#storedDraftKey(SESSION_DRAFT_NAME)) ?? draftPath);
+				await removeSideFile(this.#leaseSource, stored);
 			} catch (err) {
 				if (!isEnoent(err)) throw err;
 			}
@@ -11078,6 +11082,7 @@ export class SessionManager {
 			this.#entries.every(isDraftOnlyMetadataEntry);
 		// Force the header onto disk so resume can find the file this draft attaches to.
 		await this.ensureOnDisk();
+		await this.#claimForSideFile();
 		if (draftWillMaterializeMetadataOnlyFile) {
 			await this.#writeDraftOnlySessionMarker();
 			this.#draftOnlySessionCleanupArmed = true;
@@ -11086,8 +11091,20 @@ export class SessionManager {
 	}
 
 	/**
+	 * Take this session's claim, as a journal write does, before a write to a file beside its journal (the draft, the
+	 * draft-only marker): a store that claims sessions refuses such a write to a session whose name carries no id
+	 * unless this process declared the session's lease by claiming it, and a session another process holds refuses
+	 * it with that holder's refusal.
+	 */
+	async #claimForSideFile(): Promise<void> {
+		const sessionFile = this.#sessionFile;
+		if (sessionFile && this.#persist) await this.#writeLease(sessionFile);
+	}
+
+	/**
 	 * Read and delete the unsent prompt draft: the one at this session's own key, else one stored before keys kept
-	 * their spelling, at the key the spellings of its directory share ({@link #storedDraftKey}).
+	 * their spelling, at the key the spellings of its directory share ({@link #storedDraftKey}). The delete goes under
+	 * the session's claim ({@link #claimForSideFile}); a refused claim keeps the draft stored.
 	 */
 	async consumeDraft(): Promise<string | null> {
 		const draftPath = await this.#storedDraftKey(SESSION_DRAFT_NAME);
@@ -11103,6 +11120,7 @@ export class SessionManager {
 
 		// Read before the draft is deleted: a read that fails must not cost the draft.
 		const markedDraftOnly = await this.#hasDraftOnlySessionMarker();
+		await this.#claimForSideFile();
 		try {
 			await removeSideFile(this.#leaseSource, draftPath);
 		} catch (err) {

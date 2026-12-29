@@ -1228,12 +1228,15 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 				},
 			) {
 				const { replace, onReplaced, loseReplacement } = options;
-				const base = await db.open({ lease: loseReplacement ? HEARTBEAT : STILL });
 				const probedId = Bun.randomUUIDv7();
 				const replacementId = Bun.randomUUIDv7();
 				const file = path.join(db.dir.path(), "sessions", "-project-", "shared.jsonl");
-				await base.writeText(file, transcript(probedId, "the probed session"));
-				await base.drain();
+				// The stored session was written earlier, by a writer that claims nothing: the switch's store holds no
+				// claim on it, and a store that claims sessions writes no id-less session it has not claimed.
+				const earlier = await db.open({ claims: false });
+				await earlier.writeText(file, transcript(probedId, "the probed session"));
+				await earlier.drain();
+				const base = await db.open({ lease: loseReplacement ? HEARTBEAT : STILL });
 				const claims = new Map<string, number>();
 				const asked = (sessionId: string) => claims.set(sessionId, (claims.get(sessionId) ?? 0) + 1);
 				let replaced = false;

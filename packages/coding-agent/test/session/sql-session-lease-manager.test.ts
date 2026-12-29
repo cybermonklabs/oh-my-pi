@@ -27,6 +27,7 @@ import {
 import {
 	defaultSessionStorage,
 	SessionLeaseLostError,
+	SessionLeaseUndeclaredError,
 	SessionWriteConflictError,
 	setDefaultSessionStorage,
 } from "@oh-my-pi/pi-coding-agent/session/session-storage";
@@ -284,8 +285,12 @@ async function runClosedSubagents(
 	await storage.drain();
 }
 
-/** What a write of a transcript came to once the database no longer holds the lease row of session {@link ID}. */
-type FencedWrite = "stored" | "lease lost";
+/**
+ * What a write of a transcript came to once the database no longer holds the lease row of session {@link ID}:
+ * `lease lost` where a claim still fences the path, `undeclared` where nothing names it (no claim holds it, no lease
+ * was declared for it and its name holds no id), so the store refuses it rather than run it unfenced.
+ */
+type FencedWrite = "stored" | "lease lost" | "undeclared";
 
 /** Writes a transcript of session `sessionId` at `target`: the session a later claim of the path finds there. */
 async function writeFenced(
@@ -297,6 +302,7 @@ async function writeFenced(
 		() => "stored" as const,
 		(err: unknown) => {
 			if (err instanceof SessionLeaseLostError) return "lease lost" as const;
+			if (err instanceof SessionLeaseUndeclaredError) return "undeclared" as const;
 			throw err;
 		},
 	);
@@ -305,8 +311,9 @@ async function writeFenced(
 /**
  * Moves one closed and one still held subagent transcript of the session at `stem` to paths outside any session's
  * artifacts directory, so that only the parent's claim can fence a write there. Where the claim is a lease row it
- * then deletes the parent's row and writes each moved path: the write the claim still fences is refused. Removes the
- * moved rows and refreshes the index afterwards, as {@link runClosedSubagents} does.
+ * then deletes the parent's row and writes each moved path: the write the claim still fences is refused with its
+ * lost lease, and the one it no longer covers names no lease. Removes the moved rows and refreshes the index
+ * afterwards, as {@link runClosedSubagents} does.
  */
 async function moveSubagentPaths(
 	db: LeaseDb,
@@ -888,7 +895,7 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 					closedPathsHeld: 0,
 					movedClosedPathsHeld: 0,
 					movedHeldPathCovered: true,
-					writes: adapter === "sqlite" ? undefined : { closed: "stored", held: "lease lost" },
+					writes: adapter === "sqlite" ? undefined : { closed: "undeclared", held: "lease lost" },
 				});
 			} finally {
 				release?.();
@@ -897,8 +904,9 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 		}, 60_000);
 
 		// If this regresses, a write to a file moved as its claim's last release settles is refused as held elsewhere,
-		// and the claim keeps the moved path until that release ends.
-		it("moves a released path out of its claim while the claim's last release settles: a write there lands, and another process claims it once the release ends", async () => {
+		// and the claim keeps the moved path until that release ends. The moved path names no session, so once it left
+		// the claim a write there is refused as one no lease was declared for, never run unfenced.
+		it("moves a released path out of its claim while the claim's last release settles: a write there meets no lease of the claim's, and another process claims it once the release ends", async () => {
 			await using db = await openLeaseDb(adapter, url ?? "");
 			const storage = await db.open({ lease: STILL });
 			const file = sessionFile(db);
@@ -954,7 +962,7 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 
 			expect({ otherHoldsWhileSettling, writes, movedPathsHeld, otherHoldsMoved }).toEqual({
 				otherHoldsWhileSettling: false,
-				writes: adapter === "sqlite" ? undefined : { moved: "stored", artifact: "lease lost" },
+				writes: adapter === "sqlite" ? undefined : { moved: "undeclared", artifact: "lease lost" },
 				movedPathsHeld: 0,
 				otherHoldsMoved: true,
 			});

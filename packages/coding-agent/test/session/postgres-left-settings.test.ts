@@ -1100,9 +1100,14 @@ async function repairlessCase(
 	const warn = vi.spyOn(logger, "warn");
 	try {
 		await harness.prime();
+		// The store claims sessions, as every case here opens it (`storeOptions`), so its write transactions open as
+		// the server-log rule expects; the session is named by its id, since such a store refuses a write to an
+		// id-less session it holds no claim on. Every write it makes is fenced: on a repairless connection, whose role
+		// may not read the lease table, the fence's lease read is the statement refused with 42501.
 		const storage = await SqlSessionStorage.create(storeOptions(harness.client, tables));
-		const file = path.join(root?.path() ?? os.tmpdir(), tables.table, "repairless.jsonl");
-		await storage.writeText(file, transcript(crypto.randomUUID(), "before the title"));
+		const id = crypto.randomUUID();
+		const file = sessionFile(path.join(root?.path() ?? os.tmpdir(), tables.table), 1, id);
+		await storage.writeText(file, transcript(id, "before the title"));
 		await harness.retire();
 		warn.mockClear();
 		const error = await storage.updateSessionTitle(file, TITLE).then(
@@ -1122,9 +1127,11 @@ async function repairlessCase(
 /** A store opened on a clean pool, with one session written, for the pooled close cases. */
 async function openOnPool(url: string, label: string, tables: CaseTables) {
 	const harness = leftClient({ url, max: 2, entry: label });
+	// As in `repairlessCase`: a store that claims sessions, and a session named by its id.
 	const storage = await SqlSessionStorage.create(storeOptions(harness.client, tables));
-	const file = path.join(root?.path() ?? os.tmpdir(), tables.table, "pooled.jsonl");
-	await storage.writeText(file, transcript(crypto.randomUUID(), "before the title"));
+	const id = crypto.randomUUID();
+	const file = sessionFile(path.join(root?.path() ?? os.tmpdir(), tables.table), 2, id);
+	await storage.writeText(file, transcript(id, "before the title"));
 	return { harness, storage, file };
 }
 
@@ -1774,6 +1781,49 @@ describe("SQL session store under a session setting another client left on Postg
 			const verdict = checkServerLog(log, pids, openings, FIXTURE_MARKER);
 			expect(verdict.flagged).toEqual([]);
 			expect(verdict.counts).toEqual([{ pid: 46, lines: 3, messages: 2 }]);
+		});
+
+		// A fenced write's lease read on a connection whose role may not read the lease table is refused before it runs:
+		// PostgreSQL writes no `execute` line for it, only the error and the `STATEMENT` record that names it.
+		const refusedRecords = [
+			`2026-11-20 03:36:19.268 UTC pid=46 app=${PG_APPLICATION_NAME} code=42501 ERROR:  permission denied for table t_leases`,
+			`2026-11-20 03:36:19.268 UTC pid=46 app=${PG_APPLICATION_NAME} code=42501 STATEMENT:  SELECT holder FROM public.t_leases WHERE session_id = $1`,
+		];
+		const ranThenFailedRecords = [
+			`2026-11-20 03:36:19.268 UTC pid=46 app=${PG_APPLICATION_NAME} code=00000 LOG:  statement: SELECT 1`,
+			`2026-11-20 03:36:19.268 UTC pid=46 app=${PG_APPLICATION_NAME} code=57014 ERROR:  canceling statement due to statement timeout`,
+			`2026-11-20 03:36:19.268 UTC pid=46 app=${PG_APPLICATION_NAME} code=57014 STATEMENT:  SELECT 1`,
+		];
+		const pidsWith46 = (messages: number) =>
+			new Map([
+				[46, { messages }],
+				[52, { messages: 2 }],
+				[64, { messages: 2 }],
+				[70, { messages: 0 }],
+			]);
+
+		test("counts a message refused before it ran by its error's STATEMENT record, and still catches one the client never sent", async () => {
+			const { log, openings } = await load();
+			const refused = afterOpening(log, refusedRecords);
+			const sent = checkServerLog(refused, pidsWith46(4), openings, FIXTURE_MARKER);
+			expect(sent.flagged).toEqual([]);
+			expect(sent.counts).toEqual([]);
+			expect(sent.errors.map(line => [line.pid, line.code])).toEqual([
+				[46, "42501"],
+				[64, "42704"],
+			]);
+			// The same records with no message of the client's behind them: a stray statement, refused or not.
+			const stray = checkServerLog(refused, pidsWith46(3), openings, FIXTURE_MARKER);
+			expect(stray.counts).toEqual([{ pid: 46, lines: 4, messages: 3 }]);
+		});
+
+		test("counts a statement that ran and then failed once", async () => {
+			const { log, openings } = await load();
+			const failed = afterOpening(log, ranThenFailedRecords);
+			expect(checkServerLog(failed, pidsWith46(4), openings, FIXTURE_MARKER).counts).toEqual([]);
+			expect(checkServerLog(failed, pidsWith46(5), openings, FIXTURE_MARKER).counts).toEqual([
+				{ pid: 46, lines: 4, messages: 5 },
+			]);
 		});
 
 		test("accepts a parse tree line only on a backend of a debug print case", async () => {

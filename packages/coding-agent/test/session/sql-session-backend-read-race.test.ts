@@ -153,9 +153,11 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 			const rival = lines("r", 4);
 			const lostCommit = lostCommitReply();
 			const race = partRace();
-			const writer = await db.open({ lease: STILL, wrap: client => race.wrap(lostCommit.wrap(client)) });
+			// The race is not about claims: both stores claim nothing, so they write this id-less session with the
+			// statements the race was made against, where a store that claims sessions refuses it without a claim.
+			const writer = await db.open({ claims: false, wrap: client => race.wrap(lostCommit.wrap(client)) });
 			await writer.writeLinesAtomic(file, previous);
-			const other = await db.open({ lease: STILL });
+			const other = await db.open({ claims: false });
 			lostCommit.arm();
 			race.arm(async () => {
 				await other.writeLinesAtomic(file, rival);

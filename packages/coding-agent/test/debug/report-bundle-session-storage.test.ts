@@ -261,7 +261,14 @@ describe("debug report bundle over the session storage", () => {
 				const subagent = path.join(sessionFile.slice(0, -6), "SubTask.jsonl");
 				const before = paddedTranscript("SubTask", "work", "a", 3);
 				const after = paddedTranscript("SubTask", "work", "b", 3);
+				// The holder stands for the session's process, which writes its subagent's transcript in its tree: it
+				// claims the session first, as a store that claims sessions writes no id-less transcript it holds no
+				// claim on.
 				const holder = await db.open({ lease: STILL });
+				const releaseHolder = await holder.acquireSessionClaim?.("CURRENT", sessionFile, { writer: true });
+				if (!releaseHolder) throw new Error("The holder could not claim the session.");
+				// Released before the database closes (disposed in reverse order).
+				await using _holderClaim = { [Symbol.asyncDispose]: async () => releaseHolder() };
 				await holder.writeText(sessionFile, '{"type":"session","id":"CURRENT"}\n');
 				await holder.writeLinesAtomic(subagent, before);
 				await holder.drain();

@@ -47,6 +47,8 @@ import {
 import { recordingClient } from "./sql-statement-recorder";
 
 const ID = "01a1f400-0000-7000-8000-000000000001";
+/** Another session's id. */
+const COPY_ID = "01a1f400-0000-7000-8000-000000000002";
 /** An image payload long enough for persistence to put it in the blob store. */
 const IMAGE_BYTES = Buffer.alloc(4096, 7);
 const IMAGE = IMAGE_BYTES.toString("base64");
@@ -283,6 +285,11 @@ function imageBytes(seed: number, size = 4096): Buffer {
 	const data = Buffer.alloc(size);
 	for (let index = 0; index < size; index++) data[index] = (index * 31 + seed * 17) % 251;
 	return data;
+}
+
+/** The key of session `id` in `db`'s session directory, named by its id, so a write to it is fenced by its lease. */
+function sessionKey(db: LeaseDb, id: string): string {
+	return db.dir.join("sessions", `2026-12-01T00-00-00-000Z_${id}.jsonl`);
 }
 
 /** A closed session, written through `storage`, whose one user turn carries `images`; answers its file. */
@@ -840,7 +847,9 @@ describe("session blobs in the SQL session storage", () => {
 			it("replaces a session's references through a streamed full write, and the sweep keeps only the blob it names", async () => {
 				await using db = await openLeaseDb(adapter, url ?? "");
 				const queries: string[] = [];
+				// Claims nothing: a store that claims sessions writes no id-less session it holds no claim on.
 				const storage = await db.open({
+					claims: false,
 					wrap: client =>
 						recordingClient(client, statement => {
 							queries.push(statement.sql);
@@ -878,7 +887,9 @@ describe("session blobs in the SQL session storage", () => {
 			it("renames no staging parts when a streamed full write stages none", async () => {
 				await using db = await openLeaseDb(adapter, url ?? "");
 				const queries: string[] = [];
+				// Claims nothing: a store that claims sessions writes no id-less session it holds no claim on.
 				const storage = await db.open({
+					claims: false,
 					wrap: client =>
 						recordingClient(client, statement => {
 							queries.push(statement.sql);
@@ -900,7 +911,8 @@ describe("session blobs in the SQL session storage", () => {
 			// text in batches; each append references the blobs it names, so no batch may cut a reference.
 			it("references from a copied transcript a blob whose reference the source's stored parts cut, so deleting the source keeps it", async () => {
 				await using db = await openLeaseDb(adapter, url ?? "");
-				const storage = await db.open();
+				// Claims nothing: a store that claims sessions writes no id-less session it holds no claim on.
+				const storage = await db.open({ claims: false });
 				const image = imageBytes(24);
 				storage.blobTier.store(sha256(image), image, "image/png");
 				await storage.drain();
@@ -929,7 +941,9 @@ describe("session blobs in the SQL session storage", () => {
 				// image deletes the image's row, and the session, resumed on another machine, shows the image as missing.
 				await using db = await openLeaseDb(adapter, url ?? "");
 				const queries: string[] = [];
+				// Claims nothing: a store that claims sessions writes no id-less session it holds no claim on.
 				const storage = await db.open({
+					claims: false,
 					wrap: client =>
 						recordingClient(client, statement => {
 							queries.push(statement.sql);
@@ -1130,7 +1144,9 @@ describe("session blobs in the SQL session storage", () => {
 			it("writes no streamed full transcript naming an image before its blob's row commits", async () => {
 				await using db = await openLeaseDb(adapter, url ?? "");
 				let gate: GatedClient | undefined;
+				// Claims nothing: a store that claims sessions writes no id-less session it holds no claim on.
 				const storage = await db.open({
+					claims: false,
 					wrap: client => {
 						gate = gatedClient(client, BLOB_INSERT);
 						return gate.client;
@@ -1519,7 +1535,8 @@ describe("session blobs in the SQL session storage", () => {
 					const content = (await db.row(p))?.content ?? "";
 					await db.sql(`DELETE FROM ${db.table}_parts WHERE path = @1`, [p]);
 					await db.sql(`DELETE FROM ${db.table} WHERE path = @1`, [p]);
-					const written = target === "the dangling path" ? p : db.dir.join("sessions", "other.jsonl");
+					// Named by a session id, as the dangling path is, so the writer fences both writes by a name's lease.
+					const written = target === "the dangling path" ? p : sessionKey(db, COPY_ID);
 					const created = await blobCreatedMs(db);
 
 					queries.length = 0;
@@ -1576,7 +1593,9 @@ describe("session blobs in the SQL session storage", () => {
 				"creates again two dangling paths of one gap while the sweep runs and purge removes their rows, with no deadlock or retry",
 				async () => {
 					await using db = await openLeaseDb(adapter, url ?? "");
-					const storage = await db.open();
+					// Claims nothing, as the writers do: a store that claims sessions writes no id-less session it holds
+					// no claim on, and these paths must sort next to each other.
+					const storage = await db.open({ claims: false });
 					let gate: GatedClient | undefined;
 					const sweeper = await db.open({
 						wrap: client => {
@@ -1588,6 +1607,7 @@ describe("session blobs in the SQL session storage", () => {
 					const queries: string[][] = [[], []];
 					const writers = [
 						await db.open({
+							claims: false,
 							wrap: client =>
 								deadlockLog(
 									recordingClient(client, statement => {
@@ -1597,6 +1617,7 @@ describe("session blobs in the SQL session storage", () => {
 								),
 						}),
 						await db.open({
+							claims: false,
 							wrap: client =>
 								deadlockLog(
 									recordingClient(client, statement => {
@@ -1731,7 +1752,8 @@ describe("session blobs in the SQL session storage", () => {
 				async () => {
 					await using db = await openLeaseDb(adapter, url ?? "");
 					const deadlocks: string[] = [];
-					const storage = await db.open({ wrap: client => deadlockLog(client, deadlocks) });
+					// Claims nothing: a store that claims sessions writes no id-less session it holds no claim on.
+					const storage = await db.open({ claims: false, wrap: client => deadlockLog(client, deadlocks) });
 					let gate: GatedClient | undefined;
 					const sweeper = await db.open({
 						wrap: client => {

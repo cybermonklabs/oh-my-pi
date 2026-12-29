@@ -19,7 +19,8 @@ async function setup(scope:AsyncDisposableStack,kind:string,url:string,count=3){
   storage=await RedisSessionStorage.create({client:a,prefix});other=await RedisSessionStorage.create({client:b,prefix});raw=async p=>(await a.get(prefix+'file:'+p))??undefined;
  }else{db=scope.use(await openLeaseDb(kind==='postgres C'?'postgres':kind as 'sqlite'|'postgres'|'mysql',url));storage=await db.open({claims:true,lease:STILL});other=await db.open({claims:true,lease:STILL});raw=async p=>(await db!.row(p))?.content;}
  const keys=count===2?['target.jsonl',path.resolve('target.jsonl')]:['target.jsonl','./target.jsonl',path.resolve('target.jsonl')];const ids=count===2?[X,Y]:[X,Z,Y];
- for(let i=0;i<keys.length;i++)await storage.writeText(keys[i]!,transcript(ids[i]!,tmp.path()));await storage.drain();await other.refresh?.();
+ // Stored as another process stored them: a store that claims sessions writes no id-less session it holds no claim on.
+ const seeder=db?await db.open({claims:false}):storage;for(let i=0;i<keys.length;i++)await seeder.writeText(keys[i]!,transcript(ids[i]!,tmp.path()));await seeder.drain();await storage.refresh?.();await other.refresh?.();
  const old=defaultSessionStorage();setDefaultSessionStorage(storage);scope.defer(()=>setDefaultSessionStorage(old));
  return {tmp,storage,other,raw,db,keys,ids};
 }
@@ -74,7 +75,8 @@ for(const[kind,url]of configs){
   const spy=spyOn(storage,'renameNoReplace').mockImplementation(async(from:string,to:string)=>{if(from===keys[0]){if(moment==='after-rename')await real(from,to);gate.resolve();await resume.promise;if(moment==='after-rename')return;}await real(from,to);});scope.defer(()=>spy.mockRestore());
   const move=m.moveTo(tmp.join('new-cwd'),path.dirname(dest)).then(()=>undefined,e=>String(e));
   const reached=await Promise.race([gate.promise.then(()=>true),move.then(()=>false)]);expect(reached).toBe(true);
-  if(moment==='peer-before-rename'){await other.writeText(dest,transcript(Y,tmp.path()));await other.drain();await storage.refresh?.();}
+  // Another client's new session takes the destination: it claims the session before it writes it.
+  if(moment==='peer-before-rename'){const taker=await other.acquireSessionClaim?.(Y,dest,{writer:true});scope.defer(()=>taker?.());await other.writeText(dest,transcript(Y,tmp.path()));await other.drain();await storage.refresh?.();}
   const peer=moment==='peer-before-rename'?await raw(dest):undefined;
   m.appendMessage({role:'user',content:'during-move',timestamp:3});m.flushSync();await storage.drain();resume.resolve();const error=await move;await m.flush();
   const own=moment==='after-rename'?dest:keys[0]!;const got={kind,moment,error,file:m.getSessionFile(),ownKept:(await raw(own))?.includes('during-move'),peerKept:moment==='after-rename'||(await raw(dest))===peer,siblingsKept:JSON.stringify(await Promise.all(keys.slice(1).map(raw)))===JSON.stringify(snapshots)};console.log('SOL10_MOVE_RACE',JSON.stringify(got));

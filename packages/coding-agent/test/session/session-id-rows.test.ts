@@ -228,10 +228,14 @@ async function expectRows(harness: Harness, expected: Row[]): Promise<void> {
 	expect(rows).toEqual(await rowsOfFiles(harness.storage));
 }
 
-/** A SQL store on its own tables of `adapter`'s database, and their id rows; the fixture drops the tables. */
+/**
+ * A SQL store on its own tables of `adapter`'s database, and their id rows; the fixture drops the tables. The rows
+ * are not about claims: the store claims nothing, as it writes sessions whose names hold no id (`current.jsonl`),
+ * which a store that claims sessions refuses to write without a claim.
+ */
 async function sqlHarness(adapter: SqlSessionStorageAdapter, url: string): Promise<Harness> {
 	const db = await openLeaseDb(adapter, url);
-	const storage = await db.open();
+	const storage = await db.open({ claims: false });
 	return {
 		storage,
 		async rows() {

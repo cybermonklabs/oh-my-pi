@@ -313,7 +313,13 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 			const body = (tag: string) =>
 				`${['{"type":"session","id":"s"}', ...Array.from({ length: 100 }, (_, i) => messageLine(i, `${tag}${i}:${"é".repeat(20_000)}`))].join("\n")}\n`;
 			const limit = 100_000;
+			// The holder stands for the rollout session's process: it claims the session before it writes it, as a
+			// store that claims sessions writes no id-less transcript it holds no claim on.
 			const holder = await db.open({ lease: STILL });
+			const releaseHolder = await holder.acquireSessionClaim?.("s", rollout, { writer: true });
+			if (!releaseHolder) throw new Error("The holder could not claim the rollout.");
+			// Released before the database closes (disposed in reverse order).
+			await using _holderClaim = { [Symbol.asyncDispose]: async () => releaseHolder() };
 			await holder.writeText(rollout, body("a"));
 			const reader = await db.open({ lease: STILL });
 			const race = raceAfterFirstChunk(

@@ -228,6 +228,27 @@ export class SessionLeaseLostError extends Error {
 }
 
 /**
+ * A write to `path` refused by a store that claims sessions because no lease was declared for it: `path` is a
+ * session journal's key or lies under a journal's artifact tree, and no session names it, neither by a claim this
+ * store holds on it, nor by the lease a manager declared when it claimed the session, nor by a session id in its
+ * name. Such a write would run with no fence at all, so it is refused: an id-less session (`current.jsonl`, a
+ * `--session-file` name, a handoff file) this store holds no claim on, because it never claimed it or has already
+ * released it, is not written. A writer with no claim of its own declares a lease first (a claim, or
+ * {@link SessionStorage.declareInspectionLease} for a copy for inspection). Nothing was written.
+ */
+export class SessionLeaseUndeclaredError extends Error {
+	readonly path: string;
+
+	constructor(path: string) {
+		super(
+			`No lease was declared for ${path}: no session claims it, declared it or is named by it, so the write was refused. Nothing was written.`,
+		);
+		this.name = "SessionLeaseUndeclaredError";
+		this.path = path;
+	}
+}
+
+/**
  * A session another live writer holds, where this process was about to take
  * it: a restore of an archived session publishes its transcript and artifact
  * tree and drops the archive copy, and the holder writes those same paths
@@ -1058,6 +1079,18 @@ export interface SessionStorage {
 		sessionPath: string,
 		options?: SessionAcquireOptions,
 	): Promise<(() => void) | null>;
+	/**
+	 * Declare a lease of this store's own for `sessionPath`, the key of a copy of a session journal made for
+	 * inspection in a private directory no session's journal can be in (`copyJournalForInspection` in
+	 * `writer-lease.ts`); `sessionId` is the session the copy's header will name, when it names one. The store claims
+	 * an id minted for the copy at that key, whatever session id its name or header carries, so every write to the
+	 * copy, and its delete, is fenced under that claim as its one writer's, and never under the session it is a copy
+	 * of. Resolves to the release, which ends the declaration, or `null` when the claim was refused; rejects with the
+	 * claim statement's failure when the store could not take the lease, so no copy is written with no fence. Only a
+	 * store whose writes are fenced by key implements it (SQL storage that claims sessions); a store without it
+	 * fences no copy.
+	 */
+	declareInspectionLease?(sessionId: string | undefined, sessionPath: string): Promise<(() => void) | null>;
 	/**
 	 * Whether this process's claim on `sessionId` is lost: another holder took
 	 * it over. A claim whose heartbeat cannot be confirmed for a while is not
