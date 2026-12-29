@@ -285,7 +285,7 @@
     {"path": ".github/sami/carried-drops.txt", "pinned": "whole file", "sha256": "7ade8301a5972f469179bfb389e04386a7885401a9a8101abf8dd3c72235a901"},
     {"path": ".github/sami/carry-check.sh", "pinned": "whole file", "sha256": "af737e8a7dba2ec4ce31877fd80300f2fb074484d3030eed0c01558f552abf66"},
     {"path": ".github/sami/ci-sources.sh", "pinned": "whole file", "sha256": "997387831fd35a2605cbfdc575ad74fdd01f8d9988ea475e307a8b14fef95006"},
-    {"path": ".github/sami/content-drops.md", "pinned": "whole file", "sha256": "954ec3aa766f65804cc18b520e672a351cb7cfd4c7c2fb99eaaf7847b7ec4f88"},
+    {"path": ".github/sami/content-drops.md", "pinned": "whole file", "sha256": "4227de9addcf1b4670d6fe7563865cb5e82dedd94eb396a2a0dad35a7a50020d"},
     {"path": ".github/sami/fetch-verified.sh", "pinned": "whole file", "sha256": "614501c2347857b79c6a7781795b7481fdb767e181e7920bd53a7ca49c461f9f"},
     {"path": ".github/sami/findings.sh", "pinned": "whole file", "sha256": "d7486056a16f3e404106046666fe72839b35967d8c393cc6f55b6a520feac4f9"},
     {"path": ".github/sami/gate-seed.sh", "pinned": "whole file", "sha256": "4063d2a3dd02b6e641904fb51c555b5375bea930e0b5b89b628fd229c40b4bc1"},
