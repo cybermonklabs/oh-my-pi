@@ -791,7 +791,9 @@ export class InputController {
 		}
 		if (km.matches(key, "app.exit")) {
 			// The default exit chord doubles as forward-delete: with text in the draft it deletes.
-			if (this.ctx.composer.text() !== "" && km.matches(key, "tui.editor.deleteCharForward")) {
+			// A paste that still waits for its menu is text too, and quitting would lose it.
+			const draft = this.ctx.composer.text() !== "" || this.#pendingLargePaste !== undefined;
+			if (draft && km.matches(key, "tui.editor.deleteCharForward")) {
 				this.ctx.composer.deleteCharForward();
 				return true;
 			}
