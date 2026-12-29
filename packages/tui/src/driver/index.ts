@@ -97,6 +97,8 @@ export interface ProcessTerminalDriver extends TerminalDriver, Pick<TerminalInpu
 	 * The caller draws everything again after {@link TerminalDriver.start}.
 	 */
 	eraseScreen(): void;
+	/** Write a frame that a resize or a cursor probe holds back now, so that the next {@link settleOutput} limits it. */
+	finishDeferredFrame(): void;
 }
 
 const SCROLLBACK_MODES: Readonly<Record<string, ResizeScrollback>> = {
@@ -613,6 +615,9 @@ export function createTerminalDriver(
 		},
 		stop: () => stop(false),
 		settleOutput,
+		finishDeferredFrame() {
+			if (running && !dead) writer.finishDeferred();
+		},
 		eraseScreen() {
 			if (running && !dead) writer.eraseScreen();
 		},

@@ -236,6 +236,16 @@ class ReadingInput extends HandoffInput {
 	override stop(): void {
 		this.stopped = true;
 	}
+	#resized: ((columns: number, rows: number) => void) | undefined;
+	override onResize(listener?: (columns: number, rows: number) => void): () => void {
+		this.#resized = listener;
+		return () => {};
+	}
+	narrow(columns: number): void {
+		this.columns = columns;
+		this.vt.resize(columns, this.rows);
+		this.#resized?.(columns, this.rows);
+	}
 	override async queryCursor(): Promise<{ row: number; col: number }> {
 		return { row: this.vt.cursor.y, col: this.vt.cursor.x };
 	}
@@ -589,9 +599,13 @@ describe("handing the terminal to another program", () => {
 
 	/** 2,000 finished rows under `first`, a reply that still streams, and a one-row dock, below what `shell` left. */
 	async function longTranscript(
-		options: { first?: UiNode; shell?: string } & Pick<HostOptions, "screen" | "onKey"> = {},
+		options: { first?: UiNode; shell?: string; env?: Record<string, string> } & Pick<
+			HostOptions,
+			"screen" | "onKey"
+		> = {},
 	) {
-		const { first, shell = "", ...hostOptions } = options;
+		const { first, shell = "", env = {}, ...hostOptions } = options;
+		let input: ReadingInput | undefined;
 		vi.useFakeTimers();
 		vi.spyOn(logger, "warn").mockImplementation(() => {});
 		const sink = new ReadingSink();
@@ -613,7 +627,7 @@ describe("handing the terminal to another program", () => {
 			native: false,
 			separator: () => 0,
 			...hostOptions,
-			driver: { env: {}, sink, input: port => new ReadingInput(port, sink.vt) },
+			driver: { env, sink, input: port => (input = new ReadingInput(port, sink.vt)) },
 		});
 		await pass(50);
 		const host = await starting;
@@ -625,7 +639,7 @@ describe("handing the terminal to another program", () => {
 			await stopping;
 			surface.dispose();
 		};
-		return { sink, host, reply, close };
+		return { sink, host, reply, close, input: input! };
 	}
 
 	/** Suspend `host` until the program ran, `meanwhile` once it began; how long the program was held back and the screen it found. */
@@ -681,6 +695,28 @@ describe("handing the terminal to another program", () => {
 			const { held, screen, cursor } = await handOver(host, sink);
 			expect(held).toBeLessThanOrEqual(2500);
 			expect({ screen, cursor }).toEqual({ screen: [], cursor: 0 });
+			expect(sink.rows(true)).toEqual(["first", ...history, "reply so far", "editor"]);
+		} finally {
+			await close();
+		}
+	});
+
+	it.each<{ terminal: string; shows: string[] }>([
+		{ terminal: "slow", shows: [] },
+		// The last frame before a handoff leaves out the reply that still streams.
+		{ terminal: "fast", shows: [...history.slice(-10), "editor"] },
+	])("does not wait for the frame that a resize holds back ($terminal terminal)", async ({ terminal, shows }) => {
+		const first = new UiNode("rows", { lines: ["first"] });
+		const env = { PI_TUI_RESIZE_IN_PLACE: "1" };
+		const { sink, host, input, close } = await longTranscript({ first, env });
+		try {
+			if (terminal === "slow") sink.slow(20);
+			settle(first);
+			// Within the quiet time after a resize no frame is written, so the handoff's own one waits too.
+			input.narrow(39);
+			const { held, screen } = await handOver(host, sink);
+			expect(held).toBeLessThanOrEqual(2500);
+			expect(screen).toEqual(shows);
 			expect(sink.rows(true)).toEqual(["first", ...history, "reply so far", "editor"]);
 		} finally {
 			await close();

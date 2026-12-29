@@ -549,6 +549,7 @@ export async function startHost(options: HostOptions): Promise<Host> {
 					if (drained) {
 						if (backend.fullscreen) backend.renderNow();
 						else backend.flush();
+						driver.finishDeferredFrame();
 						drained = await driver.settleOutput();
 					}
 					if (!drained) driver.eraseScreen();
