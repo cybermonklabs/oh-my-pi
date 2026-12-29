@@ -476,7 +476,14 @@ describe("ToolExecutionComponent live preview spinners", () => {
 				ui: { requestRender: () => {} },
 				chatContainer,
 				resetObserverRegistry: () => {},
-				eventController: { takeDisplaceableComponents: () => [], resetTranscriptAnchors: () => {} },
+				// After the tail it draws, the replay mounts the strip of running
+				// background jobs (`EventController.mountRunningJobs`). This session
+				// runs no job, so the real method mounts nothing, as this one does.
+				eventController: {
+					takeDisplaceableComponents: () => [],
+					resetTranscriptAnchors: () => {},
+					mountRunningJobs: () => {},
+				},
 				// The real transcript-commit path is the contract under test: the
 				// guest resync performs no eager teardown, so the orphaned live
 				// block's ticker registration must drop exactly when
