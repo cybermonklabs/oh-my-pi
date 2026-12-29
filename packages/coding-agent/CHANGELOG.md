@@ -95,6 +95,7 @@ The fork's earlier release notes are archived in [packages/coding-agent/CHANGELO
 - On PostgreSQL, a rewrite refused at the session's lease lock no longer waits at the same lock again to remove its unpublished staged parts.
 - `flush()` waits until a session that another process took over meanwhile is stored under its new ID. Before, it could return first, or fail with an earlier error of a store that had come back.
 - Entries recorded while `/resume` loads another session stay in the outgoing session when the switch fails, including writes the store first refused. A recovered outgoing sibling also keeps its writer claim before the next append.
+- Closing after a failed `/resume` preserves pending entries behind records another writer appended to the same SQL session, without changing the other writer's bytes.
 - A session restored to its original file after losing its lease saves new turns without an endless retry, keeping turns another writer added.
 - On SQL session storage, a new session whose first save reached the database without its answer goes on saving under its ID, as long as its file still holds exactly what it sent. Before, each later save of that session was refused because its file was already there. A file that another writer replaced or added to is still refused.
 - ACP opens on an externally provisioned SQL store use the id index without a whole-store fallback, including on a miss, while preserving eligible own-directory copies and the existing fallback where no id table is available.
