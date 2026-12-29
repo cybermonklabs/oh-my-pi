@@ -77,6 +77,12 @@ export interface AgentsProbe {
 	endHeldSwitch(rollBack: boolean): Promise<string>;
 	/** How many async-result messages of the local session of `id` carry `text`, as it holds them now. */
 	noticesWith(id: string, text: string): Promise<number>;
+	/**
+	 * Hold the local session of `id`'s next async-result entry on `held` (a call to main): `before` it reaches the yield
+	 * queue, or `after` the queue injected it, the session settled and its transcript file holds it. Resolves with that
+	 * transcript file, flushed.
+	 */
+	interruptNoticeReceipt(id: string, when: "before" | "after", held: () => Promise<void>): Promise<string>;
 	/** Run a prompt on the local session to completion. */
 	prompt(id: string, text: string): Promise<void>;
 	/** Let gated model calls answer. */
@@ -370,6 +376,33 @@ const probe: AgentsProbe = {
 				message.customType === "async-result" &&
 				JSON.stringify(message).includes(text),
 		).length,
+	interruptNoticeReceipt: async (id, when, held) => {
+		const session = local(id);
+		await session.sessionManager.flush();
+		const file = session.sessionManager.getSessionFile();
+		if (!file) throw new Error("expected a saved worker transcript");
+		const queue = session.yieldQueue;
+		const enqueue = queue.enqueueWithReceipt.bind(queue);
+		Object.defineProperty(queue, "enqueueWithReceipt", {
+			configurable: true,
+			value: async <P>(kind: string, entry: P): Promise<void> => {
+				if (kind !== "async-result") return await enqueue(kind, entry);
+				Reflect.deleteProperty(queue, "enqueueWithReceipt");
+				if (when === "before") await held();
+				await enqueue(kind, entry);
+				if (when === "after") {
+					await session.waitForIdle();
+					const saved = session.messages.some(
+						message => message.role === "custom" && message.customType === "async-result",
+					);
+					if (!saved) throw new Error("the worker holds no async-result message after its receipt");
+					await session.sessionManager.flush();
+					await held();
+				}
+			},
+		});
+		return file;
+	},
 	rewriteInterior: async (id, text) => {
 		const session = local(id);
 		const messages = [...session.messages];
