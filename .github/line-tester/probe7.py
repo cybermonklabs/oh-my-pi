@@ -27,7 +27,7 @@ rows = []
 
 class Model:
     def __init__(self):
-        self.log, self.release, self.mode = [], threading.Event(), "set-up"
+        self.log, self.release, self.mode, self.compact = [], threading.Event(), "set-up", True
         outer = self
 
         class Handler(http.server.BaseHTTPRequestHandler):
@@ -54,7 +54,7 @@ class Model:
                         text = "MAIN-DONE"
                 elif outer.mode == "race":
                     if last["role"] == "tool":
-                        text, tokens = "KEPT-REPLY", 98000
+                        text, tokens = "KEPT-REPLY", 98000 if outer.compact else 3000
                     elif "GO-NOW" in json.dumps(last.get("content")) and "read" in tools:
                         outer.log.append({"at": time.time(), "held": True})
                         outer.release.wait(120)
@@ -110,6 +110,24 @@ def saved(template):
     return template.dir / "saved-home"
 
 
+def ended_away(t, model, offset, released, shown):
+    """The run ended while the subagent's view was open: does the main view say so 20 s later, and does it take a prompt?"""
+    time.sleep(20)
+    status = lambda: [x.strip()[:60] for x in t.screen().splitlines() if "/template/work" in x]
+    first = status()
+    time.sleep(3)
+    second = status()
+    logs = "".join(f.read_text(errors="replace") for f in (t.home / ".omp").rglob("*.log"))
+    answers = [x["answer"] for x in model.log if "answer" in x]
+    t.keys("NEXT-PROMPT", literal=True)
+    t.keys("Enter")
+    time.sleep(10)
+    after = status()
+    return {"offset": offset, "compaction": model.compact, "dividers": t.everything().count("compacted"), "status after 20 s": first, "and 3 s later": second,
+            "still working": any(re.match(r"[\u2801-\u28ff]", x) for x in first + second), "ends in the log": logs.count('"message":"agent_end maintenance routing"'),
+            "answers before": answers, "next prompt reached the model": any("NEXT-PROMPT" in x.get("said", "") for x in model.log), "status after the next prompt": after}
+
+
 def attempt(template, model, offset):
     t = p4.Term(f"race{offset}", {})
     shutil.rmtree(t.home)
@@ -154,6 +172,8 @@ def attempt(template, model, offset):
         released = time.time()
         t.wait("the main session again", lambda: "KEPT-REPLY" in t.everything(), 60, 0.02)
         shown = time.time()
+        if offset < 0:
+            return ended_away(t, model, offset, released, shown)
         time.sleep(4)
         t.quiet()
         text = t.everything()
@@ -209,14 +229,15 @@ def main():
         shutil.copytree(template.home, saved(template), symlinks=True, ignore=shutil.ignore_patterns("*.sock", "run"))
         model.mode = "race"
         tries = []
-        for offset in (-3, 0, 0.05, 0.1, 0.15, 0.2, 0.3, 0.4, 0.5, 0.6, 0.8, 1.0, 1.3, 1.6, 2.0, 3.0):
+        for offset, model.compact in [(o, c) for c in (True, False) for o in (-1, -3, -3, -8)]:
             tries.append(attempt(template, model, offset))
             say("   ", json.dumps(tries[-1]))
             if len(tries) == 2 and all("error" in x for x in tries):
                 break
-        done = [x for x in tries if "error" not in x and x["dividers"]]
-        add("two replies and a compaction around a return to the main session", tries=len(tries), read=len(done),
-            with_a_message_below_the_divider=sum(x["BEHIND below the last divider"] > 0 for x in done), each=tries)
+        add("a run that ends while the subagent's view is open", tries=len(tries), read=sum("error" not in x for x in tries), still_working=sum(bool(x.get("still working")) for x in tries), each=tries)
+        done = []
+        add("(not in this run)", tries=0, read=len(done),
+            with_a_message_below_the_divider=0)
     except Exception as e:
         add("set-up", error=f"UNKNOWN: {type(e).__name__}: {e}"[:1800], log=model.log[-8:])
     (RES / f"probe7-{VARIANT}.json").write_text(json.dumps(rows, indent=1))
