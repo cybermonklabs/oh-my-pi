@@ -33,6 +33,7 @@ import { NO_AUTH_SENTINEL } from "../auth-retry";
 import { renderDemotedThinking } from "../dialect/demotion";
 import * as AIError from "../error";
 import { assertModelCallAllowed } from "../model-call-guard";
+import { decodeJwtPayload } from "../registry/engine/common";
 import { parseToolCallArguments } from "../utils/tool-call-arguments";
 import { waitForRetry } from "../utils/retry-wait";
 import { getEnvApiKey } from "../env-api-key";
@@ -1976,15 +1977,22 @@ const streamAnthropicOnce = (
 			const cachePrefixes =
 				!transport && !threadTurn && !options?.client && !options?.prewarm && providerSessionState?.cachePrefixes;
 			const cacheSessionId = cachePrefixes ? options?.sessionId : undefined;
+			const routeCredential = cacheRouteCredential(apiKey);
 			const cacheRoute = (): string =>
 				Bun.SHA256.hash(
 					JSON.stringify([
 						model.provider,
-						apiKey,
+						routeCredential,
 						options?.credentialId,
 						clientArgs?.sessionId,
 						options?.userProfileId,
-						cacheClientHeaders,
+						// The `Authorization` header repeats the key.
+						routeCredential === apiKey || !cacheClientHeaders
+							? cacheClientHeaders
+							: Object.entries(cacheClientHeaders).map(([name, value]) => [
+									name,
+									value.replaceAll(apiKey, () => routeCredential),
+								]),
 						hasCopilotVisionInput(preparedContext.messages),
 					]),
 					"hex",
@@ -3843,6 +3851,15 @@ type AnthropicCachePrefix = AnthropicCacheBoundary & {
 	startedAt: number;
 	expiresAt: number;
 };
+
+/**
+ * What a request's key adds to its cache route. A signed token counts as the identity it names, so a token renewed
+ * within the cache's hour (a pod's gateway token) keeps the route. Any other key counts as itself.
+ */
+function cacheRouteCredential(apiKey: string): string {
+	const claims = decodeJwtPayload(apiKey);
+	return typeof claims?.sub === "string" ? JSON.stringify([claims.iss, claims.sub, claims.aud]) : apiKey;
+}
 
 function anthropicMessageBlocks(content: MessageParam["content"]): ContentBlockParam[] {
 	return typeof content === "string" ? [{ type: "text", text: content }] : content;

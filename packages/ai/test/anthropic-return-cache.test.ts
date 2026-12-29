@@ -786,6 +786,18 @@ describe("Anthropic cache breakpoints on return", () => {
 		});
 	});
 
+	it.each([
+		{ name: "restores position zero after the gateway's token was renewed", subject: "worker", marks: [0, 22] },
+		{ name: "leaves the tail markers when the gateway's token names another identity", subject: "other", marks: [21, 22] },
+	])("$name", async ({ subject, marks }) => {
+		const fixture = startFixture();
+		const { reply } = await fixture.sendMessages([user(prefix)], { apiKey: identityToken("worker", 1_800_000_000) });
+		const { body } = await fixture.sendMessages(continuedHistory(user(prefix), reply), {
+			apiKey: identityToken(subject, 1_800_002_880),
+		});
+		expectBreakpoints(body, marks);
+	});
+
 	it("keeps the earlier write after a different Messages model writes to its cache", async () => {
 		const fixture = startFixture();
 		const { reply } = await fixture.seed();
@@ -994,6 +1006,13 @@ function continuedHistory(first: Message, reply: AssistantMessage): Message[] {
 	}
 	history.push(user(returnText));
 	return history;
+}
+
+/** A signed token as a cluster gives it to a pod, one hour from `issuedAt` (seconds). */
+function identityToken(subject: string, issuedAt: number): string {
+	const part = (value: object) => Buffer.from(JSON.stringify(value)).toString("base64url");
+	const claims = { iss: "https://cluster.test", sub: subject, aud: ["gateway"], iat: issuedAt, exp: issuedAt + 3600 };
+	return `${part({ alg: "none" })}.${part(claims)}.signature`;
 }
 
 type FixtureUsageDelta = Omit<AnthropicWireUsage, "iterations"> & {
@@ -1246,14 +1265,18 @@ function startFixture(
 		],
 	});
 
-	async function sendMessages(history: Message[], scope?: "session" | "model" | "route" | "credential") {
+	async function sendMessages(
+		history: Message[],
+		scope?: "session" | "model" | "route" | "credential" | { apiKey: string },
+	) {
 		const modelId = scope === "model" ? otherMessagesModelId : messagesModelId;
 		const model = messagesModel(modelId, scope === "route" ? "/mirror" : "");
 		const before = messageBodies.length;
 		const reply = await streamAnthropic(model, context(history), {
 			...options,
 			...(before === 0 ? fixtureOptions?.seedStreamOptions : undefined),
-			apiKey: scope === "credential" ? "sk-other-fixture" : options.apiKey,
+			apiKey:
+				typeof scope === "object" ? scope.apiKey : scope === "credential" ? "sk-other-fixture" : options.apiKey,
 			reasoning: fixtureOptions?.seedReports ? Effort.Medium : undefined,
 			sessionId: scope === "session" ? "other-return-cache-session" : options.sessionId,
 		}).result();
