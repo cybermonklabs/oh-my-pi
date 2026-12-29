@@ -174,6 +174,48 @@ describe("anthropic message threads", () => {
 		expect([...next.betas].sort()).toEqual([...create.betas].sort());
 	});
 
+	it("routes a side request by its parent without consuming the live message thread", async () => {
+		const sent: Array<{ body: MessageCreateParams; session: string | null }> = [];
+		const gateway = Bun.serve({
+			hostname: "127.0.0.1",
+			port: 0,
+			async fetch(request) {
+				sent.push({
+					body: (await request.json()) as MessageCreateParams,
+					session: request.headers.get("x-claude-code-session-id"),
+				});
+				return textResponse(`msg_${sent.length}`, `reply ${sent.length}`);
+			},
+		});
+		const providerSessionState = new Map<string, ProviderSessionState>();
+		const model = { ...MODEL, baseUrl: gateway.url.origin };
+		const messages: Message[] = [{ role: "user", content: "first", timestamp: 1 }];
+		const options = { apiKey: "test-key", sessionId: "parent", providerSessionState, statefulResponses: true };
+		try {
+			const first = await streamAnthropic(model, { messages }, options).result();
+			expect(first.stopReason).toBe("stop");
+			messages.push(first);
+			const side = await streamAnthropic(
+				model,
+				{ messages: [...messages, { role: "user", content: "side question", timestamp: 2 }] },
+				{ ...options, sessionId: "parent:side:1", parentSessionId: "parent" },
+			).result();
+			expect(side.stopReason).toBe("stop");
+			messages.push({ role: "user", content: "continue live", timestamp: 3 });
+			expect((await streamAnthropic(model, { messages }, options).result()).stopReason).toBe("stop");
+
+			expect(sent.map(request => request.body.thread)).toEqual([
+				{ type: "create" },
+				{ type: "create" },
+				{ type: "continue", previous_message_id: "msg_1" },
+			]);
+			expect(userTexts(sent[2].body)).toEqual(["continue live"]);
+			expect(sent.map(request => request.session)).toEqual(["parent", "parent", "parent"]);
+		} finally {
+			await gateway.stop(true);
+		}
+	});
+
 	it("marks a continue's first and newest appended blocks within the thread's breakpoint limit", async () => {
 		// Twelve parallel calls: the stored response plus the results run past the
 		// ~20-block lookback of the newest block's breakpoint.

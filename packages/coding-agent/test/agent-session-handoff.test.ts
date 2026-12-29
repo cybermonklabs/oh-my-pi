@@ -3,6 +3,7 @@ import * as path from "node:path";
 import { Agent, type AgentMessage, type StreamFn } from "@oh-my-pi/pi-agent-core";
 import * as compactionModule from "@oh-my-pi/pi-agent-core/compaction";
 import type { AssistantMessage, Model, ToolCall } from "@oh-my-pi/pi-ai";
+import { streamSimple } from "@oh-my-pi/pi-ai";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
@@ -144,6 +145,66 @@ describe("AgentSession handoff", () => {
 			await tempDir.remove();
 		} catch {}
 		vi.restoreAllMocks();
+	});
+
+	it("routes a real handoff request to the live conversation at an Anthropic gateway", async () => {
+		const requests: Array<{ headers: Headers; userId: string }> = [];
+		const gateway = Bun.serve({
+			hostname: "127.0.0.1",
+			port: 0,
+			async fetch(request) {
+				const body = (await request.json()) as { metadata: { user_id: string } };
+				requests.push({ headers: request.headers, userId: body.metadata.user_id });
+				const text = requests.length === 1 ? "Ready" : "## Goal\nContinue from here";
+				const frames = [
+					{
+						type: "message_start",
+						message: { id: `msg_${requests.length}`, usage: { input_tokens: 16, output_tokens: 0 } },
+					},
+					{ type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
+					{ type: "content_block_delta", index: 0, delta: { type: "text_delta", text } },
+					{ type: "content_block_stop", index: 0 },
+					{ type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 8 } },
+					{ type: "message_stop" },
+				];
+				return new Response(
+					frames.map(frame => `event: ${frame.type}\ndata: ${JSON.stringify(frame)}\n\n`).join(""),
+					{ headers: { "content-type": "text/event-stream" } },
+				);
+			},
+		});
+		try {
+			await session.dispose();
+			sessionManager = SessionManager.create(tempDir.path(), tempDir.path());
+			session = new AgentSession({
+				agent: new Agent({
+					initialState: { model: { ...model, baseUrl: gateway.url.origin }, systemPrompt: ["Test"], tools: [] },
+					convertToLlm: compactionModule.defaultConvertToLlm,
+					streamFn: streamSimple,
+					getApiKey: () => "test-key",
+				}),
+				sessionManager,
+				settings: Settings.isolated({
+					"compaction.enabled": true,
+					"compaction.autoContinue": false,
+					"compaction.asyncEnabled": false,
+					"compaction.keepRecentTokens": 1,
+				}),
+				modelRegistry,
+				obfuscator,
+				sideStreamFn: streamSimple,
+			});
+			await session.prompt("Keep this conversation for the handoff.");
+			await session.handoff();
+
+			expect(requests).toHaveLength(2);
+			const parent = requests[0].headers.get("x-claude-code-session-id");
+			expect(parent).toBe(session.sessionId);
+			expect(requests[1].headers.get("x-claude-code-session-id")).toBe(parent);
+			expect(JSON.parse(requests[1].userId).session_id).toBe(parent);
+		} finally {
+			await gateway.stop(true);
+		}
 	});
 
 	it("commits a handoff document as an in-place compaction", async () => {

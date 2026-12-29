@@ -132,6 +132,7 @@
 
 ### Fixed
 
+- Handoff compaction now keeps the parent conversation's session header on Anthropic gateways so it can reach the same prompt cache.
 - A subagent whose first transcript write to PostgreSQL session storage fails (the server ending the transaction for idleness, SQLSTATE 25P03, or any other error of the store's database or client) now starts and runs, told that its writes failed, instead of ending with only `PostgresError: terminating connection due to idle-in-transaction timeout`; a transaction the server ended for idleness runs once more on a new connection (INFRA-9126)
 - Fixed `omp launch` exiting with an event-loop error while closing an RPC session that ran subagents on worker threads ([#22629](https://github.com/can1357/oh-my-pi/pull/22629) by [@Dangerboi](https://github.com/Dangerboi)).
 - PostgreSQL-backed sessions keep their ID when a write's lease check times out. The next persistence attempt checks ownership again before saving pending entries or edits.
