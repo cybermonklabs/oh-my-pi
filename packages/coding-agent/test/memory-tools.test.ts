@@ -1505,97 +1505,96 @@ describe("Mnemopi backend lifecycle", () => {
 			{ type: "message", message: { role: "user", content: "hello" } },
 			{ type: "message", message: { role: "assistant", content: [{ type: "text", text: "done" }] } },
 		];
+		// The state stays registered, so afterEach disposes it if the row fails before its own dispose.
 		const state = registerMnemopiState(config, { cwd: "/work/project-alpha", entries: () => entries });
 		const ownedDbPaths = getMnemopiScopedDbPaths(config);
 		const sharedDbPath = ownedDbPaths.find(dbPath => dbPath === config.dbPath);
 		const lock = new Database(sharedDbPath!);
-		lock.exec("BEGIN IMMEDIATE");
-		const BUDGET_MS = 50;
-		const retainMemory = state.getScopedRetainTarget().memory;
-		const sharedMemory = state.globalMemory!;
-		expect(sharedMemory).not.toBe(retainMemory);
-		// A lock wait blocks the JS thread for up to its connection's busy timeout, so
-		// that timeout is the bound: read it back from each owned bank before final
-		// retention first touches SQLite, and again as each flush starts. Timing dispose
-		// instead would also time retention's CPU work, which a loaded runner stretches
-		// past any fixed limit.
-		const busyTimeoutMs = new Map<string, number | undefined>();
-		const sample = (memory: typeof retainMemory, point: string): void => {
-			const bank = memory === retainMemory ? "retain" : "shared";
-			busyTimeoutMs.set(
-				`${bank} bank at ${point}`,
-				memory.beam.db.query<{ timeout: number }, []>("PRAGMA busy_timeout").get()?.timeout,
-			);
-		};
-		const retainSession = state.forceRetainCurrentSession.bind(state);
-		vi.spyOn(state, "forceRetainCurrentSession").mockImplementation(options => {
-			sample(retainMemory, "retention");
-			sample(sharedMemory, "retention");
-			return retainSession(options);
-		});
-		const flushRetain = retainMemory.flushExtractions.bind(retainMemory);
-		vi.spyOn(retainMemory, "flushExtractions").mockImplementation(async () => {
-			sample(retainMemory, "flush");
-			await flushRetain();
-		});
-		let sharedWrite: string | undefined;
-		const sharedFlushSpy = vi.spyOn(sharedMemory, "flushExtractions").mockImplementation(async () => {
-			sample(sharedMemory, "flush");
-			const timeoutMs = busyTimeoutMs.get("shared bank at flush");
-			// An unbounded connection would hold the runner for Mnemopi's default 5 s
-			// wait; the read-back above already fails the row.
-			if (timeoutMs === undefined || timeoutMs > BUDGET_MS) {
-				sharedWrite = `not attempted: busy_timeout ${timeoutMs}`;
-				return;
-			}
-			// Model a pending extraction/embedding commit. An idle shared bank performs
-			// no SQLite work during flush, so merely locking it would not exercise its
-			// connection's busy timeout.
-			try {
-				sharedMemory.beam.db.exec("PRAGMA user_version=7351");
-				sharedWrite = "committed";
-			} catch (error) {
-				const code = error && typeof error === "object" && "code" in error ? error.code : undefined;
-				sharedWrite = String(code ?? error);
-				throw error;
-			}
-		});
-		const closed = [retainMemory, sharedMemory].map(memory => {
-			const close = memory.close.bind(memory);
-			const done = Promise.withResolvers<void>();
-			vi.spyOn(memory, "close").mockImplementation(() => {
+		try {
+			lock.exec("BEGIN IMMEDIATE");
+			const BUDGET_MS = 50;
+			const retainMemory = state.getScopedRetainTarget().memory;
+			const sharedMemory = state.globalMemory!;
+			expect(sharedMemory).not.toBe(retainMemory);
+			// A lock wait blocks the JS thread for up to its connection's busy timeout, so
+			// that timeout is the bound: read it back from each owned bank before final
+			// retention first touches SQLite, and again as each flush starts. Timing dispose
+			// instead would also time retention's CPU work, which a loaded runner stretches
+			// past any fixed limit.
+			const busyTimeoutMs = new Map<string, number | undefined>();
+			const sample = (memory: typeof retainMemory, point: string): void => {
+				const bank = memory === retainMemory ? "retain" : "shared";
+				busyTimeoutMs.set(
+					`${bank} bank at ${point}`,
+					memory.beam.db.query<{ timeout: number }, []>("PRAGMA busy_timeout").get()?.timeout,
+				);
+			};
+			const retainSession = state.forceRetainCurrentSession.bind(state);
+			vi.spyOn(state, "forceRetainCurrentSession").mockImplementation(options => {
+				sample(retainMemory, "retention");
+				sample(sharedMemory, "retention");
+				return retainSession(options);
+			});
+			const flushRetain = retainMemory.flushExtractions.bind(retainMemory);
+			vi.spyOn(retainMemory, "flushExtractions").mockImplementation(async () => {
+				sample(retainMemory, "flush");
+				await flushRetain();
+			});
+			let sharedWrite: string | undefined;
+			const sharedFlushSpy = vi.spyOn(sharedMemory, "flushExtractions").mockImplementation(async () => {
+				sample(sharedMemory, "flush");
+				const timeoutMs = busyTimeoutMs.get("shared bank at flush");
+				// An unbounded connection would hold the runner for Mnemopi's default 5 s
+				// wait; the read-back check below already fails the row.
+				if (timeoutMs === undefined || timeoutMs > BUDGET_MS) {
+					sharedWrite = `not attempted: busy_timeout ${timeoutMs}`;
+					return;
+				}
+				// Model a pending extraction/embedding commit. An idle shared bank performs
+				// no SQLite work during flush, so merely locking it would not exercise its
+				// connection's busy timeout.
 				try {
-					close();
-				} finally {
-					done.resolve();
+					sharedMemory.beam.db.exec("PRAGMA user_version=7351");
+					sharedWrite = "committed";
+				} catch (error) {
+					const code = error && typeof error === "object" && "code" in error ? error.code : undefined;
+					sharedWrite = String(code ?? error);
+					throw error;
 				}
 			});
-			return done.promise;
-		});
+			const closed = [retainMemory, sharedMemory].map(memory => {
+				const close = memory.close.bind(memory);
+				const done = Promise.withResolvers<void>();
+				vi.spyOn(memory, "close").mockImplementation(() => {
+					try {
+						close();
+					} finally {
+						done.resolve();
+					}
+				});
+				return done.promise;
+			});
 
-		try {
 			await state.dispose({ timeoutMs: BUDGET_MS });
+			registeredMnemopiState = undefined;
 			// When the budget expires mid-consolidate, dispose detaches the pass (#3641)
 			// and closes the banks once it settles, so on a slow runner the shared flush
 			// runs after dispose returns. Hold the lock until the banks close, so that
 			// write meets it on every runner.
 			await Promise.all(closed);
+
+			expect(sharedFlushSpy).toHaveBeenCalledTimes(1);
+			expect(sharedWrite).toBe("SQLITE_BUSY");
+			expect(Object.fromEntries(busyTimeoutMs)).toEqual({
+				"retain bank at retention": BUDGET_MS,
+				"shared bank at retention": BUDGET_MS,
+				"retain bank at flush": BUDGET_MS,
+				"shared bank at flush": BUDGET_MS,
+			});
 		} finally {
-			lock.exec("ROLLBACK");
+			if (lock.inTransaction) lock.exec("ROLLBACK");
 			lock.close();
-			registeredMnemopiState = undefined;
 		}
-		expect(sharedFlushSpy).toHaveBeenCalledTimes(1);
-		expect(sharedWrite).toBe("SQLITE_BUSY");
-		expect([...busyTimeoutMs.keys()].sort()).toEqual([
-			"retain bank at flush",
-			"retain bank at retention",
-			"shared bank at flush",
-			"shared bank at retention",
-		]);
-		expect([...busyTimeoutMs].filter(([, timeoutMs]) => timeoutMs === undefined || timeoutMs > BUDGET_MS)).toEqual(
-			[],
-		);
 	});
 
 	it.each([{ retain: false }])("unbounded dispose drains and closes without sleeping (options: %j)", async options => {
