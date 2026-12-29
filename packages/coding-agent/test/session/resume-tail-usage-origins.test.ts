@@ -42,10 +42,10 @@ import { parseJsonlLenient, TempDir } from "@oh-my-pi/pi-utils";
 import { installMemoryTranscript, MEMORY_STORES, memoryWindowStore } from "../helpers/memory-window-store";
 import { recordTail } from "./reducer-readers";
 import { openFullReference } from "./resume-tail-fixture";
-import { readFromCutInThisFile } from "../helpers/read-from-cut";
+import { countSuffixReads, readFromCutInThisCase } from "../helpers/read-from-cut";
 
-// These tests exercise opens that read a session from its newest compaction's cut, off in production (INFRA-9191).
-readFromCutInThisFile();
+// Cases here that open a session from its newest compaction's cut, the open INFRA-9191 turned off in production, turn
+// it on for themselves (`using _cut = readFromCutInThisCase();`). A case without that line runs as production does.
 
 /** Entries that precede every cut: a resume reads a session of 1 MiB or more from its newest cut on. */
 const PADDING = "test.usage-origins-padding";
@@ -532,6 +532,7 @@ for (const kind of STORES) {
 	describe.skipIf(!available && !requireAllStores)(`${kind.kind}: usage totals after a partial resume`, () => {
 		for (const [name, session] of SESSIONS) {
 			it(`equal a full open's for ${name}`, async () => {
+				using _cut = readFromCutInThisCase();
 				const data = await session();
 				const { opened, full } = await openBoth(data, kind);
 				expect(opened.isHistoryLoaded()).toBe(false);
@@ -556,11 +557,18 @@ for (const kind of STORES) {
 		}
 
 		it("refuse a version 2 record by its version alone: the session opens whole, with the same totals", async () => {
+			// The subject is the read from the cut refusing a record at open: it reads its windows back from the end,
+			// meets a version 2 record there and reads the session whole (INFRA-9191 review).
+			using _cut = readFromCutInThisCase();
+			using suffix = countSuffixReads();
 			const data = await SESSIONS[1]![1]();
 			const text = new TextDecoder().decode(data.bytes);
 			const older = text.replace('"resume":{"version":3,', '"resume":{"version":2,');
 			expect(older).not.toBe(text);
+			const before = suffix.count;
 			const { opened, full } = await openBoth(data, kind, new TextEncoder().encode(older));
+			// The open that may read from the cut read its windows first; the full reference read none.
+			expect(suffix.count - before).toBeGreaterThan(0);
 			expect(opened.isHistoryLoaded()).toBe(true);
 			expect(opened.getUsageStatistics()).toEqual(full.getUsageStatistics());
 			expect(opened.getUsageStatistics().cost).toBe(data.cost);

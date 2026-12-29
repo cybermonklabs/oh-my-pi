@@ -10,10 +10,7 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import { localSession } from "../helpers/local-session";
 import { user } from "../session/resume-tail-fixture";
 import { openReviveEnv, type ReviveEnv, taskSpawn, WAKE_BODY } from "./revive-harness";
-import { readFromCutInThisFile } from "../helpers/read-from-cut";
-
-// These tests exercise opens that read a session from its newest compaction's cut, off in production (INFRA-9191).
-readFromCutInThisFile();
+import { readFromCutInThisCase } from "../helpers/read-from-cut";
 
 function wake(id: string) {
 	return IrcBus.global().send({ from: MAIN_AGENT_ID, to: id, body: WAKE_BODY });
@@ -35,6 +32,9 @@ describe("a subagent whose transcript of a MiB or more ends in a compaction with
 	}, 30_000);
 
 	it("revives warm, then cold, from the transcript reopened at the cut", async () => {
+		// Pinned (INFRA-9191): the subject is a revive of a transcript read from its newest compaction's cut, which no
+		// open makes in production; the entries before the cut are unread, and the revive must not ask for them.
+		using _cut = readFromCutInThisCase();
 		if (!env) throw new Error("The test process did not start");
 		const root = env.createLiveParent();
 		env.installColdReviver(root);

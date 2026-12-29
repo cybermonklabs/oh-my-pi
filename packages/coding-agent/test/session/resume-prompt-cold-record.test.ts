@@ -73,10 +73,11 @@ import {
 	user,
 	withoutResumeRecords,
 } from "./resume-tail-fixture";
-import { readFromCutInThisFile } from "../helpers/read-from-cut";
+import { countSuffixReads, readFromCutInThisCase } from "../helpers/read-from-cut";
 
-// These tests exercise opens that read a session from its newest compaction's cut, off in production (INFRA-9191).
-readFromCutInThisFile();
+// Most cases here open a session from its newest compaction's cut, the open INFRA-9191 turned off in production, and
+// measure what that open reads, restores and sends against a full open's: each of them turns the cut open on for itself
+// (`using _cut = readFromCutInThisCase();`). A case without that line runs as production does, every open whole.
 
 const ROLE = "You review the parser changes of this repository.";
 const BODY = "x".repeat(4096);
@@ -451,6 +452,7 @@ afterEach(() => {
 
 describe("stored prompts after a resume-record partial open", () => {
 	it("releases decoded record blocks and blocks whose loaded source later goes cold, without reading cold records to find a digest", async () => {
+		using _cut = readFromCutInThisCase();
 		using dir = TempDir.createSync("@omp-resume-prompt-cold-");
 		const fixture = await seedPrompt(dir, false);
 		const before = SessionManager.transcriptLoads.partial;
@@ -499,6 +501,7 @@ describe("stored prompts after a resume-record partial open", () => {
 	}, 60_000);
 
 	it("restores the sole pre-cut prompt lazily by range without loading history, and sends its original bytes", async () => {
+		using _cut = readFromCutInThisCase();
 		using dir = TempDir.createSync("@omp-resume-prompt-fence-");
 		const fixture = await seedPrompt(dir, true);
 		const before = SessionManager.transcriptLoads.partial;
@@ -531,6 +534,7 @@ describe("stored prompts after a resume-record partial open", () => {
 
 	for (const [damage, damaged] of Object.entries(DAMAGED_PROMPT_RANGES)) {
 		it(`uses one recorded integrity fallback for ${damage}, and sends a real full open's prompt`, async () => {
+			using _cut = readFromCutInThisCase();
 			using dir = TempDir.createSync("@omp-resume-prompt-damaged-");
 			const fixture = await seedPrompt(dir, false);
 			const storage = new FileSessionStorage();
@@ -578,6 +582,7 @@ describe("stored prompts after a resume-record partial open", () => {
 describe("prompt records after a resume-record partial open", () => {
 	for (const { name, shape, recorded, other } of NEWEST_PROMPTS) {
 		it(`${name}: the partial open reads no history, and its first request equals a full open's`, async () => {
+			using _cut = readFromCutInThisCase();
 			using dir = TempDir.createSync("@omp-resume-prompt-preload-");
 			const seed = await seedPrompts(dir, shape);
 			expect(seed.answers.recorded).toBe(recorded);
@@ -610,6 +615,7 @@ describe("prompt records after a resume-record partial open", () => {
 	}
 
 	it("an older stored prompt resumed under a non-restoring model adds no startup read, and the first request equals a full open's", async () => {
+		using _cut = readFromCutInThisCase();
 		using dir = TempDir.createSync("@omp-resume-prompt-skip-");
 		const seed = await seedPrompts(dir, {
 			model: BOUND_MODEL,
@@ -643,6 +649,7 @@ describe("prompt records after a resume-record partial open", () => {
 	}, 120_000);
 
 	it("a switch from a partial open under a model that binds no prompt to one that binds it reads no history, and sends and stores the prompt a full open's switch does", async () => {
+		using _cut = readFromCutInThisCase();
 		using dir = TempDir.createSync("@omp-resume-prompt-switch-");
 		const seed = await seedPrompts(dir, NEWEST_PROMPTS[0].shape);
 		expect(seed.answers.recorded).toBe("none");
@@ -689,6 +696,7 @@ describe("prompt records after a resume-record partial open", () => {
 	}, 120_000);
 
 	it("a tool-set change after a partial open under a model that binds no prompt commits its rebuilt prompt without reading the history, and the next request equals a full open's", async () => {
+		using _cut = readFromCutInThisCase();
 		using dir = TempDir.createSync("@omp-resume-prompt-tools-");
 		const seed = await seedPrompts(dir, NEWEST_PROMPTS[0].shape);
 		expect(seed.answers.other).toBe("range");
@@ -719,6 +727,7 @@ describe("prompt records after a resume-record partial open", () => {
 	}, 120_000);
 
 	it("changed operator inputs send and store the new prompt without loading history, as after a full open", async () => {
+		using _cut = readFromCutInThisCase();
 		using dir = TempDir.createSync("@omp-resume-prompt-changed-");
 		const seed = await seedPrompts(dir, NEWEST_PROMPTS[1].shape);
 		expect(seed.answers.recorded).toBe("range");
@@ -772,6 +781,7 @@ describe("prompt records after a resume-record partial open", () => {
 	}, 120_000);
 
 	it("returns to an older pre-cut prompt by range, stores no redundant prompt and matches a full open", async () => {
+		using _cut = readFromCutInThisCase();
 		using dir = TempDir.createSync("@omp-resume-prompt-dropped-");
 		const seed = await seedPrompts(dir, { model: BOUND_MODEL, before: 0, after: 3, replyAfterCut: false });
 		expect(seed.answers.own).toBe("range");
@@ -823,6 +833,8 @@ for (const backend of MEMORY_STORES.filter(store => store.kind !== "redis" && st
 		it.skipIf(backend.kind !== "file" && backend.kind !== "sqlite" && !backend.url && !requireAllStores)(
 			`${backend.kind} (loaded=${loaded}): a warmed append-only prompt scan's blocks leave memory once a compaction makes its record cold, with nothing reading the scan`,
 			async () => {
+				// With history loaded this is the session every production open gives: only the unloaded arm reads the cut.
+				using _cut = loaded ? undefined : readFromCutInThisCase();
 				using dir = TempDir.createSync("@omp-append-only-prompt-cold-");
 				const fixture = await seedPrompt(dir, false);
 				const store = await memoryWindowStore(backend.kind, backend.url);
@@ -877,6 +889,8 @@ for (const backend of MEMORY_STORES.filter(store => store.kind !== "redis" && st
 		it.skipIf(backend.kind !== "file" && backend.kind !== "sqlite" && !backend.url && !requireAllStores)(
 			`${backend.kind} (loaded=${loaded}): a warmed append-only prompt scan's blocks leave memory once a tree move makes its record cold, with nothing reading the scan`,
 			async () => {
+				// With history loaded this is the session every production open gives: only the unloaded arm reads the cut.
+				using _cut = loaded ? undefined : readFromCutInThisCase();
 				using dir = TempDir.createSync("@omp-append-only-prompt-moved-");
 				const fixture = await seedPrompt(dir, false);
 				const store = await memoryWindowStore(backend.kind, backend.url);
@@ -1010,6 +1024,7 @@ for (const backend of MEMORY_STORES.filter(({ kind }) => kind === "sqlite" || ki
 	it.skipIf(backend.kind !== "sqlite" && !backend.url && !requireAllStores)(
 		`${backend.kind}: releases decoded record blocks and blocks whose loaded source later goes cold, without reading cold records to find a digest`,
 		async () => {
+			using _cut = readFromCutInThisCase();
 			using dir = TempDir.createSync("@omp-resume-prompt-cold-");
 			const fixture = await seedPrompt(dir, false);
 			const store = await memoryWindowStore(backend.kind, backend.url);
@@ -1069,6 +1084,7 @@ for (const backend of MEMORY_STORES.filter(({ kind }) => kind === "sqlite" || ki
 		it.skipIf(backend.kind !== "sqlite" && !backend.url && !requireAllStores)(
 			`${backend.kind}: uses one recorded integrity fallback for ${damage}, and sends a real full open's prompt`,
 			async () => {
+				using _cut = readFromCutInThisCase();
 				using dir = TempDir.createSync("@omp-resume-prompt-damaged-");
 				const fixture = await seedPrompt(dir, false);
 				const store = await memoryWindowStore(backend.kind, backend.url);
@@ -1124,6 +1140,7 @@ for (const backend of MEMORY_STORES.filter(({ kind }) => kind === "sqlite" || ki
 	it.skipIf(backend.kind !== "sqlite" && !backend.url && !requireAllStores)(
 		`${backend.kind}: returns to an older pre-cut prompt by range, stores no redundant prompt and matches a full open`,
 		async () => {
+			using _cut = readFromCutInThisCase();
 			using dir = TempDir.createSync("@omp-resume-prompt-dropped-");
 			const seed = await seedPrompts(dir, { model: BOUND_MODEL, before: 0, after: 3, replyAfterCut: false });
 			expect(seed.answers.own).toBe("range");
@@ -1288,6 +1305,7 @@ async function seedHeldChange(dir: TempDir, inputs: Partial<CreateAgentSessionOp
 
 describe("the holds a kept prompt's change goes on from after a resume-record partial open", () => {
 	it("a third process keeps the stored prompt the second held a told change on, reads no history, tells the change no second time, and sends a full open's request", async () => {
+		using _cut = readFromCutInThisCase();
 		using dir = TempDir.createSync("@omp-resume-prompt-continued-");
 		const seed = await seedHeldChange(dir);
 		const bytes = await Bun.file(seed.file).bytes();
@@ -1366,6 +1384,7 @@ for (const backend of MEMORY_STORES.filter(store => store.kind !== "redis")) {
 		() => {
 			for (const firstBoundary of ["first request", "state response"] as const) {
 				it(`c-resume-reads stored prompt: hooks read one exact line before ${firstBoundary}, then reuse it`, async () => {
+					using _cut = readFromCutInThisCase();
 					using dir = TempDir.createSync("@omp-prompt-range-phases-");
 					await Bun.write(
 						dir.join("range-skills/check/SKILL.md"),
@@ -1519,6 +1538,10 @@ for (const backend of MEMORY_STORES.filter(store => store.kind !== "redis")) {
 }
 
 it("rejects legacy copied-body prompt state and opens the real complete transcript", async () => {
+	// The subject is the read from the cut refusing a record at open: it reads its windows back from the end, meets
+	// the legacy copied body in the record there and reads the real complete transcript (INFRA-9191 review).
+	using _cut = readFromCutInThisCase();
+	using suffix = countSuffixReads();
 	using dir = TempDir.createSync("@omp-prompt-range-old-state-");
 	const fixture = await seedPrompt(dir, false);
 	await rewriteCompaction(fixture.file, fixture.compaction, compaction => {
@@ -1529,6 +1552,7 @@ it("rejects legacy copied-body prompt state and opens the real complete transcri
 	});
 	const storage = new FileSessionStorage();
 	const ranges = vi.spyOn(storage, "readBytesRange");
+	const before = suffix.count;
 	const opened = await openAgentSession(
 		fixture.file,
 		dir.path(),
@@ -1537,6 +1561,8 @@ it("rejects legacy copied-body prompt state and opens the real complete transcri
 		cachedAnswer,
 	);
 	try {
+		// The open read its windows back from the end before refusing the record and reading the session whole.
+		expect(suffix.count - before).toBeGreaterThan(0);
 		expect(opened.manager.isHistoryLoaded()).toBe(true);
 		await opened.session.prompt("resume from the incompatible state");
 		expect(withoutCacheControl(opened.requests[0]?.system)).toBe(fixture.system);
@@ -1601,6 +1627,7 @@ for (const backend of MEMORY_STORES.filter(store => store.kind !== "redis")) {
 	it.skipIf(backend.kind !== "file" && backend.kind !== "sqlite" && !backend.url && !requireAllStores)(
 		`${backend.kind}: initial A then post-apply B uses B's recorded roster, devices and skills and reads B's exact range once`,
 		async () => {
+			using _cut = readFromCutInThisCase();
 			using dir = TempDir.createSync("@omp-prompt-range-distinct-");
 			const undo = deterministic();
 			const fixture = await seedPromptPair(dir);
@@ -1691,6 +1718,7 @@ for (const backend of MEMORY_STORES.filter(store => store.kind !== "redis")) {
 }
 
 it("uses the open-time hold decision when a state response first applies the prompt six minutes later", async () => {
+	using _cut = readFromCutInThisCase();
 	using dir = TempDir.createSync("@omp-prompt-range-open-clock-");
 	const fixture = await seedHeldChange(dir);
 	const undo = deterministic(REOPEN_IDS);
@@ -1726,6 +1754,7 @@ it("uses the open-time hold decision when a state response first applies the pro
 }, 120_000);
 
 it("applies after beginDispose and persists the same parked prompt and live build as a real full open", async () => {
+	using _cut = readFromCutInThisCase();
 	using dir = TempDir.createSync("@omp-prompt-range-dispose-");
 	const fixture = await seedPrompt(dir, false);
 	const writer = await SessionManager.open(fixture.file, dir.path(), new FileSessionStorage(), {
@@ -1775,6 +1804,7 @@ it("applies after beginDispose and persists the same parked prompt and live buil
 }, 120_000);
 
 it("awaits and labels a settings-change body read, then sends a full open's prompt after the setting is set back", async () => {
+	using _cut = readFromCutInThisCase();
 	using dir = TempDir.createSync("@omp-prompt-range-settings-");
 	const fixture = await seedHeldChange(dir);
 	const bytes = await Bun.file(fixture.file).bytes();
@@ -1881,6 +1911,7 @@ function declareStartupPromptReader(pi: ExtensionAPI): void {
 }
 
 it("file: a stored-prompt I/O failure prevents startup hooks, then retry delivers the restored prompt once", async () => {
+	using _cut = readFromCutInThisCase();
 	using dir = TempDir.createSync("@omp-startup-prompt-retry-");
 	const reset = deterministic();
 	let opened: OpenedSession | undefined;
@@ -2070,6 +2101,7 @@ async function bufferedStartupPromptAnswers(
 
 for (const eventType of ["credential_disabled", "mcp_notification"] as const) {
 	it(`file: buffered ${eventType} sees a full open's restored prompt and populated usage before its first await, in order with one exact range`, async () => {
+		using _cut = readFromCutInThisCase();
 		using dir = TempDir.createSync("@omp-buffered-startup-prompt-");
 		const reset = deterministic();
 		let fixture: { file: string; digest: string };
@@ -2317,6 +2349,7 @@ for (const backend of MEMORY_STORES.filter(({ kind }) => kind === "file" || kind
 		it.skipIf(backend.kind !== "file" && backend.kind !== "sqlite" && !backend.url && !requireAllStores)(
 			`${backend.kind}: ${scenario.name}`,
 			async () => {
+				using _cut = readFromCutInThisCase();
 				using dir = TempDir.createSync("@omp-startup-prompt-");
 				let fixture: StartupPromptFixture;
 				if (scenario.kind === "held-settings") {
@@ -2445,6 +2478,7 @@ for (const backend of MEMORY_STORES.filter(({ kind }) => kind === "file" || kind
 	it.skipIf(backend.kind !== "file" && backend.kind !== "sqlite" && !backend.url && !requireAllStores)(
 		`${backend.kind}: concurrent get_state calls without startup hooks share one pending stored-prompt range read`,
 		async () => {
+			using _cut = readFromCutInThisCase();
 			using dir = TempDir.createSync("@omp-prompt-state-dedup-");
 			const seed = await seedPrompt(dir, false);
 			const store = await memoryWindowStore(backend.kind, backend.url);
@@ -2721,6 +2755,7 @@ for (const backend of MEMORY_STORES.filter(({ kind }) => kind === "file" || kind
 		() => {
 			for (const scenario of ["trimmed", "append", "kept", "read-failure"] as const) {
 				it(`${scenario}: startup hooks and the complete first request match the real open-time full open, without retaining history or re-reading`, async () => {
+					using _cut = readFromCutInThisCase();
 					using dir = TempDir.createSync("@omp-frozen-recall-prompt-");
 					const reset = deterministic();
 					let fixture: RecallPromptFixture;
@@ -2934,6 +2969,7 @@ for (const backend of MEMORY_STORES.filter(({ kind }) => kind === "file" || kind
 		() => {
 			for (const change of ["none", "body-update", "whole-rewrite"] as const) {
 				it(`${change}: benign materialization and SDK body edits preserve the open-time decision; a rewritten prefix declines once`, async () => {
+					using _cut = readFromCutInThisCase();
 					using dir = TempDir.createSync("@omp-legacy-frozen-recall-");
 					const reset = deterministic();
 					let fixture: RecallPromptFixture;
@@ -3234,6 +3270,7 @@ for (const backend of MEMORY_STORES.filter(({ kind }) => kind === "file" || kind
 		() => {
 			for (const kind of UNUSED_PROMPT_KINDS) {
 				it(`${kind}: a pending restore keeps no copy of another build's unused prompt body once its entry goes cold, and the first request equals a full open's`, async () => {
+					using _cut = readFromCutInThisCase();
 					using dir = TempDir.createSync("@omp-frozen-recall-unused-");
 					const seeded = deterministic();
 					let fixture: Pick<RecallPromptFixture, "file" | "bytes" | "system">;
@@ -3296,6 +3333,7 @@ for (const backend of MEMORY_STORES.filter(({ kind }) => kind === "file" || kind
 			}
 
 			it("the frozen recall fold over a capture without unused prompt bodies answers as over the whole capture and as a full open, and the live entries keep every body", async () => {
+				using _cut = readFromCutInThisCase();
 				using dir = TempDir.createSync("@omp-frozen-recall-parity-");
 				const seeded = deterministic();
 				let fixture: RecallPromptFixture;
