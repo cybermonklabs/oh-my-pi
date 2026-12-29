@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, setSystemTime, test, vi } from
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { scheduler } from "node:timers/promises";
 import {
 	type Api,
 	type AssistantMessageEventStream,
@@ -109,6 +110,35 @@ describe("ModelRegistry runtime provider registration", () => {
 			await Promise.resolve();
 		}
 		throw new Error(errorMessage);
+	}
+
+	// `fetchWithRetry` (packages/utils/src/fetch-retry.ts) sends a 599 again after each of these waits:
+	// an OpenAI-wire request goes out six times, a Bedrock request five.
+	const openAIResendWaits = [500, 1_000, 2_000, 4_000, 8_000];
+	const bedrockResendWaits = [500, 1_000, 2_000, 4_000];
+	// openai-completions sends the whole request once more, 0.5 s after the first one fails (its
+	// replay-safe retry of a provider error), and `fetchWithRetry` sends each one six times.
+	const completionsResendWaits = [...openAIResendWaits, 500, ...openAIResendWaits];
+
+	/**
+	 * Runs `send` with each retry wait it asks for answered at once, and returns those waits in order.
+	 * Both retry layers wait through `scheduler.wait`: `fetchWithRetry` before it sends a 599 again,
+	 * and a provider's replay-safe retry before it sends the whole request again. Slept, those waits
+	 * took a case 7.5 to 31.5 s, past a test's deadline. A case asserts the exact waits, so a wait
+	 * that stops going through `scheduler.wait`, and would be slept, fails it.
+	 */
+	async function withoutRetryWaits(send: () => Promise<unknown>): Promise<number[]> {
+		const waits: number[] = [];
+		const wait = vi.spyOn(scheduler, "wait").mockImplementation(async (delayMs, options) => {
+			options?.signal?.throwIfAborted();
+			waits.push(delayMs);
+		});
+		try {
+			await send();
+		} finally {
+			wait.mockRestore();
+		}
+		return waits;
 	}
 
 	async function expectModelTransportAcrossRefresh(
@@ -251,6 +281,7 @@ describe("ModelRegistry runtime provider registration", () => {
 			api: "openai-completions" as const,
 			env: ["MOONSHOT_BASE_URL", "https://api.moonshot.cn/v1"] as const,
 			url: "https://api.moonshot.cn/v1/chat/completions",
+			waits: completionsResendWaits,
 		},
 		{
 			name: "xAI's XAI_BASE_URL",
@@ -258,10 +289,11 @@ describe("ModelRegistry runtime provider registration", () => {
 			api: "openai-responses" as const,
 			env: ["XAI_BASE_URL", "https://xai-proxy.example/v1"] as const,
 			url: "https://xai-proxy.example/v1/responses",
+			waits: openAIResendWaits,
 		},
 	])(
 		"a rootless row under a provider whose root comes from $name reaches that root",
-		async ({ provider, api, env, url }) => {
+		async ({ provider, api, env, url, waits }) => {
 			// These roots are resolved per provider in the request setup, so only the request knows them.
 			const [name, value] = env;
 			const previous = Bun.env[name];
@@ -279,14 +311,20 @@ describe("ModelRegistry runtime provider registration", () => {
 					urls.push(input instanceof Request ? input.url : String(input));
 					return new Response("{}", { status: 599 });
 				}) as typeof globalThis.fetch;
-				if (model) {
-					await stream(
-						model,
-						{ messages: [{ role: "user", content: "hi", timestamp: 0 }] },
-						{ apiKey: "RUNTIME_KEY", fetch },
-					).result();
-				}
-				expect({ offered: model !== undefined, first: urls[0] }).toEqual({ offered: true, first: url });
+				const asked = model
+					? await withoutRetryWaits(() =>
+							stream(
+								model,
+								{ messages: [{ role: "user", content: "hi", timestamp: 0 }] },
+								{ apiKey: "RUNTIME_KEY", fetch },
+							).result(),
+						)
+					: [];
+				expect({ offered: model !== undefined, first: urls[0], waits: asked }).toEqual({
+					offered: true,
+					first: url,
+					waits,
+				});
 			} finally {
 				if (previous === undefined) delete Bun.env[name];
 				else Bun.env[name] = previous;
@@ -341,16 +379,19 @@ describe("ModelRegistry runtime provider registration", () => {
 			urls.push(input instanceof Request ? input.url : String(input));
 			return new Response("{}", { status: 599 });
 		}) as typeof globalThis.fetch;
-		if (model) {
-			await stream(
-				model,
-				{ messages: [{ role: "user", content: "hi", timestamp: 0 }] },
-				{ apiKey: "RUNTIME_KEY", fetch },
-			).result();
-		}
-		expect({ root: model?.baseUrl, first: urls[0] }).toEqual({
+		const waits = model
+			? await withoutRetryWaits(() =>
+					stream(
+						model,
+						{ messages: [{ role: "user", content: "hi", timestamp: 0 }] },
+						{ apiKey: "RUNTIME_KEY", fetch },
+					).result(),
+				)
+			: [];
+		expect({ root: model?.baseUrl, first: urls[0], waits }).toEqual({
 			root: relay,
 			first: `${relay}/chat/completions`,
+			waits: completionsResendWaits,
 		});
 	});
 
@@ -526,13 +567,15 @@ describe("ModelRegistry runtime provider registration", () => {
 				urls.push(input instanceof Request ? input.url : String(input));
 				return new Response("{}", { status: 599 });
 			}) as typeof globalThis.fetch;
-			const options = { apiKey: "probe-key", fetch, region: "us-east-1", maxRetries: 0 };
-			await stream(model, { messages: [{ role: "user", content: "hi", timestamp: 0 }] }, options).result();
-			return { root: model.baseUrl, host: urls[0] && new URL(urls[0]).host };
+			const options = { apiKey: "probe-key", fetch, region: "us-east-1" };
+			const waits = await withoutRetryWaits(() =>
+				stream(model, { messages: [{ role: "user", content: "hi", timestamp: 0 }] }, options).result(),
+			);
+			return { root: model.baseUrl, host: urls[0] && new URL(urls[0]).host, waits };
 		};
 		expect({ gemini: await sentTo("gemini-probe"), bedrock: await sentTo("bedrock-probe") }).toEqual({
-			gemini: { root: "", host: "generativelanguage.googleapis.com" },
-			bedrock: { root: "", host: "bedrock-runtime.us-east-1.amazonaws.com" },
+			gemini: { root: "", host: "generativelanguage.googleapis.com", waits: [] },
+			bedrock: { root: "", host: "bedrock-runtime.us-east-1.amazonaws.com", waits: bedrockResendWaits },
 		});
 	});
 
