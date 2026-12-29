@@ -779,13 +779,27 @@ export const cfgFetchGithubCredentialCommand = register({
 		label: "GitHub API Credential Command",
 		editor: "json",
 		description:
-			'Command that answers a git credential request for a GitHub owner ("get"; protocol, host and path on stdin) with a password=<token> line. URL reads of api.github.com send that token when GH_TOKEN and GITHUB_TOKEN are unset. A JSON list of the program and its arguments, e.g. ["gh-app-token", "agent"]. Ignored in project settings.',
+			'Command that answers a git credential request for a GitHub owner ("get"; protocol, host and path on stdin) with a password=<token> line. URL reads of api.github.com send that token when GH_TOKEN and GITHUB_TOKEN are unset. A JSON list of the program and its arguments, e.g. ["gh", "auth", "git-credential"]. Ignored in project settings.',
 	},
 	validate: raw => {
 		if (raw === undefined) return;
 		if (!Array.isArray(raw) || raw.some(entry => typeof entry !== "string" || entry.length === 0)) {
 			throw new Error("fetch.githubCredentialCommand must be a list of the program and its arguments");
 		}
+	},
+});
+
+// Read from user, `--config` and runtime settings only (`grantAuthority`): a project cannot pick where records go.
+export const cfgFetchGithubCallLogDir = register({
+	id: "fetch.githubCallLogDir",
+	type: "string",
+	default: undefined,
+	ui: {
+		tab: "tools",
+		group: "GitHub",
+		label: "GitHub API Call Log",
+		description:
+			"Absolute directory where each URL read of api.github.com that sends a token appends one JSON line (time, path without the query, owner, token kind, HTTP status; never the token) to <UTC day>/<host>.jsonl. OMP_GITHUB_CALL_LOG_DIR overrides it. Unset: no log. Ignored in project settings.",
 	},
 });
 

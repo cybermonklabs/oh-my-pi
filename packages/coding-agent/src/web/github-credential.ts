@@ -13,7 +13,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { $env, filterChildShellEnv, logger } from "@oh-my-pi/pi-utils";
 import { effectsSettings } from "../config/registry";
-import { cfgFetchGithubCredentialCommand } from "../tools/settings";
+import { cfgFetchGithubCallLogDir, cfgFetchGithubCredentialCommand } from "../tools/settings";
 
 const GITHUB_API_ORIGIN = "https://api.github.com";
 /** How long a token from the command is reused; the command is asked for one with twice that left. */
@@ -152,13 +152,15 @@ async function askCommand(owner: string): Promise<GithubToken | undefined> {
 }
 
 /**
- * Appends one JSON line for an authenticated read to `$KNIVES_GH_CALL_LOG_DIR/<UTC day>/<host>.jsonl`
- * when that variable names an absolute directory, in the fields `knives gh` writes for its calls.
- * Holds no token and no query string. A record that cannot be written is dropped.
+ * Appends one JSON line for an authenticated read to `<dir>/<UTC day>/<host>.jsonl`, where `<dir>` is
+ * `OMP_GITHUB_CALL_LOG_DIR`, else the user setting `fetch.githubCallLogDir`, when it is an absolute
+ * directory. The fields are those of a GitHub CLI call log. Holds no token and no query string. A
+ * record that cannot be written is dropped.
  */
 function recordRead(url: string, owner: string, source: TokenSource, status: number | undefined): void {
 	const env = launchEnvironment();
-	const dir = env.KNIVES_GH_CALL_LOG_DIR;
+	const settings = effectsSettings()?.grantAuthority();
+	const dir = env.OMP_GITHUB_CALL_LOG_DIR || (settings ? cfgFetchGithubCallLogDir.get(settings) : undefined);
 	if (!dir || !path.isAbsolute(dir)) return;
 	const now = new Date();
 	const box = os
@@ -167,7 +169,7 @@ function recordRead(url: string, owner: string, source: TokenSource, status: num
 		.replace(/^(\.|$)/, "_$1");
 	const record = {
 		time: now.toISOString(),
-		session_id: env.OMP_SESSION_ID || env.AGENTBOX_SESSION || null,
+		session_id: env.OMP_SESSION_ID || null,
 		box,
 		command: "omp-read",
 		args: [],

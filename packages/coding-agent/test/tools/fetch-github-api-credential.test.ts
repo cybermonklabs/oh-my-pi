@@ -20,7 +20,7 @@ const OTHER_ENV_TOKEN = fakeToken("gho", 5);
 const FAILED_TOKEN = fakeToken("ghs", 6);
 const ALL_TOKENS = [APP_TOKEN, NEW_APP_TOKEN, PERSONAL_TOKEN, ENV_TOKEN, OTHER_ENV_TOKEN, FAILED_TOKEN];
 
-const ENV_NAMES = ["GH_TOKEN", "GITHUB_TOKEN", "KNIVES_GH_CALL_LOG_DIR", "GITHUB_API_URL"] as const;
+const ENV_NAMES = ["GH_TOKEN", "GITHUB_TOKEN", "OMP_GITHUB_CALL_LOG_DIR", "GITHUB_API_URL"] as const;
 
 function makeSession(): ToolSession {
 	const cwd = process.cwd();
@@ -428,7 +428,7 @@ esac
 			{ kind: "an environment token", answers: undefined, env: { GH_TOKEN: ENV_TOKEN }, token: "inherited" },
 		])("records a read with $kind, without the token or the query", async ({ answers, env, token }) => {
 			if (answers) credentialCommand(answers);
-			Object.assign(process.env, env, { KNIVES_GH_CALL_LOG_DIR: path.join(scratch, "calls") });
+			Object.assign(process.env, env, { OMP_GITHUB_CALL_LOG_DIR: path.join(scratch, "calls") });
 			const api = serveApi(request =>
 				new URL(request.url).pathname.endsWith("/missing")
 					? Response.json({ message: "Not Found" }, { status: 404 })
@@ -457,15 +457,36 @@ esac
 
 		it("records nothing for a read that sent no token, or when no directory is named", async () => {
 			const api = serveApi();
-			process.env.KNIVES_GH_CALL_LOG_DIR = path.join(scratch, "calls");
+			process.env.OMP_GITHUB_CALL_LOG_DIR = path.join(scratch, "calls");
 			await read(`${api.origin}/repos/acme/widgets`);
-			delete process.env.KNIVES_GH_CALL_LOG_DIR;
+			delete process.env.OMP_GITHUB_CALL_LOG_DIR;
 			process.env.GH_TOKEN = ENV_TOKEN;
 			resetGithubApiTokenForTests(api.origin);
 			await read(`${api.origin}/repos/acme/widgets`);
 
 			expect(fs.existsSync(path.join(scratch, "calls"))).toBe(false);
 			expect(api.seen.map(request => request.authorization)).toEqual([null, `Bearer ${ENV_TOKEN}`]);
+		});
+
+		it("records a read into the directory the user setting names", async () => {
+			useSettings(Settings.isolated({ "fetch.githubCallLogDir": path.join(scratch, "calls") }));
+			process.env.GH_TOKEN = ENV_TOKEN;
+			const api = serveApi();
+
+			await read(`${api.origin}/repos/acme/widgets`);
+
+			expect(records()).toEqual([expect.objectContaining({ path: "/repos/acme/widgets", token: "inherited" })]);
+		});
+
+		it("records a read only into the directory OMP_GITHUB_CALL_LOG_DIR names when the setting names another", async () => {
+			useSettings(Settings.isolated({ "fetch.githubCallLogDir": path.join(scratch, "setting-calls") }));
+			Object.assign(process.env, { GH_TOKEN: ENV_TOKEN, OMP_GITHUB_CALL_LOG_DIR: path.join(scratch, "calls") });
+			const api = serveApi();
+
+			await read(`${api.origin}/repos/acme/widgets`);
+
+			expect(records()).toHaveLength(1);
+			expect(fs.existsSync(path.join(scratch, "setting-calls"))).toBe(false);
 		});
 	});
 
