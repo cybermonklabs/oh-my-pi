@@ -1,7 +1,7 @@
 name: small losses tester, head move and still signs
 
 # Scratch branch infra-8609/small-losses-tester only (INFRA-8609, tester SmallLossesTester). Real interactive omp in
-# tmux for branch infra-8609/head-move-and-still-signs at 2fefc97d481b (green), its parent ca57de5f8a70 (red) and the
+# tmux for branch infra-8609/head-move-and-still-signs at 45389b89e902 (green; run 52449754651 had 2fefc97d481b), its parent ca57de5f8a70 (red) and the
 # published release: (git) the status line after a checkout by a bash tool call and by `!` in a repository whose
 # `git status` takes 4 s, and the git statuses over one minute; (mcp) the sign of `/mcp enable` while a server
 # connects, with display.reduceMotion on and off. Gates nothing.
@@ -33,7 +33,7 @@ jobs:
         group: [git, mcp]
         include:
           - variant: green
-            ref: 2fefc97d481b5102e08640267aef6a1434928d1a
+            ref: 45389b89e90239963f9e5ee49951cbc928f0783f
           - variant: red
             ref: ca57de5f8a70bd6f04c86707c259fd848a1b0e7f
     runs-on: ubuntu-24.04
