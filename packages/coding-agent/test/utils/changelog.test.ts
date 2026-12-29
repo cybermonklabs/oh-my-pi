@@ -1431,13 +1431,21 @@ describe.skipIf(!hasSetsid)("changelog PTY teardown signal sends", () => {
 				left = await pidsWithEnvEntry(entry);
 			}
 
-			// Control: the cleanup did end them, so the quiet number below is a
-			// descriptor doing the work rather than a cleanup that did nothing.
-			expect(left).toEqual([]);
-			expect(send.mock.calls.length).toBeGreaterThanOrEqual(marked.length);
-			// And nothing was sent to one of those numbers, by this name or any
-			// alias of it: an alias resolves this property when it is called.
-			expect(kill.mock.calls.filter(call => marked.includes(Number(call[0])))).toEqual([]);
+			// One reading of the whole cleanup, so a failure names every part:
+			// - `left`: it did end them, so a quiet spy below is a descriptor doing
+			//   the work rather than a cleanup that did nothing;
+			// - `descriptorSends`: each went through a descriptor. A cleanup that
+			//   ended them with none ended them some other way, under any name
+			//   and bound at any time;
+			// - `numericSends`: nothing reached one of those numbers through
+			//   `process.kill`. This spy sees a name resolved while it is
+			//   installed, as the reader's own alias was; one bound before it is
+			//   caught by `descriptorSends` alone.
+			expect({
+				left,
+				descriptorSends: send.mock.calls.length >= marked.length,
+				numericSends: kill.mock.calls.filter(call => marked.includes(Number(call[0]))),
+			}).toEqual({ left: [], descriptorSends: true, numericSends: [] });
 		} finally {
 			kill.mockRestore();
 			send.mockRestore();
