@@ -1266,14 +1266,35 @@ function injectExecutionAdditionalContext(
 function resolveAsides(entries: AsideMessage[] | undefined): AgentMessage[] {
 	if (!entries || entries.length === 0) return [];
 	const out: AgentMessage[] = [];
-	try {
-		for (const entry of entries) {
+	for (let index = 0; index < entries.length; index++) {
+		const entry = entries[index]!;
+		let message: AgentMessage | null;
+		try {
+			message = typeof entry === "function" ? entry() : entry;
+		} catch (error) {
+			// The producers handed the batch over whole, so an entry left unresolved holds a receipt nobody
+			// settles. The batch fails: the entries after this one are resolved only to be discarded with it.
+			const failure = toError(error);
+			discardAsides(out, failure);
+			discardAsides(resolveAsidesForDiscard(entries, index + 1), failure);
+			throw error;
+		}
+		if (message) out.push(message);
+	}
+	return out;
+}
+
+/** Resolves `entries` from `start` for a discard; a thunk that throws is logged and skipped. */
+function resolveAsidesForDiscard(entries: readonly AsideMessage[], start: number): AgentMessage[] {
+	const out: AgentMessage[] = [];
+	for (let index = start; index < entries.length; index++) {
+		const entry = entries[index]!;
+		try {
 			const message = typeof entry === "function" ? entry() : entry;
 			if (message) out.push(message);
+		} catch (error) {
+			logger.error("Aside thunk threw while its failed batch was discarded", { error });
 		}
-	} catch (error) {
-		discardAsides(out, toError(error));
-		throw error;
 	}
 	return out;
 }
@@ -1893,11 +1914,21 @@ async function runLoopBody(
 				const turnMessages = messagesToEmit;
 				messagesToEmit = [];
 				if (pendingMessages.length > 0) {
-					for (const message of pendingMessages) {
-						currentContext.messages.push(message);
-						newMessages.push(message);
-						turnMessages.push(message);
-						(message as CommittableAsideMessage)[ASIDE_MESSAGE_COMMIT]?.();
+					const adopted = pendingMessages;
+					let committed = 0;
+					try {
+						for (const message of adopted) {
+							currentContext.messages.push(message);
+							newMessages.push(message);
+							turnMessages.push(message);
+							(message as CommittableAsideMessage)[ASIDE_MESSAGE_COMMIT]?.();
+							committed++;
+						}
+					} catch (error) {
+						// The asides committed before this one are settled: the finally discards only the one whose
+						// commit hook threw and those after it, so no receipt is committed and then discarded.
+						pendingMessages = adopted.slice(committed);
+						throw error;
 					}
 					pendingMessages = [];
 					// New input starts a fresh count of cut-call continuations.

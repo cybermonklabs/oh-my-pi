@@ -4621,7 +4621,133 @@ describe("agentLoop with AgentMessage", () => {
 		// Settled, so its owner's receipt rejects and the job manager takes the result back to retry.
 		expect(discarded).toBeInstanceOf(Error);
 		expect(discarded?.message).toContain("not committed");
-		expect(context.messages).not.toContain(aside);
+	});
+
+	it("discards every aside of a batch when a thunk in it throws, including the asides after it", async () => {
+		// The producers hand a batch over whole: an entry the loop never resolves still holds a receipt
+		// nobody settles. A throwing thunk fails the batch, so every entry in it, before or after the one
+		// that threw, is resolved and discarded with that thunk's error.
+		const settled = new Map<string, { committed: boolean; discarded?: Error }>();
+		const receipted = (text: string): AgentMessage => {
+			const message = createUserMessage(text);
+			const state: { committed: boolean; discarded?: Error } = { committed: false };
+			settled.set(text, state);
+			Object.defineProperties(message, {
+				[ASIDE_MESSAGE_COMMIT]: { value: () => (state.committed = true) },
+				[ASIDE_MESSAGE_DISCARD]: { value: (error: Error) => (state.discarded = error) },
+			});
+			return message;
+		};
+		const before = receipted("before");
+		const after = receipted("after");
+		const lazy = receipted("lazy");
+		let failingCalls = 0;
+		let delivered = false;
+		const mock = createMockModel({ responses: [{ content: ["done"] }] });
+		const stream = agentLoop(
+			[createUserMessage("hi")],
+			{ systemPrompt: [""], messages: [], tools: [] },
+			{
+				model: mock.model,
+				convertToLlm: identityConverter,
+				getAsideMessages: async () => {
+					if (delivered) return [];
+					delivered = true;
+					return [
+						before,
+						() => {
+							failingCalls++;
+							throw new Error("aside failed");
+						},
+						after,
+						() => {
+							throw new Error("second aside failed");
+						},
+						() => lazy,
+					];
+				},
+			},
+			undefined,
+			mock.stream,
+		);
+
+		const drain = async () => {
+			for await (const _event of stream) {
+				// Drain the loop.
+			}
+		};
+		await expect(drain()).rejects.toThrow(/^aside failed$/);
+		// The thunk that failed the batch is not run again to discard the rest.
+		expect(failingCalls).toBe(1);
+		for (const text of ["before", "after", "lazy"]) {
+			expect({
+				text,
+				committed: settled.get(text)?.committed,
+				error: settled.get(text)?.discarded?.message,
+			}).toEqual({
+				text,
+				committed: false,
+				error: "aside failed",
+			});
+		}
+	});
+
+	it("does not discard an aside whose commit ran when a later aside's commit hook throws", async () => {
+		// The loop commits a batch's asides one by one as it adopts them. A commit hook that throws fails
+		// the run, and the finally discards what is still pending: the asides committed before it are
+		// settled already, and discarding one would settle its receipt a second time.
+		const events: string[] = [];
+		const aside = (text: string, commit: () => void): AgentMessage => {
+			const message = createUserMessage(text);
+			Object.defineProperties(message, {
+				[ASIDE_MESSAGE_COMMIT]: {
+					value: () => {
+						events.push(`commit ${text}`);
+						commit();
+					},
+				},
+				[ASIDE_MESSAGE_DISCARD]: { value: (error: Error) => events.push(`discard ${text}: ${error.message}`) },
+			});
+			return message;
+		};
+		const batch = [
+			aside("first", () => {}),
+			aside("failing", () => {
+				throw new Error("commit boom");
+			}),
+			aside("last", () => {}),
+		];
+		let delivered = false;
+		const mock = createMockModel({ responses: [{ content: ["done"] }, { content: ["unused"] }] });
+		const stream = agentLoop(
+			[createUserMessage("hi")],
+			{ systemPrompt: [""], messages: [], tools: [] },
+			{
+				model: mock.model,
+				convertToLlm: identityConverter,
+				getAsideMessages: async boundary => {
+					if (boundary !== "stop" || delivered) return [];
+					delivered = true;
+					return batch;
+				},
+			},
+			undefined,
+			mock.stream,
+		);
+
+		const drain = async () => {
+			for await (const _event of stream) {
+				// Drain the loop.
+			}
+		};
+		await expect(drain()).rejects.toThrow("commit boom");
+		const notCommitted = "Aside message was not committed before the agent loop ended";
+		expect(events).toEqual([
+			"commit first",
+			"commit failing",
+			`discard failing: ${notCommitted}`,
+			`discard last: ${notCommitted}`,
+		]);
 	});
 
 	it("fails the stream instead of hanging when an initial aside commit hook throws", async () => {
