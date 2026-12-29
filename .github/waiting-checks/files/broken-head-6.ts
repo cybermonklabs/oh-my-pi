@@ -822,7 +822,7 @@ export class SessionStatusLine implements StatusLineModel {
 	/**
 	 * A checkout or commit since the last git status made the branch and counts shown wrong: drop the
 	 * slow-status delay, so the next read waits only for {@link VCS_READ_INTERVAL_MS}. The cost sample
-	 * stays, so the delay is back after that read.
+	 * goes too: a checkout rewrites the index, so what a status costs has likely changed.
 	 */
 	#dropDelayIfHeadMoved(): void {
 		const cwd = this.#gitStatusCwd;
@@ -834,6 +834,7 @@ export class SessionStatusLine implements StatusLineModel {
 			throw error;
 		}
 		this.#gitStatusReadAfter = 0;
+		this.#gitStatusPrevElapsedMs = 0;
 		if (!this.#vcsTimer) return;
 		clearTimeout(this.#vcsTimer);
 		this.#vcsTimer = undefined;

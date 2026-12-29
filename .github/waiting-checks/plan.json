@@ -4,7 +4,7 @@
    "id": "static",
    "os": "ubuntu-24.04",
    "addon": true,
-   "commit": "80dfc41f5217887476dc7585a05ddf92216bcda3",
+   "commit": "2fefc97d481b5102e08640267aef6a1434928d1a",
    "steps": [
     {
      "name": "types",
@@ -54,7 +54,7 @@
      "cwd": "packages/coding-agent",
      "expect": {
       "fail": [
-       "at the floor after a checkout, then holds back again",
+       "at the floor after a checkout, and measures its cost anew",
        "after a commit on the same branch",
        "that a yielded run left waiting",
        "after a slow one that HEAD moved under",
@@ -63,7 +63,7 @@
      },
      "tmp": 1,
      "from": [
-      "80dfc41f5217887476dc7585a05ddf92216bcda3",
+      "2fefc97d481b5102e08640267aef6a1434928d1a",
       "packages/coding-agent/test/helpers/ucodingagen13.ts",
       "packages/coding-agent/test/status-line-vcs-refresh.test.ts",
       "packages/coding-agent/test/reduce-motion.test.ts",
@@ -89,7 +89,7 @@
      },
      "tmp": 1,
      "from": [
-      "80dfc41f5217887476dc7585a05ddf92216bcda3",
+      "2fefc97d481b5102e08640267aef6a1434928d1a",
       "packages/coding-agent/test/helpers/ucodingagen13.ts",
       "packages/coding-agent/test/status-line-vcs-refresh.test.ts",
       "packages/coding-agent/test/reduce-motion.test.ts",
@@ -107,7 +107,7 @@
      "expect": "pass",
      "tmp": 1,
      "from": [
-      "80dfc41f5217887476dc7585a05ddf92216bcda3",
+      "2fefc97d481b5102e08640267aef6a1434928d1a",
       "packages/coding-agent/test/helpers/ucodingagen13.ts",
       "packages/coding-agent/test/status-line-vcs-refresh.test.ts",
       "packages/coding-agent/test/reduce-motion.test.ts",
@@ -120,7 +120,7 @@
    "id": "green",
    "os": "ubuntu-24.04",
    "addon": true,
-   "commit": "80dfc41f5217887476dc7585a05ddf92216bcda3",
+   "commit": "2fefc97d481b5102e08640267aef6a1434928d1a",
    "steps": [
     {
      "name": "new: status-line-vcs-refresh",
@@ -480,7 +480,7 @@
    "id": "broken",
    "os": "ubuntu-24.04",
    "addon": true,
-   "commit": "80dfc41f5217887476dc7585a05ddf92216bcda3",
+   "commit": "2fefc97d481b5102e08640267aef6a1434928d1a",
    "steps": [
     {
      "name": "broken: HEAD is not read when an event marks the facts: status-line-vcs-refresh",
@@ -492,7 +492,7 @@
      "cwd": "packages/coding-agent",
      "expect": {
       "fail": [
-       "at the floor after a checkout, then holds back again",
+       "at the floor after a checkout, and measures its cost anew",
        "after a commit on the same branch",
        "that a yielded run left waiting"
       ]
@@ -575,7 +575,7 @@
      }
     },
     {
-     "name": "broken: the cost sample goes too: status-line-vcs-refresh",
+     "name": "broken: the cost sample stays: status-line-vcs-refresh",
      "cmd": [
       "bun",
       "test",
@@ -584,7 +584,7 @@
      "cwd": "packages/coding-agent",
      "expect": {
       "fail": [
-       "at the floor after a checkout, then holds back again"
+       "at the floor after a checkout, and measures its cost anew"
       ]
      },
      "tmp": 1,
@@ -620,7 +620,7 @@
      "cwd": "packages/coding-agent",
      "expect": {
       "fail": [
-       "at the floor after a checkout, then holds back again",
+       "at the floor after a checkout, and measures its cost anew",
        "keeps a one-off slow call at the floor",
        "shows a newly visible PR during slow-status backoff",
        "while HEAD cannot be read"
