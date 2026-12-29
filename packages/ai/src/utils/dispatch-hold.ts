@@ -103,6 +103,19 @@ export async function fetchWithRetryUnlessRefused(
 	return response;
 }
 
+/** Set while {@link dispatchWhenOpen} reads the probes of a send that reads the model-call guards first. */
+let guardReadNext = false;
+
+/**
+ * Whether the probes being read now ({@link DispatchHold.isClosed}) are those of a send that reads the model-call
+ * guards in the same synchronous step before anything it sends leaves ({@link dispatchWhenOpen}'s `readsGuards`).
+ * A hold whose probe would read one of those guards' conditions itself may leave it to that read: nothing can wait
+ * between them. False everywhere else, a probe read for any other send included.
+ */
+export function guardReadFollows(): boolean {
+	return guardReadNext;
+}
+
 /**
  * Await a caller's dispatch hold immediately before one request-producing
  * transport operation, and let a cancellation interrupt it.
@@ -175,12 +188,19 @@ export async function holdBeforeDispatch(hold: DispatchHold | undefined, signal?
  * answered and before the probes are read, so a gate that closes while it runs
  * sends the barrier round again and the work is redone after that wait too. It
  * is not started for a request already cancelled.
+ *
+ * `readsGuards` says, on each round, whether `send` reads the model-call guards
+ * before anything it sends leaves (a `send` that sends nothing owes no read):
+ * the probes are read knowing it ({@link guardReadFollows}), so a hold whose
+ * own read is one of those guards' may leave it to `send`. Without it, no read
+ * follows the probes.
  */
 export async function dispatchWhenOpen<T>(
 	hold: DispatchHold | readonly DispatchHold[] | undefined,
 	signal: AbortSignal | null | undefined,
 	send: () => T | PromiseLike<T>,
 	prepare?: () => Promise<void>,
+	readsGuards?: () => boolean,
 ): Promise<T> {
 	const holds = hold === undefined ? NO_HOLDS : typeof hold === "function" ? [hold] : hold;
 	for (;;) {
@@ -199,10 +219,14 @@ export async function dispatchWhenOpen<T>(
 		// throws refuses the request: nothing is sent, and its error is the
 		// refusal ({@link dispatchRefusalOf}).
 		let closed: boolean;
+		const outer = guardReadNext;
 		try {
+			guardReadNext = readsGuards?.() === true;
 			closed = asked !== holds.length || holds.some(held => held.isClosed?.() === true);
 		} catch (error) {
 			throw refusedBy(error, signal);
+		} finally {
+			guardReadNext = outer;
 		}
 		if (!closed) {
 			throwIfAborted(signal);

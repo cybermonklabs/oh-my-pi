@@ -861,6 +861,9 @@ function dispatchWithinInFlightLimit<
 								await credential.refresh(options?.signal);
 							}
 						}),
+					// The step above reads the guards first (`heldModelCall`). A provider that waits after it reads
+					// the hold again at its own wire, where no such read is promised.
+					() => true,
 				),
 			);
 			const inner = await run.result;
