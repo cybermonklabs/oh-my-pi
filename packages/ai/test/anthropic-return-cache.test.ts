@@ -795,7 +795,7 @@ describe("Anthropic cache breakpoints on return", () => {
 		const { body } = await fixture.sendMessages(continuedHistory(user(prefix), reply), {
 			apiKey: identityToken(subject, 1_800_002_880),
 		});
-		expectBreakpoints(body, marks);
+		expectBreakpoints(body, [...marks]);
 	});
 
 	it("keeps the earlier write after a different Messages model writes to its cache", async () => {
