@@ -319,9 +319,11 @@ fn exit_with_a_stopped_job_warns_once() -> io::Result<()> {
 /// Keys typed while the terminal changes hands are read once the shell has
 /// it back, not discarded: right after `^Z` (before the job's notice), right
 /// after `bg`'s line, and right after the `^C` that ends the job `fg`
-/// resumed. The other cases type each command once the line editor waits
-/// ([`line`]), so they cannot tell. Only that each typed line ran is
-/// checked: where the terminal echoes the keys is the terminal's business.
+/// resumed (where the terminal's foreground group cannot be read, the INT
+/// that the job's group gets in its place). The other cases type each
+/// command once the line editor waits ([`line`]), so they cannot tell. Only
+/// that each typed line ran is checked: where the terminal echoes the keys
+/// is the terminal's business.
 #[test]
 fn keys_typed_while_the_terminal_changes_hands_are_read() -> io::Result<()> {
 	for real in [false, true] {
@@ -346,8 +348,19 @@ fn keys_typed_while_the_terminal_changes_hands_are_read() -> io::Result<()> {
 			.map_err(named)?;
 		if pty.wait_job_running(&["sleep"], TIMEOUT)? {
 			pty.write("\x03echo st=$?\r")?;
-			pty.read_until("st=130", TIMEOUT).map_err(named)?;
+		} else {
+			// The terminal's foreground group cannot be read (gVisor), so
+			// nothing says the shell has handed the job the terminal: a `^C`
+			// could reach the shell, and the job would keep the terminal for
+			// its 100 s. The INT goes to the job's group, as the line
+			// discipline sends it ([`Pty::signal_job`]), and the keys follow.
+			zsh_oracle::uncompared(
+				"the terminal's foreground group cannot be read here, so `^C` after `fg` is not typed",
+			);
+			pty.signal_job(&["sleep"], libc::SIGINT, TIMEOUT)?;
+			pty.write("echo st=$?\r")?;
 		}
+		pty.read_until("st=130", TIMEOUT).map_err(named)?;
 		end(&mut pty).map_err(named)?;
 	}
 	Ok(())
