@@ -7661,7 +7661,11 @@ export class InteractiveMode implements InteractiveModeContext {
 	}
 
 	showCopySelector(): Promise<void> {
-		return this.#afterSessionHistory(this.sessionManager, () => this.#selectorController.showCopySelector());
+		// The picker lists the session on screen: a focused subagent's, else the main one.
+		const manager = this.viewSession.sessionManager;
+		return this.#afterSessionHistory(manager, async () => {
+			if (this.viewSession.sessionManager === manager) await this.#selectorController.showCopySelector();
+		});
 	}
 
 	showTreeSelector(): Promise<void> {
