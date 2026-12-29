@@ -1731,8 +1731,10 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("a connected browser's tab takes the viewpo
 				const start = startUrl();
 				const puppeteer = await loadPuppeteer();
 				const driver = await puppeteer.connect({ browserURL: `http://127.0.0.1:${port}`, defaultViewport: null });
-				const [startTab] = await driver.pages();
-				if (!startTab) throw new Error("Chromium has no tab");
+				// Chromium's first tab may not be listed yet: puppeteer lists a page once its URL is set, which can come
+				// after the DevTools line that chromiumDevToolsListening waited for.
+				const startTab = await (await driver.waitForTarget(target => target.type() === "page")).page();
+				if (!startTab) throw new Error("Chromium's first tab exposes no page");
 				await startTab.goto(start);
 				await driver.disconnect();
 				// Each open names that page as its target. The open that sizes the tab comes once the page has
