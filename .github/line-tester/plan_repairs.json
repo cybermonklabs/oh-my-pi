@@ -1,0 +1,67 @@
+[
+ {
+  "name": "1 abort: rate limit end, as committed",
+  "file": "test/rpc-rate-limit-end.test.ts",
+  "show": ["reports aborted"]
+ },
+ {
+  "name": "1 abort: prompt result, as committed",
+  "file": "test/rpc-prompt-result.test.ts"
+ },
+ {
+  "name": "1 abort: the arm is released, as committed",
+  "file": "test/agent-session-prompt-cache-arm-release.test.ts"
+ },
+ {
+  "name": "1 abort: the live context is released, as committed",
+  "file": "test/session/compaction-live-context-release.test.ts"
+ },
+ {
+  "name": "2 listing: history index, as committed",
+  "file": "test/internal-urls/history-index-scaling.test.ts",
+  "show": ["lists every directory as a scan of every key does"]
+ },
+ {
+  "name": "4 one reminder: pending jobs block, as committed",
+  "file": "test/task/executor-pending-jobs-block.test.ts"
+ },
+ {
+  "name": "4 one reminder: quiescence, as committed",
+  "file": "test/task/executor-async-quiescence.test.ts"
+ },
+ {
+  "name": "1 abort: control, the session code before the repair",
+  "edits": [
+   ["packages/coding-agent/src/session/agent-session.ts", "@b0ced720a914^1", ""],
+   ["packages/coding-agent/src/session/turn-recovery.ts", "@b0ced720a914^1", ""],
+   ["packages/coding-agent/src/modes/rpc/rpc-prompt-results.ts", "@b0ced720a914^1", ""],
+   ["packages/coding-agent/src/modes/rpc/rpc-mode.ts", "@b0ced720a914^1", ""]
+  ],
+  "file": "test/rpc-rate-limit-end.test.ts",
+  "expect": ["reports aborted"]
+ },
+ {
+  "name": "2 listing: control, the guard against `.` and `..` taken out",
+  "edits": [
+   [
+    "packages/coding-agent/src/session/session-storage.ts",
+    "if (name !== \".\" && name !== \"..\" && path.resolve(parent) === resolvedDir) {",
+    "if (path.resolve(parent) === resolvedDir) {"
+   ]
+  ],
+  "file": "test/internal-urls/history-index-scaling.test.ts",
+  "expect": ["lists every directory as a scan of every key does"]
+ },
+ {
+  "name": "4 one reminder: control, the wait for the jobs taken out",
+  "edits": [
+   [
+    "packages/coding-agent/src/task/executor.ts",
+    "@8250b3feae89^1",
+    ""
+   ]
+  ],
+  "file": "test/task/executor-pending-jobs-block.test.ts",
+  "expect": ["reminds a text-only model once"]
+ }
+]
