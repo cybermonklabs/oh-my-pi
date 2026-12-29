@@ -11,8 +11,10 @@ import type { SettingValueOf } from "../config/registry";
 
 import { withRepoLock } from "../utils/repo-lock";
 import {
+	holdIsolationSlot,
 	needsNativeTeardown,
-	refuseLiveForeignOwner,
+	refuseLiveSlotHolder,
+	releaseIsolationSlotHold,
 	writeIsolationOwner,
 	writeRetainedBackend,
 } from "./isolation-ownership";
@@ -687,8 +689,8 @@ export async function ensureIsolation(
 		logger.warn("isolation: worktree registration lock", { id, repoRoot, notice });
 	};
 
-	// A slot another omp process still runs in holds that run's mount and its files; this run takes none of it.
-	await refuseLiveForeignOwner(baseDir);
+	// A slot another run still works in holds that run's mount and its files; this run takes none of it.
+	await refuseLiveSlotHolder(baseDir);
 
 	for (const candidate of candidates) {
 		await fs.rm(baseDir, { recursive: true, force: true });
@@ -710,6 +712,8 @@ export async function ensureIsolation(
 			// frozen repo that still borrows the source object DB via alternates.
 			await detachSubmodules(repoRoot, mergedDir, signal, onNotice);
 			await vcs.detachGitDir(mergedDir, sourceCommonDir, signal, onNotice);
+			// The slot is this run's while its workspace stands: a sibling session with this id is refused it.
+			holdIsolationSlot(baseDir, id);
 			return {
 				mergedDir,
 				backend: candidate,
@@ -755,28 +759,33 @@ export async function ensureIsolation(
 export async function cleanupIsolation(handle: IsolationHandle): Promise<void> {
 	const baseDir = path.dirname(handle.mergedDir);
 	try {
-		await natives.isoStop(handle.backend, handle.mergedDir);
-	} catch (err) {
-		const retain = needsNativeTeardown(handle.backend);
-		logger.warn("isolation backend stop failed during cleanup", {
-			backend: handle.backend,
-			mergedDir: handle.mergedDir,
-			error: err instanceof Error ? err.message : String(err),
-			retained: retain,
-		});
-		if (retain) {
-			try {
-				await writeRetainedBackend(baseDir, handle.backend);
-			} catch (writeErr) {
-				logger.warn("retained-backend record write failed; unmount the workspace manually", {
-					mergedDir: handle.mergedDir,
-					error: writeErr instanceof Error ? writeErr.message : String(writeErr),
-				});
+		try {
+			await natives.isoStop(handle.backend, handle.mergedDir);
+		} catch (err) {
+			const retain = needsNativeTeardown(handle.backend);
+			logger.warn("isolation backend stop failed during cleanup", {
+				backend: handle.backend,
+				mergedDir: handle.mergedDir,
+				error: err instanceof Error ? err.message : String(err),
+				retained: retain,
+			});
+			if (retain) {
+				try {
+					await writeRetainedBackend(baseDir, handle.backend);
+				} catch (writeErr) {
+					logger.warn("retained-backend record write failed; unmount the workspace manually", {
+						mergedDir: handle.mergedDir,
+						error: writeErr instanceof Error ? writeErr.message : String(writeErr),
+					});
+				}
+				return;
 			}
-			return;
 		}
+		await fs.rm(baseDir, { recursive: true, force: true });
+	} finally {
+		// This run is done with the slot, whether its workspace went or stays for `omp worktree clear`.
+		releaseIsolationSlotHold(baseDir);
 	}
-	await fs.rm(baseDir, { recursive: true, force: true });
 }
 
 // ═══════════════════════════════════════════════════════════════════════════

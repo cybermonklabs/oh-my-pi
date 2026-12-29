@@ -39,6 +39,7 @@ import {
 	isolationBaselineSlot,
 	makeBaselineDir,
 	needsNativeTeardown,
+	releaseIsolationSlotHold,
 	withdrawBaselineOwner,
 	writeRetainedBackend,
 } from "./isolation-ownership";
@@ -409,6 +410,8 @@ export async function retainIsolationWorkspace(
 		}
 	}
 	const retainedBase = await vacateIsolationSlot(baseDir);
+	// This run works in the retained dir now, and no longer in the slot: a later run with this id takes it.
+	releaseIsolationSlotHold(baseDir);
 	return { dir: retainedBase ? path.join(retainedBase, path.basename(isolationDir)) : isolationDir, sidecarOk };
 }
 

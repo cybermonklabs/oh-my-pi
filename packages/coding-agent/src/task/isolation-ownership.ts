@@ -162,13 +162,37 @@ export async function hasLiveIsolationOwner(baseDir: string): Promise<boolean> {
 }
 
 /**
- * Refuse the slot at `baseDir` when its marker names another process that still runs
- * ({@link hasLiveIsolationOwner}): that run works in this dir, and what it keeps there — a native mount, an ovnfs
- * checkout record, a baseline — is its own. No run of this process may remove any of it, so the one that wants
- * the slot says whose it is and stops instead. A marker this process wrote stays with the run that wrote it,
- * which decides for itself what to do with its own slot; a marker of a run that is gone is reclaimed as before.
+ * The slots the runs of this process hold open, by resolved dir: the agent id of the run working in each. A run takes
+ * its slot as its workspace opens and gives it back when that workspace is torn down or retained, so a second session
+ * of this process with the same agent id and repository root is told whose slot it is instead of reclaiming it. The
+ * marker cannot say this: it names this very process, and what a run of this process left behind is reclaimable.
  */
-export async function refuseLiveForeignOwner(baseDir: string): Promise<void> {
+const slotsHeldHere = new Map<string, string>();
+
+/** Record that the run of agent `id` works in `baseDir`, until {@link releaseIsolationSlotHold}. */
+export function holdIsolationSlot(baseDir: string, id: string): void {
+	slotsHeldHere.set(path.resolve(baseDir), id);
+}
+
+/** Give back a hold {@link holdIsolationSlot} took; a dir no run of this process holds stays as it is. */
+export function releaseIsolationSlotHold(baseDir: string): void {
+	slotsHeldHere.delete(path.resolve(baseDir));
+}
+
+/**
+ * Refuse the slot at `baseDir` while a run still works in it: a run of this process holding it open
+ * ({@link holdIsolationSlot}), or a marker naming another process that still runs ({@link hasLiveIsolationOwner}).
+ * That run works in this dir, and what it keeps there — a native mount, an ovnfs checkout record, a baseline — is its
+ * own. No other run may remove any of it, so the one that wants the slot says whose it is and stops instead. A marker
+ * of a run that is gone is reclaimed as before, and so is a slot this process left behind with no run holding it.
+ */
+export async function refuseLiveSlotHolder(baseDir: string): Promise<void> {
+	const heldBy = slotsHeldHere.get(path.resolve(baseDir));
+	if (heldBy !== undefined) {
+		throw new Error(
+			`isolation failed: the slot ${baseDir} belongs to the run of agent id ${JSON.stringify(heldBy)} in this process, whose workspace is open; its workspace stays as it is. Wait for that run to end, or start this run with a different agent id.`,
+		);
+	}
 	const owner = await readIsolationOwner(path.join(baseDir, ISOLATION_OWNER_FILE));
 	if (owner === undefined || owner.pid === process.pid) return;
 	if (!(await isOwnerProcessLive(owner))) return;

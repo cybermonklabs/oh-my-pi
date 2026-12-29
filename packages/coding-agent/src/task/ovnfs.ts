@@ -36,7 +36,12 @@ import { forgetDaemon, startDaemon } from "../ovnfs/daemon";
 import { trackLateCleanup } from "../utils/late-cleanup";
 import type { IsolationWorkspace, OpenWorkspace, RetainedWorkspace, WorkspaceStart } from "./isolation-runner";
 import { vacateIsolationSlot } from "./isolation-runner";
-import { refuseLiveForeignOwner, writeIsolationOwner } from "./isolation-ownership";
+import {
+	holdIsolationSlot,
+	refuseLiveSlotHolder,
+	releaseIsolationSlotHold,
+	writeIsolationOwner,
+} from "./isolation-ownership";
 import { captureIsolationBaseline, taskIsolationBaseDir, type WorktreeBaseline } from "./worktree";
 
 /** Record of the checkout an isolation dir stands for. */
@@ -298,13 +303,20 @@ class OvnfsWorkspace implements IsolationWorkspace {
 
 	/** The checkout stays where it is; its record leaves the deterministic slot so a later run with this id keeps it. */
 	async retain(): Promise<RetainedWorkspace> {
+		const held = this.baseDir;
 		this.baseDir = (await vacateIsolationSlot(this.baseDir)) ?? this.baseDir;
+		// This run works in the retained dir now, and no longer in the slot: a later run with this id takes it.
+		releaseIsolationSlotHold(held);
 		return { dir: this.dir, sidecarOk: true };
 	}
 
 	/** Remove the checkouts, then their record; a checkout that cannot be removed keeps the record for `omp worktree clear`. */
 	async cleanup(): Promise<void> {
-		await releaseCheckoutRecord(this.baseDir, this.command, this.checkout);
+		try {
+			await releaseCheckoutRecord(this.baseDir, this.command, this.checkout);
+		} finally {
+			releaseIsolationSlotHold(this.baseDir);
+		}
 	}
 }
 
@@ -353,7 +365,7 @@ async function claimFreeSlot(baseDir: string): Promise<boolean> {
  * the daemon ends it, the name recorded there may yet be an older run's checkout, so nothing of it is removed by
  * name here. This run waits for that attempt's own cleanup, which follows the daemon's answer, and moves aside
  * what the attempt kept (a request cut off with no answer keeps its record for `omp worktree clear`). A slot
- * another omp process still owns is refused ({@link refuseLiveForeignOwner}). A slot a run that is gone left
+ * another run still works in is refused ({@link refuseLiveSlotHolder}). A slot a run that is gone left
  * behind is released as before: no attempt of this process can say whose its checkout is.
  */
 async function takeSlot(baseDir: string): Promise<void> {
@@ -373,7 +385,7 @@ async function takeSlot(baseDir: string): Promise<void> {
 		await fs.mkdir(baseDir, { recursive: true });
 		return;
 	}
-	await refuseLiveForeignOwner(baseDir);
+	await refuseLiveSlotHolder(baseDir);
 	// A dead run with this id may still record a checkout. Reusing the slot
 	// deletes that record, so a removal that fails has to move the record
 	// and its owner marker aside first — or leave them and refuse the slot.
@@ -475,6 +487,8 @@ export function ovnfsWorkspace(command: string): OpenWorkspace {
 			recorded = true;
 			const reply = await call<NewReply>(command, "new", { dir: repoRoot, name: checkout }, signal, track);
 			const capture = await startingCapture(command, repoRoot, reply);
+			// The slot is this run's while its workspace is open: a sibling session with this id is refused it.
+			holdIsolationSlot(baseDir, agentId);
 			return new OvnfsWorkspace(reply.checkout.path, baseDir, command, checkout, token, capture);
 		} catch (err) {
 			// `exists` refused the name: that checkout predates this attempt, so

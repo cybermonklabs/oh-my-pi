@@ -192,6 +192,62 @@ describe("ovnfs checkout recovery", () => {
 		}
 	});
 
+	it("refuses a slot a run of this process still works in", async () => {
+		const removed: string[] = [];
+		mockDaemon(op => {
+			if (op.op === "rm") {
+				removed.push(op.checkout ?? "");
+				return {};
+			}
+			if (op.op === "new" && op.name) return { checkout: { name: op.name, path: `/mnt/ovnfs/${op.name}` } };
+			throw new Error(op.op);
+		});
+		const repo = path.join(root, "sibling");
+		await fs.mkdir(repo);
+		// Two sessions of one process can carry the same agent id: the second finds the first's own slot.
+		const working = await ovnfsWorkspace(COMMAND)(repo, "Sibling");
+		const baseDir = taskIsolationBaseDir(repo, "Sibling");
+		const record = await readRecord(baseDir);
+
+		await expect(ovnfsWorkspace(COMMAND)(repo, "Sibling")).rejects.toThrow(/in this process/);
+
+		expect(removed).toEqual([]);
+		expect(await readRecord(baseDir)).toEqual(record);
+		expect(working.dir).toBe(`/mnt/ovnfs/${record.checkout}`);
+		expect(await retainedDirs(baseDir)).toEqual([]);
+	});
+
+	it("takes the slot again once the run working there has torn its workspace down", async () => {
+		const removed: string[] = [];
+		let refuseRemoval = true;
+		mockDaemon(op => {
+			if (op.op === "rm") {
+				// The first run's own removal fails, so its record stays in the slot for the run that comes next.
+				if (refuseRemoval) {
+					refuseRemoval = false;
+					throw new client.OvnfsError("busy", "checkout is busy");
+				}
+				removed.push(op.checkout ?? "");
+				return {};
+			}
+			if (op.op === "new" && op.name) return { checkout: { name: op.name, path: `/mnt/ovnfs/${op.name}` } };
+			throw new Error(op.op);
+		});
+		const repo = path.join(root, "sibling-done");
+		await fs.mkdir(repo);
+		const baseDir = taskIsolationBaseDir(repo, "SiblingDone");
+		const first = await ovnfsWorkspace(COMMAND)(repo, "SiblingDone");
+		const firstCheckout = (await readRecord(baseDir)).checkout;
+		await first.cleanup();
+		expect((await readRecord(baseDir)).checkout).toBe(firstCheckout);
+
+		const second = await ovnfsWorkspace(COMMAND)(repo, "SiblingDone");
+
+		expect(removed).toEqual([firstCheckout]);
+		expect(second.dir).not.toBe(first.dir);
+		expect((await readRecord(baseDir)).checkout).toBe(path.basename(second.dir));
+	});
+
 	it("keeps the checkout record when it cannot be moved out of the slot", async () => {
 		const ops: string[] = [];
 		mockDaemon(op => {

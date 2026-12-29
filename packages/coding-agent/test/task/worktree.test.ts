@@ -346,6 +346,44 @@ describe("worktree isolation helpers", () => {
 			}
 		});
 
+		it("refuses a slot a run of this process still works in, and takes it once that run is done", async () => {
+			const originalWorktreeDir = process.env.OMP_WORKTREE_DIR;
+			const worktreeBase = await fs.mkdtemp(path.join(os.tmpdir(), "omp-worktree-sibling-"));
+			tempDirs.push(worktreeBase);
+			delete process.env.OMP_WORKTREE_DIR;
+			setWorktreesDir(worktreeBase);
+			vi.spyOn(natives, "isoResolve").mockResolvedValue({
+				kind: natives.IsoBackendKind.Rcopy,
+				candidates: [natives.IsoBackendKind.Rcopy],
+				fellBack: false,
+				reason: undefined,
+			});
+			// The backend makes the merged dir, as a copy backend does.
+			vi.spyOn(natives, "isoStart").mockImplementation(async (_kind, _repo, mergedDir) => {
+				await fs.mkdir(mergedDir, { recursive: true });
+			});
+			vi.spyOn(natives, "isoStop").mockResolvedValue(undefined);
+			try {
+				// Two sessions of one process can carry the same agent id: the second finds the first's own slot.
+				const id = "sibling-session";
+				const working = await ensureIsolation(repo, id);
+				const work = path.join(working.mergedDir, "lesson.txt");
+				await Bun.write(work, "the first session's work\n");
+
+				await expect(ensureIsolation(repo, id)).rejects.toThrow(/in this process/);
+				expect(await Bun.file(work).text()).toBe("the first session's work\n");
+
+				await cleanupIsolation(working);
+				const next = await ensureIsolation(repo, id);
+				expect(next.mergedDir).toBe(working.mergedDir);
+				await cleanupIsolation(next);
+			} finally {
+				if (originalWorktreeDir === undefined) delete process.env.OMP_WORKTREE_DIR;
+				else process.env.OMP_WORKTREE_DIR = originalWorktreeDir;
+				setWorktreesDir(undefined);
+			}
+		});
+
 		// These rewind the fixture so each starts from the pristine post-`initial`
 		// state: `reset --hard` restores HEAD + index + tracked files and the parallel
 		// `stash clear` drops any leftover stash. No `git clean` is needed — none of
