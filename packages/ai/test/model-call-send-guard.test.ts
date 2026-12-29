@@ -2695,7 +2695,7 @@ const KNOWN_BYPASSES: Record<string, string> = {
 	"packages/ai/src/registry/api-key-validation.ts#validateOpenAICompatibleApiKey": KEY_CHECK,
 	"packages/ai/src/registry/oauth/xiaomi.ts#validateXiaomiApiKey": `${KEY_CHECK}; one per regional endpoint it tries`,
 	"packages/ai/src/transcription/openai-transcriptions.ts#transcribeOpenAI":
-		"INFRA-3570/unguarded-model-senders-sami: its session caller (stt/stt-controller.ts at 97cef2b3) reads the cap before the key lookup, and a cap the lookup crosses still sends (20261229T115115Z-0575e650-04e1); no cooldown guard, so a cooling route does not block dictation",
+		"reads no guard itself; its session caller (stt/stt-controller.ts) sends through the send point's sendTranscription, whose ticket reads the model-call guards, the cooldown included, in the step that sends, and gives it the fetch that reads the cost cap there (INFRA-3570/unguarded-model-senders-sami)",
 	"packages/coding-agent/src/live/openai-transport.ts##signal": UNGUARDED_ADMIT,
 	"packages/coding-agent/src/live/transport.ts##signalWithAccess": UNGUARDED_ADMIT,
 	"packages/coding-agent/src/spotlight/client.ts#rank": UNGUARDED_ADMIT,
