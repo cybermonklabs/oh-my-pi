@@ -746,12 +746,36 @@ describe("read URL refused for one user agent", () => {
 			expect(result.blockedBy).toBe(blockedBy);
 			expect(result.contentType).toBe(contentType);
 			expect(result.content).toBe(content);
+			// A body that breaks off is not a body cut at maxBytes. These exits leave the key out,
+			// so the check is that nothing marks the answer truncated, not that the key is present.
+			expect(result.truncated).toBeFalsy();
 			expect(result.error).toBe(readError ? await brokenBodyError() : undefined);
 			expect(agents).toHaveLength(before.length + 1);
 			// Where the row names them, the agents that asked, in order.
 			for (const [sent, mark] of marks.entries()) expect(agents[sent]).toContain(mark);
 		},
 	);
+
+	it("returns the last user agent's second counted 429 with its own body, after the wait", async () => {
+		const { url, agents } = serveRaw(
+			inTurn(rawBare403, rawBare403, rawRateLimited429WithoutWait, {
+				head: "HTTP/1.1 429 Too Many Requests\r\nContent-Type: text/plain\r\nX-RateLimit-Remaining: 0",
+				body: "still limited",
+			}),
+		);
+		const wait = vi.spyOn(scheduler, "wait");
+
+		const result = await loadPage(url);
+
+		// The answer to the retry is the one reported, with the explanation it carries.
+		expect(result.status).toBe(429);
+		expect(result.content).toBe("still limited");
+		expect(result.contentType).toBe("text/plain");
+		expect(result.truncated).toBe(false);
+		expect(result.error).toBeUndefined();
+		expect(wait).toHaveBeenCalledTimes(1);
+		expect(agents).toHaveLength(4);
+	});
 
 	it.each([
 		{ body: "arrives whole", breaksOff: false },
