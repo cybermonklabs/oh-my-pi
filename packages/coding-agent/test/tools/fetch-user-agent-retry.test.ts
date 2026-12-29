@@ -246,9 +246,10 @@ describe("read URL refused for one user agent", () => {
 	const RETURN_DEADLINE_MS = 500;
 	/**
 	 * A read that never settles would hold the file past Bun's timeout, with afterEach never run and
-	 * the fixture's server and fetch left in place. Every cancellation case is bounded here instead:
-	 * a cancelled read of a loopback fixture returns in milliseconds, and the bound stays under
-	 * Bun's own default timeout, so the failure is this one, named, and teardown still runs.
+	 * the fixture's server and fetch left in place. Every cancellation case is bounded here instead,
+	 * inside the fetch wrapper, so the wrapper is put back as the bound fires rather than whenever
+	 * the read settles. A cancelled read of a loopback fixture returns in milliseconds, and the
+	 * bound stays under Bun's own default timeout, so the failure is this one and it is named.
 	 */
 	function within<T>(work: Promise<T>, ms = 2_000): Promise<T> {
 		return Promise.race([
@@ -279,8 +280,8 @@ describe("read URL refused for one user agent", () => {
 		}
 	}
 
-	// Each refusal below carries the rate-limit counter that GitHub's REST API sends with a refusal,
-	// and this fixture answers every user agent the same.
+	// Each refusal in this table carries a rate-limit counter, and this fixture answers every user
+	// agent the same.
 	it.each<{ answer: string; status: number; headers: Record<string, string> }>([
 		{
 			answer: "GitHub's spent hourly quota",
@@ -306,6 +307,11 @@ describe("read URL refused for one user agent", () => {
 			status: 429,
 			headers: { "retry-after": "10", ...counter },
 		},
+		{
+			answer: "an unavailable API with a counter and a Retry-After of 1 s",
+			status: 503,
+			headers: { "retry-after": "1", ...counter },
+		},
 	])(
 		"returns HTTP $status after one request, with no wait, when the answer is $answer",
 		async ({ status, headers }) => {
@@ -323,9 +329,11 @@ describe("read URL refused for one user agent", () => {
 			expect(result.contentType).toBe("application/json");
 			expect(result.content).toBe('{"message":"API rate limit exceeded"}');
 			expect(result.truncated).toBe(false);
+			expect(result.error).toBeUndefined();
 			expect(agents).toEqual(["curl/8.0"]);
 			expect(wait).not.toHaveBeenCalled();
-			// The answer comes back without any wait: RETURN_DEADLINE_MS covers the body read alone.
+			// The answer comes back without any wait: RETURN_DEADLINE_MS covers the headers and the
+			// body read of a loopback answer, and nothing else.
 			expect(performance.now() - answered).toBeLessThan(RETURN_DEADLINE_MS);
 		},
 	);
@@ -371,7 +379,14 @@ describe("read URL refused for one user agent", () => {
 		expect(agents).toEqual(["curl/8.0"]);
 	});
 
-	it.each<{ wall: string; first: () => Response; second: () => Response; status: number; blockedBy: string }>([
+	it.each<{
+		wall: string;
+		first: () => Response;
+		second: () => Response;
+		status: number;
+		blockedBy: string;
+		content: string;
+	}>([
 		{
 			wall: "the rate-limited refusal's own wall, not curl's refusal wall",
 			first: cloudflareChallenge,
@@ -382,6 +397,7 @@ describe("read URL refused for one user agent", () => {
 				}),
 			status: 503,
 			blockedBy: "DataDome",
+			content: '<html><script src="https://ct.captcha-delivery.com/c.js"></script></html>',
 		},
 		{
 			wall: "curl's 200 challenge, not the rate-limited refusal's own wall",
@@ -393,6 +409,7 @@ describe("read URL refused for one user agent", () => {
 				}),
 			status: 200,
 			blockedBy: "JavaScript challenge",
+			content: '<html><body><input name="js_challenge"/></body></html>',
 		},
 		{
 			wall: "curl's 201 challenge, not the rate-limited refusal's own wall",
@@ -408,8 +425,9 @@ describe("read URL refused for one user agent", () => {
 				}),
 			status: 201,
 			blockedBy: "JavaScript challenge",
+			content: '<html><body><input name="js_challenge"/></body></html>',
 		},
-	])("returns $wall when both answers are walls", async ({ first, second, status, blockedBy }) => {
+	])("returns $wall when both answers are walls", async ({ first, second, status, blockedBy, content }) => {
 		const { url, agents } = serveAgents(agent =>
 			agent.startsWith("curl/") ? first() : agent.includes("TextBot") ? second() : article(),
 		);
@@ -419,6 +437,8 @@ describe("read URL refused for one user agent", () => {
 		expect(result.ok).toBe(false);
 		expect(result.status).toBe(status);
 		expect(result.blockedBy).toBe(blockedBy);
+		// The wall that wins keeps its own body, not the other answer's.
+		expect(result.content).toBe(content);
 		expect(agents).toHaveLength(2);
 	});
 
@@ -475,12 +495,13 @@ describe("read URL refused for one user agent", () => {
 		expect(agents).toEqual(["curl/8.0"]);
 	});
 
-	type RawAnswer = { head: string; body: string; breaksOff?: boolean; stalls?: boolean };
+	type RawAnswer = { head: string; body: string; breaksOff?: boolean; stalls?: boolean; drops?: boolean };
 
 	/**
 	 * Serves raw HTTP/1.1, so a test writes the status line itself (a `Response` refuses LinkedIn's
 	 * 999) and can promise more body bytes than it sends, then close the connection (a body that
-	 * breaks off) or keep it open (a body that stalls). Records the user agent of each request.
+	 * breaks off) or keep it open (a body that stalls). A dropped connection closes before any
+	 * answer, which is the transport error a caller sees. Records the user agent of each request.
 	 */
 	function serveRaw(answer: (agent: string, path: string) => RawAnswer) {
 		const agents: string[] = [];
@@ -498,7 +519,8 @@ describe("read URL refused for one user agent", () => {
 					const agent = /^user-agent:\s*(.*)$/im.exec(socket.data.request)?.[1]?.trim() ?? "";
 					const path = /^\S+ (\S+)/.exec(socket.data.request)?.[1] ?? "";
 					agents.push(agent);
-					const { head, body, breaksOff, stalls } = answer(agent, path);
+					const { head, body, breaksOff, stalls, drops } = answer(agent, path);
+					if (drops) return void socket.end(); // No answer at all: the read fails in transport.
 					// A body that breaks off or stalls promises more bytes than it sends.
 					const bytes = Buffer.byteLength(body);
 					const length = breaksOff || stalls ? bytes + 1024 : bytes;
@@ -535,6 +557,13 @@ describe("read URL refused for one user agent", () => {
 		head: "HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nX-RateLimit-Remaining: 0\r\nRetry-After: 0",
 		body: '{"message":"API rate limit exceeded"}',
 	};
+	/** A connection that closes before any answer: the transport error a caller sees. */
+	const rawDroppedConnection: RawAnswer = { head: "", body: "", drops: true };
+	/** Answers the given responses in turn, then the article for every request after them. */
+	function inTurn(...answers: RawAnswer[]): () => RawAnswer {
+		let next = 0;
+		return () => answers[next++] ?? rawArticle;
+	}
 
 	/** The error fetch gives for a body that outlasts the read's timeout, which loadPage passes on. */
 	async function stalledBodyError(): Promise<string> {
@@ -654,6 +683,22 @@ describe("read URL refused for one user agent", () => {
 			readError: true,
 		},
 		{
+			outcome: "its HTTP 503 to the second user agent, with no wall saved",
+			before: [rawBare403],
+			status: "503 Service Unavailable",
+			code: 503,
+			contentType: "application/json",
+			readError: true,
+		},
+		{
+			outcome: "its HTTP 503 after an earlier agent's connection dropped",
+			before: [rawDroppedConnection],
+			status: "503 Service Unavailable",
+			code: 503,
+			contentType: "application/json",
+			readError: true,
+		},
+		{
 			outcome: "curl's wall before it",
 			before: [rawCloudflareWall],
 			status: "403 Forbidden",
@@ -675,11 +720,7 @@ describe("read URL refused for one user agent", () => {
 	])(
 		"reports $outcome when a rate-limited refusal's body breaks off, asking again under no agent",
 		async ({ headers = {}, before = [], status, code, blockedBy, contentType, content = "", readError }) => {
-			const { url, agents } = serveRaw(() => {
-				const earlier = agents.length - 1;
-				if (earlier < before.length) return before[earlier];
-				return earlier === before.length ? { ...rawRateLimited(status), breaksOff: true } : rawArticle;
-			});
+			const { url, agents } = serveRaw(inTurn(...before, { ...rawRateLimited(status), breaksOff: true }));
 
 			const result = await loadPage(url, { headers });
 
@@ -722,13 +763,9 @@ describe("read URL refused for one user agent", () => {
 	])(
 		"reports $outcome when a rate-limited refusal's body outlasts the timeout",
 		async ({ before, code, blockedBy, readError }) => {
-			const { url, agents } = serveRaw(() => {
-				const earlier = agents.length - 1;
-				if (earlier < before.length) return before[earlier];
-				return earlier === before.length
-					? { ...rawRateLimited("503 Service Unavailable"), stalls: true }
-					: rawArticle;
-			});
+			const { url, agents } = serveRaw(
+				inTurn(...before, { ...rawRateLimited("503 Service Unavailable"), stalls: true }),
+			);
 
 			const result = await loadPage(url, { timeout: 1 });
 
@@ -880,7 +917,7 @@ describe("read URL refused for one user agent", () => {
 		// The saved challenge is the whole answer the caller gets: body, media type and truncation.
 		expect(result.status).toBe(200);
 		expect(result.blockedBy).toBe("JavaScript challenge");
-		expect(result.content).toContain("js_challenge");
+		expect(result.content).toBe('<html><body><input name="js_challenge"/></body></html>');
 		expect(result.contentType).toBe("text/html");
 		expect(result.truncated).toBe(false);
 		expect(result.error).toBeUndefined();
@@ -899,7 +936,8 @@ describe("read URL refused for one user agent", () => {
 
 		expect(result.blockedBy).toBe("JavaScript challenge");
 		expect(result.truncated).toBe(true);
-		expect(result.content.length).toBeLessThan(long.length);
+		// The challenge's own first 100 bytes, not an empty body and not the refusal's.
+		expect(result.content).toBe(long.slice(0, 100));
 		expect(agents).toHaveLength(2);
 	});
 
@@ -919,9 +957,12 @@ describe("read URL refused for one user agent", () => {
 		expect(result.blockedBy).toBe("Cloudflare");
 		expect(result.finalUrl).toBe(url.replace("/repos/owner/repo", "/wall"));
 		// Curl's own wall, not the counted refusal's: its media type, and no read error of its own.
+		// The wall's body was never read, since curl's refusal was not the answer at the time.
 		expect(result.contentType).toBe("text/html");
+		expect(result.content).toBe("");
 		expect(result.error).toBeUndefined();
 		expect(agents).toHaveLength(3);
+		expect(agents[2]).toContain("TextBot");
 	});
 
 	it("reads at most maxBytes of a rate-limited refusal", async () => {
@@ -945,11 +986,7 @@ describe("read URL refused for one user agent", () => {
 	])(
 		"asks a caller's own User-Agent again when an uncounted refusal's body breaks off$when",
 		async ({ before, refusal }) => {
-			const { url, agents } = serveRaw(() => {
-				const earlier = agents.length - 1;
-				if (earlier < before.length) return before[earlier];
-				return earlier === before.length ? { ...refusal, breaksOff: true } : rawArticle;
-			});
+			const { url, agents } = serveRaw(inTurn(...before, { ...refusal, breaksOff: true }));
 
 			const result = await loadPage(url, { headers: { "User-Agent": "omp/test" } });
 
@@ -971,28 +1008,53 @@ describe("read URL refused for one user agent", () => {
 		expect(agents).toEqual(["curl/8.0"]);
 	});
 
-	it("stops when the caller cancels while a rate-limited refusal's body is still arriving", async () => {
+	it.each<{ when: string; before: RawAnswer[] }>([
+		{ when: "", before: [] },
+		{ when: ", also when an earlier agent's wall is saved", before: [rawCloudflareWall] },
+	])(
+		"stops when the caller cancels while a rate-limited refusal's body is still arriving$when",
+		async ({ before }) => {
+			const controller = new AbortController();
+			const { url, agents } = serveRaw(inTurn(...before, { ...rawRateLimited("403 Forbidden"), stalls: true }));
+			// The caller cancels at loadPage's first read of the refusal's body, after it saw the headers.
+			const cancelAtBody = (response: Response) =>
+				new Response(
+					new ReadableStream<Uint8Array>(
+						{
+							pull(stream) {
+								controller.abort();
+								stream.error(new Error("cancelled"));
+							},
+						},
+						{ highWaterMark: 0 },
+					),
+					{ status: response.status, headers: response.headers },
+				);
+
+			await expect(
+				observingFetch(cancelAtBody, () => within(loadPage(url, { signal: controller.signal }))),
+			).rejects.toBeInstanceOf(ToolAbortError);
+			expect(agents).toHaveLength(before.length + 1);
+		},
+	);
+
+	it("stops at the caller's cancel while a rate-limited refusal's body stalls, with no wait for the read", async () => {
 		const controller = new AbortController();
 		const { url, agents } = serveRaw(() => ({ ...rawRateLimited("403 Forbidden"), stalls: true }));
-		// The caller cancels at loadPage's first read of the refusal's body, after it saw the headers.
-		const cancelAtBody = (response: Response) =>
-			new Response(
-				new ReadableStream<Uint8Array>(
-					{
-						pull(stream) {
-							controller.abort();
-							stream.error(new Error("cancelled"));
-						},
-					},
-					{ highWaterMark: 0 },
-				),
-				{ status: response.status, headers: response.headers },
-			);
+		// Nothing here replaces the body: the stalled read ends because the caller's signal reaches
+		// fetch itself. A read that does not carry the signal waits out its own timeout instead.
+		let answered = 0;
+		const cancelAfter = (response: Response) => {
+			answered = performance.now();
+			controller.abort();
+			return response;
+		};
 
 		await expect(
-			within(observingFetch(cancelAtBody, () => loadPage(url, { signal: controller.signal }))),
+			observingFetch(cancelAfter, () => within(loadPage(url, { signal: controller.signal }))),
 		).rejects.toBeInstanceOf(ToolAbortError);
-		expect(agents).toHaveLength(1);
+		expect(performance.now() - answered).toBeLessThan(RETURN_DEADLINE_MS);
+		expect(agents).toEqual(["curl/8.0"]);
 	});
 
 	it("returns a rate-limited answer to a POST after one request", async () => {
@@ -1098,6 +1160,8 @@ describe("read URL refused for one user agent", () => {
 		expect(result.status).toBe(403);
 		expect(result.blockedBy).toBe("Cloudflare");
 		expect(result.contentType).toBe("text/html");
+		// The wall's body was never read: a refusal that names its wall in a header costs one read.
+		expect(result.content).toBe("");
 		expect(result.error).toBeUndefined();
 		expect(agents).toHaveLength(2);
 		expect(agents[1]).toContain("TextBot");
@@ -1144,7 +1208,7 @@ describe("read URL refused for one user agent", () => {
 
 		await expect(
 			observingFetch(cancelAfter, () =>
-				loadPage(url, { headers: { "User-Agent": "omp/test" }, signal: controller.signal }),
+				within(loadPage(url, { headers: { "User-Agent": "omp/test" }, signal: controller.signal })),
 			),
 		).rejects.toBeInstanceOf(ToolAbortError);
 		expect(performance.now() - started).toBeLessThan(5_000);
@@ -1201,7 +1265,8 @@ describe("read URL refused for one user agent", () => {
 	});
 
 	it("still reads the page from the next user agent after a 418 wall that carries a counter", async () => {
-		// Only 403, 429, 503 and 999 are statuses a site refuses a user agent with.
+		// The counter rule covers the four statuses a site refuses a user agent with: 403, 429, 503
+		// and 999. A 418 is none of them, so the rotation goes on.
 		const { url, agents } = serveAgents(agent =>
 			agent.startsWith("curl/")
 				? new Response("<html><script>window._cf_chl_opt={}</script></html>", {
