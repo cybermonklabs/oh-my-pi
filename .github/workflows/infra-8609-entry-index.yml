@@ -1,0 +1,66 @@
+# Scratch, not for a merge (INFRA-8609): how often entry-index-lists.test.ts's count of heap bytes fails on the line and
+# on the line with the old line's ports, alone and behind the two files that ran before it in run 52441337923.
+name: infra-8609 entry index bytes
+on:
+  push:
+    branches: ["infra-8609/scratch-entry-index-*"]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  measure:
+    name: ${{ matrix.side }} ${{ matrix.mode }} ${{ matrix.part }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 80
+    strategy:
+      fail-fast: false
+      matrix:
+        side: [line, merge]
+        mode: [batch]
+        part: [1, 2, 3]
+        include:
+          - { side: line, mode: alone, part: 1 }
+          - { side: merge, mode: alone, part: 1 }
+          - { side: line, mode: keep, part: 1 }
+          - { side: merge, mode: keep, part: 1 }
+    env:
+      SC: ${{ github.workspace }}/sc
+      SC_TREE: ${{ github.workspace }}/tree
+      TOOL: ${{ github.workspace }}/tool
+      OUT: ${{ github.workspace }}/out
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: tool
+          persist-credentials: false
+          sparse-checkout: |
+            .github/sami-checks
+            .github/sami
+            .github/infra-8609
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: tree
+          ref: ${{ matrix.side == 'line' && '83c90bb62279a74fe449b0da2afcf4b44bcd1443' || 'f4462f8408856f6056e2aceec72475c9f1aa9090' }}
+          persist-credentials: false
+      - name: bun 1.4.5
+        run: bash tool/.github/sami-checks/bun.sh
+      - name: bun install
+        working-directory: tree
+        run: bun install --frozen-lockfile
+      # The addon that the failed run built and loaded, on both sides.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: sc-natives
+          run-id: 52441337923
+          github-token: ${{ github.token }}
+          path: ${{ github.workspace }}/tree/packages/natives/native
+      - name: The only addon a workspace load reads
+        run: bash tool/.github/sami-checks/bun.sh addon
+      - name: Measure
+        run: bash tool/.github/infra-8609/run.sh "${{ matrix.side }}" "${{ matrix.mode }}" 20
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ always() }}
+        with:
+          name: entry-index-${{ matrix.side }}-${{ matrix.mode }}-${{ matrix.part }}
+          path: ${{ github.workspace }}/out/
+          retention-days: 14
