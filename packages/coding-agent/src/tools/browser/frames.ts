@@ -76,11 +76,17 @@ export interface BrowserFrameApi {
 	screenshot(selector?: string): Promise<string>;
 }
 
+/**
+ * What a guarded operation runs. One that found its selector's element calls `matched`, which ends the zero-match watchdog
+ * and resolves once no look of it is left on the page.
+ */
+export type OperationBody<T> = (signal: AbortSignal, matched: () => Promise<void>) => Promise<T>;
+
 /** Per-operation guard supplied by the tab worker. */
 export type FrameOperation = <T>(
 	label: string,
 	deadlineMs: number,
-	operation: (signal: AbortSignal) => Promise<T>,
+	operation: OperationBody<T>,
 	selectorOptions?: { selector?: string; zeroMatchAfterMs?: number },
 ) => Promise<T>;
 
@@ -270,7 +276,11 @@ export function createFrameApi(frame: Frame, hooks: FrameApiHooks): BrowserFrame
 		hooks.act(
 			label,
 			hooks.actionOpMs,
-			async signal => await withHandle(await resolve(signal), handle => run(handle, signal)),
+			async (signal, matched) =>
+				await withHandle(await resolve(signal), async handle => {
+					await matched();
+					return await run(handle, signal);
+				}),
 			matchOptions(selector),
 		);
 	/**

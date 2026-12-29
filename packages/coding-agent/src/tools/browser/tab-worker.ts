@@ -261,6 +261,7 @@ import {
 	createFrameApi,
 	devtoolsFrameId,
 	listFrames,
+	type OperationBody,
 	resolveFrame,
 } from "./frames";
 import {
@@ -3076,7 +3077,7 @@ export class WorkerCore {
 		label: string,
 		cellSignal: AbortSignal,
 		perOpTimeoutMs: number,
-		fn: (signal: AbortSignal) => Promise<T>,
+		fn: OperationBody<T>,
 		opts?: OpOptions,
 	): Promise<T> {
 		const opId = active.opCounter++;
@@ -3107,10 +3108,24 @@ export class WorkerCore {
 					arming.catch(() => undefined),
 				);
 			if (opts?.awaitNavigation) await this.#awaitRequestedNavigation(opSignal, perOpTimeoutMs);
-			if (!watchdog && !dialogs) return await fn(opSignal);
+			if (!watchdog && !dialogs) return await fn(opSignal, async () => {});
 			const racedSignal = AbortSignal.any([opSignal, earlyAc.signal]);
-			const racers = [fn(racedSignal)];
-			if (watchdog) racers.push(this.#zeroMatchWatchdog(watchdog.selector, label, watchdog.afterMs, racedSignal));
+			const matchedAc = new AbortController();
+			let watching: Promise<void> | undefined;
+			const matched = async (): Promise<void> => {
+				matchedAc.abort();
+				await untilAborted(racedSignal, async () => await watching);
+			};
+			const racers = [fn(racedSignal, matched)];
+			if (watchdog) {
+				watching = this.#zeroMatchWatchdog(
+					watchdog.selector,
+					label,
+					watchdog.afterMs,
+					AbortSignal.any([racedSignal, matchedAc.signal]),
+				);
+				racers.push(watching.then(() => new Promise<never>(() => {})));
+			}
 			if (dialogs) {
 				racers.push(
 					// The finally tears the call down once this settles the race.
@@ -3161,12 +3176,12 @@ export class WorkerCore {
 	 * Fail-fast arm raced against a selector op: rejects once the selector has matched
 	 * nothing for the whole `afterMs` window, so a wrong selector or wrong page (consent
 	 * wall, pre-navigation document) costs ~2s instead of the full action deadline.
-	 * Disarms — hangs until the settled race drops it — the moment at least one element
-	 * matches; an inconclusive probe (mid-navigation, detached frame) never counts
+	 * Disarms — resolves — the moment at least one element matches or `signal` aborts; an
+	 * inconclusive probe (mid-navigation, detached frame) never counts
 	 * toward the zero-match window. An endless window (`Number.POSITIVE_INFINITY`) only
 	 * refuses plain CSS the page cannot parse, and parses it without searching the page.
 	 */
-	async #zeroMatchWatchdog(selector: string, label: string, afterMs: number, signal: AbortSignal): Promise<never> {
+	async #zeroMatchWatchdog(selector: string, label: string, afterMs: number, signal: AbortSignal): Promise<void> {
 		const page = this.#requirePage();
 		const resolved = normalizeSelector(selector);
 		const parseOnly = afterMs === Number.POSITIVE_INFINITY;
@@ -3198,7 +3213,7 @@ export class WorkerCore {
 				}
 				// Otherwise inconclusive (mid-navigation, detached frame) — keep polling without advancing toward failure.
 			}
-			if (count !== null && count > 0) break;
+			if (signal.aborted || (count !== null && count > 0)) break;
 			if (count === 0 && Date.now() >= deadline) {
 				throw new ToolError(`${label} failed fast after ${afterMs}ms${formatSelectorMatchHint(0)}`);
 			}
@@ -3208,7 +3223,6 @@ export class WorkerCore {
 				break;
 			}
 		}
-		return await new Promise<never>(() => {});
 	}
 
 	/**
@@ -3279,12 +3293,8 @@ export class WorkerCore {
 		const waitMs = (explicit?: number): number => resolveWaitTimeout(timeoutMs, explicit);
 		const INF = Number.POSITIVE_INFINITY;
 		const shots: ScreenshotRun = { session, output, screenshots, pointer: this.#pointerSpace };
-		const op = <T>(
-			label: string,
-			perOpMs: number,
-			fn: (sig: AbortSignal) => Promise<T>,
-			selectorOpts?: OpOptions,
-		): Promise<T> => markHandled(this.#runOp(active, label, signal, perOpMs, fn, selectorOpts));
+		const op = <T>(label: string, perOpMs: number, fn: OperationBody<T>, selectorOpts?: OpOptions): Promise<T> =>
+			markHandled(this.#runOp(active, label, signal, perOpMs, fn, selectorOpts));
 		// Calls on the document (reads, actions, waits for its content) reach the page a navigation the page requested
 		// brings, not the one it leaves; `read` also reruns once when a navigation takes its context mid-call. Waits for
 		// events (navigation, response, download), dialogs and network setup run at once: they may be what the
@@ -3297,33 +3307,24 @@ export class WorkerCore {
 			});
 		// An action marks the next look for settling; `input` runs at once, as `op` does (raw input, navigations,
 		// handle and frame actions, dialogs), and `act` keeps the navigation barrier for selector actions.
-		const input = <T>(
-			label: string,
-			perOpMs: number,
-			fn: (sig: AbortSignal) => Promise<T>,
-			selectorOpts?: OpOptions,
-		): Promise<T> =>
+		const input = <T>(label: string, perOpMs: number, fn: OperationBody<T>, selectorOpts?: OpOptions): Promise<T> =>
 			op(
 				label,
 				perOpMs,
-				sig => {
+				(sig, matched) => {
 					this.#actionRequestSeq ??= this.#requireNetwork().nextRequestSeq;
 					this.#actionGeneration++;
-					return fn(sig);
+					return fn(sig, matched);
 				},
 				selectorOpts,
 			);
-		const act = <T>(
-			label: string,
-			perOpMs: number,
-			fn: (sig: AbortSignal) => Promise<T>,
-			selectorOpts?: OpOptions,
-		): Promise<T> => input(label, perOpMs, fn, { dialog: "blocks", ...selectorOpts, awaitNavigation: true });
+		const act = <T>(label: string, perOpMs: number, fn: OperationBody<T>, selectorOpts?: OpOptions): Promise<T> =>
+			input(label, perOpMs, fn, { dialog: "blocks", ...selectorOpts, awaitNavigation: true });
 		// Reads and waits that shared the navigation barrier with actions keep it without marking an action.
 		const documentOp = <T>(
 			label: string,
 			perOpMs: number,
-			fn: (sig: AbortSignal) => Promise<T>,
+			fn: OperationBody<T>,
 			selectorOpts?: OpOptions,
 		): Promise<T> => op(label, perOpMs, fn, { dialog: "blocks", ...selectorOpts, awaitNavigation: true });
 		// Hand user-facing handles the fail-fast per-op guard so their interactive
@@ -3486,9 +3487,11 @@ export class WorkerCore {
 				act(
 					`tab.fill(${JSON.stringify(selector)})`,
 					actionOpMs,
-					async sig => {
+					async (sig, matched) => {
 						const handle = await this.#resolveActionHandle(selector, actionOpMs, sig);
 						try {
+							// The watchdog's look requests user activation, which the page may spend on the fill's input.
+							await matched();
 							return reportFill(
 								await fillViaHandle(handle, value, `tab.fill(${JSON.stringify(selector)})`, sig),
 							);
