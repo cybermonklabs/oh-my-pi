@@ -914,60 +914,112 @@ export function createTicketedAuthGatewayRouter(
 	return createAuthGatewayRouter({ ...options, fetch: ticketedFetch(ticket, options.fetch) });
 }
 
-/** A function whose call checks `ticket` first. */
-function checkedCall<Args extends unknown[], Result>(
+/**
+ * `call`, a send whose last parameter is its options, with each request it sends going through {@link ticketedFetch}
+ * over `options.fetch`: it waits out `/pause` and checks `ticket` as the last step before it leaves. `model`, the
+ * first argument, is given to the fetch, so its model-call guards are read there, unless `guarded` is false.
+ */
+function fetchingCall<Args extends unknown[], Result>(
 	ticket: SendTicket,
 	call: (...args: Args) => Result,
+	guarded = true,
 ): (...args: Args) => Result {
+	const optionsAt = call.length - 1;
 	return (...args) => {
-		checkTicket(ticket);
-		return call(...args);
+		const sent = [...args] as unknown[];
+		const options = sent[optionsAt] as { fetch?: FetchImpl } | undefined;
+		const model = guarded ? (sent[0] as Model<Api>) : undefined;
+		sent[optionsAt] = { ...options, fetch: ticketedFetch(ticket, options?.fetch, model) };
+		return call(...(sent as Args));
 	};
+}
+
+/** `judge` with `ticket`'s hold ({@link sendHold}) in each judgment call's options, after the caller's own hold. */
+function ticketedJudge(judge: NativeJudge, ticket: SendTicket): NativeJudge {
+	const send = judge.judge.bind(judge);
+	judge.judge = (request, options) => send(request, withTicketHold(ticket, options));
+	return judge;
 }
 
 /**
  * pi-ai's root send functions for a legacy extension (`extensibility/legacy-pi-ai-shim.ts`), each sending with
- * `ticket`. The chat functions go through {@link sendStream} and {@link sendComplete}; every other one checks the
- * ticket as it is called.
+ * `ticket` through this module's gates. The chat functions take the ticket's hold as {@link sendStream} and
+ * {@link sendComplete} do; the judges take it in each judgment call's options, as {@link nativeJudgeTransport} does;
+ * every other one sends through {@link ticketedFetch}. Transcription reads no model-call guard, as
+ * {@link sendTranscription}.
  */
 export function legacyPiAiSends(ticket: SendTicket) {
 	class TicketedNativeJudge extends NativeJudge {
 		constructor(...args: ConstructorParameters<typeof NativeJudge>) {
-			checkTicket(ticket);
 			super(...args);
+			ticketedJudge(this, ticket);
 		}
 	}
 	return {
 		NativeJudge: TicketedNativeJudge,
-		chatTextBackend: checkedCall(ticket, chatTextBackend),
-		complete: checkedCall(ticket, completeRequest),
+		chatTextBackend: ((model, options) => chatJudgeTransport(model, options, ticket)) as typeof chatTextBackend,
+		// `complete` and `stream` meet the gates `sendComplete` and `sendStream` apply: the cost gate at the start and in
+		// the last step, the in-flight caps, and the reply's cost added to the gate.
+		complete: (async (model, context, options) => {
+			const gates = gatesOf(ticket);
+			admitCost(gates);
+			const send = beginSend(ticket, options as SimpleStreamOptions | undefined, gates);
+			let reply: AssistantMessage;
+			const release = await inFlightSlots(gates, model.provider, send.options.signal, true);
+			try {
+				reply = await completeRequest(model, context, send.options as typeof options);
+			} catch (error) {
+				throw send.refusal ?? error;
+			} finally {
+				release?.();
+			}
+			gates?.costGate()?.record(reply.usage?.cost?.total ?? 0);
+			if (send.refusal !== undefined && reply.stopReason !== "stop") throw send.refusal;
+			return reply;
+		}) as typeof completeRequest,
 		completeSimple: ((model, context, options) =>
 			sendComplete(model, context, options, ticket)) as typeof completeSimple,
-		createNativeJudge: checkedCall(ticket, createNativeJudge),
-		downloadOpenRouterVideo: checkedCall(ticket, downloadOpenRouterVideo),
-		downloadVideo: checkedCall(ticket, downloadVideo),
-		embed: checkedCall(ticket, embed),
-		embedOpenAI: checkedCall(ticket, embedOpenAI),
-		generateAntigravityImage: checkedCall(ticket, generateAntigravityImage),
-		generateFactoryDroidImage: checkedCall(ticket, generateFactoryDroidImage),
-		generateGoogleImage: checkedCall(ticket, generateGoogleImage),
-		generateHostedImage: checkedCall(ticket, generateHostedImage),
-		generateImage: checkedCall(ticket, generateImage),
-		generateOpenAIImage: checkedCall(ticket, generateOpenAIImage),
-		generateOpenRouterImage: checkedCall(ticket, generateOpenRouterImage),
-		pollOpenRouterVideo: checkedCall(ticket, pollOpenRouterVideo),
-		pollVideo: checkedCall(ticket, pollVideo),
-		postSpeechRequest: checkedCall(ticket, postSpeechRequest),
-		rerank: checkedCall(ticket, rerank),
-		rerankOpenRouter: checkedCall(ticket, rerankOpenRouter),
-		stream: checkedCall(ticket, streamRequest),
+		createNativeJudge: ((model, connection) =>
+			ticketedJudge(createNativeJudge(model, connection), ticket)) as typeof createNativeJudge,
+		downloadOpenRouterVideo: fetchingCall(ticket, downloadOpenRouterVideo),
+		downloadVideo: fetchingCall(ticket, downloadVideo),
+		embed: fetchingCall(ticket, embed),
+		embedOpenAI: fetchingCall(ticket, embedOpenAI),
+		generateAntigravityImage: fetchingCall(ticket, generateAntigravityImage),
+		generateFactoryDroidImage: fetchingCall(ticket, generateFactoryDroidImage),
+		generateGoogleImage: fetchingCall(ticket, generateGoogleImage),
+		generateHostedImage: fetchingCall(ticket, generateHostedImage),
+		generateImage: fetchingCall(ticket, generateImage),
+		generateOpenAIImage: fetchingCall(ticket, generateOpenAIImage),
+		generateOpenRouterImage: fetchingCall(ticket, generateOpenRouterImage),
+		pollOpenRouterVideo: fetchingCall(ticket, pollOpenRouterVideo),
+		pollVideo: fetchingCall(ticket, pollVideo),
+		postSpeechRequest: fetchingCall(ticket, postSpeechRequest),
+		rerank: fetchingCall(ticket, rerank),
+		rerankOpenRouter: fetchingCall(ticket, rerankOpenRouter),
+		stream: ((model, context, options) => {
+			const gates = gatesOf(ticket);
+			admitCost(gates);
+			const gate = gates?.costGate();
+			const send = beginSend(ticket, options as SimpleStreamOptions | undefined, gates);
+			let opening: AssistantMessageEventStream | Promise<AssistantMessageEventStream>;
+			try {
+				opening = openWithinCaps(gates, model.provider, send.options.signal, true, () =>
+					streamRequest(model, context, send.options as typeof options),
+				);
+			} catch (error) {
+				throw send.refusal ?? error;
+			}
+			const stream = endingOnRefusal(opening, send);
+			return gate ? gate.meter(stream) : stream;
+		}) as typeof streamRequest,
 		streamSimple: ((model, context, options) => sendStream(model, context, options, ticket)) as typeof streamSimple,
-		submitOpenRouterVideo: checkedCall(ticket, submitOpenRouterVideo),
-		submitVideo: checkedCall(ticket, submitVideo),
-		synthesizeOpenAiSpeech: checkedCall(ticket, synthesizeOpenAiSpeech),
-		synthesizeSpeech: checkedCall(ticket, synthesizeSpeech),
-		synthesizeXaiSpeech: checkedCall(ticket, synthesizeXaiSpeech),
-		transcribeAudio: checkedCall(ticket, transcribeAudio),
-		transcribeOpenAI: checkedCall(ticket, transcribeOpenAI),
+		submitOpenRouterVideo: fetchingCall(ticket, submitOpenRouterVideo),
+		submitVideo: fetchingCall(ticket, submitVideo),
+		synthesizeOpenAiSpeech: fetchingCall(ticket, synthesizeOpenAiSpeech),
+		synthesizeSpeech: fetchingCall(ticket, synthesizeSpeech),
+		synthesizeXaiSpeech: fetchingCall(ticket, synthesizeXaiSpeech),
+		transcribeAudio: fetchingCall(ticket, transcribeAudio, false),
+		transcribeOpenAI: fetchingCall(ticket, transcribeOpenAI, false),
 	};
 }
