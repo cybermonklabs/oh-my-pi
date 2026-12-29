@@ -443,6 +443,10 @@ async function runPrintModeCore(
 	session.sessionManager.onPersistenceNotice(notice => {
 		writeStderrLine(`Warning: ${formatPersistenceNotice(notice)}`);
 	});
+	// Print mode has no status line, so a wait says so on stderr, where the user reads everything else.
+	session.sessionManager.onWaitNotice(line => {
+		writeStderrLine(`Warning: session ${line}`);
+	});
 
 	const timeoutMs = resolveMCPTimeoutMs();
 	const strict = $flag("OMP_MCP_REQUIRE_READY");

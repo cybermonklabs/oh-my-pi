@@ -1089,8 +1089,30 @@ export interface SessionStorage {
 	 */
 	drainSessions?(
 		files: () => readonly string[],
-		options?: { boundMs?: number; giveUp?: () => boolean },
+		options?: {
+			boundMs?: number;
+			giveUp?: () => boolean;
+			/**
+			 * A path this scan may not WAIT for, although it is under one of `files`'s trees: the caller reports it
+			 * rather than waiting (a session this manager left, which another writer now holds). Its writes still
+			 * run; this scan simply does not stand behind them.
+			 */
+			skip?: (path: string) => boolean;
+		},
 	): Promise<readonly string[]>;
+	/**
+	 * The paths with a write queued now that has not settled, for an operator or a session to read before it ends
+	 * anything. Read-only: it waits for nothing and takes no failure. A store whose writes are complete when the
+	 * call returns omits it.
+	 */
+	pendingWritePaths?(): readonly string[];
+	/**
+	 * The paths holding a write failure that no {@link drain} has reported yet, read without taking it: the
+	 * manager that owns the session must still learn of it from its own drain. For a close, which can then say
+	 * that a refusal is there without taking the report away from that manager, and for an operator asking what
+	 * the store is holding. A store whose writes are complete when the call returns omits it.
+	 */
+	refusedWritePaths?(): readonly string[];
 	/**
 	 * Wait until this storage may queue more transcript appends. Returns `undefined` at once, with nothing to
 	 * await, while the appends it has queued and not yet settled are at or under the point where its turns start

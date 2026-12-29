@@ -7,7 +7,11 @@
  */
 import { describe, expect, it } from "bun:test";
 import * as path from "node:path";
-import { SessionManager, type SessionPersistenceNotice } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import {
+	SessionManager,
+	type SessionPersistenceNotice,
+	setSessionSwitchDrainBoundMs,
+} from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import type { SessionAcquireOptions, SessionStorageWriter } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import type {
 	SqlSessionStorage,
@@ -1253,14 +1257,13 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 		for (const heldFormer of [true, false]) {
 			it(
 				heldFormer
-					? "waits, under the close's bound, for a new writer's hold on the session it left"
+					? "returns while a new writer of the session it left holds that session, and reports it"
 					: "returns while another writer holds a session it never opened",
 				async () => {
-					// A subagent of the file this manager left can still write there after the switch, and the
-					// process may exit once this close returns, so the close waits for that file's writes: for a
-					// write another writer of it began too, since the store knows a write by its path, not by the
-					// manager that began it. That wait is not without end: it runs under the close's bound
-					// (SESSION_CLOSE_DRAIN_BOUND_MS), and the close then names the path and rejects.
+					// A new writer of the file this manager left holds that file for as long as its own work takes,
+					// and a switch away is not an exit: the close returns and REPORTS the path rather than
+					// standing behind that writer. A subagent's transcript under the left session is another
+					// matter, and is waited for (see sql-session-close-left): that write is this process's own.
 					// The second case, a file this manager never opened, is the control: a close that waits there
 					// as well would be waiting for the whole store again, which is the 96-minute hold.
 					await using db = await openLeaseDb(adapter, url ?? "");
@@ -1282,6 +1285,10 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 					await store.writeText(former, transcript(parentId, "before the switch"));
 					await store.writeText(current, transcript(workerId, "the switch target"));
 					await store.writeText(unrelated, transcript(otherId, "another session"));
+					// The bound the close gives a session it left is set here, in the test: under `bun test` the
+					// preload strips every `OMP_*` name but `OMP_TEST_*`, so an environment override would
+					// measure nothing and look like a working instrument.
+					setSessionSwitchDrainBoundMs(300);
 					const manager = await SessionManager.open(former, path.dirname(former), store, {
 						suppressBreadcrumb: true,
 					});
@@ -1305,6 +1312,8 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 					const writing = store.writeText(held, transcript(holderId, `republished with blob:sha256:${hash}`));
 					let closing: Promise<void> | undefined;
 					let closedWhileHeld: boolean;
+					const said: string[] = [];
+					const stopSaying = manager.onWaitNotice(line => said.push(line));
 					try {
 						await Promise.race([
 							gate.paused(),
@@ -1324,12 +1333,15 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 						gate.open();
 						await Promise.all([closing, writing]);
 						release();
+						stopSaying();
+						setSessionSwitchDrainBoundMs(undefined);
 						await store.drain(held);
 					}
 					expect({
 						closedWhileHeld,
+						reported: heldFormer ? said.some(line => line.includes(held)) : true,
 						republished: (await db.row(held))?.content.includes(hash),
-					}).toEqual({ closedWhileHeld: !heldFormer, republished: true });
+					}).toEqual({ closedWhileHeld: true, reported: true, republished: true });
 				},
 				60_000,
 			);

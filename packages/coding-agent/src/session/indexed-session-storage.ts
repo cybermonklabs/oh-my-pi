@@ -937,19 +937,34 @@ function refreshingChunkReads(
  * AFTER every path it covered went quiet: the scan did its work, and a caller needs no wider drain to be sure
  * the writes settled. A rejection without this mark says only that the scan stopped.
  */
-const SESSION_SCAN_REPORTED = Symbol.for("omp.session.scanReported");
+export class SessionScanReportedError extends Error {
+	constructor(
+		/** The write failure the scan collected; also this error's `cause`. */
+		readonly failure: unknown,
+	) {
+		super(failure instanceof Error ? failure.message : String(failure), { cause: failure });
+		this.name = "SessionScanReportedError";
+	}
+}
 
-/** Mark `error` as a failure a finished session scan reports ({@link sessionScanReported}). */
-export function markSessionScanReported<T>(error: T): T {
-	if (error !== null && typeof error === "object") (error as Record<symbol, unknown>)[SESSION_SCAN_REPORTED] = true;
-	return error;
+/**
+ * `failure` as a rejection that says the scan finished. A wrapper, never a mark written onto `failure` itself: a
+ * frozen error throws a TypeError in place of the failure when written to, an error raised on another path and
+ * rethrown here would carry the mark away with it, and an error object a store reuses would make every later
+ * close read a stopped scan as a finished one.
+ */
+export function markSessionScanReported(failure: unknown): SessionScanReportedError {
+	return failure instanceof SessionScanReportedError ? failure : new SessionScanReportedError(failure);
 }
 
 /** Whether `error` came from a session scan that finished ({@link markSessionScanReported}). */
 export function sessionScanReported(error: unknown): boolean {
-	return (
-		error !== null && typeof error === "object" && (error as Record<symbol, unknown>)[SESSION_SCAN_REPORTED] === true
-	);
+	return error instanceof SessionScanReportedError;
+}
+
+/** The write failure a finished scan's rejection carries, or `error` itself when it carries none. */
+export function sessionScanFailure(error: unknown): unknown {
+	return error instanceof SessionScanReportedError ? error.failure : error;
 }
 
 export class IndexedSessionStorage implements SessionStorage {
@@ -1513,6 +1528,25 @@ export class IndexedSessionStorage implements SessionStorage {
 	}
 
 	/**
+	 * The failure the store kept for `path`, taken without waiting: {@link drain}'s report for a path already
+	 * quiet, with no await in it, so nothing can be queued between the look that found the path quiet and this.
+	 */
+	#takeFailure(path: string): unknown {
+		const own = this.#drainErrors.get(path);
+		this.#drainErrors.delete(path);
+		const unconfirmed = this.#unconfirmedFailure;
+		if (own) {
+			unconfirmed?.reportedTo.add(path);
+			return own;
+		}
+		if (unconfirmed && !unconfirmed.reportedTo.has(path)) {
+			unconfirmed.reportedTo.add(path);
+			return unconfirmed.error;
+		}
+		return undefined;
+	}
+
+	/**
 	 * Wait until one look finds no write queued on the sessions `files` names, their subagents' transcripts and
 	 * the rest of their trees ({@link keysOfSessions}), re-reading `files` at each look, so a write queued while
 	 * this waits counts too. No other path is waited for: with many sessions writing to one store, a moment with
@@ -1523,19 +1557,47 @@ export class IndexedSessionStorage implements SessionStorage {
 	 */
 	async drainSessions(
 		files: () => readonly string[],
-		options?: { boundMs?: number; giveUp?: () => boolean },
+		options?: { boundMs?: number; giveUp?: () => boolean; skip?: (path: string) => boolean },
 	): Promise<readonly string[]> {
 		const bound = options?.boundMs;
 		const giveUp = options?.giveUp;
+		const skip = options?.skip;
 		const deadline = bound === undefined ? undefined : Date.now() + Math.max(0, bound);
 		// Every path this scan waited for, for the failures below; `_openWork` stays the one place the work comes
 		// from, since a backend overrides it to add its own (the SQL store waits there for a left claim's release).
 		const covered = new Set<string>();
+		let failure: unknown;
 		for (;;) {
-			for (const path of this._pathsWithQueuedWrites().filter(keysOfSessions(files()))) covered.add(path);
-			const open = this._openWork(files());
-			if (open.length === 0) break;
-			const stillOpen = () => [...new Set(this._openWork(files()).map(work => work.path))];
+			const raw = keysOfSessions(files());
+			const mine = (path: string): boolean => raw(path) && !skip?.(path);
+			for (const path of this._pathsWithQueuedWrites().filter(mine)) covered.add(path);
+			const open = this._openWork(files()).filter(work => !skip?.(work.path));
+			if (open.length === 0) {
+				// Every path the scan covered is quiet NOW, and this turn does not yield again before it has taken
+				// their failures: a write that failed on one of them left its failure for that path's own drain,
+				// and after a close nothing drains these paths again, so an await here would both widen the window
+				// a new write can arrive in and leave the failure reported to nobody. The failures are read from
+				// the store's own record rather than through drain(), which would yield.
+				//
+				// A path whose write FAILED BEFORE this scan began holds no queued work, so no look above can see
+				// it. Its failure is NOT taken here: a sibling manager may hold that session open, and its own
+				// drain owes it the report ({@link refusedWritePaths} is how a closing session says it is there).
+				for (const path of covered) failure ??= this.#takeFailure(path);
+				// Then one more look, with the microtasks of that turn let through first: a write a caller queued
+				// while the scan was reading the last path has taken its place by then, and it is still this
+				// scan's to wait for. The failures above were taken BEFORE this yield, so nothing queued here can
+				// carry one away.
+				await Promise.resolve();
+				if (this._openWork(files()).filter(work => !skip?.(work.path)).length === 0) break;
+				continue;
+			}
+			const stillOpen = () => [
+				...new Set(
+					this._openWork(files())
+						.filter(work => !skip?.(work.path))
+						.map(work => work.path),
+				),
+			];
 			if (giveUp?.()) return stillOpen();
 			const left = deadline === undefined ? undefined : deadline - Date.now();
 			if (left !== undefined && left <= 0) return [...new Set(open.map(work => work.path))];
@@ -1548,17 +1610,26 @@ export class IndexedSessionStorage implements SessionStorage {
 				return stillOpen();
 			}
 		}
-		// Every path this scan covered is quiet. A write that failed on one of them left its failure for that
-		// path's own drain, and after a close nothing drains these paths again, so it would reach nobody: they are
-		// drained here, and the first failure is thrown with the mark that says this scan did finish.
-		let failure: unknown;
-		for (const path of covered) {
-			await this.drain(path).catch((error: unknown) => {
-				failure ??= error;
-			});
-		}
 		if (failure !== undefined) throw markSessionScanReported(failure);
 		return [];
+	}
+
+	/**
+	 * {@link SessionStorage.pendingWritePaths}. The set the drain waits on, read without waiting: before this,
+	 * nothing outside this class could ask which paths still hold a write, so an operator watching a session that
+	 * would not close saw exactly what one watching a slow disk saw.
+	 */
+	pendingWritePaths(): readonly string[] {
+		return this._pathsWithQueuedWrites();
+	}
+
+	/**
+	 * {@link SessionStorage.refusedWritePaths}. The paths holding a write failure that no drain has reported yet,
+	 * read WITHOUT taking it: the manager that owns such a session must still learn of it from its own drain, and
+	 * a session that closes beside it must still be able to say that the refusal is there.
+	 */
+	refusedWritePaths(): readonly string[] {
+		return [...this.#drainErrors.keys()];
 	}
 
 	ensureDirSync(_dir: string): void {
@@ -2487,24 +2558,18 @@ export class IndexedSessionStorage implements SessionStorage {
 		// delete that has reserved nothing is invisible to a close's scan, which then returns while it is in
 		// flight. The place is given up in the same turn as the real reservation below, so the path is never
 		// quiet in between.
-		const opening = this.#reserveAsyncWrite([sessionPath]);
-		// Its turn is never awaited: the reservation below does the ordering. See #publishAtomic on why this
-		// rejection belongs to no caller here.
-		opening.turn.catch(() => {});
-		let openingReleased = false;
-		const releaseOpening = (): void => {
-			if (openingReleased) return;
-			openingReleased = true;
-			opening.release();
-		};
+		const reserved = this.#reserveAsyncWrite([sessionPath]);
+		// Awaited inside the body, once the open has run. See #publishAtomic on why this rejection belongs to no
+		// caller here.
+		reserved.turn.catch(() => {});
 		try {
-			await this.#deleteSessionWithArtifacts(sessionPath, releaseOpening);
+			await this.#deleteSessionWithArtifacts(sessionPath, reserved);
 		} finally {
-			releaseOpening();
+			reserved.release();
 		}
 	}
 
-	async #deleteSessionWithArtifacts(sessionPath: string, reserved: () => void): Promise<void> {
+	async #deleteSessionWithArtifacts(sessionPath: string, reserved: AsyncWriteReservation): Promise<void> {
 		if (this.#deferredOpen) await this.pendingOpen();
 		const artifactsDir = sessionPath.slice(0, -6);
 		const prefix = artifactsDir.endsWith("/") ? artifactsDir : `${artifactsDir}/`;
@@ -2515,7 +2580,15 @@ export class IndexedSessionStorage implements SessionStorage {
 		// The session and the artifacts indexed now take their places at once. The placeholder goes in the same
 		// turn, after this call has reserved them: #reserveAsyncWrite reads the path's tail synchronously, so it
 		// chains behind the placeholder rather than waiting for it.
-		const ordered = this.#inAsyncWriteOrder(sessionPaths(), async () => {
+		// The artifact keys, which only the open index can name, take their places beside the session key's. The
+		// session key's own place is the one this call took before the open: giving it up to take another leaves
+		// the path quiet for a turn, and a close's scan that looks in that turn returns while the delete is in
+		// flight. This is why the work runs IN the first reservation rather than behind a second one.
+		const artifacts = this.#reserveAsyncWrite(this.#keysWithPrefix(prefix));
+		artifacts.turn.catch(() => {});
+		const ordered = (async () => {
+			await reserved.turn;
+			await artifacts.turn;
 			// The refresh captures rows committed so far. SQL, and Redis with a done
 			// path index, also remove directory rows found when deletion takes its
 			// locks. Redis without a done index removes only the captured paths.
@@ -2562,9 +2635,12 @@ export class IndexedSessionStorage implements SessionStorage {
 					},
 				);
 			}
-		});
-		reserved();
-		await ordered;
+		})();
+		try {
+			await ordered;
+		} finally {
+			artifacts.release();
+		}
 	}
 
 	/** A writer of `path`, which must be loaded: a truncate or an append extends the size the index holds. */

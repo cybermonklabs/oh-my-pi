@@ -18,10 +18,10 @@ import {
 import {
 	SESSION_CLOSE_DRAIN_BOUND_MS,
 	sessionCloseDrainBound,
-	sessionCloseDrainBoundMs,
 	SessionCloseNotDrainedError,
 	SessionManager,
 	setSessionCloseDrainBoundMs,
+	setSessionSwitchDrainBoundMs,
 } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { logger } from "@oh-my-pi/pi-utils";
 import { nextTurn, until } from "../helpers/refusing-session-stores";
@@ -519,7 +519,11 @@ describe("IndexedSessionStorage.drain of one path", () => {
 	});
 
 	for (const held of ["the file it left", "the file it holds"] as const) {
-		it(`a close waits for a held whole-body write of ${held}, whoever began it`, async () => {
+		it(`a close ${held === "the file it left" ? "returns past" : "waits for"} a held whole-body write of ${held}`, async () => {
+			// The file this manager LEFT is whoever writes it now; the file it HOLDS is its own. The bound the
+			// close gives a left file is set here, in the test, since the preload strips every `OMP_*` name that
+			// is not `OMP_TEST_*`: at zero the close does not stand behind that writer at all.
+			if (held === "the file it left") setSessionSwitchDrainBoundMs(0);
 			// The close waits for every write queued on the sessions this manager had, whichever writer began it: the
 			// store knows a write by its path, and a subagent of the left session writes under it with no claim of
 			// its own. The limit this states: another manager of this process that opened the left session again
@@ -562,19 +566,23 @@ describe("IndexedSessionStorage.drain of one path", () => {
 				backend.release();
 				await Promise.all([close, rewriting]);
 				if (writer !== manager) await writer.close();
+				setSessionSwitchDrainBoundMs(undefined);
 			}
 			expect({ switchedAwayFrom: left, heldWholeWrites: backend.heldFulls, closedWhileHeld }).toEqual({
 				switchedAwayFrom: [former],
 				heldWholeWrites: 1,
-				closedWhileHeld: false,
+				// The file this manager LEFT belongs to whoever writes it now: the close reports that path and
+				// returns. The file it HOLDS is its own, and it waits for every write on it.
+				closedWhileHeld: held === "the file it left",
 			});
 		});
 	}
 
-	it("a close already draining waits for a new writer of the file it left, and lands once that write does", async () => {
-		// The same new writer, starting after the close has entered its first drain of the file it holds: the close
-		// looks at the sessions it had again after that drain, so a write queued on the left file meanwhile is
-		// waited for, whoever began it.
+	it("a close already draining returns past a new writer of the file it left, and that write still lands", async () => {
+		setSessionSwitchDrainBoundMs(0);
+		// The same new writer, starting after the close has entered its first drain of the file it holds. The file
+		// this manager LEFT is that writer's now: the close reports it and returns, rather than standing behind a
+		// writer whose work is its own. The write lands all the same, in its own time.
 		const { backend, storage } = await indexedStore();
 		const manager = SessionManager.create("/cwd", "/sessions/main", storage, { suppressBreadcrumb: true });
 		manager.appendMessage({ role: "user", content: "a question", timestamp: Date.now() });
@@ -622,9 +630,10 @@ describe("IndexedSessionStorage.drain of one path", () => {
 			await Promise.all([close, rewriting]);
 			await writer.close();
 			storage.drain = drain;
+			setSessionSwitchDrainBoundMs(undefined);
 		}
 		expect({ closedWhileHeld, heldWholeWrites: backend.heldFulls }).toEqual({
-			closedWhileHeld: false,
+			closedWhileHeld: true,
 			heldWholeWrites: 1,
 		});
 	});
@@ -1117,9 +1126,10 @@ describe("SessionManager.close's bound on what it waits for", () => {
 		});
 	});
 
-	it("returns within the bound and names a session it left whose write another writer never settles", async () => {
-		// If this regresses, one writer that holds a file this manager left holds every close of this process: the
-		// limit that the drain of left sessions states is bounded by this and by nothing else.
+	it("returns while another writer holds a session it left, and reports that path", async () => {
+		// A switch away is not an exit: a writer that holds a file this manager LEFT is that writer's to finish,
+		// and a user who switched away may not be held behind it. If this regresses, one such writer holds every
+		// close of this process. The path is reported through the wait notice, and the close lands.
 		await withBound(async () => {
 			const { backend, storage } = await indexedStore();
 			const manager = SessionManager.create("/cwd", "/sessions/main", storage, { suppressBreadcrumb: true });
@@ -1134,14 +1144,18 @@ describe("SessionManager.close's bound on what it waits for", () => {
 			const { waiting, release } = backend.hold(former);
 			storage.openWriter(former).appendSync?.("another writer's line\n");
 			await until(() => waiting() > 0, "the other writer's append reaching the backend");
+			const said: string[] = [];
+			const stopSaying = manager.onWaitNotice(line => said.push(line));
 			const started = Date.now();
 			const failure = await failureOf(manager.close());
 			const tookMs = Date.now() - started;
 			release();
+			stopSaying();
 			expect({
-				named: failure instanceof SessionCloseNotDrainedError ? failure.paths.includes(former) : failure,
+				landed: failure === undefined,
+				reported: said.some(line => line.includes(former)),
 				withinCeiling: tookMs < CEILING_MS,
-			}).toEqual({ named: true, withinCeiling: true });
+			}).toEqual({ landed: true, reported: true, withinCeiling: true });
 		});
 	});
 

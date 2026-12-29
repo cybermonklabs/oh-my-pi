@@ -18,7 +18,12 @@ import * as path from "node:path";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { IndexedSessionStorage } from "@oh-my-pi/pi-coding-agent/session/indexed-session-storage";
-import { SessionManager, setSessionCloseDrainBoundMs } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import {
+	SessionFlushNotDrainedError,
+	SessionManager,
+	setSessionCloseDrainBoundMs,
+	setSessionFlushDrainBoundMs,
+} from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { createAssistantMessage } from "../helpers/agent-session-setup";
 import { HeldBackend, heldClient, holdOn } from "./held-session-backend";
 import { openLeaseDb, ROW_LEASE_BACKENDS, STILL, userTurn } from "./sql-session-lease-fixture";
@@ -61,6 +66,8 @@ describe("a close and a flush against a write that never settles (map-backed sto
 		AgentRegistry.resetGlobalForTests();
 		// The close's own deadline, set here as this file's doc says, so a run needs no environment.
 		setSessionCloseDrainBoundMs(CLOSE_DEADLINE_MS);
+		// The flush's own deadline too: under `bun test` the preload strips every `OMP_*` name but `OMP_TEST_*`.
+		setSessionFlushDrainBoundMs(CLOSE_DEADLINE_MS);
 		dir = await mkdtemp(path.join(tmpdir(), "drain-close-hang-"));
 	});
 
@@ -68,6 +75,7 @@ describe("a close and a flush against a write that never settles (map-backed sto
 		AgentRegistry.resetGlobalForTests();
 		AsyncJobManager.resetForTests();
 		setSessionCloseDrainBoundMs(undefined);
+		setSessionFlushDrainBoundMs(undefined);
 		await rm(dir, { recursive: true, force: true });
 	});
 
@@ -87,6 +95,29 @@ describe("a close and a flush against a write that never settles (map-backed sto
 		await closing.catch(() => undefined);
 		// A close that ends is right whether it reports the unsettled write or not; a close that hangs is the stall.
 		expect(outcome).not.toBe("hung");
+	}, 30_000);
+
+	it("H1: a flush ends although a write this manager started never settles", async () => {
+		// H1 for the flush: the pod's 96-minute holds were flushes, reached through flush() and through the
+		// route-hold path, not through close(). A flush that waits for ever is that stall in its own place.
+		const backend = new HeldBackend(HELD);
+		const storage = new IndexedSessionStorage(backend);
+		await storage.initialize();
+		const project = path.join(dir, "project");
+		const sessions = path.join(dir, "sessions", "-project-");
+		const manager = SessionManager.create(project, sessions, storage, { suppressBreadcrumb: true });
+		await manager.ensureOnDisk();
+		manager.appendMessage(createAssistantMessage(HELD));
+		await backend.issued.promise;
+		const flushing = manager.flush();
+		const outcome = await within(flushing, DEADLINE_MS);
+		const refusal = await flushing.catch((error: unknown) => error);
+		backend.release();
+		await manager.close().catch(() => undefined);
+		expect({ outcome, named: refusal instanceof SessionFlushNotDrainedError }).toEqual({
+			outcome: "failed: SessionFlushNotDrainedError",
+			named: true,
+		});
 	}, 30_000);
 
 	it("H2: a flush and a close end although an unrelated session's write never settles", async () => {
@@ -118,12 +149,15 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 			AgentRegistry.resetGlobalForTests();
 			// The close's own deadline, set here as this file's doc says, so a run needs no environment.
 			setSessionCloseDrainBoundMs(CLOSE_DEADLINE_MS);
+			// The flush's own deadline too: under `bun test` the preload strips every `OMP_*` name but `OMP_TEST_*`.
+			setSessionFlushDrainBoundMs(CLOSE_DEADLINE_MS);
 		});
 
 		afterEach(() => {
 			AgentRegistry.resetGlobalForTests();
 			AsyncJobManager.resetForTests();
 			setSessionCloseDrainBoundMs(undefined);
+			setSessionFlushDrainBoundMs(undefined);
 		});
 
 		it("H1: a close ends although a write this manager started never settles", async () => {
@@ -142,6 +176,28 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 			hold.open();
 			await closing.catch(() => undefined);
 			expect(outcome).not.toBe("hung");
+		}, 60_000);
+
+		it("H1: a flush ends although a write this manager started never settles", async () => {
+			await using db = await openLeaseDb(adapter, url ?? "");
+			const hold = holdOn(HELD);
+			const storage = await db.open({ lease: STILL, wrap: client => heldClient(client, hold) });
+			const project = db.dir.join("project");
+			const sessions = db.dir.join("sessions", "-project-");
+			const manager = SessionManager.create(project, sessions, storage, { suppressBreadcrumb: true });
+			manager.appendMessage(userTurn("start"));
+			await manager.flush();
+			manager.appendMessage(createAssistantMessage(HELD));
+			await hold.met;
+			const flushing = manager.flush();
+			const outcome = await within(flushing, DEADLINE_MS);
+			const refusal = await flushing.catch((error: unknown) => error);
+			hold.open();
+			await manager.close().catch(() => undefined);
+			expect({ outcome, named: refusal instanceof SessionFlushNotDrainedError }).toEqual({
+				outcome: "failed: SessionFlushNotDrainedError",
+				named: true,
+			});
 		}, 60_000);
 
 		it("H2: a flush and a close end although an unrelated session's write never settles", async () => {
