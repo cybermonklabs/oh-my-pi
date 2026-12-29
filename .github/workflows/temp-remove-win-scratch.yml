@@ -1,0 +1,41 @@
+# Scratch workflow of a fork member's scratch branches, never merged: runs
+# packages/utils/test/temp-remove.test.ts on windows-2025, which no workflow of the
+# repository does (the file skips everywhere but Windows). It runs on a push of these
+# branches only. The row passes only when bun exits 0 and reports 2 passing tests, no
+# skipped test and no failed test, so a file that skips itself reads as a failure.
+name: temp-remove scratch row on Windows
+on:
+  push:
+    branches: ['INFRA-3570/temp-remove-win*-sami']
+permissions:
+  contents: read
+jobs:
+  row:
+    runs-on: windows-2025
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.5
+      - name: install
+        run: bun install --frozen-lockfile
+      - name: temp-remove row
+        working-directory: packages/utils
+        run: |
+          set +e
+          echo "runner: $RUNNER_OS $(uname -a)"
+          echo "commit: $(git rev-parse HEAD)"
+          bun test test/temp-remove.test.ts < /dev/null > ../../row.log 2>&1
+          rc=$?
+          cat ../../row.log
+          pass=$(awk '$2 == "pass" && $1 ~ /^[0-9]+$/ {print $1}' ../../row.log | tail -n 1)
+          skip=$(awk '$2 == "skip" && $1 ~ /^[0-9]+$/ {print $1}' ../../row.log | tail -n 1)
+          fail=$(awk '$2 == "fail" && $1 ~ /^[0-9]+$/ {print $1}' ../../row.log | tail -n 1)
+          echo "ROW exit=$rc pass=${pass:-none} skip=${skip:-0} fail=${fail:-none}"
+          [ "$rc" = 0 ] && [ "${pass:-0}" = 2 ] && [ "${skip:-0}" = 0 ] && [ "${fail:-1}" = 0 ]
