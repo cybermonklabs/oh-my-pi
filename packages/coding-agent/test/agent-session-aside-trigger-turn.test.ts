@@ -1513,26 +1513,32 @@ describe("AgentSession triggerTurn aside", () => {
 	});
 
 	interface HeldAbortCleanup {
-		/** Settles once an abort has begun and not yet flushed the run's end. */
-		reached: Promise<void>;
+		/** Whether an abort has begun and is held at its maintenance cancel. */
+		held(): boolean;
 		release(): void;
 		restore(): void;
 	}
 
-	/** Holds the first abort in `SessionMaintenance.abortCompaction()`, which `abort()` awaits
-	 *  before `#resetInFlight()` flushes the deferred `agent_end`. That window is where a
-	 *  background send reaches the session while the interrupt is in flight. */
+	/** Holds the first abort at its maintenance cancel, `SessionMaintenance.abortForSessionAbort()`, which
+	 *  `abort()` calls before its first await, so `held()` is true as soon as `abort()` returns its promise,
+	 *  and whose cleanup `abort()` awaits again further down. The send below does not land in that held
+	 *  window: it lands at `abort()`'s first await, before `#endInFlight` publishes the stopped run's end.
+	 *  The hold only guarantees that the rest of the abort, down to the `finally` drain of the messages the
+	 *  interrupt stranded, runs after the send has queued. */
 	function holdAbortCleanup(): HeldAbortCleanup {
-		const reached = Promise.withResolvers<void>();
 		const release = Promise.withResolvers<void>();
-		let held = true;
-		const spy = spyOn(SessionMaintenance.prototype, "abortCompaction").mockImplementation(() => {
-			if (!held) return undefined;
-			held = false;
-			reached.resolve();
-			return release.promise;
+		const cancel = SessionMaintenance.prototype.abortForSessionAbort;
+		let held = false;
+		const spy = spyOn(SessionMaintenance.prototype, "abortForSessionAbort").mockImplementation(function (
+			this: SessionMaintenance,
+			reason?: string,
+		) {
+			const cleanup = cancel.call(this, reason);
+			if (held) return cleanup;
+			held = true;
+			return release.promise.then(() => cleanup);
 		});
-		return { reached: reached.promise, release: () => release.resolve(), restore: () => spy.mockRestore() };
+		return { held: () => held, release: () => release.resolve(), restore: () => spy.mockRestore() };
 	}
 
 	it("keeps the end of the run an Esc stopped open for one sent while that abort unwinds", async () => {
@@ -1550,13 +1556,16 @@ describe("AgentSession triggerTurn aside", () => {
 			const run = session.prompt("LIVE_RUN");
 			await streamReached.promise;
 			aborted = session.abort({ reason: USER_INTERRUPT_LABEL });
+			// Fails here, not at the test's timeout, when `abort()` stops reaching the cancel held above.
+			expect(abortCleanup.held()).toBe(true);
 			releaseStream.resolve();
-			await abortCleanup.reached;
 
 			// Queued behind the run the Esc is stopping: the post-abort drain owes it a turn.
 			expect(
 				await session.sendCustomMessage(card("CARD_DURING_ABORT"), { deliverAs: "aside", triggerTurn: true }),
 			).toBe(false);
+			// The send landed at `abort()`'s first await: the stopped run's end is not published yet.
+			expect(agentEnds).toEqual([]);
 			abortCleanup.release();
 			await aborted;
 			await run;

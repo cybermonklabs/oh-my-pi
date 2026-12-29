@@ -1502,15 +1502,17 @@ describe("AgentSession auto-compaction queue resume", () => {
 		);
 		await scheduler.yield();
 		// The pass ends inside /new's abort: the prompt generation has moved on, the transcript is not replaced yet.
-		const abortCompaction = SessionMaintenance.prototype.abortCompaction;
-		vi.spyOn(SessionMaintenance.prototype, "abortCompaction").mockImplementation(function (
+		const abortForSessionAbort = SessionMaintenance.prototype.abortForSessionAbort;
+		vi.spyOn(SessionMaintenance.prototype, "abortForSessionAbort").mockImplementation(function (
 			this: SessionMaintenance,
-			reason?: unknown,
+			reason?: string,
 		) {
 			held.release();
-			return abortCompaction.call(this, reason);
+			return abortForSessionAbort.call(this, reason);
 		});
 		await session.newSession();
+		// Fails here, not silently, when `/new`'s abort stops reaching the cancel spied above.
+		expect(held.order).toContain("compaction ended");
 		await held.finish();
 		expect(await sent).toBe(false);
 		await session.waitForIdle();
