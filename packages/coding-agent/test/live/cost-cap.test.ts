@@ -1,3 +1,4 @@
+import * as natives from "@oh-my-pi/pi-natives";
 import { Database } from "bun:sqlite";
 import { afterEach, describe, expect, test, vi } from "bun:test";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -182,8 +183,11 @@ function userWords(provider: Provider): unknown {
 		: { type: "session.input_transcript.delta", event_id: "t9", delta: "hello", start_ms: 3_000, end_ms: 3_300 };
 }
 
-/** A call on `provider` whose stand-in session has a real cost gate. */
-async function liveCall(provider: Provider, server: LiveServer) {
+/**
+ * A call on `provider` whose stand-in session has a real cost gate. With `nativeAudio`, omp records the microphone
+ * and owns the WebRTC peer (no caller SDP offer); the test stubs both.
+ */
+async function liveCall(provider: Provider, server: LiveServer, nativeAudio = false) {
 	const { authStorage, signals } = await route(provider, server);
 	const settings = Settings.isolated({ "live.provider": provider, "session.maxCost": 1 });
 	const gate = new CostGate(settings, 0.5, () => {});
@@ -214,7 +218,7 @@ async function liveCall(provider: Provider, server: LiveServer) {
 	const controller = new LiveSessionController({
 		session,
 		extractAssistantText: () => "CI is green.",
-		sdpOffer: "v=0 offer",
+		sdpOffer: nativeAudio ? undefined : "v=0 offer",
 		callbacks: {
 			onPhase: () => {},
 			onLevels: () => {},
@@ -364,6 +368,52 @@ describe.each(["openai", "codex"] as const)("a %s live call and the session's co
 		await within(server.closeSent);
 
 		expect(ended).toBeInstanceOf(CostCapError);
+		expect(server.sent).toEqual(["session.close"]);
+	}, 10_000);
+});
+
+describe.each(["openai", "codex"] as const)("%s microphone audio and the session's cost cap", provider => {
+	test("frames reach the peer below the cap; once it is crossed, the next frame ends the call instead", async () => {
+		const server = liveServer();
+		let microphone: ((error: Error | null, samples: Float32Array) => void) | undefined;
+		const peerAudio = vi.fn();
+		// bun's spyOn types a class export's implementation as `never`; a plain function (called with `new`) stands in.
+		const captureSpy = vi.spyOn(natives, "AudioCapture") as unknown as {
+			mockImplementation(
+				implementation: (rate: number, callback: (error: Error | null, samples: Float32Array) => void) => object,
+			): void;
+		};
+		captureSpy.mockImplementation(function (_rate, callback) {
+			microphone = callback;
+			return { stop: () => {} };
+		});
+		const peerSpy = vi.spyOn(natives, "LiveWebRtcPeer") as unknown as {
+			mockImplementation(implementation: () => object): void;
+		};
+		peerSpy.mockImplementation(function () {
+			return {
+				createOffer: async () => "v=0 offer",
+				acceptAnswer: async () => {},
+				waitForOpen: async () => {},
+				setMuted: () => {},
+				pushAudio: peerAudio,
+				close: async () => {},
+			};
+		});
+		const call = await liveCall(provider, server, true);
+		await call.controller.start();
+		expect(call.open()).toBe(true);
+		expect(microphone).toBeDefined();
+
+		microphone?.(null, new Float32Array([0.5]));
+		expect(peerAudio).toHaveBeenCalledTimes(1);
+		expect(server.sent).toEqual([]);
+
+		call.gate.record(0.75);
+		microphone?.(null, new Float32Array([0.6]));
+		expect(peerAudio).toHaveBeenCalledTimes(1);
+		expect(await within(call.ended)).toBeInstanceOf(CostCapError);
+		await within(server.closeSent);
 		expect(server.sent).toEqual(["session.close"]);
 	}, 10_000);
 });

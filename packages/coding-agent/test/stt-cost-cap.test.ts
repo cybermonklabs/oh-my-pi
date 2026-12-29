@@ -1,29 +1,21 @@
 /**
  * Cloud dictation posts the clip to a transcription endpoint and is billed inside the session
- * (`TranscriptionResult.usage`). The controller reads the session's cost gate before it sends, so a session past
- * `session.maxCost` transcribes nothing and the warning carries the cap's message, and what a transcription cost
- * goes on the session's spend.
+ * (`TranscriptionResult.usage`). The controller reads the session's cost gate right before each POST leaves, after
+ * the credential wait (a refresh after a 401 included), so a session past `session.maxCost` transcribes nothing and the
+ * warning carries the cap's message. What a transcription cost goes on the gate that admitted it and in the session's
+ * journal, Whisper's duration price included. Each test runs the real transport against a stubbed `fetch`.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
-import * as transcription from "@oh-my-pi/pi-ai/transcription";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import type { Model } from "@oh-my-pi/pi-catalog/types";
 import { Settings, settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { CostGate } from "@oh-my-pi/pi-coding-agent/session/cost-gate";
+import { CostGate, type CostLedger } from "@oh-my-pi/pi-coding-agent/session/cost-gate";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { cfgSttSubmitTrigger } from "@oh-my-pi/pi-coding-agent/stt/settings";
 import { STTController } from "@oh-my-pi/pi-coding-agent/stt/stt-controller";
+import { TempDir } from "@oh-my-pi/pi-utils";
+import { createAssistantMessage } from "./helpers/agent-session-setup";
 import { beginSettingsTest, restoreSettingsTestState, type SettingsTestState } from "./helpers/settings-test-state";
-
-function usage(cost: number) {
-	return {
-		input: 0,
-		output: 0,
-		cacheRead: 0,
-		cacheWrite: 0,
-		totalTokens: 0,
-		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: cost },
-	};
-}
 
 function makeEditor() {
 	return {
@@ -49,6 +41,21 @@ function registryFor(model: Model) {
 	};
 }
 
+/** A session gate with a $1 cap that has spent `spent`. */
+function gate(spent: number): CostGate {
+	return new CostGate(Settings.isolated({ "session.maxCost": 1 }), spent, () => {});
+}
+
+/** The transcription endpoint behind the stubbed `fetch`: answers every POST with `reply`, and lists their paths. */
+function transcriptionEndpoint(reply: unknown): string[] {
+	const posts: string[] = [];
+	vi.spyOn(globalThis, "fetch").mockImplementation((async (input: string | URL | Request) => {
+		posts.push(new URL(input instanceof Request ? input.url : String(input)).pathname);
+		return Response.json(reply);
+	}) as typeof fetch);
+	return posts;
+}
+
 describe("STTController and the session's cost cap", () => {
 	let state: SettingsTestState | undefined;
 	let controller: STTController | undefined;
@@ -57,42 +64,56 @@ describe("STTController and the session's cost cap", () => {
 		state = beginSettingsTest();
 		await Settings.init({ inMemory: true });
 		cfgSttSubmitTrigger.set(settings, "never");
+		settings.setModelRole("dictation", "openai/whisper-1");
 	});
 
 	afterEach(() => {
 		controller?.dispose();
 		controller = undefined;
+		vi.restoreAllMocks();
 		restoreSettingsTestState(state);
 	});
 
-	/** One dictation clip through the controller with `gate` as the session's gate. */
-	async function dictate(gate: CostGate, result = { text: "cloud transcript", usage: usage(0.02) }) {
-		const model = getBundledModel("openai", "whisper-1");
-		settings.setModelRole("dictation", "openai/whisper-1");
-		const transcribe = vi.spyOn(transcription, "transcribeAudio").mockResolvedValue(result);
+	/** One Whisper dictation clip of `samples` through the controller, with `costGate` as the session's gate. */
+	async function dictate(
+		costGate: CostGate,
+		{
+			reply = { text: "cloud transcript", usage: { cost: 0.02 } },
+			samples = new Float32Array([0.25]),
+			ledger,
+		}: { reply?: unknown; samples?: Float32Array; ledger?: CostLedger } = {},
+	) {
+		const posts = transcriptionEndpoint(reply);
 		let onAudio: ((error: Error | null, samples: Float32Array) => void) | undefined;
 		controller = new STTController(
 			callback => {
 				onAudio = callback;
 				return { stop: vi.fn() };
 			},
-			{ settings, registry: registryFor(model), getSessionId: () => "session-1", costGate: () => gate },
+			{
+				settings,
+				registry: registryFor(getBundledModel("openai", "whisper-1")),
+				getSessionId: () => "session-1",
+				costGate: () => costGate,
+				ledger,
+			},
 		);
 		const editor = makeEditor();
 		const options = makeOptions();
 
 		await controller.toggle(editor, options);
-		onAudio?.(null, new Float32Array([0.25]));
+		expect(onAudio).toBeDefined();
+		onAudio?.(null, samples);
 		await controller.toggle(editor, options);
-		return { transcribe, editor, options };
+		return { posts, editor, options };
 	}
 
 	it("a capped session transcribes nothing and warns with the cap's message", async () => {
-		const capped = new CostGate(Settings.isolated({ "session.maxCost": 1 }), 1.2, () => {});
+		const capped = gate(1.2);
 
-		const { transcribe, editor, options } = await dictate(capped);
+		const { posts, editor, options } = await dictate(capped);
 
-		expect(transcribe).not.toHaveBeenCalled();
+		expect(posts).toEqual([]);
 		const warnings = options.showWarning.mock.calls.map(([message]) => String(message));
 		expect(warnings).toHaveLength(1);
 		expect(warnings[0]).toStartWith("Cost cap reached:");
@@ -101,21 +122,145 @@ describe("STTController and the session's cost cap", () => {
 	});
 
 	it("below the cap the clip is transcribed once", async () => {
-		const below = new CostGate(Settings.isolated({ "session.maxCost": 1 }), 0.5, () => {});
+		const { posts, editor, options } = await dictate(gate(0.5));
 
-		const { transcribe, editor, options } = await dictate(below);
-
-		expect(transcribe).toHaveBeenCalledTimes(1);
+		expect(posts).toEqual(["/v1/audio/transcriptions"]);
 		expect(options.showWarning).not.toHaveBeenCalled();
 		expect(editor.commitVolatileText).toHaveBeenCalledWith("cloud transcript");
 	});
 
 	it("charges what the transcription cost to the session's gate", async () => {
-		const below = new CostGate(Settings.isolated({ "session.maxCost": 1 }), 0.5, () => {});
+		const below = gate(0.5);
 
-		const { transcribe } = await dictate(below);
+		const { posts } = await dictate(below);
 
-		expect(transcribe).toHaveBeenCalledTimes(1);
+		expect(posts).toHaveLength(1);
 		expect(below.spent).toBeCloseTo(0.52, 10);
+	});
+
+	it.each([
+		["duration-only usage", { type: "duration", seconds: 60 }],
+		["a reported cost", { type: "duration", seconds: 60, cost: 0.006 }],
+	])("a one-minute Whisper clip costs $0.006 with %s", async (_label, reported) => {
+		const nearCap = gate(0.995);
+
+		const { posts, editor } = await dictate(nearCap, {
+			reply: { text: "cloud transcript", usage: reported },
+			samples: new Float32Array(60 * 16_000),
+		});
+
+		expect(posts).toEqual(["/v1/audio/transcriptions"]);
+		expect(editor.commitVolatileText).toHaveBeenCalledWith("cloud transcript");
+		expect(nearCap.spent).toBeCloseTo(1.001, 10);
+		expect(nearCap.check()?.spent).toBeCloseTo(1.001, 10);
+	});
+
+	it("writes the charge to the session's journal, so a gate rebuilt from it keeps it", async () => {
+		using dir = TempDir.createSync("@pi-stt-cost-cap-journal-");
+		const manager = SessionManager.inMemory(dir.path());
+		manager.appendMessage({ role: "user", content: "earlier", timestamp: Date.now() });
+		const earlier = createAssistantMessage("earlier reply");
+		earlier.usage.cost.total = 0.5;
+		manager.appendMessage(earlier);
+		const running = gate(manager.getUsageStatistics().cost);
+
+		await dictate(running, { ledger: manager });
+
+		expect(running.spent).toBeCloseTo(0.52, 10);
+		expect(gate(manager.getUsageStatistics().cost).spent).toBeCloseTo(0.52, 10);
+		const journaled = manager.getEntries().filter(entry => entry.type === "model_usage");
+		expect(journaled).toMatchObject([{ purpose: "dictation", provider: "openai", model: "whisper-1" }]);
+	});
+});
+
+describe("dictation admission at each transcription POST", () => {
+	let state: SettingsTestState | undefined;
+	let controller: STTController | undefined;
+
+	beforeEach(async () => {
+		state = beginSettingsTest();
+		await Settings.init({ inMemory: true });
+		cfgSttSubmitTrigger.set(settings, "never");
+		settings.setModelRole("dictation", "openai/whisper-1");
+	});
+
+	afterEach(() => {
+		controller?.dispose();
+		controller = undefined;
+		vi.restoreAllMocks();
+		restoreSettingsTestState(state);
+	});
+
+	/**
+	 * A dictation whose credential lookup waits until the test releases it: the first lookup at once with `retry`
+	 * (that key is refused with a 401, and the replay waits), else the first. The cap is crossed during the wait when
+	 * `crossCap`.
+	 */
+	async function exercise(crossCap: boolean, retry: boolean) {
+		const costGate = gate(0.5);
+		const credentials = Promise.withResolvers<string>();
+		const resolving = Promise.withResolvers<void>();
+		const registry = {
+			...registryFor(getBundledModel("openai", "whisper-1")),
+			resolver: () => (ctx: { error?: unknown }) => {
+				if (retry && ctx.error === undefined) return "first-key";
+				resolving.resolve();
+				return credentials.promise;
+			},
+		};
+		const requests: Array<{ path: string; authorization: string | null }> = [];
+		vi.spyOn(globalThis, "fetch").mockImplementation((async (input: string | URL | Request, init?: RequestInit) => {
+			const url = new URL(input instanceof Request ? input.url : String(input));
+			requests.push({ path: url.pathname, authorization: new Headers(init?.headers).get("authorization") });
+			if (retry && requests.length === 1) {
+				return Response.json({ error: { message: "bad key", code: "invalid_api_key" } }, { status: 401 });
+			}
+			return Response.json({ text: "cloud transcript", usage: { cost: 0.02 } });
+		}) as typeof fetch);
+		let onAudio: ((error: Error | null, samples: Float32Array) => void) | undefined;
+		controller = new STTController(
+			callback => {
+				onAudio = callback;
+				return { stop: vi.fn() };
+			},
+			{ settings, registry, getSessionId: () => "session-1", costGate: () => costGate },
+		);
+		const editor = makeEditor();
+		const options = makeOptions();
+		await controller.toggle(editor, options);
+		expect(onAudio).toBeDefined();
+		onAudio?.(null, new Float32Array([0.25]));
+		const stopped = controller.toggle(editor, options);
+		expect(await Promise.race([resolving.promise.then(() => "resolving"), stopped.then(() => "not resolving")])).toBe(
+			"resolving",
+		);
+		expect(requests.map(request => request.authorization)).toEqual(retry ? ["Bearer first-key"] : []);
+		if (crossCap) costGate.record(0.75);
+		credentials.resolve("new-key");
+		await stopped;
+		return { requests, options, editor, spent: costGate.spent };
+	}
+
+	it.each([false, true])(
+		"below the cap, the POST goes out after the credential wait (401 replay: %s)",
+		async retry => {
+			const { requests, options, editor, spent } = await exercise(false, retry);
+
+			expect(requests.map(request => request.authorization)).toEqual(
+				retry ? ["Bearer first-key", "Bearer new-key"] : ["Bearer new-key"],
+			);
+			expect(requests.every(request => request.path.endsWith("/audio/transcriptions"))).toBe(true);
+			expect(editor.commitVolatileText).toHaveBeenCalledWith("cloud transcript");
+			expect(options.showWarning).not.toHaveBeenCalled();
+			expect(spent).toBeCloseTo(0.52, 10);
+		},
+	);
+
+	it.each([false, true])("a cap crossed during the credential wait holds the POST (401 replay: %s)", async retry => {
+		const { requests, options, editor } = await exercise(true, retry);
+
+		expect(requests.map(request => request.authorization)).toEqual(retry ? ["Bearer first-key"] : []);
+		expect(options.showWarning.mock.calls[0]?.[0]).toStartWith("Cost cap reached:");
+		expect(editor.commitVolatileText).not.toHaveBeenCalled();
 	});
 });
