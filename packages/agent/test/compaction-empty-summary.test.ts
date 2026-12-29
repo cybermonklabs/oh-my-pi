@@ -26,6 +26,13 @@ const EMPTY_ANSWERS: [string, AssistantMessage][] = [
 	["no content", createAssistantMessage([])],
 	["only spaces", textReply("  \n")],
 	["only reasoning", createAssistantMessage([{ type: "thinking", thinking: "What matters here?" }])],
+	[
+		"only a tool call",
+		createAssistantMessage(
+			[{ type: "toolCall", id: "call_read", name: "read", arguments: { path: "notes.md" } }],
+			"toolUse",
+		),
+	],
 ];
 /** Two tries without a wait between them. */
 const TWICE: SummaryOptions = { oneshotRetry: { maxAttempts: 2, baseDelayMs: 0 } };
