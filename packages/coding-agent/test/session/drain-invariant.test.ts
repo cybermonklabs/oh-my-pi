@@ -14,6 +14,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { IndexedSessionStorage } from "@oh-my-pi/pi-coding-agent/session/indexed-session-storage";
 import { SessionManager, setSessionWaitSaysAfterMs } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { SESSION_WAIT_SAYS_AFTER_MS } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { logger } from "@oh-my-pi/pi-utils";
 import { createAssistantMessage } from "../helpers/agent-session-setup";
 import { nextTurn, until } from "../helpers/refusing-session-stores";
@@ -29,6 +30,21 @@ const LATE_LINE = "the subagent line written after the move";
 
 async function tempDir(name: string): Promise<string> {
 	return await fs.mkdtemp(path.join(os.tmpdir(), `${name}-`));
+}
+
+/**
+ * Poll `find` with real sleeps until it returns a value or `ms` have passed, and return what it found. Real sleeps,
+ * not event-loop turns: the waits these cells read are said on a timer, and a turn-counting wait gives up before any
+ * timer fires. The loop ends on both arms: a loop only a `Promise.race` gave up on went on reading the spy after the
+ * cell had restored it.
+ */
+async function pollFor<T>(find: () => T | undefined, ms: number): Promise<T | undefined> {
+	const deadline = Date.now() + ms;
+	for (;;) {
+		const found = find();
+		if (found !== undefined || Date.now() >= deadline) return found;
+		await Bun.sleep(10);
+	}
 }
 
 test("a move keeps the old tree in the close's scope, under a filename with no id", async () => {
@@ -319,18 +335,13 @@ test("a close that waits says which path it waits for, how long, and how many ar
 	const warn = vi.spyOn(logger, "warn");
 	const closing = owner.close();
 	try {
-		const said = await Promise.race([
-			(async () => {
-				for (;;) {
-					const line = warn.mock.calls
-						.map(call => JSON.stringify(call))
-						.find(call => call.includes("still waiting for the session store"));
-					if (line) return line;
-					await Bun.sleep(10);
-				}
-			})(),
-			Bun.sleep(10_000).then(() => undefined),
-		]);
+		const said = await pollFor(
+			() =>
+				warn.mock.calls
+					.map(call => JSON.stringify(call))
+					.find(call => call.includes("still waiting for the session store")),
+			10_000,
+		);
 		// Whichever wait holds it (the file's own drain, or the scan of this session and the ones it left), the
 		// line must name that wait, the path, the time waited and the paths still holding a write.
 		expect(said).toMatch(/"wait":"the (drain|scan) of/);
@@ -347,9 +358,12 @@ test("a close that waits says which path it waits for, how long, and how many ar
 	expect(storage.pendingWritePaths()).toEqual([]);
 }, 60_000);
 
-// The line above is measured on a map-backed store, and the stall it exists for happened on SQL. A guarantee proved
-// only on the backend that did not have the fault is the blind instrument this member is about: so the same cell runs
-// against each row-lease backend a URL is given for, with the hold on the SQL statement itself.
+/** The interval the SQL cell sets, a hundredth of the default, so a line said on the default cannot pass for its own. */
+const SQL_SAYS_AFTER_MS = 50;
+
+// The line the cell above reads is measured on a map-backed store, and the stall it exists for happened on SQL. A
+// guarantee proved only on the backend that did not have the fault is the blind instrument this member is about: so
+// the same cell runs against each row-lease backend a URL is given for, with the hold on the SQL statement itself.
 //
 // MEASURED BEFORE THE STORE SAID ITS OWN WAITS: on PostgreSQL this close produced NO line in ten seconds. It never
 // reached the three waits the manager wrapped: it stopped earlier, in `#closeLocked`'s close of the session's writer,
@@ -372,45 +386,47 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 				initialCwd: dir,
 				suppressBreadcrumb: true,
 			});
-			owner.appendMessage(createAssistantMessage(HELD_SQL_LINE));
-			await hold.met;
-			setSessionWaitSaysAfterMs(50);
+			// Set BEFORE the append. The manager confirms the append with a flush of its writer, the writer's wait
+			// starts at that flush and reads the interval there, and the close's own flush joins that same wait. Set
+			// after the append, the line this cell asserts ran on the 5 s default, still landed inside the window,
+			// and a store that ignored the knob passed.
+			setSessionWaitSaysAfterMs(SQL_SAYS_AFTER_MS);
 			const warn = vi.spyOn(logger, "warn");
-			const closing = owner.close();
+			let closing: Promise<unknown> | undefined;
 			try {
-				// Polled with real sleeps, not event-loop turns: the report is on a timer, and a turn-counting wait
-				// gives up before any timer fires. Every line in the window is collected, not the first: the close
-				// is inside the manager's own disk-work queue AND inside the store's writer at the same time, and
-				// which of the two timers fires first is a race this cell must not depend on.
-				const lines: string[] = [];
-				await Promise.race([
-					(async () => {
-						for (;;) {
-							lines.length = 0;
-							lines.push(
-								...warn.mock.calls
-									.map(call => JSON.stringify(call))
-									.filter(call => call.includes("still waiting for the session store")),
-							);
-							// Both sayers have spoken: the manager's phase and the store's own writer wait.
-							if (lines.some(line => line.includes("the drain of the writer appending to"))) return;
-							await Bun.sleep(10);
-						}
-					})(),
-					Bun.sleep(10_000).then(() => undefined),
-				]);
-				const said = lines.join("\n");
-				// The invariant first: this close waits, and it is not silent.
-				expect(said).toContain("waitedMs");
-				expect(said).toContain(file);
-				// Then the sayer that owns this wait. The close stops in `#closeLocked`'s writer close, whose flush
-				// waits for the held append; no manager wrapper covers that, so if this line is missing the store
-				// has gone quiet again even while some other phase talks.
-				expect(said).toMatch(/"wait":"the drain of the writer appending to /);
+				owner.appendMessage(createAssistantMessage(HELD_SQL_LINE));
+				await hold.met;
+				// Only what is said once the close waits counts.
+				const sinceClose = warn.mock.calls.length;
+				closing = owner.close();
+				// The close stops in `#closeLocked`'s writer close, whose flush waits for the held append: no
+				// manager wrapper covers that wait, so the line that must exist is the store's own, for the writer
+				// of the closing path. The whole window is read, not its first line: the close is inside the
+				// manager's own disk-work queue AND inside the store's writer at the same time, and which of the
+				// two timers fires first is a race this cell must not depend on.
+				const writerWait = `the drain of the writer appending to ${file}`;
+				const line = await pollFor(
+					() =>
+						warn.mock.calls
+							.slice(sinceClose)
+							.filter(([message]) => message === "A session is still waiting for the session store")
+							.map(([, fields]) => fields)
+							.find(fields => fields?.wait === writerWait),
+					10_000,
+				);
+				// ONE line carries all of it: that wait, the closing path and the time waited. Read as the union
+				// of the window, another writer's line supplied the wait and the manager's phase line the path,
+				// and a closing writer that said nothing passed.
+				expect(line).toBeDefined();
+				expect(line?.path).toBe(file);
+				expect(line?.waitedMs).toBeTypeOf("number");
+				// On the interval this cell set: a wait armed on the default says nothing before it. (Not
+				// `toMatchObject` with `expect.any`: Bun 1.4.5 writes the matcher into the object it matched.)
+				expect(line?.waitedMs).toBeLessThan(SESSION_WAIT_SAYS_AFTER_MS);
 			} finally {
 				setSessionWaitSaysAfterMs(undefined);
 				hold.open();
-				await closing.catch(() => undefined);
+				await closing?.catch(() => undefined);
 				warn.mockRestore();
 			}
 		},
