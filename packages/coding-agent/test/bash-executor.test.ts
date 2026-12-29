@@ -213,9 +213,10 @@ describe("executeBash", () => {
 	);
 
 	// Failure mode: a user shell that cannot start (a script whose `#!` interpreter is missing) is reported as a
-	// command that ran and exited 127, the exit of the shell that tried to exec it. The PTY spawner reports a
-	// failed exec as its own child's exit (portable-pty closes the descriptor std reports the error on); the
-	// `!` command must report what that spawner reports for the shell itself.
+	// command that ran and exited 127, the exit of the shell that tried to exec it, or as a timeout. The PTY spawner
+	// reports a failed exec as a spawn error with the OS's reason; the `!` command must report what that spawner
+	// reports for the shell itself. A child that aborted instead dumped this process's core, which a pipe core
+	// handler (systemd-coredump) took longer than the deadline to write.
 	it.skipIf(process.platform !== "linux" || Bun.env.PI_NO_PTY === "1")(
 		"reports a PTY user shell that cannot exec as its spawn does",
 		async () => {
@@ -241,6 +242,7 @@ describe("executeBash", () => {
 				),
 			);
 			expect(failure).not.toMatch(/^timed out$|^still running/);
+			expect(direct).toContain("No such file or directory");
 			expect(failure).toBe(direct);
 		},
 		2 * (PTY_DEADLINE_MS + PTY_GRACE_MS) + 5_000,
