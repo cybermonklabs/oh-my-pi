@@ -3477,15 +3477,15 @@ export function artifactKey(storage: SessionStorage, stem: string, name: string)
 }
 
 /**
- * The artifacts directories whose stored key ranges a copy and a move of the tree under `stem` (a session's key
- * without `.jsonl`) select on a store that keeps keys as given: `stem` as its key spells it, where every new child
+ * The artifacts directories whose stored key ranges a copy, a move or a debug report of the tree under `stem`
+ * (a session's key without `.jsonl`) select on a store that keeps keys as given: `stem` as its key spells it, where every new child
  * and draft is written ({@link artifactKey}); its lexical normalization (`path.normalize`: the spelling `path.join`
  * gave a forked child and a draft); its absolute spelling (`path.resolve`: the key `SessionManager.open` gave a new
  * child); and its path from the process's cwd. Spellings that name one range are read once, and an empty spelling
  * (the path from the cwd of a stem that is the cwd itself) is never read, so no range holds every key; no store is
  * scanned. A key spelled under the directory in any other way (`nested/../n/x.jsonl` for `./n`, or a bare relative
- * key beside the stem `.`) is under none of them and stays where it is. A delete selects none of these: it takes
- * the stem's own raw prefix, as it always has.
+ * key beside the stem `.`) is under none of them: it is neither copied, moved nor included in the report. A delete
+ * selects none of these: it takes the stem's own raw prefix, as it always has.
  */
 export function artifactsTreeStems(stem: string): string[] {
 	const resolved = path.resolve(stem);
@@ -3501,18 +3501,17 @@ export function artifactsTreeStems(stem: string): string[] {
 	return stems;
 }
 
-/** A stored key a copy or a move of a tree takes, and the rest of it past the prefix of the range it was read from. */
+/** A stored key selected for a tree copy, move or debug report, with its rest past the selected range's prefix. */
 export interface ArtifactsTreeKey {
 	key: string;
 	rest: string;
 }
 
 /**
- * The stored keys a copy or a move of the tree under `stem` takes: every key `list` gives for the range of each of
- * {@link artifactsTreeStems}, whichever session's key spells it, each with its rest past that range's prefix (where
- * the copy or the move places it under the destination's own prefix). A draft or draft-only marker the session
- * holds at its own key wins: another spelling's at the root of its range stays where it is. `list` answers one key
- * prefix from what the storage loaded.
+ * The stored keys a copy, move or debug report of the tree under `stem` selects: every key `list` gives for the
+ * range of each of {@link artifactsTreeStems}, whichever session's key spells it, with its rest past that range's
+ * prefix. A draft or draft-only marker the session holds at its own key wins over another spelling's, which stays
+ * where it is. `list` answers one key prefix from what the storage loaded.
  */
 export function artifactsTreeKeys(
 	storage: SessionStorage,

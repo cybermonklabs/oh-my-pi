@@ -11,7 +11,7 @@
  * sidecar (tombstone, backup, staging file), or a whole session directory.
  */
 import { SQL } from "bun";
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, spyOn, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -26,7 +26,7 @@ import {
 	type SessionStorage,
 	setDefaultSessionStorage,
 } from "@oh-my-pi/pi-coding-agent/session/session-storage";
-import { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
+import { SqlSessionStorage, type SqlSessionStorageClient } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { getConfigRootDir, removeWithRetries, setAgentDir } from "@oh-my-pi/pi-utils";
 import { openTestSqlClient } from "../helpers/sql-session-storage";
 import { paddedTranscript, raceAfterFirstChunk } from "../session/chunked-read-race";
@@ -41,6 +41,7 @@ let cleanupRoot: string | undefined;
 
 afterEach(async () => {
 	setDefaultSessionStorage(previous);
+	vi.restoreAllMocks();
 	for (const client of clients.splice(0)) await client.end();
 	if (originalXdgStateHome === undefined) delete process.env.XDG_STATE_HOME;
 	else process.env.XDG_STATE_HOME = originalXdgStateHome;
@@ -116,30 +117,53 @@ describe("debug report bundle over the session storage", () => {
 		expect([...texts.values()].some(text => text.includes(otherSecret))).toBe(false);
 	});
 
-	it("bundles a relative session's children under every spelling of its directory (sql)", async () => {
-		// If this regresses, a debug report of a session stored at a relative key bundles only the children stored
-		// under that key's own spelling, and leaves out a subagent transcript the store holds under another spelling of
-		// the same directory (its absolute key, or the key without `./`), which the bundle held before.
+	it("bundles supported relative-key children without loading unrelated session rows", async () => {
 		const root = await reportRoot();
-		const storage = await openSql();
-		setDefaultSessionStorage(storage);
+		const databasePath = path.join(root, "sessions.db");
+		const writerClient = openTestSqlClient(`sqlite:${databasePath}`);
+		clients.push(writerClient);
+		const writer = await SqlSessionStorage.create({ client: writerClient });
 		const project = path.join(root, "project");
 		await fs.mkdir(project);
 		const cwd = process.cwd();
 		process.chdir(project);
 		try {
-			// The cwd as the process resolves relative keys against it (a temp dir may be reached through a symlink).
 			const here = process.cwd();
 			const sessionFile = `.${path.sep}n.jsonl`;
 			const children = new Map([
 				[`.${path.sep}n${path.sep}Own.jsonl`, '{"type":"session","id":"Own"}\n'],
 				[path.join(here, "n", "Abs.jsonl"), '{"type":"session","id":"Abs"}\n'],
 				[`n${path.sep}Plain.jsonl`, '{"type":"session","id":"Plain"}\n'],
+				[`.${path.sep}n${path.sep}Own${path.sep}Nested.jsonl`, '{"type":"session","id":"Nested"}\n'],
 			]);
-			await storage.writeText(sessionFile, '{"type":"session","id":"RELATIVE"}\n');
-			for (const [key, content] of children) await storage.writeText(key, content);
-
-			const result = await createReportBundle({ sessionFile, storage });
+			const unrelated = path.join(here, "other.jsonl");
+			const unrelatedChild = path.join(here, "other", "Child.jsonl");
+			const excluded = `${here}${path.sep}odd${path.sep}..${path.sep}n${path.sep}Excluded.jsonl`;
+			const escaping = `.${path.sep}n${path.sep}..${path.sep}m${path.sep}Escaping.jsonl`;
+			await writer.writeText(sessionFile, '{"type":"session","id":"RELATIVE"}\n');
+			for (const [key, content] of children) await writer.writeText(key, content);
+			await writer.writeText(unrelated, '{"type":"session","id":"OTHER"}\n');
+			await writer.writeText(unrelatedChild, '{"type":"session","id":"OTHER-CHILD"}\n');
+			await writer.writeText(excluded, '{"type":"session","id":"Excluded"}\n');
+			await writer.writeText(escaping, '{"type":"session","id":"Escaping"}\n');
+			await Bun.write(path.join(here, "n", "Own", "1.bash.log"), "nested tool output");
+			await writer.drain();
+			const readerClient = openTestSqlClient(`sqlite:${databasePath}`);
+			clients.push(readerClient);
+			const loadedPaths: string[] = [];
+			const client: SqlSessionStorageClient = {
+				options: readerClient.options,
+				async unsafe(query, values) {
+					const result = await readerClient.unsafe(query, values);
+					if (query.startsWith("SELECT path, mtime_ms, byte_len FROM ")) {
+						for (const row of result) loadedPaths.push(String(row.path));
+					}
+					return result;
+				},
+				transaction: callback => readerClient.transaction(callback),
+			};
+			const reader = await SqlSessionStorage.create({ client });
+			const result = await createReportBundle({ sessionFile, storage: reader });
 			const texts = await archiveTexts(result.path);
 			await fs.rm(result.path, { force: true });
 
@@ -148,20 +172,41 @@ describe("debug report bundle over the session storage", () => {
 				own: texts.get("artifacts/Own.jsonl"),
 				absolute: texts.get("artifacts/Abs.jsonl"),
 				plain: texts.get("artifacts/Plain.jsonl"),
+				nested: texts.get("artifacts/Own/Nested.jsonl"),
+				tool: texts.get("artifacts/Own/1.bash.log"),
 			}).toEqual({
 				session: '{"type":"session","id":"RELATIVE"}\n',
 				own: '{"type":"session","id":"Own"}\n',
 				absolute: '{"type":"session","id":"Abs"}\n',
 				plain: '{"type":"session","id":"Plain"}\n',
+				nested: '{"type":"session","id":"Nested"}\n',
+				tool: "nested tool output",
 			});
+			expect(new Set(loadedPaths)).toEqual(new Set([sessionFile, ...children.keys(), escaping]));
+			expect(reader.isLoaded(unrelated)).toBe(false);
+			expect(reader.isLoaded(unrelatedChild)).toBe(false);
+			expect(reader.isLoaded(excluded)).toBe(false);
+			expect(texts.has("artifacts/Excluded.jsonl")).toBe(false);
+			expect([...texts.values()].some(text => text.includes('"id":"Escaping"'))).toBe(false);
+			await reader.refresh({ paths: [excluded] });
+			expect(reader.isLoaded(excluded)).toBe(true);
+			loadedPaths.length = 0;
+			const warmResult = await createReportBundle({ sessionFile, storage: reader });
+			const warmTexts = await archiveTexts(warmResult.path);
+			await fs.rm(warmResult.path, { force: true });
+			const coldTree = [...texts].filter(([name]) => name === "session.jsonl" || name.startsWith("artifacts/"));
+			const warmTree = [...warmTexts].filter(([name]) => name === "session.jsonl" || name.startsWith("artifacts/"));
+			expect(new Map(warmTree)).toEqual(new Map(coldTree));
+			expect(warmTexts.has("artifacts/Excluded.jsonl")).toBe(false);
+			expect([...warmTexts.values()].some(text => text.includes('"id":"Escaping"'))).toBe(false);
+			expect(new Set(loadedPaths)).toEqual(new Set([sessionFile, ...children.keys(), escaping]));
+			expect(reader.isLoaded(excluded)).toBe(true);
 		} finally {
 			process.chdir(cwd);
 		}
 	});
 
-	it("loads a session tree outside the sessions directory before bundling it from another sql client", async () => {
-		// If this regresses, a report made on a client of a shared database that has not loaded the session's
-		// directory (not the client that wrote it) fails, or leaves the subagent transcripts out of the bundle.
+	it("loads only the requested session file and complete tree from another sql client", async () => {
 		const root = await reportRoot();
 		const databasePath = path.join(root, "sessions.db");
 		const writerClient = openTestSqlClient(`sqlite:${databasePath}`);
@@ -175,10 +220,28 @@ describe("debug report bundle over the session storage", () => {
 			path.join(artifactsDir, "SubTask", "SubTask.Nested.jsonl"),
 			'{"type":"session","id":"Nested"}\n',
 		);
+		const unrelated = path.join(root, "elsewhere", "other.jsonl");
+		await writer.writeText(unrelated, '{"type":"session","id":"OTHER"}\n');
+		const unrelatedTree = path.join(root, "elsewhere", "other", "Child.jsonl");
+		await writer.writeText(unrelatedTree, '{"type":"session","id":"OTHER-CHILD"}\n');
+		await Bun.write(path.join(artifactsDir, "SubTask", "2.bash.log"), "nested tool output");
 		await writer.drain();
 		const readerClient = openTestSqlClient(`sqlite:${databasePath}`);
 		clients.push(readerClient);
-		const reader = await SqlSessionStorage.create({ client: readerClient });
+		const loadedPaths: string[] = [];
+		const client: SqlSessionStorageClient = {
+			options: readerClient.options,
+			async unsafe(query, values) {
+				const result = await readerClient.unsafe(query, values);
+				if (query.startsWith("SELECT path, mtime_ms, byte_len FROM ")) {
+					for (const row of result) loadedPaths.push(String(row.path));
+				}
+				return result;
+			},
+			transaction: callback => readerClient.transaction(callback),
+		};
+		const reader = await SqlSessionStorage.create({ client });
+		const refresh = spyOn(reader, "refresh");
 
 		const result = await createReportBundle({ sessionFile, storage: reader });
 		const texts = await archiveTexts(result.path);
@@ -188,11 +251,22 @@ describe("debug report bundle over the session storage", () => {
 			session: texts.get("session.jsonl"),
 			child: texts.get("artifacts/SubTask.jsonl"),
 			nested: texts.get("artifacts/SubTask/SubTask.Nested.jsonl"),
+			tool: texts.get("artifacts/SubTask/2.bash.log"),
 		}).toEqual({
 			session: '{"type":"session","id":"CURRENT"}\n',
 			child: '{"type":"session","id":"SubTask"}\n',
 			nested: '{"type":"session","id":"Nested"}\n',
+			tool: "nested tool output",
 		});
+		expect(refresh.mock.calls.filter(([scope]) => scope === undefined)).toEqual([]);
+		expect(reader.isLoaded(unrelated)).toBe(false);
+		expect(reader.isLoaded(unrelatedTree)).toBe(false);
+		expect(reader.isLoaded(sessionFile)).toBe(true);
+		expect(reader.isLoaded(path.join(artifactsDir, "SubTask", "SubTask.Nested.jsonl"))).toBe(true);
+		expect(loadedPaths).toContain(sessionFile);
+		expect(loadedPaths).toContain(path.join(artifactsDir, "SubTask", "SubTask.Nested.jsonl"));
+		expect(loadedPaths).not.toContain(unrelated);
+		expect(loadedPaths).not.toContain(unrelatedTree);
 	});
 
 	it.each(backends)(

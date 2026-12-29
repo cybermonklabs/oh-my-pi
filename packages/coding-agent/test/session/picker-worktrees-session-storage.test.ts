@@ -6,12 +6,13 @@
  * directory on disk, so the bucket names must come from the session storage.
  */
 import { SQL } from "bun";
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, spyOn, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { sessionDirForCwd } from "@oh-my-pi/pi-coding-agent/session/session-paths";
 import {
 	defaultSessionStorage,
 	FileSessionStorage,
@@ -19,11 +20,40 @@ import {
 	setDefaultSessionStorage,
 } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { createSessionWorktree } from "@oh-my-pi/pi-coding-agent/session/session-worktree";
-import { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
-import { removeSyncWithRetries } from "@oh-my-pi/pi-utils";
+import {
+	SqlSessionStorage,
+	type SqlSessionStorageClient,
+	type SqlSessionStorageTransaction,
+} from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
+import { hashPath, removeSyncWithRetries } from "@oh-my-pi/pi-utils";
 import { useAgentDir } from "../helpers/settings-test-state";
 import { $ } from "bun";
 import { makeAssistantMessage } from "../session-manager/helpers";
+import { openLeaseDb, reserveWrapped, transcript } from "./sql-session-lease-fixture";
+
+function recordIndexReads(client: SqlSessionStorageClient, reads: string[][]): SqlSessionStorageClient {
+	const wrap = (executor: SqlSessionStorageTransaction): SqlSessionStorageTransaction => ({
+		async unsafe(query, values) {
+			const result = await executor.unsafe(query, values);
+			if (query.startsWith("SELECT path, mtime_ms, byte_len FROM ")) {
+				const paths = result.map(row => {
+					if (typeof row !== "object" || row === null || !("path" in row) || typeof row.path !== "string") {
+						throw new Error("Index read returned a row without a path");
+					}
+					return row.path;
+				});
+				reads.push(paths);
+			}
+			return result;
+		},
+	});
+	return {
+		options: client.options,
+		unsafe: (query, values) => wrap(client).unsafe(query, values),
+		transaction: callback => client.transaction(transaction => callback(wrap(transaction))),
+		...reserveWrapped(client, wrap),
+	};
+}
 
 /** Host git config (signing, hooks) must not leak into the fixture repo; worktrees stay under the temp root. */
 const TEST_ENV_KEYS = [
@@ -79,6 +109,7 @@ describe.skipIf(process.platform === "win32")("resume picker repo scope over the
 
 	afterEach(async () => {
 		setDefaultSessionStorage(previous);
+		vi.restoreAllMocks();
 		for (const client of clients.splice(0)) await client.end();
 		await cleanup.disposeAsync();
 		for (const key of TEST_ENV_KEYS) {
@@ -104,5 +135,104 @@ describe.skipIf(process.platform === "win32")("resume picker repo scope over the
 
 		expect(listed?.cwd).toBe(worktree);
 		expect(await SessionManager.isStrandedIn(listed!, repo)).toBe(true);
+	});
+
+	it("lists known and removed worktrees without loading unrelated repository rows", async () => {
+		await using db = await openLeaseDb("sqlite", "");
+		const writer = await db.open({ claims: false, load: false });
+		const worktree = path.join(root, "linked");
+		await $`git worktree add -q -b linked ${worktree}`.cwd(repo).quiet();
+		const removed = path.join(process.env.OMP_WORKTREE_DIR!, `gone-${hashPath(repo)}`);
+		const foreign = path.join(process.env.OMP_WORKTREE_DIR!, `foreign-${hashPath(path.join(root, "foreign"))}`);
+		const nested = path.join(removed, "pkg");
+		const unrelated = path.join(root, "unrelated");
+		const rows = [
+			{ cwd: repo, id: crypto.randomUUID() },
+			{ cwd: worktree, id: crypto.randomUUID() },
+			{ cwd: removed, id: crypto.randomUUID() },
+			{ cwd: foreign, id: crypto.randomUUID() },
+			{ cwd: nested, id: crypto.randomUUID() },
+			{ cwd: unrelated, id: crypto.randomUUID() },
+		].map(row => ({
+			...row,
+			file: path.join(sessionDirForCwd(row.cwd), `2026-11-17T00-00-00_${row.id}.jsonl`),
+		}));
+		for (const row of rows) await writer.writeText(row.file, transcript(row.id, row.cwd, row.cwd));
+		const reads: string[][] = [];
+		const reader = await db.open({ claims: false, load: false, wrap: client => recordIndexReads(client, reads) });
+		const listing = await SessionManager.listForPicker(
+			repo,
+			sessionDirForCwd(repo),
+			reader,
+			"repo",
+			Settings.isolated({ "ovnfs.path": "/nonexistent/ovnfs" }),
+		);
+		expect((await listing.complete).map(session => session.id).sort()).toEqual(
+			rows
+				.slice(0, 3)
+				.map(row => row.id)
+				.sort(),
+		);
+		const loaded = new Set(reads.flat());
+		expect(loaded.has(rows[0].file)).toBe(true);
+		expect(loaded.has(rows[1].file)).toBe(true);
+		expect(loaded.has(rows[2].file)).toBe(true);
+		expect(loaded.has(rows[3].file)).toBe(true);
+		expect(loaded.has(rows[4].file)).toBe(true);
+		expect(loaded.has(rows[5].file)).toBe(false);
+		expect(reader.isLoaded(rows[5].file)).toBe(false);
+	});
+
+	it("lists a removed worktree stored under a relative sessions root", async () => {
+		await using db = await openLeaseDb("sqlite", "");
+		const writer = await db.open({ claims: false, load: false });
+		const sessionsRoot = path.relative(process.cwd(), path.join(root, "relative-sessions"));
+		const gone = path.join(process.env.OMP_WORKTREE_DIR!, `gone-${hashPath(repo)}`);
+		const id = crypto.randomUUID();
+		const file = path.join(sessionDirForCwd(gone, sessionsRoot), `2026-11-17T00-00-00_${id}.jsonl`);
+		await writer.writeText(file, transcript(id, "resume worktree", gone));
+		const reads: string[][] = [];
+		const reader = await db.open({ claims: false, load: false, wrap: client => recordIndexReads(client, reads) });
+
+		const listing = await SessionManager.listForPicker(
+			repo,
+			sessionDirForCwd(repo, sessionsRoot),
+			reader,
+			"repo",
+			Settings.isolated({ "ovnfs.path": "/nonexistent/ovnfs" }),
+		);
+
+		expect((await listing.complete).map(session => [session.id, session.path, session.cwd])).toEqual([
+			[id, file, gone],
+		]);
+		expect(reads.flat()).toContain(file);
+	});
+
+	it("classifies a missing cwd after id lookup without reading the store again", async () => {
+		await using db = await openLeaseDb("sqlite", "");
+		const writer = await db.open({ claims: false, load: false });
+		const gone = path.join(process.env.OMP_WORKTREE_DIR!, `gone-${hashPath(repo)}`);
+		const session = { id: crypto.randomUUID(), cwd: gone, path: "" };
+		session.path = path.join(sessionDirForCwd(gone), `2026-11-17T00-00-00_${session.id}.jsonl`);
+		const other = {
+			id: crypto.randomUUID(),
+			cwd: path.join(root, "gone-elsewhere"),
+			path: path.join(sessionDirForCwd(path.join(root, "gone-elsewhere")), "current.jsonl"),
+		};
+		for (const row of [session, other]) await writer.writeText(row.path, transcript(row.id, "resume me", row.cwd));
+		const reads: string[][] = [];
+		const reader = await db.open({ claims: false, load: false, wrap: client => recordIndexReads(client, reads) });
+		setDefaultSessionStorage(reader);
+		expect((await reader.findPathsById(session.id))?.map(row => row.path)).toEqual([session.path]);
+		const refresh = spyOn(reader, "refresh");
+		const load = spyOn(reader, "load");
+		reads.length = 0;
+		const settings = Settings.isolated({ "ovnfs.path": "/nonexistent/ovnfs" });
+		expect(await SessionManager.isStrandedIn(session, repo, undefined, settings)).toBe(true);
+		expect(await SessionManager.isStrandedIn(other, repo, sessionDirForCwd(repo), settings)).toBe(false);
+		expect(refresh).not.toHaveBeenCalled();
+		expect(load).not.toHaveBeenCalled();
+		expect(reads).toEqual([]);
+		expect(reader.isLoaded(other.path)).toBe(false);
 	});
 });

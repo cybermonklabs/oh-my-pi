@@ -1,3 +1,4 @@
+import { SQL } from "bun";
 import * as jsc from "bun:jsc";
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
@@ -7,15 +8,19 @@ import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { collectMemoryStats } from "@oh-my-pi/pi-coding-agent/debug/profiler";
 import { RawSseDebugBuffer } from "@oh-my-pi/pi-coding-agent/debug/raw-sse-buffer";
 import { createReportBundle, type ReportBundleOptions } from "@oh-my-pi/pi-coding-agent/debug/report-bundle";
+import { FileSessionStorage, type SessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { getConfigRootDir, getLogsDir, localDay, logger, setAgentDir } from "@oh-my-pi/pi-utils";
 import { cleanupTempDirs, tempDir } from "../helpers/tcodingagen38";
 
 const ENV_NAMES = ["PI_CODING_AGENT_DIR", "XDG_STATE_HOME", "HOME", "USERPROFILE", "TMPDIR", "TMP", "TEMP"] as const;
 const originalEnv = ENV_NAMES.map(name => process.env[name]);
 const fallbackAgentDir = path.join(getConfigRootDir(), "agent");
+const clients: SQL[] = [];
 
 afterEach(async () => {
 	vi.restoreAllMocks();
+	for (const client of clients.splice(0)) await client.end();
 	ENV_NAMES.forEach((name, index) => {
 		const value = originalEnv[index];
 		if (value === undefined) delete process.env[name];
@@ -101,48 +106,67 @@ describe("report bundle logs", () => {
 		expect(logsText).toContain(marker);
 	});
 
-	it("bundles every same-day record of the session and its subagents, past the per-file tail", async () => {
-		const root = await isolatedRoot();
-		const sessionFile = path.join(root, "session-main.jsonl");
-		await Bun.write(
-			sessionFile,
-			'{"type":"title","v":1,"title":"t","updatedAt":"2026-01-01T00:00:00.000Z","pad":""}\n' +
-				'{"type":"session","version":3,"id":"main-session","cwd":"/"}\n',
-		);
-		// A header the session loader accepts need not be compactly serialized.
-		await Bun.write(
-			path.join(root, "session-main", "0-Worker.jsonl"),
-			'{"type": "session", "version": 3, "id": "sub-session", "cwd": "/"}\n',
-		);
-		// A JSONL artifact that is no subagent transcript names a session that is not ours.
-		await Bun.write(
-			path.join(root, "session-main", "local", "copied.jsonl"),
-			'{"type":"session","version":3,"id":"copied-session","cwd":"/"}\n',
-		);
-		const record = (message: string, sessionId?: string) =>
-			JSON.stringify({ level: "warn", pid: 4242, message, ...(sessionId ? { sessionId } : {}) });
-		const lines = [
-			record("main early", "main-session"),
-			record("subagent early", "sub-session"),
-			record("other session", "other-session"),
-			record("copied artifact's session", "copied-session"),
-			record("nested only", undefined).replace("}", ',"detail":{"sessionId":"main-session"}}'),
-			...Array.from({ length: 1500 }, (_, i) => record(`filler ${i}`)),
-			record("main late", "main-session"),
-		];
-		await writeLog(`omp.${localDay(new Date())}.4242.log`, `${lines.join("\n")}\n`);
+	it.each(["file", "sql"] as const)(
+		"bundles every same-day record of the session and its subagents, past the per-file tail (%s)",
+		async backend => {
+			const root = await isolatedRoot();
+			let storage: SessionStorage = new FileSessionStorage();
+			if (backend === "sql") {
+				const client = new SQL("sqlite::memory:");
+				clients.push(client);
+				storage = await SqlSessionStorage.create({ client });
+			}
+			const sessionFile = path.join(root, "session-main.jsonl");
+			await storage.writeText(
+				sessionFile,
+				'{"type":"title","v":1,"title":"t","updatedAt":"2026-01-01T00:00:00.000Z","pad":""}\n' +
+					'{"type":"session","version":3,"id":"main-session","cwd":"/"}\n',
+			);
+			await storage.writeText(
+				path.join(root, "session-main", "0-Worker.jsonl"),
+				'{"type": "session", "version": 3, "id": "sub-session", "cwd": "/"}\n',
+			);
+			await storage.writeText(
+				path.join(root, "session-main", "0-Worker", "Nested.jsonl"),
+				'{"type":"session","version":3,"id":"nested-session","cwd":"/"}\n',
+			);
+			if (backend === "sql") {
+				const excluded = `${root}${path.sep}odd${path.sep}..${path.sep}session-main${path.sep}Excluded.jsonl`;
+				await storage.writeText(excluded, '{"type":"session","version":3,"id":"excluded-session","cwd":"/"}\n');
+				await storage.load?.({ paths: [excluded] });
+			}
+			await storage.writeText(
+				path.join(root, "session-main", "local", "copied.jsonl"),
+				'{"type":"session","version":3,"id":"copied-session","cwd":"/"}\n',
+			);
+			const record = (message: string, sessionId?: string) =>
+				JSON.stringify({ level: "warn", pid: 4242, message, ...(sessionId ? { sessionId } : {}) });
+			const lines = [
+				record("main early", "main-session"),
+				record("subagent early", "sub-session"),
+				record("nested subagent", "nested-session"),
+				record("other session", "other-session"),
+				record("copied artifact's session", "copied-session"),
+				record("nested only", undefined).replace("}", ',"detail":{"sessionId":"main-session"}}'),
+				...Array.from({ length: 1500 }, (_, i) => record(`filler ${i}`)),
+				record("main late", "main-session"),
+				record("excluded alias", "excluded-session"),
+			];
+			await writeLog(`omp.${localDay(new Date())}.4242.log`, `${lines.join("\n")}\n`);
 
-		const { text } = await bundle({ sessionFile });
+			const { text } = await bundle({ sessionFile, storage });
 
-		// The 1000-line tail of the crashed process's file misses the early records.
-		expect(await text("logs.txt")).not.toContain("main early");
-		const sessionLogs = await text("session-logs.txt");
-		expect(sessionLogs.split("\n").map(line => JSON.parse(line).message)).toEqual([
-			"main early",
-			"subagent early",
-			"main late",
-		]);
-	});
+			expect(await text("logs.txt")).not.toContain("main early");
+			expect(await text("logs.txt")).toContain("excluded alias");
+			const sessionLogs = await text("session-logs.txt");
+			expect(sessionLogs.split("\n").map(line => JSON.parse(line).message)).toEqual([
+				"main early",
+				"subagent early",
+				"nested subagent",
+				"main late",
+			]);
+		},
+	);
 
 	it("keeps the 2 MB tail cap on logs.txt when it also collects session records", async () => {
 		const root = await isolatedRoot();

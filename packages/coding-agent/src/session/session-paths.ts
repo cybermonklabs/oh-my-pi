@@ -16,7 +16,12 @@ import { isEnoent } from "@oh-my-pi/pi-utils/fs-error";
 import * as logger from "@oh-my-pi/pi-utils/logger";
 import type { Settings } from "../config/settings";
 import { worktreeFamily } from "../worktree/worktrees";
-import { defaultSessionStorage, isSessionStoreWriteRefusal, type SessionStorage } from "./session-storage";
+import {
+	childDirNames,
+	defaultSessionStorage,
+	isSessionStoreWriteRefusal,
+	type SessionStorage,
+} from "./session-storage";
 
 const migratedSessionRoots = new Set<string>();
 const migratingSessionRoots = new Map<string, Promise<void>>();
@@ -276,11 +281,11 @@ export function sessionDirNamesForCwd(cwd: string): Set<string> {
 	return legacy;
 }
 
-/** Session buckets for both backends, including removed worktrees whose sessions can be resumed. */
+/** Session buckets for both backends; known candidates are matched without reading the storage. */
 export async function worktreeSessionDirs(
 	cwd: string,
 	sessionDir: string,
-	options: { settings?: Settings; stranded?: boolean; storage?: SessionStorage } = {},
+	options: { settings?: Settings; stranded?: boolean; storage?: SessionStorage; candidates?: readonly string[] } = {},
 ): Promise<string[]> {
 	const sessionsRoot = resolveManagedSessionRoot(sessionDir, cwd);
 	if (!sessionsRoot) return [];
@@ -289,8 +294,9 @@ export async function worktreeSessionDirs(
 		if (!family) return [];
 		const { primary, prefix, locations } = family;
 		const storage = options.storage ?? defaultSessionStorage();
-		await storage.refresh?.();
-		const dirs = new Set(managedWorktreeSessionDirs(primary, prefix, sessionsRoot, storage));
+		const dirs = new Set(
+			await managedWorktreeSessionDirs(primary, prefix, sessionsRoot, storage, options.candidates),
+		);
 		for (const location of locations) {
 			const dir = sessionDirForCwd(path.resolve(location.root, prefix), sessionsRoot);
 			if (options.stranded && location.offline) dirs.delete(dir);
@@ -316,12 +322,13 @@ const WORKTREE_NAME_PROBE = "{worktree}";
  * come from `storage`: a key-indexed one (`session.storage: sql`) keeps a
  * bucket as a key prefix with no directory on disk.
  */
-function managedWorktreeSessionDirs(
+async function managedWorktreeSessionDirs(
 	primaryRoot: string,
 	prefix: string,
 	sessionsRoot: string,
 	storage: SessionStorage,
-): string[] {
+	candidates?: readonly string[],
+): Promise<string[]> {
 	// Encode against the canonical base: a live worktree's directory was named
 	// from its realpath, and the probe path does not exist to be resolved.
 	const probe = path.join(resolveEquivalentPath(getWorktreesDir()), WORKTREE_NAME_PROBE, prefix);
@@ -332,10 +339,23 @@ function managedWorktreeSessionDirs(
 	const hashes = new Set([hashPath(primaryRoot), hashPath(resolveEquivalentPath(primaryRoot))]);
 	const name = new RegExp(`^[\\w.-]+-(?:${[...hashes].join("|")})(?:-\\d+)?$`);
 	let entries: string[];
-	try {
-		entries = storage.listDirsSync(sessionsRoot);
-	} catch {
-		return [];
+	if (candidates) {
+		entries = candidates.filter(dir => path.dirname(dir) === sessionsRoot).map(dir => path.basename(dir));
+	} else {
+		const root = path.resolve(sessionsRoot);
+		const prefixes = [...new Set([path.join(sessionsRoot, head), path.join(root, head)])];
+		await storage.refresh?.({ prefixes });
+		try {
+			if (storage.listUnderSync) {
+				const files: string[] = [];
+				for (const prefix of prefixes) files.push(...storage.listUnderSync(prefix, "*"));
+				entries = childDirNames(root, files);
+			} else {
+				entries = storage.listDirsSync(sessionsRoot);
+			}
+		} catch {
+			return [];
+		}
 	}
 	const dirs: string[] = [];
 	for (const entry of entries) {

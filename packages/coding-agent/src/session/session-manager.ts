@@ -14906,10 +14906,10 @@ export class SessionManager {
 		settings?: Settings,
 	): Promise<boolean> {
 		if (!session.cwd || !(await directoryIsMissing(session.cwd))) return false;
-		const dir = path.resolve(sessionDir ?? SessionManager.getDefaultSessionDir(cwd));
+		const dir = path.resolve(sessionDir ?? sessionDirForCwd(cwd));
 		const home = path.resolve(path.dirname(session.path));
 		if (home === dir) return resolveManagedSessionRoot(dir, cwd) !== undefined;
-		return (await worktreeSessionDirs(cwd, dir, { settings, stranded: true })).some(
+		return (await worktreeSessionDirs(cwd, dir, { settings, stranded: true, candidates: [home] })).some(
 			sibling => path.resolve(sibling) === home,
 		);
 	}
