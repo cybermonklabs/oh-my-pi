@@ -159,6 +159,8 @@ class RedisTreeAdapter implements TreeAdapter {
 	}
 
 	canonicalKey(key: string): string | NsRefusal {
+		// A lone surrogate has no UTF-8 spelling: the key Redis would store is another key's.
+		if (!key.isWellFormed()) return { kind: "unsupported", path: key, reason: "a key holds a lone surrogate" };
 		return key;
 	}
 
@@ -384,62 +386,68 @@ class RedisTreeAdapter implements TreeAdapter {
 							state: "admitted",
 						} satisfies CapabilityState)
 					: "";
-			const outcome = await this.#ns.commit<MutationReceipt | RedisTreeReply | NsRefusal | Unknown>(
-				key,
-				async mtimeMs => {
-					let before: { readonly text: string; readonly generation: string } | undefined;
-					try {
-						before = await this.#redis.bodyWithGeneration(key);
-					} catch (error) {
-						return { result: this.#problem(`read of ${key}`, error) };
-					}
-					journalNsHooks().treeStep?.("predecessor-read", key);
-					if (input.mode === "create" && before !== undefined) {
-						return { result: { kind: "occupied", path: key } satisfies NsRefusal };
-					}
-					const predecessor = Buffer.from(before?.text ?? "", "utf8");
-					const committed = Buffer.concat([predecessor, Buffer.from(input.bytes)]);
-					const receipt: MutationReceipt = {
-						__brand: "MutationReceipt",
-						key,
-						incarnation: keyedIncarnation(key, committed.toString("utf8")),
-						mutationId: randomBytes(16).toString("hex"),
-						predecessor: proofOfBytes(predecessor),
-						committed: proofOfBytes(committed),
-						recordBoundary: recordBoundaryOf(committed),
-					};
-					const reply = await this.#declaring(key, extra =>
-						this.#redis.commitMutation(
-							{
-								path: key,
-								line: text,
-								// Each enclosing record as the L1 check read it: its revision and its tree.
-								chain: rootKeys.map((rootKey, index) => {
-									const record = read.records[index];
-									const check = record
-										? { rootKey, expected: record.revision, expectedTree: identityOf(record) }
-										: { rootKey, expected: 0 };
-									return { rootKey, expected: treeStamp(check) };
-								}),
-								tree: input.tree && {
-									rootKey: input.tree.rootKey,
-									expected: treeStamp(input.tree),
-									next: input.tree.next ? JSON.stringify(input.tree.next) : "",
+			let outcome: MutationReceipt | RedisTreeReply | NsRefusal | Unknown;
+			try {
+				outcome = await this.#ns.commit<MutationReceipt | RedisTreeReply | NsRefusal | Unknown>(
+					key,
+					async mtimeMs => {
+						let before: { readonly text: string; readonly generation: string } | undefined;
+						try {
+							before = await this.#redis.bodyWithGeneration(key);
+						} catch (error) {
+							return { result: this.#problem(`read of ${key}`, error) };
+						}
+						journalNsHooks().treeStep?.("predecessor-read", key);
+						if (input.mode === "create" && before !== undefined) {
+							return { result: { kind: "occupied", path: key } satisfies NsRefusal };
+						}
+						const predecessor = Buffer.from(before?.text ?? "", "utf8");
+						const committed = Buffer.concat([predecessor, Buffer.from(input.bytes)]);
+						const receipt: MutationReceipt = {
+							__brand: "MutationReceipt",
+							key,
+							incarnation: keyedIncarnation(key, committed.toString("utf8")),
+							mutationId: randomBytes(16).toString("hex"),
+							predecessor: proofOfBytes(predecessor),
+							committed: proofOfBytes(committed),
+							recordBoundary: recordBoundaryOf(committed),
+						};
+						const reply = await this.#declaring(key, extra =>
+							this.#redis.commitMutation(
+								{
+									path: key,
+									line: text,
+									// Each enclosing record as the L1 check read it: its revision and its tree.
+									chain: rootKeys.map((rootKey, index) => {
+										const record = read.records[index];
+										const check = record
+											? { rootKey, expected: record.revision, expectedTree: identityOf(record) }
+											: { rootKey, expected: 0 };
+										return { rootKey, expected: treeStamp(check) };
+									}),
+									tree: input.tree && {
+										rootKey: input.tree.rootKey,
+										expected: treeStamp(input.tree),
+										next: input.tree.next ? JSON.stringify(input.tree.next) : "",
+									},
+									capability: read.held,
+									predecessor: { length: predecessor.length, generation: before?.generation ?? "" },
+									mutationId: receipt.mutationId,
+									receipt: JSON.stringify(receipt),
+									admitted,
+									extra,
 								},
-								capability: read.held,
-								predecessor: { length: predecessor.length, generation: before?.generation ?? "" },
-								mutationId: receipt.mutationId,
-								receipt: JSON.stringify(receipt),
-								admitted,
-								extra,
-							},
-							mtimeMs,
-						),
-					);
-					if (reply.kind === "ok") return { result: receipt, size: reply.length };
-					return { result: reply };
-				},
-			);
+								mtimeMs,
+							),
+						);
+						if (reply.kind === "ok") return { result: receipt, size: reply.length };
+						return { result: reply };
+					},
+				);
+			} catch (error) {
+				// A failed turn on the path (a queued write before this one failed) is an answer, never a throw.
+				return this.#problem(`commit on ${key}`, error);
+			}
 			if (!("kind" in outcome) || outcome.kind !== "stale") {
 				if ("__brand" in outcome && input.tree?.next) this.#roots.set(input.tree.rootKey, input.tree.next.treeId);
 				if ("kind" in outcome && outcome.kind === "moved") {

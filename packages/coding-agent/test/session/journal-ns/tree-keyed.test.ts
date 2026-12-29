@@ -302,6 +302,19 @@ for (const backend of BACKENDS) {
 					await first.remove();
 				}
 			});
+
+			it("a key holding a lone surrogate is refused: it has no UTF-8 spelling the store can keep", async () => {
+				const { first } = await backend.clients();
+				try {
+					const key = first.key("lone-\ud800.jsonl");
+					expect(adapterFor(first).canonicalKey(key)).toMatchObject({ kind: "unsupported", path: key });
+					expect(adapterFor(first).canonicalKey(first.key("pair-\ud83d\ude00.jsonl"))).toBe(
+						first.key("pair-\ud83d\ude00.jsonl"),
+					);
+				} finally {
+					await first.remove();
+				}
+			});
 		});
 	});
 }

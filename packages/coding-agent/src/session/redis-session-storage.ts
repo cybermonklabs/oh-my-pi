@@ -890,6 +890,13 @@ local function apply(w)
 		redis.call("HSET", w.key, w.field, w.value)
 	end
 end
+-- JSON.stringify writes a lone surrogate as a \\uD8xx-\\uDFxx escape, which cjson refuses: a record naming one (a
+-- producer ID, a key) is read with those escapes as \\u0000. Only the fields a script compares are read this way.
+local function decoded(value)
+	local ok, result = pcall(cjson.decode, value)
+	if ok then return result end
+	return cjson.decode((string.gsub(value, "\\\\[uU][dD][89a-fA-F]%x%x", "\\\\u0000")))
+end
 local function resolve(intents)
 	local declared = {}
 	for i = 1, #KEYS do declared[KEYS[i]] = true end
@@ -926,7 +933,7 @@ local function stale_against(value, want)
 		if expected == 0 then return nil end
 		return "0"
 	end
-	local record = cjson.decode(value)
+	local record = decoded(value)
 	local found = tonumber(record.revision)
 	local tree = tostring(record.treeId) .. "\\n" .. tostring((record.root or {}).incarnation)
 	if found ~= expected or (cut and string.sub(want, cut + 1) ~= tree) then return tostring(found) .. "\\n" .. tree end
@@ -987,7 +994,7 @@ for j = 1, NR do
 		local held = redis.call("HGET", KEYS[1 + NT + j], "capability")
 		local kept = false
 		if held then
-			local h, n = cjson.decode(held), cjson.decode(next)
+			local h, n = decoded(held), decoded(next)
 			kept = h.capabilityId ~= n.capabilityId and h.state == "admitted"
 		end
 		if not kept then writes[#writes + 1] = {op = "hset", key = KEYS[1 + NT + j], field = "capability", value = next} end

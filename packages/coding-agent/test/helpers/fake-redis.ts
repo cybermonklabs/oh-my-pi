@@ -105,6 +105,17 @@ function isTitleMeta(value: string | null): boolean {
  * A fake server over two maps. It answers each script the storage sends by the marker on the script's first line,
  * doing in TypeScript what that script does on a server.
  */
+/** A `\\uD800`-`\\uDFFF` escape (not after an escaped backslash): what `JSON.stringify` writes for a lone surrogate. */
+const SURROGATE_ESCAPE = /(?<=(?:^|[^\\])(?:\\\\)*)\\u[dD][89a-fA-F][0-9a-fA-F]{2}/g;
+
+/**
+ * The tree scripts' `decoded` over cjson: cjson refuses a surrogate escape, so the scripts read the text again with
+ * each one as `\\u0000`. `JSON.parse` alone would accept what cjson refuses and hide a record the server cannot read.
+ */
+function scriptDecoded(text: string): unknown {
+	return JSON.parse(text.replace(SURROGATE_ESCAPE, "\\u0000"));
+}
+
 export function createFakeRedis(): FakeRedis {
 	const strings = new Map<string, string>();
 	const hashes = new Map<string, Map<string, string>>();
@@ -353,7 +364,7 @@ export function createFakeRedis(): FakeRedis {
 		const expected = Number(cut < 0 ? want : want.slice(0, cut));
 		const text = strings.get(key);
 		if (text === undefined) return expected === 0 ? undefined : "0";
-		const record = JSON.parse(text) as { revision: number; treeId: string; root: { incarnation: string } };
+		const record = scriptDecoded(text) as { revision: number; treeId: string; root: { incarnation: string } };
 		const tree = `${record.treeId}\n${record.root.incarnation}`;
 		const found = Number(record.revision);
 		return found !== expected || (cut >= 0 && want.slice(cut + 1) !== tree) ? `${found}\n${tree}` : undefined;
@@ -387,8 +398,9 @@ export function createFakeRedis(): FakeRedis {
 				const next = rest[2 * nt + 2 * j];
 				if (next === "") continue;
 				const held = fieldOf(keys[1 + nt + j], "capability");
-				const heldState = held === null ? undefined : (JSON.parse(held) as { capabilityId: string; state: string });
-				const nextState = JSON.parse(next) as { capabilityId: string };
+				const heldState =
+					held === null ? undefined : (scriptDecoded(held) as { capabilityId: string; state: string });
+				const nextState = scriptDecoded(next) as { capabilityId: string };
 				const kept = heldState?.state === "admitted" && heldState.capabilityId !== nextState.capabilityId;
 				if (!kept) writes.push({ op: "hset", key: keys[1 + nt + j], field: "capability", value: next });
 			}

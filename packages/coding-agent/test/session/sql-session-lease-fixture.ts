@@ -140,14 +140,15 @@ export interface LeaseDb extends AsyncDisposable {
 	/**
 	 * A new store on its own client. `dsn` overrides the URL (a proxy's);
 	 * `wrap` wraps the client the store sends its statements through;
-	 * `leaseTable` names the fixture's lease table another way (its spelling).
+	 * `leaseTable` names the fixture's lease table another way (its spelling);
+	 * `table` gives the store another session table, which the case drops itself.
 	 * A store loads no row when it opens; the store this gives has loaded
 	 * every row (`refresh()`), as the cases read and write paths
 	 * synchronously, unless `load` is false.
 	 */
 	open(
 		options?: Partial<
-			Pick<SqlSessionStorageOptions, "claims" | "lease" | "createTable" | "leaseTable" | "maxBlobBytes">
+			Pick<SqlSessionStorageOptions, "claims" | "lease" | "createTable" | "table" | "leaseTable" | "maxBlobBytes">
 		> & {
 			dsn?: string;
 			wrap?: (client: SqlSessionStorageClient) => SqlSessionStorageClient;

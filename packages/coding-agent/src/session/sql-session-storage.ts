@@ -154,12 +154,12 @@ export interface SqlSessionStorageResult extends Array<unknown> {
 export interface SqlTreeTables {
 	/** `<t>_trees`: one tree record per root key, with its revision. */
 	readonly trees: string;
-	/** `<t>_retained` and `<t>_retained_parts`: sealed retained objects and their text. */
+	/** `<t>_rtn` and `<t>_rtnp`: sealed retained objects and their text. */
 	readonly retained: string;
 	readonly retainedParts: string;
-	/** `<t>_retained_refs`: the holders of each retained object. */
+	/** `<t>_rtnr`: the holders of each retained object. */
 	readonly retainedRefs: string;
-	/** `<t>_receipts`: per key, the pending and settled mutation receipts and the child slot's L1 capability state. */
+	/** `<t>_rcpt`: per key, the pending and settled mutation receipts and the child slot's L1 capability state. */
 	readonly receipts: string;
 }
 
@@ -186,7 +186,7 @@ export interface SqlTreeBackend {
 
 /**
  * `CREATE TABLE IF NOT EXISTS` of each tree table. Keys are MySQL `VARCHAR(512)` in `utf8mb4_bin` (a PAD SPACE
- * collation: the adapter refuses a key with a trailing space) and PostgreSQL `TEXT COLLATE "C"`. `<t>_receipts.capability`
+ * collation: the adapter refuses a key with a trailing space) and PostgreSQL `TEXT COLLATE "C"`. `<t>_rcpt.capability`
  * holds a managed child slot's L1 capability state, which file storage keeps in the slot's decision record.
  */
 function treeTableStatements(adapter: SqlSessionStorageAdapter, tables: SqlTreeTables): string[] {
@@ -7286,10 +7286,12 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		const relation = (suffix: string) => this.#relation(`${this.#table}_${suffix}`);
 		const tables: SqlTreeTables = {
 			trees: relation("trees"),
-			retained: relation("retained"),
-			retainedParts: relation("retained_parts"),
-			retainedRefs: relation("retained_refs"),
-			receipts: relation("receipts"),
+			// Short suffixes: a table name of IDENT_RE's 57 characters plus its longest suffix ("_trees") stays within
+			// PostgreSQL's 63-character identifier, which it would otherwise cut silently (two tables then collide).
+			retained: relation("rtn"),
+			retainedParts: relation("rtnp"),
+			retainedRefs: relation("rtnr"),
+			receipts: relation("rcpt"),
 		};
 		const ready = () => {
 			this.#treeTables ??= this.#createTreeTables(tables).catch((error: unknown) => {

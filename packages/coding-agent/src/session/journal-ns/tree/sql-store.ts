@@ -126,6 +126,7 @@ class SqlTreeAdapter implements TreeAdapter {
 			return { kind: "unsupported", path: key, reason: "MySQL's key cannot tell this spelling from another key" };
 		}
 		if (key.includes("\0")) return { kind: "unsupported", path: key, reason: "a key holds a NUL character" };
+		if (!key.isWellFormed()) return { kind: "unsupported", path: key, reason: "a key holds a lone surrogate" };
 		return key;
 	}
 
