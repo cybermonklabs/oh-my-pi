@@ -60,6 +60,38 @@ export function sessionStagingPath(target: string): string {
 }
 
 /**
+ * How long a wait on the session store runs before the store says what it waits for, and how often it says it
+ * again: a drain of one path or of the whole store, the scan of the sessions a close named, and a writer's flush
+ * (which a close's writer close is). Short enough that an operator reading a log sees the wait while it is still
+ * going on, long enough that an ordinary busy store says nothing. The store says it, not its callers, so every
+ * wait on it is said, whoever waits: before this, three of the manager's fifteen awaits on the store said
+ * anything, and a wait from anywhere else said nothing at all. That is how a pod on 2026-12-29 held thirteen
+ * sessions about 96 minutes with no line naming a path, a duration or a session. `OMP_SESSION_WAIT_SAYS_MS` sets
+ * it at load; {@link setSessionWaitSaysAfterMs} sets it in process, the only way under `bun test`, whose preload
+ * strips every `OMP_` variable that is not `OMP_TEST_`.
+ */
+export const SESSION_WAIT_SAYS_AFTER_MS = 5_000;
+
+const waitSaysAfterMsFromEnv = Number(process.env.OMP_SESSION_WAIT_SAYS_MS);
+let waitSaysAfterMs = waitSaysAfterMsFromEnv > 0 ? waitSaysAfterMsFromEnv : SESSION_WAIT_SAYS_AFTER_MS;
+
+/** Set how long a store wait runs before the store says it ({@link SESSION_WAIT_SAYS_AFTER_MS}); `undefined` restores the default. */
+export function setSessionWaitSaysAfterMs(ms: number | undefined): void {
+	waitSaysAfterMs = ms ?? SESSION_WAIT_SAYS_AFTER_MS;
+}
+
+/** The interval {@link setSessionWaitSaysAfterMs} set, read again at the start of each wait, so a change takes effect at the next one. */
+export function sessionWaitSaysAfterMs(): number {
+	return waitSaysAfterMs;
+}
+
+/** A write a store refused, as it reports it: the key the write went to and the store's error. */
+export interface SessionWriteRefusal {
+	readonly path: string;
+	readonly error: Error;
+}
+
+/**
  * The file a rewrite must land in: the referent when `fpath` is a symlink.
  *
  * A rewrite stages a body beside the path and renames it over it, which
@@ -596,7 +628,11 @@ export interface SessionStorage {
 	 * Resolve once every write this storage queued for `path` has been confirmed
 	 * by, or rejected by, the backing store. In-body backends never queue, so
 	 * they omit this; {@link defersSyncPublish} marks the backends that provide
-	 * it.
+	 * it. The caller takes the outcome of the write queued last on `path`: a
+	 * lease fence's refusal of it ({@link SessionLeaseLostError}) is the
+	 * caller's to recover, and no {@link drain} reports it again. A fence
+	 * refusal of a write no caller took stays for the drains, as any other
+	 * failure does.
 	 */
 	confirmWrites?(path: string): Promise<void>;
 	ensureDirSync(dir: string): void;
@@ -1016,21 +1052,27 @@ export interface SessionStorage {
 	 */
 	drain(path?: string): Promise<void>;
 	/**
-	 * Wait until one look at the store finds no write queued on the session
+	 * Wait until a look at the store finds no write queued on the session
 	 * files that `files` returns, nor on their subagents' transcripts. `files`
-	 * is called again at each look, so a session or a write added during a
-	 * wait counts too. A write of any other session is not waited for. For an
-	 * owner that closes, after which the process may exit. A store whose
-	 * writes are complete when the call returns omits it. A store that queues
-	 * writes and omits it is drained as a whole at a close, which takes every
-	 * failure of any session and logs the first.
+	 * is called once per look, and every file it has named stays in the scan to
+	 * its end, so a session or a write added during a wait counts too, and a
+	 * session the callback stops naming is still waited for. A look that finds
+	 * them quiet is believed only after the job queue it ran in has run dry (a
+	 * macrotask turn), so a write a microtask chain already in progress admits
+	 * is waited for, however many hops the chain takes; a write that first
+	 * waits for I/O or a timer is not. A write of any other session is not
+	 * waited for. For an owner that closes, after which the process may exit. A
+	 * store whose writes are complete when the call returns omits it. A store
+	 * that queues writes and omits it is drained as a whole at a close, which
+	 * takes every failure of any session and logs the first.
 	 *
 	 * Failures: once the paths are quiet, the failure stored for each path the
-	 * scan covered is taken, so no later drain reports it, and the first is
-	 * thrown as a `SessionScanReportedError` carrying it: that rejection says
-	 * the scan FINISHED. Any other rejection, or a throw before the promise is
-	 * returned, says only that the scan stopped, and the caller must drain the
-	 * store as a whole before it relies on any write having settled.
+	 * scan covered is taken, so no later drain reports it, and EVERY one is
+	 * thrown in a `SessionScanReportedError` carrying each with its path: that
+	 * rejection says the scan FINISHED. Any other rejection, or a throw before
+	 * the promise is returned, says only that the scan stopped, and the caller
+	 * must drain the store as a whole before it relies on any write having
+	 * settled. A wait that lasts says so, as {@link drain}'s does.
 	 */
 	drainSessions?(files: () => readonly string[]): Promise<void>;
 	/**
@@ -1049,6 +1091,13 @@ export interface SessionStorage {
 	 * are complete when the call returns omits it.
 	 */
 	refusedWritePaths?(): readonly string[];
+	/**
+	 * Every failure {@link refusedWritePaths} names, each with its error, read
+	 * without taking it, so a close can name every refused path and what refused
+	 * it, not only the first few paths. A store whose writes are complete when
+	 * the call returns omits it.
+	 */
+	refusedWrites?(): readonly SessionWriteRefusal[];
 	/**
 	 * Wait until this storage may queue more transcript appends. Returns `undefined` at once, with nothing to
 	 * await, while the appends it has queued and not yet settled are at or under the point where its turns start
