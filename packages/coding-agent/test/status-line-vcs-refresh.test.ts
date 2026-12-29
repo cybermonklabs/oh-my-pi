@@ -345,6 +345,40 @@ describe("status line git-status refresh backs off on sustained cost", () => {
 		expect(statusSummary).toHaveBeenCalledTimes(5);
 	});
 
+	it("measures the cost anew after a checkout made once the wait was over", async () => {
+		const { at, line, finish, statusSummary } = await slowLine("/repo/slow-late-checkout");
+		vi.advanceTimersByTime(20_000);
+		at.head = () => refHead("feature", "c2");
+		line.refreshVcs();
+		await paint(line);
+		expect(statusSummary).toHaveBeenCalledTimes(3);
+		vi.advanceTimersByTime(4_000);
+		await finish(CLEAN);
+
+		line.refreshVcs();
+		vi.advanceTimersByTime(1_000);
+		await paint(line);
+		expect(statusSummary).toHaveBeenCalledTimes(4);
+	});
+
+	it("reads HEAD once per status, and at no event between, where a status is fast", async () => {
+		vi.useFakeTimers({ now: 10_000_000 });
+		const statusSummary = vi.fn(async () => {
+			vi.advanceTimersByTime(20);
+			return CLEAN;
+		});
+		const head = vi.fn(() => "main");
+		const { line, emit } = gitLine("/repo/fast", head, statusSummary);
+		await paint(line);
+		for (let turn = 0; turn < 3; turn++) {
+			vi.advanceTimersByTime(READ_INTERVAL_MS);
+			await emit("turn_end");
+		}
+		line.refreshVcs();
+		expect(statusSummary).toHaveBeenCalledTimes(4);
+		expect(head).toHaveBeenCalledTimes(4);
+	});
+
 	it("reads a slow repository again when a turn ends after a commit on the same branch", async () => {
 		const { at, emit, finish, statusSummary } = await slowLine("/repo/slow-commit");
 		at.head = () => refHead("main", "c2");
