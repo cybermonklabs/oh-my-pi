@@ -48,7 +48,7 @@ one() { # <row> <unit> <dir> <bound seconds> <bun test args...>
 		bunrun "$dir" "$bound" "$rj" "$SC/res/logs/$safe.retry$try.log" "$@"
 		left=()
 		for t in "${flaky[@]}"; do
-			got=$(python3 "$tool/sc.py" retried "$SC/res/$safe.json" "$t" "$rj" "the unit again: bun test, its $# arguments")
+			got=$(python3 "$tool/sc.py" retried "$SC/res/$safe.json" "$t" "$rj" "the unit again: bun test, its $# arguments" whole-unit other)
 			echo "RETRY $row $unit $t: try $try of 2 (the whole unit): $got"
 			[ "$got" = pass ] || left+=("$t")
 		done

@@ -245,7 +245,12 @@ def junit_runs(path, unnamed=None):
             how = [OUTCOMES.reads(tag, t, bool(unchecked_payload(tag, t, text, own)))
                    for tag, t, text in attempts]
             if unnamed is not None:
-                for tag, t, _ in attempts + [("error", t, "") for t in types.get("error", [])]:
+                # Every outcome element of the case, the failed attempts of a flaky one among
+                # them: a flaky case carries a type on each attempt it failed, and a pass on a
+                # retry counts as a pass only where the table names what those attempts did.
+                shapes = [(tag, t) for tag, t, _ in attempts] + [
+                    (tag, t) for tag in ("error", "flakyFailure", "flakyError") for t in types.get(tag, [])]
+                for tag, t in shapes:
                     problem = shape_problem(tag, t)
                     if problem and problem not in [p for _, p in unnamed]:
                         unnamed.append((f"{binary}::{name}", problem))
@@ -364,7 +369,7 @@ def brief(path):
         print(f"no JUnit report ({type(err).__name__})")
         return
     if unnamed:
-        print(f"UNKNOWN: {Path(__file__).name}: a result this reader has no row for: "
+        print(f"UNKNOWN: {Path(__file__).name}: {UNNAMED_NOTE}"
               + "; ".join(f"{t}: {p}" for t, p in unnamed[:6]))
         return
     c = defaultdict(int)
@@ -386,6 +391,26 @@ def read_kv(path):
     return out
 
 
+# The note a reader writes about an outcome no row of the shared table names. One text, so the
+# report can tell such a note from any other and read the leg UNKNOWN for it.
+UNNAMED_NOTE = "a result this reader has no row for: "
+
+
+def leg_line(line, notes):
+    """A group's verdict line: the verdict the rows counted, its notes after it, and UNKNOWN before
+    both when a note says the reader has no row for a result of that group. The reading that could
+    not be made outranks the one that could: no policy of this report — a pass on a retry counting
+    as a pass among them — passes a leg holding a shape the table does not name, and the counted
+    verdict and the test rows stay as they were read."""
+    unreadable = [n for n in notes if UNNAMED_NOTE in n]
+    rest = [n for n in notes if n not in unreadable]
+    if rest:
+        line += " (" + "; ".join(rest) + ")"
+    if unreadable:
+        line = f"UNKNOWN ({'; '.join(unreadable)}) over the counted verdict: {line}"
+    return line
+
+
 def leg_results(d, offset, count):
     """(runnable, ignored, {repeat: statuses or None}, cut_short, note) for one leg's folder;
     runnable is None when the leg left no usable test list."""
@@ -405,9 +430,13 @@ def leg_results(d, offset, count):
     if unnamed:
         # Decision of the round: the shared table is closed. Such a result is a failure already
         # (never a pass, never UNCHECKED), and the leg reads UNKNOWN naming this file, the test
-        # and the type, so the shape is never passed over and the table gets its row.
-        runs, note = {}, (f"{Path(__file__).name}: a result this reader has no row for: "
-                          + "; ".join(f"{t}: {p}" for t, p in unnamed[:6]))
+        # and the type, so the shape is never passed over and the table gets its row. What the
+        # reader did read of the repeat stands: every other test of it keeps the verdict it
+        # earned, and the test whose shape has no row keeps the failure its element already is.
+        # Dropping the repeat here would turn one unnamed type into "no JUnit report", and every
+        # test of the leg, passes included, into a missing one.
+        note = (f"{Path(__file__).name}: {UNNAMED_NOTE}"
+                + "; ".join(f"{t}: {p}" for t, p in unnamed[:6]))
     cut = meta.get("cancelled") == "deadline"
     if cut and runs:
         # The repeat the deadline stopped is no repeat: the tests it stopped are not failures.
@@ -556,8 +585,7 @@ def report(results_dir, builds_dir, out_dir):
     for (platform, tree, who), members in groups.items():
         runnable, ignored, reports, listed, cut, notes = group_results(results_dir, platform, tree, who, members, repeat, images)
         line, tests = classify(runnable, ignored, reports, repeat, listed, cut)
-        if notes:
-            line += " (" + "; ".join(notes) + ")"
+        line = leg_line(line, notes)
         group_tests[(platform, tree, who)] = tests
         group_lines[(platform, tree, who)] = line
         verdict_rows.append((platform, tree, who, line))
@@ -997,6 +1025,31 @@ def classifier_selftest():
                          f"nextest_outcomes.py:", (shape_note, None)))
             rows.append(("  and the type it could not read is in that note", "named",
                          ("named" if type_ in shape_note else f"not named: {shape_note}", None)))
+            # What the reader did read of that repeat stands beside the note: every test keeps the
+            # verdict it earned, and the one whose shape has no row keeps the failure its element
+            # already is. Dropping the repeat read the whole leg as "no JUnit report", so a passing
+            # test of it read as missing.
+            rows.append((f"  and the repeat it read stands: {label} still fails its own test",
+                         "FAIL (1 failed: pi-shell a::y) run=1 ignored=0",
+                         (classify(rs or set(), igs or set(), reps, 1, rs is not None)[0], None)))
+        # A flaky case (an attempt failed, the last passed) carries a type on each failed attempt.
+        # Where a report counts a pass on a retry as a pass, that is the one place a shape the
+        # table cannot read could pass the gate, so the attempts of a flaky case are read too.
+        for type_, want in (("test infrastructure failure", "UNKNOWN ("), ("test failure with exit code 101", "FLAKY (")):
+            leg = Path(d) / f"flaky-leg-{type_.replace(' ', '-')}"
+            leg.mkdir()
+            (leg / "meta.env").write_text("list_exit=0\n", encoding="utf-8")
+            (leg / "list.json").write_text(json.dumps({"rust-suites": {"pi-shell": {"testcases": {
+                "a::y": {"ignored": False, "filter-match": {"status": "matches"}}}}}}), encoding="utf-8")
+            (leg / "junit.xml").write_text('<testsuites><testsuite name="pi-shell"><testcase name="a::y" '
+                                           f'classname="pi-shell"><flakyFailure type="{type_}"/></testcase>'
+                                           "</testsuite></testsuites>", encoding="utf-8")
+            rs, igs, reps, cuts, note = leg_results(leg, 0, 1)
+            line = leg_line(classify(rs or set(), igs or set(), reps, 1, rs is not None)[0], [n for n in [note] if n])
+            rows.append((f"a flaky attempt of type {type_!r} reads {want.split(' ')[0]}", want, (line, None)))
+            if want.startswith("UNKNOWN"):
+                rows.append(("  the leg's line names the test and the type it could not read", "named",
+                             ("named" if "pi-shell::a::y" in line and type_ in line else f"not named: {line}", None)))
         rows.append(("a row that checked nothing on every attempt",
                      "UNKNOWN (1 checked nothing and said so: pi-shell a::y) run=2 ignored=0",
                      classify(r, ig, reports([("pi-shell", "a::x", "pass"), ("pi-shell", "a::y", "unchecked-twice")]), 1)))
