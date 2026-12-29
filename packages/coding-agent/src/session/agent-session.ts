@@ -23419,7 +23419,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		);
 		// A refusal must come before the queued messages go. Only an unsaved session waits here, since a prompt that
 		// starts meanwhile stops the branch.
-		if (this.sessionManager.holdsUnsavedEntries()) await this.sessionManager.flushBeforeLeaving();
+		if (this.sessionManager.holdsUnsavedChange()) await this.sessionManager.flushBeforeLeaving();
 		this.#assertIdleForSnapshot("branch /btw");
 
 		this.#clearPendingNextTurnMessages();

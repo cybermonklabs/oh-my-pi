@@ -188,6 +188,7 @@ The fork's earlier release notes are archived in [packages/coding-agent/CHANGELO
 
 ### Fixed
 
+- An edit of a stored message (`/shake`, `/dropimages`) that a full disk or a refusing session store kept from being saved is no longer lost without a word when you leave the session. `/new`, `/resume`, `/fork` and a branch save it first. If that fails, the session stays open and says why; the same command again leaves without the edit.
 - A session that `/new` or `/resume` refused to leave, because the session store could not save an entry, goes on whole. Before, the next prompt went to a model without the conversation (`/new`), or was neither shown nor saved (`/resume`), and a refused `/new` had dropped the queued messages and stopped the background jobs. A second `/new` leaves such a session.
 - A shell command that ends after you left its session and came back no longer undoes what the session changed meanwhile. Its output was saved with the whole transcript as it was when you left: an edited, pruned or image-stripped entry got its old text back, and, after a switch between projects, a value that the session's own `secrets.yml` masks could return to the stored transcript in plain text. Such a save now only ever appends the output, also when the session store was away as the command ended and the output is stored later. It is also no longer lost when the session was read from its newest compaction on and an older entry changed.
 - A negative `retry.maxDelayMs` no longer takes the waits away between the tries of a compaction's last summary.
