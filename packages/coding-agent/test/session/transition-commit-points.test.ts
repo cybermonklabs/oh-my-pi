@@ -876,6 +876,36 @@ describe("a session transition commits at one step", () => {
 			}
 		});
 
+		// If this regresses, a switch that names its model drops its own record of it once its reconciler selects a model
+		// for another role: B's journal then names no default the switch chose, and B resumes on the default it had.
+		it("a switch that names its model, whose reconciler selects a model for another role, resumes with the named model as its default", async () => {
+			using tempDir = TempDir.createSync("@omp-commit-points-switch-other-role-");
+			const { b, session } = await runA(tempDir);
+			const named = otherModel(session);
+			const selected = thirdModel(session, named);
+			session.setSessionSwitchReconciler(async () => {
+				if (session.sessionManager.getSessionFile() !== b) return;
+				await session.setModel(selected, "smol");
+			});
+
+			const outcome = await outcomeOf(session.switchSession(b, { model: named }));
+			await session.sessionManager.flush();
+			const disk = await SessionManager.open(b, tempDir.path(), new FileSessionStorage(), {
+				suppressBreadcrumb: true,
+			});
+			try {
+				const roles = await disk.withHistory(() => disk.getSessionModels());
+				expect({ outcome, live: session.requestedModel?.id, default: roles.default, smol: roles.smol }).toEqual({
+					outcome: "ran: true",
+					live: selected.id,
+					default: `${named.provider}/${named.id}`,
+					smol: `${selected.provider}/${selected.id}`,
+				});
+			} finally {
+				await disk.close();
+			}
+		});
+
 		it("a switch into an interrupted turn whose target's model cools serves the fallback with the fallback's context and the abort", async () => {
 			expect(await switchIntoInterruptedTurnWhileTargetCools()).toEqual({
 				switched: "ran: true",

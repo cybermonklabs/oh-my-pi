@@ -916,24 +916,17 @@ class Hold implements TransitionHold, HeldForCommit {
 
 	/**
 	 * The transition's owed records, once, as steps after the commit ({@link steps}), in the order the agent holds
-	 * them: the model change (only while the session still requests that model), the interrupted turn's abort, then
-	 * the rebuilt eval state after them.
+	 * them: the model change, the interrupted turn's abort, then the rebuilt eval state after them. A selection
+	 * committed during the hold after the adoption writes its own records after these ({@link #writeOwedSelections}),
+	 * so the journal names the newer choice last; one recorded under another role leaves the model change the
+	 * session's choice for its own role.
 	 */
 	#writeOwedSwitch(access: HoldAccess): void {
 		const { host, writers } = access;
 		this.steps.commit();
 		const { modelChange, interruptedTurnAbort, evalStateTail } = this.#owedSwitch;
 		this.#owedSwitch = {};
-		if (modelChange !== undefined) {
-			this.steps.run(() => {
-				// The requested model, not the route serving it: a fallback that serves the switch's model keeps it the
-				// session's selection. A selection made since recorded its own change, and is the newer one.
-				const requested = writers.requested.model ?? host.agent.state.model;
-				if (requested && `${requested.provider}/${requested.id}` === modelChange) {
-					writers.records.appendModelChange(modelChange);
-				}
-			});
-		}
+		if (modelChange !== undefined) this.steps.run(() => writers.records.appendModelChange(modelChange));
 		if (interruptedTurnAbort) this.steps.run(() => host.sessionManager.appendMessage(interruptedTurnAbort));
 		if (evalStateTail) this.steps.run(() => host.persistEvalStateTail(evalStateTail));
 	}

@@ -1316,6 +1316,133 @@ for (const outcome of ["rollback", "commit"] as const) {
 	}, 45_000);
 }
 
+// If this regresses, a switch that rolls back leaves the context of a route that does not serve: the one it built for
+// its target's route, or the departing route's while a selection made while it built that context serves another;
+// or that selection's record does not reach the journal the session stays on.
+for (const selection of [false, true]) {
+	it(`a rolled-back switch leaves the context of the route that serves (selection during its rebuild=${selection})`, async () => {
+		using dir = TempDir.createSync("@switch-route-admission-rollback-rebuild-");
+		await withSwitch(dir, { saved: gpt, departing: GPT }, async ({ file, live }) => {
+			expect(await live.switchSession(file)).toBe(true);
+			const target = await plainTarget(dir, gpt);
+			const manager = live.sessionManager;
+			const withHistory = manager.withHistory.bind(manager);
+			const built = gate();
+			let armed = true;
+			const pause = spyOn(manager, "withHistory").mockImplementation(async read => {
+				const result = await withHistory(read);
+				if (
+					armed &&
+					typeof result === "object" &&
+					result !== null &&
+					"messages" in result &&
+					JSON.stringify(result.messages).includes(PLAIN_TEXT)
+				) {
+					armed = false;
+					await built.pause();
+				}
+				return result;
+			});
+			const reset = SessionMemory.prototype.resetContextForNewTranscript;
+			const memory = spyOn(SessionMemory.prototype, "resetContextForNewTranscript").mockImplementation(
+				async function (this: SessionMemory) {
+					if (manager.getSessionFile() === target) throw new Error("the target memory could not be installed");
+					return reset.call(this);
+				},
+			);
+			const switching = live.switchSession(target).catch(error => String(error));
+			try {
+				await reached(built.entered, switching, "the target's context build");
+				const selected = selection ? await live.setModel(CLAUDE) : undefined;
+				built.release();
+				const settled = await switching;
+				const saved = await savedModel(file, dir, live);
+				expect({ settled, selected, file: live.sessionFile === file, ...servingState(live), saved }).toEqual({
+					settled: "Error: the target memory could not be installed",
+					selected: selection ? { switched: true } : undefined,
+					file: true,
+					model: selection ? CLAUDE.id : GPT.id,
+					olderSummary: selection,
+					saved: selection ? claude : gpt,
+				});
+			} finally {
+				built.release();
+				await switching;
+				memory.mockRestore();
+				pause.mockRestore();
+			}
+		});
+	}, 45_000);
+}
+
+// If this regresses, a rollback installs its context after an await, for the route it read before it: a newer choice
+// that lands meanwhile serves its route over the context of the route the rollback put back.
+for (const newer of [false, true]) {
+	it(`a rollback installs the context of the final route when a newer choice lands=${newer}`, async () => {
+		using dir = TempDir.createSync("@switch-route-admission-rollback-newer-");
+		await withSwitch(dir, { saved: gpt, departing: GPT }, async ({ file, live, registry }) => {
+			expect(await live.switchSession(file)).toBe(true);
+			const target = await plainTarget(dir, gpt);
+			const manager = live.sessionManager;
+			// The newer choice waits on its model's metadata until a history read after the switch failed (a rollback
+			// that awaits one), or until the switch settled.
+			const metadata = gate();
+			const refresh = registry.refreshSelectedModelMetadata.bind(registry);
+			const holdMetadata = spyOn(registry, "refreshSelectedModelMetadata").mockImplementation(async model => {
+				const answer = await refresh(model);
+				if (model.id === CLAUDE.id) await metadata.pause();
+				return answer;
+			});
+			let failed = false;
+			let landed = false;
+			let choosing: Promise<{ switched: boolean }> | undefined;
+			const withHistory = manager.withHistory.bind(manager);
+			const read = spyOn(manager, "withHistory").mockImplementation((async (readHistory: () => unknown) => {
+				if (failed && choosing && !landed) {
+					landed = true;
+					metadata.release();
+					await choosing;
+				}
+				return withHistory(readHistory);
+			}) as never);
+			const reset = SessionMemory.prototype.resetContextForNewTranscript;
+			const memory = spyOn(SessionMemory.prototype, "resetContextForNewTranscript").mockImplementation(
+				async function (this: SessionMemory) {
+					if (manager.getSessionFile() === target) {
+						if (newer) choosing = live.setModel(CLAUDE);
+						failed = true;
+						throw new Error("the target memory could not be installed");
+					}
+					return reset.call(this);
+				},
+			);
+			try {
+				const settled = await live.switchSession(target).catch(error => String(error));
+				if (!landed) {
+					landed = true;
+					metadata.release();
+				}
+				const chose = await choosing;
+				const saved = await savedModel(file, dir, live);
+				expect({ settled, chose, file: live.sessionFile === file, ...servingState(live), saved }).toEqual({
+					settled: "Error: the target memory could not be installed",
+					chose: newer ? { switched: true } : undefined,
+					file: true,
+					model: newer ? CLAUDE.id : GPT.id,
+					olderSummary: newer,
+					saved: newer ? claude : gpt,
+				});
+			} finally {
+				metadata.release();
+				await choosing?.catch(() => {});
+				memory.mockRestore();
+				read.mockRestore();
+				holdMetadata.mockRestore();
+			}
+		});
+	}, 45_000);
+}
+
 // If this regresses, a switch installs a context built for a route that a selection made while it built that
 // context replaced: with `keepModel` no adoption rebuilds it.
 
