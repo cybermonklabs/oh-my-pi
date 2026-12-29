@@ -31,10 +31,14 @@ and JUnit report instead of libtest's text. Per tree, platform and user, over ev
            list, a repeat with no JUnit report (build failed, crash, job ended), a selected
            test missing from a report or unable to start, a reported test the list did not
            select
-  UNKNOWN  a row that checked nothing said so: it ended with a panic whose payload line is
-           `UNKNOWN: <why>`, or (with keep_success_output) passed and printed that line. Such a
-           row never reads PASS, and never FAIL either: it names what was not checked
-  FLAKY    every selected test passed in every repeat, some only on a nextest retry
+  UNKNOWN  a row that checked nothing said so: every attempt of it that failed ended with a panic
+           whose payload begins `UNKNOWN: <why>` on its FIRST line, or (with keep_success_output)
+           it passed and printed that line. Such a row never reads PASS, and never FAIL either: it
+           names what was not checked. One attempt that genuinely failed is the only evidence there
+           is, so the row reads FAIL: a marker on a later payload line, or on the output of an
+           attempt that failed, names nothing
+  FLAKY    every selected test passed in every repeat, some only on a nextest retry; a retry that
+           passed and said it checked nothing leaves the failure as the only evidence (FAIL)
   PASS     every selected test passed on its first try in every repeat, at least one ran;
            #[ignore] tests are counted apart, never as a pass or a failure
 """
@@ -63,12 +67,30 @@ MAX_LEGS = 200
 # `test timeout`; a test failed for leaked handles is an <error> of this type.
 TIMEOUT_TYPE = "test timeout"
 LEAK_FAIL = "leaked handles so was marked failed"
-# A row that cannot check what it is for says so and does not pass: it ends with a panic whose
-# payload line is `UNKNOWN: <why>` (crates/pi-natives/src/ipc/unix.rs as root). Read from the
-# <failure> text, which holds the panic payload, and from a passing case's own output, which the
-# report holds only with keep_success_output. Never from a failing case's output: a real failure
-# that printed the marker earlier is a failure.
+# A row that cannot check what it is for says so and does not pass. One rule, which every consumer
+# of a test result reads the same way (.github/sami-checks/sc.py keeps it for its own units): the
+# marker is the FIRST line of a panic's payload and starts `UNKNOWN:` (crates/pi-natives/src/ipc/
+# unix.rs as root). A later payload line, a backtrace and a failing test's output never say it: an
+# assertion failure prints diagnostics of its own, and a failure that reads as "checked nothing"
+# hides a real one. A passing attempt says it in its own output, which the report holds only with
+# keep_success_output.
 UNCHECKED_MARK = re.compile(r"^UNKNOWN:", re.M)
+# A panic is its header line (`thread '<test>' (<pid>) panicked at <file>:<l>:<c>:`) and the payload
+# after it; nextest's <failure> text holds both, and may hold the test's own lines before them.
+# .github/sami-checks/sc.py holds the same two definitions, under the same name: one rule for every
+# consumer of a test result.
+PANIC_HEAD = re.compile(r"^thread '.*' (?:\(\d+\) )?panicked at .*:$")
+
+
+def unchecked_payload(text):
+    """The payload line of a failed attempt that checked nothing and said so, else "". Text with no
+    panic header line checked something: nothing in it says otherwise."""
+    lines = (text or "").splitlines()
+    head = next((i for i, line in enumerate(lines) if PANIC_HEAD.match(line.strip())), None)
+    if head is None:
+        return ""
+    payload = next((line for line in lines[head + 1:] if line.strip()), "")
+    return payload if payload.startswith("UNKNOWN:") else ""
 
 
 def die(msg):
@@ -186,9 +208,11 @@ def junit_runs(path):
     """{sub-run index: {(binary id, test name): status}} for one JUnit report.
 
     A stress run names each suite `<binary id>@stress-<N>` (N from 0); a plain run is sub-run 0.
-    Status: PASS, FLAKY, FAIL, TIMEOUT, ERROR (could not start), SKIPPED, or UNCHECKED (the row
-    says it could not check what it is for, see UNCHECKED_MARK). Only nextest's `type` attribute
-    decides TIMEOUT; the message (a panic line naming the test) never does.
+    Status: PASS, FLAKY, FAIL, TIMEOUT, ERROR (could not start), SKIPPED, or UNCHECKED (every
+    attempt of the row that failed said it could not check what it is for, in its panic payload's
+    first line, or the row passed and printed that line: unchecked_payload and UNCHECKED_MARK).
+    An attempt that genuinely failed, in any repeat, makes the row FAIL. Only nextest's `type`
+    attribute decides TIMEOUT; the message (a panic line naming the test) never does.
     """
     runs = defaultdict(dict)
     for suite in ET.parse(path).getroot().iter("testsuite"):
@@ -203,16 +227,20 @@ def junit_runs(path):
                 types[child.tag].append(child.get("type") or "")
                 texts[child.tag].append(child.text or "")
             timed_out = TIMEOUT_TYPE in types.get("failure", []) + types.get("rerunFailure", [])
-            failed_unchecked = any(UNCHECKED_MARK.search(t) for t in texts["failure"])
+            failed_unchecked = [unchecked_payload(t) for t in texts["failure"] + texts["rerunFailure"]]
             said_unchecked = any(UNCHECKED_MARK.search(t) for t in texts["system-out"] + texts["system-err"])
             if "skipped" in types:
                 status = "SKIPPED"
             elif "error" in types:
                 status = "FAIL" if any(LEAK_FAIL in t for t in types["error"]) else "ERROR"
             elif "failure" in types:
-                status = "TIMEOUT" if timed_out else "UNCHECKED" if failed_unchecked else "FAIL"
+                # Every attempt that failed must have checked nothing: one that genuinely failed is
+                # the only evidence there is, and it stands.
+                status = "TIMEOUT" if timed_out else "UNCHECKED" if all(failed_unchecked) else "FAIL"
             elif "flakyFailure" in types or "flakyError" in types:
-                status = "FLAKY"
+                # An attempt failed and the last one passed. When that last attempt checked nothing,
+                # the failure is again the only evidence: FLAKY would read as a pass.
+                status = "FAIL" if said_unchecked else "FLAKY"
             else:
                 status = "UNCHECKED" if said_unchecked else "PASS"
             runs[index][key] = status
@@ -710,11 +738,15 @@ def scan(paths):
 
 def _junit(runs):
     """A JUnit report shaped like nextest's. runs: one list of (binary, name, kind) per sub-run;
-    kind pass|fail|timeout|flaky|error|leak|skip|unchecked|said-unchecked|noisy-fail. More than
-    one sub-run names suites @stress-N. `unchecked` is a row that ended with the UNKNOWN marker
-    as its panic payload, `said-unchecked` one that printed it and passed (the report holds a
-    passing row's output only with keep_success_output), and `noisy-fail` a real failure whose
-    own output held the marker from an earlier line."""
+    kind pass|fail|timeout|flaky|error|leak|skip|unchecked|said-unchecked|noisy-fail|
+    later-line-marker|retry-unchecked|unchecked-twice|unchecked-then-fail. More than one sub-run
+    names suites @stress-N. `unchecked` is a row whose panic payload starts with the UNKNOWN marker,
+    `said-unchecked` one that printed it and passed (the report holds a passing row's output only
+    with keep_success_output), `noisy-fail` a real failure whose own output held the marker,
+    `later-line-marker` an assertion failure whose payload has the marker on a later line,
+    `retry-unchecked` a failed attempt and then a retry that passed and printed the marker,
+    `unchecked-twice` two attempts that each checked nothing, and `unchecked-then-fail` an attempt
+    that checked nothing and a retry that genuinely failed."""
     root = ET.Element("testsuites")
     for index, cases in enumerate(runs):
         suites = {}
@@ -747,6 +779,19 @@ def _junit(runs):
                 ET.SubElement(case, "failure", type="test failure with exit code 101",
                               message=panic).text = f"{panic}:\nassertion failed\n"
                 ET.SubElement(case, "system-err").text = "UNKNOWN: an earlier part was not checked\n"
+            elif kind == "later-line-marker":
+                ET.SubElement(case, "failure", type="test failure with exit code 101", message=panic).text = (
+                    f"{panic}:\nassertion `left == right` failed\n  left: 1\n right: 2\n"
+                    "UNKNOWN: a diagnostic line, not the payload's first\n")
+            elif kind == "retry-unchecked":
+                ET.SubElement(case, "flakyFailure", type="test failure with exit code 101",
+                              message=panic).text = f"{panic}:\nassertion failed\n"
+                ET.SubElement(case, "system-err").text = "UNKNOWN: this row checked nothing\n"
+            elif kind in ("unchecked-twice", "unchecked-then-fail"):
+                mark = f"{panic}:\nUNKNOWN: this row checked nothing\n"
+                ET.SubElement(case, "failure", type="test failure with exit code 101", message=panic).text = mark
+                ET.SubElement(case, "rerunFailure", type="test failure with exit code 101", message=panic).text = (
+                    mark if kind == "unchecked-twice" else f"{panic}:\nassertion failed\n")
     return ET.tostring(root)
 
 
@@ -824,6 +869,25 @@ def classifier_selftest():
         rows.append(("a row marked in one repeat and failed in another", "FAIL (1 failed: pi-shell a::y)",
                      classify(r, ig, reports([("pi-shell", "a::x", "pass"), ("pi-shell", "a::y", "unchecked")],
                                              [("pi-shell", "a::x", "pass"), ("pi-shell", "a::y", "fail")]), 2)))
+        # Control: the marker counts only as a panic payload's first line. A failure's own
+        # diagnostics can hold `UNKNOWN:` on a later line, and that failure stands.
+        rows.append(("a failure whose payload holds the marker on a later line",
+                     "FAIL (1 failed: pi-shell a::y) run=2 ignored=0",
+                     classify(r, ig, reports([("pi-shell", "a::x", "pass"), ("pi-shell", "a::y", "later-line-marker")]), 1)))
+        # An attempt that genuinely failed is evidence; one that checked nothing is not. A row with
+        # both failed, whichever order nextest ran them in.
+        retried = classify(r, ig, reports([("pi-shell", "a::x", "pass"), ("pi-shell", "a::y", "retry-unchecked")]), 1)
+        rows.append(("a row that failed and then checked nothing on its retry",
+                     "FAIL (1 failed: pi-shell a::y) run=2 ignored=0", retried))
+        failed_retry = retried[1][("pi-shell", "a::y")]
+        rows.append(("  the row that failed and then checked nothing is a failure, not a flake",
+                     "FAIL 0/1", (f"{failed_retry['verdict']} {failed_retry['passed']}/{failed_retry['of']}", None)))
+        rows.append(("a row that checked nothing and then failed on its retry",
+                     "FAIL (1 failed: pi-shell a::y) run=2 ignored=0",
+                     classify(r, ig, reports([("pi-shell", "a::x", "pass"), ("pi-shell", "a::y", "unchecked-then-fail")]), 1)))
+        rows.append(("a row that checked nothing on every attempt",
+                     "UNKNOWN (1 checked nothing and said so: pi-shell a::y) run=2 ignored=0",
+                     classify(r, ig, reports([("pi-shell", "a::x", "pass"), ("pi-shell", "a::y", "unchecked-twice")]), 1)))
         rows.append(("a test the list did not select in the report", "UNKNOWN (the reports hold 1 tests",
                      classify(r, ig, reports([("pi-shell", "a::x", "pass"), ("pi-shell", "a::y", "pass"), ("pi-shell", "c::z", "pass")]), 1)))
         rows.append(("ignored tests outside the filter in the report are not counted", "PASS (2 passed in 1 of 1 repeats) run=2 ignored=0",
