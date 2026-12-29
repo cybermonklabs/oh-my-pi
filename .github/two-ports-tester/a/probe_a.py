@@ -617,6 +617,189 @@ def one_a6(offsets, attempt):
     home.keep(f"a6-{attempt}")
 
 
+# ---------------------------------------------------------------- round 2 (one case each that can fail on the parent)
+
+
+def counts_in(req, words):
+    """How often each word reached the agent: in injected messages (any role but its own, tools and system) and,
+    apart, in tool results (a wait result can carry a message)."""
+    msgs = [m for m in req["messages"] if m.get("role") not in ("assistant", "system")]
+    out = {}
+    for w in words:
+        out[w] = sum(tp.text_of(m.get("content")).count(w) for m in msgs if m.get("role") != "tool")
+        out[w + "@tool"] = sum(tp.text_of(m.get("content")).count(w) for m in msgs if m.get("role") == "tool")
+    return out
+
+
+def make_fillers(art_dir, template, n):
+    """n copies of a subagent journal under new names and new session ids: the roster scan that binds a new name
+    reads each one, so the scan takes long while the rest of the process goes on."""
+    text = template.read_text()
+    old = None
+    for line in text.split("\n"):
+        if '"type":"session"' in line:
+            old = json.loads(line)["id"]
+            break
+    if not old:
+        return 0
+    for k in range(n):
+        (art_dir / f"Filler{k:04d}.jsonl").write_text(text.replace(old, f"{old[:-12]}{k:012x}"))
+    return n
+
+
+def case_r3():
+    """Requirement 3 by the name of the asker's journal. Main spawns Asker and Answerer; Answerer says READY.
+    Asker asks Answerer QUESTION and waits. When Answerer's woken turn asks the model, the probe makes AskerLink.jsonl,
+    a hard link of Asker.jsonl (no roster scan has run yet, so the name is not bound), and 3000 filler journals
+    (so the scan that binds the name is slow). Answerer writes ANSWER-R3 to agent://AskerLink and ends its turn with
+    WAKE-TEXT-R3 at once. The explicit answer is still queued (its scan runs) when the turn ends: an automatic answer
+    must not go too. Counted: ANSWER-R3 and WAKE-TEXT-R3 that reach Asker, in messages and in wait results."""
+    for attempt in range(2):
+        one_r3(attempt)
+
+
+def one_r3(attempt):
+    st = {"ready": None, "asked": None, "write_at": None, "wake_at": None, "linked": None, "fillers": 0,
+          "asker": [], "last_change": None, "write_result": None, "t0": None}
+    holder = {}
+
+    def link_and_fill():
+        if st["linked"]:
+            return
+        for f in holder["home"].sessions():
+            if f.name == "Asker.jsonl":
+                link = f.with_name("AskerLink.jsonl")
+                os.link(f, link)
+                st["linked"] = {"same_inode": os.stat(link).st_ino == os.stat(f).st_ino}
+                t = time.time()
+                st["fillers"] = make_fillers(f.parent, f.with_name("Answerer.jsonl"), 3000)
+                st["fill_seconds"] = round(time.time() - t, 2)
+                return
+        st["linked"] = "UNKNOWN: no Asker.jsonl"
+
+    def script(req):
+        w = who(req)
+        name, text, after = last_tool(req)
+        if w == "ANSWERER":
+            if not any("QUESTION-R3" in u for u in user_texts(req)):
+                st["ready"] = st["ready"] or time.time()
+                return Reply("READY")
+            if name == "write":
+                st["write_result"] = text
+                st["wake_at"] = time.time()
+                return Reply("WAKE-TEXT-R3")
+            link_and_fill()
+            st["write_at"] = time.time()
+            return Reply(calls=[("write", {"path": "agent://AskerLink", "content": "ANSWER-R3"})])
+        if w == "ASKER":
+            c = counts_in(req, ["ANSWER-R3", "WAKE-TEXT-R3"])
+            prev = st["asker"][-1]["counts"] if st["asker"] else None
+            st["asker"].append({"t": round(time.time(), 3), "counts": c, "last_tool": name, "last_text": text[:200]})
+            if c != prev:
+                st["last_change"] = time.time()
+            if count_calls(req, "write") == 0:
+                wait_until(lambda: st["ready"], 60)
+                time.sleep(1.5)
+                st["asked"] = time.time()
+                return Reply(calls=[("write", {"path": "agent://Answerer", "content": "QUESTION-R3: what is the code?"})])
+            if any(c.values()):
+                return Reply("ASKER-SAW")
+            if count_calls(req, "wait") >= 6:
+                return Reply("ASKER-GAVE-UP")
+            return Reply(calls=[("wait", {})])
+        st["t0"] = st["t0"] or time.time()
+        if count_calls(req, "task") == 0:
+            return Reply(calls=[task_call(req, [("Asker", "ROLE:ASKER Ask Answerer for the code and wait for it."),
+                                                ("Answerer", "ROLE:ANSWERER Say READY; later answer questions.")])])
+        quiet = st["last_change"] and st["write_at"] and time.time() - st["last_change"] > 20 and time.time() - st["write_at"] > 25
+        if quiet or time.time() - st["t0"] > 150:
+            return Reply("MAIN-DONE")
+        if name == "wait" and "Nothing to wait for" in text:
+            return Reply(calls=[("bash", {"command": "sleep 4; echo LINGER"})])
+        return Reply(calls=[("wait", {})])
+
+    model = Model(scripted(script), f"r3-{attempt}")
+    home = Home(f"r3-{attempt}", model.url, {})
+    holder["home"] = home
+    res = run_main(home, "SCENARIO:R3", 240)
+    final = st["asker"][-1]["counts"] if st["asker"] else {}
+    rows.add("r3 answer by the asker's journal name while its binding scan runs", attempt=attempt, linked=st["linked"],
+             fillers=st["fillers"], fill_seconds=st.get("fill_seconds"),
+             answers=final.get("ANSWER-R3"), automatic_answers=final.get("WAKE-TEXT-R3"),
+             answers_in_tool_results=final.get("ANSWER-R3@tool"), automatic_in_tool_results=final.get("WAKE-TEXT-R3@tool"),
+             answerer_write_result=st["write_result"],
+             wake_turn_end_after_write_s=round(st["wake_at"] - st["write_at"], 3) if st["wake_at"] and st["write_at"] else None,
+             asker_timeline=[{**a, "t": round(a["t"] - (st["write_at"] or a["t"]), 3)} for a in st["asker"]],
+             requests=len(model.log), **res)
+    home.keep(f"r3-{attempt}")
+
+
+def case_r4():
+    """Requirement 4 with a store key that no lookup loaded before. Session store: PostgreSQL behind Relay;
+    task.peerMessaging off, so Helper's start does not resolve the tree's root (the store key above the root stays
+    unloaded). Helper runs short shell calls and looks for M2 in each model request. The store hangs (or passes),
+    and main sends M1 to the unknown name Ghost, then M2 to Helper, in one turn. M2 must reach Helper at once.
+    Main's timer lag is measured by the extension."""
+    pg = os.environ.get("TP_PG_PORT")
+    if not pg:
+        rows.add("r4 store", error="UNKNOWN: no PostgreSQL service in this job (TP_PG_PORT unset)")
+        return
+    for mode in ("hang", "pass"):
+        relay = Relay(int(pg))
+        st = {"running": None, "sent_at": None, "m2_at": None, "helper_reqs": [], "results": None}
+
+        def script(req, mode=mode, relay=relay):
+            w = who(req)
+            name, text, after = last_tool(req)
+            if w == "HELPER":
+                st["helper_reqs"].append(time.time())
+                if any("M2-UNRELATED" in u for u in user_texts(req)):
+                    st["m2_at"] = st["m2_at"] or time.time()
+                    return Reply("HELPER-GOT-M2")
+                st["running"] = st["running"] or time.time()
+                if count_calls(req, "bash") >= 140:
+                    return Reply("HELPER-NO-M2")
+                return Reply(calls=[("bash", {"command": "sleep 0.5"})])
+            if count_calls(req, "task") == 0:
+                return Reply(calls=[task_call(req, [("Helper", "ROLE:HELPER Run short shell calls until your parent's message comes, then say done.")])])
+            if count_calls(req, "write") == 0:
+                wait_until(lambda: st["running"], 60)
+                time.sleep(1.5)
+                relay.set(mode)
+                st["sent_at"] = time.time()
+                threading.Timer(25, relay.set, args=("pass",)).start()
+                return Reply(calls=[("write", {"path": "agent://Ghost", "content": "M1-TO-AN-UNKNOWN-NAME"}),
+                                    ("write", {"path": "agent://Helper", "content": "M2-UNRELATED"})])
+            if name == "write":
+                st["results"] = tool_texts(req, "write")
+            if count_calls(req, "wait") < 10 and "HELPER-GOT-M2" not in req["all"] and "HELPER-NO-M2" not in req["all"]:
+                return Reply(calls=[("wait", {})])
+            return Reply("MAIN-DONE")
+
+        model = Model(scripted(script), f"r4-{mode}")
+        home = Home(f"r4-{mode}", model.url, {"task": {"peerMessaging": False},
+                                             "session": {"storage": "sql", "sql": {"dsnFile": "__DSN__"}}})
+        dsn = home.dir / "dsn"
+        dsn.write_text(f"postgres://postgres:tp@127.0.0.1:{relay.port}/postgres\n")
+        cfg = json.loads((home.agent / "config.yml").read_text())
+        cfg["session"]["sql"]["dsnFile"] = str(dsn)
+        (home.agent / "config.yml").write_text(json.dumps(cfg))
+        ext = home.dir / "tp-ext.ts"
+        ext.write_text(EXTENSION)
+        res = run_main(home, "SCENARIO:R4", 200, extra=["-e", str(ext)], extra_env={"TP_LAG": "1"})
+        lag = [x for x in extension_log(home) if x.get("op") == "lag" and x.get("mainThread")]
+        s = st["sent_at"]
+        during = [x["worst"] for x in lag if s and s <= x["t"] / 1000 <= s + 25]
+        hreq = [t for t in st["helper_reqs"] if s and s <= t <= s + 25]
+        rows.add(f"r4 store {mode}, peer messaging off",
+                 m2_seconds_after_send=round(st["m2_at"] - s, 2) if st["m2_at"] and s else None,
+                 helper_got_m2=bool(st["m2_at"]), helper_requests_in_25s_after_send=len(hreq),
+                 helper_requests_total=len(st["helper_reqs"]), write_results=st["results"],
+                 main_thread_worst_lag_ms_during=max(during) if during else None, main_thread_lag_samples=len(during),
+                 requests=len(model.log), **res)
+        home.keep(f"r4-{mode}")
+
+
 def main():
     for case in CASES:
         say("=== case", case, time.strftime("%H:%M:%S", time.gmtime()))
