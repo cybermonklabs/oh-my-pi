@@ -26,6 +26,7 @@ import { CREDENTIAL_DISABLED_NOTICE_SOURCE } from "../session/credential-disable
 import { isSilentAbort } from "../session/messages";
 import { SessionExclusiveStopError } from "../session/session-manager";
 import { attachStorageUserWarnings, writeStorageWarningToStderr } from "../session/storage-user-warnings";
+import { RETRY_NOTICE_SOURCE } from "../session/turn-recovery";
 import { flushTelemetryExport } from "../telemetry-export";
 import { parseSlashCommand, parseSubcommand } from "../slash-commands/helpers/parse";
 import type { SlashCommandRuntime } from "../slash-commands/types";
@@ -380,6 +381,15 @@ async function runPrintModeCore(
 		// In JSON mode, output all events
 		if (mode === "json") {
 			stdout.writeLine(`${stringifyDeepJson(printableEvent(event), EVENT_JSON)}\n`);
+			// A retry's end that could not save a record of the turn says so on stderr too, as text mode does: a
+			// caller that reads only the exit and stderr would take the saved transcript for whole.
+			if (event.type === "notice" && event.source === RETRY_NOTICE_SOURCE) {
+				writeStderrLine(`Warning: ${singleLine(event.message)}`);
+			}
+		} else if (event.type === "notice" && event.source === RETRY_NOTICE_SOURCE) {
+			// Text mode renders no session notices, but a run must not exit on its error while the saved transcript
+			// silently lacks that error or the user's stop.
+			writeStderrLine(`Warning: ${singleLine(event.message)}`);
 		} else if (
 			event.type === "notice" &&
 			(event.source === CREDENTIAL_DISABLED_NOTICE_SOURCE ||
