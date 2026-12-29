@@ -6,6 +6,9 @@ name: small losses tester, payload lane
 #   h113: b6dd44ae13ca, `omp share` and `omp --export` of a session whose tool results nest 30,000 to 45,000 levels.
 #   h147: f0f80cd8e61c, the memory of `omp --mode rpc` while a subagent started by a task call with a 20 MB output
 #         schema is running.
+#   h147seq: f0f80cd8e61c, the memory after 1 to 4 finished task calls (big and tiny schema; finished subagents kept
+#         idle, or parked), green and published.
+# A push runs the jobs its head commit names: "[run h113]", "[run h147]", "[run h147seq]", "[run h87]", "[run all]".
 on:
   push:
     branches: [infra-8609/small-losses-tester]
@@ -29,6 +32,7 @@ env:
 jobs:
   h113:
     name: h113 ${{ matrix.case }}
+    if: contains(github.event.head_commit.message, '[run h113]') || contains(github.event.head_commit.message, '[run all]')
     strategy:
       fail-fast: false
       matrix:
@@ -81,6 +85,7 @@ jobs:
 
   h147:
     name: h147 memory of a subagent's start record
+    if: contains(github.event.head_commit.message, '[run h147]') || contains(github.event.head_commit.message, '[run all]')
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
@@ -123,4 +128,55 @@ jobs:
             ${{ github.workspace }}/runs/h147/model.jsonl
             ${{ github.workspace }}/runs/h147/heap.jsonl
             ${{ github.workspace }}/runs/h147/init-*.json
+          retention-days: 14
+
+  h147seq:
+    name: h147seq ${{ matrix.variant }} ${{ matrix.schema }}
+    if: contains(github.event.head_commit.message, '[run h147seq]') || contains(github.event.head_commit.message, '[run all]')
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [green, published]
+        schema: [big, tiny]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: tool
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: tree
+          ref: ${{ env.HEAD_SHA }}
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: sc-natives
+          run-id: "52408205399"
+          github-token: ${{ github.token }}
+          path: ${{ github.workspace }}/tree/packages/natives/native
+      - name: bun, packages, published release
+        run: |
+          bash tool/.github/slt/setup.sh "$GITHUB_WORKSPACE/tree"
+          bash tool/.github/slt/published.sh
+          git -C tree fetch -q --depth 2 origin f0f80cd8e61c420ba578d7fae18266cb0b18b5f1
+      - name: 4 finished task calls, ${{ matrix.variant }}, ${{ matrix.schema }} schema
+        run: |
+          d="$RUNS/h147seq-${{ matrix.variant }}-${{ matrix.schema }}"
+          mkdir -p "$d"
+          export SLT_BUN_CACHE="$RUNNER_TEMP/bun-transpile-cache"
+          bun tool/.github/slt/payload/h147seq.ts "$GITHUB_WORKSPACE/tree" "$OMP_PUBLISHED" f0f80cd8e61c420ba578d7fae18266cb0b18b5f1 packages/coding-agent/src/task/spawn-spec.ts ${{ matrix.variant }} ${{ matrix.schema }} 3 4 2>&1 | tee "$d/driver.log"
+          exit "${PIPESTATUS[0]}"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ always() }}
+        with:
+          name: slt-payload-h147seq-${{ matrix.variant }}-${{ matrix.schema }}
+          path: |
+            ${{ github.workspace }}/runs/h147seq-${{ matrix.variant }}-${{ matrix.schema }}/driver.log
+            ${{ github.workspace }}/runs/h147seq-${{ matrix.variant }}-${{ matrix.schema }}/summary.txt
+            ${{ github.workspace }}/runs/h147seq-${{ matrix.variant }}-${{ matrix.schema }}/results.json
+            ${{ github.workspace }}/runs/h147seq-${{ matrix.variant }}-${{ matrix.schema }}/model-*.jsonl
+            ${{ github.workspace }}/runs/h147seq-${{ matrix.variant }}-${{ matrix.schema }}/heap-*.jsonl
           retention-days: 14

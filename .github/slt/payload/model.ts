@@ -6,6 +6,9 @@
 //   The first request of a prompt "PID:<id> TASKCALL" answers with one call of the `task` tool that carries the
 //   schema of SCHEMA_FILE as its outputSchema (batch or single form, as the tool's input schema says).
 //   Anything else answers "done".
+//   SUB_MODE=yield (for the sequence of finished calls): the subagent's request is not held; it answers with one call
+//   of `yield` carrying {"data":{"p00000":"x"}} (a valid result for both schemas the driver sends), and the request
+//   after that call's result answers "done". Each task call then names its subagent `Probe<request number>`.
 import { appendFileSync, readFileSync } from "node:fs";
 
 interface Block {
@@ -36,6 +39,7 @@ interface MessagesRequest {
 
 const LOG = process.env.MODEL_LOG ?? "/dev/null";
 const SCHEMA: unknown = process.env.SCHEMA_FILE ? JSON.parse(readFileSync(process.env.SCHEMA_FILE, "utf8")) : undefined;
+const YIELD_MODE = process.env.SUB_MODE === "yield";
 const called = new Set<string>();
 let n = 0;
 
@@ -100,9 +104,30 @@ const server = Bun.serve({
 				{ type: "message_stop" },
 			] as { type: string }[]);
 		};
+		const toolCall = (name: string, input: Record<string, unknown>) =>
+			sse([
+				start,
+				{ type: "content_block_start", index: 0, content_block: { type: "tool_use", id: `toolu_${no}`, name, input: {} } },
+				{ type: "content_block_delta", index: 0, delta: { type: "input_json_delta", partial_json: JSON.stringify(input) } },
+				{ type: "content_block_stop", index: 0 },
+				{ type: "message_delta", delta: { stop_reason: "tool_use", stop_sequence: null }, usage: { ...usage, output_tokens: 5 } },
+				{ type: "message_stop" },
+			] as { type: string }[]);
 		if (warm) {
 			log("warm");
 			return answer("ok");
+		}
+		if (sub && YIELD_MODE) {
+			if (afterTool) {
+				log("sub-done");
+				return answer("done");
+			}
+			if (tools.some(x => x.name === "yield")) {
+				log("sub-yield");
+				return toolCall("yield", { data: { p00000: "x" } });
+			}
+			log("sub-noyield");
+			return answer("done");
 		}
 		if (sub) {
 			log("sub-held");
@@ -129,7 +154,7 @@ const server = Bun.serve({
 		if (/TASKCALL/.test(prompt) && !afterTool && !called.has(pid) && SCHEMA !== undefined && tools.some(x => x.name === "task")) {
 			called.add(pid);
 			const props = tools.find(x => x.name === "task")?.input_schema?.properties ?? {};
-			const item: Record<string, unknown> = { name: "Probe", agent: "task", task: `PID:${pid} SUBTASK: reply with one word.`, solutionSpace: "one word" };
+			const item: Record<string, unknown> = { name: YIELD_MODE ? `Probe${no}` : "Probe", agent: "task", task: `PID:${pid} SUBTASK: reply with one word.`, solutionSpace: "one word" };
 			let input: Record<string, unknown>;
 			let form: string;
 			if (props.tasks) {
@@ -142,14 +167,7 @@ const server = Bun.serve({
 				input = form === "single" ? { ...item, outputSchema: SCHEMA } : item;
 			}
 			log("task-call", { form, taskKeys: Object.keys(props) });
-			return sse([
-				start,
-				{ type: "content_block_start", index: 0, content_block: { type: "tool_use", id: `toolu_${no}`, name: "task", input: {} } },
-				{ type: "content_block_delta", index: 0, delta: { type: "input_json_delta", partial_json: JSON.stringify(input) } },
-				{ type: "content_block_stop", index: 0 },
-				{ type: "message_delta", delta: { stop_reason: "tool_use", stop_sequence: null }, usage: { ...usage, output_tokens: 5 } },
-				{ type: "message_stop" },
-			] as { type: string }[]);
+			return toolCall("task", input);
 		}
 		log("answer");
 		return answer(`done for ${pid}`);
