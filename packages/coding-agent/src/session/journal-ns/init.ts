@@ -306,12 +306,47 @@ function legacySessionId(file: string): string | NsRefusal {
 	}
 }
 
+/** A journal-kind entry of the inventory: not a link, a leaf link, or a link reported with its reason. */
+type InventoryEntry = "not-a-link" | "leaf-link" | { readonly path: string; readonly reason: string };
+
+/**
+ * How the inventory takes the journal-kind entry `file` of `dir`. A leaf link is registered through its referent, in
+ * the referent's own directory. A dangling link, a link to a link, a link that cannot be followed (a cycle) and a link
+ * removed while it is read cannot be proved: each is reported with its reason, never skipped and never thrown.
+ */
+function inventoryEntry(dir: string, file: string): InventoryEntry {
+	const reported = (reason: string) => ({ path: file, reason });
+	let entry: fs.Stats | undefined;
+	try {
+		entry = fs.lstatSync(file, { throwIfNoEntry: false });
+	} catch (error) {
+		return reported(`the journal entry cannot be read (${errorCode(error) ?? "error"})`);
+	}
+	if (!entry?.isSymbolicLink()) return "not-a-link";
+	let target: string;
+	try {
+		target = fs.readlinkSync(file);
+	} catch (error) {
+		const code = errorCode(error);
+		if (code === "ENOENT") return reported("a journal link removed during the inventory");
+		return reported(`the journal link cannot be read (${code ?? "error"})`);
+	}
+	try {
+		if (!fs.statSync(file, { throwIfNoEntry: false })) return reported("a dangling journal link");
+		if (fs.lstatSync(path.resolve(dir, target), { throwIfNoEntry: false })?.isSymbolicLink())
+			return reported("a link to a link cannot be proved");
+	} catch (error) {
+		return reported(`the journal link cannot be followed (${errorCode(error) ?? "error"})`);
+	}
+	return "leaf-link";
+}
+
 /**
  * N1 offline initialization of an existing directory under the held migration lock. The registry is recorded
  * `initializing` (or an interrupted run's is resumed), every journal-kind entry gets its first installation, and the
- * registry becomes `ready` only when none is blocked. A blocked entry (an unreadable legacy header, a leaf link, a
- * changed file) is reported and keeps the directory `initializing`: read-only to writers until a rerun completes it.
- * A ready directory is validated, never reset.
+ * registry becomes `ready` only when none is blocked. A blocked entry (an unreadable legacy header, a link that cannot
+ * be proved, a changed file) is reported and keeps the directory `initializing`: read-only to writers until a rerun
+ * completes it. A ready directory is validated, never reset.
  */
 export async function initializeExistingDirectory(
 	dir: string,
@@ -348,7 +383,8 @@ export async function initializeExistingDirectory(
 	});
 	if (isRefusal(started)) return started;
 	if (started === "ready") {
-		// A rerun on a ready directory validates it: a journal outside the completed inventory is reported.
+		// A rerun on a ready directory validates it: a journal outside the completed inventory, and a link the first
+		// pass would report, are reported.
 		const outside = withMigrationGate(abs, domain => {
 			if (!domain) return unavailable(abs, "the registry disappeared");
 			let names: string[];
@@ -361,7 +397,9 @@ export async function initializeExistingDirectory(
 			return names.sort().flatMap(name => {
 				if (name === NS_DIR || classifyNameUnder(name, namePolicy, customJournals).kind !== "journal") return [];
 				const file = path.join(abs, name);
-				if (fs.lstatSync(file, { throwIfNoEntry: false })?.isSymbolicLink()) return [];
+				const entry = inventoryEntry(abs, file);
+				if (entry === "leaf-link") return [];
+				if (entry !== "not-a-link") return [entry];
 				const key = slotKeyFor(name, namePolicy, file);
 				if (!isRefusal(key) && domain.slots.has(key)) return [];
 				return [{ path: file, reason: "a journal outside the completed inventory" }];
@@ -387,15 +425,10 @@ export async function initializeExistingDirectory(
 		if (name === NS_DIR) continue;
 		if (classifyNameUnder(name, policy.namePolicy, policy.customJournals).kind !== "journal") continue;
 		const file = path.join(abs, name);
-		// A leaf link is registered through its referent, in the referent's own directory. A dangling link and a link
-		// to a link cannot be proved: they are reported, never skipped.
-		if (fs.lstatSync(file, { throwIfNoEntry: false })?.isSymbolicLink()) {
-			const referent = path.resolve(abs, fs.readlinkSync(file));
-			if (!fs.statSync(file, { throwIfNoEntry: false })) {
-				blocked.push({ path: file, reason: "a dangling journal link" });
-			} else if (fs.lstatSync(referent, { throwIfNoEntry: false })?.isSymbolicLink()) {
-				blocked.push({ path: file, reason: "a link to a link cannot be proved" });
-			}
+		const entry = inventoryEntry(abs, file);
+		if (entry === "leaf-link") continue;
+		if (entry !== "not-a-link") {
+			blocked.push(entry);
 			continue;
 		}
 		const sessionId = legacySessionId(file);

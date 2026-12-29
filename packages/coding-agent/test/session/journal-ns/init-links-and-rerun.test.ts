@@ -1,8 +1,9 @@
 /**
- * Offline initialization (D.9): a dangling journal link and a link to a link are reported under `blocked`, never
- * skipped, and a rerun on a ready directory validates it (a raw journal added after ready is reported).
+ * Offline initialization (D.9): a journal link the inventory cannot follow — dangling, circular, a link to a link,
+ * one removed while it is read — is reported under `blocked`, never skipped and never thrown, and a rerun on a ready
+ * directory validates it (a raw journal added after ready, and a link, are reported as the first pass reports them).
  */
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
 import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
@@ -77,6 +78,20 @@ describe("journal-ns offline initialization", () => {
 		return fs.readFileSync(decisionRecordOf(path.dirname(file), path.basename(file)).file, "utf8");
 	}
 
+	/** The race of an unlink: `link` is removed after the inventory's `lstat` saw a link and before it reads the link. */
+	function unlinkAtReadlink(link: string): { readonly removed: () => boolean; readonly restore: () => void } {
+		const readlinkSync = fs.readlinkSync;
+		let removed = false;
+		const spy = spyOn(fs, "readlinkSync").mockImplementation(((file: fs.PathLike, ...rest: unknown[]) => {
+			if (file === link && !removed) {
+				removed = true;
+				fs.unlinkSync(link);
+			}
+			return Reflect.apply(readlinkSync, fs, [file, ...rest]);
+		}) as typeof fs.readlinkSync);
+		return { removed: () => removed, restore: () => spy.mockRestore() };
+	}
+
 	it("a dangling journal link and a link to a link are reported, not silently skipped", async () => {
 		const a = randomUUID();
 		const dir = legacy("links", { "a.jsonl": sessionHeader(a) });
@@ -90,6 +105,38 @@ describe("journal-ns offline initialization", () => {
 		expect(report.blocked.map(entry => entry.path)).toEqual(
 			expect.arrayContaining([path.join(dir, "dangling.jsonl"), path.join(dir, "chain.jsonl")]),
 		);
+	});
+
+	it("a circular journal link is reported, never thrown", async () => {
+		const a = randomUUID();
+		const dir = legacy("loop", { "a.jsonl": sessionHeader(a) });
+		fs.symlinkSync("loop-b.jsonl", path.join(dir, "loop-a.jsonl"));
+		fs.symlinkSync("loop-a.jsonl", path.join(dir, "loop-b.jsonl"));
+		const report = ok(await initializeExistingDirectory(dir, "sessions", migration()));
+		// A link the inventory cannot follow keeps the directory `initializing`; the journal beside it is registered.
+		expect(report.state).toBe("initializing");
+		expect(report.registered).toEqual([path.join(dir, "a.jsonl")]);
+		expect(report.blocked).toEqual([
+			{ path: path.join(dir, "loop-a.jsonl"), reason: "the journal link cannot be followed (ELOOP)" },
+			{ path: path.join(dir, "loop-b.jsonl"), reason: "the journal link cannot be followed (ELOOP)" },
+		]);
+	});
+
+	it("a journal link removed between its lstat and its readlink is reported, never thrown", async () => {
+		const a = randomUUID();
+		const dir = legacy("vanish", { "a.jsonl": sessionHeader(a) });
+		const link = path.join(dir, "b.jsonl");
+		fs.symlinkSync("a.jsonl", link);
+		const race = unlinkAtReadlink(link);
+		try {
+			const report = ok(await initializeExistingDirectory(dir, "sessions", migration()));
+			// The instrument: the inventory did read that name, and the name was gone when it did.
+			expect(race.removed()).toBe(true);
+			expect(report.registered).toEqual([path.join(dir, "a.jsonl")]);
+			expect(report.blocked).toEqual([{ path: link, reason: "a journal link removed during the inventory" }]);
+		} finally {
+			race.restore();
+		}
 	});
 
 	it("a journal link to an uninitialized directory stays unwritable; a link to a registered journal writes it", async () => {
@@ -183,5 +230,50 @@ say("finished");`);
 		const report = ok(await initializeExistingDirectory(dir, "sessions", migration()));
 		const named = [...report.registered, ...report.blocked.map(entry => entry.path)];
 		expect(named).toContain(path.join(dir, "b.jsonl"));
+	});
+
+	it("a dangling or circular journal link added after ready is reported by the rerun", async () => {
+		const a = randomUUID();
+		const dir = legacy("rerun-dangling", { "a.jsonl": sessionHeader(a) });
+		expect(ok(await initializeExistingDirectory(dir, "sessions", migration())).state).toBe("ready");
+		releaseMigrations();
+		fs.symlinkSync("missing.jsonl", path.join(dir, "dangling.jsonl"));
+		fs.symlinkSync("loop.jsonl", path.join(dir, "loop.jsonl"));
+		const report = ok(await initializeExistingDirectory(dir, "sessions", migration()));
+		expect(report.blocked).toEqual([
+			{ path: path.join(dir, "dangling.jsonl"), reason: "a dangling journal link" },
+			{ path: path.join(dir, "loop.jsonl"), reason: "the journal link cannot be followed (ELOOP)" },
+		]);
+	});
+
+	it("a journal link to a link added after ready is reported by the rerun", async () => {
+		const a = randomUUID();
+		const dir = legacy("rerun-chain", { "a.jsonl": sessionHeader(a) });
+		expect(ok(await initializeExistingDirectory(dir, "sessions", migration())).state).toBe("ready");
+		releaseMigrations();
+		fs.symlinkSync("a.jsonl", path.join(dir, "a-link.jsonl"));
+		fs.symlinkSync("a-link.jsonl", path.join(dir, "chain.jsonl"));
+		const report = ok(await initializeExistingDirectory(dir, "sessions", migration()));
+		// The leaf link is proved through its referent in its own directory; the chain is not proved at all.
+		expect(report.blocked).toEqual([
+			{ path: path.join(dir, "chain.jsonl"), reason: "a link to a link cannot be proved" },
+		]);
+	});
+
+	it("a journal link removed while the rerun reads it is reported, never thrown", async () => {
+		const a = randomUUID();
+		const dir = legacy("rerun-vanish", { "a.jsonl": sessionHeader(a) });
+		expect(ok(await initializeExistingDirectory(dir, "sessions", migration())).state).toBe("ready");
+		releaseMigrations();
+		const link = path.join(dir, "b.jsonl");
+		fs.symlinkSync("a.jsonl", link);
+		const race = unlinkAtReadlink(link);
+		try {
+			const report = ok(await initializeExistingDirectory(dir, "sessions", migration()));
+			expect(race.removed()).toBe(true);
+			expect(report.blocked).toEqual([{ path: link, reason: "a journal link removed during the inventory" }]);
+		} finally {
+			race.restore();
+		}
 	});
 });
