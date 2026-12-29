@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Added
+
+- URL reads of `api.github.com` (`read`, `grep` and the GitHub page handler) send a GitHub token when one is available: `GH_TOKEN`, then `GITHUB_TOKEN`, then the token the new `fetch.githubCredentialCommand` setting answers for the owner the URL names (a git credential helper command, such as `["gh", "auth", "git-credential"]`). The token goes to no other host, is dropped on a redirect to another host, and appears in no output or error.
+
+### Changed
+
+- The GitHub page handler prefers `GH_TOKEN` to `GITHUB_TOKEN`, as `gh` does.
+
 ## [18.18.6] - 2026-11-09
 
 ### Added

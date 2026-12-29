@@ -21,6 +21,7 @@ import { CONVERTIBLE_EXTENSIONS } from "../utils/markit";
 import { ensureTool } from "../utils/tools-manager";
 import { decodeBody } from "../web/response-body";
 import { findFirecrawlApiKey, scrapeWithFirecrawl } from "../web/firecrawl";
+import { withGithubApiToken } from "../web/github-credential";
 import { extractWithParallel, findParallelApiKey, getParallelExtractContent } from "../web/parallel";
 import type { RenderResult, SpecialHandler } from "../web/scrapers/types";
 import { finalizeOutput, loadPage, looksLikeHtml, MAX_BYTES } from "../web/scrapers/types";
@@ -1199,7 +1200,17 @@ async function renderUrl(
 	const skipBody = (contentType: string): boolean =>
 		shouldSkipBodyDownload(contentType) ||
 		(GENERIC_BINARY_MIMES[normalizeMime(contentType)] === true && CONVERTIBLE_EXTENSIONS.has(requestExtHint));
-	let response = await loadPage(url, { timeout, signal, skipBodyForContentType: skipBody });
+	// A read of GitHub's REST API carries the session's GitHub token, as `gh` would send.
+	const load = (skipBodyForContentType: (contentType: string) => boolean) =>
+		withGithubApiToken(url, authorization =>
+			loadPage(url, {
+				timeout,
+				signal,
+				skipBodyForContentType,
+				headers: authorization ? { Authorization: authorization } : undefined,
+			}),
+		);
+	let response = await load(skipBody);
 	if (
 		response.ok &&
 		response.bodySkipped &&
@@ -1207,7 +1218,7 @@ async function renderUrl(
 		!CONVERTIBLE_EXTENSIONS.has(getExtensionHint(response.finalUrl))
 	) {
 		// Redirect dropped the convertible extension; the body is needed after all.
-		response = await loadPage(url, { timeout, signal, skipBodyForContentType: shouldSkipBodyDownload });
+		response = await load(shouldSkipBodyDownload);
 	}
 	if (signal?.aborted) {
 		throw new ToolAbortError();

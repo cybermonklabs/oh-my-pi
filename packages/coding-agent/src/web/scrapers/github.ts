@@ -1,4 +1,5 @@
-import { $env, ptree, USER_AGENT } from "@oh-my-pi/pi-utils";
+import { ptree, USER_AGENT } from "@oh-my-pi/pi-utils";
+import { githubApiUrl, withGithubApiToken } from "../github-credential";
 import type { RenderResult, SpecialHandler } from "./types";
 import { buildResult, formatMediaDuration, loadPage } from "./types";
 
@@ -124,16 +125,13 @@ export async function fetchGitHubApi(
 			"User-Agent": USER_AGENT,
 		};
 
-		// Use GITHUB_TOKEN if available
-		const token = $env.GITHUB_TOKEN || $env.GH_TOKEN;
-		if (token) {
-			headers.Authorization = `Bearer ${token}`;
-		}
-
-		const response = await fetch(`https://api.github.com${endpoint}`, {
-			signal: requestSignal,
-			headers,
-		});
+		const url = githubApiUrl(endpoint);
+		const response = await withGithubApiToken(url, authorization =>
+			fetch(url, {
+				signal: requestSignal,
+				headers: authorization ? { ...headers, Authorization: authorization } : headers,
+			}),
+		);
 
 		if (!response.ok) {
 			return { data: null, ok: false };
@@ -599,15 +597,16 @@ async function fetchGitHubJobLogs(
 		Accept: "application/vnd.github+json",
 		"X-GitHub-Api-Version": "2022-11-28",
 	};
-	const token = $env.GITHUB_TOKEN || $env.GH_TOKEN;
-	if (token) headers.Authorization = `Bearer ${token}`;
 
 	// 302 → signed log URL on a different origin; fetch strips Authorization on the cross-origin hop.
-	const result = await loadPage(`https://api.github.com/repos/${owner}/${repo}/actions/jobs/${jobId}/logs`, {
-		timeout,
-		headers,
-		signal,
-	});
+	const url = githubApiUrl(`/repos/${owner}/${repo}/actions/jobs/${jobId}/logs`);
+	const result = await withGithubApiToken(url, authorization =>
+		loadPage(url, {
+			timeout,
+			headers: authorization ? { ...headers, Authorization: authorization } : headers,
+			signal,
+		}),
+	);
 	return result.ok && result.content ? { content: result.content, truncated: Boolean(result.truncated) } : null;
 }
 
@@ -689,7 +688,7 @@ async function renderGitHubActionsJob(
 	md += `## Logs\n\n`;
 	md += logs
 		? stripActionsLogTimestamps(logs.content)
-		: "*Logs unavailable — requires a GITHUB_TOKEN/GH_TOKEN with read access, or the run's logs have expired.*\n";
+		: "*Logs unavailable — requires a GitHub token with read access (GH_TOKEN, GITHUB_TOKEN or the fetch.githubCredentialCommand setting), or the run's logs have expired.*\n";
 
 	return { content: md, ok: true, truncated: logs?.truncated };
 }

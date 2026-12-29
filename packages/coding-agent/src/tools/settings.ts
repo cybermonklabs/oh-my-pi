@@ -768,6 +768,27 @@ export const cfgFetchEnabled = register({
 	},
 });
 
+// Read from user, `--config` and runtime settings only (`grantAuthority`): a project cannot name a command.
+export const cfgFetchGithubCredentialCommand = register({
+	id: "fetch.githubCredentialCommand",
+	type: "array",
+	default: EMPTY_STRING_ARRAY,
+	ui: {
+		tab: "tools",
+		group: "GitHub",
+		label: "GitHub API Credential Command",
+		editor: "json",
+		description:
+			'Command that answers a git credential request for a GitHub owner ("get"; protocol, host and path on stdin) with a password=<token> line. URL reads of api.github.com send that token when GH_TOKEN and GITHUB_TOKEN are unset. A JSON list of the program and its arguments, e.g. ["gh-app-token", "agent"]. Ignored in project settings.',
+	},
+	validate: raw => {
+		if (raw === undefined) return;
+		if (!Array.isArray(raw) || raw.some(entry => typeof entry !== "string" || entry.length === 0)) {
+			throw new Error("fetch.githubCredentialCommand must be a list of the program and its arguments");
+		}
+	},
+});
+
 export const cfgVaultEnabled = register({
 	id: "vault.enabled",
 	type: "boolean",
