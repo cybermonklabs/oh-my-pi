@@ -112,64 +112,80 @@ async function resumed(check: (opened: OpenedSession, dir: string) => Promise<vo
 }
 
 describe("a resumed session with a compaction and a branch that was left", () => {
-	it("may use the saved secrets its own requests and user-invoked skills name, and no others", () =>
-		resumed(({ session }) => {
-			const granted = session.obfuscator?.getNamedSecrets().map(({ id }) => id);
-			expect(granted?.sort()).toEqual(["deploy-token", "review-key"]);
-		}), 60_000);
+	it(
+		"may use the saved secrets its own requests and user-invoked skills name, and no others",
+		() =>
+			resumed(({ session }) => {
+				const granted = session.obfuscator?.getNamedSecrets().map(({ id }) => id);
+				expect(granted?.sort()).toEqual(["deploy-token", "review-key"]);
+			}),
+		60_000,
+	);
 
-	it("numbers the next image, video and attachment past the wire ids its branch bound", () =>
-		resumed(async ({ session }) => {
-			await session.prompt("compare again", {
-				richText: [
-					"compare again ",
-					{ type: "image", n: 1 },
-					" with ",
-					{ type: "video", n: 1 },
-					" and ",
-					{ type: "paste", n: 1, wrapped: true, content: "the newer notes" },
-				],
-			});
-			const sent = session.messages.findLast(message => message.role === "user");
-			if (sent?.role !== "user") throw new Error("Expected the submitted request");
-			const refs = sent.richText?.flatMap(part =>
-				typeof part !== "string" && (part.type === "image" || part.type === "video" || part.type === "paste")
-					? [`${part.type} ${part.ref}`]
-					: [],
-			);
-			expect(refs).toEqual(["image 4", "video 3", "paste 5"]);
-		}), 60_000);
-
-	it("shows and changes its branch's to-do list through /todo, a task saved as blocked now pending", () =>
-		resumed(async ({ session, manager }, dir) => {
-			const output: string[] = [];
-			const run = (command: string) =>
-				executeAcpBuiltinSlashCommand(command, {
-					session,
-					sessionManager: manager,
-					settings: session.settings,
-					cwd: dir,
-					output: text => {
-						output.push(text);
-					},
-					refreshCommands: () => {},
-					reloadPlugins: async () => {},
+	it(
+		"numbers the next image, video and attachment past the wire ids its branch bound",
+		() =>
+			resumed(async ({ session }) => {
+				await session.prompt("compare again", {
+					richText: [
+						"compare again ",
+						{ type: "image", n: 1 },
+						" with ",
+						{ type: "video", n: 1 },
+						" and ",
+						{ type: "paste", n: 1, wrapped: true, content: "the newer notes" },
+					],
 				});
-			await run("/todo");
-			await run("/todo done Wire setup");
-			await run("/todo");
-			expect(output[0]).toBe("# Build\n- [ ] Wire setup\n- [ ] Ship it");
-			expect(output.at(-1)).toContain("- [x] Wire setup");
-		}), 60_000);
+				const sent = session.messages.findLast(message => message.role === "user");
+				if (sent?.role !== "user") throw new Error("Expected the submitted request");
+				const refs = sent.richText?.flatMap(part =>
+					typeof part !== "string" && (part.type === "image" || part.type === "video" || part.type === "paste")
+						? [`${part.type} ${part.ref}`]
+						: [],
+				);
+				expect(refs).toEqual(["image 4", "video 3", "paste 5"]);
+			}),
+		60_000,
+	);
 
-	it("keeps a route cooling that a turn on the left branch recorded", () =>
-		resumed(({ session }) => {
-			expect(session.modelRegistry.selectorSuppression(COOLED_ROUTE)).toMatchObject({
-				untilMs: COOLED_UNTIL,
-				cause: "rate limited",
-				rateLimited: true,
-			});
-		}), 60_000);
+	it(
+		"shows and changes its branch's to-do list through /todo, a task saved as blocked now pending",
+		() =>
+			resumed(async ({ session, manager }, dir) => {
+				const output: string[] = [];
+				const run = (command: string) =>
+					executeAcpBuiltinSlashCommand(command, {
+						session,
+						sessionManager: manager,
+						settings: session.settings,
+						cwd: dir,
+						output: text => {
+							output.push(text);
+						},
+						refreshCommands: () => {},
+						reloadPlugins: async () => {},
+					});
+				await run("/todo");
+				await run("/todo done Wire setup");
+				await run("/todo");
+				expect(output[0]).toBe("# Build\n- [ ] Wire setup\n- [ ] Ship it");
+				expect(output.at(-1)).toContain("- [x] Wire setup");
+			}),
+		60_000,
+	);
+
+	it(
+		"keeps a route cooling that a turn on the left branch recorded",
+		() =>
+			resumed(({ session }) => {
+				expect(session.modelRegistry.selectorSuppression(COOLED_ROUTE)).toMatchObject({
+					untilMs: COOLED_UNTIL,
+					cause: "rate limited",
+					rateLimited: true,
+				});
+			}),
+		60_000,
+	);
 });
 
 /** Where a test keeps its session. */

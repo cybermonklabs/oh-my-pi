@@ -300,10 +300,7 @@ it("a full-session retain sends a covered answer as it was patched before a comp
 		omp.userTurn("question three");
 		await omp.endTurn();
 
-		expect(bank.sent()).toEqual([
-			turn("one"),
-			["question one", "patched reply", ...turn("two"), ...turn("three")],
-		]);
+		expect(bank.sent()).toEqual([turn("one"), ["question one", "patched reply", ...turn("two"), ...turn("three")]]);
 	} finally {
 		await omp.exit();
 		stopClock();

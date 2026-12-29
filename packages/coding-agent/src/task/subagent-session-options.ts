@@ -463,10 +463,7 @@ export async function buildSubagentSession(input: SubagentBuildInput): Promise<A
 		// those its transcript records for the base it replays.
 		const rosters =
 			cache && spec.prompt.ircEnabled
-				? recordedIrcRosters(
-						sessionManager.getEntriesView(),
-						revive?.cache ? (held.state?.systemPrompt ?? []) : [],
-					)
+				? recordedIrcRosters(sessionManager.getEntriesView(), revive?.cache ? (held.state?.systemPrompt ?? []) : [])
 				: undefined;
 		// The base a warm revive replays shows the peer roster of the park, which the transcript records beside it.
 		// One that records none of them (a transcript written before rosters were recorded) would replay a roster no

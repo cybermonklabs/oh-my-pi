@@ -22512,14 +22512,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 			const model = this.model;
 			if (model) {
-				const interruptedTurnAbort = createInterruptedTurnAbortMessage(
-					this.sessionManager.getBranchView(),
-					{
-						api: model.api,
-						provider: model.provider,
-						model: model.id,
-					},
-				);
+				const interruptedTurnAbort = createInterruptedTurnAbortMessage(this.sessionManager.getBranchView(), {
+					api: model.api,
+					provider: model.provider,
+					model: model.id,
+				});
 				if (interruptedTurnAbort) {
 					this.sessionManager.appendMessage(interruptedTurnAbort);
 					sessionContext = this.buildDisplaySessionContext();

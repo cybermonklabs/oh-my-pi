@@ -2605,9 +2605,12 @@ export class TurnRecovery {
 
 	#cutBranchBefore(branch: readonly SessionEntry[], cutIndex: number): void {
 		const { parentId } = branch[cutIndex]!;
-		const kept = branch.slice(cutIndex + 1).filter(
-			(entry): entry is CustomMessageEntry => entry.type === "custom_message" && entry.excludeFromContext === true,
-		);
+		const kept = branch
+			.slice(cutIndex + 1)
+			.filter(
+				(entry): entry is CustomMessageEntry =>
+					entry.type === "custom_message" && entry.excludeFromContext === true,
+			);
 		this.#host.withBashBranchTransition(() => {
 			if (parentId === null) {
 				this.#host.sessionManager.resetLeaf();

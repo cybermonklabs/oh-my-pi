@@ -15,11 +15,7 @@ import { earlierCalls, everyCall, type FileTouchingTool } from "./earlier-calls"
 
 import todoDescription from "../prompts/tools/todo.md" with { type: "text" };
 import type { ToolSession } from "../sdk";
-import {
-	type SessionEntry,
-	TODO_HUD_STATE_CUSTOM_TYPE,
-	todoSnapshotPhases,
-} from "../session/session-entries";
+import { type SessionEntry, TODO_HUD_STATE_CUSTOM_TYPE, todoSnapshotPhases } from "../session/session-entries";
 import type { SessionManager } from "../session/session-manager";
 
 import { normalizePathLikeInput, resolveToCwd } from "./path-utils";

@@ -55,11 +55,7 @@ import {
 	inMemoryEntryField,
 } from "./cold-message";
 import { copyCompactionSummaryEntry, type Journal, setCompactionSummaryEntry } from "./compaction-summary-entry";
-import {
-	CONTEXT_NOTES_ENTRY_TYPE,
-	getContextNotes,
-	renderContextNotes,
-} from "./context-notes";
+import { CONTEXT_NOTES_ENTRY_TYPE, getContextNotes, renderContextNotes } from "./context-notes";
 import retainedPromptsTemplate from "../prompts/system/retained-prompts.md" with { type: "text" };
 import {
 	branchPath,
