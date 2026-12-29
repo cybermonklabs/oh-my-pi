@@ -554,6 +554,21 @@ export declare class Process {
    *
    * By default this waits 1000ms after polite termination before
    * hard-killing. Pass `graceful_ms < 0` to skip the graceful phase.
+   *
+   * The call can take longer than `graceful_ms` and `timeout_ms` together:
+   * before each signal it walks the process tree, and the hard signal also
+   * walks the tree of each process the polite signal reached that has left
+   * it; a walk can wait for processes to stop, up to about 5 s for each
+   * level of the tree, and on Linux with a grace period the polite signal's
+   * walk steps each process it stopped itself that blocks the signal, one
+   * after another, up to about 5 s of steps for each, then one more wait of
+   * up to about 5 s for it to stop (about 10 s in all). Each wait can also
+   * end past its bound by one check, plus its first check when that alone
+   * outlasts the bound, plus any delay of the scheduler. Resolves `false`
+   * when the hard wait's last look did not see the tree, and with `group`
+   * the process group, ended: a process still ran, or the group could not
+   * be read. `true` can come past the bound, when a look that ran late
+   * finds them ended.
    */
   terminate(options?: ProcessTerminateOptions | undefined | null): Promise<boolean>
   /**
@@ -3349,10 +3364,18 @@ export interface ProcessTerminateOptions {
   /**
    * Milliseconds to wait after polite termination before hard-killing.
    * Omit to use the default grace period. Pass a negative value to skip the
-   * graceful phase and hard-kill immediately.
+   * graceful phase and hard-kill immediately. The wait keeps this bound by
+   * the clock, and can end past it by one check (in group mode, a scan of
+   * the process table), plus its first check when that alone outlasts the
+   * bound, plus any delay of the scheduler.
    */
   gracefulMs?: number
-  /** Milliseconds to wait after hard-kill for the process tree to exit. */
+  /**
+   * Milliseconds to wait after hard-kill for the process tree to exit. The
+   * wait keeps this bound by the clock, and can end past it by one check
+   * (in group mode, a scan of the process table), plus its first check when
+   * that alone outlasts the bound, plus any delay of the scheduler.
+   */
   timeoutMs?: number
   /** Abort signal for cancelling termination while waiting. */
   signal?: unknown
