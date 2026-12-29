@@ -16,6 +16,7 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import { SessionAdvisors } from "@oh-my-pi/pi-coding-agent/session/session-advisors";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import type { SqlSessionStorageAdapter } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
@@ -340,6 +341,81 @@ describe("a session that could not be left", () => {
 				refuseOneMore(left, "saveBeforeNewSession");
 				const late = await tryToLeave(left, WAYS[0]!.leave);
 				expect([earlier, late].map(call => call.split(", ").at(-1))).toEqual(["stayed", "stayed"]);
+			},
+		);
+
+		for (const comes of ["while its jobs end", "while an entry that came then is stored"] as const) {
+			it.skipIf(missing)(
+				`goes on whole when newSession() meets an entry the store (${store}) refuses ${comes}, and is left later`,
+				async () => {
+					const model = createMockModel({ handler: () => ({ content: ["the model goes on"] }) });
+					const jobs = new AsyncJobManager({});
+					const left = await stored(model.stream, jobs, { store, url });
+					const { session, manager } = left;
+					const end = Promise.withResolvers<string>();
+					jobs.register("bash", "a running command", () => end.promise, { ownerId: "Main" });
+					session.agent.followUp({ role: "user", content: "queued by the person", timestamp: 4 });
+					const drain = SessionAdvisors.prototype.drainAndDetachRecorders;
+					vi.spyOn(SessionAdvisors.prototype, "drainAndDetachRecorders").mockImplementationOnce(async function (
+						this: SessionAdvisors,
+					) {
+						if (comes === "while its jobs end") left.refuseEntry();
+						else {
+							manager.appendMessage({ role: "user", content: "recorded as the jobs end", timestamp: 3 });
+							refuseOneMore(left, "saveBeforeNewSession");
+						}
+						await drain.call(this);
+					});
+					const refused = await tryToLeave(left, WAYS[0]!.leave);
+					end.resolve("the command ends");
+					left.accept();
+					await session.prompt("the person goes on");
+					await session.waitForIdle();
+					await manager.flush();
+					const content = await left.content();
+					const asked = JSON.stringify(model.calls.at(-1)?.context.messages);
+					expect({
+						stayed: refused.endsWith(", stayed"),
+						saysJobs: refused.includes("Its background jobs were stopped."),
+						modelGot: [
+							"the first question",
+							"the first answer",
+							"the second question",
+							"the second answer",
+							"the person goes on",
+							"queued by the person",
+						].map(text => asked.split(text).length - 1),
+						stored: content.split("refused by the store").length - 1,
+						later: await tryToLeave(left, WAYS[0]!.leave),
+					}).toEqual({
+						stayed: true,
+						saysJobs: true,
+						modelGot: [1, 1, 1, 1, 1, 1],
+						stored: 1,
+						later: "resolved, left",
+					});
+				},
+			);
+		}
+
+		it.skipIf(missing)(
+			`goes on whole when something records an entry (${store}) each time newSession() has saved, and is left once that ends`,
+			async () => {
+				const left = await stored(undefined, undefined, { store, url });
+				const { session, manager } = left;
+				const save = manager.saveBeforeNewSession.bind(manager);
+				const writer = vi.spyOn(manager, "saveBeforeNewSession").mockImplementation(async () => {
+					await save();
+					manager.appendMessage({ role: "user", content: "one more", timestamp: 3 });
+				});
+				const refused = await tryToLeave(left, WAYS[0]!.leave);
+				const context = session.agent.state.messages.length;
+				writer.mockRestore();
+				expect({ refused, context, later: await tryToLeave(left, WAYS[0]!.leave) }).toEqual({
+					refused: "This session was not left, because it is still being written to. Repeat the command., stayed",
+					context: 4,
+					later: "resolved, left",
+				});
 			},
 		);
 
