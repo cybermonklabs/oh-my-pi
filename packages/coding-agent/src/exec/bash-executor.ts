@@ -196,7 +196,7 @@ const URL_CWD_RE = /^[a-z][a-z0-9+.-]*:\/\//i;
 const TRACE_POLL_MS = 80;
 
 /**
- * Most bytes (as JSON) of replay history a settled trace keeps: about the output a bash result keeps inline. The
+ * Most UTF-8 bytes of JSON of replay history a settled trace keeps: about the output a bash result keeps inline. The
  * native journal keeps up to 20,000 entries, 2 MiB of output and 8 MiB in all per run, and a settled trace rides in
  * its tool result for the whole conversation, so keeping that whole would let each call hold megabytes the model
  * never sees.
@@ -204,7 +204,7 @@ const TRACE_POLL_MS = 80;
 export const SETTLED_TRACE_HISTORY_BYTES = 64 * 1024;
 
 /**
- * Most bytes (as JSON) of compiled units a settled trace keeps, the first ones first (the script's own units come
+ * Most UTF-8 bytes of JSON of compiled units a settled trace keeps, the first ones first (the script's own units come
  * before those an `eval` compiles later). The native trace keeps at most 8 MiB of them; a settled trace rides in its
  * tool result for the whole conversation, so it keeps less, and counts the rest in `unitsDropped`.
  */
@@ -219,8 +219,10 @@ function traceCount(count: bigint): string {
 }
 
 /**
- * `trace` with only its first units whose JSON array fits {@link SETTLED_TRACE_UNIT_BYTES}; the units it leaves out add
- * to `unitsDropped`. A history event of a unit left out draws without source, as one the native trace dropped.
+ * `trace` with only its first units whose JSON array fits {@link SETTLED_TRACE_UNIT_BYTES} as UTF-8 (a unit of CJK
+ * source takes three bytes for each character the string length counts once); the units it leaves out add to
+ * `unitsDropped`. It keeps or leaves out whole units, so it never splits a character. A history event of a unit left
+ * out draws without source, as one the native trace dropped.
  */
 function boundSettledUnits(trace: ShellTrace): ShellTrace {
 	const units = trace.units;
@@ -228,7 +230,7 @@ function boundSettledUnits(trace: ShellTrace): ShellTrace {
 	let bytes = 2;
 	let keep = 0;
 	while (keep < units.length) {
-		bytes += JSON.stringify(units[keep]).length + (keep === 0 ? 0 : 1);
+		bytes += Buffer.byteLength(JSON.stringify(units[keep])) + (keep === 0 ? 0 : 1);
 		if (bytes > SETTLED_TRACE_UNIT_BYTES) break;
 		keep++;
 	}
@@ -238,13 +240,13 @@ function boundSettledUnits(trace: ShellTrace): ShellTrace {
 }
 
 /**
- * A copy of `trace` with only the newest history entries whose JSON fits {@link SETTLED_TRACE_HISTORY_BYTES}, marked
- * `historyTruncated` as the native journal marks its own evictions (oldest first). Its `historyCut` counts every event
- * before its first one that the journal did not drop (`historyDropped` still counts those): the input's own
- * `historyCut`, the events a live journal saved to the trace artifact (`historySpilled`, which the copy never
- * carries) and the entries this copy leaves out. Drops plus cut are exactly the events before its first. Its units are
- * bounded too ({@link SETTLED_TRACE_UNIT_BYTES}). Always a new object, so no copy is the key a live run is bound under
- * (`attachShellTrace`).
+ * A copy of `trace` with only the newest whole history entries whose JSON fits {@link SETTLED_TRACE_HISTORY_BYTES} as
+ * UTF-8, marked `historyTruncated` as the native journal marks its own evictions (oldest first). Its `historyCut`
+ * counts every event before its first one that the journal did not drop (`historyDropped` still counts those): the
+ * input's own `historyCut`, the events a live journal saved to the trace artifact (`historySpilled`, which the copy
+ * never carries) and the entries this copy leaves out. Drops plus cut are exactly the events before its first. Its
+ * units are bounded too ({@link SETTLED_TRACE_UNIT_BYTES}). Always a new object, so no copy is the key a live run is
+ * bound under (`attachShellTrace`).
  */
 export function boundSettledTrace(trace: ShellTrace): ShellTrace {
 	const { historySpilled, ...whole } = trace;
@@ -253,7 +255,7 @@ export function boundSettledTrace(trace: ShellTrace): ShellTrace {
 	let bytes = 0;
 	let keep = history.length;
 	while (keep > 0) {
-		const size = JSON.stringify(history[keep - 1]).length;
+		const size = Buffer.byteLength(JSON.stringify(history[keep - 1]));
 		if (bytes + size > SETTLED_TRACE_HISTORY_BYTES) break;
 		bytes += size;
 		keep--;

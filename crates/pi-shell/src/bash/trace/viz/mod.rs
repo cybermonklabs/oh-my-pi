@@ -11,7 +11,7 @@ pub(crate) mod words;
 
 use bstr::{BStr, BString};
 pub use model::Options;
-pub use replay::HistoryReplay;
+pub use replay::{HistoryReplay, Work};
 use runtime::{Reducer, Runtime, SourceUnit, VizSource, Window};
 use serde::Deserialize;
 
@@ -63,6 +63,7 @@ impl VizSource for Inner {
 			projection: unit.projection,
 			nodes:      &unit.nodes,
 			callout:    unit.callout,
+			cut:        unit.cut,
 		})
 	}
 
@@ -157,6 +158,10 @@ struct StoredUnit {
 	aliases:    Vec<(BString, BString)>,
 	#[serde(default)]
 	callout:    bool,
+	/// Cut at the trace's limit on unit bytes: no source, nodes or syntax
+	/// to restore.
+	#[serde(default)]
+	cut:        bool,
 }
 const fn first_line() -> u32 {
 	1
@@ -232,6 +237,9 @@ impl StoredVisualization {
 	pub fn from_snapshot_json(json: &str) -> Result<Self, VizError> {
 		let mut trace: StoredTrace = serde_json::from_str(json)?;
 		for unit in &mut trace.units {
+			if unit.cut {
+				continue;
+			}
 			let other = match unit.archived.take() {
 				Some(Archived::Current(syntax)) => {
 					unit.syntax = Some(syntax);
@@ -367,6 +375,7 @@ impl VizSource for StoredVisualization {
 			projection: unit.projection,
 			nodes:      &unit.nodes,
 			callout:    unit.callout,
+			cut:        unit.cut,
 		})
 	}
 

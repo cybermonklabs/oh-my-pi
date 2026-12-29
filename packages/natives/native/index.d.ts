@@ -773,14 +773,41 @@ export declare class ShellHistoryReplay {
    * state or a later checkpoint; a backward one starts from the newest
    * checkpoint at or before its cursor. Checkpoints are taken where the
    * events' weight (their JSON bytes plus 64 each) crosses a multiple of
-   * 2 MiB, the stride doubling while they take more than 32 MiB, so a
-   * backward move reduces at most one stride however long the artifact.
+   * 2 MiB, so a backward move reduces at most one stride. The stride
+   * doubles while the checkpoints take more than 32 MiB: they share the
+   * output and table records they hold in common, so it takes a run whose
+   * distinct output and records fill that, not merely a long run.
    * The presentation's `output` is the newest 2 MiB
    * (`HISTORY_OUTPUT_BYTES`).
    */
   present(options: ShellVizOptions): string
-  /** Events the last `present` reduced (applied to the replay state). */
+  /**
+   * As `present`, of the newest checkpoint at or before the cursor
+   * `options` asks for (the state before the first event when there is
+   * none): it reduces nothing and leaves the replay where it stands, so a
+   * host reducing toward that cursor in slices (`reduceToward`) shows it
+   * meanwhile. Its `timeline.cursor` is the checkpoint's, not the one
+   * asked for.
+   */
+  presentCheckpoint(options: ShellVizOptions): string
+  /**
+   * Reduce toward `cursor` from where `present` at `cursor` would start,
+   * stopping once the events reduced weigh `maxWeight` (their JSON bytes
+   * plus 64 each) or number `maxEvents`, whichever comes first; one event
+   * at least. The state it reaches is the replay's, so the next call, or a
+   * `present` at `cursor`, goes on from it. Returns whether the replay now
+   * stands at `cursor`: a host that must not block for more than that
+   * calls this until it does, presenting the checkpoint before it
+   * (`presentCheckpoint`) meanwhile.
+   */
+  reduceToward(cursor: number, maxWeight: number, maxEvents: number): boolean
+  /**
+   * Events the last `present` or `reduceToward` reduced (applied to the
+   * replay state).
+   */
   get reduced(): number
+  /** The checkpoints the replay holds now. */
+  get checkpoints(): ShellReplayCheckpoints
   /**
    * Whether `open()` took every checkpoint off the JS thread: then no
    * `present` reduces more than one stride. False for the constructor.
@@ -4144,6 +4171,19 @@ export interface ShellOptions {
   minimizer?: MinimizerOptions
   /** Filesystem backing every run of this session (native when absent). */
   filesystem?: ShellFilesystem
+}
+
+/** What a replay's checkpoints hold (`ShellHistoryReplay.checkpoints`). */
+export interface ShellReplayCheckpoints {
+  /** Checkpoints kept. */
+  count: number
+  /**
+   * Weight (event JSON bytes plus 64 each) between two of them: 2 MiB
+   * until they fill their 32 MiB budget, then doubled for each halving.
+   */
+  stride: number
+  /** Heap bytes they are measured at, each chunk they share counted once. */
+  bytes: number
 }
 
 /** Options for running a shell command. */

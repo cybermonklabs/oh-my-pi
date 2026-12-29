@@ -14,7 +14,10 @@
 //! (one `ShellTrace` object, `history` at any key position), one streaming
 //! pass over the artifact writes a new index into an unlinked temporary file
 //! and collects the trace's other fields. The pass holds a read buffer, one
-//! event and those fields, never the history.
+//! event and those fields, never the history. A trailer that holds a second
+//! `history` is the artifact's own damage, which no index repairs, so the
+//! reopen refuses it where the trailer read found it instead of reading
+//! every event to refuse the same field.
 
 use std::{
 	fs::{self, File, OpenOptions},
@@ -61,6 +64,9 @@ pub enum OpenError {
 	/// The artifact is unreadable, or is not a sealed trace artifact: its
 	/// start, or the trailer after its history.
 	Artifact(String),
+	/// The artifact holds a second `history`: damage a rebuilt index does
+	/// not repair, so a reopen refuses it rather than rebuilding.
+	Duplicate(String),
 	/// The index is unreadable or does not describe the artifact.
 	Index(String),
 }
@@ -69,7 +75,9 @@ impl OpenError {
 	/// The error as a message naming the file it is about.
 	pub fn message(&self, history_path: &Path, index_path: &Path) -> String {
 		match self {
-			Self::Artifact(what) => format!("trace artifact {}: {what}", history_path.display()),
+			Self::Artifact(what) | Self::Duplicate(what) => {
+				format!("trace artifact {}: {what}", history_path.display())
+			},
 			Self::Index(what) => format!("trace index {}: {what}", index_path.display()),
 		}
 	}
@@ -124,8 +132,9 @@ impl ArtifactSource {
 	///
 	/// # Errors
 	/// [`OpenError::Artifact`] when the artifact is unreadable or its start or
-	/// trailer is malformed; [`OpenError::Index`] when the index is unreadable
-	/// or a record does not match the artifact.
+	/// trailer is malformed, [`OpenError::Duplicate`] when its trailer holds a
+	/// second `history`; [`OpenError::Index`] when the index is unreadable or
+	/// a record does not match the artifact.
 	pub fn open(history_path: &Path, index_path: &Path) -> Result<Self, OpenError> {
 		let history =
 			File::open(history_path).map_err(|error| OpenError::Artifact(error.to_string()))?;
@@ -136,7 +145,10 @@ impl ArtifactSource {
 	/// As [`Self::open`]; when the index is absent (`None`, or no file),
 	/// empty or damaged, or the artifact was saved before seek indexes, one
 	/// streaming pass over the artifact rebuilds the index into an unlinked
-	/// temporary file ([`Self::rebuilt`] says why).
+	/// temporary file ([`Self::rebuilt`] says why). A trailer that holds a
+	/// second `history` ends it there instead ([`OpenError::Duplicate`]): no
+	/// index describes an artifact with two histories, and the streaming
+	/// pass would read every event to refuse the same field.
 	///
 	/// # Errors
 	/// The artifact is unreadable or is not one whole trace; the message
@@ -153,6 +165,7 @@ impl ArtifactSource {
 				let history = File::open(history_path).map_err(|error| artifact(&error))?;
 				match Self::validated(history, index) {
 					Ok(source) => return Ok(source.named(history_path)),
+					Err(OpenError::Duplicate(what)) => return Err(artifact(&what)),
 					Err(OpenError::Index(what) | OpenError::Artifact(what)) => what,
 				}
 			},
@@ -350,7 +363,8 @@ impl ArtifactSource {
 /// First a bounded read of the artifact's end checks that it closes the
 /// trace; then the bytes at `claimed` must start a trailer, so an empty or
 /// wrong index never makes it read the events. A second `history` field
-/// stops the read where it starts.
+/// stops the read where it starts, as [`OpenError::Duplicate`]: a rebuilt
+/// index does not repair an artifact that holds two histories.
 fn trailer(
 	history: &File,
 	history_len: u64,
@@ -405,7 +419,9 @@ fn trailer(
 		stream.expect(b':', "`:`").map_err(damaged)?;
 		stream.skip_space().map_err(damaged)?;
 		if name == "history" {
-			return Err(damaged(format!("holds a second history at byte {at}")));
+			return Err(OpenError::Duplicate(format!(
+				"the trailer holds a second history at byte {at}"
+			)));
 		}
 		if header.len() > 1 {
 			header.push(b',');

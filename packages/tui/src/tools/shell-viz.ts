@@ -178,14 +178,25 @@ export function openShellHistory(historyPath: string, indexPath: string, stored:
 /**
  * Render a whole history's replay; the cursor counts the artifact's events. With no cursor `output` replaces the
  * native output, as {@link readShellPresentation} does.
+ *
+ * `work` bounds what one call reduces, in event weight (JSON bytes plus 64 each, as `pendingWeight` measures) and in
+ * events: the replay reduces toward the cursor (the end, with none) by at most that, and until it arrives this renders
+ * the checkpoint before it instead, whose `timeline.cursor` is the checkpoint's. A caller that must not block for a
+ * whole move calls this again on its next render until the presentation stands at the cursor it asked for. Without
+ * `work` one call reduces whatever the cursor needs.
  */
 export function readShellHistoryPresentation(
 	source: ShellHistoryReplay,
 	preferences: ShellVizPreferences,
 	output?: string,
+	work?: { readonly weight: number; readonly events: number },
 ): ShellVizPresentation {
-	const presentation = decodeShellPresentation(source.present({ ...preferences }));
-	if (preferences.cursor === undefined && output !== undefined) presentation.output = output;
+	const cursor = preferences.cursor ?? source.length;
+	const arrived = work === undefined || source.reduceToward(cursor, work.weight, work.events);
+	const presentation = decodeShellPresentation(
+		arrived ? source.present({ ...preferences }) : source.presentCheckpoint({ ...preferences, cursor }),
+	);
+	if (arrived && preferences.cursor === undefined && output !== undefined) presentation.output = output;
 	return presentation;
 }
 

@@ -139,6 +139,18 @@ fn whole(value: f64, name: &str) -> Result<u64> {
 	}
 }
 
+/// What a replay's checkpoints hold (`ShellHistoryReplay.checkpoints`).
+#[napi(object)]
+pub struct ShellReplayCheckpoints {
+	/// Checkpoints kept.
+	pub count:  f64,
+	/// Weight (event JSON bytes plus 64 each) between two of them: 2 MiB
+	/// until they fill their 32 MiB budget, then doubled for each halving.
+	pub stride: f64,
+	/// Heap bytes they are measured at, each chunk they share counted once.
+	pub bytes:  f64,
+}
+
 /// A trace artifact (`RunTrace.sealHistory`) replayed through its seek
 /// index.
 ///
@@ -280,8 +292,10 @@ impl ShellHistoryReplay {
 	/// state or a later checkpoint; a backward one starts from the newest
 	/// checkpoint at or before its cursor. Checkpoints are taken where the
 	/// events' weight (their JSON bytes plus 64 each) crosses a multiple of
-	/// 2 MiB, the stride doubling while they take more than 32 MiB, so a
-	/// backward move reduces at most one stride however long the artifact.
+	/// 2 MiB, so a backward move reduces at most one stride. The stride
+	/// doubles while the checkpoints take more than 32 MiB: they share the
+	/// output and table records they hold in common, so it takes a run whose
+	/// distinct output and records fill that, not merely a long run.
 	/// The presentation's `output` is the newest 2 MiB
 	/// (`HISTORY_OUTPUT_BYTES`).
 	#[napi]
@@ -295,10 +309,62 @@ impl ShellHistoryReplay {
 			.map_err(viz_error)
 	}
 
-	/// Events the last `present` reduced (applied to the replay state).
+	/// As `present`, of the newest checkpoint at or before the cursor
+	/// `options` asks for (the state before the first event when there is
+	/// none): it reduces nothing and leaves the replay where it stands, so a
+	/// host reducing toward that cursor in slices (`reduceToward`) shows it
+	/// meanwhile. Its `timeline.cursor` is the checkpoint's, not the one
+	/// asked for.
+	#[napi]
+	pub fn present_checkpoint(&mut self, options: ShellVizOptions) -> Result<String> {
+		let options = options.try_into()?;
+		self
+			.inner
+			.as_mut()
+			.ok_or_else(|| Error::from_reason("ShellHistoryReplay is closed"))?
+			.checkpoint_presentation_json(&options)
+			.map_err(viz_error)
+	}
+
+	/// Reduce toward `cursor` from where `present` at `cursor` would start,
+	/// stopping once the events reduced weigh `maxWeight` (their JSON bytes
+	/// plus 64 each) or number `maxEvents`, whichever comes first; one event
+	/// at least. The state it reaches is the replay's, so the next call, or a
+	/// `present` at `cursor`, goes on from it. Returns whether the replay now
+	/// stands at `cursor`: a host that must not block for more than that
+	/// calls this until it does, presenting the checkpoint before it
+	/// (`presentCheckpoint`) meanwhile.
+	#[napi]
+	pub fn reduce_toward(&mut self, cursor: f64, max_weight: f64, max_events: f64) -> Result<bool> {
+		let cursor = whole(cursor, "cursor")?;
+		let limit = viz::Work {
+			weight: whole(max_weight, "maxWeight")?,
+			events: whole(max_events, "maxEvents")?,
+		};
+		self
+			.inner
+			.as_mut()
+			.ok_or_else(|| Error::from_reason("ShellHistoryReplay is closed"))?
+			.reduce_toward(cursor, limit)
+			.map_err(viz_error)
+	}
+
+	/// Events the last `present` or `reduceToward` reduced (applied to the
+	/// replay state).
 	#[napi(getter)]
 	pub fn reduced(&self) -> Result<f64> {
 		Ok(self.replay()?.reduced() as f64)
+	}
+
+	/// The checkpoints the replay holds now.
+	#[napi(getter)]
+	pub fn checkpoints(&self) -> Result<ShellReplayCheckpoints> {
+		let (count, stride, bytes) = self.replay()?.checkpoints();
+		Ok(ShellReplayCheckpoints {
+			count:  count as f64,
+			stride: stride as f64,
+			bytes:  bytes as f64,
+		})
 	}
 
 	/// Whether `open()` took every checkpoint off the JS thread: then no
