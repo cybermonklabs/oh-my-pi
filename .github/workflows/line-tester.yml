@@ -30,9 +30,10 @@ jobs:
       matrix:
         include:
           # What is typed or pasted while omp starts, and pasted file paths.
-          - { probe: breaks, variant: start, commit: 910de8f401b90c824e667b9dd2e444b86e6e6621, plan: "plan10.json", cases: "" }
-          - { probe: breaks, variant: pick, commit: be65d8aca4c53f1bfb049448657792e7edd5f079, plan: "plan14.json", cases: "" }
-          - { probe: breaks, variant: wait, commit: 995fd7e97f8ae2cb659fed17900372bd07fc47e4, plan: "plan12.json", cases: "" }
+          - { probe: typing, variant: new-held, commit: 910de8f401b90c824e667b9dd2e444b86e6e6621, plan: "", cases: "held" }
+          - { probe: typing, variant: middle-held, commit: 7bdabd1ba9e14a9985df259ab7c2601a3815c9e0, plan: "", cases: "held" }
+          - { probe: typing, variant: old-held, commit: a89bdccfbf2a9e4ed96b2703a496dd6232d86a5b, plan: "", cases: "held" }
+          - { probe: typing, variant: published-held, commit: 910de8f401b90c824e667b9dd2e444b86e6e6621, plan: "", cases: "held" }
     runs-on: ubuntu-24.04
     timeout-minutes: 75
     env:

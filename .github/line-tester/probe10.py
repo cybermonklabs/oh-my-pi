@@ -322,6 +322,21 @@ def direct(case, model, parts, wanted, whole=None, answers=True, offsets=(0.03, 
            not_as_wanted=[x["offset"] for x in good if not wanted(x)], each=tries)
 
 
+def held(model):
+    """The first line stands in the tty before omp reads keys, the rest comes a moment later: that is where the blank second line
+    was lost. The moment at which omp takes over the tty is not known, so the gap between the two is varied."""
+    for name, first, rest in (("a blank second line", "b-one\n", "\nb-two\nb-three\n"), ("two blank lines behind the first", "b-one\n", "\n\nb-two\nb-three\n"), ("no blank line", "b-one\n", "b-two\nb-three\n")):
+        cr = lambda x: x.replace("\n", "\r").encode()
+        tries = []
+        for gap in [round(0.02 + 0.03 * k, 2) for k in range(18)]:
+            direct(f"held: {name}, the rest {gap} s later", model, [cr(first), gap, cr(rest)], lambda x: not x["sent"], offsets=(0.03,))
+            x = p4.rows.pop()["each"][0]
+            got = [m.replace("\r", "\n") for m in x.get("one more Enter sends", [])]
+            tries.append({"gap": gap, **x, "right": got == [(first + rest).strip()]})
+        good = [x for x in tries if "error" not in x]
+        p4.row(f"held: {name}", tries=len(tries), read=len(good), sent_by_itself=sum(bool(x["sent"]) for x in good), wrong=[(x["gap"], x["one more Enter sends"]) for x in good if not x["right"]], each=tries)
+
+
 def blanks(model):
     """Pastes with blank lines. `END` is typed behind the paste, so that blank lines at its end stand inside the message; what
     stands in the editor is compared with the same paste 4 s after the launch, which the terminal marks."""
@@ -483,6 +498,8 @@ def main():
     if group in ("all", "early"):
         for size in (200, 500, 1000, 2000, 5000):
             starts(f"early: {size} lines", model, paste(cut(size)), wanted=nothing, whole=cut(size), seconds=6, offsets=(0.03, 0.08, 0.13, 0.18, 0.23, 0.28, 0.33))
+    if group in ("all", "held"):
+        held(model)
     if group in ("all", "blanks"):
         blanks(model)
     if group in ("all", "switch"):
