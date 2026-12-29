@@ -410,3 +410,57 @@ describe("readJsonInSlices", () => {
 		expect(firedAtParse).toBe(true);
 	});
 });
+
+describe("a clock that moves under an open slice", () => {
+	afterEach(() => {
+		vi.useRealTimers();
+		vi.restoreAllMocks();
+	});
+
+	/**
+	 * A test that installs fake timers over a slice an earlier one left open drops that slice's close, which was a
+	 * timer of the real clock, and reads the clock back to zero, which the check takes as a mocked clock put back.
+	 * The slice stays open at that zero. The test's own `advanceTimersByTime` then moves the clock a period on,
+	 * and the next check reads a budget spent a period ago. The pass waits for the next slice, whose two releases
+	 * are both timers the fake clock holds, so it stops until the test advances them again. A test waiting for
+	 * that pass never gets its answer: `agent-session-retry-fallback.test.ts` hung 900 s in its first wait for
+	 * `model_changed` (run 20261229T014815Z-f0440def-70c4), the pass parked before its first endpoint read.
+	 *
+	 * Readings behind this row (bun 1.4.5, run 20261229T082242Z-a13e21a7-...): at `useFakeTimers`
+	 * `performance.now()` and `process.hrtime.bigint()` both read 0, a real timer armed before the install never
+	 * runs, `setImmediate` never runs, and a `setTimeout(…, 0)` armed after it runs only on an advance.
+	 */
+	it("runs a sliced pass to its end when an advance moves the clock past an open slice's start", async () => {
+		// A slice another test left open: its close is a timer of the real clock, which the install below drops.
+		expect(sliceExpired()).toBe(false);
+		vi.useFakeTimers();
+		// The clock reads 0 here, behind the slice's start, so the check puts the slice's start back to 0.
+		expect(sliceExpired()).toBe(false);
+		// The test's own advance, as the 4b row's `advanceTimersByTime(PERIOD)` is. It runs no close: the slice
+		// opened before the install, and the branch above arms no timer.
+		vi.advanceTimersByTime(30 * 60 * 1000);
+		let steps = 0;
+		const pass = runInSlices(
+			(function* () {
+				for (let step = 0; step < 3; step++) {
+					steps++;
+					yield;
+				}
+				return "done";
+			})(),
+		);
+		// Turns of the loop, no further advance: the pass must end on its own. Microtasks alone, so the race
+		// reads what the pass does without the fake clock's timers, and a parked pass ends the row in
+		// milliseconds instead of at the file's bound.
+		let turns = 0;
+		const ended = await Promise.race([
+			pass,
+			(async () => {
+				for (; turns < 500; turns++) await Promise.resolve();
+				return `STALL steps=${steps} turns=${turns} timers=${vi.getTimerCount()}`;
+			})(),
+		]);
+		expect(ended).toBe("done");
+		expect(steps).toBe(3);
+	});
+});

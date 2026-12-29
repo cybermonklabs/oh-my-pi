@@ -27,6 +27,9 @@
 /** Wall-clock budget of one slice: well inside a 16 ms frame, and far inside any network handshake. */
 export const EVENT_LOOP_SLICE_MS = 10;
 
+/** A reading this far past a slice's start is a clock that moved, not a slice: no event loop pass takes a minute. */
+const CLOCK_MOVED_MS = 60_000;
+
 let sliceStart = 0;
 /** The real clock when the slice opened: `performance.now()` can be mocked, `process.hrtime` is not. */
 let sliceOpenedAt = 0n;
@@ -65,9 +68,14 @@ export function sliceExpired(): boolean {
 		// finds the slice still open. Fake timers replace setTimeout, so the close
 		// may never run: a release (below) opens the next turn anyway.
 		setTimeout(closeSlice, 0, openSlice);
-	} else if (now < sliceStart) {
-		// A clock behind the slice's start is a mocked clock put back: start over.
+	} else if (now < sliceStart || now - sliceStart >= CLOCK_MOVED_MS) {
+		// A clock behind the slice's start is a mocked clock put back, and no pass through the event
+		// loop takes CLOCK_MOVED_MS, so a reading that far past the start is a mocked clock put on
+		// (a test installing fake timers over a slice this one opened). Either way: start over.
+		// Without this, the reading reads as a spent budget, and the pass waits for a release that
+		// both run on timers the fake clock holds, until the test next advances it (dispatch://INFRA-3570).
 		sliceStart = now;
+		sliceOpenedAt = process.hrtime.bigint();
 	}
 	return now - sliceStart >= EVENT_LOOP_SLICE_MS;
 }
