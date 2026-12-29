@@ -1,4 +1,7 @@
 import { afterEach, describe, expect, it } from "bun:test";
+import { Agent } from "@oh-my-pi/pi-agent-core";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import {
 	type CfgAppliedChange,
@@ -14,6 +17,12 @@ import { cfgEditFuzzyMatch } from "@oh-my-pi/pi-coding-agent/edit/settings";
 import { cfgModelRoles } from "@oh-my-pi/pi-coding-agent/config/model-settings";
 import { cfgSearxngEndpoint } from "@oh-my-pi/pi-coding-agent/web/settings";
 import type { InternalWriteResult } from "@oh-my-pi/pi-coding-agent/internal-urls/types";
+import { SelectorController } from "@oh-my-pi/pi-coding-agent/modes/controllers/selector-controller";
+import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { cfgDefaultThinkingLevel, cfgProvidersMaxInFlightRequests } from "@oh-my-pi/pi-coding-agent/session/settings";
+import { createInteractiveModeContext } from "../helpers/interactive-mode-context";
 
 function sessionWith(settings: Settings, caller: Partial<ToolSession> = {}): ToolSession {
 	return { settings, hasUI: true, settingsApproval: true, taskDepth: 0, ...caller } as unknown as ToolSession;
@@ -53,6 +62,16 @@ describe("CfgProtocolHandler", () => {
 		const settings = Settings.isolated();
 		await expect(write("cfg://advisor/enabled", "true", settings)).rejects.toThrow("requires user approval");
 		expect(cfgAdvisorEnabled.get(settings)).toBe(false);
+	});
+
+	it("refuses a selection setting save when the approval host cannot select", async () => {
+		const settings = Settings.isolated();
+		setCfgApprovalHost({ approve: async () => "once", applied: () => {}, persistentSettings: settings });
+
+		await expect(write("cfg://modelRoles/save", '{"default":"anthropic/opus"}', settings)).rejects.toThrow(
+			"cannot change selection settings",
+		);
+		expect(settings.getGlobalModelRole("default")).toBeUndefined();
 	});
 
 	it("refuses subagent and headless writes without prompting the user", async () => {
@@ -195,44 +214,75 @@ describe("CfgProtocolHandler", () => {
 
 	it("reports a partial record write as applied, since layers deep-merge", async () => {
 		const settings = Settings.isolated();
-		cfgModelRoles.set(settings, { default: "anthropic/a" });
+		cfgProvidersMaxInFlightRequests.set(settings, { openai: 1 });
 		setCfgApprovalHost({ approve: async () => "once", applied: () => {}, persistentSettings: settings });
 
-		const session = await write("cfg://modelRoles", '{"smol":"anthropic/b"}', settings);
+		const session = await write("cfg://providers/maxInFlightRequests", '{"anthropic":2}', settings);
 		expect(session.details?.cfg?.outcome).toBe("applied");
 		expect(session.details?.cfg?.effective).toBeUndefined();
-		expect(textOf(session)).toContain("cfg://modelRoles/save");
+		expect(textOf(session)).toContain("cfg://providers/maxInFlightRequests/save");
 
-		const saved = await write("cfg://modelRoles/save", '{"smol":"anthropic/c"}', settings);
+		const saved = await write("cfg://providers/maxInFlightRequests/save", '{"anthropic":3}', settings);
 		expect(saved.details?.cfg?.effective).toBeUndefined();
 		expect(textOf(saved)).not.toContain("Effective value is still");
-		expect(cfgModelRoles.get(settings)).toMatchObject({ smol: "anthropic/c" });
+		expect(cfgProvidersMaxInFlightRequests.get(settings)).toMatchObject({ anthropic: 3 });
 	});
 
 	it("reports a saved value a project layer still overrides", async () => {
 		const settings = Settings.isolated();
 		settings.setProjectModelRole("default", "anthropic/project");
+		const auth = await AuthStorage.create(":memory:");
+		const live = new AgentSession({
+			agent: new Agent({ initialState: { model: getBundledModel("anthropic", "claude-sonnet-4-5") } }),
+			sessionManager: SessionManager.inMemory(),
+			settings,
+			modelRegistry: new ModelRegistry(auth),
+		});
+		const controller = new SelectorController(createInteractiveModeContext({ session: live, settings }));
 		const asked: CfgChangeRequest[] = [];
 		setCfgApprovalHost({
 			approve: async request => (asked.push(request), "once"),
 			applied: () => {},
+			selectSetting: (id, value) => controller.handleSettingChange(id, value, true),
 			persistentSettings: settings,
 		});
+		try {
+			await expect(write("cfg://modelRoles", '{"smol":"anthropic/session"}', settings)).rejects.toThrow(
+				"requires cfg://modelRoles/save",
+			);
+			expect(asked).toEqual([]);
+			expect(settings.getModelRole("smol")).toBeUndefined();
 
-		const shadowed = await write("cfg://modelRoles/save", '{"default":"anthropic/global"}', settings);
-		expect(asked[0]?.shadowedBy).toContain("project config");
-		expect(shadowed.details?.cfg?.effective).toContain("anthropic/project");
-		expect(textOf(shadowed)).toContain("project config takes precedence");
+			const shadowed = await write("cfg://modelRoles/save", '{"default":"anthropic/global"}', settings);
+			expect(asked[0]?.shadowedBy).toContain("project config");
+			expect(shadowed.details?.cfg?.effective).toContain("anthropic/project");
+			expect(textOf(shadowed)).toContain("project config takes precedence");
 
-		// A key the project layer does not set applies despite the layer owning the record.
-		const applied = await write("cfg://modelRoles/save", '{"smol":"anthropic/global"}', settings);
-		expect(asked[1]?.shadowedBy).toBeUndefined();
-		expect(applied.details?.cfg?.effective).toBeUndefined();
+			// A key the project layer does not set applies despite the layer owning the record.
+			const applied = await write("cfg://modelRoles/save", '{"smol":"anthropic/global"}', settings);
+			expect(asked[1]?.shadowedBy).toBeUndefined();
+			expect(applied.details?.cfg?.effective).toBeUndefined();
 
-		// Replacing a key the global config supplies is not shadowed, though the project layer owns the record.
-		await write("cfg://modelRoles/save", '{"smol":"anthropic/next"}', settings);
-		expect(asked[2]?.shadowedBy).toBeUndefined();
-		expect(cfgModelRoles.get(settings)).toMatchObject({ default: "anthropic/project", smol: "anthropic/next" });
+			// Replacing a key the global config supplies is not shadowed, though the project layer owns the record.
+			await write("cfg://modelRoles/save", '{"smol":"anthropic/next"}', settings);
+			expect(asked[2]?.shadowedBy).toBeUndefined();
+			expect(cfgModelRoles.get(settings)).toMatchObject({ default: "anthropic/project", smol: "anthropic/next" });
+
+			const seen: unknown[] = [];
+			const stop = settings.onEffectiveChange([cfgDefaultThinkingLevel], () => {
+				seen.push([cfgDefaultThinkingLevel.get(settings), live.thinkingLevel]);
+			});
+			try {
+				const effort = await write("cfg://defaultThinkingLevel/save", "low", settings);
+				expect(effort.details?.cfg?.outcome).toBe("applied");
+				expect(seen).toEqual([["low", "low"]]);
+			} finally {
+				stop();
+			}
+		} finally {
+			await live.dispose();
+			auth.close();
+		}
 	});
 
 	it("persists /save writes to the host settings and mirrors them into a separate session instance", async () => {

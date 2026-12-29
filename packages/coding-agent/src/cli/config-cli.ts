@@ -9,6 +9,7 @@ import { APP_NAME, getAgentDir, isRecord } from "@oh-my-pi/pi-utils";
 import chalk from "@oh-my-pi/pi-utils/chalk";
 import { orderedSettings } from "../config/all-settings";
 import { type AnySetting, lookup } from "../config/registry";
+import { isSelectionSetting, mintConfigCliWriter } from "../config/selection-settings";
 import { Settings, settings } from "../config/settings";
 import { theme } from "@oh-my-pi/pi-tui/theme";
 import { initXdg } from "./commands/init-xdg";
@@ -338,7 +339,10 @@ async function handleSet(key: string | undefined, value: string | undefined, fla
 	}
 
 	try {
-		def.setting.set(settings, def.setting.parse(value));
+		const { setting } = def;
+		const parsed = setting.parse(value);
+		if (isSelectionSetting(setting)) setting.write(mintConfigCliWriter(), settings, parsed);
+		else setting.set(settings, parsed);
 		await settings.flush();
 	} catch (err) {
 		console.error(chalk.red(String(err)));
@@ -419,7 +423,9 @@ async function handleReset(key: string | undefined, flags: { json?: boolean }): 
 
 	try {
 		// Remove the key rather than writing the default, so later default changes still apply.
-		def.setting.unset(settings);
+		const { setting } = def;
+		if (isSelectionSetting(setting)) setting.unsetWith(mintConfigCliWriter(), settings);
+		else setting.unset(settings);
 		await settings.flush();
 	} catch (err) {
 		console.error(chalk.red(String(err)));

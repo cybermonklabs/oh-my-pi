@@ -2527,6 +2527,20 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 		}
 	};
 
+	const setModel = async (command: Extract<RpcCommand, { type: "set_model" }>): Promise<RpcResponse> => {
+		const model = await findRpcModel(session, command.provider, command.modelId);
+		if (!model) {
+			return error(command.id, "set_model", `Model not found: ${command.provider}/${command.modelId}`);
+		}
+		await session.setModel(model);
+		return success(command.id, "set_model", model);
+	};
+
+	const cycleModel = async (id: RpcCommand["id"]): Promise<RpcResponse> => {
+		const result = await session.cycleModel();
+		return success(id, "cycle_model", result ?? null);
+	};
+
 	// Handle a single command
 	const handleCommandImpl = async (command: RpcCommand): Promise<RpcResponse> => {
 		const id = command.id;
@@ -3095,22 +3109,11 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			// Model
 			// =================================================================
 
-			case "set_model": {
-				const model = await findRpcModel(session, command.provider, command.modelId);
-				if (!model) {
-					return error(id, "set_model", `Model not found: ${command.provider}/${command.modelId}`);
-				}
-				await session.setModel(model);
-				return success(id, "set_model", model);
-			}
+			case "set_model":
+				return setModel(command);
 
-			case "cycle_model": {
-				const result = await session.cycleModel();
-				if (!result) {
-					return success(id, "cycle_model", null);
-				}
-				return success(id, "cycle_model", result);
-			}
+			case "cycle_model":
+				return cycleModel(id);
 
 			case "get_available_models": {
 				await session.modelRegistry.awaitBackgroundRefresh();

@@ -1,8 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it, mock, vi } from "bun:test";
+import { Agent } from "@oh-my-pi/pi-agent-core";
 import type { Model } from "@oh-my-pi/pi-ai";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import * as updateCli from "@oh-my-pi/pi-coding-agent/cli/update-cli";
 import { runOnboardingSetup } from "@oh-my-pi/pi-coding-agent/commands/setup";
+import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import { cfgModelRoles } from "@oh-my-pi/pi-coding-agent/config/model-settings";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import {
 	ALL_SCENES,
@@ -14,6 +18,10 @@ import {
 	type SetupSceneHost,
 	selectSetupScenes,
 } from "@oh-my-pi/pi-coding-agent/modes/setup";
+import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import type { SelectionIntent, SelectionOutcome } from "@oh-my-pi/pi-coding-agent/session/selection/types";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { providersSetupScene } from "@oh-my-pi/pi-tui/setup/scenes/sign-in";
 import { themeSetupScene } from "@oh-my-pi/pi-tui/setup/scenes/theme";
 import { SetupWizardComponent } from "@oh-my-pi/pi-tui/setup/wizard-overlay";
@@ -22,6 +30,7 @@ import { initTheme, theme } from "@oh-my-pi/pi-tui/theme";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 
 import { cfgSetupVersion, cfgSymbolPreset } from "@oh-my-pi/pi-coding-agent/modes/settings";
+import { createInteractiveModeContext } from "./helpers/interactive-mode-context";
 
 type SetupApplicationSceneHost = Omit<SetupSceneHost, "ctx"> & { ctx: InteractiveModeContext };
 
@@ -165,18 +174,13 @@ describe("setup wizard model selection", () => {
 		await initTheme(false, "unicode", false, "titanium", "dark");
 		let available: Model[] = [];
 		const finished = Promise.withResolvers<string>();
-		const setModel = mock(
-			async (
-				selected: Model,
-				role: string,
-				options?: { selector?: string; persist?: boolean },
-			): Promise<{ switched: boolean }> => {
-				if (options?.persist) {
-					settings.setModelRole(role, options.selector ?? `${selected.provider}/${selected.id}`);
-				}
-				return { switched: true };
-			},
-		);
+		const select = async (intent: SelectionIntent): Promise<SelectionOutcome> => {
+			for (const { role, scope, value } of intent.roles ?? []) {
+				if (scope === "project" && value !== undefined) settings.setProjectModelRole(role, value);
+				else if (scope === "global") settings.setModelRole(role, value);
+			}
+			return { kind: "committed", generation: 1, route: { installed: intent.model }, failuresAfterCommit: [] };
+		};
 		const host = bindSceneHost({
 			ctx: {
 				settings,
@@ -189,7 +193,7 @@ describe("setup wizard model selection", () => {
 							if (strategy === "online-if-uncached") available = [CUSTOM_MODEL];
 						},
 					},
-					setModel,
+					select,
 					effectiveServiceTier: () => undefined,
 				},
 				ui: { terminal: { rows: 30 } },
@@ -228,6 +232,52 @@ describe("setup wizard model selection", () => {
 		expect(result).toBe("done");
 		expect(settings.getProjectModelRole("default")).toBe("spark/minimax-m3");
 		expect(settings.getGlobalModelRole("default")).toBeUndefined();
+	});
+
+	it("publishes the project role in the model selection's notification drain", async () => {
+		const settings = Settings.isolated({ modelRoleStorage: "project" });
+		const auth = await AuthStorage.create(":memory:");
+		auth.keys.setRuntime("anthropic", "test-key");
+		const opus = getBundledModel("anthropic", "claude-opus-4-5")!;
+		const sonnet = getBundledModel("anthropic", "claude-sonnet-4-5")!;
+		const session = new AgentSession({
+			agent: new Agent({ initialState: { model: sonnet, systemPrompt: ["Test"], tools: [], messages: [] } }),
+			sessionManager: SessionManager.inMemory(),
+			settings,
+			modelRegistry: new ModelRegistry(auth),
+		});
+		const setup = createSetupHost(createInteractiveModeContext({ session, settings }));
+		const seen: unknown[] = [];
+		const stopRoles = settings.onEffectiveChange([cfgModelRoles], () => {
+			seen.push(["roles", session.model?.id, settings.getProjectModelRole("default")]);
+		});
+		const stopSession = session.subscribe(event => {
+			if (event.type === "model_changed") {
+				seen.push([event.type, session.model?.id, settings.getProjectModelRole("default")]);
+			}
+		});
+		try {
+			await setup.selectModel(opus, "anthropic/claude-opus-4-5");
+			const committed = [
+				["roles", "claude-opus-4-5", "anthropic/claude-opus-4-5"],
+				["model_changed", "claude-opus-4-5", "anthropic/claude-opus-4-5"],
+			];
+			expect(seen).toEqual(committed);
+			session.agent.setModelResolver(model => {
+				if (model.id === sonnet.id) throw new Error("setup route resolution failed");
+				return model;
+			});
+			await expect(setup.selectModel(sonnet, "anthropic/claude-sonnet-4-5")).rejects.toThrow(
+				"setup route resolution failed",
+			);
+			expect(seen).toEqual(committed);
+			expect(settings.getProjectModelRole("default")).toBe("anthropic/claude-opus-4-5");
+		} finally {
+			stopSession();
+			stopRoles();
+			await session.dispose();
+			auth.close();
+		}
 	});
 });
 

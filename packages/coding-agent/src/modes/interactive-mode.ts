@@ -2711,11 +2711,6 @@ export class InteractiveMode implements InteractiveModeContext {
 			() => this.session.waitForUser(() => this.#promptAutoQaConsent(), "auto-QA consent", { kind: "permission" }),
 			Settings.instance,
 		);
-		// Same wiring for cfg:// writes: every settings change the agent makes is
-		// confirmed here, and `/save` persists to disk. Subagents and headless
-		// sessions are refused by the handler before reaching this host. Changes
-		// to this session's settings get the settings panel's in-process side
-		// effects (a `defaultThinkingLevel` change also switches the live session).
 		setCfgApprovalHost({
 			// With `ask.timeout` set the prompt settles on its own and the turn goes on, so it stays agent time,
 			// like a timed `ask`.
@@ -2727,9 +2722,12 @@ export class InteractiveMode implements InteractiveModeContext {
 							{ kind: "permission" },
 						)
 					: this.#promptCfgChange(request, options?.signal),
-			applied: change => {
-				if (change.settings !== this.session.settings) return;
-				this.#selectorController.handleSettingChange(change.path, change.value);
+			applied: () => {},
+			selectSetting: (id, value) => {
+				if (this.session.settings !== Settings.instance) {
+					throw new Error(`Saving ${id} requires the serving session to use the saved settings store.`);
+				}
+				this.#selectorController.handleSettingChange(id, value, true);
 			},
 			persistentSettings: Settings.instance,
 		});

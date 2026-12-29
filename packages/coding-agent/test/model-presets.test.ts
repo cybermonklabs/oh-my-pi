@@ -214,16 +214,24 @@ describe("model presets", () => {
 		expect(session.model?.id).toBe("claude-sonnet-4-5");
 	});
 
-	it("reports a failed live switch instead of success", async () => {
+	it("a preset whose live switch fails in preparation reports failed with its roles and default effort written", async () => {
 		const settings = Settings.isolated();
 		settings.setModelRole("default", SONNET);
-		cfgModelPresets.setEntry(settings, "opus", { modelRoles: { default: OPUS } });
+		cfgDefaultThinkingLevel.set(settings, Effort.High);
+		cfgModelPresets.setEntry(settings, "opus", { modelRoles: { default: OPUS }, defaultThinkingLevel: Effort.Low });
 		const session = createSession(settings);
-		vi.spyOn(session, "setModel").mockRejectedValue(new Error("metadata refresh failed"));
+		session.agent.setModelResolver(model => {
+			if (model.id === "claude-opus-4-5") throw new Error("metadata refresh failed");
+			return model;
+		});
 
 		const result = await applyModelPreset(settings, session, "opus");
 
-		expect(result).toMatchObject({ kind: "failed", reason: "metadata refresh failed" });
+		expect(result).toEqual({ kind: "failed", reason: "metadata refresh failed", shadowed: [] });
+		expect({ ...settings.getModelRoles() }).toEqual({ default: OPUS });
+		expect(cfgDefaultThinkingLevel.get(settings)).toBe(Effort.Low);
+		expect(session.model?.id).toBe("claude-sonnet-4-5");
+		expect(formatModelPresetSwitch("opus", result)).toContain("roles saved, but the model was not switched");
 	});
 
 	it("saves only the named entry globally and never copies project presets", async () => {

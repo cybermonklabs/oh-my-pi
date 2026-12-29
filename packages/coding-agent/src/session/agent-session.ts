@@ -13587,6 +13587,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#selectThrough(intent);
 	}
 
+	/** Commit an effort or settings selection in the caller's synchronous step. */
+	selectNow(intent: SelectionIntent): SelectionOutcome {
+		return this.#selectNowThrough(intent);
+	}
+
 	/** A decided choice's basis ({@link SelectionIntent.basis}): the selection generation current now. */
 	ticket(): Ticket {
 		return this.#commitPoint.ticket();
@@ -22915,15 +22920,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			effort?: ConfiguredThinkingLevel;
 			/** Whether `effort` also becomes the global default effort. */
 			persistEffort?: boolean;
-			/**
-			 * The caller's own writes that belong to this selection (a project role setting), written right after its
-			 * commit. Phase P4c moves them into the selection's intent.
-			 */
-			publish?: () => void;
 		},
 	): Promise<{ switched: boolean }> {
 		const isCurrent = options?.isCurrent;
-		const result = await this.#models.setModel(model, role, {
+		return this.#models.setModel(model, role, {
 			selector: options?.selector,
 			thinkingLevel: options?.thinkingLevel,
 			persist: options?.persist,
@@ -22931,8 +22931,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			persistEffort: options?.persistEffort,
 			...(isCurrent ? { cancel: () => isCurrent() === false } : {}),
 		});
-		if (result.switched) options?.publish?.();
-		return result;
 	}
 
 	/** Selects a model for this session without updating persisted model settings. */

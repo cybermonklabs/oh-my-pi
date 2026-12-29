@@ -16,10 +16,11 @@ import { THINKING_EFFORTS } from "@oh-my-pi/pi-catalog/effort";
 import { AUTO_THINKING, type ConfiguredThinkingLevel, parseConfiguredThinkingLevel } from "@oh-my-pi/pi-tui/thinking";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import type { AgentSession } from "../session/agent-session";
+import type { SelectionOutcome } from "../session/selection/types";
 import { cfgDefaultThinkingLevel } from "../session/settings";
 import { pickDefaultAvailableModel, resolveModelRoleValue } from "./model-resolver";
 import { cfgModelPresets, cfgModelRoleStorage, type ModelPreset } from "./model-settings";
-import type { Settings, SettingProvenance } from "./settings";
+import type { RoleWrite, Settings, SettingProvenance } from "./settings";
 
 /** Preset names: a letter, then letters, digits, `-` or `_` (the model hub's role-name rule). */
 const PRESET_NAME_PATTERN = /^[a-zA-Z][\w-]*$/;
@@ -205,9 +206,10 @@ export type ModelPresetSwitchResult =
 	/** Roles were written but the live model could not be switched. */
 	| { kind: "failed"; reason: string; shadowed: ModelPresetShadowedRole[] };
 
+/** What a preset reads from the session, and its one write: a selection through the session's commit point. */
 export type ModelPresetSession = Pick<
 	AgentSession,
-	"setModel" | "setThinkingLevel" | "getAvailableModels" | "scopedModels" | "modelRegistry"
+	"select" | "model" | "requestedModel" | "getAvailableModels" | "scopedModels" | "modelRegistry"
 >;
 
 function presetCandidates(session: ModelPresetSession): Model[] {
@@ -257,35 +259,36 @@ function resolveLiveDefault(
 	};
 }
 
-/** Write the preset's roles into the model hub's storage scope, clearing roles it leaves out. */
-function writePresetRoles(settings: Settings, preset: ModelPreset): void {
-	const project = cfgModelRoleStorage.get(settings) === "project";
+/**
+ * The preset's role writes in the model hub's storage scope, clearing roles it leaves out. Written by the selection's
+ * commit (or by `settingsFirst` when the live part fails in preparation), never here.
+ */
+function presetRoleWrites(settings: Settings, preset: ModelPreset): RoleWrite[] {
+	const scope = cfgModelRoleStorage.get(settings) === "project" ? "project" : "global";
 	const roles = new Set([...Object.keys(settings.getModelRoles()), ...Object.keys(preset.modelRoles)]);
-	if (project) {
-		for (const role of roles) {
-			const value = Object.hasOwn(preset.modelRoles, role) ? preset.modelRoles[role] : undefined;
-			if (value !== undefined) settings.setProjectModelRole(role, value);
+	const writes: RoleWrite[] = [];
+	for (const role of roles) {
+		const own = Object.hasOwn(preset.modelRoles, role);
+		if (scope === "project") {
+			const value = own ? preset.modelRoles[role] : undefined;
+			if (value !== undefined) writes.push({ role, value, scope });
 			else if (settings.getProjectModelRole(role) || settings.getModelRoleProvenance(role) === "runtime") {
-				settings.clearProjectModelRole(role);
+				writes.push({ role, value: undefined, scope });
 			}
+			continue;
 		}
-	} else {
-		for (const role of roles) {
-			if (Object.hasOwn(preset.modelRoles, role)) {
-				settings.setModelRole(role, preset.modelRoles[role]);
-				continue;
-			}
-			// Skip roles neither the global layer nor a runtime override owns:
-			// deleting them would dirty the save queue without changing anything.
-			if (settings.getGlobalModelRole(role) === undefined && settings.getModelRoleProvenance(role) !== "runtime") {
-				continue;
-			}
-			settings.setModelRole(role, undefined);
+		if (own) {
+			writes.push({ role, value: preset.modelRoles[role], scope });
+			continue;
 		}
+		// Skip roles neither the global layer nor a runtime override owns:
+		// deleting them would dirty the save queue without changing anything.
+		if (settings.getGlobalModelRole(role) === undefined && settings.getModelRoleProvenance(role) !== "runtime") {
+			continue;
+		}
+		writes.push({ role, value: undefined, scope });
 	}
-	if (preset.defaultThinkingLevel !== undefined) {
-		cfgDefaultThinkingLevel.set(settings, preset.defaultThinkingLevel);
-	}
+	return writes;
 }
 
 function shadowedRoles(settings: Settings, preset: ModelPreset): ModelPresetShadowedRole[] {
@@ -364,30 +367,37 @@ async function applyModelPresetLocked(
 		return { kind: "unavailable", reason: "no model with configured credentials is available" };
 	}
 
-	// The preset is a settings change first (docs/models.md, "Model presets"): its roles and default effort are written
-	// before the live switch, and stay written when that switch fails or yields to a newer selection (`failed`, "roles
-	// saved, but the model was not switched"). The live default is read from the roles written here.
-	writePresetRoles(settings, preset);
-	const shadowed = shadowedRoles(settings, preset);
-	const thinkingShadow = shadowedThinking(settings, preset);
-
-	const live = resolveLiveDefault(settings, session, candidates, preset);
-	if (typeof live === "string") return { kind: "failed", reason: live, shadowed };
+	const roles = presetRoleWrites(settings, preset);
+	const defaultEffort = preset.defaultThinkingLevel;
+	const planned = { roles, ...(defaultEffort !== undefined ? { defaultEffort } : {}) };
+	const live = resolveLiveDefault(settings.previewLayered(planned), session, candidates, preset);
+	let outcome: SelectionOutcome;
 	try {
-		// setModel re-applies the model's default or keeps the current level; the preset decides instead, in the step
-		// that publishes the model. `:inherit` means "no explicit level": leave what setModel applied.
-		const { switched } = await session.setModel(live.model, "default", {
-			persist: false,
-			effort:
-				live.thinkingLevel !== undefined && live.thinkingLevel !== ThinkingLevel.Inherit
-					? live.thinkingLevel
-					: undefined,
-		});
-		// A selection that published while this one prepared is the later choice: the session stays on it.
-		if (!switched) return { kind: "failed", reason: "a newer model selection was made during the switch", shadowed };
+		outcome = await session.select(
+			typeof live === "string"
+				? { ...planned, settingsFirst: true }
+				: {
+						...planned,
+						model: live.model,
+						effort:
+							live.thinkingLevel !== undefined && live.thinkingLevel !== ThinkingLevel.Inherit
+								? { kind: "set", level: live.thinkingLevel }
+								: { kind: "reapply", preferredDefault: live.model.thinking?.defaultLevel },
+						record: "derive",
+						recordRole: "default",
+						settingsFirst: true,
+					},
+		);
 	} catch (error) {
-		return { kind: "failed", reason: errorMessage(error), shadowed };
+		return { kind: "failed", reason: errorMessage(error), shadowed: shadowedRoles(settings, preset) };
 	}
+	const shadowed = shadowedRoles(settings, preset);
+	if (outcome.kind === "failed") return { kind: "failed", reason: errorMessage(outcome.error), shadowed };
+	if (outcome.kind !== "committed") {
+		return { kind: "failed", reason: "a newer model selection was made during the switch", shadowed };
+	}
+	if (typeof live === "string") return { kind: "failed", reason: live, shadowed };
+	const thinkingShadow = shadowedThinking(settings, preset);
 	return {
 		kind: "switched",
 		model: live.model,
