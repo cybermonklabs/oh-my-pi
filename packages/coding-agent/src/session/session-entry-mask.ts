@@ -47,7 +47,8 @@
  *   other blob reference in free content, and image data that is no blob reference, are masked.
  * - KR15: a compaction's resume record: its session id, carry-rules digest, store-mask rule identity, cut entry's id, id set's bits and
  *   reducer states whole (each state is folded from the entries as their stored lines hold them, so already masked,
- *   and compressed), and each copy it holds by the rules of the entry it copies, so a copy and its entry are stored alike.
+ *   and compressed), and each copy it holds by the rules of the entry it copies, so a copy and its entry are stored
+ *   alike. The masking a left-out record keeps in its place holds masked forms, which hold no part of any scope.
  */
 import { isBoxedPrimitive } from "node:util/types";
 import {
@@ -134,6 +135,7 @@ type PositionName =
 	| "btwImage"
 	| "resumeRecord"
 	| "resumeCarried"
+	| "resumeMaskPolicy"
 	| "resumeIds"
 	| "resumeIdFilter";
 
@@ -193,7 +195,11 @@ const POSITIONS: Readonly<Record<PositionName, Position>> = {
 				/** KR3. `summary`, `shortSummary`, `warning` and `details` are masked; KR15: its resume record. */
 				compaction: {
 					strings: ["firstKeptEntryId", "method", "providerReplayThroughEntryId"],
-					objects: { preserveData: "preserveData", resume: "resumeRecord" },
+					objects: {
+						preserveData: "preserveData",
+						resume: "resumeRecord",
+						resumeMaskPolicy: "resumeMaskPolicy",
+					},
 				},
 				/** KR3. `summary` and `details` are masked. */
 				branch_summary: { strings: ["fromId"] },
@@ -268,6 +274,8 @@ const POSITIONS: Readonly<Record<PositionName, Position>> = {
 	resumeIds: { elements: { filters: "resumeIdFilter" } },
 	/** KR15: a filter of a resume record's id set, whose bits a mask must not change. */
 	resumeIdFilter: { strings: ["bits"] },
+	/** KR15: what a compaction keeps where a write or a copy left its resume record out: masked forms alone. */
+	resumeMaskPolicy: { stringArrays: ["maskedScopes"] },
 	/** KR8, KR9: the slots of `compaction.preserveData` that replay provider state; any other slot is masked. */
 	preserveData: {
 		objects: {
