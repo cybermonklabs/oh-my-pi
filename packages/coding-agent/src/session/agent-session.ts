@@ -6278,6 +6278,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#costCapRefusal;
 	}
 
+	/**
+	 * How many warnings told the user that a record of a failed turn was not saved (the turn, the user's stop, a
+	 * retry's outcome, the continuation from it): print mode does not exit as a success after one.
+	 */
+	get unsavedRecordWarnings(): number {
+		return this.#recovery.unsavedRecordWarnings;
+	}
+
 	/** Records and announces a refused request of this session's own agent loop. */
 	reportCostCapRefusal(refusal: CostCapRefusal): void {
 		this.#costCapRefusal = refusal;
@@ -8596,30 +8604,35 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						this.#maintenance.skipPostTurnMaintenanceAssistantTimestamp = assistantMsg.timestamp;
 					}
 				}
-				await this.#recovery.onAssistantSettledSuccessfully(assistantMsg, replyOrder);
-				// Broker deployments: report this request's burn so the broker can
-				// attribute token usage per install. No-op with a local auth store.
-				this.#modelRegistry.authStorage.usage.observe({
-					provider: assistantMsg.provider,
-					model: assistantMsg.model,
-					at: assistantMsg.timestamp,
-					usage: {
-						input: assistantMsg.usage.input,
-						output: assistantMsg.usage.output,
-						cacheRead: assistantMsg.usage.cacheRead,
-						cacheWrite: assistantMsg.usage.cacheWrite,
-					},
-					costUsd: assistantMsg.usage.cost.total,
-				});
-				// Persist which account served this turn so a resumed process can
-				// re-pin it and keep the provider's account-scoped prompt cache
-				// warm (broker-mode sticky routing is process-local).
-				recordCredentialPin(
-					this.#modelRegistry.authStorage,
-					this.sessionManager,
-					this.sessionId,
-					assistantMsg.provider,
-				);
+				try {
+					await this.#recovery.onAssistantSettledSuccessfully(assistantMsg, replyOrder);
+				} finally {
+					// The reply was served whatever the end of the retry it answered did: its usage report and its
+					// credential pin run after a failure of that end too.
+					// Broker deployments: report this request's burn so the broker can
+					// attribute token usage per install. No-op with a local auth store.
+					this.#modelRegistry.authStorage.usage.observe({
+						provider: assistantMsg.provider,
+						model: assistantMsg.model,
+						at: assistantMsg.timestamp,
+						usage: {
+							input: assistantMsg.usage.input,
+							output: assistantMsg.usage.output,
+							cacheRead: assistantMsg.usage.cacheRead,
+							cacheWrite: assistantMsg.usage.cacheWrite,
+						},
+						costUsd: assistantMsg.usage.cost.total,
+					});
+					// Persist which account served this turn so a resumed process can
+					// re-pin it and keep the provider's account-scoped prompt cache
+					// warm (broker-mode sticky routing is process-local).
+					recordCredentialPin(
+						this.#modelRegistry.authStorage,
+						this.sessionManager,
+						this.sessionId,
+						assistantMsg.provider,
+					);
+				}
 			}
 			if (event.message.role === "toolResult") {
 				const { toolName, toolCallId, isError, content } = event.message;
@@ -9216,11 +9229,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		route.checkedCompaction = true;
 		if (!compactionResult.continuationScheduled && !compactionResult.automaticContinuationBlocked) return "next";
 		// Early return skips the error tail; persist the terminal 413 so the JSONL records why the goal stopped (#9235).
+		// Written as the error tail writes it: after a read of the stored branch's end, and not when a retry's end
+		// already named it as unsaved.
 		if (
 			compactionResult.automaticContinuationBlocked &&
 			(AIError.isPayloadRejection(msg) || !AIError.isContextOverflow(msg, this.model?.contextWindow ?? 0))
 		) {
-			await this.#recovery.persistTerminalEmptyErrorTurn(msg);
+			await this.#recovery.persistRunTerminalTurn(msg);
 		}
 		// Like the error tail it skips: a dead end that took the stored turn out of the live context
 		// records the drop, so a rebuild drops the turn too.
@@ -9308,8 +9323,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// the last tool result and the provider's errorMessage is lost (#6249).
 			// Idempotent and a no-op for non-empty turns. Content-less overflow
 			// rejections stay live-UI only per the auto-compaction progress guard:
-			// persisting one would replay an empty assistant turn on reload.
-			await this.#recovery.persistTerminalEmptyErrorTurn(msg);
+			// persisting one would replay an empty assistant turn on reload. Written
+			// with a retry end's check of the stored branch's end: one that cannot
+			// read it writes nothing and tells the user.
+			await this.#recovery.persistRunTerminalTurn(msg);
 		}
 		this.#recovery.releaseRetry(route.end);
 
@@ -9330,7 +9347,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 		const compactionResult = route.compactionResult;
 		if (compactionResult.automaticContinuationBlocked && AIError.isPayloadRejection(msg)) {
-			await this.#recovery.persistTerminalEmptyErrorTurn(msg);
+			await this.#recovery.persistRunTerminalTurn(msg);
 		}
 		// A dead end or a terminal timeout that took the stored turn out of the live context leaves no retry to
 		// record it: record the drop, so a rebuild drops the turn too.

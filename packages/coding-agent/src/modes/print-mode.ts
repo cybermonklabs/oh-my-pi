@@ -26,6 +26,7 @@ import { CREDENTIAL_DISABLED_NOTICE_SOURCE } from "../session/credential-disable
 import { isSilentAbort } from "../session/messages";
 import { SessionExclusiveStopError } from "../session/session-manager";
 import { attachStorageUserWarnings, writeStorageWarningToStderr } from "../session/storage-user-warnings";
+import { RETRY_NOTICE_SOURCE } from "../session/turn-recovery";
 import { flushTelemetryExport } from "../telemetry-export";
 import { parseSlashCommand, parseSubcommand } from "../slash-commands/helpers/parse";
 import type { SlashCommandRuntime } from "../slash-commands/types";
@@ -380,6 +381,15 @@ async function runPrintModeCore(
 		// In JSON mode, output all events
 		if (mode === "json") {
 			stdout.writeLine(`${stringifyDeepJson(printableEvent(event), EVENT_JSON)}\n`);
+			// A retry's end that could not save a record of the turn says so on stderr too, as text mode does: a
+			// caller that reads only the exit and stderr would take the saved transcript for whole.
+			if (event.type === "notice" && event.source === RETRY_NOTICE_SOURCE) {
+				writeStderrLine(`Warning: ${singleLine(event.message)}`);
+			}
+		} else if (event.type === "notice" && event.source === RETRY_NOTICE_SOURCE) {
+			// Text mode renders no session notices, but a run must not exit on its error while the saved transcript
+			// silently lacks that error, the user's stop or a retry's outcome; nor exit as a success then (below).
+			writeStderrLine(`Warning: ${singleLine(event.message)}`);
 		} else if (
 			event.type === "notice" &&
 			(event.source === CREDENTIAL_DISABLED_NOTICE_SOURCE ||
@@ -400,6 +410,8 @@ async function runPrintModeCore(
 			);
 		}
 	});
+	// Warnings that a record of a failed turn was not saved, given before this run: they are not its own.
+	const unsavedRecordWarningsBefore = session.unsavedRecordWarnings;
 	// Set up extensions for print mode (no UI, no command context)
 	await initializeExtensions(session, {
 		mode: mode === "json" ? "json" : "print",
@@ -743,13 +755,18 @@ async function runPrintModeCore(
 	await stderrTail;
 	// A signal's teardown owns the exit status of a run whose input it dropped (postmortem: 130/143/129).
 	const droppedFailure = droppedInput !== undefined && !signalTeardownActive();
+	// A run whose saved transcript lacks a record of a failed turn (the turn, a retry's outcome, the continuation from
+	// it) told the user so on stderr; it does not exit as a success either: a caller that reads only the exit status
+	// would take the transcript for whole, and `omp --continue` would rebuild a different conversation.
+	const unsavedRecords = session.unsavedRecordWarnings > unsavedRecordWarningsBefore && !signalTeardownActive();
 	if (
 		terminalFailure ||
 		durabilityFailure ||
 		strictMCPFailure ||
 		builtinFailed ||
 		asyncWaitExpired ||
-		droppedFailure
+		droppedFailure ||
+		unsavedRecords
 	) {
 		return 1;
 	}
