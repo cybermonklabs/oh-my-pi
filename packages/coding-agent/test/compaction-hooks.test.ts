@@ -102,7 +102,8 @@ describe.skipIf(!e2eApiKey("ANTHROPIC_API_KEY"))("Compaction hooks", () => {
 		});
 
 		const sessionManager = SessionManager.create(tempDir, tempDir);
-		const settings = Settings.isolated();
+		// Keep one recent token, so the few short turns of each case leave something to compact.
+		const settings = Settings.isolated({ compaction: { keepRecentTokens: 1 } });
 		const authStorage = await AuthStorage.create(path.join(tempDir, "testauth.db"));
 		const modelRegistry = new ModelRegistry(authStorage);
 
