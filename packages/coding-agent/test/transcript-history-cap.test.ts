@@ -714,7 +714,7 @@ describe("a running background job's card after the transcript", () => {
 		["an eval agent's job", { id: "eval-1", type: "task", agentId: "eval-agent" }],
 		["a workpool's job", { id: "pool-1", type: "task", agentId: "pool-3" }],
 	] as const) {
-		it(`reads no stored entry for ${what} that runs with no frame`, async () => {
+		it(`reads back no more stored entries for ${what} that runs with no frame than without the job`, async () => {
 			const jobs: RunningJobStub[] = [running];
 			const shown = await showSession({
 				turns: 30,
@@ -979,7 +979,7 @@ describe("a running background job's card after the transcript", () => {
 		],
 		["after the one its frames record has ended", [{ id: "job-2", type: "task", agentId: "Bg-2" }]],
 	] as const) {
-		it(`keeps a batch's card updating for the job of its second agent, reading no stored entry, ${which}`, async () => {
+		it(`keeps a batch's card updating for the job of its second agent, reading back no more stored entries than without the job, ${which}`, async () => {
 			const jobs: RunningJobStub[] = [...running];
 			const shown = await showSession({
 				turns: 30,
@@ -1133,7 +1133,7 @@ describe("a running background job's card after the transcript", () => {
 });
 
 describe("a running background job whose call is far behind the cap", () => {
-	it("keeps its old prompt out of the terminal, and reads no stored entry after an in-place update of its result", async () => {
+	it("keeps its old prompt out of the terminal, and reads back no more stored entries after an in-place update of its result", async () => {
 		const shown = await showSession({
 			turns: 2_000,
 			limit: 8,

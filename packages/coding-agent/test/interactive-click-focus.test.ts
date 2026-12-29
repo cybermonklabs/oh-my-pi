@@ -29,7 +29,7 @@ describe("inline click-to-focus geometry", () => {
 	let mode: InteractiveMode;
 	let term: ModeTerminal;
 	let eventBus: EventBus;
-	/** Whether the shell renders natively (Tern took the screen). */
+	/** Stands in for `shell.native()`, which is true once Tern took the screen; no Tern client connects here. */
 	const native = signal(false);
 	let modelRegistry: ModelRegistry;
 
@@ -504,7 +504,7 @@ describe("inline click-to-focus geometry", () => {
 		expect(chat()).toContain("Open the details now.");
 	});
 
-	it("keeps a reply that still streams, and its later text, when Tern's native view takes the screen", async () => {
+	it("keeps a reply that still streams, and its later text, when the shell turns to native rendering", async () => {
 		const { extension } = installDemoLinkExtension();
 		// Shows that the switch reached the transcript: it draws the stored reply again, in place. It rebuilds
 		// nothing, so no single line keeps the streaming reply; this fails once a switch rebuilds without it.
