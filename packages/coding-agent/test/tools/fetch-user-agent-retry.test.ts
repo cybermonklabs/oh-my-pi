@@ -1127,6 +1127,7 @@ describe("read URL refused for one user agent", () => {
 
 	it.each<{ when: string; before: RawAnswer[] }>([
 		{ when: "", before: [] },
+		{ when: ", also after an uncounted refusal saved no wall", before: [rawBare403] },
 		{ when: ", also after an earlier agent's wall was saved", before: [rawCloudflareWall] },
 	])(
 		"stops at the caller's cancel while a rate-limited refusal's body stalls, with no wait for the read$when",
@@ -1189,6 +1190,8 @@ describe("read URL refused for one user agent", () => {
 		expect(result.ok).toBe(false);
 		expect(result.status).toBe(code);
 		expect(result.content).toBe('{"message":"API rate limit exceeded"}');
+		expect(result.contentType).toBe("application/json");
+		expect(result.finalUrl).toBe(url);
 		// The refusal arrived whole: what happened to the first agent is not its cause.
 		expect(result.error).toBeUndefined();
 		expect(result.truncated).toBe(false);
