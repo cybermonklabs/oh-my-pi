@@ -1,0 +1,559 @@
+// rl.ts <tree> <acp|rpc> <off|on|zero>   (CASES=name,... picks cases; default: the short suite)
+// Drives the real `omp acp` or `omp --mode rpc` against rl-model.ts (Anthropic Messages, models a, b, c).
+//   off:  no retry.rateLimitMaxTotalDelayMs (the default);  zero: the setting written as 0;  on: the case's value.
+// Writes rows.json: per case, per turn, the answer the client got and every request the stub saw.
+import { mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import * as path from "node:path";
+import { Omp, Run, sleep, TREES } from "./lib";
+
+const [treeName, via, setting] = process.argv.slice(2);
+const tree = TREES[treeName];
+if (!tree || !["acp", "rpc"].includes(via) || !["off", "on", "zero"].includes(setting)) throw new Error("usage: rl.ts <tree> <acp|rpc> <off|on|zero>");
+const run = new Run(`rl-${treeName}-${via}-${setting}`);
+const only = (process.env.CASES ?? "").split(/[ ,]+/).filter(Boolean);
+const rows: any[] = [];
+
+interface Cfg {
+	retries?: number; // retry.maxRetries; undefined: omp's default
+	maxDelay?: number; // retry.maxDelayMs; undefined: omp's default
+	chain?: string[]; // fallback chain of stub/a
+	ttl?: number; // prompt cache lifetime (s)
+	total: number; // the setting's value when `on`
+	defaults?: boolean; // write no retry value but the chain (omp's defaults)
+}
+
+class Stub {
+	proc!: Bun.Subprocess;
+	port = 0;
+	constructor(public log: string, public toolsDump?: string) {
+		writeFileSync(log, "");
+	}
+	async start() {
+		this.proc = Bun.spawn(["bun", path.join(import.meta.dir, "rl-model.ts")], {
+			env: { PATH: process.env.PATH!, MODEL_LOG: this.log, ...(this.toolsDump ? { TOOLS_DUMP: this.toolsDump } : {}) },
+			stdout: "pipe",
+			stderr: "inherit",
+		});
+		const reader = (this.proc.stdout as ReadableStream<Uint8Array>).getReader();
+		this.port = Number(new TextDecoder().decode((await reader.read()).value).trim());
+		reader.releaseLock();
+		return this;
+	}
+	calls(): any[] {
+		return readFileSync(this.log, "utf8").split("\n").filter(Boolean).map(l => JSON.parse(l));
+	}
+	stop() {
+		this.proc.kill();
+	}
+}
+
+/** Every line of the session files under `dir` that holds `needle`. */
+function storedLines(dir: string, needle: string): string[] {
+	const out: string[] = [];
+	const walk = (d: string) => {
+		for (const name of readdirSync(d)) {
+			const full = path.join(d, name);
+			if (statSync(full).isDirectory()) walk(full);
+			else if (name.endsWith(".jsonl")) out.push(...readFileSync(full, "utf8").split("\n").filter(l => l.includes(needle)));
+		}
+	};
+	walk(dir);
+	return out;
+}
+
+function home(dir: string, port: number, cfg: Cfg, settingOf: string = setting): string {
+	const h = path.join(dir, "home");
+	const agent = path.join(h, "agent");
+	mkdirSync(agent, { recursive: true });
+	mkdirSync(path.join(h, "tmp"), { recursive: true });
+	const models = ["a", "b", "c"]
+		.map(id => `      - id: ${id}\n        name: ${id}\n        contextWindow: 200000\n        maxTokens: 1000\n        reasoning: false\n        promptCache: { short: ${cfg.ttl ?? 300} }\n        cost: { input: 5, output: 25, cacheRead: 0.5, cacheWrite: 6.25 }\n`)
+		.join("");
+	writeFileSync(path.join(agent, "models.yml"), `providers:\n  stub:\n    baseUrl: http://127.0.0.1:${port}\n    auth: none\n    api: anthropic-messages\n    models:\n${models}`);
+	const retry: string[] = [];
+	if (!cfg.defaults) {
+		if (cfg.retries !== undefined) retry.push(`  maxRetries: ${cfg.retries}`);
+		if (cfg.maxDelay !== undefined) retry.push(`  maxDelayMs: ${cfg.maxDelay}`);
+	}
+	if (settingOf === "on") retry.push(`  rateLimitMaxTotalDelayMs: ${cfg.total}`);
+	if (settingOf === "zero") retry.push("  rateLimitMaxTotalDelayMs: 0");
+	if (cfg.chain?.length) retry.push(`  fallbackChains:\n    stub/a: [${cfg.chain.map(m => `stub/${m}`).join(", ")}]`);
+	writeFileSync(path.join(agent, "config.yml"), `providers:\n  cacheWarming: streaming\n${retry.length ? `retry:\n${retry.join("\n")}\n` : ""}`);
+	return h;
+}
+
+type Answer = { kind: string; route?: string; stop?: string; code?: string | number; dataCode?: string; retryable?: boolean; httpStatus?: number; retryAtRelS?: number; message?: string; raw?: unknown };
+
+interface Client {
+	prompt(text: string, ms?: number, session?: string, settle?: boolean): Promise<Answer>;
+	cancel(session?: string): void;
+	newSession(): Promise<string>;
+	stop(): Promise<void>;
+	frames(): any[];
+}
+
+function acpAnswer(r: any): Answer {
+	if (r.error) {
+		const d = r.error.data ?? {};
+		const at = typeof d.retryAtMs === "number" ? Math.round((d.retryAtMs - Date.now()) / 100) / 10 : undefined;
+		return { kind: "error", code: r.error.code, dataCode: d.code, retryable: d.retryable, httpStatus: d.httpStatus, retryAtRelS: at, message: String(d.message ?? d.details ?? r.error.message ?? "").slice(0, 600), route: d.route, raw: { message: r.error.message, dataKeys: Object.keys(d) } };
+	}
+	return { kind: r.result?.stopReason === "cancelled" ? "cancelled" : "ok", stop: r.result?.stopReason };
+}
+
+async function acpClient(dir: string, h: string): Promise<Client> {
+	const ws = path.join(dir, "ws");
+	mkdirSync(ws, { recursive: true });
+	const omp = new Omp(tree, h, ws, ["--model", "stub/a"]);
+	await omp.init();
+	let first: string | undefined;
+	return {
+		async newSession() {
+			const id = await omp.newSession(ws);
+			first ??= id;
+			return id;
+		},
+		async prompt(text, ms = 120_000, session) {
+			return acpAnswer(await omp.prompt(session ?? first!, text, ms));
+		},
+		cancel(session) {
+			omp.cancel(session ?? first!);
+		},
+		async stop() {
+			await omp.stop();
+		},
+		frames: () => omp.lines.map(l => l.msg),
+		// for resume
+		...({ omp } as object),
+	} as Client;
+}
+
+async function rpcClient(dir: string, h: string, extraArgs: string[] = []): Promise<Client> {
+	const ws = path.join(dir, "ws");
+	mkdirSync(ws, { recursive: true });
+	const proc = Bun.spawn(["bun", path.join(tree, "packages/coding-agent/src/cli.ts"), "--mode", "rpc", "--no-extensions", "--no-skills", "--no-rules", "--no-lsp", "--model", "stub/a", ...extraArgs], {
+		cwd: ws,
+		env: { HOME: h, PATH: "/usr/local/bin:/usr/bin:/bin", TMPDIR: path.join(h, "tmp"), TERM: "dumb", PI_CODING_AGENT_DIR: path.join(h, "agent") },
+		stdin: "pipe",
+		stdout: "pipe",
+		stderr: "pipe",
+	});
+	const frames: any[] = [];
+	const waiters: [(f: any) => boolean, (f: any) => void][] = [];
+	void (async () => {
+		const dec = new TextDecoder();
+		let buf = "";
+		for await (const c of proc.stdout) {
+			buf += dec.decode(c, { stream: true });
+			for (let i = buf.indexOf("\n"); i >= 0; i = buf.indexOf("\n")) {
+				const line = buf.slice(0, i);
+				buf = buf.slice(i + 1);
+				try {
+					const f = JSON.parse(line);
+					f._t = Date.now();
+					frames.push(f);
+					for (let k = waiters.length - 1; k >= 0; k--)
+						if (waiters[k][0](f)) {
+							waiters[k][1](f);
+							waiters.splice(k, 1);
+						}
+				} catch {}
+			}
+		}
+	})();
+	let n = 0;
+	const send = (o: object) => {
+		proc.stdin.write(`${JSON.stringify(o)}\n`);
+		void proc.stdin.flush();
+	};
+	return {
+		async newSession() {
+			return "rpc";
+		},
+		async prompt(text, ms = 120_000, _session, settle) {
+			const id = `p${++n}`;
+			// With `settle`, the turn also waits for `session_settled` when `prompt_result` says the session is not
+			// done yet (a background subagent still runs), as an ACP prompt does.
+			const settled = settle
+				? new Promise<any>(res => {
+						waiters.push([x => x.type === "session_settled", res]);
+						setTimeout(() => res(undefined), ms);
+					})
+				: undefined;
+			send({ id, type: "prompt", message: text });
+			const f = await new Promise<any>(res => {
+				waiters.push([x => x.type === "prompt_result" && x.id === id, res]);
+				setTimeout(() => res(undefined), ms);
+			});
+			if (settled && f && f.sessionSettled === false) await settled;
+			if (!f) return { kind: "no answer" };
+			if (f.status === "aborted") return { kind: "cancelled", stop: "aborted" };
+			if (f.status !== "error") return { kind: "ok", stop: f.status };
+			const e = f.error ?? {};
+			return { kind: "error", dataCode: e.code, route: e.route, retryable: e.retryable, httpStatus: e.httpStatus, retryAtRelS: typeof e.retryAtMs === "number" ? Math.round((e.retryAtMs - Date.now()) / 100) / 10 : undefined, message: String(e.message ?? "").slice(0, 600), raw: { keys: Object.keys(e) } };
+		},
+		cancel() {
+			send({ id: `a${++n}`, type: "abort" });
+		},
+		async stop() {
+			proc.stdin.end();
+			const t = setTimeout(() => proc.kill("SIGKILL"), 15_000);
+			await proc.exited;
+			clearTimeout(t);
+		},
+		frames: () => frames,
+	};
+}
+
+/** The requests the stub saw from `from` to `to` (ms), relative to `from`. */
+function window(stub: Stub, from: number, to: number) {
+	return stub
+		.calls()
+		.filter(c => c.t >= from && c.t <= to)
+		.map(c => ({ dt: Math.round((c.t - from) / 100) / 10, model: c.model, warm: c.warm, status: c.status, kind: c.kind, stated: c.stated, pid: c.pid, sub: c.sub, hist: c.hist, afterTool: c.afterTool }));
+}
+
+/** Waits after each refusal in `reqs` (one session's, non-warm): the gap to its next request. */
+function waits(reqs: any[]) {
+	const real = reqs.filter(r => !r.warm);
+	const gaps: { after: string; stated: number; gapS: number }[] = [];
+	for (let i = 0; i + 1 < real.length; i++) {
+		if (real[i].status === 429 || real[i].kind === "mid-refuse") gaps.push({ after: real[i].model, stated: real[i].stated, gapS: Math.round((real[i + 1].dt - real[i].dt) * 10) / 10 });
+	}
+	return { gaps, sumS: Math.round(gaps.reduce((s, g) => s + g.gapS, 0) * 10) / 10 };
+}
+
+interface Ctx {
+	dir: string;
+	stub: Stub;
+	h: string;
+	client: Client;
+	sid: string;
+	turns: any[];
+	turn(label: string, text: string, opts?: { ms?: number; session?: string; pidOf?: string; cancelAfterMs?: number; settle?: boolean }): Promise<any>;
+}
+
+async function withCase(name: string, cfg: Cfg, body: (ctx: Ctx) => Promise<void>, opts: { toolsDump?: boolean } = {}) {
+	if (only.length && !only.includes(name)) return;
+	if (!only.length && name.startsWith("long-")) return;
+	const dir = run.sub(name);
+	const stub = await new Stub(path.join(dir, "model.jsonl"), opts.toolsDump ? path.join(dir, "tools.json") : undefined).start();
+	const h = home(dir, stub.port, cfg);
+	const client = via === "acp" ? await acpClient(dir, h) : await rpcClient(dir, h);
+	const sid = await client.newSession();
+	const turns: any[] = [];
+	const ctx: Ctx = {
+		dir,
+		stub,
+		h,
+		client,
+		sid,
+		turns,
+		async turn(label, text, o = {}) {
+			const t0 = Date.now();
+			const pending = ctx.client.prompt(text, o.ms ?? 120_000, o.session, o.settle);
+			if (o.cancelAfterMs !== undefined) {
+				await sleep(o.cancelAfterMs);
+				ctx.client.cancel(o.session);
+			}
+			const answer = await pending;
+			const t1 = Date.now();
+			await sleep(300);
+			const pid = /PID:(\w+)/.exec(text)?.[1];
+			const all = window(stub, t0, t1 + 250);
+			const mine = all.filter(r => r.pid === pid || r.warm);
+			const last = mine.filter(r => !r.warm).at(-1);
+			const row = { label, pid, tookS: Math.round((t1 - t0) / 100) / 10, answer, requests: all, waits: waits(mine.filter(r => !r.sub)), subWaits: waits(all.filter(r => r.sub)), holds: last?.hist ?? null };
+			turns.push(row);
+			console.log(`     ${name} ${label}: ${row.tookS} s, ${JSON.stringify({ ...answer, raw: undefined })} | ${all.map(r => `${r.dt}s ${r.sub ? "sub:" : ""}${r.model}${r.warm ? "(warm)" : ""} ${r.status}${r.kind !== "answer" && r.kind !== "refuse" ? ` ${r.kind}` : ""}`).join(" | ")} | waits ${JSON.stringify(row.waits)}`);
+			return row;
+		},
+	};
+	try {
+		await body(ctx);
+	} catch (e) {
+		console.log(`     ${name}: DRIVER ERROR ${String(e).slice(0, 400)}`);
+		turns.push({ driverError: String(e) });
+	} finally {
+		await ctx.client.stop().catch(() => {});
+		await sleep(500);
+		rows.push({ case: name, via, tree: treeName, setting, cfg, turns, idle: stub.calls().filter(c => c.t > Date.now() - 400).length });
+		writeFileSync(path.join(run.dir, "rows.json"), JSON.stringify(rows, null, 1));
+		stub.stop();
+	}
+}
+
+const S = (s: string) => s;
+
+// E1: no chain; a refuses twice with 3 s. The setting (5 s) fits one wait.
+await withCase("twice-nochain", { retries: 3, maxDelay: 15000, total: 5000 }, async c => {
+	await c.turn("good", S("PID:p1 hello"));
+	await c.turn("refused", S("PID:p2 RL=a:2/3"));
+	await c.turn("next", S("PID:p3 again"));
+});
+// E2: chain b, c; a refuses twice with 3 s.
+await withCase("twice-chain", { retries: 3, maxDelay: 15000, chain: ["b", "c"], total: 5000 }, async c => {
+	await c.turn("good", S("PID:p1 hello"));
+	await c.turn("refused", S("PID:p2 RL=a:2/3"));
+	await c.turn("next", S("PID:p3 again"));
+});
+// E3: chain; every model refuses with 3 s, past retry.maxDelayMs (2 s).
+await withCase("all-past-max", { retries: 3, maxDelay: 2000, chain: ["b", "c"], total: 3500 }, async c => {
+	await c.turn("good", S("PID:p1 hello"));
+	await c.turn("refused", S("PID:p2 RL=a:-1/3,b:-1/3,c:-1/3"));
+	await c.turn("next", S("PID:p3 again"));
+	await sleep(3500);
+	await c.turn("later", S("PID:p4 after the cooling"));
+});
+// E4: no chain; a refuses every time with 3 s, past retry.maxDelayMs (2 s).
+await withCase("one-past-max", { retries: 3, maxDelay: 2000, total: 3500 }, async c => {
+	await c.turn("good", S("PID:p1 hello"));
+	await c.turn("refused", S("PID:p2 RL=a:-1/3"));
+	await c.turn("next", S("PID:p3 again"));
+	await sleep(3500);
+	await c.turn("later", S("PID:p4 after the cooling"));
+});
+// E5: chain; every model refuses with 3 s, within retry.maxDelayMs; the setting fits one wait.
+await withCase("long-all-within", { retries: 1, maxDelay: 15000, chain: ["b", "c"], total: 3500 }, async c => {
+	await c.turn("good", S("PID:p1 hello"));
+	await c.turn("refused", S("PID:p2 RL=a:-1/3,b:-1/3,c:-1/3"), { ms: 600_000 });
+	await c.turn("next", S("PID:p3 again"), { ms: 600_000 });
+});
+// E6: a tool call between two refusals (3 s each); the setting (5 s) fits one wait, the count restarts after the tool call's answer.
+await withCase("tool-between", { retries: 3, maxDelay: 15000, total: 5000 }, async c => {
+	await c.turn("good", S("PID:p1 hello"));
+	await c.turn("tool", S("PID:p2 SEQ=r3,t,r3,a"));
+	await c.turn("no-tool", S("PID:p3 SEQ=r3,r3,a"));
+	await c.turn("next", S("PID:p4 again"));
+});
+// E7: a refusal in the middle of an answer (3 s); with the setting 5 s it fits, with 2 s (case mid-small) it does not.
+await withCase("mid-answer", { retries: 3, maxDelay: 15000, total: 5000 }, async c => {
+	await c.turn("good", S("PID:p1 hello"));
+	await c.turn("mid", S("PID:p2 SEQ=m3,a"));
+	await c.turn("next", S("PID:p3 again"));
+});
+await withCase("mid-small", { retries: 3, maxDelay: 15000, total: 2000 }, async c => {
+	await c.turn("good", S("PID:p1 hello"));
+	await c.turn("mid", S("PID:p2 SEQ=m3,a"));
+	await c.turn("next", S("PID:p3 again"));
+});
+// E11: the person cancels during a 14 s wait, 3 s in; then the next prompt.
+await withCase("cancel-wait", { retries: 3, maxDelay: 15000, total: 30000 }, async c => {
+	await c.turn("good", S("PID:p1 hello"));
+	await c.turn("cancelled", S("PID:p2 RL=a:1/14"), { cancelAfterMs: 3000 });
+	await sleep(1000);
+	await c.turn("next", S("PID:p3 RL=a:1/3"));
+	await c.turn("after", S("PID:p4 again"));
+});
+// E12: both limits. (a) retry.maxDelayMs 2 s is the smaller; (b) the setting 5 s is the smaller.
+await withCase("both-max-smaller", { retries: 3, maxDelay: 2000, total: 10000 }, async c => {
+	await c.turn("good", S("PID:p1 hello"));
+	await c.turn("refused", S("PID:p2 RL=a:1/3"));
+	await sleep(3500);
+	await c.turn("next", S("PID:p3 again"));
+});
+await withCase("both-total-smaller", { retries: 3, maxDelay: 15000, total: 5000 }, async c => {
+	await c.turn("good", S("PID:p1 hello"));
+	await c.turn("refused", S("PID:p2 RL=a:3/3"));
+	await c.turn("next", S("PID:p3 again"));
+});
+// E10: two sessions in one program share one cooling model (a cools 14 s); chain b, c. ACP only.
+if (via === "acp")
+	await withCase("two-sessions", { retries: 3, maxDelay: 15000, chain: ["b", "c"], total: 5000 }, async c => {
+		const s1 = c.sid;
+		const s2 = await c.client.newSession();
+		await c.turn("good-1", S("PID:p1 hello"));
+		await c.turn("good-2", S("PID:q1 hello"), { session: s2 });
+		const one = c.turn("cool-1", S("PID:p2 COOL=a:14#k1"), { ms: 120_000, session: s1 });
+		// 1.5 s, not 1 s: the stub states the cooldown's remainder rounded up, so a gap near 1 s states 13 or 14 s
+		// by chance (seen 2026-12-28: line 13 s, port 14 s).
+		await sleep(1500);
+		const two = c.turn("cool-2", S("PID:q2 second session"), { ms: 120_000, session: s2 });
+		await Promise.all([one, two]);
+		await c.turn("next-1", S("PID:p3 again"), { session: s1 });
+		await c.turn("next-2", S("PID:q3 again"), { session: s2 });
+	});
+// E8: the session is resumed in a new program while its model cools (a cools 14 s); no chain.
+if (via === "acp")
+	await withCase("resume-cooling", { retries: 3, maxDelay: 15000, total: 5000 }, async c => {
+		await c.turn("good", S("PID:p1 hello"));
+		const t0 = Date.now();
+		await c.turn("cooling", S("PID:p2 COOL=a:14#k1"), { ms: 120_000 });
+		await c.client.stop();
+		const ws = path.join(c.dir, "ws");
+		const omp2 = new Omp(tree, c.h, ws, ["--model", "stub/a"]);
+		await omp2.init();
+		const id = c.sid;
+		const resumed = await omp2.call("session/resume", { sessionId: id, cwd: ws, mcpServers: [] });
+		console.log(`     resume-cooling: resumed ${id} after ${((Date.now() - t0) / 1000).toFixed(1)} s: ${JSON.stringify(resumed.error ?? "ok")}`);
+		c.client = {
+			newSession: async () => id,
+			prompt: async (text, ms = 120_000) => acpAnswer(await omp2.prompt(id, text, ms)),
+			cancel: () => omp2.cancel(id),
+			stop: () => omp2.stop(),
+			frames: () => omp2.lines.map(l => l.msg),
+		};
+		await c.turn("resumed-cooling", S("PID:p3 after the resume"), { ms: 120_000 });
+		const left = 14_000 - (Date.now() - t0) + 1000;
+		if (left > 0) await sleep(left);
+		await c.turn("after-cooling", S("PID:p4 once it served again"));
+	});
+// E9: a subagent whose requests are refused twice with 3 s (the task tool's assignment carries the plan).
+await withCase(
+	"subagent",
+	{ retries: 3, maxDelay: 15000, total: 5000 },
+	async c => {
+		await c.turn("good", S("PID:p1 hello"));
+		await c.turn("sub", S(`PID:p2 SUB=s1 SUBRL=a:2/3 ${process.env.SUBARGS ? `SUBARGS=${process.env.SUBARGS}` : ""}`), { ms: 300_000, settle: true });
+		await c.turn("next", S("PID:p3 again"));
+	},
+	{ toolsDump: true },
+);
+// E9b: the same, but the subagent's stated wait (3 s) is past retry.maxDelayMs (2 s), so the session, not the
+// transport, gets the 429 also with the setting off.
+await withCase(
+	"subagent-past-max",
+	{ retries: 3, maxDelay: 2000, total: 5000 },
+	async c => {
+		await c.turn("good", S("PID:p1 hello"));
+		await c.turn("sub", S("PID:p2 SUB=s1 SUBRL=a:1/3"), { ms: 300_000, settle: true });
+		await c.turn("next", S("PID:p3 again"));
+	},
+);
+// E9c: the subagent is refused once with 14 s, more than the setting (5 s); the parent itself is never refused.
+await withCase(
+	"subagent-long-cool",
+	{ retries: 3, maxDelay: 15000, total: 5000 },
+	async c => {
+		await c.turn("good", S("PID:p1 hello"));
+		await c.turn("sub", S("PID:p2 SUB=s1 SUBRL=a:1/14"), { ms: 300_000, settle: true });
+		await c.turn("next", S("PID:p3 again"), { ms: 120_000 });
+		await sleep(15_000);
+		await c.turn("later", S("PID:p4 once a serves again"));
+	},
+);
+// E9d: the subagent is refused once with 14 s, past retry.maxDelayMs (2 s); the parent itself is never refused.
+// On the line this shows whether another session's cooldown can end the parent's turn today.
+await withCase(
+	"subagent-cool-past-max",
+	{ retries: 3, maxDelay: 2000, total: 5000 },
+	async c => {
+		await c.turn("good", S("PID:p1 hello"));
+		await c.turn("sub", S("PID:p2 SUB=s1 SUBRL=a:1/14"), { ms: 300_000, settle: true });
+		await c.turn("next", S("PID:p3 again"), { ms: 120_000 });
+		await sleep(15_000);
+		await c.turn("later", S("PID:p4 once a serves again"));
+	},
+);
+// The cache warm-up during a 14 s wait (prompt cache 20 s, so a warm-up is due 10 s after the last answer).
+await withCase("warm-during-wait", { retries: 3, maxDelay: 15000, total: 30000, ttl: 20 }, async c => {
+	await c.turn("good", S("PID:p1 hello"));
+	await c.turn("refused", S("PID:p2 RL=a:1/14"), { ms: 120_000 });
+	await c.turn("next", S("PID:p3 again"));
+});
+
+// ---- 334bd0c8de76 (second rate-limit round), only by name ----
+// R1: retryAtMs when attempts and the setting end together: one retry; a refuses twice with 3 s; the setting 5 s.
+await withCase("end-both", { retries: 1, maxDelay: 15000, total: 5000 }, async c => {
+	await c.turn("good", S("PID:p1 hello"));
+	await c.turn("refused", S("PID:p2 RL=a:2/3"));
+	await sleep(3500);
+	await c.turn("next", S("PID:p3 again"));
+});
+// R2: attempts end and the wait would still fit the setting (30 s): no setting end, so no retryAtMs is promised.
+await withCase("end-attempts", { retries: 1, maxDelay: 15000, total: 30000 }, async c => {
+	await c.turn("good", S("PID:p1 hello"));
+	await c.turn("refused", S("PID:p2 RL=a:2/3"));
+	await sleep(3500);
+	await c.turn("next", S("PID:p3 again"));
+});
+// R3: a session file of an earlier version holds a cooldown. Program 1 (tree WRITER, default "parent"; setting
+// WRITER_SETTING, default off; retry.maxDelayMs 2 s) is refused once with 14 s: the session records the cooldown
+// and ends. Program 2 (the tree under test; retry.maxDelayMs 15 s; the setting 5 s when on) resumes the session.
+if (via === "acp")
+	await withCase("old-file-cool", { retries: 3, maxDelay: 15000, total: 5000 }, async c => {
+		await c.client.stop();
+		const ws = path.join(c.dir, "ws");
+		const writerName = process.env.WRITER ?? "parent";
+		const writerTree = TREES[writerName];
+		if (!writerTree) throw new Error(`no tree ${writerName}`);
+		home(c.dir, c.stub.port, { retries: 3, maxDelay: 2000, total: 5000 }, process.env.WRITER_SETTING ?? "off");
+		const omp1 = new Omp(writerTree, c.h, ws, ["--model", "stub/a"]);
+		await omp1.init();
+		const id = await omp1.newSession(ws);
+		c.client = {
+			newSession: async () => id,
+			prompt: async (text, ms = 120_000) => acpAnswer(await omp1.prompt(id, text, ms)),
+			cancel: () => omp1.cancel(id),
+			stop: () => omp1.stop(),
+			frames: () => omp1.lines.map(l => l.msg),
+		};
+		await c.turn("writer-good", S("PID:p1 hello"));
+		const t0 = Date.now();
+		await c.turn("writer-refused", S("PID:p2 RL=a:1/14"));
+		await omp1.stop();
+		const stored = storedLines(path.join(c.h, "agent"), "cooldown");
+		console.log(`     old-file-cool: written by ${writerName} (${process.env.WRITER_SETTING ?? "off"}): ${stored.join(" ").slice(0, 600)}`);
+		home(c.dir, c.stub.port, { retries: 3, maxDelay: 15000, total: 5000 });
+		const omp2 = new Omp(tree, c.h, ws, ["--model", "stub/a"]);
+		await omp2.init();
+		const resumed = await omp2.call("session/resume", { sessionId: id, cwd: ws, mcpServers: [] });
+		console.log(`     old-file-cool: resumed ${id} after ${((Date.now() - t0) / 1000).toFixed(1)} s: ${JSON.stringify(resumed.error ?? "ok")}`);
+		c.client = {
+			newSession: async () => id,
+			prompt: async (text, ms = 120_000) => acpAnswer(await omp2.prompt(id, text, ms)),
+			cancel: () => omp2.cancel(id),
+			stop: () => omp2.stop(),
+			frames: () => omp2.lines.map(l => l.msg),
+		};
+		await c.turn("resumed", S("PID:p3 after the resume"), { ms: 120_000 });
+		const left = 14_000 - (Date.now() - t0) + 1000;
+		if (left > 0) await sleep(left);
+		await c.turn("after-cooling", S("PID:p4 once a serves again"));
+	});
+// R4: two sessions of one program with different settings: session B (the program's settings: retry.maxDelayMs
+// 2 s, no setting) is refused once with 14 s and records the cooldown; session A, whose project directory sets
+// retry.maxDelayMs 15 s and, when on, the setting 5 s, then asks the cooling model.
+if (via === "acp")
+	await withCase("two-cwd", { retries: 3, maxDelay: 2000, total: 5000 }, async c => {
+		const wsA = path.join(c.dir, "wsA");
+		const wsB = path.join(c.dir, "wsB");
+		mkdirSync(path.join(wsA, ".omp"), { recursive: true });
+		mkdirSync(wsB, { recursive: true });
+		writeFileSync(path.join(wsA, ".omp", "config.yml"), `retry:\n  maxDelayMs: 15000\n${setting === "on" ? "  rateLimitMaxTotalDelayMs: 5000\n" : ""}`);
+		const omp = (c.client as any).omp as Omp;
+		const a = await omp.newSession(wsA);
+		const b = await omp.newSession(wsB);
+		await c.turn("a-good", S("PID:p1 hello"), { session: a });
+		await c.turn("b-good", S("PID:q1 hello"), { session: b });
+		const t0 = Date.now();
+		await c.turn("b-refused", S("PID:q2 RL=a:1/14"), { session: b });
+		await c.turn("a-asks", S("PID:p2 while a cools"), { ms: 120_000, session: a });
+		const left = 14_000 - (Date.now() - t0) + 1000;
+		if (left > 0) await sleep(left);
+		await c.turn("a-later", S("PID:p3 once a serves again"), { session: a });
+		await c.turn("b-later", S("PID:q3 once a serves again"), { session: b });
+	});
+
+// Long cases, only by name.
+// INFRA-481: omp's default retry values, chain b, c; a and b refuse every time with a short stated wait (1 s).
+await withCase("long-481-chain", { defaults: true, chain: ["b", "c"], total: 310000 }, async c => {
+	await c.turn("good", S("PID:p1 hello"));
+	await c.turn("refused", S("PID:p2 RL=a:-1/1,b:-1/1"), { ms: 3_000_000 });
+});
+await withCase("long-481-none", { defaults: true, total: 310000 }, async c => {
+	await c.turn("good", S("PID:p1 hello"));
+	await c.turn("refused", S("PID:p2 RL=a:-1/1"), { ms: 3_000_000 });
+});
+// The acceptance scenario at true scale: a refuses twice with 301 s; chain b, c; retry.maxRetries 3,
+// retry.maxDelayMs 310,000, the setting 310,000; prompt cache 300 s (a warm-up is due at 270 s).
+await withCase("long-301", { retries: 3, maxDelay: 310000, chain: ["b", "c"], total: 310000, ttl: 300 }, async c => {
+	await c.turn("good", S("PID:p1 hello"));
+	await c.turn("refused", S("PID:p2 RL=a:2/301"), { ms: 700_000 });
+	await c.turn("next", S("PID:p3 again"));
+});
+
+const bad = rows.filter(r => r.turns.some((t: any) => t.driverError || t.answer?.kind === "no answer")).map(r => r.case);
+run.check(rows.length > 0, "at least one case ran", rows.map(r => r.case));
+run.check(bad.length === 0, "every turn got an answer frame (no driver error, no timeout)", bad);
+run.end(`rl on ${treeName} (${via}, setting ${setting})`);

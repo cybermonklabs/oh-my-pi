@@ -1,0 +1,103 @@
+name: omp repairs tester, rate limit
+
+# Scratch branch infra-8609/omp-repairs-tester only (INFRA-8609, tester OmpRepairsTester). Real omp (acp and rpc)
+# against test servers: 334bd0c8de76 (port) against its parent 45fb4a2578b2 (parent). Gates nothing; the branch is
+# deleted at the end.
+on:
+  push:
+    branches: [infra-8609/omp-repairs-tester]
+    paths:
+      - .github/workflows/ort-rate-limit.yml
+      - .github/ort/rl*
+      - .github/ort/slow*
+      - .github/ort/lib.ts
+
+permissions:
+  contents: read
+  actions: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  GH_TOKEN: ${{ github.token }}
+  TREE_PARENT: ${{ github.workspace }}/parent
+  TREE_PORT: ${{ github.workspace }}/port
+  RUNS: ${{ github.workspace }}/runs
+
+jobs:
+  rl:
+    name: ${{ matrix.suite }} on ${{ matrix.tree }}
+    strategy:
+      fail-fast: false
+      matrix:
+        tree: [parent, port]
+        suite: [off-acp, off-rpc, on-acp, on-rpc, slow-on, slow-off]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: tool
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: parent
+          ref: 45fb4a2578b201e2f55cf46f13d737739be9df9f
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: port
+          ref: 334bd0c8de76cf0ce74b22ed72c5c30b0ae8a1ed
+          persist-credentials: false
+      # The addon that a run of sami-checks.yml built at 8938a50b2cf5: neither commit changes the addon's code.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: sc-natives
+          run-id: "52408205399"
+          github-token: ${{ github.token }}
+          path: ${{ github.workspace }}/parent/packages/natives/native
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: sc-natives
+          run-id: "52408205399"
+          github-token: ${{ github.token }}
+          path: ${{ github.workspace }}/port/packages/natives/native
+      - name: bun and packages
+        run: |
+          bash tool/.github/ort/setup.sh "$TREE_PARENT" "$TREE_PORT"
+          sudo ln -sf "$HOME/.bun/bin/bun" /usr/local/bin/bun
+          mkdir -p "$RUNS"
+      - name: rate-limit cases (${{ matrix.suite }})
+        if: ${{ !startsWith(matrix.suite, 'slow') }}
+        working-directory: tool/.github/ort
+        run: |
+          via=${{ matrix.suite }}; setting=${via%%-*}; via=${via#*-}
+          bun rl.ts ${{ matrix.tree }} "$via" "$setting" 2>&1 | tee "$RUNS/rl-${{ matrix.tree }}-$via-$setting.log" || true
+          if [ "$via" = acp ] && [ "$setting" = on ]; then
+            # A session file that 45fb4a2578b2 wrote with the setting on (its cause text "rate-limit: 429 ...").
+            WRITER_SETTING=on CASES=old-file-cool bun rl.ts ${{ matrix.tree }} acp on 2>&1 | tee "$RUNS/rl-${{ matrix.tree }}-acp-on-writer-on.log" || true
+          fi
+      - name: slow lane (${{ matrix.suite }})
+        if: ${{ startsWith(matrix.suite, 'slow') }}
+        working-directory: tool/.github/ort
+        run: |
+          d=$(mktemp -d)
+          openssl req -x509 -newkey rsa:2048 -nodes -keyout "$d/ca.key" -out "$d/ca.pem" -days 2 -subj "/CN=ort test CA" 2> /dev/null
+          openssl req -newkey rsa:2048 -nodes -keyout "$d/leaf.key" -out "$d/leaf.csr" -subj "/CN=api.anthropic.com" 2> /dev/null
+          printf 'subjectAltName=DNS:api.anthropic.com\nextendedKeyUsage=serverAuth\n' > "$d/ext"
+          openssl x509 -req -in "$d/leaf.csr" -CA "$d/ca.pem" -CAkey "$d/ca.key" -CAcreateserial -out "$d/leaf.pem" -days 2 -extfile "$d/ext" 2> /dev/null
+          sudo sysctl -w net.ipv4.ip_unprivileged_port_start=0
+          echo "127.0.0.1 api.anthropic.com" | sudo tee -a /etc/hosts
+          export CA="$d/ca.pem" CERT="$d/leaf.pem" KEY="$d/leaf.key" NODE_EXTRA_CA_CERTS="$d/ca.pem"
+          bun slow.ts ${{ matrix.tree }} ${{ matrix.suite == 'slow-on' && 'on' || 'off' }} 2>&1 | tee "$RUNS/slow-${{ matrix.tree }}-${{ matrix.suite }}.log" || true
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ always() }}
+        with:
+          name: ort-rl-${{ matrix.suite }}-${{ matrix.tree }}
+          path: |
+            ${{ github.workspace }}/runs/**/rows.json
+            ${{ github.workspace }}/runs/**/model.jsonl
+            ${{ github.workspace }}/runs/*.log
+          retention-days: 14
