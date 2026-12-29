@@ -1256,6 +1256,30 @@ export class TurnRecovery {
 		return cfgRetryRateLimitReturnHoldMs.get(this.#host.settings) > 0 ? hold.untilMs : undefined;
 	}
 
+	/**
+	 * Whether a route that took a return hold in this conversation could serve in place of `serving`, whose reply
+	 * `failed`. The hold may be what kept the session on `serving`, and may have ended during that request. A cooling
+	 * route does not count: a turn that would end without the hold must not wait for one.
+	 */
+	#returnHoldLeavesRoute(serving: Model, failed: AssistantMessage): boolean {
+		const requested = this.#host.requestedModel();
+		if (!requested || this.#returnHolds.size === 0) return false;
+		if (!(cfgRetryRateLimitReturnHoldMs.get(this.#host.settings) > 0)) return false;
+		const sessionId = this.#host.sessionManager.getSessionId();
+		const servingRoute = formatModelStringWithRouting(serving);
+		const router = this.#host.modelRouter();
+		const request = this.routeRequest(requested, failed);
+		return [...request.candidates].some(candidate => {
+			const route = formatModelStringWithRouting(candidate.model);
+			return (
+				route !== servingRoute &&
+				this.#returnHolds.get(route)?.sessionId === sessionId &&
+				router.cooldownOf(candidate) === undefined &&
+				request.excludes?.(candidate) !== true
+			);
+		});
+	}
+
 	/** Closes a failed retry saga when no compaction continuation took ownership. */
 	async onErrorSettledWithoutRetry(message: AssistantMessage, compaction: RecoveryCompactionResult): Promise<void> {
 		if (message.stopReason !== "error" || this.#retryAttempt === 0 || compaction.continuationScheduled) return;
@@ -3073,7 +3097,7 @@ export class TurnRecovery {
 	 * the requested model it left until the next walk, a same-provider Anthropic model while the signer of
 	 * the replayed thinking is retried, or a model that would forfeit a live refusal credit). With
 	 * `retry.usageAwareFallback` on, a candidate whose usage is spent does not
-	 * serve (`admits`). A route in its return hold serves only when no candidate after it can (`defers`).
+	 * serve (`admits`). A route in its return hold serves only when no other candidate can (`defers`).
 	 * The agent's route hook, the side requests and the record site all ask this one
 	 * request, so the route the record site counts on is the route the next run takes.
 	 */
@@ -3971,8 +3995,8 @@ export class TurnRecovery {
 	 * errors are not model faults), context overflow (compaction's job),
 	 * classifier refusals (chain consult is handled on the retryable path with
 	 * `pinFallback`), and turns that already emitted replay-unsafe output. A fallback
-	 * that serves only because the requested model is in its return hold needs no
-	 * chain of its own: that model can take the turn.
+	 * a return hold kept serving needs no chain of its own
+	 * (`#returnHoldLeavesRoute`).
 	 */
 	isHardErrorFallbackEligible(message: AssistantMessage): boolean {
 		if (message.stopReason !== "error") return false;
@@ -3999,17 +4023,7 @@ export class TurnRecovery {
 			return false;
 		}
 		if (this.#hasReplayUnsafeOutput(message)) return false;
-		// A return hold is what keeps the session on this fallback: the held model may take the turn over.
-		const requested = this.#host.requestedModel();
-		if (requested) {
-			const requestedRoute = formatModelStringWithRouting(requested);
-			if (
-				requestedRoute !== formatModelStringWithRouting(model) &&
-				this.#returnHeldUntil(requestedRoute) !== undefined
-			) {
-				return true;
-			}
-		}
+		if (this.#returnHoldLeavesRoute(model, message)) return true;
 		const currentSelector = formatRetryFallbackSelector(model, this.#host.thinkingLevel());
 		return this.retryFallbackChainKeys(currentSelector).some(
 			role => this.findRetryFallbackCandidates(role, currentSelector).length > 0,

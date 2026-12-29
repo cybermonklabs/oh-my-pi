@@ -25,6 +25,7 @@ import { clockAt, turn } from "./helpers/model-route-rows";
 
 const PRIMARY = "claude-opus-5-5";
 const FALLBACK = "claude-fable-5-2";
+const LAST = "claude-sonnet-5-5";
 const HOLD_MS = 60_000;
 const TURN_MS = 45_000;
 const HOUR_MS = 60 * 60_000;
@@ -157,8 +158,12 @@ describe("retry.rateLimitReturnHoldMs", () => {
 		setSystemTime();
 	});
 
-	/** A session on the primary with one fallback. `answer` gets a request's model, its number on that model, and the time. */
-	function start(holdMs: number | undefined, answer: (id: string, attempt: number, elapsedMs: number) => Reply) {
+	/** A session on the primary with one fallback, or with `chain`. `answer` gets a request's model, its number on that model, and the time. */
+	function start(
+		holdMs: number | undefined,
+		answer: (id: string, attempt: number, elapsedMs: number) => Reply,
+		chain = [FALLBACK],
+	) {
 		const startedAt = Date.now();
 		clockAt(startedAt);
 		mockSchedulerWaitWithClock();
@@ -194,7 +199,7 @@ describe("retry.rateLimitReturnHoldMs", () => {
 				"retry.baseDelayMs": 1,
 				"retry.rateLimitWalksChain": true,
 				...(holdMs === undefined ? {} : { "retry.rateLimitReturnHoldMs": holdMs }),
-				"retry.fallbackChains": { [`anthropic/${PRIMARY}`]: [`anthropic/${FALLBACK}`] },
+				"retry.fallbackChains": { [`anthropic/${PRIMARY}`]: chain.map(id => `anthropic/${id}`) },
 			}),
 			modelRegistry,
 		});
@@ -261,16 +266,54 @@ describe("retry.rateLimitReturnHoldMs", () => {
 		expect(Date.now() - startedAt).toBeLessThan(HOLD_MS);
 	});
 
-	it("a held primary takes the turn over when its fallback fails for good", async () => {
+	it.each([
+		{ label: "during the hold", requestMs: 0 },
+		{ label: "in a request that outlasts the hold", requestMs: 20_000 },
+	])("the primary takes the turn over when its fallback fails for good $label", async ({ requestMs }) => {
 		const { live, requests } = start(HOLD_MS, (id, attempt) => {
 			if (id === PRIMARY) return attempt === 1 ? "refuse" : "done";
-			return attempt === 1 ? "work" : "reject";
+			if (attempt === 1) return "work";
+			clockAt(Date.now() + requestMs);
+			return "reject";
 		});
 
 		await turn(live, "Work until the fallback cannot go on");
 
 		expect(requests.map(request => request.model)).toEqual([PRIMARY, FALLBACK, FALLBACK, PRIMARY]);
 		expect(requests.at(-1)!.reply).toBe("done");
+	});
+
+	it("a held model in the middle of the chain takes the turn over while the primary cools", async () => {
+		const { live, requests } = start(
+			HOLD_MS,
+			(id, attempt) => {
+				if (id === PRIMARY) return "reject";
+				if (id === FALLBACK) return attempt === 1 ? "refuse" : "done";
+				return attempt === 1 ? "done" : "reject";
+			},
+			[FALLBACK, LAST],
+		);
+		await turn(live, "The last model answers");
+		clockAt(Date.now() + 2 * STATED_WAIT_MS);
+
+		await turn(live, "The last model cannot go on");
+
+		expect(requests.map(request => request.model)).toEqual([PRIMARY, FALLBACK, LAST, LAST, FALLBACK]);
+	});
+
+	it("a turn both models reject ends at once, whatever hold ran before", async () => {
+		const { live, requests } = start(HOLD_MS, (id, attempt) => {
+			if (attempt > 1) return "reject";
+			return id === PRIMARY ? "refuse" : "done";
+		});
+		await turn(live, "Refused once");
+		clockAt(Date.now() + 2 * HOLD_MS);
+		const before = Date.now();
+
+		await turn(live, "Rejected by both");
+
+		expect(requests.map(request => request.model)).toEqual([PRIMARY, FALLBACK, PRIMARY, FALLBACK]);
+		expect(Date.now() - before).toBeLessThan(HOLD_MS);
 	});
 
 	it.each([
@@ -280,7 +323,7 @@ describe("retry.rateLimitReturnHoldMs", () => {
 			label: "the setting goes back to 0",
 			end: (live: AgentSession) => cfgRetryRateLimitReturnHoldMs.set(live.settings, 0),
 		},
-	])("a hold ends when $label", async ({ end }) => {
+	])("a hold counts no longer when $label", async ({ end }) => {
 		const { live, requests } = start(HOLD_MS, (id, attempt) => (id === PRIMARY && attempt === 1 ? "refuse" : "done"));
 		await turn(live, "Refused once");
 		clockAt(Date.now() + 2 * STATED_WAIT_MS);
