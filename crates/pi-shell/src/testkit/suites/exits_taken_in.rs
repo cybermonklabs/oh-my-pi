@@ -585,9 +585,12 @@ fn kill_of_a_job_pid_takes_in_the_exits_first() {
 // `2>/dev/null`, and `jobs` listed the job after the trap's output. bash
 // runs a trap between commands (5.3.20 with `/bin/sh -c 'exit 7'` for the
 // held program: `chld` on stderr). The trap runs once the builtin's
-// command is over, before the next command. In bash mode the foreground
-// `/x/quiet` runs the trap once first; zsh runs it for background jobs
-// only.
+// command is over, before the next command. In bash mode the trap the
+// foreground `/x/quiet` owes first takes in the held job, which ended while
+// `/x/quiet` ran, so both runs come before the builtin, as bash 5.3 runs
+// them when its held program has ended by then (`/bin/sleep 0.2` in
+// `/x/quiet`'s place: `chld`, `chld`, then `jobs`'s `[1]+  Exit 7`, in 5 of
+// 5 runs); zsh runs it for background jobs only.
 #[test]
 fn a_trap_waits_until_the_builtin_that_took_the_exit_in_is_done() {
 	let kill = "/x/held & p=$!; /x/quiet; kill -0 $p 2>/dev/null; echo \"k=$?\"";
@@ -600,7 +603,7 @@ fn a_trap_waits_until_the_builtin_that_took_the_exit_in_is_done() {
 	let world = World::new();
 	let (out, err, _) =
 		run(&world, "trap 'echo chld' CHLD; /x/held & p=$!; /x/quiet; jobs; echo end", false);
-	assert_eq!(out, "chld\n[1]+  Exit 7                     /x/held\nchld\nend\n");
+	assert_eq!(out, "chld\nchld\n[1]+  Exit 7                     /x/held\nend\n");
 	assert_eq!(err, "");
 }
 

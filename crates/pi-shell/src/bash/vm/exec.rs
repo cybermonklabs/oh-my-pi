@@ -134,6 +134,22 @@ pub fn run_slice(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, slice: u32, op
 				})
 			});
 			if let Some(sig) = pending {
+				// bash reaps every child that ended before it runs the `CHLD`
+				// trap (`waitchld`, then `queue_sigchld_trap`); one that ends
+				// while the trap runs owes its run as `super::owe_chld` says.
+				// This shell learns of an exit as the vproc waiting for it polls:
+				// before the first run owed, every other vproc gets its turn and
+				// takes in the exits already there (`Kernel::ask_chld`). Without
+				// it, a trap whose output waits for a writer thread (every pipe on
+				// macOS) saw the rest of a killed pipeline reaped while it ran.
+				if sig == crate::bash::signal::Signal::Chld
+					&& vp.mode.dialect() == Dialect::Bash
+					&& !k.chld_taken.contains(&vp.vpid)
+				{
+					k.ask_chld(vp.vpid);
+					let at = k.ctl.wakes();
+					return park(k, cx, vp, WaitKey::Signal, at);
+				}
 				vp.pending_traps = vp.pending_traps.without(sig);
 				// One run per finished child (bash `run_sigchld_trap`): the next
 				// waits until this one is done. zsh's run is its job's.
@@ -141,6 +157,9 @@ pub fn run_slice(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, slice: u32, op
 					vp.jobs.chld = vp.jobs.chld.saturating_sub(1);
 					if vp.jobs.chld > 0 {
 						vp.pending_traps = vp.pending_traps.with(sig);
+					} else if !k.chld_taken.is_empty() {
+						// The last run owed starts: the next one asks again.
+						k.chld_taken.retain(|&v| v != vp.vpid);
 					}
 					if let Some(z) = vp.zsh.as_mut() {
 						z.chld_own = z.chld_jobs.pop_front();
@@ -302,6 +321,9 @@ pub fn run_slice(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, slice: u32, op
 		let fresh = vp.frames[fi].scratch.is_none();
 		if fresh && starts {
 			note_command(vp, unit, op);
+			if vp.trap_frames != 0 && unit.mode.dialect() == Dialect::Zsh {
+				super::trap_goes_on(vp);
+			}
 		}
 		// bash's DEBUG trap: before a simple command, `[[ ]]`, `(( ))`, each
 		// arith-for expression, a `case` or `select` command and each `for`
@@ -1293,13 +1315,17 @@ fn park(k: &mut Kernel, cx: &mut Cx<'_>, vp: &mut Vproc, key: WaitKey, at: u64) 
 	if vp.blocked.as_ref().is_none_or(|b| b.key != key) {
 		k.emit(cx, (vp.vpid, vp.mode), vp.runs.front(), EventData::Blocked { key: &key });
 	}
+	vp.held_write = matches!(key, WaitKey::Write { .. });
 	vp.blocked = Some(super::proc::Blocked { key, at });
 }
 
 /// Clear the park of `vp` (emitting `Unblocked`). After every op: the
-/// common case, a vproc that was not parked, is one inlined test.
+/// common case, a vproc that was not parked, is one inlined test. Its
+/// held write ([`Vproc::held_write`]) has gone on, also when a wake cleared
+/// `blocked` first.
 #[inline]
 fn unblock(k: &mut Kernel, cx: &mut Cx<'_>, vp: &mut Vproc) {
+	vp.held_write = false;
 	if vp.blocked.is_some() {
 		unpark(k, cx, vp);
 	}
@@ -2342,8 +2368,20 @@ pub fn pop_frame(root: &mut Root, store: &mut dyn StateStore, vp: &mut Vproc) {
 	let Some(mut f) = vp.frames.pop() else {
 		return;
 	};
-	if matches!(f.kind, FrameKind::Script { what: ScriptKind::Trap { .. }, .. }) {
+	if let FrameKind::Script { what: ScriptKind::Trap { key, chld_deferred, .. }, .. } = f.kind {
 		vp.trap_frames = vp.trap_frames.saturating_sub(1);
+		// The runs a `CHLD` trap still owed for children that ended while it
+		// ran ([`super::owe_chld`]) are due now it is over.
+		if chld_deferred > 0 {
+			vp.jobs.chld += u32::from(chld_deferred);
+			vp.pending_traps = vp.pending_traps.with(crate::bash::signal::Signal::Chld);
+		}
+		let chld = crate::bash::store::TrapKey::Signal(crate::bash::signal::Signal::Chld);
+		if key == chld
+			&& let Some(rare) = vp.rare.as_deref_mut()
+		{
+			rare.chld_unreaped.clear();
+		}
 	}
 	if let Some(sc) = f.scratch.take() {
 		drop_scratch(root, store, vp, sc);
@@ -8305,6 +8343,7 @@ fn push_trap(
 		exit: false,
 		returned: false,
 		frozen,
+		chld_deferred: 0,
 		outside_functions: false,
 	});
 	if let Some(saved) = restore {

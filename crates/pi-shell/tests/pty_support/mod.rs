@@ -1295,7 +1295,7 @@ fn running_itself(pid: i32, out: &mut Vec<(i32, String, String)>) -> bool {
 /// The children of `pid`: each of its threads' `children` file, or, where
 /// `/proc` has none, a scan of every process's parent.
 #[cfg(target_os = "linux")]
-fn children(pid: i32) -> Vec<i32> {
+pub fn children(pid: i32) -> Vec<i32> {
 	let Ok(tasks) = fs::read_dir(format!("/proc/{pid}/task")) else {
 		return Vec::new();
 	};
@@ -1337,12 +1337,146 @@ fn proc_stat(pid: i32) -> Option<(Proc, i32)> {
 	Some((Proc { pgid, stopped: *state == "T", comm: stat[open + 1..close].to_owned() }, parent))
 }
 
+/// A watch for the exit of a process that runs now, made while it runs:
+/// once [`Self::exited`] says so, the process is a zombie its parent can
+/// reap, or gone, and the kernel has sent (macOS: is sending) its parent the
+/// `SIGCHLD` of that exit. A caller then waits until all is blocked in two
+/// looks 5 ms apart (`process_signals`' `quiet_below`), by when the parent
+/// has taken it.
+///
+/// Linux: the process is a zombie (`Z`, or `X` as it goes) or gone.
+/// `exit_notify` sends the parent its `SIGCHLD` and makes the process a
+/// zombie under one hold of `tasklist_lock`. A gone pid that names a new
+/// process reads as running: a caller waits and fails at its bound, never
+/// passes early.
+///
+/// macOS: a kqueue `EVFILT_PROC` `NOTE_EXIT` registered here, and then the
+/// zombie itself. XNU's `proc_exit` (`bsd/kern/kern_exit.c`,
+/// xnu-12377.121.6) sends `NOTE_EXIT` (2704) before it marks the zombie
+/// (`p_stat = SZOMB`, 2773), the state `wait4` reaps (3100), and signals the
+/// parent in the next statement (`psignal(pp, SIGCHLD)`, 2779): after
+/// `NOTE_EXIT` alone the parent could find no zombie to reap yet. The
+/// state is read with `proc_pidinfo`'s `PROC_PIDTBSDINFO` and a nonzero
+/// argument, which looks among the zombies too (`proc_info.c` 2199-2208,
+/// `pbi_status` is `p_stat`, 688). The look holds the zombie for its
+/// duration (`proc_find_zombref` sets `P_LIST_WAITING`, `kern_proc.c`
+/// 1136): a parent's `wait4` then sleeps and walks its children again from
+/// the first (`kern_exit.c` 3086-3095), so the look changes no reap order.
+/// The watch is registered while the process runs because XNU hides an
+/// exiting process from `proc_find` (`P_REF_DEAD`, 2269) well before its
+/// exit is done.
+pub struct ExitWatch {
+	pid: i32,
+	#[cfg(target_os = "macos")]
+	kq:  OwnedFd,
+	#[cfg(target_os = "macos")]
+	end: std::cell::Cell<bool>,
+}
+
+impl ExitWatch {
+	/// Watch process `pid`, which must run now.
+	///
+	/// # Errors
+	///
+	/// macOS: when the kqueue cannot be made or the process is gone.
+	#[allow(clippy::unnecessary_wraps, reason = "the macOS version can fail")]
+	#[cfg_attr(
+		not(target_os = "macos"),
+		allow(clippy::missing_const_for_fn, reason = "the macOS version makes a kqueue")
+	)]
+	pub fn new(pid: i32) -> io::Result<Self> {
+		#[cfg(target_os = "macos")]
+		{
+			// SAFETY: kqueue takes no arguments; a new descriptor we own.
+			let raw = unsafe { libc::kqueue() };
+			if raw == -1 {
+				return Err(io::Error::last_os_error());
+			}
+			// SAFETY: `raw` is a fresh descriptor nothing else owns.
+			let kq = unsafe { <OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(raw) };
+			let change = libc::kevent {
+				ident:  usize::try_from(pid).unwrap_or(0),
+				filter: libc::EVFILT_PROC,
+				flags:  libc::EV_ADD,
+				fflags: libc::NOTE_EXIT,
+				data:   0,
+				udata:  std::ptr::null_mut(),
+			};
+			// SAFETY: one valid change, no events out, no wait.
+			let rc = unsafe {
+				libc::kevent(
+					kq.as_raw_fd(),
+					&raw const change,
+					1,
+					std::ptr::null_mut(),
+					0,
+					std::ptr::null(),
+				)
+			};
+			if rc == -1 {
+				return Err(io::Error::last_os_error());
+			}
+			Ok(Self { pid, kq, end: std::cell::Cell::new(false) })
+		}
+		#[cfg(not(target_os = "macos"))]
+		Ok(Self { pid })
+	}
+
+	/// Whether the process has exited (see [`ExitWatch`]).
+	#[cfg(target_os = "linux")]
+	#[must_use]
+	pub fn exited(&self) -> bool {
+		let Ok(stat) = fs::read_to_string(format!("/proc/{}/stat", self.pid)) else {
+			return true;
+		};
+		let state = stat
+			.rfind(')')
+			.and_then(|close| stat[close + 1..].split_whitespace().next());
+		matches!(state, Some("Z" | "X"))
+	}
+
+	/// Whether the process has exited (see [`ExitWatch`]).
+	#[cfg(target_os = "macos")]
+	#[must_use]
+	pub fn exited(&self) -> bool {
+		if !self.end.get() {
+			let mut event = std::mem::MaybeUninit::<libc::kevent>::zeroed();
+			let now = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+			// SAFETY: room for one event, no changes, no wait.
+			let n = unsafe {
+				libc::kevent(
+					self.kq.as_raw_fd(),
+					std::ptr::null(),
+					0,
+					event.as_mut_ptr(),
+					1,
+					&raw const now,
+				)
+			};
+			// SAFETY: kevent filled the event when it returned one.
+			if n == 1 && unsafe { event.assume_init() }.fflags & libc::NOTE_EXIT != 0 {
+				self.end.set(true);
+			}
+		}
+		self.end.get() && zombie_or_gone(self.pid)
+	}
+
+	/// Whether the process has exited: where no state of it can be read,
+	/// gone (a zombie reads as running, so a caller fails at its bound).
+	#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+	#[must_use]
+	pub fn exited(&self) -> bool {
+		// SAFETY: kill with signal 0 only checks that the process is there.
+		unsafe { libc::kill(self.pid, 0) != 0 }
+	}
+}
+
 /// Each of `pid` and the processes below it that has a thread running now
 /// ([`running_threads`]), into `out` with that count and its name
 /// ([`wait_blocked`]); one gone is none. The Linux reading is the state
 /// `R` or `D` of `/proc/PID/stat`.
 #[cfg(target_os = "macos")]
-fn running_below(pid: i32, out: &mut Vec<(i32, String, String)>) {
+pub fn running_below(pid: i32, out: &mut Vec<(i32, String, String)>) {
 	if running_itself(pid, out) {
 		for kid in children(pid) {
 			running_below(kid, out);
@@ -1367,7 +1501,7 @@ fn running_itself(pid: i32, out: &mut Vec<(i32, String, String)>) -> bool {
 /// The children of `pid` (`proc_listchildpids`), at most 256: more than
 /// any shell of these tests starts.
 #[cfg(target_os = "macos")]
-fn children(pid: i32) -> Vec<i32> {
+pub fn children(pid: i32) -> Vec<i32> {
 	let mut kids = vec![0 as libc::pid_t; 256];
 	let size = libc::c_int::try_from(kids.len() * std::mem::size_of::<libc::pid_t>()).unwrap_or(0);
 	// SAFETY: `kids` has room for `size` bytes.
@@ -1403,6 +1537,25 @@ fn bsd_info(pid: i32) -> Option<libc::proc_bsdinfo> {
 		unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, info.as_mut_ptr().cast(), want) };
 	// SAFETY: proc_pidinfo filled it when it returned its size.
 	(got == want).then(|| unsafe { info.assume_init() })
+}
+
+/// Whether process `pid` is a zombie (`SZOMB`) or gone: `proc_pidinfo`'s
+/// `PROC_PIDTBSDINFO` with a nonzero argument, which finds a zombie too
+/// ([`ExitWatch`]), or no process by that pid (`ESRCH`).
+#[cfg(target_os = "macos")]
+fn zombie_or_gone(pid: i32) -> bool {
+	/// `SZOMB` of `<sys/proc.h>`.
+	const SZOMB: u32 = 5;
+	let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::zeroed();
+	let want = libc::c_int::try_from(std::mem::size_of::<libc::proc_bsdinfo>()).unwrap_or(0);
+	// SAFETY: `info` has room for one `proc_bsdinfo`.
+	let got =
+		unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 1, info.as_mut_ptr().cast(), want) };
+	if got == want {
+		// SAFETY: proc_pidinfo filled it when it returned its size.
+		return unsafe { info.assume_init() }.pbi_status == SZOMB;
+	}
+	io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
 }
 
 /// The command name `info` carries (the program file's name).
