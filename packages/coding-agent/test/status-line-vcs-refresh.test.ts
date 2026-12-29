@@ -311,7 +311,7 @@ describe("status line git-status refresh backs off on sustained cost", () => {
 		return { at, line, emit, finish, statusSummary };
 	}
 
-	it("reads a slow repository again at the floor after a checkout, then holds back again", async () => {
+	it("reads a slow repository again at the floor after a checkout, and measures its cost anew", async () => {
 		const { at, line, finish, statusSummary } = await slowLine("/repo/slow-checkout");
 		at.head = () => refHead("feature", "c2");
 		line.refreshVcs();
@@ -327,14 +327,22 @@ describe("status line git-status refresh backs off on sustained cost", () => {
 		expect(text).toContain("+2");
 		expect(text).not.toContain("*7");
 
-		// HEAD stays: the repository is as slow as before, so the next status waits its 20 s.
+		// One slow status after the move is no sustained cost yet: the next one comes at the floor.
+		line.refreshVcs();
+		vi.advanceTimersByTime(1_000);
+		await paint(line);
+		expect(statusSummary).toHaveBeenCalledTimes(4);
+		vi.advanceTimersByTime(4_000);
+		await finish(CLEAN);
+
+		// Two in a row are: while HEAD stays, the next one waits its 20 s.
 		line.refreshVcs();
 		vi.advanceTimersByTime(19_999);
 		await paint(line);
-		expect(statusSummary).toHaveBeenCalledTimes(3);
+		expect(statusSummary).toHaveBeenCalledTimes(4);
 		vi.advanceTimersByTime(1);
 		await paint(line);
-		expect(statusSummary).toHaveBeenCalledTimes(4);
+		expect(statusSummary).toHaveBeenCalledTimes(5);
 	});
 
 	it("reads a slow repository again when a turn ends after a commit on the same branch", async () => {
