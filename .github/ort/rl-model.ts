@@ -14,6 +14,12 @@
 //   HDR=ms            state waits in a `retry-after-ms` header instead of `retry-after`.
 //   BG=<s>            the prompt's first request answers with a call of `bash` that runs `sleep <s>` as a background
 //                     job (`async: true`); after its result, an answer.
+//   SUBPEER=<s>       with SUB: the child's assignment carries PEER=<s>.
+//   PEER=<s>          the prompt's first request waits s s, then answers with a call of `write` to agent://Main whose
+//                     content is "PID:pm1 a peer message from the child" (a peer message to the main agent); after
+//                     its result, an answer.
+// A compaction's summary request (its prompt holds "<conversation>") is answered with a text at once, or after the
+// SLOW=ms of its "Additional focus:" part; no other directive applies to it. SLOW also delays a non-streamed answer.
 // A cache warm-up (max_tokens <= 1) is answered at once and never refused.
 import { appendFileSync, writeFileSync } from "node:fs";
 
@@ -25,6 +31,7 @@ const coolUntil = new Map<string, number>();
 const coolSeen = new Set<string>();
 const subDone = new Set<string>();
 const bgDone = new Set<string>();
+const peerDone = new Set<string>();
 let n = 0;
 let dumped = false;
 
@@ -76,10 +83,15 @@ const server = Bun.serve({
 		};
 		const usage = { input_tokens: 10, output_tokens: 0, cache_read_input_tokens: 90_000, cache_creation_input_tokens: 0 };
 		const start = { type: "message_start", message: { id: `m${no}`, type: "message", role: "assistant", model: body.model, content: [], stop_reason: null, stop_sequence: null, usage } };
-		const slow = Number(/\bSLOW=(\d+)/.exec(prompt)?.[1] ?? 0);
-		const answer = (text: string) => {
-			log(200, warm ? "warm" : "answer");
-			if (body.stream !== true) return Response.json({ ...start.message, content: [{ type: "text", text }], stop_reason: "end_turn" });
+		const summary = /<conversation>/.test(prompt);
+		const slowFrom = summary ? (prompt.split("Additional focus:").at(-1) ?? "") : prompt;
+		const slow = summary && !prompt.includes("Additional focus:") ? 0 : Number(/\bSLOW=(\d+)/.exec(slowFrom)?.[1] ?? 0);
+		const answer = (text: string): Response | Promise<Response> => {
+			log(200, warm ? "warm" : summary ? "summary" : "answer");
+			if (body.stream !== true) {
+				const plain = () => Response.json({ ...start.message, content: [{ type: "text", text }], stop_reason: "end_turn" });
+				return !slow || warm ? plain() : Bun.sleep(slow).then(plain);
+			}
 			const events = [
 				start,
 				{ type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
@@ -117,6 +129,7 @@ const server = Bun.serve({
 			]);
 		};
 		if (warm) return answer("ok");
+		if (summary) return answer(`summary of the conversation for ${pid}`);
 
 		const cool = /COOL=(\w+):([\d.]+)#(\w+)/.exec(prompt);
 		if (cool && !coolSeen.has(cool[3])) {
@@ -184,7 +197,7 @@ const server = Bun.serve({
 			const extra = /SUBARGS=(\{\S*\})/.exec(prompt)?.[1];
 			return toolCall("task", {
 				context: "A test of rate limits.",
-				tasks: [{ name: "RlSub", agent: "task", task: `PID:${sub[1]} RL=${subPlan} SUBTASK: answer with one word.`, solutionSpace: "one word" }],
+				tasks: [{ name: "RlSub", agent: "task", task: `PID:${sub[1]} RL=${subPlan} SUBTASK: answer with one word.${/\bSUBPEER=(\d+)/.test(prompt) ? ` PEER=${/\bSUBPEER=(\d+)/.exec(prompt)![1]}` : ""}`, solutionSpace: "one word" }],
 				...(extra ? JSON.parse(extra) : {}),
 			});
 		}
@@ -192,6 +205,12 @@ const server = Bun.serve({
 		if (bg && !afterTool && !bgDone.has(pid)) {
 			bgDone.add(pid);
 			return toolCall("bash", { command: `sleep ${bg[1]}; echo bg-done-${pid}`, async: true });
+		}
+		const peer = /\bPEER=(\d+)/.exec(prompt);
+		if (peer && !/SUBPEER=/.test(prompt) && !afterTool && !peerDone.has(pid)) {
+			peerDone.add(pid);
+			await Bun.sleep(Number(peer[1]) * 1000);
+			return toolCall("write", { path: "agent://Main", content: "PID:pm1 a peer message from the child" });
 		}
 		return answer(`served by ${body.model} for ${pid}`);
 	},

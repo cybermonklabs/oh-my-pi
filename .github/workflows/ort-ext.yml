@@ -1,9 +1,12 @@
 name: omp repairs tester, extension commands
 
 # Scratch branch infra-8609/omp-repairs-tester only (INFRA-8609, tester OmpRepairsTester). RPC prompts sent while an
-# extension's command runs (aaba69ed2a19 on infra-8609/abort-in-retry-wait, when it is on GitHub), against the line
-# (the branch head before it) and the published release v18.18.6-sami.20261226-171551 (edb9d6efb0a4): real omp in RPC,
-# ACP and the terminal, with the extension .github/ort/ext/ort-commands.ts. Gates nothing.
+# extension's command runs (a86870792f5c on infra-8609/abort-in-retry-wait and the head OmpRepairs names after it),
+# against the line ae2afc90921e (the commit's parent) and the published release v18.18.6-sami.20261226-171551
+# (edb9d6efb0a4): real omp in RPC, ACP and the terminal, with the extension .github/ort/ext/ort-commands.ts, and the
+# break attempts (a failing command, two commands, an abort, a compaction, a new session, a later send, a job and a
+# child beside a command, a peer message during a compaction). The commit joins the matrix once its head is named.
+# Gates nothing.
 on:
   push:
     branches: [infra-8609/omp-repairs-tester]
@@ -79,8 +82,8 @@ jobs:
       - name: extension command cases
         working-directory: tool/.github/ort
         run: |
-          cases=ext-forever,ext-wait,ext-send,ext-hold
-          [ "${{ matrix.via }}" = rpc ] && cases="$cases,ext-tui"
+          cases=ext-forever,ext-wait,ext-send,ext-hold,ext-fail,ext-two,ext-abort,ext-compact,ext-new,ext-later,ext-hold-beside
+          [ "${{ matrix.via }}" = rpc ] && cases="$cases,ext-peer-compact,ext-tui"
           for i in 1 2; do
             CASES=$cases timeout 1500 bun rl.ts ${{ matrix.tree }} ${{ matrix.via }} off 2>&1 | tee "$RUNS/ext-${{ matrix.tree }}-${{ matrix.via }}-$i.log" || true
           done

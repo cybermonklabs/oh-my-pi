@@ -93,6 +93,8 @@ interface Client {
 	newSession(): Promise<string>;
 	stop(): Promise<void>;
 	frames(): any[];
+	/** RPC only: sends a command with an id and waits for its `response` frame (undefined after ms). */
+	request?(command: object, ms?: number): Promise<any>;
 }
 
 function acpAnswer(r: any): Answer {
@@ -165,6 +167,7 @@ async function rpcClient(dir: string, h: string, extraArgs: string[] = []): Prom
 		}
 	})();
 	let n = 0;
+	let r = 0;
 	const send = (o: object) => {
 		proc.stdin.write(`${JSON.stringify(o)}\n`);
 		void proc.stdin.flush();
@@ -198,6 +201,14 @@ async function rpcClient(dir: string, h: string, extraArgs: string[] = []): Prom
 		},
 		cancel() {
 			send({ id: `a${++n}`, type: "abort" });
+		},
+		async request(command, ms = 60_000) {
+			const id = `r${++r}`;
+			send({ ...command, id });
+			return await new Promise<any>(res => {
+				waiters.push([x => x.type === "response" && x.id === id, res]);
+				setTimeout(() => res(undefined), ms);
+			});
 		},
 		async stop() {
 			proc.stdin.end();
@@ -641,34 +652,161 @@ await withCase("ext-send", { total: 30000 }, async c => {
 	await c.turn("during", S("PID:p4 while the command runs"), { ms: 20_000 });
 	await forever;
 });
-// X4: work that holds the run: a background job (bash, 6 s) and a child agent, from a prompt and from a command's send.
+// X4: work that holds the run: a background job (bash, 6 s) and a child agent (refused once stating 5 s, so it runs
+// about 5 s), each from a prompt and from a command's send.
 await withCase("ext-hold", { total: 30000 }, async c => {
 	await c.turn("good", S("PID:p1 hello"));
 	await c.turn("bg-job", S("PID:p2 BG=6"), { ms: 30_000, settle: true });
-	await c.turn("child", S("PID:p3 SUB=c1 SUBRL=a:0/1"), { ms: 60_000, settle: true });
+	await c.turn("child", S("PID:p3 SUB=c1 SUBRL=a:1/5"), { ms: 60_000, settle: true });
 	await c.turn("cmd-bg-job", "/ort-send s4 BG=6", { ms: 30_000, settle: true });
-	await c.turn("cmd-child", "/ort-send s5 SUB=c2 SUBRL=a:0/1", { ms: 60_000, settle: true });
+	await c.turn("cmd-child", "/ort-send s5 SUB=c2 SUBRL=a:1/5", { ms: 60_000, settle: true });
 	await c.turn("after", S("PID:p6 again"));
 });
+// X6: a command that fails after 3 s; a prompt beside it (waits for session_settled), and one after it.
+await withCase("ext-fail", { total: 30000 }, async c => {
+	await c.turn("good", S("PID:p1 hello"));
+	const cmd = c.turn("cmd", "/ort-fail 3", { ms: 20_000 });
+	await sleep(1000);
+	await c.turn("during", S("PID:p3 SLOW=1000 beside the failing command"), { ms: 15_000, settle: true });
+	await cmd;
+	await sleep(500);
+	await c.turn("after", S("PID:p4 after the failure"), { settle: true });
+});
+// X7: two commands at once (6 s and 10 s); a prompt beside both (waits for session_settled), and one after them.
+await withCase("ext-two", { total: 30000 }, async c => {
+	await c.turn("good", S("PID:p1 hello"));
+	const a = c.turn("cmd-6", "/ort-wait 6", { ms: 20_000 });
+	await sleep(500);
+	const b = c.turn("cmd-10", "/ort-wait 10", { ms: 20_000 });
+	await sleep(1000);
+	await c.turn("during", S("PID:p4 beside two commands"), { ms: 20_000, settle: true });
+	await a;
+	await b;
+	await c.turn("after", S("PID:p5 after both"), { settle: true });
+});
+// X8: an abort 1.5 s into a slow prompt (6 s) beside a command that never ends; then a prompt.
+await withCase("ext-abort", { total: 30000 }, async c => {
+	await c.turn("good", S("PID:p1 hello"));
+	const cmd = c.turn("cmd", "/ort-forever", { ms: 25_000 });
+	await sleep(1000);
+	await c.turn("aborted", S("PID:p3 SLOW=6000 slow beside the command"), { cancelAfterMs: 1500, ms: 15_000 });
+	await sleep(1000);
+	await c.turn("after", S("PID:p4 after the abort"), { ms: 15_000 });
+	await cmd;
+});
+// X9: a command that compacts (the summary takes 4 s), then never ends; a prompt during the compaction, one after it;
+// then the session's messages (RPC).
+await withCase("ext-compact", { total: 30000 }, async c => {
+	await c.turn("good", S("PID:p1 hello"));
+	await c.turn("good-2", S("PID:p2 more history"));
+	const cmd = c.turn("cmd", "/ort-compact SLOW=4000", { ms: 30_000 });
+	await sleep(1500);
+	await c.turn("beside", S("PID:p4 beside the compaction"), { ms: 20_000 });
+	await sleep(500);
+	await c.turn("after", S("PID:p5 after the compaction"), { ms: 15_000 });
+	await messagesNote(c, "messages");
+	await cmd;
+});
+// X10: a slow prompt (4 s) streams; 1 s in, a command starts a new session, then never ends; then a prompt (in the new
+// session); then the session's messages (RPC).
+await withCase("ext-new", { total: 30000 }, async c => {
+	await c.turn("good", S("PID:p1 hello"));
+	const streaming = c.turn("streaming", S("PID:p2 SLOW=4000 streaming"), { ms: 20_000 });
+	await sleep(1000);
+	const cmd = c.turn("cmd", "/ort-new", { ms: 25_000 });
+	await streaming;
+	await sleep(1000);
+	await c.turn("after", S("PID:p4 in the new session"), { ms: 15_000 });
+	await messagesNote(c, "messages");
+	await cmd;
+});
+// X11: a command that sends a user message 3 s in, then never ends; a prompt 0.5 s in, and one after the sent turn.
+await withCase("ext-later", { total: 30000 }, async c => {
+	await c.turn("good", S("PID:p1 hello"));
+	const cmd = c.turn("cmd", "/ort-send-later 3 l1", { ms: 25_000 });
+	await sleep(500);
+	await c.turn("during", S("PID:p3 beside the command"), { ms: 15_000 });
+	await sleep(4000);
+	await c.turn("after", S("PID:p4 after the sent turn"), { ms: 15_000 });
+	await cmd;
+});
+// X12: beside a command that never ends: a background job (5 s) and, 7 s later, a child agent (refused once stating
+// 4 s); their results must still reach the model (requests in model.jsonl after the job and after the child).
+await withCase("ext-hold-beside", { total: 30000 }, async c => {
+	await c.turn("good", S("PID:p1 hello"));
+	const cmd = c.turn("cmd", "/ort-forever", { ms: 40_000 });
+	await sleep(1000);
+	const bg = c.turn("bg-job", S("PID:p3 BG=5"), { ms: 15_000 });
+	await sleep(7000);
+	const child = c.turn("child", S("PID:p4 SUB=c1 SUBRL=a:1/4"), { ms: 15_000 });
+	await sleep(8000);
+	await bg;
+	await child;
+	await c.turn("after", S("PID:p5 after"), { ms: 15_000 });
+	await cmd;
+});
+// X13 (RPC): a peer message that arrives during a compaction while a command runs (20 s). A child agent writes
+// "PID:pm1 ..." to agent://Main about 4 s after it starts; an RPC compact (summary 6 s) starts 1 s after the child. The
+// peer message must reach the main agent's model exactly once (model.jsonl `hist`, and the session's messages).
+if (via === "rpc")
+	await withCase("ext-peer-compact", { total: 30000 }, async c => {
+		await c.turn("good", S("PID:p1 hello"));
+		const cmd = c.turn("cmd", "/ort-wait 20", { ms: 40_000 });
+		await sleep(1000);
+		const spawn = c.turn("spawn", S("PID:p3 SUB=c1 SUBPEER=4"), { ms: 30_000 });
+		await sleep(1000);
+		const t0 = Date.now();
+		const compacted = c.client.request!({ type: "compact", customInstructions: "SLOW=6000" }, 40_000).then(f => ({
+			label: "compact",
+			note: `took ${Math.round((Date.now() - t0) / 100) / 10} s, success=${f?.success}${f?.error ? `, error=${String(f.error).slice(0, 200)}` : ""}${f ? "" : ", NO RESPONSE"}`,
+		}));
+		await cmd;
+		await spawn;
+		await sleep(3000);
+		c.turns.push(await compacted);
+		await messagesNote(c, "messages");
+		await c.turn("after", S("PID:p5 after"), { ms: 15_000 });
+	});
+
+/** RPC: the session's messages, as a note row: their roles, and how often the peer message and the summary appear. */
+async function messagesNote(c: Ctx, label: string) {
+	if (!c.client.request) return;
+	const f = await c.client.request({ type: "get_messages" }, 10_000);
+	const messages: any[] = f?.data?.messages ?? [];
+	const text = JSON.stringify(messages);
+	const count = (re: RegExp) => (text.match(re) ?? []).length;
+	const pids = [...text.matchAll(/PID:(\w+)/g)].map(m => m[1]);
+	c.turns.push({
+		label,
+		note: f ? `${messages.length} messages [${messages.map(m => m.role ?? m.type).join(",")}], PID:pm1 x${count(/PID:pm1\b/g)}, summary x${count(/summary of the conversation/g)}, PIDs ${pids.join(" ")}` : "NO RESPONSE to get_messages",
+	});
+}
 // X5: the terminal (interactive mode in a pseudo-terminal, tui.py; ORT_PY names a python with pyte): the screen while a
-// plain turn runs and after it, while /ort-wait 8 runs and after it, while /ort-forever runs, and a prompt sent then.
+// plain turn runs and after it (the control: "Working" shows and goes), while /ort-wait 8 runs and after it, while
+// /ort-forever runs, while a slow prompt sent then streams and after its answer, and a prompt after that. The
+// first-launch setup wizard is off twice over (OMP_SKIP_SETUP=1 and startup.setupWizard: false; both versions read
+// both), so typed text reaches the composer; a start screen with a dialog fails the run.
 if (via === "rpc" && process.env.ORT_EXT)
 	await withCase("ext-tui", { total: 30000 }, async c => {
 		const out = path.join(c.dir, "tui.jsonl");
 		const ws = path.join(c.dir, "tui-ws");
 		mkdirSync(ws, { recursive: true });
+		const cfgFile = path.join(c.h, "agent", "config.yml");
+		writeFileSync(cfgFile, `${readFileSync(cfgFile, "utf8")}startup:\n  setupWizard: false\n`);
 		const script = [
 			"sleep:12", "snap:start",
-			"type:PID:t1 SLOW=4000 hello", "sleep:0.3", "enter", "sleep:1.5", "snap:turn-1.5s", "sleep:6", "snap:turn-ended",
+			"type:PID:t1 SLOW=4000 hello", "sleep:0.3", "enter", "sleep:1.5", "snap:turn-1.5s", "until:for t1:10", "sleep:1.5", "snap:turn-ended",
 			"type:/ort-wait 8", "sleep:0.5", "snap:typed-cmd", "enter", "sleep:1.5", "snap:cmd-1.5s", "sleep:3", "snap:cmd-4.5s", "sleep:6", "snap:cmd-ended-10s",
-			"type:/ort-forever", "sleep:0.5", "enter", "sleep:2", "snap:forever-2s", "sleep:8", "snap:forever-10s",
-			"type:PID:t2 during the command", "sleep:0.3", "enter", "sleep:4", "snap:during-4s",
+			"type:/ort-forever", "sleep:0.5", "enter", "sleep:2", "snap:forever-2s",
+			"type:PID:t2 SLOW=4000 during the command", "sleep:0.3", "enter", "sleep:1.5", "snap:during-1.5s", "until:for t2:12", "sleep:1.5", "snap:during-answered",
+			"sleep:4", "snap:during-answered+4s",
+			"type:PID:t3 after the answer", "sleep:0.3", "enter", "until:for t3:10", "sleep:1.5", "snap:after",
 		].join("|");
 		const proc = Bun.spawn(
 			[process.env.ORT_PY ?? "python3", path.join(import.meta.dir, "tui.py"), out, script, "--", ...ompArgv(tree), "--no-skills", "--no-rules", "--no-lsp", "--no-extensions", ...extArgs, "--model", "stub/a"],
 			{
 				cwd: ws,
-				env: { HOME: c.h, PATH: "/usr/local/bin:/usr/bin:/bin", TMPDIR: path.join(c.h, "tmp"), TERM: "xterm-256color", PI_CODING_AGENT_DIR: path.join(c.h, "agent"), ORT_EXT_LOG: path.join(c.dir, "ext-tui.jsonl") },
+				env: { HOME: c.h, PATH: "/usr/local/bin:/usr/bin:/bin", TMPDIR: path.join(c.h, "tmp"), TERM: "xterm-256color", PI_CODING_AGENT_DIR: path.join(c.h, "agent"), ORT_EXT_LOG: path.join(c.dir, "ext-tui.jsonl"), OMP_SKIP_SETUP: "1" },
 				stdout: "inherit",
 				stderr: "inherit",
 			},
@@ -677,6 +815,10 @@ if (via === "rpc" && process.env.ORT_EXT)
 		const snaps = readFileSync(out, "utf8").split("\n").filter(Boolean).map(l => JSON.parse(l));
 		for (const s of snaps) console.log(`     ext-tui ${s.label} @${s.t}s: Working=${/Working/.test(s.screen)} | ${s.screen.split("\n").filter((x: string) => x.trim()).slice(-6).join(" / ").slice(0, 400)}`);
 		c.turns.push({ label: "tui", snaps: snaps.map(s => ({ t: s.t, label: s.label, ended: s.ended, working: /Working/.test(s.screen), screen: s.screen })) });
+		const start = snaps.find(s => s.label === "start");
+		run.check(!!start && !/Select provider to log|Type to search/.test(start.screen), "ext-tui: the start screen holds no dialog (setup wizard, login)", start?.screen.split("\n").filter((x: string) => x.trim()).slice(-8));
+		const t1 = snaps.find(s => s.label.startsWith("until for t1"));
+		run.check(!!t1 && t1.label.endsWith("found"), "ext-tui: the plain turn's answer reached the screen (the typed text reached the composer)", t1?.label);
 	});
 
 const bad = rows.filter(r => r.turns.some((t: any) => t.driverError || t.answer?.kind === "no answer")).map(r => r.case);

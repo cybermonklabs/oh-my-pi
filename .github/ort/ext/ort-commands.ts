@@ -47,4 +47,49 @@ export default function (pi: any) {
 			log("send-idle: end");
 		},
 	});
+	pi.registerCommand("ort-fail", {
+		description: "Waits N s (default 3), then throws an error",
+		handler: async (args: string) => {
+			log(`fail: start ${args}`);
+			await Bun.sleep(Number(args || 3) * 1000);
+			log("fail: throw");
+			throw new Error("ort-fail: the command fails on purpose");
+		},
+	});
+	pi.registerCommand("ort-compact", {
+		description: "Compacts the session (the arguments are the focus), then never ends",
+		handler: async (args: string, ctx: any) => {
+			log(`compact: start ${args}`);
+			try {
+				await ctx.compact(args || undefined);
+				log("compact: end");
+			} catch (error) {
+				log(`compact: error ${String(error).slice(0, 300)}`);
+			}
+			await new Promise(() => {});
+		},
+	});
+	pi.registerCommand("ort-new", {
+		description: "Starts a new session, then never ends",
+		handler: async (_args: string, ctx: any) => {
+			log("new: start");
+			try {
+				log(`new: end ${JSON.stringify(await ctx.newSession())}`);
+			} catch (error) {
+				log(`new: error ${String(error).slice(0, 300)}`);
+			}
+			await new Promise(() => {});
+		},
+	});
+	pi.registerCommand("ort-send-later", {
+		description: "Waits S s, then sends a user message (a turn starts), then never ends; args: <s> <pid>",
+		handler: async (args: string) => {
+			const [s, pid] = (args || "3 l1").split(" ");
+			log(`send-later: start ${args}`);
+			await Bun.sleep(Number(s) * 1000);
+			pi.sendUserMessage(`PID:${pid ?? "l1"} sent later by the command`);
+			log("send-later: sent");
+			await new Promise(() => {});
+		},
+	});
 }
