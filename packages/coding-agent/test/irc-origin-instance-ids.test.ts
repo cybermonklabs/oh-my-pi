@@ -3230,3 +3230,134 @@ describe("an eviction during a wait's watch is no acknowledgement", () => {
 		}, 30_000);
 	}
 });
+
+/**
+ * `Root`, `Parent` (spawned by `Root`) and the sender `Planner` (spawned by `Parent`), each a real session on one
+ * manager. Planner's name is held on a worker, whose sink refuses Planner's failure notice and is held there until
+ * `release`. Returns the sessions, the notice's job id, the owners each admission of the notice into a yield queue
+ * went to, the worker, and the hold.
+ */
+async function senderChainWithRefusalHeld(options: { retentionMs?: number }) {
+	const manager = new AsyncJobManager(options);
+	cleanups.push(() => manager.dispose());
+	const worker = await startBridgeWorker();
+	const root = realSession("Root", undefined, undefined, manager);
+	register("Root", root);
+	const parent = realSession("Parent", undefined, undefined, manager, undefined, "Root");
+	register("Parent", parent, { parentId: "Root" });
+	const planner = realSession("Planner", undefined, undefined, manager, undefined, "Parent");
+	register("Planner", planner, { parentId: "Parent" });
+	const admissions: string[] = [];
+	for (const [name, session] of [
+		["Parent", parent],
+		["Root", root],
+	] as const) {
+		const queue = session.yieldQueue;
+		const enqueue = queue.enqueueWithReceipt.bind(queue);
+		vi.spyOn(queue, "enqueueWithReceipt").mockImplementation(async (kind, entry) => {
+			if (kind === "async-result") admissions.push(name);
+			return enqueue(kind, entry);
+		});
+	}
+	const entered = Promise.withResolvers<void>();
+	const release = Promise.withResolvers<void>();
+	cleanups.push(() => release.resolve());
+	const original = manager.registerDeliverySink.bind(manager);
+	vi.spyOn(manager, "registerDeliverySink").mockImplementation((owner, sink, options) =>
+		original(
+			owner,
+			async (...args) => {
+				const outcome = await sink(...args);
+				if (owner === "Planner") {
+					entered.resolve();
+					await release.promise;
+				}
+				return outcome;
+			},
+			options,
+		),
+	);
+	await worker.open("Planner", { parentId: "Parent" });
+	await worker.registerPeerNoticeSink(manager, "Planner");
+	expect(refInstanceId(registry.get("Planner"))).not.toBe(planner.instanceId);
+	const id = manager.register(
+		"message",
+		"failure",
+		async () => {
+			throw new Error("Scout refused delivery");
+		},
+		{
+			ownerId: "Planner",
+			ownerInstanceId: planner.instanceId,
+			messageFailureOwners: planner.lineage,
+			queued: true,
+		},
+	);
+	await manager.waitForAll();
+	await entered.promise;
+	return { manager, worker, root, parent, planner, id, admissions, release };
+}
+
+/** Whether each message in `session`'s transcript that carries the refused notice names job `id`. */
+function refusedNotices(session: AgentSession, id: string): boolean[] {
+	return session.agent.state.messages
+		.filter(message => JSON.stringify(message).includes("Scout refused delivery"))
+		.map(message => JSON.stringify(message).includes(id));
+}
+
+describe("a dispose hands on the notice a delivery keeps after its row's eviction", () => {
+	// If this regresses, a cancel for the sender's name (its dispose, `/new`) scans only the live rows: a notice whose
+	// row an eviction took while the worker's refusal was in flight stays bound to the disposed owner, the retirement
+	// that follows the cancel takes it, and no ancestor gets it. A direct retirement still drops the notice.
+	const rows = [
+		{ steps: ["dispose"], want: "Parent" },
+		{ steps: ["evict", "dispose"], want: "Parent" },
+		{ steps: ["dispose"], retentionMs: 0, want: "Parent" },
+		{ steps: ["evict", "dispose", "dispose parent"], want: "Root" },
+		{ steps: ["dispose", "evict", "dispose parent"], want: "Root" },
+		{ steps: ["dispose", "evict", "/new parent"], want: "Root" },
+		{ steps: ["evict", "retire"], want: "none" },
+		{ steps: ["dispose", "evict", "retire"], want: "none" },
+		{ steps: ["acknowledge", "evict", "dispose"], want: "none" },
+	] as const;
+	for (const row of rows) {
+		const retention = "retentionMs" in row ? `, retention ${row.retentionMs}` : "";
+		it(`${row.steps.join(", ")}${retention}: the notice goes to ${row.want}`, async () => {
+			const { manager, worker, root, parent, planner, id, admissions, release } = await senderChainWithRefusalHeld(
+				"retentionMs" in row ? { retentionMs: row.retentionMs } : {},
+			);
+			for (const step of row.steps) {
+				if (step === "dispose") await planner.dispose();
+				if (step === "dispose parent") await parent.dispose();
+				if (step === "/new parent") expect(await parent.newSession()).toBe(true);
+				if (step === "evict") expect(manager.evictCompletedJobs()).toBe(1);
+				if (step === "acknowledge") manager.acknowledgeDeliveries([id]);
+				if (step === "retire") {
+					// The owner that holds the notice now retires its registrations directly.
+					const owner = ["Planner", "Parent", "Root"].find(name =>
+						manager.getOwnedRegistrations(name).some(ref => ref.id === id),
+					);
+					if (!owner) throw new Error("Expected an owner to hold the notice");
+					manager.retireRegistrations(manager.getOwnedRegistrations(owner), owner);
+				}
+			}
+			release.resolve();
+			expect(await manager.drainDeliveries({ timeoutMs: 3_500 })).toBe(true);
+			const parentLive = !row.steps.some(step => step === "dispose parent");
+			await Promise.all([root.settleAsyncWork(), ...(parentLive ? [parent.settleAsyncWork()] : [])]);
+			await Promise.all([root.waitForIdle(), parent.waitForIdle()]);
+			const log = await worker.peerNoticeSinkLog();
+			expect({
+				takenOnWorker: log.deliveries.length,
+				pending: manager.isDeliveryPending(id),
+				admissions,
+				transcripts: { Parent: refusedNotices(parent, id), Root: refusedNotices(root, id) },
+			}).toEqual({
+				takenOnWorker: 0,
+				pending: false,
+				admissions: row.want === "none" ? [] : [row.want],
+				transcripts: { Parent: row.want === "Parent" ? [true] : [], Root: row.want === "Root" ? [true] : [] },
+			});
+		}, 30_000);
+	}
+});
