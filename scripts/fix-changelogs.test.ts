@@ -291,28 +291,63 @@ const FOUR_SECTIONS = [
 	"",
 ].join("\n");
 
+const SIX_RELEASES = [
+	"# Changelog",
+	"",
+	"## [Unreleased]",
+	"",
+	"### Added",
+	"",
+	"- New feature.",
+	"",
+	...["1.5.0", "1.4.0", "1.3.0", "1.2.0", "1.1.0", "1.0.0"].flatMap(version => [
+		`## [${version}] - 2026-01-01`,
+		"",
+		"### Fixed",
+		"",
+		`- Fix in ${version}.`,
+		"",
+	]),
+].join("\n");
+
+/** SIX_RELEASES up to, not including, the blank lines before `## [version]`, with its trailing newline. */
+function sixReleasesBefore(version: string): string {
+	return `${SIX_RELEASES.slice(0, SIX_RELEASES.indexOf(`\n\n## [${version}]`))}\n`;
+}
+
 describe("collapseChangelogTail", () => {
 	const footerBytes = Buffer.byteLength(`\n${ARCHIVE_LINK}\n`, "utf8");
 
 	it("drops the oldest release sections until the file plus footer fits the budget", () => {
-		const keptThroughOneOne = `${FOUR_SECTIONS.slice(0, FOUR_SECTIONS.indexOf("\n\n## [1.0.0]"))}\n`;
+		const keptThroughOneOne = sixReleasesBefore("1.0.0");
 		const maxBytes = Buffer.byteLength(keptThroughOneOne, "utf8") + footerBytes;
 
-		const result = collapseChangelogTail(FOUR_SECTIONS, ARCHIVE_LINK, maxBytes);
+		const result = collapseChangelogTail(SIX_RELEASES, ARCHIVE_LINK, maxBytes);
 
 		expect(result.collapsedReleases).toBe(1);
 		expect(result.content).toBe(keptThroughOneOne);
 		expect(Buffer.byteLength(result.content, "utf8") + footerBytes).toBeLessThanOrEqual(maxBytes);
 	});
 
-	it("always keeps Unreleased plus the newest release even when still over budget", () => {
-		const result = collapseChangelogTail(FOUR_SECTIONS, ARCHIVE_LINK, 16);
+	it("keeps only Unreleased plus the newest release by default even when still over budget", () => {
+		const result = collapseChangelogTail(SIX_RELEASES, ARCHIVE_LINK, 16);
+
+		expect(result.collapsedReleases).toBe(5);
+		expect(result.content).toBe(sixReleasesBefore("1.4.0"));
+	});
+
+	it("keeps Unreleased plus the given number of newest releases even when still over budget", () => {
+		const result = collapseChangelogTail(SIX_RELEASES, ARCHIVE_LINK, 16, 4);
 
 		expect(result.collapsedReleases).toBe(2);
-		expect(result.content).toContain("## [Unreleased]");
-		expect(result.content).toContain("## [1.2.0]");
-		expect(result.content).not.toContain("## [1.1.0]");
-		expect(result.content).not.toContain("## [1.0.0]");
+		expect(result.content).toBe(sixReleasesBefore("1.1.0"));
+	});
+
+	it("collapses nothing from a changelog with no more releases than the number kept", () => {
+		const result = collapseChangelogTail(FOUR_SECTIONS, ARCHIVE_LINK, 16, 3);
+
+		expect(result.collapsedReleases).toBe(0);
+		expect(result.content).toBe(FOUR_SECTIONS);
 	});
 
 	it("leaves content under the budget untouched", () => {
@@ -433,16 +468,16 @@ describe("runChangelogFixer size limit", () => {
 			const changelogPath = path.join(repoRoot, "packages/foo/CHANGELOG.md");
 			await git("init", "-b", "main");
 			// The oldest section must outweigh the footer for a collapse to shrink the file.
-			const content = FOUR_SECTIONS.replace("- Fix one.", `- Fix one. ${"x".repeat(400)}`);
+			const content = SIX_RELEASES.replace("- Fix in 1.0.0.", `- Fix in 1.0.0. ${"x".repeat(400)}`);
 			await Bun.write(changelogPath, content);
 			await git("add", "-A");
-			await git("commit", "-m", "release 1.2.0");
-			await git("tag", "v1.2.0");
+			await git("commit", "-m", "release 1.5.0");
+			await git("tag", "v1.5.0");
 			const head = (await git("rev-parse", "HEAD")).text().trim();
 			const repo = process.env.OMP_REPO ?? process.env.GITHUB_REPOSITORY ?? "can1357/oh-my-pi";
 			const expectedLink = `Older entries are archived in [packages/foo/CHANGELOG.md@${head.slice(0, 12)}](https://github.com/${repo}/blob/${head}/packages/foo/CHANGELOG.md).`;
 
-			// Budget only fits Unreleased + the two newest releases; 1.0.0 collapses.
+			// Budget only fits Unreleased + the five newest releases; 1.0.0 collapses.
 			const maxBytes = content.indexOf("\n\n## [1.0.0]") + 1 + Buffer.byteLength(`\n${expectedLink}\n`, "utf8");
 			const first = await runChangelogFixer({ repoRoot, maxBytes });
 			expect(first.changedFiles).toEqual([
@@ -466,6 +501,91 @@ describe("runChangelogFixer size limit", () => {
 			const second = await runChangelogFixer({ repoRoot, maxBytes });
 			expect(second.changedFiles).toHaveLength(0);
 			expect(await Bun.file(changelogPath).text()).toBe(collapsed);
+		} finally {
+			await fs.rm(repoRoot, { recursive: true, force: true });
+		}
+	});
+});
+
+/** A changelog with an empty `[Unreleased]` and `count` releases of about 70 KB each, newest first. */
+function seventyKilobyteReleases(count: number): string {
+	const releases = Array.from({ length: count }, (_, index) => {
+		const version = `1.${count - 1 - index}.0`;
+		return [`## [${version}] - 2026-01-01`, "", "### Fixed", "", `- Fix in ${version}. ${"x".repeat(70_000)}`, ""];
+	});
+	return ["# Changelog", "", "## [Unreleased]", "", ...releases.flat()].join("\n");
+}
+
+/** A one-commit repository holding `content` at `changelogPath`, tagged as a release. */
+async function changelogRepo(changelogPath: string, content: string): Promise<string> {
+	const repoRoot = await fs.mkdtemp(path.join(os.tmpdir(), "clog-floor-"));
+	const git = (...args: string[]) =>
+		$`git ${args}`
+			.cwd(repoRoot)
+			.quiet()
+			.env({
+				...process.env,
+				GIT_CONFIG_GLOBAL: "/dev/null",
+				GIT_CONFIG_SYSTEM: "/dev/null",
+				GIT_AUTHOR_NAME: "t",
+				GIT_AUTHOR_EMAIL: "t@t",
+				GIT_COMMITTER_NAME: "t",
+				GIT_COMMITTER_EMAIL: "t@t",
+			});
+	await git("init", "-b", "main");
+	await Bun.write(path.join(repoRoot, changelogPath), content);
+	await git("add", "-A");
+	await git("commit", "-m", "release");
+	await git("tag", "v1.0.0");
+	return repoRoot;
+}
+
+/** `bun scripts/fix-changelogs.ts --check` against `repoRoot`, as the changelog row runs it. */
+async function runCheck(repoRoot: string): Promise<{ exitCode: number; stdout: string }> {
+	const result =
+		await $`${process.execPath} ${path.join(import.meta.dir, "fix-changelogs.ts")} --check --repo-root ${repoRoot}`
+			.quiet()
+			.nothrow();
+	return { exitCode: result.exitCode, stdout: result.stdout.toString() };
+}
+
+describe("runChangelogFixer release floor", () => {
+	it("fails --check on a package CHANGELOG over the ceiling whose oldest release would bring it under", async () => {
+		const repoRoot = await changelogRepo("packages/foo/CHANGELOG.md", seventyKilobyteReleases(4));
+		try {
+			const check = await runCheck(repoRoot);
+
+			expect(check.stdout).toContain("packages/foo/CHANGELOG.md:");
+			expect(check.stdout).toContain("1 collapsed release(s)");
+			expect(check.exitCode).toBe(1);
+		} finally {
+			await fs.rm(repoRoot, { recursive: true, force: true });
+		}
+	});
+
+	it("passes --check on coding-agent's CHANGELOG over the ceiling with only four releases", async () => {
+		const repoRoot = await changelogRepo("packages/coding-agent/CHANGELOG.md", seventyKilobyteReleases(4));
+		try {
+			const check = await runCheck(repoRoot);
+
+			expect(check.stdout).toContain("Changelogs already clean");
+			expect(check.exitCode).toBe(0);
+		} finally {
+			await fs.rm(repoRoot, { recursive: true, force: true });
+		}
+	});
+
+	it("keeps coding-agent's four newest releases when a collapse cannot fit the ceiling", async () => {
+		const changelogPath = "packages/coding-agent/CHANGELOG.md";
+		const content = seventyKilobyteReleases(6);
+		const repoRoot = await changelogRepo(changelogPath, content);
+		try {
+			const result = await runChangelogFixer({ repoRoot });
+
+			expect(result.changedFiles.map(file => [file.path, file.collapsedReleases])).toEqual([[changelogPath, 2]]);
+			const written = splitArchiveFooter(await Bun.file(path.join(repoRoot, changelogPath)).text());
+			expect(written.body).toBe(`${content.slice(0, content.indexOf("\n\n## [1.1.0]"))}\n`);
+			expect(written.archiveLink).toBeDefined();
 		} finally {
 			await fs.rm(repoRoot, { recursive: true, force: true });
 		}

@@ -561,16 +561,28 @@ function appendArchiveFooter(body: string, archiveLink: string): string {
 }
 
 /**
+ * Releases a collapse always keeps below `[Unreleased]`, by changelog path; any
+ * other changelog keeps one. coding-agent's automatic and default `/changelog`
+ * views show the newest `RECENT_CHANGELOG_ENTRY_LIMIT` (3) releases of the
+ * packaged CHANGELOG.md (`src/utils/changelog.ts`), and two of its tests read
+ * that live file: `test/slash-commands/changelog.test.ts` needs more releases
+ * than that limit, and the `parseChangelog` test in `test/utils/changelog.test.ts`
+ * needs a release before the newest. Four keeps both.
+ */
+const MIN_KEPT_RELEASES_BY_PATH: Partial<Record<string, number>> = { "packages/coding-agent/CHANGELOG.md": 4 };
+
+/**
  * Collapse the oldest release sections of a rendered changelog until the file
- * (including the `archiveLink` footer) fits in `maxBytes`. The first two
- * sections — `[Unreleased]` plus the newest release — are always kept, so the
- * result may exceed `maxBytes` when those alone are over budget. Returns the
- * body without the footer appended.
+ * (including the `archiveLink` footer) fits in `maxBytes`. The first section
+ * (`[Unreleased]`) and the `minKeptReleases` sections after it are always kept,
+ * so the result may exceed `maxBytes` when those alone are over budget. Returns
+ * the body without the footer appended.
  */
 export function collapseChangelogTail(
 	content: string,
 	archiveLink: string,
 	maxBytes: number = MAX_CHANGELOG_BYTES,
+	minKeptReleases = 1,
 ): { content: string; collapsedReleases: number } {
 	const footerBytes = Buffer.byteLength(`\n${archiveLink}\n`, "utf8");
 	if (Buffer.byteLength(content, "utf8") + footerBytes <= maxBytes) {
@@ -582,7 +594,8 @@ export function collapseChangelogTail(
 	for (let index = 0; index < lines.length; index++) {
 		if (isReleaseHeading(lines[index] ?? "")) headingLines.push(index);
 	}
-	if (headingLines.length <= 2) return { content, collapsedReleases: 0 };
+	const minKeptSections = 1 + minKeptReleases;
+	if (headingLines.length <= minKeptSections) return { content, collapsedReleases: 0 };
 
 	// cumulativeBytes[i] = byte length of lines[0..i) with a trailing newline per line.
 	// oxlint-disable-next-line unicorn/no-new-array -- length preallocation
@@ -599,8 +612,8 @@ export function collapseChangelogTail(
 	};
 
 	const budget = maxBytes - footerBytes;
-	let keptSections = 2;
-	for (let candidate = headingLines.length - 1; candidate >= 2; candidate--) {
+	let keptSections = minKeptSections;
+	for (let candidate = headingLines.length - 1; candidate >= minKeptSections; candidate--) {
 		if ((cumulativeBytes[bodyEndBeforeLine(headingLines[candidate] ?? 0)] ?? 0) <= budget) {
 			keptSections = candidate;
 			break;
@@ -958,7 +971,12 @@ export async function runChangelogFixer(options: RunChangelogFixerOptions = {}):
 			const archiveCommit = (await gitMaybe(["rev-list", "-1", "HEAD", "--", changelogPath], repoRoot))?.trim();
 			if (archiveCommit) {
 				const candidateLink = archiveLinkLine(changelogPath, archiveCommit);
-				const collapsed = collapseChangelogTail(body, candidateLink, maxBytes);
+				const collapsed = collapseChangelogTail(
+					body,
+					candidateLink,
+					maxBytes,
+					MIN_KEPT_RELEASES_BY_PATH[changelogPath],
+				);
 				if (collapsed.collapsedReleases > 0) {
 					body = collapsed.content;
 					collapsedReleases = collapsed.collapsedReleases;
