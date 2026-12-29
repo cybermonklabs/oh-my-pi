@@ -214,7 +214,10 @@ export class McpProtocolHandler implements ProtocolHandler {
 	}
 
 	async resolve(url: InternalUrl, context?: ResolveContext): Promise<InternalResource> {
-		const mcpManager = await MCPManager.load();
+		// The calling session's own manager first, as `local://` prefers its caller's mapping: in a multi-session host
+		// (and during a session's startup, before it holds the process slot) the process-global one is another
+		// session's. A caller that names no session reads the process's.
+		const mcpManager = context?.session?.mcpManager ?? (await MCPManager.load());
 		if (!mcpManager) {
 			throw new Error("No MCP manager available. MCP servers may not be configured.");
 		}
