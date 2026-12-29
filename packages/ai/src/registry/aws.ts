@@ -1,4 +1,5 @@
 import * as fs from "node:fs";
+import * as path from "node:path";
 import { $env, $flag } from "@oh-my-pi/pi-utils";
 import { awsSharedFilePaths, hasConfiguredAwsProfile } from "../utils/aws-profile";
 import { AUTHENTICATED_SENTINEL } from "./types";
@@ -43,6 +44,11 @@ function isEc2Host(): boolean {
 	return cachedEc2Host;
 }
 
+// Availability checks can run several times per request. Each synchronous stat
+// can block the event loop for milliseconds on slow filesystems.
+const AWS_SHARED_FILE_CHECK_INTERVAL_MS = 2_000;
+
+let awsFileStamps: { paths: string; checkedAt: number; stamps: string } | undefined;
 let awsProfileProbe: { key: string; value: boolean } | undefined;
 
 /**
@@ -60,27 +66,63 @@ function awsFileStamp(filePath: string): string {
 	}
 }
 
+/** `process.cwd()` throws after the directory is removed, while `../credentials` can still resolve. */
+function currentDirectory(): string | undefined {
+	try {
+		return process.cwd();
+	} catch {
+		return undefined;
+	}
+}
+
+function statAwsSharedFiles(paths: string, credentialsPath: string, configPath: string): string {
+	// Start the interval before stat so the time spent in a slow call counts.
+	const checkedAt = performance.now();
+	const stamps = `${awsFileStamp(credentialsPath)}\u0000${awsFileStamp(configPath)}`;
+	awsFileStamps = { paths, checkedAt, stamps };
+	return stamps;
+}
+
 /**
- * `hasConfiguredAwsProfile` re-reads and re-parses both shared INI files, and
- * availability checks run per request. The result is reused while every
- * environment input and both files' stat stamps are unchanged, so edits from
- * `aws configure` / `aws sso login` are seen on the next call.
+ * Reuse the parsed profile result while its environment inputs and file stamps
+ * match. Environment changes take effect on the next check. File edits can
+ * take up to {@link AWS_SHARED_FILE_CHECK_INTERVAL_MS} to show.
  */
 function hasCachedAwsProfile(): boolean {
 	const { credentialsPath, configPath } = awsSharedFilePaths();
-	const key = [
+	// Keep the paths as given so stat and open resolve `..` after a symlink the
+	// same way. Include the working directory for relative paths.
+	// A rooted Windows path with no drive or share still depends on the current drive.
+	const relative =
+		!path.isAbsolute(credentialsPath) ||
+		!path.isAbsolute(configPath) ||
+		(process.platform === "win32" &&
+			(path.parse(credentialsPath).root.length === 1 || path.parse(configPath).root.length === 1));
+	const directory = relative ? currentDirectory() : "";
+	const paths = [credentialsPath, configPath, directory ?? ""].join("\u0000");
+	const inputs = [
 		$env.AWS_PROFILE,
 		$env.AWS_SDK_LOAD_CONFIG,
 		// `credential_source` profiles resolve against these.
 		!!($env.AWS_ACCESS_KEY_ID && $env.AWS_SECRET_ACCESS_KEY),
 		!!($env.AWS_CONTAINER_CREDENTIALS_RELATIVE_URI || $env.AWS_CONTAINER_CREDENTIALS_FULL_URI),
 		$env.AWS_EC2_METADATA_DISABLED?.toLowerCase() === "true",
-		credentialsPath,
-		awsFileStamp(credentialsPath),
-		configPath,
-		awsFileStamp(configPath),
+		paths,
 	].join("\u0000");
+	const cached = awsFileStamps;
+	const reuse =
+		directory !== undefined &&
+		cached !== undefined &&
+		cached.paths === paths &&
+		performance.now() - cached.checkedAt < AWS_SHARED_FILE_CHECK_INTERVAL_MS;
+	let key = `${inputs}\u0000${reuse ? cached.stamps : statAwsSharedFiles(paths, credentialsPath, configPath)}`;
 	if (awsProfileProbe?.key === key) return awsProfileProbe.value;
+	if (reuse) {
+		// Read against fresh stamps. If the old stamps predate an edit, they can
+		// match again after the edit is undone and retain the wrong answer.
+		key = `${inputs}\u0000${statAwsSharedFiles(paths, credentialsPath, configPath)}`;
+		if (awsProfileProbe?.key === key) return awsProfileProbe.value;
+	}
 	const value = hasConfiguredAwsProfile();
 	awsProfileProbe = { key, value };
 	return value;
