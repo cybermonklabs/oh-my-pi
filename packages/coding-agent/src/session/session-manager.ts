@@ -449,8 +449,16 @@ const EXCLUSIVE_STOP_HOLDER_LOOKUP_MS = 2000;
 
 /** How often an open that waits on a session's file lease (see `#waitForOpenFileClaim`) tries to take it again. */
 const OPEN_FILE_CLAIM_RETRY_MS = 100;
-/** How often {@link SessionManager.newSession} saves again what was recorded while it saved, before it gives up. */
-const LEAVE_PASSES = 4;
+/** How often `/new` saves again what was recorded while it saved, before it gives up with {@link SessionStillWrittenError}. */
+export const LEAVE_PASSES = 4;
+
+/** `/new` did not leave the session: something recorded more each time the session was saved. */
+export class SessionStillWrittenError extends Error {
+	constructor() {
+		super("This session was not left, because it is still being written to. Repeat the command.");
+		this.name = "SessionStillWrittenError";
+	}
+}
 
 /**
  * `moveTo` refused and left the session where it was: another live omp
@@ -2857,6 +2865,8 @@ export class SessionManager {
 	 * {@link dropSession} leaves out, an unsaved edit goes too. `logged`: the log names the edit it is left without.
 	 */
 	#refusedSessionSwitch: { generation: number; count: number; revision?: number; logged?: true } | undefined;
+	/** The state in which the store had confirmed everything of this session, or what a second call gives up. */
+	#savedToLeave: { generation: number; count: number; revision: number } | undefined;
 	/**
 	 * Set while {@link dropSession} deletes the current session file. Until it
 	 * settles nothing writes that path: appends stay in memory past the
@@ -9239,15 +9249,9 @@ export class SessionManager {
 			options?.parentSession !== undefined && isAutomaticForkTrigger(options.forkTrigger)
 				? await this.resolveBranchOrigin(null)
 				: undefined;
-		await this.#saveOrRefuse(options);
-		// The last question stands in the step that leaves the session: what was recorded while the store answered is
-		// saved too, and what it has not confirmed by now it can still refuse.
-		for (let pass = 0; options?.drop !== true && this.#lacksSave(); pass++) {
-			if (pass === LEAVE_PASSES)
-				throw new Error("This session was not left, because it is still being written to. Repeat the command.");
-			await Promise.all(this.#pendingAppendConfirmations);
-			await this.#saveOrRefuse(options);
-		}
+		// Nothing awaits between the last answer of the store and the step that leaves the session.
+		if (options?.drop === true) await this.#saveOrRefuse(options);
+		else if (!this.isSavedForNewSession()) await this.#saveToLeave();
 		if (options?.drop !== true) this.#logLostEdit();
 		this.#refusedSessionSwitch = undefined;
 		this.#recordLeftSession(this.#sessionId, this.#sessionFile);
@@ -9258,17 +9262,43 @@ export class SessionManager {
 
 	/**
 	 * What {@link newSession} asks first, for a caller that ends other parts of the session for the switch: it asks before
-	 * it does, and again before the switch.
+	 * it does, and again until {@link isSavedForNewSession}. {@link newSession} then leaves in the step that calls it.
 	 */
 	async saveBeforeNewSession(): Promise<void> {
 		try {
 			await this.#flushForLeaving();
 		} catch (error) {
-			if (this.#abandonsUnsaved()) return;
-			this.#refusedSessionSwitch = this.#unsavedState();
-			throw error;
+			if (!this.#abandonsUnsaved()) {
+				this.#refusedSessionSwitch = this.#unsavedState();
+				throw error;
+			}
 		}
+		await this.#saveToLeave();
+	}
+
+	/** Whether nothing was recorded or changed since {@link saveBeforeNewSession} resolved. */
+	isSavedForNewSession(): boolean {
+		const saved = this.#savedToLeave;
+		return (
+			!this.#pendingWholeRewrite &&
+			saved?.generation === this.#entriesGeneration &&
+			saved.count === this.#entries.length &&
+			saved.revision === this.#bodyRevision
+		);
+	}
+
+	/**
+	 * {@link #saveOrRefuse}, until the store has confirmed what was recorded while it answered too: what it has not
+	 * confirmed it can still refuse.
+	 */
+	async #saveToLeave(): Promise<void> {
 		await this.#saveOrRefuse();
+		for (let pass = 0; this.#lacksSave(); pass++) {
+			if (pass === LEAVE_PASSES) throw new SessionStillWrittenError();
+			await Promise.all(this.#pendingAppendConfirmations);
+			await this.#saveOrRefuse();
+		}
+		this.#savedToLeave = this.#unsavedState();
 	}
 
 	/**

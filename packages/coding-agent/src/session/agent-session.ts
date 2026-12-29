@@ -725,6 +725,7 @@ import { classifyTitleDrift } from "./title-drift-classifier";
 import {
 	cleanupEmptyMoveSession,
 	extractSessionInit,
+	LEAVE_PASSES,
 	newestCopiedEntryId,
 	type SessionBranchOrigin,
 	type SessionClaimHandle,
@@ -732,6 +733,7 @@ import {
 	SessionExclusiveStopError,
 	SessionForkSourceChangedError,
 	SessionManager,
+	SessionStillWrittenError,
 } from "./session-manager";
 import { movesConversation } from "./session-listing";
 import { SessionMemory, type SessionMemoryHost } from "./session-memory";
@@ -19984,6 +19986,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#flushExcludedRows();
 			// Asked before anything of the session ends, the reset below included: a refusal leaves it as it is.
 			if (options?.drop !== true) await this.sessionManager.saveBeforeNewSession();
+			const jobs = this.#asyncJobManager?.getRunningJobs({ ownerId: this.#agentId }).length ?? 0;
 			this.#cancelOwnAsyncJobs(plainTurnAbortReason("stop"));
 			this.#closeAllProviderSessions("new session");
 			// Waiting cells have not captured a target; only cancelled outgoing execution belongs before this reset.
@@ -19993,6 +19996,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			try {
 				advisorRecordersDetached = true;
 				await this.#advisors.drainAndDetachRecorders();
+				// What ended above can have recorded more. The store answers for it before anything is emptied, and the
+				// manager leaves in the step that empties it, so a refusal costs the jobs alone.
+				for (let pass = 0; options?.drop !== true && !this.sessionManager.isSavedForNewSession(); pass++) {
+					try {
+						if (pass === LEAVE_PASSES) throw new SessionStillWrittenError();
+						await this.sessionManager.saveBeforeNewSession();
+					} catch (error) {
+						if (jobs === 0) throw error;
+						throw new Error(`${toError(error).message} Its background jobs were stopped.`, { cause: error });
+					}
+				}
 				this.#releaseQueuedInputReservations();
 				this.#sessionGeneration = ++this.#sessionGenerationSequence;
 				this.agent.reset();
@@ -20011,8 +20025,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					} catch (err) {
 						logger.error("Failed to delete session during /delete", { err });
 					}
-				} else {
-					await this.sessionManager.saveBeforeNewSession();
 				}
 				const header = this.sessionManager.getHeader();
 				try {
