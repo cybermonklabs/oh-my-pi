@@ -129,8 +129,9 @@ describe("journal-ns move", () => {
 		return writer;
 	}
 
+	/** A slot is keyed by its name under the directory's policy: a folding volume keys the fold, not the spelling. */
 	function recordOf(file: string): DecisionRecord {
-		return decisionRecordOf(path.dirname(file), path.basename(file)).record;
+		return decisionRecordOf(path.dirname(file), mutableFamily(file).slotKey).record;
 	}
 
 	/** Replace `file`'s decision record body under its directory's gate (a state a stopped flow leaves). */

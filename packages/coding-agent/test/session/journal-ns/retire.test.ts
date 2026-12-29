@@ -427,11 +427,16 @@ say(ns.tryWithGates([fam], gates => ns.retireOwned(gates, writer, { kind: "delet
 			expect(fs.readFileSync(destination, "utf8")).toBe(source.initial);
 		});
 
-		it("an unlink that took effect before a failed directory flush settles the retirement", async () => {
+		it("a failure after an unlink that took effect settles the retirement", async () => {
 			const { file, sessionId } = live(path.join(scratch.dir, "flush.jsonl"));
 			const incarnation = recordOf(file).incarnation;
 			const selection = ok(await selectForDelete(file, sessionId));
 			const writer = await bound(file, sessionId, "maintenance");
+			// The step the module takes after its unlink is the directory flush, and the failure injected here is that
+			// flush's. A host that cannot open a directory for fsync is given no such flush by the module, so there the
+			// failure its path can have is the unlink's own ENOENT over a name already gone: the test removes the name
+			// first and lets the module's unlink report it. Both leave the name absent inside the retirement.
+			const flushesDirectories = process.platform !== "win32";
 			const realFsync = fs.fsyncSync;
 			let armed = false;
 			let fired = false;
@@ -445,7 +450,14 @@ say(ns.tryWithGates([fam], gates => ns.retireOwned(gates, writer, { kind: "delet
 			}) as typeof fs.fsyncSync);
 			__setJournalNsHooksForTests({
 				retireUnlink: target => {
-					if (target === file) armed = true;
+					if (target !== file) return;
+					if (flushesDirectories) {
+						armed = true;
+						return;
+					}
+					fs.unlinkSync(target);
+					// The name must be gone before the module's own unlink runs, or that unlink succeeds and nothing fails.
+					fired = !fs.existsSync(target);
 				},
 			});
 			let result: unknown;
@@ -457,7 +469,7 @@ say(ns.tryWithGates([fam], gates => ns.retireOwned(gates, writer, { kind: "delet
 				spy.mockRestore();
 				__setJournalNsHooksForTests(undefined);
 			}
-			// The instrument: the fault fired inside the module, after its unlink, and the name is gone.
+			// The instrument: the fault took effect at the module's unlink step, and the name is gone.
 			expect(fired).toBe(true);
 			expect(fs.existsSync(file)).toBe(false);
 			const after = recordOf(file);
