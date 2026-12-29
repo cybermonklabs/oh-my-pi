@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# prepare.sh <green|red|published> <h53|h68>: bun and the program under test.
+# prepare.sh <green|red|published> <h53|h68|h68acct>: bun and the program under test.
 #   green:     e02821018319 as it is (checked out at $GITHUB_WORKSPACE/tree).
 #   red:       the same tree with the repair's change to its source taken out (git diff <commit>^ <commit> -- <src>
 #              applied in reverse, as .github/slt/unit.sh does).
@@ -15,7 +15,7 @@ h53)
 	probe='if (this.#exclusiveRetryFallbackRole !== undefined) return false;'
 	probe_file=packages/coding-agent/src/session/turn-recovery.ts
 	;;
-h68)
+h68 | h68acct)
 	commit=a24892b4eedda4aeabb7badf6c9962bd76039500
 	src="packages/coding-agent/src/task/persisted-revive.ts packages/coding-agent/src/task/subagent-session-options.ts"
 	probe='...(parts.stored ? spec.prepared.parentPolicy : undefined),'

@@ -60,15 +60,31 @@ export class Stub {
 	}
 }
 
-export interface StubModel {
-	provider: "fireworks" | "stub";
-	id: string;
-}
+/** The default agent directory under `home`; PI_CODING_AGENT_DIR names it too, so every build reads the same one. */
+export const agentDir = (home: string) => path.join(home, ".omp", "agent");
 
-/** A HOME with an agent directory: models.yml with the two providers on the stub, config.yml, and agent files. */
-export function makeHome(dir: string, port: number, config: string, agents: Record<string, string> = {}): string {
+/** The clean environment of every program of a case. */
+export const ompEnv = (home: string): Record<string, string> => ({
+	HOME: home,
+	PATH: "/usr/local/bin:/usr/bin:/bin",
+	TMPDIR: path.join(home, "tmp"),
+	TERM: "dumb",
+	PI_CODING_AGENT_DIR: agentDir(home),
+});
+
+/**
+ * A HOME with an agent directory: models.yml with the providers `fireworks` and `stub` on the stub (with `anthropic`,
+ * also the built-in Anthropic provider's URL), config.yml, and agent files.
+ */
+export function makeHome(
+	dir: string,
+	port: number,
+	config: string,
+	agents: Record<string, string> = {},
+	options: { anthropic?: boolean } = {},
+): string {
 	const h = path.join(dir, "home");
-	const agent = path.join(h, "agent");
+	const agent = agentDir(h);
 	mkdirSync(path.join(agent, "agents"), { recursive: true });
 	mkdirSync(path.join(h, "tmp"), { recursive: true });
 	const row = (id: string) =>
@@ -89,11 +105,19 @@ export function makeHome(dir: string, port: number, config: string, agents: Reco
 			"    api: openai-completions",
 			"    models:",
 			row("main") + row("mini"),
+			...(options.anthropic ? ["  anthropic:", `    baseUrl: http://127.0.0.1:${port}/anthropic`, ""] : []),
 		].join("\n"),
 	);
 	writeFileSync(path.join(agent, "config.yml"), `providers:\n  cacheWarming: off\n${config}`);
 	for (const [name, text] of Object.entries(agents)) writeFileSync(path.join(agent, "agents", `${name}.md`), text);
 	return h;
+}
+
+/** `omp auth import <file>` with the case's environment: the stored credentials of every later program. */
+export async function importCredentials(home: string, file: string): Promise<{ code: number; output: string }> {
+	const proc = Bun.spawn([...OMP_CMD, "auth", "import", file], { cwd: home, env: ompEnv(home), stdout: "pipe", stderr: "pipe" });
+	const [o, e, code] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
+	return { code, output: (o + e).slice(-1500) };
 }
 
 export type Answer = { kind: string; status?: string; sessionSettled?: boolean; error?: unknown };
@@ -117,13 +141,7 @@ export class Rpc {
 			[...OMP_CMD, "--mode", "rpc", "--no-extensions", "--no-skills", "--no-rules", "--no-lsp", "--no-title", "--no-context-files", ...args],
 			{
 				cwd,
-				env: {
-					HOME: home,
-					PATH: "/usr/local/bin:/usr/bin:/bin",
-					TMPDIR: path.join(home, "tmp"),
-					TERM: "dumb",
-					PI_CODING_AGENT_DIR: path.join(home, "agent"),
-				},
+				env: ompEnv(home),
 				stdin: "pipe",
 				stdout: "pipe",
 				stderr: "pipe",
@@ -192,6 +210,14 @@ export class Rpc {
 	dump(file: string) {
 		writeFileSync(file, this.frames.map(f => JSON.stringify(f).slice(0, 2000)).join("\n"));
 	}
+	/** Frames from index `from` whose JSON holds `needle`. */
+	framesWith(needle: string, from = 0): string[] {
+		return this.frames
+			.slice(from)
+			.map(f => JSON.stringify(f))
+			.filter(s => s.includes(needle))
+			.map(s => s.slice(0, 600));
+	}
 }
 
 /** Every `.jsonl` file under `dir`. */
@@ -220,3 +246,41 @@ export const records = (file: string): any[] =>
 				return [];
 			}
 		});
+
+/** The subagent transcripts under `home`: the files whose `session_init` holds a spawn spec. */
+export function subagentFiles(home: string): string[] {
+	return jsonlFiles(home).filter(f => records(f).some(r => r.type === "session_init" && r.spawnSpec));
+}
+
+/** Rewrites each `session_init` line of `file` through `edit`, as a writer of the session store does. */
+export function editSpawnSpecs(file: string, edit: (spec: any) => void): number {
+	let changed = 0;
+	const lines = readFileSync(file, "utf8")
+		.split("\n")
+		.map(line => {
+			if (!line.trim()) return line;
+			const r = JSON.parse(line);
+			if (r.type !== "session_init" || !r.spawnSpec || typeof r.spawnSpec !== "object") return line;
+			edit(r.spawnSpec);
+			changed++;
+			return JSON.stringify(r);
+		});
+	writeFileSync(file, lines.join("\n"));
+	return changed;
+}
+
+/** The workspace roots of a transcript's header. */
+export const headerRoots = (file: string): unknown => records(file).find(r => r.type === "session")?.additionalDirectories;
+
+/** `alpha` / `beta` for this lane's extra workspace folders. */
+export const shortRoots = (roots: unknown) =>
+	Array.isArray(roots) ? roots.map(r => /extra-(alpha|beta)/.exec(String(r))?.[1] ?? String(r)) : roots;
+
+export type SpecState = "healthy" | "damaged" | "missing";
+
+/** Leaves the stored policy part as it is, gives it a shape no spawn writes, or removes it. */
+export function damage(file: string, state: SpecState): number {
+	if (state === "damaged") return editSpawnSpecs(file, spec => (spec.policy.taskDepth = "x"));
+	if (state === "missing") return editSpawnSpecs(file, spec => delete spec.policy);
+	return 0;
+}

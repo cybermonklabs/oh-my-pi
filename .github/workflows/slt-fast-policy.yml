@@ -1,9 +1,11 @@
 name: small losses tester, fast-policy
 
 # Scratch branch infra-8609/small-losses-tester only (INFRA-8609, tester SmallLossesTester, lane fast-policy). Real omp
-# (--mode rpc) against a scripted OpenAI chat-completions server on 127.0.0.1, for two repairs of e02821018319:
+# (--mode rpc) against a scripted model server (OpenAI chat completions, Anthropic Messages) on 127.0.0.1, for two
+# repairs of e02821018319:
 #   h53 (e24fc8d4e13d): a subagent held to its own model list, whose Fireworks Fast model answers 503.
-#   h68 (a24892b4eedd): a cold revive of a subagent whose stored policy part is healthy, damaged or missing.
+#   h68, h68acct (a24892b4eedd): a cold revive of a subagent whose stored policy part is healthy, damaged or missing;
+#   read: its workspace folders (h68) and its Anthropic OAuth account while its parent pins another one (h68acct).
 # Trees: green (e02821018319), red (the same with the repair's change to its source taken out), published (the
 # release binary). Gates nothing.
 on:
@@ -33,7 +35,7 @@ jobs:
       fail-fast: false
       matrix:
         tree: [green, red, published]
-        suite: [h53, h68]
+        suite: [h53, h68, h68acct]
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -57,9 +59,9 @@ jobs:
           path: ${{ github.workspace }}/tree/packages/natives/native
       - name: bun and the program (${{ matrix.tree }})
         run: bash tool/.github/slt/fast-policy/prepare.sh "${{ matrix.tree }}" "${{ matrix.suite }}"
-      # The program sees Fireworks models; no request may reach the real provider.
+      # The program sees Fireworks and Anthropic models; no request may reach a real provider.
       - name: real provider hosts point nowhere
-        run: echo "127.0.0.1 api.fireworks.ai fireworks.ai" | sudo tee -a /etc/hosts
+        run: echo "127.0.0.1 api.fireworks.ai fireworks.ai api.anthropic.com console.anthropic.com claude.ai platform.claude.com" | sudo tee -a /etc/hosts
       - name: cases (${{ matrix.suite }})
         run: bash tool/.github/slt/fast-policy/run.sh "${{ matrix.tree }}" "${{ matrix.suite }}"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
