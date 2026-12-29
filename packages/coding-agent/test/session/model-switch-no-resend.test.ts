@@ -397,7 +397,8 @@ describe("the request after a model switch across a compaction boundary", () => 
 	// the requested model at a turn boundary once that model can serve: the run ends there and a new run's route hook
 	// installs it with the history it reads. That run's agent_start comes before its route hook.
 	it("a fallback run on gpt-5.4 that returns to Claude in a new run: Claude's first request sends each turn once", async () => {
-		const start = Date.now();
+		// Noon: past midnight, the clock set ahead below would add the new day's date reminder to the request.
+		const start = new Date().setHours(12, 0, 0, 0);
 		const until = start + 10 * 60_000;
 		setSystemTime(new Date(start));
 		cleanups.push(() => setSystemTime());
