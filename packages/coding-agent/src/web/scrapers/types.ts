@@ -49,7 +49,9 @@ const USER_AGENTS = [
 /**
  * Statuses sites answer a user agent they refuse with (999 is LinkedIn's), whatever the body
  * says: a bare nginx "403 Forbidden" page, SEC's "Undeclared Automated Tool" page or a 429
- * keyed on the agent all serve the page to the next user agent.
+ * keyed on the agent all serve the page to the next user agent. A refusal that carries a
+ * rate-limit counter (`X-RateLimit-Remaining`) is final: the site counts the client, not its
+ * user agent, so another agent gets the same answer and spends the same quota.
  */
 const BLOCKED_STATUSES = new Set([403, 429, 503, 999]);
 
@@ -200,7 +202,9 @@ export async function loadPage(url: string, options: LoadPageOptions = {}): Prom
 			const finalUrl = response.url;
 
 			const lastAgent = !rotates || attempt === USER_AGENTS.length - 1;
-			if (!lastAgent && BLOCKED_STATUSES.has(response.status)) {
+			const finalAnswer =
+				lastAgent || (BLOCKED_STATUSES.has(response.status) && response.headers.has("x-ratelimit-remaining"));
+			if (!finalAnswer && BLOCKED_STATUSES.has(response.status)) {
 				void response.body?.cancel().catch(() => {});
 				// A refusal whose header names its wall is kept in case later agents fare no better; its
 				// body is not read, so rotation costs what it did. A 2xx challenge kept later wins.
@@ -218,7 +222,7 @@ export async function loadPage(url: string, options: LoadPageOptions = {}): Prom
 				continue;
 			}
 
-			if (response.status === 429 && !retried429) {
+			if (response.status === 429 && lastAgent && !retried429) {
 				// Rate limited under the last user agent: retry it once, honoring a bounded
 				// Retry-After. The wait observes the caller's signal so an Esc during the backoff
 				// does not stall for up to the full delay.
@@ -243,7 +247,7 @@ export async function loadPage(url: string, options: LoadPageOptions = {}): Prom
 			if (!responseBody) {
 				// Once a wall is known, an error under another agent only means trying the next one.
 				if (!response.ok && lastBlockedResponse) {
-					if (!lastAgent) continue;
+					if (!finalAnswer) continue;
 					return lastBlockedResponse;
 				}
 				// A successful response can still be bodyless (HTTP 204, or a null
@@ -264,14 +268,14 @@ export async function loadPage(url: string, options: LoadPageOptions = {}): Prom
 				truncated: responseBody.truncated,
 				blockedBy,
 			};
-			if (blockedBy && !lastAgent) {
+			if (blockedBy && !finalAnswer) {
 				// A 2xx challenge outranks a refusal's wall: remote readers can still get past it.
 				if (!lastBlockedResponse || response.ok) lastBlockedResponse = result;
 				continue;
 			}
-			// The last agent's error yields to a saved wall, unless both are walls and the saved one is a refusal.
+			// The final answer's error yields to a saved wall, unless both are walls and the saved one is a refusal.
 			if (!response.ok && lastBlockedResponse && (!blockedBy || (lastBlockedResponse.status ?? 0) < 300)) {
-				if (!lastAgent) continue;
+				if (!finalAnswer) continue;
 				return lastBlockedResponse;
 			}
 			return result;
