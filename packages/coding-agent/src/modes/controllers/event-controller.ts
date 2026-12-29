@@ -2821,9 +2821,14 @@ export class EventController {
 	 * program status stays `working`: the session's own continuation follows
 	 * (`yielded: false`), or queued input, a peer message, a background job or a
 	 * child agent resumes it (`yielded: true`), or the run's `agent_end` closes it.
+	 * With nothing to wait for but a running extension command, the working row goes.
 	 */
 	async #handleAgentPause(event: Extract<AgentSessionEvent, { type: "agent_pause" }>): Promise<void> {
-		if (event.yielded) this.showAsyncWait();
+		if (event.yielded) {
+			this.showAsyncWait();
+			const view = this.ctx.viewSession;
+			if (!event.awaiting && !view.isStreaming && view === this.ctx.session) this.ctx.clearWorking("turn");
+		}
 		// The plan-mode reconciler queues a model switch to apply once the current
 		// stream ends; the continuation must not run on the old model.
 		await this.ctx.flushPendingModelSwitch();

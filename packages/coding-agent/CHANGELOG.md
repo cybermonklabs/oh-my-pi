@@ -189,6 +189,7 @@ The fork's earlier release notes are archived in [packages/coding-agent/CHANGELO
 
 ### Fixed
 
+- A prompt sent while an extension command still runs is answered when its own turn ends, over RPC too, and the "Working…" row goes away then; both waited until the command ended.
 - A negative `retry.maxDelayMs` no longer takes the waits away between the tries of a compaction's last summary.
 - Memory instructions, auto-learn guidance, the auto-learn capture prompt and the `recall`, `reflect` and `memory_edit` descriptions now name only the tools the session can call, by the names it calls them (for an aliased tool, its wire name, such as `learn_project`); `learn` guidance no longer needs `manage_skill`, and an advisor's memory block names none and carries the same memory as the session's prompt, from one read per prompt build.
 - A compaction or branch summary that the model answers with nothing is tried again like any other failure and fails when no answer has text. The conversation stays as it was; before, omp stored the empty summary, reported "Compaction complete" and the model lost the older messages.

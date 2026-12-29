@@ -2331,6 +2331,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#admittedSubmissionsSettled: PromiseWithResolvers<void> | undefined;
 	/** Run-local admission wait; excluded aside admissions (replaced transcript or ACP-deferred) still belong to the full submission drain above. */
 	#admittedRunSubmissionsSettled: PromiseWithResolvers<void> | undefined;
+	/** Extension command handlers now running. Each is an admitted submission until it returns. */
+	#runningExtensionCommandCount = 0;
 	/** Steers accepted but still being prepared (mentions, images) before they reach the agent queue. */
 	readonly #preparingSteers = new Set<Promise<void>>();
 	/** Prompt preparation that can open a run, separate from settlement of local command handlers. */
@@ -9753,7 +9755,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#checkRun(): void {
 		if (!this.#runActive || this.#isDisposed) return;
 		if (this.isStreaming || this.#postPromptTasks.size > 0 || this.#abortUnwinds.size > 0) return;
-		if (this.#hasAdmittedRunSubmission() || this.#settleCallbackFlushes > 0) return;
+		if (this.#settleCallbackFlushes > 0) return;
+		if (this.#hasAdmittedRunSubmission()) {
+			this.#pauseBesideCommand();
+			return;
+		}
 		// Transitions and `/compact` detach the agent while they abort and rebuild; the
 		// reconnect re-checks.
 		if (this.#unsubscribeAgent === undefined) return;
@@ -9786,6 +9792,20 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// the settle): nothing polls the queue any more, so it starts the next run.
 		this.#drainStrandedQueuedMessages();
 		if (!end.extensionEndNotified) void this.#notifyExtensionsLoopEnd(end.activeMessages);
+	}
+
+	/**
+	 * A running extension command holds the run open. Once nothing else does, announce that the last loop yielded, so
+	 * its prompt is answered now; the run itself still ends after the command. A loop that a session change stopped
+	 * has no end to announce, and a route stop is reported by the run's end alone.
+	 */
+	#pauseBesideCommand(): void {
+		const end = this.#loopEnd;
+		if (!end?.yielded || this.#routeStopped || this.#unsubscribeAgent === undefined) return;
+		if (this.#admittedSubmissionCount > this.#inactiveAsideAdmissionCount() + this.#runningExtensionCommandCount) {
+			return;
+		}
+		this.#pauseLoop(end, this.#wakeSources() !== undefined);
 	}
 
 	/** Whether the latest model turn ended on its own with an answer: no error, abort, or stop mid-tool-use. */
@@ -16112,6 +16132,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 		const ctx = this.#extensionRunner.createCommandContext(command.extensionPath);
 
+		// The last loop may have yielded while this command was being admitted.
+		this.#runningExtensionCommandCount++;
+		this.#scheduleRunCheck();
 		try {
 			await this.#extensionRunner.runScoped(() => command.handler(args, ctx));
 			return "ran";
@@ -16123,6 +16146,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				error: err instanceof Error ? err.message : String(err),
 			});
 			return "failed";
+		} finally {
+			this.#runningExtensionCommandCount--;
 		}
 	}
 

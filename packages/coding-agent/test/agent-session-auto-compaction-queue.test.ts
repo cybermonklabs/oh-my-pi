@@ -702,6 +702,29 @@ describe("AgentSession auto-compaction queue resume", () => {
 		});
 	}
 
+	it.each(["already runs when", "is sent while"])(
+		"wakes for a message held by idle compaction only after a command that %s the compaction runs",
+		async start => {
+			const releasePark = holdParkCommand();
+			let command = start === "already runs when" ? session.prompt("/park") : undefined;
+			const held = await holdIdleCompaction();
+			const delivered = deliverPing(session);
+			command ??= session.prompt("/park");
+			await held.finishAfterYield();
+			await delivered;
+			await settleTurn();
+			// The command goes on in an idle session.
+			expect(held.order).toEqual(["compaction ended"]);
+			expect(session.isStreaming).toBe(false);
+
+			releasePark();
+			expect(await command).toBe(false);
+			await until(() => held.order.includes("agent_start"), "the held message to start its turn");
+			await session.waitForIdle();
+			expect(held.compactedAtRequest).toEqual([true]);
+		},
+	);
+
 	// `keptNudge`: how many copies of a held nudge survive in transcript and context. An abort only kills the turn;
 	// /new must not surface the message in the transcript that replaced the one it was sent to.
 	const supersessions: Array<
