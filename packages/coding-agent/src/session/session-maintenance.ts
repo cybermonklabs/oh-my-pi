@@ -2674,29 +2674,40 @@ export class SessionMaintenance {
 	 */
 	async handoff(customInstructions?: string, options?: SessionHandoffOptions): Promise<HandoffResult | undefined> {
 		if (this.isCompacting) throw new Error("Compaction already in progress");
-		this.cancelSpeculation();
-		const model = this.#model;
-		if (!model) throw new Error("No model selected for handoff");
-		// The handoff reads the whole branch: a session read from its newest compaction on reads the entries before
-		// the cut first, or the read meets its fence.
-		if (!this.#host.sessionManager.isHistoryLoaded()) {
-			await this.#host.sessionManager.loadHistory();
-			if (this.isCompacting) throw new Error("Compaction already in progress");
-		}
-		const entries = this.#host.sessionManager.getBranch();
-		const messageCount = entries.filter(e => e.type === "message").length;
-		if (messageCount < 2) throw new Error("Nothing to hand off (no messages yet)");
-		const compactionSettings = this.#compactionSettings;
-		const preparation = prepareCompaction(
-			entries,
-			resolveMethodSettings(compactionSettings, "handoff"),
-			model,
-			this.#tokenizer,
-		);
-		if (!preparation) throw new Error("Nothing to hand off (already compacted)");
 		const cleanup = Promise.withResolvers<void>();
 		this.#handoffCleanup = cleanup.promise;
 		try {
+			// Claim first, cancel second, as `compact()` does. `cancelSpeculation()` fires the speculative side
+			// request's abort signal on this stack, so an abort listener runs inside this call: with the claim
+			// already stored, a handoff that listener starts is refused above instead of installing a second
+			// cleanup promise and clearing this one while this handoff still generates. The cancellation stays
+			// ahead of the model check, the history read and the preparation, so whatever a listener does to the
+			// branch is already done when this handoff snapshots it.
+			this.cancelSpeculation();
+			const model = this.#model;
+			if (!model) throw new Error("No model selected for handoff");
+			// The handoff reads the whole branch: a session read from its newest compaction on reads the entries
+			// before the cut first, or the read meets its fence. The claim refuses another handoff and /compact
+			// for the whole read, but a pass that was already waiting for this read asked for admission before
+			// the claim existed and installs its controller when the read returns. So ask again here, for the
+			// other controllers and never for this handoff's own claim, which is the thing being held.
+			if (!this.#host.sessionManager.isHistoryLoaded()) {
+				await this.#host.sessionManager.loadHistory();
+				if (this.#compactionAbortController !== undefined || this.#autoCompactionAbortController !== undefined) {
+					throw new Error("Compaction already in progress");
+				}
+			}
+			const entries = this.#host.sessionManager.getBranch();
+			const messageCount = entries.filter(e => e.type === "message").length;
+			if (messageCount < 2) throw new Error("Nothing to hand off (no messages yet)");
+			const compactionSettings = this.#compactionSettings;
+			const preparation = prepareCompaction(
+				entries,
+				resolveMethodSettings(compactionSettings, "handoff"),
+				model,
+				this.#tokenizer,
+			);
+			if (!preparation) throw new Error("Nothing to hand off (already compacted)");
 			const result = await this.#host.generateHandoffDocument(customInstructions, options);
 			if (!result) return undefined;
 			const { summary, details } = handoffSummaryFromDocument(result.document, preparation);
