@@ -28,6 +28,20 @@ export function asRecord(value: unknown): Record<string, unknown> | null {
 	return isRecord(value) ? value : null;
 }
 
+/** The `Error` and `String` built-ins as this module loaded them, so a thrown value that replaces a global cannot break the conversion. */
+const NativeError = Error;
+const nativeString = String;
+
+/**
+ * A thrown value as an `Error`. Never throws itself, given the built-ins captured at load, and reads nothing on the
+ * value: anything that is `instanceof Error` (a subclass, a `DOMException`) is returned as itself. Reading a property
+ * of the returned error can still throw when the thrown object is hostile (a getter or a Proxy that throws). Use
+ * `errorText` for text.
+ */
 export function toError(value: unknown): Error {
-	return value instanceof Error ? value : new Error(String(value));
+	try {
+		return value instanceof NativeError ? value : new NativeError(nativeString(value));
+	} catch {
+		return new NativeError("Non-error value thrown");
+	}
 }
