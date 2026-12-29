@@ -1,4 +1,4 @@
-"""usage: python3 -I limits.py <dir with opt-fork-*/fork.txt> [program, default branch]   (INFRA-8609, scratch)
+"""usage: python3 -I limits.py <dir with opt-fork-*/fork.txt> [program, default branch] [beside, default published]   (INFRA-8609, scratch)
 
 Part 1's table (median / p90 / max) and its limits: a program's calls beside the published release's at 4 GiB,
 less than 10 ms more in the median and in the 90th percentile, and no growth from 0.5 to 10 GiB.
@@ -8,6 +8,7 @@ import os
 import sys
 
 who = sys.argv[2] if len(sys.argv) > 2 else "branch"
+ref = sys.argv[3] if len(sys.argv) > 3 else "published"
 got: dict[tuple, dict] = {}
 strace, by_command = {}, {}
 for sub in sorted(os.listdir(sys.argv[1])):
@@ -33,14 +34,14 @@ for (label, gib, mode), rs in sorted(got.items(), key=lambda x: (x[0][2], x[0][1
 
 print()
 for mode in ("serial", "sub4"):
-    for r, p in zip(got.get((who, 4.0, mode), []), got.get(("published", 4.0, mode), [])):
+    for r, p in zip(got.get((who, 4.0, mode), []), got.get((ref, 4.0, mode), [])):
         for what in ("call_ms", "timer_gap_in_call_ms"):
             for q in ("median", "p90"):
                 more = round(r[what][q] - p[what][q], 1)
-                print(f"{mode} 4 GiB {what} {q}: {who} - published = {more:+} ms: {'within' if more < 10 else 'OVER'} 10 ms{' (within 3 ms of the limit)' if abs(more - 10) <= 3 else ''}")
+                print(f"{mode} 4 GiB {what} {q}: {who} - {ref} = {more:+} ms: {'within' if more < 10 else 'OVER'} 10 ms{' (within 3 ms of the limit)' if abs(more - 10) <= 3 else ''}")
 for mode in ("serial", "sub4"):
     for what in ("call_ms", "timer_gap_in_call_ms"):
-        for label in (who, "published"):
+        for label in (who, ref):
             row = [f"{gib:g} GiB {f(r[what])}" for gib in (0.5, 4.0, 10.0) for r in got.get((label, gib, mode), [])]
             print(f"growth, {label} {mode} {what}: " + "; ".join(row))
 print()

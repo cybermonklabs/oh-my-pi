@@ -10,28 +10,13 @@
       "release": "v18.18.6-sami.20261226-233647"
     }
   },
-  "cost": [],
-  "track": [
+  "cost": [
     {
-      "name": "limit-0",
-      "modes": "limit:256 limit:192",
-      "programs": "base branch published",
-      "yama": "",
-      "autobg": ""
-    },
-    {
-      "name": "limit-1",
-      "modes": "limit:160 limit:128",
-      "programs": "base branch published",
-      "yama": "",
-      "autobg": ""
-    },
-    {
-      "name": "limit-2",
-      "modes": "limit:u20 limit:u40",
-      "programs": "base branch published",
-      "yama": "",
-      "autobg": ""
+      "program": "branch",
+      "fill": "0.5-4-10",
+      "what": "ladder",
+      "n": 1
     }
-  ]
+  ],
+  "track": []
 }

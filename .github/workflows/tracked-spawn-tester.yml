@@ -91,6 +91,18 @@ jobs:
           mkdir -p runs
           timeout -k 5 900 python3 -I run.py "$OMP" "${{ matrix.row.program }}-fifo" "${{ matrix.row.fill }}" serial 24 --commands fifo.json | tee -a "$RUNNER_TEMP/fork.txt"
           timeout -k 5 900 python3 -I run.py "$OMP" "${{ matrix.row.program }}-fifo-strace" "${{ matrix.row.fill }}" serial 6 --commands fifo.json --strace | tee -a "$RUNNER_TEMP/fork.txt"
+      - name: "Both programs and every size on this one runner, in turn"
+        if: contains(matrix.row.what, 'ladder')
+        run: |
+          mkdir -p tracked-spawn-tester/runs
+          for fill in 0.5 4 10; do
+            for p in branch published; do
+              omp=$(tracked-spawn-tester/fetch.sh "$p")
+              for mode in "serial 31" "sub4 8"; do
+                (cd tracked-spawn-tester && timeout -k 5 900 python3 -I run.py "$omp" "$p-same" "$fill" $mode) | tee -a "$RUNNER_TEMP/fork.txt"
+              done
+            done
+          done
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
