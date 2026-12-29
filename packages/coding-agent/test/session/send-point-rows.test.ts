@@ -82,14 +82,29 @@ function entryOf(session: AgentSession, text: string): string {
 	return entry.id;
 }
 
-/** The marks of each Anthropic request `fetch` received, in order. */
+/**
+ * What each Anthropic request the stub answered carries beside its marks, in the order the stub answered them: the
+ * Anthropic message thread it continues, if any, and how many messages it sends. Refilled by {@link stubAnthropic}.
+ */
+const sentShapes: { thread: unknown; messages: number }[] = [];
+
+/** The marks of each Anthropic request `fetch` received, in order; each request's shape in {@link sentShapes}. */
 function stubAnthropic(): string[][] {
 	const sent: string[][] = [];
+	sentShapes.length = 0;
 	vi.spyOn(globalThis, "fetch").mockImplementation(
 		asGlobalFetch(async (input, init) => {
 			const url = String(input);
 			if (!url.startsWith("https://api.anthropic.com/v1/messages")) throw new Error(`unexpected request: ${url}`);
-			sent.push(marksIn(requestBodyText(init) ?? ""));
+			const text = requestBodyText(init) ?? "";
+			sent.push(marksIn(text));
+			let body: { thread?: unknown; messages?: unknown } = {};
+			try {
+				body = JSON.parse(text) as { thread?: unknown; messages?: unknown };
+			} catch {
+				// A body the stub cannot read counts as no message: a row that reads the shape fails on it.
+			}
+			sentShapes.push({ thread: body.thread, messages: Array.isArray(body.messages) ? body.messages.length : -1 });
 			return streamedAnswer(
 				sent.length,
 				{ type: "text", text: "" },
@@ -371,56 +386,77 @@ describe("the send point checks each request's ticket as the last step before it
 	// `model-call` ticket issued); a `/tree` whose install fails commits while it waits at `/pause`. Nothing of A's
 	// later turn leaves: the send point refuses the ticket, and the prompt builds its request once more from the
 	// branch the move landed on and sends that one, so the turn ends on its reply. The control sends A's whole branch
-	// once, and its next prompt one request: the first reply opened an Anthropic thread, so that request carries only
-	// the new message.
-	it.each([false, true])("model-call: a /tree whose install fails at /pause (moved: %p)", async move => {
-		using tempDir = TempDir.createSync("@omp-send-point-main-pause-");
-		const previousNoTitle = Bun.env.PI_NO_TITLE;
-		// No title request beside the turn's: every Anthropic request the stub sees is the main loop's.
-		Bun.env.PI_NO_TITLE = "1";
-		try {
-			const reached = Promise.withResolvers<void>();
-			inPayloadHook(
-				context => marksIn(context.messages).includes(C_TEXT),
-				async () => {
-					agentPauseGate.pause();
-					reached.resolve();
-				},
-			);
-			const session = await openSession(tempDir);
-			const sent = stubAnthropic();
-			const turn = outcomeOf(session.prompt(`${C_TEXT} next step`));
-			await Promise.race([reached.promise, turn]);
-			const sentBefore = sent.length;
-			const moved = move ? await moveToRootBranch(session, true) : undefined;
-			agentPauseGate.resume();
-			const outcome = await bounded(turn, 15_000);
-			const last = session.messages.at(-1);
-			const cause = last?.role === "assistant" && last.stopReason === "error" ? last.errorMessage : outcome;
-			const sentByFirst = [...sent];
-			const next = await bounded(outcomeOf(session.prompt("Then the release notes")), 15_000);
+	// once, and its next prompt one request which continues the thread the first reply opened: with message threads
+	// on that request carries only the new message, and with them off the whole conversation again.
+	it.each([
+		{ move: true, threads: true },
+		{ move: false, threads: true },
+		{ move: false, threads: false },
+	])(
+		"model-call: a /tree whose install fails at /pause (moved: $move, threads: $threads)",
+		async ({ move, threads }) => {
+			using tempDir = TempDir.createSync("@omp-send-point-main-pause-");
+			const previousNoTitle = Bun.env.PI_NO_TITLE;
+			const previousThreads = Bun.env.PI_ANTHROPIC_MESSAGE_THREADS;
+			// No title request beside the turn's: every Anthropic request the stub sees is the main loop's.
+			Bun.env.PI_NO_TITLE = "1";
+			if (!threads) Bun.env.PI_ANTHROPIC_MESSAGE_THREADS = "0";
+			try {
+				const reached = Promise.withResolvers<void>();
+				inPayloadHook(
+					context => marksIn(context.messages).includes(C_TEXT),
+					async () => {
+						agentPauseGate.pause();
+						reached.resolve();
+					},
+				);
+				const session = await openSession(tempDir);
+				const sent = stubAnthropic();
+				const turn = outcomeOf(session.prompt(`${C_TEXT} next step`));
+				await Promise.race([reached.promise, turn]);
+				const sentBefore = sent.length;
+				const moved = move ? await moveToRootBranch(session, true) : undefined;
+				agentPauseGate.resume();
+				const outcome = await bounded(turn, 15_000);
+				const last = session.messages.at(-1);
+				const cause = last?.role === "assistant" && last.stopReason === "error" ? last.errorMessage : outcome;
+				const sentByFirst = [...sent];
+				const next = await bounded(outcomeOf(session.prompt("Then the release notes")), 15_000);
+				// What the next prompt's request carries: the thread it continues, how many messages it sends, and the
+				// marks of those messages. The control's first reply opened the thread as `msg_1`.
+				const shape = sentShapes.at(-1);
+				const nextRequest = move ? undefined : { ...shape, marks: sent.at(-1) };
 
-			expect({
-				sentBefore,
-				moved,
-				cause,
-				sentByFirst,
-				next: next.slice(0, 4),
-				sentByNext: sent.length - sentByFirst.length,
-			}).toEqual({
-				sentBefore: 0,
-				moved: move ? MOVED : undefined,
-				cause: expect.stringMatching(/^ran:/),
-				sentByFirst: move ? [[A_ROOT, C_TEXT]] : [[A_ROOT, A_LATER, C_TEXT]],
-				next: "ran:",
-				sentByNext: 1,
-			});
-		} finally {
-			agentPauseGate.resume();
-			if (previousNoTitle === undefined) delete Bun.env.PI_NO_TITLE;
-			else Bun.env.PI_NO_TITLE = previousNoTitle;
-		}
-	});
+				expect({
+					sentBefore,
+					moved,
+					cause,
+					sentByFirst,
+					next: next.slice(0, 4),
+					sentByNext: sent.length - sentByFirst.length,
+					nextRequest,
+				}).toEqual({
+					sentBefore: 0,
+					moved: move ? MOVED : undefined,
+					cause: expect.stringMatching(/^ran:/),
+					sentByFirst: move ? [[A_ROOT, C_TEXT]] : [[A_ROOT, A_LATER, C_TEXT]],
+					next: "ran:",
+					sentByNext: 1,
+					nextRequest: move
+						? undefined
+						: threads
+							? { thread: { type: "continue", previous_message_id: "msg_1" }, messages: 1, marks: [] }
+							: { thread: undefined, messages: 7, marks: [A_ROOT, A_LATER, C_TEXT] },
+				});
+			} finally {
+				agentPauseGate.resume();
+				if (previousNoTitle === undefined) delete Bun.env.PI_NO_TITLE;
+				else Bun.env.PI_NO_TITLE = previousNoTitle;
+				if (previousThreads === undefined) delete Bun.env.PI_ANTHROPIC_MESSAGE_THREADS;
+				else Bun.env.PI_ANTHROPIC_MESSAGE_THREADS = previousThreads;
+			}
+		},
+	);
 
 	// Row (h): a model call of the main loop refused at the send point (here every check reads a new branch selection,
 	// so the request the prompt builds again is refused too) ends the turn with the refusal as its error, cause
