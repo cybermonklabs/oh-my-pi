@@ -655,27 +655,19 @@ fn check_tool_nice(
 	// A child that installs redirections is not waited for.
 	let waited = redirs.is_none();
 	sp.redirs = redirs;
+	// The hook makes one claim, and reads only what cannot lag: when the spawn
+	// is about to give the program the tool's nice value, the program still
+	// has the host's own. A wait inside the hook would delay the lowering
+	// itself, so a report that came before the exec could no longer show.
 	let at_exec = Rc::new(Cell::new(None));
 	super::after_exec({
 		let at_exec = Rc::clone(&at_exec);
 		move |pid| {
 			// A measured program is the child of its helper.
 			let program = if measured { child_of(pid).pid } else { pid };
-			// Before the wait below, so a value set before the exec shows.
 			// SAFETY: no pointers.
 			let nice = unsafe { libc::getpriority(libc::PRIO_PROCESS, program.cast_unsigned()) };
-			let runs = || std::fs::read_link(format!("/proc/{program}/exe")).unwrap();
-			// The hook runs when this process reads the end of the exec, but
-			// the program may not have reached it: a vforked child still reads
-			// as omp's own image, and a measured child, forked by the helper,
-			// as the helper's sealed memfd. Reading then gives the image the
-			// program replaces, so wait for the program itself.
-			let own = std::fs::read_link("/proc/self/exe").unwrap();
-			until("the process has the new program", || {
-				let runs = runs();
-				runs != own && !runs.to_string_lossy().starts_with(MEASURE_IMAGE)
-			});
-			at_exec.set(Some((runs(), nice)));
+			at_exec.set(Some((program, nice)));
 		}
 	});
 	let mut p = if measured {
@@ -684,11 +676,33 @@ fn check_tool_nice(
 		s.spawn_tracked(sp, changes)
 	}
 	.unwrap();
+	let at_exec = at_exec.take();
 	assert_eq!(
-		at_exec.take(),
-		waited.then(|| (std::fs::canonicalize("/bin/sh").unwrap(), before)),
-		"what the process runs when its nice value is to be set, and the value it has then"
+		at_exec.map(|(_, nice)| nice),
+		waited.then_some(before),
+		"the value the program has where its spawn is about to set the tool's"
 	);
+	// The second claim, apart from the first: the process the spawn lowered is
+	// the program this test started. `/proc/<pid>/exe` is written while the
+	// exec runs, and until then a vforked child still names omp's own image,
+	// a measured child the helper's sealed memfd, so read it after the spawn,
+	// bounded, and fail with what it says. The program waits at its `read`
+	// until `hold.release()` below, so it cannot be gone.
+	if let Some((program, _)) = at_exec {
+		let sh = std::fs::canonicalize("/bin/sh").unwrap();
+		let deadline = Instant::now() + Duration::from_secs(10);
+		loop {
+			let runs = std::fs::read_link(format!("/proc/{program}/exe")).unwrap();
+			if runs == sh {
+				break;
+			}
+			assert!(
+				Instant::now() < deadline,
+				"after 10 s the program of {program} is {runs:?}, not {sh:?}"
+			);
+			thread::sleep(Duration::from_millis(5));
+		}
+	}
 	hold.release();
 	assert_eq!(wait(&mut p), ExitStatus::Exited(0));
 	assert_eq!(String::from_utf8_lossy(&out.captured()), format!("{tool}\n{tool}\n"));
