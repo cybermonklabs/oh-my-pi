@@ -586,6 +586,8 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 					}),
 				);
 			}
+			// On a worker, a queued reply can settle between the checks above, with no one left to wait for.
+			checkReplies();
 		}
 		// A wait that only these subagents' results can end blocks the caller on
 		// them, and a reply or parent wait on the agents that can still answer (a

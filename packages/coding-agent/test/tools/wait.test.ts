@@ -961,36 +961,41 @@ describe("wait", () => {
 			}
 		});
 
-		test("ends when the queued reply it saw settles before it subscribes to queued sends", async () => {
-			const { registry, main } = registerParentAndChild();
-			await ask();
-			main.endTurn();
-			registry.setStatus("Main", "idle");
-			const bus = IrcBus.global();
-			const unanswered = bus.unansweredSends.bind(bus);
-			let subscribed = false;
-			// On a subagent worker the bus is a proxy: main settles the send between these calls and tells no listener.
-			// The hold the wait then takes makes it look again.
-			vi.spyOn(bus, "unansweredSends").mockImplementation((...args) =>
-				unanswered(...args).map(row => (subscribed ? row : { ...row, pendingReply: true })),
-			);
-			const subscribe = bus.onQueuedSendSettled.bind(bus);
-			vi.spyOn(bus, "onQueuedSendSettled").mockImplementation((...args) => {
-				subscribed = true;
-				return subscribe(...args);
-			});
-			const abort = new AbortController();
-			const waiting = new WaitTool(session(undefined, "Child")).execute("late-subscriber", {}, abort.signal);
-			try {
-				const result = await withTimeout(waiting, 1_000, "wait missed the reply that settled as it subscribed");
-				expect(subscribed).toBe(true);
-				expect(result.details).toEqual({ op: "wait", jobs: [] });
-				expect(result.useless).toBeUndefined();
-			} finally {
-				abort.abort();
-				await waiting.catch(() => {});
-			}
-		});
+		test.each(["reads whom it waits for", "subscribes to queued sends"])(
+			"ends when the queued reply it saw settles before it %s",
+			async moment => {
+				const { registry, main } = registerParentAndChild();
+				await ask();
+				main.endTurn();
+				registry.setStatus("Main", "idle");
+				const bus = IrcBus.global();
+				const unanswered = bus.unansweredSends.bind(bus);
+				let looks = 0;
+				let subscribed = false;
+				// On a subagent worker the bus is a proxy: main settles the send between two calls and tells no listener.
+				vi.spyOn(bus, "unansweredSends").mockImplementation((...args) => {
+					looks++;
+					const settled = moment === "subscribes to queued sends" ? subscribed : looks > 1;
+					return unanswered(...args).map(row => (settled ? row : { ...row, pendingReply: true }));
+				});
+				const subscribe = bus.onQueuedSendSettled.bind(bus);
+				vi.spyOn(bus, "onQueuedSendSettled").mockImplementation((...args) => {
+					subscribed = true;
+					return subscribe(...args);
+				});
+				const abort = new AbortController();
+				const waiting = new WaitTool(session(undefined, "Child")).execute("late-subscriber", {}, abort.signal);
+				try {
+					const result = await withTimeout(waiting, 1_000, "wait missed the reply that settled as it began");
+					expect(subscribed).toBe(true);
+					expect(result.details).toEqual({ op: "wait", jobs: [] });
+					expect(result.useless).toBeUndefined();
+				} finally {
+					abort.abort();
+					await waiting.catch(() => {});
+				}
+			},
+		);
 
 		test("blocks for a second question asked in the same millisecond its first was answered", async () => {
 			const { child } = registerParentAndChild();
