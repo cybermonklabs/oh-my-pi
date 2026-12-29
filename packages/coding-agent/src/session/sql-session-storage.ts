@@ -5363,7 +5363,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			this.#markLost(claim);
 			return;
 		}
-		claim.lapsed = false;
+		claim.lapsed = performance.now() > answer.sentAt + this.#expiryMs - this.#heartbeatMs;
 		claim.validUntil = Math.max(claim.validUntil, answer.sentAt + this.#expiryMs - this.#heartbeatMs);
 	}
 

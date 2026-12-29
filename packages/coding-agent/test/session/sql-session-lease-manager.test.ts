@@ -1505,6 +1505,143 @@ async function resumedWithSavedTurn(db: LeaseDb, lease = STILL) {
 }
 
 describe.skipIf(!postgresLeaseUrl)("PostgreSQL lease fence", () => {
+	it("keeps a turn when a delayed confirmation arrives after a second lapse admitted an older writer", async () => {
+		await using db = await openLeaseDb("postgres", postgresLeaseUrl ?? "");
+		const confirmationCommitted = Promise.withResolvers<void>();
+		const deliverConfirmation = Promise.withResolvers<void>();
+		let blockHeartbeats = false;
+		let delayConfirmation = false;
+		let heartbeatCommits = 0;
+		const storage = await db.open({
+			lease: SHORT,
+			wrap: client => {
+				const watch = (connection: SqlSessionStorageTransaction): SqlSessionStorageTransaction => {
+					let confirming = false;
+					let heartbeat = false;
+					return {
+						async unsafe(query, values) {
+							if (
+								query.startsWith("SET LOCAL lock_timeout = 500; SET LOCAL idle_in_transaction_session_timeout")
+							) {
+								if (blockHeartbeats) {
+									throw Object.assign(new Error("Heartbeat disconnected"), {
+										code: "ERR_POSTGRES_CONNECTION_CLOSED",
+									});
+								}
+								heartbeat = true;
+							}
+							if (delayConfirmation && query.includes("pg_try_advisory_xact_lock(")) confirming = true;
+							const result = await connection.unsafe(query, values);
+							if (query === "COMMIT") {
+								if (confirming && delayConfirmation) {
+									delayConfirmation = false;
+									blockHeartbeats = true;
+									confirmationCommitted.resolve();
+									await deliverConfirmation.promise;
+								}
+								if (heartbeat) heartbeatCommits++;
+							}
+							return result;
+						},
+					};
+				};
+				return {
+					options: client.options,
+					unsafe: (query, values) => client.unsafe(query, values),
+					transaction: callback => client.transaction(connection => callback(watch(connection))),
+					end: () => client.end?.() ?? Promise.resolve(),
+					...reserveWrapped(client, watch),
+				};
+			},
+		});
+		const file = sessionFile(db);
+		await storage.writeText(file, transcript(ID, "original user turn"));
+		const { manager, notices } = await resume(storage, file);
+		let gate!: GatedClient;
+		const older = await db.open({
+			lease: { ...SHORT, heartbeatMs: 1 },
+			wrap: client => {
+				gate = gatedClient(
+					client,
+					new RegExp(`FROM (?:"[^"]+"\\.)?${db.leaseTable} WHERE session_id = .* AND holder <> `),
+				);
+				return gate.client;
+			},
+		});
+		const pending = "turn awaiting the delayed confirmation";
+		const olderTurn = "turn saved by the older writer";
+		let olderWrite: Promise<unknown> = Promise.resolve();
+		try {
+			blockHeartbeats = true;
+			await until(async () => ((await db.leases(ID))[0]?.ageMs ?? 0) > SHORT.expiryMs, 10_000, {
+				what: "the lease row to expire before confirmation",
+			});
+			delayConfirmation = true;
+			blockHeartbeats = false;
+			manager.appendMessage(userTurn(pending));
+			await confirmationCommitted.promise;
+			const firstWrite = storage.confirmWrites(file).then(
+				() => undefined,
+				(error: unknown) => error,
+			);
+			await until(async () => ((await db.leases(ID))[0]?.ageMs ?? 0) > SHORT.expiryMs, 10_000, {
+				what: "the lease row to expire while the confirmation answer waits",
+			});
+			const beforeOlder = (await db.row(file))?.content ?? "";
+			const olderEntry = JSON.stringify({
+				type: "message",
+				id: "older1",
+				parentId: "m1",
+				timestamp: "2026-11-17T00:00:09.000Z",
+				message: userTurn(olderTurn),
+			});
+			gate.close();
+			olderWrite = older.writeText(file, `${beforeOlder}${olderEntry}\n`).then(
+				() => undefined,
+				(error: unknown) => error,
+			);
+			await gate.paused();
+			const beatsBefore = heartbeatCommits;
+			blockHeartbeats = false;
+			await until(() => heartbeatCommits > beatsBefore, 5000, { what: "a heartbeat to refresh the expired lease" });
+			await eventLoopTurn();
+			deliverConfirmation.resolve();
+			const firstOutcome = await firstWrite;
+			const whileOlderPaused = (await db.row(file))?.content;
+			gate.open();
+			const olderOutcome = await olderWrite;
+			await manager.flush();
+			const stored = (await db.row(file))?.content ?? "";
+			expect({
+				firstWriteRefused: isSessionStoreOutage(firstOutcome),
+				whileOlderPaused,
+				olderOutcome,
+				pending: stored.split(pending).length - 1,
+				olderTurn: stored.split(olderTurn).length - 1,
+				id: manager.getSessionId(),
+				notices,
+				paths: await db.paths(),
+				lost: storage.sessionClaimLost?.(ID),
+			}).toEqual({
+				firstWriteRefused: true,
+				whileOlderPaused: transcript(ID, "original user turn"),
+				olderOutcome: undefined,
+				pending: 1,
+				olderTurn: 1,
+				id: ID,
+				notices: [],
+				paths: [file],
+				lost: false,
+			});
+		} finally {
+			deliverConfirmation.resolve();
+			blockHeartbeats = false;
+			gate.open();
+			await olderWrite;
+			await manager.close().catch(() => undefined);
+		}
+	}, 40_000);
+
 	const writeCases = [
 		{ write: "append", trigger: "flush", recovery: "" },
 		{ write: "whole rewrite", trigger: "peer write", recovery: " and recovers when another session saves" },
