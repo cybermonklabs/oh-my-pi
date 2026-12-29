@@ -876,6 +876,18 @@ describe("read URL refused for one user agent", () => {
 		},
 	);
 
+	it("returns a rate-limited refusal whose body breaks off while the caller's signal is still live", async () => {
+		const controller = new AbortController();
+		const { url, agents } = serveRaw(() => ({ ...rawRateLimited("403 Forbidden"), breaksOff: true }));
+
+		const result = await loadPage(url, { signal: controller.signal });
+
+		expect(controller.signal.aborted).toBe(false);
+		expect(result.status).toBe(403);
+		expect(result.error).toBe(await brokenBodyError());
+		expect(agents).toEqual(["curl/8.0"]);
+	});
+
 	it("stops when the caller cancels while a rate-limited refusal's body is still arriving", async () => {
 		const controller = new AbortController();
 		const { url, agents } = serveRaw(() => ({ ...rawRateLimited("403 Forbidden"), stalls: true }));
