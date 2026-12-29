@@ -30,6 +30,7 @@ import { SESSION_TITLE_SLOT_BYTES, SESSION_TITLE_SLOT_ENTRY_TYPE } from "./sessi
 import { CANONICAL_SESSION_ID_RE } from "./session-id-format";
 import { STALE_STAGING_MS, utf8PartEnd, utf8Parts } from "./session-staging";
 import {
+	artifactsKeyPrefix,
 	canonicalSessionIdPrefixEnd,
 	isCanonicalSessionIdPrefix,
 	MAX_SESSION_HEADER_NESTING,
@@ -44,6 +45,7 @@ import {
 	sessionHeaderIdInPrefix,
 	sessionIdRowKey,
 	sessionLeaseId,
+	sessionLeaseRoot,
 	storeUnavailable,
 	storedSessionHeader,
 	storedSessionId,
@@ -3850,6 +3852,28 @@ class BlobsGoneError extends Error {
 }
 
 /**
+ * How many writes under no lease of any kind one store says out loud before it stops: enough to show a build
+ * that writes session files under names no lease can be read from, few enough that a store doing it on purpose
+ * does not fill the log.
+ */
+const UNLEASED_REPORTS = 20;
+
+/**
+ * The artifacts directory of a session claimed at `file`, resolved and ending in its separator, for a
+ * filename that carries no `<time stamp>_<id>` stem: `/sessions/current.jsonl` owns
+ * `/sessions/current/`. `undefined` where the name carries a stem, since {@link sessionLeaseRoot}
+ * reads the session from the name there and nothing has to be remembered. Resolved, as
+ * `sessionLeaseRoot` resolves, so one key spelling of a session answers for its artifacts however a
+ * write spells them.
+ */
+function declaredArtifactsRoot(file: string): string | undefined {
+	if (sessionLeaseRoot(file) !== undefined) return undefined;
+	const resolved = path.resolve(file);
+	const extension = path.extname(resolved);
+	return artifactsKeyPrefix(extension === "" ? resolved : resolved.slice(0, -extension.length));
+}
+
+/**
  * This store's claim on one session's lease. Every claim of the session
  * through this store shares it (`refs`), as do the paths it was claimed at,
  * a subagent transcript under the session's artifacts directory among them:
@@ -3988,6 +4012,24 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * references to the claim remain; the claim's last release removes the rest once its queued writes settle.
 	 */
 	readonly #leasedPaths = new Map<string, LeaseClaim>();
+	/**
+	 * The artifacts directory of each claimed session whose filename carries no `<stamp>_<id>` stem, resolved and
+	 * with its separator, against the claim the manager declared at ({@link claim}). `sessionLeaseId` names the
+	 * session of `<stem>/Worker.jsonl` from the name alone; it can name none for `current/Worker.jsonl`, and the
+	 * id the manager declared when it claimed `current.jsonl` is then the only name that session has here. Empty
+	 * for the shipped names, where the name carries the id and nothing is looked up.
+	 */
+	readonly #declaredRoots = new Map<string, LeaseClaim>();
+	/**
+	 * How many writes under no lease of any kind this store has said out loud, at most
+	 * {@link UNLEASED_REPORTS}. Such a path is a session nobody in this process claimed, named so that no lease
+	 * can be read from the name, so no lease row can be checked for it. The write runs as it always has: a
+	 * session file named that way (a handoff file, a `--session-file` name, a relative key) is an ordinary
+	 * session a store writes before anyone claims it, and refusing it would refuse the name. The lines say what
+	 * those writes ran without, which nothing else can show. A count, not the paths: a store that remembered
+	 * them would hold the name of every such path for as long as it lives.
+	 */
+	#unleasedReports = 0;
 	/** Claim releases in flight, by session id; a new claim of the id waits for its release. */
 	readonly #releases = new Map<string, Promise<void>>();
 	/**
@@ -4270,12 +4312,35 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		claim.paths.set(file, (claim.paths.get(file) ?? 0) + 1);
 		claim.headers.set(file, sessionId);
 		this.#leasedPaths.set(file, claim);
+		// A name that carries no stem gives `sessionLeaseId` nothing to read, so the session's artifacts stay
+		// under the id the manager declared here, and under no other.
+		const root = declaredArtifactsRoot(file);
+		if (root !== undefined) this.#declaredRoots.set(root, claim);
 		claim.refs++;
 		if (onLost) {
 			claim.listeners.add(onLost);
 			if (claim.state === "lost") queueMicrotask(onLost);
 		}
 		return claim;
+	}
+
+	/**
+	 * This store's claim over `file`: its claim of that key, else the claim of the session whose artifacts
+	 * directory holds it where the manager declared that session's id ({@link #declaredRoots}). The longest
+	 * root wins, so a transcript under a session nested in another belongs to the nearer one. `undefined`
+	 * when this store claims no session the path belongs to; the caller then reads the name
+	 * ({@link sessionLeaseId}).
+	 */
+	#claimOf(file: string): LeaseClaim | undefined {
+		const claimed = this.#leasedPaths.get(file);
+		if (claimed || this.#declaredRoots.size === 0) return claimed;
+		const resolved = path.resolve(file);
+		let found: { root: string; claim: LeaseClaim } | undefined;
+		for (const [root, claim] of this.#declaredRoots) {
+			if (!resolved.startsWith(root) || (found && found.root.length >= root.length)) continue;
+			found = { root, claim };
+		}
+		return found?.claim;
 	}
 
 	/**
@@ -4391,6 +4456,10 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			if (count <= 0 && this.#leasedPaths.get(file) === claim) {
 				this.#leasedPaths.delete(file);
 				this.#pathUnclaimed?.(file);
+				// Its artifacts leave with it: a path the claim no longer holds is under this lease no longer,
+				// as a stem-named one is once its key goes.
+				const root = declaredArtifactsRoot(file);
+				if (root !== undefined && this.#declaredRoots.get(root) === claim) this.#declaredRoots.delete(root);
 			}
 			return;
 		}
@@ -4407,6 +4476,9 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 						this.#leasedPaths.delete(leased);
 						this.#pathUnclaimed?.(leased);
 					}
+				}
+				for (const [root, owner] of this.#declaredRoots) {
+					if (owner === claim) this.#declaredRoots.delete(root);
 				}
 				this.#stopHeartbeatIfIdle();
 				if (claim.lock) {
@@ -4942,17 +5014,35 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	/**
 	 * The lease each of `files` is written under, once each: this store's
 	 * claim on the path, by the key it was claimed under (a relative key is
-	 * its own path, not the absolute one it resolves to), else the session the
-	 * path belongs to by its name (see {@link sessionLeaseId}), which this
-	 * store may hold no claim on. A path with neither (no session's file or
-	 * artifact) is under no lease.
+	 * its own path, not the absolute one it resolves to) or by the artifacts
+	 * directory of a claimed session whose name carries no id
+	 * ({@link #claimOf}), else the session the path belongs to by its name
+	 * (see {@link sessionLeaseId}), which this store may hold no claim on.
+	 *
+	 * A path with neither is under no lease, and a store that claims with
+	 * lease rows says so once per path: it writes the path outside every
+	 * fence, as it always has, and nothing else here can see that. Such a
+	 * path is a session nobody in this process claimed, named so that no
+	 * lease can be read from the name, so no row of any session can be
+	 * checked for it; a store that claims nothing, or claims with an OS
+	 * lock, fences no write by a row and gets no line.
 	 */
 	#fencesOf(files: readonly string[]): LeaseFence[] {
 		const fences: LeaseFence[] = [];
 		for (const file of files) {
-			const claim = this.#leasedPaths.get(file);
+			const claim = this.#claimOf(file);
 			const sessionId = claim?.sessionId ?? sessionLeaseId(file);
-			if (sessionId === undefined || fences.some(fence => fence.sessionId === sessionId)) continue;
+			if (sessionId === undefined) {
+				if (this.#gate === "row" && this.#unleasedReports < UNLEASED_REPORTS) {
+					this.#unleasedReports++;
+					logger.warn("SqlSessionStorage writes a path no session lease covers", {
+						path: file,
+						why: "its name carries no session id and no claim of this store holds it",
+					});
+				}
+				continue;
+			}
+			if (fences.some(fence => fence.sessionId === sessionId)) continue;
 			fences.push({ claim: claim ?? this.#leases.get(sessionId), sessionId, file });
 		}
 		return fences;
@@ -5142,6 +5232,14 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		claim.paths.set(dst, (claim.paths.get(dst) ?? 0) + count);
 		if (header !== undefined) claim.headers.set(dst, header);
 		this.#leasedPaths.set(dst, claim);
+		// A session renamed from `current.jsonl` to `renamed.jsonl` owns `renamed/` from here, as its move
+		// carries its artifacts there. Only its own file carries a root: a moved path that merely joined the
+		// claim (a subagent transcript) names no session, and a root for it would hold its name for ever.
+		const from = declaredArtifactsRoot(src);
+		if (from === undefined || this.#declaredRoots.get(from) !== claim) return;
+		this.#declaredRoots.delete(from);
+		const to = declaredArtifactsRoot(dst);
+		if (to !== undefined) this.#declaredRoots.set(to, claim);
 	}
 
 	/**
