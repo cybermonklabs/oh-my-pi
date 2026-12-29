@@ -120,12 +120,23 @@ pub fn run_slice(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, slice: u32, op
 		}
 		// A builtin parked on its take-in (`Kernel::asking`) is still in its
 		// command, with the command's redirections: a trap waits until the
-		// command is over, as bash runs a trap between commands.
+		// command is over, as bash runs a trap between commands. A command
+		// that parks with its own redirections applied
+		// ([`command_holds_redirections`]) holds a `CHLD` trap back the same
+		// way: bash and zsh 5.9 run that trap once the command's
+		// redirections are restored, so the trap writes to the shell's own
+		// fds. The other signals' traps run where they are: both shells run
+		// an `INT` or `USR1` trap inside the parked command, through its
+		// redirections.
 		if vp.pending_traps != crate::bash::signal::SigSet::EMPTY
 			&& !vp.waiting_foreground()
 			&& !k.asking(vp.vpid)
 		{
+			let redirected = command_holds_redirections(vp);
 			let pending = vp.pending_traps.iter().find(|sig| {
+				if redirected && *sig == crate::bash::signal::Signal::Chld {
+					return false;
+				}
 				!vp.frames.iter().any(|frame| {
 					matches!(frame.kind, FrameKind::Script {
 						what: ScriptKind::Trap { key: TrapKey::Signal(active), .. },
@@ -2550,6 +2561,30 @@ pub fn restore(vp: &mut Vproc, saves: Vec<Saved>) {
 	for s in saves.into_iter().rev() {
 		vp.fds.set(s.fd, s.prev);
 	}
+}
+
+/// Whether the command running in the top frame holds its own
+/// redirections: they are applied, and its end restores them
+/// ([`drop_scratch`], `command::undo_own_redirections`). A frame below may
+/// hold redirections of its own (a function's or a compound command's,
+/// which stay in place for everything they run), and those do not count:
+/// bash and zsh run a trap through them. Nor does `wait`, which runs a
+/// pending trap while it waits, through its own redirections (zsh's
+/// `bin_wait`, bash's `wait_for`): `wait $q 2>/dev/null` with another job
+/// that ends during it sends the trap's `wait` warning to /dev/null in zsh
+/// 5.9.
+fn command_holds_redirections(vp: &Vproc) -> bool {
+	let Some(sc) = vp.frames.last().and_then(|f| f.scratch.as_ref()) else {
+		return false;
+	};
+	if sc
+		.exec
+		.as_ref()
+		.is_some_and(|e| e.target == Some(Target::Intrinsic(crate::bash::ids::IntrinsicId::Wait)))
+	{
+		return false;
+	}
+	sc.io.as_ref().is_some_and(|io| !io.saved.is_empty())
 }
 
 /// Current script line of `node` in the top frame.

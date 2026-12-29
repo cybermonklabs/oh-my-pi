@@ -3623,6 +3623,103 @@ fn zsh_runs_its_chld_trap_with_its_own_job_out_of_the_table() {
 	assert!(wrong.is_empty(), "{} of the cases differ:\n{}", wrong.len(), wrong.join("\n"));
 }
 
+/// bash and zsh 5.9 run a pending `CHLD` trap once the command's own
+/// redirections are restored: the trap's own output goes to the shell's
+/// standard output and standard error, not through the redirections of the
+/// command that was running. A command that parks holds them for as long
+/// as it runs (`read -t 1 x <>fifo 2>/dev/null`), so a shell that runs the
+/// trap there sends the trap's output to the command's file. Another
+/// signal's trap does run inside the parked command, through its
+/// redirections: both shells act on `USR1` and `INT` where the shell
+/// stands. Measured with zsh 5.9 and bash 5.2.37, each row 3 of 3 runs.
+/// Each row runs as zsh with its own fifo and is compared live with a zsh
+/// 5.9 ([`zsh_oracle::is_zsh_5_9`]); a row whose shell is still running
+/// after [`EVENT_LIMIT`] fails.
+#[test]
+fn a_chld_trap_waits_for_the_commands_own_redirections_to_be_restored() {
+	let dir = tempfile::tempdir().expect("a directory for the fifo");
+	let path = dir.path().join("fifo");
+	let c = CString::new(path.as_os_str().as_bytes()).expect("a fifo path");
+	// SAFETY: `mkfifo` takes a C string and a mode, and makes that file.
+	assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0, "mkfifo {}", path.display());
+	let fifo = path.display();
+	// The trap writes a line to each stream, so a row shows both where the
+	// trap's output went and when it ran.
+	let trap = "print t-out; print -u2 t-err";
+	let ends = "/bin/sh -c 'sleep 0.2; exit 3' & p=$!";
+	let signals = "/bin/sh -c 'sleep 0.2; kill -USR1 $PPID' & p=$!";
+	let rows: Vec<(String, &str, &str)> = vec![
+		// The trap's standard error is the shell's, not the command's.
+		(
+			format!(
+				"trap '{trap}' CHLD; {ends}; read -t 1 x <>{fifo} 2>/dev/null; print read=$?; wait \
+				 $p; print st=$?"
+			),
+			"t-out\nread=1\nst=3\n",
+			"t-err\n",
+		),
+		// Its standard output alike.
+		(
+			format!(
+				"trap '{trap}' CHLD; {ends}; read -t 1 x <>{fifo} >/dev/null; print -u2 read=$?; wait \
+				 $p; print -u2 st=$?"
+			),
+			"t-out\n",
+			"t-err\nread=1\nst=3\n",
+		),
+		// The control: the same with no redirection on the parked command,
+		// where the trap's output reaches the shell's fds whenever it runs.
+		(
+			format!(
+				"trap '{trap}' CHLD; {ends}; read -t 1 x <>{fifo}; print read=$?; wait $p; print st=$?"
+			),
+			"t-out\nread=1\nst=3\n",
+			"t-err\n",
+		),
+		// The control for the signal: a `USR1` trap runs inside the parked
+		// command, so its standard error is the command's /dev/null.
+		(
+			format!(
+				"trap '{trap}' USR1; {signals}; read -t 1 x <>{fifo} 2>/dev/null; print read=$?; wait \
+				 $p; print st=$?"
+			),
+			"t-out\nread=1\nst=0\n",
+			"",
+		),
+	];
+	let zsh_5_9 = zsh_oracle::is_zsh_5_9();
+	let mut wrong = Vec::new();
+	for (script, out, err) in rows {
+		let start = |program: &OsStr| Run::script(program, "zsh", &script).spawn();
+		let ours = match start(OsStr::new(env!("CARGO_BIN_EXE_obash"))).ended_within(EVENT_LIMIT) {
+			Ok(ours) => ours,
+			Err(killed) => {
+				wrong
+					.push(format!("zsh: {script:?}\n  still running after {EVENT_LIMIT:?}: {killed:?}"));
+				continue;
+			},
+		};
+		let got = (
+			String::from_utf8_lossy(&ours.stdout).into_owned(),
+			String::from_utf8_lossy(&ours.stderr).into_owned(),
+			ours.end(),
+		);
+		let want = (out.to_owned(), err.to_owned(), Some(Exit(0)));
+		if got != want {
+			wrong.push(format!("zsh: {script:?}\n  got:  {got:?}\n  want: {want:?}"));
+		}
+		if zsh_5_9 {
+			let real = start(zsh_oracle::path().as_os_str()).end_within(EVENT_LIMIT, &script);
+			assert_eq!(
+				(&ours.stdout, &ours.stderr, ours.end()),
+				(&real.stdout, &real.stderr, real.end()),
+				"zsh: {script:?}"
+			);
+		}
+	}
+	assert!(wrong.is_empty(), "{} of the cases differ:\n{}", wrong.len(), wrong.join("\n"));
+}
+
 /// Three older defects, against bash 5.3.20 (checked-in goldens, compared
 /// live only with a bash 5.3 or later, [`real_bash_golden`]; each script
 /// starts with `exec 2>&1`; a row whose shell is still running after
