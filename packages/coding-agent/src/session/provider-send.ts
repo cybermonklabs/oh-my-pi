@@ -87,6 +87,7 @@ import {
 	guardedRequestUrl,
 	guardModelCall,
 	guardModelRequest,
+	requestMethod,
 } from "@oh-my-pi/pi-ai/model-call-guard";
 import { type ConnectionPrewarmOptions, prewarmModelConnection } from "@oh-my-pi/pi-ai/providers/connection-prewarm";
 import type { prewarmOpenAICodexResponses } from "@oh-my-pi/pi-ai/providers/openai-codex-responses";
@@ -732,11 +733,13 @@ export type SendTarget =
  * `fetchImpl` ({@link dispatchWhenOpen}). A refused ticket fails the call with the refusal, and nothing is sent; so does
  * the send's cost gate ({@link SendGates}), read in the same step.
  *
- * A POST to a model `target` reads the model-call guards in the step that sends: a cooldown recorded while the
- * request waited holds it, and the call rejects with `ModelCallRefusedError`. A POST holds one in-flight slot of
- * `target`'s provider (its own concurrency cap and `providers.maxInFlightRequests`), taken before the request waits
- * out `/pause` and kept until the response arrives. Any other method (the GET of an image a generation already made)
- * is no model call: it reads no guard and takes no slot.
+ * The method is read in that step too, from the request as it goes out (`requestMethod`): a caller that rewrites
+ * `init` while the request waits is judged on what it sends. A POST to a model `target` reads the model-call guards
+ * there: a cooldown recorded while the request waited holds it, and the call rejects with `ModelCallRefusedError`. A
+ * POST holds one in-flight slot of `target`'s provider (its own concurrency cap and `providers.maxInFlightRequests`),
+ * taken before the request waits out `/pause` and kept until the response arrives; a request that becomes a POST
+ * while it waits takes its slot then, and meets the hold again before it is sent. Any other method (the GET of an
+ * image a generation already made) is no model call: it reads no guard and takes no slot.
  *
  * The auth gateway's chat target sends only inside pi-ai's chat dispatch, its census send point
  * (`NO_MODEL_SENDS["auth-gateway-chat"]`): there the dispatch took the request's one slot, and the guards of the
@@ -757,22 +760,25 @@ export function ticketedFetch(ticket: SendTicket, fetchImpl: FetchImpl | undefin
 			);
 		}
 		const signal = init?.signal ?? (input instanceof Request ? input.signal : undefined);
-		// `fetch` reads the method without case: a lowercase `post` is a POST, and must meet the guards as one.
-		const method = (init?.method ?? (input instanceof Request ? input.method : "GET")).toUpperCase();
 		const gates = gatesOf(ticket);
+		let slotted = false;
 		let release: (() => void) | undefined;
 		const send = (): Promise<Response> =>
 			dispatchWhenOpen(ticketHold(ticket, signal, undefined, undefined, gates), signal, () => {
-				if (method !== "POST") return sendFetch(input, init);
+				// Read here, from the request as it goes out: a caller that rewrites `init` while the request waits is
+				// judged on the method it sends, and `post` is a POST.
+				if (requestMethod(input, init) !== "POST") return sendFetch(input, init);
+				if (provider !== undefined && !slotted) return withinSlot();
 				if (model) assertModelCallAllowed(model);
 				return sendFetch(input, init);
 			});
 		const withinSlot = async (): Promise<Response> => {
+			slotted = true;
 			release = await inFlightSlots(gates, provider as string, signal, false);
 			return send();
 		};
 		// A POST waits for its slot before it waits out `/pause`, so the hold's check stays in the step that sends.
-		const sent = provider !== undefined && method === "POST" ? withinSlot() : send();
+		const sent = provider !== undefined && requestMethod(input, init) === "POST" ? withinSlot() : send();
 		return sent.finally(() => release?.());
 	};
 }
@@ -785,9 +791,8 @@ export function ticketedFetch(ticket: SendTicket, fetchImpl: FetchImpl | undefin
  */
 export function cappedFetch(model: Model<Api>, fetchImpl: FetchImpl, gates: SendGates | undefined): FetchImpl {
 	return (input, init) => {
-		// `fetch` reads the method without case ({@link ticketedFetch}).
-		const method = (init?.method ?? (input instanceof Request ? input.method : "GET")).toUpperCase();
-		if (method !== "POST") return fetchImpl(input, init);
+		// As `fetch` sends it (`requestMethod`): `post` is a POST.
+		if (requestMethod(input, init) !== "POST") return fetchImpl(input, init);
 		const signal = init?.signal ?? (input instanceof Request ? input.signal : undefined);
 		return (async () => {
 			const release = await inFlightSlots(gates, model.provider, signal, false);

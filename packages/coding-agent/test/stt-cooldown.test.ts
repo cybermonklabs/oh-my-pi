@@ -1,4 +1,5 @@
 import { expect, it } from "bun:test";
+import { agentPauseGate } from "@oh-my-pi/pi-agent-core";
 import { addModelCallGuard } from "@oh-my-pi/pi-ai/model-call-guard";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { noConversation, sendTranscription, ticketedFetch } from "@oh-my-pi/pi-coding-agent/session/provider-send";
@@ -69,3 +70,39 @@ it.each(["POST", "post"])("a %s to a cooling model is held at the wire", async m
 		drop();
 	}
 });
+
+// The method is read in the step that sends, from the request as it goes out: a request that waits out `/pause` as a
+// GET and leaves as a POST is judged as a POST, so a cooling model holds it with nothing sent. The control stays a
+// GET, reads no guard, and is sent.
+it.each([false, true])(
+	"a request that becomes a POST while it waits out /pause is judged as a POST (%p)",
+	async becomesPost => {
+		const seen: string[] = [];
+		const fetcher = async (input: string | URL | Request) => {
+			seen.push(input instanceof Request ? input.url : String(input));
+			return Response.json({ text: "spoken words" });
+		};
+		const drop = addModelCallGuard({ refuse: requested => (requested.id === model.id ? reason : undefined) });
+		const init: RequestInit = { method: "GET" };
+		agentPauseGate.pause();
+		try {
+			const pending = ticketedFetch(
+				ticket,
+				fetcher,
+				model,
+			)(url, init).then(
+				() => "sent",
+				error => String(error),
+			);
+			if (becomesPost) init.method = "POST";
+			agentPauseGate.resume();
+			const outcome = await pending;
+			expect({ seen, held: outcome.includes(reason) }).toEqual(
+				becomesPost ? { seen: [], held: true } : { seen: [url], held: false },
+			);
+		} finally {
+			agentPauseGate.resume();
+			drop();
+		}
+	},
+);

@@ -372,6 +372,7 @@ const PI_AI_NON_SENDS = groups({
 			"recordAuthRetryKeySent",
 			"refusalSkipsRoute",
 			"registerCustomApi",
+			"requestMethod",
 			"resetAccountScopedProviderSessionState",
 			"resolveApiKeyOnce",
 			"resolveCacheRetention",

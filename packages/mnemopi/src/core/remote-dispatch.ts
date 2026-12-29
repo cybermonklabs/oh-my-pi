@@ -1,5 +1,5 @@
 import type { Api, DispatchHold, FetchImpl, Model } from "@oh-my-pi/pi-ai";
-import { assertModelCallAllowed } from "@oh-my-pi/pi-ai/model-call-guard";
+import { assertModelCallAllowed, requestMethod } from "@oh-my-pi/pi-ai/model-call-guard";
 import { dispatchWhenOpen } from "@oh-my-pi/pi-ai/utils/dispatch-hold";
 import { activeSendFetch } from "./runtime-options";
 
@@ -19,14 +19,13 @@ import { activeSendFetch } from "./runtime-options";
  */
 export function fetchBehindHold(fetchImpl: FetchImpl, hold: DispatchHold | undefined, model: Model<Api>): FetchImpl {
 	const held: FetchImpl = hold
-		? (input, init) => {
-				// `fetch` reads the method without case: a lowercase `post` is a POST and reads the guards as one.
-				const method = (init?.method ?? (input instanceof Request ? input.method : "GET")).toUpperCase();
-				return dispatchWhenOpen(hold, init?.signal, () => {
-					if (method === "POST") assertModelCallAllowed(model);
+		? (input, init) =>
+				dispatchWhenOpen(hold, init?.signal, () => {
+					// Read in the step that sends, from the request as it goes out: a caller that rewrites `init` while
+					// the request waits on the hold is judged on the method it sends, and `post` is a POST.
+					if (requestMethod(input, init) === "POST") assertModelCallAllowed(model);
 					return fetchImpl(input, init);
-				});
-			}
+				})
 		: fetchImpl;
 	const send = activeSendFetch();
 	return send ? send(held, model) : held;

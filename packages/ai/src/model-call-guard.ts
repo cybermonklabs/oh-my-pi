@@ -188,6 +188,25 @@ export function assertModelCallAllowed(model: Model<Api>): void {
 }
 
 /**
+ * The method a fetch call sends, as the runtime puts it on the wire. The runtime's own `Request` decides it, so this
+ * answers what goes out for every spelling: `post` and `POST` go out as `POST`; any other spelling of a standard
+ * method (`pOsT`, `poſt` with a long s, `post ` with a space) and an empty method go out as `GET` in Bun, and are not a
+ * POST here either. No locale or Unicode case folding applies: `poſt` upper-cases to `POST` in JavaScript, but it is
+ * not sent as one. Every read of the guards that keys on the method compares this, at the step that sends, from the
+ * request as it goes out. A method the runtime refuses (its `Request` throws) sends nothing; it is answered with ASCII
+ * letters upper-cased.
+ */
+export function requestMethod(input: string | URL | Request, init?: RequestInit): string {
+	const method = init?.method;
+	if (method === undefined) return input instanceof Request ? input.method : "GET";
+	try {
+		return new Request("http://method.invalid/", { method }).method;
+	} catch {
+		return method.replace(/[a-z]/g, letter => letter.toUpperCase());
+	}
+}
+
+/**
  * The URL of a `fetchWithRetry` request for `model`, read through the guards before every attempt: the
  * first and each retry after a backoff. `fetchWithRetry` resolves the URL outside its retry, so a held
  * attempt throws {@link ModelCallRefusedError} out of it unretried, and it leaves the caller's
