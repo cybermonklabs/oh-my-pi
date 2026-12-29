@@ -1,12 +1,12 @@
 name: omp repairs tester, extension commands
 
-# Scratch branch infra-8609/omp-repairs-tester only (INFRA-8609, tester OmpRepairsTester). RPC prompts sent while an
-# extension's command runs (a86870792f5c on infra-8609/abort-in-retry-wait and the head OmpRepairs names after it),
-# against the line ae2afc90921e (the commit's parent) and the published release v18.18.6-sami.20261226-171551
-# (edb9d6efb0a4): real omp in RPC, ACP and the terminal, with the extension .github/ort/ext/ort-commands.ts, and the
-# break attempts (a failing command, two commands, an abort, a compaction, a new session, a later send, a job and a
-# child beside a command, a peer message during a compaction). The commit joins the matrix once its head is named.
-# The case list is in the step "extension command cases"; rl.ts holds the cases (X1 to X13). Gates nothing.
+# Scratch branch infra-8609/omp-repairs-tester only (INFRA-8609, tester OmpRepairsTester). Prompts sent while an
+# extension's command runs: the commit 6f766859a7e7 (infra-8609/prompt-beside-command) against its parent, the line
+# 334bd0c8de76, and the published release v18.18.6-sami.20261226-171551 (edb9d6efb0a4): real omp in RPC, ACP and the
+# terminal, with the extension .github/ort/ext/ort-commands.ts, and the break attempts (a failing command, two
+# commands, an abort, a compaction, a new session, a later send, a job and a child beside a command, a peer message
+# during a compaction, goals, a reload, new_session and switch_session beside a command). The case list is in the step
+# "extension command cases"; rl.ts holds the cases (X1 to X17). Gates nothing.
 on:
   push:
     branches: [infra-8609/omp-repairs-tester]
@@ -33,12 +33,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        tree: [line, published]
+        tree: [commit, line, published]
         via: [rpc, acp]
         include:
-          - { tree: line, ref: ae2afc90921ec4460bab0fa90627e9267dd78f6e }
+          - { tree: commit, ref: 6f766859a7e7d0b0c1aa3aaad3c7a39bddad9bdd }
+          - { tree: line, ref: 334bd0c8de76cf0ce74b22ed72c5c30b0ae8a1ed }
     runs-on: ubuntu-24.04
-    timeout-minutes: 40
+    timeout-minutes: 75
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -82,10 +83,10 @@ jobs:
       - name: extension command cases
         working-directory: tool/.github/ort
         run: |
-          cases=ext-forever,ext-wait,ext-send,ext-hold,ext-fail,ext-two,ext-abort,ext-compact,ext-new,ext-later,ext-hold-beside
-          [ "${{ matrix.via }}" = rpc ] && cases="$cases,ext-peer-compact,ext-tui"
+          cases=ext-forever,ext-wait,ext-send,ext-hold,ext-fail,ext-two,ext-abort,ext-compact,ext-new,ext-later,ext-hold-beside,ext-reload
+          [ "${{ matrix.via }}" = rpc ] && cases="$cases,ext-peer-compact,ext-goal-after,ext-goal-abort,ext-newsession,ext-switch,ext-tui"
           for i in 1 2; do
-            CASES=$cases timeout 1500 bun rl.ts ${{ matrix.tree }} ${{ matrix.via }} off 2>&1 | tee "$RUNS/ext-${{ matrix.tree }}-${{ matrix.via }}-$i.log" || true
+            CASES=$cases timeout 1800 bun rl.ts ${{ matrix.tree }} ${{ matrix.via }} off 2>&1 | tee "$RUNS/ext-${{ matrix.tree }}-${{ matrix.via }}-$i.log" || true
           done
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ always() }}

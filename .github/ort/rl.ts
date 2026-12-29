@@ -248,12 +248,13 @@ interface Ctx {
 	turn(label: string, text: string, opts?: { ms?: number; session?: string; pidOf?: string; cancelAfterMs?: number; settle?: boolean }): Promise<any>;
 }
 
-async function withCase(name: string, cfg: Cfg, body: (ctx: Ctx) => Promise<void>, opts: { toolsDump?: boolean } = {}) {
+async function withCase(name: string, cfg: Cfg, body: (ctx: Ctx) => Promise<void>, opts: { toolsDump?: boolean; config?: string } = {}) {
 	if (only.length && !only.includes(name)) return;
 	if (!only.length && (name.startsWith("long-") || name.startsWith("abort-") || name.startsWith("ext-"))) return;
 	const dir = run.sub(name);
 	const stub = await new Stub(path.join(dir, "model.jsonl"), opts.toolsDump ? path.join(dir, "tools.json") : undefined).start();
 	const h = home(dir, stub.port, cfg, cfg.globalSetting ?? setting);
+	if (opts.config) writeFileSync(path.join(h, "agent", "config.yml"), `${readFileSync(path.join(h, "agent", "config.yml"), "utf8")}${opts.config}`);
 	const client = via === "acp" ? await acpClient(dir, h) : await rpcClient(dir, h);
 	const sid = await client.newSession();
 	const turns: any[] = [];
@@ -771,6 +772,116 @@ if (via === "rpc")
 		c.turns.push(await compacted);
 		await messagesNote(c, "messages");
 		await c.turn("after", S("PID:p5 after"), { ms: 15_000 });
+	});
+
+const secs = (t0: number) => Math.round((Date.now() - t0) / 100) / 10;
+const sleepUntil = (t0: number, ms: number) => sleep(Math.max(0, t0 + ms - Date.now()));
+
+/** RPC: get_state as a note row (settled, streaming, goal, session file); returns the state. */
+async function stateNote(c: Ctx, label: string): Promise<any> {
+	if (!c.client.request) return undefined;
+	const f = await c.client.request({ type: "get_state" }, 10_000);
+	const s = f?.data;
+	const goal = s?.goal ? `${s.goal.goal?.status}/${s.goal.mode ?? "-"}/enabled=${s.goal.enabled}` : "none";
+	c.turns.push({
+		label,
+		note: s ? `isSettled=${s.isSettled} isStreaming=${s.isStreaming} goal=${goal} session=${path.basename(String(s.sessionFile ?? "-"))}` : "NO RESPONSE to get_state",
+	});
+	return s;
+}
+
+/** RPC: a command with an id, as a note row: when its response came and what it said. */
+async function requestNote(c: Ctx, label: string, command: object, ms = 20_000): Promise<any> {
+	const t0 = Date.now();
+	const f = await c.client.request!(command, ms);
+	c.turns.push({
+		label,
+		note: f ? `response after ${secs(t0)} s: success=${f.success}${f.error ? ` error=${String(f.error).slice(0, 200)}` : ""} data=${JSON.stringify(f.data ?? null).slice(0, 160)}` : `NO RESPONSE in ${ms} ms`,
+	});
+	return f;
+}
+
+// X14 (RPC): a goal (goal.continuationModes [rpc]) whose first turn (4 s) ends while a command (/ort-wait 8, sent 1 s
+// in) still runs. (a) ext-goal-after: the goal must continue once the command has finished. (b) ext-goal-abort: the host
+// aborts 5 s in, before the command ends; the goal must stay stopped. The commit must do as its parent does.
+const GOAL_CFG = "goal:\n  continuationModes:\n    - rpc\n";
+for (const [name, abort] of [["ext-goal-after", false], ["ext-goal-abort", true]] as const)
+	if (via === "rpc")
+		await withCase(
+			name,
+			{ total: 30000 },
+			async c => {
+				await c.turn("good", S("PID:p1 hello"));
+				const t0 = Date.now();
+				const created = requestNote(c, "goal-create", { type: "goal", op: "create", objective: "PID:g1 SLOW=4000 a long task" });
+				await sleep(1000);
+				const cmd = c.turn("cmd", "/ort-wait 8", { ms: 25_000 });
+				await created;
+				await sleepUntil(t0, 5000);
+				if (abort) c.client.cancel();
+				await sleep(300);
+				await stateNote(c, "state-5s");
+				await cmd;
+				await sleepUntil(t0, 22_000);
+				await stateNote(c, "state-22s");
+			},
+			{ config: GOAL_CFG },
+		);
+// X15: a slow prompt (4 s) streams; 1 s in, a command reloads the session (ctx.reload), then runs 8 s more; a prompt
+// beside it, one after it; the state and the messages (RPC).
+await withCase("ext-reload", { total: 30000 }, async c => {
+	await c.turn("good", S("PID:p1 hello"));
+	const first = c.turn("first", S("PID:p2 SLOW=4000 first"), { ms: 20_000 });
+	await sleep(1000);
+	const cmd = c.turn("cmd", "/ort-reload 8", { ms: 25_000 });
+	await first;
+	await sleep(500);
+	await c.turn("second", S("PID:p4 beside the reload command"), { ms: 15_000 });
+	await stateNote(c, "state-during");
+	await cmd;
+	await sleep(500);
+	await c.turn("after", S("PID:p5 after the command"), { ms: 15_000 });
+	await stateNote(c, "state-end");
+	await messagesNote(c, "messages");
+});
+// X16 (RPC): a command (8 s) runs; a prompt (2 s) beside it; 3.5 s in, RPC new_session; a prompt in the new session;
+// one after the command; the state and the messages.
+if (via === "rpc")
+	await withCase("ext-newsession", { total: 30000 }, async c => {
+		await c.turn("good", S("PID:p1 hello"));
+		const cmd = c.turn("cmd", "/ort-wait 8", { ms: 25_000 });
+		await sleep(500);
+		const beside = c.turn("beside", S("PID:p3 SLOW=2000 beside the command"), { ms: 15_000 });
+		await sleep(3000);
+		await requestNote(c, "new_session", { type: "new_session" });
+		await c.turn("in-new", S("PID:p4 in the new session"), { ms: 15_000 });
+		await beside;
+		await cmd;
+		await sleep(500);
+		await c.turn("after", S("PID:p5 after the command"), { ms: 15_000 });
+		await stateNote(c, "state-end");
+		await messagesNote(c, "messages");
+	});
+// X17 (RPC): session A has a turn; new_session makes B, which has a turn; in B a command (8 s) runs and a prompt (2 s)
+// beside it; 3.5 s in, switch_session back to A by its file; a prompt in A; one after the command; state, messages.
+if (via === "rpc")
+	await withCase("ext-switch", { total: 30000 }, async c => {
+		await c.turn("good", S("PID:p1 in session A"));
+		const a = await stateNote(c, "state-A");
+		await requestNote(c, "new_session", { type: "new_session" });
+		await c.turn("in-B", S("PID:p2 in session B"));
+		const cmd = c.turn("cmd", "/ort-wait 8", { ms: 25_000 });
+		await sleep(500);
+		const beside = c.turn("beside", S("PID:p4 SLOW=2000 beside the command in B"), { ms: 15_000 });
+		await sleep(3000);
+		await requestNote(c, "switch_session", { type: "switch_session", sessionPath: a?.sessionFile });
+		await c.turn("in-A", S("PID:p5 back in session A"), { ms: 15_000 });
+		await beside;
+		await cmd;
+		await sleep(500);
+		await c.turn("after", S("PID:p6 after the command"), { ms: 15_000 });
+		await stateNote(c, "state-end");
+		await messagesNote(c, "messages");
 	});
 
 /** RPC: the session's messages, as a note row: their roles (custom messages with their type), how many messages hold

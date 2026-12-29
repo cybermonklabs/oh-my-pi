@@ -92,4 +92,18 @@ export default function (pi: any) {
 			await new Promise(() => {});
 		},
 	});
+	pi.registerCommand("ort-reload", {
+		description: "Reloads the session (ctx.reload), then runs N s more (default 8)",
+		handler: async (args: string, ctx: any) => {
+			log(`reload: start ${args}`);
+			try {
+				await ctx.reload();
+				log("reload: reloaded");
+			} catch (error) {
+				log(`reload: error ${String(error).slice(0, 300)}`);
+			}
+			await Bun.sleep(Number(args || 8) * 1000);
+			log("reload: end");
+		},
+	});
 }
