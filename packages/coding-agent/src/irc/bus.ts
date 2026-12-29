@@ -1007,13 +1007,16 @@ export class IrcBus implements IrcBusApi {
 			// The wait ended (timed out, aborted, or its signal fired) while admission was in flight: the message
 			// never reached it, so `waiter.resolve` below would be a no-op and the body would be lost. Keep it in
 			// the mailbox for a later wait/inbox and report failure, so the sender is not told of a delivery that
-			// did not happen, marked as kept: the recipient's next read returns it.
+			// did not happen. The error says which it was: a bus another replaced keeps nothing, and a kept copy
+			// the recipient's next read returns.
 			if (!waiter.active()) {
 				const kept = this.#enqueue(message, flight.onKept);
 				return {
 					to: message.to,
 					outcome: "failed",
-					error: `Agent "${message.to}"'s wait ended before the message was delivered; it was kept for a later read.`,
+					error:
+						`Agent "${message.to}"'s wait ended before the message was delivered; ` +
+						(kept ? "it was kept for a later read." : "no mailbox kept it."),
 					...(kept ? { kept: true as const } : {}),
 				};
 			}
