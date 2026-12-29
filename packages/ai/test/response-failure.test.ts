@@ -284,9 +284,10 @@ describe("a bare error string beside a nested error object", () => {
 	});
 });
 
-// Two readers answer about one Codex failure frame: the shared reader (its error through `bodyError`) and the
-// retry classifier, which parses the frame with its own schema. A bare `error` string beside a nested object must
-// change neither answer, and a refusal the shared reader names is never retryable (flags.ts: no retry cures it).
+// Two readers answer about one Codex failure frame: the shared reader (its error through `bodyErrorCandidates`)
+// and the retry classifier, which parses the frame with its own schema. A bare `error` string beside a nested
+// object must change neither answer, and a refusal the shared reader names is never retryable (flags.ts: no retry
+// cures it).
 describe("the shared reader and the Codex retry classifier read one error", () => {
 	const SENTENCE = "This content was flagged for possible cybersecurity risk.";
 	const nested = [
@@ -325,5 +326,90 @@ describe("the shared reader and the Codex retry classifier read one error", () =
 				response: { error: { code: "bad_request", message: "invalid input" } },
 			}),
 		).toBe(false);
+	});
+});
+
+// A provider spells its refusal code as it likes, a body carries more than one error at once, and a diagnostic can
+// quote the refusal phrase while reporting another failure. Three rules decide a refusal here, each beside the
+// control that can redden it: a refusal code or type on any error the body carries, in whatever case; a message
+// that says the refusal in its own words, never one that only quotes the phrase; and a refusal in `response.error`
+// beside a `response.status_details.error` object.
+describe("a refusal the body names in another error, another case or a quoted phrase", () => {
+	const SENTENCE = "This content was flagged for possible cybersecurity risk.";
+	const UPSTREAM = { code: "server_error", message: "we are overloaded" };
+
+	/** What the three readers of one frame answer: the shared refusal check, the retry classifier, the stream error. */
+	function verdict(frame: Record<string, unknown>): [boolean, boolean, boolean] {
+		const streamError = createCodexProviderStreamError(frame);
+		return [isCyberPolicyRefusal(streamError), isRetryableCodexFailureEvent(frame), streamError.retryable];
+	}
+
+	it.each([
+		["as OpenAI spells it", "cyber_policy"],
+		["upper-cased by a relay", "CYBER_POLICY"],
+	])("ends a frame whose nested error names the refusal code %s", (_case, code) => {
+		const frame = { response: { error: { ...UPSTREAM, code } } };
+		expect(responseErrorCode(frame)).toBe(code);
+		expect(verdict(frame)).toEqual([true, false, false]);
+	});
+
+	// Control: the same frame under a code that is no refusal keeps the retry its message earns.
+	it("keeps a retryable server error retryable (control)", () => {
+		const frame = { error: "upstream timeout", response: { error: UPSTREAM } };
+		expect(responseErrorCode(frame)).toBe("server_error");
+		expect(verdict(frame)).toEqual([false, true, true]);
+	});
+
+	it("names the refusal from an error's type", () => {
+		const frame = { response: { error: { type: "cyber_policy", message: "Request rejected." } } };
+		expect(responseErrorCode(frame)).toBe("cyber_policy");
+		expect(isRetryableCodexFailureEvent(frame)).toBe(false);
+	});
+
+	it("leaves a diagnostic that quotes the refusal phrase as the server error it reports", () => {
+		const frame = {
+			error: 'Server error while loading the "flagged for possible cybersecurity risk" diagnostic.',
+			response: { error: UPSTREAM },
+		};
+		expect(responseErrorCode(frame)).toBe("server_error");
+		expect(isRetryableCodexFailureEvent(frame)).toBe(true);
+	});
+
+	// Control: the refusal sentence in that same field, said and not quoted, ends the frame.
+	it("ends the frame when the field says the refusal itself (control)", () => {
+		const frame = { error: SENTENCE, response: { error: UPSTREAM } };
+		expect(responseErrorCode(frame)).toBe("cyber_policy");
+		expect(verdict(frame)).toEqual([true, false, false]);
+	});
+
+	it("reads a refusal in response.error beside a status-details error object", () => {
+		const frame = { message: UPSTREAM.message, response: { error: SENTENCE, status_details: { error: UPSTREAM } } };
+		expect(responseErrorCode(frame)).toBe("cyber_policy");
+		expect(isRetryableCodexFailureEvent(frame)).toBe(false);
+	});
+
+	it("reads a refusal code in the status-details error beside a server error", () => {
+		const frame = {
+			response: {
+				error: UPSTREAM,
+				status_details: { error: { code: "cyber_policy", message: "Request rejected." } },
+			},
+		};
+		expect(responseErrorCode(frame)).toBe("cyber_policy");
+		expect(isRetryableCodexFailureEvent(frame)).toBe(false);
+	});
+
+	// Control: with no refusal in either field, the error the body reports still decides the code and the retry.
+	it("leaves the reported error's code when neither field refuses (control)", () => {
+		const frame = {
+			message: UPSTREAM.message,
+			response: { error: "upstream timeout", status_details: { error: UPSTREAM } },
+		};
+		expect(responseErrorCode(frame)).toBe("server_error");
+		expect(isRetryableCodexFailureEvent(frame)).toBe(true);
+	});
+
+	it("reads a refusal in response.error alone", () => {
+		expect(responseErrorCode({ response: { error: SENTENCE } })).toBe("cyber_policy");
 	});
 });

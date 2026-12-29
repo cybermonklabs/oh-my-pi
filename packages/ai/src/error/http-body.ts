@@ -60,20 +60,49 @@ function usableCode(value: unknown): string | undefined {
 }
 
 /**
- * The error object a body or stream frame carries: its `error`, else a Responses event's `response.error` (or
- * `response.status_details.error`), each unwrapped from at most two more `error` wrappings (an Azure-compatible gate
- * double-wraps `{ error: { error: { code, message } } }`). Bounded, so a deep payload cannot extend the read.
- *
- * An `error` that is not an object is a bare message, so it names no code and does not hide a nested error object:
- * the first candidate that is an object is the error, and a non-object stands only when no candidate is one.
+ * The errors a body or stream frame carries, in the order a reader prefers them: its `error`, a Responses event's
+ * `response.error`, then `response.status_details.error`, each unwrapped from at most two more `error` wrappings
+ * (an Azure-compatible gate double-wraps `{ error: { error: { code, message } } }`). Bounded, so a deep payload
+ * cannot extend the read. A body carries more than one of them at once, and each is read: a refusal in any of
+ * them is the body's refusal, whichever one names the code the body reports.
  */
-function bodyError(parsed: Record<string, unknown>): unknown {
+function bodyErrorCandidates(parsed: Record<string, unknown>): unknown[] {
 	const response = isRecord(parsed.response) ? parsed.response : undefined;
 	const statusDetails = isRecord(response?.status_details) ? response.status_details : undefined;
-	const candidates = [parsed.error, response?.error, statusDetails?.error];
-	let error: unknown = candidates.find(isRecord) ?? candidates.find(candidate => candidate != null);
-	for (let depth = 0; depth < 2 && isRecord(error) && isRecord(error.error); depth++) error = error.error;
-	return error;
+	return [parsed.error, response?.error, statusDetails?.error].map(candidate => {
+		let error = candidate;
+		for (let depth = 0; depth < 2 && isRecord(error) && isRecord(error.error); depth++) error = error.error;
+		return error;
+	});
+}
+
+/** A pair of quotation marks and the words between them. */
+const QUOTED_SPAN = /["“”«»`][^"“”«»`]*["“”«»`]/g;
+/** OpenAI's refusal code, wherever a message writes it. */
+const REFUSAL_CODE_WORD = /cyber_policy/i;
+
+/**
+ * Whether a message field says OpenAI's refusal in its own words. A diagnostic that quotes the refusal phrase
+ * (`Server error while loading the "flagged for possible cybersecurity risk" check.`) reports another failure
+ * about the refusal rather than refusing, so what a message quotes is dropped before the shared classifier reads
+ * it. A span that quotes the refusal code itself stands: that code is the provider's, however it is written.
+ */
+function messageNamesRefusal(value: unknown): boolean {
+	if (typeof value !== "string") return false;
+	const said = value.replace(QUOTED_SPAN, span => (REFUSAL_CODE_WORD.test(span) ? span : " "));
+	return isCyberPolicyRefusal(said);
+}
+
+/**
+ * A refusal code an error names in a `code` or `type` field, as the provider spells it. The shared classifier
+ * decides, so `CYBER_POLICY` is the same refusal as `cyber_policy`, and every reader of the code compares it the
+ * same way.
+ */
+function refusalCodeOf(candidate: unknown): string | undefined {
+	if (!isRecord(candidate)) return undefined;
+	return [candidate.code, candidate.type]
+		.map(usableCode)
+		.find(value => value !== undefined && isCyberPolicyRefusal({ code: value }));
 }
 
 /**
@@ -82,11 +111,19 @@ function bodyError(parsed: Record<string, unknown>): unknown {
  * its parsed JSON, or a parsed stream frame. Every provider path that turns a response or a frame into an error
  * decides here, so none reads the body its own way (`scripts/error-code-census.ts` finds every site and
  * `test/error-code-census.test.ts` holds each to this reader): the code is the error's (`error.code`, also nested
- * as {@link bodyError} reads it), else the body's own (`code`, as a flat frame carries it), and the error carries
- * it on so the shared classifiers (`isCyberPolicyRefusal`, `classify`) see it, `cyber_policy` included. OpenAI can
- * name its refusal by its sentence alone: a message the body carries is read by the shared message classifier, and
- * a refusal is `cyber_policy` whatever other code the body names — a bare `error` string included, which names no
- * code but is still what the body says. The message itself never leaves this reader.
+ * as {@link bodyErrorCandidates} reads it), else the body's own (`code`, as a flat frame carries it), and the
+ * error carries it on so the shared classifiers (`isCyberPolicyRefusal`, `classify`) see it, `cyber_policy`
+ * included. A code the body names is handed on as the body spells it, so every reader compares it as the shared
+ * classifier does, without case.
+ *
+ * OpenAI's refusal is final, so it decides the code over any other the body names. The body names it either way:
+ *
+ * - with a refusal code or type on any error it carries, in whatever case (`CYBER_POLICY` is that refusal);
+ * - with a message that says the refusal in its own words — a bare `error` string included, which names no code
+ *   but is still what the body says. A message that quotes the refusal phrase inside a longer diagnostic reports
+ *   another failure about the refusal ({@link messageNamesRefusal}), and the code it carries stands.
+ *
+ * The message itself never leaves this reader.
  */
 export function responseFailure(body: unknown): ResponseFailure | undefined {
 	let parsed: unknown = body;
@@ -98,17 +135,24 @@ export function responseFailure(body: unknown): ResponseFailure | undefined {
 		}
 	}
 	if (!isRecord(parsed)) return undefined;
-	const error = bodyError(parsed);
-	// A bare `error` string names no code, so {@link bodyError} prefers an object beside it; the string is still
-	// what the body says. It is the message only while the error object names none of its own, and a refusal
-	// sentence in it decides the code even when the object carries its own code and message.
-	const bareErrorMessage = typeof parsed.error === "string" ? parsed.error : undefined;
+	const candidates = bodyErrorCandidates(parsed);
+	// A bare `error` string names no code, so an error object beside it is the error the body reports; the string
+	// is still what the body says, and it is the message only while that object names no message of its own.
+	const error = candidates.find(isRecord) ?? candidates.find(candidate => candidate != null);
+	const bareErrorMessage = candidates.find(candidate => typeof candidate === "string");
 	const message = isRecord(error)
 		? (error.message ?? bareErrorMessage)
 		: (bareErrorMessage ?? error ?? parsed.message);
-	const refused = [message, bareErrorMessage].some(value => typeof value === "string" && isCyberPolicyRefusal(value));
+	// Every error the body carries is read for the refusal, not only the one the body reports: a refusal in
+	// `response.error` is the body's refusal beside a `response.status_details.error` object.
+	const refusalCode = candidates.map(refusalCodeOf).find(found => found !== undefined);
+	const refused =
+		refusalCode !== undefined ||
+		[message, ...candidates.map(candidate => (isRecord(candidate) ? candidate.message : candidate))].some(
+			messageNamesRefusal,
+		);
 	const code = refused
-		? "cyber_policy"
+		? (refusalCode ?? "cyber_policy")
 		: ((isRecord(error) ? usableCode(error.code) : undefined) ?? usableCode(parsed.code));
 	const failed = parsed.status === "failed" || (error !== undefined && error !== null);
 	return failed || code ? { code } : undefined;
