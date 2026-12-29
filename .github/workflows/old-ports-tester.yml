@@ -1,8 +1,8 @@
 name: old ports tester
 
-# Scratch branch infra-8609/old-ports-tester only. INFRA-8609: the priority check of d7753e99f57a ("a starting
-# tool process holds no other command's pipe and blocks no thread") with the real program, beside the published
-# one, each on a runner of its own. No row here gates anything.
+# Scratch branch infra-8609/old-ports-tester only. INFRA-8609: the priority check of the tool processes omp starts
+# (nice and the wait before the tool's first command), with real programs beside the published one, each on a
+# runner of its own. No row here gates anything.
 on:
   push:
     branches: [infra-8609/old-ports-tester]
@@ -27,12 +27,13 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # The program of run 52416464197, commit 337ccf007f88 (with 22bdee558be4, the same tree as d7753e99f57a).
+          # PROGRAMS
+          - { program: repaired, run: "52433249959", artifact: mise-linux-x64, release: "" }
+          - { program: nice10, run: "52433255403", artifact: mise-linux-x64, release: "" }
           - { program: trial, run: "52416464197", artifact: mise-linux-x64, release: "" }
-          # The published program.
           - { program: published, run: "", artifact: "", release: v18.18.6-sami.20261226-233647 }
     runs-on: ubuntu-24.04
-    timeout-minutes: 40
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -42,23 +43,33 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/dl" "$RUNNER_TEMP/x"
           if [ -n "${{ matrix.run }}" ]; then
-            gh run download "${{ matrix.run }}" -R "$GITHUB_REPOSITORY" -n "${{ matrix.artifact }}" -D "$RUNNER_TEMP/dl"
+            # The build run can still be going when this run starts: look at it every 2 minutes (one API call each).
+            run="${{ matrix.run }}"
+            until [ "$(gh run view "$run" -R "$GITHUB_REPOSITORY" --json status -q .status)" = completed ]; do sleep 120; done
+            conclusion=$(gh run view "$run" -R "$GITHUB_REPOSITORY" --json conclusion -q .conclusion)
+            echo "build run $run: $conclusion"
+            [ "$conclusion" = success ] || { echo "the build run $run did not succeed: no program to measure"; exit 1; }
+            gh run download "$run" -R "$GITHUB_REPOSITORY" -n "${{ matrix.artifact }}" -D "$RUNNER_TEMP/dl"
           else
             gh release download "${{ matrix.release }}" -R "$GITHUB_REPOSITORY" -p '*-linux-x64.tar.gz' -D "$RUNNER_TEMP/dl"
           fi
           ls -la "$RUNNER_TEMP/dl"
           tar -xzf "$RUNNER_TEMP"/dl/*-linux-x64.tar.gz -C "$RUNNER_TEMP/x"
           OMP=$(ls "$RUNNER_TEMP"/x/*/bin/omp)
-          "$OMP" --version
+          "$OMP" --version | tee "$RUNNER_TEMP/prio.txt"
           echo "OMP=$OMP" >> "$GITHUB_ENV"
           nproc; cat /sys/fs/cgroup/cpu.max 2>/dev/null || true
-      - name: Priority check, 0, 4 and 8 busy processes on the program's CPU
+      - name: "Priority check: nice; then 4 and 8 busy loops on the program's CPU, at nice 0 (foreign) and started by omp"
         run: |
           cd tool/.github/old-ports-tester
-          for busy in 0 4 8; do
-            label="${{ matrix.program }}"; [ "$busy" = 0 ] || label="${{ matrix.program }}-busy$busy"
-            timeout -k 5 900 python3 -I check.py "$OMP" "$label" "$busy" | tee -a "$RUNNER_TEMP/prio.txt"
+          # The label starts with the program's name: "published*" runs without --offline (18.18.6 has no such flag).
+          timeout -k 5 300 python3 -I check.py "$OMP" "${{ matrix.program }}" 0 | tee -a "$RUNNER_TEMP/prio.txt"
+          for load in foreign omp; do
+            for busy in 4 8; do
+              timeout -k 5 900 python3 -I check.py "$OMP" "${{ matrix.program }}-$load$busy" "$busy" "$load" 30 | tee -a "$RUNNER_TEMP/prio.txt"
+            done
           done
+          ps -eo pid,ni,etimes,cmd | awk '/while True: pass/ && !/awk/' | tee -a "$RUNNER_TEMP/prio.txt"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:

@@ -1,17 +1,33 @@
 """
 Priority check of a real omp program, in RPC mode, with its own HOME, no model call and no session store DSN.
 
-usage: python3 -I check.py <omp binary> <label> [busy]
+usage: python3 -I check.py <omp binary> <label> [busy] [load] [calls]
+  busy   number of busy loops (default 0)
+  load   "foreign": the loops are python3 at nice 0 that this script starts (not omp);
+         "omp": the loops are started through omp's own RPC `bash`, so they get the nice omp gives its tools
+         (default "foreign")
+  calls  timed calls per kind (default 30)
 
 1. Nice values: an RPC `bash` command runs a Python program that starts 3 threads and a child process; it reports
    its own nice, each thread's, the child's, and its parent's. This script reads omp's own nice and each of its
    threads' before and after.
-2. With `busy` = N > 0: omp and N busy loops are pinned to one CPU (taskset). 15 RPC `bash` calls of `/bin/true`
-   are timed, then 5 cancels: `sleep 100`, abort_bash after 300 ms, time from the abort to the bash response.
+2. With busy = N > 0: omp and the N loops are pinned to one CPU (taskset; loops that omp starts inherit omp's CPU).
+   The nice and CPU of each loop are read and printed. Then, `calls` times:
+   - the whole RPC call of `/bin/true`, and of the builtin `:` (no process) as a baseline;
+   - the time from sending the RPC call to the tool's first instruction: the tool is `date +%s.%N`, compared
+     with this script's clock (CLOCK_REALTIME, ns steps);
+   - the time from the tool's fork to its first command: `/bin/sh` reads /proc/uptime and its own start time
+     (field 22 of /proc/self/stat), both in 10 ms steps.
+   - the same two under `time`: `time /bin/true`, and `time date +%s.%N`.
+   Without load: the peak memory that `time -l` reports for one 64 MiB block of dd.
+   Then 5 cancels: `sleep 100`, abort_bash after 300 ms, time from the abort to the bash response.
 Prints one JSON line per measurement, prefixed "[prio]".
 """
 import json
 import os
+import re
+import resource
+import signal
 import subprocess
 import sys
 import tempfile
@@ -20,6 +36,9 @@ import time
 
 omp, label = sys.argv[1], sys.argv[2]
 busy = int(sys.argv[3]) if len(sys.argv) > 3 else 0
+load = sys.argv[4] if len(sys.argv) > 4 else "foreign"
+calls = int(sys.argv[5]) if len(sys.argv) > 5 else 30
+assert load in ("foreign", "omp"), load
 base = tempfile.mkdtemp(prefix=f"{label}.", dir=os.path.dirname(os.path.abspath(__file__)))
 home = os.path.join(base, "home")
 proj = os.path.join(base, "proj")
@@ -76,21 +95,19 @@ def wait(rid, timeout=120.0):
         return responses[rid]
 
 
+def output_of(res) -> str:
+    return (res.get("data") or {}).get("output", "") if res.get("success") else ""
+
+
 def nice_of(path):
     with open(path) as f:
         text = f.read()
     return int(text[text.rindex(")") + 2 :].split()[16])
 
 
-def omp_pid():
-    if not busy:
-        return proc.pid
-    # taskset execs omp in place: same pid.
-    return proc.pid
-
-
 def omp_nices():
-    pid = omp_pid()
+    # taskset execs omp in place: same pid.
+    pid = proc.pid
     own = nice_of(f"/proc/{pid}/stat")
     threads = sorted({nice_of(f"/proc/{pid}/task/{t}/stat") for t in os.listdir(f"/proc/{pid}/task")})
     return {"omp": own, "omp_threads": threads}
@@ -98,6 +115,12 @@ def omp_nices():
 
 def out(kind, **data):
     print("[prio] " + json.dumps({"label": label, "kind": kind, **data}), flush=True)
+
+
+def stats(kind, values, **extra):
+    s = sorted(values)
+    pick = lambda q: s[min(len(s) - 1, int(q * len(s)))] if s else None
+    out(kind, busy=busy, load=load, n=len(s), median=pick(0.5), p90=pick(0.9), max=s[-1] if s else None, values=values, **extra)
 
 
 PROBE = r"""python3 - <<'PY'
@@ -116,45 +139,127 @@ print("PROBE " + json.dumps({"self": ni("/proc/self/stat"), "threads": threads, 
 ev.set()
 PY"""
 
-busy_procs = []
+foreign_procs: list[subprocess.Popen] = []
+marker = "prio-loop-" + os.path.basename(base)
+omp_loops: list[int] = []
+
+
+def start_omp_loops(n):
+    # Started through omp's own shell: each loop is a child of the tool, so it gets the tool's nice and omp's CPU.
+    # A background job outlives the RPC call in both programs (checked with `ps`). No setsid: where the shell already
+    # gives a background job a session of its own, setsid forks and `$!` names a process that is gone.
+    pids = os.path.join(tmp, "loops.pids")
+    one = f"python3 -c 'while True: pass' {marker} </dev/null >/dev/null 2>&1 & echo $! >> {pids}"
+    res = wait(send({"type": "bash", "command": "; ".join([one] * n)}))
+    time.sleep(0.5)
+    found = []
+    for line in open(pids).read().split():
+        pid = int(line)
+        try:
+            argv = open(f"/proc/{pid}/cmdline", "rb").read().split(b"\0")
+        except FileNotFoundError:
+            continue
+        if marker.encode() in argv:
+            found.append(pid)
+    return res, found
+
+
+def marked_loops():
+    # Every process of this run's loops, found by the marker in its argv, so that none outlives the run.
+    pids = []
+    for d in os.listdir("/proc"):
+        if d.isdigit():
+            try:
+                if marker.encode() in open(f"/proc/{d}/cmdline", "rb").read().split(b"\0"):
+                    pids.append(int(d))
+            except OSError:
+                pass
+    return pids
+
+
 try:
     time.sleep(1.0)
     out("omp_before", **omp_nices())
-    rid = send({"type": "bash", "command": PROBE})
-    res = wait(rid)
-    output = (res.get("data") or {}).get("output", "") if res.get("success") else ""
+    res = wait(send({"type": "bash", "command": PROBE}))
+    output = output_of(res)
     probe = next((json.loads(l[6:]) for l in output.splitlines() if l.startswith("PROBE ")), None)
     if probe is not None:
-        probe["omp_is_parent"] = probe["parent_pid"] == omp_pid()
+        probe["omp_is_parent"] = probe["parent_pid"] == proc.pid
     out("tool_probe", success=res.get("success"), probe=probe, error=res.get("error"), output_tail=output[-300:] if probe is None else None)
     out("omp_after", **omp_nices())
+    if not busy:
+        # `time` measures the program it runs, not omp: about 64 MiB for one 64 MiB block of dd.
+        res = wait(send({"type": "bash", "command": "time -l /bin/dd if=/dev/zero of=/dev/null bs=67108864 count=1"}))
+        text = output_of(res)
+        out(
+            "time_peak_memory",
+            success=res.get("success"),
+            exit=(res.get("data") or {}).get("exitCode"),
+            lines=[l.strip() for l in text.splitlines() if re.search(r"resident|rss|memory|maxrss", l, re.I)],
+            output_tail=text[-900:],
+            error=res.get("error"),
+        )
+        # Reference on the same machine, without omp: dd's own peak (ru_maxrss of the waited children, in KiB; no
+        # other child of this script has ended yet).
+        subprocess.run(["/bin/dd", "if=/dev/zero", "of=/dev/null", "bs=67108864", "count=1"], capture_output=True, check=True)
+        out("reference_peak_memory_bytes", dd=resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss * 1024)
     if busy:
-        busy_procs = [
-            subprocess.Popen(["taskset", "-c", cpu, "python3", "-c", "while True: pass"]) for _ in range(busy)
-        ]
-        time.sleep(0.5)
-        # The tool's first command reads the boot clock and its own start time (fork, in 1/100 s since boot): the
-        # time from the RPC call to the tool's first command, and from the tool's fork to its first command.
-        probe = "/bin/sh -c 'read u _ < /proc/uptime; read -r s < /proc/self/stat; set -- $s; echo U $u ${22}'"
-        begins, forked, whole, builtin = [], [], [], []
-        for _ in range(12):
-            t0 = time.clock_gettime(time.CLOCK_BOOTTIME)
-            r = wait(send({"type": "bash", "command": probe}))
-            whole.append(round((time.clock_gettime(time.CLOCK_BOOTTIME) - t0) * 1000, 1))
+        if load == "foreign":
+            foreign_procs = [subprocess.Popen(["taskset", "-c", cpu, "python3", "-c", "while True: pass"]) for _ in range(busy)]
+            loop_pids = [p.pid for p in foreign_procs]
+            time.sleep(0.5)
+        else:
+            res, omp_loops = start_omp_loops(busy)
+            loop_pids = omp_loops
+            if len(omp_loops) != busy:
+                out("loops_error", wanted=busy, found=len(omp_loops), success=res.get("success"), output_tail=output_of(res)[-300:])
+                raise SystemExit(3)
+        out(
+            "loops",
+            busy=busy,
+            load=load,
+            nice=[nice_of(f"/proc/{p}/stat") for p in loop_pids],
+            cpus=[sorted(os.sched_getaffinity(p)) for p in loop_pids],
+            omp_cpus=sorted(os.sched_getaffinity(proc.pid)),
+            **omp_nices(),
+        )
+        tick = os.sysconf("SC_CLK_TCK")
+        sh_probe = "/bin/sh -c 'read u _ < /proc/uptime; read -r s < /proc/self/stat; set -- $s; echo U $u ${22}'"
+        true_ms, colon_ms, begins_ms, forked_ms, timed_true_ms, timed_begins_ms = [], [], [], [], [], []
+        stamp = re.compile(r"^\d{9,11}\.\d{9}$")
+        for _ in range(calls):
+            t0 = time.monotonic()
+            r = wait(send({"type": "bash", "command": "/bin/true"}))
+            true_ms.append(round((time.monotonic() - t0) * 1000, 1))
             assert r.get("success"), r
-            line = next((l for l in (r.get("data") or {}).get("output", "").splitlines() if l.startswith("U ")), None)
-            if line is not None:
-                _, u, ticks = line.split()
-                begins.append(round((float(u) - t0) * 1000, 1))
-                forked.append(round((float(u) - int(ticks) / os.sysconf("SC_CLK_TCK")) * 1000, 1))
             t0 = time.monotonic()
             r = wait(send({"type": "bash", "command": ":"}))
-            builtin.append(round((time.monotonic() - t0) * 1000, 1))
-        med = lambda v: sorted(v)[len(v) // 2] if v else None
-        out("tool_begins_ms", busy=busy, note="RPC call sent -> tool's first command (uptime has 10 ms steps)", values=begins, max=max(begins, default=None), median=med(begins))
-        out("fork_to_first_command_ms", busy=busy, note="tool's fork -> its first command (10 ms steps)", values=forked, max=max(forked, default=None), median=med(forked))
-        out("whole_call_ms", busy=busy, values=whole, max=max(whole), median=med(whole))
-        out("builtin_colon_ms", busy=busy, values=builtin, max=max(builtin), median=med(builtin))
+            colon_ms.append(round((time.monotonic() - t0) * 1000, 1))
+            assert r.get("success"), r
+            t0 = time.time()
+            r = wait(send({"type": "bash", "command": "date +%s.%N"}))
+            line = next((l for l in output_of(r).split() if stamp.match(l)), None)
+            if line is not None:
+                begins_ms.append(round((float(line) - t0) * 1000, 1))
+            t0 = time.monotonic()
+            r = wait(send({"type": "bash", "command": "time /bin/true"}))
+            timed_true_ms.append(round((time.monotonic() - t0) * 1000, 1))
+            t0 = time.time()
+            r = wait(send({"type": "bash", "command": "time date +%s.%N"}))
+            line = next((l for l in output_of(r).split() if stamp.match(l)), None)
+            if line is not None:
+                timed_begins_ms.append(round((float(line) - t0) * 1000, 1))
+            r = wait(send({"type": "bash", "command": sh_probe}))
+            line = next((l for l in output_of(r).splitlines() if l.startswith("U ")), None)
+            if line is not None:
+                _, u, ticks = line.split()
+                forked_ms.append(round((float(u) - int(ticks) / tick) * 1000, 1))
+        stats("true_whole_call_ms", true_ms)
+        stats("colon_whole_call_ms", colon_ms)
+        stats("tool_begins_ms", begins_ms, note="RPC call sent -> first instruction of the tool `date` (ns clock)")
+        stats("fork_to_first_command_ms", forked_ms, note="tool's fork -> its first command (10 ms steps)")
+        stats("time_true_whole_call_ms", timed_true_ms, note="`time /bin/true`")
+        stats("time_tool_begins_ms", timed_begins_ms, note="RPC call sent -> first instruction of `date` under `time`")
         cancels = []
         for _ in range(5):
             rid = send({"type": "bash", "command": "sleep 100"})
@@ -163,12 +268,18 @@ try:
             wait(send({"type": "abort_bash"}))
             wait(rid, timeout=30)
             cancels.append(round((time.monotonic() - t0) * 1000, 1))
-        out("cancel_ms", busy=busy, values=cancels, max=max(cancels))
+        stats("cancel_ms", cancels)
+        out("loops_end", alive=sum(os.path.exists(f"/proc/{p}") for p in loop_pids), **omp_nices())
 finally:
-    for p in busy_procs:
+    for p in foreign_procs:
         p.kill()
-    for p in busy_procs:
+    for p in foreign_procs:
         p.wait()
+    for pid in sorted(set(omp_loops) | set(marked_loops())):
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
     proc.stdin.close()
     try:
         proc.wait(timeout=20)
