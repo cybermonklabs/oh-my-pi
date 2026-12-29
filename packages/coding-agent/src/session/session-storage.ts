@@ -17,6 +17,7 @@ import { peekFileEnds, readFileRange } from "@oh-my-pi/pi-utils/peek-file";
 import { isPidAlive } from "@oh-my-pi/pi-utils/pid";
 import { Snowflake } from "@oh-my-pi/pi-utils/snowflake";
 import { toError } from "@oh-my-pi/pi-utils/type-guards";
+import { syncFileContents } from "../utils/atomic-file";
 import { inflateArchivedBytes, isArchivedSessionPath } from "./session-archive";
 import type { SessionBlobTier } from "./blob-store";
 import type {
@@ -83,6 +84,16 @@ export function sessionStagingPath(target: string): string {
 export function sessionPublishTarget(fpath: string): string {
 	try {
 		if (fs.lstatSync(fpath).isSymbolicLink()) return fs.realpathSync(fpath);
+	} catch {
+		// Not there, or not readable: the publish's own checks report that.
+	}
+	return fpath;
+}
+
+/** {@link sessionPublishTarget} on the thread pool, for a publish that awaits. */
+async function sessionPublishTargetAsync(fpath: string): Promise<string> {
+	try {
+		if ((await fs.promises.lstat(fpath)).isSymbolicLink()) return await fs.promises.realpath(fpath);
 	} catch {
 		// Not there, or not readable: the publish's own checks report that.
 	}
@@ -652,6 +663,11 @@ export interface SessionStorage {
 	 */
 	confirmWrites?(path: string): Promise<void>;
 	ensureDirSync(dir: string): void;
+	/**
+	 * {@link ensureDirSync} for a caller that can await, such as a session move: a store whose directories are on a
+	 * disk creates them on the thread pool. Optional: a store without it creates them synchronously.
+	 */
+	ensureDir?(dir: string): Promise<void>;
 	existsSync(path: string): boolean;
 	/**
 	 * What the store holds at `path`, keeping a look that found nothing apart from one that could
@@ -1170,6 +1186,18 @@ function writeSpendSidecar(sidecar: string, text: string): void {
 	}
 }
 
+/** {@link writeSpendSidecar} on the thread pool, for a caller that can await: it writes beside a published journal. */
+async function writeSpendSidecarAsync(sidecar: string, text: string): Promise<void> {
+	const handle = await fs.promises.open(sidecar, fs.constants.O_WRONLY | fs.constants.O_CREAT);
+	try {
+		const bytes = Buffer.from(text, "latin1");
+		const { bytesWritten } = await handle.write(bytes, 0, bytes.length, 0);
+		if (bytesWritten !== bytes.length) throw new Error(`Short write of ${sidecar}`);
+	} finally {
+		await handle.close();
+	}
+}
+
 /**
  * The cost the sidecar of file journal `journal` publishes for the journal state `state` (its `fstat` with
  * `bigint`): undefined for a missing sidecar or one that names another state.
@@ -1273,6 +1301,29 @@ function stampWholeSpend(target: string, journal: string, cost: number, staged: 
 }
 
 /**
+ * {@link stampWholeSpend} for a caller that can await, run after the publish lock is released: the check that
+ * `target` is still the staged file ({@link sameJournalLength} compares device, inode and length) is what makes the
+ * stamp safe outside the lock, since a publication by another writer since is another file.
+ */
+async function stampWholeSpendAsync(
+	target: string,
+	journal: string,
+	cost: number,
+	staged: fs.BigIntStats,
+): Promise<void> {
+	try {
+		const now = await fs.promises.stat(target, { bigint: true });
+		if (!sameJournalLength(now, staged)) return;
+		const text = encodeSpendSidecar(cost, now);
+		if (text === undefined) return;
+		await writeSpendSidecarAsync(spendSidecarPath(journal), text);
+		noteOwnChange(journal, now);
+	} catch (err) {
+		logger.debug("Session spend summary not published", { journal, error: toError(err).message });
+	}
+}
+
+/**
  * After this process renamed or linked the journal `journal` to `nextJournal` (one file, so the same bytes), with
  * `held` its valid summary read just before: the summary binds `nextJournal` as it is now (the rename moved the
  * file's change time), and `journal`'s sidecar goes; with none held, `nextJournal`'s goes too (a replaced
@@ -1302,6 +1353,61 @@ export function removeSpendSidecar(journal: string): void {
 		if (!isEnoent(err)) {
 			logger.debug("Session spend sidecar not removed", { journal, error: toError(err).message });
 		}
+	}
+}
+
+/** {@link removeSpendSidecar} on the thread pool. */
+async function removeSpendSidecarAsync(journal: string): Promise<void> {
+	if (!journal.endsWith(".jsonl")) return;
+	try {
+		await fs.promises.unlink(spendSidecarPath(journal));
+	} catch (err) {
+		if (!isEnoent(err)) {
+			logger.debug("Session spend sidecar not removed", { journal, error: toError(err).message });
+		}
+	}
+}
+
+/** {@link heldJournalSpend} on the thread pool. */
+async function heldJournalSpendAsync(journal: string): Promise<HeldSpend | undefined> {
+	if (!journal.endsWith(".jsonl")) return undefined;
+	try {
+		const state = await fs.promises.stat(journal, { bigint: true });
+		let text: string;
+		try {
+			text = await fs.promises.readFile(spendSidecarPath(journal), "latin1");
+		} catch (err) {
+			if (isEnoent(err)) return undefined;
+			throw err;
+		}
+		const cost = text.length === SPEND_SIDECAR_BYTES ? spendFromSidecar(text, state) : undefined;
+		return cost === undefined ? undefined : { cost, state };
+	} catch {
+		return undefined;
+	}
+}
+
+/**
+ * {@link moveSpendSidecar} on the thread pool, after the rename and outside its lock: the summary binds `nextJournal`
+ * only while it is the file and the length `held` names ({@link sameJournalLength}), so a write since leaves no
+ * summary, and the journal's spend reads as unknown.
+ */
+async function moveSpendSidecarAsync(journal: string, nextJournal: string, held: HeldSpend | undefined): Promise<void> {
+	if (!journal.endsWith(".jsonl") || !nextJournal.endsWith(".jsonl")) return;
+	await removeSpendSidecarAsync(journal);
+	try {
+		const state = held ? await fs.promises.stat(nextJournal, { bigint: true }) : undefined;
+		const text =
+			held && state && sameJournalLength(held.state, state) ? encodeSpendSidecar(held.cost, state) : undefined;
+		if (text === undefined || !state) {
+			await removeSpendSidecarAsync(nextJournal);
+			return;
+		}
+		await writeSpendSidecarAsync(spendSidecarPath(nextJournal), text);
+		noteOwnChange(nextJournal, state);
+	} catch (err) {
+		await removeSpendSidecarAsync(nextJournal);
+		logger.debug("Session spend sidecar not moved", { journal, nextJournal, error: toError(err).message });
 	}
 }
 
@@ -2638,7 +2744,7 @@ export function probeSessionLeases(sessionIds: readonly string[]): SessionLeaseR
 	return report;
 }
 
-/** Approximate size (UTF-16 units synchronously, bytes through a sink or a spool read) buffered per write or read when streaming a body. */
+/** Approximate size (UTF-16 units when lines are written, bytes in a spool read) buffered per write or read when streaming a body. */
 export const LINE_STREAM_CHUNK = 1 << 20;
 
 /**
@@ -2720,28 +2826,21 @@ function writeLinesToFileSync(target: string, lines: Iterable<string>): void {
 }
 
 /**
- * Async {@link writeLinesToFileSync} through a buffered Bun file sink.
- * `target` must be a fresh path: a sink does not truncate an existing file.
+ * Async {@link writeLinesToFileSync}: {@link writeLinesToDescriptor} on a new
+ * descriptor, so each chunk of about {@link LINE_STREAM_CHUNK} is serialized,
+ * then written on the thread pool while the event loop runs. A Bun file sink
+ * writes its buffer on this thread inside `write()`, so serializing and staging
+ * a whole large body through one held the loop for the whole body (about
+ * 90 ms for 50 MB). Every chunk's write is confirmed before this resolves, so
+ * no partial transcript is published.
  */
 async function writeLinesToFile(target: string, lines: Iterable<string>): Promise<void> {
-	const sink = Bun.file(target).writer({ highWaterMark: LINE_STREAM_CHUNK });
+	const handle = await fs.promises.open(target, "w");
 	try {
-		for (const line of lines) {
-			// Backpressured writes can reject after end() has otherwise completed.
-			// Do not publish a partial transcript before every write is confirmed.
-			const written = sink.write(line);
-			if (typeof written !== "number") await written;
-		}
-	} catch (err) {
-		try {
-			// Release the descriptor so the caller can discard the staging file.
-			await sink.end();
-		} catch {
-			// The write failure is the error worth reporting.
-		}
-		throw err;
+		await writeLinesToDescriptor(handle.fd, lines);
+	} finally {
+		await handle.close();
 	}
-	await sink.end();
 }
 
 /** Most bytes one positioned read of {@link readFileWindow} reads: one chunk of a file read with a limit. */
@@ -3063,6 +3162,10 @@ export class FileSessionStorage implements SessionStorage {
 		if (!fs.existsSync(dir)) {
 			fs.mkdirSync(dir, { recursive: true });
 		}
+	}
+
+	async ensureDir(dir: string): Promise<void> {
+		await fs.promises.mkdir(dir, { recursive: true });
 	}
 
 	existsSync(path: string): boolean {
@@ -3393,7 +3496,20 @@ export class FileSessionStorage implements SessionStorage {
 		);
 	}
 
-	/** Async {@link #publishSync}: stages via `stage`, then guard-checks and publishes without yielding. */
+	/**
+	 * Async {@link #publishSync}: stages via `stage`, flushes the staged body to disk, then guard-checks and publishes
+	 * without yielding.
+	 *
+	 * The flush is awaited before the publish lock is taken. A rename that replaces a file whose replacement still has
+	 * unwritten pages makes the kernel start writing those pages inside the rename (ext4's `auto_da_alloc`), and a
+	 * synchronous rename of a large staged body then holds the event loop for hundreds of milliseconds, seconds on a
+	 * slow disk. Flushed first, the rename only swaps directory entries. Everything else this method does on the disk
+	 * — the staged file's stat, the spend sidecar, and removing a staging file that was not published — is awaited
+	 * outside the lock, so only the lock region itself stays synchronous: the lock file's create and remove, the
+	 * freshness check, the commit guard and the rename. The rename stays synchronous there because a synchronous
+	 * publisher in this process (`flushSync` on exit, a writer's append) waits on the same lock by spinning, and
+	 * would spin out its whole wait and fail while an awaited rename held it.
+	 */
 	async #publishAtomic(
 		fpath: string,
 		stage: (tempPath: string) => Promise<void>,
@@ -3401,45 +3517,59 @@ export class FileSessionStorage implements SessionStorage {
 		replaceEmpty = false,
 	): Promise<boolean> {
 		let published = false;
-		const target = replaceEmpty || options?.expectedSize === null ? fpath : sessionPublishTarget(fpath);
+		const target = replaceEmpty || options?.expectedSize === null ? fpath : await sessionPublishTargetAsync(fpath);
 		const dir = path.resolve(target, "..");
 		const tempPath = sessionStagingPath(target);
 		await fs.promises.mkdir(dir, { recursive: true });
 		let staged: fs.BigIntStats | undefined;
 		try {
 			await stage(tempPath);
-			if (options?.spendCost !== undefined) staged = fs.statSync(tempPath, { bigint: true });
+			await syncFileContents(tempPath);
+			if (options?.spendCost !== undefined) staged = await fs.promises.stat(tempPath, { bigint: true });
 		} catch (err) {
-			this.#discardTemp(tempPath, target);
+			await this.#discardTempAsync(tempPath, target);
 			throw toError(err);
 		}
+		let guardRefused = false;
 		try {
 			if (options?.commitGuard && !options.commitGuard()) {
-				this.#discardTemp(tempPath, target);
+				await this.#discardTempAsync(tempPath, target);
 				return false;
 			}
 			// A replacement must hold the lock from the last check through publication.
 			this.#withPublishLock(target, () => {
 				if (options?.commitGuard && !options.commitGuard()) {
-					this.#discardTemp(tempPath, target);
+					guardRefused = true;
 					return;
 				}
-				this.#publishStaged(tempPath, target, options, replaceEmpty);
-				if (staged && options?.spendCost !== undefined) stampWholeSpend(target, fpath, options.spendCost, staged);
+				this.#publishStaged(tempPath, target, options, replaceEmpty, true);
 				published = true;
 			});
 		} catch (err) {
-			this.#discardTemp(tempPath, target);
+			await this.#discardTempAsync(tempPath, target);
 			throw toError(err);
+		}
+		// A refused guard leaves the staged file unpublished; a link to a free name leaves it a second name.
+		if (guardRefused || (published && options?.expectedSize === null)) {
+			await this.#discardTempAsync(tempPath, target);
+		}
+		if (published && staged && options?.spendCost !== undefined) {
+			await stampWholeSpendAsync(target, fpath, options.spendCost, staged);
 		}
 		return published;
 	}
 
+	/**
+	 * Publish the staged `tempPath` at `target` under the publish lock: link it to a free name (`expectedSize: null`),
+	 * else rename it over the file of the expected size. A linked temp keeps its own name too; it is removed here,
+	 * unless `keepLinkedTemp`, when the caller removes it once the lock is released.
+	 */
 	#publishStaged(
 		tempPath: string,
 		target: string,
 		options: WriteTextAtomicOptions | undefined,
 		replaceEmpty = false,
+		keepLinkedTemp = false,
 	): void {
 		if (options?.expectedSize === null) {
 			// Even a writer outside this lock can take a free name. The kernel must test absence at publication.
@@ -3450,7 +3580,7 @@ export class FileSessionStorage implements SessionStorage {
 				const actualSize = fs.lstatSync(target, { throwIfNoEntry: false })?.size ?? null;
 				throw new SessionWriteConflictError(target, null, actualSize);
 			}
-			this.#discardTemp(tempPath, target);
+			if (!keepLinkedTemp) this.#discardTemp(tempPath, target);
 			return;
 		}
 		this.#assertExpectedSize(target, options?.expectedSize);
@@ -3470,6 +3600,21 @@ export class FileSessionStorage implements SessionStorage {
 	#discardTemp(tempPath: string, targetPath: string): void {
 		try {
 			fs.unlinkSync(tempPath);
+		} catch (err) {
+			if (!isEnoent(err)) {
+				logger.warn("Failed to remove session rewrite temp file", {
+					sessionFile: targetPath,
+					tempPath,
+					error: toError(err).message,
+				});
+			}
+		}
+	}
+
+	/** {@link #discardTemp} on the thread pool, for the async publisher outside its lock. */
+	async #discardTempAsync(tempPath: string, targetPath: string): Promise<void> {
+		try {
+			await fs.promises.unlink(tempPath);
 		} catch (err) {
 			if (!isEnoent(err)) {
 				logger.warn("Failed to remove session rewrite temp file", {
@@ -3549,15 +3694,17 @@ export class FileSessionStorage implements SessionStorage {
 	}
 
 	/**
-	 * Rename `path`; a journal's spend summary follows it, bound again to the renamed file ({@link moveSpendSidecar}:
-	 * a rename moves the file's change time).
+	 * Rename `path`; a journal's spend summary follows it, bound again to the renamed file
+	 * ({@link moveSpendSidecarAsync}: a rename moves the file's change time). The summary is read before the lock and
+	 * written after it, both on the thread pool: only the rename itself is synchronous, under the lock, as every
+	 * publication of this storage is.
 	 */
 	async rename(path: string, nextPath: string): Promise<void> {
+		const held = await heldJournalSpendAsync(path);
 		this.#withPublishLock(nextPath, () => {
-			const held = heldJournalSpend(path);
 			this.renameSync(path, nextPath);
-			moveSpendSidecar(path, nextPath, held);
 		});
+		await moveSpendSidecarAsync(path, nextPath, held);
 	}
 
 	/** Remove `path`; a journal's spend sidecar goes with it. */
