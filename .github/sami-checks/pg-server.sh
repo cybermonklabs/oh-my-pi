@@ -48,7 +48,7 @@ psql 'DROP EXTENSION IF EXISTS plpgsql' sc_no_plpgsql
 psql "select 'the server log is written here: ' || current_setting('log_directory')"
 base="postgres://postgres@127.0.0.1:$port"
 for line in \
-	"OMP_TEST_SQL_POSTGRES_URL=$base/sc" \
+	"OMP_TEST_SQL_POSTGRES_URL_CONTROL_UNSET=$base/sc" \
 	"OMP_TEST_SQL_POSTGRES_ADMIN_URL=$base/sc" \
 	"OMP_TEST_SQL_POSTGRES_C_URL=$base/sc_c" \
 	"OMP_TEST_SQL_POSTGRES_ASCII_URL=$base/sc_ascii" \
