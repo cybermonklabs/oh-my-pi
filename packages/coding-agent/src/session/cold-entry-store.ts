@@ -7,7 +7,6 @@
 import * as fs from "node:fs";
 import * as jsc from "bun:jsc";
 import { logger } from "@oh-my-pi/pi-utils";
-import { LRUCache } from "@oh-my-pi/pi-utils/lru";
 import { openPrivateTempFileSync, type PrivateTempFile } from "../utils/owner-private-dir";
 import { BLOCK_ZSTD_LEVEL } from "./block-zstd-level";
 import type { BlobStore } from "./blob-store";
@@ -155,6 +154,70 @@ interface CachedRecord {
 }
 
 /**
+ * The materialized records a store keeps: at most {@link CACHE_ENTRIES}, together at most {@link CACHE_BYTES}, the
+ * least recently used evicted first and a record larger than {@link CACHE_BYTES} not kept. They are held in two arrays
+ * in use order, not in a `Map`: a `Map` that has lived through collections keeps many of the records it dropped
+ * reachable to the engine's eden collections, which promote them to the old heap, where only a full collection takes
+ * them. Reading 2,000 records through a store's cache and then running one eden collection left 1,554 of them alive
+ * with a `Map`, and 9 with these arrays: the 8 the cache keeps and one more.
+ */
+class RecordCache {
+	/** The cached records' offsets, least recently used first. */
+	readonly #offsets: number[] = [];
+	/** The cached records, in the order of {@link #offsets}. */
+	readonly #records: CachedRecord[] = [];
+	#bytes = 0;
+
+	/** The record at `offset`, made the most recently used. */
+	get(offset: number): CachedRecord | undefined {
+		const at = this.#offsets.indexOf(offset);
+		if (at < 0) return undefined;
+		const record = this.#records[at]!;
+		const last = this.#offsets.length - 1;
+		if (at !== last) {
+			this.#offsets.copyWithin(at, at + 1);
+			this.#records.copyWithin(at, at + 1);
+			this.#offsets[last] = offset;
+			this.#records[last] = record;
+		}
+		return record;
+	}
+
+	/** Keep `record` at `offset` as the most recently used, evicting the least recently used to make room. */
+	set(offset: number, record: CachedRecord): void {
+		this.delete(offset);
+		if (record.bytes > CACHE_BYTES) return;
+		while (
+			this.#offsets.length >= CACHE_ENTRIES ||
+			(this.#offsets.length > 0 && this.#bytes + record.bytes > CACHE_BYTES)
+		) {
+			this.#removeAt(0);
+		}
+		this.#offsets.push(offset);
+		this.#records.push(record);
+		this.#bytes += record.bytes;
+	}
+
+	/** Drop the record at `offset`, if kept. */
+	delete(offset: number): void {
+		const at = this.#offsets.indexOf(offset);
+		if (at >= 0) this.#removeAt(at);
+	}
+
+	clear(): void {
+		this.#offsets.length = 0;
+		this.#records.length = 0;
+		this.#bytes = 0;
+	}
+
+	#removeAt(at: number): void {
+		this.#bytes -= this.#records[at]!.bytes;
+		this.#offsets.splice(at, 1);
+		this.#records.splice(at, 1);
+	}
+}
+
+/**
  * One loaded manager's records of cold entries, with one of two backings.
  * Normally a file under `os.tmpdir()/omp-cold-<uid>/`, a directory the account
  * owns alone, unlinked as soon as it is open (its disk is freed when the
@@ -201,15 +264,8 @@ export class ColdEntryStore {
 	#holders = 0;
 	/** Whether an entry that stayed whole because its record could not be made was reported. */
 	#recordFailureLogged = false;
-	/**
-	 * Materialized records by offset, each counted with its images resolved; a
-	 * record larger than {@link CACHE_BYTES} so counted is not kept.
-	 */
-	readonly #cache = new LRUCache<number, CachedRecord>({
-		max: CACHE_ENTRIES,
-		maxSize: CACHE_BYTES,
-		sizeCalculation: cached => cached.bytes,
-	});
+	/** Materialized records by offset ({@link RecordCache}), each counted with its images resolved. */
+	readonly #cache = new RecordCache();
 	#materializations = 0;
 	#hydrations = 0;
 

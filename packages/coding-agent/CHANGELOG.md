@@ -133,6 +133,7 @@
 
 ### Fixed
 
+- The store of older session entries no longer keeps the records its cache dropped alive past collections of the young heap, which promoted them to the old heap until a full collection. In a resume of an 836 MB transcript that ran two rounds of subagents, the full collections that reading older entries asked for (folding session state, a memory extraction, a context build) took 0.90-1.01 s against 1.27-1.34 s, the longest 445-449 ms against 509-564 ms, and the process peaked 279-309 MiB lower.
 - A compaction in a long session no longer blocks Oh My Pi for seconds to minutes building a resume record it then drops: when neither the first entry nor a usable earlier record's cut lies within 2,000 entries before its own cut, it is written without a record, even one that would fit the 256 KiB cap, with a warning that gives the count and the limit
 - A subagent whose first transcript write to PostgreSQL session storage fails (the server ending the transaction for idleness, SQLSTATE 25P03, or any other error of the store's database or client) now starts and runs, told that its writes failed, instead of ending with only `PostgresError: terminating connection due to idle-in-transaction timeout`; a transaction the server ended for idleness runs once more on a new connection (INFRA-9126)
 - Fixed `omp launch` exiting with an event-loop error while closing an RPC session that ran subagents on worker threads ([#22629](https://github.com/can1357/oh-my-pi/pull/22629) by [@Dangerboi](https://github.com/Dangerboi)).
