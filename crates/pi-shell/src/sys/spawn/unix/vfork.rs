@@ -391,7 +391,8 @@ struct Launcher {
 
 impl Launcher {
 	/// Start a launcher on a thread of its own, which has what the calling
-	/// thread has, and the process's reaper where it has none. Returns once
+	/// thread has, and the process's reaper where it has none. Both start
+	/// with the host's signals blocked ([`spawn_blocked`]). Returns once
 	/// the launcher blocks the host's signals, or fails with the error of
 	/// that block: its start allocates, and nothing after it does.
 	fn start() -> io::Result<Self> {
@@ -400,10 +401,12 @@ impl Launcher {
 		let slot =
 			Arc::new(Slot { state: AtomicU32::new(STARTING), job: UnsafeCell::new(Job::NONE) });
 		let theirs = Arc::clone(&slot);
-		thread::Builder::new()
-			.name("omp-spawn".into())
-			.stack_size(THREAD_STACK)
-			.spawn(move || serve(&theirs, &stack))?;
+		spawn_blocked(
+			thread::Builder::new()
+				.name("omp-spawn".into())
+				.stack_size(THREAD_STACK),
+			move || serve(&theirs, &stack),
+		)?;
 		if wait_for(&slot.state, |state| state != STARTING) == FAILED {
 			// SAFETY: `FAILED`: the launcher ended; it touches the job no more.
 			let job = unsafe { *slot.job.get() };
@@ -675,23 +678,52 @@ static REAPER: Mutex<u32> = Mutex::new(0);
 /// children launchers hand it ([`own`]). It has what the thread that started
 /// the process's first launcher had (its syscall filter), so it can wait
 /// where a launcher started later, under a filter that refuses its waits,
-/// cannot.
+/// cannot; and from its start it blocks the host's signals as an idle
+/// launcher does ([`spawn_blocked`]).
 fn start_reaper() -> io::Result<()> {
 	let mut started = REAPER.lock().unwrap_or_else(PoisonError::into_inner);
 	let process = std::process::id();
 	if *started != process {
-		thread::Builder::new()
-			.name("omp-reap".into())
-			.stack_size(THREAD_STACK)
-			.spawn(reaper)?;
+		spawn_blocked(
+			thread::Builder::new()
+				.name("omp-reap".into())
+				.stack_size(THREAD_STACK),
+			reaper,
+		)?;
 		*started = process;
 	}
 	drop(started);
 	Ok(())
 }
 
+/// Start `f` on a thread `builder` describes, with [`IDLE_SIGNALS`] blocked
+/// from its first instruction: the calling thread blocks them around the
+/// spawn, the new thread inherits that mask, and the calling thread gets
+/// its own back. A launcher and the reaper only wait, clone and reap. A
+/// host signal that one of them took would run the host's handler on a
+/// thread the host does not act from, so the host could act on what came
+/// after the signal first. And a host that blocks a signal on its own
+/// thread to keep it pending (obash's `exec` mode, across the re-exec)
+/// would lose it to them: the kernel gives a signal sent to the process to
+/// a thread that does not block it. Fails, and starts nothing, where the
+/// block is refused.
+fn spawn_blocked(builder: thread::Builder, f: impl FnOnce() + Send + 'static) -> io::Result<()> {
+	let idle: &u64 = &IDLE_SIGNALS;
+	let mut old = 0u64;
+	// SAFETY: valid sets for the call.
+	if unsafe { sigprocmask(libc::SIG_BLOCK, idle, &raw mut old) } != 0 {
+		return Err(io::Error::last_os_error());
+	}
+	let spawned = builder.spawn(f).map(drop);
+	// The mask the kernel read above, glibc's own signals included; through
+	// the system call, as everything here changes masks.
+	// SAFETY: a valid set; no old set wanted.
+	unsafe { sigprocmask(libc::SIG_SETMASK, &raw const old, ptr::null_mut()) };
+	spawned
+}
+
 /// Hand `pid`, a child of ours this thread cannot wait for, to the reaper.
-fn hand_off(pid: c_int) {
+pub(super) fn hand_off(pid: c_int) {
 	ORPHANS
 		.lock()
 		.unwrap_or_else(PoisonError::into_inner)

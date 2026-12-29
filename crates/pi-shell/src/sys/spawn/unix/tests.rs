@@ -4061,6 +4061,66 @@ mod refused_calls {
 		assert_eq!(reached, libcs, "the signals the idle launcher took: {reached:#x}");
 	}
 
+	/// Failure mode: the reaper starts with the mask of the thread that
+	/// started it and takes the host's signals. One sent to the process
+	/// while the host blocks it on its own thread to keep it pending
+	/// (obash's `exec` mode, across its re-exec) runs the host's handler on
+	/// the reaper instead and is lost with the old image; one sent while the
+	/// host waits for a program can be recorded after the host already saw
+	/// the program end. The kernel answers, where `/proc` has no `SigBlk`
+	/// line too: every signal is sent to the reaper alone, under a handler
+	/// that records the ones it takes, then a child is handed to it, which
+	/// it reaps once it runs again.
+	#[test]
+	fn the_reaper_blocks_every_signal_but_its_libcs() {
+		if !alone("the_reaper_blocks_every_signal_but_its_libcs") {
+			return;
+		}
+		// The first spawn starts the process's reaper with its launcher.
+		assert_eq!(vfork::reap(spawn_sh(&[]).unwrap()), Ok(()));
+		let reaper = std::fs::read_dir("/proc/self/task")
+			.unwrap()
+			.filter_map(Result::ok)
+			.find(|task| {
+				std::fs::read_to_string(task.path().join("comm"))
+					.is_ok_and(|comm| comm.trim_end() == "omp-reap")
+			})
+			.and_then(|task| task.file_name().to_str()?.parse::<c_int>().ok())
+			.expect("a reaper");
+		WATCHED.store(reaper, Ordering::Relaxed);
+		let usr1 = action(libc::SIGUSR1, None);
+		// SAFETY: a handler that only records; the old action comes back
+		// below.
+		unsafe { libc::signal(libc::SIGUSR1, record_reach as *const () as libc::sighandler_t) };
+		let handler = Action { mask: !0, ..action(libc::SIGUSR1, None) };
+		let mut kept = Vec::new();
+		for n in 1..=64 {
+			if n != libc::SIGKILL && n != libc::SIGSTOP {
+				kept.push((n, action(n, Some(&handler))));
+			}
+		}
+		let pid = std::process::id() as c_int;
+		for &(n, _) in &kept {
+			// SAFETY: a signal to this process's reaper alone, which takes it
+			// with the handler or keeps it pending.
+			let rc = unsafe { libc::syscall(libc::SYS_tgkill, pid, reaper, n) };
+			assert_eq!(rc, 0, "signal {n}: {}", io::Error::last_os_error());
+		}
+		// A child for the reaper: it wakes to reap it, and takes each signal
+		// it does not block before it returns from that wait.
+		vfork::hand_off(spawn_sh(&[]).unwrap());
+		let collected = childless_within_settle();
+		let reached = REACHED.load(Ordering::Relaxed);
+		for (n, old) in &kept {
+			action(*n, Some(old));
+		}
+		action(libc::SIGUSR1, Some(&usr1));
+		assert!(collected, "the reaper did not collect the child");
+		let libcs = (32..libc::SIGRTMIN()).fold(0u64, |set, n| set | (1 << (n - 1)));
+		assert_eq!(reached & (1 << (libc::SIGUSR1 - 1)), 0, "SIGUSR1 reaches the reaper");
+		assert_eq!(reached, libcs, "the signals the reaper took: {reached:#x}");
+	}
+
 	/// Failure mode: a launcher whose block of the host's signals is refused
 	/// starts anyway, and the host's signals reach it between spawns.
 	#[test]
