@@ -78,24 +78,49 @@ afterAll(async () => {
 });
 
 const html = `<!doctype html><input id="q" value="old"><script>
-window.log = []; const t0 = performance.now();
-const mark = what => log.push(what + ":" + navigator.userActivation.isActive + "@" + (performance.now() - t0).toFixed(1));
-q.addEventListener("focus", () => mark("focus"));
-q.addEventListener("beforeinput", () => mark("beforeinput"));
-q.addEventListener("input", () => { mark("input"); const w = window.open(); mark(w ? "opened" : "refused"); w?.close(); mark("closed"); });
-q.addEventListener("keydown", () => mark("keydown"));
+window.log = [];
+const mark = what => log.push({ what, active: navigator.userActivation.isActive, at: performance.timeOrigin + performance.now() });
+q.addEventListener("input", () => { mark("input"); const w = window.open(); mark("opened"); w?.close(); });
 q.addEventListener("keyup", () => mark("keyup"));
 </script>`;
+// Every call Puppeteer sends with a user gesture, with its start, its end and the page function it runs.
+const code = `const client = page.mainFrame().client;
+const now = () => performance.timeOrigin + performance.now();
+const sent = [];
+const send = client.send;
+client.send = function (method, params, ...rest) {
+	const call = { method, gesture: params?.userGesture === true, start: now(), end: 0, fn: String(params?.functionDeclaration ?? params?.expression ?? "").replace(/\\s+/g, " ").slice(0, 90) };
+	sent.push(call);
+	const result = send.call(this, method, params, ...rest);
+	void result.then(() => { call.end = now(); }, () => { call.end = now(); });
+	return result;
+};
+try { await tab.fill("#q", "to base64"); } finally { delete client.send; }
+return { log: await tab.evaluate(() => window.log), sent };`;
+interface Mark { what: string; active: boolean; at: number }
+interface Call { method: string; gesture: boolean; start: number; end: number; fn: string }
 
-test("probe", async () => {
+test("which call with a gesture falls into the page's window.open()", async () => {
 	const n = Number(process.env.PROBE_N ?? "60");
-	const seen = new Map<string, number>();
+	const table = new Map<string, number>();
 	for (let i = 0; i < n; i++) {
-		const log = await runInTab<string[]>(html, `await tab.fill("#q", "to base64"); return await tab.evaluate(() => window.log);`, 25);
-		const shape = log.map(line => line.split("@")[0]).join(" ");
-		seen.set(shape, (seen.get(shape) ?? 0) + 1);
-		if (i === 0 || /keyup:true/.test(shape)) console.log(`PROBE ${i} ${log.join(" ")}`);
+		const { log, sent } = await runInTab<{ log: Mark[]; sent: Call[] }>(html, code, 25);
+		const at = (what: string) => log.find(mark => mark.what === what)!;
+		const input = at("input").at;
+		const opened = at("opened").at;
+		const active = at("keyup").active;
+		// Sent before the popup was there, answered after the page's handler ran.
+		const across = sent.filter(call => call.gesture && call.start < opened && call.end > opened);
+		const key = `active-at-keyup=${active} gesture-call-across-window.open=${across.length > 0}`;
+		table.set(key, (table.get(key) ?? 0) + 1);
+		if (i < 2 || active) {
+			console.log(`PROBE ${i} ${key} input@0 opened@${(opened - input).toFixed(1)} keyup@${(at("keyup").at - input).toFixed(1)}`);
+			for (const call of sent) {
+				if (call.end < input - 12) continue;
+				console.log(`PROBE    ${call.gesture ? "GESTURE" : "quiet  "} ${(call.start - input).toFixed(1)}..${(call.end - input).toFixed(1)} ${call.method} ${call.fn}`);
+			}
+		}
 	}
-	for (const [shape, count] of seen) console.log(`PROBE-SHAPE ${count} ${shape}`);
+	for (const [key, count] of table) console.log(`PROBE-TABLE ${count} ${key}`);
 	expect(CHROMIUM_AVAILABLE).toBe(true);
-}, 600_000);
+}, 900_000);
