@@ -9944,6 +9944,11 @@ export class SessionManager {
 							);
 						}
 						if (relocating) relocating.phase = "source";
+						// The claim followed the journal to the destination as it landed; it names the file
+						// its writer appends to, which is the source again.
+						if (this.#sessionClaim?.release) {
+							this.#storage.retargetWriterClaim?.(this.#sessionClaim.sessionId, oldSessionFile);
+						}
 					}
 
 					throw this.#storage.renameNoReplace ? refusedByTakenKey(err) : err;
