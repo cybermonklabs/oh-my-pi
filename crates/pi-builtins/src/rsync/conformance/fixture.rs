@@ -145,12 +145,13 @@ pub(super) fn build(w: &Path, tweaks: &str) {
 	pin_fresh_dirs(w, start - 5);
 }
 
-/// Clears the set-group-ID bit `w` took from where it was made. A volume mounted
-/// with a group owner (a Kubernetes pod's `fsGroup` gives `/tmp` mode 2777) passes
-/// the bit to every directory made below it, so the directories the tweaks make
-/// (the stale `dst/`) would have it while the source's, chmodded, do not, and an
-/// itemized run would report a permission change (`.d..tp..... ./`) that depends
-/// on where the test runs. Without it on `w`, only the fixture's own modes count.
+/// Clears the set-group-ID bit `w` took from where it was made. A volume
+/// mounted with a group owner (a Kubernetes pod's `fsGroup` gives `/tmp` mode
+/// 2777) passes the bit to every directory made below it, so the directories
+/// the tweaks make (the stale `dst/`) would have it while the source's,
+/// chmodded, do not, and an itemized run would report a permission change
+/// (`.d..tp..... ./`) that depends on where the test runs. Without it on `w`,
+/// only the fixture's own modes count.
 fn clear_inherited_setgid(w: &Path) {
 	let mode = fs::metadata(w).unwrap().permissions().mode() & 0o7777;
 	if mode & 0o2000 != 0 {
@@ -289,7 +290,7 @@ fn apply(w: &Path, tweak: &str) {
 			chmod(&j("dst/realsub"), 0o755);
 			symlink("realsub", j("dst/sub")).unwrap();
 			set_time(&j("dst/sub"), OLD, 0);
-		}
+		},
 		// The same with a mode unlike src/sub's: `-a` sets the mode of a
 		// directory whose name is a symlink, which the reference refuses with
 		// ELOOP (exit 23) whatever a no-follow chmod of a symlink answers.

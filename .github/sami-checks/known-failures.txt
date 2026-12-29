@@ -29,8 +29,13 @@
 # the other user, and a unit with any other self-skip (not passed as the other user) is UNKNOWN.
 # An entry whose test ran without skipping itself, or printed no line that starts so, is listed
 # for removal.
+# A builtins-lint entry names a range of lines, "<file>:<first>-<last>" (or "<file>:<line>"), in its
+# unit (clippy or rustfmt), not one finding: a fork place that starts in the range reads KNOWN with
+# the entry's reason. It is for a fork line in an upstream block that is not rustfmt-formatted,
+# where formatting the fork line would rewrite upstream lines the fork left as they are; the reason
+# gives that count. A range that holds no fork place of its unit is listed for removal.
 # One per line, tab-separated: <row> <user> <unit> <test> <reason> [<skip line start>].
-# Rows: set-runner, set-root, builtins, workspace, ts-small, ts-ca, macos, windows, clippy (sc.py ROWS).
+# Rows: set-runner, set-root, builtins, workspace, ts-small, ts-ca, macos, windows, clippy, builtins-lint (sc.py ROWS).
 # Source: runs 45245119907 (509a2d77) and 45245136412 (a72018dd); red at both trees.
 set-root	root	pi-shell::zsh_comp_pty	ambiguous_prefix_with_listambiguous	root's zsh prompt ends in '#', and the test waits for '%' (zsh_comp_pty.rs:116): a harness assumption in zsh mode; no fix planned
 set-root	root	pi-shell::zsh_comp_pty	ambiguous_prefix_without_autolist	root's zsh prompt ends in '#', and the test waits for '%' (zsh_comp_pty.rs:116): a harness assumption in zsh mode; no fix planned
@@ -209,3 +214,49 @@ gv-builtins-root	root	pi-builtins	pi-builtins::cp::tests::a_read_only_file_cp_wr
 gv-builtins-root	root	pi-builtins	pi-builtins::cp::tests::a_clone_is_private_until_its_mode_is_set	skips: gVisor's filesystem does not clone (FICLONE: Operation not supported)	cp --reflink=always {} a b: skipped, this filesystem does not clone
 gv-builtins-root	root	pi-builtins	pi-builtins::cp::tests::a_backup_of_the_sources_own_file_is_made_as_gnu_makes_it	skips: on gVisor, rename onto another link of the same file removes a name (POSIX: it does nothing)	skipped, the kernel's rename here removes a name onto another link of its file
 gv-builtins-root	root	pi-builtins	pi-builtins::cp::tests::the_attributes_go_to_the_written_file_not_a_link_put_in_its_place	skips: gVisor's filesystem does not clone (FICLONE: Operation not supported)	cp --reflink=always -p a b from a 640 source, b new, {} put in its place: skipped, this filesystem does not clone
+# builtins-lint: the fork places left unformatted, each in an upstream block that is not rustfmt-formatted; read from cargo fmt --check of the lifted crate at this commit.
+builtins-lint	runner	rustfmt	crates/pi-builtins/src/ast_grep.rs:772	upstream block not rustfmt-formatted; formatting the fork line rewrites 1 upstream line
+builtins-lint	runner	rustfmt	crates/pi-builtins/src/cp.rs:303	upstream block not rustfmt-formatted; formatting the fork line moves 6 upstream lines
+builtins-lint	runner	rustfmt	crates/pi-builtins/src/cp.rs:2089-2094	upstream block not rustfmt-formatted; formatting the fork line re-wraps 5 upstream lines
+builtins-lint	runner	rustfmt	crates/pi-builtins/src/cp.rs:2632-2633	upstream block not rustfmt-formatted; formatting the fork line rewrites 1 upstream line
+builtins-lint	runner	rustfmt	crates/pi-builtins/src/cp.rs:3261-3278	upstream block not rustfmt-formatted; formatting the fork line re-wraps 15 upstream lines
+builtins-lint	runner	rustfmt	crates/pi-builtins/src/cp.rs:3417	upstream block not rustfmt-formatted; formatting the fork line re-indents 1 upstream line
+builtins-lint	runner	rustfmt	crates/pi-builtins/src/cp.rs:3851-3854	upstream block not rustfmt-formatted; formatting the fork line re-wraps 1 upstream line
+builtins-lint	runner	rustfmt	crates/pi-builtins/src/cp.rs:4060-4065	upstream block not rustfmt-formatted; formatting the fork line rewrites 5 upstream lines
+builtins-lint	runner	rustfmt	crates/pi-builtins/src/cp.rs:4355-4360	upstream block not rustfmt-formatted; formatting the fork line rewrites 2 upstream lines
+builtins-lint	runner	rustfmt	crates/pi-builtins/src/cp.rs:5619	upstream block not rustfmt-formatted; formatting the fork line re-wraps 1 upstream line
+builtins-lint	runner	rustfmt	crates/pi-builtins/src/file_backup.rs:15-17	upstream block not rustfmt-formatted; formatting the fork's 2 places rewrites 1 upstream line
+builtins-lint	runner	rustfmt	crates/pi-builtins/src/find.rs:5352-5354	upstream block not rustfmt-formatted; formatting the fork line rewrites 2 upstream lines
+builtins-lint	runner	rustfmt	crates/pi-builtins/src/grep.rs:1964-2096	upstream block not rustfmt-formatted; formatting the fork's 3 places moves or rewrites 113 upstream lines
+builtins-lint	runner	rustfmt	crates/pi-builtins/src/host.rs:1858-1862	upstream block not rustfmt-formatted; formatting the fork line re-indents 5 upstream lines
+builtins-lint	runner	rustfmt	crates/pi-builtins/src/host.rs:3270-3294	upstream block not rustfmt-formatted; formatting the fork's 10 places re-indents 10 upstream lines
+builtins-lint	runner	rustfmt	crates/pi-builtins/src/host.rs:3363-3372	upstream block not rustfmt-formatted; formatting the fork line re-indents 10 upstream lines
+builtins-lint	runner	rustfmt	crates/pi-builtins/src/host.rs:4223-4234	upstream block not rustfmt-formatted; formatting the fork's 2 places rewrites 2 upstream lines
+builtins-lint	runner	rustfmt	crates/pi-builtins/src/host.rs:4570-4575	upstream block not rustfmt-formatted; formatting the fork's 2 places re-indents 3 upstream lines
+builtins-lint	runner	rustfmt	crates/pi-builtins/src/host.rs:5886-5887	upstream block not rustfmt-formatted; formatting the fork line re-wraps 1 upstream line
+builtins-lint	runner	rustfmt	crates/pi-builtins/src/proc_snapshot.rs:2670-2673	upstream block not rustfmt-formatted; formatting the fork line rewrites 1 upstream line
+builtins-lint	runner	rustfmt	crates/pi-builtins/src/ps.rs:1388-1389	upstream block not rustfmt-formatted; formatting the fork line re-wraps 1 upstream line
+builtins-lint	runner	rustfmt	crates/pi-builtins/src/ps.rs:1423-1424	upstream block not rustfmt-formatted; formatting the fork line re-wraps 1 upstream line
+builtins-lint	runner	rustfmt	crates/pi-builtins/src/rg.rs:33-59	upstream block not rustfmt-formatted; formatting the fork's 2 places rewrites 11 upstream lines
+builtins-lint	runner	rustfmt	crates/pi-builtins/src/rg.rs:1406-1407	upstream block not rustfmt-formatted; formatting the fork line rewrites 1 upstream line
+builtins-lint	runner	rustfmt	crates/pi-builtins/src/rg.rs:2310-2389	upstream block not rustfmt-formatted; formatting the fork's 5 places moves or rewrites 52 upstream lines
+builtins-lint	runner	rustfmt	crates/pi-builtins/src/rm.rs:27	upstream block not rustfmt-formatted; formatting the fork line moves 1 upstream line
+builtins-lint	runner	rustfmt	crates/pi-builtins/src/rm.rs:81-738	upstream block not rustfmt-formatted; formatting the fork's 51 places re-indents or rewrites 295 upstream lines
+builtins-lint	runner	rustfmt	crates/pi-builtins/src/rsync/conformance.rs:74-78	upstream block not rustfmt-formatted; formatting the fork line rewrites 3 upstream lines
+builtins-lint	runner	rustfmt	crates/pi-builtins/src/rsync/conformance.rs:235-236	upstream block not rustfmt-formatted; formatting the fork line re-indents 1 upstream line
+builtins-lint	runner	rustfmt	crates/pi-builtins/src/rsync/conformance/daemon.rs:28	upstream block not rustfmt-formatted; formatting the fork line re-indents 1 upstream line
+builtins-lint	runner	rustfmt	crates/pi-builtins/src/rsync/conformance/daemon.rs:67-73	upstream block not rustfmt-formatted; formatting the fork line rewrites 6 upstream lines
+builtins-lint	runner	rustfmt	crates/pi-builtins/src/rsync/daemon.rs:1081-1083	upstream block not rustfmt-formatted; formatting the fork line rewrites 2 upstream lines
+builtins-lint	runner	rustfmt	crates/pi-builtins/src/rsync/generator.rs:396-398	upstream block not rustfmt-formatted; formatting the fork line rewrites 1 upstream line
+builtins-lint	runner	rustfmt	crates/pi-builtins/src/rsync/generator.rs:989-996	upstream block not rustfmt-formatted; formatting the fork line rewrites 7 upstream lines
+builtins-lint	runner	rustfmt	crates/pi-builtins/src/rsync/iconv.rs:17-18	upstream block not rustfmt-formatted; formatting the fork line rewrites 1 upstream line
+builtins-lint	runner	rustfmt	crates/pi-builtins/src/rsync/log.rs:38	upstream block not rustfmt-formatted; formatting the fork line moves 2 upstream lines
+builtins-lint	runner	rustfmt	crates/pi-builtins/src/rsync/mux.rs:1998-2000	upstream block not rustfmt-formatted; formatting the fork line rewrites 2 upstream lines
+builtins-lint	runner	rustfmt	crates/pi-builtins/src/rsync/paths.rs:1329-1355	upstream block not rustfmt-formatted; formatting the fork's 2 places re-indents 17 upstream lines
+builtins-lint	runner	rustfmt	crates/pi-builtins/src/rsync/scan/tests.rs:7-14	upstream block not rustfmt-formatted; formatting the fork's 2 places rewrites 6 upstream lines
+builtins-lint	runner	rustfmt	crates/pi-builtins/src/rsync/scan/tests.rs:115	upstream block not rustfmt-formatted; formatting the fork line rewrites 1 upstream line
+builtins-lint	runner	rustfmt	crates/pi-builtins/src/rsync/session.rs:29-64	upstream block not rustfmt-formatted; formatting the fork's 2 places rewrites 34 upstream lines
+builtins-lint	runner	rustfmt	crates/pi-builtins/src/sed.rs:7995-8005	upstream block not rustfmt-formatted; formatting the fork line re-indents 9 upstream lines
+builtins-lint	runner	rustfmt	crates/pi-builtins/src/sort.rs:1727-1757	upstream block not rustfmt-formatted; formatting the fork line rewrites 30 upstream lines
+builtins-lint	runner	rustfmt	crates/pi-builtins/src/stdio.rs:616	upstream block not rustfmt-formatted; formatting the fork line re-indents 1 upstream line
+builtins-lint	runner	rustfmt	crates/pi-builtins/src/tee.rs:390	upstream block not rustfmt-formatted; formatting the fork line rewrites 1 upstream line

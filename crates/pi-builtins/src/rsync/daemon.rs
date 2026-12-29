@@ -920,8 +920,8 @@ mod tests {
 		assert_eq!(err.code, RERR_CONTIMEOUT);
 		assert_eq!(err.message.as_deref(), Some("[Receiver] connection timed out -- exiting"));
 		assert_eq!(err.site, Some(("io.c", 173)));
-		// The limit is gone once the handshake returned: the read blocks instead of
-		// failing at its first check of the expired deadline.
+		// The limit is gone once the handshake returned: the read blocks instead
+		// of failing at its first check of the expired deadline.
 		let (tx, rx) = std::sync::mpsc::channel();
 		let probe = std::thread::spawn(move || {
 			tx.send(wait::Sleeper::current()).unwrap();
@@ -1086,7 +1086,8 @@ mod tests {
 		std::fs::write(root.join("rsyncd.conf"), conf).unwrap();
 		// Retried on a fresh port when another process takes the probed one
 		// first, and ready only once the daemon itself greets on it.
-		let daemon = crate::rsync::conformance::daemon::Daemon::serve(rsync, root, &root.join("rsyncd.conf"));
+		let daemon =
+			crate::rsync::conformance::daemon::Daemon::serve(rsync, root, &root.join("rsyncd.conf"));
 		let port = daemon.port;
 
 		let (host, _) = crate::host::Host::for_test("rsync", "", root);

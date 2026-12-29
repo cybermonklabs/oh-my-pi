@@ -1765,7 +1765,11 @@ mod tests {
 
 	/// The root, or on Windows the drive root, holding `dir`.
 	fn root_of(dir: &Path) -> String {
-		dir.ancestors().last().unwrap_or(dir).to_string_lossy().into_owned()
+		dir.ancestors()
+			.last()
+			.unwrap_or(dir)
+			.to_string_lossy()
+			.into_owned()
 	}
 
 	#[test]
@@ -1923,11 +1927,19 @@ mod tests {
 		{
 			use std::os::unix::fs::MetadataExt as _;
 
-			let dev = |path: &str| std::fs::metadata(path).unwrap_or_else(|e| panic!("{path}: {e}")).dev();
+			let dev = |path: &str| {
+				std::fs::metadata(path)
+					.unwrap_or_else(|e| panic!("{path}: {e}"))
+					.dev()
+			};
 			assert_eq!(dev(rows[0].1), dev(held.to_str().unwrap()), "{out}");
 			#[cfg(target_os = "linux")]
 			{
-				assert_ne!(dev("/proc"), dev("/"), "the premise: /proc is not on the root's file system");
+				assert_ne!(
+					dev("/proc"),
+					dev("/"),
+					"the premise: /proc is not on the root's file system"
+				);
 				assert_eq!(rows[3].0, "/proc", "{out}");
 				assert_eq!(dev(rows[3].1), dev("/proc"), "{out}");
 			}

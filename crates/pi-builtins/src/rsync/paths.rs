@@ -727,8 +727,8 @@ pub(crate) fn can_give_files_away(test: &str) -> bool {
 		// One line, whole: the lock keeps other threads' writes out of it.
 		let _ = writeln!(
 			io::stderr().lock(),
-			"{test}: not run: this process cannot give a file to uid {ANOTHER_USER} (not root, or root in a user \
-			 namespace that maps no other uid)"
+			"{test}: not run: this process cannot give a file to uid {ANOTHER_USER} (not root, or \
+			 root in a user namespace that maps no other uid)"
 		);
 	}
 	can
@@ -1305,13 +1305,13 @@ mod tests {
 		owner_walk_open(path.as_os_str().as_bytes(), flags, 0o600, &walk)
 	}
 
-	/// A trust rule that refuses whoever owns `link`, the test's own symlink.
-	/// A rule that trusts only root would trust that symlink when the tests
-	/// run as root, so the rule names the owner the symlink really has.
-	fn distrusting_the_owner_of(link: &Path) -> impl Fn(u32) -> bool + use<> {
-		let owner = std::os::unix::fs::MetadataExt::uid(&fs::symlink_metadata(link).unwrap());
-		move |uid| uid != owner
-	}
+		/// A trust rule that refuses whoever owns `link`, the test's own symlink.
+		/// A rule that trusts only root would trust that symlink when the tests
+		/// run as root, so the rule names the owner the symlink really has.
+		fn distrusting_the_owner_of(link: &Path) -> impl Fn(u32) -> bool + use<> {
+			let owner = std::os::unix::fs::MetadataExt::uid(&fs::symlink_metadata(link).unwrap());
+			move |uid| uid != owner
+		}
 
 	#[test]
 	fn operator_walk_follows_own_symlinks_and_refuses_untrusted_ones() {

@@ -9449,15 +9449,16 @@ mod tests {
 	#[test]
 	fn builtin_execute_substitution_sets_tool_oom_score() {
 		let score = "/proc/self/oom_score_adj";
-		let Some(before) =
-			crate::host::below_tool_score(module_path!(), "builtin_execute_substitution_sets_tool_oom_score")
-		else {
+		let Some(before) = crate::host::below_tool_score(
+			module_path!(),
+			"builtin_execute_substitution_sets_tool_oom_score",
+		) else {
 			return;
 		};
 		let (code, capture) = crate::host::run_util::<Sed>(
 			&["s/^run //e"],
-			"run read -r score < /proc/self/oom_score_adj; printf '%s\\n' \"$score\"; \
-			 /bin/cat /proc/self/oom_score_adj; :\n",
+			"run read -r score < /proc/self/oom_score_adj; printf '%s\\n' \"$score\"; /bin/cat \
+			 /proc/self/oom_score_adj; :\n",
 			"/",
 		);
 		assert_eq!(std::fs::read_to_string(score).unwrap(), before);

@@ -578,14 +578,14 @@ impl Blocking {
 mod descriptor {
 	//! Readiness-driven I/O on native descriptors.
 
+	#[cfg(target_os = "linux")]
+	use std::{ffi::CString, os::fd::FromRawFd};
 	use std::{
 		io,
 		os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd},
 		sync::Arc,
 		time::Duration,
 	};
-	#[cfg(target_os = "linux")]
-	use std::{ffi::CString, os::fd::FromRawFd};
 
 	use tokio::io::unix::AsyncFd;
 
@@ -600,17 +600,17 @@ mod descriptor {
 
 	/// A descriptor registered with the reactor.
 	pub(super) struct Descriptor {
-		afd:            AsyncFd<OwnedFd>,
+		afd:             AsyncFd<OwnedFd>,
 		/// The open file description is shared (or left blocking): every
 		/// read syscall is preceded by a zero-timeout readiness check.
-		gated:          bool,
+		gated:           bool,
 		/// Writes go on Tokio's blocking pool, where a write may wait in the
 		/// kernel without holding a runtime worker: the description could not
 		/// be reopened privately (Darwin, a terminal, or a reopen that failed).
 		blocking_writes: bool,
 		/// The dup those writes use, made by the first one; a failed dup is
 		/// that write's error.
-		blocking:       std::sync::OnceLock<Arc<std::fs::File>>,
+		blocking:        std::sync::OnceLock<Arc<std::fs::File>>,
 		/// The reactor never reports this descriptor's end of input (a named
 		/// FIFO on an Apple platform); waits recheck it periodically.
 		eof_unreported: bool,
@@ -799,7 +799,8 @@ mod descriptor {
 	/// `O_NONBLOCK` cannot leak to an external that inherited `fd`.
 	#[cfg(target_os = "linux")]
 	fn reopen_nonblocking(fd: BorrowedFd<'_>) -> io::Result<OwnedFd> {
-		let path = CString::new(format!("/proc/self/fd/{}", fd.as_raw_fd())).expect("fd path has no NUL");
+		let path =
+			CString::new(format!("/proc/self/fd/{}", fd.as_raw_fd())).expect("fd path has no NUL");
 		// SAFETY: `F_GETFL` only inspects the original descriptor.
 		let flags = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFL) };
 		if flags < 0 {
@@ -969,7 +970,8 @@ mod tests {
 				// Straight to fd 2: libtest's capture takes `eprintln!`
 				// in this thread too, and `exit` drops what it took.
 				let line = format!(
-					"DEADLINE fired: the gated write to a pipe of {capacity} bytes did not finish within 5s\n"
+					"DEADLINE fired: the gated write to a pipe of {capacity} bytes did not finish \
+					 within 5s\n"
 				);
 				let _ = std::io::stderr().write_all(line.as_bytes());
 				std::process::exit(1);
@@ -985,7 +987,10 @@ mod tests {
 			let drain = async {
 				let start = Instant::now();
 				while queued(&reader) <= capacity - 4097 {
-					assert!(start.elapsed() < Duration::from_secs(4), "the write put nothing in the pipe");
+					assert!(
+						start.elapsed() < Duration::from_secs(4),
+						"the write put nothing in the pipe"
+					);
 					tokio::time::sleep(Duration::from_millis(1)).await;
 				}
 				// Only what the fill left, which is in the pipe whatever the
@@ -1022,7 +1027,8 @@ mod tests {
 		std::thread::spawn(move || {
 			if finished.recv_timeout(Duration::from_secs(10)) == Err(RecvTimeoutError::Timeout) {
 				// Straight to fd 2, past libtest's capture (see above).
-				let line = "DEADLINE fired: a drain without a private reopen did not finish within 10s\n";
+				let line =
+					"DEADLINE fired: a drain without a private reopen did not finish within 10s\n";
 				let _ = std::io::stderr().write_all(line.as_bytes());
 				std::process::exit(1);
 			}
@@ -1032,7 +1038,8 @@ mod tests {
 			.build()
 			.unwrap();
 		runtime.block_on(async {
-			let descriptor = descriptor::Descriptor::gated_without_reopen(OwnedFd::from(writer)).unwrap();
+			let descriptor =
+				descriptor::Descriptor::gated_without_reopen(OwnedFd::from(writer)).unwrap();
 			for chunk in vec![b'x'; TOTAL].chunks(4096) {
 				descriptor.write_all(chunk).await.unwrap();
 			}
@@ -1152,12 +1159,16 @@ mod tests {
 		/// Whether a blocking-pool thread of this test's runtime is asleep
 		/// (`S` in procfs), with its tid.
 		fn pool_thread_asleep() -> Option<String> {
-			std::fs::read_dir("/proc/self/task").expect("/proc/self/task").flatten().find_map(|task| {
-				let comm = std::fs::read_to_string(task.path().join("comm")).ok()?;
-				let stat = std::fs::read_to_string(task.path().join("stat")).ok()?;
-				let state = stat.rsplit_once(") ")?.1.split(' ').next()?;
-				(comm.trim() == POOL && state == "S").then(|| task.file_name().to_string_lossy().into_owned())
-			})
+			std::fs::read_dir("/proc/self/task")
+				.expect("/proc/self/task")
+				.flatten()
+				.find_map(|task| {
+					let comm = std::fs::read_to_string(task.path().join("comm")).ok()?;
+					let stat = std::fs::read_to_string(task.path().join("stat")).ok()?;
+					let state = stat.rsplit_once(") ")?.1.split(' ').next()?;
+					(comm.trim() == POOL && state == "S")
+						.then(|| task.file_name().to_string_lossy().into_owned())
+				})
 		}
 
 		/// Until the pool's thread is seen asleep on two polls in a row: the
@@ -1221,7 +1232,10 @@ mod tests {
 				panic!("DEADLINE fired: the write waited in the kernel on the runtime's thread")
 			},
 			Err(RecvTimeoutError::Disconnected) => {
-				panic!("the runtime's thread panicked before it sent the write's result; its message is above")
+				panic!(
+					"the runtime's thread panicked before it sent the write's result; its message is \
+					 above"
+				)
 			},
 		}
 	}

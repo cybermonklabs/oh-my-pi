@@ -409,7 +409,7 @@ struct Jobs {
 }
 
 impl Jobs {
-	fn new(limit: usize, verbose: bool, interactive: bool) -> Self {
+	const fn new(limit: usize, verbose: bool, interactive: bool) -> Self {
 		Self {
 			limit,
 			running: Vec::new(),
@@ -516,7 +516,7 @@ impl Jobs {
 		status: io::Result<CommandStatus>,
 	) -> Result<(), CommandExecutionError> {
 		let too_long = status.as_ref().is_err_and(|error| {
-			let program = batch.argv.first().map_or(Path::new(""), Path::new);
+			let program = batch.argv.first().map_or_else(|| Path::new(""), Path::new);
 			command_line_too_long(error, program, line_bytes(&batch.argv), host.cwd())
 		});
 		if !too_long {
@@ -636,9 +636,13 @@ impl CommandBuilder<'_> {
 			ExecAction::Command(_) => jobs.spawn(host, Batch { argv, fixed }),
 			ExecAction::Echo => {
 				if jobs.confirm(host, &argv) {
-					// With `-I` the line is just `echo`; the input argument is printed.
-					let words =
-						if self.options.replace.is_some() { &self.extra_args[..] } else { &argv[1..] };
+					// With `-I` the line is just `echo`; the input argument is
+					// printed.
+					let words = if self.options.replace.is_some() {
+						&self.extra_args[..]
+					} else {
+						&argv[1..]
+					};
 					let _ = writeln!(
 						host.stdout,
 						"{}",
@@ -894,7 +898,8 @@ fn process_input(
 	args: Box<dyn ArgumentReader>,
 	options: &InputProcessOptions,
 ) -> Result<CommandResult, XargsError> {
-	let mut jobs = Jobs::new(options.max_procs, builder_options.verbose, builder_options.interactive);
+	let mut jobs =
+		Jobs::new(options.max_procs, builder_options.verbose, builder_options.interactive);
 	let launched = launch_commands(host, builder_options, args, options, &mut jobs);
 	// After a fatal error nothing more starts, a refused line's halves included.
 	jobs.stopped = launched.is_err();
@@ -1440,7 +1445,10 @@ mod tests {
 	#[cfg(target_os = "linux")]
 	fn assert_ran_once_in_order(ran: &[Vec<&str>], words: &[String]) {
 		let ran: Vec<&str> = ran.concat();
-		let misplaced = ran.iter().zip(words).position(|(ran, word)| *ran != word.as_str());
+		let misplaced = ran
+			.iter()
+			.zip(words)
+			.position(|(ran, word)| *ran != word.as_str());
 		assert!(
 			ran.len() == words.len() && misplaced.is_none(),
 			"{} arguments ran of {}; the first out of place is at {misplaced:?}",
@@ -1482,13 +1490,17 @@ mod tests {
 	/// full line itself, with the same program, environment and directory,
 	/// and holds xargs to the answer: halved when refused, run whole when
 	/// not. It says on stderr which it saw. The halving itself is proved on
-	/// any kernel by `a_refused_line_is_halved_in_order_for_e2big_and_enametoolong`.
+	/// any kernel by
+	/// `a_refused_line_is_halved_in_order_for_e2big_and_enametoolong`.
 	#[cfg(target_os = "linux")]
 	#[tokio::test]
 	async fn a_line_the_kernel_refuses_as_too_long_runs_as_halves() {
+		// SAFETY: `sysconf` reads a system limit and has no preconditions.
 		let arg_max = unsafe { libc::sysconf(libc::_SC_ARG_MAX) } as usize;
 		// More input than one line holds, so the first line is a full one.
-		let words: Vec<String> = (0..arg_max / 256).map(|i| format!("{i:07}{}", "x".repeat(248))).collect();
+		let words: Vec<String> = (0..arg_max / 256)
+			.map(|i| format!("{i:07}{}", "x".repeat(248)))
+			.collect();
 		let input = words.join("\n") + "\n";
 		let (_dir, sh) = sh_at_a_long_path();
 		let command = [sh.as_str(), "-c", crate::host::SHOW_ARGS, "sh"];
@@ -1496,7 +1508,8 @@ mod tests {
 		let argv: Vec<&str> = std::iter::once("-t").chain(command).collect();
 		let (code, stdout, stderr) = xargs_in(&cwd, &argv, &input).await;
 		// `-t` traces each line before it is tried.
-		let (traces, reported): (Vec<&str>, Vec<&str>) = stderr.lines().partition(|line| line.starts_with(&sh));
+		let (traces, reported): (Vec<&str>, Vec<&str>) =
+			stderr.lines().partition(|line| line.starts_with(&sh));
 		assert_eq!((code, reported), (0, vec![]), "every line runs, and nothing else is reported");
 		let ran = crate::host::lines_run(&stdout);
 		assert_ran_once_in_order(&ran, &words);
@@ -1504,45 +1517,49 @@ mod tests {
 		let full = tried[0];
 		// The kernel's answer for that first, full line, asked as the test
 		// runner asked it (`run_extra`: this process's environment).
-		let line: Vec<&str> = command.into_iter().chain(words[..full].iter().map(String::as_str)).collect();
+		let line: Vec<&str> = command
+			.into_iter()
+			.chain(words[..full].iter().map(String::as_str))
+			.collect();
 		let strings: usize = line.iter().map(|word| word.len() + 1).sum();
 		let env: HashMap<String, String> = std::env::vars().collect();
 		let limits = crate::host::exec_limits();
 		// Past libtest's capture, so a passing run's log says which it saw.
 		let mut said = std::io::stderr().lock();
-		match crate::host::exec_refusal(&line, &env, &cwd) {
-			Some(errno) => {
-				assert!(
-					ran[0].len() < full && tried.get(1) == Some(&(full / 2)),
-					"{limits}: the kernel refuses the first, full line of {full} arguments, which was not halved: {} \
-					 ran first, and the next line tried had {:?}",
-					ran[0].len(),
-					tried.get(1)
-				);
-				let mut pieces = 0;
-				assert!(
-					ran.iter().any(|line| {
-						pieces += line.len();
-						pieces == full
-					}),
-					"the first lines run are not the pieces of the refused one"
-				);
-				let _ = writeln!(
-					said,
-					"{limits}: the kernel refused the full line of {full} arguments ({strings} bytes of strings) \
-					 with {}, and xargs ran it as halves",
-					io::Error::from_raw_os_error(errno)
-				);
-			},
-			None => {
-				assert_eq!(ran[0].len(), full, "{limits}: the kernel runs the full line, so xargs must run it whole");
-				let _ = writeln!(
-					said,
-					"{limits}: the kernel ran the full line of {full} arguments ({strings} bytes of strings) whole: it \
-					 counts less than xargs does (gVisor counts no pointers, and the environment apart), so \
-					 nothing was halved"
-				);
-			},
+		if let Some(errno) = crate::host::exec_refusal(&line, &env, &cwd) {
+			assert!(
+				ran[0].len() < full && tried.get(1) == Some(&(full / 2)),
+				"{limits}: the kernel refuses the first, full line of {full} arguments, which was not \
+				 halved: {} ran first, and the next line tried had {:?}",
+				ran[0].len(),
+				tried.get(1)
+			);
+			let mut pieces = 0;
+			assert!(
+				ran.iter().any(|line| {
+					pieces += line.len();
+					pieces == full
+				}),
+				"the first lines run are not the pieces of the refused one"
+			);
+			let _ = writeln!(
+				said,
+				"{limits}: the kernel refused the full line of {full} arguments ({strings} bytes of \
+				 strings) with {}, and xargs ran it as halves",
+				io::Error::from_raw_os_error(errno)
+			);
+		} else {
+			assert_eq!(
+				ran[0].len(),
+				full,
+				"{limits}: the kernel runs the full line, so xargs must run it whole"
+			);
+			let _ = writeln!(
+				said,
+				"{limits}: the kernel ran the full line of {full} arguments ({strings} bytes of \
+				 strings) whole: it counts less than xargs does (gVisor counts no pointers, and the \
+				 environment apart), so nothing was halved"
+			);
 		}
 	}
 
@@ -1553,6 +1570,7 @@ mod tests {
 	#[cfg(target_os = "linux")]
 	#[tokio::test]
 	async fn one_argument_too_long_on_its_own_is_an_error() {
+		// SAFETY: `sysconf` reads a system limit and has no preconditions.
 		let arg_max = unsafe { libc::sysconf(libc::_SC_ARG_MAX) } as usize;
 		let (_dir, sh) = sh_at_a_long_path();
 		let command = [sh.as_str(), "-c", COUNT_ARGS, "sh"];
@@ -1562,7 +1580,9 @@ mod tests {
 		// for the program's path it copies besides, and on Linux for one string
 		// past MAX_ARG_STRLEN (128 KiB) at the usual stack sizes.
 		let word = |text: &str| text.len() + 1 + size_of::<*const u8>();
-		let env: usize = std::env::vars().map(|(name, value)| word(&name) + value.len() + 1).sum();
+		let env: usize = std::env::vars()
+			.map(|(name, value)| word(&name) + value.len() + 1)
+			.sum();
 		let room = arg_max - 2048 - env - command.iter().map(|text| word(text)).sum::<usize>();
 		let input = format!("{}\n", "x".repeat(room - word("") - 64));
 		let (code, stdout, stderr) = xargs_in(&std::env::temp_dir(), &command, &input).await;
@@ -1585,7 +1605,10 @@ mod tests {
 	) -> (i32, String, crate::host::Refused) {
 		let (runner, seen) = crate::host::Refusing::new(1, most, errno);
 		let runner = runner.holding_replies_until(held);
-		let argv: Vec<&str> = std::iter::once("xargs").chain(args.iter().copied()).chain(["true"]).collect();
+		let argv: Vec<&str> = std::iter::once("xargs")
+			.chain(args.iter().copied())
+			.chain(["true"])
+			.collect();
 		let (code, _, stderr) =
 			crate::host::run_extra_with(&argv, input, &std::env::temp_dir(), &[], |_, _, _, _| {
 				Box::new(runner)
@@ -1667,7 +1690,8 @@ mod tests {
 	async fn thousands_of_lines_refused_down_to_one_argument_end_in_one_error() {
 		let (words, input) = numbered(16_384);
 		let lines = words.len() / 2;
-		let (code, stderr, _, ran) = refused_with(&["-P0", "-n2"], &input, 0, libc::E2BIG, lines).await;
+		let (code, stderr, _, ran) =
+			refused_with(&["-P0", "-n2"], &input, 0, libc::E2BIG, lines).await;
 		assert_eq!((code, stderr.as_str()), (1, ARGUMENT_SIZE));
 		assert!(ran.is_empty(), "{} arguments ran", ran.len());
 	}
@@ -1706,7 +1730,11 @@ mod tests {
 			assert_eq!(&ran, words, "errno {errno}, {} bytes", words[0].len());
 		}
 		let (code, stderr, tried, ran) = refused_above(3, libc::ENAMETOOLONG).await;
-		assert_eq!((code, tried.as_slice()), (123, &[10][..]), "a short line's ENAMETOOLONG: {stderr}");
+		assert_eq!(
+			(code, tried.as_slice()),
+			(123, &[10][..]),
+			"a short line's ENAMETOOLONG: {stderr}"
+		);
 		assert!(ran.is_empty(), "{ran:?}");
 	}
 
@@ -1740,7 +1768,11 @@ mod tests {
 			assert_eq!(made, 0, "mkdirat: {}", std::io::Error::last_os_error());
 			// SAFETY: as above; the new descriptor is owned by the `File`.
 			let fd = unsafe {
-				libc::openat(dir.as_raw_fd(), c_name.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC)
+				libc::openat(
+					dir.as_raw_fd(),
+					c_name.as_ptr(),
+					libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+				)
 			};
 			assert!(fd >= 0, "openat: {}", std::io::Error::last_os_error());
 			// SAFETY: `fd` is a descriptor just opened and owned by nothing else.
@@ -1763,8 +1795,12 @@ mod tests {
 		let dir = tempfile::tempdir().expect("tempdir");
 		let deep = deeper_than_path_max(dir.path());
 		let echo = crate::host::on_path("echo");
-		let (code, stdout, stderr) = xargs_in(&deep, &["-t", echo.as_str()], "1 2 3 4 5 6 7 8 9 10\n").await;
-		let tried = stderr.lines().filter(|line| line.starts_with(echo.as_str())).count();
+		let (code, stdout, stderr) =
+			xargs_in(&deep, &["-t", echo.as_str()], "1 2 3 4 5 6 7 8 9 10\n").await;
+		let tried = stderr
+			.lines()
+			.filter(|line| line.starts_with(echo.as_str()))
+			.count();
 		assert_eq!((code, stdout.as_str(), tried), (126, "", 1), "{stderr}");
 		assert_eq!(stderr.matches("File name too long").count(), 1, "{stderr}");
 	}

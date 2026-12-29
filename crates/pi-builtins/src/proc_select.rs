@@ -75,7 +75,10 @@ async fn resolve_terminal(value: &str, paths: &ShellPaths) -> Option<u64> {
 		Path::new("/dev").join(value)
 	};
 	let metadata = match fs.metadata(&primary).await {
-		Err(_) if !virtual_path => fs.metadata(Path::new("/dev").join(format!("tty{value}"))).await,
+		Err(_) if !virtual_path => {
+			fs.metadata(Path::new("/dev").join(format!("tty{value}")))
+				.await
+		},
 		metadata => metadata,
 	};
 	metadata.ok().and_then(|metadata| metadata.rdev())
