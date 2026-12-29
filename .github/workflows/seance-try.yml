@@ -44,7 +44,7 @@ jobs:
         run: |
           cd tree/packages/coding-agent
           cp ../../.github/seance-try/seance/index.ts src/seance-types-check.ts
-          bunx tsgo -p tsconfig.json --noEmit 2>&1 | tee "$RUNNER_TEMP/types.txt" | tail -n 20 || true
+          bun x tsgo -p tsconfig.json --noEmit 2>&1 | tee "$RUNNER_TEMP/types.txt" | tail -n 20 || true
           rm src/seance-types-check.ts
       - name: the two tries
         run: |

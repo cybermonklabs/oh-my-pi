@@ -19,6 +19,8 @@ import { cfgExtensions } from "@oh-my-pi/pi-coding-agent/extensibility/settings"
 import { loadBundledAgents } from "@oh-my-pi/pi-coding-agent/task/agents";
 
 const AGENT = "seance";
+// The agent file names the same tools; other extensions and MCP servers can add theirs to its list.
+const TOOLS = ["read", "grep", "glob"];
 // Holds agents/seance.md alone. It is not in omp/agents, which every omp reads: an agent file there
 // would replace omp 18's built-in one.
 const AGENT_ROOT = join(import.meta.dir, "package");
@@ -118,6 +120,7 @@ export default function seance(pi: ExtensionAPI, readLimitMs = READ_LIMIT_MS): v
 	pi.on("tool_call", async (event, ctx) => {
 		const input = event.input as { path?: unknown; tasks?: Item[] };
 		if (ctx.agent.name === AGENT) {
+			if (!TOOLS.includes(event.toolName)) return { block: true, reason: `A seance consult is read-only: it has ${TOOLS.join(", ")} and no other tool.` };
 			if (!source || typeof input.path !== "string") return undefined;
 			try {
 				return { input: { ...input, path: inSource((await source).folder, input.path) } };
