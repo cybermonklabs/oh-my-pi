@@ -1084,23 +1084,75 @@ describe("read URL refused for one user agent", () => {
 		},
 	);
 
-	it("stops at the caller's cancel while a rate-limited refusal's body stalls, with no wait for the read", async () => {
+	it.each<{ when: string; before: RawAnswer[] }>([
+		{ when: "", before: [] },
+		{ when: ", also after an earlier agent's wall was saved", before: [rawCloudflareWall] },
+	])(
+		"stops at the caller's cancel while a rate-limited refusal's body stalls, with no wait for the read$when",
+		async ({ before }) => {
+			const controller = new AbortController();
+			const { url, agents } = serveRaw(inTurn(...before, { ...rawRateLimited("403 Forbidden"), stalls: true }));
+			// Nothing here replaces the body: the stalled read ends because the caller's signal reaches
+			// fetch itself. A read that does not carry the signal waits out its own timeout instead.
+			let answered = 0;
+			const cancelAfter = (response: Response) => {
+				// The counted refusal is the answer to cancel in; an earlier wall is not.
+				if (response.headers.has("x-ratelimit-remaining")) {
+					answered = performance.now();
+					controller.abort();
+				}
+				return response;
+			};
+
+			await expect(
+				observingFetch(cancelAfter, () => within(loadPage(url, { signal: controller.signal }))),
+			).rejects.toBeInstanceOf(ToolAbortError);
+			expect(performance.now() - answered).toBeLessThan(RETURN_DEADLINE_MS);
+			expect(agents).toHaveLength(before.length + 1);
+		},
+	);
+
+	it("stops waiting out the last built-in user agent's counted 429 when the caller cancels", async () => {
 		const controller = new AbortController();
-		const { url, agents } = serveRaw(() => ({ ...rawRateLimited("403 Forbidden"), stalls: true }));
-		// Nothing here replaces the body: the stalled read ends because the caller's signal reaches
-		// fetch itself. A read that does not carry the signal waits out its own timeout instead.
-		let answered = 0;
+		const { url, agents } = serveRaw(
+			inTurn(rawBare403, rawBare403, {
+				head: "HTTP/1.1 429 Too Many Requests\r\nContent-Type: text/html\r\nX-RateLimit-Remaining: 0\r\nRetry-After: 10",
+				body: "Too Many Requests",
+			}),
+		);
+		// The cancel lands in the wait the last agent's 429 asks for, which no other agent follows.
 		const cancelAfter = (response: Response) => {
-			answered = performance.now();
-			controller.abort();
+			if (response.status === 429) setTimeout(() => controller.abort(), 0);
 			return response;
 		};
+		const wait = vi.spyOn(scheduler, "wait");
+		const started = performance.now();
 
 		await expect(
 			observingFetch(cancelAfter, () => within(loadPage(url, { signal: controller.signal }))),
 		).rejects.toBeInstanceOf(ToolAbortError);
-		expect(performance.now() - answered).toBeLessThan(RETURN_DEADLINE_MS);
-		expect(agents).toEqual(["curl/8.0"]);
+		expect(wait).toHaveBeenCalledTimes(1);
+		expect(wait.mock.calls[0]?.[0]).toBe(10_000);
+		expect(performance.now() - started).toBeLessThan(RETURN_DEADLINE_MS);
+		expect(agents).toHaveLength(3);
+	});
+
+	it.each<{ when: string; before: RawWritten | { drops: true }; status: string; code: number }>([
+		{ when: "an uncounted refusal", before: rawBare403, status: "403 Forbidden", code: 403 },
+		{ when: "a connection that dropped", before: rawDroppedConnection, status: "503 Service Unavailable", code: 503 },
+	])("returns a complete counted refusal to the second user agent after $when", async ({ before, status, code }) => {
+		const { url, agents } = serveRaw(inTurn(before, rawRateLimited(status)));
+
+		const result = await loadPage(url);
+
+		expect(result.ok).toBe(false);
+		expect(result.status).toBe(code);
+		expect(result.content).toBe('{"message":"API rate limit exceeded"}');
+		// The refusal arrived whole: what happened to the first agent is not its cause.
+		expect(result.error).toBeUndefined();
+		expect(result.truncated).toBe(false);
+		expect(agents).toHaveLength(2);
+		expect(agents[1]).toContain("TextBot");
 	});
 
 	it("returns a rate-limited answer to a POST after one request", async () => {
@@ -1224,7 +1276,11 @@ describe("read URL refused for one user agent", () => {
 			answered = performance.now();
 			return new Response("Too Many Requests", {
 				status: 429,
-				headers: { "retry-after": "0", ...(agent.startsWith("curl/") ? {} : counter) },
+				headers: {
+					"content-type": "text/plain",
+					"retry-after": "0",
+					...(agent.startsWith("curl/") ? {} : counter),
+				},
 			});
 		});
 		const wait = vi.spyOn(scheduler, "wait");
@@ -1264,7 +1320,7 @@ describe("read URL refused for one user agent", () => {
 		// The cancel lands inside the wait the Retry-After asked for, which is where it must.
 		expect(wait).toHaveBeenCalledTimes(1);
 		expect(wait.mock.calls[0]?.[0]).toBe(10_000);
-		expect(performance.now() - started).toBeLessThan(5_000);
+		expect(performance.now() - started).toBeLessThan(RETURN_DEADLINE_MS);
 		expect(agents).toEqual(["omp/test"]);
 	});
 
