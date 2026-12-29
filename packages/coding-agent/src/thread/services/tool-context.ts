@@ -11,8 +11,7 @@
  *   `allocateArtifactPath`, `saveArtifact`, `getArtifactPath` and `putBlob` run on the sender's session manager. Synchronous
  *   transcript reads (`getEntries`, `getBranch`, `getTree`, `getEntry`, `getLeafEntry`, `getLabel`,
  *   `getUsageStatistics`, `readReducer`), `putBlobSync` and `getArtifactManager` throw: the receiver can never block
- *   on the sending thread, and shipping the transcript with every call is not viable. `getJournalBinding`,
- *   `getEntryReference` and `confirmEntry` fail too: what they hand out names objects of the sender's process.
+ *   on the sending thread, and shipping the transcript with every call is not viable.
  * - `isIdle()`/`hasQueuedMessages()` report the sender's state when the call was made.
  * - `abort()` aborts the sender's run (fire-and-forget).
  * - `settings`: a worker sends the nearest main-backed mirror of its settings (child-local overlay
@@ -28,12 +27,7 @@ import type { LocalProtocolOptions } from "../../internal-urls/local-protocol";
 import type { ArtifactManagerApi } from "../../session/artifacts";
 import type { BlobPutOptions, BlobPutResult } from "../../session/blob-store";
 import type { SessionEntry, SessionHeader, SessionTreeNode, UsageStatistics } from "../../session/session-entries";
-import type {
-	DurableEntry,
-	EntryReference,
-	JournalBinding,
-	ReadonlySessionManager,
-} from "../../session/session-manager";
+import type { ReadonlySessionManager } from "../../session/session-manager";
 import type { SessionReducer } from "../../session/session-reducers";
 import { isMainThread } from "../identity";
 import type { RpcCodec } from "../rpc";
@@ -198,18 +192,6 @@ export class ToolContextSessionView implements ReadonlySessionManager {
 		_now?: number,
 	): Answer {
 		throw new CrossThreadSessionReadError("readReducer");
-	}
-
-	getJournalBinding(): JournalBinding {
-		throw new CrossThreadSessionReadError("getJournalBinding");
-	}
-
-	getEntryReference(_binding: JournalBinding, _entryId: string): EntryReference {
-		throw new CrossThreadSessionReadError("getEntryReference");
-	}
-
-	async confirmEntry(_reference: EntryReference): Promise<DurableEntry> {
-		throw new CrossThreadSessionReadError("confirmEntry");
 	}
 }
 

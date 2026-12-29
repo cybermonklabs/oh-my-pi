@@ -67,7 +67,6 @@ import { PrefixToolCallCache, type ProtectedToolMatcher } from "@oh-my-pi/pi-age
 import type {
 	AssistantMessage,
 	CodexCompactionContext,
-	DispatchHold,
 	Context,
 	Message,
 	Model,
@@ -629,8 +628,6 @@ export interface SessionMaintenanceHost {
 	modelRegistry: ModelRegistry;
 	extensionRunner: ExtensionRunner | undefined;
 	sideStreamFn: StreamFn;
-	/** Session dispatch hold composing process pause and confirmed-message durability. */
-	dispatchHold?: (signal: AbortSignal, inner?: DispatchHold, messages?: readonly AgentMessage[]) => DispatchHold;
 	/**
 	 * The route the next summary request goes to, chosen before it is built: one choice of the router over every
 	 * model of `models` and its chain, in order, passing over the routes of `tried` and the routes the summary's own
@@ -1088,20 +1085,18 @@ export class SessionMaintenance {
 
 	#compactionDispatchHold(
 		signal: AbortSignal,
-		{ settings, messagesToSummarize, turnPrefixMessages, recentMessages }: CompactionPreparation,
+		settings: EngineCompactionSettings,
 	): NonNullable<SummaryOptions["beforeDispatch"]> {
-		const messages = [...messagesToSummarize, ...turnPrefixMessages, ...recentMessages];
-		const wrapHold = (inner?: DispatchHold): DispatchHold =>
-			this.#host.dispatchHold
-				? this.#host.dispatchHold(signal, inner, messages)
-				: agentPauseGate.dispatchHold(signal, inner);
-		if (settings.remoteEnabled === false) return wrapHold();
+		if (settings.remoteEnabled === false) return agentPauseGate.dispatchHold(signal);
 		// A speculative or paused send can outlive the policy it was prepared under.
 		const check = () =>
 			this.#requiresVisibleCompaction()
 				? Promise.reject(new Error("Remote compaction cannot replay history across a system prompt replacement."))
 				: undefined;
-		return wrapHold(Object.assign(check, { isClosed: () => this.#requiresVisibleCompaction() }));
+		return agentPauseGate.dispatchHold(
+			signal,
+			Object.assign(check, { isClosed: () => this.#requiresVisibleCompaction() }),
+		);
 	}
 
 	/**
@@ -4914,7 +4909,7 @@ export class SessionMaintenance {
 							? (payload, model, signal) =>
 									this.#host.extensionRunner?.emitBeforeProviderRequest(payload, model, signal)
 							: undefined,
-						beforeDispatch: this.#compactionDispatchHold(signal, preparation),
+						beforeDispatch: this.#compactionDispatchHold(signal, preparation.settings),
 						// Route every summarization HTTP request through the
 						// session's side-stream transport so the provider
 						// concurrency cap (e.g. providers.ollama-cloud.maxConcurrency)
@@ -7791,7 +7786,7 @@ export class SessionMaintenance {
 										return message;
 									},
 									onRemoteUsage: journal,
-									beforeDispatch: this.#compactionDispatchHold(autoCompactionSignal, preparation),
+									beforeDispatch: this.#compactionDispatchHold(autoCompactionSignal, preparation.settings),
 								},
 							);
 							break;

@@ -37,7 +37,6 @@ import type {
 	ExtensionUISelectItem,
 	ExtensionWidgetContent,
 	ExtensionWidgetOptions,
-	SendMessageConfirmedHandler,
 	SendMessageHandler,
 	SendUserInputHandler,
 	SendUserMessageHandler,
@@ -52,7 +51,6 @@ import { cfgExtensionAssistantTextRenderers } from "../../extensibility/settings
 import { cfgToolsApprovalKeys } from "../../tools/settings";
 import type { ComposerOwner, InteractiveModeContext, InteractiveSelectorDialogOptions } from "../../modes/types";
 import { MAIN_AGENT_ID } from "../../registry/agent-registry";
-import { MessageWithdrawnError } from "../../session/confirmed-messages";
 import { computeSessionContextBreakdownWithSavings } from "../../session/context-usage-runtime";
 import { normalizeCustomMessagePayload, USER_INTERRUPT_LABEL } from "../../session/messages";
 import { launchTerminal } from "../../subprocess/terminal-launch";
@@ -396,7 +394,6 @@ export class ExtensionUiController {
 			appendEntry: (customType, data) => {
 				sessionManager.appendCustomEntry(customType, data);
 			},
-			...this.#confirmedActions(),
 			...createExtensionAgentActions({
 				scopeAgentId: this.ctx.session.getAgentId() ?? MAIN_AGENT_ID,
 				getScopeSessionFile: () => this.ctx.sessionManager?.getSessionFile?.() ?? null,
@@ -1827,30 +1824,6 @@ export class ExtensionUiController {
 		return true;
 	}
 
-	/** Neither action on a session that cannot confirm a row: an extension reads that as a host without them. */
-	#confirmedActions(): Pick<ExtensionActions, "appendEntryConfirmed" | "sendMessageConfirmed"> {
-		if (!this.ctx.sessionManager.confirmsRows) return {};
-		return {
-			appendEntryConfirmed: (binding, customType, data) =>
-				this.ctx.sessionManager.appendEntryConfirmed(binding, customType, data),
-			sendMessageConfirmed: this.#sendExtensionMessageConfirmed,
-		};
-	}
-
-	/** A row kept out of context never starts a turn, whatever its options ask (see `sendCustomMessage`). */
-	#extensionMessageStartsTurn(
-		message: { excludeFromContext?: boolean },
-		options: Parameters<SendMessageHandler>[1],
-	): boolean {
-		return (
-			message.excludeFromContext !== true &&
-			(options?.triggerTurn === true ||
-				options?.deliverAs === "steer" ||
-				options?.deliverAs === "followUp" ||
-				options?.deliverAs === "aside")
-		);
-	}
-
 	/**
 	 * Extension-originated sends go through {@link ExtensionSendQueue.dispatch} so a
 	 * startup or `/reload-plugins` discovery round can hold them until it has rebuilt
@@ -1863,7 +1836,13 @@ export class ExtensionUiController {
 
 	#sendExtensionMessage: SendMessageHandler = (message, options) => {
 		const normalized = normalizeCustomMessagePayload(message);
-		const startsTurn = this.#extensionMessageStartsTurn(normalized, options);
+		// A row kept out of context never starts a turn, whatever its options ask (see `sendCustomMessage`).
+		const startsTurn =
+			normalized.excludeFromContext !== true &&
+			(options?.triggerTurn === true ||
+				options?.deliverAs === "steer" ||
+				options?.deliverAs === "followUp" ||
+				options?.deliverAs === "aside");
 		if (startsTurn && this.#rejectGuestExtensionTurn()) return;
 		const wasStreaming = this.ctx.session.isStreaming;
 		const messageCountBefore = this.ctx.session.messages.length;
@@ -1883,38 +1862,6 @@ export class ExtensionUiController {
 		// The extension's own result: the delivery, or the failure (a route stop's `ModelCooldownError`). A send held
 		// until the startup or reload handlers return resolves once accepted (`ExtensionSendQueue.holding`).
 		return held ? Promise.resolve() : task.then(() => {});
-	};
-
-	#sendExtensionMessageConfirmed: SendMessageConfirmedHandler = (message, given) => {
-		// The send reads its options long after the guest check, and the extension can still change its own object then.
-		const options = { ...given };
-		const normalized = normalizeCustomMessagePayload(message);
-		const startsTurn = this.#extensionMessageStartsTurn(normalized, options);
-		if (startsTurn && this.#rejectGuestExtensionTurn()) {
-			const denied = Promise.reject(new Error("Extension-initiated turns are host-only during a collab session"));
-			denied.catch(() => {});
-			return { admitted: denied, durable: denied };
-		}
-		const report = (err: unknown): void =>
-			this.ctx.showError(
-				`Extension sendMessageConfirmed failed: ${err instanceof Error ? err.message : String(err)}`,
-			);
-		const receipt = this.ctx.session.sendCustomMessageConfirmed(normalized, options, send => {
-			const wasStreaming = this.ctx.session.isStreaming;
-			const messageCountBefore = this.ctx.session.messages.length;
-			const task = this.#dispatchExtensionSend(send);
-			task
-				.then(() => {
-					const silentAppend = options.deliverAs === "nextTurn" && !startsTurn;
-					this.#applyCustomMessageDisplay(wasStreaming, normalized, messageCountBefore, silentAppend);
-				})
-				.catch(report);
-			return task;
-		});
-		receipt.durable.catch(err => {
-			if (!(err instanceof MessageWithdrawnError)) report(err);
-		});
-		return receipt;
 	};
 
 	/** Every `sendUserMessage` form prompts or queues a user turn (see `AgentSession.sendUserMessage`). */

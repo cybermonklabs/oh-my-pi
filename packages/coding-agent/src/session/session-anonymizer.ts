@@ -284,7 +284,6 @@ const FIELD_RULES: Record<string, Rule> = {
 	spawns: "spawns",
 	...fields("id", [
 		"id",
-		"journalId",
 		"parentId",
 		"continuationOf",
 		"copyOf",
