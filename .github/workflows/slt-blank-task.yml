@@ -105,7 +105,7 @@ jobs:
             export CMD_PUBLISHED="[\"$OMP_PUBLISHED\"]"
             cases="offRefused offAccepted three offBoth"
           else
-            cases="offRefused onRefused offAccepted onAccepted three offBoth"
+            cases="offRefused onRefused offAccepted onAccepted three offBoth onBoth"
           fi
           for i in 1 2 3; do
             ROUND=$i timeout 1500 bun bt.ts ${{ matrix.name }} $cases 2>&1 | tee "$RUNS/bt-${{ matrix.name }}-$i.log" | grep '^ROW ' || true

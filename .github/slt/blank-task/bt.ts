@@ -73,6 +73,15 @@ const CASES: Record<string, Case> = {
 			{ name: "Beta", solutionSpace: "one way", task: "BT-ITEM:Beta answer with one word.", steps: ["BT-ITEM:Beta step."] },
 		],
 	},
+	// Both fields filled, task.steps on.
+	onBoth: {
+		steps: true,
+		expect: "accepted",
+		items: [
+			{ name: "Alpha", solutionSpace: "one way", ...work("Alpha", true) },
+			{ name: "Beta", solutionSpace: "one way", task: "BT-ITEM:Beta answer with one word.", steps: ["BT-ITEM:Beta step."] },
+		],
+	},
 };
 
 function jsonlFiles(dir: string): string[] {
