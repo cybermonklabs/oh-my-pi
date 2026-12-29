@@ -28,7 +28,8 @@ import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { attachIrcWakeTurnMonitor } from "@oh-my-pi/pi-coding-agent/task/executor";
 import type { WorkerThreadLink } from "@oh-my-pi/pi-coding-agent/thread/protocol";
-import { type RpcFrame, RpcLink } from "@oh-my-pi/pi-coding-agent/thread/rpc";
+import { IRC_BUS_KIND, type IrcBusProtocol } from "@oh-my-pi/pi-coding-agent/thread/services/agents-protocol";
+import { type RpcFrame, RpcLink, type RpcServe } from "@oh-my-pi/pi-coding-agent/thread/rpc";
 import { asyncJobsThreadService } from "@oh-my-pi/pi-coding-agent/thread/services/async-jobs";
 import { RemoteAsyncJobManager } from "@oh-my-pi/pi-coding-agent/thread/services/async-jobs-remote";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
@@ -51,6 +52,32 @@ afterEach(() => {
 });
 
 type ManagerKind = "local" | "remote";
+
+/**
+ * This thread's bus, served to the thread that holds the job manager as main serves it to a worker. Main holds both
+ * in a running agent, so what the manager sends — the notice of a lost report — goes out where the owner's name is
+ * registered; here the manager is in the host worker, and reaches this bus over the link.
+ */
+function serveTestBus(): RpcServe<IrcBus, IrcBusProtocol> {
+	return {
+		send: (bus, msg, signal, onKept) => bus.send(msg, signal, onKept),
+		sentSince: (bus, from, to, sinceTs, toInstance) => bus.sentSince(from, to, sinceTs, toInstance),
+		sentRunsSince: (bus, from, to, sinceTs, sessionKey, toInstance) =>
+			bus.sentRunsSince(from, to, sinceTs, sessionKey, toInstance),
+		unansweredSends: (bus, from, sinceTs, fromInstance) => bus.unansweredSends(from, sinceTs, fromInstance),
+		trackQueuedSend: (bus, from, targets, settled, options) => bus.trackQueuedSend(from, targets, settled, options),
+		pendingReplyDeliveries: (bus, from, to, sinceTs) => bus.pendingReplyDeliveries(from, to, sinceTs),
+		repliesSince: (bus, from, to, sinceTs, sessionKey, toInstance) =>
+			bus.repliesSince(from, to, sinceTs, sessionKey, toInstance),
+		onQueuedSendSettled: (bus, to, listener) => bus.onQueuedSendSettled(to, listener),
+		wait: (bus, agentId, filter, timeoutMs, signal, options) => bus.wait(agentId, filter, timeoutMs, signal, options),
+		take: (bus, agentId, from, instanceId) => bus.take(agentId, from, instanceId),
+		unreadCount: (bus, agentId) => bus.unreadCount(agentId),
+		recordReply: (bus, from, to, toInstance) => bus.recordReply(from, to, toInstance),
+		forgetAgent: (bus, agentId) => bus.forgetAgent(agentId),
+		holdSentMarks: (bus, agentId) => bus.holdSentMarks(agentId),
+	};
+}
 
 /**
  * Main's job manager in a worker (`test/fixtures/remote-job-manager-host.ts`), reached from this thread as a
@@ -87,9 +114,15 @@ async function remoteJobManager(): Promise<AsyncJobManagerApi> {
 		},
 		{ name: "remote-job-manager-client", sync: { port: channel.port1, counter: new Int32Array(counter) } },
 	);
+	link.exportClass<IrcBus, IrcBusProtocol>(
+		IRC_BUS_KIND,
+		(value): value is IrcBus => value instanceof IrcBus,
+		serveTestBus(),
+	);
 	asyncJobsThreadService.installWorker?.(link as unknown as WorkerThreadLink);
 	const manager = await withTimeout(link.call("manager"), 3_000, "The job manager worker did not answer");
 	expect(manager).toBeInstanceOf(RemoteAsyncJobManager);
+	await withTimeout(link.call("useBus", IrcBus.global()), 3_000, "The job manager worker took no bus");
 	return manager;
 }
 
@@ -202,14 +235,33 @@ function seenBy(live: AgentSession): Seen {
 	return seen;
 }
 
+/** The sends of one agent to another as they enter the bus, each with the receipt the bus gave it. */
+type SendCapture = Array<{ msg: IrcSend; receipt: Promise<IrcDeliveryReceipt> }> & {
+	/**
+	 * The send at `n` once it entered the bus. The notice of a lost report is queued by the claim's settlement,
+	 * which crosses the worker link for a remote manager, so it enters after the report's own receipt.
+	 */
+	nth(n: number, what: string): Promise<{ msg: IrcSend; receipt: Promise<IrcDeliveryReceipt> }>;
+};
+
 /** The sends of `from` to `to` as they enter the bus, each with the receipt the bus gave it. */
-function sendsOf(from: string, to: string): Array<{ msg: IrcSend; receipt: Promise<IrcDeliveryReceipt> }> {
-	const sends: Array<{ msg: IrcSend; receipt: Promise<IrcDeliveryReceipt> }> = [];
+function sendsOf(from: string, to: string): SendCapture {
+	const arrivals: Array<PromiseWithResolvers<void>> = [];
+	const arrived = (n: number): PromiseWithResolvers<void> => (arrivals[n] ??= Promise.withResolvers<void>());
+	const sends = [] as unknown as SendCapture;
+	sends.nth = (n, what) =>
+		withTimeout(
+			arrived(n).promise.then(() => sends[n]!),
+			5_000,
+			what,
+		);
 	const bus = IrcBus.global();
 	const send = bus.send.bind(bus);
 	vi.spyOn(bus, "send").mockImplementation((msg, signal, onKept) => {
 		const receipt = send(msg, signal, onKept);
-		if (msg.from === from && msg.to === to) sends.push({ msg, receipt });
+		if (msg.from === from && msg.to === to) {
+			arrived(sends.push({ msg, receipt }) - 1).resolve();
+		}
 		return receipt;
 	});
 	return sends;
@@ -385,10 +437,16 @@ it.each([
 			expect(toParent).toHaveLength(0);
 		} else {
 			expect(attempts).toEqual([`first: ${marker}`]);
-			expect(toParent).toHaveLength(1);
+			// The report reached no one and is sent no more, so the report is lost: the owner gets it, and then the
+			// notice that names the job keeping the result and carries none of it. The notice follows the claim's
+			// settlement, which crosses the worker link for a remote manager.
+			await toParent.nth(1, "the owner was not told the report was lost");
+			expect(toParent).toHaveLength(2);
 			expect(toParent[0]!.msg.body).toContain(`session second-session ("second owner")`);
 			expect(toParent[0]!.msg.body).toContain(unconfirmed);
 			expect(toParent[0]!.msg.body).toContain(marker);
+			expect(toParent[1]!.msg.body).toContain(`Job ${jobId} keeps its result`);
+			expect(toParent[1]!.msg.body).not.toContain(marker);
 		}
 	} finally {
 		result.resolve(marker);
@@ -434,10 +492,15 @@ async function refusedReportReadLater(
 		expect(manager.getJob(child)?.ownerInstanceId).toBe(NO_OWNER_CONVERSATION);
 		go.resolve();
 		await settle(live, manager, first);
-		expect(toParent).toHaveLength(1);
+		// The report failed for good, so the owner is told of the loss; that notice reaches no one either, since
+		// the owner's name is gone, and the row keeps the result for whoever takes the name next.
+		await toParent.nth(1, "the owner was not told the report was lost");
+		expect(toParent).toHaveLength(2);
 		const refused = await toParent[0]!.receipt;
 		expect(refused.outcome).toBe("failed");
 		expect(refused.error).toContain(`Unknown agent "${parent}"`);
+		expect(toParent[1]!.msg.body).toContain(`Job ${child} keeps its result`);
+		expect((await toParent[1]!.receipt).outcome).toBe("failed");
 		expect(seenBy(first)).toEqual({ marked: [], unmarked: 0 });
 		const job = manager.getJob(child);
 		expect(job?.status).toBe("completed");
@@ -458,12 +521,13 @@ async function refusedReportReadLater(
 	}
 }
 
-it("shows a later conversation of the owner the status of a result its empty name refused, and where it stays readable", async () => {
+it("shows a later conversation of the owner the result of a report that failed for good (INFRA-3570)", async () => {
 	await refusedReportReadLater(async ({ session, content }) => {
 		expect(content).toContain(`${child} [task] — completed`);
-		expect(content).toContain("This conversation sees its status only.");
-		expect(content).toContain(`Its full result stays readable at agent://${child} and history://${child}.`);
-		expect(content).not.toContain(marker);
+		// The report was lost, so its result is open to any conversation of the owner's name, as the lost-report
+		// notice says: this conversation reads it, and `proc://` keeps the claim where it was.
+		expect(content).toContain(marker);
+		expect(content).not.toContain("This conversation sees its status only.");
 		// No promise the result goes anywhere: its report failed for good.
 		expect(content).not.toContain("Its result goes to that conversation");
 		await expect(InternalUrlRouter.instance().resolve("proc://NoSuchJob", { session })).rejects.toThrow(
@@ -472,12 +536,13 @@ it("shows a later conversation of the owner the status of a result its empty nam
 	});
 });
 
-it("resolves each address proc:// names for a result whose report failed for good to that result", async () => {
+it("resolves each address of a result whose report failed for good to that result", async () => {
 	await refusedReportReadLater(async ({ session, content }) => {
-		const addresses = content.match(/\b(?:agent|history):\/\/[\w-]+/g) ?? [];
-		expect(addresses).toEqual([`agent://${child}`, `history://${child}`]);
 		const router = InternalUrlRouter.instance();
-		for (const address of addresses) {
+		// Whatever `proc://` names of them, both addresses of the agent hold the result.
+		const named = content.match(/\b(?:agent|history):\/\/[\w-]+/g) ?? [];
+		expect(named.every(address => address.endsWith(`//${child}`))).toBe(true);
+		for (const address of [`agent://${child}`, `history://${child}`]) {
 			const resolved = await router.resolve(address, { session });
 			expect({ address, holdsResult: resolved.content.includes(marker) }).toEqual({ address, holdsResult: true });
 		}

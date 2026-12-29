@@ -435,7 +435,11 @@ it("logs a refused report whose owner is gone when its transition ends, and the 
 		expect(second.error ?? "").toContain("Unknown agent");
 		const context = await withTimeout(logged.promise, 3_000, "the failure was not logged");
 		expect(context).toMatchObject({ from: child, to: parent, resends: 1 });
-		expect(toParent.sends).toHaveLength(2);
+		// Given up for good: the owner is told of the loss, and that notice reaches no one either.
+		const notice = await toParent.receipt(2, "the owner was not told the report was lost");
+		expect(notice).toMatchObject({ outcome: "failed" });
+		expect(toParent.sends[2]!.msg.body).toContain(`Job ${jobId} keeps its result`);
+		expect(toParent.sends).toHaveLength(3);
 		expect(manager.getJob(jobId)?.status).toBe("completed");
 		expect(inspectedResult(manager, jobId)?.text).toBe(marker);
 	} finally {
