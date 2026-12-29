@@ -854,7 +854,7 @@ fn undo_scratch(k: &mut Kernel, cx: &mut Cx<'_>, vp: &mut Vproc, sc: &Scratch) {
 		}
 	}
 	if sc.exec.as_ref().is_some_and(|e| e.scoped) {
-		state::drop_scope(&mut k.root, cx.store, vp);
+		state::end_scope(&mut k.root, cx.store, vp);
 	}
 }
 

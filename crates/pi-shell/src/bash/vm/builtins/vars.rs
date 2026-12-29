@@ -3624,6 +3624,31 @@ fn subscript_end(s: &[u8], mut i: usize, flat: bool) -> Option<usize> {
 	None
 }
 
+/// bash's `stupidly_hack_special_variables` runs for a name that held no
+/// value either, so `unset PATH` empties the command hash table whether
+/// or not `PATH` was set: bash 5.2.37 answers 127 for a `hash -p` entry
+/// after `unset PATH; hash -p … ; unset PATH`. zsh 5.9 keeps that entry,
+/// and zsh's own unset path leaves it, so only the bash dialect empties
+/// it here. `unset -f` names a function and chooses no file.
+///
+/// # Errors
+/// [`Need`] when the store fails.
+fn flush_absent_search_var(
+	ctx: &mut Ctx<'_, '_>,
+	name: &[u8],
+	function_only: bool,
+) -> Result<(), Need> {
+	let windows = ctx.k.engine.config().platform == crate::bash::ids::Platform::Windows;
+	if ctx.vp.mode.dialect() != crate::bash::ids::Dialect::Bash
+		|| function_only
+		|| (name != b"PATH" && !(windows && name == b"PATHEXT"))
+	{
+		return Ok(());
+	}
+	super::names::flush_hash(&mut ctx.k.root, ctx.cx.store, ctx.vp)?;
+	Ok(())
+}
+
 /// `unset [-fvn] name …`.
 pub fn unset(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 	let o = match opts(ctx, args, b"fvn", b"", false) {
@@ -3769,10 +3794,14 @@ pub fn unset(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 			continue;
 		}
 		if var.is_none() && !o.has(b'v') && !o.has(b'n') && index.is_none() {
+			flush_absent_search_var(ctx, name, o.has(b'f'))?;
 			status |= unset_function(ctx, name)?;
 			continue;
 		}
 		let Some((attrs, assoc, scalar, next)) = var else {
+			if index.is_none() {
+				flush_absent_search_var(ctx, name, o.has(b'f'))?;
+			}
 			continue;
 		};
 		// `unset -n` acts on a name reference only (bash

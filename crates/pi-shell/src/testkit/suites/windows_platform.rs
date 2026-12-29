@@ -134,6 +134,145 @@ fn a_pathext_change_empties_the_hash_table_on_windows() {
 	}
 }
 
+/// A scope that restores `PATH` empties the command hash table, as an
+/// assignment to `PATH` does (bash's `sv_path`, zsh's `arrfixenv`): a name
+/// hashed while a function's own `PATH` was in force may name a file the
+/// caller never reaches. Measured on bash 5.2.37 and zsh 5.9 with two
+/// directories holding the same name: `PATH=$B; p; f() { local PATH=$A;
+/// p; }; f; p` prints `b a b`, and a `hash -r` after the return changes
+/// nothing. zsh ties `path` to `PATH`, so a local `path` empties it too;
+/// in bash `path` is an ordinary name. On a Windows engine a local
+/// `PATHEXT` empties it as well. The controls: a local of another name
+/// keeps the entry, and on a Linux engine `PATHEXT` and `path` are
+/// ordinary names.
+#[test]
+fn a_scope_that_restores_path_empties_the_hash_table() {
+	let bash = |decl: &str| {
+		format!(
+			"hash -p /x/a.exe a; f() {{ local {decl}; hash -p /x/b.exe a; }}; f; hash -t a; echo \
+			 \"[$?]\""
+		)
+	};
+	let zsh =
+		|decl: &str| format!("hash a=/x/a.exe; f() {{ local {decl}; hash a=/x/b.exe; }}; f; hash");
+	// Each run: whether `hash -t` failed (bash), and how often the entry
+	// made inside the function is listed after the return.
+	let bash_seen = |out: String| (out.contains("[1]"), out.matches("/x/b.exe").count());
+	let zsh_seen = |out: String| out.matches("/x/b.exe").count();
+	for platform in [Platform::Linux, Platform::Windows] {
+		let windows = platform == Platform::Windows;
+		let kept = usize::from(!windows);
+		assert_eq!(
+			bash_seen(run_on(ModeId::Bash, platform, &bash("PATH=/q"))),
+			(true, 0),
+			"bash local PATH on {platform:?}"
+		);
+		assert_eq!(
+			bash_seen(run_on(ModeId::Bash, platform, &bash("FOO=1"))),
+			(false, 1),
+			"control: bash local FOO on {platform:?}"
+		);
+		assert_eq!(
+			bash_seen(run_on(ModeId::Bash, platform, &bash("path=/q"))),
+			(false, 1),
+			"control: bash local path on {platform:?}"
+		);
+		assert_eq!(
+			bash_seen(run_on(ModeId::Bash, platform, &bash("PATHEXT=.COM"))),
+			(windows, kept),
+			"bash local PATHEXT on {platform:?}"
+		);
+		assert_eq!(
+			zsh_seen(run_on(ModeId::Zsh, platform, &zsh("PATH=/q"))),
+			0,
+			"zsh local PATH on {platform:?}"
+		);
+		assert_eq!(
+			zsh_seen(run_on(ModeId::Zsh, platform, &zsh("path=(/q)"))),
+			0,
+			"zsh local path on {platform:?}"
+		);
+		assert_eq!(
+			zsh_seen(run_on(ModeId::Zsh, platform, &zsh("FOO=1"))),
+			1,
+			"control: zsh local FOO on {platform:?}"
+		);
+		assert_eq!(
+			zsh_seen(run_on(ModeId::Zsh, platform, &zsh("PATHEXT=.COM"))),
+			kept,
+			"zsh local PATHEXT on {platform:?}"
+		);
+	}
+}
+
+/// `unset PATH` empties the command hash table in both dialects, as an
+/// assignment does: bash 5.2.37 and zsh 5.9 both answer 127 for a name
+/// `hash` pinned before the unset. zsh unsets `path` with `PATH`, so
+/// either name empties it; on a Windows engine `unset PATHEXT` does too.
+/// The dialects part for a name that holds no value: bash empties the
+/// table for `unset PATH` whether or not `PATH` was set
+/// (`stupidly_hack_special_variables`, measured on bash 5.2.37), and
+/// zsh 5.9 keeps it. The controls: an unrelated name keeps the entry, and
+/// on a Linux engine `PATHEXT` is an ordinary name.
+#[test]
+fn unsetting_a_search_variable_empties_the_hash_table() {
+	let bash = |setup: &str, name: &str| {
+		format!("{setup}; hash -p /x/a.exe a; unset {name}; hash -t a; echo \"[$?]\"")
+	};
+	let zsh = |setup: &str, name: &str| format!("{setup}; hash a=/x/a.exe; unset {name}; hash");
+	let bash_seen = |out: String| (out.contains("[1]"), out.matches("/x/a.exe").count());
+	let zsh_seen = |out: String| out.matches("/x/a.exe").count();
+	for platform in [Platform::Linux, Platform::Windows] {
+		let windows = platform == Platform::Windows;
+		let kept = usize::from(!windows);
+		assert_eq!(
+			bash_seen(run_on(ModeId::Bash, platform, &bash("PATH=/p", "PATH"))),
+			(true, 0),
+			"bash unset PATH on {platform:?}"
+		);
+		assert_eq!(
+			bash_seen(run_on(ModeId::Bash, platform, &bash("unset PATH", "PATH"))),
+			(true, 0),
+			"bash unset an already unset PATH on {platform:?}"
+		);
+		assert_eq!(
+			bash_seen(run_on(ModeId::Bash, platform, &bash("FOO=1", "FOO"))),
+			(false, 1),
+			"control: bash unset FOO on {platform:?}"
+		);
+		assert_eq!(
+			bash_seen(run_on(ModeId::Bash, platform, &bash("PATHEXT=.COM", "PATHEXT"))),
+			(windows, kept),
+			"bash unset PATHEXT on {platform:?}"
+		);
+		assert_eq!(
+			zsh_seen(run_on(ModeId::Zsh, platform, &zsh("PATH=/p", "PATH"))),
+			0,
+			"zsh unset PATH on {platform:?}"
+		);
+		assert_eq!(
+			zsh_seen(run_on(ModeId::Zsh, platform, &zsh("path=(/p)", "path"))),
+			0,
+			"zsh unset path on {platform:?}"
+		);
+		assert_eq!(
+			zsh_seen(run_on(ModeId::Zsh, platform, &zsh("unset PATH", "PATH"))),
+			1,
+			"zsh unset an already unset PATH on {platform:?}"
+		);
+		assert_eq!(
+			zsh_seen(run_on(ModeId::Zsh, platform, &zsh("FOO=1", "FOO"))),
+			1,
+			"control: zsh unset FOO on {platform:?}"
+		);
+		assert_eq!(
+			zsh_seen(run_on(ModeId::Zsh, platform, &zsh("PATHEXT=.COM", "PATHEXT"))),
+			kept,
+			"zsh unset PATHEXT on {platform:?}"
+		);
+	}
+}
+
 /// An asynchronous command without job control ignores `INT` and `QUIT`,
 /// on every platform, so the console's Ctrl-C passes it by on Windows.
 /// zsh's lists the ignore and may trap it, and the shell's own traps stay

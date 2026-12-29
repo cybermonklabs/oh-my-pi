@@ -460,6 +460,65 @@ async fn per_run_env_is_scoped_to_the_run() {
 	);
 }
 
+/// A function with a `local PATH` leaves no stale lookup: the call after
+/// it returns searches the caller's own `PATH` again. Two directories
+/// hold a `hb-probe` that prints its own letter; bash 5.2.37 and zsh 5.9
+/// both print `b a b` for this script, and a `hash -r` after the return
+/// changes nothing. The controls: a function that makes a local of
+/// another name keeps the hashed file (nothing flushes the table), and
+/// `unset PATH` after a `hash -p` answers 127, as both reference shells
+/// do.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restored_local_path_searches_for_the_command_again() {
+	use std::os::unix::fs::PermissionsExt;
+
+	let _guard = shell_test_lock().lock().await;
+	let dir = tempfile::tempdir().expect("probe directory");
+	for letter in ["a", "b"] {
+		let sub = dir.path().join(letter);
+		fs::create_dir(&sub).expect("probe subdirectory");
+		let probe = sub.join("hb-probe");
+		fs::write(&probe, format!("#!/bin/sh\nprintf {letter}\n")).expect("probe file");
+		fs::set_permissions(&probe, fs::Permissions::from_mode(0o755)).expect("probe mode");
+	}
+	let a = dir.path().join("a").display().to_string();
+	let b = dir.path().join("b").display().to_string();
+	let shell = Shell::new(None);
+	// One session runs them all, so each starts from an empty table.
+	let run = async |command: String| {
+		let (tx, rx) = flume::unbounded();
+		let result = shell
+			.run(
+				ShellRunOptions { command: format!("hash -r; {command}"), ..Default::default() },
+				Some(tx),
+				CancelToken::default(),
+			)
+			.await
+			.expect("run");
+		assert_eq!(result.exit_code, Some(0));
+		rx.drain().collect::<String>()
+	};
+	assert_eq!(
+		run(format!("PATH={b}; hb-probe; f() {{ local PATH={a}; hb-probe; }}; f; hb-probe")).await,
+		"bab"
+	);
+	assert_eq!(
+		run(format!("PATH={b}; hash -p {a}/hb-probe hb-probe; g() {{ local FOO=1; }}; g; hb-probe"))
+			.await,
+		"a",
+		"control: a scope that binds no search variable keeps the hashed file"
+	);
+	assert_eq!(
+		run(format!(
+			"PATH={a}; hash -p {b}/hb-probe hb-probe; unset PATH; hb-probe 2>/dev/null; printf '%s' \
+			 \"$?\""
+		))
+		.await,
+		"127"
+	);
+}
+
 /// `cd -P`, `pwd -P` and `set -P` resolve symlinks (`..` is the real
 /// parent); `cd -L`/`pwd` keep the name as typed.
 #[cfg(unix)]
