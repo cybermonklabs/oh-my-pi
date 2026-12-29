@@ -11275,6 +11275,15 @@ export class SessionManager {
 		return entry;
 	}
 
+	/**
+	 * The entry with `id` when this manager holds it, read without the fence: undefined for an entry before the open's
+	 * cut that {@link loadHistory} has not read, as for an id no entry has. For a reader that walks parent links from an
+	 * entry this process appended and stops where the entries it holds end, as {@link getLoadedBranch}'s readers do.
+	 */
+	getLoadedEntry(id: string): SessionEntry | undefined {
+		return this.#index.get(id);
+	}
+
 	/** All direct children of an entry. */
 	getChildren(parentId: string): SessionEntry[] {
 		this.#assertHistoryLoaded("read entry children");
