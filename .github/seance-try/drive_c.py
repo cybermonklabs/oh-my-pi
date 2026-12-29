@@ -129,7 +129,7 @@ def case_nested():
     inner = json.dumps({"context": "c", "tasks": [{"agent": "seance", "task": f"sourceSession: {source}\nASK2 ASK what was it?", "solutionSpace": "x"}], "i": "ask"})
     q, kids, got = consult("nested", [{"agent": "task", "task": f'ASK the consult. <<CALL task {inner}>> <<CALL wait {{"i":"w"}}>>', "solutionSpace": "x"}])
     seen = [k for k in kids if k["model"] == "source-model"]
-    check("a subagent can consult", bool(seen) and any(WORD in text(m) for m in seen[0]["messages"]), [brief(k)[-1] for k in kids], )
+    check("a subagent can consult", bool(seen) and any(WORD in text(m) for m in seen[0]["messages"]), [brief(k)[-1] for k in kids])
 
 
 def case_gone_model():
@@ -213,7 +213,9 @@ def case_compaction():
     print("  child:", brief(kids[0])[1:] if kids else "none")
     check("the messages behind a summary this model cannot read are sent", any("known=yes" in g for g in got) and not any("PLACEHOLDER" in text(m) for m in kids[0]["messages"]))
     # The consult itself past its threshold: no compaction of its own. The control is the extension without its refusal.
-    big = make_source("big", f"REMEMBER the code word {WORD}. BIGUSE")
+    big = make_source("big", f"REMEMBER the code word {WORD}. SMALLUSE")
+    smaller = open(big).read()
+    open(big, "w").write(smaller.replace("SMALLUSE", "BIGUSE"))
     link = f"{AGENT_DIR}/extensions/seance.ts"
     for name in ("control", "real"):
         if name == "control":
