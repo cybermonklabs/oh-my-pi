@@ -12,7 +12,7 @@ import { IrcBus } from "../../src/irc/bus";
 import { handleRpcSteerSubagent } from "../../src/modes/rpc/rpc-mode";
 import { RpcSubagentRegistry } from "../../src/modes/rpc/rpc-subagents";
 import { AgentLifecycleManager } from "../../src/registry/agent-lifecycle";
-import { type AgentRef, AgentRegistry } from "../../src/registry/agent-registry";
+import { type AgentRef, AgentRegistry, refInstanceId } from "../../src/registry/agent-registry";
 import { deobfuscateAssistantContent } from "../../src/secrets/message-transform";
 import { SecretObfuscator } from "../../src/secrets/obfuscator";
 import { AgentSession } from "../../src/session/agent-session";
@@ -530,6 +530,28 @@ describe("agent bridging across subagent workers", () => {
 		expect(notices).toEqual([failed]);
 	}, 60_000);
 
+	it("answers a worker's question of which runs of a session sent to an agent, by instance and time", async () => {
+		// If this regresses (main serves no `sentRunsSince` for the worker's bus proxy, or drops one of its arguments),
+		// the wake turn of an agent homed on a worker cannot tell that its own run already answered the waker: its
+		// automatic relay fails, or answers a second time, or counts a send to another conversation of the waker.
+		const { probe } = await startWorker();
+		const bus = IrcBus.global();
+		const peer = await mainSession("Peer");
+		AgentRegistry.global().register({ id: "Peer", displayName: "Peer", kind: "sub", session: peer, status: "idle" });
+		cleanups.push(bus.holdSentMarks("Lane"));
+		const run = { sessionKey: "lane-session", run: 3 };
+		const sentAt = Date.now();
+		const receipt = await bus.send({ from: "Lane", to: "Peer", body: "done", run, toInstance: peer.instanceId });
+		expect(receipt.outcome).not.toBe("failed");
+		expect({
+			sent: await probe.sentRunsSince("Lane", "Peer", sentAt, run.sessionKey),
+			toThatInstance: await probe.sentRunsSince("Lane", "Peer", sentAt, run.sessionKey, peer.instanceId),
+			toAnotherInstance: await probe.sentRunsSince("Lane", "Peer", sentAt, run.sessionKey, "inst-other"),
+			byAnotherSession: await probe.sentRunsSince("Lane", "Peer", sentAt, "other-session"),
+			later: await probe.sentRunsSince("Lane", "Peer", Date.now() + 60_000, run.sessionKey),
+		}).toEqual({ sent: [3], toThatInstance: [3], toAnotherInstance: [], byAnotherSession: [], later: [] });
+	}, 60_000);
+
 	it("keeps a second question unanswered after a worker's older queued reply arrives", async () => {
 		const { probe } = await startWorker();
 		await probe.open("Responder", {});
@@ -598,9 +620,14 @@ describe("agent bridging across subagent workers", () => {
 		const manager = new AsyncJobManager({});
 		cleanups.push(() => manager.dispose());
 		const notices: string[] = [];
-		manager.registerDeliverySink("Main", id => {
-			notices.push(id);
-		});
+		// As every session's sink does, the parent's names the conversation it delivers into.
+		manager.registerDeliverySink(
+			"Main",
+			id => {
+				notices.push(id);
+			},
+			{ instanceId: () => refInstanceId(registry.get("Main")) },
+		);
 		await probe.registerPeerNoticeSink(manager, "Sender");
 		const bus = IrcBus.global();
 		const send = bus.send.bind(bus);
@@ -617,7 +644,9 @@ describe("agent bridging across subagent workers", () => {
 			}
 		});
 		try {
-			const id = await probe.writePeer(manager, "Sender", "Recipient", "held before hand-off");
+			// As in production, the tool session gives the sender's session handle (`ToolSession.getAgentSession`), so
+			// the call captures the sender's parent with its conversation.
+			const id = await probe.writePeer(manager, "Sender", "Recipient", "held before hand-off", { handle: true });
 			if (!id) throw new Error("Expected the peer send to return a queued job");
 			await entered.promise;
 			worker.terminate("origin disconnected during a queued send");

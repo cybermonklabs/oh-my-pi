@@ -4,6 +4,9 @@
  * probe service that hands the test functions driving real `AgentSession`s
  * homed on this worker.
  */
+import * as fs from "node:fs/promises";
+import * as os from "node:os";
+import * as path from "node:path";
 import { MessagePort, parentPort } from "node:worker_threads";
 import { Agent, type AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
@@ -11,9 +14,12 @@ import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import type { AsyncJobManagerApi } from "../../src/async/job-manager";
 import { ModelRegistry } from "../../src/config/model-registry";
 import { Settings } from "../../src/config/settings";
+import { IrcBus } from "../../src/irc/bus";
+import { InternalUrlRouter } from "../../src/internal-urls";
 import { AgentLifecycleManager } from "../../src/registry/agent-lifecycle";
 import { type AgentRef, AgentRegistry } from "../../src/registry/agent-registry";
 import { AgentSession } from "../../src/session/agent-session";
+import type { AgentSessionHandle } from "../../src/session/agent-session-handle";
 import { IrcBridge, type IrcBridgeHost } from "../../src/session/irc-bridge";
 import type { QueuedMessageTarget } from "../../src/session/agent-session-types";
 import { AuthStorage } from "../../src/session/auth-storage";
@@ -27,6 +33,8 @@ import type { ThreadService } from "../../src/thread/services";
 import { agentsThreadService } from "../../src/thread/services/agents";
 import { asyncJobsThreadService } from "../../src/thread/services/async-jobs";
 import { identityThreadService } from "../../src/thread/services/identity";
+import type { ToolSession } from "../../src/tools";
+import { WaitTool } from "../../src/tools/wait";
 import { WriteTool } from "../../src/tools/write";
 
 /** What a worker-side peer handle reports about a session homed elsewhere. */
@@ -44,7 +52,10 @@ export interface PeerReport {
 export interface AgentsProbe {
 	threadId(): Promise<string>;
 	/** Build a real session (mock model) and register it as `id` in the (remote) registry. */
-	open(id: string, options: { sessionFile?: string; gated?: boolean; parentId?: string }): Promise<string>;
+	open(
+		id: string,
+		options: { sessionFile?: string; gated?: boolean; parentId?: string; asyncJobManager?: AsyncJobManagerApi },
+	): Promise<string>;
 	/** Run a prompt on the local session to completion. */
 	prompt(id: string, text: string): Promise<void>;
 	/** Let gated model calls answer. */
@@ -53,8 +64,40 @@ export interface AgentsProbe {
 	rewriteInterior(id: string, text: string): Promise<void>;
 	/** Custom message types of the local session's transcript. */
 	localCustomTypes(id: string): Promise<string[]>;
-	writePeer(manager: AsyncJobManagerApi, from: string, to: string, body: string): Promise<string | undefined>;
+	/**
+	 * Write `body` to `agent://<to>` as `from`, through the `write` tool (or with `direct`, handed to the router
+	 * as is), from a tool session that gives the sending session's handle only with `handle` (the handle is
+	 * optional on a tool session). With `origin`, a session homed on another thread, the tool session gives that
+	 * session's peer handle instead, and `from` need not be open here.
+	 */
+	/**
+	 * The text of a `wait` that `from`'s session, homed here, makes with its run started at `runStartedAt`; its tool
+	 * session gives that session's handle. Throws unless that session is the conversation `asked`.
+	 */
+	waitAs(from: string, options: { asked: string; runStartedAt: number }): Promise<string>;
+	writePeer(
+		manager: AsyncJobManagerApi | undefined,
+		from: string,
+		to: string,
+		body: string,
+		options?: { handle?: boolean; origin?: AgentSessionHandle; direct?: boolean },
+	): Promise<string | undefined>;
+	/** What this worker's bus proxy answers for {@link IrcBus.sentRunsSince} (main answers it over the link). */
+	sentRunsSince(from: string, to: string, sinceTs: number, sessionKey: string, toInstance?: string): Promise<number[]>;
+	/** Register a notice sink for `ownerId` that names the conversation of its local session, if it has one here. */
 	registerPeerNoticeSink(manager: AsyncJobManagerApi, ownerId: string): Promise<void>;
+	/** The instances those sinks read at each delivery, and the jobs they delivered. */
+	peerNoticeSinkLog(): Promise<{ reads: Array<string | undefined>; deliveries: string[] }>;
+	/**
+	 * How many times a write by `from` to `target` (a file in a fresh directory, or an `agent://` URL) reads the
+	 * identity of its caller's session `origin`, a handle homed on main: each read is a call to the main thread.
+	 */
+	identityReads(
+		manager: AsyncJobManagerApi | undefined,
+		from: string,
+		target: string,
+		origin: AgentSessionHandle,
+	): Promise<number>;
 	/** Keep the current ref object for `id`. */
 	grab(id: string): Promise<number>;
 	/** CAS `setStatus` with the grabbed ref, then with a fresh one. */
@@ -174,7 +217,12 @@ async function heldUntilReleased(wait?: AbortSignal): Promise<void> {
 	}
 }
 
-async function makeSession(id: string, gated: boolean): Promise<AgentSession> {
+async function makeSession(
+	id: string,
+	gated: boolean,
+	parentAgentId?: string,
+	asyncJobManager?: AsyncJobManagerApi,
+): Promise<AgentSession> {
 	const model = getBundledModel("anthropic", "claude-sonnet-4-5");
 	if (!model) throw new Error("bundled model missing");
 	const mock = createMockModel({
@@ -197,6 +245,9 @@ async function makeSession(id: string, gated: boolean): Promise<AgentSession> {
 		settings: Settings.isolated(),
 		modelRegistry: new ModelRegistry(authStorage),
 		agentId: id,
+		...(parentAgentId !== undefined ? { parentAgentId } : {}),
+		// A subagent's session registers its own notice sink with the job manager, naming its conversation.
+		...(asyncJobManager ? { asyncJobManager, agentKind: "sub" as const } : {}),
 	});
 	sessions.set(id, session);
 	byKey.set(session.instanceKey, session);
@@ -216,10 +267,13 @@ function userText(message: AgentMessage): string | undefined {
 	return message.content.map(part => (part.type === "text" ? part.text : "")).join("");
 }
 
+/** What the notice sinks of {@link AgentsProbe.registerPeerNoticeSink} saw. */
+const sinkLog: { reads: Array<string | undefined>; deliveries: string[] } = { reads: [], deliveries: [] };
+
 const probe: AgentsProbe = {
 	threadId: async () => threadName,
 	open: async (id, options) => {
-		const session = await makeSession(id, options.gated === true);
+		const session = await makeSession(id, options.gated === true, options.parentId, options.asyncJobManager);
 		const registry = AgentRegistry.global();
 		registry.register({
 			id,
@@ -251,24 +305,98 @@ const probe: AgentsProbe = {
 	},
 	localCustomTypes: async id =>
 		local(id).messages.flatMap(message => (message.role === "custom" ? [message.customType] : [])),
-	writePeer: async (manager, from, to, body) => {
+	waitAs: async (from, options) => {
 		const session = local(from);
-		const write = new WriteTool({
+		if (session.instanceId !== options.asked) throw new Error(`${from} is not the conversation that asked`);
+		Object.defineProperty(session, "runStartedAt", { configurable: true, get: () => options.runStartedAt });
+		const tools: ToolSession = {
 			cwd: session.sessionManager.getCwd(),
 			hasUI: false,
-			settings: session.settings,
+			settings: Settings.isolated({ "launch.enabled": false }),
+			taskDepth: 1,
+			agentRegistry: AgentRegistry.global(),
+			getAgentId: () => from,
+			getSessionFile: () => session.sessionManager.getSessionFile() ?? null,
+			getSessionSpawns: () => null,
+			getAgentSession: () => session,
+		};
+		const result = await new WaitTool(tools).execute("worker-wait", {});
+		return result.content.find(part => part.type === "text")?.text ?? "";
+	},
+	writePeer: async (manager, from, to, body, options) => {
+		const origin = options?.origin;
+		if (origin && !(origin instanceof PeerAgentSession)) throw new Error("origin must arrive as a peer handle");
+		const session = origin ? undefined : local(from);
+		const handle = origin ?? (options?.handle ? session : undefined);
+		const tools: ToolSession = {
+			cwd: session?.sessionManager.getCwd() ?? process.cwd(),
+			hasUI: false,
+			settings: session?.settings ?? Settings.isolated(),
 			taskDepth: 1,
 			agentRegistry: AgentRegistry.global(),
 			asyncJobManager: manager,
 			getAgentId: () => from,
-			getSessionFile: () => session.sessionManager.getSessionFile() ?? null,
+			getSessionFile: () => session?.sessionManager.getSessionFile() ?? null,
 			getSessionSpawns: () => null,
-		});
-		const result = await write.execute(`peer-${to}`, { path: `agent://${to}`, content: body });
+			...(handle ? { getAgentSession: () => handle } : {}),
+		};
+		if (options?.direct) {
+			const result = await InternalUrlRouter.instance().write(`agent://${to}`, body, { session: tools });
+			return result?.details?.message?.jobId;
+		}
+		const result = await new WriteTool(tools).execute(`peer-${to}`, { path: `agent://${to}`, content: body });
 		return result.details?.message?.jobId;
 	},
+	sentRunsSince: async (from, to, sinceTs, sessionKey, toInstance) =>
+		IrcBus.global().sentRunsSince(from, to, sinceTs, sessionKey, toInstance),
 	registerPeerNoticeSink: async (manager, ownerId) => {
-		manager.registerDeliverySink(ownerId, () => {});
+		const session = sessions.get(ownerId);
+		manager.registerDeliverySink(
+			ownerId,
+			jobId => {
+				sinkLog.deliveries.push(jobId);
+			},
+			session
+				? {
+						instanceId: () => {
+							sinkLog.reads.push(session.instanceId);
+							return session.instanceId;
+						},
+					}
+				: undefined,
+		);
+	},
+	peerNoticeSinkLog: async () => sinkLog,
+	identityReads: async (manager, from, target, origin) => {
+		if (!(origin instanceof PeerAgentSession)) throw new Error("origin must arrive as a peer handle");
+		const read = origin.readFields.bind(origin);
+		let reads = 0;
+		Object.defineProperty(origin, "readFields", {
+			configurable: true,
+			value: (fields: Parameters<typeof read>[0]) => {
+				reads += 1;
+				return read(fields);
+			},
+		});
+		try {
+			const cwd = await fs.mkdtemp(path.join(os.tmpdir(), "omp-identity-reads-"));
+			const tools: ToolSession = {
+				cwd,
+				hasUI: false,
+				settings: Settings.isolated(),
+				taskDepth: 1,
+				agentRegistry: AgentRegistry.global(),
+				asyncJobManager: manager,
+				getAgentId: () => from,
+				getSessionFile: () => null,
+				getSessionSpawns: () => null,
+				getAgentSession: () => origin,
+			};
+			await new WriteTool(tools).execute("identity-reads", { path: target, content: "body" });
+		} finally {
+			Reflect.deleteProperty(origin, "readFields");
+		}
+		return reads;
 	},
 	grab: async id => {
 		const ref = AgentRegistry.global().get(id);

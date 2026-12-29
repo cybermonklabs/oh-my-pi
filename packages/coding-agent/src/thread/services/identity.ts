@@ -17,7 +17,13 @@
  * equals nothing, so a stale expectation fails every CAS.
  */
 import type { AgentRef } from "../../registry/agent-registry";
-import { AgentRegistry, isMintedAgentRef, kCapturedInstance, refInstanceId } from "../../registry/agent-registry";
+import {
+	AgentRegistry,
+	isMintedAgentRef,
+	kCapturedChanging,
+	kCapturedInstance,
+	refInstanceId,
+} from "../../registry/agent-registry";
 import type { AgentSessionHandle } from "../../session/agent-session-handle";
 import { currentThreadId, isMainThread, isThreadId, type ThreadId } from "../identity";
 import { PeerAgentSession, peerAgentSession } from "../peer-agent-session";
@@ -99,6 +105,7 @@ interface RefSnapshot {
 	readonly kind: AgentRef["kind"];
 	readonly parentId: AgentRef["parentId"];
 	readonly ancestors: AgentRef["ancestors"];
+	readonly lineage: AgentRef["lineage"];
 	readonly status: AgentRef["status"];
 	readonly session: AgentSessionHandle | null;
 	readonly sessionFile: string | null;
@@ -108,6 +115,7 @@ interface RefSnapshot {
 	readonly history: AgentRef["history"];
 	readonly lifecycle: AgentRef["lifecycle"];
 	readonly instanceId: AgentRef["instanceId"];
+	readonly instanceChanging: boolean;
 }
 
 /** Worker → main: which ref generation the worker means. */
@@ -155,6 +163,7 @@ const mainRefCodec: RpcCodec<AgentRef> = {
 			kind: ref.kind,
 			parentId: ref.parentId,
 			ancestors: ref.ancestors,
+			lineage: ref.lineage,
 			status: ref.status,
 			session: ref.session,
 			sessionFile: ref.sessionFile,
@@ -166,6 +175,9 @@ const mainRefCodec: RpcCodec<AgentRef> = {
 			// The instance the record names now, read on main in this same call: a worker addresses by this
 			// value, never by a later read of the session handle.
 			instanceId: refInstanceId(ref),
+			// Whether its session is changing conversation, read with that instance: one read during a change is
+			// the instance the change would install, which no conversation holds yet (see `lineageUnder`).
+			instanceChanging: ref.session?.instanceChanging === true,
 		}) satisfies RefSnapshot,
 	decode: data => {
 		if (!isRefIdentity(data)) throw new Error("Malformed agent ref identity");
@@ -184,12 +196,13 @@ function isWorkerRef(value: unknown): value is AgentRef {
 	return typeof value === "object" && value !== null && Reflect.get(value, kWorkerRef) === true;
 }
 
-/** Record on a worker's copy of a ref the instance main captured with it (see `refInstanceId`). */
-function captureInstance(ref: AgentRef, instanceId: string | undefined): void {
+/** Record on a worker's copy of a ref the instance main captured with it, and whether it was changing then. */
+function captureInstance(ref: AgentRef, instanceId: string | undefined, changing: boolean): void {
 	Object.defineProperty(ref, kCapturedInstance, { value: instanceId, writable: true, configurable: true });
+	Object.defineProperty(ref, kCapturedChanging, { value: changing, writable: true, configurable: true });
 }
 
-/** Copy every snapshot field onto `ref` (generation and ancestors are fixed per object). */
+/** Copy every snapshot field onto `ref` (generation, ancestors and lineage are fixed per object). */
 function refresh(ref: AgentRef, snapshot: RefSnapshot): AgentRef {
 	ref.displayName = snapshot.displayName;
 	ref.kind = snapshot.kind;
@@ -203,7 +216,7 @@ function refresh(ref: AgentRef, snapshot: RefSnapshot): AgentRef {
 	ref.history = snapshot.history;
 	ref.lifecycle = snapshot.lifecycle;
 	ref.instanceId = snapshot.instanceId;
-	captureInstance(ref, snapshot.instanceId);
+	captureInstance(ref, snapshot.instanceId, snapshot.instanceChanging);
 	return ref;
 }
 
@@ -218,7 +231,7 @@ const workerRefCodec: RpcCodec<AgentRef> = {
 		if (known) return refresh(known, data);
 		const ref: AgentRef = { ...data };
 		Object.defineProperty(ref, kWorkerRef, { value: true });
-		captureInstance(ref, data.instanceId);
+		captureInstance(ref, data.instanceId, data.instanceChanging);
 		workerRefs.set(slot, new WeakRef(ref));
 		workerRefFinalizer.register(ref, slot);
 		return ref;

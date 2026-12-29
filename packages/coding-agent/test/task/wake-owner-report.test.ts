@@ -254,7 +254,8 @@ it("reports once to the asking conversation that holds the name when an ended on
 /**
  * Astra's round-4 repro: the parent writes `agent://<child>`, then its name changes hands before the message is
  * delivered. The report never reaches another session as its task result: what reaches the name is the marked
- * report. An instance the bus read from the sender's name (`normal`, `reregister`) names no conversation that asked.
+ * report. A write without its session handle (`optional`, `reregister`, `normal`) is from an unknown sender: it
+ * names no conversation that asked.
  */
 it.each(["explicit", "optional", "reregister", "normal"] as const)(
 	"never hands a report to a session that took the asking conversation's name: %s",
@@ -263,14 +264,11 @@ it.each(["explicit", "optional", "reregister", "normal"] as const)(
 		const first = parentSession(manager);
 		const registry = AgentRegistry.global();
 		const { live, ready, go } = heldChild(manager);
-		const seen: Array<{ instance: string | undefined; guessed: boolean }> = [];
+		const seen: Array<{ instance: string | undefined }> = [];
 		live.subscribe(event => {
 			if (event.type !== "irc_message") return;
 			const details = event.message.details as Record<string, unknown>;
-			seen.push({
-				instance: typeof details.fromInstance === "string" ? details.fromInstance : undefined,
-				guessed: details.fromInstanceGuessed === true,
-			});
+			seen.push({ instance: typeof details.fromInstance === "string" ? details.fromInstance : undefined });
 			if (mode === "reregister")
 				registry.register({ id: parent, kind: "main", displayName: parent, session: first, status: "idle" });
 		});
@@ -297,13 +295,7 @@ it.each(["explicit", "optional", "reregister", "normal"] as const)(
 			const next = mode === "normal" || mode === "reregister" ? first : parentSession(manager);
 			go.resolve();
 			await settle(live, manager, next);
-			expect(seen).toEqual([
-				mode === "explicit"
-					? { instance: first.instanceId, guessed: false }
-					: mode === "normal"
-						? { instance: first.instanceId, guessed: true }
-						: { instance: undefined, guessed: false },
-			]);
+			expect(seen).toEqual([{ instance: mode === "explicit" ? first.instanceId : undefined }]);
 			const atNext = seenBy(next);
 			expect(atNext.unmarked).toBe(0);
 			expect(atNext.marked).toHaveLength(1);

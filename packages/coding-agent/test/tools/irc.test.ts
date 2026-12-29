@@ -1037,9 +1037,14 @@ describe("IRC", () => {
 		function parentJobs() {
 			const jobManager = new AsyncJobManager({});
 			const delivered: string[] = [];
-			jobManager.registerDeliverySink("Main", (_jobId, text) => {
-				delivered.push(text);
-			});
+			// The sink of the session that holds Main's name: it names that session's conversation.
+			jobManager.registerDeliverySink(
+				"Main",
+				(_jobId, text) => {
+					delivered.push(text);
+				},
+				{ instanceId: () => refInstanceId(registry.get("Main")) },
+			);
 			return { jobManager, delivered };
 		}
 
@@ -1078,6 +1083,8 @@ describe("IRC", () => {
 						getAgentId: () => "0-Answerer",
 						getSessionFile: () => null,
 						getSessionSpawns: () => null,
+						// The answerer's own session, as a real tool session gives it: the reply's sending run comes from it.
+						getAgentSession: () => registry.get("0-Answerer")?.session ?? undefined,
 					});
 					await write.execute("explicit-reply", { path: "agent://0-Caller", content: "explicit reply" });
 				},
@@ -1092,7 +1099,10 @@ describe("IRC", () => {
 						}
 						return send(...args);
 					});
-					expect((await bus.send({ from: "0-Caller", to: "0-Answerer", body: "status?" })).outcome).toBe("woken");
+					const fromInstance = refInstanceId(registry.get("0-Caller"));
+					expect(
+						(await bus.send({ from: "0-Caller", to: "0-Answerer", body: "status?", fromInstance })).outcome,
+					).toBe("woken");
 				} else {
 					peer.wake([incoming("held-wake", "0-Caller")]);
 				}
@@ -1176,6 +1186,7 @@ describe("IRC", () => {
 						getAgentId: () => "0-Answerer",
 						getSessionFile: () => rootFile,
 						getSessionSpawns: () => null,
+						getAgentSession: () => registry.get("0-Answerer")?.session ?? undefined,
 						sessionManager: root,
 					});
 					const reply = await write.execute("alias-reply", {

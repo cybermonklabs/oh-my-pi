@@ -335,7 +335,6 @@ export class IrcBridge {
 				...(msg.replyTo ? { replyTo: msg.replyTo } : {}),
 				// A wake-turn relay answering this record goes to this session instance of the sender only.
 				...(msg.fromInstance ? { fromInstance: msg.fromInstance } : {}),
-				...(msg.fromInstanceGuessed ? { fromInstanceGuessed: true } : {}),
 				// The sender's session, which a report for that conversation names when it cannot reach it.
 				...(msg.fromSession ? { fromSession: msg.fromSession } : {}),
 				...(msg.wakeRelay ? { wakeRelay: true } : {}),
@@ -365,11 +364,9 @@ export class IrcBridge {
 					steering: true,
 				};
 				this.#parentSteers.add(steer);
-				// The conversation the steer came from, as its send stamped it: an instance the bus read from the
-				// sender's name as the message entered it names none for sure.
-				const fromInstance = msg.fromInstanceGuessed ? undefined : msg.fromInstance;
-				if (fromInstance || msg.fromSession) {
-					this.#parentSteerOrigins.set(steer, { fromInstance, fromSession: msg.fromSession });
+				// The conversation the steer came from, as its send stamped it where the send started.
+				if (msg.fromInstance || msg.fromSession) {
+					this.#parentSteerOrigins.set(steer, { fromInstance: msg.fromInstance, fromSession: msg.fromSession });
 				}
 				this.#host.agent.steer(steer);
 			} else {

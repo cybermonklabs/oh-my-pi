@@ -298,10 +298,14 @@ describe("async job registrations", () => {
 			manager.registerDeliverySink("Sender", () => {
 				throw new Error("sender should have handed off");
 			});
-			manager.registerDeliverySink("Ancestor", async (_id, _text, job) => {
-				ancestorAttempts.push(job?.registration);
-				if (ancestorAttempts.length === 1) throw new Error("retry at the same sink");
-			});
+			manager.registerDeliverySink(
+				"Ancestor",
+				async (_id, _text, job) => {
+					ancestorAttempts.push(job?.registration);
+					if (ancestorAttempts.length === 1) throw new Error("retry at the same sink");
+				},
+				{ instanceId: () => "ancestor-conversation" },
+			);
 			manager.registerDeliverySink("Replacement", (_id, _text, job) => {
 				newDeliveries.push(job?.registration);
 			});
@@ -312,7 +316,11 @@ describe("async job registrations", () => {
 					await fail.promise;
 					throw new Error("send failed");
 				},
-				{ id: "job", ownerId: "Sender", messageFailureOwners: ["Ancestor"] },
+				{
+					id: "job",
+					ownerId: "Sender",
+					messageFailureOwners: [{ id: "Ancestor", instanceId: "ancestor-conversation" }],
+				},
 			);
 			const originalRegistration = registrationOf(manager, original);
 			manager.cancelAll({ ownerId: "Sender" });

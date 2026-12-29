@@ -5897,6 +5897,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			agentId: resolvedAgentId,
 			instanceId: sessionInstanceId,
 			agentKind,
+			...(options.parentAgentId !== undefined ? { parentAgentId: options.parentAgentId } : {}),
+			...(registeredAgentRef?.lineage ? { lineage: registeredAgentRef.lineage } : {}),
 			agentRegistry,
 			providerSessionId: options.providerSessionId,
 			accountPoolScope,

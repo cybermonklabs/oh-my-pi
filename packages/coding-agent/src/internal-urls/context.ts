@@ -63,7 +63,12 @@ export function sessionResolveContext(
 /** The single WriteContext builder for a tool session; replaces per-tool literal assembly. */
 export function sessionWriteContext(
 	session: ToolSession,
-	options: { signal?: AbortSignal; onWriteBegin?: () => void; toolCall?: WriteContext["toolCall"] } = {},
+	options: {
+		signal?: AbortSignal;
+		onWriteBegin?: () => void;
+		toolCall?: WriteContext["toolCall"];
+		caller?: WriteContext["caller"];
+	} = {},
 ): WriteContext {
 	return {
 		cwd: session.cwd,
@@ -72,5 +77,6 @@ export function sessionWriteContext(
 		localProtocolOptions: contextLocalProtocolOptions(session),
 		session,
 		toolCall: options.toolCall,
+		...(options.caller ? { caller: options.caller } : {}),
 	};
 }
