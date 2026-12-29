@@ -20084,10 +20084,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		let sessionTransitioned = false;
 		try {
 			await this.#abortOperation(undefined, true);
-			this.#cancelOwnAsyncJobs(plainTurnAbortReason("stop"));
-			this.#closeAllProviderSessions("new session");
 			await this.#bash.flushPending();
 			this.#flushExcludedRows();
+			// Asked before anything of the session ends, the reset below included: a refusal leaves it as it is.
+			if (options?.drop !== true) await this.sessionManager.saveBeforeNewSession();
+			this.#cancelOwnAsyncJobs(plainTurnAbortReason("stop"));
+			this.#closeAllProviderSessions("new session");
 			// Waiting cells have not captured a target; only cancelled outgoing execution belongs before this reset.
 			if (!(await this.#eval.waitForIdleUnlessDisposing())) return false;
 			this.#eval.flushPending();
@@ -20114,7 +20116,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						logger.error("Failed to delete session during /delete", { err });
 					}
 				} else {
-					await this.sessionManager.flush();
+					await this.sessionManager.saveBeforeNewSession();
 				}
 				const header = this.sessionManager.getHeader();
 				try {
@@ -20300,7 +20302,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 
 		if (this.#tools.hasPendingPromptApply) await this.applyPendingPrompt("stored prompt fork");
-		await this.flushToDisk();
+		await this.#bash.flushPending();
+		this.#flushExcludedRows();
+		await this.sessionManager.flushBeforeLeaving();
 		// Work admitted during the hook or flush awaits would be copied mid-flight.
 		if (requireIdleFor) this.#assertIdleForSnapshot(requireIdleFor);
 		let advisorRecordersDetached = false;
@@ -22452,15 +22456,22 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 		}
 
-		this.#disconnectFromAgent();
-		await this.abort({ goalReason: "internal" });
-		await this.#sessionBeforeSwitchReconciler?.();
-
-		await this.#bash.flushPending();
-		this.#flushExcludedRows();
-		// Flush pending writes before switching so restore snapshots reflect committed state.
-		await this.sessionManager.flush();
-		if (!this.sessionManager.isHistoryLoaded()) await this.sessionManager.loadHistory();
+		const disconnectGeneration = this.#disconnectFromAgent();
+		try {
+			await this.abort({ goalReason: "internal" });
+			await this.#sessionBeforeSwitchReconciler?.();
+			await this.#bash.flushPending();
+			this.#flushExcludedRows();
+			// Flush pending writes before switching so restore snapshots reflect committed state.
+			await this.sessionManager.flushBeforeLeaving();
+			if (!this.sessionManager.isHistoryLoaded()) await this.sessionManager.loadHistory();
+		} catch (error) {
+			// Nothing of the session was given up yet: it goes on, with the agent records that the abort left queued.
+			this.#reconnectToAgent(disconnectGeneration);
+			this.#resumeIrcRecordsAfterSessionTransition(this.#sessionGeneration);
+			await this.#reconcileModeAfterTransition();
+			throw error;
+		}
 		const previousSessionState = this.sessionManager.captureState();
 		const previousObfuscator = this.#obfuscator;
 		const bashTransition = this.#bash.beginSessionTransition();
@@ -23141,7 +23152,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		await this.#bash.flushPending();
 		this.#flushExcludedRows();
 		// Flush pending writes before branching
-		await this.sessionManager.flush();
+		await this.sessionManager.flushBeforeLeaving();
 		// Refuse busy snapshots before cancelling the outgoing autolearn capture.
 		if (requireIdleFor) this.#assertIdleForSnapshot(requireIdleFor);
 
@@ -23197,6 +23208,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				// being replaced; the generation bump drops its pending setup.
 				this.#promptGeneration++;
 				if (!leafId) {
+					// The awaits above let more entries come. The other path flushes again too.
+					await this.sessionManager.flushBeforeLeaving();
 					const title = this.sessionManager.getSessionName();
 					const titleSource = this.sessionManager.titleSource;
 					const copyingFrom = this.sessionManager.getHeader();
@@ -23404,6 +23417,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			POST_PROMPT_DRAIN_TIMEOUT_MS,
 			"Timed out draining post-prompt tasks before /btw branch",
 		);
+		// A refusal must come before the queued messages go. Only an unsaved session waits here, since a prompt that
+		// starts meanwhile stops the branch.
+		if (this.sessionManager.holdsUnsavedEntries()) await this.sessionManager.flushBeforeLeaving();
 		this.#assertIdleForSnapshot("branch /btw");
 
 		this.#clearPendingNextTurnMessages();

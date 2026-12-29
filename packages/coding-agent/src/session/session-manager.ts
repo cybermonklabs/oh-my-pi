@@ -4093,17 +4093,27 @@ export class SessionManager {
 		})();
 	}
 
-	/** Whether the stop dropped an entry or left one outside the last confirmed write or load. */
-	#stopLeftEntriesUnsaved(stop: { dropped: boolean }): boolean {
+	/** Whether storage holds every entry, by its last confirmed write or by the load. */
+	#holdsEveryEntry(): boolean {
 		const stored = this.#storedEntries;
 		const durable = this.#durable;
-		const holdsAll =
+		return (
 			(durable?.generation === this.#entriesGeneration && durable.confirmed === this.#entries.length) ||
 			(stored !== undefined &&
 				stored.file === this.#sessionFile &&
 				stored.generation === this.#entriesGeneration &&
-				stored.count === this.#entries.length);
-		return stop.dropped || (!holdsAll && this.#shouldHaveSessionFile());
+				stored.count === this.#entries.length)
+		);
+	}
+
+	/** Whether entries that belong in the session file are not proven stored. */
+	#lacksEntries(): boolean {
+		return this.#hasUnsavedEntries() && !this.#holdsEveryEntry();
+	}
+
+	/** Whether the stop dropped an entry or left one outside the last confirmed write or load. */
+	#stopLeftEntriesUnsaved(stop: { dropped: boolean }): boolean {
+		return stop.dropped || (!this.#holdsEveryEntry() && this.#shouldHaveSessionFile());
 	}
 
 	/**
@@ -5783,6 +5793,11 @@ export class SessionManager {
 	#allEntriesHandedToStorage(): boolean {
 		const durable = this.#durable;
 		return durable?.generation === this.#entriesGeneration && durable.issued === this.#entries.length;
+	}
+
+	/** Whether a way out of the session has entries to save first, which can refuse. */
+	holdsUnsavedEntries(): boolean {
+		return this.#hasUnsavedEntries();
 	}
 
 	/** Whether entries that belong in the session file have not all been handed to storage. */
@@ -9271,10 +9286,59 @@ export class SessionManager {
 			options?.parentSession !== undefined && isAutomaticForkTrigger(options.forkTrigger)
 				? await this.resolveBranchOrigin(null)
 				: undefined;
+		await this.#saveOrRefuse();
+		this.#refusedSessionSwitch = undefined;
+		this.#recordLeftSession(this.#sessionId, this.#sessionFile);
+		const sessionFile = this.#resetToNewSession(options, undefined, origin, nextClaim);
+		if (options?.drop !== true) await this.ensureOnDisk();
+		return sessionFile;
+	}
+
+	/**
+	 * What {@link newSession} asks first, for a caller that ends other parts of the session for the switch: it asks before
+	 * it does, and again before the switch.
+	 */
+	async saveBeforeNewSession(): Promise<void> {
+		try {
+			await this.flushBeforeLeaving();
+		} catch (error) {
+			if (this.#abandonsUnsaved()) return;
+			this.#refusedSessionSwitch = { generation: this.#entriesGeneration, count: this.#entries.length };
+			throw error;
+		}
+		await this.#saveOrRefuse();
+	}
+
+	/**
+	 * {@link flush}, for a caller that leaves the session for another one. flush() only appends to a file it knows. Where
+	 * it knows none (the whole write was refused, or the load owes one) and storage is not proven to hold every entry,
+	 * this writes the session whole.
+	 */
+	async flushBeforeLeaving(): Promise<void> {
+		let failure: unknown;
+		try {
+			await this.flush();
+		} catch (error) {
+			failure = error;
+		}
+		if (!this.#exclusiveStop && this.#durable?.generation !== this.#entriesGeneration && this.#lacksEntries()) {
+			await this.#rewriteAtomically();
+			return this.flush();
+		}
+		if (failure !== undefined) throw failure;
+	}
+
+	/** Whether a way out was refused for the unsaved state as it is now: the next call leaves it behind. */
+	#abandonsUnsaved(): boolean {
+		const refused = this.#refusedSessionSwitch;
+		return refused?.generation === this.#entriesGeneration && refused.count === this.#entries.length;
+	}
+
+	/** Save what this session has not stored, or refuse to leave it; the second call for the same leaves it behind. */
+	async #saveOrRefuse(): Promise<void> {
 		// The outgoing session's queued whole rewrite settles before its state is read for the checks below.
 		await this.#pendingWholeRewrite;
-		const refused = this.#refusedSessionSwitch;
-		const abandoning = refused?.generation === this.#entriesGeneration && refused.count === this.#entries.length;
+		const abandoning = this.#abandonsUnsaved();
 		// A load still running writes what waited for it when it lands: let it land in the session it belongs to. An
 		// abandoning call loads nothing again.
 		let loadFailure: Error | undefined;
@@ -9312,11 +9376,6 @@ export class SessionManager {
 			);
 		}
 		if (failure !== undefined && !abandoning) throw failure;
-		this.#refusedSessionSwitch = undefined;
-		this.#recordLeftSession(this.#sessionId, this.#sessionFile);
-		const sessionFile = this.#resetToNewSession(options, undefined, origin, nextClaim);
-		if (options?.drop !== true) await this.ensureOnDisk();
-		return sessionFile;
 	}
 
 	/**
