@@ -11,9 +11,12 @@ import type { TranscriptionRequest, TranscriptionResult, TranscriptionSegment, T
 export interface TranscriptionOptions {
 	apiKey: ApiKey;
 	/**
-	 * Sends each POST, the replay after a 401 included. A caller that must read a guard in the step that sends (a
-	 * session's cost cap) reads it here, in this function: it runs with the credential resolved, after every wait
-	 * the request made, and a throw sends nothing and rejects the transcription with it.
+	 * Sends each POST, the replay after a 401 included, in place of this transport's own fetch. A caller that must
+	 * read a guard in the step that sends (a session's cost cap) reads it here, in this function: it runs with the
+	 * credential resolved, after every wait the request made, and a throw sends nothing and rejects the transcription
+	 * with it. Such a caller then sends with the fetch this transport would use without one,
+	 * `vendorRequestFetch(undefined, isRedirectedOpenAIModel(withOpenAIVendorBaseUrl(model)))`: a request
+	 * `OPENAI_BASE_URL` redirects trusts the `NODE_EXTRA_CA_CERTS` CA only through it.
 	 */
 	fetch?: FetchImpl;
 	signal?: AbortSignal;

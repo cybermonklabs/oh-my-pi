@@ -1,5 +1,7 @@
 import type { ApiKeyResolver } from "@oh-my-pi/pi-ai";
+import { isRedirectedOpenAIModel, withOpenAIVendorBaseUrl } from "@oh-my-pi/pi-ai/providers/openai-vendor-model";
 import { transcribeAudio } from "@oh-my-pi/pi-ai/transcription";
+import { vendorRequestFetch } from "@oh-my-pi/pi-catalog/compat/vendor-base-url";
 import type { Api, Model } from "@oh-my-pi/pi-catalog/types";
 import { AudioCapture } from "@oh-my-pi/pi-natives";
 import type { ModelBrowserRegistry } from "@oh-my-pi/pi-tui/overlays/model-browser";
@@ -354,6 +356,9 @@ export class STTController {
 		try {
 			let charge: SideCallCharge | undefined;
 			const language = cfgSttLanguage.get(this.#settings);
+			// The fetch the transport sends with when its caller gives none: a request `OPENAI_BASE_URL` redirects away
+			// from OpenAI trusts the `NODE_EXTRA_CA_CERTS` CA (`vendorRequestFetch`), as the transport's own does.
+			const send = vendorRequestFetch(undefined, isRedirectedOpenAIModel(withOpenAIVendorBaseUrl(model)));
 			const result = await transcribeAudio(
 				model,
 				{
@@ -368,10 +373,11 @@ export class STTController {
 					signal: abort.signal,
 					// The cap is read in the step that sends each POST, after every wait the request made (the
 					// credential lookup, a refresh after a 401, a hold a wrapper of this fetch adds); a session past
-					// it sends nothing (`CostCapError`).
+					// it sends nothing (`CostCapError`). The POST itself is the transport's own fetch: this one only
+					// adds the read, and never replaces how the request is sent.
 					fetch: (input, init) => {
 						charge = admitSideCall(this.#costGate, this.#ledger);
-						return fetch(input, init);
+						return send(input, init);
 					},
 				},
 			);
