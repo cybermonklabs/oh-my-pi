@@ -362,6 +362,64 @@ describe("the send point checks each request's ticket as the last step before it
 		});
 	});
 
+	// Row (a) for a model call of the main loop: the call was built from A's whole branch and admitted (its `model-call`
+	// ticket issued); a `/tree` whose install fails commits while it waits at `/pause`. Nothing of A's later turn
+	// leaves: the send point refuses the ticket, and the turn ends with the refusal's cause (a refused model call is not
+	// built again; the next prompt is). The next prompt sends the root branch the move landed on. The control sends
+	// A's whole branch, and its next prompt one request: the first reply opened an Anthropic thread, so that request
+	// carries only the new message.
+	it.each([false, true])("model-call: a /tree whose install fails at /pause (moved: %p)", async move => {
+		using tempDir = TempDir.createSync("@omp-send-point-main-pause-");
+		const previousNoTitle = Bun.env.PI_NO_TITLE;
+		// No title request beside the turn's: every Anthropic request the stub sees is the main loop's.
+		Bun.env.PI_NO_TITLE = "1";
+		try {
+			const reached = Promise.withResolvers<void>();
+			inPayloadHook(
+				context => marksIn(context.messages).includes(C_TEXT),
+				async () => {
+					agentPauseGate.pause();
+					reached.resolve();
+				},
+			);
+			const session = await openSession(tempDir);
+			const sent = stubAnthropic();
+			const turn = outcomeOf(session.prompt(`${C_TEXT} next step`));
+			await Promise.race([reached.promise, turn]);
+			const sentBefore = sent.length;
+			const moved = move ? await moveToRootBranch(session, true) : undefined;
+			agentPauseGate.resume();
+			const outcome = await bounded(turn, 15_000);
+			const last = session.messages.at(-1);
+			const cause = last?.role === "assistant" && last.stopReason === "error" ? last.errorMessage : outcome;
+			const sentByFirst = [...sent];
+			const next = await bounded(outcomeOf(session.prompt("Then the release notes")), 15_000);
+
+			expect({
+				sentBefore,
+				moved,
+				cause,
+				sentByFirst,
+				next: next.slice(0, 4),
+				sentByNext: sent.length - sentByFirst.length,
+			}).toEqual({
+				sentBefore: 0,
+				moved: move ? MOVED : undefined,
+				cause: move
+					? expect.stringContaining("a session transition committed after the request was built")
+					: expect.stringMatching(/^ran:/),
+				sentByFirst: move ? [] : [[A_ROOT, A_LATER, C_TEXT]],
+				next: "ran:",
+				sentByNext: 1,
+			});
+			if (move) expect(sent).toEqual([[A_ROOT]]);
+		} finally {
+			agentPauseGate.resume();
+			if (previousNoTitle === undefined) delete Bun.env.PI_NO_TITLE;
+			else Bun.env.PI_NO_TITLE = previousNoTitle;
+		}
+	});
+
 	// Row (h): a model call of the main loop refused at the send point (here the session moved to another branch while
 	// the call sat in the Anthropic payload hook) ends the turn with the refusal as its error, cause included. Nothing
 	// of it is sent, and the next prompt sends.
