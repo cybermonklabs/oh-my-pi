@@ -226,13 +226,8 @@ export function sendLostOwnerReportNotice(
 	options: { resultGone?: boolean; noticeFate?: (reached: boolean) => void } = {},
 ): void {
 	queueMicrotask(() => {
-		void deliverLostOwnerReportNotice(
-			agentId,
-			ownerId,
-			jobId,
-			conversation,
-			options.resultGone === true,
-			() => options.noticeFate?.(false),
+		void deliverLostOwnerReportNotice(agentId, ownerId, jobId, conversation, options.resultGone === true, () =>
+			options.noticeFate?.(false),
 		).then(reached => options.noticeFate?.(reached));
 	});
 }
