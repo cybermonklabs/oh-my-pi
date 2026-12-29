@@ -51,7 +51,13 @@ export type AgentRegistryProtocol = {
 	staleAcceptedRuns: RpcMethod<[], AgentRef[]>;
 	setActivity: RpcMethod<[id: string, activity: string, expected?: AgentRefExpectation], void>;
 	attachSession: RpcMethod<
-		[id: string, session: AgentSessionHandle, sessionFile?: string | null, expected?: AgentRefExpectation],
+		[
+			id: string,
+			session: AgentSessionHandle,
+			sessionFile?: string | null,
+			expected?: AgentRefExpectation,
+			requireDetached?: boolean,
+		],
 		boolean
 	>;
 	detachSession: RpcMethod<[id: string, expected?: AgentRefExpectation], boolean>;

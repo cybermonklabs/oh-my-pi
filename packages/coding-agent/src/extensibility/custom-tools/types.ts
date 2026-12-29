@@ -81,9 +81,9 @@ export interface CustomToolAPI {
 	/** Push a preview action that can later be resolved with the hidden resolve tool */
 	pushPendingAction(action: CustomToolPendingAction): void;
 	/**
-	 * The loading session's `local://` mapping. Resolve `local://` with it (`{ localProtocolOptions }` as resolution
-	 * context) rather than the process-global mapping, which names the newest live session and, while this session
-	 * is still starting, another session's. Absent when the loader was given no session.
+	 * The loading session's `local://` mapping, when it has one. Resolve `local://` with it (`{ localProtocolOptions }`
+	 * as resolution context) rather than the process default, which can be absent or supplied by another session;
+	 * subagents and helper sessions never install it. Absent when the loader was given no session.
 	 */
 	localProtocolOptions?: LocalProtocolOptions;
 	/** The loading session's MCP manager, for the same reason; absent without MCP or without a session. */

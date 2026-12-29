@@ -447,10 +447,12 @@ export class LocalProtocolHandler implements ProtocolHandler {
 
 	/**
 	 * Install a process-global override that wins over the AgentRegistry-based
-	 * derivation. A top-level SDK consumer's `localProtocolOptions` on
-	 * `createAgentSession` is installed through the session's process-snapshot
-	 * hold, from the moment it holds its agent id until it ends; subagents keep
-	 * their inherited mapping session-bound.
+	 * derivation. For a top-level session that binds process state, an SDK
+	 * consumer's `localProtocolOptions` on `createAgentSession` goes into the
+	 * session's process-snapshot hold, from before its custom tools load until
+	 * it ends; the override comes from the newest outstanding hold that supplies
+	 * a mapping, so a session can keep its hold while another hold supplies it.
+	 * Subagents keep their inherited mapping session-bound.
 	 */
 	static setOverride(value: LocalProtocolOptions | undefined): void {
 		LocalProtocolHandler.#override = value;

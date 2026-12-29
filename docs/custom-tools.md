@@ -135,7 +135,7 @@ From `types.ts` and `loader.ts`:
 - `typebox`: compatibility shim for legacy TypeBox-style schemas
 - `pi`: injected `@oh-my-pi/pi-coding-agent` exports
 - `pushPendingAction(action)`: stage a preview action that is finalized by running the `resolve` or `reject` command with a plain-text reason
-- `localProtocolOptions`: the loading session's `local://` mapping. A factory that reads `local://` passes it as resolution context (`{ localProtocolOptions }`): the process-global mapping names the newest live session, which while this session starts is another one
+- `localProtocolOptions`: the loading session's `local://` mapping, when it has one. A factory that reads `local://` passes it as resolution context (`{ localProtocolOptions }`): the process default can be absent or supplied by another session, and subagents and helper sessions never install it
 - `mcpManager`: the loading session's MCP manager, for the same reason; absent when the session has no MCP
 
 The loader starts with a no-op UI context and `hasUI: false`. Library hosts can
