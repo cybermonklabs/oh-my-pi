@@ -21,10 +21,10 @@ import {
 	rewriteCompaction,
 	withoutResumeRecords,
 } from "./resume-tail-fixture";
-import { readFromCutInThisFile } from "../helpers/read-from-cut";
+import { countSuffixReads, readFromCutInThisCase } from "../helpers/read-from-cut";
 
-// These tests exercise opens that read a session from its newest compaction's cut, off in production (INFRA-9191).
-readFromCutInThisFile();
+// Cases here that open a session from its newest compaction's cut, the open INFRA-9191 turned off in production, turn
+// it on for themselves (`using _cut = readFromCutInThisCase();`). A case without that line runs as production does.
 
 const CASES = [
 	"pre-cut patch",
@@ -51,6 +51,13 @@ describe("invalidated resume state through the real SDK", () => {
 		it(
 			name,
 			async () => {
+				// The subject is the read from the cut and what each invalidation makes it do: the masked store keeps
+				// the session partial, and after every other invalidation the bounded read declines (a pre-cut patch
+				// or prune the record no longer describes) or its record is refused at admission, so complete history
+				// is loaded before the readers and the first request answer (INFRA-9191 review). Each case compares
+				// that open with a full open of the file without records.
+				using _cut = readFromCutInThisCase();
+				using suffix = countSuffixReads();
 				using dir = TempDir.createSync("@omp-resume-invalid-");
 				registerFoldedCards();
 				const undo = deterministic();
@@ -94,6 +101,7 @@ describe("invalidated resume state through the real SDK", () => {
 				const bytes = await Bun.file(fixture.file).bytes();
 				const answers: string[] = [];
 				const requests: string[] = [];
+				const suffixReads: number[] = [];
 				for (const storage of [new FileSessionStorage(), new FullReadStorage()]) {
 					await Bun.write(fixture.file, storage instanceof FullReadStorage ? withoutResumeRecords(bytes) : bytes);
 					const reset = deterministic(REOPEN_IDS);
@@ -103,8 +111,19 @@ describe("invalidated resume state through the real SDK", () => {
 						"retry.enabled": false,
 						"secrets.maskSessionStore": reason === "store mask",
 					});
+					const before = suffix.count;
 					const opened = await openAgentSession(fixture.file, dir.path(), storage, { settings });
+					suffixReads.push(suffix.count - before);
 					try {
+						// How the open itself read, apart from any history admitted after it: a pre-cut patch or prune
+						// makes the bounded read decline, so that open reads the session whole; after every other
+						// invalidation the open reads from the cut and its record is refused at admission (or, with the
+						// store mask, kept). The reference storage cannot read from an offset.
+						expect(opened.path).toBe(
+							storage instanceof FullReadStorage || reason === "pre-cut patch" || reason === "pre-cut prune"
+								? "full"
+								: "partial",
+						);
 						expect(opened.manager.isHistoryLoaded()).toBe(
 							reason !== "store mask" || storage instanceof FullReadStorage,
 						);
@@ -143,6 +162,10 @@ describe("invalidated resume state through the real SDK", () => {
 				}
 				expect(answers[0]).toBe(answers[1]);
 				expect(requests[0]).toBe(requests[1]);
+				// The arm that may read from the cut read windows back from the end, whether it then stayed bounded or
+				// read the session whole; the reference arm, whose storage cannot read from an offset, read none.
+				expect(suffixReads[0]).toBeGreaterThan(0);
+				expect(suffixReads[1]).toBe(0);
 			},
 			120_000,
 		);

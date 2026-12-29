@@ -384,7 +384,14 @@ async function runMemoryStartup(options: MemoryStartupOptions): Promise<void> {
 	);
 	if (!isMemoryStartupActive(options)) return;
 	if (memoryConversationStarted(options.session)) return;
-	await options.session.refreshBaseSystemPrompt?.();
+	// The rebuild renders asynchronously, so the conversation can start while it runs: `commitIf` reads the two
+	// checks above again, right before the commit. A commit after the session's first request went out would
+	// replace the base prompt that request was built from, so the branch's newest reply records a digest the
+	// session no longer holds; every later request then counts the prompt cache entry as unreadable, and the
+	// first settings change held on the bound prompt goes out at once instead of waiting for its deadline.
+	await options.session.refreshBaseSystemPrompt?.(
+		() => isMemoryStartupActive(options) && !memoryConversationStarted(options.session),
+	);
 }
 
 async function runPhase1(options: MemoryStartupOptions): Promise<void> {

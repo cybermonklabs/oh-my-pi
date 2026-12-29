@@ -23,6 +23,9 @@ import { ModelRegistry, type ProviderConfigInput } from "@oh-my-pi/pi-coding-age
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { logger, removeSyncWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
 
+// The transports retry a 5xx with backoff past a test's deadline; a 400 ends the request at once.
+const refusedStatus = 400;
+
 describe("ModelRegistry runtime provider registration", () => {
 	let tempDir: string;
 	let modelsJsonPath: string;
@@ -229,7 +232,7 @@ describe("ModelRegistry runtime provider registration", () => {
 		const urls: string[] = [];
 		const fetch = (async (input: string | URL | Request) => {
 			urls.push(input instanceof Request ? input.url : String(input));
-			return new Response("{}", { status: 599 });
+			return new Response("{}", { status: refusedStatus });
 		}) as typeof globalThis.fetch;
 		const rootless = row("blank-url-model");
 		if (!rootless) throw new Error("expected the rootless row to be offered");
@@ -277,7 +280,7 @@ describe("ModelRegistry runtime provider registration", () => {
 				const urls: string[] = [];
 				const fetch = (async (input: string | URL | Request) => {
 					urls.push(input instanceof Request ? input.url : String(input));
-					return new Response("{}", { status: 599 });
+					return new Response("{}", { status: refusedStatus });
 				}) as typeof globalThis.fetch;
 				if (model) {
 					await stream(
@@ -339,7 +342,7 @@ describe("ModelRegistry runtime provider registration", () => {
 		const urls: string[] = [];
 		const fetch = (async (input: string | URL | Request) => {
 			urls.push(input instanceof Request ? input.url : String(input));
-			return new Response("{}", { status: 599 });
+			return new Response("{}", { status: refusedStatus });
 		}) as typeof globalThis.fetch;
 		if (model) {
 			await stream(
@@ -379,7 +382,7 @@ describe("ModelRegistry runtime provider registration", () => {
 				const urls: string[] = [];
 				const fetch = (async (input: string | URL | Request) => {
 					urls.push(input instanceof Request ? input.url : String(input));
-					return new Response("{}", { status: 599 });
+					return new Response("{}", { status: refusedStatus });
 				}) as typeof globalThis.fetch;
 				await stream(
 					model,
@@ -481,7 +484,7 @@ describe("ModelRegistry runtime provider registration", () => {
 			const urls: string[] = [];
 			const fetch = (async (input: string | URL | Request) => {
 				urls.push(input instanceof Request ? input.url : String(input));
-				return new Response("{}", { status: 599 });
+				return new Response("{}", { status: refusedStatus });
 			}) as typeof globalThis.fetch;
 			if (model) {
 				await stream(
@@ -524,7 +527,7 @@ describe("ModelRegistry runtime provider registration", () => {
 			const urls: string[] = [];
 			const fetch = (async (input: string | URL | Request) => {
 				urls.push(input instanceof Request ? input.url : String(input));
-				return new Response("{}", { status: 599 });
+				return new Response("{}", { status: refusedStatus });
 			}) as typeof globalThis.fetch;
 			const options = { apiKey: "probe-key", fetch, region: "us-east-1", maxRetries: 0 };
 			await stream(model, { messages: [{ role: "user", content: "hi", timestamp: 0 }] }, options).result();

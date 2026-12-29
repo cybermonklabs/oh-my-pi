@@ -11,10 +11,7 @@ import { decodeReducerState } from "@oh-my-pi/pi-coding-agent/session/session-re
 import { FileSessionStorage, MemorySessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { generateSession } from "./resume-tail-fixture";
-import { readFromCutInThisFile } from "../helpers/read-from-cut";
-
-// These tests exercise opens that read a session from its newest compaction's cut, off in production (INFRA-9191).
-readFromCutInThisFile();
+import { readFromCutInThisCase } from "../helpers/read-from-cut";
 
 const cleanups: Array<() => Promise<void> | void> = [];
 
@@ -125,13 +122,16 @@ test("a session's transcript build reads the branch memo instead of walking the 
 });
 
 test("a session read from its newest compaction on meets its fence at the first loaded entry without walking the branch", async () => {
-	const dir = TempDir.createSync("@omp-held-branch-");
-	cleanups.push(() => dir.removeSync());
+	using _cut = readFromCutInThisCase();
+	using dir = TempDir.createSync("@omp-held-branch-");
 	const generated = await generateSession(dir.path(), 1024 * 1024, { lastBefore: 300 * 1024 });
 	const manager = await SessionManager.open(generated.file, dir.path(), new FileSessionStorage(), {
 		suppressBreadcrumb: true,
 	});
-	cleanups.push(() => manager.close());
+	// Close the session here, not in afterEach: afterEach runs after `_cut` has put the switch back, and the
+	// helper's contract is that the session closes while the switch is still on.
+	await using sessionCleanup = new AsyncDisposableStack();
+	sessionCleanup.defer(() => manager.close());
 	expect(manager.isHistoryLoaded()).toBe(false);
 	const loaded = manager.getLoadedBranch();
 	expect(loaded.length).toBeGreaterThan(20);
@@ -280,12 +280,15 @@ test("a session clone's transcript follows the links a failed batch's rollback r
 });
 
 test("a fenced session whose leaf has an empty id reads its loaded branch as the walk from that leaf does", async () => {
+	using _cut = readFromCutInThisCase();
 	using dir = TempDir.createSync("@omp-held-branch-empty-leaf-");
 	const fixture = await generateSession(dir.path(), 1024 * 1024, { lastBefore: 300 * 1024 });
 	const manager = await SessionManager.open(fixture.file, dir.path(), new FileSessionStorage(), {
 		suppressBreadcrumb: true,
 	});
-	cleanups.push(() => manager.close());
+	// Close the session here, not in afterEach, for the same reason as the case above.
+	await using sessionCleanup = new AsyncDisposableStack();
+	sessionCleanup.defer(() => manager.close());
 	expect(manager.isHistoryLoaded()).toBe(false);
 	expect(() => manager.getBranch()).toThrow(SessionHistoryNotLoadedError);
 	const before = manager.getLoadedBranch().map(entry => entry.id);

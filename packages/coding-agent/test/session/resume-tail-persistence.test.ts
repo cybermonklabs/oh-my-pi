@@ -14,10 +14,10 @@ import {
 	user,
 	withoutResumeRecords,
 } from "./resume-tail-fixture";
-import { readFromCutInThisFile } from "../helpers/read-from-cut";
+import { readFromCutInThisCase } from "../helpers/read-from-cut";
 
-// These tests exercise opens that read a session from its newest compaction's cut, off in production (INFRA-9191).
-readFromCutInThisFile();
+// Cases here that open a session from its newest compaction's cut, the open INFRA-9191 turned off in production, turn
+// it on for themselves (`using _cut = readFromCutInThisCase();`). A case without that line runs as production does.
 
 describe("message persistence after a partial resume", () => {
 	afterEach(() => vi.restoreAllMocks());
@@ -26,6 +26,7 @@ describe("message persistence after a partial resume", () => {
 	// coarse clock) loads the whole session before the first provider request, though no stored message has its
 	// content; or an exact older duplicate is appended a second time.
 	it("persists a same-millisecond prompt without older history and refuses an exact older duplicate", async () => {
+		using _cut = readFromCutInThisCase();
 		using dir = TempDir.createSync("@omp-resume-persistence-");
 		// Each release is registered as its resource is taken and runs newest first on every exit: the writer closes
 		// before the fixed ids and clock are restored, and both before the directory is removed.

@@ -4,8 +4,9 @@
  * resumed process installs its Hindsight state after its own startup build and loads the bank's mental models in the
  * background; the load rebuilds the system prompt when it finishes. That rebuild renders the startup build with the
  * mental models the stored prompt carries already: it must not send the held change in place of the stored prompt.
- * Partial and full opens must also match hook-visible prompts, contexts and provider requests when the load finishes
- * before prompt restoration, with warm or expired cache entries.
+ * An open of the file as it stands, with the stored resume records of its compactions, and an open of the same file
+ * without them must also match hook-visible prompts, contexts and provider requests when the load finishes before
+ * prompt restoration, with warm or expired cache entries.
  */
 import { afterEach, describe, expect, it, setSystemTime, vi } from "bun:test";
 import { requestBodyText } from "@oh-my-pi/pi-ai/utils/request-body";
@@ -40,10 +41,6 @@ import {
 	user,
 	withoutResumeRecords,
 } from "./session/resume-tail-fixture";
-import { readFromCutInThisFile } from "./helpers/read-from-cut";
-
-// These tests exercise opens that read a session from its newest compaction's cut, off in production (INFRA-9191).
-readFromCutInThisFile();
 
 /** The Hindsight server the settings name; the `fetch` spy answers it, so no request leaves the process. */
 const HINDSIGHT_URL = "http://127.0.0.1:1";
@@ -224,7 +221,7 @@ describe("a held settings change across a restart, under Hindsight with mental m
 				async (session, settings, overlay) => {
 					await session.prompt("first");
 					stored = { digest: systemPromptDigest(session.baseSystemPrompt), blocks: [...session.baseSystemPrompt] };
-					// Exceed the actual partial-open threshold, leaving S outside the kept context.
+					// Leave S before the compaction's cut and outside the kept context.
 					const body = "x".repeat(4096);
 					for (let index = 0; index < 160; index++) {
 						manager.appendMessage(user(`old question ${index} ${body}`));
@@ -267,26 +264,32 @@ describe("a held settings change across a restart, under Hindsight with mental m
 	}
 
 	for (const cache of ["warm", "expired"] as const) {
-		it(`matches full-open hooks and cached requests after a pre-apply mental-model load (${cache} cache)`, async () => {
-			using dir = TempDir.createSync(`@pi-settings-hold-partial-mental-models-${cache}-`);
+		/**
+		 * The mental-model load finishes before prompt restoration. Every open reads the whole session (INFRA-9191),
+		 * so the resume records the compactions of this file carry must change nothing: the run on the file as it
+		 * stands and the run on the same file with those records stripped must match.
+		 */
+		it(`matches hooks and cached requests with and without the resume records (${cache} cache)`, async () => {
+			using dir = TempDir.createSync(`@pi-settings-hold-records-mental-models-${cache}-`);
 			await Bun.write(dir.join("models.yml"), gatewayModelsYml());
 			const seed = await seedCompactedHeldPrompt(dir);
 			const outcomes: { starts: PromptObservations["starts"]; contexts: string[]; requests: string[] }[] = [];
-			for (const full of [true, false]) {
+			for (const records of [false, true]) {
 				const reset = deterministic(REOPEN_IDS);
 				try {
 					if (cache === "expired") setSystemTime(new Date(FIXED_NOW + 60 * 60_000 + 1));
-					await Bun.write(seed.file, full ? withoutResumeRecords(seed.bytes) : seed.bytes);
+					await Bun.write(seed.file, records ? seed.bytes : withoutResumeRecords(seed.bytes));
 					const storage = new FileSessionStorage();
 					const manager = await SessionManager.open(seed.file, dir.path(), storage, { suppressBreadcrumb: true });
-					expect(manager.isHistoryLoaded()).toBe(full);
+					// Production reads the whole transcript either way: no record chooses where the open starts reading,
+					// though the reducers may still fold from a state a record saved (SessionManager.readReducer).
+					expect(manager.isHistoryLoaded()).toBe(true);
 					const line = manager.readReducer(promptRecordsReducer, { record: seed.digest }).storedPromptRecord?.line;
 					if (!line) throw new Error("Expected S's pre-cut physical prompt range");
 					const ranges = vi.spyOn(storage, "readBytesRange");
 					const chunks = vi.spyOn(storage, "readChunks");
 					const whole = vi.spyOn(storage, "readText");
 					const loads = vi.spyOn(manager, "loadHistory");
-					const expectedRanges = !full && cache === "warm" ? [line] : [];
 					let initialBase: string[] | undefined;
 					const observations: PromptObservations = { starts: [], contexts: [], cacheKey: () => undefined };
 					const resumed = await runProcess(
@@ -308,7 +311,8 @@ describe("a held settings change across a restart, under Hindsight with mental m
 							expect(loads).not.toHaveBeenCalled();
 							if (cache === "warm") expect(session.baseSystemPrompt).toEqual(constructedBase);
 							await session.prompt("first resumed request");
-							expect(ranges.mock.calls.map(([, start, bytes]) => ({ start, bytes }))).toEqual(expectedRanges);
+							// The open holds S's entry already: no reader goes back to its line in the file.
+							expect(ranges.mock.calls.map(([, start, bytes]) => ({ start, bytes }))).toEqual([]);
 							if (cache === "warm") {
 								expect(session.baseSystemPrompt).toEqual(seed.blocks);
 								expect(session.agent.promptCacheKey).toBe(seed.cacheKey);
@@ -322,11 +326,11 @@ describe("a held settings change across a restart, under Hindsight with mental m
 							expect(session.baseSystemPrompt.join("\n")).toContain(MENTAL_MODEL);
 							expect(session.agent.promptCacheKey).toBeUndefined();
 							await session.applyPendingPrompt("stored prompt later boundary");
-							expect(ranges.mock.calls.map(([, start, bytes]) => ({ start, bytes }))).toEqual(expectedRanges);
+							expect(ranges.mock.calls.map(([, start, bytes]) => ({ start, bytes }))).toEqual([]);
 							expect(chunks).not.toHaveBeenCalled();
 							expect(whole).not.toHaveBeenCalled();
 							expect(loads).not.toHaveBeenCalled();
-							expect(manager.isHistoryLoaded()).toBe(full);
+							expect(manager.isHistoryLoaded()).toBe(true);
 						},
 						{
 							sessionManager: manager,
@@ -339,7 +343,7 @@ describe("a held settings change across a restart, under Hindsight with mental m
 							replyBase: 1000,
 							constructed: session => {
 								initialBase = [...session.baseSystemPrompt];
-								if (full && cache === "warm") expect(initialBase).toEqual(seed.blocks);
+								if (cache === "warm") expect(initialBase).toEqual(seed.blocks);
 								else expect(initialBase.join("\n")).not.toContain(MENTAL_MODEL);
 								const hookManager = session.extensionRunner?.createContext().sessionManager;
 								if (!hookManager) throw new Error("Expected the real prompt observer extension");
@@ -374,7 +378,8 @@ describe("a held settings change across a restart, under Hindsight with mental m
 					reset();
 				}
 			}
-			// Complete hook-visible prompts/contexts and complete first-and-later wire requests, not selected snippets.
+			// The run without the stored resume records and the run with them: complete hook-visible
+			// prompts/contexts and complete first-and-later wire requests, not selected snippets.
 			expect(outcomes[1]).toEqual(outcomes[0]);
 		}, 120_000);
 	}

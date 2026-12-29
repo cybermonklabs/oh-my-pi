@@ -741,8 +741,25 @@ async function storedBranchFor(
 	return leafId === null ? [] : sessionManager.getBranch(leafId);
 }
 
-/** How a retry saga's pending error entries are annotated when it closes. */
-type RetryErrorCompletion = { status: "recovered"; supersedingMessage: AssistantMessage } | { status: "superseded" };
+/**
+ * How a retry saga's pending error entries are annotated when it closes. A recovered saga closes on a successful
+ * reply, which writes in the same record the `continued` marks of the kept turns it continued from.
+ */
+type RetryErrorCompletion =
+	| { status: "recovered"; supersedingMessage: AssistantMessage; continuedFrom: readonly AssistantMessage[] }
+	| { status: "superseded" };
+
+/**
+ * An assistant reply's end as {@link TurnRecovery.noteReplyEnded} took it, as its `message_end` arrived and before
+ * anything the session awaits for that event: what its settle ({@link TurnRecovery.onAssistantSettledSuccessfully})
+ * reads, however late that settle runs.
+ */
+export interface ReplyEnd {
+	/** The reply's place in the order replies ended. */
+	readonly order: number;
+	/** The failed turns kept in context when the reply ended: the turns a successful reply continued from. */
+	readonly continuedFrom: readonly AssistantMessage[];
+}
 
 /** The `auto_retry_end` a closing retry saga publishes; its `retryErrors` come from the close itself. */
 type RetrySagaEnd = Omit<Extract<AgentSessionEvent, { type: "auto_retry_end" }>, "type" | "retryErrors">;
@@ -843,6 +860,15 @@ export class TurnRecovery {
 	 */
 	#retryCancelStopsTurn = false;
 	#retryAttempt = 0;
+	/**
+	 * How many assistant replies the session saw end ({@link noteReplyEnded}), and how many had ended when the
+	 * retry saga's latest attempt began. A reply's settle work ({@link onAssistantSettledSuccessfully}) runs after
+	 * its `message_end` notifications and its write, which the agent loop does not wait for, so a reply that asked
+	 * for a tool can settle after the run ran the tool, met a failure and began an attempt. Only a reply that ended
+	 * after that attempt began answers it.
+	 */
+	#repliesEnded = 0;
+	#repliesEndedAtAttempt = 0;
 	/**
 	 * The retry saga continues an answer a rate limit cut off after its text
 	 * rendered ({@link RetryPolicyOptions.continueCommittedText}), so a rate
@@ -945,9 +971,10 @@ export class TurnRecovery {
 	/**
 	 * Failed turns kept in context to be continued from: by a retry
 	 * (`preserveFailedTurn`), or by a stream-stall or malformed-call
-	 * continuation outside any retry. The next successful settle marks
-	 * `continued` those the live context still holds and forgets the rest; a
-	 * new prompt forgets them all.
+	 * continuation outside any retry. A reply takes those kept when it ends
+	 * ({@link noteReplyEnded}); its successful settle marks `continued` the ones
+	 * the live context still holds and forgets them. A new prompt forgets them
+	 * all, which leaves a reply that already ended its own selection.
 	 */
 	#keptTurns: AssistantMessage[] = [];
 	#usageLimitOutcomes = new WeakMap<AssistantMessage, Promise<UsageLimitOutcome>>();
@@ -1175,13 +1202,23 @@ export class TurnRecovery {
 	}
 
 	/**
+	 * Takes the end of an assistant reply ({@link ReplyEnd}) for {@link onAssistantSettledSuccessfully}: its place
+	 * in the order replies ended, and the kept turns it continued from. The session calls this as the reply's
+	 * `message_end` arrives, before anything it awaits for that event, so a later failure, a new prompt or a turn kept
+	 * meanwhile changes neither.
+	 */
+	noteReplyEnded(): ReplyEnd {
+		return { order: ++this.#repliesEnded, continuedFrom: [...this.#keptTurns] };
+	}
+
+	/**
 	 * Records which model produced this turn, re-arms the one-shot Responses
 	 * request-body-timeout recovery, marks an active fallback as having served,
 	 * marks `continued` the kept turns this turn continued from, and closes a
 	 * successful retry saga, annotating recovered persisted errors in the same
-	 * write.
+	 * write. `ended` is the reply's end as {@link noteReplyEnded} took it.
 	 */
-	async onAssistantSettledSuccessfully(message: AssistantMessage): Promise<void> {
+	async onAssistantSettledSuccessfully(message: AssistantMessage, ended: ReplyEnd): Promise<void> {
 		if (!assistantTurnProducedOutput(message)) {
 			return;
 		}
@@ -1224,12 +1261,21 @@ export class TurnRecovery {
 			});
 		}
 		if (this.#retryAttempt === 0) {
-			await this.#writeRecoveryStamps(await this.#continuedStamps());
+			await this.#writeRecoveryStamps(await this.#continuedStamps(ended.continuedFrom));
+			return;
+		}
+		// A reply that ended before the saga's latest attempt began is not that attempt's answer: its notifications
+		// or its write held its settle while the run went on to the failure the attempt retries. Closing the saga here
+		// would leave the attempt's scheduled retry no saga to run for, and the prompt would end on the failure. The
+		// saga stays open for the attempt's own answer. The turns this reply continued from are marked now: an end of
+		// the saga that fails writes no mark, and a reopened session would leave them out of the model's context.
+		if (ended.order <= this.#repliesEndedAtAttempt) {
+			await this.#writeRecoveryStamps(await this.#continuedStamps(ended.continuedFrom));
 			return;
 		}
 		await this.#closeRetrySaga(
 			{ success: true, attempt: this.#retryAttempt },
-			{ retryErrors: { status: "recovered", supersedingMessage: message } },
+			{ retryErrors: { status: "recovered", supersedingMessage: message, continuedFrom: ended.continuedFrom } },
 		);
 	}
 
@@ -1878,7 +1924,7 @@ export class TurnRecovery {
 		pendingRetryErrors: readonly PendingRetryError[],
 		completion: RetryErrorCompletion,
 	): Promise<RetryErrorUpdate[]> {
-		const stamps = completion.status === "recovered" ? await this.#continuedStamps() : [];
+		const stamps = completion.status === "recovered" ? await this.#continuedStamps(completion.continuedFrom) : [];
 		// Each pending entry was found when its turn failed. A compaction this saga appended since can leave it before
 		// the newest cut: the whole branch is read for it then, as a full open reads it.
 		const branch = await storedBranchFor(this.#host.sessionManager, newest =>
@@ -1934,21 +1980,27 @@ export class TurnRecovery {
 
 	/** Remembers `message`, a failed turn kept in context, until a successful turn continues from it. */
 	#keepTurn(message: AssistantMessage): void {
-		if (!this.#keptTurns.includes(message)) this.#keptTurns.push(message);
+		if (this.#keptTurns.includes(message)) return;
+		this.#keptTurns.push(message);
 	}
 
 	/**
-	 * The `continued` stamps for the kept turns a successful turn continued
-	 * from: each one the live context still holds (matched by persistence key)
-	 * and the current branch records. Forgets every kept turn: one the live
-	 * context dropped (a compaction, a switch across a compaction boundary, a
-	 * prune) stays unmarked, as the context rebuilt from the session leaves it
-	 * out too.
+	 * The `continued` stamps for `continuedFrom`, the kept turns a successful
+	 * reply continued from. This is the only place that writes the mark, and
+	 * `continuedFrom` is always the copy that reply's `message_end` took
+	 * ({@link ReplyEnd.continuedFrom}), never `#keptTurns` as it stands when the
+	 * settle runs: a later failure, a turn kept later or a new prompt's reset
+	 * changes that list, not the copy. Of the selected turns, each one the live
+	 * context still holds (matched by persistence key) and the current branch
+	 * records is marked; one the live context dropped since (a compaction, a
+	 * switch across a compaction boundary, a prune) stays unmarked, as the
+	 * context rebuilt from the session leaves it out too. The selected turns are
+	 * then forgotten; a turn kept after the reply ended stays for the reply that
+	 * continues from it.
 	 */
-	async #continuedStamps(): Promise<RecoveryStamp[]> {
-		if (this.#keptTurns.length === 0) return [];
-		const turns = this.#keptTurns;
-		this.#keptTurns = [];
+	async #continuedStamps(continuedFrom: readonly AssistantMessage[]): Promise<RecoveryStamp[]> {
+		if (continuedFrom.length === 0) return [];
+		this.#keptTurns = this.#keptTurns.filter(turn => !continuedFrom.includes(turn));
 		const liveKeys = new Set<string>();
 		for (const message of this.#host.agent.state.messages) {
 			if (message.role !== "assistant") continue;
@@ -1956,7 +2008,7 @@ export class TurnRecovery {
 			if (key) liveKeys.add(key);
 		}
 		const held: { turn: AssistantMessage; persistenceKey: string }[] = [];
-		for (const turn of turns) {
+		for (const turn of continuedFrom) {
 			const persistenceKey = sessionMessagePersistenceKey(turn);
 			if (persistenceKey === undefined || !liveKeys.has(persistenceKey)) continue;
 			await this.#host.waitForSessionMessagePersistence(turn);
@@ -4134,6 +4186,8 @@ export class TurnRecovery {
 			this.#refusalRetries.clear();
 		}
 		this.#retryAttempt++;
+		// A reply that ended before this point settles as an older one (onAssistantSettledSuccessfully).
+		this.#repliesEndedAtAttempt = this.#repliesEnded;
 		if (this.#retryAttempt === 1) this.#usageLimitFailedCredentialIds.clear();
 		if (!this.#retryResolve) {
 			const { promise, resolve } = Promise.withResolvers<void>();

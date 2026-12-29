@@ -1,10 +1,15 @@
 /**
- * `SessionManager.getBranchFromCut()` of a session read from its newest compaction on, whose older entries are not
- * loaded, is the manager's memo, as `getBranchView()` is: the same array while the branch, the cut, the compactions
- * the cut comes from and the entry bodies do not change, grown at its end by an entry appended to the leaf, and a new
- * array once any of them changes. The caches that hold that array by identity (`AppendOnlySystemPrompt`,
- * `AppendOnlyResponses`, `SessionMaintenance`'s archive lookup) then keep what they read across requests instead of
- * reading the whole part from the cut again on each call, and still read what a turn between the requests adds.
+ * `SessionManager.getBranchFromCut()` is the manager's memo, as `getBranchView()` is: the same array while the
+ * branch, the cut, the compactions the cut comes from and the entry bodies do not change, grown at its end by an
+ * entry appended to the leaf, and a new array once any of them changes. The caches that hold that array by identity
+ * (`AppendOnlySystemPrompt`, `AppendOnlyResponses`, `SessionMaintenance`'s archive lookup) then keep what they read
+ * across requests instead of reading the whole part from the cut again on each call, and still read what a turn
+ * between the requests adds.
+ *
+ * Every open reads the whole session (INFRA-9191), so these run on a session whose history is loaded and whose cut
+ * is a compaction inside it. The two cases whose subject is the partial read itself — the archive miss of a session
+ * whose older entries are not loaded, and the array the load of those entries replaces — pin that open per case
+ * (`readFromCutInThisCase`).
  */
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
@@ -38,10 +43,7 @@ import {
 	OPENAI_NATIVE_COMPACTION,
 	user,
 } from "../session/resume-tail-fixture";
-import { readFromCutInThisFile } from "../helpers/read-from-cut";
-
-// These tests exercise opens that read a session from its newest compaction's cut, off in production (INFRA-9191).
-readFromCutInThisFile();
+import { readFromCutInThisCase } from "../helpers/read-from-cut";
 
 const KiB = 1024;
 const MiB = 1024 * KiB;
@@ -92,6 +94,8 @@ function archivedTurns(): Message[] {
 interface FromCutSession {
 	manager: SessionManager;
 	generated: GeneratedSession;
+	/** Whether the open read the entries before the cut: true unless the case pinned the open to the cut. */
+	historyLoaded: boolean;
 }
 
 /**
@@ -118,7 +122,7 @@ function weakFromCut(manager: SessionManager): WeakRef<object> {
 	return new WeakRef(manager.getBranchFromCut());
 }
 
-describe("getBranchFromCut() of a session read from its newest compaction on", () => {
+describe("getBranchFromCut() as the manager's memo", () => {
 	const cleanups: Array<() => Promise<void> | void> = [];
 	const originalAgentDir = getAgentDir();
 	let agentDir: TempDir;
@@ -169,19 +173,22 @@ describe("getBranchFromCut() of a session read from its newest compaction on", (
 	}
 
 	/**
-	 * A generated session opened from its newest compaction on, or `whole` (storage that cannot read from an offset
-	 * reads every session whole, its history loaded).
+	 * A generated session with one compaction about 300 KB before its end, so the branch from the cut on is a part of
+	 * the branch. The open reads it whole, as every open does (INFRA-9191), unless the case pinned the open to the cut
+	 * (`readFromCutInThisCase`) and the storage can read from an offset. `whole` asks for a storage that cannot read
+	 * from an offset, which reads every session whole however the switch stands.
 	 */
 	async function openFromCut(whole = false): Promise<FromCutSession> {
 		const dir = TempDir.createSync("@omp-branch-from-cut-");
 		cleanups.push(() => dir.removeSync());
-		// One compaction about 300 KB before the end that keeps the last 100 KB: a resume reads from its cut on.
+		// One compaction about 300 KB before the end that keeps the last 100 KB: the cut sits inside the branch.
 		const generated = await generateSession(dir.path(), 1.5 * MiB, { lastBefore: 300 * KiB });
 		const storage = whole ? new FullReadStorage() : new FileSessionStorage();
 		const manager = await SessionManager.open(generated.file, dir.path(), storage, { suppressBreadcrumb: true });
 		cleanups.push(() => manager.close());
-		expect(manager.isHistoryLoaded()).toBe(whole);
-		return { manager, generated };
+		const historyLoaded = whole || !SessionManager.readFromCut;
+		expect(manager.isHistoryLoaded()).toBe(historyLoaded);
+		return { manager, generated, historyLoaded };
 	}
 
 	/** The loaded branch from the entry `fromCut` starts at, as a fresh copy would give it. */
@@ -311,7 +318,7 @@ describe("getBranchFromCut() of a session read from its newest compaction on", (
 	it(
 		"returns a new array after a patch changes an entry's body in place",
 		async () => {
-			const { manager } = await openFromCut();
+			const { manager, historyLoaded } = await openFromCut();
 			const loaded = manager.getLoadedBranch();
 			const before = manager.getBranchFromCut();
 			const length = before.length;
@@ -320,9 +327,10 @@ describe("getBranchFromCut() of a session read from its newest compaction on", (
 			const revision = manager.bodyRevision;
 			await manager.patchEntries([{ entryId: target.id, message: { continued: true } }]);
 			expect(manager.bodyRevision).toBeGreaterThan(revision);
-			// The patch record extends the leaf and moves no cut: only the body revision changed.
+			// The patch record extends the leaf, moves no cut and reads no entry the open left: only the body revision
+			// changed.
 			expect(manager.getLoadedBranch()).toBe(loaded);
-			expect(manager.isHistoryLoaded()).toBe(false);
+			expect(manager.isHistoryLoaded()).toBe(historyLoaded);
 			expect(before).toHaveLength(length + 1);
 			expect(before.at(-1)).toBe(loaded.at(-1));
 			const after = manager.getBranchFromCut();
@@ -445,14 +453,21 @@ describe("getBranchFromCut() of a session read from its newest compaction on", (
 		TIMEOUT,
 	);
 
-	for (const [opened, whole] of [
-		["read from its cut", false],
-		["read whole", true],
+	for (const [opened, whole, pinned] of [
+		["read from its cut", false, true],
+		["read whole", true, false],
 	] as const) {
 		it(
 			`keeps SessionMaintenance's archive miss across two Claude requests of a session ${opened}, and finds an archive a patch then adds`,
 			async () => {
-				const { manager, generated } = await openFromCut(whole);
+				// The first of these is, with the history-load case below, one of the two cases here whose subject is the
+				// open that reads a session from its newest compaction's cut, off in production (INFRA-9191): the lookup
+				// then keys its miss on the part the open read. The second is the production open, which reads every
+				// session whole.
+				using _cut = pinned ? readFromCutInThisCase() : undefined;
+				const { manager, generated, historyLoaded } = await openFromCut(whole);
+				// Each arm got the open its name says.
+				expect(historyLoaded).toBe(!pinned);
 				const compaction = manager.getEntry(generated.compactions.at(-1)!);
 				if (compaction?.type !== "compaction") throw new Error("Expected the open's compaction");
 				// No archive backs it, and its summary declares no reasoning: a Claude request looks the archive up.
@@ -503,7 +518,7 @@ describe("getBranchFromCut() of a session read from its newest compaction on", (
 				expect(archiveScans).toHaveBeenCalled();
 				expect(third).not.toBe(first);
 				expect(third).not.toContain(REASONING);
-				expect(manager.isHistoryLoaded()).toBe(whole);
+				expect(manager.isHistoryLoaded()).toBe(historyLoaded);
 			},
 			TIMEOUT,
 		);
@@ -562,6 +577,9 @@ describe("getBranchFromCut() of a session read from its newest compaction on", (
 	it(
 		"returns a new array once the history before the cut is loaded, and grows that one",
 		async () => {
+			// The subject here is the open that reads a session from its newest compaction's cut, off in production
+			// (INFRA-9191): a session read whole has no entries left for loadHistory() to read.
+			using _cut = readFromCutInThisCase();
 			const { manager, generated } = await openFromCut();
 			const before = manager.getBranchFromCut();
 			const ids = before.map(entry => entry.id);

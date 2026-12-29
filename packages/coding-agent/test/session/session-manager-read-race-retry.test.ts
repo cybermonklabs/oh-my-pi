@@ -23,10 +23,7 @@ import {
 import * as ttyid from "@oh-my-pi/pi-tui/ttyid";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { useAgentDir } from "../helpers/settings-test-state";
-import { readFromCutInThisFile } from "../helpers/read-from-cut";
-
-// These tests exercise opens that read a session from its newest compaction's cut, off in production (INFRA-9191).
-readFromCutInThisFile();
+import { readFromCutInThisCase } from "../helpers/read-from-cut";
 
 const MiB = 1024 * 1024;
 const FILE = "/sessions/p/raced.jsonl";
@@ -64,9 +61,12 @@ function fileMissing(file: string): Error {
  * read back from the end to find the newest compaction
  * (`SessionManager.#readTranscriptTail`): it counts in `probes`, apart from
  * the load's `passes`, and `probeRaced` names the probes raced as above. A
- * resume reads those windows only from a storage that also reads an exact
- * stored range (`readBytesRange`, `canReadSessionTail`): this one reads the
- * same stored bytes its streams read, unraced and uncounted.
+ * resume reads those windows only with `SessionManager.readFromCut`, off in
+ * production, and only from a storage that also reads an exact stored range
+ * (`readBytesRange`, `canReadSessionTail`): this one reads the same stored
+ * bytes its streams read, unraced and uncounted. Every production open reads
+ * the whole session, so it reads no window and leaves `probes` at 0
+ * (INFRA-9191).
  */
 class RacedStorage extends MemorySessionStorage {
 	passes = 0;
@@ -188,8 +188,9 @@ function deleteMidReadWithEnoent(storage: RacedStorage): void {
 }
 
 /**
- * The suffix probe's windows a resume of a 9 MiB transcript with no compaction reads before its load
- * ({@link RacedStorage}): 512 KiB, then 2 MiB; the next, 8 MiB, would start before half the session.
+ * The suffix probe's windows a resume of a 9 MiB transcript with no compaction reads before its load, with
+ * `SessionManager.readFromCut` on ({@link RacedStorage}): 512 KiB, then 2 MiB; the next, 8 MiB, would start before
+ * half the session. A production open reads the whole session, so it reads none of them.
  */
 const BODY_PROBES = 2;
 
@@ -215,7 +216,14 @@ describe("a session manager's load that a full rewrite races", () => {
 			passes: storage.passes,
 			probes: storage.probes,
 			wholeReads: wholeReads(),
-		}).toEqual({ held: [["custom", 9 * MiB]], sessionId: "raced", passes: 2, probes: BODY_PROBES, wholeReads: 0 });
+		}).toEqual({
+			held: [["custom", 9 * MiB]],
+			sessionId: "raced",
+			passes: 2,
+			// The open reads the whole session, so it reads no window back from the end (INFRA-9191).
+			probes: 0,
+			wholeReads: 0,
+		});
 	}, 30_000);
 
 	it("opens the session after a race on a header probe that reads past its first chunk", async () => {
@@ -262,7 +270,8 @@ describe("a session manager's load that a full rewrite races", () => {
 			held: [["custom", 9 * MiB]],
 			sessionId: "raced",
 			passes: RACED_READ_RETRIES + 1,
-			probes: BODY_PROBES,
+			// The session switch reads the whole session, so it reads no window back from the end (INFRA-9191).
+			probes: 0,
 			wholeReads: 0,
 		});
 	}, 30_000);
@@ -282,7 +291,8 @@ describe("a session manager's load that a full rewrite races", () => {
 		expect(error).toBeInstanceOf(SessionReadConflictError);
 		expect({ passes: storage.passes, probes: storage.probes, wholeReads: wholeReads() }).toEqual({
 			passes: RACED_READ_RETRIES + 1,
-			probes: BODY_PROBES,
+			// The session switch reads the whole session, so it reads no window back from the end (INFRA-9191).
+			probes: 0,
 			wholeReads: 0,
 		});
 	}, 30_000);
@@ -315,12 +325,14 @@ describe("a session manager's load that a full rewrite races", () => {
 			closed: 1,
 			stats: stats(whole.coldStoreStats()),
 			passes: 2,
-			probes: BODY_PROBES,
+			// The open reads the whole session, so it reads no window back from the end (INFRA-9191).
+			probes: 0,
 		});
 	}, 30_000);
 
-	it("loads the content a full write left between the resume's suffix probe and its load", async () => {
-		// The probe found no compaction; the load reads from the start, so it reads the body the write left.
+	it("loads the content a full write left between the open's header probe and its load", async () => {
+		// The probe read the original header; the load streams from the start after the write, so it reads the
+		// body the write left, never the bytes the probe held.
 		const { storage } = racedStorage(() => false);
 		storage.onPass = pass => {
 			if (pass === 1) storage.writeTextSync(FILE, shortTranscript("rewritten"));
@@ -336,10 +348,20 @@ describe("a session manager's load that a full rewrite races", () => {
 			ids: manager.getEntries().map(entry => entry.id),
 			passes: storage.passes,
 			probes: storage.probes,
-		}).toEqual({ sessionId: "rewritten", ids: ["rewritten-entry"], passes: 1, probes: BODY_PROBES });
+		}).toEqual({
+			sessionId: "rewritten",
+			ids: ["rewritten-entry"],
+			passes: 1,
+			// The open reads the whole session, so it reads no window back from the end (INFRA-9191).
+			probes: 0,
+		});
 	}, 30_000);
 
 	it("reads again from the first window when a full write races the resume's suffix probe, and loads the new body", async () => {
+		// FINDING (INFRA-9191): this subject cannot be covered under whole-open. It is the suffix probe's windows, which
+		// only a read from the newest compaction's cut reads; an open that reads the whole session reads no window for a
+		// write to race (the whole read's race is the first case of this file). Pinned.
+		using _cut = readFromCutInThisCase();
 		// The 2 MiB window spans two chunks: the write lands between them, the probe fails as a raced read and starts
 		// again from its first window, now over the new body, and the load reads that body.
 		const { storage, wholeReads } = racedStorage(() => false);

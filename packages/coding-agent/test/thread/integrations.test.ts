@@ -29,10 +29,6 @@ import type { IntegrationsProbe } from "../fixtures/integrations-worker";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import { type ServiceWorker, startServiceWorker } from "../helpers/service-worker";
 import { generateSession, MiB, recordsWithOffsets } from "../session/resume-tail-fixture";
-import { readFromCutInThisFile } from "../helpers/read-from-cut";
-
-// These tests exercise opens that read a session from its newest compaction's cut, off in production (INFRA-9191).
-readFromCutInThisFile();
 
 const FIXTURES = path.join(import.meta.dir, "..", "fixtures");
 
@@ -273,7 +269,7 @@ describe("integrations thread service", () => {
 		).toBe(false);
 	}, 20_000);
 
-	it("loads a partial worker's older history through a main-thread custom tool before the worker consumes it", async () => {
+	it("reaches the sending worker session's older entries through a main-thread custom tool", async () => {
 		const prepared = await importExtensionModule(
 			{ path: path.join(FIXTURES, "integrations-extension.ts"), scope: "explicit" },
 			dir,
@@ -285,12 +281,15 @@ describe("integrations thread service", () => {
 		)?.entry;
 		if (!older) throw new Error("The generated session must have an earlier user entry");
 		const observations: boolean[] = [];
+		/** The session file the bridged view named: the worker's own, not a session of this thread. */
+		let viewedFile: string | undefined;
 		const tool: CustomTool = {
 			name: "history_reader",
 			label: "History reader",
 			description: "Loads the sending session's older history",
 			parameters: { type: "object", properties: {} },
 			async execute(_id, _args, _update, ctx) {
+				viewedFile = ctx.sessionManager.getSessionFile();
 				observations.push(ctx.sessionManager.isHistoryLoaded());
 				await ctx.sessionManager.loadHistory("main-thread custom tool");
 				observations.push(ctx.sessionManager.isHistoryLoaded());
@@ -300,8 +299,10 @@ describe("integrations thread service", () => {
 		const result = await probe.loadOlderFromTool(toWorkerCustomTool(tool), registry, generated.file, dir, older.id, [
 			prepared,
 		]);
-		expect(observations).toEqual([false, true]);
-		expect(result).toMatchObject({ before: false, fenced: true, after: true, text: "history loaded" });
+		// Every open reads the whole session (INFRA-9191), so the worker holds a compacted session's older entries
+		// from the open on: the view the tool reads says so, and `loadHistory` over the wire leaves it saying so.
+		expect({ observations, viewedFile }).toEqual({ observations: [true, true], viewedFile: generated.file });
+		expect(result).toMatchObject({ before: true, fenced: false, after: true, text: "history loaded" });
 		expect(result.older).toBe(JSON.stringify(older));
 	}, 20_000);
 
