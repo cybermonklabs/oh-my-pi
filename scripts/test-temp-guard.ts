@@ -5,12 +5,12 @@
  * Every test process on a machine shares the system's temporary directory, so a test that names a fixed path
  * there (a literal `/tmp/...`, or `os.tmpdir()` with a fixed name), or that reaches code which sweeps it, can
  * collide with another process or depend on what another left. So TMPDIR names a new directory,
- * `omp-test-tmp-<uid>/XXXXXX` in the system's, removed when the file ends. It goes into `process.env` and the
+ * `omp-test-tmp-<euid>/<12 hex>` in the system's, removed when the file ends. It goes into `process.env` and the
  * C environment, which `os.tmpdir()` (read at each call), native code and every child the file starts read.
  * Bun runs the preload once for each test file under `--isolate` and `--parallel` (which implies it), each time
  * with the environment the process started with, so each file gets its own; without `--isolate` it runs once,
  * and the files of the process share one (Bun 1.4.5, measured). Every file's directory is in the one
- * `omp-test-tmp-<uid>`, so a file that starts and ends while another runs does not change the system's directory
+ * `omp-test-tmp-<euid>`, so a file that starts and ends while another runs does not change the system's directory
  * in the other's window.
  *
  * The check lists every entry under the system's temporary directory (`/tmp`, and the directory TMPDIR named
@@ -25,7 +25,7 @@
  *   process may have removed it. So a directory's own times, `/tmp`'s among them, are not judged either: they
  *   move when an entry comes or goes in it.
  * The check does not see:
- * - The guard's own directory, `omp-test-tmp-<uid>` at the top of a listed directory, and what it holds: the
+ * - The guard's own directory, `omp-test-tmp-<euid>` at the top of a listed directory, and what it holds: the
  *   files' own directories (each removed by its file's guard when the file ends) and the window log. Only that
  *   exact name is skipped: an entry whose name merely starts the same way is listed.
  * - What a directory this user cannot read holds. Its own entry is listed.
@@ -44,7 +44,7 @@
  * rules above leave out. It does not read `CI`: omp exports `CI=true` to every command an agent runs, and agents
  * share the machine's temporary directory with each other. `OMP_TEST_TEMP_GUARD=0` turns it off; the directory of
  * the file's own stays. Each file records its window (file, process, start and end) in
- * `omp-test-tmp-<uid>/windows`, whether or not the check runs. When it runs, a change fails every file whose
+ * `omp-test-tmp-<euid>/windows`, whether or not the check runs. When it runs, a change fails every file whose
  * window holds it, and the failure names the other files whose windows overlap its own: in a run of parallel files
  * any of them may have made it, and the check does not guess which. A file whose process is killed before its
  * last hook records no end and does not remove its own directory; {@link readWindows}, which each file runs as it
@@ -57,8 +57,17 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 
+/**
+ * The user every entry this process makes belongs to: its effective user, not its real one, which a
+ * set-user-id program runs with and which owns nothing the process writes. Undefined where a process has no
+ * user id (Windows).
+ */
+function ownUserId(): number | undefined {
+	return process.geteuid?.() ?? process.getuid?.();
+}
+
 /** The guard's own directory at the top of a listed directory, the one name the check does not list there. */
-const GUARD_DIR = `omp-test-tmp-${process.getuid?.() ?? "user"}`;
+const GUARD_DIR = `omp-test-tmp-${ownUserId() ?? "user"}`;
 
 /** The listed directories, `path.delimiter` between them; the guard's own go in the first. */
 const SYSTEM_TMPDIRS = "OMP_TEST_SYSTEM_TMPDIRS";
@@ -116,12 +125,12 @@ function checkRuns(env: NodeJS.ProcessEnv): boolean {
 }
 
 /**
- * The user whose entries the check judges: the one {@link OWNER} names, else this process's. Undefined where a
- * process has no user id (Windows): then every entry counts.
+ * The user whose entries the check judges: the one {@link OWNER} names, else the user this process's entries
+ * belong to ({@link ownUserId}). Undefined where a process has no user id (Windows): then every entry counts.
  */
 function ownUser(env: NodeJS.ProcessEnv): number | undefined {
 	const named = env[OWNER]?.trim();
-	if (!named) return process.getuid?.();
+	if (!named) return ownUserId();
 	if (!/^\d+$/.test(named)) throw new Error(`${OWNER} must be a user id, not ${JSON.stringify(named)}`);
 	return Number(named);
 }
@@ -416,6 +425,12 @@ function describeWindow(window: Window): string {
  * system's temporary directory now, and that hook lists it again and throws on what a test left. Outside the test
  * runner (a `bun --preload … -e` child) there is no test file to check, and the process's `exit` event removes the
  * directory.
+ *
+ * A kill leaves no directory no later file ever removes, at either end of the file's life: the window's record
+ * names the directory before it is made, and the directory goes before the record says the window ended. A
+ * record with no end whose process is gone is what makes a later file sweep the directory ({@link readWindows}),
+ * so a directory made before its record, or kept after a record that says the file finished, is one no sweep
+ * reaches.
  */
 export function startTempGuard(setProcessEnvironment: SetProcessEnvironment): void {
 	const setEnv = (name: string, value: string) => {
@@ -429,17 +444,27 @@ export function startTempGuard(setProcessEnvironment: SetProcessEnvironment): vo
 	const systemDir = roots[0] ?? os.tmpdir();
 	const guardDir = path.join(systemDir, GUARD_DIR);
 	fs.mkdirSync(guardDir, { recursive: true, mode: 0o700 });
-	const dir = fs.mkdtempSync(`${guardDir}${path.sep}`);
-	for (const name of process.platform === "win32" ? ["TEMP", "TMP"] : ["TMPDIR"]) setEnv(name, dir);
+	// The name before the directory: a kill between the record and the directory leaves a record naming a
+	// directory a later file removes, and a record whose directory was never made costs that file one removal
+	// of a path that is not there (rmSync force). mkdtemp would make the directory before any record names it.
+	const dir = path.join(guardDir, crypto.randomBytes(6).toString("hex"));
+	const makeDir = () => {
+		fs.mkdirSync(dir, { mode: 0o700 });
+		for (const name of process.platform === "win32" ? ["TEMP", "TMP"] : ["TMPDIR"]) setEnv(name, dir);
+	};
 	const remove = () => fs.rmSync(dir, { recursive: true, force: true });
-	let finish = remove;
+	let finish = () => {};
 	try {
 		afterAll(() => finish());
 	} catch (error) {
 		if (!(error instanceof Error && error.message.includes("outside of the test runner"))) throw error;
+		// No test file to check and no window to record: the directory is this process's, and its `exit` event
+		// removes it.
+		makeDir();
 		process.on("exit", remove);
 		return;
 	}
+	finish = remove;
 	// Each file records its window whether or not the check runs, so that a later file finds the own directory of
 	// one killed before its last hook and removes it (readWindows).
 	const ledger = path.join(guardDir, "windows");
@@ -455,13 +480,17 @@ export function startTempGuard(setProcessEnvironment: SetProcessEnvironment): vo
 	};
 	const record = `${process.pid}-${window.start}-${crypto.randomBytes(4).toString("hex")}.json`;
 	writeWindow(path.join(ledger, record), window);
+	makeDir();
 	const close = (): number => {
+		// The directory goes first: a kill between the two leaves a record with no end, which the next file
+		// finds and sweeps. The other way round it leaves a record that says the file finished and a directory
+		// no sweep ever reaches.
+		remove();
 		const end = Date.now();
 		window.end = end;
 		// Without --isolate one window spans every file of the process.
 		if (Bun.main !== window.file) window.file = `${window.file} through ${Bun.main}`;
 		writeWindow(path.join(ledger, record), window);
-		remove();
 		return end;
 	};
 	finish = close;

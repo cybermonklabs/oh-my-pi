@@ -9,6 +9,9 @@ import { distinctDirectories } from "../../../scripts/test-temp-guard";
 // so what the files leave there reaches no other process.
 const preload = path.join(import.meta.dir, "../../../scripts/test-preload.ts");
 
+/** The guard itself, which a case's own preload loads instead of the repository's. */
+const guardSource = path.join(import.meta.dir, "../../../scripts/test-temp-guard.ts");
+
 interface GuardedRun {
 	exitCode: number;
 	output: string;
@@ -42,12 +45,31 @@ function directories(root: string): { system: string; rendezvous: string } {
 	return { system, rendezvous };
 }
 
-/** Writes `files` (name and body, after {@link HEADER}) to `root`/files, beside a bunfig.toml that preloads the guard. */
-function writeFiles(root: string, files: Record<string, string>): void {
+/**
+ * Writes `files` (name and body, after {@link HEADER}) to `root`/files, beside a bunfig.toml that preloads
+ * `preloadFile`: the repository's preload, or one a case wrote of its own.
+ */
+function writeFiles(root: string, files: Record<string, string>, preloadFile: string = preload): void {
 	const cwd = path.join(root, "files");
 	fs.mkdirSync(cwd, { recursive: true });
-	fs.writeFileSync(path.join(cwd, "bunfig.toml"), `[test]\npreload = [${JSON.stringify(preload)}]\n`);
+	fs.writeFileSync(path.join(cwd, "bunfig.toml"), `[test]\npreload = [${JSON.stringify(preloadFile)}]\n`);
 	for (const [name, body] of Object.entries(files)) fs.writeFileSync(path.join(cwd, name), HEADER + body);
+}
+
+/** The user every entry a process makes belongs to, as the guard must read it: the effective one. */
+const OWN_USER = process.geteuid?.() ?? process.getuid?.();
+
+/** The guard's own directory in `system`, named after the user this process's entries belong to. */
+function guardDirIn(system: string): string {
+	return path.join(system, `omp-test-tmp-${OWN_USER ?? "user"}`);
+}
+
+/** The files' own directories in the guard's own directory, by name; the window log is not one. */
+function ownDirectoriesIn(guardDir: string): string[] {
+	return fs
+		.readdirSync(guardDir, { withFileTypes: true })
+		.filter(entry => entry.isDirectory() && entry.name !== "windows")
+		.map(entry => entry.name);
 }
 
 /**
@@ -220,7 +242,7 @@ describe("the test temp guard", () => {
 			const run = await runGuarded(tmp.path(), leaves, ["--isolate", "./leaves.test.ts"], env);
 			return { exitCode: run.exitCode, changes: changesIn(run).map(change => change.replace(system, "<system>")) };
 		};
-		const own = process.getuid?.() ?? 0;
+		const own = OWN_USER ?? 0;
 		expect({
 			another: await outcome({ OMP_TEST_TEMP_GUARD_UID: String(own + 1) }),
 			own: await outcome({ OMP_TEST_TEMP_GUARD_UID: "" }),
@@ -476,7 +498,7 @@ describe("the test temp guard", () => {
 	it("removes from the window log each record that can overlap no window still running or yet to start", async () => {
 		using tmp = TempDir.createSync("@omp-temp-guard-");
 		const { system } = directories(tmp.path());
-		const ledger = path.join(system, `omp-test-tmp-${process.getuid?.() ?? "user"}`, "windows");
+		const ledger = path.join(guardDirIn(system), "windows");
 		fs.mkdirSync(ledger, { recursive: true });
 		const now = Date.now();
 		const minute = 60_000;
@@ -533,12 +555,7 @@ describe("the test temp guard", () => {
 			const killedThenLater = async (env: Record<string, string>) => {
 				using tmp = TempDir.createSync("@omp-temp-guard-");
 				const { system } = directories(tmp.path());
-				const guardDir = path.join(system, `omp-test-tmp-${process.getuid?.() ?? "user"}`);
-				const ownDirectories = () =>
-					fs
-						.readdirSync(guardDir, { withFileTypes: true })
-						.filter(entry => entry.isDirectory() && entry.name !== "windows")
-						.map(entry => entry.name);
+				const guardDir = guardDirIn(system);
 				writeFiles(tmp.path(), {
 					"killed.test.ts": `test("is killed", () => {
 	fs.writeFileSync(path.join(os.tmpdir(), "sentinel"), "x");
@@ -548,10 +565,10 @@ describe("the test temp guard", () => {
 					"later.test.ts": `test("runs after it", () => {});\n`,
 				});
 				await runBunTest(tmp.path(), ["--isolate", "./killed.test.ts"], env);
-				const left = ownDirectories();
+				const left = ownDirectoriesIn(guardDir);
 				const sentinel = left.map(dir => fs.readFileSync(path.join(guardDir, dir, "sentinel"), "utf8"));
 				const later = await runBunTest(tmp.path(), ["--isolate", "./later.test.ts"], env);
-				return { sentinel, exitCode: later.exitCode, left: ownDirectories() };
+				return { sentinel, exitCode: later.exitCode, left: ownDirectoriesIn(guardDir) };
 			};
 			const swept = { sentinel: ["x"], exitCode: 0, left: [] };
 			expect({
@@ -559,6 +576,133 @@ describe("the test temp guard", () => {
 				agent: await killedThenLater({ OMP_TEST_TEMP_GUARD: "", GITHUB_ACTIONS: "", CI: "true", AGENT: "1" }),
 				developer: await killedThenLater({ OMP_TEST_TEMP_GUARD: "", GITHUB_ACTIONS: "", CI: "", AGENT: "" }),
 			}).toEqual({ checked: swept, agent: swept, developer: swept });
+		},
+		60_000,
+	);
+
+	// The two ends of a file's life, where a kill can leave a directory the sweep never reaches: the moment its
+	// own directory exists, and the moment its window's record says it finished. Each case kills the file at one
+	// of them, through a spy on the call the guard makes there, and the file after it must leave nothing.
+	it.skipIf(process.platform === "win32")(
+		"removes the directory of its own of a file killed the moment it was made, and one killed as its record was written",
+		async () => {
+			// A kill at the first call that makes the file's own directory: mkdir with a mode of its own, and
+			// mkdtemp, which an earlier guard used. The directory is there and no record of this file is.
+			const atFirstDirectory = `import { vi } from "bun:test";
+import * as fs from "node:fs";
+import * as path from "node:path";
+const made = path.join(process.env.OMP_TEST_GUARD_RENDEZVOUS, "made");
+const mkdir = fs.mkdirSync;
+const mkdtemp = fs.mkdtempSync;
+const die = dir => {
+	fs.writeFileSync(made, String(dir));
+	process.kill(process.pid, "SIGKILL");
+};
+vi.spyOn(fs, "mkdirSync").mockImplementation((where, options) => {
+	const out = mkdir(where, options);
+	if (!options?.recursive) die(where);
+	return out;
+});
+vi.spyOn(fs, "mkdtempSync").mockImplementation((prefix, options) => {
+	const dir = mkdtemp(prefix, options);
+	die(dir);
+	return dir;
+});
+`;
+			// A kill at the removal of the file's own directory in its last hook, where the guard writes the
+			// record that ends its window too.
+			const atClose = `import { vi } from "bun:test";
+const rm = fs.rmSync;
+vi.spyOn(fs, "rmSync").mockImplementation((file, options) => {
+	if (file === os.tmpdir()) {
+		fs.writeFileSync(path.join(rendezvous, "made"), String(file));
+		process.kill(process.pid, "SIGKILL");
+	}
+	return rm(file, options);
+});
+`;
+			const killedThenLater = async (killer: { preload?: string; body: string }) => {
+				using tmp = TempDir.createSync("@omp-temp-guard-");
+				const { system, rendezvous } = directories(tmp.path());
+				const guardDir = guardDirIn(system);
+				const files = {
+					"killed.test.ts": `${killer.body}test("is killed", () => {
+	fs.writeFileSync(path.join(os.tmpdir(), "sentinel"), "x");
+});
+`,
+					"later.test.ts": `test("runs after it", () => {});\n`,
+				};
+				if (killer.preload === undefined) writeFiles(tmp.path(), files);
+				else {
+					const own = path.join(tmp.path(), "files", "killer-preload.ts");
+					writeFiles(tmp.path(), files, own);
+					fs.writeFileSync(
+						own,
+						`${killer.preload}import { startTempGuard } from ${JSON.stringify(guardSource)};\nstartTempGuard(() => {});\n`,
+					);
+				}
+				await runBunTest(tmp.path(), ["--isolate", "./killed.test.ts"]);
+				const dir = fs.readFileSync(path.join(rendezvous, "made"), "utf8");
+				const left = {
+					made: fs.existsSync(dir),
+					own: ownDirectoriesIn(guardDir).length,
+					sentinel: fs.existsSync(path.join(dir, "sentinel")),
+				};
+				// The later file runs with the repository's own preload, whatever killed the one before it.
+				writeFiles(tmp.path(), files);
+				const later = await runBunTest(tmp.path(), ["--isolate", "./later.test.ts"]);
+				return { left, later: later.exitCode, swept: !fs.existsSync(dir) };
+			};
+			expect({
+				start: await killedThenLater({ preload: atFirstDirectory, body: "" }),
+				close: await killedThenLater({ body: atClose }),
+			}).toEqual({
+				// Killed as the directory was made: the file's body never ran, so it left no sentinel.
+				start: { left: { made: true, own: 1, sentinel: false }, later: 0, swept: true },
+				// Killed in the last hook, at the removal: the body had run and its sentinel is in there.
+				close: { left: { made: true, own: 1, sentinel: true }, later: 0, swept: true },
+			});
+		},
+		120_000,
+	);
+
+	// A test cannot change its effective user, so these files read a guard whose geteuid answers another id,
+	// with the real getuid left as it is. The entries they make are still this process's user's.
+	it.skipIf(process.geteuid === undefined)(
+		"judges the entries of the user its own belong to, the effective one, not the real one",
+		async () => {
+			const outcome = async (euid: number) => {
+				using tmp = TempDir.createSync("@omp-temp-guard-");
+				const { system } = directories(tmp.path());
+				const own = path.join(tmp.path(), "files", "euid-preload.ts");
+				const ids = path.join(tmp.path(), "files", "euid.ts");
+				writeFiles(
+					tmp.path(),
+					{
+						"leaves.test.ts": `test("leaves a file", () => fs.writeFileSync(path.join(system, "left.txt"), "x"));\n`,
+					},
+					own,
+				);
+				// The id is in place before the guard loads: it names its own directory as it loads.
+				fs.writeFileSync(ids, `process.geteuid = () => ${euid};\n`);
+				fs.writeFileSync(
+					own,
+					`import "./euid.ts";\nimport { startTempGuard } from ${JSON.stringify(guardSource)};\nstartTempGuard(() => {});\n`,
+				);
+				const run = await runBunTest(tmp.path(), ["--isolate", "./leaves.test.ts"]);
+				return {
+					exitCode: run.exitCode,
+					changes: changesIn(run).map(change => change.replace(system, "<system>")),
+				};
+			};
+			const mine = OWN_USER ?? 0;
+			expect({
+				another: await outcome(mine + 1),
+				own: await outcome(mine),
+			}).toEqual({
+				another: { exitCode: 0, changes: [] },
+				own: { exitCode: 1, changes: [`made <system>${path.sep}left.txt (file, 1 bytes)`] },
+			});
 		},
 		60_000,
 	);
