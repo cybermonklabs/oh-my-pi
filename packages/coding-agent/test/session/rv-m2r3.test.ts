@@ -18,6 +18,12 @@ import { RedisClient, SQL } from "bun";
 import { type LeaseDb, openLeaseDb, reserveWrapped } from "./sql-session-lease-fixture";
 
 const PG = process.env.OMP_TEST_SQL_POSTGRES_URL;
+/**
+ * The same database as `PG` with a superuser, when it is set. One index case marks an index invalid, which
+ * writes `pg_catalog.pg_index`, and the store's login is documented as no superuser
+ * (`postgres-left-settings.test.ts`). Without this URL that one case is skipped with its reason.
+ */
+const PG_ADMIN = process.env.OMP_TEST_SQL_POSTGRES_ADMIN_URL;
 const MY = process.env.OMP_TEST_SQL_MYSQL_URL;
 const RD = process.env.OMP_TEST_REDIS_URL;
 const ROUNDS = Number(process.env.RV3_ROUNDS ?? 400);
@@ -458,146 +464,168 @@ it.skipIf(!PG)(
 	},
 );
 
-it.skipIf(!PG)(
-	"CIDX postgres: the index a directory delete takes the id rows' range by",
-	async () => {
-		const variants: Array<[string, (db: LeaseDb, ids: string) => Promise<void>]> = [
-			["the store's own <table>_ids_cpath", async () => {}],
-			[
-				"the shared stores' migration statements",
-				async (db, ids) => {
-					await db.sql(`DROP TABLE ${ids}`);
-					await db.sql(`CREATE TABLE IF NOT EXISTS ${ids} (path TEXT PRIMARY KEY, session_id TEXT NOT NULL)`);
-					await db.sql(`CREATE INDEX IF NOT EXISTS ${db.table}_sid ON ${ids} (session_id)`);
-					await db.sql(`CREATE INDEX CONCURRENTLY IF NOT EXISTS ${ids}_cpath ON ${ids} (path COLLATE "C")`);
-				},
-			],
-			["no index on path in C", async () => {}],
-			[
-				"a C index on session_id",
-				async (db, ids) => void (await db.sql(`CREATE INDEX rv_x ON ${ids} (session_id COLLATE "C")`)),
-			],
-			[
-				"a C index on path with a predicate",
-				async (db, ids) => void (await db.sql(`CREATE INDEX rv_x ON ${ids} (path COLLATE "C") WHERE path <> ''`)),
-			],
-			[
-				"a C index on an expression of path",
-				async (db, ids) => void (await db.sql(`CREATE INDEX rv_x ON ${ids} ((lower(path)) COLLATE "C")`)),
-			],
-			[
-				"a POSIX index on path",
-				async (db, ids) => void (await db.sql(`CREATE INDEX rv_x ON ${ids} (path COLLATE "POSIX")`)),
-			],
-			[
-				"a hash index on path",
-				async (db, ids) => void (await db.sql(`CREATE INDEX rv_x ON ${ids} USING hash (path)`)),
-			],
-			[
-				"a C index on path with text_pattern_ops",
-				async (db, ids) => void (await db.sql(`CREATE INDEX rv_x ON ${ids} (path COLLATE "C" text_pattern_ops)`)),
-			],
-			[
-				"an invalid C index on path",
-				async (db, ids) => {
-					await db.sql(`CREATE INDEX rv_x ON ${ids} (path COLLATE "C")`);
-					await db.sql("UPDATE pg_index SET indisvalid = false WHERE indexrelid = 'rv_x'::regclass");
-				},
-			],
-			[
-				"a two-column C index led by path",
-				async (db, ids) => void (await db.sql(`CREATE INDEX rv_x ON ${ids} (path COLLATE "C", session_id)`)),
-			],
-			[
-				"a DESC C index on path",
-				async (db, ids) => void (await db.sql(`CREATE INDEX rv_x ON ${ids} (path COLLATE "C" DESC)`)),
-			],
-			[
-				"the path column itself in C",
-				async (db, ids) => void (await db.sql(`ALTER TABLE ${ids} ALTER COLUMN path TYPE text COLLATE "C"`)),
-			],
-		];
-		const results: unknown[] = [];
-		for (const [name, setup] of variants) {
-			await using db = await openLeaseDb("postgres", PG as string);
-			const ids = `${db.table}_ids`;
-			await (await db.open({ claims: false })).drain();
-			if (name !== "the store's own <table>_ids_cpath")
-				await db.sql(`DROP INDEX IF EXISTS ${`${ids}_cpath`.slice(0, 63)}`);
-			await setup(db, ids);
-			let opened = "ok";
-			const st = await tapped(db, "s", { createTable: false }).catch((err: unknown) => {
-				opened = String(err).slice(0, 220);
-				return undefined;
-			});
-			if (!st) {
-				expect(["a C index on path with a predicate", "a C index on an expression of path"]).toContain(name);
-				expect(opened).toContain("on an expression or with a predicate");
-				results.push({ name, opened });
-				continue;
-			}
-			const P = sessionPath(1);
-			const stem = P.slice(0, -".jsonl".length);
-			await st.s.writeText(P, header(sid(1)) + turn("p"));
-			await st.s.writeText(`${stem}/One.jsonl`, header(sid(2)) + turn("one"));
-			await st.s.writeText(`${stem}/deep/Two.jsonl`, TITLE + header(sid(3)) + turn("two"));
-			await st.s.drain();
-			for (const path of [
-				`${stem}/Gone.jsonl`,
-				`${stem}/deep/Gone.jsonl`,
-				`${stem} x/Kept.jsonl`,
-				`${stem}0/Kept.jsonl`,
-			]) {
-				await db.sql(`INSERT INTO ${ids} (path, session_id) VALUES (@1, @2)`, [path, sid(9)]);
-			}
-			const from = st.t.sent.length;
-			await st.s.deleteSessionWithArtifacts(P);
-			await st.s.drain();
-			const statements = st.t.sent.slice(from).filter(q => q.includes(ids));
-			const scans: string[] = [];
-			const planner = new SQL({ url: db.dsn, max: 1 });
-			try {
-				for (const query of statements) {
-					const plan = await planner.begin(async t => {
-						await t.unsafe("SET LOCAL enable_seqscan = off");
-						return (await t.unsafe(`EXPLAIN (GENERIC_PLAN) ${query}`)) as Array<{ "QUERY PLAN": string }>;
-					});
-					const text = plan.map(r => r["QUERY PLAN"]).join(" | ");
-					if (new RegExp(`Seq Scan on ${ids}\\b`).test(text))
-						scans.push(`${query.slice(0, 90)} => ${text.slice(0, 160)}`);
-				}
-			} finally {
-				await planner.end();
-			}
-			const range = [
-				"the store's own <table>_ids_cpath",
-				"the shared stores' migration statements",
-				"a two-column C index led by path",
-				"a DESC C index on path",
-				"the path column itself in C",
-			].includes(name);
-			expect(statements.some(query => query.includes('COLLATE "C" >='))).toBe(range);
-			const remaining = (await idRows(db)).map(([file]) => file).sort();
-			expect(remaining).toEqual(
+const INVALID_C_INDEX = "an invalid C index on path";
+for (const invalidOnly of [false, true]) {
+	it.skipIf(!PG || (invalidOnly && !PG_ADMIN))(
+		invalidOnly
+			? `CIDX postgres: ${INVALID_C_INDEX} (requires OMP_TEST_SQL_POSTGRES_ADMIN_URL)`
+			: "CIDX postgres: the index a directory delete takes the id rows' range by",
+		async () => {
+			const variants: Array<[string, (db: LeaseDb, ids: string) => Promise<void>]> = [
+				["the store's own <table>_ids_cpath", async () => {}],
 				[
+					"the shared stores' migration statements",
+					async (db, ids) => {
+						await db.sql(`DROP TABLE ${ids}`);
+						await db.sql(`CREATE TABLE IF NOT EXISTS ${ids} (path TEXT PRIMARY KEY, session_id TEXT NOT NULL)`);
+						await db.sql(`CREATE INDEX IF NOT EXISTS ${db.table}_sid ON ${ids} (session_id)`);
+						await db.sql(`CREATE INDEX CONCURRENTLY IF NOT EXISTS ${ids}_cpath ON ${ids} (path COLLATE "C")`);
+					},
+				],
+				["no index on path in C", async () => {}],
+				[
+					"a C index on session_id",
+					async (db, ids) =>
+						void (await db.sql(`CREATE INDEX ${ids}_rv_x ON public.${ids} (session_id COLLATE "C")`)),
+				],
+				[
+					"a C index on path with a predicate",
+					async (db, ids) =>
+						void (await db.sql(`CREATE INDEX ${ids}_rv_x ON public.${ids} (path COLLATE "C") WHERE path <> ''`)),
+				],
+				[
+					"a C index on an expression of path",
+					async (db, ids) =>
+						void (await db.sql(`CREATE INDEX ${ids}_rv_x ON public.${ids} ((lower(path)) COLLATE "C")`)),
+				],
+				[
+					"a POSIX index on path",
+					async (db, ids) =>
+						void (await db.sql(`CREATE INDEX ${ids}_rv_x ON public.${ids} (path COLLATE "POSIX")`)),
+				],
+				[
+					"a hash index on path",
+					async (db, ids) => void (await db.sql(`CREATE INDEX ${ids}_rv_x ON public.${ids} USING hash (path)`)),
+				],
+				[
+					"a C index on path with text_pattern_ops",
+					async (db, ids) =>
+						void (await db.sql(`CREATE INDEX ${ids}_rv_x ON public.${ids} (path COLLATE "C" text_pattern_ops)`)),
+				],
+				[
+					INVALID_C_INDEX,
+					async (db, ids) => {
+						await db.sql(`CREATE INDEX ${ids}_rv_x ON public.${ids} (path COLLATE "C")`);
+						if (!PG_ADMIN) throw new Error("CIDX requires OMP_TEST_SQL_POSTGRES_ADMIN_URL");
+						await using admin = new SQL(PG_ADMIN, { max: 1 });
+						const rows = await admin.unsafe(
+							"UPDATE pg_catalog.pg_index AS i SET indisvalid = false " +
+								"WHERE i.indexrelid = pg_catalog.to_regclass($1) AND i.indrelid = pg_catalog.to_regclass($2) " +
+								"RETURNING i.indisvalid",
+							[`public.${ids}_rv_x`, `public.${ids}`],
+						);
+						expect(rows.length).toBe(1);
+						expect(rows[0]?.indisvalid).toBe(false);
+					},
+				],
+				[
+					"a two-column C index led by path",
+					async (db, ids) =>
+						void (await db.sql(`CREATE INDEX ${ids}_rv_x ON public.${ids} (path COLLATE "C", session_id)`)),
+				],
+				[
+					"a DESC C index on path",
+					async (db, ids) =>
+						void (await db.sql(`CREATE INDEX ${ids}_rv_x ON public.${ids} (path COLLATE "C" DESC)`)),
+				],
+				[
+					"the path column itself in C",
+					async (db, ids) => void (await db.sql(`ALTER TABLE ${ids} ALTER COLUMN path TYPE text COLLATE "C"`)),
+				],
+			];
+			const runnable = variants.filter(([name]) => (name === INVALID_C_INDEX) === invalidOnly);
+			const results: unknown[] = [];
+			for (const [name, setup] of runnable) {
+				await using db = await openLeaseDb("postgres", PG as string);
+				const ids = `${db.table}_ids`;
+				await (await db.open({ claims: false })).drain();
+				if (name !== "the store's own <table>_ids_cpath")
+					await db.sql(`DROP INDEX IF EXISTS ${`${ids}_cpath`.slice(0, 63)}`);
+				await setup(db, ids);
+				let opened = "ok";
+				const st = await tapped(db, "s", { createTable: false }).catch((err: unknown) => {
+					opened = String(err).slice(0, 220);
+					return undefined;
+				});
+				if (!st) {
+					expect(["a C index on path with a predicate", "a C index on an expression of path"]).toContain(name);
+					expect(opened).toContain("on an expression or with a predicate");
+					results.push({ name, opened });
+					continue;
+				}
+				const P = sessionPath(1);
+				const stem = P.slice(0, -".jsonl".length);
+				await st.s.writeText(P, header(sid(1)) + turn("p"));
+				await st.s.writeText(`${stem}/One.jsonl`, header(sid(2)) + turn("one"));
+				await st.s.writeText(`${stem}/deep/Two.jsonl`, TITLE + header(sid(3)) + turn("two"));
+				await st.s.drain();
+				for (const path of [
+					`${stem}/Gone.jsonl`,
+					`${stem}/deep/Gone.jsonl`,
 					`${stem} x/Kept.jsonl`,
 					`${stem}0/Kept.jsonl`,
-					...(range ? [] : [`${stem}/Gone.jsonl`, `${stem}/deep/Gone.jsonl`]),
-				].sort(),
-			);
-			expect(scans).toEqual([]);
-			results.push({
-				name,
-				opened,
-				range: statements.some(q => q.includes('COLLATE "C" >=')),
-				left: (await idRows(db)).map(([p]) => p.slice(stem.length - 4)),
-				idTableScans: scans,
-			});
-		}
-		console.log(`CIDX ${JSON.stringify(results, null, 1)}`);
-	},
-	120_000,
-);
+				]) {
+					await db.sql(`INSERT INTO ${ids} (path, session_id) VALUES (@1, @2)`, [path, sid(9)]);
+				}
+				const from = st.t.sent.length;
+				await st.s.deleteSessionWithArtifacts(P);
+				await st.s.drain();
+				const statements = st.t.sent.slice(from).filter(q => q.includes(ids));
+				const scans: string[] = [];
+				const planner = new SQL({ url: db.dsn, max: 1 });
+				try {
+					for (const query of statements) {
+						const plan = await planner.begin(async t => {
+							await t.unsafe("SET LOCAL enable_seqscan = off");
+							return (await t.unsafe(`EXPLAIN (GENERIC_PLAN) ${query}`)) as Array<{ "QUERY PLAN": string }>;
+						});
+						const text = plan.map(r => r["QUERY PLAN"]).join(" | ");
+						if (new RegExp(`Seq Scan on ${ids}\\b`).test(text))
+							scans.push(`${query.slice(0, 90)} => ${text.slice(0, 160)}`);
+					}
+				} finally {
+					await planner.end();
+				}
+				const range = [
+					"the store's own <table>_ids_cpath",
+					"the shared stores' migration statements",
+					"a two-column C index led by path",
+					"a DESC C index on path",
+					"the path column itself in C",
+				].includes(name);
+				expect(statements.some(query => query.includes('COLLATE "C" >='))).toBe(range);
+				const remaining = (await idRows(db)).map(([file]) => file).sort();
+				expect(remaining).toEqual(
+					[
+						`${stem} x/Kept.jsonl`,
+						`${stem}0/Kept.jsonl`,
+						...(range ? [] : [`${stem}/Gone.jsonl`, `${stem}/deep/Gone.jsonl`]),
+					].sort(),
+				);
+				expect(scans).toEqual([]);
+				results.push({
+					name,
+					opened,
+					range: statements.some(q => q.includes('COLLATE "C" >=')),
+					left: (await idRows(db)).map(([p]) => p.slice(stem.length - 4)),
+					idTableScans: scans,
+				});
+			}
+			console.log(`CIDX ${JSON.stringify(results, null, 1)}`);
+		},
+		120_000,
+	);
+}
 
 // ---- 5. The PostgreSQL append statement's newline count, replayed in transactions the test opens --------------
 it.skipIf(!PG)(
