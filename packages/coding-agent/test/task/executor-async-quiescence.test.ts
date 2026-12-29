@@ -304,11 +304,12 @@ describe("runSubprocess async quiescence fresh-yield contract", () => {
 		expect(result.handedOffJobs).toBeUndefined();
 	});
 
-	it("reminds a blocked run on every turn end until its jobs settle", async () => {
+	it("reminds a blocked run once, then waits for its jobs", async () => {
 		const harness = createAsyncSession(({ promptIndex, harness: h }) => {
-			if (promptIndex === 1) h.emitTerminalYield({ report: "REPORT: done" });
-			// Second prompt (first reminder): the model stands by and ends its turn.
-			if (promptIndex === 3) h.cancelJob();
+			if (promptIndex === 1) h.emitTerminalYield({ report: "STALE: build passing (job still running)" });
+			// Second prompt (the reminder): the model stands by and ends its turn. The
+			// job then finishes while the run waits, which supersedes the first yield.
+			if (promptIndex === 3) h.emitTerminalYield({ report: "FRESH: build failed, see job-1" });
 		});
 
 		const result = await runChild(harness, "pending-jobs-block", {
@@ -318,11 +319,11 @@ describe("runSubprocess async quiescence fresh-yield contract", () => {
 
 		expect(harness.prompts).toHaveLength(3);
 		expect(harness.prompts[1]).toContain("job-1");
-		expect(harness.prompts[2]).toContain("job-1");
+		expect(harness.prompts[2]).not.toContain("job-1");
 		expect(harness.handOffs).toEqual([]);
-		expect(harness.runEndWaits()).toBe(0);
+		expect(harness.runEndWaits()).toBe(1);
 		expect(result.exitCode).toBe(0);
-		expect(result.output).toContain("REPORT: done");
+		expect(result.output).toContain("FRESH: build failed");
 		expect(result.handedOffJobs).toBeUndefined();
 	});
 
