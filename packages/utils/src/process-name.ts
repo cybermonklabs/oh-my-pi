@@ -23,6 +23,13 @@ import * as os from "node:os";
 const PR_SET_NAME = 15;
 
 /**
+ * The name this process gave itself with {@link setProcessName}, if it did. A
+ * worker thread has its own copy of this module and of this value; on Linux its
+ * calls name only the thread itself (`prctl` names the calling thread).
+ */
+let ownName: string | undefined;
+
+/**
  * Set the JS `process.title` (except on Windows, see above) and — on Linux —
  * the kernel `comm` name.
  *
@@ -30,11 +37,34 @@ const PR_SET_NAME = 15;
  * to the `process.title`-only behavior, so it is safe to call at startup.
  */
 export function setProcessName(name: string): void {
+	ownName = name;
+	applyProcessName(name);
+}
+
+/**
+ * {@link setProcessName}, unless this process already named itself with it.
+ *
+ * omp's worker dispatcher gives every helper the generic name this way while the
+ * helper starts. A helper that serves more than one session names itself
+ * (`omp lsp mux`, `omp daemon broker`), and the two writes race: when the generic
+ * name came last, tools that walk the process tree up to the nearest `omp` took
+ * the helper for one session's omp.
+ */
+export function setDefaultProcessName(name: string): void {
+	if (ownName !== undefined) return;
+	applyProcessName(name);
+}
+
+function applyProcessName(name: string): void {
 	const platform = os.platform();
 	if (platform === "win32") return;
-	try {
-		process.title = name;
-	} catch {}
+	// `process.title` is the whole process's: a worker thread that set it would
+	// replace the main thread's name (its own copy of `ownName` cannot know it).
+	if (Bun.isMainThread) {
+		try {
+			process.title = name;
+		} catch {}
+	}
 
 	if (platform !== "linux") return;
 
