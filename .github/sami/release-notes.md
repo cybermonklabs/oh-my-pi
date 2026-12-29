@@ -67,6 +67,7 @@ Read these first.
 6. `omp gc --blobs`, which deletes stored images that no session names, is repaired for SQL session storage. A large stored image that was split into parts, whose parts were split again, now reads back whole, and `omp gc` keeps every part that a transcript names. If you still run the previous release with SQL session storage, do not run `omp gc --blobs` with `--backfill-refs` or `--apply` there: it can delete images that a stored session still names. The same holds there for `omp gc --apply` when the setting `gc.blobs` is true.
 7. In a resumed session that omp read only from its newest compaction on, `/todo` (all its forms) and `/share` now work. The previous release refused them with "Cannot walk a branch past the newest compaction's cut". `/share` uploads the whole session.
 8. `/copy` in the view of a subagent now offers the messages of that subagent's session to copy, not those of the main session.
+9. When omp hides secrets in a session that you share, `/share` now hides them in every text it uploads, except pictures and the IDs, types and times that hold the session together. The previous release hid them only in the fields it knew. For example, these were uploaded as they were: error messages of omp's side requests, messages from a parent agent to its subagent, and the resume record that omp stores with each compaction, which can hold copies of entries that extensions wrote. If you shared a session with the previous release, change any secret that could stand in such a text: everyone who has the link can read it. Sharing takes longer: with 300 MiB of text, a share took about 21 s with this step and 17 s without it.
 
 ### Compaction
 
@@ -226,6 +227,7 @@ Read these first.
     - a repair for a terminal start that stopping omp can leave hanging.
 12. omp records the file changes of each program it starts (part 2). Each running program costs omp one open file and one thread. At the usual limit of 1,024 open files, about 450 programs can run at the same time, against about 850 in the previous release, which records no file changes. Near that limit some programs run without this recording, and nothing in the result says so: at a limit of 128 open files, 107 of 1,308 written files were not reported (an earlier build of this release missed 18 of 1,297). If you start many programs at once, raise the limit before you start omp, for example with **`ulimit -n 4096`**. Under gVisor (a sandbox kernel that some container hosts use) no program is recorded at all.
 13. The Biome language server (a linter and formatter for JavaScript and TypeScript) runs in this release without these parts: it does not end Biome's whole process tree; it does not run Biome in the project's root directory; it does not write formatted text back; and a lint that ran out of time can look like a clean one. When a lint runs on a worker thread, the result of its clean-up step is lost.
+14. In a very large session (1.6 GB in the test), a message sent right after a compaction and a display reset (Alt+L) can wait about 0.6 s, against 0.5 s before. In a session a tenth of that size it waits 12 ms.
 
 ### Rate limits and retries
 
