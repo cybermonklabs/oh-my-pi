@@ -113,7 +113,11 @@ function asksForTool(message: { role?: string; content?: unknown } | undefined):
 	);
 }
 
-/** A hold on the first tool-call reply's settle, and the gate that lets it go. */
+/**
+ * A hold on the first tool-call reply's settle, and the gate that lets it go. A release point counts only once the
+ * reply is held. The watchdog counts at any time: a hold that starts after it fired lets go at once, so the row ends
+ * and fails on `releasedBy: "watchdog"` instead of waiting for a release that already passed.
+ */
 function holdGate(requestCount: () => number): {
 	hold: Hold;
 	wait: () => Promise<void>;
@@ -128,7 +132,8 @@ function holdGate(requestCount: () => number): {
 			return promise;
 		},
 		release: by => {
-			if (hold.startedAtRequests === undefined || hold.releasedBy !== undefined) return;
+			if (hold.releasedBy !== undefined) return;
+			if (hold.startedAtRequests === undefined && by !== "watchdog") return;
 			hold.releasedBy = by;
 			resolve();
 		},
@@ -236,8 +241,9 @@ async function run(replies: MockResponse[], release: Release | undefined, option
 	}
 	let finished = false;
 	if (release === "attempt-begun") {
-		// A retry attempt counts itself, then waits on the failed reply's write, which the held write is ahead of; its
-		// `auto_retry_start` comes only after that. So the count itself is read, once per turn of the event loop.
+		// On the ordinary retry path an attempt counts itself, then waits on the failed reply's write, which queues
+		// behind the held write, and emits `auto_retry_start` only after that wait (a cooling route's retry emits it
+		// before). So the count itself is read, once per turn of the event loop.
 		const poll = () => {
 			if (live.retryAttempt >= releaseAt) gate.release(release);
 			if (!finished && gate.hold.releasedBy === undefined) setImmediate(poll);
@@ -245,7 +251,8 @@ async function run(replies: MockResponse[], release: Release | undefined, option
 		setImmediate(poll);
 	}
 	const ends = retryEnds(live, requestCount);
-	const watchdog = setTimeout(() => gate.release("watchdog"), WATCHDOG_MS);
+	// Only a held row can wait on a release point; an unheld row has nothing for the watchdog to let go.
+	const watchdog = release === undefined ? undefined : setTimeout(() => gate.release("watchdog"), WATCHDOG_MS);
 	try {
 		if (release === "next-prompt") {
 			await live.prompt("Run the tool, then answer");
@@ -526,5 +533,28 @@ describe("a reply that settles after a newer retry attempt began", () => {
 				second: { continued: undefined, rebuilt: false },
 			},
 		});
+	});
+});
+
+describe("the hold gate", () => {
+	it("control: a release point before the hold begins is ignored, and one after it lets the hold go", async () => {
+		const gate = holdGate(() => 1);
+		gate.release("retry-start");
+		expect(gate.hold).toEqual({});
+
+		const held = gate.wait();
+		gate.release("retry-end");
+		await held;
+
+		expect(gate.hold).toEqual({ startedAtRequests: 1, releasedBy: "retry-end" });
+	});
+
+	it("control: a watchdog that fired before the hold began lets the hold go at once, as a failure", async () => {
+		const gate = holdGate(() => 1);
+		gate.release("watchdog");
+
+		await gate.wait();
+
+		expect(gate.hold).toEqual({ startedAtRequests: 1, releasedBy: "watchdog" });
 	});
 });
