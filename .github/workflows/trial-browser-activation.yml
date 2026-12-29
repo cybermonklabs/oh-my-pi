@@ -25,9 +25,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: line, commit: d583b3ca0ec28d8e3f1026c7860ffec008acbb01, test: "a16b11ed9b8ce32d54e2a13ff715f8ad304cfa34", n: 20, probe: 0 }
-          - { name: own-watchdog-only, commit: "a16b11ed9b8ce32d54e2a13ff715f8ad304cfa34", test: "a16b11ed9b8ce32d54e2a13ff715f8ad304cfa34", n: 20, probe: 0 }
-          - { name: repaired, commit: "eec7bf36657ad44c64597afcee3f348b11c8b424", test: "eec7bf36657ad44c64597afcee3f348b11c8b424", n: 100, probe: 300 }
+          - { name: neighbours-0, shard: 0, commit: eec7bf36657ad44c64597afcee3f348b11c8b424 }
+          - { name: neighbours-1, shard: 1, commit: eec7bf36657ad44c64597afcee3f348b11c8b424 }
+          - { name: neighbours-2, shard: 2, commit: eec7bf36657ad44c64597afcee3f348b11c8b424 }
+          - { name: neighbours-3, shard: 3, commit: eec7bf36657ad44c64597afcee3f348b11c8b424 }
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -65,22 +66,12 @@ jobs:
           res="$GITHUB_WORKSPACE/res"; mkdir -p "$res"
           git -C tree rev-parse HEAD
           cd tree/packages/coding-agent
-          f=test/tools/browser-interactions.test.ts
-          git fetch -q --depth 1 origin ${{ matrix.test }} && git checkout -q FETCH_HEAD -- "$f" || exit 2
-          git status --porcelain; git hash-object "$f"
-          timeout 2400 bun test --isolate "./$f" -t "fill ends with key events|leaves an activation spent" --rerun-each ${{ matrix.n }} > "$res/test.log" 2>&1
+          files=$(git ls-files 'test/tools/browser*.test.ts' | sort | awk 'NR%4==${{ matrix.shard }}{print "./"$0}')
+          echo "$files" | tee "$res/files.txt"
+          timeout 1500 bun test --isolate $files > "$res/test.log" 2>&1
           e=$?
-          grep -E '^ *[0-9]+ (pass|fail)$|^Ran ' "$res/test.log"
-          grep -E '^\((pass|fail)\) ' "$res/test.log" | sed -E 's/ \[[0-9.]+ms\]$//' | sort | uniq -c
-          [ ${{ matrix.probe }} = 0 ] && exit $e
-          for p in "$GITHUB_WORKSPACE"/tool/.github/trial/*.test.ts; do
-            [ -f "$p" ] || continue
-            n=$(basename "$p"); cp "$p" "test/tools/$n"
-            PROBE_N=${{ matrix.probe }} timeout 1200 bun test --isolate "./test/tools/$n" > "$res/$n.log" 2>&1
-            echo "PROBE $n exit $?"
-            grep -E '^PROBE|error:' "$res/$n.log" | cut -c1-600 | head -300
-          done
-          [ "$e" = 0 ]
+          grep -E '^ *[0-9]+ (pass|fail|skip)$|^Ran |^\((fail|skip)\)' "$res/test.log"
+          exit $e
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ always() }}
         with:
