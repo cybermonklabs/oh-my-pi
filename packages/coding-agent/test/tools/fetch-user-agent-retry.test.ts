@@ -495,7 +495,10 @@ describe("read URL refused for one user agent", () => {
 		expect(agents).toEqual(["curl/8.0"]);
 	});
 
-	type RawAnswer = { head: string; body: string; breaksOff?: boolean; stalls?: boolean; drops?: boolean };
+	/** An answer written on the wire. */
+	type RawWritten = { head: string; body: string; breaksOff?: boolean; stalls?: boolean };
+	/** An answer written on the wire, or a connection that closes with none. */
+	type RawAnswer = RawWritten | { drops: true };
 
 	/**
 	 * Serves raw HTTP/1.1, so a test writes the status line itself (a `Response` refuses LinkedIn's
@@ -519,8 +522,9 @@ describe("read URL refused for one user agent", () => {
 					const agent = /^user-agent:\s*(.*)$/im.exec(socket.data.request)?.[1]?.trim() ?? "";
 					const path = /^\S+ (\S+)/.exec(socket.data.request)?.[1] ?? "";
 					agents.push(agent);
-					const { head, body, breaksOff, stalls, drops } = answer(agent, path);
-					if (drops) return void socket.end(); // No answer at all: the read fails in transport.
+					const written = answer(agent, path);
+					if ("drops" in written) return void socket.end(); // No answer: the read fails in transport.
+					const { head, body, breaksOff, stalls } = written;
 					// A body that breaks off or stalls promises more bytes than it sends.
 					const bytes = Buffer.byteLength(body);
 					const length = breaksOff || stalls ? bytes + 1024 : bytes;
@@ -534,31 +538,31 @@ describe("read URL refused for one user agent", () => {
 		return { url: `http://127.0.0.1:${listener.port}/repos/owner/repo`, agents };
 	}
 
-	const rawArticle: RawAnswer = { head: "HTTP/1.1 200 OK\r\nContent-Type: text/html", body: ARTICLE };
-	const rawBare403: RawAnswer = { head: "HTTP/1.1 403 Forbidden\r\nContent-Type: text/html", body: "Forbidden" };
-	const rawCloudflareWall: RawAnswer = {
+	const rawArticle: RawWritten = { head: "HTTP/1.1 200 OK\r\nContent-Type: text/html", body: ARTICLE };
+	const rawBare403: RawWritten = { head: "HTTP/1.1 403 Forbidden\r\nContent-Type: text/html", body: "Forbidden" };
+	const rawCloudflareWall: RawWritten = {
 		head: "HTTP/1.1 403 Forbidden\r\nContent-Type: text/html\r\ncf-mitigated: challenge",
 		body: "<html><head><title>Just a moment...</title></head></html>",
 	};
-	const rawJsChallenge: RawAnswer = {
+	const rawJsChallenge: RawWritten = {
 		head: "HTTP/1.1 200 OK\r\nContent-Type: text/html",
 		body: '<html><body><input name="js_challenge"/></body></html>',
 	};
-	const rawRateLimited = (status: string): RawAnswer => ({
+	const rawRateLimited = (status: string): RawWritten => ({
 		head: `HTTP/1.1 ${status}\r\nContent-Type: application/json\r\nX-RateLimit-Remaining: 0`,
 		body: '{"message":"API rate limit exceeded"}',
 	});
 	/** A refusal whose media type needs normalizing. */
-	const rawLatinRefusal: RawAnswer = {
+	const rawLatinRefusal: RawWritten = {
 		head: "HTTP/1.1 403 Forbidden\r\nContent-Type: Text/Plain; charset=windows-1252\r\nX-RateLimit-Remaining: 0",
 		body: "Refused",
 	};
-	const rawRateLimited429WithoutWait: RawAnswer = {
+	const rawRateLimited429WithoutWait: RawWritten = {
 		head: "HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nX-RateLimit-Remaining: 0\r\nRetry-After: 0",
 		body: '{"message":"API rate limit exceeded"}',
 	};
 	/** A connection that closes before any answer: the transport error a caller sees. */
-	const rawDroppedConnection: RawAnswer = { head: "", body: "", drops: true };
+	const rawDroppedConnection: RawAnswer = { drops: true };
 	/** Answers the given responses in turn, then the article for every request after them. */
 	function inTurn(...answers: RawAnswer[]): () => RawAnswer {
 		let next = 0;
@@ -620,6 +624,7 @@ describe("read URL refused for one user agent", () => {
 		outcome: string;
 		headers?: Record<string, string>;
 		before?: RawAnswer[];
+		marks?: string[];
 		status: string;
 		code: number;
 		blockedBy?: string;
@@ -685,6 +690,7 @@ describe("read URL refused for one user agent", () => {
 		{
 			outcome: "its HTTP 503 to the second user agent, with no wall saved",
 			before: [rawBare403],
+			marks: ["curl/", "TextBot"],
 			status: "503 Service Unavailable",
 			code: 503,
 			contentType: "application/json",
@@ -693,6 +699,7 @@ describe("read URL refused for one user agent", () => {
 		{
 			outcome: "its HTTP 503 after an earlier agent's connection dropped",
 			before: [rawDroppedConnection],
+			marks: ["curl/", "TextBot"],
 			status: "503 Service Unavailable",
 			code: 503,
 			contentType: "application/json",
@@ -719,7 +726,17 @@ describe("read URL refused for one user agent", () => {
 		},
 	])(
 		"reports $outcome when a rate-limited refusal's body breaks off, asking again under no agent",
-		async ({ headers = {}, before = [], status, code, blockedBy, contentType, content = "", readError }) => {
+		async ({
+			headers = {},
+			before = [],
+			marks = [],
+			status,
+			code,
+			blockedBy,
+			contentType,
+			content = "",
+			readError,
+		}) => {
 			const { url, agents } = serveRaw(inTurn(...before, { ...rawRateLimited(status), breaksOff: true }));
 
 			const result = await loadPage(url, { headers });
@@ -731,6 +748,8 @@ describe("read URL refused for one user agent", () => {
 			expect(result.content).toBe(content);
 			expect(result.error).toBe(readError ? await brokenBodyError() : undefined);
 			expect(agents).toHaveLength(before.length + 1);
+			// Where the row names them, the agents that asked, in order.
+			for (const [sent, mark] of marks.entries()) expect(agents[sent]).toContain(mark);
 		},
 	);
 
@@ -858,14 +877,14 @@ describe("read URL refused for one user agent", () => {
 			() =>
 				new Response(null, {
 					status: 503,
-					headers: { "content-type": "Text/Plain; charset=UTF-8", "cf-mitigated": "challenge", ...counter },
+					headers: { "content-type": "Text/Html; charset=UTF-8", "cf-mitigated": "challenge", ...counter },
 				}),
 		);
 
 		const result = await loadPage(url, { method: "HEAD" });
 
 		expect(result.status).toBe(503);
-		expect(result.contentType).toBe("text/plain");
+		expect(result.contentType).toBe("text/html");
 		// A counted refusal is read as itself: a wall its header names is reported only where the
 		// rotation saved it, so the bodyless answer carries none of its own.
 		expect(result.blockedBy).toBeUndefined();
@@ -927,7 +946,10 @@ describe("read URL refused for one user agent", () => {
 			expect(result.finalUrl).toBe(url.replace("/repos/owner/repo", "/wall"));
 			expect(result.contentType).toBe("text/html");
 			expect(result.error).toBeUndefined();
+			// The saved wall's own body, which the rotation never read, not the refusal's.
+			expect(result.content).toBe("");
 			expect(agents).toHaveLength(3); // curl, curl again after the redirect, then TextBot.
+			expect(agents[2]).toContain("TextBot");
 		},
 	);
 
@@ -1231,6 +1253,7 @@ describe("read URL refused for one user agent", () => {
 			setTimeout(() => controller.abort(), 0);
 			return response;
 		};
+		const wait = vi.spyOn(scheduler, "wait");
 		const started = performance.now();
 
 		await expect(
@@ -1238,6 +1261,9 @@ describe("read URL refused for one user agent", () => {
 				within(loadPage(url, { headers: { "User-Agent": "omp/test" }, signal: controller.signal })),
 			),
 		).rejects.toBeInstanceOf(ToolAbortError);
+		// The cancel lands inside the wait the Retry-After asked for, which is where it must.
+		expect(wait).toHaveBeenCalledTimes(1);
+		expect(wait.mock.calls[0]?.[0]).toBe(10_000);
 		expect(performance.now() - started).toBeLessThan(5_000);
 		expect(agents).toEqual(["omp/test"]);
 	});
