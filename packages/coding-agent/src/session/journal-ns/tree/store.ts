@@ -334,6 +334,11 @@ export interface TreeAdapter {
 		readonly version: ByteProof;
 	}): Promise<string | NsRefusal | Unknown>;
 	releaseCapture(token: string): Promise<void>;
+	/**
+	 * C1.1: false once the store's own renewal of `token` found the reservation gone, which ends the capture;
+	 * undefined on a store that cannot say, which holds its reservations while this process lives.
+	 */
+	captureHeld?(token: string): boolean | undefined;
 	/** Set when `reserveCapture` itself shows that the source holds the version (file, under the family's gate). */
 	readonly captureChecksSource?: boolean;
 }

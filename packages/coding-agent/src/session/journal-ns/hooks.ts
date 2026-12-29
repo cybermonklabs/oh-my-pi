@@ -41,7 +41,8 @@ export interface JournalNsHooks {
 	 * A step of the tree ledger: the multi-scope commit's writes on file (`intent-copy`, `intent-copies`,
 	 * `intent-marks`, `intent-commit`, `intent-update`, `intent-cleanup`), and the points between a check and its
 	 * guarded commit or between two commits (`placement-gates`, before a placement takes its gates;
-	 * `admission-checked`; `predecessor-read`, after a keyed mutation reads its predecessor; `placement-published`).
+	 * `admission-checked`; `predecessor-read`, after a keyed mutation reads its predecessor; `placement-published`;
+	 * `capture-flush`, after a capture reservation's file is locked, before its directory is flushed).
 	 */
 	treeStep?(step: string, detail: string): void;
 }

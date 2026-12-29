@@ -190,13 +190,16 @@ export interface SqlTreeBackend {
 	write(work: (executor: SqlSessionStorageTransaction) => Promise<void>): Promise<void>;
 	/**
 	 * C1.1: record a capture reservation of `path`, in one transaction that locks its session row first, live for the
-	 * store's lease expiry on the database clock and renewed each heartbeat until `releaseCapture`. Every delete,
-	 * rename, rewrite and title edit of the path reads its live reservations last in its own transaction, under its
-	 * row locks, and refuses with {@link SessionCaptureReservedError}. A store that stopped (its process killed, its
-	 * connection gone) renews nothing, so its reservations expire.
+	 * store's lease expiry on the database clock and renewed each heartbeat until `releaseCapture`. A renewal needs
+	 * an unexpired row, so an expired reservation is never revived. Every delete, rename, rewrite and title edit of
+	 * the path reads its live reservations last in its own transaction, under its row locks, and refuses with
+	 * {@link SessionCaptureReservedError}. A store that stopped (its process killed, its connection gone) renews
+	 * nothing, so its reservations expire.
 	 */
 	reserveCapture(path: string): Promise<string>;
 	releaseCapture(token: string): Promise<void>;
+	/** C1.1: false once a renewal found `token`'s reservation expired; true while the store still holds it. */
+	captureHeld(token: string): boolean;
 }
 
 /** Milliseconds since the epoch on the database clock, read when the statement runs. */
@@ -4777,6 +4780,8 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	#treeTables: Promise<void> | undefined;
 	/** Each capture reservation this store made, by token: its path and its renewal timer (see `reserveCapture`). */
 	readonly #captureBeats = new Map<string, { path: string; timer: ReturnType<typeof setInterval> }>();
+	/** The tokens a renewal found expired (see `#beatCapture`): their captures end with a refusal. */
+	readonly #captureLost = new Set<string>();
 	/** Whether `<t>_capt` was found: a table once made stays, so later checks skip the look (see #refuseCaptured). */
 	#capturesSeen = false;
 	readonly #expiryMs: number;
@@ -7374,6 +7379,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				if (!held) return;
 				clearInterval(held.timer);
 				this.#captureBeats.delete(token);
+				this.#captureLost.delete(token);
 				const remove = statement(
 					this.#adapter,
 					`DELETE FROM ${tables.captures} WHERE path = @path AND token = @token`,
@@ -7382,6 +7388,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 					await run(transaction, remove, { path: held.path, token });
 				});
 			},
+			captureHeld: token => !this.#captureLost.has(token),
 		};
 		return this.#tree;
 	}
@@ -8685,19 +8692,34 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		}
 	}
 
-	/** Renew the capture reservation `token` of `path` each heartbeat, until it is released. */
+	/**
+	 * Renew the capture reservation `token` of `path` each heartbeat, until it is released. The renewal needs a row
+	 * that has not expired on the database clock, so a renewal that arrives late never revives one (C1.1); the read
+	 * that follows it, in the same transaction, finds the reservation gone and ends the capture.
+	 */
 	#beatCapture(captures: string, path: string, token: string): void {
 		const renew = statement(
 			this.#adapter,
 			`UPDATE ${captures} SET expires_ms = ${databaseNowMs(this.#adapter)} + ${Math.trunc(this.#expiryMs)} ` +
-				"WHERE path = @path AND token = @token",
+				`WHERE path = @path AND token = @token AND expires_ms > ${databaseNowMs(this.#adapter)}`,
+		);
+		const live = statement(
+			this.#adapter,
+			`SELECT token FROM ${captures} WHERE path = @path AND token = @token ` +
+				`AND expires_ms > ${databaseNowMs(this.#adapter)}`,
 		);
 		const timer = setInterval(() => {
+			let held = true;
 			this.#transaction("tree.write", async transaction => {
 				await run(transaction, renew, { path, token });
-			}).catch(() => {
-				// A renewal that fails leaves the reservation to expire, as a stopped store's does.
-			});
+				held = (await run(transaction, live, { path, token })).length === 1;
+			})
+				.then(() => {
+					if (!held) this.#captureLost.add(token);
+				})
+				.catch(() => {
+					// A renewal that fails leaves the reservation to expire, as a stopped store's does.
+				});
 		}, this.#heartbeatMs);
 		timer.unref?.();
 		this.#captureBeats.set(token, { path, timer });

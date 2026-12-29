@@ -890,20 +890,24 @@ function titleSlot(title: string): string {
 
 describe("journal-ns tree ledger on file: a capture reservation protects the source version (design C1.1)", () => {
 	let fx: TreeFixture;
+	/** The reservations the cases hold: a reservation whose holder drops it releases itself (C1.1). */
+	let kept: object[] = [];
 	beforeEach(() => {
 		fx = fileFixture();
+		kept = [];
 	});
 	afterEach(async () => {
 		await fx.remove();
 	});
 
-	/** A journal at `s1.jsonl` and a capture of it reserved, not yet retained. */
+	/** A journal at `s1.jsonl` and a capture of it reserved, not yet retained and held by the case. */
 	async function reservedSource(text: (sessionId: string) => string) {
 		const sessionId = randomUUID();
 		const key = fx.key("s1.jsonl");
 		const bytes = text(sessionId);
 		const incarnation = publishJournal(key, sessionId, bytes).incarnation!;
-		ok((await reserveCapture(fx.store, { key, incarnation, version: proofOfBytes(Buffer.from(bytes)) })) as object);
+		const version = proofOfBytes(Buffer.from(bytes));
+		kept.push(ok(await reserveCapture(fx.store, { key, incarnation, version })) as object);
 		return { sessionId, key, text: bytes };
 	}
 
@@ -934,6 +938,53 @@ describe("journal-ns tree ledger on file: a capture reservation protects the sou
 		const { sessionId, key } = await reservedSource(id => header(id) + record("a"));
 		const deleted = await deleteKind(key, sessionId);
 		expect({ deleted, present: fs.existsSync(key) }).not.toEqual({ deleted: "retired", present: false });
+	});
+
+	it("a capture whose directory flush fails holds nothing: the source's next retirement proceeds", async () => {
+		const sessionId = randomUUID();
+		const key = fx.key("s1.jsonl");
+		const bytes = header(sessionId) + record("a");
+		const incarnation = publishJournal(key, sessionId, bytes).incarnation!;
+		const version = proofOfBytes(Buffer.from(bytes));
+		__setJournalNsHooksForTests({
+			treeStep(step) {
+				if (step !== "capture-flush") return;
+				throw Object.assign(new Error("the directory flush failed"), { code: "EIO" });
+			},
+		});
+		let answer: unknown;
+		try {
+			answer = await reserveCapture(fx.store, { key, incarnation, version });
+		} finally {
+			__setJournalNsHooksForTests(undefined);
+		}
+		expect(isRefusal(answer) ? "refused" : JSON.stringify(answer)).toBe("refused");
+		expect(reservationsBeside(key)).toEqual([]);
+		expect(await deleteKind(key, sessionId)).toBe("retired");
+		expect(fs.existsSync(key)).toBe(false);
+	});
+
+	it("a capture reservation its caller drops releases itself: the source's delete proceeds", async () => {
+		const sessionId = randomUUID();
+		const key = fx.key("s1.jsonl");
+		const bytes = header(sessionId) + record("a");
+		const incarnation = publishJournal(key, sessionId, bytes).incarnation!;
+		const version = proofOfBytes(Buffer.from(bytes));
+		// The handle never leaves this call, so nothing holds it once the call returns.
+		await (async () => {
+			ok(await reserveCapture(fx.store, { key, incarnation, version }));
+		})();
+		// Control: the reservation was recorded, so the check below can fail.
+		expect(reservationsBeside(key)).toHaveLength(1);
+		// No fake clock drives a collection: the loop waits on the reservation going, not on a duration.
+		const deadline = Date.now() + 20_000;
+		while (reservationsBeside(key).length > 0 && Date.now() < deadline) {
+			Bun.gc(true);
+			await Bun.sleep(10);
+		}
+		expect(reservationsBeside(key)).toEqual([]);
+		expect(await deleteKind(key, sessionId)).toBe("retired");
+		expect(fs.existsSync(key)).toBe(false);
 	});
 
 	it("a reserved, not yet retained capture makes the source's replacement refuse", async () => {
@@ -1013,6 +1064,8 @@ import { FileSessionStorage } from ${JSON.stringify(sessionStorage)};
 const store = ns.treeStoreFor(new FileSessionStorage());
 const version = ns.proofOfBytes(Buffer.from(${JSON.stringify(text)}));
 const reserved = await ns.reserveCapture(store, { key: ${JSON.stringify(key)}, incarnation: ${JSON.stringify(incarnation)}, version });
+// Held while this process lives: a reservation its holder drops releases itself (C1.1).
+globalThis.capture = reserved;
 say({ reserved: "__brand" in reserved ? "reserved" : reserved });
 await waitLine();
 `);

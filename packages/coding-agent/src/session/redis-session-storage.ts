@@ -141,6 +141,8 @@ export interface RedisTreeBackend {
 	 */
 	reserveCapture(path: string): Promise<string>;
 	releaseCapture(token: string): Promise<void>;
+	/** C1.1: false once a renewal found `token`'s reservation expired; true while the store still holds it. */
+	captureHeld(token: string): boolean;
 }
 
 let treeFault = "";
@@ -2144,6 +2146,8 @@ class RedisSessionStorageBackend implements SessionStorageBackend {
 	readonly #captureLease: { expiryMs: number; heartbeatMs: number };
 	/** Each capture reservation this store made, by token: its path and its renewal timer (see `CAPTURE_SCRIPT`). */
 	readonly #captureBeats = new Map<string, { path: string; timer: ReturnType<typeof setInterval> }>();
+	/** The tokens a renewal found expired (see `CAPTURE_SCRIPT`): their captures end with a refusal. */
+	readonly #captureLost = new Set<string>();
 
 	constructor(options: RedisSessionStorageOptions) {
 		this.#client = options.client;
@@ -3131,9 +3135,14 @@ class RedisSessionStorageBackend implements SessionStorageBackend {
 				const token = crypto.randomUUID();
 				await this.#capture("reserve", path, token);
 				const timer = setInterval(() => {
-					this.#capture("renew", path, token).catch(() => {
-						// A renewal that fails leaves the reservation to expire, as a stopped store's does.
-					});
+					this.#capture("renew", path, token)
+						.then(renewed => {
+							// C1.1: the script refuses a renewal of a reservation that expired; the capture ends there.
+							if (!renewed) this.#captureLost.add(token);
+						})
+						.catch(() => {
+							// A renewal that fails leaves the reservation to expire, as a stopped store's does.
+						});
 				}, this.#captureLease.heartbeatMs);
 				timer.unref?.();
 				this.#captureBeats.set(token, { path, timer });
@@ -3144,8 +3153,10 @@ class RedisSessionStorageBackend implements SessionStorageBackend {
 				if (!held) return;
 				clearInterval(held.timer);
 				this.#captureBeats.delete(token);
+				this.#captureLost.delete(token);
 				await this.#capture("release", held.path, token);
 			},
+			captureHeld: token => !this.#captureLost.has(token),
 		};
 	}
 }

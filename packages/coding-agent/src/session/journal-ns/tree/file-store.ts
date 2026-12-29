@@ -1184,10 +1184,20 @@ async function reserveCapture(input: {
 				return unknown(`the lease of the new capture reservation ${file} is held by another process`, input.key);
 			}
 			captureLeases.set(file, lease);
+			step("capture-flush", file);
 			fsyncDirectory(path.dirname(file));
 			return file;
 		} catch (error) {
-			if (file !== undefined && !captureLeases.has(file)) fs.rmSync(file, { force: true });
+			// Nothing is handed to the caller, so nothing holds the source: the reservation's file and its lease go.
+			if (file !== undefined) {
+				try {
+					fs.rmSync(file, { force: true });
+				} catch {
+					// The lease still goes: a reservation nobody holds refuses nothing once this process ends.
+				}
+				captureLeases.get(file)?.close();
+				captureLeases.delete(file);
+			}
 			return ioRefusal(input.key, error);
 		}
 	});

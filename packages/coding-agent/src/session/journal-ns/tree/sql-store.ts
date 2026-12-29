@@ -298,6 +298,10 @@ class SqlTreeAdapter implements TreeAdapter {
 		}
 	}
 
+	captureHeld(token: string): boolean {
+		return this.#sql.captureHeld(token);
+	}
+
 	async readCapability(childKey: string): Promise<CapabilityState | undefined | Unknown> {
 		const failed = this.#failedRead(childKey);
 		if (failed) return failed;

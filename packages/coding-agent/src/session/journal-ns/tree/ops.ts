@@ -920,6 +920,25 @@ export async function sealSourceScope(
 const captureTokens = new WeakMap<CaptureReservation, string>();
 
 /**
+ * C1.1: the reservation of a capture its caller drops, neither retained nor refused, goes with the handle. Without
+ * it a dropped handle holds the source's deletes, renames, rewrites and title edits for the life of the process.
+ */
+const droppedCaptures = new FinalizationRegistry<{ adapter: TreeAdapter; token: string }>(({ adapter, token }) => {
+	void adapter.releaseCapture(token);
+});
+
+/**
+ * C1.1: the refusal a capture ends with when the store no longer holds its reservation, so the source was
+ * unprotected while the capture ran. A store that cannot say (it keeps a reservation while this process lives)
+ * reports nothing and the capture goes on.
+ */
+function captureLost(adapter: TreeAdapter, capture: CaptureReservation): NsRefusal | undefined {
+	const token = captureTokens.get(capture);
+	if (token === undefined || adapter.captureHeld?.(token) !== false) return undefined;
+	return changed(capture.sourceKey, "the capture reservation was lost before the frontier was retained");
+}
+
+/**
  * C1.1: hold a source version for capture; the store's body at `key` must still start with that version. The store
  * records a durable reservation, which makes every operation that ends the source's bytes refuse until
  * `retainFrontier` confirms or refuses the capture. On a store that does not check the source as it reserves, the check
@@ -948,6 +967,7 @@ export async function reserveCapture(
 		version: source.version,
 	};
 	captureTokens.set(capture, token);
+	droppedCaptures.register(capture, { adapter, token }, capture);
 	return issued(capture, store);
 }
 
@@ -966,6 +986,7 @@ export async function retainFrontier(
 		// Confirmed or refused, the capture no longer depends on the live source (C1.1).
 		const token = captureTokens.get(capture);
 		captureTokens.delete(capture);
+		droppedCaptures.unregister(capture);
 		if (token !== undefined) await adapter.releaseCapture(token);
 	}
 }
@@ -981,6 +1002,8 @@ async function retainCaptured(
 	if (!sameProof(proofOfBytes(all), capture.version)) {
 		return changed(capture.sourceKey, "the retained bytes are not the captured version");
 	}
+	const unprotected = captureLost(adapter, capture);
+	if (unprotected) return unprotected;
 	const ref = await adapter.putRetained({
 		originKey: capture.sourceKey,
 		incarnation: capture.incarnation,
@@ -999,6 +1022,8 @@ async function retainCaptured(
 			evidence: [],
 		};
 	}
+	const expired = captureLost(adapter, capture);
+	if (expired) return expired;
 	return ref;
 }
 

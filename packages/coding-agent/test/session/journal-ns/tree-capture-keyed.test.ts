@@ -3,9 +3,11 @@
  * Redis: a field of the generation hash; memory: the process), and each operation of the store that ends the source's
  * bytes (an unlink, the session delete, a rename from or onto it, a rewrite, a title edit) refuses while the
  * reservation is live, from any client, in the same step as its change. A reservation whose store stopped renewing it
- * holds nothing once it expired, and a reservation the source check refuses is released.
+ * holds nothing once it expired, a renewal never revives an expired one, a capture whose renewal was lost is
+ * refused instead of retained, a key holding a NUL is refused, and a reservation the source check refuses is
+ * released.
  */
-import { describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it } from "bun:test";
 import { randomUUID } from "node:crypto";
 import { RedisClient } from "bun";
 import { proofOfBytes, reserveCapture, retainFrontier } from "../../../src/session/journal-ns";
@@ -27,6 +29,13 @@ interface Stores {
 	readonly other: TreeFixture;
 	/** Cut the reserver's connection: every later command of it fails, as a killed process's would. */
 	cut(): void;
+	/** The store's own reservation rows, where the fixture reaches them (SQL: `<t>_capt` on its own connection). */
+	readonly captures?: {
+		/** Expire every reservation on the database clock, as a store that stopped renewing them leaves them. */
+		expire(): Promise<void>;
+		/** Remove every reservation, as its release or a sweep of the expired rows does. */
+		drop(): Promise<void>;
+	};
 	dispose(): Promise<void>;
 }
 
@@ -109,6 +118,14 @@ async function sqlStores(adapter: (typeof LEASE_BACKENDS)[number]["adapter"], ur
 		cut: () => {
 			state.cut = true;
 		},
+		captures: {
+			expire: async () => {
+				await db.sql(`UPDATE ${db.table}_capt SET expires_ms = 0`);
+			},
+			drop: async () => {
+				await db.sql(`DELETE FROM ${db.table}_capt`);
+			},
+		},
 		dispose,
 	};
 }
@@ -117,15 +134,24 @@ const STORES: ReadonlyArray<{
 	readonly name: string;
 	readonly enabled: boolean;
 	readonly keyed: boolean;
+	/** Whether the fixture reaches the store's own reservation rows ({@link Stores.captures}). */
+	readonly reaches: boolean;
 	readonly open: () => Promise<Stores>;
 }> = [
-	{ name: "memory", enabled: true, keyed: false, open: memoryStores },
-	{ name: "fake Redis", enabled: true, keyed: true, open: () => redisStores(undefined) },
-	{ name: "Redis", enabled: REDIS_URL !== undefined, keyed: true, open: () => redisStores(REDIS_URL) },
+	{ name: "memory", enabled: true, keyed: false, reaches: false, open: memoryStores },
+	{ name: "fake Redis", enabled: true, keyed: true, reaches: false, open: () => redisStores(undefined) },
+	{
+		name: "Redis",
+		enabled: REDIS_URL !== undefined,
+		keyed: true,
+		reaches: false,
+		open: () => redisStores(REDIS_URL),
+	},
 	...LEASE_BACKENDS.map(({ adapter, url }) => ({
 		name: adapter,
 		enabled: url !== undefined,
 		keyed: true,
+		reaches: true,
 		open: () => sqlStores(adapter, url!),
 	})),
 ];
@@ -149,16 +175,27 @@ async function* once(text: string) {
 	yield Buffer.from(text);
 }
 
+/**
+ * The reservations the cases hold: a reservation whose holder drops it releases itself (C1.1), so a case that
+ * leaves one to the collector would hold nothing.
+ */
+const kept: object[] = [];
+
+afterEach(() => {
+	kept.length = 0;
+});
+
 async function reserved(fx: TreeFixture, key: string, text: string) {
 	const incarnation = await fx.put(key, text);
 	const reservation = await reserveCapture(fx.store, { key, incarnation, version: proofOfBytes(Buffer.from(text)) });
 	if (!("__brand" in reservation)) throw new Error(`not reserved: ${JSON.stringify(reservation)}`);
+	kept.push(reservation);
 	return reservation;
 }
 
 const REFUSED = "SessionCaptureReservedError";
 
-for (const { name, enabled, keyed, open } of STORES) {
+for (const { name, enabled, keyed, reaches, open } of STORES) {
 	describe.skipIf(!enabled)(`journal-ns capture reservations on ${name}`, () => {
 		it("a live reservation refuses every operation that ends its source, from any client", async () => {
 			const stores = await open();
@@ -247,5 +284,65 @@ for (const { name, enabled, keyed, open } of STORES) {
 				}
 			},
 		);
+
+		it.skipIf(!reaches)("a reservation whose expiry passed is not revived by a renewal", async () => {
+			const stores = await open();
+			try {
+				const { reserver, other } = stores;
+				const key = reserver.key("x.jsonl");
+				const text = header("x");
+				await reserved(reserver, key, text);
+				await refreshed(other);
+				// Control: while the reservation is live, the delete refuses.
+				expect(await outcome(() => other.storage.unlink(key))).toBe(REFUSED);
+				await stores.captures!.expire();
+				// Real waits: the expiry is on the database's clock, which no fake timer moves. Long enough for
+				// several renewals, none of which may write the expired row back.
+				await Bun.sleep(4 * SHORT_LEASE.heartbeatMs);
+				await refreshed(other);
+				expect(await outcome(() => other.storage.unlink(key))).toBe("done");
+				expect(await other.read(key)).toBeUndefined();
+			} finally {
+				await stores.dispose();
+			}
+		});
+
+		it.skipIf(!reaches)("a capture whose renewal was lost is refused, not retained", async () => {
+			const stores = await open();
+			try {
+				const { reserver } = stores;
+				const key = reserver.key("y.jsonl");
+				const text = header("y");
+				const reservation = await reserved(reserver, key, text);
+				// Control: the capture of a reservation the store still holds retains.
+				const held = await reserved(reserver, reserver.key("z.jsonl"), header("z"));
+				expect("objectId" in (await retainFrontier(held, once(header("z")))) ? "retained" : "refused").toBe(
+					"retained",
+				);
+				await stores.captures!.drop();
+				// Real waits: the renewal runs on the store's own heartbeat, which no fake timer moves.
+				await Bun.sleep(4 * SHORT_LEASE.heartbeatMs);
+				const answer = await retainFrontier(reservation, once(text));
+				expect("objectId" in answer ? "retained" : answer.kind).toBe("changed");
+			} finally {
+				await stores.dispose();
+			}
+		});
+
+		it.skipIf(!keyed)("a key holding a NUL is refused: the store's own field names are NUL-delimited", async () => {
+			const stores = await open();
+			try {
+				const { reserver } = stores;
+				const key = `${reserver.key("n.jsonl")}\u0000shadow`;
+				const refused = await reserveCapture(reserver.store, {
+					key,
+					incarnation: "i1",
+					version: proofOfBytes(Buffer.from(header("n"))),
+				});
+				expect(refused).toMatchObject({ kind: "unsupported", path: key });
+			} finally {
+				await stores.dispose();
+			}
+		});
 	});
 }

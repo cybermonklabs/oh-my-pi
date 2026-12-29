@@ -161,6 +161,8 @@ class RedisTreeAdapter implements TreeAdapter {
 	canonicalKey(key: string): string | NsRefusal {
 		// A lone surrogate has no UTF-8 spelling: the key Redis would store is another key's.
 		if (!key.isWellFormed()) return { kind: "unsupported", path: key, reason: "a key holds a lone surrogate" };
+		// The capture and spend field names of the generation hash are NUL-delimited: a NUL in a key collides.
+		if (key.includes("\0")) return { kind: "unsupported", path: key, reason: "a key holds a NUL character" };
 		return key;
 	}
 
@@ -248,6 +250,10 @@ class RedisTreeAdapter implements TreeAdapter {
 		} catch {
 			// Its renewals stopped: the reservation expires.
 		}
+	}
+
+	captureHeld(token: string): boolean {
+		return this.#redis.captureHeld(token);
 	}
 
 	async readCapability(childKey: string): Promise<CapabilityState | undefined | NsRefusal | Unknown> {
