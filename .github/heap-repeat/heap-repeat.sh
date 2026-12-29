@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# heap-repeat.sh <tree> <n>: compaction-live-context-release.test.ts n times, each in a process of its own.
+# heap-repeat.sh <tree> <n> [test file]: the file n times, each in a process of its own.
 # Prints one line per run and a count. Exit 0 when n runs gave a reading, whatever they read.
 set -uo pipefail
 tree=$1 n=$2 logs=${HEAP_LOGS:-$(mktemp -d)}
-file=test/session/compaction-live-context-release.test.ts
+file=${3:-test/session/compaction-live-context-release.test.ts}
 mkdir -p "$logs"
 git -C "$tree" log --format='TREE %H %s' -n 1
 pass=0 fail=0 unknown=0

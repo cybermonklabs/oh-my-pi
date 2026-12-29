@@ -1,8 +1,8 @@
 name: abort heap repeat
 
-# Scratch branch infra-8609/abort-heap-repeat only (INFRA-8609, OmpRepairs): is the failure of
-# compaction-live-context-release.test.ts at 2f4f0d5ecbf1 (sami checks run 52452769538) a loss or an unsteady test?
-# 20 runs per commit, each in a process of its own. Gates nothing.
+# Scratch branch infra-8609/abort-heap-repeat only (INFRA-8609, OmpRepairs): agent-session-prompt-cache-arm-release
+# failed once at 0cc019a9dae3 (sami checks run 52461050932). 150 runs per commit, each in a process of its own.
+# Gates nothing.
 on:
   push:
     branches: [infra-8609/abort-heap-repeat]
@@ -22,11 +22,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { what: "1 abort 4ec624dad4a0", sha: 4ec624dad4a018266630f4b890c12965df716d86 }
-          - { what: "2 test ae2afc90921e", sha: ae2afc90921ec4460bab0fa90627e9267dd78f6e }
-          - { what: "3 before the map 4f4b9855757e", sha: 4f4b9855757e593a7be1596dbccf216713ed5cc4 }
-          - { what: "4 map 2f4f0d5ecbf1", sha: 2f4f0d5ecbf12d05250e50ea40d59ee8113b2694 }
-          - { what: "5 repair 0cc019a9dae3", sha: 0cc019a9dae3ec0bacc106a722093263c6047433 }
+          - { what: "1 base 334bd0c8de76", sha: 334bd0c8de76cf0ce74b22ed72c5c30b0ae8a1ed }
+          - { what: "2 before the map 4f4b9855757e", sha: 4f4b9855757e593a7be1596dbccf216713ed5cc4 }
+          - { what: "3 map 2f4f0d5ecbf1", sha: 2f4f0d5ecbf12d05250e50ea40d59ee8113b2694 }
+          - { what: "4 repair 0cc019a9dae3", sha: 0cc019a9dae3ec0bacc106a722093263c6047433 }
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -48,10 +47,10 @@ jobs:
           path: ${{ github.workspace }}/tree/packages/natives/native
       - name: bun and packages
         run: bash tool/.github/heap-repeat/setup.sh "$GITHUB_WORKSPACE/tree"
-      - name: 20 runs
+      - name: 150 runs
         env:
           HEAP_LOGS: ${{ github.workspace }}/heap-logs
-        run: bash tool/.github/heap-repeat/heap-repeat.sh "$GITHUB_WORKSPACE/tree" 20 | tee "$GITHUB_STEP_SUMMARY"
+        run: bash tool/.github/heap-repeat/heap-repeat.sh "$GITHUB_WORKSPACE/tree" 150 test/agent-session-prompt-cache-arm-release.test.ts | tee "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ always() }}
         with:
