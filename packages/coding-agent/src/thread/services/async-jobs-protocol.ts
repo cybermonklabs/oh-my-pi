@@ -216,6 +216,11 @@ export type AsyncJobManagerProtocol = {
 	/** Read on main, as {@link inspectResult} is; it hands over no result, so the wire viewer takes no holder. */
 	resultIsOpenTo: RpcMethod<[ref: AsyncJobResultRef, viewer: ViewerWire], boolean>;
 	resultClaimHolder: RpcMethod<[jobId: string, registration?: string], ResultClaimHolder | undefined>;
+	/**
+	 * The asking entries of the conversation the result of `ref`'s own registration is bound to: the viewer's thread
+	 * reads them to answer `holdsAsk` for that registration, never for whichever row an id names now.
+	 */
+	resultAskingEntries: RpcMethod<[ref: AsyncJobResultRef], string[]>;
 	cancelAll: RpcMethod<[filter: AsyncJobFilter | undefined, reason: unknown], void>;
 	evictCompletedJobs: RpcMethod<[filter: AsyncJobFilter | undefined], number>;
 	waitForAll: RpcMethod<[], void>;

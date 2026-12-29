@@ -53,7 +53,6 @@ import type {
 } from "../../async/job-manager";
 import { DELIVERY_REFUSED, reportUndeliveredOwnerResult, sinkTakesJob } from "../../async/job-manager";
 import { logger } from "@oh-my-pi/pi-utils";
-import { holdsAnAsk } from "../../irc/owner-report";
 import type { JobTextSource, JobWidgetInputs, JobWidgetRegistry } from "../../job-widgets/types";
 import type { RemoteObject } from "../rpc";
 import {
@@ -473,11 +472,14 @@ export class RemoteAsyncJobManager implements AsyncJobManagerApi {
 
 	/** Whether the branch of this thread still holds one of the asks the row names; read here, decided on main. */
 	#holdsAsk(ref: AsyncJobResultRef, holdsEntry: ((entryId: string) => boolean) | undefined): boolean {
-		// With no entry test, every ask of the row counts as the caller's ({@link holdsAnAsk}), so the row itself is
-		// not read: a report's claim and a sink's view ask nothing of the owner's conversation, and this thread
-		// makes no call over the wire for them.
+		// With no entry test, every ask of the row counts as the caller's (`holdsAnAsk` of irc/owner-report), so no entry is read:
+		// a report's claim and a sink's view ask nothing of the owner's conversation, and this thread makes no call
+		// over the wire for them.
 		if (!holdsEntry) return true;
-		return holdsAnAsk(this.getJob(ref.id)?.ownerConversation, holdsEntry);
+		// The entries of the registration the result belongs to, which main resolves the same way, and not the ones
+		// of whichever row holds the id here: a later job takes a freed id, and its ask is not this result's.
+		const entries = this.#remote.callSync("resultAskingEntries", ref);
+		return entries.length === 0 || entries.some(entryId => holdsEntry(entryId) !== false);
 	}
 
 	/** Read on main, as {@link claimResult} is; the asking turn is read here, on the viewer's thread. */
@@ -494,6 +496,10 @@ export class RemoteAsyncJobManager implements AsyncJobManagerApi {
 			instanceId: viewer.instanceId,
 			holdsAsk: this.#holdsAsk(ref, viewer.holdsEntry),
 		});
+	}
+
+	resultAskingEntries(ref: AsyncJobResultRef): string[] {
+		return this.#remote.callSync("resultAskingEntries", ref);
 	}
 
 	resultClaimHolder(jobId: string, registration?: string): ResultClaimHolder | undefined {

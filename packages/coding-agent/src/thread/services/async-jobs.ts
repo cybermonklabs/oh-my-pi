@@ -340,6 +340,7 @@ function serveManager(threadId: ThreadId): RpcServe<AsyncJobManager, AsyncJobMan
 		resultIsOpenTo: (manager, ref, viewer) =>
 			manager.resultIsOpenTo(ref, { instanceId: viewer.instanceId, holdsEntry: branchOf(viewer.holdsAsk) }),
 		resultClaimHolder: (manager, jobId, registration) => manager.resultClaimHolder(jobId, registration),
+		resultAskingEntries: (manager, ref) => manager.resultAskingEntries(ref),
 		cancelAll: (manager, filter, reason) => manager.cancelAll(filter, fromWireReason(reason)),
 		evictCompletedJobs: (manager, filter) => manager.evictCompletedJobs(filter),
 		getOwnedRegistrations: (manager, ownerId) => manager.getOwnedRegistrations(ownerId),
