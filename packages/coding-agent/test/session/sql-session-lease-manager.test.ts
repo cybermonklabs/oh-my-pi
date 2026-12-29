@@ -1589,6 +1589,53 @@ describe.skipIf(!postgresLeaseUrl)("PostgreSQL lease fence", () => {
 		}
 	}, 30_000);
 
+	// If this regresses, a flush says that a turn is saved while nothing stores it, and an exit then loses it.
+	it("flush waits for the sibling of a session taken over meanwhile, on a store that has not loaded the sibling's key", async () => {
+		await using db = await openLeaseDb("postgres", postgresLeaseUrl ?? "");
+		const storage = await db.open({ lease: STILL, load: false });
+		const file = sessionFile(db);
+		await storage.writeText(file, transcript(ID, "original user turn"));
+		const { manager, notices } = await resume(storage, file);
+		const nextTurn = "turn that meets the new holder";
+		const loading = Promise.withResolvers<void>();
+		const resumeLoad = Promise.withResolvers<void>();
+		const load = storage.load.bind(storage);
+		const loads = spyOn(storage, "load").mockImplementation(async scope => {
+			loading.resolve();
+			await resumeLoad.promise;
+			await load(scope);
+		});
+		try {
+			await db.sql(`UPDATE ${db.leaseTable} SET holder = @1 WHERE session_id = @2`, ["another holder", ID]);
+			manager.appendMessage(userTurn(nextTurn));
+			let flushed = false;
+			const flushing = manager.flush().then(() => {
+				flushed = true;
+			});
+			await loading.promise;
+			await Promise.race([flushing, Bun.sleep(1000)]);
+			const flushedEarly = flushed;
+			resumeLoad.resolve();
+			await flushing;
+			const sibling = manager.getSessionFile() ?? "";
+			expect({
+				flushedEarly,
+				unsaved: manager.holdsUnsavedChange(),
+				notices,
+				stored: ((await db.row(sibling))?.content ?? "").split(nextTurn).length - 1,
+			}).toEqual({
+				flushedEarly: false,
+				unsaved: false,
+				notices: [{ reason: "open-elsewhere", from: file, to: sibling }],
+				stored: 1,
+			});
+		} finally {
+			resumeLoad.resolve();
+			loads.mockRestore();
+			await manager.close().catch(() => undefined);
+		}
+	}, 30_000);
+
 	// If this regresses, Ctrl+C's synchronous flush reports a failure instead of appending the turn.
 	it("appends a turn in flushSync while a rewrite refused by a lock timeout is owed", async () => {
 		await using db = await openLeaseDb("postgres", postgresLeaseUrl ?? "");

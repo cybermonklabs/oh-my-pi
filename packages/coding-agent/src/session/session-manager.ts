@@ -10801,9 +10801,10 @@ export class SessionManager {
 	 * A whole rewrite that waits for the entries before the newest compaction's
 	 * cut (see {@link #rewriteWithHistory}) lands first, its move to a sibling
 	 * and that sibling's artifact copy included, and so does a whole rewrite an
-	 * append queued (see {@link #owesLeaseFenceRewrite}). Entries a lock of
-	 * the lease row keeps out are waited for until they are stored or their
-	 * deadline passes (see {@link LeaseLockWait}).
+	 * append queued (see {@link #owesLeaseFenceRewrite}). A session that moves
+	 * to a sibling meanwhile is flushed there. Entries a lock of the lease row
+	 * keeps out are waited for until they are stored or their deadline passes
+	 * (see {@link LeaseLockWait}).
 	 */
 	async flush(): Promise<void> {
 		await this.#pendingDrop?.settled.promise;
@@ -10812,9 +10813,10 @@ export class SessionManager {
 		if (!this.#persist || !this.#sessionFile) return;
 		if (this.#exclusiveStop) return this.#rejectIfStopLeftEntriesUnsaved();
 		let waited = false;
-		// A refused write found while draining may start a parent follow (see
-		// #followParentMove); its publish in the parent's sibling is flushed too.
+		// A refused write found while draining may move the session to a sibling, or
+		// start a parent follow (see #followParentMove); its publish there is flushed too.
 		for (let pass = 0; pass < 4; pass++) {
+			const file: string | undefined = this.#sessionFile;
 			const sends = this.#lockWait?.sends;
 			if (sends) {
 				await sends;
@@ -10838,6 +10840,7 @@ export class SessionManager {
 			if (this.#hasUnsavedEntries() && !waited && !this.#lockWait?.sends)
 				await this.#healMissingEntriesAndSettle(false, pass === 0);
 			if (
+				file === this.#sessionFile &&
 				!this.#parentMoveFollow &&
 				!this.#queuedConflictRecovery &&
 				!this.#pendingWholeRewrite &&
@@ -10846,6 +10849,8 @@ export class SessionManager {
 				break;
 			await this.#parentMoveFollow;
 			await this.#queuedConflictRecovery;
+			// A sibling's publish waits until the store has loaded its key.
+			await this.#scopeSettled();
 		}
 		await this.#rejectIfStopLeftEntriesUnsaved();
 		if (this.#diskFailure && !this.#allEntriesHandedToStorage() && !this.#holdsEveryEntry()) throw this.#diskFailure;
