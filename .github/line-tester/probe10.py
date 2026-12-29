@@ -291,9 +291,9 @@ def main():
         starts("a prompt and Enter, --continue with a long session", model, typed, args=("--continue",), stored=True, wanted=exactly, seconds=9)
         starts("a prompt and Enter, then more text, --continue with a long session", model, edited, args=("--continue",), stored=True, wanted=never_joined, seconds=9)
     if group in ("all", "asked"):
-        starts("a prompt and Enter, the very first start with its setup", model, typed, config={"setupVersion": 0, "startup": {"setupWizard": True}}, wanted=nothing, question="exit setup")
+        starts("a prompt and Enter, the very first start with its setup", model, typed, config={"setupVersion": 0, "startup": {"setupWizard": True}}, wanted=nothing, question="(?i)exit setup")
         ask = {"setupVersion": 3, "startup": {"quiet": True, "setupWizard": False}, "worktree": {"onStart": "ask"}}
-        starts("a prompt and Enter, a start that asks about a worktree", model, typed, config=ask, repository=True, wanted=nothing, question="(?i)worktree\\?|start in a|new worktree|isolat")
+        starts("a prompt and Enter, a start that asks about a worktree", model, typed, config=ask, repository=True, wanted=nothing, question="Create a worktree for this session")
         starts("only Enter, --resume with its list of sessions", model, lambda t: t.keys("Enter"), args=("--resume",), stored=True)
         with_draft(model)
     if group in ("all", "pasted"):
