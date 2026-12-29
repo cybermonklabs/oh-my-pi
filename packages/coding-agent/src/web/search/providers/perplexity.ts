@@ -397,6 +397,28 @@ function buildPerplexityResponsesModel(request: PerplexityRequest): Model<"opena
 	return buildModel(spec);
 }
 
+/**
+ * The ask endpoint's model, so its request meets the same gates at the send point as every other model call: the
+ * provider cooldown, the in-flight caps and the cost gate. The endpoint names no model of its own beyond the
+ * subscription preference, which is `model`'s id here; it bills no usage this client can read, so nothing is added to
+ * the cost gate.
+ */
+function buildPerplexityAskModel(subscriptionModel: string): Model<"openai-completions"> {
+	return buildModel({
+		id: subscriptionModel,
+		name: subscriptionModel,
+		api: "openai-completions",
+		provider: "perplexity",
+		baseUrl: PERPLEXITY_OAUTH_ASK_URL,
+		reasoning: false,
+		input: ["text"],
+		supportsTools: false,
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+		contextWindow: null,
+		maxTokens: null,
+	} as ModelSpec<"openai-completions">);
+}
+
 function buildPerplexityContext(request: PerplexityRequest): Context {
 	const systemPrompt: string[] = [];
 	const messages: Context["messages"] = [];
@@ -756,9 +778,9 @@ async function callPerplexityAsk(
 	// HTTP response (#5315). Retry the transport exactly once; once we hold an
 	// HTTP response (handled below) the outcome — including non-2xx — is final and
 	// never retried, so a real 401/429 is never papered over by a second attempt.
-	// Each attempt goes out through the send point's fetch, which waits out `/pause` and checks the ticket in the step
-	// that sends.
-	const askFetch = ticketedFetch(ASK_TICKET, params.fetch);
+	// Each attempt goes out through the send point's fetch, which waits out `/pause` and checks the ticket, the cost
+	// gate and the cooldown of the ask model in the step that sends, and waits for the in-flight caps first.
+	const askFetch = ticketedFetch(ASK_TICKET, params.fetch, buildPerplexityAskModel(subscriptionModel));
 	let response: Response;
 	try {
 		response = await askFetch(PERPLEXITY_OAUTH_ASK_URL, requestInit);
