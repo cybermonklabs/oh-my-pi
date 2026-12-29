@@ -230,9 +230,13 @@ fn args_of(args: &[String]) -> Vec<BString> {
 
 /// The git binary on the command's `PATH` (as an absolute path, so running
 /// it never resolves to the tool again): the file that runs, on Windows
-/// `git.exe` ([`super::extra::executable`]).
+/// `git.exe` with the command's `PATHEXT` ([`super::extra::executable`]).
 fn git_path(call: &ToolCall) -> Option<BString> {
 	let path = call.env.get(b"PATH")?;
+	let pathext = call
+		.env
+		.get(b"PATHEXT")
+		.map(|pathext| pathext.to_str_lossy());
 	let cwd = call.cwd.to_path_lossy();
 	let separator = if cfg!(windows) { ";" } else { ":" };
 	path.split_str(separator).find_map(|dir| {
@@ -242,7 +246,7 @@ fn git_path(call: &ToolCall) -> Option<BString> {
 		} else {
 			cwd.join(dir)
 		};
-		super::extra::executable(dir.join("git"))
+		super::extra::executable(dir.join("git"), pathext.as_deref())
 			.filter(|(_, runs)| *runs)
 			.map(|(git, _)| BString::from(git.to_string_lossy().as_bytes()))
 	})

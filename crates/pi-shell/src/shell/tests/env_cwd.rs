@@ -564,3 +564,81 @@ async fn exec_runs_a_windows_path_spelled_with_backslashes() {
 		"naming the file, then `exec` of it"
 	);
 }
+
+/// The session's env without its search variables, plus `PATH` = `dir`
+/// and `PATHEXT` = `pathext`.
+#[cfg(windows)]
+fn search_vars(dir: &std::path::Path, pathext: &str) -> HashMap<String, String> {
+	let mut vars: HashMap<String, String> = std::env::vars()
+		.filter(|(key, _)| !key.eq_ignore_ascii_case("PATH") && !key.eq_ignore_ascii_case("PATHEXT"))
+		.collect();
+	vars.insert("PATH".into(), dir.to_string_lossy().into_owned());
+	vars.insert("PATHEXT".into(), pathext.into());
+	vars
+}
+
+/// pi's extras find a program with the session's `PATHEXT`, the value the
+/// shell's own search reads, not the host process's. With `.EXE` both find
+/// `pathext-probe.exe` (a copy of cmd.exe; the controls); with `.COM` only,
+/// set in the shell, for one command, or by `env NAME=VALUE`, neither
+/// finds it, where `env` used to run it by the process's `PATHEXT`.
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_extras_search_with_the_session_pathext() {
+	let dir = tempfile::tempdir().expect("probe directory");
+	let system = std::path::PathBuf::from(std::env::var_os("SystemRoot").expect("SystemRoot"));
+	fs::copy(system.join("System32").join("cmd.exe"), dir.path().join("pathext-probe.exe"))
+		.expect("copy cmd.exe");
+	let out = dir.path().join("codes");
+	let command = format!(
+		"pathext-probe /c exit 7; a=$?; env pathext-probe /c exit 7; b=$?; PATHEXT=.COM \
+		 pathext-probe /c exit 7; c=$?; env PATHEXT=.COM pathext-probe /c exit 7; d=$?; \
+		 PATHEXT=.COM; pathext-probe /c exit 7; e=$?; env pathext-probe /c exit 7; printf '%s %s %s \
+		 %s %s %s' \"$a\" \"$b\" \"$c\" \"$d\" \"$e\" \"$?\" > {}",
+		quote_arg(out.to_str().expect("utf8 probe path"))
+	);
+	let mut session = session_with(search_vars(dir.path(), ".EXE"), dir.path());
+	session
+		.run_test(command, &TestStdio::null())
+		.await
+		.expect("run probe");
+	assert_eq!(
+		fs::read_to_string(&out).expect("probe output"),
+		"7 7 127 127 127 127",
+		"by name and through `env`: `.EXE`, then `.COM` for one command, then `.COM`"
+	);
+}
+
+/// The git tool finds the git binary with the session's `PATHEXT` too:
+/// `git.exe` (a copy of cmd.exe) runs with `.EXE` and is not found with
+/// `.COM` only, with the tool on as with the shell's own search (the
+/// control, the tool off).
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_git_tool_searches_with_the_session_pathext() {
+	let dir = tempfile::tempdir().expect("probe directory");
+	let system = std::path::PathBuf::from(std::env::var_os("SystemRoot").expect("SystemRoot"));
+	fs::copy(system.join("System32").join("cmd.exe"), dir.path().join("git.exe"))
+		.expect("copy cmd.exe");
+	let out = dir.path().join("codes");
+	let command = format!(
+		"git /c exit 7; a=$?; PATHEXT=.COM; git /c exit 7; printf '%s %s' \"$a\" \"$?\" > {}",
+		quote_arg(out.to_str().expect("utf8 probe path"))
+	);
+	for guard in ["0", "1"] {
+		let mut vars = search_vars(dir.path(), ".EXE");
+		vars.insert("PI_GIT_GUARD".into(), guard.into());
+		vars.insert("PI_SMART_GIT".into(), "0".into());
+		let mut session = session_with(vars, dir.path());
+		let _ = fs::remove_file(&out);
+		session
+			.run_test(command.clone(), &TestStdio::null())
+			.await
+			.expect("run probe");
+		assert_eq!(
+			fs::read_to_string(&out).expect("probe output"),
+			"7 127",
+			"PI_GIT_GUARD={guard}: `.EXE`, then `.COM`"
+		);
+	}
+}
