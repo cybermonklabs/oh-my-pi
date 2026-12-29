@@ -10,7 +10,8 @@ done. In the run of the change v2's list is held back 60 s, so no v2 write can s
 
 A poller reads the omp's models.db (read only, WAL) every ~2 ms and records the last poll that saw no tpgw row and
 the first that saw one. The order is then read from clocks, not inferred:
-  landed_after_change: list A is stored, and a poll that began after the extension was done still saw no row.
+  landed_after_change: list A is stored, and a poll that began 1 ms or more after the extension's `at` (whole ms)
+                       still saw no row.
                        This is the fault: the old list landed although its owner had changed.
   landed_before_change: the first poll that saw the row ended before the extension saw the trigger.
   not_stored:          no row with list A.
@@ -386,7 +387,8 @@ def trial(label, action, x_ms=None, lock=False, n=3, next_start=False):
         order = "not_stored"
     elif ack is None:
         order = "no_ack"
-    elif last_empty is not None and last_empty > ack["at"]:
+    # `at` is Date.now() (whole ms, cut down), so the change may have ended up to 1 ms after it.
+    elif last_empty is not None and last_empty >= ack["at"] + 0.001:
         order = "landed_after_change"
     elif first is not None and first[1] < ack["started"]:
         order = "landed_before_change"

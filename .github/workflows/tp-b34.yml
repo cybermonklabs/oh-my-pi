@@ -32,13 +32,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # B3's parent.
-          - { variant: e91793a5, commit: e91793a5319aed76feb721d5caad5b5e7efe562e, b3: true, b4: false }
-          # B3's commit and B4's parent.
-          - { variant: 6eea17ae, commit: 6eea17ae1d06c77444d50b3f201e317af0d4daaa, b3: true, b4: true }
-          # B4's commit.
-          - { variant: edecad12, commit: edecad122cd8b8014ab0ba16dc0e7811ca0dc2dc, b3: false, b4: true }
-          - { variant: published, commit: c0944ab14dedb91f1c461e8908b7dee79cd21a3f, b3: true, b4: true }
+          # The branch's base and its head (six commits). B3 runs at both; B4's obash sources (crates/, Cargo files,
+          # rust-toolchain) are the same at 78336002 as at 6eea17ae and at 8788a5c9 as at edecad12, whose runs stand.
+          - { variant: 78336002, commit: 78336002de121fc411670a514fe871a7a4fe900c, b3: true, b4: false }
+          - { variant: 8788a5c9, commit: 8788a5c9b8a2040915861474ef1ddf68e1edbee6, b3: true, b4: false }
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     env:
@@ -56,8 +53,8 @@ jobs:
           persist-credentials: false
       - run: sudo install -d -o "$(id -un)" /srv/tp && mkdir -p "$TP_RES"
       # The addon of sami-checks run 52408205399 (8938a50b2cf5): crates/ and packages/natives are the same at
-      # e91793a5 and 6eea17ae. The published variant runs the release tarball's own omp (the addon here only
-      # passes the setup's check).
+      # 78336002, e91793a5 and 6eea17ae; at 8788a5c9 only crates/shell's zcurses differs, which B3 does not use.
+      # The published variant runs the release tarball's own omp (the addon here only passes the setup's check).
       - if: ${{ matrix.b3 }}
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
