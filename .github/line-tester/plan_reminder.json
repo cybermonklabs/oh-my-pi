@@ -4,7 +4,7 @@
   "edits": [
    [
     "packages/coding-agent/src/task/executor.ts",
-    "@8250b3feae89^1",
+    "@f461ae4a6d07d5da7051149ab8d10ef0aab71c9a",
     ""
    ]
   ],
@@ -18,7 +18,7 @@
   "edits": [
    [
     "packages/coding-agent/src/tools/wait.ts",
-    "@8250b3feae89^1",
+    "@f461ae4a6d07d5da7051149ab8d10ef0aab71c9a",
     ""
    ]
   ],
