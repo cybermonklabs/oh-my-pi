@@ -104,7 +104,7 @@ const bufferWitness = new Float64Array(BODY_BYTES / Float64Array.BYTES_PER_ELEME
  * is subtracted by {@link beyondBaseline}, and a copy of part of a body has no body's length
  * ({@link bodySized}). What the probe makes for itself is left out ({@link ownAllocation}).
  */
-const byteCopies: Array<WeakRef<Uint8Array>> = [];
+const byteCopies: Array<WeakRef<ArrayBufferView<ArrayBuffer>>> = [];
 /** Set while the probe makes bytes of its own, which are no holder's copy. */
 let makingOwnBytes = false;
 /** The probe's own copy of the first prompt's bytes, held to the end: every reading must name it. */
@@ -114,6 +114,14 @@ let byteCopyWitness: Uint8Array | undefined;
  * object for it, which the reading after this one would then show as a buffer of the session's.
  */
 const copyText = new TextDecoder("latin1");
+
+/**
+ * `view`'s bytes as text. A decoder takes a view of any kind, but its parameter names the kinds one by one,
+ * which a view read as the interface they share is not one of.
+ */
+function viewText(view: ArrayBufferView<ArrayBuffer>): string {
+	return copyText.decode(view as Uint8Array<ArrayBuffer>);
+}
 
 /** Runs `make` with the bytes it allocates left out of {@link byteCopies}. */
 function ownAllocation<T>(make: () => T): T {
@@ -125,16 +133,27 @@ function ownAllocation<T>(make: () => T): T {
 	}
 }
 
+/**
+ * Whether `value` is a view of bytes this probe can read. Every view the makers below return is backed by an
+ * `ArrayBuffer`; a shared one is read the same way, and none is made here.
+ */
+function isByteView(value: unknown): value is ArrayBufferView<ArrayBuffer> {
+	return ArrayBuffer.isView(value);
+}
+
 function watchBytes(value: unknown): void {
-	if (makingOwnBytes || !(value instanceof Uint8Array) || value.byteLength < BODY_BYTES) return;
+	if (makingOwnBytes || !isByteView(value) || value.byteLength < BODY_BYTES) return;
 	byteCopies.push(new WeakRef(value));
 }
 
 /**
  * Watches the makers a copy of a message's body goes through: `new Uint8Array(...)`, the makers of `Buffer`,
- * and `TextEncoder.encode`. The constructor is watched through a proxy, so what it makes is an ordinary
- * `Uint8Array` and every `instanceof` reads as it did. A copy a build makes by another path is not seen,
- * which is what the witness below reads: a reading that cannot name the probe's own copy names no copy.
+ * `TextEncoder.encode`, and the methods of a view that return another one (`slice`, which copies the bytes,
+ * and `subarray`, which keeps the whole buffer alive from a part of it). The constructor is watched through a
+ * proxy, so what it makes is an ordinary `Uint8Array` and every `instanceof` reads as it did. Whatever it was
+ * made by, what is watched is a view of bytes, of any kind: a reading names it by the bytes it holds. A copy
+ * a build makes by a path none of these go through is not seen, which is what the witness below reads: a
+ * reading that cannot name the probe's own copy names no copy.
  */
 function watchByteCopies(): void {
 	globalThis.Uint8Array = new Proxy(Uint8Array, {
@@ -157,6 +176,21 @@ function watchByteCopies(): void {
 			watchBytes(made);
 			return made;
 		};
+	}
+	// `Uint8Array.prototype.slice` copies the bytes into a view of its own, which no constructor above sees.
+	// Every kind of view has these on the prototype they share, and `Buffer` may hold its own.
+	const shared = Object.getPrototypeOf(Uint8Array.prototype) as Record<string, unknown>;
+	const buffers = Buffer.prototype as unknown as Record<string, unknown>;
+	for (const holder of [shared, buffers]) {
+		for (const maker of ["slice", "subarray"] as const) {
+			if (!Object.hasOwn(holder, maker)) continue;
+			const make = holder[maker] as (this: unknown, ...args: never[]) => unknown;
+			holder[maker] = function (this: unknown, ...args: never[]): unknown {
+				const made = make.apply(this, args);
+				watchBytes(made);
+				return made;
+			};
+		}
 	}
 }
 watchByteCopies();
@@ -638,7 +672,7 @@ function heldByteCopies(
 	for (const ref of byteCopies) {
 		const view = ref.deref();
 		if (!view) continue;
-		const text = ownAllocation(() => copyText.decode(view));
+		const text = ownAllocation(() => viewText(view));
 		for (const marker of markersIn(text)) {
 			if (!markers.has(marker)) continue;
 			held.push({

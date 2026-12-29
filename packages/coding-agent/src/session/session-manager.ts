@@ -3152,6 +3152,13 @@ export class SessionManager {
 	#diskTail: Promise<void> = Promise.resolve();
 	#diskFailure: Error | undefined;
 	#diskFailureLogged = false;
+	/**
+	 * Failures noted for this session file so far. A latched error does not tell one write from the next: an
+	 * indeterminate failure stays latched ({@link #noteDiskFailure}), so every refusal after it reports the error
+	 * that was already there. A caller that reads this before and after its own write learns whether a write
+	 * failed while it ran ({@link getPersistenceFailureCount}).
+	 */
+	#diskFailureCount = 0;
 	/** Set by {@link leaveFailureReportsToOwner}: the owner reports this writer's failures, which it does not log. */
 	#ownerReportsFailures = false;
 	/** FIFO reservation for atomic batches and authoritative recovery. */
@@ -3516,6 +3523,7 @@ export class SessionManager {
 		// A queued write's conflict a recovery took over is no failure either (see #recoverQueuedConflict).
 		if (errorLike instanceof Error && this.#takenOverConflicts.has(errorLike)) return errorLike;
 		const error = toError(errorLike);
+		this.#diskFailureCount++;
 		if (!(this.#diskFailure instanceof SessionPersistenceIndeterminateError)) this.#diskFailure = error;
 		// Only an outage waits for the store to accept writes again. A
 		// permission refusal, a conflict or any other failure of a live session
@@ -5304,6 +5312,7 @@ export class SessionManager {
 	#latchIndeterminate(operationError: Error, recoveryErrors: readonly Error[]): SessionPersistenceIndeterminateError {
 		const error = new SessionPersistenceIndeterminateError(operationError, recoveryErrors);
 		this.#diskFailure = error;
+		this.#diskFailureCount++;
 		// The frontier stays: a repair body that landed unverified starts with
 		// the same entries, and any other change to the file's size makes the
 		// next append republish instead.
@@ -12322,6 +12331,15 @@ export class SessionManager {
 	 */
 	getPersistenceFailure(): Error | undefined {
 		return this.#diskFailure;
+	}
+
+	/**
+	 * How many persistence failures this session file has had. The latched error cannot tell a write that did not
+	 * land from one that did, as an indeterminate failure stays latched over every refusal after it: a caller reads
+	 * this before and after its own write instead, and a count that moved is a write that did not land.
+	 */
+	getPersistenceFailureCount(): number {
+		return this.#diskFailureCount;
 	}
 
 	/**

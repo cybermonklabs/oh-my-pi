@@ -33,8 +33,11 @@ import { convertToLlm, restoreLeftOutTurns } from "@oh-my-pi/pi-coding-agent/ses
 import { CONTINUE_REMINDER_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/session-context";
 import { SessionMaintenance } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
 import { formatShakeSummary, type ShakeResult } from "@oh-my-pi/pi-coding-agent/session/shake-types";
-import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { installFullDisk } from "./helpers/refusing-session-stores";
+import {
+	SessionManager,
+	SessionPersistenceIndeterminateError,
+} from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { fsError, installFullDisk } from "./helpers/refusing-session-stores";
 import { TurnRecovery, type TurnRecoveryHost } from "@oh-my-pi/pi-coding-agent/session/turn-recovery";
 import {
 	answer,
@@ -1290,6 +1293,75 @@ describe("a kept and continued turn in the context rebuilt from the session file
 		});
 	});
 
+	// A saga's end that no reply answered takes the turns kept right then, and `#continuedStamps` forgets them
+	// before its first await: a read that threw there left them forgotten, so nothing marked them, the next
+	// prompt wrote no mark, and a reopen sent the continuation without the half-answer it continued from. No
+	// rebuild could report it either: an end with no answer settles no wait a `/shake` holds. The end keeps
+	// exactly the turns it took, whatever fails in it. With the read let through (`failRead: false`) the same
+	// Esc marks the turn; that row is the control.
+	it.each([{ failRead: false }, { failRead: true }] as const)(
+		"keeps the turns a saga's end took when the read of the stored branch throws (failRead: $failRead)",
+		async ({ failRead }) => {
+			const setup = anthropicMatrixPrimary(RATE_LIMIT_FRAME, ["cut", "rateLimited", "continued"]);
+			sessions.answers = setup.answers;
+			const sessionManager = sessions.createSessionManager();
+			const session = await sessions.startSession(sessionManager, setup.options);
+			const isHistoryLoaded = sessionManager.isHistoryLoaded.bind(sessionManager);
+			const getBranchFromCut = sessionManager.getBranchFromCut.bind(sessionManager);
+			let armed = false;
+			let readThrew = 0;
+			// The read of the stored branch takes in the entries before the newest cut first; a session whose
+			// history cannot be read throws there, which is what the end meets while it prepares the marks.
+			const loaded = vi
+				.spyOn(sessionManager, "isHistoryLoaded")
+				.mockImplementation(() => !armed && isHistoryLoaded());
+			const branch = vi
+				.spyOn(sessionManager, "getBranchFromCut")
+				.mockImplementation((...args: Parameters<typeof getBranchFromCut>) => {
+					if (!armed) return getBranchFromCut(...args);
+					readThrew++;
+					throw new Error("The stored branch of the kept turn's mark could not be read");
+				});
+			const wait = sessions.schedulerWait;
+			const advance = wait.getMockImplementation();
+			if (!advance) throw new Error("Expected the harness to mock scheduler.wait");
+			let aborted: Promise<void> | undefined;
+			wait.mockImplementation((delayMs, options) => {
+				if (!aborted && session.isRetrying) {
+					armed = failRead;
+					aborted = session.abort();
+				}
+				return advance(delayMs, options);
+			});
+			try {
+				await send(session, setup.held);
+				expect(aborted).toBeDefined();
+				await aborted;
+				await session.waitForIdle();
+			} finally {
+				armed = false;
+				wait.mockImplementation(advance);
+				loaded.mockRestore();
+				branch.mockRestore();
+			}
+			expect(readThrew > 0).toBe(failRead);
+			const keptTurn = `assistant[text:${FIRST_TEXT}]`;
+			expect(modelConversation(session.agent.state.messages)).toContain(keptTurn);
+
+			// The turns that end took are still kept, so the next prompt writes the mark it could not.
+			session.modelRegistry.clearSuppressedSelectors();
+			sessions.answers = [{ stream: answer(FRESH_TEXT) }];
+			await session.prompt("And then?");
+			await session.waitForIdle();
+			const reopened = await sessions.reopen(sessionManager);
+			session.modelRegistry.clearSuppressedSelectors();
+			expect(continuedTurns(reopened)).toEqual([keptTurn]);
+			expect(await nextRequest(session.model, reopened.buildSessionContext().messages)).toEqual(
+				await nextRequest(session.model, session.agent.state.messages),
+			);
+		},
+	);
+
 	// A saga that kept a turn ends without an answer (rate limits refuse each continuation until its attempts are
 	// spent: the attempts are recorded superseded) and the session moves on before the run that saga belonged to
 	// has published its end: input sent then or while the saga waited, a newer prompt that runs first, `/compact`,
@@ -2202,6 +2274,98 @@ describe("a kept and continued turn in the context rebuilt from the session file
 		},
 	);
 
+	// A failure the session has latched says nothing about the write after it: an indeterminate one stays
+	// latched over every refusal that follows, which the session does on purpose, so the error read when a
+	// mark's write is over is the object that was already there. Read by identity, such a refusal passes for
+	// a write that landed: the turns are forgotten, no later mark writes them, and a rebuild runs on a file
+	// that holds half an answer. The store below keeps one failure over the write and counts a failure for
+	// it, as a refusing store does. The row runs twice; with the write let through it is the control.
+	it.each([{ refused: false }, { refused: true }] as const)(
+		"reads a mark's write from the failures counted for it, not the failure latched (refused: $refused)",
+		async ({ refused }) => {
+			const model = getBundledModel(PROVIDER, PRIMARY);
+			if (!model) throw new Error(`Expected bundled ${PROVIDER}/${PRIMARY}`);
+			const sessionManager = SessionManager.inMemory(sessions.tempDir.path());
+			const prompt: AgentMessage = {
+				role: "user",
+				content: [{ type: "text", text: "Answer in two parts" }],
+				timestamp: 1,
+			};
+			const turn: AssistantMessage & { runId: string } = {
+				role: "assistant",
+				content: [{ type: "text", text: FIRST_TEXT }],
+				api: model.api,
+				provider: model.provider,
+				model: model.id,
+				usage: {
+					input: 0,
+					output: 0,
+					cacheRead: 0,
+					cacheWrite: 0,
+					totalTokens: 0,
+					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+				},
+				stopReason: "error",
+				errorMessage: "Anthropic stream stalled while waiting for the next event",
+				errorId: AIError.create(AIError.Flag.Transient),
+				runId: "a-run-of-this-session",
+				timestamp: 2,
+			};
+			const messages: AgentMessage[] = [prompt, turn];
+			const host = {
+				agent: { state: { messages }, appendMessage: (message: AgentMessage) => messages.push(message) },
+				sessionManager,
+				settings: Settings.isolated(),
+				model: () => model,
+				textOutputCommitted: () => true,
+				stopEnded: () => false,
+				activeRunGeneration: () => 0,
+				isDisposed: () => false,
+				streamingEditAbortTriggered: () => false,
+				promptGeneration: () => 0,
+				scheduleAgentContinue: () => {},
+				waitForSessionMessagePersistence: () => Promise.resolve(),
+				persistedAssistantEntryId: () => undefined,
+			} as unknown as TurnRecoveryHost;
+			// The store this session writes to: one failure stays latched over the write, and a write it
+			// refuses counts one more failure for the session file, which is the only difference between them.
+			const latched = new SessionPersistenceIndeterminateError(
+				fsError("ENOSPC", "ENOSPC: no space left on device, write"),
+				[new Error("The session file could not be read back after the refused write")],
+			);
+			let failures = 1;
+			const patchEntries = sessionManager.patchEntries.bind(sessionManager);
+			const store = sessionManager as unknown as {
+				patchEntries: SessionManager["patchEntries"];
+				getPersistenceFailure: () => Error;
+				getPersistenceFailureCount: () => number;
+			};
+			let writes = 0;
+			store.getPersistenceFailure = () => latched;
+			store.getPersistenceFailureCount = () => failures;
+			store.patchEntries = async batch => {
+				writes++;
+				// A store that refuses the write latches its failure and resolves the call: nothing is set.
+				if (refused) failures++;
+				else await patchEntries(batch);
+			};
+			sessionManager.appendMessage(prompt);
+			sessionManager.appendMessage(turn);
+			const recovery = new TurnRecovery(host, { deferFallbackChainValidation: true });
+			expect(recovery.handleCommittedTextStreamStall(turn)).toBe(true);
+			const marked = await recovery
+				.markKeptTurns()
+				?.then(() => "written" as const)
+				.catch((error: unknown) => (error instanceof Error ? error.message : String(error)));
+			expect(writes).toBe(1);
+			// The refused write is reported, by the count of failures and never by the error that was latched
+			// before it, which is the same object either way.
+			expect(sessionManager.getPersistenceFailure()).toBe(latched);
+			expect(marked).toBe(refused ? `The marks of the kept turns were not written: ${latched.message}` : "written");
+			expect(continuedTurns(sessionManager)).toEqual(refused ? [] : [`assistant[text:${FIRST_TEXT}]`]);
+		},
+	);
+
 	// A store that stays refusing refuses the mark the next prompt writes as well. The turns stay kept across
 	// both refusals, so one prompt that the store accepts writes one mark for the turn, not one for each
 	// refusal. The no-refusal row beside it is the control.
@@ -2378,6 +2542,82 @@ describe("a kept and continued turn in the context rebuilt from the session file
 			expect(modelConversation(reopened.buildSessionContext().messages).filter(part => part !== "user")).toEqual(
 				live,
 			);
+			expect(continuedTurns(reopened)).toEqual([keptTurn]);
+		},
+	);
+
+	// A rebuild marks the kept turns itself, outside any saga: the turns a refused write left kept are prepared
+	// again by the next `/shake`. A read that throws while that rebuild prepares them wrote nothing, so what it
+	// reports is what it could not read, not a write a store refused. With the read let through
+	// (`failRead: false`) the same shake writes the mark; that row is the control.
+	it.each([{ failRead: false }, { failRead: true }] as const)(
+		"reports a branch read that throws while a rebuild marks the kept turns (failRead: $failRead)",
+		async ({ failRead }) => {
+			const { sessionManager, session } = await sessionWithImage([
+				{ stream: MESSAGE_START_FRAME + TEXT_FRAMES + RATE_LIMIT_FRAME },
+				{ stream: CONTINUED_ANSWER },
+			]);
+			const keptTurn = `assistant[text:${FIRST_TEXT}]`;
+			const file = sessionManager.getSessionFile();
+			expect(file).toBeTruthy();
+			const disk = installFullDisk(candidate => candidate === file, false);
+			const patchEntries = sessionManager.patchEntries.bind(sessionManager);
+			let refused = 0;
+			let written = 0;
+			let shaking = false;
+			const patches = vi.spyOn(sessionManager, "patchEntries").mockImplementation(async batch => {
+				if (!batch.some(patch => patch.message?.continued)) return patchEntries(batch);
+				if (shaking) {
+					written++;
+					return patchEntries(batch);
+				}
+				refused++;
+				disk.full = true;
+				await patchEntries(batch);
+				disk.full = false;
+			});
+			await session.prompt("Answer in two parts");
+			await session.waitForIdle();
+			// The run's own mark was refused, so the turns are still kept and the file holds no mark.
+			expect(refused).toBeGreaterThan(0);
+			expect((await Bun.file(file!).text()).includes('"continued":true')).toBe(false);
+			const getBranchView = sessionManager.getBranchView.bind(sessionManager);
+			let armed = failRead;
+			let readThrew = false;
+			const reads = vi.spyOn(sessionManager, "getBranchView").mockImplementation(() => {
+				if (armed && new Error().stack?.includes("storedBranchFor")) {
+					armed = false;
+					readThrew = true;
+					throw new Error("The stored branch for the continued mark could not be read");
+				}
+				return getBranchView();
+			});
+			let shaken: ShakeResult | undefined;
+			try {
+				shaking = true;
+				shaken = await session.shake("images");
+			} finally {
+				shaking = false;
+				reads.mockRestore();
+				patches.mockRestore();
+				disk.full = false;
+			}
+			expect(readThrew).toBe(failRead);
+			expect(written).toBe(failRead ? 0 : 1);
+			expect(shaken).toMatchObject({ imagesDropped: 1 });
+			// Nothing was refused in this rebuild: the shake says the marks could not be read, not unwritten.
+			expect(shaken?.keptTurnMarksUnwritten ?? false).toBe(false);
+			expect(shaken?.keptTurnMarksUnread ?? false).toBe(failRead);
+			const summary = formatShakeSummary({ ...shaken!, mode: "images" });
+			expect(summary).not.toContain("was not written");
+			expect(summary.includes("could not be read")).toBe(failRead);
+			expect(modelConversation(session.agent.state.messages)).toContain(keptTurn);
+
+			// The mark the read left unwritten is written by the next prompt the store accepts.
+			sessions.answers = [{ stream: answer(FRESH_TEXT) }];
+			await session.prompt("And then?");
+			await session.waitForIdle();
+			const reopened = await sessions.reopen(sessionManager);
 			expect(continuedTurns(reopened)).toEqual([keptTurn]);
 		},
 	);
