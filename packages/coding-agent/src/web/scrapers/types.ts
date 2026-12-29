@@ -50,8 +50,9 @@ const USER_AGENTS = [
  * Statuses sites answer a user agent they refuse with (999 is LinkedIn's), whatever the body
  * says: a bare nginx "403 Forbidden" page, SEC's "Undeclared Automated Tool" page or a 429
  * keyed on the agent all serve the page to the next user agent. On these statuses an
- * `X-RateLimit-Remaining` header, whatever its value, ends the rotation: the fetcher asks under
- * no other user agent, so a refusal from an API that counts requests costs one request.
+ * `X-RateLimit-Remaining` header, whatever its value, ends the rotation: no other user agent is
+ * asked, also when the refusal's body breaks off. A 429 to the last agent, or to a caller's own,
+ * still gets its one wait and one more request under the same agent.
  */
 const BLOCKED_STATUSES = new Set([403, 429, 503, 999]);
 
@@ -166,7 +167,7 @@ export async function loadPage(url: string, options: LoadPageOptions = {}): Prom
 	// Header names are case-insensitive, so a caller's header replaces ours whatever its spelling.
 	const callerHeaders = new Headers(headers);
 	// A caller's own User-Agent replaces every rotated one, so a refusal of it is final; a
-	// transport error still retries.
+	// transport error still retries, unless it cut off the body of a rate-limited refusal.
 	const rotates = !callerHeaders.has("user-agent");
 	for (let attempt = 0; attempt < USER_AGENTS.length; attempt++) {
 		if (signal?.aborted) {
