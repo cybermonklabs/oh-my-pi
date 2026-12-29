@@ -30,8 +30,7 @@ jobs:
       matrix:
         include:
           # What is typed or pasted while omp starts, and pasted file paths.
-          - { probe: breaks, variant: clean-line, commit: bbdaacd58cdbd310b17137ad3f20cbcf48556da0, plan: "plan_repairs.json", cases: "" }
-          - { probe: jobs, variant: clean-line, commit: bbdaacd58cdbd310b17137ad3f20cbcf48556da0, plan: "", cases: "" }
+          - { probe: breaks, variant: reminder-control, commit: bbdaacd58cdbd310b17137ad3f20cbcf48556da0, plan: "plan_reminder.json", cases: "", need: "8250b3feae89" }
     runs-on: ubuntu-24.04
     timeout-minutes: 75
     env:
@@ -62,6 +61,10 @@ jobs:
           run-id: "52408205399"
           github-token: ${{ github.token }}
           path: ${{ github.workspace }}/tree/packages/natives/native
+      - name: Older commits a plan reads
+        if: matrix.need
+        working-directory: tree
+        run: git fetch -q --depth 2 origin "${{ matrix.need }}" && git log --format='%h %s' -n 1 "${{ matrix.need }}^1"
       - name: bun, packages, omp
         run: bash tool/.github/line-tester/setup.sh
       - name: A second account and the browsers
