@@ -363,7 +363,7 @@ export class ModelRouter {
 		// Candidates at their usage reserve (`admits` answers "reserve") serve only when no candidate past them can, and
 		// those the host defers only when no other can at all.
 		const reserved: T[] = [];
-		const deferred: T[] = [];
+		const deferred: Array<{ candidate: T; before: string | undefined }> = [];
 		for (const candidate of request.candidates) {
 			if (signal?.aborted) return ABORTED;
 			if (!this.#eligible(request, candidate)) continue;
@@ -376,8 +376,9 @@ export class ModelRouter {
 			}
 			const deferral = request.defers?.(candidate);
 			if (deferral !== undefined) {
+				// `before`: why the first candidate ahead of it did not serve, which its own deferral must not replace.
+				deferred.push({ candidate, before: passedOver });
 				passOver(deferral);
-				deferred.push(candidate);
 				continue;
 			}
 			if (admitted === "reserve") {
@@ -392,10 +393,9 @@ export class ModelRouter {
 			const answer = await serve(candidate);
 			if (answer) return answer;
 		}
-		for (const candidate of deferred) {
+		for (const { candidate, before } of deferred) {
 			const answer = await serve(candidate);
-			// The first reason may be this candidate's own deferral, which is not why it serves.
-			if (answer) return answer.kind === "model" ? { ...answer, passedOver: undefined } : answer;
+			if (answer) return answer.kind === "model" ? { ...answer, passedOver: before } : answer;
 		}
 		return this.#waitOrBlock(soonest, keyless);
 	}

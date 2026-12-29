@@ -368,4 +368,36 @@ describe("retry.rateLimitReturnHoldMs", () => {
 
 		expect(answer).toMatchObject({ kind: "model", candidate: { model: { id: FALLBACK } } });
 	});
+
+	it("a held primary serves when the key read of the model after it throws", async () => {
+		vi.spyOn(modelRegistry, "getApiKey").mockImplementation(async model => {
+			if (model.id === FALLBACK) throw new Error("the key command failed");
+			return "anthropic-test-key";
+		});
+		const router = new ModelRouter({ registry: modelRegistry, settings: Settings.isolated({}) });
+
+		const answer = await router.choose({
+			candidates: [{ model: anthropicModel(PRIMARY), requested: true }, { model: anthropicModel(FALLBACK) }],
+			defers: candidate => (candidate.model.id === PRIMARY ? "held" : undefined),
+		});
+
+		expect(answer).toMatchObject({ kind: "model", candidate: { model: { id: PRIMARY } } });
+	});
+
+	it("a held fallback that serves names why the primary did not, not its own hold", async () => {
+		const router = new ModelRouter({ registry: modelRegistry, settings: Settings.isolated({}) });
+
+		const answer = await router.choose({
+			candidates: [{ model: anthropicModel(PRIMARY), requested: true }, { model: anthropicModel(FALLBACK) }],
+			key: false,
+			admits: candidate => candidate.model.id !== PRIMARY,
+			defers: candidate => (candidate.model.id === FALLBACK ? "held" : undefined),
+		});
+
+		expect(answer).toMatchObject({
+			kind: "model",
+			candidate: { model: { id: FALLBACK } },
+			passedOver: `usage spent for anthropic/${PRIMARY}`,
+		});
+	});
 });
