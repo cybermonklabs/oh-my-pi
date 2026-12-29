@@ -171,6 +171,12 @@ export interface AdoptOptions {
 	 * the lifecycle stops holding the worker for the hook's reply.
 	 */
 	onRelease?: (wait?: AbortSignal) => Promise<void>;
+	/**
+	 * Called once, inside {@link AgentLifecycleApi.adopt}, when the lifecycle takes this adoption (and with it
+	 * `onRelease`) for the exact ref; never when it refuses one. Sent from a worker, it runs on main in the same step
+	 * that installs the hook, so the worker's loss cannot fall between the two.
+	 */
+	onAdopted?: () => void;
 }
 
 interface AdoptedAgent {
@@ -471,6 +477,20 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 		};
 		dropReviver(existing);
 		this.#adopted.set(id, adopted);
+		try {
+			// A hook of another thread's run comes back as a call into that thread, which can fail with it.
+			const acknowledged: unknown = opts.onAdopted?.();
+			if (acknowledged instanceof Promise) {
+				acknowledged.catch(error =>
+					logger.warn("AgentLifecycleManager: onAdopted hook failed", { id, error: String(error) }),
+				);
+			}
+		} catch (error) {
+			logger.warn("AgentLifecycleManager: onAdopted hook failed", { id, error: String(error) });
+		}
+		// The callback may have changed the agent (its run's thread replaced or removed it): an adoption it replaced
+		// arms nothing, or its timer would park the agent that holds the id now.
+		if (this.#adopted.get(id) !== adopted) return;
 		this.#armTimer(id, adopted);
 	}
 

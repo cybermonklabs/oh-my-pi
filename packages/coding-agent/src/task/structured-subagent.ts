@@ -36,6 +36,7 @@ import planModeSubagentPrompt from "../prompts/system/plan-mode-subagent.md" wit
 import subagentUserPromptTemplate from "../prompts/system/subagent-user-prompt.md" with { type: "text" };
 import isolationRecoveryHintTemplate from "../prompts/tools/isolation-recovery-hint.md" with { type: "text" };
 import salvagedChildHintTemplate from "../prompts/tools/salvaged-child-hint.md" with { type: "text" };
+import { AgentLifecycleManager } from "../registry/agent-lifecycle";
 import { AgentRegistry, MAIN_AGENT_ID } from "../registry/agent-registry";
 import { type SessionStorage, sessionTreeStorage } from "../session/session-storage";
 import { listTranscriptTree } from "../session/session-transcript-tree";
@@ -834,6 +835,49 @@ async function removeTemporaryLease(lease: ArtifactLease): Promise<void> {
 	lease.unregister?.();
 }
 
+/** The two holders of a temporary artifacts lease; each release runs once and resolves after any removal it caused. */
+interface TemporaryArtifactHolds {
+	/** The run's result, which advertises `agent://<id>` until it is delivered. */
+	releaseResult: () => Promise<void>;
+	/** The agent, whose transcript (`<id>.jsonl`) lives there for as long as it can be revived. */
+	releaseAgent: () => Promise<void>;
+	/** Say that the agent lifecycle took {@link TemporaryArtifactHolds.releaseAgent} over with the agent. */
+	markAgentAdopted: () => void;
+	/** Whether it did. A run whose launch never reached the lifecycle still owns that hold itself. */
+	agentAdopted: () => boolean;
+}
+
+/**
+ * Remove a temporary lease only once both its result and its agent let go of it. A kept-alive agent parks
+ * after its result is delivered; removing the lease with the result would leave the parked agent with a
+ * transcript path that no longer exists, so a later message could not revive it and `agent://<id>` would
+ * lose the output published there.
+ */
+function holdTemporaryArtifacts(lease: ArtifactLease): TemporaryArtifactHolds {
+	let holders = 2;
+	let removal: Promise<void> | undefined;
+	const holder = (): (() => Promise<void>) => {
+		let released = false;
+		return () => {
+			if (!released) {
+				released = true;
+				holders--;
+				if (holders === 0) removal = removeTemporaryLease(lease);
+			}
+			return removal ?? Promise.resolve();
+		};
+	};
+	let adopted = false;
+	return {
+		releaseResult: holder(),
+		releaseAgent: holder(),
+		markAgentAdopted: () => {
+			adopted = true;
+		},
+		agentAdopted: () => adopted,
+	};
+}
+
 /**
  * Agents are rediscovered on every spawn, but the session's skill list is
  * fixed at startup. Rediscover skills once when an agent autoloads a skill the
@@ -1139,12 +1183,20 @@ function describeSalvagedWork(result: SingleResult): string {
 export async function runStructuredSubagent(request: StructuredSubagentRequest): Promise<StructuredSubagentResult> {
 	const policy = await applySpawnHook(request, await resolveEffectiveSubagentPolicy(request));
 	const lease = await leaseArtifacts(request.session, request.invocationKind);
-	const cleanupArtifacts = (): Promise<void> => removeTemporaryLease(lease);
+	// The lease holds this run's published result and the child's transcript, which a parked agent is
+	// revived from: it goes once both let go of it.
+	const temporaryHolds = lease.temporary ? holdTemporaryArtifacts(lease) : undefined;
 	// A seance's temporary artifacts end with its agent, but this run's end
 	// still publishes its result there: a release of the agent as its run
 	// finishes removes them only once this run has ended.
 	const artifactsRelease =
-		policy.preparedSession !== undefined && lease.temporary ? releaseAfterRunEnd(cleanupArtifacts) : undefined;
+		policy.preparedSession !== undefined && temporaryHolds
+			? releaseAfterRunEnd(temporaryHolds.releaseAgent)
+			: undefined;
+	/** The agent's hold on the lease; a seance's waits for this run's end first. */
+	const releaseAgentHold = artifactsRelease?.onRelease ?? temporaryHolds?.releaseAgent;
+	/** The id the run reserved, to ask the lifecycle whether an agent still holds the lease. */
+	let agentId: string | undefined;
 	let changesApplied: boolean | null = null;
 	let mergeSummary = "";
 	let requiresRecoveryArtifacts = false;
@@ -1172,7 +1224,11 @@ export async function runStructuredSubagent(request: StructuredSubagentRequest):
 		baseOptions.onCleanupDeferred = completion => {
 			deferredCleanup = completion;
 		};
-		baseOptions.onRelease = artifactsRelease?.onRelease;
+		agentId = id;
+		baseOptions.onReleaseAdopted = temporaryHolds?.markAgentAdopted;
+		// A kept-alive agent's lifecycle calls this when it finally releases the agent (or at once when it
+		// does not keep it), so its transcript outlives the delivered result for as long as it can be revived.
+		baseOptions.onRelease = releaseAgentHold;
 		baseOptions.planReference = await loadPlanReference(request, policy);
 		let isolationContext: IsolationContext | null = null;
 		if (policy.isIsolated) {
@@ -1298,39 +1354,68 @@ export async function runStructuredSubagent(request: StructuredSubagentRequest):
 		// now wake a turn in the worktree.
 		releaseIrcWakes?.();
 		// This run's end is done with its artifacts: a release of its seance
-		// asked for before now removes them from here, and that removal is the
-		// only one.
+		// asked for before now goes on from here.
 		const released = artifactsRelease?.end();
 		if (released) {
-			await released.catch(error => {
+			// The seance's agent let go of the lease as its run finished, so this run's result lets go of
+			// it too: nothing is left here to revive the agent from.
+			await released.then(temporaryHolds?.releaseResult).catch(error => {
 				logger.warn("Seance artifacts release failed", {
 					artifactsDir: lease.artifactsDir,
 					error: error instanceof Error ? error.message : String(error),
 				});
 			});
-		} else {
+		} else if (temporaryHolds) {
+			// Only an agent the lifecycle adopted still holds the lease: it releases it with the agent, so
+			// a parked child's transcript and published output outlive the delivered result. Any other run
+			// releases that hold here and leaves the lease to its result alone.
+			// The lifecycle says so itself: a launch the registry refused never reached it, so an agent of
+			// the same id that another run owns is not this run's and never took this lease's hold.
+			const agentHoldsLease = (): boolean => {
+				if (!temporaryHolds.agentAdopted() || agentId === undefined) return false;
+				const lifecycle = AgentLifecycleManager.global();
+				// A release already running still ends in this hook, so the hold stays with it until it does.
+				return lifecycle.has(agentId) || lifecycle.isReleasing(agentId);
+			};
+			if (!agentHoldsLease()) await releaseAgentHold?.();
 			// The cleanup the run left going on may still write here (a failed
 			// isolated run's late release), so the artifacts go only after it.
 			const lateCleanup = deferredCleanup;
-			const removeArtifacts = lateCleanup ? () => lateCleanup.then(cleanupArtifacts) : cleanupArtifacts;
+			const releaseResult = async (): Promise<void> => {
+				// An adoption can be dropped without its release hook (a session an SDK root disposed itself, any
+				// registry removal), so ask again before the result lets go: the lease must not outlive both holds.
+				if (!agentHoldsLease()) await releaseAgentHold?.();
+				await temporaryHolds.releaseResult();
+			};
+			// A deferred cleanup that failed (its worker's link closed, say) has stopped writing as well.
+			const removeArtifacts = lateCleanup ? () => lateCleanup.then(releaseResult, releaseResult) : releaseResult;
 			const shouldRetainArtifacts =
 				request.detached === true ||
 				retainSalvagedArtifact ||
 				((request.retainArtifacts || policy.preparedSession !== undefined) &&
 					(completedSuccessfully || hasValidStructuredOutput)) ||
 				(policy.isIsolated && (!policy.applyChanges || changesApplied === false || requiresRecoveryArtifacts));
-			const shouldCleanup = lease.temporary && !shouldRetainArtifacts;
-			if (shouldCleanup) {
+			if (!shouldRetainArtifacts) {
 				if (lateCleanup) {
 					trackLateCleanup(removeArtifacts(), { resource: "artifacts", artifactsDir: lease.artifactsDir });
 				} else {
 					await removeArtifacts();
 				}
-			} else if (lease.temporary && request.onArtifactsRetained) {
+			} else if (request.onArtifactsRetained) {
 				// Retained rather than cleaned up now: the caller (e.g. an async
 				// job body) owns disposing it once the retained handle is no
 				// longer needed, instead of it leaking for the process lifetime.
 				request.onArtifactsRetained(removeArtifacts);
+			} else if (policy.preparedSession !== undefined && agentHoldsLease()) {
+				// A foreground seance retained with no owner for the result's hold: the agent's hold is then the
+				// only one, so the lifecycle removes the lease when it releases the agent, as it did before this
+				// run's result held it too. Keeping the result's hold would leak the lease. Any other retained run
+				// keeps it: its result points its caller at what it retained (a failed isolated run's patch).
+				if (lateCleanup) {
+					trackLateCleanup(removeArtifacts(), { resource: "artifacts", artifactsDir: lease.artifactsDir });
+				} else {
+					await removeArtifacts();
+				}
 			}
 		}
 	}
