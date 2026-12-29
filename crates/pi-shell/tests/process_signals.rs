@@ -6553,3 +6553,135 @@ fn an_interactive_bash_holds_a_trap_across_a_background_stop() -> io::Result<()>
 	assert_eq!(order, ["child", "trapped"], "{screen}");
 	Ok(())
 }
+
+// Review probe. The reader uses real procfs bytes for both thread records.
+#[cfg(target_os = "linux")]
+#[test]
+fn cp_reader_live_handoffs_do_not_look_blocked() {
+    const NAME: &str = "cp_reader_live_handoffs_do_not_look_blocked";
+    if let Some(mode) = std::env::var_os(THREAD_MODE) {
+        thread_fixture(&mode);
+    }
+    let (mut child, pid, threads) = start_again(NAME, "pingpong", None);
+    let paths = threads.map(|tid| std::path::PathBuf::from(format!("/proc/{pid}/task/{tid}/stat")));
+    let outcome = std::panic::catch_unwind(|| {
+        let force_running = pty_support::blocked_now_reading(pid, &mut |path| {
+            if path != paths[0].as_path() {
+                return fs::read(path).ok();
+            }
+            let deadline = Instant::now() + TIMEOUT;
+            loop {
+                let bytes = fs::read(path).ok()?;
+                if state_of(&bytes) == Some('R') {
+                    return Some(bytes);
+                }
+                assert!(Instant::now() < deadline, "the control never observed a runnable worker");
+                std::thread::yield_now();
+            }
+        });
+        assert!(force_running.is_err(), "the sampler did not see the control worker running");
+        println!("CP control: real runnable stat rejected: {force_running:?}");
+
+        let mut observed = 0;
+        let mut false_blocked = 0;
+        for _ in 0..80 {
+            let mut samples = 0;
+            let reading = pty_support::blocked_now_reading(pid, &mut |path| {
+                let Some(i) = paths.iter().position(|sample| sample.as_path() == path) else {
+                    return fs::read(path).ok();
+                };
+                let deadline = Instant::now() + TIMEOUT;
+                loop {
+                    let sibling = fs::read(&paths[1 - i]).ok()?;
+                    let bytes = fs::read(path).ok()?;
+                    if state_of(&sibling) == Some('R') && state_of(&bytes) == Some('S') {
+                        samples += 1;
+                        return Some(bytes);
+                    }
+                    assert!(Instant::now() < deadline, "no real handoff for {}", path.display());
+                    std::thread::yield_now();
+                }
+            });
+            assert_eq!(samples, 4, "UNKNOWN: expected two real samples of each worker");
+            observed += samples;
+            if reading.is_ok() {
+                false_blocked += 1;
+            }
+        }
+        println!("CP gVisor handoffs: {observed} procfs samples, {false_blocked}/80 false blocked");
+        assert_eq!(false_blocked, 0, "real procfs reads let active handoffs look blocked");
+    });
+    child.kill().expect("end the probe child");
+    child.wait().expect("reap the probe child");
+    if let Err(error) = outcome {
+        std::panic::resume_unwind(error);
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn cp_reader_macos_counts_a_worker_while_main_sleeps() {
+    use std::io::Read as _;
+    const NAME: &str = "cp_reader_macos_counts_a_worker_while_main_sleeps";
+    const MODE: &str = "CP_READER_MACOS_STATE_PATH";
+    if let Some(path) = std::env::var_os(MODE) {
+        let stage = std::path::PathBuf::from(path);
+        let (send, receive) = std::sync::mpsc::channel();
+        let (ready, active) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            receive.recv().expect("start worker");
+            ready.send(()).expect("report worker is running");
+            loop {
+                std::hint::spin_loop();
+            }
+        });
+        fs::write(&stage, "parked").expect("signal worker is parked");
+        io::stdin().read_exact(&mut [0]).expect("read control byte");
+        send.send(()).expect("wake worker");
+        active.recv().expect("observe worker start");
+        fs::write(stage.with_extension("running"), "worker").expect("signal worker is running");
+        loop {
+            std::thread::park();
+        }
+    }
+    let dir = tempfile::tempdir().expect("create a stage directory");
+    let stage = dir.path().join("stage");
+    let mut child = std::process::Command::new(std::env::current_exe().expect("current executable"))
+        .args(["--exact", NAME, "--test-threads", "1"])
+        .env(MODE, &stage)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn probe child");
+    let pid = i32::try_from(child.id()).expect("child pid");
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let await_file = |path: &std::path::Path| {
+            let deadline = Instant::now() + TIMEOUT;
+            while !path.is_file() {
+                assert!(Instant::now() < deadline, "UNKNOWN: child never wrote {}", path.display());
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        await_file(&stage);
+        let deadline = Instant::now() + TIMEOUT;
+        while pty_support::blocked_now(pid).is_err() {
+            assert!(Instant::now() < deadline, "parked-worker control never read as blocked");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        child.stdin.as_mut().expect("child stdin").write_all(b"+").expect("wake worker");
+        await_file(&stage.with_extension("running"));
+        for sample in 0..40 {
+            let running = pty_support::running_now(pid);
+            assert!(running.iter().any(|(target, state, _)| *target == pid && state.ends_with(" running")),
+                    "sample {sample}: runnable worker omitted from task count: {running:?}");
+            assert!(pty_support::blocked_now(pid).is_err(), "sample {sample}: active task read as blocked");
+            std::thread::sleep(Duration::from_millis(3));
+        }
+        println!("CP macOS: parked worker control passed and runnable worker was counted in 40/40 samples");
+    }));
+    child.kill().expect("end probe child");
+    child.wait().expect("reap probe child");
+    if let Err(error) = outcome {
+        std::panic::resume_unwind(error);
+    }
+}
