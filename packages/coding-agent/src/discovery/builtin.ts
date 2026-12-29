@@ -36,6 +36,7 @@ import {
 	loadFilesFromDir,
 	parseMcpBooleanField,
 	parseRequestIdFormat,
+	readKeepingLastGood,
 	SOURCE_PATHS,
 	scanSkillsFromDir,
 } from "./helpers";
@@ -426,13 +427,13 @@ async function loadRules(ctx: LoadContext): Promise<LoadResult<Rule>> {
 	// User scope:    <agentDir>/RULES.md (~/.omp/agent/RULES.md by default)
 	// Project scope: nearest .omp/RULES.md walking up from cwd to repoRoot
 	const userRulesFile = path.join(ctx.agentDir ?? getAgentDir(), "RULES.md");
-	const userRule = await loadStickyRulesFile(userRulesFile, "user");
+	const userRule = await loadStickyRulesFile(userRulesFile, "user", warnings);
 	if (userRule) items.push(userRule);
 
 	const nearestProjectConfigDir = await findNearestProjectConfigDir(ctx);
 	if (nearestProjectConfigDir) {
 		const projectRulesFile = path.join(nearestProjectConfigDir.dir, "RULES.md");
-		const projectRule = await loadStickyRulesFile(projectRulesFile, "project");
+		const projectRule = await loadStickyRulesFile(projectRulesFile, "project", warnings);
 		if (projectRule) items.push(projectRule);
 	}
 
@@ -442,9 +443,18 @@ async function loadRules(ctx: LoadContext): Promise<LoadResult<Rule>> {
 /**
  * Read a top-level `RULES.md` and synthesize an always-apply rule.
  * Returns null when the file is absent or empty so callers can short-circuit.
+ * A `RULES.md` that is there but cannot be read keeps the text of its last good read, with a warning.
  */
-async function loadStickyRulesFile(filePath: string, level: "user" | "project"): Promise<Rule | null> {
-	const content = await readFile(filePath);
+async function loadStickyRulesFile(
+	filePath: string,
+	level: "user" | "project",
+	warnings: string[],
+): Promise<Rule | null> {
+	const { content, failure } = await readKeepingLastGood(filePath);
+	if (failure !== undefined) {
+		logger.warn(failure);
+		warnings.push(failure);
+	}
 	if (!content) return null;
 	const source = createSourceMeta(PROVIDER_ID, filePath, level);
 	const ruleName = level === "project" ? "RULES@project" : "RULES";

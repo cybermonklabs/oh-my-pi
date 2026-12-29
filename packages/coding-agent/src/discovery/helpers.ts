@@ -9,6 +9,7 @@ import {
 	getPluginsDir,
 	getProjectDir,
 	isEnoent,
+	isEnotdir,
 	logger,
 	normalizePathForComparison,
 	parseFrontmatter,
@@ -18,7 +19,13 @@ import {
 import { isUserSourceEnabled } from "../capability";
 import type { ContextFile } from "../capability/context-file";
 import type { ExtensionModule } from "../capability/extension-module";
-import { invalidate as invalidateFsCache, readCachedFile, readDirEntries, readFile } from "../capability/fs";
+import {
+	invalidate as invalidateFsCache,
+	readCachedFile,
+	readDirEntries,
+	readFile,
+	readFileOrThrow,
+} from "../capability/fs";
 import {
 	MAIN_AGENT_RULE_NAME,
 	parseRuleAgents,
@@ -709,8 +716,27 @@ export function expandEnvVarsDeep<T>(obj: T, extraEnv?: Record<string, string>):
 }
 
 /**
+ * The text of each file a {@link loadFilesFromDir} listing found at its last good read, by file path, keyed by the
+ * directory and glob pattern: a read that fails keeps it.
+ */
+const lastGoodDirReads = new Map<string, Map<string, string>>();
+
+/** Whether `target` is not there: no such entry, or a non-directory on the way to it (or, for `dir`, in its place). */
+async function isGone(target: string, dir: boolean): Promise<boolean> {
+	try {
+		return dir && !(await fs.promises.stat(target)).isDirectory();
+	} catch (error) {
+		return isEnoent(error) || isEnotdir(error);
+	}
+}
+
+/**
  * Load files from a directory matching extensions.
  * Uses native glob for fast filesystem scanning with gitignore support.
+ *
+ * A directory or file that is gone loads nothing. One that is there but cannot be read (EACCES, EIO) loads the
+ * text its last good read found, and logs a warning: every prompt rebuild discovers the rules again, and reading
+ * it as empty would drop its rules from the prompt until a later read succeeds.
  */
 export async function loadFilesFromDir<T>(
 	_ctx: LoadContext,
@@ -741,8 +767,11 @@ export async function loadFilesFromDir<T>(
 		pattern = recursive ? "**/*" : "*";
 	}
 
+	const key = `${dir}\0${pattern}`;
+	const lastGood = lastGoodDirReads.get(key);
+
 	// Use native glob for fast scanning with gitignore support
-	let matches: GlobMatch[];
+	let matches: GlobMatch[] | undefined;
 	try {
 		const result = await glob({
 			pattern,
@@ -757,9 +786,15 @@ export async function loadFilesFromDir<T>(
 			recursive,
 		});
 		matches = result.matches;
-	} catch {
-		// Directory doesn't exist or isn't readable
-		return { items, warnings };
+	} catch (error) {
+		if (await isGone(dir, true)) {
+			lastGoodDirReads.delete(key);
+			return { items, warnings };
+		}
+		const kept = lastGood ? `; keeping the ${lastGood.size} file(s) its last good read found` : "";
+		const warning = `Could not read ${dir}${kept}: ${error}`;
+		logger.warn(warning);
+		warnings.push(warning);
 	}
 
 	// Read all matching files in parallel through the shared content cache. A miss
@@ -767,22 +802,36 @@ export async function loadFilesFromDir<T>(
 	// a directory on the way, or the file, swapped for a symlink after the listing is
 	// refused like an unreadable file. A Blob decodes the bytes as `Bun.file().text()`
 	// does: UTF-8, or UTF-16 after its byte order mark.
-	const fileResults = await Promise.all(
-		matches.map(async match => {
-			const filePath = path.join(dir, match.path);
-			const content = await readCachedFile(filePath, async () => {
-				const read = await readFileBeneath({ root: dir, path: match.path, followSymlink: match.symlink });
-				return read.content === undefined ? null : await new Blob([read.content]).text();
-			});
-			return { filePath, content };
-		}),
-	);
+	const fileResults = matches
+		? await Promise.all(
+				matches.map(async match => {
+					const filePath = path.join(dir, match.path);
+					const content = await readCachedFile(filePath, async () => {
+						const read = await readFileBeneath({ root: dir, path: match.path, followSymlink: match.symlink });
+						return read.content === undefined ? null : await new Blob([read.content]).text();
+					});
+					return { filePath, content };
+				}),
+			)
+		: [...(lastGood ?? [])].map(([filePath, content]) => ({ filePath, content }));
 
-	for (const { filePath, content } of fileResults) {
+	const texts = new Map<string, string>();
+	for (const result of fileResults) {
+		const { filePath } = result;
+		let { content } = result;
 		if (content === null) {
-			warnings.push(`Failed to read file: ${filePath}`);
-			continue;
+			// A file the listing showed but that could not be read keeps the text its last good read found.
+			const kept = lastGood?.get(filePath);
+			if (kept === undefined || (await isGone(filePath, false))) {
+				warnings.push(`Failed to read file: ${filePath}`);
+				continue;
+			}
+			const warning = `Failed to read file: ${filePath}; keeping its last good read`;
+			logger.warn(warning);
+			warnings.push(warning);
+			content = kept;
 		}
+		texts.set(filePath, content);
 
 		const name = path.basename(filePath);
 		const source = createSourceMeta(provider, filePath, level, options.origin);
@@ -796,7 +845,31 @@ export async function loadFilesFromDir<T>(
 			warnings.push(`Failed to parse ${filePath}: ${err}`);
 		}
 	}
+	lastGoodDirReads.set(key, texts);
 	return { items, warnings };
+}
+
+/** The text of each file {@link readKeepingLastGood} read, at its last good read, by resolved path. */
+const lastGoodFileReads = new Map<string, string>();
+
+/**
+ * The text of the file at `filePath`, or `null` when it is not there or is not a regular file. A file that is there
+ * but cannot be read (EACCES, EIO) gives the text of its last good read instead (`null` when it had none), and
+ * `failure` says so: reading it as absent would drop what it lists, such as a registry's plugins or the rule of a
+ * `RULES.md`, until a later read succeeds.
+ */
+export async function readKeepingLastGood(filePath: string): Promise<{ content: string | null; failure?: string }> {
+	const abs = path.resolve(filePath);
+	try {
+		const content = await readFileOrThrow(abs);
+		if (content === null) lastGoodFileReads.delete(abs);
+		else lastGoodFileReads.set(abs, content);
+		return { content };
+	} catch (error) {
+		const content = lastGoodFileReads.get(abs) ?? null;
+		const kept = content === null ? "it has no earlier read to keep" : "keeping its last good read";
+		return { content, failure: `Could not read ${abs}; ${kept}: ${error}` };
+	}
 }
 
 /**
@@ -1471,6 +1544,7 @@ async function readPluginRoots(home: string, cwd: string | undefined, revalidate
 	for (const file of files) invalidateFsCache(file);
 	const signatures = Promise.all(files.map(registrySignature));
 	// Cache the in-flight promise so concurrent callers share one computation.
+	let readFailed = false;
 	const result = (async () => {
 		await signatures;
 		const loaded = await loadClaudePluginRoots({
@@ -1480,13 +1554,17 @@ async function readPluginRoots(home: string, cwd: string | undefined, revalidate
 			activeClaudeProjectPath,
 			enabledOverrides,
 		});
+		readFailed = loaded.readFailed;
 		await recordRegisteredPluginRoots(loaded.roots);
-		return loaded;
+		return { roots: loaded.roots, warnings: loaded.warnings };
 	})();
 	const entry: PluginRootsCacheEntry = { files, signatures, result };
 	pluginRootsCache.set(cacheKey, entry);
 	try {
-		return await result;
+		const loaded = await result;
+		// Roots from a registry that could not be read are its last good read's: the next call reads it again.
+		if (readFailed && pluginRootsCache.get(cacheKey) === entry) pluginRootsCache.delete(cacheKey);
+		return loaded;
 	} catch (error) {
 		if (pluginRootsCache.get(cacheKey) === entry) pluginRootsCache.delete(cacheKey);
 		throw error;
@@ -1505,15 +1583,25 @@ async function loadClaudePluginRoots({
 	resolvedProjectPath: string | null;
 	activeClaudeProjectPath: string | null;
 	enabledOverrides: { enabled: Map<string, boolean>; sources: string[] };
-}): Promise<PluginRootsResult> {
+}): Promise<PluginRootsResult & { readFailed: boolean }> {
 	const roots: ClaudePluginRoot[] = [];
 	const warnings: string[] = [];
 	const projectRoots: ClaudePluginRoot[] = [];
 	const canonicalClaudeProjectPaths = new Map<string, string | null>();
+	// A registry that is there but cannot be read lists the plugins of its last good read (see readKeepingLastGood).
+	let readFailed = false;
+	const readRegistry = async (filePath: string): Promise<string | null> => {
+		const read = await readKeepingLastGood(filePath);
+		if (read.failure !== undefined) {
+			readFailed = true;
+			warnings.push(read.failure);
+		}
+		return read.content;
+	};
 
 	// ── Claude Code registry ──────────────────────────────────────────────────
 	const registryPath = path.join(claudeConfigDir, "plugins", "installed_plugins.json");
-	const content = await readFile(registryPath);
+	const content = await readRegistry(registryPath);
 
 	if (content) {
 		const registry = parseClaudePluginsRegistry(content);
@@ -1577,7 +1665,7 @@ async function loadClaudePluginRoots({
 	// same XDG-aware path the marketplace writer uses (reads and writes always agree).
 	// Tests pass a temp dir, which short-circuits the resolver for deterministic isolation.
 	// Computed before the cache lookup because isolated SDK homes select distinct OMP registries.
-	const ompContent = await readFile(ompRegistryPath);
+	const ompContent = await readRegistry(ompRegistryPath);
 	if (ompContent) {
 		const ompRegistry = parseClaudePluginsRegistry(ompContent);
 		if (ompRegistry) {
@@ -1626,7 +1714,7 @@ async function loadClaudePluginRoots({
 	// Loaded from the nearest .omp/plugins/installed_plugins.json relative to cwd.
 	// Project entries take precedence over user entries for the same plugin ID.
 	if (resolvedProjectPath) {
-		const projectContent = await readFile(resolvedProjectPath);
+		const projectContent = await readRegistry(resolvedProjectPath);
 		if (projectContent) {
 			const projectRegistry = parseClaudePluginsRegistry(projectContent);
 			if (projectRegistry) {
@@ -1680,7 +1768,7 @@ async function loadClaudePluginRoots({
 
 	// Runs once per cached promise, so each warning is logged once per computation.
 	for (const warning of warnings) logger.warn(warning);
-	return { roots, warnings };
+	return { roots, warnings, readFailed };
 }
 
 /**

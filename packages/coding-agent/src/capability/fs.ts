@@ -1,5 +1,6 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { isEnoent, isEnotdir } from "@oh-my-pi/pi-utils";
 
 const contentCache = new Map<string, string | null>();
 const dirCache = new Map<string, fs.Dirent[]>();
@@ -8,22 +9,50 @@ function resolvePath(filePath: string): string {
 	return path.resolve(filePath);
 }
 
+/** Whether a failed read found nothing there: no such entry, or a non-directory on the way to it. */
+function isAbsent(error: unknown): boolean {
+	return isEnoent(error) || isEnotdir(error);
+}
+
+async function readRegularFile(abs: string): Promise<string | null> {
+	// Gate on the file type first: discovery scans foreign config dirs
+	// (~/.claude, ~/.cursor, project trees), and reading a FIFO/socket/char
+	// device with `.text()` blocks until EOF — i.e. forever — hanging
+	// startup with zero output. `stat` follows symlinks, so symlinked
+	// context files (CLAUDE.md -> AGENTS.md) still resolve.
+	const stats = await fs.promises.stat(abs);
+	return stats.isFile() ? await Bun.file(abs).text() : null;
+}
+
 export function readFile(filePath: string): Promise<string | null> {
-	return readCachedFile(filePath, async abs => {
-		// Gate on the file type first: discovery scans foreign config dirs
-		// (~/.claude, ~/.cursor, project trees), and reading a FIFO/socket/char
-		// device with `.text()` blocks until EOF — i.e. forever — hanging
-		// startup with zero output. `stat` follows symlinks, so symlinked
-		// context files (CLAUDE.md -> AGENTS.md) still resolve.
-		const stats = await fs.promises.stat(abs);
-		return stats.isFile() ? await Bun.file(abs).text() : null;
+	return readCachedFile(filePath, readRegularFile);
+}
+
+/**
+ * {@link readFile}, telling a file that is not there from one that is there and cannot be read: `null` when
+ * there is no such file or it is not a regular file, and a throw when the read fails for another reason
+ * (EACCES, EIO). The throw is not cached.
+ */
+export async function readFileOrThrow(filePath: string): Promise<string | null> {
+	let failure: { error: unknown } | undefined;
+	const content = await readCachedFile(filePath, async abs => {
+		try {
+			return await readRegularFile(abs);
+		} catch (error) {
+			failure = { error };
+			throw error;
+		}
 	});
+	if (failure && !isAbsent(failure.error)) throw failure.error;
+	return content;
 }
 
 /**
  * The text of `filePath` from the content cache {@link readFile} fills, under the
  * same key and {@link invalidate}; on a miss `read` reads it (`null` or a throw:
- * unreadable) and the result is cached.
+ * unreadable). The answer is cached, and so is a throw for a file that is not
+ * there (ENOENT, ENOTDIR); any other throw is not, so the next call reads the
+ * file again instead of taking one failed read as "no file" until invalidated.
  */
 export async function readCachedFile(
 	filePath: string,
@@ -37,13 +66,15 @@ export async function readCachedFile(
 	let content: string | null;
 	try {
 		content = await read(abs);
-	} catch {
+	} catch (error) {
+		if (!isAbsent(error)) return null;
 		content = null;
 	}
 	contentCache.set(abs, content);
 	return content;
 }
 
+/** The entries of `dirPath`, cached; `[]` when it cannot be listed. Only a listing, or a directory that is not there, is cached. */
 export async function readDirEntries(dirPath: string): Promise<fs.Dirent[]> {
 	const abs = resolvePath(dirPath);
 	if (dirCache.has(abs)) {
@@ -54,8 +85,8 @@ export async function readDirEntries(dirPath: string): Promise<fs.Dirent[]> {
 		const entries = await fs.promises.readdir(abs, { withFileTypes: true });
 		dirCache.set(abs, entries);
 		return entries;
-	} catch {
-		dirCache.set(abs, []);
+	} catch (error) {
+		if (isAbsent(error)) dirCache.set(abs, []);
 		return [];
 	}
 }

@@ -4693,6 +4693,12 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					agentName: resolvedAgentName,
 					replaceTtsrRules: true,
 				});
+				// Nothing else shows a rule leaving the prompt, so a rebuild that drops one says which.
+				const kept = new Set([...buckets.rulebookRules, ...buckets.alwaysApplyRules].map(rule => rule.name));
+				const left = [...rulebookRules, ...alwaysApplyRules].map(rule => rule.name).filter(name => !kept.has(name));
+				if (left.length > 0) {
+					logger.warn("Rules left the system prompt at a rebuild", { rules: left, cwd: promptCwd });
+				}
 				rulebookRules = buckets.rulebookRules;
 				alwaysApplyRules = buckets.alwaysApplyRules;
 				const nextActiveRules = [...rulebookRules, ...alwaysApplyRules, ...ttsrManager.getRules()];
