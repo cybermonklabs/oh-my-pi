@@ -3,7 +3,8 @@
 
 Runs the command on a pty of its own and passes its output on at the number of bytes a second that the rate file holds
 (0: as fast as it comes). It holds no backlog of its own: what it has not read stays with the program. The count file
-gets the bytes passed on so far, and <count file>.in each piece of input with its time.
+gets the bytes passed on so far, and <count file>.in each piece of input with its time,
+<count file>.out the same of the first output.
 """
 import fcntl
 import os
@@ -65,6 +66,9 @@ try:
                 break
             if not data:
                 break
+            if total < 400000:
+                with open(count_file + ".out", "a") as f:
+                    f.write(f"{time.time():.4f} {data.hex()}\n")
             total += len(data)
             allowance -= len(data)
             while data:

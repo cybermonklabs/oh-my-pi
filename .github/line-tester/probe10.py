@@ -265,22 +265,32 @@ def direct(case, model, parts, wanted, whole=None, answers=True, offsets=(0.03, 
                 if not data:
                     return
                 out.extend(data)
+                if len(out) < 400000:
+                    note(".out", data)
                 n = out.count(b"\x1b[c")
                 while answers and asked[0] < n:
                     asked[0] += 1
                     if writing.is_set():
                         queued.append(b"\x1b[?62;22c")
                     else:
+                        note(".in", b"\x1b[?62;22c")
                         os.write(master, b"\x1b[?62;22c")
 
         writing, queued = threading.Event(), []
 
+        def note(end, data):
+            with open(str(t.count) + end, "a") as f:
+                f.write(f"{time.time():.4f} {data.hex()}\n")
+
         def write(data):
             writing.set()
             while data:
-                data = data[os.write(master, data[:4096]):]
+                k = os.write(master, data[:4096])
+                note(".in", data[:k])
+                data = data[k:]
             writing.clear()
             while queued:
+                note(".in", queued[0])
                 os.write(master, queued.pop(0))
 
         def quiet(least, limit, still=4):
@@ -302,7 +312,8 @@ def direct(case, model, parts, wanted, whole=None, answers=True, offsets=(0.03, 
         p = subprocess.Popen(["setsid", "-c", *OMP, "--no-lsp", "--no-extensions", "--no-title"], stdin=slave, stdout=slave, stderr=slave, cwd=t.work, env=env)
         os.close(slave)
         try:
-            after(time.time(), offset)
+            zero = time.time()
+            after(zero, offset)
             for x in parts:
                 time.sleep(x) if isinstance(x, float) else write(x)
             rested = quiet(6, 150)
@@ -315,7 +326,7 @@ def direct(case, model, parts, wanted, whole=None, answers=True, offsets=(0.03, 
                 quiet(2, 60, 3)
             more = model.seen[m:]
             row = {"offset": offset, "sent": [x[:200] for x in alone[:3]], "messages sent by themselves": len(alone), "one more Enter sends": [x[:120] + " ... " + x[-60:] if len(x) > 200 else x for x in more[:3]],
-                   "rested": rested, "questions answered": asked[0], "alive": p.poll() is None}
+                   "rested": rested, "questions answered": asked[0], "alive": p.poll() is None, "begins to read": begins_to_read(t, zero), "input": answers_inside(t, zero)}
             if whole:
                 row.update(gaps(whole.splitlines(), "\n".join(alone + more).replace("\r", "\n"), f"{VARIANT}-{t.dir.name}"))
             tries.append(row)
@@ -449,6 +460,79 @@ def answers_inside(t, began):
         kind = next((name for rx, name in KINDS if re.match(rx, m.group())), "other")
         found.append({"answer": kind, "raw": repr(m.group()), "lines before it": data.count(b"\r", a, m.start()), "s after the launch": when(m.start()), "bytes around": repr(data[max(0, m.start() - 48):m.end() + 48])})
     return {"first line at": when(a), "last line at": when(b), "bytes": len(data), "inside": found[:12], "how many inside": len(found)}
+
+
+def begins_to_read(t, began):
+    """Seconds after `began` at which the program first switches marked pastes on, or asks for the device attributes."""
+    data, times = b"", []
+    try:
+        for x in (Path(str(t.count) + ".out")).read_text().splitlines():
+            at, piece = x.split()
+            if float(at) >= began:
+                times.append((len(data), float(at)))
+                data += bytes.fromhex(piece)
+    except OSError:
+        return None
+    found = [data.find(x) for x in (b"\x1b[?2004h", b"\x1b[c") if x in data]
+    return round(next(at for start, at in reversed(times) if start <= min(found)) - began, 3) if found else None
+
+
+def crossing(model, huge):
+    """A paste that begins before the program starts to read its input and ends after it. The moment is measured first, without a
+    paste; a try counts only if its own moment lies inside its own paste."""
+    cr = lambda x: x.replace("\n", "\r").encode()
+
+    def tmux_try(name, text, size, gap, offset):
+        t = term(re.sub(r"\W+", "-", name), model)
+        try:
+            attached(t)
+            k = len(model.seen)
+            model.all.clear()
+            began = launch(t)
+            after(began, offset)
+            if not text:
+                t.wait("the first question of omp", lambda: begins_to_read(t, began), 30)
+                return begins_to_read(t, began)
+            outer(text, size, gap)(t)
+            row = {"offset": offset, "input": answers_inside(t, began), "begins to read": begins_to_read(t, began), **settle(t, model, k, 6, text)}
+            (RES / f"input-{VARIANT}-{t.dir.name}.txt").write_text(Path(str(t.count) + ".in").read_text())
+            return row
+        finally:
+            kill(t)
+
+    def plain_try(name, text, size, gap, offset):
+        data = cr(text) if text else b""
+        direct(name, model, [y for k in range(0, len(data), size) for y in (data[k:k + size], gap)] if text else [0.1], lambda x: True, whole=text or None, offsets=(offset,))
+        x = p4.rows.pop()["each"][0]
+        return x if text else x.get("begins to read")
+    for where, one in (("tmux client", tmux_try), ("plain terminal", plain_try)):
+        dry = []
+        for k in range(3):
+            try:
+                dry.append(one(f"cross-{where}-dry-{k}", "", 1, 0.0, 0.0))
+            except Exception as e:
+                print("dry", where, e, flush=True)
+        dry = sorted(x for x in dry if x)
+        if not dry:
+            p4.row(f"{where}: UNKNOWN, the moment was not found")
+            continue
+        middle = dry[len(dry) // 2]
+        for size, gap in ((1400, 0.01), (1024, 0.02), (4096, 0.02)):
+            for n in (300, 5000):
+                tries = []
+                for lead in (0.03, 0.06, 0.1, 0.2) if n == 300 else (0.05, 0.3, 0.6):
+                    try:
+                        tries.append(one(f"cross-{where}-{size}-{gap}-{n}-{lead}", huge[:n * 57], size, gap, round(max(0.0, middle - lead), 3)))
+                    except Exception as e:
+                        tries.append({"error": f"{type(e).__name__}: {e}"[:500]})
+                for x in tries:
+                    i = x.get("input") or {}
+                    x["crossed"] = bool(x.get("begins to read") and i.get("first line at") is not None and i["first line at"] < x["begins to read"] < i["last line at"])
+                good = [x for x in tries if x["crossed"]]
+                p4.row(f"{where}: {n} lines in pieces of {size} bytes, {gap} s apart", moments_without_paste=dry, tries=len(tries), crossed=len(good),
+                       sent=[x["messages sent by themselves"] for x in good], lost=[x["lines in no message"] for x in good], whole=[x["whole, once, in order"] for x in good],
+                       answers_inside=[[a["answer"] for a in x["input"].get("inside", [])] for x in good], each=tries)
+                (RES / f"probe10-{VARIANT}.json").write_text(json.dumps(p4.rows, indent=1))
 
 
 def slowly(model, huge, speeds, sizes=(20, 100, 300, 1000, 2000, 5000), offsets=(0.03, 0.1, 0.2)):
@@ -678,6 +762,8 @@ def main():
         slowly(model, huge, ((4096, 0.001), (1 << 20, 0.0)))
     if group in ("all", "pieces"):
         pieces(model, huge)
+    if group in ("all", "crossing"):
+        crossing(model, huge)
     if group in ("all", "twice"):
         again = lambda gap: then(typed, gap, enter)
         starts("a prompt and Enter twice at once", model, again(0.0), wanted=exactly)
