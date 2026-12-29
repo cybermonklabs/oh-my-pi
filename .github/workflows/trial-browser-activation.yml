@@ -25,7 +25,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: before, commit: d583b3ca0ec28d8e3f1026c7860ffec008acbb01, natives: "52450017624" }
+          - { name: test-only, commit: da0c40f6f5e3ea59ef41141971556fe2acd59232, natives: "52450017624" }
+          - { name: repaired, commit: cf8cf0f2c56985c461d504001d56b219b026bbb2, natives: "52450017624" }
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
@@ -63,9 +64,12 @@ jobs:
           res="$GITHUB_WORKSPACE/res"; mkdir -p "$res"
           git -C tree rev-parse HEAD
           cd tree/packages/coding-agent
-          timeout 1200 bun test --isolate ./test/tools/browser-interactions.test.ts -t "fill ends with key events" --rerun-each 100 > "$res/test.log" 2>&1
+          timeout 1200 bun test --isolate ./test/tools/browser-interactions.test.ts -t "fill (ends with key events|keeps an activation)" --rerun-each 100 > "$res/test.log" 2>&1
           e=$?
           echo "TEST exit $e: $(grep -c '^(pass) .*fill ends' "$res/test.log") passed, $(grep -c '^(fail) .*fill ends' "$res/test.log") failed"
+          for w in "fill ends with key events" "fill keeps an activation"; do
+            echo "TEST $w: $(grep -c "^(pass) .*$w" "$res/test.log") passed, $(grep -c "^(fail) .*$w" "$res/test.log") failed"
+          done
           grep -E '^[-+] ' "$res/test.log" | sort | uniq -c
           for p in "$GITHUB_WORKSPACE"/tool/.github/trial/*.test.ts; do
             [ -f "$p" ] || continue
