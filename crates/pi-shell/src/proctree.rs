@@ -2631,7 +2631,7 @@ mod tests {
 
 	/// `wait_for_exit` on a lone process resolves when it exits, reports a
 	/// timeout as `false`, and surfaces cancellation as an abort error.
-	#[tokio::test(flavor = "multi_thread")]
+	#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 	async fn wait_for_exit_resolves_times_out_and_aborts() {
 		use std::{process::Command, task::Poll};
 
@@ -3206,7 +3206,7 @@ mod tests {
 	/// masks are shown (gVisor) the walk steps nothing, and this is a stated
 	/// limit.
 	#[cfg(target_os = "linux")]
-	#[tokio::test(flavor = "multi_thread")]
+	#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 	async fn terminate_steps_a_process_that_blocks_the_signal() {
 		if !masks_shown() {
 			eprintln!("no signal masks shown here: the walk steps no process");
@@ -3230,7 +3230,7 @@ mod tests {
 	/// with it. The time it then waits for a CPU, however long a loaded
 	/// machine makes it, spends none.
 	#[cfg(target_os = "linux")]
-	#[tokio::test(flavor = "multi_thread")]
+	#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 	async fn terminate_steps_a_process_through_a_sleep_before_its_fork() {
 		if !masks_shown() {
 			eprintln!("no signal masks shown here: the walk steps no process");
@@ -3258,7 +3258,7 @@ mod tests {
 	/// ends, which a loaded machine can put past the grace period, and a root
 	/// killed before its handler forked would leave nothing to test.
 	#[cfg(target_os = "linux")]
-	#[tokio::test(flavor = "multi_thread")]
+	#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 	async fn terminate_kills_a_child_a_term_handler_forks() {
 		use std::{
 			io::{BufRead, BufReader},
@@ -3320,7 +3320,7 @@ mod tests {
 	/// may run it only after the grace period, and a root killed before it
 	/// forked would leave nothing to test.
 	#[cfg(target_os = "linux")]
-	#[tokio::test(flavor = "multi_thread")]
+	#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 	async fn terminate_kills_a_child_forked_by_a_process_that_blocks_term() {
 		use std::os::fd::AsRawFd;
 
@@ -3357,7 +3357,7 @@ mod tests {
 	/// hook asks the root to fork in exactly that gap, then waits until it has
 	/// forked or reads stopped; no such child may be left running.
 	#[cfg(target_os = "linux")]
-	#[tokio::test(flavor = "multi_thread")]
+	#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 	async fn terminate_leaves_no_child_forked_after_the_walk() {
 		use std::{
 			io::Write,
@@ -3421,7 +3421,7 @@ mod tests {
 	/// runs its handler at once, instead of waiting stopped for the hard
 	/// wave's kill.
 	#[cfg(target_os = "linux")]
-	#[tokio::test(flavor = "multi_thread")]
+	#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 	async fn terminate_resumes_the_processes_it_stopped() {
 		use std::{
 			os::unix::process::{CommandExt, ExitStatusExt},
@@ -3514,7 +3514,7 @@ mod tests {
 	/// member, the caller included, as another member is reaped. The hook
 	/// looks at the tree between the walk and the signal.
 	#[cfg(target_os = "linux")]
-	#[tokio::test(flavor = "multi_thread")]
+	#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 	async fn terminate_stops_no_process_of_the_callers_group() {
 		use std::{
 			process::Command,
@@ -3571,7 +3571,7 @@ mod tests {
 	/// root that has not stopped only when the walk's wait on it ended at that
 	/// blocked bound, as the walk's counters at the signal show.
 	#[cfg(target_os = "linux")]
-	#[tokio::test(flavor = "multi_thread")]
+	#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 	async fn terminate_waits_until_the_tree_has_stopped() {
 		use std::{
 			os::unix::process::CommandExt,
@@ -3631,7 +3631,7 @@ mod tests {
 	/// and leaves nothing stopped: the tree ends of the TERM, or of the KILL
 	/// that follows it at once.
 	#[cfg(target_os = "linux")]
-	#[tokio::test(flavor = "multi_thread")]
+	#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 	async fn terminate_sends_the_polite_wave_when_already_cancelled() {
 		use std::{os::unix::process::CommandExt, process::Command};
 
@@ -3661,7 +3661,7 @@ mod tests {
 	/// wave's TERM, so the grace wait is the first to see it; the grace period
 	/// is 60 s, and the child must be gone within the 10 s the test waits.
 	#[cfg(target_os = "linux")]
-	#[tokio::test(flavor = "multi_thread")]
+	#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 	async fn a_token_that_fires_in_the_grace_period_still_sends_the_kill() {
 		use std::{os::unix::process::CommandExt, process::Command};
 
@@ -3705,7 +3705,7 @@ mod tests {
 	/// call returns. Without the bound the polite walk never ended, and no
 	/// signal was sent.
 	#[cfg(target_os = "linux")]
-	#[tokio::test(flavor = "multi_thread")]
+	#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 	async fn terminate_reads_a_process_that_never_stops_once_its_bound_has_passed() {
 		use std::{
 			os::unix::process::{CommandExt, ExitStatusExt},
@@ -3755,7 +3755,7 @@ mod tests {
 	/// two ends it is a race, and the test asserts only that it is dead of
 	/// one of them.
 	#[cfg(target_os = "linux")]
-	#[tokio::test(flavor = "multi_thread")]
+	#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 	async fn a_fired_token_ends_the_walks_waits_and_the_term_is_still_sent() {
 		use std::{
 			os::unix::process::{CommandExt, ExitStatusExt},
@@ -3836,7 +3836,7 @@ mod tests {
 	/// blocked, and the hard wave's KILL ends it; the hard wave reads it as
 	/// it is.
 	#[cfg(target_os = "linux")]
-	#[tokio::test(flavor = "multi_thread")]
+	#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 	async fn terminate_ends_the_steps_of_a_process_that_never_runs_at_their_bound() {
 		if !masks_shown() {
 			eprintln!("no signal masks shown here: the walk steps no process");
@@ -3870,7 +3870,7 @@ mod tests {
 	/// still runs. A child that ignores TERM outlives its parent's TERM and
 	/// moves to init, where no walk from the root reaches it.
 	#[cfg(target_os = "linux")]
-	#[tokio::test(flavor = "multi_thread")]
+	#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 	async fn terminate_kills_a_term_ignoring_child_its_parent_left() {
 		use std::{os::unix::process::CommandExt, process::Command};
 
@@ -3904,7 +3904,7 @@ mod tests {
 	/// A child that was stopped before the walk, and ignores TERM, is neither
 	/// resumed by the walk nor left running: the hard wave kills it.
 	#[cfg(target_os = "linux")]
-	#[tokio::test(flavor = "multi_thread")]
+	#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 	async fn terminate_kills_a_stopped_child_its_parent_left() {
 		use std::{os::unix::process::CommandExt, process::Command};
 
@@ -3957,7 +3957,7 @@ mod tests {
 	/// ended through the group: the grace wait lasts while the group holds a
 	/// live member, and the hard wave's group KILL reaches it.
 	#[cfg(target_os = "linux")]
-	#[tokio::test(flavor = "multi_thread")]
+	#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 	async fn terminate_in_group_mode_ends_a_member_that_left_the_tree() {
 		use std::{os::unix::process::CommandExt, process::Command};
 
@@ -4008,7 +4008,7 @@ mod tests {
 	/// was forked (seen under gVisor; Linux does not let a group signal miss
 	/// a concurrent fork).
 	#[cfg(target_os = "linux")]
-	#[tokio::test(flavor = "multi_thread")]
+	#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 	async fn terminate_in_group_mode_ends_a_member_that_joins_after_the_kill() {
 		ends_a_member_that_joins_after_the_kill(false).await;
 	}
@@ -4018,7 +4018,7 @@ mod tests {
 	/// read the group as empty, stop sending the KILL, and return `true`
 	/// while it runs.
 	#[cfg(target_os = "linux")]
-	#[tokio::test(flavor = "multi_thread")]
+	#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 	async fn terminate_in_group_mode_ends_a_non_utf8_named_member_that_joins_after_the_kill() {
 		ends_a_member_that_joins_after_the_kill(true).await;
 	}
@@ -4128,7 +4128,7 @@ mod tests {
 	/// forking, with fewer than `FORKS` children, or the test reads a tree
 	/// that no longer grows.
 	#[cfg(target_os = "linux")]
-	#[tokio::test(flavor = "multi_thread")]
+	#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 	async fn terminate_in_group_mode_leaves_no_child_of_a_forking_loop() {
 		use std::{os::unix::process::CommandExt, process::Command};
 
@@ -4193,7 +4193,7 @@ mod tests {
 	/// grace wait does not end early, and the hard wave's KILL reaches a
 	/// TERM-ignoring member that left the tree.
 	#[cfg(target_os = "linux")]
-	#[tokio::test(flavor = "multi_thread")]
+	#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 	async fn terminate_in_group_mode_kills_when_the_group_cannot_be_read() {
 		use std::{os::unix::process::CommandExt, process::Command};
 
@@ -4240,7 +4240,7 @@ mod tests {
 	/// has no time to act before the KILL. With one, the same root is
 	/// stepped (the control).
 	#[cfg(target_os = "linux")]
-	#[tokio::test(flavor = "multi_thread")]
+	#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 	async fn terminate_steps_no_process_without_a_grace_period() {
 		if !masks_shown() {
 			eprintln!("no signal masks shown here: the walk steps no process");
@@ -4271,7 +4271,7 @@ mod tests {
 	/// a subshell that ignores TERM outlives its parent, moves to init, and
 	/// forks during the grace period; what it forked is ended with it.
 	#[cfg(target_os = "linux")]
-	#[tokio::test(flavor = "multi_thread")]
+	#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 	async fn terminate_kills_what_a_survivor_forks_in_the_grace_period() {
 		use std::{os::unix::process::CommandExt, process::Command};
 
@@ -4307,7 +4307,7 @@ mod tests {
 	/// TERM stays pending, and the hard wave's KILL ends it. A walk that
 	/// resumed it would let it die of the TERM.
 	#[cfg(target_os = "linux")]
-	#[tokio::test(flavor = "multi_thread")]
+	#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 	async fn terminate_leaves_a_process_stopped_before_the_walk_stopped() {
 		use std::{
 			os::unix::process::{CommandExt, ExitStatusExt},
@@ -4447,7 +4447,7 @@ mod tests {
 	/// that never looked again would never let the vfork child go. No clock
 	/// decides the order: the walk itself lets the vfork child go.
 	#[cfg(target_os = "linux")]
-	#[tokio::test(flavor = "multi_thread")]
+	#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 	async fn terminate_reads_a_child_made_before_the_stop_takes() {
 		use std::{
 			os::fd::AsRawFd,
@@ -4509,7 +4509,7 @@ mod tests {
 	/// grace wait does not end early, and the hard wave's KILL reaches the
 	/// TERM-ignoring member that left the tree.
 	#[cfg(target_os = "linux")]
-	#[tokio::test(flavor = "multi_thread")]
+	#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 	async fn terminate_in_group_mode_kills_when_a_member_cannot_be_read() {
 		use std::{os::unix::process::CommandExt, process::Command};
 
@@ -4656,7 +4656,7 @@ mod tests {
 	/// the call returns `true` well before its bound. The process is outside
 	/// the group.
 	#[cfg(target_os = "linux")]
-	#[tokio::test(flavor = "multi_thread")]
+	#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 	async fn terminate_in_group_mode_ends_with_a_non_utf8_named_process_running() {
 		use std::{os::unix::process::CommandExt, process::Command};
 
@@ -4686,7 +4686,7 @@ mod tests {
 	/// ignores TERM and outlives its parent's TERM, so only a walk that pinned
 	/// it kills it.
 	#[cfg(target_os = "linux")]
-	#[tokio::test(flavor = "multi_thread")]
+	#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 	async fn terminate_kills_a_non_utf8_named_child() {
 		// SAFETY: the child calls only raw system calls (setpgid, the helper's
 		// fork and its calls, pause) and is killed or ends of a signal.
@@ -4744,7 +4744,7 @@ mod tests {
 	/// reads as blocked, a stopped one reads as stopped, and where masks are
 	/// shown its blocked TERM reads as blocked.
 	#[cfg(target_os = "linux")]
-	#[tokio::test(flavor = "multi_thread")]
+	#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 	async fn the_walk_reads_the_threads_of_a_non_utf8_named_process() {
 		let named = spawn_non_utf8_named(true, NonUtf8Term::Blocked);
 		let _named = ChildGuard(named);

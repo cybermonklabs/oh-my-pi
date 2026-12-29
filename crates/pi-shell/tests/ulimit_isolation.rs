@@ -41,7 +41,7 @@ async fn run(command: &str) -> (Option<i32>, Vec<String>) {
 /// `( ulimit …; cmd )` caps `cmd` and nothing else: the subshell and its
 /// children see the new limit, the parent shell and its later children keep
 /// the host's, and the host process itself is untouched.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn subshell_ulimit_caps_children_without_touching_host() {
 	let (soft, hard) = host_nofile();
 	let lowered = soft.min(4096) - 7;
@@ -60,7 +60,7 @@ async fn subshell_ulimit_caps_children_without_touching_host() {
 
 /// A bare `ulimit` still reaches the shell's later children, but never the
 /// host process.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn bare_ulimit_caps_children_without_touching_host() {
 	let (soft, hard) = host_nofile();
 	let lowered = soft.min(4096) - 11;

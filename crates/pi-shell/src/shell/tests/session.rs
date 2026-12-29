@@ -3,7 +3,7 @@ use super::*;
 /// Brace expansion must not turn a large sequence into one literal word or
 /// silently shorten a comma product. Goldens agree in Bash 5.2 and 5.3.
 #[cfg(unix)]
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn brace_limit_preserves_complete_expansions() {
 	let mut failures = Vec::new();
 	for (command, expected) in [
@@ -29,7 +29,7 @@ async fn brace_limit_preserves_complete_expansions() {
 /// Refusing an expansion must stop the command, not execute its literal or
 /// partially expanded arguments. Includes run-time compound-value parsing.
 #[cfg(unix)]
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn brace_limit_reports_oversized_expansions() {
 	let mut failures = Vec::new();
 	for (command, status) in [
@@ -55,7 +55,7 @@ async fn brace_limit_reports_oversized_expansions() {
 }
 
 #[cfg(unix)]
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn uutils_diff_reads_process_substitution_fds() {
 	let (result, output) =
 		run_command_capture("diff <(echo a) <(echo b)", None, None, CancelToken::default()).await;
@@ -69,7 +69,7 @@ async fn uutils_diff_reads_process_substitution_fds() {
 /// reader that reads the descriptor itself (an external `cat`, `$(< f)`)
 /// see EOF before a late writer connected; the writer then blocked forever.
 #[cfg(unix)]
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn fifo_redirect_waits_for_a_late_writer() {
 	let root = tempfile::tempdir().expect("scratch directory");
 	pi_vfs::BlockingFs::native()
@@ -292,7 +292,7 @@ async fn a_terminal_named_by_a_descriptor_path_resolves_on_a_current_thread_runt
 /// `$!` is the pid the command itself reports, and `wait`, `jobs`, `kill
 /// %N` and `kill $!` reach a command still waiting for its FIFO.
 #[cfg(unix)]
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn background_external_command_opens_its_fifo_redirect_itself() {
 	let root = tempfile::tempdir().expect("scratch directory");
 	pi_vfs::BlockingFs::native()
@@ -323,7 +323,7 @@ async fn background_external_command_opens_its_fifo_redirect_itself() {
 /// stayed in `open` and took the next writer's connection, whose data was
 /// lost. A dropped open must leave no reader behind.
 #[cfg(unix)]
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn killed_job_leaves_no_reader_on_its_fifo() {
 	use std::os::unix::fs::OpenOptionsExt;
 	let root = tempfile::tempdir().expect("scratch directory");
@@ -358,7 +358,7 @@ async fn killed_job_leaves_no_reader_on_its_fifo() {
 /// same FIFO too, so that reader read EOF, its writer's data was lost, and
 /// the writer then blocked with no reader.
 #[cfg(unix)]
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn killed_job_releases_its_fifo_before_the_next_command() {
 	let root = tempfile::tempdir().expect("scratch directory");
 	pi_vfs::BlockingFs::native()
@@ -387,7 +387,7 @@ async fn killed_job_releases_its_fifo_before_the_next_command() {
 /// `/bin/sh` that makes deferred redirects stored the FIFO path in `f1`,
 /// replacing an exported `f1` in the command's environment.
 #[cfg(unix)]
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn deferred_redirects_keep_descriptor_paths_and_the_environment() {
 	let root = tempfile::tempdir().expect("scratch directory");
 	pi_vfs::BlockingFs::native()
@@ -413,7 +413,7 @@ async fn deferred_redirects_keep_descriptor_paths_and_the_environment() {
 /// the FIFO and waited for its reader, the next command, so the shell
 /// never returned. The child now makes them all, in the order written.
 #[cfg(unix)]
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn later_redirects_of_a_deferred_descriptor_stay_in_the_child() {
 	let root = tempfile::tempdir().expect("scratch directory");
 	pi_vfs::BlockingFs::native()
@@ -444,7 +444,7 @@ async fn later_redirects_of_a_deferred_descriptor_stay_in_the_child() {
 /// place: `>f 1>&3 3>/dev/null` sent the output to the null device, the
 /// move `>f 1>&4-` lost it, and so did the swap idiom.
 #[cfg(unix)]
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn deferred_duplications_read_the_descriptors_the_parent_holds() {
 	let root = tempfile::tempdir().expect("scratch directory");
 	pi_vfs::BlockingFs::native()
@@ -478,7 +478,7 @@ async fn deferred_duplications_read_the_descriptors_the_parent_holds() {
 /// closes 0.2 s after its reader has taken its bytes, as the shell's
 /// `{ echo a; sleep 0.2; } > f &` did.
 #[cfg(unix)]
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn builtins_waiting_on_a_fifo_see_its_writer_close() {
 	let (status, output) = run_with_held_fifo_writers(concat!(
 		"mapfile -t lines < f1; echo \"mapfile=${#lines[@]}\"\n",
@@ -493,7 +493,7 @@ async fn builtins_waiting_on_a_fifo_see_its_writer_close() {
 /// its status and output: the writers it never read from close when it ends,
 /// instead of the test waiting for a read that never comes.
 #[cfg(unix)]
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_command_that_ends_before_reading_every_fifo_still_ends_the_test() {
 	let (status, output) = run_with_held_fifo_writers(concat!(
 		"mapfile -t lines < f1; echo \"mapfile=${#lines[@]}\"; exit 3\n",
@@ -1184,7 +1184,7 @@ fn read_process_substitution_delivers_lines_and_reaches_eof() {
 /// good) and its fd 2 is not the capture pipe. Covers a utility operand,
 /// a redirect, a utility output file, and `source`.
 #[cfg(unix)]
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn descriptor_paths_reach_the_commands_descriptors() {
 	// The first command is the shape that hung the TUI.
 	let command = "for f in $(cat /dev/stdin <<'EOF'\na\nb\nEOF\n); do echo \"$f\"; done\necho \
@@ -1199,7 +1199,7 @@ async fn descriptor_paths_reach_the_commands_descriptors() {
 /// A descriptor the shell does not have fails like a closed one, instead
 /// of reaching whatever the host process holds at that number.
 #[cfg(unix)]
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn descriptor_paths_never_reach_host_only_descriptors() {
 	use std::os::fd::AsRawFd as _;
 
@@ -1223,7 +1223,7 @@ async fn descriptor_paths_never_reach_host_only_descriptors() {
 /// utilities report the name the shell passed and script-file options read
 /// them too.
 #[cfg(unix)]
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn process_substitution_operands_keep_the_shell_fd_name() {
 	let command = "wc -l <(printf 'a\\nb\\n'); ls <(true); sed -n -f <(echo p) <<< from-sed";
 	let (result, output) = run_command_capture(command, None, None, CancelToken::default()).await;
@@ -1236,7 +1236,7 @@ async fn process_substitution_operands_keep_the_shell_fd_name() {
 /// does: a second open of a redirected stdout truncates it and races the
 /// primary output at its own offset.
 #[cfg(unix)]
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn sed_w_dev_stdout_shares_sed_output() {
 	let dir = unique_temp_dir("sed-w-stdout");
 	let command = format!(
@@ -1255,7 +1255,7 @@ async fn sed_w_dev_stdout_shares_sed_output() {
 /// typed, and `readlink` reads `/dev/stdin` as the symlink it is instead
 /// of the descriptor behind it.
 #[cfg(target_os = "linux")]
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn descriptor_paths_keep_their_spelling() {
 	let command = "pgrep -F /dev/fd/9; sed 'w /dev/fd/9' <<< x; readlink /dev/stdin <<< x";
 	let (_, output) = run_command_capture(command, None, None, CancelToken::default()).await;
@@ -1266,7 +1266,7 @@ async fn descriptor_paths_keep_their_spelling() {
 	assert!(output.ends_with("/proc/self/fd/0\n"), "output: {output:?}");
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn one_shot_completion_aborts_internal_background_jobs() {
 	let marker = tempfile::NamedTempFile::new().expect("marker file");
 	let marker_path = marker.path().to_string_lossy();
@@ -1297,7 +1297,7 @@ async fn one_shot_completion_aborts_internal_background_jobs() {
 /// A background builtin started in a subshell ends with the subshell, as an
 /// external one does. Left running it was out of reach — no process for
 /// `pkill`, no job for `kill %N` — and spun for the life of the host.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn subshell_exit_ends_its_background_builtins() {
 	let _guard = shell_test_lock().lock().await;
 	let output = tempfile::NamedTempFile::new().expect("output file");
@@ -1325,7 +1325,7 @@ const YES_OUTPUT_CAP: u64 = 16 << 20;
 /// `yes` it does not end, fails by name within milliseconds, the run
 /// cancelled and the shell dropped first, which ends `yes`; the failure
 /// says how much the file holds then.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn kill_jobspec_ends_in_process_background_job() {
 	let _guard = shell_test_lock().lock().await;
 	let output = tempfile::NamedTempFile::new().expect("output file");
@@ -1407,7 +1407,7 @@ fn file_len(path: &std::path::Path) -> u64 {
 /// `VictorCano`'s #12309 follow-up trigger (2026-10-21): a backgrounded
 /// compound loop — not a simple builtin command at job level — inside a
 /// subshell must also end with the subshell, like a backgrounded `yes`.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn subshell_exit_ends_backgrounded_compound_loops() {
 	let _guard = shell_test_lock().lock().await;
 	let output = tempfile::NamedTempFile::new().expect("output file");
@@ -1429,7 +1429,7 @@ async fn subshell_exit_ends_backgrounded_compound_loops() {
 /// jobspec). Uses a writing loop so liveness is observable without timing.
 /// A hanging `kill %1`, the wedge the reporter hit on 18.12.5, hangs the
 /// test until the runner's bound fails it.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn kill_jobspec_ends_backgrounded_compound_loop_in_retained_session() {
 	let _guard = shell_test_lock().lock().await;
 	let output = tempfile::NamedTempFile::new().expect("output file");
@@ -1465,7 +1465,7 @@ async fn kill_jobspec_ends_backgrounded_compound_loop_in_retained_session() {
 /// `sh -c` forces an external process because the bare `sleep` builtin runs
 /// in-process and is intentionally not counted.
 #[cfg(unix)]
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn live_background_job_count_tracks_external_background_jobs() {
 	let _guard = shell_test_lock().lock().await;
 	let shell = Shell::new(None);
@@ -1503,7 +1503,7 @@ async fn live_background_job_count_tracks_external_background_jobs() {
 /// earlier command left running with `&` lives on, and so does the session
 /// that owns it (its variables included).
 #[cfg(unix)]
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn timeout_spares_background_jobs_of_earlier_commands() {
 	let _guard = shell_test_lock().lock().await;
 	let shell = Shell::new(None);
@@ -1548,7 +1548,7 @@ async fn timeout_spares_background_jobs_of_earlier_commands() {
 /// the run's own grace after the cancel. A variable the old session set is
 /// gone in the new one; before the drop, a later run still sees it.
 #[cfg(unix)]
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_dropped_run_gives_the_next_run_a_new_session() {
 	let _guard = shell_test_lock().lock().await;
 	let root = tempfile::tempdir().expect("scratch directory");
@@ -1592,7 +1592,7 @@ async fn a_dropped_run_gives_the_next_run_a_new_session() {
 /// idle, not only when the host submits another command. Keep its status
 /// for a later explicit `wait` after the OS process has disappeared.
 #[cfg(unix)]
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn persistent_shell_reaps_background_child_without_followup_run() {
 	let _guard = shell_test_lock().lock().await;
 	let shell = Shell::new(None);
@@ -1664,7 +1664,7 @@ async fn persistent_shell_reaps_background_child_without_followup_run() {
 /// another stage is still running. The pipeline's last-stage status must
 /// remain available to `wait` after both children have been reaped.
 #[cfg(unix)]
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn persistent_shell_reaps_early_exiting_background_pipeline_stage() {
 	let _guard = shell_test_lock().lock().await;
 	let shell = Shell::new(None);
@@ -1745,7 +1745,7 @@ async fn persistent_shell_reaps_early_exiting_background_pipeline_stage() {
 
 /// `exit` and errexit end the command, not the session: later runs keep
 /// the variables, functions, and options set before them.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn exit_and_errexit_keep_session_state() {
 	let _guard = shell_test_lock().lock().await;
 	let shell = Shell::new(None);
@@ -1771,7 +1771,7 @@ async fn exit_and_errexit_keep_session_state() {
 }
 
 /// An EXIT trap belongs to one run, while signal traps persist in the session.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn exit_trap_fires_once_per_session_run() {
 	async fn run(shell: &mut ShellSessionCore, command: &str) -> (i32, String) {
 		let output = tempfile::tempfile().expect("capture file");
@@ -1813,7 +1813,7 @@ async fn exit_trap_fires_once_per_session_run() {
 /// 143). The cancelled command makes a file once it runs, and the run is
 /// cancelled once the file exists.
 #[cfg(unix)]
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_command_run_in_place_leaves_the_shells_signal_rules() {
 	async fn run(shell: &mut ShellSessionCore, command: &str) -> (i32, String) {
 		let output = tempfile::tempfile().expect("capture file");
@@ -1933,7 +1933,7 @@ fn real_bash(command: &str) -> Option<(i32, String)> {
 /// shell's entry (`process::Exit::end`, `omp bash`) ends its process by the
 /// signal. This test's own process going on is the host's.
 #[cfg(unix)]
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_signal_the_session_shell_dies_of_ends_the_run_not_the_host() {
 	async fn run(shell: &mut ShellSessionCore, command: &str) -> (i32, String) {
 		let output = tempfile::tempfile().expect("capture file");
@@ -1962,7 +1962,7 @@ async fn a_signal_the_session_shell_dies_of_ends_the_run_not_the_host() {
 /// waiting on the session lock that the running command holds, and goes
 /// empty once the run returns — including through cancellation.
 #[cfg(unix)]
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pids_reports_in_flight_children_until_run_returns() {
 	let _guard = shell_test_lock().lock().await;
 	let shell = Arc::new(Shell::new(None));
@@ -2008,7 +2008,7 @@ async fn pids_reports_in_flight_children_until_run_returns() {
 /// started from (variables, functions, cwd), without waiting for it; what the
 /// fork sets stays in the fork; sibling forks draw different `$RANDOM`s.
 #[cfg(unix)]
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn fork_starts_from_the_state_before_the_running_command() {
 	async fn run(shell: &Shell, command: &str) -> String {
 		let (tx, rx) = flume::unbounded();
@@ -2068,7 +2068,7 @@ async fn fork_starts_from_the_state_before_the_running_command() {
 }
 
 #[cfg(unix)]
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn segmented_minimizer_trace_spans_submissions_without_early_completion() {
 	use crate::bash::{
 		event::NodeKind,
@@ -2194,7 +2194,7 @@ async fn segmented_minimizer_trace_spans_submissions_without_early_completion() 
 }
 
 #[cfg(unix)]
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn segmented_false_and_printf_skips_second_and_returns_nonzero() {
 	let root = unique_temp_dir("false-and");
 	let minimizer = printf_minimizer(&root.join("minimizer.toml"), None);
@@ -2212,7 +2212,7 @@ async fn segmented_false_and_printf_skips_second_and_returns_nonzero() {
 }
 
 #[cfg(unix)]
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn segmented_false_semicolon_printf_continues_and_returns_last_code() {
 	let root = unique_temp_dir("false-semi");
 	let minimizer = printf_minimizer(&root.join("minimizer.toml"), None);
@@ -2234,7 +2234,7 @@ async fn segmented_false_semicolon_printf_continues_and_returns_last_code() {
 /// not start a line; long successful output that only looks like an error
 /// still is.
 #[cfg(unix)]
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn jq_run_that_reported_an_error_is_not_minimized() {
 	let root = unique_temp_dir("jq-error");
 	std::fs::write(root.join("in.jsonl"), "1\n2\n3\n").expect("write input");
@@ -2285,7 +2285,7 @@ async fn jq_run_that_reported_an_error_is_not_minimized() {
 }
 
 #[cfg(unix)]
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn segmented_cd_tmp_and_pwd_persists_state_across_segments() {
 	let root = unique_temp_dir("cwd");
 	let tmp_dir = root.join("tmp");
@@ -2319,7 +2319,7 @@ replace = [{ pattern = "^.+$", replacement = "PWD" }]
 }
 
 #[cfg(unix)]
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn whole_command_exceeding_capture_cap_streams_raw_without_minimized() {
 	let root = unique_temp_dir("whole-cap");
 	let minimizer = printf_minimizer(&root.join("minimizer.toml"), Some(1024));
@@ -2337,7 +2337,7 @@ async fn whole_command_exceeding_capture_cap_streams_raw_without_minimized() {
 }
 
 #[cfg(unix)]
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn segmented_printf_chain_preserves_raw_original_text() {
 	let root = unique_temp_dir("minimizer");
 	let minimizer = printf_minimizer(&root.join("minimizer.toml"), None);
@@ -2365,7 +2365,7 @@ async fn segmented_printf_chain_preserves_raw_original_text() {
 /// invalid delimiter that left the body unterminated. Here-doc-bearing
 /// commands now bail out of segmentation and run whole via the single path.
 #[cfg(unix)]
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn quoted_heredoc_in_chain_runs_via_single_path() {
 	let root = unique_temp_dir("heredoc-chain");
 	let minimizer = printf_minimizer(&root.join("minimizer.toml"), None);
@@ -2392,7 +2392,7 @@ async fn quoted_heredoc_in_chain_runs_via_single_path() {
 /// reconstructed without its terminator and re-run as invalid shell. Such a
 /// command now bails out of segmentation and runs whole via the single path.
 #[cfg(unix)]
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn compound_stage_in_chain_runs_via_single_path() {
 	let root = unique_temp_dir("compound-chain");
 	let minimizer = printf_minimizer(&root.join("minimizer.toml"), None);
@@ -2420,7 +2420,7 @@ async fn compound_stage_in_chain_runs_via_single_path() {
 /// redirect-bearing shapes the per-stage whitelist accepts (not just
 /// syntactically parseable).
 #[cfg(unix)]
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn segmented_chain_with_redirect_executes_correctly() {
 	let root = unique_temp_dir("redirect-chain");
 	let minimizer = printf_minimizer(&root.join("minimizer.toml"), None);
@@ -2441,7 +2441,7 @@ async fn segmented_chain_with_redirect_executes_correctly() {
 }
 
 #[cfg(unix)]
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn segmented_chain_exceeding_aggregate_capture_cap_stays_raw() {
 	let root = unique_temp_dir("aggregate-cap");
 	let minimizer = printf_minimizer(&root.join("minimizer.toml"), Some(1024));
@@ -2462,7 +2462,7 @@ async fn segmented_chain_exceeding_aggregate_capture_cap_stays_raw() {
 }
 
 #[cfg(unix)]
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn segmented_timeout_in_first_segment_prevents_later_segments() {
 	let root = unique_temp_dir("timeout");
 	let minimizer = printf_minimizer(&root.join("minimizer.toml"), None);
@@ -2482,7 +2482,7 @@ async fn segmented_timeout_in_first_segment_prevents_later_segments() {
 }
 
 #[cfg(unix)]
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn segmented_cancel_in_first_segment_prevents_later_segments() {
 	let root = unique_temp_dir("cancel");
 	let minimizer = printf_minimizer(&root.join("minimizer.toml"), None);
@@ -2533,7 +2533,7 @@ async fn segmented_cancel_in_first_segment_prevents_later_segments() {
 /// `getsid(child_pid) == getsid(0)`; with `setsid` the child is its own
 /// session leader (`getsid(child_pid) == child_pid`).
 #[cfg(unix)]
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn embedded_external_command_runs_in_its_own_session() {
 	use std::io::Read as _;
 
@@ -2648,7 +2648,7 @@ fn shell_with_a_long_grace() -> Shell {
 }
 
 #[cfg(unix)]
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn cancellation_allows_background_term_cleanup_while_builtin_is_running() {
 	let _guard = shell_test_lock().lock().await;
 	let root = tempfile::tempdir().expect("cleanup directory");
@@ -2702,7 +2702,7 @@ async fn cancellation_allows_background_term_cleanup_while_builtin_is_running() 
 }
 
 #[cfg(unix)]
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn cancellation_keeps_output_open_for_a_term_trap_that_writes() {
 	let _guard = shell_test_lock().lock().await;
 	let root = tempfile::tempdir().expect("cleanup directory");
@@ -2760,7 +2760,7 @@ async fn cancellation_keeps_output_open_for_a_term_trap_that_writes() {
 /// running for the long one, and the test runner would fail the test. (The
 /// run itself returns either way, after the shell's own wait for its task.)
 #[cfg(unix)]
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_long_cancel_grace_is_one_shells_own() {
 	let _guard = shell_test_lock().lock().await;
 	let root = tempfile::tempdir().expect("scratch directory");
@@ -2823,7 +2823,7 @@ async fn a_long_cancel_grace_is_one_shells_own() {
 /// [`crate::testkit::child::LIFETIME`], past the runner's bound: a cancel
 /// that waited it out would hang the test, so no elapsed time is measured.
 #[cfg(unix)]
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn termination_returns_early_after_the_child_exits() {
 	let _guard = shell_test_lock().lock().await;
 	let root = tempfile::tempdir().expect("scratch directory");
@@ -2860,7 +2860,7 @@ async fn termination_returns_early_after_the_child_exits() {
 /// include run A's later-spawned child; pre-fix, cancelling B classified A's
 /// child as "new" and SIGTERM'd it, so run A returned 143 instead of 0.
 #[cfg(unix)]
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn cancelling_one_run_spares_a_concurrent_runs_child() {
 	let _guard = shell_test_lock().lock().await;
 
@@ -2963,7 +2963,7 @@ async fn cancelling_one_run_spares_a_concurrent_runs_child() {
 /// the user command, so this specifically guards the shared cancel token and
 /// spawn registry wiring passed into `source_snapshot`.
 #[cfg(unix)]
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn cancelling_while_sourcing_snapshot_kills_snapshot_foreground_child() {
 	let _guard = shell_test_lock().lock().await;
 	let root = unique_temp_dir("snapshot-cancel");
@@ -3060,7 +3060,7 @@ async fn cancelling_while_sourcing_snapshot_kills_snapshot_foreground_child() {
 ///      spawned without the cross-session `setpgid` EPERM — guards the wiring
 ///      that skips `process_group(...)` for detached children.
 #[cfg(unix)]
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn embedded_pipeline_stage_runs_in_its_own_session() {
 	use std::io::Read as _;
 
@@ -3162,7 +3162,7 @@ async fn embedded_pipeline_stage_runs_in_its_own_session() {
 }
 
 #[cfg(unix)]
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn wait_accepts_last_background_process_id() {
 	let options = ShellExecuteOptions {
 		command: "sh -c 'exit 7' & mover=$!; wait \"$mover\"".to_string(),
@@ -3190,7 +3190,7 @@ async fn wait_accepts_last_background_process_id() {
 /// test process, is gone: it leads a session of its own, and after a killed
 /// test nothing would make the file.
 #[cfg(unix)]
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn wait_n_p_records_completed_process_id() {
 	let dir = tempfile::tempdir().expect("temp dir");
 	let released = dir.path().join("released");
@@ -3219,7 +3219,7 @@ async fn wait_n_p_records_completed_process_id() {
 }
 
 #[cfg(unix)]
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn wait_f_accepts_process_id() {
 	let options = ShellExecuteOptions {
 		command: "sh -c 'exit 5' & child=$!; wait -f \"$child\"".to_string(),
@@ -3267,7 +3267,7 @@ async fn read_output_stops_when_cancelled_before_pipe_eof() {
 }
 
 #[cfg(unix)]
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn execute_shell_streams_separates_stdout_and_stderr() {
 	let (stdout_tx, stdout_rx) = flume::unbounded::<Bytes>();
 	let (stderr_tx, stderr_rx) = flume::unbounded::<Bytes>();
@@ -3293,7 +3293,7 @@ async fn execute_shell_streams_separates_stdout_and_stderr() {
 }
 
 #[cfg(unix)]
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn execute_shell_streams_works_when_sinks_are_none() {
 	// Both sinks `None` — pipes must still drain so the child can exit.
 	let options = ShellExecuteOptions {
@@ -3312,7 +3312,7 @@ async fn execute_shell_streams_works_when_sinks_are_none() {
 /// expansion is the literal `$env:OMPCODE`, preserving the PowerShell
 /// token when the command is forwarded to a child shell.
 #[cfg(unix)]
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn powershell_env_reference_survives_expansion() {
 	let (tx, rx) = flume::unbounded::<Bytes>();
 	let options = ShellExecuteOptions {
@@ -3336,7 +3336,7 @@ async fn powershell_env_reference_survives_expansion() {
 /// session-level fallback so callers that genuinely use a POSIX variable
 /// named `env` see their value, not the literal `$env`.
 #[cfg(unix)]
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn user_env_assignment_shadows_powershell_fallback() {
 	let (tx, rx) = flume::unbounded::<Bytes>();
 	let options = ShellExecuteOptions {
@@ -3361,7 +3361,7 @@ async fn user_env_assignment_shadows_powershell_fallback() {
 /// which surfaced as `unterminated here document sequence; tag(s) [...]` for
 /// normal paste-run Python snippets.
 #[cfg(unix)]
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn quoted_heredoc_without_trailing_newline_runs() {
 	let (result, output) =
 		run_command_capture("cat <<'PY'\nhello $USER\nPY", None, None, CancelToken::default()).await;
@@ -3380,7 +3380,7 @@ async fn quoted_heredoc_without_trailing_newline_runs() {
 /// heredoc writer is decoupled from the main thread (or, on Linux,
 /// the pipe buffer was grown via `F_SETPIPE_SZ`). The
 /// regression hangs, and the runner's bound fails it.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn large_heredoc_does_not_deadlock() {
 	let body = "X".repeat(256 * 1024);
 	let command = format!(": <<'EOF'\n{body}\nEOF\necho done");
@@ -3395,7 +3395,7 @@ async fn large_heredoc_does_not_deadlock() {
 
 /// The `nohup` builtin runs its operand command and surfaces that command's
 /// own exit status — not nohup's (`125`/`126`/`127`) error codes.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn nohup_builtin_propagates_command_exit_code() {
 	let command = if cfg!(windows) {
 		"nohup cmd /C exit 7"
@@ -3414,7 +3414,7 @@ async fn nohup_builtin_propagates_command_exit_code() {
 /// `nohup` is a no-op builtin in this embedded shell, but `nohup cmd &`
 /// must still behave like a process-launching background command for `$!`.
 #[cfg(unix)]
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn nohup_background_captures_operand_pid() {
 	let (tx, rx) = flume::unbounded::<String>();
 	let options = ShellExecuteOptions {
@@ -3443,7 +3443,7 @@ async fn nohup_background_captures_operand_pid() {
 
 /// `nohup` with no operand mirrors coreutils: a `missing operand` diagnostic
 /// and exit code 125 (a nohup-level error, distinct from any command code).
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn nohup_builtin_without_command_reports_missing_operand() {
 	let (tx, rx) = flume::unbounded::<String>();
 	let options = ShellExecuteOptions { command: "nohup".to_string(), ..Default::default() };
@@ -3467,7 +3467,7 @@ async fn nohup_builtin_without_command_reports_missing_operand() {
 /// `python3` (skipped, not failed, when absent — matching the embedded
 /// session-detach e2e suite).
 #[cfg(unix)]
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn nohup_builtin_does_not_mask_sighup() {
 	let python_ok = std::process::Command::new("python3")
 		.arg("-c")
@@ -3508,7 +3508,7 @@ async fn nohup_builtin_does_not_mask_sighup() {
 /// rather than buffer unboundedly — and, unlike a drop-on-full design,
 /// every produced byte must still reach the consumer.
 #[cfg(unix)]
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn streaming_output_backpressures_on_bounded_channel_without_loss() {
 	const TOTAL_BYTES: usize = 1_048_576;
 	let (tx, rx) = flume::bounded::<String>(4);
@@ -3538,7 +3538,7 @@ async fn streaming_output_backpressures_on_bounded_channel_without_loss() {
 
 /// The point of the tap: while `tail` holds its input back, the bytes the
 /// producer already wrote are readable as stream 1.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pipe_tap_exposes_input_a_later_stage_holds_back() {
 	let _guard = shell_test_lock().lock().await;
 	let mut cancel = CancelToken::default();
@@ -3575,7 +3575,7 @@ async fn pipe_tap_exposes_input_a_later_stage_holds_back() {
 /// tapped pipe: the relay lets go of the producer's end when `head`
 /// leaves, so `tail -f` (idle, no further writes) sees its pipe widowed.
 #[cfg(unix)]
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pipe_tap_widows_the_producer_when_the_consumer_exits() {
 	let _guard = shell_test_lock().lock().await;
 	let log = tempfile::NamedTempFile::new().expect("log file");
@@ -3591,7 +3591,7 @@ async fn pipe_tap_widows_the_producer_when_the_consumer_exits() {
 
 /// Every byte reaches the consumer unchanged, and the stream counts all of
 /// them while retaining only its newest megabyte.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pipe_tap_forwards_every_byte_and_counts_them() {
 	let _guard = shell_test_lock().lock().await;
 	const LAST: usize = 200_000;

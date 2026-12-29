@@ -13,7 +13,7 @@ const TRAPPED_TERM_EXITS_42: &str = "trap 'exit 42' TERM; : > \"$1\"; i=0; while
                                      ]; do sleep 0.05; i=$((i + 1)); done";
 
 #[cfg(unix)]
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pgrep_matches_name_and_pkills_signal_probe() {
 	let (_dir, command, name) = process_test_command("opg");
 	let mut child = process_test_child(&command)
@@ -37,7 +37,7 @@ async fn pgrep_matches_name_and_pkills_signal_probe() {
 }
 
 #[cfg(unix)]
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pkill_accepts_platform_signal_names() {
 	#[cfg(target_os = "macos")]
 	let signal = "INFO";
@@ -68,7 +68,7 @@ async fn pkill_accepts_platform_signal_names() {
 }
 
 #[cfg(target_os = "linux")]
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pkill_queue_option_consumes_its_value() {
 	let (_dir, command, name) = process_test_command("opq");
 	let mut command = process_test_child(&command);
@@ -86,7 +86,7 @@ async fn pkill_queue_option_consumes_its_value() {
 }
 
 #[cfg(target_os = "macos")]
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pkill_interactive_prompt_honors_cancellation() {
 	let (_dir, command, name) = process_test_command("opi");
 	let mut command = process_test_child(&command);
@@ -126,7 +126,7 @@ async fn pkill_interactive_prompt_honors_cancellation() {
 }
 
 #[cfg(unix)]
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pgrep_reads_pidfile_from_standard_input() {
 	let (_dir, command, name) = process_test_command("opf");
 	let mut child = process_test_child(&command)
@@ -144,7 +144,7 @@ async fn pgrep_reads_pidfile_from_standard_input() {
 }
 
 #[cfg(unix)]
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pgrep_requires_an_externally_locked_pidfile() {
 	let python = Command::new("python3").arg("--version").output().await;
 	if !python.is_ok_and(|output| output.status.success()) {
@@ -199,7 +199,7 @@ async fn pgrep_requires_an_externally_locked_pidfile() {
 }
 
 #[cfg(unix)]
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pkill_signals_every_matching_process() {
 	let (_dir, command, name) = process_test_command("opk");
 	let mut first = process_test_child(&command)
@@ -226,7 +226,7 @@ async fn pkill_signals_every_matching_process() {
 }
 
 #[cfg(unix)]
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pidwait_returns_after_the_matching_process_exits() {
 	let (_dir, command, name) = process_test_command("opw");
 	let mut command = process_test_child(&command);
@@ -289,7 +289,7 @@ async fn pidwait_returns_after_the_matching_process_exits() {
 	assert!(status.is_some(), "pidwait returned while its matching process was still running");
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn ps_builtin_supports_common_bsd_and_posix_forms() {
 	let pid = std::process::id();
 	let (custom_result, custom) =
@@ -332,7 +332,7 @@ async fn ps_builtin_supports_common_bsd_and_posix_forms() {
 	}));
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn ps_builtin_formats_parseable_long_start_without_a_header() {
 	let pid = std::process::id();
 	let (result, output) = execute_captured(format!("ps -p {pid} -o lstart=")).await;
@@ -340,7 +340,7 @@ async fn ps_builtin_formats_parseable_long_start_without_a_header() {
 	assert!(jiff::fmt::strtime::parse("%a %b %e %H:%M:%S %Y", output.trim()).is_ok(), "{output:?}");
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn ps_builtin_supports_extended_format_specifiers() {
 	let pid = std::process::id();
 	let (result, output) = execute_captured(format!(
@@ -372,7 +372,7 @@ async fn ps_builtin_supports_extended_format_specifiers() {
 	}
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn ps_builtin_accepts_tpgid_alongside_job_control_columns() {
 	// Exact form from the field report that failed with
 	// "unknown output format specifier 'tpgid'".
@@ -395,7 +395,7 @@ async fn ps_builtin_accepts_tpgid_alongside_job_control_columns() {
 /// Contract: `read` from a file consumes exactly one line of the shared
 /// offset — the next `read`, and any later reader of the same descriptor,
 /// resumes right after it.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn read_from_a_file_leaves_the_rest_for_the_next_reader() {
 	let dir = tempfile::tempdir().expect("temporary directory");
 	let path = dir.path().join("lines.txt");
@@ -410,7 +410,7 @@ async fn read_from_a_file_leaves_the_rest_for_the_next_reader() {
 
 /// Contract: `read` assigns UTF-8 input as text, not one Latin-1
 /// character per byte.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn read_decodes_utf8_input() {
 	let (result, output) = execute_captured(
 		"printf 'é ü\\n' | { read -r first rest; echo \"$first|$rest\"; }".to_owned(),
@@ -423,7 +423,7 @@ async fn read_decodes_utf8_input() {
 /// Contract: `read -n` counts characters, not bytes, as bash does in a
 /// UTF-8 locale; a multibyte character is never split. The locale is set
 /// here: in the C locale bash counts bytes, and test runners differ.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn read_count_takes_whole_utf8_characters() {
 	let (result, output) = execute_captured(
 		"LC_ALL=C.UTF-8; printf 'éa\\n' | { read -r -n 1 first; read -r rest; echo \
@@ -437,7 +437,7 @@ async fn read_count_takes_whole_utf8_characters() {
 
 /// Contract: `mapfile -n` from a file consumes exactly the lines it
 /// stores; a later reader of the descriptor gets the rest.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn mapfile_count_from_a_file_leaves_the_rest_for_the_next_reader() {
 	let dir = tempfile::tempdir().expect("temporary directory");
 	let path = dir.path().join("lines.txt");
@@ -454,7 +454,7 @@ async fn mapfile_count_from_a_file_leaves_the_rest_for_the_next_reader() {
 /// Contract: a `mapfile -C` callback that reads the same piped stdin gets
 /// the lines after the one mapfile stored, as in bash; mapfile must not
 /// have read them ahead.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn mapfile_callback_reads_the_next_line_of_a_pipe() {
 	let (result, output) = execute_captured(
 		"cb() { read -r x; echo \"cb:$1:$2:$x\"; }; seq 1 4 | { mapfile -t -C cb -c 1 arr; echo \
@@ -468,7 +468,7 @@ async fn mapfile_callback_reads_the_next_line_of_a_pipe() {
 
 /// Contract: the same holds for a regular file, whose read-ahead mapfile
 /// gives back to the shared offset before each callback.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn mapfile_callback_reads_the_next_line_of_a_file() {
 	let dir = tempfile::tempdir().expect("temporary directory");
 	let path = dir.path().join("lines.txt");
@@ -486,7 +486,7 @@ async fn mapfile_callback_reads_the_next_line_of_a_file() {
 /// Contract: `mapfile` into a readonly array fails before reading, as in
 /// bash: the array is unchanged and the piped input stays for the next
 /// reader.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn mapfile_into_a_readonly_array_leaves_the_input_unread() {
 	let (_, output) = execute_captured(
 		"printf 'a\\nb\\n' | { arr=(x); readonly arr; mapfile -t -O 1 arr; echo \"rc=$? \
@@ -497,7 +497,7 @@ async fn mapfile_into_a_readonly_array_leaves_the_input_unread() {
 	assert!(output.ends_with("rc=1 x\na\nb\n"), "{output:?}");
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn ps_builtin_lists_one_line_per_thread_with_m() {
 	// Field report: `ps -M -p <pid>` failed with "unsupported option '-M'".
 	let pid = std::process::id().to_string();
@@ -527,7 +527,7 @@ async fn ps_builtin_lists_one_line_per_thread_with_m() {
 	}
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn top_builtin_emits_one_finite_snapshot() {
 	#[cfg(target_os = "macos")]
 	let command = "top -l 1 -n 3";
@@ -540,7 +540,7 @@ async fn top_builtin_emits_one_finite_snapshot() {
 	assert!(output.contains("COMMAND"));
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn top_builtin_stops_when_its_output_pipe_closes() {
 	#[cfg(target_os = "macos")]
 	let command = "top -s 0 | head -n 1";
@@ -561,7 +561,7 @@ async fn top_builtin_stops_when_its_output_pipe_closes() {
 /// builtin must exit 141 with no diagnostic. `pipefail` exposes tail's own
 /// status, so rc=141 proves the broken pipe actually fired (head closed
 /// the pipe early) and was mapped to the silent SIGPIPE exit, not 1.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn tail_builtin_is_silent_when_downstream_closes_pipe() {
 	let dir = tempfile::tempdir().expect("tempdir");
 	let file = dir.path().join("big.txt");
@@ -584,7 +584,7 @@ async fn tail_builtin_is_silent_when_downstream_closes_pipe() {
 /// time, `sed … | head`, `ls | head`. SIGPIPE emulation lives in the host
 /// boundary, so ports that know nothing about broken pipes must still die
 /// silently with 141.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn builtins_upstream_of_closed_pipe_are_silent_and_exit_141() {
 	let dir = tempfile::tempdir().expect("tempdir");
 	let file = dir.path().join("big.txt");
@@ -612,7 +612,7 @@ async fn builtins_upstream_of_closed_pipe_are_silent_and_exit_141() {
 /// The kill builtin accepts a numeric signal and applies it to every process
 /// operand.
 #[cfg(unix)]
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn kill_builtin_accepts_numeric_signal_for_multiple_processes() {
 	let mut first = Command::new("sleep")
 		.arg("30")
@@ -649,7 +649,7 @@ async fn kill_builtin_accepts_numeric_signal_for_multiple_processes() {
 /// The kill builtin defaults to SIGTERM so processes can shut down
 /// gracefully.
 #[cfg(unix)]
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn kill_builtin_defaults_to_sigterm() {
 	let dir = tempfile::tempdir().expect("temp dir");
 	let ready = dir.path().join("ready");
@@ -677,7 +677,7 @@ async fn kill_builtin_defaults_to_sigterm() {
 /// of being parsed as a numeric signal, and a plain PID in the same command
 /// is still signaled.
 #[cfg(unix)]
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn kill_builtin_preserves_negative_pid_process_group_operands() {
 	let dir = tempfile::tempdir().expect("temp dir");
 	let group_ready = dir.path().join("group-ready");
@@ -718,7 +718,7 @@ async fn kill_builtin_preserves_negative_pid_process_group_operands() {
 /// operand, not a signal: `kill -- -<pgid>` defaults to SIGTERM for the
 /// group, and `kill -s TERM -- -<pgid>` sends the named signal to the group.
 #[cfg(unix)]
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn kill_builtin_signals_group_when_marker_precedes_negative_pid() {
 	let dir = tempfile::tempdir().expect("temp dir");
 	let default_ready = dir.path().join("default-ready");
@@ -760,7 +760,7 @@ async fn kill_builtin_signals_group_when_marker_precedes_negative_pid() {
 }
 
 #[cfg(unix)]
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn kill_builtin_signals_every_process_in_a_jobspec_pipeline() {
 	const MARKER: &str = "PI_SHELL_TEST_KILL_JOBSPEC_PIPELINE";
 	if std::env::var_os(MARKER).is_none() {
@@ -845,7 +845,7 @@ async fn kill_builtin_signals_every_process_in_a_jobspec_pipeline() {
 /// finishes once the stage is continued, and the producer upstream of it is
 /// not left blocked on a full pipe.
 #[cfg(unix)]
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn stopped_later_pipeline_stage_finishes_once_continued() {
 	const MARKER: &str = "PI_SHELL_TEST_STOPPED_LATER_STAGE";
 	if std::env::var_os(MARKER).is_none() {
@@ -884,7 +884,7 @@ async fn stopped_later_pipeline_stage_finishes_once_continued() {
 /// pi external does: the job is reported stopped and no stage keeps
 /// running.
 #[cfg(unix)]
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn stopped_interactive_job_stops_every_pipeline_stage() {
 	const MARKER: &str = "PI_SHELL_TEST_STOPPED_INTERACTIVE_JOB";
 	if std::env::var_os(MARKER).is_none() {
@@ -949,7 +949,7 @@ async fn stopped_interactive_job_stops_every_pipeline_stage() {
 /// stopped: it runs nothing until continued, and the kernel continues no
 /// group of a session of its own.
 #[cfg(unix)]
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn resumed_pipeline_drains_every_selected_stop_report() {
 	const MARKER: &str = "PI_SHELL_TEST_DRAINED_STOP_REPORTS";
 	if std::env::var_os(MARKER).is_none() {
@@ -1092,7 +1092,7 @@ async fn resumed_pipeline_drains_every_selected_stop_report() {
 /// with job control, `wait` ends at once with 128 + the stop signal instead
 /// of waiting for an exit that cannot come.
 #[cfg(unix)]
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn wait_reports_a_stop_that_precedes_the_wait() {
 	const MARKER: &str = "PI_SHELL_TEST_STOP_BEFORE_WAIT";
 	if std::env::var_os(MARKER).is_none() {
@@ -1147,7 +1147,7 @@ async fn wait_reports_a_stop_that_precedes_the_wait() {
 /// stops, the foreground command is the only new child that could report
 /// status to the shell.
 #[cfg(unix)]
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn stopped_background_job_does_not_stop_foreground_process() {
 	const MARKER: &str = "PI_SHELL_TEST_STOPPED_BACKGROUND_JOB";
 	if std::env::var_os(MARKER).is_none() {
@@ -1258,7 +1258,7 @@ async fn wait_for_pidfile(pidfile: &std::path::Path) -> i32 {
 /// A failed target makes `kill` return non-zero without preventing later
 /// process operands from receiving the selected signal.
 #[cfg(unix)]
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn kill_builtin_continues_after_target_failure() {
 	let mut first = Command::new("sleep")
 		.arg("30")
@@ -1290,7 +1290,7 @@ async fn kill_builtin_continues_after_target_failure() {
 }
 
 #[cfg(unix)]
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn kill_builtin_translates_signal_names_and_numbers() {
 	let (result, output) = execute_captured("kill -l KILL; kill -l 9".to_string()).await;
 	assert_eq!(result.exit_code, Some(0));
@@ -1301,7 +1301,7 @@ async fn kill_builtin_translates_signal_names_and_numbers() {
 /// aimed at it reaches the shell, as `kill $$` does in bash, not pi. The
 /// run ends as the signal dictates (`KILL`: 128 + 9); pi and the next run
 /// are unaffected.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn kill_builtin_signals_only_the_shell_at_its_own_pid() {
 	const MARKER: &str = "PI_SHELL_TEST_KILL_OWN_PID";
 	if std::env::var_os(MARKER).is_none() {
@@ -1329,7 +1329,7 @@ async fn kill_builtin_signals_only_the_shell_at_its_own_pid() {
 /// A process-group operand that contains the shell is rejected before the
 /// `kill(2)` group operation can signal any member.
 #[cfg(unix)]
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn kill_builtin_refuses_own_process_group() {
 	const MARKER: &str = "PI_SHELL_TEST_KILL_OWN_GROUP";
 	if std::env::var_os(MARKER).is_none() {
@@ -1365,7 +1365,7 @@ async fn kill_builtin_refuses_own_process_group() {
 /// at a child this test spawned, to prove the guard has not over-blocked
 /// into uselessness.
 #[cfg(unix)]
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn kill_builtin_refuses_ancestors_but_not_unrelated_processes() {
 	let sleep = test_executable("sleep");
 	let command = format!(
@@ -1389,7 +1389,7 @@ async fn kill_builtin_refuses_ancestors_but_not_unrelated_processes() {
 
 /// `pkill` removes the shell PID from the candidate set before sending the
 /// selected signal, even when that PID is requested explicitly.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pkill_builtin_excludes_own_pid() {
 	const MARKER: &str = "PI_SHELL_TEST_PKILL_OWN_PID";
 	if std::env::var_os(MARKER).is_none() {

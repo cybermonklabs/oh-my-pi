@@ -877,7 +877,7 @@ mod tests {
 	/// Without `PI_SMART_GIT`, `git` is the plain binary: no clone, so the
 	/// ignored cache stays behind.
 	#[cfg(target_os = "macos")]
-	#[tokio::test(flavor = "multi_thread")]
+	#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 	async fn worktree_add_is_plain_git_unless_opted_in() {
 		let (_temp, repo) = fixture();
 		let (code, output) = run_with(&repo, "git worktree add ../wt", &[]).await;
@@ -902,7 +902,7 @@ mod tests {
 	/// The in-process path must leave a worktree git itself accepts, print
 	/// git's report, and run `post-checkout` like git does.
 	#[cfg(unix)]
-	#[tokio::test(flavor = "multi_thread")]
+	#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 	async fn worktree_add_creates_git_compatible_worktree() {
 		let (_temp, repo) = fixture();
 		let (code, output) = run(&repo, "git worktree add ../wt").await;
@@ -934,7 +934,7 @@ mod tests {
 	/// Detaching at a tag, checking out an existing branch, resetting one with
 	/// `-B`, and locking are distinct git outcomes the builtin must reproduce.
 	#[cfg(unix)]
-	#[tokio::test(flavor = "multi_thread")]
+	#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 	async fn worktree_add_reproduces_git_target_forms() {
 		let (_temp, repo) = fixture();
 		git(&repo, &["branch", "side"]);
@@ -980,7 +980,7 @@ mod tests {
 	/// Anything the builtin does not serve still reaches git with its
 	/// arguments, output, and exit status intact.
 	#[cfg(unix)]
-	#[tokio::test(flavor = "multi_thread")]
+	#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 	async fn unsupported_invocations_run_the_git_binary() {
 		let (_temp, repo) = fixture();
 		let (code, output) =

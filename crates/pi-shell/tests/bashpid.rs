@@ -40,7 +40,7 @@ async fn assert_bash_outputs(rows: &[(&str, &str)]) {
 
 /// `$BASHPID` is `$$` in the shell itself, wherever its code runs; it was
 /// the shell's first virtual pid there, which no process has.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn bashpid_is_the_shells_pid_in_the_shell() {
 	let rows = [
 		(r#"echo "same=$(( BASHPID == $$ ))""#, "same=1\n"),
@@ -55,7 +55,7 @@ async fn bashpid_is_the_shells_pid_in_the_shell() {
 
 /// A child's `$BASHPID` is its own: unlike `$$` and unlike another
 /// child's.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_childs_bashpid_is_its_own() {
 	let rows = [
 		(r#"( echo "same=$(( BASHPID == $$ ))" )"#, "same=0\n"),

@@ -39,7 +39,7 @@ async fn check(rows: &[(&str, &str, i32)]) {
 /// after every frame had been popped, so it read the *caller's* positional
 /// parameters and a `FUNCNAME` missing the function it was forked in
 /// (`EXIT=[F1 F2] F=[f]` instead of `EXIT=[OWN ARG] F=[report f]`).
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_subshells_exit_trap_runs_above_the_function_frames() {
 	check(&[
 		// The reported row: a `( … )` subshell forked inside a function.
@@ -131,7 +131,7 @@ f F1 F2"##,
 /// inside the EXIT trap ends the subshell with the new status and runs no
 /// second trap. This is what the `Run`-based path already guarded with
 /// `exit_trap_started`; a forked subshell has no `Run`.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_exit_inside_the_subshells_exit_trap_does_not_restart_it() {
 	check(&[
 		(

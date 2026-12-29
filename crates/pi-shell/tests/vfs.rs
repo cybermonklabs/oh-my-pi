@@ -859,6 +859,7 @@ fn timeout_stops_a_utility_reading_stalled_provider_stdin() {
 	let (sender, result) = std::sync::mpsc::channel();
 	std::thread::spawn(move || {
 		let runtime = tokio::runtime::Builder::new_multi_thread()
+			.worker_threads(4)
 			.enable_all()
 			.build()
 			.expect("test runtime");

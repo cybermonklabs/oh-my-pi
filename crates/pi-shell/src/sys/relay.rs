@@ -794,7 +794,7 @@ mod tests {
 		assert_eq!(contents(&mut output), "done\n\u{FFFD}本\n".as_bytes());
 	}
 
-	#[tokio::test(flavor = "multi_thread")]
+	#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 	async fn extra_output_alias_shares_the_text_relay() {
 		let out =
 			run(&mut session(false), "exec 3>&1; /bin/sh -c 'printf a; printf b >&3; printf c'", true)
@@ -898,7 +898,7 @@ mod tests {
 	/// A program's output lands decoded, between what the builtins wrote
 	/// before and after it. Fails as mojibake (raw `E9`), or as `b` ahead of
 	/// the program's text when its exit is reported before its relay drained.
-	#[tokio::test(flavor = "multi_thread")]
+	#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 	async fn program_output_is_decoded_in_order() {
 		let dir = tempfile::tempdir().unwrap();
 		let file = legacy_file(dir.path());
@@ -909,7 +909,7 @@ mod tests {
 	}
 
 	/// Output into a pipe that is not a text capture keeps its bytes.
-	#[tokio::test(flavor = "multi_thread")]
+	#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 	async fn output_outside_a_text_capture_stays_raw() {
 		let dir = tempfile::tempdir().unwrap();
 		let file = legacy_file(dir.path());
@@ -919,7 +919,7 @@ mod tests {
 
 	/// Pipeline pipes and files carry a program's bytes: `wc` counts the one
 	/// raw byte of `é`, and the redirected file holds it.
-	#[tokio::test(flavor = "multi_thread")]
+	#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 	async fn pipes_and_files_keep_program_bytes() {
 		let dir = tempfile::tempdir().unwrap();
 		let file = legacy_file(dir.path());
@@ -939,7 +939,7 @@ mod tests {
 
 	/// A command substitution takes a program's output as shell text, whatever
 	/// reads the run's output: `é` is two bytes there, one in the raw file.
-	#[tokio::test(flavor = "multi_thread")]
+	#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 	async fn command_substitution_takes_decoded_text() {
 		let dir = tempfile::tempdir().unwrap();
 		let file = legacy_file(dir.path());
@@ -954,7 +954,7 @@ mod tests {
 
 	/// A program's stdout and stderr share one relay, so their interleaving
 	/// is the order it wrote them in.
-	#[tokio::test(flavor = "multi_thread")]
+	#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 	async fn stdout_and_stderr_keep_their_order() {
 		let script = "echo a; echo b >&2; echo c; echo d >&2; echo e";
 		let out = run(&mut session(false), &format!("/bin/sh -c '{script}'"), true).await;
@@ -970,7 +970,7 @@ mod tests {
 	/// until its exec, so `X` came before `c` whenever such a copy outlived
 	/// the grace. So the test runs in a process of its own, where no other
 	/// test runs.
-	#[tokio::test(flavor = "multi_thread")]
+	#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 	async fn held_bytes_are_flushed_before_the_next_command() {
 		const NAME: &str = "sys::relay::tests::held_bytes_are_flushed_before_the_next_command";
 		const ALONE: &str = "PI_SHELL_TEST_ALONE";
@@ -1060,7 +1060,7 @@ mod tests {
 	/// A process the program left running keeps the relay's pipe open: the
 	/// program's exit is still reported, with its output, while it runs (it
 	/// ends only once the run returned).
-	#[tokio::test(flavor = "multi_thread")]
+	#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 	async fn exit_is_reported_while_a_leftover_holds_the_pipe() {
 		let command = format!("/bin/sh -c 'echo hi; {}'; echo done", leftover(":"));
 		let out = run_with(&mut session(false), &command, true, Stdin::Gated).await;

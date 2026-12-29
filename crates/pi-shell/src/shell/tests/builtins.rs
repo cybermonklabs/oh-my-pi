@@ -2,7 +2,7 @@ use super::*;
 
 /// `cmp` remains available with no executable search path, proving the shell
 /// dispatches the in-process builtin rather than a platform binary.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn cmp_is_registered_as_an_in_process_builtin() {
 	let dir = tempfile::tempdir().expect("temp dir");
 	let root = std::fs::canonicalize(dir.path()).expect("canonical temp dir");
@@ -44,7 +44,7 @@ async fn cmp_is_registered_as_an_in_process_builtin() {
 /// `ifne`, `errno`) dispatch in-process: the script runs with no usable
 /// executable search path, and the `ts | sponge` pipeline must land its
 /// output in the shell's working directory.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn moreutils_builtins_are_registered_in_process() {
 	let dir = tempfile::tempdir().expect("temp dir");
 	let root = std::fs::canonicalize(dir.path()).expect("canonical temp dir");
@@ -97,7 +97,7 @@ async fn moreutils_builtins_are_registered_in_process() {
 /// forwarded to the command's own fd 2 instead of being inherited — an
 /// inherited fd 2 belongs to the TUI and would corrupt the rendered frame.
 #[cfg(unix)]
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn uutils_sort_compress_program_uses_shell_path_and_stderr() {
 	let tmp = std::env::temp_dir().join(format!("pi-sort-compress-{}", std::process::id()));
 	let _ = std::fs::remove_dir_all(&tmp);
@@ -181,7 +181,7 @@ async fn uutils_sort_compress_program_uses_shell_path_and_stderr() {
 /// shell's working directory rather than the host process cwd, (2) route
 /// `-v` output through the command's (here redirected) stdout, and (3)
 /// display the original operand, not the resolved absolute path.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn uutils_mkdir_resolves_cwd_and_displays_operand() {
 	let tmp = std::env::temp_dir().join(format!("pi-mkdir-{}", std::process::id()));
 	let _ = std::fs::remove_dir_all(&tmp);
@@ -228,7 +228,7 @@ async fn uutils_mkdir_resolves_cwd_and_displays_operand() {
 /// one line per name that resolves and skipping the misses, rather than
 /// honoring only the first operand. Regression test for silently dropped
 /// operands in `command -v a b c` (issue #10544).
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn command_v_iterates_all_operands() {
 	let tmp = std::env::temp_dir().join(format!("pi-command-v-{}", std::process::id()));
 	let _ = std::fs::remove_dir_all(&tmp);
@@ -287,7 +287,7 @@ async fn command_v_iterates_all_operands() {
 /// visible symptom is that `NAME --help` describes some other utility. With
 /// `PATH` emptied there is no binary to fall back on, so this also proves
 /// the whole set resolves as builtins rather than as system commands.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn every_utility_builtin_is_registered_under_its_own_name() {
 	let tmp = std::env::temp_dir().join(format!("pi-utility-help-{}", std::process::id()));
 	let _ = std::fs::remove_dir_all(&tmp);
@@ -450,7 +450,7 @@ async fn every_utility_builtin_is_registered_under_its_own_name() {
 /// fall back to, which is the failure this catches. Each command gets an
 /// invocation that is benign but must reach the builtin: exit 127 means the
 /// name never resolved.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn every_process_builtin_is_installed_and_dispatches() {
 	let tmp = std::env::temp_dir().join(format!("pi-process-builtins-{}", std::process::id()));
 	let _ = std::fs::remove_dir_all(&tmp);
@@ -539,7 +539,7 @@ async fn every_process_builtin_is_installed_and_dispatches() {
 /// `a` and `b` under `$HOME/proj`. Brace expansion runs before tilde
 /// expansion and previously left every element after the first with a
 /// literal `~`, so `b` was created as `./~/proj/b` in the shell cwd instead.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn uutils_mkdir_expands_tilde_for_every_brace_element() {
 	let base = std::env::temp_dir().join(format!("pi-mkdir-brace-{}", std::process::id()));
 	let home = base.join("home");
@@ -587,7 +587,7 @@ async fn uutils_mkdir_expands_tilde_for_every_brace_element() {
 /// `uumain` parser calls `std::process::exit`, which would terminate the
 /// whole host (and this test binary); reaching the asserts proves the
 /// vendored `run` entry point bypasses that path.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn uutils_mkdir_help_and_bad_flag_do_not_exit_process() {
 	let tmp = std::env::temp_dir().join(format!("pi-mkdir-help-{}", std::process::id()));
 	let _ = std::fs::remove_dir_all(&tmp);
@@ -632,7 +632,7 @@ async fn uutils_mkdir_help_and_bad_flag_do_not_exit_process() {
 /// context, read file operands resolved against the shell working directory,
 /// honor the obsolete `-NUM` syntax, and write to the command's (here
 /// redirected) stdout.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn uutils_head_streams_stdin_and_reads_files() {
 	let tmp = std::env::temp_dir().join(format!("pi-head-{}", std::process::id()));
 	let _ = std::fs::remove_dir_all(&tmp);
@@ -686,7 +686,7 @@ async fn uutils_head_streams_stdin_and_reads_files() {
 /// command streams, returned as an exit code) — head has its own `run`
 /// entry point bypassing uutils' process-exiting parser, and literalized
 /// help strings.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn uutils_head_help_and_bad_flag_do_not_exit_process() {
 	let tmp = std::env::temp_dir().join(format!("pi-head-help-{}", std::process::id()));
 	let _ = std::fs::remove_dir_all(&tmp);
@@ -729,7 +729,7 @@ async fn uutils_head_help_and_bad_flag_do_not_exit_process() {
 /// Smoke-test the read-only uutils filter/listing builtins end-to-end
 /// through the shell: piped stdin (sort/wc/tail), file reads + cwd
 /// resolution (grep/ls/find), and redirected stdout capture.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn uutils_filters_listing_find_grep() {
 	let tmp = std::env::temp_dir().join(format!("pi-utils-{}", std::process::id()));
 	let _ = std::fs::remove_dir_all(&tmp);
@@ -819,7 +819,7 @@ async fn uutils_filters_listing_find_grep() {
 
 /// `rg` is not an alias for `grep`: it recurses by default, respects
 /// ripgrep's ignore/hidden/binary filters, and keeps `-h` as help.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn rg_builtin_uses_ripgrep_defaults() {
 	let tmp = std::env::temp_dir().join(format!("pi-rg-defaults-{}", std::process::id()));
 	let _ = std::fs::remove_dir_all(&tmp);
@@ -890,7 +890,7 @@ async fn rg_builtin_uses_ripgrep_defaults() {
 /// `fd` recurses from the shell working directory, respects hidden and
 /// ignore filters (including `.fdignore`), preserves explicit search-path
 /// prefixes, and renders help to stdout with a success status.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn fd_builtin_uses_fd_defaults() {
 	let tmp = std::env::temp_dir().join(format!("pi-fd-defaults-{}", std::process::id()));
 	let _ = std::fs::remove_dir_all(&tmp);
@@ -1003,7 +1003,7 @@ async fn fd_builtin_uses_fd_defaults() {
 /// Plain `rg PATTERN` uses the shell working directory when the host wired
 /// stdin to null, but a real pipeline remains stdin input. Pattern stdin
 /// (`-f -`) must not consume the implicit search path decision.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn rg_builtin_defaults_to_cwd_unless_stdin_is_pipeline() {
 	let tmp = std::env::temp_dir().join(format!("pi-rg-stdin-{}", std::process::id()));
 	let _ = std::fs::remove_dir_all(&tmp);
@@ -1059,7 +1059,7 @@ async fn rg_builtin_defaults_to_cwd_unless_stdin_is_pipeline() {
 /// `grep -q` must suppress all stdout and drive the exit status (0 on match,
 /// 1 otherwise) so shell conditionals work; `-x` must anchor whole lines.
 /// Mirrors busybox applet probing: `grep -qx "$applet" <(strings bin)`.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn grep_quiet_and_line_regexp() {
 	let tmp = std::env::temp_dir().join(format!("pi-walkerq-{}", std::process::id()));
 	let _ = std::fs::remove_dir_all(&tmp);
@@ -1117,7 +1117,7 @@ async fn grep_quiet_and_line_regexp() {
 
 /// `grep -o` with a pattern that ends in `$` prints the match at the end of
 /// each piped line, as GNU grep does; it used to print nothing.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn grep_only_matching_prints_a_match_anchored_at_the_line_end_of_a_pipe() {
 	let (result, output) =
 		execute_captured("printf 'v = 258\\nx 7\\n' | grep -oE '[0-9]+$'".into()).await;
@@ -1127,7 +1127,7 @@ async fn grep_only_matching_prints_a_match_anchored_at_the_line_end_of_a_pipe() 
 
 /// The destructive uutils builtins (`rm`, `mv`) must operate on paths
 /// resolved against the shell working directory, not the host process cwd.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn uutils_rm_and_mv_operate_on_shell_cwd() {
 	let tmp = std::env::temp_dir().join(format!("pi-rmmv-{}", std::process::id()));
 	let _ = std::fs::remove_dir_all(&tmp);
@@ -1173,7 +1173,7 @@ async fn uutils_rm_and_mv_operate_on_shell_cwd() {
 /// rm) and exit non-zero — not a second, message-less `rm:` line. Regression
 /// guard: the in-process entry point used to re-print the status-only
 /// `Err(1)` returned after `remove()` had already reported each failure.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn uutils_rm_missing_file_prints_single_diagnostic() {
 	let tmp = std::env::temp_dir().join(format!("pi-rm-missing-{}", std::process::id()));
 	let _ = std::fs::remove_dir_all(&tmp);
@@ -1210,7 +1210,7 @@ async fn uutils_rm_missing_file_prints_single_diagnostic() {
 /// The find display/match surface must use the operand-relative path while
 /// filesystem actions still target the real (resolved) path: `-path` and
 /// `-printf %p` see `./...`, while `-delete` removes the correct file.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn uutils_find_display_and_actions_split_paths() {
 	let tmp = std::env::temp_dir().join(format!("pi-find-split-{}", std::process::id()));
 	let _ = std::fs::remove_dir_all(&tmp);
@@ -1293,7 +1293,7 @@ async fn uutils_find_display_and_actions_split_paths() {
 /// The vendored `sed` builtin must stream pipeline stdin through scripts and
 /// perform `-i` in-place edits (with backup suffix) against the shell
 /// working directory rather than the host process cwd.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn uutils_sed_substitutes_streams_and_edits_in_place() {
 	let tmp = std::env::temp_dir().join(format!("pi-sed-{}", std::process::id()));
 	let _ = std::fs::remove_dir_all(&tmp);
@@ -1335,7 +1335,7 @@ async fn uutils_sed_substitutes_streams_and_edits_in_place() {
 
 /// `declare -r` lists readonly variables; it must not also require the
 /// trace attribute (`-t`).
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn declare_readonly_listing_does_not_require_trace() {
 	let (result, output) =
 		execute_captured("readonly OMP_DECLARE_RO=1; declare -r | grep -c OMP_DECLARE_RO".into())
@@ -1350,7 +1350,7 @@ async fn declare_readonly_listing_does_not_require_trace() {
 /// on regression the test process itself turns into `false` and fails — and
 /// `suspend` refuses.
 #[cfg(unix)]
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn enable_cannot_restore_exec_or_suspend() {
 	let (result, output) =
 		execute_captured("enable exec suspend; exec false; echo after-exec".into()).await;
@@ -1368,7 +1368,7 @@ async fn enable_cannot_restore_exec_or_suspend() {
 /// reading it, so stdin must be copied first or the rest of `f` is lost.
 /// The input is far larger than what stdin reads ahead, and the small
 /// buffer makes the merge read it in many chunks.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn sort_merge_into_the_file_on_stdin_keeps_all_input() {
 	let dir = tempfile::tempdir().expect("temp dir");
 	use std::fmt::Write as _;
@@ -1396,7 +1396,7 @@ async fn sort_merge_into_the_file_on_stdin_keeps_all_input() {
 /// and its external commands create, subshells keep their own copy, and
 /// the host process umask never changes.
 #[cfg(unix)]
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn umask_is_scoped_to_the_shell() {
 	use std::os::unix::fs::PermissionsExt;
 
@@ -1437,7 +1437,7 @@ async fn umask_is_scoped_to_the_shell() {
 }
 
 #[cfg(unix)]
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn executable_text_without_shebang_preserves_arguments_and_exit_status() {
 	let dir = tempfile::tempdir().expect("temp dir");
 	let script = dir.path().join("plain-script");
@@ -1458,7 +1458,7 @@ async fn executable_text_without_shebang_preserves_arguments_and_exit_status() {
 }
 
 #[cfg(unix)]
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn shebangless_background_script_with_fifo_stdin() {
 	let dir = tempfile::tempdir().expect("temp dir");
 	let script = dir.path().join("s");
@@ -1494,7 +1494,7 @@ async fn shebangless_background_script_with_fifo_stdin() {
 }
 
 #[cfg(unix)]
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn external_command_receives_extra_file_descriptor() {
 	let (result, output) =
 		execute_captured("sh -c 'printf descriptor-output >&3' 3>&1".into()).await;
@@ -1506,7 +1506,7 @@ async fn external_command_receives_extra_file_descriptor() {
 /// flow back into the shell pipeline (ctx streams, not the host fds), items
 /// must batch per `-n`, and a failing invocation must surface GNU's 123.
 #[cfg(unix)]
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn uutils_xargs_children_feed_pipeline_and_report_failure() {
 	let tmp = std::env::temp_dir().join(format!("pi-xargs-{}", std::process::id()));
 	let _ = std::fs::remove_dir_all(&tmp);
@@ -1551,7 +1551,7 @@ async fn uutils_xargs_children_feed_pipeline_and_report_failure() {
 }
 
 #[cfg(unix)]
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn xargs_signal_death_reports_125() {
 	let (result, output) =
 		execute_captured("echo x | xargs sh -c 'kill -9 $$' 2>&1 >/dev/null".into()).await;
@@ -1560,7 +1560,7 @@ async fn xargs_signal_death_reports_125() {
 }
 
 #[cfg(unix)]
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn xargs_signal_death_stops_sequential_commands() {
 	let (result, output) = execute_captured(
 		"printf 'first\\nsecond\\n' | xargs -n1 sh -c 'if [ \"$1\" = first ]; then kill -9 $$; else \
@@ -1573,7 +1573,7 @@ async fn xargs_signal_death_stops_sequential_commands() {
 }
 
 #[cfg(unix)]
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn xargs_exit_137_is_not_signal_death() {
 	let (result, output) = execute_captured("echo x | xargs sh -c 'exit 137'".into()).await;
 	assert_eq!(result.exit_code, Some(123), "{output}");
@@ -1585,7 +1585,7 @@ async fn xargs_exit_137_is_not_signal_death() {
 }
 
 #[cfg(unix)]
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn xargs_parallel_signal_death_stops_scheduling() {
 	// The first command ends once xargs has reaped the second, which kills
 	// itself: xargs sees that death while the first still runs.
@@ -1621,7 +1621,7 @@ async fn xargs_parallel_signal_death_stops_scheduling() {
 }
 
 #[cfg(unix)]
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn xargs_unlimited_parallel_observes_signal_before_next_launch() {
 	let (result, output) = execute_captured(
 		"{ printf 'first\\nsecond\\n'; sleep 1; printf 'third\\n'; } | xargs -n1 -P0 sh -c 'if [ \
@@ -1637,7 +1637,7 @@ async fn xargs_unlimited_parallel_observes_signal_before_next_launch() {
 /// The `jq` builtin must evaluate filters over piped JSON, resolve file
 /// operands against the shell working directory, and propagate `-e`'s
 /// null/false exit status through the shell.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn uutils_jq_filters_json_and_propagates_exit_status() {
 	let tmp = std::env::temp_dir().join(format!("pi-jq-{}", std::process::id()));
 	let _ = std::fs::remove_dir_all(&tmp);
@@ -1687,7 +1687,7 @@ async fn uutils_jq_filters_json_and_propagates_exit_status() {
 /// unwinds promptly and the run reports cancelled (143) — it must not
 /// hang or leak a detached thread that keeps the fds alive.
 #[cfg(unix)]
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn uutils_head_stdin_read_is_cancellable() {
 	use std::io::Write as _;
 
@@ -1769,7 +1769,7 @@ fn queued_in_pipe(end: &std::fs::File) -> libc::c_int {
 /// The disable env vars must actually gate registration: the global switch
 /// drops the whole set, and the per-utility destructive switches drop only
 /// the risky shadows.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn uutils_builtins_respect_disable_env() {
 	let session_with = |pairs: &[(&str, &str)]| {
 		let map: std::collections::HashMap<String, String> = pairs

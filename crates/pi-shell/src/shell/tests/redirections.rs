@@ -95,7 +95,7 @@ async fn check(rows: &[Row]) {
 /// `/bin/sh` is (dash gives 2 for a closed stderr, Bash gives 1); what the
 /// rows pin is the contract both report: the write fails, the command says
 /// so, and the text never reaches the host's own stream or a file.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_closed_descriptor_stays_closed_in_an_external_command() {
 	check(&[
 		Row {
@@ -148,7 +148,7 @@ async fn a_closed_descriptor_stays_closed_in_an_external_command() {
 /// failing write to descriptor 2 inside such a script ends the command with
 /// the status its shell gives a failed `dup` (2 in dash) instead of the
 /// status it gives a failed `write` (1).
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_closed_descriptor_stays_closed_in_a_script_the_kernel_refused() {
 	check(&[Row {
 		script: "printf '%s\\n' \"/bin/sh -c 'exec 9>&2'\" 'if [ $? -ne 0 ]; then echo fd2-closed; \
@@ -169,7 +169,7 @@ async fn a_closed_descriptor_stays_closed_in_a_script_the_kernel_refused() {
 /// is no descriptor of the script, fails as `3<&N` does, in its place after
 /// the FIFO open: the process never takes the host's object through it, and
 /// the FIFO's reader (`cat fifo`) gets end of file.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_deferred_command_keeps_the_hosts_inherited_fds_but_takes_none_by_dev_fd() {
 	use std::{
 		io::Write as _,

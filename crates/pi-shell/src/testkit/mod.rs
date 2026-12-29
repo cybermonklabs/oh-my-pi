@@ -11,6 +11,13 @@
 //!   restore at every k-th safepoint) and its oracle.
 //! - [`store_conformance`]: the `StateStore` contract, for any store.
 //! - [`golden`]: the golden event checker.
+//!
+//! A test that builds a multi-thread Tokio runtime gives it a worker count:
+//! `#[tokio::test(flavor = "multi_thread", worker_threads = 4)]`, or
+//! `Builder::new_multi_thread().worker_threads(n)`. Without one, Tokio starts
+//! one worker per CPU, and libtest runs one test per CPU at once: on a
+//! 288-CPU host one test process held 52,247 threads, and tests that pass
+//! alone missed their deadlines in the full run.
 
 pub mod child;
 mod conformance;

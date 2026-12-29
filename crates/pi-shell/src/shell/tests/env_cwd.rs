@@ -34,7 +34,7 @@ fn session_with(vars: HashMap<String, String>, cwd: &std::path::Path) -> ShellSe
 /// (A `cd` written in a command keeps the spelling it names, as bash's does;
 /// the long form is pi's for the directories it hands the shell.)
 #[cfg(windows)]
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn working_dir_stores_long_form() {
 	let Some((_root, _long, short)) = short_alias_fixture() else {
 		return;
@@ -76,7 +76,7 @@ async fn working_dir_stores_long_form() {
 /// Host TEMP/TMP paths must not export the short profile spelling after
 /// entering the directory.
 #[cfg(windows)]
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn inherited_short_temp_matches_pwd_after_cd() {
 	let Some((short, expected, _guard)) = short_temp_fixture() else {
 		return;
@@ -97,7 +97,7 @@ async fn inherited_short_temp_matches_pwd_after_cd() {
 /// direct host copy; a short TEMP arriving that way must be expanded too,
 /// or it overwrites the expanded host value.
 #[cfg(windows)]
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn session_env_short_temp_matches_pwd_after_cd() {
 	let Some((short, expected, _guard)) = short_temp_fixture() else {
 		return;
@@ -160,7 +160,7 @@ fn short_spelled_cwd_matches_stored_long_form() {
 /// working directory is deleted. This runs in a child process because cwd is
 /// process-global.
 #[cfg(unix)]
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn shell_initializes_after_process_cwd_is_deleted() {
 	const MARKER: &str = "PI_SHELL_TEST_DELETED_CWD";
 	if std::env::var_os(MARKER).is_none() {
@@ -192,7 +192,7 @@ async fn shell_initializes_after_process_cwd_is_deleted() {
 /// system that is GBK; treating it as UTF-8 used to turn `echo 中文` into
 /// replacement characters.
 #[cfg(windows)]
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn cmd_echo_chinese_decodes_from_system_acp() {
 	// SAFETY: GetACP has no preconditions.
 	let acp = unsafe { windows_sys::Win32::Globalization::GetACP() };
@@ -269,7 +269,7 @@ fn copy_env_skips_git_repo_location_overrides() {
 
 /// The per-session env overlay is built from the same host environment, so
 /// it must not reintroduce the repo-location overrides.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn session_env_does_not_export_git_repo_location_overrides() {
 	let dir = tempfile::tempdir().expect("probe directory");
 	let out = dir.path().join("probe");
@@ -301,7 +301,7 @@ async fn session_env_does_not_export_git_repo_location_overrides() {
 /// every name is back to what it was, and shell-owned names are not
 /// overridden.
 #[cfg(unix)]
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn per_run_env_is_scoped_to_the_run() {
 	let _guard = shell_test_lock().lock().await;
 	let shell = Shell::new(None);
@@ -339,7 +339,7 @@ async fn per_run_env_is_scoped_to_the_run() {
 /// `cd -P`, `pwd -P` and `set -P` resolve symlinks (`..` is the real
 /// parent); `cd -L`/`pwd` keep the name as typed.
 #[cfg(unix)]
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn physical_cd_and_pwd_resolve_symlinks() {
 	let dir = tempfile::tempdir().expect("scratch");
 	let root = dir.path().canonicalize().expect("canonical scratch");
@@ -365,7 +365,7 @@ async fn physical_cd_and_pwd_resolve_symlinks() {
 /// the run (as a failed `cd` would), and the next run starts over with a
 /// fresh session.
 #[cfg(unix)]
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn run_cwd_moves_the_shell_and_rejects_missing_directories() {
 	let _guard = shell_test_lock().lock().await;
 	let dir = tempfile::tempdir().expect("cwd");

@@ -62,7 +62,7 @@ fn rows(p: &Value) -> Vec<(String, &Value)> {
 		.collect()
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn uncompiled_script_is_parsed_ahead_without_outcomes_until_it_stops_parsing() {
 	// A command still streaming in: nothing has run, its last line is
 	// unfinished.
@@ -108,7 +108,7 @@ fn bare_test_bracket_without_operands_renders_instead_of_panicking() {
 	}
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn callout_scripts_are_drawn_by_their_command_but_eval_code_gets_a_frame() {
 	let frames = |p: &Value| {
 		p["rows"]
@@ -175,7 +175,7 @@ fn legacy_boundary_includes_heredoc_without_parsing_unannounced_future_syntax() 
 	);
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn raw_effect_badges_follow_source_order_after_restoration() {
 	let shell = Shell::new(None);
 	let trace = run(&shell, "uncalled() { rm --help; ln -s --help; }\n:").await;
@@ -196,7 +196,7 @@ async fn raw_effect_badges_follow_source_order_after_restoration() {
 	assert_eq!(live["rows"], restored["rows"]);
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn actual_shell_presentation_restores_native_archive_and_rewinds_setters() {
 	let shell = Shell::new(None);
 	let trace = run(&shell, "x=one; printf '%s\\n' \"$x\"; x=two; printf '%s\\n' \"$x\"").await;
@@ -265,7 +265,7 @@ async fn actual_shell_presentation_restores_native_archive_and_rewinds_setters()
 	);
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn previously_unobserved_alias_definition_announces_canonical_body_to_each_observer() {
 	let shell = Shell::new(None);
 	let setup = "shopt -s expand_aliases\nalias native_viz_say='printf retained'\nnative_viz_f() { \
@@ -293,7 +293,7 @@ async fn previously_unobserved_alias_definition_announces_canonical_body_to_each
 	}
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn dynamic_local_setter_does_not_invent_binding_ownership_from_function_entry() {
 	let shell = Shell::new(None);
 	let script = "native_viz_dynamic_g() { native_viz_dynamic_x=two; }; native_viz_dynamic_f() { \
@@ -354,7 +354,7 @@ async fn dynamic_local_setter_does_not_invent_binding_ownership_from_function_en
 	assert_eq!(live, restored);
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn local_eval_literal_child_uses_actual_origin_and_native_node_ids() {
 	let shell = Shell::new(None);
 	let script = "eval 'child=inside; printf \"%s\\n\" \"$child\"'";
@@ -545,7 +545,7 @@ fn same_native_child_unit_at_two_real_origins_keeps_distinct_trace_identity() {
 	assert_eq!(live, restored);
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn expanded_script_equal_to_a_literal_does_not_borrow_its_origin() {
 	let shell = Shell::new(None);
 	let trace = run(&shell, "script='printf same'; eval \"$script\"; eval 'printf same'").await;
@@ -568,7 +568,7 @@ async fn expanded_script_equal_to_a_literal_does_not_borrow_its_origin() {
 }
 
 #[cfg(unix)]
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn external_shell_literal_is_rendered_without_inventing_native_child_outcomes() {
 	let shell = Shell::new(None);
 	let trace = run(&shell, "bash -c 'native_viz_external=inside; printf outside'").await;
@@ -613,7 +613,7 @@ async fn external_shell_literal_is_rendered_without_inventing_native_child_outco
 	assert_eq!(live, restored);
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pipeline_and_forked_function_body_share_the_original_canonical_occurrence() {
 	let shell = Shell::new(None);
 	let trace =
@@ -639,7 +639,7 @@ async fn pipeline_and_forked_function_body_share_the_original_canonical_occurren
 	assert_eq!(live, restored);
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn branch_badges_follow_real_negated_and_elif_decisions() {
 	let shell = Shell::new(None);
 	let trace = run(
@@ -790,7 +790,7 @@ fn chain_rows(p: &Value) -> Vec<(String, u64, String)> {
 }
 
 #[cfg(unix)]
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn segmented_and_chain_keeps_pseudo_connectors_while_running_and_after() {
 	// Regression for #18408: the minimizer runs each `&&` operand as its own
 	// unit, and the operators between (and before) them were drawn as raw
@@ -856,7 +856,7 @@ async fn segmented_and_chain_keeps_pseudo_connectors_while_running_and_after() {
 }
 
 #[cfg(unix)]
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn running_command_keeps_the_script_it_runs_active() {
 	// What a command runs is part of the command: while it runs, its heredoc
 	// and its untraced `sh -c` script must not dim like inactive rows.

@@ -118,7 +118,7 @@ async fn pid_in(file: &Path) -> i32 {
 	}
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn timeout_expires_with_124_and_leaves_no_process() {
 	let dir = tempfile::tempdir().unwrap();
 	let gate = dir.path().join("gate");
@@ -142,7 +142,7 @@ async fn timeout_expires_with_124_and_leaves_no_process() {
 	assert!(!running(pid), "sleep {pid} survived the timeout");
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn timeout_reports_the_status_of_a_command_that_finishes() {
 	let mut s = session();
 	assert_eq!(run(&mut s, "timeout 5 true").await.status, 0);
@@ -156,7 +156,7 @@ async fn timeout_reports_the_status_of_a_command_that_finishes() {
 }
 
 /// Functions and builtins run under `timeout`, as with pi's builtin.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn timeout_runs_functions_and_builtins() {
 	let dir = tempfile::tempdir().unwrap();
 	let gate = dir.path().join("gate");
@@ -172,7 +172,7 @@ async fn timeout_runs_functions_and_builtins() {
 	assert_eq!((r.status, r.stdout.as_str()), (3, "in-g x\n"));
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn timeout_signals_and_statuses_follow_gnu() {
 	let dir = tempfile::tempdir().unwrap();
 	let gate = dir.path().join("gate");
@@ -194,7 +194,7 @@ async fn timeout_signals_and_statuses_follow_gnu() {
 /// grandchildren included. Neither ends by itself (TERM is ignored, and the
 /// `sleep 600` outlives the test runner's bound): only the KILL ends them.
 /// The test fires the deadline once both are up.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn kill_after_ends_a_command_that_ignores_the_signal() {
 	let dir = tempfile::tempdir().unwrap();
 	let gate = dir.path().join("gate");
@@ -215,7 +215,7 @@ async fn kill_after_ends_a_command_that_ignores_the_signal() {
 	ends(sleep_pid).await;
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn timeout_usage_errors_exit_125() {
 	let mut s = session();
 	let r = run(&mut s, "timeout invalid true").await;
@@ -230,7 +230,7 @@ async fn timeout_usage_errors_exit_125() {
 
 /// Cancelling the run that waits in `timeout` ends the command too: nothing
 /// else would end it while the test runs.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn cancel_reaches_the_timed_command() {
 	let mut s = session();
 	let dir = tempfile::tempdir().unwrap();
@@ -248,7 +248,7 @@ async fn cancel_reaches_the_timed_command() {
 	ends(pid).await;
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn nohup_reports_its_command_status() {
 	let mut s = session();
 	assert_eq!(run(&mut s, "nohup false").await.status, 1);
@@ -263,7 +263,7 @@ async fn nohup_reports_its_command_status() {
 
 /// pi's `nohup_background_captures_operand_pid`: `$!` of `nohup cmd &` is
 /// usable, and a signal to it reaches the command.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn nohup_in_the_background_has_a_usable_pid() {
 	let mut s = session();
 	let r = run(
@@ -282,7 +282,7 @@ async fn nohup_in_the_background_has_a_usable_pid() {
 
 /// `nohup cmd &` outlives the cancel of the run that started it and the
 /// session itself.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn nohup_operand_survives_cancel_and_teardown() {
 	let mut s = session();
 	let dir = tempfile::tempdir().unwrap();
@@ -319,7 +319,7 @@ impl Drop for Reap {
 
 /// The engine's `kill` takes job specs; `%1` ends the job, whose status
 /// `wait` then reports.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn kill_of_a_job_spec_ends_the_job() {
 	let mut s = session();
 	// 143: the job died of the TERM, not at its own end.
@@ -329,7 +329,7 @@ async fn kill_of_a_job_spec_ends_the_job() {
 
 /// pi's `kill_builtin_refuses_*`: no signal reaches pi's own process group or
 /// an ancestor; probes and unrelated processes still work.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn kill_refuses_pi_and_its_ancestors() {
 	let mut s = session();
 	let r = run(
