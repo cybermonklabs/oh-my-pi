@@ -235,10 +235,19 @@ function readInBandSignal(frame: unknown): InBandSignal | undefined {
 	// synthetic HTTP contract, or a body that merely names an auth problem would
 	// route into the credential lane.
 	const reported = holder === root ? [root.status, root.code] : [holder.status, holder.code, root.status, root.code];
+	// A refusal the shared reader names (from a message, or the body's own `cyber_policy` beside an error with another
+	// code) implies no status, but the error's own code still does (a `rate_limit_error`'s 429), nested or flat as a
+	// Responses `error` event carries it. The refusal still gets no retry.
+	const statusCode =
+		code !== undefined && !Object.hasOwn(RETRYABLE_STATUS_BY_CODE, code) && isCyberPolicyRefusal({ code })
+			? [error?.code, error?.type, root.code, root.type]
+					.map(normalizeCodeToken)
+					.find(candidate => candidate !== undefined && Object.hasOwn(RETRYABLE_STATUS_BY_CODE, candidate))
+			: code;
 	const status =
 		reported.map(readStatusField).find(isRetryableStatus) ??
-		(code !== undefined && Object.hasOwn(RETRYABLE_STATUS_BY_CODE, code)
-			? readStatusField(RETRYABLE_STATUS_BY_CODE[code])
+		(statusCode !== undefined && Object.hasOwn(RETRYABLE_STATUS_BY_CODE, statusCode)
+			? readStatusField(RETRYABLE_STATUS_BY_CODE[statusCode])
 			: undefined);
 	if (status !== undefined) return { status, code, detail };
 	// No reported status: classify only when the upstream *message* is itself
@@ -275,11 +284,16 @@ function formatInBandMessage(status: number, detail: string | undefined, code: s
  * its existing handling and message).
  *
  * @param frame decoded SSE `data:` payload, or the `{ error, response }` subset of one
+ * @param resolvedCode the code a caller already read from the whole envelope (the shared body reader's), which names
+ *   the failure where this frame's own fields do not: a Responses event's flat `code` beside a `response.error` of
+ *   another code. It replaces the frame's code, so a refusal named only there is still a refusal here, while the
+ *   status keeps coming from the frame's own fields.
  */
-export function createInBandProviderError(frame: unknown): Error | undefined {
+export function createInBandProviderError(frame: unknown, resolvedCode?: string): Error | undefined {
 	const signal = readInBandSignal(frame);
 	if (!signal) return undefined;
-	const { status, code, detail } = signal;
+	const { status, detail } = signal;
+	const code = resolvedCode ?? signal.code;
 	// OpenAI's refusal judges the content: no retry cures it, so no retry flag rides on it, whatever status or
 	// throttle wording came with it. The code travels on the error, where the shared classifiers read it.
 	const flags = isCyberPolicyRefusal({ code }) ? 0 : IN_BAND_FLAGS;
