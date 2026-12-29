@@ -97,6 +97,39 @@ function heldStore(fx: TreeFixture, meet: () => Promise<void>) {
 	return { adapter, counts };
 }
 
+/**
+ * A second tree store over `fx`'s database that records when the first statement of its transaction returned, so a row
+ * can say when this process read the database, not only when it asked to commit.
+ */
+function timedStore(fx: TreeFixture) {
+	const ns = (fx.storage as IndexedSessionStorage).journalNsBackend();
+	if (!ns || ns.tree.kind !== "sql") throw new Error("no SQL tree backend");
+	const real = ns.tree;
+	const times: { firstRead?: number } = {};
+	const wrap = (executor: SqlSessionStorageTransaction): SqlSessionStorageTransaction =>
+		new Proxy(executor, {
+			get(target, property) {
+				const value = Reflect.get(target, property, target);
+				if (property !== "unsafe") return typeof value === "function" ? value.bind(target) : value;
+				return async (query: string, values?: unknown[]) => {
+					const rows = await target.unsafe(query, values as never);
+					times.firstRead ??= Date.now();
+					return rows;
+				};
+			},
+		});
+	const tree: SqlTreeBackend = { ...real, write: work => real.write(executor => work(wrap(executor))) };
+	const store = sqlTreeStore({ ...ns, tree }, tree);
+	const adapter = adapterOf(store);
+	if ("kind" in adapter) throw new Error("no adapter");
+	return { adapter, times };
+}
+
+/** When the timed store's transaction first returned from the database, or 0 where it never ran. */
+function firstReadAt(store: { times: { firstRead?: number } }): number {
+	return store.times.firstRead ?? 0;
+}
+
 async function* once(text: string) {
 	yield Buffer.from(text);
 }
@@ -333,7 +366,8 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 					try {
 						expect(await child.next()).toBe("held");
 						const started = Date.now();
-						const result = await adapterFor(first).commit({
+						const mine = timedStore(first);
+						const result = await mine.adapter.commit({
 							operationId: "waiting",
 							trees: [{ rootKey, expected: 0, next: freshRecord(rootKey, incarnation) }],
 						});
@@ -344,6 +378,10 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 						});
 						// The overlap this row is about: this commit began before the other one returned.
 						expect(started).toBeLessThan(theirs.at);
+						// And it waited: its own first statement returned only after the other process held the write
+						// lock through its hold, not beside it. The hold is the measure, not `theirs.at`, which the
+						// other process reads a moment after its commit returns.
+						expect(firstReadAt(mine)).toBeGreaterThanOrEqual(started + HOLD_MS / 2);
 						expect(bound(await resolveTreeBinding(first.store, rootKey)).record.treeId).toBe(theirs.treeId);
 					} finally {
 						await child.kill();
