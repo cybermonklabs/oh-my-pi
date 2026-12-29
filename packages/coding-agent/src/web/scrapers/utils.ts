@@ -4,6 +4,7 @@ export { isRecord };
 
 import { LRUCache } from "@oh-my-pi/pi-utils/lru";
 import { ToolAbortError } from "../../tools/tool-errors";
+import { withGithubApiToken } from "../github-credential";
 import { convertBufferWithMarkit } from "../../utils/markit";
 import type { LoadPageResult } from "./types";
 import { MAX_BYTES } from "./types";
@@ -185,13 +186,20 @@ async function readResponseWithLimit(
 export async function fetchBinary(url: string, timeout: number = 20, signal?: AbortSignal): Promise<BinaryFetchResult> {
 	const requestSignal = ptree.combineSignals(signal, timeout * 1000);
 	try {
-		const response = await fetch(url, {
-			signal: requestSignal,
-			headers: {
-				"User-Agent": "Mozilla/5.0 (compatible; TextBot/1.0)",
-			},
-			redirect: "follow",
-		});
+		// A read of GitHub's REST API carries the session's GitHub token, as the first read did.
+		const response = await withGithubApiToken(
+			url,
+			authorization =>
+				fetch(url, {
+					signal: requestSignal,
+					headers: {
+						"User-Agent": "Mozilla/5.0 (compatible; TextBot/1.0)",
+						...(authorization ? { Authorization: authorization } : {}),
+					},
+					redirect: "follow",
+				}),
+			{ signal },
+		);
 
 		if (!response.ok) {
 			return { ok: false, error: `HTTP ${response.status}` };

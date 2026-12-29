@@ -1202,13 +1202,16 @@ async function renderUrl(
 		(GENERIC_BINARY_MIMES[normalizeMime(contentType)] === true && CONVERTIBLE_EXTENSIONS.has(requestExtHint));
 	// A read of GitHub's REST API carries the session's GitHub token, as `gh` would send.
 	const load = (skipBodyForContentType: (contentType: string) => boolean) =>
-		withGithubApiToken(url, authorization =>
-			loadPage(url, {
-				timeout,
-				signal,
-				skipBodyForContentType,
-				headers: authorization ? { Authorization: authorization } : undefined,
-			}),
+		withGithubApiToken(
+			url,
+			authorization =>
+				loadPage(url, {
+					timeout,
+					signal,
+					skipBodyForContentType,
+					headers: authorization ? { Authorization: authorization } : undefined,
+				}),
+			{ settings, signal },
 		);
 	let response = await load(skipBody);
 	if (

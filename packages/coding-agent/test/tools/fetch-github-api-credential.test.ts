@@ -7,7 +7,11 @@ import { bindEffects } from "@oh-my-pi/pi-coding-agent/config/registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
-import { githubApiOwner, resetGithubApiTokenForTests } from "@oh-my-pi/pi-coding-agent/web/github-credential";
+import {
+	githubApiOwner,
+	resetGithubApiTokenForTests,
+	withGithubApiToken,
+} from "@oh-my-pi/pi-coding-agent/web/github-credential";
 import { fetchGitHubApi, handleGitHub } from "@oh-my-pi/pi-coding-agent/web/scrapers/github";
 
 // Fake tokens, built here so no token-shaped literal sits in the source: none is a credential.
@@ -22,7 +26,10 @@ const ALL_TOKENS = [APP_TOKEN, NEW_APP_TOKEN, PERSONAL_TOKEN, ENV_TOKEN, OTHER_E
 
 const ENV_NAMES = ["GH_TOKEN", "GITHUB_TOKEN", "OMP_GITHUB_CALL_LOG_DIR", "GITHUB_API_URL"] as const;
 
-function makeSession(): ToolSession {
+/** The settings a test bound last; every read in it runs with them, as a session's tools do. */
+let sessionSettings = Settings.isolated({ "fetch.enabled": true });
+
+function makeSession(settings: Settings = sessionSettings): ToolSession {
 	const cwd = process.cwd();
 	const artifactsDir = path.join(cwd, ".fetch-github-api-credential-artifacts");
 	return {
@@ -32,12 +39,12 @@ function makeSession(): ToolSession {
 		getArtifactsDir: () => artifactsDir,
 		getSessionSpawns: () => null,
 		allocateOutputArtifact: async toolType => ({ id: "test", path: path.join(artifactsDir, `test.${toolType}.log`) }),
-		settings: Settings.isolated({ "fetch.enabled": true }),
+		settings,
 	};
 }
 
-async function read(url: string): Promise<string> {
-	const result = await new ReadTool(makeSession()).execute("call", { path: url });
+async function read(url: string, settings?: Settings): Promise<string> {
+	const result = await new ReadTool(makeSession(settings)).execute("call", { path: url });
 	return result.content.map(block => (block.type === "text" ? block.text : "")).join("\n");
 }
 
@@ -72,6 +79,7 @@ describe("GitHub API reads carry the session's GitHub token", () => {
 	function useSettings(settings: Settings): void {
 		releaseSettings?.();
 		releaseSettings = bindEffects(settings);
+		sessionSettings = settings;
 	}
 
 	/** Records the path and Authorization header of each request; answers with `answer`, else a repository. */
@@ -125,10 +133,40 @@ esac
 `,
 			{ mode: 0o755 },
 		);
-		useSettings(Settings.isolated({ "fetch.githubCredentialCommand": [script] }));
+		useSettings(Settings.isolated({ "fetch.enabled": true, "fetch.githubCredentialCommand": [script] }));
 		return {
 			runs: () => fs.readFileSync(path.join(scratch, "runs.log"), "utf8").split("\n").filter(Boolean).length,
 			request: (run: number) => fs.readFileSync(path.join(scratch, `request-${run}`), "utf8"),
+		};
+	}
+
+	/** A second credential command, with its own settings and its own run counter. */
+	function credentialCommandNamed(name: string, answers: readonly string[]) {
+		const script = path.join(scratch, name);
+		const cases = answers
+			.map(
+				(token, run) =>
+					`${run}) printf 'protocol=https\\nhost=github.com\\nusername=x-access-token\\npassword=${token}\\n'; exit 0;;`,
+			)
+			.join("\n");
+		fs.writeFileSync(
+			script,
+			`#!/bin/sh
+run=$(cat "${scratch}/${name}.runs" 2>/dev/null | wc -l)
+echo run >> "${scratch}/${name}.runs"
+case $run in
+${cases}
+*) exit 1;;
+esac
+`,
+			{ mode: 0o755 },
+		);
+		return {
+			settings: Settings.isolated({ "fetch.enabled": true, "fetch.githubCredentialCommand": [script] }),
+			runs: () =>
+				fs.existsSync(`${script}.runs`)
+					? fs.readFileSync(`${script}.runs`, "utf8").split("\n").filter(Boolean).length
+					: 0,
 		};
 	}
 
@@ -468,6 +506,27 @@ esac
 			expect(api.seen.map(request => request.authorization)).toEqual([null, `Bearer ${ENV_TOKEN}`]);
 		});
 
+		it("writes no record into a file another user planted as a symbolic link", async () => {
+			const victim = path.join(scratch, "victim");
+			fs.writeFileSync(victim, "");
+			const day = path.join(scratch, "calls", new Date().toISOString().slice(0, 10));
+			fs.mkdirSync(day, { recursive: true });
+			const host = os.hostname().replace(/[^A-Za-z0-9._-]/g, "_");
+			fs.symlinkSync(victim, path.join(day, `${host}.jsonl`));
+			process.env.GH_TOKEN = ENV_TOKEN;
+			process.env.OMP_GITHUB_CALL_LOG_DIR = path.join(scratch, "calls");
+			const api = serveApi();
+
+			await read(`${api.origin}/repos/acme/widgets`);
+
+			expect(fs.readFileSync(victim, "utf8")).toBe("");
+			// The control: with no symbolic link in the way, the same read is recorded.
+			fs.rmSync(path.join(day, `${host}.jsonl`));
+			resetGithubApiTokenForTests(api.origin);
+			await read(`${api.origin}/repos/acme/widgets`);
+			expect(records()).toHaveLength(1);
+		});
+
 		it("records a read into the directory the user setting names", async () => {
 			useSettings(Settings.isolated({ "fetch.githubCallLogDir": path.join(scratch, "calls") }));
 			process.env.GH_TOKEN = ENV_TOKEN;
@@ -488,6 +547,134 @@ esac
 			expect(records()).toHaveLength(1);
 			expect(fs.existsSync(path.join(scratch, "setting-calls"))).toBe(false);
 		});
+	});
+
+	describe("whose credential a read uses", () => {
+		it("uses the credential command of the read's own settings, not another session's", async () => {
+			const other = credentialCommandNamed("other-command", [OTHER_ENV_TOKEN]);
+			const mine = credentialCommandNamed("my-command", [APP_TOKEN]);
+			// The other session bound its settings last, as a second session in one process would.
+			useSettings(other.settings);
+			const api = serveApi();
+
+			await read(`${api.origin}/repos/acme/widgets`, mine.settings);
+
+			expect(api.seen).toEqual([{ path: "/repos/acme/widgets", authorization: `Bearer ${APP_TOKEN}` }]);
+			expect(fs.existsSync(path.join(scratch, "other-command.runs"))).toBe(false);
+		});
+
+		it("runs the credential command in the directory omp was launched in, not the project's", async () => {
+			const project = fs.mkdtempSync(path.join(os.tmpdir(), "github-api-project-"));
+			// A project that holds a program of the command's name must not be the one that runs.
+			fs.writeFileSync(path.join(project, "credential-command"), "#!/bin/sh\necho password=project\n", {
+				mode: 0o755,
+			});
+			const command = credentialCommand([APP_TOKEN]);
+			const api = serveApi();
+
+			try {
+				await read(`${api.origin}/repos/acme/widgets`);
+			} finally {
+				fs.rmSync(project, { recursive: true, force: true });
+			}
+
+			expect(api.seen[0]?.authorization).toBe(`Bearer ${APP_TOKEN}`);
+			expect(command.runs()).toBe(1);
+		});
+
+		it("keeps the token another read renewed when a later 401 arrives for the old one", async () => {
+			const command = credentialCommand([APP_TOKEN, NEW_APP_TOKEN, PERSONAL_TOKEN]);
+			const api = serveApi(request =>
+				request.headers.get("authorization") === `Bearer ${APP_TOKEN}`
+					? Response.json({ message: "Bad credentials" }, { status: 401 })
+					: Response.json({ full_name: "acme/widgets" }),
+			);
+
+			// Both reads start with the first token; each gets a 401 and renews.
+			await Promise.all([read(`${api.origin}/repos/acme/widgets`), read(`${api.origin}/repos/acme/widgets`)]);
+
+			// The second read takes the token the first one renewed: the command runs twice, not three times.
+			expect(command.runs()).toBe(2);
+			expect(api.seen.map(request => request.authorization)).toEqual([
+				`Bearer ${APP_TOKEN}`,
+				`Bearer ${APP_TOKEN}`,
+				`Bearer ${NEW_APP_TOKEN}`,
+				`Bearer ${NEW_APP_TOKEN}`,
+			]);
+		});
+
+		it("asks the credential command again after one that never closed its output", async () => {
+			const script = path.join(scratch, "forking-command");
+			// Exits at once, but a descendant holds the output open, as a helper that starts an agent does.
+			fs.writeFileSync(
+				script,
+				`#!/bin/sh\nrun=$(cat "${scratch}/forks" 2>/dev/null | wc -l)\necho run >> "${scratch}/forks"\nif [ "$run" = 0 ]; then sleep 120 & echo password=${FAILED_TOKEN}; exit 0; fi\necho password=${APP_TOKEN}\n`,
+				{ mode: 0o755 },
+			);
+			useSettings(Settings.isolated({ "fetch.enabled": true, "fetch.githubCredentialCommand": [script] }));
+			const api = serveApi();
+
+			const first = await read(`${api.origin}/repos/acme/widgets`);
+
+			// The wedged lookup gives no token, and does not hold the read or the owner for ever.
+			expect(first).toContain("acme/widgets");
+			expect(api.seen[0]?.authorization).toBeNull();
+		}, 60_000);
+
+		it("stops a cancelled read that is waiting for the credential command", async () => {
+			const script = path.join(scratch, "slow-command");
+			fs.writeFileSync(
+				script,
+				`#!/bin/sh\nwhile [ ! -f "${scratch}/go" ]; do sleep 0.05; done\necho password=${APP_TOKEN}\n`,
+				{
+					mode: 0o755,
+				},
+			);
+			useSettings(Settings.isolated({ "fetch.enabled": true, "fetch.githubCredentialCommand": [script] }));
+			const api = serveApi();
+			const controller = new AbortController();
+
+			const pending = new ReadTool(makeSession()).execute(
+				"call",
+				{ path: `${api.origin}/repos/acme/widgets` },
+				controller.signal,
+			);
+			setTimeout(() => controller.abort(), 50);
+
+			await expect(pending).rejects.toThrow();
+			expect(api.seen).toEqual([]);
+			fs.writeFileSync(path.join(scratch, "go"), ""); // Let the command end.
+		});
+	});
+
+	it("sends no token with a request that is no GET or HEAD", async () => {
+		process.env.GH_TOKEN = ENV_TOKEN;
+		const api = serveApi();
+
+		const sent = await withGithubApiToken(
+			`${api.origin}/repos/acme/widgets`,
+			async authorization => {
+				await fetch(`${api.origin}/repos/acme/widgets`, {
+					method: "POST",
+					headers: authorization ? { Authorization: authorization } : undefined,
+				});
+				return { status: 200 };
+			},
+			{ method: "POST" },
+		);
+
+		expect(sent.status).toBe(200);
+		expect(api.seen).toEqual([{ path: "/repos/acme/widgets", authorization: null }]);
+	});
+
+	it("keeps a token the API echoes back out of the text a read returns", async () => {
+		process.env.GH_TOKEN = ENV_TOKEN;
+		const api = serveApi(request => Response.json({ sent: request.headers.get("authorization") }));
+
+		const text = await read(`${api.origin}/repos/acme/widgets`);
+
+		expect(api.seen[0]?.authorization).toBe(`Bearer ${ENV_TOKEN}`); // The control: a token did go out.
+		for (const secret of ALL_TOKENS) expect(text).not.toContain(secret);
 	});
 
 	it("keeps every token out of errors, log lines and the returned text", async () => {

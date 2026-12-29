@@ -5,13 +5,18 @@
  * Sources, in gh's order: `GH_TOKEN`, `GITHUB_TOKEN`, then the command the user setting
  * `fetch.githubCredentialCommand` names (unset by default). The command answers a git credential
  * request (`protocol`, `host=github.com`, `path=<owner>`) for the owner the URL names, as git's
- * credential helpers do. The token goes only to https://api.github.com, and only with the read the
- * caller asked for; `fetch` drops it on a redirect to another origin.
+ * credential helpers do. gh's other sources, its hosts.yml and its keyring, are not read here.
+ *
+ * The token goes only to https://api.github.com, only with a GET or a HEAD, and only with the read
+ * the caller asked for; `fetch` drops it on a redirect to another origin. Both environment names
+ * are read from the environment omp was launched with, and the command runs in the directory omp
+ * was launched in, so a repository being read cannot choose the identity or the program.
  */
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { $env, filterChildShellEnv, logger } from "@oh-my-pi/pi-utils";
+import { filterChildShellEnv, logger } from "@oh-my-pi/pi-utils";
+import type { Settings } from "../config/settings";
 import { effectsSettings } from "../config/registry";
 import { cfgFetchGithubCallLogDir, cfgFetchGithubCredentialCommand } from "../tools/settings";
 
@@ -34,13 +39,14 @@ interface GithubToken {
 
 interface CommandAnswer {
 	token: Promise<GithubToken | undefined>;
-	/** Pending lookups never expire, so concurrent reads for one owner share one run. */
+	/** When the row stops being reused. A pending lookup holds its own deadline until it answers. */
 	expires: number;
 }
 
 let apiOrigin = GITHUB_API_ORIGIN;
 const commandAnswers = new Map<string, CommandAnswer>();
 let launchEnv: Record<string, string> | undefined;
+const launchCwd = process.cwd();
 
 /**
  * The environment omp was launched with, without values a project's `.env` added: a cloned
@@ -49,6 +55,11 @@ let launchEnv: Record<string, string> | undefined;
 function launchEnvironment(): Record<string, string> {
 	launchEnv ??= filterChildShellEnv(Bun.env);
 	return launchEnv;
+}
+
+/** Where omp was launched: no credential command runs in the directory of a repository being read. */
+function launchDirectory(): string {
+	return launchCwd;
 }
 
 /** The URL of `endpoint` (`/repos/...`) on GitHub's REST API. */
@@ -83,58 +94,141 @@ export function githubApiOwner(url: string): string | undefined {
 export async function withGithubApiToken<T extends { status?: number }>(
 	url: string,
 	send: (authorization: string | undefined) => Promise<T>,
+	options: { settings?: Settings; signal?: AbortSignal; method?: string } = {},
 ): Promise<T> {
 	const owner = githubApiOwner(url);
 	if (owner === undefined) return send(undefined);
-	const token = await findToken(owner);
-	if (!token) return send(undefined);
-	let result = await send(`Bearer ${token.value}`);
-	recordRead(url, owner, token.source, result.status);
-	if (result.status === 401) {
-		commandAnswers.delete(owner.toLowerCase());
-		const renewed = await findToken(owner);
-		if (renewed && renewed.value !== token.value) {
-			result = await send(`Bearer ${renewed.value}`);
-			recordRead(url, owner, renewed.source, result.status);
+	// A read, never a write: a token of the session goes with no request that changes anything.
+	if (options.method !== undefined && options.method !== "GET" && options.method !== "HEAD") return send(undefined);
+	const command = credentialCommand(options.settings);
+	const found = await findToken(owner, command, options.signal);
+	if (!found) return send(undefined);
+	const { token, answer } = found;
+	let result = withoutToken(await send(`Bearer ${token.value}`), token.value);
+	recordRead(url, owner, token.source, result.status, options.settings);
+	// A 401 from another origin after a redirect is no answer about this token.
+	const refused =
+		result.status === 401 && onApiOrigin(result as { finalUrl?: string }) && token.source !== "inherited";
+	if (refused) {
+		// Only the answer this read used is dropped: another read may have renewed the token already.
+		const key = cacheKey(owner, command);
+		if (commandAnswers.get(key) === answer) commandAnswers.delete(key);
+		const renewed = await findToken(owner, command, options.signal);
+		if (renewed && renewed.token.value !== token.value) {
+			result = withoutToken(await send(`Bearer ${renewed.token.value}`), renewed.token.value);
+			recordRead(url, owner, renewed.token.source, result.status, options.settings);
 		}
 	}
 	return result;
 }
 
-function findToken(owner: string): Promise<GithubToken | undefined> {
-	const inherited = $env.GH_TOKEN || $env.GITHUB_TOKEN;
-	if (inherited) return Promise.resolve({ value: inherited, source: "inherited" });
-	if (!owner) return Promise.resolve(undefined);
-	const key = owner.toLowerCase();
-	const now = Date.now();
-	for (const [cached, answer] of commandAnswers) {
-		if (answer.expires <= now) commandAnswers.delete(cached);
-	}
-	const cached = commandAnswers.get(key);
-	if (cached) return cached.token;
-	const answer: CommandAnswer = { token: Promise.resolve(undefined), expires: Number.POSITIVE_INFINITY };
-	answer.token = askCommand(owner).then(token => {
-		answer.expires = Date.now() + (token ? COMMAND_TOKEN_REUSE_MS : NO_TOKEN_REUSE_MS);
-		return token;
-	});
-	commandAnswers.set(key, answer);
-	return answer.token;
+/** An API that answers with the token it was sent must not put it in the text a caller reads. */
+function withoutToken<T extends { status?: number }>(result: T, token: string): T {
+	const content = (result as { content?: unknown }).content;
+	if (typeof content !== "string" || !content.includes(token)) return result;
+	return { ...result, content: content.replaceAll(token, "[redacted GitHub token]") };
 }
 
-/** Runs the configured command as a git credential helper's `get`; its stderr is never read. */
-async function askCommand(owner: string): Promise<GithubToken | undefined> {
-	const settings = effectsSettings()?.grantAuthority();
-	const command = settings ? cfgFetchGithubCredentialCommand.get(settings) : [];
+/**
+ * The credential command of the read's own settings. A read that carries none (a page handler's
+ * own API read) falls back to the settings the session bound, never to a project's layer.
+ */
+function credentialCommand(settings?: Settings): readonly string[] {
+	const authority = (settings ?? effectsSettings())?.grantAuthority();
+	return authority ? cfgFetchGithubCredentialCommand.get(authority) : [];
+}
+
+/** Answers from different commands are different credentials, so they never share a cache row. */
+function cacheKey(owner: string, command: readonly string[]): string {
+	return `${JSON.stringify(command)}\u0000${owner.toLowerCase()}`;
+}
+
+/** Whether the answer came from the API itself, and not from a host a redirect led to. */
+function onApiOrigin(result: { finalUrl?: string }): boolean {
+	if (result.finalUrl === undefined) return true;
+	try {
+		return new URL(result.finalUrl).origin === apiOrigin;
+	} catch {
+		return false;
+	}
+}
+
+interface FoundToken {
+	token: GithubToken;
+	/** The cache row the token came from, so a 401 drops that row and no later one. */
+	answer?: CommandAnswer;
+}
+
+async function findToken(
+	owner: string,
+	command: readonly string[],
+	signal?: AbortSignal,
+): Promise<FoundToken | undefined> {
+	// The launch environment, so a project's `.env` cannot replace the identity the session's gh uses.
+	const env = launchEnvironment();
+	const inherited = env.GH_TOKEN || env.GITHUB_TOKEN;
+	if (inherited) return { token: { value: inherited, source: "inherited" } };
+	if (!owner || command.length === 0) return undefined;
+	const key = cacheKey(owner, command);
+	const now = Date.now();
+	for (const [cached, entry] of commandAnswers) {
+		if (entry.expires <= now) commandAnswers.delete(cached);
+	}
+	let answer = commandAnswers.get(key);
+	if (!answer) {
+		// A lookup that is still running expires once its own deadline has passed, so a wedged
+		// command is asked again instead of being handed to every later read of this owner.
+		const pending: CommandAnswer = {
+			token: Promise.resolve(undefined),
+			expires: Date.now() + COMMAND_TIMEOUT_MS + COMMAND_TOKEN_REUSE_MS,
+		};
+		pending.token = askCommand(owner, command).then(token => {
+			pending.expires = Date.now() + (token ? COMMAND_TOKEN_REUSE_MS : NO_TOKEN_REUSE_MS);
+			return token;
+		});
+		commandAnswers.set(key, pending);
+		answer = pending;
+	}
+	// A cancelled read stops waiting here; the lookup goes on for the reads that share it.
+	const token = await (signal
+		? Promise.race([answer.token, new Promise<never>((_, reject) => untilAborted(signal, reject))])
+		: answer.token);
+	return token ? { token, answer } : undefined;
+}
+
+/** Rejects `reject` with the caller's abort reason, without holding the process open. */
+function untilAborted(signal: AbortSignal, reject: (reason: unknown) => void): void {
+	if (signal.aborted) {
+		reject(signal.reason);
+		return;
+	}
+	signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+}
+
+/** Runs the command as a git credential helper's `get`; its stderr is never read. */
+async function askCommand(owner: string, command: readonly string[]): Promise<GithubToken | undefined> {
 	if (command.length === 0) return undefined;
 	try {
 		const child = Bun.spawn([...command, "get"], {
 			stdin: new Blob([`protocol=https\nhost=github.com\npath=${owner}\n\n`]),
 			stdout: "pipe",
 			stderr: "ignore",
+			// The launch directory, so a relative command cannot be a program of the project being read.
+			cwd: launchDirectory(),
 			env: { ...launchEnvironment(), GH_APP_TOKEN_MIN_LIFETIME: String((2 * COMMAND_TOKEN_REUSE_MS) / 1000) },
 			timeout: COMMAND_TIMEOUT_MS,
 		});
-		const [answer, exitCode] = await Promise.all([new Response(child.stdout).text(), child.exited]);
+		// A descendant that keeps the pipe open must not hold the read: the deadline covers both.
+		const deadline = Bun.sleep(COMMAND_TIMEOUT_MS).then(() => undefined);
+		const [answer, exitCode] = await Promise.all([
+			Promise.race([new Response(child.stdout).text(), deadline]),
+			Promise.race([child.exited, deadline]),
+		]);
+		if (answer === undefined || exitCode === undefined) {
+			child.kill();
+			logger.debug("GitHub credential command did not answer in time", { owner });
+			return undefined;
+		}
 		const value = exitCode === 0 ? /^password=(.+)$/m.exec(answer)?.[1]?.trim() : undefined;
 		if (!value) {
 			logger.debug("GitHub credential command gave no token", { owner, exitCode });
@@ -157,10 +251,16 @@ async function askCommand(owner: string): Promise<GithubToken | undefined> {
  * directory. The fields are those of a GitHub CLI call log. Holds no token and no query string. A
  * record that cannot be written is dropped.
  */
-function recordRead(url: string, owner: string, source: TokenSource, status: number | undefined): void {
+function recordRead(
+	url: string,
+	owner: string,
+	source: TokenSource,
+	status: number | undefined,
+	settings?: Settings,
+): void {
 	const env = launchEnvironment();
-	const settings = effectsSettings()?.grantAuthority();
-	const dir = env.OMP_GITHUB_CALL_LOG_DIR || (settings ? cfgFetchGithubCallLogDir.get(settings) : undefined);
+	const authority = (settings ?? effectsSettings())?.grantAuthority();
+	const dir = env.OMP_GITHUB_CALL_LOG_DIR || (authority ? cfgFetchGithubCallLogDir.get(authority) : undefined);
 	if (!dir || !path.isAbsolute(dir)) return;
 	const now = new Date();
 	const box = os
@@ -184,10 +284,15 @@ function recordRead(url: string, owner: string, source: TokenSource, status: num
 	};
 	try {
 		const day = path.join(dir, now.toISOString().slice(0, 10));
-		fs.mkdirSync(day, { recursive: true });
+		fs.mkdirSync(day, { recursive: true, mode: 0o700 });
 		// Without waiting, and only into a regular file: a FIFO with no reader must not hold the read.
-		const { O_WRONLY, O_APPEND, O_CREAT, O_NONBLOCK } = fs.constants;
-		const fd = fs.openSync(path.join(day, `${box}.jsonl`), O_WRONLY | O_APPEND | O_CREAT | O_NONBLOCK, 0o644);
+		// Never a symlink another user planted, and never a FIFO with no reader.
+		const { O_WRONLY, O_APPEND, O_CREAT, O_NONBLOCK, O_NOFOLLOW } = fs.constants;
+		const fd = fs.openSync(
+			path.join(day, `${box}.jsonl`),
+			O_WRONLY | O_APPEND | O_CREAT | O_NONBLOCK | O_NOFOLLOW,
+			0o600,
+		);
 		try {
 			if (fs.fstatSync(fd).isFile()) fs.writeSync(fd, `${JSON.stringify(record)}\n`);
 		} finally {
