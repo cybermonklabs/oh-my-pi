@@ -52,8 +52,7 @@ const USER_AGENTS = [
  * keyed on the agent all serve the page to the next user agent. On these statuses an
  * `X-RateLimit-Remaining` header, whatever its value, ends the rotation: no other user agent is
  * asked, also when the refusal's body breaks off. A 429 to the last agent, or to a caller's own,
- * is asked again once under the same agent after its bounded Retry-After wait; a second 429 is
- * returned.
+ * is asked again once under the same agent after its bounded Retry-After wait.
  */
 const BLOCKED_STATUSES = new Set([403, 429, 503, 999]);
 
