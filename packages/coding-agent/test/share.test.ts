@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, test, vi } from "bun:test";
 import * as path from "node:path";
 import type { AssistantMessage, TextContent, ToolCall, ToolResultMessage } from "@oh-my-pi/pi-ai";
 import { TempDir } from "@oh-my-pi/pi-utils";
@@ -775,6 +775,38 @@ describe("shareSession", () => {
 			const { entries } = await decodeUpload(result.url, uploads[0]!);
 			expect(entries[0]?.parentId).toBeNull();
 			expect(entries.map(entry => entry.id)).toEqual(sm.getEntries().map(entry => entry.id));
+		} finally {
+			server.stop(true);
+			await sm.close();
+		}
+	});
+
+	test("uploads nothing when another session replaces the shared one while its older entries are read", async () => {
+		using tempDir = TempDir.createSync("@omp-share-replaced-");
+		const { file } = await generateSession(tempDir.path(), 1300 * KiB, { lastBefore: 100 * KiB });
+		const other = tempDir.join("other.jsonl");
+		const data = sessionData([messageEntry("e1", null, "of the other session")], "e1", {
+			id: "other-session",
+			cwd: tempDir.path(),
+		});
+		await Bun.write(other, `${[data.header, ...data.entries].map(entry => JSON.stringify(entry)).join("\n")}\n`);
+		const sm = await SessionManager.open(file, tempDir.path(), new FileSessionStorage(), {
+			suppressBreadcrumb: true,
+		});
+		const { server, uploads, base } = shareServer();
+		const load = sm.loadHistory.bind(sm);
+		using _load = vi.spyOn(sm, "loadHistory").mockImplementation(async reason => {
+			const loading = load(reason);
+			await sm.setSessionFile(other);
+			await loading;
+		});
+		try {
+			expect(sm.isHistoryLoaded()).toBe(false);
+			await expect(shareSession(sm, { serverUrl: base })).rejects.toThrow(
+				"The session changed before it was shared.",
+			);
+			expect(sm.getSessionId()).toBe("other-session");
+			expect(uploads).toEqual([]);
 		} finally {
 			server.stop(true);
 			await sm.close();
