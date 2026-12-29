@@ -31,7 +31,7 @@ describe("collectPromotableAddedItemLines", () => {
 
 		const lines = collectPromotableAddedItemLines(diff);
 
-		expect(lines.get("packages/example/CHANGELOG.md")).toEqual(new Set([12, 33]));
+		expect(lines).toEqual(new Set([12, 33]));
 	});
 
 	it("lists items added with a release heading, whose section decides their promotion", () => {
@@ -53,7 +53,28 @@ describe("collectPromotableAddedItemLines", () => {
 		const lines = collectPromotableAddedItemLines(diff);
 
 		// Not by hunk: fixChangelogContent keeps them, as items of a release new since the baseline.
-		expect(lines.get("packages/example/CHANGELOG.md")).toEqual(new Set([7, 8]));
+		expect(lines).toEqual(new Set([7, 8]));
+	});
+
+	it("reads a changelog's additions whatever path its file header prints", () => {
+		for (const header of [
+			"+++ b/packages/example/CHANGELOG.md",
+			"+++ b/packages/new name/CHANGELOG.md\t",
+			'+++ "b/packages/\\303\\274ber/CHANGELOG.md"',
+		]) {
+			const diff = [
+				"diff --git a/packages/old/CHANGELOG.md b/packages/example/CHANGELOG.md",
+				"similarity index 96%",
+				"rename from packages/old/CHANGELOG.md",
+				"rename to packages/example/CHANGELOG.md",
+				"--- a/packages/old/CHANGELOG.md",
+				header,
+				"@@ -40,0 +41 @@",
+				"+- A note added after the tag.",
+			].join("\n");
+
+			expect(collectPromotableAddedItemLines(diff)).toEqual(new Set([41]));
+		}
 	});
 });
 
@@ -904,34 +925,51 @@ describe("runChangelogFixer release headings", () => {
 		});
 	}
 
-	it("reads the baseline through a rename git recognizes, promoting only the new note", async () => {
-		const oldPath = "packages/old-name/CHANGELOG.md";
-		const newPath = "packages/new-name/CHANGELOG.md";
-		const note = "- A note added after the release went out.";
-		const released = Array.from({ length: 30 }, (_, index) => `- Shipped fix number ${index}.`).join("\n");
-		const tagged = ["# Changelog", "", "## [Unreleased]", "", "## [1.0.0]", "", "### Fixed", "", released, ""].join(
-			"\n",
-		);
-		const repoRoot = await changelogRepo(oldPath, tagged);
-		const git = gitIn(repoRoot);
-		try {
-			await fs.mkdir(path.dirname(path.join(repoRoot, newPath)), { recursive: true });
-			await fs.rename(path.join(repoRoot, oldPath), path.join(repoRoot, newPath));
-			await Bun.write(path.join(repoRoot, newPath), tagged.replace(released, `${released}\n${note}`));
-			await git("add", "-A");
-			await git("commit", "-m", "rename the package and add a note");
-			expect(await (await git("diff", "--name-status", "-M", "v1.0.0")).text()).toMatch(/^R\d+\t/);
+	for (const [destination, newPath, header] of [
+		["a plain path", "packages/new-name/CHANGELOG.md", "+++ b/packages/new-name/CHANGELOG.md"],
+		["a path with a space", "packages/new name/CHANGELOG.md", "+++ b/packages/new name/CHANGELOG.md\t"],
+		["a non-ASCII path", "packages/über/CHANGELOG.md", '+++ "b/packages/\\303\\274ber/CHANGELOG.md"'],
+	] as const) {
+		it(`reads the baseline through a rename git recognizes to ${destination}, promoting only the new note`, async () => {
+			const oldPath = "packages/old-name/CHANGELOG.md";
+			const note = "- A note added after the release went out.";
+			const released = Array.from({ length: 30 }, (_, index) => `- Shipped fix number ${index}.`).join("\n");
+			const tagged = [
+				"# Changelog",
+				"",
+				"## [Unreleased]",
+				"",
+				"## [1.0.0]",
+				"",
+				"### Fixed",
+				"",
+				released,
+				"",
+			].join("\n");
+			const repoRoot = await changelogRepo(oldPath, tagged);
+			const git = gitIn(repoRoot);
+			try {
+				await fs.mkdir(path.dirname(path.join(repoRoot, newPath)), { recursive: true });
+				await fs.rename(path.join(repoRoot, oldPath), path.join(repoRoot, newPath));
+				await Bun.write(path.join(repoRoot, newPath), tagged.replace(released, `${released}\n${note}`));
+				await git("add", "-A");
+				await git("commit", "-m", "rename the package and add a note");
+				const renames = (await git("diff", "--name-status", "-M", "-z", "v1.0.0")).text().split("\0");
+				expect(renames.slice(1, 3)).toEqual([oldPath, newPath]);
+				const patch = (await git("diff", "-M", "--unified=0", "v1.0.0", "--", oldPath, newPath)).text();
+				expect(patch.split("\n")).toContain(header);
 
-			const result = await runChangelogFixer({ repoRoot });
+				const result = await runChangelogFixer({ repoRoot });
 
-			expect(result.changedFiles.map(file => file.promotedItems)).toEqual([1]);
-			const written = await Bun.file(path.join(repoRoot, newPath)).text();
-			expect(written.split("## [1.0.0]")[0]).toContain(note);
-			expect(written.split("## [1.0.0]")[1]).toContain("- Shipped fix number 29.");
-		} finally {
-			await fs.rm(repoRoot, { recursive: true, force: true });
-		}
-	});
+				expect(result.changedFiles.map(file => file.promotedItems)).toEqual([1]);
+				const written = await Bun.file(path.join(repoRoot, newPath)).text();
+				expect(written.split("## [1.0.0]")[0]).toContain(note);
+				expect(written.split("## [1.0.0]")[1]).toContain("- Shipped fix number 29.");
+			} finally {
+				await fs.rm(repoRoot, { recursive: true, force: true });
+			}
+		});
+	}
 
 	it("keeps every release of a changelog that is new, promoting nothing out of it", async () => {
 		const taggedPath = "packages/foo/CHANGELOG.md";

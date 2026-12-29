@@ -263,31 +263,41 @@ describe("the release formatter and /changelog read the same releases", () => {
 		}
 	});
 
-	test("a changelog git sees as renamed keeps the releases it was tagged with", async () => {
+	test("a changelog git sees as renamed keeps the releases it was tagged with, whatever its new path", async () => {
 		const taggedPath = "packages/old-name/CHANGELOG.md";
 		const note = "- A note added after the release went out.";
 		const released = Array.from({ length: 30 }, (_, index) => `- Shipped fix number ${index}.`).join("\n");
 		const tagged = ["# Changelog", "", "## [Unreleased]", "", "## [1.4.0]", "", "### Fixed", "", released, ""].join(
 			"\n",
 		);
-		await withChangelogRepo(
-			tagged,
-			async (repoRoot, file, git) => {
-				await fs.rm(path.join(repoRoot, taggedPath));
-				await Bun.write(file, tagged.replace(released, `${released}\n${note}`));
-				await git("add", "-A");
-				await git("commit", "-m", "rename the package and add a note");
-				expect((await git("diff", "--name-status", "-M", "v1.5.0")).text()).toMatch(/^R\d+\t/);
+		for (const [newPath, header] of [
+			[changelogPath, `+++ b/${changelogPath}`],
+			["packages/new name/CHANGELOG.md", "+++ b/packages/new name/CHANGELOG.md\t"],
+			["packages/über/CHANGELOG.md", '+++ "b/packages/\\303\\274ber/CHANGELOG.md"'],
+		]) {
+			await withChangelogRepo(
+				tagged,
+				async (repoRoot, _file, git) => {
+					const file = path.join(repoRoot, newPath);
+					await fs.rm(path.join(repoRoot, taggedPath));
+					await Bun.write(file, tagged.replace(released, `${released}\n${note}`));
+					await git("add", "-A");
+					await git("commit", "-m", "rename the package and add a note");
+					const renames = (await git("diff", "--name-status", "-M", "-z", "v1.5.0")).text().split("\0");
+					expect(renames.slice(1, 3)).toEqual([taggedPath, newPath]);
+					const patch = (await git("diff", "-M", "--unified=0", "v1.5.0", "--", taggedPath, newPath)).text();
+					expect(patch.split("\n")).toContain(header);
 
-				const result = await runChangelogFixer({ repoRoot });
+					const result = await runChangelogFixer({ repoRoot });
 
-				expect(result.changedFiles.map(changed => changed.promotedItems)).toEqual([1]);
-				const written = await Bun.file(file).text();
-				expect(written.split("## [1.4.0]")[0]).toContain(note);
-				expect(written.split("## [1.4.0]")[1]).toContain("- Shipped fix number 29.");
-			},
-			taggedPath,
-		);
+					expect(result.changedFiles.map(changed => changed.promotedItems)).toEqual([1]);
+					const written = await Bun.file(file).text();
+					expect(written.split("## [1.4.0]")[0]).toContain(note);
+					expect(written.split("## [1.4.0]")[1]).toContain("- Shipped fix number 29.");
+				},
+				taggedPath,
+			);
+		}
 	});
 
 	test("--recover drops an [Unreleased] note that a tagged release holds", async () => {

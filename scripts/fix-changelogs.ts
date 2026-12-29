@@ -51,23 +51,16 @@ export interface FixChangelogContentResult extends FixCounters {
 	content: string;
 }
 
-interface HunkRef {
-	path: string;
-	index: number;
-}
-
 interface AddedItemCandidate {
-	path: string;
 	lineNumber: number;
 	text: string;
-	hunk: HunkRef;
+	hunk: number;
 	pairedWithRemoval: boolean;
 }
 
 interface RemovedItemOccurrence {
-	path: string;
 	text: string;
-	hunk: HunkRef;
+	hunk: number;
 	pairedWithAddition: boolean;
 }
 
@@ -726,59 +719,34 @@ export function fixChangelogContent(
 	};
 }
 
-function hunkKey(hunk: HunkRef): string {
-	return `${hunk.path}\0${hunk.index}`;
-}
-
-function itemKey(pathName: string, text: string): string {
-	return `${pathName}\0${normalizeItemText(text)}`;
-}
-
 /**
- * The new-file line numbers, by changelog path, of list items `diffText` adds that are neither
- * moves (paired with the same item's removal) nor edits (paired with an unpaired removal in the same
- * hunk). Whether such an item is promoted depends on the section it sits under in the new file
- * ({@link fixChangelogContent}), not on what else its hunk adds.
+ * The new-file line numbers of the list items one changelog's diff adds that are neither moves
+ * (paired with the same item's removal) nor edits (paired with an unpaired removal in the same
+ * hunk). `diffText` is the diff of that one changelog ({@link changelogDiff}); everything before its
+ * first hunk is skipped unread, so the path Git prints in the file header (quoted, or followed by a
+ * tab) never decides whose additions these are. Whether such an item is promoted depends on the
+ * section it sits under in the new file ({@link fixChangelogContent}), not on what else its hunk adds.
  */
-export function collectPromotableAddedItemLines(diffText: string): Map<string, Set<number>> {
+export function collectPromotableAddedItemLines(diffText: string): Set<number> {
 	const candidates: AddedItemCandidate[] = [];
 	const removals: RemovedItemOccurrence[] = [];
-	let currentPath = "";
 	let newLine = 0;
-	let hunkIndex = -1;
+	let hunk = -1;
 	for (const rawLine of diffText.replace(/\r\n/g, "\n").split("\n")) {
-		if (rawLine.startsWith("+++ b/")) {
-			currentPath = rawLine.slice("+++ b/".length);
-			continue;
-		}
-
-		if (rawLine.startsWith("diff --git ")) {
-			currentPath = "";
-			hunkIndex = -1;
-			continue;
-		}
-
 		const hunkMatch = rawLine.match(/^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/);
 		if (hunkMatch) {
 			newLine = Number(hunkMatch[2]);
-			hunkIndex++;
+			hunk++;
 			continue;
 		}
 
-		if (!currentPath || hunkIndex < 0 || rawLine.length === 0) continue;
+		if (hunk < 0 || rawLine.length === 0) continue;
 
 		const marker = rawLine[0];
 		const text = rawLine.slice(1);
-		const hunk = { path: currentPath, index: hunkIndex };
 		if (marker === "+") {
 			if (isListItemLine(text)) {
-				candidates.push({
-					path: currentPath,
-					lineNumber: newLine,
-					text,
-					hunk,
-					pairedWithRemoval: false,
-				});
+				candidates.push({ lineNumber: newLine, text, hunk, pairedWithRemoval: false });
 			}
 			newLine++;
 			continue;
@@ -786,12 +754,7 @@ export function collectPromotableAddedItemLines(diffText: string): Map<string, S
 
 		if (marker === "-") {
 			if (isListItemLine(text)) {
-				removals.push({
-					path: currentPath,
-					text,
-					hunk,
-					pairedWithAddition: false,
-				});
+				removals.push({ text, hunk, pairedWithAddition: false });
 			}
 			continue;
 		}
@@ -803,7 +766,7 @@ export function collectPromotableAddedItemLines(diffText: string): Map<string, S
 
 	const removalsByItem = new Map<string, RemovedItemOccurrence[]>();
 	for (const removal of removals) {
-		const key = itemKey(removal.path, removal.text);
+		const key = normalizeItemText(removal.text);
 		const existing = removalsByItem.get(key);
 		if (existing) {
 			existing.push(removal);
@@ -813,7 +776,7 @@ export function collectPromotableAddedItemLines(diffText: string): Map<string, S
 	}
 
 	for (const candidate of candidates) {
-		const sameItemRemovals = removalsByItem.get(itemKey(candidate.path, candidate.text));
+		const sameItemRemovals = removalsByItem.get(normalizeItemText(candidate.text));
 		const matchingRemoval = sameItemRemovals?.find(removal => !removal.pairedWithAddition);
 		if (matchingRemoval) {
 			matchingRemoval.pairedWithAddition = true;
@@ -821,32 +784,24 @@ export function collectPromotableAddedItemLines(diffText: string): Map<string, S
 		}
 	}
 
-	const unpairedRemovalCountByHunk = new Map<string, number>();
+	const unpairedRemovalCountByHunk = new Map<number, number>();
 	for (const removal of removals) {
 		if (removal.pairedWithAddition) continue;
-		const key = hunkKey(removal.hunk);
-		unpairedRemovalCountByHunk.set(key, (unpairedRemovalCountByHunk.get(key) ?? 0) + 1);
+		unpairedRemovalCountByHunk.set(removal.hunk, (unpairedRemovalCountByHunk.get(removal.hunk) ?? 0) + 1);
 	}
 
-	const linesByPath = new Map<string, Set<number>>();
+	const lines = new Set<number>();
 	for (const candidate of candidates) {
-		const key = hunkKey(candidate.hunk);
 		if (candidate.pairedWithRemoval) continue;
-		const unpairedRemovalCount = unpairedRemovalCountByHunk.get(key) ?? 0;
+		const unpairedRemovalCount = unpairedRemovalCountByHunk.get(candidate.hunk) ?? 0;
 		if (unpairedRemovalCount > 0) {
-			unpairedRemovalCountByHunk.set(key, unpairedRemovalCount - 1);
+			unpairedRemovalCountByHunk.set(candidate.hunk, unpairedRemovalCount - 1);
 			continue;
 		}
-
-		const existing = linesByPath.get(candidate.path);
-		if (existing) {
-			existing.add(candidate.lineNumber);
-		} else {
-			linesByPath.set(candidate.path, new Set([candidate.lineNumber]));
-		}
+		lines.add(candidate.lineNumber);
 	}
 
-	return linesByPath;
+	return lines;
 }
 
 async function git(args: readonly string[], cwd: string): Promise<string> {
@@ -977,6 +932,8 @@ export async function changelogPaths(repoRoot: string): Promise<string[]> {
 
 /**
  * The changelogs Git sees as renamed since `since`, each current path with the path it had there.
+ * Read from `-z` output, whose paths Git never quotes, so a path with a space or a non-ASCII byte is
+ * the path on disk.
  */
 async function changelogRenames(repoRoot: string, since: string): Promise<Map<string, string>> {
 	const renamedFrom = new Map<string, string>();
@@ -996,16 +953,31 @@ async function changelogRenames(repoRoot: string, since: string): Promise<Map<st
 	return renamedFrom;
 }
 
-/** The diff since `since` of `paths`, with the earlier path of each one Git sees as renamed. */
+/**
+ * The diff since `since` of one changelog, with `renamedFromPath`, its path there, when Git sees it
+ * as renamed. Both are literal pathspecs, so the diff holds that one changelog and its hunks are its
+ * own whatever path Git prints in the file header.
+ */
 async function changelogDiff(
 	repoRoot: string,
 	since: string,
-	paths: readonly string[],
-	renamedFrom: ReadonlyMap<string, string>,
+	changelogPath: string,
+	renamedFromPath: string | undefined,
 ): Promise<string> {
-	if (paths.length === 0) return "";
-	const pathspecs = [...new Set([...paths, ...renamedFrom.values()])];
-	return git(["diff", "-M", "--unified=0", "--no-color", "--no-ext-diff", since, "--", ...pathspecs], repoRoot);
+	const pathspecs = [changelogPath, ...(renamedFromPath === undefined ? [] : [renamedFromPath])];
+	return git(
+		[
+			"diff",
+			"-M",
+			"--unified=0",
+			"--no-color",
+			"--no-ext-diff",
+			since,
+			"--",
+			...pathspecs.map(pathspec => `:(literal)${pathspec}`),
+		],
+		repoRoot,
+	);
 }
 
 /**
@@ -1028,9 +1000,6 @@ export async function runChangelogFixer(options: RunChangelogFixerOptions = {}):
 	const since = await resolveSince(repoRoot, options.since);
 	const paths = await changelogPaths(repoRoot);
 	const renamedFrom = options.recover ? new Map<string, string>() : await changelogRenames(repoRoot, since);
-	const addedItemLines = options.recover
-		? new Map<string, Set<number>>()
-		: collectPromotableAddedItemLines(await changelogDiff(repoRoot, since, paths, renamedFrom));
 	const historicalRecoveryByPath = options.recover
 		? await collectHistoricalReleaseRecovery(repoRoot, paths)
 		: new Map<string, HistoricalReleaseRecovery>();
@@ -1045,13 +1014,16 @@ export async function runChangelogFixer(options: RunChangelogFixerOptions = {}):
 			historicalRecovery === undefined
 				? currentContent
 				: rebuildReleasedSectionsFromHistory(currentContent, historicalRecovery.sectionsByTitle);
-		const promotable = addedItemLines.get(changelogPath);
+		const renamedFromPath = renamedFrom.get(changelogPath);
+		const promotable = options.recover
+			? new Set<number>()
+			: collectPromotableAddedItemLines(await changelogDiff(repoRoot, since, changelogPath, renamedFromPath));
 		const result = fixChangelogContent(
 			recoveredContent,
-			promotable ?? new Set<number>(),
+			promotable,
 			historicalRecovery?.itemKeys ?? new Set<string>(),
-			promotable
-				? await baselineReleaseIdentities(repoRoot, since, renamedFrom.get(changelogPath) ?? changelogPath)
+			promotable.size > 0
+				? await baselineReleaseIdentities(repoRoot, since, renamedFromPath ?? changelogPath)
 				: undefined,
 		);
 
