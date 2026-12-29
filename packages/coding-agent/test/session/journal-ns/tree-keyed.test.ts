@@ -4,7 +4,8 @@
  * against a seal, exact key spellings); the SQL mutation refusal at C1; and the Redis rows (the mutation commit's
  * predecessor and L1 checks, the pending intent a stopped script leaves, key declaration). SQLite and the fake Redis
  * (`test/helpers/fake-redis.ts`) always; PostgreSQL, MySQL and a Redis server where `OMP_TEST_SQL_POSTGRES_URL`,
- * `OMP_TEST_SQL_MYSQL_URL` and `OMP_TEST_REDIS_URL` name throwaway ones.
+ * `OMP_TEST_SQL_MYSQL_URL` and `OMP_TEST_REDIS_URL` name throwaway ones; the CROSSSLOT rows where
+ * `OMP_TEST_REDIS_CLUSTER_URL` names a throwaway Redis Cluster node that serves every slot.
  */
 import { describe, expect, it } from "bun:test";
 import { randomUUID } from "node:crypto";
@@ -35,6 +36,7 @@ import { admitted, begin, bound, owed, treeLedgerRows } from "../../helpers/jour
 import { LEASE_BACKENDS, type LeaseDb, openLeaseDb } from "../sql-session-lease-fixture";
 
 const REDIS_URL = process.env.OMP_TEST_REDIS_URL;
+const REDIS_CLUSTER_URL = process.env.OMP_TEST_REDIS_CLUSTER_URL;
 
 /** Two clients of one store, each with every key loaded; `first.remove()` releases both and the store's keys. */
 interface Clients {
@@ -78,8 +80,7 @@ interface RedisClients extends Clients {
 	another(): Promise<TreeFixture>;
 }
 
-async function redisClients(url: string | undefined): Promise<RedisClients> {
-	const prefix = `omp-test:tree:${randomUUID()}:`;
+async function redisClients(url: string | undefined, prefix = `omp-test:tree:${randomUUID()}:`): Promise<RedisClients> {
 	const fake = url === undefined ? createFakeRedis() : undefined;
 	const opened: RedisClient[] = [];
 	const connect = (): RedisSessionStorageClient => {
@@ -728,3 +729,58 @@ for (const { name, url, enabled } of REDIS_STORES) {
 		});
 	});
 }
+
+/** The hash slot of `key` on the cluster `raw` is a client of. */
+function slotOf(raw: RedisSessionStorageClient, key: string): Promise<unknown> {
+	return raw.send("CLUSTER", ["KEYSLOT", key]);
+}
+
+// Design I and the build plan's key declaration: on a cluster a store serves only a prefix whose keys share one hash
+// slot (a hash tag); a declaration the cluster refuses before running it (CROSSSLOT) answers unknown, nothing written.
+describe.skipIf(REDIS_CLUSTER_URL === undefined)("journal-ns Redis rows on Redis Cluster", () => {
+	it("a declaration the cluster refuses (an intent names a key in another slot) answers unknown, writes nothing", async () => {
+		const clients = await redisClients(REDIS_CLUSTER_URL, `omp-test:{tree:${randomUUID()}}:`);
+		const foreign = `omp-test:foreign:${randomUUID()}`;
+		try {
+			const { first, raw, prefix } = clients;
+			const rootKey = first.key("r.jsonl");
+			await begin(first, rootKey, await first.put(rootKey, header("r")));
+			const recordKey = `${prefix}tree:${rootKey}`;
+			const stored = await raw.get(recordKey);
+			// A pending intent that writes the record as it is and a key outside the store's hash tag.
+			const writes = [
+				{ op: "set", key: recordKey, value: stored },
+				{ op: "set", key: foreign, value: "x" },
+			];
+			await raw.send("HSET", [`${prefix}tree-intents`, "foreign", JSON.stringify(writes)]);
+			const scope = first.scopeOf(first.key("r", "c.jsonl")) as ManagedChild;
+			const admission = await admitProducer(scope, { producerId: "p1" });
+			expect(admission).toMatchObject({ kind: "unknown", reason: expect.stringContaining("CROSSSLOT") });
+			expect(await raw.get(foreign)).toBeNull();
+			expect(await raw.get(recordKey)).toBe(stored);
+			expect(Object.keys(await intentsOf(clients))).toEqual(["foreign"]);
+			expect(await slotOf(raw, foreign)).not.toEqual(await slotOf(raw, recordKey));
+		} finally {
+			await clients.raw.send("DEL", [foreign]);
+			await clients.first.remove();
+		}
+	});
+
+	it("a store whose prefix is hash-tagged commits a tree change: its keys share one slot", async () => {
+		const clients = await redisClients(REDIS_CLUSTER_URL, `omp-test:{tree:${randomUUID()}}:`);
+		try {
+			const { first, raw, prefix } = clients;
+			const rootKey = first.key("r.jsonl");
+			const next = freshRecord(rootKey, "inc-r");
+			const result = await adapterFor(first).commit({
+				operationId: "insert",
+				trees: [{ rootKey, expected: 0, next }],
+			});
+			expect(result).toBe("committed");
+			expect(await adapterFor(first).readTree(rootKey)).toMatchObject({ treeId: next.treeId });
+			expect(await slotOf(raw, `${prefix}tree-intents`)).toEqual(await slotOf(raw, `${prefix}tree:${rootKey}`));
+		} finally {
+			await clients.first.remove();
+		}
+	});
+});
