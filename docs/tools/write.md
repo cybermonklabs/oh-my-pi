@@ -178,10 +178,11 @@ content: ""
    - Rewrites entire archive files atomically through a temporary sibling and rename when writing an entry.
    - Explicitly creates parent directories for archive files; the plain-file backend also supports missing parents.
    - Mutates existing SQLite databases; never creates a new SQLite DB.
+   - Refuses unsafe byte writes to live SQLite files, including nonempty files with multiple hard links that cannot be read to check for SQLite data. A wrapped guard error carries the original `code` and checked `path`.
    - Resolves conflict markers in files for `conflict://...` writes.
    - Adds execute bits (`mode | 0o111`, `chmod a+x`) on plain-file writes whose final content starts with `#!` (not `#![`) when the filesystem supports chmod, before LSP diagnostics are collected.
 - Subprocesses / native bindings
-   - Uses Bun SQLite bindings via `bun:sqlite`.
+   - Uses Bun SQLite bindings through the guarded opener. On Linux it requires open-file-description locks before opening any connection, including an in-memory connection that could attach a database file later.
    - Uses the unified archive utilities in `packages/utils/src/ar`: tar serialization plus gzip/zstd framing for compressed tars, `node:zlib`-backed DEFLATE framing for ZIP, and an ASAR encoder.
    - May talk to configured LSP servers through `packages/coding-agent/src/lsp/index.ts`.
 - Session state

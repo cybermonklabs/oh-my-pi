@@ -42,6 +42,8 @@
 
 ### Changed
 
+- Use `@oh-my-pi/pi-utils/sqlite-database` for guarded Bun SQLite connections. The opener replaces `ensureSqliteLockShim`, requires lock protection on Linux, and reports guard refusals with a `code` and the checked `path`.
+- `assertNotHeldOpen` reports `unreadable-hard-link` when a nonempty file has multiple hard links and permissions prevent checking for SQLite data.
 - `spawn(cmd, { subreaper: true })` on Linux now starts the subreaper as the leader of its own process group and session, as `detached: true` does, and `subreaper` with `detached: false` is refused on every platform. The new session has no controlling terminal, so such a command cannot open `/dev/tty`, and terminal job control (Ctrl-C, Ctrl-Z) and a terminal hangup (SIGHUP) no longer reach it directly; stop it with `kill()`, `signal` or `timeout`
 
 ### Fixed

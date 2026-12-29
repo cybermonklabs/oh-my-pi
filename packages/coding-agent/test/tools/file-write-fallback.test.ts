@@ -12,6 +12,7 @@ import {
 	writeFileWithFallback,
 } from "@oh-my-pi/pi-coding-agent/tools/file-write-fallback";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { assertNotHeldOpen } from "@oh-my-pi/pi-utils/held-file";
 import { rejectionOf } from "../helpers/rejection";
 
 function fsError(code: string, message = `${code}: simulated`): NodeJS.ErrnoException {
@@ -221,17 +222,114 @@ describe.skipIf(!kernelModeBits)("against real kernel permissions", () => {
 		expect(spy).not.toHaveBeenCalled();
 	});
 
-	it("brokers an unlink but not a write when metadata is unavailable", async () => {
+	it("brokers a metadata-hidden unlink only after a privileged lock check, but not a write", async () => {
 		const dst = path.join(dir, "note.txt");
 		await Bun.write(dst, "original\n");
 		await lock(dir, 0);
-		const deleting = watchDelete();
 		const { spy: writing } = watchWrite();
 		await expect(writeFileWithFallback(dst, "payload")).rejects.toMatchObject(denial);
 		expect(writing).not.toHaveBeenCalled();
+		const unchecked = watchDelete();
+		await expect(deleteFileWithFallback(dst)).rejects.toMatchObject(denial);
+		expect(unchecked).not.toHaveBeenCalled();
+		const checkLocks = vi.fn(async (target: string) => {
+			await fs.chmod(dir, 0o700);
+			try {
+				if (!(await fs.lstat(target)).isFile()) return false;
+				assertNotHeldOpen(target);
+				return true;
+			} finally {
+				await fs.chmod(dir, 0);
+			}
+		});
+		const deleting = vi.fn<BoundFileDeleteFallbackHandler>(async req => {
+			expect(checkLocks).toHaveBeenCalledWith(dst);
+			await fs.chmod(dir, 0o700);
+			await fs.unlink(req.dst);
+			return true;
+		});
+		disposers.push(addFileDeleteFallback(deleting, checkLocks));
 		await deleteFileWithFallback(dst);
 		expect(deleting.mock.calls).toEqual([[expect.objectContaining({ dst, confirmedFile: false })]]);
+		expect(unchecked).not.toHaveBeenCalled();
+		await expect(fs.lstat(dst)).rejects.toMatchObject({ code: "ENOENT" });
 	});
+
+	it.skipIf(process.platform !== "linux")("reports a broker's lock refusal without writing", async () => {
+		const dst = path.join(dir, "held.txt");
+		await Bun.write(dst, "original");
+		await fs.chmod(dst, 0);
+		lockedDirs.push(dst);
+		const writer = vi.fn<BoundFileWriteFallbackHandler>();
+		const checkLocks = vi.fn(async () => false);
+		disposers.push(addFileWriteFallback(writer, checkLocks));
+		await expect(writeFileWithFallback(dst, "updated")).rejects.toMatchObject({
+			name: "HeldFileBusyError",
+			code: "EBUSY",
+			path: dst,
+		});
+		expect(checkLocks).toHaveBeenCalledWith(dst);
+		expect(writer).not.toHaveBeenCalled();
+		await fs.chmod(dst, 0o600);
+		expect(await Bun.file(dst).text()).toBe("original");
+	});
+
+	it.each(["write", "delete"] as const)(
+		"does not %s with a broker disposed during its lock check",
+		async operation => {
+			if (operation === "write" && process.platform !== "linux") return;
+			const dst = path.join(dir, "note.txt");
+			await Bun.write(dst, "original");
+			const write = operation === "write";
+			if (write) await fs.chmod(dst, 0);
+			else await lock(dir, 0);
+			const checked = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			const checkLocks = async (target: string) => {
+				const hidden = write ? dst : dir;
+				await fs.chmod(hidden, 0o700);
+				try {
+					assertNotHeldOpen(target);
+				} finally {
+					await fs.chmod(hidden, 0);
+				}
+				checked.resolve();
+				await release.promise;
+				return true;
+			};
+			const dispose =
+				operation === "write"
+					? addFileWriteFallback(async req => {
+							await fs.chmod(req.dst, 0o600);
+							await Bun.write(req.dst, req.content);
+							return true;
+						}, checkLocks)
+					: addFileDeleteFallback(async req => {
+							await fs.chmod(dir, 0o700);
+							await fs.unlink(req.dst);
+							return true;
+						}, checkLocks);
+			disposers.push(dispose);
+			const change = operation === "write" ? writeFileWithFallback(dst, "changed") : deleteFileWithFallback(dst);
+			const failure = change.then(
+				() => null,
+				(error: unknown) => error,
+			);
+			const reachedCheck = await Promise.race([checked.promise.then(() => true), failure.then(() => false)]);
+			dispose();
+			release.resolve();
+			const result = await failure;
+			await fs.chmod(dir, 0o700);
+			if (write) await fs.chmod(dst, 0o600);
+			expect(reachedCheck).toBe(true);
+			expect(
+				await Bun.file(dst)
+					.text()
+					.catch(() => null),
+			).toBe("original");
+			expect(result).toMatchObject(denial);
+		},
+	);
 
 	it.each([false, true])("brokers a confirmed file unlink (via BunFile: %s)", async viaHandle => {
 		const dst = path.join(dir, "note.txt");

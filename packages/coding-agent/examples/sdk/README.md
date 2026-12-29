@@ -27,6 +27,8 @@ cd packages/coding-agent
 bun examples/sdk/01-minimal.ts
 ```
 
+When your host opens a SQLite session store with `Bun.SQL`, call `requireSqliteLocksForDsn(dsn)` from `@oh-my-pi/pi-utils/sqlite-database` before constructing the first SQLite client. If the host already opened the same database without the guard, close those connections before opening the store. PostgreSQL and MySQL connections need no lock setup.
+
 ## Quick Reference
 
 ```typescript
