@@ -28,7 +28,11 @@ const ARTICLE = `<html><head><title>Filing</title></head><body><main><h1>Quarter
 describe("read URL refused for one user agent", () => {
 	const servers: Bun.Server<undefined>[] = [];
 	const listeners: Bun.TCPSocketListener<{ request: string }>[] = [];
+	const realFetch = globalThis.fetch;
+
 	afterEach(() => {
+		// A read that never settles would leave its wrapper in place for every later test.
+		globalThis.fetch = realFetch;
 		vi.restoreAllMocks(); // A test that times out leaves its spy installed otherwise.
 		for (const server of servers) server.stop(true);
 		servers.length = 0;
@@ -240,6 +244,18 @@ describe("read URL refused for one user agent", () => {
 	const article = () => new Response(ARTICLE, { headers: { "content-type": "text/html" } });
 	/** A local read that waits for nothing returns well inside this; a wait of 1 s does not. */
 	const RETURN_DEADLINE_MS = 500;
+	/**
+	 * A read that never settles would hold the file past Bun's timeout, with afterEach never run and
+	 * the fixture's server and fetch left in place. Every cancellation case is bounded here instead.
+	 */
+	function within<T>(work: Promise<T>, ms = 5_000): Promise<T> {
+		return Promise.race([
+			work,
+			Bun.sleep(ms).then<never>(() => {
+				throw new Error(`no answer within ${ms} ms`);
+			}),
+		]);
+	}
 	const counter = { "x-ratelimit-remaining": "0" };
 	const apiRefusal = (status: number, headers: Record<string, string>) => () =>
 		new Response('{"message":"API rate limit exceeded"}', {
@@ -769,6 +785,20 @@ describe("read URL refused for one user agent", () => {
 		expect(agents).toEqual(["curl/8.0"]);
 	});
 
+	it("gives a rate-limited refusal that states no media type an empty one", async () => {
+		const { url, agents } = serveRaw(() => ({
+			head: "HTTP/1.1 403 Forbidden\r\nX-RateLimit-Remaining: 0",
+			body: "Forbidden",
+		}));
+
+		const result = await loadPage(url);
+
+		expect(result.status).toBe(403);
+		expect(result.contentType).toBe("");
+		expect(result.content).toBe("Forbidden");
+		expect(agents).toEqual(["curl/8.0"]);
+	});
+
 	it("normalizes the media type of a bodyless rate-limited refusal", async () => {
 		const { url, agents } = serveAgents(
 			() =>
@@ -823,6 +853,39 @@ describe("read URL refused for one user agent", () => {
 		},
 	);
 
+	it("returns curl's saved 200 challenge whole when a counted refusal follows it", async () => {
+		const { url, agents } = serveAgents(agent =>
+			agent.startsWith("curl/") ? jsChallenge() : apiRefusal(429, counter)(),
+		);
+
+		const result = await loadPage(url);
+
+		// The saved challenge is the whole answer the caller gets: body, media type and truncation.
+		expect(result.status).toBe(200);
+		expect(result.blockedBy).toBe("JavaScript challenge");
+		expect(result.content).toContain("js_challenge");
+		expect(result.contentType).toBe("text/html");
+		expect(result.truncated).toBe(false);
+		expect(result.error).toBeUndefined();
+		expect(agents).toHaveLength(2);
+	});
+
+	it("returns curl's saved 200 challenge with its own truncation when a counted refusal follows it", async () => {
+		const long = `<html><body><input name="js_challenge"/>${"x".repeat(4_000)}</body></html>`;
+		const { url, agents } = serveAgents(agent =>
+			agent.startsWith("curl/")
+				? new Response(long, { headers: { "content-type": "text/html" } })
+				: apiRefusal(429, counter)(),
+		);
+
+		const result = await loadPage(url, { maxBytes: 100 });
+
+		expect(result.blockedBy).toBe("JavaScript challenge");
+		expect(result.truncated).toBe(true);
+		expect(result.content.length).toBeLessThan(long.length);
+		expect(agents).toHaveLength(2);
+	});
+
 	it("returns curl's whole saved wall when the counted refusal has no body", async () => {
 		const { url, agents } = serveAgents((agent, request) => {
 			if (agent.startsWith("curl/")) {
@@ -838,6 +901,9 @@ describe("read URL refused for one user agent", () => {
 		expect(result.status).toBe(403);
 		expect(result.blockedBy).toBe("Cloudflare");
 		expect(result.finalUrl).toBe(url.replace("/repos/owner/repo", "/wall"));
+		// Curl's own wall, not the counted refusal's: its media type, and no read error of its own.
+		expect(result.contentType).toBe("text/html");
+		expect(result.error).toBeUndefined();
 		expect(agents).toHaveLength(3);
 	});
 
@@ -907,7 +973,7 @@ describe("read URL refused for one user agent", () => {
 			);
 
 		await expect(
-			observingFetch(cancelAtBody, () => loadPage(url, { signal: controller.signal })),
+			within(observingFetch(cancelAtBody, () => loadPage(url, { signal: controller.signal }))),
 		).rejects.toBeInstanceOf(ToolAbortError);
 		expect(agents).toHaveLength(1);
 	});
@@ -999,20 +1065,27 @@ describe("read URL refused for one user agent", () => {
 		expect(agents[3]).toBe(agents[2]);
 	});
 
-	it("returns curl's wall when the second user agent's 429 with a counter follows it", async () => {
-		const { url, agents } = serveAgents(agent =>
-			agent.startsWith("curl/")
+	it("returns curl's whole wall when the second user agent's 429 with a counter follows it, with no wait", async () => {
+		let answered = 0;
+		const { url, agents } = serveAgents(agent => {
+			answered = performance.now();
+			return agent.startsWith("curl/")
 				? cloudflareChallenge()
-				: new Response("Too Many Requests", { status: 429, headers: { "retry-after": "0", ...counter } }),
-		);
+				: new Response("Too Many Requests", { status: 429, headers: { "retry-after": "0", ...counter } });
+		});
+		const wait = vi.spyOn(scheduler, "wait");
 
 		const result = await loadPage(url);
 
 		expect(result.ok).toBe(false);
 		expect(result.status).toBe(403);
 		expect(result.blockedBy).toBe("Cloudflare");
+		expect(result.contentType).toBe("text/html");
+		expect(result.error).toBeUndefined();
 		expect(agents).toHaveLength(2);
 		expect(agents[1]).toContain("TextBot");
+		expect(wait).not.toHaveBeenCalled();
+		expect(performance.now() - answered).toBeLessThan(RETURN_DEADLINE_MS);
 	});
 
 	it("returns a rate-limited 429 to the second user agent without asking again, and with no wait", async () => {
@@ -1029,6 +1102,8 @@ describe("read URL refused for one user agent", () => {
 		const result = await loadPage(url);
 
 		expect(result.status).toBe(429);
+		expect(result.content).toBe("Too Many Requests");
+		expect(result.contentType).toBe("text/plain");
 		expect(agents).toHaveLength(2);
 		expect(agents[1]).toContain("TextBot");
 		expect(wait).not.toHaveBeenCalled();
