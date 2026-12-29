@@ -840,21 +840,27 @@ describe("the cleanup after a cancelled checkout request", () => {
 			| "retried"
 			| "refused-and-retried"
 			| "unanswered-and-retried"
-			| "unanswered-before-retry",
+			| "unanswered-before-retry"
+			| "waiter-while-held",
 	): Promise<void> {
 		/** The daemon refuses the first request: the name it was given is an older run's checkout. */
 		const refuses = mode === "refused" || mode === "refused-and-retried";
 		/** The first request's connection breaks before any answer, so what it made stays unknown. */
 		const afterSettlement = mode === "unanswered-before-retry";
-		const unanswered = mode === "unanswered-and-retried" || afterSettlement;
+		/** A second run of the same agent id waits while the retry's own request is held at the daemon. */
+		const heldRetry = mode === "waiter-while-held";
+		const unanswered = mode === "unanswered-and-retried" || afterSettlement || heldRetry;
 		/** A retry of the same agent id opens while the first request is still held at the daemon. */
-		const retries = mode === "retried" || mode === "refused-and-retried" || unanswered;
+		const retries = (mode === "retried" || mode === "refused-and-retried" || unanswered) && !heldRetry;
 		using tmp = TempDir.createSync("@omp-ovnfs-late-reply-");
 		const root = tmp.path();
 		const socketPath = path.join(root, "admin.sock");
 		const agentId = "LateReply";
 		const first = Promise.withResolvers<string>();
 		const answerFirst = Promise.withResolvers<void>();
+		/** The retry's request, held at the daemon while another run of the same id waits for it. */
+		const second = Promise.withResolvers<string>();
+		const answerSecond = Promise.withResolvers<void>();
 		const sockets = new Set<net.Socket>();
 		/** Checkouts the daemon has made and nothing has removed. */
 		const made = new Set<string>();
@@ -899,6 +905,9 @@ describe("the cleanup after a cancelled checkout request", () => {
 							first.resolve(name);
 							// Held until the row lets it go: the daemon reads the cancel too late.
 							void answerFirst.promise.then(answer);
+						} else if (heldRetry && attempt === 2) {
+							second.resolve(name);
+							void answerSecond.promise.then(answer);
 						} else {
 							answer();
 						}
@@ -1005,6 +1014,27 @@ describe("the cleanup after a cancelled checkout request", () => {
 				expect(events.filter(event => event.startsWith("rm"))).toEqual([]);
 				opening = open(root, agentId);
 			}
+			/** How the run that waited for the retry's own request ended. */
+			let waiter: string | undefined;
+			if (heldRetry) {
+				// The first request ended with no answer, so its record is out of the slot. The retry takes the
+				// slot and its own request waits at the daemon, which is when a second run of this id asks for it.
+				await whenLateCleanupSettled();
+				opening = open(root, agentId);
+				await second.promise;
+				const waiting = open(root, agentId).then(
+					workspace => {
+						void workspace.cleanup().catch(() => {});
+						return "opened";
+					},
+					(err: unknown) => (err instanceof Error ? err.message : String(err)),
+				);
+				// Round trips to the daemon, so the waiting run has read the slot's record and waits for the
+				// request that wrote it before the daemon answers that request.
+				for (let turn = 0; turn < 3; turn++) await client.callSocket(socketPath, "ping", {});
+				answerSecond.resolve();
+				waiter = await waiting;
+			}
 			if (opening) {
 				retry = await opening;
 				fresh = path.basename(retry.dir);
@@ -1023,6 +1053,22 @@ describe("the cleanup after a cancelled checkout request", () => {
 				expect({ left: [...made], record: (await readRecord())?.checkout }).toEqual({
 					left: [fresh!],
 					record: fresh,
+				});
+			} else if (heldRetry) {
+				// The retry's own request wrote the record in the slot. The run that waited for that request may
+				// not move its record: the retry has the workspace it made, and the waiting run is told so.
+				expect({
+					left: [...made],
+					record: (await readRecord())?.checkout,
+					kept: await keptCheckouts(),
+					removals: events.filter(event => event.startsWith("rm")),
+					waiter,
+				}).toEqual({
+					left: [fresh!],
+					record: fresh,
+					kept: [old],
+					removals: [],
+					waiter: expect.stringContaining(`belongs to the run of agent id ${JSON.stringify(agentId)}`),
 				});
 			} else if (unanswered) {
 				// The request ended with no answer, so what it made is unknown: its record keeps the name for
@@ -1046,6 +1092,7 @@ describe("the cleanup after a cancelled checkout request", () => {
 			}
 		} finally {
 			answerFirst.resolve();
+			answerSecond.resolve();
 			await retry?.cleanup().catch(() => {});
 			vi.restoreAllMocks();
 			setWorktreesDir(undefined);
@@ -1072,6 +1119,11 @@ describe("the cleanup after a cancelled checkout request", () => {
 	it(
 		"leaves an older checkout alone when the same-ID retry starts after the unknown outcome settles",
 		() => check("unanswered-before-retry"),
+		20_000,
+	);
+	it(
+		"leaves the retry's record for the retry when a second run of that id waited for its request",
+		() => check("waiter-while-held"),
 		20_000,
 	);
 });
