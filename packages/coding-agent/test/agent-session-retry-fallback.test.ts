@@ -10262,22 +10262,80 @@ describe("AgentSession retry fallback", () => {
 			const providers = { anthropic: { baseUrl: gateway, ["api" + "Key"]: "gateway-key" } };
 			await Bun.write(configPath, JSON.stringify({ providers }));
 			let contextLength = 150_000;
-			const fetch: FetchImpl = async input =>
-				String(input).startsWith(gateway)
-					? Response.json({ data: [{ id: "claude-sonnet-4-5", max_input_tokens: contextLength }] })
-					: new Response("", { status: 404 });
+			let fetches = 0;
+			const fetch: FetchImpl = async input => {
+				if (!String(input).startsWith(gateway)) return new Response("", { status: 404 });
+				fetches++;
+				return Response.json({ data: [{ id: "claude-sonnet-4-5", max_input_tokens: contextLength }] });
+			};
+			// Each wait for model_changed ends after at most WAIT_TURNS real file writes, not at a timer: fake time
+			// moves only when the row advances it, and a real deadline would fail the row on a slow host. A wake-up
+			// the refresh loses then fails the row in seconds with the state it stopped in, not at the test timeout
+			// (run 20261229T014815Z-f0440def-70c4 waited 900 s in the first wait and left no state).
+			const WAIT_TURNS = 5000;
+			const turnFile = path.join(dir.path(), "turn");
 			vi.useFakeTimers();
 			try {
 				const registry = new ModelRegistry(authStorage, configPath, { fetch });
 				await registry.refreshProvider("anthropic", "online");
 				const active = startSession(registry, registry.find("anthropic", "claude-sonnet-4-5"));
+				const events: string[] = [];
+				active.subscribe(event => {
+					events.push(event.type);
+				});
+				let landed = 0;
+				registry.onDiscoveryLanded(() => {
+					landed++;
+				});
 				expect(active.model?.contextWindow).toBe(150_000);
 
 				// Every refresh, not only the first one the session waits for at startup.
-				for (const next of [120_000, 100_000]) {
+				for (const [refresh, next] of [120_000, 100_000].entries()) {
 					contextLength = next;
+					const before = {
+						fetches,
+						landed,
+						timers: vi.getTimerCount(),
+						pending: registry.isBackgroundRefreshPending(),
+					};
 					vi.advanceTimersByTime(PERIOD);
-					await nextModelChanged(active);
+					const afterAdvance = { timers: vi.getTimerCount(), pending: registry.isBackgroundRefreshPending() };
+					let changed = false;
+					void nextModelChanged(active).then(() => {
+						changed = true;
+					});
+					const waitTurns = async (limit: number): Promise<number> => {
+						let turns = 0;
+						for (; turns < limit && !changed; turns++) await Bun.write(turnFile, "x");
+						return turns;
+					};
+					const turns = await waitTurns(WAIT_TURNS);
+					if (!changed) {
+						const since = () => ({
+							changed,
+							fetches: fetches - before.fetches,
+							landed: landed - before.landed,
+							contextWindow: active.model?.contextWindow,
+						});
+						const state = {
+							refresh,
+							before,
+							afterAdvance,
+							turns,
+							...since(),
+							timers: vi.getTimerCount(),
+							pending: registry.isBackgroundRefreshPending(),
+							events: [...events],
+						};
+						// Does a timer armed after the advance hold the wake-up? One more millisecond, then one more period.
+						vi.advanceTimersByTime(1);
+						await waitTurns(1000);
+						const after1ms = since();
+						if (!changed) vi.advanceTimersByTime(PERIOD);
+						await waitTurns(1000);
+						const afterPeriod = since();
+						throw new Error(`STALL ${JSON.stringify({ ...state, after1ms, afterPeriod })}`);
+					}
 					expect(active.model?.contextWindow).toBe(next);
 				}
 			} finally {
