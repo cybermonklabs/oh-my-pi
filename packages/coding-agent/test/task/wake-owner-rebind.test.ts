@@ -563,49 +563,69 @@ it.each([
 	{ kind: "local", holdsAsk: false },
 	{ kind: "remote", holdsAsk: true },
 	{ kind: "remote", holdsAsk: false },
-] as const)("a lost-report notice is actionable after a leaf move ($kind, holds ask: $holdsAsk)", async ({ kind, holdsAsk }) => {
-	const { manager, end } = await jobManager(kind);
-	const ownerId = "MovedOwner";
-	const lostAsk = "asking-entry-left-by-owner";
-	const payload = "WAKE-R18-REMOTE-LEAF-RESULT";
-	const registry = AgentRegistry.global();
-	const { live } = rows.session({ model: rows.sol, answer: () => ({ content: ["ok"] }) });
-	vi.spyOn(live, "holdsEntry").mockImplementation(entry => entry !== lostAsk || holdsAsk);
-	registry.register({ id: ownerId, kind: "main", displayName: ownerId, status: "idle", session: live });
-	const told = Promise.withResolvers<string>();
-	vi.spyOn(live, "deliverIrcMessage").mockImplementation(async message => {
-		if (message.body.includes("was lost before it was read")) told.resolve(message.body);
-		return "injected";
-	});
-	try {
-		// An unbound delivery dead-letters without starting an automatic report. The report's stored ask still
-		// goes through both the manager's wire serialization and the caller's local leaf check.
-		const jobId = manager.publishCompleted("task", "lost report", { text: payload }, {
-			id: "lost-remote-ask", ownerId, agentId: "Child", ownerConversation: { instanceId: live.instanceId, entryId: lostAsk },
+] as const)(
+	"a lost-report notice is actionable after a leaf move ($kind, holds ask: $holdsAsk)",
+	async ({ kind, holdsAsk }) => {
+		const { manager, end } = await jobManager(kind);
+		const ownerId = "MovedOwner";
+		const lostAsk = "asking-entry-left-by-owner";
+		const payload = "WAKE-R18-REMOTE-LEAF-RESULT";
+		const registry = AgentRegistry.global();
+		const { live } = rows.session({ model: rows.sol, answer: () => ({ content: ["ok"] }) });
+		vi.spyOn(live, "holdsEntry").mockImplementation(entry => entry !== lostAsk || holdsAsk);
+		registry.register({ id: ownerId, kind: "main", displayName: ownerId, status: "idle", session: live });
+		const told = Promise.withResolvers<string>();
+		vi.spyOn(live, "deliverIrcMessage").mockImplementation(async message => {
+			if (message.body.includes("was lost before it was read")) told.resolve(message.body);
+			return "injected";
 		});
-		const job = manager.getJob(jobId)!;
-		const ref = { id: jobId, registration: job.registration };
-		expect(job.ownerConversation?.entryId).toBe(lostAsk);
-		const claim = manager.claimResult(ref, { route: "report", instanceId: undefined, holdsEntry: undefined });
-		if (!claim.won) throw new Error(`could not start report: ${claim.reason}`);
-		claim.settle(false);
-		expect(await withTimeout(told.promise, 5_000, "the manager did not send the loss notice")).toContain(`Job ${jobId} keeps its result`);
-		expect(manager.resultClaimHolder(jobId, job.registration)).toBeUndefined();
-		const tool = new WaitTool({
-			cwd: rows.dir, hasUI: false, taskDepth: 0, settings: Settings.isolated({ "launch.enabled": false }),
-			getAgentId: () => ownerId, getAgentSession: () => live, getSessionFile: () => null,
-			asyncJobManager: manager, agentRegistry: registry,
-		} as unknown as ToolSession);
-		const viewer = { instanceId: live.instanceId, holdsEntry: live.holdsEntry.bind(live) };
-		const result = await tool.execute("wake-r18-leaf", {});
-		const text = result.content.map(item => item.type === "text" ? item.text : "").join("\n");
-		const open = manager.resultIsOpenTo(ref, viewer);
-		console.log(`wake leaf ${kind}, holds asking entry ${holdsAsk}, can read ${open}:`, text);
-		expect(text).toContain(payload);
-	} finally {
-		await end();
-	}
-}, 30_000);
+		try {
+			// An unbound delivery dead-letters without starting an automatic report. The report's stored ask still
+			// goes through both the manager's wire serialization and the caller's local leaf check.
+			const jobId = manager.publishCompleted(
+				"task",
+				"lost report",
+				{ text: payload },
+				{
+					id: "lost-remote-ask",
+					ownerId,
+					agentId: "Child",
+					ownerConversation: { instanceId: live.instanceId, entryId: lostAsk },
+				},
+			);
+			const job = manager.getJob(jobId)!;
+			const ref = { id: jobId, registration: job.registration };
+			expect(job.ownerConversation?.entryId).toBe(lostAsk);
+			const claim = manager.claimResult(ref, { route: "report", instanceId: undefined, holdsEntry: undefined });
+			if (!claim.won) throw new Error(`could not start report: ${claim.reason}`);
+			claim.settle(false);
+			expect(await withTimeout(told.promise, 5_000, "the manager did not send the loss notice")).toContain(
+				`Job ${jobId} keeps its result`,
+			);
+			expect(manager.resultClaimHolder(jobId, job.registration)).toBeUndefined();
+			const tool = new WaitTool({
+				cwd: rows.dir,
+				hasUI: false,
+				taskDepth: 0,
+				settings: Settings.isolated({ "launch.enabled": false }),
+				getAgentId: () => ownerId,
+				getAgentSession: () => live,
+				getSessionFile: () => null,
+				asyncJobManager: manager,
+				agentRegistry: registry,
+			} as unknown as ToolSession);
+			const viewer = { instanceId: live.instanceId, holdsEntry: live.holdsEntry.bind(live) };
+			const result = await tool.execute("wake-r18-leaf", {});
+			const text = result.content.map(item => (item.type === "text" ? item.text : "")).join("\n");
+			const open = manager.resultIsOpenTo(ref, viewer);
+			console.log(`wake leaf ${kind}, holds asking entry ${holdsAsk}, can read ${open}:`, text);
+			expect(text).toContain(payload);
+		} finally {
+			await end();
+		}
+	},
+	30_000,
+);
 
 // A job id is free again once its row is gone, and a later job takes it. The asking entry that authorizes a read
 // belongs to the registration whose result it is: the branch that still holds the older job's ask reads the older
@@ -615,52 +635,119 @@ it.each([
 	{ kind: "local", branch: "later" },
 	{ kind: "remote", branch: "older" },
 	{ kind: "remote", branch: "later" },
-] as const)("a reused job id moves no read authorization ($kind, branch holds the $branch ask)", async ({ kind, branch }) => {
-	const { manager, end } = await jobManager(kind);
-	const ownerId = "ReusedIdOwner";
-	const olderAsk = "ask-of-the-older-job";
-	const laterAsk = "ask-of-the-later-job";
-	const payload = "WAKE-R20-OLDER-REUSED-RESULT";
-	const registry = AgentRegistry.global();
-	const { live } = rows.session({ model: rows.sol, answer: () => ({ content: ["ok"] }) });
-	const holds = branch === "older" ? olderAsk : laterAsk;
-	vi.spyOn(live, "holdsEntry").mockImplementation(entry => entry === holds);
-	registry.register({ id: ownerId, kind: "main", displayName: ownerId, status: "idle", session: live });
-	// The owner admits nothing, so its mailbox keeps the older report and that report holds the older result.
-	vi.spyOn(live, "deliverIrcMessage").mockRejectedValue(new Error("the owner admits nothing"));
-	const kept = Promise.withResolvers<void>();
-	const bus = IrcBus.global();
-	const send = bus.send.bind(bus);
-	vi.spyOn(bus, "send").mockImplementation(async (...args) => {
-		const receipt = await send(...args);
-		if (args[0].body.includes(payload) && receipt.kept) kept.resolve();
-		return receipt;
-	});
-	try {
-		const olderId = manager.publishCompleted("task", "older result", { text: payload }, {
-			id: "reused-row", ownerId, agentId: "OlderChild", ownerInstanceId: live.instanceId,
-			ownerConversation: { instanceId: live.instanceId, entryId: olderAsk },
+] as const)(
+	"a reused job id moves no read authorization ($kind, branch holds the $branch ask)",
+	async ({ kind, branch }) => {
+		const { manager, end } = await jobManager(kind);
+		const ownerId = "ReusedIdOwner";
+		const olderAsk = "ask-of-the-older-job";
+		const laterAsk = "ask-of-the-later-job";
+		const payload = "WAKE-R20-OLDER-REUSED-RESULT";
+		const registry = AgentRegistry.global();
+		const { live } = rows.session({ model: rows.sol, answer: () => ({ content: ["ok"] }) });
+		const holds = branch === "older" ? olderAsk : laterAsk;
+		vi.spyOn(live, "holdsEntry").mockImplementation(entry => entry === holds);
+		registry.register({ id: ownerId, kind: "main", displayName: ownerId, status: "idle", session: live });
+		// The owner admits nothing, so its mailbox keeps the older report and that report holds the older result.
+		vi.spyOn(live, "deliverIrcMessage").mockRejectedValue(new Error("the owner admits nothing"));
+		const kept = Promise.withResolvers<void>();
+		const bus = IrcBus.global();
+		const send = bus.send.bind(bus);
+		vi.spyOn(bus, "send").mockImplementation(async (...args) => {
+			const receipt = await send(...args);
+			if (args[0].body.includes(payload) && receipt.kept) kept.resolve();
+			return receipt;
 		});
-		const olderJob = manager.getJob(olderId)!;
-		const olderRef = { id: olderId, registration: olderJob.registration };
-		await withTimeout(kept.promise, 5_000, "the older report never entered the mailbox");
-		// The older row goes while its report still holds its result, which frees the id for a later job.
-		expect(manager.evictCompletedJobs({ ownerId })).toBe(1);
-		expect(manager.getJob(olderId)).toBeUndefined();
-		const laterId = manager.publishCompleted("task", "later result", { text: "WAKE-R20-LATER-RESULT" }, {
-			id: olderId, ownerId, agentId: "LaterChild", ownerInstanceId: live.instanceId,
-			ownerConversation: { instanceId: live.instanceId, entryId: laterAsk },
-		});
-		expect(laterId).toBe(olderId);
-		expect(manager.getJob(laterId)?.registration).not.toBe(olderRef.registration);
-		const viewer = { instanceId: live.instanceId, holdsEntry: live.holdsEntry.bind(live) };
-		const open = manager.resultIsOpenTo(olderRef, viewer);
-		const seen = manager.inspectResult(olderRef, viewer);
-		console.log(`reused id on the ${kind} manager, branch holds the ${branch} ask, can read ${open}`);
-		expect({ open, result: seen.visible ? seen.payload.text : seen.reason }).toEqual(
-			branch === "older" ? { open: true, result: payload } : { open: false, result: "left" },
-		);
-	} finally {
-		await end();
-	}
-}, 30_000);
+		try {
+			const olderId = manager.publishCompleted(
+				"task",
+				"older result",
+				{ text: payload },
+				{
+					id: "reused-row",
+					ownerId,
+					agentId: "OlderChild",
+					ownerInstanceId: live.instanceId,
+					ownerConversation: { instanceId: live.instanceId, entryId: olderAsk },
+				},
+			);
+			const olderJob = manager.getJob(olderId)!;
+			const olderRef = { id: olderId, registration: olderJob.registration };
+			await withTimeout(kept.promise, 5_000, "the older report never entered the mailbox");
+			// The older row goes while its report still holds its result, which frees the id for a later job.
+			expect(manager.evictCompletedJobs({ ownerId })).toBe(1);
+			expect(manager.getJob(olderId)).toBeUndefined();
+			const laterId = manager.publishCompleted(
+				"task",
+				"later result",
+				{ text: "WAKE-R20-LATER-RESULT" },
+				{
+					id: olderId,
+					ownerId,
+					agentId: "LaterChild",
+					ownerInstanceId: live.instanceId,
+					ownerConversation: { instanceId: live.instanceId, entryId: laterAsk },
+				},
+			);
+			expect(laterId).toBe(olderId);
+			expect(manager.getJob(laterId)?.registration).not.toBe(olderRef.registration);
+			const viewer = { instanceId: live.instanceId, holdsEntry: live.holdsEntry.bind(live) };
+			const open = manager.resultIsOpenTo(olderRef, viewer);
+			const seen = manager.inspectResult(olderRef, viewer);
+			console.log(`reused id on the ${kind} manager, branch holds the ${branch} ask, can read ${open}`);
+			expect({ open, result: seen.visible ? seen.payload.text : seen.reason }).toEqual(
+				branch === "older" ? { open: true, result: payload } : { open: false, result: "left" },
+			);
+		} finally {
+			await end();
+		}
+	},
+	30_000,
+);
+
+// The control of the row above: with no reuse at all, a worker's manager reads the live original row through the
+// same check, and refuses a branch that holds another job's ask. A fix that answered for the wrong registration,
+// or for none, shows here as well as in the reused-id row.
+it.each([
+	{ branch: "own", open: true },
+	{ branch: "other", open: false },
+] as const)(
+	"a worker reads a live original row's result for the branch that holds its own ask (branch holds the $branch ask)",
+	async ({ branch, open: expected }) => {
+		const { manager, end } = await jobManager("remote");
+		const ownerId = "LiveRowOwner";
+		const ownAsk = "ask-of-the-live-job";
+		const otherAsk = "ask-of-another-job";
+		const payload = "WAKE-R21-LIVE-ROW-RESULT";
+		const registry = AgentRegistry.global();
+		const { live } = rows.session({ model: rows.sol, answer: () => ({ content: ["ok"] }) });
+		vi.spyOn(live, "holdsEntry").mockImplementation(entry => entry === (branch === "own" ? ownAsk : otherAsk));
+		registry.register({ id: ownerId, kind: "main", displayName: ownerId, status: "idle", session: live });
+		try {
+			const jobId = manager.publishCompleted(
+				"task",
+				"live result",
+				{ text: payload },
+				{
+					id: "live-row",
+					ownerId,
+					agentId: "Child",
+					ownerInstanceId: live.instanceId,
+					ownerConversation: { instanceId: live.instanceId, entryId: ownAsk },
+				},
+			);
+			const job = manager.getJob(jobId)!;
+			const ref = { id: jobId, registration: job.registration };
+			const viewer = { instanceId: live.instanceId, holdsEntry: live.holdsEntry.bind(live) };
+			const open = manager.resultIsOpenTo(ref, viewer);
+			const seen = manager.inspectResult(ref, viewer);
+			console.log(`live original row on the remote manager, branch holds the ${branch} ask, can read ${open}`);
+			expect({ open, result: seen.visible ? seen.payload.text : seen.reason }).toEqual(
+				expected ? { open: true, result: payload } : { open: false, result: "left" },
+			);
+		} finally {
+			await end();
+		}
+	},
+	30_000,
+);
