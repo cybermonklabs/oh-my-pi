@@ -102,8 +102,9 @@ export async function sessionFilesFromDisk(
 ): Promise<Map<string, string> | Map<string, string[]>> {
 	const storage = options?.storage ?? defaultSessionStorage();
 	const dirs = options?.onlyPreferred ? [] : artifactsDirsFromRegistry();
-	await storage.refresh?.();
 	if (preferredDir) dirs.unshift(preferredDir);
+	// A key-indexed store lists only directories it loaded; each artifacts dir is read once, with its subtree.
+	await storage.refresh?.({ dirs });
 	const snapshot = options?.directorySnapshot;
 
 	const found = options?.preserveDuplicates ? new Map<string, string[]>() : new Map<string, string>();
@@ -129,8 +130,6 @@ export async function sessionFilesFromDisk(
 		for (const file of storage.listFilesSync(dir, "*.jsonl")) recordFile(file);
 		for (const name of storage.listDirsSync(dir, snapshot)) scan(path.join(dir, name), depth + 1);
 	};
-	// A key-indexed store lists only directories it loaded; each artifacts dir is loaded once, with its subtree.
-	await storage.load?.({ dirs });
 	for (const dir of dirs) {
 		// Most registered agents are leaves whose artifacts dir never got a
 		// child: a store that knows a listing of one names nothing is spared

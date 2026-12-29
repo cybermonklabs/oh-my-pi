@@ -626,7 +626,8 @@ export async function scanPersistedSubagents(
 	const hydrateHistory = options.hydrateHistory ?? true;
 	if (!shouldContinue()) return;
 	const storage = options.storage ?? defaultSessionStorage();
-	await storage.refresh?.();
+	const root = sessionFile.slice(0, -6);
+	await storage.refresh?.({ dirs: [root], paths: [sessionFile] });
 	// A session this process moved onto `sessionFile` (a reopened journal another manager here still holds goes on in
 	// a sibling) copies its subagent transcripts into the sibling's artifacts in the background: list them once there.
 	// A copy still running past the wait throws, so the caller's roster stays retryable instead of caching a part.
@@ -637,7 +638,6 @@ export async function scanPersistedSubagents(
 		(vibeOwnedIds ??= options.vibeChildIds
 			? Promise.resolve(options.vibeChildIds())
 			: readPersistedVibeChildIds(sessionFile, shouldContinue, storage));
-	const root = sessionFile.slice(0, -6);
 	const indexSnapshot = options.onTranscriptIndex && storage.trackTranscriptIndex?.(root);
 	// The main session a restored agent's record names (`history.rootSessionId`): the one whose tree this restores.
 	// A subagent's own transcript names that subagent's session in its header, which is no main session's.
