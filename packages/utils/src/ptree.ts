@@ -30,7 +30,7 @@ const SUBREAPER_KILL_POLL_MS = 5;
  * The launcher of a tool process (`exec`'s `toolOomScore`, {@link spawnToolProcess}): this build's runtime,
  * run as `-e` without a config file or a `.env` file, and with no environment but `BUN_BE_BUN` (the target's
  * environment could load code into it: `BUN_INSPECT_PRELOAD`, `BUN_OPTIONS`). It reads `{ file, argv, env }` as
- * JSON on its fd 3, sets its own OOM adjustment to 1000 and its nice value to 19 (`setPriority` sets the calling
+ * JSON on its fd 3, sets its own OOM adjustment to 1000 and its nice value to {@link TOOL_NICE} (`setPriority` sets the calling
  * thread's, the main thread's, which makes the exec) and replaces itself with the file. The program keeps the
  * pid, inherits both values, and starts with exactly that argv and environment, and with every signal the
  * runtime ignores at its default, as `Bun.spawn` starts it. On its fd 4 the launcher writes `R` just before the
@@ -273,7 +273,7 @@ export interface ToolLaunchOptions {
 }
 
 /**
- * `Bun.spawn(cmd, options)` of a tool process: on Linux it runs with OOM adjustment 1000 and nice value 19 from
+ * `Bun.spawn(cmd, options)` of a tool process: on Linux it runs with OOM adjustment 1000 and nice value {@link TOOL_NICE} from
  * its first instruction (its startup hooks included: Python's `sitecustomize`), which what it starts inherits, so
  * the kernel prefers to kill it over this process when it picks one to kill for lack of memory, and runs this
  * process's threads first where its threads and theirs want the same CPU; this process keeps its own values. The
@@ -1167,7 +1167,7 @@ export function spawn<In extends InMask = InMask>(cmd: string[], opts?: ChildSpa
 export interface ExecOptions extends Omit<ChildSpawnOptions, "stderr" | "stdin">, WaitOptions {
 	input?: string | Buffer | Uint8Array;
 	/**
-	 * On Linux, run `cmd` as a tool process ({@link spawnToolProcess}): with OOM adjustment 1000 and nice value 19
+	 * On Linux, run `cmd` as a tool process ({@link spawnToolProcess}): with OOM adjustment 1000 and nice value {@link TOOL_NICE}
 	 * from its first instruction, which what it starts inherits, so the kernel prefers to kill it over this process
 	 * when it picks one to kill for lack of memory, and runs this process's threads first where its threads and
 	 * theirs want the same CPU; this process keeps its own values. One runtime start per call. A program that cannot

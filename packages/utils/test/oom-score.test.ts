@@ -3,7 +3,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { TempDir } from "@oh-my-pi/pi-utils";
-import { setToolNice, setToolOomScore, toolShellScript } from "../src/oom-score";
+import { setToolNice, setToolOomScore, TOOL_NICE, toolShellScript } from "../src/oom-score";
 import { BELOW_TOOL_NICE, SHELL_AND_CHILD_NICE, threadNices } from "./helpers/tool-process";
 
 // Failure mode: a tool process whose OOM adjustment the write cannot change fails to start, where it should run with
@@ -33,7 +33,7 @@ describe.skipIf(process.platform !== "linux")("setToolOomScore", () => {
 
 describe.skipIf(!BELOW_TOOL_NICE)("the nice value of tool processes", () => {
 	// Failure mode: the shell that reads the user's rc files for a snapshot, which Oh My Pi waits for under a
-	// deadline, runs at nice 19 and misses it beside busy CPUs; or what its script starts does. A PTY shell gets its
+	// deadline, runs at the tool nice value and misses it beside busy CPUs; or what its script starts does. A PTY shell gets its
 	// nice value from its spawn, not from `toolShellScript`.
 	it("toolShellScript runs the shell and its child at the caller's nice value", () => {
 		const before = os.getPriority();
@@ -45,7 +45,7 @@ describe.skipIf(!BELOW_TOOL_NICE)("the nice value of tool processes", () => {
 	// Failure mode: a tool process spawned without a way to set its nice value before its exec (the direct spawn
 	// `spawnToolProcess` falls back to) keeps some of its threads at Oh My Pi's nice value; or the call sets this
 	// process's. The child starts a Worker first, so it has threads besides its main one.
-	it("setToolNice sets every thread of a child process to 19, and none of this process", async () => {
+	it("setToolNice sets every thread of a child process to the tool nice value, and none of this process", async () => {
 		const before = os.getPriority();
 		const child = Bun.spawn(
 			[
@@ -67,10 +67,10 @@ describe.skipIf(!BELOW_TOOL_NICE)("the nice value of tool processes", () => {
 			const unset = threadNices(child.pid);
 			setToolNice(child.pid);
 			const set = threadNices(child.pid);
-			// More than one thread, none of them at 19 before the call: the call set each one.
+			// More than one thread, none of them at the value before the call: the call set each one.
 			expect(unset.length).toBeGreaterThan(1);
-			expect(unset.filter(nice => nice === 19)).toEqual([]);
-			expect(set.filter(nice => nice !== 19)).toEqual([]);
+			expect(unset.filter(nice => nice === TOOL_NICE)).toEqual([]);
+			expect(set.filter(nice => nice !== TOOL_NICE)).toEqual([]);
 			expect(threadNices().filter(nice => nice !== before)).toEqual([]);
 		} finally {
 			child.stdin.end();
@@ -81,7 +81,7 @@ describe.skipIf(!BELOW_TOOL_NICE)("the nice value of tool processes", () => {
 	// Failure mode: a tool process that does not exec (the JS kernel) keeps some of its threads at Oh My Pi's nice
 	// value, which compete with Oh My Pi's own; or the call sets this process's. Linux sets a nice value per thread:
 	// the child starts a Worker first, so it has threads besides the one that calls `setToolNice`.
-	it("setToolNice sets every thread of the process that calls it to 19", async () => {
+	it("setToolNice sets every thread of the process that calls it to the tool nice value", async () => {
 		const before = os.getPriority();
 		using dir = TempDir.createSync("@omp-tool-nice-");
 		const script = dir.join("nice.ts");
@@ -114,11 +114,11 @@ describe.skipIf(!BELOW_TOOL_NICE)("the nice value of tool processes", () => {
 		const result = Bun.spawnSync([process.execPath, script], { cwd: dir.path() });
 		expect({ exitCode: result.exitCode, stderr: result.stderr.toString() }).toEqual({ exitCode: 0, stderr: "" });
 		const { unset, set } = JSON.parse(result.stdout.toString()) as { unset: number[]; set: number[] };
-		// More than one thread in each sample, none of them at 19 before the call: the call set each one.
+		// More than one thread in each sample, none of them at the value before the call: the call set each one.
 		expect(unset.length).toBeGreaterThan(1);
 		expect(set.length).toBeGreaterThan(1);
-		expect(unset.filter(nice => nice === 19)).toEqual([]);
-		expect(set.filter(nice => nice !== 19)).toEqual([]);
+		expect(unset.filter(nice => nice === TOOL_NICE)).toEqual([]);
+		expect(set.filter(nice => nice !== TOOL_NICE)).toEqual([]);
 		expect(threadNices().filter(nice => nice !== before)).toEqual([]);
 	});
 });

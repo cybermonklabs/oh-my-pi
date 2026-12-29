@@ -3,6 +3,7 @@ import * as fs from "node:fs";
 import type { FileHandle } from "node:fs/promises";
 import * as os from "node:os";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { TOOL_NICE } from "@oh-my-pi/pi-utils/oom-score";
 import { type ExecOptions, exec, spawnToolProcess } from "@oh-my-pi/pi-utils/ptree";
 import type { Subprocess } from "bun";
 import {
@@ -215,7 +216,7 @@ describe.skipIf(process.platform !== "linux")("exec of a tool process", () => {
 	// Failure mode: a tool process, or what it starts, runs at this process's nice value, so its threads take CPU from
 	// Oh My Pi's own and stall them; or the spawn lowers the priority of one of this process's threads.
 	it.skipIf(!BELOW_TOOL_NICE)(
-		"spawns the tool and its child at nice 19 for spawnToolProcess without changing the caller",
+		"spawns the tool and its child at the tool nice value for spawnToolProcess without changing the caller",
 		async () => {
 			const before = os.getPriority();
 			const proc = await spawnToolProcess(["/bin/sh", "-c", SHELL_AND_CHILD_NICE], {
@@ -228,7 +229,7 @@ describe.skipIf(process.platform !== "linux")("exec of a tool process", () => {
 				proc.exited,
 			]);
 			expect({ exitCode, stderr }).toEqual({ exitCode: 0, stderr: "" });
-			expect(stdout).toBe("19\n19\n");
+			expect(stdout).toBe(`${TOOL_NICE}\n`.repeat(2));
 			expect(threadNices().filter(nice => nice !== before)).toEqual([]);
 		},
 		RUN_TIMEOUT_MS,
@@ -504,7 +505,7 @@ describe.skipIf(process.platform !== "linux")("exec of a tool process", () => {
 	// this process's threads. The program reads its value once a FIFO opens, which happens only after its spawn has
 	// returned and the caller ran on to its first await: as a program that starts slower than that does.
 	it.skipIf(!BELOW_TOOL_NICE)(
-		"spawns the program itself at nice 19 where its launcher cannot start or run, without changing the caller",
+		"spawns the program itself at the tool nice value where its launcher cannot start or run, without changing the caller",
 		async () => {
 			const before = os.getPriority();
 			using dir = TempDir.createSync("@omp-nice-fallback-");
@@ -541,11 +542,12 @@ describe.skipIf(process.platform !== "linux")("exec of a tool process", () => {
 					}
 				}
 			}
+			const atToolNice = `${TOOL_NICE}\n`.repeat(2);
 			expect(outputs).toEqual({
-				"no launcher image, exec": "19\n19\n",
-				"no launcher image, spawnToolProcess": "19\n19\n",
-				"a launcher that ends before its exec, exec": "19\n19\n",
-				"a launcher that ends before its exec, spawnToolProcess": "19\n19\n",
+				"no launcher image, exec": atToolNice,
+				"no launcher image, spawnToolProcess": atToolNice,
+				"a launcher that ends before its exec, exec": atToolNice,
+				"a launcher that ends before its exec, spawnToolProcess": atToolNice,
 			});
 			expect(threadNices().filter(nice => nice !== before)).toEqual([]);
 		},

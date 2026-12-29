@@ -7,8 +7,8 @@
  * set it only where its host holds less. The host is a `bun test` process of its own for the one test
  * ({@link belowToolScore}): the value of the test runner itself never changes.
  *
- * The same holds for their nice value, 19, except that a process cannot lower its nice value back without
- * privilege: the tests of it skip where this process runs at 19 already ({@link BELOW_TOOL_NICE}).
+ * The same holds for their nice value, {@link TOOL_NICE}, except that a process cannot lower its nice value back
+ * without privilege: the tests of it skip where this process has it already ({@link BELOW_TOOL_NICE}).
  */
 import { expect } from "bun:test";
 import * as fs from "node:fs";

@@ -628,19 +628,22 @@ fn check_tool_nice(
 
 	// SAFETY: no pointers.
 	let before = unsafe { libc::getpriority(libc::PRIO_PROCESS, 0) };
-	if before == omp_builtins::TOOL_NICE {
+	let tool = omp_builtins::TOOL_NICE;
+	if before >= tool {
 		// A nice value cannot be lowered back without privilege.
 		eprintln!(
 			"skipping {name}: this process runs at nice {before} already (a tool process started \
-			 it), so a child reading {before} would not show that its spawn set it"
+			 it), so a child reading {tool} would not show that its spawn set it"
 		);
 		return;
 	}
 	let env = EnvView::default();
 	// The value comes right after the exec: the shell waits for it.
-	let a = sh("i=0; while [ \"$(/usr/bin/cut -d' ' -f19 /proc/$$/stat)\" != 19 ] && [ $i -lt 500 \
-	            ]; do i=$((i+1)); /bin/sleep 0.01; done; /usr/bin/cut -d' ' -f19 /proc/$$/stat; \
-	            /usr/bin/cut -d' ' -f19 /proc/self/stat; :");
+	let a = sh(&format!(
+		"i=0; while [ \"$(/usr/bin/cut -d' ' -f19 /proc/$$/stat)\" != {tool} ] && [ $i -lt 500 ]; \
+		 do i=$((i+1)); /bin/sleep 0.01; done; /usr/bin/cut -d' ' -f19 /proc/$$/stat; /usr/bin/cut \
+		 -d' ' -f19 /proc/self/stat; :"
+	));
 	let s = spawner(Sessions::Detach, Duration::from_secs(2));
 	let out = MemFile::default();
 	let mut sp = spec(&a, &env, NEW);
@@ -672,7 +675,7 @@ fn check_tool_nice(
 		"what the process runs when its nice value is to be set, and the value it has then"
 	);
 	assert_eq!(wait(&mut p), ExitStatus::Exited(0));
-	assert_eq!(String::from_utf8_lossy(&out.captured()), "19\n19\n");
+	assert_eq!(String::from_utf8_lossy(&out.captured()), format!("{tool}\n{tool}\n"));
 	let nices = thread_nices();
 	assert!(nices.iter().all(|&nice| nice == before), "host threads' nice {nices:?}, was {before}");
 }

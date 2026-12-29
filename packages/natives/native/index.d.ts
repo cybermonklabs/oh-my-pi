@@ -4170,9 +4170,9 @@ export interface PtyArgvStartOptions {
   /** PTY row count. */
   rows?: number
   /**
-   * Linux: give the executable the nice value of tool processes, 19, right
-   * after its exec, with what it started since (from a shell's rc files);
-   * this process's threads keep theirs. Ignored elsewhere.
+   * Linux: give the executable the nice value of tool processes right after
+   * its exec, with what it started since (from a shell's rc files); this
+   * process's threads keep theirs. Ignored elsewhere.
    */
   toolNice?: boolean
 }

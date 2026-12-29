@@ -145,7 +145,7 @@ it.skipIf(!BELOW_TOOL_SCORE || !existsSync(REAL_BASH))(
 	BELOW_TOOL_SCORE_TIMEOUT_MS,
 );
 
-// Failure mode: the shell that sources the user's rc files for the snapshot, or what they start, runs at nice 19:
+// Failure mode: the shell that sources the user's rc files for the snapshot, or what they start, runs at the tool nice value:
 // Oh My Pi waits for that shell under a 2 s deadline, and beside busy CPUs it misses it and drops the user's
 // aliases and functions.
 it.skipIf(!BELOW_TOOL_NICE || !existsSync(REAL_BASH))(

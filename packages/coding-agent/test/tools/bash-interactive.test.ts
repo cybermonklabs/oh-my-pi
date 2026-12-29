@@ -13,6 +13,7 @@ import { ensureTheme } from "@oh-my-pi/pi-coding-agent/ui/theme/service";
 import { createRoot, type UiNode } from "@oh-my-pi/pi-tui";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { TOOL_NICE } from "@oh-my-pi/pi-utils/oom-score";
 import { extensionTheme } from "../../src/ui/extensions/render-output";
 import { keyEvent } from "../helpers/input-harness";
 import {
@@ -192,7 +193,7 @@ describe("runInteractiveBashPty", () => {
 	// do), or the command's child runs at Oh My Pi's nice value, so their threads take CPU from Oh My Pi's own; or
 	// the spawn changes the nice value of a thread of Oh My Pi. The shell's file starts that child first.
 	it.skipIf(ptyUnavailable || !BELOW_TOOL_NICE)(
-		"starts the shell, a child of its startup, and the command's child at nice 19, not the host",
+		"starts the shell, a child of its startup, and the command's child at the tool nice value, not the host",
 		async () => {
 			const before = os.getPriority();
 			const { outcome, output } = await runInShell(
@@ -201,7 +202,7 @@ describe("runInteractiveBashPty", () => {
 			);
 			expect(threadNices().filter(nice => nice !== before)).toEqual([]);
 			expect(outcome).toBe("ran: 0");
-			expect(output.trim()).toBe("19\n19\n19");
+			expect(output.trim()).toBe(`${TOOL_NICE}\n${TOOL_NICE}\n${TOOL_NICE}`);
 		},
 	);
 

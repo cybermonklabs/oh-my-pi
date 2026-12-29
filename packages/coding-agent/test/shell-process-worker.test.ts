@@ -9,6 +9,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { PtySession } from "@oh-my-pi/pi-natives";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { TOOL_NICE } from "@oh-my-pi/pi-utils/oom-score";
 import { shellMounts, shellProcessCommand } from "../src/exec/shell-process";
 import type { ShellProcessSpec } from "../src/exec/shell-process-protocol";
 import type { Skill } from "../src/extensibility/skills";
@@ -112,9 +113,13 @@ describe("shell process on pipes", () => {
 	// Failure mode: a named service's shell, which runs builtins on its own threads, keeps Oh My Pi's nice value, so it
 	// takes CPU from Oh My Pi's own threads.
 	it.skipIf(!BELOW_TOOL_NICE)(
-		"runs the shell itself and what it starts at nice 19",
+		"runs the shell itself and what it starts at the tool nice value",
 		async () => {
-			expect(await run({ command: SHELL_AND_CHILD_NICE })).toEqual({ stdout: "19\n19\n", stderr: "", exitCode: 0 });
+			expect(await run({ command: SHELL_AND_CHILD_NICE })).toEqual({
+				stdout: `${TOOL_NICE}\n`.repeat(2),
+				stderr: "",
+				exitCode: 0,
+			});
 		},
 		60_000,
 	);

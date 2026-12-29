@@ -6,7 +6,7 @@
  * maximum, and what it starts inherits the value: when the kernel picks one
  * process to kill for lack of memory, it kills a tool process before Oh My
  * Pi. A cgroup killed as a whole (`memory.oom.group=1`) takes Oh My Pi too.
- * It runs at nice {@link TOOL_NICE}, 19, the kernel's lowest priority, which
+ * It runs at nice {@link TOOL_NICE}, the kernel's lowest priority, which
  * what it starts inherits too: where a tool's threads and Oh My Pi's want
  * the same CPU, Oh My Pi's run first; the tool still gets every CPU Oh My Pi
  * leaves. Oh My Pi's own threads keep their value, and so does the shell
@@ -27,7 +27,13 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 
-/** The nice value of tool processes on Linux: 19, the kernel's lowest priority. Like the OOM adjustment, a constant. */
+/**
+ * The nice value of tool processes on Linux, the kernel's lowest priority. Like
+ * the OOM adjustment, a constant. Two others have the same value, as neither can
+ * read this one: `TOOL_NICE` of `crates/builtins/src/host.rs`, for what the
+ * native library starts, and `_TOOL_NICE` of `runner.py`. The tests of what they
+ * start compare it with this one.
+ */
 export const TOOL_NICE = 19;
 
 /** The most threads of one process that {@link setToolNice} sets. */

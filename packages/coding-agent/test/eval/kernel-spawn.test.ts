@@ -3,6 +3,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { ptree, TempDir } from "@oh-my-pi/pi-utils";
+import { TOOL_NICE } from "@oh-my-pi/pi-utils/oom-score";
 import type { Subprocess } from "bun";
 import { Settings } from "../../src/config/settings";
 import { disposeAllVmContexts, executeInVmContext } from "../../src/eval/js/context-manager";
@@ -99,7 +100,7 @@ it.skipIf(!BELOW_TOOL_SCORE || !interpreter)(
 // `sitecustomize` starts a thread just after the kernel's first code has read its list of threads: one set from that
 // list alone keeps Oh My Pi's value.
 it.skipIf(!BELOW_TOOL_NICE || !interpreter)(
-	"sets nice 19 on each thread of a Python kernel started without its launcher, and on its child",
+	"sets the tool nice value on each thread of a Python kernel started without its launcher, and on its child",
 	async () => {
 		const before = os.getPriority();
 		using temp = TempDir.createSync("@python-nice-");
@@ -154,7 +155,10 @@ it.skipIf(!BELOW_TOOL_NICE || !interpreter)(
 			expect(result.status).toBe("ok");
 			const { threads, child } = JSON.parse(output) as { threads: number[]; child: number };
 			expect(threads.length).toBeGreaterThan(0);
-			expect({ threads: threads.filter(nice => nice !== 19), child }).toEqual({ threads: [], child: 19 });
+			expect({ threads: threads.filter(nice => nice !== TOOL_NICE), child }).toEqual({
+				threads: [],
+				child: TOOL_NICE,
+			});
 			expect(threadNices().filter(nice => nice !== before)).toEqual([]);
 		} finally {
 			// The spy first: a kernel that failed to start, or a shutdown that fails, must not leave later tests on it.
@@ -456,7 +460,7 @@ it.skipIf(!BELOW_TOOL_SCORE)(
 // of them, or a process its cells start does, so they take CPU from Oh My Pi's own threads; or the start lowers the
 // priority of one of this process's threads.
 it.skipIf(!BELOW_TOOL_NICE)(
-	"sets nice 19 on each thread of the JS kernel subprocess and on the processes its cells start",
+	"sets the tool nice value on each thread of the JS kernel subprocess and on the processes its cells start",
 	async () => {
 		const before = os.getPriority();
 		using temp = TempDir.createSync("@js-nice-");
@@ -507,7 +511,7 @@ it.skipIf(!BELOW_TOOL_NICE)(
 		// Another pid: the cell ran in the kernel subprocess, not in a Worker of this process.
 		expect(pid).not.toBe(process.pid);
 		expect(threads.length).toBeGreaterThan(1);
-		expect({ threads: threads.filter(nice => nice !== 19), child }).toEqual({ threads: [], child: 19 });
+		expect({ threads: threads.filter(nice => nice !== TOOL_NICE), child }).toEqual({ threads: [], child: TOOL_NICE });
 		expect(threadNices().filter(nice => nice !== before)).toEqual([]);
 	},
 	RUN_TIMEOUT_MS,

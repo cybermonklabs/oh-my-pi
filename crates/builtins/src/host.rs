@@ -2990,10 +2990,11 @@ pub unsafe fn prefer_oom_kill() {
 	}
 }
 
-/// The nice value of tool processes on Linux: 19, the kernel's lowest
-/// priority. Where a tool's threads and the host's want the same CPU, the
-/// host's run first; the tool still gets every CPU the host leaves. Like
-/// the OOM adjustment, a constant.
+/// The nice value of tool processes on Linux, the kernel's lowest priority.
+/// Where a tool's threads and the host's want the same CPU, the host's run
+/// first; the tool still gets every CPU the host leaves. Like the OOM
+/// adjustment, a constant. `TOOL_NICE` of `packages/utils/src/oom-score.ts`
+/// has the same value; the TypeScript tests of the PTY shells compare the two.
 #[cfg(target_os = "linux")]
 pub const TOOL_NICE: libc::c_int = 19;
 
@@ -3010,7 +3011,7 @@ const LOWERED_MAX: usize = 500;
 /// The program itself first, then the rest within fixed limits, so a program
 /// that goes on starting processes or threads does not hold up its caller.
 /// These keep the value they had: a process past the limits
-/// ([`LOWERED_MAX`]), one whose parent ended or set its own value to 19
+/// ([`LOWERED_MAX`]), one whose parent ended or had set its own value as high
 /// before, and one the kernel refuses (another user's), with what they start.
 ///
 /// Only after the exec: until then a vfork child holds up the thread that
@@ -3059,13 +3060,13 @@ pub fn lower_tool_priority(pid: u32) {
 /// thread gets that of the one that starts it, so the list of threads is read
 /// a second time, for those started meanwhile; `left` of them at most.
 /// Returns false, with the others left alone, where the first has the value
-/// already, so what `process` starts from now on has it too, or the kernel
-/// refuses it.
+/// already or a higher one, so what `process` starts from now on has it too,
+/// or the kernel refuses it.
 #[cfg(target_os = "linux")]
 fn lower_threads(process: u32, left: &mut usize) -> bool {
 	// SAFETY: integer arguments only; a refusal changes nothing.
 	let lower = |thread| unsafe {
-		libc::getpriority(libc::PRIO_PROCESS, thread) != TOOL_NICE
+		libc::getpriority(libc::PRIO_PROCESS, thread) < TOOL_NICE
 			&& libc::setpriority(libc::PRIO_PROCESS, thread, TOOL_NICE) == 0
 	};
 	if !lower(process) {
@@ -3396,7 +3397,7 @@ fn lowered_score(score: &std::path::Path) -> Result<String, String> {
 }
 
 /// This thread's nice value; `None`, saying test `name` skips, where it is
-/// [`TOOL_NICE`] already: a test that a tool process of this build runs (a
+/// [`TOOL_NICE`] or more already: a test that a tool process of this build runs (a
 /// bash tool command) starts there, a child reading [`TOOL_NICE`] would not
 /// show that its own spawn set it, and the value cannot go back down
 /// without privilege.
@@ -3404,9 +3405,9 @@ fn lowered_score(score: &std::path::Path) -> Result<String, String> {
 pub(crate) fn below_tool_nice(name: &str) -> Option<libc::c_int> {
 	// SAFETY: no pointers.
 	let nice = unsafe { libc::getpriority(libc::PRIO_PROCESS, 0) };
-	if nice == TOOL_NICE {
+	if nice >= TOOL_NICE {
 		eprintln!(
-			"skipping {name}: this process runs at nice {nice} already, so a child reading {nice} \
+			"skipping {name}: this process runs at nice {nice} already, so a child reading {TOOL_NICE} \
 			 would not show that its spawn set it"
 		);
 		return None;
@@ -5027,15 +5028,16 @@ mod testing {
 		let (host, _) = Host::for_test("nice", "", "/");
 		let mut command = host.child_env().command("/bin/sh").unwrap();
 		// The value comes right after the exec: the shell waits for it.
-		command.args([
-			"-c",
-			"i=0; while [ \"$(/usr/bin/cut -d' ' -f19 /proc/$$/stat)\" != 19 ] && [ $i -lt 500 ]; do \
+		let nice = super::TOOL_NICE;
+		let script = format!(
+			"i=0; while [ \"$(/usr/bin/cut -d' ' -f19 /proc/$$/stat)\" != {nice} ] && [ $i -lt 500 ]; do \
 			 i=$((i+1)); /bin/sleep 0.01; done; /usr/bin/cut -d' ' -f19 /proc/$$/stat; \
-			 /usr/bin/cut -d' ' -f19 /proc/self/stat; :",
-		]);
+			 /usr/bin/cut -d' ' -f19 /proc/self/stat; :"
+		);
+		command.args(["-c", script.as_str()]);
 		let output = tool_output(&mut command).unwrap();
 		assert!(output.status.success(), "{output:?}");
-		assert_eq!(String::from_utf8_lossy(&output.stdout), "19\n19\n");
+		assert_eq!(String::from_utf8_lossy(&output.stdout), format!("{nice}\n{nice}\n"));
 		let nices = super::thread_nices();
 		assert!(nices.iter().all(|&nice| nice == before), "host threads' nice {nices:?}, was {before}");
 	}

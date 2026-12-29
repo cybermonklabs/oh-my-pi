@@ -99,9 +99,9 @@ pub struct PtyArgvStartOptions<'env> {
 	pub cols:        Option<u16>,
 	/// PTY row count.
 	pub rows:        Option<u16>,
-	/// Linux: give the executable the nice value of tool processes, 19, right
-	/// after its exec, with what it started since (from a shell's rc files);
-	/// this process's threads keep theirs. Ignored elsewhere.
+	/// Linux: give the executable the nice value of tool processes right after
+	/// its exec, with what it started since (from a shell's rc files); this
+	/// process's threads keep theirs. Ignored elsewhere.
 	pub tool_nice:   Option<bool>,
 }
 

@@ -30,6 +30,7 @@ import { encodeTerminalImage } from "@oh-my-pi/pi-coding-agent/utils/terminal-gr
 import type { Shell, ShellRunResult } from "@oh-my-pi/pi-natives";
 import * as piNatives from "@oh-my-pi/pi-natives";
 import { $which, removeSyncWithRetries, withTimeout } from "@oh-my-pi/pi-utils";
+import { TOOL_NICE } from "@oh-my-pi/pi-utils/oom-score";
 import {
 	BELOW_TOOL_NICE,
 	BELOW_TOOL_SCORE,
@@ -274,7 +275,7 @@ describe("executeBash", () => {
 	// file does), or the command's child runs at Oh My Pi's nice value, so their threads take CPU from Oh My Pi's
 	// own; or the spawn changes the nice value of a thread of Oh My Pi. The shell's file starts that child first.
 	it.skipIf(!BELOW_TOOL_NICE || Bun.env.PI_NO_PTY === "1")(
-		"starts the PTY user shell, a child of its startup, and the command's child at nice 19, not the host",
+		"starts the PTY user shell, a child of its startup, and the command's child at the tool nice value, not the host",
 		async () => {
 			const before = os.getPriority();
 			const { run } = await runInPtyUserShell(
@@ -284,7 +285,7 @@ describe("executeBash", () => {
 			const result = await run;
 			expect(threadNices().filter(nice => nice !== before)).toEqual([]);
 			expect(result.exitCode).toBe(0);
-			expect(result.output.trim()).toBe("19\n19\n19");
+			expect(result.output.trim()).toBe(`${TOOL_NICE}\n${TOOL_NICE}\n${TOOL_NICE}`);
 		},
 		PTY_DEADLINE_MS + PTY_GRACE_MS + 5_000,
 	);
