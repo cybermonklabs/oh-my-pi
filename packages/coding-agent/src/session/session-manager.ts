@@ -9270,9 +9270,9 @@ export class SessionManager {
 			options?.parentSession !== undefined && isAutomaticForkTrigger(options.forkTrigger)
 				? await this.resolveBranchOrigin(null)
 				: undefined;
-		// Nothing awaits between the last answer of the store and the step that leaves the session.
 		if (options?.drop === true) await this.#saveOrRefuse(options);
 		else if (!this.isSavedForNewSession()) await this.#saveToLeave();
+		if (options?.drop !== true && !this.isSavedForNewSession()) throw new SessionStillWrittenError();
 		if (options?.drop !== true) this.#logLostEdit();
 		this.#refusedSessionSwitch = undefined;
 		this.#recordLeftSession(this.#sessionId, this.#sessionFile);

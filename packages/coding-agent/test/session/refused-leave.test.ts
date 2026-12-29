@@ -1,9 +1,3 @@
-/**
- * A session that is not left because its store refuses an entry goes on as before: it stays connected to its agent, and
- * keeps the model's context, its background jobs and the messages the person queued. A second `newSession()` for the
- * same unsaved state leaves it. On files and SQLite; also on PostgreSQL and MySQL where `OMP_TEST_SQL_POSTGRES_URL` and
- * `OMP_TEST_SQL_MYSQL_URL` name a server. The SQL stores claim their sessions, as every store of a user does.
- */
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
@@ -376,7 +370,7 @@ describe("a session that could not be left", () => {
 					const asked = JSON.stringify(model.calls.at(-1)?.context.messages);
 					expect({
 						stayed: refused.endsWith(", stayed"),
-						saysJobs: refused.includes("Its background jobs were stopped."),
+						saysJobs: /[.!?] Its background jobs were stopped\./.test(refused),
 						modelGot: [
 							"the first question",
 							"the first answer",
@@ -416,6 +410,56 @@ describe("a session that could not be left", () => {
 					context: 4,
 					later: "resolved, left",
 				});
+			},
+		);
+
+		it.skipIf(missing)(
+			`keeps a refused entry (${store}) recorded after the manager saves a branch at the first question`,
+			async () => {
+				const left = await stored(undefined, undefined, { store, url });
+				const { session, manager } = left;
+				session.agent.followUp({ role: "user", content: "queued by the person", timestamp: 4 });
+				const start = manager.newSession.bind(manager);
+				const saved = manager.isSavedForNewSession.bind(manager);
+				let recorded = false;
+				let heldBeforeReset = false;
+				vi.spyOn(manager, "newSession").mockImplementationOnce(async (options, reservation) => {
+					const leaving = start(options, reservation);
+					for (let turn = 0; turn < 1000 && manager.getSessionFile() === left.file; turn++) {
+						if (saved()) {
+							left.refuseEntry();
+							recorded = true;
+							heldBeforeReset = JSON.stringify(manager.getEntries()).includes("refused by the store");
+							break;
+						}
+						await Promise.resolve();
+					}
+					return leaving;
+				});
+				const outcome = await tryToLeave(left, ({ session, firstQuestion }) => session.branch(firstQuestion));
+				expect({
+					recorded,
+					refused: outcome.endsWith(", stayed"),
+					heldBeforeReset,
+					heldAfterRefusal: JSON.stringify(manager.getEntries()).includes("refused by the store"),
+					context: session.agent.state.messages.length,
+					queued: session.agent.peekFollowUpQueue().length,
+					stored: (await left.content()).split("refused by the store").length - 1,
+				}).toEqual({
+					recorded: true,
+					refused: true,
+					heldBeforeReset: true,
+					heldAfterRefusal: true,
+					context: 4,
+					queued: 1,
+					stored: 0,
+				});
+				left.accept();
+				await manager.flush();
+				expect((await left.content()).split("refused by the store").length - 1).toBe(1);
+				expect(await tryToLeave(left, ({ session, firstQuestion }) => session.branch(firstQuestion))).toBe(
+					"resolved, left",
+				);
 			},
 		);
 

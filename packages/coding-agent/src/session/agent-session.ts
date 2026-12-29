@@ -20025,7 +20025,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						await this.sessionManager.saveBeforeNewSession();
 					} catch (error) {
 						if (jobs === 0) throw error;
-						throw new Error(`${toError(error).message} Its background jobs were stopped.`, { cause: error });
+						const message = toError(error).message.trimEnd();
+						throw new Error(`${message}${/[.!?]$/.test(message) ? "" : "."} Its background jobs were stopped.`, {
+							cause: error,
+						});
 					}
 				}
 				this.#releaseQueuedInputReservations();
