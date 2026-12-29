@@ -3,11 +3,9 @@ import { ThinkingLevel } from "@oh-my-pi/pi-agent-core/thinking";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import type { Model } from "@oh-my-pi/pi-catalog/types";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
-import {
-	ModelControls,
-	type ModelControlsHost,
-	RECORD_AT_ONCE,
-} from "@oh-my-pi/pi-coding-agent/session/model-controls";
+import { ModelControls, type ModelControlsHost } from "@oh-my-pi/pi-coding-agent/session/model-controls";
+import type { SelectionIntent, SelectionOutcome } from "@oh-my-pi/pi-coding-agent/session/selection/types";
+import { EffortStateWriter } from "@oh-my-pi/pi-coding-agent/session/selection/writers";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import {
 	BUILTIN_SLASH_COMMANDS,
@@ -43,20 +41,27 @@ function harness(options: { reasoning?: boolean; efforts?: readonly Effort[]; ce
 	} as unknown as Model;
 	// Real ModelControls, so the selector list under test is the production one
 	// rather than a double: the exercised paths read the active model's supported
-	// efforts and apply the resolved level through the host.
-	const controls = new ModelControls(
+	// efforts and commit the resolved level through the host. The host's commit
+	// point is reduced to its effort state: an effort-only choice writes the state
+	// the controls derive for it in one step.
+	const effort = new EffortStateWriter();
+	let generation = 0;
+	const controls: ModelControls = new ModelControls(
 		{
-			applyThinkingLevel: () => {},
 			model: () => model,
 			promptGeneration: () => 0,
-			sessionManager: { appendThinkingLevelChange: () => Promise.resolve() },
 			clearInheritedProviderPromptCacheKey: () => {},
-			clearActiveRetryFallback: () => {},
-			emit: () => {},
 			emitNotice: () => {},
+			effort: () => effort.fields,
+			ticket: () => ({ generation }),
+			selectNow: (intent: SelectionIntent): SelectionOutcome => {
+				if (intent.effort?.kind !== "set") throw new Error("Expected an effort-only choice");
+				effort.restore(controls.effortChange(intent.effort.level).snapshot);
+				generation++;
+				return { kind: "committed", generation, route: { installed: model }, failuresAfterCommit: [] };
+			},
+			resolveEffort: () => false,
 		} as unknown as ModelControlsHost,
-		// The host owns only its transcript: each effort record is written when it is made.
-		RECORD_AT_ONCE,
 		{ thinkingLevelCeiling: options.ceiling },
 	);
 	const session = {

@@ -2207,8 +2207,12 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		try {
 			expect(chainFor(session)).toEqual({ keys: [role], candidates: [] });
 
-			// A runtime fallback answers; resume must still restore the primary as the default.
-			session.sessionManager.appendModelChange(fallback, EPHEMERAL_MODEL_CHANGE_ROLE, true);
+			// A runtime fallback answers; resume must still restore the primary as the default. A served journal takes its
+			// selection records from its session's commit point alone.
+			await session.select({
+				selection: "automatic",
+				record: { model: { selector: fallback, role: EPHEMERAL_MODEL_CHANGE_ROLE, fallback: true } },
+			});
 			session.sessionManager.appendMessage({
 				role: "assistant",
 				content: [{ type: "text", text: "done" }],
@@ -2232,7 +2236,10 @@ describe("createAgentSession deferred model pattern resolution", () => {
 			]);
 
 			// Switching back to the primary is temporary too; the role's empty chain must still own it.
-			session.sessionManager.appendModelChange(primary, EPHEMERAL_MODEL_CHANGE_ROLE);
+			await session.select({
+				selection: "automatic",
+				record: { model: { selector: primary, role: EPHEMERAL_MODEL_CHANGE_ROLE } },
+			});
 			expect(chainFor(session)).toEqual({ keys: [role], candidates: [] });
 			retryFallback = getRetryFallbackRole(session.settings, role);
 		} finally {
@@ -2985,7 +2992,12 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		try {
 			const target = await writeSavedModelSession("anthropic/claude-sonnet-4-5");
 			await expect(session.switchSession(target)).resolves.toBe(true);
-			session.sessionManager.appendModelChange("retired-provider/retired-model");
+			// A selector no model answers any more, recorded through the session's commit point: a served journal takes
+			// its selection records from it alone.
+			await session.select({
+				selection: "automatic",
+				record: { model: { selector: "retired-provider/retired-model" } },
+			});
 			// `reload()` is this switch of the current session file onto itself.
 			await expect(session.switchSession(target)).resolves.toBe(true);
 			expect(session.sessionFile).toBe(target);

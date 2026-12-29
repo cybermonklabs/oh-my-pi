@@ -60,6 +60,8 @@ describe("AgentSession role model thinking behavior", () => {
 		initialThinkingLevel: Effort;
 		modelRoles: Record<string, string>;
 		runtimeApiKeys?: Record<string, string>;
+		/** Writes the journal before the session serves it: then only the session records selections. */
+		seed?: (manager: SessionManager) => void;
 	}) {
 		const model = getAnthropicModelOrThrow(options.initialModelId);
 		const agent = new Agent({
@@ -81,9 +83,11 @@ describe("AgentSession role model thinking behavior", () => {
 		for (const [role, modelRoleValue] of Object.entries(options.modelRoles)) {
 			sessionSettings.setModelRole(role, modelRoleValue);
 		}
+		const sessionManager = SessionManager.inMemory();
+		options.seed?.(sessionManager);
 		session = new AgentSession({
 			agent,
-			sessionManager: SessionManager.inMemory(),
+			sessionManager,
 			settings: sessionSettings,
 			modelRegistry,
 		});
@@ -811,6 +815,12 @@ describe("AgentSession role model thinking behavior", () => {
 		const defaultModel = getAnthropicModelOrThrow("claude-sonnet-4-5");
 		const slowModel = getAnthropicModelOrThrow("claude-sonnet-4-6");
 
+		// A model_change for the "slow" role WITHOUT the active model switching
+		// to it — the session runs the default model. This is the stale state
+		// left behind when the model is changed through another surface (alt+m,
+		// temporary model, /model) after a role cycle. Written before the
+		// session serves the journal: a served journal takes selection records
+		// only from its session.
 		await createSession({
 			initialModelId: defaultModel.id,
 			initialThinkingLevel: Effort.High,
@@ -818,13 +828,9 @@ describe("AgentSession role model thinking behavior", () => {
 				default: `${defaultModel.provider}/${defaultModel.id}`,
 				slow: `${slowModel.provider}/${slowModel.id}`,
 			},
+			seed: manager => manager.appendModelChange(`${slowModel.provider}/${slowModel.id}`, "slow"),
 		});
 
-		// Record a model_change for the "slow" role WITHOUT switching the
-		// active model — the session still runs the default model. This is the
-		// stale state left behind when the model is changed through another
-		// surface (alt+m, temporary model, /model) after a role cycle.
-		session.sessionManager.appendModelChange(`${slowModel.provider}/${slowModel.id}`, "slow");
 		expect(session.sessionManager.getLastModelChangeRole()).toBe("slow");
 		expect(session.model?.id).toBe(defaultModel.id);
 

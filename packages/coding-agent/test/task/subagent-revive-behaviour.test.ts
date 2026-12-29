@@ -149,11 +149,15 @@ function liveSession(id: string): AgentSession {
 	return localSession(AgentRegistry.global().get(id)?.session);
 }
 
-/** Records a session-local switch (a prewalk hand-off) to `model`, with the thinking level high, in `id`'s transcript. */
-function recordSessionLocalSwitch(id: string, model: string): void {
-	const sessionManager = liveSession(id).sessionManager;
-	sessionManager.appendModelChange(model, "prewalk");
-	sessionManager.appendThinkingLevelChange(Effort.High, Effort.High);
+/**
+ * Records a session-local switch (a prewalk hand-off) to `model`, with the thinking level high, in `id`'s transcript:
+ * the records alone, through the session's commit point, the only writer of a served journal's selection records.
+ */
+async function recordSessionLocalSwitch(id: string, model: string): Promise<void> {
+	await liveSession(id).select({
+		selection: "automatic",
+		record: { model: { selector: model, role: "prewalk" }, effort: { level: Effort.High, configured: Effort.High } },
+	});
 }
 
 /** The first `createAgentSession` call of `id`: its spawn's build. */
@@ -281,7 +285,11 @@ describe("a thinking level change in the transcript, with no session-local switc
 		env.addModel("mock-thinking", { thinking: true });
 		// The fixture agent's thinking level is low; the transcript then records a change to high.
 		await env.spawn(taskSpawn(env, opened.root.toolSession, id, { modelOverride: THINKING_MODEL }));
-		liveSession(id).sessionManager.appendThinkingLevelChange(Effort.High, Effort.High);
+		// The record alone, through the session's commit point, the only writer of a served journal's selection records.
+		await liveSession(id).select({
+			selection: "automatic",
+			record: { effort: { level: Effort.High, configured: Effort.High } },
+		});
 		await env.park(id);
 		cold = await reviveCold(env, id);
 		request = await wakeWithin(env, cold.session, id);
@@ -311,7 +319,7 @@ describe("a session-local model switch in the transcript", () => {
 		// Two subagents in the same state, so each revive starts from the transcript the switch left.
 		for (const id of ["SwitchedWarm", "SwitchedCold"]) {
 			await env.spawn(taskSpawn(env, opened.root.toolSession, id, { modelOverride: THINKING_MODEL }));
-			recordSessionLocalSwitch(id, SWITCHED_MODEL);
+			await recordSessionLocalSwitch(id, SWITCHED_MODEL);
 			await env.park(id);
 		}
 		const warm = await env.revive("SwitchedWarm");
@@ -1355,7 +1363,7 @@ describe("a session-local switch whose model is gone at the revive", () => {
 		for (const id of ["GoneSwitchWarm", "GoneSwitchCold"]) {
 			await env.spawn(taskSpawn(env, opened.root.toolSession, id, { modelOverride: THINKING_MODEL }));
 			// The registry never lists the switched model.
-			recordSessionLocalSwitch(id, gone);
+			await recordSessionLocalSwitch(id, gone);
 			await env.park(id);
 		}
 		const warm = await env.revive("GoneSwitchWarm");
@@ -1391,7 +1399,7 @@ describe("a session-local switch whose model's provider reads as depleted", () =
 		env.addModel("mock-switched", { thinking: true });
 		for (const id of ["DepletedSwitchWarm", "DepletedSwitchCold"]) {
 			await env.spawn(taskSpawn(env, opened.root.toolSession, id, { modelOverride: THINKING_MODEL }));
-			recordSessionLocalSwitch(id, SWITCHED_MODEL);
+			await recordSessionLocalSwitch(id, SWITCHED_MODEL);
 			await env.park(id);
 		}
 		readAsDepleted(env, "mock-switched");

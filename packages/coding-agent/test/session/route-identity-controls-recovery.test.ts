@@ -20,9 +20,10 @@ import {
 	type InputThinkingCandidate,
 	ModelControls,
 	type ModelControlsHost,
-	RECORD_AT_ONCE,
 } from "@oh-my-pi/pi-coding-agent/session/model-controls";
 import { ModelRouter, type RouteAnswer, type RouteCandidate } from "@oh-my-pi/pi-coding-agent/session/model-router";
+import type { SelectionIntent, SelectionOutcome } from "@oh-my-pi/pi-coding-agent/session/selection/types";
+import { EffortStateWriter } from "@oh-my-pi/pi-coding-agent/session/selection/writers";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { promptCacheModelKey } from "@oh-my-pi/pi-coding-agent/session/settings-stream-fn";
 import {
@@ -55,21 +56,32 @@ const PER_MESSAGE = bundled("anthropic", "claude-sonnet-5-5");
 
 describe("ModelControls compares an input's effort route with the API", () => {
 	function controlsOn(model: () => Model): ModelControls {
-		return new ModelControls(
+		// The host's commit point, reduced to its effort state: an effort-only choice writes the state the controls
+		// derive for it in one step and moves the selection generation. These controls run a pinned level, so no
+		// `auto` resolution is written.
+		const effort = new EffortStateWriter();
+		let generation = 0;
+		const controls = new ModelControls(
 			{
-				applyThinkingLevel: () => {},
 				model,
 				magicKeywordEnabled: () => true,
 				promptGeneration: () => 0,
-				sessionManager: { appendThinkingLevelChange: () => {} },
 				clearInheritedProviderPromptCacheKey: () => {},
-				emit: () => {},
 				emitNotice: () => {},
+				effort: () => effort.fields,
+				ticket: () => ({ generation }),
+				selectNow: (intent: SelectionIntent): SelectionOutcome => {
+					if (intent.effort?.kind !== "set") throw new Error("Expected an effort-only choice");
+					effort.restore(controls.effortChange(intent.effort.level).snapshot);
+					generation++;
+					return { kind: "committed", generation, route: { installed: model() }, failuresAfterCommit: [] };
+				},
+				resolveEffort: () => false,
 			} as unknown as ModelControlsHost,
-			// The host owns only its transcript: each effort record is written when it is made.
-			RECORD_AT_ONCE,
-			{ thinkingLevel: Effort.High },
+			{},
 		);
+		effort.restore(controls.initialThinkingSnapshot(Effort.High));
+		return controls;
 	}
 
 	function stageChillax(controls: ModelControls): InputThinkingCandidate {

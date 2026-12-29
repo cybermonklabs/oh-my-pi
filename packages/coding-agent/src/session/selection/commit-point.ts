@@ -5,7 +5,8 @@
  * ({@link SessionCommitPoint.openHold}), and its post-commit steps run in {@link TransitionSteps}.
  */
 import type { Agent, AgentMessage, AgentSessionRouteHook } from "@oh-my-pi/pi-agent-core";
-import type { AssistantMessage, Model } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, Effort, Model } from "@oh-my-pi/pi-ai";
+import { AUTO_THINKING } from "@oh-my-pi/pi-tui/thinking";
 import { logger } from "@oh-my-pi/pi-utils";
 import type { ModelRegistry } from "../../config/model-registry";
 import type { Settings } from "../../config/settings";
@@ -15,10 +16,11 @@ import type { SessionManager, SessionManagerStateSnapshot } from "../session-man
 import { type CommitTarget, commitSelection, type HeldForCommit, type PassCause } from "./commit";
 import { ConversationEdits } from "./conversation";
 import { captureDependencies } from "./dependencies";
-import { prepareSelection } from "./prepare";
+import { prepareSelection, prepareSelectionNow } from "./prepare";
 import { PublishedSelectionCell } from "./snapshot";
 import { mintTicket, ticketMatches } from "./ticket";
 import type {
+	EffortResolution,
 	JournalRevision,
 	PreparedSelection,
 	PublishedSelection,
@@ -67,6 +69,13 @@ export interface CommitPointHost {
 	 * checkpoint.
 	 */
 	openHoldSession(): HoldSession;
+	/** The session's effort ceiling (a task spawn's `task.maxEffort`): a selection's effort fits under it. */
+	effortCeiling?(): Effort | undefined;
+	/**
+	 * In the commit's step, when a selection writes the requested model: the session's routing state follows it (a
+	 * chosen model is no fallback; a run in flight, `streaming`, keeps the route its hook chose).
+	 */
+	requestedModelChanged?(streaming: boolean): void;
 }
 
 /**
@@ -354,6 +363,8 @@ export class SessionCommitPoint {
 						explicitGeneration: this.#explicitGeneration,
 						conversationGeneration: this.#conversationGeneration,
 						hold: hold && { identity: hold.identity, foundRevision: hold.foundRevision },
+						effortNow: () => this.#writers.effortState.fields,
+						requestedNow: () => this.#writers.requested.model,
 					},
 					intent,
 				);
@@ -381,6 +392,113 @@ export class SessionCommitPoint {
 				failuresAfterCommit: steps.failures,
 			};
 		}
+	}
+
+	/**
+	 * {@link select} for an intent that names no model (an effort, roles or a default effort alone), prepared and
+	 * committed in the caller's synchronous step: such a preparation reads nothing it would await. Throws when the
+	 * intent names a model.
+	 */
+	selectNow(intent: SelectionIntent): SelectionOutcome {
+		if (intent.model) throw new Error("A selection that names a model is committed through select()");
+		let cause: PassCause | undefined;
+		for (let pass = 0; ; pass++) {
+			if (this.#disposed) return { kind: "failed", error: new Error("This session's commit point was disposed") };
+			if (cause) logger.debug("A selection prepares again", { cause: cause.kind });
+			const hold = this.#heldHold();
+			let prepared: PreparedSelection;
+			try {
+				prepared = prepareSelectionNow(
+					{
+						host: this.#host,
+						selectionGeneration: this.#selectionGeneration,
+						explicitGeneration: this.#explicitGeneration,
+						conversationGeneration: this.#conversationGeneration,
+						hold: hold && { identity: hold.identity, foundRevision: hold.foundRevision },
+						effortNow: () => this.#writers.effortState.fields,
+						requestedNow: () => this.#writers.requested.model,
+					},
+					intent,
+				);
+			} catch (error) {
+				if (!intent.settingsFirst) return { kind: "failed", error };
+				return this.#writeSettingsFirst(intent, error);
+			}
+			const steps = new TransitionSteps(uncounted);
+			const result = commitSelection(this.#commitTarget(), prepared, steps);
+			if (result.kind === "changed") {
+				// Nothing awaits between the preparation and its commit: only the clock can move a captured value.
+				if (pass >= 2) {
+					return { kind: "failed", error: new Error(`A selection kept changing (${result.change.kind})`) };
+				}
+				cause = result.change;
+				continue;
+			}
+			if (result.kind !== "committed") return result;
+			const { generation } = result;
+			steps.run(() => this.#host.derivedView().begin(generation));
+			return {
+				kind: "committed",
+				generation,
+				route: result.route,
+				...(result.owed ? { owed: result.owed } : {}),
+				failuresAfterCommit: steps.failures,
+			};
+		}
+	}
+
+	/**
+	 * Writes an `auto` effort's per-turn state ({@link EffortResolution}): no selection, so the configured selector and
+	 * the selection generation stay. A compare and set: with `generation`, it writes only while that is still the
+	 * selection generation, so a resolution decided before a newer selection writes nothing over it (design section 2).
+	 * A turn's level writes the effort state, the agent's effort, the record of a changed level, and announces it.
+	 * False, with nothing written, when the session is no longer on `auto` or a newer selection committed.
+	 */
+	resolveEffort(resolution: EffortResolution, options?: { readonly generation?: number }): boolean {
+		if (this.#disposed) return false;
+		if (options?.generation !== undefined && options.generation !== this.#selectionGeneration) return false;
+		const state = this.#writers.effortState;
+		switch (resolution.kind) {
+			case "keep-base": {
+				const pending = state.fields.pendingAutoBaseLevel;
+				state.write({ pendingAutoBaseLevel: undefined });
+				if (pending === undefined || !state.fields.autoThinking) return false;
+				state.write({ autoBaseLevel: pending, autoBaseLevelReleased: false });
+				return true;
+			}
+			case "release-base":
+				state.write({ autoBaseLevelReleased: true });
+				return true;
+			case "classified":
+			case "lowered": {
+				if (!state.fields.autoThinking) return false;
+				const { level } = resolution;
+				const changed = state.fields.thinkingLevel !== level;
+				state.write({
+					thinkingLevel: level,
+					autoResolvedLevel: level,
+					...(resolution.kind === "classified" ? { pendingAutoBaseLevel: resolution.pendingBase } : {}),
+				});
+				this.#writers.setRouteEffort(level, false);
+				if (changed) this.#writers.records.appendThinkingLevelChange(level, AUTO_THINKING);
+				this.#host.emit({
+					type: "thinking_level_changed",
+					thinkingLevel: level,
+					configured: AUTO_THINKING,
+					resolved: level,
+				});
+				return true;
+			}
+		}
+	}
+
+	/**
+	 * A selection the session committed outside {@link select} (the paths phases P4b, P5 and P6c move here: prewalk, a
+	 * switch's adoption, a route publish): it moves the selection generation as a commit does, so a decided choice
+	 * prepared before it answers `superseded`, and a named one prepares again. Returns the new generation.
+	 */
+	noteSelectionOutsideCommit(): number {
+		return ++this.#selectionGeneration;
 	}
 
 	#writeSettingsFirst(intent: SelectionIntent, error: unknown): SelectionOutcome {

@@ -135,6 +135,8 @@ export function commitSelection(
 			steps.run(() => {
 				writers.requested.set(requested.model, requested.apiChosen);
 				writers.requested.setRoutePending(deferred !== undefined);
+				// The session's routing state follows the requested model: a chosen model is no fallback.
+				host.requestedModelChanged?.(host.agent.state.isStreaming);
 			});
 		}
 		const installs = route !== undefined && deferred === undefined;
@@ -145,13 +147,25 @@ export function commitSelection(
 				const choice = prepared.intent.effort;
 				if (choice?.kind === "snapshot") writers.effortState.restore(choice.snapshot);
 				else writers.effortState.choose(effort.configured, effort.disableReasoning ? "off" : effort.level);
-				if (route === undefined || installs) writers.setRouteEffort(effort.level, effort.disableReasoning);
+				if (installs) writers.setRouteEffort(effort.level, effort.disableReasoning);
+				if (route !== undefined) return;
+				// A choice of effort alone, fitted to the requested model: the agent takes it on that model's route. On
+				// another route, the level fitted to it, while no run is in flight there: a run keeps the effort it was
+				// admitted at, and the next run's route hook applies the session's level.
+				const serving: Model | undefined = host.agent.state.model;
+				const requestedModel = writers.requested.model;
+				if (!serving || !requestedModel || isSameServingRoute(serving, requestedModel)) {
+					writers.setRouteEffort(effort.level, effort.disableReasoning);
+				} else if (!host.agent.state.isStreaming) {
+					const fitted = effortFor(effort.configured, serving, host.effortCeiling?.());
+					writers.setRouteEffort(fitted.level, fitted.disableReasoning);
+				}
 				return;
 			}
 			// A choice that keeps its effort: the configured selector, fitted here to the route the commit installed.
 			const configured = writers.effortState.configured;
 			if (!installs || configured === undefined) return;
-			const fitted = effortFor(configured, host.agent.state.model);
+			const fitted = effortFor(configured, host.agent.state.model, host.effortCeiling?.());
 			writers.effortState.write({ thinkingLevel: fitted.disableReasoning ? "off" : fitted.level });
 			writers.setRouteEffort(fitted.level, fitted.disableReasoning);
 		});

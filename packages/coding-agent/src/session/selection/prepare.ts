@@ -7,10 +7,12 @@
  * synchronous step as the value ({@link captureDependencies}).
  */
 import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
-import type { Model } from "@oh-my-pi/pi-ai";
+import type { Effort, Model } from "@oh-my-pi/pi-ai";
 import {
 	AUTO_THINKING,
+	automaticThinkingLevel,
 	type ConfiguredThinkingLevel,
+	clampThinkingLevelToCeiling,
 	resolveProvisionalAutoLevel,
 	resolveThinkingLevelForModel,
 	shouldDisableReasoning,
@@ -29,6 +31,7 @@ import type {
 	SelectionIntent,
 	SelectionRecordDraft,
 } from "./types";
+import type { EffortStateFields } from "./writers";
 
 /** What a preparation reads from its commit point, as it stands when the preparation starts. */
 export interface PrepareInputs {
@@ -38,6 +41,10 @@ export interface PrepareInputs {
 	readonly conversationGeneration: number;
 	/** The open transition hold, when one holds the session's conversation. */
 	readonly hold: { readonly identity: object; readonly foundRevision: JournalRevision } | undefined;
+	/** The session's effort state as it stands when read: a `reapply` effort reads it in the preparation's last step. */
+	readonly effortNow: () => EffortStateFields;
+	/** The model the session requests as it stands when read: the model a choice of effort alone is fitted to. */
+	readonly requestedNow: () => Model | undefined;
 }
 
 /**
@@ -49,15 +56,23 @@ export function readRouteContext(manager: SessionManager, route: Model): RouteCo
 	return { route, messages: context.messages, builtFrom: manager.journalRevision() };
 }
 
-/** The effort `level` runs at on `route`: `auto` at its provisional level, a concrete level fitted to the route. */
+/**
+ * The effort `level` runs at on `route`: `auto` at its provisional level, a concrete level fitted to the route; both
+ * under the session's effort `ceiling` (a task spawn's `task.maxEffort`), when it has one.
+ */
 export function effortFor(
 	level: ConfiguredThinkingLevel | undefined,
 	route: Model | undefined,
+	ceiling?: Effort,
 ): Exclude<PreparedSelection["effort"], "keep"> {
 	if (level === AUTO_THINKING) {
-		return { level: resolveProvisionalAutoLevel(route), disableReasoning: false, configured: AUTO_THINKING };
+		return {
+			level: clampThinkingLevelToCeiling(route, resolveProvisionalAutoLevel(route), ceiling),
+			disableReasoning: false,
+			configured: AUTO_THINKING,
+		};
 	}
-	const resolved = resolveThinkingLevelForModel(route, level);
+	const resolved = resolveThinkingLevelForModel(route, clampThinkingLevelToCeiling(route, level, ceiling));
 	return {
 		level: toReasoningEffort(resolved),
 		disableReasoning: shouldDisableReasoning(resolved),
@@ -65,8 +80,17 @@ export function effortFor(
 	};
 }
 
-function prepareEffort(choice: EffortChoice | undefined, route: Model | undefined): PreparedSelection["effort"] {
+function prepareEffort(
+	choice: EffortChoice | undefined,
+	route: Model | undefined,
+	ceiling: Effort | undefined,
+	now: EffortStateFields,
+): PreparedSelection["effort"] {
 	if (choice === undefined || choice.kind === "keep") return "keep";
+	if (choice.kind === "reapply") {
+		if (now.autoThinking) return effortFor(AUTO_THINKING, route, ceiling);
+		return effortFor(automaticThinkingLevel(route, choice.preferredDefault ?? now.thinkingLevel), route, ceiling);
+	}
 	if (choice.kind === "snapshot") {
 		const { snapshot } = choice;
 		return {
@@ -75,7 +99,7 @@ function prepareEffort(choice: EffortChoice | undefined, route: Model | undefine
 			configured: snapshot.auto ? AUTO_THINKING : snapshot.level,
 		};
 	}
-	const effort = effortFor(choice.level, route);
+	const effort = effortFor(choice.level, route, ceiling);
 	// A selector is restored as the selector it is (`inherit` stays `inherit`); a new level is what it resolves to.
 	return choice.kind === "selector" ? { ...effort, configured: choice.level } : effort;
 }
@@ -84,15 +108,27 @@ function draftRecords(
 	intent: SelectionIntent,
 	requested: Model | undefined,
 	effort: PreparedSelection["effort"],
+	now: EffortStateFields,
 ): SelectionRecordDraft {
 	const record = intent.record;
 	if (record === undefined || record === "none") return {};
 	if (record !== "derive") return record;
+	// A reapplied effort that leaves the effort as it stands is no choice to record.
+	const effortStays =
+		effort !== "keep" &&
+		intent.effort?.kind === "reapply" &&
+		effort.configured === (now.autoThinking ? AUTO_THINKING : now.thinkingLevel) &&
+		(effort.disableReasoning ? ThinkingLevel.Off : effort.level) === now.thinkingLevel;
 	return {
 		...(requested
-			? { model: { selector: formatModelString(requested), role: intent.roles?.[0]?.role ?? "default" } }
+			? {
+					model: {
+						selector: formatModelString(requested),
+						role: intent.recordRole ?? intent.roles?.[0]?.role ?? "default",
+					},
+				}
 			: {}),
-		...(effort !== "keep"
+		...(effort !== "keep" && !effortStays
 			? {
 					effort: {
 						level: effort.disableReasoning ? ThinkingLevel.Off : effort.level,
@@ -109,31 +145,60 @@ function draftRecords(
  * level no default can hold.
  */
 export async function prepareSelection(inputs: PrepareInputs, intent: SelectionIntent): Promise<PreparedSelection> {
-	const { host, hold } = inputs;
-	if (intent.defaultEffort === ThinkingLevel.Off || intent.defaultEffort === ThinkingLevel.Inherit) {
-		throw new Error(`"${intent.defaultEffort}" cannot be the default thinking level`);
-	}
+	const { host } = inputs;
+	refuseDefaultEffort(intent);
 	let requested: Model | undefined;
 	let candidate: Model | undefined;
 	if (intent.model) {
 		if (!host.modelRegistry.hasConfiguredAuth(intent.model)) {
 			throw new Error(`No API key for ${intent.model.provider}/${intent.model.id}`);
 		}
-		requested = await host.modelRegistry.refreshSelectedModelMetadata(intent.model);
+		const target = await host.modelRegistry.refreshSelectedModelMetadata(intent.model);
+		requested = target;
 		// The history the requested model and its likely route need: a route that needs history not read yet is read
 		// too, and the route is chosen again over it. The choice that ends the loop follows the last read, in the step
-		// below.
-		const read: Model[] = [requested];
+		// below. A route's fit check can read history before the loaded cut: the manager loads it, and the choice reads
+		// again.
+		const read: Model[] = [target];
 		await host.loadHistoryFor(read);
 		for (;;) {
-			candidate = host.likelyRoute(requested)?.model ?? requested;
+			candidate = (await host.sessionManager.withHistory(() => host.likelyRoute(target)))?.model ?? target;
 			if (read.includes(candidate)) break;
 			read.push(candidate);
 			await host.loadHistoryFor(read);
 		}
 	}
-	// One synchronous step from the last route choice: the route's resolution, its contexts, and every value they
-	// were computed from.
+	return finishPreparation(inputs, intent, requested, candidate);
+}
+
+/**
+ * Prepare `intent`, which names no model (an effort, roles or a default effort alone), in the caller's synchronous
+ * step: it reads no metadata, credential or history, so nothing it captures can change before a commit in the same
+ * step. Throws as {@link prepareSelection} does; also when the intent names a model.
+ */
+export function prepareSelectionNow(inputs: PrepareInputs, intent: SelectionIntent): PreparedSelection {
+	if (intent.model) throw new Error("A selection that names a model is prepared asynchronously");
+	refuseDefaultEffort(intent);
+	return finishPreparation(inputs, intent, undefined, undefined);
+}
+
+function refuseDefaultEffort(intent: SelectionIntent): void {
+	if (intent.defaultEffort === ThinkingLevel.Off || intent.defaultEffort === ThinkingLevel.Inherit) {
+		throw new Error(`"${intent.defaultEffort}" cannot be the default thinking level`);
+	}
+}
+
+/**
+ * One synchronous step from the last route choice: the route's resolution, its contexts, and every value they were
+ * computed from.
+ */
+function finishPreparation(
+	inputs: PrepareInputs,
+	intent: SelectionIntent,
+	requested: Model | undefined,
+	candidate: Model | undefined,
+): PreparedSelection {
+	const { host, hold } = inputs;
 	const streaming = host.agent.state.isStreaming;
 	const pendingModelReturn = host.pendingModelReturn();
 	const deferred = requested && (streaming ? "streaming" : pendingModelReturn ? "model-return" : undefined);
@@ -162,7 +227,12 @@ export async function prepareSelection(inputs: PrepareInputs, intent: SelectionI
 		...(contexts.staged ? [{ destination: "staged" as const, revision: contexts.staged.builtFrom }] : []),
 		...(contexts.found && hold ? [{ destination: "found" as const, revision: hold.foundRevision }] : []),
 	];
-	const effort = prepareEffort(intent.effort, route?.resolved ?? host.agent.state.model);
+	const now = inputs.effortNow();
+	// A choice of effort alone is fitted to the requested model, as the session's level is that model's; the agent's
+	// route takes it in the commit ({@link commitSelection}).
+	const effortModel =
+		route?.resolved ?? (requested ? host.agent.state.model : inputs.requestedNow()) ?? host.agent.state.model;
+	const effort = prepareEffort(intent.effort, effortModel, host.effortCeiling?.(), now);
 	return {
 		intent,
 		dependencies: captureDependencies({
@@ -181,7 +251,7 @@ export async function prepareSelection(inputs: PrepareInputs, intent: SelectionI
 		...(route ? { route } : {}),
 		effort,
 		contexts,
-		records: draftRecords(intent, requested, effort),
+		records: draftRecords(intent, requested, effort, now),
 		settings: {
 			roles: intent.roles ?? [],
 			...(intent.defaultEffort !== undefined ? { defaultEffort: intent.defaultEffort } : {}),

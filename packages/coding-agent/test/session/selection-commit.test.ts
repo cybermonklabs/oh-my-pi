@@ -231,6 +231,93 @@ describe("row 5 (split state): a selection publishes whole", () => {
 	});
 });
 
+// The same three rows through the public `AgentSession.setModel`, which builds its intent from its options: a person's
+// `/model`, a role choice and an extension's choice all select through it.
+describe("row 5 (split state) through setModel: a model selection publishes whole", () => {
+	it("model_changed exposes the route, effort, context and record of the same setModel", async () => {
+		const fx = await fixture({ seed: manager => manager.appendMessage(user("journal context")) });
+		// The agent holds another list than the journal's context: the selection's commit installs the context.
+		fx.live.agent.replaceMessages([user("agent list")]);
+		const read = () => ({
+			route: fx.live.model?.id,
+			effort: fx.live.agent.state.thinkingLevel,
+			configured: fx.live.configuredThinkingLevel(),
+			context: texts(fx.live.agent),
+			record: fx.manager.buildSessionContext().models.default,
+		});
+		const observed: unknown[] = [];
+		cleanups.push(
+			fx.live.subscribe(event => {
+				if (event.type === "model_changed") observed.push(read());
+			}),
+		);
+		const result = await fx.live.setModel(CLAUDE, "default", { effort: ThinkingLevel.High });
+		const after = {
+			route: CLAUDE.id,
+			effort: ThinkingLevel.High,
+			configured: ThinkingLevel.High,
+			context: ["journal context"],
+			record: claude,
+		};
+		expect({ result, now: read(), observed }).toEqual({ result: { switched: true }, now: after, observed: [after] });
+	});
+
+	it("a rejected context build does not publish part of a setModel", async () => {
+		const fx = await fixture({ seed: manager => manager.appendMessage(user("journal context")) });
+		fx.live.agent.replaceMessages([user("agent list")]);
+		const read = () => ({
+			route: fx.live.model?.id,
+			requested: fx.live.requestedModel?.id,
+			effort: fx.live.agent.state.thinkingLevel,
+			configured: fx.live.configuredThinkingLevel(),
+			context: texts(fx.live.agent),
+			entries: fx.manager.getEntries().length,
+			generation: fx.live.publishedSelection.generation,
+		});
+		const before = read();
+		// The route's context build, after the route step: the history reads before it build too, and pass.
+		const build = fx.manager.buildSessionContext.bind(fx.manager);
+		const fault = spyOn(fx.manager, "buildSessionContext").mockImplementation(buildOptions => {
+			if (buildOptions?.measureOnly && fx.passes > 0) throw new Error("could not build Claude context");
+			return build(buildOptions);
+		});
+		cleanups.push(() => fault.mockRestore());
+		const error = await fx.live.setModel(CLAUDE, "default", { effort: ThinkingLevel.High }).then(
+			() => undefined,
+			(thrown: unknown) => String(thrown),
+		);
+		expect({ error, now: read(), events: fx.events }).toEqual({
+			error: "Error: could not build Claude context",
+			now: before,
+			events: [],
+		});
+	});
+
+	it("a journal observer of a setModel's model record sees its effort and its saved role", async () => {
+		const fx = await fixture({
+			seed: manager => {
+				manager.appendModelChange(gpt);
+				manager.appendThinkingLevelChange(ThinkingLevel.Low, ThinkingLevel.Low);
+			},
+		});
+		const read = () => {
+			const context = fx.manager.buildSessionContext();
+			return {
+				model: context.models.default,
+				effort: context.configuredThinkingLevel,
+				role: fx.settings.getModelRole("default"),
+			};
+		};
+		const seen: unknown[] = [];
+		fx.manager.onEntryAppended = entry => {
+			if (entry.type === "model_change") seen.push(read());
+		};
+		const result = await fx.live.setModel(CLAUDE, "default", { persist: true, effort: ThinkingLevel.High });
+		const after = { model: claude, effort: ThinkingLevel.High, role: claude };
+		expect({ result, seen, now: read() }).toEqual({ result: { switched: true }, seen: [after], now: after });
+	});
+});
+
 describe("row 17 (key): a named choice prepares again", () => {
 	it("an in-place rewrite between prepare and commit sends a named choice back to prepare", async () => {
 		const fx = await fixture({ seed: manager => manager.appendMessage(user("earlier context")) });

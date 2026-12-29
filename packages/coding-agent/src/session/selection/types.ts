@@ -22,13 +22,17 @@ export interface Ticket {
 /**
  * The effort a selection makes: `set` a new choice; `selector` a restore as the selector it is (auto or inherit:
  * prewalk's restoreEffort); `snapshot` an exact restore (a tagged prewalk withdrawal, a preparation's undo); `keep`
- * derived in the commit from the current state.
+ * derived in the commit from the current state; `reapply` the session's selector applied again for the selected
+ * model, read in the preparation's last step (after its awaits, so an effort chosen meanwhile is the one applied):
+ * `auto` stays `auto`, else `preferredDefault` (the model's configured default level), else the current level. It
+ * starts the `auto` bookkeeping over, as `set` does, and is recorded only when it changes the effort.
  */
 export type EffortChoice =
 	| { readonly kind: "set"; readonly level: ConfiguredThinkingLevel | undefined }
 	| { readonly kind: "selector"; readonly level: ConfiguredThinkingLevel | undefined }
 	| { readonly kind: "snapshot"; readonly snapshot: ThinkingSnapshot }
-	| { readonly kind: "keep" };
+	| { readonly kind: "keep" }
+	| { readonly kind: "reapply"; readonly preferredDefault?: ThinkingLevel };
 
 export interface SelectionRecordDraft {
 	readonly model?: { readonly selector: string; readonly role?: string; readonly fallback?: boolean };
@@ -51,6 +55,8 @@ export interface SelectionIntent {
 	readonly defaultEffort?: ConfiguredThinkingLevel | null;
 	/** `"derive"`: the record the commit derives (role from the intent). */
 	readonly record?: SelectionRecordDraft | "derive" | "none";
+	/** The role a derived model record names; default: the first role write's role, else "default". */
+	readonly recordRole?: string;
 	/** A decided choice: the ticket it was decided at. */
 	readonly basis?: Ticket;
 	/** The caller's own veto, asked in the commit's validation. */
@@ -148,3 +154,16 @@ export interface PublishedSelection {
 	readonly configured: ConfiguredThinkingLevel | undefined;
 	readonly generation: number;
 }
+
+/**
+ * A write of the `auto` effort's per-turn state that is no selection (the configured selector stays `auto`), made
+ * through {@link SessionCommitPoint.resolveEffort}: `classified` a user turn's classified level, kept as the base level
+ * once the turn is sent (`pendingBase`, undefined when the turn resolved none); `lowered` a keyword's or an input's
+ * level for the turn alone; `keep-base` the sent turn keeps its pending base level; `release-base` a cut released the
+ * base level, so the next user turn classifies again.
+ */
+export type EffortResolution =
+	| { readonly kind: "classified"; readonly level: Effort; readonly pendingBase: Effort | undefined }
+	| { readonly kind: "lowered"; readonly level: Effort }
+	| { readonly kind: "keep-base" }
+	| { readonly kind: "release-base" };
