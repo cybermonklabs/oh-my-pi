@@ -485,6 +485,14 @@ mod tests {
 		assert_eq!(echo_then_cancel(&["grep", "--line-buffered", "x"], b"hello x\n"), Ok(130));
 	}
 
+	/// grep held back a first line shorter than three bytes (`x\n`) until
+	/// more input came, looking for a byte-order mark it cannot begin.
+	#[cfg(feature = "util.grep")]
+	#[test]
+	fn line_buffered_grep_echoes_each_line_before_the_next() {
+		assert_eq!(round_trips(&["grep", "--line-buffered", "x"]), Ok(0));
+	}
+
 	/// cat reading the console's input, as in an interactive shell with no
 	/// redirect: a cancel while no key is pressed ends it with 130. The read
 	/// blocked in the console until a line ended, where no cancel reached it.
