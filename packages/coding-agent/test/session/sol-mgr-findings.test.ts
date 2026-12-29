@@ -605,3 +605,64 @@ test("a close whose disk queue is held by work it did not start says so, with no
 		warn.mockRestore();
 	}
 }, 30_000);
+
+/**
+ * The composition's own finding, out of scope for the manager member and closed here: `#closeLocked` drains the
+ * closing key inside its disk queue, under `.catch(() => undefined)`, and those drains run BEFORE the close's
+ * own. A drain TAKES the failures it reports (`#takeFailures`), so a failure reported to that catch was gone
+ * from the store by the time the close drained again: the close's report named nothing and `refusedWrites()`
+ * had nothing left to show. The only record left was the latch's "Session persistence error.", which
+ * `#noteDiskFailure` writes for the FIRST failure of a session only; the close rethrows the latch itself just
+ * when entries were released or did not all reach the store, so a close that landed its own entries said
+ * nothing about the refusal it had taken.
+ *
+ * Two measurements shape this cell. The store reports its failure ONCE, which is what taking it means — a store
+ * that kept reporting it would hide the fault, because the close's own drain would find it again. And no write
+ * fails before the close: a failed write moves the disk epoch, after which `#scheduleDiskWork` skips the queued
+ * drain entirely (measured: with a refused subagent write first, the ONLY drain of the closing key in the whole
+ * close is the close's own, at the end), so the phase this cell is about never runs in that shape.
+ */
+test("a refusal an earlier close phase took out of the store is still named by the close", async () => {
+	const session = "/mgr-taken-failure/current.jsonl";
+	const taken = new Error("the refusal the close's first drain took");
+	const backend = new HeldBackend(() => false);
+	class OneShotDrain extends IndexedSessionStorage {
+		armed = false;
+		drains = 0;
+		override async drain(file?: string): Promise<void> {
+			await super.drain(file);
+			if (file !== session) return;
+			this.drains++;
+			if (this.armed) {
+				this.armed = false;
+				throw taken;
+			}
+		}
+	}
+	const storage = new OneShotDrain(backend);
+	await storage.initialize();
+	await storage.writeText(session, transcript(OWNER_ID, "the owner"));
+	const owner = await SessionManager.open(session, undefined, storage, {
+		initialCwd: "/project",
+		suppressBreadcrumb: true,
+	});
+	const warn = vi.spyOn(logger, "warn");
+	const errors = vi.spyOn(logger, "error");
+	storage.armed = true;
+	try {
+		await owner.close();
+		const lines = said(warn, errors);
+		// The failure a phase before the close's own drain took, named by the close that took it.
+		expect(
+			lines.filter(line => line.includes("refused a write, maybe another session's") && line.includes(taken.message))
+				.length,
+		).toBe(1);
+		// The cell is about a phase BEFORE the close's own drain, so it must be sure that phase ran: more than
+		// one drain of the closing key, and the store with nothing left to report afterwards.
+		expect(storage.drains).toBeGreaterThan(1);
+		expect(storage.refusedWritePaths()).toEqual([]);
+	} finally {
+		warn.mockRestore();
+		errors.mockRestore();
+	}
+}, 30_000);

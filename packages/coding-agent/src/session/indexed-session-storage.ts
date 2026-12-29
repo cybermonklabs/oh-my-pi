@@ -11,12 +11,14 @@ import {
 	SessionLeaseLostError,
 	sessionLeaseId,
 	sessionLeaseRoot,
+	sessionWaitSaysAfterMs,
 	SessionWriteConflictError,
 	type SessionStorage,
 	type SessionStorageScope,
 	type SessionStorageStat,
 	type SessionStorageWriter,
 	type SessionStorageWriteOptions,
+	type SessionWriteRefusal,
 	type WriteTextAtomicOptions,
 } from "./session-storage";
 import { SESSION_TITLE_SLOT_BYTES } from "./session-entries";
@@ -351,6 +353,25 @@ export class SessionAppendBatchRolledBackError extends Error {
 }
 
 /**
+ * A synchronous write refused before it accepted a byte, because a delete of the session tree its key falls in was
+ * called before it and has not finished ({@link IndexedSessionStorage.deleteSessionWithArtifacts}). A synchronous
+ * write sets the index and queues its publish in the call, so it cannot wait its turn behind the delete, and the
+ * delete, once its turn comes, removes every key of that tree: accepted, the write's bytes would be erased by an
+ * operation called before it. Refused, the caller hears it at once, and nothing it was told was stored is lost.
+ */
+export class SessionDeletePendingError extends Error {
+	readonly path: string;
+	readonly sessionPath: string;
+
+	constructor(path: string, sessionPath: string) {
+		super(`Session write to ${path} refused: the delete of ${sessionPath}, called before it, has not finished`);
+		this.name = "SessionDeletePendingError";
+		this.path = path;
+		this.sessionPath = sessionPath;
+	}
+}
+
+/**
  * What the index keeps of a path: its size and time, for the synchronous
  * answers (`existsSync`, `statSync`, the listings). No title: every read
  * takes the title from the backend read it makes, with the bytes.
@@ -381,6 +402,12 @@ interface EnqueueOptions {
 	 * skips the task, just before the operation rejects with that failure.
 	 */
 	onAbort?: (error: unknown) => void;
+	/**
+	 * The operation's caller takes a lease fence's refusal of it ({@link SessionLeaseLostError}): a writer, which
+	 * keeps the error, raises it again at its next append, flush and close, and calls its `onError`. A refusal of an
+	 * operation no caller takes stays for the drains (see {@link IndexedSessionStorage.confirmWrites}).
+	 */
+	refusalOwned?: true;
 }
 
 /** An asynchronous write's places in its paths' write order ({@link IndexedSessionStorage}'s `#reserveAsyncWrite`). */
@@ -882,29 +909,48 @@ function keysOfSessions(files: readonly string[]): (key: string) => boolean {
 }
 
 /**
- * A rejection of {@link IndexedSessionStorage.drainSessions} that carries a write failure the scan collected
+ * A rejection of {@link IndexedSessionStorage.drainSessions} that carries the write failures the scan collected
  * AFTER every path it covered went quiet: the scan did its work, and a caller needs no wider drain to be sure
  * the writes settled. A rejection that is not one of these says only that the scan stopped.
+ *
+ * It carries EVERY failure the scan took, each with the key it was refused on ({@link failures}): the scan takes a
+ * failure out of the store's record, so one it took and did not carry would be reported to nobody. {@link failure}
+ * is the first of them, for a caller that reports one.
  *
  * The fact lives in the REJECTION, not on the failure: a mark written onto the error object travels with an error
  * that another path raised, survives into a second scan that reuses it, and cannot be written at all onto a frozen
  * error, where the attempt throws a TypeError of its own in place of the failure.
  */
 export class SessionScanReportedError extends Error {
-	constructor(readonly failure: unknown) {
-		super(toError(failure).message, { cause: failure });
+	/** The first of {@link failures}. */
+	readonly failure: Error;
+
+	constructor(readonly failures: readonly SessionWriteRefusal[]) {
+		const first = failures[0].error;
+		super(
+			failures.length === 1
+				? first.message
+				: `${failures.length} session writes were refused: ${failures.map(({ path, error }) => `${path}: ${error.message}`).join("; ")}`,
+			{ cause: first },
+		);
 		this.name = "SessionScanReportedError";
+		this.failure = first;
 	}
 }
 
-/** Whether `error` says a session scan finished and is reporting a write failure it collected. */
+/** Whether `error` says a session scan finished and is reporting the write failures it collected. */
 export function sessionScanReported(error: unknown): boolean {
 	return error instanceof SessionScanReportedError;
 }
 
-/** The failure a scan rejection carries, or `error` itself for any other rejection. */
+/** The first failure a scan rejection carries, or `error` itself for any other rejection. */
 export function sessionScanFailure(error: unknown): unknown {
 	return error instanceof SessionScanReportedError ? error.failure : error;
+}
+
+/** Every failure a scan rejection carries, each with its key; `undefined` for any other rejection. */
+export function sessionScanFailures(error: unknown): readonly SessionWriteRefusal[] | undefined {
+	return error instanceof SessionScanReportedError ? error.failures : undefined;
 }
 
 export class IndexedSessionStorage implements SessionStorage {
@@ -999,7 +1045,7 @@ export class IndexedSessionStorage implements SessionStorage {
 	 * the drain of every path reports it, once per path. Once a write lands the store accepts writes,
 	 * and the failure counts only against its own paths (see {@link #drainErrors}).
 	 */
-	#unconfirmedFailure: { error: Error; reportedTo: Set<string> } | undefined;
+	#unconfirmedFailure: { error: Error; path: string; reportedTo: Set<string> } | undefined;
 	/** Set by {@link openOnFirstUse} until the first use has opened the storage. */
 	#deferredOpen: (() => Promise<void>) | undefined;
 	/** The deferred open in flight, shared by every use that waits for it. */
@@ -1025,6 +1071,24 @@ export class IndexedSessionStorage implements SessionStorage {
 	 * {@link refresh} whose read is in flight keeps the path's local entry ({@link #refreshWindows}).
 	 */
 	readonly #releasedPaths = new Set<string>();
+	/**
+	 * The key ranges each pending delete took when it was called, until it ends: its session's key and every key
+	 * under that key's own prefix ({@link deleteSessionWithArtifacts}). A synchronous write to one of them is
+	 * refused ({@link SessionDeletePendingError}).
+	 */
+	readonly #pendingDeletes = new Set<{ readonly sessionPath: string; readonly prefix: string }>();
+	/**
+	 * {@link #asyncWriteTail} for a key RANGE: the place a delete took, when it was called, for every key under its
+	 * session's prefix, loaded or not, existing or not. An asynchronous write to a key in the range waits for it.
+	 */
+	readonly #asyncPrefixTail = new Map<string, Promise<void>>();
+	/**
+	 * One set per {@link drainSessions} in progress, collecting every key that took a place in a write order or
+	 * queued a backend operation while it ran, so a write that settled between two of its looks is still covered.
+	 */
+	readonly #scanWindows = new Set<Set<string>>();
+	/** Queued operations whose lease fence refusal a {@link confirmWrites} caller took (see {@link EnqueueOptions.refusalOwned}). */
+	readonly #refusalsTaken = new WeakSet<Promise<void>>();
 	#assertExpectedSize(path: string, expectedSize: number | null | undefined): void {
 		if (expectedSize === undefined) return;
 		const actualSize = this.#index.get(path)?.size ?? null;
@@ -1421,49 +1485,84 @@ export class IndexedSessionStorage implements SessionStorage {
 	}
 
 	/**
+	 * Say that a wait on this store is still going on, from {@link sessionWaitSaysAfterMs} on and again at every such
+	 * interval until the caller stops it with the returned call: the wait's name, the path it waits for (for a scan,
+	 * the first session it was named), how long it has waited, how many paths of the store still hold a write and the
+	 * first five of them. The store says it, not its callers: a guarantee the store owns holds for every caller, and
+	 * one owned by the callers held for three of the manager's fifteen awaits on the store and for no other caller,
+	 * so a wait from anywhere else said nothing, as in the pod that held thirteen sessions about 96 minutes on
+	 * 2026-12-29 with no line naming a path, a duration or a session. Internal: {@link drain}, {@link drainSessions}
+	 * and this store's writers ({@link IndexedSessionStorageWriter.flush}) call it.
+	 */
+	_sayWhileWaiting(wait: string, path: string | undefined, sessions?: ReadonlySet<string>): () => void {
+		const started = Date.now();
+		const timer = setInterval(() => {
+			const pending = this._pathsWithQueuedWrites();
+			logger.warn("A session is still waiting for the session store", {
+				wait,
+				path: path ?? sessions?.values().next().value,
+				waitedMs: Date.now() - started,
+				pending: pending.length,
+				pendingPaths: pending.slice(0, 5),
+				...(sessions === undefined ? {} : { sessions: [...sessions].slice(0, 5) }),
+			});
+		}, sessionWaitSaysAfterMs());
+		// The wait must never hold the event loop open by itself: a process whose work is done exits while a store
+		// wait that nothing else is waiting for is still armed.
+		timer.unref();
+		return () => clearInterval(timer);
+	}
+
+	/**
 	 * Without `path`: quiesce every pending backend op, then report the first failure of a drain-tracked op on any
 	 * path not reported before. With `path`: wait for the ops queued on `path` alone, then report the first failure
 	 * on `path`, else a failure on another path while no write has landed on the store since it (it may be the store
 	 * refusing every write), once per path. A failure on another path after a write landed is never reported to
-	 * `path`'s drain, and a write still in flight on another path is never waited for.
+	 * `path`'s drain, and a write still in flight on another path is never waited for. A wait that lasts says so
+	 * ({@link _sayWhileWaiting}).
 	 */
 	async drain(path?: string): Promise<void> {
-		if (path === undefined) {
-			// Quiesce EVERY pending backend operation, not just the drain-tracked
-			// fire-and-forget publishes: an atomic write whose commit guard passed
-			// just before a terminal seal is still on the wire with
-			// `trackDrain: false`, and a graceful shutdown must not return while
-			// it can still publish under a reopened path. An asynchronous write
-			// still waiting for its turn, or preparing its body, has queued
-			// nothing yet, so its place in the write order counts too.
-			while (this.#drainPending.size > 0 || this.#pathPending.size > 0 || this.#asyncWriteTail.size > 0) {
-				await Promise.allSettled([
-					...this.#drainPending,
-					...this.#pathPending.values(),
-					...this.#asyncWriteTail.values(),
-				]);
+		const stopSaying = this._sayWhileWaiting(`the drain of ${path ?? "the whole store"}`, path);
+		try {
+			if (path === undefined) {
+				// Quiesce EVERY pending backend operation, not just the drain-tracked
+				// fire-and-forget publishes: an atomic write whose commit guard passed
+				// just before a terminal seal is still on the wire with
+				// `trackDrain: false`, and a graceful shutdown must not return while
+				// it can still publish under a reopened path. An asynchronous write
+				// still waiting for its turn, or preparing its body, has queued
+				// nothing yet, so its place in the write order counts too.
+				while (this.#drainPending.size > 0 || this.#pathPending.size > 0 || this.#asyncWriteTail.size > 0) {
+					await Promise.allSettled([
+						...this.#drainPending,
+						...this.#pathPending.values(),
+						...this.#asyncWriteTail.values(),
+					]);
+				}
+				const first = this.#drainErrors.values().next().value;
+				this.#drainErrors.clear();
+				this.#unconfirmedFailure = undefined;
+				if (first) throw first;
+				return;
 			}
-			const first = this.#drainErrors.values().next().value;
-			this.#drainErrors.clear();
-			this.#unconfirmedFailure = undefined;
-			if (first) throw first;
-			return;
-		}
-		// The same ops, on `path` alone: every backend operation queued on it, drain-tracked or not, and each
-		// asynchronous write that took its place in the path's write order. An operation on a path runs after
-		// the ones queued on it before, so the last one queued settles last. With many sessions writing to one
-		// store, a moment with no write in flight on any path need not come, so other paths are not waited for.
-		await this._settlePath(path);
-		const own = this.#drainErrors.get(path);
-		this.#drainErrors.delete(path);
-		const unconfirmed = this.#unconfirmedFailure;
-		if (own) {
-			unconfirmed?.reportedTo.add(path);
-			throw own;
-		}
-		if (unconfirmed && !unconfirmed.reportedTo.has(path)) {
-			unconfirmed.reportedTo.add(path);
-			throw unconfirmed.error;
+			// The same ops, on `path` alone: every backend operation queued on it, drain-tracked or not, and each
+			// asynchronous write that took its place in the path's write order. An operation on a path runs after
+			// the ones queued on it before, so the last one queued settles last. With many sessions writing to one
+			// store, a moment with no write in flight on any path need not come, so other paths are not waited for.
+			await this._settlePath(path);
+			const own = this.#drainErrors.get(path);
+			this.#drainErrors.delete(path);
+			const unconfirmed = this.#unconfirmedFailure;
+			if (own) {
+				unconfirmed?.reportedTo.add(path);
+				throw own;
+			}
+			if (unconfirmed && !unconfirmed.reportedTo.has(path)) {
+				unconfirmed.reportedTo.add(path);
+				throw unconfirmed.error;
+			}
+		} finally {
+			stopSaying();
 		}
 	}
 
@@ -1483,57 +1582,97 @@ export class IndexedSessionStorage implements SessionStorage {
 	 * branch, a move, a delete, a session left behind) both owe this set an entry before they yield. A new caller
 	 * belongs on the list in the close that reads this set ({@link SessionManager.close}), with the cell that proves
 	 * it, not in a repair after a loss.
+	 *
+	 * The rows the scan itself keeps:
+	 *
+	 * - A session the callback has named at any look stays in the scan to its end. A callback that stops naming one
+	 *   (a left session forgotten while the scan waited) does not take that session's paths out of a set they
+	 *   already joined; a write still arriving under it is waited for like any other.
+	 * - WHERE THE SCAN MAY END: at a look that finds every covered path quiet AFTER the job queue it was quiet in has
+	 *   run dry. A quiet look is believed only once a macrotask turn has let every microtask chain already queued
+	 *   run to its end, however many hops it takes; a write such a chain admits was already in progress when the
+	 *   paths looked quiet, and the next look counts it. A write that first waits for I/O or a timer belongs to a
+	 *   producer that had not started, and the scan returns at that look rather than wait for a moment it cannot
+	 *   see coming. No count of microtask turns is the rule: a chain one hop longer passes any count.
+	 * - A key of these sessions that queued work while the scan ran is covered even when no look saw it queued (it
+	 *   settled between two looks), so its failure is reported here, not left to a drain a closed session never runs.
+	 * - EVERY failure the scan takes is reported, each with its key ({@link SessionScanReportedError}).
 	 */
 	async drainSessions(files: () => readonly string[]): Promise<void> {
+		const roots = new Set<string>();
 		const covered = new Set<string>();
-		let failure: unknown;
-		for (;;) {
-			// What is open comes from _openWork, which a backend overrides to add its own work (SQL waits for the
-			// release of a left session's claim there). The paths are read separately, for the failures below.
-			for (const path of this._pathsWithQueuedWrites().filter(keysOfSessions(files()))) covered.add(path);
-			const open = this._openWork(files());
-			if (open.length > 0) {
-				await Promise.allSettled(open);
-				continue;
+		const admitted = new Set<string>();
+		this.#scanWindows.add(admitted);
+		const stopSaying = this._sayWhileWaiting("the scan of the sessions a close named", undefined, roots);
+		let failures: SessionWriteRefusal[];
+		try {
+			// Set by a quiet look, cleared by any look that finds work: only a second quiet look, a macrotask turn
+			// after the first, ends the scan.
+			let settling = false;
+			for (;;) {
+				// The callback is read once per look, and what it names joins the roots for the rest of the scan.
+				for (const file of files()) roots.add(file);
+				const sessions = [...roots];
+				const ofSessions = keysOfSessions(sessions);
+				// What is open comes from _openWork, which a backend overrides to add its own work (SQL waits for the
+				// release of a left session's claim there). The paths are read separately, for the failures below.
+				for (const path of this._pathsWithQueuedWrites()) if (ofSessions(path)) covered.add(path);
+				const open = this._openWork(sessions);
+				if (open.length > 0) {
+					settling = false;
+					await Promise.allSettled(open);
+					continue;
+				}
+				if (!settling) {
+					settling = true;
+					const turn = Promise.withResolvers<void>();
+					setImmediate(turn.resolve);
+					await turn.promise;
+					continue;
+				}
+				// Every path the scan covered is quiet NOW, and this turn does not yield again before it has taken
+				// their failures: after a close nothing drains these paths again, so an await here would both widen
+				// the window a new write can arrive in and leave a failure reported to nobody. The failures are read
+				// from the store's own record rather than through drain(), which would yield.
+				//
+				// A path whose write FAILED BEFORE this scan began holds no queued work, so no look above can see it.
+				// Its failure is NOT taken here: a sibling manager may hold that session open, and its own drain owes
+				// it the report. A closing session says what it can see instead ({@link refusedWrites}), so the
+				// refusal is not silent and is still there for the manager it belongs to.
+				for (const path of admitted) if (ofSessions(path)) covered.add(path);
+				failures = this.#takeFailures(covered);
+				break;
 			}
-			// Every path the scan covered is quiet NOW, and this turn does not yield again before it has taken
-			// their failures: a write that failed on one of them left its failure for that path's own drain, and
-			// after a close nothing drains these paths again, so an await here would both widen the window a new
-			// write can arrive in and leave the failure reported to nobody. The failures are read from the
-			// store's own record rather than through drain(), which would yield.
-			//
-			// A path whose write FAILED BEFORE this scan began holds no queued work, so no look above can see it.
-			// Its failure is NOT taken here: a sibling manager may hold that session open, and its own drain owes
-			// it the report. A closing session says what it can see instead ({@link refusedWritePaths}), so the
-			// refusal is not silent and is still there for the manager it belongs to.
-			for (const path of covered) failure ??= this.#takeFailure(path);
-			// Then one more look, with the microtasks of that turn let through first: a write a caller queued
-			// while the scan was reading the last path (a `queueMicrotask`, the continuation of an append that
-			// had just resumed) has taken its place by then, and it is still this scan's to wait for. The
-			// failures above were taken BEFORE this yield, so nothing queued here can carry one away.
-			await Promise.resolve();
-			if (this._openWork(files()).length === 0) break;
+		} finally {
+			this.#scanWindows.delete(admitted);
+			stopSaying();
 		}
-		if (failure !== undefined) throw new SessionScanReportedError(failure);
+		if (failures.length > 0) throw new SessionScanReportedError(failures);
 	}
 
 	/**
-	 * The failure stored for `path`, taken out of the store's record so it is reported once, or `undefined`. The
-	 * synchronous half of {@link drain}: no await, so a caller keeps the quiet it has just observed.
+	 * The failures stored for `paths`, each taken out of the store's record so it is reported once, with its key:
+	 * every one, not the first, because a failure taken is a failure no later drain can report. A failure on another
+	 * path while no write has landed since it (it may be the store refusing every write) is reported once, under its
+	 * own key, when one of `paths` has not been told of it. The synchronous half of {@link drain}: no await, so a
+	 * caller keeps the quiet it has just observed.
 	 */
-	#takeFailure(path: string): unknown {
-		const own = this.#drainErrors.get(path);
-		this.#drainErrors.delete(path);
+	#takeFailures(paths: Iterable<string>): SessionWriteRefusal[] {
+		const taken: SessionWriteRefusal[] = [];
 		const unconfirmed = this.#unconfirmedFailure;
-		if (own !== undefined) {
+		let owesUnconfirmed = false;
+		for (const path of paths) {
+			const own = this.#drainErrors.get(path);
+			if (own !== undefined) {
+				this.#drainErrors.delete(path);
+				taken.push({ path, error: own });
+			} else if (unconfirmed && !unconfirmed.reportedTo.has(path)) owesUnconfirmed = true;
 			unconfirmed?.reportedTo.add(path);
-			return own;
 		}
-		if (unconfirmed && !unconfirmed.reportedTo.has(path)) {
-			unconfirmed.reportedTo.add(path);
-			return unconfirmed.error;
+		if (unconfirmed && owesUnconfirmed && !taken.some(({ error }) => error === unconfirmed.error)) {
+			taken.push({ path: unconfirmed.path, error: unconfirmed.error });
 		}
-		return undefined;
+		return taken;
 	}
 
 	/**
@@ -1552,6 +1691,15 @@ export class IndexedSessionStorage implements SessionStorage {
 	 */
 	refusedWritePaths(): readonly string[] {
 		return [...this.#drainErrors.keys()];
+	}
+
+	/**
+	 * {@link SessionStorage.refusedWrites}: every failure {@link refusedWritePaths} names, with its error, read
+	 * WITHOUT taking it. A close that names only the paths, or only some of them, leaves the errors of the rest to
+	 * vanish at process exit.
+	 */
+	refusedWrites(): readonly SessionWriteRefusal[] {
+		return Array.from(this.#drainErrors, ([path, error]) => ({ path, error }));
 	}
 
 	/** What is open now on the session files `files` and their subagents' transcripts ({@link keysOfSessions}). */
@@ -1613,9 +1761,30 @@ export class IndexedSessionStorage implements SessionStorage {
 	 * one failed. The path tail is installed synchronously by `#enqueuePaths`,
 	 * so a caller confirming immediately after `writeTextSync` observes its own
 	 * write rather than a later one.
+	 *
+	 * The caller takes that operation's lease fence refusal: it hears it here, and
+	 * a session manager, the caller this exists for, republishes the entries
+	 * elsewhere or stops. A refusal of a raw synchronous write that no caller
+	 * confirms has no such owner, so it stays for the drains: before this, every
+	 * fence refusal was dropped on that assumption, and a raw write's bytes were
+	 * absent with no failure recorded, no drain reporting it and no line saying it.
 	 */
 	confirmWrites(path: string): Promise<void> {
-		return this.#awaitPath(path);
+		const queued = this.#awaitPath(path);
+		this.#refusalsTaken.add(queued);
+		return queued;
+	}
+
+	/**
+	 * Refuse a synchronous write to `path` while a delete called before it holds the tree `path` falls in
+	 * ({@link SessionDeletePendingError}): the write could not wait its turn, and the delete would erase it.
+	 */
+	#refuseUnderPendingDelete(path: string): void {
+		for (const pending of this.#pendingDeletes) {
+			if (path === pending.sessionPath || path.startsWith(pending.prefix)) {
+				throw new SessionDeletePendingError(path, pending.sessionPath);
+			}
+		}
 	}
 
 	/**
@@ -1634,6 +1803,7 @@ export class IndexedSessionStorage implements SessionStorage {
 	}
 
 	writeTextSync(path: string, content: string, options?: SessionStorageWriteOptions): void {
+		this.#refuseUnderPendingDelete(path);
 		this.#requireLoaded(path);
 		this.#assertExpectedSize(path, options?.expectedSize);
 		this.#queueFullWrite(path, this.#bodies.text(path, content), options?.expectedSize);
@@ -1648,6 +1818,7 @@ export class IndexedSessionStorage implements SessionStorage {
 	 * joined lines (see {@link FullBodies.linesSync}).
 	 */
 	writeLinesSync(path: string, lines: Iterable<string>, options?: SessionStorageWriteOptions): void {
+		this.#refuseUnderPendingDelete(path);
 		this.#requireLoaded(path);
 		this.#assertExpectedSize(path, options?.expectedSize);
 		this.#queueFullWrite(path, this.#bodies.linesSync(path, lines), options?.expectedSize);
@@ -2441,89 +2612,88 @@ export class IndexedSessionStorage implements SessionStorage {
 	}
 
 	async deleteSessionWithArtifacts(sessionPath: string): Promise<void> {
-		// The artifact keys can be named only once the index is open, so this is the one write path that must
-		// wait for the open before it reserves them. The SESSION key's place is taken first all the same, and it
-		// is KEPT: a delete that has reserved nothing is invisible to a close's scan, which then returns while it
-		// is in flight, and a delete that gives its place up to take a new one after the open runs AFTER a write
-		// admitted meanwhile, which that write's bytes then do not survive. Keeping the place is the order half
-		// of the drain invariant (see {@link drainSessions}): the position taken before the yield is the position
-		// the work runs in.
-		const reservation = this.#reserveAsyncWrite([sessionPath]);
+		// The delete takes its WHOLE place when it is called, before it waits for anything, the store's open among
+		// them: the session's key, and the key RANGE under that key's own stem (`<stem>/`), the raw prefix the
+		// backend's range delete takes. Before the open the index knows none of the keys in that range, and it does
+		// not need to: the place is a key prefix, not a set of loaded entries, so it covers every key that will be in
+		// the range when the delete runs, loaded or not, existing or not. Only this spelling: a key of another
+		// spelling of the directory (`target.jsonl`, `./target.jsonl`, the absolute key) stays out of the place, as
+		// the delete has always left it.
+		//
+		// Taking the artifact keys one by one once the open had named them lost writes two ways. An asynchronous
+		// write to an artifact, called after the delete, took that key's place before the delete did, landed, and
+		// was erased. A rename from an artifact onto the session key, called while the open was held, waited for
+		// the delete's session place, and the delete waited for the rename's artifact place: neither ever ran.
+		// A synchronous write to a key of the tree cannot wait for any place, so it is refused while the delete is
+		// pending (#refuseUnderPendingDelete), before it accepts a byte.
+		//
+		// Keeping the place, all of it, is the order half of the drain invariant (see {@link drainSessions}): the
+		// position taken before the yield is the position the work runs in, and a write called later lands after it.
+		const artifactsDir = sessionPath.slice(0, -6);
+		const prefix = artifactsDir.endsWith("/") ? artifactsDir : `${artifactsDir}/`;
+		const pending = { sessionPath, prefix };
+		this.#pendingDeletes.add(pending);
+		const reservation = this.#reserveAsyncWrite([sessionPath], [prefix]);
 		// See #publishAtomic on why this rejection belongs to no caller here; the turn is awaited below.
 		reservation.turn.catch(() => {});
 		try {
-			await this.#deleteSessionWithArtifacts(sessionPath, reservation);
+			if (this.#deferredOpen) await this.pendingOpen();
+			await reservation.turn;
+			await this.#deleteSessionWithArtifacts(sessionPath, artifactsDir, prefix);
 		} finally {
+			this.#pendingDeletes.delete(pending);
 			reservation.release();
 		}
 	}
 
-	async #deleteSessionWithArtifacts(sessionPath: string, reserved: AsyncWriteReservation): Promise<void> {
-		if (this.#deferredOpen) await this.pendingOpen();
-		const artifactsDir = sessionPath.slice(0, -6);
-		const prefix = artifactsDir.endsWith("/") ? artifactsDir : `${artifactsDir}/`;
+	/** The work of {@link deleteSessionWithArtifacts}, once every write called before it on its place has settled. */
+	async #deleteSessionWithArtifacts(sessionPath: string, artifactsDir: string, prefix: string): Promise<void> {
+		// The refresh captures rows committed so far. SQL, and Redis with a done
+		// path index, also remove directory rows found when deletion takes its
+		// locks. Redis without a done index removes only the captured paths.
+		await this.refresh({ prefixes: [prefix], paths: [sessionPath] });
+		const sessionEntry = this.#index.get(sessionPath);
+		if (!sessionEntry) throw enoent(sessionPath);
+
 		// The keys spelled under the session key's own stem, as the delete has always selected them (by the raw
 		// prefix the backend's range delete takes, never by another spelling of the directory or the directory they
-		// resolve to): a key of another spelling (`target.jsonl`, `./target.jsonl`, the absolute key) stays.
-		const sessionPaths = (): string[] => [sessionPath, ...this.#keysWithPrefix(prefix)];
-		// The artifact keys, nameable only now, take their places beside the session key's reservation, which this
-		// call has held since before the open. The work waits for both turns and runs in both places.
-		const artifacts = this.#reserveAsyncWrite(this.#keysWithPrefix(prefix));
-		artifacts.turn.catch(() => {});
-		const ordered = (async () => {
-			await reserved.turn;
-			await artifacts.turn;
-			// The refresh captures rows committed so far. SQL, and Redis with a done
-			// path index, also remove directory rows found when deletion takes its
-			// locks. Redis without a done index removes only the captured paths.
-			await this.refresh({ prefixes: [prefix], paths: [sessionPath] });
-			const sessionEntry = this.#index.get(sessionPath);
-			if (!sessionEntry) throw enoent(sessionPath);
+		// resolve to). An artifact indexed since the call is removed too, once what was queued on it BEFORE the
+		// call settles: nothing synchronous has queued on the tree since (refused), and an asynchronous write
+		// called since waits behind this delete.
+		const paths = [sessionPath, ...this.#keysWithPrefix(prefix)];
+		for (const path of paths) await this.#awaitPath(path);
 
-			// An artifact indexed since the call is removed too, once what is queued on it settles.
-			const paths = sessionPaths();
-			for (const path of paths) await this.#awaitPath(path);
+		const previous = new Map<string, IndexEntry>();
+		for (const path of paths) {
+			const entry = this.#index.get(path);
+			if (entry) previous.set(path, entry);
+			this.#index.delete(path);
+		}
+		for (const [path, entry] of previous) {
+			this.#pushFrame(path, { mtimeMs: sessionEntry.mtimeMs, previous: entry, removal: true });
+		}
 
-			const previous = new Map<string, IndexEntry>();
-			for (const path of paths) {
-				const entry = this.#index.get(path);
-				if (entry) previous.set(path, entry);
-				this.#index.delete(path);
-			}
-			for (const [path, entry] of previous) {
-				this.#pushFrame(path, { mtimeMs: sessionEntry.mtimeMs, previous: entry, removal: true });
-			}
-
-			try {
-				await this.#enqueuePaths(paths, () => this.#backend.remove(paths, prefix), { trackDrain: false });
-				for (const [path] of previous) this.#dropFrame(path, sessionEntry.mtimeMs);
-			} catch (err) {
-				// A failed removal restores every index entry, even when the backend
-				// already deleted the content (the reply was lost): the session
-				// stays present but unconfirmed, and an append extends whatever the
-				// backend holds.
-				for (const [path] of previous) this.#failFrame(path, sessionEntry.mtimeMs);
-				throw toError(err);
-			}
-			// Tool artifacts and sidecars stay on local disk whatever holds the
-			// transcripts, so removing the session removes them as the file
-			// backend's delete does.
-			try {
-				await fs.promises.rm(artifactsDir, { recursive: true, force: true });
-			} catch (err) {
-				const error = toError(err);
-				throw new Error(
-					`Session deleted but failed to remove artifacts directory ${artifactsDir}: ${error.message}`,
-					{
-						cause: error,
-					},
-				);
-			}
-		})();
 		try {
-			await ordered;
-		} finally {
-			artifacts.release();
+			await this.#enqueuePaths(paths, () => this.#backend.remove(paths, prefix), { trackDrain: false });
+			for (const [path] of previous) this.#dropFrame(path, sessionEntry.mtimeMs);
+		} catch (err) {
+			// A failed removal restores every index entry, even when the backend
+			// already deleted the content (the reply was lost): the session
+			// stays present but unconfirmed, and an append extends whatever the
+			// backend holds.
+			for (const [path] of previous) this.#failFrame(path, sessionEntry.mtimeMs);
+			throw toError(err);
+		}
+		// Tool artifacts and sidecars stay on local disk whatever holds the
+		// transcripts, so removing the session removes them as the file
+		// backend's delete does.
+		try {
+			await fs.promises.rm(artifactsDir, { recursive: true, force: true });
+		} catch (err) {
+			const error = toError(err);
+			throw new Error(`Session deleted but failed to remove artifacts directory ${artifactsDir}: ${error.message}`, {
+				cause: error,
+			});
 		}
 	}
 
@@ -2541,6 +2711,7 @@ export class IndexedSessionStorage implements SessionStorage {
 	}
 
 	_truncateForWriter(path: string): number {
+		this.#refuseUnderPendingDelete(path);
 		const mtimeMs = this.#allocMtimeMs();
 		this.#pushFrame(path, { mtimeMs, previous: this.#index.get(path) });
 		this.#setIndex(path, 0, mtimeMs);
@@ -2555,13 +2726,15 @@ export class IndexedSessionStorage implements SessionStorage {
 				if (error) throw error;
 				await this.#backend.truncate(path, mtimeMs);
 			},
-			{ trackDrain: true },
+			// The writer that queued it takes a fence refusal: it keeps the error and raises it again.
+			{ trackDrain: true, refusalOwned: true },
 		);
 		this.#trackFrame(path, mtimeMs, tracked);
 		return tracked;
 	}
 
 	_appendForWriter(path: string, line: string): IndexAppend {
+		this.#refuseUnderPendingDelete(path);
 		const mtimeMs = this.#allocMtimeMs();
 		const previous = this.#index.get(path);
 		const size = (previous?.size ?? 0) + byteLength(line);
@@ -2623,7 +2796,8 @@ export class IndexedSessionStorage implements SessionStorage {
 					throw err;
 				}
 			},
-			{ trackDrain: true, abortOnPredecessorFailure: true, onAbort: fail },
+			// The writer that queued the lines takes a fence refusal: it keeps the error and raises it again.
+			{ trackDrain: true, abortOnPredecessorFailure: true, onAbort: fail, refusalOwned: true },
 		);
 		this.#gathering.set(path, lines);
 	}
@@ -2813,13 +2987,18 @@ export class IndexedSessionStorage implements SessionStorage {
 				// was not the whole store's.
 				if (wrote !== false) this.#unconfirmedFailure = undefined;
 			});
-		const tracked = operation.catch(err => {
+		const tracked: Promise<void> = operation.catch(err => {
 			const error = toError(err);
-			// A write the claim fence refused changed nothing, and its caller
-			// republishes those entries elsewhere: no durable write is missing.
-			if (options.trackDrain && !(error instanceof SessionLeaseLostError)) {
-				for (const path of unique) if (!this.#drainErrors.has(path)) this.#drainErrors.set(path, error);
-				this.#unconfirmedFailure ??= { error, reportedTo: new Set() };
+			if (options.trackDrain) {
+				// A write the claim fence refused changed nothing, and it is no sign of the store refusing every
+				// write. It is the drains' to report unless a caller took it (a writer, a confirmWrites caller): a
+				// session manager republishes those entries elsewhere or stops. A raw synchronous write has no such
+				// owner, and dropping its refusal left its bytes absent with nothing recorded, reported or said.
+				const fenced = error instanceof SessionLeaseLostError;
+				if (!fenced || !(options.refusalOwned || this.#refusalsTaken.has(tracked))) {
+					for (const path of unique) if (!this.#drainErrors.has(path)) this.#drainErrors.set(path, error);
+				}
+				if (!fenced) this.#unconfirmedFailure ??= { error, path: unique[0], reportedTo: new Set() };
 			}
 			throw error;
 		});
@@ -2828,6 +3007,7 @@ export class IndexedSessionStorage implements SessionStorage {
 			this.#pathTails.set(path, tail);
 			this.#pathPending.set(path, tracked);
 		}
+		for (const window of this.#scanWindows) for (const path of unique) window.add(path);
 		tail.finally(() => {
 			for (const path of unique) {
 				if (this.#pathTails.get(path) === tail) this.#pathTails.delete(path);
@@ -2871,22 +3051,41 @@ export class IndexedSessionStorage implements SessionStorage {
 	 * lets the writes behind it go, but never before the writes ahead of it: a
 	 * write that fails early rejects only its own caller, and lets no later
 	 * write past those ahead of it.
+	 *
+	 * `prefixes` takes a place for every key that starts with one of them, as a
+	 * delete takes its tree ({@link deleteSessionWithArtifacts}): the write waits
+	 * for every write called before it on a key in the range, and a write called
+	 * after it on such a key waits for it, whether or not the key is loaded or
+	 * exists yet.
 	 */
-	#reserveAsyncWrite(paths: readonly string[]): AsyncWriteReservation {
+	#reserveAsyncWrite(paths: readonly string[], prefixes: readonly string[] = []): AsyncWriteReservation {
 		const unique = uniquePaths(paths);
 		const ahead: Promise<void>[] = [];
 		for (const path of unique) {
 			const tail = this.#asyncWriteTail.get(path);
 			if (tail) ahead.push(tail);
 		}
+		for (const [range, tail] of this.#asyncPrefixTail) {
+			const overlaps =
+				unique.some(path => path.startsWith(range)) ||
+				prefixes.some(own => own.startsWith(range) || range.startsWith(own));
+			if (overlaps) ahead.push(tail);
+		}
+		for (const own of prefixes) {
+			for (const [path, tail] of this.#asyncWriteTail) if (path.startsWith(own)) ahead.push(tail);
+		}
 		const settled = Promise.withResolvers<void>();
 		const tail = ahead.length === 0 ? settled.promise : Promise.all([...ahead, settled.promise]).then(() => {});
 		for (const path of unique) this.#asyncWriteTail.set(path, tail);
+		for (const range of prefixes) this.#asyncPrefixTail.set(range, tail);
+		for (const window of this.#scanWindows) for (const path of unique) window.add(path);
 		void tail.then(() => {
 			for (const path of unique) {
 				if (this.#asyncWriteTail.get(path) === tail) this.#asyncWriteTail.delete(path);
 				this._evictReleasedPath(path);
 			}
+			for (const range of prefixes)
+				if (this.#asyncPrefixTail.get(range) === tail) this.#asyncPrefixTail.delete(range);
 		});
 		const queued = (): Promise<void> =>
 			unique.length === 1
@@ -2923,6 +3122,9 @@ class IndexedSessionStorageWriter implements SessionStorageWriter {
 	#error: Error | undefined;
 	#onError: ((err: Error) => void) | undefined;
 	#pendingChain: Promise<void> = Promise.resolve();
+	/** How many callers of {@link flush} are waiting now, and the line their wait says while one is. */
+	#waiters = 0;
+	#stopSaying: (() => void) | undefined;
 
 	constructor(
 		storage: IndexedSessionStorage,
@@ -2981,7 +3183,21 @@ class IndexedSessionStorageWriter implements SessionStorageWriter {
 
 	async flush(): Promise<void> {
 		if (this.#error) throw this.#error;
-		await this.#pendingChain;
+		// A close waits here (its writer's close is a flush) before it ever drains the store: measured on PostgreSQL,
+		// a close whose append was held waited here with no line at all. The line is the writer's, not each caller's:
+		// the manager confirms every appended entry with a flush, so a held store with a hundred entries queued would
+		// otherwise say the same wait a hundred times an interval.
+		if (this.#waiters++ === 0) {
+			this.#stopSaying = this.#storage._sayWhileWaiting(
+				`the drain of the writer appending to ${this.#path}`,
+				this.#path,
+			);
+		}
+		try {
+			await this.#pendingChain;
+		} finally {
+			if (--this.#waiters === 0) this.#stopSaying?.();
+		}
 		if (this.#error) throw this.#error;
 	}
 

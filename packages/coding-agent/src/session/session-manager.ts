@@ -266,6 +266,7 @@ import {
 	sessionIdRowKey,
 	sessionLeaseId,
 	sessionLeaseRoot,
+	sessionWaitSaysAfterMs,
 } from "./session-storage";
 import { type SessionTitleUpdate, serializeTitleSlot } from "./session-title-slot";
 import {
@@ -370,21 +371,10 @@ const EXCLUSIVE_STOP_HOLDER_LOOKUP_MS = 2000;
 /** How often an open that waits on a session's file lease (see `#waitForOpenFileClaim`) tries to take it again. */
 const OPEN_FILE_CLAIM_RETRY_MS = 100;
 
-/**
- * How long a close or a flush waits for the store before it says what it waits for, and how often it says it again
- * ({@link SessionManager.#sayWhileWaiting}). Short enough that an operator reading a log sees the wait while the
- * session is still in it, long enough that an ordinary busy store says nothing. `OMP_SESSION_WAIT_SAYS_MS` sets it,
- * and {@link setSessionWaitSaysAfterMs} sets it in process, which is the only way under `bun test`: the test
- * preload strips every `OMP_` variable that is not `OMP_TEST_`.
- */
-const SESSION_WAIT_SAYS_AFTER_MS = 5_000;
-
-let sessionWaitSaysAfterMs = Number(process.env.OMP_SESSION_WAIT_SAYS_MS) || SESSION_WAIT_SAYS_AFTER_MS;
-
-/** Set how long a close or a flush waits before it says what it waits for; `undefined` restores the default. */
-export function setSessionWaitSaysAfterMs(ms: number | undefined): void {
-	sessionWaitSaysAfterMs = ms ?? SESSION_WAIT_SAYS_AFTER_MS;
-}
+// One interval for both sayers. The store says its own waits and this manager says the phases the store cannot
+// see, so a test that shortens the interval must shorten BOTH: while these were two values, a cell set the
+// manager's to 50 ms and then waited ten seconds for a line the store was still holding for five.
+export { setSessionWaitSaysAfterMs } from "./session-storage";
 
 /**
  * `moveTo` refused and left the session where it was: another live omp
@@ -9126,7 +9116,7 @@ export class SessionManager {
 				pendingPaths: pending.slice(0, 5),
 				sessionFile: this.#sessionFile,
 			});
-		}, sessionWaitSaysAfterMs);
+		}, sessionWaitSaysAfterMs());
 		timer.unref();
 		try {
 			return await step();
@@ -9234,12 +9224,21 @@ export class SessionManager {
 						refusals.set(error, failed ?? refusals.get(error));
 				}
 			};
-			// The call is INSIDE the wait, as a thunk: a store whose drain throws before it returns a promise would
-			// otherwise reject this close from its own `finally`, past the scan and the fallback below, with the
-			// subagents' writes never waited for.
-			await this.#sayWhileWaiting(`the drain of ${closing ?? "this session"}`, closing, () =>
-				this.#storage.drain(closing),
-			).catch(error => takeRefusals([{ path: closing, error }]));
+			// What the close's own earlier phases already took out of the store (see {@link #closeDrainFailures}),
+			// first: a failure named twice is one entry in the map, and a failure named nowhere was the fault.
+			takeRefusals(this.#closeDrainFailures.splice(0));
+			// The call sits INSIDE the try with its await: a store whose drain throws before it returns a promise
+			// would otherwise reject this close from its own `finally`, past the scan and the fallback below, with
+			// the subagents' writes never waited for. The WAIT itself is not named here: a store wait is said by
+			// the store, once, for every caller (IndexedSessionStorage.drain and its writer), where a wrapper here
+			// would cover these three calls and leave the twelve others, and every caller outside this file,
+			// silent. The waits this manager still names are its own: the disk-work queue, the confirmations, the
+			// rewrites and the copies, none of which the store can see.
+			try {
+				await this.#storage.drain(closing);
+			} catch (error) {
+				takeRefusals([{ path: closing, error }]);
+			}
 			// The transcripts of this session's subagents land too: the process may exit once its owner closed. So
 			// do those of each session this manager left, whose subagents may still write. On SQL such a write has
 			// no claim of its own, so once the left session's claim has gone nothing else at exit waits for it.
@@ -9255,9 +9254,7 @@ export class SessionManager {
 				// paths were quiet arrives as a SessionScanReportedError, and needs no second drain.
 				let scanned = false;
 				try {
-					await this.#sayWhileWaiting("the scan of this session and the sessions it left", closing, () =>
-						scan(() => this.#pathsStillWritable(closing)),
-					);
+					await scan(() => this.#pathsStillWritable(closing));
 					scanned = true;
 				} catch (error) {
 					// A scan that collected several hands each back with its own path, in `failures`; one that reports
@@ -9272,13 +9269,17 @@ export class SessionManager {
 					scanned = sessionScanReported(error);
 				}
 				if (!scanned)
-					await this.#sayWhileWaiting("the drain of the whole store", undefined, () =>
-						this.#storage.drain(),
-					).catch(error => takeRefusals([{ error }]));
+					try {
+						await this.#storage.drain();
+					} catch (error) {
+						takeRefusals([{ error }]);
+					}
 			} else
-				await this.#sayWhileWaiting("the drain of the whole store", undefined, () => this.#storage.drain()).catch(
-					error => takeRefusals([{ error }]),
-				);
+				try {
+					await this.#storage.drain();
+				} catch (error) {
+					takeRefusals([{ error }]);
+				}
 			// A refusal recorded before the scan began sits on a path with nothing queued, so no scan can see it,
 			// and it belongs to the manager that holds that session: its own drain must still report it. This
 			// close says EVERY one of them is there, with its path and the store's own message, and takes none: a
@@ -9605,6 +9606,22 @@ export class SessionManager {
 	}
 
 	/**
+	 * A failure a drain inside {@link #closeLocked} took out of the store, kept for the report in {@link close}.
+	 *
+	 * `drain(path)` TAKES the failures it reports, and those two drains ran under `.catch(() => undefined)`: the
+	 * close's own drain, which runs later, then found nothing and the close named nothing. The store's record is
+	 * empty too, so `refusedWrites()` cannot show it either. The latch does not cover it: the first failure of a
+	 * session logs "Session persistence error." once (`#diskFailureLogged`), and a SECOND refusal — a subagent's
+	 * write, say — is latched silently and only rethrown from the close when the entries were released or not all
+	 * of them reached the store. An ordinary close that landed its own entries reports it nowhere.
+	 */
+	#closeDrainFailures: { path?: string; error: unknown }[] = [];
+
+	#keepCloseDrainFailure(error: unknown): void {
+		this.#closeDrainFailures.push({ path: this.#closingPath(), error });
+	}
+
+	/**
 	 * Every wait here says what it waits for ({@link #sayWhileWaiting}), each under its own name: the close that
 	 * held a pod for 96 minutes reached the store through these phases, which ran before the first wait that said
 	 * anything, so an operator watching the log saw a session that had not started waiting yet.
@@ -9643,7 +9660,7 @@ export class SessionManager {
 			this.#scheduleDiskWork(async () => {
 				await this.#storage.drain(this.#closingPath());
 			}),
-		).catch(() => undefined);
+		).catch(error => this.#keepCloseDrainFailure(error));
 		await this.#sayWhileWaiting(`the confirmations of ${closing}`, this.#closingPath(), () =>
 			Promise.all(this.#pendingAppendConfirmations),
 		);
@@ -9666,7 +9683,7 @@ export class SessionManager {
 				this.#scheduleDiskWork(async () => {
 					await this.#storage.drain(this.#closingPath());
 				}),
-			).catch(() => undefined);
+			).catch(error => this.#keepCloseDrainFailure(error));
 		}
 		// A deferring backend rejected an append while closing: append the
 		// missing tail again, which needs no full rewrite.

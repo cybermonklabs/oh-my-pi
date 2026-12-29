@@ -16,8 +16,9 @@
  * key under any other spelling of the directory stays where it is. A listing
  * ({@link listTranscriptTree}) walks the directory, as it always has.
  */
+import * as fs from "node:fs";
 import * as path from "node:path";
-import { isEnoent } from "@oh-my-pi/pi-utils";
+import { isEexist, isEnoent } from "@oh-my-pi/pi-utils";
 import { SESSION_TITLE_SLOT_BYTES } from "./session-entries";
 import { transcriptByteChunks } from "./session-loader";
 import {
@@ -25,11 +26,14 @@ import {
 	artifactsTreeKeys,
 	artifactsTreeScope,
 	artifactsTreeStems,
+	FileSessionStorage,
 	LINE_STREAM_CHUNK,
 	retryRacedRead,
 	type SessionStorage,
 	type SessionStorageWriter,
+	sessionStagingPath,
 } from "./session-storage";
+import { eexist } from "./session-storage-errors";
 import { parseTitleSlotFromContent, titleUpdateFromSlot } from "./session-title-slot";
 
 /**
@@ -96,8 +100,9 @@ function treePlacements(
  * what {@link treePlacements} selects. A key-indexed storage passes `*` so
  * the session's draft row goes too. Never replaces: a file already at the
  * destination (one the filesystem copy of the artifacts directory already
- * placed, one written there since, or one an earlier placement of this copy
- * took) wins. Returns the files it copied.
+ * placed, one written there since, also while this copy read its source, or
+ * one an earlier placement of this copy took) wins, and that copy is dropped
+ * ({@link copyTranscript}). Returns the files it copied.
  */
 export async function copyTranscriptTree(
 	storage: SessionStorage,
@@ -111,9 +116,16 @@ export async function copyTranscriptTree(
 	// reads every tree the copy selects from and the destination's.
 	await storage.refresh?.(artifactsTreeScope(...artifactsTreeStems(fromDir), toDir));
 	for (const { from, to } of treePlacements(storage, fromDir, toDir, pattern)) {
+		// Only a shortcut past a destination taken already: the copy's own publish is what refuses one taken later.
 		if (await storage.exists(to)) continue;
-		// Removed since the listing: nothing left to copy.
-		if (!(await copyTranscript(storage, from, to))) continue;
+		try {
+			// Removed since the listing: nothing left to copy.
+			if (!(await copyTranscript(storage, from, to))) continue;
+		} catch (err) {
+			// Taken while this copy read its source: the write that landed there was accepted, and it wins.
+			if (isEexist(err)) continue;
+			throw err;
+		}
 		copied.push({ from, to });
 	}
 	return copied;
@@ -126,30 +138,78 @@ export async function copyTranscriptTree(
  * most), and a store that yields a chunk per stored part (SQL: about one per
  * line) is not appended to once per part; a store without chunked reads (an SDK
  * store) yields its text as one chunk, which is appended whole. A title slot at its
- * head is set on `to` as a whole write would set it. Returns false, leaving
- * nothing at `to`, when `from` is gone; any other failure removes the partial
- * copy and throws. A full rewrite or delete of `from` between two chunks
- * removes the partial copy and copies `from` again from its start, as often
- * as {@link retryRacedRead} allows.
+ * head is set on the copy as a whole write would set it. A full rewrite or delete
+ * of `from` between two chunks removes the partial copy and copies `from` again
+ * from its start, as often as {@link retryRacedRead} allows.
+ *
+ * The copy is STAGED under a key of its own beside `to` ({@link sessionStagingPath})
+ * and published at `to` only while `to` is absent, in one step no write comes
+ * between ({@link publishNoReplace}). Writing `to` itself lost accepted writes: the
+ * copy reads its source for as long as the source takes, a write that lands at `to`
+ * meanwhile (a subagent of the new session, another client) was accepted, and
+ * opening `to` for writing truncated it, while the cleanup of a failed copy
+ * unlinked it. Returns false, leaving nothing at `to`, when `from` is gone;
+ * rejects with EEXIST, leaving `to` as it is, when `to` is taken by the time the
+ * copy publishes; any other failure removes the staged copy, never `to`, and throws.
  */
 export async function copyTranscript(storage: SessionStorage, from: string, to: string): Promise<boolean> {
+	const staging = sessionStagingPath(to);
+	// A key-indexed store opens a writer only on a path it loaded: the staging key and the destination are loaded
+	// by their keys first.
+	await storage.load?.({ paths: [staging, to] });
 	let head: string;
-	// A key-indexed store opens a writer only on a path it loaded: the destination is loaded by its key first.
-	await storage.load?.({ paths: [to] });
 	try {
-		// Each pass removes its partial copy when it fails, so a rerun after a race starts from nothing at `to`.
-		head = await retryRacedRead(() => copyTranscriptPass(storage, from, to));
+		// Each pass removes its partial copy when it fails, so a rerun after a race starts from nothing staged.
+		head = await retryRacedRead(() => copyTranscriptPass(storage, from, staging));
 	} catch (err) {
 		if (isEnoent(err)) return false;
 		throw err;
 	}
-	const title = titleUpdateFromSlot(parseTitleSlotFromContent(head));
-	if (title) await storage.updateSessionTitle(to, title);
+	try {
+		// The title goes on the staged copy: the publish carries it, so `to` never holds this body untitled.
+		const title = titleUpdateFromSlot(parseTitleSlotFromContent(head));
+		if (title) await storage.updateSessionTitle(staging, title);
+		await publishNoReplace(storage, staging, to);
+	} catch (err) {
+		await storage.unlink(staging).catch(() => {});
+		throw err;
+	}
 	return true;
 }
 
-/** One pass of {@link copyTranscript}: the head of `from` it copied; on any failure it removes the partial copy and throws. */
-async function copyTranscriptPass(storage: SessionStorage, from: string, to: string): Promise<string> {
+/**
+ * Publish the staged copy at `staging` as `to` only while `to` is absent, in one step no write comes between, and
+ * reject with EEXIST otherwise, leaving `to` as it is. A key-indexed store's refusing rename does it, against this
+ * store's view and against a row another client committed. File storage links: `link(2)` refuses an existing target
+ * where `rename(2)` would replace it, and where hard links are unavailable an exclusive copy keeps the same
+ * guarantee, as a session's artifact move does. Any other store (memory storage) checks and renames in one turn,
+ * which is one step for a store whose rename completes in the call.
+ */
+async function publishNoReplace(storage: SessionStorage, staging: string, to: string): Promise<void> {
+	if (storage.renameNoReplace) {
+		await storage.renameNoReplace(staging, to);
+		return;
+	}
+	if (storage instanceof FileSessionStorage) {
+		try {
+			await fs.promises.link(staging, to);
+		} catch (err) {
+			if (isEexist(err)) throw err;
+			await fs.promises.copyFile(staging, to, fs.constants.COPYFILE_EXCL);
+		}
+		// The copy is published: a staged file left behind is not a failed copy, and `omp gc` reclaims it.
+		await storage.unlink(staging).catch(() => {});
+		return;
+	}
+	if (storage.existsSync(to)) throw eexist(to);
+	await storage.rename(staging, to);
+}
+
+/**
+ * One pass of {@link copyTranscript} into its staging key: the head of `from` it copied; on any failure it removes
+ * the partial staged copy and throws.
+ */
+async function copyTranscriptPass(storage: SessionStorage, from: string, staging: string): Promise<string> {
 	const decoder = new TextDecoder();
 	let writer: SessionStorageWriter | undefined;
 	let head = "";
@@ -159,7 +219,7 @@ async function copyTranscriptPass(storage: SessionStorage, from: string, to: str
 	let cut = 0;
 	try {
 		for await (const chunk of transcriptByteChunks(from, storage)) {
-			writer ??= storage.openWriter(to, { flags: "w" });
+			writer ??= storage.openWriter(staging, { flags: "w" });
 			const text = decoder.decode(chunk, { stream: true });
 			if (head.length < SESSION_TITLE_SLOT_BYTES) head += text.slice(0, SESSION_TITLE_SLOT_BYTES - head.length);
 			const newline = text.lastIndexOf("\n");
@@ -173,7 +233,7 @@ async function copyTranscriptPass(storage: SessionStorage, from: string, to: str
 			batch = batch.slice(cut);
 			cut = 0;
 		}
-		writer ??= storage.openWriter(to, { flags: "w" });
+		writer ??= storage.openWriter(staging, { flags: "w" });
 		batch += decoder.decode();
 		if (batch) await writer.append(batch);
 		await writer.close();
@@ -181,7 +241,7 @@ async function copyTranscriptPass(storage: SessionStorage, from: string, to: str
 	} catch (err) {
 		if (writer) {
 			await writer.close().catch(() => {});
-			await storage.unlink(to).catch(() => {});
+			await storage.unlink(staging).catch(() => {});
 		}
 		throw err;
 	}
