@@ -43,7 +43,7 @@ import { preferredDialect } from "@oh-my-pi/pi-catalog/identity";
 import { clampThinkingLevelForModel } from "@oh-my-pi/pi-catalog/model-thinking";
 import { isRecord, logger, prompt, withLoopPhase } from "@oh-my-pi/pi-utils";
 import * as snapcompact from "@oh-my-pi/snapcompact";
-import { countContextOverrun } from "../output-budget";
+import { countContextOverrun, fitOutputTokensToContextWindow } from "../output-budget";
 import { type AgentTelemetry, instrumentedCompleteSimple } from "../telemetry";
 import { ThinkingLevel } from "../thinking";
 import { Tokenizer } from "../tokenizer";
@@ -721,6 +721,17 @@ function createSummarizationError(prefix: string, response: AssistantMessage): E
 		: new AIError.ProviderHttpError(text, response.errorStatus, { headers: AIError.errorRetryHeaders(response) });
 }
 
+/**
+ * Whether `error` is an HTTP 400 in which a provider refuses a thinking budget under the 1,024-token minimum, as Bedrock
+ * and the Claude API word it: `thinking.enabled.budget_tokens: Input should be greater than or equal to 1024`. The
+ * status keeps out another refusal whose body quotes those words (an access denial, say).
+ */
+function refusesThinkingBudgetUnderMinimum(error: unknown): boolean {
+	if (AIError.status(error) !== 400) return false;
+	const message = error instanceof Error ? error.message : String(error);
+	return /\bbudget_tokens: Input should be greater than or equal to 1024\b/.test(message);
+}
+
 function shouldRetryHandoffWithAutoToolChoice(response: AssistantMessage): boolean {
 	if (response.errorStatus !== 400) return false;
 	const message = response.errorMessage ?? "";
@@ -997,8 +1008,19 @@ export async function generateSummary(
 	let outputLimit = limit;
 	const contextWindow =
 		model.contextWindow && model.contextWindow > 0 ? model.contextWindow : DEFAULT_SUMMARY_INPUT_WINDOW;
-	// The call a retry replaces; a retry must ask for less.
-	let rejected: { error: unknown; promptTokens: number; maxTokens: number; ceiling: number } | undefined;
+	// The call a retry replaces; a retry must ask for less. `last` holds the limits of the one extra call a window of the
+	// fold sends where the fold as it was would have failed: the same prompt, with limits the session's request fitter
+	// cut, or with the same limits and no thinking budget under the provider's minimum. A window the extra call finished
+	// clears it, so each window gets at most one.
+	let rejected:
+		| {
+				error: unknown;
+				promptTokens: number;
+				maxTokens: number;
+				ceiling: number;
+				last?: { maxTokens: number; ceiling: number };
+		  }
+		| undefined;
 
 	// Serialize conversation to text so model doesn't try to continue it
 	// Convert to LLM messages first (handles custom app messages when caller provides a transformer).
@@ -1084,16 +1106,21 @@ export async function generateSummary(
 			options,
 		);
 		const promptTokens = tokenizer.countTokens(`${SUMMARIZATION_SYSTEM_PROMPT}\n${promptText}`, "strict");
-		const retryCeiling = rejected ? rejected.ceiling - 1 : Number.POSITIVE_INFINITY;
+		const retryCeiling = rejected ? (rejected.last?.ceiling ?? rejected.ceiling - 1) : Number.POSITIVE_INFINITY;
 		// All output, thinking a provider adds on top included, stays inside the window; a remote endpoint has its own.
 		const ceiling = options?.remoteEndpoint
 			? retryCeiling
 			: Math.min(model.maxTokens || Number.POSITIVE_INFINITY, contextWindow - promptTokens, retryCeiling);
-		const most = Math.min(outputLimit, rejected?.maxTokens ?? Number.POSITIVE_INFINITY, retryCeiling);
+		const most = Math.min(
+			outputLimit,
+			rejected?.last?.maxTokens ?? rejected?.maxTokens ?? Number.POSITIVE_INFINITY,
+			retryCeiling,
+		);
 		const maxTokens = Math.min(most, ceiling, Math.max(1_024, summaryUsableTokens(model) - inputTokens));
 		// A remote endpoint adds no thinking, so its output is its maxTokens alone.
 		const notSmaller =
 			rejected !== undefined &&
+			!rejected.last &&
 			(promptTokens + maxTokens >= rejected.promptTokens + rejected.maxTokens ||
 				(!options?.remoteEndpoint && promptTokens + ceiling >= rejected.promptTokens + rejected.ceiling));
 		// A retry no smaller than its rejected call, or too little room for a summary: shrink without a call.
@@ -1112,23 +1139,64 @@ export async function generateSummary(
 		try {
 			const callModel =
 				ceiling < (model.maxTokens || Number.POSITIVE_INFINITY) ? { ...model, maxTokens: ceiling } : model;
-			carriedSummary = await summarizeConversationWindow(promptText, callModel, maxTokens, apiKey, signal, options);
+			// The extra call sends no thinking budget under the provider's minimum: the fitter's limits can leave one.
+			carriedSummary = await summarizeConversationWindow(
+				promptText,
+				callModel,
+				maxTokens,
+				apiKey,
+				signal,
+				options,
+				rejected?.last !== undefined,
+			);
 		} catch (error) {
+			// The extra call was the last one this window had.
+			if (rejected?.last) throw error;
 			// The catalog window can overstate what the provider actually accepts:
 			// `claude-sonnet-4-5` advertises 1M but is beta-gated to 200k on OAuth
 			// credentials (see `anthropic.ts` — the 1M beta is never advertised).
 			// Halve and re-plan rather than failing the whole compaction on a
 			// window size only the provider can tell us is wrong.
+			const overflow = AIError.is(AIError.classify(error), AIError.Flag.ContextOverflow);
 			const outputCanShrink = maxTokens > outputRoom;
-			if (
-				!AIError.is(AIError.classify(error), AIError.Flag.ContextOverflow) ||
-				!(shrinkInput(planned, budgetTokens, carriedTokens, !outputCanShrink) || outputCanShrink)
-			) {
-				throw error;
+			if (overflow && (shrinkInput(planned, budgetTokens, carriedTokens, !outputCanShrink) || outputCanShrink)) {
+				outputLimit = outputRoom;
+				rejected = { error, promptTokens, maxTokens, ceiling };
+				continue;
 			}
-			outputLimit = outputRoom;
-			rejected = { error, promptTokens, maxTokens, ceiling };
-			continue;
+			// Nothing is left to shrink. The host may count more than the strict count: its own tokenizer, the framing of
+			// each message, or blocks it adds (Anthropic's system blocks for an OAuth token). The session's request fitter
+			// pads its count for those, so one more call goes out with the output limit it would send and the model's
+			// output limit cut the same way, because a provider's thinking, the summary's or one the provider requires,
+			// fills the output back up to that limit. Both stay at or under the refused call's, so the request is no larger
+			// on the wire. A remote endpoint runs its own model, and the pi-native gateway resolves its own copy of the
+			// model, so neither would keep the cut model limit.
+			if (overflow && !options?.remoteEndpoint && model.transport !== "pi-native") {
+				const context = summaryRequestContext(promptText);
+				const fittedMax = fitOutputTokensToContextWindow(model, context, maxTokens, tokenizer) ?? maxTokens;
+				const fittedCeiling = fitOutputTokensToContextWindow(model, context, ceiling, tokenizer) ?? ceiling;
+				// Without the summary's thinking, a lower model limit alone changes the request only where the provider
+				// requires thinking, so it sends no call by itself.
+				const thinks = resolveCompactionEffort(model, options?.thinkingLevel) !== undefined;
+				if (fittedMax < maxTokens || (thinks && fittedCeiling < ceiling)) {
+					const last = { maxTokens: fittedMax, ceiling: fittedCeiling };
+					rejected = { error, promptTokens, maxTokens, ceiling, last };
+					continue;
+				}
+			}
+			// Bedrock refuses a thinking budget under its 1,024-token minimum as an invalid request, which ends the fold.
+			// The same request goes once more without thinking, at the output limit it had, so it is no larger.
+			if (
+				!overflow &&
+				model.api === "bedrock-converse-stream" &&
+				model.transport !== "pi-native" &&
+				!options?.remoteEndpoint &&
+				refusesThinkingBudgetUnderMinimum(error)
+			) {
+				rejected = { error, promptTokens, maxTokens, ceiling, last: { maxTokens, ceiling } };
+				continue;
+			}
+			throw error;
 		}
 		rejected = undefined;
 		start = end;
@@ -1175,13 +1243,11 @@ function completeSummaryPrompt(
 	signal: AbortSignal | undefined,
 	options: SummaryOptions | undefined,
 	oneshotKind: string,
+	dropThinkingUnderMinimumBudget = false,
 ): Promise<AssistantMessage> {
 	return instrumentedCompleteSimple(
 		model,
-		{
-			systemPrompt: [SUMMARIZATION_SYSTEM_PROMPT],
-			messages: [{ role: "user", content: [{ type: "text", text: promptText }], timestamp: Date.now() }],
-		},
+		summaryRequestContext(promptText),
 		{
 			maxTokens,
 			signal,
@@ -1196,6 +1262,7 @@ function completeSummaryPrompt(
 			codexCompaction: localCodexCompaction(options),
 			retryRateLimits: options?.retryRateLimits,
 			beforeDispatch: options?.beforeDispatch,
+			...(dropThinkingUnderMinimumBudget ? { dropThinkingUnderMinimumBudget } : {}),
 		},
 		{
 			telemetry: options?.telemetry,
@@ -1223,7 +1290,18 @@ function summaryPromptText(
 	return promptText;
 }
 
-/** One summarization call over a single conversation window. */
+/** The request of one summarization call: the session's request fitter sizes a retry against this. */
+function summaryRequestContext(promptText: string): Context {
+	return {
+		systemPrompt: [SUMMARIZATION_SYSTEM_PROMPT],
+		messages: [{ role: "user", content: [{ type: "text", text: promptText }], timestamp: Date.now() }],
+	};
+}
+
+/**
+ * One summarization call over a single conversation window. `dropThinkingUnderMinimumBudget` sends no Bedrock thinking
+ * budget under its minimum ({@link SimpleStreamOptions.dropThinkingUnderMinimumBudget}).
+ */
 async function summarizeConversationWindow(
 	promptText: string,
 	model: Model,
@@ -1231,6 +1309,7 @@ async function summarizeConversationWindow(
 	apiKey: ApiKey,
 	signal: AbortSignal | undefined,
 	options: SummaryOptions | undefined,
+	dropThinkingUnderMinimumBudget = false,
 ): Promise<string> {
 	if (options?.remoteEndpoint) {
 		return requestRemoteSummary(options.remoteEndpoint, promptText, model, maxTokens, apiKey, signal, options);
@@ -1244,6 +1323,7 @@ async function summarizeConversationWindow(
 		signal,
 		options,
 		"compaction_summary",
+		dropThinkingUnderMinimumBudget,
 	);
 
 	// Providers report cancellation as a resolved message with partial output.

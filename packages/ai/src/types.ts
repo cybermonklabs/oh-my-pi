@@ -1108,6 +1108,12 @@ export interface SimpleStreamOptions extends Omit<StreamOptions, "apiKey"> {
 	 */
 	disableReasoning?: boolean;
 	/**
+	 * Send no thinking where a Bedrock Converse budget-thinking request would carry a thinking budget under Bedrock's
+	 * 1,024-token minimum, which Bedrock refuses as an invalid request. The request keeps the output limit it would
+	 * have had. Unset sends the budget as computed. Other APIs ignore it.
+	 */
+	dropThinkingUnderMinimumBudget?: boolean;
+	/**
 	 * If true, request that the provider omit thinking/reasoning summaries
 	 * from the response (e.g. Anthropic `thinking.display = "omitted"`,
 	 * OpenAI Responses `reasoning.summary` left unset). The model still
