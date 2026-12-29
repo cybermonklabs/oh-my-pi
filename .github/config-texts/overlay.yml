@@ -1,0 +1,36 @@
+# The settings that keep today's behaviour in the new version; none may change the published one.
+composer:
+  predictions: false
+eval:
+  tools:
+    enabled: true
+async:
+  printWake: false
+grep:
+  contextBefore: 1
+  contextAfter: 3
+secrets:
+  enabled: false
+tools:
+  intentTracing: true
+task:
+  maxRecursionDepth: 2
+  crossInstance: false
+  pendingJobs: block
+providers:
+  cacheWarmingStrategy: keepalive
+wait:
+  idleTimeout: 30m
+commit:
+  enabled: false
+bash:
+  reapBackground: false
+mcp:
+  shared: false
+tui:
+  renderEmbeds: false
+  screen: fullscreen
+browser:
+  webkit: false
+pty:
+  notify: "off"
