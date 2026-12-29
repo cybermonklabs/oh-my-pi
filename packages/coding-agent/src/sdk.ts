@@ -6351,7 +6351,15 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					restoreProviderToggles?.();
 					unsubscribeMcpNotifications?.();
 					unregisterMcpPostmortem?.();
-					for (const callback of disposeCallbacks) callback();
+					// One cleanup that throws must not cost the others theirs, whatever it throws: the logger formats
+					// the value, since `String()` throws for some.
+					for (const callback of disposeCallbacks) {
+						try {
+							callback();
+						} catch (error) {
+							logger.warn("Session dispose: cleanup callback failed", { error });
+						}
+					}
 					disposeCallbacks.clear();
 					// Drop refs so the process-global postmortem list doesn't retain
 					// the bridge closure past explicit dispose.
