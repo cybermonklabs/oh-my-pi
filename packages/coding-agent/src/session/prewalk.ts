@@ -28,6 +28,7 @@ import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
 import type { PlanYolo, Prewalk } from "./agent-session-types";
 import { PREWALK_PLAN_MESSAGE_TYPE } from "./messages";
 import { PREWALK_MODEL_CHANGE_ROLE } from "./session-entries";
+import type { CommittedRoute } from "./selection";
 import type { SessionManager } from "./session-manager";
 import { cfgPrewalkAuto } from "./settings";
 const PREWALK_CONTINUE_MESSAGE_TYPE = "prewalk-continue";
@@ -85,7 +86,17 @@ export interface PrewalkCoordinatorHost {
 	 */
 	servingModel(): Model | undefined;
 	configuredThinkingLevel(): ConfiguredThinkingLevel | undefined;
-	restoreThinkingLevel(level: ConfiguredThinkingLevel | undefined): void;
+	/**
+	 * The explicit generation of the session's commit point (`SessionCommitPoint.explicitGeneration`): an explicit
+	 * selection's commit moves it, after its route install, and so does {@link endHandoffOwnership}. A tagged task
+	 * owns the session only while it stays where the task captured it.
+	 */
+	explicitGeneration(): number;
+	/**
+	 * `/new` or the start of a new auto task ends an explicit choice's ownership of the session with no selection
+	 * (`SessionCommitPoint.endHandoffOwnership`): the explicit generation moves.
+	 */
+	endHandoffOwnership(cause: "new-session" | "auto-task"): void;
 	/**
 	 * Whether the requested model's API is its chooser's own (a host's or a person's, not the catalog's), saved with
 	 * the model across a hand-off: the catalog may agree with it while the hand-off runs and move again afterwards.
@@ -98,21 +109,20 @@ export interface PrewalkCoordinatorHost {
 	classifyAutoPrewalk(request: string, signal: AbortSignal): Promise<AutoPrewalkDecision | undefined>;
 	emitNotice(level: "info" | "warning" | "error", message: string, source?: string): void;
 	/**
-	 * Selects `model` for this session only, as an automatic choice decided when the call starts, and resolves to what
-	 * it did. `false`: a selection that published while it prepared is the later choice, so this one wrote nothing and
-	 * the caller acts on nothing it would have done for `model`. Otherwise the route the selection installs: the model
-	 * as the host prepared it (metadata a backend gives only once the model is up) and as the agent adopts it (a
-	 * resolver may put it on another API), which is the route the session serves, not the row asked for; undefined
-	 * when the host installs none. `apiChosen` writes the model's API provenance ({@link requestedApiChosen}) into the
-	 * selection itself rather than reading it from the catalog, so a restore carries the choice its chooser made even
-	 * where the catalog agrees with it now; undefined reads the catalog. `restoreEffort` restores `thinkingLevel` as
-	 * the selector it is (auto, or an inherited effort) in the step that publishes the model.
+	 * Selects `model` for this session only through its commit point, as an automatic choice decided when the call
+	 * starts (its basis: a selection that commits while it prepares is the later choice, and this one answers
+	 * `superseded` with nothing written). Throws when the selection fails (no credential, metadata, history or route);
+	 * nothing is written then either. A committed selection answers its route ({@link PrewalkSelection}).
+	 * `apiChosen` writes the model's API provenance ({@link requestedApiChosen}) into the selection itself rather than
+	 * reading it from the catalog, so a restore carries the choice its chooser made even where the catalog agrees with
+	 * it now; undefined reads the catalog. `restoreEffort` restores `thinkingLevel` as the selector it is (auto, or an
+	 * inherited effort) in the selection's commit.
 	 */
-	setModelTemporary(
+	selectModel(
 		model: Model,
 		thinkingLevel?: ConfiguredThinkingLevel,
 		options?: { apiChosen?: boolean; restoreEffort?: boolean },
-	): Promise<Model | undefined | false>;
+	): Promise<PrewalkSelection>;
 	setActiveToolsByName(names: string[]): Promise<void>;
 	restoreNonMCPToolPresentation(
 		nonMCPToolNames: string[],
@@ -137,6 +147,17 @@ export interface PrewalkCoordinatorHost {
 	 */
 	continueInNewRun(source: string): void;
 }
+
+/**
+ * What a prewalk selection did ({@link PrewalkCoordinatorHost.selectModel}). Callers act on `committed`, whether its
+ * route is installed or deferred to the next run (design section 1, "Outcome"): `route` is the commit's, and `served`
+ * the route it installs, or the one it predicts for a deferred install (the model as the host prepared it and as the
+ * agent adopts it, not the row asked for); undefined when the session serves none. `superseded`: a selection that
+ * committed while this one prepared is the later choice; `cancelled`: the caller's own veto. Neither wrote anything.
+ */
+export type PrewalkSelection =
+	| { readonly kind: "committed"; readonly route: CommittedRoute; readonly served: Model | undefined }
+	| { readonly kind: "superseded" | "cancelled" };
 
 type AutoPrewalkMode = "off" | "suggest" | "on";
 
@@ -202,7 +223,6 @@ export class PrewalkCoordinator {
 	#handoff: PrewalkHandoff | undefined;
 	/** The pending arm `prewalk.auto` made, as opposed to a manual or configured one. */
 	#autoArm: Prewalk | undefined;
-	#selection = 0;
 	/** Session-local opt-out from auto-prewalk: `/prewalk off`, or `--no-prewalk` at startup. `/new` clears it. */
 	#autoSuppressed: boolean;
 
@@ -259,10 +279,21 @@ export class PrewalkCoordinator {
 		this.#todoSeen = false;
 	}
 
-	/** A later model/effort selection owns the active model, even if its identity is unchanged. */
+	/**
+	 * An explicit selection owns the active model, even if its identity is unchanged: its commit ends the hand-off,
+	 * after its route install, and moves the explicit generation itself ({@link PrewalkCoordinatorHost.explicitGeneration}).
+	 */
 	releaseHandoff(): void {
-		this.#selection++;
 		this.#handoff = undefined;
+	}
+
+	/**
+	 * `/new` or a new auto task ends the hand-off with no selection: the explicit generation moves, so a tagged task
+	 * started before it neither withdraws nor records after it.
+	 */
+	#endHandoffOwnership(cause: "new-session" | "auto-task"): void {
+		this.#handoff = undefined;
+		this.#host.endHandoffOwnership(cause);
 	}
 
 	/** Retire the outgoing cycle and prepare a configured prewalk for a fresh main session. */
@@ -275,7 +306,7 @@ export class PrewalkCoordinator {
 			this.#onHandoffTarget(handoff);
 		this.#scrubPlanNudge(undefined, true);
 		this.#clearPrewalkState();
-		this.releaseHandoff();
+		this.#endHandoffOwnership("new-session");
 		// Best-effort: /new has already committed the transcript switch, so an
 		// unusable planning model must not abort the rest of session setup.
 		if (restoreSource) await this.#restoreSource(handoff);
@@ -320,8 +351,8 @@ export class PrewalkCoordinator {
 			// landing started by the write's own `model_changed` already reads.
 			// Temporary selection treats undefined as "keep/default"; restoration must preserve the original selector,
 			// including auto or an explicitly inherited effort. The effort is part of the selection: it is restored in
-			// the step that publishes the model, and not at all when a later selection stands.
-			await this.#host.setModelTemporary(handoff.source, handoff.sourceThinkingLevel, {
+			// the selection's commit, and not at all when a later selection stands.
+			await this.#host.selectModel(handoff.source, handoff.sourceThinkingLevel, {
 				apiChosen: handoff.sourceApiChosen,
 				restoreEffort: true,
 			});
@@ -358,7 +389,7 @@ export class PrewalkCoordinator {
 		}
 		const handoff = this.#handoff;
 		if (!handoff?.auto) return;
-		this.releaseHandoff();
+		this.#endHandoffOwnership("auto-task");
 		if (this.#onHandoffTarget(handoff)) await this.#restoreSource(handoff);
 	}
 
@@ -368,12 +399,12 @@ export class PrewalkCoordinator {
 		const arm = this.#prewalk;
 		const autoArm = this.#autoArm;
 		const handoff = this.#handoff;
-		const selection = this.#selection;
+		const selection = this.#host.explicitGeneration();
 		const model = this.#host.model();
 		const effort = this.#host.configuredThinkingLevel();
 		const retiresArm = mode === "on" && autoArm !== undefined && autoArm === arm;
 		const retireHandoff = mode === "on" && handoff?.auto === true;
-		const selectionIsCurrent = () => this.#selection === selection;
+		const selectionIsCurrent = () => this.#host.explicitGeneration() === selection;
 		const ownsPrewalk = () =>
 			this.#autoMode() === mode &&
 			this.#prewalk === arm &&
@@ -556,23 +587,24 @@ export class PrewalkCoordinator {
 		const sourceThinkingLevel = this.#host.configuredThinkingLevel();
 		const sourceApiChosen = this.#host.requestedApiChosen();
 		const auto = this.#autoArm === prewalk;
-		const installed = await this.#host.setModelTemporary(target, prewalk.thinkingLevel);
+		const selected = await this.#host.selectModel(target, prewalk.thinkingLevel);
 		// The one-way switch is spent either way.
 		this.#clearPrewalkState();
-		// A selection that published while the handoff prepared is the later choice: the session stays on it, so there
-		// is no handoff to record, announce, check or continue on.
-		if (installed === false) return;
+		// A selection that committed while the handoff prepared is the later choice: the session stays on it, so there
+		// is no handoff to record, announce, check or continue on. A committed one acts now, whether its route is
+		// installed or deferred to the next run: that run, started below, installs it.
+		if (selected.kind !== "committed") return;
 		if (source) {
 			this.#handoff = {
 				source,
 				sourceThinkingLevel,
 				sourceApiChosen,
 				target,
-				// The route the hand-off got, as that write answered for it: the preparation may re-read the target's
+				// The route the hand-off got, as its commit answered for it: the preparation may re-read the target's
 				// metadata and the host's resolver may answer with another API for what that preparation produced.
-				// A run in flight installs nothing yet, so while one is going this is the write's answer for the
-				// target rather than an installed route, and the row the hand-off asked for is not it either.
-				effectiveTarget: installed ?? target,
+				// A run in flight installs nothing yet, so while one is going this is the route the commit predicts
+				// for the target rather than an installed route, and the row the hand-off asked for is not it either.
+				effectiveTarget: selected.served ?? target,
 				targetThinkingLevel: this.#host.configuredThinkingLevel(),
 				auto,
 			};
@@ -690,7 +722,8 @@ export class PrewalkCoordinator {
 				: requested !== undefined && isSameServingRoute(requested, source)
 					? this.#host.requestedApiChosen()
 					: undefined;
-		if ((await this.#host.setModelTemporary(source, sourceThinkingLevel, { apiChosen })) === false) {
+		// The restart answers for its selection's commit, installed or deferred to the next run: no route read after it.
+		if ((await this.#host.selectModel(source, sourceThinkingLevel, { apiChosen })).kind !== "committed") {
 			return "superseded";
 		}
 		if (!active) return this.arm(target, targetThinkingLevel) ? "armed" : "reset";
@@ -827,9 +860,10 @@ export class PrewalkCoordinator {
 		this.#host.setPlanProposalHandler(null);
 		this.#planYolo = undefined;
 		this.#planYoloPreviousNonMCPPresentation = undefined;
-		// A selection that published while the executor model prepared is the later choice: the plan is approved
-		// either way, and the model the session then requests implements it.
-		const switched = (await this.#host.setModelTemporary(planYolo.target, planYolo.thinkingLevel)) !== false;
+		// A selection that committed while the executor model prepared is the later choice: the plan is approved
+		// either way, and the model the session then requests implements it. The claim follows the selection's
+		// commit, whether its route is installed or deferred to the executor's run.
+		const switched = (await this.#host.selectModel(planYolo.target, planYolo.thinkingLevel)).kind === "committed";
 		const implementer = switched ? planYolo.target : this.#host.model();
 		const implementerLabel = implementer ? `${implementer.provider}/${implementer.id}` : "the current model";
 		this.#host.emitNotice(

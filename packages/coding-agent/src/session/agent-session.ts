@@ -332,7 +332,7 @@ import {
 } from "../tools/resolve";
 import { PROPOSE_DEVICE_NAME } from "@oh-my-pi/pi-tui/tools/resolve";
 import { supportsExternalThinking } from "../tools/think";
-import { EPHEMERAL_MODEL_CHANGE_ROLE, PREWALK_MODEL_CHANGE_ROLE, USER_TODO_EDIT_CUSTOM_TYPE } from "./session-entries";
+import { PREWALK_MODEL_CHANGE_ROLE, USER_TODO_EDIT_CUSTOM_TYPE } from "./session-entries";
 import type { TodoPhase } from "@oh-my-pi/pi-tui/tools/todo";
 import { isTaskToolDetails, settledTaskDetails } from "@oh-my-pi/pi-tui/tools/task";
 import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
@@ -557,11 +557,8 @@ import {
 import {
 	effortChangeKeepsPrefix,
 	type InputThinkingCandidate,
-	type EffortChange,
-	type EffortRecord,
 	ModelControls,
 	type ModelControlsHost,
-	type ThinkingLevelChangedEvent,
 	type ThinkingSnapshot,
 	type ThinkingStateSnapshot,
 } from "./model-controls";
@@ -571,6 +568,7 @@ import {
 	PrewalkCoordinator,
 	type PrewalkCoordinatorHost,
 	type PrewalkRestartResult,
+	type PrewalkSelection,
 } from "./prewalk";
 import {
 	IMAGE_ATTACHMENT_DESCRIPTION_TYPE,
@@ -657,7 +655,7 @@ import {
 	TransitionSteps,
 } from "./selection/commit-point";
 import { readRouteContext } from "./selection/prepare";
-import type { PublishedSelection, SelectionIntent, SelectionOutcome, Ticket } from "./selection/types";
+import type { EffortChoice, PublishedSelection, SelectionIntent, SelectionOutcome, Ticket } from "./selection/types";
 import { ViewSync } from "./selection/view-sync";
 import { claimSelectionWriters, type SelectionWriters } from "./selection/writers";
 import { classifyTitleDrift } from "./title-drift-classifier";
@@ -1057,10 +1055,9 @@ interface PreparationRollback {
 }
 
 /**
- * One model selection a path phases P4b, P5 and P6c move to the commit point still makes on its own
- * ({@link AgentSession.#commitModelSelection}): a prewalk selection, a tagged prewalk's withdrawal, a context
- * promotion, a switch's adoption. Everything it writes (the requested model, its route, its transcript record, its
- * effort) is written in one synchronous step, and only while the selection is still current.
+ * The model selection a switch's adoption, which phase P5 moves to the commit point, still makes on its own
+ * ({@link AgentSession.#commitModelSelection}). Everything it writes (the requested model, its route, its transcript
+ * record, its effort) is written in one synchronous step, and only while the selection is still current.
  */
 interface ModelSelectionCommit {
 	model: Model;
@@ -1945,9 +1942,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	readonly #router: ModelRouter;
 	/**
 	 * The selection writers, claimed once in the constructor ({@link claimSelectionWriters}): the session's commit
-	 * point writes through them. The selection paths phases P4b, P5 and P6c move there (prewalk, a switch's adoption,
-	 * a route publish, an effort restore) write the requested model, the effort state and the selection records through
-	 * them until then.
+	 * point writes through them. The selection paths phases P5 and P6c move there (a switch's adoption, a route
+	 * publish, an effort restore) write the requested model, the effort state and the selection records through them
+	 * until then.
 	 */
 	readonly #writers: SelectionWriters;
 	/** The session's one commit point for model selections and session transitions ({@link select}). */
@@ -2075,7 +2072,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	readonly #prewalkRollbacks = new Set<Promise<void>>();
 	/**
 	 * The revision of the latest model selection: each selection that writes the requested model moves it, in the step
-	 * that writes it (a commit, `CommitPointHost.requestedModelChanged`; a path phases P4b, P5 and P6c still run
+	 * that writes it (a commit, `CommitPointHost.requestedModelChanged`; a path phases P5 and P6c still run
 	 * outside the commit point). An effort-only choice leaves it: a switch's adoption decided at it does not yield to
 	 * one. Phase P5 moves the adoption to the commit point's selection generation.
 	 */
@@ -4507,7 +4504,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			model: () => this.#requestedModel ?? this.#model,
 			servingModel: () => this.#model,
 			configuredThinkingLevel: () => this.#models.configuredThinkingLevel(),
-			restoreThinkingLevel: level => this.#restoreEffort(this.#models.thinkingSnapshotFor(level)),
+			explicitGeneration: () => this.#commitPoint.explicitGeneration,
+			endHandoffOwnership: cause => this.#commitPoint.endHandoffOwnership(cause),
 			requestedApiChosen: () => this.#requestedApiChosen,
 			resolveDefaultPrewalk: () => this.#resolveDefaultPrewalk(),
 			resolveAutoPrewalkTarget: warn => this.#resolveAutoPrewalkTarget(warn),
@@ -4531,7 +4529,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					),
 				),
 			emitNotice: (level, message, source) => this.emitNotice(level, message, source),
-			setModelTemporary: (model, thinkingLevel, options) => this.#selectPrewalkModel(model, thinkingLevel, options),
+			selectModel: (model, thinkingLevel, options) => this.#selectPrewalkModel(model, thinkingLevel, options),
 			setActiveToolsByName: names => this.setActiveToolsByName(names),
 			restoreNonMCPToolPresentation: (nonMCPToolNames, nonMCPMountedToolNames, registeredToolNames) =>
 				this.restoreNonMCPToolPresentation(nonMCPToolNames, nonMCPMountedToolNames, registeredToolNames),
@@ -5632,20 +5630,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#recovery.runRecoveryCompactionWithRollback(reason, message, options),
 			parseRetryAfterMsFromError: (errorMessage, headerRetryAfterMs) =>
 				this.#recovery.parseRetryAfterMsFromError(errorMessage, headerRetryAfterMs),
-			selectionRevision: () => this.#modelSelectionRevision,
-			setModelTemporary: async (model, thinkingLevel, options) => {
-				// An automatic choice: it yields to a selection that publishes before it does.
-				const basis = options?.basis ?? this.#modelSelectionRevision;
-				const previousEditMode = this.#tools.resolveActiveEditMode();
-				const prepared = await this.#prepareTemporaryModel(model);
-				return this.#setPreparedTemporaryModelLegacy(
-					prepared,
-					thinkingLevel,
-					{ ephemeral: options?.ephemeral, basis },
-					"automatic",
-					previousEditMode,
-				);
-			},
+			ticket: () => this.#commitPoint.ticket(),
+			select: intent => this.#selectThrough(intent),
 			continueInNewRun: source => this.#continueInNewRun(source),
 			abort: options => this.abort(options),
 			abortHandoff: reason => this.#handoff.abortHandoff(reason),
@@ -6904,9 +6890,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
-	 * The one commit of every model selection: a person's or an extension's choice, a cycle, a role choice, prewalk, a
-	 * plan handoff, a preparation's undo, a tagged prewalk's withdrawal, and a switch's adoption of its target's model
-	 * ({@link #adoptSwitchModel}).
+	 * The commit of a model selection made outside the commit point: a switch's adoption of its target's model
+	 * ({@link #adoptSwitchModel}), which phase P5 moves there.
 	 *
 	 * It first reads the history that the served route and the installed context need (a check that needs older
 	 * history loads it). Then one synchronous step checks that the selection is still current (no other selection
@@ -6967,42 +6952,25 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
-	 * Writes the transcript record of a selection made outside the commit point (the paths phases P4b, P5 and P6c move
-	 * there). While a switch holds another transcript ({@link #selectionWindow}), the record waits until the switch
-	 * settles and goes to the journal the session holds then: the target's once the switch commits, or the one the
-	 * session stays on when it rolls back. The window keeps the model and the effort the selection chose, for a
-	 * rollback to keep.
-	 */
-	#recordSelection(write: () => void, kind: "model" | "effort"): void {
-		const window = this.#selectionWindow;
-		if (!window) {
-			write();
-			return;
-		}
-		window.owed.push(write);
-		window.records++;
-		if (kind === "model") {
-			window.model = {
-				requested: this.#requestedModel,
-				apiChosen: this.#requestedApiChosen,
-				route: this.agent.state.model,
-				routePending: this.#requestedRoutePending,
-			};
-		}
-		window.thinking = this.#writers.effortState.snapshot();
-	}
-
-	/**
 	 * A selection through the session's commit point ({@link SessionCommitPoint.select}). A committed one resolves once
 	 * the view rebuild it began has settled, or a newer selection's ({@link ViewSync.settled}): a caller that awaits
 	 * it reads the model-dependent view (tools, system prompt, edit mode) of the selection it made. One committed while
 	 * a switch runs is the later choice: the switch's window keeps its model and effort for a rollback, and the switch's
 	 * own effort write yields to it ({@link #selectionWindow}); its records are the transition hold's to write.
+	 * `committed` runs as the commit resolves, before the view rebuild is awaited: a caller that keeps what the commit
+	 * wrote (its revision, the model it requested) reads it there, and compares `outcome.generation` with
+	 * {@link SessionCommitPoint.selectionGeneration} to know that no later selection moved it since.
 	 */
-	async #selectThrough(intent: SelectionIntent): Promise<SelectionOutcome> {
+	async #selectThrough(
+		intent: SelectionIntent,
+		committed?: (outcome: Extract<SelectionOutcome, { kind: "committed" }>) => void,
+	): Promise<SelectionOutcome> {
 		const outcome = await this.#commitPoint.select(intent);
 		this.#noteSelectionInWindow(intent, outcome);
-		if (outcome.kind === "committed") await this.#derivedView.settled();
+		if (outcome.kind === "committed") {
+			committed?.(outcome);
+			await this.#derivedView.settled();
+		}
 		return outcome;
 	}
 
@@ -7030,113 +6998,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/**
 	 * Puts the session's effort state back as `snapshot` holds it, outside a selection: a transcript's level, `/new`'s
-	 * selector applied again, a switch's rollback, a withdrawal's restore. An input staged before it no longer applies.
-	 * Phases P4b and P5 move these restores to the commit point.
+	 * selector applied again, a switch's rollback, a model selection's undo. An input staged before it no longer
+	 * applies. Phase P5 moves these restores to the commit point.
 	 */
 	#restoreEffort(snapshot: ThinkingSnapshot): void {
 		this.#writers.effortState.restore(snapshot);
 		this.#models.noteEffortRestored();
 		this.#applyThinkingLevel(snapshot.level);
-	}
-
-	/**
-	 * A withdrawn batch's thinking state back, fitted to the current model ({@link ModelControls.fitThinkingState}),
-	 * recorded and announced when it changes the session's. Phase P4b moves it to the commit point.
-	 */
-	#restoreThinkingState(state: ThinkingStateSnapshot): void {
-		const fitted = this.#models.fitThinkingState(state);
-		this.#restoreEffort(fitted.snapshot);
-		if (fitted.changed) this.#announceEffortLegacy(fitted.record, fitted.event);
-	}
-
-	/**
-	 * An effort change a selection outside the commit point writes in its own step ({@link ModelControls.effortChange}):
-	 * the effort state and the agent's effort; a change is also recorded and announced, and ends an inherited prompt
-	 * cache key. Phase P4b moves its callers (prewalk, a context promotion) to the commit point.
-	 */
-	#writeEffortLegacy(change: EffortChange): void {
-		this.#restoreEffort(change.snapshot);
-		if (!change.changed) return;
-		if (change.clearsCacheKey) this.#clearInheritedProviderPromptCacheKey();
-		this.#announceEffortLegacy(change.record, change.event);
-	}
-
-	#announceEffortLegacy(record: EffortRecord, event: ThinkingLevelChangedEvent): void {
-		this.#recordSelection(
-			() => this.#writers.records.appendThinkingLevelChange(record.level, record.configured),
-			"effort",
-		);
-		// Counted before the fan-out: a subscriber that withdraws a batch reads the count this write left.
-		this.#noteStateWrite("thinking");
-		this.#emit(event);
-	}
-
-	/** A temporary choice's preparation: its credential checked at once, its metadata refreshed. */
-	async #prepareTemporaryModel(model: Model): Promise<Model> {
-		if (!this.#modelRegistry.hasConfiguredAuth(model)) {
-			throw new Error(`No API key for ${model.provider}/${model.id}`);
-		}
-		return this.#modelRegistry.refreshSelectedModelMetadata(model);
-	}
-
-	/**
-	 * The temporary selection of a prepared model outside the commit point, as ModelControls made it before phase P4a:
-	 * prewalk, a tagged prewalk, a context promotion. Its record names the prewalk, ephemeral or temporary role; its
-	 * effort is `thinkingLevel`, else the model's default level or the current level (or `auto`) applied again, and
-	 * `restore` puts `thinkingLevel` back as the selector it is. Phase P4b moves these callers to the commit point.
-	 */
-	async #setPreparedTemporaryModelLegacy(
-		targetModel: Model,
-		thinkingLevel: ConfiguredThinkingLevel | undefined,
-		options: {
-			ephemeral?: boolean;
-			prewalk?: boolean;
-			restore?: boolean;
-			selectionIsCurrent?: () => boolean;
-			onModelSelected?: () => void;
-			onModelRecorded?: () => void;
-			basis?: number;
-		},
-		selection: "explicit" | "automatic",
-		previousEditMode: EditModeSetting = this.#tools.resolveActiveEditMode(),
-	): Promise<boolean> {
-		return this.#tools.trackModelSwitch(async () => {
-			// The route the requests went to (the agent's model), not the requested model.
-			const previousModel = this.agent.state.model;
-			const published = await this.#commitModelSelection({
-				model: targetModel,
-				selection,
-				basis: options.basis,
-				isCurrent: options.selectionIsCurrent,
-				onModelSelected: options.onModelSelected,
-				publish: () => {
-					const role = options.prewalk
-						? PREWALK_MODEL_CHANGE_ROLE
-						: options.ephemeral
-							? EPHEMERAL_MODEL_CHANGE_ROLE
-							: "temporary";
-					// Recorded with `onModelRecorded`: a withdrawal that undoes this choice then records the model it
-					// restores after it.
-					this.#recordSelection(
-						() => this.#writers.records.appendModelChange(`${targetModel.provider}/${targetModel.id}`, role),
-						"model",
-					);
-					options.onModelRecorded?.();
-					this.settings.getStorage()?.recordModelUsage(`${targetModel.provider}/${targetModel.id}`);
-					this.#writeEffortLegacy(
-						this.#models.effortChange(
-							thinkingLevel ?? this.#models.effortWithModel(targetModel, targetModel.thinking?.defaultLevel),
-						),
-					);
-					if (options.restore) this.#restoreEffort(this.#models.thinkingSnapshotFor(thinkingLevel));
-				},
-			});
-			if (!published) return false;
-			const latest = () =>
-				this.#modelSelectionRevision === published.revision && options.selectionIsCurrent?.() !== false;
-			if (latest()) await this.#tools.syncAfterModelChange(previousEditMode, previousModel, { isCurrent: latest });
-			return true;
-		});
 	}
 
 	/**
@@ -7320,46 +7188,57 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
-	 * The prewalk coordinator's temporary selection ({@link PrewalkCoordinatorHost.setModelTemporary}): the same
-	 * selection {@link ModelControls.setModelTemporary} makes, which returns the route it installs — the model as
-	 * prepared (a lazy backend describes it only once it is up) and as the agent adopts it (a resolver may put that
-	 * on another API) — so the coordinator saves the route a hand-off got instead of predicting it from the row.
-	 * `false` when the selection yielded to one that published before it: it installed nothing, so there is no route
-	 * to predict and nothing for the coordinator to act on.
+	 * The prewalk coordinator's selection ({@link PrewalkCoordinatorHost.selectModel}) through the commit point: an
+	 * automatic choice decided at the ticket it takes first, so a selection that commits while it prepares is the later
+	 * choice and this one answers `superseded` with nothing written. Its record names the prewalk role. Its effort is
+	 * `thinkingLevel` (with `restoreEffort`, the selector it is), else the session's selector applied again for the
+	 * model, read in the preparation's last step; a level that leaves the effort as it stands records no effort.
 	 *
-	 * A hand-off's restore passes `apiChosen`, the provenance the model carried when it was put aside: the hook
-	 * runs after the requested model is written and before any `model_changed` subscriber reads it, so a discovery
-	 * landing one of those subscribers starts re-describes a model that already carries its chooser's API
-	 * ({@link #setRequestedModel}), not the catalog row that happens to match it right now. `restoreEffort` restores
-	 * the effort as a selector in the step that publishes the model.
+	 * A committed selection answers its route as the commit gives it: the route it installs (the model as prepared,
+	 * and as the agent adopts it), or the one it predicts for the next run's install while a run is in flight. Nothing
+	 * reads a route after the commit: the resolver a later read would ask may answer otherwise by then.
+	 *
+	 * A hand-off's restore passes `apiChosen`, the provenance the model carried when it was put aside: the commit
+	 * writes it with the requested model, before any `model_changed` subscriber reads it, so a discovery landing one
+	 * of those subscribers starts re-describes a model that already carries its chooser's API
+	 * ({@link #setRequestedModel}), not the catalog row that happens to match it right now.
 	 */
 	async #selectPrewalkModel(
 		model: Model,
 		thinkingLevel: ConfiguredThinkingLevel | undefined,
 		options: { apiChosen?: boolean; restoreEffort?: boolean } | undefined,
-	): Promise<Model | false> {
-		// An automatic choice, decided now: it yields to a selection that publishes before it does.
-		const basis = this.#modelSelectionRevision;
-		const previousEditMode = this.#tools.resolveActiveEditMode();
-		const prepared = await this.#prepareTemporaryModel(model);
-		const apiChosen = options?.apiChosen;
-		const restoreApiChoice =
-			apiChosen === undefined
-				? undefined
-				: () => {
-						this.#requestedApiChosen = apiChosen;
-					};
-		const restore = options?.restoreEffort;
-		const selected = await this.#setPreparedTemporaryModelLegacy(
-			prepared,
-			thinkingLevel,
-			restoreApiChoice
-				? { prewalk: true, restore, basis, onModelSelected: restoreApiChoice }
-				: { prewalk: true, restore, basis },
-			"automatic",
-			previousEditMode,
-		);
-		return selected && this.agent.resolveModel(prepared);
+	): Promise<PrewalkSelection> {
+		const basis = this.#commitPoint.ticket();
+		const preferredDefault = model.thinking?.defaultLevel;
+		const change = this.#models.effortChange(thinkingLevel ?? this.#models.effortWithModel(model, preferredDefault), {
+			model,
+		});
+		const effort: EffortChoice =
+			thinkingLevel === undefined && !options?.restoreEffort
+				? { kind: "reapply", ...(preferredDefault !== undefined ? { preferredDefault } : {}) }
+				: { kind: options?.restoreEffort ? "selector" : "set", level: thinkingLevel };
+		const outcome = await this.#selectThrough({
+			model,
+			selection: "automatic",
+			basis,
+			...(options?.apiChosen !== undefined ? { apiChosen: options.apiChosen } : {}),
+			effort,
+			recordRole: PREWALK_MODEL_CHANGE_ROLE,
+			record:
+				effort.kind === "reapply" || change.changed
+					? "derive"
+					: { model: { selector: formatModelString(model), role: PREWALK_MODEL_CHANGE_ROLE } },
+		});
+		if (outcome.kind === "failed") throw outcome.error;
+		if (outcome.kind !== "committed") return { kind: outcome.kind };
+		this.settings.getStorage()?.recordModelUsage(formatModelString(model));
+		if (change.changed && change.clearsCacheKey) this.#clearInheritedProviderPromptCacheKey();
+		// The selection stands: a step after its commit that failed (its journal record) is reported, not thrown.
+		for (const failure of outcome.failuresAfterCommit) {
+			logger.warn("A prewalk selection committed; a step after its commit failed", { error: String(failure) });
+		}
+		const { route } = outcome;
+		return { kind: "committed", route, served: "deferred" in route ? route.predicted : route.installed };
 	}
 
 	/**
@@ -7799,9 +7678,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#emit(event: AgentSessionEvent): void {
 		// A selection the session announces while a transition hold is held is the published one from here, so its
 		// listeners read the selection it announces ({@link SessionCommitPoint.publishSessionSelection}): the paths
-		// phases P4b, P5 and P6c move to the commit point (prewalk, an effort restore or resolution, a switch's adoption,
-		// a route publish) announce outside a commit until then. The commit point is unset only while the constructor
-		// runs.
+		// phases P5 and P6c move to the commit point (an effort restore or resolution, a switch's adoption, a route
+		// publish) announce outside a commit until then. The commit point is unset only while the constructor runs.
 		if (event.type === "model_changed" || event.type === "thinking_level_changed") {
 			this.#commitPoint?.publishSessionSelection();
 		}
@@ -15560,6 +15438,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			effortCeiling: () => this.#models.thinkingLevelCeiling,
 			requestedModelChanged: streaming => {
 				this.#modelSelectionRevision++;
+				// A selection that carries no API provenance (only a prewalk restore carries one) reads it from the
+				// catalog, as `#setRequestedModel` does: a model on an API the catalog does not give for its selector,
+				// or on a selector it does not list yet, is its chooser's own (`#requestedApiChosen`).
+				const requested = this.#writers.requested;
+				if (requested.apiChosen === undefined && requested.model) {
+					const row = this.#modelRegistry.find(requested.model.provider, requested.model.id);
+					requested.set(requested.model, row?.api !== requested.model.api);
+				}
 				// A chosen model is no fallback: the walk's state and any move it still owed a notice for end here. A run
 				// in flight keeps its route, and the turns it serves on a fallback stay that fallback's.
 				this.#recovery.onRequestedModelChanged(streaming);
@@ -17366,29 +17252,122 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * Undoes what a withdrawn or failed preparation changed itself. It writes a value back only if every write to that
 	 * value since the preparation began was the preparation's own (its handlers, its commit and its undo), checked with
 	 * no await between the check and the write.
+	 *
+	 * The model's undo is one selection (design section 1, rule 3: no effort set after an awaited selection): with the
+	 * thinking state the preparation found, when every write to it since was the preparation's own, else the session's
+	 * selector applied again for the model, read in the preparation's last step, so an effort chosen while the undo
+	 * awaits survives it. Its `cancel` asks, in the commit's step, whether the model is still the preparation's own and
+	 * whether the thinking state still is as the pass found it; a pass cancelled only because another write took the
+	 * thinking state goes again with the selector applied again.
 	 */
 	async #rollBackPreparation(rollback: PreparationRollback): Promise<void> {
 		const model = rollback.model;
-		if (
+		let undone = false;
+		while (
 			model &&
 			(this.#requestedModel ?? this.#model) !== model &&
 			this.#preparationOwns(rollback, "model") &&
 			!this.#isDisposed
 		) {
-			// The undo's writes are the preparation's own. Its model write follows an await of the model's metadata:
-			// `cancel` checks the model again in the commit's step, with no await before the write.
-			await preparationWriteScope.run(rollback.writes, () =>
-				this.#models.setModel(model, "default", {
-					persist: false,
-					cancel: () => this.#isDisposed || !this.#preparationOwns(rollback, "model"),
+			const ownsThinking = this.#preparationOwns(rollback, "thinking");
+			let thinkingTaken = false;
+			const outcome = await preparationWriteScope.run(rollback.writes, () =>
+				this.#selectThrough({
+					model,
+					selection: "automatic",
+					...this.#preparationUndoEffort(model, rollback.thinking, ownsThinking),
+					cancel: () => {
+						if (this.#isDisposed || !this.#preparationOwns(rollback, "model")) return true;
+						thinkingTaken = this.#preparationOwns(rollback, "thinking") !== ownsThinking;
+						return thinkingTaken;
+					},
 				}),
 			);
+			if (outcome.kind === "failed") throw outcome.error;
+			if (outcome.kind === "cancelled" && thinkingTaken) continue;
+			if (outcome.kind === "committed") {
+				undone = true;
+				this.settings.getStorage()?.recordModelUsage(formatModelString(model));
+				for (const failure of outcome.failuresAfterCommit) {
+					logger.warn("A preparation's model undo committed; a step after its commit failed", {
+						error: String(failure),
+					});
+				}
+			}
+			break;
 		}
 		// Checked after the undo, with no await before the write.
 		if (this.#preparationOwns(rollback, "retryFallback")) {
 			this.#recovery.restoreRetryFallbackState(rollback.retryFallback);
 		}
-		if (this.#preparationOwns(rollback, "thinking")) this.#restoreThinkingState(rollback.thinking);
+		if (!undone) this.#restoreOwnedThinking(rollback);
+	}
+
+	/**
+	 * The effort and record of a preparation's model undo ({@link #rollBackPreparation}). `ownsThinking`: the thinking
+	 * state the preparation found, taken on `model` (the model it undoes to), restored as it was and recorded beside the
+	 * model only when it changes the session's. Otherwise the session's selector applied again for `model`, recorded
+	 * only when it changes the effort, as a model selection that names no effort is.
+	 */
+	#preparationUndoEffort(
+		model: Model,
+		found: ThinkingStateSnapshot,
+		ownsThinking: boolean,
+	): Pick<SelectionIntent, "effort" | "record" | "recordRole"> {
+		if (!ownsThinking) {
+			const preferredDefault = model.thinking?.defaultLevel;
+			return {
+				effort: { kind: "reapply", ...(preferredDefault !== undefined ? { preferredDefault } : {}) },
+				record: "derive",
+				recordRole: "default",
+			};
+		}
+		const now = this.#writers.effortState.fields;
+		const changed =
+			now.thinkingLevel !== found.thinkingLevel ||
+			now.autoThinking !== found.autoThinking ||
+			now.autoResolvedLevel !== found.autoResolvedLevel;
+		return {
+			effort: {
+				kind: "snapshot",
+				snapshot: {
+					level: found.thinkingLevel,
+					auto: found.autoThinking,
+					resolved: found.autoResolvedLevel,
+					baseLevel: found.autoBaseLevel,
+					baseLevelReleased: found.autoBaseLevelReleased,
+				},
+			},
+			record: {
+				model: { selector: formatModelString(model), role: "default" },
+				...(changed
+					? {
+							effort: {
+								level: found.thinkingLevel,
+								configured: found.autoThinking ? AUTO_THINKING : found.thinkingLevel,
+							},
+						}
+					: {}),
+			},
+		};
+	}
+
+	/**
+	 * The thinking state a withdrawn or failed preparation found, back on the model the session holds now (fitted to
+	 * it, {@link ModelControls.fitThinkingState}) when every write to it since was the preparation's own: an
+	 * effort-only selection in the caller's step, recorded and announced only when it changes the session's.
+	 */
+	#restoreOwnedThinking(rollback: PreparationRollback): void {
+		if (!this.#preparationOwns(rollback, "thinking")) return;
+		const fitted = this.#models.fitThinkingState(rollback.thinking);
+		const outcome = this.#selectNowThrough({
+			selection: "automatic",
+			effort: { kind: "snapshot", snapshot: fitted.snapshot },
+			record: fitted.changed ? { effort: fitted.record } : "none",
+		});
+		if (outcome.kind === "failed") {
+			logger.warn("A withdrawn preparation's thinking state was not restored", { error: String(outcome.error) });
+		}
 	}
 
 	/**
@@ -17407,7 +17386,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (this.#preparationOwns(rollback, "retryFallback")) {
 			this.#recovery.restoreRetryFallbackState(rollback.retryFallback);
 		}
-		if (this.#preparationOwns(rollback, "thinking")) this.#restoreThinkingState(rollback.thinking);
+		this.#restoreOwnedThinking(rollback);
 	}
 
 	/** Runs the model undo a withdrawn batch scheduled, if one is pending. */
@@ -17515,7 +17494,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/**
 	 * The ordinary prewalk selection (a write of the requested model, which the serving route follows between runs),
-	 * with an inverse that belongs only to the tagged input.
+	 * with an inverse that belongs only to the tagged input. Both are selections through the commit point; neither
+	 * sets an effort after it awaits one (design section 1, rule 3).
 	 */
 	#startTaggedPrewalkSwitch(start: AutoPrewalkStart, signal: AbortSignal): TaggedPrewalkSwitch | undefined {
 		const restore = start.restore;
@@ -17523,8 +17503,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const previousApiChosen = this.#requestedApiChosen;
 		const previousRoute = this.#model;
 		if (!restore || !previousModel) return undefined;
-		// Read with the model the prewalk leaves: a selection that publishes first is the later choice.
-		const basis = this.#modelSelectionRevision;
+		// Taken with the model the prewalk leaves: a selection that commits first is the later choice.
+		const basis = this.#commitPoint.ticket();
 		const generation = this.#sessionGeneration;
 		// The whole thinking state, the auto baseline included, for the withdrawal to restore.
 		const thinking = this.#writers.effortState.snapshot();
@@ -17544,39 +17524,50 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			start.selectionIsCurrent();
 		const ready = (async () => {
 			try {
-				const planningModel = await this.#prepareTemporaryModel(restore.model);
 				if (withdrawn || signal.aborted || generation !== this.#sessionGeneration || !start.isCurrent()) return;
 				if (this.agent.promptCacheKey === this.#inheritedProviderPromptCacheKey) {
 					inheritedCacheKey = this.#inheritedProviderPromptCacheKey;
 					inheritedCacheRoute = this.#model;
 				}
-				await this.#setPreparedTemporaryModelLegacy(
-					planningModel,
-					restore.thinkingLevel,
-					{
-						prewalk: true,
-						restore: true,
-						basis,
-						// Before the selection (while the history it serves is read) the tagged input's own currency; from it,
-						// that this selection is still the session's.
-						selectionIsCurrent: () =>
-							!withdrawn &&
-							(revision === undefined
-								? generation === this.#sessionGeneration && start.selectionIsCurrent()
-								: ownsSelection()),
-						onModelSelected: () => {
-							revision = this.#modelSelectionRevision;
-							selected = this.#requestedModel;
-							// The planning model goes back with the API provenance the hand-off saved for it, in the
-							// write itself: a delivered (committed) return must not re-read it from the catalog.
-							this.#requestedApiChosen = restore.apiChosen;
-						},
-						onModelRecorded: () => {
-							journaled = true;
-						},
-					},
-					"automatic",
+				const target = restore.model;
+				const change = this.#models.effortChange(
+					restore.thinkingLevel ?? this.#models.effortWithModel(target, target.thinking?.defaultLevel),
+					{ model: target },
 				);
+				const outcome = await this.#selectThrough(
+					{
+						model: target,
+						selection: "automatic",
+						basis,
+						// The planning model goes back with the API provenance the hand-off saved for it, in the commit
+						// itself: a delivered (committed) return must not re-read it from the catalog.
+						apiChosen: restore.apiChosen,
+						effort: { kind: "selector", level: restore.thinkingLevel },
+						recordRole: PREWALK_MODEL_CHANGE_ROLE,
+						record: change.changed
+							? "derive"
+							: { model: { selector: formatModelString(target), role: PREWALK_MODEL_CHANGE_ROLE } },
+						// The tagged input's own currency, asked in the commit's step.
+						cancel: () =>
+							withdrawn || signal.aborted || generation !== this.#sessionGeneration || !start.isCurrent(),
+					},
+					committed => {
+						// What a withdrawal undoes: kept only while no later selection has moved it.
+						if (this.#commitPoint.selectionGeneration !== committed.generation) return;
+						revision = this.#modelSelectionRevision;
+						selected = this.#requestedModel;
+						journaled = true;
+					},
+				);
+				if (outcome.kind === "failed") throw outcome.error;
+				if (outcome.kind !== "committed") return;
+				this.settings.getStorage()?.recordModelUsage(formatModelString(target));
+				if (change.changed && change.clearsCacheKey) this.#clearInheritedProviderPromptCacheKey();
+				for (const failure of outcome.failuresAfterCommit) {
+					logger.warn("A tagged prewalk return committed; a step after its commit failed", {
+						error: String(failure),
+					});
+				}
 			} catch (error) {
 				if (!withdrawn && !signal.aborted && start.selectionIsCurrent()) {
 					this.emitNotice(
@@ -17594,74 +17585,66 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				if (withdrawn) return rollback;
 				withdrawn = true;
 				if (!ownsSelection()) return undefined;
-				const result = this.#tools
-					.trackModelSwitch(async () => {
-						const editMode = this.#tools.resolveActiveEditMode();
-						const routeBeforeRestore = this.#model;
-						const effortChanged =
-							this.#models.thinkingLevel !== level || this.#models.configuredThinkingLevel() !== configured;
-						// The restore is a selection like any other: its model, effort and record are one step, so a
-						// selection that publishes later also records later.
-						const restored = await this.#commitModelSelection({
-							model: previousModel,
-							selection: "automatic",
-							isCurrent: ownsSelection,
-							apiChosen: previousApiChosen,
-							// Restore effort before synchronous model_changed subscribers see the model.
-							onModelSelected: () => this.#restoreEffort(thinking),
-							publish: () => {
-								if (!journaled || this.#sessionGeneration !== generation || !start.selectionIsCurrent()) return;
-								this.#recordSelection(
-									() =>
-										this.#writers.records.appendModelChange(
-											`${previousModel.provider}/${previousModel.id}`,
-											PREWALK_MODEL_CHANGE_ROLE,
-										),
-									"model",
-								);
-								if (effortChanged) {
-									this.#recordSelection(
-										() => this.#writers.records.appendThinkingLevelChange(level, configured),
-										"effort",
-									);
-									this.#emit({ type: "thinking_level_changed", thinkingLevel: level, configured });
-								}
-							},
-							// Rebuilt below, once any outgoing view rebuild finished.
-							reconcile: false,
-						});
-						if (!restored) return;
-						const { revision: restoredRevision, route: restoredRoute } = restored;
-						const stillRestoring = () =>
-							this.#modelSelectionRevision === restoredRevision &&
-							this.#sessionGeneration === generation &&
-							start.selectionIsCurrent();
-						if (!stillRestoring()) return;
-						// Finish any outgoing view rebuild before rebuilding the restored one.
-						await ready;
-						if (!stillRestoring()) return;
-						if (restoredRoute) await this.#reconcileModelDependentState(restoredRoute, stillRestoring);
-						if (!stillRestoring()) return;
-						await this.#tools.syncAfterModelChange(editMode, routeBeforeRestore, { isCurrent: stillRestoring });
-						if (inheritedCacheKey !== undefined && inheritedCacheRoute !== undefined) {
-							this.#pendingPrewalkCacheRestore = {
-								model: previousModel,
-								route: inheritedCacheRoute,
-								key: inheritedCacheKey,
-								revision: restoredRevision,
-								session: generation,
-							};
-							// A change to the base prompt clears inherited affinity. Restore it only after the rebuild,
-							// only if no newer selection or key took over, and only on the route the key names
-							// ({@link #restorePendingPrewalkCache}): the route the session serves now, else the one the
-							// next run installs.
-							const served = restoredRoute ?? this.#model;
-							if (served && stillRestoring()) this.#restorePendingPrewalkCache(served);
-						}
-					})
-					.catch(error => {
-						logger.warn("Prewalk withdrawal could not refresh the restored model view", { error: String(error) });
-					});
+				const effortChanged =
+					this.#models.thinkingLevel !== level || this.#models.configuredThinkingLevel() !== configured;
+				let restoredRevision: number | undefined;
+				const keepRevision = (committed: { readonly generation: number }) => {
+					if (this.#commitPoint.selectionGeneration === committed.generation) {
+						restoredRevision = this.#modelSelectionRevision;
+					}
+				};
+				// The restore is a selection like any other: its model, effort and record are one commit, so a selection
+				// that commits later also records later. It records only what the return recorded.
+				const intent: SelectionIntent = {
+					model: previousModel,
+					selection: "automatic",
+					apiChosen: previousApiChosen,
+					effort: { kind: "snapshot", snapshot: thinking },
+					record: journaled
+						? {
+								model: { selector: formatModelString(previousModel), role: PREWALK_MODEL_CHANGE_ROLE },
+								...(effortChanged ? { effort: { level, configured } } : {}),
+							}
+						: "none",
+					cancel: () => !ownsSelection(),
+				};
+				// In the withdrawal's own step when it reads nothing (the model it puts back was prepared before, and
+				// the session holds its whole history), as the restore made outside the commit point did: the run the
+				// withdrawal stops reads the restored model and effort at once. Otherwise through `select`, which reads.
+				const now = this.#commitPoint.restoreNow(intent);
+				if (now !== "needs-read") {
+					this.#noteSelectionInWindow(intent, now);
+					if (now.kind === "committed") keepRevision(now);
+				}
+				const result = (async () => {
+					const outcome = now === "needs-read" ? await this.#selectThrough(intent, keepRevision) : now;
+					if (outcome.kind === "failed") throw outcome.error;
+					if (outcome.kind !== "committed" || restoredRevision === undefined) return;
+					if (now !== "needs-read") await this.#derivedView.settled();
+					const stillRestoring = () =>
+						this.#modelSelectionRevision === restoredRevision &&
+						this.#sessionGeneration === generation &&
+						start.selectionIsCurrent();
+					// The return's own view rebuild settles first.
+					await ready;
+					if (inheritedCacheKey === undefined || inheritedCacheRoute === undefined || !stillRestoring()) return;
+					// After the commit, as its post-commit step: a change to the base prompt clears inherited affinity.
+					// Restore it only after the rebuild, only if no newer selection or key took over, and only on the
+					// route the key names ({@link #restorePendingPrewalkCache}): the route the commit installed, else the
+					// one the next run installs (its route hook restores it then).
+					this.#pendingPrewalkCacheRestore = {
+						model: previousModel,
+						route: inheritedCacheRoute,
+						key: inheritedCacheKey,
+						revision: restoredRevision,
+						session: generation,
+					};
+					const { route } = outcome;
+					const served = ("deferred" in route ? undefined : route.installed) ?? this.#model;
+					if (served) this.#restorePendingPrewalkCache(served);
+				})().catch(error => {
+					logger.warn("Prewalk withdrawal could not restore the previous model", { error: String(error) });
+				});
 				rollback = result;
 				this.#prewalkRollbacks.add(result);
 				void result.then(() => this.#prewalkRollbacks.delete(result));
@@ -25505,7 +25488,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// previous route, not a new choice: a new one would run the switch's provider-state steps this rollback
 			// unwinds, and the next run's hook chooses anyway.
 			// A selection made while the switch ran is the later choice: the session stays on its model and effort, and its
-			// record goes to the journal the session stays on ({@link #recordSelection}).
+			// record goes to the journal the session stays on ({@link #noteSelectionInWindow}).
 			const kept = selectionWindow.model;
 			this.#requestedModel = kept ? kept.requested : previousRequestedModel;
 			this.#requestedApiChosen = kept ? kept.apiChosen : previousRequestedApiChosen;

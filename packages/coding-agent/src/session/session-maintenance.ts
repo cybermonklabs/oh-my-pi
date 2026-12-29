@@ -98,7 +98,6 @@ import { customMessageEntryMessage } from "@oh-my-pi/pi-tui/chat/transcript-entr
 import { computeNonMessageTokens, type NonMessageTokenSource } from "@oh-my-pi/pi-tui/status-line/context-usage";
 import { createPlanReadMatcher } from "../plan-mode/plan-protection";
 import { isCompleteReadResult } from "../tools/read-supersede";
-import type { ConfiguredThinkingLevel } from "@oh-my-pi/pi-tui/thinking";
 import type { AgentSessionEvent } from "./agent-session-events";
 import {
 	type ContextUsageBreakdown,
@@ -168,7 +167,13 @@ import {
 	getReadableCompactionEntry,
 	modelContextReducer,
 } from "./session-context";
-import { type CompactionEntry, entriesAfterLatestReset, type SessionEntry } from "./session-entries";
+import type { SelectionIntent, SelectionOutcome, Ticket } from "./selection";
+import {
+	type CompactionEntry,
+	EPHEMERAL_MODEL_CHANGE_ROLE,
+	entriesAfterLatestReset,
+	type SessionEntry,
+} from "./session-entries";
 import { SessionHistoryNotLoadedError } from "./session-history-error";
 import type { SessionContextBuildOptions, SessionManager } from "./session-manager";
 import type { SessionRequestPath, SessionRequestTicket } from "./session-request-census";
@@ -844,18 +849,13 @@ export interface SessionMaintenanceHost {
 	): Promise<CompactionCheckResult>;
 	/** Provider retry timing from the error text and the delay its response headers asked for. */
 	parseRetryAfterMsFromError(errorMessage: string, headerRetryAfterMs?: number): number | undefined;
-	/** The revision of the latest published model selection: each publish moves it. */
-	selectionRevision(): number;
 	/**
-	 * An automatic temporary selection. `basis` is the selection revision read before anything the choice rests on: a
-	 * selection that publishes after it is the later choice. Resolves whether the selection was made: false when a
-	 * later choice stood, and this one wrote nothing.
+	 * A ticket on the session's commit point (`SessionCommitPoint.ticket`), read before anything an automatic choice
+	 * rests on: it is that choice's basis, so a selection that commits after it is the later choice.
 	 */
-	setModelTemporary(
-		model: Model,
-		thinkingLevel?: ConfiguredThinkingLevel,
-		options?: { ephemeral?: boolean; basis?: number },
-	): Promise<boolean>;
+	ticket(): Ticket;
+	/** One selection through the session's commit point (`SessionCommitPoint.select`), its derived view settled. */
+	select(intent: SelectionIntent): Promise<SelectionOutcome>;
 	/**
 	 * Ends the run in flight at the boundary of its current turn and goes on in a new run, whose route hook serves
 	 * the requested model. `source` names the continuation.
@@ -5096,12 +5096,12 @@ export class SessionMaintenance {
 	 * Message-independent core shared by the post-turn overflow path
 	 * ({@link #tryContextPromotion}) and the pre-prompt threshold path
 	 * ({@link runPrePromptCompactionIfNeeded}). The promotion is an automatic choice decided from the model current
-	 * now and the target's credential: it reads the selection revision first, so a selection that publishes while it
-	 * reads them is the later choice, and the promotion then writes nothing.
+	 * now and the target's credential: it takes its ticket first, so a selection that commits while it reads them is
+	 * the later choice, and the promotion then writes nothing.
 	 */
 	async #promoteContextModel(): Promise<boolean> {
 		if (!cfgContextPromotionEnabled.get(this.#host.settings) || this.#host.modelFallbackDisabled?.()) return false;
-		const basis = this.#host.selectionRevision();
+		const basis = this.#host.ticket();
 		const currentModel = this.#model;
 		if (!currentModel) return false;
 		const contextWindow = currentModel.contextWindow ?? 0;
@@ -5110,12 +5110,28 @@ export class SessionMaintenance {
 		if (!targetModel) return false;
 
 		try {
-			if (!(await this.#host.setModelTemporary(targetModel, undefined, { ephemeral: true, basis }))) {
+			const outcome = await this.#host.select({
+				model: targetModel,
+				selection: "automatic",
+				basis,
+				effort: { kind: "reapply", preferredDefault: targetModel.thinking?.defaultLevel },
+				record: "derive",
+				recordRole: EPHEMERAL_MODEL_CHANGE_ROLE,
+			});
+			if (outcome.kind === "failed") throw outcome.error;
+			if (outcome.kind !== "committed") {
 				logger.debug("Context promotion yielded to a later model selection", {
 					from: `${currentModel.provider}/${currentModel.id}`,
 					to: `${targetModel.provider}/${targetModel.id}`,
+					outcome: outcome.kind,
 				});
 				return false;
+			}
+			for (const failure of outcome.failuresAfterCommit) {
+				logger.warn("Context promotion committed; a step after its commit failed", {
+					to: `${targetModel.provider}/${targetModel.id}`,
+					error: String(failure),
+				});
 			}
 			logger.debug("Context promotion switched model on overflow", {
 				from: `${currentModel.provider}/${currentModel.id}`,

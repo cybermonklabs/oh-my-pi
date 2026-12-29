@@ -16,7 +16,7 @@ import type { SessionManager, SessionManagerStateSnapshot } from "../session-man
 import { type CommitTarget, commitSelection, type HeldForCommit, type PassCause } from "./commit";
 import { ConversationEdits } from "./conversation";
 import { captureDependencies } from "./dependencies";
-import { prepareSelection, prepareSelectionNow } from "./prepare";
+import { type PrepareInputs, prepareRestoreNow, prepareSelection, prepareSelectionNow } from "./prepare";
 import { PublishedSelectionCell } from "./snapshot";
 import { mintTicket, ticketMatches } from "./ticket";
 import type {
@@ -401,29 +401,51 @@ export class SessionCommitPoint {
 	 */
 	selectNow(intent: SelectionIntent): SelectionOutcome {
 		if (intent.model) throw new Error("A selection that names a model is committed through select()");
+		const outcome = this.#commitNow(intent, inputs => prepareSelectionNow(inputs, intent));
+		// A preparation of no model reads no history.
+		return outcome === "needs-read"
+			? { kind: "failed", error: new Error("A selection of no model asked for a history read") }
+			: outcome;
+	}
+
+	/**
+	 * {@link select} for the restore of a model this session prepared before (a tagged prewalk's withdrawal puts back
+	 * the model it left), its model and its effort committed together in the caller's synchronous step: its metadata
+	 * is not read again, so while the session holds its whole history the preparation reads nothing it would await.
+	 * `"needs-read"`, with nothing written, when the session does not hold its whole history: the caller restores
+	 * through {@link select}, which reads it. A `cancel` is asked in the commit's step, as in {@link select}.
+	 */
+	restoreNow(intent: SelectionIntent): SelectionOutcome | "needs-read" {
+		if (!intent.model) throw new Error("A restore names the model it puts back");
+		return this.#commitNow(intent, inputs => prepareRestoreNow(inputs, intent));
+	}
+
+	/** Prepares with `prepare` and commits in the caller's synchronous step; nothing awaits between the two. */
+	#commitNow(
+		intent: SelectionIntent,
+		prepare: (inputs: PrepareInputs) => PreparedSelection | "needs-read",
+	): SelectionOutcome | "needs-read" {
 		let cause: PassCause | undefined;
 		for (let pass = 0; ; pass++) {
 			if (this.#disposed) return { kind: "failed", error: new Error("This session's commit point was disposed") };
 			if (cause) logger.debug("A selection prepares again", { cause: cause.kind });
 			const hold = this.#heldHold();
-			let prepared: PreparedSelection;
+			let prepared: PreparedSelection | "needs-read";
 			try {
-				prepared = prepareSelectionNow(
-					{
-						host: this.#host,
-						selectionGeneration: this.#selectionGeneration,
-						explicitGeneration: this.#explicitGeneration,
-						conversationGeneration: this.#conversationGeneration,
-						hold: hold && { identity: hold.identity, foundRevision: hold.foundRevision },
-						effortNow: () => this.#writers.effortState.fields,
-						requestedNow: () => this.#writers.requested.model,
-					},
-					intent,
-				);
+				prepared = prepare({
+					host: this.#host,
+					selectionGeneration: this.#selectionGeneration,
+					explicitGeneration: this.#explicitGeneration,
+					conversationGeneration: this.#conversationGeneration,
+					hold: hold && { identity: hold.identity, foundRevision: hold.foundRevision },
+					effortNow: () => this.#writers.effortState.fields,
+					requestedNow: () => this.#writers.requested.model,
+				});
 			} catch (error) {
 				if (!intent.settingsFirst) return { kind: "failed", error };
 				return this.#writeSettingsFirst(intent, error);
 			}
+			if (prepared === "needs-read") return prepared;
 			const steps = new TransitionSteps(uncounted);
 			const result = commitSelection(this.#commitTarget(), prepared, steps);
 			if (result.kind === "changed") {
@@ -435,7 +457,8 @@ export class SessionCommitPoint {
 				continue;
 			}
 			if (result.kind !== "committed") return result;
-			const { generation } = result;
+			const { from, to, generation } = result;
+			if (from && to && from !== to) steps.run(() => this.#host.closeProviderSessionsForSwitch(from, to));
 			steps.run(() => this.#host.derivedView().begin(generation));
 			return {
 				kind: "committed",
@@ -493,8 +516,8 @@ export class SessionCommitPoint {
 	}
 
 	/**
-	 * A selection the session committed outside {@link select} (the paths phases P4b, P5 and P6c move here: prewalk, a
-	 * switch's adoption, a route publish): it moves the selection generation as a commit does, so a decided choice
+	 * A selection the session committed outside {@link select} (the paths phases P5 and P6c move here: a switch's
+	 * adoption, a route publish): it moves the selection generation as a commit does, so a decided choice
 	 * prepared before it answers `superseded`, and a named one prepares again. Returns the new generation.
 	 */
 	noteSelectionOutsideCommit(): number {

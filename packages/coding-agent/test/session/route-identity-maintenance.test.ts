@@ -109,7 +109,7 @@ describe("session maintenance compares models by serving route, API included", (
 	/** The session's model as the host reports it now; a test moves it to switch the session's route. */
 	let model: Model;
 	let events: { type: string; skipped?: boolean }[];
-	let setModelTemporary: Mock<SessionMaintenanceHost["setModelTemporary"]>;
+	let select: Mock<SessionMaintenanceHost["select"]>;
 	let runRecoveryCompactionWithRollback: Mock<SessionMaintenanceHost["runRecoveryCompactionWithRollback"]>;
 	let dropPersistedAssistantTurn: Mock<SessionMaintenanceHost["dropPersistedAssistantTurn"]>;
 	/** The `tried` set of the last route walk, as the host received it. */
@@ -237,8 +237,8 @@ describe("session maintenance compares models by serving route, API included", (
 			dropPersistedAssistantTurn,
 			runRecoveryCompactionWithRollback,
 			parseRetryAfterMsFromError: () => undefined,
-			setModelTemporary,
-			selectionRevision: () => 0,
+			select,
+			ticket: () => undefined,
 			abort: async () => {},
 			abortHandoff: () => {},
 			chooseSideRoute: async (
@@ -271,7 +271,12 @@ describe("session maintenance compares models by serving route, API included", (
 		sessionManager = SessionManager.inMemory();
 		events = [];
 		lastTried = undefined;
-		setModelTemporary = vi.fn<SessionMaintenanceHost["setModelTemporary"]>(async () => true);
+		select = vi.fn<SessionMaintenanceHost["select"]>(async () => ({
+			kind: "committed",
+			generation: 1,
+			route: { installed: undefined },
+			failuresAfterCommit: [],
+		}));
 		runRecoveryCompactionWithRollback = vi.fn<SessionMaintenanceHost["runRecoveryCompactionWithRollback"]>(
 			async () => ({ continuationScheduled: false }),
 		);
@@ -560,12 +565,12 @@ describe("session maintenance compares models by serving route, API included", (
 			.mockResolvedValue({ continuationScheduled: false });
 
 		await maintenance.checkCompaction(turnOn(bundled("openai", "gpt-5"), { input: THRESHOLD + 10_000 }));
-		expect(setModelTemporary).not.toHaveBeenCalled();
+		expect(select).not.toHaveBeenCalled();
 		expect(autoCompaction).toHaveBeenCalledTimes(1);
 
 		// Control: the same turn on the session's own route promotes.
 		await maintenance.checkCompaction(turnOn(completions, { input: THRESHOLD + 10_000 }));
-		expect(setModelTemporary.mock.calls.map(call => routeOf(call[0] as Model))).toEqual([
+		expect(select.mock.calls.map(call => routeOf(call[0].model as Model))).toEqual([
 			"openai/gpt-4.1:openai-responses",
 		]);
 	});
@@ -580,7 +585,7 @@ describe("session maintenance compares models by serving route, API included", (
 
 		await maintenance.checkCompaction(turnOn(kimi, { input: THRESHOLD + 10_000 }));
 
-		expect(setModelTemporary.mock.calls.map(call => routeOf(call[0] as Model))).toEqual([
+		expect(select.mock.calls.map(call => routeOf(call[0].model as Model))).toEqual([
 			"openai/gpt-4.1:openai-responses",
 		]);
 	});

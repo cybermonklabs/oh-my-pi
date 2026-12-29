@@ -182,6 +182,23 @@ export function prepareSelectionNow(inputs: PrepareInputs, intent: SelectionInte
 	return finishPreparation(inputs, intent, undefined, undefined);
 }
 
+/**
+ * Prepare the restore of a model this session prepared before (a tagged prewalk's withdrawal puts back the model it
+ * left) in the caller's synchronous step. Its metadata is not read again: the model is restored as it was prepared.
+ * `"needs-read"`, with nothing captured, when the session does not hold its whole history: the route choice and the
+ * context build may then need older history, which only {@link prepareSelection} reads. Throws as
+ * {@link prepareSelection} does for a missing credential, a resolver that throws, or a refused default effort.
+ */
+export function prepareRestoreNow(inputs: PrepareInputs, intent: SelectionIntent): PreparedSelection | "needs-read" {
+	const { host } = inputs;
+	const model = intent.model;
+	if (!model) throw new Error("A restore names the model it puts back");
+	if (!host.sessionManager.isHistoryLoaded()) return "needs-read";
+	refuseDefaultEffort(intent);
+	if (!host.modelRegistry.hasConfiguredAuth(model)) throw new Error(`No API key for ${model.provider}/${model.id}`);
+	return finishPreparation(inputs, intent, model, host.likelyRoute(model)?.model ?? model);
+}
+
 function refuseDefaultEffort(intent: SelectionIntent): void {
 	if (intent.defaultEffort === ThinkingLevel.Off || intent.defaultEffort === ThinkingLevel.Inherit) {
 		throw new Error(`"${intent.defaultEffort}" cannot be the default thinking level`);
