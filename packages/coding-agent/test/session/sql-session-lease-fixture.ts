@@ -27,21 +27,40 @@ import { dropSessionStoreTables } from "../helpers/sql-session-storage";
 
 type SqlClient = InstanceType<typeof SQL>;
 
+/**
+ * The server URL a run names in `value`, or undefined where the run names no
+ * server. A variable set to blanks names none: `OMP_TEST_SQL_MYSQL_URL="  "`
+ * is a run with no MySQL, not a MySQL whose DSN is two spaces.
+ *
+ * The cases that take their URL from this function (the URLs this module
+ * exports, and the rv3-sql and rv4-rv3sql-trace cases) skip on a falsy URL,
+ * mostly as `skipIf(!url)`. A blank string is not falsy, so an untrimmed
+ * blank would run cases that must skip, and each would fail on the blank
+ * value where it would have reached its server: in {@link leaseClient},
+ * which refuses the DSN, or before that, where a case builds a URL of its
+ * own from it (the PostgreSQL heartbeat case in sql-session-lease.test.ts
+ * passes it to `TcpProxy.for`, which throws ERR_INVALID_URL). A URL with
+ * blanks around it is kept, trimmed.
+ */
+export function serverUrl(value: string | undefined): string | undefined {
+	return value?.trim() || undefined;
+}
+
 export const LEASE_BACKENDS: ReadonlyArray<{ adapter: SqlSessionStorageAdapter; url: string | undefined }> = [
 	{ adapter: "sqlite", url: "sqlite" },
-	{ adapter: "postgres", url: process.env.OMP_TEST_SQL_POSTGRES_URL },
-	{ adapter: "mysql", url: process.env.OMP_TEST_SQL_MYSQL_URL },
+	{ adapter: "postgres", url: serverUrl(process.env.OMP_TEST_SQL_POSTGRES_URL) },
+	{ adapter: "mysql", url: serverUrl(process.env.OMP_TEST_SQL_MYSQL_URL) },
 ];
 
 /** A MySQL 5.7 server, on which a store that claims sessions refuses to start. */
-export const MYSQL57_URL = process.env.OMP_TEST_SQL_MYSQL57_URL;
+export const MYSQL57_URL = serverUrl(process.env.OMP_TEST_SQL_MYSQL57_URL);
 
 /**
  * A MySQL-family server started with `innodb_rollback_on_timeout=ON`, on which
  * a lock wait timeout (error 1205) rolls back the whole transaction, not only
  * the statement that waited.
  */
-export const MYSQL_ROT_URL = process.env.OMP_TEST_SQL_MYSQL_ROT_URL;
+export const MYSQL_ROT_URL = serverUrl(process.env.OMP_TEST_SQL_MYSQL_ROT_URL);
 
 /**
  * Whether the run's PostgreSQL test URLs (`OMP_TEST_SQL_POSTGRES_URL`,
@@ -101,7 +120,8 @@ export function liveLeaseClients(): number {
 function leaseClient(dsn: string): SqlClient {
 	// Bun's SQL given no DSN, or a blank one, connects to its own default PostgreSQL server, so a case that forgot to
 	// skip without its server's URL would fail with a PostgreSQL error that names neither the URL nor the missing server.
-	if (!dsn?.trim()) throw new Error("no database URL: a case that needs a server must skip when its URL variable is unset");
+	if (!dsn?.trim())
+		throw new Error("no database URL: a case that needs a server must skip when its URL variable is unset");
 	const client = new SQL(dsn);
 	liveClients.add(client);
 	return client;
