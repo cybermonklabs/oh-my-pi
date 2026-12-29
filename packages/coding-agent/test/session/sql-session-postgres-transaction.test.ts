@@ -288,6 +288,8 @@ interface FakeServer {
 	heartbeatFinds: boolean;
 	/** Blob rows: each hash with its bytes and `byte_len`. */
 	blobs: Map<string, { content: Uint8Array; byteLen: number }>;
+	/** The snapshot `xmin`s the next reads of it answer, in order; `100` once they are spent. */
+	xmins: string[];
 	/** Reference rows. */
 	refs: Array<{ path: string; sha256: string }>;
 	/**
@@ -666,6 +668,15 @@ function answer(
 				.map(({ sha256, blob }) => ({ sha256, digest: sha256Hex(blob.content) })),
 		);
 	}
+	if (sql.startsWith("SELECT CAST(txid_snapshot_xmin(")) return reply([{ position: server.xmins.shift() ?? "100" }]);
+	if (sql.startsWith("SELECT CAST(txid_snapshot_xmax(")) return reply([{ next: "105" }]);
+	if (sql.startsWith("SELECT CAST(txid_current(")) return reply([{ next: "105" }]);
+	if (sql.startsWith(`SELECT path FROM ${SESSIONS} WHERE (CAST(CAST(xmin `)) {
+		return reply([...server.sessions.keys()].map(path => ({ path })));
+	}
+	if (sql.startsWith(`SELECT sha256, created_ms FROM ${BLOBS} `)) {
+		return reply(stored.map(({ sha256 }) => ({ sha256, created_ms: 0 })));
+	}
 	if (sql.startsWith(`SELECT sha256 FROM ${BLOBS} `)) return reply(stored.map(({ sha256 }) => ({ sha256 })));
 	if (sql.startsWith(`UPDATE ${BLOBS} SET content = `)) {
 		// Values bytes, byte_len, hash.
@@ -772,6 +783,7 @@ function fakePostgres(server: Partial<FakeServer> = {}, { reserve = true } = {})
 		foreign: new Set(),
 		heartbeatFinds: true,
 		blobs: new Map(),
+		xmins: [],
 		refs: [],
 		partBytes: new Map(),
 		refuse: [],
@@ -2300,11 +2312,73 @@ const OPERATIONS = {
 		},
 		sites: [[/^SELECT sha256, path FROM "public"\.omp_session_files_refs WHERE path IN /, "read"]],
 	},
+	referencesMark: {
+		async drive(fake) {
+			expect(await (await claiming(fake)).blobTier.referencesMark?.()).toBeUndefined();
+		},
+		sites: [[/^SELECT sha256, path FROM "public"\.omp_session_files_refs WHERE path IN /, "read"]],
+	},
+	clearReferencesMark: {
+		async drive(fake) {
+			await (await claiming(fake)).blobTier.markReferencesComplete?.(1_000, 5);
+			await (await claiming(fake)).blobTier.clearReferencesMark?.();
+			expect(await (await claiming(fake)).blobTier.referencesMark?.()).toBeUndefined();
+		},
+		sites: [
+			[/^SELECT sha256, path FROM "public"\.omp_session_files_refs WHERE path IN /, "write"],
+			[/^DELETE FROM "public"\.omp_session_files_refs WHERE path = \$1 AND sha256 = \$2$/, "write"],
+			[INSERT_REF, "write"],
+		],
+	},
 	markReferencesComplete: {
 		async drive(fake) {
-			await (await claiming(fake)).blobTier.markReferencesComplete?.();
+			await (await claiming(fake)).blobTier.markReferencesComplete?.(1_000, 5);
+			// A later mark replaces the earlier one.
+			await (await claiming(fake)).blobTier.markReferencesComplete?.(2_000, 7);
+			expect(await (await claiming(fake)).blobTier.referencesMark?.()).toEqual({ at: 2_000, position: 7 });
 		},
-		sites: [[INSERT_REF, "write"]],
+		sites: [
+			[/^SELECT sha256, path FROM "public"\.omp_session_files_refs WHERE path IN /, "write"],
+			[/^DELETE FROM "public"\.omp_session_files_refs WHERE path = \$1 AND sha256 = \$2$/, "write"],
+			[INSERT_REF, "write"],
+		],
+	},
+	writePosition: {
+		async drive(fake) {
+			expect(await (await claiming(fake)).blobTier.writePosition?.()).toBe(100);
+		},
+		sites: [[/^SELECT CAST\(txid_snapshot_xmin\(txid_current_snapshot\(\)\) AS text\) AS position$/, "read"]],
+	},
+	settleWrites: {
+		async drive(fake) {
+			const store = await claiming(fake);
+			// Transactions 100 to 104 are running; the store takes id 105; the next read finds the oldest at 105.
+			fake.server.xmins.push("100", "105");
+			expect(await store.blobTier.settleWrites?.()).toEqual({ oldest: 100 });
+		},
+		sites: [
+			[/^SELECT CAST\(txid_snapshot_xmin\(txid_current_snapshot\(\)\) AS text\) AS position$/, "read"],
+			[/^SELECT CAST\(txid_current\(\) AS text\) AS next$/, "write"],
+		],
+	},
+	writtenSince: {
+		async drive(fake) {
+			fake.server.sessions.set(FILE, 9);
+			expect(await (await claiming(fake)).blobTier.writtenSince?.(100)).toEqual({ paths: new Set([FILE]) });
+		},
+		sites: [
+			[/^SELECT CAST\(txid_snapshot_xmax\(txid_current_snapshot\(\)\) AS text\) AS next$/, "read"],
+			[/^SELECT path FROM "public"\.omp_session_files WHERE \(CAST\(CAST\(xmin AS text\) AS bigint\) /, "read"],
+		],
+	},
+	heldBefore: {
+		async drive(fake) {
+			fake.server.blobs.set(ICON_HASH, { content: ICON, byteLen: ICON.byteLength });
+			expect(await (await claiming(fake)).blobTier.heldBefore?.([ICON_HASH, IMAGE_HASH], 1)).toEqual(
+				new Set([ICON_HASH]),
+			);
+		},
+		sites: [[/^SELECT sha256, created_ms FROM "public"\.omp_session_files_blobs WHERE sha256 IN /, "read"]],
 	},
 	backfillReferences: {
 		async drive(fake) {

@@ -1487,7 +1487,18 @@ describe("session blobs in the SQL session storage", () => {
 				expect(Buffer.from(kept?.content as Uint8Array).equals(other)).toBe(true);
 			});
 
+			// Each blob write that fails is tried 3 times, 250 and 500 ms apart, and every land of the failing blob is one
+			// such round: the store's own, each write's, and the drain of each flush and close, 12 rounds here. Those 9 s
+			// of waiting are no part of what this test holds, so its waits end at once. With them the test took 9.1 s on
+			// a quiet run, under a limit of its own of 15 s, and a stall of the run longer than 6 s timed it out.
 			it("fails only the writes that name a blob that cannot be written", async () => {
+				const realSleep = Bun.sleep.bind(Bun);
+				const waits: number[] = [];
+				vi.spyOn(Bun, "sleep").mockImplementation((duration?: number | Date) => {
+					if (typeof duration !== "number" || duration <= 0) return realSleep(duration ?? 0);
+					waits.push(duration);
+					return Promise.resolve();
+				});
 				await using db = await openLeaseDb(adapter, url ?? "");
 				const storage = await db.open({ wrap: client => failing(client, BLOB_INSERT, Number.POSITIVE_INFINITY) });
 				const withImage = SessionManager.create(db.dir.join("project"), db.dir.join("sessions"), storage);
@@ -1506,9 +1517,14 @@ describe("session blobs in the SQL session storage", () => {
 				// Closing drains the shared store, which reports the image session's failed write again.
 				await withImage.close().catch(() => undefined);
 				await plain.close().catch(() => undefined);
-				// Each blob write that fails is tried 3 times, 250 and 500 ms apart, and this test waits on four
-				// such rounds (the store's own, the write's, the flush's and the close's): about 3 s of waiting.
-			}, 15_000);
+				// The premise: the failed blob writes were tried again, after waits of 250 and 500 ms. Any other wait is a
+				// short retry the store may also take, such as a write run again after a conflict (a MariaDB snapshot
+				// conflict; at most 80 ms), which this test does not hold.
+				expect({
+					retries: [...new Set(waits.filter(ms => ms === 250 || ms === 500))].sort((a, b) => a - b),
+					longer: waits.filter(ms => ms !== 250 && ms !== 500 && ms >= 100),
+				}).toEqual({ retries: [250, 500], longer: [] });
+			});
 
 			it("draws again, in the read-only loader, the snapcompact frames this machine lacks", async () => {
 				await using db = await openLeaseDb(adapter, url ?? "");
@@ -1618,6 +1634,188 @@ describe("session blobs in the SQL session storage", () => {
 					bytes: dropped.byteLength,
 				});
 				expect(await blobHashes(db)).toEqual([sha256(named)]);
+			});
+
+			// The first reference's last hex digit is the `b` that starts the second one: the text names both blobs, and
+			// a scan that goes on after a whole match finds only the first. Every write references both: a whole write,
+			// an append, and a streamed full write whose first staged part ends right after that shared `b`.
+			it("references both blobs of a chained pair of references, through a whole write, an append and a streamed full write", async () => {
+				await using db = await openLeaseDb(adapter, url ?? "");
+				const queries: string[] = [];
+				const storage = await db.open({
+					wrap: client =>
+						recordingClient(client, statement => {
+							queries.push(statement.sql);
+						}),
+				});
+				let seed = 30;
+				while (!sha256(imageBytes(seed)).endsWith("b")) seed++;
+				const [head, next] = [imageBytes(seed), imageBytes(seed + 1)];
+				for (const data of [head, next]) storage.blobTier.store(sha256(data), data, "image/png");
+				await storage.drain();
+				const chain = `blob:sha256:${sha256(head).slice(0, 63)}blob:sha256:${sha256(next)}`;
+				const refsOf = async (file: string): Promise<string[]> =>
+					(await db.sql(`SELECT sha256 FROM ${db.table}_refs WHERE path = @1`, [file]))
+						.map(row => String(row.sha256))
+						.sort();
+
+				const whole = db.dir.join("sessions", "whole.jsonl");
+				await storage.writeText(whole, transcript(ID, `see ${chain} end`));
+				await storage.drain();
+
+				const appended = db.dir.join("sessions", "appended.jsonl");
+				await storage.writeText(appended, transcript(ID, "no blob yet"));
+				await storage.drain();
+				const writer = storage.openWriter(appended);
+				await writer.append(transcript(ID, `see ${chain} end`));
+				await writer.close();
+
+				const streamed = db.dir.join("sessions", "streamed.jsonl");
+				const at = transcript(ID, "@").indexOf("@");
+				const part = 1024 * 1024;
+				const body = transcript(ID, `${"x".repeat(part - ("blob:sha256:".length + 64) - at)}${chain} end`);
+				// The premise: the first part ends with the whole first reference, and the second part starts inside the second.
+				expect(body.slice(part - ("blob:sha256:".length + 64), part)).toBe(`blob:sha256:${sha256(head)}`);
+				expect(body.slice(part).startsWith(`lob:sha256:${sha256(next)}`)).toBe(true);
+				queries.length = 0;
+				await storage.writeLinesAtomic(streamed, body.split(/(?<=\n)/));
+				await storage.drain();
+				expect(queries.filter(query => /^UPDATE \S*_parts SET path\b/.test(query))).toHaveLength(1);
+				expect((await db.row(streamed))?.content).toBe(body);
+
+				const both = [sha256(head), sha256(next)].sort();
+				expect({
+					whole: await refsOf(whole),
+					appended: await refsOf(appended),
+					streamed: await refsOf(streamed),
+				}).toEqual({ whole: both, appended: both, streamed: both });
+			});
+
+			// The same chained pair, in lines a writer queues in one tick: one batch of appends (`appendBatch`) stores them.
+			it("references both blobs of a chained pair of references through a batch of appends", async () => {
+				await using db = await openLeaseDb(adapter, url ?? "");
+				const queries: string[] = [];
+				const storage = await db.open({
+					wrap: client =>
+						recordingClient(client, statement => {
+							queries.push(statement.sql);
+						}),
+				});
+				let seed = 30;
+				while (!sha256(imageBytes(seed)).endsWith("b")) seed++;
+				const [head, next] = [imageBytes(seed), imageBytes(seed + 1)];
+				for (const data of [head, next]) storage.blobTier.store(sha256(data), data, "image/png");
+				await storage.drain();
+				const chain = `blob:sha256:${sha256(head).slice(0, 63)}blob:sha256:${sha256(next)}`;
+				const lines = transcript(ID, `see ${chain} end`).split(/(?<=\n)/);
+				expect(lines.length).toBe(2);
+				const batched = db.dir.join("sessions", "batched-chain.jsonl");
+				queries.length = 0;
+				const writer = storage.openWriter(batched);
+				const appendSync = writer.appendSync?.bind(writer);
+				if (!appendSync) throw new Error("the SQL store's writer appends synchronously");
+				for (const line of lines) appendSync(line);
+				await writer.close();
+				// The premise: one batch stored both lines.
+				expect(queries.filter(query => /\bINSERT INTO \S*_parts \(/.test(query))).toHaveLength(1);
+				expect((await db.row(batched))?.content).toBe(lines.join(""));
+				const refs = (await db.sql(`SELECT sha256 FROM ${db.table}_refs WHERE path = @1`, [batched]))
+					.map(row => String(row.sha256))
+					.sort();
+				expect(refs).toEqual([sha256(head), sha256(next)].sort());
+			});
+
+			// A load reads a reference after JSON decoding: `\u0062lob:sha256:…`, or one whose hex digits are escaped, names its
+			// blob, and a literal backslash before `u0062` (`\\u0062` in the JSON) names none. Every write references what a
+			// load reads: a whole write, an append, a batch of appends, and streamed full writes whose first staged part ends
+			// inside the escape.
+			it("references a blob a JSON escape spells, through every write, and none a literal backslash only seems to name", async () => {
+				await using db = await openLeaseDb(adapter, url ?? "");
+				const queries: string[] = [];
+				const storage = await db.open({
+					wrap: client =>
+						recordingClient(client, statement => {
+							queries.push(statement.sql);
+						}),
+				});
+				const [escaped, digits, literal] = [imageBytes(40), imageBytes(41), imageBytes(42)];
+				for (const data of [escaped, digits, literal]) storage.blobTier.store(sha256(data), data, "image/png");
+				await storage.drain();
+				const unicodeEscape = (char: string): string => `\\u${char.charCodeAt(0).toString(16).padStart(4, "0")}`;
+				// As the JSON text spells each: its `b`, its last two hex digits, and a backslash the JSON escapes.
+				const spelled = {
+					escaped: `${unicodeEscape("b")}lob:sha256:${sha256(escaped)}`,
+					digits: `blob:sha256:${sha256(digits).slice(0, 62)}${[...sha256(digits).slice(62)].map(unicodeEscape).join("")}`,
+					literal: `\\\\u0062lob:sha256:${sha256(literal)}`,
+				};
+				const placeholder = /@(escaped|digits|literal)@/g;
+				/** A transcript whose user turn is `text`, each `@name@` in it spelled as {@link spelled} spells it. */
+				const spell = (text: string): string =>
+					transcript(ID, text).replace(placeholder, (_, name: keyof typeof spelled) => spelled[name]);
+				const named = "see @escaped@ and @digits@, not @literal@";
+				// The premise: a load reads both references and the literal backslash, and neither reference is in the text.
+				expect(JSON.parse(spell(named).split("\n")[1] ?? "").message.content).toBe(
+					`see blob:sha256:${sha256(escaped)} and blob:sha256:${sha256(digits)}, not \\u0062lob:sha256:${sha256(literal)}`,
+				);
+				expect(spell(named)).not.toContain(`blob:sha256:${sha256(escaped)}`);
+				expect(spell(named)).not.toContain(`blob:sha256:${sha256(digits)}`);
+				const refsOf = async (file: string): Promise<string[]> =>
+					(await db.sql(`SELECT sha256 FROM ${db.table}_refs WHERE path = @1`, [file]))
+						.map(row => String(row.sha256))
+						.sort();
+
+				const whole = db.dir.join("sessions", "whole-escaped.jsonl");
+				await storage.writeText(whole, spell(named));
+				await storage.drain();
+
+				const appended = db.dir.join("sessions", "appended-escaped.jsonl");
+				await storage.writeText(appended, transcript(ID, "no blob yet"));
+				await storage.drain();
+				const appender = storage.openWriter(appended);
+				await appender.append(spell(named));
+				await appender.close();
+
+				const batched = db.dir.join("sessions", "batched-escaped.jsonl");
+				const lines = spell(named).split(/(?<=\n)/);
+				queries.length = 0;
+				const batcher = storage.openWriter(batched);
+				const appendSync = batcher.appendSync?.bind(batcher);
+				if (!appendSync) throw new Error("the SQL store's writer appends synchronously");
+				for (const line of lines) appendSync(line);
+				await batcher.close();
+				// The premise: one batch stored both lines.
+				expect(queries.filter(query => /\bINSERT INTO \S*_parts \(/.test(query))).toHaveLength(1);
+
+				const part = 1024 * 1024;
+				const at = transcript(ID, "@").indexOf("@");
+				const streamed: Record<string, string> = {};
+				for (const cut of [1, 3]) {
+					const file = db.dir.join("sessions", `streamed-escaped-${cut}.jsonl`);
+					const body = spell(`${"x".repeat(part - cut - at)}@escaped@ and @digits@, not @literal@`);
+					// The premise: the first part ends `cut` characters into the escape of the `b`.
+					expect(body.slice(part - cut, part + 6 - cut)).toBe("\\u0062");
+					queries.length = 0;
+					await storage.writeLinesAtomic(file, body.split(/(?<=\n)/));
+					await storage.drain();
+					expect(queries.filter(query => /^UPDATE \S*_parts SET path\b/.test(query))).toHaveLength(1);
+					expect((await db.row(file))?.content).toBe(body);
+					streamed[`cut ${cut}`] = file;
+				}
+
+				const read = [sha256(escaped), sha256(digits)].sort();
+				expect({
+					whole: await refsOf(whole),
+					appended: await refsOf(appended),
+					batched: await refsOf(batched),
+					"streamed, cut 1": await refsOf(streamed["cut 1"] ?? ""),
+					"streamed, cut 3": await refsOf(streamed["cut 3"] ?? ""),
+				}).toEqual({
+					whole: read,
+					appended: read,
+					batched: read,
+					"streamed, cut 1": read,
+					"streamed, cut 3": read,
+				});
 			});
 
 			// As a rename moves no parts its source lacks (on MySQL an update that finds no row still locks a gap).

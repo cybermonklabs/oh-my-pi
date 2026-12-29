@@ -10,13 +10,16 @@ import { GC_BLOBS_WARNING } from "../cli/gc-settings";
 export default class Gc extends Command {
 	static description = commandHelp.description;
 	static flags = {
-		apply: Flags.boolean({ description: "Apply changes (default is dry-run)" }),
+		apply: Flags.boolean({
+			description:
+				"Apply changes (default is a dry run, which writes nothing: no lock file, directory, database file, table or row)",
+		}),
 		json: Flags.boolean({ description: "Output JSON" }),
 		"agent-dir": Flags.string({ description: "Agent directory to maintain" }),
 		blobs: Flags.boolean({ description: `Sweep unreferenced blobs. ${GC_BLOBS_WARNING}` }),
 		"backfill-refs": Flags.boolean({
 			description:
-				"With --blobs under SQL session storage: write the blob references of every stored session, then mark them complete, so later sweeps read references instead of every transcript (writes them without --apply too)",
+				"Under SQL session storage: write the blob references of every stored session, then mark them complete, so later --blobs sweeps read references and only the transcripts written since. Needs --apply (a dry run writes nothing and counts the sessions it would write). Alone it deletes nothing and is safe while sessions run; with --blobs the deleting sweep follows",
 		}),
 		archive: Flags.boolean({ description: "Archive cold sessions" }),
 		wal: Flags.boolean({ description: "Checkpoint history/model database WAL files" }),

@@ -192,6 +192,84 @@ describe("runGcCommand blob sweep", () => {
 		expect(await Bun.file(orphan).exists()).toBe(false);
 		expect(await Bun.file(referenced).exists()).toBe(true);
 	});
+
+	test("--apply keeps both blobs of a chained pair of references and one whose reference touches a word character", async () => {
+		// The first reference's last hex digit is the `b` that starts the second one.
+		let seed = 0;
+		while (!hashFor(`head ${seed}`).endsWith("b")) seed++;
+		const hashes = {
+			head: hashFor(`head ${seed}`),
+			next: hashFor("next"),
+			touching: hashFor("touching"),
+			orphan: hashFor("orphan"),
+		};
+		const files = {
+			head: await writeBlob(root, hashes.head, "head"),
+			next: await writeBlob(root, hashes.next, "next"),
+			touching: await writeBlob(root, hashes.touching, "touching"),
+			orphan: await writeBlob(root, hashes.orphan, "orphan"),
+		};
+		for (const file of Object.values(files)) await agePath(file);
+		await writeSession(root, "project", "session-1", "complete", {
+			blobRef: `see blob:sha256:${hashes.head.slice(0, 63)}blob:sha256:${hashes.next} and imageblob:sha256:${hashes.touching}_thumb`,
+		});
+
+		const result = await runGcCommand({ flags: { agentDir: root, blobs: true, apply: true } });
+
+		expect(result.blobs?.errors).toEqual([]);
+		expect({
+			head: await Bun.file(files.head).exists(),
+			next: await Bun.file(files.next).exists(),
+			touching: await Bun.file(files.touching).exists(),
+			orphan: await Bun.file(files.orphan).exists(),
+		}).toEqual({ head: true, next: true, touching: true, orphan: false });
+	});
+
+	test("--apply keeps a blob a JSON escape spells, as a load reads it, and none a literal backslash only seems to name", async () => {
+		const hashes = {
+			escaped: hashFor("escaped"),
+			digits: hashFor("escaped digits"),
+			literal: hashFor("literal"),
+			orphan: hashFor("orphan"),
+		};
+		const files = {
+			escaped: await writeBlob(root, hashes.escaped, "escaped"),
+			digits: await writeBlob(root, hashes.digits, "escaped digits"),
+			literal: await writeBlob(root, hashes.literal, "literal"),
+			orphan: await writeBlob(root, hashes.orphan, "orphan"),
+		};
+		for (const file of Object.values(files)) await agePath(file);
+		const content = [
+			{ type: "image", data: `blob:sha256:${hashes.escaped}`, mimeType: "image/png" },
+			{ type: "image", data: `blob:sha256:${hashes.digits}`, mimeType: "image/png" },
+			{ type: "text", text: `\\u0062lob:sha256:${hashes.literal}` },
+		];
+		const unicodeEscape = (char: string): string => `\\u${char.charCodeAt(0).toString(16).padStart(4, "0")}`;
+		// The JSON text spells the first image's `b`, and the second's last two hex digits, as `\u` escapes; the text
+		// block holds a backslash, which the JSON escapes, before `u0062lob:sha256:`.
+		const digits = `${hashes.digits.slice(0, 62)}${[...hashes.digits.slice(62)].map(unicodeEscape).join("")}`;
+		const message = JSON.stringify({ type: "message", message: { role: "user", content } })
+			.replace(`blob:sha256:${hashes.escaped}`, `${unicodeEscape("b")}lob:sha256:${hashes.escaped}`)
+			.replace(hashes.digits, digits);
+		// The premise: a load reads both images' references and the text's backslash, and neither reference is in the text.
+		expect(JSON.parse(message).message.content).toEqual(content);
+		expect(message).not.toContain(`blob:sha256:${hashes.escaped}`);
+		expect(message).not.toContain(`blob:sha256:${hashes.digits}`);
+		const sessionDir = path.join(getSessionsDir(root), "project");
+		await fs.mkdir(sessionDir, { recursive: true });
+		const header = { type: "session", version: 3, id: "escaped", timestamp: "2026-01-01T00:00:00.000Z", cwd: "/tmp" };
+		await Bun.write(path.join(sessionDir, "escaped.jsonl"), `${JSON.stringify(header)}\n${message}\n`);
+
+		const result = await runGcCommand({ flags: { agentDir: root, blobs: true, apply: true } });
+
+		expect(result.blobs?.errors).toEqual([]);
+		expect({
+			escaped: await Bun.file(files.escaped).exists(),
+			digits: await Bun.file(files.digits).exists(),
+			literal: await Bun.file(files.literal).exists(),
+			orphan: await Bun.file(files.orphan).exists(),
+		}).toEqual({ escaped: true, digits: true, literal: false, orphan: false });
+	});
 	test("refuses to reclaim any blob while a session is reachable through a symlink", async () => {
 		const referencedHash = hashFor("referenced");
 		const orphanHash = hashFor("orphan");
@@ -1323,36 +1401,45 @@ describe("runGcCommand blob sweep", () => {
 			],
 			[
 				path.join(sessionDir, "lost.jsonl.1234567890.bak"),
-				encoder.encode(`broken BLOB:SHA256:${backupHash.toUpperCase()}\r\nblob:sha256:${orphanHash}x`),
+				// A reference right beside a word character names its blob; 63 hex digits name none.
+				encoder.encode(`broken BLOB:SHA256:${backupHash.toUpperCase()}\r\nblob:sha256:${orphanHash.slice(0, 63)}x`),
 			],
 		]);
 		for (const [file, bytes] of journals) await Bun.write(file, bytes);
-		const realFile = Bun.file.bind(Bun);
-		const fileSpy = spyOn(Bun, "file").mockImplementation((source, options) => {
-			const file = realFile(source as string, options);
-			const bytes = journals.get(String(source));
-			if (bytes) {
-				file.stream = () => {
-					let offset = 0;
-					return new ReadableStream<Uint8Array<ArrayBuffer>>({
-						pull(controller) {
-							if (offset >= bytes.length) {
-								controller.close();
-								return;
-							}
-							controller.enqueue(bytes.subarray(offset, offset + 7));
-							offset += 7;
-						},
-					});
-				};
-			}
-			return file;
+		// gc reads each transcript through the descriptor it holds; here seven bytes a read, so every reference above
+		// arrives in pieces, and the line a read ends inside has to be carried into the next.
+		const reads = new Map<string, number[]>();
+		const realOpen = fs.open.bind(fs);
+		const openSpy = spyOn(fs, "open").mockImplementation(async (name, flags, mode) => {
+			const held = await realOpen(name, flags, mode);
+			const file = String(name);
+			if (!journals.has(file)) return held;
+			const create = held.createReadStream.bind(held);
+			held.createReadStream = options => {
+				const sizes: number[] = [];
+				reads.set(file, sizes);
+				const stream = create({ ...options, highWaterMark: 7 });
+				stream.on("data", chunk => sizes.push(chunk.length));
+				return stream;
+			};
+			return held;
 		});
 		let result: GcResult;
 		try {
 			result = await runGcCommand({ flags: { agentDir: root, blobs: true, apply: true } });
 		} finally {
-			fileSpy.mockRestore();
+			openSpy.mockRestore();
+		}
+
+		// The premise: gc read every journal through that descriptor, whole, in reads of at most seven bytes.
+		expect([...reads.keys()].sort()).toEqual([...journals.keys()].sort());
+		for (const [file, sizes] of reads) {
+			expect({
+				file,
+				reads: sizes.length > 1,
+				largest: Math.max(...sizes),
+				bytes: sizes.reduce((sum, size) => sum + size, 0),
+			}).toEqual({ file, reads: true, largest: 7, bytes: journals.get(file)?.length ?? -1 });
 		}
 
 		expect(result.blobs?.referenced).toBe(3);
@@ -2160,15 +2247,18 @@ describe("runGcCommand cold-session archive", () => {
 });
 
 describe("runGcCommand lock handling", () => {
-	test("refuses an active gc lock", async () => {
-		const lockPath = path.join(root, "gc.lock");
-		await Bun.write(lockPath, `${process.pid}\n${new Date().toISOString()}\n`);
+	// A dry run takes no lock, but it still refuses beside a run that holds one.
+	for (const apply of [false, true]) {
+		test(`refuses an active gc lock${apply ? " with --apply" : " in a dry run"}`, async () => {
+			const lockPath = path.join(root, "gc.lock");
+			await Bun.write(lockPath, `${process.pid}\n${new Date().toISOString()}\n`);
 
-		await expect(runGcCommand({ flags: { agentDir: root, blobs: true } })).rejects.toThrow(
-			`GC already running: ${lockPath}`,
-		);
-		expect(await Bun.file(lockPath).exists()).toBe(true);
-	});
+			await expect(runGcCommand({ flags: { agentDir: root, blobs: true, apply } })).rejects.toThrow(
+				`GC already running: ${lockPath}`,
+			);
+			expect(await Bun.file(lockPath).exists()).toBe(true);
+		});
+	}
 
 	test("breaks stale gc locks before running", async () => {
 		const lockPath = path.join(root, "gc.lock");
@@ -2176,10 +2266,27 @@ describe("runGcCommand lock handling", () => {
 		const blob = await writeBlob(root, hashFor("orphan"), "orphan");
 		await agePath(blob);
 
+		const result = await runGcCommand({ flags: { agentDir: root, blobs: true, apply: true } });
+
+		expect(result.blobs?.deleted).toBe(1);
+		expect(await Bun.file(lockPath).exists()).toBe(false);
+	});
+
+	test("a dry run leaves a stale gc lock as it is, and runs", async () => {
+		const lockPath = path.join(root, "gc.lock");
+		const stale = "999999999\n2026-01-01T00:00:00.000Z\n";
+		await Bun.write(lockPath, stale);
+		const blob = await writeBlob(root, hashFor("orphan"), "orphan");
+		await agePath(blob);
+
 		const result = await runGcCommand({ flags: { agentDir: root, blobs: true } });
 
-		expect(result.blobs?.wouldDelete).toBe(1);
-		expect(await Bun.file(lockPath).exists()).toBe(false);
+		expect({
+			wouldDelete: result.blobs?.wouldDelete,
+			lockPath: result.lockPath,
+			lock: (await Bun.file(lockPath).exists()) ? await Bun.file(lockPath).text() : "(no gc.lock)",
+			blob: await Bun.file(blob).exists(),
+		}).toEqual({ wouldDelete: 1, lockPath: "", lock: stale, blob: true });
 	});
 
 	test("does not break gc locks while stale-lock takeover is already in progress", async () => {
@@ -2188,7 +2295,7 @@ describe("runGcCommand lock handling", () => {
 		await Bun.write(lockPath, "999999999\n2026-01-01T00:00:00.000Z\n");
 		await Bun.write(breakerPath, `${process.pid}\n${new Date().toISOString()}\n`);
 
-		await expect(runGcCommand({ flags: { agentDir: root, blobs: true } })).rejects.toThrow(
+		await expect(runGcCommand({ flags: { agentDir: root, blobs: true, apply: true } })).rejects.toThrow(
 			`GC already running: ${lockPath}`,
 		);
 		expect(await Bun.file(lockPath).exists()).toBe(true);

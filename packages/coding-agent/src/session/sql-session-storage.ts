@@ -13,7 +13,14 @@ import {
 	toError,
 } from "@oh-my-pi/pi-utils";
 import { digestStream } from "../utils/file-hash";
-import { BLOB_PREFIX, type SessionBlobSweep, type SessionBlobTier } from "./blob-store";
+import {
+	BLOB_PREFIX,
+	type BlobRefCarry,
+	BlobRefScanner,
+	blobRefHashes,
+	type SessionBlobSweep,
+	type SessionBlobTier,
+} from "./blob-store";
 import {
 	IndexedSessionStorage,
 	SessionAppendBatchRolledBackError,
@@ -280,6 +287,71 @@ interface DialectQueries {
 	addColumns: ReadonlyArray<{ column: string; ddl: string }>;
 	/** Measure rows written before `byte_len` existed: run only by the start that adds the column. */
 	backfillByteLen: string;
+	/**
+	 * The database's own record of the session rows' writes, which `omp gc`'s marked sweep reads (see
+	 * {@link REFS_COMPLETE_PATH}): on SQLite and MySQL the column {@link WRITTEN_AT_COLUMN}, on PostgreSQL each row
+	 * version's `xmin`.
+	 */
+	writeMark: {
+		/** SQLite and MySQL: the `ALTER TABLE` that adds the column, run only by a start that finds it missing. */
+		addColumn: string | undefined;
+		/** SQLite and MySQL: one row, `has`: whether the session table (`@table`) carries the column now. */
+		column: Statement | undefined;
+		/** MySQL: the transactions still open that started at or before `@at` ({@link SqlSessionStorageBackend.settleWrites}). */
+		openSince: Statement | undefined;
+		/**
+		 * MySQL: the write statements running now on the store's tables (`@table` and the tables named after it),
+		 * which `information_schema.INNODB_TRX` cannot show while one waits for a metadata lock, since it has not
+		 * entered InnoDB yet: one row, `running` (how many, this connection's own read left out) and `oldest` (the
+		 * earliest of their starts in milliseconds).
+		 */
+		running: Statement | undefined;
+		/** MySQL: how many of {@link running} started at or before `@at` ({@link SqlSessionStorageBackend.settleWrites}). */
+		runningSince: Statement | undefined;
+		/**
+		 * MySQL: one row, `can_alter`, above 0 when this login holds `ALTER` on the session table (`@table`), globally,
+		 * on the database or on the table, read before {@link addColumn} runs: a login without it sends no `ALTER`.
+		 */
+		canAlter: Statement | undefined;
+		/** SQLite and MySQL: the triggers that set the column, run while {@link present} finds them missing. */
+		createTriggers: readonly string[];
+		/**
+		 * SQLite and MySQL: `DROP TRIGGER IF EXISTS` for each trigger {@link createTriggers} makes. A table that
+		 * lacks the column while they stand takes no write at all, since their body names it, so a start that
+		 * finds the column missing drops them and runs with no record.
+		 */
+		dropTriggers: readonly string[];
+		/**
+		 * MySQL and MariaDB: `SHOW GLOBAL VARIABLES LIKE 'sysdate_is_now'`, one row where the server runs with
+		 * `--sysdate-is-now`. SYSDATE(6), which the triggers write, is then CURRENT_TIMESTAMP, which a session moves
+		 * with `SET SESSION timestamp`: a write could then name any time, so the record counts as absent.
+		 */
+		sysdateIsNow: Statement | undefined;
+		/** One row, `present`: whether the record is in place (the column with what sets it); PostgreSQL has it always. */
+		present: Statement | undefined;
+		/**
+		 * One row, `position`: where the record stands now (milliseconds on the database's clock; PostgreSQL's
+		 * snapshot `xmin`). MySQL's also has `open`, how many transactions are open, and `oldest`, the start of the
+		 * oldest of them in milliseconds (whole seconds). MySQL's `own`, whether the list shows this connection's
+		 * own transaction, counts a row only where its `trx_query` holds `@nonce`, which this statement's own
+		 * leading comment carries: a copy of the list made before this statement ran cannot hold it, so an earlier
+		 * transaction of the same connection proves nothing.
+		 */
+		position: Statement;
+		/**
+		 * PostgreSQL: one row, `next`, one past the newest transaction id that ended (the snapshot's `xmax`), so a
+		 * mark's position is read only within 2^31 transactions before it. A transaction still running can hold an
+		 * id at or past it.
+		 */
+		next: Statement | undefined;
+		/**
+		 * PostgreSQL: one row, `next`, an id the reading transaction takes for itself (`txid_current()`), which the
+		 * server gives out after every id a transaction running now holds.
+		 */
+		assign: Statement | undefined;
+		/** The paths of the session rows the record says were written at or after `@since` (PostgreSQL: `@low`, the position modulo 2^32). */
+		since: Statement;
+	};
 	/** Column names of the table named `@table`; none when it does not exist. */
 	columns: Statement;
 	/** Warm the synchronous index from session rows only: path, size and time, never content or title. */
@@ -585,6 +657,8 @@ interface DialectQueries {
 	selectBlobs(count: number): Statement;
 	/** The hash and size of `count` hashes' rows, bound as `@h0` to `@h<count - 1>`; reads no content. */
 	selectBlobSizes(count: number): Statement;
+	/** The hash and creation time (`created_ms`) of `count` hashes' rows, bound as `@h0` on; reads no content. */
+	selectBlobsCreated(count: number): Statement;
 	/**
 	 * PostgreSQL and MySQL: each of `count` hashes' whole rows (not a parted
 	 * blob's list of parts) with the hex SHA-256 the server computes of its
@@ -1391,6 +1465,12 @@ interface BlobSizeRow {
 	byte_len: number | bigint | string;
 }
 
+/** `selectBlobsCreated` row. */
+interface BlobCreatedRow {
+	sha256: string;
+	created_ms: number | bigint | string;
+}
+
 const DEFAULT_TABLE = "omp_session_files";
 const IDENT_RE = /^[A-Za-z_][A-Za-z0-9_]{0,56}$/;
 const DEFAULT_LEASE_TABLE = "omp_session_leases";
@@ -1529,6 +1609,52 @@ class StoreError extends Error {
 		this.name = "StoreError";
 	}
 }
+
+/**
+ * A store opened with `createTable: false` found part of its schema missing: {@link missing} names each table or
+ * column it lacks (`table omp_session_files_refs`, `column omp_session_files.byte_len`). The message is the store's,
+ * for a caller that set `createTable: false`; a reader that only chose to make nothing (`omp gc` without `--apply`)
+ * words its own from {@link missing}.
+ */
+export class SqlSessionSchemaIncompleteError extends StoreError {
+	constructor(
+		message: string,
+		readonly missing: readonly string[],
+	) {
+		super(message);
+		this.name = "SqlSessionSchemaIncompleteError";
+	}
+}
+
+/**
+ * A store opened with `createTable: false` found no session store in the database at all: none of its session,
+ * parts, blob and reference tables. A reader that must make nothing (`omp gc` without `--apply`) reads that as a
+ * store that holds nothing; every other caller reads it as the refusal it is.
+ */
+export class SqlSessionSchemaAbsentError extends SqlSessionSchemaIncompleteError {
+	constructor(message: string, missing: readonly string[]) {
+		super(message, missing);
+		this.name = "SqlSessionSchemaAbsentError";
+	}
+}
+
+/**
+ * Why a MySQL or MariaDB store cannot say where the open writes started: its read of
+ * `information_schema.INNODB_TRX` failed, which a login without the PROCESS privilege meets.
+ */
+function openTransactionsUnreadable(error: unknown): string {
+	return `the store's login cannot read the transactions open on the server (information_schema.INNODB_TRX needs the PROCESS privilege: ${toError(error).message})`;
+}
+
+/**
+ * MySQL and MariaDB: an open transaction's start (`information_schema.INNODB_TRX.trx_started`, a DATETIME in the
+ * server process's own time zone) in milliseconds since the epoch, whole seconds. CONVERT_TZ from 'SYSTEM' to UTC
+ * gives the instant it names whatever the session's time zone; one it cannot convert counts as 0, the earliest.
+ * It names no `@@session.time_zone`: a statement's `@name` is a value the store binds ({@link statement}).
+ */
+const MYSQL_TRX_STARTED_MS =
+	"COALESCE(TIMESTAMPDIFF(SECOND, '1970-01-01', CONVERT_TZ(trx_started, 'SYSTEM', '+00:00')), 0) * 1000";
+
 /**
  * Another transaction held the lock a statement waited for past its bound:
  * PostgreSQL `lock_not_available` (SQLSTATE 55P03), MySQL and MariaDB
@@ -1724,13 +1850,82 @@ const SPEND_READ_BATCH = 100;
 /** Bytes one blob read asks for (a larger blob is read alone), so a read holds at most about this much at a time. */
 const BLOB_READ_BYTES = 16 * 1024 * 1024;
 /**
- * The reference row that marks the references table complete: a full backfill (`omp gc --blobs
- * --backfill-refs`) wrote the references of every stored session's blobs, so `gc` takes the blobs stored
- * sessions name from the table. Its reserved path is not a session's and the
- * dangling sweep skips it; its hash is no blob's.
+ * The reference row that marks the references table complete: a full backfill (`omp gc --backfill-refs --apply`)
+ * wrote the references of every stored session's blobs, so `gc` takes the blobs stored sessions name from the
+ * table. Its reserved path is not a session's and the dangling sweep skips it; its hash is no blob's.
+ *
+ * The hash is {@link REFS_MARK_PREFIX}, then the time the backfill started in 16 hex digits of milliseconds since
+ * the epoch (the backfilling machine's clock), then in 16 hex digits where the database's own record of the
+ * session rows' writes stood when it started ({@link SqlSessionStorageBackend.writePosition}; see
+ * {@link refsMarkHash}). `gc` reads every transcript the database records written since that position, which a
+ * writer cannot set (a writer of an older build writes references by its own rule, a title update writes none, and
+ * a rename or a write queued before the backfill keeps its older stored time), and keeps every blob row created
+ * since the time, which the references cannot vouch for. The marks of older rules, 64 zeros, 63 zeros then `1`,
+ * and 47 zeros then `2` and a time, carry no position and read as absent: gc reads the transcripts again until a
+ * backfill under this rule marks the table. An older build looks for its own mark and sees none of this one.
  */
 const REFS_COMPLETE_PATH = "#omp-refs-complete";
-const REFS_COMPLETE_HASH = "0".repeat(64);
+const REFS_MARK_PREFIX = `${"0".repeat(31)}3`;
+const REFS_MARK_FIELDS = /^([0-9a-f]{16})([0-9a-f]{16})$/;
+
+/** The mark row's hash for a backfill that started at `at`, with the database's write record at `position`. */
+function refsMarkHash(at: number, position: number): string {
+	const hex = (value: number): string => Math.max(0, Math.floor(value)).toString(16).padStart(16, "0");
+	return `${REFS_MARK_PREFIX}${hex(at)}${hex(position)}`;
+}
+
+/** The start time and write position a mark row's hash records, or undefined for a hash that is no mark of this rule. */
+function refsMarkFields(hash: string): { at: number; position: number } | undefined {
+	if (!hash.startsWith(REFS_MARK_PREFIX)) return undefined;
+	const fields = REFS_MARK_FIELDS.exec(hash.slice(REFS_MARK_PREFIX.length));
+	if (!fields) return undefined;
+	const at = Number.parseInt(fields[1]!, 16);
+	const position = Number.parseInt(fields[2]!, 16);
+	return Number.isSafeInteger(at) && Number.isSafeInteger(position) ? { at, position } : undefined;
+}
+
+/**
+ * The session table's column a SQLite or MySQL database sets on every insert and every update of a session row,
+ * whatever build writes it, by the triggers {@link SqlSessionStorageBackend} installs: SQLite's write milliseconds
+ * since the epoch on SQLite's clock, MySQL's and MariaDB's `SYSDATE(6)`, the server's clock when the trigger runs.
+ * PostgreSQL needs none: each row version's `xmin` records the transaction that wrote it.
+ */
+const WRITTEN_AT_COLUMN = "written_at";
+/**
+ * How far a database's clock may step back between a write and the backfill's read of the clock, and how far the
+ * two readings round apart (the position and the record are both compared in whole seconds): a marked sweep reads
+ * every transcript whose {@link WRITTEN_AT_COLUMN} is less than this before the mark's position, or later. It is
+ * not what covers a write that started before the position and had not entered InnoDB's transaction list: the
+ * position is clamped to the start of such a statement, however old it is
+ * ({@link SqlSessionStorageBackend.mysqlOpenTransactions}). PostgreSQL's position is a transaction id, which
+ * takes no allowance.
+ */
+const WRITTEN_AT_ALLOWANCE_MS = 5 * 60_000;
+/**
+ * How long a deleting sweep waits for the session writes open at its start to end before it lists
+ * ({@link SqlSessionStorageBackend.settleWrites}). A write still open then (a client stalled mid-transaction) makes
+ * the sweep delete nothing, since its listing could not see what that write names.
+ */
+const SETTLE_WRITES_BOUND_MS = 60_000;
+/** How often that wait asks the server again. */
+const SETTLE_WRITES_POLL_MS = 250;
+/**
+ * MySQL and MariaDB: InnoDB answers `information_schema.INNODB_TRX` from a copy of its transaction list that it
+ * refreshes only once the copy went unread for 100 ms, so a client that reads it more often keeps the copy old. A read
+ * that comes back older than the store's own transaction is tried again this much later
+ * ({@link SqlSessionStorageBackend.mysqlOpenTransactions}); the sweep's polls ({@link SETTLE_WRITES_POLL_MS}) are
+ * further apart.
+ */
+const MYSQL_TRX_CACHE_IDLE_MS = 150;
+/** MySQL and MariaDB: reads of `INNODB_TRX` that may come back older than the store's own transaction before refusing. */
+const MYSQL_TRX_FRESH_TRIES = 8;
+/** MySQL: the current account as `information_schema`'s privilege tables name it, `'user'@'host'`. */
+const GRANTEE =
+	"CONCAT('''', SUBSTRING_INDEX(CURRENT_USER(), '@', 1), '''@''', SUBSTRING_INDEX(CURRENT_USER(), '@', -1), '''')";
+/** PostgreSQL's transaction ids, as `xmin` holds them, count modulo 2^32; a mark is read within 2^31 of them. */
+const PG_XID_MODULUS = 4_294_967_296;
+const PG_XID_HALF = 2_147_483_648;
+
 /**
  * Tries of one blob write before the transcript write waiting for it fails; the blob stays queued for the next.
  * An error whose repairs are spent ends them at once (see {@link SqlSessionStorageBackend.repairsSpent}).
@@ -3054,6 +3249,163 @@ function buildQueries(
 			{ column: "byte_len", ddl: `ALTER TABLE ${table} ADD COLUMN byte_len ${integer}${mysql ? " NULL" : ""}` },
 		],
 		backfillByteLen: `UPDATE ${table} SET byte_len = ${contentByteLength} WHERE byte_len IS NULL`,
+		writeMark: (() => {
+			// SQLite's clock in milliseconds since the epoch; julianday() is in every SQLite an older build runs.
+			const sqliteNow = "CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER)";
+			const sqliteSet = `BEGIN UPDATE ${table} SET ${WRITTEN_AT_COLUMN} = ${sqliteNow} WHERE path = NEW.path; END`;
+			const [inserted, updated] = [`${name}_written_ins`, `${name}_written_upd`];
+			// MySQL and MariaDB: how many of the three privilege tables grant `privilege` to this login, on the
+			// server, on the database or on the session table. A privilege a role grants is listed in none of them.
+			const mysqlGrant = (privilege: string): string =>
+				"((SELECT COUNT(*) FROM information_schema.USER_PRIVILEGES " +
+				`WHERE GRANTEE = ${GRANTEE} AND PRIVILEGE_TYPE = '${privilege}') + ` +
+				"(SELECT COUNT(*) FROM information_schema.SCHEMA_PRIVILEGES " +
+				`WHERE GRANTEE = ${GRANTEE} AND DATABASE() LIKE TABLE_SCHEMA AND PRIVILEGE_TYPE = '${privilege}') + ` +
+				"(SELECT COUNT(*) FROM information_schema.TABLE_PRIVILEGES " +
+				`WHERE GRANTEE = ${GRANTEE} AND TABLE_SCHEMA = DATABASE() AND TABLE_NAME = @table ` +
+				`AND PRIVILEGE_TYPE = '${privilege}'))`;
+			// MySQL and MariaDB: a statement running now on one of the store's tables (the session table and the
+			// tables named after it) whose text is not plainly a read. A write blocked before it enters InnoDB, one
+			// waiting for the table's metadata lock, is in no INNODB_TRX row, so the server's statement list is the
+			// only place a sweep can see it. Anything that is not a SELECT, SHOW, SET or EXPLAIN counts as a write:
+			// one counted too many only moves the mark back, which is the safe direction.
+			const mysqlRunningWrite =
+				"INFO IS NOT NULL AND ID <> CONNECTION_ID() " +
+				"AND COMMAND NOT IN ('Sleep', 'Daemon', 'Binlog Dump', 'Binlog Dump GTID') " +
+				"AND INFO LIKE CONCAT('%', @table, '%') AND UPPER(TRIM(INFO)) NOT LIKE 'SELECT%' " +
+				"AND UPPER(TRIM(INFO)) NOT LIKE 'SHOW%' AND UPPER(TRIM(INFO)) NOT LIKE 'SET %' " +
+				"AND UPPER(TRIM(INFO)) NOT LIKE 'EXPLAIN%'";
+			// Where such a statement started, in milliseconds: PROCESSLIST.TIME is its seconds in its current
+			// state, whole seconds, so one more second comes off for that rounding. Earlier is the safe direction.
+			const mysqlStatementStartedMs = "(UNIX_TIMESTAMP() - COALESCE(TIME, 0) - 1) * 1000";
+			return {
+				addColumn: {
+					postgres: undefined,
+					// The column's own DEFAULT and ON UPDATE are the server's record for a build whose login may not
+					// add the triggers; neither is the record a sweep trusts (see createTriggers and present).
+					mysql:
+						`ALTER TABLE ${table} ADD COLUMN ${WRITTEN_AT_COLUMN} TIMESTAMP(6) NULL ` +
+						"DEFAULT CURRENT_TIMESTAMP(6) ON UPDATE CURRENT_TIMESTAMP(6)",
+					sqlite: `ALTER TABLE ${table} ADD COLUMN ${WRITTEN_AT_COLUMN} INTEGER`,
+				}[adapter],
+				column: {
+					postgres: undefined,
+					mysql: sql(
+						"SELECT count(*) AS has FROM information_schema.columns WHERE table_schema = DATABASE() " +
+							`AND table_name = @table AND column_name = '${WRITTEN_AT_COLUMN}'`,
+					),
+					sqlite: sql(`SELECT count(*) AS has FROM pragma_table_info(@table) WHERE name = '${WRITTEN_AT_COLUMN}'`),
+				}[adapter],
+				// A privilege a role grants is not listed there: such a login adds no record, and gc trusts no mark.
+				canAlter:
+					adapter === "mysql"
+						? sql(`SELECT LEAST(${mysqlGrant("ALTER")}, ${mysqlGrant("TRIGGER")}) AS can_alter`)
+						: undefined,
+				// Every session-row write of every build sets `mtime_ms` (a full write, an append's growth, a move, a
+				// title), so `UPDATE OF` names it with the others; the triggers' own update sets only the column.
+				createTriggers: {
+					postgres: [],
+					// MySQL takes no `CREATE TRIGGER IF NOT EXISTS`, and a table may carry one of the pair
+					// already (a half-done start, or a build before this one), so each drop comes first.
+					mysql: [
+						`DROP TRIGGER IF EXISTS ${inserted}`,
+						`DROP TRIGGER IF EXISTS ${updated}`,
+						`CREATE TRIGGER ${inserted} BEFORE INSERT ON ${table} ` +
+							`FOR EACH ROW SET NEW.${WRITTEN_AT_COLUMN} = SYSDATE(6)`,
+						`CREATE TRIGGER ${updated} BEFORE UPDATE ON ${table} ` +
+							`FOR EACH ROW SET NEW.${WRITTEN_AT_COLUMN} = SYSDATE(6)`,
+					],
+					sqlite: [
+						`CREATE TRIGGER IF NOT EXISTS ${inserted} AFTER INSERT ON ${table} ${sqliteSet}`,
+						`CREATE TRIGGER IF NOT EXISTS ${updated} AFTER UPDATE OF ` +
+							`path, content, mtime_ms, title, title_source, title_updated_at, byte_len ON ${table} ${sqliteSet}`,
+					],
+				}[adapter],
+				dropTriggers:
+					adapter === "postgres"
+						? []
+						: [`DROP TRIGGER IF EXISTS ${inserted}`, `DROP TRIGGER IF EXISTS ${updated}`],
+				present:
+					adapter === "postgres"
+						? undefined
+						: sql(
+								adapter === "mysql"
+									? "SELECT (SELECT count(*) FROM information_schema.columns WHERE table_schema = DATABASE() " +
+											`AND table_name = @table AND column_name = '${WRITTEN_AT_COLUMN}') * ` +
+											"(SELECT count(*) = 2 FROM information_schema.triggers " +
+											"WHERE trigger_schema = DATABASE() AND event_object_table = @table " +
+											`AND trigger_name IN ('${inserted}', '${updated}') ` +
+											`AND action_statement LIKE '%SYSDATE(6)%') AS present`
+									: "SELECT CASE WHEN EXISTS (SELECT 1 FROM pragma_table_info(@table) " +
+											`WHERE name = '${WRITTEN_AT_COLUMN}') AND (SELECT count(*) FROM sqlite_master ` +
+											`WHERE type = 'trigger' AND tbl_name = @table AND name IN ('${inserted}', '${updated}')) = 2 ` +
+											"THEN 1 ELSE 0 END AS present",
+							),
+				position: sql(
+					{
+						// The oldest transaction still running: every write a backfill could miss commits in one at or after it.
+						postgres: "SELECT CAST(txid_snapshot_xmin(txid_current_snapshot()) AS text) AS position",
+						// Whole seconds, rounded down, never later than the clock: the clock, and the start of the oldest
+						// transaction still open, since a write's record is its statement's time and a transaction that
+						// wrote before now may commit after a backfill lists. Needs PROCESS. `own` is whether the list
+						// shows this connection's own transaction, which `open` and `oldest` leave out; it counts only a
+						// row whose `trx_query` holds this read's own `@nonce`, which the statement's leading comment
+						// carries, so a copy of the list older than this read shows nothing of this connection's
+						// ({@link SqlSessionStorageBackend.mysqlOpenTransactions}).
+						mysql:
+							"SELECT UNIX_TIMESTAMP() * 1000 AS position, " +
+							"COALESCE(SUM(trx_mysql_thread_id <> CONNECTION_ID()), 0) AS open, " +
+							`MIN(CASE WHEN trx_mysql_thread_id <> CONNECTION_ID() THEN ${MYSQL_TRX_STARTED_MS} END) AS oldest, ` +
+							"COALESCE(SUM(trx_mysql_thread_id = CONNECTION_ID() " +
+							"AND INSTR(COALESCE(trx_query, ''), @nonce) > 0), 0) AS own " +
+							"FROM information_schema.INNODB_TRX",
+						// Read holding the write lock (see writePosition).
+						sqlite: `SELECT ${sqliteNow} AS position`,
+					}[adapter],
+				),
+				// MariaDB carries `sysdate_is_now` as a variable and MySQL takes it as a startup option alone, so a
+				// server that names it nowhere answers with no row, which counts as off.
+				sysdateIsNow: adapter === "mysql" ? sql("SHOW GLOBAL VARIABLES LIKE 'sysdate_is_now'") : undefined,
+				next:
+					adapter === "postgres"
+						? sql("SELECT CAST(txid_snapshot_xmax(txid_current_snapshot()) AS text) AS next")
+						: undefined,
+				assign: adapter === "postgres" ? sql("SELECT CAST(txid_current() AS text) AS next") : undefined,
+				// MySQL and MariaDB: how many transactions that started at or before `@at` (milliseconds, whole
+				// seconds) are still open; one whose start it cannot convert counts as open.
+				openSince:
+					adapter === "mysql"
+						? sql(
+								`SELECT COUNT(*) AS open FROM information_schema.INNODB_TRX WHERE ${MYSQL_TRX_STARTED_MS} <= @at`,
+							)
+						: undefined,
+				running:
+					adapter === "mysql"
+						? sql(
+								`SELECT COUNT(*) AS running, MIN(${mysqlStatementStartedMs}) AS oldest ` +
+									`FROM information_schema.PROCESSLIST WHERE ${mysqlRunningWrite}`,
+							)
+						: undefined,
+				runningSince:
+					adapter === "mysql"
+						? sql(
+								"SELECT COUNT(*) AS running FROM information_schema.PROCESSLIST " +
+									`WHERE ${mysqlRunningWrite} AND ${mysqlStatementStartedMs} <= @at`,
+							)
+						: undefined,
+				since: sql(
+					{
+						// The writing transaction's id, modulo 2^32, at or after the position's, within 2^31 of it.
+						postgres:
+							`SELECT path FROM ${table} WHERE (CAST(CAST(xmin AS text) AS bigint) - CAST(@low AS bigint) ` +
+							`+ ${PG_XID_MODULUS}) % ${PG_XID_MODULUS} < ${PG_XID_HALF}`,
+						// UNIX_TIMESTAMP of a TIMESTAMP column is its stored UTC instant, with no time-zone conversion.
+						mysql: `SELECT path FROM ${table} WHERE UNIX_TIMESTAMP(${WRITTEN_AT_COLUMN}) * 1000 >= @since`,
+						sqlite: `SELECT path FROM ${table} WHERE ${WRITTEN_AT_COLUMN} >= @since`,
+					}[adapter],
+				),
+			};
+		})(),
 		columns: sql(
 			{
 				postgres:
@@ -3283,6 +3635,8 @@ function buildQueries(
 		selectBlobs: count =>
 			sql(`SELECT sha256, content, byte_len FROM ${blobs} WHERE sha256 IN (${inList("h", count)})`),
 		selectBlobSizes: count => sql(`SELECT sha256, byte_len FROM ${blobs} WHERE sha256 IN (${inList("h", count)})`),
+		selectBlobsCreated: count =>
+			sql(`SELECT sha256, created_ms FROM ${blobs} WHERE sha256 IN (${inList("h", count)})`),
 		blobDigests:
 			adapter === "sqlite"
 				? undefined
@@ -4453,8 +4807,28 @@ class SqlBlobTier implements SessionBlobTier {
 		return this.#backend.referencesComplete();
 	}
 
-	markReferencesComplete(): Promise<void> {
-		return this.#backend.markReferencesComplete();
+	referencesMark(): Promise<{ at: number; position: number } | undefined> {
+		return this.#backend.referencesMark();
+	}
+
+	markReferencesComplete(at: number, position: number): Promise<void> {
+		return this.#backend.markReferencesComplete(at, position);
+	}
+
+	clearReferencesMark(): Promise<void> {
+		return this.#backend.clearReferencesMark();
+	}
+
+	writePosition(): Promise<number | { refused: string } | undefined> {
+		return this.#backend.writePosition();
+	}
+
+	settleWrites(): Promise<{ oldest: number | undefined } | { refused: string }> {
+		return this.#backend.settleWrites();
+	}
+
+	writtenSince(position: number): Promise<{ paths: Set<string> } | { refused: string }> {
+		return this.#backend.writtenSince(position);
 	}
 
 	backfillReferences(sessionPath: string, hashes: readonly string[]): Promise<void> {
@@ -4463,6 +4837,10 @@ class SqlBlobTier implements SessionBlobTier {
 
 	referenced(hashes: readonly string[]): Promise<Set<string>> {
 		return this.#backend.referencedBlobs(hashes);
+	}
+
+	heldBefore(hashes: readonly string[], beforeMs: number): Promise<Set<string>> {
+		return this.#backend.blobsHeldBefore(hashes, beforeMs);
 	}
 }
 
@@ -4498,34 +4876,16 @@ function listValues(prefix: string, items: readonly string[]): StatementValues {
 	return Object.fromEntries(items.map((item, index) => [`${prefix}${index}`, item]));
 }
 
-const BLOB_REF_IN_TEXT = new RegExp(`${BLOB_PREFIX}([0-9a-f]{64})`, "g");
-
-/** The blob hashes `text` (a transcript, or one line of it) names. */
-function namedBlobHashes(text: string): Set<string> {
-	const hashes = new Set<string>();
-	if (!text.includes(BLOB_PREFIX)) return hashes;
-	for (const match of text.matchAll(BLOB_REF_IN_TEXT)) hashes.add(match[1] ?? "");
-	return hashes;
-}
-
-/** Characters a blob reference spans in text: {@link BLOB_PREFIX} and its 64 hex digits. */
-const BLOB_REF_CHARS = BLOB_PREFIX.length + 64;
-
 /**
- * The blob hashes a text that arrives in pieces names, as {@link namedBlobHashes} finds them in the whole text: a
- * reference that straddles two pieces too, found where the end of the text so far meets the next piece.
+ * Where the reference scan of `content` stops ({@link BlobRefScanner.carry}) when it ends inside a line, for the
+ * append that completes that line; undefined when it ends a line or is empty. A reference spans no line, and a
+ * line starts outside any JSON string, so the scan of the last line alone stops where that of the whole does.
  */
-class StreamedBlobHashes {
-	readonly hashes = new Set<string>();
-	/** The last characters of the text so far, where a reference that ends in a later piece can start. */
-	#tail = "";
-
-	add(piece: string): void {
-		for (const hash of namedBlobHashes(this.#tail + piece.slice(0, BLOB_REF_CHARS))) this.hashes.add(hash);
-		for (const hash of namedBlobHashes(piece)) this.hashes.add(hash);
-		this.#tail =
-			piece.length >= BLOB_REF_CHARS ? piece.slice(-BLOB_REF_CHARS) : (this.#tail + piece).slice(-BLOB_REF_CHARS);
-	}
+function openLineCarry(content: string): BlobRefCarry | undefined {
+	if (content === "" || content.endsWith("\n")) return undefined;
+	const scan = new BlobRefScanner();
+	scan.add(content.slice(content.lastIndexOf("\n") + 1));
+	return scan.carry();
 }
 
 /** A write names blobs of this store's that a delete took after they landed; they are landed again, and the write runs once more. */
@@ -4667,6 +5027,14 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	readonly #sqliteQueue: SqliteQueue | undefined;
 	/** This client's writes of session paths on SQLite (see {@link SqliteWrites}); unset on other dialects. */
 	readonly #sqliteWrites: SqliteWrites | undefined;
+	/**
+	 * Per session path whose content, as this backend last wrote it, ends inside a line: where the reference scan
+	 * of that content stopped ({@link openLineCarry}), so the append that completes the line finds a reference that
+	 * began in the bytes before it. A path whose content ends a line has none, and so has one this backend did not
+	 * write since it started or that it removed or moved: its next append scans its own bytes alone, and gc's
+	 * marked sweep reads every transcript written after the mark, so it keeps a blob such an append names.
+	 */
+	readonly #openLines = new Map<string, BlobRefCarry>();
 	/**
 	 * The PostgreSQL releases in flight. {@link releaseHeld} stops at its bound each of them that already holds a
 	 * connection; see its own comment for why it leaves the rest alone.
@@ -4958,6 +5326,8 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			// is refused when a read takes its length (see #unmeasured), so no
 			// start scans the table for one.
 			if (!columns.has("byte_len")) await this.#setup(this.#q.backfillByteLen);
+			// The write record a marked sweep reads (see WRITTEN_AT_COLUMN), added by the start that finds it missing.
+			await this.#installWriteMark(columns.has(WRITTEN_AT_COLUMN));
 			if (createIndex && holder && !holder.indexed && !holder.nameTakenBy) await this.#setup(createIndex);
 			await this.#checkTables();
 			await this.#checkLockSyntax();
@@ -6424,17 +6794,10 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		// each keeps the `pg_catalog` search_path lock every statement of this store runs under, and its bounds
 		// are `SET LOCAL` inside the probe's own transaction, which frees its connection in 2 s on its own.
 		// SQLite has no pool: its start-up holds the database's one call queue whatever this does.
-		const reserved =
-			this.#adapter === "mysql"
-				? await (this.#client.reserve?.() ?? Promise.resolve(undefined)).catch(() => undefined)
-				: undefined;
-		let dropped = false;
+		const own = this.#adapter === "mysql" ? await this.#reserveBounded() : undefined;
+		const reserved = own?.connection;
 		const drop = async (): Promise<void> => {
-			if (!reserved || dropped) return;
-			dropped = true;
-			// Closed, never released: its wait settings are tightened, and the next caller of a pooled connection
-			// must not inherit them.
-			await Promise.resolve(reserved.close()).catch(() => undefined);
+			await own?.drop();
 		};
 		const bound = Promise.withResolvers<"unanswered">();
 		const timer = setTimeout(() => bound.resolve("unanswered"), KEPT_OPEN_BOUND_MS);
@@ -6458,6 +6821,28 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			clearTimeout(timer);
 			await drop();
 		}
+	}
+
+	/**
+	 * A connection of the store's own, reserved from the client's pool, for statements whose lock waits the caller
+	 * bounds with the connection's own settings ({@link DialectQueries.keptProbeWaits}`.onOwn`), and the drop that
+	 * closes it: closed, never released, so the next caller of a pooled connection inherits none of them, and a
+	 * statement still waiting ends on the server. Undefined where the client reserves none.
+	 */
+	async #reserveBounded(): Promise<
+		{ connection: SqlSessionStorageReservedConnection; drop: () => Promise<void> } | undefined
+	> {
+		const connection = await (this.#client.reserve?.() ?? Promise.resolve(undefined)).catch(() => undefined);
+		if (!connection) return undefined;
+		let dropped = false;
+		return {
+			connection,
+			drop: async () => {
+				if (dropped) return;
+				dropped = true;
+				await Promise.resolve(connection.close()).catch(() => undefined);
+			},
+		};
 	}
 
 	/**
@@ -7191,10 +7576,12 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			missing.push(`table ${this.#leaseTable}`);
 		}
 		if (missing.length === 0) return;
-		throw new StoreError(
+		const message =
 			`SqlSessionStorage: createTable is false, but the database has no ${missing.join(" and no ")}. ` +
-				`Apply the schema in ${SCHEMA_DOCS}, or let create() apply it.`,
-		);
+			`Apply the schema in ${SCHEMA_DOCS}, or let create() apply it.`;
+		const storeTables = [this.#table, partsTable, blobsTable, refsTable].map(name => `table ${name}`);
+		if (storeTables.every(table => missing.includes(table))) throw new SqlSessionSchemaAbsentError(message, missing);
+		throw new SqlSessionSchemaIncompleteError(message, missing);
 	}
 
 	async #columns(table: string): Promise<Set<string>> {
@@ -8307,7 +8694,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		const bytes = Buffer.from(content, "utf8");
 		// The blobs this content names land first (see SqlBlobTier). A blob queued before them whose write's
 		// repairs are spent ends that land's pass, so this write is rejected for a named blob the pass did not try.
-		const named = namedBlobHashes(content);
+		const named = blobRefHashes(content);
 		await this.blobs.land(named);
 		const fences = this.#fencesOf([path]);
 		await this.#awaitClaims(fences);
@@ -8324,6 +8711,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				await this.#addRefs(transaction, path, named, allowGone, true);
 			}),
 		);
+		this.#setOpenLine(path, openLineCarry(content));
 	}
 
 	/**
@@ -8361,7 +8749,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			let staged = 0;
 			let batch: Array<{ offset: number; content: string }> = [];
 			// The blobs the content names, as writeFull finds them in its whole text.
-			const named = new StreamedBlobHashes();
+			const named = new BlobRefScanner();
 			// The content's head, as much of it as the id row rule reads (see storedSessionId).
 			let head = "";
 			const insertBatch = async (): Promise<void> => {
@@ -8373,8 +8761,10 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 					}
 				});
 			};
+			let last = "";
 			for await (const part of utf8Parts(chunks, PART_BYTES)) {
 				named.add(part.text);
+				if (part.text !== "") last = part.text;
 				if (this.#ids && head.length < SESSION_HEADER_PREFIX_BYTES) {
 					head += part.text.slice(0, SESSION_HEADER_PREFIX_BYTES - head.length);
 				}
@@ -8415,6 +8805,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 					await this.#addRefs(transaction, path, named.hashes, allowGone, true);
 				}),
 			);
+			this.#setOpenLine(path, last !== "" && !last.endsWith("\n") ? named.carry() : undefined);
 		} catch (err) {
 			try {
 				await fenced(transaction => this.#deleteParts(transaction, staging));
@@ -8581,7 +8972,10 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		const values = { path, content: line, mtime: mtimeMs, len: Buffer.byteLength(line, "utf8") };
 		// The blobs this line names land first (see SqlBlobTier). A blob queued before them whose write's
 		// repairs are spent ends that land's pass, so this write is rejected for a named blob the pass did not try.
-		const named = namedBlobHashes(line);
+		// A reference the line completes, begun in the line this backend last left open, counts as one it names.
+		const named = new Set<string>();
+		const scan = new BlobRefScanner(named, this.#openLines.get(path));
+		scan.add(line);
 		await this.blobs.land(named);
 		const fences = this.#fencesOf([path]);
 		await this.#awaitClaims(fences);
@@ -8619,6 +9013,13 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				await this.#addRefs(transaction, path, named, allowGone);
 			}),
 		);
+		this.#setOpenLine(path, line === "" ? this.#openLines.get(path) : line.endsWith("\n") ? undefined : scan.carry());
+	}
+
+	/** Keep `carry` as where the scan of `path`'s content stopped ({@link #openLines}), or drop it when undefined. */
+	#setOpenLine(path: string, carry: BlobRefCarry | undefined): void {
+		if (carry) this.#openLines.set(path, carry);
+		else this.#openLines.delete(path);
 	}
 
 	/**
@@ -9213,23 +9614,460 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		return true;
 	}
 
-	/** Whether the references table holds the mark {@link REFS_COMPLETE_PATH}: one read by its key. */
+	/** Whether the references table holds a mark of this rule ({@link referencesMark}). */
 	async referencesComplete(): Promise<boolean> {
+		return (await this.referencesMark()) !== undefined;
+	}
+
+	/**
+	 * The mark {@link REFS_COMPLETE_PATH} of this rule, with the time its backfill started and the database's write
+	 * position then (the latest, should there be more than one): one read by its key. A mark of an older rule
+	 * carries no position and reads as absent.
+	 */
+	async referencesMark(): Promise<{ at: number; position: number } | undefined> {
 		const opening = this.#pendingOpen();
 		if (opening) await opening;
 		const rows = (await this.#exclusive(() =>
 			this.#readOne("blob.mark", this.#q.refsOf(1), listValues("p", [REFS_COMPLETE_PATH])),
 		)) as RefRow[];
-		return rows.some(row => row.sha256 === REFS_COMPLETE_HASH);
+		let mark: { at: number; position: number } | undefined;
+		for (const row of rows) {
+			const fields = refsMarkFields(row.sha256);
+			if (fields && (mark === undefined || fields.at > mark.at)) mark = fields;
+		}
+		return mark;
 	}
 
-	/** Write the mark {@link REFS_COMPLETE_PATH}, in a transaction of its own (a reference row, the last of the lock order). */
-	async markReferencesComplete(): Promise<void> {
+	/**
+	 * Write the mark {@link REFS_COMPLETE_PATH} of a backfill that started at `at`, when the database's write
+	 * position was `position` ({@link writePosition}), in place of every mark row there was, in a transaction of
+	 * its own (reference rows, the last of the lock order; each old one deleted by its key).
+	 */
+	/**
+	 * Remove every mark row {@link REFS_COMPLETE_PATH} carries, in a transaction of its own, for a backfill that
+	 * wrote no mark of its own: the sweeps that follow read every transcript.
+	 */
+	async clearReferencesMark(): Promise<void> {
 		const opening = this.#pendingOpen();
 		if (opening) await opening;
 		await this.#fencedTransaction("blob.mark", [], async transaction => {
-			await run(transaction, this.#q.insertRef, { path: REFS_COMPLETE_PATH, sha256: REFS_COMPLETE_HASH });
+			for (const row of await this.#refsOf(transaction, [REFS_COMPLETE_PATH])) {
+				await run(transaction, this.#q.deleteRef, { path: REFS_COMPLETE_PATH, sha256: row.sha256 });
+			}
 		});
+	}
+
+	async markReferencesComplete(at: number, position: number): Promise<void> {
+		const opening = this.#pendingOpen();
+		if (opening) await opening;
+		const sha256 = refsMarkHash(at, position);
+		await this.#fencedTransaction("blob.mark", [], async transaction => {
+			for (const row of await this.#refsOf(transaction, [REFS_COMPLETE_PATH])) {
+				if (row.sha256 === sha256) continue;
+				await run(transaction, this.#q.deleteRef, { path: REFS_COMPLETE_PATH, sha256: row.sha256 });
+			}
+			await run(transaction, this.#q.insertRef, { path: REFS_COMPLETE_PATH, sha256 });
+		});
+	}
+
+	/**
+	 * Whether the session table carries the write record {@link writtenSince} reads; the caller holds `#exclusive`.
+	 * On MySQL and MariaDB the record is the triggers' SYSDATE(6), so a server that runs with `--sysdate-is-now`
+	 * carries no record the store trusts: SYSDATE is then CURRENT_TIMESTAMP, which any session moves to any time
+	 * with `SET SESSION timestamp`, and a write could name a time before the mark it followed.
+	 */
+	async #writeMarkPresent(operation: PgOperation, trusted = true): Promise<boolean> {
+		const present = this.#q.writeMark.present;
+		if (!present) return true;
+		const rows = (await this.#readOne(operation, present, { table: this.#table })) as Array<{
+			present: unknown;
+		}>;
+		if (!(Number(rows[0]?.present ?? 0) > 0)) return false;
+		// `trusted` off asks whether the column and the triggers are in place, which is what the install sends
+		// its DDL on; the server's sysdate-is-now is not something more DDL would mend.
+		return !trusted || !(await this.#sysdateIsNow(operation));
+	}
+
+	/**
+	 * MySQL and MariaDB: whether the server runs with `--sysdate-is-now`, which makes SYSDATE() the statement's
+	 * CURRENT_TIMESTAMP ({@link SqlSessionStorageBackend} `writeMark.sysdateIsNow`). A server that names the
+	 * variable nowhere answers with no row, which is off.
+	 */
+	async #sysdateIsNow(operation: PgOperation): Promise<boolean> {
+		const statement = this.#q.writeMark.sysdateIsNow;
+		if (!statement) return false;
+		const rows = (await this.#readOne(operation, statement, {})) as Array<{ Value?: unknown; value?: unknown }>;
+		const value = String(rows[0]?.Value ?? rows[0]?.value ?? "OFF").toUpperCase();
+		const on = value === "ON" || value === "1";
+		if (on) {
+			logger.warn(
+				"the server runs with sysdate-is-now, so a session's SET SESSION timestamp moves the write record the session table keeps; omp gc --blobs trusts no references mark on this store",
+			);
+		}
+		return on;
+	}
+
+	/**
+	 * SQLite and MySQL, `createTable` on: add the write record {@link WRITTEN_AT_COLUMN} where the session table
+	 * lacks it (`hasColumn` from the start's column read), and on SQLite its triggers. A login that may not alter the
+	 * table runs without it, with a warning: `omp gc --blobs` then trusts no references mark on the store and reads
+	 * every transcript. Runs inside `init`, which holds `#exclusive`.
+	 */
+	/**
+	 * MySQL: whether this login holds `ALTER` on the session table, so that a start on tables another login made
+	 * sends no statement only their owner may run. Without it the store runs with no write record, with a warning:
+	 * `omp gc --blobs --backfill-refs` then writes the references and no mark, and gc trusts no mark on the store.
+	 */
+	async #mayAddWriteMark(): Promise<boolean> {
+		const canAlter = this.#q.writeMark.canAlter;
+		if (!canAlter) return true;
+		const rows = (await this.#readOne("open", canAlter, { table: this.#table })) as Array<{ can_alter: unknown }>;
+		if (Number(rows[0]?.can_alter) > 0) return true;
+		logger.warn(
+			"SqlSessionStorage's login holds no ALTER on the session table, so it adds no write record; omp gc --blobs trusts no references mark on this store",
+			{ table: this.#table },
+		);
+		return false;
+	}
+
+	/**
+	 * Run the write record's DDL (the `ALTER TABLE` that adds {@link WRITTEN_AT_COLUMN}, and the triggers that set
+	 * it), with its lock wait bounded, and answer whether every statement ran. On MySQL and MariaDB each of them
+	 * waits for the table's METADATA lock behind every open transaction that read the table, and every other
+	 * client's statement on the table then queues behind it, for `lock_wait_timeout` (a year on MySQL and a day on
+	 * MariaDB by default). So they run on a connection of their own under the kept table's bounds
+	 * ({@link #reserveBounded}, {@link DialectQueries.keptProbeWaits}). A wait past the bound leaves `what` undone:
+	 * the store runs without the record that start, with a warning, so `omp gc` writes no mark and trusts none; a
+	 * later start does it. Elsewhere, or where the client reserves no connection, they run as every start-up
+	 * statement does ({@link #setup}).
+	 */
+	async #writeMarkDdl(ddl: readonly string[], what: string): Promise<boolean> {
+		if (ddl.length === 0) return true;
+		const own = this.#adapter === "mysql" ? await this.#reserveBounded() : undefined;
+		try {
+			if (!own) {
+				for (const statement of ddl) await this.#setup(statement);
+				return true;
+			}
+			for (const set of this.#q.keptProbeWaits.onOwn) await own.connection.unsafe(set);
+			for (const statement of ddl) await own.connection.unsafe(statement);
+			return true;
+		} catch (err) {
+			if (!isLockTimeoutError(err)) throw err;
+			logger.warn(
+				`SqlSessionStorage could not ${what} within its lock wait (an open transaction holds the table); omp gc --blobs trusts no references mark on this store until a start adds it`,
+				{ table: this.#table, error: toError(err).message },
+			);
+			return false;
+		} finally {
+			await own?.drop();
+		}
+	}
+
+	/** SQLite and MySQL: whether the session table carries {@link WRITTEN_AT_COLUMN} now; every login may read it. */
+	async #writeMarkColumn(operation: PgOperation): Promise<boolean> {
+		const column = this.#q.writeMark.column;
+		if (!column) return true;
+		const rows = (await this.#readOne(operation, column, { table: this.#table })) as Array<{ has: unknown }>;
+		return Number(rows[0]?.has ?? 0) > 0;
+	}
+
+	async #installWriteMark(hasColumn: boolean): Promise<void> {
+		const mark = this.#q.writeMark;
+		if (mark.addColumn === undefined && mark.createTriggers.length === 0) return;
+		try {
+			// One grant read covers the column and the triggers alike (`LEAST(ALTER, TRIGGER)`): a login that may
+			// not alter the table may not make its triggers either, and a start on tables another login made sends
+			// neither, nor any read of what is in place. The store then runs with no record, with that warning.
+			if (!(await this.#mayAddWriteMark())) return;
+			if (!hasColumn && mark.addColumn) {
+				try {
+					await this.#writeMarkDdl([mark.addColumn], "add the session table's write record");
+				} catch (err) {
+					// Another process starting at the same moment added it first.
+					if (!isDuplicateColumnError(err)) throw err;
+				}
+			}
+			// A trigger's body names the column, so a table without it takes no write at all while the triggers
+			// stand, and MySQL refuses to create one that names a column its table lacks. A start that leaves the
+			// column off (a lock wait that ran out, a rollback that took it) drops them and runs with no record;
+			// only a start that sees the column makes them.
+			if (!(hasColumn || (await this.#writeMarkColumn("open")))) {
+				await this.#writeMarkDdl(mark.dropTriggers, "drop the session table's write-record triggers");
+				return;
+			}
+			if (mark.createTriggers.length > 0 && !(await this.#writeMarkPresent("open", false))) {
+				await this.#writeMarkDdl(mark.createTriggers, "add the session table's write-record triggers");
+			}
+		} catch (err) {
+			if (!isPrivilegeRefusal(err)) throw err;
+			logger.warn(
+				"SqlSessionStorage could not add the session table's write record; omp gc --blobs trusts no references mark on this store",
+				{ table: this.#table, error: toError(err).message },
+			);
+		}
+	}
+
+	/**
+	 * MySQL and MariaDB: the server's clock, the transactions open now (`information_schema.INNODB_TRX`) and the
+	 * write statements running now on the store's tables (`information_schema.PROCESSLIST`), both of which need
+	 * PROCESS, read inside a transaction of the store's own. `open` counts both and `oldest` is the earliest start
+	 * of either, so a write that no InnoDB transaction shows yet, because it waits for the table's metadata lock,
+	 * moves the position back as an open transaction does.
+	 *
+	 * InnoDB answers `INNODB_TRX` from a copy of its transaction list that it refreshes only once the copy went
+	 * unread for 100 ms, so while another client reads it more often the copy stays old, and lacks every
+	 * transaction opened since. A read counts only when it shows this read's own transaction: each attempt puts a
+	 * nonce of its own in the statement's leading comment, which the server carries back as that row's
+	 * `trx_query`, so a copy made before this statement ran shows nothing of this connection's and an earlier
+	 * transaction of the same connection, which a pool reuses, proves nothing. Otherwise it is tried again
+	 * {@link MYSQL_TRX_CACHE_IDLE_MS} later, and after {@link MYSQL_TRX_FRESH_TRIES} reads the answer is
+	 * `refused`, as it is when the login cannot read the tables. Public for the rows that test it.
+	 */
+	async mysqlOpenTransactions(): Promise<{ position: number; open: number; oldest: number } | { refused: string }> {
+		const mark = this.#q.writeMark;
+		for (let attempt = 1; ; attempt++) {
+			// Hex and a fixed stem alone: it goes into the statement's own text, which the server keeps about a
+			// kibibyte of in `trx_query`, so it leads that text and cannot be cut off it.
+			const nonce = `omptrx${crypto.randomUUID().replaceAll("-", "")}`;
+			const fresh: Statement = { sql: `/* ${nonce} */ ${mark.position.sql}`, params: mark.position.params };
+			let row = undefined as { position: unknown; open: unknown; oldest: unknown; own: unknown } | undefined;
+			let busy = undefined as { running: unknown; oldest: unknown } | undefined;
+			try {
+				await this.#client.transaction(async transaction => {
+					// A read of the session table starts this transaction in InnoDB, so its list shows it from now on.
+					await transaction.unsafe(`SELECT 1 FROM ${this.#table} LIMIT 1`);
+					[row] = (await run(transaction, fresh, { nonce })) as Array<NonNullable<typeof row>>;
+					[busy] = (await run(transaction, mark.running!, { table: this.#table })) as Array<
+						NonNullable<typeof busy>
+					>;
+				});
+			} catch (err) {
+				return { refused: openTransactionsUnreadable(err) };
+			}
+			if (Number(row?.own) > 0) {
+				const position = Number(row?.position);
+				const starts = [
+					Number(row?.open) > 0 ? Number(row?.oldest) : undefined,
+					Number(busy?.running) > 0 ? Number(busy?.oldest) : undefined,
+				].filter((start): start is number => start !== undefined && Number.isFinite(start));
+				return {
+					position,
+					open: Number(row?.open) + Number(busy?.running ?? 0),
+					oldest: starts.length > 0 ? Math.min(...starts) : position,
+				};
+			}
+			if (attempt >= MYSQL_TRX_FRESH_TRIES) {
+				return {
+					refused: `information_schema.INNODB_TRX did not show the store's own open transaction in ${attempt} reads ${MYSQL_TRX_CACHE_IDLE_MS} ms apart: InnoDB refreshes that table only once it went unread for 100 ms, and another client reads it more often, so it cannot tell which transactions are open`,
+				};
+			}
+			await Bun.sleep(MYSQL_TRX_CACHE_IDLE_MS);
+		}
+	}
+
+	/**
+	 * Where the database's own record of the session rows' writes stands now, for a backfill's mark, so that every
+	 * write a backfill listing after this could miss is recorded at or after it. A write's record is its
+	 * statement's (SQLite, MySQL) or its transaction's (PostgreSQL), so a write whose statement ran before now and
+	 * whose transaction commits after the listing must be recorded at or after the position too:
+	 * - PostgreSQL: the id of the oldest transaction still running.
+	 * - MySQL and MariaDB: milliseconds on the server's clock, or the start of the oldest transaction still open
+	 *   (`information_schema.INNODB_TRX`) or write statement still running on the store's tables
+	 *   (`information_schema.PROCESSLIST`, which shows a write that waits for a metadata lock, before InnoDB has
+	 *   it) where that is earlier. Reading those needs the PROCESS privilege: a login that cannot gets `refused`,
+	 *   and the backfill writes no mark. They are read before the record's own presence, so such a login is told
+	 *   about the privilege and not that the table keeps no record: `information_schema.TRIGGERS` shows a trigger
+	 *   only to a login that holds TRIGGER on its table, so the presence read answers no for that login too.
+	 * - SQLite: milliseconds on its clock, read holding the database's write lock (`BEGIN IMMEDIATE`), which waits
+	 *   for a writer between its statement and its COMMIT: every write is then committed before the position or
+	 *   recorded after it. A writer that holds the lock past the busy wait gets `refused`.
+	 * Undefined when the session table carries no such record (a login that could not add it).
+	 */
+	async writePosition(): Promise<number | { refused: string } | undefined> {
+		const opening = this.#pendingOpen();
+		if (opening) await opening;
+		return this.#exclusive(async () => {
+			// The column comes first, and every login may read it: a table that lacks it keeps no record at all,
+			// and such a store must answer that, not a privilege, so its sweep still reads every transcript. Then
+			// the server's transactions and statements, before the presence read, so a login without PROCESS is
+			// told about the privilege: `information_schema.TRIGGERS` shows a trigger only to a login that holds
+			// TRIGGER on its table, so that read answers no for the same login and would hide the cause.
+			if (!(await this.#writeMarkColumn("blob.mark"))) return undefined;
+			const seen = this.#adapter === "mysql" ? await this.mysqlOpenTransactions() : undefined;
+			if (seen && "refused" in seen) return seen;
+			if (!(await this.#writeMarkPresent("blob.mark"))) return undefined;
+			const read = async (): Promise<number | { refused: string } | undefined> => {
+				let row: { position: unknown; open?: unknown; oldest?: unknown } | undefined = seen;
+				if (!row) {
+					[row] = (await this.#readOne("blob.mark", this.#q.writeMark.position, {})) as Array<typeof row>;
+				}
+				const now = Number(row?.position);
+				const oldest = Number(row?.open) > 0 ? Number(row?.oldest) : now;
+				const position = Math.min(now, oldest);
+				return Number.isSafeInteger(position) && position >= 0 ? position : undefined;
+			};
+			if (this.#adapter !== "sqlite") return read();
+			// A connection that cannot write (a dry run's) writes no mark either: its position is only reported.
+			return this.#underSqliteWriteLock(read, err =>
+				isPrivilegeRefusal(err)
+					? read()
+					: {
+							refused: `a writer held the SQLite database's write lock past the busy wait (${toError(err).message})`,
+						},
+			);
+		});
+	}
+
+	/**
+	 * Wait for the session writes open now to end, for a deleting sweep about to list ({@link SessionBlobTier}):
+	 * - PostgreSQL: until no transaction runs whose id is older than one this call takes for itself, which the server
+	 *   gives out after every id a transaction running now holds (a snapshot's `xmax` is no such bound: a running
+	 *   transaction can hold it); `oldest` is the oldest running transaction's id now.
+	 * - MySQL and MariaDB: until no transaction that started at or before now (whole seconds) is open and no write
+	 *   statement on the store's tables that began at or before then is still running (`INNODB_TRX` and
+	 *   `PROCESSLIST`; the second sees a write that waits for a metadata lock, which the first cannot); `oldest`
+	 *   is the earliest start of either. The wait covers every transaction on the server, not the store's alone,
+	 *   so an unrelated long transaction makes the sweep refuse. Needs the PROCESS privilege, as
+	 *   {@link writePosition} does, and a first read of `INNODB_TRX` that shows this read's own transaction
+	 *   ({@link mysqlOpenTransactions}); a later read that is older shows what the first did, and the wait goes on.
+	 * - SQLite: by taking and giving back the write lock, which waits for a writer's COMMIT.
+	 * Bounded by {@link SETTLE_WRITES_BOUND_MS} (SQLite: the busy wait): a write still open then gets `refused`.
+	 */
+	async settleWrites(): Promise<{ oldest: number | undefined } | { refused: string }> {
+		const opening = this.#pendingOpen();
+		if (opening) await opening;
+		if (this.#adapter === "sqlite") {
+			return this.#exclusive(() =>
+				this.#underSqliteWriteLock(
+					async () => ({ oldest: undefined }),
+					err => ({
+						refused: `the SQLite database's write lock, which waits for its writers, could not be taken (${toError(err).message})`,
+					}),
+				),
+			);
+		}
+		const mark = this.#q.writeMark;
+		const deadline = Date.now() + SETTLE_WRITES_BOUND_MS;
+		if (this.#adapter === "postgres") {
+			const oldest = Number(
+				((await this.#readOne("blob.mark", mark.position, {})) as Array<{ position: unknown }>)[0]?.position,
+			);
+			let next = Number.NaN;
+			await this.#fencedTransaction("blob.mark", [], async transaction => {
+				next = Number(((await run(transaction, mark.assign!, {})) as Array<{ next: unknown }>)[0]?.next);
+			});
+			if (!Number.isSafeInteger(next)) {
+				return {
+					refused: "the server gave no transaction id to wait for the transactions open at the sweep's start",
+				};
+			}
+			for (;;) {
+				const rows = (await this.#readOne("blob.mark", mark.position, {})) as Array<{ position: unknown }>;
+				if (Number(rows[0]?.position) >= next) return { oldest };
+				if (Date.now() >= deadline) {
+					return {
+						refused: `a transaction open at the sweep's start (id ${rows[0]?.position}) was still running after ${SETTLE_WRITES_BOUND_MS} ms`,
+					};
+				}
+				await Bun.sleep(SETTLE_WRITES_POLL_MS);
+			}
+		}
+		let at: number;
+		let oldest: number | undefined;
+		const seen = await this.mysqlOpenTransactions();
+		if ("refused" in seen) return seen;
+		try {
+			at = seen.position;
+			oldest = seen.open > 0 ? seen.oldest : undefined;
+			for (;;) {
+				const [left] = (await this.#readOne("blob.mark", mark.openSince!, { at })) as Array<{ open: unknown }>;
+				const [busy] = (await this.#readOne("blob.mark", mark.runningSince!, {
+					table: this.#table,
+					at,
+				})) as Array<{ running: unknown }>;
+				if (Number(left?.open) === 0 && Number(busy?.running) === 0) return { oldest };
+				if (Date.now() >= deadline) {
+					return {
+						refused:
+							Number(left?.open) > 0
+								? `${left?.open} transactions open on the server at the sweep's start were still open after ${SETTLE_WRITES_BOUND_MS} ms`
+								: `${busy?.running} write statements on the store's tables that began at or before the sweep's start were still running after ${SETTLE_WRITES_BOUND_MS} ms`,
+					};
+				}
+				await Bun.sleep(SETTLE_WRITES_POLL_MS);
+			}
+		} catch (err) {
+			return { refused: openTransactionsUnreadable(err) };
+		}
+	}
+
+	/**
+	 * SQLite, inside `#exclusive`: run `work` holding the database's write lock (`BEGIN IMMEDIATE`, which waits
+	 * the busy wait for another process's writer to commit), then give it back. A connection that cannot take the
+	 * lock gets `unlocked(error)` instead: a read-only one, or a writer that held the lock past the busy wait.
+	 */
+	async #underSqliteWriteLock<T, U>(
+		work: () => Promise<T>,
+		unlocked: (error: unknown) => U | Promise<U>,
+	): Promise<T | U> {
+		try {
+			await this.#client.unsafe("BEGIN IMMEDIATE");
+		} catch (err) {
+			return unlocked(err);
+		}
+		try {
+			return await work();
+		} finally {
+			await this.#client.unsafe("COMMIT").catch(() => this.#client.unsafe("ROLLBACK"));
+		}
+	}
+
+	/**
+	 * The session paths the database records written at or after `position` ({@link writePosition}; on a clock, less
+	 * {@link WRITTEN_AT_ALLOWANCE_MS}), or why it cannot tell: the session table carries no record, or on PostgreSQL
+	 * the position is not within 2^31 transactions before the next one (a mark from another server, or that old).
+	 */
+	async writtenSince(position: number): Promise<{ paths: Set<string> } | { refused: string }> {
+		const opening = this.#pendingOpen();
+		if (opening) await opening;
+		return this.#exclusive(async () => {
+			const mark = this.#q.writeMark;
+			if (!(await this.#writeMarkPresent("blob.mark"))) {
+				return {
+					refused: `the session table ${this.#table} has no ${WRITTEN_AT_COLUMN} column that the database sets on every write`,
+				};
+			}
+			if (mark.next) {
+				const rows = (await this.#readOne("blob.mark", mark.next, {})) as Array<{ next: unknown }>;
+				const next = Number(rows[0]?.next);
+				if (!Number.isSafeInteger(next) || next < position || next - position >= PG_XID_HALF) {
+					return {
+						refused: `the mark's transaction id ${position} is not within 2^31 transactions before the server's next one (${rows[0]?.next ?? "unknown"}): a mark from another server, or one that old`,
+					};
+				}
+			}
+			const values: Record<string, number> = mark.next
+				? { low: position % PG_XID_MODULUS }
+				: { since: Math.max(0, position - WRITTEN_AT_ALLOWANCE_MS) };
+			const rows = (await this.#readOne("blob.mark", mark.since, values)) as Array<{ path: unknown }>;
+			return { paths: new Set(rows.map(row => String(row.path))) };
+		});
+	}
+
+	/** Of `hashes`, the ones the table holds in a row created before `beforeMs`, 100 hashes a read; reads no bytes. */
+	async blobsHeldBefore(hashes: readonly string[], beforeMs: number): Promise<Set<string>> {
+		const opening = this.#pendingOpen();
+		if (opening) await opening;
+		const held = new Set<string>();
+		for (const batch of batches(hashes, BLOB_READ_BATCH)) {
+			const query = this.#q.selectBlobsCreated(batch.length);
+			const rows = (await this.#exclusive(() =>
+				this.#readOne("blob.sizes", query, listValues("h", batch)),
+			)) as BlobCreatedRow[];
+			for (const row of rows) if (rowNumber(row.created_ms) < beforeMs) held.add(row.sha256);
+		}
+		return held;
 	}
 
 	/** Of `hashes`, the ones a reference names, read by the references' `sha256` index, 100 hashes a read. */
@@ -9338,9 +10176,16 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		spend?: SessionSpend,
 	): Promise<void> {
 		const summary = this.#spendSummary(spend);
-		// The blobs these lines name land first (see SqlBlobTier), as each line's own append lands its own.
+		// The blobs these lines name land first (see SqlBlobTier), as each line's own append lands its own: the
+		// lines read as one text, after the line this backend last left open, since a batch's pieces need not be
+		// whole lines (two `appendSync` pieces of one header cut inside an escape).
 		const named = new Set<string>();
-		for (const line of lines) for (const hash of namedBlobHashes(line)) named.add(hash);
+		const scan = new BlobRefScanner(named, this.#openLines.get(path));
+		let last = "";
+		for (const line of lines) {
+			scan.add(line);
+			if (line !== "") last = line;
+		}
 		await this.blobs.land(named);
 		const fences = this.#fencesOf([path]);
 		await this.#awaitClaims(fences);
@@ -9420,6 +10265,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			if (statementFailure?.error === err) throw new SessionAppendBatchRolledBackError(path, err);
 			throw err;
 		}
+		if (last !== "") this.#setOpenLine(path, last.endsWith("\n") ? undefined : scan.carry());
 	}
 
 	/**
@@ -9454,6 +10300,11 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				: { dir, len: [...dir].length, stem: dir.slice(0, -1), dir_end: `${dir.slice(0, -1)}0` };
 		const fences = this.#fencesOf(paths);
 		await this.#awaitClaims(fences);
+		for (const path of paths) this.#openLines.delete(path);
+		// A carry under the deleted directory goes too; one of a sibling the prefix also matches only costs a carry.
+		if (dir !== undefined) {
+			for (const path of this.#openLines.keys()) if (path.startsWith(dir)) this.#openLines.delete(path);
+		}
 		const there = under ? undefined : await this.#sessionRowsThere("remove", paths);
 		await this.#fencedTransaction("remove", fences, async transaction => {
 			// Every session row first, in path order, those under `dir` with them (see #lockSessionRowsForWrite);
@@ -9654,6 +10505,8 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			if (rows.length === 0) throw enoent(src);
 			return;
 		}
+		this.#openLines.delete(src);
+		this.#openLines.delete(dst);
 		const fences = this.#fencesOf([src, dst]);
 		await this.#awaitClaims(fences);
 		// A replacing rename whose `dst` another client creates after the read of which rows there are (on MySQL a

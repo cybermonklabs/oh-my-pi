@@ -1610,6 +1610,11 @@ const NON_OWNER_STARTUP: readonly RegExp[] = [
 	/^SELECT pg_catalog\.to_jsonb\(c\)::pg_catalog\.text AS collation, pg_catalog\.to_jsonb\(d\)::pg_catalog\.text AS database FROM pg_catalog\.pg_attribute a JOIN pg_catalog\.pg_collation c ON c\.oid = a\.attcollation JOIN pg_catalog\.pg_database d ON d\.datname = pg_catalog\.current_database\(\) WHERE a\.attrelid = pg_catalog\.to_regclass\((\$1| \$omp\$[^$]*\$omp\$ )\) AND a\.attname = 'path' AND NOT a\.attisdropped$/,
 	/^SELECT a\.attname::text AS name FROM pg_catalog\.pg_index i /,
 	/^SELECT pg_catalog\.has_table_privilege\(/,
+	// MySQL and MariaDB: the grants the start counts before it adds the write record (the `written_at` column
+	// and the triggers that set it). It is an information_schema read, which every login may run and which
+	// answers for what the reading login holds, so it is not the owner's; a login that holds neither ALTER nor
+	// TRIGGER sends nothing after it.
+	/^SELECT LEAST\(.*information_schema\.USER_PRIVILEGES .*\) AS can_alter$/,
 	/^SELECT EXISTS \(SELECT FROM pg_catalog\.pg_index i JOIN pg_catalog\.pg_attribute a ON a\.attrelid = i\.indrelid AND a\.attnum = i\.indkey\[0\] JOIN pg_catalog\.pg_class c ON c\.oid = i\.indexrelid JOIN pg_catalog\.pg_am m ON m\.oid = c\.relam JOIN pg_catalog\.pg_opclass o ON o\.oid = i\.indclass\[0\] WHERE i\.indrelid = pg_catalog\.to_regclass\((\$1| \$omp\$[^$]*\$omp\$ )\) AND i\.indexprs IS NULL AND i\.indpred IS NULL AND i\.indisvalid AND a\.attname = 'path' AND m\.amname = 'btree' AND o\.opcdefault AND i\.indcollation\[0\] = 'pg_catalog\."C"'::pg_catalog\.regcollation\) AS indexed$/,
 	// PostgreSQL: whether the session table has an index on `path` in the C collation, for directory loads: one
 	// read-only pg_catalog SELECT, matched whole.
@@ -1619,6 +1624,8 @@ const NON_OWNER_STARTUP: readonly RegExp[] = [
 	/^SELECT pg_catalog\.has_schema_privilege\(\$1, 'CREATE'\) AS can_create, /,
 	// MySQL: the blob and reference tables' keys, and statements that change no row and need one privilege each.
 	/^SELECT COLUMN_NAME AS name FROM information_schema\.KEY_COLUMN_USAGE /,
+	// MySQL: whether this login holds ALTER on the session table, read before it would add the write record's column.
+	/^SELECT \(SELECT COUNT\(\*\) FROM information_schema\.USER_PRIVILEGES /,
 	// MySQL: the id table's indexes led by session_id.
 	/^SELECT INDEX_NAME AS name FROM information_schema\.STATISTICS /,
 	/^INSERT INTO \S+ \([a-z0-9_, ]+\) SELECT [a-z0-9_, ]+ FROM \S+ WHERE 1 = 0$/,

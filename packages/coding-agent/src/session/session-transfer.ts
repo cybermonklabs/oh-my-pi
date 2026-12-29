@@ -40,7 +40,7 @@ import transferArrivedTemplate from "../prompts/session/transfer-arrived.md" wit
 import transferDepartedTemplate from "../prompts/session/transfer-departed.md" with { type: "text" };
 import transferStaleForkTemplate from "../prompts/session/transfer-stale-fork.md" with { type: "text" };
 import { replaceFileAtomically } from "../utils/atomic-file";
-import { BLOB_HASH_RE, BLOB_PREFIX, BlobStore } from "./blob-store";
+import { BLOB_HASH_RE, BlobRefScanner, BlobStore } from "./blob-store";
 import type { FileEntry, SessionEntry, SessionHeader } from "./session-entries";
 import { findSessionFiles } from "./session-listing";
 import {
@@ -121,9 +121,6 @@ const MANIFEST_MEMBER = "manifest.json";
 const SESSION_MEMBER = "session.jsonl";
 const ARTIFACTS_PREFIX = "artifacts/";
 const BLOBS_PREFIX = "blobs/";
-const BLOB_REF_RE = /\bblob:sha256:([a-f0-9]{64})\b/g;
-/** Characters one {@link BLOB_REF_RE} match spans, plus the one before it that its leading `\b` reads. */
-const BLOB_REF_SPAN = BLOB_PREFIX.length + 64 + 1;
 /** Ids name files and leases; anything else in an archive header is refused. */
 const SESSION_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
 const ARCHIVE_SIZE_LIMIT = 2 * 1024 * 1024 * 1024;
@@ -211,39 +208,20 @@ function claimSessionOrRefuse(id: string, file: string, action: string): () => v
 
 /**
  * `chunks`, passed on as they are, after adding the blob hashes their text
- * references to `into`: the ones {@link BLOB_REF_RE} finds in the whole text,
- * scanned one chunk at a time. Each scan also covers the last
- * {@link BLOB_REF_SPAN} characters of the one before, so a reference a chunk
- * edge splits is still found.
+ * references to `into`: the ones {@link BlobRefScanner} finds in the whole
+ * text, a reference a chunk edge splits included.
  */
 async function* collectingBlobHashes<C extends Uint8Array>(
 	chunks: AsyncIterable<C>,
 	into: Set<string>,
 ): AsyncGenerator<C> {
 	const decoder = new TextDecoder();
-	let carried = "";
-	let atTextStart = true;
-	const scan = (text: string, final: boolean): void => {
-		for (const match of text.matchAll(BLOB_REF_RE)) {
-			// At a cut edge `\b` reads the edge, not the characters beyond it. The
-			// next scan carries the characters around such a match and decides it.
-			if (match.index === 0 && !atTextStart) continue;
-			if (!final && match.index + match[0].length === text.length) continue;
-			into.add(match[1]);
-		}
-	};
+	const refs = new BlobRefScanner(into);
 	for await (const chunk of chunks) {
-		const text = carried + decoder.decode(chunk, { stream: true });
-		scan(text, false);
-		if (text.length > BLOB_REF_SPAN) {
-			carried = text.slice(-BLOB_REF_SPAN);
-			atTextStart = false;
-		} else {
-			carried = text;
-		}
+		refs.add(decoder.decode(chunk, { stream: true }));
 		yield chunk;
 	}
-	scan(carried + decoder.decode(), true);
+	refs.add(decoder.decode());
 }
 
 /**

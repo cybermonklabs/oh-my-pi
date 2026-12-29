@@ -37,6 +37,7 @@ import {
 	resolveImageDataSync,
 	resolveImageDataUrl,
 	resolveImageDataUrlSync,
+	TranscriptBlobRefs,
 } from "./blob-store";
 import { buildSessionContext } from "./session-context";
 import {
@@ -199,6 +200,10 @@ export interface LoadSessionOptions {
 	 * {@link readsRefreshing}.
 	 */
 	refresh?: boolean;
+	/**
+	 * Also read, from the bytes the load reads, the blobs the transcript names ({@link SessionLoadResult.blobRefs}).
+	 */
+	blobRefs?: boolean;
 }
 
 /**
@@ -225,6 +230,12 @@ export interface SessionLoadResult {
 	sourceFingerprint?: string;
 	/** Whether non-empty session data was found without a valid leading session header. */
 	invalidHeader: boolean;
+	/**
+	 * With {@link LoadSessionOptions.blobRefs}: the blobs the transcript names, read by {@link TranscriptBlobRefs} from
+	 * its bytes with the title the storage keeps beside them laid over their head ({@link transcriptByteChunks}), as
+	 * `omp gc --backfill-refs` reads them.
+	 */
+	blobRefs?: Set<string>;
 }
 
 function splitTitleSlot(content: string): { body: string; slot: SessionTitleUpdate | undefined } {
@@ -449,6 +460,12 @@ function startsWithByteOrderMark(bytes: Uint8Array): boolean {
 export interface SessionHead {
 	header: SessionHeader;
 	titleSlot: SessionTitleUpdate | undefined;
+	/**
+	 * The blobs the whole lines of those first bytes name, the header's line among them, read as
+	 * {@link SessionLoadResult.blobRefs} reads a whole transcript: with the title the storage keeps beside them laid
+	 * over their head.
+	 */
+	blobRefs: Set<string>;
 }
 
 /**
@@ -472,7 +489,42 @@ export async function readSessionHead(
 	// The transcript goes on past these bytes, so only the lines they end are whole.
 	const lines = prefix.slice(0, prefix.lastIndexOf("\n") + 1);
 	const head = headOfLines(lines, title, shouldStreamEntries(storage, filePath, size));
-	return head && isValidSessionHeader(head.header) ? { header: head.header, titleSlot: head.titleSlot } : undefined;
+	if (!head || !isValidSessionHeader(head.header)) return undefined;
+	const shown = title ? overlayTitleSlotContent(lines, title) : lines;
+	return { header: head.header, titleSlot: head.titleSlot, blobRefs: textBlobRefs(shown) };
+}
+
+/** The blobs `text`, a transcript's text or a whole part of it, names, read by {@link TranscriptBlobRefs}. */
+export function textBlobRefs(text: string): Set<string> {
+	const refs = new TranscriptBlobRefs();
+	refs.addText(text);
+	return refs.end();
+}
+
+/**
+ * Add to `into` the blobs that the stored head of `filePath` names, read when the storage keeps a title beside the
+ * transcript (a SQL store's title column), which every read lays over that head: the stored title slot, and what it
+ * hides, are then in no bytes a read gives. `omp gc --backfill-refs` and a session's open both add them to what they
+ * read with {@link TranscriptBlobRefs}: counting more only keeps a blob, and an older build that reads the stored
+ * content, or a title cleared later, shows those bytes again. A store that lays no title over the head, or a
+ * transcript gone since, adds nothing.
+ */
+export async function addStoredHeadBlobRefs(
+	filePath: string,
+	storage: SessionStorage,
+	into: Set<string>,
+): Promise<void> {
+	if (storage instanceof FileSessionStorage || !storage.readStoredSlices) return;
+	let head: string;
+	let title: SessionStorageReadTitle;
+	try {
+		[head, , title] = await readStoredSlices(storage, filePath, SESSION_HEADER_FIRST_READ, 0);
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException | undefined)?.code === "ENOENT") return;
+		throw error;
+	}
+	if (!title) return;
+	for (const hash of textBlobRefs(head)) into.add(hash);
 }
 
 /**
@@ -526,20 +578,20 @@ export interface SessionSuffixVisit {
 
 /**
  * Visit the records of the session at `filePath` whose lines start at byte `from` or later, each with the byte
- * offset its line starts at, in file order, from one chunked read ({@link SessionStorage.readChunks}) to the end:
- * the read a storage checks against a full rewrite that replaced the session meanwhile
- * (`SessionReadConflictError`), as every chunked read. The line `from` falls inside is not visited, nor are blank
- * lines; a last line without a newline is. A line that starts with a byte-order mark counts as malformed: whether the
- * full load of the whole session reads it depends on where its line falls in that load ({@link MarkedRecords}), which
- * a read of the suffix cannot tell, so a resume reads the session whole. Returns the raw window's byte range and
- * SHA-256 as snapshot evidence.
+ * offset its line starts at and the line's text, in file order, from one chunked read
+ * ({@link SessionStorage.readChunks}) to the end: the read a storage checks against a full rewrite that replaced the
+ * session meanwhile (`SessionReadConflictError`), as every chunked read. The line `from` falls inside is not
+ * visited, nor are blank lines; a last line without a newline is. A line that starts with a byte-order mark counts
+ * as malformed: whether the full load of the whole session reads it depends on where its line falls in that load
+ * ({@link MarkedRecords}), which a read of the suffix cannot tell, so a resume reads the session whole. Returns the
+ * raw window's byte range and SHA-256 as snapshot evidence.
  * A path removed after bytes were read rejects with `SessionReadConflictError`; a missing one with ENOENT.
  */
 export async function visitSessionSuffix(
 	filePath: string,
 	storage: SessionStorage,
 	from: number,
-	visit: (entry: FileEntry, offset: number) => void,
+	visit: (entry: FileEntry, offset: number, line: string) => void,
 ): Promise<SessionSuffixVisit> {
 	if (!storage.readChunks) throw new Error("visitSessionSuffix: the storage cannot read from an offset");
 	// From the byte before `from`: a line that starts at `from` follows the newline there, and is visited.
@@ -557,13 +609,14 @@ export async function visitSessionSuffix(
 			malformedRecords++;
 			return;
 		}
-		const entry = tryParseJson<FileEntry>(decoder.decode(line));
+		const text = decoder.decode(line);
+		const entry = tryParseJson<FileEntry>(text);
 		if (entry === null || typeof entry !== "object" || Array.isArray(entry)) {
 			malformedRecords++;
 			return;
 		}
 		rememberStoredSessionLine(entry, { start: offset, bytes: line.byteLength + (terminated ? 1 : 0) });
-		visit(entry, offset);
+		visit(entry, offset, text);
 	};
 	try {
 		for await (const chunk of storage.readChunks(filePath, start)) {
@@ -1141,7 +1194,7 @@ export function visitEntriesFromChunksSync(
  */
 export async function loadEntriesFromFileStream(
 	filePath: string,
-	options?: Pick<LoadSessionOptions, "throwIfMissing" | "digest" | "storage"> &
+	options?: Pick<LoadSessionOptions, "throwIfMissing" | "digest" | "storage" | "blobRefs"> &
 		Pick<VisitEntriesFromFileStreamOptions, "chunks">,
 ): Promise<SessionLoadResult> {
 	const entries: FileEntry[] = [];
@@ -1154,6 +1207,7 @@ export async function loadEntriesFromFileStream(
 		? { stored: new Bun.CryptoHasher(SNAPSHOT_DIGEST_ALGORITHM) }
 		: undefined;
 	let storedSeen = false;
+	const refs = options?.blobRefs ? new TranscriptBlobRefs() : undefined;
 	let titleSlot: SessionTitleUpdate | undefined;
 	try {
 		titleSlot = await visitEntriesFromFileStream(
@@ -1172,12 +1226,15 @@ export async function loadEntriesFromFileStream(
 					bytesConsumed += chunk.byteLength;
 					digests?.stored.update(chunk);
 				},
-				onChunk: digests
-					? chunk => {
-							if (!storedSeen) digests.display ??= new Bun.CryptoHasher(SNAPSHOT_DIGEST_ALGORITHM);
-							digests.display?.update(chunk);
-						}
-					: undefined,
+				onChunk:
+					digests || refs
+						? chunk => {
+								refs?.add(chunk);
+								if (!digests) return;
+								if (!storedSeen) digests.display ??= new Bun.CryptoHasher(SNAPSHOT_DIGEST_ALGORITHM);
+								digests.display?.update(chunk);
+							}
+						: undefined,
 				storage: options?.storage,
 			},
 		);
@@ -1200,6 +1257,7 @@ export async function loadEntriesFromFileStream(
 		sourceDigest,
 		sourceFingerprint,
 		invalidHeader: entries.length > 0 ? !isValidSessionHeader(entries[0]) : malformedRecords > 0,
+		blobRefs: refs?.end(),
 	};
 }
 /**
@@ -1374,16 +1432,17 @@ function loadSessionText(
 ): { loaded: SessionLoadResult; sourceSize: number } {
 	// Parse and count the stored bytes, with the title the storage keeps beside them. The digest is that of the
 	// display bytes, as `sessionContentDigest` reads them (a title can project a short stored transcript to a whole
-	// 256-byte slot); the fingerprint covers the stored bytes too, as `sessionSnapshotFingerprint` reads them.
+	// 256-byte slot); the fingerprint covers the stored bytes too, as `sessionSnapshotFingerprint` reads them. The
+	// blobs it names are read from the display bytes too, as `omp gc --backfill-refs` reads them.
 	const loaded = parseSessionContent(text, title);
+	const shown = title && (options?.digest || options?.blobRefs) ? overlayTitleSlotContent(text, title) : text;
 	if (options?.digest) {
 		const stored = new Bun.CryptoHasher(SNAPSHOT_DIGEST_ALGORITHM).update(text).digest("hex");
-		const display = title
-			? new Bun.CryptoHasher(SNAPSHOT_DIGEST_ALGORITHM).update(overlayTitleSlotContent(text, title)).digest("hex")
-			: stored;
+		const display = title ? new Bun.CryptoHasher(SNAPSHOT_DIGEST_ALGORITHM).update(shown).digest("hex") : stored;
 		loaded.sourceDigest = display;
 		loaded.sourceFingerprint = snapshotFingerprint(stored, display);
 	}
+	if (options?.blobRefs) loaded.blobRefs = textBlobRefs(shown);
 	return {
 		loaded: loaded.invalidHeader ? { ...loaded, entries: [] } : loaded,
 		sourceSize: loaded.sourceSize ?? 0,
@@ -1499,6 +1558,8 @@ export interface SessionFileVisit {
 	sourceSize: number | null;
 	/** Non-empty session data without a valid leading session header: nothing was visited. */
 	invalidHeader: boolean;
+	/** With {@link LoadSessionOptions.blobRefs}: the blobs the transcript names ({@link SessionLoadResult.blobRefs}). */
+	blobRefs?: Set<string>;
 }
 
 /**
@@ -1531,6 +1592,7 @@ export function visitLoadedSession(
 		malformedRecords: loaded.malformedRecords,
 		sourceSize: loaded.sourceSize ?? null,
 		invalidHeader: loaded.invalidHeader,
+		blobRefs: loaded.blobRefs,
 	};
 }
 
@@ -1541,7 +1603,8 @@ export function visitLoadedSession(
  * whole, as {@link loadSessionFile} reads it. Missing files and headers follow
  * {@link loadSessionFile}: a missing path visits nothing (or throws with
  * `throwIfMissing`), and a file whose first record is not a valid header
- * visits nothing. `visit` returning `false` stops the visit.
+ * visits nothing. `visit` returning `false` stops the visit. With `options.blobRefs`, the blobs the transcript names
+ * are read from the bytes the visit reads: all of them, unless the visit stopped.
  */
 export async function visitSessionFile(
 	filePath: string,
@@ -1587,6 +1650,7 @@ export async function visitSessionFile(
 	let sawEntry = false;
 	let invalidHeader = false;
 	let visitorError: { error: unknown } | undefined;
+	const refs = options.blobRefs ? new TranscriptBlobRefs() : undefined;
 	try {
 		const titleSlot = await visitEntriesFromFileStream(
 			filePath,
@@ -1614,6 +1678,8 @@ export async function visitSessionFile(
 				onStoredChunk: chunk => {
 					sourceSize += chunk.byteLength;
 				},
+				// The bytes with the title the storage keeps beside them laid over their head, as `transcriptByteChunks`.
+				onChunk: refs ? chunk => refs.add(chunk) : undefined,
 				chunks: options.refresh ? storage.readChunksRefreshing?.(filePath, "stored") : undefined,
 			},
 		);
@@ -1622,6 +1688,7 @@ export async function visitSessionFile(
 			malformedRecords,
 			sourceSize,
 			invalidHeader: invalidHeader || (!sawEntry && malformedRecords > 0),
+			blobRefs: refs?.end(),
 		};
 	} catch (caught) {
 		if (visitorError) throw visitorError.error;
@@ -2038,7 +2105,11 @@ async function restoreSnapcompactFrames(entries: readonly FileEntry[], blobStore
  * hash to their key, whichever of the two hands them over. With
  * `sessionPath` too, the session at that path then gets its reference rows
  * for every blob it names that the tier holds, so another session's delete
- * keeps them (a session written before the tier has none). Snapcompact frames
+ * keeps them (a session written before the tier has none): the blobs
+ * `values` and `collected` name, and every one of `refHashes` (what
+ * {@link TranscriptBlobRefs} finds in the transcript's bytes, as `omp gc
+ * --backfill-refs` reads them), so the open repairs the references the
+ * backfill writes. Snapcompact frames
  * are not in the tier; they are drawn again from their archive's text. Each
  * of `collected`'s blobs counts as one the references in `values` name.
  * Answers whether it wrote a blob to the local store.
@@ -2049,16 +2120,21 @@ async function restoreTierBlobs(
 	writeBack: boolean,
 	sessionPath?: string,
 	collected?: ReadonlyMap<string, string | undefined>,
+	refHashes?: ReadonlySet<string>,
 ): Promise<boolean> {
 	const tier = blobStore.tier;
 	if (!tier) return false;
 	const mimeTypes = new Map(collected);
 	addBlobRefNames(values, mimeTypes);
-	if (mimeTypes.size === 0) return false;
+	// The blobs only the shared rule names (a title's, a header field's, an upper-case or escaped spelling's): each
+	// is referenced where the tier holds it, as the backfill references it, and neither restored nor written back.
+	const referencedOnly = writeBack && sessionPath ? [...(refHashes ?? [])].filter(hash => !mimeTypes.has(hash)) : [];
+	if (mimeTypes.size === 0 && referencedOnly.length === 0) return false;
 	const named: string[] = [];
 	let restored = false;
 	try {
-		const held = await tier.sizes([...mimeTypes.keys()]);
+		const held = await tier.sizes([...mimeTypes.keys(), ...referencedOnly]);
+		for (const hash of referencedOnly) if (held.has(hash)) named.push(hash);
 		const missing: string[] = [];
 		const heldHere: string[] = [];
 		let writtenBack = 0;
@@ -2133,11 +2209,21 @@ export async function resolveBlobRefsInEntries(
 	sessionPath?: string,
 	options?: {
 		collected?: ReadonlyMap<string, string | undefined>;
+		/** What {@link TranscriptBlobRefs} finds in the transcript's bytes (see {@link restoreTierBlobs}). */
+		refHashes?: ReadonlySet<string>;
+		/** With `refHashes` and `sessionPath`: the storage, whose stored head under a title adds its blobs too ({@link addStoredHeadBlobRefs}). */
+		storage?: SessionStorage;
 		transcript?: readonly FileEntry[];
 	},
 ): Promise<void> {
 	const sessionEntries = entriesForBlobResolution(entries);
-	await restoreTierBlobs(sessionEntries, blobStore, true, sessionPath, options?.collected);
+	let refHashes = options?.refHashes;
+	if (refHashes && sessionPath && options?.storage) {
+		const all = new Set(refHashes);
+		await addStoredHeadBlobRefs(sessionPath, options.storage, all);
+		refHashes = all;
+	}
+	await restoreTierBlobs(sessionEntries, blobStore, true, sessionPath, options?.collected, refHashes);
 	await resolveBlobRefs(sessionEntries, blobStore);
 	await restoreSnapcompactFrames(options?.transcript ?? sessionEntries, blobStore);
 }

@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as fsp from "node:fs/promises";
 import * as path from "node:path";
-import { BlobStore } from "@oh-my-pi/pi-coding-agent/session/blob-store";
+import { BlobStore, blobRefHashes } from "@oh-my-pi/pi-coding-agent/session/blob-store";
 import { CURRENT_SESSION_VERSION, type SessionHeader } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { closeSessionIndex } from "@oh-my-pi/pi-coding-agent/session/session-index";
 import { findSessionFiles } from "@oh-my-pi/pi-coding-agent/session/session-listing";
@@ -138,9 +138,9 @@ async function tarHeaderDeclaring(name: string, size: number, linkTarget?: strin
 	return header;
 }
 
-/** Blob hashes `text` names. */
+/** Blob hashes `text` names, by the rule every reader takes. */
 function blobRefs(text: string): string[] {
-	return [...text.matchAll(/\bblob:sha256:([a-f0-9]{64})\b/g)].map(match => match[1]!);
+	return [...blobRefHashes(text)];
 }
 
 /** The blobs the transcripts in `archive` (its journal and artifact `.jsonl` members) name that it has no `blobs/` member for. */
@@ -379,6 +379,129 @@ describe("omp session pack/unpack of a long session", () => {
 		expect(packedBlobs.sort()).toEqual(hashes.sort());
 	});
 
+	it("packs both blobs of a chained pair of references, and one that touches a word character, wherever a chunk edge cuts them", async () => {
+		// The first reference's last hex digit is the `b` that starts the second one, so a scan that goes on after a
+		// whole match finds only the first. One pair straddles each of the first edges where the file's stream ends a
+		// chunk, each cut at another of its characters, and one more lies inside a chunk: the file is first written at
+		// its final size to read those edges.
+		const size = 6 * 1024 * 1024;
+		const source = path.join(root, "sessions", JOURNAL_NAME);
+		const chunkEdges = async (): Promise<number[]> => {
+			const edges: number[] = [];
+			let offset = 0;
+			for await (const chunk of Bun.file(source).stream()) {
+				offset += chunk.byteLength;
+				edges.push(offset);
+			}
+			return edges.slice(0, -1);
+		};
+		await Bun.write(source, "x".repeat(size));
+		const edges = await chunkEdges();
+		const pairLength = 2 * REF_PREFIX.length + 63 + 64;
+		const cuts = [1, 12, 63, 74, 75, 76, 77, 88, 139, pairLength - 1];
+		expect(edges.length).toBeGreaterThanOrEqual(cuts.length);
+		const refLinePrefix = '{"type":"custom","customType":"ref","data":"see ';
+		const fillerPrefix = '{"type":"custom","customType":"filler","data":"';
+		const named: string[] = [];
+		/** A stored blob whose hash ends in the `b` that can start the next reference. */
+		const headBlob = async (label: string): Promise<string> => {
+			let seed = 0;
+			while (!new Bun.SHA256().update(`${label} ${seed}`).digest("hex").endsWith("b")) seed++;
+			return storeBlob(Buffer.from(`${label} ${seed}`));
+		};
+		let journal = `${JSON.stringify(header(cwdA))}\n`;
+		for (const [index, cut] of cuts.entries()) {
+			const head = await headBlob(`head ${index}`);
+			const next = await storeBlob(Buffer.from(`next ${index}`));
+			const touching = await storeBlob(Buffer.from(`touching ${index}`));
+			named.push(head, next, touching);
+			const edge = edges[index] ?? 0;
+			const filler = edge - cut - refLinePrefix.length - journal.length - fillerPrefix.length - '"}\n'.length;
+			journal += `${fillerPrefix}${"x".repeat(filler)}"}\n${refLinePrefix}`;
+			// The premise: this pair starts `cut` characters before the edge.
+			expect(journal.length).toBe(edge - cut);
+			journal += `${REF_PREFIX}${head.slice(0, 63)}${REF_PREFIX}${next} and image${REF_PREFIX}${touching}_thumb"}\n`;
+		}
+		const [head, next] = [await headBlob("head uncut"), await storeBlob(Buffer.from("next uncut"))];
+		named.push(head, next);
+		journal += refLinePrefix;
+		const uncut = journal.length;
+		journal += `${REF_PREFIX}${head.slice(0, 63)}${REF_PREFIX}${next}"}\n`;
+		expect(edges.filter(edge => edge > uncut && edge < uncut + pairLength)).toEqual([]);
+		journal += `${fillerPrefix}${"x".repeat(size - journal.length - fillerPrefix.length - '"}\n'.length)}"}\n`;
+		expect(journal.length).toBe(size);
+		await Bun.write(source, journal);
+		// The case only proves something when the stream of the journal ends its chunks where it did before.
+		expect(await chunkEdges()).toEqual(edges);
+
+		const archive = path.join(root, "session.tar");
+		const packed = await packSession(source, archive);
+		expect(packed.missingBlobs).toEqual([]);
+		const members = await readArchiveEntries({ path: archive, format: "tar" });
+		const packedBlobs = [...members.keys()].filter(name => name.startsWith("blobs/")).map(name => name.slice(6));
+		expect(packedBlobs.sort()).toEqual(named.sort());
+	});
+
+	it("packs a blob a JSON escape spells wherever a chunk edge cuts the escape, and none a literal backslash only seems to name", async () => {
+		// A load reads a reference after JSON decoding. Each of these spells its `b` and its last two hex digits as `\u`
+		// escapes, and straddles one of the first edges where the file's stream ends a chunk, each cut at another of its
+		// characters; the file is first written at its final size to read those edges. Each line also holds a backslash,
+		// which the JSON escapes, before `u0062lob:sha256:`: that names no blob.
+		const size = 8 * 1024 * 1024;
+		const source = path.join(root, "sessions", JOURNAL_NAME);
+		const chunkEdges = async (): Promise<number[]> => {
+			const edges: number[] = [];
+			let offset = 0;
+			for await (const chunk of Bun.file(source).stream()) {
+				offset += chunk.byteLength;
+				edges.push(offset);
+			}
+			return edges.slice(0, -1);
+		};
+		await Bun.write(source, "x".repeat(size));
+		const edges = await chunkEdges();
+		const unicodeEscape = (char: string): string => `\\u${char.charCodeAt(0).toString(16).padStart(4, "0")}`;
+		const spelled = (hash: string): string =>
+			`${unicodeEscape("b")}lob:sha256:${hash.slice(0, 62)}${[...hash.slice(62)].map(unicodeEscape).join("")}`;
+		// Inside the escape of the `b` (1 to 5), right after it (6), in the digits (17), and inside each digit's escape.
+		const cuts = [1, 2, 3, 4, 5, 6, 17, 80, 82, 84, 86, 88, 90];
+		expect(edges.length).toBeGreaterThanOrEqual(cuts.length);
+		const refLinePrefix = '{"type":"custom","customType":"ref","data":"see ';
+		const fillerPrefix = '{"type":"custom","customType":"filler","data":"';
+		const literal = await storeBlob(Buffer.from("named only after a literal backslash"));
+		const named: string[] = [];
+		let journal = `${JSON.stringify(header(cwdA))}\n`;
+		for (const [index, cut] of cuts.entries()) {
+			const hash = await storeBlob(Buffer.from(`escaped ${index}`));
+			named.push(hash);
+			const edge = edges[index] ?? 0;
+			const filler = edge - cut - refLinePrefix.length - journal.length - fillerPrefix.length - '"}\n'.length;
+			journal += `${fillerPrefix}${"x".repeat(filler)}"}\n${refLinePrefix}`;
+			// The premise: this reference starts `cut` characters before the edge.
+			expect(journal.length).toBe(edge - cut);
+			journal += `${spelled(hash)} and \\\\u0062lob:sha256:${literal}"}\n`;
+		}
+		// The premise: a load reads each escaped reference, and a literal backslash before the other.
+		const read = journal
+			.split("\n")
+			.filter(line => line.startsWith(refLinePrefix))
+			.map(line => JSON.parse(line).data);
+		expect(read).toEqual(named.map(hash => `see ${REF_PREFIX}${hash} and \\u0062lob:sha256:${literal}`));
+		for (const hash of named) expect(journal).not.toContain(`${REF_PREFIX}${hash}`);
+		journal += `${fillerPrefix}${"x".repeat(size - journal.length - fillerPrefix.length - '"}\n'.length)}"}\n`;
+		expect(journal.length).toBe(size);
+		await Bun.write(source, journal);
+		// The case only proves something when the stream of the journal ends its chunks where it did before.
+		expect(await chunkEdges()).toEqual(edges);
+
+		const archive = path.join(root, "session.tar");
+		const packed = await packSession(source, archive);
+		expect(packed.missingBlobs).toEqual([]);
+		const members = await readArchiveEntries({ path: archive, format: "tar" });
+		const packedBlobs = [...members.keys()].filter(name => name.startsWith("blobs/")).map(name => name.slice(6));
+		expect(packedBlobs.sort()).toEqual(named.sort());
+	});
+
 	it("refuses an archive whose member headers total more than 2 GiB, before staging any member", async () => {
 		// Two members under the 2 GiB member limit in a sparse file: only their headers hold bytes.
 		const memberSize = Math.round(1.2 * 1024 ** 3);
@@ -522,6 +645,35 @@ describe("omp session pack/unpack of a long session", () => {
 		},
 		30_000,
 	);
+
+	// The rows above take `blobsMissingFrom` for the list of blobs an archive's transcripts name and lacks: it reads
+	// references as every reader does, the second of a chained pair and a JSON-escaped one included.
+	it("reports, as missing from an archive, the second blob of a chained pair and a JSON-escaped one it lacks", async () => {
+		const head = `${"0123456789abcdef".repeat(4).slice(0, 63)}b`;
+		const next = "f".repeat(64);
+		const escaped = "e".repeat(64);
+		const chained = `see ${REF_PREFIX}${head.slice(0, 63)}${REF_PREFIX}${next}`;
+		const line = JSON.stringify({ type: "custom", customType: "ref", data: chained, image: "@" }).replace(
+			"@",
+			`\\u0062lob:sha256:${escaped}`,
+		);
+		const journal = `${JSON.stringify(header(cwdA))}\n${line}\n`;
+		const manifest = { version: SESSION_ARCHIVE_VERSION, id: SESSION_ID, cwd: cwdA, omp: VERSION };
+		const archiveHolding = async (name: string, blobs: string[]): Promise<string> => {
+			const archive = path.join(root, name);
+			await writeArchive(archive, "tar", [
+				["manifest.json", `${JSON.stringify(manifest, null, 2)}\n`],
+				["session.jsonl", journal],
+				...blobs.map(hash => [`blobs/${hash}`, hash] as const),
+			]);
+			return archive;
+		};
+
+		const lacking = await blobsMissingFrom(await archiveHolding("lacking.tar", [head]));
+		expect(lacking.sort()).toEqual([escaped, next].sort());
+		// Control: an archive that holds all three lacks none.
+		expect(await blobsMissingFrom(await archiveHolding("whole.tar", [head, next, escaped]))).toEqual([]);
+	});
 
 	// Regressed: an archive replaced (renamed over) while it is unpacked lands a journal made of both
 	// archives' bytes, so the session on this machine holds turns that no session ever had.

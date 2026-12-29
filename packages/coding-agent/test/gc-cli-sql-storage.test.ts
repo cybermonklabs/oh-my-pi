@@ -206,7 +206,9 @@ describe("omp gc --blobs under session.storage: sql", () => {
 
 			const result = await runGcCommand({ flags: { agentDir: root, blobs: true, apply: true } });
 
-			expect(reads).toBe(2);
+			// The raced read, its retry, and the last read before deleting of each transcript the store records written
+			// since the sweep listed (the rewrite is one).
+			expect(reads).toBe(3);
 			expect(await Bun.file(referenced).exists()).toBe(true);
 			expect(await Bun.file(orphan).exists()).toBe(false);
 			expect(result.blobs).toMatchObject({ referenced: 1, deleted: 1, errors: [] });

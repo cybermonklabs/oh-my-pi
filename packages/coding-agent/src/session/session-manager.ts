@@ -66,7 +66,13 @@ import {
 import { artifactIdFromName } from "./artifact-filenames";
 import { ArtifactManager, type ArtifactManagerApi } from "./artifacts";
 import { RESERVED_AGENT_IDS } from "./artifacts-dir-entries";
-import { type BlobPutOptions, type BlobPutResult, BlobStore, lazyImageDataSync } from "./blob-store";
+import {
+	type BlobPutOptions,
+	type BlobPutResult,
+	BlobStore,
+	lazyImageDataSync,
+	TranscriptBlobRefs,
+} from "./blob-store";
 import {
 	coldEntryForPersistence,
 	convertColdEntries,
@@ -196,6 +202,7 @@ import {
 	SNAPSHOT_DIGEST_ALGORITHM,
 	snapshotFingerprint,
 	storedTranscriptChunks,
+	textBlobRefs,
 	visitEntriesFromChunksSync,
 	visitEntriesFromFile,
 	type VisitEntriesFromFileStreamOptions,
@@ -1872,6 +1879,12 @@ interface TranscriptTail {
 	/** The session's size as the read observed it. */
 	size: number;
 	history: SessionHistory;
+	/**
+	 * With the blob tier: the blobs the session names in its head's whole lines and its lines from the cut's on, read
+	 * as `omp gc --backfill-refs` reads the whole session ({@link TranscriptBlobRefs}); the history's read finds those
+	 * of the lines before the cut.
+	 */
+	blobRefs?: Set<string>;
 }
 
 /** How {@link SessionManager.forkFrom} turns each source entry into one of the fork's. */
@@ -1886,7 +1899,8 @@ interface TranscriptLoadOptions {
 	fork?: ForkEntryOptions;
 	/**
 	 * The transcript already read whole (a small file `probeSessionFile` loaded, right after it read the path by its
-	 * key): visited instead of reading it again.
+	 * key): visited instead of reading it again. Read with the blobs it names (`blobRefs`) when the store has a blob
+	 * tier, which the load's reference repair takes.
 	 */
 	preloaded?: SessionLoadResult;
 	/** Read the transcript afresh by its key, bringing the store's view of the path up to date from that read. */
@@ -8610,14 +8624,14 @@ export class SessionManager {
 			return undefined;
 		}
 		if (!head || head.header.version !== CURRENT_SESSION_VERSION) return undefined;
-		const { header, titleSlot } = head;
-		let tail = await retryRacedRead(() => this.#readTranscriptTail(filePath, header, titleSlot));
+		const read = head;
+		let tail = await retryRacedRead(() => this.#readTranscriptTail(filePath, read));
 		if (tail && failClosed && probed) {
 			// A path removed or unreadable since: the full load applies the missing-file rules.
 			const stored = await readSessionHead(filePath, storage, tail.size).catch(() => undefined);
 			if (!stored || stored.header.version !== CURRENT_SESSION_VERSION) return undefined;
 			if (!Bun.deepEquals(stored, probed, true)) {
-				tail = await retryRacedRead(() => this.#readTranscriptTail(filePath, stored.header, stored.titleSlot));
+				tail = await retryRacedRead(() => this.#readTranscriptTail(filePath, stored));
 			}
 		}
 		if (!tail) return undefined;
@@ -8640,13 +8654,11 @@ export class SessionManager {
 	 * describes ({@link patchesBeforeCut}). A line that starts with a byte-order mark is a malformed record of a window:
 	 * whether the full load of the whole session reads it depends on where it falls in that load's parse
 	 * ({@link MarkedRecords}), so the session is read whole. The history's reads of the entries before the cut take such
-	 * a record as the full load of the session, of the size read, takes it ({@link fullLoadMarkedRecords}).
+	 * a record as the full load of the session, of the size read, takes it ({@link fullLoadMarkedRecords}). With the
+	 * blob tier, the blobs `head`'s lines and the lines from the cut's on name ({@link TranscriptTail.blobRefs}).
 	 */
-	async #readTranscriptTail(
-		filePath: string,
-		header: SessionHeader,
-		titleSlot: SessionTitleUpdate | undefined,
-	): Promise<TranscriptTail | undefined> {
+	async #readTranscriptTail(filePath: string, head: SessionHead): Promise<TranscriptTail | undefined> {
+		const { header, titleSlot } = head;
 		let size = this.#storage.statSync(filePath).size;
 		for (
 			let window = SESSION_TAIL_FIRST_WINDOW_BYTES;
@@ -8655,9 +8667,14 @@ export class SessionManager {
 		) {
 			const records: FileEntry[] = [];
 			const offsets: number[] = [];
-			const read = await visitSessionSuffix(filePath, this.#storage, size - window, (entry, offset) => {
+			// What each record's line names, empty ones left out, while the cut is still unknown.
+			const lineRefs: Array<Set<string> | undefined> | undefined = this.#blobs.tier ? [] : undefined;
+			const read = await visitSessionSuffix(filePath, this.#storage, size - window, (entry, offset, line) => {
 				records.push(entry);
 				offsets.push(offset);
+				if (!lineRefs) return;
+				const named = textBlobRefs(line);
+				lineRefs.push(named.size > 0 ? named : undefined);
 			});
 			if (read.malformedRecords > 0) return undefined;
 			// The history reads the entries before the cut as the full load of the session, of the size read, would.
@@ -8667,6 +8684,10 @@ export class SessionManager {
 			if (cut !== "wider") {
 				if (cut.record.cutEntryId !== (records[cut.cutIndex] as SessionEntry).id) return undefined;
 				if (patchesBeforeCut(records, cut.cutIndex)) return undefined;
+				const blobRefs = lineRefs ? new Set(head.blobRefs) : undefined;
+				for (const named of lineRefs?.slice(cut.cutIndex) ?? []) {
+					for (const hash of named ?? []) blobRefs?.add(hash);
+				}
 				return {
 					header,
 					titleSlot,
@@ -8678,6 +8699,7 @@ export class SessionManager {
 						sha256: read.sha256,
 						header: historyProofHeader(header),
 					}),
+					blobRefs,
 				};
 			}
 			size = read.size;
@@ -8799,6 +8821,8 @@ export class SessionManager {
 		const entries: SessionEntry[] = [];
 		const ids = new Set<string>();
 		const named = this.#blobs.tier ? new Map<string, string | undefined>() : undefined;
+		// The blobs the bytes before the cut name, the head's included, read as `omp gc --backfill-refs` reads them.
+		const refs = this.#blobs.tier ? new TranscriptBlobRefs() : undefined;
 		const oversizedLines = new Set<string>();
 		const measureLines = history.cutOffset >= TRANSCRIPT_READ_CAP;
 		const unsanitized: SessionEntry[] = [];
@@ -8859,6 +8883,8 @@ export class SessionManager {
 				onStoredChunk: chunk => {
 					bytes += chunk.byteLength;
 				},
+				// The bytes with the title the storage keeps beside them laid over their head, as `transcriptByteChunks`.
+				onChunk: refs ? chunk => refs.add(chunk) : undefined,
 			},
 		);
 		if (marked > 0 && history.markedRecords === "streamed" && !fullLoadChunks) {
@@ -8887,7 +8913,12 @@ export class SessionManager {
 			entries.filter(entry => !isColdEntry(entry)),
 			this.#blobs,
 			file,
-			{ collected: named, transcript: [...entries, ...this.#entries] },
+			{
+				collected: named,
+				refHashes: refs?.end(),
+				storage: this.#storage,
+				transcript: [...entries, ...this.#entries],
+			},
 		);
 		return {
 			entries,
@@ -8997,16 +9028,21 @@ export class SessionManager {
 		});
 	}
 
-	/** Visit the transcript at `filePath`, or the copy of it `options.preloaded` already holds. */
+	/**
+	 * Visit the transcript at `filePath`, or the copy of it `options.preloaded` already holds. With `blobRefs`, the
+	 * visit reads the blobs the transcript names too ({@link SessionFileVisit.blobRefs}), as the preloaded read did.
+	 */
 	async #visitTranscript(
 		filePath: string,
 		options: TranscriptLoadOptions,
 		visit: (entry: FileEntry) => void | boolean,
+		blobRefs = false,
 	): Promise<SessionFileVisit> {
 		if (options.preloaded) return visitLoadedSession(options.preloaded, visit);
 		return visitSessionFile(filePath, this.#storage, visit, {
 			throwIfMissing: options.throwIfMissing,
 			refresh: options.refresh,
+			blobRefs,
 		});
 	}
 
@@ -9059,6 +9095,9 @@ export class SessionManager {
 		// The blobs every entry names, cold ones too, by hash with their MIME types (see the end of the pass); only
 		// the blob tier's pass reads them, so without a tier none are collected.
 		const named = this.#blobs.tier ? new Map<string, string | undefined>() : undefined;
+		// With the tier, the read finds the blobs the transcript names, as `omp gc --backfill-refs` reads them from its
+		// bytes, the head's included: the references the open repairs. A fork writes its own.
+		const readsRefs = this.#blobs.tier !== undefined && !fork;
 		const entries: SessionEntry[] = [];
 		const index = new SessionEntryIndex();
 		const intake: {
@@ -9155,9 +9194,15 @@ export class SessionManager {
 			if (tail) {
 				visit(tail.header);
 				for (const entry of tail.entries) visit(entry);
-				visited = { titleSlot: tail.titleSlot, malformedRecords: 0, sourceSize: tail.size, invalidHeader: false };
+				visited = {
+					titleSlot: tail.titleSlot,
+					malformedRecords: 0,
+					sourceSize: tail.size,
+					invalidHeader: false,
+					blobRefs: tail.blobRefs,
+				};
 			} else {
-				visited = await this.#visitTranscript(filePath, options, visit);
+				visited = await this.#visitTranscript(filePath, options, visit, readsRefs);
 			}
 			if (needsIndexCheck) {
 				intake.store?.close();
@@ -9197,7 +9242,12 @@ export class SessionManager {
 				entries.filter(entry => !isColdEntry(entry)),
 				this.#blobs,
 				fork ? undefined : filePath,
-				{ collected: named, transcript: entries },
+				{
+					collected: named,
+					refHashes: readsRefs && !visited.invalidHeader ? visited.blobRefs : undefined,
+					storage: this.#storage,
+					transcript: entries,
+				},
 			);
 			if (intake.store && !entries.some(isColdEntry)) {
 				intake.store.close();
@@ -14251,6 +14301,8 @@ export class SessionManager {
 						throwIfMissing: options?.throwIfMissing,
 						digest: options?.throwIfMissing,
 						tail: true,
+						// The load's reference repair (#streamTranscript) reads them from this read of a whole transcript.
+						blobRefs: storage.blobTier !== undefined,
 					});
 		const probedCwd = probed.header?.cwd;
 		const workspace = SessionManager.#openWorkspace(

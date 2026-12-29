@@ -1,10 +1,11 @@
 /**
  * The agent directory's maintenance lock (`<agentDir>/gc.lock`).
  *
- * `omp gc` holds it for a whole run, and anything else that moves a session
- * between the sessions tree and the archive takes it too — a resume that
- * restores an archived session must not land in the middle of the archive
- * phase, which moves the transcript and its artifact tree in two steps.
+ * `omp gc --apply` holds it for a whole run, and anything else that moves a
+ * session between the sessions tree and the archive takes it too — a resume
+ * that restores an archived session must not land in the middle of the
+ * archive phase, which moves the transcript and its artifact tree in two
+ * steps. A dry run writes nothing, so it takes no lock ({@link withoutGcLock}).
  *
  * The lock is an exclusively created file holding the owner's pid and start
  * time. A lock whose pid is gone, or whose start time is older than the write
@@ -250,4 +251,18 @@ export async function withGcLock<T>(
 	if (closeError) throw closeError;
 	if (unlinkError) throw unlinkError;
 	return result as T;
+}
+
+/**
+ * Run `fn` without taking `<agentDir>/gc.lock`, for a run that writes nothing (`omp gc` without `--apply`): it makes
+ * no lock file and no directory, and breaks no stale lock. It still refuses while a live process holds the lock, as
+ * {@link withGcLock} does, since that run moves what this one reads; a lock that changes while it is read counts as
+ * held. `fn` gets `""`: it holds no lock.
+ */
+export async function withoutGcLock<T>(agentDir: string, fn: (lockPath: string) => Promise<T>): Promise<T> {
+	const lockPath = path.join(agentDir, "gc.lock");
+	const snapshot = await readGcLockSnapshot(lockPath);
+	const held = snapshot ? !shouldBreakGcLock(snapshot) : (await statIfPresent(lockPath)) !== undefined;
+	if (held) throw new Error(`GC already running: ${lockPath}`);
+	return await fn("");
 }

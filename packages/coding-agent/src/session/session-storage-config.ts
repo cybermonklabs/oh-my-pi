@@ -21,9 +21,12 @@
  * storage: a misconfigured `sql` refuses to start rather than quietly writing
  * sessions somewhere else. With `openOnFirstUse` (`omp --no-session`) every
  * refusal but the last still comes at once; the database is opened, and can
- * refuse, only when something first uses the store.
+ * refuse, only when something first uses the store. With `readOnly` (`omp gc`
+ * without `--apply`) the store is opened to make nothing (see
+ * {@link ResolveSessionStorageInput.readOnly}).
  */
 
+import * as fs from "node:fs";
 import * as path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { logger, postmortem, toError } from "@oh-my-pi/pi-utils";
@@ -42,7 +45,15 @@ import {
 	storeUnavailable,
 } from "./session-storage";
 import { eexist, enoent, enotdir } from "./session-storage-errors";
-import { localBlob, SESSION_LEASE_HEARTBEAT_MS, SqlSessionStorage } from "./sql-session-storage";
+import {
+	localBlob,
+	SESSION_LEASE_HEARTBEAT_MS,
+	SqlSessionSchemaAbsentError,
+	SqlSessionSchemaIncompleteError,
+	SqlSessionStorage,
+	type SqlSessionStorageClient,
+} from "./sql-session-storage";
+import { openSqliteReadOnly } from "./sqlite-read-only";
 import { cfgSessionSqlDsnFile, cfgSessionStorage } from "./storage-settings";
 import { warnStorageUser } from "./storage-user-warnings";
 
@@ -223,7 +234,17 @@ function isSessionStorage(value: unknown): value is SessionStorage {
 	for (const method of ["store", "sizes", "read", "repair", "reference", "sweep"]) {
 		if (typeof Reflect.get(tier, method) !== "function") return false;
 	}
-	for (const method of ["referencesComplete", "markReferencesComplete", "backfillReferences", "referenced"]) {
+	for (const method of [
+		"referencesComplete",
+		"referencesMark",
+		"markReferencesComplete",
+		"writePosition",
+		"settleWrites",
+		"writtenSince",
+		"backfillReferences",
+		"referenced",
+		"heldBefore",
+	]) {
 		const capability = Reflect.get(tier, method);
 		if (capability !== undefined && typeof capability !== "function") return false;
 	}
@@ -279,6 +300,17 @@ export interface ResolveSessionStorageInput {
 	 * error, worded as the refusal at start-up.
 	 */
 	openOnFirstUse?: boolean;
+	/**
+	 * Open a `sql` store that makes no file, table or row (`omp gc` without `--apply`): every engine opens with
+	 * `createTable: false` and claims nothing, and a SQLite database file is read through
+	 * {@link openSqliteReadOnly}, which makes no file beside it either (no `-wal`, no `-shm`) and refuses when SQLite
+	 * could not read the database without making one. A database that holds no session store yet (no SQLite file,
+	 * or none of the store's tables) reads as a store that holds nothing: a private in-memory SQLite store of the
+	 * same shape stands in for it, so the caller reports what it would do and the database is left as it was. A
+	 * database that holds only part of the store's tables is refused, with what a dry run makes and what would add
+	 * the rest (the store's own refusal when `OMP_SESSION_SQL_CREATE_TABLE` turns table creation off).
+	 */
+	readOnly?: boolean;
 }
 
 /** Resolve the configured storage; see the module doc for precedence and refusals. */
@@ -286,6 +318,7 @@ export async function resolveSessionStorage({
 	settings,
 	env,
 	openOnFirstUse = false,
+	readOnly = false,
 }: ResolveSessionStorageInput): Promise<SessionStorage> {
 	const envKind = env[SESSION_STORAGE_ENV]?.trim();
 	// The configured value unvalidated: the handle would read a typo as the `file` default,
@@ -333,7 +366,12 @@ export async function resolveSessionStorage({
 
 	let client: SQL;
 	try {
-		client = new SQL(dsn, { max: SESSION_SQL_POOL_MAX, idleTimeout: SESSION_SQL_POOL_IDLE_TIMEOUT_SECONDS });
+		client = new SQL(dsn, {
+			max: SESSION_SQL_POOL_MAX,
+			idleTimeout: SESSION_SQL_POOL_IDLE_TIMEOUT_SECONDS,
+			// SQLite only: a read-only connection. A database file is read through openSqliteReadOnly instead.
+			...(readOnly ? { readonly: true } : {}),
+		});
 	} catch {
 		throw new SessionStorageConfigError(
 			`${source} names ${dsnFile}, but its contents are not a connection URL the database driver accepts`,
@@ -341,6 +379,7 @@ export async function resolveSessionStorage({
 	}
 	const createTableValue = env[SESSION_SQL_CREATE_TABLE_ENV]?.trim().toLowerCase();
 	const createTable = !(createTableValue === "0" || createTableValue === "false");
+	if (readOnly) return await openReadOnly(client, source, dsnFile, createTable);
 	// The CLI claims every session it writes, so a second live process moves off it.
 	const options = { client, claims: true, createTable };
 	// The client stays open: the next use tries the database again.
@@ -351,6 +390,44 @@ export async function resolveSessionStorage({
 		void client.end().catch(() => undefined);
 		throw openFailure(source, dsnFile, err);
 	}
+}
+
+/**
+ * {@link resolveSessionStorage} with `readOnly`: the store `client` names, opened to write nothing, or an empty
+ * stand-in for none there. `createTable` is how the store would open to write: unless that is off too, a database
+ * that lacks part of the store's schema is refused in a dry run's terms, since a user who never turned table creation
+ * off has nothing to do with the store's `createTable: false`.
+ */
+async function openReadOnly(
+	client: SQL,
+	source: string,
+	dsnFile: string,
+	createTable: boolean,
+): Promise<SessionStorage> {
+	const filename: unknown = client.options.adapter === "sqlite" ? client.options.filename : undefined;
+	const sqliteFile = typeof filename === "string" && filename !== "" && filename !== ":memory:" ? filename : undefined;
+	// `Bun.SQL` opens a SQLite file at its first statement, and is sent none for a file.
+	if (sqliteFile !== undefined) void client.end().catch(() => undefined);
+	if (sqliteFile === undefined || fs.existsSync(sqliteFile)) {
+		let reader: SqlSessionStorageClient = client;
+		try {
+			if (sqliteFile !== undefined) reader = openSqliteReadOnly(sqliteFile);
+			return await SqlSessionStorage.create({ client: reader, claims: false, createTable: false });
+		} catch (err) {
+			void reader.end?.().catch(() => undefined);
+			// None of the store's tables: the stand-in below reads as the store, holding nothing.
+			if (!(err instanceof SqlSessionSchemaAbsentError)) {
+				// No cause: the store's message names `createTable`, which this user never set.
+				if (createTable && err instanceof SqlSessionSchemaIncompleteError) {
+					throw new SessionStorageConfigError(
+						`${source} names ${dsnFile}, whose session database has no ${err.missing.join(" and no ")}. A dry run makes no table; \`omp gc --apply\`, or opening a session, adds what is missing.`,
+					);
+				}
+				throw openFailure(source, dsnFile, err);
+			}
+		}
+	}
+	return await SqlSessionStorage.create({ client: new SQL(":memory:", { max: 1 }), claims: false });
 }
 
 /**
