@@ -18,6 +18,10 @@ import {
 	registerFoldedCards,
 	REOPEN_IDS,
 } from "./resume-tail-fixture";
+import { readFromCutInThisFile } from "../helpers/read-from-cut";
+
+// These tests exercise opens that read a session from its newest compaction's cut, off in production (INFRA-9191).
+readFromCutInThisFile();
 
 // These readers expose header/runtime metadata, not answers derived from entry history.
 const METADATA: Record<string, true> = {

@@ -30,6 +30,10 @@ import {
 	toolResult,
 	user,
 } from "./resume-tail-fixture";
+import { readFromCutInThisFile } from "../helpers/read-from-cut";
+
+// These tests exercise opens that read a session from its newest compaction's cut, off in production (INFRA-9191).
+readFromCutInThisFile();
 
 const KiB = 1024;
 

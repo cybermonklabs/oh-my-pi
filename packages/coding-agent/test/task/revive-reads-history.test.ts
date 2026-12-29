@@ -10,6 +10,10 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import { localSession } from "../helpers/local-session";
 import { user } from "../session/resume-tail-fixture";
 import { openReviveEnv, type ReviveEnv, taskSpawn, WAKE_BODY } from "./revive-harness";
+import { readFromCutInThisFile } from "../helpers/read-from-cut";
+
+// These tests exercise opens that read a session from its newest compaction's cut, off in production (INFRA-9191).
+readFromCutInThisFile();
 
 function wake(id: string) {
 	return IrcBus.global().send({ from: MAIN_AGENT_ID, to: id, body: WAKE_BODY });

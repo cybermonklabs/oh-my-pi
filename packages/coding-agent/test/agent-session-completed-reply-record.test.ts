@@ -20,6 +20,10 @@ import { decodeReducerState, fullReadSessionReducer } from "@oh-my-pi/pi-coding-
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { isRecord, logger } from "@oh-my-pi/pi-utils";
 import { answer, FRESH_TEXT, useKeptTurnSessions } from "./helpers/kept-turn-session";
+import { readFromCutInThisFile } from "./helpers/read-from-cut";
+
+// These tests exercise opens that read a session from its newest compaction's cut, off in production (INFRA-9191).
+readFromCutInThisFile();
 
 /** The records the session file of `sessionManager` stores, each as its line holds it. */
 async function storedRecords(sessionManager: SessionManager): Promise<RawFileEntry[]> {

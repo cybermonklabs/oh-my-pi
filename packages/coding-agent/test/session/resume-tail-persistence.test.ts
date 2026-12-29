@@ -14,6 +14,10 @@ import {
 	user,
 	withoutResumeRecords,
 } from "./resume-tail-fixture";
+import { readFromCutInThisFile } from "../helpers/read-from-cut";
+
+// These tests exercise opens that read a session from its newest compaction's cut, off in production (INFRA-9191).
+readFromCutInThisFile();
 
 describe("message persistence after a partial resume", () => {
 	afterEach(() => vi.restoreAllMocks());
