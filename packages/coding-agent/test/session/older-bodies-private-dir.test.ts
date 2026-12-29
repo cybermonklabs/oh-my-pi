@@ -17,6 +17,7 @@ import * as path from "node:path";
 import { CURRENT_SESSION_VERSION, type SessionHeader } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import type { OlderBodiesProbeResult } from "../fixtures/older-bodies-private-dir-probe";
+import { createTestChildDir } from "../../../../scripts/test-env";
 
 /** Larger than any value an entry before the cut keeps in memory. */
 const BODY = "x".repeat(4096);
@@ -118,7 +119,7 @@ function refusedDirs(uid: number | undefined): OlderBodiesProbeResult {
 
 async function probe(scenario: string, tmp: string, file: string): Promise<OlderBodiesProbeResult> {
 	const child = Bun.spawn([process.execPath, probePath, scenario, tmp, file], {
-		cwd: path.join(import.meta.dir, "../../../.."),
+		cwd: createTestChildDir(),
 		env: { ...process.env, PI_CODING_AGENT_DIR: path.join(path.dirname(file), "agent") },
 		stdout: "pipe",
 		stderr: "pipe",

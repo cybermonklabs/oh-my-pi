@@ -42,6 +42,7 @@ import {
 	FOLDED_CARD_REDUCER,
 	FOLDED_CARD_TYPE,
 } from "./resume-record-reducers";
+import { createTestChildDir } from "../../../../scripts/test-env";
 
 const HOUR = 60 * 60 * 1000;
 const NOW = Date.now();
@@ -1025,7 +1026,7 @@ async function openProbe(
 			...(prepare ? ["--prepare", prepare.partial, prepare.compactionId] : []),
 		],
 		{
-			cwd: path.join(import.meta.dir, "../../../.."),
+			cwd: createTestChildDir(),
 			env: {
 				PATH: process.env.PATH ?? "",
 				HOME: home,

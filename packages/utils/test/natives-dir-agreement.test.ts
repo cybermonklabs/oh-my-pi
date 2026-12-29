@@ -182,6 +182,9 @@ console.log(JSON.stringify({ marker: process.env.NATIVES_DOTENV_PROBE, loaderFir
 		);
 		const env: Record<string, string | undefined> = { ...process.env, HOME: home, USERPROFILE: home };
 		for (const key of DIRECTORY_NAMES) delete env[key];
+		// As production, as a user's omp starts: a process marked as a test's reads no agent `.env`
+		// from a directory its environment does not name (src/env.ts).
+		delete env.PI_TEST_RUNTIME;
 		Object.assign(env, launch);
 		const child = Bun.spawn([process.execPath, script], { cwd: tempRoot, env, stdout: "pipe", stderr: "pipe" });
 		const [stdout, stderr, exitCode] = await Promise.all([

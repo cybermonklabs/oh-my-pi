@@ -1,7 +1,5 @@
 import { expect, test } from "bun:test";
-import * as path from "node:path";
-
-const repoRoot = path.resolve(import.meta.dir, "../../../..");
+import { createTestChildDir } from "../../../../scripts/test-env";
 
 // A fresh process: before the fix, the first stuck run held the realm's run slot until the process exited.
 const probe = `
@@ -95,7 +93,7 @@ await report("after", runInProcessTab(tab("after-nested"), { code: "5;", timeout
 
 async function runProbe(source: string): Promise<{ exitCode: number; stdout: string; stderr: string }> {
 	const proc = Bun.spawn([process.execPath, "--eval", source], {
-		cwd: repoRoot,
+		cwd: createTestChildDir(),
 		stdin: "ignore",
 		stdout: "pipe",
 		stderr: "pipe",

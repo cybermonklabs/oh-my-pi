@@ -52,6 +52,7 @@ import { activeModelUsage, readFromRecord, resumedReaderDifferences } from "./re
 // The open probe registers these reducers too: a record this process builds is one the probe's process starts from.
 import "./resume-record-reducers";
 import { tokenTotals } from "./resumed-readers";
+import { createTestChildDir } from "../../../../scripts/test-env";
 
 const NOW = Date.now();
 const HOUR = 60 * 60 * 1000;
@@ -593,7 +594,7 @@ async function openProbe(file: string, prepare?: ProbePreparation): Promise<unkn
 			...(prepare ? ["--prepare", prepare.partial, prepare.compactionId] : []),
 		],
 		{
-			cwd: path.join(import.meta.dir, "../../../.."),
+			cwd: createTestChildDir(),
 			env: {
 				PATH: process.env.PATH ?? "",
 				HOME: home,

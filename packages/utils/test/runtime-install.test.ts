@@ -12,7 +12,7 @@ import {
 	splitBareSpecifier,
 	writeRuntimeManifest,
 } from "../src/runtime-install";
-import { createProductionChildEnv } from "../../../scripts/test-env";
+import { createProductionChildEnv, createTestChildDir } from "../../../scripts/test-env";
 
 // Contract under test: runtime-installed packages (fastembed, Transformers.js
 // graphs) load inside compiled binaries through resolveRuntimeModule, which
@@ -416,7 +416,7 @@ describe("ensureRuntimeInstalled install lock", () => {
 				readyPath,
 			],
 			{
-				cwd: path.resolve(import.meta.dir, "../../.."),
+				cwd: createTestChildDir(),
 				env: createProductionChildEnv({ PATH: process.env.PATH }),
 				stdin: "ignore",
 				stdout: "ignore",

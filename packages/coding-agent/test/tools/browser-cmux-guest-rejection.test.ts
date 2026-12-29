@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
+import * as fs from "node:fs";
 import * as path from "node:path";
-
-const repoRoot = path.resolve(import.meta.dir, "../../../..");
+import { createTestChildDir } from "../../../../scripts/test-env";
 
 const probe = `
 import { CmuxTab } from "@oh-my-pi/pi-coding-agent/tools/browser/cmux/cmux-tab";
@@ -20,7 +20,7 @@ try {
 		code: \`
 			const { promise, reject } = Promise.withResolvers();
 			reject(new Error("boom"));
-			await Bun.file("package.json").text();
+			await Bun.file("guest-read.txt").text();
 			await promise.catch(() => undefined);
 		\`,
 		timeoutMs: 10_000,
@@ -35,8 +35,11 @@ try {
 `;
 
 test("cmux guest floating rejection fails the browser run without exiting the host", async () => {
+	// The guest reads a file by a path relative to the session's directory: the child's own.
+	const cwd = createTestChildDir();
+	fs.writeFileSync(path.join(cwd, "guest-read.txt"), "read by the guest\n");
 	const proc = Bun.spawn([process.execPath, "--eval", probe], {
-		cwd: repoRoot,
+		cwd,
 		stdin: "ignore",
 		stdout: "pipe",
 		stderr: "pipe",

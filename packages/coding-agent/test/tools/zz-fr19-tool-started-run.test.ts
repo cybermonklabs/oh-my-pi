@@ -5,9 +5,7 @@
  * for the turn of the run that waits for it, until its own budget ends.
  */
 import { expect, test } from "bun:test";
-import * as path from "node:path";
-
-const repoRoot = path.resolve(import.meta.dir, "../../../..");
+import { createTestChildDir } from "../../../../scripts/test-env";
 
 const probe = `
 import { type } from "@oh-my-pi/omptype";
@@ -55,7 +53,7 @@ await report("after", runInProcessTab(tab("after-nested"), { code: "5;", timeout
 
 test("an in-process run a session tool starts during a run does not wait for that run's turn", async () => {
 	const proc = Bun.spawn([process.execPath, "--eval", probe], {
-		cwd: repoRoot,
+		cwd: createTestChildDir(),
 		stdin: "ignore",
 		stdout: "pipe",
 		stderr: "pipe",

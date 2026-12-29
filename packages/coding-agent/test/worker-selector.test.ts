@@ -2,6 +2,9 @@ import * as path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import { isPidRunning } from "@oh-my-pi/pi-utils/procmgr";
 import { runCli } from "../src/cli";
+import { createTestChildDir } from "../../../scripts/test-env";
+
+const CLI_ENTRY = path.join(__dirname, "../src/cli.ts");
 
 // The worker-host re-entry seam dispatches any `__omp_worker_*` selector to
 // `runWorkerEntrypoint`. An unrecognized selector must fail loudly rather than
@@ -26,20 +29,19 @@ describe("worker selector dispatch", () => {
 		expect(stderr).toHaveBeenCalledWith("Error: unknown worker selector: __omp_worker_does_not_exist\n");
 	});
 	it("declares workerHostEntry in process entry before dispatching worker selector", async () => {
-		const repoRoot = path.resolve(__dirname, "../../..");
 		const proc = Bun.spawn({
 			cmd: [
 				process.execPath,
 				"-e",
 				`
-				import { workerHostEntry } from "./packages/utils/src/worker-host.ts";
-				await import("./packages/coding-agent/src/cli.ts");
+				import { workerHostEntry } from ${JSON.stringify(path.join(__dirname, "../../utils/src/worker-host.ts"))};
+				await import(${JSON.stringify(CLI_ENTRY)});
 				process.stdout.write("ENTRY=" + (workerHostEntry() ?? "null"));
 				process.exit(0);
 				`,
 				"__omp_worker_does_not_exist",
 			],
-			cwd: repoRoot,
+			cwd: createTestChildDir(),
 			env: { ...process.env, PI_COMPILED: "true" },
 			stdout: "pipe",
 			stderr: "ignore",
@@ -62,8 +64,8 @@ describe("worker selector dispatch", () => {
 
 	it("exits promptly when an IPC worker selector is launched without an IPC channel", async () => {
 		const proc = Bun.spawn({
-			cmd: [process.execPath, "packages/coding-agent/src/cli.ts", "__omp_worker_js_eval_process"],
-			cwd: path.resolve(__dirname, "../../.."),
+			cmd: [process.execPath, CLI_ENTRY, "__omp_worker_js_eval_process"],
+			cwd: createTestChildDir(),
 			stdin: "ignore",
 			stdout: "ignore",
 			stderr: "ignore",
@@ -76,15 +78,15 @@ describe("worker selector dispatch", () => {
 	});
 
 	it("reaps orphaned IPC worker when parent process terminates", async () => {
-		const repoRoot = path.resolve(__dirname, "../../..");
+		const childDir = createTestChildDir();
 		const parent = Bun.spawn({
 			cmd: [
 				process.execPath,
 				"-e",
 				`
 				const child = Bun.spawn({
-					cmd: [process.execPath, "packages/coding-agent/src/cli.ts", "__omp_worker_js_eval_process"],
-					cwd: ${JSON.stringify(repoRoot)},
+					cmd: [process.execPath, ${JSON.stringify(CLI_ENTRY)}, "__omp_worker_js_eval_process"],
+					cwd: ${JSON.stringify(childDir)},
 					ipc(msg) {},
 					serialization: "advanced",
 					windowsHide: true,
@@ -96,7 +98,7 @@ describe("worker selector dispatch", () => {
 				setTimeout(() => process.exit(0), 500);
 				`,
 			],
-			cwd: repoRoot,
+			cwd: childDir,
 			stdout: "pipe",
 		});
 
@@ -125,15 +127,15 @@ describe("worker selector dispatch", () => {
 	});
 
 	it("reaps orphaned IPC worker using fallback watchdog when native process handles are unavailable", async () => {
-		const repoRoot = path.resolve(__dirname, "../../..");
+		const childDir = createTestChildDir();
 		const parent = Bun.spawn({
 			cmd: [
 				process.execPath,
 				"-e",
 				`
 				const child = Bun.spawn({
-					cmd: [process.execPath, "packages/coding-agent/src/cli.ts", "__omp_worker_js_eval_process"],
-					cwd: ${JSON.stringify(repoRoot)},
+					cmd: [process.execPath, ${JSON.stringify(CLI_ENTRY)}, "__omp_worker_js_eval_process"],
+					cwd: ${JSON.stringify(childDir)},
 					env: { ...process.env, PI_TEST_NO_NATIVES: "1" },
 					ipc() {},
 					serialization: "advanced",
@@ -146,7 +148,7 @@ describe("worker selector dispatch", () => {
 				setTimeout(() => process.exit(0), 500);
 				`,
 			],
-			cwd: repoRoot,
+			cwd: childDir,
 			stdout: "pipe",
 		});
 
@@ -182,17 +184,16 @@ describe("worker selector dispatch", () => {
 	it.skipIf(process.platform === "win32")(
 		"does not treat PID 1 as an immediate orphan at boot in container environments",
 		async () => {
-			const repoRoot = path.resolve(__dirname, "../../..");
 			const childScript = `
 			Object.defineProperty(process, "ppid", { value: 1, configurable: true });
 			process.env.PI_TEST_NO_NATIVES = "1";
-			const { runCli } = await import("./packages/coding-agent/src/cli.ts");
+			const { runCli } = await import(${JSON.stringify(CLI_ENTRY)});
 			await runCli(["__omp_worker_js_eval_process"]);
 		`;
 
 			const child = Bun.spawn({
 				cmd: [process.execPath, "-e", childScript],
-				cwd: repoRoot,
+				cwd: createTestChildDir(),
 				ipc() {},
 				serialization: "advanced",
 				stdin: "ignore",

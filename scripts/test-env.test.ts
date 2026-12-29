@@ -5,6 +5,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import {
 	createProductionChildEnv,
+	createTestChildDir,
 	createTestPath,
 	isMachineEnvName,
 	type PathProbe,
@@ -22,12 +23,15 @@ function preloadedEval(script: string): string[] {
 	return [process.execPath, "--no-install", "--no-env-file", "--preload", PRELOAD, "--eval", script];
 }
 
-/** Runs `argv`, expects it to exit 0 with nothing on stderr, and parses what it printed as JSON. */
+/**
+ * Runs `argv` in `options.cwd`, or a directory of its own (this suite runs from the repository's
+ * root), expects it to exit 0 with nothing on stderr, and parses what it printed as JSON.
+ */
 async function probe<T>(
 	argv: string[],
 	options: { cwd?: string; env: Record<string, string | undefined> },
 ): Promise<T> {
-	const child = Bun.spawn(argv, { ...options, stdout: "pipe", stderr: "pipe" });
+	const child = Bun.spawn(argv, { cwd: createTestChildDir(), ...options, stdout: "pipe", stderr: "pipe" });
 	try {
 		const [stdout, stderr, exitCode] = await Promise.all([
 			new Response(child.stdout).text(),
@@ -169,7 +173,7 @@ async function probeOmpDirs(home: string, cwd: string): Promise<OmpDirsProbe> {
 		"  agentDb: openDb(dirs.getAgentDbPath()),",
 		"  mnemopiBanks: banks,",
 		"  costLog: costLog === undefined ? 'cost_log.db not under OMP_CONFIG_ROOT' : path.join(process.env.OMP_CONFIG_ROOT, costLog),",
-		`  productionLog: Bun.spawnSync([process.execPath, "--no-install", "--no-env-file", "--eval", ${JSON.stringify(logScript)}], { env: { ...process.env, PI_TEST_RUNTIME: undefined }, stdout: "pipe" }).stdout.toString(),`,
+		`  productionLog: Bun.spawnSync([process.execPath, "--no-install", "--no-env-file", "--eval", ${JSON.stringify(logScript)}], { cwd: ${JSON.stringify(cwd)}, env: { ...process.env, PI_TEST_RUNTIME: undefined }, stdout: "pipe" }).stdout.toString(),`,
 		"};",
 		"const triples = resolveDefaultTripleDb();",
 		"process.stdout.write(JSON.stringify({",
@@ -212,6 +216,7 @@ interface GitProbe {
  */
 async function probeGit(searchPath: string, home: string): Promise<GitProbe> {
 	const libc = process.platform === "darwin" ? "libSystem.B.dylib" : "libc.so.6";
+	const cwd = createTestChildDir();
 	const script = [
 		'import { spawnSync } from "node:child_process";',
 		'import { dlopen, FFIType, ptr } from "bun:ffi";',
@@ -221,15 +226,15 @@ async function probeGit(searchPath: string, home: string): Promise<GitProbe> {
 		"process.stdout.write(JSON.stringify({",
 		'  which: Bun.which("git"),',
 		"  versions: {",
-		'    defaultEnv: out(Bun.spawnSync(["git", "--version"], { stdout: "pipe", stderr: "pipe" })),',
-		`    homeEnv: out(Bun.spawnSync(["git", "--version"], { env: { ...process.env, HOME: ${JSON.stringify(home)} }, stdout: "pipe", stderr: "pipe" })),`,
-		'    nodeChild: out(spawnSync("git", ["--version"], { encoding: "utf8" })),',
+		`    defaultEnv: out(Bun.spawnSync(["git", "--version"], { cwd: ${JSON.stringify(cwd)}, stdout: "pipe", stderr: "pipe" })),`,
+		`    homeEnv: out(Bun.spawnSync(["git", "--version"], { cwd: ${JSON.stringify(cwd)}, env: { ...process.env, HOME: ${JSON.stringify(home)} }, stdout: "pipe", stderr: "pipe" })),`,
+		`    nodeChild: out(spawnSync("git", ["--version"], { cwd: ${JSON.stringify(cwd)}, encoding: "utf8" })),`,
 		"  },",
 		"  processPath: process.env.PATH,",
 		"  cPath: cPath === null ? null : String(cPath),",
 		"}));",
 	].join("\n");
-	return probe<GitProbe>(preloadedEval(script), { env: { ...process.env, PATH: searchPath } });
+	return probe<GitProbe>(preloadedEval(script), { cwd, env: { ...process.env, PATH: searchPath } });
 }
 
 /** A `git` in `dir` that records each call in `calls` and fails, as a wrapper that refuses a test's commit. */
@@ -334,12 +339,14 @@ async function probeToolConfig(home: string): Promise<ToolConfigProbe> {
 
 describe("test environment", () => {
 	it("lists every environment name the product source reads (test-env-names.json is current)", () => {
+		// The scripts' tests run from the repository root, so a child that names no `cwd` starts there.
 		const census = Bun.spawnSync([process.execPath, path.join(import.meta.dir, "test-env-census.ts")], {
+			cwd: createTestChildDir(),
 			stdout: "pipe",
 			stderr: "pipe",
 		});
 		expect({ exitCode: census.exitCode, stderr: census.stderr.toString() }).toEqual({ exitCode: 0, stderr: "" });
-	});
+	}, 60_000);
 
 	it("removes the machine's names and keeps what a process needs to run", () => {
 		for (const name of [
@@ -365,9 +372,9 @@ describe("test environment", () => {
 		// reads, and the only machine names left are the omp directories and git and jj
 		// configuration it set itself.
 		const ownNames = new Set<string>(TEST_ENV_NAMES);
-		const leaked = Object.keys(process.env).filter(isMachineEnvName);
+		const leaked = Object.keys(process.env).filter(name => isMachineEnvName(name));
 		expect(leaked.filter(name => !ownNames.has(name))).toEqual([]);
-		const child = Bun.spawnSync(["/usr/bin/env"], { stdout: "pipe" });
+		const child = Bun.spawnSync(["/usr/bin/env"], { cwd: createTestChildDir(), stdout: "pipe" });
 		const childNames = child.stdout
 			.toString()
 			.split("\n")
@@ -534,7 +541,7 @@ describe("test environment", () => {
 				});
 				const child = Bun.spawnSync(
 					["/bin/sh", "-c", "command -v git; command -v node; command -v bun; git --version; node; bun --version"],
-					{ env, stdout: "pipe", stderr: "pipe" },
+					{ cwd: createTestChildDir(), env, stdout: "pipe", stderr: "pipe" },
 				);
 
 				expect({ exitCode: child.exitCode, stderr: child.stderr.toString() }).toEqual({ exitCode: 0, stderr: "" });
@@ -552,7 +559,9 @@ describe("test environment", () => {
 					node: path.join(fs.realpathSync(tools), "node"),
 					bun: fs.realpathSync(process.execPath),
 					versions: [
-						Bun.spawnSync([realGit, "--version"], { stdout: "pipe" }).stdout.toString().trim(),
+						Bun.spawnSync([realGit, "--version"], { cwd: createTestChildDir(), stdout: "pipe" })
+							.stdout.toString()
+							.trim(),
 						"real-node",
 						Bun.version,
 					],
@@ -595,12 +604,16 @@ describe("test environment", () => {
 
 				const env = createProductionChildEnv({ PATH: searchPath });
 				const child = Bun.spawnSync(["/bin/sh", "-c", "command -v node; node"], {
+					cwd: createTestChildDir(),
 					env,
 					stdout: "pipe",
 					stderr: "pipe",
 				});
 				// The control: the same child with PATH as it was runs the shim, which fails in its home.
-				const control = Bun.spawnSync(["/bin/sh", "-c", "node"], { env: { ...env, PATH: searchPath } });
+				const control = Bun.spawnSync(["/bin/sh", "-c", "node"], {
+					cwd: createTestChildDir(),
+					env: { ...env, PATH: searchPath },
+				});
 
 				expect({ exitCode: child.exitCode, stderr: child.stderr.toString() }).toEqual({ exitCode: 0, stderr: "" });
 				const [node, output] = child.stdout.toString().trim().split("\n");
@@ -641,7 +654,7 @@ describe("test environment", () => {
 				].join("\n");
 
 				const result = await probe<{ started: string; bun: string | null }>(preloadedEval(script), {
-					cwd: REPO_ROOT,
+					cwd: createTestChildDir(),
 					env: { ...process.env, PATH: `${shims}${path.delimiter}${process.env.PATH}` },
 				});
 
@@ -716,6 +729,7 @@ describe("test environment", () => {
 	it("removes the production child's home when the process that made it exits", () => {
 		const script = `import { createProductionChildEnv } from ${JSON.stringify(path.join(import.meta.dir, "test-env.ts"))};\nprocess.stdout.write(createProductionChildEnv().HOME);`;
 		const child = Bun.spawnSync([process.execPath, "--no-install", "--no-env-file", "--eval", script], {
+			cwd: createTestChildDir(),
 			stdout: "pipe",
 			stderr: "pipe",
 		});
@@ -741,7 +755,9 @@ describe("test environment", () => {
 				const wrapperCalls = fs.existsSync(calls) ? fs.readFileSync(calls, "utf8").split("\n").filter(Boolean) : [];
 				expect({ wrapperCalls }).toEqual({ wrapperCalls: [] });
 				// The machine's own git answered each call: the version this process's git prints.
-				const version = Bun.spawnSync(["git", "--version"], { stdout: "pipe" }).stdout.toString().trim();
+				const version = Bun.spawnSync(["git", "--version"], { cwd: createTestChildDir(), stdout: "pipe" })
+					.stdout.toString()
+					.trim();
 				expect(version).toMatch(/^git version /);
 				expect(result.versions).toEqual({ defaultEnv: version, homeEnv: version, nodeChild: version });
 				// One directory of the child's own went first, holding the git it ran (and this Bun as
@@ -928,17 +944,17 @@ describe("test environment", () => {
 		const modes: { name: string; argv: string[]; file?: string; nodeEnv?: string }[] = [
 			{
 				name: "bun test, a test file",
-				argv: [process.execPath, "test", "--preload", PRELOAD, "./a.test.ts"],
+				argv: [process.execPath, "test", "--no-env-file", "--preload", PRELOAD, "./a.test.ts"],
 				file: "a.test.ts",
 			},
 			{
 				name: "bun test, a file not named as a test",
-				argv: [process.execPath, "test", "--preload", PRELOAD, "./fixture.ts"],
+				argv: [process.execPath, "test", "--no-env-file", "--preload", PRELOAD, "./fixture.ts"],
 				file: "fixture.ts",
 			},
 			{
 				name: "bun test under NODE_ENV=production",
-				argv: [process.execPath, "test", "--preload", PRELOAD, "./a.test.ts"],
+				argv: [process.execPath, "test", "--no-env-file", "--preload", PRELOAD, "./a.test.ts"],
 				file: "a.test.ts",
 				nodeEnv: "production",
 			},

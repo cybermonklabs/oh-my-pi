@@ -16,7 +16,6 @@
  * future refactor cannot quietly re-introduce the crash.
  */
 import { describe, expect, it } from "bun:test";
-import * as path from "node:path";
 import {
 	createMnemopiEmbedSubprocess,
 	MnemopiEmbedClient,
@@ -26,6 +25,7 @@ import type {
 	MnemopiEmbedWorkerInbound,
 	MnemopiEmbedWorkerOutbound,
 } from "@oh-my-pi/pi-coding-agent/mnemopi/embed-protocol";
+import { createTestChildDir } from "../../../scripts/test-env";
 
 describe("issue #3031 — mnemopi embeddings live in an isolated subprocess", () => {
 	it("ping/pongs through the spawned worker subprocess and tears it down cleanly", async () => {
@@ -33,11 +33,10 @@ describe("issue #3031 — mnemopi embeddings live in an isolated subprocess", ()
 		// `omp --smoke-test`. Run it in a child Bun process instead of this
 		// Bun-test worker: the test runner owns its own IPC channel and can
 		// starve nested Bun subprocess IPC on some Bun builds.
-		const repoRoot = path.resolve(import.meta.dir, "../../..");
 		const script =
 			'const { smokeTestMnemopiEmbedWorker } = await import("@oh-my-pi/pi-coding-agent/mnemopi/embed-client"); await smokeTestMnemopiEmbedWorker({ timeoutMs: 15000 });';
 		const proc = Bun.spawn([process.execPath, "-e", script], {
-			cwd: repoRoot,
+			cwd: createTestChildDir(),
 			stdout: "pipe",
 			stderr: "pipe",
 		});

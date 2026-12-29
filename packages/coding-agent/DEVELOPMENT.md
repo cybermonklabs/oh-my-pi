@@ -51,6 +51,25 @@ Scope fake timers to the deadline a test exercises, then restore real timers
 before real socket listeners are started. Bun's mocked clock can defer
 `server.listen` callbacks, leaving registry publication and teardown waiting.
 
+Bun loads no `.env` file by itself in the repository's root or a package's directory: the
+`bunfig.toml` there sets `[env] file = false`. Bun reads only the `bunfig.toml` of the directory it
+starts in, so in a directory without one (a package's `test` directory, say) it still loads that
+directory's `.env`; pass `--no-env-file` there, or name the file you want. A command that needs a
+`.env` names it, `bun --env-file=.env …`; omp from source still reads the project `.env` through
+its own loader, without `${...}` expansion, after it has chosen its profile and directories. To
+run omp from source in the repository's root with the settings of the root `.env`
+(`OMP_PROFILE`, `PI_CODING_AGENT_DIR`, `OMP_CONFIG_ROOT` and the like), name the file:
+`bun --env-file=.env packages/coding-agent/src/cli.ts`. Start every test launch with
+`--no-env-file` (`bun test --no-env-file …`): it keeps the `.env` of a directory without our
+`bunfig.toml` out of the run, and `scripts/test-child-dir.test.ts` fails on a launch that lacks
+it in a manifest, a workflow, a Sami Checks script, a runner or a test source. A `bun test`
+started in such a directory also runs without the repository's preload, `scripts/test-preload.ts`,
+which marks the test and every child it starts as a test's: start it in the repository's root or a
+package's directory, or name the preload,
+`bun test --no-env-file --preload <repository>/scripts/test-preload.ts …`. A test's child
+marked as a test's reads no project `.env` inside the checkout; one that tests omp's reading of a
+project `.env` starts in a project of its own.
+
 Tests that call `setAgentDir()` must snapshot and restore `PI_CODING_AGENT_DIR`,
 `OMP_PROFILE`, and `PI_PROFILE` for each test, then call
 `__resetDirsFromEnvForTests()` after restoration. Home-directory discovery fixtures

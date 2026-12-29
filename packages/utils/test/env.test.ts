@@ -35,11 +35,14 @@ const DIR_RESOLUTION_ENV_RESET = {
 
 const runtimeProbePath = path.join(import.meta.dir, "fixtures", "test-runtime-probe.ts");
 
+// The probes' homes hold Bun's install cache, some 30 entries each, and a test makes up to a dozen
+// of them: on a loaded disk, removing them took 8 to 10 seconds (measured), past Bun's 5-second
+// default for a hook. The limit is that of the slowest tests here.
 afterEach(() => {
 	for (const dir of tempDirs.splice(0)) {
 		fs.rmSync(dir, { force: true, recursive: true });
 	}
-});
+}, 30_000);
 
 function writeTempEnv(content: string): string {
 	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-utils-env-"));
@@ -383,6 +386,220 @@ describe("isBunTestRuntime", () => {
 			),
 		).toBe(true);
 	});
+});
+
+// A process marked as a test's (`PI_TEST_RUNTIME`) reads the agent directory's `.env` only where an
+// environment name chose that directory: the test environment names its own (`OMP_CONFIG_ROOT`),
+// and the default under the home is the developer's (a Worker given only the marker names none).
+describe("the agent directory's .env in a test process", () => {
+	// `late` is set in the probe after the directory resolver started, before env.ts loads.
+	async function readAgentValue(
+		env: Record<string, string | undefined>,
+		late: Record<string, string> = {},
+	): Promise<string | null> {
+		const home = await fs.promises.mkdtemp(path.join(os.tmpdir(), "pi-utils-agent-env-"));
+		tempDirs.push(home);
+		for (const [dir, value] of [
+			[path.join(home, ".omp", "agent"), "default-agent"],
+			[path.join(home, "named-agent"), "named-agent"],
+			[path.join(home, "config-root", "agent"), "config-root-agent"],
+			[path.join(home, "config-root", "profiles", "work", "agent"), "config-root-profile-agent"],
+			[path.join(home, ".omp", "profiles", "work", "agent"), "profile-agent"],
+		] as const) {
+			await Bun.write(path.join(dir, ".env"), `AGENT_DOTENV_PROBE=${value}\n`);
+		}
+		fs.mkdirSync(path.join(home, "project"));
+		const envModulePath = path.join(import.meta.dir, "..", "src", "env.ts");
+		const dirsModulePath = path.join(import.meta.dir, "..", "src", "dirs.ts");
+		const lateValues = Object.fromEntries(
+			Object.entries(late).map(([name, value]) => [name, value.replace("<home>", home)]),
+		);
+		const script = [
+			`await import(${JSON.stringify(dirsModulePath)});`,
+			`Object.assign(process.env, ${JSON.stringify(lateValues)});`,
+			`await import(${JSON.stringify(envModulePath)});`,
+			"process.stdout.write(JSON.stringify(Bun.env.AGENT_DOTENV_PROBE ?? null));",
+		].join("\n");
+		const proc = Bun.spawn([process.execPath, "--no-install", "--no-env-file", "--eval", script], {
+			cwd: path.join(home, "project"),
+			env: {
+				...process.env,
+				HOME: home,
+				USERPROFILE: home,
+				...DIR_RESOLUTION_ENV_RESET,
+				PI_CODING_AGENT_DIR: undefined,
+				PI_TEST_RUNTIME: undefined,
+				AGENT_DOTENV_PROBE: undefined,
+				...Object.fromEntries(Object.entries(env).map(([name, value]) => [name, value?.replace("<home>", home)])),
+			},
+			stdout: "pipe",
+			stderr: "pipe",
+		});
+		const [stdout, stderr, exitCode] = await Promise.all([
+			new Response(proc.stdout).text(),
+			new Response(proc.stderr).text(),
+			proc.exited,
+		]);
+		expect(exitCode, stderr).toBe(0);
+		return JSON.parse(stdout);
+	}
+
+	it.skipIf(process.platform === "win32")(
+		"reads a named agent directory's, and not the developer's under the home",
+		async () => {
+			expect({
+				// The control: a process that is no test's reads the default under the home.
+				production: await readAgentValue({}),
+				markerOnly: await readAgentValue({ PI_TEST_RUNTIME: "1" }),
+				namedAgentDir: await readAgentValue({ PI_TEST_RUNTIME: "1", PI_CODING_AGENT_DIR: "<home>/named-agent" }),
+				namedConfigRoot: await readAgentValue({ PI_TEST_RUNTIME: "1", OMP_CONFIG_ROOT: "<home>/config-root" }),
+				// A profile under the named config root resolves there, not under the home.
+				namedConfigRootProfile: await readAgentValue({
+					PI_TEST_RUNTIME: "1",
+					OMP_CONFIG_ROOT: "<home>/config-root",
+					OMP_PROFILE: "work",
+				}),
+				// Set after the resolver started, the root names a directory it does not use: the
+				// directory in effect is still the home's.
+				lateConfigRoot: await readAgentValue({ PI_TEST_RUNTIME: "1" }, { OMP_CONFIG_ROOT: "<home>/config-root" }),
+				// Set after the resolver started to the very root, or directory, it resolved: the value
+				// equals the directory in effect, but no name chose it; it is still the developer's default.
+				lateDefaultConfigRoot: await readAgentValue({ PI_TEST_RUNTIME: "1" }, { OMP_CONFIG_ROOT: "<home>/.omp" }),
+				lateDefaultAgentDir: await readAgentValue(
+					{ PI_TEST_RUNTIME: "1" },
+					{ PI_CODING_AGENT_DIR: "<home>/.omp/agent" },
+				),
+				// The control: a named profile's agent directory is this one under the home.
+				profile: await readAgentValue({ OMP_PROFILE: "work" }),
+				// A named profile ignores PI_CODING_AGENT_DIR: the directory in effect is the home's.
+				namedAgentDirUnderProfile: await readAgentValue({
+					PI_TEST_RUNTIME: "1",
+					PI_CODING_AGENT_DIR: "<home>/named-agent",
+					OMP_PROFILE: "work",
+				}),
+				// The profile's own directory, as a parent's setProfile passes it on, is still the home's.
+				profileDirPassedOn: await readAgentValue({
+					PI_TEST_RUNTIME: "1",
+					PI_CODING_AGENT_DIR: "<home>/.omp/profiles/work/agent",
+					OMP_PROFILE: "work",
+				}),
+				// The default profile chosen over PI_PROFILE ignores that profile's directory: the home's default is in effect.
+				profileDirBypassed: await readAgentValue({
+					PI_TEST_RUNTIME: "1",
+					PI_CODING_AGENT_DIR: "<home>/.omp/profiles/work/agent",
+					OMP_PROFILE: "default",
+					PI_PROFILE: "work",
+				}),
+			}).toEqual({
+				production: "default-agent",
+				markerOnly: null,
+				namedAgentDir: "named-agent",
+				namedConfigRoot: "config-root-agent",
+				namedConfigRootProfile: "config-root-profile-agent",
+				lateConfigRoot: null,
+				lateDefaultConfigRoot: null,
+				lateDefaultAgentDir: null,
+				profile: "profile-agent",
+				namedAgentDirUnderProfile: null,
+				profileDirPassedOn: null,
+				profileDirBypassed: null,
+			});
+		},
+		30_000,
+	);
+});
+
+// A child that takes the test's directory starts in the repository's root or a package, whose
+// `.env` is the developer's. A marked process reads no project `.env` inside the checkout it runs
+// from, reached through a symbolic link or not; one in a project of its own, and an unmarked one
+// anywhere, read theirs.
+describe("a project's .env in a test's child", () => {
+	const checkout = fs.realpathSync(path.join(import.meta.dir, "..", "..", ".."));
+
+	/** A new directory outside the checkout: in the temporary directory, or beside the checkout where that one is inside it. */
+	function dirOutsideCheckout(prefix: string): string {
+		for (const base of [os.tmpdir(), path.dirname(checkout)]) {
+			const relative = path.relative(checkout, fs.realpathSync(base));
+			if (relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) {
+				const dir = fs.mkdtempSync(path.join(base, prefix));
+				tempDirs.push(dir);
+				return dir;
+			}
+		}
+		throw new Error(`no temporary directory outside ${checkout}`);
+	}
+
+	// `projectDir` is given to the directory resolver (`setProjectDir`) before env.ts loads, as omp's
+	// `--cwd` does, in the spelling it has.
+	async function readProjectValue(
+		cwd: string,
+		env: Record<string, string | undefined>,
+		projectDir?: string,
+	): Promise<string | null> {
+		const home = dirOutsideCheckout("pi-utils-project-env-home-");
+		const envModulePath = path.join(import.meta.dir, "..", "src", "env.ts");
+		const dirsModulePath = path.join(import.meta.dir, "..", "src", "dirs.ts");
+		const script = [
+			projectDir === undefined
+				? ""
+				: `(await import(${JSON.stringify(dirsModulePath)})).setProjectDir(${JSON.stringify(projectDir)});`,
+			`await import(${JSON.stringify(envModulePath)});`,
+			"process.stdout.write(JSON.stringify(Bun.env.PROJECT_DOTENV_PROBE ?? null));",
+		].join("\n");
+		const proc = Bun.spawn([process.execPath, "--no-install", "--no-env-file", "--eval", script], {
+			cwd,
+			env: {
+				...process.env,
+				HOME: home,
+				USERPROFILE: home,
+				...DIR_RESOLUTION_ENV_RESET,
+				PI_CODING_AGENT_DIR: undefined,
+				PI_TEST_RUNTIME: undefined,
+				PROJECT_DOTENV_PROBE: undefined,
+				...env,
+			},
+			stdout: "pipe",
+			stderr: "pipe",
+		});
+		const [stdout, stderr, exitCode] = await Promise.all([
+			new Response(proc.stdout).text(),
+			new Response(proc.stderr).text(),
+			proc.exited,
+		]);
+		expect(exitCode, stderr).toBe(0);
+		return JSON.parse(stdout);
+	}
+
+	it("is not read inside the checkout by a marked process", async () => {
+		// Inside the checkout, in a directory git ignores (`*.tmp`).
+		const insideCheckout = path.join(import.meta.dir, `project-env-${crypto.randomUUID()}.tmp`);
+		fs.mkdirSync(insideCheckout);
+		tempDirs.push(insideCheckout);
+		fs.writeFileSync(path.join(insideCheckout, ".env"), "PROJECT_DOTENV_PROBE=inside-checkout\n");
+		const outside = dirOutsideCheckout("pi-utils-own-project-");
+		const ownProject = path.join(outside, "project");
+		fs.mkdirSync(ownProject);
+		fs.writeFileSync(path.join(ownProject, ".env"), "PROJECT_DOTENV_PROBE=own-project\n");
+		// Outside the checkout, a link to the directory inside it.
+		const link = path.join(outside, "link-into-checkout");
+		fs.symlinkSync(insideCheckout, link, process.platform === "win32" ? "junction" : "dir");
+
+		expect({
+			markedInsideCheckout: await readProjectValue(insideCheckout, { PI_TEST_RUNTIME: "1" }),
+			markedThroughLink: await readProjectValue(ownProject, { PI_TEST_RUNTIME: "1" }, link),
+			// The controls: an unmarked process reads it, through the link too, and a marked one
+			// reads a project of its own.
+			productionInsideCheckout: await readProjectValue(insideCheckout, {}),
+			productionThroughLink: await readProjectValue(ownProject, {}, link),
+			markedOwnProject: await readProjectValue(ownProject, { PI_TEST_RUNTIME: "1" }),
+		}).toEqual({
+			markedInsideCheckout: null,
+			markedThroughLink: null,
+			productionInsideCheckout: "inside-checkout",
+			productionThroughLink: "inside-checkout",
+			markedOwnProject: "own-project",
+		});
+	}, 30_000);
 });
 
 /**

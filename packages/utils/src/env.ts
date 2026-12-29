@@ -7,8 +7,8 @@ import {
 	NATIVES_DIR_HANDOFF_ENV_KEY,
 	startedWithNativesDirHandoff,
 } from "@oh-my-pi/pi-natives/natives-dir";
-import { getAgentDir, getConfigRootDir, getProjectDir, refreshDirsFromEnv } from "./dirs";
-import { isBunTestRuntime } from "./test-runtime";
+import { getAgentDir, getConfigRootDir, getProjectDir, isAgentDirNamed, refreshDirsFromEnv } from "./dirs";
+import { isBunTestRunnerThread, isBunTestRuntime } from "./test-runtime";
 
 export * from "./test-runtime";
 export * from "./worker-host";
@@ -142,13 +142,17 @@ const launchEnvValues = readLaunchEnv();
 const projectEnvNamesLoadedByOmp = new Set<string>();
 
 /**
- * Whether the test preload (`scripts/test-preload.ts`) ran in this process. It puts
+ * Whether the test preload (`scripts/test-preload.ts`) ran in this process. Every thread of the
+ * process Bun's test runner runs answers yes ({@link isBunTestRunnerThread}): the repository's
+ * bunfig.toml files preload it there, a `bun test` started with the marker already in its
+ * environment and each process of a `bun test --parallel` included. Elsewhere the preload put
  * `PI_TEST_RUNTIME=1` in the process's environment, which each thread's copy holds, and the
- * environment the process was started with lacks it. That holds in every thread of a direct
- * `bun test`, whatever its entry or `NODE_ENV`. A child a test starts was started with the mark,
- * so it reads its launch environment as any process does.
+ * environment the process was started with lacks it (a program that names the preload itself). A
+ * child a test starts, such as an omp CLI, was started with the mark and runs no preload, so it
+ * reads its launch environment as any process does.
  */
-const testPreloadRanHere = Bun.env.PI_TEST_RUNTIME === "1" && launchEnvValues?.get("PI_TEST_RUNTIME") !== "1";
+const testPreloadRanHere =
+	isBunTestRunnerThread() || (Bun.env.PI_TEST_RUNTIME === "1" && launchEnvValues?.get("PI_TEST_RUNTIME") !== "1");
 
 /**
  * `PI_NATIVES_DIR` as omp was started with it, before omp applied its own `.env` files
@@ -346,15 +350,61 @@ export function parseEnvFile(filePath: string): Record<string, string> {
 	return result;
 }
 
+/**
+ * The repository checkout this module runs from source in (the root above `packages/utils/src`),
+ * or undefined where it does not sit there: an installed package or a compiled binary.
+ */
+function sourceCheckoutRoot(): string | undefined {
+	const utilsDir = path.dirname(import.meta.dir);
+	const packagesDir = path.dirname(utilsDir);
+	const isSourceLayout =
+		path.basename(import.meta.dir) === "src" &&
+		path.basename(utilsDir) === "utils" &&
+		path.basename(packagesDir) === "packages";
+	return isSourceLayout ? path.dirname(packagesDir) : undefined;
+}
+
+/** `dir` as the file system names it, every symbolic link resolved, or as given where it cannot be. */
+function canonicalPath(dir: string): string {
+	try {
+		return fs.realpathSync.native(dir);
+	} catch {
+		return path.resolve(dir);
+	}
+}
+
+/** Whether `dir` is `root` or a directory below it, by where each is on disk: a symbolic link into `root` is inside it. */
+function isSameOrInside(dir: string, root: string): boolean {
+	const relative = path.relative(canonicalPath(root), canonicalPath(dir));
+	return relative === "" || (relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative));
+}
+
 // Eagerly parse the user's $HOME/.env, the config root's .env, the agent dir's .env and the
-// current project's .env (from cwd). A test process reads neither of the first two: they are
-// the developer's own (an auth broker and its token, provider keys, a telemetry collector) and
-// would refill every name the test preload removed. Its agent dir and project are its own.
-const readsHomeDotenv = !isBunTestRuntime();
+// current project's .env (from cwd). A test realm (a process marked as a test's, or any thread of
+// the process Bun's test runner runs, `isBunTestRunnerThread`) reads neither of the first two:
+// they are the developer's own (an auth broker and its token, provider keys, a telemetry
+// collector). It reads the agent dir's only where a name chose that directory when the directory
+// resolver started (`isAgentDirNamed`), as the test environment does for its own:
+// `PI_CODING_AGENT_DIR` in the default profile, or the config root `OMP_CONFIG_ROOT` names. A name
+// set after the resolver started, or one whose value only equals the directory in effect, chose
+// nothing: the default under the home is the developer's, whatever the realm's marker says (a
+// Worker started with `env: { PI_TEST_RUNTIME: "1" }` has nothing else). The process Bun's test
+// runner runs reads no project `.env` either, nor does any thread of it: its cwd is where
+// `bun test` started, which at the repository's root holds the developer's own `.env`. A marked
+// process reads no project `.env` inside the checkout it runs from, a symbolic link into it
+// included: a child that takes the test's directory, the root or a package, would read the
+// developer's. A child a test starts in a project of its own, outside the checkout, reads that
+// project's `.env` as a user's omp does, and so does an unmarked child anywhere.
+const inTestRealm = isBunTestRuntime() || isBunTestRunnerThread();
+const readsHomeDotenv = !inTestRealm;
 const homeEnv = readsHomeDotenv ? parseEnvFile(path.join(os.homedir(), ".env")) : {};
 const piEnv = readsHomeDotenv ? parseEnvFile(path.join(getConfigRootDir(), ".env")) : {};
-const agentEnv = parseEnvFile(path.join(getAgentDir(), ".env"));
-const projectEnv = parseEnvFile(path.join(getProjectDir(), ".env"));
+const readsAgentDotenv = !inTestRealm || isAgentDirNamed();
+const agentEnv = readsAgentDotenv ? parseEnvFile(path.join(getAgentDir(), ".env")) : {};
+const checkoutRoot = sourceCheckoutRoot();
+const projectInCheckout = checkoutRoot !== undefined && isSameOrInside(getProjectDir(), checkoutRoot);
+const readsProjectDotenv = !isBunTestRunnerThread() && !(isBunTestRuntime() && projectInCheckout);
+const projectEnv = readsProjectDotenv ? parseEnvFile(path.join(getProjectDir(), ".env")) : {};
 
 for (const key of Object.keys(Bun.env)) {
 	const value = Bun.env[key];

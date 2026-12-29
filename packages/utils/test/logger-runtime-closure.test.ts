@@ -3,6 +3,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { LoggerCacheSnapshot } from "./fixtures/logger-cache-snapshot";
+import { createTestChildDir } from "../../../scripts/test-env";
 
 const fixtureDir = path.join(import.meta.dir, "fixtures");
 const probePath = path.join(fixtureDir, "logger-cache-probe.ts");
@@ -25,7 +26,7 @@ async function runProbe(scenario: "import" | "console" | "file"): Promise<Logger
 	const logsDir = path.join(root, "logs");
 	await fs.mkdir(logsDir);
 	const proc = Bun.spawn([process.execPath, probePath, scenario, outputPath, logsDir], {
-		cwd: path.resolve(import.meta.dir, "../../.."),
+		cwd: createTestChildDir(),
 		env: { ...process.env, TZ: "Etc/GMT+5" },
 		stdout: "ignore",
 		stderr: "pipe",
@@ -39,7 +40,7 @@ async function runPositiveControl(): Promise<LoggerCacheSnapshot> {
 	const root = await makeRoot("omp-logger-cache-control-");
 	const outputPath = path.join(root, "result.json");
 	const proc = Bun.spawn([process.execPath, positiveControlPath, outputPath], {
-		cwd: path.resolve(import.meta.dir, "../../.."),
+		cwd: createTestChildDir(),
 		stdout: "pipe",
 		stderr: "pipe",
 	});

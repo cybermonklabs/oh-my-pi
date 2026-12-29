@@ -20,6 +20,7 @@ import { type BenchModelRegistry, resolveBenchTargets } from "@oh-my-pi/pi-codin
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { getModelDbPath, TempDir } from "@oh-my-pi/pi-utils";
 import { endpoint as responsesEndpoint } from "../../ai/test/fixtures/openai-responses-server";
+import { createTestChildDir } from "../../../scripts/test-env";
 
 function fakeModel(provider: string, id: string): Model<Api> {
 	return buildModel({
@@ -272,7 +273,7 @@ describe("default bench runtime", () => {
 				cacheDbPath,
 			);
 			const script = `
-				import { createDefaultBenchRuntime, resolveBenchTargets } from "./packages/coding-agent/src/cli/bench-runtime.ts";
+				import { createDefaultBenchRuntime, resolveBenchTargets } from ${JSON.stringify(path.join(import.meta.dir, "../src/cli/bench-runtime.ts"))};
 				const runtime = await createDefaultBenchRuntime();
 				try {
 				const [target] = await resolveBenchTargets(
@@ -287,7 +288,7 @@ describe("default bench runtime", () => {
 				}
 			`;
 			const child = Bun.spawn([process.execPath, "-e", script], {
-				cwd: path.resolve(import.meta.dir, "../../.."),
+				cwd: createTestChildDir(),
 				env: {
 					...process.env,
 					NO_COLOR: "1",

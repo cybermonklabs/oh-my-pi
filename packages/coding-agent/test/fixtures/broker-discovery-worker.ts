@@ -1,7 +1,7 @@
 /**
  * Started as a Worker by broker-test-children.ts. A Worker has a JavaScript realm of its own,
- * which the test preload's changes to the test's realm never reach. It starts the discovery
- * child with Bun's default environment and reports what the child printed.
+ * where the test preload runs again (scripts/test-preload.ts). It starts the discovery child
+ * with no `env`, as a Worker's code does, and reports what the child printed.
  */
 import * as path from "node:path";
 

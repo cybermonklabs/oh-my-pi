@@ -2,6 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { createTestChildDir } from "../../../scripts/test-env";
 
 const fixtureDir = path.join(import.meta.dir, "fixtures");
 const probePath = path.join(fixtureDir, "logger-contract-probe.ts");
@@ -49,7 +50,7 @@ async function runScenario(
 			resultPath,
 		],
 		{
-			cwd: path.resolve(import.meta.dir, "../../.."),
+			cwd: createTestChildDir(),
 			env: {
 				...process.env,
 				HOME: primaryDir,

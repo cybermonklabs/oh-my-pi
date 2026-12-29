@@ -2,6 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { createTestChildDir } from "./test-env";
 
 // install.sh binary mode against a fake build service. The host is faked as
 // musl Linux x64 by shadowing uname/ldd via PATH; MSYS sh on Windows prepends
@@ -112,8 +113,8 @@ async function runInstall(
 	const installDir = path.join(dir, "install");
 	await writeExecutable(path.join(binDir, "uname"), '#!/bin/sh\n[ "$1" = "-s" ] && echo Linux || echo x86_64\n');
 	await writeExecutable(path.join(binDir, "ldd"), "#!/bin/sh\necho 'musl libc (x86_64)'\n");
-	const proc = Bun.spawn(["sh", "scripts/install.sh", ...args], {
-		cwd: repoRoot,
+	const proc = Bun.spawn(["sh", path.join(repoRoot, "scripts/install.sh"), ...args], {
+		cwd: createTestChildDir(),
 		env: {
 			...process.env,
 			PATH: `${binDir}:${process.env.PATH ?? ""}`,

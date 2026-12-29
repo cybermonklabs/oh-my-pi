@@ -20,6 +20,7 @@
 import { expect, it } from "bun:test";
 import * as path from "node:path";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { createTestChildDir } from "../../../../scripts/test-env";
 
 const probePath = path.join(import.meta.dir, "../fixtures/parked-subagent-heap-probe.ts");
 /** Subagents per batch: after 20 the process is warm, and the next 20 each add the same amount. */
@@ -58,7 +59,7 @@ function isPerParkedSubagent(value: unknown): value is PerParkedSubagent {
 /** Runs the probe; returns its JSON line and the growth per parked subagent of each batch after the first. */
 async function probe(root: string): Promise<{ output: string; perParkedSubagent: PerParkedSubagent[] }> {
 	const child = Bun.spawn([process.execPath, probePath, root, String(SUBAGENTS_PER_BATCH), String(BATCHES)], {
-		cwd: path.join(import.meta.dir, "../../../.."),
+		cwd: createTestChildDir(),
 		env: {
 			...process.env,
 			HOME: path.join(root, "home"),

@@ -66,7 +66,10 @@ async function createFixture(name: string, options: FixtureOptions = {}) {
 }
 
 async function repair(file: string) {
-	return await $`${process.execPath} ${path.join(import.meta.dir, "fix-dt-verdef.ts")} ${file}`.quiet().nothrow();
+	return await $`${process.execPath} ${path.join(import.meta.dir, "fix-dt-verdef.ts")} ${file}`
+		.cwd(path.dirname(file))
+		.quiet()
+		.nothrow();
 }
 
 describe("fix-dt-verdef", () => {

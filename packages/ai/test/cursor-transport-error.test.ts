@@ -1,10 +1,11 @@
 import { describe, expect, it } from "bun:test";
 import * as path from "node:path";
+import { createTestChildDir } from "../../../scripts/test-env";
 
 describe("Cursor transport errors", () => {
 	it("surfaces a TLS handshake reset as a stream error", async () => {
 		const child = Bun.spawn([process.execPath, path.join(import.meta.dir, "fixtures/cursor-tls-reset.ts")], {
-			cwd: path.resolve(import.meta.dir, "../../.."),
+			cwd: createTestChildDir(),
 			stdout: "pipe",
 			stderr: "pipe",
 		});

@@ -1,7 +1,7 @@
 /**
  * Started as a Worker by test-preload.fixture.ts. A Worker has a JavaScript realm of its own,
- * which the preload's changes to the test's realm never reach. It reports the marker that a
- * child receives when the Worker spawns it with Bun's default environment.
+ * where the preload runs again. It reports the marker that a child receives when the Worker
+ * spawns it with no `env`.
  */
 const cmd = [process.execPath, "-e", "process.stdout.write(process.env.PI_TEST_RUNTIME ?? 'unset')"];
 

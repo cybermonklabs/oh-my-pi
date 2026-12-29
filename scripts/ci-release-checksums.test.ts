@@ -21,6 +21,7 @@ describe("formatChecksums", () => {
 		await Promise.all([writeFile(aPath, "abc"), writeFile(zPath, "")]);
 
 		const result = await $`bun ${path.join(import.meta.dir, "ci-release-checksums.ts")} ${outPath} ${zPath} ${aPath}`
+			.cwd(dir)
 			.quiet()
 			.nothrow();
 

@@ -8,6 +8,7 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as path from "node:path";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { createTestChildDir } from "../../../../scripts/test-env";
 
 const probePath = path.join(import.meta.dir, "../fixtures/session-transcript-release-probe.ts");
 
@@ -24,7 +25,7 @@ describe("a transcript the manager no longer holds", () => {
 
 	async function probe(transcript: string, reference: "dropped" | "held"): Promise<boolean> {
 		const child = Bun.spawn([process.execPath, probePath, transcript, reference, tempDir.path()], {
-			cwd: path.join(import.meta.dir, "../../../.."),
+			cwd: createTestChildDir(),
 			env: {
 				...process.env,
 				PI_CODING_AGENT_DIR: path.join(tempDir.path(), "agent"),

@@ -1,3 +1,5 @@
+import type * as WorkerThreads from "node:worker_threads";
+
 const BUN_TEST_ENTRY_PATTERN = /[._](?:test|spec)\.[cm]?[jt]sx?$/;
 
 /**
@@ -42,4 +44,25 @@ const BUN_TEST_RUNNER = ((): boolean => {
 /** True in a process Bun's test runner runs test files in (see {@link BUN_TEST_RUNNER}). */
 export function isBunTestRunner(): boolean {
 	return BUN_TEST_RUNNER;
+}
+
+/**
+ * The worker environment data (`setEnvironmentData` of `node:worker_threads`) that the
+ * repository's test preload (`scripts/test-preload.ts`) sets to `true` in the process Bun's test
+ * runner runs. Every thread of that process reads it, a Worker made with an `env` of its own and a
+ * Worker of a Worker included; no child process does.
+ */
+export const BUN_TEST_RUNNER_DATA_KEY = "@oh-my-pi/bun-test-runner";
+
+/**
+ * True in the process Bun's test runner runs and in every thread of it. A thread's directory is the
+ * process's, where `bun test` started, so this tells omp not to read the `.env` of that directory as
+ * a project's. A child a test spawns is no thread of it, and answers false.
+ */
+export function isBunTestRunnerThread(): boolean {
+	if (BUN_TEST_RUNNER) return true;
+	// Required, not imported: the test preload replaces the module's `Worker`, which an import made
+	// before that would keep (see the preload).
+	const { getEnvironmentData } = require("node:worker_threads") as typeof WorkerThreads;
+	return getEnvironmentData(BUN_TEST_RUNNER_DATA_KEY) === true;
 }

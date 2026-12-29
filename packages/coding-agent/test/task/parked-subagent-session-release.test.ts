@@ -144,7 +144,7 @@ async function checkReleaseInItsOwnProcess(
 	env.BUN_JSC_useConcurrentJIT = "0";
 	env.OMP_TEST_PARKED_RELEASE_PROBE = `${what}:${reference}`;
 	const child = Bun.spawn(
-		[process.execPath, "test", import.meta.path, "--test-name-pattern", `parked ${what} probe`],
+		[process.execPath, "test", "--no-env-file", import.meta.path, "--test-name-pattern", `parked ${what} probe`],
 		{
 			cwd: path.join(import.meta.dir, "../.."),
 			env,

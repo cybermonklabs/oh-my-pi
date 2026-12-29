@@ -58,6 +58,7 @@ import { createSessionDefaults } from "../helpers/session-defaults";
 
 import { cfgRetryModelFallback } from "@oh-my-pi/pi-coding-agent/session/settings";
 import { cfgTaskAgentModelOverrides, cfgTaskEnableEffort } from "@oh-my-pi/pi-coding-agent/task/settings";
+import { createTestChildDir } from "../../../../scripts/test-env";
 
 const AGENT: AgentDefinition = {
 	name: "worker",
@@ -1328,7 +1329,7 @@ describe("structured subagent primitive", () => {
 				reference,
 			],
 			{
-				cwd: path.join(import.meta.dir, "../../../.."),
+				cwd: createTestChildDir(),
 				env: { ...process.env, BUN_JSC_useConcurrentJIT: "0" },
 				stdout: "pipe",
 				stderr: "pipe",

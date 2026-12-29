@@ -1,6 +1,7 @@
 import { describe, expect, it } from "bun:test";
 import * as path from "node:path";
 import { $which } from "@oh-my-pi/pi-utils";
+import { createTestChildDir } from "../../../../../scripts/test-env";
 
 interface RunnerFrame {
 	type?: string;
@@ -11,7 +12,6 @@ interface RunnerFrame {
 
 const pythonPath = Bun.env.PYTHON ?? ($which("python3") ? "python3" : "python");
 const runnerPath = path.resolve(import.meta.dir, "../../../src/eval/py/runner.py");
-const repoRoot = path.resolve(import.meta.dir, "../../../../..");
 const encoder = new TextEncoder();
 
 function shellQuote(value: string): string {
@@ -31,7 +31,7 @@ async function runCell(code: string): Promise<RunnerFrame[]> {
 /** Runs each cell on one runner, sending the next request only after the previous cell's done frame. */
 async function runCells(codes: string[]): Promise<RunnerFrame[][]> {
 	const proc = Bun.spawn([pythonPath, "-u", runnerPath], {
-		cwd: repoRoot,
+		cwd: createTestChildDir(),
 		stdin: "pipe",
 		stdout: "pipe",
 		stderr: "pipe",

@@ -5,9 +5,13 @@ import * as path from "node:path";
 import { pathToFileURL } from "node:url";
 import * as zod from "@oh-my-pi/omptype/zod";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { createTestChildDir } from "../../scripts/test-env";
 import createTool, { type TuiParams } from "../tools/tui";
 
-const tool = createTool({ cwd: path.resolve(import.meta.dir, "../.."), zod });
+// The tool starts each session in the directory it is given, and this suite runs from the
+// repository's root: a session there would read the root's own `.env`. Every target below is
+// an absolute path, so a directory of the test's own serves. `createTestChildDir` says more.
+const tool = createTool({ cwd: createTestChildDir(), zod });
 
 async function execute(params: TuiParams): Promise<string> {
 	const result = await tool.execute("regression", params);

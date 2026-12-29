@@ -1,4 +1,12 @@
 # Bun reads only the bunfig.toml of the directory `bun test` starts in.
+# Bun loads no `.env`, `.env.local` or `.env.<mode>` by itself in this directory: not for `bun test`,
+# not for the processes `bun test --parallel` starts, not for any other Bun command. Those files are a
+# developer's own and would reach every test and every child it starts. Name a file with `--env-file`
+# where a command needs one; omp still reads the project `.env` itself. See
+# docs/environment-variables.md.
+[env]
+file = false
+
 [test]
 # Marks every child a test spawns as a test child; see scripts/test-preload.ts.
 preload = ["../../scripts/test-preload.ts"]

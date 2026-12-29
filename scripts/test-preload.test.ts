@@ -34,7 +34,10 @@ describe("the test preload", () => {
 	it.each(roots)(
 		"marks every child a direct `bun test` in %s spawns",
 		async root => {
-			const proc = Bun.spawn([process.execPath, "test", fixture], {
+			// This child starts in each test root on purpose: Bun reads that root's bunfig.toml.
+			// `--no-env-file` keeps Bun from loading the root's `.env`, a developer's own, into it;
+			// the fixture starts its own children in a directory of their own.
+			const proc = Bun.spawn([process.execPath, "test", "--no-env-file", fixture], {
 				cwd: path.join(repoRoot, root),
 				env: { ...process.env, PI_TEST_RUNTIME: undefined },
 				stdin: "ignore",
@@ -46,9 +49,17 @@ describe("the test preload", () => {
 				new Response(proc.stderr).text(),
 				proc.exited,
 			]);
-			const line = `${stdout}\n${stderr}`.split("\n").find(entry => entry.startsWith("CHILD_MARKERS "));
-			expect({ exitCode, received: line && JSON.parse(line.slice("CHILD_MARKERS ".length)) }).toEqual({
+			const lines = `${stdout}\n${stderr}`.split("\n");
+			const line = lines.find(entry => entry.startsWith("CHILD_MARKERS "));
+			const cwdAtEnd = lines.find(entry => entry.startsWith("CWD_AT_END "))?.slice("CWD_AT_END ".length);
+			expect({
+				exitCode,
+				cwdAtEnd: cwdAtEnd && fs.realpathSync(cwdAtEnd),
+				received: line && JSON.parse(line.slice("CHILD_MARKERS ".length)),
+			}).toEqual({
 				exitCode: 0,
+				// The fixture runs its children in a directory of its own and comes back from it.
+				cwdAtEnd: fs.realpathSync(path.join(repoRoot, root)),
 				received: {
 					bunSpawn: "1",
 					bunSpawnCmd: "1",
@@ -57,8 +68,9 @@ describe("the test preload", () => {
 					processEnv: "1",
 					nodeChildProcess: "1",
 					bunShell: "1",
-					// The next four copy the environment of the process, not the test's JavaScript
-					// realm: native code reads it directly, and a Worker builds its children's from it.
+					// The next two copy the environment of the process, not the test's JavaScript
+					// realm: native code reads it directly. The two after come from a Worker's realm,
+					// where the preload runs again.
 					nativeShell: "1",
 					nativePty: "1",
 					workerBunSpawn: "1",

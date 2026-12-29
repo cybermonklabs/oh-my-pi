@@ -144,7 +144,7 @@ s=$(date +%s)
 # background, so that a trap runs while it runs. TMPDIR puts the test's own home, and so its CLI's and
 # kernels', under the run's home.
 (cd "$SC_TREE/packages/coding-agent" && exec timeout -k 10 2400 env -i PATH="$(dirname "$bun"):/usr/bin:/bin" HOME="$home" \
-	TMPDIR="$home" PI_TEST_SUBAGENT_MEMORY_HELPERS=100 "$bun" test "./${unit#packages/coding-agent/}" < /dev/null) \
+	TMPDIR="$home" PI_TEST_SUBAGENT_MEMORY_HELPERS=100 "$bun" test --no-env-file "./${unit#packages/coding-agent/}" < /dev/null) \
 	> "$logs/subagent-memory.log" 2>&1 &
 run=$!
 wait "$run"

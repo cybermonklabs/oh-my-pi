@@ -3,9 +3,10 @@
  * test-runtime marker, the way a developer's direct `bun test` starts. It spawns a child
  * each way a test does and prints, as one line, the marker each child received.
  */
-import { expect, it } from "bun:test";
+import { afterAll, expect, it } from "bun:test";
 import { spawnSync as nodeSpawnSync } from "node:child_process";
 import { PtySession, Shell } from "@oh-my-pi/pi-natives";
+import { createTestChildDir } from "./test-env";
 
 const READ_MARKER = ["-e", "process.stdout.write(process.env.PI_TEST_RUNTIME ?? 'unset')"];
 
@@ -36,7 +37,27 @@ async function workerChildMarkers(): Promise<Record<string, string>> {
 	}
 }
 
+// After the test's own directory is gone: the directory the process ends in, which must be the one
+// it started in, not one a test removed (Windows cannot remove a process's current directory).
+afterAll(() => {
+	console.log(`CWD_AT_END ${process.cwd()}`);
+});
+
 it("reports the test-runtime marker each kind of child receives", async () => {
+	// Bun read this test root's bunfig.toml when it started here. Each child below takes the
+	// directory of this process, which can be the repository's root and its `.env`; give them one
+	// of their own instead, and come back before the test's end removes it (Windows cannot remove a
+	// process's current directory).
+	const origin = process.cwd();
+	process.chdir(createTestChildDir());
+	try {
+		await reportMarkers();
+	} finally {
+		process.chdir(origin);
+	}
+});
+
+async function reportMarkers(): Promise<void> {
 	const cmd = [process.execPath, ...READ_MARKER];
 	const received = {
 		bunSpawn: await new Response(Bun.spawn(cmd, { stdout: "pipe" }).stdout).text(),
@@ -57,4 +78,4 @@ it("reports the test-runtime marker each kind of child receives", async () => {
 	};
 	console.log(`CHILD_MARKERS ${JSON.stringify(received)}`);
 	expect(Object.values(received).every(value => value === "1" || value === "unset")).toBe(true);
-});
+}

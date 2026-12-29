@@ -22,19 +22,35 @@ section() {
    echo "=== $1 ==="
 }
 
-smoke_cli() {
+smoke_cli() (
    local omp_bin="$1"
+   case "$omp_bin" in
+      /*) ;;
+      *) omp_bin="$PWD/$omp_bin" ;;
+   esac
    local runtime_dir
    runtime_dir="$(mktemp -d "$WORK_DIR/compiled-runtime.XXXXXX")"
-   XDG_DATA_HOME="$runtime_dir/xdg" HOME="$runtime_dir/home" "$omp_bin" --version
-   XDG_DATA_HOME="$runtime_dir/xdg" HOME="$runtime_dir/home" "$omp_bin" --help >/dev/null
-   XDG_DATA_HOME="$runtime_dir/xdg" HOME="$runtime_dir/home" "$omp_bin" stats --summary >/dev/null
+   cd "$runtime_dir"
+   # The names the source smoke starts omp without (scripts/ci-test-cli.ts): the machine's (a
+   # developer's auth broker and its token, profile and omp's directories) and the test marker.
+   # Before the exports below: the XDG names are among them.
+   local dropped name
+   dropped="$(bun --no-env-file "$ROOT_DIR/scripts/ci-test-cli.ts" --dropped-names)"
+   for name in $dropped; do
+      unset "$name"
+   done
+   export HOME="$runtime_dir" USERPROFILE="$runtime_dir"
+   export XDG_CACHE_HOME="$runtime_dir/xdg" XDG_CONFIG_HOME="$runtime_dir/xdg"
+   export XDG_DATA_HOME="$runtime_dir/xdg" XDG_STATE_HOME="$runtime_dir/xdg"
+   "$omp_bin" --version
+   "$omp_bin" --help >/dev/null
+   "$omp_bin" stats --summary >/dev/null
    # Spawns bundled workers and serves the stats dashboard once. Regression
    # probe for #1011/#1027 worker loading and for npm/compiled distributions
    # missing the dashboard assets that `stats --summary` never touches.
-   XDG_DATA_HOME="$runtime_dir/xdg" HOME="$runtime_dir/home" "$omp_bin" --smoke-test
-   bun "$ROOT_DIR/scripts/install-tests/settings-session.ts" "$omp_bin"
-}
+   "$omp_bin" --smoke-test
+   bun --no-env-file "$ROOT_DIR/scripts/install-tests/settings-session.ts" "$omp_bin"
+)
 
 find_tarball() {
    local pattern="$1"

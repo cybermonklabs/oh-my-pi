@@ -12,7 +12,7 @@
     "build": "vite build",
     "preview": "vite preview",
     "check:types": "bun check --no-script",
-    "test": "bun test"
+    "test": "bun test --no-env-file"
   },
   "dependencies": {
     "solid-js": "catalog:"

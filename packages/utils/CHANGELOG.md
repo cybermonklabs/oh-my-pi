@@ -43,6 +43,7 @@
 
 ### Fixed
 
+- Fixed `bun test` runs reading your own `.env` files: the repository's root `.env` no longer reaches a test, a `--parallel` worker or a child they start, a test thread reads the agent directory's `.env` only from a directory its environment names (`OMP_CONFIG_ROOT` or `PI_CODING_AGENT_DIR`), never your `~/.omp/agent/.env`, and a child marked as a test's reads no project `.env` inside the checkout
 - Fixed `bun test` runs writing your real `~/.omp/plugins` and `~/.omp/marketplaces.json` (or their `$XDG_DATA_HOME/omp` equivalents), even from a test that timed out: test processes now keep that plugin state in an `omp-test-plugins-<pid>-<uuid>/` directory of their own under the OS temp dir.
 - `readByteSourceChunks` rejects a reversed, negative or non-integer range with an `ArchiveError` before any read, instead of yielding nothing, and a chunked read of a plain tar member holds each range to its own length, so a source that returns one range short and the next one long fails the read instead of yielding shifted bytes
 - `writeTarArchive` holds a `Blob` member's stream and padding to the size its header records, so a file that grows or shrinks while it is packed fails the write instead of being written under a header with its old size

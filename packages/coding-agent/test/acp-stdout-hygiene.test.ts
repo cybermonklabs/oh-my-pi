@@ -9,6 +9,7 @@ import { afterEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { createTestChildDir } from "../../../scripts/test-env";
 
 type AcpProc = Bun.Subprocess<"pipe", "pipe", "pipe">;
 
@@ -97,7 +98,7 @@ describe("ACP stdout hygiene", () => {
 		// run (~12s cold vs ~0.4s warm). XDG_* and PI_CODING_AGENT_DIR
 		// already isolate PI's on-disk state for this smoke test.
 		const proc = Bun.spawn([process.execPath, cliEntry, "acp"], {
-			cwd: repoRoot,
+			cwd: createTestChildDir(),
 			stdin: "pipe",
 			stdout: "pipe",
 			stderr: "pipe",

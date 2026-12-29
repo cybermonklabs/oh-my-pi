@@ -5,6 +5,7 @@
  */
 import { describe, expect, it } from "bun:test";
 import * as path from "node:path";
+import { createTestChildDir } from "../../../scripts/test-env";
 
 /**
  * The check runs in a process of its own with concurrent JIT compilation off: in a process that has warmed the
@@ -14,7 +15,7 @@ async function probeReply(reference: "dropped" | "held"): Promise<boolean> {
 	const child = Bun.spawn(
 		[process.execPath, path.join(import.meta.dir, "fixtures/prompt-cache-arm-release-probe.ts"), reference],
 		{
-			cwd: path.join(import.meta.dir, "../../.."),
+			cwd: createTestChildDir(),
 			env: { ...process.env, BUN_JSC_useConcurrentJIT: "0" },
 			stdout: "pipe",
 			stderr: "pipe",

@@ -160,7 +160,14 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser tab worker exit", () => {
 				// suite's earlier tabs must not supply a handle or an extra lease to this case.
 				const childDeadlineMs = 80_000;
 				const child = Bun.spawn(
-					[process.execPath, "test", import.meta.path, "--test-name-pattern", DISCONNECTED_OWNER_TEST],
+					[
+						process.execPath,
+						"test",
+						"--no-env-file",
+						import.meta.path,
+						"--test-name-pattern",
+						DISCONNECTED_OWNER_TEST,
+					],
 					{
 						cwd: path.resolve(import.meta.dir, "../.."),
 						env: { ...process.env, OMP_TEST_BROWSER_OWNER_PROBE: "1" },

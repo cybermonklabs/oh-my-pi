@@ -16,6 +16,7 @@
  *
  * Usage:
  *   OPENROUTER_API_KEY=… bun scripts/rewrite-system-prompt.ts            # rewrite system prompt in place
+ *   bun --env-file=.env scripts/rewrite-system-prompt.ts                 # the key from the root .env (Bun loads none by itself here)
  *   OPENROUTER_API_KEY=… bun scripts/rewrite-system-prompt.ts --all      # rewrite every prompt + rule in place
  *   OPENROUTER_API_KEY=… bun scripts/rewrite-system-prompt.ts -i a -o b  # write to a different file
  *   bun scripts/rewrite-system-prompt.ts --dry-run                       # plan only, no network

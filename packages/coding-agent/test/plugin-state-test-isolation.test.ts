@@ -65,7 +65,7 @@ test("writes a plugin setting", async () => {
 `,
 		);
 
-		const result = await $`${process.execPath} test ${`./${file}`}`
+		const result = await $`${process.execPath} test --no-env-file ${`./${file}`}`
 			.cwd(root)
 			.env({
 				...process.env,

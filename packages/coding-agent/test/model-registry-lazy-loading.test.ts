@@ -10,6 +10,7 @@ import { cfgDisabledProviders } from "@oh-my-pi/pi-coding-agent/config/model-set
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { createTestChildDir } from "../../../scripts/test-env";
 
 const probePath = path.join(import.meta.dir, "fixtures", "model-registry-construction-build-probe.ts");
 
@@ -37,7 +38,7 @@ describe("ModelRegistry lazy bundled composition", () => {
 
 	test("construction does not materialize bundled or cached models", async () => {
 		const proc = Bun.spawn([process.execPath, probePath], {
-			cwd: path.join(import.meta.dir, "../../.."),
+			cwd: createTestChildDir(),
 			stdout: "pipe",
 			stderr: "pipe",
 		});

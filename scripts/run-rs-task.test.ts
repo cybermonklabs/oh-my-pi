@@ -50,12 +50,15 @@ async function makeFixture(): Promise<Fixture> {
 	await writeExecutable(path.join(shimDir, "rustup"), "#!/bin/sh\nexit 1\n");
 	await writeExecutable(path.join(shimDir, "cargo"), '#!/bin/sh\necho "cargo-stub $*"\n');
 
-	// The script with the modules it imports for test:rs's environment, at their repository paths.
+	// The script with the modules it imports for test:rs's environment, at their repository paths,
+	// and the root's bunfig.toml, which a checkout has.
 	const repoRoot = path.join(import.meta.dir, "..");
 	for (const file of [
+		"bunfig.toml",
 		"scripts/run-rs-task.ts",
 		"scripts/test-env.ts",
 		"scripts/test-env-names.json",
+		"scripts/process-environment.ts",
 		"packages/utils/src/test-runtime.ts",
 	]) {
 		await Bun.write(path.join(origin, file), Bun.file(path.join(repoRoot, file)));
@@ -84,14 +87,19 @@ interface CheckRsResult {
 	cargoRan: boolean;
 }
 
-async function runCheckRs(fixture: Fixture, cwd: string, env: Record<string, string> = {}): Promise<CheckRsResult> {
+async function runCheckRs(
+	fixture: Fixture,
+	cwd: string,
+	env: Record<string, string> = {},
+	bunArgs: string[] = [],
+): Promise<CheckRsResult> {
 	const base: Record<string, string | undefined> = { ...process.env };
 	// The ambient environment must not decide the case: an omp shell exports
 	// CI=true, a GitHub runner exports GITHUB_ACTIONS, and a git hook exports GIT_DIR.
 	for (const key of ["CI", "GITHUB_ACTIONS", "OMP_FORCE_RUST_TASKS", "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"]) {
 		delete base[key];
 	}
-	const proc = Bun.spawn([process.execPath, "scripts/run-rs-task.ts", "check:rs"], {
+	const proc = Bun.spawn([process.execPath, ...bunArgs, "scripts/run-rs-task.ts", "check:rs"], {
 		cwd,
 		env: { ...base, ...env, PATH: `${fixture.shimDir}${path.delimiter}${process.env.PATH ?? ""}` },
 		stdout: "pipe",
@@ -141,6 +149,51 @@ describe.skipIf(process.platform === "win32")("run-rs-task.ts check:rs", () => {
 			expect(result.cargoRan).toBe(false);
 			expect(result.exitCode).toBe(0);
 			expect(result.output).toContain("Skipping check:rs");
+		},
+		CASE_TIMEOUT_MS,
+	);
+
+	// Failure mode: a developer keeps a `.env` at the root of their checkout. Bun loaded it into this
+	// runner before any of its code ran, so the file decided whether the Rust half ran, and every
+	// name in it reached cargo, rustup and git. The checkout's bunfig.toml turns that load off; where
+	// a runner starts without it, the runner drops what Bun loaded. A file the developer names with
+	// `--env-file`, and the same name given at launch, still decide, as the developer means them to.
+	test(
+		"a `.env` in the checkout decides nothing, and a named file or the launch still does",
+		async () => {
+			const fixture = await makeFixture();
+			await git(fixture.work, "remote", "add", "upstream", `file://${fixture.origin}`);
+			await git(fixture.work, "fetch", "-q", "upstream");
+			await git(fixture.work, "switch", "-q", "--detach");
+			await commitFile(fixture.work, "packages/app/src/a.ts", "export const a = 3;\n", "ts change");
+			await Bun.write(path.join(fixture.work, ".env"), "OMP_FORCE_RUST_TASKS=1\n");
+			// What a Bun program started in the checkout reads of the file.
+			const bunReads = () =>
+				Bun.spawnSync([process.execPath, "-e", "process.stdout.write(process.env.OMP_FORCE_RUST_TASKS ?? '')"], {
+					cwd: fixture.work,
+					env: { ...process.env, OMP_FORCE_RUST_TASKS: undefined },
+					stdout: "pipe",
+				}).stdout.toString();
+			const seen = (result: CheckRsResult) => ({
+				ran: result.cargoRan,
+				skipped: result.output.includes("Skipping check:rs"),
+				exitCode: result.exitCode,
+			});
+
+			const withSetting = { bun: bunReads(), runner: seen(await runCheckRs(fixture, fixture.work)) };
+			const named = seen(await runCheckRs(fixture, fixture.work, {}, ["--env-file=.env"]));
+			const fromLaunch = seen(await runCheckRs(fixture, fixture.work, { OMP_FORCE_RUST_TASKS: "1" }));
+			// Without the setting Bun loads the file, into the runner too, which drops it.
+			await fs.rm(path.join(fixture.work, "bunfig.toml"));
+			const withoutSetting = { bun: bunReads(), runner: seen(await runCheckRs(fixture, fixture.work)) };
+
+			const skipped = { ran: false, skipped: true, exitCode: 0 };
+			expect({ withSetting, withoutSetting, named: named.ran, fromLaunch: fromLaunch.ran }).toEqual({
+				withSetting: { bun: "", runner: skipped },
+				withoutSetting: { bun: "1", runner: skipped },
+				named: true,
+				fromLaunch: true,
+			});
 		},
 		CASE_TIMEOUT_MS,
 	);

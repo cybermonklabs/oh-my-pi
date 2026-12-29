@@ -12,14 +12,14 @@ import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { createSubagentSettings } from "@oh-my-pi/pi-coding-agent/task/subagent-settings";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { createTestChildDir } from "../../../scripts/test-env";
 
 const MODEL_PERF_FLUSH_DELAY_MS = 60_000;
-const REPO_ROOT = path.resolve(import.meta.dir, "../../..");
 const AGENT_STORAGE_MODULE = path.resolve(import.meta.dir, "../src/session/agent-storage.ts");
 
 async function runProbe(script: string, env: NodeJS.ProcessEnv): Promise<{ exitCode: number; stderr: string }> {
 	const child = Bun.spawn([process.execPath, "--eval", script], {
-		cwd: REPO_ROOT,
+		cwd: createTestChildDir(),
 		env,
 		stdin: "ignore",
 		stdout: "ignore",

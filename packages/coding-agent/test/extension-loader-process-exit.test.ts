@@ -13,6 +13,7 @@ import { loadExtensions } from "@oh-my-pi/pi-coding-agent/extensibility/extensio
 import { loadHooks } from "@oh-my-pi/pi-coding-agent/extensibility/hooks/loader";
 import { ExtensionExitError, withHostGuard } from "@oh-my-pi/pi-coding-agent/extensibility/utils";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { createTestChildDir } from "../../../scripts/test-env";
 
 describe("extension/hook loader process.exit guard (#3680)", () => {
 	let project: TempDir | undefined;
@@ -37,7 +38,7 @@ describe("extension/hook loader process.exit guard (#3680)", () => {
 	const runProbe = async (probe: string, preload: string[] = []) => {
 		const preloadArgs = preload.flatMap(file => ["--preload", file]);
 		const proc = Bun.spawn([process.execPath, ...preloadArgs, "-e", probe], {
-			cwd: path.resolve(import.meta.dir, "../../.."),
+			cwd: createTestChildDir(),
 			stdin: "pipe",
 			stdout: "pipe",
 			stderr: "pipe",

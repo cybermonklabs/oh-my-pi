@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import * as path from "node:path";
+import { createTestChildDir } from "../../../scripts/test-env";
 
 interface ProbeResult {
 	toolCount: number;
@@ -29,7 +30,7 @@ const MAX_ATTEMPTS = 4;
 
 async function runProbe(): Promise<ProbeResult> {
 	const proc = Bun.spawn([process.execPath, probePath], {
-		cwd: path.join(import.meta.dir, "../../.."),
+		cwd: createTestChildDir(),
 		env: { ...process.env, BUN_JSC_useConcurrentJIT: "0" },
 		stdout: "pipe",
 		stderr: "pipe",

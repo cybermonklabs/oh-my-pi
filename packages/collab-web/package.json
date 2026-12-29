@@ -29,7 +29,7 @@
     "build": "rm -rf dist && bun scripts/build-app.ts && mv dist/*.html dist/index.html && cp -R public/. dist/",
     "gen:export-viewer": "bun scripts/build-export-viewer.ts",
     "prepack": "bun run build",
-    "test": "bun test --parallel",
+    "test": "bun test --no-env-file --parallel",
     "check": "oxlint . && oxfmt --check --no-error-on-unmatched-pattern 'src/**/*.{ts,tsx}' '{test,bench,examples,scripts}/**/*.ts' '*.ts' && bun run check:types",
     "check:types": "bun check --no-script -p tsconfig.json",
     "lint": "oxlint .",

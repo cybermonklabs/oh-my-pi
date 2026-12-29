@@ -12,6 +12,7 @@
 import { afterEach, describe, expect, it } from "bun:test";
 import * as path from "node:path";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { createTestChildDir } from "../../../../scripts/test-env";
 
 const probePath = path.join(import.meta.dir, "../fixtures/resume-memory-probe.ts");
 /** Tool turns before the compaction in the short and the long session: 6 MB and 32 MB of transcript. */
@@ -38,7 +39,7 @@ async function probe(args: string[], root: string): Promise<Record<string, numbe
 	delete env.OMP_SESSION_STORAGE;
 	delete env.OMP_SESSION_SQL_DSN_FILE;
 	const child = Bun.spawn([process.execPath, probePath, ...args], {
-		cwd: path.join(import.meta.dir, "../../../.."),
+		cwd: createTestChildDir(),
 		env,
 		stdout: "pipe",
 		stderr: "pipe",

@@ -58,6 +58,7 @@ it.skipIf(unfit === undefined)(
 				[
 					process.execPath,
 					"test",
+					"--no-env-file",
 					"./test/session/sql-session-postgres-transaction.test.ts",
 					"-t",
 					"transaction_timeout",

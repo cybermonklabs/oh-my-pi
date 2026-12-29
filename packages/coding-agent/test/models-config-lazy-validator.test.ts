@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import * as path from "node:path";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { createTestChildDir } from "../../../scripts/test-env";
 
 interface ProbeResult {
 	retainedHeapNodes: number;
@@ -23,7 +24,7 @@ const probePath = path.join(import.meta.dir, "fixtures", "models-config-validato
 
 async function runProbe(root: string): Promise<ProbeResults> {
 	const proc = Bun.spawn([process.execPath, probePath, root], {
-		cwd: path.join(import.meta.dir, "../../.."),
+		cwd: createTestChildDir(),
 		stdout: "pipe",
 		stderr: "pipe",
 	});

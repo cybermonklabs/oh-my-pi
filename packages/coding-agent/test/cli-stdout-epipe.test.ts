@@ -2,6 +2,7 @@ import { expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { createTestChildDir } from "../../../scripts/test-env";
 
 // Regression for #10930: a one-shot CLI run whose stdout consumer closes before
 // the write drains (`omp --help | head`, `| less` then `q`, `| grep -m1`,
@@ -29,7 +30,7 @@ it.skipIf(process.platform === "win32")(
 			// the middle command's (omp's) exit code, not the pipeline's.
 			const script = `"${process.execPath}" "${cliEntry}" --help 2>"${errPath}" | true; echo "\${PIPESTATUS[0]}"`;
 			const proc = Bun.spawn(["bash", "-c", script], {
-				cwd: repoRoot,
+				cwd: createTestChildDir(),
 				stdout: "pipe",
 				stderr: "pipe",
 				stdin: "ignore",

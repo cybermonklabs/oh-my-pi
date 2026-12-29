@@ -54,7 +54,7 @@ describe("omp children of a direct `bun test`", () => {
 				},
 			});
 			try {
-				const run = Bun.spawn([process.execPath, "test", "-t", fixtureTest, fixture], {
+				const run = Bun.spawn([process.execPath, "test", "--no-env-file", "-t", fixtureTest, fixture], {
 					// The package's own bunfig.toml decides what a `bun test` started here preloads.
 					cwd: packageDir,
 					env: {

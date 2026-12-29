@@ -1,5 +1,6 @@
 import { expect, it } from "bun:test";
 import * as path from "node:path";
+import { createTestChildDir } from "../../../scripts/test-env";
 
 const repoRoot = path.resolve(import.meta.dir, "../../..");
 const cliEntry = path.join(repoRoot, "packages/coding-agent/src/cli.ts");
@@ -7,7 +8,7 @@ const noticeOwners = ["coding-agent", "natives"];
 
 it("prints the OMP license with the CLI and native addon notices on the exact top-level flag path", async () => {
 	const proc = Bun.spawn([process.execPath, cliEntry, "--license"], {
-		cwd: repoRoot,
+		cwd: createTestChildDir(),
 		stdout: "pipe",
 		stderr: "pipe",
 	});

@@ -8,9 +8,9 @@
  */
 import { afterEach, describe, expect, it } from "bun:test";
 import * as path from "node:path";
+import { createTestChildDir } from "../../../scripts/test-env";
 
 const PROBE_PATH = path.join(import.meta.dir, "fixtures", "bash-autobg-exit-probe.ts");
-const REPO_ROOT = path.resolve(import.meta.dir, "../../..");
 // THRESHOLD_MS in the probe. A retained threshold timer holds the child for this long after its
 // command starts, so a test timeout no longer than it fails on any machine.
 const PROBE_THRESHOLD_MS = 30_000;
@@ -32,7 +32,7 @@ describe("bash auto-background threshold timer (#7235)", () => {
 			// figure. A loaded host only delays a fixed child's exit; a retained threshold timer holds
 			// the child past this test's timeout, which equals the threshold.
 			const proc = Bun.spawn([process.execPath, PROBE_PATH], {
-				cwd: REPO_ROOT,
+				cwd: createTestChildDir(),
 				stdin: "ignore",
 				stdout: "pipe",
 				stderr: "pipe",

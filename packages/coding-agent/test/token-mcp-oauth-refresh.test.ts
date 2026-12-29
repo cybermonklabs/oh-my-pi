@@ -5,6 +5,7 @@ import { AuthStorage, SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai";
 import { refreshStoredManagedMcpOAuthCredential } from "@oh-my-pi/pi-coding-agent/mcp/oauth-credentials";
 import type { MCPStoredOAuthCredential } from "@oh-my-pi/pi-coding-agent/mcp/oauth-flow";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { createTestChildDir } from "../../../scripts/test-env";
 
 /** Capture the `resource` form field of the single refresh_token grant a helper call makes. */
 async function captureRefreshResource(
@@ -93,7 +94,7 @@ test("token refreshes and persists a rotating local MCP OAuth grant", async () =
 		authStorage.close();
 
 		const proc = Bun.spawn([process.execPath, cliEntry, "token", provider, "--force-refresh"], {
-			cwd: path.resolve(import.meta.dir, "../../.."),
+			cwd: createTestChildDir(),
 			env: {
 				...process.env,
 				NO_COLOR: "1",
@@ -151,7 +152,7 @@ test("token refuses a managed MCP id scoped to another profile", async () => {
 	authStorage.close();
 
 	const proc = Bun.spawn([process.execPath, cliEntry, "token", foreignProvider], {
-		cwd: path.resolve(import.meta.dir, "../../.."),
+		cwd: createTestChildDir(),
 		env: {
 			...process.env,
 			NO_COLOR: "1",

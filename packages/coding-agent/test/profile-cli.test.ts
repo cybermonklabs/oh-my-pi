@@ -17,6 +17,7 @@ import {
 import { Snowflake } from "@oh-my-pi/pi-utils/snowflake";
 import { runCli } from "../src/cli";
 import * as profileAliasCli from "../src/cli/profile-alias";
+import { createProductionChildEnv, createTestChildDir } from "../../../scripts/test-env";
 
 const repoRoot = path.resolve(import.meta.dir, "..", "..", "..");
 const cliEntry = path.join(repoRoot, "packages", "coding-agent", "src", "cli.ts");
@@ -195,8 +196,12 @@ describe("global --profile flag", () => {
 				].join("\n"),
 			);
 
+			// The probe is `omp --profile work` as a user runs it, in a home of its own. A test's
+			// process reads an agent `.env` only from a directory `OMP_CONFIG_ROOT` or
+			// `PI_CODING_AGENT_DIR` chose, never a profile's under the home, so the probe starts
+			// without the test marker.
 			const childEnv: Record<string, string | undefined> = {
-				...process.env,
+				...createProductionChildEnv(),
 				HOME: home,
 				// os.homedir() reads USERPROFILE on Windows, HOME elsewhere.
 				USERPROFILE: home,
@@ -210,7 +215,7 @@ describe("global --profile flag", () => {
 			delete childEnv.OMP_PROFILE_BOOTSTRAP_SENTINEL;
 
 			const proc = Bun.spawn([process.execPath, probePath], {
-				cwd: repoRoot,
+				cwd: createTestChildDir(),
 				stdout: "pipe",
 				stderr: "pipe",
 				env: childEnv,
@@ -262,7 +267,7 @@ describe("global --profile flag", () => {
 			delete childEnv.PI_CODING_AGENT_DIR;
 
 			const proc = Bun.spawn([process.execPath, probePath], {
-				cwd: repoRoot,
+				cwd: createTestChildDir(),
 				stdout: "pipe",
 				stderr: "pipe",
 				env: childEnv,

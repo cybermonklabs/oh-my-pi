@@ -5,9 +5,9 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { HistoryStorage } from "@oh-my-pi/pi-coding-agent/session/history-storage";
 import { removeWithRetries } from "@oh-my-pi/pi-utils";
+import { createTestChildDir } from "../../../scripts/test-env";
 
 let tempDir = "";
-const REPO_ROOT = path.resolve(import.meta.dir, "../../..");
 const HISTORY_STORAGE_MODULE = path.resolve(import.meta.dir, "../src/session/history-storage.ts");
 const AGENT_STORAGE_MODULE = path.resolve(import.meta.dir, "../src/session/agent-storage.ts");
 
@@ -75,7 +75,7 @@ describe("storage process-exit cleanup", () => {
 			"process.exit(0);",
 		].join("\n");
 		const child = Bun.spawn([process.execPath, "--eval", script], {
-			cwd: REPO_ROOT,
+			cwd: createTestChildDir(),
 			stdin: "ignore",
 			stdout: "ignore",
 			stderr: "pipe",
@@ -136,7 +136,7 @@ describe("storage process-exit cleanup", () => {
 			"console.log(JSON.stringify({ prompts, commands }));",
 		].join("\n");
 		const child = Bun.spawn([process.execPath, "--eval", script], {
-			cwd: REPO_ROOT,
+			cwd: createTestChildDir(),
 			stdin: "ignore",
 			stdout: "pipe",
 			stderr: "pipe",
@@ -172,7 +172,7 @@ describe("storage process-exit cleanup", () => {
 			"process.exit(0);",
 		].join("\n");
 		const child = Bun.spawn([process.execPath, "--eval", script], {
-			cwd: REPO_ROOT,
+			cwd: createTestChildDir(),
 			stdin: "ignore",
 			stdout: "ignore",
 			stderr: "pipe",
@@ -215,7 +215,7 @@ describe("storage process-exit cleanup", () => {
 			"process.exit(0);",
 		].join("\n");
 		const child = Bun.spawn([process.execPath, "--eval", script], {
-			cwd: REPO_ROOT,
+			cwd: createTestChildDir(),
 			stdin: "ignore",
 			stdout: "ignore",
 			stderr: "pipe",
@@ -256,7 +256,7 @@ describe("storage process-exit cleanup", () => {
 			"process.exit(0);",
 		].join("\n");
 		const child = Bun.spawn([process.execPath, "--eval", script], {
-			cwd: REPO_ROOT,
+			cwd: createTestChildDir(),
 			stdin: "ignore",
 			stdout: "pipe",
 			stderr: "pipe",

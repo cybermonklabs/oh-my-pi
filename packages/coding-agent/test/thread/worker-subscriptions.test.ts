@@ -6,6 +6,7 @@
  */
 import { describe, expect, it } from "bun:test";
 import * as path from "node:path";
+import { createTestChildDir } from "../../../../scripts/test-env";
 
 const probePath = path.join(import.meta.dir, "../fixtures/worker-subscription-release-probe.ts");
 
@@ -18,7 +19,7 @@ interface ProbeResult {
 
 async function probe(route: "set" | "peer-cleanups", reference: "dropped" | "held"): Promise<ProbeResult> {
 	const child = Bun.spawn([process.execPath, probePath, route, reference], {
-		cwd: path.join(import.meta.dir, "../../../.."),
+		cwd: createTestChildDir(),
 		env: { ...process.env, BUN_JSC_useConcurrentJIT: "0" },
 		stdout: "pipe",
 		stderr: "pipe",

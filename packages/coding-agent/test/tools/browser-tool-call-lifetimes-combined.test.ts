@@ -6,11 +6,10 @@
  * await), so it runs in the tool call's async context, not the aborter's.
  */
 import { expect, test } from "bun:test";
-import * as path from "node:path";
 import { chromiumAvailable } from "./chromium-probe";
+import { createTestChildDir } from "../../../../scripts/test-env";
 
 const CHROMIUM_AVAILABLE = await chromiumAvailable();
-const repoRoot = path.resolve(import.meta.dir, "../../../..");
 
 const probe = `
 import * as os from "node:os";
@@ -85,7 +84,7 @@ test.skipIf(!CHROMIUM_AVAILABLE)(
 	"a killed inline tab's pending host tool call is aborted, and its host write after the abort reaches stdout",
 	async () => {
 		const proc = Bun.spawn([process.execPath, "--eval", probe], {
-			cwd: repoRoot,
+			cwd: createTestChildDir(),
 			stdin: "ignore",
 			stdout: "pipe",
 			stderr: "pipe",

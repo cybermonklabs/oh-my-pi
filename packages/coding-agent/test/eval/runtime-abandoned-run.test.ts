@@ -5,6 +5,7 @@ import * as path from "node:path";
 import { JsRuntime, type RuntimeHooks } from "@oh-my-pi/pi-coding-agent/eval/js/shared/runtime";
 import { bindRunFacade, waitForRun } from "@oh-my-pi/pi-coding-agent/tools/run-scope";
 import { isExpectedCleanupError } from "@oh-my-pi/pi-utils/postmortem";
+import { createTestChildDir } from "../../../../scripts/test-env";
 
 const REALM_BUSY = "Cannot initialize a JS runtime while another same-realm JS runtime is running";
 
@@ -258,7 +259,7 @@ describe("JsRuntime abandoned runs", () => {
 			'process.stdout.write("SUMMARY " + JSON.stringify(summary) + "\\n");',
 		].join("\n");
 		const proc = Bun.spawn([process.execPath, "--eval", probe], {
-			cwd: path.resolve(import.meta.dir, "../../../.."),
+			cwd: createTestChildDir(),
 			stdin: "ignore",
 			stdout: "pipe",
 			stderr: "pipe",

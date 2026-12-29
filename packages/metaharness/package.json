@@ -19,12 +19,12 @@
 		"check": "oxlint . && oxfmt --check --no-error-on-unmatched-pattern 'src/**/*.{ts,tsx}' '{test,bench,examples,scripts}/**/*.ts' '*.ts' && bun run check:types",
 		"check:types": "bun check --no-script -p tsconfig.json && bun check --no-script -p src/tb/tsconfig.json && bun check --no-script -p adapters/edit/tsconfig.json && bun check --no-script -p scripts/tsconfig.json",
 		"lint": "oxlint .",
-		"serve": "bun run src/server.ts",
-		"bench:edit": "bun adapters/edit/cli.ts",
-		"bench:tb": "bun src/tb/cli.ts",
-		"bench:tb-floor": "bun scripts/tb-floor.ts",
-		"dev": "bun --hot src/server.ts",
-		"test": "bun test"
+		"serve": "bun --env-file=.env --env-file=.env.development --env-file=.env.local run src/server.ts",
+		"bench:edit": "bun --env-file=.env --env-file=.env.development --env-file=.env.local adapters/edit/cli.ts",
+		"bench:tb": "bun --env-file=.env --env-file=.env.development --env-file=.env.local src/tb/cli.ts",
+		"bench:tb-floor": "bun --env-file=.env --env-file=.env.development --env-file=.env.local scripts/tb-floor.ts",
+		"dev": "bun --hot --env-file=.env --env-file=.env.development --env-file=.env.local src/server.ts",
+		"test": "bun test --no-env-file"
 	},
 	"dependencies": {
 		"@oh-my-pi/pi-agent-core": "catalog:",

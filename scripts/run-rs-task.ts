@@ -2,7 +2,14 @@
 
 import * as path from "node:path";
 import { $ } from "bun";
+import { dropLoadedDotenv } from "./process-environment";
 import { createTestChildEnv } from "./test-env";
+
+// Bun loads no `.env` by itself in this repository (`[env] file = false` in every bunfig.toml), but
+// this runner started from another directory would load that directory's, before anything here reads
+// the environment; what it loaded so decides nothing here and reaches no child. A file the launch
+// names with `--env-file` stays (scripts/process-environment.ts).
+dropLoadedDotenv();
 
 const RUST_AFFECTING_FILE_NAMES = [
 	"Cargo.toml",

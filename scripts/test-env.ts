@@ -24,6 +24,9 @@ import * as os from "node:os";
 import * as path from "node:path";
 import censusByFile from "./test-env-names.json" with { type: "json" };
 
+/** The repository's root: this file's directory is `scripts`. */
+const REPO_ROOT = path.join(import.meta.dir, "..");
+
 /** Every name the census found, from its file-by-file record. */
 const CENSUS_NAMES: ReadonlySet<string> = new Set(Object.values(censusByFile).flat());
 
@@ -81,10 +84,41 @@ const KEEP: Record<string, string> = {
 /** The test runner's own controls: the test-runtime marker and the knobs a test reads. */
 const KEEP_PREFIXES = ["PI_TEST_", "OMP_TEST_"];
 
-/** Whether a test process starts without `name`. */
-export function isMachineEnvName(name: string): boolean {
+/** `names` in upper case: Windows matches environment names without regard to case (`Path` is `PATH`). */
+function upperCase(names: Iterable<string>): ReadonlySet<string> {
+	return new Set([...names].map(name => name.toUpperCase()));
+}
+
+const KEEP_ANY_CASE = upperCase(Object.keys(KEEP));
+const UNSEEN_ANY_CASE = upperCase(Object.keys(UNSEEN));
+const CENSUS_NAMES_ANY_CASE = upperCase(CENSUS_NAMES);
+
+/**
+ * Whether a test process starts without `name`. On Windows a name matches in any case
+ * (`oMp_Auth_Broker_Url` is `OMP_AUTH_BROKER_URL` there, and keeps its own spelling when the
+ * environment is listed); elsewhere only as written.
+ */
+export function isMachineEnvName(name: string, platform: NodeJS.Platform = process.platform): boolean {
+	if (platform === "win32") {
+		const key = name.toUpperCase();
+		if (KEEP_ANY_CASE.has(key) || KEEP_PREFIXES.some(prefix => key.startsWith(prefix))) return false;
+		return (
+			CENSUS_NAMES_ANY_CASE.has(key) ||
+			UNSEEN_ANY_CASE.has(key) ||
+			MACHINE_ENV_PREFIXES.some(prefix => key.startsWith(prefix))
+		);
+	}
 	if (name in KEEP || KEEP_PREFIXES.some(prefix => name.startsWith(prefix))) return false;
 	return CENSUS_NAMES.has(name) || name in UNSEEN || MACHINE_ENV_PREFIXES.some(prefix => name.startsWith(prefix));
+}
+
+/**
+ * Whether a child a test starts as production starts without `name`: the machine's names
+ * ({@link isMachineEnvName}) and the test-runtime marker `PI_TEST_RUNTIME`, in any case on Windows.
+ */
+export function isProductionChildDroppedName(name: string, platform: NodeJS.Platform = process.platform): boolean {
+	const key = platform === "win32" ? name.toUpperCase() : name;
+	return key === "PI_TEST_RUNTIME" || isMachineEnvName(name, platform);
 }
 
 /** The names {@link createTestEnv} sets. */
@@ -402,7 +436,7 @@ export function createProductionChildEnv(
 ): Record<string, string> {
 	const env: Record<string, string> = {};
 	for (const [name, value] of Object.entries(base)) {
-		if (value !== undefined && name !== "PI_TEST_RUNTIME" && !isMachineEnvName(name)) env[name] = value;
+		if (value !== undefined && !isProductionChildDroppedName(name)) env[name] = value;
 	}
 	const home = fs.mkdtempSync(path.join(os.tmpdir(), "omp-test-home-"));
 	removeWhenScopeEnds(home);
@@ -431,4 +465,24 @@ function removeWhenScopeEnds(dir: string): void {
 		if (!(error instanceof Error && error.message.includes("outside of the test runner"))) throw error;
 		process.on("exit", remove);
 	}
+}
+
+/**
+ * A new directory for a child a test starts to run in, removed when the scope that made it ends
+ * ({@link removeWhenScopeEnds}). A child started in the repository's root reads the developer's
+ * own `.env` there, which puts back what the preload removed (their provider keys, auth broker
+ * and its token, omp settings): Bun loads the `.env` of the directory a process starts in before
+ * any of its code runs, and omp loads it again (`packages/utils/src/env.ts`), with Bun's own
+ * loading off (`--no-env-file`) too. Neither looks in a parent directory.
+ *
+ * The directory holds only a link to the repository's `node_modules`, so a child's import of a
+ * workspace package by name (`bun --eval 'import … from "@oh-my-pi/pi-utils/env"'`) resolves as
+ * it did from the root. A site passes every path it means as an absolute one.
+ */
+export function createTestChildDir(): string {
+	const dir = path.resolve(fs.mkdtempSync(path.join(os.tmpdir(), "omp-test-cwd-")));
+	removeWhenScopeEnds(dir);
+	// A junction on Windows, which needs no privilege; other systems ignore the type.
+	fs.symlinkSync(path.join(REPO_ROOT, "node_modules"), path.join(dir, "node_modules"), "junction");
+	return dir;
 }

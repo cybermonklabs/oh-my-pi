@@ -483,6 +483,9 @@ describe("dirs module import behavior", () => {
 			delete childEnv.XDG_DATA_HOME;
 			delete childEnv.XDG_STATE_HOME;
 			delete childEnv.XDG_CACHE_HOME;
+			// As production, as a user's omp starts: a process marked as a test's reads no agent `.env`
+			// from a directory its environment does not name (src/env.ts).
+			delete childEnv.PI_TEST_RUNTIME;
 			const proc = Bun.spawn([process.execPath, probePath], {
 				cwd: root,
 				stdout: "pipe",

@@ -34,6 +34,7 @@
 import { expect, it } from "bun:test";
 import * as path from "node:path";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { createTestChildDir } from "../../../../scripts/test-env";
 
 const probePath = path.join(import.meta.dir, "../fixtures/compaction-live-context-release-probe.ts");
 
@@ -101,7 +102,7 @@ function isProbeResult(value: unknown): value is ProbeResult {
 
 async function probe(root: string): Promise<{ output: string; result: ProbeResult }> {
 	const child = Bun.spawn([process.execPath, probePath, root], {
-		cwd: path.join(import.meta.dir, "../../../.."),
+		cwd: createTestChildDir(),
 		env: {
 			...process.env,
 			HOME: path.join(root, "home"),

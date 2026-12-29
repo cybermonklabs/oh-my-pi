@@ -617,6 +617,8 @@ bun dev
 
 `bun setup` installs Bun workspaces and builds `@oh-my-pi/pi-natives`. Re-run `bun run build:native` after changing Rust crates or `packages/natives`.
 
+Bun loads no `.env` file by itself in the repository's root or a package's directory: the `bunfig.toml` there sets `[env] file = false` (Bun reads only the `bunfig.toml` of the directory it starts in, so pass `--no-env-file` elsewhere; a `bun test` started elsewhere also lacks the repository's preload, so name it there with `--preload <repository>/scripts/test-preload.ts`). `bun dev` names `.env`, `.env.development` and `.env.local` with `--env-file`, the files Bun loaded by itself with `NODE_ENV` unset, and omp still reads the project `.env` through its own loader (`.env` only, without `${...}` expansion). Settings omp reads before that loader runs (`OMP_PROFILE`, `PI_CODING_AGENT_DIR`, `OMP_CONFIG_ROOT`, `PI_NATIVES_DIR` and the like) come from your shell or a file you name: `bun --env-file=.env packages/coding-agent/src/cli.ts` runs omp from source with the root `.env`'s settings.
+
 Nix users get the pinned Bun and Rust toolchains plus all native build dependencies:
 
 ```sh

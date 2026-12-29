@@ -3,6 +3,7 @@ import * as path from "node:path";
 import { ArtifactManager } from "@oh-my-pi/pi-coding-agent/session/artifacts";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { createTestChildDir } from "../../../../scripts/test-env";
 
 interface RetentionProbeResult {
 	baselineBytes: number;
@@ -34,7 +35,7 @@ describe("SessionManager artifact terminal release", () => {
 		const probe = Bun.spawn(
 			[process.execPath, path.join(import.meta.dir, "../fixtures/sdk-artifact-retention-probe.ts")],
 			{
-				cwd: path.join(import.meta.dir, "../../../.."),
+				cwd: createTestChildDir(),
 				env: {
 					...process.env,
 					PI_CODING_AGENT_DIR: tempDir.path(),

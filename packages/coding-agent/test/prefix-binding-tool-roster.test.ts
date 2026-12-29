@@ -12,6 +12,7 @@ import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionMaintenance } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { createTestChildDir } from "../../../scripts/test-env";
 
 function createPrefixBindingModel(): Model<"anthropic-messages"> {
 	return buildModel({
@@ -483,7 +484,7 @@ describe("prefix-bound tool roster changes", () => {
 			const child = Bun.spawn(
 				[process.execPath, path.join(import.meta.dir, "fixtures/restored-reply-release-probe.ts"), reference],
 				{
-					cwd: path.join(import.meta.dir, "../../.."),
+					cwd: createTestChildDir(),
 					env: { ...process.env, BUN_JSC_useConcurrentJIT: "0" },
 					stdout: "pipe",
 					stderr: "pipe",

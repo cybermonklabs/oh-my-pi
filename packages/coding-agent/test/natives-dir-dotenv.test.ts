@@ -138,6 +138,9 @@ const run = (env, home) => {
 		await Bun.write(path.join(tempRoot, "session.ts"), script);
 		const env: Record<string, string | undefined> = { ...process.env, HOME: home, USERPROFILE: home };
 		for (const key of DIRECTORY_NAMES) delete env[key];
+		// As production, as a user's omp starts: a process marked as a test's reads no agent `.env`
+		// from a directory its environment does not name (packages/utils/src/env.ts).
+		delete env.PI_TEST_RUNTIME;
 		// Without Bun's own `.env` loading, as a compiled omp starts: omp's env.ts applies them.
 		const child = Bun.spawn([process.execPath, "--no-env-file", path.join(tempRoot, "session.ts")], {
 			cwd: project,
@@ -379,12 +382,22 @@ describe("a direct bun test run", () => {
 	});
 
 	it.each([
-		["a test file", "probe.test.ts", {}],
-		["a test file under NODE_ENV=production", "probe.test.ts", { NODE_ENV: "production" }],
-		["an entry with no test name", "fixture.ts", {}],
+		["a test file", ["probe.test.ts"], {}, []],
+		["a test file under NODE_ENV=production", ["probe.test.ts"], { NODE_ENV: "production" }, []],
+		["an entry with no test name", ["fixture.ts"], {}, []],
+		// A shell that already carries the marker, as a `bun test` a test starts has.
+		["a run started with the test marker", ["probe.test.ts"], { PI_TEST_RUNTIME: "1" }, []],
+		// Each file in a process of its own, which the coordinator starts.
+		["two files in parallel processes", ["probe.test.ts", "probe-again.test.ts"], {}, ["--parallel=2"]],
+		[
+			"two files in parallel processes, started with the test marker",
+			["probe.test.ts", "probe-again.test.ts"],
+			{ PI_TEST_RUNTIME: "1" },
+			["--parallel=2"],
+		],
 	] as const)(
 		"gives commands and workers the PI_NATIVES_DIR the test preload left, not the developer's (%s)",
-		async (_label, entry, extraEnv) => {
+		async (_label, entries, extraEnv, flags) => {
 			// The preload removes the developer's PI_NATIVES_DIR from the test process before any
 			// test module loads; /proc/self/environ still lists the environment it started with.
 			// Each thread of that process asks: the test's own thread and a worker thread it starts
@@ -400,9 +413,10 @@ const report = () => ({ seen: process.env.PI_NATIVES_DIR ?? null, command: filte
 				path.join(tempRoot, "probe-thread.ts"),
 				`import { parentPort } from "node:worker_threads";\n${report}parentPort.postMessage(report());\n`,
 			);
-			await Bun.write(
-				path.join(tempRoot, entry),
-				`import { test } from "bun:test";
+			for (const entry of entries) {
+				await Bun.write(
+					path.join(tempRoot, entry),
+					`import { test } from "bun:test";
 import { Worker } from "node:worker_threads";
 ${report}
 test("probe", async () => {
@@ -414,35 +428,51 @@ test("probe", async () => {
 	console.log("PROBE " + JSON.stringify({ main: report(), thread }));
 });
 `,
-			);
+				);
+			}
 			const run = async (launch: string | undefined) => {
-				// A developer's shell: no test marker, and NODE_ENV as the case gives it (bun test
-				// sets it to test when it is unset).
+				// A developer's shell: no test marker unless the case gives it, and NODE_ENV as the
+				// case gives it (bun test sets it to test when it is unset).
 				const env: Record<string, string | undefined> = { ...process.env, PI_NATIVES_DIR: launch, ...extraEnv };
-				delete env.PI_TEST_RUNTIME;
+				if (!("PI_TEST_RUNTIME" in extraEnv)) delete env.PI_TEST_RUNTIME;
 				if (!("NODE_ENV" in extraEnv)) delete env.NODE_ENV;
 				delete env.BUN_ENV;
-				const child = Bun.spawn([process.execPath, "test", "--preload", preload, `./${entry}`], {
-					cwd: tempRoot,
-					env,
-					stdout: "pipe",
-					stderr: "pipe",
-				});
+				const child = Bun.spawn(
+					[
+						process.execPath,
+						"test",
+						"--no-env-file",
+						...flags,
+						"--preload",
+						preload,
+						...entries.map(entry => `./${entry}`),
+					],
+					{
+						cwd: tempRoot,
+						env,
+						stdout: "pipe",
+						stderr: "pipe",
+					},
+				);
 				const [stdout, stderr, exitCode] = await Promise.all([
 					new Response(child.stdout).text(),
 					new Response(child.stderr).text(),
 					child.exited,
 				]);
 				expect({ exitCode, stderr: exitCode === 0 ? "" : stderr }).toEqual({ exitCode: 0, stderr: "" });
-				const line = `${stdout}\n${stderr}`.split("\n").find(output => output.startsWith("PROBE "));
-				if (!line) throw new Error(`the probe printed nothing:\n${stdout}\n${stderr}`);
-				return JSON.parse(line.slice("PROBE ".length));
+				const lines = `${stdout}\n${stderr}`.split("\n").filter(output => output.startsWith("PROBE "));
+				if (lines.length !== entries.length)
+					throw new Error(`the probes printed ${lines.length}:\n${stdout}\n${stderr}`);
+				return lines.map(line => JSON.parse(line.slice("PROBE ".length)));
 			};
 
-			const cleared = { seen: null, command: null, worker: null };
-			expect(await run(path.join(tempRoot, "developer-natives"))).toEqual({ main: cleared, thread: cleared });
+			const cleared = entries.map(() => ({
+				main: { seen: null, command: null, worker: null },
+				thread: { seen: null, command: null, worker: null },
+			}));
+			expect(await run(path.join(tempRoot, "developer-natives"))).toEqual(cleared);
 			// Control: a run started without it.
-			expect(await run(undefined)).toEqual({ main: cleared, thread: cleared });
+			expect(await run(undefined)).toEqual(cleared);
 		},
 		120_000,
 	);

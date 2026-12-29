@@ -4,15 +4,17 @@ import { TempDir } from "@oh-my-pi/pi-utils/temp";
 import { $ } from "bun";
 import { resolveCrossBuild } from "../packages/coding-agent/scripts/build-binary";
 import { compileCodingAgent } from "../packages/coding-agent/scripts/compile-binary";
+import { createTestChildDir } from "./test-env";
 
 const repoRoot = path.join(import.meta.dir, "..");
 
 describe("Windows release binary target", () => {
 	it("builds both Windows architecture release assets with their native runtimes", async () => {
-		const result = await $`bun scripts/ci-release-build-binaries.ts --dry-run --targets win32-x64,win32-arm64`
-			.cwd(repoRoot)
-			.quiet()
-			.nothrow();
+		const result =
+			await $`bun ${path.join(repoRoot, "scripts/ci-release-build-binaries.ts")} --dry-run --targets win32-x64,win32-arm64`
+				.cwd(createTestChildDir())
+				.quiet()
+				.nothrow();
 		expect(result.exitCode).toBe(0);
 		const output = result.text();
 		expect(output).toContain("DRY RUN bun --cwd=packages/collab-web run gen:export-viewer --check");
@@ -70,7 +72,7 @@ it("runs compiled bytecode containing dependency import.meta.resolve calls", asy
 		outfile,
 		native: null,
 	});
-	const result = await $`${outfile}`.quiet().nothrow();
+	const result = await $`${outfile}`.cwd(temp.path()).quiet().nothrow();
 	expect(result.exitCode).toBe(0);
 	expect(result.text().trim()).toBe("node:fs");
 }, 30_000);
@@ -89,7 +91,7 @@ it("runs code behind a lazy import() from a split chunk of the compiled binary",
 		outfile,
 		native: null,
 	});
-	const result = await $`${outfile}`.quiet().nothrow();
+	const result = await $`${outfile}`.cwd(temp.path()).quiet().nothrow();
 	expect(result.exitCode).toBe(0);
 	expect(result.text().trim()).toBe("lazy chunk");
 }, 30_000);

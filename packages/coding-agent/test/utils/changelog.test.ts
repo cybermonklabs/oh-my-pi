@@ -38,6 +38,7 @@ import {
 
 import { cfgStartupChangelogMode } from "@oh-my-pi/pi-coding-agent/modes/settings";
 import { CURRENT_SETUP_VERSION } from "@oh-my-pi/pi-tui/setup/setup-version";
+import { createTestChildDir } from "../../../../scripts/test-env";
 
 const CURRENT_VERSION = "2.0.0";
 const repoRoot = path.resolve(import.meta.dir, "..", "..", "..", "..");
@@ -410,6 +411,10 @@ describe.skipIf(!hasPtyHarness)("interactive startup changelog PTY smoke", () =>
 						`setupVersion: ${CURRENT_SETUP_VERSION}\ncollapseChangelog: false\n`,
 					);
 
+					// A project of its own with the repository's AGENTS.md, the context the CLI loaded
+					// when it started in the root, without the root's `.env`.
+					const project = createTestChildDir();
+					await fs.copyFile(path.join(repoRoot, "AGENTS.md"), path.join(project, "AGENTS.md"));
 					const proc = Bun.spawn(
 						[
 							"script",
@@ -419,7 +424,7 @@ describe.skipIf(!hasPtyHarness)("interactive startup changelog PTY smoke", () =>
 							"/dev/null",
 						],
 						{
-							cwd: repoRoot,
+							cwd: project,
 							stdout: "pipe",
 							stderr: "pipe",
 							env: {

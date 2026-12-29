@@ -1,11 +1,12 @@
 import { describe, expect, test } from "bun:test";
 import * as path from "node:path";
+import { createTestChildDir } from "./test-env";
 
 const repoRoot = path.join(import.meta.dir, "..");
 
 async function run(command: string[]): Promise<{ exitCode: number; stdout: string; stderr: string }> {
 	const proc = Bun.spawn(command, {
-		cwd: repoRoot,
+		cwd: createTestChildDir(),
 		stdout: "pipe",
 		stderr: "pipe",
 	});
@@ -21,7 +22,7 @@ describe("musl release artifacts", () => {
 	test("builds the requested x64 and arm64 musl asset names with Bun's musl targets", async () => {
 		const result = await run([
 			"bun",
-			"scripts/ci-release-build-binaries.ts",
+			path.join(repoRoot, "scripts/ci-release-build-binaries.ts"),
 			"--dry-run",
 			"--targets",
 			"linux-musl-x64,linux-musl-arm64",

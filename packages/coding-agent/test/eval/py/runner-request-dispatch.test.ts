@@ -1,6 +1,7 @@
 import { describe, expect, it } from "bun:test";
 import * as path from "node:path";
 import { $which } from "@oh-my-pi/pi-utils";
+import { createTestChildDir } from "../../../../../scripts/test-env";
 
 interface RunnerFrame {
 	type?: string;
@@ -17,7 +18,6 @@ interface RunnerFrame {
 
 const pythonPath = Bun.env.PYTHON ?? ($which("python3") ? "python3" : "python");
 const runnerPath = path.resolve(import.meta.dir, "../../../src/eval/py/runner.py");
-const repoRoot = path.resolve(import.meta.dir, "../../../../..");
 const encoder = new TextEncoder();
 // The Windows native-import regression below needs a real native extension to
 // trigger the loader-lock deadlock (#7985, numpy#24290); a pure-`print` cell
@@ -40,7 +40,7 @@ interface Runner {
 
 function spawnRunner(): Runner {
 	const proc = Bun.spawn([pythonPath, "-u", runnerPath], {
-		cwd: repoRoot,
+		cwd: createTestChildDir(),
 		stdin: "pipe",
 		stdout: "pipe",
 		stderr: "pipe",

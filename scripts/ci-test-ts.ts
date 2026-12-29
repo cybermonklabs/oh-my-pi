@@ -3,7 +3,14 @@
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { dropLoadedDotenv } from "./process-environment";
 import { createTestChildEnv } from "./test-env";
+
+// Bun loads no `.env` by itself in this repository (`[env] file = false` in every bunfig.toml), but
+// this runner started from another directory would load that directory's, before anything here reads
+// the environment; what it loaded so decides nothing here and reaches no child. A file the launch
+// names with `--env-file` stays (scripts/process-environment.ts).
+dropLoadedDotenv();
 
 type Mode =
 	| "all"
@@ -111,7 +118,7 @@ const nativeAndIntegrationPackages = [
 const projectToolTestCommand: TestCommand = {
 	label: ".omp/tests (project-local TUI debug tool)",
 	cwd: ".",
-	command: ["bun", "test", ...onlyFailuresArgs, "./.omp/tests/tui.test.ts"],
+	command: ["bun", "test", "--no-env-file", ...onlyFailuresArgs, "./.omp/tests/tui.test.ts"],
 	parallel: 1,
 };
 
@@ -215,7 +222,7 @@ function workspaceTestCommand(pkg: string, parallel: number, options: { extraArg
 	return {
 		label: pkg,
 		cwd: pkg,
-		command: ["bun", "test", ...extraArgs],
+		command: ["bun", "test", "--no-env-file", ...extraArgs],
 		parallel,
 	};
 }
@@ -229,7 +236,8 @@ function rustTestCommand(): TestCommand {
 	return {
 		label: "rust (cargo nextest; skipped if no Rust changes)",
 		cwd: ".",
-		command: ["bun", "scripts/run-rs-task.ts", "test:rs"],
+		// `--no-env-file`: it starts in the root, where a developer's own `.env` is.
+		command: ["bun", "--no-env-file", "scripts/run-rs-task.ts", "test:rs"],
 	};
 }
 
@@ -326,7 +334,7 @@ async function codingAgentTestCommands(bucket: CodingAgentBucket): Promise<TestC
 		commands.push({
 			label: `packages/coding-agent (${plan.label}; ${testFiles.length} files; parallel=${plan.parallel}${chunkLabel}; ${chunk.length} files)`,
 			cwd: "packages/coding-agent",
-			command: ["bun", "test", ...onlyFailuresArgs, ...chunk],
+			command: ["bun", "test", "--no-env-file", ...onlyFailuresArgs, ...chunk],
 			parallel: plan.parallel,
 		});
 	}
@@ -416,6 +424,10 @@ async function runTestCommand(testCommand: TestCommand): Promise<void> {
 	console.log(`$ ${renderedCommand}`);
 
 	if (isDryRun) {
+		// What the run would start, not what a label suggests: the directory the child gets and its
+		// argv, each as given. scripts/test-child-dir.test.ts reads this to check that every test
+		// command this runner starts in the repository's root keeps Bun from loading its `.env`.
+		console.log(`dry-run: ${JSON.stringify({ cwd: testCommand.cwd, command: testCommand.command })}`);
 		return;
 	}
 

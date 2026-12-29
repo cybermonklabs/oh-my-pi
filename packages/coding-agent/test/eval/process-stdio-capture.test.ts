@@ -1,7 +1,7 @@
 import { describe, expect, it } from "bun:test";
-import * as path from "node:path";
 import { JsRuntime, type RuntimeHooks } from "@oh-my-pi/pi-coding-agent/eval/js/shared/runtime";
 import type { EvalDisplayOutput } from "@oh-my-pi/pi-coding-agent/eval/types";
+import { createTestChildDir } from "../../../../scripts/test-env";
 
 function makeRuntime(): { runtime: JsRuntime; hooks: RuntimeHooks; texts: string[] } {
 	const texts: string[] = [];
@@ -112,7 +112,7 @@ process.stderr.write("SUMMARY " + JSON.stringify({ outcome }) + "\\n");
 describe("host writes during a run", () => {
 	it("sends a tool call's host writes, and what that host code starts, to the process's stdout", async () => {
 		const proc = Bun.spawn([process.execPath, "--eval", hostWritesProbe], {
-			cwd: path.resolve(import.meta.dir, "../../../.."),
+			cwd: createTestChildDir(),
 			stdin: "ignore",
 			stdout: "pipe",
 			stderr: "pipe",
@@ -148,7 +148,7 @@ describe("host writes during a run", () => {
 	// `#hostCall`. The host write lands after the runtime is disposed mid-call (its run abandoned).
 	it("sends an abandoned run's host writes to stdout, drops its guest's, and refuses its code after the call", async () => {
 		const proc = Bun.spawn([process.execPath, "--eval", abandonedHostWriteProbe], {
-			cwd: path.resolve(import.meta.dir, "../../../.."),
+			cwd: createTestChildDir(),
 			stdin: "ignore",
 			stdout: "pipe",
 			stderr: "pipe",

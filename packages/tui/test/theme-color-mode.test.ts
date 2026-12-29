@@ -1,7 +1,7 @@
 import * as path from "node:path";
 import { describe, expect, it } from "bun:test";
 import { colorToAnsi, detectColorMode } from "@oh-my-pi/pi-tui/theme/color";
-import { createProductionChildEnv } from "../../../scripts/test-env";
+import { createProductionChildEnv, createTestChildDir } from "../../../scripts/test-env";
 
 describe("theme color mode", () => {
 	it("emits 256-color SGR for macOS Terminal.app", () => {
@@ -22,10 +22,10 @@ describe("theme color mode", () => {
 			[
 				process.execPath,
 				"--eval",
-				'import { getSessionAccentAnsi } from "./packages/tui/src/theme/session-color.ts"; process.stdout.write(getSessionAccentAnsi("#f5e0ac") ?? "undefined");',
+				`import { getSessionAccentAnsi } from ${JSON.stringify(path.join(import.meta.dir, "../src/theme/session-color.ts"))}; process.stdout.write(getSessionAccentAnsi("#f5e0ac") ?? "undefined");`,
 			],
 			{
-				cwd: path.resolve(import.meta.dir, "../../.."),
+				cwd: createTestChildDir(),
 				// Only what the child needs to run, as production in a home of its own: any inherited
 				// terminal identity (TMUX, WT_SESSION, NO_COLOR, FORCE_COLOR, a parent omp's overrides, …)
 				// would change the detected color depth.

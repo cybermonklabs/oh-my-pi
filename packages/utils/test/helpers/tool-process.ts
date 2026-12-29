@@ -100,7 +100,7 @@ export async function belowToolScore(
 		return;
 	}
 	const pattern = `${name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`;
-	const child = Bun.spawn([process.execPath, "test", file, "--test-name-pattern", pattern], {
+	const child = Bun.spawn([process.execPath, "test", "--no-env-file", file, "--test-name-pattern", pattern], {
 		cwd: process.cwd(),
 		env: { ...Bun.env, [ALONE]: name },
 		stdin: "ignore",
