@@ -50,6 +50,8 @@ beforeEach(async () => {
 		pickers.push(props);
 		return [];
 	});
+	// The main session has something to copy too, so a picker of the wrong session would open.
+	h.session.sessionManager.appendMessage({ role: "user", content: "asked in the main session", timestamp: 1 });
 	await h.mode.init({ suppressWelcomeIntro: true });
 
 	const load = worker.manager.loadHistory.bind(worker.manager);
