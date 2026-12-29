@@ -11,6 +11,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/exec/direnv";
 import { $which, logger, TempDir } from "@oh-my-pi/pi-utils";
 import { BELOW_TOOL_SCORE, BELOW_TOOL_SCORE_TIMEOUT_MS, belowToolScore } from "../../utils/test/helpers/tool-process";
+import { useInMemorySettings } from "./helpers/settings-test-state";
 
 /** Real-direnv cases need the binary on PATH; skip cleanly when it's absent so
  *  the graceful-degradation code path (returns `null`) isn't asserted against. */
@@ -413,6 +414,7 @@ describe.skipIf(!hasDirenv)("bash executor direnv wiring (end-to-end)", () => {
 	});
 
 	it("exposes direnv-loaded vars to the command while per-call env still wins", async () => {
+		using _settings = await useInMemorySettings();
 		const root = tmp();
 		await Bun.write(path.join(root, ".envrc"), "export DIRENV_WIRE_TEST=fromdirenv\nexport OVERRIDE_ME=fromdirenv\n");
 		await allowEnvrc(root);
@@ -426,6 +428,7 @@ describe.skipIf(!hasDirenv)("bash executor direnv wiring (end-to-end)", () => {
 	});
 
 	it("removes variables the .envrc unsets from the command environment", async () => {
+		using _settings = await useInMemorySettings();
 		const root = tmp();
 		await Bun.write(path.join(root, ".envrc"), "unset PI_DIRENV_UNSET_E2E\n");
 		await allowEnvrc(root);

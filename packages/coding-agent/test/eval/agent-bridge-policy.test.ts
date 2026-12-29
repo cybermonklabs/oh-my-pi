@@ -24,6 +24,7 @@ import { AgentOutputManager } from "../../src/task/output-manager";
 import type { AgentDefinition } from "../../src/task/types";
 import type { AgentProgress, SingleResult, StructuredSubagentOutput } from "@oh-my-pi/pi-tui/tools/task";
 import type { ToolSession } from "../../src/tools";
+import { useInMemorySettings } from "../helpers/settings-test-state";
 
 const taskAgent = {
 	name: "task",
@@ -722,6 +723,7 @@ describe("agent() through eval runtimes", () => {
 			}),
 		);
 
+		using _settings = await useInMemorySettings(tempDir.path());
 		const result = await executePython(
 			'import json\nplain = agent("hi")\nstructured = agent("structured", schema={"type": "object"})\nnode = agent("handle", schema={"type": "object"})\ntext, data, node_data = wait([plain, structured, node])\nprint(text)\nprint(json.dumps(data))\nprint(json.dumps({"data": node_data, "handle": node.handle, "id": node.id}))',
 			{
@@ -748,6 +750,7 @@ describe("agent() through eval runtimes", () => {
 
 	it("runs Python agent handles concurrently and returns results in input order", async () => {
 		using tempDir = TempDir.createSync("@omp-eval-agent-py-handles-");
+		using _settings = await useInMemorySettings(tempDir.path());
 		const { session, sessionFile, sessionId } = makeEvalSession(tempDir, "py-agent-handles");
 		mockAgents();
 		const overlap = spyOverlapBarrier(4);

@@ -7,6 +7,7 @@ import type { EvalPreludeDefinition } from "@oh-my-pi/pi-coding-agent/eval/prelu
 import { disposeAllKernelSessions, executePython } from "@oh-my-pi/pi-coding-agent/eval/py/executor";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import { createBrowserPrelude } from "@oh-my-pi/pi-coding-agent/tools/browser";
+import { useInMemorySettings } from "../helpers/settings-test-state";
 import { chromiumAvailable } from "../tools/chromium-probe";
 
 interface FacadeResponse {
@@ -292,6 +293,7 @@ describe("browser facade in real Eval runtimes", () => {
 	});
 
 	it("unwraps values, prints host text, and preserves Python helper chains in a real kernel", async () => {
+		using _settings = await useInMemorySettings();
 		const calls: unknown[] = [];
 		let definitions: readonly EvalPreludeDefinition[] = [];
 		const session = makeSession(() => definitions);
@@ -346,6 +348,7 @@ describe("browser facade in real Eval runtimes", () => {
 	});
 
 	it("forwards Python open timeout and persist side by side (issue #8246 review)", async () => {
+		using _settings = await useInMemorySettings();
 		const calls: unknown[] = [];
 		let definitions: readonly EvalPreludeDefinition[] = [];
 		const session = makeSession(() => definitions);

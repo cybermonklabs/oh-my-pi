@@ -5,6 +5,7 @@ import { disposeAllKernelSessions, executePython } from "@oh-my-pi/pi-coding-age
 import type { KernelExecuteResult } from "@oh-my-pi/pi-coding-agent/eval/py/kernel";
 import * as pythonKernel from "@oh-my-pi/pi-coding-agent/eval/py/kernel";
 import { getProjectDir, TempDir } from "@oh-my-pi/pi-utils";
+import { scopeInMemorySettingsForSuite } from "../helpers/settings-test-state";
 
 class FakeKernel {
 	execute = vi.fn(async () => this.result);
@@ -31,6 +32,8 @@ const OK_RESULT: KernelExecuteResult = {
 	timedOut: false,
 	stdinRequested: false,
 };
+
+scopeInMemorySettingsForSuite();
 
 afterEach(async () => {
 	vi.restoreAllMocks();
