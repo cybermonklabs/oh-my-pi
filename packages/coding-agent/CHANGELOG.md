@@ -4,8 +4,8 @@
 
 ### Added
 
-- URL reads of `api.github.com` (`read`, `grep` and the GitHub page handler) send a GitHub token when one is available: `GH_TOKEN`, then `GITHUB_TOKEN`, then the token the new `fetch.githubCredentialCommand` setting answers for the owner the URL names (a git credential helper command, such as `["gh", "auth", "git-credential"]`). The token goes to no other host, is dropped on a redirect to another host, and appears in no output or error.
-- New setting `fetch.githubCallLogDir` (or `OMP_GITHUB_CALL_LOG_DIR`): each URL read of `api.github.com` that sends a token appends one JSON line to a log in that directory (path without the query, owner, token kind and HTTP status; never the token)
+- URL reads of `api.github.com` (`read`, `grep` and the GitHub page handler) send a GitHub token when one is available: `GH_TOKEN`, then `GITHUB_TOKEN`, then the token the new `fetch.githubCredentialCommand` setting answers for the owner the URL names (a git credential helper command, such as `["gh", "auth", "git-credential"]`). Both environment names are read from the environment omp was launched with, and the command runs in the directory omp was launched in, so a repository being read cannot choose the identity or the program. The token goes with a GET or a HEAD only, to no other host, is dropped on a redirect to another host, and appears in no output or error, not even when the answer repeats it.
+- New setting `fetch.githubCallLogDir` (or `OMP_GITHUB_CALL_LOG_DIR`): every request of a URL read of `api.github.com` that carries a token appends one JSON line to a log in that directory (path without the query, owner, token kind and HTTP status; never the token). A read that asks again under another user agent, or retries, writes one line of its own, because each request spends the authenticated quota.
 
 ### Changed
 

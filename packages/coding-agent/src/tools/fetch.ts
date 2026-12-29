@@ -1204,12 +1204,13 @@ async function renderUrl(
 	const load = (skipBodyForContentType: (contentType: string) => boolean) =>
 		withGithubApiToken(
 			url,
-			authorization =>
+			(authorization, onRequest) =>
 				loadPage(url, {
 					timeout,
 					signal,
 					skipBodyForContentType,
 					headers: authorization ? { Authorization: authorization } : undefined,
+					onResponse: status => onRequest(status),
 				}),
 			{ settings, signal },
 		);

@@ -126,12 +126,14 @@ export async function fetchGitHubApi(
 		};
 
 		const url = githubApiUrl(endpoint);
-		const response = await withGithubApiToken(url, authorization =>
-			fetch(url, {
+		const response = await withGithubApiToken(url, async (authorization, onRequest) => {
+			const answer = await fetch(url, {
 				signal: requestSignal,
 				headers: authorization ? { ...headers, Authorization: authorization } : headers,
-			}),
-		);
+			});
+			onRequest(answer.status);
+			return answer;
+		});
 
 		if (!response.ok) {
 			return { data: null, ok: false };
@@ -600,11 +602,12 @@ async function fetchGitHubJobLogs(
 
 	// 302 → signed log URL on a different origin; fetch strips Authorization on the cross-origin hop.
 	const url = githubApiUrl(`/repos/${owner}/${repo}/actions/jobs/${jobId}/logs`);
-	const result = await withGithubApiToken(url, authorization =>
+	const result = await withGithubApiToken(url, (authorization, onRequest) =>
 		loadPage(url, {
 			timeout,
 			headers: authorization ? { ...headers, Authorization: authorization } : headers,
 			signal,
+			onResponse: status => onRequest(status),
 		}),
 	);
 	return result.ok && result.content ? { content: result.content, truncated: Boolean(result.truncated) } : null;

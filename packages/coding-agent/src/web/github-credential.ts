@@ -93,19 +93,25 @@ export function githubApiOwner(url: string): string | undefined {
  */
 export async function withGithubApiToken<T extends { status?: number }>(
 	url: string,
-	send: (authorization: string | undefined) => Promise<T>,
+	send: (authorization: string | undefined, onRequest: (status: number | undefined) => void) => Promise<T>,
 	options: { settings?: Settings; signal?: AbortSignal; method?: string } = {},
 ): Promise<T> {
 	const owner = githubApiOwner(url);
-	if (owner === undefined) return send(undefined);
+	const unauthenticated = () => send(undefined, () => {});
+	if (owner === undefined) return unauthenticated();
 	// A read, never a write: a token of the session goes with no request that changes anything.
-	if (options.method !== undefined && options.method !== "GET" && options.method !== "HEAD") return send(undefined);
+	if (options.method !== undefined && options.method !== "GET" && options.method !== "HEAD") {
+		return unauthenticated();
+	}
 	const command = credentialCommand(options.settings);
 	const found = await findToken(owner, command, options.signal);
-	if (!found) return send(undefined);
+	if (!found) return unauthenticated();
 	const { token, answer } = found;
-	let result = withoutToken(await send(`Bearer ${token.value}`), token.value);
-	recordRead(url, owner, token.source, result.status, options.settings);
+	// One record per request the token went with: a read that rotates or retries spends the
+	// authenticated quota once for each try, and the census counts requests, not reads.
+	const recorder = (source: TokenSource) => (status: number | undefined) =>
+		recordRead(url, owner, source, status, options.settings);
+	let result = withoutToken(await send(`Bearer ${token.value}`, recorder(token.source)), token.value);
 	// A 401 from another origin after a redirect is no answer about this token.
 	const refused =
 		result.status === 401 && onApiOrigin(result as { finalUrl?: string }) && token.source !== "inherited";
@@ -115,8 +121,10 @@ export async function withGithubApiToken<T extends { status?: number }>(
 		if (commandAnswers.get(key) === answer) commandAnswers.delete(key);
 		const renewed = await findToken(owner, command, options.signal);
 		if (renewed && renewed.token.value !== token.value) {
-			result = withoutToken(await send(`Bearer ${renewed.token.value}`), renewed.token.value);
-			recordRead(url, owner, renewed.token.source, result.status, options.settings);
+			result = withoutToken(
+				await send(`Bearer ${renewed.token.value}`, recorder(renewed.token.source)),
+				renewed.token.value,
+			);
 		}
 	}
 	return result;
@@ -246,7 +254,7 @@ async function askCommand(owner: string, command: readonly string[]): Promise<Gi
 }
 
 /**
- * Appends one JSON line for an authenticated read to `<dir>/<UTC day>/<host>.jsonl`, where `<dir>` is
+ * Appends one JSON line for one authenticated request to `<dir>/<UTC day>/<host>.jsonl`, where `<dir>` is
  * `OMP_GITHUB_CALL_LOG_DIR`, else the user setting `fetch.githubCallLogDir`, when it is an absolute
  * directory. The fields are those of a GitHub CLI call log. Holds no token and no query string. A
  * record that cannot be written is dropped.

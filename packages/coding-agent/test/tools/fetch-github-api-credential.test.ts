@@ -7,6 +7,7 @@ import { bindEffects } from "@oh-my-pi/pi-coding-agent/config/registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
+import { fetchBinary } from "@oh-my-pi/pi-coding-agent/web/scrapers/utils";
 import {
 	githubApiOwner,
 	resetGithubApiTokenForTests,
@@ -174,6 +175,23 @@ esac
 		return fs.existsSync(path.join(scratch, "runs.log")) ? command.runs() : 0;
 	}
 
+	function callRecords(): Record<string, unknown>[] {
+		const lines: Record<string, unknown>[] = [];
+		for (const day of fs.existsSync(path.join(scratch, "calls")) ? fs.readdirSync(path.join(scratch, "calls")) : []) {
+			for (const file of fs.readdirSync(path.join(scratch, "calls", day))) {
+				// The day comes from each record's own time, so a run across UTC midnight still reads.
+				expect(file).toBe(`${os.hostname().replace(/[^A-Za-z0-9._-]/g, "_")}.jsonl`);
+				const text = fs.readFileSync(path.join(scratch, "calls", day, file), "utf8");
+				for (const line of text.trimEnd().split("\n")) {
+					const record = JSON.parse(line) as { time?: string };
+					expect(day).toBe(String(record.time).slice(0, 10));
+					lines.push(record);
+				}
+			}
+		}
+		return lines;
+	}
+
 	describe("which token is sent", () => {
 		it.each([
 			{
@@ -294,12 +312,15 @@ esac
 	describe("where the token goes", () => {
 		it("never sends the token to a host that is not GitHub's API", async () => {
 			process.env.GH_TOKEN = ENV_TOKEN;
-			serveApi();
+			const api = serveApi();
 			const other = serve();
 
 			await read(`${other.origin}/repos/acme/widgets`);
+			// The control, in the same test: the same token does go to the API host.
+			await read(`${api.origin}/repos/acme/widgets`);
 
 			expect(other.seen).toEqual([{ path: "/repos/acme/widgets", authorization: null }]);
+			expect(api.seen).toEqual([{ path: "/repos/acme/widgets", authorization: `Bearer ${ENV_TOKEN}` }]);
 		});
 
 		it("ignores a GITHUB_API_URL, which a project's .env can set", async () => {
@@ -445,21 +466,6 @@ esac
 	});
 
 	describe("call records", () => {
-		function records(): Record<string, unknown>[] {
-			const lines: Record<string, unknown>[] = [];
-			for (const day of fs.existsSync(path.join(scratch, "calls"))
-				? fs.readdirSync(path.join(scratch, "calls"))
-				: []) {
-				for (const file of fs.readdirSync(path.join(scratch, "calls", day))) {
-					expect(day).toBe(new Date().toISOString().slice(0, 10));
-					expect(file).toBe(`${os.hostname().replace(/[^A-Za-z0-9._-]/g, "_")}.jsonl`);
-					const text = fs.readFileSync(path.join(scratch, "calls", day, file), "utf8");
-					for (const line of text.trimEnd().split("\n")) lines.push(JSON.parse(line));
-				}
-			}
-			return lines;
-		}
-
 		it.each([
 			{ kind: "an App installation token", answers: [APP_TOKEN], env: {}, token: "installation" },
 			{ kind: "another token from the command", answers: [PERSONAL_TOKEN], env: {}, token: "fallback" },
@@ -476,7 +482,7 @@ esac
 			await read(`${api.origin}/repos/acme/widgets/issues?state=open`);
 			await read(`${api.origin}/repos/acme/missing`);
 
-			const lines = records();
+			const lines = callRecords();
 			expect(lines).toHaveLength(2);
 			expect(lines[0]).toMatchObject({
 				command: "omp-read",
@@ -524,7 +530,26 @@ esac
 			fs.rmSync(path.join(day, `${host}.jsonl`));
 			resetGithubApiTokenForTests(api.origin);
 			await read(`${api.origin}/repos/acme/widgets`);
-			expect(records()).toHaveLength(1);
+			expect(callRecords()).toHaveLength(1);
+		});
+
+		it("records every authenticated request of one read, with its own status", async () => {
+			process.env.GH_TOKEN = ENV_TOKEN;
+			process.env.OMP_GITHUB_CALL_LOG_DIR = path.join(scratch, "calls");
+			// The first user agent is refused with a 429; the fetcher asks again, and both
+			// requests spend the token's quota.
+			const api = serveApi(request =>
+				request.headers.get("user-agent")?.startsWith("curl/")
+					? new Response("Too Many Requests", { status: 429, headers: { "retry-after": "0" } })
+					: Response.json({ full_name: "acme/widgets" }),
+			);
+
+			await read(`${api.origin}/repos/acme/widgets`);
+
+			expect(api.seen.map(request => request.authorization)).toEqual([`Bearer ${ENV_TOKEN}`, `Bearer ${ENV_TOKEN}`]);
+			expect(callRecords().map(record => record.http_status)).toEqual([429, 200]);
+			expect(callRecords().map(record => record.exit_code)).toEqual([1, 0]);
+			expect(callRecords().map(record => record.path)).toEqual(["/repos/acme/widgets", "/repos/acme/widgets"]);
 		});
 
 		it("records a read into the directory the user setting names", async () => {
@@ -534,7 +559,7 @@ esac
 
 			await read(`${api.origin}/repos/acme/widgets`);
 
-			expect(records()).toEqual([expect.objectContaining({ path: "/repos/acme/widgets", token: "inherited" })]);
+			expect(callRecords()).toEqual([expect.objectContaining({ path: "/repos/acme/widgets", token: "inherited" })]);
 		});
 
 		it("records a read only into the directory OMP_GITHUB_CALL_LOG_DIR names when the setting names another", async () => {
@@ -544,7 +569,7 @@ esac
 
 			await read(`${api.origin}/repos/acme/widgets`);
 
-			expect(records()).toHaveLength(1);
+			expect(callRecords()).toHaveLength(1);
 			expect(fs.existsSync(path.join(scratch, "setting-calls"))).toBe(false);
 		});
 	});
@@ -646,6 +671,56 @@ esac
 			fs.writeFileSync(path.join(scratch, "go"), ""); // Let the command end.
 		});
 	});
+
+	it("sends the token with a binary re-fetch of an API URL, and records that request", async () => {
+		process.env.GH_TOKEN = ENV_TOKEN;
+		process.env.OMP_GITHUB_CALL_LOG_DIR = path.join(scratch, "calls");
+		const api = serveApi(() => new Response(new Uint8Array([1, 2, 3]), { headers: { "content-type": "image/png" } }));
+
+		const binary = await fetchBinary(`${api.origin}/repos/acme/widgets/raw.png`);
+
+		expect(binary.ok).toBe(true);
+		expect(api.seen).toEqual([{ path: "/repos/acme/widgets/raw.png", authorization: `Bearer ${ENV_TOKEN}` }]);
+		expect(callRecords().map(record => record.path)).toEqual(["/repos/acme/widgets/raw.png"]);
+	});
+
+	it("sends no token with a binary re-fetch of another host", async () => {
+		process.env.GH_TOKEN = ENV_TOKEN;
+		serveApi();
+		const other = serve(() => new Response(new Uint8Array([1, 2, 3]), { headers: { "content-type": "image/png" } }));
+
+		await fetchBinary(`${other.origin}/repos/acme/widgets/raw.png`);
+
+		expect(other.seen).toEqual([{ path: "/repos/acme/widgets/raw.png", authorization: null }]);
+	});
+
+	it("never sends the credential command's stderr to omp's own", async () => {
+		const script = path.join(scratch, "noisy-command");
+		fs.writeFileSync(script, `#!/bin/sh\necho "token ${APP_TOKEN}" >&2\necho password=${APP_TOKEN}\n`, {
+			mode: 0o755,
+		});
+		const child = Bun.spawnSync({
+			cmd: [
+				process.execPath,
+				"--eval",
+				`const { withGithubApiToken, resetGithubApiTokenForTests } = await import("@oh-my-pi/pi-coding-agent/web/github-credential");
+				const { Settings } = await import("@oh-my-pi/pi-coding-agent/config/settings");
+				resetGithubApiTokenForTests("https://api.github.com");
+				const settings = Settings.isolated({ "fetch.githubCredentialCommand": [${JSON.stringify(script)}] });
+				const sent = await withGithubApiToken("https://api.github.com/repos/acme/widgets", async authorization => {
+					process.stdout.write(authorization ? "GOT TOKEN\\n" : "NO TOKEN\\n");
+					return { status: 200 };
+				}, { settings });
+				void sent;`,
+			],
+			cwd: process.cwd(),
+			env: { ...process.env, GH_TOKEN: "", GITHUB_TOKEN: "", OMP_GITHUB_CALL_LOG_DIR: "" },
+		});
+		const stderr = child.stderr.toString();
+
+		expect(child.stdout.toString()).toContain("GOT TOKEN"); // The control: the command did answer.
+		for (const secret of ALL_TOKENS) expect(stderr).not.toContain(secret);
+	}, 60_000);
 
 	it("sends no token with a request that is no GET or HEAD", async () => {
 		process.env.GH_TOKEN = ENV_TOKEN;

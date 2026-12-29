@@ -189,15 +189,18 @@ export async function fetchBinary(url: string, timeout: number = 20, signal?: Ab
 		// A read of GitHub's REST API carries the session's GitHub token, as the first read did.
 		const response = await withGithubApiToken(
 			url,
-			authorization =>
-				fetch(url, {
+			async (authorization, onRequest) => {
+				const answer = await fetch(url, {
 					signal: requestSignal,
 					headers: {
 						"User-Agent": "Mozilla/5.0 (compatible; TextBot/1.0)",
 						...(authorization ? { Authorization: authorization } : {}),
 					},
 					redirect: "follow",
-				}),
+				});
+				onRequest(answer.status);
+				return answer;
+			},
 			{ signal },
 		);
 

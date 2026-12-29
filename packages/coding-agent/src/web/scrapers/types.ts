@@ -119,6 +119,12 @@ export interface LoadPageOptions {
 	 * payload as binary; this avoids streaming + decoding huge binaries twice.
 	 */
 	skipBodyForContentType?: (contentType: string) => boolean;
+	/**
+	 * Called once for every request this read sends, with the answer's status, or undefined when the
+	 * request failed in transport. A caller that pays per request (a quota, a call log) counts here:
+	 * one read can rotate the user agent or retry, and each try is a request of its own.
+	 */
+	onResponse?: (status: number | undefined, finalUrl: string) => void;
 }
 
 export interface LoadPageResult {
@@ -157,6 +163,7 @@ function parseRetryAfterMs(value: string | null): number {
  */
 export async function loadPage(url: string, options: LoadPageOptions = {}): Promise<LoadPageResult> {
 	const { timeout = 20, headers = {}, maxBytes = MAX_BYTES, signal, method = "GET", body } = options;
+	const onResponse = options.onResponse;
 
 	let lastError: string | undefined;
 	let lastBlockedResponse: LoadPageResult | undefined;
@@ -194,6 +201,7 @@ export async function loadPage(url: string, options: LoadPageOptions = {}): Prom
 			}
 
 			const response = await fetch(url, requestInit);
+			onResponse?.(response.status, response.url);
 
 			const rawContentType = response.headers.get("content-type") ?? "";
 			const contentType = rawContentType.split(";")[0]?.trim().toLowerCase() ?? "";
@@ -279,6 +287,7 @@ export async function loadPage(url: string, options: LoadPageOptions = {}): Prom
 			if (signal?.aborted) {
 				throw new ToolAbortError();
 			}
+			onResponse?.(undefined, url);
 			lastError = error instanceof Error ? error.message : String(error);
 			if (attempt === USER_AGENTS.length - 1) {
 				return lastBlockedResponse ?? { content: "", contentType: "", finalUrl: url, ok: false, error: lastError };
