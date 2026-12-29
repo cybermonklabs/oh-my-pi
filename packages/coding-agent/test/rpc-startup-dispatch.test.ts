@@ -41,6 +41,15 @@ const SERIAL_COMMAND_MS = 3_000;
  * so a regression fails its case instead of hanging the suite.
  */
 const EXIT_BUDGET_MS = HELD_HANDLER_MS + 15_000;
+/**
+ * How long the stdin-close case below waits for the ready frame, which the agent writes once it has
+ * loaded: its cold start. That case's clock starts at the ready frame, so the cold start is not part
+ * of what it bounds; this bound is the 30 s the other cases allow a first frame after the spawn. On
+ * a loaded 2-CPU runner the cold start measured 1.3 to 4.0 s in 19 of 20 runs and 11.1 s in one,
+ * which, with the 8.0 s that agent then took to close its output, failed the old clock started at
+ * the spawn.
+ */
+const READY_BUDGET_MS = 30_000;
 
 /**
  * Spawn the RPC agent `fixture` names in `temp`, with a minimal environment: the child must not read
@@ -845,7 +854,11 @@ describe("RPC startup input dispatch", () => {
 		try {
 			let recording = false;
 			const answers = new Map<string, Record<string, unknown>>();
+			const ready = Promise.withResolvers<void>();
 			const outputEnded = Promise.withResolvers<void>();
+			// Awaited below once the ready wait has passed; a read error before the ready frame fails
+			// that wait instead, and must not leave this one rejected unobserved.
+			outputEnded.promise.catch(() => {});
 			void (async () => {
 				for await (const frame of readJsonl<unknown>(child.stdout as ReadableStream<Uint8Array>)) {
 					if (!isRecord(frame)) continue;
@@ -861,15 +874,22 @@ describe("RPC startup input dispatch", () => {
 						// Closed behind the three: the agent reads them during startup and runs its EOF
 						// path once startup is over.
 						child.stdin.end();
+						ready.resolve();
 						continue;
 					}
 					if (frame.type === "live_phase" && frame.phase === "listening") recording = true;
 					if (typeof frame.id === "string") answers.set(frame.id, frame);
 				}
+				// A no-op once the ready frame came; otherwise it is what the ready wait below reports.
+				ready.reject(new Error("the agent closed its output before it wrote its ready frame"));
 				outputEnded.resolve();
 			})().catch((readError: unknown) => {
+				ready.reject(readError);
 				outputEnded.reject(readError);
 			});
+			// The case's clock starts at the ready frame, when the frames go out and stdin closes: what
+			// it bounds is the EOF path, not the agent's cold start before that frame.
+			await withTimeout(ready.promise, READY_BUDGET_MS, "the agent wrote no ready frame");
 			await withTimeout(
 				outputEnded.promise,
 				EXIT_BUDGET_MS,
