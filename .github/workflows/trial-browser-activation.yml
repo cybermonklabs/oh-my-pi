@@ -25,9 +25,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: gesture-calls, commit: d583b3ca0ec28d8e3f1026c7860ffec008acbb01, natives: "52450017624" }
+          - { name: line, commit: d583b3ca0ec28d8e3f1026c7860ffec008acbb01, test: "a16b11ed9b8ce32d54e2a13ff715f8ad304cfa34", n: 20, probe: 0 }
+          - { name: own-watchdog-only, commit: "a16b11ed9b8ce32d54e2a13ff715f8ad304cfa34", test: "a16b11ed9b8ce32d54e2a13ff715f8ad304cfa34", n: 20, probe: 0 }
+          - { name: repaired, commit: "eec7bf36657ad44c64597afcee3f348b11c8b424", test: "eec7bf36657ad44c64597afcee3f348b11c8b424", n: 100, probe: 300 }
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -51,7 +53,7 @@ jobs:
         with:
           name: sc-natives
           path: ${{ github.workspace }}/tree/packages/natives/native
-          run-id: ${{ matrix.natives }}
+          run-id: "52450017624"
           github-token: ${{ github.token }}
       - name: The only addon a workspace load reads
         run: bash tool/.github/sami-checks/bun.sh addon
@@ -63,11 +65,18 @@ jobs:
           res="$GITHUB_WORKSPACE/res"; mkdir -p "$res"
           git -C tree rev-parse HEAD
           cd tree/packages/coding-agent
-          e=0
+          f=test/tools/browser-interactions.test.ts
+          git fetch -q --depth 1 origin ${{ matrix.test }} && git checkout -q FETCH_HEAD -- "$f" || exit 2
+          git status --porcelain; git hash-object "$f"
+          timeout 2400 bun test --isolate "./$f" -t "fill ends with key events|leaves an activation spent" --rerun-each ${{ matrix.n }} > "$res/test.log" 2>&1
+          e=$?
+          grep -E '^ *[0-9]+ (pass|fail)$|^Ran ' "$res/test.log"
+          grep -E '^\((pass|fail)\) ' "$res/test.log" | sed -E 's/ \[[0-9.]+ms\]$//' | sort | uniq -c
+          [ ${{ matrix.probe }} = 0 ] && exit $e
           for p in "$GITHUB_WORKSPACE"/tool/.github/trial/*.test.ts; do
             [ -f "$p" ] || continue
             n=$(basename "$p"); cp "$p" "test/tools/$n"
-            PROBE_N=300 timeout 1200 bun test --isolate "./test/tools/$n" > "$res/$n.log" 2>&1
+            PROBE_N=${{ matrix.probe }} timeout 1200 bun test --isolate "./test/tools/$n" > "$res/$n.log" 2>&1
             echo "PROBE $n exit $?"
             grep -E '^PROBE|error:' "$res/$n.log" | cut -c1-600 | head -300
           done
