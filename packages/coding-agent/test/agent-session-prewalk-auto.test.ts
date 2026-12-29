@@ -1057,6 +1057,140 @@ describe("AgentSession auto-prewalk", () => {
 			},
 		);
 
+		// `/new` and a new auto task end an explicit choice's ownership of the hand-off with no selection
+		// (`SessionCommitPoint.endHandoffOwnership`): a tagged task that started before either one neither withdraws its
+		// prewalk return nor records one after it.
+		it.each([
+			{ name: "a tagged task started before /new neither withdraws nor records after it", end: "new-session" },
+			{
+				name: "a tagged task started before a new auto task neither withdraws nor records after it",
+				end: "auto-task",
+			},
+		] as const)("$name", async ({ end }) => {
+			const nextTask = "summarize the sync engine for the changelog";
+			const judgeReached = Promise.withResolvers<void>();
+			const releaseJudge = Promise.withResolvers<void>();
+			stubJudge([PREWALK, PREWALK, DIRECT], {
+				request: nextTask,
+				hold: releaseJudge.promise,
+				requested: judgeReached.resolve,
+			});
+			const f = createFixture([...cycle(), done("independent request"), done("next task")], { auto: "on" });
+			await f.session.prompt(TASK);
+			expect(f.session.model?.id).toBe(f.target.id);
+			const requestsBefore = f.requested.length;
+			const modelChanges = () =>
+				f.session.sessionManager
+					.getEntries()
+					.flatMap(entry => (entry.type === "model_change" ? [[entry.model, entry.role]] : []));
+			const modelsBefore = modelChanges();
+			const noticesBefore = [...f.notices];
+			const independent = "independent work before a follow-up";
+			const followUp = "start another planning task";
+			const entered = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			const credentialsEntered = Promise.withResolvers<Model>();
+			const credentials = Promise.withResolvers<string>();
+			let holdCredentials = false;
+			const removeGate = f.session.agent.addBeforeModelCall(async context => {
+				const messages = JSON.stringify(context.messages);
+				if (messages.includes(followUp)) holdCredentials = true;
+				else if (messages.includes(independent)) {
+					entered.resolve();
+					await release.promise;
+				}
+			});
+			f.session.agent.getApiKey = model => () => {
+				if (!holdCredentials) return "test-key";
+				credentialsEntered.resolve(model);
+				return credentials.promise;
+			};
+			const running = f.session.agent.prompt(independent);
+			const tag = "bridge-msg-1";
+			let next: Promise<boolean> | undefined;
+			try {
+				await withTimeout(entered.promise, 2_000, "the independent request did not reach its model gate");
+				expect(await sendSessionUserInput(f.session, followUp, { tag, deliverAs: "followUp" })).toEqual({
+					handled: "prompt",
+				});
+				release.resolve();
+				const draftedModel = await withTimeout(
+					credentialsEntered.promise,
+					2_000,
+					"the follow-up did not reach credentials",
+				);
+				// The tagged task's prewalk return committed and is journaled: until an end of ownership, a withdrawal
+				// would put the handed-off model back.
+				const planningChange = [`${f.primary.provider}/${f.primary.id}`, PREWALK_MODEL_CHANGE_ROLE];
+				expect({
+					drafted: draftedModel.id,
+					requested: f.session.requestedModel?.id,
+					delta: modelChanges().slice(modelsBefore.length),
+				}).toEqual({ drafted: f.primary.id, requested: f.primary.id, delta: [planningChange] });
+				// The interrupt stops the run before its request; the tagged follow-up is not withdrawn by it.
+				const aborting = f.session.abort({ reason: USER_INTERRUPT_LABEL });
+				credentials.resolve("test-key");
+				await aborting;
+				await running;
+				await f.session.waitForIdle();
+				expect(f.requested.slice(requestsBefore)).toEqual([f.target.id]);
+
+				const state = () => ({
+					requested: f.session.requestedModel?.id,
+					effort: f.session.configuredThinkingLevel(),
+					models: modelChanges(),
+				});
+				let atEnd: ReturnType<typeof state>;
+				if (end === "new-session") {
+					expect(await f.session.newSession()).toBe(true);
+					atEnd = state();
+					// /new took the tagged follow-up with the session it left.
+					expect(f.session.withdrawQueued([tag], { forInterrupt: true }).withdrawn).toEqual([]);
+				} else {
+					// A new auto task starts: its judgment holds it before its run takes any queued input.
+					next = f.session.prompt(nextTask);
+					await withTimeout(judgeReached.promise, 2_000, "the new task did not reach its judgment");
+					atEnd = state();
+					// The withdrawal reaches the tagged follow-up the new task left queued.
+					expect(f.session.withdrawQueued([tag], { forInterrupt: true }).withdrawn).toEqual([
+						expect.objectContaining({ tag }),
+					]);
+				}
+				for (let turn = 0; turn < 20; turn++) {
+					const yielded = Promise.withResolvers<void>();
+					setImmediate(yielded.resolve);
+					await yielded.promise;
+				}
+				// No withdrawal of the prewalk return and no record of one: the session keeps the planning model the
+				// return selected, at its effort.
+				expect(state()).toEqual(atEnd);
+				expect({ requested: atEnd.requested, effort: atEnd.effort }).toEqual({
+					requested: f.primary.id,
+					effort: Effort.High,
+				});
+				if (end === "auto-task") expect(atEnd.models).toEqual([...modelsBefore, planningChange]);
+				expect(f.notices).toEqual(noticesBefore);
+				if (next) {
+					releaseJudge.resolve();
+					await next;
+					await f.session.waitForIdle();
+					expect({
+						request: f.requested.at(-1),
+						followUpSent: f.contexts.at(-1)?.includes(followUp),
+						now: state(),
+					}).toEqual({ request: f.primary.id, followUpSent: false, now: atEnd });
+				}
+			} finally {
+				release.resolve();
+				credentials.resolve("test-key");
+				releaseJudge.resolve();
+				removeGate();
+				if (f.session.isStreaming) await f.session.abort({ reason: USER_INTERRUPT_LABEL });
+				await running;
+				await next;
+			}
+		});
+
 		it("P2: a withdrawal whose restored model a host resolver serves on another API does not put the inherited cache key on that API", async () => {
 			stubJudge([PREWALK, PREWALK]);
 			const f = await createSdkFixture([
