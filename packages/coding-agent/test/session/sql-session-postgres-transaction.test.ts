@@ -695,6 +695,10 @@ function answer(
 				.map(([sha256, blob]) => ({ sha256, byte_len: blob.byteLen })),
 		);
 	}
+	// The database's clock, which the sweep measures gc's write grace from.
+	if (sql === "SELECT (extract(epoch from clock_timestamp()) * 1000)::bigint AS now_ms") {
+		return reply([{ now_ms: Date.now() }]);
+	}
 
 	if (sql.startsWith(`INSERT INTO ${REFS} `)) {
 		const sha256 = String(bound[1]);
@@ -2291,7 +2295,7 @@ const OPERATIONS = {
 			// A reference a session deleted without its references left, and an image nothing references.
 			fake.server.refs.push({ path: GONE, sha256: ICON_HASH });
 			const storage = await claiming(fake);
-			expect(await storage.blobTier.sweep(new Set(), Date.now() + 60_000, true)).toEqual({
+			expect(await storage.blobTier.sweep(new Set(), -60_000, true)).toEqual({
 				candidates: 2,
 				deleted: 2,
 				bytes: ICON.byteLength + IMAGE.byteLength,
@@ -2301,6 +2305,7 @@ const OPERATIONS = {
 			[/^SELECT r\.path AS path, r\.sha256 AS sha256 FROM /, "read"],
 			[LOCK_BLOBS_EXCLUSIVE, "write"],
 			[/^DELETE FROM "public"\.omp_session_files_refs WHERE path = \$1 AND sha256 = \$2 AND NOT EXISTS /, "write"],
+			[/^SELECT \(extract\(epoch from clock_timestamp\(\)\) \* 1000\)::bigint AS now_ms$/, "read"],
 			[/^SELECT b\.sha256 AS sha256, b\.byte_len AS byte_len FROM /, "read"],
 			[/^DELETE FROM "public"\.omp_session_files_blobs WHERE sha256 IN /, "write"],
 		],

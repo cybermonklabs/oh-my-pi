@@ -210,11 +210,12 @@ export interface SessionBlobTier {
 	 */
 	reference(sessionPath: string, hashes: readonly string[]): Promise<void>;
 	/**
-	 * `omp gc`'s sweep: delete the blobs created before `beforeMs` that no
+	 * `omp gc`'s sweep: delete the blobs older than `graceMs` that no
 	 * session's references name and `referenced` (the hashes named in any
-	 * transcript gc read) lacks. Without `apply`, only counts.
+	 * transcript gc read) lacks. The age is the store's own clock at both
+	 * ends, never this process's. Without `apply`, only counts.
 	 */
-	sweep(referenced: ReadonlySet<string>, beforeMs: number, apply: boolean): Promise<SessionBlobSweep>;
+	sweep(referenced: ReadonlySet<string>, graceMs: number, apply: boolean): Promise<SessionBlobSweep>;
 	/**
 	 * Whether the tier's references are complete: a full backfill (`omp gc --blobs --backfill-refs`) wrote
 	 * the references of every stored session's blobs and then this mark, so `gc` takes the blobs stored
