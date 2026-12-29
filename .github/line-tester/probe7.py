@@ -129,7 +129,7 @@ def ended_away(t, model, offset, released, shown):
 
 
 def attempt(template, model, offset):
-    t = p4.Term(f"race{offset}", {})
+    t = p4.Term(f"race{offset}-{time.time_ns()}", {})
     shutil.rmtree(t.home)
     # The same HOME path for each try, put back from the copy: the session's stored path must stay true.
     t.home = template.home
