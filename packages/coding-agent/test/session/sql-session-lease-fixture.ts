@@ -23,7 +23,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { SQL, type Socket, type SocketHandler, type TCPSocketListener } from "bun";
-import { dropSessionStoreTables } from "../helpers/sql-session-storage";
+import { dropSessionStoreTables, type MySqlTestIsolation, mysqlTestClient } from "../helpers/sql-session-storage";
 
 type SqlClient = InstanceType<typeof SQL>;
 
@@ -124,6 +124,15 @@ export interface LeaseDb extends AsyncDisposable {
 	readonly server: LeaseServer;
 	/** The connection URL every store of this fixture opens. */
 	readonly dsn: string;
+	/**
+	 * The level this fixture's MySQL-family stores run the transactions of
+	 * their `transaction()` calls at, set on each of those connections, or
+	 * undefined for the server's default (see {@link mysqlTestClient}). A
+	 * statement outside a transaction, and the snapshot of a chunked read the
+	 * store opens through `reserve()`, keep the level they have: the store
+	 * sets the read's own level itself.
+	 */
+	readonly isolation: MySqlTestIsolation | undefined;
 	readonly table: string;
 	readonly leaseTable: string;
 	readonly dir: TempDir;
@@ -164,7 +173,11 @@ export interface LeaseDb extends AsyncDisposable {
 	[Symbol.asyncDispose](): Promise<void>;
 }
 
-export async function openLeaseDb(adapter: SqlSessionStorageAdapter, url: string): Promise<LeaseDb> {
+export async function openLeaseDb(
+	adapter: SqlSessionStorageAdapter,
+	url: string,
+	{ isolation }: { isolation?: MySqlTestIsolation } = {},
+): Promise<LeaseDb> {
 	await using acquired = new AsyncDisposableStack();
 	const dir = acquired.adopt(TempDir.createSync(`@omp-sql-lease-${adapter}-`), created => created.remove());
 	const dsn = adapter === "sqlite" ? `sqlite://${dir.join("sessions.db")}` : url;
@@ -188,6 +201,7 @@ export async function openLeaseDb(adapter: SqlSessionStorageAdapter, url: string
 	return {
 		adapter,
 		server,
+		isolation,
 		dsn,
 		table,
 		leaseTable,
@@ -198,8 +212,9 @@ export async function openLeaseDb(adapter: SqlSessionStorageAdapter, url: string
 			const client = leaseClient(storeDsn ?? dsn);
 			let storage: SqlSessionStorage;
 			try {
+				const configured = mysqlTestClient(client, isolation);
 				storage = await SqlSessionStorage.create({
-					client: wrap ? wrap(client) : client,
+					client: wrap ? wrap(configured) : configured,
 					table,
 					leaseTable,
 					claims: true,
@@ -245,7 +260,7 @@ export async function openLeaseDb(adapter: SqlSessionStorageAdapter, url: string
 			const locker = leaseClient(dsn);
 			const locked = Promise.withResolvers<void>();
 			const unlock = Promise.withResolvers<void>();
-			const held = locker.transaction(async transaction => {
+			const held = mysqlTestClient(locker, isolation).transaction(async transaction => {
 				await transaction.unsafe(
 					`SELECT holder FROM ${leaseTable} WHERE session_id = ${placeholder(1)} FOR UPDATE`,
 					[sessionId],
