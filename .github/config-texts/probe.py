@@ -6,7 +6,9 @@ jobs      A subagent ends its turn while its background job still runs. How ofte
           does the subagent's report hold the job's result? `task.pendingJobs` and `wait.idleTimeout` vary.
 settings  Every setting with and without an overlay file (PI_CONFIG_FILES), and what a saved setting does to a profile
           that a program of the other version reads too.
-request   The tools and the size of the system prompt in the first request.
+roundtrip Every setting of the published release on another value than its default, in one profile: what the published program
+          reads of it before and after the program of the new line has saved one setting there, and what the new one reads.
+prompts   The whole first two requests of a Claude and of a GPT model, and the first of a subagent.
 """
 import http.server
 import json
@@ -200,6 +202,7 @@ def job_case(name, settings, seconds, answer, limit):
     if not child:
         return row(name, error="UNKNOWN: the subagent sent no request", last=[r["last"][-600:] for r in model.requests[-2:]])
     start = child[0]["at"]
+    (RES / f"{VARIANT}-{name}-child-first.json").write_text(json.dumps(child[0]["body"], indent=1))
     reports = [r for r in model.requests if r["who"] == "parent" and reported(r)]
     (RES / f"{VARIANT}-{name}-requests.json").write_text(json.dumps(
         [{**{k: v for k, v in r.items() if k != "body"}, "at": round(r["at"] - start, 2)} for r in model.requests], indent=1))
@@ -227,6 +230,8 @@ def writes(n, last):
 
 def jobs():
     decided = {"task": {"pendingJobs": "block"}, "wait": {"idleTimeout": "30m"}}
+    if os.environ.get("CT_SHORT"):
+        return job_case("decided-job-5s-model-waits", decided, 5, waits, 60)
     job_case("decided-job-40s-model-waits", decided, 40, waits, 120)
     job_case("decided-job-40s-model-writes-text", decided, 40, writes, 150)
     job_case("block-ladder-job-40s-model-waits", {"task": {"pendingJobs": "block"}}, 40, waits, 120)
@@ -278,26 +283,189 @@ def settings():
             other_reads={k: [x.get(k), y.get(k)] for k in sorted(set(x) | set(y)) if x.get(k) != y.get(k)}, other_stderr=err2[:600])
 
 
-def request():
-    for name, extra in (("plain", None), ("overlay", HERE / "overlay.yml")):
-        model = Model(lambda who, n, last: "done")
-        home = home_for(f"request-{name}", model.port)
-        code, out, err = omp(home, "-p", "--no-title", "--no-lsp", "hello", overlay=extra)
-        first = next((r["body"] for r in model.requests if r["body"]), None)
-        if not first:
-            row(f"request: {name}", error=f"UNKNOWN: no request (exit {code})", stderr=err[:800])
+def other_values(exe):
+    """{key: a value that is not its default} for every setting `exe` lists; the keys without one go to `skipped`."""
+    home = home_for("values", config={})
+    plain, err = listing(home, exe=exe)
+    if not plain:
+        raise RuntimeError(f"no list: {err}")
+    values, skipped = {}, []
+    for key, entry in plain.items():
+        value, kind = entry.get("value"), entry.get("type")
+        if kind == "boolean":
+            values[key] = not value
+        elif kind == "number":
+            values[key] = (value or 0) + 1
+        elif kind == "enum":
+            code, out, err = omp(home, "config", "set", key, "__none__", exe=exe)
+            valid = re.search(r"Valid values: (.+)", out + err)
+            choice = next((v for v in valid.group(1).strip().split(", ") if v != value), None) if valid else None
+            if choice is None:
+                skipped.append(key)
+            else:
+                values[key] = choice
+        elif kind == "string":
+            values[key] = "ct-text"
+        elif kind == "array":
+            values[key] = ["ct-one"]
+        else:
+            skipped.append(key)
+    return plain, values, skipped
+
+
+def nested(flat_values):
+    tree = {}
+    for key, value in flat_values.items():
+        at = tree
+        *parents, last = key.split(".")
+        for parent in parents:
+            at = at.setdefault(parent, {})
+            if not isinstance(at, dict):
+                break
+        else:
+            at[last] = value
+    return tree
+
+
+def differ(x, y):
+    return {k: [x.get(k, "<absent>"), y.get(k, "<absent>")] for k in sorted(set(x) | set(y)) if x.get(k, "<absent>") != y.get(k, "<absent>")}
+
+
+def roundtrip():
+    if VARIANT != "line":
+        return
+    plain, values, skipped = other_values(OTHER)
+    # Each chunk of keys is its own profile: a value that a program refuses, or a disabled provider, spoils no other key.
+    keys, size = sorted(values), 60
+    lost, new_reads, refused, moved, broken = {}, {}, [], 0, []
+    for at in range(0, len(keys), size):
+        chunk = {k: values[k] for k in keys[at:at + size]}
+        home = home_for(f"roundtrip-{at}", config=nested(chunk))
+        file = home / ".omp" / "agent" / "config.yml"
+        before, err = listing(home, exe=OTHER)
+        if not before:
+            broken.append([at, err[:300]])
             continue
-        system = text_of(first.get("system"))
-        (RES / f"{VARIANT}-request-{name}.json").write_text(json.dumps(first, indent=1))
-        row(f"request: {name}", requests=len(model.requests), tools={t["name"]: len(json.dumps(t)) for t in first.get("tools") or []},
-            system_chars=len(system), message_chars=len(json.dumps(first["messages"])), xd=len(re.findall("xd://", json.dumps(first))),
-            properties={t["name"]: sorted((t.get("input_schema") or {}).get("properties") or {}) for t in first.get("tools") or []}, stderr=err[:400])
+        before = flat(before)
+        refused += [k for k in chunk if before.get(k) != chunk[k]]
+        text = file.read_text()
+        code, out, err = omp(home, "config", "set", "tui.wheelLines", "3")
+        moved += text != file.read_text()
+        (RES / f"roundtrip-{at}-before.yml").write_text(text)
+        (RES / f"roundtrip-{at}-after.yml").write_text(file.read_text())
+        after, err = listing(home, exe=OTHER)
+        if not after:
+            broken.append([at, err[:300]])
+            continue
+        lost.update(differ(before, flat(after)))
+        fresh = home_for(f"roundtrip-new-{at}", config=nested(chunk))
+        now, err = listing(fresh)
+        now = flat(now)
+        new_reads.update({k: [before.get(k), now.get(k, "<absent>")] for k in chunk if before.get(k) != now.get(k, "<absent>")})
+    row("roundtrip: every key off its default", keys=len(values), skipped=skipped, files_changed=moved, broken=broken,
+        refused_by_published=refused, published_reads_other_after_the_new_one_saved=lost, new_reads_other_than_published=new_reads)
+    # The forms our overlays hold, read by both programs from an overlay, over a profile that the new one has written.
+    home = home_for("overlay-wins", config={"secrets": {"enabled": True}, "codexResets": {"autoRedeem": "yes"}})
+    omp(home, "config", "set", "tui.wheelLines", "3")
+    over = home / "overlay.yml"
+    over.write_text('secrets:\n  enabled: true\ncodexResets:\n  autoRedeem: "yes"\ndisplay:\n  hideToolActivity: false\n')
+    for name, exe in (("published", OTHER), ("line", OMP)):
+        got, err = listing(home, over, exe=exe)
+        got = flat(got)
+        row(f"an overlay over the rewritten profile, read by {name}", stderr=err[:300],
+            got={k: v for k, v in got.items() if k.startswith(("secrets.", "codexResets.")) or k in ("display.hideToolActivity", "display.toolActivity")})
+
+
+def request_texts(body):
+    """The system text of a request of either API, in its order."""
+    if "messages" in body:
+        return [b["text"] for b in body["system"]] if isinstance(body.get("system"), list) else [body.get("system") or ""]
+    items = [text_of([{**c, "type": "text"} for c in i["content"] if "text" in c]) if isinstance(i.get("content"), list) else i.get("content") or ""
+             for i in body.get("input") or [] if i.get("role") in ("developer", "system")]
+    return ([body["instructions"]] if body.get("instructions") else []) + items
+
+
+class Recorder(http.server.BaseHTTPRequestHandler):
+    """Both APIs: the first answer calls `bash`, the second ends the turn."""
+    protocol_version = "HTTP/1.1"
+    bodies = []
+
+    def log_message(self, *a):
+        pass
+
+    def do_GET(self):
+        self.send_error(404)
+
+    def do_POST(self):
+        raw = self.rfile.read(int(self.headers.get("content-length") or 0))
+        path = self.path.split("?")[0]
+        if not path.endswith(("/messages", "/responses")):
+            return self.send_error(404)
+        body = json.loads(raw)
+        Recorder.bodies.append(body)
+        call = len(Recorder.bodies) == 1
+        args = json.dumps({"i": "probe", "command": "echo ct"})
+        if path.endswith("/messages"):
+            block = {"type": "tool_use", "id": "toolu_1", "name": "bash", "input": {}} if call else {"type": "text", "text": ""}
+            delta = {"type": "input_json_delta", "partial_json": args} if call else {"type": "text_delta", "text": "done"}
+            events = [("message_start", {"message": {"id": "msg_1", "type": "message", "role": "assistant", "model": body["model"], "content": [],
+                                                     "stop_reason": None, "stop_sequence": None, "usage": {"input_tokens": 5, "output_tokens": 1}}}),
+                      ("content_block_start", {"index": 0, "content_block": block}), ("content_block_delta", {"index": 0, "delta": delta}),
+                      ("content_block_stop", {"index": 0}),
+                      ("message_delta", {"delta": {"stop_reason": "tool_use" if call else "end_turn", "stop_sequence": None}, "usage": {"output_tokens": 9}}),
+                      ("message_stop", {})]
+        else:
+            item = ({"type": "function_call", "id": "fc_1", "call_id": "call_1", "name": "bash", "arguments": args, "status": "completed"} if call else
+                    {"type": "message", "id": "msg_1", "role": "assistant", "status": "completed", "content": [{"type": "output_text", "text": "done", "annotations": []}]})
+            opened = {**item, "status": "in_progress", **({"arguments": ""} if call else {"content": []})}
+            response = {"id": "resp_1", "object": "response", "model": body["model"], "status": "in_progress", "output": []}
+            events = [("response.created", {"response": response}), ("response.output_item.added", {"output_index": 0, "item": opened})]
+            events += ([("response.function_call_arguments.delta", {"item_id": "fc_1", "output_index": 0, "delta": args}),
+                        ("response.function_call_arguments.done", {"item_id": "fc_1", "output_index": 0, "arguments": args})] if call else
+                       [("response.content_part.added", {"item_id": "msg_1", "output_index": 0, "content_index": 0, "part": {"type": "output_text", "text": "", "annotations": []}}),
+                        ("response.output_text.delta", {"item_id": "msg_1", "output_index": 0, "content_index": 0, "delta": "done"}),
+                        ("response.output_text.done", {"item_id": "msg_1", "output_index": 0, "content_index": 0, "text": "done"})])
+            events += [("response.output_item.done", {"output_index": 0, "item": item}),
+                       ("response.completed", {"response": {**response, "status": "completed", "output": [item], "usage": {
+                           "input_tokens": 5, "output_tokens": 9, "total_tokens": 14, "input_tokens_details": {"cached_tokens": 0}, "output_tokens_details": {"reasoning_tokens": 0}}}})]
+        self.send_response(200)
+        self.send_header("content-type", "text/event-stream")
+        self.send_header("connection", "close")
+        self.end_headers()
+        try:
+            for n, (kind, data) in enumerate(events):
+                self.wfile.write(f"event: {kind}\ndata: {json.dumps({'type': kind, 'sequence_number': n, **data})}\n\n".encode())
+            self.wfile.flush()
+        except OSError:
+            pass
+        self.close_connection = True
+
+
+def prompts():
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Recorder)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{server.server_address[1]}"
+    for name, model in (("claude", "anthropic/claude-opus-5-5"), ("gpt", "openai/gpt-6.2-sol")):
+        Recorder.bodies = []
+        home = home_for(f"prompts-{name}", config={"retry": {"enabled": False}, "compaction": {"enabled": False}})
+        (home / "work" / "AGENTS.md").write_text("# Our rules\n\n- OUR-RULE-ONE stays.\n- OUR-RULE-TWO stays after it.\n")
+        env = {**env_for(home, HERE / "overlay.yml"), "ANTHROPIC_API_KEY": "unused", "ANTHROPIC_BASE_URL": base,
+               "OPENAI_API_KEY": "unused", "OPENAI_BASE_URL": base + "/v1"}
+        p = subprocess.run([OMP, "-p", "--no-title", "--no-lsp", "--auto-approve", "--model", model, "hello"], cwd=home / "work", env=env,
+                           stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=120)
+        (RES / f"{VARIANT}-prompts-{name}.json").write_text(json.dumps(Recorder.bodies, indent=1))
+        texts = [request_texts(b) for b in Recorder.bodies]
+        row(f"prompts: {model}", requests=len(texts), exit=p.returncode, stderr=p.stderr[:500], out=p.stdout[:120],
+            system_blocks=[len(t) for t in texts], system_chars=[sum(map(len, t)) for t in texts],
+            same_from_request_to_request=len(texts) > 1 and all(t == texts[0] for t in texts),
+            headings=[line for block in (texts[0] if texts else []) for line in block.split("\n") if line.startswith("\u2042")])
 
 
 RES.mkdir(parents=True, exist_ok=True)
 BASE.mkdir(parents=True, exist_ok=True)
 say("VERSION", subprocess.run([OMP, "--version"], capture_output=True, text=True, env={"HOME": str(BASE), "PATH": "/usr/bin:/bin"}).stdout.strip())
-for part in (settings, request, jobs):
+PARTS = {"settings": settings, "roundtrip": roundtrip, "prompts": prompts, "jobs": jobs}
+for part in [PARTS[name] for name in os.environ.get("CT_PARTS", "settings,roundtrip,prompts,jobs").split(",")]:
     try:
         part()
     except Exception as e:

@@ -55,6 +55,8 @@ jobs:
             if [ "$v" = "$CT_VARIANT" ]; then echo "CT_OMP=$exe" >> "$GITHUB_ENV"; else echo "CT_OTHER=$exe" >> "$GITHUB_ENV"; fi
           done
       - name: Jobs, settings, first request
+        env:
+          CT_SHORT: "1"
         run: python3 -I .github/config-texts/probe.py
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ always() }}
