@@ -1,0 +1,7 @@
+pump-unchecked stdin rc=0 stdout=b'REFUSE=1\nSAME_LINE_CANARY\nCHILD=0\n' stderr=b'bash: line 1: /dev/stdin: input longer than 268435456 bytes\n/usr/bin/bash: line 1: x: command not found\n'
+pump-unchecked extra-fd rc=0 stdout=b'REFUSE=1\nSAME_LINE_CANARY\nCHILD=0\n' stderr=b'bash: line 1: /dev/stdin: input longer than 268435456 bytes\nbash: line 1: x: command not found\n'
+pump-unchecked wrapper rc=0 stdout=b'REFUSE=127\nSAME_LINE_CANARY\nNEXT=0\n' stderr=b'zsh:.:1: no such file or directory: /dev/stdin\n/dev/fd/3:1: command not found: x\n'
+pump-unchecked preinherited rc=0 stdout=b'REFUSE=1\nSAME_LINE_CANARY\nNEXT=0\n' stderr=b'/mnt/scratch/sami/session-tmp/01a27c74/sol-round4.RGJUHakk/target/debug/obash: line 1: /dev/stdin: input longer than 268435456 bytes\n/mnt/scratch/sami/session-tmp/01a27c74/sol-round4.RGJUHakk/target/debug/obash: line 1: x: command not found\n'
+pump-unchecked socket rc=0 stdout=b'REFUSE=1\nSAME_LINE_CANARY\nCHILD=0\n' stderr=b'bash: line 1: /dev/stdin: input longer than 268435456 bytes\n/usr/bin/bash: line 1: x: command not found\n'
+pump-unchecked memory-pump rc=0 stdout=b'REFUSE=1\nSAME_LINE_CANARY\nCHILD=0\n' stderr=b'bash: line 1: /dev/stdin: input longer than 268435456 bytes\n/usr/bin/bash: line 1: x: command not found\n'
+pump-unchecked subshell rc=0 stdout=b'REFUSE=1\nNEXT=0\n' stderr=b'bash: line 1: /dev/stdin: input longer than 268435456 bytes\n'

@@ -1,0 +1,23 @@
+cited object lookup rc=128 fatal: Needed a single revision
+source objects upstream=845 candidate=846 identical=837
+crates/pi-shell/src/bash/fd.rs
+crates/pi-shell/src/bash/vm/builtins/zsh_mod_zpty.rs
+crates/pi-shell/src/bash/vm/exec.rs
+crates/pi-shell/src/bash/vm/frames.rs
+crates/pi-shell/src/bash/vm/probe.rs
+crates/pi-shell/src/bash/vm/zle/reader.rs
+crates/pi-shell/src/shell/tests/mod.rs
+crates/pi-shell/src/shell/tests/read_runaway.rs
+crates/pi-shell/src/shell/tests/read_runaway_kit.rs
+c0944ab14dedb91f1c461e8908b7dee79cd21a3f edb9d6efb0a4bf4d77db507927e9fab5f818ae03 987883edb5a8530f4d06e377d69f5c57cbe0f6e4 4e0183cca78e21475762dfe977b831432b780adb release: sami
+ef850635ec5d27a425a31f601ae649148f576771 c0944ab14dedb91f1c461e8908b7dee79cd21a3f 3b04ffab77df2aa8c476077befb2bdc20dda2529 fix(pi-shell): end a read of an always-ready input, and refuse one past the limit
+c4b40f0698d7d25ac7a0d9435d35c12df6f2f680 f49d769f64f9f7b3a3e05de33e7405ad67fec1c3 3d487ed51ecc65eda8f9d50d6152a080d4483522 fix(pi-shell): end builtin reads at read -t, at a cancel and at an input limit (INFRA-3570)
+
+ 20 files changed, 1497 insertions(+), 71 deletions(-)
+
+c0944ab14dedb91f1c461e8908b7dee79cd21a3f version = "18.18.6"
+ef850635ec5d27a425a31f601ae649148f576771 version = "18.18.6"
+c4b40f0698d7d25ac7a0d9435d35c12df6f2f680 version = "18.18.6"
+c0944ab14dedb91f1c461e8908b7dee79cd21a3f pub const IR_VERSION: u32 = 22; pub const FRAMES_VERSION: u32 = 61;
+ef850635ec5d27a425a31f601ae649148f576771 pub const IR_VERSION: u32 = 22; pub const FRAMES_VERSION: u32 = 62;
+c4b40f0698d7d25ac7a0d9435d35c12df6f2f680 pub const IR_VERSION: u32 = 22; pub const FRAMES_VERSION: u32 = 61;

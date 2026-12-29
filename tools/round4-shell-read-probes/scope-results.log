@@ -1,0 +1,106 @@
+off embedded_utility_reads_native_pipe rc=101 
+running 1 test
+embedded rc=Some(0) output="bash: line 1: /dev/fd/3: input longer than 268435456 bytes\nREFUSE=1\nx ; printf 'SNAPSHOT_CANARY\\n'\nCAT=0\n"
+
+thread 'embedded_utility_reads_native_pipe' (600772) panicked at crates/pi-shell/tests/round4_scope.rs:94:5:
+utility received the refused tail
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+test embedded_utility_reads_native_pipe ... FAILED
+
+failures:
+
+failures:
+    embedded_utility_reads_native_pipe
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 2 filtered out; finished in 0.51s
+
+
+global-mark same_process_independent_sessions rc=101 
+running 1 test
+first session: rc=0 snapshots=0 stdout="REFUSE=1\nNEXT=0\n" stderr="bash: line 1: /dev/stdin: input longer than 268435456 bytes\n"
+second session: rc=0 snapshots=0 stdout="READ=1 V=\n" stderr=""
+
+thread 'same_process_independent_sessions' (600770) panicked at crates/pi-shell/tests/round4_scope.rs:41:5:
+assertion `left == right` failed
+  left: [82, 69, 65, 68, 61, 49, 32, 86, 61, 10]
+ right: [82, 69, 65, 68, 61, 48, 32, 86, 61, 105, 110, 100, 101, 112, 101, 110, 100, 101, 110, 116, 10]
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+test same_process_independent_sessions ... FAILED
+
+failures:
+
+failures:
+    same_process_independent_sessions
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 2 filtered out; finished in 0.53s
+
+
+off same_process_independent_sessions rc=0 
+running 1 test
+first session: rc=0 snapshots=0 stdout="REFUSE=1\nNEXT=0\n" stderr="bash: line 1: /dev/stdin: input longer than 268435456 bytes\n"
+second session: rc=0 snapshots=0 stdout="READ=0 V=independent\n" stderr=""
+test same_process_independent_sessions ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 0.60s
+
+
+off same_input_after_restore rc=101 
+running 1 test
+engine build id=[ce, 9e, 59, d5, c3, 80, 84, aa, c7, ef, 42, 70, a0, 97, 05, 36, 11, 85, 01, bf, a6, 6a, 61, 3a, 69, 51, 43, 4c, 47, 62, 52, cd]
+uninterrupted: rc=0 snapshots=0 stdout="REFUSE=1\nNEXT=0\n" stderr="bash: line 1: /dev/stdin: input longer than 268435456 bytes\n"
+restored: rc=0 snapshots=6 stdout="REFUSE=1\nSNAPSHOT_CANARY\nNEXT=0\n" stderr="bash: line 1: /dev/stdin: input longer than 268435456 bytes\nbash: line 1: x: command not found\n"
+
+thread 'same_input_after_restore' (600791) panicked at crates/pi-shell/tests/round4_scope.rs:56:5:
+assertion `left == right` failed
+  left: [82, 69, 70, 85, 83, 69, 61, 49, 10, 83, 78, 65, 80, 83, 72, 79, 84, 95, 67, 65, 78, 65, 82, 89, 10, 78, 69, 88, 84, 61, 48, 10]
+ right: [82, 69, 70, 85, 83, 69, 61, 49, 10, 78, 69, 88, 84, 61, 48, 10]
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+test same_input_after_restore ... FAILED
+
+failures:
+
+failures:
+    same_input_after_restore
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 2 filtered out; finished in 0.92s
+
+
+drop-extra-cancel shell::tests::read_runaway::timeout_ends_cat_and_head_of_an_always_ready_file rc=101 
+running 1 test
+
+thread 'shell::tests::read_runaway::timeout_ends_cat_and_head_of_an_always_ready_file' (604517) panicked at crates/pi-shell/src/shell/tests/read_runaway.rs:150:5:
+PATH=/definitely-missing timeout 1 cat /dev/zero > /dev/null; echo "status=$?": still running after the cancel: 2.000494s of CPU in 2 s
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+test shell::tests::read_runaway::timeout_ends_cat_and_head_of_an_always_ready_file ... FAILED
+
+failures:
+
+failures:
+    shell::tests::read_runaway::timeout_ends_cat_and_head_of_an_always_ready_file
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 3061 filtered out; finished in 3.26s
+
+
+drop-extra-cancel shell::tests::read_runaway::a_cancel_ends_cat_and_head_of_an_always_ready_file rc=101 
+running 1 test
+
+thread 'shell::tests::read_runaway::a_cancel_ends_cat_and_head_of_an_always_ready_file' (600800) panicked at crates/pi-shell/src/shell/tests/read_runaway.rs:150:5:
+PATH=/definitely-missing cat /dev/zero > /dev/null; echo after: still running after the cancel: 1.997973s of CPU in 2 s
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+test shell::tests::read_runaway::a_cancel_ends_cat_and_head_of_an_always_ready_file ... FAILED
+
+failures:
+
+failures:
+    shell::tests::read_runaway::a_cancel_ends_cat_and_head_of_an_always_ready_file
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 3061 filtered out; finished in 4.25s
+
+
+drop-extra-cancel shell::tests::read_runaway::a_cancel_ends_cat_and_head_of_an_always_ready_stdin rc=0 
+running 1 test
+test shell::tests::read_runaway::a_cancel_ends_cat_and_head_of_an_always_ready_stdin ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 3061 filtered out; finished in 8.51s
+
+

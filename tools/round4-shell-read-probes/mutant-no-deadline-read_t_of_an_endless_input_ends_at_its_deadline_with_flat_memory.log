@@ -1,0 +1,15 @@
+
+running 1 test
+
+thread 'read_t_of_an_endless_input_ends_at_its_deadline_with_flat_memory' (1772167) panicked at crates/pi-shell/tests/obash_support/mod.rs:131:13:
+pid 1772183 did not finish within 20s
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+test read_t_of_an_endless_input_ends_at_its_deadline_with_flat_memory ... FAILED
+
+failures:
+
+failures:
+    read_t_of_an_endless_input_ends_at_its_deadline_with_flat_memory
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 20.02s
+

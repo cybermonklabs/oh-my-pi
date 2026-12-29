@@ -1,0 +1,2 @@
+base ordinary-tty rc=0 stdout=b'READ=0 V=hello\n' stderr=b''
+base deadline-tty rc=0 stdout=b'READ=142\n' stderr=b''

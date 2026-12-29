@@ -1,0 +1,8 @@
+
+running 1 test
+first session: rc=0 snapshots=0 stdout="REFUSE=1\nNEXT=0\n" stderr="bash: line 1: /dev/stdin: input longer than 268435456 bytes\n"
+second session: rc=0 snapshots=0 stdout="READ=0 V=independent\n" stderr=""
+test same_process_independent_sessions ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 0.60s
+

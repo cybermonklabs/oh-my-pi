@@ -1,0 +1,16 @@
+
+running 1 test
+embedded rc=Some(0) output="bash: line 1: /dev/fd/3: input longer than 268435456 bytes\nREFUSE=1\nx ; printf 'SNAPSHOT_CANARY\\n'\nCAT=0\n"
+
+thread 'embedded_utility_reads_native_pipe' (600772) panicked at crates/pi-shell/tests/round4_scope.rs:94:5:
+utility received the refused tail
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+test embedded_utility_reads_native_pipe ... FAILED
+
+failures:
+
+failures:
+    embedded_utility_reads_native_pipe
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 2 filtered out; finished in 0.51s
+

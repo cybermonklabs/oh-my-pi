@@ -1,0 +1,44 @@
+control off bash::fd::round4_feed::refused_read_stops_before_queued_host_feed rc=0
+
+running 1 test
+read after refusal = Ready(Ok(0)); queued bytes = 1
+test bash::fd::round4_feed::refused_read_stops_before_queued_host_feed ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 3062 filtered out; finished in 0.00s
+
+
+ROUND4_SKIP_FEED_GUARD bash::fd::round4_feed::refused_read_stops_before_queued_host_feed rc=101
+
+running 1 test
+read after refusal = Ready(Ok(1)); queued bytes = 0
+
+thread 'bash::fd::round4_feed::refused_read_stops_before_queued_host_feed' (2501897) panicked at crates/pi-shell/src/bash/fd.rs:888:9:
+assertion failed: matches!(answer, Poll::Ready(Ok(0)))
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+test bash::fd::round4_feed::refused_read_stops_before_queued_host_feed ... FAILED
+
+failures:
+
+failures:
+    bash::fd::round4_feed::refused_read_stops_before_queued_host_feed
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 3062 filtered out; finished in 0.00s
+
+
+ROUND4_PREMATURE_EXTRA_EOF shell::tests::read_runaway::a_cancel_ends_cat_and_head_of_an_always_ready_stdin rc=101
+
+running 1 test
+
+thread 'shell::tests::read_runaway::a_cancel_ends_cat_and_head_of_an_always_ready_stdin' (2501938) panicked at crates/pi-shell/src/shell/tests/read_runaway.rs:162:5:
+PATH=/definitely-missing cat < /dev/zero > /dev/null; echo after: the script ran on: "after\n" ShellRunResult { exit_code: Some(0), cancelled: false, timed_out: false, minimized: None, working_dir: Some("/mnt/scratch/sami/session-tmp/01a27c74/sol-round4.RGJUHakk/src/crates/pi-shell"), output_dropped: false }
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+test shell::tests::read_runaway::a_cancel_ends_cat_and_head_of_an_always_ready_stdin ... FAILED
+
+failures:
+
+failures:
+    shell::tests::read_runaway::a_cancel_ends_cat_and_head_of_an_always_ready_stdin
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 3062 filtered out; finished in 0.01s
+
+

@@ -1,0 +1,3 @@
+no-yield 8+8MiB rc=0 elapsed=0.80 stdout=b"READ=0 V=printf 'CONTINUATION_CANARYn'\nDONE\n" stderr=b''
+no-yield 16+16MiB rc=0 elapsed=1.64 stdout=b"READ=0 V=printf 'CONTINUATION_CANARYn'\nDONE\n" stderr=b''
+no-yield cross-limit rc=0 elapsed=5.87 stdout=b'READ=1 V=\nCONTINUATION_CANARY\nDONE\n' stderr=b'/mnt/scratch/sami/session-tmp/01a27c74/sol-round4.RGJUHakk/target/debug/obash: line 1: read: read error: 0: input longer than 268435456 bytes\n'

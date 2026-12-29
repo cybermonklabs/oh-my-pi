@@ -1,0 +1,15 @@
+
+running 1 test
+
+thread 'a_script_line_past_the_limit_runs_nothing_after_it' (1750827) panicked at crates/pi-shell/tests/process_input_limit.rs:101:5:
+the limit was not reported: stderr ""
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+test a_script_line_past_the_limit_runs_nothing_after_it ... FAILED
+
+failures:
+
+failures:
+    a_script_line_past_the_limit_runs_nothing_after_it
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 8 filtered out; finished in 4.30s
+

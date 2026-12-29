@@ -1,0 +1,15 @@
+
+running 1 test
+
+thread 'a_short_line_at_a_prompt_still_runs' (1772056) panicked at crates/pi-shell/tests/process_input_limit.rs:323:5:
+stdout ""
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+test a_short_line_at_a_prompt_still_runs ... FAILED
+
+failures:
+
+failures:
+    a_short_line_at_a_prompt_still_runs
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 8 filtered out; finished in 0.02s
+

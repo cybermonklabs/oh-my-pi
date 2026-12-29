@@ -1,0 +1,4 @@
+base -c 0 pass 12 fail first_failure=[(0, b'w=0\nend\n', b'/mnt/scratch/sami/session-tmp/01a27c74/sol-round4.RGJUHakk/target-base/debug/obash: line 1: 3274762 Killed                     sleep 30\n     3274784                          | cat\n')]
+base file 0 pass 12 fail first_failure=[(0, b'w=0\nend\n', b'/mnt/scratch/sami/session-tmp/01a27c74/sol-round4.RGJUHakk/tmpnlqg0wh0/row.sh: line 1: 3276263 Killed                     sleep 30\n     3276285                          | cat\n')]
+head -c 0 pass 12 fail first_failure=[(0, b'w=0\nend\n', b'/mnt/scratch/sami/session-tmp/01a27c74/sol-round4.RGJUHakk/obash-head: line 1: 3278705 Killed                     sleep 30\n     3278723                          | cat\n')]
+head file 0 pass 12 fail first_failure=[(0, b'w=0\nend\n', b'/mnt/scratch/sami/session-tmp/01a27c74/sol-round4.RGJUHakk/tmpnlqg0wh0/row.sh: line 1: 3281049 Killed                     sleep 30\n     3281070                          | cat\n')]

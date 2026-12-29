@@ -1,0 +1,20 @@
+
+running 1 test
+engine build id=[ce, 9e, 59, d5, c3, 80, 84, aa, c7, ef, 42, 70, a0, 97, 05, 36, 11, 85, 01, bf, a6, 6a, 61, 3a, 69, 51, 43, 4c, 47, 62, 52, cd]
+uninterrupted: rc=0 snapshots=0 stdout="REFUSE=1\nNEXT=0\n" stderr="bash: line 1: /dev/stdin: input longer than 268435456 bytes\n"
+restored: rc=0 snapshots=6 stdout="REFUSE=1\nSNAPSHOT_CANARY\nNEXT=0\n" stderr="bash: line 1: /dev/stdin: input longer than 268435456 bytes\nbash: line 1: x: command not found\n"
+
+thread 'same_input_after_restore' (600791) panicked at crates/pi-shell/tests/round4_scope.rs:56:5:
+assertion `left == right` failed
+  left: [82, 69, 70, 85, 83, 69, 61, 49, 10, 83, 78, 65, 80, 83, 72, 79, 84, 95, 67, 65, 78, 65, 82, 89, 10, 78, 69, 88, 84, 61, 48, 10]
+ right: [82, 69, 70, 85, 83, 69, 61, 49, 10, 78, 69, 88, 84, 61, 48, 10]
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+test same_input_after_restore ... FAILED
+
+failures:
+
+failures:
+    same_input_after_restore
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 2 filtered out; finished in 0.92s
+

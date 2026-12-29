@@ -1,0 +1,15 @@
+
+running 1 test
+
+thread 'a_capped_read_leaves_nothing_for_the_script_to_run' (1750826) panicked at crates/pi-shell/tests/process_input_limit.rs:177:5:
+the script ran a command out of the refused input: stdout "TAIL\n"
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+test a_capped_read_leaves_nothing_for_the_script_to_run ... FAILED
+
+failures:
+
+failures:
+    a_capped_read_leaves_nothing_for_the_script_to_run
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 8 filtered out; finished in 5.80s
+

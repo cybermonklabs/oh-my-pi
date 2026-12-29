@@ -1,0 +1,5 @@
+head ordinary-tty rc=0 stdout=b'READ=0 V=hello\n' stderr=b''
+head deadline-tty rc=0 stdout=b'READ=142\n' stderr=b''
+head raw-tty rc=0 stdout=b"REFUSE=1\nTTY=x ; printf 'SAME_LINE_CANARY\\n'\n" stderr=b'/mnt/scratch/sami/session-tmp/01a27c74/sol-round4.RGJUHakk/obash-head: line 1: /dev/stdin: input longer than 268435456 bytes\n'
+head zpty-argument rc=0 stdout=b'WRITE=0\nREAD=0 LINE=[hello\r\n]\n' stderr=b''
+head zpty-stdin rc=0 stdout=b'WRITE=0\nREAD=0 LINE=[hello\r\n]\n' stderr=b''

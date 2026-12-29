@@ -1,0 +1,6 @@
+head heredoc rc=0 elapsed=4.26 out=b'BODY=first\n' err_bytes=135 err=b"bash: line 0: input longer than 268435456 bytes\nbash: line 2: warning: here-document at line 1 delimited by end-of-file (wanted `END')\n"
+head zero rc=0 elapsed=0.15 out=b'READ=142\n' err_bytes=0 err=b''
+head zero-n rc=TIMEOUT elapsed=2.52 out=b'' err_bytes=0 err=b''
+head zero-N rc=TIMEOUT elapsed=2.51 out=b'' err_bytes=0 err=b''
+head select rc=TIMEOUT elapsed=2.51 out=b'' err_bytes=8 err=b'1) a\n#? '
+head continuations rc=TIMEOUT elapsed=180.14 out=b'' err_bytes=0 err=b''

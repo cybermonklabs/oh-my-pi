@@ -1,0 +1,15 @@
+
+running 1 test
+
+thread 'shell::tests::read_runaway::whole_input_reads_past_the_limit_fail' (1849851) panicked at crates/pi-shell/src/shell/tests/read_runaway.rs:316:5:
+"mapfile=0 n=0\nbash: line 2: command substitution: input longer than 268435456 bytes\ncomsub=0 len=0\nbash: line 3: ./big: input longer than 268435456 bytes\nsource=1\n"
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+test shell::tests::read_runaway::whole_input_reads_past_the_limit_fail ... FAILED
+
+failures:
+
+failures:
+    shell::tests::read_runaway::whole_input_reads_past_the_limit_fail
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 3061 filtered out; finished in 3.69s
+

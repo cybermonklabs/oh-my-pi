@@ -1,0 +1,7 @@
+base stdin rc=0 stdout=b'REFUSE=0\nCHILD=0\n' stderr=b''
+base extra-fd rc=0 stdout=b'REFUSE=0\nCHILD=0\n' stderr=b''
+base wrapper rc=0 stdout=b'REFUSE=0\nNEXT=0\n' stderr=b''
+base preinherited rc=0 stdout=b'REFUSE=0\nNEXT=0\n' stderr=b''
+base socket rc=0 stdout=b'REFUSE=0\nCHILD=0\n' stderr=b''
+base memory-pump rc=0 stdout=b'REFUSE=0\nCHILD=0\n' stderr=b''
+base subshell rc=0 stdout=b'REFUSE=0\nNEXT=0\n' stderr=b''

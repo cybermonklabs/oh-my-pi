@@ -1,0 +1,3 @@
+base prestarted-child rc=0 stdout=b'REFUSE=0\nCHILD=0\n' stderr=b''
+base numeric-proc-reopen rc=0 stdout=b'REFUSE=0\nOPEN=0\nNEXT=0\n' stderr=b''
+base regular-seek-back rc=0 stdout=b"REFUSE=0\ntf 'SAME_LINE_CANARY\\n'\n" stderr=b''

@@ -1,0 +1,76 @@
+diff --git a/crates/pi-shell/src/bash/fd.rs b/crates/pi-shell/src/bash/fd.rs
+index 4a15cc50e52..7e8e9459c35 100644
+--- a/crates/pi-shell/src/bash/fd.rs
++++ b/crates/pi-shell/src/bash/fd.rs
+@@ -379,7 +379,7 @@ impl FdRef {
+ 		// next reader puts the shell in the middle of a message it never
+ 		// saw the start of, and when that reader is the script parser the
+ 		// tail runs as commands.
+-		if self.input_too_long() {
++		if self.input_too_long() && std::env::var_os("ROUND4_SKIP_FEED_GUARD").is_none() {
+ 			return Poll::Ready(Ok(0));
+ 		}
+ 		let feeds = self
+@@ -843,3 +843,49 @@ impl FdTable {
+ 			.filter_map(|(i, s)| s.as_ref().map(|r| (i as i32, r)))
+ 	}
+ }
++
++#[cfg(test)]
++mod round4_feed {
++    use super::*;
++    use std::{collections::VecDeque, task::Waker};
++
++    struct Buffered(Mutex<VecDeque<u8>>);
++
++    impl FeedRead for Buffered {
++        fn poll_read_through(
++            &self,
++            cx: &mut Context<'_>,
++            buf: &mut [u8],
++            next: &mut ReadOn<'_>,
++        ) -> Poll<io::Result<usize>> {
++            let mut bytes = self.0.lock();
++            if bytes.is_empty() {
++                return next(cx, buf);
++            }
++            let n = bytes.len().min(buf.len());
++            for slot in &mut buf[..n] {
++                *slot = bytes.pop_front().unwrap();
++            }
++            Poll::Ready(Ok(n))
++        }
++    }
++
++    #[test]
++    fn refused_read_stops_before_queued_host_feed() {
++        let (reader, _writer) = crate::bash::mem::pipe();
++        let fd = FdRef::mem(reader);
++        let state = Arc::new(Buffered(Mutex::new(VecDeque::from([b'a', b'b']))));
++        let feed: Arc<dyn FeedRead> = state.clone();
++        fd.attach_feed(Arc::downgrade(&feed));
++        let mut cx = Context::from_waker(Waker::noop());
++        let mut buf = [0_u8; 1];
++        assert!(matches!(fd.poll_read(&mut cx, &mut buf), Poll::Ready(Ok(1))));
++        assert_eq!(buf, [b'a']);
++        assert_eq!(state.0.lock().len(), 1);
++        fd.mark_input_too_long();
++        let answer = fd.poll_read(&mut cx, &mut buf);
++        eprintln!("read after refusal = {answer:?}; queued bytes = {}", state.0.lock().len());
++        assert!(matches!(answer, Poll::Ready(Ok(0))));
++        assert_eq!(state.0.lock().len(), 1);
++    }
++}
+diff --git a/crates/pi-shell/src/extras.rs b/crates/pi-shell/src/extras.rs
+index 63f4035dcd1..f10c26b081a 100644
+--- a/crates/pi-shell/src/extras.rs
++++ b/crates/pi-shell/src/extras.rs
+@@ -219,7 +219,7 @@ pub(crate) fn invocation(
+ /// The descriptor an extra gets for the engine fd object `fd`, as its
+ /// input or its `output` (see the module docs).
+ fn open_fd(fd: &FdRef, output: bool) -> Fd {
+-	if !fd.is_open() {
++	if !fd.is_open() || (!output && std::env::var_os("ROUND4_PREMATURE_EXTRA_EOF").is_some()) {
+ 		return Fd::Closed;
+ 	}
+ 	let handle = if output {

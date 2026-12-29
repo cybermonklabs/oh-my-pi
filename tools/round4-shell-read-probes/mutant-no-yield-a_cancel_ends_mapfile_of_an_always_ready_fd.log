@@ -1,0 +1,15 @@
+
+running 1 test
+
+thread 'shell::tests::read_runaway::a_cancel_ends_mapfile_of_an_always_ready_fd' (1786748) panicked at crates/pi-shell/src/shell/tests/read_runaway.rs:150:5:
+mapfile -n 1 a < /dev/zero; echo after: still running after the cancel: 1.999936s of CPU in 2 s
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+test shell::tests::read_runaway::a_cancel_ends_mapfile_of_an_always_ready_fd ... FAILED
+
+failures:
+
+failures:
+    shell::tests::read_runaway::a_cancel_ends_mapfile_of_an_always_ready_fd
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 3061 filtered out; finished in 5.00s
+

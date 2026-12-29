@@ -1,0 +1,17 @@
+
+running 1 test
+
+thread 'shell::tests::read_runaway::nuls_read_as_one_line_hold_no_memory' (1823032) panicked at crates/pi-shell/src/shell/tests/read_runaway.rs:282:5:
+assertion `left == right` failed
+  left: "bash: line 1: read: read error: 0: input longer than 268435456 bytes\nstatus=1 x=[]\n"
+ right: "status=1 x=[]\n"
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+test shell::tests::read_runaway::nuls_read_as_one_line_hold_no_memory ... FAILED
+
+failures:
+
+failures:
+    shell::tests::read_runaway::nuls_read_as_one_line_hold_no_memory
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 3061 filtered out; finished in 4.29s
+

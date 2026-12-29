@@ -1,0 +1,17 @@
+
+running 1 test
+read x < /dev/zero; echo after: peak resident set grew 19 MiB in 3.002060481s; status none; output ""
+read x < /dev/zero; echo after: after the run the peak resident set grew 0 KiB in 2 s
+
+thread 'shell::tests::read_runaway::a_cancel_ends_a_read_of_an_always_ready_fd_and_its_growth' (1869984) panicked at crates/pi-shell/src/shell/tests/read_runaway.rs:376:5:
+read x < /dev/zero; echo after: reported 3.002060481s after it started, the cancel at 1 s
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+test shell::tests::read_runaway::a_cancel_ends_a_read_of_an_always_ready_fd_and_its_growth ... FAILED
+
+failures:
+
+failures:
+    shell::tests::read_runaway::a_cancel_ends_a_read_of_an_always_ready_fd_and_its_growth
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 3061 filtered out; finished in 5.00s
+

@@ -1,0 +1,3 @@
+base 8+8MiB rc=0 elapsed=0.68 stdout=b"READ=0 V=printf 'CONTINUATION_CANARYn'\nDONE\n" stderr=b''
+base 16+16MiB rc=0 elapsed=1.45 stdout=b"READ=0 V=printf 'CONTINUATION_CANARYn'\nDONE\n" stderr=b''
+base cross-limit rc=0 elapsed=10.03 stdout=b"READ=0 V=printf 'CONTINUATION_CANARYn'\nDONE\n" stderr=b''

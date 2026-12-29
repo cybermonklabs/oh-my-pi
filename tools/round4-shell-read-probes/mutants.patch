@@ -1,0 +1,259 @@
+diff --git a/crates/pi-shell/src/bash/fd.rs b/crates/pi-shell/src/bash/fd.rs
+index 4a15cc50e52..011f4cac5a2 100644
+--- a/crates/pi-shell/src/bash/fd.rs
++++ b/crates/pi-shell/src/bash/fd.rs
+@@ -58,6 +58,13 @@ const _: () = assert!(size_of::<FdRef>() == size_of::<usize>(), "FdRef must rema
+ /// Internal flag: a trace-only wrapper, never a persisted descriptor flag.
+ const OUTPUT_TAGGED: u8 = 1 << 7;
+ 
++static REVIEW_REFUSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
++
++pub(crate) fn review_mutant(name: &str) -> bool {
++    static MODE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
++    MODE.get_or_init(|| std::env::var("PI_SHELL_REVIEW_MUTANT").ok()).as_deref() == Some(name)
++}
++
+ pub struct FdObj {
+ 	state:    Mutex<FdState>,
+ 	origin:   FdOrigin,
+@@ -277,8 +284,12 @@ impl FdRef {
+ 			self.untagged().mark_input_too_long();
+ 			return;
+ 		}
++        if review_mutant("drop-mark") { return; }
++        if review_mutant("global-mark") { REVIEW_REFUSED.store(true, Ordering::Relaxed); }
+ 		self.0.too_long.store(true, Ordering::Relaxed);
+-		let _ = self.seek(crate::bash::fs::SeekFrom::End(0));
++        if !review_mutant("no-seek") {
++		    let _ = self.seek(crate::bash::fs::SeekFrom::End(0));
++        }
+ 	}
+ 
+ 	/// Whether [`Self::mark_input_too_long`] marked the open file behind
+@@ -287,7 +298,8 @@ impl FdRef {
+ 		if self.is_tagged() {
+ 			return self.untagged().input_too_long();
+ 		}
+-		self.0.too_long.load(Ordering::Relaxed)
++        (review_mutant("global-mark") && REVIEW_REFUSED.load(Ordering::Relaxed))
++            || self.0.too_long.load(Ordering::Relaxed)
+ 	}
+ 
+ 	pub(crate) fn origin(&self) -> FdOrigin {
+@@ -353,7 +365,9 @@ impl FdRef {
+ 			state:    Mutex::new(state),
+ 			origin:   self.0.origin,
+ 			flags:    AtomicU8::new(0),
+-			too_long: Arc::clone(&self.0.too_long),
++			too_long: if review_mutant("copy-mark") {
++                Arc::new(std::sync::atomic::AtomicBool::new(self.input_too_long()))
++            } else { Arc::clone(&self.0.too_long) },
+ 		})))
+ 	}
+ 
+@@ -411,7 +425,7 @@ impl FdRef {
+ 		cx: &mut Context<'_>,
+ 		buf: &mut [u8],
+ 	) -> Poll<io::Result<usize>> {
+-		if self.input_too_long() {
++		if self.input_too_long() && !review_mutant("pump-unchecked") {
+ 			return Poll::Ready(Ok(0));
+ 		}
+ 		match self.0.state.lock().file() {
+diff --git a/crates/pi-shell/src/bash/mod.rs b/crates/pi-shell/src/bash/mod.rs
+index 0dd1e7e052d..a26d020e6bf 100644
+--- a/crates/pi-shell/src/bash/mod.rs
++++ b/crates/pi-shell/src/bash/mod.rs
+@@ -42,6 +42,7 @@ mod engine;
+ mod error;
+ pub mod event;
+ mod fd;
++pub(crate) use fd::review_mutant;
+ pub mod fs;
+ mod host;
+ mod ids;
+diff --git a/crates/pi-shell/src/bash/vm/builtins/io.rs b/crates/pi-shell/src/bash/vm/builtins/io.rs
+index 6a5bc83a92b..0c581ba13fd 100644
+--- a/crates/pi-shell/src/bash/vm/builtins/io.rs
++++ b/crates/pi-shell/src/bash/vm/builtins/io.rs
+@@ -368,7 +368,7 @@ impl LineState {
+ 		if Some(c) == delim {
+ 			return true;
+ 		}
+-		if c != 0 {
++		if c != 0 || crate::bash::fd::review_mutant("keep-nuls") {
+ 			self.start(c, false, cs);
+ 		}
+ 		false
+@@ -594,6 +594,7 @@ fn read_line(
+ 		};
+ 		taken = taken.saturating_add(data.len());
+ 		if taken > probe::INPUT_MAX {
++            if crate::bash::fd::review_mutant("mark-continuations") { ctx.vp.fds.handle(fd).mark_input_too_long(); }
+ 			return Ok((st.finish(), Ended::TooLong));
+ 		}
+ 		let ended = st.feed(&data, raw, delim, cs);
+@@ -729,11 +730,13 @@ pub fn read(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
+ 		let spec = LineSpec { fd, delim, nchars, raw, cs, timeout_ns };
+ 		let (marked, ended) = read_line(ctx, spec, prompt.filter(|_| tty))?;
+ 		let status = match ended {
+-			Ended::Complete => 0,
++			Ended::Complete if crate::bash::fd::review_mutant("bad-in-limit-read") => return done(1),
++            Ended::Complete => 0,
+ 			Ended::Eof => 1,
+ 			// 128 + SIGALRM, as bash reports a `read` timeout.
+ 			Ended::TimedOut => 142,
+ 			// bash's read error: the message, and no variable is set.
++            Ended::TooLong if crate::bash::fd::review_mutant("quiet-read-limit") => return done(1),
+ 			Ended::TooLong => {
+ 				ctx.usage(format!("read error: {fd}: {}", probe::too_long()));
+ 				return done(1);
+diff --git a/crates/pi-shell/src/bash/vm/builtins/mapfile.rs b/crates/pi-shell/src/bash/vm/builtins/mapfile.rs
+index 49ea96e21da..72521e24b82 100644
+--- a/crates/pi-shell/src/bash/vm/builtins/mapfile.rs
++++ b/crates/pi-shell/src/bash/vm/builtins/mapfile.rs
+@@ -157,6 +157,7 @@ pub fn mapfile(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
+ 		}
+ 	}
+ 	let Batch { lines, callback, too_long } = read_run(ctx, &spec, run)?;
++    if too_long && crate::bash::fd::review_mutant("false-mapfile-success") { return done(0); }
+ 	if too_long {
+ 		ctx.usage(format!("read error: {}: {}", spec.fd, crate::bash::vm::probe::too_long()));
+ 		return done(1);
+diff --git a/crates/pi-shell/src/bash/vm/builtins/zsh_mod_zpty.rs b/crates/pi-shell/src/bash/vm/builtins/zsh_mod_zpty.rs
+index 38ba111109b..f5a6369eaee 100644
+--- a/crates/pi-shell/src/bash/vm/builtins/zsh_mod_zpty.rs
++++ b/crates/pi-shell/src/bash/vm/builtins/zsh_mod_zpty.rs
+@@ -710,6 +710,7 @@ fn ptywrite(ctx: &mut Ctx<'_, '_>, cmd: &PtyCmd, args: &[BString], nonl: bool) -
+ 			// Standard input passed the limit. Saying 0 here would report a
+ 			// write that never happened, and the caller would read the reply
+ 			// of a command it believes it sent.
++            ProbeResult::Bytes(Err(_)) if crate::bash::fd::review_mutant("false-zpty-success") => return done(0),
+ 			answer => {
+ 				if let ProbeResult::Bytes(Err(message)) = &answer {
+ 					ctx.usage(format!("zpty: write error: {message}"));
+@@ -734,7 +735,7 @@ fn ptywrite(ctx: &mut Ctx<'_, '_>, cmd: &PtyCmd, args: &[BString], nonl: bool) -
+ 	if status == 0 && !nonl {
+ 		out.push(b'\n');
+ 	}
+-	ctx.out_fd(cmd.fd, &out);
++	if !crate::bash::fd::review_mutant("zpty-drop-small-write") { ctx.out_fd(cmd.fd, &out); }
+ 	done(status)
+ }
+ 
+diff --git a/crates/pi-shell/src/bash/vm/command.rs b/crates/pi-shell/src/bash/vm/command.rs
+index 12d4e5a2312..3112544f4dd 100644
+--- a/crates/pi-shell/src/bash/vm/command.rs
++++ b/crates/pi-shell/src/bash/vm/command.rs
+@@ -6608,6 +6608,7 @@ fn stdio_spec(h: &FdRef, output: bool) -> StdioSpec {
+ 	} else {
+ 		h.os_handle()
+ 	};
++    if !output && h.input_too_long() && crate::bash::fd::review_mutant("block-native") { return StdioSpec::Null; }
+ 	if h.origin() == FdOrigin::Closed {
+ 		StdioSpec::Closed
+ 	} else if !h.is_open() {
+diff --git a/crates/pi-shell/src/bash/vm/exec.rs b/crates/pi-shell/src/bash/vm/exec.rs
+index 16fe5022850..94456adacb0 100644
+--- a/crates/pi-shell/src/bash/vm/exec.rs
++++ b/crates/pi-shell/src/bash/vm/exec.rs
+@@ -2283,6 +2283,7 @@ fn read_script_line(
+ 		// failure, and a here-document the limit cut short is run with what
+ 		// arrived, which is what this shell and bash both do at a real end of
+ 		// file.
++        if crate::bash::fd::review_mutant("quiet-refused-script") { return None; }
+ 		if let ProbeResult::Bytes(Err(message)) = &answer {
+ 			let msg = message.to_str_lossy().into_owned().into();
+ 			k.diag(cx, vp, 0, Diag::Usage { msg });
+diff --git a/crates/pi-shell/src/bash/vm/probe.rs b/crates/pi-shell/src/bash/vm/probe.rs
+index 952b9a19386..ea87938e82e 100644
+--- a/crates/pi-shell/src/bash/vm/probe.rs
++++ b/crates/pi-shell/src/bash/vm/probe.rs
+@@ -425,7 +425,7 @@ pub fn perform(
+ 				sc.live = Live::Timer(cx.host.timer(at));
+ 			}
+ 			// NULs the reader drops are kept one to a run.
+-			let squeeze = *bash_read && *delim != Some(0);
++			let squeeze = *bash_read && *delim != Some(0) && !crate::bash::fd::review_mutant("no-squeeze");
+ 			// The bytes so far, beside `sc.live` (the timer).
+ 			let input = &mut sc.io.get_or_insert_with(Box::default).input;
+ 			let lines = (*lines).max(1) as usize;
+@@ -440,6 +440,10 @@ pub fn perform(
+ 			let (mut reads, mut bytes) = (0u32, 0usize);
+ 			loop {
+ 				if input.len() > INPUT_MAX {
++                    if crate::bash::fd::review_mutant("truncate-input") {
++                        input.truncate(INPUT_MAX);
++                        break ProbeResult::Input { data: std::mem::take(input).into(), eof: true, timed_out: false };
++                    }
+ 					drop(std::mem::take(input));
+ 					// The rest of this object is the tail of an input the
+ 					// shell refused: every later read of it gives end of
+@@ -457,8 +461,8 @@ pub fn perform(
+ 						timed_out: false,
+ 					};
+ 				}
+-				if reads >= READS_PER_TURN || bytes >= BYTES_PER_TURN {
+-					if *bash_read
++				if (reads >= READS_PER_TURN || bytes >= BYTES_PER_TURN) && !crate::bash::fd::review_mutant("no-yield") {
++					if *bash_read && !crate::bash::fd::review_mutant("no-deadline")
+ 						&& let Live::Timer(timer) = &mut sc.live
+ 						&& timer.poll(&mut tcx).is_ready()
+ 					{
+diff --git a/crates/pi-shell/src/bash/vm/zle/reader.rs b/crates/pi-shell/src/bash/vm/zle/reader.rs
+index e5b42d549d7..fb5aa9af7a7 100644
+--- a/crates/pi-shell/src/bash/vm/zle/reader.rs
++++ b/crates/pi-shell/src/bash/vm/zle/reader.rs
+@@ -1094,12 +1094,14 @@ impl Reader {
+ 		self.sc.recycle();
+ 		self.tmout = None;
+ 		Ok(match answer {
+-			ProbeResult::Input { data, .. } if !data.is_empty() => Line::Text(data),
++			ProbeResult::Input { .. } if crate::bash::fd::review_mutant("bad-short-prompt") => Line::Eof,
++            ProbeResult::Input { data, .. } if !data.is_empty() => Line::Text(data),
+ 			// The limit refused this line. Reported as end of input, an
+ 			// interactive shell would end with status 0 and say nothing
+ 			// about the line it dropped, and a shell reading a script this
+ 			// way would go on to the next command as though the input had
+ 			// ended by itself.
++            ProbeResult::Bytes(Err(_)) if crate::bash::fd::review_mutant("quiet-refused-prompt") => Line::Eof,
+ 			ProbeResult::Bytes(Err(_)) => {
+ 				k.diag(cx, vp, 0, crate::bash::diag::Diag::Usage {
+ 					msg: probe::too_long().to_string().into(),
+diff --git a/crates/pi-shell/src/extras.rs b/crates/pi-shell/src/extras.rs
+index 63f4035dcd1..ed58ea2903e 100644
+--- a/crates/pi-shell/src/extras.rs
++++ b/crates/pi-shell/src/extras.rs
+@@ -431,7 +431,7 @@ impl Task for ExtraTask {
+ 	}
+ 
+ 	fn signal(&mut self, sig: Signal) {
+-		if cancels(sig) {
++		if cancels(sig) && !crate::bash::review_mutant("drop-extra-cancel") {
+ 			self.cancel.cancel();
+ 		}
+ 	}
+@@ -439,7 +439,9 @@ impl Task for ExtraTask {
+ 
+ impl Drop for ExtraTask {
+ 	fn drop(&mut self) {
+-		self.cancel.cancel();
++		if !crate::bash::review_mutant("drop-extra-cancel") {
++			self.cancel.cancel();
++		}
+ 	}
+ }
+ 
+diff --git a/crates/pi-shell/src/shell.rs b/crates/pi-shell/src/shell.rs
+index 3389ea73457..6362c020336 100644
+--- a/crates/pi-shell/src/shell.rs
++++ b/crates/pi-shell/src/shell.rs
+@@ -636,7 +636,7 @@ async fn await_run<T>(
+ 			reason = ct.wait_abort() => reason,
+ 		};
+ 	}
+-	cancel.cancel();
++    if !crate::bash::review_mutant("drop-cancel") { cancel.cancel(); }
+ 	let ended = time::timeout(CANCEL_RUN_GRACE, &mut *task).await.ok();
+ 	if ended.is_none() {
+ 		task.abort();

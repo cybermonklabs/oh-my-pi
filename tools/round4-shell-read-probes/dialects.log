@@ -1,0 +1,8 @@
+base bash /dev/null rc=0 elapsed=0.01s stdout=b'READ=1\n' stderr=b''
+base bash /dev/zero rc=TIMEOUT elapsed=2.52s stdout=b'' stderr=b''
+base zsh /dev/null rc=0 elapsed=0.01s stdout=b'READ=1\n' stderr=b''
+base zsh /dev/zero rc=TIMEOUT elapsed=2.52s stdout=b'' stderr=b''
+head bash /dev/null rc=0 elapsed=0.01s stdout=b'READ=1\n' stderr=b''
+head bash /dev/zero rc=0 elapsed=0.16s stdout=b'READ=142\n' stderr=b''
+head zsh /dev/null rc=0 elapsed=0.01s stdout=b'READ=1\n' stderr=b''
+head zsh /dev/zero rc=TIMEOUT elapsed=2.52s stdout=b'' stderr=b''

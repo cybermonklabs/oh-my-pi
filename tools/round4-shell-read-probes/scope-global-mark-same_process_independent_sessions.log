@@ -1,0 +1,19 @@
+
+running 1 test
+first session: rc=0 snapshots=0 stdout="REFUSE=1\nNEXT=0\n" stderr="bash: line 1: /dev/stdin: input longer than 268435456 bytes\n"
+second session: rc=0 snapshots=0 stdout="READ=1 V=\n" stderr=""
+
+thread 'same_process_independent_sessions' (600770) panicked at crates/pi-shell/tests/round4_scope.rs:41:5:
+assertion `left == right` failed
+  left: [82, 69, 65, 68, 61, 49, 32, 86, 61, 10]
+ right: [82, 69, 65, 68, 61, 48, 32, 86, 61, 105, 110, 100, 101, 112, 101, 110, 100, 101, 110, 116, 10]
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+test same_process_independent_sessions ... FAILED
+
+failures:
+
+failures:
+    same_process_independent_sessions
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 2 filtered out; finished in 0.53s
+

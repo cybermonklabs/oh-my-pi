@@ -1,0 +1,15 @@
+
+running 1 test
+
+thread 'a_native_child_does_not_get_the_refused_tail' (1750841) panicked at crates/pi-shell/tests/process_input_limit.rs:283:5:
+a native child ran a command out of the refused input: stdout "READ=1\nTAIL\nNATIVE=0\n"
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+test a_native_child_does_not_get_the_refused_tail ... FAILED
+
+failures:
+
+failures:
+    a_native_child_does_not_get_the_refused_tail
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 8 filtered out; finished in 5.81s
+

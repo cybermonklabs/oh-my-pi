@@ -1,0 +1,15 @@
+
+running 1 test
+
+thread 'shell::tests::read_runaway::mapfile_of_an_endless_fd_fails_at_the_limit' (1852058) panicked at crates/pi-shell/src/shell/tests/read_runaway.rs:334:5:
+"status=0 n=1\n"
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+test shell::tests::read_runaway::mapfile_of_an_endless_fd_fails_at_the_limit ... FAILED
+
+failures:
+
+failures:
+    shell::tests::read_runaway::mapfile_of_an_endless_fd_fails_at_the_limit
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 3061 filtered out; finished in 3.61s
+

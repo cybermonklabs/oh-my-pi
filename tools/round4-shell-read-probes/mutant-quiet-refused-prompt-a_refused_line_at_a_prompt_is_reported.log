@@ -1,0 +1,15 @@
+
+running 1 test
+
+thread 'a_refused_line_at_a_prompt_is_reported' (1750910) panicked at crates/pi-shell/tests/process_input_limit.rs:297:5:
+the prompt dropped a refused line without a word: stdout "" stderr "bash-5.3$ bash-5.3$ "
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+test a_refused_line_at_a_prompt_is_reported ... FAILED
+
+failures:
+
+failures:
+    a_refused_line_at_a_prompt_is_reported
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 8 filtered out; finished in 4.35s
+

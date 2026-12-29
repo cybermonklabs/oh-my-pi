@@ -1,0 +1,15 @@
+
+running 1 test
+
+thread 'a_read_inside_the_limit_still_feeds_the_script' (1750831) panicked at crates/pi-shell/tests/process_input_limit.rs:210:5:
+an ordinary read of a line stopped the script: stdout "TAIL\n"
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+test a_read_inside_the_limit_still_feeds_the_script ... FAILED
+
+failures:
+
+failures:
+    a_read_inside_the_limit_still_feeds_the_script
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 8 filtered out; finished in 0.01s
+
