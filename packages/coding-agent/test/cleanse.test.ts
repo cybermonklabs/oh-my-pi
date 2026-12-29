@@ -128,20 +128,25 @@ describe("cleanse started in a subdirectory of a repository", () => {
 		process.env.PATH = pathBefore ?? "";
 	});
 
-	/** A repository with these files, committed, and the TypeScript compiler of this checkout first on PATH. */
-	async function repository(files: Record<string, string>): Promise<TempDir> {
+	// The package exports its manifest, not its command.
+	const COMPILER = path.join(Bun.resolveSync("typescript/package.json", import.meta.dir), "../bin/tsc");
+	/** The TypeScript compiler of this checkout, as a command. */
+	const TSC = `#!/bin/sh\nexec "${process.execPath}" "${COMPILER}" "$@"\n`;
+
+	/** A repository with these files, committed, and these commands (their text by name): the only ones on PATH. */
+	async function repository(files: Record<string, string>, commands: Record<string, string>): Promise<TempDir> {
 		const temp = await TempDir.create("@omp-cleanse-subdirectory-");
-		const bin = temp.join("bin");
-		// The package exports its manifest, not its command.
-		const compiler = path.join(Bun.resolveSync("typescript/package.json", import.meta.dir), "../bin/tsc");
-		await Bun.write(path.join(bin, "tsc"), `#!/bin/sh\nexec "${process.execPath}" "${compiler}" "$@"\n`);
-		await Bun.write(path.join(bin, "shellcheck"), "#!/bin/sh\n");
-		for (const name of ["tsc", "shellcheck"]) await fs.chmod(path.join(bin, name), 0o755);
-		process.env.PATH = `${bin}${path.delimiter}${pathBefore ?? ""}`;
 		for (const [file, text] of Object.entries(files)) await Bun.write(temp.join("repo", file), text);
 		const git = ["git", "-c", "user.name=t", "-c", "user.email=t@example.com", "-C", temp.join("repo")];
 		await $`${git} init -q && ${git} add -A && ${git} commit -qm files`.quiet();
+		for (const [name, text] of Object.entries(commands)) await command(temp.join("bin", name), text);
+		process.env.PATH = temp.join("bin");
 		return temp;
+	}
+
+	async function command(file: string, text: string): Promise<void> {
+		await Bun.write(file, text);
+		await fs.chmod(file, 0o755);
 	}
 
 	test.each([
@@ -149,7 +154,7 @@ describe("cleanse started in a subdirectory of a repository", () => {
 		["in the subdirectory", { "sub/tsconfig.json": TSCONFIG, "sub/bad.ts": TYPE_ERROR }, ".", "bad.ts"],
 		["below it", { "sub/pkg/tsconfig.json": TSCONFIG, "sub/pkg/bad.ts": TYPE_ERROR }, "pkg", "pkg/bad.ts"],
 	])("reports the error a checker finds with its configuration %s", async (_where, files, checkerCwd, file) => {
-		await using temp = await repository(files);
+		await using temp = await repository(files, { tsc: TSC });
 
 		const suite = await cleanseCheckers.discoverCleanseDiagnosticSuite(temp.join("repo", "sub"));
 		expect(suite.checkers).toMatchObject([{ language: "TypeScript", cwd: checkerCwd }]);
@@ -160,20 +165,114 @@ describe("cleanse started in a subdirectory of a repository", () => {
 	});
 
 	test("checks the files of the subdirectory alone", async () => {
-		await using temp = await repository({
+		const files = {
 			"package.json": JSON.stringify({ scripts: { test: "exit 1" } }),
 			"build.sh": "echo root\n",
 			"other/tsconfig.json": TSCONFIG,
 			"other/bad.ts": TYPE_ERROR,
 			"sub/run.sh": "echo sub\n",
 			"sub/index.ts": "export const value = 1;\n",
-		});
+		};
+		await using temp = await repository(files, { tsc: TSC, shellcheck: "#!/bin/sh\n" });
 
 		const suite = await cleanseCheckers.discoverCleanseDiagnosticSuite(temp.join("repo", "sub"), {
 			includeTests: true,
 		});
 
 		expect(suite.checkers.map(checker => checker.command)).toEqual(["shellcheck --format=json1 run.sh"]);
+	});
+
+	test("runs the compiler that is installed at the repository's root", async () => {
+		await using temp = await repository({ "tsconfig.json": TSCONFIG, "sub/bad.ts": TYPE_ERROR }, {});
+		await command(temp.join("repo", "node_modules", ".bin", "tsc"), TSC);
+
+		const suite = await cleanseCheckers.discoverCleanseDiagnosticSuite(temp.join("repo", "sub"));
+		const report = await suite.run();
+
+		expect(suite.skipped).toEqual([]);
+		expect(report.diagnostics).toMatchObject([{ file: "bad.ts", code: "TS2322" }]);
+	});
+
+	test("runs a checker that a section of the root's pyproject.toml configures", async () => {
+		const files = { "pyproject.toml": "[tool.mypy]\nstrict = true\n", "sub/a.py": "count: int = 'three'\n" };
+		const finding = "a.py:1: error: Incompatible types in assignment  [assignment]";
+		await using temp = await repository(files, { mypy: `#!/bin/sh\necho "${finding}"\nexit 1\n` });
+
+		const suite = await cleanseCheckers.discoverCleanseDiagnosticSuite(temp.join("repo", "sub"));
+		const report = await suite.run();
+
+		expect(suite.checkers).toMatchObject([{ id: "mypy:.", cwd: "." }]);
+		expect(report.diagnostics).toMatchObject([
+			{ file: "a.py", line: 1, message: "Incompatible types in assignment [assignment]" },
+		]);
+	});
+
+	/** A cargo that knows the package `root` with its member `member`, and finds one lint, in `lintedFile`. */
+	async function cargoRepository(lintedFile: string): Promise<TempDir> {
+		const manifest = '[package]\nname = "root"\n[workspace]\nmembers = ["member"]\n';
+		const files = {
+			"Cargo.toml": manifest,
+			"src/lib.rs": "pub fn root() {}\n",
+			"member/Cargo.toml": '[package]\nname = "member"\n',
+			"member/src/lib.rs": "pub fn member() {}\n",
+		};
+		const temp = await repository(files, {});
+		const root = await fs.realpath(temp.join("repo"));
+		const metadata = {
+			workspace_root: root,
+			workspace_members: ["root", "member"],
+			packages: [
+				{ id: "root", name: "root", manifest_path: path.join(root, "Cargo.toml") },
+				{ id: "member", name: "member", manifest_path: path.join(root, "member", "Cargo.toml") },
+			],
+		};
+		const lint = {
+			reason: "compiler-message",
+			message: {
+				message: "missing documentation",
+				code: { code: "missing_docs" },
+				level: "error",
+				spans: [{ file_name: lintedFile, is_primary: true, line_start: 1, column_start: 1 }],
+			},
+		};
+		// `cargo metadata` fails without the manifest it is given ($5), as the real one does.
+		const script = `#!/bin/sh
+if [ "$1" = metadata ]; then
+	[ -f "$5" ] || { echo "manifest path $5 does not exist" >&2; exit 101; }
+	echo '${JSON.stringify(metadata)}'
+	exit 0
+fi
+echo '${JSON.stringify(lint)}'
+exit 101
+`;
+		await command(temp.join("bin", "cargo"), script);
+		return temp;
+	}
+
+	test("lets clippy rewrite the member it starts in, and not the package above", async () => {
+		await using temp = await cargoRepository("member/src/lib.rs");
+
+		const suite = await cleanseCheckers.discoverCleanseDiagnosticSuite(temp.join("repo", "member"));
+		const report = await suite.run();
+
+		const [clippy] = suite.checkers;
+		expect(clippy?.command).toContain("--fix");
+		expect(clippy?.command).toContain("--package member --message-format");
+		expect(clippy?.command).not.toContain("--package root");
+		expect(report.diagnostics).toMatchObject([{ file: "src/lib.rs", line: 1, code: "missing_docs" }]);
+	});
+
+	test("lets clippy check the package that holds the subdirectory, and not rewrite it", async () => {
+		await using temp = await cargoRepository("src/lib.rs");
+
+		const suite = await cleanseCheckers.discoverCleanseDiagnosticSuite(temp.join("repo", "src"));
+		const report = await suite.run();
+
+		const [clippy] = suite.checkers;
+		expect(suite.skipped).toEqual([]);
+		expect(clippy?.command).not.toContain("--fix");
+		expect(clippy?.command).toContain("--package root --message-format");
+		expect(report.diagnostics).toMatchObject([{ file: "lib.rs", line: 1, code: "missing_docs" }]);
 	});
 });
 
