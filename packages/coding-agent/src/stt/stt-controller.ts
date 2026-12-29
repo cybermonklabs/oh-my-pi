@@ -366,10 +366,12 @@ export class STTController {
 				{
 					apiKey: this.#registry.resolver(model, this.#getSessionId?.()),
 					signal: abort.signal,
-					// The credential wait (a refresh after a 401 included) may outlast the session's budget, so the cap
-					// is read right before each POST leaves; a session past it sends nothing (`CostCapError`).
-					beforeSend: () => {
+					// The cap is read in the step that sends each POST, after every wait the request made (the
+					// credential lookup, a refresh after a 401, a hold a wrapper of this fetch adds); a session past
+					// it sends nothing (`CostCapError`).
+					fetch: (input, init) => {
 						charge = admitSideCall(this.#costGate, this.#ledger);
+						return fetch(input, init);
 					},
 				},
 			);

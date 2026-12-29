@@ -329,8 +329,10 @@ export class LiveSessionController {
 			}
 		}
 
-		if (cleanupError) this.#emitPhaseSafely("error");
-		this.#emitTerminal(cleanupError);
+		// A failure that ended the call is reported here, as an explicit stop's end is: once the peer is closed, so
+		// whoever hears the end finds no call left.
+		if (cleanupError && !this.#failure) this.#emitPhaseSafely("error");
+		this.#emitTerminal(this.#failure ?? cleanupError);
 	}
 
 	#guardEvent(handler: () => void): void {
@@ -593,10 +595,10 @@ export class LiveSessionController {
 	}
 
 	#reportFailure(error: Error): void {
-		if (this.#terminalEmitted) return;
+		// The first failure ends the call; the stop reports it once the call is closed.
+		if (this.#terminalEmitted || this.#failure) return;
 		this.#failure = error;
 		this.#emitPhaseSafely("error");
-		this.#emitTerminal(error);
 		void this.stop();
 	}
 

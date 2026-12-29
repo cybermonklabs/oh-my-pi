@@ -145,8 +145,8 @@ export function guardStreamFn(streamFn: StreamFn, currentGate: () => CostGateApi
 	};
 }
 
-/** The session journal a side request's cost is written to, as a `model_usage` entry under the session's leaf. */
-export type CostLedger = Pick<SessionManager, "appendModelUsage" | "getSessionId" | "getLeafId">;
+/** The session journal a side request's cost is written to, as a `model_usage` entry of the session that asked. */
+export type CostLedger = Pick<SessionManager, "appendSideCallUsage" | "getSessionId" | "getLeafId">;
 
 /** A side request's reported usage, as its `model_usage` entry records it. */
 export type SideCallUsage = Pick<
@@ -160,10 +160,13 @@ export type SideCallCharge = (call: SideCallUsage) => void;
 /**
  * Admits one side request (a request the session's own stream does not send) in the step that sends it, and returns
  * how to charge it. A session-bound sender (`gate` given) sends nothing before its session's gate exists, and nothing
- * once the session crossed `session.maxCost` ({@link CostCapError}). The charge goes to the gate that admitted the
- * request and, through `ledger`, to the journal of the session current at admission, so a cost reported after a
- * session switch stays on the session that made the request, and a gate rebuilt from the session's recorded usage
- * counts it. The journal drops the entry of a session its manager no longer holds, as for every side call.
+ * once the session crossed `session.maxCost` ({@link CostCapError}).
+ *
+ * The charge goes to the session current at admission, whatever the session did while the reply was on its way: to
+ * the gate that admitted the request; to that session's journal through `ledger` (the file it was left at, after
+ * `/new` or a switch, which a reopen waits for), so a gate rebuilt from the session's recorded usage counts it; and to
+ * the session's current gate when the session is current again under a gate rebuilt before the reply came. A session
+ * that was never written to storage (an in-memory one) keeps the charge only in the gate that admitted it.
  */
 export function admitSideCall(
 	gate: (() => CostGateApi | undefined) | undefined,
@@ -175,16 +178,20 @@ export function admitSideCall(
 	admitted?.admit();
 	const owner = ledger && { sessionId: ledger.getSessionId(), parentId: ledger.getLeafId() };
 	return call => {
-		if (!(call.usage.cost.total > 0)) return;
-		admitted?.record(call.usage.cost.total);
+		const cost = call.usage.cost.total;
+		if (!(cost > 0)) return;
+		admitted?.record(cost);
 		if (!ledger || !owner) return;
-		try {
-			ledger.appendModelUsage(call, owner);
-		} catch (error) {
-			logger.warn("cost-gate: journaling a side request's usage failed", {
-				purpose: call.purpose,
-				error: error instanceof Error ? error.message : String(error),
-			});
-		}
+		// The gate of a return to the session before the reply came was seeded from a journal without this charge.
+		const current = gate?.();
+		if (current && current !== admitted && ledger.getSessionId() === owner.sessionId) current.record(cost);
+		const failed = (reason: string) =>
+			logger.warn("cost-gate: journaling a side request's usage failed", { purpose: call.purpose, reason });
+		ledger.appendSideCallUsage(call, owner).then(
+			outcome => {
+				if (outcome === "refused") failed("the session that made the request is not writable here");
+			},
+			error => failed(error instanceof Error ? error.message : String(error)),
+		);
 	};
 }

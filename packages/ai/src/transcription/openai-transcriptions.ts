@@ -10,13 +10,13 @@ import type { TranscriptionRequest, TranscriptionResult, TranscriptionSegment, T
 
 export interface TranscriptionOptions {
 	apiKey: ApiKey;
+	/**
+	 * Sends each POST, the replay after a 401 included. A caller that must read a guard in the step that sends (a
+	 * session's cost cap) reads it here, in this function: it runs with the credential resolved, after every wait
+	 * the request made, and a throw sends nothing and rejects the transcription with it.
+	 */
 	fetch?: FetchImpl;
 	signal?: AbortSignal;
-	/**
-	 * Runs right before each POST leaves, after its credential is resolved (the replay after a 401 included): a
-	 * throw sends nothing and the transcription rejects with it.
-	 */
-	beforeSend?: () => void;
 }
 
 /** Non-2xx response from an OpenAI-compatible transcription endpoint. */
@@ -47,15 +47,63 @@ function finiteNumber(value: unknown): number | undefined {
 
 /**
  * USD per second of billed audio for transcription models priced by duration, which a catalog token rate cannot
- * express. OpenAI's Whisper costs $0.006 a minute (https://developers.openai.com/api/docs/models/whisper-1) and its
- * reply reports the seconds (`usage: { type: "duration", seconds }`) with no cost. OpenRouter's duration-priced rows
- * need no entry: their replies always carry `usage.cost`.
+ * express. OpenAI's Whisper costs $0.006 a minute (https://developers.openai.com/api/docs/models/whisper-1). Its
+ * reply carries no cost and reports the seconds only where it has a `usage` block (`usage: { type: "duration",
+ * seconds }`), which the JSON response format marks optional, so the duration comes from the reply's own
+ * `duration` or from the clip sent when `usage` has none. OpenRouter's duration-priced rows need no entry: their
+ * replies always carry `usage.cost`.
  */
 const DURATION_USD_PER_SECOND: Readonly<Record<string, number>> = {
 	"openai/whisper-1": 0.006 / 60,
 };
 
-function decodeUsage(model: Model<Api>, raw: unknown): { usage: Usage; seconds?: number } {
+/** The four ASCII bytes at `offset` in `view`: a RIFF chunk's name. */
+function fourCC(view: DataView, offset: number): string {
+	let name = "";
+	for (let index = 0; index < 4; index++) name += String.fromCharCode(view.getUint8(offset + index));
+	return name;
+}
+
+/**
+ * Seconds of audio in `audio` when it is a RIFF/WAVE clip with a readable `fmt ` byte rate and `data` chunk, else
+ * undefined: what a duration-priced reply that reports no duration of its own is charged for. A clip in another
+ * container (a caller that posts its own file) is not measured here.
+ */
+function wavSeconds(audio: Uint8Array): number | undefined {
+	if (audio.byteLength < 44) return undefined;
+	const view = new DataView(audio.buffer, audio.byteOffset, audio.byteLength);
+	if (fourCC(view, 0) !== "RIFF" || fourCC(view, 8) !== "WAVE") return undefined;
+	let byteRate: number | undefined;
+	let offset = 12;
+	while (offset + 8 <= view.byteLength) {
+		const name = fourCC(view, offset);
+		const size = view.getUint32(offset + 4, true);
+		const body = offset + 8;
+		if (name === "fmt " && size >= 16 && body + 16 <= view.byteLength) {
+			byteRate = view.getUint32(body + 8, true);
+		} else if (name === "data") {
+			// A streamed clip can carry a 0 or 0xFFFFFFFF size: measure what the file actually holds.
+			const bytes = size > 0 && body + size <= view.byteLength ? size : view.byteLength - body;
+			if (byteRate === undefined || byteRate <= 0 || bytes <= 0) return undefined;
+			return bytes / byteRate;
+		}
+		// Chunks are padded to an even length.
+		offset = body + size + (size % 2);
+	}
+	return undefined;
+}
+
+/**
+ * The usage of one reply: what the provider reported, with a duration-priced model's own tariff added when it
+ * reported no cost. `billedSeconds` is the duration this request is charged for when the reply reports none of its
+ * own ({@link wavSeconds} of the clip sent): a clip that was sent is never charged nothing.
+ */
+function decodeUsage(
+	model: Model<Api>,
+	raw: unknown,
+	reportedDuration: number | undefined,
+	billedSeconds: number | undefined,
+): { usage: Usage; seconds?: number } {
 	const upstream = raw && typeof raw === "object" ? (raw as UpstreamUsage) : {};
 	const input = finiteNumber(upstream.input_tokens) ?? 0;
 	const output = finiteNumber(upstream.output_tokens) ?? 0;
@@ -73,7 +121,9 @@ function decodeUsage(model: Model<Api>, raw: unknown): { usage: Usage; seconds?:
 	if (reportedCost === undefined) {
 		calculateCost(model, usage);
 		const perSecond = DURATION_USD_PER_SECOND[`${model.provider}/${model.id}`];
-		if (perSecond !== undefined && seconds !== undefined) usage.cost.total += perSecond * seconds;
+		// The reply's own seconds, else the duration it reports, else the clip's own length.
+		const billed = seconds ?? finiteNumber(reportedDuration) ?? billedSeconds;
+		if (perSecond !== undefined && billed !== undefined) usage.cost.total += perSecond * billed;
 	}
 	return { usage, seconds };
 }
@@ -111,7 +161,6 @@ export async function transcribeOpenAI(
 	const response = await withAuth(
 		options.apiKey,
 		async key => {
-			options.beforeSend?.();
 			const attempt = await fetchImpl(url, {
 				method: "POST",
 				headers: { Authorization: `Bearer ${key}`, Accept: "application/json" },
@@ -132,7 +181,8 @@ export async function transcribeOpenAI(
 			{ provider: model.provider, kind: "envelope" },
 		);
 	}
-	const decoded = decodeUsage(model, parsed.usage);
+	const clip = request.audio instanceof Uint8Array ? request.audio : new Uint8Array(await request.audio.arrayBuffer());
+	const decoded = decodeUsage(model, parsed.usage, parsed.duration, wavSeconds(clip));
 	return {
 		text: parsed.text,
 		...(parsed.language !== undefined && { language: parsed.language }),
