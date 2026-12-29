@@ -454,6 +454,8 @@ const EXCLUSIVE_STOP_HOLDER_LOOKUP_MS = 2000;
 const OPEN_FILE_CLAIM_RETRY_MS = 100;
 /** How often a sync of the journal looks whether a move of its file has settled. */
 const RELOCATION_POLL_MS = 20;
+/** How often {@link SessionManager.newSession} saves again what was recorded while it saved, before it gives up. */
+const LEAVE_PASSES = 4;
 /** Syncs and read-backs one row's confirmation makes while other writes keep changing the file under it. */
 const CONFIRM_PASSES = 8;
 /** Upper bound on one row's confirmation so a store that never answers does not stall later rows. */
@@ -9321,6 +9323,14 @@ export class SessionManager {
 				? await this.resolveBranchOrigin(null)
 				: undefined;
 		await this.#saveOrRefuse(options);
+		// The last question stands in the step that leaves the session: what was recorded while the store answered is
+		// saved too, and what it has not confirmed by now it can still refuse.
+		for (let pass = 0; options?.drop !== true && this.#lacksSave(); pass++) {
+			if (pass === LEAVE_PASSES)
+				throw new Error("This session was not left, because it is still being written to. Repeat the command.");
+			await Promise.all(this.#pendingAppendConfirmations);
+			await this.#saveOrRefuse(options);
+		}
 		if (options?.drop !== true) this.#logLostEdit();
 		this.#refusedSessionSwitch = undefined;
 		this.#recordLeftSession(this.#sessionId, this.#sessionFile);
@@ -9361,6 +9371,20 @@ export class SessionManager {
 			return this.flush();
 		}
 		if (failure !== undefined) throw failure;
+	}
+
+	/**
+	 * Whether the store lacks something of the session that is left, beyond what an earlier refusal gives up: an edit, or
+	 * an entry it has not confirmed. A journal awaiting a republish switches as before.
+	 */
+	#lacksSave(): boolean {
+		if (this.#abandonsUnsaved()) return false;
+		if (this.#owesEdit()) return !(this.#refusedForTheseEdits() && this.#holdsEveryEntry());
+		return (
+			this.#durable?.generation === this.#entriesGeneration &&
+			this.#shouldHaveSessionFile() &&
+			!this.#holdsEveryEntry()
+		);
 	}
 
 	/** Whether a way out was refused for the unsaved state as it is now: the next call leaves it behind. */
@@ -10604,7 +10628,11 @@ export class SessionManager {
 	/** Store the entries and an edit the session owes, for a caller that leaves it for another session. */
 	async flushBeforeLeaving(): Promise<void> {
 		await this.#flushForLeaving();
-		await this.#writeOwedEdit();
+		if (this.#owesEdit()) {
+			await this.#writeOwedEdit();
+			// An entry recorded during that write follows it as an append, which the store can still refuse.
+			await this.#flushForLeaving();
+		}
 		this.#logLostEdit();
 	}
 
