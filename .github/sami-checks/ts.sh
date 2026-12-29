@@ -59,8 +59,9 @@ one() { # <row> <unit> <dir> <bound seconds> <bun test args...>
 # HOME-backed tracked fixtures must stay outside temp roots, which product privacy excludes.
 # Keep each invocation's disposable HOME in job-owned $SC, outside uploaded $SC/res.
 # OMP_TEST_TEMP_GUARD=1: the tree's temp guard (scripts/test-temp-guard.ts) checks that each test file
-# leaves the system's temporary directory as it found it. It turns itself on from GITHUB_ACTIONS, which
-# env -i removes, so it is named here; the runner's /tmp is this job's alone.
+# leaves no entry of the runner's user in the system's temporary directory. It turns itself on from
+# GITHUB_ACTIONS, which env -i removes, so it is named here. The runner's /tmp is not this job's alone:
+# systemd makes and removes root's directories there, which the guard leaves out.
 # OMP_TEST_RELOCATION_DIR_ROWS=1: the rows of packages/natives/test/ipc.test.ts that replace the shared socket
 # relocation directory /tmp/omp-<euid> run, since each `bun test` here has the runner to itself.
 bunrun() { # <dir> <bound seconds> <JUnit report> <log> <bun test args...>: one `bun test`; returns its exit

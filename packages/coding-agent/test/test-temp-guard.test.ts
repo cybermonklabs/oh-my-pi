@@ -137,7 +137,8 @@ describe("the test temp guard", () => {
 		expect(run.exitCode).toBe(1);
 	}, 60_000);
 
-	it("fails a file that removes an entry another process left there", async () => {
+	// What is gone by the check leaves nothing behind, and another process may have removed it.
+	it("does not fail a file that removes an entry another process left there", async () => {
 		using tmp = TempDir.createSync("@omp-temp-guard-");
 		const { system } = directories(tmp.path());
 		fs.writeFileSync(path.join(system, "planted.txt"), "another process's");
@@ -146,26 +147,93 @@ describe("the test temp guard", () => {
 			{ "sweeps.test.ts": `test("sweeps", () => fs.rmSync(path.join(system, "planted.txt")));\n` },
 			["--isolate", "./sweeps.test.ts"],
 		);
-		expect(run.output).toContain(`removed  ${path.join(system, "planted.txt")}`);
-		expect(run.exitCode).toBe(1);
+		expect({
+			exitCode: run.exitCode,
+			changes: changesIn(run),
+			planted: fs.existsSync(path.join(system, "planted.txt")),
+		}).toEqual({ exitCode: 0, changes: [], planted: false });
 	}, 60_000);
 
-	it("fails a file that makes an entry there and removes it again", async () => {
+	it("does not fail a file that makes an entry and removes it again, in the directory or in one below it", async () => {
 		using tmp = TempDir.createSync("@omp-temp-guard-");
 		const { system } = directories(tmp.path());
+		fs.mkdirSync(path.join(system, "below"));
 		const run = await runGuarded(
 			tmp.path(),
 			{
 				"blips.test.ts": `test("blips", () => {
-	fs.writeFileSync(path.join(system, "blip"), "");
-	fs.rmSync(path.join(system, "blip"));
+	for (const dir of [system, path.join(system, "below")]) {
+		fs.writeFileSync(path.join(dir, "blip"), "");
+		fs.rmSync(path.join(dir, "blip"));
+	}
 });
 `,
 			},
 			["--isolate", "./blips.test.ts"],
 		);
-		expect(run.output).toContain(`changed  ${system} (directory: an entry was made or removed in it`);
-		expect(run.exitCode).toBe(1);
+		expect({ exitCode: run.exitCode, changes: changesIn(run) }).toEqual({ exitCode: 0, changes: [] });
+	}, 60_000);
+
+	// A runner's services make and remove directories in /tmp while the tests run: systemd's
+	// systemd-private-* on GitHub Actions.
+	it("does not fail a file for a directory another process removes while it runs, and still fails it for an entry it leaves", async () => {
+		const outcome = async (leaves: boolean) => {
+			using tmp = TempDir.createSync("@omp-temp-guard-");
+			const { system, rendezvous } = directories(tmp.path());
+			const service = path.join(system, "systemd-private-0123-systemd-timedated.service-AbCd");
+			fs.mkdirSync(service);
+			writeFiles(tmp.path(), {
+				"bystander.test.ts": `test("runs while a service's directory goes", async () => {
+	fs.writeFileSync(path.join(rendezvous, "started"), "");
+	await until("removed");
+	${leaves ? `fs.writeFileSync(path.join(system, "left.txt"), "x");` : ""}
+}, 30_000);
+`,
+			});
+			const running = runBunTest(tmp.path(), ["--isolate", "./bystander.test.ts"]);
+			await arrival(rendezvous, "started");
+			fs.rmdirSync(service);
+			fs.writeFileSync(path.join(rendezvous, "removed"), "");
+			const run = await running;
+			return { exitCode: run.exitCode, changes: changesIn(run).map(change => change.replace(system, "<system>")) };
+		};
+		expect({ quiet: await outcome(false), leaves: await outcome(true) }).toEqual({
+			quiet: { exitCode: 0, changes: [] },
+			leaves: { exitCode: 1, changes: [`made <system>${path.sep}left.txt (file, 1 bytes)`] },
+		});
+	}, 60_000);
+
+	// A test runs as one user and cannot make an entry of another, so OMP_TEST_TEMP_GUARD_UID names another user id
+	// as the one whose entries count: the file's own entries are then another user's.
+	it("does not fail a file for entries another user owns, and fails it for the same entries as its own user's", async () => {
+		const leaves = {
+			"leaves.test.ts": `test("leaves an entry and changes one", () => {
+	fs.writeFileSync(path.join(system, "left.txt"), "x");
+	fs.appendFileSync(path.join(system, "planted.txt"), "y");
+});
+`,
+		};
+		const outcome = async (env: Record<string, string>) => {
+			using tmp = TempDir.createSync("@omp-temp-guard-");
+			const { system } = directories(tmp.path());
+			fs.writeFileSync(path.join(system, "planted.txt"), "x");
+			const run = await runGuarded(tmp.path(), leaves, ["--isolate", "./leaves.test.ts"], env);
+			return { exitCode: run.exitCode, changes: changesIn(run).map(change => change.replace(system, "<system>")) };
+		};
+		const own = process.getuid?.() ?? 0;
+		expect({
+			another: await outcome({ OMP_TEST_TEMP_GUARD_UID: String(own + 1) }),
+			own: await outcome({ OMP_TEST_TEMP_GUARD_UID: "" }),
+		}).toEqual({
+			another: { exitCode: 0, changes: [] },
+			own: {
+				exitCode: 1,
+				changes: [
+					`changed <system>${path.sep}planted.txt (file, 1 bytes, now file, 2 bytes)`,
+					`made <system>${path.sep}left.txt (file, 1 bytes)`,
+				],
+			},
+		});
 	}, 60_000);
 
 	it("gives each file a temporary directory of its own, which TMPDIR names to its children and which goes when it ends", async () => {
@@ -450,7 +518,7 @@ describe("the test temp guard", () => {
 			const run = await runGuarded(tmp.path(), leaves, ["--isolate", "./leaves.test.ts"], env);
 			return { exitCode: run.exitCode, changes: changesIn(run).map(change => change.replace(system, "<system>")) };
 		};
-		const checked = { exitCode: 1, changes: ["made <system>/left.txt (file, 1 bytes)"] };
+		const checked = { exitCode: 1, changes: [`made <system>${path.sep}left.txt (file, 1 bytes)`] };
 		expect({
 			agent: await outcome({ OMP_TEST_TEMP_GUARD: "", GITHUB_ACTIONS: "", CI: "true", AGENT: "1" }),
 			forced: await outcome({ OMP_TEST_TEMP_GUARD: "1", GITHUB_ACTIONS: "", CI: "" }),

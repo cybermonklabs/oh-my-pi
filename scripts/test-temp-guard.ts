@@ -14,34 +14,41 @@
  * in the other's window.
  *
  * The check lists every entry under the system's temporary directory (`/tmp`, and the directory TMPDIR named
- * when the process started when that is another) with its kind, inode, size, and modification and change
- * times, before the file loads and again after its last hook. An entry made, changed or removed in between
- * fails the file, and so does a directory whose modification time moved while its entries stayed the same (an
- * entry made and removed again). The check does not see:
+ * when the process started when that is another) with its kind, owner, inode, size, and modification and change
+ * times, before the file loads and again after its last hook. It fails the file for what a test left: each entry
+ * of the file's own user that is there after the last hook and was made, replaced, or (but for a directory)
+ * changed in between. It does not fail the file for:
+ * - An entry another user owns. A test runs as its own user, and in a sticky `/tmp` it can neither make nor remove
+ *   an entry of another user. On a GitHub Actions runner systemd makes and removes root's `systemd-private-*`
+ *   directories there while the tests run.
+ * - An entry gone by the check: one removed, or made and removed again. It leaves nothing behind, and another
+ *   process may have removed it. So a directory's own times, `/tmp`'s among them, are not judged either: they
+ *   move when an entry comes or goes in it.
+ * The check does not see:
  * - The guard's own directory, `omp-test-tmp-<uid>` at the top of a listed directory, and what it holds: the
  *   files' own directories (each removed by its file's guard when the file ends) and the window log. Only that
  *   exact name is skipped: an entry whose name merely starts the same way is listed.
  * - What a directory this user cannot read holds. Its own entry is listed.
  * - Part of `/tmp/omp-<euid>`, where the runtime binds a Unix socket whose path is too long: the directory's own
- *   entry and times, its sockets and their bind locks, see {@link socketRelocationDir}. So an entry made and
- *   removed again in that directory is not seen. This is a limit, not a gap to close: such an entry leaves
- *   nothing behind, and the check is there to catch what a test leaves behind.
+ *   entry, its sockets and their bind locks, see {@link socketRelocationDir}.
  * - The desktop input lock the runtime keeps in `/tmp`, see {@link desktopInputLock}.
  * `OMP_TEST_SYSTEM_TMPDIRS` names the listed directories, so a `bun test` a test starts, which inherits the
  * file's own directory as TMPDIR, lists the same ones. A test that runs the guard on directories of its own
- * names them there, and the last one stands for `/tmp`.
+ * names them there, and the last one stands for `/tmp`. `OMP_TEST_TEMP_GUARD_UID` names the user id whose
+ * entries count, for a test of the check: a test cannot make an entry of another user, so it names another id.
  *
- * Other programs on a developer's machine change the system's temporary directory too, and their changes
- * cannot be told from a test's, so the check runs only where the directory is the run's alone: on a GitHub
- * Actions runner (`GITHUB_ACTIONS=true`), or when `OMP_TEST_TEMP_GUARD=1` (the repository's other CI sets it).
- * It does not read `CI`: omp exports `CI=true` to every command an agent runs, and agents share the machine's
- * temporary directory with each other. `OMP_TEST_TEMP_GUARD=0` turns it off; the directory of the file's own
- * stays. When it runs, each file records its window (file, process, start and end) in `omp-test-tmp-<uid>/windows`.
- * A change fails every file whose window holds it, and the failure names the other files whose windows overlap
- * its own: in a run of parallel files any of them may have made it, and the check does not guess which. A file
- * whose process is killed before its last hook records no end and does not remove its own directory;
- * {@link readWindows} records an end for it and removes its directory, and removes the records that can overlap
- * no window still running or yet to start.
+ * Other programs on a developer's machine change the system's temporary directory too, with entries of the same
+ * user that cannot be told from a test's, so the check runs only on a GitHub Actions runner
+ * (`GITHUB_ACTIONS=true`), or when `OMP_TEST_TEMP_GUARD=1` (the repository's other CI sets it). There too the
+ * directory is not the run's alone: the runner's services make and remove entries of other users in it, which the
+ * rules above leave out. It does not read `CI`: omp exports `CI=true` to every command an agent runs, and agents
+ * share the machine's temporary directory with each other. `OMP_TEST_TEMP_GUARD=0` turns it off; the directory of
+ * the file's own stays. When it runs, each file records its window (file, process, start and end) in
+ * `omp-test-tmp-<uid>/windows`. A change fails every file whose window holds it, and the failure names the other
+ * files whose windows overlap its own: in a run of parallel files any of them may have made it, and the check does
+ * not guess which. A file whose process is killed before its last hook records no end and does not remove its own
+ * directory; {@link readWindows} records an end for it and removes its directory, and removes the records that
+ * can overlap no window still running or yet to start.
  */
 import { afterAll } from "bun:test";
 import * as crypto from "node:crypto";
@@ -54,6 +61,9 @@ const GUARD_DIR = `omp-test-tmp-${process.getuid?.() ?? "user"}`;
 
 /** The listed directories, `path.delimiter` between them; the guard's own go in the first. */
 const SYSTEM_TMPDIRS = "OMP_TEST_SYSTEM_TMPDIRS";
+
+/** The user id whose entries the check judges, for a test of the check; this process's own when unset. */
+const OWNER = "OMP_TEST_TEMP_GUARD_UID";
 
 /** How many changes a failure lists before it counts the rest. */
 const LISTED_CHANGES = 40;
@@ -73,16 +83,11 @@ const RECORD_LIFETIME_MS = 24 * 60 * 60 * 1000;
 
 interface Entry {
 	kind: "directory" | "file" | "symlink" | "other";
+	uid: number;
 	ino: number;
 	size: number;
 	mtimeMs: number;
 	ctimeMs: number;
-}
-
-interface Listing {
-	entries: Map<string, Entry>;
-	/** The entries the guard knows and does not list: theirs coming and going explains a parent's new times. */
-	guarded: Set<string>;
 }
 
 interface Window {
@@ -107,6 +112,17 @@ function checkRuns(env: NodeJS.ProcessEnv): boolean {
 	if (setting === "1") return true;
 	if (setting === "0") return false;
 	return env.GITHUB_ACTIONS?.trim().toLowerCase() === "true";
+}
+
+/**
+ * The user whose entries the check judges: the one {@link OWNER} names, else this process's. Undefined where a
+ * process has no user id (Windows): then every entry counts.
+ */
+function ownUser(env: NodeJS.ProcessEnv): number | undefined {
+	const named = env[OWNER]?.trim();
+	if (!named) return process.getuid?.();
+	if (!/^\d+$/.test(named)) throw new Error(`${OWNER} must be a user id, not ${JSON.stringify(named)}`);
+	return Number(named);
 }
 
 /** The device and inode of a directory: what makes two paths one directory. */
@@ -151,9 +167,8 @@ function listedDirectories(systemDir: string): string[] {
  * an endpoint must compute the same path from the endpoint's directory and name: under a per-process TMPDIR a
  * dialer would compute another path than the binder and could not connect. So a test of a long socket path cannot
  * keep that socket in its own directory, and the guard lists this directory only in part:
- * - Its own entry is not listed, so neither are its times: they move whenever any process's socket or bind lock
- *   comes or goes. An entry made and removed again in it changes nothing else, so the guard does not see it, and
- *   no other check does.
+ * - Its own entry is not listed: the first bind of a long socket path on the machine makes it, and it stays for
+ *   the binds after.
  * - Its sockets are not listed: each is named by a hash of its directory and name, so files whose sockets'
  *   directories are in their own temporary directories do not meet there. `packages/natives/test/ipc.test.ts`
  *   checks that a closed listener removes its socket; a socket a test never closes is not seen.
@@ -186,6 +201,7 @@ function desktopInputLock(roots: readonly string[]): string | undefined {
 function entryOf(stats: fs.Stats): Entry {
 	return {
 		kind: stats.isDirectory() ? "directory" : stats.isSymbolicLink() ? "symlink" : stats.isFile() ? "file" : "other",
+		uid: stats.uid,
 		ino: stats.ino,
 		size: stats.size,
 		mtimeMs: stats.mtimeMs,
@@ -198,8 +214,8 @@ function entryOf(stats: fs.Stats): Entry {
  * {@link socketRelocationDir}, and {@link desktopInputLock}. What a directory this user cannot read holds is not
  * listed; its own entry is.
  */
-function list(roots: readonly string[]): Listing {
-	const listing: Listing = { entries: new Map(), guarded: new Set() };
+function list(roots: readonly string[]): Map<string, Entry> {
+	const entries = new Map<string, Entry>();
 	const rootSet = new Set(roots);
 	const relocated = socketRelocationDir(roots);
 	const desktopLock = desktopInputLock(roots);
@@ -212,12 +228,8 @@ function list(roots: readonly string[]): Listing {
 		}
 		for (const name of names) {
 			const child = path.join(dir, name);
-			// The guard's own directory, which holds the files' own directories and the window log: known, so its
-			// coming explains its parent's new times, and not walked.
-			if (rootSet.has(dir) && name === GUARD_DIR) {
-				listing.guarded.add(child);
-				continue;
-			}
+			// The guard's own directory, which holds the files' own directories and the window log: not walked.
+			if (rootSet.has(dir) && name === GUARD_DIR) continue;
 			// Another listed directory is walked on its own.
 			if (rootSet.has(child)) continue;
 			let stats: fs.Stats;
@@ -227,71 +239,53 @@ function list(roots: readonly string[]): Listing {
 				// Removed between the read of its directory and now: the next listing tells.
 				continue;
 			}
-			// The socket relocation directory: its entry is known as the guard's own is, so its coming explains
-			// its parent's new times, and what it holds is listed but for its sockets and their bind locks.
+			// The socket relocation directory: its own entry is not listed, and what it holds is, but for its
+			// sockets and their bind locks.
 			if (child === relocated) {
-				listing.guarded.add(child);
 				if (stats.isDirectory()) visit(child);
 				continue;
 			}
 			if (dir === relocated && (stats.isSocket() || (stats.isFile() && RELOCATED_BIND_LOCK.test(name)))) continue;
-			// The desktop input lock: known as the guard's own directory is, see desktopInputLock.
-			if (child === desktopLock) {
-				listing.guarded.add(child);
-				continue;
-			}
+			// The desktop input lock, see desktopInputLock.
+			if (child === desktopLock) continue;
 			const childEntry = entryOf(stats);
-			listing.entries.set(child, childEntry);
+			entries.set(child, childEntry);
 			if (childEntry.kind === "directory") visit(child);
 		}
 	};
 	for (const root of roots) {
 		try {
-			listing.entries.set(root, entryOf(fs.lstatSync(root)));
+			entries.set(root, entryOf(fs.lstatSync(root)));
 		} catch {
 			continue;
 		}
 		visit(root);
 	}
-	return listing;
+	return entries;
 }
 
 function describeEntry(entry: Entry): string {
 	return entry.kind === "file" ? `file, ${entry.size} bytes` : entry.kind;
 }
 
-/** What changed from `before` to `after`, one line each. */
-function compare(before: Listing, after: Listing): string[] {
+/**
+ * What a test left, one line each: each entry of `owner` (every entry when it is undefined) that is in `after` and
+ * was not in `before`, or was replaced, or, but for a directory, changed. What another user owns, what is gone by
+ * `after`, and a directory's own times are not judged (see the header).
+ */
+function compare(before: Map<string, Entry>, after: Map<string, Entry>, owner: number | undefined): string[] {
 	const lines: string[] = [];
-	// A directory whose entries came, went or were replaced has new times for that reason alone.
-	const explained = new Set<string>();
-	for (const [file, entry] of after.entries) {
-		if (before.entries.has(file)) continue;
-		lines.push(`made     ${file} (${describeEntry(entry)})`);
-		explained.add(path.dirname(file));
-	}
-	for (const [file, entry] of before.entries) {
-		const now = after.entries.get(file);
-		if (now === undefined) {
-			lines.push(`removed  ${file} (${describeEntry(entry)})`);
-			explained.add(path.dirname(file));
-		} else if (now.kind !== entry.kind || now.ino !== entry.ino) {
-			lines.push(`replaced ${file} (${describeEntry(entry)}, now ${describeEntry(now)})`);
-			explained.add(path.dirname(file));
-		}
-	}
-	for (const guarded of new Set([...before.guarded, ...after.guarded])) {
-		if (before.guarded.has(guarded) !== after.guarded.has(guarded)) explained.add(path.dirname(guarded));
-	}
-	for (const [file, was] of before.entries) {
-		const now = after.entries.get(file);
-		if (now === undefined || now.kind !== was.kind || now.ino !== was.ino) continue;
-		const moved = now.mtimeMs !== was.mtimeMs || now.ctimeMs !== was.ctimeMs;
-		if (now.kind === "directory") {
-			if (moved && !explained.has(file)) {
-				lines.push(`changed  ${file} (directory: an entry was made or removed in it, and is gone again)`);
-			}
-		} else if (moved || now.size !== was.size) {
+	for (const [file, now] of after) {
+		if (owner !== undefined && now.uid !== owner) continue;
+		const was = before.get(file);
+		if (was === undefined) {
+			lines.push(`made     ${file} (${describeEntry(now)})`);
+		} else if (now.kind !== was.kind || now.ino !== was.ino) {
+			lines.push(`replaced ${file} (${describeEntry(was)}, now ${describeEntry(now)})`);
+		} else if (
+			now.kind !== "directory" &&
+			(now.mtimeMs !== was.mtimeMs || now.ctimeMs !== was.ctimeMs || now.size !== was.size)
+		) {
 			lines.push(`changed  ${file} (${describeEntry(was)}, now ${describeEntry(now)})`);
 		}
 	}
@@ -418,8 +412,8 @@ function describeWindow(window: Window): string {
  * Makes the test file's own temporary directory and points TMPDIR at it (TEMP and TMP on Windows), in
  * `process.env` and through `setProcessEnvironment` in the C environment, and registers the `afterAll` that
  * removes it. When the check runs, lists the system's temporary directory now, and that hook lists it again and
- * throws on a change. Outside the test runner (a `bun --preload … -e` child) there is no test file to check, and
- * the process's `exit` event removes the directory.
+ * throws on what a test left. Outside the test runner (a `bun --preload … -e` child) there is no test file to
+ * check, and the process's `exit` event removes the directory.
  */
 export function startTempGuard(setProcessEnvironment: SetProcessEnvironment): void {
 	const setEnv = (name: string, value: string) => {
@@ -459,9 +453,10 @@ export function startTempGuard(setProcessEnvironment: SetProcessEnvironment): vo
 	};
 	const record = `${process.pid}-${window.start}-${crypto.randomBytes(4).toString("hex")}.json`;
 	writeWindow(path.join(ledger, record), window);
+	const owner = ownUser(process.env);
 	const before = list(roots);
 	finish = () => {
-		const changes = compare(before, list(roots));
+		const changes = compare(before, list(roots), owner);
 		const end = Date.now();
 		window.end = end;
 		// Without --isolate one window spans every file of the process.
@@ -473,7 +468,7 @@ export function startTempGuard(setProcessEnvironment: SetProcessEnvironment): vo
 			.filter(([name, other]) => name !== record && other.start <= end && (other.end ?? end) >= window.start)
 			.map(([, other]) => other);
 		const lines = [
-			`test temp guard: the system's temporary directory (${roots.join(", ")}), which every test process shares, changed while this file ran:`,
+			`test temp guard: this file's user has entries in the system's temporary directory (${roots.join(", ")}), which every test process shares, that were made or changed while this file ran:`,
 			...changes.slice(0, LISTED_CHANGES).map(change => `  ${change}`),
 			...(changes.length > LISTED_CHANGES ? [`  ... and ${changes.length - LISTED_CHANGES} more`] : []),
 			`A test file has a temporary directory of its own: os.tmpdir() and TMPDIR name it (${dir}). Put what a test makes there, or in a directory the test makes in it.`,
