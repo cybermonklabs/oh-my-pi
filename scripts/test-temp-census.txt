@@ -16,10 +16,10 @@ changes the system's.
 
 ## Test, bench and test-helper files (packages/*/test/**, packages/*/bench/**)
 files read: 4742
-sites: 3917 in 1339 files
+sites: 3918 in 1339 files
 
 kind            sites  files  meaning
-literal-temp     1585    412  a string or template that starts with /tmp, /var/tmp, /dev/shm or /private/tmp
+literal-temp     1586    412  a string or template that starts with /tmp, /var/tmp, /dev/shm or /private/tmp
 fixed-temp         33     15  os.tmpdir() or TMPDIR/TMP/TEMP joined with only fixed parts
 dynamic-temp      148    108  os.tmpdir() or TMPDIR joined with a computed part, not through mkdtemp
 bare-temp          80     47  os.tmpdir() or TMPDIR used alone (passed, compared, assigned)
@@ -590,7 +590,7 @@ packages/metaharness/test/runner.test.ts  literal-temp=11 bare-home=1
 packages/mnemopi/test/corrupt-model-quarantine.test.ts  dynamic-temp=1
 packages/mnemopi/test/issue-1832-embedding-population.test.ts  dynamic-temp=3
 packages/natives/bench/grep.ts  fixed-home=1
-packages/natives/test/ipc.test.ts  literal-temp=1
+packages/natives/test/ipc.test.ts  literal-temp=2
 packages/natives/test/natives-dir-override.test.ts  literal-home=1
 packages/natives/test/windows-staging.test.ts  literal-temp=4
 packages/omptype/test/zod.test.ts  literal-temp=3
