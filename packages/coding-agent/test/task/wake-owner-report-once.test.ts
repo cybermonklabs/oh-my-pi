@@ -439,11 +439,11 @@ it("reports a wake turn that settled during the owner's /new to the conversation
 			from: parent,
 			to: child,
 			body: "progress for everyone",
-			broadcast: true,
+			progress: true,
 			fromInstance: main.instanceId,
 		});
 		expect(woke.outcome).toBe("woken");
-		await withTimeout(ready.promise, 3_000, "the broadcast did not wake the child");
+		await withTimeout(ready.promise, 3_000, "the progress note did not wake the child");
 		transition = await heldNew(main, true);
 		expect(main.instanceId).not.toBe(asked.instanceId);
 		// The turn settles while the /new still runs: the owner's session refuses its report.

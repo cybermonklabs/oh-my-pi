@@ -68,6 +68,48 @@ export function isInstanceChangedRefusal(receipt: IrcDeliveryReceipt): boolean {
 	return receipt.outcome === "failed" && receipt.error === instanceChangedRefusal(receipt.to).error;
 }
 
+/**
+ * Why a broadcast leg's recipient no longer runs ({@link broadcastStoppedRefusal}): it parked or began to park
+ * (`parked`), it was killed or forgotten during the delivery (`stopped`), or its registry record is gone (`removed`).
+ */
+export type BroadcastStopReason = "parked" | "stopped" | "removed";
+
+/** Each {@link BroadcastStopReason} with the words its refusal gives it. */
+const BROADCAST_STOP_CAUSES: Readonly<Record<BroadcastStopReason, string>> = {
+	parked: "it parked",
+	stopped: "it was stopped",
+	removed: "its record was removed",
+};
+
+/**
+ * Why a broadcast leg reached nobody: its recipient stopped running after the send for `reason`, and a broadcast
+ * starts no agent.
+ */
+function broadcastStoppedRefusal(to: string, reason: BroadcastStopReason): IrcDeliveryReceipt {
+	return {
+		to,
+		outcome: "failed",
+		error: `${to} stopped running before the broadcast reached it (${BROADCAST_STOP_CAUSES[reason]}), and a broadcast starts no agent; nothing was delivered.`,
+	};
+}
+
+/**
+ * The reason of `receipt` when it is a {@link broadcastStoppedRefusal}: the leg's recipient stopped running after the
+ * broadcast chose it. Read from the receipt's own fields, so it holds for a receipt that crossed a thread.
+ */
+export function broadcastStopReason(receipt: IrcDeliveryReceipt): BroadcastStopReason | undefined {
+	if (receipt.outcome !== "failed") return undefined;
+	for (const reason of Object.keys(BROADCAST_STOP_CAUSES) as BroadcastStopReason[]) {
+		if (receipt.error === broadcastStoppedRefusal(receipt.to, reason).error) return reason;
+	}
+	return undefined;
+}
+
+/** Whether `receipt` is a {@link broadcastStoppedRefusal}, for any reason. */
+export function isBroadcastStoppedRefusal(receipt: IrcDeliveryReceipt): boolean {
+	return broadcastStopReason(receipt) !== undefined;
+}
+
 /** Whether an endpoint of instance `instanceId` (undefined: unknown) may admit `msg`. */
 function addressedTo(msg: IrcMessage, instanceId: string | undefined): boolean {
 	return msg.toInstance === undefined || instanceId === undefined || msg.toInstance === instanceId;
@@ -891,6 +933,31 @@ export class IrcBus implements IrcBusApi {
 		return unanswered;
 	}
 
+	/**
+	 * Why `to` no longer runs for a broadcast leg: it has no record (`removed`), was killed (`aborted`: `stopped`), or
+	 * parked or began to park under the lifecycle that manages this bus's registry (`parked`, see {@link #deliver}).
+	 * Undefined while it may still take the leg.
+	 */
+	#broadcastStop(to: string): BroadcastStopReason | undefined {
+		const ref = this.#registry.get(to);
+		if (!ref) return "removed";
+		if (ref.status === "aborted") return "stopped";
+		if (ref.status === "parked") return "parked";
+		const lifecycle = this.#lifecycle();
+		return lifecycle.manages(this.#registry) && lifecycle.isParking(to) ? "parked" : undefined;
+	}
+
+	/**
+	 * The stop refusal of a broadcast leg whose recipient no longer runs ({@link #broadcastStop}), or of one whose
+	 * recipient a registry change left not live during this delivery (`flight.toForgotten`), even if a later revive
+	 * made it live again. Undefined for a leg that goes on, and for any message that is not a broadcast.
+	 */
+	#broadcastStopRefusal(message: IrcMessage, flight?: InFlightSend): IrcDeliveryReceipt | undefined {
+		if (message.broadcast !== true) return undefined;
+		const reason = this.#broadcastStop(message.to) ?? (flight?.toForgotten ? "stopped" : undefined);
+		return reason === undefined ? undefined : broadcastStoppedRefusal(message.to, reason);
+	}
+
 	async #deliver(
 		incoming: IrcMessage,
 		flight: InFlightSend,
@@ -898,6 +965,11 @@ export class IrcBus implements IrcBusApi {
 	): Promise<IrcDeliveryReceipt> {
 		orderedSignal?.throwIfAborted();
 		let message = incoming;
+		// A broadcast reaches only the agents running when it is sent, and it starts none: a leg whose recipient
+		// parked, began to park, was killed or was removed after the send is not revived, and nothing is kept for
+		// it. Checked before the lookup below, so a removed recipient is a named skip, not an unknown agent.
+		const stopped = this.#broadcastStopRefusal(message);
+		if (stopped) return stopped;
 		const ref = this.#registry.get(message.to);
 		if (!ref) {
 			return {
@@ -975,6 +1047,11 @@ export class IrcBus implements IrcBusApi {
 		revived: boolean,
 		live?: AgentSessionHandle,
 	): Promise<IrcDeliveryReceipt> {
+		// A broadcast leg checks its recipient again after the awaits before this hand-off: an Agent Hub kill that
+		// marked it `aborted` while the bus awaited its live handle has detached that handle. A registry change that
+		// left it not live meanwhile (`toForgotten`) stops the leg too, even if a later revive made it live again.
+		const stopped = this.#broadcastStopRefusal(message, flight);
+		if (stopped) return stopped;
 		// A pending `wait` from the recipient consumes the message directly —
 		// it is returned from their irc tool call and never hits the inbox or
 		// the session injection path. Only a wait of the instance the send was
@@ -990,9 +1067,11 @@ export class IrcBus implements IrcBusApi {
 				this.#reinstateWaiter(message.to, waiter);
 				return { to: message.to, outcome: "failed", error: error instanceof Error ? error.message : String(error) };
 			}
-			if (delivery === "refused") {
+			if (delivery === "refused" || delivery === "stopped") {
 				this.#reinstateWaiter(message.to, waiter);
-				return instanceChangedRefusal(message.to);
+				return delivery === "stopped"
+					? broadcastStoppedRefusal(message.to, this.#broadcastStop(message.to) ?? "stopped")
+					: instanceChangedRefusal(message.to);
 			}
 			// The wait ended (timed out, aborted, or its signal fired) while admission was in flight: the message
 			// never reached it, so `waiter.resolve` below would be a no-op and the body would be lost. Keep it in
@@ -1033,11 +1112,20 @@ export class IrcBus implements IrcBusApi {
 			// The session admits the message only while it is the instance the send was addressed to,
 			// checked on its own thread.
 			const delivery = await session.deliverIrcMessage(message);
-			// Refused: nothing was delivered, and nothing is kept for a later holder of the name.
+			// Refused: nothing was delivered, and nothing is kept for a later holder of the name. Stopped: the
+			// session's agent stopped running while the leg waited for admission, and a broadcast starts no agent.
 			if (delivery === "refused") return instanceChangedRefusal(message.to);
+			if (delivery === "stopped") {
+				return broadcastStoppedRefusal(message.to, this.#broadcastStop(message.to) ?? "stopped");
+			}
 			this.#relayToMainUi(message);
 			return { to: message.to, outcome: revived ? "revived" : delivery };
 		} catch (error) {
+			// A broadcast leg the session rejected after its agent stopped running (an Agent Hub kill closed the
+			// worker's link, or disposed the session while it admitted the leg) is that stop: the leg is a named skip,
+			// the broadcast's other legs still deliver, and nothing is kept for it.
+			const stopped = this.#broadcastStopRefusal(message, flight);
+			if (stopped) return stopped;
 			// Live hand-off failed (e.g. recipient disposed mid-shutdown): buffer
 			// the message so a later `wait`/`inbox` from the recipient can still
 			// pick it up. The receipt stays "failed" — the recipient has not

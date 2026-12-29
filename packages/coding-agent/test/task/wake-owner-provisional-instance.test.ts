@@ -281,11 +281,11 @@ for (const [route, when] of CASES) {
 			from: parent,
 			to: child,
 			body: "progress for everyone",
-			broadcast: true,
+			progress: true,
 			fromInstance: main.instanceId,
 		});
 		expect(woken.outcome).toBe("woken");
-		await withTimeout(ready.promise, 3_000, "the broadcast did not wake the child");
+		await withTimeout(ready.promise, 3_000, "the progress note did not wake the child");
 		go.resolve();
 		await withTimeout(live.waitForIdle(), 5_000, "the child did not finish");
 		await withTimeout(live.waitForIrcReplies(), 5_000, "the child's relay did not settle");

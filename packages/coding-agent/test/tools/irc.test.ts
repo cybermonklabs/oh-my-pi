@@ -918,6 +918,51 @@ describe("IRC", () => {
 				expect(readdressing.unansweredSends("0-Main", 0)).toEqual([]);
 			});
 		});
+
+		// A broadcast reaches only the agents running when it is sent and starts none: a leg whose recipient
+		// parked, began to park, or was killed after the send is not revived. A direct message still revives it.
+		it.each([
+			{ ended: "parked", status: "parked", parking: false },
+			{ ended: "killed", status: "aborted", parking: false },
+			{ ended: "parking", status: "idle", parking: true },
+		] as const)("revives no $ended agent for a broadcast leg", async ({ status, parking }) => {
+			registry.register({ id: "Main", displayName: "main", kind: "main", session: makeFakeSession().session });
+			registry.register({
+				id: "0-Ended",
+				displayName: "task",
+				kind: "sub",
+				parentId: "Main",
+				session: status === "idle" ? makeFakeSession().session : null,
+				status,
+			});
+			// The session a revive reopens is the instance the send was addressed to.
+			const revived = makeFakeSession();
+			Object.assign(revived.session, { instanceId: refInstanceId(registry.get("0-Ended")) });
+			let revives = 0;
+			const lifecycle = {
+				manages: () => true,
+				isParking: (id: string) => parking && id === "0-Ended",
+				has: (id: string) => id === "0-Ended",
+				ensureLive: async () => revived.session,
+				ensureLiveTarget: async () => {
+					revives++;
+					return { session: revived.session, agentId: "0-Ended", revived: true };
+				},
+			} as unknown as AgentLifecycleApi;
+			const gated = new IrcBus(registry, lifecycle);
+
+			const leg = await gated.send({ from: "Main", to: "0-Ended", body: "everyone: status", broadcast: true });
+			expect(leg).toMatchObject({ to: "0-Ended", outcome: "failed" });
+			expect(leg.error).toContain("a broadcast starts no agent");
+			expect(revives).toBe(0);
+			expect(revived.delivered).toEqual([]);
+			expect(gated.take("0-Ended")).toBeUndefined();
+
+			const direct = await gated.send({ from: "Main", to: "0-Ended", body: "status?" });
+			expect(direct).toMatchObject({ to: "0-Ended", outcome: "revived" });
+			expect(revives).toBe(1);
+			expect(revived.delivered.map(message => message.body)).toEqual(["status?"]);
+		});
 	});
 
 	describe("wake-turn replies to broadcasts", () => {
@@ -1012,6 +1057,8 @@ describe("IRC", () => {
 			});
 			return {
 				wake,
+				/** How many turns a wake started. */
+				turns: () => turns.length,
 				turnFinished: () => Promise.all(turns),
 				settled: async () => {
 					await Promise.all(turns);
@@ -1209,32 +1256,38 @@ describe("IRC", () => {
 			}
 		});
 
-		it("does not deliver woken children's turns to a main-agent broadcaster", async () => {
+		it("wakes no idle child for a main-agent broadcast, and a direct message still wakes one", async () => {
 			const main = makeFakeSession();
 			registry.register({ id: "Main", displayName: "main", kind: "main", status: "idle", session: main.session });
 			const { jobManager, delivered } = parentJobs();
 			const a = registerIdleSubagent("0-A", { parentId: "Main", jobManager });
 			const b = registerIdleSubagent("0-B", { parentId: "Main", jobManager });
 
-			await executeSend({ registry, senderId: "Main" }, { to: "all", message: "everyone: status" });
+			const result = await executeSend({ registry, senderId: "Main" }, { to: "all", message: "everyone: status" });
+			expect(result.details?.receipts).toEqual([]);
+			expect(result.content[0]).toMatchObject({
+				text: "No running peers to broadcast to.\nNot sent to 2 idle peer(s), because a broadcast starts no agent: 0-A, 0-B. To resume one, message it directly.",
+			});
 			await a.settled();
 			await b.settled();
+			expect([a.turns(), b.turns()]).toEqual([0, 0]);
 			expect(main.delivered).toEqual([]);
 			expect(delivered).toEqual([]);
 
-			// The parent's direct message still delivers the woken turn to the parent: a real send stamps the
+			// The parent's direct message still wakes the child and delivers the woken turn to the parent: a real send stamps the
 			// conversation it came from, which the owner's job is bound to.
 			await executeSend(
 				{ registry, senderId: "Main", senderInstanceId: refInstanceId(registry.get("Main")) },
 				{ to: "0-A", message: "status?" },
 			);
 			await a.settled();
+			expect(a.turns()).toBe(1);
 			expect(delivered).toHaveLength(1);
 			expect(delivered[0]).toContain("Not for me.");
 			await jobManager.dispose();
 		});
 
-		it("still delivers a child's own yield from a broadcast-woken turn to its parent", async () => {
+		it("still delivers a child's own yield from a turn a broadcast leg woke to its parent", async () => {
 			const main = makeFakeSession();
 			registry.register({ id: "Main", displayName: "main", kind: "main", status: "idle", session: main.session });
 			const { jobManager, delivered } = parentJobs();
@@ -1246,7 +1299,8 @@ describe("IRC", () => {
 				spawnedByParent: true,
 			});
 
-			await executeSend({ registry, senderId: "Main" }, { to: "all", message: "everyone: status" });
+			// A broadcast leg queued while the child ran can be among the records of a later turn.
+			child.wake([incoming("b-1", "Main", { broadcast: true })]);
 			await child.settled();
 			expect(delivered).toHaveLength(1);
 			expect(delivered[0]).toContain("Not for me.");
@@ -1311,6 +1365,35 @@ describe("IRC", () => {
 
 			const event = await ircEvent;
 			expect(event.type).toBe("irc_message");
+		});
+		it("puts a broadcast leg that reaches an idle session into its conversation without a turn", async () => {
+			const { session } = createRealSession();
+			sessions.push(session);
+			const promptSpy = vi.spyOn(session.agent, "prompt").mockResolvedValue(undefined);
+
+			// The session's run ended after the broadcast was sent: the leg must not start another.
+			const outcome = await session.deliverIrcMessage({
+				id: "b-1",
+				from: "Main",
+				to: "0-Me",
+				body: "everyone: status",
+				ts: Date.now(),
+				broadcast: true,
+			});
+			expect(outcome).toBe("injected");
+			await session.waitForIdle();
+			expect(promptSpy).not.toHaveBeenCalled();
+			const kept = session.agent.state.messages.filter(
+				message => message.role === "custom" && message.customType === "irc:incoming",
+			);
+			expect(kept).toMatchObject([{ details: { id: "b-1", from: "Main", broadcast: true } }]);
+
+			// A direct message to the same idle session still wakes it.
+			expect(
+				await session.deliverIrcMessage({ id: "d-1", from: "Main", to: "0-Me", body: "status?", ts: Date.now() }),
+			).toBe("woken");
+			await session.waitForIdle();
+			expect(promptSpy).toHaveBeenCalledTimes(1);
 		});
 		it("defers an idle wake while a pooled yield contract is installed", async () => {
 			const { session } = createRealSession();

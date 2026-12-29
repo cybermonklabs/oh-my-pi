@@ -60,8 +60,10 @@ function makeWriteTool(jobManager: AsyncJobManager | undefined): WriteTool {
 	return new WriteTool(session);
 }
 
+/** A live peer's session, running a turn (`isStreaming`), which is what a broadcast selects by. */
 function recipient(deliver: (message: IrcMessage) => void | Promise<void>): AgentSession {
 	return {
+		isStreaming: true,
 		deliverIrcMessage: async (message: IrcMessage) => {
 			await deliver(message);
 			return "injected" as const;

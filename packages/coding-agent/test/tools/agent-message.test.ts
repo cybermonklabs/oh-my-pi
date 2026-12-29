@@ -21,7 +21,9 @@ function registerPeer(id: string, status: "running" | "idle" = "running"): void 
 		kind: "sub",
 		parentId: "Main",
 		status,
+		// A running peer's session runs a turn (`isStreaming`), which is what a broadcast selects by.
 		session: {
+			isStreaming: status === "running",
 			deliverIrcMessage: async (message: IrcMessage) => {
 				messages.push(message);
 				return status === "idle" ? "woken" : "injected";
@@ -74,7 +76,7 @@ describe("write agent:// messaging", () => {
 		]);
 	});
 
-	it("broadcasts to live peers without reviving parked agents", async () => {
+	it("broadcasts to running peers only: it wakes no idle peer and revives no parked agent", async () => {
 		registerPeer("Scout");
 		registerPeer("Reviewer", "idle");
 		registry.register({
@@ -91,14 +93,11 @@ describe("write agent:// messaging", () => {
 		});
 		expect(result.content[0]).toMatchObject({
 			type: "text",
-			text: expect.stringContaining("Broadcast delivered to 2 of 2 peer(s)."),
+			text: "Broadcast delivered to 1 of 1 peer(s).\n- Scout: injected\nNot sent to 1 idle peer(s), because a broadcast starts no agent: Reviewer. To resume one, message it directly.",
 		});
 		expect(received.get("Scout")?.map(message => message.body)).toEqual(["update"]);
-		expect(received.get("Reviewer")?.map(message => message.body)).toEqual(["update"]);
-		expect(result.details?.message?.receipts).toMatchObject([
-			{ to: "Scout", outcome: "injected" },
-			{ to: "Reviewer", outcome: "woken" },
-		]);
+		expect(received.get("Reviewer")).toEqual([]);
+		expect(result.details?.message?.receipts).toEqual([{ to: "Scout", outcome: "injected" }]);
 		await expect(new AgentProtocolHandler().resolve(new URL("agent://all") as never)).rejects.toThrow("write-only");
 	});
 
