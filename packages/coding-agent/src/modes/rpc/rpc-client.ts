@@ -1730,13 +1730,14 @@ export class RpcClient {
 
 		if (!isAgentSessionEvent(data)) return;
 
-		for (const listener of this.#sessionEventListeners) {
+		// Copies: a listener that unsubscribes while it is called must not make the next one miss the event.
+		for (const listener of [...this.#sessionEventListeners]) {
 			listener(data);
 		}
 
 		if (!isAgentEvent(data)) return;
 
-		for (const listener of this.#eventListeners) {
+		for (const listener of [...this.#eventListeners]) {
 			listener(data);
 		}
 	}

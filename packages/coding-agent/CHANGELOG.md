@@ -23,6 +23,7 @@
 ### Fixed
 
 - The TypeScript RPC client's `waitForIdle()` and `collectEvents()` no longer resolve before an automatic retry or a switch to a fallback model, while the agent is still busy.
+- A listener of the TypeScript RPC client that unsubscribes while it handles an event no longer makes the next listener miss that event, so two waits at once both resolve.
 - Switching the viewed agent in Tern (the MAIN bar, a tray card, the viewing header) now always opens that chat at its end, instead of at whatever scroll position the previous chat was left at.
 - Ranged reads without line numbers (such as `replace` mode) no longer show the out-of-range opening and closing lines of a block, which looked like part of the selection and broke copied `old_string` text ([#21987](https://github.com/can1357/oh-my-pi/pull/21987) by [@abilliontokens](https://github.com/abilliontokens))
 - Codex and OpenAI remote compaction now reuse the prompt cache from the preceding turn instead of re-reading the whole conversation uncached: compaction sends the same Text Verbosity setting and the same Responses Lite or full request format as normal turns.
