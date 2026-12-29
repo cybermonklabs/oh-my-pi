@@ -1,0 +1,80 @@
+name: small losses tester, head move and still signs
+
+# Scratch branch infra-8609/small-losses-tester only (INFRA-8609, tester SmallLossesTester). Real interactive omp in
+# tmux for branch infra-8609/head-move-and-still-signs at 2fefc97d481b (green), its parent ca57de5f8a70 (red) and the
+# published release: (git) the status line after a checkout by a bash tool call and by `!` in a repository whose
+# `git status` takes 4 s, and the git statuses over one minute; (mcp) the sign of `/mcp enable` while a server
+# connects, with display.reduceMotion on and off. Gates nothing.
+on:
+  push:
+    branches: [infra-8609/small-losses-tester]
+    paths:
+      - .github/workflows/slt-head-signs.yml
+      - .github/slt/head-signs/**
+
+permissions:
+  contents: read
+  actions: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  GH_TOKEN: ${{ github.token }}
+
+jobs:
+  probe:
+    name: ${{ matrix.variant }} ${{ matrix.group }}
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [green, red, published]
+        group: [git, mcp]
+        include:
+          - variant: green
+            ref: 2fefc97d481b5102e08640267aef6a1434928d1a
+          - variant: red
+            ref: ca57de5f8a70bd6f04c86707c259fd848a1b0e7f
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: tool
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: matrix.variant != 'published'
+        with:
+          path: tree
+          ref: ${{ matrix.ref }}
+          fetch-depth: 1
+          persist-credentials: false
+      # The addon that run 52387286669 built at 45fb4a2578b2; since then only the zcurses shell builtin changed in the
+      # native code of both trees.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: matrix.variant != 'published'
+        with:
+          name: sc-natives
+          run-id: "52387286669"
+          github-token: ${{ github.token }}
+          path: ${{ github.workspace }}/tree/packages/natives/native
+      - name: bun and packages
+        if: matrix.variant != 'published'
+        run: bash tool/.github/slt/setup.sh "$GITHUB_WORKSPACE/tree"
+      - name: published release
+        if: matrix.variant == 'published'
+        run: bash tool/.github/slt/published.sh
+      - name: tmux
+        run: |
+          sudo apt-get update -q > /dev/null
+          sudo apt-get install -y -q tmux 2>&1 | tail -n 3
+          tmux -V
+      - name: real omp (${{ matrix.group }})
+        run: bash tool/.github/slt/head-signs/run.sh "${{ matrix.variant }}" "${{ matrix.group }}"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ always() }}
+        with:
+          name: slt-head-signs-${{ matrix.variant }}-${{ matrix.group }}
+          path: ${{ github.workspace }}/runs/
+          retention-days: 14
