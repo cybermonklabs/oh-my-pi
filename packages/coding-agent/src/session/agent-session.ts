@@ -2049,8 +2049,23 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#pendingNextTurnMessagesValue;
 	}
 	set #pendingNextTurnMessages(messages: CustomMessage[]) {
+		for (const message of messages) this.#markHiddenQueueEntryForStop(message);
 		this.#pendingNextTurnMessagesValue = messages;
 		this.#wakeQueueDrainWaiters();
+	}
+
+	/** The hidden next-prompt queue's one ownership rule, at every way into it: a card entering the
+	 *  queue while a stop owns the queue is parked, because that stop's replay claims every card the
+	 *  queue holds ({@link abort}) and preserves it as a record of its own, never as a turn's input.
+	 *  The ways in are the writer above (a take's return, a rolled-back switch's restore, any filter
+	 *  that rewrites the list) and {@link #pushPendingNextTurnMessage} (an enqueue, and the park in
+	 *  {@link #parkWithoutTurnRecord}); `abort` sweeps what the queue already holds when the stop
+	 *  begins, which is the one case that is not an entry. Each is a moment a card can become that
+	 *  stop's before {@link #takePromptNextTurnMessages} runs, and the take leaves parked records
+	 *  alone; with no stop unwinding, nothing is marked and a queued card is ordinary next-prompt
+	 *  context that rides the next prompt. */
+	#markHiddenQueueEntryForStop(message: CustomMessage): void {
+		if (this.#stopUnwinds.size > 0 && isAdvisorCard(message)) this.#parkedWithoutTurnRecords.add(message);
 	}
 
 	get #scheduledHiddenNextTurnGeneration(): number | undefined {
@@ -2062,7 +2077,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#wakeQueueDrainWaiters();
 	}
 
+	/** Put a record into the hidden next-prompt queue, under the queue's ownership rule
+	 *  ({@link #markHiddenQueueEntryForStop}): a card queued while a stop unwinds is parked, so the
+	 *  window between the queueing and that stop's replay - in which a prompt's take would hand the
+	 *  card to that prompt as its input, to be persisted with `startedTurn: true` against a turn it
+	 *  was no part of - is closed. A card queued BEFORE a stop begins is owed the same record from
+	 *  the moment that stop begins, which is where `abort` sweeps what this queue already holds. */
 	#pushPendingNextTurnMessage(message: CustomMessage): void {
+		this.#markHiddenQueueEntryForStop(message);
 		this.#nextTurnMessageOrder.set(message, this.#nextTurnMessageSequence++);
 		this.#pendingNextTurnMessagesValue.push(message);
 		this.#wakeQueueDrainWaiters();
@@ -2141,6 +2163,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * switch still in progress whose clear came next, or nowhere after any other clear. Abort's advisor preservation
 	 * waits for this outcome: a busy retry can still claim after abort, and must not both send and separately preserve
 	 * the same advice.
+	 *
+	 * A return to the live queue is an ENTRY to it, and the prompt's generation check can return before its claim, so a
+	 * take held across a stop's pre-replay await hands its card back while that stop is unwinding. The write below goes
+	 * through the queue's ownership rule ({@link #markHiddenQueueEntryForStop}), which parks what the stop now owns;
+	 * without that the card is back in the queue unmarked, the next prompt takes it, and the replay finds neither the
+	 * card nor an unclaimed take to return it. `preserveAdvisors` is right to be false here: a take that ends with no
+	 * stop in flight returns ordinary next-prompt context, which the rule leaves unmarked.
 	 */
 	#endNextTurnTake(take: NextTurnTake): void {
 		if (!this.#nextTurnTakes.delete(take) || take.messages.length === 0) return;
@@ -2614,6 +2643,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * who owns it, and says there why.
 	 */
 	readonly #stopUnwinds = new Set<StopUnwind>();
+	/** The records {@link #parkWithoutTurnRecord} held rather than write into a live run: a stop's
+	 *  withdrawn advisor card, and a triggered message whose own turn the usage preflight refused.
+	 *  Each is owed a visible record, which {@link #flushParkedWithoutTurnRecords} writes once the
+	 *  session settles; membership is what tells them from ordinary hidden next-turn context. */
+	readonly #parkedWithoutTurnRecords = new Set<CustomMessage>();
 	/** Forced sends still unwinding, including while their pending agent_end is flushed. */
 	#forcedQueuedMessageDeliveryCount = 0;
 	/** In-flight {@link abort} calls (and {@link resume} interrupt handoffs, and IRC wakes and agent-initiated messages until they dispatch their turn); each settles after scheduling the turn that follows, which {@link waitForIdle} must observe. */
@@ -3087,6 +3121,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#preserveAdvisorCard(card);
 			}
 		}
+		// A record parked behind a run that was not its own is written now that run is over, before
+		// the drain below can start another: it is owed a record, not the next turn's input.
+		this.#flushParkedWithoutTurnRecords();
 		this.#scheduleQueuedMessageDrain();
 		// The aside resume is the stop's work whether or not the stop withdrew any queued input. A
 		// stop that stranded nothing still leaves the guard above open, and resuming a stranded aside
@@ -3226,7 +3263,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 *  (sessionManager.appendCustomMessageEntry) from that event, and a displayable custom aside that
 	 *  went stranded mid-stream gets the message_end its sender's rebuild-skip decision expects
 	 *  (extension-ui-controller's #applyCustomMessageDisplay). A background delivery's receipt settles
-	 *  here, where its record reaches the transcript. */
+	 *  here, where its record reaches the transcript.
+	 *
+	 *  This writes WHEREVER it is called, including into a run that is streaming: `message_start`
+	 *  makes the record that run's live `streamMessage` and `message_end` clears it and appends the
+	 *  record mid-reply. A keep on a setup path - a message that asked for a turn and did not get
+	 *  one - must therefore call {@link #recordWithoutTurnOrPark}, which asks that question first;
+	 *  four such keeps on the agent-initiated path each had the fault before they did. The guard
+	 *  does not belong in here: {@link #preserveAdvisorCard} falls through to this writer by
+	 *  design, and parking on `isStreaming` alone is the mutant that fails three cases expecting a
+	 *  visible card (measured over the advisor-and-stop suite, 463/11 against 472/2). */
 	#recordWithoutTurn(records: readonly AgentMessage[]): void {
 		if (records.length === 0) return;
 		if (!this.#unsubscribeAgent) {
@@ -3787,16 +3833,75 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 *  its own reply (test/agent-session-advisor-card-overlap.test.ts covers that overlap).
 	 *  `isStreaming` alone is not the test either: it fails three cases that expect a visible card.
 	 *
-	 *  Bound: a card parked because an unrelated run was streaming rides the next prompt rather
-	 *  than appearing the moment that run goes idle. Keeping the partial costs that delay; writing
-	 *  into the live run costs the transcript.
+	 *  A parked card is owed a visible record: {@link #flushParkedWithoutTurnRecords} writes it the
+	 *  moment the run it was parked behind is over and no stop is unwinding, so it never rides a
+	 *  later prompt as that prompt's input.
 	 */
 	#preserveAdvisorCard(card: CustomMessage): void {
 		if (this.#stopUnwinds.size > 0 && this.isStreaming) {
-			this.#pushPendingNextTurnMessage(card);
+			this.#parkWithoutTurnRecord(card);
 			return;
 		}
+		this.#parkedWithoutTurnRecords.delete(card);
 		this.#recordWithoutTurn([card]);
+	}
+
+	/** Hold a record that belongs in the transcript but must not be written into the run that is
+	 *  streaming now, because `#recordWithoutTurn` would make it that run's live `streamMessage`
+	 *  and append it mid-reply. It waits in the hidden next-turn queue, which keeps it in the
+	 *  session and in order, and {@link #flushParkedWithoutTurnRecords} writes it once idle. */
+	#parkWithoutTurnRecord(record: CustomMessage): void {
+		this.#parkedWithoutTurnRecords.add(record);
+		this.#pushPendingNextTurnMessage(record);
+	}
+
+	/** Write a record that no turn carries, or park it when a run that is not its own is live:
+	 *  `#recordWithoutTurn` writes through `agent.emitExternalEvent`, whose `message_start` makes
+	 *  the record that run's live `streamMessage` and whose `message_end` clears it and appends the
+	 *  record mid-reply. `this.isStreaming` is not the question at either call site, because
+	 *  `#beginInFlight()` holds it true for the call's own bracket; whether a RUN is live is the
+	 *  agent's own flag. */
+	#recordWithoutTurnOrPark(record: CustomMessage): void {
+		if (this.agent.state.isStreaming) {
+			this.#parkWithoutTurnRecord(record);
+			return;
+		}
+		this.#recordWithoutTurn([record]);
+	}
+
+	/** Write the records {@link #parkWithoutTurnRecord} held, once the run they were parked behind
+	 *  is over and no stop is unwinding. Without this a parked record waits for the next prompt,
+	 *  and a prompt sends what it finds in the hidden queue as its own input, so the record would
+	 *  be persisted with `startedTurn: true` ({@link #queueMessageEndPersistence}) against a turn
+	 *  it was no part of. An advisor card parked there also counts in {@link queuedMessageCount},
+	 *  which is what `hasPendingMessages()` and the RPC `session_settled` wait read, so the session
+	 *  would never report itself settled: the settle fix and the recording fix are one fix.
+	 *  Only records this parked are taken. Ordinary hidden next-turn context still rides the next
+	 *  prompt, and a record an open prompt take holds returns through {@link #endNextTurnTake}.
+	 *
+	 *  The guard asks only whether a run is live and whether a stop is unwinding. It must NOT also
+	 *  ask `#admittedSubmissionCount`: `#admitSubmission` holds that count up for the whole of a
+	 *  prompt, and the settle path that reaches this function — `#endInFlight` -> this drain — runs
+	 *  INSIDE that bracket, so the count is 1 at exactly the moment the record is owed. Measured on
+	 *  the overlap row: at the drain after the unrelated reply ended, `stops=0 isStreaming=false
+	 *  agentStreaming=false inFlight=0`, and `admitted=1` alone refused every flush. A submission
+	 *  admitted but not yet streaming has no partial to clobber, which is the whole hazard here. */
+	#flushParkedWithoutTurnRecords(): void {
+		if (this.#parkedWithoutTurnRecords.size === 0) return;
+		if (this.#stopUnwinds.size > 0 || this.isStreaming) return;
+		this.#recordWithoutTurn(this.#takeParkedWithoutTurnRecords());
+	}
+
+	/** Take the parked records out of the hidden queue and off the parked set, so whoever writes them
+	 *  writes them once: the settle flush above while the session carries on, {@link beginDispose}
+	 *  when it ends instead. A stop that replays after this finds nothing of theirs left to preserve. */
+	#takeParkedWithoutTurnRecords(): CustomMessage[] {
+		if (this.#parkedWithoutTurnRecords.size === 0) return [];
+		const records = this.#pendingNextTurnMessagesValue.filter(message => this.#parkedWithoutTurnRecords.has(message));
+		if (records.length === 0) return [];
+		this.#filterPendingNextTurnMessages(message => !records.includes(message));
+		for (const record of records) this.#parkedWithoutTurnRecords.delete(record);
+		return records;
 	}
 
 	/**
@@ -5066,6 +5171,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			sendCustomMessage: (message, options) => this.sendCustomMessage(message, options),
 			extractQueuedAdvisorCards: () => this.#extractQueuedAdvisorCards(),
 			dropPendingAdvisorCards: () => {
+				// The cards leave the session with their claim on a record of their own: every card the
+				// hidden queue holds is a parked record ({@link #pushPendingNextTurnMessage}), so the set
+				// that owes them one must not keep them once they are dropped.
+				for (const message of this.#pendingNextTurnMessages) {
+					if (isAdvisorCard(message)) this.#parkedWithoutTurnRecords.delete(message);
+				}
 				this.#filterPendingNextTurnMessages(message => !isAdvisorCard(message));
 			},
 			preserveAdvisorCard: card => this.#preserveAdvisorCard(card),
@@ -12149,6 +12260,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#memory.cancelLocalMemoryStartup();
 		this.#titleGenerationAbortController.abort();
 		this.#abortAutolearnCapture();
+		// A parked record is owed its visible record once, and this session reaches no settle drain
+		// that can owe it: the flush declines while a stop unwinds ({@link #flushParkedWithoutTurnRecords})
+		// and disposal waits for no stop — it drains the core run and the event handlers, then
+		// disconnects, past which {@link #recordWithoutTurn} discards. Write them here, while the
+		// subscription is live and the drain in #doDispose still carries their persistence, rather
+		// than holding every dispose behind a stop an extension hook can keep open as long as it likes.
+		this.#recordWithoutTurn(this.#takeParkedWithoutTurnRecords());
 		this.#recordWithoutTurn(this.#irc.drainPending());
 		this.yieldQueue.clear();
 		this.agent.setAsideMessageProvider(undefined);
@@ -18368,21 +18486,31 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		);
 	}
 
-	/** Take the messages a prompt can own, leaving served-model notices for per-request context. */
+	/** Take the messages a prompt can own, leaving served-model notices for per-request context and
+	 *  the records {@link #parkWithoutTurnRecord} holds for {@link #flushParkedWithoutTurnRecords}.
+	 *  A parked record is owed a record of its own, never a turn's input: the flush declines while
+	 *  ANY stop unwinds, so a card parked behind one run can still be waiting when a second stop is
+	 *  the only reason left, and a prompt arriving before that stop's drain would otherwise take the
+	 *  card and persist it with `startedTurn: true` against a turn it was no part of. Reaching the
+	 *  drain in the right state is not enough on its own; the race is against the prompt. A card
+	 *  queued while a stop unwinds is marked as it is queued ({@link #pushPendingNextTurnMessage}),
+	 *  so the race against that stop's own replay does not decide this either. */
 	#takePromptNextTurnMessages(): NextTurnTake {
 		const pending = this.#pendingNextTurnMessagesValue;
+		const retained = (message: CustomMessage): boolean =>
+			message.customType === MODEL_FALLBACK_NOTICE_TYPE || this.#parkedWithoutTurnRecords.has(message);
 		let messages: CustomMessage[];
-		if (!pending.some(message => message.customType === MODEL_FALLBACK_NOTICE_TYPE)) {
+		if (!pending.some(retained)) {
 			this.#pendingNextTurnMessages = [];
 			messages = pending;
 		} else {
 			messages = [];
-			let retained = 0;
+			let kept = 0;
 			for (const message of pending) {
-				if (message.customType === MODEL_FALLBACK_NOTICE_TYPE) pending[retained++] = message;
+				if (retained(message)) pending[kept++] = message;
 				else messages.push(message);
 			}
-			pending.length = retained;
+			pending.length = kept;
 			// Compacted in place, so wake what waits on the pending next-turn list.
 			this.#wakeQueueDrainWaiters();
 		}
@@ -18478,10 +18606,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		let runStartedMeanwhile = false;
 		try {
 			// The preflight failed, or an abort ended it: the message stays in the session for the next turn.
+			// A run that started while this setup awaited is not this message's run, so the keep goes through
+			// {@link #recordWithoutTurnOrPark}, which parks it rather than splicing it into that run — no run
+			// receives it, where `agent.followUp` would hand it to whatever run is streaming, the same fault
+			// one list further in — and {@link #flushParkedWithoutTurnRecords} writes it once that run ends.
 			const keepWithoutTurn = async (): Promise<void> => {
-				if (!options?.callerKeepsMessage && !(await this.#sessionGenerationChanged(sessionGeneration))) {
-					this.#recordWithoutTurn([message]);
-				}
+				if (options?.callerKeepsMessage || (await this.#sessionGenerationChanged(sessionGeneration))) return;
+				this.#recordWithoutTurnOrPark(message);
 			};
 			// Serving the requested model or the usage check threw: the message stays in the session without a turn, an
 			// abort's error goes to the caller, and any other error refuses the turn.
@@ -18567,8 +18698,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const preparedMessages = preparation.commit();
 			if (!preparedMessages) {
 				// Kept in the transcript without a turn, dropped only when the session it belonged to is gone.
+				// The streaming check above is older than this record by one await — `#sessionGenerationChanged`
+				// is async whether or not the generation moved — so a run can be live again here, and the keep
+				// parks rather than splices for the same reason `keepWithoutTurn` does.
 				if (!options?.callerKeepsMessage && !(await this.#sessionGenerationChanged(sessionGeneration))) {
-					this.#recordWithoutTurn([message]);
+					this.#recordWithoutTurnOrPark(message);
 				}
 				return false;
 			}
@@ -18644,7 +18778,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				userAuthored ? "prompt" : "wake",
 			);
 		} catch (error) {
-			if (!(await this.#sessionGenerationChanged(sessionGeneration))) this.#recordWithoutTurn([message]);
+			// The fourth keep on this path, and the same hazard: the preparation's awaits can outlast
+			// the run this message belongs to, and a newer run can be live here.
+			if (!(await this.#sessionGenerationChanged(sessionGeneration))) this.#recordWithoutTurnOrPark(message);
 			throw error;
 		}
 	}
@@ -20845,6 +20981,19 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			stranded: strandedMessages.length,
 		};
 		this.#stopUnwinds.add(stop);
+		// From here this stop owns the advisor cards the hidden queue already holds: its replay below
+		// claims exactly that set (`#pendingNextTurnMessages.filter(isAdvisorCard)`) and preserves each
+		// as a record of its own. Mark them now, so a prompt admitted during the unwind leaves them
+		// where they are: its take runs before the replay, and what the take removes the replay never
+		// sees, so that prompt consumes the card and records it as its own turn's input - persisted
+		// with `startedTurn: true` against a turn it was no part of, and never delivered to the model
+		// in that turn, so no request of that turn shows it. A card an open take already holds is
+		// NOT marked: it belongs to that take, which hands it back on this abort through
+		// `preserveAdvisors` ({@link #endNextTurnTake}), and two owners for one card is a double
+		// hand-back. {@link #pushPendingNextTurnMessage} marks what is queued after this point.
+		for (const message of this.#pendingNextTurnMessages) {
+			if (isAdvisorCard(message)) this.#parkedWithoutTurnRecords.add(message);
+		}
 		const forceQueuedDelivery = userInterrupt && options?.deliverQueuedMessages === true;
 		if (forceQueuedDelivery) this.#forcedQueuedMessageDeliveryCount++;
 		const unwind = Promise.withResolvers<void>();
@@ -23417,6 +23566,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// holder's (SQL storage only): while it waits, the manager still reports
 			// the session it had, and one another live omp process still holds
 			// moves to a minted id in the same step, before any hook hears of it.
+			// Its resume record is admitted before the manager adopts it (`admit`: this session's extension
+			// declarations are bound), so nothing that sees the target meets a record this build refuses.
 			await this.sessionManager.setSessionFile(sessionPath, {
 				claim: {
 					waitMs: SESSION_OPEN_CLAIM_WAIT_MS,
@@ -23427,6 +23578,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 							pid: holder.pid,
 						}),
 				},
+				admit: true,
 			});
 			// A target read from its newest compaction on answers its readers from the states its resume record
 			// stored: admit them as an open does, which reads the history before the cut when they no longer serve.

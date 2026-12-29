@@ -200,7 +200,7 @@ import type { MnemopiSessionStateApi } from "./mnemopi/state";
 import autolearnCaptureRefused from "./prompts/system/autolearn-capture-refused.md" with { type: "text" };
 import mcpXdevGuidanceTemplate from "./prompts/system/mcp-xdev-guidance.md" with { type: "text" };
 import lateDiagnosticTemplate from "./prompts/tools/lsp-late-diagnostic.md" with { type: "text" };
-import { AgentIdOwnedError, AgentLifecycleManager, freeAgentIdForSpawn } from "./registry/agent-lifecycle";
+import { AgentIdOwnedError, AgentLifecycleManager, spawnIdRefusal } from "./registry/agent-lifecycle";
 import {
 	type AgentKind,
 	type AgentRef,
@@ -2168,8 +2168,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 	// A fresh spawn (`expectedAgentRef: null`) refuses an id another agent holds
 	// before it writes anything: the transcript it was handed is then the holder's,
 	// and the header rewrites below would land in it.
-	if (options.expectedAgentRef === null && !(await freeAgentIdForSpawn(agentRegistry, resolvedAgentId))) {
-		throw new AgentIdOwnedError(resolvedAgentId);
+	if (options.expectedAgentRef === null) {
+		const refusal = await spawnIdRefusal(agentRegistry, resolvedAgentId);
+		if (refusal) throw refusal;
 	}
 	const cwd = options.cwd ?? getProjectDir();
 	const agentDir = options.agentDir ?? getAgentDir();
@@ -5098,17 +5099,19 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			options.expectedAgentRef === undefined
 				? agentRegistry.register(registrationInput)
 				: agentRegistry.registerIfAvailable(registrationInput, options.expectedAgentRef);
+		let refusal: AgentIdOwnedError | undefined;
 		if (!registeredAgentRef && options.expectedAgentRef === null) {
 			// A fresh spawn collided with an id registered since the check at the
 			// start. If a provably-dead parked corpse holds it, reclaim it so this new
 			// generation can take the id instead of failing forever at construction
 			// (#8490).
-			if (await freeAgentIdForSpawn(agentRegistry, resolvedAgentId)) {
+			refusal = await spawnIdRefusal(agentRegistry, resolvedAgentId);
+			if (!refusal) {
 				registeredAgentRef = agentRegistry.registerIfAvailable(registrationInput, null);
 			}
 		}
 		if (!registeredAgentRef) {
-			throw new AgentIdOwnedError(resolvedAgentId);
+			throw refusal ?? new AgentIdOwnedError(resolvedAgentId);
 		}
 		// A reused parked ref remains parked until the new AgentSession is fully
 		// constructed and attached. Startup failure therefore leaves it revivable.

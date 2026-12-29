@@ -59,8 +59,9 @@ async function sessionOf(
 }
 
 /**
- * A client wrapper that notes how far the parts a chunked read's pages returned reach: each part's start plus the
- * bytes the database returned for it (its `content`, or the `cut` of the part a read with a limit stops in).
+ * A client wrapper that notes how far the bytes a chunked read's pages returned reach: each row's `bytes`, or on
+ * PostgreSQL the text of a part a page holds whole (`content`), from where its page starts (the page's first value)
+ * or from its part's start, when that is later.
  */
 function pageReach(): { readonly reach: number; wrap: (client: SqlSessionStorageClient) => SqlSessionStorageClient } {
 	let reach = 0;
@@ -72,13 +73,15 @@ function pageReach(): { readonly reach: number; wrap: (client: SqlSessionStorage
 		const result = await executor.unsafe(query, values);
 		if (query.startsWith("SELECT start_offset, ") && Array.isArray(result)) {
 			for (const row of result as Array<Record<string, unknown>>) {
-				const returned =
-					row.cut instanceof Uint8Array
-						? row.cut.byteLength
+				const size =
+					row.bytes instanceof Uint8Array
+						? row.bytes.byteLength
 						: typeof row.content === "string"
 							? Buffer.byteLength(row.content)
-							: 0;
-				reach = Math.max(reach, Number(row.start_offset) + returned);
+							: undefined;
+				if (size === undefined) continue;
+				const at = Math.max(Number(row.start_offset), Number(values?.[0]));
+				reach = Math.max(reach, at + size);
 			}
 		}
 		return result;

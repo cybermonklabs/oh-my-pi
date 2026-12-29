@@ -16,7 +16,7 @@
 import { describe, expect, it, spyOn } from "bun:test";
 import * as path from "node:path";
 import { findSessionContinuation } from "@oh-my-pi/pi-coding-agent/session/session-listing";
-import { loadSessionFile } from "@oh-my-pi/pi-coding-agent/session/session-loader";
+import { loadSessionFile, parseSessionEntries } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { copySessionArtifacts, SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import {
 	MemorySessionStorage,
@@ -227,10 +227,11 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 			expect(copied === before.join("") || copied === after.join("")).toBe(true);
 		}, 120_000);
 
-		it("reloads one body of a session its holder rewrote before letting go, when a writer that claims nothing rewrites it after the reload's first chunk", async () => {
-			// If this regresses, resuming a long SQL session another process held and wrote until it let go
-			// fails with a read conflict once the claim is taken, or goes on from a mix of two transcripts
-			// while an older omp (which claims nothing) rewrites the session.
+		it("keeps its own body in a sibling for a session its holder rewrote before letting go, when a writer that claims nothing rewrites it after the claim's first chunk", async () => {
+			// If this regresses, resuming a long SQL session another process held and rewrote until it let go
+			// fails with a read conflict once the claim is taken, or goes on from the other process's transcript or
+			// a mix of two while an older omp (which claims nothing) rewrites the session: the claim leaves a
+			// journal that no longer holds the entries this manager read as it is, and goes on in a sibling.
 			await using db = await openLeaseDb(adapter, url ?? "");
 			const file = sessionPath(db, ID);
 			const holder = await db.open({ lease: STILL });
@@ -240,6 +241,8 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 			const reader = await db.open({ lease: STILL });
 			await reader.refresh();
 			const manager = await SessionManager.open(file, undefined, reader, { suppressBreadcrumb: true });
+			const notices: string[] = [];
+			manager.onPersistenceNotice(notice => notices.push(notice.reason));
 			// The holder writes on until it lets go, so the stored size is not the one the manager loaded.
 			await holder.writeLinesAtomic(file, paddedTranscript(ID, "first", "b", 10), {
 				expectedSize: holder.statSync(file).size,
@@ -259,9 +262,14 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 			await manager.claimOpenedSession();
 
 			const fills = padFills(manager.getEntries());
+			const left = manager.getSessionFile() !== file;
 			await manager.close();
-			expect(race.ran).toBe(true);
-			expect(["bbbbbbbbbb", "cccccccccc"]).toContain(fills);
+			expect({ ran: race.ran, fills, notices, left }).toEqual({
+				ran: true,
+				fills: padFills(parseSessionEntries(paddedTranscript(ID, "first", "a", 9).join(""))),
+				notices: ["replaced"],
+				left: true,
+			});
 		}, 120_000);
 	});
 }
