@@ -237,7 +237,9 @@ export function createSettingsAwareStreamFn(
 			openAIResponsesReplaysNativeHistory(model, streamOptions?.providerSessionState);
 		const tokenizerKey = `${model.provider}\0${model.api}\0${model.id}\0${nativeHistoryReplay}`;
 		let tokenizer = tokenizers.get(tokenizerKey);
-		if (!tokenizer) {
+		// The key names the model, not what it counts with: a model registered again (another tokenizer family, say)
+		// gets a tokenizer built for it.
+		if (!tokenizer?.countsAlike(model, { nativeHistoryReplay })) {
 			tokenizer = new Tokenizer(model, { nativeHistoryReplay });
 			tokenizers.set(tokenizerKey, tokenizer);
 		}
