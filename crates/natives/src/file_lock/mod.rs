@@ -203,7 +203,8 @@ mod tests {
 		drop(older_build);
 		// An abstract name stays bound while any copy of its socket is open
 		// anywhere, and a test beside this one forks a child that waits before
-		// its `exec` (`release_frees_the_lock_while_a_child_forked_meanwhile_has_not_exec_d`).
+		// its `exec`
+		// (`release_frees_the_lock_while_a_child_forked_meanwhile_has_not_exec_d`).
 		// Such a child, forked between the bind above and this drop, holds a
 		// copy of the socket until it execs, so the name can stay bound for a
 		// few milliseconds after the older build is gone.
