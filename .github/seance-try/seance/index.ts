@@ -11,7 +11,7 @@
 // running can be consulted. The consult's own file holds only its own messages. When the source
 // cannot be read there, the request asks for that report and nothing else, so no answer comes from
 // a consult that never saw its source.
-import { existsSync, readdirSync } from "node:fs";
+import { readdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
@@ -36,52 +36,12 @@ type Source = { messages: Message[]; model?: string; folder: string };
 /** A method of omp's session manager that its type for extensions leaves out. */
 type ImageReader = { resolveReadOnlyImages?(messages: Message[]): Promise<Message[]> };
 
-const messageOf = (error: unknown): string => (error instanceof Error ? error.message : String(error));
+const ADDRESS = /^(artifact|local|history|agent):\/\/([^:]*)(:.*)?$/;
 
-/** Where omp keeps the subagents and stored outputs of the session at `path`: the root session's folder, for a subagent's transcript too. */
-function folderOf(path: string): string {
-	let folder = path.replace(/\.jsonl$/, "");
-	while (existsSync(`${dirname(folder)}.jsonl`)) folder = dirname(folder);
-	return folder;
-}
+const messageOf = (error: unknown): string => (error instanceof Error ? error.message : String(error));
 
 const text = (content: unknown): string =>
 	typeof content === "string" ? content : Array.isArray(content) ? content.map(part => part?.text ?? "").join("") : "";
-
-/**
- * `path`, one address or several joined by `;`, with each address of a stored output or a subagent
- * as the file it names in the source's folder. An ID the source does not have is refused, since omp
- * would look for it among the caller's agents and outputs.
- */
-function inSource(folder: string, path: string): string {
-	const files = (options?: { recursive: boolean }): string[] => {
-		try {
-			return readdirSync(folder, options).map(String);
-		} catch {
-			return [];
-		}
-	};
-	return path
-		.split(";")
-		.map(address => {
-			const [, scheme, name, lines = ""] = /^(artifact|local|history|agent):\/\/([^:]*)(:.*)?$/.exec(address.trim()) ?? [];
-			if (!scheme) return address;
-			const all = files({ recursive: true });
-			if (!name) {
-				if (all.length === 0) throw new Error("The source session has no subagents and no stored outputs.");
-				return folder;
-			}
-			if (scheme === "local") return all.includes(join("local", name)) ? join(folder, "local", name) + lines : address;
-			const id = name.split(/[/?#]/)[0];
-			const file =
-				scheme === "artifact"
-					? files().find(entry => entry.startsWith(`${id}.`))
-					: all.find(entry => basename(entry) === `${id}${scheme === "history" ? ".jsonl" : ".md"}`);
-			if (!file) throw new Error(`The source session's folder has no file for ${address}.`);
-			return join(folder, file) + lines;
-		})
-		.join(";");
-}
 
 export default function seance(pi: ExtensionAPI, readLimitMs = READ_LIMIT_MS): void {
 	if (loadBundledAgents().some(agent => agent.name === AGENT)) return;
@@ -94,6 +54,14 @@ export default function seance(pi: ExtensionAPI, readLimitMs = READ_LIMIT_MS): v
 		const found = await omp.resolveResumableSession(name, cwd);
 		if (found?.session.id === name) return found.session.path;
 		throw new Error(`No stored session has the ID ${name}. Give the whole ID, or the path of the session's .jsonl file.`);
+	};
+
+	// Where omp keeps the subagents and stored outputs of the session at `path`: the folder of the session a person
+	// started, for a subagent's transcript too.
+	const folderOf = async (path: string): Promise<string> => {
+		let folder = path.replace(/\.jsonl$/, "");
+		while (await omp.defaultSessionStorage().exists(`${dirname(folder)}.jsonl`)) folder = dirname(folder);
+		return folder;
 	};
 
 	const read = async (task: string, ctx: ExtensionContext): Promise<Source> => {
@@ -109,7 +77,60 @@ export default function seance(pi: ExtensionAPI, readLimitMs = READ_LIMIT_MS): v
 		const { messages, models } = omp.buildSessionContext(entries.filter(entry => entry.type !== "session"), undefined, undefined, { model: ctx.model });
 		if (messages.length === 0) throw new Error(`${path} holds no conversation.`);
 		const images = ctx.sessionManager as ImageReader;
-		return { messages: (await images.resolveReadOnlyImages?.(messages)) ?? messages, model: models.default, folder: folderOf(path) };
+		return { messages: (await images.resolveReadOnlyImages?.(messages)) ?? messages, model: models.default, folder: await folderOf(path) };
+	};
+
+	// The subagents' transcripts that the SQL session store holds: rows, which `read` cannot open. A file store has none.
+	const rowsOf = async (folder: string): Promise<string[]> => {
+		const storage = omp.defaultSessionStorage();
+		await storage.load?.({ prefixes: [`${folder}/`] });
+		return storage.listUnderSync?.(`${folder}/`, "*.jsonl") ?? [];
+	};
+	const copies = new Map<string, string>();
+	const copyOf = async (row: string, ctx: ExtensionContext): Promise<string> => {
+		const id = copies.has(row) ? undefined : await ctx.sessionManager.saveArtifact(await omp.defaultSessionStorage().readText(row));
+		const copy = copies.get(row) ?? (id && (await ctx.sessionManager.getArtifactPath(id)));
+		if (!copy) throw new Error(`The transcript ${basename(row)} could not be copied out of the session database.`);
+		copies.set(row, copy);
+		return copy;
+	};
+
+	/**
+	 * The file that an address in the source's conversation names. An address the source does not have is
+	 * refused, since omp would look for it among the caller's agents and outputs.
+	 */
+	const fileAt = async (folder: string, scheme: string, name: string, ctx: ExtensionContext): Promise<string> => {
+		let files: string[] = [];
+		try {
+			files = readdirSync(folder, { recursive: true }).map(String);
+		} catch {
+			// A session with no subagents and no stored outputs has no folder.
+		}
+		const rows = scheme === "history" ? await rowsOf(folder) : [];
+		if (!name) {
+			if (rows.length > 0) throw new Error(`The source's subagents are ${rows.map(row => basename(row, ".jsonl")).join(", ")}. Read one with history://<name>.`);
+			if (files.length > 0) return folder;
+			throw new Error("The source session has no subagents and no stored outputs.");
+		}
+		const id = name.split(/[/?#]/)[0];
+		const row = rows.find(key => basename(key) === `${id}.jsonl`);
+		if (row) return copyOf(row, ctx);
+		const file = files.find(entry =>
+			scheme === "artifact" ? entry.startsWith(`${id}.`) && dirname(entry) === "."
+			: scheme === "local" ? entry === join("local", name)
+			: basename(entry) === id + (scheme === "history" ? ".jsonl" : ".md"),
+		);
+		if (!file) throw new Error(`The source session has no stored file for ${scheme}://${name}.`);
+		return join(folder, file);
+	};
+
+	/** `path`, one address or several joined by `;`, with each address that omp resolves by session as a file of the source. */
+	const inSource = async (folder: string, path: string, ctx: ExtensionContext): Promise<string> => {
+		const parts = path.split(";").map(async part => {
+			const [, scheme, name = "", lines = ""] = ADDRESS.exec(part.trim()) ?? [];
+			return scheme ? (await fileAt(folder, scheme, name, ctx)) + lines : part;
+		});
+		return (await Promise.all(parts)).join(";");
 	};
 
 	// In the caller: the items of each `task` call that asks for a consult, then their spawns.
@@ -123,7 +144,7 @@ export default function seance(pi: ExtensionAPI, readLimitMs = READ_LIMIT_MS): v
 			if (!TOOLS.includes(event.toolName)) return { block: true, reason: `A seance consult is read-only: it has ${TOOLS.join(", ")} and no other tool.` };
 			if (!source || typeof input.path !== "string") return undefined;
 			try {
-				return { input: { ...input, path: inSource((await source).folder, input.path) } };
+				return { input: { ...input, path: await inSource((await source).folder, input.path, ctx) } };
 			} catch (error) {
 				return { block: true, reason: messageOf(error) };
 			}

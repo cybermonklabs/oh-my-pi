@@ -44,7 +44,8 @@ jobs:
         run: |
           cd tree/packages/coding-agent
           cp ../../.github/seance-try/seance/index.ts src/seance-types-check.ts
-          bun x tsgo -p tsconfig.json --noEmit 2>&1 | tee "$RUNNER_TEMP/types.txt" | tail -n 20 || true
+          "$HOME/.bun/bin/bun" run check:types > "$RUNNER_TEMP/types.txt" 2>&1 || true
+          echo "TYPES: $(grep -c 'seance-types-check' "$RUNNER_TEMP/types.txt" || true) lines name the extension; last lines:"; tail -n 25 "$RUNNER_TEMP/types.txt"
           rm src/seance-types-check.ts
       - name: the two tries
         run: |

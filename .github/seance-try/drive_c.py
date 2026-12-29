@@ -304,6 +304,25 @@ def case_sql():
         check(f"every row of {t} from before is unchanged", not lost, [l[:300] for l in lost])
 
 
+def case_sql_subagent():
+    db = f"{W}/subs.db"
+    open(f"{W}/dsn2", "w").write(f"sqlite:{db}")
+    env = {"OMP_SESSION_STORAGE": "sql", "OMP_SESSION_SQL_DSN_FILE": f"{W}/dsn2"}
+    sub = json.dumps({"context": "c", "tasks": [{"agent": "task", "task": f"REMEMBER only the subagent knows {WORD}-SUB", "solutionSpace": "x"}], "i": "sub"})
+    omp(NEW, "--model", "fake/source-model", "-p", f'REMEMBER the code word {WORD}. [[CALL task {sub}]] [[CALL wait {{"i":"w"}}]]', env=env)
+    keys = [r[0] for r in sqlite3.connect(f"file:{db}?mode=ro", uri=True).execute("select path from omp_session_files order by length(path)")]
+    source, child = keys[0], os.path.basename(keys[1])[:-6]
+    print("  rows:", [os.path.basename(k) for k in keys], "on disk:", [os.path.exists(k) for k in keys])
+    look = f'ASK it <<CALL read {{"path":"history://","i":"list"}}>> <<CALL read {{"path":"history://{child}","i":"read"}}>> <<CALL read {{"path":"history://{child}:1-2","i":"again"}}>>'
+    q = consult("sql-sub", [item(source, look)], env=env)[0]
+    kids = [x for x in q if x["model"] == "source-model"]
+    r = [text(m) for m in kids[-1]["messages"] if m["role"] == "tool"][-3:] if kids else ["", "", ""]
+    check("history:// names the source's subagent", child in r[0], repr(r[0][:200]))
+    check("the subagent's transcript is read from the database", f"{WORD}-SUB" in r[1], repr(r[1][:200]))
+    own = glob.glob(f"{W}/caller-sql-sub/**/*.log", recursive=True) + glob.glob(f"{AGENT_DIR}/sessions/**/*.log", recursive=True)
+    print("  copies:", [os.path.relpath(p, W) for p in own if WORD + "-SUB" in open(p, errors="replace").read()])
+
+
 def case_published():
     source = make_source("pub", f"REMEMBER the code word {WORD}", binary=OLD)
     call = {"agent": "seance", "task": "ASK what was it?", "solutionSpace": "x", "sourceSession": source}
