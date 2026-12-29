@@ -25,9 +25,11 @@ import type {
 	SessionStorageIndexEntry,
 	SessionStorageReadTitle,
 } from "./indexed-session-storage";
+import type { JournalWriteEvidence } from "./journal-publication";
 import type { SessionTitleSlotEntry } from "./session-entries";
 import { assertStoredSessionRange } from "./session-entry-ranges";
 import { CANONICAL_SESSION_ID_RE } from "./session-id-format";
+import { enoent } from "./session-storage-errors";
 import {
 	overlayTitleSlotContent,
 	parseTitleSlotFromContent,
@@ -91,6 +93,15 @@ export interface SessionStorageStat {
 	birthtimeMs?: number;
 }
 
+/** Options of one append ({@link SessionStorageWriter.append}, {@link SessionStorageWriter.appendSync}). */
+export interface SessionAppendOptions {
+	/**
+	 * The write's evidence: the store marks what it established about this append (see
+	 * {@link JournalWriteEvidence}). A store that does not report leaves the write unresolved.
+	 */
+	readonly receipt?: JournalWriteEvidence;
+}
+
 export interface SessionStorageWriter {
 	/**
 	 * Append one newline-terminated line.
@@ -103,7 +114,7 @@ export interface SessionStorageWriter {
 	 *
 	 * `line` MUST include the trailing newline.
 	 */
-	append(line: string): Promise<void>;
+	append(line: string, options?: SessionAppendOptions): Promise<void>;
 	/**
 	 * Synchronous append when the backend can apply the line before return.
 	 * File and memory implement this so {@link SessionManager} can latch the
@@ -111,7 +122,7 @@ export interface SessionStorageWriter {
 	 * flushSync/close/next append — the turn loop does not throw from append).
 	 * Indexed backends update the local index immediately and queue remote I/O.
 	 */
-	appendSync?(line: string): void;
+	appendSync?(line: string, options?: SessionAppendOptions): void;
 	/** Resolve once all queued appends complete. No fsync. */
 	flush(): Promise<void>;
 	/** Drain synchronously flushable queued work when the backend supports it. No fsync. */
@@ -126,6 +137,11 @@ export interface SessionStorageWriter {
 export interface SessionStorageWriteOptions {
 	/** Current UTF-8 byte length, or `null` when the target must not exist. */
 	expectedSize?: number | null;
+	/**
+	 * The write's evidence: the store marks what it established about this whole write (see
+	 * {@link JournalWriteEvidence}). A store that does not report leaves the write unresolved.
+	 */
+	receipt?: JournalWriteEvidence;
 }
 
 /**
@@ -1084,6 +1100,54 @@ function statPathByHandle(filePath: string): fs.BigIntStats | undefined {
 	}
 }
 
+/** The device and inode a path names: which file it is, across renames. */
+interface FileIdentity {
+	readonly dev: bigint;
+	readonly ino: bigint;
+}
+
+/** The identity of the file `filePath` names, or undefined when nothing is there. */
+function fileIdentity(filePath: string): FileIdentity | undefined {
+	try {
+		const stat = fs.statSync(filePath, { bigint: true });
+		return { dev: stat.dev, ino: stat.ino };
+	} catch (err) {
+		if (isEnoent(err)) return undefined;
+		throw err;
+	}
+}
+
+function sameFile(a: FileIdentity | undefined, b: FileIdentity | undefined): boolean {
+	return a !== undefined && b !== undefined && a.dev === b.dev && a.ino === b.ino;
+}
+
+/**
+ * Report to `receipt` what a whole rewrite that failed with `error` before it was marked published did to the
+ * live journal at `target`. Before the rename (`renaming` "no": the lock, the size check) nothing changed. After
+ * it started, the staged file decides: renamed over the target, the body is published; still at `tempPath` after
+ * a plain rename, the rename changed nothing; anything else (a replacement that moved the target aside, a file
+ * that cannot be read) is unknown.
+ */
+function reportFailedPublish(
+	receipt: JournalWriteEvidence,
+	error: unknown,
+	renaming: "no" | "rename" | "replace",
+	staged: FileIdentity | undefined,
+	tempPath: string,
+	target: string,
+): void {
+	if (renaming === "no") {
+		receipt.refused(error);
+		return;
+	}
+	try {
+		if (sameFile(fileIdentity(target), staged)) receipt.committed(error);
+		else if (renaming === "rename" && sameFile(fileIdentity(tempPath), staged)) receipt.refused(error);
+	} catch {
+		// Where the body went cannot be read: the write stays unresolved.
+	}
+}
+
 class FileSessionStorageWriter implements SessionStorageWriter {
 	#fd: number;
 	/** Identity of the file `#fd` is open on: fixed for the descriptor's lifetime, so read once per descriptor. */
@@ -1141,9 +1205,12 @@ class FileSessionStorageWriter implements SessionStorageWriter {
 	#reopenIfReplaced(): number {
 		const held = this.#heldFile();
 		const live = statPathByHandle(this.#fpath);
-		if (!live) return fs.fstatSync(this.#fd).size;
+		// The path is gone: an append through the held descriptor would write to a file no reader can reach, so
+		// the writer refuses it rather than take bytes nothing will read.
+		if (!live) throw enoent(this.#fpath);
 		if (live.ino === held.ino && live.dev === held.dev) return Number(live.size);
-		const nextFd = fs.openSync(this.#fpath, SESSION_WRITE_FLAGS | fs.constants.O_APPEND);
+		// No O_CREAT: a path that vanished since the identity read must not come back as an empty file.
+		const nextFd = fs.openSync(this.#fpath, fs.constants.O_WRONLY | fs.constants.O_APPEND);
 		writerRegistry.unregister(this);
 		try {
 			fs.closeSync(this.#fd);
@@ -1159,15 +1226,13 @@ class FileSessionStorageWriter implements SessionStorageWriter {
 	}
 
 	/**
-	 * Whether the descriptor the last append wrote through is still the file the
-	 * session path names. A vanished path counts as landed: nothing replaced it,
-	 * and `#reopenIfReplaced` would append to the same descriptor again.
+	 * Whether the descriptor the last append wrote through is still the file the session path names. A path that
+	 * vanished does not hold it: the bytes are in a file no reader of the session can reach.
 	 */
 	#holdsLivePath(): boolean {
 		const held = this.#heldFile();
 		const live = statPathByHandle(this.#fpath);
-		if (!live) return true;
-		return live.ino === held.ino && live.dev === held.dev;
+		return live !== undefined && live.ino === held.ino && live.dev === held.dev;
 	}
 
 	#recordError(err: unknown): Error {
@@ -1177,8 +1242,11 @@ class FileSessionStorageWriter implements SessionStorageWriter {
 		return error;
 	}
 
-	/** Append `line` at the end of the held descriptor, rolling back to `originalSize` on failure. */
-	#writeNow(line: string, originalSize: number): void {
+	/**
+	 * Append `line` at the end of the held descriptor, rolling back to `originalSize` on failure. `rolledBack`
+	 * hears a failure whose partial bytes were truncated away, before the failure is thrown.
+	 */
+	#writeNow(line: string, originalSize: number, rolledBack?: () => void): void {
 		const buf = Buffer.from(line, "utf-8");
 		let offset = 0;
 		try {
@@ -1216,35 +1284,65 @@ class FileSessionStorageWriter implements SessionStorageWriter {
 					);
 				}
 			}
+			rolledBack?.();
 			throw writeError;
 		}
 	}
 
-	appendSync(line: string): void {
-		if (this.#closed) throw new Error("Writer closed");
-		if (this.#error) throw this.#error;
+	appendSync(line: string, options?: SessionAppendOptions): void {
+		const receipt = options?.receipt;
+		if (this.#closed) {
+			const closed = new Error("Writer closed");
+			receipt?.refused(closed);
+			throw closed;
+		}
+		if (this.#error) {
+			receipt?.refused(this.#error);
+			throw this.#error;
+		}
 		// Write in-body so software crash after the call still sees the entry.
 		// Microtask batching used to leave completed transcript lines only in
 		// memory until the next event-loop turn; process crash then lost every
 		// post-checkpoint event. flush/flushSync remain no-op drains (no fsync).
 		// The publish lock serializes the append against a concurrent rewrite's
 		// check-then-rename, which would otherwise erase the appended turn.
+		//
+		// What the append did to the live journal, for `receipt`: nothing yet; bytes that may be in it once a write
+		// starts; nothing again once those bytes were rolled back or the identity check found them in a file the
+		// path no longer names. A failure while it holds nothing refuses the append; any other leaves it unresolved.
+		let mayHoldBytes = false;
+		const write = (): void => {
+			const size = this.#reopenIfReplaced();
+			mayHoldBytes = true;
+			this.#writeNow(line, size, () => {
+				mayHoldBytes = false;
+			});
+		};
+		const landed = (): boolean => {
+			const holds = this.#holdsLivePath();
+			if (!holds) mayHoldBytes = false;
+			return holds;
+		};
 		try {
 			if (this.#publishLock) {
-				this.#publishLock(
-					() => this.#writeNow(line, this.#reopenIfReplaced()),
-					() => this.#holdsLivePath(),
-				);
+				// The lock returns once the bytes are in the file the path names: it appends again where an attempt's
+				// bytes went to a file the path no longer names.
+				this.#publishLock(write, landed);
+				receipt?.committed();
 			} else {
-				this.#writeNow(line, fs.fstatSync(this.#fd).size);
+				mayHoldBytes = true;
+				this.#writeNow(line, fs.fstatSync(this.#fd).size, () => {
+					mayHoldBytes = false;
+				});
 			}
 		} catch (err) {
+			if (!mayHoldBytes) receipt?.refused(err);
 			throw this.#recordError(err);
 		}
 	}
 
-	async append(line: string): Promise<void> {
-		this.appendSync(line);
+	async append(line: string, options?: SessionAppendOptions): Promise<void> {
+		this.appendSync(line, options);
 	}
 
 	async flush(): Promise<void> {
@@ -2265,7 +2363,12 @@ export class FileSessionStorage implements SessionStorage {
 	}
 
 	writeTextSync(fpath: string, content: string, options?: SessionStorageWriteOptions): void {
-		this.#publishSync(fpath, tempPath => fs.writeFileSync(tempPath, content), options);
+		this.#publishSync(
+			fpath,
+			tempPath => fs.writeFileSync(tempPath, content),
+			options,
+			() => false,
+		);
 	}
 
 	/**
@@ -2278,42 +2381,81 @@ export class FileSessionStorage implements SessionStorage {
 			this.writeTextSync(fpath, Array.from(lines).join(""), options);
 			return;
 		}
-		this.#publishSync(fpath, tempPath => writeLinesToFileSync(tempPath, lines), options);
+		// Whether reading the body threw: a body that cannot be produced is no refusal of the store's.
+		let sourceFailed = false;
+		const source = (function* () {
+			try {
+				yield* lines;
+			} catch (err) {
+				sourceFailed = true;
+				throw err;
+			}
+		})();
+		this.#publishSync(
+			fpath,
+			tempPath => writeLinesToFileSync(tempPath, source),
+			options,
+			() => sourceFailed,
+		);
 	}
 
-	/** Stage a body via `stage` at a fresh temp path beside `fpath`, then check freshness and rename it in. */
+	/**
+	 * Stage a body via `stage` at a fresh temp path beside `fpath`, then check freshness and rename it in.
+	 *
+	 * Reports to `options.receipt` what it established: committed once the staged body is renamed over the live
+	 * path, whatever fails after; refused when it failed before that rename could change anything (the staging,
+	 * except a body `sourceFailed` says could not be produced; the lock; the size check), or when a failed rename
+	 * left the staged file where it was; unresolved when it cannot tell where a failed rename left the body.
+	 */
 	#publishSync(
 		fpath: string,
 		stage: (tempPath: string) => void,
 		options: SessionStorageWriteOptions | undefined,
+		sourceFailed: () => boolean,
 	): void {
+		const receipt = options?.receipt;
 		// A symlinked transcript is rewritten through its referent: the rename
 		// below would otherwise replace the link and strand the transcript it
 		// points at.
 		const target = sessionPublishTarget(fpath);
 		const dir = path.dirname(target);
-		this.ensureDirSync(dir);
+		try {
+			this.ensureDirSync(dir);
+		} catch (err) {
+			receipt?.refused(err);
+			throw err;
+		}
 		const tempPath = sessionStagingPath(target);
+		let staged: FileIdentity | undefined;
 		try {
 			stage(tempPath);
+			if (receipt) staged = fileIdentity(tempPath);
 		} catch (err) {
 			this.#discardTemp(tempPath, target);
+			if (!sourceFailed()) receipt?.refused(err);
 			throw toError(err);
 		}
 		// The freshness check through the final rename runs under the
 		// cross-process publish lock: no cooperating writer can slip an
 		// append between the size check and the rename.
+		let renaming: "no" | "rename" | "replace" = "no";
+		let published = false;
 		try {
 			this.#withPublishLock(target, () => {
 				this.#assertExpectedSize(target, options?.expectedSize);
+				renaming = "rename";
 				try {
 					this.renameSync(tempPath, target);
 				} catch (err) {
 					if (!hasFsCode(err, "EPERM")) throw toError(err);
+					renaming = "replace";
 					this.#replaceSessionFileAfterEpermSync(tempPath, target, err);
 				}
+				published = true;
+				receipt?.committed();
 			});
 		} catch (err) {
+			if (receipt && !published) reportFailedPublish(receipt, err, renaming, staged, tempPath, target);
 			this.#discardTemp(tempPath, target);
 			throw toError(err);
 		}
@@ -3226,19 +3368,29 @@ class MemorySessionStorageWriter implements SessionStorageWriter {
 		return error;
 	}
 
-	appendSync(line: string): void {
-		if (this.#closed) throw new Error("Writer closed");
-		if (this.#error) throw this.#error;
+	appendSync(line: string, options?: SessionAppendOptions): void {
+		const receipt = options?.receipt;
+		if (this.#closed) {
+			const closed = new Error("Writer closed");
+			receipt?.refused(closed);
+			throw closed;
+		}
+		if (this.#error) {
+			receipt?.refused(this.#error);
+			throw this.#error;
+		}
 		try {
 			// O(1) append — push onto the path's indexed in-memory entry.
 			this.#storage.appendSync(this.#path, line);
 		} catch (err) {
+			// The entry may be part-updated: the append stays unresolved.
 			throw this.#recordError(err);
 		}
+		receipt?.committed();
 	}
 
-	async append(line: string): Promise<void> {
-		this.appendSync(line);
+	async append(line: string, options?: SessionAppendOptions): Promise<void> {
+		this.appendSync(line, options);
 	}
 
 	async flush(): Promise<void> {
@@ -3413,11 +3565,21 @@ export class MemorySessionStorage implements SessionStorage {
 	}
 
 	writeTextSync(path: string, content: string, options?: SessionStorageWriteOptions): void {
-		const actualSize = this.#files.get(path)?.size ?? null;
-		if (options?.expectedSize !== undefined && actualSize !== options.expectedSize) {
-			throw new SessionWriteConflictError(path, options.expectedSize, actualSize);
+		const receipt = options?.receipt;
+		let entry: MemoryFileEntry;
+		try {
+			const actualSize = this.#files.get(path)?.size ?? null;
+			if (options?.expectedSize !== undefined && actualSize !== options.expectedSize) {
+				throw new SessionWriteConflictError(path, options.expectedSize, actualSize);
+			}
+			entry = createMemoryFileEntry(content, Date.now());
+		} catch (err) {
+			// Nothing installed yet: the journal is as it was.
+			receipt?.refused(err);
+			throw err;
 		}
-		this.#files.set(path, createMemoryFileEntry(content, Date.now()));
+		this.#files.set(path, entry);
+		receipt?.committed();
 	}
 
 	async updateSessionTitle(path: string, update: SessionTitleUpdate): Promise<void> {
