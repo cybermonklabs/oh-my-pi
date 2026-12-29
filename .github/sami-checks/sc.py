@@ -300,6 +300,13 @@ RUST_JOBS = (
 ROW_KEYS = tuple(k for _, k in ROWS) + tuple(k for _, k in RUST_JOBS)
 # The row keys of the Rust rows, whose findings move between their jobs (FINDING_MOVES, ANY_UNIT_ROWS).
 RUST_ROW_KEYS = tuple(k for _, k in RUST_JOBS)
+# The TypeScript test rows. Naming one of them in the dispatch input also selects the separate
+# `checkts` row, which runs the repository's `check:ts` command. Before, a dispatch of these rows
+# alone left check:ts unrun: on the sami line, run 52559935078 (rows=ts-ca, commit
+# e10022618e1b8c2698f941e0a6476b1d06faf7cc) has ten green coding-agent shards and check:ts SKIPPED,
+# while a coding-agent test file at that commit fails `oxfmt --check` (oxfmt 0.65.0, the version
+# bun.lock pins). This line plans the same way.
+TS_ROWS = ("ts-small", "ts-native", "ts-ca", "ts-sql")
 # The steps of each Rust row that write a findings file, by the job they run in: the unit of the
 # summary is `<job>/<step>`, and the file is <step>.tsv of the artifact sc-findings-<job>. The jobs
 # are the ones row_work gives the row (the selftest checks that they agree), so a job of a Rust row
@@ -452,7 +459,9 @@ def plan_rows(selected, jobs):
 
 
 def parse_rows(text):
-    """The rows the dispatch input `rows` selects: `all`, or a comma list of ROW_KEYS."""
+    """The rows the dispatch input `rows` selects: `all`, or a comma list of ROW_KEYS. Naming a
+    TypeScript test row (TS_ROWS) also selects the separate checkts row; each TypeScript test row still
+    reports its own test results."""
     names = [n.strip() for n in text.split(",")]
     if names == ["all"]:
         return list(ROW_KEYS)
@@ -460,6 +469,8 @@ def parse_rows(text):
     if bad:
         sys.exit(f"::error::the rows input names no row: {', '.join(repr(n) for n in bad)}. Give all (alone), or a comma "
                  f"list of row names: {', '.join(ROW_KEYS)}")
+    if any(n in TS_ROWS for n in names) and "checkts" not in names:
+        names.append("checkts")
     return names
 
 
@@ -10205,9 +10216,11 @@ def selftest_in(d):
     # A prerequisite build runs only for a row whose job needs it (its needs: in sami-checks.yml).
     for rows, want_rows, want_jobs in (
             ("docs,changelog", "docs,changelog", ["docs", "changelog"]),
-            ("ts-ca", "ts-ca", ["natives", "ts-ca"]),
-            ("ts-native", "ts-native", ["natives", "ts-native"]),
-            ("ts-sql", "ts-sql", ["natives", "ts-sql"]),
+            ("ts-ca", "ts-ca,checkts", ["natives", "ts-ca", "checkts"]),
+            ("ts-native", "ts-native,checkts", ["natives", "ts-native", "checkts"]),
+            ("ts-sql", "ts-sql,checkts", ["natives", "ts-sql", "checkts"]),
+            ("ts-small", "ts-small,checkts", ["natives", "ts-small", "checkts"]),
+            ("ts-ca,checkts", "ts-ca,checkts", ["natives", "ts-ca", "checkts"]),
             ("set-root", "set-runner,set-root,lib4", ["tools", "build", "set"]),
             ("lib4", "set-runner,set-root,lib4", ["tools", "build", "set"]),
             ("rust_test", "rust_test", ["build", "natives", "seed-linux", "rust-test", "rust-test-drift",

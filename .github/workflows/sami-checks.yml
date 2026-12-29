@@ -14,7 +14,9 @@
 #     ts-ca, ts-sql, checkts, macos, clippy, skipforms, gv-set-uid1000, gv-set-root,
 #     gv-lib4-uid1000, gv-lib4-root, gv-builtins-uid1000, gv-builtins-root, gv-orphan-uid1000,
 #     gv-orphan-root, docs, changelog, rustfmt, membench, bazel-lock, subagent-memory, rust_test,
-#     rust_test_macos. A name that is no row fails the plan, which lists them.
+#     rust_test_macos. A name that is no row fails the plan, which lists them. Naming a TypeScript
+#     test row (ts-small, ts-native, ts-ca, ts-sql) also selects the separate `checkts` row, which
+#     runs the repository's `check:ts` command.
 #     The plan runs the jobs whose results the selected rows read and the jobs those need by their
 #     `needs:` (the reference tools, the test archive, the host addon), and no other job: a proof of
 #     the docs row builds nothing else. A row reads the same alone as in a run of every row, so rows
