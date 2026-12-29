@@ -13,6 +13,7 @@ import { IrcBus } from "@oh-my-pi/pi-coding-agent/irc/bus";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { runSubprocess } from "@oh-my-pi/pi-coding-agent/task/executor";
 import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
+import { untilAborted } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import { localSession } from "../helpers/local-session";
 import { quietWorkerSettings, useMockWorkspace } from "../helpers/Ucodingagen10";
@@ -55,6 +56,8 @@ async function startRun(options: {
 	/** Job the model starts while it reports the first of `jobs`. */
 	later?: string;
 	idleTimeout: string;
+	/** `task.softRequestBudget`: the run's free turns stop at 1.5 times as many requests. */
+	budget?: number;
 	structured?: boolean;
 	signal?: AbortSignal;
 }) {
@@ -64,7 +67,10 @@ async function startRun(options: {
 	const ids = options.later ? [...options.jobs, options.later] : options.jobs;
 	const jobs = new Map(ids.map(id => [id, Promise.withResolvers<string>()]));
 	const start = (id: string) =>
-		workspace.manager.register("bash", `build ${id}`, () => jobs.get(id)!.promise, { id, ownerId: AGENT_ID });
+		workspace.manager.register("bash", `build ${id}`, ({ signal }) => untilAborted(signal, jobs.get(id)!.promise), {
+			id,
+			ownerId: AGENT_ID,
+		});
 	const finish = (id: string) => jobs.get(id)?.resolve(`RESULT-${id}`);
 	cleanups.push(() => ids.forEach(finish));
 	const inputs: string[] = [];
@@ -130,6 +136,8 @@ async function startRun(options: {
 			"todo.enabled": false,
 			"task.pendingJobs": "block",
 			"wait.idleTimeout": options.idleTimeout,
+			"task.softRequestBudgetNotice": false,
+			...(options.budget === undefined ? {} : { "task.softRequestBudget": options.budget }),
 			modelRoles: { default: "mock/mock-model" },
 		}),
 		enableLsp: false,
@@ -234,6 +242,19 @@ it("stops during the wait when its parent stops it", async () => {
 
 	expect(result.aborted).toBe(true);
 	expect(child.inputs).toHaveLength(2);
+});
+
+it("asks for the report at once when a turn during the wait spends the budget", async () => {
+	const child = await startRun({ jobs: ["one"], idleTimeout: "none", budget: 2 });
+
+	await child.quiet();
+	await IrcBus.global().send({ from: PARENT_ID, to: AGENT_ID, body: QUESTION });
+	const result = await child.run;
+
+	expect(child.inputs).toHaveLength(4);
+	expect(child.inputs[2]).toContain(QUESTION);
+	expect(child.inputs[3]).toContain("Request budget crossed");
+	expect(result.output).toContain("The build still runs.");
 });
 
 it("reminds again once a wait took as long as wait.idleTimeout allows", async () => {

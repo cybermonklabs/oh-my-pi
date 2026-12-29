@@ -3388,14 +3388,16 @@ async function driveSessionToResult(
 		};
 		/**
 		 * Waits for the run to end, but for `limitMs` at most and only until one of its turns leaves a
-		 * job running that is not in `known`.
+		 * job running that is not in `known`, or was stopped for the request budget with no yield: the
+		 * final report is due then, whatever still runs.
 		 */
 		const waitForJobs = async (known: ReadonlySet<string>, limitMs: number | undefined): Promise<void> => {
 			const { promise: interrupted, resolve: interrupt } = Promise.withResolvers<void>();
 			const timer = limitMs === undefined ? undefined : setTimeout(interrupt, limitMs);
 			const unsubscribe = session.subscribe(event => {
 				if (event.type !== "agent_pause") return;
-				if (session.getAsyncJobSnapshot()?.running.some(job => !known.has(job.id))) interrupt();
+				const reportDue = monitor.budgetStopRequested() && !monitor.yieldCalled();
+				if (reportDue || session.getAsyncJobSnapshot()?.running.some(job => !known.has(job.id))) interrupt();
 			});
 			try {
 				await awaitAbortable(Promise.race([session.waitForRunEnd(), interrupted]));
