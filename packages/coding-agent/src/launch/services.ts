@@ -1,7 +1,7 @@
 /** Session-owned named services: `proc` units of the omp daemon in the session's project scope. */
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { TERMINAL_STATES } from "../cli/ps-model";
+import { TERMINAL_STATES } from "../daemon/daemon-types";
 import { formatDuration } from "@oh-my-pi/pi-utils";
 import { ToolError } from "../tools/tool-errors";
 import { logger, untilAborted } from "@oh-my-pi/pi-utils";
@@ -591,7 +591,10 @@ export async function stopService(session: ToolSession, name: string, signal?: A
 		{ op: "stop", unit: await serviceRef(session, name), timeoutMs: 5_000 },
 		signal,
 	);
-	track(session, unit);
+	// A requested stop sends no completion, so a unit whose process outlived the stop's wait (`stopping`) would stay
+	// owned with nothing to drop it later. This session no longer waits on it either way.
+	const owned = serviceState(session).owned;
+	if (owned.get(unit.key)?.id === unit.id) owned.delete(unit.key);
 	serviceState(session).unownedLeases.delete(name);
 	return unit;
 }

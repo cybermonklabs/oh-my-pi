@@ -3,6 +3,9 @@
 /** Stable lifecycle states of a unit. */
 export type DaemonState = "starting" | "running" | "ready" | "restarting" | "stopping" | "exited" | "failed";
 
+/** Unit states without a running process or live uptime. */
+export const TERMINAL_STATES: Partial<Record<DaemonState, true>> = { exited: true, failed: true };
+
 /** Restart behavior applied after an unexpected unit exit. */
 export type DaemonRestartPolicy = "no" | "on-failure" | "always";
 
