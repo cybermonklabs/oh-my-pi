@@ -247,6 +247,27 @@ class Term:
     def drops(self):
         return self.logs().count(DROP)
 
+    def threads(self):
+        """Where omp's threads wait in the kernel: wchan of each thread by name, and the main thread's syscall
+        (its first field: 1 is write, 232 epoll_wait, 281 epoll_pwait). Reading them needs sudo."""
+        p = self.omp_pid()
+        out = {}
+        try:
+            tids = sorted(os.listdir(f"/proc/{p}/task"))
+        except OSError:
+            return {"error": "no process"}
+        for tid in tids:
+            try:
+                comm = Path(f"/proc/{p}/task/{tid}/comm").read_text().strip()
+            except OSError:
+                continue
+            w = subprocess.run(["sudo", "-n", "cat", f"/proc/{p}/task/{tid}/wchan"], capture_output=True, text=True).stdout.strip()
+            key = f"{'MAIN ' if tid == str(p) else ''}{comm}:{w or '?'}"
+            out[key] = out.get(key, 0) + 1
+        sc = subprocess.run(["sudo", "-n", "cat", f"/proc/{p}/syscall"], capture_output=True, text=True).stdout.split()
+        out["main_syscall"] = sc[0] if sc else "?"
+        return out
+
     def kill(self):
         out = subprocess.run(["ps", "-eo", "pid="], capture_output=True, text=True).stdout
         for pid in map(int, out.split()):
@@ -315,12 +336,15 @@ def one(case, model, *, n, columns, lines, strip6n, stall, resume):
         rec["t_quit"] = round(quit_at, 3)
         drop_times = []
         if stall and resume == "never":
-            seen, end = 0, quit_at + 40
+            seen, end, sampled = 0, quit_at + 40, False
             while time.time() < end and t.alive():
                 d = t.drops()
                 if d > seen:
                     drop_times += [round(time.time() - quit_at, 3)] * (d - seen)
                     seen = d
+                if not sampled and time.time() - quit_at > 20:
+                    sampled = True
+                    rec["threads_at_20s"] = t.threads()
                 time.sleep(0.02)
             if t.alive():
                 rec["exited_after_quit"] = "not in 40 s"
