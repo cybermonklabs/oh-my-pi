@@ -39,6 +39,7 @@ import {
 	identityKey,
 	identityOfStat,
 	O_NOFOLLOW,
+	renameNeedsClosedTarget,
 	renameOverSealed,
 	sameIdentity,
 	type SlotRecord,
@@ -1090,6 +1091,29 @@ export function updateTitleOwned(
 }
 
 /**
+ * Rename the sealed successor `from` onto the binding's own name `to`. Where the host refuses a rename onto a name a
+ * process still holds open ({@link renameNeedsClosedTarget}), the binding's descriptor is closed first and the
+ * predecessor is pinned again when the rename throws, so a replacement that did not run leaves the binding as it was.
+ * The caller closes the descriptor the binding keeps here when the replacement settles.
+ */
+function replaceHeldName(state: WriterState, from: string, to: string): void {
+	if (!renameNeedsClosedTarget()) {
+		renameOverSealed(from, to);
+		return;
+	}
+	const held = state.fd;
+	state.fd = undefined;
+	if (held !== undefined) fs.closeSync(held);
+	try {
+		renameOverSealed(from, to);
+	} catch (error) {
+		const again = pinWritable(to, state.identity);
+		if (!isRefusal(again)) state.fd = again;
+		throw error;
+	}
+}
+
+/**
  * W1.4: under a token covering the binding's route, a prepared intent (predecessor and successor evidence, the
  * protected stage) is committed, the sealed successor replaces the exact predecessor, the publication is verified and
  * the new installation settles. `expected` is the version the body was computed from; any change since is
@@ -1143,11 +1167,21 @@ export function replaceOwned(
 	const pending = commitIntent(checked, intent);
 	if (isRefusal(pending)) return pending;
 	journalNsHooks().afterWritePending?.(family.path);
+	// The sealed successor replaces the exact predecessor in one rename. The predecessor is sealed, and a host with a
+	// read-only attribute refuses a rename onto a sealed name; the same host also refuses a rename onto a name this
+	// process still holds open, so the binding's own descriptor is closed across the rename and pinned again when the
+	// rename does not happen.
 	try {
-		// The sealed successor replaces the exact predecessor in one rename; the binding makes it writable when it pins
-		// it. The predecessor is sealed, and Windows refuses a rename over a read-only name until its seal is cleared.
-		renameOverSealed(stage.file, family.path);
+		replaceHeldName(state, stage.file, family.path);
 	} catch (error) {
+		if (state.fd === undefined) {
+			releaseState(state);
+			return needsRecovery(
+				family.path,
+				"the replacement did not run and the binding could not hold its predecessor again",
+				checked.evidence,
+			);
+		}
 		return cancelWrite(state, checked, pending, intent) ?? ioRefusal(family.path, error);
 	}
 	journalNsHooks().afterRename?.(family.path);

@@ -21,7 +21,7 @@ import {
 	tryWithGates,
 } from "../../../src/session/journal-ns";
 import { __setJournalNsHooksForTests } from "../../../src/session/journal-ns/hooks";
-import { renameOverSealed, sealedMode } from "../../../src/session/journal-ns/domain";
+import { renameNeedsClosedTarget, renameOverSealed, sealedMode } from "../../../src/session/journal-ns/domain";
 import { stagePathOf } from "../../../src/session/journal-ns/stage";
 import {
 	mutableFamily,
@@ -280,6 +280,33 @@ describe("journal-ns private stages", () => {
 			chmodSync.mockRestore();
 			fs.chmodSync(to, 0o600);
 			fs.rmSync(to, { force: true });
+		}
+	});
+
+	it("knows which host refuses a rename onto a name a process still holds open", () => {
+		// Windows keeps a name claimed by every open descriptor, so a replacement closes its own first; a POSIX host
+		// replaces the name and leaves each open descriptor on the file it was opened at.
+		expect(renameNeedsClosedTarget("win32")).toBe(true);
+		expect(renameNeedsClosedTarget("linux")).toBe(false);
+		expect(renameNeedsClosedTarget("darwin")).toBe(false);
+		// This host answers its own rule: a rename onto a name this process holds open.
+		const held = path.join(scratch.root, "held");
+		fs.writeFileSync(held, "first\n");
+		const fd = fs.openSync(held, "r+");
+		try {
+			const from = path.join(scratch.root, `fresh-${randomUUID()}`);
+			fs.writeFileSync(from, "second\n");
+			let refused: string | undefined;
+			try {
+				fs.renameSync(from, held);
+			} catch (error) {
+				refused = (error as NodeJS.ErrnoException).code;
+			}
+			expect(refused !== undefined).toBe(renameNeedsClosedTarget());
+			expect(fs.readFileSync(held, "utf8")).toBe(renameNeedsClosedTarget() ? "first\n" : "second\n");
+		} finally {
+			fs.closeSync(fd);
+			fs.rmSync(held, { force: true });
 		}
 	});
 

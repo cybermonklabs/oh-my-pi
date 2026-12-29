@@ -118,6 +118,15 @@ export function renameOverSealed(from: string, to: string, platform: NodeJS.Plat
 	}
 }
 
+/**
+ * Whether the host refuses a rename onto a name a process still holds open. Windows keeps a name claimed by every
+ * open descriptor, so a replacement closes its own descriptors on the destination first; a POSIX host replaces the
+ * name and leaves each open descriptor on the file it was opened at.
+ */
+export function renameNeedsClosedTarget(platform: NodeJS.Platform = process.platform): boolean {
+	return platform === "win32";
+}
+
 function isDirRole(value: unknown): value is DirRole {
 	return typeof value === "string" && Object.hasOwn(DIR_ROLES, value);
 }

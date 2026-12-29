@@ -46,6 +46,7 @@ import {
 	readDecision,
 	writeDecision,
 } from "../../../src/session/journal-ns/decision-record";
+import { renameNeedsClosedTarget } from "../../../src/session/journal-ns/domain";
 import { domainUnderGate } from "../../../src/session/journal-ns/gates";
 import { __setJournalNsHooksForTests } from "../../../src/session/journal-ns/hooks";
 import { NS_DIR, nsPath } from "../../../src/session/journal-ns/names";
@@ -659,13 +660,31 @@ nsDomain.renameOverSealed(temp, ${JSON.stringify(link)});`);
 		it("a writer bound at a regular file refuses its next append after the file is replaced", async () => {
 			const { file, sessionId } = live("regular-replaced.jsonl");
 			const writer = await bound(file, sessionId);
-			runNsChildSync(`
+			const before = [fs.readFileSync(file, "utf8"), recordText(file)];
+			const [outcome] = runNsChildSync(`
 const temp = ${JSON.stringify(`${file}.foreign`)};
 fs.writeFileSync(temp, ${JSON.stringify(sessionHeader(sessionId))});
-nsDomain.renameOverSealed(temp, ${JSON.stringify(file)});`);
-			const before = [fs.readFileSync(file, "utf8"), recordText(file)];
+try {
+	nsDomain.renameOverSealed(temp, ${JSON.stringify(file)});
+	say({ replaced: true });
+} catch (error) {
+	say({ replaced: false, code: error.code });
+}`) as [{ replaced: boolean; code?: string }];
+			// A host that keeps a name claimed by every open descriptor refuses the replacement while this process
+			// holds the journal bound, so there the file still holds the bound version and the append runs.
+			expect(outcome.replaced).toBe(!renameNeedsClosedTarget());
+			if (!outcome.replaced) {
+				expect(outcome.code).toBe("EPERM");
+				expect([fs.readFileSync(file, "utf8"), recordText(file)]).toEqual(before);
+				ok(appendOwned(writer, bytes(message(2))));
+				expect(fs.readFileSync(file, "utf8")).toBe(`${before[0]}${message(2)}`);
+				return;
+			}
+			// A POSIX host replaced the name under the binding: the append refuses and changes neither file nor record.
+			const replaced = [fs.readFileSync(file, "utf8"), recordText(file)];
+			expect(replaced[0]).toBe(sessionHeader(sessionId));
 			expect(appendOwned(writer, bytes(message(2)))).toMatchObject({ kind: "changed" });
-			expect([fs.readFileSync(file, "utf8"), recordText(file)]).toEqual(before);
+			expect([fs.readFileSync(file, "utf8"), recordText(file)]).toEqual(replaced);
 		});
 
 		it("a writer bound through a leaf link appends while the link is unchanged", async () => {
