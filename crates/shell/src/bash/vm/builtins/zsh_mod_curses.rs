@@ -340,8 +340,13 @@ fn flush_now(ctx: &Ctx<'_, '_>, c: &mut Curses) -> Result<(), Need> {
 	let mut tcx = Context::from_waker(&ctx.k.waker);
 	loop {
 		if let Some((file, mark)) = &c.unsettled.0 {
-			let Poll::Ready(settled) = file.poll_settle_marked(&mut tcx, std::slice::from_ref(mark))
-			else {
+			let settled = match file.upgrade() {
+				Some(file) => file.poll_settle_marked(&mut tcx, std::slice::from_ref(mark)),
+				// Closed since the thread took the part: the part is the thread's
+				// to finish, but an error it already met still ends the output.
+				None => Poll::Ready(mark.take_error()),
+			};
+			let Poll::Ready(settled) = settled else {
 				return Err(Need::Park(WaitKey::Write { fd: 1 }));
 			};
 			c.unsettled.0 = None;
@@ -356,7 +361,7 @@ fn flush_now(ctx: &Ctx<'_, '_>, c: &mut Curses) -> Result<(), Need> {
 		match h.poll_write_marked(&mut tcx, &c.pending) {
 			Poll::Ready(Ok((n, mark))) if n > 0 => {
 				c.pending = c.pending.split_off(n.min(c.pending.len()));
-				c.unsettled.0 = mark.map(|mark| (h.clone(), mark));
+				c.unsettled.0 = mark.map(|mark| (h.downgrade(), mark));
 			},
 			Poll::Ready(_) => c.pending.clear(),
 			Poll::Pending => return Err(Need::Park(WaitKey::Write { fd: 1 })),
@@ -1581,6 +1586,114 @@ mod tests {
 					1,
 					"parts of the screen written after the first one failed"
 				);
+			},
+		);
+	}
+
+	/// `zcurses input >fifo` that is interrupted while the writer thread holds
+	/// the screen: once the redirection is undone and the thread has written,
+	/// the reader gets the end of the file. Curses kept the descriptor, so the
+	/// reader waited until the next `zcurses` output. That output goes to the
+	/// new file without waiting for the closed one, unless the part the thread
+	/// held failed: then the rest of its screen is dropped, not written to the
+	/// new file.
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn an_interrupted_input_leaves_its_output_file_closed() {
+		crate::sys::in_blocking_writer_process(
+			concat!(module_path!(), "::an_interrupted_input_leaves_its_output_file_closed"),
+			|| {
+				use std::{
+					io::Read as _,
+					os::unix::net::UnixStream,
+					time::{Duration, Instant},
+				};
+
+				use crate::bash::{
+					Engine, EngineConfig, MemStore,
+					fd::FdTable,
+					ids::Vpid,
+					signal::SigSet,
+					vm::{Kernel, proc::Vproc, state},
+				};
+
+				let output = || {
+					let (ours, peer) = UnixStream::pair().unwrap();
+					peer
+						.set_read_timeout(Some(Duration::from_secs(10)))
+						.unwrap();
+					let file =
+						crate::sys::StdFile::new(std::fs::File::from(std::os::fd::OwnedFd::from(ours)));
+					(FdRef::open(Box::new(file), crate::bash::fd::FdOrigin::Host), peer)
+				};
+				let mut store = MemStore::new();
+				let root = state::Root::load(&mut store).unwrap();
+				let engine = Engine::new(EngineConfig::default());
+				let mut k = Kernel::new(&engine, root, BString::from("zsh"), std::process::id());
+				let mut host = crate::process::NativeHost::new(
+					None,
+					false,
+					Vec::new(),
+					SigSet::default(),
+					0,
+					false,
+				);
+				let mut cx = crate::bash::vm::Cx { host: &mut host, store: &mut store };
+				let mut vp =
+					Vproc::new(Vpid(1), None, FdTable::default(), BString::from("/"), None, false);
+				let (fifo, mut reader) = output();
+				vp.fds.set(1, Some(fifo));
+				let ctx = Ctx::new(&mut k, &mut cx, &mut vp, &[], 0, "zcurses");
+				let mut c = Curses::new(BString::from("xterm"), 24, 80);
+				c.pending = b"abc".to_vec();
+				let held = crate::sys::hold_writers();
+				assert!(matches!(flush_now(&ctx, &mut c), Err(Need::Park(_))));
+				// The interrupt ends the command, and with it the redirection.
+				ctx.vp.fds.set(1, None);
+				drop(held);
+				let mut got = Vec::new();
+				reader
+					.read_to_end(&mut got)
+					.expect("the reader waits: the write end is still open");
+				assert_eq!(got, b"abc");
+
+				let (terminal, mut reader) = output();
+				ctx.vp.fds.set(1, Some(terminal));
+				c.pending = b"def".to_vec();
+				let deadline = Instant::now() + Duration::from_secs(10);
+				while flush_now(&ctx, &mut c).is_err() {
+					assert!(Instant::now() < deadline, "DEADLINE: the screen was not done within 10 s");
+					std::thread::sleep(Duration::from_millis(1));
+				}
+				let mut next = [0; 3];
+				reader.read_exact(&mut next).unwrap();
+				assert_eq!(&next, b"def");
+
+				// The reader goes away too, with more of the screen to write than a
+				// writer thread takes at once (64 KiB).
+				let (fifo, reader) = output();
+				ctx.vp.fds.set(1, Some(fifo));
+				c.pending = vec![b'x'; 2 * (64 << 10)];
+				let held = crate::sys::hold_writers();
+				assert!(matches!(flush_now(&ctx, &mut c), Err(Need::Park(_))));
+				ctx.vp.fds.set(1, None);
+				drop(reader);
+				drop(held);
+				let deadline = Instant::now() + Duration::from_secs(10);
+				while !matches!(&c.unsettled.0, Some((_, mark)) if mark.is_done()) {
+					assert!(Instant::now() < deadline, "DEADLINE: the part was not done within 10 s");
+					std::thread::sleep(Duration::from_millis(1));
+				}
+				let (terminal, mut reader) = output();
+				ctx.vp.fds.set(1, Some(terminal));
+				while flush_now(&ctx, &mut c).is_err() {
+					assert!(Instant::now() < deadline, "DEADLINE: the screen was not done within 10 s");
+					std::thread::sleep(Duration::from_millis(1));
+				}
+				ctx.vp.fds.set(1, None);
+				let mut rest = Vec::new();
+				reader.read_to_end(&mut rest).unwrap();
+				assert_eq!(rest.len(), 0, "bytes of the failed screen in the new file");
 			},
 		);
 	}
