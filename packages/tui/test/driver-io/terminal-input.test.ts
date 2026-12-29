@@ -206,6 +206,15 @@ describe("ProcessTerminalInput lifecycle", () => {
 			expect(typed(h)).toBe("one\ntwo\n");
 		});
 
+		it("reads a second line that comes just before the time of the first Enter runs out", () => {
+			const h = begin({ probeTimeoutMs: 250 });
+			h.feed("one\r");
+			h.clock.advance(255);
+			h.feed("two\r"); // the decoder holds it for the rest of a paste
+			h.clock.advance(500);
+			expect(typed(h)).toBe("one\ntwo\n");
+		});
+
 		it("keeps a paste as text that takes longer to go in than the terminal has time to answer", () => {
 			const text = Array.from({ length: 200 }, (_, n) => `pasted line ${n} of a text that nobody sent\n`).join("");
 			const h = begin({ replyTimeoutMs: 5000 });

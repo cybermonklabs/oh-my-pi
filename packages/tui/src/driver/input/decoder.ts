@@ -89,7 +89,7 @@ export class InputDecoder {
 		return this.#main.pending;
 	}
 
-	/** Input that was read waits for its turn behind an Enter, terminal replies in it too. */
+	/** Input that was read waits, terminal replies in it too: for its turn behind an Enter, or for the rest of a paste. */
 	get waiting(): boolean {
 		return this.#main.waiting || this.#relay.waiting;
 	}

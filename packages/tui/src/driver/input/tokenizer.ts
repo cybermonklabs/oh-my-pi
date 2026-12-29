@@ -254,9 +254,9 @@ export class InputTokenizer {
 		return this.#buf;
 	}
 
-	/** Input that was read waits for its turn behind an Enter. */
+	/** Input that was read waits: for its turn behind an Enter, or for the rest of a paste. */
 	get waiting(): boolean {
-		return this.#waiting !== null;
+		return this.#waiting !== null || this.#burst !== "";
 	}
 
 	get inPaste(): boolean {
