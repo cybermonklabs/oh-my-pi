@@ -1,9 +1,10 @@
 /**
  * Cloud dictation posts the clip to a transcription endpoint and is billed inside the session
- * (`TranscriptionResult.usage`). The controller reads the session's cost gate right before each POST leaves, after
+ * (`TranscriptionResult.usage`). The controller reads the session's cost gate in the fetch that sends each POST, after
  * the credential wait (a refresh after a 401 included), so a session past `session.maxCost` transcribes nothing and the
  * warning carries the cap's message. What a transcription cost goes on the gate that admitted it and in the session's
- * journal, Whisper's duration price included. Each test runs the real transport against a stubbed `fetch`.
+ * journal, Whisper's duration price included: from the reply's `usage.seconds`, else its `duration`, else the length
+ * of the WAV clip sent. Each test runs the real transport against a stubbed `fetch`.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
@@ -139,20 +140,30 @@ describe("STTController and the session's cost cap", () => {
 	});
 
 	it.each([
-		["duration-only usage", { type: "duration", seconds: 60 }],
-		["a reported cost", { type: "duration", seconds: 60, cost: 0.006 }],
-	])("a one-minute Whisper clip costs $0.006 with %s", async (_label, reported) => {
+		["duration-only usage", { text: "cloud transcript", usage: { type: "duration", seconds: 60 } }],
+		["a reported cost", { text: "cloud transcript", usage: { type: "duration", seconds: 60, cost: 0.006 } }],
+		["a top-level duration and no usage", { text: "cloud transcript", duration: 60 }],
+		["neither a usage block nor a duration", { text: "cloud transcript" }],
+	])("a one-minute Whisper clip costs $0.006 with %s", async (_label, reply) => {
 		const nearCap = gate(0.995);
 
-		const { posts, editor } = await dictate(nearCap, {
-			reply: { text: "cloud transcript", usage: reported },
-			samples: new Float32Array(60 * 16_000),
-		});
+		const { posts, editor } = await dictate(nearCap, { reply, samples: new Float32Array(60 * 16_000) });
 
 		expect(posts).toEqual(["/v1/audio/transcriptions"]);
 		expect(editor.commitVolatileText).toHaveBeenCalledWith("cloud transcript");
 		expect(nearCap.spent).toBeCloseTo(1.001, 10);
 		expect(nearCap.check()?.spent).toBeCloseTo(1.001, 10);
+	});
+
+	it.each([
+		["usage.seconds", { text: "cloud transcript", usage: { type: "duration", seconds: 30 }, duration: 45 }],
+		["top-level duration", { text: "cloud transcript", duration: 30 }],
+	])("the reply's %s outweighs the clip's own length", async (_label, reply) => {
+		const running = gate(0.5);
+
+		await dictate(running, { reply, samples: new Float32Array(60 * 16_000) });
+
+		expect(running.spent).toBeCloseTo(0.503, 10);
 	});
 
 	it("writes the charge to the session's journal, so a gate rebuilt from it keeps it", async () => {

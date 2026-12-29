@@ -185,9 +185,9 @@ function userWords(provider: Provider): unknown {
 
 /**
  * A call on `provider` whose stand-in session has a real cost gate. With `nativeAudio`, omp records the microphone
- * and owns the WebRTC peer (no caller SDP offer); the test stubs both.
+ * and owns the WebRTC peer (no caller SDP offer); the test stubs both. `atTerminal` runs inside the terminal callback.
  */
-async function liveCall(provider: Provider, server: LiveServer, nativeAudio = false) {
+async function liveCall(provider: Provider, server: LiveServer, nativeAudio = false, atTerminal?: () => void) {
 	const { authStorage, signals } = await route(provider, server);
 	const settings = Settings.isolated({ "live.provider": provider, "session.maxCost": 1 });
 	const gate = new CostGate(settings, 0.5, () => {});
@@ -224,6 +224,7 @@ async function liveCall(provider: Provider, server: LiveServer, nativeAudio = fa
 			onLevels: () => {},
 			onTranscript: () => {},
 			onTerminal: error => {
+				atTerminal?.();
 				endedWith = error;
 				ended.resolve(error);
 			},
@@ -416,4 +417,58 @@ describe.each(["openai", "codex"] as const)("%s microphone audio and the session
 		await within(server.closeSent);
 		expect(server.sent).toEqual(["session.close"]);
 	}, 10_000);
+
+	test.each([
+		["the cap", true],
+		["a stop", false],
+	] as const)(
+		"whoever hears the end finds the peer closed (the call ended by %s)",
+		async (_label, capped) => {
+			const server = liveServer();
+			let microphone: ((error: Error | null, samples: Float32Array) => void) | undefined;
+			const captureSpy = vi.spyOn(natives, "AudioCapture") as unknown as {
+				mockImplementation(
+					implementation: (rate: number, callback: (error: Error | null, samples: Float32Array) => void) => object,
+				): void;
+			};
+			captureSpy.mockImplementation(function (_rate, callback) {
+				microphone = callback;
+				return { stop: () => {} };
+			});
+			const peerClose = vi.fn(async () => {});
+			const peerSpy = vi.spyOn(natives, "LiveWebRtcPeer") as unknown as {
+				mockImplementation(implementation: () => object): void;
+			};
+			peerSpy.mockImplementation(function () {
+				return {
+					createOffer: async () => "v=0 offer",
+					acceptAnswer: async () => {},
+					waitForOpen: async () => {},
+					setMuted: () => {},
+					pushAudio: () => {},
+					close: peerClose,
+				};
+			});
+			let peerClosedAtTerminal: boolean | undefined;
+			const call = await liveCall(provider, server, true, () => {
+				peerClosedAtTerminal = peerClose.mock.calls.length > 0;
+			});
+			await call.controller.start();
+			expect(microphone).toBeDefined();
+
+			if (capped) {
+				call.gate.record(0.75);
+				microphone?.(null, new Float32Array([0.6]));
+				expect(await within(call.ended)).toBeInstanceOf(CostCapError);
+			} else {
+				await call.controller.stop();
+				expect(await within(call.ended)).toBeUndefined();
+			}
+			await call.controller.stop();
+
+			expect(peerClose).toHaveBeenCalledTimes(1);
+			expect(peerClosedAtTerminal).toBe(true);
+		},
+		10_000,
+	);
 });
