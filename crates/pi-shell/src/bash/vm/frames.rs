@@ -60,7 +60,14 @@ use crate::bash::{
 /// Raised with every change to it (a field of a serialized type, an enum
 /// variant), and when [`IntrinsicId`](crate::bash::ids::IntrinsicId) gains
 /// a variant: an exec target holds it by index.
-pub const FRAMES_VERSION: u32 = 61;
+// 62: `Probe::Input` gained `bash_read`, a field of a serialized type, which
+// this comment's own rule makes a version change. The upstream commit this
+// release ports it from left the number at 61, so an image written by the
+// published release decoded as a corrupt image under the new build instead of
+// being refused as incompatible: the build id is a hash of the package version
+// and these two numbers (engine.rs:206), and the package version does not move
+// within a release line.
+pub const FRAMES_VERSION: u32 = 62;
 
 const MAGIC: [u8; 4] = *b"OBF1";
 

@@ -2256,6 +2256,7 @@ fn read_script_line(
 		nchars:     None,
 		part:       0,
 		timeout_ns: None,
+		bash_read:  false,
 	};
 	let answer = match probe::cached(&sc, &input).cloned() {
 		Some(answer) => answer,
@@ -2268,6 +2269,28 @@ fn read_script_line(
 		},
 	};
 	let ProbeResult::Input { data, eof, .. } = answer else {
+		// The probe answered with something other than input, which since the
+		// input limit means `probe::too_long`: the line passed 256 MiB. Say so,
+		// fail, and stop reading standard input. Falling through to the next
+		// read would leave the parser at the limit, in the MIDDLE of the line,
+		// and it would take the rest of that line as the next command: a
+		// comment longer than the limit then runs whatever follows it. The
+		// stream itself is marked at the limit (`FdRef::mark_input_too_long`),
+		// so every other reader of it sees end of file for the same reason.
+		//
+		// The status says the script did not run as written. A command that
+		// runs afterwards still sets its own, as it does after any other
+		// failure, and a here-document the limit cut short is run with what
+		// arrived, which is what this shell and bash both do at a real end of
+		// file.
+		if let ProbeResult::Bytes(Err(message)) = &answer {
+			let msg = message.to_str_lossy().into_owned().into();
+			k.diag(cx, vp, 0, Diag::Usage { msg });
+			vp.status = 1;
+		}
+		if let FrameKind::Script { stdin, .. } = &mut top_frame(vp).kind {
+			*stdin = false;
+		}
 		return None;
 	};
 	let mut text = data;

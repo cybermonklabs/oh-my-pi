@@ -2851,7 +2851,9 @@ pub enum Probe {
 	/// Nothing past the end is consumed: a regular file's read-ahead is given
 	/// back, other fds are read a byte at a time. `fd`
 	/// [`Probe::TERMINAL_FD`] reads the shell's terminal
-	/// ([`super::jobctl::open_key_terminal`]).
+	/// ([`super::jobctl::open_key_terminal`]). Input past
+	/// [`super::probe::INPUT_MAX`] answers [`ProbeResult::Bytes`] with the
+	/// error ([`super::probe::too_long`]).
 	Input {
 		fd:         i32,
 		delim:      Option<u8>,
@@ -2859,6 +2861,14 @@ pub enum Probe {
 		nchars:     Option<usize>,
 		part:       u32,
 		timeout_ns: Option<u64>,
+		/// bash's `read` (or `select`) takes the input, which drops every NUL
+		/// byte (unless NUL is `delim`): a run of NULs is kept as one, so
+		/// endless NULs (`/dev/zero`) hold one byte. Its timeout is bash's
+		/// alarm: it runs from the start of the read, through every part,
+		/// whether or not input keeps coming, and has no effect on a regular
+		/// file.
+		#[serde(default)]
+		bash_read:  bool,
 	},
 	/// Whether fd has input available, without reading it (`read -t 0`).
 	Ready { fd: i32 },
@@ -2913,7 +2923,9 @@ pub enum ProbeResult {
 	Stats(Vec<Option<crate::bash::fs::Stat>>),
 	Ok(bool),
 	Path(Option<BString>),
-	/// File contents, or the `strerror` text of the failure.
+	/// File contents, or the `strerror` text of the failure; also the
+	/// answer of an [`Probe::Input`] or [`Probe::Read`] whose input passed
+	/// [`super::probe::INPUT_MAX`] ([`super::probe::too_long`]).
 	Bytes(Result<BString, BString>),
 	Input {
 		data:      BString,

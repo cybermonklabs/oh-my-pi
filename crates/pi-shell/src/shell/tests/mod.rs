@@ -14,6 +14,8 @@ mod builtins;
 mod env_cwd;
 mod output_drain;
 mod process_control;
+mod read_runaway;
+mod read_runaway_kit;
 mod redirections;
 mod run_deadline;
 mod session;

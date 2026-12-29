@@ -499,7 +499,7 @@ pub fn exec(
 				}
 				if op.flags & ir::Op::CAT != 0 && st(vp).argv.is_empty() {
 					// `$(< file)`: the file is the substitution's output.
-					if let Some(flow) = cat_stdin(k, vp, cx) {
+					if let Some(flow) = cat_stdin(k, vp, cx, line) {
 						return flow;
 					}
 					continue;
@@ -1478,21 +1478,28 @@ fn expand(
 /// shell's fd 1 is not used. A read error is no failure, as in bash's
 /// `read_comsub`: `$(< dir)` is empty with status 0 and no message. (bash
 /// keeps what it read before an error; the engine's read answers nothing
-/// then.)
-fn cat_stdin(k: &Kernel, vp: &mut Vproc, cx: &mut Cx<'_>) -> Option<Flow> {
+/// then.) Input past [`probe::INPUT_MAX`] is that error too, with a
+/// message: bash would grow its buffer until the process runs out of
+/// memory.
+fn cat_stdin(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, line: u32) -> Option<Flow> {
 	let req = Probe::Read { path: BString::from("/dev/stdin") };
 	let mut sc = exec::take_scratch(vp);
 	let answer = match probe::cached(&sc, &req) {
 		Some(r) => Ok(r.clone()),
 		None => probe::perform(k, cx, vp, &mut sc, &req),
 	};
-	let frame = vp.frames.last_mut().expect("frame");
-	frame.scratch = Some(sc);
+	vp.frames.last_mut().expect("frame").scratch = Some(sc);
 	let text = match answer {
 		Err(key) => return Some(Flow::Block(key)),
 		Ok(ProbeResult::Bytes(Ok(text))) => text,
+		Ok(ProbeResult::Bytes(Err(e))) if e == probe::too_long() => {
+			let msg = format!("command substitution: {e}");
+			k.diag(cx, vp, line, Diag::Usage { msg: msg.into() });
+			BString::default()
+		},
 		Ok(_) => BString::default(),
 	};
+	let frame = vp.frames.last_mut().expect("frame");
 	if let FrameKind::Cat { capture } = &frame.kind {
 		capture.append(&text);
 	}

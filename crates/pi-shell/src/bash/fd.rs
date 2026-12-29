@@ -59,10 +59,23 @@ const _: () = assert!(size_of::<FdRef>() == size_of::<usize>(), "FdRef must rema
 const OUTPUT_TAGGED: u8 = 1 << 7;
 
 pub struct FdObj {
-	state:  Mutex<FdState>,
-	origin: FdOrigin,
+	state:    Mutex<FdState>,
+	origin:   FdOrigin,
 	/// [`FdFlags`] bits.
-	flags:  AtomicU8,
+	flags:    AtomicU8,
+	/// A read of this object passed the input limit
+	/// ([`crate::bash::vm::probe::INPUT_MAX`]), so the shell dropped what it
+	/// held and the rest of the stream is the TAIL of something it already
+	/// refused. Every later read gives end of file. Without this the next
+	/// reader takes those bytes for a message of its own, and when the
+	/// reader is the script parser they are run as commands.
+	///
+	/// The mark belongs to the OPEN FILE, not to the handle: [`FdRef::dup`]
+	/// clones this `Arc`, so a refusal through any handle is seen by every
+	/// other handle on the same open file, whichever of them came first.
+	/// A handle copied BEFORE the limit was reached shares the position the
+	/// refused read left behind, so it must share the refusal too.
+	too_long: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// Per-descriptor flags of an fd object ([`FdRef::flags`]).
@@ -155,15 +168,17 @@ impl FdRef {
 			state: Mutex::new(FdState::Open(file)),
 			origin,
 			flags: AtomicU8::new(0),
+			too_long: Arc::default(),
 		}))
 	}
 
 	/// An fd for an engine memory object.
 	pub(crate) fn mem(file: impl Into<MemFile>) -> Self {
 		Self(Arc::new(FdObj {
-			state:  Mutex::new(FdState::Mem(file.into())),
-			origin: FdOrigin::Mem,
-			flags:  AtomicU8::new(0),
+			state:    Mutex::new(FdState::Mem(file.into())),
+			origin:   FdOrigin::Mem,
+			flags:    AtomicU8::new(0),
+			too_long: Arc::default(),
 		}))
 	}
 
@@ -199,14 +214,20 @@ impl FdRef {
 
 	pub(crate) fn closed() -> Self {
 		Self(Arc::new(FdObj {
-			state:  Mutex::new(FdState::Closed),
-			origin: FdOrigin::Closed,
-			flags:  AtomicU8::new(0),
+			state:    Mutex::new(FdState::Closed),
+			origin:   FdOrigin::Closed,
+			flags:    AtomicU8::new(0),
+			too_long: Arc::default(),
 		}))
 	}
 
 	pub(crate) fn lost(origin: FdOrigin) -> Self {
-		Self(Arc::new(FdObj { state: Mutex::new(FdState::Lost), origin, flags: AtomicU8::new(0) }))
+		Self(Arc::new(FdObj {
+			state: Mutex::new(FdState::Lost),
+			origin,
+			flags: AtomicU8::new(0),
+			too_long: Arc::default(),
+		}))
 	}
 
 	/// A handle that does not keep the object alive: whether some fd still
@@ -219,7 +240,8 @@ impl FdRef {
 	}
 
 	/// The descriptor flags ([`FdFlags`]); none unless set with
-	/// [`Self::set_flags`].
+	/// [`Self::set_flags`]. The internal marks are not descriptor flags and
+	/// are not reported.
 	pub fn flags(&self) -> FdFlags {
 		let flags = self.0.flags.load(Ordering::Relaxed);
 		if flags & OUTPUT_TAGGED != 0 {
@@ -228,13 +250,44 @@ impl FdRef {
 		FdFlags(flags)
 	}
 
-	/// Replace the descriptor flags.
+	/// Replace the descriptor flags. The refusal mark is not one of them:
+	/// it lives beside the flags, so setting `FD_CLOEXEC` cannot undo the
+	/// shell's refusal of an input it has already truncated.
 	pub fn set_flags(&self, flags: FdFlags) {
 		if self.is_tagged() {
 			self.untagged().set_flags(flags);
 		} else {
 			self.0.flags.store(flags.0, Ordering::Relaxed);
 		}
+	}
+
+	/// Mark the OPEN FILE behind this handle as holding the tail of an
+	/// input the shell refused for passing the limit. Every later read of
+	/// it, through this handle or any duplicate, gives end of file.
+	///
+	/// A seekable object is also moved to its end. The mark is the shell's
+	/// own, so it stops the shell's readers and the pumps that feed
+	/// externals; it cannot stop a child that the host hands the operating
+	/// system descriptor to. A child shares the open file's position, so
+	/// moving it to the end gives that child end of file as well. The seek
+	/// is best effort: a pipe, a terminal or a socket cannot seek, and
+	/// those objects reach a child through a pump, which the mark stops.
+	pub(crate) fn mark_input_too_long(&self) {
+		if self.is_tagged() {
+			self.untagged().mark_input_too_long();
+			return;
+		}
+		self.0.too_long.store(true, Ordering::Relaxed);
+		let _ = self.seek(crate::bash::fs::SeekFrom::End(0));
+	}
+
+	/// Whether [`Self::mark_input_too_long`] marked the open file behind
+	/// this handle.
+	pub(crate) fn input_too_long(&self) -> bool {
+		if self.is_tagged() {
+			return self.untagged().input_too_long();
+		}
+		self.0.too_long.load(Ordering::Relaxed)
 	}
 
 	pub(crate) fn origin(&self) -> FdOrigin {
@@ -280,13 +333,28 @@ impl FdRef {
 
 	/// A new handle to a duplicate of the underlying object (a pipe end
 	/// keeps the pipe open while any duplicate lives).
+	///
+	/// The duplicate shares the open file, so it shares the refusal mark
+	/// ([`Self::mark_input_too_long`]) through the same `Arc`, in both
+	/// directions and whichever handle is marked first. A copy taken
+	/// BEFORE the limit was reached matters as much as one taken after:
+	/// both read on from the position the refused read left, and on a pipe
+	/// there is no position to seek past. Without the shared mark,
+	/// `zmodload zsh/system; sysopen -r -u 3 /dev/fd/0` gives a handle that
+	/// reads the bytes the shell refused.
 	pub fn dup(&self) -> io::Result<Self> {
-		match &*self.0.state.lock() {
-			FdState::Open(f) => Ok(Self::open(f.dup()?, self.0.origin)),
-			FdState::Tagged(f) => Ok(f.base.dup()?.with_tag(f.tag)),
-			FdState::Mem(m) => Ok(Self::mem(m.dup_end())),
-			FdState::Lost | FdState::Closed => Err(bad_fd()),
-		}
+		let state = match &*self.0.state.lock() {
+			FdState::Open(f) => FdState::Open(f.dup()?),
+			FdState::Tagged(f) => return Ok(f.base.dup()?.with_tag(f.tag)),
+			FdState::Mem(m) => FdState::Mem(m.dup_end()),
+			FdState::Lost | FdState::Closed => return Err(bad_fd()),
+		};
+		Ok(Self(Arc::new(FdObj {
+			state:    Mutex::new(state),
+			origin:   self.0.origin,
+			flags:    AtomicU8::new(0),
+			too_long: Arc::clone(&self.0.too_long),
+		})))
 	}
 
 	/// Whether two handles refer to the same fd object.
@@ -306,6 +374,14 @@ impl FdRef {
 	/// pipe each have one (a `/dev/fd/N` duplicate), the first is read first
 	/// even when the second holds older bytes.
 	pub fn poll_read(&self, cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<usize>> {
+		// A read of this object already passed the input limit, so what is
+		// left is the tail of something the shell refused. Handing it to the
+		// next reader puts the shell in the middle of a message it never
+		// saw the start of, and when that reader is the script parser the
+		// tail runs as commands.
+		if self.input_too_long() {
+			return Poll::Ready(Ok(0));
+		}
 		let feeds = self
 			.with_mem(|m| match m {
 				MemFile::PipeRead(r) => r.feeds(),
@@ -325,11 +401,19 @@ impl FdRef {
 
 	/// Read into `buf` from the object itself, past any feed: the host's
 	/// pump filling a feed reads this way.
+	///
+	/// The refusal mark stops this read too. The pump is how an in-memory
+	/// pipe or a file without an operating system handle reaches an
+	/// external, so without the check here a child would get the tail the
+	/// shell refused.
 	pub(crate) fn poll_read_direct(
 		&self,
 		cx: &mut Context<'_>,
 		buf: &mut [u8],
 	) -> Poll<io::Result<usize>> {
+		if self.input_too_long() {
+			return Poll::Ready(Ok(0));
+		}
 		match self.0.state.lock().file() {
 			Some(f) => f.poll_read(cx, buf),
 			None => Poll::Ready(Ok(0)),
@@ -382,6 +466,7 @@ impl FdRef {
 			state: Mutex::new(FdState::Tagged(Box::new(TaggedOutput { base: self, tag }))),
 			origin,
 			flags: AtomicU8::new(OUTPUT_TAGGED),
+			too_long: Arc::default(),
 		}))
 	}
 

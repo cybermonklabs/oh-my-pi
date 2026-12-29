@@ -1074,7 +1074,7 @@ impl Reader {
 	}
 
 	/// Read a line without ZLE.
-	fn read_plain(&mut self, k: &Kernel, cx: &mut Cx<'_>, vp: &mut Vproc) -> Result<Line, WaitKey> {
+	fn read_plain(&mut self, k: &mut Kernel, cx: &mut Cx<'_>, vp: &mut Vproc) -> Result<Line, WaitKey> {
 		if std::mem::take(&mut self.interrupted) {
 			self.sc.recycle();
 			vp.status = 130;
@@ -1088,12 +1088,24 @@ impl Reader {
 			nchars:     None,
 			part:       0,
 			timeout_ns: None,
+			bash_read:  false,
 		};
 		let answer = probe::perform(k, cx, vp, &mut self.sc, &input)?;
 		self.sc.recycle();
 		self.tmout = None;
 		Ok(match answer {
 			ProbeResult::Input { data, .. } if !data.is_empty() => Line::Text(data),
+			// The limit refused this line. Reported as end of input, an
+			// interactive shell would end with status 0 and say nothing
+			// about the line it dropped, and a shell reading a script this
+			// way would go on to the next command as though the input had
+			// ended by itself.
+			ProbeResult::Bytes(Err(_)) => {
+				k.diag(cx, vp, 0, crate::bash::diag::Diag::Usage {
+					msg: probe::too_long().to_string().into(),
+				});
+				Line::Lost
+			},
 			_ => Line::Eof,
 		})
 	}

@@ -317,3 +317,17 @@ slow-timeout = { period = "60s", terminate-after = 1 }
 [[profile.ci.overrides]]
 filter = 'package(pi-builtins) & test(=find::tests::delete_removes_nothing_through_an_operand_swapped_for_a_symlink_4)'
 slow-timeout = { period = "60s", terminate-after = 1 }
+
+# The read-runaway rows that prove a cancelled read stopped read the WHOLE PROCESS's
+# CPU time (`getrusage(RUSAGE_SELF)`) and peak resident set, because a read that goes on
+# burns a worker thread rather than the test's own. Any other test running beside them in
+# the same binary adds to both figures, so they must run alone: under plain parallelism
+# five of them fail for other tests' work. Measured 2026-12-29: 5 failures in a parallel
+# run, 0 in the same binary with one test thread.
+[[profile.default.overrides]]
+filter = 'package(pi-shell) & test(/^shell::tests::read_runaway::(a_cancel_ends_|timeout_ends_|nuls_read_as_one_line_hold_no_memory)/)'
+threads-required = "num-test-threads"
+
+[[profile.ci.overrides]]
+filter = 'package(pi-shell) & test(/^shell::tests::read_runaway::(a_cancel_ends_|timeout_ends_|nuls_read_as_one_line_hold_no_memory)/)'
+threads-required = "num-test-threads"
