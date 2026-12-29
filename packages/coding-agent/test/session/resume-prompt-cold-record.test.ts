@@ -1,4 +1,9 @@
+import {
+	cfgCompactionKeepRecentTokens,
+	cfgCompactionMethodOrder,
+} from "@oh-my-pi/pi-coding-agent/session/context-settings";
 import { afterEach, describe, expect, it, setSystemTime, vi } from "bun:test";
+import * as compaction from "@oh-my-pi/pi-agent-core/compaction";
 import { type } from "@oh-my-pi/omptype";
 import type { Model } from "@oh-my-pi/pi-ai";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
@@ -28,6 +33,7 @@ import {
 import { isColdEntry } from "@oh-my-pi/pi-coding-agent/session/cold-entries";
 import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionHistoryNotLoadedError } from "@oh-my-pi/pi-coding-agent/session/session-history-error";
+import { parseSessionContent } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { SessionManager, type SessionReducerBranchSnapshot } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import {
 	FileSessionStorage,
@@ -47,7 +53,7 @@ import {
 	pastReducerBound,
 } from "@oh-my-pi/pi-coding-agent/session/session-reducers";
 import { storedPromptDigestOf } from "@oh-my-pi/pi-coding-agent/session/stored-system-prompt";
-import { isRecord, logger, TempDir } from "@oh-my-pi/pi-utils";
+import { isRecord, logger, TempDir, withTimeout } from "@oh-my-pi/pi-utils";
 import type { ContextUsage } from "@oh-my-pi/pi-tui/status-line/types";
 import type { CreateAgentSessionOptions } from "@oh-my-pi/pi-coding-agent/sdk";
 import {
@@ -233,6 +239,204 @@ async function seedPrompt(
 		await opened.close();
 	}
 }
+
+it("reports a held stored-prompt apply during dispose without writing a handoff", async () => {
+	using dir = TempDir.createSync("@omp-dispose-prompt-wait-");
+	const reset = deterministic();
+	let source: SessionManager | undefined;
+	try {
+		const fixture = await seedPrompt(dir, false);
+		const storage = new FileSessionStorage();
+		source = await SessionManager.open(fixture.file, dir.path(), storage);
+		const manager = source.cloneCurrentSession({ persist: false });
+		const opened = await openAgentSession("", dir.path(), storage, {
+			...options(dir, "Build with ninja."),
+			sessionManager: manager,
+		});
+		const { session } = opened;
+		const entered = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const append = vi.fn();
+		const generate = vi.spyOn(compaction, "generateHandoffFromContext").mockResolvedValue("unexpected handoff");
+		const render = promptBuilder.buildSystemPrompt;
+		const renderer = vi.spyOn(promptBuilder, "buildSystemPrompt").mockImplementationOnce(async (...args) => {
+			entered.resolve();
+			await release.promise;
+			return render(...args);
+		});
+		const handoffEntered = Promise.withResolvers<void>();
+		const applyPendingPrompt = SessionTools.prototype.applyPendingPrompt;
+		const apply = vi
+			.spyOn(SessionTools.prototype, "applyPendingPrompt")
+			.mockImplementation(function (this: SessionTools, label, disposing) {
+				if (label === "stored prompt handoff") handoffEntered.resolve();
+				return applyPendingPrompt.call(this, label, disposing);
+			});
+		const ranges = vi.spyOn(storage, "readBytesRange");
+		const chunks = vi.spyOn(storage, "readChunks");
+		const warned = Promise.withResolvers<number>();
+		const originalWarn = logger.warn.bind(logger);
+		let disposeStartedAt = 0;
+		const phase = "stored prompt dispose";
+		const warn = vi.spyOn(logger, "warn").mockImplementation((message, context) => {
+			if (context?.wait === phase) warned.resolve(performance.now() - disposeStartedAt);
+			originalWarn(message, context);
+		});
+		let refresh: Promise<void> | undefined;
+		let handoff: Promise<unknown> | undefined;
+		let disposal: Promise<void> | undefined;
+		try {
+			expect(opened.path).toBe("partial");
+			expect(manager.getSessionFile()).toBeUndefined();
+			await manager.loadHistory("prepare resident history for the registry wait");
+			expect(manager.isHistoryLoaded()).toBe(true);
+			ranges.mockClear();
+			chunks.mockClear();
+			const journal = await Bun.file(fixture.file).text();
+			const previousCompactions = parseSessionContent(journal).entries.filter(entry => entry.type === "compaction");
+			expect(previousCompactions.map(entry => entry.id)).toEqual([fixture.compaction]);
+			manager.onEntryAppended = append;
+			refresh = session.refreshBaseSystemPrompt();
+			await withTimeout(entered.promise, 1500, "Prompt refresh never acquired the registry queue");
+			handoff = session.handoff().catch((error: unknown) => error);
+			await withTimeout(handoffEntered.promise, 1500, "Handoff never queued its stored-prompt apply");
+			expect(session.isGeneratingHandoff).toBe(true);
+			disposeStartedAt = performance.now();
+			let disposed = false;
+			disposal = session.dispose().then(() => {
+				disposed = true;
+			});
+			void disposal.catch(() => {});
+			// Exercise the production five-second interval and allow for event-loop scheduling.
+			const elapsed = await withTimeout(warned.promise, 6500, "Dispose never reported its stored-prompt wait");
+			expect(elapsed).toBeLessThan(6500);
+			expect(disposed).toBe(false);
+			expect(generate).not.toHaveBeenCalled();
+			expect(append).not.toHaveBeenCalled();
+			expect(ranges).not.toHaveBeenCalled();
+			expect(chunks).not.toHaveBeenCalled();
+			expect(opened.requests).toHaveLength(0);
+			expect(await Bun.file(fixture.file).text()).toBe(journal);
+			expect(warn.mock.calls.filter(([, details]) => details?.wait === phase)).toEqual([
+				[
+					"A session is still waiting during stored prompt dispose",
+					expect.objectContaining({ wait: phase, path: undefined, pending: 0, pendingPaths: [] }),
+				],
+			]);
+			release.resolve();
+			await withTimeout(Promise.all([refresh, disposal]), 1500, "Dispose did not finish after the queue cleared");
+			expect(await withTimeout(handoff, 1500, "Handoff did not settle after the prompt apply")).toBeInstanceOf(
+				Error,
+			);
+			expect(generate).not.toHaveBeenCalled();
+			const persisted = parseSessionContent(await Bun.file(fixture.file).text());
+			expect(persisted.malformedRecords).toBe(0);
+			expect(persisted.entries.filter(entry => entry.type === "compaction").map(entry => entry.id)).toEqual([
+				fixture.compaction,
+			]);
+			console.info(
+				`stored prompt dispose warning at ${Math.round(elapsed)}ms, zero pending writes, reads, generations and appends while held`,
+			);
+		} finally {
+			release.resolve();
+			try {
+				await Promise.allSettled([refresh, handoff, disposal]);
+				await opened.close();
+			} finally {
+				warn.mockRestore();
+				renderer.mockRestore();
+				apply.mockRestore();
+				ranges.mockRestore();
+				chunks.mockRestore();
+				generate.mockRestore();
+			}
+		}
+	} finally {
+		await source?.close();
+		reset();
+	}
+}, 20_000);
+
+it.each(["live", "cancel"] as const)(
+	"manual compaction queued behind an accepted prompt apply on %s",
+	async mode => {
+		using dir = TempDir.createSync("@omp-review-manual-prompt-owner-");
+		const reset = deterministic();
+		let source: SessionManager | undefined;
+		try {
+			const seeded = await seedPrompt(dir, false);
+			const storage = new FileSessionStorage();
+			source = await SessionManager.open(seeded.file, dir.path(), storage);
+			const manager = source.cloneCurrentSession({ persist: false });
+			const opened = await openAgentSession("", dir.path(), storage, {
+				...options(dir, "Build with ninja."),
+				sessionManager: manager,
+			});
+			const { session } = opened;
+			await manager.loadHistory();
+			cfgCompactionMethodOrder.override(session.settings, ["soft"]);
+			cfgCompactionKeepRecentTokens.override(session.settings, 1);
+			for (let i = 0; i < 4; i++) {
+				manager.appendMessage(user("Additional request ".repeat(1000)));
+				manager.appendMessage(assistant("Additional response ".repeat(1000), "anthropic"));
+			}
+			const rendered = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			const queued = Promise.withResolvers<void>();
+			const build = promptBuilder.buildSystemPrompt;
+			const renderer = vi.spyOn(promptBuilder, "buildSystemPrompt").mockImplementationOnce(async (...args) => {
+				rendered.resolve();
+				await release.promise;
+				return build(...args);
+			});
+			const apply = SessionTools.prototype.applyPendingPrompt;
+			const spy = vi
+				.spyOn(SessionTools.prototype, "applyPendingPrompt")
+				.mockImplementation(function (this: SessionTools, label, disposing) {
+					if (label === "stored prompt compact") queued.resolve();
+					return apply.call(this, label, disposing);
+				});
+			const summary = vi.spyOn(compaction, "compact").mockImplementation(async prep => ({
+				summary: "New manual summary",
+				firstKeptEntryId: prep.firstKeptEntryId,
+				tokensBefore: prep.tokensBefore,
+			}));
+			let published = 0;
+			manager.onEntryAppended = entry => {
+				if (entry.type === "compaction") published++;
+			};
+			const refresh = session.refreshBaseSystemPrompt();
+			let pass: Promise<unknown> | undefined;
+			try {
+				await withTimeout(rendered.promise, 1500, "refresh never acquired the queue");
+				pass = session.compact().catch((error: unknown) => error);
+				await withTimeout(queued.promise, 1500, "compact never waited on the apply");
+				if (mode === "cancel") session.abortCompaction();
+				const settledWhileHeld = await Promise.race([pass.then(() => true), Bun.sleep(500).then(() => false)]);
+				const before = published;
+				release.resolve();
+				await Promise.all([pass, refresh]);
+				expect({ settledWhileHeld, before, published, summaryCalls: summary.mock.calls.length }).toEqual({
+					settledWhileHeld: mode === "cancel",
+					before: 0,
+					published: mode === "cancel" ? 0 : 1,
+					summaryCalls: mode === "cancel" ? 0 : 1,
+				});
+			} finally {
+				release.resolve();
+				await Promise.allSettled([refresh, pass]);
+				renderer.mockRestore();
+				spy.mockRestore();
+				summary.mockRestore();
+				await opened.close();
+			}
+		} finally {
+			await source?.close();
+			reset();
+		}
+	},
+	15_000,
+);
 
 /** The gateway's model that binds no thinking to the prompt: the session stores and restores no prompt for it. */
 const UNBOUND_MODEL = "claude-sonnet-4-6";

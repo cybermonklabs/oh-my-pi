@@ -512,7 +512,10 @@ describe("experimental context management", () => {
 		expect(observedContexts.join("\n")).toContain("Notebook saved with the request.");
 	});
 
-	async function createExplicitRolloverSession(settingsOverrides: Record<string, unknown>, withRolloverCall: boolean) {
+	async function createExplicitRolloverSession(
+		settingsOverrides: Record<string, unknown>,
+		trigger: boolean | "overflow",
+	) {
 		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
 		if (!model) throw new Error("Expected bundled model");
 		const manager = SessionManager.inMemory();
@@ -550,16 +553,21 @@ describe("experimental context management", () => {
 			convertToLlm,
 			streamFn: (_model, _context) => {
 				providerCalls++;
-				const reason = providerCalls === 1 && withRolloverCall ? "toolUse" : "stop";
+				const first = providerCalls === 1;
+				const reason = first && trigger === "overflow" ? "error" : first && trigger ? "toolUse" : "stop";
 				const message = assistant("Rollover acknowledged.");
 				message.stopReason = reason;
 				if (reason === "toolUse") {
 					message.content = [{ type: "toolCall", id: "rollover-one", name: "new_context", arguments: {} }];
+				} else if (reason === "error") {
+					message.content = [];
+					message.errorMessage = "context_length_exceeded: Your input exceeds the context window.";
 				}
 				const stream = new AssistantMessageEventStream();
 				queueMicrotask(() => {
 					stream.push({ type: "start", partial: message });
-					stream.push({ type: "done", reason, message });
+					if (reason === "error") stream.push({ type: "error", reason, error: message });
+					else stream.push({ type: "done", reason, message });
 				});
 				return stream;
 			},
@@ -596,6 +604,23 @@ describe("experimental context management", () => {
 		await second.rolloverSession.waitForIdle();
 		expect(second.providerCalls()).toBe(1);
 		expect(second.manager.getEntries().filter(entry => entry.type === "compaction")).toHaveLength(0);
+	});
+
+	it("keeps the overflow retry after cancellation of the published notes rollover notification", async () => {
+		const fixture = await createExplicitRolloverSession({ "compaction.enabled": true }, "overflow");
+		session = fixture.rolloverSession;
+		let notified = false;
+		session.subscribe(event => {
+			if (event.type === "auto_compaction_end" && event.result && event.willRetry) {
+				notified = true;
+				fixture.rolloverSession.abortCompaction();
+			}
+		});
+		await session.prompt("Continue after rollover");
+		await session.waitForIdle();
+		expect(notified).toBe(true);
+		expect(fixture.providerCalls()).toBe(2);
+		expect(fixture.manager.getEntries().filter(entry => entry.type === "compaction")).toHaveLength(1);
 	});
 
 	function createRolloverTools(manager: SessionManager, settings: Settings) {

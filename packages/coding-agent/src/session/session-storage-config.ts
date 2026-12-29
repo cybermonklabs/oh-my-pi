@@ -186,6 +186,7 @@ const OPTIONAL_STORAGE_METHODS = {
 	renameNoReplace: true,
 	withSessionFileLockSync: true,
 	claimSession: true,
+	pendingWritePaths: true,
 	acquireSessionClaim: true,
 	sessionClaimLost: true,
 	sessionClaimHolder: true,

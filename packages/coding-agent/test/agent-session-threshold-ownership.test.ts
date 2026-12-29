@@ -8,6 +8,7 @@ import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { cfgMemoryBackend } from "@oh-my-pi/pi-coding-agent/memory-backend/settings";
 import { mnemopiBackend } from "@oh-my-pi/pi-coding-agent/mnemopi/backend";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { registerCarryRule } from "@oh-my-pi/pi-coding-agent/session/cold-entry-policy";
 import {
 	cfgCompactionHandoffSaveToDisk,
 	cfgCompactionMethodOrder,
@@ -15,7 +16,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/session/context-settings";
 import { SessionMaintenance } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
 import { isRecord, TempDir } from "@oh-my-pi/pi-utils";
-import { user } from "./session/resume-tail-fixture";
+import { assistant, user } from "./session/resume-tail-fixture";
 import { untilAborted } from "@oh-my-pi/pi-utils/abortable";
 import {
 	createSession,
@@ -327,16 +328,17 @@ describe("post-turn threshold ownership", () => {
 	}, 15_000);
 
 	it("settles on cancellation while the optional Markdown write is held", async () => {
+		const actions = ["abort", "dispose", "cancel compaction"] as const;
 		const outcomes = [];
-		for (const action of ["abort", "dispose", "cancel compaction"] as const) {
+		for (const action of actions) {
 			using dir = TempDir.createSync("@pi-threshold-optional-write-");
-			const { session, storage, manager, starts, close } = await createSession(dir);
+			const { session, storage, manager, starts, entries, close } = await createSession(dir);
 			cfgCompactionHandoffSaveToDisk.set(session.settings, true);
 			const threshold = pauseThreshold();
 			const read = holdPhysicalReads(storage);
 			const generating = Promise.withResolvers<void>();
 			const finish = Promise.withResolvers<string>();
-			const writing = Promise.withResolvers<void>();
+			const writing = Promise.withResolvers<string>();
 			const releaseWrite = Promise.withResolvers<void>();
 			const generation = vi.spyOn(compaction, "generateHandoffFromContext").mockResolvedValue(summary);
 			generation.mockImplementationOnce(async () => {
@@ -348,7 +350,7 @@ describe("post-turn threshold ownership", () => {
 			vi.spyOn(Bun, "write").mockImplementation((...args) => {
 				if (typeof args[0] === "string" && /\/handoff-[^/]+\.md$/.test(args[0])) {
 					optionalWrite = releaseWrite.promise.then(() => Reflect.apply(write, Bun, args));
-					writing.resolve();
+					writing.resolve(args[0]);
 					return optionalWrite;
 				}
 				return Reflect.apply(write, Bun, args);
@@ -369,17 +371,27 @@ describe("post-turn threshold ownership", () => {
 				finish.resolve(summary);
 				expect(await manual).toBe("Handoff cancelled");
 				expect(await settlesWhileHeld(writing.promise)).toBe(true);
+				const target = await writing.promise;
+				const entriesAtWrite = entries();
 				if (action === "abort") cancellation = session.abort();
 				if (action === "dispose") cancellation = session.dispose();
 				if (action === "cancel compaction") session.abortCompaction();
-				const settled = await settlesWhileHeld(Promise.all([threshold.finished, turn, cancellation]));
+				const [checkSettled, turnSettled, cancellationSettled] = await Promise.all([
+					settlesWhileHeld(threshold.finished),
+					settlesWhileHeld(turn),
+					settlesWhileHeld(Promise.resolve(cancellation)),
+				]);
 				releaseWrite.resolve();
 				await Promise.all([turn, cancellation, optionalWrite]);
 				await manager.flush();
+				expect(await Bun.file(target).text()).toBe(`${summary}\n`);
 				const journal = await Bun.file(file).text();
 				outcomes.push({
 					action,
-					settled,
+					checkSettled,
+					turnSettled,
+					cancellationSettled,
+					entriesAtWrite,
 					starts: starts.length,
 					entries: journal.split("\n").filter(line => line.includes('"type":"compaction"')).length - 1,
 				});
@@ -394,11 +406,19 @@ describe("post-turn threshold ownership", () => {
 				vi.restoreAllMocks();
 			}
 		}
-		expect(outcomes).toEqual([
-			{ action: "abort", settled: true, starts: 1, entries: 0 },
-			{ action: "dispose", settled: true, starts: 1, entries: 0 },
-			{ action: "cancel compaction", settled: true, starts: 1, entries: 0 },
-		]);
+		// The Markdown write starts after publication, so all three cancellations leave the entry in the journal.
+		// With a pre-publication save, cancellation during that wait prevents the append and leaves zero entries.
+		expect(outcomes).toEqual(
+			actions.map(action => ({
+				action,
+				checkSettled: true,
+				turnSettled: true,
+				cancellationSettled: true,
+				entriesAtWrite: 1,
+				starts: 1,
+				entries: 1,
+			})),
+		);
 	}, 15_000);
 });
 
@@ -829,6 +849,63 @@ describe("post-turn compaction extension waits", () => {
 		},
 		15_000,
 	);
+
+	it("drops the extension summary when a carry rule cancels automatic publication", async () => {
+		using dir = TempDir.createSync("@pi-threshold-cancel-append-");
+		const notified: string[] = [];
+		const { session, manager, close } = await createSession(dir, "main", api => {
+			api.on("session_before_compact", event => ({
+				compaction: {
+					summary,
+					shortSummary: undefined,
+					firstKeptEntryId: event.preparation.firstKeptEntryId,
+					tokensBefore: event.preparation.tokensBefore,
+					details: {},
+				},
+			}));
+			api.on("session_compact", event => {
+				notified.push(event.compactionEntry.id);
+			});
+		});
+		const kind = "threshold-cancel-during-resume-record-test";
+		let preparingAppend = false;
+		let reachedCarry = false;
+		registerCarryRule(kind, {
+			rule: "newest",
+			key: () => {
+				if (preparingAppend && !reachedCarry) {
+					reachedCarry = true;
+					session.abortCompaction();
+				}
+				return "test";
+			},
+		});
+		try {
+			await manager.loadHistory();
+			cfgCompactionThresholdTokens.set(session.settings, 40_000);
+			manager.appendCustomEntry(kind, { tracked: true });
+			for (let i = 0; i < 8; i++) {
+				manager.appendMessage(user("other turn ".repeat(500)));
+				manager.appendMessage(assistant("other response ".repeat(500), "anthropic"));
+			}
+			const append = manager.appendCompaction.bind(manager);
+			vi.spyOn(manager, "appendCompaction").mockImplementation((...args) => {
+				preparingAppend = true;
+				try {
+					return append(...args);
+				} finally {
+					preparingAppend = false;
+				}
+			});
+			await session.agent.prompt(user("Complete the expensive turn"));
+			await session.waitForIdle();
+			expect(reachedCarry).toBe(true);
+			expect({ entries: await journalCompactions(manager), notified }).toEqual({ entries: 0, notified: [] });
+		} finally {
+			registerCarryRule(kind, "newest");
+			await close();
+		}
+	}, 15_000);
 
 	it("publishes the summary returned by a normally completed hook", async () => {
 		using dir = TempDir.createSync("@pi-threshold-hook-result-");

@@ -34,7 +34,7 @@ import {
 import { SessionHistoryNotLoadedError } from "@oh-my-pi/pi-coding-agent/session/session-history-error";
 import { SessionManager, type SessionPersistenceNotice } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
-import { getAgentDir, setAgentDir } from "@oh-my-pi/pi-utils";
+import { getAgentDir, setAgentDir, withTimeout } from "@oh-my-pi/pi-utils";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 
 const REASONING = "PRIVATE-REASONING";
@@ -265,6 +265,31 @@ describe("snapcompact archive read by another model", () => {
 		expect(text).toContain("¶think:");
 		expect(text).toContain(REASONING);
 		expect(images).toEqual(snapcompact.getPreservedArchive(original.preserveData)!.frames.map(frame => frame.data));
+	});
+
+	it("aborts a model request while its archive reader is held", async () => {
+		const sessionManager = SessionManager.inMemory();
+		await seedArchive(sessionManager);
+		const { session, mock } = startSession(sessionManager, claude);
+		const entered = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const compact = snapcompact.compact;
+		vi.spyOn(snapcompact, "compact").mockImplementationOnce(async (...args) => {
+			entered.resolve();
+			await release.promise;
+			return compact(...args);
+		});
+		const work = session.agent.prompt({ role: "user", content: "Continue.", timestamp: Date.now() });
+		let abort: Promise<void> | undefined;
+		try {
+			await withTimeout(entered.promise, 3000, "Expected the archive reader to start");
+			abort = session.abort();
+			await withTimeout(Promise.all([work, abort]), 750, "Abort waited for the archive reader");
+			expect(mock.calls).toHaveLength(0);
+		} finally {
+			release.resolve();
+			await Promise.all([work, abort]);
+		}
 	});
 
 	it("sends the no-reasoning variant on resume under Claude, persisted beside the original", async () => {

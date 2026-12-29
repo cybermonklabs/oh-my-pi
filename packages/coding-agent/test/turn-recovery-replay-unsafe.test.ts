@@ -150,6 +150,25 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 		tempDir.removeSync();
 	});
 
+	it.each(["cancelled", "live"] as const)(
+		"retains the primary route cooldown with a %s fallback notification",
+		async state => {
+			const primary = { ...model, id: `cooling-primary-${state}` };
+			const fallback = { ...model, id: "installed-fallback" };
+			const host = createHost(primary, modelRegistry);
+			host.model = () => fallback;
+			const recovery = new TurnRecovery(host);
+			const router = host.modelRouter();
+			const untilMs = router.recordFailure(primary, { cause: "refusal", walkOnly: true });
+			const primaryCooldown = () =>
+				recovery.routeCandidates(primary).map(candidate => router.cooldownOf(candidate)?.untilMs)[0];
+			expect(primaryCooldown()).toBeUndefined();
+			const signal = state === "cancelled" ? AbortSignal.abort() : undefined;
+			await recovery.onRouteInstalled(primary, fallback, primary, () => true, undefined, signal);
+			expect(primaryCooldown()).toBe(untilMs);
+		},
+	);
+
 	it("treats a failed turn with partial non-whitespace text as NOT retriable", () => {
 		const recovery = new TurnRecovery(createHost(model, modelRegistry));
 		const message = makeMessage([{ type: "text", text: "Here is the first part of my answer" }], model);

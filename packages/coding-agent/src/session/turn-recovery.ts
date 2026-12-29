@@ -1475,27 +1475,39 @@ export class TurnRecovery {
 		);
 	}
 
-	/** Removes a persisted failed assistant turn after its persistence slot settles ({@link discardAssistantTurn}). */
-	async dropPersistedAssistantTurn(message: AssistantMessage): Promise<void> {
-		await this.#host.waitForSessionMessagePersistence(message);
-		// The turn's entry is found on the whole stored branch: the entries before the newest compaction's cut are
-		// read first.
-		if (this.#host.sessionManager.isHistoryLoaded?.() === false) await this.#host.sessionManager.loadHistory();
-		this.discardAssistantTurn(message);
+	async #prepareFailedTurnDrop(message: AssistantMessage, owner?: PostTurnCompactionOwner): Promise<boolean> {
+		const signal = owner?.signal;
+		try {
+			await untilAborted(signal, () => this.#host.waitForSessionMessagePersistence(message));
+			if (owner?.isCurrent() === false) return false;
+			if (this.#host.sessionManager.isHistoryLoaded?.() === false) {
+				await untilAborted(signal, () => this.#host.sessionManager.loadHistory());
+			}
+			return !signal?.aborted && owner?.isCurrent() !== false;
+		} catch (error) {
+			if (signal?.aborted && error instanceof AbortError) return false;
+			throw error;
+		}
 	}
 
-	/**
-	 * {@link dropPersistedAssistantTurn}, with the move past the turn persisted at once: a branch marker
-	 * (`discardEntryDurably`) moves the leaf on disk, so the turn cannot resurface on reload or after a process kill
-	 * when this path appends no successor, and the rows kept after the turn follow the marker.
-	 */
-	async dropPersistedAssistantTurnDurably(message: AssistantMessage): Promise<void> {
-		await this.#host.waitForSessionMessagePersistence(message);
-		// The turn's entry is found on the whole stored branch: the entries before the newest compaction's cut are
-		// read first.
-		if (this.#host.sessionManager.isHistoryLoaded?.() === false) await this.#host.sessionManager.loadHistory();
+	/** Removes a persisted failed assistant turn after its persistence slot settles ({@link discardAssistantTurn}). */
+	async dropPersistedAssistantTurn(message: AssistantMessage, owner?: PostTurnCompactionOwner): Promise<void> {
+		if ((await this.#prepareFailedTurnDrop(message, owner)) && owner?.isCurrent() !== false) {
+			this.discardAssistantTurn(message);
+		}
+	}
+
+	/** Record a branch marker so the removed turn stays removed across reload. */
+	async dropPersistedAssistantTurnDurably(message: AssistantMessage, owner?: PostTurnCompactionOwner): Promise<void> {
+		if (!(await this.#prepareFailedTurnDrop(message, owner)) || owner?.isCurrent() === false) return;
 		const dropped = this.#takeOutAssistantTurn(message);
-		if (dropped) await this.#host.sessionManager.discardEntryDurably(dropped.entryId, dropped.kept);
+		if (!dropped) return;
+		await untilAborted(
+			owner?.signal,
+			this.#host.sessionManager.discardEntryDurably(dropped.entryId, dropped.kept),
+		).catch(error => {
+			if (!owner?.signal.aborted || !(error instanceof AbortError)) throw error;
+		});
 	}
 
 	/**
@@ -3291,11 +3303,14 @@ export class TurnRecovery {
 		requested: Model | undefined,
 		surfaceKept: () => boolean,
 		passedOver?: string,
+		signal?: AbortSignal,
 	): Promise<void> {
 		this.#usageLimitFailedCredentialIds.clear();
 		this.#runFallback = undefined;
 		try {
-			await this.#announceRouteInstalled(from, to, requested, passedOver);
+			await this.#announceRouteInstalled(from, to, requested, passedOver, signal);
+		} catch (error) {
+			if (!signal?.aborted || !(error instanceof AbortError)) throw error;
 		} finally {
 			const credit = this.#activeFallbackCreditRedemption;
 			if (credit && (credit.targetSelector !== `${to.provider}/${to.id}` || !surfaceKept())) {
@@ -3309,6 +3324,7 @@ export class TurnRecovery {
 		to: Model,
 		requested: Model | undefined,
 		passedOver: string | undefined,
+		signal?: AbortSignal,
 	): Promise<void> {
 		const fromSelector = formatRetryFallbackSelector(from, this.#host.thinkingLevel());
 		const toRoute = formatModelStringWithRouting(to);
@@ -3323,15 +3339,18 @@ export class TurnRecovery {
 		this.#markFallbackRouted();
 		const reason = this.#lastFailureReason ?? passedOver;
 		this.#lastFailureReason = undefined;
-		this.#routedFallback = { role: this.resolveRetryFallbackRole(fromSelector, from) ?? "fallback", served: false };
+		const role = this.resolveRetryFallbackRole(fromSelector, from) ?? "fallback";
+		this.#routedFallback = { role, served: false };
 		this.#noteServingChange(fromSelector, from, reason);
-		await this.#host.emitSessionEvent({
-			type: "retry_fallback_applied",
-			from: fromSelector,
-			to: toRoute,
-			role: this.#routedFallback.role,
-			reason,
-		});
+		await untilAborted(signal, () =>
+			this.#host.emitSessionEvent({
+				type: "retry_fallback_applied",
+				from: fromSelector,
+				to: toRoute,
+				role,
+				reason,
+			}),
+		);
 	}
 
 	/**

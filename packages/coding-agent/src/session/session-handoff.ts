@@ -4,7 +4,8 @@ import * as path from "node:path";
 import { type Agent, type AgentMessage, resolveTelemetry, type StreamFn } from "@oh-my-pi/pi-agent-core";
 import { generateHandoffFromContext, renderHandoffPrompt } from "@oh-my-pi/pi-agent-core/compaction";
 import type { Message, Model, ServiceTier, SimpleStreamOptions } from "@oh-my-pi/pi-ai";
-import { logger, Snowflake, untilAborted } from "@oh-my-pi/pi-utils";
+import { logger, Snowflake } from "@oh-my-pi/pi-utils";
+import { untilAborted } from "@oh-my-pi/pi-utils/abortable";
 import type { ModelRegistry } from "../config/model-registry";
 import type { Settings } from "../config/settings";
 import { obfuscateProviderContext } from "../secrets/message-transform";
@@ -12,11 +13,28 @@ import type { SecretObfuscator } from "../secrets/obfuscator";
 import type { HandoffResult, SessionHandoffOptions } from "./agent-session-types";
 import type { SessionManager } from "./session-manager";
 
-import { cfgCompactionHandoffSaveToDisk } from "./context-settings";
-
 function createHandoffFileName(date = new Date()): string {
 	const fileTimestamp = date.toISOString().replace(/[:.]/g, "-");
-	return `handoff-${fileTimestamp}.md`;
+	return `handoff-${fileTimestamp}-${crypto.randomUUID()}.md`;
+}
+
+/** Save an auto-handoff document after its compaction entry has been published. */
+export async function saveHandoffDocument(document: string, artifactsDir: string | null): Promise<string | undefined> {
+	if (!artifactsDir) {
+		logger.debug("Skipping handoff document save because session is not persisted");
+		return undefined;
+	}
+	const handoffFilePath = path.join(artifactsDir, createHandoffFileName());
+	try {
+		await Bun.write(handoffFilePath, `${document}\n`);
+		return handoffFilePath;
+	} catch (error) {
+		logger.warn("Failed to save handoff document to disk", {
+			path: handoffFilePath,
+			error: error instanceof Error ? error.message : String(error),
+		});
+		return undefined;
+	}
 }
 
 function throwIfHandoffAborted(signal: AbortSignal): void {
@@ -57,25 +75,90 @@ export interface SessionHandoffHost {
 	missingInstructionSectionNotices(messages: readonly AgentMessage[]): AgentMessage[];
 }
 
+/**
+ * One manual handoff pass, registered from its call on ({@link SessionHandoff.beginPass}). The registry is private
+ * to handoff cancellation: {@link SessionHandoff.abortHandoff} reaches every registered pass by identity, and each
+ * pass removes only its own registration.
+ */
+export interface HandoffPass {
+	/** Aborted when this pass is cancelled; the generation takes it as a source signal. */
+	readonly signal: AbortSignal;
+	/** Whether this pass appended its compaction entry. After that, a cancellation no longer changes its outcome. */
+	readonly committed: boolean;
+	/** Throws the error a cancellation of this pass reports, unless it has already committed. */
+	throwIfAborted(): void;
+	/** Record that the entry is appended. Called from the append itself, before any post-commit hook runs. */
+	markCommitted(): void;
+	/** Remove this pass's registration. */
+	end(): void;
+}
+
 /** Generates handoff documents with a cache-friendly oneshot LLM call. */
 export class SessionHandoff {
+	/** The running generation's controller. */
 	#handoffAbortController: AbortController | undefined;
+	/**
+	 * Separate from the generation controller. A second call registers before maintenance can refuse it,
+	 * so ending that pass must leave the handoff that holds the claim reachable by Esc.
+	 */
+	readonly #passes = new Set<AbortController>();
 	readonly #host: SessionHandoffHost;
 
 	constructor(host: SessionHandoffHost) {
 		this.#host = host;
 	}
 	/**
-	 * Cancel in-progress handoff generation, preserving a harness-provided reason.
+	 * Cancel in-progress handoff generation and every registered pass, preserving a harness-provided reason.
 	 */
 	abortHandoff(reason?: Error): void {
+		for (const controller of this.#passes) controller.abort(reason);
 		this.#handoffAbortController?.abort(reason);
 	}
 
 	/**
-	 * Check if handoff generation is in progress.
+	 * Register a manual handoff pass before it applies a stored prompt and reads the history: until
+	 * {@link HandoffPass.end}, {@link hasActivePass} reports it and {@link abortHandoff} cancels it, as during its
+	 * generation.
+	 *
+	 * @param source A signal the caller already has; its abort cancels this pass too, with the caller's reason.
 	 */
-	get isGeneratingHandoff(): boolean {
+	beginPass(source?: AbortSignal): HandoffPass {
+		const controller = new AbortController();
+		this.#passes.add(controller);
+		const onSourceAbort = () => controller.abort(source?.reason);
+		if (source) {
+			if (source.aborted) onSourceAbort();
+			else source.addEventListener("abort", onSourceAbort, { once: true });
+		}
+		let committed = false;
+		return {
+			signal: controller.signal,
+			get committed() {
+				return committed;
+			},
+			throwIfAborted: () => {
+				if (!committed) throwIfHandoffAborted(controller.signal);
+			},
+			markCommitted: () => {
+				committed = true;
+			},
+			end: () => {
+				source?.removeEventListener("abort", onSourceAbort);
+				this.#passes.delete(controller);
+			},
+		};
+	}
+
+	/**
+	 * Check if a handoff pass is registered, or a generation is running. The question "can Esc still cancel a
+	 * handoff, is one already in progress, could it still write the transcript, what can the view cancel".
+	 */
+	get hasActivePass(): boolean {
+		return this.#passes.size > 0 || this.#handoffAbortController !== undefined;
+	}
+
+	/** Whether a document is generating. A pass can register for cancellation before it claims history. */
+	get isGeneratingDocument(): boolean {
 		return this.#handoffAbortController !== undefined;
 	}
 
@@ -95,7 +178,9 @@ export class SessionHandoff {
 	async generateDocument(
 		customInstructions?: string,
 		options?: SessionHandoffOptions,
-	): Promise<HandoffResult | undefined> {
+	): Promise<Pick<HandoffResult, "document"> | undefined> {
+		// A source signal already aborted (a cancelled speculation's) ends the call before it touches any state.
+		if (options?.signal) throwIfHandoffAborted(options.signal);
 		this.#host.setSkipPostTurnMaintenance(undefined);
 
 		this.#handoffAbortController = new AbortController();
@@ -122,8 +207,11 @@ export class SessionHandoff {
 			}
 			// The handoff starts from the requested model, as the next run does, and is built for the route chosen
 			// for it before anything is built.
-			const model = await this.#host.chooseSideRoute(handoffSignal);
-			const apiKey = await this.#host.modelRegistry.getApiKey(model, this.#host.sessionId());
+			const model = await untilAborted(handoffSignal, () => this.#host.chooseSideRoute(handoffSignal));
+			const apiKey = await untilAborted(handoffSignal, () =>
+				this.#host.modelRegistry.getApiKey(model, this.#host.sessionId(), { signal: handoffSignal }),
+			);
+			throwIfHandoffAborted(handoffSignal);
 			if (!apiKey) {
 				throw new Error(`No API key for ${model.provider}`);
 			}
@@ -181,17 +269,17 @@ export class SessionHandoff {
 				},
 				model.provider,
 			);
-			const rawHandoffText = await generateHandoffFromContext(
-				obfuscateProviderContext(this.#host.obfuscator(), handoffContext),
-				model,
-				{
+			const rawHandoffText = await untilAborted(handoffSignal, () =>
+				generateHandoffFromContext(obfuscateProviderContext(this.#host.obfuscator(), handoffContext), model, {
 					streamOptions: handoffStreamOptions,
 					completeImpl: async (requestModel, requestContext, requestOptions) => {
+						throwIfHandoffAborted(handoffSignal);
 						const stream = await this.#host.sideStreamFn(requestModel, requestContext, requestOptions);
+						throwIfHandoffAborted(handoffSignal);
 						return stream.result();
 					},
 					telemetry: resolveTelemetry(this.#host.agent.telemetry, this.#host.sessionId()),
-				},
+				}),
 			);
 			const handoffText = this.#host.deobfuscateFromProvider(rawHandoffText);
 
@@ -214,28 +302,10 @@ export class SessionHandoff {
 				throw new Error("Handoff generation produced no content");
 			}
 
-			let savedPath: string | undefined;
-			if (options?.autoTriggered && cfgCompactionHandoffSaveToDisk.get(this.#host.settings)) {
-				const artifactsDir = this.#host.sessionManager.getArtifactsDir();
-				if (artifactsDir) {
-					const handoffFilePath = path.join(artifactsDir, createHandoffFileName());
-					try {
-						await untilAborted(handoffSignal, () => Bun.write(handoffFilePath, `${handoffText}\n`));
-						savedPath = handoffFilePath;
-					} catch (error) {
-						throwIfHandoffAborted(handoffSignal);
-						logger.warn("Failed to save handoff document to disk", {
-							path: handoffFilePath,
-							error: error instanceof Error ? error.message : String(error),
-						});
-					}
-				} else {
-					logger.debug("Skipping handoff document save because session is not persisted");
-				}
-			}
-
+			// The optional Markdown save moved after publication (see SessionMaintenance); what stays here is
+			// the cancellation check the automatic settlement needs before the document is handed back.
 			throwIfHandoffAborted(handoffSignal);
-			return { document: handoffText, savedPath };
+			return { document: handoffText };
 		} catch (error) {
 			// Only a genuine cancellation (user Esc or an unreasoned source-signal
 			// abort) maps to "Handoff cancelled". A harness-provided abort reason and

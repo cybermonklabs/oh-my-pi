@@ -59,6 +59,21 @@ export function sessionStagingPath(target: string): string {
 	return path.join(path.dirname(target), `.${path.basename(target)}.${Snowflake.next()}.tmp`);
 }
 
+export const SESSION_WAIT_SAYS_AFTER_MS = 5_000;
+
+const waitSaysAfterMsFromEnv = Number(process.env.OMP_SESSION_WAIT_SAYS_MS);
+let waitSaysAfterMs = waitSaysAfterMsFromEnv > 0 ? waitSaysAfterMsFromEnv : SESSION_WAIT_SAYS_AFTER_MS;
+
+/** Set how long a store wait runs before the store says it ({@link SESSION_WAIT_SAYS_AFTER_MS}); `undefined` restores the default. */
+export function setSessionWaitSaysAfterMs(ms: number | undefined): void {
+	waitSaysAfterMs = ms ?? SESSION_WAIT_SAYS_AFTER_MS;
+}
+
+/** The interval {@link setSessionWaitSaysAfterMs} set, read again at the start of each wait, so a change takes effect at the next one. */
+export function sessionWaitSaysAfterMs(): number {
+	return waitSaysAfterMs;
+}
+
 /**
  * The file a rewrite must land in: the referent when `fpath` is a symlink.
  *
@@ -950,6 +965,8 @@ export interface SessionStorage {
 	 * calls `options.onLost` when it learns it, or when a held claim is lost.
 	 */
 	claimSession?(sessionId: string, sessionPath: string, options?: SessionClaimOptions): (() => void) | null;
+	/** Paths with queued writes, when the backend tracks them. */
+	pendingWritePaths?(): readonly string[];
 	/**
 	 * {@link claimSession} for a session being opened, which answers only once
 	 * the claim is known held or refused: `null` when another process holds

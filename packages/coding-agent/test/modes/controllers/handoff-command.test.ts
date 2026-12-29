@@ -363,4 +363,46 @@ describe("/handoff command", () => {
 			"Wait for context compaction to finish or cancel it before handing off.",
 		);
 	});
+
+	it("counts the messages inside the cancellable call, not before it", async () => {
+		// The command used to read the session's older entries itself, before `session.handoff()`: Esc reached
+		// nothing during that read, and a cancellation could not stop it. The handoff takes the same count inside
+		// the call this loader cancels, so the command reads no history of its own and reports the refusal of an
+		// empty session as the warning it has always been.
+		const isHistoryLoaded = vi.fn(() => false);
+		const loadHistory = vi.fn(async () => {});
+		const showWarning = vi.fn();
+		const showError = vi.fn();
+		const statusContainer = createContainer();
+		const handoff = vi.fn(async () => {
+			throw new Error("Nothing to hand off (no messages yet)");
+		});
+		const ctx = {
+			sessionManager: {
+				getEntries: () => [{ type: "message" }, { type: "message" }],
+				isHistoryLoaded,
+				loadHistory,
+			},
+			session: { isStreaming: false, isCompacting: false, handoff, abortHandoff: vi.fn() },
+			loadingAnimation: undefined,
+			statusContainer,
+			keybindings,
+			chatContainer: createContainer(),
+			ui: { requestRender: vi.fn(), requestComponentRender: vi.fn() },
+			editor: { onEscape: vi.fn() },
+			showWarning,
+			showError,
+			showStatus: vi.fn(),
+			flushCompactionQueue: vi.fn(async () => undefined),
+		} as unknown as InteractiveModeContext;
+		const controller = new CommandController(ctx);
+
+		await controller.handleHandoffCommand();
+
+		expect(handoff).toHaveBeenCalledTimes(1);
+		expect(loadHistory).not.toHaveBeenCalled();
+		expect(isHistoryLoaded).not.toHaveBeenCalled();
+		expect(showWarning).toHaveBeenCalledWith("Nothing to hand off (no messages yet)");
+		expect(showError).not.toHaveBeenCalled();
+	});
 });
