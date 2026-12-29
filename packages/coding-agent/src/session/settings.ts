@@ -847,19 +847,6 @@ export const cfgRetryRateLimitFallbackMaxContextTokens = register({
 	},
 });
 
-export const cfgRetryRateLimitReturnHoldMs = register({
-	id: "retry.rateLimitReturnHoldMs",
-	type: "number",
-	default: 0,
-	ui: {
-		tab: "model",
-		group: "Retry & Fallback",
-		label: "Rate Limit Return Hold",
-		description:
-			"After a rate limit moves the session down retry.fallbackChains, keep it there for this many ms before it goes back. The hold doubles, up to ten times this value, each time the model is rate limited again before it has served ten turns. A model in its hold still serves when no other model of the chain can. 0 (the default) goes back as soon as the wait the provider stated is over: each return writes the whole context to that model's prompt cache.",
-	},
-});
-
 export const cfgRetryUsageAwareFallback = register({
 	id: "retry.usageAwareFallback",
 	type: "boolean",
@@ -983,7 +970,6 @@ export const cfgRetry = combine({
 	fallbackOn: cfgRetryFallbackOn,
 	rateLimitWalksChain: cfgRetryRateLimitWalksChain,
 	rateLimitFallbackMaxContextTokens: cfgRetryRateLimitFallbackMaxContextTokens,
-	rateLimitReturnHoldMs: cfgRetryRateLimitReturnHoldMs,
 	usageAwareFallback: cfgRetryUsageAwareFallback,
 	usageReservePct: cfgRetryUsageReservePct,
 	usageReservePolicy: cfgRetryUsageReservePolicy,
