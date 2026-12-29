@@ -46,6 +46,7 @@ const DEFAULT_MAX_FRAME_BYTES: u32 = 64 * 1024 * 1024;
 const DEFAULT_CONNECT_TIMEOUT_MS: u32 = 3000;
 
 /// Transport failure carrying an errno-style code.
+#[derive(Debug)]
 pub struct IpcError {
 	code:    &'static str,
 	message: String,
