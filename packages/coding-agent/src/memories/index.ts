@@ -1,5 +1,5 @@
 import type { Database } from "bun:sqlite";
-import type * as fsNode from "node:fs";
+import * as fsNode from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
@@ -14,8 +14,11 @@ import {
 } from "@oh-my-pi/pi-ai";
 import { clampThinkingLevelForModel } from "@oh-my-pi/pi-catalog/model-thinking";
 import {
+	acquireFileLock,
 	getAgentDbPath,
 	getMemoriesDir,
+	hasFsCode,
+	isEexist,
 	isEnoent,
 	logger,
 	parseJsonlLenient,
@@ -405,13 +408,21 @@ export async function buildMemoryToolDeveloperInstructions(
  * Clear the persisted memory state and generated artifacts of one project.
  */
 export async function clearMemoryData(agentDir: string, cwd: string): Promise<void> {
-	const db = openMemoryDb(getAgentDbPath(agentDir));
+	const memoryRoot = getMemoryRoot(agentDir, cwd);
+	await fs.mkdir(path.dirname(memoryRoot), { recursive: true });
+	// A clear waits for any metadata operation in progress. The OS releases the lock if its holder exits.
+	const lock = await acquireFileLock(memoryRoot, { retries: Infinity });
 	try {
-		clearMemoryDataInDb(db, cwd);
+		const db = openMemoryDb(getAgentDbPath(agentDir));
+		try {
+			clearMemoryDataInDb(db, cwd);
+		} finally {
+			closeMemoryDb(db);
+		}
+		await fs.rm(memoryRoot, { recursive: true, force: true });
 	} finally {
-		closeMemoryDb(db);
+		lock.release();
 	}
-	await fs.rm(getMemoryRoot(agentDir, cwd), { recursive: true, force: true });
 }
 
 /**
@@ -621,13 +632,32 @@ async function runPhase2(options: MemoryStartupOptions): Promise<void> {
 		if (claimResult.kind !== "claimed") return;
 
 		const claim = claimResult.claim;
+		const renewLease = () =>
+			heartbeatGlobalJob(db, {
+				ownershipToken: claim.ownershipToken,
+				leaseSeconds: config.phase2LeaseSeconds,
+				nowSec: unixNow(),
+				cwd,
+			});
+		const checkClaim = db.transaction(() => isMemoryStartupActive(options) && renewLease()).immediate;
+		// The sidecar lock lives beside the project root and needs a parent on first startup.
+		await fs.mkdir(path.dirname(memoryRoot), { recursive: true });
+		const withPhase2Claim: WithPhase2Claim = async change => {
+			if (!isMemoryStartupActive(options)) return;
+			const lock = await acquireFileLock(memoryRoot, { retries: Infinity, signal: options.signal });
+			try {
+				if (checkClaim()) return { value: await change() };
+			} finally {
+				lock.release();
+			}
+		};
 		const outputs = listStage1OutputsForGlobal(db, config.maxRawMemoriesForGlobal, cwd);
 		const newWatermark = computeCompletionWatermark(claim.inputWatermark, outputs);
 
-		await syncPhase2Artifacts(memoryRoot, outputs);
+		if (!(await syncPhase2Artifacts(memoryRoot, outputs, withPhase2Claim, checkClaim))) return;
 		if (!isMemoryStartupActive(options)) return;
 		if (outputs.length === 0) {
-			await cleanupConsolidatedArtifacts(memoryRoot);
+			if (!(await cleanupConsolidatedArtifacts(memoryRoot, withPhase2Claim))) return;
 			if (!isMemoryStartupActive(options)) return;
 			const marked = markGlobalPhase2Succeeded(db, {
 				ownershipToken: claim.ownershipToken,
@@ -676,13 +706,7 @@ async function runPhase2(options: MemoryStartupOptions): Promise<void> {
 				clearInterval(heartbeat);
 				return;
 			}
-			const ok = heartbeatGlobalJob(db, {
-				ownershipToken: claim.ownershipToken,
-				leaseSeconds: config.phase2LeaseSeconds,
-				nowSec: unixNow(),
-				cwd,
-			});
-			if (!ok) {
+			if (!renewLease()) {
 				heartbeatLostOwnership = true;
 				clearInterval(heartbeat);
 			}
@@ -703,7 +727,7 @@ async function runPhase2(options: MemoryStartupOptions): Promise<void> {
 				metadata: session.agent?.metadataForProvider(phase2Model.provider),
 			});
 			if (!isMemoryStartupActive(options)) return;
-			await applyConsolidation(memoryRoot, consolidated);
+			if (!(await applyConsolidation(memoryRoot, consolidated, withPhase2Claim, checkClaim))) return;
 			if (!isMemoryStartupActive(options)) return;
 			if (heartbeatLostOwnership) {
 				throw new Error("Phase2 lease ownership lost before completion");
@@ -1067,9 +1091,56 @@ async function runStage1Job(options: {
 	}
 }
 
-async function syncPhase2Artifacts(memoryRoot: string, outputs: Stage1OutputRow[]): Promise<void> {
+type WithPhase2Claim = <T>(change: () => Promise<T>) => Promise<{ value: T } | undefined>;
+
+async function removeEmptyDirectory(directory: string): Promise<void> {
+	try {
+		await fs.rmdir(directory);
+	} catch (error) {
+		if (!hasFsCode(error, "ENOTEMPTY") && !isEexist(error) && !isEnoent(error)) throw error;
+	}
+}
+
+async function writePhase2Artifact(
+	filePath: string,
+	content: string,
+	withPhase2Claim: WithPhase2Claim,
+	checkClaim: () => boolean,
+): Promise<boolean> {
+	if (!(await withPhase2Claim(() => fs.mkdir(path.dirname(filePath), { recursive: true })))) return false;
+	const { O_WRONLY, O_CREAT, O_NONBLOCK } = fsNode.constants;
+	const opened = await withPhase2Claim(() => fs.open(filePath, O_WRONLY | O_CREAT | O_NONBLOCK, 0o664));
+	if (!opened) return false;
+
+	const file = opened.value;
+	try {
+		if (!checkClaim()) return false;
+		// The descriptor remains valid if a clear unlinks the destination during the write.
+		const bytes = Buffer.from(content);
+		await file.writeFile(bytes);
+		if ((await file.stat()).isFile()) await file.truncate(bytes.length);
+	} finally {
+		await file.close();
+	}
+	return checkClaim();
+}
+
+async function removePhase2Artifact(
+	filePath: string,
+	withPhase2Claim: WithPhase2Claim,
+	recursive = false,
+): Promise<boolean> {
+	return Boolean(await withPhase2Claim(() => fs.rm(filePath, { recursive, force: true })));
+}
+
+async function syncPhase2Artifacts(
+	memoryRoot: string,
+	outputs: Stage1OutputRow[],
+	withPhase2Claim: WithPhase2Claim,
+	checkClaim: () => boolean,
+): Promise<boolean> {
 	const summariesDir = path.join(memoryRoot, "rollout_summaries");
-	await fs.mkdir(summariesDir, { recursive: true });
+	if (!(await withPhase2Claim(() => fs.mkdir(summariesDir, { recursive: true })))) return false;
 
 	const keepFiles = new Set<string>();
 	for (const row of outputs) {
@@ -1079,24 +1150,32 @@ async function syncPhase2Artifacts(memoryRoot: string, outputs: Stage1OutputRow[
 		const body = [`thread_id: ${row.threadId}`, `updated_at: ${row.sourceUpdatedAt}`, "", row.rolloutSummary].join(
 			"\n",
 		);
-		await Bun.write(path.join(summariesDir, filename), `${body.trim()}\n`);
+		if (
+			!(await writePhase2Artifact(
+				path.join(summariesDir, filename),
+				`${body.trim()}\n`,
+				withPhase2Claim,
+				checkClaim,
+			))
+		)
+			return false;
 	}
 
 	const currentFiles = await fs.readdir(summariesDir).catch(() => [] as string[]);
 	for (const file of currentFiles) {
 		if (!file.endsWith(".md")) continue;
 		if (keepFiles.has(file)) continue;
-		await fs.rm(path.join(summariesDir, file), { force: true });
+		if (!(await removePhase2Artifact(path.join(summariesDir, file), withPhase2Claim))) return false;
 	}
 
 	const rawBody = buildRawMemoriesMarkdown(outputs);
-	await Bun.write(path.join(memoryRoot, "raw_memories.md"), rawBody);
+	return writePhase2Artifact(path.join(memoryRoot, "raw_memories.md"), rawBody, withPhase2Claim, checkClaim);
 }
 
-async function cleanupConsolidatedArtifacts(memoryRoot: string): Promise<void> {
-	await fs.rm(path.join(memoryRoot, "MEMORY.md"), { force: true });
-	await fs.rm(path.join(memoryRoot, "memory_summary.md"), { force: true });
-	await fs.rm(path.join(memoryRoot, "skills"), { recursive: true, force: true });
+async function cleanupConsolidatedArtifacts(memoryRoot: string, withPhase2Claim: WithPhase2Claim): Promise<boolean> {
+	if (!(await removePhase2Artifact(path.join(memoryRoot, "MEMORY.md"), withPhase2Claim))) return false;
+	if (!(await removePhase2Artifact(path.join(memoryRoot, "memory_summary.md"), withPhase2Claim))) return false;
+	return removePhase2Artifact(path.join(memoryRoot, "skills"), withPhase2Claim, true);
 }
 
 /** Phase 2 prompt budget for raw memories: ~20k tokens at ~4 chars/token. */
@@ -1226,16 +1305,28 @@ async function applyConsolidation(
 			examples: ConsolidationSkillFileSchema[];
 		}>;
 	},
-): Promise<void> {
-	await Bun.write(path.join(memoryRoot, "MEMORY.md"), `${consolidated.memoryMd.trim()}\n`);
-	await Bun.write(path.join(memoryRoot, "memory_summary.md"), `${consolidated.memorySummary.trim()}\n`);
+	withPhase2Claim: WithPhase2Claim,
+	checkClaim: () => boolean,
+): Promise<boolean> {
+	const memoryMd = `${consolidated.memoryMd.trim()}\n`;
+	const memorySummary = `${consolidated.memorySummary.trim()}\n`;
+	if (!(await writePhase2Artifact(path.join(memoryRoot, "MEMORY.md"), memoryMd, withPhase2Claim, checkClaim)))
+		return false;
+	if (
+		!(await writePhase2Artifact(
+			path.join(memoryRoot, "memory_summary.md"),
+			memorySummary,
+			withPhase2Claim,
+			checkClaim,
+		))
+	)
+		return false;
 	const skillsDir = path.join(memoryRoot, "skills");
-	await fs.mkdir(skillsDir, { recursive: true });
+	if (!(await withPhase2Claim(() => fs.mkdir(skillsDir, { recursive: true })))) return false;
 	const keep = new Set<string>();
 	for (const skill of consolidated.skills) {
 		const dir = path.join(skillsDir, skill.name);
 		keep.add(skill.name);
-		await fs.mkdir(dir, { recursive: true });
 		const files = new Map<string, string>();
 		files.set("SKILL.md", `${skill.content.trim()}\n`);
 		for (const item of skill.scripts) {
@@ -1249,23 +1340,33 @@ async function applyConsolidation(
 		}
 
 		for (const [relativePath, content] of [...files.entries()].sort(([a], [b]) => a.localeCompare(b))) {
-			await Bun.write(path.join(dir, ...relativePath.split("/")), content);
+			if (
+				!(await writePhase2Artifact(
+					path.join(dir, ...relativePath.split("/")),
+					content,
+					withPhase2Claim,
+					checkClaim,
+				))
+			)
+				return false;
 		}
 
 		const keepFiles = new Set(files.keys());
 		const existingFiles = await listRelativeFiles(dir);
 		for (const relativePath of existingFiles) {
 			if (keepFiles.has(relativePath)) continue;
-			await fs.rm(path.join(dir, ...relativePath.split("/")), { force: true });
+			if (!(await removePhase2Artifact(path.join(dir, ...relativePath.split("/")), withPhase2Claim))) return false;
 		}
-		await pruneEmptyDirectories(dir);
+		if (!(await pruneEmptyDirectories(dir, withPhase2Claim))) return false;
 	}
 	const dirs = await fs.readdir(skillsDir, { withFileTypes: true }).catch(() => []);
 	for (const dirent of dirs) {
 		if (!dirent.isDirectory()) continue;
 		if (keep.has(dirent.name)) continue;
-		await fs.rm(path.join(skillsDir, dirent.name), { recursive: true, force: true });
+		const staleDir = path.join(skillsDir, dirent.name);
+		if (!(await removePhase2Artifact(staleDir, withPhase2Claim, true))) return false;
 	}
+	return true;
 }
 
 async function listRelativeFiles(rootDir: string, prefix = ""): Promise<string[]> {
@@ -1282,17 +1383,15 @@ async function listRelativeFiles(rootDir: string, prefix = ""): Promise<string[]
 	return files;
 }
 
-async function pruneEmptyDirectories(rootDir: string): Promise<void> {
+async function pruneEmptyDirectories(rootDir: string, withPhase2Claim: WithPhase2Claim): Promise<boolean> {
 	const entries = await fs.readdir(rootDir, { withFileTypes: true }).catch(() => []);
 	for (const entry of entries) {
 		if (!entry.isDirectory()) continue;
 		const child = path.join(rootDir, entry.name);
-		await pruneEmptyDirectories(child);
-		const childEntries = await fs.readdir(child).catch(() => []);
-		if (childEntries.length === 0) {
-			await fs.rm(child, { recursive: true, force: true });
-		}
+		if (!(await pruneEmptyDirectories(child, withPhase2Claim))) return false;
+		if (!(await withPhase2Claim(() => removeEmptyDirectory(child)))) return false;
 	}
+	return true;
 }
 
 function computeCompletionWatermark(claimedInputWatermark: number, outputs: Stage1OutputRow[]): number {
