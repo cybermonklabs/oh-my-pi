@@ -1992,8 +1992,11 @@ export class SessionMaintenance {
 			try {
 				await this.#host.applyPendingPrompt("stored prompt compact");
 				throwIfCompactionCancelled(compactionAbortController.signal);
-				if (!this.#host.sessionManager.isHistoryLoaded()) await this.#host.sessionManager.loadHistory();
-				throwIfCompactionCancelled(compactionAbortController.signal);
+				try {
+					if (!this.#host.sessionManager.isHistoryLoaded()) await this.#host.sessionManager.loadHistory();
+				} finally {
+					throwIfCompactionCancelled(compactionAbortController.signal);
+				}
 				if (background) {
 					// A background pass leaves the session's prompts and auto compaction running: either can have
 					// started another compaction or a session change while the reads above waited.

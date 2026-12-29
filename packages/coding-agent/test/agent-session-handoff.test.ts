@@ -432,6 +432,38 @@ describe("AgentSession handoff", () => {
 		expect(generateHandoffSpy).toHaveBeenCalledTimes(1);
 	});
 
+	it.each([
+		{ read: "succeeds after Esc", cancel: true, fail: false, message: "Compaction cancelled" },
+		{ read: "fails after Esc", cancel: true, fail: true, message: "Compaction cancelled" },
+		{ read: "fails without Esc", cancel: false, fail: true, message: "history read failed" },
+	])("reports $message when the handoff history read $read", async ({ cancel, fail, message }) => {
+		const generate = mockHandoff();
+		const reading = Promise.withResolvers<void>();
+		const readGate = Promise.withResolvers<void>();
+		const readError = new Error("history read failed");
+		const onError = vi.fn();
+		vi.spyOn(sessionManager, "isHistoryLoaded").mockReturnValue(false);
+		vi.spyOn(sessionManager, "loadHistory").mockImplementation(() => {
+			reading.resolve();
+			return readGate.promise;
+		});
+
+		const handoff = rejectionOf(session.compact(undefined, { mode: "handoff", onError }));
+		await reading.promise;
+		if (cancel) session.abortCompaction();
+		if (fail) readGate.reject(readError);
+		else readGate.resolve();
+
+		const error = await handoff;
+		expect(error).toMatchObject({ message });
+		if (!cancel) expect(error).toBe(readError);
+		expect(onError).toHaveBeenCalledTimes(1);
+		expect(onError.mock.calls[0]?.[0]).toBe(error);
+		expect(generate).not.toHaveBeenCalled();
+		expect(hasCompaction()).toBe(false);
+		expect(session.isBackgroundCompacting).toBe(false);
+	});
+
 	it("applies the handoff before the next tool-loop request without losing its result or queued input", async () => {
 		cfgCompactionEnabled.set(session.settings, false);
 		const toolStarted = Promise.withResolvers<void>();
