@@ -379,12 +379,17 @@ export interface AgentRegistryApi {
 	staleAcceptedRuns(): AgentRef[];
 	/** Record a short activity gist for the work-aware roster. */
 	setActivity(id: string, activity: string): void;
-	/** Attach a live session to `id` when it still matches `expected`. */
+	/**
+	 * Attach a live session to `id` when it still matches `expected`. With `requireDetached`, only while the ref holds
+	 * no session: a startup attaching the session it built must not replace the one another startup that reused the
+	 * same parked ref attached first.
+	 */
 	attachSession(
 		id: string,
 		session: AgentSessionHandle,
 		sessionFile?: string | null,
 		expected?: AgentRefExpectation,
+		requireDetached?: boolean,
 	): boolean;
 	/** Detach the live session of `id` when it still matches `expected`. */
 	detachSession(id: string, expected?: AgentRefExpectation): boolean;
@@ -726,12 +731,14 @@ export class AgentRegistry implements AgentRegistryApi {
 		session: AgentSessionHandle,
 		sessionFile?: string | null,
 		expected?: AgentRefExpectation,
+		requireDetached?: boolean,
 	): boolean {
 		const ref = this.#refs.get(id);
 		// Never attach a late-created session to a hard-killed tombstone. This
 		// closes the race between a parked reviver claiming the ref and finishing
 		// createAgentSession after an explicit kill.
 		if (!ref || ref.status === "aborted" || !this.#matchesExpected(ref, expected)) return false;
+		if (requireDetached && ref.session) return false;
 		ref.session = session;
 		recordRefSessionStorage(ref, session.sessionManager?.getStorage?.());
 		if (sessionFile !== undefined) {

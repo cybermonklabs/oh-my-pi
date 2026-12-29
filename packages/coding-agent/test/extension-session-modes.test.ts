@@ -2,6 +2,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, onTes
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async";
+import { getActiveRules, onActiveRulesChange } from "@oh-my-pi/pi-coding-agent/capability/rule";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import * as discovery from "@oh-my-pi/pi-coding-agent/discovery";
@@ -175,24 +176,35 @@ describe("ctx.sessionModes in the interactive TUI", () => {
 	 * A real SDK session over `extension`; `cleanups` receives what releases it, in creation order. The SDK's
 	 * startup writes process-wide state, so a startup whose case has `ended` while its settings loaded stops there,
 	 * and the session takes `Main` only while no other session holds it, so a startup that outlives its file cannot
-	 * replace the next file's `Main`.
+	 * replace the next file's `Main`. A startup that took `Main` and has no session yet gives it up when its case
+	 * ends, so it cannot keep the next file from taking it either. `customToolPath` names one custom tool module.
 	 */
 	async function startSession(
 		cleanups: CaseLifetime["cleanups"],
 		extension: ExtensionFactory,
 		settings: Record<string, unknown> = {},
 		ended = () => false,
+		customToolPath?: string,
 	) {
 		const dir = TempDir.createSync("omp-session-modes-");
 		cleanups.push(() => dir.removeSync());
 		await Settings.init({ inMemory: true, cwd: dir.path() });
 		if (ended()) throw new Error(CASE_ENDED);
+		const sessionManager = SessionManager.create(dir.path(), dir.path());
+		cleanups.push(() => {
+			const agents = AgentRegistry.global();
+			const pending = agents.get(MAIN_AGENT_ID);
+			// Taken by this fixture's startup, which the case can no longer reach to dispose: it fails to attach.
+			if (pending && pending.session === null && pending.sessionFile === sessionManager.getSessionFile()) {
+				agents.unregister(MAIN_AGENT_ID, pending);
+			}
+		});
 		const { session } = await createAgentSession({
 			cwd: dir.path(),
 			agentDir: dir.path(),
 			modelRegistry: registry,
 			model: getBundledModel("openai", "gpt-4o-mini"),
-			sessionManager: SessionManager.create(dir.path(), dir.path()),
+			sessionManager,
 			settings: Settings.isolated({
 				"plan.enabled": true,
 				"goal.enabled": true,
@@ -212,6 +224,7 @@ describe("ctx.sessionModes in the interactive TUI", () => {
 			cacheWarming: false,
 			workspaceTree: { rootPath: dir.path(), rendered: "", truncated: false, totalLines: 0, agentsMdFiles: [] },
 			expectedAgentRef: null,
+			preloadedCustomToolPaths: customToolPath ? [{ path: customToolPath }] : undefined,
 		});
 		cleanups.push(() => session.dispose());
 		const provider = createMockModel({ handler: () => ({ content: ["done"] }) });
@@ -715,7 +728,7 @@ describe("ctx.sessionModes in the interactive TUI", () => {
 		expect(AgentRegistry.global().get(MAIN_AGENT_ID)?.session).toBe(session);
 	});
 
-	it.each(["session start", "cleanup", "settings load", "extension factory"] as const)(
+	it.each(["session start", "cleanup", "settings load", "extension factory", "custom tool factory"] as const)(
 		"leaves the next fixture's real session and globals intact when late %s finishes after global restoration",
 		async boundary => {
 			const entered = Promise.withResolvers<void>();
@@ -737,6 +750,22 @@ describe("ctx.sessionModes in the interactive TUI", () => {
 				} else if (boundary === "extension factory") {
 					// Inside the SDK's startup, before it registers `Main`.
 					startup = createSession(hold);
+				} else if (boundary === "custom tool factory") {
+					// Inside the SDK's startup, after a startup that names its expected ref took `Main`.
+					const key = Symbol.for(`omp.session-modes.held-tool.${crypto.randomUUID()}`);
+					const globals = globalThis as Record<symbol, unknown>;
+					globals[key] = hold;
+					const toolDir = TempDir.createSync("@omp-session-modes-tool-");
+					onTestFinished(() => {
+						delete globals[key];
+						toolDir.removeSync();
+					});
+					const module = toolDir.join("held-tool.ts");
+					await Bun.write(
+						module,
+						`export default async function () {\n\tawait globalThis[Symbol.for(${JSON.stringify(Symbol.keyFor(key))})]();\n\treturn [];\n}\n`,
+					);
+					startup = start((cleanups, ended) => startSession(cleanups, () => {}, {}, ended, module));
 				} else {
 					// Inside Settings.init's project-settings discovery, before the SDK starts.
 					const loadCapability = discovery.loadCapability;
@@ -764,6 +793,9 @@ describe("ctx.sessionModes in the interactive TUI", () => {
 				const next = await createSession(() => {});
 				const nextSettings = Settings.instance;
 				const nextWrite = process.stdout.write;
+				const nextRules = getActiveRules();
+				const ruleChanges: number[] = [];
+				onTestFinished(onActiveRulesChange(() => ruleChanges.push(ruleChanges.length)));
 
 				gate.resolve();
 				await ending;
@@ -772,8 +804,10 @@ describe("ctx.sessionModes in the interactive TUI", () => {
 				expect(process.stdout.write).toBe(nextWrite);
 				expect(AgentRegistry.global().get(MAIN_AGENT_ID)?.session).toBe(next.session);
 				expect(next.session.isDisposed).toBe(false);
-				// skill:// reads the skills the live top-level session published, and the async job pointer names the
-				// first live root: a late startup takes neither from the next fixture's session.
+				// skill:// and rule:// read the snapshots the live top-level session published, and the async job
+				// pointer names the first live root: a late startup takes none of them from the next fixture's session.
+				expect(getActiveRules()).toBe(nextRules);
+				expect(ruleChanges).toEqual([]);
 				expect(getActiveSkills()).toBe(next.session.skills);
 				expect(next.session.asyncJobManager).toBe(AsyncJobManager.instance());
 				await next.session.prompt("use the next fixture's model");

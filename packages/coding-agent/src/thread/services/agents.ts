@@ -406,8 +406,8 @@ export function serveRegistry(bridge: MainSessionBridge): RpcServe<AgentRegistry
 		startRun: (registry, id, expected) => registry.startRun(id, expected),
 		staleAcceptedRuns: registry => registry.staleAcceptedRuns(),
 		setActivity: (registry, id, activity) => registry.setActivity(id, activity),
-		attachSession: (registry, id, session, sessionFile, expected) =>
-			registry.attachSession(id, session, sessionFile, expected),
+		attachSession: (registry, id, session, sessionFile, expected, requireDetached) =>
+			registry.attachSession(id, session, sessionFile, expected, requireDetached),
 		detachSession: (registry, id, expected) => registry.detachSession(id, expected),
 		unregister: (registry, id, expected) => registry.unregister(id, expected),
 		bindLiveName: (registry, name, targetId, sessionFile) => registry.bindLiveName(name, targetId, sessionFile),

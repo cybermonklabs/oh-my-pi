@@ -59,6 +59,11 @@ export interface AgentsProbe {
 	grab(id: string): Promise<number>;
 	/** CAS `setStatus` with the grabbed ref, then with a fresh one. */
 	cas(id: string, status: "idle" | "running"): Promise<{ grabbed: boolean; fresh: boolean; canonical: boolean }>;
+	/**
+	 * Attach the local session of `source` to the ref of `target` through the (remote) registry, expecting the ref it
+	 * holds now, as a startup attaches the session it built; `requireDetached` as the startup passes it.
+	 */
+	attachTo(source: string, target: string, requireDetached?: boolean): Promise<boolean>;
 	/** Read a session homed elsewhere through its peer handle. */
 	peer(id: string): Promise<PeerReport>;
 	/** Subscribe to events and run state of the session of `id` through its peer handle. */
@@ -284,6 +289,12 @@ const probe: AgentsProbe = {
 		const fresh = registry.get(id);
 		const freshOk = fresh ? registry.setStatus(id, status, fresh) : false;
 		return { grabbed: grabbedOk, fresh: freshOk, canonical: fresh === registry.get(id) };
+	},
+	attachTo: async (source, target, requireDetached) => {
+		const registry = AgentRegistry.global();
+		const ref = registry.get(target);
+		if (!ref) throw new Error(`no ref ${target}`);
+		return registry.attachSession(target, local(source), undefined, ref, requireDetached);
 	},
 	peer: async id => {
 		const registry = AgentRegistry.global();
