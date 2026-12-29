@@ -85,10 +85,12 @@ import { type ConnectionPrewarmOptions, prewarmModelConnection } from "@oh-my-pi
 import type { prewarmOpenAICodexResponses } from "@oh-my-pi/pi-ai/providers/openai-codex-responses";
 import { type OpenAICompletionsOptions, streamOpenAICompletions } from "@oh-my-pi/pi-ai/providers/openai-completions";
 import { type OpenAIResponsesOptions, streamOpenAIResponses } from "@oh-my-pi/pi-ai/providers/openai-responses";
+import { isRedirectedOpenAIModel, withOpenAIVendorBaseUrl } from "@oh-my-pi/pi-ai/providers/openai-vendor-model";
 import { streamAnthropic } from "@oh-my-pi/pi-ai/providers/register-builtins";
 import { dispatchWhenOpen } from "@oh-my-pi/pi-ai/utils/dispatch-hold";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { transportFetch } from "@oh-my-pi/pi-ai/utils/transport-fetch";
+import { vendorRequestFetch } from "@oh-my-pi/pi-catalog/compat/vendor-base-url";
 import {
 	NO_CONVERSATION_REQUESTS,
 	type NoConversationRequest,
@@ -539,6 +541,10 @@ export function sendSpeech(
  * module waits out `/pause`: the request waits there, and the ticket is checked as the last step before it leaves.
  * No model is given to the fetch, so no model-call guard is read: `transcribeAudio` passes none, and a cooldown of
  * the transcription model does not keep a person from dictating.
+ *
+ * The ticket's fetch wraps the fetch an `OPENAI_BASE_URL` gateway needs: `transcribeOpenAI` adds the
+ * `NODE_EXTRA_CA_CERTS` CA only to a fetch of its own (`vendorRequestFetch`), and a caller's fetch, which the ticket's
+ * is to it, goes out as it is.
  */
 export function sendTranscription(
 	model: Model<Api>,
@@ -546,7 +552,8 @@ export function sendTranscription(
 	options: TranscriptionOptions,
 	ticket: SendTicket,
 ): Promise<TranscriptionResult> {
-	return transcribeAudio(model, request, { ...options, fetch: ticketedFetch(ticket, options.fetch) });
+	const fetchImpl = vendorRequestFetch(options.fetch, isRedirectedOpenAIModel(withOpenAIVendorBaseUrl(model)));
+	return transcribeAudio(model, request, { ...options, fetch: ticketedFetch(ticket, fetchImpl) });
 }
 
 /** A warm-up `HEAD` to `model`'s host. A refused ticket skips it at the last step, as `options.skipIf` does. */

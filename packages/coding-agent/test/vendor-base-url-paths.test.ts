@@ -53,7 +53,7 @@ import { type ImagesCliDependencies, runImagesCommand } from "@oh-my-pi/pi-codin
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { CustomToolContext } from "@oh-my-pi/pi-coding-agent/extensibility/custom-tools";
-import { SessionSender } from "@oh-my-pi/pi-coding-agent/session/provider-send";
+import { noConversation, SessionSender, sendTranscription } from "@oh-my-pi/pi-coding-agent/session/provider-send";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { imageGenTool } from "@oh-my-pi/pi-coding-agent/tools/image-gen";
 import { searchAnthropic } from "@oh-my-pi/pi-coding-agent/web/search/providers/anthropic";
@@ -971,6 +971,23 @@ const PATHS: readonly PathCase[] = [
 				catalogModel("openai", "whisper-1", address),
 				{ audio: new Uint8Array([1, 2, 3]), mimeType: "audio/wav", fileName: "clip.wav", responseFormat: "json" },
 				{ apiKey: OPENAI_KEY, fetch },
+			);
+			return undefined;
+		},
+		route: base => [`POST ${base}/audio/transcriptions`],
+	},
+	{
+		id: "O10s",
+		name: "transcription through sendTranscription (the STT send point)",
+		vendor: "openai",
+		states: [...ADDRESS_STATES, "ca", "ca-unset"],
+		respond: () => Response.json({ text: "hello" }),
+		send: async (address, fetch) => {
+			await sendTranscription(
+				catalogModel("openai", "whisper-1", address),
+				{ audio: new Uint8Array([1, 2, 3]), mimeType: "audio/wav", fileName: "clip.wav", responseFormat: "json" },
+				{ apiKey: OPENAI_KEY, fetch },
+				noConversation("stt-dictation"),
 			);
 			return undefined;
 		},
