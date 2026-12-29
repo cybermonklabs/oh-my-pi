@@ -8,10 +8,12 @@
  * (can1357/oh-my-pi#3639).
  */
 import { describe, expect, it, vi } from "bun:test";
+import * as path from "node:path";
 import type { StreamFn } from "@oh-my-pi/pi-agent-core";
 import { type Context, type Model, type SimpleStreamOptions, streamSimple } from "@oh-my-pi/pi-ai";
 import { configureProviderStoreResponses } from "@oh-my-pi/pi-ai/providers/openai-responses-state";
 import type { FetchImpl } from "@oh-my-pi/pi-ai/types";
+import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { bindEffects } from "@oh-my-pi/pi-coding-agent/config/registry";
@@ -304,6 +306,111 @@ describe("createSettingsAwareStreamFn", () => {
 		const fitted = calls[1]?.options?.maxTokens ?? Number.POSITIVE_INFINITY;
 		expect(fitted).toBe(fresh.calls[0]?.options?.maxTokens ?? Number.NaN);
 		expect(4_763 + fitted).toBeLessThanOrEqual(10_000);
+	});
+
+	it("fits a model registered again with another tokenizer family as a fresh registration of it does", () => {
+		// The session keeps one tokenizer per model name. A model registered again with another tokenizer family must
+		// be counted with that family, as a fresh registration is, or the output limit it forwards is cut by the
+		// wrong amount. A test run estimates a message from its bytes, so the requests run in a child process that
+		// counts as production does.
+		const script = `
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { createSettingsAwareStreamFn } from "@oh-my-pi/pi-coding-agent/session/settings-stream-fn";
+const cl100k = { ...getBundledModel("openai", "gpt-4o-mini"), contextWindow: 10_000, tokenizer: "cl100k" };
+const o200k = { ...cl100k, tokenizer: "o200k" };
+const text = "안녕하세요, 오늘 회의 자료를 검토했습니다. ".repeat(250);
+const context = { systemPrompt: [], tools: [], messages: [{ role: "user", content: text, timestamp: 0 }] };
+const sent = (...models) => {
+	const asked = [];
+	const fn = createSettingsAwareStreamFn(Settings.isolated({}), (_model, _context, options) => {
+		asked.push(options?.maxTokens);
+		return new AssistantMessageEventStream();
+	});
+	for (const model of models) fn(model, context, { maxTokens: 8_000 });
+	return asked;
+};
+console.log(JSON.stringify({
+	freshCl100k: sent(cl100k)[0],
+	freshO200k: sent(o200k)[0],
+	cl100kThenO200k: sent(cl100k, o200k)[1],
+	o200kThenCl100k: sent(o200k, cl100k)[1],
+}));
+`;
+		const child = Bun.spawnSync([process.execPath, "-e", script], {
+			cwd: path.join(import.meta.dir, ".."),
+			env: { ...Bun.env, NODE_ENV: "production" },
+		});
+		if (child.exitCode !== 0) throw new Error(child.stderr.toString());
+		const sent = JSON.parse(child.stdout.toString()) as Record<string, number | undefined>;
+
+		// The families count the prompt apart, so the case can fail.
+		expect(sent.freshO200k).not.toBe(sent.freshCl100k);
+		expect(sent.cl100kThenO200k).toBe(sent.freshO200k);
+		expect(sent.o200kThenCl100k).toBe(sent.freshCl100k);
+	});
+
+	it("fits a model registered again as a model router, or no longer one, as a fresh registration of it does", () => {
+		// A model router (Devin's `adaptive`, compat.modelRouter) may pick Claude, so its requests carry none of another
+		// model's thinking. Registered again with the flag set or cleared, the model must be counted as a fresh
+		// registration of it is, or the output limit forwarded for it is cut by the wrong amount.
+		const fixed = buildModel({
+			id: "adaptive",
+			name: "Adaptive",
+			api: "devin-agent",
+			provider: "devin",
+			baseUrl: "https://server.codeium.com",
+			reasoning: true,
+			input: ["text"],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 10_000,
+			maxTokens: 8_000,
+		}) as Model;
+		const router: Model = { ...fixed, compat: { ...fixed.compat, modelRouter: true } } as Model;
+		const context = {
+			messages: [
+				// A rewrite marker newer than the turn makes its usage stale, so every request is counted locally.
+				{ role: "user", content: "summary", historyRewriteAt: 10, timestamp: 10 },
+				{
+					role: "assistant",
+					content: [
+						{
+							type: "thinking",
+							thinking: "Let me reason about the call sites carefully. ".repeat(400),
+							thinkingSignature: "reasoning_content",
+						},
+						{ type: "text", text: "Done." },
+					],
+					api: "openai-completions",
+					provider: "vertex",
+					model: "google/gemini-3.1-pro-preview",
+					usage: {
+						input: 100,
+						output: 3_000,
+						cacheRead: 0,
+						cacheWrite: 0,
+						totalTokens: 3_100,
+						cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+					},
+					stopReason: "stop",
+					timestamp: 1,
+				},
+			],
+			tools: [],
+			systemPrompt: [],
+		} as unknown as Context;
+		const sent = (...models: Model[]) => {
+			const base = captureBase();
+			const wrapped = createSettingsAwareStreamFn(Settings.isolated({}), base.fn);
+			for (const model of models) wrapped(model, context, { maxTokens: 8_000 });
+			return base.calls.map(call => call.options?.maxTokens);
+		};
+
+		// The flag decides whether the foreign thinking counts, so the case can fail.
+		expect(sent(router)[0]).not.toBe(sent(fixed)[0]);
+		expect(sent(fixed, router)[1]).toBe(sent(router)[0]);
+		expect(sent(router, fixed)[1]).toBe(sent(fixed)[0]);
 	});
 
 	it("recounts replayed reasoning for a model it does not replay to", () => {

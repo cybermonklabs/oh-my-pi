@@ -18,7 +18,7 @@ import { isImageBlock } from "@oh-my-pi/pi-ai/types";
 import { resolveThinkingReplayTokens, type ThinkingReplayTokens } from "@oh-my-pi/pi-catalog/compat/thinking-replay";
 import type { ModelTokenizer } from "@oh-my-pi/pi-catalog/types";
 import * as natives from "@oh-my-pi/pi-natives";
-import { isRecord, materializeString, stringifyDeepJson } from "@oh-my-pi/pi-utils";
+import { isRecord, materializeString, stableStringifyJson, stringifyDeepJson } from "@oh-my-pi/pi-utils";
 import { LRUCache } from "@oh-my-pi/pi-utils/lru";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 import { isEstimateCacheable, messageEstimateVersion } from "./compaction/message-cache";
@@ -88,6 +88,37 @@ function reasoningReplayReader(model: TokenizerModel | null | undefined): Reason
 export function reasoningReplayKey(model: TokenizerModel | null | undefined): string {
 	const reader = reasoningReplayReader(model);
 	return reader ? `${reader.api}\0${reader.provider}\0${reader.id}` : "";
+}
+
+/** The reader {@link dropsForeignThinking} judges another model's thinking for. */
+type ThinkingReader = Parameters<typeof dropsForeignThinking>[1];
+
+/**
+ * The reader a {@link Tokenizer} built for `model` judges replayed thinking for. Its fields are every model field a
+ * Tokenizer reads beyond its encoding and frame prices: the identity, the wire id, the thinking settings and compat
+ * (Devin's `modelRouter`, Anthropic's `officialEndpoint` and the rest).
+ */
+function thinkingReader(model: TokenizerModel | null | undefined): ThinkingReader | undefined {
+	return model?.api && model.provider && model.id
+		? {
+				api: model.api,
+				provider: model.provider,
+				id: model.id,
+				reasoning: model.reasoning === true,
+				requestModelId: model.requestModelId,
+				thinking: model.thinking,
+				providerType: model.providerType,
+				compat: model.compat,
+			}
+		: undefined;
+}
+
+/**
+ * Equal keys for equal readers: a model registered again with any field of its reader changed gets another key. The
+ * keys are sorted at every depth, so a compat that lists the same fields in another order is the same reader.
+ */
+function thinkingReaderKey(reader: ThinkingReader | undefined): string {
+	return reader === undefined ? "" : stableStringifyJson(reader);
 }
 
 /** Request state a {@link Tokenizer} counts for, beyond its model. */
@@ -255,7 +286,9 @@ export class Tokenizer {
 	/** Factory's Gemini generate wire, whose replay pass keeps only Google-origin reasoning. */
 	readonly #factoryGeminiWire: boolean;
 	/** The reader {@link dropsForeignThinking} judges another model's thinking for. */
-	readonly #thinkingReader: Parameters<typeof dropsForeignThinking>[1] | undefined;
+	readonly #thinkingReader: ThinkingReader | undefined;
+	/** {@link thinkingReaderKey} of {@link #thinkingReader}, which {@link countsAlike} compares. */
+	readonly #thinkingReaderKey: string;
 	readonly reasoningReplayKey: string;
 	/** How the reader bills replayed signed thinking (catalog `thinking-replay-tokens`). */
 	readonly thinkingReplayTokens: ThinkingReplayTokens;
@@ -304,19 +337,8 @@ export class Tokenizer {
 			model?.api === "factory-droid-agent" &&
 			model.id !== undefined &&
 			isFactoryDroidGeminiWire({ id: model.id, requestModelId: model.requestModelId });
-		this.#thinkingReader =
-			model?.api && model.provider && model.id
-				? {
-						api: model.api,
-						provider: model.provider,
-						id: model.id,
-						reasoning: model.reasoning === true,
-						requestModelId: model.requestModelId,
-						thinking: model.thinking,
-						providerType: model.providerType,
-						compat: model.compat,
-					}
-				: undefined;
+		this.#thinkingReader = thinkingReader(model);
+		this.#thinkingReaderKey = thinkingReaderKey(this.#thinkingReader);
 		this.reasoningReplayKey = reasoningReplayKey(model);
 		this.thinkingReplayTokens = resolveThinkingReplayTokens(model ?? {});
 		this.nativeHistoryReplay = options?.nativeHistoryReplay ?? true;
@@ -743,7 +765,11 @@ export class Tokenizer {
 		return message.usage?.reasoningTokens ?? null;
 	}
 
-	/** Whether a Tokenizer built for `model` with `options` would count every message as this one does. */
+	/**
+	 * Whether a Tokenizer built for `model` with `options` would count every message as this one does: the same
+	 * encoding, frame prices and replay rules, and the same reader ({@link thinkingReader}), whose fields are every
+	 * other model field a Tokenizer reads (its identity, wire id, thinking settings and compat).
+	 */
 	countsAlike(model: TokenizerModel | null | undefined, options?: TokenizerOptions): boolean {
 		return (
 			tokenizerEncodingForModel(model) === this.#encoding &&
@@ -752,6 +778,7 @@ export class Tokenizer {
 			resolveThinkingReplayTokens(model ?? {}) === this.thinkingReplayTokens &&
 			ollamaChatDropsOwnThinking(model) === this.#dropsOllamaThinking &&
 			completionsDropsOwnThinking(model) === this.#dropsCompletionsThinking &&
+			thinkingReaderKey(thinkingReader(model)) === this.#thinkingReaderKey &&
 			(options?.nativeHistoryReplay ?? true) === this.nativeHistoryReplay &&
 			options?.imagePlaceholder === this.imagePlaceholder
 		);
