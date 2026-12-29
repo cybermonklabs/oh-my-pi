@@ -2795,6 +2795,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	readonly #sender = new SessionSender(ticket => this.#checkTicketBinding(ticket));
 	/** The ticket each run's latest model-call admission took, by run ordinal, for the provider call it admitted. */
 	readonly #modelCallTickets = new Map<number | undefined, SessionRequestTicket>();
+	/** The agent's newest run ordinal when the dispose began ({@link beginDispose}): a run up to it was already started. */
+	#runsBeforeDispose: number | undefined;
 	/** Bumped by newSession()/switchSession() at the same point they clear the pending IRC/aside
 	 *  queue (restored on a rolled-back switchSession()). A message-queueing call that spans an
 	 *  await (image normalization, vision description) captures this before the await and checks
@@ -12450,9 +12452,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#usagePreflightReadyForNextModelCall = false;
 		this.#detachUsageBeforeQueueDequeue?.();
 		this.#detachUsageBeforeQueueDequeue = undefined;
-		// The usage admission ends here, but not the request builder's ticket: a run this dispose lets finish was admitted
-		// before it began (prompt() and sendCustomMessage() refuse a new one from here, and no continuation starts), so
-		// its model calls still take their ticket, which the send point checks, until the session leaves its agent.
+		// The usage admission ends here, but not the request builder's ticket for a run that starts after it: such a run
+		// was admitted before the dispose began (prompt() and sendCustomMessage() refuse a new one from here), so its model
+		// calls still take their ticket, which the send point checks, until the session leaves its agent. A run already
+		// started when the dispose began takes none, so it sends no further request.
+		this.#runsBeforeDispose ??= this.agent.eventOrdinal;
 		this.#detachUsageBeforeModelCall?.();
 		this.#detachUsageBeforeModelCall = this.agent.addBeforeModelCallHook(() => this.#admitDisposingModelCall());
 		if (this.agent.prepareQueuedMessages === this.#prepareQueuedUserMessages) {
@@ -14554,14 +14558,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
-	 * The admission of a model call made while the session disposes ({@link beginDispose}): its run was admitted before
-	 * the dispose began, so no usage admission or wake preparation runs, but the call takes a `model-call` ticket from
-	 * the request builder as any other does. The builder still refuses while a transition holds a staged conversation,
-	 * or while the run's history is stale.
+	 * The admission of a model call made while the session disposes ({@link beginDispose}). A run that started after the
+	 * dispose began was admitted before it, so no usage admission or wake preparation runs, but the call takes a
+	 * `model-call` ticket from the request builder as any other does (the builder still refuses while a transition holds
+	 * a staged conversation, or while the run's history is stale). A run already started when the dispose began takes no
+	 * ticket: the dispose ends it, and the send point refuses its call.
 	 */
 	#admitDisposingModelCall(): void {
 		const run = Agent.executingRunOrdinal(this.agent);
 		this.#modelCallTickets.delete(run);
+		if (run === undefined || run <= (this.#runsBeforeDispose ?? Number.POSITIVE_INFINITY)) return;
 		this.#modelCallTickets.set(run, this.#requestConversation("model-call").ticket);
 	}
 
