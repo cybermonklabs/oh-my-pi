@@ -178,6 +178,47 @@ async function fullAnswer(file: string, reducer: AnySessionReducer): Promise<unk
 	}
 }
 
+/** Runs `extension-restart-probe.ts` in a process of its own, as each start of a session is one. */
+async function restart(mode: "write" | "open", extension: string, target: string) {
+	const home = dir.join("restart-home");
+	const child = Bun.spawn(
+		[process.execPath, path.join(import.meta.dir, "extension-restart-probe.ts"), mode, extension, target],
+		{
+			cwd: path.join(import.meta.dir, "../../../.."),
+			env: {
+				PATH: process.env.PATH ?? "",
+				HOME: home,
+				TMPDIR: dir.path(),
+				PI_CODING_AGENT_DIR: path.join(home, "agent"),
+			},
+			stdout: "pipe",
+			stderr: "pipe",
+		},
+	);
+	const [stdout, stderr, exitCode] = await Promise.all([
+		new Response(child.stdout).text(),
+		new Response(child.stderr).text(),
+		child.exited,
+	]);
+	expect(exitCode, stderr).toBe(0);
+	return JSON.parse(stdout.trim().split("\n").at(-1)!) as { file: string; partial?: boolean };
+}
+
+describe("a record that the session's next process reads", () => {
+	it("is kept where the same module lies at another path, and refused where another module lies at the same path", async () => {
+		const [written, moved] = (await pluginCopies("restart", ["dedupe", "dedupe"])).files as [string, string];
+		const { file } = await restart("write", written, dir.join("restart", "sessions"));
+		expect((await restart("open", moved, file)).partial).toBe(true);
+		await Bun.write(written, `${await Bun.file(written).text()}// another build\n`);
+		expect((await restart("open", written, file)).partial).toBe(false);
+	}, 60_000);
+
+	it("is refused where an inline factory declared the reducer, whose code nothing names", async () => {
+		const { file } = await restart("write", "inline", dir.join("restart-inline", "sessions"));
+		expect((await restart("open", "inline", file)).partial).toBe(false);
+	}, 60_000);
+});
+
 describe("a plugin's session reducers across its bindings in one process", () => {
 	it("a second binding at the same path that hands the host its first binding's reducer reads no history at session_start on a partial open", async () => {
 		const plugin = await pluginCopies("same-path", ["claim"]);

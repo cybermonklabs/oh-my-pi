@@ -330,7 +330,7 @@ export function isSessionReducerOfAnotherOwner(reducer: object & { readonly id: 
 
 /**
  * Each registered reducer's identity, in id order: its id, owner, version, scope, retention, module hash and settings
- * (a settings function is read now). The digest a record stores is taken over these.
+ * (a settings function is read now). The digest a record stores is taken over these ({@link sessionReducersDigest}).
  */
 export function sessionReducerIdentities(): {
 	id: string;
@@ -358,10 +358,16 @@ export function sessionReducerIdentities(): {
 
 /**
  * A digest of every registered reducer's identity ({@link sessionReducerIdentities}): a record stores the digest it
- * was built under, and its states are read, and built on, only under the same.
+ * was built under, and its states are read, and built on, only under the same. The owner of a reducer that a module
+ * declares is that module's path, and is left out, since a host can install the same extension at another path for each
+ * start. The module's hash covers the extension's entry file alone: a change in a file it imports shows only in the
+ * reducer's `version`.
  */
 export function sessionReducersDigest(): string {
-	return new Bun.CryptoHasher("sha256").update(canonical(sessionReducerIdentities())).digest("hex");
+	const identities = sessionReducerIdentities().map(({ owner, ...identity }) =>
+		identity.moduleHash === undefined ? { ...identity, owner } : identity,
+	);
+	return new Bun.CryptoHasher("sha256").update(canonical(identities)).digest("hex");
 }
 
 export function encodeReducerState(state: unknown): string {
