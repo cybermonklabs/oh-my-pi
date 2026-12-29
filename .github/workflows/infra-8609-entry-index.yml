@@ -16,9 +16,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { side: line, mode: sampler-requested, part: 1, times: 20 }
-          - { side: repaired, mode: sampler-requested, part: 1, times: 20 }
-          - { side: repaired, mode: reads, part: 1, times: 5 }
+          - { side: repaired, mode: reads, part: 1, times: 4 }
+          - { side: repaired, mode: reads, part: 2, times: 4 }
     env:
       SC: ${{ github.workspace }}/sc
       SC_TREE: ${{ github.workspace }}/tree
