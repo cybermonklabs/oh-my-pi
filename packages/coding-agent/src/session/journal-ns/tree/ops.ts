@@ -646,6 +646,39 @@ export async function abandonProducerRebind(
 		: unknown("the rebind was activated", prepared.childKey);
 }
 
+/**
+ * The recovery of a move's prepared rebind after its `destination-active` commit (D.9: "the move record names the
+ * prepared entry, so recovery resumes or cancels it"): the entries `operationId` prepared for `producerId` at `scope`'s
+ * child are found from the records (a stopped process left no capability value) and activated exactly as the move's
+ * own activation, in one commit. Entries already `rebound` answer `rebound`; none prepared answers `none`.
+ */
+export async function resumeProducerRebind(
+	scope: ManagedChild,
+	producerId: string,
+	operationId: string,
+): Promise<{ kind: "rebound"; capability: ProducerCapability } | { kind: "none" } | NsRefusal | Unknown> {
+	const rootKeys = scope.chain.map(entry => entry.rootKey);
+	const records = await readChain(adapterFor(scope.store), rootKeys);
+	if (isProblem(records)) return records;
+	const entries = records.map(({ record }) =>
+		record?.producers.find(
+			producer =>
+				producer.producerId === producerId &&
+				producer.childKey === scope.childKey &&
+				producer.operationId === operationId &&
+				(producer.state === "rebinding" || producer.state === "rebound"),
+		),
+	);
+	if (entries.every(entry => entry === undefined)) return { kind: "none" };
+	const capabilityId = entries[0]?.capabilityId;
+	if (capabilityId === undefined || entries.some(entry => entry?.capabilityId !== capabilityId)) {
+		return changed(scope.childKey, "the prepared rebind is not in every scope of the destination's chain");
+	}
+	const prepared = capabilityOfState(scope.childKey, records, producerId, capabilityId);
+	if (!prepared) return unknown("the prepared rebind could not be read", scope.childKey);
+	return activateProducerRebind(issued(prepared, scope.store), operationId);
+}
+
 /** The body at `key` starts with the bytes `proof` names, at the incarnation `incarnation`. */
 async function holdsPrefix(
 	adapter: TreeAdapter,

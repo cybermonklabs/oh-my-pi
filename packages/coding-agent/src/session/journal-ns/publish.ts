@@ -16,6 +16,7 @@ import {
 	type InstallationKind,
 	type InstallationSource,
 	type IntentPrevious,
+	moveRedirectOf,
 	newId,
 	readDecision,
 	writeDecision,
@@ -437,7 +438,10 @@ function planIntent(
 	}
 }
 
-/** The disposition a backup recovery publishes from: its own unsettled record, at an absent primary. */
+/**
+ * The disposition a backup recovery publishes from: its own unsettled record, at an absent primary, on a slot that
+ * carries no move redirect (D.8, rechecked under the publication's gate).
+ */
 function recoveryPrevious(
 	target: FamilyRef,
 	record: DecisionRecord,
@@ -451,6 +455,8 @@ function recoveryPrevious(
 		sameIdentity(recovery.backup.identity, backup.identity) &&
 		sameProof(recovery.backup.proof, backup.proof);
 	if (!names) return changed(target.path, "no unsettled recovery record of this slot names this backup");
+	const redirect = moveRedirectOf(record);
+	if (redirect) return changed(target.path, `the slot carries a move redirect: ${redirect}; a backup never takes it`);
 	if (record.disposition === "recovery-pending") return "recovery-pending";
 	if (record.disposition !== "active")
 		return changed(target.path, `a ${record.disposition} slot cannot take a backup recovery`);

@@ -3,8 +3,11 @@ import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import {
+	acquireOfflineMigration,
+	admitBackupRecovery,
 	admitProducer,
 	appendOwned,
+	type BackupCandidate,
 	beginTreeOperation,
 	bindWriter,
 	classifySlotScope,
@@ -15,6 +18,10 @@ import {
 	moveOwnedNoReplace,
 	type NsRefusal,
 	type ProducerCapability,
+	type PublishReceipt,
+	publishAbsent,
+	recordBackupRecovery,
+	releaseStage,
 	releaseWriter,
 	resolveBinding,
 	resolveTreeBinding,
@@ -43,6 +50,7 @@ import {
 	publishJournal,
 	reserved,
 	runNsChildSync,
+	sealedStage,
 	sessionHeader,
 	spawnNsChild,
 	type TmpDomain,
@@ -73,6 +81,14 @@ function inode(file: string): string {
 	const found = defaultJournalNsNative.identity(file, false);
 	if (!found) throw new Error(`${file} is absent`);
 	return `${found.volume}:${found.fileId}`;
+}
+
+/** What a result is, for a compared summary: a refusal's kind, or "result". */
+function kindOf(value: unknown): string {
+	if (typeof value === "object" && value !== null && "kind" in value && typeof value.kind === "string") {
+		return value.kind;
+	}
+	return "result";
 }
 
 describe("journal-ns move", () => {
@@ -155,6 +171,62 @@ describe("journal-ns move", () => {
 			cleanups.push(() => releaseWriter(moved));
 		}
 		return settled;
+	}
+
+	/** A backup-recovery publication of `backup` at `primary`. */
+	function recover(primary: string, sessionId: string, backup: BackupCandidate): PublishReceipt | NsRefusal {
+		const family = mutableFamily(primary);
+		const held = reserved(sessionId);
+		const sealed = sealedStage(family, fs.readFileSync(backup.path));
+		try {
+			return tryWithGates([family], gates =>
+				publishAbsent(gates, family, sealed, {
+					kind: "journal",
+					sessionId,
+					reservation: held,
+					reason: "backup-recovery",
+					backup,
+				}),
+			);
+		} finally {
+			releaseStage(sealed);
+			held.release();
+		}
+	}
+
+	/**
+	 * A moved source `a` renamed aside to a backup, then the operator's backup recovery at its name: what it recorded,
+	 * how both slots resolve, and which slot directories still take an owner's append.
+	 */
+	async function resurrect(a: string, b: string, sessionId: string) {
+		const backup = `${a}.1.bak`;
+		fs.renameSync(a, backup);
+		const migration = acquireOfflineMigration();
+		if (isRefusal(migration)) throw new Error(JSON.stringify(migration));
+		cleanups.push(() => migration.release());
+		const recorded = await recordBackupRecovery(migration, a, backup);
+		if (!isRefusal(recorded)) {
+			const listed = ok(await admitBackupRecovery(a));
+			const candidate = listed.candidates.find(found => found.provenance === "recorded");
+			if (candidate) recover(a, sessionId, candidate);
+		}
+		const aNow = await resolveBinding(mutableFamily(a));
+		const bNow = await resolveBinding(mutableFamily(b));
+		// Two writable copies: each name binds as owner and takes an append, one after the other.
+		const writable: string[] = [];
+		for (const file of [a, b]) {
+			const held = reserved(sessionId);
+			try {
+				const writer = await bindWriter({ path: file, sessionId, reservation: held, mode: "owner" });
+				if (isRefusal(writer)) continue;
+				const appended = appendOwned(writer, bytes(message(7)));
+				releaseWriter(writer);
+				if (!isRefusal(appended)) writable.push(path.basename(path.dirname(file)));
+			} finally {
+				held.release();
+			}
+		}
+		return { recorded: kindOf(recorded), a: aNow.kind, b: bNow.kind, writable };
 	}
 
 	it("moves by an independent stage and never links the writable source", async () => {
@@ -289,20 +361,53 @@ describe("journal-ns move", () => {
 			path: file,
 		});
 		expect(recordOf(file).move).toMatchObject({ phase: "destination-active", retained: true });
+		// The cancelled retirement leaves the committed move's source read-only (design M.3), never active again.
+		expect(recordOf(file)).toMatchObject({ disposition: "read-only" });
+		expect(recordOf(file).retired).toBeUndefined();
+	});
+
+	it("a backup recovery refuses at a source kept read-only by a denied unlink", async () => {
+		const a = path.join(scratch.dir, "kept.jsonl");
+		const b = path.join(other, "kept.jsonl");
+		const { sessionId } = live(a);
+		const held = reserved(sessionId);
+		const writer = ok(await bindWriter({ path: a, sessionId, reservation: held, mode: "owner" }));
+		__setJournalNsHooksForTests({
+			retireUnlink: target => {
+				if (target === a) throw errno("EPERM");
+			},
+		});
+		const settled = await moveOwnedNoReplace({
+			writer,
+			destination: b,
+			reservation: held,
+			drainAtSource: async () => {},
+		});
+		__setJournalNsHooksForTests(undefined);
+		expect(settled.disposition).toBe("moved-source-retained");
+		releaseWriter(settled.binding as WriterBinding);
+		held.release();
+		expect(recordOf(a)).toMatchObject({ disposition: "read-only", move: { phase: "destination-active" } });
+		expect(await resurrect(a, b, sessionId)).toEqual({
+			recorded: "changed",
+			a: "needs-recovery",
+			b: "active",
+			writable: ["other"],
+		});
 	});
 
 	describe("stops", () => {
-		type StopPoint = keyof MoveHooks | "afterRetireUnlink";
+		type StopPoint = keyof MoveHooks | "afterRetireIntent" | "afterRetireUnlink";
 
 		/** A child that binds `from`, moves it to `to` and stops at `hook` (a move hook, or the source retirement's). */
 		function stoppedMove(from: string, to: string, sessionId: string, hook: StopPoint) {
 			const stop = `() => { say("stopped"); holdUntilFile(${JSON.stringify(never)}); }`;
-			const retirement = hook === "afterRetireUnlink";
+			const retirement = hook === "afterRetireIntent" || hook === "afterRetireUnlink";
 			return spawnNsChild(`
 const reservation = reserveOrStop(${JSON.stringify(sessionId)});
 const writer = await ns.bindWriter({ path: ${JSON.stringify(from)}, sessionId: ${JSON.stringify(sessionId)}, reservation, mode: "owner" });
 if (ns.isRefusal(writer)) { say({ refused: writer }); process.exit(0); }
-${retirement ? `nsHooks.__setJournalNsHooksForTests({ afterRetireUnlink: ${stop} });` : ""}
+${retirement ? `nsHooks.__setJournalNsHooksForTests({ ${hook}: ${stop} });` : ""}
 const settled = await ns.moveOwnedNoReplace({
 	writer, destination: ${JSON.stringify(to)}, reservation, drainAtSource: async () => {},
 	hooks: { ${retirement ? "" : `${hook}: ${stop}`} },
@@ -312,6 +417,71 @@ say({ settled: settled.disposition, diagnostics: settled.diagnostics });`);
 
 		const before = ["afterStage", "beforeActivate"] as const;
 		const after = ["afterActivate", "beforeSourceRetire", "afterRetireUnlink"] as const;
+
+		it("a stop after the source's cleanup intent cancels it to the read-only snapshot", async () => {
+			const a = path.join(scratch.dir, "intent.jsonl");
+			const b = path.join(other, "intent.jsonl");
+			const { sessionId, initial } = live(a);
+			const child = stoppedMove(a, b, sessionId, "afterRetireIntent");
+			expect(await child.next()).toBe("stopped");
+			await child.kill();
+			expect(recordOf(a)).toMatchObject({ disposition: "retire-pending", retired: { reason: "move-cleanup" } });
+			expect(await resolveBinding(mutableFamily(a))).toMatchObject({ kind: "read-only", why: "source-retained" });
+			// M.3: the cancelled cleanup leaves the committed move's source read-only, never active again.
+			expect(recordOf(a)).toMatchObject({
+				disposition: "read-only",
+				move: { role: "source", phase: "destination-active" },
+			});
+			expect(recordOf(a).retired).toBeUndefined();
+			expect(fs.readFileSync(a, "utf8")).toBe(initial);
+			expect(await resolveBinding(mutableFamily(b))).toMatchObject({ kind: "active" });
+		});
+
+		it("keeps the original tree and its open scope with the active root after a process stop", async () => {
+			const store = ok(treeStoreFor(new FileSessionStorage()));
+			for (const cut of ["normal", "beforeActivate", "afterActivate", "afterRetireUnlink"] as const) {
+				const { file: source, sessionId, initial } = live(path.join(scratch.dir, `${cut}-root.jsonl`));
+				const destination = path.join(other, `${cut}-root.jsonl`);
+				const liveRoot = await resolveBinding(mutableFamily(source));
+				if (liveRoot.kind !== "active") throw new Error(JSON.stringify(liveRoot));
+				const tree = ok(
+					await beginTreeOperation(store, {
+						rootKey: source,
+						rootIncarnation: liveRoot.receipt.incarnation,
+						operationId: randomUUID(),
+						kind: "move",
+						scopes: [{ namespace: store.namespace, rootKey: source, prefixes: [], exactKeys: [source] }],
+					}),
+				);
+				expect(await resolveTreeBinding(store, source)).toMatchObject({ record: { treeId: tree.record.treeId } });
+				if (cut === "normal") {
+					const held = reservation(sessionId);
+					const writer = await bound(source, sessionId, held);
+					const result = await move(writer, destination, held);
+					expect(result).toMatchObject({ disposition: "moved", diagnostics: [] });
+					releaseWriter(result.binding as WriterBinding);
+				} else {
+					const child = stoppedMove(source, destination, sessionId, cut);
+					try {
+						expect(await child.next()).toBe("stopped");
+					} finally {
+						await child.kill();
+					}
+				}
+				const [winner, loser] = cut === "beforeActivate" ? [source, destination] : [destination, source];
+				expect(await resolveBinding(mutableFamily(winner))).toMatchObject({ kind: "active" });
+				await resolveBinding(mutableFamily(loser));
+				expect(fs.readFileSync(winner, "utf8")).toBe(initial);
+				// design L Follow: the tree record recovers to the root that holds authority, from the committed move.
+				const recovered = await resolveTreeBinding(store, winner);
+				const inactive = await resolveTreeBinding(store, loser);
+				expect({ cut, recovered, inactive }).toMatchObject({
+					cut,
+					recovered: { record: { treeId: tree.record.treeId, scopes: [{ state: "open" }] } },
+					inactive: { kind: "no-record" },
+				});
+			}
+		});
 
 		it("a stop before destination-active recovers the source; after it, the destination", async () => {
 			for (const direction of ["forward", "reverse"] as const) {
@@ -370,6 +540,31 @@ say({ settled: settled.disposition, diagnostics: settled.diagnostics });`);
 			}
 		});
 
+		it("a backup recovery refuses a source slot whose committed move made another slot authoritative", async () => {
+			const a = path.join(scratch.dir, "redirect.jsonl");
+			const b = path.join(other, "redirect.jsonl");
+			const { sessionId } = live(a);
+			const child = stoppedMove(a, b, sessionId, "beforeSourceRetire");
+			expect(await child.next()).toBe("stopped");
+			await child.kill();
+			expect(await resolveBinding(mutableFamily(b))).toMatchObject({ kind: "active" });
+			expect(await resolveBinding(mutableFamily(a))).toMatchObject({ kind: "read-only", why: "source-retained" });
+			// The committed move marked its source read-only (M.3), and a backup never takes a redirected slot (D.8).
+			const committed = recordOf(a);
+			expect({
+				disposition: committed.disposition,
+				move: { role: committed.move?.role, phase: committed.move?.phase },
+				...(await resurrect(a, b, sessionId)),
+			}).toEqual({
+				disposition: "read-only",
+				move: { role: "source", phase: "destination-active" },
+				recorded: "changed",
+				a: "needs-recovery",
+				b: "active",
+				writable: ["other"],
+			});
+		});
+
 		it("the destination record rolls forward from the source record's destination-active commit", async () => {
 			const a = path.join(scratch.dir, "roll.jsonl");
 			const b = path.join(other, "roll.jsonl");
@@ -379,7 +574,11 @@ say({ settled: settled.disposition, diagnostics: settled.diagnostics });`);
 			await child.kill();
 			// A stop between the two writes of the destination-active commit: the source record (the commit point) is
 			// written, the destination record is still the read-only snapshot.
-			rewriteRecord(a, record => ({ ...record, move: { ...record.move!, phase: "destination-active" } }));
+			rewriteRecord(a, record => ({
+				...record,
+				disposition: "read-only",
+				move: { ...record.move!, phase: "destination-active" },
+			}));
 			expect(recordOf(b)).toMatchObject({ disposition: "read-only", move: { phase: "prepared" } });
 			expect(await resolveBinding(mutableFamily(b))).toMatchObject({ kind: "active" });
 			expect(recordOf(b)).toMatchObject({ disposition: "active", move: { phase: "destination-active" } });
@@ -792,12 +991,88 @@ say({ settled: settled.disposition, diagnostics: settled.diagnostics });`);
 			expect(fs.readFileSync(source.key, "utf8")).toBe(source.initial + message(2));
 		});
 
+		it("restart finishes the committed move's producer rebind before allowing a destination writer", async () => {
+			for (const cut of ["uninterrupted", "afterActivate"] as const) {
+				const { rootKey } = await treeRoot(scratch.dir, `root-${cut}`);
+				const childDir = rootKey.slice(0, -".jsonl".length);
+				const source = await publishedChild(path.join(childDir, "c1.jsonl"), "p1");
+				const destination = path.join(childDir, "c2.jsonl");
+				const stop = cut === "afterActivate" ? "const hooks = { afterActivate: halt };" : "const hooks = {};";
+				const mover = rebindingMove(source.key, destination, source.sessionId, stop);
+				if (cut === "afterActivate") {
+					try {
+						expect(await mover.next()).toBe("stopped");
+					} finally {
+						await mover.kill();
+					}
+				} else {
+					expect(await mover.next()).toMatchObject({ settled: "moved", diagnostics: [] });
+					expect(await mover.finish()).toBe(0);
+				}
+				expect(await resolveBinding(mutableFamily(destination))).toMatchObject({ kind: "active" });
+				const admission = await admitProducer(managed(destination), { producerId: "p1" });
+				const ledger = (await producers(rootKey)).map(({ child, state }) => [child, state]);
+				expect({ cut, admission: admission.kind, ledger, slot: recordOf(destination).capability?.state }).toEqual({
+					cut,
+					admission: "admitted",
+					ledger: [
+						["c1.jsonl", "revoked"],
+						["c2.jsonl", "rebound"],
+					],
+					slot: "rebound",
+				});
+			}
+		});
+
+		it("a rebindAtCommit move stopped after destination-active lets the producer write at the destination", async () => {
+			const { rootKey } = await treeRoot(scratch.dir, "root");
+			const source = await publishedChild(path.join(scratch.dir, "root", "c1.jsonl"), "p1");
+			const destination = path.join(scratch.dir, "root", "c2.jsonl");
+			const mover = rebindingMove(
+				source.key,
+				destination,
+				source.sessionId,
+				"const hooks = { afterActivate: halt };",
+			);
+			expect(await mover.next()).toBe("stopped");
+			await mover.kill();
+			// Every recovery entry a fresh process has: the binding of both slots, the tree records, the move record.
+			expect(await resolveBinding(mutableFamily(destination))).toMatchObject({ kind: "active" });
+			await resolveBinding(mutableFamily(source.key));
+			const producerId = recordOf(destination).move?.producerId;
+			expect(producerId).toBe("p1");
+			const states = (await producers(rootKey)).map(({ child, state }) => [child, state]);
+			const recovered = await admitProducer(managed(destination), { producerId: producerId! });
+			// D.6/D.9: destination-active turns the destination entry rebound and the source entry revoked together;
+			// "the move record names the prepared entry, so recovery resumes or cancels it".
+			expect({ recovered: recovered.kind, states }).toEqual({
+				recovered: "admitted",
+				states: [
+					["c1.jsonl", "revoked"],
+					["c2.jsonl", "rebound"],
+				],
+			});
+			if (recovered.kind !== "admitted") return;
+			const writer = ok(
+				await bindWriter({
+					path: destination,
+					sessionId: source.sessionId,
+					reservation: reservation(source.sessionId),
+					mode: "owner",
+					admission: recovered.capability,
+				}),
+			);
+			cleanups.push(() => releaseWriter(writer));
+			ok(appendOwned(writer, bytes(message(2))));
+			expect(fs.readFileSync(destination, "utf8")).toBe(source.initial + message(2));
+		});
+
 		describe("multi-scope recovery of move activation", () => {
 			const rollBack = ["intent-copy", "intent-copies"];
 			const rollForward = ["intent-commit", "intent-update", "intent-cleanup"];
 			for (const step of [...rollBack, ...rollForward]) {
 				const outcome = rollBack.includes(step) ? "rolled back" : "rolled forward";
-				it(`a move activation killed at ${step} is ${outcome} before any scope answers`, async () => {
+				it(`a move activation killed at ${step} is ${outcome}, then settled from the committed move`, async () => {
 					// Source and destination under roots in two directories: the activation writes both scope records.
 					const from = await treeRoot(scratch.dir, "r1");
 					const to = await treeRoot(other, "r2");
@@ -814,6 +1089,7 @@ const hooks = { afterActivate: () => { armed = true; } };`;
 					const inner = await producers(to.rootKey);
 					expect(intentCopies(scratch.dir)).toEqual([]);
 					expect(intentCopies(other)).toEqual([]);
+					// The tree ledger's own multi-scope recovery: every scope answers one state of the activation.
 					const states = [...outer, ...inner].map(({ child, state }) => [child, state]);
 					expect(states).toEqual(
 						rollBack.includes(step)
@@ -826,7 +1102,14 @@ const hooks = { afterActivate: () => { armed = true; } };`;
 									["c2.jsonl", "rebound"],
 								],
 					);
+					// The committed move record decides its prepared rebind (D.9): the destination's recovery resumes a
+					// rolled-back activation, so no step leaves the producer admitted at the source of a committed move.
 					expect(await resolveBinding(mutableFamily(destination))).toMatchObject({ kind: "active" });
+					const settled = [...(await producers(from.rootKey)), ...(await producers(to.rootKey))];
+					expect(settled.map(({ child, state }) => [child, state])).toEqual([
+						["c1.jsonl", "revoked"],
+						["c2.jsonl", "rebound"],
+					]);
 				});
 			}
 		});

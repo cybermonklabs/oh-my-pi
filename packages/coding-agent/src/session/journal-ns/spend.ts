@@ -57,8 +57,11 @@ interface JournalFacts {
 	readonly length: number;
 	readonly incarnation?: string;
 	readonly installation?: string;
-	/** A binding receipt's confirmed version: the record must still hold exactly this one. */
-	readonly version?: ByteProof;
+	/**
+	 * The receipt's confirmed version (a binding receipt's version, a publish receipt's proof): the record must still hold
+	 * exactly this one, so a same-length edit after the receipt leaves it unproven.
+	 */
+	readonly version: ByteProof;
 }
 
 function journalFacts(journal: BindingReceipt | PublishReceipt): JournalFacts | SpendOutcome {
@@ -69,7 +72,7 @@ function journalFacts(journal: BindingReceipt | PublishReceipt): JournalFacts | 
 	const family = resolveFamily(journal.path, "read");
 	if (isRefusal(family)) return kept(family.kind === "io" ? "io" : "unproven");
 	const { identity, proof, incarnation, installation } = journal;
-	return { family, identity, length: proof.length, incarnation, installation };
+	return { family, identity, length: proof.length, incarnation, installation, version: proof };
 }
 
 function requireCovered(gates: GateToken, family: FamilyRef): void {
@@ -92,9 +95,7 @@ function currentState(gates: GateToken, facts: JournalFacts): SpendFileIdentity 
 	if (facts.installation !== undefined && record.installation?.id !== facts.installation) return kept("unproven");
 	if (facts.incarnation !== undefined && record.incarnation !== facts.incarnation) return kept("unproven");
 	const version = record.version;
-	if (!version || (facts.version ? !sameProof(version, facts.version) : version.length !== facts.length)) {
-		return kept("unproven");
-	}
+	if (!version || !sameProof(version, facts.version)) return kept("unproven");
 	let fd: number;
 	try {
 		fd = fs.openSync(facts.family.path, fs.constants.O_RDONLY | O_NOFOLLOW);

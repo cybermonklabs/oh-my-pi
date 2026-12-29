@@ -12,9 +12,11 @@ import {
 	type DecisionRecord,
 	decisionPath,
 	type InstallationSource,
+	isCommittedMoveSource,
 	newId,
 	readDecision,
 	type RetireRecord,
+	retiredFrom,
 	writeDecision,
 } from "./decision-record";
 import { fsyncDirectory, sameIdentity } from "./domain";
@@ -185,8 +187,10 @@ function childrenProblem(
 			artifact,
 		]);
 	}
-	if (isRefusal(ref)) {
-		// No registry: any journal in it has no record that could prove its version or its copy.
+	if (isRefusal(ref) || ref.gateOnly) {
+		// No registry (an uninitialized directory, gate-only under a ready domain): any journal in it has no record that
+		// could prove its version or its copy, and its ordinary output is no child.
+		if (!isRefusal(ref)) requireCovered(gates, ref, artifact);
 		const raw = entries.filter(name => classifyNameUnder(name, "exact", []).kind === "journal").sort();
 		return raw.length === 0 ? undefined : changed(family.path, `child-unverified: ${path.join(artifact, raw[0]!)}`);
 	}
@@ -270,16 +274,37 @@ function reasonProblem(
 		case "move-cleanup": {
 			const destination = reason.destination;
 			requireCovered(gates, destination.family, destination.family.path);
+			// W2.1: the committed move of this incarnation to exactly this destination (the source record is the move's
+			// commit point), then that move's verified destination publication, read under the held gates.
+			const move = record.move;
+			if (
+				!move ||
+				!isCommittedMoveSource(record) ||
+				move.destination.slotKey !== destination.family.slotKey ||
+				move.destination.path !== destination.family.path
+			) {
+				return changed(family.path, "no committed move of this journal names that destination");
+			}
 			const found = decisionUnderGate(gates, destination.family);
 			if (found === undefined || isRefusal(found)) return changed(family.path, "the move destination has no record");
-			const active =
-				found.record.disposition === "active" &&
-				found.record.incarnation === destination.incarnation &&
-				found.record.sessionId === record.sessionId &&
+			const target = found.record;
+			const name = nameState(destination.family.path);
+			const verified =
+				target.disposition === "active" &&
+				target.move?.operationId === move.operationId &&
+				target.move.role === "destination" &&
+				target.move.phase === "destination-active" &&
+				target.incarnation === destination.incarnation &&
+				target.installation?.id === destination.installation &&
+				target.sessionId === record.sessionId &&
+				!isRefusal(name) &&
+				name.present &&
+				sameIdentity(name.identity, target.installation.identity) &&
+				sameIdentity(name.identity, destination.identity) &&
 				!(
 					found.slot.slotKey === family.slotKey && sameIdentity(destination.family.dirIdentity, family.dirIdentity)
 				);
-			return active ? undefined : changed(family.path, "the move destination is not the committed active binding");
+			return verified ? undefined : changed(family.path, "the move destination is not the committed active binding");
 		}
 		case "archive": {
 			const { archive, children } = reason;
@@ -338,18 +363,27 @@ function retireState(
 		fs.unlinkSync(family.path);
 		fsyncDirectory(family.dir);
 	} catch (error) {
-		const cancelled = writeDecision(
-			domain,
-			slot,
-			pending,
-			{ ...bodyOf(pending), disposition: "active", retired: undefined },
-			operationId,
-		);
-		return refuse(
-			isRefusal(cancelled)
-				? needsRecovery(family.path, `the failed retirement was not cancelled (${cancelled.kind})`, evidence)
-				: ioRefusal(family.path, error),
-		);
+		// W2.3 at once: the exact file still at the name means the unlink did not take effect, so the intent is cancelled
+		// to the previous disposition. An absent name means it did (a directory flush that failed after it, a retried
+		// unlink's ENOENT): the retirement settles below. Another file, or a name that cannot be read, stays pending.
+		const after = nameState(family.path);
+		if (isRefusal(after) || after.present) {
+			if (isRefusal(after) || !after.regular || !sameIdentity(after.identity, state.identity)) {
+				return refuse(needsRecovery(family.path, "the name of a failed retirement holds another file", evidence));
+			}
+			const cancelled = writeDecision(
+				domain,
+				slot,
+				pending,
+				{ ...bodyOf(pending), disposition: retiredFrom(pending), retired: undefined },
+				operationId,
+			);
+			return refuse(
+				isRefusal(cancelled)
+					? needsRecovery(family.path, `the failed retirement was not cancelled (${cancelled.kind})`, evidence)
+					: ioRefusal(family.path, error),
+			);
+		}
 	}
 	journalNsHooks().afterRetireUnlink?.(family.path);
 	const settled = writeDecision(

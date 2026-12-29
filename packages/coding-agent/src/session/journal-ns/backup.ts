@@ -8,7 +8,15 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { decisionUnderGate, nameState, unknownAsRecovery } from "./decision";
-import { allocateSlot, bodyOf, type DecisionRecord, newId, readDecision, writeDecision } from "./decision-record";
+import {
+	allocateSlot,
+	bodyOf,
+	type DecisionRecord,
+	moveRedirectOf,
+	newId,
+	readDecision,
+	writeDecision,
+} from "./decision-record";
 import { identityOfStat, O_NOFOLLOW, sameIdentity } from "./domain";
 import { ioRefusal, isRefusal, JournalNsUsageError, type NsRefusal } from "./errors";
 import { domainUnderGate, type FamilyRef, type GateToken, resolveFamily, withGatesRetrying } from "./gates";
@@ -71,13 +79,16 @@ function primaryUnderGate(gates: GateToken, family: FamilyRef): DecisionRecord |
 }
 
 /**
- * The disposition check of a recovery: a slot retired for any reason is never resurrected, and a slot with an
- * unresolved intent or a tree mark is resolved first. Returns the incarnation the recovery publishes into, or
- * `undefined` for a slot that takes a new one (`recovery-pending`).
+ * The disposition check of a recovery: a slot retired for any reason is never resurrected, a slot that carries a move
+ * redirect refuses (D.8: a committed move made another slot authoritative, or a prepared move reserved this one), and
+ * a slot with an unresolved intent or a tree mark is resolved first. Returns the incarnation the recovery publishes
+ * into, or `undefined` for a slot that takes a new one (`recovery-pending`).
  */
 function recoveryIncarnation(family: FamilyRef, record: DecisionRecord): { incarnation?: string } | NsRefusal {
 	if (record.pendingTreeIntent) return changed(family.path, "a tree intent is pending at this slot");
 	if (record.write) return changed(family.path, `a ${record.write.kind} is pending at this slot`);
+	const redirect = moveRedirectOf(record);
+	if (redirect) return changed(family.path, `the slot carries a move redirect: ${redirect}; a backup never takes it`);
 	switch (record.disposition) {
 		case "vacant":
 			return {};

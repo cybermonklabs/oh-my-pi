@@ -135,6 +135,12 @@ export interface MoveRecord {
 	 * `rebindAtCommit`, whose entries name this move's operation ID): recovery re-admits with it.
 	 */
 	readonly producerId?: string;
+	/**
+	 * `rebindAtCommit`: the producer `producerId` is relocated from the source slot. Its prepared `rebinding` entries
+	 * name this move's operation ID; the `destination-active` commit decides them, and recovery activates them from this
+	 * record (D.9 "the move record names the prepared entry, so recovery resumes or cancels it").
+	 */
+	readonly rebind?: boolean;
 }
 
 const MOVE_PHASES: Record<MoveRecord["phase"], true> = {
@@ -142,6 +148,39 @@ const MOVE_PHASES: Record<MoveRecord["phase"], true> = {
 	"source-active": true,
 	"destination-active": true,
 };
+
+/**
+ * The slot is the source of its own incarnation's committed move (`destination-active`): authority moved to the
+ * destination, and the source name is a read-only snapshot (design M.3).
+ */
+export function isCommittedMoveSource(record: DecisionBody): boolean {
+	const move = record.move;
+	return (
+		move?.role === "source" && move.phase === "destination-active" && move.source.incarnation === record.incarnation
+	);
+}
+
+/**
+ * Why a backup recovery may not take this slot (D.8: a slot "carrying a move redirect refuses `changed`"): a committed
+ * move made another slot authoritative, or an interrupted move reserved this slot for its destination. `undefined`
+ * when no move redirects it (no move, an attempt that ended `source-active`, a prepared move whose source this slot
+ * still is, or the destination a committed move made authoritative).
+ */
+export function moveRedirectOf(record: DecisionBody): string | undefined {
+	const move = record.move;
+	if (move?.role === "source" && move.phase === "destination-active") {
+		return `its journal moved to ${move.destination.path} (move ${move.operationId})`;
+	}
+	if (move?.role === "destination" && move.phase === "prepared") {
+		return `an interrupted move from ${move.source.path} reserved it (move ${move.operationId})`;
+	}
+	return undefined;
+}
+
+/** The disposition a cancelled retirement returns to: a committed move's source stays read-only (design M.3). */
+export function retiredFrom(record: DecisionBody): "active" | "read-only" {
+	return isCommittedMoveSource(record) ? "read-only" : "active";
+}
 
 /** The changed extent of an in-place write and the SHA-256 (hex) of its intended bytes. */
 export interface WriteExtent {
@@ -357,6 +396,7 @@ function isMove(value: unknown): value is MoveRecord {
 	if (!isObject(destination) || !("path" in destination) || !("slotKey" in destination)) return false;
 	if (typeof destination.path !== "string" || typeof destination.slotKey !== "string") return false;
 	if (!absentOr(value, "producerId", field => typeof field === "string")) return false;
+	if (!absentOr(value, "rebind", field => typeof field === "boolean")) return false;
 	return absentOr(value, "retained", field => typeof field === "boolean");
 }
 
