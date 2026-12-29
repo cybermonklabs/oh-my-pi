@@ -485,6 +485,7 @@ import { semanticToolResult } from "./checkpoint-entries";
 import {
 	branchFactsReducer,
 	modeNotesReducer,
+	cooldownRateLimited,
 	MODEL_COOLDOWN_ENTRY_TYPE,
 	type ModelCooldownEntryData,
 	sessionFactsReducer,
@@ -773,6 +774,7 @@ import {
 } from "./turn-persistence";
 import {
 	type AbandonedAnswer,
+	type RateLimitEnd,
 	type RetryFallbackStateSnapshot,
 	type RouteHolds,
 	TurnRecovery,
@@ -819,6 +821,7 @@ import {
 	cfgProvidersCacheWarming,
 	cfgProvidersCacheRetention,
 	cfgRetryModelFallback,
+	cfgRetryRateLimitMaxTotalDelayMs,
 	cfgRetryUsageAwareFallback,
 	cfgSampling,
 	cfgSkillful,
@@ -5896,6 +5899,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#recovery.abandonedAnswer;
 	}
 
+	/** The latest turn `retry.rateLimitMaxTotalDelayMs` ended, when its provider named a time; ACP and RPC mode report it. */
+	get rateLimitEnd(): RateLimitEnd | undefined {
+		return this.#recovery.rateLimitEnd;
+	}
+
 	/** Records and announces a refused request of this session's own agent loop. */
 	reportCostCapRefusal(refusal: CostCapRefusal): void {
 		this.#costCapRefusal = refusal;
@@ -6081,8 +6089,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				case "model":
 					this.#routePass = { passedOver: answer.passedOver, capped: answer.capped };
 					return this.#routeChoice(answer.candidate, serving);
-				case "wait":
-					return { wait: Math.max(0, answer.cooling.untilMs - Date.now()) };
+				case "wait": {
+					const wait = Math.max(0, answer.cooling.untilMs - Date.now());
+					this.#recovery.noteRouteWait(answer.cooling, wait);
+					return { wait };
+				}
 				case "blocked":
 					return this.#blockRun(this.#router.stopFor(answer.cooling));
 				case "none": {
@@ -6379,6 +6390,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#recordCooldownEntry(cooldown: RecordedCooldown): void {
 		const data: ModelCooldownEntryData = { route: cooldown.route, untilMs: cooldown.untilMs, cause: cooldown.cause };
 		if (cooldown.walkOnly) data.walkOnly = true;
+		if (cooldown.rateLimited) data.rateLimited = true;
 		this.sessionManager.appendCustomEntry(MODEL_COOLDOWN_ENTRY_TYPE, data);
 	}
 
@@ -6389,7 +6401,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#restoreRecordedCooldowns(): void {
 		for (const { data } of this.sessionManager.readReducer(sessionFactsReducer).cooldowns) {
 			if (data.route) {
-				this.#modelRegistry.suppressSelector(data.route, data.untilMs, data.cause, data.walkOnly);
+				const rateLimited = cooldownRateLimited(data);
+				this.#modelRegistry.suppressSelector(data.route, data.untilMs, data.cause, data.walkOnly, rateLimited);
 			}
 		}
 	}
@@ -7778,7 +7791,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			for (const block of event.message.content) {
 				if (block.type === "toolCall") this.#runToolCallIds.add(block.id);
 			}
-			this.#cacheWarmer?.onResponse(event.message);
+			this.#cacheWarmer?.onResponse(event.message, cfgRetryRateLimitMaxTotalDelayMs.get(this.settings) > 0);
 			const deferred = this.#deferredTitle;
 			if (deferred && !deferred.replied) {
 				deferred.words += titleContextWordCount(event.message);
@@ -13862,7 +13875,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * @throws {AgentBusyError} when another turn claims the session between the interrupt and the continuation.
 	 * @throws {Error} when there is no conversation to resume.
 	 * @throws {ModelCooldownError} when the continuation's run ended before any request: every route it may take is
-	 *   cooling past `retry.maxDelayMs` (its `stop` has the code `model_cooldown`, retryable, the route whose
+	 *   cooling past `retry.maxDelayMs`, or after a rate limit past what is left of
+	 *   `retry.rateLimitMaxTotalDelayMs` (its `stop` has the code `model_cooldown`, retryable, the route whose
 	 *   cooldown ends soonest and that deadline), or no route may serve it (`no_route`, not retryable, naming the
 	 *   requested model; the `fail-closed` usage reserve policy's refusal among them). The input stays in the session
 	 *   for the next turn.

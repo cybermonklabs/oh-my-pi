@@ -2,7 +2,7 @@ import { type MessagePort, parentPort } from "node:worker_threads";
 import { Type } from "@oh-my-pi/omptype/typebox";
 import { type AgentTool, normalizeTools } from "@oh-my-pi/pi-agent-core";
 import { type Api, type Context, type Model, streamSimple } from "@oh-my-pi/pi-ai";
-import type { ModelRegistry } from "../../src/config/model-registry";
+import type { ModelRegistry, SelectorCooldown } from "../../src/config/model-registry";
 import type { WorkerThreadLink } from "../../src/thread/protocol";
 import { type RpcFrame, RpcLink } from "../../src/thread/rpc";
 import { authService } from "../../src/thread/services/auth";
@@ -50,6 +50,8 @@ export interface MirrorProbe {
 	refreshRuntimeProviders(registry: ModelRegistry): Promise<void>;
 	/** Read credential-scoped cache rows through the owner, adopting the roster before returning. */
 	hydrateCredentialScopedModelCaches(registry: ModelRegistry, providers?: readonly string[]): Promise<void>;
+	/** Record on the mirror that `selector` cools until `untilMs` after a rate limit, and return what stands there. */
+	coolForRateLimit(registry: ModelRegistry, selector: string, untilMs: number): Promise<SelectorCooldown>;
 	/** Register a provider on the mirror itself; returns whether the mirror then serves it. */
 	registerLocally(registry: ModelRegistry, provider: string): Promise<boolean>;
 }
@@ -138,6 +140,8 @@ const probe: MirrorProbe = {
 	refreshRuntimeProviders: registry => registry.refreshRuntimeProviders("online"),
 	hydrateCredentialScopedModelCaches: (registry, providers) =>
 		registry.hydrateCredentialScopedModelCaches(providers === undefined ? undefined : new Set(providers)),
+	coolForRateLimit: async (registry, selector, untilMs) =>
+		registry.suppressSelector(selector, untilMs, "error: 429", undefined, true),
 	registerLocally: async (registry, provider) => {
 		registry.registerProvider(
 			provider,

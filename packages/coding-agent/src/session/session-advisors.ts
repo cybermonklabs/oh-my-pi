@@ -2760,6 +2760,7 @@ export class SessionAdvisors {
 		const failure: RouteFailure = refusal
 			? { cause: "refusal", errorMessage }
 			: { cause: usageLimit ? "usage" : "error", retryAfterMs, errorMessage };
+		if (!refusal && !usageLimit && assistantFailure?.errorStatus === 429) failure.rateLimited = true;
 		if (refusal && !AIError.isCyberPolicyRefusal(assistantFailure)) advisor.refusedRoutes.add(currentRoute);
 		if (next.kind === "none") {
 			// No other route can serve and none is cooling. A provider block is waited out, and any other failure is

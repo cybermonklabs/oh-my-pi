@@ -575,6 +575,7 @@ When a turn fails, `session/prompt` answers with an error. Its `data` is the `er
 
 - `retryable: true`: a new try can succeed later.
 - `code`: `model_cooldown` (every model the turn may use is held back; a prompt after `retryAtMs` can be served), `context_overflow`, `no_route` or `cost_cap` when omp asked no model, and `cyber_policy` when OpenAI refused the content.
+- `retryAtMs`: when to try again (epoch ms). It comes with `model_cooldown`, and with a provider's HTTP 429 that ended the turn because `retry.rateLimitMaxTotalDelayMs` left no room for the wait the provider named.
 - No `retryable`: omp does not know whether a new try helps.
 
 An answer without content is a failed turn too, once omp gave up asking again: the error has `retryable: true`. So is a `/compact` or `/handoff` that fails or that an extension does not allow, but not one that finds nothing to compact.
