@@ -116,11 +116,14 @@ function isReleaseHeading(line: string): boolean {
 }
 
 /**
- * A heading that starts a section: `## [<title>]` (`[Unreleased]`, a release, or another
- * bracketed title such as `[Upgrade notes]`) or a release heading in any form the application reads.
+ * A heading that starts a section: every line that starts with `## `, as in `/changelog`, which
+ * ends the release it is reading at any such line. A section is `[Unreleased]`, a release (see
+ * {@link isReleaseHeading}), or another section such as `## [Upgrade notes]` or `## Upgrade notes`,
+ * which is no release: its notes are never promoted, never count as released and never count
+ * toward the releases a collapse keeps.
  */
 function isSectionHeading(line: string): boolean {
-	return /^## \[[^\]]+\]/.test(line) || isReleaseHeading(line);
+	return line.startsWith("## ");
 }
 
 function isSubsectionHeading(line: string): boolean {
@@ -311,7 +314,7 @@ function subsectionHasItem(subsection: Subsection, itemLines: readonly string[])
 function collectReleasedItemKeys(document: ChangelogDocument): Set<string> {
 	const keys = new Set<string>();
 	for (const section of document.sections) {
-		if (section.title === "Unreleased") continue;
+		if (!isReleaseHeading(section.heading)) continue;
 		for (const subsection of section.subsections) {
 			for (const item of parseItems(subsection.lines)) {
 				const key = itemTextKey(item.lines);
@@ -323,11 +326,13 @@ function collectReleasedItemKeys(document: ChangelogDocument): Set<string> {
 }
 
 /**
- * Drop items from [Unreleased] that already appear verbatim in a released
+ * Drop items from [Unreleased] that already appear verbatim in a release
  * section — the residue of a release that copied [Unreleased] into the new
  * version section without clearing it. The released copy is authoritative, so
- * the Unreleased duplicate is removed. Runs before promotion (while parse line
- * numbers are still real) and only ever mutates the Unreleased section.
+ * the Unreleased duplicate is removed. Only a release heading's section counts
+ * as released: a note under `## Upgrade notes` is its own section, never
+ * dropped here and never the reason for a drop. Runs before promotion (while
+ * parse line numbers are still real) and only ever mutates the Unreleased section.
  */
 function dropUnreleasedDuplicatesOfReleased(
 	document: ChangelogDocument,
@@ -648,10 +653,18 @@ export function collapseChangelogTail(
 	};
 }
 
+/**
+ * Normalize a changelog. An item added since the baseline (`promotableAddedItemStartLines`) is
+ * promoted to [Unreleased] only when the section it sits under in this content is a release that
+ * was already released at the baseline (its title in `releasedAtBaseline`; every release when that
+ * set is not given). Where Git put the release heading in the diff does not matter: the notes of a
+ * release cut since the baseline stay in it, and a section that is no release keeps its notes.
+ */
 export function fixChangelogContent(
 	content: string,
 	promotableAddedItemStartLines: ReadonlySet<number>,
 	historicalReleasedItemKeys: ReadonlySet<string> = new Set<string>(),
+	releasedAtBaseline?: ReadonlySet<string>,
 ): FixChangelogContentResult {
 	const document = parseChangelog(content);
 	let unreleased = document.sections.find(section => section.title === "Unreleased");
@@ -660,7 +673,8 @@ export function fixChangelogContent(
 	const droppedReleasedDuplicates = dropUnreleasedDuplicatesOfReleased(document, historicalReleasedItemKeys);
 
 	for (const section of document.sections) {
-		if (section.title === "Unreleased") continue;
+		if (!isReleaseHeading(section.heading)) continue;
+		if (releasedAtBaseline && !releasedAtBaseline.has(section.title)) continue;
 
 		for (const subsection of section.subsections) {
 			const items = parseItems(subsection.lines).filter(item => promotableAddedItemStartLines.has(item.startLine));
@@ -707,10 +721,15 @@ function itemKey(pathName: string, text: string): string {
 	return `${pathName}\0${normalizeItemText(text)}`;
 }
 
+/**
+ * The new-file line numbers, by changelog path, of list items `diffText` adds that are neither
+ * moves (paired with the same item's removal) nor edits (paired with an unpaired removal in the same
+ * hunk). Whether such an item is promoted depends on the section it sits under in the new file
+ * ({@link fixChangelogContent}), not on what else its hunk adds.
+ */
 export function collectPromotableAddedItemLines(diffText: string): Map<string, Set<number>> {
 	const candidates: AddedItemCandidate[] = [];
 	const removals: RemovedItemOccurrence[] = [];
-	const addedReleaseHeadingHunks = new Set<string>();
 	let currentPath = "";
 	let newLine = 0;
 	let hunkIndex = -1;
@@ -739,10 +758,6 @@ export function collectPromotableAddedItemLines(diffText: string): Map<string, S
 		const text = rawLine.slice(1);
 		const hunk = { path: currentPath, index: hunkIndex };
 		if (marker === "+") {
-			const hunkKeyValue = hunkKey(hunk);
-			if (isSectionHeading(text)) {
-				addedReleaseHeadingHunks.add(hunkKeyValue);
-			}
 			if (isListItemLine(text)) {
 				candidates.push({
 					path: currentPath,
@@ -803,7 +818,7 @@ export function collectPromotableAddedItemLines(diffText: string): Map<string, S
 	const linesByPath = new Map<string, Set<number>>();
 	for (const candidate of candidates) {
 		const key = hunkKey(candidate.hunk);
-		if (candidate.pairedWithRemoval || addedReleaseHeadingHunks.has(key)) continue;
+		if (candidate.pairedWithRemoval) continue;
 		const unpairedRemovalCount = unpairedRemovalCountByHunk.get(key) ?? 0;
 		if (unpairedRemovalCount > 0) {
 			unpairedRemovalCountByHunk.set(key, unpairedRemovalCount - 1);
@@ -950,6 +965,20 @@ async function changelogDiff(repoRoot: string, since: string, paths: readonly st
 	return git(["diff", "--unified=0", "--no-color", "--no-ext-diff", since, "--", ...paths], repoRoot);
 }
 
+/**
+ * The titles of the release sections `changelogPath` held at `since`; none when it did not exist
+ * there (or git cannot read it), so then no item of it is promoted.
+ */
+async function baselineReleaseTitles(repoRoot: string, since: string, changelogPath: string): Promise<Set<string>> {
+	const titles = new Set<string>();
+	const content = await gitMaybe(["show", `${since}:${changelogPath}`], repoRoot);
+	if (content === undefined) return titles;
+	for (const section of parseChangelog(splitArchiveFooter(content).body).sections) {
+		if (isReleaseHeading(section.heading)) titles.add(section.title);
+	}
+	return titles;
+}
+
 export async function runChangelogFixer(options: RunChangelogFixerOptions = {}): Promise<RunChangelogFixerResult> {
 	const repoRoot = await resolveRepoRoot(options.repoRoot);
 	const since = await resolveSince(repoRoot, options.since);
@@ -971,10 +1000,12 @@ export async function runChangelogFixer(options: RunChangelogFixerOptions = {}):
 			historicalRecovery === undefined
 				? currentContent
 				: rebuildReleasedSectionsFromHistory(currentContent, historicalRecovery.sectionsByTitle);
+		const promotable = addedItemLines.get(changelogPath);
 		const result = fixChangelogContent(
 			recoveredContent,
-			addedItemLines.get(changelogPath) ?? new Set<number>(),
+			promotable ?? new Set<number>(),
 			historicalRecovery?.itemKeys ?? new Set<string>(),
+			promotable ? await baselineReleaseTitles(repoRoot, since, changelogPath) : undefined,
 		);
 
 		let body = result.content;

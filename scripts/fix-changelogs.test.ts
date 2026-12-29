@@ -34,7 +34,7 @@ describe("collectPromotableAddedItemLines", () => {
 		expect(lines.get("packages/example/CHANGELOG.md")).toEqual(new Set([12, 33]));
 	});
 
-	it("does not promote items from newly added release sections", () => {
+	it("lists items added with a release heading, whose section decides their promotion", () => {
 		const diff = [
 			"diff --git a/packages/example/CHANGELOG.md b/packages/example/CHANGELOG.md",
 			"--- a/packages/example/CHANGELOG.md",
@@ -52,7 +52,8 @@ describe("collectPromotableAddedItemLines", () => {
 
 		const lines = collectPromotableAddedItemLines(diff);
 
-		expect(lines.get("packages/example/CHANGELOG.md")).toBeUndefined();
+		// Not by hunk: fixChangelogContent keeps them, as items of a release new since the baseline.
+		expect(lines.get("packages/example/CHANGELOG.md")).toEqual(new Set([7, 8]));
 	});
 });
 
@@ -283,6 +284,109 @@ describe("fixChangelogContent", () => {
 		expect(result.droppedReleasedDuplicates).toBe(0);
 		expect(result.removedEmptyHeadings).toBe(0);
 		expect(result.content).toBe(content);
+	});
+
+	it("promotes an added item by the release it sits under, not by the hunk that added it", () => {
+		const content = [
+			"# Changelog",
+			"",
+			"## [Unreleased]",
+			"",
+			"## 1.5.0",
+			"",
+			"### Fixed",
+			"",
+			"- Fix in the release cut since the baseline.",
+			"",
+			"## [1.4.0]",
+			"",
+			"### Fixed",
+			"",
+			"- Fix added to a release that was already out.",
+			"",
+		].join("\n");
+
+		const result = fixChangelogContent(content, new Set([9, 15]), new Set(), new Set(["1.4.0"]));
+
+		expect(result.promotedItems).toBe(1);
+		expect(result.content).toBe(
+			[
+				"# Changelog",
+				"",
+				"## [Unreleased]",
+				"",
+				"### Fixed",
+				"",
+				"- Fix added to a release that was already out.",
+				"",
+				"## 1.5.0",
+				"",
+				"### Fixed",
+				"",
+				"- Fix in the release cut since the baseline.",
+				"",
+				"## [1.4.0]",
+				"",
+			].join("\n"),
+		);
+	});
+
+	it("keeps a note under a heading that is no release, whatever a release holds", () => {
+		const note = "- Upgrade a remote worker before restarting it.";
+		for (const heading of ["## [Upgrade notes]", "## Upgrade notes"]) {
+			const content = [
+				"# Changelog",
+				"",
+				"## [Unreleased]",
+				"",
+				heading,
+				"",
+				"### Fixed",
+				"",
+				note,
+				"",
+				"## [1.4.0]",
+				"",
+				"### Fixed",
+				"",
+				note,
+				"",
+			].join("\n");
+
+			// No baseline set: every release counts as released, and still the section that is none keeps its note.
+			const result = fixChangelogContent(content, new Set([9]));
+
+			expect(result.droppedReleasedDuplicates).toBe(0);
+			expect(result.promotedItems).toBe(0);
+			expect(result.content).toBe(content);
+		}
+	});
+
+	it("keeps an Unreleased note that only a section that is no release also holds", () => {
+		const note = "- Upgrade a remote worker before restarting it.";
+		for (const heading of ["## [Upgrade notes]", "## Upgrade notes"]) {
+			const content = [
+				"# Changelog",
+				"",
+				"## [Unreleased]",
+				"",
+				"### Fixed",
+				"",
+				note,
+				"",
+				heading,
+				"",
+				"### Fixed",
+				"",
+				note,
+				"",
+			].join("\n");
+
+			const result = fixChangelogContent(content, new Set());
+
+			expect(result.droppedReleasedDuplicates).toBe(0);
+			expect(result.content).toBe(content);
+		}
 	});
 });
 
@@ -680,6 +784,91 @@ describe("runChangelogFixer release headings", () => {
 
 			expect(result.changedFiles).toEqual([]);
 			expect(await Bun.file(path.join(repoRoot, changelogPath)).text()).toBe(cut);
+		} finally {
+			await fs.rm(repoRoot, { recursive: true, force: true });
+		}
+	});
+
+	it("keeps a release cut's note when git puts the release heading in an earlier hunk", async () => {
+		const changelogPath = "packages/foo/CHANGELOG.md";
+		const note = "- Upgrade a remote worker before restarting it.";
+		const tagged = [
+			"# Changelog",
+			"",
+			"## [Unreleased]",
+			"",
+			"### Fixed",
+			"",
+			"- Existing work.",
+			"",
+			"## [1.4.0]",
+			"",
+			"### Fixed",
+			"",
+			"- Old fix.",
+			"",
+		].join("\n");
+		const cut = tagged
+			.replace("### Fixed", "## 1.5.0\n\n### Fixed")
+			.replace("- Existing work.", `- Existing work.\n${note}`);
+		const repoRoot = await changelogRepo(changelogPath, tagged);
+		try {
+			await Bun.write(path.join(repoRoot, changelogPath), cut);
+			const git = gitIn(repoRoot);
+			await git("commit", "-am", "release 1.5.0");
+			const hunks = (await git("diff", "--unified=0", "v1.0.0", "--", changelogPath)).text().split("\n@@ ").slice(1);
+			expect(hunks.filter(hunk => hunk.includes("+## 1.5.0"))).toHaveLength(1);
+			expect(hunks.find(hunk => hunk.includes(`+${note}`))).not.toContain("+## 1.5.0");
+
+			const result = await runChangelogFixer({ repoRoot });
+
+			expect(result.changedFiles).toEqual([]);
+			expect(await Bun.file(path.join(repoRoot, changelogPath)).text()).toBe(cut);
+		} finally {
+			await fs.rm(repoRoot, { recursive: true, force: true });
+		}
+	});
+
+	it("still promotes an item added since the tag to a release that was already out", async () => {
+		const changelogPath = "packages/foo/CHANGELOG.md";
+		const tagged = [
+			"# Changelog",
+			"",
+			"## [Unreleased]",
+			"",
+			"## [1.0.0]",
+			"",
+			"### Fixed",
+			"",
+			"- Fix one.",
+			"",
+		].join("\n");
+		const repoRoot = await changelogRepo(changelogPath, tagged);
+		try {
+			await Bun.write(path.join(repoRoot, changelogPath), tagged.replace("- Fix one.", "- Fix one.\n- Late fix."));
+			await gitIn(repoRoot)("commit", "-am", "late fix");
+
+			const result = await runChangelogFixer({ repoRoot });
+
+			expect(result.changedFiles.map(file => file.promotedItems)).toEqual([1]);
+			expect(await Bun.file(path.join(repoRoot, changelogPath)).text()).toBe(
+				[
+					"# Changelog",
+					"",
+					"## [Unreleased]",
+					"",
+					"### Fixed",
+					"",
+					"- Late fix.",
+					"",
+					"## [1.0.0]",
+					"",
+					"### Fixed",
+					"",
+					"- Fix one.",
+					"",
+				].join("\n"),
+			);
 		} finally {
 			await fs.rm(repoRoot, { recursive: true, force: true });
 		}
