@@ -345,6 +345,11 @@ export interface SingleResult {
 	/** Retains {@link AgentProgress.advisor} after the advised session is disposed. */
 	advisor?: boolean;
 	error?: string;
+	/**
+	 * True when the launch was refused its agent id (another agent holds it): it never had an agent of its own, so
+	 * nothing it handed a release hook to can still call it.
+	 */
+	refused?: boolean;
 	aborted?: boolean;
 	abortReason?: string;
 	/** Aggregated usage from the subprocess, accumulated incrementally from message_end events. */

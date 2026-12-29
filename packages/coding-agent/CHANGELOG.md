@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- With `--no-session` or an SDK session on `SessionManager.inMemory()`, eval `agent()` calls, eval workpool runs and launches refused because another agent holds the name no longer leave their temporary directory behind once the session and the agent have ended.
+- With `--no-session` or an SDK session on `SessionManager.inMemory()`, a vibe worker's temporary directory leaves the `agent://` and `history://` search list when its parent session ends.
+- An SDK session whose disposal is refused because a project move is under way stays fully in use: it keeps its agent, listeners and tool cleanup until the disposal that ends it.
+- A cleanup that a tool registers with `ToolSession.registerDisposeCallback` after its session or advisor slate has ended now runs at once, and one cleanup that throws no longer stops the others.
+
 ## [19.9.0] - 2026-12-29
 
 ### Breaking Changes

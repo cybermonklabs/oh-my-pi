@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, vi } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -23,7 +23,7 @@ import {
 	resetRegisteredArtifactDirsForTests,
 } from "@oh-my-pi/pi-coding-agent/internal-urls/registry-helpers";
 import * as planHandoff from "@oh-my-pi/pi-coding-agent/plan-mode/plan-handoff";
-import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
+import { AgentIdOwnedError, AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
 import * as sdkModule from "@oh-my-pi/pi-coding-agent/sdk";
@@ -42,7 +42,8 @@ import {
 import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
 import type { SingleResult } from "@oh-my-pi/pi-coding-agent/task/task-details";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
-import { TempDir } from "@oh-my-pi/pi-utils";
+import { postmortem, TempDir } from "@oh-my-pi/pi-utils";
+import { sdkDisposeCallbacks } from "../helpers/dispose-callbacks";
 import { liveAfterGc } from "../helpers/gc";
 
 import { cfgRetryModelFallback } from "@oh-my-pi/pi-coding-agent/session/settings";
@@ -731,6 +732,234 @@ describe("structured subagent artifacts and results", () => {
 			await AgentLifecycleManager.global().dispose();
 			AgentRegistry.resetGlobalForTests();
 		}
+	});
+
+	describe("a retained temporary lease", () => {
+		/** A parent with no session file that runs its dispose callbacks as an SDK session does. */
+		function disposableParent(): { session: ToolSession; dispose(): void } {
+			const { registerDisposeCallback, isDisposed, dispose } = sdkDisposeCallbacks();
+			const parent = session();
+			parent.registerDisposeCallback = registerDisposeCallback;
+			parent.isDisposed = isDisposed;
+			return { session: parent, dispose };
+		}
+
+		/** Settle a kept-alive retained eval run under `parent`, adopting its agent as the executor does when `adopt`. */
+		async function settleKeptAlive(parent: ToolSession, adopt: boolean) {
+			vi.spyOn(executorModule, "runSubprocess").mockImplementation(async options => {
+				if (adopt) {
+					const ref = AgentRegistry.global().register({
+						id: options.id,
+						displayName: options.id,
+						kind: "sub",
+						session: null,
+						status: "idle",
+					});
+					AgentLifecycleManager.global().adopt(options.id, { idleTtlMs: 0, onRelease: options.onRelease }, ref);
+				}
+				return { ...result(), id: options.id };
+			});
+			return settle({ session: parent, invocationKind: "eval", keepAlive: true });
+		}
+
+		/** Every removal of a lease started since the test began, to await rather than guess at its end. */
+		const removals: Array<Promise<unknown>> = [];
+		/** Lease removals held until their promise settles, as the removal of a large directory takes a while. */
+		const heldRemovals = new Map<string, Promise<void>>();
+		const realRm = fs.rm;
+		/** Lease removals that fail, as a removal does on a directory it may not delete. */
+		const failingRemovals = new Set<string>();
+		beforeEach(() => {
+			vi.spyOn(fs, "rm").mockImplementation((target, options) => {
+				const removal = failingRemovals.has(String(target))
+					? Promise.reject(new Error("EACCES: permission denied"))
+					: (heldRemovals.get(String(target)) ?? Promise.resolve()).then(() => realRm(target, options));
+				removals.push(removal.catch(() => undefined));
+				return removal;
+			});
+		});
+
+		afterEach(async () => {
+			await AgentLifecycleManager.global().dispose();
+			AgentLifecycleManager.resetGlobalForTests();
+			AgentRegistry.resetGlobalForTests();
+			removals.length = 0;
+			heldRemovals.clear();
+			failingRemovals.clear();
+		});
+
+		/** The lease removals started so far, and what each of them went on to do. */
+		const settleRemovals = async (): Promise<void> => {
+			await Promise.all(removals);
+		};
+
+		it("is removed when its parent session is disposed", async () => {
+			mockDiscovery();
+			const parent = disposableParent();
+			const settled = await settleKeptAlive(parent.session, false);
+			expect(artifactsDirsFromRegistry()).toEqual([settled.artifactsDir]);
+			parent.dispose();
+			await settleRemovals();
+			expect(artifactsDirsFromRegistry()).toEqual([]);
+			await expect(fs.stat(settled.artifactsDir)).rejects.toThrow();
+		});
+
+		it("outlives its disposed parent while the lifecycle holds its agent", async () => {
+			mockDiscovery();
+			const parent = disposableParent();
+			const settled = await settleKeptAlive(parent.session, true);
+			parent.dispose();
+			await settleRemovals();
+			expect(artifactsDirsFromRegistry()).toEqual([settled.artifactsDir]);
+			expect(await AgentLifecycleManager.global().release(settled.result.id)).toBe(true);
+			expect(artifactsDirsFromRegistry()).toEqual([]);
+			await expect(fs.stat(settled.artifactsDir)).rejects.toThrow();
+		});
+
+		/** An agent other than the launch's, holding the id `Taken`, adopted by the lifecycle without the launch's hook. */
+		function adoptOtherTaken(): void {
+			const other = AgentRegistry.global().register({
+				id: "Taken",
+				displayName: "Taken",
+				kind: "sub",
+				session: null,
+				status: "idle",
+			});
+			AgentLifecycleManager.global().adopt("Taken", { idleTtlMs: 0 }, other);
+		}
+
+		it.each([
+			["held the id before the launch", true],
+			["took the id while the launch was starting", false],
+		])("is removed when a launch another agent that %s made refused", async (_name, before) => {
+			// The executor refuses such a launch before it opens a session, so no release hook ever comes for it. The
+			// other agent may take the id after the launch picked it (two parents choosing the same label), so the other
+			// ref being new tells nothing of whose launch it was.
+			mockDiscovery();
+			const parent = disposableParent();
+			if (before) adoptOtherTaken();
+			const leases: string[] = [];
+			vi.spyOn(executorModule, "runSubprocess").mockImplementation(async options => {
+				leases.push(options.artifactsDir ?? "");
+				if (!before) adoptOtherTaken();
+				// As the executor reports a launch refused its id.
+				return {
+					...result(),
+					id: options.id,
+					exitCode: 1,
+					error: new AgentIdOwnedError("Taken").message,
+					refused: true,
+				};
+			});
+			await runStructuredSubagent(request({ session: parent.session, identity: { id: "Taken" }, detached: true }));
+			expect(artifactsDirsFromRegistry()).toEqual(leases);
+			parent.dispose();
+			await settleRemovals();
+			expect(AgentLifecycleManager.global().has("Taken")).toBe(true);
+			expect(artifactsDirsFromRegistry()).toEqual([]);
+			await expect(fs.stat(leases[0]!)).rejects.toThrow();
+		});
+
+		it("is removed at once when its parent was disposed before the run ended", async () => {
+			mockDiscovery();
+			const parent = disposableParent();
+			vi.spyOn(executorModule, "runSubprocess").mockImplementation(async options => {
+				parent.dispose();
+				return { ...result(), id: options.id };
+			});
+			const settled = await settle({ session: parent.session, invocationKind: "eval", keepAlive: true });
+			await settleRemovals();
+			expect(artifactsDirsFromRegistry()).toEqual([]);
+			await expect(fs.stat(settled.artifactsDir)).rejects.toThrow();
+		});
+
+		it.each(["session", "caller"] as const)(
+			"keeps artifacts through deferred child cleanup after release by the %s",
+			async owner => {
+				mockDiscovery();
+				const childShutdown = Promise.withResolvers<void>();
+				vi.spyOn(executorModule, "runSubprocess").mockImplementation(async options => {
+					options.onCleanupDeferred?.(childShutdown.promise);
+					return { ...result(), id: options.id };
+				});
+
+				const parent = disposableParent();
+				const retained: Array<() => Promise<void>> = [];
+				const settled = await settle(
+					owner === "session"
+						? { session: parent.session, invocationKind: "eval", keepAlive: true }
+						: { detached: true, onArtifactsRetained: release => retained.push(release) },
+				);
+				if (owner === "session") parent.dispose();
+				else {
+					expect(retained).toHaveLength(1);
+					await retained[0]!();
+				}
+				await settleRemovals();
+				expect(artifactsDirsFromRegistry()).toEqual([settled.artifactsDir]);
+				expect((await fs.stat(settled.artifactsDir)).isDirectory()).toBe(true);
+				childShutdown.resolve();
+				// One turn of the event loop: the release that waited on the child's shutdown starts the removal.
+				await Bun.sleep(0);
+				await settleRemovals();
+				expect(artifactsDirsFromRegistry()).toEqual([]);
+				await expect(fs.stat(settled.artifactsDir)).rejects.toThrow();
+			},
+		);
+
+		it("leaves the list when removing it fails", async () => {
+			// Nothing reads the directory once its parent and its agent let go of it, so a failed removal must not keep
+			// every later `agent://` and `history://` lookup reading it.
+			mockDiscovery();
+			const parent = disposableParent();
+			const settled = await settleKeptAlive(parent.session, false);
+			failingRemovals.add(settled.artifactsDir);
+			try {
+				parent.dispose();
+				await settleRemovals();
+				expect(artifactsDirsFromRegistry()).toEqual([]);
+				expect((await fs.stat(settled.artifactsDir)).isDirectory()).toBe(true);
+			} finally {
+				await realRm(settled.artifactsDir, { recursive: true, force: true });
+			}
+		});
+
+		it("holds a process exit until its removal ends", async () => {
+			// The last holder often lets go as its session ends, just before the process exits.
+			mockDiscovery();
+			const realRegister = postmortem.register;
+			const exitWaits = new Map<string, { wait: () => unknown; exitOnly?: boolean; cancelled: boolean }>();
+			vi.spyOn(postmortem, "register").mockImplementation((id, callback, options) => {
+				const cancel = realRegister(id, callback, options);
+				const entry = {
+					wait: () => callback(postmortem.Reason.EXIT),
+					exitOnly: options?.exitOnly,
+					cancelled: false,
+				};
+				exitWaits.set(id, entry);
+				return () => {
+					entry.cancelled = true;
+					cancel();
+				};
+			});
+			const parent = disposableParent();
+			const settled = await settleKeptAlive(parent.session, false);
+			const finishRemoval = Promise.withResolvers<void>();
+			heldRemovals.set(settled.artifactsDir, finishRemoval.promise);
+			parent.dispose();
+			const exitWait = exitWaits.get(`artifacts-removal:${settled.artifactsDir}`);
+			expect(exitWait).toMatchObject({ exitOnly: true, cancelled: false });
+			let exited = false;
+			const exiting = Promise.resolve(exitWait?.wait()).then(() => {
+				exited = true;
+			});
+			await Bun.sleep(0);
+			expect(exited).toBe(false);
+			finishRemoval.resolve();
+			await exiting;
+			await expect(fs.stat(settled.artifactsDir)).rejects.toThrow();
+			expect(exitWait?.cancelled).toBe(true);
+		});
 	});
 
 	it("reports a run that failed before yielding as unavailable, not schema-invalid", async () => {
