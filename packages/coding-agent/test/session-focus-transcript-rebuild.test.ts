@@ -25,8 +25,11 @@ import type {
 	TranscriptSessionContextOptions,
 } from "@oh-my-pi/pi-coding-agent/session/session-context";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import type { AgentProgress, TaskToolDetails } from "@oh-my-pi/pi-coding-agent/task/task-details";
+import { TempDir } from "@oh-my-pi/pi-utils";
 import { createInteractiveModeContext, renderTranscript } from "./helpers/interactive-mode-context";
+import { generateSession } from "./session/resume-tail-fixture";
 
 type ToolUpdate = Extract<AgentSessionEvent, { type: "tool_execution_update" }>;
 
@@ -214,7 +217,12 @@ function makeSession(
 		toolExecutionUpdate: (toolCallId: string) => activeToolUpdates.get(toolCallId),
 		getAsyncJobSnapshot: () => ({ running: runningJobIds.map(id => ({ id })) }),
 		hasBuiltInTool: () => true,
-		sessionManager: { getCwd: () => process.cwd(), getEntries: () => messages, getConversationTip: () => undefined },
+		sessionManager: {
+			getCwd: () => process.cwd(),
+			getEntries: () => messages,
+			getLeafId: () => null,
+			getConversationTip: () => undefined,
+		},
 	};
 
 	return {
@@ -703,6 +711,33 @@ describe("live Cursor focus recovery without another delta", () => {
 		release();
 		await Promise.all([returning, stuckEnd, ...arrivals]);
 		expect(count(ctx, "EXT_DURING_SWITCH")).toBe(1);
+	});
+
+	it("shows a subagent whose session was opened from its newest compaction on", async () => {
+		using dir = TempDir.createSync("@omp-focus-from-compaction-");
+		const { file } = await generateSession(dir.path(), 2 * 1024 * 1024, { lastBefore: 300 * 1024 });
+		const manager = await SessionManager.open(file, dir.path(), new FileSessionStorage(), {
+			suppressBreadcrumb: true,
+		});
+		try {
+			manager.appendMessage(user("NEWEST_REQUEST", 5) as Parameters<SessionManager["appendMessage"]>[0]);
+			const worker = makeSession([], false);
+			Object.assign(worker.session, {
+				sessionManager: manager,
+				buildTranscriptSessionContext: (options?: TranscriptSessionContextOptions) =>
+					manager.buildSessionContext({ transcript: true, ...options }),
+			});
+			const { ctx, focus } = createFixture(makeSession([], false), worker);
+			// Control: the entries before the compaction are not read yet, as after the revival of a parked subagent.
+			expect(manager.isHistoryLoaded()).toBe(false);
+			await focus.focusAgent("Worker");
+			expect({ focused: focus.focusedAgentId, newest: count(ctx, "NEWEST_REQUEST") }).toEqual({
+				focused: "Worker",
+				newest: 1,
+			});
+		} finally {
+			await manager.close();
+		}
 	});
 
 	it("does not draw below the divider what a compaction during the switch put behind it", async () => {

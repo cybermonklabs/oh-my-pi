@@ -260,7 +260,9 @@ export class SessionFocusController {
 			// reads of `target` already show, so nothing is drawn twice or into a replaced chat.
 			let arrivals = 0;
 			let shown: ShownByRebuild | undefined;
-			const newestStored = target.sessionManager.getEntries().at(-1)?.id;
+			// Not read from the entries: a session opened from its newest compaction lists them only once the
+			// rebuild has loaded its history.
+			const newestStored = target.sessionManager.getLeafId();
 			this.ctx.unsubscribe = target.subscribe(event => {
 				const arrival = ++arrivals;
 				const streamMessage = target.agent.state.streamMessage;
@@ -353,7 +355,7 @@ export class SessionFocusController {
 		target: AgentViewSession,
 		generation: number,
 		arrivals: () => number,
-		newestStored: string | undefined,
+		newestStored: string | null,
 		restoreAssistant: (message: AssistantMessage) => Promise<void>,
 	): Promise<{ shown: ShownByRebuild; restored: Promise<void> } | undefined> {
 		// A tool result emitted while nothing listened must be in the transcript rebuilt below.
