@@ -52,3 +52,44 @@ describe("RpcClient session event filter", () => {
 		}
 	});
 });
+
+describe("RpcClient waits for the agent's turn", () => {
+	const retried = { type: "agent_end", messages: [], isTerminal: false, yielded: false };
+	for (const [name, end] of [
+		["the run's end", { type: "agent_end", messages: [], isTerminal: true, yielded: true }],
+		["a wait for a background job", { type: "agent_end", messages: [], isTerminal: false, yielded: true }],
+		["the end an older runtime sends", { type: "agent_end", messages: [] }],
+	] as const) {
+		for (const wait of ["waitForIdle", "collectEvents"] as const) {
+			test(`${wait} passes over a retry and resolves at ${name}`, async () => {
+				const agent = fakeAgent();
+				const client = new RpcClient({ spawn: () => agent.proc });
+				try {
+					await client.start();
+					const nextAttempt = Promise.withResolvers<void>();
+					client.onEvent(event => {
+						if (event.type === "agent_start") nextAttempt.resolve();
+					});
+					let resolved = false;
+					const waiting = client[wait]().then(events => {
+						resolved = true;
+						return events?.map(event => event.type);
+					});
+
+					agent.emit(retried);
+					agent.emit(retried);
+					agent.emit({ type: "agent_start" });
+					await nextAttempt.promise;
+					expect(resolved).toBe(false);
+
+					agent.emit(end);
+					const types = await waiting;
+					if (wait === "collectEvents")
+						expect(types).toEqual(["agent_end", "agent_end", "agent_start", "agent_end"]);
+				} finally {
+					await client.stop();
+				}
+			});
+		}
+	}
+});

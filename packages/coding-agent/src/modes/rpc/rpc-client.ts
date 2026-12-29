@@ -16,7 +16,7 @@ import type { FileSink } from "bun";
 import type { BashResult } from "../../exec/bash-executor";
 import type { AgentSessionEvent, SessionStats } from "../../session/agent-session";
 import type { CacheWarmingMode } from "../../session/cache-warmer";
-import type { WireSessionEvent } from "../../session/loop-end-wire";
+import { fromWireEvent, type WireSessionEvent } from "../../session/loop-end-wire";
 import type { SessionEntry, SessionTreeNode } from "../../session/session-entries";
 import type { SessionLeaseReport } from "../../session/session-storage";
 import { MAX_RPC_FRAME_BYTES, MAX_RPC_REASSEMBLED_BYTES, RpcFrameDecoder, type RpcProtocolVersion } from "./rpc-frame";
@@ -226,6 +226,16 @@ function isAgentSessionEvent(value: unknown): value is AgentSessionEvent {
 	const type = value.type;
 	if (typeof type !== "string") return false;
 	return Object.hasOwn(sessionEventTypes, type);
+}
+
+/**
+ * Whether the agent finished its turn with this event. A loop end the agent goes on from by itself
+ * (a retry, a switch to another model, the turn after a compaction) does not count: the agent is
+ * still busy and refuses a prompt. An `agent_end` without the flags, from an older runtime, counts.
+ */
+function endsTurn(event: AgentEvent): boolean {
+	const decoded = fromWireEvent(event);
+	return decoded.type === "agent_end" || (decoded.type === "agent_pause" && decoded.yielded);
 }
 
 function isRpcSubagentLifecycleFrame(value: unknown): value is RpcSubagentLifecycleFrame {
@@ -1504,13 +1514,13 @@ export class RpcClient {
 
 	/**
 	 * Wait for agent to become idle (no streaming).
-	 * Resolves when agent_end event is received.
+	 * Resolves at the first `agent_end` the agent does not go on from by itself.
 	 */
 	waitForIdle(timeout = 60000): Promise<void> {
 		const { promise, resolve, reject } = Promise.withResolvers<void>();
 		let settled = false;
 		const unsubscribe = this.onEvent(event => {
-			if (event.type === "agent_end") {
+			if (endsTurn(event)) {
 				settled = true;
 				unsubscribe();
 				clearTimeout(timeoutId);
@@ -1536,7 +1546,7 @@ export class RpcClient {
 		let settled = false;
 		const unsubscribe = this.onEvent(event => {
 			events.push(event);
-			if (event.type === "agent_end") {
+			if (endsTurn(event)) {
 				settled = true;
 				unsubscribe();
 				clearTimeout(timeoutId);
