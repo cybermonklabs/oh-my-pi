@@ -350,16 +350,25 @@ function subagentRefs(): AgentRef[] {
  */
 const subagentExtensions: string[][] = [];
 
+/** Observes `session` unless it was observed before: a WeakRef to it, and the extension files it loaded. */
+function observeSession(session: object): void {
+	if (seen.has(session)) return;
+	seen.add(session);
+	observed.push(new WeakRef(session));
+	const runner = (session as unknown as AgentSession).extensionRunner;
+	subagentExtensions.push((runner?.getExtensionPaths() ?? []).map(file => path.basename(file)));
+}
+
 /** Observes each live subagent session not yet observed; kept out of the callers' frames. */
 function observeLiveSessions(): void {
-	for (const ref of subagentRefs()) {
-		if (!ref.session || seen.has(ref.session)) continue;
-		seen.add(ref.session);
-		observed.push(new WeakRef(ref.session));
-		const runner = (ref.session as unknown as AgentSession).extensionRunner;
-		subagentExtensions.push((runner?.getExtensionPaths() ?? []).map(file => path.basename(file)));
-	}
+	for (const ref of subagentRefs()) if (ref.session) observeSession(ref.session);
 }
+
+// Each subagent session also as the registry gets it: the polls run only inside the probe's waits, and a session that
+// started and parked outside them was never polled.
+AgentRegistry.global().onChange(event => {
+	if (event.ref.kind === "sub" && event.ref.session) observeSession(event.ref.session);
+});
 
 /** Whether no subagent is mid-turn: each wake turn a message started has ended. */
 function noSubagentRunning(): boolean {
