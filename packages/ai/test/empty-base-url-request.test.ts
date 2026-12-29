@@ -67,7 +67,8 @@ describe("a transport with no base URL of its own refuses before it sends", () =
 				const urls: string[] = [];
 				const fetch = async (input: string | URL | Request) => {
 					urls.push(input instanceof Request ? input.url : String(input));
-					return new Response("{}", { status: 599 });
+					// A status the transport does not send again: it resends a 5xx five times with backoff (15.5 s).
+					return new Response("{}", { status: 400 });
 				};
 				await stream(
 					{ ...rootlessModel("openai-responses", "openai"), baseUrl },
