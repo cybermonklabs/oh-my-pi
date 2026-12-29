@@ -29,8 +29,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # What is typed or pasted while omp starts, and pasted file paths.
-          - { probe: breaks, variant: reminder-control, commit: bbdaacd58cdbd310b17137ad3f20cbcf48556da0, plan: "plan_reminder.json", cases: "", need: "f461ae4a6d07d5da7051149ab8d10ef0aab71c9a" }
+          # The fork numbers and the turns ahead of a long session: 84e6630aa6e0 against its base, both builds on one machine.
+          - { probe: marks, variant: positions, commit: 84e6630aa6e00992f54e90bf46eccfd854778338, plan: "", cases: "positions", need: "bbdaacd58cdbd310b17137ad3f20cbcf48556da0" }
+          - { probe: marks, variant: times, commit: 84e6630aa6e00992f54e90bf46eccfd854778338, plan: "", cases: "times", need: "bbdaacd58cdbd310b17137ad3f20cbcf48556da0" }
+          - { probe: none, variant: marks-tests, commit: 84e6630aa6e00992f54e90bf46eccfd854778338, plan: "plan_marks.json", cases: "", need: "bbdaacd58cdbd310b17137ad3f20cbcf48556da0" }
     runs-on: ubuntu-24.04
     timeout-minutes: 75
     env:
@@ -104,6 +106,13 @@ jobs:
         run: |
           export PATH="$HOME/.bun/bin:$PATH"
           python3 -I tool/.github/line-tester/probe10.py
+      - name: The fork number of a long session, on both builds
+        if: matrix.probe == 'marks'
+        run: |
+          export PATH="$HOME/.bun/bin:$PATH"
+          sudo install -d -o "$(id -un)" /srv/lt4
+          df -h /
+          python3 -I tool/.github/line-tester/probe_marks.py
       - name: A subagent's view, a subagent's job
         if: matrix.probe == 'view' || matrix.probe == 'jobs' || matrix.probe == 'signs' || matrix.probe == 'pick'
         run: |

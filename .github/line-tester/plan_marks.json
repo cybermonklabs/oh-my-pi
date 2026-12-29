@@ -1,0 +1,38 @@
+[
+ {
+  "name": "5 fork marks: the tests of the commit as committed",
+  "edits": [],
+  "file": "test/session-manager/tree-position.test.ts",
+  "expect": []
+ },
+ {
+  "name": "5 fork marks: control, the index before the repair",
+  "edits": [
+   [
+    "packages/coding-agent/src/session/session-manager.ts",
+    "@bbdaacd58cdbd310b17137ad3f20cbcf48556da0",
+    ""
+   ]
+  ],
+  "file": "test/session-manager/tree-position.test.ts",
+  "expect": [
+   "reads the tree position after an off-branch user message without scanning back to the fork",
+   "reads the tree position a walk gives after a user message appended as a new root",
+   "keeps nothing per entry for the user turns of a session without forks, at 8,000 entries"
+  ]
+ },
+ {
+  "name": "5 fork marks: control, one line out of noteUserTurn (the build the probe compares against)",
+  "edits": [
+   [
+    "packages/coding-agent/src/session/session-manager.ts",
+    "\t\t\tif (known) return;\n",
+    "\t\t\treturn;\n"
+   ]
+  ],
+  "file": "test/session-manager/tree-position.test.ts",
+  "expect": [
+   "equals its definition after every step of generated sessions, also indexed out of file order"
+  ]
+ }
+]
