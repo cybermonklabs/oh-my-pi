@@ -20,10 +20,11 @@
 //   call of one is the session manager's on any receiver (a static call `SessionManager.x(` excepted), and so is the
 //   entry taken off its receiver rather than called (`sm.dropSession.bind(sm)`, `const { dropSession } = sm`).
 //   AgentSession and the extension and hook contexts declare `fork` and `newSession` too, so a call of one of those is
-//   the session manager's when it is made on a writer field (`this.#journal.newSession()`), or on a receiver named as
+//   the session manager's when it is made on a writer field (`this.#journal.newSession()`), on a receiver named as
 //   a session manager (MANAGER_RECEIVER of lib/writer-views.mjs: `sessionManager.fork()`,
-//   `config.sessionManager.newSession()`), whatever its type. A site with more calls than its keep counts, or fewer, is
-//   reported too.
+//   `config.sessionManager.newSession()`), or on a name that takes one of those (`managerAliasTracker` of the same
+//   file: `const mgr = manager; mgr.newSession()`, `const { manager: mgr } = host; mgr.newSession()`), whatever its
+//   type. A site with more calls than its keep counts, or fewer, is reported too.
 //
 // In session-manager.ts a member's call is followed when it is `this.x(` (a member of the caller's staticness),
 // `SessionManager.x(` (a static member) or `manager.x(` (an instance member: the manager a static member makes). A
@@ -31,7 +32,8 @@
 // member: a static member makes a manager of its own.
 //
 // What it cannot see: `fork` or `newSession` called on a full session manager held under a name MANAGER_RECEIVER
-// does not match (`const journal = SessionManager.create(…); journal.newSession()`); an entry called by a computed
+// does not match and no alias reaches (`const journal = SessionManager.create(…); journal.newSession()`); an entry
+// called by a computed
 // name (`sm[name](…)`) or by reflection; in session-manager.ts, a member reached through a manager the walk
 // does not follow (a name other than `this`, `SessionManager` or `manager`); and a class of packages/*/src outside
 // session-manager.ts that declares an entry other than those of SHARED_ENTRIES (a call of it would be read as the
@@ -45,7 +47,7 @@ import {
 	receiverName,
 	unwrap,
 } from "../lib/class-members.mjs";
-import { namedManager, ownField, writerFieldsOf } from "../lib/writer-views.mjs";
+import { managerAliasTracker, writerFieldsOf } from "../lib/writer-views.mjs";
 import { repoPath } from "../repo-path.mjs";
 
 const SCOPE = "packages/coding-agent/src/";
@@ -134,7 +136,8 @@ const KEEPS_THE_CONVERSATION = {
 
 /**
  * The entries that other classes declare too (AgentSession's `fork` and `newSession`, the extension and hook
- * contexts' `newSession`): the session manager's only on a writer field. Every other entry of FILE_CHANGE_ENTRIES is
+ * contexts' `newSession`): the session manager's only on a receiver that holds one (a writer field, a name of
+ * MANAGER_RECEIVER, or a name that takes one). Every other entry of FILE_CHANGE_ENTRIES is
  * declared by SessionManager alone, so a call of it is the session manager's on any receiver.
  */
 const SHARED_ENTRIES = new Set(["fork", "newSession"]);
@@ -315,21 +318,22 @@ export default {
 		const tracker = classMemberTracker(["AgentSession"]);
 		/** The writer fields of the file's classes: a shared entry called on one is the session manager's. */
 		const fields = writerFieldsOf(file);
+		/** The file's names that hold a session manager: a shared entry called on one of them is its own too. */
+		const aliases = managerAliasTracker(fields);
 		/** Each call or taking of an entry, in source order, with the AgentSession member it is in. */
 		const sites = [];
 		/** The member expressions that are a call's callee, so a member read anywhere else is a member taken. */
 		const callees = new Set();
 		const consider = (node, entry, receiver, what) => {
 			if (!Object.hasOwn(FILE_CHANGE_ENTRIES, entry)) return;
-			const onManager = ownField(receiver, fields) !== undefined || namedManager(unwrap(receiver));
-			if (SHARED_ENTRIES.has(entry) && !onManager) return;
 			const object = unwrap(receiver);
 			// `SessionManager.x(` is a static member's call, which makes a manager of its own.
 			if (object?.type === "Identifier" && object.name === "SessionManager") return;
 			const member = file === SESSION_FILE ? tracker.current("AgentSession") : undefined;
-			sites.push({ node, entry, member, what });
+			// A shared entry is the session manager's only on a receiver that holds one, read at `Program:exit`.
+			sites.push({ node, entry, member, what, receiver: SHARED_ENTRIES.has(entry) ? receiver : undefined });
 		};
-		return mergeVisitors(file === SESSION_FILE ? tracker.visitors : {}, {
+		return mergeVisitors(file === SESSION_FILE ? tracker.visitors : {}, aliases.visitors, {
 			CallExpression(node) {
 				const member = file === SESSION_FILE ? tracker.current("AgentSession") : undefined;
 				if (member && callsOwnPrivate(node, "beginInstanceChange")) member.facts.begins = true;
@@ -356,7 +360,8 @@ export default {
 			"Program:exit"() {
 				/** The calls outside a transition, by site. */
 				const bySite = new Map();
-				for (const { node, entry, member, what } of sites) {
+				for (const { node, entry, member, what, receiver } of sites) {
+					if (receiver !== undefined && !aliases.holds(receiver)) continue;
 					if (member?.facts.begins) continue;
 					const site = member ? `${member.key} ${entry}` : entry;
 					if (!bySite.has(site)) bySite.set(site, []);

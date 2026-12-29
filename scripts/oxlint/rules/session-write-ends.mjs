@@ -5,12 +5,14 @@
 // loses every later entry of that session without an error. The session's view (`SessionJournalView`) has neither,
 // so `check:types` stops a call through it; this rule holds where the full manager ends its writes. In
 // packages/coding-agent/src outside session-manager.ts it reads:
-// - each `releaseRetainedEntries` member, called or taken, on any receiver: only the session manager declares it;
-// - each `seal` member, called or taken, on a receiver that holds the full manager: a name or property declared with
-//   a type that names `SessionManager` (`clone: SessionManager | undefined`, `readonly #journal: SessionManager`), or
-//   given one, as lib/receivers.mjs reads it; a writer field of WRITER_FIELDS (`this.#journal`); or a receiver named as
-//   a session manager (MANAGER_RECEIVER of lib/writer-views.mjs). Other classes declare a `seal` of their own (the
-//   TUI's components, the collab guest's handle), so a `seal` on another receiver is theirs.
+// - each `releaseRetainedEntries` member, called, taken or destructured, on any receiver: only the session manager
+//   declares it;
+// - each `seal` member, called, taken or destructured, on a receiver that holds the full manager: a name or property
+//   declared with a type that names `SessionManager` (`clone: SessionManager | undefined`, `readonly #journal:
+//   SessionManager`), or given one, as lib/receivers.mjs reads it; a writer field of WRITER_FIELDS (`this.#journal`);
+//   a receiver named as a session manager (MANAGER_RECEIVER of lib/writer-views.mjs); or a name that takes one of
+//   those (`managerAliasTracker` of the same file: `const mgr = manager; mgr.seal()`). Other classes declare a `seal`
+//   of their own (the TUI's components, the collab guest's handle), so a `seal` on another receiver is theirs.
 // Each such member of the file must be in a member ENDS lists for it, at most the count listed, and each listed count
 // must still be there.
 //
@@ -24,8 +26,7 @@ import {
 	FIRST_LINE,
 	MANAGER_FILE,
 	MANAGER_RECEIVER,
-	namedManager,
-	ownField,
+	managerAliasTracker,
 	SCOPE,
 	writerFieldsOf,
 } from "../lib/writer-views.mjs";
@@ -96,21 +97,27 @@ export default {
 		if (!file.startsWith(SCOPE) || file === MANAGER_FILE) return {};
 		const fields = writerFieldsOf(file);
 		const managers = receiverTracker({ types: ["SessionManager"], names: MANAGER_RECEIVER });
+		/** The file's names that take a manager: an ending on one of them is the manager's too. */
+		const aliases = managerAliasTracker(fields);
 		/** each ending read: its node, name and receiver */
 		const candidates = [];
-		return mergeVisitors(managers.visitors, {
+		return mergeVisitors(managers.visitors, aliases.visitors, {
 			MemberExpression(node) {
 				const name = keyName(node.property, node.computed);
 				if (ENDINGS.has(name)) candidates.push({ node, name, receiver: unwrap(node.object) });
 			},
+			VariableDeclarator(node) {
+				// `const { releaseRetainedEntries } = manager`: the ending is taken off its receiver, as a read is.
+				if (node.id.type !== "ObjectPattern" || !node.init) return;
+				for (const property of node.id.properties) {
+					const name = property.type === "Property" ? keyName(property.key, property.computed) : undefined;
+					if (ENDINGS.has(name)) candidates.push({ node: property, name, receiver: unwrap(node.init) });
+				}
+			},
 			"Program:exit"() {
 				const byKey = new Map();
 				for (const { node, name, receiver } of candidates) {
-					const full =
-						name === "releaseRetainedEntries" ||
-						ownField(receiver, fields) !== undefined ||
-						namedManager(receiver) ||
-						managers.holds(receiver);
+					const full = name === "releaseRetainedEntries" || aliases.holds(receiver) || managers.holds(receiver);
 					if (!full) continue;
 					const member = enclosingMember(node);
 					const key = `${member}\u0000${name}`;

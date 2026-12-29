@@ -20,10 +20,12 @@
 //   is the member taken off its receiver rather than called (`journal.resetLeaf.bind(journal)`,
 //   `const { resetLeaf } = journal`);
 // - AgentSession, Shell and the tern client declare `branch` and `fork` too, so a call of one of SHARED is a leaf move
-//   when it is made on a writer field (`this.#journal.branch(id)`), or on a receiver named as a session manager
+//   when it is made on a writer field (`this.#journal.branch(id)`), on a receiver named as a session manager
 //   (MANAGER_RECEIVER of lib/writer-views.mjs: `sessionManager.branch(id)`, `config.sessionManager.fork()`,
-//   `manager?.branch(id)`), whatever its type, as the rule did before the views: so a full manager that a carrier
-//   type hands on, or that a scope holds (sdk.ts's `createAgentSessionScoped`), is read by its name.
+//   `manager?.branch(id)`), or on a name that takes one of those (`managerAliasTracker` of the same file:
+//   `const mgr = manager; mgr.fork()`, `const { manager: mgr } = host; mgr.fork()`), whatever its type, as the rule
+//   did before the views: so a full manager that a carrier type hands on, that a scope holds (sdk.ts's
+//   `createAgentSessionScoped`), or that a local name takes, is read by its name.
 // In `AgentSession` (session/agent-session.ts) and `TurnRecovery` (session/turn-recovery.ts) each member that makes
 // a leaf move is in LEAF_MOVERS. Anywhere else in packages/coding-agent/src (outside session-manager.ts, which
 // implements the moves) a leaf move is reported: the commands, modes and controllers move the leaf through
@@ -32,10 +34,11 @@
 // the leaf, or a delegate that no longer makes a call it names, is reported too.
 //
 // What it cannot see: `branch` or `fork` called on a full session manager held under a name MANAGER_RECEIVER does
-// not match (`const journal = SessionManager.create(…); journal.fork()`); a member called by a computed name (`journal[name](…)`) or by reflection; and a class of packages/*/src outside session-manager.ts that
+// not match and no alias reaches (`const journal = SessionManager.create(…); journal.fork()`); a member called by a
+// computed name (`journal[name](…)`) or by reflection; and a class of packages/*/src outside session-manager.ts that
 // declares a name of MANAGER_ONLY (a call of it would be read as a leaf move: move the name to SHARED).
 import { calledName, calleePath, classMemberTracker, keyName, mergeVisitors, unwrap } from "../lib/class-members.mjs";
-import { MANAGER_FILE, namedManager, ownField, SCOPE, writerFieldsOf } from "../lib/writer-views.mjs";
+import { MANAGER_FILE, managerAliasTracker, SCOPE, writerFieldsOf } from "../lib/writer-views.mjs";
 import { repoPath } from "../repo-path.mjs";
 
 const RULE_FILE = "scripts/oxlint/rules/leaf-move-census.mjs";
@@ -216,7 +219,9 @@ export default {
 		const tracker = classMemberTracker(classNames);
 		/** The writer fields of the file's classes: a SHARED name called on one is a leaf move. */
 		const fields = writerFieldsOf(file);
-		/** Each leaf move, in source order, with the member it is in. */
+		/** The file's names that hold a session manager: a SHARED name called on one of them is a leaf move too. */
+		const aliases = managerAliasTracker(fields);
+		/** Each leaf move, in source order, with the member it is in; a SHARED one with the receiver to read. */
 		const candidates = [];
 		/** The member expressions that are a call's callee, so a member read anywhere else is a member taken. */
 		const callees = new Set();
@@ -226,13 +231,10 @@ export default {
 			return member;
 		};
 		const consider = (node, name, receiver, site) => {
-			const shared =
-				SHARED.has(name) && (ownField(receiver, fields) !== undefined || namedManager(unwrap(receiver)));
-			if (MANAGER_ONLY.has(name) || shared) {
-				candidates.push({ node, member: currentMember(), site });
-			}
+			if (MANAGER_ONLY.has(name)) candidates.push({ node, member: currentMember(), site });
+			else if (SHARED.has(name)) candidates.push({ node, member: currentMember(), site, receiver });
 		};
-		return mergeVisitors(classNames.length > 0 ? tracker.visitors : {}, {
+		return mergeVisitors(classNames.length > 0 ? tracker.visitors : {}, aliases.visitors, {
 			CallExpression(node) {
 				const member = currentMember();
 				if (member) {
@@ -259,7 +261,9 @@ export default {
 				}
 			},
 			"Program:exit"() {
-				for (const { node, member, site } of candidates) {
+				for (const { node, member, site, receiver } of candidates) {
+					// A SHARED name is the session manager's only on a receiver that holds one.
+					if (receiver !== undefined && !aliases.holds(receiver)) continue;
 					if (member) member.facts.move ??= { node, site };
 					else context.report({ node, messageId: "outside", data: { site } });
 				}

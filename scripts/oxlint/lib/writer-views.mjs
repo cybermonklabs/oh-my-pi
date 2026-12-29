@@ -6,6 +6,7 @@
 // (session/session-manager.ts), `AsyncJobManagerView` of `AsyncJobManagerApi` (async/job-manager.ts) and
 // `IrcBusReads` of `IrcBusApi` (irc/bus.ts). `check:types` stops a writer call through a view. The rules read no
 // type: they read syntax and names, and keep the full type where a table lists it.
+import { unwrap } from "./class-members.mjs";
 import * as path from "node:path";
 
 export const SCOPE = "packages/coding-agent/src/";
@@ -61,6 +62,73 @@ export const MANAGER_RECEIVER = /(?:sessionManager|[mM]anager)$/;
 export function namedManager(receiver) {
 	const name = receiver?.type === "Identifier" ? receiver.name : memberKey(receiver);
 	return name !== undefined && MANAGER_RECEIVER.test(name);
+}
+
+/**
+ * Tracks the local names of one file that hold a session manager, so the rules that read a writer's name on its
+ * receiver follow an alias: a binding that takes a value named as a manager (MANAGER_RECEIVER), a writer field of
+ * `fields` (`this.#journal`), a property read by a manager's key (`const { sessionManager: journal } = config`), or
+ * another such name (`const mgr = manager; const same = mgr`). Without it `const mgr = manager; mgr.newSession()`
+ * hides every writer call made on `mgr`, which the rules read before the views did see. Names are read file-wide, as
+ * the rest of the receiver reading is. Merge `visitors` into the rule's own (see `mergeVisitors`) and ask `holds`
+ * at `Program:exit`, when every alias of the file is known: an alias declared after its use counts too.
+ */
+export function managerAliasTracker(fields = new Set()) {
+	/** Each binding that may take a manager, in source order: the name it binds and the value it takes. */
+	const edges = [];
+	/** The names known to hold a manager. */
+	const aliases = new Set();
+	let resolved = false;
+	const take = (binding, value) => {
+		if (binding?.type === "Identifier" && value) edges.push({ name: binding.name, value });
+	};
+	/** Whether `value` holds a session manager: a writer field, a name of one, or a name already known to. */
+	const holdsValue = value => {
+		const node = unwrap(value);
+		if (node?.type === "LogicalExpression") return holdsValue(node.left) || holdsValue(node.right);
+		if (node?.type === "ConditionalExpression") return holdsValue(node.consequent) || holdsValue(node.alternate);
+		if (!node) return false;
+		if (ownField(node, fields) !== undefined || namedManager(node)) return true;
+		return node.type === "Identifier" && aliases.has(node.name);
+	};
+	const resolve = () => {
+		if (resolved) return;
+		resolved = true;
+		// A chain (`const a = manager; const b = a`) takes as many passes as it has links, in any source order.
+		for (let grew = true; grew;) {
+			grew = false;
+			for (const edge of edges) {
+				if (aliases.has(edge.name) || !holdsValue(edge.value)) continue;
+				aliases.add(edge.name);
+				grew = true;
+			}
+		}
+	};
+	return {
+		visitors: {
+			VariableDeclarator(node) {
+				if (node.init) take(node.id, node.init);
+			},
+			AssignmentExpression(node) {
+				if (node.operator === "=") take(node.left, node.right);
+			},
+			ObjectPattern(node) {
+				// `{ sessionManager: journal }` and `{ manager: journal = fallback }`, in a declaration or a
+				// parameter: the property's key names the manager, the binding takes it under another name.
+				for (const property of node.properties) {
+					const key = patternKey(property);
+					if (key === undefined || !MANAGER_RECEIVER.test(key)) continue;
+					const value = property.value.type === "AssignmentPattern" ? property.value.left : property.value;
+					take(value, { type: "Identifier", name: key });
+				}
+			},
+		},
+		/** Whether `receiver`, a call's object, holds a session manager: a writer field, a manager's name, or an alias. */
+		holds(receiver) {
+			resolve();
+			return holdsValue(receiver);
+		},
+	};
 }
 
 /**

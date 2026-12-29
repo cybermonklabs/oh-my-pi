@@ -14,13 +14,14 @@
 //   `x instanceof SessionManager`);
 // - each reference to a name of PRODUCERS, called, constructed (`new ClaudeSessionStore(…)`), passed as a value or
 //   read as a member (`manager.claimOpenedSession(…)`), under its name;
-// - each alias that takes a value named as a session manager (SESSION_MANAGER_NAME: an identifier such as sdk.ts's
-//   `fullSessionManager`, or a member read by such a key, such as `config.sessionManager`) under a name that does not
-//   match MANAGER_RECEIVER of lib/writer-views.mjs, with no type annotation: a declaration (`const journal =
-//   config.sessionManager`), an assignment, or a destructured property, in a declaration or a parameter (`{
-//   sessionManager: journal }`), as `SessionManager (alias)`. The rules that read a writer name other classes declare
-//   too (`branch`, `fork`, `newSession`) read it on a receiver by that name, so such an alias would hide a full
-//   manager's writer calls from them; an annotated alias holds the type it names, counted when it is the full one.
+// - each alias that takes a value named as a session manager (MANAGER_RECEIVER of lib/writer-views.mjs: an
+//   identifier such as sdk.ts's `fullSessionManager` or main.ts's `manager`, or a member read by such a key, such as
+//   `config.sessionManager`) under a name that does not match MANAGER_RECEIVER, with no type annotation: a
+//   declaration (`const journal = config.sessionManager`), an assignment, or a destructured property, in a
+//   declaration or a parameter (`{ sessionManager: journal }`), as `SessionManager (alias)`. The rules that read a
+//   writer name other classes declare too (`branch`, `fork`, `newSession`) read it on a receiver by that name, so
+//   such an alias would hide a full manager's writer calls from them, and those checks read `manager` as a
+//   manager's name too; an annotated alias holds the type it names, counted when it is the full one.
 // The counts must equal CENSUS: a new holder of the full type, or a new caller of a producer, is reported where it
 // is, and a count that drops is reported at the file's first line. These are reported too: an import of
 // `SessionManager` from another module than session-manager (a barrel); an import or re-export that renames
@@ -31,9 +32,8 @@
 // static type (`any`); a function of another file that returns the full type and is not in PRODUCERS (its own file
 // counts the reference in its return type, and a new such producer must be added to PRODUCERS for its callers to be
 // counted); a full manager held under a name MANAGER_RECEIVER does not match from the start (`const journal =
-// SessionManager.create(…)` counts the static, not the name); an alias of a full manager whose own name matches
-// MANAGER_RECEIVER but not SESSION_MANAGER_NAME (`const j = manager`, `const j = journalManager`); an alias made by a
-// member assignment (`this.#journal = sessionManager`, read by the writer-field rules instead) or passed on as an
+// SessionManager.create(…)` counts the static, not the name); an alias made by a member assignment
+// (`this.#journal = sessionManager`, read by the writer-field rules instead) or passed on as an
 // argument (the callee's parameter holds the type it names); a writer called on a full manager that a listed member
 // already holds.
 import {
@@ -56,24 +56,25 @@ const RULE_FILE = "scripts/oxlint/rules/session-manager-census.mjs";
 const FULL = "SessionManager";
 const ALIAS = `${FULL} (alias)`;
 /**
- * The names of a session manager an alias may take: any `…sessionManager` or `…SessionManager`. Narrower than
- * MANAGER_RECEIVER, whose `…Manager` and `manager` also name the job, settings, MCP and package managers (update-cli's
- * `manifest.manager` is a package manager's name).
- */
-const SESSION_MANAGER_NAME = /[sS]essionManager$/;
-
-/**
- * `node`'s source name when it is a value named as a session manager (SESSION_MANAGER_NAME), else undefined: the value
- * itself (`x!`, `(x)`, `a?.b` unwrapped), or either side of a fallback (`a ?? b`, `a || b`, `c ? a : b`).
+ * `node`'s source name when it is a value named as a session manager (MANAGER_RECEIVER), else undefined: the value
+ * itself (`x!`, `(x)`, `a?.b` unwrapped), either side of a fallback (`a ?? b`, `a || b`, `c ? a : b`), or the right
+ * side of a guard (`a && b` holds `b` when it holds anything, so `a` is read as the guard it is). The names an
+ * alias may take are the ones the name-only writer checks read, so that dropping any of them is counted: a holder
+ * named plainly `manager` is as much a session manager's name to those checks as `sessionManager` is. `…Manager`
+ * also names the job, settings, MCP and package managers; such a name that is no session manager's is counted in
+ * CENSUS with why, as `cli/update-cli.ts`'s `manifest.manager` is.
  */
 function managerNamed(node) {
 	const value = bare(node);
-	if (value?.type === "LogicalExpression") return managerNamed(value.left) ?? managerNamed(value.right);
+	if (value?.type === "LogicalExpression") {
+		return value.operator === "&&"
+			? managerNamed(value.right)
+			: (managerNamed(value.left) ?? managerNamed(value.right));
+	}
 	if (value?.type === "ConditionalExpression") return managerNamed(value.consequent) ?? managerNamed(value.alternate);
 	const inner = value?.type === "ChainExpression" ? value.expression : value;
 	if (!namedManager(inner)) return undefined;
-	const name = inner.type === "Identifier" ? inner.name : memberKey(inner);
-	return SESSION_MANAGER_NAME.test(name) ? name : undefined;
+	return inner.type === "Identifier" ? inner.name : memberKey(inner);
 }
 
 /** The functions, methods and classes outside session-manager.ts that make or return a full session manager. */
@@ -120,6 +121,12 @@ const CENSUS = {
 	},
 	"packages/coding-agent/src/cli/session-arg.ts": {
 		resolveSessionFileArg: { "SessionManager.getDefaultSessionDir": 1 },
+	},
+	"packages/coding-agent/src/cli/update-cli.ts": {
+		// `name`: the managing app's name from its `manager.json` (`manifest.manager`, Tern's package manager), which
+		// is no session manager. The alias pass reads the names the name-only writer checks read, `…Manager` among
+		// them, so the one name of src that names another kind of manager is counted here.
+		managedInstallName: { [ALIAS]: 1 },
 	},
 	"packages/coding-agent/src/collab/guest.ts": {
 		"CollabGuestLink.#finalizeSnapshot": { "SessionManager.getInheritedProviderPromptCacheKey": 1 },
@@ -342,6 +349,11 @@ const CENSUS = {
 	"packages/coding-agent/src/task/workpool.ts": {
 		// `live`: the tool session's `sessionManager`, a pick of readers and entry appends, no leaf or file move.
 		"WorkPool.#recordDiscards": { [ALIAS]: 1, "SessionManager.appendCustomEntriesToFile": 1 },
+	},
+	"packages/coding-agent/src/thread/session-publisher.ts": {
+		// `jobs`: the session's `asyncJobManager`, the job manager's view, read to tell an RPC proxy from a local one.
+		// No session manager: the job manager's own writers are omp/instance-change-ends-jobs's.
+		"SessionPublisher.constructor": { [ALIAS]: 1 },
 	},
 	"packages/coding-agent/src/thread/worker-warm-up.ts": {
 		warmUpSubagentWorker: { "SessionManager.inMemory": 1 },
