@@ -16,10 +16,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { side: head, commit: 839fae2f31e652002ad8497f604c557cefe22168 }
-          - { side: line, commit: d583b3ca0ec28d8e3f1026c7860ffec008acbb01 }
-          - { side: published, commit: c0944ab14dedb91f1c461e8908b7dee79cd21a3f }
-          - { side: published-before, commit: edb9d6efb0a4bf4d77db507927e9fab5f818ae03 }
+          - { side: draft, commit: 11eb25625637b6449e84d36d391fc15b7848114e }
     env:
       SC: ${{ github.workspace }}/sc
       SC_TREE: ${{ github.workspace }}/tree
