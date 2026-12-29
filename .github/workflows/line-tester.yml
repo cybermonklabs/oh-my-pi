@@ -29,11 +29,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # Ctrl+G right after a new width, with a redraw of the whole history.
-          - { probe: handoff, variant: before, commit: 61f9906b8466b0a2b4f2a157df8269f9b1e753a5, plan: "", cases: "case_resize_rebuild" }
-          - { probe: handoff, variant: later, commit: 54de5cfd0985b7caf1b9e0488b7936050f34b1c1, plan: "", cases: "case_resize_rebuild" }
-          - { probe: handoff, variant: newest, commit: 35c34633fcce62c51c4bfb257652525aa6fce751, plan: "", cases: "case_resize_rebuild" }
-          - { probe: handoff, variant: published, commit: 35c34633fcce62c51c4bfb257652525aa6fce751, plan: "", cases: "case_resize_rebuild" }
+          # What is typed or pasted while omp starts, and pasted file paths.
+          - { probe: typing, variant: before, commit: a42e6822f3714c886915b9c7af57bd894274a1c1, plan: "", cases: "" }
+          - { probe: typing, variant: typed, commit: 4db5c8fdf8f0ddc7855e6b67b064ef9c4221daf6, plan: "", cases: "" }
+          - { probe: typing, variant: pasted, commit: edd1e0ee7e1b5012192cc204089e3b0379d14419, plan: "", cases: "" }
+          - { probe: typing, variant: published, commit: 35c34633fcce62c51c4bfb257652525aa6fce751, plan: "", cases: "" }
     runs-on: ubuntu-24.04
     timeout-minutes: 75
     env:
@@ -72,7 +72,7 @@ jobs:
           bash tool/.github/sami-checks/bun.sh chrome
           PUPPETEER_EXECUTABLE_PATH=$(sed -n 's/^PUPPETEER_EXECUTABLE_PATH=//p' "$GITHUB_ENV" | tail -n 1) bash tool/.github/line-tester/setup-browsers.sh
       - name: Terminals and an editor
-        if: matrix.probe == 'handoff' || matrix.probe == 'focus' || matrix.probe == 'race'
+        if: matrix.probe == 'handoff' || matrix.probe == 'focus' || matrix.probe == 'race' || matrix.probe == 'typing'
         run: |
           sudo apt-get update -q > /dev/null
           sudo apt-get install -y -q tmux xterm xdotool vim imagemagick fonts-dejavu-core xvfb > "$RUNNER_TEMP/apt.log" 2>&1 || { tail -n 20 "$RUNNER_TEMP/apt.log"; exit 1; }
@@ -98,6 +98,11 @@ jobs:
         run: |
           export PATH="$HOME/.bun/bin:$PATH"
           python3 -I tool/.github/line-tester/probe7.py
+      - name: Typing and pasting while omp starts
+        if: matrix.probe == 'typing'
+        run: |
+          export PATH="$HOME/.bun/bin:$PATH"
+          python3 -I tool/.github/line-tester/probe10.py
       - name: Workers that are closed while they start
         if: matrix.probe == 'workers'
         run: |

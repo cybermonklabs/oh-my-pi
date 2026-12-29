@@ -1,0 +1,243 @@
+#!/usr/bin/env python3
+"""The real omp in a real terminal: what is typed or pasted while omp still starts, and what of it reaches the model.
+A server on 127.0.0.1 notes the text of each request. LT_VARIANT names the build, LT_OMP is its argv as JSON.
+
+After each start the probe presses Enter once more, so that a text which stayed in the composer shows as a second request.
+"""
+import http.server
+import importlib.util
+import json
+import os
+import re
+import signal
+import subprocess
+import threading
+import time
+import zlib
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+spec = importlib.util.spec_from_file_location("probe4", HERE / "probe4.py")
+p4 = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(p4)
+RES, VARIANT, OMP = p4.RES, p4.VARIANT, p4.OMP
+OFFSETS = (0.03, 0.1, 0.2, 0.3, 0.45, 0.6, 0.8, 1.0, 1.3, 1.7, 2.2, 3.0)
+
+
+class Model:
+    def __init__(self):
+        self.seen = []
+        outer = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_GET(self):
+                self.send_error(404)
+
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers["content-length"])))
+                texts = []
+                for m in body.get("messages", []):
+                    if m["role"] == "user":
+                        c = m["content"]
+                        texts.append(c if isinstance(c, str) else "\n".join(x.get("text", "") for x in c if x.get("type") == "text"))
+                own = [re.sub(r"<system-reminder>.*?</system-reminder>", "", x, flags=re.S).strip() for x in texts]
+                own = [x for x in own if x]
+                outer.seen.append(own[-1] if own else "")
+                chunk = lambda d, f: {"id": "x", "object": "chat.completion.chunk", "created": 0, "model": "m", "choices": [{"index": 0, "delta": d, "finish_reason": f}]}
+                usage = {**chunk({}, None), "choices": [], "usage": {"prompt_tokens": 9, "completion_tokens": 1, "total_tokens": 10}}
+                out = "".join("data: " + json.dumps(x) + "\n\n" for x in (chunk({"role": "assistant", "content": "ANSWER"}, None), chunk({}, "stop"), usage)) + "data: [DONE]\n\n"
+                self.send_response(200)
+                self.send_header("content-type", "text/event-stream")
+                self.send_header("content-length", str(len(out.encode())))
+                self.end_headers()
+                self.wfile.write(out.encode())
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.port = self.server.server_address[1]
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+
+def term(name, model, config=None, stored=False):
+    p4.MORE_CONFIG.clear()
+    p4.MORE_CONFIG.update(config or {})
+    t = p4.Term(name, {})
+    f = t.home / ".omp" / "agent" / "models.yml"
+    m = json.loads(f.read_text())
+    m["providers"]["fake"]["baseUrl"] = f"http://127.0.0.1:{model.port}/v1"
+    f.write_text(json.dumps(m))
+    if stored:
+        t.stored()
+    t.start()
+    return t
+
+
+def launch(t, *args):
+    t.keys(" ".join([*OMP, "--no-lsp", "--no-extensions", "--no-title", *args]), literal=True)
+    return t.keys("Enter")
+
+
+def kill(t):
+    """omp and all else of this terminal."""
+    out = subprocess.run(["ps", "-eo", "pid="], capture_output=True, text=True).stdout
+    for pid in map(int, out.split()):
+        try:
+            if str(t.home) in Path(f"/proc/{pid}/environ").read_text(errors="replace") and pid != os.getpid():
+                os.kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
+    t.tmux("kill-server")
+
+
+def after(began, offset):
+    time.sleep(max(0, began + offset - time.time()))
+
+
+def settle(t, model, n, seconds):
+    """What was sent without a further key, then what one more Enter sends."""
+    time.sleep(seconds)
+    alone = model.seen[n:]
+    screen = [x.rstrip() for x in t.screen().splitlines() if x.strip()]
+    m = len(model.seen)
+    t.keys("Enter")
+    time.sleep(1.5)
+    return {"sent": alone, "one more Enter sends": model.seen[m:], "screen": screen[-9:]}
+
+
+def starts(case, model, act, args=(), config=None, stored=False, offsets=OFFSETS, seconds=6, wanted=None):
+    tries = []
+    for offset in offsets:
+        t = None
+        try:
+            t = term(re.sub(r"\W+", "-", f"{case}-{offset}"), model, config, stored)
+            n = len(model.seen)
+            began = launch(t, *args)
+            after(began, offset)
+            act(t)
+            tries.append({"offset": offset, **settle(t, model, n, seconds)})
+        except Exception as e:
+            tries.append({"offset": offset, "error": f"{type(e).__name__}: {e}"[:500]})
+        finally:
+            if t:
+                kill(t)
+    good = [x for x in tries if "error" not in x]
+    p4.row(case, tries=len(tries), read=len(good), sent_by_itself=sum(bool(x["sent"]) for x in good),
+           **({"not_as_wanted": [x["offset"] for x in good if not wanted(x)]} if wanted else {}), each=tries)
+
+
+def typed(t):
+    t.keys("PROMPT-ONE", literal=True)
+    t.keys("Enter")
+
+
+def edited(t):
+    typed(t)
+    time.sleep(0.02)
+    t.keys(" AND-MORE", literal=True)
+
+
+def paste(text):
+    def act(t):
+        f = t.dir / "paste"
+        f.write_text(text)
+        t.tmux("load-buffer", str(f))
+        t.tmux("paste-buffer", "-p")
+    return act
+
+
+def with_draft(model):
+    """A session whose omp ended with a text in its composer; the next start brings the text back."""
+    for case, act in (("a restored draft, no key", lambda t: None), ("a restored draft, only Enter during the start", lambda t: t.keys("Enter"))):
+        tries = []
+        for offset in (0.03, 0.2, 0.45, 0.8, 1.0, 1.3, 1.7) if "Enter" in case else (0.03,):
+            t = term(re.sub(r"\W+", "-", f"{case}-{offset}"), model)
+            try:
+                launch(t)
+                time.sleep(4)
+                t.keys("FIRST", literal=True)
+                t.keys("Enter")
+                t.wait("the first answer", lambda: "ANSWER" in t.screen(), 30)
+                time.sleep(1)
+                t.keys("OLD-DRAFT", literal=True)
+                time.sleep(1)
+                for pid in subprocess.run(["pgrep", "-f", "no-title"], capture_output=True, text=True).stdout.split():
+                    try:
+                        if str(t.home) in Path(f"/proc/{pid}/environ").read_text(errors="replace") and Path(f"/proc/{pid}/comm").read_text().strip() not in ("bash", "python3"):
+                            os.kill(int(pid), signal.SIGTERM)
+                    except OSError:
+                        pass
+                time.sleep(3)
+                t.keys("C-l")
+                n = len(model.seen)
+                began = launch(t, "--continue")
+                after(began, offset)
+                act(t)
+                tries.append({"offset": offset, **settle(t, model, n, 6)})
+            except Exception as e:
+                tries.append({"offset": offset, "error": f"{type(e).__name__}: {e}"[:500]})
+            finally:
+                kill(t)
+        p4.row(case, tries=len(tries), sent_by_itself=sum(bool(x.get("sent")) for x in tries),
+               draft_came_back=sum("OLD-DRAFT" in json.dumps([x.get("sent"), x.get("one more Enter sends")]) for x in tries), each=tries)
+
+
+def paths(model):
+    t = term("paths", model)
+    images = []
+    for n in range(3):
+        raw = b"".join(b"\0" + os.urandom(9000) for _ in range(2500))
+        part = lambda kind, data: len(data).to_bytes(4, "big") + kind + data + zlib.crc32(kind + data).to_bytes(4, "big")
+        f = t.dir / f"picture-{n}.png"
+        f.write_bytes(b"\x89PNG\r\n\x1a\n" + part(b"IHDR", (3000).to_bytes(4, "big") + (2500).to_bytes(4, "big") + b"\x08\x02\0\0\0") + part(b"IDAT", zlib.compress(raw, 0)) + part(b"IEND", b""))
+        images.append(str(f))
+    note = t.work / "note.txt"
+    note.write_text("x")
+    try:
+        launch(t)
+        time.sleep(5)
+        for case, before, pasted in (
+            ("a path right after a word", "see", str(note)), ("a path after a word and a space", "see ", str(note)),
+            ("a path after a bracket", "see (", str(note)), ("a path at the start", "", str(note)),
+            ("the rest of a path after a word", "src", "/index.ts"), ("a version after a word", "v1", ".2"),
+            ("words after a word", "see", "other words"), ("two slashes after a colon", "http:", "//example.com"),
+            ("three images that are too large", "", " ".join(images)), ("three images that are too large, after a word", "see", " ".join(images)),
+        ):
+            n = len(model.seen)
+            if before:
+                t.keys(before, literal=True)
+            time.sleep(0.4)
+            paste(pasted)(t)
+            time.sleep(4 if "images" in case else 1)
+            t.keys("Enter")
+            time.sleep(3)
+            got = model.seen[n:]
+            p4.row(f"paste: {case}", typed=before, pasted=pasted.replace(str(t.dir), "DIR"), sent=[x.replace(str(t.dir), "DIR") for x in got])
+    except Exception as e:
+        p4.row("paste", error=f"UNKNOWN: {type(e).__name__}: {e}"[:600])
+    finally:
+        kill(t)
+
+
+def main():
+    (RES / "logs").mkdir(parents=True, exist_ok=True)
+    model = Model()
+    exactly = lambda x: x["sent"] == ["PROMPT-ONE"]
+    never_joined = lambda x: all("AND-MORE" not in s for s in x["sent"])
+    nothing = lambda x: not x["sent"]
+    long = "".join(f"pasted line {n:03d} of a text that nobody wants to send yet\n" for n in range(200))
+    paths(model)
+    starts("a prompt and Enter during a start", model, typed, wanted=exactly)
+    starts("a prompt and Enter, then more text", model, edited, wanted=never_joined)
+    starts("a paste of two lines that ends with a line feed", model, paste("pasted one\npasted two\n"), wanted=nothing)
+    starts("a paste of 200 lines", model, paste(long), wanted=nothing)
+    starts("a prompt and Enter, --continue with a long session", model, typed, args=("--continue",), stored=True, wanted=exactly, seconds=9)
+    starts("a prompt and Enter, then more text, --continue with a long session", model, edited, args=("--continue",), stored=True, wanted=never_joined, seconds=9)
+    starts("a prompt and Enter, the very first start with its setup", model, typed, config={"setupVersion": 0, "startup": {"setupWizard": True}}, wanted=nothing)
+    starts("only Enter, --resume with its list of sessions", model, lambda t: t.keys("Enter"), args=("--resume",), stored=True)
+    with_draft(model)
+    (RES / f"probe10-{VARIANT}.json").write_text(json.dumps(p4.rows, indent=1))
+
+
+main()
