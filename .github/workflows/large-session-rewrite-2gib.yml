@@ -3,8 +3,9 @@ name: large-session-rewrite (2 GiB)
 # Runs packages/coding-agent/test/large-session-rewrite.integration.test.ts, which needs
 # `systemd-run --user` (a user service manager) and more than 8 GiB of memory, on a GitHub-hosted
 # Ubuntu runner (16 GiB, systemd as PID 1). It runs on a push to release-candidate and on manual dispatch. The
-# job fails unless the file reads PASS, which needs one passing case for each of its two rewrite modes (plain and
-# fail-closed): a FAIL, a SKIPPED, an INCOMPLETE (a mode skipped, missing or run twice) or an UNKNOWN verdict fails it.
+# job fails unless the file reads PASS, which needs one distinct passing case for each of its two rewrite modes (plain
+# and fail-closed): a FAIL, a SKIPPED, an INCOMPLETE (a mode skipped, missing or run twice, or named only by a case
+# that names both) or an UNKNOWN verdict fails it.
 # packages/coding-agent/test/large-session-rewrite-workflow.test.ts runs the verdict code on JUnit fixtures.
 on:
   push:
@@ -97,8 +98,10 @@ jobs:
           states = [state(c) for c in cases]
           skipped, failed = states.count("skip"), states.count("fail")
           passed = len(cases) - skipped - failed
-          # PASS needs one passing case for each mode: a mode skipped, missing or run twice is no evidence for it.
-          modes = {m: [state(c) for c in cases if re.search(rf"(?<![\w-]){re.escape(m)}(?![\w-])", c.get("name", ""))] for m in MODES}
+          # PASS needs one passing case for each mode: a mode skipped, missing or run twice is no evidence for it, and a
+          # case whose name names both modes is evidence for neither, so one case never stands for the two.
+          named = [(state(c), [m for m in MODES if re.search(rf"(?<![\w-]){re.escape(m)}(?![\w-])", c.get("name", ""))]) for c in cases]
+          modes = {m: [s for s, ms in named if ms == [m]] for m in MODES}
           incomplete = [m for m, s in modes.items() if s != ["pass"]]
           verdict = "UNKNOWN" if not cases else "FAIL" if failed else "SKIPPED" if passed == 0 else "INCOMPLETE" if incomplete else "PASS"
           if verdict == "PASS" and sys.argv[2] != "0":

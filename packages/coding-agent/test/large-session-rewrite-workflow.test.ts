@@ -123,6 +123,38 @@ describe("the 2 GiB workflow's verdict", () => {
 		expect(result).toEqual({ line: expect.stringMatching(/^VERDICT INCOMPLETE/), exitCode: 1 });
 	});
 
+	it("fails when one case's name names both modes, so neither has a distinct case", async () => {
+		const result = await verdict(
+			junit([
+				[
+					"rewrites a synthetic session beyond the string limit within the memory cap after a plain or fail-closed open",
+					"pass",
+				],
+			]),
+			0,
+		);
+		expect(result).toEqual({
+			line: expect.stringMatching(
+				/^VERDICT INCOMPLETE: 1 pass, 0 skip, 0 fail \(plain missing; fail-closed missing\)/,
+			),
+			exitCode: 1,
+		});
+	});
+
+	it("fails when a case that names both modes stands in for a missing one", async () => {
+		const result = await verdict(
+			junit([
+				[PLAIN, "pass"],
+				[`${PLAIN} or a fail-closed open`, "pass"],
+			]),
+			0,
+		);
+		expect(result).toEqual({
+			line: expect.stringMatching(/^VERDICT INCOMPLETE: 2 pass, .*fail-closed missing/),
+			exitCode: 1,
+		});
+	});
+
 	it("fails when every case is skipped", async () => {
 		const result = await verdict(
 			junit([
