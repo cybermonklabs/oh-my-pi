@@ -675,7 +675,7 @@ describe("a client whose errors, answers or options run its code when they are r
 	 * call that a successful read. Such a view is refused, held, and the read visits nothing.
 	 */
 	async function blobThroughView(
-		view: (bytes: Uint8Array) => ArrayBufferView,
+		view: (bytes: Uint8Array) => unknown,
 		data: Buffer,
 	): Promise<{ handed: number; visits: Array<{ hash: string; bytes: Buffer }>; refused: string; logged: string }> {
 		const sqlite = new SQL("sqlite://:memory:");
@@ -790,13 +790,32 @@ describe("a client whose errors, answers or options run its code when they are r
 	}
 
 	/**
+	 * A column the schema declares `NOT NULL` holds the bytes the row holds: a client that answers one with `null` or
+	 * `undefined` — a wrapper that rewrites a row, a driver that drops a column it cannot read — hands the store a
+	 * stored blob with no bytes at all. Read as an empty column, the read would answer, successfully, that the blob
+	 * is empty, and nothing in the answer would say the bytes never arrived; it is refused, held, and visits nothing.
+	 */
+	const withoutBytes: Record<string, null | undefined> = { null: null, undefined: undefined };
+	for (const [shape, missing] of Object.entries(withoutBytes)) {
+		it(`a row whose required byte column the client answers with ${shape}: the read is refused, held, and visits nothing`, async () => {
+			const data = blobBytes();
+			const read = await blobThroughView(() => missing, data);
+			// The control: the client did answer the column where the store reads the blob's bytes back.
+			expect(read.handed).toBeGreaterThan(0);
+			expect(read.visits).toEqual([]);
+			expect(read.refused).toContain("no bytes in a required column");
+			expect(read.logged).not.toContain(SENTINEL);
+		}, 30_000);
+	}
+
+	/**
 	 * A read of a byte range answers the bytes the stored row holds, whatever kind of view the driver gave: a column
 	 * read as `new Uint8Array(view)`, or by a view's `length`, answers none of a `DataView`'s bytes and one byte in
 	 * four of a 32-bit typed array's.
 	 */
 	async function rangeThroughView(
-		view: (bytes: Uint8Array) => ArrayBufferView,
-	): Promise<{ handed: number; text: string; range: Uint8Array | undefined }> {
+		view: (bytes: Uint8Array) => unknown,
+	): Promise<{ handed: number; text: string; range: Uint8Array | undefined; refused: string }> {
 		const sqlite = new SQL("sqlite://:memory:");
 		const text = transcript(ID, "a stored transcript the range reader takes bytes of");
 		let armed = false;
@@ -821,9 +840,15 @@ describe("a client whose errors, answers or options run its code when they are r
 			const storage = await SqlSessionStorage.create({ client, claims: false });
 			await storage.writeText(FILE, text);
 			armed = true;
-			const range = await storage.readBytesRange?.(FILE, 0, 16);
+			let range: Uint8Array | undefined;
+			let refused = "";
+			try {
+				range = await storage.readBytesRange?.(FILE, 0, 16);
+			} catch (err) {
+				refused = heldDriverText(toError(err));
+			}
 			await storage.drain();
-			return { handed, text, range };
+			return { handed, text, range, refused };
 		} finally {
 			await sqlite.end();
 		}
@@ -835,9 +860,40 @@ describe("a client whose errors, answers or options run its code when they are r
 			// The control: the client did hand the range's own row in that kind.
 			expect(read.handed).toBe(1);
 			expect({
+				refused: read.refused,
 				length: read.range?.byteLength,
 				text: read.range === undefined ? undefined : Buffer.from(read.range).toString("utf8"),
-			}).toEqual({ length: 16, text: read.text.slice(0, 16) });
+			}).toEqual({ refused: "", length: 16, text: read.text.slice(0, 16) });
+		}, 30_000);
+	}
+
+	/**
+	 * A column answered with something that is no byte view at all — an `ArrayBuffer`, which the boundary copies as an
+	 * object of its own with no bytes in it, or the bytes as text — holds the column's bytes nowhere the store can
+	 * read them. Read as an empty column, a stored blob and a byte range both come back as nothing, and the answer
+	 * says nothing of the bytes that never arrived; both reads are refused and held instead.
+	 */
+	const notViews: Record<string, (bytes: Uint8Array) => unknown> = {
+		"an ArrayBuffer, not a view of one": bytes => Uint8Array.from(bytes).buffer,
+		"its bytes as text": bytes => Buffer.from(bytes).toString("latin1"),
+	};
+	for (const [shape, value] of Object.entries(notViews)) {
+		it(`a row whose byte column the client hands as ${shape}: the read is refused, held, and visits nothing`, async () => {
+			const data = blobBytes();
+			const read = await blobThroughView(value, data);
+			// The control: the client did answer the column so, where the store reads the blob's bytes back.
+			expect(read.handed).toBeGreaterThan(0);
+			expect(read.visits).toEqual([]);
+			expect(read.refused).toContain("no byte view");
+			expect(read.logged).not.toContain(SENTINEL);
+		}, 30_000);
+
+		it(`a range read whose row the client hands as ${shape}: the read is refused and held`, async () => {
+			const read = await rangeThroughView(value);
+			// The control: the client did answer the range's own row so.
+			expect(read.handed).toBe(1);
+			expect(read.range).toBeUndefined();
+			expect(read.refused).toContain("no byte view");
 		}, 30_000);
 	}
 

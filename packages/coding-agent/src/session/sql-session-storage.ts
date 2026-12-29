@@ -3933,10 +3933,44 @@ function rowNumber(value: number | bigint | string): number {
  * its own range, so a read answers the bytes the column holds whatever kind the driver gave, where
  * `new Uint8Array(view)` or a read of `length` would answer none or one byte in four. The value is the store's own
  * copy by now, so its `buffer`, `byteOffset` and `byteLength` are read as any object of the store's is.
+ *
+ * A value that is no byte view at all holds the column's bytes nowhere the store can read them: a client that
+ * answers a BLOB with an `ArrayBuffer` (the boundary copies one as an object of its own, with no bytes), with text,
+ * or with a number hands the store a column it cannot read, and reading it as empty would answer a stored blob or a
+ * byte range as nothing and call that a successful read. It is refused under {@link CLIENT_COLUMN_NOT_A_VIEW},
+ * held as the client's own errors are, as an out-of-bounds view is ({@link CLIENT_VIEW_OUT_OF_BOUNDS}).
  */
-function rowBytes(value: ArrayBufferView | null | undefined): Uint8Array | null {
+function rowBytes(value: unknown): Uint8Array | null {
 	if (value === null || value === undefined) return null;
+	if (!isByteView(value)) throw SqlDriverError.of(new Error(CLIENT_COLUMN_NOT_A_VIEW));
 	return value instanceof Uint8Array ? value : new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+}
+
+/** The refusal of a column a statement reads as bytes that a client's row answers with something that is not a byte view. */
+const CLIENT_COLUMN_NOT_A_VIEW = "a client's row holds no byte view in a column the statement reads as bytes";
+
+/** The refusal of a column a statement reads as bytes that a client's row answers with none; held as a client error. */
+const CLIENT_COLUMN_WITHOUT_BYTES = "a client's row has no bytes in a required column";
+
+/**
+ * The refusal {@link CLIENT_COLUMN_WITHOUT_BYTES} names, for `column`, held as the client's own errors are
+ * ({@link heldErrorsClient}): a row of a statement the store reads for a column's bytes is the client's answer, so a
+ * row without them is the client's error, not an empty column.
+ */
+function columnWithoutBytes(column: string): never {
+	throw SqlDriverError.of(new Error(`${CLIENT_COLUMN_WITHOUT_BYTES}: ${column}`));
+}
+
+/**
+ * The bytes of a byte column the row must hold, as {@link rowBytes} reads them. A column a client answers with
+ * `null`, with `undefined`, or by leaving it out of the row holds no bytes at all, and the schema declares every
+ * column read here `NOT NULL`: read as empty, the store would hand a caller a stored blob of no bytes and call that
+ * a successful read, so the statement is refused under {@link CLIENT_COLUMN_WITHOUT_BYTES} instead. A column the
+ * schema leaves nullable (a session row's head or tail, a part's cut) is read by {@link rowBytes} itself, where
+ * `null` says what the row means by it.
+ */
+function requiredRowBytes(value: unknown, column: string): Uint8Array {
+	return rowBytes(value) ?? columnWithoutBytes(column);
 }
 /**
  * The title metadata a session row's title columns hold: `undefined` when no
@@ -8990,7 +9024,10 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				if (start >= stop) break;
 				// The part that holds the cut, the pass's last, comes back as its bytes before it, which no page follows.
 				if (last && part.content !== null) last = { last: start, last_content: part.content };
-				const bytes: Uint8Array = rowBytes(part.cut) ?? Buffer.from(part.content!, "utf8");
+				// One of the two columns holds the part: its cut, where the read stops in it, else its whole content.
+				const cut = rowBytes(part.cut);
+				const bytes: Uint8Array =
+					cut ?? (part.content === null ? columnWithoutBytes("part.content") : Buffer.from(part.content, "utf8"));
 				// MySQL: the part's digest, computed once when the tail check and the read's digest both take it.
 				let digest: Buffer | undefined;
 				if (pass.tail?.start === start) {
@@ -9967,7 +10004,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 
 	/** A blob row's bytes; for a parted blob, its parts' bytes in order (a missing part leaves bytes that do not hash to the key). */
 	async #wholeBlob(row: BlobRow): Promise<Buffer> {
-		const bytes = rowBytes(row.content) ?? new Uint8Array(0);
+		const bytes = requiredRowBytes(row.content, "blob.content");
 		const content = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
 		if (rowNumber(row.byte_len) === content.byteLength) return content;
 		const keys = content.toString("latin1").match(/[0-9a-f]{64}/g) ?? [];
@@ -9978,7 +10015,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				this.#readOne("blob.read", query, listValues("h", batch)),
 			)) as BlobRow[];
 			for (const part of rows) {
-				const partBytes = rowBytes(part.content) ?? new Uint8Array(0);
+				const partBytes = requiredRowBytes(part.content, "blob.content");
 				parts.set(part.sha256, Buffer.from(partBytes.buffer, partBytes.byteOffset, partBytes.byteLength));
 			}
 		}
@@ -10000,14 +10037,14 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 					const digest =
 						typeof row.digest === "string"
 							? row.digest
-							: Buffer.from(rowBytes(row.digest) ?? new Uint8Array(0)).toString("latin1");
+							: Buffer.from(requiredRowBytes(row.digest, "blob.digest")).toString("latin1");
 					if (digest.toLowerCase() !== row.sha256) wrong.push(row.sha256);
 				}
 				continue;
 			}
 			const query = this.#q.selectBlobs(batch.length);
 			for (const row of (await this.#exclusive(() => this.#readOne("blob.wrong", query, values))) as BlobRow[]) {
-				const content = rowBytes(row.content) ?? new Uint8Array(0);
+				const content = requiredRowBytes(row.content, "blob.content");
 				if (rowNumber(row.byte_len) === content.byteLength && blobSha256(content) !== row.sha256) {
 					wrong.push(row.sha256);
 				}
