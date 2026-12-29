@@ -2786,6 +2786,17 @@ export class ForkSourceNotFoundError extends Error {
 }
 
 /**
+ * Thrown when the store refuses an entry before it records any of it: nothing of the entry was written, so the
+ * caller may append it again.
+ */
+export class SessionEntryRefusedError extends Error {
+	constructor(message: string) {
+		super(message);
+		this.name = "SessionEntryRefusedError";
+	}
+}
+
+/**
  * What {@link SessionManager.createWithSessionId} did with a launcher-chosen id. Only `created`
  * wrote anything.
  * - `held`: a stored session already holds the id.
@@ -12637,7 +12648,10 @@ export class SessionManager {
 		parentId: string | null,
 		options?: { preserveActiveLeaf?: boolean },
 	): string {
-		if (parentId !== null && !this.#index.has(parentId)) throw new Error(`Entry ${parentId} not found`);
+		// Before anything of the entry is recorded: the caller may append it again.
+		if (parentId !== null && !this.#index.has(parentId)) {
+			throw new SessionEntryRefusedError(`Entry ${parentId} not found`);
+		}
 		const activeLeafId = this.#index.leafId();
 		const entry: SessionMessageEntry = {
 			type: "message",

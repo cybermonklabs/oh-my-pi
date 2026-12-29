@@ -13,7 +13,7 @@ import type { ExtensionRunner } from "../extensibility/extensions";
 import { outputMeta } from "../tools/output-meta";
 import { clampTimeout } from "../tools/tool-timeouts";
 import type { BashExecutionMessage } from "./messages";
-import type { SessionManager } from "./session-manager";
+import { SessionEntryRefusedError, type SessionManager } from "./session-manager";
 
 import { cfgToolsMaxTimeout } from "../tools/settings";
 
@@ -34,6 +34,19 @@ export interface BashSessionTarget {
 interface PendingBashMessage {
 	target: BashSessionTarget;
 	message: BashExecutionMessage;
+	/** The store refused it once before writing any of it; a second refusal does not queue it again. */
+	refused?: true;
+}
+
+/** A queued Bash result a flush did not record: its append failed and may have written it, so it is not retried. */
+export interface LostBashResult {
+	command: string;
+	/** The append's error message. */
+	error: string;
+}
+
+function errorText(error: unknown): string {
+	return error instanceof Error ? error.message : String(error);
 }
 
 export interface BashExecuteOptions {
@@ -199,10 +212,14 @@ export class BashRunner {
 	/**
 	 * Flushes deferred bash results without changing their captured ownership. A `stop` that answers true before an
 	 * append ends the flush there: the results not yet appended stay queued, ahead of any queued since. An append
-	 * that throws keeps the results after it queued the same way, so one failed write never drops a later result;
-	 * each result is appended once, to the branch it ran on, or stays queued for the next flush.
+	 * that throws ends it too, with the results after it queued the same way, so one failed write never drops a later
+	 * result, and the flush throws that append's error. The failed result itself:
+	 * - the store refused it before writing any of it ({@link SessionEntryRefusedError}): it goes back to the front
+	 *   of the queue, and the next flush writes it ahead of the rest. A second refusal of it is a failure as below.
+	 * - any other failure may have written it, so it is not appended again: it is logged at error level as lost and
+	 *   handed to `onLost`, which a caller that will not throw the error (an aborted navigation) reports.
 	 */
-	async flushPending(stop?: () => boolean): Promise<void> {
+	async flushPending(stop?: () => boolean, onLost?: (lost: LostBashResult) => void): Promise<void> {
 		if (this.#pendingMessages.length === 0) return;
 		const pending = this.#pendingMessages;
 		this.#pendingMessages = [];
@@ -211,12 +228,28 @@ export class BashRunner {
 				this.#pendingMessages = [...pending.slice(index), ...this.#pendingMessages];
 				return;
 			}
-			const { target, message } = pending[index];
+			const queued = pending[index];
+			let refusal: SessionEntryRefusedError | undefined;
 			try {
-				await this.#appendOwnedMessage(target, message);
+				refusal = await this.#appendOwnedMessage(queued.target, queued.message, queued.refused !== true);
 			} catch (error) {
 				this.#pendingMessages = [...pending.slice(index + 1), ...this.#pendingMessages];
+				const lost = { command: queued.message.command, error: errorText(error) };
+				logger.error("Bash result may be lost: its append failed and is not retried", lost);
+				onLost?.(lost);
 				throw error;
+			}
+			if (refusal) {
+				this.#pendingMessages = [
+					{ ...queued, refused: true },
+					...pending.slice(index + 1),
+					...this.#pendingMessages,
+				];
+				logger.warn("Bash result refused before it was written; it stays queued for the next flush", {
+					command: queued.message.command,
+					error: refusal.message,
+				});
+				throw refusal;
 			}
 		}
 	}
@@ -356,8 +389,9 @@ export class BashRunner {
 	#appendMessage(destination: BashAppendDestination, message: BashExecutionMessage): void {
 		switch (destination.kind) {
 			case "current":
-				this.#host.agent.appendMessage(message);
+				// The store first: a refusal it raises before writing leaves the agent's context without the result too.
 				destination.manager.appendMessage(message);
+				this.#host.agent.appendMessage(message);
 				break;
 			case "detached":
 				destination.manager.appendMessage(message);
@@ -368,14 +402,28 @@ export class BashRunner {
 		}
 	}
 
-	async #appendOwnedMessage(target: BashSessionTarget, message: BashExecutionMessage): Promise<void> {
+	/**
+	 * Appends `message` to the target's destination and releases the target. With `keepIfRefused`, a store refusal
+	 * raised before anything of the result was written is answered instead of thrown, and the target stays held for
+	 * another append.
+	 */
+	async #appendOwnedMessage(
+		target: BashSessionTarget,
+		message: BashExecutionMessage,
+		keepIfRefused = false,
+	): Promise<SessionEntryRefusedError | undefined> {
+		let refusal: SessionEntryRefusedError | undefined;
 		try {
 			const destination = target.destination ?? (await target.pending);
 			if (!destination) throw new Error("Bash session target has no append destination");
 			this.#appendMessage(destination, message);
+		} catch (error) {
+			if (!keepIfRefused || !(error instanceof SessionEntryRefusedError)) throw error;
+			refusal = error;
 		} finally {
-			await this.#releaseSessionTarget(target);
+			if (!refusal) await this.#releaseSessionTarget(target);
 		}
+		return refusal;
 	}
 
 	async #recordResultForTarget(

@@ -428,7 +428,7 @@ import {
 	type AsyncResultEntry,
 	buildAsyncResultBatchMessage,
 } from "./async-job-delivery";
-import { type BashExecuteOptions, BashRunner, type BashRunnerHost } from "./bash-runner";
+import { type BashExecuteOptions, BashRunner, type BashRunnerHost, type LostBashResult } from "./bash-runner";
 import { semanticToolResult } from "./checkpoint-entries";
 import {
 	branchFactsReducer,
@@ -1145,6 +1145,12 @@ export interface NavigateTreeResult {
 	 * pre-rebuild UI (issue #6483).
 	 */
 	askReanswerCommitted?: boolean;
+	/**
+	 * Set on an aborted navigation whose Bash flush did not record a queued result: its append failed where it may
+	 * already have written, so it is not retried. The abort keeps the append's error from the caller; this names the
+	 * result instead (the flush also logs it at error level).
+	 */
+	lostBashResult?: LostBashResult;
 }
 
 const EXPERIMENTAL_CONTEXT_REQUIRED_TOOLS: Record<string, true> = {
@@ -24658,9 +24664,18 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			await this.sessionManager.loadHistory().catch(unlessAborted);
 		// Before the Bash flush, which writes: an abort during the history read leaves queued Bash output queued.
 		if (summaryAborted()) return { cancelled: true, aborted: true };
-		await this.#bash.flushPending(summaryAborted).catch(unlessAborted);
+		// A result the flush loses is named in the cancellation: after the abort its error does not reach the caller.
+		const flushed: { lost?: LostBashResult } = {};
+		const onLost = (lost: LostBashResult) => {
+			flushed.lost = lost;
+		};
+		await this.#bash.flushPending(summaryAborted, onLost).catch(unlessAborted);
 		const oldLeafId = this.sessionManager.getLeafId();
-		if (summaryAborted()) return { cancelled: true, aborted: true };
+		if (summaryAborted()) {
+			return flushed.lost
+				? { cancelled: true, aborted: true, lostBashResult: flushed.lost }
+				: { cancelled: true, aborted: true };
+		}
 
 		const targetEntry = this.sessionManager.getEntry(targetId);
 		if (!targetEntry) {
