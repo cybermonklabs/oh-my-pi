@@ -11633,6 +11633,40 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
+	 * Whether no request stands on the current base prompt yet: no reply is in the transcript and no primary call
+	 * has captured the prompt. A call captures the prompt before its input reaches `agent.state.messages`
+	 * ({@link SessionTools.recordPrimaryModelCall}), so a caller that reads the transcript alone still sees an
+	 * unbound prompt after the first request went to the provider (see {@link SessionTools.promptUnanswered}).
+	 */
+	get promptUnanswered(): boolean {
+		return this.#tools.promptUnanswered;
+	}
+
+	/**
+	 * Tells a caller that this host publishes state belonging to a base prompt rebuild in that rebuild's commit
+	 * ({@link BasePromptRebuildOptions.onCommit}), and reports {@link promptUnanswered} and
+	 * {@link awaitsStoredPrompt}. A host that does not declare it (a test double standing in for a session) keeps
+	 * the older path, which publishes first and rebuilds after.
+	 */
+	get basePromptCommitHook(): boolean {
+		return true;
+	}
+
+	/** Whether a stored prompt waits to be applied (see {@link SessionTools.awaitsStoredPrompt}). */
+	get awaitsStoredPrompt(): boolean {
+		return this.#tools.awaitsStoredPrompt;
+	}
+
+	/**
+	 * Whether the base withholds a prompt change: a held settings rebuild, or a kept restored transcript prompt
+	 * (see {@link SessionTools.withholdsPromptChange}). A caller whose rebuild kept such a change held runs one
+	 * more rebuild, which takes it in.
+	 */
+	get withholdsPromptChange(): boolean {
+		return this.#tools.withholdsPromptChange;
+	}
+
+	/**
 	 * Holds a settings change on a bound prompt that alters what an active tool declares, whatever setting it is
 	 * (see {@link SessionTools.holdToolDeclarationChange}).
 	 */

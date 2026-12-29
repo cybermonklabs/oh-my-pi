@@ -115,6 +115,11 @@ CREATE TABLE IF NOT EXISTS stage1_outputs (
 	generated_at INTEGER NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS memory_clear_generations (
+	cwd TEXT PRIMARY KEY,
+	generation INTEGER NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS jobs (
 	kind TEXT NOT NULL,
 	job_key TEXT NOT NULL,
@@ -151,6 +156,14 @@ export function closeMemoryDb(db: Database): void {
 	db.close();
 }
 
+export function getMemoryClearGeneration(db: Database, cwd: string): number {
+	return (
+		db
+			.query<{ generation: number }, [string]>("SELECT generation FROM memory_clear_generations WHERE cwd = ?")
+			.get(normalizeScopeCwd(cwd))?.generation ?? 0
+	);
+}
+
 /**
  * Clear the persisted memory state of a single project.
  *
@@ -164,6 +177,10 @@ export function clearMemoryData(db: Database, cwd: string): void {
 	const scope = normalizeScopeCwd(cwd);
 	const clear = db.transaction(() => {
 		db.prepare("DELETE FROM stage1_outputs WHERE thread_id IN (SELECT id FROM threads WHERE cwd = ?)").run(scope);
+		db.prepare(`
+INSERT INTO memory_clear_generations (cwd, generation) VALUES (?, 1)
+ON CONFLICT(cwd) DO UPDATE SET generation = generation + 1
+`).run(scope);
 		db.prepare("DELETE FROM jobs WHERE kind = ? AND job_key IN (SELECT id FROM threads WHERE cwd = ?)").run(
 			STAGE1_KIND,
 			scope,
