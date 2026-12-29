@@ -662,6 +662,129 @@ describe("a client whose errors, answers or options run its code when they are r
 			await sqlite.end();
 		}
 	}, 30_000);
+
+	/**
+	 * A driver answers a BLOB with a view of the bytes, and which kind it gives is the driver's own: Bun's SQLite and
+	 * PostgreSQL clients give a `Uint8Array`, and a client that gives any other view of the same bytes (a `DataView`,
+	 * or a typed array of wider items) is read whole. The boundary's copy keeps the view's kind, so the store reads
+	 * every byte: `new Uint8Array(view)` would leave a `DataView` with no bytes at all and a 32-bit typed array with
+	 * one byte for each of its items, and the blob would come back short, with nothing to say it had.
+	 */
+	const viewKinds: Record<string, (bytes: Uint8Array) => ArrayBufferView> = {
+		"a Uint8Array, the kind the drivers in use give": bytes => bytes,
+		"a DataView": bytes => new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength),
+		"an Int32Array": bytes => new Int32Array(bytes.buffer, bytes.byteOffset, bytes.byteLength / 4),
+	};
+	for (const [shape, view] of Object.entries(viewKinds)) {
+		it(`a row whose bytes the client hands as ${shape}: the store reads every byte of them`, async () => {
+			const sqlite = new SQL("sqlite://:memory:");
+			const logged = loggedText();
+			// Whole four-byte items, so a view of each kind here covers the same bytes.
+			const data = Buffer.from(`a session image the client hands by kind ${sequence++}`.padEnd(64, "."));
+			// The control for the fixture: a kind of wider items can cover these bytes at all.
+			expect(data.byteLength % 4).toBe(0);
+			const handed = { count: 0 };
+			try {
+				const client = rowsThrough(
+					{
+						options: sqlite.options,
+						unsafe: sqlite.unsafe.bind(sqlite),
+						transaction: sqlite.transaction.bind(sqlite),
+					},
+					row => {
+						for (const [key, value] of Object.entries(row)) {
+							if (!(value instanceof Uint8Array) || !data.equals(value)) continue;
+							// The client's own bytes, in a buffer of its own: the store shares nothing with the row.
+							Reflect.set(row, key, view(Uint8Array.from(value)));
+							handed.count++;
+						}
+						return row;
+					},
+				);
+				const storage = await SqlSessionStorage.create({ client, claims: false });
+				const hash = new Bun.SHA256().update(data).digest("hex");
+				storage.blobTier.store(hash, data, "image/png");
+				await land(storage, hash);
+				const blobs = new Map<string, Buffer>();
+				await blobRead(storage, [hash], async (found, bytes) => {
+					blobs.set(found, Buffer.from(bytes));
+				});
+				await storage.drain();
+				// The control: the client did hand the blob's bytes in that kind, where the store reads them back.
+				expect(handed.count).toBeGreaterThan(0);
+				expect(blobs.get(hash)?.equals(data)).toBe(true);
+				expect(logged()).not.toContain(SENTINEL);
+			} finally {
+				await sqlite.end();
+			}
+		}, 30_000);
+	}
+
+	/**
+	 * The copy of a client's value is bounded. A row of a database is flat, so no driver reaches the bound; a value
+	 * that holds itself would copy until the stack is spent, and the engine's `RangeError` names nothing of where it
+	 * came from. Past the bound the statement is refused under the boundary's own words, held as a client error is,
+	 * and the client's value reaches no message and no log line.
+	 */
+	const LEAF = "a client's own value";
+	/** A value nested `depth` levels: `{ held: { held: ... { leaf } } }`. */
+	const nested = (depth: number): object => {
+		let value: object = { leaf: LEAF };
+		for (let left = depth; left > 0; left--) value = { held: value };
+		return value;
+	};
+	/** `sqlite` as a client whose every row brings a field `deep`, the value `value()` gives. */
+	const rowsHolding = (sqlite: SQL, value: () => unknown): SqlSessionStorageClient =>
+		rowsThrough(
+			{
+				options: sqlite.options,
+				unsafe: sqlite.unsafe.bind(sqlite),
+				transaction: sqlite.transaction.bind(sqlite),
+			},
+			row => Object.assign(row, { deep: value() }),
+		);
+
+	const tooDeep: Record<string, () => unknown> = {
+		"nested past the bound": () => nested(200),
+		"that holds itself": () => {
+			const held: Record<string, unknown> = { leaf: LEAF };
+			held.self = held;
+			return held;
+		},
+	};
+	for (const [shape, value] of Object.entries(tooDeep)) {
+		it(`a row with a field ${shape}: the statement is refused, held, and the refusal names the bound`, async () => {
+			const sqlite = new SQL("sqlite://:memory:");
+			const logged = loggedText();
+			try {
+				const outcome = await rejection(
+					SqlSessionStorage.create({ client: rowsHolding(sqlite, value), claims: false }),
+				);
+				expect(heldDriverText(outcome)).toContain("nests deeper than 64 levels");
+				// The client's value is in no message the caller reads, and in no log line.
+				expect(Bun.inspect(outcome, { depth: 8 })).not.toContain(LEAF);
+				expect(logged()).not.toContain(LEAF);
+			} finally {
+				await sqlite.end();
+			}
+		}, 30_000);
+	}
+
+	it("the control: a row with a field nested inside the bound is copied, and the store reads what it wrote", async () => {
+		const sqlite = new SQL("sqlite://:memory:");
+		try {
+			const storage = await SqlSessionStorage.create({
+				client: rowsHolding(sqlite, () => nested(40)),
+				claims: false,
+			});
+			const text = transcript(ID, "a row the copy keeps whole");
+			await storage.writeText(FILE, text);
+			expect(await storage.readText(FILE)).toBe(text);
+			await storage.drain();
+		} finally {
+			await sqlite.end();
+		}
+	}, 30_000);
 });
 
 /** A client of no database whose `options` is `options`: a statement or a transaction is refused. */

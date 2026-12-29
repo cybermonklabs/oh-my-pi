@@ -1302,7 +1302,7 @@ describe("resolveSessionStorage's cleanup after a failed open", () => {
 	async function refusal(dsnFile: string, end: End) {
 		const create = SqlSessionStorage.create.bind(SqlSessionStorage);
 		let ends = 0;
-		let ended: Promise<void> | undefined;
+		const closed = Promise.withResolvers<void>();
 		vi.spyOn(SqlSessionStorage, "create").mockImplementation(options => {
 			const client = options.client;
 			const real = client.end;
@@ -1310,8 +1310,15 @@ describe("resolveSessionStorage's cleanup after a failed open", () => {
 				configurable: true,
 				value: () => {
 					ends++;
-					ended = end(() => real?.call(client) ?? Promise.resolve());
-					return ended;
+					// The row waits for this close itself, so nothing here holds what end() answers: a handler on it
+					// would hold a rejection that production code dropped, and the row would pass without it.
+					return end(async () => {
+						try {
+							await real?.call(client);
+						} finally {
+							closed.resolve();
+						}
+					});
 				},
 			});
 			return create(options);
@@ -1331,9 +1338,10 @@ describe("resolveSessionStorage's cleanup after a failed open", () => {
 					},
 				}),
 			);
-			// The cleanup runs in the background: wait for what end() returned to settle, then one turn of the event
-			// loop, after which a rejection nothing handled has been reported.
-			await Promise.allSettled([ended]);
+			// The cleanup runs in the background: wait for the close the client itself ran, which no handler of
+			// end()'s own promise waits for, then one turn of the event loop, after which a rejection nothing
+			// handled has been reported.
+			await closed.promise;
 			const turn = Promise.withResolvers<void>();
 			setImmediate(turn.resolve);
 			await turn.promise;

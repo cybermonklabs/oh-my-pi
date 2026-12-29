@@ -4792,6 +4792,91 @@ const isArray = Array.isArray;
 const isByteView = ArrayBuffer.isView;
 
 /**
+ * The engine's own reads of a byte view's own slots: `%TypedArray%.prototype`'s `Symbol.toStringTag`, which gives the
+ * kind of a typed array and `undefined` for anything else, and the `buffer`, `byteOffset` and `byteLength` of a typed
+ * array and of a `DataView`. Each is the prototype's getter called on the view, so it reads the slot the engine keeps:
+ * an own property a client laid over one (a getter that throws, or a length that lies) is never read and never runs.
+ * {@link byteViewCopy} copies a client's bytes through them.
+ */
+const typedArrayPrototype: object = Object.getPrototypeOf(Int8Array.prototype);
+function slotReader(prototype: object, key: PropertyKey): (view: unknown) => unknown {
+	const read = Object.getOwnPropertyDescriptor(prototype, key)?.get;
+	if (read === undefined) throw new Error(`this engine has no ${String(key)} getter for a byte view`);
+	return (view: unknown) => reflectApply(read, view, []);
+}
+const typedArrayKind = slotReader(typedArrayPrototype, Symbol.toStringTag) as (view: unknown) => string | undefined;
+const typedArrayBuffer = slotReader(typedArrayPrototype, "buffer") as (view: unknown) => ArrayBufferLike;
+const typedArrayOffset = slotReader(typedArrayPrototype, "byteOffset") as (view: unknown) => number;
+const typedArrayBytes = slotReader(typedArrayPrototype, "byteLength") as (view: unknown) => number;
+const dataViewBuffer = slotReader(DataView.prototype, "buffer") as (view: unknown) => ArrayBufferLike;
+const dataViewOffset = slotReader(DataView.prototype, "byteOffset") as (view: unknown) => number;
+const dataViewBytes = slotReader(DataView.prototype, "byteLength") as (view: unknown) => number;
+
+/** A byte view's kind, as the boundary builds its copy: the constructor and the bytes one of its items takes. */
+interface ByteViewKind {
+	new (buffer: ArrayBufferLike, byteOffset: number, length: number): ArrayBufferView;
+	readonly BYTES_PER_ELEMENT: number;
+	readonly name: string;
+}
+
+/** `Float16Array` where this engine has it: TypeScript's library does not declare it, so it is read by name. */
+const float16Kind: unknown = Reflect.get(globalThis, "Float16Array");
+
+/** Every typed array kind of this engine, by the name its own slot gives (`Float16Array` only where the engine has it). */
+const byteViewKinds = new Map<string, ByteViewKind>(
+	(
+		[
+			Int8Array,
+			Uint8Array,
+			Uint8ClampedArray,
+			Int16Array,
+			Uint16Array,
+			Int32Array,
+			Uint32Array,
+			Float32Array,
+			Float64Array,
+			BigInt64Array,
+			BigUint64Array,
+			...(typeof float16Kind === "function" ? [float16Kind] : []),
+		] as ByteViewKind[]
+	).map(kind => [kind.name, kind]),
+);
+
+/**
+ * `view`, a client's byte view, as the store's own copy of its bytes in its own kind: a `Buffer` stays a `Buffer`, a
+ * `DataView` a `DataView` over the same bytes, and a typed array its own kind over the same bytes, so none of them
+ * reaches the store empty, narrowed or with its items converted (`new Uint8Array(view)` gives a `DataView` no bytes at
+ * all, and a 16-, 32- or 64-bit typed array one byte for each of its items). The bytes are read through the engine's
+ * own slot getters alone, never through a property of the view, so a client's getter over one of them never runs. A
+ * typed array kind this engine has and this boundary does not name keeps all of its bytes, as a `Uint8Array`.
+ */
+function byteViewCopy(view: object): ArrayBufferView {
+	const named = typedArrayKind(view);
+	const typed = typeof named === "string";
+	const buffer = typed ? typedArrayBuffer(view) : dataViewBuffer(view);
+	const offset = typed ? typedArrayOffset(view) : dataViewOffset(view);
+	const length = typed ? typedArrayBytes(view) : dataViewBytes(view);
+	const bytes = new Uint8Array(length);
+	bytes.set(new Uint8Array(buffer, offset, length));
+	if (view instanceof Buffer) return Buffer.from(bytes.buffer, 0, length);
+	const kind = typed ? byteViewKinds.get(named) : undefined;
+	if (kind !== undefined) return new kind(bytes.buffer, 0, length / kind.BYTES_PER_ELEMENT);
+	return typed ? bytes : new DataView(bytes.buffer, 0, length);
+}
+
+/**
+ * How deep the client boundary ({@link heldErrorsClient}) copies a value of a statement's answer. A row of a database
+ * is flat — its fields are primitives, bytes, or an array of those — so no driver in use reaches this. A value that
+ * holds itself, or one nested deeper, would otherwise copy until the stack is spent, and the engine's `RangeError`
+ * would say nothing of where it came from; past the bound the statement is refused under
+ * {@link CLIENT_VALUE_TOO_DEEP}, held as the client's own errors are.
+ */
+const MAX_CLIENT_VALUE_DEPTH = 64;
+
+/** The refusal of a client's value nested past {@link MAX_CLIENT_VALUE_DEPTH}; the store holds it as a client error. */
+const CLIENT_VALUE_TOO_DEEP = `a client's value nests deeper than ${MAX_CLIENT_VALUE_DEPTH} levels`;
+
+/**
  * `client` as the store calls it: every promise that it, a transaction handle it gives, or a connection it
  * reserves rejects, rejects with a {@link SqlDriverError} instead, and every call or property read that throws
  * throws one, at the same moment it would have. A driver's, a pooler's or a wrapped client's text can quote
@@ -4814,17 +4899,19 @@ const isByteView = ArrayBuffer.isView;
  * resolved with, outside any guard: a statement's answer becomes the store's own array, a reserved connection becomes
  * the store's own wrapper, and every other answer is dropped. That array is a copy made inside the guard, and the store
  * reads nothing of the client's answer after it: each row becomes an object of the store's own with the row's own keys
- * (symbols and keys it does not enumerate too), each field's value copied the same way (a primitive as it is, bytes
- * as the store's own copy of them, an array item by item, any other object or function as an object of its own keys),
- * a nested answer (each statement's, where one query sends several) the same way as the whole, and the `affectedRows`
- * and `command` the store reads are copied too. A row field that throws when the copy reads it rejects the statement,
- * held, where the store would otherwise have met it outside any guard, later, in code that reads the row. The boundary
- * calls no function it finds on a client's value but the members it calls by name (`unsafe`, `transaction`, `reserve`,
- * `end`, a reserved connection's `release` and `close`) and an answer's `then`: it calls `reserve` and `end` itself,
- * never a `call` found on them, and reads a statement's rows and an array field by `length` and index
- * ({@link readClientArray}), never by the answer's own iterator. The raw client stays the key of everything that is
- * keyed by it (the SQLite queue and write counts), so stores that share one client still share those; a key is found
- * by its identity, and nothing of the client is read or called for it.
+ * (symbols and keys it does not enumerate too), each field's value copied the same way (a primitive as it is, a byte
+ * view as the store's own copy of its bytes in the view's own kind, an array item by item, any other object or
+ * function as an object of its own keys), a nested answer (each statement's, where one query sends several) the same
+ * way as the whole, and the `affectedRows` and `command` the store reads are copied too. The copy is bounded
+ * ({@link MAX_CLIENT_VALUE_DEPTH}): a value nested deeper, or one that holds itself, refuses the statement under
+ * {@link CLIENT_VALUE_TOO_DEEP} rather than copying until the stack is spent. A row field that throws when the copy
+ * reads it rejects the statement, held, where the store would otherwise have met it outside any guard, later, in code
+ * that reads the row. The boundary calls no function it finds on a client's value but the members it calls by name
+ * (`unsafe`, `transaction`, `reserve`, `end`, a reserved connection's `release` and `close`) and an answer's `then`:
+ * it calls `reserve` and `end` itself, never a `call` found on them, and reads a statement's rows and an array field
+ * by `length` and index ({@link readClientArray}), never by the answer's own iterator. The raw client stays the key
+ * of everything that is keyed by it (the SQLite queue and write counts), so stores that share one client still share
+ * those; a key is found by its identity, and nothing of the client is read or called for it.
  */
 function heldErrorsClient(client: SqlSessionStorageClient): SqlSessionStorageClient {
 	const held = (err: unknown): never => {
@@ -4870,19 +4957,19 @@ function heldErrorsClient(client: SqlSessionStorageClient): SqlSessionStorageCli
 	// read of the answer that throws, as the promise's rejection.
 	const call = <T, R>(run: () => T | PromiseLike<T>, map: (value: T) => R): Promise<R> =>
 		settle(read(run), map, err => SqlDriverError.of(err));
-	// A value of a statement's answer (a row, or a field of one) as the store's own: a primitive as it is, bytes as a
-	// copy of them in their own kind (a `Buffer` stays one), an array item by item, any other object or function as an
-	// object of its own keys, each value copied the same way. `rows` calls it inside `adopt`'s guard.
-	const data = (value: unknown): unknown => {
+	// A value of a statement's answer (a row, or a field of one) as the store's own: a primitive as it is, a byte view
+	// as a copy of its bytes in its own kind ({@link byteViewCopy}: a `Buffer` stays a `Buffer`, a `DataView` a
+	// `DataView`, a typed array its own kind), an array item by item, any other object or function as an object of its
+	// own keys, each value copied the same way, to {@link MAX_CLIENT_VALUE_DEPTH} levels of it. `rows` calls it inside
+	// `adopt`'s guard, so what it throws rejects the statement, held.
+	const data = (value: unknown, depth: number): unknown => {
 		if (!foreign(value)) return value;
-		if (isByteView(value)) {
-			const bytes = new Uint8Array(value as Uint8Array);
-			return value instanceof Buffer ? Buffer.from(bytes.buffer, 0, bytes.byteLength) : bytes;
-		}
-		if (isArray(value)) return readClientArray(value).map(data);
+		if (depth >= MAX_CLIENT_VALUE_DEPTH) throw new Error(CLIENT_VALUE_TOO_DEEP);
+		if (isByteView(value)) return byteViewCopy(value);
+		if (isArray(value)) return readClientArray(value).map(item => data(item, depth + 1));
 		const copy: Record<PropertyKey, unknown> = {};
 		for (const key of reflectOwnKeys(value)) {
-			const field = data(reflectGet(value, key));
+			const field = data(reflectGet(value, key), depth + 1);
 			// Assigned, `__proto__` would make `field` the copy's prototype, which every read of a missing key reads.
 			if (key === "__proto__") {
 				Object.defineProperty(copy, key, { value: field, enumerable: true, writable: true, configurable: true });
@@ -4893,14 +4980,19 @@ function heldErrorsClient(client: SqlSessionStorageClient): SqlSessionStorageCli
 		return copy;
 	};
 	// A statement's answer as the store's own array: its rows, read by `length` and index, each copied by `data`, a
-	// nested answer the same way as a whole one, and the fields the store reads of it.
-	const rows = (result: SqlSessionStorageResult): SqlSessionStorageResult => {
+	// nested answer the same way as a whole one, and the fields the store reads of it. Its nesting is bounded as a
+	// value's is: an answer that holds itself ends the statement under `CLIENT_VALUE_TOO_DEEP`, held.
+	const rows = (result: SqlSessionStorageResult, depth = 0): SqlSessionStorageResult => {
 		if (!foreign(result)) return result;
+		if (depth >= MAX_CLIENT_VALUE_DEPTH) throw new Error(CLIENT_VALUE_TOO_DEEP);
 		// Typed as the client's type says, as the read before the copy was: the copy keeps what the client gave.
-		const affectedRows = data(reflectGet(result, "affectedRows")) as SqlSessionStorageResult["affectedRows"];
-		const command = data(reflectGet(result, "command")) as SqlSessionStorageResult["command"];
+		const affectedRows = data(
+			reflectGet(result, "affectedRows"),
+			depth + 1,
+		) as SqlSessionStorageResult["affectedRows"];
+		const command = data(reflectGet(result, "command"), depth + 1) as SqlSessionStorageResult["command"];
 		const items = readClientArray(result).map(item =>
-			isArray(item) ? rows(item as SqlSessionStorageResult) : data(item),
+			isArray(item) ? rows(item as SqlSessionStorageResult, depth + 1) : data(item, depth + 1),
 		);
 		return Object.assign(items, {
 			...(affectedRows === undefined ? {} : { affectedRows }),
