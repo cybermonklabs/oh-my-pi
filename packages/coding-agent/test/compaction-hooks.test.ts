@@ -102,8 +102,10 @@ describe.skipIf(!e2eApiKey("ANTHROPIC_API_KEY"))("Compaction hooks", () => {
 		});
 
 		const sessionManager = SessionManager.create(tempDir, tempDir);
-		// Keep one recent token, so the few short turns of each case leave something to compact.
-		const settings = Settings.isolated({ compaction: { keepRecentTokens: 1 } });
+		// Keep one recent token, so the few short turns of each case leave something to compact. Compact with the
+		// soft method alone: with the default order a vision model first tries snapcompact, which consults the hooks
+		// and then refuses a session this small ("would not reduce context"), so the hooks are asked again for soft.
+		const settings = Settings.isolated({ compaction: { keepRecentTokens: 1, methodOrder: ["soft"] } });
 		const authStorage = await AuthStorage.create(path.join(tempDir, "testauth.db"));
 		const modelRegistry = new ModelRegistry(authStorage);
 
