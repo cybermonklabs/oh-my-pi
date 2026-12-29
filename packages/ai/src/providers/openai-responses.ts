@@ -261,6 +261,10 @@ function isRetryableOpenAIResponsesStreamFailure(error: unknown): boolean {
 	) {
 		return false;
 	}
+	// OpenAI's refusal judges the content: an identical billable replay cannot cure it, whatever its text reads
+	// like. A refused response can carry a transport-shaped diagnostic of its own (`JSON parse error: …`), which
+	// the transient-parse rule below matches on wording alone, so the refusal is answered first.
+	if (AIError.isCyberPolicyRefusal(error)) return false;
 	return (
 		AIError.isTransientStreamParseError(error) ||
 		(error instanceof AIError.ProviderResponseError && error.kind === "incomplete-stream") ||
@@ -1223,6 +1227,9 @@ const streamOpenAIResponsesOnce = (
 				if (
 					!encryptedReasoningRetryAvailable ||
 					requestSignal.aborted ||
+					// A refusal judges the content, so the same content without its reasoning blobs is refused again:
+					// a failure can name both, and the refusal decides.
+					AIError.isCyberPolicyRefusal(error) ||
 					!isOpenAIResponsesRefusedEncryptedReasoningError(error) ||
 					!replaysEncryptedReasoning(activeParams.input)
 				) {

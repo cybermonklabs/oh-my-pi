@@ -1,12 +1,17 @@
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, vi } from "bun:test";
+import * as AIError from "@oh-my-pi/pi-ai/error";
+import { isCyberPolicyRefusal } from "@oh-my-pi/pi-ai/error";
 import { addModelCallGuard } from "@oh-my-pi/pi-ai/model-call-guard";
 import { type OpenAIResponsesOptions, streamOpenAIResponses } from "@oh-my-pi/pi-ai/providers/openai-responses";
-import type { AssistantMessageEvent, Context, FetchImpl, Model } from "@oh-my-pi/pi-ai/types";
+import { throwOpenAIResponsesEventError } from "@oh-my-pi/pi-ai/providers/openai-shared";
+import type { AssistantMessage, AssistantMessageEvent, Context, FetchImpl, Model } from "@oh-my-pi/pi-ai/types";
+import { createOpenAIResponsesHistoryPayload } from "@oh-my-pi/pi-ai/utils";
 import { postOpenAIStream } from "@oh-my-pi/pi-ai/utils/openai-http";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { type ResponsesWireEvent, sse, textEvents, toolEvents } from "./fixtures/openai-responses-server";
 import { scriptedFetch, type WireItem, ZERO_USAGE } from "./helpers/tai4";
 
+const REFUSAL = "This content was flagged for possible cybersecurity risk.";
 const model = getBundledModel("openai", "gpt-5-mini") as Model<"openai-responses">;
 const firstUser = { role: "user" as const, content: "Read the file", timestamp: 1_000 };
 const context: Context = { messages: [firstUser] };
@@ -45,6 +50,37 @@ async function run(fetch: FetchImpl, options: Partial<OpenAIResponsesOptions> = 
 	const events: AssistantMessageEvent[] = [];
 	for await (const event of stream) events.push(event);
 	return { result: await stream.result(), types: events.map(event => event.type) };
+}
+
+function createSseResponse(events: unknown[]): Response {
+	return new Response(`${events.map(event => `data: ${JSON.stringify(event)}`).join("\n\n")}\n\n`, {
+		status: 200,
+		headers: { "content-type": "text/event-stream" },
+	});
+}
+
+function createCompletedTextResponse(text: string, responseId: string): Response {
+	return createSseResponse([
+		{ type: "response.created", response: { id: responseId, status: "in_progress" } },
+		{
+			type: "response.output_item.added",
+			output_index: 0,
+			item: { type: "message", id: `msg_${responseId}`, role: "assistant", status: "in_progress", content: [] },
+		},
+		{ type: "response.output_text.delta", output_index: 0, item_id: `msg_${responseId}`, delta: text },
+		{
+			type: "response.output_item.done",
+			output_index: 0,
+			item: {
+				type: "message",
+				id: `msg_${responseId}`,
+				role: "assistant",
+				status: "completed",
+				content: [{ type: "output_text", text }],
+			},
+		},
+		{ type: "response.completed", response: { id: responseId, status: "completed" } },
+	]);
 }
 
 describe("OpenAI Responses transient stream retry", () => {
@@ -380,4 +416,407 @@ describe("OpenAI Responses transient stream retry", () => {
 			expect(bodies.slice(sent).map(body => body.previous_response_id)).toEqual([previousId, previousId]);
 		}
 	});
+	// A failed event can name OpenAI's refusal by its own flat `code`, beside a `response.error` whose message reads
+	// as a transient outage. No retry cures a refusal: the request is sent once and the error carries `cyber_policy`
+	// with no retry flag. The status is still the one the base reads from the event's own fields, so the rows below
+	// assert it on the FIRST thrown error — a successful retry would hide it — and then the send count through the
+	// stream. A refusal implies no status of its own, so where the base reports none the symbolic lookup runs once
+	// more past the refusal token; a terminal code (`insufficient_quota`) still ends it.
+	const OUTAGE = { code: "server_error", message: "Service temporarily unavailable." };
+	const QUOTA = { code: "insufficient_quota", type: "rate_limit_error", message: "You exceeded your quota." };
+	const refusalBesideOutage = {
+		type: "response.failed",
+		code: "cyber_policy",
+		error: "boom",
+		response: { id: "resp_refused", status: "failed", error: OUTAGE },
+	};
+	const failedWith = (error: unknown) => ({
+		...refusalBesideOutage,
+		response: { ...refusalBesideOutage.response, error },
+	});
+	const sendsUntilRecovered = async (failed: unknown) => {
+		let attempts = 0;
+		const fetchMock = vi.fn(async () => {
+			attempts++;
+			return attempts === 1
+				? createSseResponse([failed])
+				: createCompletedTextResponse("recovered", "resp_recovered");
+		}) as FetchImpl;
+		const result = await streamOpenAIResponses(model, context, {
+			apiKey: "test-key",
+			fetch: fetchMock,
+			providerRetryWait: async () => {},
+		}).result();
+		return { fetchMock, result };
+	};
+	// Both error classes this handler throws (`ProviderHttpError`, `ProviderResponseError`) carry the body's code,
+	// which `catch` can only hand back as `unknown`.
+	const thrownBy = (event: unknown): Error & { code?: string } => {
+		try {
+			throwOpenAIResponsesEventError(
+				event as Parameters<typeof throwOpenAIResponsesEventError>[0],
+				{} as AssistantMessage,
+				"openai",
+			);
+		} catch (error) {
+			return error as Error & { code?: string };
+		}
+		throw new Error("no error thrown");
+	};
+
+	it.each([
+		// Named by the event's own flat code, beside an outage the base reads a status from (or none).
+		["its own code beside a server_error outage", refusalBesideOutage, undefined],
+		["its own code with an explicit 503 on the outage", failedWith({ ...OUTAGE, status: 503 }), 503],
+		["its own code with a double-wrapped 503 outage", failedWith({ error: { ...OUTAGE, status: 503 } }), 503],
+		["its own code with a numeric 429 code on the outage", failedWith({ code: 429, message: OUTAGE.message }), 429],
+		// A string or array `error` names no code, so the first error OBJECT after it still decides the status.
+		[
+			"its own code with a plain-text error before the outage object",
+			{ type: "error", code: "cyber_policy", error: "boom", response: { error: { code: "overloaded_error" } } },
+			503,
+		],
+		[
+			"its own code with an array error before the outage object",
+			{ type: "error", code: "cyber_policy", error: [], response: { error: { code: "overloaded_error" } } },
+			503,
+		],
+		[
+			"its own code with a plain-text error before a status_details outage object",
+			{
+				type: "error",
+				code: "cyber_policy",
+				error: "boom",
+				response: { status_details: { error: { code: "overloaded_error" } } },
+			},
+			503,
+		],
+		// A terminal quota code ends the status reading, as it does without a refusal: no 429 is invented.
+		["its own code beside a terminal quota code", { type: "error", code: "cyber_policy", error: QUOTA }, undefined],
+		[
+			"its own code beside a terminal quota code carrying a 503",
+			{ type: "error", code: "cyber_policy", error: { ...QUOTA, status: 503 } },
+			undefined,
+		],
+		// The error's OWN code is the refusal, beside its own type and status: the base reports that status.
+		[
+			"its own code on the failed response's error, with a 429",
+			{
+				type: "response.failed",
+				response: {
+					id: "resp_refused",
+					status: "failed",
+					error: {
+						code: "cyber_policy",
+						type: "invalid_request_error",
+						status: 429,
+						message: "Request rejected.",
+					},
+				},
+			},
+			429,
+		],
+		[
+			"its own code on an error event's error, with a 429",
+			{
+				type: "error",
+				error: {
+					code: "cyber_policy",
+					type: "invalid_request_error",
+					status: 429,
+					message: "Request rejected.",
+				},
+			},
+			429,
+		],
+		// Named by its sentence alone: the base still reports the status its own fields carry, quota code or not.
+		[
+			"its sentence beside a terminal quota code carrying a 503",
+			{ type: "error", error: { ...QUOTA, message: REFUSAL, status: 503 } },
+			503,
+		],
+		// A terminal winner ENDS the repeated lookup: no status is invented for a refusal beside a terminal type, and
+		// nothing is scanned past that winner — a terminal `insufficient_quota` code still hides a `rate_limit_error`
+		// type behind it, exactly as it does for a body that names no refusal.
+		[
+			"its sentence beside a terminal invalid_request_error type",
+			{ type: "error", error: { type: "invalid_request_error", message: REFUSAL } },
+			undefined,
+		],
+		[
+			"its sentence beside a terminal quota code before a rate_limit_error type",
+			{ type: "error", error: { ...QUOTA, message: REFUSAL } },
+			undefined,
+		],
+		// Named by its sentence or its own code, with no status reported: the status the other token implies stands.
+		[
+			"its sentence beside a nested rate_limit_error code",
+			{ type: "error", error: { code: "rate_limit_error", message: REFUSAL } },
+			429,
+		],
+		[
+			"its own code with a nested overloaded_error type",
+			{ type: "error", code: "cyber_policy", error: { type: "overloaded_error" } },
+			503,
+		],
+		[
+			"its sentence beside a flat rate_limit_error code",
+			{ type: "error", code: "rate_limit_error", message: REFUSAL },
+			429,
+		],
+		[
+			"its sentence with a flat overloaded_error code",
+			{ type: "error", code: "overloaded_error", error: { message: REFUSAL } },
+			503,
+		],
+		// The repeated lookup reads through the shared reader, so it selects the error RECORD the reader selects: a
+		// string error names no code, and the terminal one behind it still ends the lookup.
+		[
+			"its sentence before a nested quota code, behind a string error",
+			{
+				type: "error",
+				code: "overloaded_error",
+				error: REFUSAL,
+				response: { error: { code: "insufficient_quota" } },
+			},
+			undefined,
+		],
+		// A status the diagnostic itself names is left where it is: a symbolic status would hide it.
+		[
+			"its own code beside an outage that names its 503 in its text alone",
+			{
+				type: "error",
+				error: { code: "cyber_policy", type: "rate_limit_error", message: "503 Service unavailable." },
+			},
+			503,
+		],
+		// A refusal whose outage reads like a transport fault is still a refusal: the stream's transient-parse rule
+		// matches that wording, and a replay cannot cure what the content was judged by. The diagnostic carries a
+		// 400, which this line reports as no status at all and no retry rule of the stream acts on, so the parse
+		// wording is the only route to a replay left, and the control below proves that route is open.
+		[
+			"its own code beside an outage whose message reads as a parse error",
+			failedWith({ code: "server_error", status: 400, message: "JSON parse error: unexpected EOF." }),
+			undefined,
+		],
+		// The code reaches the classifiers canonical, however the error object spelled it. The event names no code
+		// of its own here, so the error object's spelling is the only one in the frame.
+		[
+			"its own code on the outage, spelled in capitals with spaces",
+			{
+				type: "response.failed",
+				response: {
+					id: "resp_refused",
+					status: "failed",
+					error: { code: "  CYBER_POLICY  ", status: 503, message: OUTAGE.message },
+				},
+			},
+			503,
+		],
+		// A numeric code still outranks the type in the repeated lookup, exactly as it does for the base, so a 401
+		// beside a `rate_limit_error` type reports no status.
+		[
+			"its sentence beside a numeric 401 code and a rate_limit_error type",
+			{ type: "error", error: { code: 401, type: "rate_limit_error", message: REFUSAL } },
+			undefined,
+		],
+		// The guard reads the diagnostic the base would emit, not the shortened copy this reader keeps.
+		[
+			"its own code beside a long outage that names its 503 past the detail limit",
+			{
+				type: "error",
+				error: {
+					code: "cyber_policy",
+					type: "rate_limit_error",
+					message: `${"x".repeat(4100)} status: 503`,
+				},
+			},
+			503,
+		],
+		// The canonical token also reaches the error the handler builds when no in-band error is made at all.
+		[
+			"its own code on an outage with no status, spelled in capitals with spaces",
+			{
+				type: "response.failed",
+				response: {
+					id: "resp_refused",
+					status: "failed",
+					error: { code: "  CYBER_POLICY  ", message: "Request rejected." },
+				},
+			},
+			undefined,
+		],
+		[
+			"its own code on an error event with no status, spelled in capitals with spaces",
+			{ type: "error", error: { code: "  CYBER_POLICY  ", message: "Request rejected." } },
+			undefined,
+		],
+	] as Array<[string, unknown, number | undefined]>)(
+		"does not retry a refusal named by %s",
+		async (_name, event, status) => {
+			const thrown = thrownBy(event);
+			expect(AIError.status(thrown)).toBe(status);
+			expect(thrown.code).toBe("cyber_policy");
+			expect(isCyberPolicyRefusal(thrown)).toBe(true);
+			expect(AIError.retriable(AIError.classify(thrown))).toBe(false);
+			expect(AIError.is(AIError.classify(thrown), AIError.Flag.ContentBlocked)).toBe(true);
+			expect(AIError.isProviderRetryableError(thrown)).toBe(false);
+
+			const { fetchMock, result } = await sendsUntilRecovered(event);
+			expect(fetchMock).toHaveBeenCalledTimes(1);
+			expect(result.stopReason).toBe("error");
+			expect(result.errorStatus).toBe(status);
+			// The code reaches the result as its classification (`errorMessage` keeps the provider's own leading code).
+			expect(result.errorId).toBe(AIError.classify(thrown));
+			expect(AIError.retriable(result.errorId)).toBe(false);
+		},
+	);
+
+	// Controls: the same outage without the refusal is no refusal, keeps its own status, and is retried.
+	it.each([
+		["an outage alone", { type: "response.failed", response: refusalBesideOutage.response }, undefined],
+		["an outage beside a plain-text error", { ...refusalBesideOutage, code: undefined }, undefined],
+		["an outage with its own 503", failedWith({ ...OUTAGE, status: 503 }), 503],
+		[
+			"an outage whose message reads as a parse error",
+			failedWith({ code: "server_error", status: 400, message: "JSON parse error: unexpected EOF." }),
+			undefined,
+		],
+	] as Array<[string, Record<string, unknown>, number | undefined]>)(
+		"retries %s (control)",
+		async (_name, failed, status) => {
+			const event = { ...failed, code: undefined };
+			const thrown = thrownBy(event);
+			expect(AIError.status(thrown)).toBe(status);
+			expect(isCyberPolicyRefusal(thrown)).toBe(false);
+
+			const { fetchMock, result } = await sendsUntilRecovered(event);
+			expect(fetchMock).toHaveBeenCalledTimes(2);
+			expect(result.stopReason).toBe("stop");
+		},
+	);
+
+	// A code that only RESEMBLES the refusal token, `cyber-policy`, is no refusal to the shared reader, whose check
+	// is exact (`/^cyber_policy$/i`): the whole answer stays the one this line already gives, and the port adds
+	// nothing to it.
+	it("keeps the base's answer for a code that only resembles the refusal token (control)", async () => {
+		const error = { code: "cyber-policy", type: "rate_limit_error", message: "Request rejected." };
+		const thrown = thrownBy({ type: "error", error });
+
+		expect(isCyberPolicyRefusal(thrown)).toBe(false);
+		expect(AIError.status(thrown)).toBeUndefined();
+		const { fetchMock, result } = await sendsUntilRecovered({
+			type: "response.failed",
+			response: { id: "resp_near_miss", status: "failed", error },
+		});
+		expect(fetchMock).toHaveBeenCalledTimes(1);
+		expect(result.stopReason).toBe("error");
+	});
+
+	// Where this line's own token folding DOES make a refusal of such a code — an in-band error carries the folded
+	// `cyber_policy`, so every classifier already reads it as a refusal — the request is no longer replayed. That
+	// is the one behaviour this port changes beyond the fault: the line classified such an error as a refusal and
+	// replayed it anyway, because the stream's parse-wording rule never asked.
+	it("stops replaying an error this line already classifies as a refusal", async () => {
+		const error = { code: "cyber-policy", status: 503, message: "JSON parse error: unexpected EOF." };
+		const thrown = thrownBy({ type: "error", error });
+
+		expect(isCyberPolicyRefusal(thrown)).toBe(true);
+		expect(AIError.status(thrown)).toBe(503);
+		const { fetchMock, result } = await sendsUntilRecovered({
+			type: "response.failed",
+			response: { id: "resp_folded", status: "failed", error },
+		});
+		expect(fetchMock).toHaveBeenCalledTimes(1);
+		expect(result.stopReason).toBe("error");
+	});
+
+	// The diagnostic keeps naming the code the frame itself named; only the structured code becomes the refusal.
+	// Both errors the builder makes are checked: the retryable one a status gives, and the plain one it does not.
+	it("keeps the frame's own code in the diagnostic a refusal's error carries", () => {
+		const withStatus = thrownBy(failedWith({ ...OUTAGE, status: 503 }));
+		const withoutStatus = thrownBy(refusalBesideOutage);
+
+		expect(AIError.status(withStatus)).toBe(503);
+		expect(AIError.status(withoutStatus)).toBeUndefined();
+		for (const thrown of [withStatus, withoutStatus]) {
+			expect(thrown.code).toBe("cyber_policy");
+			expect(thrown.message).toContain("server_error");
+			expect(thrown.message).not.toContain("cyber_policy");
+		}
+	});
+
+	// The handler's own fallback, where no in-band error is made at all, reports the code the body wrote: the
+	// canonical token belongs in the structured code, which the classifiers read, and not in the text a person
+	// reads. The base reported `CYBER_POLICY` here.
+	it("keeps the body's spelling in the fallback error a refusal frame makes", async () => {
+		const thrown = thrownBy({ type: "error", code: "  CYBER_POLICY  ", error: { message: "Request rejected." } });
+
+		expect(thrown.code).toBe("cyber_policy");
+		expect(thrown.message).toBe("Error Code CYBER_POLICY: Request rejected.");
+	});
+
+	// The stream has a second replay of its own: a server that refuses a replayed `encrypted_content` blob gets the
+	// whole transcript again without the blobs. A refusal names the CONTENT, which that rebuild does not change, so
+	// the rebuild is not made for a failure that names both. The control is the same failure with the refusal
+	// removed: it is still rebuilt and still recovers.
+	it.each([
+		["refuses a refusal its encrypted-reasoning rebuild would resend", "cyber_policy", 1, "error"],
+		["still rebuilds for a refused reasoning blob alone (control)", undefined, 2, "stop"],
+	] as Array<[string, string | undefined, number, AssistantMessage["stopReason"]]>)(
+		"%s",
+		async (_name, code, sends, stop) => {
+			const replayed: Context = {
+				messages: [
+					firstUser,
+					{
+						role: "assistant",
+						timestamp: 1_001,
+						model: model.id,
+						provider: model.provider,
+						api: "openai-responses",
+						content: [{ type: "text", text: "Earlier answer" }],
+						providerPayload: createOpenAIResponsesHistoryPayload(model.provider, [
+							{ type: "reasoning", id: "rs_1", summary: [], encrypted_content: "enc_blob" },
+							{
+								type: "message",
+								role: "assistant",
+								content: [{ type: "output_text", text: "Earlier answer", annotations: [] }],
+								status: "completed",
+							},
+						]),
+					} as AssistantMessage,
+					{ role: "user", content: "Go on", timestamp: 1_002 },
+				],
+			};
+			let attempts = 0;
+			const fetchMock = vi.fn(async () => {
+				attempts++;
+				return attempts === 1
+					? createSseResponse([
+							{
+								type: "response.failed",
+								...(code ? { code } : {}),
+								response: {
+									id: "resp_encrypted",
+									status: "failed",
+									error: {
+										code: "invalid_encrypted_content",
+										message: "encrypted content could not be verified",
+									},
+								},
+							},
+						])
+					: createCompletedTextResponse("recovered", "resp_recovered");
+			}) as FetchImpl;
+			const result = await streamOpenAIResponses(model, replayed, {
+				apiKey: "test-key",
+				fetch: fetchMock,
+				providerRetryWait: noWait,
+			}).result();
+
+			expect(fetchMock).toHaveBeenCalledTimes(sends);
+			expect(result.stopReason).toBe(stop);
+		},
+	);
 });

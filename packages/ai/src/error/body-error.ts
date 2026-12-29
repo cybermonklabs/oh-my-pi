@@ -41,7 +41,7 @@
  * than hoped for.
  */
 import { ProviderHttpError } from "./classes";
-import { attach, create, Flag, isCyberPolicyRefusal } from "./flags";
+import { attach, create, Flag, isCyberPolicyRefusal, status as readErrorStatus } from "./flags";
 import { responseErrorCode } from "./http-body";
 import { isOpaqueStatusBody } from "./rate-limit";
 import { ProviderResponseError } from "./provider";
@@ -202,9 +202,9 @@ function readInBandSignal(frame: unknown): InBandSignal | undefined {
 		}
 	}
 	// The code through the shared body reader (every wrapping, OpenAI's sentence), then a numeric or type code.
-	const code =
-		normalizeCodeToken(responseErrorCode(root) ?? error?.code ?? root.code) ??
-		normalizeCodeToken(error?.type ?? root.type);
+	const readCode = responseErrorCode(root);
+	const codeSource = readCode ?? error?.code ?? root.code;
+	const code = normalizeCodeToken(codeSource) ?? normalizeCodeToken(error?.type ?? root.type);
 	if (code !== undefined && NON_RETRYABLE_CODE_PATTERN.test(code)) return undefined;
 	// A flat retryable code/type is itself an in-band failure: Responses-API
 	// `error` events expose `{ type: "rate_limit_error" }` with no `error` member,
@@ -235,11 +235,45 @@ function readInBandSignal(frame: unknown): InBandSignal | undefined {
 	// synthetic HTTP contract, or a body that merely names an auth problem would
 	// route into the credential lane.
 	const reported = holder === root ? [root.status, root.code] : [holder.status, holder.code, root.status, root.code];
-	const status =
+	let status =
 		reported.map(readStatusField).find(isRetryableStatus) ??
 		(code !== undefined && Object.hasOwn(RETRYABLE_STATUS_BY_CODE, code)
 			? readStatusField(RETRYABLE_STATUS_BY_CODE[code])
 			: undefined);
+	// A refusal names the judgement, not the transport, so it carries no status of its own and it hides the one the
+	// frame's other token would have given. Only when the fields above reported none AND THE READER ITSELF read a
+	// refusal — exactly `cyber_policy` as the shared classifier matches it, so a near miss such as `cyber-policy`
+	// keeps the base's answer whatever separator folding would make of it — the reader runs once more, blind to
+	// refusals, and its answer goes through the same symbolic lookup. The selection and the precedence are the
+	// reader's own, so the winner is the code this body would have named without the refusal; a terminal or unknown
+	// winner ends it, so an `insufficient_quota` beside a refusal still reports no status. No numeric field is
+	// reopened (`reported` already read them), and a status the diagnostic itself names is left where it is: the
+	// error built below already exposes it, and a symbolic status would hide it.
+	if (
+		status === undefined &&
+		isCyberPolicyRefusal({ code: readCode }) &&
+		readErrorStatus({ message: detail }) === undefined &&
+		readErrorStatus({ message: error?.message }) === undefined &&
+		readErrorStatus({ message: root.message }) === undefined
+	) {
+		// The base's own precedence, `reader ?? error.code ?? root.code`, then the type, with every refusal token
+		// passed over: a numeric code still outranks the type, as it does for the base.
+		const winner =
+			normalizeCodeToken(
+				[responseErrorCode(root, { ignoreRefusals: true }), error?.code, root.code].find(
+					value =>
+						value !== undefined &&
+						value !== null &&
+						!(typeof value === "string" && isCyberPolicyRefusal({ code: value.trim() })),
+				),
+			) ?? normalizeCodeToken(error?.type ?? root.type);
+		status =
+			winner !== undefined &&
+			!isCyberPolicyRefusal({ code: winner }) &&
+			Object.hasOwn(RETRYABLE_STATUS_BY_CODE, winner)
+				? readStatusField(RETRYABLE_STATUS_BY_CODE[winner])
+				: undefined;
+	}
 	if (status !== undefined) return { status, code, detail };
 	// No reported status: classify only when the upstream *message* is itself
 	// unambiguous throttle wording. A generic code alone must not qualify —
@@ -275,23 +309,29 @@ function formatInBandMessage(status: number, detail: string | undefined, code: s
  * its existing handling and message).
  *
  * @param frame decoded SSE `data:` payload, or the `{ error, response }` subset of one
+ * @param resolvedCode the code a caller already read from the whole envelope, which names the failure where this
+ *   frame's own fields do not: a Responses `response.failed` event carries its refusal in the event's own flat
+ *   `code`, and the frame passed here is `{ ...response, error }`, which no longer holds it. It decides the
+ *   STRUCTURED code the classifiers read, after the status was read, so the status stays the one this frame's own
+ *   fields give; the diagnostic keeps naming the code this frame itself named, as it did before.
  */
-export function createInBandProviderError(frame: unknown): Error | undefined {
+export function createInBandProviderError(frame: unknown, resolvedCode?: string): Error | undefined {
 	const signal = readInBandSignal(frame);
 	if (!signal) return undefined;
-	const { status, code, detail } = signal;
+	const { status, detail } = signal;
+	const code = resolvedCode ?? signal.code;
 	// OpenAI's refusal judges the content: no retry cures it, so no retry flag rides on it, whatever status or
 	// throttle wording came with it. The code travels on the error, where the shared classifiers read it.
 	const flags = isCyberPolicyRefusal({ code }) ? 0 : IN_BAND_FLAGS;
 	if (isRetryableStatus(status)) {
-		return attach(new ProviderHttpError(formatInBandMessage(status, detail, code), status, { code }), flags);
+		return attach(new ProviderHttpError(formatInBandMessage(status, detail, signal.code), status, { code }), flags);
 	}
 	if (detail === undefined && code === undefined) return undefined;
 	// Keep the upstream code visible (`(<code>)`) — it is real provider data and
 	// the same convention the Anthropic provider already uses for its
 	// `(<errorType>)` suffix.
 	return attach(
-		new ProviderResponseError(`${detail ?? IN_BAND_DETAIL_PLACEHOLDER}${code ? ` (${code})` : ""}`, {
+		new ProviderResponseError(`${detail ?? IN_BAND_DETAIL_PLACEHOLDER}${signal.code ? ` (${signal.code})` : ""}`, {
 			kind: "runtime",
 			code,
 		}),

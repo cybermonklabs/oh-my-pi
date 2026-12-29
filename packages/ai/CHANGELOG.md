@@ -27,6 +27,7 @@
 
 ### Fixed
 
+- An OpenAI refusal in an OpenAI Responses stream is no longer retried, and reports `cyber_policy`, when the failed event names it only in its own top-level `code` beside a `response.error` that reads as a transient outage. The status the event's own fields report is unchanged, and a refusal that hides the status another token implies now reports that one.
 - `retry.maxDelayMs` (`maxRetryDelayMs`) also bounds the wait of the chat completions, Responses and Azure transports, and of Kimi Code and Synthetic. With a value between 1 and 59999 ms, a provider that asks for a longer wait ends the call without that wait, so that a fallback can take it; without one, the turn fails instead of waiting. In the OpenAI transports the waits that no provider asked for get shorter too: at 1000, five answers of 500 are followed by waits of 0.5, 1, 1, 1 and 1 s, instead of 0.5 to 8 s. The default of 5 minutes changes nothing.
 - A `retry.maxDelayMs` of 0 or below no longer takes the waits between tries away from the Google transports.
 - Fixed a Claude account sometimes staying blocked by its exhausted 5-hour limit right after a saved reset was spent on it ([#21839](https://github.com/can1357/oh-my-pi/issues/21839)).

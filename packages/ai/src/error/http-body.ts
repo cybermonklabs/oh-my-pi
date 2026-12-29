@@ -109,7 +109,7 @@ function bodyErrors(parsed: Record<string, unknown>): unknown[] {
  * `options` adds nothing to that default: {@link ResponseFailureOptions.flatRefusalCode} is the one caller-chosen
  * rule, and without it this reader answers exactly as it did before the option existed.
  */
-export function responseFailure(body: unknown, options?: ResponseFailureOptions): ResponseFailure | undefined {
+export function responseFailure(body: unknown, options: ResponseFailureOptions = {}): ResponseFailure | undefined {
 	let parsed: unknown = body;
 	if (typeof body === "string") {
 		try {
@@ -129,24 +129,26 @@ export function responseFailure(body: unknown, options?: ResponseFailureOptions)
 	// ResponseFailureOptions.flatRefusalCode}); by default only a refusal sentence names one. The flat code is read
 	// only where it is needed, as the base's `??` read it, so no caller sees a member read it never caused.
 	const refused =
-		options?.ignoreRefusals !== true &&
+		options.ignoreRefusals !== true &&
 		(messages.some(message => typeof message === "string" && isCyberPolicyRefusal(message)) ||
-			(options?.flatRefusalCode === true && isCyberPolicyRefusal({ code: usableCode(parsed.code) })));
+			(options.flatRefusalCode === true && isCyberPolicyRefusal({ code: usableCode(parsed.code) })));
 	// {@link ResponseFailureOptions.ignoreRefusals} passes over a refusal token in the selection as well, so the
-	// answer is the code this body would have named without the refusal.
-	const code = refused
-		? "cyber_policy"
-		: options?.ignoreRefusals === true
-			? [usableCode(coded?.code), usableCode(parsed.code)].find(
-					candidate => candidate !== undefined && !isCyberPolicyRefusal({ code: candidate }),
-				)
-			: (usableCode(coded?.code) ?? usableCode(parsed.code));
+	// answer is the code this body would have named without the refusal. Each candidate is read only where it
+	// decides the answer, exactly as the base's `refused ? "cyber_policy" : (coded?.code ?? parsed.code)` read
+	// them: a recognized refusal reads neither, so a body whose `code` throws still answers.
+	const pick = (value: unknown): string | undefined => {
+		const candidate = usableCode(value);
+		return options.ignoreRefusals === true && candidate !== undefined && isCyberPolicyRefusal({ code: candidate })
+			? undefined
+			: candidate;
+	};
+	const code = refused ? "cyber_policy" : (pick(coded?.code) ?? pick(parsed.code));
 	const failed = parsed.status === "failed" || error !== undefined;
 	return failed || code ? { code } : undefined;
 }
 
 /** The machine code of a failed provider response body ({@link responseFailure}), for callers that need only it. */
-export function responseErrorCode(body: unknown, options?: ResponseFailureOptions): string | undefined {
+export function responseErrorCode(body: unknown, options: ResponseFailureOptions = {}): string | undefined {
 	return responseFailure(body, options)?.code;
 }
 

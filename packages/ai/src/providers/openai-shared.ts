@@ -5234,16 +5234,26 @@ export function throwOpenAIResponsesEventError(
 	const envelope = event as unknown as Record<string, unknown>;
 	// The failure's code through the shared body reader (the event's `error`, a double-wrapped one, or the flat
 	// event's own `code`; `response.error` for a failed response). It rides as the error's `code` field, where the
-	// shared classifiers read it; the text's leading code is display only.
-	const code = AIError.responseErrorCode(envelope);
+	// shared classifiers read it; the text's leading code is display only. This is the one caller that asks the
+	// reader for `flatRefusalCode`: a `response.failed` event names OpenAI's refusal in its own flat `code` while
+	// its `response.error` can read as a transient outage, and the refusal is what the content was judged by.
+	const code = AIError.responseErrorCode(envelope, { flatRefusalCode: true });
+	// Only a refusal is carried onto the error the base path builds, and as the canonical token: every other body
+	// reads exactly as it did, code and status both, and a refusal the body spelled ` CYBER_POLICY ` reaches the
+	// classifiers as `cyber_policy`, as it did before. A refusal is the content's judgement, so no retry flag may
+	// ride on it, whatever status came with it.
+	const refusalCode = code !== undefined && AIError.isCyberPolicyRefusal({ code }) ? "cyber_policy" : undefined;
+	// Only the STRUCTURED code becomes canonical. The diagnostic keeps the spelling the base reported, which for a
+	// frame whose own flat code names the refusal is that code as the body wrote it.
+	const reportedCode = refusalCode === undefined ? code : AIError.responseErrorCode(envelope);
 	if (event.type === "error") {
 		const outer = isRecord(envelope.error) ? envelope.error : envelope;
 		const error = isRecord(outer.error) ? outer.error : outer;
-		const inBand = AIError.createInBandProviderError(event);
+		const inBand = AIError.createInBandProviderError(event, refusalCode);
 		if (inBand) throw inBand;
 		throw new AIError.ProviderResponseError(
-			`Error Code ${error.code ?? code ?? "unknown"}: ${error.message ?? "no message"}`,
-			{ provider, kind: "output", code },
+			`Error Code ${error.code ?? reportedCode ?? "unknown"}: ${error.message ?? "no message"}`,
+			{ provider, kind: "output", code: refusalCode ?? code },
 		);
 	}
 	const response = isRecord(envelope.response) ? envelope.response : undefined;
@@ -5255,7 +5265,9 @@ export function throwOpenAIResponsesEventError(
 			? statusDetails.error
 			: undefined;
 	const details = isRecord(response?.incomplete_details) ? response.incomplete_details : undefined;
-	const inBand = details ? undefined : AIError.createInBandProviderError({ ...response, error });
+	// The base error path reads `{ ...response, error }`, which no longer holds the event's own flat `code`: the
+	// status is still the one those fields give, and only a refusal's code comes from the whole event.
+	const inBand = details ? undefined : AIError.createInBandProviderError({ ...response, error }, refusalCode);
 	if (inBand) throw inBand;
 	const message = error
 		? `${error.code || "unknown"}: ${error.message || "no message"}`
@@ -5266,5 +5278,5 @@ export function throwOpenAIResponsesEventError(
 				  statusDetails.reason.length > 0
 				? `status_details: ${statusDetails.reason}`
 				: "Unknown error (no error details in response)";
-	throw new AIError.ProviderResponseError(message, { provider, kind: "output", code });
+	throw new AIError.ProviderResponseError(message, { provider, kind: "output", code: refusalCode ?? code });
 }

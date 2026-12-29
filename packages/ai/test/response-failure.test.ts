@@ -122,6 +122,35 @@ describe("the shared reader of a provider response body", () => {
 
 	// The default reads the body's own `code` only where it decides the answer, as it always did: a caller that
 	// passes no options must cause no member read the reader did not cause before.
+	// A recognized refusal is the whole answer, so no candidate code is read for it. A body whose `code` is a
+	// getter that throws (a proxy over a wire record) still answers, exactly as the base's ternary did.
+	it("reads no candidate code once a refusal sentence names the answer", () => {
+		const sentence = "This content was flagged for possible cybersecurity risk.";
+		const throwing = (extra: Record<string, unknown>) => {
+			const body: Record<string, unknown> = { ...extra };
+			Object.defineProperty(body, "code", {
+				enumerable: true,
+				get: () => {
+					throw new Error("unexpected code read");
+				},
+			});
+			return body;
+		};
+
+		expect(responseFailure({ error: throwing({ message: sentence }) })).toEqual({ code: "cyber_policy" });
+		expect(responseFailure(throwing({ error: { message: sentence } }))).toEqual({ code: "cyber_policy" });
+		expect(responseFailure(throwing({ error: { message: sentence } }), { flatRefusalCode: true })).toEqual({
+			code: "cyber_policy",
+		});
+	});
+
+	// The options are a second parameter with a default, so a caller that reflects on the reader (arity, wrappers)
+	// still sees the one-parameter function it always was.
+	it("keeps the reader's single required parameter", () => {
+		expect(responseFailure.length).toBe(1);
+		expect(responseErrorCode.length).toBe(1);
+	});
+
 	it("does not read the body's own code when the first error object names one", () => {
 		let flatReads = 0;
 		const body = {
