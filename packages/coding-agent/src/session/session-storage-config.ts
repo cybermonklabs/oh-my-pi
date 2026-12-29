@@ -197,6 +197,7 @@ const OPTIONAL_STORAGE_METHODS = {
 	pendingWritePaths: true,
 	refusedWritePaths: true,
 	refusedWrites: true,
+	refusalPath: true,
 } satisfies Record<OptionalStorageMethod, true>;
 
 function isSessionStorage(value: unknown): value is SessionStorage {

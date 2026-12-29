@@ -151,7 +151,7 @@ import {
 } from "./session-entries";
 import { currentRuntimeIdentity, type RuntimeIdentity } from "./runtime-identity";
 import type { SessionStorageChunk } from "./indexed-session-storage";
-import { sessionScanFailure, sessionScanReported } from "./indexed-session-storage";
+import { sessionScanFailure, sessionScanFailures, sessionScanReported } from "./indexed-session-storage";
 import { isArchivedSessionPath, restoreArchivedSession } from "./session-archive";
 import {
 	findMostRecentSessionWithContinuation,
@@ -261,6 +261,7 @@ import {
 	SessionReadConflictError,
 	type SessionStorage,
 	type SessionStorageWriter,
+	type SessionStoreWait,
 	SessionWriteConflictError,
 	sessionHeaderIdInPrefix,
 	sessionIdRowKey,
@@ -6719,7 +6720,7 @@ export class SessionManager {
 			leftPaths.add(previousSessionFile);
 		for (const file of leftPaths) {
 			try {
-				await this.#sayWhileWaiting(`the drain of ${file}`, file, () => this.#storage.drain(file));
+				await this.#storeWait("drain", `the drain of ${file}`, file, () => this.#storage.drain(file));
 			} catch (error) {
 				// The drain TAKES the path's failure and clears it from the store, so this line is its only record:
 				// this manager has gone on in another session and cannot latch it, the store no longer holds it,
@@ -9126,6 +9127,26 @@ export class SessionManager {
 	}
 
 	/**
+	 * Run a store operation, saying what it waits for unless the store says that operation's waits itself
+	 * ({@link SessionStorage.saysOwnWaits}).
+	 *
+	 * The store is the better sayer where it says anything: it speaks for every caller, not for this file's
+	 * three. But deleting the wrappers here took the line away from every store that says nothing — any module
+	 * a deployment installs, and any subclass that adds a wait of its own inside an operation it inherits — and
+	 * a close waiting in one of those is silent again, which is the fault this whole member exists to end. The
+	 * declaration is per operation and opt-in, so a store that says nothing needs no change to be covered.
+	 */
+	async #storeWait<T>(
+		operation: SessionStoreWait,
+		wait: string,
+		path: string | undefined,
+		step: () => Promise<T>,
+	): Promise<T> {
+		if (this.#storage.saysOwnWaits?.[operation]) return await step();
+		return await this.#sayWhileWaiting(wait, path, step);
+	}
+
+	/**
 	 * Write the entries storage is missing, then close the append writer and,
 	 * unless a clone still holds it, the store of older entry bodies, so its
 	 * descriptor and disk are freed now rather than at a collection. A manager
@@ -9212,32 +9233,47 @@ export class SessionManager {
 			// release reports its own failure, and every write settled above.
 			// Read once: a switch while this drain waits moves the current file; the close waits for the one it closed.
 			const closing = this.#closingPath();
-			// Every failure this close took, keyed by the error it took and holding the path it is known to have
-			// failed on. One slot kept the first and dropped every later one, and a drain or a scan TAKES the
-			// failure it reports, so one this close never named was lost for good.
-			const refusals = new Map<unknown, string | undefined>();
+			// Every failure this close took: the error, and EVERY path it is known to have failed on. One slot
+			// kept the first and dropped every later one, and a drain or a scan TAKES the failure it reports, so
+			// one this close never named was lost for good. Keyed by error and holding a SET of paths, because
+			// one backend call can refuse two sessions' writes and hand both back under ONE error object: keyed
+			// by error with a single path, the second session was never named.
+			const refusals = new Map<unknown, Set<string | undefined>>();
 			const takeRefusals = (failures: readonly { path?: string; error: unknown }[]): void => {
 				for (const { path: failed, error } of failures) {
-					// The same error arriving twice (the store's store-wide hint, then the scan's own copy) is one
-					// failure and is named once, under the better path of the two.
-					if (!refusals.has(error) || (failed !== undefined && refusals.get(error) === undefined))
-						refusals.set(error, failed ?? refusals.get(error));
+					const paths = refusals.get(error) ?? new Set<string | undefined>();
+					refusals.set(error, paths);
+					// A path makes the pathless entry of the same failure useless: it said only that something
+					// somewhere was refused.
+					if (failed !== undefined) paths.delete(undefined);
+					if (failed !== undefined || paths.size === 0) paths.add(failed);
 				}
+			};
+			// A drain reports a failure of ANOTHER path too (the store-wide hint), and the key this close
+			// drained is all the catch knows, so the close named a session that had refused nothing. The store
+			// knows where it recorded the failure, and that answer wins here. A scan's own pairs do NOT come
+			// through this path: they are already each failure with its own key, and one error object recorded
+			// first under one of two paths would collapse them onto that one.
+			const takeDrainRefusal = (error: unknown, drained: string | undefined): void => {
+				takeRefusals([{ path: this.#storage.refusalPath?.(error) ?? drained, error }]);
 			};
 			// What the close's own earlier phases already took out of the store (see {@link #closeDrainFailures}),
 			// first: a failure named twice is one entry in the map, and a failure named nowhere was the fault.
-			takeRefusals(this.#closeDrainFailures.splice(0));
+			for (const { path: drained, error } of this.#closeDrainFailures.splice(0)) takeDrainRefusal(error, drained);
 			// The call sits INSIDE the try with its await: a store whose drain throws before it returns a promise
 			// would otherwise reject this close from its own `finally`, past the scan and the fallback below, with
-			// the subagents' writes never waited for. The WAIT itself is not named here: a store wait is said by
-			// the store, once, for every caller (IndexedSessionStorage.drain and its writer), where a wrapper here
-			// would cover these three calls and leave the twelve others, and every caller outside this file,
-			// silent. The waits this manager still names are its own: the disk-work queue, the confirmations, the
-			// rewrites and the copies, none of which the store can see.
+			// the subagents' writes never waited for. The WAIT itself is said by the store, once, for every caller
+			// (IndexedSessionStorage.drain and its writer), where a wrapper here would cover these three calls and
+			// leave the twelve others, and every caller outside this file, silent — but only where the store says
+			// it SAYS that operation's waits (`saysOwnWaits`): any other store, including a subclass that adds a
+			// wait of its own inside the same call, is covered from here instead. The waits this manager always
+			// names are its own: the disk-work queue, the confirmations, the rewrites and the copies.
 			try {
-				await this.#storage.drain(closing);
+				await this.#storeWait("drain", `the drain of ${closing ?? "this session"}`, closing, () =>
+					this.#storage.drain(closing),
+				);
 			} catch (error) {
-				takeRefusals([{ path: closing, error }]);
+				takeDrainRefusal(error, closing);
 			}
 			// The transcripts of this session's subagents land too: the process may exit once its owner closed. So
 			// do those of each session this manager left, whose subagents may still write. On SQL such a write has
@@ -9254,31 +9290,44 @@ export class SessionManager {
 				// paths were quiet arrives as a SessionScanReportedError, and needs no second drain.
 				let scanned = false;
 				try {
-					await scan(() => this.#pathsStillWritable(closing));
+					await this.#storeWait(
+						"drainSessions",
+						"the scan of this session and the sessions it left",
+						closing,
+						() => scan(() => this.#pathsStillWritable(closing)),
+					);
 					scanned = true;
 				} catch (error) {
-					// A scan that collected several hands each back with its own path, in `failures`; one that reports
-					// a single failure carries no path, and the key this close drained is all it knows. Read by `in`:
-					// a store that reports one failure has no such property, and this must see that rather than
-					// assume a shape and read `undefined` off either.
-					const reportsEach = error !== null && typeof error === "object" && "failures" in error;
-					const collected = reportsEach
-						? (error.failures as readonly { path: string; error: unknown }[])
-						: undefined;
-					takeRefusals(collected ?? [{ path: closing, error: sessionScanFailure(error) }]);
+					// A scan that collected several hands each back with its own path, in `failures`; one that
+					// reports a single failure carries no path, and the key this close drained is all it knows.
+					// Read through `sessionScanFailures`, which answers only for the store's own typed rejection:
+					// a plain error that happens to carry a `failures` property of another shape (a number, say)
+					// was iterated here and threw inside this `finally`, which left the fallback drain below
+					// unrun and the close rejecting with the wrong error.
+					const collected = sessionScanFailures(error);
+					if (collected) takeRefusals(collected);
+					else takeDrainRefusal(sessionScanFailure(error), closing);
 					scanned = sessionScanReported(error);
 				}
 				if (!scanned)
 					try {
-						await this.#storage.drain();
+						await this.#storeWait("drain", "the drain of the whole store", undefined, () =>
+							this.#storage.drain(),
+						);
 					} catch (error) {
-						takeRefusals([{ error }]);
+						// The whole-store drain clears the store's record, so EVERY failure it carries is taken
+						// here or nowhere.
+						const collected = sessionScanFailures(error);
+						if (collected) takeRefusals(collected);
+						else takeDrainRefusal(error, undefined);
 					}
 			} else
 				try {
-					await this.#storage.drain();
+					await this.#storeWait("drain", "the drain of the whole store", undefined, () => this.#storage.drain());
 				} catch (error) {
-					takeRefusals([{ error }]);
+					const collected = sessionScanFailures(error);
+					if (collected) takeRefusals(collected);
+					else takeDrainRefusal(error, undefined);
 				}
 			// A refusal recorded before the scan began sits on a path with nothing queued, so no scan can see it,
 			// and it belongs to the manager that holds that session: its own drain must still report it. This
@@ -9293,8 +9342,15 @@ export class SessionManager {
 			const held: readonly { path: string; error: unknown }[] =
 				store.refusedWrites?.() ??
 				(store.refusedWritePaths?.() ?? []).map(file => ({ path: file, error: undefined }));
-			const named = new Set(refusals.values());
-			const untaken = held.filter(({ path: file }) => !named.has(file));
+			// By the failure AND its path, not by the path alone: a second, different refusal on a path this
+			// close had already named was dropped here, and it was in no other line either, which is the whole
+			// loss this line exists to stop. A failure this close named UNDER THAT PATH is dropped, because the
+			// line above already carries it. A store that answers only paths (no `refusedWrites`) has no error
+			// to compare, so its entries are filtered by path, which is all it can offer.
+			const namedPaths = new Set([...refusals.values()].flatMap(paths => [...paths]));
+			const untaken = held.filter(({ path: file, error }) =>
+				error === undefined ? !namedPaths.has(file) : !refusals.get(error)?.has(file),
+			);
 			if (untaken.length > 0)
 				logger.warn("The session store still holds a write failure no drain has reported", {
 					closed,
@@ -9302,12 +9358,15 @@ export class SessionManager {
 					pathCount: untaken.length,
 					errors: untaken.map(({ error }) => (error === undefined ? undefined : toError(error).message)),
 				});
-			for (const [error, file] of refusals)
-				logger.warn("The session store refused a write, maybe another session's, before a session closed", {
-					closed,
-					path: file,
-					error: toError(error).message,
-				});
+			// One line per failure and path: one backend call can refuse the writes of two sessions with one
+			// error object, and a line for the first of them left the second session with no record anywhere.
+			for (const [error, paths] of refusals)
+				for (const file of paths)
+					logger.warn("The session store refused a write, maybe another session's, before a session closed", {
+						closed,
+						path: file,
+						error: toError(error).message,
+					});
 			this.#forgetMoveOffs();
 		}
 		// A close that landed: the store keeps nothing of the files this manager held that nothing else holds.
@@ -9460,7 +9519,18 @@ export class SessionManager {
 	 * unless it was sealed with `keepEntries` (see {@link seal}).
 	 */
 	async #hold(): Promise<void> {
-		this.#heldBasis = (await this.#readStoredTranscript()).state;
+		// This read runs in the close's catch, BEFORE the `finally` that reports every refusal, and it reads the
+		// store that just refused the write. A store that holds the read holds the close with it, and neither
+		// the store (it says drains and writers, not reads) nor any phase wait covered it: measured, a close
+		// stayed pending with nothing in the log. It is the manager's to name, because only the manager knows
+		// the read is the price of keeping the transcript for a later send.
+		this.#heldBasis = (
+			await this.#sayWhileWaiting(
+				`the read of the transcript this close keeps for a later send of ${this.#sessionFile ?? "this session"}`,
+				this.#sessionFile,
+				() => this.#readStoredTranscript(),
+			)
+		).state;
 		this.#joinStoreQueue();
 	}
 
@@ -9617,8 +9687,22 @@ export class SessionManager {
 	 */
 	#closeDrainFailures: { path?: string; error: unknown }[] = [];
 
-	#keepCloseDrainFailure(error: unknown): void {
-		this.#closeDrainFailures.push({ path: this.#closingPath(), error });
+	/**
+	 * Keep what a drain of `path` took, inside the queued work and BEFORE the queue sees the rejection.
+	 *
+	 * Two reasons it is not a `.catch` on the queued promise. `#scheduleDiskWork` resolves a lease-fence
+	 * refusal as `undefined` (a lease loss moves or stops the session, so the queue treats it as nothing
+	 * failed), and a raw write refused by that fence then reached no catch at all while the drain had already
+	 * taken it out of the store. And `#closingPath()` read after the wait is the path the manager holds THEN:
+	 * a switch during the wait made the close name a file that had refused nothing.
+	 */
+	async #drainKeepingFailure(path: string | undefined): Promise<void> {
+		try {
+			await this.#storage.drain(path);
+		} catch (error) {
+			this.#closeDrainFailures.push({ path, error });
+			throw error;
+		}
 	}
 
 	/**
@@ -9657,10 +9741,8 @@ export class SessionManager {
 		// tail) to become durable so a graceful shutdown does not exit while
 		// a fire-and-forget publish is still on the wire.
 		await this.#sayWhileWaiting(`the disk-work queue of ${closing}`, this.#closingPath(), () =>
-			this.#scheduleDiskWork(async () => {
-				await this.#storage.drain(this.#closingPath());
-			}),
-		).catch(error => this.#keepCloseDrainFailure(error));
+			this.#scheduleDiskWork(() => this.#drainKeepingFailure(this.#closingPath())),
+		).catch(() => undefined);
 		await this.#sayWhileWaiting(`the confirmations of ${closing}`, this.#closingPath(), () =>
 			Promise.all(this.#pendingAppendConfirmations),
 		);
@@ -9680,10 +9762,8 @@ export class SessionManager {
 				await this.#pendingWholeRewrite;
 			});
 			await this.#sayWhileWaiting(`the disk-work queue of ${closing}`, this.#closingPath(), () =>
-				this.#scheduleDiskWork(async () => {
-					await this.#storage.drain(this.#closingPath());
-				}),
-			).catch(error => this.#keepCloseDrainFailure(error));
+				this.#scheduleDiskWork(() => this.#drainKeepingFailure(this.#closingPath())),
+			).catch(() => undefined);
 		}
 		// A deferring backend rejected an append while closing: append the
 		// missing tail again, which needs no full rewrite.

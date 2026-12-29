@@ -91,6 +91,12 @@ export interface SessionWriteRefusal {
 	readonly error: Error;
 }
 
+/** A store operation long enough to be worth saying while it waits: see {@link SessionStorage.saysOwnWaits}. */
+export type SessionStoreWait = "drain" | "drainSessions";
+
+/** Which {@link SessionStoreWait}s a store says itself; an operation it leaves out is said by its caller. */
+export type SessionStoreWaitsSaid = Partial<Record<SessionStoreWait, true>>;
+
 /**
  * The file a rewrite must land in: the referent when `fpath` is a symlink.
  *
@@ -1098,6 +1104,23 @@ export interface SessionStorage {
 	 * the call returns omits it.
 	 */
 	refusedWrites?(): readonly SessionWriteRefusal[];
+	/**
+	 * The path this store recorded `error` under, for a caller that caught it from the drain of ANOTHER path:
+	 * {@link drain} reports a failure on another path while no write has landed since it, and a close that
+	 * reported such a hint under its own key named a session that had refused nothing. `undefined` for an error
+	 * this store never recorded. A store that keeps no such record omits it.
+	 */
+	refusalPath?(error: unknown): string | undefined;
+	/**
+	 * The store operations whose waits this store says itself, so a caller does not say them a second time. A
+	 * store that leaves one out gets its caller's line instead: a close that waits in a store nobody speaks for
+	 * is the fault this record exists to stop, and silence is the one failure that cannot be noticed.
+	 *
+	 * Per OPERATION, not per store: a subclass can override one drain and add a wait of its own inside it (the
+	 * SQL store waits for a claim release after the indexed drain), so a store that says one and not the other
+	 * names only the one it says. Omitted entirely by a store that says nothing, which is the safe default.
+	 */
+	readonly saysOwnWaits?: SessionStoreWaitsSaid;
 	/**
 	 * Wait until this storage may queue more transcript appends. Returns `undefined` at once, with nothing to
 	 * await, while the appends it has queued and not yet settled are at or under the point where its turns start

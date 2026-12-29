@@ -231,9 +231,17 @@ test("a write failure a close cannot take is still named, with its path", async 
 		await closing;
 		const said = [...warn.mock.calls, ...errors.mock.calls].map(call => JSON.stringify(call));
 		// The failure stays for the manager that owns that session: its own drain must still report it. The close
-		// says it is there, names the path, and nothing tries to write a mark onto an error that cannot take one.
-		const reported = said.find(line => line.includes("still holds a write failure no drain has reported"));
-		expect(reported).toContain(worker);
+		// says it is there, under the path it was refused on — the store keeps that path for whoever reports the
+		// failure, so the close names the refused session and not the one that happened to drain. Said ONCE: the
+		// close's report and the store's "still holds" line are the same fact, and the second is for failures the
+		// close could not name at all. And nothing tries to write a mark onto an error that cannot take one.
+		const reported = said.filter(
+			line =>
+				line.includes(worker) &&
+				(line.includes("still holds a write failure no drain has reported") ||
+					line.includes("refused a write, maybe another session's")),
+		);
+		expect(reported).toHaveLength(1);
 		expect(said.some(line => line.includes("not extensible") || line.includes("read only"))).toBe(false);
 		expect(storage.refusedWritePaths()).toEqual([worker]);
 	} finally {

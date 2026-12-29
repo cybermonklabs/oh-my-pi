@@ -18,6 +18,7 @@ import {
 	type SessionStorageStat,
 	type SessionStorageWriter,
 	type SessionStorageWriteOptions,
+	type SessionStoreWaitsSaid,
 	type SessionWriteRefusal,
 	type WriteTextAtomicOptions,
 } from "./session-storage";
@@ -960,6 +961,13 @@ export class IndexedSessionStorage implements SessionStorage {
 	 */
 	readonly defersSyncPublish = true;
 	/**
+	 * {@link SessionStorage.saysOwnWaits}: this store says the waits of both operations itself
+	 * ({@link _sayWhileWaiting}), so a caller adds no second line for them. Per OPERATION, not per class: a
+	 * subclass that adds a wait of its own to one of them, and does not say it, takes that operation out of this
+	 * record and its callers cover it again.
+	 */
+	readonly saysOwnWaits: SessionStoreWaitsSaid = { drain: true, drainSessions: true };
+	/**
 	 * The bytes from byte `fromByte`, read from the backend in chunks. Set only
 	 * when the backend has its own {@link SessionStorageBackend.readChunks}, so a
 	 * caller that finds it reads in bounded pieces; a caller that does not
@@ -1046,6 +1054,14 @@ export class IndexedSessionStorage implements SessionStorage {
 	 * and the failure counts only against its own paths (see {@link #drainErrors}).
 	 */
 	#unconfirmedFailure: { error: Error; path: string; reportedTo: Set<string> } | undefined;
+	/**
+	 * The path a failure was recorded under, for a caller that catches it from a drain of ANOTHER path (the
+	 * store-wide hint of {@link drain}): the close that reports it then names the session that was refused and
+	 * not the one that happened to drain. Weak, so an error nobody holds any more is forgotten with it, and
+	 * read through {@link refusalPath}. The first path wins: one error object recorded under several paths is
+	 * one failure, and any of its paths names a real session.
+	 */
+	readonly #refusalPaths = new WeakMap<Error, string>();
 	/** Set by {@link openOnFirstUse} until the first use has opened the storage. */
 	#deferredOpen: (() => Promise<void>) | undefined;
 	/** The deferred open in flight, shared by every use that waits for it. */
@@ -1539,10 +1555,20 @@ export class IndexedSessionStorage implements SessionStorage {
 						...this.#asyncWriteTail.values(),
 					]);
 				}
-				const first = this.#drainErrors.values().next().value;
+				// EVERY failure, not the first: the record is cleared here, so one thrown and the rest dropped left
+				// a refusal that no later drain could report and no caller could name. One failure throws as
+				// itself, so a caller reading its type (a lease loss, a conflict) still sees it.
+				const failures: SessionWriteRefusal[] = Array.from(this.#drainErrors, ([key, error]) => ({
+					path: key,
+					error,
+				}));
+				const hint = this.#unconfirmedFailure;
+				if (hint && !failures.some(({ error }) => error === hint.error))
+					failures.push({ path: hint.path, error: hint.error });
 				this.#drainErrors.clear();
 				this.#unconfirmedFailure = undefined;
-				if (first) throw first;
+				if (failures.length === 1) throw failures[0].error;
+				if (failures.length > 1) throw new SessionScanReportedError(failures);
 				return;
 			}
 			// The same ops, on `path` alone: every backend operation queued on it, drain-tracked or not, and each
@@ -1559,6 +1585,8 @@ export class IndexedSessionStorage implements SessionStorage {
 			}
 			if (unconfirmed && !unconfirmed.reportedTo.has(path)) {
 				unconfirmed.reportedTo.add(path);
+				// The hint is ANOTHER path's failure. Its own path travels with it (#refusalPaths), so the caller
+				// names the session that was refused rather than the one that happened to drain.
 				throw unconfirmed.error;
 			}
 		} finally {
@@ -1700,6 +1728,15 @@ export class IndexedSessionStorage implements SessionStorage {
 	 */
 	refusedWrites(): readonly SessionWriteRefusal[] {
 		return Array.from(this.#drainErrors, ([path, error]) => ({ path, error }));
+	}
+
+	/**
+	 * {@link SessionStorage.refusalPath}: the path this store recorded `error` under, for a caller that caught it
+	 * from a drain of another path. A close that reads it names the session whose write was refused; without it,
+	 * the store-wide hint of {@link drain} was reported under the closing session, which had refused nothing.
+	 */
+	refusalPath(error: unknown): string | undefined {
+		return error instanceof Error ? this.#refusalPaths.get(error) : undefined;
 	}
 
 	/** What is open now on the session files `files` and their subagents' transcripts ({@link keysOfSessions}). */
@@ -2996,9 +3033,17 @@ export class IndexedSessionStorage implements SessionStorage {
 				// owner, and dropping its refusal left its bytes absent with nothing recorded, reported or said.
 				const fenced = error instanceof SessionLeaseLostError;
 				if (!fenced || !(options.refusalOwned || this.#refusalsTaken.has(tracked))) {
-					for (const path of unique) if (!this.#drainErrors.has(path)) this.#drainErrors.set(path, error);
+					for (const path of unique)
+						if (!this.#drainErrors.has(path)) {
+							this.#drainErrors.set(path, error);
+							// Whoever reports this failure, from whichever drain, can name the path it belongs to.
+							if (!this.#refusalPaths.has(error)) this.#refusalPaths.set(error, path);
+						}
 				}
-				if (!fenced) this.#unconfirmedFailure ??= { error, path: unique[0], reportedTo: new Set() };
+				if (!fenced) {
+					this.#unconfirmedFailure ??= { error, path: unique[0], reportedTo: new Set() };
+					if (!this.#refusalPaths.has(error)) this.#refusalPaths.set(error, unique[0]);
+				}
 			}
 			throw error;
 		});
