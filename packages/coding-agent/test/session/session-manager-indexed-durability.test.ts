@@ -491,12 +491,10 @@ describe("SessionManager + indexed backend durability", () => {
 			await other.ensureOnDisk();
 			const otherFile = other.getSessionFile()!;
 			expect(backend.files.has(otherFile)).toBe(true);
-			// A flush waits for every write queued on the store, the held one too: that one is released after the check.
-			const flushed = other.flush();
-			await storage.confirmWrites(otherFile);
+			// The other session's flush waits for its own writes only, so it ends while the held one is on the wire.
+			await other.flush();
 			expect(confirmed).toBe(false);
 			hold.resolve();
-			await flushed;
 			await other.close();
 		} finally {
 			hold.resolve();
@@ -533,7 +531,7 @@ describe("SessionManager + indexed backend durability", () => {
 		for (const { name, seeded, flushing } of [
 			{ name: "confirms a row", seeded: true, flushing: false },
 			{ name: "confirms the first row of a journal", seeded: false, flushing: false },
-			{ name: "confirms a row behind a flush of its own session that waits", seeded: true, flushing: true },
+			{ name: "confirms a row behind a flush of its own session", seeded: true, flushing: true },
 		]) {
 			it(`${name} while a write of another session does not end`, async () => {
 				const { backend, storage, manager, sessionFile } = await setup(true);
@@ -546,7 +544,7 @@ describe("SessionManager + indexed backend durability", () => {
 					await flush(60);
 					expect(Bun.peek.status(receipt)).toBe("fulfilled");
 					expect(backend.files.get(sessionFile)).toContain((await receipt).entryId);
-					if (flushed) expect(Bun.peek.status(flushed)).toBe("pending");
+					if (flushed) expect(Bun.peek.status(flushed)).toBe("fulfilled");
 				} finally {
 					await other.release();
 					await receipt;

@@ -21,7 +21,7 @@ use crate::{
 	},
 	sys::{
 		proc::{self, ProcState},
-		spawn::{NativeSpawner, Sessions, SpawnConfig},
+		spawn::{NativeSpawner, Sessions, SpawnChanges, SpawnConfig},
 	},
 };
 
@@ -592,6 +592,229 @@ fn redirected_spawn_sets_tool_oom_score() {
 			exec_diag: BString::from("test: /bin/sh: "),
 		}),
 	);
+}
+
+/// The nice value of each thread of this process: field 19 of its `stat`,
+/// counted after the name, which closes at the last `)`. A thread that
+/// ended while it was read is left out.
+#[cfg(target_os = "linux")]
+fn thread_nices() -> Vec<i32> {
+	let mut nices = Vec::new();
+	for task in std::fs::read_dir("/proc/self/task").unwrap() {
+		let Ok(stat) = std::fs::read_to_string(task.unwrap().path().join("stat")) else {
+			continue;
+		};
+		let after_name = &stat[stat.rfind(')').unwrap() + 1..];
+		// Field 3 is the first after the name.
+		let nice = after_name.split_whitespace().nth(19 - 3).unwrap();
+		nices.push(nice.parse().unwrap());
+	}
+	assert!(!nices.is_empty(), "no thread of this process was read");
+	nices
+}
+
+/// Test `name`'s check that a spawn (`measured`, with `redirs`, reporting to
+/// `changes`) gives the program and its child the nice value of tool
+/// processes, not before the program's exec where the spawn waits for it, and
+/// leaves each of the host's threads, the launcher's included, at its own.
+#[cfg(target_os = "linux")]
+fn check_tool_nice(
+	name: &str,
+	measured: bool,
+	redirs: Option<ChildRedirs>,
+	changes: Option<SpawnChanges>,
+) {
+	use std::{cell::Cell, rc::Rc};
+
+	// SAFETY: no pointers.
+	let before = unsafe { libc::getpriority(libc::PRIO_PROCESS, 0) };
+	let tool = omp_builtins::TOOL_NICE;
+	if before >= tool {
+		// A nice value cannot be lowered back without privilege.
+		eprintln!(
+			"skipping {name}: this process runs at nice {before} already (a tool process started \
+			 it), so a child reading {tool} would not show that its spawn set it"
+		);
+		return;
+	}
+	let env = EnvView::default();
+	// The value comes right after the exec: the shell waits for it.
+	let a = sh(&format!(
+		"i=0; while [ \"$(/usr/bin/cut -d' ' -f19 /proc/$$/stat)\" != {tool} ] && [ $i -lt 500 ]; \
+		 do i=$((i+1)); /bin/sleep 0.01; done; /usr/bin/cut -d' ' -f19 /proc/$$/stat; /usr/bin/cut \
+		 -d' ' -f19 /proc/self/stat; :"
+	));
+	let s = spawner(Sessions::Detach, Duration::from_secs(2));
+	let out = MemFile::default();
+	let mut sp = spec(&a, &env, NEW);
+	sp.stdio = [StdioSpec::Null, out.boxed(), StdioSpec::Null];
+	// A child that installs redirections is not waited for.
+	let waited = redirs.is_none();
+	sp.redirs = redirs;
+	let at_exec = Rc::new(Cell::new(None));
+	super::after_exec({
+		let at_exec = Rc::clone(&at_exec);
+		move |pid| {
+			// A measured program is the child of its helper.
+			let program = if measured { child_of(pid).pid } else { pid };
+			let runs = std::fs::read_link(format!("/proc/{program}/exe")).unwrap();
+			// SAFETY: no pointers.
+			let nice = unsafe { libc::getpriority(libc::PRIO_PROCESS, program.cast_unsigned()) };
+			at_exec.set(Some((runs, nice)));
+		}
+	});
+	let mut p = if measured {
+		s.spawn_measured_tracked(sp, changes)
+	} else {
+		s.spawn_tracked(sp, changes)
+	}
+	.unwrap();
+	assert_eq!(
+		at_exec.take(),
+		waited.then(|| (std::fs::canonicalize("/bin/sh").unwrap(), before)),
+		"what the process runs when its nice value is to be set, and the value it has then"
+	);
+	assert_eq!(wait(&mut p), ExitStatus::Exited(0));
+	assert_eq!(String::from_utf8_lossy(&out.captured()), format!("{tool}\n{tool}\n"));
+	let nices = thread_nices();
+	assert!(nices.iter().all(|&nice| nice == before), "host threads' nice {nices:?}, was {before}");
+}
+
+/// Failure mode: a program the shell starts, its child included, runs at
+/// Oh My Pi's nice value, so its threads take CPU from Oh My Pi's own and
+/// stall them; or the spawn lowers the priority of one of Oh My Pi's own
+/// threads; or it lowers the child before its exec, which on a busy machine
+/// then holds the launcher and other commands' pipes for over a second.
+#[cfg(target_os = "linux")]
+#[test]
+fn ordinary_spawn_sets_tool_nice() {
+	check_tool_nice("ordinary_spawn_sets_tool_nice", false, None, None);
+}
+
+/// Failure mode: as for [`ordinary_spawn_sets_tool_nice`], for a measured
+/// program (`time`), which a helper starts: the helper cannot run and the
+/// program's peak memory is Oh My Pi's; or it starts the program at the lowest
+/// priority, while a thread of Oh My Pi's waits for that.
+#[cfg(target_os = "linux")]
+#[test]
+fn measured_spawn_sets_tool_nice() {
+	check_tool_nice("measured_spawn_sets_tool_nice", true, None, None);
+}
+
+/// Failure mode: as for [`measured_spawn_sets_tool_nice`], for a program whose
+/// file changes are reported too (std's fork path).
+#[cfg(target_os = "linux")]
+#[test]
+fn measured_tracked_spawn_sets_tool_nice() {
+	if !super::seccomp::supported() {
+		eprintln!(
+			"skipping measured_tracked_spawn_sets_tool_nice: seccomp tracking is unavailable here"
+		);
+		return;
+	}
+	check_tool_nice("measured_tracked_spawn_sets_tool_nice", true, None, Some(unwanted_changes()));
+}
+
+/// Failure mode: as for [`ordinary_spawn_sets_tool_nice`], for a program
+/// whose redirections its child installs (the fork path).
+#[cfg(target_os = "linux")]
+#[test]
+fn redirected_spawn_sets_tool_nice() {
+	check_tool_nice(
+		"redirected_spawn_sets_tool_nice",
+		false,
+		Some(ChildRedirs {
+			list:      vec![ChildRedir::Close { fd: 9 }],
+			exec_diag: BString::from("test: /bin/sh: "),
+		}),
+		None,
+	);
+}
+
+/// Failure mode: as for [`ordinary_spawn_sets_tool_nice`], for a program
+/// whose file changes are reported (std's fork path).
+#[cfg(target_os = "linux")]
+#[test]
+fn tracked_spawn_sets_tool_nice() {
+	if !super::seccomp::supported() {
+		eprintln!("skipping tracked_spawn_sets_tool_nice: seccomp tracking is unavailable here");
+		return;
+	}
+	check_tool_nice("tracked_spawn_sets_tool_nice", false, None, Some(unwanted_changes()));
+}
+
+/// File-change tracking whose sink wants no file.
+#[cfg(target_os = "linux")]
+fn unwanted_changes() -> SpawnChanges {
+	struct Unwanted;
+	impl omp_vfs::ChangeSink for Unwanted {
+		fn wants(&self, _: &std::path::Path) -> bool {
+			false
+		}
+
+		fn changed(&self, _: std::path::PathBuf, _: Option<Vec<u8>>, _: Option<Vec<u8>>) {}
+	}
+	let collector = omp_vfs::Fs::native()
+		.with_change_sink(Arc::new(Unwanted))
+		.change_collector()
+		.unwrap();
+	SpawnChanges::Shared(collector)
+}
+
+/// Failure mode: a child the shell starts has another command's output pipe
+/// until its exec is over, which beside busy CPUs takes over a second at the
+/// lowest priority: a cancelled command waits as long for the end of its own
+/// output. The spawn returns while the exec still runs, so a child that left
+/// the pipe to it is seen with it, though not each time.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_child_closes_another_commands_pipe_before_its_exec() {
+	use std::{cell::Cell, rc::Rc};
+
+	let env = EnvView::default();
+	let a = sh(":");
+	let s = spawner(Sessions::Detach, Duration::from_secs(2));
+	let (_reader, writer) = io::pipe().unwrap();
+	let pipe = std::fs::read_link(format!("/proc/self/fd/{}", writer.as_raw_fd())).unwrap();
+	let mut held = 0;
+	for _ in 0..200 {
+		let has = Rc::new(Cell::new(false));
+		super::after_exec({
+			let (has, pipe) = (Rc::clone(&has), pipe.clone());
+			move |pid| {
+				let files = std::fs::read_dir(format!("/proc/{pid}/fd"));
+				has.set(files.is_ok_and(|mut files| {
+					files.any(|file| {
+						file.is_ok_and(|file| {
+							std::fs::read_link(file.path()).is_ok_and(|link| link == pipe)
+						})
+					})
+				}));
+			}
+		});
+		let mut p = s.spawn(spec(&a, &env, NEW)).unwrap();
+		assert_eq!(wait(&mut p), ExitStatus::Exited(0));
+		held += i32::from(has.get());
+	}
+	assert_eq!(held, 0, "of 200 programs, those that had the pipe once they were spawned");
+}
+
+/// Failure mode: a measured program gets a descriptor of Oh My Pi's, or one
+/// its helper works with, beside its own stdio.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_measured_program_has_its_own_descriptors_alone() {
+	let env = EnvView::default();
+	let s = spawner(Sessions::Detach, Duration::from_secs(2));
+	let _pipe = io::pipe().unwrap();
+	// The list has the descriptor it was read through too, closed by then.
+	let a = sh("for fd in /proc/$$/fd/*; do [ -e \"$fd\" ] && echo \"${fd##*/}\"; done; :");
+	let out = MemFile::default();
+	let mut sp = spec(&a, &env, NEW);
+	sp.stdio = [StdioSpec::Null, out.boxed(), StdioSpec::Null];
+	let mut p = s.spawn_measured(sp).unwrap();
+	assert_eq!(wait(&mut p), ExitStatus::Exited(0));
+	assert_eq!(String::from_utf8_lossy(&out.captured()), "0\n1\n2\n");
 }
 
 /// Failure mode: a program under a low open-files limit (`ulimit -n 3`)
@@ -4710,6 +4933,7 @@ mod refused_calls {
 			closed:  &[],
 			ignored: 0,
 			limits:  rlimits,
+			host:    None,
 		};
 		// SAFETY: `child`'s strings and arrays outlive the spawn.
 		unsafe { vfork::spawn(&child) }
@@ -5312,6 +5536,7 @@ mod refused_calls {
 					rlimits: &[],
 					tty:     None,
 					closed:  &[],
+					image:   None,
 				};
 				super::super::vfork_exec(&prog, &[], super::super::Place::Group(pgid))
 					.map(|(pid, _)| pid)

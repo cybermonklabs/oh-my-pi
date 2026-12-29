@@ -10795,7 +10795,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	#notifySessionChangeCallbacks(): void {
-		this.#maintenance?.clearPrefixToolCalls();
+		this.#maintenance?.clearConversationCaches();
 		for (const callback of Array.from(this.#sessionChangeCallbacks)) {
 			try {
 				callback();
@@ -11372,7 +11372,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * session manager keeps its entries: a close the store refused holds them for a later send.
 	 */
 	#releaseRetainedSessionMemory(options: { keepTranscript?: boolean } = {}): void {
-		this.#maintenance.clearPrefixToolCalls();
+		this.#maintenance.clearConversationCaches();
 		this.#releaseQueuedInputReservations();
 		this.agent.reset();
 		this.#prunedTerminalFailure = undefined;
@@ -11497,7 +11497,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#releaseQueuedInputReservations();
 		this.#sessionGeneration = ++this.#sessionGenerationSequence;
 		this.agent.reset();
-		this.#maintenance.clearPrefixToolCalls();
+		this.#maintenance.clearConversationCaches();
 		this.#prunedTerminalFailure = undefined;
 		// The cleared context is a new transcript: pending IRC and asides belong to the old one,
 		// just like records still awaiting normalization or a wake. A peer's deferred wake stays
@@ -20100,7 +20100,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.agent.reset();
 				// The reset removes the delivered plan reference from live requests even if the manager switch fails.
 				this.#planReferenceSent = false;
-				this.#maintenance.clearPrefixToolCalls();
+				this.#maintenance.clearConversationCaches();
 				this.#prunedTerminalFailure = undefined;
 				// Clearing custody here prevents a later failed manager switch from reviving outgoing inputs.
 				this.#discardOutgoingIrcRecords(true);
@@ -20145,7 +20145,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			} finally {
 				// The manager drops the old entries before it writes the new journal, so release
 				// what the cache indexed from them even when that write fails.
-				this.#maintenance.clearPrefixToolCalls();
+				this.#maintenance.clearConversationCaches();
 				this.#bash.finishSessionTransition(bashTransition, sessionTransitioned);
 			}
 
@@ -22781,7 +22781,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// The switch has committed: a rolled-back one must not write the target's journal.
 			this.#persistRebuiltEvalStateContext(this.agent.state.messages);
 			// Even a reload of the same file loaded new entries in place of the ones the cache indexed.
-			this.#maintenance.clearPrefixToolCalls();
+			this.#maintenance.clearConversationCaches();
 			if (switchingToDifferentSession || didReloadConversationChange) {
 				this.#clearSessionScopedToolState({ sameSession: !switchingToDifferentSession });
 				this.#prunedTerminalFailure = undefined;
@@ -23284,7 +23284,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			} finally {
 				// Both manager calls replace the old entries before they write the new journal, so
 				// release what the cache indexed from them even when that write fails.
-				this.#maintenance.clearPrefixToolCalls();
+				this.#maintenance.clearConversationCaches();
 				this.#bash.finishSessionTransition(bashTransition, sessionTransitioned);
 			}
 			this.#prunedTerminalFailure = undefined;
@@ -23451,7 +23451,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			} finally {
 				// The manager replaces the old entries before it writes the new journal, so release
 				// what the cache indexed from them even when that write fails.
-				this.#maintenance.clearPrefixToolCalls();
+				this.#maintenance.clearConversationCaches();
 				this.#bash.finishSessionTransition(bashTransition, sessionTransitioned);
 			}
 			// As in {@link #branchIntoNewSession}: cancelled once the new session exists. Before the

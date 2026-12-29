@@ -4,7 +4,9 @@ name: Build sami branch
 # of any other start, a push of sami or release-candidate among them, keeps GitHub's own title.
 run-name: ${{ inputs.request_id && format('{0} · {1}', github.workflow, inputs.request_id) || '' }}
 
-# How the release owner cuts a release:
+# How a release is cut. No role holds this: any identity of the agent App
+# sjawhar-agent[bot] can push release-candidate and sami (below), and the
+# jobs here decide what each push publishes.
 #   1. Push the composed candidate to release-candidate. That push runs every
 #      job here but publish: bazel_lock (MODULE.bazel.lock against the
 #      composed tree), carry, version, release_binary (it builds,

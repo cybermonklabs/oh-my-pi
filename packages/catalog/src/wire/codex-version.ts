@@ -11,8 +11,11 @@
  *    (`$XDG_CACHE_HOME/omp/codex-client-version.json`, else `<agent-dir>/codex-client-version.json`)
  *    synchronously and keeps that value for the rest of the process. The
  *    version keys the model-cache namespace and must not move mid-process.
- *  - When the record is older than {@link REFRESH_INTERVAL_MS}, a background
- *    fetch rewrites it; the next process starts with the new version.
+ *  - When the record is older than {@link REFRESH_INTERVAL_MS}, the first read
+ *    for the wire starts a background fetch that rewrites it; the next process
+ *    starts with the new version. A read that only names the model cache
+ *    ({@link getRecordedCodexClientVersion}) starts none: every process names
+ *    it when it composes the catalog, whether or not it uses Codex.
  *  - The result never drops below the pinned {@link CODEX_CLIENT_VERSION}.
  *
  * `PI_AI_CODEX_CLIENT_VERSION` pins the version explicitly and disables both
@@ -33,6 +36,7 @@ interface VersionRecord {
 }
 
 let resolvedVersion: string | null = null;
+let recordCheckedAt: number | undefined;
 let refreshStarted = false;
 let refreshInFlight: Promise<void> | null = null;
 
@@ -79,11 +83,10 @@ async function refreshRecord(): Promise<void> {
 }
 
 /**
- * Codex client version to present on the wire and to key the model cache:
- * `PI_AI_CODEX_CLIENT_VERSION` → latest npm release recorded on disk (when newer
- * than the pin) → {@link CODEX_CLIENT_VERSION}. Stable for the life of the process.
+ * The version {@link getCodexClientVersion} presents, read without starting a refresh: for the
+ * model cache's name, which a process that never reaches Codex resolves too.
  */
-export function getCodexClientVersion(): string {
+export function getRecordedCodexClientVersion(): string {
 	const override = process.env.PI_AI_CODEX_CLIENT_VERSION;
 	if (override) return override;
 	if (resolvedVersion !== null) return resolvedVersion;
@@ -92,17 +95,33 @@ export function getCodexClientVersion(): string {
 		return resolvedVersion;
 	}
 	const record = readRecord();
+	recordCheckedAt = record?.checkedAt;
 	resolvedVersion = newerOf(record?.version);
-	if (!refreshStarted && (!record || Date.now() - record.checkedAt > REFRESH_INTERVAL_MS)) {
+	return resolvedVersion;
+}
+
+/**
+ * Codex client version to present on the wire: `PI_AI_CODEX_CLIENT_VERSION` → latest npm release
+ * recorded on disk (when newer than the pin) → {@link CODEX_CLIENT_VERSION}. Stable for the life of
+ * the process. Starts the refresh of an old or missing record, once in a process.
+ */
+export function getCodexClientVersion(): string {
+	const version = getRecordedCodexClientVersion();
+	if (
+		!refreshStarted &&
+		!isDynamicResolutionDisabled() &&
+		(recordCheckedAt === undefined || Date.now() - recordCheckedAt > REFRESH_INTERVAL_MS)
+	) {
 		refreshStarted = true;
 		refreshInFlight = refreshRecord();
 	}
-	return resolvedVersion;
+	return version;
 }
 
 /** Test-only: drop the memoized version and refresh latch so the next read re-resolves from disk. */
 export function __resetCodexClientVersionCacheForTests(): void {
 	resolvedVersion = null;
+	recordCheckedAt = undefined;
 	refreshStarted = false;
 	refreshInFlight = null;
 }

@@ -41,6 +41,7 @@ import {
 } from "./attribution";
 import type { ChangeJournal, ChangeRecord } from "./journal";
 import { formatTextPatch } from "./patch";
+import { REPOSITORY_PATHSPEC } from "../../utils/git-pathspec";
 
 /** Files above this size are selected whole, without line attribution. */
 const MAX_TEXT_BYTES = 4 * 1024 * 1024;
@@ -320,7 +321,7 @@ export async function createDraft(source: DraftSource): Promise<Draft> {
 
 	const [statusText, staged] = await Promise.all([
 		repo.statusPorcelain({ untracked: "all", nulTerminated: true }, source.signal),
-		repo.changedFiles({ cached: true }, source.signal),
+		repo.changedFiles({ cached: true, files: REPOSITORY_PATHSPEC }, source.signal),
 	]);
 	const dirty = parseDirtyPathsWithStatus(statusText);
 	const tracked = dirty.filter(entry => !entry.untracked).map(entry => entry.path);

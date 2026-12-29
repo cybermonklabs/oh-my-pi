@@ -1118,6 +1118,34 @@ describe("RpcGoalController continuation gate", () => {
 		expect(await outcome).toMatchObject({ error: { message: expect.stringContaining("session changed") } });
 	});
 
+	test("a goal dropped while its tool is being enabled leaves the tools the session had before it", async () => {
+		const { controller, session, tools } = fakeSession();
+		session.setGoalModeState(undefined);
+		const enable = session.setActiveToolsByName;
+		session.setActiveToolsByName = async names => {
+			session.setActiveToolsByName = enable;
+			await session.goalRuntime.dropGoal();
+			await nextMacrotask();
+			await enable(names);
+		};
+		await expect(controller.handle({ op: "create", objective: "short-lived" })).rejects.toThrow("dropped");
+		expect(tools()).toEqual(["read"]);
+		expect(controller.continuationPending).toBe(false);
+	});
+
+	test("a tool the host enables while a new goal is announced stays enabled beside the goal tool", async () => {
+		const { controller, session, tools } = fakeSession();
+		session.setGoalModeState(undefined);
+		const create = session.goalRuntime.createGoal;
+		session.goalRuntime.createGoal = async input => {
+			const created = await create(input);
+			await session.setActiveToolsByName([...session.getEnabledToolNames(), "late"]);
+			return created;
+		};
+		await controller.handle({ op: "create", objective: "keep the late tool" });
+		expect(tools()).toEqual(["read", "late", "goal"]);
+	});
+
 	test("a tool enabled during goal mode stays available after pause, resume and drop", async () => {
 		// The RPC client's get_state -> dumpTools path needs the native shellBuiltins export, so this reads
 		// the in-process controller's live tool roster directly.
