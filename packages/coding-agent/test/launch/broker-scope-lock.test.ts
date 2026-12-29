@@ -54,13 +54,23 @@ async function attempt(runtimeDir: string, held: boolean): Promise<void> {
 describe.skipIf(process.platform === "win32")("daemon scope lock", () => {
 	it("keeps its scope through a deleted runtime dir: a daemon started meanwhile serves nothing", async () => {
 		const { daemon, conn } = await TestDaemon.start();
+		const lockPath = `${daemon.dir}.lock`;
 		try {
-			await fs.rm(daemon.dir, { recursive: true, force: true });
-			await attempt(daemon.dir, true);
 			expect((await conn.request({ op: "ping" })).pid).toBe(daemon.pid);
+			// A stopped holder keeps its lock but skips its once-a-second scope check,
+			// which would otherwise release the scope while the second daemon starts.
+			process.kill(daemon.pid, "SIGSTOP");
+			try {
+				await fs.rm(daemon.dir, { recursive: true, force: true });
+				await attempt(daemon.dir, true);
+				expect(FileLock.isHeld(lockPath)).toBe(true);
+			} finally {
+				if (daemon.running) process.kill(daemon.pid, "SIGCONT");
+			}
+			// Resumed, it finds its runtime dir gone and releases the scope.
+			expect(await daemon.exited).toBe(0);
+			expect(FileLock.isHeld(lockPath)).toBe(false);
 		} finally {
-			await conn.request({ op: "shutdown" });
-			await daemon.exited;
 			await daemon.dispose();
 		}
 	}, 30_000);
