@@ -745,15 +745,21 @@ for (const kind of KINDS) {
 		});
 
 		it.skipIf(!indexed)(
-			"maps a transcript whose key spells `..` from a directory that spelling passes, as it always has",
+			"maps a transcript whose key spells `..` from the directory it resolves to, not from one its spelling passes",
 			async () => {
 				const { storage, base } = await tree(kind);
 				const r = path.join(base, "r");
-				// Stored as spelled: a listing of `odd` names `..` in it, and the walk reaches the key through that.
+				const inside = `${r}/odd/sub/In.jsonl`;
+				await storage.writeText(inside, transcript("In"));
+				// Stored as spelled: a walk of `odd` that followed the `..` would read every other tree in `r`.
 				const key = `${r}/odd/../tree/T.jsonl`;
 				await storage.writeText(key, transcript("T"));
-				cleanups.push(registerArtifactsDir(path.join(r, "odd")));
-				expect([...(await sessionFilesFromDisk(undefined, { storage }))]).toEqual([["T", key]]);
+				await storage.writeText(`${r}/other/Other.jsonl`, transcript("Other"));
+				const mapped = async (dir: string) => [
+					...(await sessionFilesFromDisk(path.join(r, dir), { storage, onlyPreferred: true })),
+				];
+				expect(await mapped("odd")).toEqual([["In", inside]]);
+				expect(await mapped("tree")).toEqual([["T", key]]);
 			},
 		);
 
@@ -834,6 +840,7 @@ for (const kind of KINDS) {
 						return { dir, files, dirs: names, nothing: probe && files[1].length === 0 && names.length === 0 };
 					});
 				expect(listed()).toEqual(scanned(true));
+				expect(listed().flatMap(({ dirs }) => dirs)).not.toContain("..");
 				// A key that resolves from the working directory: the listings scan every key, and the probe answers false.
 				await storage.writeText(`omp-history-index-scaling-${crypto.randomUUID()}/Z.jsonl`, transcript("Z"));
 				expect(listed()).toEqual(scanned(false));
@@ -968,15 +975,15 @@ for (const kind of KINDS) {
 		it.skipIf(!indexed)("invalidates exceptional listing caches when canonical keys change", async () => {
 			const { storage, base } = await tree(kind);
 			const directory = path.join(base, "odd");
-			const spelled = `${directory}/../other/Spelled.jsonl`;
+			const spelled = `${directory}/../odd/child/Spelled.jsonl`;
 			const direct = path.join(directory, "Direct.jsonl");
 			await storage.writeText(spelled, transcript("Spelled"));
 			await storage.refresh?.();
 			expect(storage.listFilesSync(directory, "*.jsonl")).toEqual([]);
-			expect(storage.listDirsSync(directory)).toEqual([".."]);
+			expect(storage.listDirsSync(directory)).toEqual(["child"]);
 			await storage.writeText(direct, transcript("Direct"));
 			expect(storage.listFilesSync(directory, "*.jsonl")).toEqual([direct]);
-			expect(storage.listDirsSync(directory)).toEqual([".."]);
+			expect(storage.listDirsSync(directory)).toEqual(["child"]);
 			await storage.unlink(spelled);
 			expect(storage.listFilesSync(directory, "*.jsonl")).toEqual([direct]);
 			expect(storage.listDirsSync(directory)).toEqual([]);
