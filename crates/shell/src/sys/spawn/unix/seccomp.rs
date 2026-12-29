@@ -5,13 +5,28 @@
 //! the program: static binaries, `env -i`, interpreters started without
 //! their environment.
 //!
-//! **Handshake.** [`ChildSetup::new`] makes a socket pair before the fork.
+//! **Handshake.** [`ChildSetup::new`] makes a socket pair before the child.
 //! As its last step before `execve` the child installs the filter
 //! ([`ChildSetup::install_in_child`]), which yields the filter's listener,
 //! and passes the listener to the parent over the socket (`SCM_RIGHTS`).
 //! [`ParentChannel::start_supervisor`] hands the parent's end to a thread
-//! that serves every listener arriving on it (one spawn may fork more than
-//! once) until the socket ends.
+//! that serves every listener arriving on it (one spawn may start more than
+//! one child) until the socket ends.
+//!
+//! The child is a vfork child (`vfork`), or the fork that opens its
+//! redirections itself (`fork_redirs`). A vfork child shares the host's
+//! memory, and the thread that started it waits for its exec, so the step
+//! makes system calls alone, on data prepared before the child. The filter,
+//! `PR_SET_NO_NEW_PRIVS` and the descriptors are the child's own: none of
+//! them reaches the host. After the install the child sends one message, for
+//! which the socket has room, closes two descriptors and execs; the filter
+//! notifies of none of these calls ([`TRACED`]), so the child never waits
+//! for the supervisor while the host waits for the child.
+//!
+//! A listener that is closed has the program's calls that change files fail
+//! with `ENOSYS`. So one that arrives while the host has no free descriptor
+//! stays on the socket until there is one, and the program waits at its first
+//! such call.
 //!
 //! **Supervision.** For each notification the thread reads the call's paths
 //! from the caller's memory (`process_vm_readv`), resolves relative ones
@@ -47,12 +62,13 @@ use std::{
 	ptr,
 	sync::LazyLock,
 	thread,
+	time::Duration,
 };
 
 use omp_vfs::ChangeCollector;
 
 use self::arch::{AUDIT_ARCH, TRACED};
-use super::errno;
+use super::{dup_above, errno};
 
 const SECCOMP_SET_MODE_FILTER: libc::c_uint = 1;
 const SECCOMP_GET_ACTION_AVAIL: libc::c_uint = 2;
@@ -493,7 +509,7 @@ mod arch {
 	pub(super) const WATCHED: &[Watched] = &[];
 }
 
-/// The filter, built before any fork: the forked child only reads it.
+/// The filter, built before any child, which only reads it.
 /// Empty where tracking is unsupported.
 static FILTER: LazyLock<Vec<SockFilter>> = LazyLock::new(|| {
 	let calls = TRACED.iter().map(|call| (call.nr, call.gate));
@@ -672,19 +688,24 @@ pub(super) struct ParentChannel {
 const LOST_LISTENER: &[u8] = b"omp: file-change tracking: cannot pass the seccomp listener on\n";
 
 impl ChildSetup {
-	/// Both halves of a tracked spawn; builds the filter, so the forked
-	/// child only reads it. `Unsupported` on architectures without tracking.
-	pub(super) fn new() -> io::Result<(Self, ParentChannel)> {
+	/// Both halves of a tracked spawn; builds the filter, so the child only
+	/// reads it. The child's socket is numbered `floor` or above, where none of
+	/// the descriptors the child installs before the filter replaces it.
+	/// `Unsupported` on architectures without tracking.
+	pub(super) fn new(floor: RawFd) -> io::Result<(Self, ParentChannel)> {
 		let filter: &'static [SockFilter] = &FILTER;
 		if filter.is_empty() {
 			return Err(io::ErrorKind::Unsupported.into());
 		}
-		let (parent, child) = socket_pair()?;
+		let (parent, mut child) = socket_pair()?;
+		if child.as_raw_fd() < floor {
+			child = dup_above(child.as_raw_fd(), floor)?;
+		}
 		Ok((Self { sock: child, filter }, ParentChannel { sock: parent }))
 	}
 
-	/// The child keeps this socket through any early descriptor sweep, until
-	/// [`Self::install_in_child`] sends the listener and closes it.
+	/// The child keeps this socket when it closes the host's descriptors,
+	/// until [`Self::install_in_child`] sends the listener and closes it.
 	pub(super) fn socket_fd(&self) -> RawFd {
 		self.sock.as_raw_fd()
 	}
@@ -696,28 +717,38 @@ impl ChildSetup {
 	/// A child holding the filter but unable to pass its listener on exits
 	/// with status 126: every call the filter traps would fail with `ENOSYS`.
 	///
-	/// Async-signal-safe: no allocation, no lock.
+	/// Makes system calls alone, those that are cancellation points in a libc
+	/// without its wrapper: no allocation, no lock. `errno`, which a vfork
+	/// child shares with the thread that cloned it, stays as it was.
 	///
 	/// # Safety
 	///
-	/// Call in the forked child as its last step before `execve`: the filter
-	/// traps every later call, and a trapped call waits for a supervisor the
-	/// parent starts only after the launch. The child must then exec or
-	/// `_exit` without dropping `self`, whose descriptor this closes.
+	/// Call in the child, with a descriptor table of its own, as its last step
+	/// before `execve`: the filter judges every later call. The child must then
+	/// exec or `_exit` without dropping `self`, whose descriptor this closes.
 	pub(super) unsafe fn install_in_child(&self) {
 		let sock = self.sock.as_raw_fd();
 		// SAFETY: the caller's contract is `install_filter`'s; the caller
-		// owns `sock` and is about to exec.
+		// owns `sock` and is about to exec. libc's errno location of the
+		// calling thread is always valid.
 		unsafe {
+			let errno = libc::__errno_location();
+			let before = *errno;
 			if let Ok(Some(listener)) = install_filter(self.filter, SECCOMP_FILTER_FLAG_NEW_LISTENER) {
 				let sent = send_fd(sock, listener);
-				libc::close(listener);
+				libc::syscall(libc::SYS_close, listener);
 				if !sent {
-					libc::write(2, LOST_LISTENER.as_ptr().cast(), LOST_LISTENER.len());
+					libc::syscall(
+						libc::SYS_write,
+						libc::STDERR_FILENO,
+						LOST_LISTENER.as_ptr(),
+						LOST_LISTENER.len(),
+					);
 					libc::_exit(126);
 				}
 			}
-			libc::close(sock);
+			libc::syscall(libc::SYS_close, sock);
+			*errno = before;
 		}
 	}
 }
@@ -746,12 +777,12 @@ fn socket_pair() -> io::Result<(OwnedFd, OwnedFd)> {
 /// the listener when `flags` asks for one, `None` when it does not, or the
 /// errno of a refused `prctl` or `seccomp`.
 ///
-/// Async-signal-safe: no allocation, no lock.
+/// Makes system calls alone: no allocation, no lock.
 ///
 /// # Safety
 ///
-/// Call in a forked child as its last step before `execve`: the filter
-/// applies to every later call of the process and of everything it starts.
+/// Call in a child as its last step before `execve`: the filter applies to
+/// every later call of the process and of everything it starts.
 unsafe fn install_filter(
 	filter: &[SockFilter],
 	flags: libc::c_ulong,
@@ -779,11 +810,14 @@ impl ParentChannel {
 	/// the parent's [`ChildSetup`] closed) and every listener has hung up.
 	/// Never blocks: a child may still be on its way to its exec (an open of
 	/// a FIFO).
-	pub(super) fn start_supervisor(self, collector: ChangeCollector) {
+	///
+	/// # Errors
+	///
+	/// When the thread cannot start. The socket is closed then, so no child may
+	/// install the filter: it could not pass its listener on.
+	pub(super) fn start_supervisor(self, collector: ChangeCollector) -> io::Result<()> {
 		let sock = self.sock;
-		// Without the thread the socket closes, and with it any listener in
-		// flight: the calls the filter traps then fail with `ENOSYS`.
-		let _ = crate::sys::thread::spawn_helper(
+		crate::sys::thread::spawn_helper(
 			thread::Builder::new()
 				.name("omp-seccomp".to_owned())
 				.stack_size(128 << 10),
@@ -791,7 +825,8 @@ impl ParentChannel {
 				let recorder = Recorder { collector, buf: [0; PATH_BYTES] };
 				supervisor_loop(sock, Vec::with_capacity(1), recorder);
 			},
-		);
+		)?;
+		Ok(())
 	}
 }
 
@@ -825,7 +860,8 @@ const fn message(iov: &mut libc::iovec, control: &mut Control) -> libc::msghdr {
 }
 
 /// Sends `fd` over `sock` with a byte of payload; false when it could not.
-/// Async-signal-safe.
+/// Makes system calls alone, not the libc's `sendmsg`, a cancellation point:
+/// a vfork child, which shares the host's thread state, calls it.
 fn send_fd(sock: RawFd, fd: RawFd) -> bool {
 	let mut byte = [1u8];
 	let mut iov = libc::iovec { iov_base: byte.as_mut_ptr().cast(), iov_len: byte.len() };
@@ -842,7 +878,8 @@ fn send_fd(sock: RawFd, fd: RawFd) -> bool {
 	}
 	loop {
 		// SAFETY: `msg` and the buffers it points at are live for the call.
-		if unsafe { libc::sendmsg(sock, &raw const msg, libc::MSG_NOSIGNAL) } >= 0 {
+		if unsafe { libc::syscall(libc::SYS_sendmsg, sock, &raw const msg, libc::MSG_NOSIGNAL) } >= 0
+		{
 			return true;
 		}
 		if errno() != libc::EINTR {
@@ -855,8 +892,10 @@ fn send_fd(sock: RawFd, fd: RawFd) -> bool {
 enum Received {
 	/// A child's listener.
 	Listener(OwnedFd),
-	/// No descriptor, with the message's byte: the parent's descriptor
-	/// table was full, or the child sent a byte alone.
+	/// A child's listener, still on the socket: this process has no free
+	/// descriptor.
+	Full,
+	/// No descriptor, with the message's byte: the child sent a byte alone.
 	#[cfg_attr(
 		not(any(test, feature = "test-support")),
 		expect(dead_code, reason = "only timed_waits reads the byte")
@@ -866,40 +905,74 @@ enum Received {
 	End,
 }
 
-/// Receives one message from `sock`, close-on-exec.
+/// Receives one message from `sock`, its descriptor close-on-exec.
+///
+/// The message is looked at first (`MSG_PEEK`), which gives a descriptor of
+/// its own, and then taken without one: taking it with no descriptor free
+/// would close the listener.
 fn recv_fd(sock: RawFd) -> Received {
 	let mut byte = [0u8];
 	let mut iov = libc::iovec { iov_base: byte.as_mut_ptr().cast(), iov_len: byte.len() };
 	let mut control = Control { bytes: [0; FD_SPACE] };
 	let mut msg = message(&mut iov, &mut control);
-	let received = loop {
-		// SAFETY: `msg` describes `iov` and `control`, live and writable for
-		// the call.
-		let received = unsafe { libc::recvmsg(sock, &raw mut msg, libc::MSG_CMSG_CLOEXEC) };
-		if received >= 0 || errno() != libc::EINTR {
-			break received;
-		}
-	};
-	if received <= 0 {
+	// SAFETY: `msg` describes `iov` and `control`, live and writable.
+	if unsafe { receive(sock, &mut msg, libc::MSG_PEEK | libc::MSG_CMSG_CLOEXEC) } <= 0 {
 		return Received::End;
 	}
+	let listener = listener_of(&msg);
+	if listener.is_none() && msg.msg_flags & libc::MSG_CTRUNC != 0 {
+		return Received::Full;
+	}
+	msg.msg_control = ptr::null_mut();
+	msg.msg_controllen = 0;
+	// A message that cannot be taken would be looked at again and again.
+	// SAFETY: `msg` describes `iov` alone now, live and writable.
+	if unsafe { receive(sock, &mut msg, 0) } <= 0 {
+		return Received::End;
+	}
+	listener.map_or(Received::Nothing(byte[0]), Received::Listener)
+}
+
+/// `recvmsg` on `sock`, again on `EINTR`: the bytes received, 0 at the end,
+/// or less where it failed.
+///
+/// # Safety
+///
+/// The buffers `msg` describes are live and writable for the call.
+unsafe fn receive(sock: RawFd, msg: &mut libc::msghdr, flags: libc::c_int) -> isize {
+	loop {
+		// SAFETY: the caller's contract.
+		let received = unsafe { libc::recvmsg(sock, msg, flags) };
+		if received >= 0 || errno() != libc::EINTR {
+			return received;
+		}
+	}
+}
+
+/// The descriptor a received message gave this process.
+fn listener_of(msg: &libc::msghdr) -> Option<OwnedFd> {
 	// SAFETY: `msg` holds the control length the kernel wrote, which
 	// CMSG_FIRSTHDR checks covers a header.
-	let cmsg = unsafe { libc::CMSG_FIRSTHDR(&raw const msg) };
+	let cmsg = unsafe { libc::CMSG_FIRSTHDR(msg) };
 	if cmsg.is_null() {
-		return Received::Nothing(byte[0]);
+		return None;
 	}
-	// SAFETY: a non-null header lies at the start of `control`, aligned.
+	// SAFETY: a non-null header lies at the start of the message's control
+	// buffer, aligned.
 	let header = unsafe { cmsg.read() };
 	if header.cmsg_level != libc::SOL_SOCKET || header.cmsg_type != libc::SCM_RIGHTS {
-		return Received::Nothing(byte[0]);
+		return None;
 	}
 	// SAFETY: the kernel writes a rights header only with a descriptor
 	// after it, installed in our table.
 	let fd = unsafe { libc::CMSG_DATA(cmsg).cast::<RawFd>().read_unaligned() };
 	// SAFETY: the received descriptor is new and ours.
-	Received::Listener(unsafe { OwnedFd::from_raw_fd(fd) })
+	Some(unsafe { OwnedFd::from_raw_fd(fd) })
 }
+
+/// How long the supervisor waits for a free descriptor before it looks at a
+/// listener again.
+const FULL_WAIT: Duration = Duration::from_millis(10);
 
 /// What a supervisor does with each call its listeners report, before the
 /// call proceeds, and with each listener that arrives.
@@ -963,6 +1036,7 @@ fn supervisor_loop(sock: OwnedFd, listeners: Vec<OwnedFd>, mut handler: impl Han
 					handler.arrived(&listener);
 					listeners.push(listener);
 				},
+				Received::Full => thread::sleep(FULL_WAIT),
 				Received::Nothing(_) => {},
 				Received::End => sock = None,
 			}
@@ -1339,13 +1413,16 @@ pub mod timed_waits {
 				},
 				(Mode::Kill, Received::Nothing(b'K')) => Ok(Observer { counted: None }),
 				(_, Received::End) => Err(io::Error::other("no observer was installed in the child")),
-				(Mode::Notify, Received::Nothing(_)) => Err(io::Error::other(
-					"the child's listener did not arrive (the parent's descriptor table may be full)",
+				(Mode::Notify, Received::Full) => Err(io::Error::other(
+					"the child's listener did not arrive (the parent's descriptor table is full)",
 				)),
+				(Mode::Notify, Received::Nothing(byte)) => {
+					Err(io::Error::other(format!("the child sent the byte {byte:#04x}, not a listener")))
+				},
 				(Mode::Kill, Received::Nothing(byte)) => {
 					Err(io::Error::other(format!("the child sent the byte {byte:#04x}, not b'K'")))
 				},
-				(Mode::Kill, Received::Listener(_)) => {
+				(Mode::Kill, Received::Listener(_) | Received::Full) => {
 					Err(io::Error::other("a listener arrived from a child in mode K"))
 				},
 			}
@@ -1568,7 +1645,7 @@ mod tests {
 		/// Runs `program` with `args` in the directory under the filter, until
 		/// it exits.
 		fn run(&self, program: &str, args: &[&str]) -> ExitStatus {
-			let (setup, channel) = ChildSetup::new().unwrap();
+			let (setup, channel) = ChildSetup::new(3).unwrap();
 			let mut command = Command::new(program);
 			command
 				.args(args)
@@ -1587,7 +1664,7 @@ mod tests {
 			// The hook goes with the command, and our end of the child's
 			// socket with it.
 			drop(command);
-			channel.start_supervisor(self.collector.clone());
+			channel.start_supervisor(self.collector.clone()).unwrap();
 			child.wait().unwrap()
 		}
 

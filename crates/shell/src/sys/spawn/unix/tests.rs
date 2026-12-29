@@ -639,9 +639,9 @@ fn check_tool_nice(
 	}
 	let env = EnvView::default();
 	// Held until the spawn returned: by then the program has the value.
-	let a = sh(
-		"read x; /usr/bin/cut -d' ' -f19 /proc/$$/stat; /usr/bin/cut -d' ' -f19 /proc/self/stat; :",
-	);
+	let a =
+		sh("read x; /usr/bin/cut -d' ' -f19 /proc/$$/stat; /usr/bin/cut -d' ' -f19 \
+		    /proc/self/stat; :");
 	let mut hold = Hold::default();
 	let s = spawner(Sessions::Detach, Duration::from_secs(2));
 	let out = MemFile::default();
@@ -650,8 +650,8 @@ fn check_tool_nice(
 	// A child that installs redirections is not waited for.
 	let waited = redirs.is_none();
 	sp.redirs = redirs;
-	// The other paths read a pipe that the end of the exec closes.
-	let vforked = !measured && changes.is_none();
+	// The measured path reads a pipe that the end of the exec closes.
+	let vforked = !measured;
 	let at_exec = Rc::new(Cell::new(None));
 	super::after_exec({
 		let at_exec = Rc::clone(&at_exec);
@@ -709,7 +709,7 @@ fn measured_spawn_sets_tool_nice() {
 }
 
 /// Failure mode: as for [`measured_spawn_sets_tool_nice`], for a program whose
-/// file changes are reported too (std's fork path).
+/// file changes are reported too.
 #[cfg(target_os = "linux")]
 #[test]
 fn measured_tracked_spawn_sets_tool_nice() {
@@ -739,7 +739,7 @@ fn redirected_spawn_sets_tool_nice() {
 }
 
 /// Failure mode: as for [`ordinary_spawn_sets_tool_nice`], for a program
-/// whose file changes are reported (std's fork path).
+/// whose file changes are reported.
 #[cfg(target_os = "linux")]
 #[test]
 fn tracked_spawn_sets_tool_nice() {
@@ -766,6 +766,283 @@ fn unwanted_changes() -> SpawnChanges {
 		.change_collector()
 		.unwrap();
 	SpawnChanges::Shared(collector)
+}
+
+/// A directory whose files' changes a tracked spawn reports: each as `name:
+/// before -> after`, `-` where there is no file.
+#[cfg(target_os = "linux")]
+struct TrackedDir {
+	root:      std::path::PathBuf,
+	changes:   Arc<DirChanges>,
+	collector: omp_vfs::ChangeCollector,
+	_dir:      tempfile::TempDir,
+}
+
+#[cfg(target_os = "linux")]
+struct DirChanges {
+	root: std::path::PathBuf,
+	seen: Mutex<Vec<String>>,
+}
+
+#[cfg(target_os = "linux")]
+impl omp_vfs::ChangeSink for DirChanges {
+	fn wants(&self, path: &std::path::Path) -> bool {
+		path.starts_with(&self.root)
+	}
+
+	fn changed(&self, path: std::path::PathBuf, before: Option<Vec<u8>>, after: Option<Vec<u8>>) {
+		let text = |side: Option<Vec<u8>>| {
+			side.map_or_else(|| "-".to_owned(), |bytes| bytes.to_str_lossy().trim_end().to_owned())
+		};
+		let name = path.strip_prefix(&self.root).unwrap().display();
+		let change = format!("{name}: {} -> {}", text(before), text(after));
+		self.seen.lock().push(change);
+	}
+}
+
+#[cfg(target_os = "linux")]
+impl TrackedDir {
+	/// A new directory holding `files` (name and text).
+	fn new(files: &[(&str, &str)]) -> Self {
+		let dir = tempfile::tempdir().unwrap();
+		// As the supervisor resolves a caller's paths, through `/proc`.
+		let root = dir.path().canonicalize().unwrap();
+		for (name, text) in files {
+			std::fs::write(root.join(name), text).unwrap();
+		}
+		let changes = Arc::new(DirChanges { root: root.clone(), seen: Mutex::default() });
+		let collector = omp_vfs::Fs::native()
+			.with_change_sink(changes.clone())
+			.change_collector()
+			.unwrap();
+		Self { root, changes, collector, _dir: dir }
+	}
+
+	/// Where a spawn reports its tree's changes.
+	fn sink(&self) -> SpawnChanges {
+		SpawnChanges::Shared(self.collector.clone())
+	}
+
+	/// The changes reported so far, sorted.
+	fn reported(&self) -> Vec<String> {
+		self.collector.flush();
+		let mut seen = std::mem::take(&mut *self.changes.seen.lock());
+		seen.sort();
+		seen
+	}
+}
+
+/// How a tracked program starts: by the spawner's own child, under the helper
+/// that measures it, or by the child that opens its redirections.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TrackedStart {
+	Plain,
+	Measured,
+	Redirected,
+}
+
+#[cfg(target_os = "linux")]
+impl TrackedStart {
+	const ALL: [Self; 3] = [Self::Plain, Self::Measured, Self::Redirected];
+
+	/// Start `sp`, a `/bin/sh`, so, reporting to `dir`, with fd `target` closed
+	/// by the child that opens redirections: how it ends.
+	fn run(
+		self,
+		s: &NativeSpawner,
+		mut sp: SpawnSpec<'_>,
+		dir: &TrackedDir,
+		target: i32,
+	) -> io::Result<ExitStatus> {
+		if self == Self::Redirected {
+			sp.redirs = Some(ChildRedirs {
+				list:      vec![ChildRedir::Close { fd: target }],
+				exec_diag: BString::from("test: /bin/sh: "),
+			});
+		}
+		let mut p = if self == Self::Measured {
+			let own: Vec<_> = sp.extra_fds.iter().map(|(fd, _)| *fd).collect();
+			let p = s.spawn_measured_tracked(sp, Some(dir.sink()))?;
+			// The spawner's child is the helper, or the program itself where that
+			// has a descriptor of the number of the helper's image.
+			let direct = proc::info(p.pid() as i32).unwrap().name == "sh";
+			let image = own.iter().any(|fd| {
+				std::fs::read_link(format!("/proc/self/fd/{fd}"))
+					.is_ok_and(|image| image.to_string_lossy().starts_with("/memfd:time"))
+			});
+			assert_eq!(
+				direct, image,
+				"fds {own:?}: started directly, and the image has such a number"
+			);
+			p
+		} else {
+			s.spawn_tracked(sp, Some(dir.sink()))?
+		};
+		Ok(wait(&mut p))
+	}
+}
+
+/// Failure mode: a change a program or what it starts makes is not reported,
+/// on one of the ways it starts: a file created, written, renamed, linked or
+/// removed, also by a grandchild without the shell's environment.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_tracked_program_reports_the_changes_of_its_tree() {
+	if !super::seccomp::supported() {
+		say_skip("seccomp tracking is unavailable here");
+		return;
+	}
+	let s = spawner(Sessions::Detach, Duration::from_secs(2));
+	let env = EnvView::default();
+	// `; :` has each shell start its last command, not become it.
+	let a = sh("echo new > made; echo edited > kept; mv old moved; ln kept linked; rm gone; \
+	            /usr/bin/env -i /bin/sh -c '/bin/sh -c \"echo deep > below\"; :'; :");
+	for start in TrackedStart::ALL {
+		let dir = TrackedDir::new(&[("kept", "kept"), ("old", "old"), ("gone", "gone")]);
+		let mut sp = spec(&a, &env, NEW);
+		sp.cwd = dir.root.as_os_str().as_encoded_bytes().as_bstr();
+		let status = start.run(&s, sp, &dir, 9);
+		assert_eq!(status.map_err(|e| e.to_string()), Ok(ExitStatus::Exited(0)), "{start:?}");
+		assert_eq!(
+			dir.reported(),
+			[
+				"below: - -> deep",
+				"gone: gone -> -",
+				"kept: kept -> edited",
+				"linked: - -> edited",
+				"made: - -> new",
+				"moved: - -> old",
+				"old: old -> -",
+			],
+			"{start:?}"
+		);
+	}
+}
+
+/// Failure mode: a tracked program that is busy at its first try (its child
+/// took the filter and passed it on before the exec failed) is not tracked, or
+/// does not run, at its next try.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_busy_tracked_program_is_tracked_once_it_runs() {
+	if !super::seccomp::supported() {
+		say_skip("seccomp tracking is unavailable here");
+		return;
+	}
+	let programs = tempfile::tempdir().expect("the test's directory");
+	if busy_exec_absent(programs.path(), "a_busy_tracked_program_is_tracked_once_it_runs") {
+		return;
+	}
+	let program = programs.path().join("busy");
+	write_program(&program, "#!/bin/sh\necho new > made\n");
+	let dir = TrackedDir::new(&[]);
+	let env = EnvView::default();
+	let a = vec![BString::from(program.as_os_str().as_encoded_bytes())];
+	let mut sp = spec(&a, &env, NEW);
+	sp.cwd = dir.root.as_os_str().as_encoded_bytes().as_bstr();
+	let mut holder = Some(Holder::new(&program));
+	let started = NativeSpawner::default().start_tracked(sp, false, Some(dir.sink()));
+	let spawned = settle_now(started, |_| {
+		drop(holder.take());
+		Box::new(Fired)
+	});
+	assert!(holder.is_none(), "the first try found the program busy");
+	let status = spawned.map(|mut p| wait(&mut p));
+	assert_eq!(status.map_err(|e| e.to_string()), Ok(ExitStatus::Exited(0)));
+	assert_eq!(dir.reported(), ["made: - -> new"]);
+}
+
+/// Failure mode: the socket a tracked program's child passes its filter's
+/// listener on by has the number of a descriptor the program gets (`5>log`,
+/// the 63 of a `<(…)`), of the measuring helper's, or of one its redirections
+/// change: installing that descriptor closes the socket, and the program ends
+/// with status 126 before it runs. The socket's number is the lowest free one,
+/// so each number near that is tried; alone, as other tests open descriptors.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_tracked_programs_descriptors_leave_its_tracking_socket() {
+	if !alone("a_tracked_programs_descriptors_leave_its_tracking_socket") {
+		return;
+	}
+	if !super::seccomp::supported() {
+		say_skip("seccomp tracking is unavailable here");
+		return;
+	}
+	let s = spawner(Sessions::Detach, Duration::from_secs(2));
+	let env = EnvView::default();
+	let a = sh("echo new > made");
+	let mut failed = Vec::new();
+	for start in TrackedStart::ALL {
+		let next = std::fs::File::open("/dev/null").unwrap().as_raw_fd();
+		for target in next.max(3)..next + 16 {
+			let dir = TrackedDir::new(&[]);
+			let mut sp = spec(&a, &env, NEW);
+			sp.cwd = dir.root.as_os_str().as_encoded_bytes().as_bstr();
+			if start != TrackedStart::Redirected {
+				sp.extra_fds = vec![(target, StdioSpec::Null)];
+			}
+			let status = start.run(&s, sp, &dir, target).map_err(|e| e.to_string());
+			let reported = dir.reported();
+			if status != Ok(ExitStatus::Exited(0)) || reported != ["made: - -> new"] {
+				failed.push(format!("{start:?} with fd {target}: {status:?}, {reported:?}"));
+			}
+		}
+	}
+	assert!(failed.is_empty(), "{failed:#?}");
+}
+
+/// Failure mode: Oh My Pi has no free descriptor when a tracked program's
+/// listener arrives, and closes the listener: every call of the program's that
+/// changes a file fails with `ENOSYS`. The program waits at its first such call
+/// instead, until a descriptor is free. Alone, as the limit is the process's.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_tracked_program_waits_while_the_host_has_no_free_descriptor() {
+	if !alone("a_tracked_program_waits_while_the_host_has_no_free_descriptor") {
+		return;
+	}
+	if !super::seccomp::supported() {
+		say_skip("seccomp tracking is unavailable here");
+		return;
+	}
+	let dir = TrackedDir::new(&[]);
+	let (setup, channel) = super::seccomp::ChildSetup::new(3).unwrap();
+	let mut command = std::process::Command::new("/bin/sh");
+	command
+		.args(["-c", "echo new > made"])
+		.current_dir(&dir.root);
+	let install = move || {
+		// SAFETY: runs in the forked child, last before its exec.
+		unsafe { setup.install_in_child() };
+		Ok(())
+	};
+	// SAFETY: the hook makes system calls alone.
+	unsafe { command.pre_exec(install) };
+	// The listener is on the socket once the program runs.
+	let mut child = command.spawn().unwrap();
+	drop(command);
+	let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+	// SAFETY: `limit` is writable.
+	assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &raw mut limit) }, 0);
+	// Every number below the lowest free one is taken.
+	let null = || std::fs::File::open("/dev/null").map(|file| file.as_raw_fd());
+	let lowest = null().unwrap() as libc::rlim_t;
+	let full = libc::rlimit { rlim_cur: lowest, ..limit };
+	// SAFETY: `full` is readable.
+	assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &raw const full) }, 0);
+	let refused = null().map_err(|e| e.raw_os_error());
+	channel.start_supervisor(dir.collector.clone()).unwrap();
+	// The supervisor finds the listener meanwhile. One that a loaded machine
+	// starts later than this misses the fault and does not make one up.
+	thread::sleep(Duration::from_secs(1));
+	let ended = child.try_wait().unwrap();
+	// SAFETY: `limit` is readable.
+	assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &raw const limit) }, 0);
+	assert_eq!(refused, Err(Some(libc::EMFILE)), "no descriptor is free");
+	assert_eq!(ended, None, "the program waits");
+	assert!(child.wait().unwrap().success());
+	assert_eq!(dir.reported(), ["made: - -> new"]);
 }
 
 /// Failure mode: a child the shell starts has another command's output pipe
@@ -815,8 +1092,8 @@ fn a_measured_program_has_its_own_descriptors_alone() {
 }
 
 /// Failure mode: as for [`a_measured_program_has_its_own_descriptors_alone`],
-/// for a program whose file changes are reported too (std's fork path), or it
-/// gets the socket of that tracking.
+/// for a program whose file changes are reported too, or it gets the socket of
+/// that tracking.
 #[cfg(target_os = "linux")]
 #[test]
 fn a_measured_tracked_program_has_its_own_descriptors_alone() {
@@ -3685,7 +3962,7 @@ mod glibc_signals {
 			assert!(how != "refused" || clone3_refused(), "clone3 is not refused");
 			if !seccomp::supported() {
 				eprintln!(
-					"seccomp tracking unavailable: the additional tracked fork row is skipped; the \
+					"seccomp tracking unavailable: the additional tracked row is skipped; the \
 					 changed-umask vfork row still runs"
 				);
 			}
@@ -3805,22 +4082,22 @@ mod glibc_signals {
 		Given,
 		/// A umask the process does not have, which the vfork child sets too.
 		Umask,
-		/// std's tracked fork, with the same changed umask. A reported
-		/// marker write proves tracking did not fall back to vfork.
-		Fork,
+		/// As [`Self::Umask`], tracked: the vfork child installs the filter
+		/// too. A reported marker write proves that the spawn was tracked.
+		Tracked,
 		/// The bare fork: redirections left to the process.
 		BareFork,
 	}
 
-	const PATHS: [Path; 4] = [Path::Given, Path::Umask, Path::Fork, Path::BareFork];
+	const PATHS: [Path; 4] = [Path::Given, Path::Umask, Path::Tracked, Path::BareFork];
 
-	/// The tracked fork's marker creation, reported only if its filter ran.
-	struct ForkWrite {
+	/// The tracked program's marker creation, reported only if its filter ran.
+	struct MarkerWrite {
 		path:     PathBuf,
 		reported: AtomicBool,
 	}
 
-	impl ChangeSink for ForkWrite {
+	impl ChangeSink for MarkerWrite {
 		fn wants(&self, path: &std::path::Path) -> bool {
 			path == self.path
 		}
@@ -3847,9 +4124,9 @@ mod glibc_signals {
 		before: impl FnOnce(),
 	) -> ExitStatus {
 		let env = EnvView::default();
-		let tracked = (path == Path::Fork).then(|| {
+		let tracked = (path == Path::Tracked).then(|| {
 			let dir = tempfile::tempdir().unwrap();
-			let log = Arc::new(ForkWrite {
+			let log = Arc::new(MarkerWrite {
 				path:     dir.path().canonicalize().unwrap().join("marker"),
 				reported: AtomicBool::new(false),
 			});
@@ -3873,7 +4150,7 @@ mod glibc_signals {
 		let mut sp = spec(&a, &env, NEW);
 		match path {
 			Path::Given => {},
-			Path::Umask | Path::Fork => sp.umask = if sp.umask == 0o077 { 0o022 } else { 0o077 },
+			Path::Umask | Path::Tracked => sp.umask = if sp.umask == 0o077 { 0o022 } else { 0o077 },
 			Path::BareFork => {
 				sp.redirs = Some(ChildRedirs { list: Vec::new(), exec_diag: "test: sh: ".into() });
 			},
@@ -3891,18 +4168,18 @@ mod glibc_signals {
 			collector.flush();
 			assert!(
 				log.reported.load(Ordering::Relaxed),
-				"the tracked fork's marker was not reported: the spawn fell back to an untracked path"
+				"the tracked program's marker was not reported: it ran untracked"
 			);
 		}
 		status
 	}
 
 	/// Each path and signal with `status(path, signal)`. Only the additional
-	/// tracked fork needs seccomp support; every original row always runs.
+	/// tracked spawn needs seccomp support; every original row always runs.
 	fn rows(mut status: impl FnMut(Path, i32) -> ExitStatus) -> Vec<(Path, i32, ExitStatus)> {
 		PATHS
 			.into_iter()
-			.filter(|&path| path != Path::Fork || seccomp::supported())
+			.filter(|&path| path != Path::Tracked || seccomp::supported())
 			.flat_map(|path| SIGNALS.map(|sig| (path, sig)))
 			.map(|(path, sig)| (path, sig, status(path, sig)))
 			.collect()
@@ -4690,6 +4967,7 @@ mod refused_calls {
 	const JEQ: u16 = 0x15;
 	const JGT: u16 = 0x25;
 	const JGE: u16 = 0x35;
+	const JSET: u16 = 0x45;
 	const RET: u16 = 0x06;
 	const ALLOW: u32 = 0x7fff_0000;
 	const ERRNO: u32 = 0x0005_0000;
@@ -4724,6 +5002,10 @@ mod refused_calls {
 		Nr(libc::c_long),
 		/// The argument's low 32 bits are this value.
 		Is(usize, u32),
+		/// The argument's low 32 bits have none of these.
+		Lacks(usize, u32),
+		/// The argument's low 32 bits have one of these.
+		Has(usize, u32),
 		/// The argument lies in the range.
 		In(usize, Range<u64>),
 		/// The argument lies outside the range.
@@ -4738,6 +5020,10 @@ mod refused_calls {
 			let mut ops = match self {
 				Self::Nr(nr) => vec![(LOAD, 0, Next, Next), (JEQ, *nr as u32, Holds, Miss)],
 				Self::Is(n, value) => vec![(LOAD, arg(*n), Next, Next), (JEQ, *value, Holds, Miss)],
+				Self::Lacks(n, bits) => {
+					vec![(LOAD, arg(*n), Next, Next), (JSET, *bits, Miss, Holds)]
+				},
+				Self::Has(n, bits) => vec![(LOAD, arg(*n), Next, Next), (JSET, *bits, Holds, Miss)],
 				Self::In(n, range) => within(*n, range, Miss, Holds),
 				Self::Out(n, range) => within(*n, range, Holds, Miss),
 			};
@@ -4964,6 +5250,7 @@ mod refused_calls {
 			ignored: 0,
 			limits:  rlimits,
 			host:    None,
+			last:    None,
 		};
 		// SAFETY: `child`'s strings and arrays outlive the spawn.
 		unsafe { vfork::spawn(&child) }
@@ -5511,6 +5798,105 @@ mod refused_calls {
 		);
 	}
 
+	/// Refuse each `fork`: a clone that does not share this process's memory.
+	/// (A `clone3`'s flags are in memory a filter cannot read; no libc's
+	/// `fork` makes one.)
+	fn refuse_forks() -> Filter {
+		let copy = [Cond::Lacks(0, libc::CLONE_VM as u32)];
+		let filter = Filter::default().refuse(libc::SYS_clone, &copy, REFUSED);
+		#[cfg(target_arch = "x86_64")]
+		let filter = filter.refuse(libc::SYS_fork, &[], REFUSED);
+		filter
+	}
+
+	/// Failure mode: a program whose file changes are reported, as nearly every
+	/// command's of the agent's bash tool are, starts by a `fork`, which copies
+	/// the page tables of the whole host: with 4 GiB held each start takes 160
+	/// ms, and the host's other threads wait for its memory meanwhile. A `fork`
+	/// of the spawning thread's own is refused, so a spawn that made one would
+	/// fail; the program's change is reported, so none started it untracked
+	/// instead.
+	#[test]
+	fn a_tracked_program_starts_without_a_copy_of_the_host() {
+		if !alone("a_tracked_program_starts_without_a_copy_of_the_host") {
+			return;
+		}
+		if !super::super::seccomp::supported() {
+			super::say_skip("seccomp tracking is unavailable here");
+			return;
+		}
+		let a = super::sh("echo new > made");
+		let env = super::EnvView::default();
+		let s = super::spawner(super::Sessions::Detach, Duration::from_millis(100));
+		for start in [super::TrackedStart::Plain, super::TrackedStart::Measured] {
+			let dir = super::TrackedDir::new(&[]);
+			let spawned = under(
+				false,
+				|_| refuse_forks(),
+				|| {
+					// SAFETY: refused; a child it made would end at once.
+					let forked = unsafe { libc::fork() };
+					if forked == 0 {
+						// SAFETY: ends the child without running the host's code.
+						unsafe { libc::_exit(0) };
+					}
+					let mut sp = super::spec(&a, &env, super::NEW);
+					sp.cwd = bstr::ByteSlice::as_bstr(dir.root.as_os_str().as_encoded_bytes());
+					(forked, start.run(&s, sp, &dir, 9).map_err(|e| e.raw_os_error()))
+				},
+			);
+			assert_eq!(
+				spawned.result,
+				(-1, Ok(super::ExitStatus::Exited(0))),
+				"{start:?}: a fork of the thread's own, then how the program ended"
+			);
+			assert_eq!(dir.reported(), ["made: - -> new"], "{start:?}");
+		}
+	}
+
+	/// Failure mode: the thread that serves a tracked program's listener cannot
+	/// start (no more threads, or no memory for one), and the program ends with
+	/// status 126 before it runs. It runs untracked instead. The spawning
+	/// thread is refused new threads once it has the launcher of its spawns.
+	#[test]
+	fn a_tracked_program_runs_untracked_where_its_supervisor_cannot_start() {
+		if !alone("a_tracked_program_runs_untracked_where_its_supervisor_cannot_start") {
+			return;
+		}
+		if !super::super::seccomp::supported() {
+			super::say_skip("seccomp tracking is unavailable here");
+			return;
+		}
+		let a = super::sh("echo new > made");
+		let env = super::EnvView::default();
+		let s = super::spawner(super::Sessions::Detach, Duration::from_millis(100));
+		let start = || {
+			let dir = super::TrackedDir::new(&[]);
+			let mut sp = super::spec(&a, &env, super::NEW);
+			sp.cwd = bstr::ByteSlice::as_bstr(dir.root.as_os_str().as_encoded_bytes());
+			let run = super::TrackedStart::Plain.run(&s, sp, &dir, 9);
+			(run.map_err(|e| e.raw_os_error()), dir.reported())
+		};
+		let done = under(
+			false,
+			|_| Filter::default(),
+			|| {
+				let tracked = start();
+				let threads = [Cond::Has(0, libc::CLONE_THREAD as u32)];
+				Filter::default()
+					.refuse(libc::SYS_clone3, &[], libc::ENOSYS)
+					.refuse(libc::SYS_clone, &threads, libc::EAGAIN)
+					.install()
+					.unwrap();
+				let refused = thread::Builder::new().spawn(|| ()).is_err();
+				(tracked, refused, start())
+			},
+		);
+		let ran = Ok(super::ExitStatus::Exited(0));
+		let made = vec!["made: - -> new".to_owned()];
+		assert_eq!(done.result, ((ran, made), true, (ran, Vec::new())));
+	}
+
 	/// Failure mode: a spawn that joins a group fails after its program
 	/// exec'd (its launcher's unblock and kill refused, with the `EPERM` of a
 	/// refused `setpgid`), and is retried as the leader of a group of its
@@ -5568,7 +5954,7 @@ mod refused_calls {
 					closed:  &[],
 					image:   None,
 				};
-				super::super::vfork_exec(&prog, &[], super::super::Place::Group(pgid))
+				super::super::vfork_exec(&prog, &[], super::super::Place::Group(pgid), None)
 					.map(|(pid, _)| pid)
 			},
 		);
