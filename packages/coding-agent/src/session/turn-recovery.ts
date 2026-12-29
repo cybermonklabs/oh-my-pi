@@ -159,6 +159,10 @@ const KEY_COMMAND_MAX_RETRIES = 3;
 const GENERIC_ABORT_MAX_RETRIES = 2;
 /** Retry attempts a statusless wire failure keeps on the same model before the fallback chain is consulted. */
 const CONNECTION_FAILURE_CHAIN_HOLD_ATTEMPTS = 2;
+/** The longest return hold, as a multiple of `retry.rateLimitReturnHoldMs`. */
+const RETURN_HOLD_MAX_FACTOR = 10;
+/** Turns a route serves before its return hold is forgotten: its next rate limit then starts at the setting again. */
+const RETURN_HOLD_FORGET_TURNS = 10;
 /** Marker a provider's formatted failure event leaves on the persisted message, e.g. `(code=model_error)`. */
 const PROVIDER_FAILURE_EVENT_CODE_RE = /\(code=[^)]+\)/;
 const SIBLING_UNBLOCK_BUFFER_MS = 1_000;
@@ -899,6 +903,13 @@ export class TurnRecovery {
 	 * when the saga ends, with the refusal walk.
 	 */
 	readonly #heldRoutes = new Set<string>();
+	/**
+	 * Return holds by route (`retry.rateLimitReturnHoldMs`): until `untilMs`, a route a rate limit made the session
+	 * leave serves only when no other candidate can (`routeRequest`'s `defers`). A pool that refuses most requests
+	 * still accepts some, and a return on each accepted one writes the whole context to that model's prompt cache.
+	 * `ms` is the hold's length, which the route's next rate limit doubles, and `served` the turns it served since.
+	 */
+	readonly #returnHolds = new Map<string, { ms: number; untilMs: number; served: number }>();
 	/** Why the session last left a route: the failure the record site recorded, for the move's notice and event. */
 	#lastFailureReason: string | undefined;
 	/**
@@ -1182,6 +1193,7 @@ export class TurnRecovery {
 				sessionId,
 			};
 		}
+		if (model) this.#countReturnHoldTurn(formatModelStringWithRouting(model));
 		if (model) await this.#announceServingChange(this.#lastServed!.attribution);
 		// Independent of the retry saga below: a usage-aware fallback is applied
 		// before a request without ever incrementing `#retryAttempt`, and it still
@@ -1206,6 +1218,25 @@ export class TurnRecovery {
 			{ success: true, attempt: this.#retryAttempt },
 			{ retryErrors: { status: "recovered", supersedingMessage: message } },
 		);
+	}
+
+	/** Counts a turn `route` served, and forgets its return hold once it has served enough of them. */
+	#countReturnHoldTurn(route: string): void {
+		const hold = this.#returnHolds.get(route);
+		if (hold && ++hold.served >= RETURN_HOLD_FORGET_TURNS) this.#returnHolds.delete(route);
+	}
+
+	/**
+	 * Holds the return to `route`, which a rate limit made the session leave: for `retry.rateLimitReturnHoldMs`, and
+	 * twice as long as the last time, up to {@link RETURN_HOLD_MAX_FACTOR} times the setting, when the route refuses
+	 * again before it served {@link RETURN_HOLD_FORGET_TURNS} turns.
+	 */
+	#holdReturn(route: string): void {
+		const baseMs = cfgRetry.get(this.#host.settings).rateLimitReturnHoldMs;
+		if (!(baseMs > 0)) return;
+		const last = this.#returnHolds.get(route);
+		const ms = last ? Math.min(last.ms * 2, baseMs * RETURN_HOLD_MAX_FACTOR) : baseMs;
+		this.#returnHolds.set(route, { ms, untilMs: Date.now() + ms, served: 0 });
 	}
 
 	/** Closes a failed retry saga when no compaction continuation took ownership. */
@@ -3025,7 +3056,8 @@ export class TurnRecovery {
 	 * the requested model it left until the next walk, a same-provider Anthropic model while the signer of
 	 * the replayed thinking is retried, or a model that would forfeit a live refusal credit). With
 	 * `retry.usageAwareFallback` on, a candidate whose usage is spent does not
-	 * serve (`admits`). The agent's route hook, the side requests and the record site all ask this one
+	 * serve (`admits`). A route in its return hold serves only when no candidate after it can (`defers`).
+	 * The agent's route hook, the side requests and the record site all ask this one
 	 * request, so the route the record site counts on is the route the next run takes.
 	 */
 	routeRequest(
@@ -3079,6 +3111,12 @@ export class TurnRecovery {
 			// The requested model is asked first whatever its occupancy: a context over its window compacts for it.
 			excludes: candidate =>
 				turnExcludes(candidate.model) || (candidate.requested !== true && unfit(candidate.model)),
+			defers: candidate => {
+				const route = formatModelStringWithRouting(candidate.model);
+				const hold = this.#returnHolds.get(route);
+				if (hold === undefined || hold.untilMs <= Date.now()) return undefined;
+				return `${route} was rate limited; the return to it is held until ${new Date(hold.untilMs).toISOString()}`;
+			},
 			// The usage check of a candidate: a spent plan passes over until its reset time; a plan at its reserve,
 			// or held by a short account-policy block, serves only when no candidate after it can (`"reserve"`),
 			// unless a person confirms reserve spending before the call.
@@ -3259,6 +3297,8 @@ export class TurnRecovery {
 		this.#servingChange = undefined;
 		this.#lastFailureReason = undefined;
 		this.#requestedChangedAt = Date.now();
+		// A model someone chose serves as soon as it can.
+		this.#returnHolds.clear();
 	}
 
 	/** Ends a retry saga whose continued run the route hook stopped before any request (`model_cooldown`). */
@@ -3722,6 +3762,8 @@ export class TurnRecovery {
 			/** sami's rule takes another attempt on the failed route when no other route can serve. */
 			retriesFailedRoute: boolean;
 			failure: RouteFailure;
+			/** The failure is a rate limit: the route the walk leaves takes a return hold ({@link #holdReturn}). */
+			rateLimited: boolean;
 			refusalWalk: boolean;
 			preserveFailedTurn: boolean;
 		},
@@ -3846,6 +3888,7 @@ export class TurnRecovery {
 		if (outcome === "same") return outcome;
 		if (!AIError.isCyberPolicyRefusal(failed)) this.#host.modelRouter().recordFailure(serving, options.failure);
 		if (outcome === "end") return outcome;
+		if (options.rateLimited) this.#holdReturn(failedRoute);
 		this.#lastFailureReason = `Request failed: ${failed.errorMessage ?? "provider returned an error without details"}`;
 		// The saga does not go back to a fallback it walked away from, even once that route's cooldown ends: a turn
 		// whose fallbacks keep failing ends. The requested model is held until the next walk (above).
@@ -4544,6 +4587,7 @@ export class TurnRecovery {
 								retryAfterMs: usageCooldownMs ?? parsedRetryAfterMs,
 								errorMessage,
 							},
+					rateLimited,
 					refusalWalk: classifierRefusal,
 					preserveFailedTurn,
 				});
