@@ -429,6 +429,69 @@ describe("test environment", () => {
 	}, 30_000);
 
 	it.skipIf(process.platform === "win32")(
+		"starts a test process with no blank server URL in its own reads or its children's, and every other value intact",
+		async () => {
+			// A test file reads `process.env.OMP_TEST_SQL_MYSQL_URL` itself, and a value of two spaces
+			// passed its `skipIf(!url)`. Each name is read where a test or its child reads it.
+			const blank = {
+				OMP_TEST_SQL_MYSQL_URL: "  ",
+				OMP_TEST_SQL_POSTGRES_URL: "",
+				OMP_TEST_REDIS_URL: "\t ",
+				OMP_TEST_POSTGRES_DSN: " ",
+				// Lower case between the prefix and the suffix is a server variable all the same.
+				OMP_TEST_custom_URL: "  ",
+			};
+			// A URL that names a server, blanks around it and all; a keyword DSN that no URL parser takes,
+			// which is the test's to refuse, not the preload's; and blank values that are not server URLs:
+			// the pooler declaration refuses a blank itself, and a blank timeout reads as the default.
+			const kept = {
+				OMP_TEST_SQL_MYSQL57_URL: " mysql://root@127.0.0.1:3306/omp ",
+				OMP_TEST_PROBE_DSN: " host=127.0.0.1 dbname=omp ",
+				OMP_TEST_SQL_POSTGRES_POOLER: "  ",
+				OMP_TEST_TIMEOUT: "  ",
+			};
+			const names = [...Object.keys(blank), ...Object.keys(kept)];
+			const script = [
+				'import { spawnSync } from "node:child_process";',
+				'import { CString, dlopen, FFIType, ptr } from "bun:ffi";',
+				`const names = ${JSON.stringify(names)};`,
+				// The environment of the process itself, which a native shell or terminal copies for its child.
+				"const libc = dlopen(process.platform === 'darwin' ? 'libSystem.B.dylib' : 'libc.so.6', { getenv: { args: [FFIType.ptr], returns: FFIType.ptr } });",
+				"const native = name => { const value = libc.symbols.getenv(ptr(Buffer.from(name + '\\0'))); return value ? new CString(value).toString() : null; };",
+				"const fromEnvOutput = (out, name) => { const line = out.split('\\n').find(l => l.startsWith(name + '=')); return line === undefined ? null : line.slice(name.length + 1); };",
+				"const bunSyncChild = Bun.spawnSync(['/usr/bin/env'], { stdout: 'pipe' }).stdout.toString();",
+				"const bunAsync = Bun.spawn(['/usr/bin/env'], { stdout: 'pipe' });",
+				"const bunAsyncChild = await new Response(bunAsync.stdout).text();",
+				"await bunAsync.exited;",
+				"const nodeChild = spawnSync('/usr/bin/env', { encoding: 'utf8' }).stdout;",
+				"process.stdout.write(JSON.stringify(Object.fromEntries(names.map(name => [name, {",
+				"  processEnv: process.env[name] ?? null,",
+				"  bunEnv: Bun.env[name] ?? null,",
+				"  native: native(name),",
+				"  bunSpawn: fromEnvOutput(bunAsyncChild, name),",
+				"  bunSpawnSync: fromEnvOutput(bunSyncChild, name),",
+				"  childProcess: fromEnvOutput(nodeChild, name),",
+				"}]))));",
+			].join("\n");
+			const seen = await probe<Record<string, Record<string, string | null>>>(preloadedEval(script), {
+				env: { ...process.env, ...blank, ...kept },
+			});
+			const everywhere = (value: string | null) => ({
+				processEnv: value,
+				bunEnv: value,
+				native: value,
+				bunSpawn: value,
+				bunSpawnSync: value,
+				childProcess: value,
+			});
+			expect(seen).toEqual({
+				...Object.fromEntries(Object.keys(blank).map(name => [name, everywhere(null)])),
+				...Object.fromEntries(Object.entries(kept).map(([name, value]) => [name, everywhere(value)])),
+			});
+		},
+	);
+
+	it.skipIf(process.platform === "win32")(
 		"reads no git or jj configuration of the home, so a commit names its own author and is not signed",
 		async () => {
 			const home = fs.mkdtempSync(path.join(os.tmpdir(), "omp-test-home-tools-"));

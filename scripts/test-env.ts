@@ -348,7 +348,7 @@ export function windowsLauncher(file: string, args: readonly string[] = []): str
 export function createTestChildEnv(base: Record<string, string | undefined>): Record<string, string | undefined> {
 	const env: Record<string, string | undefined> = {};
 	for (const [name, value] of Object.entries(base)) {
-		if (!isMachineEnvName(name)) env[name] = value;
+		if (!isMachineEnvName(name) && !namesNoServer(name, value)) env[name] = value;
 	}
 	const name = pathKey(env);
 	return {
@@ -357,6 +357,29 @@ export function createTestChildEnv(base: Record<string, string | undefined>): Re
 		...createTestEnv(),
 		PI_TEST_RUNTIME: "1",
 	};
+}
+
+/**
+ * Whether `name` names a server for a test and `value` names none: a variable whose name starts
+ * with `OMP_TEST_` and ends in `_URL` or `_DSN` (`OMP_TEST_SQL_POSTGRES_URL`,
+ * `OMP_TEST_SQL_MYSQL_URL`, `OMP_TEST_REDIS_URL`, `OMP_TEST_POSTGRES_DSN` and the rest, in any
+ * case between), set to nothing or to blanks.
+ *
+ * Most tests ask whether their server was named by asking whether the variable is falsy
+ * (`skipIf(!url)`): there an empty value skips, but a value of blanks (`"  "`) does not. Some ask
+ * only whether it is defined (`url !== undefined`), and there an empty value runs the cases too.
+ * So a run that set one of these blank ran cases that must have skipped, and each failed where
+ * it would have reached its server, or reached whichever server the client's own default names
+ * (Bun's SQL given a blank DSN tries its own default PostgreSQL). Leaving the variable out of
+ * {@link createTestChildEnv}, which the preload builds the test process's environment from
+ * before any test file loads, makes a blank value mean "no server" in every file at once,
+ * including the ones that read `process.env` themselves, and makes a `??` default read it as
+ * unset as well. A value that is not blank, however malformed, is the test's to judge, and
+ * passes on as it is.
+ */
+function namesNoServer(name: string, value: string | undefined): boolean {
+	if (!/^OMP_TEST_\w*_(?:URL|DSN)$/.test(name)) return false;
+	return value === undefined || value.trim() === "";
 }
 
 /** The tools a production child runs from PATH: those a test process runs, node and Python. */
