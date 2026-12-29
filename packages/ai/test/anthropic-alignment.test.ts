@@ -938,6 +938,26 @@ describe("Anthropic request fingerprint alignment", () => {
 		});
 	});
 
+	it("sends a side request with its parent's session id in the header and metadata", async () => {
+		const options = {
+			apiKey: "sk-ant-oat-test",
+			isOAuth: true,
+			sessionId: `${SESSION_ID}:side:1`,
+			parentSessionId: SESSION_ID,
+		};
+		const { defaultHeaders } = clientOptions({ model: ANTHROPIC_MODEL, ...options });
+		expect(Object.keys(defaultHeaders).slice(0, 5)).toEqual([
+			"Accept",
+			"Content-Type",
+			"User-Agent",
+			"X-Claude-Code-Session-Id",
+			"X-Stainless-Arch",
+		]);
+		const sent = await send(ANTHROPIC_MODEL, ctx(), options);
+		expect(sent.headers.get("X-Claude-Code-Session-Id")).toBe(SESSION_ID);
+		expect(parseUserId(sent.body.metadata?.user_id).session_id).toBe(SESSION_ID);
+	});
+
 	it.each([
 		[
 			"escapes client tool names for unambiguous round-trips",

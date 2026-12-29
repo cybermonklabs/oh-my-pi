@@ -3272,7 +3272,7 @@ export function buildAnthropicClientOptions(args: AnthropicClientOptionsArgs): A
 			: cacheStrippedHeaders,
 		isCloudflareAiGateway: model.provider === "cloudflare-ai-gateway",
 		allowAnthropicHeaderOverrides: compat.allowAnthropicHeaderOverrides,
-		claudeCodeSessionId: sessionId,
+		claudeCodeSessionId: parentSessionId ?? sessionId,
 		claudeCodeBetas: oauthToken
 			? buildClaudeCodeBetas({
 					agentRequest: hasTools || thinkingEnabled,
@@ -4091,7 +4091,7 @@ function buildParams(
 			isOAuthToken ? servingAccountId : undefined,
 		),
 		isOAuthToken,
-		options?.sessionId,
+		options?.parentSessionId ?? options?.sessionId,
 		readAnthropicMetadataAccountId(options?.metadata) ?? servingAccountId,
 	);
 
