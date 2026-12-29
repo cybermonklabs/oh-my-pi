@@ -38,6 +38,7 @@
 
 ### Added
 
+- `retry.rateLimitReturnHoldMs` keeps a session on its fallback model for a while after a rate limit, longer each time the model refuses again, so a long session no longer writes its whole context to the prompt cache for every request a busy provider accepts; off by default
 - Set `session.captureProviderRequests: true` to keep screened HTTP and Responses WebSocket request bytes for replay, with a capture status on the assistant turn.
 - An extension can set `replaceSystemPromptPrefix` with a `before_agent_start` system prompt override. On prefix-bound Responses models, a changed override starts a fresh chain with the new policy and normal conversation history, without the previous chain's reasoning items.
 - Set `OMP_SESSION_STORAGE=module` and `OMP_SESSION_STORAGE_MODULE` to load a custom session storage provider from an absolute path or `file:` URL. The provider's host carries the running build's lease facilities (`SessionLeaseLostError`, `sessionLeaseId`, `sessionHeaderIdInPrefix`, `postmortem`), its local blob reader (`localBlob`), `storeUnavailable` (an error omp counts as a store outage, code `ERR_SESSION_STORE_UNAVAILABLE`), its `logger`, and `warnUser`, which the running mode shows as a warning (one given before a mode starts waits for it), so an external store can fence writers, reland blobs, ride out an outage and reach the user as the SQL store does.
@@ -132,6 +133,7 @@
 
 ### Fixed
 
+- Handoff compaction now keeps the parent conversation's session header on Anthropic gateways so it can reach the same prompt cache.
 - A subagent whose first transcript write to PostgreSQL session storage fails (the server ending the transaction for idleness, SQLSTATE 25P03, or any other error of the store's database or client) now starts and runs, told that its writes failed, instead of ending with only `PostgresError: terminating connection due to idle-in-transaction timeout`; a transaction the server ended for idleness runs once more on a new connection (INFRA-9126)
 - Fixed `omp launch` exiting with an event-loop error while closing an RPC session that ran subagents on worker threads ([#22629](https://github.com/can1357/oh-my-pi/pull/22629) by [@Dangerboi](https://github.com/Dangerboi)).
 - PostgreSQL-backed sessions keep their ID when a write's lease check times out. The next persistence attempt checks ownership again before saving pending entries or edits.

@@ -42,6 +42,9 @@
  *   passed over for its key alone (the requested model when it is one), whose own key resolution fails the request,
  *   so the retry rule decides as for any request without a key; with none, it sends nothing;
  * - `aborted`: the run's signal fired.
+ * A candidate at its usage reserve serves only when no candidate after it can, and one the host defers (`defers`: a
+ * route in its return hold after a rate limit) only when no other candidate can, a reserve one included. Both serve
+ * before any wait, so deferring a candidate never makes a run wait or stop.
  * A candidate over the effort cap, the requested model included, neither serves nor counts for the wait. Routes
  * compare as strings, `@upstream` included.
  *
@@ -127,6 +130,11 @@ export interface RouteRequest<T extends RouteCandidate> {
 	 * `"reserve"` keeps it for when no candidate after it can serve (a coding plan at its usage reserve).
 	 */
 	admits?(candidate: T, signal: AbortSignal | undefined): boolean | "reserve" | Promise<boolean | "reserve">;
+	/**
+	 * Why `candidate` serves only when no candidate after it can, else undefined. Unlike `admits` it reads nothing, so
+	 * {@link ModelRouter.chooseNow} asks it too.
+	 */
+	defers?(candidate: T): string | undefined;
 	/** `false` reads no key: the answer then only says which candidate is open. */
 	key?: false;
 	/** The provider session keys resolve for, when not the session's own (an advisor's). */
@@ -352,8 +360,10 @@ export class ModelRouter {
 			}
 			return { kind: "model", candidate, apiKey, passedOver };
 		};
-		// Candidates at their usage reserve serve only when no candidate past them can (`admits` answers "reserve").
+		// Candidates at their usage reserve (`admits` answers "reserve") serve only when no candidate past them can, and
+		// those the host defers only when no other can at all.
 		const reserved: T[] = [];
+		const deferred: T[] = [];
 		for (const candidate of request.candidates) {
 			if (signal?.aborted) return ABORTED;
 			if (!this.#eligible(request, candidate)) continue;
@@ -362,6 +372,12 @@ export class ModelRouter {
 			if (signal?.aborted) return ABORTED;
 			if (admitted === false) {
 				passOver(`usage spent for ${formatModelStringWithRouting(candidate.model)}`);
+				continue;
+			}
+			const deferral = request.defers?.(candidate);
+			if (deferral !== undefined) {
+				passOver(deferral);
+				deferred.push(candidate);
 				continue;
 			}
 			if (admitted === "reserve") {
@@ -376,23 +392,34 @@ export class ModelRouter {
 			const answer = await serve(candidate);
 			if (answer) return answer;
 		}
+		for (const candidate of deferred) {
+			const answer = await serve(candidate);
+			// The first reason may be this candidate's own deferral, which is not why it serves.
+			if (answer) return answer.kind === "model" ? { ...answer, passedOver: undefined } : answer;
+		}
 		return this.#waitOrBlock(soonest, keyless);
 	}
 
 	/**
 	 * {@link choose} without a key read or the host's own test, answered at once: the first eligible
-	 * candidate that is not cooling, else the wait or block for the soonest cooldown. The session reads
-	 * it when its requested model changes between runs, so it shows the route its next run will most
-	 * likely serve on; that run's hook makes the full choice.
+	 * candidate that is neither cooling nor deferred, else the first deferred one, else the wait or block for
+	 * the soonest cooldown. The session reads it when its requested model changes between runs, so it shows the
+	 * route its next run will most likely serve on; that run's hook makes the full choice.
 	 */
 	chooseNow<T extends RouteCandidate>(request: Omit<RouteRequest<T>, "admits" | "key" | "signal">): RouteAnswer<T> {
 		let soonest: CoolingRoute | undefined;
+		let deferred: T | undefined;
 		for (const candidate of request.candidates) {
 			if (!this.#eligible(request, candidate)) continue;
 			const found = this.cooldownOf(candidate);
-			if (!found) return { kind: "model", candidate, apiKey: undefined };
+			if (!found) {
+				if (request.defers?.(candidate) === undefined) return { kind: "model", candidate, apiKey: undefined };
+				deferred ??= candidate;
+				continue;
+			}
 			if (!soonest || found.untilMs < soonest.untilMs) soonest = found;
 		}
+		if (deferred) return { kind: "model", candidate: deferred, apiKey: undefined };
 		return this.#waitOrBlock(soonest);
 	}
 
