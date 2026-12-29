@@ -296,14 +296,16 @@ async function writeCompiledLauncher(file: string): Promise<string> {
 }
 
 /** `/proc/<pid>/status` says that the process runs as another user, until disposed. */
-function runsAsAnotherUser(pid: number) {
+function runsAsAnotherUser(pid: number, which: "real" | "effective" | "both" = "both") {
 	const statusPath = `/proc/${pid}/status`;
 	const realReadFile = fs.readFile;
 	const readFile = vi.spyOn(fs, "readFile").mockImplementation((async (file: PathLike, options?: unknown) => {
 		const text = await realReadFile(file, options as never);
 		if (file !== statusPath) return text;
-		const uid = process.getuid!() + 1;
-		return String(text).replace(/^Uid:.*$/m, `Uid:\t${uid}\t${uid}\t${uid}\t${uid}`);
+		const mine = process.getuid!();
+		const real = which === "effective" ? mine : mine + 1;
+		const effective = which === "real" ? mine : mine + 1;
+		return String(text).replace(/^Uid:.*$/m, `Uid:\t${real}\t${effective}\t${effective}\t${effective}`);
 	}) as typeof fs.readFile);
 	return {
 		/** Fails unless the status was read. */
@@ -1049,12 +1051,15 @@ describe.skipIf(process.platform !== "linux")("a browser that holds the requeste
 		expect(lstat).toHaveBeenCalledWith(lockPath);
 	});
 
-	test("is not adopted through its profile lock when it runs as another user", async () => {
-		await using holder = await spawnProfileHolder();
-		using status = runsAsAnotherUser(holder.pid);
-		expect(await findReusableCdp(holder.launcher, { appArgs: holder.appArgs })).toBeNull();
-		status.expectRead();
-	});
+	test.each(["both", "real", "effective"] as const)(
+		"is not adopted through its profile lock when it runs as another user (%s)",
+		async which => {
+			await using holder = await spawnProfileHolder();
+			using status = runsAsAnotherUser(holder.pid, which);
+			expect(await findReusableCdp(holder.launcher, { appArgs: holder.appArgs })).toBeNull();
+			status.expectRead();
+		},
+	);
 
 	test("is known by the executable it runs, not by its argv[0]", async () => {
 		// Any program can claim to be chromium in argv[0]; /proc/<pid>/exe names what it runs.
