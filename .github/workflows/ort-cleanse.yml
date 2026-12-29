@@ -1,0 +1,93 @@
+name: omp repairs tester, cleanse
+
+# Scratch branch infra-8609/omp-repairs-tester only (INFRA-8609, tester OmpRepairsTester). 68c742e6487e ("read a
+# repository's files from the subdirectory cleanse starts in") against its parent 61f9906b8466 and the published
+# release v18.18.6-sami.20261226-171551 (edb9d6efb0a4): real `omp cleanse --all` started in subdirectories. Gates
+# nothing.
+on:
+  push:
+    branches: [infra-8609/omp-repairs-tester]
+    paths:
+      - .github/workflows/ort-cleanse.yml
+      - .github/ort/cl.sh
+
+permissions:
+  contents: read
+  actions: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  GH_TOKEN: ${{ github.token }}
+  RUNS: ${{ github.workspace }}/runs
+  TOOLS: ${{ github.workspace }}/tools
+  TEMPLATES: ${{ github.workspace }}/templates
+  CARGO_HOME: /home/runner/.cargo
+  RUSTUP_HOME: /home/runner/.rustup
+
+jobs:
+  cleanse:
+    name: cleanse on ${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        name: [commit, parent, published]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: tool
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: matrix.name != 'published'
+        with:
+          path: tree
+          ref: ${{ matrix.name == 'commit' && '68c742e6487ee9d7cc39dbeeeb62131ab7f2adea' || '61f9906b8466b0a2b4f2a157df8269f9b1e753a5' }}
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: matrix.name != 'published'
+        with:
+          name: sc-natives
+          run-id: "52408205399"
+          github-token: ${{ github.token }}
+          path: ${{ github.workspace }}/tree/packages/natives/native
+      - name: bun, omp and the checkers
+        run: |
+          if [ "${{ matrix.name }}" = published ]; then
+            bash tool/.github/ort/setup.sh
+            mkdir -p "$RUNNER_TEMP/pub"
+            gh release download v18.18.6-sami.20261226-171551 --repo cybermonklabs/oh-my-pi --pattern '*linux-x64.tar.gz' --output - | tar -xz -C "$RUNNER_TEMP/pub"
+            exe=$(find "$RUNNER_TEMP/pub" -type f -name omp -perm -u+x | head -n 1)
+            [ -n "$exe" ] || { find "$RUNNER_TEMP/pub" -maxdepth 3 | head -n 40; exit 1; }
+            "$exe" --version
+            echo "OMP_CMD=$exe" >> "$GITHUB_ENV"
+          else
+            bash tool/.github/ort/setup.sh "$GITHUB_WORKSPACE/tree"
+            echo "OMP_CMD=$HOME/.bun/bin/bun $GITHUB_WORKSPACE/tree/packages/coding-agent/src/cli.ts" >> "$GITHUB_ENV"
+          fi
+          sudo ln -sf "$HOME/.bun/bin/bun" /usr/local/bin/bun
+          pipx install ruff==0.8.6
+          mkdir -p "$TOOLS" "$RUNS"
+          ln -sf "$(command -v ruff)" "$TOOLS/ruff"
+          ln -sf "$(command -v node)" "$TOOLS/node"
+          "$CARGO_HOME/bin/cargo" clippy --version || "$CARGO_HOME/bin/rustup" component add clippy
+          "$CARGO_HOME/bin/cargo" clippy --version
+          ls -l "$TOOLS"
+          bash tool/.github/ort/cl.sh --templates
+      - name: cleanse runs
+        run: |
+          # OMP_CMD holds a path and, for a source tree, the script after bun; split on spaces on purpose.
+          # shellcheck disable=SC2086
+          bash tool/.github/ort/cl.sh ${{ matrix.name }} $OMP_CMD 2>&1 | tee "$RUNS/cl-${{ matrix.name }}.log"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ always() }}
+        with:
+          name: ort-cl-${{ matrix.name }}
+          path: |
+            ${{ github.workspace }}/runs/
+            !${{ github.workspace }}/runs/**/target/**
+            !${{ github.workspace }}/runs/**/node_modules/**
+          retention-days: 14
