@@ -13,18 +13,18 @@
 
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
 import type { ChildProcess } from "node:child_process";
-import { execSync, spawn } from "node:child_process";
 import { isContextOverflow as originalIsContextOverflow } from "@oh-my-pi/pi-ai/error";
 import { complete } from "@oh-my-pi/pi-ai/stream";
 import type { AssistantMessage, Context, Model, Usage } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
-import { $which } from "@oh-my-pi/pi-utils";
 
 function isContextOverflow(message: AssistantMessage, contextWindow: number | null): boolean {
 	return originalIsContextOverflow(message, contextWindow ?? 0);
 }
 
+import { maskKeys } from "./helpers/key-mask";
+import { ollamaLegsEnabled, startOllama } from "./helpers/local-ollama";
 import { e2eApiKey, resolveApiKey } from "./oauth";
 
 // Resolve OAuth tokens at module level (async, runs before tests)
@@ -93,7 +93,7 @@ function logResult(result: OverflowResult) {
 	console.log(`\n${result.provider} / ${result.model}:`);
 	console.log(`  contextWindow: ${result.contextWindow}`);
 	console.log(`  stopReason: ${result.stopReason}`);
-	console.log(`  errorMessage: ${result.errorMessage}`);
+	console.log(`  errorMessage: ${maskKeys(String(result.errorMessage))}`);
 	console.log(`  usage: ${JSON.stringify(result.usage)}`);
 	console.log(`  hasUsageData: ${result.hasUsageData}`);
 }
@@ -590,49 +590,13 @@ describe("Context overflow error handling", () => {
 	// Ollama (local)
 	// =============================================================================
 
-	// Ollama tests require PI_TEST_LOCAL_LLM=1 and ollama installed
-	const ollamaInstalled = !!Bun.env.PI_TEST_LOCAL_LLM && !!$which("ollama");
-
-	describe.skipIf(!ollamaInstalled)("Ollama (local)", () => {
+	// Ollama tests require PI_TEST_LOCAL_LLM=1, no PI_TEST_NO_LOCAL_LLM, and ollama installed (./helpers/local-ollama.ts)
+	describe.skipIf(!ollamaLegsEnabled())("Ollama (local)", () => {
 		let ollamaProcess: ChildProcess | null = null;
 		let model: Model<"openai-completions"> | undefined;
 
 		beforeAll(async () => {
-			if (!ollamaInstalled) return;
-			// Check if model is available, if not pull it
-			try {
-				execSync("ollama list | grep -q 'gpt-oss:20b'", { stdio: "ignore" });
-			} catch {
-				console.log("Pulling gpt-oss:20b model for Ollama overflow tests...");
-				try {
-					execSync("ollama pull gpt-oss:20b", { stdio: "inherit" });
-				} catch {
-					console.warn("Failed to pull gpt-oss:20b model, tests will be skipped");
-					return;
-				}
-			}
-
-			// Start ollama server
-			ollamaProcess = spawn("ollama", ["serve"], {
-				stdio: "ignore",
-			});
-
-			// Wait for server to be ready
-			await new Promise<void>(resolve => {
-				const checkServer = async () => {
-					try {
-						const response = await fetch("http://localhost:11434/api/tags");
-						if (response.ok) {
-							resolve();
-						} else {
-							setTimeout(checkServer, 500);
-						}
-					} catch {
-						setTimeout(checkServer, 500);
-					}
-				};
-				setTimeout(checkServer, 1000);
-			});
+			ollamaProcess = await startOllama("gpt-oss:20b", 50_000);
 
 			model = buildModel({
 				id: "gpt-oss:20b",
@@ -656,7 +620,7 @@ describe("Context overflow error handling", () => {
 		});
 
 		it("gpt-oss:20b - should detect overflow via isContextOverflow (ollama silently truncates)", async () => {
-			if (!model) return;
+			if (!model) throw new Error("the Ollama setup built no model");
 			const result = await testContextOverflow(model, "ollama");
 			logResult(result);
 
