@@ -7,7 +7,7 @@
  * flush or close. A drain with no path reports the first failure of any path. Also which queued writes a drain of one
  * path and a session manager's close wait for.
  */
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, vi } from "bun:test";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import {
 	IndexedSessionStorage,
@@ -16,6 +16,7 @@ import {
 	type SessionStorageIndexEntry,
 } from "@oh-my-pi/pi-coding-agent/session/indexed-session-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { logger } from "@oh-my-pi/pi-utils";
 import { nextTurn, until } from "../helpers/refusing-session-stores";
 
 /**
@@ -535,9 +536,10 @@ describe("SessionManager.close and the sessions its manager had", () => {
 		});
 	}
 
-	it("drains the whole of a store without drainSessions, and leaves out the failure that reports", async () => {
+	it("drains the whole of a store without drainSessions, and logs the failure that reports instead of failing", async () => {
 		// If this regresses, a session on a user's storage module that has no `drainSessions`, and whose drain of a path
-		// waits for that path alone, closes while its subagent's line is on the wire, or fails for another session's line.
+		// waits for that path alone, closes while its subagent's line is on the wire, or fails for another session's line,
+		// or drops the only report that this line was refused.
 		const { backend, storage } = await indexedStore();
 		Object.defineProperty(storage, "drainSessions", { value: undefined });
 		const manager = SessionManager.create("/cwd", "/sessions/main", storage);
@@ -552,14 +554,22 @@ describe("SessionManager.close and the sessions its manager had", () => {
 		// A write lands, so the failure counts against its own path alone.
 		await storage.writeTextAtomic(other, "other\n");
 		await worker.queue();
-		const { done, returned } = closing(manager);
+		const warn = vi.spyOn(logger, "warn");
 		try {
-			expect(await returned()).toBe(false);
+			const { done, returned } = closing(manager);
+			try {
+				expect(await returned()).toBe(false);
+			} finally {
+				worker.release();
+				await done;
+			}
+			expect(worker.stored()).toBe(true);
+			expect(warn.mock.calls.map(([, context]) => context?.error)).toEqual([
+				`the store refused a write to ${other}`,
+			]);
 		} finally {
-			worker.release();
-			await done;
+			warn.mockRestore();
 		}
-		expect(worker.stored()).toBe(true);
 	});
 
 	it("returns while sessions it never had have writes on the wire", async () => {
