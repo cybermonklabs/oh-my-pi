@@ -198,7 +198,9 @@ export class BashRunner {
 
 	/**
 	 * Flushes deferred bash results without changing their captured ownership. A `stop` that answers true before an
-	 * append ends the flush there: the results not yet appended stay queued, ahead of any queued since.
+	 * append ends the flush there: the results not yet appended stay queued, ahead of any queued since. An append
+	 * that throws keeps the results after it queued the same way, so one failed write never drops a later result;
+	 * each result is appended once, to the branch it ran on, or stays queued for the next flush.
 	 */
 	async flushPending(stop?: () => boolean): Promise<void> {
 		if (this.#pendingMessages.length === 0) return;
@@ -210,7 +212,12 @@ export class BashRunner {
 				return;
 			}
 			const { target, message } = pending[index];
-			await this.#appendOwnedMessage(target, message);
+			try {
+				await this.#appendOwnedMessage(target, message);
+			} catch (error) {
+				this.#pendingMessages = [...pending.slice(index + 1), ...this.#pendingMessages];
+				throw error;
+			}
 		}
 	}
 

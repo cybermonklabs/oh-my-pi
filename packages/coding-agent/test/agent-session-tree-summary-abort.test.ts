@@ -12,6 +12,7 @@ import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
 import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
+import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { BashRunner } from "@oh-my-pi/pi-coding-agent/session/bash-runner";
@@ -867,7 +868,62 @@ describe("an abort before the navigation's own reads and writes", () => {
 });
 
 /** What a real extension's `session_before_tree` handler returns, and which of its getters runs. */
-type RealHookKind = "cancel getter" | "details getter" | "throwing details getter" | "summary getter after an abort";
+type RealHookKind =
+	| "cancel getter"
+	| "cancel getter after an abort"
+	| "details getter"
+	| "throwing details getter"
+	| "summary getter after an abort";
+
+/** A session built on a real `ExtensionRunner` that holds one extension. */
+interface RealRunnerSession {
+	session: AgentSession;
+	sessionManager: SessionManager;
+	extensionRunner: ExtensionRunner;
+}
+
+/**
+ * Builds a session on a real `ExtensionRunner` with one extension, which `register` sets up (`current` answers the
+ * session once it is built), and passes it to `run`; the session is disposed afterwards.
+ */
+async function withRealExtension<R>(
+	register: (pi: ExtensionAPI, current: () => AgentSession | undefined) => void,
+	run: (fixture: RealRunnerSession) => Promise<R>,
+): Promise<R> {
+	using dir = TempDir.createSync("@omp-tree-abort-real-hook-");
+	const cwd = dir.path();
+	const authStorage = await AuthStorage.create(path.join(cwd, "auth.db"));
+	const modelRegistry = new ModelRegistry(authStorage, path.join(cwd, "models.yml"));
+	const sessionManager = SessionManager.inMemory(cwd);
+	const runtime = new ExtensionRuntime();
+	let session: AgentSession | undefined;
+	const extension = await loadExtensionFromFactory(
+		pi => register(pi, () => session),
+		cwd,
+		new EventBus(),
+		runtime,
+		"tree-abort-hook",
+	);
+	const extensionRunner = new ExtensionRunner([extension], runtime, cwd, sessionManager, modelRegistry);
+	const model = getBundledModel("anthropic", "claude-sonnet-4-5")!;
+	const agent = new Agent({
+		getApiKey: () => "fixture-key",
+		initialState: { model, systemPrompt: ["Test"], tools: [] },
+	});
+	try {
+		session = new AgentSession({
+			agent,
+			sessionManager,
+			settings: Settings.isolated(),
+			modelRegistry,
+			extensionRunner,
+		});
+		return await run({ session, sessionManager, extensionRunner });
+	} finally {
+		await session?.dispose();
+		authStorage.close();
+	}
+}
 
 /**
  * The hook rows above use a stand-in runner. These load a real extension into the real `ExtensionRunner`, which
@@ -876,20 +932,13 @@ type RealHookKind = "cancel getter" | "details getter" | "throwing details gette
  */
 describe("an abort in a real extension runner's hook", () => {
 	async function runHook(kind: RealHookKind, abort: boolean) {
-		using dir = TempDir.createSync("@omp-tree-abort-real-hook-");
-		const cwd = dir.path();
-		const authStorage = await AuthStorage.create(path.join(cwd, "auth.db"));
-		const modelRegistry = new ModelRegistry(authStorage, path.join(cwd, "models.yml"));
-		const sessionManager = SessionManager.inMemory(cwd);
-		const runtime = new ExtensionRuntime();
-		let session: AgentSession | undefined;
 		let reads = 0;
-		const extension = await loadExtensionFromFactory(
-			pi => {
+		return withRealExtension(
+			(pi, current) => {
 				pi.on("session_before_tree", () => {
 					// The handler lands the abort before it returns: the result's summary getter must not run.
 					if (kind === "summary getter after an abort") {
-						if (abort) session?.abortBranchSummary();
+						if (abort) current()?.abortBranchSummary();
 						return {
 							get summary(): never {
 								reads++;
@@ -897,11 +946,13 @@ describe("an abort in a real extension runner's hook", () => {
 							},
 						};
 					}
-					if (kind === "cancel getter") {
+					if (kind === "cancel getter" || kind === "cancel getter after an abort") {
+						// The handler lands the abort before it returns: the runner must not read the result's cancel.
+						if (kind === "cancel getter after an abort" && abort) current()?.abortBranchSummary();
 						return {
 							get cancel(): boolean {
 								reads++;
-								if (abort) session?.abortBranchSummary();
+								if (abort) current()?.abortBranchSummary();
 								throw new Error("the extension's result getter failed");
 							},
 						};
@@ -911,7 +962,7 @@ describe("an abort in a real extension runner's hook", () => {
 							summary: "extension summary",
 							get details() {
 								reads++;
-								if (abort) session?.abortBranchSummary();
+								if (abort) current()?.abortBranchSummary();
 								if (kind === "throwing details getter") throw new Error("the details getter failed");
 								return { from: "extension" };
 							},
@@ -919,47 +970,98 @@ describe("an abort in a real extension runner's hook", () => {
 					};
 				});
 			},
-			cwd,
-			new EventBus(),
-			runtime,
-			"tree-abort-hook",
+			async ({ session, sessionManager }) => {
+				const target = sessionManager.appendMessage(userMsg("first"));
+				sessionManager.appendMessage(assistantMsg("first reply"));
+				sessionManager.appendMessage(userMsg("second"));
+				const before = { leaf: sessionManager.getLeafId(), entries: sessionManager.getEntries().length };
+				const result = await session
+					.navigateTree(target, { summarize: true })
+					.catch((error: Error) => ({ threw: error.message }));
+				if (kind.endsWith("after an abort") && abort) {
+					expect(reads, `the ${kind} ran after the abort`).toBe(0);
+				} else {
+					expect(reads, "UNKNOWN: the getter was never read").toBe(1);
+				}
+				return {
+					result,
+					unchanged:
+						sessionManager.getLeafId() === before.leaf && sessionManager.getEntries().length === before.entries,
+				};
+			},
 		);
-		const extensionRunner = new ExtensionRunner([extension], runtime, cwd, sessionManager, modelRegistry);
-		const model = getBundledModel("anthropic", "claude-sonnet-4-5")!;
-		const agent = new Agent({
-			getApiKey: () => "fixture-key",
-			initialState: { model, systemPrompt: ["Test"], tools: [] },
-		});
-		try {
-			session = new AgentSession({
-				agent,
-				sessionManager,
-				settings: Settings.isolated(),
-				modelRegistry,
-				extensionRunner,
-			});
-			const target = sessionManager.appendMessage(userMsg("first"));
-			sessionManager.appendMessage(assistantMsg("first reply"));
-			sessionManager.appendMessage(userMsg("second"));
-			const before = { leaf: sessionManager.getLeafId(), entries: sessionManager.getEntries().length };
-			const result = await session
-				.navigateTree(target, { summarize: true })
-				.catch((error: Error) => ({ threw: error.message }));
-			if (kind === "summary getter after an abort" && abort) {
-				expect(reads, "the summary getter ran after the abort").toBe(0);
-			} else {
-				expect(reads, "UNKNOWN: the getter was never read").toBe(1);
-			}
-			return {
-				result,
-				unchanged:
-					sessionManager.getLeafId() === before.leaf && sessionManager.getEntries().length === before.entries,
-			};
-		} finally {
-			await session?.dispose();
-			authStorage.close();
-		}
 	}
+
+	/**
+	 * The extension still handles an earlier event (`session_tree`, held) when the navigation emits its hook, so the
+	 * runner waits for that delivery before it calls the extension's `session_before_tree` handler, which cancels.
+	 * With `abort`, the abort lands during that wait.
+	 */
+	async function hookBehindAnEarlierEvent(abort: boolean) {
+		const earlierHeld = Promise.withResolvers<void>();
+		const releaseEarlier = Promise.withResolvers<void>();
+		let hookCalls = 0;
+		return withRealExtension(
+			pi => {
+				pi.on("session_tree", async () => {
+					earlierHeld.resolve();
+					await releaseEarlier.promise;
+				});
+				pi.on("session_before_tree", () => {
+					hookCalls++;
+					return { cancel: true };
+				});
+			},
+			async ({ session, sessionManager, extensionRunner }) => {
+				const target = sessionManager.appendMessage(userMsg("first"));
+				sessionManager.appendMessage(assistantMsg("first reply"));
+				sessionManager.appendMessage(userMsg("second"));
+				const earlier = extensionRunner.emit({ type: "session_tree", newLeafId: null, oldLeafId: null });
+				await earlierHeld.promise;
+				// The navigation asks for handlers right before it emits the hook, with no await between.
+				const hookEmitted = Promise.withResolvers<"emitted">();
+				const hasHandlers = extensionRunner.hasHandlers.bind(extensionRunner);
+				vi.spyOn(extensionRunner, "hasHandlers").mockImplementation(type => {
+					if (type === "session_before_tree") hookEmitted.resolve("emitted");
+					return hasHandlers(type);
+				});
+				const navigation = session
+					.navigateTree(target, { summarize: true })
+					.catch((error: Error) => ({ threw: error.message }));
+				try {
+					expect(
+						await Promise.race([hookEmitted.promise, navigation.then(() => "settled")]),
+						"UNKNOWN: the navigation never emitted its hook",
+					).toBe("emitted");
+					expect(hookCalls, "UNKNOWN: the hook did not wait for the earlier event").toBe(0);
+					if (abort) session.abortBranchSummary();
+				} finally {
+					releaseEarlier.resolve();
+				}
+				const result = await navigation;
+				await earlier;
+				return { result, hookCalls };
+			},
+		);
+	}
+
+	it("control: without an abort, the hook runs once the earlier event is handled", async () => {
+		expect(await hookBehindAnEarlierEvent(false)).toEqual({ result: { cancelled: true }, hookCalls: 1 });
+	});
+
+	it("calls no handler when the abort lands while the hook waits for the extension's earlier event", async () => {
+		expect(await hookBehindAnEarlierEvent(true)).toEqual({
+			result: { cancelled: true, aborted: true },
+			hookCalls: 0,
+		});
+	});
+
+	it("does not read the cancel getter when a real extension lands the abort before it returns", async () => {
+		expect(await runHook("cancel getter after an abort", true)).toEqual({
+			result: { cancelled: true, aborted: true },
+			unchanged: true,
+		});
+	});
 
 	it("control: without an abort, a result getter that throws reaches the caller", async () => {
 		expect(await runHook("cancel getter", false)).toEqual({
@@ -1029,11 +1131,25 @@ describe("an abort that lands inside one step of the navigation", () => {
 		ctx = undefined;
 	});
 
+	/** What happens as the flush appends the first of two queued Bash results (each append writes, then this). */
+	type FirstAppend = "nothing" | "the abort lands" | "the abort lands and the append throws" | "the append throws";
+
+	/** A navigation that flushed two queued Bash results, and each `bashExecution` append it made. */
+	interface FlushedBash {
+		/** The navigation's result, or the error it threw. */
+		result: unknown;
+		aborted: boolean;
+		writes: { command: string; afterAbort: boolean; entry: string }[];
+		session: TestSessionContext["session"];
+		sessionManager: TestSessionContext["sessionManager"];
+		target: string;
+	}
+
 	/**
-	 * Queues two real Bash results (recorded while the session streams) and navigates with a hook summary. With
-	 * `abort`, the abort lands while the first queued result is appended.
+	 * Queues two real Bash results (recorded while the session streams) and navigates with a hook summary; `first`
+	 * says what happens as the first queued result is appended. The navigation's error, if any, is its result.
 	 */
-	async function flushTwoBashResults(abort: boolean) {
+	async function flushTwoBashResults(first: FirstAppend): Promise<FlushedBash> {
 		ctx = await createTestSession({
 			inMemory: true,
 			extensionRunner: {
@@ -1070,23 +1186,31 @@ describe("an abort that lands inside one step of the navigation", () => {
 			const entry = append(message);
 			if (message.role === "bashExecution") {
 				writes.push({ command: message.command, afterAbort: aborted, entry });
-				if (writes.length === 1 && abort) {
+				if (writes.length === 1 && first === "the abort lands") {
 					queueMicrotask(() => {
 						aborted = true;
 						session.abortBranchSummary();
 					});
 				}
+				if (writes.length === 1 && first === "the abort lands and the append throws") {
+					aborted = true;
+					session.abortBranchSummary();
+					throw "the append failed after the abort";
+				}
+				if (writes.length === 1 && first === "the append throws") throw new Error("the append failed");
 			}
 			return entry;
 		});
-		const result = await session.navigateTree(target, { summarize: true });
+		const result = await session
+			.navigateTree(target, { summarize: true })
+			.catch((error: unknown) => ({ threw: error instanceof Error ? error.message : error }));
 		expect(writes[0]?.command, "UNKNOWN: no queued Bash result was appended").toBe("first Bash command");
 		expect(sessionManager.getEntry(writes[0].entry)?.parentId).toBe(oldLeaf);
 		return { result, aborted, writes, session, sessionManager, target };
 	}
 
 	it("control: without an abort, the flush appends both results on the old branch and the summary commits", async () => {
-		const row = await flushTwoBashResults(false);
+		const row = await flushTwoBashResults("nothing");
 		expect(row.writes.map(write => [write.command, write.afterAbort])).toEqual([
 			["first Bash command", false],
 			["second Bash command", false],
@@ -1098,7 +1222,7 @@ describe("an abort that lands inside one step of the navigation", () => {
 	});
 
 	it("starts no second Bash append when the abort lands while the first is appended", async () => {
-		const row = await flushTwoBashResults(true);
+		const row = await flushTwoBashResults("the abort lands");
 		expect(row.aborted, "UNKNOWN: the abort never landed in the flush").toBe(true);
 		expect(row.result).toEqual({ cancelled: true, aborted: true });
 		expect(row.writes.filter(write => write.afterAbort).map(write => write.command)).toEqual([]);
@@ -1109,6 +1233,29 @@ describe("an abort that lands inside one step of the navigation", () => {
 		expect(row.writes.map(write => write.command)).toEqual(["first Bash command", "second Bash command"]);
 		expect(row.sessionManager.getEntry(row.writes[1].entry)?.parentId).toBe(row.writes[0].entry);
 		expect(row.session.hasPendingBashMessages).toBe(false);
+	});
+
+	/** A result whose append threw is not appended again; the one after it is appended once, after it, on its branch. */
+	async function expectNextResultKeptOnce(row: FlushedBash) {
+		expect(row.writes.map(write => write.command)).toEqual(["first Bash command"]);
+		expect(row.session.hasPendingBashMessages).toBe(true);
+		await row.session.flushToDisk();
+		expect(row.writes.map(write => write.command)).toEqual(["first Bash command", "second Bash command"]);
+		expect(row.sessionManager.getEntry(row.writes[1].entry)?.parentId).toBe(row.writes[0].entry);
+		expect(row.session.hasPendingBashMessages).toBe(false);
+	}
+
+	it("keeps the next Bash result queued when the first append throws after the abort", async () => {
+		const row = await flushTwoBashResults("the abort lands and the append throws");
+		expect(row.aborted, "UNKNOWN: the abort never landed in the flush").toBe(true);
+		expect(row.result).toEqual({ cancelled: true, aborted: true });
+		await expectNextResultKeptOnce(row);
+	});
+
+	it("keeps the next Bash result queued when the first append throws with no abort, and shows the error", async () => {
+		const row = await flushTwoBashResults("the append throws");
+		expect(row.result).toEqual({ threw: "the append failed" });
+		await expectNextResultKeptOnce(row);
 	});
 
 	/**
@@ -1271,6 +1418,164 @@ describe("an abort that lands inside one step of the navigation", () => {
 			result: { cancelled: true, aborted: true },
 			reads: ["cancel", "summary", "summary text"],
 			unchanged: true,
+		});
+	});
+});
+
+/**
+ * A Bash result the flush keeps queued (the flush stopped before it, or the append before it threw) belongs to the
+ * branch it ran on: after a branch change the next flush appends it there, once, and the leaf stays where it moved.
+ */
+describe("a queued Bash result after a branch change", () => {
+	let ctx: TestSessionContext | undefined;
+
+	afterEach(async () => {
+		vi.restoreAllMocks();
+		await ctx?.cleanup();
+		ctx = undefined;
+	});
+
+	async function keepSecondThenChangeBranch(how: "the flush stops" | "the first append throws") {
+		ctx = await createTestSession({ inMemory: true });
+		const { session, sessionManager } = ctx;
+		const newLeaf = sessionManager.appendMessage(userMsg("new branch"));
+		const oldLeaf = sessionManager.appendMessage(userMsg("old branch"));
+		const runner = new BashRunner({
+			agent: session.agent,
+			sessionManager,
+			settings: session.settings,
+			extensionRunner: () => undefined,
+			isStreaming: () => true,
+		});
+		for (const command of ["first", "second"]) {
+			runner.recordBashResult(command, {
+				output: command,
+				exitCode: 0,
+				cancelled: false,
+				truncated: false,
+				totalLines: 1,
+				totalBytes: command.length,
+				outputLines: 1,
+				outputBytes: command.length,
+			});
+		}
+		expect(runner.hasPendingMessages, "UNKNOWN: no Bash result was queued").toBe(true);
+		if (how === "the flush stops") {
+			let checks = 0;
+			await runner.flushPending(() => ++checks === 2);
+		} else {
+			const append = sessionManager.appendMessage.bind(sessionManager);
+			let appends = 0;
+			vi.spyOn(sessionManager, "appendMessage").mockImplementation(message => {
+				const entry = append(message);
+				if (message.role === "bashExecution" && ++appends === 1) throw new Error("the append failed");
+				return entry;
+			});
+			await expect(runner.flushPending()).rejects.toThrow("the append failed");
+		}
+		const entries = sessionManager.getEntries();
+		const firstEntry = entries.find(entry => entry.type === "message" && entry.message.role === "bashExecution");
+		expect(firstEntry?.parentId, "UNKNOWN: the first result was not appended").toBe(oldLeaf);
+		const first = firstEntry?.id;
+		const keptBeforeTheChange = runner.hasPendingMessages;
+		runner.withBranchTransition(() => sessionManager.branch(newLeaf));
+		await runner.flushPending();
+		await runner.flushPending();
+		const parentName = (id: string | null) => (id === oldLeaf ? "old branch" : id === first ? "first" : id);
+		return {
+			keptBeforeTheChange,
+			leafStayed: sessionManager.getLeafId() === newLeaf,
+			results: sessionManager
+				.getEntries()
+				.flatMap(entry =>
+					entry.type === "message" && entry.message.role === "bashExecution"
+						? [[entry.message.command, parentName(entry.parentId)]]
+						: [],
+				),
+		};
+	}
+
+	it("appends a result the flush stopped before once, on its own branch", async () => {
+		expect(await keepSecondThenChangeBranch("the flush stops")).toEqual({
+			keptBeforeTheChange: true,
+			leafStayed: true,
+			results: [
+				["first", "old branch"],
+				["second", "first"],
+			],
+		});
+	});
+
+	it("appends the result after an append that threw once, on its own branch", async () => {
+		expect(await keepSecondThenChangeBranch("the first append throws")).toEqual({
+			keptBeforeTheChange: true,
+			leafStayed: true,
+			results: [
+				["first", "old branch"],
+				["second", "first"],
+			],
+		});
+	});
+});
+
+/**
+ * The router serves the candidates at their usage reserve once its loop over the others ends, with no check of the
+ * signal in between. The candidate list here is a generator that lands the abort when the loop asks it for the
+ * candidate after the last ordinary one, so the abort lands in that window without depending on microtask timing.
+ * A key press reaches a running choice only in a new event-loop task, after the reserved key read has started, so
+ * Escape alone does not reach this window; an abort already queued in the process can.
+ */
+describe("an abort before a reserved route's key read", () => {
+	async function chooseWithAReserve(abort: boolean) {
+		const ctx = await createTestSession({ inMemory: true });
+		try {
+			const controller = new AbortController();
+			const { session } = ctx;
+			const router = new ModelRouter({ registry: session.modelRegistry, settings: session.settings });
+			const original = getBundledModel("anthropic", "claude-sonnet-4-5")!;
+			const ordinary = { model: { ...original, id: "ordinary" } };
+			const reserve = { model: { ...original, id: "reserve" } };
+			const keyReads: Array<[string, boolean]> = [];
+			let listEnded = false;
+			vi.spyOn(session.modelRegistry, "getApiKey").mockImplementation(async model => {
+				keyReads.push([model.id, controller.signal.aborted]);
+				return model.id === "reserve" ? "fixture-key" : undefined;
+			});
+			// The reserved candidate comes first and waits; the ordinary one has no key and is passed over. The loop
+			// then asks the list for one more candidate: the list lands the abort there and ends.
+			function* candidates() {
+				yield reserve;
+				yield ordinary;
+				listEnded = true;
+				if (abort) controller.abort();
+			}
+			const answer = await router.choose({
+				candidates: candidates(),
+				signal: controller.signal,
+				admits: candidate => (candidate === reserve ? "reserve" : true),
+			});
+			expect(listEnded, "UNKNOWN: the router did not reach the end of its candidate list").toBe(true);
+			return { answer: answer.kind, keyReads };
+		} finally {
+			vi.restoreAllMocks();
+			await ctx.cleanup();
+		}
+	}
+
+	it("control: without an abort, the router reads the ordinary key, then the reserved one, and serves it", async () => {
+		expect(await chooseWithAReserve(false)).toEqual({
+			answer: "model",
+			keyReads: [
+				["ordinary", false],
+				["reserve", false],
+			],
+		});
+	});
+
+	it("reads no reserved key after an abort that lands as the loop over the ordinary candidates ends", async () => {
+		expect(await chooseWithAReserve(true)).toEqual({
+			answer: "aborted",
+			keyReads: [["ordinary", false]],
 		});
 	});
 });
