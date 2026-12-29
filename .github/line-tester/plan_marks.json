@@ -22,12 +22,26 @@
   ]
  },
  {
-  "name": "5 fork marks: control, one line out of noteUserTurn (the build the probe compares against)",
+  "name": "5 fork marks: control B, no climb above the line of the new entry",
   "edits": [
    [
     "packages/coding-agent/src/session/session-manager.ts",
     "\t\t\tif (known) return;\n",
     "\t\t\treturn;\n"
+   ]
+  ],
+  "file": "test/session-manager/tree-position.test.ts",
+  "expect": [
+   "equals its definition after every step of generated sessions, also indexed out of file order"
+  ]
+ },
+ {
+  "name": "5 fork marks: control A, no note of a user turn at all",
+  "edits": [
+   [
+    "packages/coding-agent/src/session/session-manager.ts",
+    "\t\t\tthis.#noteUserTurn(place);\n",
+    ""
    ]
   ],
   "file": "test/session-manager/tree-position.test.ts",
