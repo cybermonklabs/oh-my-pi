@@ -195,6 +195,8 @@ describe("memory sampler", () => {
 
 	it("reports JSC's extra memory as `external`: Bun's memoryUsage().external is heapStats().extraMemorySize", () => {
 		const keep = Buffer.alloc(8 * 1024 * 1024, 1);
+		// Finish a full collection before the two reads: with one asked for and not waited for, they differed.
+		Bun.gc(true);
 		const usage = process.memoryUsage();
 		const stats = heapStats();
 		expect(usage.external).toBe(stats.extraMemorySize);
