@@ -8,6 +8,7 @@ import {
 	directoryExists,
 	directoryIsMissing,
 	getLogPath,
+	getLogsDir,
 	getProjectDir,
 	localDay,
 	relativePathWithinRoot,
@@ -114,5 +115,15 @@ describe("dated log path", () => {
 		if (proc.exitCode === 2) return; // TZ not honored on this platform
 		if (proc.exitCode !== 0) console.error(proc.stderr.toString());
 		expect(proc.exitCode).toBe(0);
+	});
+
+	// If this regresses, a test process that reads no account id logs to `omp-test-logs-undefined`.
+	it("names a test process's logs directory for the user where getuid gives no account id", () => {
+		spyOn(process, "getuid").mockReturnValue(undefined as unknown as number);
+		expect(path.basename(getLogsDir())).toBe(`omp-test-logs-${os.userInfo().username}`);
+		vi.restoreAllMocks();
+		if (typeof process.getuid === "function") {
+			expect(path.basename(getLogsDir())).toBe(`omp-test-logs-${process.getuid()}`);
+		}
 	});
 });
