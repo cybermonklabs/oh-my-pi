@@ -18,6 +18,7 @@ secrets:
    - **`secrets.yml` files** (see below)
    - Built-in reversible regexes for common credential shapes that appear only in session content or tool results: GitHub, GitLab, OpenAI, and Anthropic tokens, AWS access keys, Google API keys, Slack tokens, npm tokens, Stripe secret and restricted keys and webhook secrets, Hugging Face tokens, SendGrid keys, JWTs, Bearer header tokens, and PEM private key blocks
    - Passwords embedded in connection-URL environment values — any variable holding a `scheme://user:password@host`-style value (for example `DATABASE_URL`) has its password registered regardless of the variable name when it is at least 8 characters long. Both raw and percent-decoded forms are collected when they meet that limit.
+   - The value of an assignment to a variable that the name rule above takes, in text such as `env` output, a `/proc/<pid>/environ` dump or a `.env` file, when no source holds that value: `NAME=value`, `NAME='value'`, `NAME="value"`, ``NAME=`value` ``, and at the start of a line `NAME = value`, with blanks around `=` and an optional `export`. Names ending in `_FILE`, `_PATH`, `_DIR` or `_URL` are left out. A value holds at least 8 characters; one that starts with white space, `$`, `[`, `{`, `(` or `<` is left as it is. Only the value is replaced: the name, the `=`, the blanks and the quotes stay readable.
 
 2. Provider-visible text has matching values replaced with deterministic placeholders such as `$$3P8W5JH1TK2Q$$`, `$$3P8W5JH1TK2Q:L$$`, or `$$GITHUBTOKEN_3P8W5JH1TK2Q:L$$`. This covers user messages, tool results, and the developer messages that carry custom and hook messages: background job results, IRC messages, extension messages and reminders. A system prompt change and a tool declaration sent as a developer message are left as they are, like the static system prompt and tool definitions.
 
@@ -158,6 +159,7 @@ When the setting is on, the agent replaces each value it holds with a marker tha
 1. `[REDACTED:env:<NAME>]`: the value of an environment variable that the name rule above takes, and the password of a connection URL in any variable.
 2. `[REDACTED:file:<NAME>]`: the content of the file that an environment variable ending in `_FILE` names, other than `PI_SESSION_FILE`, and the password of a connection URL on a line of that file. `<NAME>` is the `_FILE` variable.
 3. `[REDACTED:secrets.yml:<label>]`: a `secrets.yml` entry, project or global. That is a replace-mode plain value of any length, an obfuscate-mode plain value of 8 characters or more, and every match of a regex entry. `<label>` is the sanitized `friendlyName`, else `project#<n>` or `global#<n>` for the entry's position in its file.
+4. `[REDACTED:pattern:env-assignment]`: the value of an assignment to a variable that the name rule takes, in the forms the obfuscator takes (see [How it works](#how-it-works)), and a credential of a built-in shape assigned to any variable, when no source holds the value. This built-in rule holds no value, and the mask does not list it among its sources.
 
 When two sources hold the same value, an environment variable or a `_FILE` file names it before a `secrets.yml` entry, and the project `secrets.yml` names it before the global one. Among environment variables and `_FILE` files, the one the agent read first names it; at the first write, the agent reads the environment before the files. When a name or a `friendlyName` contains a held value, or a regex entry matches it, the marker uses the index form instead (`#<n>`, `project#<n>`, `global#<n>`). The agent never cuts a marker: a held value that overlaps one replaces it whole. Masking a stored text again gives the same text.
 
@@ -206,7 +208,8 @@ Masking finds a value where it appears exactly as the agent holds it. It also fi
 
 - a value that an agent transforms in any other way: encoded (for example in base64), cut into parts, or with characters added
 - a value shorter than 8 characters, except a replace-mode plain `secrets.yml` value and a match of a `secrets.yml` regex entry
-- a value in no source, for example a variable set only in a child shell
+- a value in no source, for example a variable set only in a child shell, except in an assignment that rule 4 above takes
+- in an unquoted assignment, a value that holds a blank or a quote: only the part before it counts; and an assignment with blanks around `=` that does not start its line
 - a value that appears or rotates between two checks: it is stored raw until the next check, at most a minute later, and the lines appended before then stay raw until a full rewrite of the session
 - a credential in a git configuration value set through the environment (`GIT_CONFIG_VALUE_<n>`)
 - the content of a `_FILE` file that is not a regular file, that the agent cannot read, that is larger than 1 MiB, or whose trimmed content is shorter than 8 characters

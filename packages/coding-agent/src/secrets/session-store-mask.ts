@@ -9,8 +9,10 @@ import {
 	type Env,
 	isSecretFileEnvName,
 	MIN_ENV_VALUE_LENGTH,
+	SECRET_ENV_ASSIGNMENT_SOURCE,
 } from "./env-secrets";
 import type { SecretEntry } from "./obfuscator";
+import { assignedCredentialSources } from "./patterns";
 import { MIN_OBFUSCATE_SECRET_LEN, sanitizeSecretFriendlyName } from "./placeholder";
 import { compileSecretRegex } from "./regex";
 import {
@@ -25,7 +27,11 @@ import {
 import { buildSessionStoreMatcher, MARKER_PREFIX, type SessionStoreMatcher } from "./session-store-matcher";
 import { cfgSecretsMaskSessionStore } from "./settings";
 
-export type SessionStoreMaskSourceKind = "env" | "file" | "secrets.yml";
+/**
+ * `env`, a `_FILE` file and `secrets.yml` are where held values come from; `pattern` is a built-in
+ * rule, such as the value of an assignment to a secret-named variable, which holds no value.
+ */
+export type SessionStoreMaskSourceKind = "env" | "file" | "secrets.yml" | "pattern";
 
 /** Where masked values come from: the kind and the label the marker shows, never a value. */
 export interface SessionStoreMaskSource {
@@ -224,6 +230,22 @@ function exposesSecret(
 }
 
 /**
+ * The set of the built-in rules, every one under one source whose marker names the rule: the
+ * value of an assignment to a secret-named variable ({@link SECRET_ENV_ASSIGNMENT_SOURCE}) and each
+ * credential shape assigned to any variable ({@link assignedCredentialSources}). The rules hold no
+ * value, so they are the same for every masker and every cwd.
+ */
+function builtinRules(): HeldSet {
+	const held = new HeldSet();
+	const rule = held.addSource({ kind: "pattern", name: "env-assignment", fallback: "env-assignment" });
+	held.holdRegex(new RegExp(SECRET_ENV_ASSIGNMENT_SOURCE, "g"), () => rule);
+	for (const { source, flags } of assignedCredentialSources()) {
+		held.holdRegex(new RegExp(source, `${flags}g`), () => rule);
+	}
+	return held;
+}
+
+/**
  * Holds every secret value Oh My Pi knows — secret-named environment variables,
  * the files `_FILE` variables name, and the project and global secrets.yml — and
  * hands out {@link SessionStoreMask} snapshots of them for each cwd: its own for a
@@ -241,6 +263,12 @@ export class SessionStoreMasker {
 	#handedOut = false;
 	/** What the environment and the `_FILE` files hold. */
 	readonly #named = new HeldSet();
+	/**
+	 * The built-in rules: the value of an assignment `NAME=value` to a secret-named variable, and a
+	 * credential-shaped value assigned to any variable, in text such as a printed environment, whether
+	 * or not this process's environment holds the value.
+	 */
+	readonly #builtin = builtinRules();
 	/** What the global secrets.yml holds. */
 	readonly #global = new HeldSet();
 	/** Each cwd's project secrets.yml, by resolved cwd. */
@@ -300,14 +328,14 @@ export class SessionStoreMasker {
 		if (held.additions === 0) {
 			const additions = this.#named.additions + this.#global.additions;
 			if (this.#shared === undefined || this.#sharedAdditions !== additions) {
-				this.#shared = this.#build([this.#named, this.#global], stage);
+				this.#shared = this.#build([this.#named, this.#global, this.#builtin], stage);
 				this.#sharedAdditions = additions;
 			}
 			mask = this.#shared;
 		} else {
 			const additions = this.#named.additions + held.additions + this.#global.additions;
 			if (project.mask === undefined || project.additions !== additions) {
-				project.mask = this.#build([this.#named, held, this.#global], stage);
+				project.mask = this.#build([this.#named, held, this.#global, this.#builtin], stage);
 				project.additions = additions;
 			}
 			mask = project.mask;
@@ -515,6 +543,8 @@ export class SessionStoreMasker {
 				// Labels are computed over every secret the snapshot holds, so a value added later still never shows in a marker.
 				const name = exposesSecret(source.name, values, regexes) ? source.fallback : source.name;
 				markers.set(source, `${MARKER_PREFIX}${source.kind}:${name}]`);
+				// A built-in rule holds no value and comes from no source of the user's: it is not listed.
+				if (source.kind === "pattern") continue;
 				const id = `${source.kind}:${name}`;
 				if (listed.has(id)) continue;
 				listed.add(id);

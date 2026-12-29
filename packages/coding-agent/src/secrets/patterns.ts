@@ -1,4 +1,5 @@
 import { SENSITIVE_TOKEN_RE } from "@oh-my-pi/pi-ai/providers/transform-messages";
+import { assignmentStartSource, SECRET_ENV_ASSIGNMENT_SOURCE, SECRET_ENV_ASSIGNMENT_WORDS } from "./env-secrets";
 
 export interface CredentialPattern {
 	/** Model-visible friendly label for reversible placeholders. */
@@ -94,3 +95,41 @@ export const CREDENTIAL_PATTERNS: readonly CredentialPattern[] = [
 	},
 	{ name: "PrivateKey", source: PEM_PRIVATE_KEY_SOURCE, literalPrefixes: ["-----BEGIN "] },
 ];
+
+/**
+ * The value of an assignment to a variable named as a secret (`NAME=value`, quoted or not, or a
+ * dotenv line's `NAME = value`), in text such as a `/proc/<pid>/environ` dump or a `.env` file, even
+ * when this process's environment does not hold the value (see
+ * {@link SECRET_ENV_ASSIGNMENT_SOURCE}). The secret obfuscator holds it beside
+ * {@link CREDENTIAL_PATTERNS}; it is not one of them, because the other users of that list (skill
+ * packing, job widgets) judge text that documents variables.
+ */
+export const SECRET_ENV_VALUE_PATTERN: CredentialPattern = {
+	name: "SecretEnvValue",
+	source: SECRET_ENV_ASSIGNMENT_SOURCE,
+	literalPrefixes: SECRET_ENV_ASSIGNMENT_WORDS,
+};
+
+/**
+ * What precedes the value of an assignment to any variable: `NAME=`, or a dotenv line's `NAME = `
+ * (see {@link assignmentStartSource}), and an optional opening quote.
+ */
+const ASSIGNED_VALUE_START = `(?<=${assignmentStartSource("[A-Za-z_][A-Za-z0-9_]*")}["'\`]?)`;
+
+/**
+ * Each credential shape of {@link CREDENTIAL_PATTERNS} as the value of an assignment (`NAME=value`,
+ * quoted or not, or a dotenv line's `NAME = value`), whatever the name, grouped by flags: one source
+ * per set of flags. The bearer-token shape is left out: it follows `Bearer `, never `=`.
+ */
+export function assignedCredentialSources(): { source: string; flags: string }[] {
+	const byFlags = new Map<string, string[]>();
+	for (const pattern of CREDENTIAL_PATTERNS) {
+		if (pattern.name === "BearerToken") continue;
+		const flags = pattern.flags ?? "";
+		byFlags.set(flags, [...(byFlags.get(flags) ?? []), pattern.source]);
+	}
+	return Array.from(byFlags, ([flags, sources]) => ({
+		source: `${ASSIGNED_VALUE_START}(?:${sources.join("|")})`,
+		flags,
+	}));
+}

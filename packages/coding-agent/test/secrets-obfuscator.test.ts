@@ -274,7 +274,8 @@ describe("lazy placeholder key", () => {
 			return crypto.randomBytes(32).toString("base64url");
 		});
 		expect(resolutions).toBe(0);
-		obfuscator.obfuscate("MOONSHOT_API_KEY=huntsville");
+		// A value no credential shape matches, under a name that is not a secret's.
+		obfuscator.obfuscate("MOONSHOT_REGION=huntsville");
 		expect(resolutions).toBe(0);
 
 		const token = `sk-${"a1B-c2D".repeat(7)}e3F`;

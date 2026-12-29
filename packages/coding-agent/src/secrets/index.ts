@@ -4,7 +4,7 @@ import * as path from "node:path";
 import { getSecretPlaceholderKeyPath, isEnoent, logger } from "@oh-my-pi/pi-utils";
 import { collectEnvSecretValues } from "./env-secrets";
 import { type SecretEntry, SecretObfuscator } from "./obfuscator";
-import { CREDENTIAL_PATTERNS } from "./patterns";
+import { CREDENTIAL_PATTERNS, SECRET_ENV_VALUE_PATTERN } from "./patterns";
 import { secretEntriesNeedPlaceholderKey } from "./placeholder";
 import { globalSecretsFilePath, loadSecretsFile, projectSecretsFilePath } from "./secrets-file";
 
@@ -210,10 +210,12 @@ export function collectEnvSecrets(): SecretEntry[] {
  * before tool execution, keeping exact-match edits working while the credential
  * bytes still never reach the provider. Unlike the pi-ai redaction there is no
  * entropy gate here — a false positive only over-obfuscates, which stays
- * transparent because the round trip is lossless.
+ * transparent because the round trip is lossless. The value of an assignment to a secret-named
+ * variable (`OMP_AUTH_BROKER_TOKEN=…` in a printed environment) is masked the same way, whether or
+ * not this process's environment holds it ({@link SECRET_ENV_VALUE_PATTERN}).
  */
 export function builtinCredentialSecretEntries(): SecretEntry[] {
-	return CREDENTIAL_PATTERNS.map(pattern => ({
+	return [...CREDENTIAL_PATTERNS, SECRET_ENV_VALUE_PATTERN].map(pattern => ({
 		type: "regex",
 		content: pattern.source,
 		flags: pattern.flags,
