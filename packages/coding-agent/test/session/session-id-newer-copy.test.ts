@@ -1,9 +1,8 @@
 /**
  * One shared session store can hold two copies of a session id: the copy in the launch directory, and one at another
  * path, under another machine's sessions root (a worker's `/home/worker/...` beside a box's `/home/user/...`, both in one
- * PostgreSQL store) or in another project's directory; `gc --archive` keeps compressed copies on disk too. On
- * 25 December 2026 a restart by id opened the older copy, and the turns only the other copy held went missing from the
- * resumed session.
+ * PostgreSQL store) or in another project's directory; `gc --archive` keeps compressed copies on disk too. A resume
+ * that opens the older copy loses the turns that only the other copy holds.
  *
  * Every lookup that turns a session id (or a pick of a session) into a file opens the copy whose last conversation
  * entry is the newest. The tests below are one row each of that list of lookups, numbered as it numbers them; each
@@ -45,7 +44,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { serializeTitleSlot } from "@oh-my-pi/pi-coding-agent/session/session-title-slot";
 import { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
-import { getProjectDir, getSessionsDir, setInteractiveHost, setProjectDir, TempDir } from "@oh-my-pi/pi-utils";
+import { getProjectDir, getSessionsDir, logger, setInteractiveHost, setProjectDir, TempDir } from "@oh-my-pi/pi-utils";
 import { SQL } from "bun";
 import { tuiSlash } from "../helpers/codingagen-29";
 import { useAgentDir } from "../helpers/settings-test-state";
@@ -822,6 +821,24 @@ describe("17. archived copies (`gc --archive`)", () => {
 		await store(storage, [[pod, transcript(madeDir("pod-work"), NEWER_TURNS)]]);
 		expect((await resolveResumableSession(ID, cwd, undefined, storage))?.session.path).toBe(pod);
 	});
+
+	it("the log line of a lookup names an archive it could not read as unread", async () => {
+		const storage = new FileSessionStorage();
+		const cwd = madeDir("role-archive-damaged");
+		const local = path.join(await computeDefaultSessionDirAsync(cwd, storage), FILE_NAME);
+		await store(storage, [[local, transcript(cwd, OLDER_TURNS, {}, LOCAL_EXIT)]]);
+		const damaged = archive("--archived-project--", FILE_NAME, "");
+		fs.writeFileSync(damaged, "no gzip member");
+		expect(await copyLines(() => lookup(ID, cwd, storage))).toEqual([
+			{
+				opened: local,
+				copies: [
+					{ path: local, lastEntry: "2026-12-24T19:46:01.000Z" },
+					{ path: damaged, lastEntry: "unread" },
+				],
+			},
+		]);
+	});
 });
 
 describe("the copies a lookup follows continuations through", () => {
@@ -1063,4 +1080,146 @@ describe("what makes a copy newer: only real conversation entries of the same se
 		expect(windows.length, "the other copy was read").toBeGreaterThan(0);
 		expect(Math.max(...windows)).toBeLessThanOrEqual(1 << 20);
 	}, 30_000);
+});
+
+/** What each line that `run` logs about a session's stored copies says: the copies it names, and the one that opens. */
+async function copyLines(run: () => Promise<unknown>): Promise<Array<{ opened: unknown; copies: unknown }>> {
+	const info = vi.spyOn(logger, "info");
+	await run();
+	const lines = info.mock.calls.flatMap(([, context]) =>
+		context && "opened" in context ? [{ opened: context.opened, copies: context.copies }] : [],
+	);
+	info.mockRestore();
+	return lines;
+}
+
+describe("the log line of a lookup that finds more than one copy", () => {
+	const OLDER_END = "2026-12-24T19:46:01.000Z";
+	const NEWER_END = "2026-12-24T23:21:14.000Z";
+	const older = { turns: OLDER_TURNS, end: OLDER_END };
+	const newer = { turns: NEWER_TURNS, end: NEWER_END };
+	const id = ["--resume", ID];
+	const prefix = ["--resume", ID.slice(0, 13)];
+	for (const { start, argv, local, other, opens } of [
+		{ start: "--resume <id>", argv: id, local: older, other: newer, opens: "other" },
+		{ start: "--session-id <id>", argv: ["--session-id", ID], local: older, other: newer, opens: "other" },
+		{ start: "--resume <prefix>", argv: prefix, local: older, other: newer, opens: "other" },
+		{ start: "--resume <id> (first copy newest)", argv: id, local: newer, other: older, opens: "local" },
+		{ start: "--resume <id> (a tie)", argv: id, local: newer, other: newer, opens: "local" },
+	] as const) {
+		it(`${start} logs one line: each path, the time of its last conversation entry, and what opened`, async () => {
+			const stored = await storeTwoCopies("another project's directory", local.turns, other.turns);
+			expect(await copyLines(() => launch([...argv], stored.cwd, stored.storage))).toEqual([
+				{
+					opened: stored[opens],
+					copies: [
+						{ path: stored.local, lastEntry: local.end },
+						{ path: stored.other, lastEntry: other.end },
+					],
+				},
+			]);
+		}, 30_000);
+	}
+
+	it("says so of a copy that holds no conversation entry", async () => {
+		const { storage, cwd, local, other } = await storeTwoCopies("another project's directory", OLDER_TURNS, []);
+		expect(await copyLines(() => lookup(ID, cwd, storage))).toEqual([
+			{
+				opened: local,
+				copies: [
+					{ path: local, lastEntry: OLDER_END },
+					{ path: other, lastEntry: "none" },
+				],
+			},
+		]);
+	});
+
+	it("names the copy found first as unread when its end cannot be read, and as the one that opens", async () => {
+		const { storage, cwd, local, other } = await storeTwoCopies(
+			"another project's directory",
+			OLDER_TURNS,
+			NEWER_TURNS,
+		);
+		const readTextSlices = storage.readTextSlices.bind(storage);
+		vi.spyOn(storage, "readTextSlices").mockImplementation((file, prefixBytes, suffixBytes, keepBom) =>
+			file === local && suffixBytes > 0
+				? Promise.reject(new Error("tail read failed"))
+				: readTextSlices(file, prefixBytes, suffixBytes, keepBom),
+		);
+		expect(await copyLines(() => lookup(ID, cwd, storage))).toEqual([
+			{
+				opened: local,
+				copies: [
+					{ path: local, lastEntry: "unread" },
+					{ path: other, lastEntry: NEWER_END },
+				],
+			},
+		]);
+	});
+
+	/**
+	 * A SQL store of `files` whose id table names two files more for {@link ID}, neither a copy of it: one holds
+	 * another session, and one is deleted as soon as a lookup has read its row.
+	 */
+	async function storeWithStaleRows(files: ReadonlyArray<readonly [string, string]>): Promise<SqlSessionStorage> {
+		const client = new SQL("sqlite::memory:");
+		const storage = await SqlSessionStorage.create({ client });
+		const replaced = path.join(getSessionsDir(), "--replaced-project--", "current.jsonl");
+		const deleted = path.join(getSessionsDir(), "--deleted-project--", FILE_NAME);
+		await store(storage, [
+			...files,
+			[
+				replaced,
+				transcript(madeDir("replaced-project"), NEWER_TURNS, { id: "01a2a57c-0190-7000-8000-000000000190" }),
+			],
+			[deleted, transcript(madeDir("deleted-project"), NEWER_TURNS)],
+		]);
+		await client`UPDATE omp_session_files_ids SET session_id = ${ID} WHERE path = ${replaced}`;
+		const findPathsById = storage.findPathsById.bind(storage);
+		vi.spyOn(storage, "findPathsById").mockImplementation(async id => {
+			const rows = await findPathsById(id);
+			if (rows?.some(row => row.path === deleted)) await storage.unlink(deleted);
+			return rows;
+		});
+		return storage;
+	}
+
+	it("neither counts nor names a row whose file holds another session or is gone", async () => {
+		const cwd = madeDir("role-stale-rows");
+		const local = path.join(await computeDefaultSessionDirAsync(cwd, defaultSessionStorage()), FILE_NAME);
+		const other = path.join(getSessionsDir(), "--other-project--", FILE_NAME);
+		const storage = await storeWithStaleRows([
+			[local, transcript(cwd, OLDER_TURNS)],
+			[other, transcript(madeDir("other-project"), OLDER_TURNS)],
+		]);
+		expect(await copyLines(() => lookup(ID, cwd, storage))).toEqual([
+			{
+				opened: local,
+				copies: [
+					{ path: local, lastEntry: OLDER_END },
+					{ path: other, lastEntry: OLDER_END },
+				],
+			},
+		]);
+	});
+
+	it("logs no such line for one copy of a session, nor for it and the session that continues it", async () => {
+		const cwd = madeDir("role-one-copy");
+		const dir = await computeDefaultSessionDirAsync(cwd, defaultSessionStorage());
+		const local = path.join(dir, FILE_NAME);
+		const continuation = path.join(dir, CONTINUED_NAME);
+		const only = [local, transcript(cwd, OLDER_TURNS.slice(0, 1))] as const;
+		for (const { files, opens } of [
+			{ files: [only], opens: local },
+			{ files: [only, [continuation, continued(cwd, LOCAL_CONTINUED)] as const], opens: continuation },
+		]) {
+			const storage = await storeWithStaleRows(files);
+			let opened: string | undefined;
+			const lines = await copyLines(async () => {
+				const target = await withDefaultStorage(storage, () => resolveResumeTarget(ID.slice(0, 13), cwd));
+				opened = target?.session.path;
+			});
+			expect({ opened, lines }).toEqual({ opened: opens, lines: [] });
+		}
+	});
 });

@@ -2394,11 +2394,17 @@ async function* wholeTextChunk(storage: SessionStorage, file: string): AsyncGene
 }
 
 /**
+ * When the conversation in a stored copy last moved, in epoch milliseconds: `-Infinity` for a copy that holds no
+ * conversation entry, and `"unread"` for one whose read failed.
+ */
+type CopyTurn = number | "unread";
+
+/**
  * {@link copyLastTurn} by one pass over the stream `chunks()` gives, from the copy's first byte: its header, then
  * each line in turn, none of them kept. A full rewrite between two chunks of a stored copy fails the pass; it runs
  * again, up to {@link RACED_READ_RETRIES} times.
  */
-async function streamLastTurn(wanted: string, chunks: () => AsyncIterable<Uint8Array>): Promise<number | undefined> {
+async function streamLastTurn(wanted: string, chunks: () => AsyncIterable<Uint8Array>): Promise<CopyTurn | undefined> {
 	for (let pass = 0; ; pass++) {
 		let header: boolean | undefined;
 		let first = true;
@@ -2418,16 +2424,16 @@ async function streamLastTurn(wanted: string, chunks: () => AsyncIterable<Uint8A
 			scanner.end();
 		} catch (error) {
 			if (error instanceof SessionReadConflictError && pass < RACED_READ_RETRIES) continue;
-			return undefined;
+			return isEnoent(error) ? undefined : "unread";
 		}
 		return header === true ? lastTurn : undefined;
 	}
 }
 
 /**
- * When the conversation in the stored copy at `file` last moved: the newest entry that {@link movesConversation},
- * in epoch milliseconds, or `-Infinity` for a copy that holds none (its creation time does not count). `undefined`
- * when the copy cannot be read or its header names a session other than `id`.
+ * When the conversation in the stored copy at `file` last moved: the newest entry that {@link movesConversation}
+ * (the copy's creation time does not count). `undefined` when `file` is no copy of session `id`: its header does not
+ * name `id`, or it is gone.
  *
  * The header and the entries always come from one read, so a file replaced meanwhile cannot mix two sessions. The
  * copy's head and tail are read in windows of at most {@link COPY_WINDOW_MAX_BYTES}; when they hold no answer, one
@@ -2435,7 +2441,7 @@ async function streamLastTurn(wanted: string, chunks: () => AsyncIterable<Uint8A
  * gunzip. No read keeps a whole record or a whole file: each line is checked and weighed by
  * {@link EntryLineScanner}.
  */
-async function copyLastTurn(file: string, id: string, storage: SessionStorage): Promise<number | undefined> {
+async function copyLastTurn(file: string, id: string, storage: SessionStorage): Promise<CopyTurn | undefined> {
 	const wanted = id.toLowerCase();
 	if (isArchivedSessionPath(file)) {
 		return await streamLastTurn(wanted, () => Bun.file(file).stream().pipeThrough(new DecompressionStream("gzip")));
@@ -2447,8 +2453,8 @@ async function copyLastTurn(file: string, id: string, storage: SessionStorage): 
 		let suffix: string;
 		try {
 			[prefix, suffix] = await storage.readTextSlices(file, head, tail);
-		} catch {
-			return undefined;
+		} catch (error) {
+			return isEnoent(error) ? undefined : "unread";
 		}
 		const lines = prefix.split("\n", 3);
 		const at = isTitleSlot(scanLine(lines[0])) ? 1 : 0;
@@ -2549,11 +2555,17 @@ interface CopyCandidate {
 	id: string;
 }
 
+/** The time of a copy's last conversation entry, as {@link newestSessionCopy} logs it. */
+function lastEntryLabel(lastTurn: CopyTurn): string {
+	if (lastTurn === "unread") return lastTurn;
+	return Number.isFinite(lastTurn) ? new Date(lastTurn).toISOString() : "none";
+}
+
 /**
  * The copy of `found`'s conversation a resume opens: the copy whose last conversation entry is the newest
  * ({@link copyLastTurn}). A shared store (`session.storage: sql`) can hold one copy of a session per machine or
  * project directory, and `gc --archive` keeps compressed copies on disk. Opening an older copy would go on from an
- * earlier point and leave the newer turns out, as a restart on 2026-12-25 did.
+ * earlier point and leave the newer turns out.
  *
  * The copies weighed are `found`, the store's id table rows for its session at any path, the session's archives, and
  * with `options.continuations` the copy that continues each of those (as {@link findSessionContinuation} finds it)
@@ -2566,6 +2578,10 @@ interface CopyCandidate {
  * `found`'s continuation (`options.continuation` when given), else `found`. A copy that cannot be read, or whose
  * header names another session, is passed over; when `found` itself cannot be read now, the answer stays `found`'s,
  * and opening it reports what is wrong.
+ *
+ * Where a session has more than one stored copy, a tie included, one log line names every copy weighed, in the order
+ * a tie goes by, with the time of its last conversation entry, and the copy to open. A file whose header names
+ * another session, or that is gone, is no copy; a copy that continues a session is a session of its own.
  */
 export async function newestSessionCopy(
 	found: SessionInfo,
@@ -2610,9 +2626,8 @@ export async function newestSessionCopy(
 			? options.tableRead
 			: undefined;
 	for (const copy of await storedCopies(sessionId, path.dirname(found.path), storage, tableRead)) add(copy, sessionId);
-	// Each copy is read once: its last turn, or `undefined` when it cannot be read or holds another session.
-	const lastTurns = new Map<string, Promise<number | undefined>>();
-	const lastTurnOf = (candidate: CopyCandidate): Promise<number | undefined> => {
+	const lastTurns = new Map<string, Promise<CopyTurn | undefined>>();
+	const lastTurnOf = (candidate: CopyCandidate): Promise<CopyTurn | undefined> => {
 		const key = path.resolve(candidate.path);
 		let lastTurn = lastTurns.get(key);
 		if (!lastTurn) {
@@ -2627,18 +2642,21 @@ export async function newestSessionCopy(
 			if (isArchivedSessionPath(copy.path)) continue;
 			// A file that holds another session (a row an older build left, a file whose name holds no id) is no copy,
 			// and the files that continue it continue that other session.
-			if ((await lastTurnOf(copy)) === undefined) continue;
+			if (typeof (await lastTurnOf(copy)) !== "number") continue;
 			const continuation = await findSessionContinuation(copy.path, storage);
 			if (continuation) await addWithCopies(continuation.session);
 		}
 	}
 	if (candidates.length === known) return before;
+	const copies: Array<CopyCandidate & { lastTurn: CopyTurn }> = [];
+	let foundPassedOver = false;
 	let best: CopyCandidate | undefined;
 	let bestTurn = Number.NEGATIVE_INFINITY;
 	for (const candidate of candidates) {
 		const lastTurn = await lastTurnOf(candidate);
-		if (lastTurn === undefined) {
-			if (!replaced && candidate.path === found.path) return before;
+		if (lastTurn !== undefined) copies.push({ ...candidate, lastTurn });
+		if (typeof lastTurn !== "number") {
+			if (!replaced && candidate.path === found.path) foundPassedOver = true;
 			continue;
 		}
 		if (best === undefined || lastTurn > bestTurn) {
@@ -2646,14 +2664,18 @@ export async function newestSessionCopy(
 			bestTurn = lastTurn;
 		}
 	}
-	if (best === undefined || candidates.indexOf(best) < known) return before;
-	const session = await scanSessionFile(best.path, storage, { withStatus: true, fresh: true });
+	const session =
+		foundPassedOver || best === undefined || candidates.indexOf(best) < known
+			? undefined
+			: await scanSessionFile(best.path, storage, { withStatus: true, fresh: true });
+	const sessionIds = new Set(copies.map(copy => sessionIdTableKey(copy.id)));
+	if (copies.length > sessionIds.size) {
+		logger.info("Found more than one stored copy of a session", {
+			opened: (session ?? before.session).path,
+			copies: copies.map(copy => ({ path: copy.path, lastEntry: lastEntryLabel(copy.lastTurn) })),
+		});
+	}
 	if (!session) return before;
-	logger.info("Resuming the newest stored copy of a session", {
-		found: found.path,
-		opened: best.path,
-		copies: candidates.length,
-	});
 	return {
 		session,
 		continuation: { session, from: found.path, copies: 2, relation: "other", insteadOf: before.session },
