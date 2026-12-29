@@ -11,10 +11,7 @@ import { decodeReducerState } from "@oh-my-pi/pi-coding-agent/session/session-re
 import { FileSessionStorage, MemorySessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { generateSession } from "./resume-tail-fixture";
-import { readFromCutInThisFile } from "../helpers/read-from-cut";
-
-// These tests exercise opens that read a session from its newest compaction's cut, off in production (INFRA-9191).
-readFromCutInThisFile();
+import { readFromCutInThisCase } from "../helpers/read-from-cut";
 
 const cleanups: Array<() => Promise<void> | void> = [];
 
@@ -77,6 +74,7 @@ function chain(count: number): { entries: SessionEntry[]; parentReads: () => num
 }
 
 test("a build given the branch it would walk reads it without walking the entries again", () => {
+	using _cut = readFromCutInThisCase();
 	const { entries, parentReads } = chain(2_000);
 	const walked = buildSessionContext(entries, "e1999", undefined, { transcript: true });
 	const readsByWalk = parentReads();
@@ -88,12 +86,14 @@ test("a build given the branch it would walk reads it without walking the entrie
 });
 
 test("a held branch that does not end at the leaf is walked as before", () => {
+	using _cut = readFromCutInThisCase();
 	const { entries } = chain(10);
 	const context = buildSessionContext(entries, "e4", undefined, { transcript: true, branch: entries });
 	expect(context.messages.length).toBe(5);
 });
 
 test("a held branch keeps the fence at its first entry when the entries lack that entry's parent", () => {
+	using _cut = readFromCutInThisCase();
 	const { entries } = chain(10);
 	const loaded = entries.slice(3);
 	const byId = new Map(loaded.map(entry => [entry.id, entry]));
@@ -110,6 +110,7 @@ test("a held branch keeps the fence at its first entry when the entries lack tha
 });
 
 test("a session's transcript build reads the branch memo instead of walking the entries on every build", () => {
+	using _cut = readFromCutInThisCase();
 	const manager = SessionManager.inMemory();
 	cleanups.push(() => manager.close());
 	for (let index = 0; index < 1_000; index++) {
@@ -125,6 +126,7 @@ test("a session's transcript build reads the branch memo instead of walking the 
 });
 
 test("a session read from its newest compaction on meets its fence at the first loaded entry without walking the branch", async () => {
+	using _cut = readFromCutInThisCase();
 	const dir = TempDir.createSync("@omp-held-branch-");
 	cleanups.push(() => dir.removeSync());
 	const generated = await generateSession(dir.path(), 1024 * 1024, { lastBefore: 300 * 1024 });
@@ -153,6 +155,7 @@ function userEntry(id: string, parentId: string | null): SessionEntry {
 }
 
 test("an explicit leaf the entries lack falls back to the replayed leaf, also when a held branch ends at its id", () => {
+	using _cut = readFromCutInThisCase();
 	const root = userEntry("root", null);
 	const removed = userEntry("removed", "root");
 	const tip = userEntry("tip", "root");
@@ -168,6 +171,7 @@ test("an explicit leaf the entries lack falls back to the replayed leaf, also wh
 });
 
 test("a branch the session manager grows while a transcript build runs is read as it was when the build began", async () => {
+	using _cut = readFromCutInThisCase();
 	const manager = SessionManager.inMemory();
 	cleanups.push(() => manager.close());
 	const root = manager.appendMessage({ role: "user", content: "before", timestamp: 1 });
@@ -196,6 +200,7 @@ test("a branch the session manager grows while a transcript build runs is read a
 });
 
 test("the model context of an imported session with a duplicate entry id keeps the walk's answer after a compaction", async () => {
+	using _cut = readFromCutInThisCase();
 	using dir = TempDir.createSync("@omp-held-branch-duplicate-");
 	const file = dir.join("case.jsonl");
 	const timestamp = new Date(1).toISOString();
@@ -219,6 +224,7 @@ test("the model context of an imported session with a duplicate entry id keeps t
 });
 
 test("a replicated entry with an empty id ends the branch memo as the walk ends there", async () => {
+	using _cut = readFromCutInThisCase();
 	const manager = SessionManager.inMemory();
 	cleanups.push(() => manager.close());
 	manager.ingestReplicatedEntry(userEntry("root", null));
@@ -249,6 +255,7 @@ class FailingAtomicStorage extends MemorySessionStorage {
 }
 
 test("a session clone's transcript follows the links a failed batch's rollback rewrites in the entries it shares", async () => {
+	using _cut = readFromCutInThisCase();
 	using dir = TempDir.createSync("@omp-held-branch-clone-");
 	const storage = new FailingAtomicStorage();
 	const original = SessionManager.create(dir.path(), dir.path(), storage);
@@ -280,6 +287,7 @@ test("a session clone's transcript follows the links a failed batch's rollback r
 });
 
 test("a fenced session whose leaf has an empty id reads its loaded branch as the walk from that leaf does", async () => {
+	using _cut = readFromCutInThisCase();
 	using dir = TempDir.createSync("@omp-held-branch-empty-leaf-");
 	const fixture = await generateSession(dir.path(), 1024 * 1024, { lastBefore: 300 * 1024 });
 	const manager = await SessionManager.open(fixture.file, dir.path(), new FileSessionStorage(), {
@@ -324,6 +332,7 @@ async function afterUnrelatedRollback(run: () => void): Promise<void> {
 }
 
 test("a branch view issued before another session's rollback still grows with the next append", async () => {
+	using _cut = readFromCutInThisCase();
 	const manager = SessionManager.inMemory();
 	cleanups.push(() => manager.close());
 	const root = manager.appendMessage({ role: "user", content: "root", timestamp: 1 });
@@ -339,6 +348,7 @@ test("a branch view issued before another session's rollback still grows with th
 });
 
 test("another session's rollback keeps the warmed branch of a leaf with an empty id", async () => {
+	using _cut = readFromCutInThisCase();
 	const manager = SessionManager.inMemory();
 	cleanups.push(() => manager.close());
 	const root = manager.appendMessage({ role: "user", content: "root", timestamp: 1 });
@@ -380,6 +390,7 @@ async function relinkedByRollback(
 }
 
 test("a branch view issued before another session's rollback grows when an append supplies its missing parent", async () => {
+	using _cut = readFromCutInThisCase();
 	const manager = SessionManager.inMemory();
 	cleanups.push(() => manager.close());
 	manager.ingestReplicatedEntry(userEntry("tip", "later"));
@@ -396,6 +407,7 @@ test("a branch view issued before another session's rollback grows when an appen
 });
 
 test("a session holding an entry a rollback relinks to a parent it holds walks to that parent", async () => {
+	using _cut = readFromCutInThisCase();
 	const replica = SessionManager.inMemory();
 	cleanups.push(() => replica.close());
 	await relinkedByRollback((root, tip) => {
@@ -413,6 +425,7 @@ test("a session holding an entry a rollback relinks to a parent it holds walks t
 });
 
 test("a late usage entry after another session's rollback drops the branch memo without reading its links", async () => {
+	using _cut = readFromCutInThisCase();
 	const manager = SessionManager.inMemory();
 	cleanups.push(() => manager.close());
 	const root = manager.appendMessage({ role: "user", content: "root", timestamp: 1 });

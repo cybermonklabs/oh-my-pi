@@ -476,7 +476,7 @@ describe("ToolExecutionComponent live preview spinners", () => {
 				ui: { requestRender: () => {} },
 				chatContainer,
 				resetObserverRegistry: () => {},
-				eventController: { takeDisplaceableComponents: () => [], resetTranscriptAnchors: () => {} },
+				// `eventController` is wired below, over this same context.
 				// The real transcript-commit path is the contract under test: the
 				// guest resync performs no eager teardown, so the orphaned live
 				// block's ticker registration must drop exactly when
@@ -507,6 +507,10 @@ describe("ToolExecutionComponent live preview spinners", () => {
 					getToolByName: () => undefined,
 					hasBuiltInTool: () => true,
 					extensionRunner: undefined,
+					// `AgentViewSession.agent` is not optional: the controller's
+					// `resetTranscriptAnchors()` reseeds held completions from
+					// `agent.getPendingToolResults()` on every resync.
+					agent: { getPendingToolResults: () => [] },
 					sessionManager: { getEntries: () => [], getCwd: () => "/local", getConversationTip: () => undefined },
 				},
 				reloadTodos: () => Promise.resolve(),
@@ -520,6 +524,15 @@ describe("ToolExecutionComponent live preview spinners", () => {
 				},
 			} as unknown as InteractiveModeContext;
 			const uiHelpers = new UiHelpers(ctx);
+			// Wire the controller the way InteractiveMode does (`new EventController(this)`), so
+			// the guest resync and the staged replay run the real methods:
+			// `InteractiveModeContext.eventController` is declared `EventController`, never a
+			// partial one, and `collab/guest.ts` calls `takeDisplaceableComponents()` on it with
+			// no guard at all. The `?.` on the replay's controller calls guards an absent
+			// controller -- `createInteractiveModeContext` supplies none -- not a short one, so a
+			// hand-written pair of methods here goes stale as soon as the replay reaches for one
+			// more of them, which is how `mountRunningJobs` arrived as a TypeError.
+			Object.assign(ctx, { eventController: new EventController(ctx) });
 
 			const roomId = "spinner-resync-room";
 			const roomKey = generateRoomKey();
@@ -698,7 +711,9 @@ describe("ToolExecutionComponent live preview spinners", () => {
 					getToolByName: () => undefined,
 					hasBuiltInTool: () => true,
 					extensionRunner: undefined,
-					sessionManager: { getEntries: () => [], getCwd: () => "/local" },
+					// The staged replay reads the conversation tip for the idle recap; the
+					// rejection above is what must stop this fixture, not a missing method.
+					sessionManager: { getEntries: () => [], getCwd: () => "/local", getConversationTip: () => undefined },
 				},
 				reloadTodos: () => Promise.resolve(),
 				showStatus: () => {},
@@ -865,10 +880,7 @@ describe("ToolExecutionComponent live preview spinners", () => {
 				ui: { requestRender: () => {} },
 				chatContainer,
 				resetObserverRegistry: () => {},
-				eventController: {
-					takeDisplaceableComponents: () => [displaceableBlock],
-					resetTranscriptAnchors: () => {},
-				},
+				// `eventController` is wired below, over this same context.
 				renderInitialMessages: (options?: { clearTerminalHistory?: boolean }) =>
 					uiHelpers.renderInitialMessages(options),
 				renderSessionContext: (context: unknown, options: unknown) =>
@@ -891,7 +903,12 @@ describe("ToolExecutionComponent live preview spinners", () => {
 					getToolByName: () => undefined,
 					hasBuiltInTool: () => true,
 					extensionRunner: undefined,
-					sessionManager: { getEntries: () => [], getCwd: () => "/local" },
+					// Read by the controller's `resetTranscriptAnchors()`, which the
+					// guest resync calls for real before the staged replay fails.
+					agent: { getPendingToolResults: () => [] },
+					// The staged replay reads the conversation tip for the idle recap; the
+					// rejection above is what must stop this fixture, not a missing method.
+					sessionManager: { getEntries: () => [], getCwd: () => "/local", getConversationTip: () => undefined },
 				},
 				reloadTodos: () => Promise.resolve(),
 				showStatus: () => {},
@@ -904,6 +921,13 @@ describe("ToolExecutionComponent live preview spinners", () => {
 				},
 			} as unknown as InteractiveModeContext;
 			const uiHelpers = new UiHelpers(ctx);
+			// The real controller, as production wires it (`new EventController(this)`), so this
+			// fixture does not depend on the staged replay failing before it reaches a method a
+			// two-method stand-in never had. Only the displaceable list is forced: this test is
+			// about what the rollback does with an orphan, and the real tracker's own bookkeeping
+			// is the subject of "folds a displaceable poll/todo block into orphan cleanup" above.
+			Object.assign(ctx, { eventController: new EventController(ctx) });
+			vi.spyOn(ctx.eventController, "takeDisplaceableComponents").mockReturnValue([displaceableBlock]);
 
 			const roomId = "spinner-resync-seal-room";
 			const roomKey = generateRoomKey();

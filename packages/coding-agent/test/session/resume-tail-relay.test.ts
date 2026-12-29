@@ -19,10 +19,10 @@ import {
 } from "./resume-tail-fixture";
 import { BOUNDED, FREE, longSession } from "./resume-record-relay-fixture";
 import { HOUR, type RelayReads, relayReads } from "./resume-record-relay-kinds";
-import { readFromCutInThisFile } from "../helpers/read-from-cut";
+import { readFromCutInThisCase } from "../helpers/read-from-cut";
 
-// These tests exercise opens that read a session from its newest compaction's cut, off in production (INFRA-9191).
-readFromCutInThisFile();
+// Cases here that open a session from its newest compaction's cut, the open INFRA-9191 turned off in production, turn
+// it on for themselves (`using _cut = readFromCutInThisCase();`). A case without that line runs as production does.
 
 const NOW = Date.parse("2026-12-01T00:00:00.000Z") + 8 * HOUR + 5 * 60_000;
 
@@ -34,6 +34,7 @@ describe("neutral relay readers through SDK hooks and the first request", () => 
 
 	for (const kinds of [FREE, BOUNDED]) {
 		it(`preserves all relay answers for ${kinds === FREE ? "undeclared hooks" : "declared reducers"}`, async () => {
+			using _cut = readFromCutInThisCase();
 			using dir = TempDir.createSync("@omp-resume-relay-");
 			const names = new Set(Object.values(kinds));
 			// This finite, eight-hour fixture retains its extension records, never the large core message bodies.

@@ -51,10 +51,10 @@ import {
 	shapeOf,
 	user,
 } from "./resume-tail-fixture";
-import { readFromCutInThisFile } from "../helpers/read-from-cut";
+import { countSuffixReads, readFromCutInThisCase } from "../helpers/read-from-cut";
 
-// These tests exercise opens that read a session from its newest compaction's cut, off in production (INFRA-9191).
-readFromCutInThisFile();
+// Cases here that open a session from its newest compaction's cut, the open INFRA-9191 turned off in production, turn
+// it on for themselves (`using _cut = readFromCutInThisCase();`). A case without that line runs as production does.
 
 /** A tree as ids, children in order. */
 function treeShape(nodes: readonly SessionTreeNode[]): unknown[] {
@@ -212,6 +212,7 @@ describe("c-resume-guard: features after a partial resume", () => {
 	it.each(["inserted junk", "overwritten record"] as const)(
 		"recovers %s on the first history read with full-open entries, leaf, identity and next-write repair",
 		async damage => {
+			using _cut = readFromCutInThisCase();
 			using dir = TempDir.createSync("@omp-resume-history-recovery-");
 			const f = await fixture(dir.path());
 			f.bytes = await damageOlderLines(f.file, damage);
@@ -267,6 +268,7 @@ describe("c-resume-guard: features after a partial resume", () => {
 	);
 
 	it("takes the full parser's current older entries when older bytes change but the proven window stays identical", async () => {
+		using _cut = readFromCutInThisCase();
 		using dir = TempDir.createSync("@omp-resume-current-prefix-");
 		const f = await fixture(dir.path());
 		f.bytes = await damageOlderLines(f.file, "inserted junk");
@@ -301,6 +303,7 @@ describe("c-resume-guard: features after a partial resume", () => {
 	] as const)(
 		"rejects recovery after %s and leaves the stored bytes and live identity unchanged",
 		async change => {
+			using _cut = readFromCutInThisCase();
 			using dir = TempDir.createSync("@omp-resume-recovery-proof-");
 			const f = await fixture(dir.path());
 			if (change === "same-size link") {
@@ -380,6 +383,7 @@ describe("c-resume-guard: features after a partial resume", () => {
 	// the session to a sibling under a new id before the entries before the cut are read, and that read then fails: the
 	// manager names a session no file holds, and its entry is in no file.
 	it("keeps its id, file and entry when a holder rewrote the entries before the cut it would move off with", async () => {
+		using _cut = readFromCutInThisCase();
 		using dir = TempDir.createSync("@omp-resume-held-rewritten-");
 		const f = await fixture(dir.path());
 		const manager = await openManager(f, new FileSessionStorage(), "partial");
@@ -417,6 +421,7 @@ describe("c-resume-guard: features after a partial resume", () => {
 	// without the session's lease: that entry's parent lies before the cut, so the whole rewrite that keeps it meets the
 	// history fence, and flush rejects with the session's own next entry in no file.
 	it("keeps an entry a writer without the lease appended, and its own next one, reading the older entries first", async () => {
+		using _cut = readFromCutInThisCase();
 		using dir = TempDir.createSync("@omp-resume-contested-");
 		const f = await fixture(dir.path());
 		const manager = await openManager(f, new FileSessionStorage(), "partial");
@@ -462,6 +467,7 @@ describe("c-resume-guard: features after a partial resume", () => {
 	// to a sibling under a new id before it reads the entries before the cut, which that file no longer holds: the
 	// manager names a sibling nothing was written to, and flush reports the fence instead of the replacement.
 	it("keeps its id, file and entry, and the other session's bytes, when another session replaced its file", async () => {
+		using _cut = readFromCutInThisCase();
 		using dir = TempDir.createSync("@omp-resume-replaced-");
 		const f = await fixture(dir.path());
 		const manager = await openManager(f, new FileSessionStorage(), "partial");
@@ -497,6 +503,7 @@ describe("c-resume-guard: features after a partial resume", () => {
 	}, 120_000);
 
 	it("allows a title-slot change and a retained title append without treating either as a header rewrite", async () => {
+		using _cut = readFromCutInThisCase();
 		using dir = TempDir.createSync("@omp-resume-recovery-title-");
 		const f = await fixture(dir.path());
 		f.bytes = await damageOlderLines(f.file, "inserted junk");
@@ -524,6 +531,7 @@ describe("c-resume-guard: features after a partial resume", () => {
 	}, 120_000);
 
 	it("waits for pending confirmations during recovery and preserves appends before and after the proven window exactly once", async () => {
+		using _cut = readFromCutInThisCase();
 		using dir = TempDir.createSync("@omp-resume-recovery-pending-");
 		const f = await fixture(dir.path());
 		f.bytes = await damageOlderLines(f.file, "inserted junk");
@@ -584,6 +592,7 @@ describe("c-resume-guard: features after a partial resume", () => {
 	it.each(["refused", "torn"] as const)(
 		"retains a %s append made during recovery and repairs it with every entry exactly once on the next write",
 		async failure => {
+			using _cut = readFromCutInThisCase();
 			using dir = TempDir.createSync("@omp-resume-recovery-refused-");
 			const f = await fixture(dir.path());
 			f.bytes = await damageOlderLines(f.file, "inserted junk");
@@ -650,6 +659,7 @@ describe("c-resume-guard: features after a partial resume", () => {
 	);
 
 	it("does not splice an old recovery into a session switched while the proof read is held", async () => {
+		using _cut = readFromCutInThisCase();
 		using dir = TempDir.createSync("@omp-resume-recovery-switch-");
 		const f = await fixture(dir.path());
 		const other = await fixture(dir.join("other"));
@@ -693,6 +703,7 @@ describe("c-resume-guard: features after a partial resume", () => {
 	}, 120_000);
 
 	it("rejects truncation during the recovery snapshot instead of publishing its parsed prefix", async () => {
+		using _cut = readFromCutInThisCase();
 		using dir = TempDir.createSync("@omp-resume-recovery-truncated-");
 		const f = await fixture(dir.path());
 		f.bytes = await damageOlderLines(f.file, "inserted junk");
@@ -723,6 +734,7 @@ describe("c-resume-guard: features after a partial resume", () => {
 	it.each(["ENOENT", "EISDIR"] as const)(
 		"preserves the recovery reader's native %s error without replacing it with a record disagreement",
 		async code => {
+			using _cut = readFromCutInThisCase();
 			using dir = TempDir.createSync("@omp-resume-recovery-read-error-");
 			const f = await fixture(dir.path());
 			f.bytes = await damageOlderLines(f.file, "inserted junk");
@@ -765,6 +777,7 @@ describe("c-resume-guard: features after a partial resume", () => {
 	it.each(["intact", "inserted junk", "overwritten record"] as const)(
 		"give the results of a full resume: tree, branch switch, rewind, fork, export, --restore, replication (%s)",
 		async damage => {
+			using _cut = readFromCutInThisCase();
 			using dir = TempDir.createSync("@omp-resume-tail-guard-");
 			const f = await fixture(dir.path());
 			if (damage !== "intact") f.bytes = await damageOlderLines(f.file, damage);
@@ -826,6 +839,7 @@ describe("c-resume-guard: features after a partial resume", () => {
 	it.each(["intact", "inserted junk", "overwritten record"] as const)(
 		"give the RPC entry listings of a full resume (%s)",
 		async damage => {
+			using _cut = readFromCutInThisCase();
 			using dir = TempDir.createSync("@omp-resume-tail-rpc-");
 			const f = await fixture(dir.path());
 			const preparedOutput = dir.join("rpc-prepared.jsonl");
@@ -900,6 +914,7 @@ describe("c-resume-guard: features after a partial resume", () => {
 	);
 
 	it("refuse a full rewrite, a tree, a branch copy and a replication snapshot without the older entries, writing nothing", async () => {
+		using _cut = readFromCutInThisCase();
 		using dir = TempDir.createSync("@omp-resume-tail-refuse-");
 		const f = await fixture(dir.path());
 		const manager = await openManager(f, new FileSessionStorage(), "partial");
@@ -920,6 +935,7 @@ describe("c-resume-guard: features after a partial resume", () => {
 	it.each(["intact", "inserted junk", "overwritten record"] as const)(
 		"rewrite the file as a full resume rewrites it (%s)",
 		async damage => {
+			using _cut = readFromCutInThisCase();
 			using dir = TempDir.createSync("@omp-resume-tail-rewrite-");
 			const f = await fixture(dir.path());
 			if (damage !== "intact") f.bytes = await damageOlderLines(f.file, damage);
@@ -941,6 +957,7 @@ describe("c-resume-guard: features after a partial resume", () => {
 	);
 
 	it("append turns, compact and close as after a full resume: a full open reads the same entries, ids and order", async () => {
+		using _cut = readFromCutInThisCase();
 		using dir = TempDir.createSync("@omp-resume-tail-append-");
 		const f = await fixture(dir.path());
 		const written: string[] = [];
@@ -983,6 +1000,7 @@ describe("c-resume-guard: features after a partial resume", () => {
 	}, 120_000);
 
 	it("mints another id when the generator first gives an older entry's id", async () => {
+		using _cut = readFromCutInThisCase();
 		using dir = TempDir.createSync("@omp-resume-tail-ids-");
 		const f = await fixture(dir.path());
 		const manager = await openManager(f, new FileSessionStorage(), "partial");
@@ -1001,6 +1019,11 @@ describe("c-resume-guard: features after a partial resume", () => {
 	}, 60_000);
 
 	it("reads the session whole after a full rewrite that patched an entry before the cut, and gives the patched content", async () => {
+		// The subject is the read from the cut declining: with that read on, the reopen reads its windows back from
+		// the end, finds that the full rewrite left no record describing the patched entry, and reads the session
+		// whole (INFRA-9191 review).
+		using _cut = readFromCutInThisCase();
+		using suffix = countSuffixReads();
 		using dir = TempDir.createSync("@omp-resume-tail-patched-");
 		const f = await fixture(dir.path());
 		const whole = await openManager(f, new FullReadStorage(), "full");
@@ -1025,20 +1048,29 @@ describe("c-resume-guard: features after a partial resume", () => {
 			return entry?.type === "custom_message" ? entry.content : undefined;
 		};
 
+		const beforeReopen = suffix.count;
 		const reopened = await openManager(rewritten, new FileSessionStorage(), "full");
+		const reopenReads = suffix.count - beforeReopen;
 		const reopenedContent = contentOf(reopened);
 		await reopened.close();
+		const beforeFull = suffix.count;
 		const full = await openManager(rewritten, new FullReadStorage(), "full");
+		const fullReads = suffix.count - beforeFull;
 		const fullContent = contentOf(full);
 		await full.close();
 
 		expect(fullContent).toBe("note 1, patched");
 		expect(reopenedContent).toBe(fullContent);
+		// The open that may read from the cut read windows back from the end before it declined; the reference open,
+		// whose storage cannot read from an offset, read none.
+		expect(reopenReads).toBeGreaterThan(0);
+		expect(fullReads).toBe(0);
 	}, 120_000);
 
 	it.each(["intact", "inserted junk", "overwritten record"] as const)(
 		"sends a collab guest no record copy of an entry the host does not replicate, as after a full resume (%s)",
 		async damage => {
+			using _cut = readFromCutInThisCase();
 			using dir = TempDir.createSync("@omp-resume-tail-collab-");
 			const f = await fixture(dir.path());
 			if (damage !== "intact") f.bytes = await damageOlderLines(f.file, damage);

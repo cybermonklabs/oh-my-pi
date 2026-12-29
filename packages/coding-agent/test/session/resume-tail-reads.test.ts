@@ -68,10 +68,10 @@ import {
 } from "./resume-tail-fixture";
 import { reserveWrapped } from "./sql-session-lease-fixture";
 import { raceAfterFirstChunk } from "./chunked-read-race";
-import { readFromCutInThisFile } from "../helpers/read-from-cut";
+import { countSuffixReads, readFromCutInThisCase } from "../helpers/read-from-cut";
 
-// These tests exercise opens that read a session from its newest compaction's cut, off in production (INFRA-9191).
-readFromCutInThisFile();
+// Cases here that open a session from its newest compaction's cut, the open INFRA-9191 turned off in production, turn
+// it on for themselves (`using _cut = readFromCutInThisCase();`). A case without that line runs as production does.
 
 const BACKENDS: ReadonlyArray<{ adapter: SqlSessionStorageAdapter; url: string | undefined }> = [
 	{ adapter: "sqlite", url: "sqlite" },
@@ -463,6 +463,7 @@ describe("c-resume-reads: what a resume reads of the store", () => {
 		it.skipIf(!url)(
 			`rejects a peer replacement during the recovery snapshot without splicing mixed history (${adapter})`,
 			async () => {
+				using _cut = readFromCutInThisCase();
 				const db = new Db(adapter, url ?? "");
 				let manager: SessionManager | undefined;
 				try {
@@ -541,6 +542,7 @@ describe("c-resume-reads: what a resume reads of the store", () => {
 		it.skipIf(!url)(
 			`preserves the native read conflict when every recovery snapshot is replaced (${adapter})`,
 			async () => {
+				using _cut = readFromCutInThisCase();
 				const db = new Db(adapter, url ?? "");
 				let manager: SessionManager | undefined;
 				try {
@@ -617,6 +619,7 @@ describe("c-resume-reads: what a resume reads of the store", () => {
 		it.skipIf(!url)(
 			`reads the tail and one window by the partial path, and the whole session where it must (${adapter})`,
 			async () => {
+				using _cut = readFromCutInThisCase();
 				const db = new Db(adapter, url ?? "");
 				const report: string[] = [];
 				// Every case is opened and measured before any is judged, so a failure still prints them all.
@@ -836,6 +839,7 @@ describe("c-resume-reads: what a resume reads of the store", () => {
 		it.skipIf(!url)(
 			`reads zero extra rows or bytes at open for a stored prompt before the cut, ${sameInputs ? "and zero through same-input hooks" : "then one exact clamped range before session_start"} (${adapter})`,
 			async () => {
+				using _cut = readFromCutInThisCase();
 				const { workDir, baseline, prompted, fullSystem, hookSystem, hookUsage } = await loadVariantFixtures(
 					context,
 					sameInputs,
@@ -1173,17 +1177,24 @@ describe("c-resume-reads: a record whose line starts with a byte-order mark", ()
 		it.skipIf(!url)(
 			`same model context, usage window, first request and later results: bom-at-cut (${adapter})`,
 			async () => {
+				// The subject is the read from the cut declining: it reads windows back from the end, meets the marked
+				// line at the cut in one of them and reads the session whole (INFRA-9191 review).
+				using _cut = readFromCutInThisCase();
+				using suffix = countSuffixReads();
 				const d = await reviewStore(adapter, url ?? "", root.path());
 				const text = await markedAtCut();
 				const answers: unknown[] = [];
 				const paths: string[] = [];
+				const suffixReads: number[] = [];
 				try {
 					for (const full of [false, true]) {
 						await d.seed(full ? withoutResumeRecords(text) : text);
 						const storage = await d.open();
 						if (full) Object.defineProperty(storage, "readChunks", { value: undefined });
 						const undo = deterministic(REOPEN_IDS);
+						const before = suffix.count;
 						const opened = await openAgentSession(d.file, root.path(), storage);
+						suffixReads.push(suffix.count - before);
 						try {
 							paths.push(opened.path);
 							answers.push(await modelAnswers(opened));
@@ -1196,8 +1207,10 @@ describe("c-resume-reads: a record whose line starts with a byte-order mark", ()
 					expect(digest(answers[0])).toBe(digest(answers[1]));
 					// The open that may read from the cut reads whole here too: the compaction's record names the marked
 					// first entry as its cut, and the full open skips that entry as malformed, so a read from the cut
-					// would not give the full open's answers.
+					// would not give the full open's answers. It read windows from the end first; the reference read none.
 					expect(paths).toEqual(["full", "full"]);
+					expect(suffixReads[0]).toBeGreaterThan(0);
+					expect(suffixReads[1]).toBe(0);
 				} finally {
 					await d.close();
 				}
@@ -1209,6 +1222,10 @@ describe("c-resume-reads: a record whose line starts with a byte-order mark", ()
 			it.skipIf(!url)(
 				`same older entries and identity: ${mode} (${adapter})`,
 				async () => {
+					// A mark at the cut makes the read from the cut decline after reading its windows, and the open reads
+					// whole; one before the cut leaves the open bounded. Both arms test that read (INFRA-9191 review).
+					using _cut = readFromCutInThisCase();
+					using suffix = countSuffixReads();
 					const d = await reviewStore(adapter, url ?? "", root.path());
 					const records = await recordsWithOffsets(sourceFile);
 					const cut = records.find(record => record.entry.id === keptId)!;
@@ -1217,15 +1234,18 @@ describe("c-resume-reads: a record whose line starts with a byte-order mark", ()
 					const text = pristine.replace(target.line, `\uFEFF${target.line}`);
 					const answers: unknown[] = [];
 					const partials: boolean[] = [];
+					const suffixReads: number[] = [];
 					try {
 						for (const full of [false, true]) {
 							await d.seed(text);
 							const storage = await d.open();
 							if (full) Object.defineProperty(storage, "readChunks", { value: undefined });
 							const undo = deterministic(REOPEN_IDS);
+							const before = suffix.count;
 							const manager = await SessionManager.open(d.file, root.path(), storage, {
 								suppressBreadcrumb: true,
 							});
+							suffixReads.push(suffix.count - before);
 							try {
 								const partial = !manager.isHistoryLoaded();
 								partials.push(partial);
@@ -1242,6 +1262,9 @@ describe("c-resume-reads: a record whose line starts with a byte-order mark", ()
 						expect(digest(answers[0])).toBe(digest(answers[1]));
 						// A mark before the cut leaves the bounded read bounded; one at the cut is in its window, read whole.
 						expect(partials).toEqual([mode === "bom-before-cut", false]);
+						// The bounded arm read windows from the end, whether it then stayed bounded or read whole.
+						expect(suffixReads[0]).toBeGreaterThan(0);
+						expect(suffixReads[1]).toBe(0);
 					} finally {
 						await d.close();
 					}
@@ -1385,6 +1408,10 @@ describe("c-resume-reads: a record whose line starts with a byte-order mark, in 
 			it.skipIf(!url)(
 				`gives the full open's context, usage, requests and entries: ${placement} (${adapter})`,
 				async () => {
+					// A mark in the tail makes the read from the cut decline after reading its windows, and the open reads
+					// whole; one before the cut leaves the open bounded. Every arm tests that read (INFRA-9191 review).
+					using _cut = readFromCutInThisCase();
+					using suffix = countSuffixReads();
 					const db = new Db(adapter, url ?? "");
 					try {
 						const line = lines[placement];
@@ -1392,9 +1419,11 @@ describe("c-resume-reads: a record whose line starts with a byte-order mark, in 
 						await Bun.write(file, text.replace(line, `\uFEFF${line}`));
 						const target = `/sessions/m6/marked-${index}-${adapter}.jsonl`;
 						await store(await db.open(), file, target);
+						const before = suffix.count;
 						const resumed = await resumeAnswers(async () =>
 							openAgentSession(target, root.path(), await db.open()),
 						);
+						const resumedSuffixReads = suffix.count - before;
 						// The first driver appends replies; restore the identical bytes and part boundaries for the reference.
 						await store(await db.open(), file, target);
 						let semantic: FullHistoryReadChecks | undefined;
@@ -1427,6 +1456,7 @@ describe("c-resume-reads: a record whose line starts with a byte-order mark, in 
 						expect(resumed.malformedRecords).toBe(reference.malformedRecords);
 						// A marked line in the window reads the session whole; one before the cut leaves the open bounded.
 						expect(resumed.path).toBe(placement === "in the tail, inside a part" ? "full" : "partial");
+						expect(resumedSuffixReads).toBeGreaterThan(0);
 					} finally {
 						await db.close();
 					}

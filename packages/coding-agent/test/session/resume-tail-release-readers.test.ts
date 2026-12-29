@@ -62,10 +62,10 @@ import {
 	user,
 	withoutResumeRecords,
 } from "./resume-tail-fixture";
-import { readFromCutInThisFile } from "../helpers/read-from-cut";
+import { readFromCutInThisCase } from "../helpers/read-from-cut";
 
-// These tests exercise opens that read a session from its newest compaction's cut, off in production (INFRA-9191).
-readFromCutInThisFile();
+// Cases here that open a session from its newest compaction's cut, the open INFRA-9191 turned off in production, turn
+// it on for themselves (`using _cut = readFromCutInThisCase();`). A case without that line runs as production does.
 
 const KiB = 1024;
 
@@ -705,6 +705,7 @@ describe("release readers after a partial resume", () => {
 
 	for (const compactAt of ["before resume", "after resume"] as const) {
 		it(`prunes the native replay across /clear when compacted ${compactAt}, without loading older history`, async () => {
+			using _cut = readFromCutInThisCase();
 			using dir = TempDir.createSync("@omp-resume-release-prune-");
 			const body = "export const value = 1;\n".repeat(200);
 			let targets: { snapshot: string; useless: string; read: string } | undefined;
@@ -800,6 +801,7 @@ describe("release readers after a partial resume", () => {
 	// (`SessionTools.#restoreSentToolDefinitions`), so a tool withdrawn before a restart keeps its bytes. Read by a
 	// whole-branch walk, a partial resume failed to open at all.
 	it("gives the agent the tool definitions a full resume gives it, without reading the entries before the cut", async () => {
+		using _cut = readFromCutInThisCase();
 		using dir = TempDir.createSync("@omp-resume-release-tools-");
 		const f = await generateCompactedSession(dir.path(), {
 			beforeCut: manager => {
@@ -841,6 +843,7 @@ describe("release readers after a partial resume", () => {
 	it.each(Object.keys(DROPS))(
 		"%s changes the stored session as after a full resume",
 		async drop => {
+			using _cut = readFromCutInThisCase();
 			using dir = TempDir.createSync("@omp-resume-release-drop-");
 			let prompt = "";
 			let failed = "";
@@ -870,6 +873,7 @@ describe("release readers after a partial resume", () => {
 	it.each(Object.keys(RETRY_TAILS))(
 		"retries %s as after a full resume",
 		async tail => {
+			using _cut = readFromCutInThisCase();
 			using dir = TempDir.createSync("@omp-resume-release-retry-");
 			const f = await generateCompactedSession(dir.path(), { afterCompaction: RETRY_TAILS[tail] });
 			const [partial, full] = await onBothPaths(f, async ({ session, manager, requests }) => {
@@ -886,6 +890,7 @@ describe("release readers after a partial resume", () => {
 	// A resume of a turn cut off before any output marks the cut-off turn it drops by its entry, found on the whole
 	// stored branch; it reads the history first, as a whole-branch walk met the fence.
 	it("resumes a cut-off turn as after a full resume", async () => {
+		using _cut = readFromCutInThisCase();
 		using dir = TempDir.createSync("@omp-resume-release-cut-off-");
 		const f = await generateCompactedSession(dir.path(), {
 			afterCompaction: manager => {
@@ -907,6 +912,7 @@ describe("release readers after a partial resume", () => {
 	it.each(Object.keys(CHECKPOINT_PLACES))(
 		"rewinds to a checkpoint %s as after a full resume",
 		async place => {
+			using _cut = readFromCutInThisCase();
 			using dir = TempDir.createSync("@omp-resume-release-rewind-");
 			const f = await generateCompactedSession(dir.path(), CHECKPOINT_PLACES[place]!);
 			const [partial, full] = await onBothPaths(
@@ -942,6 +948,7 @@ describe("release readers after a partial resume", () => {
 	it.each(Object.keys(BTW_BASES))(
 		"bases a /btw topic on the newest conversation entry %s as a full resume does",
 		async base => {
+			using _cut = readFromCutInThisCase();
 			using dir = TempDir.createSync("@omp-resume-release-btw-");
 			const { steps, loadsHistory } = BTW_BASES[base]!;
 			const f = await generateCompactedSession(dir.path(), steps);
@@ -983,6 +990,7 @@ describe("release readers after a partial resume", () => {
 	// still holds only the entries it read and appended. A walk of the branch from the cut then missed the entry, and
 	// the turn after the compaction went without the note, where the same turn after a full resume carries it.
 	it("sends the vibe mode note again after a public compaction as after a full resume", async () => {
+		using _cut = readFromCutInThisCase();
 		using dir = TempDir.createSync("@omp-resume-release-vibe-");
 		const f = await generateCompactedSession(dir.path(), { afterCompaction: appendLastTurn });
 		const [partial, full] = await onBothPaths(
@@ -1022,6 +1030,7 @@ describe("release readers after a partial resume", () => {
 	// it on the whole stored branch, then sends a reminder; it reads the history first, as a whole-branch walk met the
 	// fence and the reminder never went.
 	it("discards a Gemini planning runaway as after a full resume", async () => {
+		using _cut = readFromCutInThisCase();
 		using dir = TempDir.createSync("@omp-resume-release-gemini-");
 		const f = await generateCompactedSession(dir.path(), { afterCompaction: appendLastTurn });
 		const authStorage = createInMemoryAuthStorage();
@@ -1073,6 +1082,7 @@ describe("release readers after a partial resume", () => {
 	it.each(Object.keys(RECOVERED_REPLIES))(
 		"recovers from %s as after a full resume, retry on",
 		async kind => {
+			using _cut = readFromCutInThisCase();
 			using dir = TempDir.createSync("@omp-resume-release-recovered-");
 			const f = await generateCompactedSession(dir.path(), { afterCompaction: appendLastTurn });
 			const [partial, full] = await onBothPaths(
@@ -1102,6 +1112,7 @@ describe("release readers after a partial resume", () => {
 	it.each(Object.keys(RETRY_COMPACTIONS))(
 		"marks the stored turns past a public compaction %s as after a full resume, retry on",
 		async kind => {
+			using _cut = readFromCutInThisCase();
 			const { mark, ...compaction } = RETRY_COMPACTIONS[kind]!;
 			using dir = TempDir.createSync("@omp-resume-release-public-compaction-");
 			const f = await generateCompactedSession(dir.path(), { afterCompaction: appendLastTurn });
@@ -1140,6 +1151,7 @@ describe("release readers after a partial resume", () => {
 	// An advisor message that accepts an empty stop discards the empty reply, moving the branch back past it and its
 	// prompt; the reply's entry and its parent are the branch's newest. A whole-branch walk met the fence.
 	it("discards an accepted empty stop as after a full resume, retry on", async () => {
+		using _cut = readFromCutInThisCase();
 		using dir = TempDir.createSync("@omp-resume-release-empty-stop-");
 		const f = await generateCompactedSession(dir.path(), { afterCompaction: appendLastTurn });
 		const [partial, full] = await onBothPaths(
@@ -1164,6 +1176,7 @@ describe("release readers after a partial resume", () => {
 	// its prompt: the discard reads the history and moves the branch back past them on the whole branch, as a full
 	// open does.
 	it("discards an accepted empty stop past a public compaction as after a full resume, retry on", async () => {
+		using _cut = readFromCutInThisCase();
 		using dir = TempDir.createSync("@omp-resume-release-empty-stop-compaction-");
 		const f = await generateCompactedSession(dir.path(), { afterCompaction: appendLastTurn });
 		const compact = true;
@@ -1200,6 +1213,7 @@ describe("release readers after a partial resume", () => {
 	// reply is not in the newest part at all and the `replyIndex(newest) > 0` guard of
 	// `#discardAcceptedTerminalEmptyStop` is never what decides.
 	it("discards an accepted empty stop that a public compaction keeps from, as after a full resume, retry on", async () => {
+		using _cut = readFromCutInThisCase();
 		using dir = TempDir.createSync("@omp-resume-release-empty-reply-cut-");
 		const f = await generateCompactedSession(dir.path(), { afterCompaction: appendLastTurn });
 		const cutKinds: string[] = [];
@@ -1255,6 +1269,8 @@ describe("release readers after a partial resume", () => {
 	} as const;
 	for (const [where, interleaving] of Object.entries(EMPTY_STOP_INTERLEAVINGS)) {
 		it(`discards the accepted empty stop it was asked about when an equal reply lands as it reads the branch ${where}`, async () => {
+			// The arm of a session read whole is the open production makes; the others read from the cut.
+			using _cut = interleaving.storage === "partial" ? readFromCutInThisCase() : undefined;
 			using dir = TempDir.createSync("@omp-resume-release-empty-stop-interleaved-");
 			const f = await generateCompactedSession(dir.path(), { afterCompaction: appendLastTurn });
 			const reset = deterministic(REOPEN_IDS);
@@ -1358,6 +1374,7 @@ describe("release readers after a partial resume", () => {
 	// second after it: the newest part holds one of the two kept turns, so the `held.every(...)` guard of
 	// `#continuedStamps` is what decides. The cases above keep one failed turn.
 	it("stamps two kept turns that a public compaction splits as after a full resume, retry on", async () => {
+		using _cut = readFromCutInThisCase();
 		using dir = TempDir.createSync("@omp-resume-release-split-kept-turns-");
 		const f = await generateCompactedSession(dir.path(), { afterCompaction: appendLastTurn });
 		const [partial, full] = await onBothPaths(
@@ -1404,6 +1421,7 @@ describe("release readers after a partial resume", () => {
 	// record), so that the reminder decision reads the branch and not a state the record lacks; the continue reminder
 	// is then stored as after a full resume.
 	it("opens a resume record from before core.last-message whole, and stores the reminder as after a full resume", async () => {
+		using _cut = readFromCutInThisCase();
 		using dir = TempDir.createSync("@omp-resume-release-older-record-");
 		const f = await generateCompactedSession(dir.path(), { afterCompaction: appendLastTurn });
 		const compactions = (await recordsWithOffsets(f.file)).filter(record => record.entry.type === "compaction");
@@ -1470,6 +1488,7 @@ describe("release readers after a partial resume", () => {
 		// A failed request walks the turn to a route of another family and drops the failed turn, finding its entry and
 		// the rows after it on the whole stored branch; it reads the history first, as a whole-branch walk met the fence.
 		it("drops the failed turn and walks to the next route as after a full resume", async () => {
+			using _cut = readFromCutInThisCase();
 			using dir = TempDir.createSync("@omp-resume-release-refusal-");
 			await Bun.write(path.join(dir.path(), "models.yml"), REFUSAL_MODELS_YML);
 			const f = await generateCompactedSession(dir.path(), { afterCompaction: appendLastTurn });

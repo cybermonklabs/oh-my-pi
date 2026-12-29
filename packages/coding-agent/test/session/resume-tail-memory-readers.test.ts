@@ -58,10 +58,10 @@ import {
 } from "../helpers/memory-window-store";
 import { entriesReader, recordTail } from "./reducer-readers";
 import { openAgentSession, openFullReference } from "./resume-tail-fixture";
-import { readFromCutInThisFile } from "../helpers/read-from-cut";
+import { countSuffixReads, readFromCutInThisCase } from "../helpers/read-from-cut";
 
-// These tests exercise opens that read a session from its newest compaction's cut, off in production (INFRA-9191).
-readFromCutInThisFile();
+// Cases here that open a session from its newest compaction's cut, the open INFRA-9191 turned off in production, turn
+// it on for themselves (`using _cut = readFromCutInThisCase();`). A case without that line runs as production does.
 
 await Promise.all([loadMnemopi(), loadMnemopiCore()]);
 registerCarryRule("test.memory-window-padding", "none");
@@ -560,6 +560,9 @@ for (const kind of MEMORY_STORES) {
 		describe.skipIf(!available && !requireAllStores)(`${kind.kind}: memory readers after a whole open`, () => {
 			for (const engine of ENGINES) {
 				it(`${engine} opens whole despite a usable record and answers as the full open does, with no range read`, async () => {
+					// No opt-in: the switch cannot change this open. A store that refreshes on read never reads from a cut
+					// (SessionManager.open's `!refreshWithRead && SessionManager.readFromCut`), and Redis storage has no
+					// range read (canReadSessionTail), so the open is whole with the switch on or off: production's open.
 					const data = await fixture(engine);
 					expect(data.compaction.resume).toBeDefined();
 					const store = await newStore(kind);
@@ -592,6 +595,7 @@ for (const kind of MEMORY_STORES) {
 	describe.skipIf(!available && !requireAllStores)(`${kind.kind}: memory readers after a real partial open`, () => {
 		for (const engine of ENGINES) {
 			it(`${engine} recalls the full open's older messages and preserves the open's own reads`, async () => {
+				using _cut = readFromCutInThisCase();
 				const data = await fixture(engine);
 				expect(data.compaction.resume).toBeDefined();
 				const store = await newStore(kind);
@@ -639,6 +643,7 @@ for (const kind of MEMORY_STORES) {
 
 		for (const engine of ["hindsight-last-turn", "hindsight-append", "mnemopi"] as const) {
 			it(`${engine} retains the full open's window and user-turn cadence without loading history`, async () => {
+				using _cut = readFromCutInThisCase();
 				const data = await fixture(engine);
 				const store = await newStore(kind);
 				const { partial, full } = await pair(data, store);
@@ -666,6 +671,7 @@ for (const kind of MEMORY_STORES) {
 		}
 
 		it("Mnemopi's unawaited agent-start recall keeps its captured answer while a turn appends", async () => {
+			using _cut = readFromCutInThisCase();
 			const data = await fixture("mnemopi");
 			const store = await newStore(kind);
 			const { partial, full } = await pair(data, store);
@@ -712,6 +718,7 @@ for (const kind of MEMORY_STORES) {
 
 		for (const engine of ["hindsight-last-turn", "hindsight-append", "mnemopi"] as const) {
 			it(`${engine} forced retain reads the same older suffix as a full open`, async () => {
+				using _cut = readFromCutInThisCase();
 				const data = await fixture(engine);
 				const store = await newStore(kind);
 				const { partial, full } = await pair(data, store);
@@ -734,6 +741,7 @@ for (const kind of MEMORY_STORES) {
 
 		for (const mutation of ["patch-u4", "patch-u5", "prune-u4"] as const) {
 			it(`${mutation} replays a genuine pre-cut mutation in exact separate ranges, as a full open does`, async () => {
+				using _cut = readFromCutInThisCase();
 				const data = await fixture("hindsight-append", mutation);
 				expect(data.compaction.resume).toBeDefined();
 				const store = await newStore(kind);
@@ -797,6 +805,7 @@ for (const kind of MEMORY_STORES) {
 		}
 
 		it("patch-u4-twice applies two pre-cut patches of one field in file order, as a full open does", async () => {
+			using _cut = readFromCutInThisCase();
 			const data = await fixture("hindsight-append", "patch-u4-twice");
 			expect(data.compaction.resume).toBeDefined();
 			const target = data.turns[3]!.user;
@@ -848,6 +857,7 @@ for (const kind of MEMORY_STORES) {
 		});
 
 		it("full-session Hindsight reads the prefix once into its own cache, then extends it without splicing manager history", async () => {
+			using _cut = readFromCutInThisCase();
 			const data = await fixture("hindsight-full-session");
 			const store = await newStore(kind);
 			const { partial, full } = await pair(data, store);
@@ -879,6 +889,7 @@ for (const kind of MEMORY_STORES) {
 		});
 
 		it("full-session Hindsight extends its cache across a compaction written between two retains, reading no byte before the cut", async () => {
+			using _cut = readFromCutInThisCase();
 			const data = await fixture("hindsight-full-session");
 			const store = await newStore(kind);
 			const { partial, full } = await pair(data, store);
@@ -924,6 +935,7 @@ for (const kind of MEMORY_STORES) {
 
 		for (const patched of ["answer", "result"] as const) {
 			it(`full-session Hindsight sends the full open's transcript after a covered ${patched} is patched before a same-process compaction`, async () => {
+				using _cut = readFromCutInThisCase();
 				const data = await fixture("hindsight-full-session");
 				const store = await newStore(kind);
 				const { partial, full } = await pair(data, store);
@@ -987,6 +999,7 @@ for (const kind of MEMORY_STORES) {
 		}
 
 		it("full-session Hindsight's first forced retain sends the full open's whole transcript from one read, then a forced retain extends that cache with no stored read", async () => {
+			using _cut = readFromCutInThisCase();
 			const data = await fixture("hindsight-full-session");
 			const store = await newStore(kind);
 			const { partial, full } = await pair(data, store);
@@ -1021,13 +1034,21 @@ for (const kind of MEMORY_STORES) {
 		});
 
 		it("omits a record whose pre-cut patch names a post-cut target, instead of admitting an incorrect range plan", async () => {
+			// The subject is the read from the cut declining: with that read on, the open reads its suffix windows,
+			// finds the newest compaction carries no record and reads the session whole, so the memory reader answers
+			// from the whole transcript instead of admitting the omitted record's range plan (INFRA-9191 review).
+			using _cut = readFromCutInThisCase();
+			using suffix = countSuffixReads();
 			const data = await fixture("hindsight-append", "forward-u5");
 			expect(data.compaction.resume).toBeUndefined();
 			const store = await newStore(kind);
 			await installMemoryTranscript(store, data.bytes);
+			const before = suffix.count;
 			const opened = await SessionManager.open(store.target, undefined, store.storage, { suppressBreadcrumb: true });
 			cleanup.push(() => opened.close());
 			expect(opened.isHistoryLoaded()).toBe(true);
+			// It read windows back from the end before it declined; a whole open reads none.
+			expect(suffix.count - before).toBeGreaterThan(0);
 			const answer = await readMemoryTranscript(opened, { recallTurns: 3 });
 			expect(
 				answer.recallMessages!.find(message => message.role === "user" && message.content === "forward U5 target"),
@@ -1035,6 +1056,7 @@ for (const kind of MEMORY_STORES) {
 		});
 
 		it("a new scope's first append after the trim reads the kept result by its range, with no whole read, and answers as a full open does", async () => {
+			using _cut = readFromCutInThisCase();
 			const data = await reusedCallFixture();
 			expect(data.compaction.resume).toBeDefined();
 			const store = await newStore(kind);
@@ -1079,6 +1101,7 @@ for (const kind of MEMORY_STORES) {
 		});
 
 		it("a first append under a larger cadence than the record's, past its kept results, reads the whole transcript once, then its next append no byte before the cut", async () => {
+			using _cut = readFromCutInThisCase();
 			const data = await reusedCallFixture();
 			const store = await newStore(kind);
 			const { partial, full } = await pair(data, store);
@@ -1133,6 +1156,7 @@ for (const kind of MEMORY_STORES) {
 describe("memory refusal and later delivery", () => {
 	for (const engine of ["hindsight-last-turn", "hindsight-append", "mnemopi"] as const) {
 		it(`${engine} keeps its position on a real range-read refusal and later delivers each owed turn once`, async () => {
+			using _cut = readFromCutInThisCase();
 			const data = await fixture(engine);
 			const store = await newStore({ kind: "file" });
 			const { partial } = await pair(data, store);
@@ -1169,6 +1193,7 @@ describe("memory refusal and later delivery", () => {
 
 	for (const engine of ["hindsight-last-turn", "mnemopi"] as const) {
 		it(`${engine} reports a refused recall without persisting a recall or changing retention state`, async () => {
+			using _cut = readFromCutInThisCase();
 			const data = await fixture(engine);
 			const store = await newStore({ kind: "file" });
 			const { partial } = await pair(data, store);
@@ -1201,6 +1226,7 @@ describe("memory refusal and later delivery", () => {
 	}
 
 	it("a queued Mnemopi retain stays with the session that queued it", async () => {
+		using _cut = readFromCutInThisCase();
 		const data = await fixture("mnemopi");
 		const store = await newStore({ kind: "file" });
 		const { partial } = await pair(data, store);
@@ -1247,6 +1273,7 @@ describe("memory refusal and later delivery", () => {
 
 	for (const damage of ["digest", "line-start", "line-size", "entry-id"] as const) {
 		it(`${damage} disagreement reports one defect and uses one operation-local full read, never a persistent refusal`, async () => {
+			using _cut = readFromCutInThisCase();
 			const data = await fixture("mnemopi");
 			const record = data.compaction.resume;
 			if (!record) throw new Error("Expected a valid source record");
@@ -1317,6 +1344,7 @@ describe("memory refusal and later delivery", () => {
 		},
 	] as const) {
 		it(`${refusal.kind} refusal logs its whole-read reason at info without reporting a transcript defect`, async () => {
+			using _cut = readFromCutInThisCase();
 			const data = await fixture("mnemopi");
 			const store = await newStore({ kind: "file" });
 			const { partial, full } = await pair(data, store);
@@ -1368,6 +1396,7 @@ describe("Hindsight full-session retain on a real partial open: failures, a queu
 	for (const consumer of ["auto", "forced"] as const) {
 		for (const failure of ["read", "send"] as const) {
 			it(`a ${consumer} retain whose ${failure} of the whole transcript fails is logged, moves neither cache nor position, and a later retain sends the full open's transcript`, async () => {
+				using _cut = readFromCutInThisCase();
 				const data = await fixture("hindsight-full-session");
 				const store = await newStore({ kind: "file" });
 				const { partial, full } = await pair(data, store);
@@ -1428,6 +1457,7 @@ describe("Hindsight full-session retain on a real partial open: failures, a queu
 		["forced", "send"],
 	] as const) {
 		it(`a ${consumer} retain whose held ${held} fails lets the retain queued behind it run, and every waiter settles`, async () => {
+			using _cut = readFromCutInThisCase();
 			const data = await fixture("hindsight-full-session");
 			const store = await newStore({ kind: "file" });
 			const { partial, full } = await pair(data, store);
@@ -1488,6 +1518,7 @@ describe("Hindsight full-session retain on a real partial open: failures, a queu
 		["auto", "read"],
 	] as const) {
 		it(`a conversation reset during a ${consumer} retain's held ${held} keeps the tracking it set, and the next retain reads the whole transcript again`, async () => {
+			using _cut = readFromCutInThisCase();
 			const data = await fixture("hindsight-full-session");
 			const store = await newStore({ kind: "file" });
 			const { partial, full } = await pair(data, store);
@@ -1546,6 +1577,7 @@ describe("Hindsight full-session retain on a real partial open: failures, a queu
 	}
 
 	it("tracking a failed session switch puts back during an auto retain's held read stays as put back, and its cache still serves the next retain", async () => {
+		using _cut = readFromCutInThisCase();
 		const data = await fixture("hindsight-full-session");
 		const store = await newStore({ kind: "file" });
 		const { partial, full } = await pair(data, store);
@@ -1606,6 +1638,7 @@ describe("Hindsight full-session retain on a real partial open: failures, a queu
 describe("SDK memory readers and range admission", () => {
 	for (const engine of ["hindsight-last-turn", "mnemopi"] as const) {
 		it(`${engine} reports missing recall bodies while the real provider still completes the turn`, async () => {
+			using _cut = readFromCutInThisCase();
 			const data = await fixture(engine);
 			const store = await newStore({ kind: "file" });
 			const { partial } = await pair(data, store);
@@ -1668,6 +1701,7 @@ describe("SDK memory readers and range admission", () => {
 	}
 
 	it("admits the same custom-backend consumer only after it supplies the exact-range capability", async () => {
+		using _cut = readFromCutInThisCase();
 		const data = await fixture("mnemopi");
 		const store = await newStore({ kind: "file" });
 		await installMemoryTranscript(store, data.bytes);
@@ -1705,6 +1739,11 @@ describe("SDK memory readers and range admission", () => {
 	});
 
 	it("refuses version 3 by version alone and opens the complete transcript for the new reader", async () => {
+		// The subject is the record this open refuses: with the read from the cut on, the open reads its suffix
+		// windows and takes the record, and the admission then refuses the version 3 state by its version alone, so
+		// the complete transcript is loaded for the new reader (INFRA-9191 review).
+		using _cut = readFromCutInThisCase();
+		using suffix = countSuffixReads();
 		await initSettings("mnemopi");
 		loadSessionReducers();
 		registerSessionReducer({ ...memoryTranscriptReducer, version: 3 }, { settings: memoryTranscriptSettings });
@@ -1714,10 +1753,15 @@ describe("SDK memory readers and range admission", () => {
 		} finally {
 			registerSessionReducer(memoryTranscriptReducer, { settings: memoryTranscriptSettings });
 		}
+		const before = suffix.count;
 		const opened = await SessionManager.open(data.file, data.dir.path(), new FileSessionStorage(), {
 			suppressBreadcrumb: true,
 		});
 		cleanup.push(() => opened.close());
+		// The open read windows back from the end to find the cut; a whole open reads none.
+		expect(suffix.count - before).toBeGreaterThan(0);
+		// It took the record: the open holds the session from the cut, not the whole transcript.
+		expect(opened.isHistoryLoaded()).toBe(false);
 		await opened.admitHistory();
 		expect(opened.isHistoryLoaded()).toBe(true);
 		const query = { recallTurns: 3 };
@@ -1745,6 +1789,7 @@ describe("SDK memory readers and range admission", () => {
 
 	it("refuses an older memory-transcript record at the SDK's own start, so a resumed role's first memory read answers as a full open", async () => {
 		// Without this refusal, a role resuming an older record would answer from a state it cannot read.
+		using _cut = readFromCutInThisCase();
 		await initSettings("mnemopi");
 		loadSessionReducers();
 		registerSessionReducer({ ...memoryTranscriptReducer, version: 3 }, { settings: memoryTranscriptSettings });
@@ -1773,6 +1818,11 @@ describe("SDK memory readers and range admission", () => {
 	});
 
 	it("counts a genuinely over-limit generated window as an omitted record, rather than a false partial admission", async () => {
+		// The subject is the admission this open makes no false form of: with the read from the cut on, the open
+		// reads its suffix windows, finds the over-limit window's compaction carries no record, and reads the
+		// session whole (INFRA-9191 review).
+		using _cut = readFromCutInThisCase();
+		using suffix = countSuffixReads();
 		await initSettings("mnemopi");
 		const dir = directory();
 		const storage = new FileSessionStorage();
@@ -1802,9 +1852,12 @@ describe("SDK memory readers and range admission", () => {
 			`MEMORY_RANGE_LIMIT ${JSON.stringify({ generated: 1, rejected: 1, bound: MEMORY_TRANSCRIPT_RANGE_LIMIT })}`,
 		);
 		await manager.close();
+		const before = suffix.count;
 		const opened = await SessionManager.open(file, dir.path(), storage, { suppressBreadcrumb: true });
 		cleanup.push(() => opened.close());
 		expect(opened.isHistoryLoaded()).toBe(true);
+		// It read windows back from the end before it declined; a whole open reads none.
+		expect(suffix.count - before).toBeGreaterThan(0);
 		expect(
 			(await readMemoryTranscript(opened, { recallTurns: 1 })).recallMessages!.map(
 				message => message.content.split(":")[0],

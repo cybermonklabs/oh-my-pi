@@ -54,7 +54,7 @@ beforeAll(async () => {
 });
 
 beforeEach(() => {
-	// The production default; only the tests of the logic that reads from a cut turn it on (readFromCutInThisFile).
+	// The production default; only the tests of the logic that reads from a cut turn it on (readFromCutInThisCase).
 	// Undefined on a build without the switch, where every open may read from a cut.
 	expect(SessionManager.readFromCut ?? false).toBe(false);
 });

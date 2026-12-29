@@ -16,10 +16,7 @@ import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-st
 import { TOOL_RESULT_PRUNE_CUSTOM_TYPE } from "@oh-my-pi/pi-coding-agent/session/tool-result-prunes";
 import { logger, stringifyDeepJson, TempDir } from "@oh-my-pi/pi-utils";
 import { deterministic, generateEveryKindSession, REOPEN_IDS, registerFoldedCards, user } from "./resume-tail-fixture";
-import { readFromCutInThisFile } from "../helpers/read-from-cut";
-
-// These tests exercise opens that read a session from its newest compaction's cut, off in production (INFRA-9191).
-readFromCutInThisFile();
+import { readFromCutInThisCase } from "../helpers/read-from-cut";
 
 const START = Date.parse("2026-12-01T00:00:00.000Z");
 afterAll(() => setSystemTime());
@@ -222,6 +219,9 @@ describe("a session with a usable earlier record", () => {
 
 describe("a partial manager past the limit", () => {
 	it("writes the compaction without a record, does not throw, and loads no more history", async () => {
+		// Pinned (INFRA-9191): the subject is the partial manager, which only a read from the newest compaction's cut
+		// makes. Without the limit such a manager throws where it has no usable base record (resume-record.ts).
+		using _cut = readFromCutInThisCase();
 		using dir = TempDir.createSync("@omp-span-limit-");
 		registerFoldedCards();
 		const undo = deterministic();

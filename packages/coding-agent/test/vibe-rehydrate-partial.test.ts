@@ -16,10 +16,7 @@ import { VIBE_LIFECYCLE_CUSTOM_TYPE, VIBE_LIFECYCLE_VERSION } from "@oh-my-pi/pi
 import { VIBE_CLI_AGENT, type VibeParentSession, VibeSessionRegistry } from "@oh-my-pi/pi-coding-agent/vibe/runtime";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { assistant, FullReadStorage, user } from "./session/resume-tail-fixture";
-import { readFromCutInThisFile } from "./helpers/read-from-cut";
-
-// These tests exercise opens that read a session from its newest compaction's cut, off in production (INFRA-9191).
-readFromCutInThisFile();
+import { readFromCutInThisCase } from "./helpers/read-from-cut";
 
 /** A worker the session spawned and ran a turn of: a restore registers it parked. */
 const PARKED = "VibeParked";
@@ -127,6 +124,7 @@ async function restore(file: string, dir: string, storage: SessionStorage) {
 }
 
 it("restores the Vibe workers recorded before the cut of a partially opened session, as a whole read does", async () => {
+	using _cut = readFromCutInThisCase();
 	const dir = tempDir.join("sessions");
 	const file = await longSession(dir);
 	const whole = await restore(file, dir, new FullReadStorage());

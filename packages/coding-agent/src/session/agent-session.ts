@@ -664,6 +664,7 @@ import {
 } from "./turn-persistence";
 import {
 	MODEL_FALLBACK_NOTICE_TYPE,
+	type ReplyEnd,
 	type RetryFallbackStateSnapshot,
 	type RouteHolds,
 	TurnRecovery,
@@ -7382,6 +7383,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.agent.steer(checkpointReminder);
 		}
 
+		// The reply's end, taken in emission order before anything below awaits: its place in the order replies ended
+		// and the kept turns it continued from. Its settle runs only after its notifications and its write, and a retry
+		// attempt, a turn kept or a new prompt that comes meanwhile must not change either
+		// (TurnRecovery.onAssistantSettledSuccessfully). Order 0 reads as older than every attempt.
+		let replyEnd: ReplyEnd = { order: 0, continuedFrom: [] };
 		// Local completion time for prompt→yield timing: stamped here, not by the
 		// provider, so the usage row's Δ is exact and provider-independent — some
 		// providers never report `duration` (gitlab-duo) or stamp `timestamp` at
@@ -7389,6 +7395,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (event.type === "message_end" && event.message.role === "assistant") {
 			event.message.completedAt = Date.now();
 			this.#tools.bindReplyToCapturedPrompt(event.message);
+			replyEnd = this.#recovery.noteReplyEnded();
 		}
 		// Turn-boundary maintenance awaits this commit before draining steering;
 		// extension notifications must not own or delay the persistence work.
@@ -7548,7 +7555,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						this.#maintenance.skipPostTurnMaintenanceAssistantTimestamp = assistantMsg.timestamp;
 					}
 				}
-				await this.#recovery.onAssistantSettledSuccessfully(assistantMsg);
+				await this.#recovery.onAssistantSettledSuccessfully(assistantMsg, replyEnd);
 				// Broker deployments: report this request's burn so the broker can
 				// attribute token usage per install. No-op with a local auth store.
 				this.#modelRegistry.authStorage.usage.observe({
