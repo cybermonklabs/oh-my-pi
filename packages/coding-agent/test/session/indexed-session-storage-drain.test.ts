@@ -437,4 +437,149 @@ describe("IndexedSessionStorage.drain of one path", () => {
 			stored: backend.files.get(source)?.includes("an answer the republished body carries"),
 		}).toEqual({ branched: true, heldWholeWrites: true, closedWhileHeld: false, stored: true });
 	});
+
+	it("a close after createBranchedSession waits for the queued publish of the file the branch left", async () => {
+		// The whole body above is an atomic rewrite; a store that publishes later takes a synchronous whole-body
+		// write as a queued publish instead (the first body of a session is one). It is this manager's write just
+		// as the rewrite is, and the close waits for it on the file the branch left, where no drain of the file the
+		// manager holds would reach it.
+		const { backend, storage } = await indexedStore();
+		const manager = SessionManager.create("/cwd", "/sessions/main", storage, { suppressBreadcrumb: true });
+		manager.appendMessage({ role: "user", content: "a question", timestamp: Date.now() });
+		manager.appendMessage(assistant("an answer the first published body carries"));
+		// The append queued the body; nothing has reached the backend yet, so the hold catches that publish.
+		const source = manager.getSessionFile() as string;
+		backend.held = source;
+		backend.holdsFull = true;
+		await until(() => backend.holding > 0, "the queued whole-body publish of the source reaching the backend");
+		const branch = manager.createBranchedSession(manager.getLeafId() as string);
+		let closed = false;
+		const close = manager.close().then(() => {
+			closed = true;
+		});
+		let closedWhileHeld: boolean;
+		try {
+			closedWhileHeld = await until(() => closed, "the close while the queued publish of the source is held").then(
+				() => true,
+				() => false,
+			);
+		} finally {
+			backend.release();
+			await close;
+		}
+		expect({
+			branched: branch !== undefined && branch !== source,
+			heldWholeWrites: backend.heldFulls > 0,
+			closedWhileHeld,
+			stored: backend.files.get(source)?.includes("an answer the first published body carries"),
+		}).toEqual({ branched: true, heldWholeWrites: true, closedWhileHeld: false, stored: true });
+	});
+
+	for (const held of ["the file it left", "the file it holds"] as const) {
+		it(`a close waits for a held whole-body write of ${held} only when the write is its own`, async () => {
+			// A switch drains the file it leaves, so nothing of this manager's is left on that file: a write another
+			// writer of it began afterwards is that writer's own, and a close that waited for it would stall for as
+			// long as that writer holds the file. The second case is the control: the same held write, made by the
+			// closing manager itself on the file it holds, still holds its close.
+			const { backend, storage } = await indexedStore();
+			const manager = SessionManager.create("/cwd", "/sessions/main", storage, { suppressBreadcrumb: true });
+			manager.appendMessage({ role: "user", content: "a question", timestamp: Date.now() });
+			manager.appendMessage(assistant("an answer"));
+			await manager.flush();
+			const former = manager.getSessionFile() as string;
+			const target = SessionManager.create("/cwd", "/sessions/target", storage, { suppressBreadcrumb: true });
+			target.appendMessage({ role: "user", content: "the target's question", timestamp: Date.now() });
+			target.appendMessage(assistant("the target's answer"));
+			await target.flush();
+			const current = target.getSessionFile() as string;
+			await target.close();
+			await manager.setSessionFile(current);
+			const left = manager.getLeftSessions().map(entry => entry.file);
+			const writer =
+				held === "the file it left"
+					? await SessionManager.open(former, "/sessions/main", storage, { suppressBreadcrumb: true })
+					: manager;
+			backend.held = writer.getSessionFile() as string;
+			backend.holdsFull = true;
+			const rewriting = writer.rewriteEntries().catch(() => undefined);
+			await until(() => backend.holding > 0, "the whole-body write reaching the backend");
+			let closed = false;
+			const close = manager.close().then(() => {
+				closed = true;
+			});
+			let closedWhileHeld: boolean;
+			try {
+				closedWhileHeld = await until(() => closed, "the close while that whole-body write is on the wire").then(
+					() => true,
+					() => false,
+				);
+			} finally {
+				backend.release();
+				await Promise.all([close, rewriting]);
+				if (writer !== manager) await writer.close();
+			}
+			expect({ switchedAwayFrom: left, heldWholeWrites: backend.heldFulls, closedWhileHeld }).toEqual({
+				switchedAwayFrom: [former],
+				heldWholeWrites: 1,
+				closedWhileHeld: held === "the file it left",
+			});
+		});
+	}
+
+	it("a close already draining returns while a new writer of the file it left holds that file", async () => {
+		// The same new writer, starting after the close has entered its first drain of the file it holds: the close
+		// has nothing of its own left on the file it switched away from, whenever that writer began.
+		const { backend, storage } = await indexedStore();
+		const manager = SessionManager.create("/cwd", "/sessions/main", storage, { suppressBreadcrumb: true });
+		manager.appendMessage({ role: "user", content: "a question", timestamp: Date.now() });
+		manager.appendMessage(assistant("an answer"));
+		await manager.flush();
+		const former = manager.getSessionFile() as string;
+		const target = SessionManager.create("/cwd", "/sessions/target", storage, { suppressBreadcrumb: true });
+		target.appendMessage({ role: "user", content: "the target's question", timestamp: Date.now() });
+		target.appendMessage(assistant("the target's answer"));
+		await target.flush();
+		const current = target.getSessionFile() as string;
+		await target.close();
+		await manager.setSessionFile(current);
+		const writer = await SessionManager.open(former, "/sessions/main", storage, { suppressBreadcrumb: true });
+		const drain = storage.drain.bind(storage);
+		let draining = false;
+		const proceed = Promise.withResolvers<void>();
+		storage.drain = async path => {
+			if (path === current && !draining) {
+				draining = true;
+				await proceed.promise;
+			}
+			return await drain(path);
+		};
+		let closed = false;
+		const close = manager.close().then(() => {
+			closed = true;
+		});
+		let rewriting: Promise<void> | undefined;
+		let closedWhileHeld: boolean;
+		try {
+			await until(() => draining, "the close reaching its first drain of the file it holds");
+			backend.held = former;
+			backend.holdsFull = true;
+			rewriting = writer.rewriteEntries().catch(() => undefined);
+			await until(() => backend.holding > 0, "the new writer's whole-body write reaching the backend");
+			proceed.resolve();
+			closedWhileHeld = await until(() => closed, "the close while the new writer holds the file it left").then(
+				() => true,
+				() => false,
+			);
+		} finally {
+			proceed.resolve();
+			backend.release();
+			await Promise.all([close, rewriting]);
+			await writer.close();
+			storage.drain = drain;
+		}
+		expect({ closedWhileHeld, heldWholeWrites: backend.heldFulls }).toEqual({
+			closedWhileHeld: true,
+			heldWholeWrites: 1,
+		});
+	});
 });

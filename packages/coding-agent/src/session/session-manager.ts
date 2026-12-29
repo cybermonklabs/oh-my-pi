@@ -2991,6 +2991,13 @@ export class SessionManager {
 	/** Outstanding confirmations of appends a deferring backend accepted. */
 	readonly #pendingAppendConfirmations = new Set<Promise<void>>();
 	/**
+	 * Every other write this manager started that has not settled: a whole-body publish, of the file it holds now or
+	 * of one it left (a branch: see {@link createBranchedSession}). A write is this manager's own by the write, not
+	 * by its path: a close waits for these ({@link #settleOwnWrites}) and for nothing a later writer of any of those
+	 * paths began.
+	 */
+	readonly #pendingOwnWrites = new Set<Promise<void>>();
+	/**
 	 * The unsaved entries a {@link newSession} refused to abandon, as the
 	 * entries generation and length then; a second call for the same entries
 	 * switches anyway.
@@ -3797,20 +3804,6 @@ export class SessionManager {
 	/** The path a close drains: the current file, else the one {@link dropSession} deleted while it was current. */
 	#closingPath(): string | undefined {
 		return this.#sessionFile ?? this.#droppedSessionFile;
-	}
-
-	/**
-	 * Every path a close drains: {@link #closingPath}, and each session this manager left whose writes no switch
-	 * drained (a branch: see {@link createBranchedSession}). A write queued on a file this manager left is this
-	 * manager's own, and nothing else waits for it, so a close that drained the current file alone could return
-	 * while it was still on the wire.
-	 */
-	#closingPaths(): string[] {
-		const paths = new Set<string>();
-		const closing = this.#closingPath();
-		if (closing) paths.add(closing);
-		for (const left of this.#leftSessions.values()) paths.add(left.file);
-		return [...paths];
 	}
 
 	/** Whether this manager owes a move off the file it has now ({@link #moveOffOwed}). */
@@ -5314,6 +5307,35 @@ export class SessionManager {
 		}
 	}
 
+	/**
+	 * Record `write` as a write this manager started ({@link #pendingOwnWrites}) until it settles, and hand it back
+	 * unchanged. The record is the write itself, so it covers the file this manager holds now and any it leaves
+	 * before the write lands, and never covers a write another manager of the same path began.
+	 */
+	#trackOwnWrite<T>(write: Promise<T>): Promise<T> {
+		const settled = write.then(
+			() => undefined,
+			() => undefined,
+		);
+		this.#pendingOwnWrites.add(settled);
+		void settled.finally(() => this.#pendingOwnWrites.delete(settled));
+		return write;
+	}
+
+	/**
+	 * Wait for every write this manager started that has not settled: its appends' confirmations and its whole-body
+	 * publishes ({@link #pendingOwnWrites}), whatever path each lands on. A write that one of them starts (the
+	 * append a published rewrite leaves) is waited for by the next pass: at most GAP_DRAIN_PASSES passes. Reports
+	 * no failure; each write reports its own (see {@link #noteDiskFailure}).
+	 */
+	async #settleOwnWrites(): Promise<void> {
+		for (let pass = 0; pass < GAP_DRAIN_PASSES; pass++) {
+			const pending = [...this.#pendingOwnWrites, ...this.#pendingAppendConfirmations];
+			if (pending.length === 0) return;
+			await Promise.allSettled(pending);
+		}
+	}
+
 	#closeWriterEventually(): void {
 		const writer = this.#writer;
 		this.#writer = undefined;
@@ -6310,6 +6332,7 @@ export class SessionManager {
 			onSettle?.(false);
 			return;
 		}
+		this.#trackOwnWrite(confirmed);
 		void confirmed
 			.then(() => {
 				if (generation !== this.#deferredPublishGen) {
@@ -6725,17 +6748,19 @@ export class SessionManager {
 
 		const startEpoch = this.#diskEpoch;
 		const outcome: FencedRewriteOutcome =
-			(await this.#scheduleDiskWork(
-				async () => {
-					const rewrite = await this.#runFencedAtomicRewrite(startEpoch, queuedRecovery);
-					if (rewrite === "published") {
-						this.#fileIsCurrent = true;
-						this.#materializeBreadcrumb();
-						this.#hasTitleSlot = true;
-					}
-					return rewrite;
-				},
-				{ epoch: startEpoch },
+			(await this.#trackOwnWrite(
+				this.#scheduleDiskWork(
+					async () => {
+						const rewrite = await this.#runFencedAtomicRewrite(startEpoch, queuedRecovery);
+						if (rewrite === "published") {
+							this.#fileIsCurrent = true;
+							this.#materializeBreadcrumb();
+							this.#hasTitleSlot = true;
+						}
+						return rewrite;
+					},
+					{ epoch: startEpoch },
+				),
 			)) ?? "skipped";
 		switch (outcome) {
 			case "published":
@@ -10550,10 +10575,14 @@ export class SessionManager {
 			// transcript keeps the claim until it is sent (see #unhold), so its
 			// send is fenced the same way.
 			if (!this.#heldBasis) this.#releaseSessionClaim();
+			// Every write this manager started settles here, whatever file it lands on: the file this manager holds
+			// now, and one it left with a write still on the wire (a branch: see createBranchedSession). A write
+			// another writer of those files began is that writer's to wait for, so a close never waits behind it.
+			await this.#settleOwnWrites();
 			// SQL storage deletes its lease row after the release, giving up after
 			// 2 s; waiting for it lets a clean exit free the session at once. The
 			// release reports its own failure, and every write settled above.
-			for (const path of this.#closingPaths()) await this.#storage.drain(path).catch(() => undefined);
+			await this.#storage.drain(this.#closingPath()).catch(() => undefined);
 			this.#forgetMoveOffs();
 			// The journal's last write (and its spend summary) has landed or failed: a reader may read its summary
 			// now. A held transcript settles when it is sent or dropped (see #heldSent, #dropHeld).
@@ -11207,7 +11236,7 @@ export class SessionManager {
 		// tail) to become durable so a graceful shutdown does not exit while
 		// a fire-and-forget publish is still on the wire.
 		await this.#scheduleDiskWork(async () => {
-			for (const path of this.#closingPaths()) await this.#storage.drain(path);
+			await this.#storage.drain(this.#closingPath());
 		}).catch(() => undefined);
 		await Promise.all(this.#pendingAppendConfirmations);
 		// A parent follow publishes this transcript in the parent's sibling before the claim goes.

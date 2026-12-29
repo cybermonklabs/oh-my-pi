@@ -1088,6 +1088,96 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 			expect((await db.leases(ID)).map(lease => lease.pid)).toEqual([process.pid]);
 		}, 30_000);
 
+		it("takes back the lease row its own lost answer committed, which no other store may take", async () => {
+			// The other half of a claim that fails inside its transaction: there the insert rolls back, here it
+			// commits and the connection dies before the answer reaches the store. The claim runs again on a new
+			// connection, as every store transaction does, and the row it meets is the one its lost answer wrote,
+			// under its own holder: it takes that row, so the acquire answers held, writes land under it, and no
+			// other store may take it while it is fresh. The injection counter is the control: a case where the
+			// loss never fired would read the same claim with no commit lost.
+			await using db = await openLeaseDb(adapter, url ?? "");
+			const file = sessionFile(db);
+			let losses = 0;
+			const connectionLost = Object.assign(
+				new Error("test connection lost after the commit"),
+				adapter === "postgres" ? { code: "ERR_POSTGRES_CONNECTION_CLOSED" } : { code: "ECONNRESET" },
+			);
+			// On PostgreSQL the store sends its own COMMIT on a reserved connection; on MySQL the driver commits
+			// when the transaction's callback returns. The loss is injected right after either, once.
+			const storage = await db.open({
+				lease: STILL,
+				wrap(client) {
+					const wrap = (
+						inner: SqlSessionStorageTransaction,
+						seen: { insert: boolean },
+					): SqlSessionStorageTransaction => ({
+						async unsafe(query, values) {
+							const result = await inner.unsafe(query, values);
+							if (
+								/^INSERT INTO /i.test(query) &&
+								query.includes(db.leaseTable) &&
+								(values?.includes(ID) ?? false)
+							) {
+								seen.insert = true;
+							} else if (seen.insert && losses === 0 && /^\s*COMMIT/i.test(query)) {
+								seen.insert = false;
+								losses++;
+								throw connectionLost;
+							}
+							return result;
+						},
+					});
+					return {
+						options: client.options,
+						unsafe: (query, values) => client.unsafe(query, values),
+						async transaction(callback) {
+							const seen = { insert: false };
+							await client.transaction(transaction => callback(wrap(transaction, seen)));
+							if (!seen.insert || losses > 0) return;
+							losses++;
+							throw connectionLost;
+						},
+						end: () => client.end?.() ?? Promise.resolve(),
+						...reserveWrapped(client, connection => wrap(connection, { insert: false })),
+					};
+				},
+			});
+			const outcome = await Promise.resolve(storage.acquireSessionClaim?.(ID, file)).then(
+				value => (value === null || value === undefined ? "refused" : typeof value),
+				() => "threw",
+			);
+			const left = await db.leases(ID);
+			const other = await db.open({ lease: STILL });
+			const taken = await other.acquireSessionClaim?.(ID, file, { waitMs: 0 });
+			const again = await storage.acquireSessionClaim?.(ID, file);
+			try {
+				await storage.writeText(file, transcript(ID, "written under the row it took back"));
+				await storage.drain();
+				expect({
+					losses,
+					outcome,
+					rows: left.length,
+					pid: left[0]?.pid,
+					taken: taken ? typeof taken : "refused",
+					again: again ? typeof again : "refused",
+					written: (await db.row(file))?.content.includes("written under the row it took back"),
+				}).toEqual({
+					losses: 1,
+					outcome: "function",
+					rows: 1,
+					pid: process.pid,
+					taken: "refused",
+					again: "function",
+					written: true,
+				});
+			} finally {
+				taken?.();
+				again?.();
+				await storage.drain().catch(() => undefined);
+				await other.drain().catch(() => undefined);
+			}
+		}, 60_000);
+
 		it("lets a released row whose delete gave up expire while the store holds another session, so another store claims it", async () => {
 			await using db = await openLeaseDb(adapter, url ?? "");
 			const storage = await db.open({ lease: SHORT });

@@ -1,9 +1,9 @@
 /**
  * `SessionManager.setSessionFile` with a claim on SQL storage that claims sessions, where #66's records of the
  * sessions a manager left and its appends to a left session (`appendCustomEntriesToFile`, a stopped work pool's
- * discards) meet the release's writer claim. Runs against SQLite always and against PostgreSQL and MySQL when
- * `OMP_TEST_SQL_POSTGRES_URL` / `OMP_TEST_SQL_MYSQL_URL` name a database; a lease taken over needs a lease row, so
- * that case runs on PostgreSQL and MySQL only.
+ * discards) meet the release's writer claim, and what the close after such a switch waits for. Runs against SQLite
+ * always and against PostgreSQL and MySQL when `OMP_TEST_SQL_POSTGRES_URL` / `OMP_TEST_SQL_MYSQL_URL` name a
+ * database; a lease taken over needs a lease row, so that case and the close cases run on PostgreSQL and MySQL only.
  */
 import { describe, expect, it } from "bun:test";
 import * as path from "node:path";
@@ -15,6 +15,8 @@ import type {
 	SqlSessionStorageTransaction,
 } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import {
+	type GatedClient,
+	gatedClient,
 	LEASE_BACKENDS,
 	type LeaseDb,
 	LeaseProcess,
@@ -1243,5 +1245,92 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 			await manager.close();
 			await parentManager.close();
 		}, 60_000);
+	});
+}
+
+for (const { adapter, url } of ROW_LEASE_BACKENDS) {
+	describe.skipIf(!url)(`a close after a switch, on SQL storage (${adapter})`, () => {
+		for (const heldFormer of [true, false]) {
+			it(
+				heldFormer
+					? "returns while a new writer of the session it left holds that session"
+					: "returns while another writer holds a session it never opened",
+				async () => {
+					// The switch drained the session it left, so this manager owes that file nothing: whoever writes it
+					// next writes for itself. A close that waited for the file's writes instead of its own would stay
+					// pending for as long as the new writer holds it, and an agent's exit would wait with it. The
+					// second case, a file this manager never opened, is the control the finding was read against: a
+					// close that returns there and not here is waiting on the path, not on its own write.
+					await using db = await openLeaseDb(adapter, url ?? "");
+					const parentId = Bun.randomUUIDv7();
+					const workerId = Bun.randomUUIDv7();
+					const otherId = Bun.randomUUIDv7();
+					const former = fileOf(db, parentId);
+					const current = fileOf(db, workerId);
+					const unrelated = fileOf(db, otherId);
+					let gate: GatedClient | undefined;
+					const store = await db.open({
+						lease: STILL,
+						wrap(client) {
+							gate = gatedClient(client, /^INSERT INTO \S*_blobs \([^)]*\) VALUES/, "before");
+							return gate.client;
+						},
+					});
+					if (!gate) throw new Error("the store took no gated client");
+					await store.writeText(former, transcript(parentId, "before the switch"));
+					await store.writeText(current, transcript(workerId, "the switch target"));
+					await store.writeText(unrelated, transcript(otherId, "another session"));
+					const manager = await SessionManager.open(former, path.dirname(former), store, {
+						suppressBreadcrumb: true,
+					});
+					await manager.claimOpenedSession();
+					await manager.setSessionFile(current, { claim: { waitMs: 1_000 } });
+					expect({
+						file: manager.getSessionFile(),
+						left: manager.getLeftSessions().map(entry => entry.file),
+					}).toEqual({ file: current, left: [former] });
+
+					// The new writer holds its own lease on the file it writes, and its image's insert waits at the
+					// gate, so its whole-body write stays on the wire for as long as the case wants.
+					const held = heldFormer ? former : unrelated;
+					const holderId = heldFormer ? parentId : otherId;
+					const release = await store.acquireSessionClaim?.(holderId, held);
+					if (!release) throw new Error("the new writer took no lease on the file it writes");
+					const image = Buffer.from(`the new writer's image: ${adapter} ${heldFormer}`);
+					const hash = new Bun.SHA256().update(image).digest("hex");
+					gate.close();
+					store.blobTier.store(hash, image, "image/png", held);
+					const writing = store.writeText(held, transcript(holderId, `republished with blob:sha256:${hash}`));
+					let closing: Promise<void> | undefined;
+					let closedWhileHeld: boolean;
+					try {
+						await Promise.race([
+							gate.paused(),
+							writing.then(() => {
+								throw new Error("the new writer's write passed the gate");
+							}),
+						]);
+						let returned = false;
+						closing = manager.close().then(() => {
+							returned = true;
+						});
+						closedWhileHeld = await until(() => returned, 2_500).then(
+							() => true,
+							() => false,
+						);
+					} finally {
+						gate.open();
+						await Promise.all([closing, writing]);
+						release();
+						await store.drain(held);
+					}
+					expect({
+						closedWhileHeld,
+						republished: (await db.row(held))?.content.includes(hash),
+					}).toEqual({ closedWhileHeld: true, republished: true });
+				},
+				60_000,
+			);
+		}
 	});
 }
