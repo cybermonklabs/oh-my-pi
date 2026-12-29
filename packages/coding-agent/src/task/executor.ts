@@ -129,6 +129,7 @@ import { SKILL_PROMPT_MESSAGE_TYPE } from "../session/messages";
 import { SessionManager, type SessionPersistenceView } from "../session/session-manager";
 import { maskStoredData } from "../session/session-entry-mask";
 import { artifactKey, defaultSessionStorage, type SessionStorage } from "../session/session-storage";
+import type { SessionStoreInput } from "../session/writer-lease";
 import { truncateTail } from "@oh-my-pi/pi-tui/tools/streaming-output";
 import {
 	AUTO_THINKING,
@@ -607,7 +608,7 @@ export interface ExecutorOptions {
 	 * the parent session's (`sessionTreeStorage` in session/session-storage.ts). Omitted: the
 	 * default session storage.
 	 */
-	sessionStorage?: SessionStorage;
+	sessionStorage?: SessionStoreInput;
 	persistArtifacts?: boolean;
 	artifactsDir?: string;
 	eventBus?: EventBus;
@@ -5011,7 +5012,7 @@ async function runSubprocessOnThisThread(options: SubagentRunOptions): Promise<S
 	 * and the key it opens. An open that rejects leaves this set and {@link runTranscript} unset, and
 	 * the store is asked whether anything of the run is there.
 	 */
-	let plannedTranscript: { sessionFile: string | undefined; storage: SessionStorage } | undefined;
+	let plannedTranscript: { sessionFile: string | undefined; storage: SessionStoreInput } | undefined;
 	/** What the run threw, when it died on a thrown error rather than on one its drive reported. */
 	let failure: unknown;
 	/** Whether the run reached its drive: a failure before it is its setup's, one after it the run's own. */

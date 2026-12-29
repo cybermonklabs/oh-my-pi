@@ -1936,20 +1936,24 @@ describe("runGcCommand cold-session archive", () => {
 		expect(await fs.readdir(path.dirname(session))).toEqual(["rollback-corrupt"]);
 	});
 
-	test("does not publish a partial restored journal when the rollback destination fails", async () => {
-		const session = await writeSession(root, "project", "rollback-write", "complete", { ageDays: 90 });
+	// Archive one session whose artifact move fails, so gc rolls the transcript back to its live path with
+	// `publishFaults(livePath)` in force over the calls that can land a file there; then nothing may be at the live
+	// path, the archive must still hold the whole transcript, and no staging file may be left beside it.
+	async function expectFailedRollbackPublishesNothing(
+		name: string,
+		publishFaults: (livePath: string) => Array<{ mockRestore(): void }>,
+	) {
+		const session = await writeSession(root, "project", name, "complete", { ageDays: 90 });
 		const original = await Bun.file(session).bytes();
 		const artifacts = session.slice(0, -".jsonl".length);
 		await Bun.write(path.join(artifacts, "0.bash.log"), "retained artifact");
-		const archive = path.join(root, "archive", "sessions", "project", "rollback-write.jsonl.gz");
-		const rename = fs.rename.bind(fs);
-		const renameSpy = spyOn(fs, "rename").mockImplementation(async (source, destination) => {
-			if (String(destination) === session) throw new Error("rollback publish failed");
-			await rename(source, destination);
-		});
-		const cpSpy = spyOn(fs, "cp").mockImplementation(async () => {
-			throw new Error("artifact move failed");
-		});
+		const archive = path.join(root, "archive", "sessions", "project", `${name}.jsonl.gz`);
+		const spies = [
+			...publishFaults(session),
+			spyOn(fs, "cp").mockImplementation(async () => {
+				throw new Error("artifact move failed");
+			}),
+		];
 		let result: GcResult;
 		try {
 			result = await runGcCommand({
@@ -1963,15 +1967,67 @@ describe("runGcCommand cold-session archive", () => {
 				},
 			});
 		} finally {
-			cpSpy.mockRestore();
-			renameSpy.mockRestore();
+			for (const spy of spies) spy.mockRestore();
 		}
 
 		expect(result.archive?.archived).toBe(0);
 		expect(result.archive?.errors).toEqual([`${session}: artifact move failed`]);
 		expect(await Bun.file(session).exists()).toBe(false);
 		expect(new Uint8Array(gunzipSync(await Bun.file(archive).bytes()))).toEqual(original);
-		expect(await fs.readdir(path.dirname(session))).toEqual(["rollback-write"]);
+		expect(await fs.readdir(path.dirname(session))).toEqual([name]);
+	}
+
+	test("does not publish a partial restored journal when the rollback destination fails", async () => {
+		// Every call that can put a file at the live path fails there, whichever of them the publish uses.
+		const { link, rename } = { link: fs.link.bind(fs), rename: fs.rename.bind(fs) };
+		await expectFailedRollbackPublishesNothing("rollback-write", session => [
+			spyOn(fs, "rename").mockImplementation(async (source, destination) => {
+				if (String(destination) === session) throw new Error("rollback publish failed");
+				await rename(source, destination);
+			}),
+			spyOn(fs, "link").mockImplementation(async (source, destination) => {
+				if (String(destination) === session) throw new Error("rollback publish failed");
+				await link(source, destination);
+			}),
+		]);
+	});
+
+	test("does not publish a partial restored journal when the copy a linkless filesystem falls back to fails", async () => {
+		// No hard links (EPERM), so the publish copies; the copy makes the live path, writes part of the
+		// transcript, and runs out of space. The fault is put on whichever way the copy writes the live path: an
+		// exclusive open and its writes, or `copyFile` with `COPYFILE_EXCL`.
+		const { link, open, copyFile } = {
+			link: fs.link.bind(fs),
+			open: fs.open.bind(fs),
+			copyFile: fs.copyFile.bind(fs),
+		};
+		await expectFailedRollbackPublishesNothing("rollback-copy", session => [
+			spyOn(fs, "link").mockImplementation(async (source, destination) => {
+				if (String(destination) === session) {
+					throw Object.assign(new Error("operation not permitted"), { code: "EPERM" });
+				}
+				await link(source, destination);
+			}),
+			spyOn(fs, "open").mockImplementation(async (file, flags, mode) => {
+				const handle = await open(file, flags, mode);
+				if (String(file) !== session || flags !== "wx") return handle;
+				const write = handle.write.bind(handle);
+				Object.defineProperty(handle, "write", {
+					value: async (buffer: Uint8Array, offset: number, length: number) => {
+						await write(buffer, offset, Math.min(length, 16));
+						throw Object.assign(new Error("no space left on device"), { code: "ENOSPC" });
+					},
+				});
+				return handle;
+			}),
+			spyOn(fs, "copyFile").mockImplementation(async (source, destination, mode) => {
+				if (String(destination) === session) {
+					await Bun.write(session, '{"type":"session","id":"partial');
+					throw Object.assign(new Error("no space left on device"), { code: "ENOSPC" });
+				}
+				await copyFile(source, destination, mode);
+			}),
+		]);
 	});
 
 	test("skips archiving parent sessions with live nested sessions", async () => {

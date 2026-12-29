@@ -1,7 +1,7 @@
 import { afterEach, expect, it, spyOn, vi } from "bun:test";
 import * as fs from "node:fs";
 import { listTreeJournals } from "@oh-my-pi/pi-coding-agent/modes/subagent-spend-tracker";
-import { artifactsCopyPending, copySessionArtifacts } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { artifactsCopyPending } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import {
 	artifactsTreeScope,
 	FileSessionStorage,
@@ -12,6 +12,7 @@ import { copyTranscript } from "@oh-my-pi/pi-coding-agent/session/session-transc
 import { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { logger, TempDir } from "@oh-my-pi/pi-utils";
 import { SQL } from "bun";
+import { copyArtifactsUnderLease } from "./tree-under-lease";
 
 afterEach(() => vi.restoreAllMocks());
 
@@ -40,7 +41,7 @@ it("keeps a short SQLite tree pending when neither client refresh can see its mi
 		const refresh = spyOn(reader, "refresh").mockRejectedValueOnce(fault("EIO", "copy refresh failed"));
 		refresh.mockRejectedValueOnce(fault("EIO", "marker refresh failed"));
 		const warn = spyOn(logger, "warn");
-		await copySessionArtifacts(`${from}.jsonl`, `${to}.jsonl`, reader);
+		await copyArtifactsUnderLease(reader, `${from}.jsonl`, `${to}.jsonl`);
 		expect(refresh).toHaveBeenCalledTimes(2);
 		refresh.mockRestore();
 
@@ -71,7 +72,7 @@ it("keeps a filesystem copy pending when a tool artifact occupies a missing jour
 		path: `${to}/nested`,
 	});
 
-	await copySessionArtifacts(`${from}.jsonl`, `${to}.jsonl`, storage);
+	await copyArtifactsUnderLease(storage, `${from}.jsonl`, `${to}.jsonl`);
 	const { unmarked } = await markUncopiedJournals(storage, from, to);
 	expect(await storage.readText(`${to}/nested`)).toBe("tool artifact\n");
 	expect(await listTreeJournals(storage, `${to}.jsonl`)).toEqual([`${to}/Kept.jsonl`]);
@@ -126,7 +127,7 @@ it("keeps a filesystem copy pending when a directory occupies the journal leaf",
 	await storage.writeTextAtomic(`${to}/Kept.jsonl`, "kept\n", { spendCost: 3 });
 	await fs.promises.mkdir(`${to}/Lost.jsonl`);
 
-	await copySessionArtifacts(`${from}.jsonl`, `${to}.jsonl`, storage);
+	await copyArtifactsUnderLease(storage, `${from}.jsonl`, `${to}.jsonl`);
 
 	expect(await listTreeJournals(storage, `${to}.jsonl`)).toEqual([`${to}/Kept.jsonl`]);
 	expect(await storage.readText(`${to}/Kept.jsonl`)).toBe("kept\n");
@@ -163,7 +164,7 @@ it.each(["EACCES", "ENOENT"])("tries the next in-memory marker after candidate r
 	});
 	const warn = spyOn(logger, "warn");
 
-	await copySessionArtifacts(`${from}.jsonl`, `${to}.jsonl`, storage);
+	await copyArtifactsUnderLease(storage, `${from}.jsonl`, `${to}.jsonl`);
 	expect([...stat.mock.calls, ...read.mock.calls].map(([file]) => file)).toContain(first);
 	stat.mockRestore();
 	read.mockRestore();
@@ -185,7 +186,7 @@ it("warns and holds a filesystem fork pending when its source symlink cannot be 
 	await storage.writeTextAtomic(source, "source\n");
 	await fs.promises.symlink(source, alias);
 	await storage.writeTextAtomic(temp.join("actual/Worker.jsonl"), "worker\n", { spendCost: 3 });
-	await copySessionArtifacts(alias, good, storage);
+	await copyArtifactsUnderLease(storage, alias, good);
 	expect(await listTreeJournals(storage, good)).toEqual([temp.join("good/Worker.jsonl")]);
 	expect(artifactsCopyPending(good)).toBe(false);
 
@@ -195,7 +196,7 @@ it("warns and holds a filesystem fork pending when its source symlink cannot be 
 		return resolve(...args);
 	}) as typeof resolve);
 	const warn = spyOn(logger, "warn");
-	await copySessionArtifacts(alias, bad, storage);
+	await copyArtifactsUnderLease(storage, alias, bad);
 	expect(denied).toHaveBeenCalledWith(alias);
 	expect(await listTreeJournals(storage, bad)).toEqual([]);
 	expect({
@@ -224,7 +225,7 @@ it("warns and marks an in-memory journal when the destination writer reports ENO
 		return writeTextAtomic(file, text, options);
 	});
 	const warn = spyOn(logger, "warn");
-	await copySessionArtifacts(`${from}.jsonl`, `${to}.jsonl`, storage);
+	await copyArtifactsUnderLease(storage, `${from}.jsonl`, `${to}.jsonl`);
 
 	expect(await storage.readText(source)).toBe("lost\n");
 	const spend = await storage.readSpend([`${to}/Kept.jsonl`, target]);
@@ -325,7 +326,7 @@ it.each([
 		});
 	}
 
-	await copySessionArtifacts(`${from}.jsonl`, `${to}.jsonl`, storage);
+	await copyArtifactsUnderLease(storage, `${from}.jsonl`, `${to}.jsonl`);
 
 	expect(removed).toBe(true);
 	expect(await storage.readText(source)).toBe("lost\n");

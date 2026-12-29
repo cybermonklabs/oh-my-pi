@@ -2,6 +2,7 @@ import { toError } from "@oh-my-pi/pi-utils";
 import { mapWithConcurrencyLimitAllSettled } from "../task/parallel";
 import {
 	IndexedSessionStorage,
+	type SessionKeyGuard,
 	type SessionStorageBackend,
 	type SessionStorageBackendScope,
 	type SessionStorageChunk,
@@ -20,6 +21,8 @@ import {
 	MAX_SESSION_HEADER_NESTING,
 	MAX_STORED_SESSION_ID_CHARS,
 	SESSION_HEADER_PREFIX_BYTES,
+	SESSION_HEADER_READ_LIMIT,
+	SessionKeyReplacedError,
 	SessionReadConflictError,
 	SessionWriteConflictError,
 	sessionIdRowKey,
@@ -511,6 +514,47 @@ local function bound_spend(file, meta, generation, path)
 	return summary
 end`;
 
+// The check of a guarded write (`SessionKeyGuard`), which the script that
+// writes runs before its first write, so no other client's write to the key
+// can land between the check and the write. `want` is "" for no guard, "="
+// and the id the key's header must name, or "!" for an id no header can match
+// here (see `guardArguments`); `holds` is "", or "=" and the bytes the key may
+// hold instead (just "=" for an empty or missing key). The header is read as
+// `#storedHeaderId` in `indexed-session-storage.ts` reads it with
+// `sessionHeaderIdInPrefix`: the line `header_line` gives (the first, or the
+// second past a title slot) of the key's first SESSION_HEADER_PREFIX_BYTES,
+// or, when those hold no whole one, of its first SESSION_HEADER_READ_LIMIT
+// bytes. Its id is compared byte for byte, neither folded nor capped as
+// `header_id` reads it for the id rows. A header line `decode_line` cannot
+// decode (nested more than MAX_SESSION_HEADER_NESTING levels) names no id
+// here, so a write to it is refused. `key_refused` gives true and the id the
+// header names (false for none) when the write must be refused, else false.
+// A script that refuses returns {"replaced", that id, the mark} (see
+// indexMode) and has written nothing.
+const KEY_GUARD = `local function key_refused(key, want, holds)
+	if want == "" then
+		return false
+	end
+	local size = redis.call("STRLEN", key)
+	if holds ~= "" and size == #holds - 1
+		and (size == 0 or redis.call("GETRANGE", key, 0, size - 1) == string.sub(holds, 2)) then
+		return false
+	end
+	if size == 0 then
+		return true, false
+	end
+	local line = header_line(redis.call("GETRANGE", key, 0, ${SESSION_HEADER_PREFIX_BYTES - 1}))
+	if not line and size > ${SESSION_HEADER_PREFIX_BYTES} then
+		line = header_line(redis.call("GETRANGE", key, 0, ${SESSION_HEADER_READ_LIMIT - 1}))
+	end
+	local entry = line and decode_line(line)
+	local id = type(entry) == "table" and entry.type == "session" and type(entry.id) == "string" and entry.id or false
+	if id and want == "=" .. id then
+		return false
+	end
+	return true, id
+end`;
+
 // Every script that writes a session's mtime keeps its write generation, the
 // value `<token> <mtime>` under its path in the generation hash: a full write
 // or a move gives it the new token its caller passes, an append or a title
@@ -523,18 +567,26 @@ end`;
 // PATH_INDEX); ARGV the content, the session's path, its mtime, "1" with its
 // title metadata (else "0" and ""), the size the write expects the key to have
 // ("" for any, -1 for none), the new generation's token, the id the content's
-// header names ("" for none) and the spend summary ("" for none; see
-// SPEND_FIELD). Returns {1, the content's byte length,
-// the mark} (see indexMode); a size other than the expected writes nothing and
-// returns {0, the size or -1, the mark}. On a filling or enabled prefix every
-// actual metadata/index type and command is checked before SET. An unmarked
-// prefix keeps the base's hash reads and SET/metadata order, including errors.
+// header names ("" for none), the spend summary ("" for none; see
+// SPEND_FIELD), and the guard's `want` and `holds` (see KEY_GUARD), which a
+// refusal answers before anything else. Returns {1, the content's byte
+// length, the mark} (see indexMode); a size other than the expected writes
+// nothing and returns {0, the size or -1, the mark}. On a filling or enabled
+// prefix every actual metadata/index type and command is checked before SET.
+// An unmarked prefix keeps the base's hash reads and SET/metadata order,
+// including errors.
 const WRITE_FULL_SCRIPT = `-- OMP_WRITE_FULL
 ${indexMode(4)}
 ${idRows("KEYS[#KEYS]")}
 ${COMPLETE_WRITE}
 ${PATH_INDEX}
 ${SPEND_FIELD}
+${HEADER}
+${KEY_GUARD}
+local refused, found = key_refused(KEYS[1], ARGV[10], ARGV[11])
+if refused then
+	return {"replaced", found, INDEXED and 1 or 0}
+end
 local expected = ARGV[6]
 if expected ~= "" then
 	local actual = -1
@@ -594,7 +646,10 @@ return size`;
 // (see PATH_INDEX). ARGV[5] is the expected size ("" for none, "-1" for no key),
 // ARGV[6] the body's byte length, ARGV[7] the new generation's token, ARGV[8]
 // the id the body's header names ("" for none), ARGV[9] the spend summary
-// ("" for none; see SPEND_FIELD). Returns {1, size, the mark}
+// ("" for none; see SPEND_FIELD), ARGV[10] and ARGV[11] the guard's `want`
+// and `holds` for the file key (see KEY_GUARD), whose refusal comes first and
+// writes nothing, not even the staging key's deletion, which its caller then
+// makes. Returns {1, size, the mark}
 // (see indexMode) once swapped; {0, actual, the mark} when the size check
 // refuses, and {-1, staged, the mark} when the staging key does not hold the
 // body (it expired), both after deleting the staging key, the only write before
@@ -608,6 +663,12 @@ ${idRows("KEYS[#KEYS]")}
 ${COMPLETE_WRITE}
 ${PATH_INDEX}
 ${SPEND_FIELD}
+${HEADER}
+${KEY_GUARD}
+local refused, found = key_refused(KEYS[2], ARGV[10], ARGV[11])
+if refused then
+	return {"replaced", found, INDEXED and 1 or 0}
+end
 local expected = ARGV[5]
 if expected ~= "" then
 	local actual = -1
@@ -698,8 +759,9 @@ end`;
 // hash, KEYS[4] the title hash, KEYS[5] the id hash, KEYS[6] the id order
 // (see idRows), KEYS[7] the path set and KEYS[8] the size hash (see
 // PATH_INDEX); ARGV the line, the session's path, its mtime, the new
-// generation's token, the id the line's header names ("" for none) and the
-// spend summary ("" for none; see SPEND_FIELD). An
+// generation's token, the id the line's header names ("" for none), the spend
+// summary ("" for none; see SPEND_FIELD), and the guard's `want` and `holds`
+// (see KEY_GUARD), whose refusal comes first. An
 // append that creates the key first deletes the title metadata its path may
 // hold for no body (one an older build's title update stored after the
 // session there was removed), so the session it starts shows no title it
@@ -723,6 +785,11 @@ ${COMPLETE_WRITE}
 ${PATH_INDEX}
 ${SPEND_FIELD}
 ${HEADER}
+${KEY_GUARD}
+local refused, found = key_refused(KEYS[1], ARGV[7], ARGV[8])
+if refused then
+	return {"replaced", found, INDEXED and 1 or 0}
+end
 local token = held_token(KEYS[2], KEYS[3], ARGV[2]) or ARGV[4]
 if INDEXED then
 	redis.call("HGET", KEYS[2], ARGV[2])
@@ -779,18 +846,26 @@ return {grown, INDEXED and 1 or 0}`;
 
 // KEYS[1] is the meta hash, KEYS[2] the title hash, KEYS[3] the generation
 // hash and KEYS[4] the file key; a wide call also declares the derived keys
-// and mark. Returns {0, mark}, and writes nothing, when the file key is
-// missing: a store whose index still lists a session another store removed
-// stores no title for a body that is gone. On a filling or enabled prefix,
-// all three hashes and their actual HSET permissions are checked before the
-// first write. An unmarked prefix keeps the base's metadata write order. A
-// spend field bound before the update (see SPEND_FIELD) is bound to the
-// generation it gives, as its last write.
+// and mark. ARGV the session's path, its mtime, its title metadata, the new
+// generation's token, and the guard's `want` and `holds` for the file key
+// (see KEY_GUARD), whose refusal comes first. Returns {0, mark}, and writes
+// nothing, when the file key is missing: a store whose index still lists a
+// session another store removed stores no title for a body that is gone. On a
+// filling or enabled prefix, all three hashes and their actual HSET
+// permissions are checked before the first write. An unmarked prefix keeps
+// the base's metadata write order. A spend field bound before the update (see
+// SPEND_FIELD) is bound to the generation it gives, as its last write.
 const UPDATE_TITLE_SCRIPT = `-- OMP_UPDATE_TITLE
 ${indexMode(4)}
 ${HELD_TOKEN}
 ${idRows("KEYS[1]")}
 ${BOUND_SPEND}
+${HEADER}
+${KEY_GUARD}
+local refused, found = key_refused(KEYS[4], ARGV[5], ARGV[6])
+if refused then
+	return {"replaced", found, INDEXED and 1 or 0}
+end
 if redis.call("EXISTS", KEYS[4]) == 0 then
 	return {0, INDEXED and 1 or 0}
 end
@@ -1087,9 +1162,11 @@ return found`;
 // the title hash, the generation hash, the id hash and the id order (see
 // idRows), the path set and the size hash (see PATH_INDEX); ARGV the source
 // and destination paths, the destination's mtime, "1" when a taken
-// destination leaves everything as it was (returns {0, the mark}), and the
-// destination's new generation token. A destination title the source has none
-// for is deleted, and so is a destination's id row. The destination's row is
+// destination leaves everything as it was (returns {0, the mark}), the
+// destination's new generation token, and the guard's `want` and `holds` for
+// the source key (see KEY_GUARD), whose refusal comes first. A destination
+// title the source has none for is deleted, and so is a destination's id
+// row. The destination's row is
 // the id the moved bytes' header names (see HEADER), read here, not the
 // source's id in the hash: legacy data can hold a stale hint. On a filling or
 // enabled prefix every actual metadata/index write is checked before RENAME.
@@ -1105,6 +1182,11 @@ ${COMPLETE_WRITE}
 ${PATH_INDEX}
 ${HEADER}
 ${BOUND_SPEND}
+${KEY_GUARD}
+local refused, found = key_refused(KEYS[1], ARGV[6], ARGV[7])
+if refused then
+	return {"replaced", found, INDEXED and 1 or 0}
+end
 if ARGV[4] == "1" and redis.call("EXISTS", KEYS[2]) == 1 then
 	return {0, INDEXED and 1 or 0}
 end
@@ -1200,9 +1282,11 @@ const REMOVE_REPEATS = 5;
 // KEYS are the three base hashes, the five derived keys for a wide call, then
 // the declared file keys. ARGV[1] is the file-key prefix, ARGV[2..3] are
 // directory bounds (empty for no directory), ARGV[4] counts the declarations,
-// and ARGV[5..] are explicit paths. DEL uses bounded chunks with the same
-// original first key, preserving Redis 6 first-argument grants without read
-// or undo grants.
+// ARGV[5] and ARGV[6] are the guard's `want` and `holds` (see KEY_GUARD) for
+// the path in ARGV[7] (a declared one; "" with no guard), whose refusal comes
+// first, and ARGV[8..] are explicit paths. DEL uses bounded chunks with the
+// same original first key, preserving Redis 6 first-argument grants without
+// read or undo grants.
 // Returns {1, the number of paths it deleted, the mark}, or the read-only
 // retry as {0, paths, the mark} (see indexMode).
 // Only an unmarked non-directory unlink keeps the base's DEL-before-metadata
@@ -1223,7 +1307,13 @@ local legacy = not INDEXED and ARGV[2] == ""
 ${idRows("KEYS[wide and 8 or 3]")}
 ${COMPLETE_WRITE}
 ${SPEND_FIELD}
+${HEADER}
+${KEY_GUARD}
 local prefix = ARGV[1]
+local refused, found = key_refused(prefix .. ARGV[7], ARGV[5], ARGV[6])
+if refused then
+	return {"replaced", found, INDEXED and 1 or 0}
+end
 local paths = {}
 local seen = {}
 local function add(path)
@@ -1232,7 +1322,7 @@ local function add(path)
 		paths[#paths + 1] = path
 	end
 end
-for i = 5, #ARGV do
+for i = 8, #ARGV do
 	add(ARGV[i])
 end
 if INDEX_DONE and ARGV[2] ~= "" then
@@ -1633,6 +1723,30 @@ function sizeConflict(path: string, expectedSize: number | null, actual: number)
 }
 
 /**
+ * A write script's guard arguments, `want` and `holds` (see `KEY_GUARD`), for `guard`; two empty strings for none.
+ * The script compares the id the key's header names with the guard's byte for byte, which is exact for an id that
+ * is well formed and holds no U+0000. Any other id has no exact form there: a lone surrogate reaches Redis only as
+ * U+FFFD, and the script reads a header's lone surrogate escape as a U+0000. Such an id matches no stored header,
+ * so a guarded write for it is refused rather than risked on a session whose id only looks the same there. A header
+ * whose id holds bytes that are not UTF-8 matches none either. No omp writer makes such an id.
+ */
+function guardArguments(guard: SessionKeyGuard | undefined): [want: string, holds: string] {
+	if (!guard) return ["", ""];
+	const id = guard.sessionId;
+	const want = id.isWellFormed() && !id.includes("\0") ? `=${id}` : "!";
+	return [want, guard.orHolds === undefined ? "" : `=${guard.orHolds}`];
+}
+
+/**
+ * Throw {@link SessionKeyReplacedError} when `reply` is a write script's refusal by `guard` (`{"replaced", the id
+ * the key's header names or nil, mark}`, see `KEY_GUARD`): the script wrote nothing.
+ */
+function refuseReplaced(reply: unknown, guard: SessionKeyGuard | undefined): void {
+	if (!guard || !Array.isArray(reply) || reply[0] !== "replaced") return;
+	throw new SessionKeyReplacedError(guard.sessionId, guard.path, reply[1] == null ? undefined : String(reply[1]));
+}
+
+/**
  * The status and size of a write script's `{status, size, mark}` reply (a move's reply starts with its status
  * too), each NaN where the reply has no number there.
  */
@@ -1747,6 +1861,12 @@ class RedisSessionStorageBackend implements SessionStorageBackend {
 	 * ({@link READ_WINDOW_SCRIPT}), each from the script that reads the bytes.
 	 */
 	readonly readsStoredRows = true;
+
+	/**
+	 * {@link SessionStorageBackend.checksKeyGuards}: each write script that takes a guard runs its check
+	 * (`KEY_GUARD`) before its first write, in the same script, so no other client's write lands between them.
+	 */
+	readonly checksKeyGuards = true;
 
 	/** Opening a store neither enables nor fills the derived index; marked-prefix writes maintain it. */
 	async init(): Promise<void> {}
@@ -2281,6 +2401,7 @@ class RedisSessionStorageBackend implements SessionStorageBackend {
 		title?: SessionTitleUpdate,
 		expectedSize?: number | null,
 		spend?: SessionSpend,
+		guard?: SessionKeyGuard,
 	): Promise<void> {
 		const base = [this.#fileKey(path), this.#metaKey(), this.#titleMetaKey(), this.#generationKey()];
 		const { reply: result } = await this.#write(WRITE_FULL_SCRIPT, [...base, ...this.#indexKeys()], base, [
@@ -2293,7 +2414,9 @@ class RedisSessionStorageBackend implements SessionStorageBackend {
 			crypto.randomUUID(),
 			storedSessionId(content) ?? "",
 			spendArg(spend),
+			...guardArguments(guard),
 		]);
+		refuseReplaced(result, guard);
 		if (expectedSize === undefined) return;
 		const [status, size] = writeReply(result);
 		if (status === 1) return;
@@ -2309,9 +2432,10 @@ class RedisSessionStorageBackend implements SessionStorageBackend {
 	 * that the staging key holds the whole body, renames it over the file key
 	 * and sets the mtime, title, generation and id row. No other write knows
 	 * the staging key, so none can rename it, and no listing sees it (they scan
-	 * file keys). A failure deletes the staging key; on an unmarked prefix a
-	 * metadata failure can leave the published body, as in the base. `spend`
-	 * as {@link writeFull} takes it, kept by the swap's script.
+	 * file keys). A failure deletes the staging key, and so does the swap
+	 * script's refusal by `guard`; on an unmarked prefix a metadata failure
+	 * can leave the published body, as in the base. `spend` as
+	 * {@link writeFull} takes it, kept by the swap's script.
 	 */
 	async writeFullStream(
 		path: string,
@@ -2321,6 +2445,7 @@ class RedisSessionStorageBackend implements SessionStorageBackend {
 		title?: SessionTitleUpdate,
 		expectedSize?: number | null,
 		spend?: SessionSpend,
+		guard?: SessionKeyGuard,
 	): Promise<void> {
 		const staging = `${this.#prefix}staging:${path}#${crypto.randomUUID()}`;
 		let result: unknown;
@@ -2349,7 +2474,9 @@ class RedisSessionStorageBackend implements SessionStorageBackend {
 				crypto.randomUUID(),
 				storedSessionId(head) ?? "",
 				spendArg(spend),
+				...guardArguments(guard),
 			]));
+			refuseReplaced(result, guard);
 		} catch (err) {
 			try {
 				await this.#client.send("DEL", [staging]);
@@ -2381,32 +2508,42 @@ class RedisSessionStorageBackend implements SessionStorageBackend {
 		mtimeMs: number,
 		_expectedSize?: number,
 		spend?: SessionSpend,
+		guard?: SessionKeyGuard,
 	): Promise<void> {
 		const base = [this.#fileKey(path), this.#metaKey(), this.#generationKey(), this.#titleMetaKey()];
-		await this.#write(APPEND_SCRIPT, [...base, ...this.#indexKeys()], base, [
+		const { reply } = await this.#write(APPEND_SCRIPT, [...base, ...this.#indexKeys()], base, [
 			line,
 			path,
 			String(mtimeMs),
 			crypto.randomUUID(),
 			storedSessionId(line) ?? "",
 			spendArg(spend),
+			...guardArguments(guard),
 		]);
+		refuseReplaced(reply, guard);
 	}
 
 	/** Rejects with `ENOENT`, storing nothing, when the store holds no session at `path`. */
-	async updateSessionTitle(path: string, title: SessionTitleUpdate, mtimeMs: number): Promise<void> {
+	async updateSessionTitle(
+		path: string,
+		title: SessionTitleUpdate,
+		mtimeMs: number,
+		guard?: SessionKeyGuard,
+	): Promise<void> {
 		const base = [this.#metaKey(), this.#titleMetaKey(), this.#generationKey(), this.#fileKey(path)];
 		const { reply: updated } = await this.#write(UPDATE_TITLE_SCRIPT, [...base, ...this.#indexKeys()], base, [
 			path,
 			String(mtimeMs),
 			encodeTitleMeta(title),
 			crypto.randomUUID(),
+			...guardArguments(guard),
 		]);
+		refuseReplaced(updated, guard);
 		if (writeReply(updated)[0] !== 1) throw enoent(path);
 	}
 
-	async truncate(path: string, mtimeMs: number): Promise<void> {
-		await this.writeFull(path, "", mtimeMs);
+	async truncate(path: string, mtimeMs: number, guard?: SessionKeyGuard): Promise<void> {
+		await this.writeFull(path, "", mtimeMs, undefined, undefined, undefined, guard);
 	}
 
 	/**
@@ -2441,15 +2578,17 @@ class RedisSessionStorageBackend implements SessionStorageBackend {
 	 * them, at most {@link REMOVE_REPEATS} times. A directory that changed before each of the first script and
 	 * those repeats fails with an error that names it, having written nothing. A script Redis refused before
 	 * running it, for a user limited to the base's keys, is no discovery: its base-key variant runs in its place
-	 * while this client last saw no mark (see `#write`).
+	 * while this client last saw no mark (see `#write`). `guard` is checked in the same script, before anything
+	 * else, against its own path, which the script declares too.
 	 */
-	async remove(paths: string[], dir?: string): Promise<void> {
+	async remove(paths: string[], dir?: string, guard?: SessionKeyGuard): Promise<void> {
 		if (paths.length === 0 && dir === undefined) return;
 		const base = [this.#metaKey(), this.#titleMetaKey(), this.#generationKey()];
 		const filePrefix = this.#fileKey("");
 		const indexKeys = this.#indexKeys();
 		const bounds = dir === undefined ? ["", ""] : pathPrefixBounds(dir);
 		const declared = new Set(paths.map(path => this.#fileKey(path)));
+		if (guard) declared.add(this.#fileKey(guard.path));
 		let tryWide = true;
 		for (let discoveries = 1; ; discoveries++) {
 			const files = [...declared];
@@ -2457,9 +2596,10 @@ class RedisSessionStorageBackend implements SessionStorageBackend {
 				REMOVE_SCRIPT,
 				[...base, ...indexKeys, ...files],
 				[...base, ...files],
-				[filePrefix, ...bounds, String(files.length), ...paths],
+				[filePrefix, ...bounds, String(files.length), ...guardArguments(guard), guard?.path ?? "", ...paths],
 				tryWide,
 			);
+			refuseReplaced(reply, guard);
 			if (!Array.isArray(reply) || Number(reply[0]) !== 0) return;
 			if (discoveries > REMOVE_REPEATS) {
 				throw new Error(
@@ -2473,7 +2613,7 @@ class RedisSessionStorageBackend implements SessionStorageBackend {
 		}
 	}
 
-	async move(src: string, dst: string, mtimeMs: number, noReplace = false): Promise<void> {
+	async move(src: string, dst: string, mtimeMs: number, noReplace = false, guard?: SessionKeyGuard): Promise<void> {
 		const base = [
 			this.#fileKey(src),
 			this.#fileKey(dst),
@@ -2487,7 +2627,9 @@ class RedisSessionStorageBackend implements SessionStorageBackend {
 			String(mtimeMs),
 			noReplace ? "1" : "0",
 			crypto.randomUUID(),
+			...guardArguments(guard),
 		]);
+		refuseReplaced(moved, guard);
 		if (writeReply(moved)[0] !== 1) throw eexist(dst);
 	}
 

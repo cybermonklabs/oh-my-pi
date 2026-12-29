@@ -18,16 +18,13 @@ import {
 	type SessionStorageScope,
 } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { SessionIndexScopeError } from "@oh-my-pi/pi-coding-agent/session/session-storage-errors";
-import {
-	copyTranscriptTree,
-	listTranscriptTree,
-	moveTranscriptTree,
-} from "@oh-my-pi/pi-coding-agent/session/session-transcript-tree";
+import { listTranscriptTree } from "@oh-my-pi/pi-coding-agent/session/session-transcript-tree";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { RedisClient } from "bun";
 import { useAgentDir } from "../helpers/settings-test-state";
 import { cleanupRedisPrefix } from "../helpers/redis-session-fixture";
 import { type LeaseDb, openLeaseDb, STILL, transcript, userTurn } from "./sql-session-lease-fixture";
+import { copyTreeUnderLease, moveTreeUnderLease } from "./tree-under-lease";
 
 const STORES = [
 	{ name: "sqlite", kind: "sqlite", url: "sqlite" },
@@ -787,8 +784,8 @@ for (const store of STORES) {
 				const destination = path.join(w.here, "destination");
 				const reads = await readsDuring(w.storage, () =>
 					operation === "copy"
-						? copyTranscriptTree(w.storage, ".", destination)
-						: moveTranscriptTree(w.storage, ".", destination),
+						? copyTreeUnderLease(w.storage, ".", destination)
+						: moveTreeUnderLease(w.storage, ".", destination),
 				);
 
 				expect({
@@ -861,7 +858,7 @@ for (const store of STORES) {
 			expect(reader.listUnderSync?.(`${stem}/`, "*").sort()).toEqual([bsFile, plain, bsDirFile].sort());
 
 			const copyDest = path.join(w.here, "bs-copy");
-			await copyTranscriptTree(reader, stem, copyDest, "*");
+			await copyTreeUnderLease(reader, stem, copyDest, "*");
 			expect(
 				await w.held([`${copyDest}/plain.jsonl`, `${copyDest}/a\\b.jsonl`, `${copyDest}/sub\\dir/c.jsonl`]),
 			).toEqual([true, true, true]);
@@ -873,7 +870,7 @@ for (const store of STORES) {
 			expect(reader.listUnderSync?.(`${stem}/`, "*").sort()).toEqual([plain, bsDirFile].sort());
 
 			const moveDest = path.join(w.here, "bs-move");
-			await moveTranscriptTree(reader, stem, moveDest, "*");
+			await moveTreeUnderLease(reader, stem, moveDest, "*");
 			expect(await w.held([plain, bsDirFile, `${moveDest}/plain.jsonl`, `${moveDest}/sub\\dir/c.jsonl`])).toEqual([
 				false,
 				false,

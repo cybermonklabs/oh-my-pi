@@ -26,6 +26,7 @@ import {
 import { copyTranscript } from "@oh-my-pi/pi-coding-agent/session/session-transcript-tree";
 import { line, MiB, paddedTranscript, padFills, raceAfterFirstChunk, TIMESTAMP } from "./chunked-read-race";
 import { LEASE_BACKENDS, type LeaseDb, openLeaseDb, STILL } from "./sql-session-lease-fixture";
+import { leaseOn } from "./tree-under-lease";
 
 const FILE = "/sessions/p/raced.jsonl";
 const COPY = "/sessions/q/raced.jsonl";
@@ -218,7 +219,9 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 			const { reader, rewrite } = await stores(db, worker, before);
 			const race = raceAfterFirstChunk(reader, worker, () => rewrite(after));
 
-			await copySessionArtifacts(source, fork, reader);
+			const { lease, sessionId, release } = await leaseOn(reader, fork);
+			await copySessionArtifacts(source, fork, lease, sessionId);
+			release();
 
 			const copied = (await db.row(forkWorker))?.content;
 			const forkDir = `${fork.slice(0, -".jsonl".length)}/`;

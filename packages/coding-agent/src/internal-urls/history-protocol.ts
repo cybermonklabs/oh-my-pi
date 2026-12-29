@@ -43,6 +43,7 @@ import {
 } from "../session/messages";
 import { loadSessionMessagesReadOnly } from "../session/session-loader";
 import { defaultSessionStorage, type SessionStorage } from "../session/session-storage";
+import type { SessionStorageReads } from "../session/writer-lease";
 import type { SessionEntry } from "../session/session-entries";
 import historyPromptDoc from "../prompts/internal-urls/history.md" with { type: "text" };
 import {
@@ -68,10 +69,10 @@ import type {
  * so a short reuse window replaces a full rescan on every key; a storage's
  * ids never answer for another storage's caller.
  */
-const completionDiskIds = new WeakMap<SessionStorage, LRUCache<string, Promise<string[]>>>();
+const completionDiskIds = new WeakMap<SessionStorageReads, LRUCache<string, Promise<string[]>>>();
 
 /** The completion id cache for `storage`, created on first use. */
-function completionCacheFor(storage: SessionStorage): LRUCache<string, Promise<string[]>> {
+function completionCacheFor(storage: SessionStorageReads): LRUCache<string, Promise<string[]>> {
 	let cache = completionDiskIds.get(storage);
 	if (!cache) {
 		cache = new LRUCache<string, Promise<string[]>>({ max: 8, ttl: 2000 });
@@ -81,7 +82,7 @@ function completionCacheFor(storage: SessionStorage): LRUCache<string, Promise<s
 }
 
 function diskIdsForCompletion(
-	storage: SessionStorage,
+	storage: SessionStorageReads,
 	preferredArtifactDir?: string,
 	onlyPreferred = false,
 ): Promise<string[]> {
@@ -105,7 +106,7 @@ function diskIdsForCompletion(
  * had then, a transcript on disk, or a miss with the ids the registry had
  * then. Rendering reads only this choice.
  */
-type HistoryChoice = { storage: SessionStorage } & (
+type HistoryChoice = { storage: SessionStorageReads } & (
 	| { ref: AgentReadSnapshot }
 	| { disk: DiskTranscript }
 	| { known: readonly string[] }
@@ -463,7 +464,7 @@ export class HistoryProtocolHandler implements ProtocolHandler {
 	 */
 	async #chosen(
 		agent: AgentReadSnapshot,
-		storage: SessionStorage,
+		storage: SessionStorageReads,
 		preferredArtifactDir?: string,
 	): Promise<HistoryChoice> {
 		if (!agent.live && !agent.sessionFile) {
@@ -555,7 +556,11 @@ export class HistoryProtocolHandler implements ProtocolHandler {
 		};
 	}
 
-	async #renderDiskTranscript(url: string, match: DiskTranscript, storage: SessionStorage): Promise<InternalResource> {
+	async #renderDiskTranscript(
+		url: string,
+		match: DiskTranscript,
+		storage: SessionStorageReads,
+	): Promise<InternalResource> {
 		const messages = await loadSessionMessagesReadOnly(match.file, storage);
 		const content = formatSessionHistoryMarkdown(messages, { title: `${match.id} (on disk)` });
 		return {
@@ -571,7 +576,7 @@ export class HistoryProtocolHandler implements ProtocolHandler {
 	/** On-disk `<id>.jsonl` for `agentId`: exact id wins, else the last case-insensitive match. */
 	async #findOnDisk(
 		agentId: string,
-		storage: SessionStorage,
+		storage: SessionStorageReads,
 		preferredArtifactDir?: string,
 		onlyPreferred = false,
 	): Promise<DiskTranscript | undefined> {

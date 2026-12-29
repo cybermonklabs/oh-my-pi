@@ -37,7 +37,7 @@ import { parseSpinnerInterval } from "@oh-my-pi/pi-tui/spinner-clock";
 import type { ConfiguredThinkingLevel } from "@oh-my-pi/pi-tui/thinking";
 import type { Args } from "./args";
 import { CliUsageError } from "./usage-error";
-import { CANONICAL_SESSION_ID_RE } from "../session/session-id-format";
+import { CANONICAL_SESSION_ID_RE, WHOLE_SESSION_ID_RE } from "../session/session-id-format";
 
 /**
  * Runtime dependencies injected into setters that need to validate input.
@@ -352,6 +352,21 @@ export const OPTIONAL_VALUE_FLAGS: ReadonlySet<string> = new Set(Object.keys(OPT
 export const PROFILE_BOOTSTRAP_BOUNDARY_ARG = "--omp-profile-boundary";
 
 /**
+ * Long-form launch flags whose value is one session id, given inline (`--flag=<id>`) or as the next argument
+ * (`--flag <id>`). Bare, the flag takes no value. The next argument is the flag's value only when it is a whole
+ * session id ({@link WHOLE_SESSION_ID_RE}: 8-4-4-4-12 hex digits, either case — the form `--resume <id>` opens
+ * exactly, and every id omp mints): a prompt word, a partial id or a path after the bare flag stays the next
+ * argument. A session id meant as prompt text goes after `--`. `parseArgs` reads a value given either way as the
+ * same value; {@link flagConsumesValue} and the profile bootstrap keep that boundary too.
+ */
+export const SESSION_ID_VALUE_FLAGS: ReadonlySet<string> = new Set(["--allow-unleased-resume"]);
+
+/** Whether `next`, the argument after the bare `flag`, is its session id ({@link SESSION_ID_VALUE_FLAGS}). */
+export function takesSessionIdValue(flag: string, next: string | undefined): boolean {
+	return SESSION_ID_VALUE_FLAGS.has(flag) && next !== undefined && WHOLE_SESSION_ID_RE.test(next);
+}
+
+/**
  * Long-form launch flags that take NO value (booleans). The bootstrap pre-parser
  * needs this to tell a known value-less flag (whose successor is a fresh
  * argument — `omp --print --profile work` still selects a profile) apart from an
@@ -407,7 +422,8 @@ export function isUnknownLongValueCandidate(arg: string): boolean {
 		!arg.includes("=") &&
 		!STRING_VALUE_FLAGS.has(arg) &&
 		!OPTIONAL_VALUE_FLAGS.has(arg) &&
-		!VALUELESS_FLAGS.has(arg)
+		!VALUELESS_FLAGS.has(arg) &&
+		!SESSION_ID_VALUE_FLAGS.has(arg)
 	);
 }
 
@@ -428,6 +444,8 @@ export function flagConsumesValue(flag: string, next: string | undefined): boole
 	if (STRING_VALUE_FLAGS.has(flag)) return true;
 	const valueLike = !next.startsWith("-");
 	if (EXTENSION_SHADOWABLE_STRING_FLAGS.has(flag)) return valueLike;
+	// A session-id flag takes the next argument only when it is a whole session id.
+	if (SESSION_ID_VALUE_FLAGS.has(flag)) return takesSessionIdValue(flag, next);
 	if (OPTIONAL_VALUE_FLAGS.has(flag)) {
 		const config = OPTIONAL_FLAGS[flag];
 		return valueLike && !(config.rejectEmpty === true && next.length === 0);
@@ -442,6 +460,14 @@ export function flagConsumesValue(flag: string, next: string | undefined): boole
  * stale continue/fork/import selector would re-run its one-shot session
  * choice. `--goal` and `--session-id` belong here too: each is refused
  * beside any resume/fork selector, and the relaunch reopens the session itself.
+ *
+ * `--allow-unleased-resume` is one of these: it is the launching person's
+ * consent to resume ONE session on a store that takes no ownership lease, not
+ * a configuration of the process. The relaunch chooses its own session — a
+ * `/new` since the launch makes it a different one — so carrying the flag
+ * would open a journal nobody consented to. A relaunch that reopens the very
+ * session the consent was given for re-supplies it from that session's own
+ * record of the consent ({@link SessionManager.resumedWithUnleasedConsent}).
  */
 const ONE_SHOT_LAUNCH_FLAGS: Readonly<Record<string, true>> = {
 	"--resume": true,
@@ -455,6 +481,7 @@ const ONE_SHOT_LAUNCH_FLAGS: Readonly<Record<string, true>> = {
 	"--from-codex": true,
 	"--goal": true,
 	"--session-id": true,
+	"--allow-unleased-resume": true,
 };
 
 /**

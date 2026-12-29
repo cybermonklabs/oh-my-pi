@@ -35,6 +35,7 @@ import {
 	isCanonicalSessionIdPrefix,
 	MAX_SESSION_HEADER_NESTING,
 	MAX_STORED_SESSION_ID_CHARS,
+	markUnleasedClaim,
 	type SessionAcquireOptions,
 	type SessionClaimHolder,
 	type SessionClaimOptions,
@@ -49,6 +50,7 @@ import {
 	storedSessionHeader,
 	storedSessionId,
 	tryAcquireSessionLease,
+	unleasedClaimError,
 } from "./session-storage";
 import { eexist, enoent } from "./session-storage-errors";
 import type { SessionTitleUpdate } from "./session-title-slot";
@@ -4072,6 +4074,10 @@ export class SqlSessionStorage extends IndexedSessionStorage {
 	readonly acquireSessionClaim: SessionStorage["acquireSessionClaim"];
 	/** {@link SessionStorage.sessionClaimLost}, set as {@link claimSession} is. */
 	readonly sessionClaimLost: SessionStorage["sessionClaimLost"];
+	/** {@link SessionStorage.sessionClaimAnswered}, set as {@link claimSession} is. */
+	readonly sessionClaimAnswered: SessionStorage["sessionClaimAnswered"];
+	/** {@link SessionStorage.confirmSessionClaim}, set as {@link claimSession} is. */
+	readonly confirmSessionClaim: SessionStorage["confirmSessionClaim"];
 	/** {@link SessionStorage.sessionClaimHolder}, set as {@link claimSession} is. */
 	readonly sessionClaimHolder: SessionStorage["sessionClaimHolder"];
 	/** {@link SessionStorage.retargetWriterClaim}, set as {@link claimSession} is. */
@@ -4109,6 +4115,10 @@ export class SqlSessionStorage extends IndexedSessionStorage {
 				release();
 				free();
 			};
+		// A claim whose SQLite lock could not be taken counts as held; its release is recorded with the reason, so a
+		// resume under it is refused (`markUnleasedClaim`).
+		const claimRelease = (claim: LeaseClaim, sessionId: string, release: () => void): (() => void) =>
+			claim.lock?.unleased ? markUnleasedClaim(release, sessionId, claim.lock.unleased.cause) : release;
 		// A claim holds the session's key exactly as given, as every write names it: the store keeps keys as given,
 		// so a relative key's session and the absolute key it resolves to are two sessions, and a claim of one must
 		// never fence the other's writes.
@@ -4120,22 +4130,41 @@ export class SqlSessionStorage extends IndexedSessionStorage {
 				free();
 				return null;
 			}
-			return withWriterSlot(free, releaser(claim, file, options?.onLost));
+			return claimRelease(claim, sessionId, withWriterSlot(free, releaser(claim, file, options?.onLost)));
 		};
 		this.acquireSessionClaim = async (sessionId, file, options) => {
 			const free = takeSqlWriterSlot(writers, sessionId, file, options);
 			if (!free) return null;
-			const claim = await backend.acquire(sessionId, file, options ?? {}, settle).catch((err: unknown) => {
+			const acquired = await backend.acquire(sessionId, file, options ?? {}, settle).catch((err: unknown) => {
 				free();
 				throw err;
 			});
-			if (!claim) {
+			if (!acquired) {
 				free();
 				return null;
 			}
-			return withWriterSlot(free, releaser(claim, file, options?.onLost));
+			const release = withWriterSlot(free, releaser(acquired.claim, file, options?.onLost));
+			// A claim whose statement failed holds no lease row, on every engine: a resume under it is refused.
+			if (acquired.unleased) return markUnleasedClaim(release, sessionId, acquired.unleased.cause);
+			return claimRelease(acquired.claim, sessionId, release);
 		};
 		this.sessionClaimLost = sessionId => backend.claimLost(sessionId);
+		this.sessionClaimAnswered = (sessionId, file) => backend.claimAnswered(sessionId, file);
+		// Confirming a claim waits for its statement, running it again when an earlier one failed. One that fails
+		// rather than answers holds no lease row, as `acquireSessionClaim`'s does: its release is marked unleased.
+		this.confirmSessionClaim = async (sessionId, file, release) => {
+			let held: boolean;
+			try {
+				held = await backend.confirmClaim(sessionId, file);
+			} catch (err) {
+				// The claim statement's codes, as the claim site logs them: never a driver's or a pooler's own text,
+				// which can quote the connection string it tried (see `storeErrorFields`).
+				logger.debug("SqlSessionStorage could not claim a session", { sessionId, ...storeErrorFields(err) });
+				markUnleasedClaim(release, sessionId, err);
+				throw unleasedClaimError(release) ?? err;
+			}
+			if (!held) throw new SessionLeaseLostError(file, sessionId);
+		};
 		this.sessionClaimHolder = sessionId => backend.claimHolder(sessionId);
 		this.retargetWriterClaim = (sessionId, file) => {
 			const slot = writers.get(sessionId);
@@ -4175,6 +4204,11 @@ export class SqlSessionStorage extends IndexedSessionStorage {
 
 	get adapter(): SqlSessionStorageAdapter {
 		return this.#backend.adapter;
+	}
+
+	/** {@link SessionStorage.leaseExemption}, as the backend's claims leave it. */
+	get leaseExemption(): "private-store" | "claims-off" | undefined {
+		return this.#backend.leaseExemption;
 	}
 
 	get table(): string {
@@ -4599,6 +4633,24 @@ interface SqliteLock {
 	readonly key: string;
 	readonly lease: FileLockHandle;
 	holders: number;
+	/**
+	 * Why the OS lock could not be taken (it could not be probed, not held elsewhere), when it could not: the
+	 * claims under it count as held and guard nothing, and each release a store gives for one is recorded
+	 * with this reason (`markUnleasedClaim`), so a resume refuses to go on under it.
+	 */
+	readonly unleased?: { readonly cause: unknown };
+}
+
+/**
+ * What {@link SqlSessionStorageBackend.acquire} answers when the store may write under the claim: the claim, and,
+ * when its claim statement failed rather than answered (the database refused the lease row, or could not be
+ * reached), that failure. Such a claim counts as held, so a new session is never moved off its file, but it holds no
+ * lease and guards nothing: the release a store gives for it is recorded with the failure (`markUnleasedClaim`), so a
+ * resume refuses to go on under it.
+ */
+interface AcquiredLeaseClaim {
+	readonly claim: LeaseClaim;
+	readonly unleased?: { readonly cause: unknown };
 }
 
 /** SQLite claims' OS locks by database file and session id, shared by every store of this process. */
@@ -4674,6 +4726,8 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	readonly #pgLeaseReleases = new Set<PgLeaseRelease>();
 	/** Whether the SQLite database is private ({@link isPrivateSqliteDatabase}): its connection's alone, where no other connection commits. */
 	readonly #sqlitePrivate: boolean;
+	/** Whether the caller asked for claims, whether or not this store could set them up. */
+	readonly #claimsRequested: boolean;
 	/**
 	 * How this store claims sessions: `row`, a lease row (PostgreSQL, MySQL);
 	 * `lock`, an OS lock on the database file and session id (a SQLite file);
@@ -4835,6 +4889,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				? path.resolve(filename)
 				: undefined;
 		this.#sqlitePrivate = this.#adapter === "sqlite" && isPrivateSqliteDatabase(filename);
+		this.#claimsRequested = options.claims === true;
 		if (options.claims === true) {
 			if (this.#adapter !== "sqlite") this.#gate = "row";
 			// A private database is this connection's alone: nobody else can open its sessions.
@@ -4853,6 +4908,19 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	/** Whether this store claims sessions. */
 	get claims(): boolean {
 		return this.#gate !== undefined;
+	}
+
+	/**
+	 * {@link SessionStorage.leaseExemption}: none while this store claims sessions; `"private-store"` on a private
+	 * SQLite database, which this connection alone can reach; `"claims-off"` for a store its caller told to claim
+	 * nothing (the documented `SqlSessionStorage.create({ client })` default), whose sessions a resume may still
+	 * take. A store asked for claims that could not set them up (a SQLite client whose filename is not a string) is
+	 * exempt from neither: it is shared and claims nothing, so a resume on it is refused.
+	 */
+	get leaseExemption(): "private-store" | "claims-off" | undefined {
+		if (this.#gate !== undefined) return undefined;
+		if (this.#sqlitePrivate) return "private-store";
+		return this.#claimsRequested ? undefined : "claims-off";
 	}
 
 	/** {@link SessionStorageBackend.scopeReads}: `"scan"` on PostgreSQL without an index on `path COLLATE "C"`. */
@@ -5046,16 +5114,19 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * `waitMs`: while another process writes, PostgreSQL retries the busy
 	 * advisory lock without queuing; a claim behind a lock is refused once
 	 * its bound has passed. A claim statement that fails for another reason (the
-	 * database is unreachable) counts as held, as a file claim that cannot be
-	 * probed does: it never refuses a session, and the first write under it
-	 * runs the statement again.
+	 * database refuses the lease row, or cannot be reached), on any engine,
+	 * answers the claim with that failure ({@link AcquiredLeaseClaim}): it counts
+	 * as held, so a new session is never moved off its file, but it holds no
+	 * lease, so the release the store gives for it is marked unleased and a
+	 * resume under it is refused (`unleasedClaimError`), as a file claim that
+	 * cannot be probed is. The first write under it runs the statement again.
 	 */
 	async acquire(
 		sessionId: string,
 		file: string,
 		options: SessionAcquireOptions,
 		settle: (paths: readonly string[]) => Promise<void>,
-	): Promise<LeaseClaim | null> {
+	): Promise<AcquiredLeaseClaim | null> {
 		const started = performance.now();
 		const deadline = started + (options.waitMs ?? 0);
 		const lockDeadline =
@@ -5072,10 +5143,10 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				continue;
 			}
 			try {
-				if (await this.#ensureClaimed(claim)) return claim;
+				if (await this.#ensureClaimed(claim)) return { claim };
 			} catch (err) {
 				logger.debug("SqlSessionStorage could not claim a session", { sessionId, ...storeErrorFields(err) });
-				return claim;
+				return { claim, unleased: { cause: err } };
 			}
 			// Refused: drop this registration; a later claim starts a statement of its own.
 			// A claim another caller of this store still shares stays lost until they release it.
@@ -5372,6 +5443,24 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		while (this.#releases.size > 0) await Promise.allSettled(this.#releases.values());
 	}
 
+	/**
+	 * Whether this store's claim of `sessionId` at `file` has answered: `false` while its claim statement runs or
+	 * after one failed (the next confirmation or write runs it again), and when this store holds no claim of it.
+	 */
+	claimAnswered(sessionId: string, file: string): boolean {
+		const claim = this.#leases.get(sessionLeaseId(file) ?? sessionId);
+		return claim !== undefined && claim.state !== "pending";
+	}
+
+	/**
+	 * Wait for the answer to this store's claim of `sessionId` at `file`: whether it holds, `false` when this store
+	 * holds no claim of it. A statement that fails rejects with its failure.
+	 */
+	confirmClaim(sessionId: string, file: string): Promise<boolean> {
+		const claim = this.#leases.get(sessionLeaseId(file) ?? sessionId);
+		return claim ? this.#ensureClaimed(claim) : Promise.resolve(false);
+	}
+
 	/** Whether this store's claim on the lease `leaseId` (see {@link sessionLeaseId}) is lost to another holder. */
 	claimLost(leaseId: string): boolean {
 		return this.#leases.get(leaseId)?.state === "lost";
@@ -5396,11 +5485,12 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		let lock = sqliteLocks.get(key);
 		if (!lock) {
 			let lease: FileLockHandle | null;
+			let unleased: { cause: unknown } | undefined;
 			try {
 				lease = tryAcquireSessionLease(key);
 			} catch (err) {
-				// As a file claim that cannot be probed: counts as held, guards nothing — and this log is the
-				// only sign of that, so the refusal's own words must survive it. `tryAcquireSessionLease` and
+				// As a file claim that cannot be probed: counts as held, guards nothing, and is recorded as such — and this
+				// log is the only sign of that, so the refusal's own words must survive it. `tryAcquireSessionLease` and
 				// `sessionLeasePath` are this repository's, and they refuse an ownership directory in text they
 				// wrote and no driver did, so this call site is what knows the error is the store's own.
 				logger.debug("SqlSessionStorage could not take a session lock", {
@@ -5408,9 +5498,10 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 					...storeErrorFields(new StoreError(toError(err).message)),
 				});
 				lease = { release: () => {} };
+				unleased = { cause: err };
 			}
 			if (!lease) return null;
-			lock = { key, lease, holders: 0 };
+			lock = unleased ? { key, lease, holders: 0, unleased } : { key, lease, holders: 0 };
 			sqliteLocks.set(key, lock);
 		}
 		lock.holders++;

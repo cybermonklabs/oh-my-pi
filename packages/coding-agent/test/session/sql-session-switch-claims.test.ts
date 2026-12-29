@@ -3,12 +3,17 @@
  * sessions a manager left and its appends to a left session (`appendCustomEntriesToFile`, a stopped work pool's
  * discards) meet the release's writer claim. Runs against SQLite always and against PostgreSQL and MySQL when
  * `OMP_TEST_SQL_POSTGRES_URL` / `OMP_TEST_SQL_MYSQL_URL` name a database; a lease taken over needs a lease row, so
- * that case runs on PostgreSQL and MySQL only.
+ * that case runs on PostgreSQL and MySQL only. So do the cases of a switch whose load reads another session than its
+ * header probe named: that session is claimed under its own id and adopted under that claim, or refused.
  */
 import { describe, expect, it } from "bun:test";
 import * as path from "node:path";
 import { SessionManager, type SessionPersistenceNotice } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import type { SessionAcquireOptions, SessionStorageWriter } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import {
+	type SessionAcquireOptions,
+	SessionHeldElsewhereError,
+	type SessionStorageWriter,
+} from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import type { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import {
 	LEASE_BACKENDS,
@@ -576,10 +581,12 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 			}).toEqual({ id: targetId, notices: [], leftFree: true, inLeft: true, inTarget: false });
 		}, 60_000);
 
-		it("records the sibling a write made while a switch loaded its target moved to, when another process took the session left", async () => {
-			// If this regresses, the write in the gap finds the session left held by another process and moves it to a
-			// sibling, but the switch records only what it read before the load: the sibling, which holds the write, is
-			// never recorded as left, and a work pool stopped after the switch writes no discard records there.
+		it("keeps the session it leaves claimed while it loads its target, so a write in that gap stays in it", async () => {
+			// The switch holds the claim of the session it leaves until its load is judged (a resume whose ownership
+			// lease cannot be taken is refused before the switch gives that claim up), so another process cannot take
+			// the session in the gap: a write that lands there goes on in the session left, which the switch records
+			// as left, and no sibling is made. Before that, the gap write found the session held elsewhere and moved
+			// it to a sibling, which the switch had to record as well.
 			await using db = await openLeaseDb(adapter, url ?? "");
 			const base = await db.open({ lease: STILL });
 			const ownId = Bun.randomUUIDv7();
@@ -616,7 +623,6 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 			await manager.setSessionFile(target, { claim: { waitMs: 0 } });
 			await manager.flush();
 
-			const sibling = notices[0]?.to ?? "";
 			const before = {
 				id: manager.getSessionId(),
 				notices,
@@ -625,12 +631,12 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 			await manager.close();
 			expect({
 				...before,
-				inSibling: ((await db.row(sibling))?.content ?? "").includes("written during the load"),
+				inLeft: ((await db.row(own))?.content ?? "").includes("written during the load"),
 			}).toEqual({
 				id: targetId,
-				notices: [{ reason: "open-elsewhere", from: own, to: sibling }],
-				left: [own, sibling],
-				inSibling: true,
+				notices: [],
+				left: [own],
+				inLeft: true,
 			});
 		}, 60_000);
 
@@ -1199,4 +1205,186 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 			await parentManager.close();
 		}, 60_000);
 	});
+}
+
+for (const { adapter, url } of ROW_LEASE_BACKENDS) {
+	describe.skipIf(!url)(
+		`a switch whose load reads another session than its probe named, on SQL storage (${adapter})`,
+		() => {
+			/**
+			 * A stored session at a neutral path (no session id in its name, so each session's lease is its own id's), a
+			 * manager on a session of its own that it wrote and holds, and a store that, once it has answered the
+			 * switch's claim of the probed session, puts the replacement session at that path, as a writer that replaces
+			 * the file between the switch's header probe and its load does; `onReplaced` runs then. With `replace` false
+			 * the file keeps the probed session. `claims` counts the claims asked for each session id.
+			 */
+			async function setUp(
+				db: LeaseDb,
+				options: {
+					replace: boolean;
+					onReplaced?: (replacementId: string, file: string) => Promise<void>;
+					/** The replacement's claim is taken over by another holder before the store returns it. */
+					loseReplacement?: boolean;
+				},
+			) {
+				const { replace, onReplaced, loseReplacement } = options;
+				const base = await db.open({ lease: loseReplacement ? HEARTBEAT : STILL });
+				const probedId = Bun.randomUUIDv7();
+				const replacementId = Bun.randomUUIDv7();
+				const file = path.join(db.dir.path(), "sessions", "-project-", "shared.jsonl");
+				await base.writeText(file, transcript(probedId, "the probed session"));
+				await base.drain();
+				const claims = new Map<string, number>();
+				const asked = (sessionId: string) => claims.set(sessionId, (claims.get(sessionId) ?? 0) + 1);
+				let replaced = false;
+				const store = new Proxy(base, {
+					get(target, property) {
+						const value: unknown = Reflect.get(target, property, target);
+						if (typeof value !== "function") return value;
+						if (property === "claimSession") {
+							return (sessionId: string, ...rest: unknown[]) => {
+								asked(sessionId);
+								return value.call(target, sessionId, ...rest);
+							};
+						}
+						if (property !== "acquireSessionClaim") return value.bind(target);
+						return async (sessionId: string, sessionPath: string, options?: SessionAcquireOptions) => {
+							asked(sessionId);
+							const release = await value.call(target, sessionId, sessionPath, options);
+							if (replace && !replaced && options?.writer && sessionId === probedId && sessionPath === file) {
+								replaced = true;
+								const writer = await db.open({ claims: false });
+								await writer.writeText(file, transcript(replacementId, "the replacement"));
+								await writer.drain();
+								await target.refresh({ paths: [file] });
+								await onReplaced?.(replacementId, file);
+							}
+							if (loseReplacement && release && sessionId === replacementId && sessionPath === file) {
+								await db.sql(`UPDATE ${db.leaseTable} SET holder = 'review-successor' WHERE session_id = @1`, [
+									replacementId,
+								]);
+								await until(() => target.sessionClaimLost?.(replacementId) === true, 10_000);
+							}
+							return release;
+						};
+					},
+				}) as SqlSessionStorage;
+				const manager = SessionManager.create(db.dir.path(), path.join(db.dir.path(), "elsewhere"), store);
+				manager.appendMessage({ role: "user", content: "the session it leaves", timestamp: Date.now() });
+				// On disk, so the session it leaves holds its claim and a lease row before the switch.
+				await manager.ensureOnDisk();
+				await manager.flush();
+				const left = { id: manager.getSessionId(), file: manager.getSessionFile() ?? "" };
+				expect({
+					held: manager.holdsRequestCaptureLease(left.id),
+					leaseRows: (await db.leases(left.id)).length,
+				}).toEqual({ held: true, leaseRows: 1 });
+				return { manager, file, probedId, replacementId, claims, left };
+			}
+
+			for (const how of ["with a claim (RPC switch_session)", "of a manager an agent loop owns"] as const) {
+				/** The switch to `file`: with a claim, or with none by a manager an agent loop owns, which claims. */
+				async function switchTo(manager: SessionManager, file: string): Promise<void> {
+					if (how === "with a claim (RPC switch_session)") return manager.setSessionFile(file, { claim: {} });
+					manager.claimForWriting();
+					return manager.setSessionFile(file);
+				}
+
+				it(`refuses a replacement another writer holds, ${how}: keeps the session it had with its claim, and the holder's lease`, async () => {
+					// If this regresses, a claim of the replacement that the store refused because another writer holds
+					// it lets the switch through: the manager adopts the held session, and its next write moves it to a
+					// sibling.
+					await using db = await openLeaseDb(adapter, url ?? "");
+					const holder = await db.open({ lease: STILL });
+					let releaseHolder: (() => void) | null | undefined;
+					const fx = await setUp(db, {
+						replace: true,
+						onReplaced: async (replacementId, file) => {
+							await holder.refresh({ paths: [file] });
+							releaseHolder = await holder.acquireSessionClaim?.(replacementId, file, { writer: true });
+						},
+					});
+					let error: unknown;
+					try {
+						await switchTo(fx.manager, fx.file);
+					} catch (caught) {
+						error = caught;
+					}
+					expect({
+						holderTook: typeof releaseHolder === "function",
+						refused: error instanceof SessionHeldElsewhereError && error.sessionId === fx.replacementId,
+						id: fx.manager.getSessionId(),
+						file: fx.manager.getSessionFile(),
+						leftHeld: fx.manager.holdsRequestCaptureLease(fx.left.id),
+						leftLeaseRows: (await db.leases(fx.left.id)).length,
+						holderHolds: holder.sessionClaimLost?.(fx.replacementId) === false,
+						replacementLeaseRows: (await db.leases(fx.replacementId)).length,
+						stored: (await db.row(fx.file))?.content === transcript(fx.replacementId, "the replacement"),
+					}).toEqual({
+						holderTook: true,
+						refused: true,
+						id: fx.left.id,
+						file: fx.left.file,
+						leftHeld: true,
+						leftLeaseRows: 1,
+						holderHolds: true,
+						replacementLeaseRows: 1,
+						stored: true,
+					});
+					releaseHolder?.();
+					await fx.manager.close();
+				}, 60_000);
+
+				it(`control: adopts the probed session, unchanged since its probe, under one lease row, ${how}`, async () => {
+					await using db = await openLeaseDb(adapter, url ?? "");
+					const fx = await setUp(db, { replace: false });
+					await switchTo(fx.manager, fx.file);
+					expect({
+						id: fx.manager.getSessionId(),
+						held: fx.manager.holdsRequestCaptureLease(fx.probedId),
+						asked: fx.claims.get(fx.probedId),
+						leaseRows: (await db.leases(fx.probedId)).length,
+					}).toEqual({ id: fx.probedId, held: true, asked: 1, leaseRows: 1 });
+					await fx.manager.close();
+				}, 60_000);
+
+				it(`refuses a replacement whose claim the store lost before adoption, ${how}: keeps the session it had with its claim`, async () => {
+					// If this regresses, a claim of the replacement that another holder took over while the store
+					// answered it lets the switch through: the manager adopts a session it holds no lease of and gives
+					// up the session it had.
+					await using db = await openLeaseDb(adapter, url ?? "");
+					const fx = await setUp(db, { replace: true, loseReplacement: true });
+					try {
+						const outcome = await switchTo(fx.manager, fx.file).then(
+							() => "adopted",
+							() => "refused",
+						);
+						expect({
+							outcome,
+							id: fx.manager.getSessionId(),
+							leftHeld: fx.manager.holdsRequestCaptureLease(fx.left.id),
+						}).toEqual({ outcome: "refused", id: fx.left.id, leftHeld: true });
+					} finally {
+						await fx.manager.close();
+					}
+				}, 60_000);
+
+				it(`adopts a free replacement under the claim it took on the replacement's own id, asked once, ${how}`, async () => {
+					// If this regresses, the switch gives the replacement's claim back after it checked it: the manager
+					// adopts the replacement with no claim, or claims it a second time after a gap another writer can take
+					// it in.
+					await using db = await openLeaseDb(adapter, url ?? "");
+					const fx = await setUp(db, { replace: true });
+					await switchTo(fx.manager, fx.file);
+					expect({
+						id: fx.manager.getSessionId(),
+						held: fx.manager.holdsRequestCaptureLease(fx.replacementId),
+						asked: fx.claims.get(fx.replacementId),
+						leaseRows: (await db.leases(fx.replacementId)).length,
+					}).toEqual({ id: fx.replacementId, held: true, asked: 1, leaseRows: 1 });
+					await fx.manager.close();
+				}, 60_000);
+			}
+		},
+	);
 }

@@ -130,9 +130,16 @@ const readOnlyRules = (prefix: string) => [`~${prefix}*`, "+@read", "+eval", "+s
 async function redisMajor(client: RedisClient): Promise<number> {
 	return Number(/redis_version:(\d+)/.exec(String(await client.send("INFO", ["server"])))?.[1]);
 }
-/** Writes as a build without the index makes them: the key and its mtime, nothing else. */
+/**
+ * Writes as a build without the index makes them: the key and its mtime, nothing else. An absent path is refused before
+ * any command: Bun's client drops an undefined argument, so `hdel(meta, undefined)` would send HDEL with no field.
+ */
 function olderBuild(admin: RedisClient, prefix: string) {
-	const key = (path: string) => `${prefix}file:${path}`;
+	const key = (path: string) => {
+		if (typeof path !== "string" || path === "")
+			throw new Error(`olderBuild: no path to write (${JSON.stringify(path) ?? String(path)})`);
+		return `${prefix}file:${path}`;
+	};
 	return {
 		async create(path: string, text: string) {
 			await admin.set(key(path), text);
@@ -202,22 +209,33 @@ function expectRestartRefusal(error: Error | undefined, prefix: string): void {
 	expect((error?.cause as Error | undefined)?.message).toMatch(KEY_REFUSAL);
 }
 /**
- * `client` whose enabling step pauses after its first fill batch's reply: `paused` resolves there, and the step goes
- * on once `release` resolves, or stops there (rejects) when `stop` is set.
+ * `client` whose enabling step pauses after a fill batch's reply: the first one, or with `until` the first after which
+ * the prefix's path set holds at least `until.indexed` paths. `paused` resolves there, and the step goes on once
+ * `release` resolves, or stops there (rejects) when `stop` is set. A SCAN reply holds only the keys of the prefix its
+ * COUNT samples met, one or none on a keyspace crowded with other prefixes' keys, so a row that acts on the paths the
+ * paused fill indexed names how many it needs.
  */
-function pausingFill(client: RedisClient) {
+function pausingFill(client: RedisClient, until?: { prefix: string; indexed: number }) {
 	const paused = Promise.withResolvers<void>();
 	const release = Promise.withResolvers<void>();
 	const control = { stop: false, batches: 0 };
+	let pausedOnce = false;
 	const proxy = new Proxy(client, {
 		get(target, property) {
 			if (property === "send")
 				return async (command: string, args: string[]) => {
 					const reply = await target.send(command, args);
-					if (command === "EVAL" && args[0].startsWith("-- OMP_FILL_INDEX\n") && ++control.batches === 1) {
-						paused.resolve();
-						await release.promise;
-						if (control.stop) throw new Error("Stopped the fill between batches");
+					if (command === "EVAL" && args[0].startsWith("-- OMP_FILL_INDEX\n")) {
+						control.batches++;
+						const due =
+							!pausedOnce &&
+							(!until || Number(await target.send("ZCARD", [`${until.prefix}paths`])) >= until.indexed);
+						if (due) {
+							pausedOnce = true;
+							paused.resolve();
+							await release.promise;
+							if (control.stop) throw new Error("Stopped the fill between batches");
+						}
 					}
 					return reply;
 				};
@@ -228,9 +246,35 @@ function pausingFill(client: RedisClient) {
 	return { client: proxy, paused: paused.promise, release: release.resolve, control };
 }
 /**
+ * `client` whose SCAN replies each hold at most one key, the rest of a server reply kept for the next call: what Redis
+ * answers to a MATCH when the keyspace is crowded with other prefixes' keys and each reply's COUNT samples hold few of
+ * this prefix's keys.
+ */
+function oneKeyScans(client: RedisClient): RedisClient {
+	const HELD = "held";
+	let held: string[] = [];
+	let after = "0";
+	return new Proxy(client, {
+		get(target, property) {
+			if (property === "scan")
+				return async (cursor: string, ...args: string[]) => {
+					if (cursor !== HELD) [after, held] = await target.scan(cursor, ...args);
+					const reply = held.splice(0, 1);
+					return [held.length > 0 ? HELD : after, reply];
+				};
+			const value = Reflect.get(target, property, target);
+			return typeof value === "function" ? value.bind(target) : value;
+		},
+	});
+}
+/**
  * `omp <args>` from `/work`, its session flags resolved as the CLI resolves them (`createSessionManager`), with
  * `storage` as the process's default store and an agent directory of its own: the file of the session it opened,
  * which it then closes. A session whose recorded directory is missing opens where it is stored.
+ *
+ * Redis takes no ownership lease, so every resume the command makes here is one `omp --resume` refuses without
+ * `--allow-unleased-resume` (`SessionStoreUnleasedError`). These cases drive the resume command on purpose, to
+ * count what it sends, so they pass that flag exactly as a person resuming a Redis session must.
  */
 async function cliSession(
 	storage: RedisSessionStorage,
@@ -246,7 +290,7 @@ async function cliSession(
 	try {
 		await prepare?.();
 		const manager = await createSessionManager(
-			parseArgs(args),
+			parseArgs([...args, "--allow-unleased-resume"]),
 			"/work",
 			Settings.isolated({ "marketplace.autoUpdate": "off" }),
 			async () => "keep",
@@ -815,64 +859,109 @@ it.skipIf(!URL)(
 	60_000,
 );
 
+/**
+ * An enabling step, its fill on `stepClient`, that a disabling step overtakes while the fill is paused; the older build
+ * then removes, appends to and renames three paths the paused fill indexed. The fill pauses only once its index holds
+ * those three: its first batch may hold fewer.
+ */
+async function overtakenFill(stepClient: RedisClient): Promise<void> {
+	const admin = new RedisClient(URL!);
+	const prefix = `omp-test:path-overtaken:${crypto.randomUUID()}:`;
+	const pause = pausingFill(stepClient, { prefix, indexed: 3 });
+	let filling: Promise<unknown> | undefined;
+	try {
+		const older = olderBuild(admin, prefix);
+		const files = Array.from({ length: 100 }, (_, n) => fileOf(DIR, n));
+		for (const [n, path] of files.entries()) await older.create(path, bodyOf(idOf(n), `seeded ${n}`));
+		await RedisSessionStorage.enablePathIndex({ client: admin, prefix });
+		await RedisSessionStorage.disablePathIndex({ client: admin, prefix });
+		filling = RedisSessionStorage.enablePathIndex({ client: pause.client, prefix, scanCount: 10 }).then(
+			() => undefined,
+			(error: unknown) => error,
+		);
+		await Promise.race([
+			pause.paused,
+			filling.then(error => {
+				throw error ?? new Error("The fill finished without pausing");
+			}),
+		]);
+		const indexed = (await admin.send("ZRANGE", [`${prefix}paths`, "0", "-1"])) as string[];
+		expect(indexed.length).toBeGreaterThanOrEqual(3);
+		const [removed, appended, renamed] = indexed;
+		await RedisSessionStorage.disablePathIndex({ client: admin, prefix });
+		await older.remove(removed);
+		await older.append(appended, "older append\n");
+		await older.rename(renamed, `${DIR}/older-renamed.jsonl`);
+		const derived = await keyState(admin, prefix);
+		pause.release();
+		const error = await filling;
+		console.log(
+			"REDIS_OVERTAKEN_REPLY",
+			JSON.stringify({
+				error: error === undefined ? null : String(error),
+				mark: await admin.get(`${prefix}path-index`),
+				paths: await admin.send("ZRANGE", [`${prefix}paths`, "0", "-1"]),
+				sizes: await admin.hgetall(`${prefix}sizes`),
+			}),
+		);
+		expect(error).toBeInstanceOf(Error);
+		expect(String((error as Error).message)).toContain("overtook");
+		expect(await keyState(admin, prefix)).toEqual(derived);
+		expect(await admin.get(`${prefix}path-index`)).toBeNull();
+		const answer = await stored(admin, prefix);
+		const before = await commandStats(admin);
+		expect(await readAll(admin, prefix)).toEqual(answer);
+		const after = await commandStats(admin);
+		expect(delta(before, after, "scan")).toBeGreaterThan(0);
+		await RedisSessionStorage.enablePathIndex({ client: admin, prefix });
+		await consistent(admin, prefix);
+		console.log(
+			"REDIS_OVERTAKEN_STEP",
+			JSON.stringify({ batches: pause.control.batches, indexed: indexed.length, error: String(error) }),
+		);
+	} finally {
+		pause.release();
+		if (filling) await filling;
+		stepClient.close();
+		await cleanup(admin, prefix);
+	}
+}
+
 it.skipIf(!URL)(
 	"an enabling step a disabling step overtook changes nothing more and records no done mark; a new step rebuilds from the keys",
+	() => overtakenFill(new RedisClient(URL!)),
+	60_000,
+);
+
+it.skipIf(!URL)(
+	"an enabling step a disabling step overtook while each SCAN reply holds one key, as on a crowded keyspace, changes nothing more and records no done mark; a new step rebuilds from the keys",
+	() => overtakenFill(oneKeyScans(new RedisClient(URL!))),
+	60_000,
+);
+
+it.skipIf(!URL)(
+	"the older build's writes refuse an absent path before they send a command",
 	async () => {
 		const admin = new RedisClient(URL!);
-		const stepClient = new RedisClient(URL!);
-		const prefix = `omp-test:path-overtaken:${crypto.randomUUID()}:`;
-		const pause = pausingFill(stepClient);
-		let filling: Promise<unknown> | undefined;
+		const prefix = `omp-test:older-absent:${crypto.randomUUID()}:`;
 		try {
 			const older = olderBuild(admin, prefix);
-			const files = Array.from({ length: 100 }, (_, n) => fileOf(DIR, n));
-			for (const [n, path] of files.entries()) await older.create(path, bodyOf(idOf(n), `seeded ${n}`));
-			await RedisSessionStorage.enablePathIndex({ client: admin, prefix });
-			await RedisSessionStorage.disablePathIndex({ client: admin, prefix });
-			filling = RedisSessionStorage.enablePathIndex({ client: pause.client, prefix, scanCount: 10 }).then(
-				() => undefined,
-				(error: unknown) => error,
-			);
-			await Promise.race([
-				pause.paused,
-				filling.then(error => {
-					throw error ?? new Error("The fill finished without pausing");
-				}),
-			]);
-			const indexed = (await admin.send("ZRANGE", [`${prefix}paths`, "0", "-1"])) as string[];
-			expect(indexed.length).toBeGreaterThan(0);
-			await RedisSessionStorage.disablePathIndex({ client: admin, prefix });
-			await older.remove(indexed[0]);
-			await older.append(indexed[1], "older append\n");
-			await older.rename(indexed[2], `${DIR}/older-renamed.jsonl`);
-			const derived = await keyState(admin, prefix);
-			pause.release();
-			const error = await filling;
-			console.log(
-				"REDIS_OVERTAKEN_REPLY",
-				JSON.stringify({
-					error: error === undefined ? null : String(error),
-					mark: await admin.get(`${prefix}path-index`),
-					paths: await admin.send("ZRANGE", [`${prefix}paths`, "0", "-1"]),
-					sizes: await admin.hgetall(`${prefix}sizes`),
-				}),
-			);
-			expect(error).toBeInstanceOf(Error);
-			expect(String((error as Error).message)).toContain("overtook");
-			expect(await keyState(admin, prefix)).toEqual(derived);
-			expect(await admin.get(`${prefix}path-index`)).toBeNull();
-			const answer = await stored(admin, prefix);
+			const absent = undefined as unknown as string;
 			const before = await commandStats(admin);
-			expect(await readAll(admin, prefix)).toEqual(answer);
+			for (const write of [
+				() => older.remove(absent),
+				() => older.rename(absent, `${DIR}/to.jsonl`),
+				() => older.rename(fileOf(DIR, 1), absent),
+				() => older.append(absent, "text\n"),
+				() => older.create(absent, "text\n"),
+				() => older.remove(""),
+			])
+				await expect(write()).rejects.toThrow("olderBuild: no path to write");
 			const after = await commandStats(admin);
-			expect(delta(before, after, "scan")).toBeGreaterThan(0);
-			await RedisSessionStorage.enablePathIndex({ client: admin, prefix });
-			await consistent(admin, prefix);
-			console.log("REDIS_OVERTAKEN_STEP", JSON.stringify({ batches: pause.control.batches, error: String(error) }));
+			for (const command of ["set", "append", "hset", "del", "hdel", "rename"])
+				expect({ command, sent: delta(before, after, command) }).toEqual({ command, sent: 0 });
+			expect(await admin.send("KEYS", [`${prefix}*`])).toEqual([]);
 		} finally {
-			pause.release();
-			if (filling) await filling;
-			stepClient.close();
 			await cleanup(admin, prefix);
 		}
 	},

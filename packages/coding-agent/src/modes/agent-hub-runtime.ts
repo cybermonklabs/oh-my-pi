@@ -31,6 +31,7 @@ import {
 	readSessionLinesFrom,
 	type SessionStorage,
 } from "../session/session-storage";
+import type { SessionStorageReads } from "../session/writer-lease";
 
 /**
  * Transcript reads and parser used by local and host-backed transcript viewers.
@@ -40,7 +41,7 @@ import {
  * parser applies a window's `entry_patch` records to its entries and returns
  * the records too, for the viewer to apply to entries of earlier windows.
  */
-function transcriptSource(storage: () => SessionStorage): AgentTranscriptSource {
+function transcriptSource(storage: () => SessionStorageReads): AgentTranscriptSource {
 	return {
 		stat: file => {
 			const current = storage();
@@ -144,7 +145,7 @@ export function createAgentHubRuntime(
 		settings?: Settings;
 		sessionFile?: string | null;
 		/** Storage the session's subagent tree lives in (its session manager's); default: the default session storage. */
-		storage?: SessionStorage;
+		storage?: SessionStorageReads;
 		/**
 		 * Called with the session file once a load of its persisted agents ran to its end with the hub open: the hub
 		 * has read the tree. It says nothing about their spend: the status line's `partial` label does not use it.
@@ -224,7 +225,7 @@ export function sumSubagentTreeCost(args: {
 	 * The storage the tree's journals live in, which decides what names one of them ({@link journalIdentity}): a
 	 * caller gives the store, never the rule, so none can supply one that merges two journals or splits one.
 	 */
-	storage?: SessionStorage;
+	storage?: SessionStorageReads;
 	/**
 	 * When supplied, the journal of every agent of the tree the registry holds is added here, whether the sum counts
 	 * its spend or not: the journals a complete account of the tree must cover.

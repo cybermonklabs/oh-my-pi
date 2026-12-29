@@ -21,6 +21,7 @@ import {
 } from "../registry/persisted-agents";
 import { type AgentSessionHandle, isLocalAgentSession } from "../session/agent-session-handle";
 import { FileSessionStorage, type SessionStorage } from "../session/session-storage";
+import type { SessionStorageReads } from "../session/writer-lease";
 import { canSpawnAtDepth } from "../task/types";
 import { IrcBus, type IrcSend } from "./bus";
 
@@ -75,7 +76,7 @@ interface SendContext {
 	/** Session-instance id of the sending session, read from that session itself (`AgentSession.instanceId`). */
 	senderInstanceId?: string;
 	sessionFileHint?: string | null;
-	storage?: SessionStorage;
+	storage?: SessionStorageReads;
 }
 
 interface SendParams {

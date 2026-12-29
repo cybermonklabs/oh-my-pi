@@ -150,13 +150,13 @@ class RecordingFileStorage extends FileSessionStorage {
 		return super.writeText(filePath, content);
 	}
 
-	override writeLinesSync(fpath: string, lines: readonly string[], options?: SessionStorageWriteOptions): void {
+	override writeLinesSync(fpath: string, lines: Iterable<string>, options?: SessionStorageWriteOptions): void {
 		super.writeLinesSync(fpath, this.#counted("storage.writeLinesSync", lines), options);
 	}
 
 	override async writeLinesAtomic(
 		fpath: string,
-		lines: readonly string[],
+		lines: Iterable<string>,
 		options?: WriteTextAtomicOptions,
 	): Promise<void> {
 		this.atomicExpectedSizes.push(options?.expectedSize);

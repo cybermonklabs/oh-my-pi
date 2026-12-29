@@ -13,6 +13,7 @@ import {
 	type TranscriptDirectorySnapshot,
 	transcriptStorageKey,
 } from "../session/session-storage";
+import type { SessionStorageReads } from "../session/writer-lease";
 
 const extraArtifactsDirs = new Set<string>();
 /** Deepest nesting `sessionFilesFromDisk` descends below an artifacts dir. */
@@ -20,7 +21,7 @@ const MAX_SCAN_DEPTH = 8;
 
 interface SessionFilesScanOptions {
 	onlyPreferred?: boolean;
-	storage?: SessionStorage;
+	storage?: SessionStorageReads;
 	directorySnapshot?: TranscriptDirectorySnapshot;
 }
 
@@ -171,7 +172,7 @@ const callerDiskByRegistry = new WeakMap<AgentRegistryApi, LRUCache<string, Call
 export async function callerDiskFiles(
 	registry: AgentRegistryApi,
 	root: string,
-	storage: SessionStorage,
+	storage: SessionStorageReads,
 	lookup: CallerIndexLookup,
 ): Promise<Map<string, string>> {
 	const artifactDir = root.slice(0, -".jsonl".length);
@@ -238,7 +239,7 @@ export function matchDiskTranscript(files: Map<string, string>, agentId: string)
  */
 export async function hasResolvableTranscript(
 	agentId: string,
-	storage: SessionStorage = defaultSessionStorage(),
+	storage: SessionStorageReads = defaultSessionStorage(),
 ): Promise<boolean> {
 	try {
 		const registry = AgentRegistry.global();

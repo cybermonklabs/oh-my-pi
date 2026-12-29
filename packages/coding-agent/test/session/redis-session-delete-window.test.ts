@@ -94,7 +94,8 @@ async function world(mode: Mode, narrow: boolean, incoming = false) {
 							args: command === "EVAL" ? args.slice(1) : args,
 						});
 						if (command !== "EVAL" || !args[0].startsWith("-- OMP_REMOVE\n")) return target.send(command, args);
-						const paths = args.slice(2 + Number(args[1]) + 4);
+						// ARGV: the file-key prefix, two bounds, the declared count, the guard's three, then the paths.
+						const paths = args.slice(2 + Number(args[1]) + 7);
 						await gate.beforeRemove?.(paths);
 						const before = await keyState(admin, prefix);
 						const call: RemoveCall = {

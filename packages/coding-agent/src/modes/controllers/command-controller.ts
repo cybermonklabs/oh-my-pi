@@ -1568,7 +1568,9 @@ export class CommandController {
 			this.ctx.showError("Cannot open a fork in another terminal: the current session is no longer persisted.");
 			return;
 		}
-		const sourceSessionFile = path.resolve(sessionFile);
+		// The key as the store keeps it, not a resolved path: on a store that keeps keys as given, resolving one
+		// names a different session.
+		const sourceSessionFile = this.ctx.sessionManager.relaunchSessionSource() ?? sessionFile;
 		let transcriptStored: boolean;
 		try {
 			transcriptStored = await this.ctx.sessionManager.getStorage().exists(sourceSessionFile);
@@ -1598,6 +1600,13 @@ export class CommandController {
 				childArgs.push("--prompt-cache-key", this.ctx.session.agent.promptCacheKey ?? this.ctx.session.sessionId);
 			}
 			childArgs.push("--fork", sourceSessionFile);
+			// The launch's `--allow-unleased-resume` is dropped with the other one-shot selectors
+			// ({@link restartArgv}); the fork reads this session, so it comes back only when this session is the
+			// one the consent was given for, and it names that session, since the child opens it by key and a key
+			// can name another session by then.
+			if (this.ctx.sessionManager.resumedWithUnleasedConsent()) {
+				childArgs.push(`--allow-unleased-resume=${this.ctx.sessionManager.getSessionId()}`);
+			}
 			// Pin only non-secret scope variables.
 			const command = [
 				...forkScopeEnvCommand({

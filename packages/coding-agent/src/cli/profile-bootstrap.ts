@@ -40,6 +40,7 @@ import {
 	OPTIONAL_FLAGS,
 	OPTIONAL_VALUE_FLAGS,
 	PROFILE_BOOTSTRAP_BOUNDARY_ARG,
+	SESSION_ID_VALUE_FLAGS,
 	STRING_VALUE_FLAGS,
 } from "./flag-tables";
 
@@ -49,6 +50,7 @@ function needsBoundaryAfterGlobalStrip(stripped: readonly string[]): boolean {
 		previous !== undefined &&
 		(OPTIONAL_VALUE_FLAGS.has(previous) ||
 			EXTENSION_SHADOWABLE_STRING_FLAGS.has(previous) ||
+			SESSION_ID_VALUE_FLAGS.has(previous) ||
 			isUnknownLongValueCandidate(previous))
 	);
 }

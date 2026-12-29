@@ -138,7 +138,17 @@ import {
 	SessionManager,
 	SessionMoveRefusedError,
 } from "./session/session-manager";
-import { defaultSessionStorage, type SessionClaimHolder, setDefaultSessionStorage } from "./session/session-storage";
+import {
+	defaultSessionStorage,
+	type SessionClaimHolder,
+	SessionLeaseUnavailableError,
+	SessionStoreUnleasedError,
+	sessionStoreTakesNoLease,
+	setDefaultSessionStorage,
+	type UnleasedResumeConsent,
+	unleasedClaimError,
+	unleasedConsentCovers,
+} from "./session/session-storage";
 import { resolveSessionStorage, SessionStorageConfigError } from "./session/session-storage-config";
 import { forkIfMovedAway } from "./session/session-transfer";
 import { sessionFactsReducer } from "./session/open-facts";
@@ -958,12 +968,23 @@ export class SessionResolutionError extends Error {
 	}
 }
 
-function exitForSessionResolutionError(error: SessionResolutionError): Promise<never> {
+function exitForSessionResolutionError(
+	error: SessionResolutionError | SessionLeaseUnavailableError | SessionStoreUnleasedError,
+): Promise<never> {
 	process.stderr.write(`${chalk.red(`Error: ${error.message}`)}\n`);
-	if (error.hint) {
+	if (error instanceof SessionResolutionError && error.hint) {
 		process.stderr.write(`${chalk.dim(error.hint)}\n`);
 	}
 	return postmortem.exitAfterCleanup(1);
+}
+
+/**
+ * A session the CLI refuses to resume: its ownership lease cannot be taken, or its store takes none and the command
+ * did not opt in. Printed and ended as a {@link SessionResolutionError} is, from every startup step that can resume a
+ * session.
+ */
+function isResumeRefusal(error: unknown): error is SessionLeaseUnavailableError | SessionStoreUnleasedError {
+	return error instanceof SessionLeaseUnavailableError || error instanceof SessionStoreUnleasedError;
 }
 
 function resolveForeignSessionSource(
@@ -999,6 +1020,7 @@ async function moveMissingCwdSessionIfNeeded(
 	cwd: string,
 	sessionDir: string | undefined,
 	askToMoveSession: SessionPrompt,
+	allowUnleasedResume: UnleasedResumeConsent = false,
 ): Promise<MissingCwdMoveResult> {
 	const sourceCwd = session.cwd;
 	if (!sourceCwd || fsSync.existsSync(sourceCwd)) {
@@ -1020,17 +1042,25 @@ async function moveMissingCwdSessionIfNeeded(
 			return { status: "declined" };
 		}
 	}
-	return { status: "moved", manager: await openRelocatedSession(session, cwd, sessionDir) };
+	return { status: "moved", manager: await openRelocatedSession(session, cwd, sessionDir, allowUnleasedResume) };
 }
 
-/** {@link SessionManager.openRelocated} into `cwd`, reporting a live-writer refusal as a CLI error. */
+/**
+ * {@link SessionManager.openRelocated} into `cwd`, reporting a live-writer refusal as a CLI error. `allowUnleasedResume`
+ * is the command's `--allow-unleased-resume`.
+ */
 async function openRelocatedSession(
 	session: SessionInfo,
 	cwd: string,
 	sessionDir: string | undefined,
+	allowUnleasedResume: UnleasedResumeConsent = false,
 ): Promise<SessionManager> {
 	try {
-		return await SessionManager.openRelocated(session.path, session.cwd, cwd, sessionDir);
+		return await SessionManager.openRelocated(session.path, session.cwd, cwd, sessionDir, {
+			allowUnleasedResume,
+			entryPoint: true,
+			breadcrumbAtClaim: true,
+		});
 	} catch (err) {
 		if (!(err instanceof SessionMoveRefusedError)) throw err;
 		// Its directory is gone, so it cannot be resumed in place either.
@@ -1315,11 +1345,21 @@ async function openResumeTarget(
 	onSessionContinuation: ((continuation: SessionContinuation) => void) | undefined,
 	resumeInCwd = false,
 	deferTransferChecks = false,
+	allowUnleasedResume: UnleasedResumeConsent = false,
 ): Promise<SessionManager | undefined> {
 	const { session, continuation } = target;
+	// Before the move prompt below: a resume the store refuses must not ask a question whose answer it then ignores.
+	refuseUncoveredLeaselessResume(session.id, allowUnleasedResume);
 	if (continuation) onSessionContinuation?.(continuation);
 	if (!resumeInCwd) {
-		const moveResult = await moveMissingCwdSessionIfNeeded(sessionArg, session, cwd, sessionDir, askToMoveSession);
+		const moveResult = await moveMissingCwdSessionIfNeeded(
+			sessionArg,
+			session,
+			cwd,
+			sessionDir,
+			askToMoveSession,
+			allowUnleasedResume,
+		);
 		if (moveResult.status === "moved") {
 			return await claimOpenedSession(
 				await forkIfMovedAwayUnlessExclusive(moveResult.manager, sessionDir, deferTransferChecks),
@@ -1331,11 +1371,26 @@ async function openResumeTarget(
 	}
 	return await claimOpenedSession(
 		await forkIfMovedAwayUnlessExclusive(
-			await SessionManager.open(session.path, sessionDir),
+			await SessionManager.open(session.path, sessionDir, undefined, {
+				allowUnleasedResume,
+				breadcrumbAtClaim: true,
+			}),
 			sessionDir,
 			deferTransferChecks,
 		),
 	);
+}
+
+/**
+ * Refuse the command's resume of session `sessionId` when the store takes no ownership lease
+ * ({@link sessionStoreTakesNoLease}) and the command's `--allow-unleased-resume` does not cover that session:
+ * before anything is asked (the move prompt for a session whose directory is gone) or written. The open and the
+ * claim judge the same again, against the header the load reads.
+ */
+function refuseUncoveredLeaselessResume(sessionId: string, allowUnleasedResume: UnleasedResumeConsent): void {
+	if (sessionStoreTakesNoLease(defaultSessionStorage()) && !unleasedConsentCovers(allowUnleasedResume, sessionId)) {
+		throw new SessionStoreUnleasedError(sessionId);
+	}
 }
 
 function sessionOpenElsewhereError(sessionId: string): SessionResolutionError {
@@ -1363,6 +1418,7 @@ async function openOrCreateSessionById(
 	askToMoveSession: SessionPrompt,
 	onSessionContinuation: ((continuation: SessionContinuation) => void) | undefined,
 	deferTransferChecks = false,
+	allowUnleasedResume: UnleasedResumeConsent = false,
 ): Promise<SessionManager | undefined> {
 	// The session `--resume <id>` opens for a whole id: exactly that session, in the same scopes and
 	// storage, with no continuation followed; else a file named for the id that no longer holds it,
@@ -1395,15 +1451,23 @@ async function openOrCreateSessionById(
 			throw new SessionResolutionError(`Session "${sessionId}" not found.`, SESSION_NOT_FOUND_HINT);
 		}
 	}
-	// Claimed before it is opened: opening records it as the terminal's last session, and a session
-	// another live omp process still owns is refused with nothing written. It first waits for a holder
-	// that is ending, as an explicit `--resume` does ({@link claimOpenedSession}).
+	// Claimed before it is opened: a session another live omp process still owns is refused with nothing written.
+	// It first waits for a holder that is ending, as an explicit `--resume` does ({@link claimOpenedSession}).
 	const claim = await SessionManager.claimStoredSession(target.session.path, target.session.id, {
 		waitMs: SESSION_OPEN_CLAIM_WAIT_MS,
 		onWait: sessionHeldWaitNotice(sessionId),
 	});
 	if (!claim) throw sessionOpenElsewhereError(sessionId);
+	// A claim whose ownership lease could not be taken guards nothing: the resume stops here, before anything else
+	// runs (the move of a session whose directory is gone asks the person first), with nothing written.
+	const unleased = unleasedClaimError(claim);
+	if (unleased) {
+		claim();
+		throw unleased;
+	}
 	try {
+		// Next, as openResumeTarget's first step and still before the move question or any write: a store that takes
+		// no ownership lease refuses this resume without an opt-in that covers the session.
 		const manager = await openResumeTarget(
 			sessionId,
 			target,
@@ -1413,6 +1477,7 @@ async function openOrCreateSessionById(
 			onSessionContinuation,
 			false,
 			deferTransferChecks,
+			allowUnleasedResume,
 		);
 		// The manager takes its own claim before this one is released, so the session stays this process's.
 		if (manager?.isOwnedElsewhere()) {
@@ -1502,6 +1567,7 @@ export async function createSessionManager(
 			askToMoveSession,
 			options.onSessionContinuation,
 			options.deferTransferChecks,
+			parsed.allowUnleasedResume ?? false,
 		);
 	}
 	if (parsed.fork) {
@@ -1509,10 +1575,15 @@ export async function createSessionManager(
 			throw new SessionResolutionError("--fork requires session persistence");
 		}
 		const forkSource = parsed.fork;
+		// An opt-in that names a session (`--allow-unleased-resume=<id>`, as a terminal `/fork` passes the session it
+		// reads) is for that session alone: the fork copies only a source whose header holds it, and refuses any other
+		// session it finds at the key, as a relaunch refuses one.
+		const sourceSessionId = typeof parsed.allowUnleasedResume === "string" ? parsed.allowUnleasedResume : undefined;
 		if (isSessionPath(forkSource)) {
 			try {
 				return await SessionManager.forkFrom(forkSource, cwd, parsed.sessionDir, undefined, {
 					repairInterruptedTail: true,
+					sourceSessionId,
 				});
 			} catch (err) {
 				if (err instanceof ForkSourceNotFoundError) {
@@ -1530,6 +1601,7 @@ export async function createSessionManager(
 		try {
 			return await SessionManager.forkFrom(match.session.path, cwd, parsed.sessionDir, undefined, {
 				repairInterruptedTail: true,
+				sourceSessionId,
 			});
 		} catch (err) {
 			if (err instanceof ForkSourceNotFoundError) {
@@ -1563,6 +1635,8 @@ export async function createSessionManager(
 					undefined,
 					{
 						throwIfMissing: true,
+						breadcrumbAtClaim: true,
+						allowUnleasedResume: parsed.allowUnleasedResume,
 					},
 				);
 			} catch (err) {
@@ -1595,6 +1669,7 @@ export async function createSessionManager(
 			options.onSessionContinuation,
 			parsed.resumeInCwd,
 			options.deferTransferChecks,
+			parsed.allowUnleasedResume ?? false,
 		);
 	}
 	if (parsed.continue) {
@@ -1602,6 +1677,8 @@ export async function createSessionManager(
 			await forkIfMovedAwayUnlessExclusive(
 				await SessionManager.continueRecent(cwd, parsed.sessionDir, undefined, {
 					onSessionContinuation: options.onSessionContinuation,
+					breadcrumbAtClaim: true,
+					allowUnleasedResume: parsed.allowUnleasedResume,
 				}),
 				parsed.sessionDir,
 				options.deferTransferChecks,
@@ -1625,6 +1702,8 @@ export async function createSessionManager(
 			await forkIfMovedAwayUnlessExclusive(
 				await SessionManager.continueRecent(cwd, parsed.sessionDir, undefined, {
 					onSessionContinuation: options.onSessionContinuation,
+					breadcrumbAtClaim: true,
+					allowUnleasedResume: parsed.allowUnleasedResume,
 				}),
 				parsed.sessionDir,
 				options.deferTransferChecks,
@@ -1680,13 +1759,16 @@ async function forkIfMovedAwayUnlessExclusive(
  * is still ending; a file lease does not name its holder.
  */
 async function claimOpenedSession(manager: SessionManager, options: { wait?: boolean } = {}): Promise<SessionManager> {
+	// `entryPoint`: this is the command's own resume, which a store that takes no ownership lease refuses without
+	// `--allow-unleased-resume`. A program claiming a session it opened in process is not refused.
 	if (options.wait === false) {
-		await manager.claimOpenedSession();
+		await manager.claimOpenedSession({ entryPoint: true });
 		return manager;
 	}
 	await manager.claimOpenedSession({
 		waitMs: SESSION_OPEN_CLAIM_WAIT_MS,
 		onWait: sessionHeldWaitNotice(manager.getSessionId()),
+		entryPoint: true,
 	});
 	return manager;
 }
@@ -2552,7 +2634,7 @@ export async function runRootCommand(
 				);
 			}
 		} catch (error: unknown) {
-			if (error instanceof SessionResolutionError) {
+			if (error instanceof SessionResolutionError || isResumeRefusal(error)) {
 				await exitForSessionResolutionError(error);
 			}
 			throw error;
@@ -2668,20 +2750,27 @@ export async function runRootCommand(
 			const replaced = sessionManager;
 			let pickedManager: SessionManager;
 			if (replaced !== undefined && replaced.getSessionFile() === chosen.path) {
-				pickedManager = await claimOpenedSession(replaced);
+				pickedManager = await claimOpenedSession(replaced).catch((error: unknown) =>
+					isResumeRefusal(error) ? exitForSessionResolutionError(error) : Promise.reject(error),
+				);
 			} else {
 				try {
 					pickedManager = await claimOpenedSession(
 						await forkIfMovedAwayUnlessExclusive(
 							(await SessionManager.isFromRemovedWorktree(chosen, cwd, parsedArgs.sessionDir))
-								? await openRelocatedSession(chosen, cwd, parsedArgs.sessionDir)
-								: await SessionManager.open(chosen.path),
+								? await openRelocatedSession(chosen, cwd, parsedArgs.sessionDir, parsedArgs.allowUnleasedResume)
+								: await SessionManager.open(chosen.path, undefined, undefined, {
+										allowUnleasedResume: parsedArgs.allowUnleasedResume,
+										breadcrumbAtClaim: true,
+									}),
 							parsedArgs.sessionDir,
 							true,
 						),
 					);
 				} catch (error: unknown) {
-					if (error instanceof SessionResolutionError) await exitForSessionResolutionError(error);
+					if (error instanceof SessionResolutionError || isResumeRefusal(error)) {
+						await exitForSessionResolutionError(error);
+					}
 					throw error;
 				}
 				if (replaced && replaced !== pickedManager) await replaced.close();
@@ -3023,6 +3112,7 @@ export async function runRootCommand(
 			try {
 				createdSession = await createSession({ ...sessionOptions, ...startupContext });
 			} catch (error) {
+				if (isResumeRefusal(error)) await exitForSessionResolutionError(error);
 				if (!isInteractive || !autoResumed || !sessionManager || !(error instanceof SessionModelRestoreError)) {
 					throw error;
 				}

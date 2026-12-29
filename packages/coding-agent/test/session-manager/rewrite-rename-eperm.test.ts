@@ -258,14 +258,43 @@ describe("recoverOrphanedBackups", () => {
 		const primary = `${dir}/session-multi.jsonl`;
 		const older = `${primary}.100.bak`;
 		const newer = `${primary}.200.bak`;
-		storage.writeTextSync(older, "older");
+		// Each backup is a journal moved aside, so it starts with its session's header: it goes back under that lease.
+		const olderBody = '{"type":"session","id":"multi","copy":"older"}\n';
+		const newerBody = '{"type":"session","id":"multi","copy":"newer"}\n';
+		storage.writeTextSync(older, olderBody);
 		// Force the newer backup to have a strictly higher mtime so recovery is deterministic.
 		await Bun.sleep(5);
-		storage.writeTextSync(newer, "newer");
+		storage.writeTextSync(newer, newerBody);
 
 		await recoverOrphanedBackups(dir, storage);
 
 		expect(storage.existsSync(primary)).toBe(true);
-		expect(await storage.readText(primary)).toBe("newer");
+		expect(await storage.readText(primary)).toBe(newerBody);
+	});
+
+	it("keeps the backup while its session is written elsewhere, and promotes it under that session's lease once free", async () => {
+		const dir = await fsp.mkdtemp(path.join(os.tmpdir(), "omp-recover-held-"));
+		try {
+			const storage = new FileSessionStorage();
+			const primary = path.join(dir, "held.jsonl");
+			const backup = `${primary}.1700000000000.bak`;
+			const sessionId = Bun.randomUUIDv7();
+			const body = `${JSON.stringify({ type: "session", id: sessionId })}\n`;
+			await Bun.write(backup, body);
+			const release = storage.claimSession(sessionId, primary, { writer: true });
+			if (!release) throw new Error("the session is free");
+			try {
+				await recoverOrphanedBackups(dir, storage);
+				expect(await Bun.file(primary).exists()).toBe(false);
+				expect(await Bun.file(backup).text()).toBe(body);
+			} finally {
+				release();
+			}
+			await recoverOrphanedBackups(dir, storage);
+			expect(await Bun.file(primary).text()).toBe(body);
+			expect(await Bun.file(backup).exists()).toBe(false);
+		} finally {
+			await fsp.rm(dir, { recursive: true, force: true });
+		}
 	});
 });

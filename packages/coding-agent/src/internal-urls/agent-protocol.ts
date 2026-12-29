@@ -43,6 +43,7 @@ import agentProgressTemplate from "../prompts/tools/agent-url-progress.md" with 
 import agentSupersededTemplate from "../prompts/tools/agent-url-superseded.md" with { type: "text" };
 import { loadSessionMessagesReadOnly } from "../session/session-loader";
 import { defaultSessionStorage, type SessionStorage, sessionTreeStorage } from "../session/session-storage";
+import type { SessionStorageReads } from "../session/writer-lease";
 import { artifactsDirsFromRegistry, callerDiskFiles } from "./registry-helpers";
 import type {
 	InternalResource,
@@ -403,7 +404,7 @@ export class AgentProtocolHandler implements ProtocolHandler {
 		url: InternalUrl,
 		ref: ProgressSource,
 		extraction: boolean,
-		storage: SessionStorage,
+		storage: SessionStorageReads,
 	): Promise<InternalResource> {
 		if (extraction) {
 			throw new Error(

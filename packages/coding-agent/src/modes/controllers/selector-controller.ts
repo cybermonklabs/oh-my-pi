@@ -70,9 +70,10 @@ import { isUserRequestEntry } from "@oh-my-pi/pi-tui/chat/transcript-entry";
 import type { TurnAct, TurnMessage } from "@oh-my-pi/pi-tui/chat/transcript-actions";
 import type { SessionEntry, SessionTreeNode } from "../../session/session-entries";
 import { findSessionContinuation, readSessionInfo, type SessionInfo } from "../../session/session-listing";
+import { readSessionHeaderId } from "../../session/session-loader";
 import { SessionManager } from "../../session/session-manager";
 import { loadPinnedSessionIds, setSessionPinned } from "../../session/session-pins";
-import { defaultSessionStorage } from "../../session/session-storage";
+import { defaultSessionStorage, sessionStoreTakesNoLease } from "../../session/session-storage";
 import { assertSessionsOnDisk, STATS_DISK_ONLY_REASON } from "../../session/session-storage-config";
 import { listLogoutAccounts, listLogoutProviders, logoutCredential } from "../../slash-commands/helpers/logout";
 import type { LogoutAccount } from "@oh-my-pi/pi-tui/overlays/logout-account-selector";
@@ -1979,7 +1980,11 @@ export class SelectorController {
 										? await storage.acquireSessionClaim(session.id, session.path)
 										: storage.claimSession
 											? storage.claimSession(session.id, session.path)
-											: () => {};
+											: // A store that answers no claim leaves the rename to judge the journal
+												// itself ({@link SessionManager.mayWriteUnclaimedJournal}).
+												SessionManager.mayWriteUnclaimedJournal(session.path, storage)
+												? () => {}
+												: null;
 									if (!claim) {
 										throw new Error(
 											"Failed to rename session: it is currently in use by another omp process",
@@ -2139,7 +2144,12 @@ export class SelectorController {
 		const continuation =
 			options?.continuation ??
 			(options?.followContinuation ? await findSessionContinuation(sessionPath) : undefined);
-		const target = await this.#relocateFromRemovedWorktree(continuation?.session.path ?? sessionPath);
+		const resumePath = continuation?.session.path ?? sessionPath;
+		// Asked before the move below: the move rewrites the journal, so it needs the same consent the switch does.
+		const consent = await this.#confirmUnleasedResume(resumePath);
+		if (consent === undefined) return false;
+		const allowUnleasedResume = consent === false ? undefined : consent;
+		const target = await this.#relocateFromRemovedWorktree(resumePath, allowUnleasedResume);
 		if (!target) return false;
 		await this.ctx.prepareSessionSwitch();
 		this.ctx.resetObserverRegistry();
@@ -2152,6 +2162,7 @@ export class SelectorController {
 		let switched = false;
 		try {
 			switched = await this.ctx.session.switchSession(target.sessionPath, {
+				allowUnleasedResume,
 				onCwdChange: async (newCwd, sourceCwd) => {
 					if (normalizePathForComparison(newCwd) === normalizePathForComparison(sourceCwd)) return true;
 					return this.ctx.applyCwdChange(newCwd, {
@@ -2191,12 +2202,39 @@ export class SelectorController {
 	}
 
 	/**
+	 * On a session store that takes no ownership lease (Redis, a module's store), ask the person before resuming the
+	 * session at `sessionPath`: another omp process may write it while this one does, and nothing keeps the two
+	 * apart. A yes is the consent to that one session, named by the id its header holds now: the switch passes it
+	 * as `allowUnleasedResume`, so a key that holds another session by then is still refused, and so is every later
+	 * write once the key holds another session.
+	 *
+	 * Returns the session id to pass, `false` when nothing needs asking (a store that leases, the session this
+	 * process is on, a key that holds no session, whose switch reports it), and `undefined` when the person said no.
+	 */
+	async #confirmUnleasedResume(sessionPath: string): Promise<string | false | undefined> {
+		const manager = this.ctx.sessionManager;
+		const storage = manager.getStorage();
+		if (!sessionStoreTakesNoLease(storage) || manager.getSessionFile() === sessionPath) return false;
+		const sessionId = await readSessionHeaderId(sessionPath, storage);
+		if (sessionId === undefined) return false;
+		const confirmed = await this.ctx.showHookConfirm(
+			"Resume Session",
+			`Session ${sessionId} is kept in a session store that takes no ownership lease (Redis, a module's store), ` +
+				`so another omp process may write to it while this one does.\nResume this session anyway?`,
+		);
+		if (confirmed) return sessionId;
+		this.ctx.showStatus("Resume cancelled");
+		return undefined;
+	}
+
+	/**
 	 * Move a session recorded in a removed worktree of this repository into the
 	 * current folder before resuming it: its own directory cannot be entered.
 	 * Returns the session file to switch to, or undefined after reporting a failed move.
 	 */
 	async #relocateFromRemovedWorktree(
 		sessionPath: string,
+		allowUnleasedResume?: string,
 	): Promise<{ sessionPath: string; movedFrom?: string } | undefined> {
 		const sessionManager = this.ctx.sessionManager;
 		// Never move the live session out from under its own writer.
@@ -2206,7 +2244,12 @@ export class SelectorController {
 		const info = await readSessionInfo(sessionPath);
 		if (!info || !(await SessionManager.isFromRemovedWorktree(info, cwd, sessionDir))) return { sessionPath };
 		try {
-			const relocated = await SessionManager.openRelocated(sessionPath, info.cwd, cwd, sessionDir);
+			// A person's resume: the move rewrites the journal, so the store is judged before it, not at the switch,
+			// with the consent the person gave for this session ({@link #confirmUnleasedResume}).
+			const relocated = await SessionManager.openRelocated(sessionPath, info.cwd, cwd, sessionDir, {
+				entryPoint: true,
+				allowUnleasedResume,
+			});
 			const movedPath = relocated.getSessionFile() ?? sessionPath;
 			await relocated.close();
 			return { sessionPath: movedPath, movedFrom: info.cwd };

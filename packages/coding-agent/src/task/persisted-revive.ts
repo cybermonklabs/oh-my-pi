@@ -36,6 +36,7 @@ import {
 } from "../session/retry-fallback-chains";
 import { extractSessionInit, type PersistedSessionInit, SessionManager } from "../session/session-manager";
 import { defaultSessionStorage, type SessionStorage } from "../session/session-storage";
+import type { SessionStoreInput } from "../session/writer-lease";
 import { revivePersistedPlaced } from "../thread/executor-routing";
 import { RemoteAgentSession } from "../thread/remote-agent-session";
 import { isRpcProxy } from "../thread/rpc";
@@ -132,7 +133,7 @@ export interface PersistedSubagentReviveContext {
 	 */
 	mcpManager?: () => MCPManager | undefined;
 	/** Storage holding the top-level session's subagent transcripts; defaults to the configured session storage. */
-	storage?: SessionStorage;
+	storage?: SessionStoreInput;
 }
 
 /** The live inputs a cold revive takes from the live parent session; the reviving thread adds its own. */
@@ -247,7 +248,7 @@ export interface PersistedReviveSpec {
 	readonly displayName: string;
 	readonly parentId: string | undefined;
 	readonly sessionFile: string;
-	readonly storage?: SessionStorage;
+	readonly storage?: SessionStoreInput;
 	/** The cwd its file's header holds, as the factory read it. */
 	readonly storedCwd: string;
 	/** The live tool directory for a child that shares the explicitly resumed root's recorded cwd. */
@@ -1173,29 +1174,51 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 			agentActionsScope: { reviverFactory: spec.reviverFactory, idleTtlMs: spec.agentIdleTtlMs },
 		},
 	});
-	if (spawnSpec.perCallModel) {
-		// A per-call worker runs only on the model it was approved on, never a similarly named survivor.
-		const expected = model.kind === "model" && model.model ? formatModelStringWithRouting(model.model) : undefined;
-		const identity = session.model ? formatModelStringWithRouting(session.model) : undefined;
-		if (identity !== expected) {
-			await session.dispose();
-			throw new PerCallModelError(
-				`Cannot revive subagent "${spec.id}": its per-call model ${expected} is no longer available${identity ? ` (resolution found ${identity})` : ""}.`,
+	// Everything from here to the return runs on a session the builder has already handed over: its `handedOver`
+	// flag is set, so the build's own cleanup no longer disposes it, and the lifecycle never receives it when this
+	// function rejects. A step that throws here would leave the writer claim this revive took held for the life of
+	// the process, and the next revive of that transcript would divert to a sibling under a new id. One region
+	// disposes on every such path, so the claim is released whenever no live owner receives the session.
+	try {
+		if (spawnSpec.perCallModel) {
+			// A per-call worker runs only on the model it was approved on, never a similarly named survivor.
+			const expected = model.kind === "model" && model.model ? formatModelStringWithRouting(model.model) : undefined;
+			const identity = session.model ? formatModelStringWithRouting(session.model) : undefined;
+			if (identity !== expected) {
+				throw new PerCallModelError(
+					`Cannot revive subagent "${spec.id}": its per-call model ${expected} is no longer available${identity ? ` (resolution found ${identity})` : ""}.`,
+				);
+			}
+			// An explicit unset selector must not inherit a new default while reviving.
+			if (!parts.thinking && init.perCallThinkingLevel === null) session.setThinkingLevel(undefined);
+		}
+		if (prepared.unavailableTools.length > 0) {
+			// After the transcript, so the held prompt, the tool list and the conversation keep their bytes.
+			await session.sendCustomMessage(
+				{
+					customType: UNAVAILABLE_CUSTOM_TOOLS_NOTICE,
+					content: prompt.render(unavailableCustomToolsPrompt, { tools: prepared.unavailableTools }),
+					display: false,
+				},
+				{ deliverAs: "nextTurn" },
 			);
 		}
-		// An explicit unset selector must not inherit a new default while reviving.
-		if (!parts.thinking && init.perCallThinkingLevel === null) session.setThinkingLevel(undefined);
-	}
-	if (prepared.unavailableTools.length > 0) {
-		// After the transcript, so the held prompt, the tool list and the conversation keep their bytes.
-		await session.sendCustomMessage(
-			{
-				customType: UNAVAILABLE_CUSTOM_TOOLS_NOTICE,
-				content: prompt.render(unavailableCustomToolsPrompt, { tools: prepared.unavailableTools }),
-				display: false,
-			},
-			{ deliverAs: "nextTurn" },
-		);
+	} catch (error) {
+		// Disposal seals and closes the reopened manager, which gives the claim back, also when a disposer of the
+		// session or another teardown step fails (`AgentSession.dispose` seals and closes whatever its teardown
+		// throws). The seal matters as much as the close: closing only gives the claim back, while a write this
+		// process still has queued for that journal — the session exit record its own `postmortem` cleanup appends —
+		// would take the claim again, and a sealed manager refuses it instead. The failure that ended the revive
+		// stays the one the caller sees, with a teardown failure logged rather than put in its place.
+		try {
+			await session.dispose();
+		} catch (teardown) {
+			logger.warn("Revived subagent could not be disposed after its revive failed; its journal is sealed anyway", {
+				subagent: spec.id,
+				error: teardown instanceof Error ? teardown.message : String(teardown),
+			});
+		}
+		throw error;
 	}
 	return session;
 }

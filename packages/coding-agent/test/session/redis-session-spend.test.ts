@@ -237,7 +237,9 @@ function commonCases(context: () => Ctx): void {
 		await appendLines(storage, path, start, lines.slice(1), costs);
 		expect(sent(ctx.calls)).toEqual({ scripts: Array(3).fill("-- OMP_APPEND"), commands: [] });
 		const appends = ctx.calls.filter(call => marker(call) === "-- OMP_APPEND");
-		expect(appends.map(call => call.args.at(-1))).toEqual(summaries);
+		// The summary is the script's ARGV[6] (after the command, the script, the key count and the keys); the key
+		// guard's two arguments come after it.
+		expect(appends.map(call => call.args[3 + Number(call.args[2]) + 5])).toEqual(summaries);
 		expect(await spendOf(storage, path)).toBe(1.5);
 
 		const body = `${header(1)}${entry("whole")}`;

@@ -6,6 +6,7 @@ import { $env, APP_NAME } from "@oh-my-pi/pi-utils";
 import chalk from "@oh-my-pi/pi-utils/chalk";
 import type { MotionMode } from "../config/motion-presets";
 import type { ServiceTierOpenAISettingValue } from "../config/service-tier";
+import type { UnleasedResumeConsent } from "../session/session-storage";
 import type { ApprovalMode } from "../tools/approval";
 import { CLI_THINKING_LEVELS, type ConfiguredThinkingLevel, parseCliThinkingLevel } from "@oh-my-pi/pi-tui/thinking";
 import { BUILTIN_TOOL_NAMES, normalizeToolNames } from "../tools/builtin-names";
@@ -16,6 +17,7 @@ import {
 	PROFILE_BOOTSTRAP_BOUNDARY_ARG,
 	STRING_SETTERS,
 	STRING_VALUE_FLAGS,
+	takesSessionIdValue,
 } from "./flag-tables";
 import { getExtraHelpText } from "./help-extra";
 import { CliUsageError } from "./usage-error";
@@ -61,6 +63,19 @@ export interface Args {
 	continue?: boolean;
 	resume?: string | true;
 	resumeInCwd?: boolean;
+	/**
+	 * `--allow-unleased-resume[=<session id>]`, or `--allow-unleased-resume <session id>`: this command's explicit
+	 * opt-in to resume a session on a store that takes no ownership lease (Redis, a module's store), where another omp
+	 * process could write the same session. It covers one session. Bare (`true`), the session this command line opens,
+	 * and only that one: the open binds it to the id in that session's header, and nothing the process does later (a
+	 * switch, a relaunch to another session) is covered. With a session id it covers that session alone, which is how
+	 * a relaunch of a session carries its consent: the relaunch names the session by path, and the path can name
+	 * another session by the time the new process opens it. The id comes after `=`, or as the next argument when that
+	 * argument is a whole session id ({@link takesSessionIdValue}); any other next argument is not the flag's, so a
+	 * prompt after the bare flag stays the prompt. Given with an id and bare, the id decides; an empty id, and two
+	 * flags that name different ids, are usage errors ({@link parseArgs}).
+	 */
+	allowUnleasedResume?: UnleasedResumeConsent;
 	/**
 	 * `--restore`: resume the session {@link resume} names, then go on with what its last
 	 * process left unfinished (the turn it was in, the subagents it was running).
@@ -299,6 +314,10 @@ export function parseArgs(inputArgs: string[], extensionFlags?: Map<string, { ty
 	// literal positional text, so flag-shaped messages are not parsed or rejected.
 	let sawSeparator = false;
 	let trustedFlagCount = 0;
+	// Each id `--allow-unleased-resume` names (`=<id>` or `<id>`) and whether the flag came bare: one consent covers
+	// one session, so the loop collects them and the end of the parse decides (see {@link Args.allowUnleasedResume}).
+	const unleasedConsentIds = new Set<string>();
+	let bareUnleasedConsent = false;
 	for (let i = 0; i < args.length; i++) {
 		let arg = args[i];
 		if (sawSeparator) {
@@ -386,16 +405,29 @@ export function parseArgs(inputArgs: string[], extensionFlags?: Map<string, { ty
 			// Normally stripped by `extractProfileFlags` before parseArgs sees it;
 			// kept here as a fallback for direct parseArgs callers.
 			result.profile = args[++i];
-		} else if (arg.startsWith("--profile=")) {
-			result.profile = arg.slice("--profile=".length);
 		} else if (arg === "--alias" && i + 1 < args.length) {
 			result.alias = args[++i];
-		} else if (arg.startsWith("--alias=")) {
-			result.alias = arg.slice("--alias=".length);
 		} else if (arg === "--continue" || arg === "-c") {
 			result.continue = true;
 		} else if (arg === "--resume-in-cwd") {
 			result.resumeInCwd = true;
+		} else if (arg === "--allow-unleased-resume") {
+			// `--allow-unleased-resume=<session id>` and `--allow-unleased-resume <session id>` consent to that session
+			// alone; bare, to the session this command opens. The `=` value is already split off as the next token
+			// (above); a next token after a space is the flag's only when it is a whole session id, and then it is read
+			// as the `=` value is. Any other next token (a prompt word, a partial id) is left for the loop, so the flag
+			// never swallows a prompt and never leaves an id as prompt text with the consent bare.
+			if (equalsValueIndex === i + 1 || (equalsValueIndex === -1 && takesSessionIdValue(arg, args[i + 1]))) {
+				const id = args[++i];
+				if (id.trim().length === 0) {
+					throw new CliUsageError(
+						"--allow-unleased-resume= names no session: give the session's id after the =, or pass the flag bare to cover the session this command opens.",
+					);
+				}
+				unleasedConsentIds.add(id);
+			} else {
+				bareUnleasedConsent = true;
+			}
 		} else if (arg === "--from-claude") {
 			result.fromClaude = true;
 		} else if (arg === "--from-codex") {
@@ -490,6 +522,17 @@ export function parseArgs(inputArgs: string[], extensionFlags?: Map<string, { ty
 			throw new CliUsageError(`--trusted-extension requires an absolute path: ${trustedPath}`);
 		}
 	}
+
+	if (unleasedConsentIds.size > 1) {
+		throw new CliUsageError(
+			`--allow-unleased-resume names more than one session (${[...unleasedConsentIds].join(", ")}): the opt-in covers one session, so name it once.`,
+		);
+	}
+	// An id narrows the bare form, never the other way round: whichever order the two came in, the consent is the
+	// session the id names.
+	const [unleasedConsentId] = unleasedConsentIds;
+	if (unleasedConsentId !== undefined) result.allowUnleasedResume = unleasedConsentId;
+	else if (bareUnleasedConsent) result.allowUnleasedResume = true;
 
 	if (result.systemPrompt !== undefined && result.systemPromptTemplate !== undefined) {
 		throw new CliUsageError("--system-prompt and --system-prompt-template cannot be combined");

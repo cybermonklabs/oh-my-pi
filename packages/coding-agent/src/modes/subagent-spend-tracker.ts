@@ -6,7 +6,8 @@ import * as path from "node:path";
 import { logger } from "@oh-my-pi/pi-utils";
 import { isAdvisorTranscriptName } from "../advisor/transcript-recorder";
 import { artifactsCopyPending, onArtifactsCopied, SessionManager } from "../session/session-manager";
-import { artifactsTreeScope, journalIdentity, type SessionStorage } from "../session/session-storage";
+import { artifactsTreeScope, journalIdentity } from "../session/session-storage";
+import type { SessionStorageReads } from "../session/writer-lease";
 import { listTranscriptTree } from "../session/session-transcript-tree";
 
 /** Paths one `readSpend` call names at most. */
@@ -17,7 +18,7 @@ export const SPEND_PAGE_PATHS = 100;
  * any depth, but the root's own advisor transcripts (the status line bills those with the root). Reads the store's
  * metadata (a scoped refresh of the tree on a key-indexed store), never a journal byte.
  */
-export async function listTreeJournals(storage: SessionStorage, root: string): Promise<string[]> {
+export async function listTreeJournals(storage: SessionStorageReads, root: string): Promise<string[]> {
 	if (!root.endsWith(".jsonl")) return [];
 	const stem = root.slice(0, -".jsonl".length);
 	await storage.refresh?.(artifactsTreeScope(stem));
@@ -34,7 +35,7 @@ export async function listTreeJournals(storage: SessionStorage, root: string): P
  * as absent or as an earlier answer. A storage without `readSpend` reads every path as unknown.
  */
 export async function readSpendPages(
-	storage: SessionStorage,
+	storage: SessionStorageReads,
 	paths: readonly string[],
 	shouldContinue: () => boolean = () => true,
 ): Promise<Map<string, number | undefined>> {
@@ -69,7 +70,7 @@ const PASS_MAX_MS = 300_000;
 
 export interface SubagentSpendTrackerOptions {
 	readonly root: string;
-	readonly storage: SessionStorage;
+	readonly storage: SessionStorageReads;
 	/** Called after a read changed what the tracker holds: the caller sums again. */
 	readonly onChange: () => void;
 	readonly handoffDelaysMs?: readonly number[];
@@ -103,7 +104,7 @@ interface Held {
  */
 export class SubagentSpendTracker {
 	readonly root: string;
-	readonly #storage: SessionStorage;
+	readonly #storage: SessionStorageReads;
 	readonly #onChange: () => void;
 	readonly #handoffDelays: readonly number[];
 	readonly #passFirst: number;

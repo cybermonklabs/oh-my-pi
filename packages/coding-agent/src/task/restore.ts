@@ -67,6 +67,7 @@ import {
 	type SessionManager,
 } from "../session/session-manager";
 import { defaultSessionStorage, type SessionStorage } from "../session/session-storage";
+import type { SessionStoreInput } from "../session/writer-lease";
 import type { SubSession, SubSessionFile } from "../session/sub-sessions";
 import { RETRY_CANCELLED, toolReplayAnchor } from "../session/turn-recovery";
 import type { EventBus } from "../utils/event-bus";
@@ -84,7 +85,7 @@ export interface RestoreOptions {
 	eventBus?: EventBus;
 	subagentEventBus?: EventBus;
 	/** Storage the session's subagent transcripts live in (its manager's); default: the default session storage. */
-	storage?: SessionStorage;
+	storage?: SessionStoreInput;
 }
 
 /** What `omp --restore` went on with. */

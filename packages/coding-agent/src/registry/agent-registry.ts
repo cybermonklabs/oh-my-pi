@@ -14,8 +14,8 @@ import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { logger } from "@oh-my-pi/pi-utils";
 import type { MCPToolGrant } from "../mcp/manager";
 import type { AgentSessionHandle } from "../session/agent-session-handle";
-import type { SessionStorage } from "../session/session-storage";
 import { mintSessionInstanceId } from "../session/session-instance";
+import type { SessionStorageReads } from "../session/writer-lease";
 import { AgentAwaits, type AgentAwaitsApi } from "./agent-awaits";
 import { oneLineLabel } from "@oh-my-pi/pi-tui/tools/task";
 
@@ -276,15 +276,15 @@ function historyAsKept(history: AgentHistorySummary | undefined, ref: AgentRef):
  * the ref rather than on it, because refs cross the worker RPC boundary and a
  * storage holds a database client.
  */
-const refStorages = new WeakMap<AgentRef, SessionStorage>();
+const refStorages = new WeakMap<AgentRef, SessionStorageReads>();
 
 /** Record the storage holding `ref`'s transcript; `undefined` keeps what was known. */
-function recordRefSessionStorage(ref: AgentRef, storage: SessionStorage | undefined): void {
+function recordRefSessionStorage(ref: AgentRef, storage: SessionStorageReads | undefined): void {
 	if (storage) refStorages.set(ref, storage);
 }
 
 /** The storage holding `ref`'s transcript, when its session or its registration said. */
-export function refSessionStorage(ref: AgentRef): SessionStorage | undefined {
+export function refSessionStorage(ref: AgentRef): SessionStorageReads | undefined {
 	return refStorages.get(ref);
 }
 
@@ -459,7 +459,7 @@ export interface RegisterInput {
 	 * recorded before the ref is published, so a kill at any point after (even
 	 * from a `registered` listener) writes its tombstone where the transcript is.
 	 */
-	storage?: SessionStorage;
+	storage?: SessionStorageReads;
 	/**
 	 * Session-instance id of the endpoint the new record names: the one minted for the session being
 	 * built for it. Omitted, the live session's, else a new one.

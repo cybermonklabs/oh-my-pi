@@ -1293,6 +1293,70 @@ describe("recovery of a refused write whose read of the journal fails, on file s
 		await ours.close();
 	});
 
+	it("a second automatic move carries the first journal's pending prune into the next published sibling", async () => {
+		using dir = TempDir.createSync("@omp-recovery-read-error-");
+		const file = path.join(dir.path(), "session.jsonl");
+		fs.writeFileSync(file, transcript(FORK_REKEY_ID, dir.path()));
+		const storage = new FileSessionStorage();
+		const ours = closedAfter(await SessionManager.open(file, dir.path(), storage, { suppressBreadcrumb: true }));
+		ours.claimForWriting();
+		observe(ours);
+		await foreignWrite({ op: "append", file, line: racingTurn(0).trimEnd() });
+		// The other writer prunes the tool result right before the move, so only the reconcile can carry it; both
+		// reads of the source fail, so the debt is still owed when /fork gives these entries a new id.
+		let racing = 0;
+		let moved = false;
+		let sourceFailures = 0;
+		const readChunks = storage.readChunks.bind(storage);
+		storage.readChunks = async function* (filePath: string, ...rest: unknown[]) {
+			if (filePath === file && moved && sourceFailures < 2) {
+				sourceFailures++;
+				throw Object.assign(new Error(READ_ERROR), { code: "EIO" });
+			}
+			yield* Reflect.apply(readChunks, storage, [filePath, ...rest]);
+		};
+		ours.onPersistenceNotice(notice => {
+			if (notice.reason !== "contested" || moved) return;
+			moved = true;
+			foreignWriteSync({ op: "append", file, line: pruneLine("r1").trimEnd() });
+		});
+		failReads(storage, file, () => undefined, {
+			afterRead: async () => {
+				if (!moved && racing < 3) await foreignWrite({ op: "append", file, line: racingTurn(++racing).trimEnd() });
+			},
+		});
+
+		await outcomeOf(ours.rewriteEntries());
+		const sibling = ours.getSessionFile() ?? "";
+		const forkedId = ours.getSessionId();
+		const second = transcript(OTHER_ID, dir.path()).replace(REVOKED, "replacement occupies the first sibling");
+		fs.writeFileSync(sibling, second);
+		ours.appendMessage(userTurn("mine after the replacement"));
+		await ours.rewriteEntries();
+		await ours.flush();
+
+		const request = nextRequest(ours);
+		const stored = journal(fs.readFileSync(ours.getSessionFile() ?? "", "utf8"));
+		expect({
+			owed: { moved, sourceFailures },
+			newId: ours.getSessionId() !== forkedId,
+			preservedOtherSession: fs.readFileSync(sibling, "utf8") === second,
+			secondPath: ours.getSessionFile() !== sibling,
+			revokedInRequest: request.includes(REVOKED),
+			noticeInRequest: request.includes(NOTICE),
+			storedRevoked: stored.toolBody.includes(REVOKED),
+		}).toEqual({
+			owed: { moved: true, sourceFailures: 2 },
+			newId: true,
+			preservedOtherSession: true,
+			secondPath: true,
+			revokedInRequest: false,
+			noticeInRequest: true,
+			storedRevoked: false,
+		});
+		await ours.close();
+	});
+
 	it("runs no reconcile for a session the manager opened into, which owed none of it", async () => {
 		using dir = TempDir.createSync("@omp-recovery-read-error-");
 		const file = path.join(dir.path(), "session.jsonl");

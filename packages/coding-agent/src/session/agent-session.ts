@@ -643,7 +643,6 @@ import {
 import { classifyTitleDrift } from "./title-drift-classifier";
 import {
 	cleanupEmptyMoveSession,
-	copySessionArtifacts,
 	extractSessionInit,
 	LeftTranscriptWriteError,
 	newestCopiedEntryId,
@@ -672,6 +671,7 @@ import {
 } from "./session-tools";
 import { promptCacheModelKey, resolveKimiApiFormat, resolveWebsocketPreference } from "./settings-stream-fn";
 import type { ShakeMode, ShakeResult } from "./shake-types";
+import type { UnleasedResumeConsent } from "./session-storage";
 import { SESSION_OPEN_CLAIM_WAIT_MS } from "./sql-session-storage";
 import { ProviderFallbackRecord } from "./provider-fallback-record";
 import { carryImageDrops, type RecordedImageDrop, recordedImageDrops } from "./provider-image-budget";
@@ -808,6 +808,17 @@ const PLAN_MODE_REFERENCE_MESSAGE_TYPE = "plan-mode-reference";
  */
 const PLAN_REFERENCE_PROMPT_ENTRY_TYPE = "plan-reference-prompt";
 const POST_PROMPT_DRAIN_TIMEOUT_MS = 5_000;
+/** What a dispose's teardown before the seal and the close reports ({@link AgentSession} `#disposeTeardown`). */
+interface DisposeTeardown {
+	/** The agent run and its event handlers settled within the drain deadline. */
+	drained: boolean;
+	/** The stored prompt's apply failed, with this error. */
+	promptApplyError: { error: unknown } | undefined;
+	/** The first error a disposer registered during the teardown threw; every such disposer ran. */
+	disposerError: { error: unknown } | undefined;
+	/** The write of what the session kept for its journal (a transition's paused events, the parked records) failed. */
+	keptWriteError: { error: unknown } | undefined;
+}
 const AGENT_START_POLICY_MAX_ATTEMPTS = 3;
 /** Why a background delivery's receipt is discarded when a session transition drops its record unwritten. */
 const RECORDS_LEFT_WITH_SESSION = "The session the record was sent to was replaced before it reached the transcript";
@@ -12417,7 +12428,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 	}
 
-	async #doDispose(options: AgentSessionDisposeOptions = {}): Promise<void> {
+	/**
+	 * Every step of a dispose before the seal and the close of the session manager ({@link #doDispose}): what it
+	 * reports is whether the agent run settled within the drain deadline, the stored prompt's apply failure, and the
+	 * first failure of a disposer registered during the teardown. Each of those disposers runs, whichever of them
+	 * throws. A throw out of this method (a disposer `beginDispose` drains, a teardown step that fails) still leaves
+	 * the seal and the close to {@link #doDispose}.
+	 */
+	async #disposeTeardown(options: AgentSessionDisposeOptions): Promise<DisposeTeardown> {
 		this.beginDispose();
 		// Disposal may already be marked; only the captured prompt apply is allowed to finish for parked state.
 		let promptApplyError: { error: unknown } | undefined;
@@ -12605,7 +12623,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.agent.withInputToolChoice = undefined;
 		}
 		// beginDispose() drained the rest; this catches registrations made during teardown.
-		for (const dispose of this.#disposers.splice(0)) dispose();
+		let disposerError: { error: unknown } | undefined;
+		for (const dispose of this.#disposers.splice(0)) {
+			try {
+				dispose();
+			} catch (error) {
+				disposerError ??= { error };
+			}
+		}
 		this.#eventListeners = [];
 		this.#runStateListeners.clear();
 		this.#ircWakeHoldListeners.clear();
@@ -12625,6 +12650,24 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				livePromptBuild,
 			});
 		}
+		return { drained, promptApplyError, disposerError, keptWriteError };
+	}
+
+	async #doDispose(options: AgentSessionDisposeOptions = {}): Promise<void> {
+		// The seal and the close below run whatever the teardown does: they give the session's journal (its writer
+		// claim, its ownership lease) back, and a revive that failed must never leave that claim held because a
+		// disposer or a teardown step threw. The teardown's failure is thrown once the close has run.
+		let teardown: DisposeTeardown | undefined;
+		let teardownError: { error: unknown } | undefined;
+		try {
+			teardown = await this.#disposeTeardown(options);
+		} catch (error) {
+			teardownError = { error };
+		}
+		teardownError ??= teardown?.disposerError;
+		const drained = teardown?.drained ?? false;
+		const promptApplyError = teardown?.promptApplyError;
+		const keptWriteError = teardown?.keptWriteError;
 
 		// Event handlers can reopen the append writer while they persist their
 		// terminal message; that pipeline has drained (or hit the deadline).
@@ -12713,6 +12756,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// failure, reported once, as itself.
 		if (closeError) throw closeError.error;
 		if (keptWriteError) throw keptWriteError.error;
+		if (teardownError) throw teardownError.error;
 		if (promptApplyError) throw promptApplyError.error;
 	}
 
@@ -21406,11 +21450,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// The conversation goes on in the copy, which holds every record of the session.
 			this.#followSessionCopy(previousSessionId);
 
-			await copySessionArtifacts(
-				forkResult.oldSessionFile,
-				forkResult.newSessionFile,
-				this.sessionManager.getStorage(),
-			);
+			await this.sessionManager.copyArtifactsFrom(forkResult.oldSessionFile);
 
 			// Update agent session ID
 			this.#freshProviderSessionId = undefined;
@@ -23415,6 +23455,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			 * `notice` event; for hosts that re-render the transcript after switching.
 			 */
 			onModelFallback?: (warning: string) => void;
+			/**
+			 * The call's explicit opt-in to resume the target on a store that takes no ownership lease (Redis, a module's
+			 * store): `true` for whatever session the target holds, or a session id for that session alone (the TUI
+			 * picker passes the id the person confirmed). Without it such a switch is refused
+			 * (`SessionStoreUnleasedError`) and the session stays.
+			 */
+			allowUnleasedResume?: UnleasedResumeConsent;
 		},
 	): Promise<boolean> {
 		return this.#enterSessionTransition("switch sessions", () => this.#switchSession(sessionPath, options));
@@ -23576,6 +23623,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 							pid: holder.pid,
 						}),
 				},
+				allowUnleasedResume: options?.allowUnleasedResume,
+				// A person's or an agent's switch: an RPC or ACP request, the TUI's picker, an extension's
+				// `ctx.switchSession`. A store that takes no ownership lease refuses such a resume without the
+				// call's opt-in; a program's own `SessionManager.setSessionFile` is not refused.
+				entryPoint: true,
 			});
 			// A target read from its newest compaction on answers its readers from the states its resume record
 			// stored: admit them as an open does, which reads the history before the cut when they no longer serve.

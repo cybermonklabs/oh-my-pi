@@ -8,16 +8,14 @@
  * full repaint that `/tree`, Esc-Esc navigation, `/resume`, and theme changes
  * issue — the frame whose cost users feel as a frozen UI on big sessions.
  *
- * The session file is copied to a temp dir before opening, so rendering never
- * takes the single-writer lock on (or appends breadcrumbs to) a live session.
+ * The session file is copied for inspection (`copyJournalForInspection`) into a private temp dir before opening, so
+ * rendering never takes the single-writer lock on (or appends breadcrumbs to) a live session.
  */
 import { Database } from "bun:sqlite";
-import * as fs from "node:fs/promises";
-import * as path from "node:path";
 import { Agent } from "@oh-my-pi/pi-agent-core";
 import type { Terminal, TerminalAppearance, TerminalAppearanceRequestToken } from "@oh-my-pi/pi-tui/terminal";
 import type { RenderScheduler } from "@oh-my-pi/pi-tui/tui";
-import { formatBytes, getProjectDir, logger, TempDir } from "@oh-my-pi/pi-utils";
+import { formatBytes, getProjectDir, logger } from "@oh-my-pi/pi-utils";
 import { VERSION } from "@oh-my-pi/pi-utils/dirs";
 import { ModelRegistry } from "../config/model-registry";
 import { Settings } from "../config/settings";
@@ -28,9 +26,9 @@ import { AgentSession } from "../session/agent-session";
 import { AuthStorage, SqliteAuthCredentialStore } from "../session/auth-storage";
 import { resolveSessionFileArg } from "./session-arg";
 import { SessionManager } from "../session/session-manager";
-import { defaultSessionStorage, FileSessionStorage } from "../session/session-storage";
+import { defaultSessionStorage } from "../session/session-storage";
 import { enoent } from "../session/session-storage-errors";
-import { copyTranscript } from "../session/session-transcript-tree";
+import { copyJournalForInspection, type InspectionCopy } from "../session/writer-lease";
 
 export interface RenderCommandArgs {
 	/** Session file path or id prefix; default: most recent session for cwd. */
@@ -153,8 +151,7 @@ export async function runRenderCommand(args: RenderCommandArgs): Promise<number>
 	// Copy before opening: SessionManager.open takes the single-writer lock and
 	// session teardown appends a session_exit entry — neither may touch a live
 	// session file the user has open in another omp.
-	const tempDir = TempDir.createSync("@omp-render-");
-	const workingCopy = path.join(tempDir.path(), path.basename(sourcePath));
+	let workingCopy: InspectionCopy | undefined;
 
 	const width = args.width ?? (process.stdout.isTTY ? process.stdout.columns : undefined) ?? 120;
 	const height = args.height ?? (process.stdout.isTTY ? process.stdout.rows : undefined) ?? 40;
@@ -163,12 +160,12 @@ export async function runRenderCommand(args: RenderCommandArgs): Promise<number>
 	let mode: InteractiveMode | undefined;
 	try {
 		// The copy goes into the same storage the original came from, because
-		// that is where `SessionManager.open` below reads it; any other storage
-		// copies it chunk by chunk, never holding the transcript whole.
-		if (storage instanceof FileSessionStorage) await fs.copyFile(sourcePath, workingCopy);
-		else if (!(await copyTranscript(storage, sourcePath, workingCopy))) throw enoent(sourcePath);
+		// that is where `SessionManager.open` below reads it; a storage other than
+		// files copies it chunk by chunk, never holding the transcript whole.
+		workingCopy = await copyJournalForInspection(storage, sourcePath);
+		if (!workingCopy) throw enoent(sourcePath);
 		const openStart = performance.now();
-		const sessionManager = await SessionManager.open(workingCopy, undefined, undefined, {
+		const sessionManager = await SessionManager.open(workingCopy.file, undefined, undefined, {
 			suppressBreadcrumb: true,
 		});
 		// The render reads the whole session: those entries before a newest compaction's cut are read too.
@@ -260,15 +257,11 @@ export async function runRenderCommand(args: RenderCommandArgs): Promise<number>
 		} catch (err) {
 			logger.debug("omp render teardown failed", { error: String(err) });
 		}
-		// Removing the directory reclaims a file copy; a copy the storage holds
-		// as a row is removed from the storage.
-		if (!(storage instanceof FileSessionStorage)) {
-			try {
-				await storage.deleteSessionWithArtifacts(workingCopy);
-			} catch (err) {
-				logger.debug("omp render working copy cleanup failed", { error: String(err) });
-			}
+		// Removes a copy the storage holds as a row from the storage, then the private directory.
+		try {
+			await workingCopy?.remove();
+		} catch (err) {
+			logger.debug("omp render working copy cleanup failed", { error: String(err) });
 		}
-		tempDir.removeSync();
 	}
 }

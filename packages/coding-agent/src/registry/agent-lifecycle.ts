@@ -40,7 +40,8 @@ import {
 	refInstanceId,
 	refSessionStorage,
 } from "./agent-registry";
-import { defaultSessionStorage, FileSessionStorage, type SessionStorage } from "../session/session-storage";
+import { defaultSessionStorage, FileSessionStorage } from "../session/session-storage";
+import type { SessionStorageReads } from "../session/writer-lease";
 import { getAgentTombstonePath } from "./agent-tombstone";
 import {
 	bindRunningJournalName,
@@ -124,7 +125,7 @@ export class WarmReviveInputsMissingError extends Error {
 
 const AGENT_RELEASE_GRACE_MS = 5000;
 
-async function persistAgentTombstone(sessionFile: string, storage: SessionStorage): Promise<void> {
+async function persistAgentTombstone(sessionFile: string, storage: SessionStorageReads): Promise<void> {
 	const tombstone = getAgentTombstonePath(sessionFile);
 	try {
 		// The sidecar is a local file in every storage mode. When `storage` (the
@@ -1092,7 +1093,7 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 					logger.warn("AgentLifecycleManager.release: terminal transition rejected", { id });
 				}
 			}
-			let unmarked: { sessionFile: string; storage: SessionStorage; error: unknown } | undefined;
+			let unmarked: { sessionFile: string; storage: SessionStorageReads; error: unknown } | undefined;
 			try {
 				if (options?.tombstone && ref.sessionFile) {
 					// The live session's storage, else the one the ref was registered or

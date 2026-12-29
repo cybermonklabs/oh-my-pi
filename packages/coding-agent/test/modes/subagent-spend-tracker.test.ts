@@ -18,7 +18,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/modes/subagent-spend-tracker";
 import type { AgentRef } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
-import { copySessionArtifacts, SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import {
 	FileSessionStorage,
 	journalIdentity,
@@ -506,7 +506,8 @@ describe("SubagentSpendTracker with the badge's sum", () => {
 		await Bun.sleep(400);
 		expect(tree.tracker.inventory).toBeUndefined();
 		expect(tree.held(tree.sync())).toBe(false);
-		await copySessionArtifacts(sourceFile, forked, storage);
+		// The copy a fork runs: the forked session copies the source's artifacts under its own lease.
+		await source.copyArtifactsFrom(sourceFile);
 		// The copy ends: its journals carry their summaries, and the pass it starts covers the tree.
 		await until(() => tree.held(tree.sync()), 5_000, { what: "the pass after the copy" });
 		expect(tree.sync().cost).toBe(0.5);

@@ -20,11 +20,11 @@ import {
 	SessionReadConflictError,
 	sessionWriterClaimGeneration,
 	SessionWriterChanges,
-	type SessionStorage,
 	type SessionStorageStat,
 	type TranscriptDirectorySnapshot,
 	transcriptStorageKey,
 } from "../session/session-storage";
+import type { SessionStorageReads } from "../session/writer-lease";
 import { loadBundledAgents } from "../task/agents";
 import { isReadOnlyAgent } from "../task/read-only-policy";
 import { isVibeChildIdForm, persistedVibeChildIds } from "../vibe/lifecycle";
@@ -222,7 +222,7 @@ interface PersistedTranscript {
 /** Size and mtime of a transcript when a ref's history was last read from it; an unchanged transcript is not read again. */
 const historyStamps = new WeakMap<AgentRef, string>();
 
-function transcriptStamp(sessionFile: string, storage: SessionStorage): string | undefined {
+function transcriptStamp(sessionFile: string, storage: SessionStorageReads): string | undefined {
 	const stat = transcriptStat(sessionFile, storage);
 	return stat && `${stat.size}:${stat.mtimeMs}`;
 }
@@ -232,7 +232,7 @@ function transcriptStamp(sessionFile: string, storage: SessionStorage): string |
  * the storage that holds it. A vanished transcript reads as `undefined`, as
  * before; a real storage fault propagates so the scan fails and a later call scans again.
  */
-function transcriptStat(sessionFile: string, storage: SessionStorage): SessionStorageStat | undefined {
+function transcriptStat(sessionFile: string, storage: SessionStorageReads): SessionStorageStat | undefined {
 	try {
 		return storage.statSync(sessionFile);
 	} catch (error) {
@@ -369,7 +369,7 @@ function isReadFailure(error: unknown): boolean {
 async function readPersistedAgentHistory(
 	transcript: PersistedTranscript,
 	shouldContinue: () => boolean,
-	storage: SessionStorage,
+	storage: SessionStorageReads,
 ): Promise<AgentHistorySummary> {
 	const parents = new Map<string, string | undefined>();
 	const assistantById = new Map<string, AssistantMetrics>();
@@ -719,7 +719,7 @@ export function persistedJournalAliasMatcher(
 async function readPersistedAgentMetadata(
 	sessionFile: string,
 	nestedPatchPaths: readonly string[] = [],
-	storage: SessionStorage = defaultSessionStorage(),
+	storage: SessionStorageReads = defaultSessionStorage(),
 ): Promise<PersistedAgentMetadata> {
 	// Read before the transcript, so a storage fault (EACCES/EMFILE/EIO, or an
 	// unreachable session database) fails the scan and a later call scans
@@ -865,7 +865,7 @@ async function readPersistedAgentMetadata(
 async function readPersistedVibeChildIds(
 	sessionFile: string,
 	shouldContinue: () => boolean,
-	storage: SessionStorage,
+	storage: SessionStorageReads,
 ): Promise<Set<string>> {
 	const ids = new Set<string>();
 	try {
@@ -1147,7 +1147,7 @@ function latchState(
 export function settledRosterRevision(
 	registry: AgentRegistryApi,
 	rootSessionFile: string,
-	verifyStorage?: SessionStorage,
+	verifyStorage?: SessionStorageReads,
 ): number | undefined {
 	const tagged = registry as RegistryWithPersistedRosterLatches;
 	const owner = tagged[kPersistedRosterOwner];
@@ -1192,7 +1192,7 @@ function refusedJournalFreed(latch: PersistedRosterLatch): boolean {
 export async function resolveRosterRoot(
 	registry: AgentRegistryApi,
 	hint?: string | null,
-	storage: SessionStorage = defaultSessionStorage(),
+	storage: SessionStorageReads = defaultSessionStorage(),
 ): Promise<string | undefined> {
 	try {
 		// The main session is asked for only without a usable hint: on a subagent worker the lookup crosses to
@@ -1259,7 +1259,7 @@ export function isCurrentSessionRosterRef(
 export async function ensurePersistedRoster(
 	registry: AgentRegistryApi,
 	sessionFileHint?: string | null,
-	storage: SessionStorage = defaultSessionStorage(),
+	storage: SessionStorageReads = defaultSessionStorage(),
 	verifyDirectories = false,
 ): Promise<string | undefined> {
 	const owner = (registry as RegistryWithPersistedRosterLatches)[kPersistedRosterOwner];
@@ -1405,7 +1405,7 @@ export function rosterLookupDeadline(): number {
 /** The roster a lookup answers from: the caller's session file and the storage its tree is in. */
 export interface RosterLookupScope {
 	sessionFile?: string | null;
-	storage?: SessionStorage;
+	storage?: SessionStorageReads;
 	/** A foreign fallback must first check the caller tree against current storage. */
 	verifyDirectories?: boolean;
 }
@@ -1469,7 +1469,7 @@ export function rosterLookupMark(registry: AgentRegistryApi): RosterLookupMark {
  */
 export async function rosterLookupWait(
 	registry: AgentRegistryApi,
-	scope: RosterWaitScope & { storage?: SessionStorage },
+	scope: RosterWaitScope & { storage?: SessionStorageReads },
 	mark: RosterLookupMark,
 	waitMs: number,
 ): Promise<boolean> {
@@ -1489,7 +1489,7 @@ export async function rosterLookupWait(
 async function skipIndexedRosterWait(
 	registry: AgentRegistryApi,
 	sessionFile: string,
-	storage: SessionStorage,
+	storage: SessionStorageReads,
 	deadline: number,
 ): Promise<boolean> {
 	if (!storage.trackTranscriptIndex || !storage.refresh) return false;
@@ -1526,7 +1526,7 @@ const INDEX_REFRESH_PENDING = "The caller's session index refresh is pending; tr
 function indexedLatch(
 	registry: AgentRegistryApi,
 	root: string,
-	storage: SessionStorage,
+	storage: SessionStorageReads,
 ): PersistedRosterLatch | undefined {
 	const latch = (registry as RegistryWithPersistedRosterLatches)[kPersistedRosterLatches]?.get(root);
 	return latch?.indexedTranscriptsCurrent && latch.storageKey === transcriptStorageKey(storage) ? latch : undefined;
@@ -1539,7 +1539,7 @@ function indexedLatch(
 export function indexedRosterRevision(
 	registry: AgentRegistryApi,
 	root: string,
-	storage: SessionStorage,
+	storage: SessionStorageReads,
 ): number | undefined {
 	const latch = indexedLatch(registry, root, storage);
 	if (!latch) return undefined;
@@ -1565,7 +1565,7 @@ export interface CallerIndexLookup {
 export async function refreshCallerIndex(
 	registry: AgentRegistryApi,
 	root: string,
-	storage: SessionStorage,
+	storage: SessionStorageReads,
 	lookup: CallerIndexLookup,
 ): Promise<number | undefined> {
 	const latch = indexedLatch(registry, root, storage);
@@ -1678,7 +1678,7 @@ async function settlesBefore(promise: Promise<unknown>, deadline: number): Promi
 function scanRoot(
 	registry: AgentRegistryApi,
 	root: string,
-	storage: SessionStorage,
+	storage: SessionStorageReads,
 	verifyDirectories = false,
 ): { latch: PersistedRosterLatch; scan: Promise<void> } {
 	const taggedRegistry = registry as RegistryWithPersistedRosterLatches;
@@ -1803,7 +1803,7 @@ function refreshInBackground(
 	latches: Map<string, PersistedRosterLatch>,
 	root: string,
 	old: PersistedRosterLatch,
-	storage: SessionStorage,
+	storage: SessionStorageReads,
 ): void {
 	if (old.refresh) return;
 	const taggedRegistry = registry as RegistryWithPersistedRosterLatches;
@@ -1886,7 +1886,7 @@ export async function registerRestoreTranscript(
 	registry: AgentRegistryApi,
 	target: { id: string; parentId: string; sessionFile: string },
 	rootSessionFile: string,
-	storage: SessionStorage,
+	storage: SessionStorageReads,
 	rootSessionId: () => Promise<string | undefined>,
 	expectedParent?: RestoreTranscriptOwner,
 ): Promise<RestoreTranscriptRegistration> {
@@ -1998,7 +1998,7 @@ export async function registerPersistedSubagents(
 		 */
 		live?: Map<string, LiveOwnedEntry>;
 		/** Storage holding the transcripts; defaults to the configured one. */
-		storage?: SessionStorage;
+		storage?: SessionStorageReads;
 		directorySnapshot?: TranscriptDirectorySnapshot;
 		/**
 		 * The journal of a ref registered from a different root whose transcript a fork copied into this one,
@@ -2093,7 +2093,7 @@ async function registerPersistedSubagentsFromDir(
 	transcripts: PersistedTranscript[],
 	shouldContinue: () => boolean,
 	rootSessionFile: string,
-	storage: SessionStorage,
+	storage: SessionStorageReads,
 	owned: Map<string, string> | undefined,
 	// Whether the top-level `registerPersistedSubagents` caller explicitly
 	// passed `rootParentId` (an ACP extension rescanning its own session under

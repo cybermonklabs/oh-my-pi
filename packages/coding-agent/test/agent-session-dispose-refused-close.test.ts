@@ -7,6 +7,7 @@
  * that stays open after a failed close (the interactive mode) keeps both copies instead.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
+import * as fs from "node:fs";
 import * as path from "node:path";
 import { Agent, type AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
@@ -22,7 +23,15 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
-import { assistant, type FullDisk, fsError, heldIds, installFullDisk, until } from "./helpers/refusing-session-stores";
+import {
+	assistant,
+	type FullDisk,
+	fsError,
+	heldIds,
+	installFullDisk,
+	storedIds,
+	until,
+} from "./helpers/refusing-session-stores";
 
 const PROVIDER_SESSION_ID = "pooled-provider-session";
 
@@ -164,6 +173,21 @@ describe("AgentSession dispose when the final close fails", () => {
 			agent: session.agent.state.messages.length,
 			manager: heldIds(session.sessionManager).slice(0, held.length),
 		}).toEqual({ holds: true, agent: 0, manager: held });
+	});
+
+	// `SessionManager.close()` keeps a close it has COMPLETED, so a second caller waits on it instead of running
+	// the body again. A close that rejected completed nothing, so the next close must be a fresh attempt: here the
+	// store comes back after a refused close, and closing the manager again writes the answer it was holding.
+	it("a close retried after the store comes back writes what the refused close held", async () => {
+		const { session, disk } = await refusedSession("ENOSPC");
+		const manager = session.sessionManager;
+		const sessionFile = manager.getSessionFile();
+		if (!sessionFile) throw new Error("Expected a session file");
+		await expect(manager.close()).rejects.toThrow("ENOSPC");
+		expect(storedIds(fs.readFileSync(sessionFile, "utf8")).length).toBeLessThan(heldIds(manager).length);
+		disk.full = false;
+		await manager.close();
+		expect(fs.readFileSync(sessionFile, "utf8")).toContain("the refused answer");
 	});
 
 	it("after a refused close at the drain deadline, a handler that settles later is reset again", async () => {

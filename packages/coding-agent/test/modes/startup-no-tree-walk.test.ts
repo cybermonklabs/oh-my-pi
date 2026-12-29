@@ -35,6 +35,7 @@ import {
 	FileSessionStorage,
 	SessionReadConflictError,
 	type SessionStorage,
+	sessionStoreTakesNoLease,
 	setDefaultSessionStorage,
 	tryAcquireSessionLease,
 } from "@oh-my-pi/pi-coding-agent/session/session-storage";
@@ -595,9 +596,23 @@ async function startMode(sessionManager: SessionManager, cwd: string): Promise<I
 		settings: Settings.isolated({ "spelling.autocomplete": "off" }),
 		modelRegistry,
 	});
+	// A store that takes no ownership lease (Redis) refuses a person's resume unless the person opts in for it. The
+	// resumes this terminal makes are the person's, consent given: the /resume picker's question is answered yes,
+	// which scopes the opt-in to the session it names, and a switch that carries no opt-in of its own passes one.
+	const unleased = sessionStoreTakesNoLease(sessionManager.getStorage());
+	if (unleased) {
+		const switchSession = session.switchSession.bind(session);
+		session.switchSession = (file, options) =>
+			switchSession(file, { ...options, allowUnleasedResume: options?.allowUnleasedResume ?? true });
+	}
 	const term = new VirtualTerminal(240, 40);
 	const composer = new Composer({ terminal: term });
 	const mode = new InteractiveMode(session, "test", () => {}, undefined, undefined, undefined, composer);
+	if (unleased) {
+		const confirm = mode.showHookConfirm.bind(mode);
+		mode.showHookConfirm = (title, message, dialogOptions) =>
+			title === "Resume Session" ? Promise.resolve(true) : confirm(title, message, dialogOptions);
+	}
 	await mode.init({ suppressWelcomeIntro: true });
 	return {
 		mode,
@@ -719,9 +734,13 @@ async function startCli(store: Store, cwd: string, args: string[]): Promise<Star
 	return { ...(await startMode(sessionManager, cwd)), opened, partialOpen };
 }
 
-/** Resume `rootFile` as `omp --resume <file>` does ({@link startCli}). */
+/**
+ * Resume `rootFile` as `omp --resume <file>` does ({@link startCli}): with `--allow-unleased-resume` on a store that
+ * takes no ownership lease (Redis), which refuses the resume without it.
+ */
 function startInteractive(store: Store, cwd: string, rootFile: string): Promise<Started> {
-	return startCli(store, cwd, ["--resume", rootFile]);
+	const optIn = sessionStoreTakesNoLease(store.reader) ? ["--allow-unleased-resume"] : [];
+	return startCli(store, cwd, ["--resume", rootFile, ...optIn]);
 }
 
 /** A live session handle whose own replies cost `cost` (read at each call), as the registry and the cost sum read it. */
@@ -1252,7 +1271,9 @@ for (const { kind, url } of STORES) {
 				const older = [...tree.workers];
 				tree.workers.push(recent);
 
-				const parsed = parseArgs(["--resume", tree.rootFile]);
+				// As `startInteractive`: the opt-in a store that takes no ownership lease needs.
+				const optIn = sessionStoreTakesNoLease(store.reader) ? ["--allow-unleased-resume"] : [];
+				const parsed = parseArgs(["--resume", tree.rootFile, ...optIn]);
 				parsed.sessionDir = store.sessionDir;
 				const sessionManager = await createSessionManager(parsed, cwd, cliSettings());
 				if (!sessionManager) throw new Error("--resume selected no session");
@@ -2261,15 +2282,21 @@ for (const { kind, url } of STORES) {
 			await withCreated(async (started, created) => {
 				registerLiveWorker("Live", created.fileOf("Live"), 0.4, created.id);
 				started.mode.syncRunningSubagentBadge();
-				const before = started.cost();
+				const before = { cost: started.cost(), started: started.sessionManager.startedSessionFile() };
 				// An extension's `ctx.reload()`: the session switches to the file it already has.
 				await started.session.reload();
 				started.mode.syncRunningSubagentBadge();
-				// Redis storage claims no session: nothing keeps another writer out across the reread, so the
-				// reload cannot show the reread holds only this process's spend, and the label goes on.
-				expect({ before, after: started.cost() }).toEqual({
-					before: "$0.00 (+0.40)",
-					after: kind === "redis" ? "$0.00 (+0.40 partial)" : "$0.00 (+0.40)",
+				// The created session's mark survives the reread of its own file under its own claim: what the label
+				// is cleared by. Redis storage claims no session: nothing keeps another writer out across the reread,
+				// so the reload cannot show the reread holds only this process's spend, the mark ends and the label
+				// goes on.
+				const after = { cost: started.cost(), started: started.sessionManager.startedSessionFile() };
+				expect({ before, after }).toEqual({
+					before: { cost: "$0.00 (+0.40)", started: true },
+					after:
+						kind === "redis"
+							? { cost: "$0.00 (+0.40 partial)", started: false }
+							: { cost: "$0.00 (+0.40)", started: true },
 				});
 			});
 		}, 120_000);

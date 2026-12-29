@@ -17,15 +17,13 @@ import * as path from "node:path";
 import { RedisSessionStorage } from "@oh-my-pi/pi-coding-agent/session/redis-session-storage";
 import {
 	ARCHIVED_SESSION_SUFFIX,
+	claimRestoreLease,
 	getArchivedSessionsDir,
 	liveSessionPathForArchive,
+	type RestoredSession,
 	restoreArchivedSession,
 } from "@oh-my-pi/pi-coding-agent/session/session-archive";
-import {
-	artifactsCopyPending,
-	copySessionArtifacts,
-	SessionManager,
-} from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { artifactsCopyPending, SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { encodeSpendSidecar, spendSidecarPath } from "@oh-my-pi/pi-coding-agent/session/session-spend";
 import {
 	copyTreeJournals,
@@ -38,17 +36,14 @@ import {
 } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { computeDefaultSessionDir } from "@oh-my-pi/pi-coding-agent/session/session-paths";
 import { listTreeJournals } from "@oh-my-pi/pi-coding-agent/modes/subagent-spend-tracker";
-import {
-	copyTranscript,
-	copyTranscriptTree,
-	type TranscriptPlacement,
-} from "@oh-my-pi/pi-coding-agent/session/session-transcript-tree";
+import { copyTranscript, type TranscriptPlacement } from "@oh-my-pi/pi-coding-agent/session/session-transcript-tree";
 import { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { MEMORY_STORES, type MemoryStoreKind, memoryWindowStore } from "../helpers/memory-window-store";
 import { cleanupRedisPrefix } from "../helpers/redis-session-fixture";
 import { assistant, toolResult, usage, user } from "./resume-tail-fixture";
 import { dropSessionStoreTables } from "../helpers/sql-session-storage";
+import { copyArtifactsUnderLease, copyTreeUnderLease } from "./tree-under-lease";
 
 const TIMEOUT = 120_000;
 const MiB = 1024 * 1024;
@@ -133,6 +128,31 @@ function journalLine(id: string, cost: number): string {
 		timestamp: "2026-12-25T00:00:00.000Z",
 		message: { role: "assistant", content: [], usage: usage(10, cost) },
 	})}\n`;
+}
+
+/**
+ * An archived root transcript as `gc --archive` writes one: its session header, then `body`. A restore takes the
+ * writer claim of the session that header names, and refuses an archive whose head names none.
+ */
+function archivedRootTranscript(body: string): string {
+	const header = {
+		type: "session",
+		version: 3,
+		id: "01a2c000-0000-7000-8000-00000000a7c1",
+		timestamp: "2026-12-25T00:00:00.000Z",
+		cwd: "/project",
+	};
+	return `${JSON.stringify(header)}\n${body}`;
+}
+
+/** Restore `archive` the way `omp gc --restore` does: under the session's writer lease, taken for the restore. */
+async function restore(archive: string, agentDir: string): Promise<RestoredSession> {
+	const held = await claimRestoreLease(archive, agentDir);
+	try {
+		return await restoreArchivedSession(held.lease, archive, agentDir);
+	} finally {
+		held.release();
+	}
 }
 
 interface Store {
@@ -546,7 +566,7 @@ describe("a copy of an artifacts tree carries each summary to its own bytes (fil
 			// The control: a copy with nothing written to the source while it runs carries the source's own cost.
 			const quiet = path.join(temp.path(), "quiet.jsonl");
 			await publishJournal(storage, quiet, "rootqqqq", 0.5);
-			await copySessionArtifacts(sourceSession, quiet, storage);
+			await copyArtifactsUnderLease(storage, sourceSession, quiet);
 			const quietTarget = path.join(temp.path(), "quiet", "Worker.jsonl");
 			expect(oracleSpend(fs.readFileSync(quietTarget, "utf8"))).toBe(0.25);
 			expect(await spendOf(storage, quietTarget)).toBe(0.25);
@@ -571,7 +591,7 @@ describe("a copy of an artifacts tree carries each summary to its own bytes (fil
 				return realCopy(...args);
 			}) as typeof realCopy);
 			try {
-				await copySessionArtifacts(sourceSession, destSession, storage);
+				await copyArtifactsUnderLease(storage, sourceSession, destSession);
 			} finally {
 				copy.mockRestore();
 				open.mockRestore();
@@ -614,7 +634,7 @@ describe("a copy of an artifacts tree carries each summary to its own bytes (fil
 				return handle;
 			}) as typeof realOpen);
 			try {
-				await copySessionArtifacts(sourceSession, destSession, storage);
+				await copyArtifactsUnderLease(storage, sourceSession, destSession);
 			} finally {
 				open.mockRestore();
 			}
@@ -690,7 +710,7 @@ describe("a copy of an artifacts tree carries each summary to its own bytes (fil
 			await publishJournal(storage, path.join(from, "Third.jsonl"), "srcttttt", 1.5);
 			await publishJournal(storage, path.join(to, "Third.jsonl"), "dstttttttttt", 0.125);
 
-			await copySessionArtifacts(sourceSession, destSession, storage);
+			await copyArtifactsUnderLease(storage, sourceSession, destSession);
 
 			const byJournal = await spendByJournal(storage, to);
 			// Each journal's summary is its own bytes' total: the skipped ones keep theirs, the copied one takes the
@@ -736,7 +756,7 @@ describe("a copy of an artifacts tree carries each summary to its own bytes (fil
 				await storage.writeTextAtomic(path.join(to, "Changed.jsonl"), changed, { spendCost: 0.0625 });
 			}) as typeof realCp);
 			try {
-				await copySessionArtifacts(sourceSession, destSession, storage);
+				await copyArtifactsUnderLease(storage, sourceSession, destSession);
 			} finally {
 				cp.mockRestore();
 			}
@@ -770,7 +790,7 @@ describe("a copy of an artifacts tree carries each summary to its own bytes (fil
 			fs.copyFileSync(source, target);
 			expect(await spendOf(storage, target)).toBe("unknown");
 
-			await copySessionArtifacts(sourceSession, destSession, storage);
+			await copyArtifactsUnderLease(storage, sourceSession, destSession);
 
 			// Repaired, and the number is the fold of the destination's own bytes, not a number carried in.
 			const read = await spendOf(storage, target);
@@ -784,7 +804,7 @@ describe("a copy of an artifacts tree carries each summary to its own bytes (fil
 			const foreign = path.join(to, "Foreign.jsonl");
 			await publishJournal(storage, path.join(from, "Foreign.jsonl"), "srcfffff", 9.75);
 			await publishJournal(storage, foreign, "dstfffff", 0.125);
-			await copySessionArtifacts(sourceSession, destSession, storage);
+			await copyArtifactsUnderLease(storage, sourceSession, destSession);
 			expect(await spendOf(storage, foreign)).toBe(0.125);
 		},
 		TIMEOUT,
@@ -831,7 +851,7 @@ describe("a copy of an artifacts tree carries each summary to its own bytes (fil
 				await writeLines(file, lines, options);
 			});
 			try {
-				await copySessionArtifacts(sourceSession, destSession, store.storage);
+				await copyArtifactsUnderLease(store.storage, sourceSession, destSession);
 			} finally {
 				spyWrite.mockRestore();
 				spyLines.mockRestore();
@@ -908,7 +928,7 @@ describe("a copy of an artifacts tree carries each summary to its own bytes (fil
 				return readChunks(file, offset);
 			});
 			try {
-				await copySessionArtifacts(sourceSession, destSession, storage);
+				await copyArtifactsUnderLease(storage, sourceSession, destSession);
 			} finally {
 				unreadable.mockRestore();
 				unreadableFile?.mockRestore();
@@ -919,7 +939,7 @@ describe("a copy of an artifacts tree carries each summary to its own bytes (fil
 			expect(await spendOf(storage, target)).toBe("unknown");
 			expect(await spendOf(storage, sourceLost)).toBe(1.5);
 
-			await copySessionArtifacts(sourceSession, destSession, storage);
+			await copyArtifactsUnderLease(storage, sourceSession, destSession);
 
 			expect(await storage.readText(target)).toBe(lostBody);
 			const recovered = await listTreeJournals(storage, destSession);
@@ -968,7 +988,7 @@ describe("a copy of an artifacts tree carries each summary to its own bytes (fil
 					return open(file, flags, mode);
 				});
 				try {
-					await copySessionArtifacts(sourceSession, destSession, storage);
+					await copyArtifactsUnderLease(storage, sourceSession, destSession);
 				} finally {
 					openStage.mockRestore();
 				}
@@ -984,7 +1004,7 @@ describe("a copy of an artifacts tree carries each summary to its own bytes (fil
 					await write(file, lines, options);
 				});
 				try {
-					await copySessionArtifacts(sourceSession, destSession, storage);
+					await copyArtifactsUnderLease(storage, sourceSession, destSession);
 				} finally {
 					publish.mockRestore();
 				}
@@ -1058,7 +1078,7 @@ describe("a copy of an artifacts tree carries each summary to its own bytes (fil
 				},
 			);
 			try {
-				await copySessionArtifacts(sourceSession, destSession, storage);
+				await copyArtifactsUnderLease(storage, sourceSession, destSession);
 			} finally {
 				observer.mockRestore();
 			}
@@ -1200,7 +1220,7 @@ describe("a copy of an artifacts tree carries each summary to its own bytes (fil
 			});
 			let copied: TranscriptPlacement[];
 			try {
-				copied = await copyTranscriptTree(storage, from, to);
+				copied = await copyTreeUnderLease(storage, from, to);
 			} finally {
 				observer.mockRestore();
 			}
@@ -1226,7 +1246,7 @@ describe("a copy of an artifacts tree carries each summary to its own bytes (fil
 				flag: "wx",
 			});
 
-			await copySessionArtifacts(sourceSession, destSession, storage);
+			await copyArtifactsUnderLease(storage, sourceSession, destSession);
 
 			const target = path.join(dir, "dst", "Worker.jsonl");
 			expect(await storage.readText(target)).toBe(body);
@@ -1314,7 +1334,7 @@ describe("a copy of an artifacts tree carries each summary to its own bytes (fil
 	);
 
 	it(
-		"preserves the bytes and spend of a child journal published during archive restore",
+		"keeps both copies, and the bytes and spend of a child journal published at its name during archive restore",
 		async () => {
 			const { storage, dir } = await openStore("file", "file");
 			const archive = path.join(getArchivedSessionsDir(dir), "--project--", `root${ARCHIVED_SESSION_SUFFIX}`);
@@ -1322,7 +1342,8 @@ describe("a copy of an artifacts tree carries each summary to its own bytes (fil
 			const archivedChild = path.join(archive.slice(0, -ARCHIVED_SESSION_SUFFIX.length), "Worker.jsonl");
 			const target = path.join(live.slice(0, -".jsonl".length), "Worker.jsonl");
 			const winner = journalLine("dstwwwww", 3);
-			await Bun.write(archive, Bun.gzipSync(Buffer.from(journalLine("rootaaaa", 0.5))), { createPath: true });
+			const archived = archivedRootTranscript(journalLine("rootaaaa", 0.5));
+			await Bun.write(archive, Bun.gzipSync(Buffer.from(archived)), { createPath: true });
 			await storage.writeTextAtomic(archivedChild, journalLine("srcwwwww", 2), { spendCost: 2 });
 			const copy = fsp.copyFile;
 			let published = false;
@@ -1334,18 +1355,22 @@ describe("a copy of an artifacts tree carries each summary to its own bytes (fil
 					published = true;
 				}
 			});
+			let restored: RestoredSession;
 			try {
-				expect(await restoreArchivedSession(archive, dir)).toMatchObject({
-					artifactsRestored: true,
-					notRestored: [],
-				});
+				restored = await restore(archive, dir);
 			} finally {
 				observer.mockRestore();
 			}
 			expect(published).toBe(true);
+			// The name is taken: the restore refuses it (needs-recovery, naming both paths) and keeps both.
+			expect(restored.artifactsRestored).toBe(false);
+			expect(restored.notRestored).toEqual([expect.stringContaining("needs-recovery")]);
+			expect(restored.notRestored[0]).toContain(target);
+			expect(restored.notRestored[0]).toContain(archivedChild);
 			expect(await storage.readText(target)).toBe(winner);
 			expect(await spendOf(storage, target)).toBe(3);
-			expect(await Bun.file(archive).exists()).toBe(false);
+			expect(await storage.readText(archivedChild)).toBe(journalLine("srcwwwww", 2));
+			expect(await Bun.file(archive).exists()).toBe(true);
 		},
 		TIMEOUT,
 	);
@@ -1356,7 +1381,7 @@ describe("a copy of an artifacts tree carries each summary to its own bytes (fil
 			const { storage, dir } = await openStore("file", "file");
 			const archive = path.join(getArchivedSessionsDir(dir), "--project--", `root${ARCHIVED_SESSION_SUFFIX}`);
 			const live = liveSessionPathForArchive(archive, dir)!;
-			const original = journalLine("rootaaaa", 0.5);
+			const original = archivedRootTranscript(journalLine("rootaaaa", 0.5));
 			const winner = original + journalLine("dstwwwww", 3);
 			await Bun.write(archive, Bun.gzipSync(Buffer.from(original)), { createPath: true });
 			const stat = fsp.stat;
@@ -1377,7 +1402,7 @@ describe("a copy of an artifacts tree carries each summary to its own bytes (fil
 			}) as typeof stat);
 			let bytes: number;
 			try {
-				({ bytes } = await restoreArchivedSession(archive, dir));
+				({ bytes } = await restore(archive, dir));
 			} finally {
 				observer.mockRestore();
 			}
@@ -1401,7 +1426,8 @@ describe("a copy of an artifacts tree carries each summary to its own bytes (fil
 			const original = journalLine("srcwwwww", 2);
 			const winner = journalLine("dstwwwww", 3);
 			expect(Buffer.byteLength(winner)).toBe(Buffer.byteLength(original));
-			await Bun.write(archive, Bun.gzipSync(Buffer.from(journalLine("rootaaaa", 0.5))), { createPath: true });
+			const archived = archivedRootTranscript(journalLine("rootaaaa", 0.5));
+			await Bun.write(archive, Bun.gzipSync(Buffer.from(archived)), { createPath: true });
 			await storage.writeTextAtomic(archivedChild, original, { spendCost: 2 });
 
 			let published = false;
@@ -1422,7 +1448,7 @@ describe("a copy of an artifacts tree carries each summary to its own bytes (fil
 				await replace(destination);
 			});
 			try {
-				await restoreArchivedSession(archive, dir);
+				await restore(archive, dir);
 			} finally {
 				linkObserver.mockRestore();
 				renameObserver.mockRestore();
@@ -1509,7 +1535,7 @@ describe("a copy of an artifacts tree carries each summary to its own bytes (fil
 				return answer;
 			});
 			try {
-				await copySessionArtifacts(sourceSession, destSession, storage);
+				await copyArtifactsUnderLease(storage, sourceSession, destSession);
 			} finally {
 				observer.mockRestore();
 			}
@@ -1543,7 +1569,7 @@ describe("a copy of an artifacts tree carries each summary to its own bytes (fil
 				await write(file, lines, options);
 			});
 			try {
-				await copySessionArtifacts(sourceSession, destSession, store.storage);
+				await copyArtifactsUnderLease(store.storage, sourceSession, destSession);
 			} finally {
 				spy.mockRestore();
 			}
@@ -1584,7 +1610,7 @@ describe("a copy of an artifacts tree carries each summary to its own bytes (fil
 			const mode = fs.statSync(source).mode;
 			fs.chmodSync(source, 0);
 			try {
-				await copySessionArtifacts(sourceSession, destSession, storage);
+				await copyArtifactsUnderLease(storage, sourceSession, destSession);
 			} finally {
 				fs.chmodSync(source, mode);
 			}
@@ -1611,7 +1637,7 @@ describe("a copy of an artifacts tree carries each summary to its own bytes (fil
 			// process would be keyed to the path the session has just left.
 			const movedSession = path.join(temp.path(), "moved.jsonl");
 			await publishJournal(storage, movedSession, "rootmmmm", 0.5);
-			await copySessionArtifacts(destSession, movedSession, storage);
+			await copyArtifactsUnderLease(storage, destSession, movedSession);
 			const moved = path.join(temp.path(), "moved", "Lost.jsonl");
 			expect(fs.existsSync(moved)).toBe(true);
 			expect(await spendOf(storage, moved)).toBe("unknown");
@@ -1646,7 +1672,7 @@ describe("a copy of an artifacts tree carries each summary to its own bytes (fil
 				await write(file, lines, options);
 			});
 			try {
-				await copySessionArtifacts(sourceSession, destSession, storage);
+				await copyArtifactsUnderLease(storage, sourceSession, destSession);
 			} finally {
 				cp.mockRestore();
 				writeSpy.mockRestore();

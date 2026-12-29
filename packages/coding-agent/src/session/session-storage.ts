@@ -45,6 +45,7 @@ import {
 	type SessionTitleUpdate,
 	serializeTitleSlot,
 } from "./session-title-slot";
+import type { SessionStoreInput, SessionStorageReads, WriterLease } from "./writer-lease";
 
 /** Shared base flags for the held transcript descriptor; callers add `O_APPEND` or `O_TRUNC`. */
 const SESSION_WRITE_FLAGS = fs.constants.O_WRONLY | fs.constants.O_CREAT;
@@ -246,6 +247,151 @@ export class SessionLeaseLostError extends Error {
 		this.path = path;
 		this.sessionId = sessionId;
 	}
+}
+
+/**
+ * A session another live writer holds, where this process was about to take
+ * it: a restore of an archived session publishes its transcript and artifact
+ * tree and drops the archive copy, and the holder writes those same paths
+ * (`restored`); a switch whose load read another session than its header
+ * probe named would adopt that session (`resumed`). Nothing was touched.
+ */
+export class SessionHeldElsewhereError extends Error {
+	readonly sessionId: string;
+
+	constructor(sessionId: string, detail: string, action: "restored" | "resumed" = "restored") {
+		super(`Session ${sessionId} cannot be ${action}: ${detail}`);
+		this.name = "SessionHeldElsewhereError";
+		this.sessionId = sessionId;
+	}
+}
+
+/**
+ * The owners directory of the session leases is not one this user owns that
+ * nobody else can enter (a symlink, another user's, not a directory, or a mode
+ * this process could not set back to 0700). Only this fault has a remedy the
+ * refusal below can name.
+ */
+export class SessionLeaseDirectoryError extends Error {
+	readonly directory: string;
+
+	constructor(directory: string) {
+		super(`Session ownership lease directory ${directory} is not a private directory owned by this user`);
+		this.name = "SessionLeaseDirectoryError";
+		this.directory = directory;
+	}
+}
+
+/**
+ * A session opened from the store (a resume) whose ownership lease cannot be
+ * taken: the lock call failed for a reason other than another holder. Such a
+ * claim counts as held, so a new session is never moved off its file, and it
+ * guards nothing, so `SessionManager` refuses to resume a session under it
+ * with this error.
+ *
+ * It always names the reason. Only the owners directory being the fault
+ * ({@link SessionLeaseDirectoryError}) has a remedy this process can name, so
+ * only then does the message say what to do; any other failure (a stray entry
+ * at the lock's own name, a filesystem whose locks the kernel refuses) is left
+ * to the reason, which names that lock. Nothing was written.
+ */
+export class SessionLeaseUnavailableError extends Error {
+	readonly sessionId: string;
+	readonly directory: string;
+
+	constructor(sessionId: string, directory: string, cause: unknown) {
+		const reason = toError(cause).message.replace(/\.+$/, "");
+		super(
+			`Session ${sessionId} cannot be resumed: its ownership lease cannot be taken: ${reason}.` +
+				(cause instanceof SessionLeaseDirectoryError
+					? ` Make ${directory} a directory this user owns with mode 0700, then open this session again.`
+					: ""),
+		);
+		this.name = "SessionLeaseUnavailableError";
+		this.sessionId = sessionId;
+		this.directory = directory;
+	}
+}
+
+/**
+ * A session opened from a store that takes no ownership lease (see {@link SessionStorage.leaseExemption}),
+ * without the call's explicit opt-in: another omp process could write the same session, and nothing would
+ * keep the two apart. `SessionManager` refuses a person's or an agent's resume there (a journal this process
+ * created and left included) unless the call opts in: `--allow-unleased-resume` on the command line,
+ * `allowUnleasedResume` in an RPC command, an ACP request's `_meta` or an SDK call. A program that drives a
+ * manager in process is not refused: one process writing its own store is not the case this guards, and
+ * there is nobody to tell. Nothing was written.
+ */
+export class SessionStoreUnleasedError extends Error {
+	readonly sessionId: string;
+
+	constructor(sessionId: string) {
+		super(
+			`Session ${sessionId} cannot be resumed: its session store takes no ownership lease, so another omp process ` +
+				`could write the same session. To open it anyway, pass --allow-unleased-resume to the command that opens ` +
+				`it, or set allowUnleasedResume to true in the RPC command, the ACP request's _meta or the SDK call. ` +
+				`Each command that opens a session names the flag in its own help.`,
+		);
+		this.name = "SessionStoreUnleasedError";
+		this.sessionId = sessionId;
+	}
+}
+
+/**
+ * A write for session `sessionId` refused because its key `path` no longer holds that session: another omp process
+ * stored a different session there (`found`), or removed it (`found` undefined), after this one resumed it on a
+ * store that takes no ownership lease. The resume's consent (`--allow-unleased-resume`, `allowUnleasedResume`) was
+ * for the session, not the key, so the write is refused rather than written into the other session or moved to a
+ * sibling. Nothing was written.
+ */
+export class SessionKeyReplacedError extends Error {
+	readonly sessionId: string;
+	readonly path: string;
+	readonly found: string | undefined;
+
+	constructor(sessionId: string, path: string, found: string | undefined) {
+		super(
+			`Session ${sessionId} cannot be written: its key ${path} now holds ${found === undefined ? "no session" : `session ${found}`}, ` +
+				`which another omp process stored there after this one resumed it. The opt-in to resume on a store that ` +
+				`takes no ownership lease covers session ${sessionId} alone. Nothing was written.`,
+		);
+		this.name = "SessionKeyReplacedError";
+		this.sessionId = sessionId;
+		this.path = path;
+		this.found = found;
+	}
+}
+
+/**
+ * Whether `storage` is shared and takes no ownership lease: neither `claimSession` nor
+ * `acquireSessionClaim`, and no {@link SessionStorage.leaseExemption} of a value it knows (anything else, as
+ * from a module's store, counts as none). A resume on such a store needs the call's explicit opt-in.
+ */
+export function sessionStoreTakesNoLease(storage: SessionStorageReads): boolean {
+	const exemption: unknown = storage.leaseExemption;
+	return (
+		!storage.claimSession &&
+		!storage.acquireSessionClaim &&
+		exemption !== "private-store" &&
+		exemption !== "claims-off"
+	);
+}
+
+/**
+ * A caller's explicit opt-in to resume on a store that takes no ownership lease: `true` consents to whatever
+ * session the call opens, and a session id consents to that session alone.
+ *
+ * A relaunch of this process (`/restart`, a terminal `/fork`) carries the id rather than a bare `true`. It
+ * names the session to reopen by its path, and by the time the new process opens it the path can name another
+ * session — a store that keeps keys as given holds `x/./y` and `x/y` apart, and a replacement can land at the
+ * key between the teardown and the reopen. A bare opt-in says consent was given without saying for what, and
+ * then authorises whatever the path names; one that carries the id refuses anything else.
+ */
+export type UnleasedResumeConsent = boolean | string;
+
+/** Whether `consent` covers the session `sessionId`: a bare opt-in covers any, an id covers only itself. */
+export function unleasedConsentCovers(consent: UnleasedResumeConsent | undefined, sessionId: string): boolean {
+	return consent === true || consent === sessionId;
 }
 
 /**
@@ -629,6 +775,29 @@ export interface SessionStorage {
 	/** A worker may use its own file-storage default for these same transcripts; omitted means keep runs inline. */
 	readonly crossesWorkerBoundary?: boolean;
 	/**
+	 * Why a store that takes no ownership lease (it has neither {@link claimSession} nor
+	 * {@link acquireSessionClaim}) still needs none to resume a session: `"private-store"` when no other
+	 * process can reach its sessions (process memory, a private SQLite database), `"claims-off"` when it could
+	 * take one and its caller turned claims off (`SqlSessionStorage.create` without `claims`, documented as
+	 * behaving as before). A store that takes no lease and sets neither is shared and unleased (Redis, a
+	 * module's store): a resume on it is refused unless the call opts in ({@link SessionStoreUnleasedError}).
+	 */
+	readonly leaseExemption?: "private-store" | "claims-off";
+	/**
+	 * Every journal write below takes the writer lease it goes under (`lease`, a {@link WriterLease}: only
+	 * `writer-lease.ts`'s one write function calls these, and it always passes the lease it checked). A store that
+	 * takes no ownership lease checks each such write against the lease's consent ({@link WriterLease.consent}, the
+	 * session a leaseless-resume opt-in named): the write's key must still hold that session when it lands, else it
+	 * is refused with {@link SessionKeyReplacedError} and writes nothing (a full write is refused only for another
+	 * session: it carries the whole journal, its header included). Nothing else there keeps another omp process from
+	 * storing a different session at the key, and the consent was for the session, not the key. Redis storage makes
+	 * the check inside the script that writes, so no other process's write can land between the check and the write;
+	 * an indexed store whose backend cannot (`SessionStorageBackend.checksKeyGuards`) reads the key just before the
+	 * write instead. The check is the write's own lease's, never another writer's, also when two managers of one
+	 * process write one key. A store that ignores `lease` publishes as before: only the manager's own checks
+	 * ({@link SessionManager.setSessionName}) apply.
+	 */
+	/**
 	 * Where the blobs a session references and cannot draw again are kept
 	 * beside the local blob store, so a session resumed on another machine
 	 * gets them back; unset when the storage keeps none (file storage).
@@ -672,14 +841,19 @@ export interface SessionStorage {
 	 * it is treated as never confirmed.
 	 */
 	existsConfirmedSync?(path: string): boolean;
-	writeTextSync(path: string, content: string, options?: SessionStorageWriteOptions): void;
+	writeTextSync: (path: string, content: string, options?: SessionStorageWriteOptions, lease?: WriterLease) => void;
 	/**
 	 * Streaming {@link writeTextSync}: publishes the concatenation of `lines`
 	 * with the same staging, size check, and conflict semantics without
 	 * materializing it as one string. Optional; callers on backends without
 	 * it join the lines and call {@link writeTextSync}.
 	 */
-	writeLinesSync?(path: string, lines: Iterable<string>, options?: SessionStorageWriteOptions): void;
+	writeLinesSync?: (
+		path: string,
+		lines: Iterable<string>,
+		options?: SessionStorageWriteOptions,
+		lease?: WriterLease,
+	) => void;
 	/**
 	 * Update the current session title through the storage backend.
 	 *
@@ -687,7 +861,7 @@ export interface SessionStorage {
 	 * backends can store the semantic title fields and synthesize the slot when
 	 * reading.
 	 */
-	updateSessionTitle(path: string, update: SessionTitleUpdate): Promise<void>;
+	updateSessionTitle: (path: string, update: SessionTitleUpdate, lease?: WriterLease) => Promise<void>;
 	statSync(path: string): SessionStorageStat;
 	/**
 	 * The stored byte length from a fresh backend read, before any display title overlay.
@@ -969,20 +1143,30 @@ export interface SessionStorage {
 	 * omit it and callers keep the window evidence.
 	 */
 	scanLines?(path: string, visit: (line: string) => boolean): Promise<void>;
-	writeText(path: string, content: string): Promise<void>;
-	writeTextAtomic(path: string, content: string, options?: WriteTextAtomicOptions): Promise<void>;
+	writeText: (path: string, content: string, lease?: WriterLease) => Promise<void>;
+	writeTextAtomic: (
+		path: string,
+		content: string,
+		options?: WriteTextAtomicOptions,
+		lease?: WriterLease,
+	) => Promise<void>;
 	/** Streaming {@link writeTextAtomic}, optional on the same terms as {@link writeLinesSync}. */
-	writeLinesAtomic?(path: string, lines: Iterable<string>, options?: WriteTextAtomicOptions): Promise<void>;
-	rename(path: string, nextPath: string): Promise<void>;
+	writeLinesAtomic?: (
+		path: string,
+		lines: Iterable<string>,
+		options?: WriteTextAtomicOptions,
+		lease?: WriterLease,
+	) => Promise<void>;
+	rename: (path: string, nextPath: string, lease?: WriterLease) => Promise<void>;
 	/**
 	 * {@link rename} that never replaces: when `nextPath` is taken, including
 	 * by another client of a shared store while the rename runs, it rejects
 	 * with `EEXIST` naming `nextPath` and changes neither path. Optional: only
 	 * key-indexed backends (`session.storage: sql`) implement it.
 	 */
-	renameNoReplace?(path: string, nextPath: string): Promise<void>;
-	unlink(path: string): Promise<void>;
-	deleteSessionWithArtifacts(sessionPath: string): Promise<void>;
+	renameNoReplace?: (path: string, nextPath: string, lease?: WriterLease) => Promise<void>;
+	unlink: (path: string, lease?: WriterLease) => Promise<void>;
+	deleteSessionWithArtifacts: (sessionPath: string, lease?: WriterLease) => Promise<void>;
 	/**
 	 * Run a synchronous session mutation under the backend's cross-process
 	 * lock. Optional because only backends with a process-shared lock can
@@ -1004,6 +1188,12 @@ export interface SessionStorage {
 	 * over from the writer that holds it. Claims without `writer` (a transfer
 	 * guard held across an operation that then opens the session) keep sharing
 	 * the process's lease.
+	 *
+	 * A lock that cannot be taken for a reason other than another holder (the
+	 * owners directory is not private) counts as held, so a new session is
+	 * never moved off its file; its release is recorded with the reason
+	 * ({@link unleasedClaimError}), and `SessionManager` refuses to resume a
+	 * session opened from the store under it.
 	 *
 	 * Optional because only backends with a process-owned lock can tell that
 	 * another process writes a session. A backend that can learn only later
@@ -1036,6 +1226,25 @@ export interface SessionStorage {
 	 */
 	sessionClaimLost?(sessionId: string): boolean;
 	/**
+	 * Whether the store has answered this process's claim of `sessionId` at
+	 * `sessionPath`: `false` while its claim statement still runs (an
+	 * optimistic {@link claimSession} on SQL storage), `true` once it answered.
+	 * Absent on a store whose {@link claimSession} answers at once.
+	 */
+	sessionClaimAnswered?(sessionId: string, sessionPath: string): boolean;
+	/**
+	 * Wait for the store's answer to this process's claim of `sessionId` at
+	 * `sessionPath`, whose release is `release`, running its claim statement
+	 * again when an earlier one failed. Resolves once the claim holds; rejects
+	 * with {@link SessionLeaseLostError} when another holder has the session
+	 * (or the path holds another session), and with the statement's failure
+	 * when it failed rather than answered, `release` then being recorded as a
+	 * claim that holds no lease ({@link unleasedClaimError}). Present where
+	 * {@link sessionClaimAnswered} is: a `WriterLease` is confirmed through it
+	 * (`writer-lease.ts`).
+	 */
+	confirmSessionClaim?(sessionId: string, sessionPath: string, release: () => void): Promise<void>;
+	/**
 	 * The process that holds `sessionId`'s claim now, as its lease row names
 	 * it, or `undefined` when none does or it cannot be read. Only SQL storage
 	 * implements it: a launcher-named session that must stop says who holds it.
@@ -1061,8 +1270,16 @@ export interface SessionStorage {
 	 * accepts the current session content. Optional because backends without a
 	 * cross-process conditional-delete primitive must skip opportunistic GC.
 	 */
-	deleteSessionWithArtifactsIf?(sessionPath: string, shouldDelete: (content: string) => boolean): Promise<boolean>;
-	openWriter(path: string, options?: { flags?: "a" | "w"; onError?: (err: Error) => void }): SessionStorageWriter;
+	deleteSessionWithArtifactsIf?: (
+		sessionPath: string,
+		shouldDelete: (content: string) => boolean,
+		lease?: WriterLease,
+	) => Promise<boolean>;
+	openWriter: (
+		path: string,
+		options?: { flags?: "a" | "w"; onError?: (err: Error) => void },
+		lease?: WriterLease,
+	) => SessionStorageWriter;
 	/**
 	 * Wait for every backing write scheduled by this storage to become durably
 	 * visible. Sync backends (file, memory) return immediately because their
@@ -1098,7 +1315,7 @@ export interface SessionStorage {
 }
 
 /** The stored text and its display title from one read; a storage without title metadata reads its text as stored. */
-export async function readStoredText(storage: SessionStorage, file: string): Promise<SessionStorageFullRead> {
+export async function readStoredText(storage: SessionStorageReads, file: string): Promise<SessionStorageFullRead> {
 	const read = await storage.readText(file, "stored");
 	return typeof read === "string" ? { text: read, title: undefined } : read;
 }
@@ -1111,7 +1328,7 @@ export async function readStoredText(storage: SessionStorage, file: string): Pro
  * leading U+FEFF kept.
  */
 export async function readStoredSlices(
-	storage: SessionStorage,
+	storage: SessionStorageReads,
 	file: string,
 	prefixBytes: number,
 	suffixBytes: number,
@@ -1376,7 +1593,7 @@ function carriedSidecar(from: string, to: string, held: HeldSpend, copied: fs.Bi
  * unknown case takes the side that keeps the label. Do not make it refuse or resolve without a storage that
  * needs it: a refusal here fails a start-up over a shape no production store has.
  */
-export function journalIdentity(storage: SessionStorage | undefined): (file: string) => string {
+export function journalIdentity(storage: SessionStorageReads | undefined): (file: string) => string {
 	return storage instanceof FileSessionStorage ? file => path.resolve(file) : file => file;
 }
 
@@ -2152,7 +2369,32 @@ interface SessionLease {
 }
 
 const sessionLeases = new Map<string, SessionLease>();
-const unverifiedSessionRelease = () => {};
+/**
+ * Claims counted held although their ownership lease could not be taken (see
+ * {@link FileSessionStorage.claimSession}), each with the refusal a resume
+ * under it meets: {@link unleasedClaimError}.
+ */
+const unleasedClaims = new WeakMap<() => void, SessionLeaseUnavailableError>();
+
+/**
+ * Record `release` as the release of a claim of `sessionId` counted held
+ * although its ownership lease could not be taken, `cause` being the lock
+ * call's failure. Returns `release`.
+ */
+export function markUnleasedClaim(release: () => void, sessionId: string, cause: unknown): () => void {
+	unleasedClaims.set(release, new SessionLeaseUnavailableError(sessionId, sessionOwnersDir(), cause));
+	return release;
+}
+
+/**
+ * Why the claim `release` releases holds no ownership lease, or `undefined`
+ * when it holds one (or claims nothing that could have one). Such a claim
+ * counts as held, so a new session is never moved off its file; a session
+ * opened from the store refuses to go on under it (`SessionManager`).
+ */
+export function unleasedClaimError(release: () => void): SessionLeaseUnavailableError | undefined {
+	return unleasedClaims.get(release);
+}
 
 /** Bounded writer history. An unknown path or a change that aged out cannot prove a tree unchanged. */
 export class SessionWriterChanges {
@@ -2247,6 +2489,15 @@ function sessionOwnersDir(): string {
 
 /** Bytes read to find a header: the title slot plus a header line fit well inside. */
 export const SESSION_HEADER_PREFIX_BYTES = 64 * 1024;
+
+/**
+ * Upper bound on the bytes read looking for a session header: real headers (and the title slot before them) are
+ * far smaller, but a header carries the workspace roots of the checkout it was written in, so a large one runs
+ * well past {@link SESSION_HEADER_PREFIX_BYTES}. Every reader that searches for a header uses this one bound
+ * ({@link readSessionHeaderId} over a stored transcript, the archive restore over an inflated one), so no reader
+ * calls a header missing that another reader finds.
+ */
+export const SESSION_HEADER_READ_LIMIT = 1024 * 1024;
 
 /**
  * The session id in the header at the start of `prefix` (past the title
@@ -2590,10 +2841,45 @@ function sessionLeasePath(sessionId: string, createDir: boolean): string {
 		}
 		const uid = process.getuid?.();
 		if (!st.isDirectory() || (uid !== undefined && st.uid !== uid) || (st.mode & 0o077) !== 0) {
-			throw new Error(`Session ownership lease directory ${dir} is not a private directory owned by this user`);
+			// A directory this user owns that others may enter is made private again, as mkdirSync above makes it,
+			// when a lease is taken in it; a probe leaves it as it is.
+			if (!createDir || !restrictToOwner(dir, st, uid)) {
+				throw new SessionLeaseDirectoryError(dir);
+			}
 		}
 	}
 	return path.join(dir, name);
+}
+
+/**
+ * Set `dir`, the directory `st` (its lstat) describes, back to mode 0700 when
+ * it is a directory this user owns whose only fault is its group or other mode
+ * bits: through a descriptor opened without following a symlink and checked to
+ * be that same directory, so a path swapped since the lstat is never changed.
+ * Returns whether it did.
+ */
+function restrictToOwner(dir: string, st: fs.Stats, uid: number | undefined): boolean {
+	if (!st.isDirectory() || uid === undefined || st.uid !== uid) return false;
+	let fd: number;
+	try {
+		fd = fs.openSync(dir, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW);
+	} catch {
+		return false;
+	}
+	try {
+		const opened = fs.fstatSync(fd);
+		if (!opened.isDirectory() || opened.dev !== st.dev || opened.ino !== st.ino || opened.uid !== uid) return false;
+		fs.fchmodSync(fd, 0o700);
+		logger.warn("Session ownership lease directory was not private; set it back to mode 0700", {
+			dir,
+			mode: (st.mode & 0o777).toString(8),
+		});
+		return true;
+	} catch {
+		return false;
+	} finally {
+		fs.closeSync(fd);
+	}
 }
 
 /**
@@ -2604,7 +2890,14 @@ function sessionLeasePath(sessionId: string, createDir: boolean): string {
  * probed.
  */
 export function tryAcquireSessionLease(sessionId: string): FileLockHandle | null {
-	return tryAcquireFileLock(sessionLeasePath(sessionId, true));
+	const lease = sessionLeasePath(sessionId, true);
+	try {
+		return tryAcquireFileLock(lease);
+	} catch (err) {
+		// The lock call's own message names no path (a stray entry at the lock's name gives "Is a directory", a
+		// filesystem whose locks the kernel refuses gives ENOLCK): say which lock it was about.
+		throw new Error(`${lease}.lock: ${toError(err).message}`, { cause: err });
+	}
 }
 
 /**
@@ -2781,8 +3074,21 @@ async function* readFileWindow(path: string, fromByte: number, limit: number): A
  * Compare this key with a resolved tree path. Plain file stores read the same
  * filesystem; an indexed store or a custom subclass keeps its own identity.
  */
-export function transcriptStorageKey(storage: SessionStorage): object {
+export function transcriptStorageKey(storage: SessionStorageReads): object {
 	return Object.getPrototypeOf(storage) === FileSessionStorage.prototype ? FileSessionStorage : storage;
+}
+
+/**
+ * Remove the OS gate a failed rename made beside its destination ({@link FileSessionStorage.rename}). It runs while
+ * the gate is held, so no other publisher holds it; one that opened it meanwhile fails its claim and opens the path
+ * again. A failure to remove it is logged: the gate is inert.
+ */
+function removeUnusedGate(gatePath: string): void {
+	try {
+		fs.rmSync(gatePath, { force: true });
+	} catch (err) {
+		logger.debug("Unused session publish gate not removed", { gatePath, error: toError(err).message });
+	}
 }
 
 export class FileSessionStorage implements SessionStorage {
@@ -3550,12 +3856,21 @@ export class FileSessionStorage implements SessionStorage {
 
 	/**
 	 * Rename `path`; a journal's spend summary follows it, bound again to the renamed file ({@link moveSpendSidecar}:
-	 * a rename moves the file's change time).
+	 * a rename moves the file's change time). A rename that fails publishes nothing at `nextPath`, and leaves nothing
+	 * there either: the OS gate it made there for the publish lock ({@link #osGatePath}) is removed while it is still
+	 * held. A gate that was there before stays, as every gate does once made.
 	 */
 	async rename(path: string, nextPath: string): Promise<void> {
+		const gatePath = this.#osGatePath(this.#publishLockPath(nextPath));
+		const gateMade = !fs.existsSync(gatePath);
 		this.#withPublishLock(nextPath, () => {
 			const held = heldJournalSpend(path);
-			this.renameSync(path, nextPath);
+			try {
+				this.renameSync(path, nextPath);
+			} catch (err) {
+				if (gateMade) removeUnusedGate(gatePath);
+				throw err;
+			}
 			moveSpendSidecar(path, nextPath, held);
 		});
 	}
@@ -3643,7 +3958,8 @@ export class FileSessionStorage implements SessionStorage {
 	 * `flock` lock on a sidecar under ~/.omp/run/session-owners), so the kernel
 	 * drops a dead owner's claim.
 	 * Never throws: a lock that cannot be taken for another reason counts as
-	 * owned, so it never moves a session off its file.
+	 * owned, so it never moves a session off its file; its release is
+	 * recorded with the reason ({@link unleasedClaimError}).
 	 *
 	 * A writer claim is refused while this process already has a writer on the
 	 * journal, so the caller is diverted to a sibling file exactly as a second
@@ -3672,7 +3988,7 @@ export class FileSessionStorage implements SessionStorage {
 				lease = tryAcquireSessionLease(sessionId);
 			} catch (err) {
 				logger.debug("Session ownership lease unavailable", { sessionId, error: toError(err).message });
-				return unverifiedSessionRelease;
+				return markUnleasedClaim(() => {}, sessionId, err);
 			}
 			if (!lease) return null;
 			held = { lease, holders: 0, writers: 0 };
@@ -3711,7 +4027,7 @@ export class FileSessionStorage implements SessionStorage {
 	hasVerifiedCaptureWriter(sessionId: string, sessionPath: string, release: () => void): boolean {
 		const held = sessionLeases.get(sessionId);
 		return (
-			release !== unverifiedSessionRelease &&
+			unleasedClaimError(release) === undefined &&
 			held?.writers === 1 &&
 			held.writerPath !== undefined &&
 			isSameJournalFile(held.writerPath, sessionPath)
@@ -3837,8 +4153,8 @@ export function setDefaultSessionStorage(storage: SessionStorage): void {
  */
 export function sessionTreeStorage(session: {
 	getSessionFile(): string | null;
-	sessionManager?: { getStorage?(): SessionStorage };
-}): SessionStorage {
+	sessionManager?: { getStorage?(): SessionStoreInput };
+}): SessionStoreInput {
 	return (session.getSessionFile() ? session.sessionManager?.getStorage?.() : undefined) ?? defaultSessionStorage();
 }
 
@@ -3912,7 +4228,7 @@ export function byteWindow(
  * newline.
  */
 export async function readSessionTextFrom(
-	storage: SessionStorage,
+	storage: SessionStorageReads,
 	filePath: string,
 	offset: number,
 	maxBytes?: number,
@@ -3942,7 +4258,7 @@ const TRANSCRIPT_WINDOW_BYTES = 8 * 1024 * 1024;
  * window larger.
  */
 export async function readSessionLinesFrom(
-	storage: SessionStorage,
+	storage: SessionStorageReads,
 	filePath: string,
 	offset: number,
 ): Promise<{ text: string; size: number }> {
@@ -3997,7 +4313,7 @@ export function artifactsTreeScope(...stems: string[]): { dirs: string[]; prefix
  * drops a `./` and folds `nested/..`, which files the child in another key's tree. On file storage, where every
  * spelling names one file, it is `path.join`, as before.
  */
-export function artifactKey(storage: SessionStorage, stem: string, name: string): string {
+export function artifactKey(storage: SessionStorageReads, stem: string, name: string): string {
 	return storage instanceof FileSessionStorage ? path.join(stem, name) : `${artifactsKeyPrefix(stem)}${name}`;
 }
 
@@ -4040,7 +4356,7 @@ export interface ArtifactsTreeKey {
  * prefix from what the storage loaded.
  */
 export function artifactsTreeKeys(
-	storage: SessionStorage,
+	storage: SessionStorageReads,
 	stem: string,
 	list: (prefix: string) => readonly string[],
 ): ArtifactsTreeKey[] {
@@ -4315,6 +4631,8 @@ function memoryFileNotFound(path: string): FsError {
 }
 
 export class MemorySessionStorage implements SessionStorage {
+	/** Process memory: no other process reaches these sessions, so a resume needs no lease. */
+	readonly leaseExemption = "private-store" as const;
 	// Each path keeps appended string chunks plus cumulative UTF-8 byte offsets.
 	// Full reads materialize the chunks into one string chunk, so repeated reads
 	// do not re-join stale history. Later appends still stay O(1) by pushing

@@ -23,6 +23,7 @@ import {
 	sessionHeaderIdInPrefix,
 	type SessionStorage,
 } from "../session/session-storage";
+import type { SessionStorageReads } from "../session/writer-lease";
 import { listSubSessionFiles, loadSubSession, type SubSession, type SubSessionFile } from "../session/sub-sessions";
 
 /** Share the first 4 KiB of I/O between header validation and the transcript tail. */
@@ -92,7 +93,7 @@ export function lastMessageTime(branch: readonly SessionEntry[]): number | undef
  */
 async function finishedTail(
 	file: SubSessionFile,
-	storage: SessionStorage,
+	storage: SessionStorageReads,
 	windowBytes = FIRST_TAIL_BYTES,
 ): Promise<TailRead> {
 	let tail: string;
@@ -222,7 +223,7 @@ export interface RestoreActivity {
  */
 export async function readRestoreTranscripts<T extends object>(
 	sessionFile: string,
-	storage: SessionStorage,
+	storage: SessionStorageReads,
 	summarize: (
 		sub: SubSession,
 		branch: readonly SessionEntry[],
@@ -296,7 +297,7 @@ export async function readRestoreTranscripts<T extends object>(
 }
 
 /** A cheap proof of a valid header; uncommon or corrupt prefixes need the full parser. */
-async function hasRestoreHeader(file: SubSessionFile, storage: SessionStorage): Promise<boolean> {
+async function hasRestoreHeader(file: SubSessionFile, storage: SessionStorageReads): Promise<boolean> {
 	try {
 		const [head] = await readStoredSlices(storage, file.file, HEADER_BYTES, 0);
 		return sessionHeaderIdInPrefix(head) !== undefined;
@@ -309,7 +310,7 @@ async function hasRestoreHeader(file: SubSessionFile, storage: SessionStorage): 
 /** Use a known init or the parent's owed record; otherwise read the transcript for its latest init. */
 export async function readRestoreSpawnCall(
 	file: SubSessionFile,
-	storage: SessionStorage,
+	storage: SessionStorageReads,
 	known: SpawnCall | null | undefined,
 	owed: readonly string[] | undefined,
 ): Promise<readonly string[] | undefined> {

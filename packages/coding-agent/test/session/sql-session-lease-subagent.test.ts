@@ -48,19 +48,16 @@ async function ownedSession(
 	db: LeaseDb,
 	lease?: { expiryMs: number; heartbeatMs: number },
 ): Promise<{ owner: SessionManager; file: string; child: string }> {
-	const owner = SessionManager.create(
-		db.dir.join("project"),
-		db.dir.join("sessions", "-project-"),
-		await db.open(lease ? { lease } : {}),
-	);
+	const store = await db.open(lease ? { lease } : {});
+	const owner = SessionManager.create(db.dir.join("project"), db.dir.join("sessions", "-project-"), store);
 	owner.appendMessage(userTurn("first writer's turn"));
 	owner.appendMessage(createAssistantMessage("first writer's reply"));
 	await owner.flush();
 	const file = owner.getSessionFile();
 	if (!file) throw new Error("the session has no file");
 	const child = path.join(stemOf(file), "Worker.jsonl");
-	await owner.getStorage().writeText(child, subagentHeader());
-	await owner.getStorage().drain();
+	await store.writeText(child, subagentHeader());
+	await store.drain();
 	return { owner, file, child };
 }
 

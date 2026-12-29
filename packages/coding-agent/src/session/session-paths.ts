@@ -20,8 +20,8 @@ import {
 	isSessionStoreWriteRefusal,
 	isSpendSidecarName,
 	moveSpendSidecar,
-	type SessionStorage,
 } from "./session-storage";
+import type { SessionStorageReads } from "./writer-lease";
 
 const migratedSessionRoots = new Set<string>();
 
@@ -257,7 +257,7 @@ export function sessionDirForCwd(cwd: string, sessionsRoot: string = getSessions
 export async function worktreeSessionDirs(
 	cwd: string,
 	sessionDir: string,
-	storage: SessionStorage = defaultSessionStorage(),
+	storage: SessionStorageReads = defaultSessionStorage(),
 ): Promise<string[]> {
 	const sessionsRoot = resolveManagedSessionRoot(sessionDir, cwd);
 	if (!sessionsRoot) return [];
@@ -294,7 +294,7 @@ function managedWorktreeSessionDirs(
 	primaryRoot: string,
 	prefix: string,
 	sessionsRoot: string,
-	storage: SessionStorage,
+	storage: SessionStorageReads,
 ): string[] {
 	// Encode against the canonical base: a live worktree's directory was named
 	// from its realpath, and the probe path does not exist to be resolved.
@@ -326,7 +326,7 @@ function managedWorktreeSessionDirs(
  */
 export function computeDefaultSessionDir(
 	cwd: string,
-	storage: SessionStorage,
+	storage: SessionStorageReads,
 	sessionsRoot: string = getSessionsDir(),
 ): string {
 	const { encodedDirName, hashedDirName, shadowedHomeDirName, shadowedHomeHashedDirName, resolvedCwd } =

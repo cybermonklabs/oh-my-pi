@@ -332,3 +332,23 @@ describe("SessionManager close() drops empty metadata-only sessions", () => {
 		expect(await fileExists(sessionFile)).toBe(false);
 	});
 });
+
+describe("SessionManager close() ends the started mark", () => {
+	it("tells startedSessionFile() and its observers that the file is no longer one this process started empty", async () => {
+		using tempDir = TempDir.createSync("@pi-session-close-started-mark-");
+		const session = SessionManager.create(tempDir.path(), tempDir.path());
+		session.appendModelChange("hai-proxy/anthropic--claude-4.6-opus");
+		// A control: a session created empty in this process carries the mark until something ends it.
+		const before = session.startedSessionFile();
+		let lost = 0;
+		const stop = session.onStartedSessionFileLost(() => {
+			lost++;
+		});
+		try {
+			await session.close();
+		} finally {
+			stop();
+		}
+		expect({ before, after: session.startedSessionFile(), lost }).toEqual({ before: true, after: false, lost: 1 });
+	});
+});

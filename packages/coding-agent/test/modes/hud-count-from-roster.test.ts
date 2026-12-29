@@ -17,9 +17,9 @@ import { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mod
 import { type AgentRef, AgentRegistry, MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
-import { copySessionArtifacts, SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import * as sessionLoader from "@oh-my-pi/pi-coding-agent/session/session-loader";
-import { FileSessionStorage, type SessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import type { NativeNode } from "@oh-my-pi/pi-tui/native/node";
 import { AgentHubOverlayComponent } from "@oh-my-pi/pi-tui/overlays/agent-hub";
 import { SessionObserverRegistry } from "@oh-my-pi/pi-tui/overlays/session-observer-registry";
@@ -27,6 +27,8 @@ import { Composer } from "@oh-my-pi/pi-tui/prompt/composer";
 import { initTheme } from "@oh-my-pi/pi-tui/theme";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { VirtualTerminal } from "../../../tui/test/virtual-terminal";
+import { copyArtifactsUnderLease } from "../session/tree-under-lease";
+import type { SessionStorageReads } from "@oh-my-pi/pi-coding-agent/session/writer-lease";
 
 /** A live session handle whose own replies cost `cost`, as the registry and the cost sum read it. */
 function liveSession(cost: number) {
@@ -338,7 +340,7 @@ describe("the HUD agent count comes from the Agent Hub roster", () => {
 		const roots = await writeRoots(dir);
 		const copies = ["LeftIdle", "LeftAborted"];
 		for (const name of copies) await roots.storage.writeText(roots.worker(roots.left, name), header(`left-${name}`));
-		await copySessionArtifacts(roots.left, roots.current, roots.storage);
+		await copyArtifactsUnderLease(roots.storage, roots.left, roots.current);
 		const registry = AgentRegistry.global();
 		registry.register({
 			id: "LeftIdle",
@@ -378,7 +380,7 @@ describe("the HUD agent count comes from the Agent Hub roster", () => {
 		await Settings.init({ inMemory: true, cwd: dir.path() });
 		const roots = await writeRoots(dir);
 		await roots.storage.writeText(roots.worker(roots.left, id), header(`left-${id}`));
-		await copySessionArtifacts(roots.left, roots.current, roots.storage);
+		await copyArtifactsUnderLease(roots.storage, roots.left, roots.current);
 		const ref = AgentRegistry.global().register({
 			id,
 			displayName: id,
@@ -457,7 +459,7 @@ describe("the HUD agent count comes from the Agent Hub roster", () => {
 		await Settings.init({ inMemory: true, cwd: dir.path() });
 		const roots = await writeRoots(dir);
 		await roots.storage.writeText(roots.worker(roots.left, "Busy"), transcript("left-Busy"));
-		await copySessionArtifacts(roots.left, roots.current, roots.storage);
+		await copyArtifactsUnderLease(roots.storage, roots.left, roots.current);
 		const registry = AgentRegistry.global();
 		const ref = registry.register({
 			id: "Busy",
@@ -513,7 +515,7 @@ describe("the HUD agent count comes from the Agent Hub roster", () => {
 		let moved = false;
 		const spy = vi
 			.spyOn(sessionLoader, "readSessionHeaderId")
-			.mockImplementation(async (file: string, storage?: SessionStorage) => {
+			.mockImplementation(async (file: string, storage?: SessionStorageReads) => {
 				const id = await read(file, storage);
 				// The source's header is read and compared; the ref moves before the comparison reports.
 				if (!moved && path.resolve(file) === path.resolve(source)) {

@@ -9,6 +9,7 @@ import { initTheme } from "@oh-my-pi/pi-tui/theme";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import type { SessionInfo } from "@oh-my-pi/pi-coding-agent/session/session-listing";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 
 beforeAll(async () => {
 	await initTheme();
@@ -45,6 +46,8 @@ function createResumeContext(opts: { flushFails?: boolean; sourceCwd?: string; p
 			getCwd: () => state.cwd,
 			getSessionDir: () => "/tmp",
 			getSessionFile: () => opts.previousSessionFile,
+			// A store that leases, as every real manager on file storage has: the picker asks it whether to confirm.
+			getStorage: () => new FileSessionStorage(),
 			moveTo,
 		},
 		settings,

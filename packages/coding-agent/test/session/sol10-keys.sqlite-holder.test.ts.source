@@ -41,7 +41,9 @@ for(const[kind,url]of configs){
    try{expect(fork.getHeader()?.parentSession).toBe(ids[i]!);expect(fork.getSessionFile()).toBe('./fork-'+i+'.jsonl');}finally{await fork.close();}
    const b=m.createBranchedSession(m.getLeafId()!,{copyArtifacts:false});await m.flush();expect(b).not.toBe(keys[i]!);expect(await raw(keys[i]!)).toBe(saved);
    const f=await m.fork();expect(f?.newSessionFile).not.toBe(b);await m.close();await storage.drain();
-   expect(await SessionManager.renameSessionTitle(keys[i]!,'renamed-'+i)).toBe('renamed-'+i);
+   // Redis is shared with other omp processes and takes no ownership lease: a rename aimed at a path goes on only for a journal a live writer of this process holds, and this one's manager closed above, so the rename is refused and writes nothing.
+   const unrenamed=await raw(keys[i]!);const renamed=await SessionManager.renameSessionTitle(keys[i]!,'renamed-'+i);
+   if(kind==='redis'){expect(renamed).toBeNull();expect(await raw(keys[i]!)).toBe(unrenamed);}else expect(renamed).toBe('renamed-'+i);
    const r=await other.acquireSessionClaim?.(ids[i]!,keys[i]!,{writer:true,waitMs:1000});if(other.acquireSessionClaim){expect(typeof r).toBe('function');r?.();await other.drain();}
   }
   for(let i=0;i<keys.length;i++){const body=await raw(keys[i]!);expect(body).toContain(ids[i]!);expect(body).toContain('owner-'+i);expect(body).toContain('branch-'+i);for(let j=0;j<keys.length;j++)if(i!==j)expect(body).not.toContain('owner-'+j);}

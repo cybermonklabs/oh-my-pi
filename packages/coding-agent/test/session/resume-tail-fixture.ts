@@ -25,6 +25,7 @@ import {
 	type SessionStorage,
 } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { registerSessionReducer, type SessionReducer } from "@oh-my-pi/pi-coding-agent/session/session-reducers";
+import type { SessionStoreInput } from "@oh-my-pi/pi-coding-agent/session/writer-lease";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import {
 	answer,
@@ -69,7 +70,7 @@ const GATEWAY_MODELS_YML = `${gatewayModelsYml()}      - {id: claude-sonnet-4-6,
 export async function openAgentSession(
 	file: string,
 	dir: string,
-	storage: SessionStorage,
+	storage: SessionStoreInput,
 	options: Partial<CreateAgentSessionOptions> = {},
 	reply: (turn: number) => Response = answer,
 ): Promise<OpenedSession> {

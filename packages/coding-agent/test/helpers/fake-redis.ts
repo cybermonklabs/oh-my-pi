@@ -11,10 +11,12 @@
  * before surfacing a later injected write failure. Unmarked single-file writes keep legacy single-pass order.
  * A string command does not check its key's type, and expiry is not modeled, so a streamed write's staging key
  * stays until a script deletes or renames it. Each write script keeps a path's spend field (`"\0spend\0" .. path`
- * in the generation hash) as the storage's script does, last of its writes, and `OMP_READ_SPEND` reads it.
+ * in the generation hash) as the storage's script does, last of its writes, and `OMP_READ_SPEND` reads it. A write
+ * script's guard (`SessionKeyGuard`) refuses as on a server, before the script's first write.
  */
 import type { RedisSessionStorageClient } from "@oh-my-pi/pi-coding-agent/session/redis-session-storage";
 import { UNVERSIONED } from "@oh-my-pi/pi-coding-agent/session/redis-window-generation";
+import { SESSION_HEADER_READ_LIMIT, sessionHeaderIdInPrefix } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 
 export interface FakeRedisCall {
 	method: string;
@@ -302,11 +304,32 @@ export function createFakeRedis(): FakeRedis {
 	/** Whether a read script trusts the index: the mark at `key` reads `done:`. */
 	const done = (key: string | undefined): boolean => key !== undefined && (markAt(key)?.startsWith("done:") ?? false);
 
+	/**
+	 * A write script's guard (`KEY_GUARD`): its refusal, `["replaced", the id the key's header names or null, the
+	 * mark]`, which writes nothing, or `undefined` when the write goes on. `want` is "" for no guard, "=" and the id
+	 * the header must name, or "!" for none; `holds` is "", or "=" and the text the key may hold instead. The header
+	 * is read as the script reads it, from the key's first SESSION_HEADER_READ_LIMIT bytes.
+	 */
+	const keyRefusal = (fileKey: string, want: string, holds: string, index: boolean): unknown[] | undefined => {
+		if (!want) return undefined;
+		const value = strings.get(fileKey) ?? "";
+		if (holds && value === holds.slice(1)) return undefined;
+		if (value === "") return ["replaced", null, Number(index)];
+		const head = byteWindow(Buffer.from(value, "utf-8"), 0, SESSION_HEADER_READ_LIMIT - 1).toString("utf-8");
+		const id = sessionHeaderIdInPrefix(head);
+		return id !== undefined && want === `=${id}` ? undefined : ["replaced", id ?? null, Number(index)];
+	};
+
 	/** What each script does, by its marker, as the storage's script with that marker does it. */
 	const scripts: Record<string, FakeScript> = {
-		"-- OMP_WRITE_FULL": (keys, [content, path, mtimeMs, hasTitle, title, expected, token, _id, summary]) => {
+		"-- OMP_WRITE_FULL": (
+			keys,
+			[content, path, mtimeMs, hasTitle, title, expected, token, _id, summary, want, holds],
+		) => {
 			const [fileKey, metaKey, titleKey, generationKey, _idsKey, _idOrderKey, pathsKey, sizesKey] = keys;
 			const index = indexed(keys, 4);
+			const refusal = keyRefusal(fileKey, want, holds, index);
+			if (refusal) return refusal;
 			const actual = strings.has(fileKey) ? byteLength(fileKey) : -1;
 			if (expected !== "" && Number(expected) !== actual) return [0, actual, Number(index)];
 			// The script's reads of the hashes it writes, before its first write.
@@ -346,9 +369,14 @@ export function createFakeRedis(): FakeRedis {
 			runWrites([["append", () => strings.set(stagingKey, (strings.get(stagingKey) ?? "") + part)]]);
 			return byteLength(stagingKey);
 		},
-		"-- OMP_WRITE_STAGED": (keys, [path, mtimeMs, hasTitle, title, expected, size, token, _id, summary]) => {
+		"-- OMP_WRITE_STAGED": (
+			keys,
+			[path, mtimeMs, hasTitle, title, expected, size, token, _id, summary, want, holds],
+		) => {
 			const [stagingKey, fileKey, metaKey, titleKey, generationKey, _idsKey, _idOrderKey, pathsKey, sizesKey] = keys;
 			const index = indexed(keys, 5);
+			const refusal = keyRefusal(fileKey, want, holds, index);
+			if (refusal) return refusal;
 			const actual = strings.has(fileKey) ? byteLength(fileKey) : -1;
 			if (expected !== "" && Number(expected) !== actual) {
 				runWrites([["del", () => deleteKey(stagingKey)]]);
@@ -399,9 +427,11 @@ export function createFakeRedis(): FakeRedis {
 			keepSpend(generationKey, path, summary, `${token} ${mtimeMs}`, false);
 			return [1, staged, Number(index)];
 		},
-		"-- OMP_APPEND": (keys, [line, path, mtimeMs, token, _id, summary]) => {
+		"-- OMP_APPEND": (keys, [line, path, mtimeMs, token, _id, summary, want, holds]) => {
 			const [fileKey, metaKey, generationKey, titleKey, _idsKey, _idOrderKey, pathsKey, sizesKey] = keys;
 			const index = indexed(keys, 4);
+			const refusal = keyRefusal(fileKey, want, holds, index);
+			if (refusal) return refusal;
 			const kept = heldToken(metaKey, generationKey, path) ?? token;
 			const missing = !strings.has(fileKey);
 			if (index) {
@@ -427,9 +457,11 @@ export function createFakeRedis(): FakeRedis {
 			keepSpend(generationKey, path, summary, `${kept} ${mtimeMs}`, false);
 			return [byteLength(fileKey), Number(index)];
 		},
-		"-- OMP_UPDATE_TITLE": (keys, [path, mtimeMs, title, token]) => {
+		"-- OMP_UPDATE_TITLE": (keys, [path, mtimeMs, title, token, want, holds]) => {
 			const [metaKey, titleKey, generationKey, fileKey] = keys;
 			const index = indexed(keys, 4);
+			const refusal = keyRefusal(fileKey, want, holds, index);
+			if (refusal) return refusal;
 			if (!strings.has(fileKey)) return [0, Number(index)];
 			const kept = heldToken(metaKey, generationKey, path) ?? token;
 			// The script's read of the title hash, before its first write.
@@ -569,9 +601,11 @@ export function createFakeRedis(): FakeRedis {
 			}
 			return 1;
 		},
-		"-- OMP_MOVE": (keys, [src, dst, mtimeMs, noReplace, token]) => {
+		"-- OMP_MOVE": (keys, [src, dst, mtimeMs, noReplace, token, want, holds]) => {
 			const [srcKey, dstKey, metaKey, titleKey, generationKey, _idsKey, _idOrderKey, pathsKey, sizesKey] = keys;
 			const index = indexed(keys, 5);
+			const refusal = keyRefusal(srcKey, want, holds, index);
+			if (refusal) return refusal;
 			if (noReplace === "1" && strings.has(dstKey)) return [0, Number(index)];
 			// The script's reads of the hashes it writes, before its first write; the first, the title read, fails the
 			// script there, as the test set.
@@ -688,10 +722,12 @@ export function createFakeRedis(): FakeRedis {
 			}
 			return rows;
 		},
-		"-- OMP_REMOVE": (keys, [prefix, low, high, declaredCount, ...given]) => {
+		"-- OMP_REMOVE": (keys, [prefix, low, high, declaredCount, want, holds, guarded, ...given]) => {
 			const [metaKey, titleKey, generationKey, _idsKey, _idOrderKey, pathsKey, sizesKey, markKey] = keys;
 			const wide = keys.length === Number(declaredCount) + 8;
 			const index = wide && markAt(markKey) !== undefined;
+			const refusal = keyRefusal(prefix + guarded, want, holds, index);
+			if (refusal) return refusal;
 			const seen = new Set(given);
 			const paths = [...seen];
 			if (low !== "" && wide && done(markKey)) {
