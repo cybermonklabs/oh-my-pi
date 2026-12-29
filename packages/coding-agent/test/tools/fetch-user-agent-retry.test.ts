@@ -25,9 +25,12 @@ const ARTICLE = `<html><head><title>Filing</title></head><body><main><h1>Quarter
 
 describe("read URL refused for one user agent", () => {
 	const servers: Bun.Server<undefined>[] = [];
+	const listeners: Bun.TCPSocketListener<{ request: string }>[] = [];
 	afterEach(() => {
 		for (const server of servers) server.stop(true);
 		servers.length = 0;
+		for (const listener of listeners) listener.stop(true);
+		listeners.length = 0;
 	});
 
 	function serveRefusingCurl(refusal: () => Response): Bun.Server<undefined> {
@@ -251,9 +254,9 @@ describe("read URL refused for one user agent", () => {
 			headers: { "retry-after": "60", "x-ratelimit-remaining": "5" },
 		},
 		{ answer: "a refusal with quota left", status: 403, headers: { "x-ratelimit-remaining": "57" } },
-		{ answer: "a counter padded with spaces", status: 403, headers: { "x-ratelimit-remaining": " 0 " } },
+		{ answer: "a counter that is no number", status: 403, headers: { "x-ratelimit-remaining": "unknown" } },
 		{ answer: "an unavailable API with a counter", status: 503, headers: { "x-ratelimit-remaining": "12" } },
-	])("returns $answer ($status) without asking under another user agent", async ({ status, headers }) => {
+	])("returns $answer ($status) after one request", async ({ status, headers }) => {
 		const { server, agents } = serveEveryAgent(apiRefusal(status, headers));
 
 		const result = await loadPage(`http://127.0.0.1:${server.port}/repos/owner/repo`);
@@ -293,6 +296,173 @@ describe("read URL refused for one user agent", () => {
 		expect(result.blockedBy).toBe("Cloudflare");
 		expect(agents).toHaveLength(2);
 		expect(agents[1]).toContain("TextBot");
+	});
+
+	it("returns the wall a refusal with an empty counter names in its body after one request", async () => {
+		const agents: (string | null)[] = [];
+		const server = Bun.serve({
+			port: 0,
+			fetch: request => {
+				const agent = request.headers.get("user-agent");
+				agents.push(agent);
+				return agent?.startsWith("curl/")
+					? new Response("<html><script>window._cf_chl_opt={}</script></html>", {
+							status: 403,
+							headers: { "content-type": "text/html", "x-ratelimit-remaining": "" },
+						})
+					: new Response(ARTICLE, { headers: { "content-type": "text/html" } });
+			},
+		});
+		servers.push(server);
+
+		const result = await loadPage(`http://127.0.0.1:${server.port}/repos/owner/repo`);
+
+		expect(result.ok).toBe(false);
+		expect(result.status).toBe(403);
+		expect(result.blockedBy).toBe("Cloudflare");
+		expect(agents).toEqual(["curl/8.0"]);
+	});
+
+	it("returns curl's wall when the next agent's rate-limited refusal has no body", async () => {
+		const agents: (string | null)[] = [];
+		const server = Bun.serve({
+			port: 0,
+			fetch: request => {
+				const agent = request.headers.get("user-agent");
+				agents.push(agent);
+				if (agent?.startsWith("curl/")) return cloudflareChallenge();
+				if (agent?.includes("TextBot")) return apiRefusal(403, { "x-ratelimit-remaining": "0" })();
+				return new Response(ARTICLE, { headers: { "content-type": "text/html" } });
+			},
+		});
+		servers.push(server);
+
+		// A HEAD answer has no body.
+		const result = await loadPage(`http://127.0.0.1:${server.port}/repos/owner/repo`, { method: "HEAD" });
+
+		expect(result.ok).toBe(false);
+		expect(result.blockedBy).toBe("Cloudflare");
+		expect(agents).toHaveLength(2);
+	});
+
+	/**
+	 * Serves raw HTTP/1.1, for what a `Response` cannot send: LinkedIn's status 999, or a body that
+	 * breaks off after its headers arrived. Records the user agent of each request.
+	 */
+	function serveRaw(answer: (agent: string) => { head: string; body: string; breaksOff?: boolean }) {
+		const agents: string[] = [];
+		const listener = Bun.listen<{ request: string }>({
+			hostname: "127.0.0.1",
+			port: 0,
+			socket: {
+				open(socket) {
+					socket.data = { request: "" };
+				},
+				data(socket, chunk) {
+					socket.data.request += chunk.toString("latin1");
+					if (!socket.data.request.includes("\r\n\r\n")) return;
+					const agent = /^user-agent:\s*(.*)$/im.exec(socket.data.request)?.[1]?.trim() ?? "";
+					agents.push(agent);
+					const { head, body, breaksOff } = answer(agent);
+					// A body that breaks off promises more bytes than it sends before the socket closes.
+					const length = breaksOff ? body.length + 1024 : body.length;
+					socket.end(`${head}\r\nContent-Length: ${length}\r\nConnection: close\r\n\r\n${body}`);
+				},
+			},
+		});
+		listeners.push(listener);
+		return { url: `http://127.0.0.1:${listener.port}/repos/owner/repo`, agents };
+	}
+
+	const rawArticle = { head: "HTTP/1.1 200 OK\r\nContent-Type: text/html", body: ARTICLE };
+	const rawRateLimited = (status: string) => ({
+		head: `HTTP/1.1 ${status}\r\nContent-Type: application/json\r\nX-RateLimit-Remaining: 0`,
+		body: '{"message":"API rate limit exceeded"}',
+	});
+
+	it("returns LinkedIn's 999 with a counter after one request", async () => {
+		const { url, agents } = serveRaw(agent =>
+			agent.startsWith("curl/") ? rawRateLimited("999 Request denied") : rawArticle,
+		);
+
+		const result = await loadPage(url);
+
+		expect(result.ok).toBe(false);
+		expect(result.status).toBe(999);
+		expect(agents).toEqual(["curl/8.0"]);
+	});
+
+	it.each([
+		{ outcome: "its HTTP 403", wallFirst: false, status: 403, blockedBy: undefined, requests: 1 },
+		{ outcome: "curl's wall before it", wallFirst: true, status: 403, blockedBy: "Cloudflare", requests: 2 },
+	])(
+		"reports $outcome when a rate-limited refusal's body breaks off, asking no other user agent",
+		async ({ wallFirst, status, blockedBy, requests }) => {
+			const { url, agents } = serveRaw(agent => {
+				if (wallFirst && agent.startsWith("curl/")) {
+					return {
+						head: "HTTP/1.1 403 Forbidden\r\nContent-Type: text/html\r\ncf-mitigated: challenge",
+						body: "<html><head><title>Just a moment...</title></head></html>",
+					};
+				}
+				if (agents.length === (wallFirst ? 2 : 1)) return { ...rawRateLimited("403 Forbidden"), breaksOff: true };
+				return rawArticle;
+			});
+
+			const result = await loadPage(url);
+
+			expect(result.ok).toBe(false);
+			expect(result.status).toBe(status);
+			expect(result.blockedBy).toBe(blockedBy);
+			expect(agents).toHaveLength(requests);
+		},
+	);
+
+	it.each<{ agent: string; headers: Record<string, string>; agentsBefore: number }>([
+		{ agent: "a caller's own User-Agent", headers: { "User-Agent": "omp/test" }, agentsBefore: 0 },
+		{ agent: "the last user agent", headers: {}, agentsBefore: 2 },
+	])("waits out a 429 once under $agent, which no other user agent follows", async ({ headers, agentsBefore }) => {
+		const agents: (string | null)[] = [];
+		const server = Bun.serve({
+			port: 0,
+			fetch: request => {
+				agents.push(request.headers.get("user-agent"));
+				return agents.length <= agentsBefore + 1
+					? new Response("Too Many Requests", { status: 429, headers: { "retry-after": "0" } })
+					: new Response("recovered", { headers: { "content-type": "text/plain" } });
+			},
+		});
+		servers.push(server);
+
+		const result = await loadPage(`http://127.0.0.1:${server.port}/api`, { headers });
+
+		expect(result.ok).toBe(true);
+		expect(result.content).toBe("recovered");
+		expect(agents).toHaveLength(agentsBefore + 2);
+		expect(agents.at(-1)).toBe(agents.at(-2));
+	});
+
+	it("still reads the page from the next user agent after a 200 challenge that carries a counter", async () => {
+		const agents: (string | null)[] = [];
+		const server = Bun.serve({
+			port: 0,
+			fetch: request => {
+				const agent = request.headers.get("user-agent");
+				agents.push(agent);
+				return agent?.startsWith("curl/")
+					? new Response('<html><body><input name="js_challenge"/></body></html>', {
+							headers: { "content-type": "text/html", "x-ratelimit-remaining": "0" },
+						})
+					: new Response(ARTICLE, { headers: { "content-type": "text/html" } });
+			},
+		});
+		servers.push(server);
+
+		const result = await loadPage(`http://127.0.0.1:${server.port}/filing.htm`);
+
+		expect(result.ok).toBe(true);
+		expect(result.content).toContain("Revenue grew in the quarter");
+		expect(agents).toHaveLength(2);
 	});
 
 	it.each([

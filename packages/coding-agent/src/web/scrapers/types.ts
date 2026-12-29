@@ -49,9 +49,9 @@ const USER_AGENTS = [
 /**
  * Statuses sites answer a user agent they refuse with (999 is LinkedIn's), whatever the body
  * says: a bare nginx "403 Forbidden" page, SEC's "Undeclared Automated Tool" page or a 429
- * keyed on the agent all serve the page to the next user agent. A refusal that carries a
- * rate-limit counter (`X-RateLimit-Remaining`) is final: the site counts the client, not its
- * user agent, so another agent gets the same answer and spends the same quota.
+ * keyed on the agent all serve the page to the next user agent. On these statuses an
+ * `X-RateLimit-Remaining` header, whatever its value, ends the rotation: the fetcher asks under
+ * no other user agent, so a refusal from an API that counts requests costs one request.
  */
 const BLOCKED_STATUSES = new Set([403, 429, 503, 999]);
 
@@ -175,6 +175,8 @@ export async function loadPage(url: string, options: LoadPageOptions = {}): Prom
 
 		const userAgent = USER_AGENTS[attempt];
 		const requestSignal = ptree.combineSignals(signal, timeout * 1000);
+		// A rate-limited refusal stays the answer when its body fails to arrive.
+		let rateLimitedRefusal: LoadPageResult | undefined;
 
 		try {
 			const requestHeaders = new Headers({
@@ -202,8 +204,8 @@ export async function loadPage(url: string, options: LoadPageOptions = {}): Prom
 			const finalUrl = response.url;
 
 			const lastAgent = !rotates || attempt === USER_AGENTS.length - 1;
-			const finalAnswer =
-				lastAgent || (BLOCKED_STATUSES.has(response.status) && response.headers.has("x-ratelimit-remaining"));
+			const rateLimited = BLOCKED_STATUSES.has(response.status) && response.headers.has("x-ratelimit-remaining");
+			const finalAnswer = lastAgent || rateLimited;
 			if (!finalAnswer && BLOCKED_STATUSES.has(response.status)) {
 				void response.body?.cancel().catch(() => {});
 				// A refusal whose header names its wall is kept in case later agents fare no better; its
@@ -243,6 +245,9 @@ export async function loadPage(url: string, options: LoadPageOptions = {}): Prom
 				return { content: "", contentType, finalUrl, ok: true, status: response.status, bodySkipped: true };
 			}
 
+			if (rateLimited) {
+				rateLimitedRefusal = { content: "", contentType, finalUrl, ok: false, status: response.status };
+			}
 			const responseBody = await readBodyCapped(response, maxBytes);
 			if (!responseBody) {
 				// Once a wall is known, an error under another agent only means trying the next one.
@@ -284,6 +289,7 @@ export async function loadPage(url: string, options: LoadPageOptions = {}): Prom
 				throw new ToolAbortError();
 			}
 			lastError = error instanceof Error ? error.message : String(error);
+			if (rateLimitedRefusal) return lastBlockedResponse ?? { ...rateLimitedRefusal, error: lastError };
 			if (attempt === USER_AGENTS.length - 1) {
 				return lastBlockedResponse ?? { content: "", contentType: "", finalUrl: url, ok: false, error: lastError };
 			}
