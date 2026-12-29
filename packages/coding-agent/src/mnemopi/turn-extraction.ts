@@ -26,6 +26,7 @@ import {
 	StaleRequestError,
 } from "../session/session-request-census";
 import type { SessionManager } from "../session/session-manager";
+import { carriedRecall, recallRequestOf } from "./recall-request";
 
 /** What a retained turn's extraction reads of its session: the committed branch, and the request builder. */
 export interface RetainedTurnSession {
@@ -100,14 +101,26 @@ function noteRefusal(turn: RetainedTurn, error: unknown): void {
  * remote embedding of the turn's text. So a request over the turn's text that a transition made stale is refused with nothing sent, and so is
  * one of a turn the session gave no ticket. Mnemopi then goes on as after any failed remote call; it built the
  * request, so it is not built again. The backend's completion sends with the ticket itself, and a new one after a
- * stale refusal, so it waits on `base` alone ({@link withoutTurnTicket}).
+ * stale refusal, so it waits on `base` alone ({@link withoutTurnTicket}). A recall's query embedding meets the
+ * recall's `mnemopi-recall` ticket here the same way (`recall-request.ts`); its caller builds it again.
  */
 export function retainedTurnHold(base: DispatchHold, gates?: SendGates, lifetime?: AbortSignal): DispatchHold {
 	const byRequest = new WeakMap<SessionSend, DispatchHold>();
 	// `lifetime` ends the wait, as it ends `base`'s: a memory that closes fails its held requests with nothing sent.
 	const others = gates ? sendHold(noConversation("mnemopi-memory"), lifetime, base, gates) : base;
+	/** `request`'s ticket, checked after `base` as the last step before a send leaves, under the session's gates. */
+	const ticketed = (request: SessionSend): DispatchHold => {
+		let hold = byRequest.get(request);
+		if (!hold) {
+			hold = sendHold(request.ticket, lifetime, base, gates);
+			byRequest.set(request, hold);
+		}
+		return hold;
+	};
 	/** The hold of the request running now, and the retained turn it belongs to, if any. */
 	const current = (): { hold: DispatchHold; turn?: RetainedTurn } => {
+		const recall = carriedRecall();
+		if (recall) return { hold: ticketed(recallRequestOf(recall)) };
 		const turn = carried.getStore();
 		if (!turn) return { hold: others };
 		const { request } = turn;
@@ -118,12 +131,7 @@ export function retainedTurnHold(base: DispatchHold, gates?: SendGates, lifetime
 			noteRefusal(turn, error);
 			throw error;
 		}
-		let hold = byRequest.get(request);
-		if (!hold) {
-			hold = sendHold(request.ticket, undefined, base);
-			byRequest.set(request, hold);
-		}
-		return { hold, turn };
+		return { hold: ticketed(request), turn };
 	};
 	const hold: DispatchHold = () => {
 		const { hold: inner, turn } = current();

@@ -13700,6 +13700,15 @@ export class SessionManager {
 	}
 
 	/**
+	 * Whether this manager holds the entry `id`, read without the fence: every entry of the session once the history is
+	 * loaded; of a session read from its newest compaction on, the entries the open read and those this process appended.
+	 * An entry it holds is on the active branch exactly when `getLoadedBranch()` holds it.
+	 */
+	holdsEntry(id: string): boolean {
+		return this.#index.has(id);
+	}
+
+	/**
 	 * Build the session context (LLM messages), or — with `{ transcript: true }` —
 	 * the full-history display transcript, from the current leaf path. Of a
 	 * session read from its newest compaction on, a build that needs history

@@ -160,6 +160,12 @@ export const SESSION_REQUEST_PATHS = {
 		refused:
 			"the turn's entries still on the committed branch are sent once under a new ticket; with no user message left, or on a second refusal, the extraction is dropped with a log line. A request Mnemopi sends over the turn's text itself (`llmMode: remote`, a remote embedding) is refused at its send with a log line, and Mnemopi goes on as after any failed remote call",
 	},
+	"mnemopi-recall": {
+		source: "journal",
+		sends: "the query embedding of a Mnemopi recall: a prompt's latest turns on the committed branch, the turn a run starts on, or the messages a compaction summarizes",
+		refused:
+			"the recall's results are dropped and its query is built once more from the committed branch under a new ticket; a second refusal drops the recall with a log line (a compaction's recall is dropped at the first, as the compaction's own request is refused). A recall the session gave no ticket sends nothing remote",
+	},
 	"annotate-summary": {
 		source: "side",
 		sends: "`/annotate`'s summary of a session message the user picked",
