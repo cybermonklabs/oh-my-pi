@@ -89,6 +89,7 @@ The fork's earlier release notes are archived in [packages/coding-agent/CHANGELO
 
 ### Fixed
 
+- Going back to an older message that holds an image no longer ends the terminal with "Attempting to define property on object that is not extensible".
 - The terminal no longer ends with "Attempting to define property on object that is not extensible" when it shows a finished bash command from an older part of the session.
 - With `secrets.maskSessionStore` on, a value that only a project's own `secrets.yml` names stays masked in the stored session when the session leaves that project. Before, `/move`, `/wt` into a new worktree without the file, a branch made after the directory changed, and the late output of a command wrote the session again by the mask of the present project alone, and the value stood in the session store in plain text. A session moved by an earlier version can still hold such a value: change the secret.
 - Going back to a session from a subagent's view shows that session's own state: the turning sign and `time_spent` stop when its run ended while the subagent was in view, and for a run still going they count from that run's start. ([#22188](https://github.com/can1357/oh-my-pi/pull/22188) by [@asuffield](https://github.com/asuffield))

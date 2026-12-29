@@ -22,6 +22,12 @@ import { formatAtomChip } from "../../../src/atoms";
 import { composerShapePreviewRows } from "../../../src/ui/styles/overlays/composer-shape-preview";
 import { typeKeys, withKeybindings } from "../../helpers/tcodingagen30-composer";
 import { fixtureProvider, sendPaste, settle } from "./harness";
+import { BlobStore } from "@oh-my-pi/pi-coding-agent/session/blob-store";
+import { convertToColdEntry } from "@oh-my-pi/pi-coding-agent/session/cold-entries";
+import { ColdEntryStore } from "@oh-my-pi/pi-coding-agent/session/cold-entry-store";
+import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
+import { TempDir } from "@oh-my-pi/pi-utils";
+import { type DraftImage, draftImageBlob } from "../../../src/ui/composer/attachments";
 
 /** A painted composer (rows-based keys such as history see a layout) whose submissions land in `sent`. */
 function make(options: ComposerOptions = {}) {
@@ -658,5 +664,46 @@ describe("push-to-talk mic glyph", () => {
 		expect(cursor()).toBeUndefined();
 		composer.setCaretGlyph(undefined);
 		expect(cursor()).toBeDefined();
+	});
+});
+
+// Failure mode: going back to an older user message brings that message's stored image part into
+// the draft. A stored entry comes back deep-frozen (`session/cold-entries.ts`), so a blob id kept
+// on the part itself threw "Attempting to define property on object that is not extensible" and
+// ended the terminal.
+describe("an image that came back from a stored entry", () => {
+	test("shows its chip in the draft", () => {
+		const data = Buffer.from("not a real picture, but real bytes").toString("base64");
+		using dir = TempDir.createSync("@omp-composer-cold-image-");
+		const store = ColdEntryStore.open(new BlobStore(dir.join("blobs")));
+		try {
+			const entry = {
+				type: "message",
+				id: "u1",
+				parentId: null,
+				timestamp: new Date().toISOString(),
+				message: {
+					role: "user",
+					content: [
+						{ type: "text", text: "look at this" },
+						{ type: "image", data, mimeType: "image/png" },
+					],
+				},
+			} as unknown as SessionEntry;
+			expect(convertToColdEntry(entry, () => store)).toBe(true);
+
+			const content = (entry as { message: { content: { type: string }[] } }).message.content;
+			const image = content.find(part => part.type === "image");
+			if (!image) throw new Error("Expected the stored image part to come back");
+			// What the repair is about: the part the draft is handed refuses every write.
+			expect(Object.isFrozen(image)).toBe(true);
+
+			const { composer } = make();
+			composer.setRichText(["look at this ", { type: "image", n: 1 }], [image as DraftImage]);
+			expect(rows(composer).join("\n")).toContain(IMAGE_LABEL);
+			expect(draftImageBlob(image as DraftImage)).toBeDefined();
+		} finally {
+			store.close();
+		}
 	});
 });
