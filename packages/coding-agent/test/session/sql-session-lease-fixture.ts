@@ -99,6 +99,9 @@ export function liveLeaseClients(): number {
 }
 
 function leaseClient(dsn: string): SqlClient {
+	// Bun's SQL given no DSN, or a blank one, connects to its own default PostgreSQL server, so a case that forgot to
+	// skip without its server's URL would fail with a PostgreSQL error that names neither the URL nor the missing server.
+	if (!dsn?.trim()) throw new Error("no database URL: a case that needs a server must skip when its URL variable is unset");
 	const client = new SQL(dsn);
 	liveClients.add(client);
 	return client;
