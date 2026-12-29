@@ -606,3 +606,61 @@ it.each([
 		await end();
 	}
 }, 30_000);
+
+// A job id is free again once its row is gone, and a later job takes it. The asking entry that authorizes a read
+// belongs to the registration whose result it is: the branch that still holds the older job's ask reads the older
+// result, and the branch that holds only the later job's ask does not, on a worker's manager as on a local one.
+it.each([
+	{ kind: "local", branch: "older" },
+	{ kind: "local", branch: "later" },
+	{ kind: "remote", branch: "older" },
+	{ kind: "remote", branch: "later" },
+] as const)("a reused job id moves no read authorization ($kind, branch holds the $branch ask)", async ({ kind, branch }) => {
+	const { manager, end } = await jobManager(kind);
+	const ownerId = "ReusedIdOwner";
+	const olderAsk = "ask-of-the-older-job";
+	const laterAsk = "ask-of-the-later-job";
+	const payload = "WAKE-R20-OLDER-REUSED-RESULT";
+	const registry = AgentRegistry.global();
+	const { live } = rows.session({ model: rows.sol, answer: () => ({ content: ["ok"] }) });
+	const holds = branch === "older" ? olderAsk : laterAsk;
+	vi.spyOn(live, "holdsEntry").mockImplementation(entry => entry === holds);
+	registry.register({ id: ownerId, kind: "main", displayName: ownerId, status: "idle", session: live });
+	// The owner admits nothing, so its mailbox keeps the older report and that report holds the older result.
+	vi.spyOn(live, "deliverIrcMessage").mockRejectedValue(new Error("the owner admits nothing"));
+	const kept = Promise.withResolvers<void>();
+	const bus = IrcBus.global();
+	const send = bus.send.bind(bus);
+	vi.spyOn(bus, "send").mockImplementation(async (...args) => {
+		const receipt = await send(...args);
+		if (args[0].body.includes(payload) && receipt.kept) kept.resolve();
+		return receipt;
+	});
+	try {
+		const olderId = manager.publishCompleted("task", "older result", { text: payload }, {
+			id: "reused-row", ownerId, agentId: "OlderChild", ownerInstanceId: live.instanceId,
+			ownerConversation: { instanceId: live.instanceId, entryId: olderAsk },
+		});
+		const olderJob = manager.getJob(olderId)!;
+		const olderRef = { id: olderId, registration: olderJob.registration };
+		await withTimeout(kept.promise, 5_000, "the older report never entered the mailbox");
+		// The older row goes while its report still holds its result, which frees the id for a later job.
+		expect(manager.evictCompletedJobs({ ownerId })).toBe(1);
+		expect(manager.getJob(olderId)).toBeUndefined();
+		const laterId = manager.publishCompleted("task", "later result", { text: "WAKE-R20-LATER-RESULT" }, {
+			id: olderId, ownerId, agentId: "LaterChild", ownerInstanceId: live.instanceId,
+			ownerConversation: { instanceId: live.instanceId, entryId: laterAsk },
+		});
+		expect(laterId).toBe(olderId);
+		expect(manager.getJob(laterId)?.registration).not.toBe(olderRef.registration);
+		const viewer = { instanceId: live.instanceId, holdsEntry: live.holdsEntry.bind(live) };
+		const open = manager.resultIsOpenTo(olderRef, viewer);
+		const seen = manager.inspectResult(olderRef, viewer);
+		console.log(`reused id on the ${kind} manager, branch holds the ${branch} ask, can read ${open}`);
+		expect({ open, result: seen.visible ? seen.payload.text : seen.reason }).toEqual(
+			branch === "older" ? { open: true, result: payload } : { open: false, result: "left" },
+		);
+	} finally {
+		await end();
+	}
+}, 30_000);
