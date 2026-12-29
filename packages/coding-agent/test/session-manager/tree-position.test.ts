@@ -286,6 +286,67 @@ describe("SessionEntryIndex.treePosition", () => {
 		expect(index.treePosition()).toEqual(expected);
 	});
 
+	// If this regresses, one message walks a whole line of the session: after days of work without a user message, the
+	// next one takes 0.1 to 0.5 s at 330,000 entries, and each return to an old entry takes it again.
+	it.each([
+		{ step: "a user message after replies only", siblings: false, under: "end", role: "user" },
+		{
+			step: "a user message on a line whose replies each have a sibling",
+			siblings: true,
+			under: "end",
+			role: "user",
+		},
+		{ step: "a reply under the line's first reply", siblings: false, under: "start", role: "assistant" },
+		{ step: "a user message under the line's first reply", siblings: false, under: "start", role: "user" },
+	] as const)(
+		"visits no more entries to index $step on a long line than on a short one",
+		({ siblings, under, role }) => {
+			/** Entries visited by the first such append, and by a second one after the leaf went back to the line's end. */
+			const visits = (length: number): number[] => {
+				const visited = new Set<string>();
+				let counting = false;
+				const index = new SessionEntryIndex();
+				const insert = (id: string, parentId: string | null, from: "user" | "assistant"): void => {
+					const entry: SessionEntry = {
+						type: "message",
+						id,
+						parentId,
+						timestamp: new Date(0).toISOString(),
+						message: from === "user" ? userMsg(id) : assistantMsg(id),
+					};
+					index.insert(
+						new Proxy(entry, {
+							get(target, key, receiver) {
+								if (counting) visited.add(target.id);
+								return Reflect.get(target, key, receiver);
+							},
+						}),
+					);
+				};
+				insert("prompt", null, "user");
+				for (let at = 0; at < length; at++) {
+					const parent = at === 0 ? "prompt" : `reply-${at - 1}`;
+					insert(`reply-${at}`, parent, "assistant");
+					if (siblings) insert(`aside-${at}`, parent, "assistant");
+				}
+				const end = `reply-${length - 1}`;
+				return ["first", "second"].map(id => {
+					index.setLeaf(end);
+					index.treePosition();
+					visited.clear();
+					counting = true;
+					insert(id, under === "end" ? end : "reply-0", role);
+					counting = false;
+					return visited.size;
+				});
+			};
+
+			const short = visits(20);
+			expect(visits(2_000)).toEqual(short);
+			expect(Math.max(...short)).toBeLessThanOrEqual(5);
+		},
+	);
+
 	it("reads the tree position after an off-branch user message without scanning back to the fork", () => {
 		const session = SessionManager.inMemory();
 		session.appendMessage(userMsg("prompt 1"));

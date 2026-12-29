@@ -972,10 +972,36 @@ function branchFactsOf(
 	};
 }
 
-/** Whether `entry` itself, not another entry of its id, lies on `memo`'s branch. */
-function onBranch(memo: BranchMemo, entry: SessionEntry): boolean {
-	const at = memo.positions.get(entry.id);
-	return at !== undefined && memo.branch[at] === entry;
+/**
+ * A line of the session tree: an entry that is not its parent's first child (or whose parent was not indexed before it),
+ * its first child, that one's first child, and so on.
+ */
+interface TreeLine {
+	/** The parent of the line's first entry. */
+	readonly parentId: string | null;
+	/** Position on the line of the deepest entry whose subtree holds a user turn, -1 for none. */
+	userTurn: number;
+}
+
+/** Where an entry sits: its position on its line. A parent's first child also holds its siblings. */
+interface TreePlace {
+	readonly entry: SessionEntry;
+	readonly line: TreeLine;
+	readonly at: number;
+	siblings?: TreePlace[];
+}
+
+/**
+ * Whether a user turn ({@link isUserRequestEntry}) lies in the subtree of the entry at `place`, itself included. Recovery
+ * paths that drop a failed reply branch the session too, but leave no user turn behind, so they never read as forks.
+ */
+function holdsUserTurn(place: TreePlace): boolean {
+	return place.line.userTurn >= place.at;
+}
+
+/** The children of one parent, from its first child's place. */
+function siblingPlaces(first: TreePlace): TreePlace[] {
+	return first.siblings ? [first, ...first.siblings] : [first];
 }
 
 /** One instance of each registered {@link SessionEntryIndexKind}, by kind ({@link SessionManager.entryIndex}). */
@@ -1016,7 +1042,8 @@ function targetsNoting(targets: EntryPatchTargets, looked: Set<SessionEntry>): E
  */
 export class SessionEntryIndex {
 	#entriesById = new Map<string, SessionEntry>();
-	#children = new Map<string | null, SessionEntry[]>();
+	/** The place of each parent's first child, which holds the places of the others. */
+	#children = new Map<string | null, TreePlace>();
 	#labels = new Map<string, string>();
 	#leaf: string | null = null;
 	#fence: PathFence | undefined;
@@ -1033,20 +1060,12 @@ export class SessionEntryIndex {
 	// fresh array (the old one is never mutated).
 	#generation = 0;
 	#branchCache: BranchMemo | undefined;
-	/**
-	 * Ids of entries that have a sibling and whose own subtree contains a user turn ({@link isUserRequestEntry}). Fork
-	 * readers need only these marks. When an only child gains a sibling, {@link #holdsUserTurn} finds its state from
-	 * the subtree. Recovery paths that drop a failed reply branch the session too, but leave no user turn behind, so
-	 * they never read as forks.
-	 */
-	#withUserTurn = new Set<string>();
 	#treePositionMemo: { generation: number; position: SessionTreePosition | undefined } | undefined;
 
 	/** Empty the index, its fence too. */
 	clear(): void {
 		this.#entriesById.clear();
 		this.#children.clear();
-		this.#withUserTurn.clear();
 		this.#labels.clear();
 		this.#leaf = null;
 		this.#usage = emptyUsageStatistics();
@@ -1137,22 +1156,22 @@ export class SessionEntryIndex {
 			this.#branchCache = undefined;
 		}
 
-		const bucket = this.#children.get(entry.parentId);
-		if (bucket) {
-			bucket.push(entry);
-			// The only child until now gains a sibling: from here on a fork may count it.
-			if (bucket.length === 2 && this.#holdsUserTurn(bucket[0]!)) this.#withUserTurn.add(bucket[0]!.id);
-		} else this.#children.set(entry.parentId, [entry]);
+		const place = this.#place(entry);
 		// A child indexed before its parent (an out-of-order journal) can already hold a user turn.
-		const marksUserTurn = this.#holdsUserTurn(entry);
+		const below = this.#children.get(entry.id);
 		const memo = this.#branchCache;
-		const joins = marksUserTurn ? this.#markUserTurn(entry, extended ? undefined : memo) : undefined;
-		// An extended branch can gain a fork only at the appended entry. A user turn that lands off the branch can make
-		// one entry already on it a fork: the branch's child of the parent the newly marked entries join it at.
-		if (extended && memo?.fork !== undefined && this.#forkBranches(entry)) memo.fork = memo.branch.length - 1;
-		else if (joins !== undefined && memo?.fork !== undefined && joins > memo.fork) {
-			if (this.#forkBranches(memo.branch[joins]!)) memo.fork = joins;
+		if (isUserRequestEntry(entry) || (below && siblingPlaces(below).some(holdsUserTurn))) {
+			this.#noteUserTurn(place);
+			// A user turn that lands off the branch can make one entry already on it a fork: the branch's child of the
+			// parent the two part at.
+			if (!extended && memo?.fork !== undefined) {
+				const parted = this.#partsAt(memo, place);
+				if (parted !== undefined && parted > memo.fork && this.#forkBranches(memo.branch[parted]!))
+					memo.fork = parted;
+			}
 		}
+		// An extended branch can gain a fork only at the appended entry.
+		if (extended && memo?.fork !== undefined && this.#forkBranches(entry)) memo.fork = memo.branch.length - 1;
 
 		if (entry.type === "label") {
 			if (entry.label) this.#labels.set(entry.targetId, entry.label);
@@ -1202,58 +1221,69 @@ export class SessionEntryIndex {
 		this.#branchCache = undefined;
 	}
 
+	/** Gives `entry` its place under its parent: next on the parent's line as its first child, else on a line of its own. */
+	#place(entry: SessionEntry): TreePlace {
+		const first = this.#children.get(entry.parentId);
+		const parent = first ? undefined : this.#placeOf(entry.parentId);
+		const place: TreePlace = parent
+			? { entry, line: parent.line, at: parent.at + 1 }
+			: { entry, line: { parentId: entry.parentId, userTurn: -1 }, at: 0 };
+		if (!first) this.#children.set(entry.parentId, place);
+		else if (first.siblings) first.siblings.push(place);
+		else first.siblings = [place];
+		return place;
+	}
+
+	/** The place of the indexed entry `id`. */
+	#placeOf(id: string | null): TreePlace | undefined {
+		const entry = id === null ? undefined : this.#entriesById.get(id);
+		if (!entry) return undefined;
+		const first = this.#children.get(entry.parentId);
+		return first === undefined || first.entry === entry ? first : first.siblings?.findLast(at => at.entry === entry);
+	}
+
 	/**
-	 * Mark `entry` and its ancestors that have a sibling as holding a user turn, up to the first one marked already or
-	 * the first ancestor that is a user turn itself: every ancestor of a user turn indexed before was marked then, or
-	 * when it gained a sibling. With `memo`, the position in its branch of the entry whose siblings gained a newly
-	 * marked one: the branch's child of the parent a newly marked entry off the branch hangs from, or the branch's root
-	 * for a new root; undefined for none. An entry off the branch whose parent lies on it before the branch's end has a
-	 * sibling there, so it is newly marked exactly when the walk passes it.
+	 * Notes that the subtree at `place` holds a user turn, on its line and on each line above that knew of none. It
+	 * goes from line to line, never along one, so a long line costs what a short one does.
 	 */
-	#markUserTurn(entry: SessionEntry, memo?: BranchMemo): number | undefined {
-		let joins: number | undefined;
-		let cursor: SessionEntry | undefined = entry;
-		// The bound ends a walk round a parent cycle of a corrupt journal.
-		for (let steps = this.#entriesById.size; cursor && steps > 0; steps--) {
-			if (this.#hasSibling(cursor)) {
-				if (this.#withUserTurn.has(cursor.id)) break;
-				this.#withUserTurn.add(cursor.id);
-			} else if (cursor !== entry && isUserRequestEntry(cursor)) break;
-			const parent: SessionEntry | undefined =
-				cursor.parentId === null ? undefined : this.#entriesById.get(cursor.parentId);
-			if (memo && joins === undefined && !onBranch(memo, cursor)) {
-				if (parent) {
-					const at = memo.positions.get(parent.id);
-					if (at !== undefined && memo.branch[at] === parent && at + 1 < memo.branch.length) joins = at + 1;
-				} else if (cursor.parentId === null && memo.branch[0]?.parentId === null) {
-					joins = 0;
-				}
+	#noteUserTurn(place: TreePlace): void {
+		let cursor: TreePlace | undefined = place;
+		while (cursor && !holdsUserTurn(cursor)) {
+			// A line that knew of a user turn told the lines above it then.
+			const known = cursor.line.userTurn >= 0;
+			cursor.line.userTurn = cursor.at;
+			if (known) return;
+			cursor = this.#placeOf(cursor.line.parentId);
+		}
+	}
+
+	/**
+	 * Position in the branch of its entry just below where it and the path to `place` part; undefined when it ends
+	 * there or the two share no entry. 0 for a second root. Goes from line to line, as {@link #noteUserTurn}.
+	 */
+	#partsAt(memo: BranchMemo, place: TreePlace): number | undefined {
+		// Each line the branch runs on, from the leaf up: the position it leaves the line at, and that entry's in it.
+		const left = new Map<TreeLine, { at: number; position: number }>();
+		let position = memo.branch.length - 1;
+		for (let cursor = this.#placeOf(this.#leaf); cursor && !left.has(cursor.line);) {
+			left.set(cursor.line, { at: cursor.at, position });
+			position -= cursor.at + 1;
+			cursor = this.#placeOf(cursor.line.parentId);
+		}
+		const passed = new Set<TreeLine>();
+		let cursor: TreePlace | undefined = place;
+		// The set ends a walk round a parent cycle of a corrupt journal.
+		while (cursor && !passed.has(cursor.line)) {
+			passed.add(cursor.line);
+			const shared = left.get(cursor.line);
+			if (shared) {
+				const below = shared.position - Math.max(0, shared.at - cursor.at) + 1;
+				return below > 0 && below < memo.branch.length ? below : undefined;
 			}
-			cursor = parent;
+			if (cursor.line.parentId === null) return memo.branch[0]?.parentId === null ? 0 : undefined;
+			cursor = this.#placeOf(cursor.line.parentId);
 		}
-		return joins;
-	}
-
-	/** Whether `entry` shares its parent with another entry. */
-	#hasSibling(entry: SessionEntry): boolean {
-		const siblings = this.#children.get(entry.parentId);
-		return siblings !== undefined && siblings.length > 1;
-	}
-
-	/**
-	 * Whether `entry`'s subtree, itself included, holds a user turn: found down its line of only children, at a user
-	 * turn, at a fork (whose branches {@link #withUserTurn} answers for) or at the line's end.
-	 */
-	#holdsUserTurn(entry: SessionEntry): boolean {
-		let cursor = entry;
-		for (let steps = this.#entriesById.size; steps > 0; steps--) {
-			if (isUserRequestEntry(cursor)) return true;
-			const children = this.#children.get(cursor.id);
-			if (children === undefined || children.length === 0) return false;
-			if (children.length > 1) return children.some(child => this.#withUserTurn.has(child.id));
-			cursor = children[0]!;
-		}
-		return false;
+		return undefined;
 	}
 
 	/**
@@ -1286,10 +1316,10 @@ export class SessionEntryIndex {
 	 * turn; undefined for fewer than two.
 	 */
 	#forkBranches(entry: SessionEntry): SessionEntry[] | undefined {
-		const siblings = this.#children.get(entry.parentId);
-		if (!Array.isArray(siblings) || siblings.length < 2) return undefined;
-		const branches = siblings.filter(sibling => sibling === entry || this.#withUserTurn.has(sibling.id));
-		return branches.length < 2 ? undefined : branches;
+		const first = this.#children.get(entry.parentId);
+		if (!first?.siblings) return undefined;
+		const branches = siblingPlaces(first).filter(place => place.entry === entry || holdsUserTurn(place));
+		return branches.length < 2 ? undefined : branches.map(place => place.entry);
 	}
 
 	/** Position in `path` of its deepest fork ({@link #forkBranches}), -1 for none. */
@@ -1314,14 +1344,14 @@ export class SessionEntryIndex {
 		while (true) {
 			// An only child is taken unasked: it holds a user turn when any entry below it does, and a line that holds
 			// none adds no turn to the count.
-			const children = this.#children.get(cursor);
-			const next =
-				children?.length === 1
-					? children[0]
-					: children
-							?.filter(child => this.#withUserTurn.has(child.id))
-							.sort(entriesByTimestamp)
-							.at(-1);
+			const first = this.#children.get(cursor);
+			const next = first?.siblings
+				? siblingPlaces(first)
+						.filter(holdsUserTurn)
+						.map(place => place.entry)
+						.sort(entriesByTimestamp)
+						.at(-1)
+				: first?.entry;
 			if (!next || seen.has(next.id)) break;
 			seen.add(next.id);
 			if (isUserRequestEntry(next)) ahead++;
@@ -1333,7 +1363,8 @@ export class SessionEntryIndex {
 	}
 
 	childrenOf(parentId: string): SessionEntry[] {
-		return [...(this.#children.get(parentId) ?? [])];
+		const first = this.#children.get(parentId);
+		return first ? siblingPlaces(first).map(place => place.entry) : [];
 	}
 
 	labelFor(id: string): string | undefined {
