@@ -498,6 +498,8 @@ Can:
 - cancel compaction (`{ cancel: true }`)
 - provide full custom compaction payload (`{ compaction: CompactionResult }`)
 
+It fires once per method attempt, in the manual and the automatic paths alike, each time with that attempt's own `preparation`. When a method falls back to the next one in `compaction.methodOrder` (for example snapcompact refusing a session it would not shrink, then soft), the hook runs again before the next method: a hook that only observes sees two `session_before_compact` events and one `session_compact` for one compaction. A `{ cancel: true }` ends the compaction; a `{ compaction }` is used as the result.
+
 The hook's `customInstructions` carries only the public user focus. Internal summarizer guidance — currently the plan-mode "Approve and compact context" distillation prompt — travels a separate `internalGuidance` channel on `CompactOptions` that reaches only native summarization, never this hook or `session.compacting`; when both are set the summarizer uses `internalGuidance` while hooks still see the public `customInstructions` (issue #4359).
 
 ### `session.compacting`

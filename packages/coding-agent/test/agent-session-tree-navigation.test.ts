@@ -6,7 +6,7 @@
  * - Navigation to non-user messages
  * - Branch summarization during navigation
  * - Summary attachment at correct position in tree
- * - Abort handling during summarization
+ * - A branch summary abort that lands during the session_before_tree hook
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import type { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
@@ -190,7 +190,7 @@ describe.skipIf(!e2eApiKey("ANTHROPIC_API_KEY"))("AgentSession tree navigation e
 		expect(sessionManager.getLeafId()).toBe(result.summaryEntry?.id ?? null);
 	}, 120000);
 
-	it("should handle abort during summarization", async () => {
+	it("should cancel the navigation when the summary is aborted during the session_before_tree hook", async () => {
 		const { session, sessionManager } = ctx;
 
 		// Build conversation
@@ -206,8 +206,8 @@ describe.skipIf(!e2eApiKey("ANTHROPIC_API_KEY"))("AgentSession tree navigation e
 		const tree = sessionManager.getTree();
 		const rootNode = tree[0];
 
-		// Synchronize on the session_before_tree boundary: at this point the
-		// production abort controller exists, so aborting cannot race setup.
+		// Abort at the session_before_tree boundary, before the summary request starts. An abort at the other points
+		// of a navigation, the summary request among them, is in agent-session-tree-summary-abort.test.ts.
 		observeTreePreparation = true;
 		const navigationPromise = session.navigateTree(rootNode.entry.id, { summarize: true });
 		await treePreparationStarted.promise;
