@@ -54,11 +54,11 @@ import {
 	type StoredSessionLine,
 } from "./session-entry-ranges";
 import {
+	processSessionStoreMasker,
 	recordMaskedHistory,
 	type SessionStoreMask,
 	type StoreMaskingBinding,
-	sessionStoreMaskFor,
-	settingsStoreMask,
+	storeMaskingOf,
 } from "../secrets/session-store-mask";
 import { ArtifactManager, type ArtifactManagerApi } from "./artifacts";
 import { type BlobPutOptions, type BlobPutResult, BlobStore, lazyImageDataSync } from "./blob-store";
@@ -4352,12 +4352,26 @@ export class SessionManager {
 	 * of this thread's global settings (the instance `Settings.init` made, or a worker's mirror) and
 	 * masks nothing without them. `null`, not `undefined`, so a writer that took one mask for a whole
 	 * body can pass "no mask" on without a default parameter asking again.
+	 *
+	 * The mask holds the secrets.yml of every project this journal, or one it was copied from, had in
+	 * this process: a live entry keeps the value that another of them names, and the writes of a move,
+	 * a branch or a copy this journal was handed to ({@link cloneCurrentSession}) hold it again.
 	 */
 	storeMask(): SessionStoreMask | null {
-		const bound = this.#storeMasking;
-		if (bound) return sessionStoreMaskFor(bound.enabled(), { cwd: this.#cwd, agentDir: bound.agentDir });
-		if (!isSettingsInitialized()) return null;
-		return settingsStoreMask(Settings.instance, this.#cwd);
+		const bound = this.#storeMasking ?? (isSettingsInitialized() ? storeMaskingOf(Settings.instance) : undefined);
+		if (!bound?.enabled()) return null;
+		this.#noteProject();
+		const cwds: string[] = [];
+		for (let journal: Journal | undefined = this.#journal; journal; journal = journal.copiedFrom) {
+			if (journal.projects) cwds.push(...journal.projects);
+		}
+		return processSessionStoreMasker(bound.agentDir).snapshot(...cwds);
+	}
+
+	/** Note the present working directory for {@link storeMask}: at a write, and at an entry that a later one writes. */
+	#noteProject(): void {
+		this.#journal.projects ??= new Set();
+		this.#journal.projects.add(this.#cwd);
 	}
 
 	#resetJournalProvenance(cell: JournalProvenance = createJournalProvenance(), invalid = false): void {
@@ -6171,6 +6185,7 @@ export class SessionManager {
 			if (this.#exclusiveStop) this.#exclusiveStop.dropped = true;
 			return;
 		}
+		this.#noteProject();
 		if (entry.type === "message" && entry.message.role === "assistant" && normalizeAssistantUsage(entry.message)) {
 			logger.warn("Assistant message recorded with incomplete usage", { id: entry.id });
 		}

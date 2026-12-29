@@ -151,10 +151,6 @@ interface ProjectState {
 	round: number;
 	/** A mask was handed out for the cwd. */
 	served: boolean;
-	/** The cwd's own last snapshot, once its project secrets.yml holds something. */
-	mask?: SessionStoreMask;
-	/** The additions of the held sets that snapshot was built from. */
-	additions: number;
 }
 
 /**
@@ -226,8 +222,8 @@ function exposesSecret(
 /**
  * Holds every secret value Oh My Pi knows — secret-named environment variables,
  * the files `_FILE` variables name, and the project and global secrets.yml — and
- * hands out {@link SessionStoreMask} snapshots of them for each cwd: its own for a
- * cwd whose project secrets.yml holds something, one shared by every other cwd.
+ * hands out {@link SessionStoreMask} snapshots of them for the cwds of a session: one
+ * for each list of cwds whose project secrets.yml holds something, one shared by every other cwd.
  * Values are only ever added: a rotated secret's old value stays masked.
  */
 export class SessionStoreMasker {
@@ -245,9 +241,11 @@ export class SessionStoreMasker {
 	readonly #global = new HeldSet();
 	/** Each cwd's project secrets.yml, by resolved cwd. */
 	readonly #projects = new Map<string, ProjectState>();
-	/** The mask of every cwd whose project secrets.yml holds nothing, and the additions it was built from. */
-	#shared: SessionStoreMask | undefined;
-	#sharedAdditions = 0;
+	/**
+	 * The last mask of each list of cwds whose project secrets.yml holds something, and the additions of the held sets
+	 * it was built from. Every cwd whose project secrets.yml holds nothing shares the mask of the empty list.
+	 */
+	readonly #masks = new Map<string, { mask: SessionStoreMask; additions: number }>();
 	readonly #namedSources = new Map<string, HeldSource>();
 	/** Env and file sources held so far, by kind: the last `#<n>` position given. */
 	readonly #namedCounts = { env: 0, file: 0 };
@@ -265,9 +263,9 @@ export class SessionStoreMasker {
 	}
 
 	/**
-	 * The mask for a writer in `cwd`: the environment values, the `_FILE` values, the global
-	 * secrets.yml and the project secrets.yml of `cwd`, never that of another cwd. Every cwd whose
-	 * project secrets.yml holds nothing shares one mask. A mask is built at the first call that
+	 * The mask for a writer in `cwds`: the environment values, the `_FILE` values, the global
+	 * secrets.yml and the project secrets.yml of each of `cwds`, never that of another cwd. Every cwd
+	 * whose project secrets.yml holds nothing shares one mask. A mask is built at the first call that
 	 * needs it and again once a source it holds has given a new value; the sources are read again
 	 * at most once a minute, never twice in one synchronous run.
 	 *
@@ -275,51 +273,55 @@ export class SessionStoreMasker {
 	 * mask that lacks a value the masker has taken in is never returned, and the next call builds
 	 * again.
 	 */
-	snapshot(cwd: string): SessionStoreMask {
-		const dir = path.resolve(cwd);
+	snapshot(...cwds: string[]): SessionStoreMask {
 		if (this.#round === 0 || (!this.#handedOut && this.#now() - this.#refreshedAt >= REFRESH_INTERVAL_MS)) {
 			this.#refreshedAt = this.#now();
 			this.#round++;
 			this.#collect();
 		}
-		let project = this.#projects.get(dir);
-		if (project === undefined) {
-			project = { held: new HeldSet(), round: 0, served: false, additions: 0 };
-			this.#projects.set(dir, project);
+		const projects: ProjectState[] = [];
+		const sets = [this.#named];
+		let key = "";
+		for (const dir of new Set(cwds.map(cwd => path.resolve(cwd)))) {
+			const project = this.#project(dir);
+			projects.push(project);
+			if (project.held.additions === 0) continue;
+			sets.push(project.held);
+			key += `${dir}\0`;
 		}
-		const { held } = project;
-		// Once per refresh, at the cwd's first write after it; a new cwd's file is read at once.
-		if (project.round !== this.#round) {
-			project.round = this.#round;
-			collectSafely("secrets.yml", () => this.#collectSecretsFile(projectSecretsFilePath(dir), "project", held));
-		}
+		sets.push(this.#global);
 		// Each mask is built whole before it replaces the last one: after a build that throws, the
 		// additions still count as not built, so the next call builds again.
-		const stage = project.served ? "refresh" : "build";
-		let mask: SessionStoreMask;
-		if (held.additions === 0) {
-			const additions = this.#named.additions + this.#global.additions;
-			if (this.#shared === undefined || this.#sharedAdditions !== additions) {
-				this.#shared = this.#build([this.#named, this.#global], stage);
-				this.#sharedAdditions = additions;
-			}
-			mask = this.#shared;
-		} else {
-			const additions = this.#named.additions + held.additions + this.#global.additions;
-			if (project.mask === undefined || project.additions !== additions) {
-				project.mask = this.#build([this.#named, held, this.#global], stage);
-				project.additions = additions;
-			}
-			mask = project.mask;
+		const additions = sets.reduce((sum, set) => sum + set.additions, 0);
+		let built = this.#masks.get(key);
+		if (built?.additions !== additions) {
+			const stage = projects.every(project => project.served) ? "refresh" : "build";
+			built = { mask: this.#build(sets, stage), additions };
+			this.#masks.set(key, built);
 		}
-		project.served = true;
+		for (const project of projects) project.served = true;
 		if (!this.#handedOut) {
 			this.#handedOut = true;
 			queueMicrotask(() => {
 				this.#handedOut = false;
 			});
 		}
-		return mask;
+		return built.mask;
+	}
+
+	/** The part of cwd `dir`. Its file is checked once per refresh, at the cwd's first write after it, and at once for a new cwd. */
+	#project(dir: string): ProjectState {
+		let project = this.#projects.get(dir);
+		if (project === undefined) {
+			project = { held: new HeldSet(), round: 0, served: false };
+			this.#projects.set(dir, project);
+		}
+		const { held } = project;
+		if (project.round !== this.#round) {
+			project.round = this.#round;
+			collectSafely("secrets.yml", () => this.#collectSecretsFile(projectSecretsFilePath(dir), "project", held));
+		}
+		return project;
 	}
 
 	/** Reads the sources every cwd shares: the environment, the `_FILE` files and the global secrets.yml. */
@@ -566,18 +568,6 @@ export function processSessionStoreMasker(agentDir: string): SessionStoreMasker 
 }
 
 /**
- * The mask a session's stored writes apply for `where.cwd`, or `null` while its setting is off; off,
- * no masker is built. `where.agentDir` is the session's own, whose secrets.yml its provider obfuscator
- * reads. `null`, not `undefined`, as `SessionManager.storeMask` documents.
- */
-export function sessionStoreMaskFor(
-	enabled: boolean,
-	where: { readonly cwd: string; readonly agentDir: string },
-): SessionStoreMask | null {
-	return enabled ? processSessionStoreMasker(where.agentDir).snapshot(where.cwd) : null;
-}
-
-/**
  * Makes the history.db `record` write of session `owner.getSessionId()`: `write` gets `text` through
  * the mask `owner.storeMask()` gives (`text` itself while masking is off). A mask that cannot be
  * built, or that fails on `text`, skips that write and logs it: it is never made with the value
@@ -618,5 +608,6 @@ export function storeMaskingOf(settings: Settings): StoreMaskingBinding {
 
 /** The mask a writer for `cwd` applies under `settings` now, or `null` while their `secrets.maskSessionStore` is off. */
 export function settingsStoreMask(settings: Settings, cwd: string): SessionStoreMask | null {
-	return sessionStoreMaskFor(cfgSecretsMaskSessionStore.get(settings), { cwd, agentDir: settings.getAgentDir() });
+	const { enabled, agentDir } = storeMaskingOf(settings);
+	return enabled() ? processSessionStoreMasker(agentDir).snapshot(cwd) : null;
 }
