@@ -28,7 +28,7 @@ jobs:
       matrix:
         include:
           # PROGRAMS
-          - { program: repaired, run: "52433249959", artifact: mise-linux-x64, release: "" }
+          - { program: final, run: "52441321408", artifact: mise-linux-x64, release: "" }
           - { program: nice10, run: "52433255403", artifact: mise-linux-x64, release: "" }
           - { program: published, run: "", artifact: "", release: v18.18.6-sami.20261226-233647 }
     runs-on: ubuntu-24.04
@@ -69,6 +69,11 @@ jobs:
             done
           done
           ps -eo pid,ni,etimes,cmd | awk '/while True: pass/ && !/awk/' | tee -a "$RUNNER_TEMP/prio.txt"
+      - name: "omp started at nice 15: a tool keeps the higher value (as the runner's user, and as root, who may lower it)"
+        run: |
+          cd tool/.github/old-ports-tester
+          nice -n 15 timeout -k 5 300 python3 -I check.py "$OMP" "${{ matrix.program }}-nice15" 0 | tee -a "$RUNNER_TEMP/prio.txt"
+          sudo -n nice -n 15 env "PATH=$PATH" timeout -k 5 300 python3 -I check.py "$OMP" "${{ matrix.program }}-root15" 0 | tee -a "$RUNNER_TEMP/prio.txt"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
