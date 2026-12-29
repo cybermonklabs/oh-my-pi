@@ -1861,6 +1861,15 @@ function mapOptionsForApi<TApi extends Api>(
 					maxTokens = desiredMaxTokens;
 				}
 			}
+			// A caller that asks for it gets no thinking where the budget would be under Bedrock's minimum, which Bedrock
+			// refuses as an invalid request, with the output limit the request would have had.
+			if (options?.dropThinkingUnderMinimumBudget) {
+				const budget =
+					maxTokens <= budgetInfo.budget ? Math.max(0, maxTokens - MIN_OUTPUT_TOKENS) : budgetInfo.budget;
+				if (budget < BEDROCK_CLAUDE_THINKING.minimal) {
+					return castApi<"bedrock-converse-stream">({ ...bedrockBase, maxTokens, reasoning: undefined });
+				}
+			}
 			if (maxTokens <= budgetInfo.budget) {
 				const adjustedBudget = Math.max(0, maxTokens - MIN_OUTPUT_TOKENS);
 				thinkingBudgets = { ...thinkingBudgets, [budgetInfo.level]: adjustedBudget };

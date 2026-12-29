@@ -40,3 +40,53 @@ test("requested budget reasoning can inflate the cap when not disabled", async (
 	expect(payload.additionalModelRequestFields?.thinking).toMatchObject({ type: "enabled" });
 	expect(payload.inferenceConfig?.maxTokens).toBeGreaterThan(32);
 });
+
+describe("Bedrock budget thinking under the 1,024-token minimum", () => {
+	test("without dropThinkingUnderMinimumBudget, a budget under the minimum goes out as computed", async () => {
+		const lowered = await capture(
+			{ ...budgetModel(), maxTokens: 1_597 },
+			{ maxTokens: 1_597, reasoning: Effort.High },
+		);
+		expect(lowered.inferenceConfig?.maxTokens).toBe(1_597);
+		expect(lowered.additionalModelRequestFields?.thinking).toMatchObject({ type: "enabled", budget_tokens: 573 });
+		const configured = await capture(budgetModel(), {
+			maxTokens: 512,
+			reasoning: Effort.High,
+			thinkingBudgets: { high: 573 },
+		});
+		expect(configured.inferenceConfig?.maxTokens).toBe(1_597);
+		expect(configured.additionalModelRequestFields?.thinking).toMatchObject({ type: "enabled", budget_tokens: 573 });
+	});
+
+	test("a model limit too small for the minimum budget sends no thinking at that limit", async () => {
+		// A compaction summary's extra call lowers the model's limit to the room its window has left: 1,597 leaves a
+		// 573-token budget, which Bedrock refuses as an invalid request.
+		const payload = await capture(
+			{ ...budgetModel(), maxTokens: 1_597 },
+			{ maxTokens: 1_597, reasoning: Effort.High, dropThinkingUnderMinimumBudget: true },
+		);
+		expect(payload.inferenceConfig?.maxTokens).toBe(1_597);
+		expect(payload.additionalModelRequestFields?.thinking).toBeUndefined();
+	});
+
+	test("a model limit that leaves the minimum budget keeps thinking", async () => {
+		const payload = await capture(
+			{ ...budgetModel(), maxTokens: 2_048 },
+			{ maxTokens: 2_048, reasoning: Effort.High, dropThinkingUnderMinimumBudget: true },
+		);
+		expect(payload.inferenceConfig?.maxTokens).toBe(2_048);
+		expect(payload.additionalModelRequestFields?.thinking).toMatchObject({ type: "enabled", budget_tokens: 1_024 });
+	});
+
+	test("a configured budget under the minimum sends no thinking, at the output limit it would have had", async () => {
+		// Without the option this request goes out at 1,597 with a 573-token budget: the budget plus 1,024.
+		const payload = await capture(budgetModel(), {
+			maxTokens: 512,
+			reasoning: Effort.High,
+			thinkingBudgets: { high: 573 },
+			dropThinkingUnderMinimumBudget: true,
+		});
+		expect(payload.inferenceConfig?.maxTokens).toBe(1_597);
+		expect(payload.additionalModelRequestFields?.thinking).toBeUndefined();
+	});
+});

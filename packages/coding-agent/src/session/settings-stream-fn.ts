@@ -245,6 +245,7 @@ export function createSettingsAwareStreamFn(
 			tokenizers.set(tokenizerKey, tokenizer);
 		}
 		const maxTokens = fitOutputTokensToContextWindow(model, context, streamOptions?.maxTokens, tokenizer);
+		streamOptions?.onFittedMaxTokens?.(maxTokens);
 		const merged: SimpleStreamOptions = {
 			...streamOptions,
 			maxTokens,

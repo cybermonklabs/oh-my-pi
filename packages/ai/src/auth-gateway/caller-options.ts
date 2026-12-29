@@ -30,6 +30,7 @@ const OPTION_TIERS = {
 	hideThinkingSummary: "client",
 	thinkingProgressUpdates: "client",
 	thinkingBudgets: "client",
+	dropThinkingUnderMinimumBudget: "client",
 	toolChoice: "client",
 	// Narrows how a `none` choice is sent; it names no caller, payer or transport.
 	toolFreeTurn: "client",
@@ -101,6 +102,7 @@ const OPTION_TIERS = {
 	wrapTransport: "server",
 	waitForTerminalDrain: "server",
 	onPayload: "server",
+	onFittedMaxTokens: "server",
 	onResponse: "server",
 	onSseEvent: "server",
 	execHandlers: "server",
