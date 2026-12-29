@@ -1539,8 +1539,10 @@ async function hindsightSession(seed: number, leg: Leg): Promise<void> {
 		// `CARD_READS_REGRESSION_SEEDS` is one either.
 		const workNext = seeded(seed + 0xb9b9_b9b9);
 		const worker = plugins ? workNext() < 1 / 8 : false;
-		// The compactions written before a person writes to the session.
+		// The compactions written before a person writes to the session, and those before a person whose first task was a
+		// command sends a message: until then the branch's only tasks are commands.
 		let personAfter = worker ? 1 + Math.floor(workNext() * 2) : 0;
+		let messageAfter = 0;
 		// The entries that give the session a task, each with whether it is a user message, and those that start a turn.
 		const tasks: { id: string; userMessage: boolean }[] = [];
 		const turnStarts: { id: string }[] = [];
@@ -1940,10 +1942,12 @@ async function hindsightSession(seed: number, leg: Leg): Promise<void> {
 		};
 		/**
 		 * A person's start of a worker's run: a message, or one time in four a command, whose prompt is a custom message
-		 * that started the turn. pi-legion's reflection on it follows half of the first tasks.
+		 * that started the turn, and only commands after a first one until the next compaction. pi-legion's reflection on it
+		 * follows half of the first tasks.
 		 */
 		const personToWorker = (first: boolean) => {
-			if (workNext() < 0.25) {
+			if (workNext() < 0.25 || compactions < messageAfter) {
+				if (first) messageAfter = compactions + 1;
 				step();
 				const id = session.appendCustomMessageEntry(
 					SKILL_PROMPT_MESSAGE_TYPE,
