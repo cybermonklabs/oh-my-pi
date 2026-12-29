@@ -71,6 +71,11 @@ interface InitCheck {
 	topSchemaSame: boolean;
 	/** How many times the schema text occurs in the line. */
 	schemaCopiesInLine: number;
+	/** The line's size with the run's own tag (`r<round><variant>`, which differs in length per variant) replaced by
+	 * a fixed marker: the size that must be equal between trees. */
+	untaggedBytes: number;
+	/** How many times the run tag occurs in the line. */
+	tagCount: number;
 	processLocal?: unknown;
 }
 interface RunResult {
@@ -121,8 +126,9 @@ interface StoredSpec {
 }
 
 /** The subagents' session_init records under `home`; each is also written to `<dumpPrefix>-<i>.json` with every copy of
- * the schema text replaced by "<SCHEMA>", so two trees' records can be compared field by field. */
-function readInits(home: string, dumpPrefix: string): InitCheck[] {
+ * the schema text replaced by "<SCHEMA>", so two trees' records can be compared field by field. `tag` is the run's own
+ * tag, which the task text carries. */
+function readInits(home: string, dumpPrefix: string, tag: string): InitCheck[] {
 	const found: InitCheck[] = [];
 	for (const file of walkJsonl(home)) {
 		for (const line of readFileSync(file, "utf8").split("\n")) {
@@ -140,6 +146,8 @@ function readInits(home: string, dumpPrefix: string): InitCheck[] {
 				wakeSchemaSame: same(spec.wake?.outputSchema),
 				topSchemaSame: same(init.outputSchema),
 				schemaCopiesInLine: pieces.length - 1,
+				untaggedBytes: Buffer.byteLength(line.split(tag).join("<RUN>")),
+				tagCount: line.split(tag).length - 1,
 				processLocal: spec.processLocal,
 			});
 		}
@@ -218,7 +226,7 @@ async function one(variant: Variant, round: number): Promise<RunResult> {
 		stub.kill();
 		await stub.exited;
 	}
-	const inits = readInits(h.home, path.join(dir, `init-${variant}-r${round}`));
+	const inits = readInits(h.home, path.join(dir, `init-${variant}-r${round}`), `PID:r${round}${variant}`);
 	res.inits = inits.length;
 	res.init = inits[0];
 	res.stderrTail = (await stderrText).slice(-600);
@@ -259,7 +267,7 @@ for (const v of trees.variants()) {
 			.map(r => MB(median(r.held.map(s => s.heapSize))))
 			.join(" / ")}; VmRSS (MB) ${by(v)
 			.map(r => MB((median(r.rssHeldKb) ?? 0) * 1024))
-			.join(" / ")}; session_init line bytes ${[...new Set(rs.map(r => r.init?.lineBytes))].join(",")}`,
+			.join(" / ")}; session_init line bytes ${[...new Set(rs.map(r => r.init?.lineBytes))].join(",")}, without the run tag ${[...new Set(rs.map(r => r.init?.untaggedBytes))].join(",")}, run tag count ${[...new Set(rs.map(r => r.init?.tagCount))].join(",")}`,
 	);
 }
 for (const v of ["green", "red"] as const) {
@@ -270,13 +278,26 @@ for (const v of ["green", "red"] as const) {
 		`${v}: the stored record names the sent schema for tools, prompt, wake and outputSchema (${rs.filter(r => r.init?.toolsSchemaSame && r.init.promptSchemaSame && r.init.wakeSchemaSame && r.init.topSchemaSame).length} of ${rs.length})`,
 	);
 }
-const lineSizes = new Set(results.filter(r => r.variant !== "published").map(r => r.init?.lineBytes));
-check(lineSizes.size === 1 && !lineSizes.has(undefined), `green and red write session_init lines of one size (${[...lineSizes].join(",")})`);
+// The run tag (PID:r<round><variant>) is the only text that differs by design; "red" is two characters shorter than
+// "green", so the sizes are compared with the tag replaced by one marker.
+const ofTrees = results.filter(r => r.variant !== "published");
+const lineSizes = new Set(ofTrees.map(r => r.init?.untaggedBytes));
+const tagCounts = new Set(ofTrees.map(r => r.init?.tagCount));
+check(
+	lineSizes.size === 1 && !lineSizes.has(undefined) && tagCounts.size === 1 && !tagCounts.has(0),
+	`green and red write session_init lines of one size without the run tag (${[...lineSizes].join(",")}; tag count ${[...tagCounts].join(",")})`,
+);
 const gExtra = medOf("green", "jscCurrent");
 const rExtra = medOf("red", "jscCurrent");
 summary.push(
 	`median jsc current while held: green ${MB(gExtra)} MB, red ${MB(rExtra)} MB${trees.published ? `, published ${MB(medOf("published", "jscCurrent"))} MB` : ""}; ` +
 		`one schema text is ${MB(schemaText.length)} MB`,
+);
+summary.push(
+	`median heap after a full collection while held: ${trees
+		.variants()
+		.map(v => `${v} ${MB(medOf(v, "heapSize"))} MB`)
+		.join(", ")}; red minus green ${MB((medOf("red", "heapSize") ?? 0) - (medOf("green", "heapSize") ?? 0))} MB`,
 );
 writeFileSync(path.join(dir, "results.json"), JSON.stringify({ trees: trees.shas, schemaBytes: schemaText.length, results }, null, 1));
 summary.push(`${checks - failed} of ${checks} checks pass`);

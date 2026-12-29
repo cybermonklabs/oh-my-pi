@@ -5,7 +5,9 @@
 //   "A red square, description number k." so two requests give two different texts.
 //   Model `a` (sees no pictures): the first request of a prompt "PID:<id> ASKCALL" answers with one call of the `ask`
 //   tool holding one radio question. The request after that tool's result is logged with the blocks of the result
-//   (the descriptions arrive there as text), then answered "done". Anything else (a warm-up, a title) answers "ok".
+//   (the descriptions arrive there as text), then answered "done". A prompt "PID:<id> PICPROMPT" (pictures pasted
+//   into the composer) is logged with the text blocks of its last user message, then answered "done". Anything else
+//   (a warm-up, a title) answers "ok". A request of model `a` that still carries a picture is logged as such.
 import { appendFileSync } from "node:fs";
 
 interface Block {
@@ -115,7 +117,8 @@ const server = Bun.serve({
 			log("warm");
 			return text("ok");
 		}
-		if (pictures.length > 0) {
+		if (pictures.length > 0 && body.model !== "v") log("a-with-pictures", { pictures: pictures.length });
+		if (pictures.length > 0 && body.model === "v") {
 			const r = ++visionRequests;
 			const data = pictures.map(p => p.source?.data ?? "");
 			const facts = { r, pictures: pictures.length, pictureChars: data.map(d => d.length), sameData: new Set(data).size === 1 };
@@ -135,6 +138,16 @@ const server = Bun.serve({
 				imageBlocks: inner.filter(b => b.type === "image").length,
 				imageTexts: texts.filter(s => s.includes("<image")),
 				allText: texts.join("\n---\n").slice(0, 6000),
+			});
+			return text(`done for ${pid}`);
+		}
+		const lastUser = msgs.at(-1)?.role === "user" ? blocksOf(msgs.at(-1)?.content) : [];
+		const lastTexts = lastUser.filter(b => b.type === "text").map(b => b.text ?? "");
+		if (/PICPROMPT/.test(prompt) && tools.length > 0 && lastTexts.some(s => s.includes("PICPROMPT"))) {
+			log("pic-prompt", {
+				userBlocks: lastUser.map(b => b.type),
+				imageTexts: lastTexts.filter(s => s.includes("<image")),
+				allText: lastTexts.join("\n---\n").slice(0, 6000),
 			});
 			return text(`done for ${pid}`);
 		}
