@@ -986,6 +986,93 @@ describe("a client whose errors, answers or options run its code when they are r
 	}, 30_000);
 
 	/**
+	 * A chunked read takes the row's own bytes from the start query's `head` where it starts inside them, which is
+	 * a session an older version of this store wrote into its row (`DialectQueries.readChunksStart`): every write
+	 * this version makes stores the session's bytes as parts and leaves the row's own content empty, so the head
+	 * is the statement's empty value and holds none of the read. The row below is that older shape, written here
+	 * through the client, and it is the one read that takes bytes from `readChunksStart.head`.
+	 */
+	async function olderRowThroughChunks(
+		edit: (row: Record<string, unknown>) => boolean,
+	): Promise<{ handed: number; read: string | undefined; refused: string; message: string; text: string }> {
+		const sqlite = new SQL("sqlite://:memory:");
+		const text = transcript(ID, `a session an older version wrote into its own row ${sequence++} `.repeat(3));
+		let armed = false;
+		let handed = 0;
+		try {
+			const client = rowsThrough(
+				{
+					options: sqlite.options,
+					unsafe: sqlite.unsafe.bind(sqlite),
+					transaction: sqlite.transaction.bind(sqlite),
+				},
+				row => {
+					if (armed && edit(row as Record<string, unknown>)) handed++;
+					return row;
+				},
+			);
+			const storage = await SqlSessionStorage.create({ client, claims: false });
+			await storage.writeText(FILE, text);
+			await storage.drain();
+			// The row as an older version left it: its own content holds the session, and it has no parts.
+			await sqlite.unsafe(`UPDATE omp_session_files SET content = ?, byte_len = ? WHERE path = ?`, [
+				text,
+				Buffer.byteLength(text, "utf8"),
+				FILE,
+			]);
+			await sqlite.unsafe(`DELETE FROM omp_session_files_parts WHERE path = ?`, [FILE]);
+			await storage.refresh?.();
+			const readAll = async (): Promise<string> => {
+				const chunks: Uint8Array[] = [];
+				for await (const chunk of storage.readChunks?.(FILE, 0) ?? []) chunks.push(chunk);
+				return Buffer.concat(chunks).toString("utf8");
+			};
+			// The control: the same read, before any row is changed, answers the row's own bytes.
+			expect(await readAll()).toBe(text);
+			armed = true;
+			let read: string | undefined;
+			let refused = "";
+			let message = "";
+			try {
+				read = await readAll();
+			} catch (err) {
+				message = toError(err).message;
+				refused = heldDriverText(toError(err));
+			}
+			armed = false;
+			await storage.drain();
+			return { handed, read, refused, message, text };
+		} finally {
+			await sqlite.end();
+		}
+	}
+
+	for (const [shape, leave] of Object.entries({
+		null: (row: Record<string, unknown>) => {
+			row.head = null;
+		},
+		"left out of the row": (row: Record<string, unknown>) => {
+			delete row.head;
+		},
+		"as a view of no bytes": (row: Record<string, unknown>) => {
+			row.head = new Uint8Array(0);
+		},
+	})) {
+		it(`a chunked read of an older row whose head the client leaves ${shape}: refused, held, and no answer`, async () => {
+			const probe = await olderRowThroughChunks(row => {
+				if (!("content_len" in row) || Number(row.content_len) <= 0) return false;
+				leave(row);
+				return true;
+			});
+			// The control: the fixture did hand this read the start row whose own content holds the session.
+			expect(probe.handed).toBe(1);
+			expect(probe.read).toBeUndefined();
+			expect(probe.refused).toMatch(/no bytes in a required column|fewer bytes than its own count/);
+			expect(probe.message).toContain("readChunksStart.head");
+		}, 30_000);
+	}
+
+	/**
 	 * A streamed part comes back as its content, or as the cut of the part a read stops in. A client that answers
 	 * the content column with `undefined` — a column it dropped — reached the engine's own `TypeError` where a
 	 * literal `null` was already refused and held; both are the same missing column, and both are held now.
@@ -1041,11 +1128,11 @@ describe("a client whose errors, answers or options run its code when they are r
 	}
 
 	/**
-	 * The same rule at each read point a caller reaches a byte column through, per row kind and in both shapes a
-	 * client leaves a column in (`null`, and left out of the row): a part row is read only where it overlaps the
-	 * window, so the read returns bytes from its column and a row without them is refused; the session row's own
-	 * column is the statement's `''` where the window misses the row's content, which a client may answer with
-	 * nothing and which means there what the statement meant.
+	 * The same rule at each read point a caller reaches a byte column through, per row and in each shape a client
+	 * can leave a column in (`null`, left out of the row, and an empty view): a part row is read only where it
+	 * overlaps the window, so the read returns bytes from its column and a row without them, or with none of
+	 * them, is refused; the session row's own column is the statement's own empty value where the window misses
+	 * the row's content, which a client may answer with nothing and which means there what the statement meant.
 	 */
 	const readPoints: Record<
 		string,
@@ -1054,6 +1141,8 @@ describe("a client whose errors, answers or options run its code when they are r
 			answer: (text: string) => unknown;
 			part: string;
 			session: string;
+			/** The session row of this read's answer, as the client hands the rows back. */
+			isSession: (row: Record<string, unknown>) => boolean;
 		}
 	> = {
 		"a byte range": {
@@ -1061,24 +1150,29 @@ describe("a client whose errors, answers or options run its code when they are r
 			answer: text => text.slice(0, 16),
 			part: "bytes",
 			session: "bytes",
+			// A range's rows carry their own count of its bytes: the session row of a stored session holds none.
+			isSession: row => "want" in row && Number(row.want) === 0,
 		},
 		"a stored slice": {
 			read: async storage => (await storage.readStoredSlices(FILE, 4096, 0))[0],
 			answer: text => text,
 			part: "head",
 			session: "head",
+			isSession: row => Number(row.kind) === 0,
 		},
 		"a text window": {
 			read: async storage => (await storage.readTextFrom(FILE, 0)).text,
 			answer: text => text,
 			part: "bytes",
 			session: "bytes",
+			isSession: row => Number(row.kind) === 0,
 		},
 		"a batched stored head": {
 			read: async storage => (await storage.readStoredHeads([FILE], 4096)).get(FILE),
 			answer: text => text,
 			part: "head",
 			session: "head",
+			isSession: row => Number(row.kind) === 0,
 		},
 	};
 
@@ -1134,31 +1228,38 @@ describe("a client whose errors, answers or options run its code when they are r
 		"left out of the row": (row, key) => {
 			delete row[key];
 		},
+		"as a view of no bytes": (row, key) => {
+			row[key] = new Uint8Array(0);
+		},
 	};
-	/** The rows of one kind of this read's answer, as the client hands them back. */
-	const ofKind =
-		(kind: "part" | "session", column: string, leave: (row: Record<string, unknown>, key: string) => void) =>
+	/** One row of this read's answer, the session's own or a part's, as the client hands them back. */
+	const ofRow =
+		(
+			which: "part" | "session",
+			column: string,
+			isSession: (row: Record<string, unknown>) => boolean,
+			leave: (row: Record<string, unknown>, key: string) => void,
+		) =>
 		(row: Record<string, unknown>): boolean => {
 			if (!(column in row)) return false;
-			const own = Number(row.kind) === 0;
-			if (own !== (kind === "session")) return false;
+			if (isSession(row) !== (which === "session")) return false;
 			leave(row, column);
 			return true;
 		};
-	for (const [point, { read, answer, part, session }] of Object.entries(readPoints)) {
+	for (const [point, { read, answer, part, session, isSession }] of Object.entries(readPoints)) {
 		for (const [shape, leave] of Object.entries(leftWithout)) {
 			it(`${point}: a part row whose ${part} the client leaves ${shape} is refused, held, and answers nothing`, async () => {
-				const probe = await throughRows(ofKind("part", part, leave), read);
+				const probe = await throughRows(ofRow("part", part, isSession, leave), read);
 				// The control: the fixture did hand this read a part row carrying the column it reads bytes from.
 				expect(probe.handed).toBeGreaterThan(0);
 				expect(probe.value).toBeUndefined();
-				expect(probe.refused).toContain("no bytes in a required column");
+				expect(probe.refused).toMatch(/no bytes in a required column|fewer bytes than its own count/);
 				// The refusal a caller reads is the store's own, and names the read and the column it found empty.
 				expect(probe.message).toContain("SqlSessionStorage:");
 			}, 30_000);
 
 			it(`${point}: the session row's own ${session}, which this window misses, left ${shape} reads on`, async () => {
-				const probe = await throughRows(ofKind("session", session, leave), read);
+				const probe = await throughRows(ofRow("session", session, isSession, leave), read);
 				// The control: the fixture did hand this read the session row, whose column the window misses.
 				expect(probe.handed).toBeGreaterThan(0);
 				expect({ refused: probe.refused, value: probe.value }).toEqual({
@@ -1168,6 +1269,144 @@ describe("a client whose errors, answers or options run its code when they are r
 			}, 30_000);
 		}
 	}
+
+	/**
+	 * A part row holds the bytes of the window it was selected for, and says how many they are. A client that
+	 * answers with some of them — a view of the first three — is as short of the window as one that answers with
+	 * none, and a read that took it would hand a caller a head, a window or a range with bytes missing from the
+	 * middle of it and call that a successful read.
+	 */
+	for (const [point, { read, part, isSession }] of Object.entries(readPoints)) {
+		it(`${point}: a part row whose ${part} the client cuts to its first three bytes is refused, held, and answers nothing`, async () => {
+			const probe = await throughRows(row => {
+				if (!(part in row) || isSession(row)) return false;
+				const held = row[part];
+				if (!(held instanceof Uint8Array) || held.byteLength <= 3) return false;
+				row[part] = held.subarray(0, 3);
+				return true;
+			}, read);
+			// The control: the fixture did hand this read a part row holding more than three bytes of the window.
+			expect(probe.handed).toBeGreaterThan(0);
+			expect(probe.value).toBeUndefined();
+			expect(probe.refused).toContain("fewer bytes than its own count");
+			expect(probe.message).toContain("SqlSessionStorage:");
+		}, 30_000);
+	}
+
+	/**
+	 * A range read's rows each say how many of the range's bytes they hold, and the read answers only from rows
+	 * that hold the bytes their own count says they do. A part the range crosses holds at least one of them; a
+	 * range of no width holds none anywhere, and there the statement's own empty value may come back as nothing.
+	 */
+	const partOfRange = (want: number) => (row: Record<string, unknown>) => "want" in row && Number(row.want) === want;
+	for (const [shape, leave] of Object.entries({
+		"with no bytes at all": (row: Record<string, unknown>) => {
+			row.bytes = new Uint8Array(0);
+		},
+		"with fewer bytes than its own count": (row: Record<string, unknown>) => {
+			row.bytes = (row.bytes as Uint8Array).subarray(0, 3);
+		},
+	})) {
+		it(`a range across a part whose bytes the client answers ${shape}: refused, held, and no answer`, async () => {
+			const probe = await throughRows(
+				row => {
+					if (!partOfRange(8)(row)) return false;
+					leave(row);
+					return true;
+				},
+				async storage => utf8Decode(await storage.readBytesRange?.(FILE, 4, 8)),
+			);
+			// The control: the fixture did hand this read the part row that holds the range's eight bytes.
+			expect(probe.handed).toBe(1);
+			expect(probe.value).toBeUndefined();
+			expect(probe.refused).toContain("fewer bytes than its own count");
+			expect(probe.message).toContain("readRange.bytes");
+		}, 30_000);
+	}
+
+	it("a range of no width whose rows the client answers with nothing: reads on, and answers no bytes", async () => {
+		const probe = await throughRows(
+			row => {
+				if (!partOfRange(0)(row) || !("bytes" in row)) return false;
+				row.bytes = null;
+				return true;
+			},
+			async storage => utf8Decode(await storage.readBytesRange?.(FILE, 4, 0)),
+		);
+		// The control: the fixture did hand this read rows that hold none of the range, both of them.
+		expect(probe.handed).toBeGreaterThan(0);
+		expect({ refused: probe.refused, value: probe.value }).toEqual({ refused: "", value: "" });
+	}, 30_000);
+
+	/**
+	 * A row's own count of the bytes it holds is a column like any other, so a client may drop it, and a read that
+	 * took a missing count for a count of none would answer the range from rows holding less of it than they say:
+	 * the short read that passes for a whole one again. A row without its count holds no count the statement
+	 * projects, so the read refuses it as that, whether the bytes it answers are short or the whole window.
+	 */
+	for (const [shape, shorten] of Object.entries({
+		"shortening them": true,
+		"while answering the window whole": false,
+	})) {
+		it(`a range across a part whose count of its own bytes the client drops, ${shape}: refused, held, and no answer`, async () => {
+			const probe = await throughRows(
+				row => {
+					if (!partOfRange(8)(row)) return false;
+					delete row.want;
+					if (shorten) row.bytes = (row.bytes as Uint8Array).subarray(0, 3);
+					return true;
+				},
+				async storage => utf8Decode(await storage.readBytesRange?.(FILE, 4, 8)),
+			);
+			// The control: the fixture did hand this read the part row that holds the range's eight bytes.
+			expect(probe.handed).toBe(1);
+			expect(probe.value).toBeUndefined();
+			expect(probe.refused).toContain("holds no whole count of bytes where the statement projects one");
+			expect(probe.message).toContain("readRange.bytes");
+		}, 30_000);
+	}
+
+	/**
+	 * A window of no width asks for no bytes, wherever it starts: the statement projects an empty value for every
+	 * row, each row's count of what it holds is zero, and the read answers empty text with the session's own size.
+	 * Nothing of this is a client fault: these rows run on the driver as it is.
+	 */
+	it("a text window of no width reads empty text with the session's size, wherever it starts", async () => {
+		const probe = await throughRows(
+			() => false,
+			async storage => {
+				const size = await storage.statSync(FILE).size;
+				const windows = await Promise.all(
+					[0, 4, size].map(async at => {
+						const read = await storage.readTextFrom(FILE, at, 0);
+						return { text: read.text, size: read.size };
+					}),
+				);
+				return windows;
+			},
+		);
+		const size = Buffer.byteLength(probe.text);
+		expect({ refused: probe.refused, value: probe.value }).toEqual({
+			refused: "",
+			value: [
+				{ text: "", size },
+				{ text: "", size },
+				{ text: "", size },
+			],
+		});
+	}, 30_000);
+
+	it("the control: with every row as the database answered it, both of those ranges read their own bytes", async () => {
+		const probe = await throughRows(
+			() => false,
+			async storage => ({
+				crossing: utf8Decode(await storage.readBytesRange?.(FILE, 4, 8)),
+				none: utf8Decode(await storage.readBytesRange?.(FILE, 4, 0)),
+			}),
+		);
+		expect(probe.refused).toBe("");
+		expect(probe.value).toEqual({ crossing: probe.text.slice(4, 12), none: "" });
+	}, 30_000);
 
 	it("the control: with every row as the database answered it, each read point reads its own bytes", async () => {
 		const probe = await throughRows(

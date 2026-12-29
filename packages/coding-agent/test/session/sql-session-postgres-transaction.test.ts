@@ -173,8 +173,8 @@ const RENAME_PARTS = /^UPDATE "public"\.omp_session_files_parts SET path = /;
 const CHUNKS_START = /^SELECT byte_len, octet_length\(content\) AS content_len, /;
 const CHUNKS_PAGE =
 	/^SELECT start_offset, content FROM "public"\.omp_session_files_parts WHERE path = \$1 AND start_offset >= /;
-/** An exact range read: only the bytes of the range, cut in the query from the row and the parts it overlaps. */
-const RANGE_READ = /^SELECT bytes FROM \(SELECT 0 AS range_start, /;
+/** An exact range read: each row's own count of the range's bytes it holds, and those bytes, cut in the query. */
+const RANGE_READ = /^SELECT kind, start_offset, want, bytes, size FROM \(SELECT 0 AS kind, 0 AS start_offset, /;
 /** The title columns of a session row no title update or titled full write set, as each read of the row gives them. */
 const UNTITLED = { title: null, title_source: null, title_updated_at: null };
 
@@ -491,13 +491,32 @@ function answer(
 		);
 	}
 	if (FULL_READ.test(sql)) {
-		return reply(session === undefined ? [] : [{ kind: 0, start_offset: 0, content: "", ...UNTITLED }]);
+		// The session's bytes are one part at offset 0, none in the row, as the range read below answers them:
+		// the row's own size comes with it, and the rows hold that many bytes between them.
+		if (session === undefined) return reply([]);
+		const size = server.sessions.get(session) ?? 0;
+		return reply([
+			{ kind: 0, start_offset: 0, content: "", byte_len: size, ...UNTITLED },
+			...(size > 0 ? [{ kind: 1, start_offset: 0, content: "x".repeat(size), byte_len: null, ...UNTITLED }] : []),
+		]);
 	}
 	if (SLICES.test(sql)) {
 		return reply(
 			session === undefined
 				? []
-				: [{ kind: 0, start_offset: 0, head: new Uint8Array(), tail: new Uint8Array(), ...UNTITLED }],
+				: [
+						{
+							kind: 0,
+							start_offset: 0,
+							head: new Uint8Array(),
+							tail: new Uint8Array(),
+							// The row holds none of either window, as its empty projections say, of a file of its size.
+							head_want: 0,
+							tail_want: 0,
+							byte_len: server.sessions.get(session) ?? 0,
+							...UNTITLED,
+						},
+					],
 		);
 	}
 	if (sql.startsWith("SELECT 0 AS kind, 0 AS start_offset, byte_len, ")) {
@@ -510,6 +529,8 @@ function answer(
 							start_offset: 0,
 							byte_len: server.sessions.get(session),
 							bytes: new Uint8Array(),
+							// The row holds none of the window, as its empty projection says.
+							want: 0,
 							...UNTITLED,
 						},
 					],
@@ -546,10 +567,16 @@ function answer(
 		return reply(size > 0 && Number(bound[1]) === 0 ? [{ start_offset: 0, content: "x".repeat(size) }] : []);
 	}
 	if (RANGE_READ.test(sql)) {
-		// The session's bytes are one part at offset 0, none in the row; the driver reads that part whole.
+		// The session's bytes are one part at offset 0, none in the row; the driver reads that part whole. Each
+		// row carries its kind, its start and the count of the range's bytes it holds, as the statement projects
+		// them beside the bytes, and the session row carries the file's own size, which the read compares the
+		// rows with.
 		if (session === undefined) return reply([]);
 		const size = server.sessions.get(session) ?? 0;
-		return reply([{ bytes: new Uint8Array() }, { bytes: Buffer.from("x".repeat(size)) }]);
+		return reply([
+			{ kind: 0, start_offset: 0, want: 0, bytes: new Uint8Array(), size },
+			{ kind: 1, start_offset: 0, want: size, bytes: Buffer.from("x".repeat(size)), size: null },
+		]);
 	}
 	if (INSERT_PART.test(sql)) {
 		// Values path, offset, content.
