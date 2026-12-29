@@ -95,10 +95,16 @@ import type { GoalModeState } from "../goals/state";
 import { resolveMemoryBackend } from "../memory-backend/resolve";
 import type { MemoryBackendOperationContext } from "../memory-backend/types";
 import { customMessageEntryMessage } from "@oh-my-pi/pi-tui/chat/transcript-entry";
-import { computeNonMessageTokens, type NonMessageTokenSource } from "@oh-my-pi/pi-tui/status-line/context-usage";
+import {
+	computeNonMessageTokens,
+	type NonMessageTokenSource,
+	type PreparedRequestSurface,
+	requestSurfaceSource,
+} from "@oh-my-pi/pi-tui/status-line/context-usage";
 import { createPlanReadMatcher } from "../plan-mode/plan-protection";
 import { isCompleteReadResult } from "../tools/read-supersede";
 import type { AgentSessionEvent } from "./agent-session-events";
+import type { RouteContext } from "./selection/types";
 import {
 	type ContextUsageBreakdown,
 	type HandoffResult,
@@ -650,6 +656,18 @@ class ManualPassRecord implements ManualPass {
 	}
 }
 
+/**
+ * The request a route fit judges ({@link SessionMaintenance.fitRoute}): the candidate a run is
+ * about to serve on, the context built for it, and the request surface prepared for it — the
+ * system prompt and the tool schemas its next request declares (the session's `PreparedView`).
+ * Only the context's messages are counted, so a `RouteContext` is passed whole.
+ */
+export interface RouteFitRequest {
+	readonly candidate: Model;
+	readonly context: Pick<RouteContext, "messages">;
+	readonly view: PreparedRequestSurface;
+}
+
 /** Capabilities borrowed from the owning AgentSession. */
 export interface SessionMaintenanceHost {
 	agent: Agent;
@@ -771,6 +789,13 @@ export interface SessionMaintenanceHost {
 	buildVisibleCompactionContext(includeUnpersisted?: boolean): Promise<SessionContext>;
 	/** Adopt a {@link buildDisplaySessionContext} result as the live history, persisting any snapshot it appended. */
 	replaceMessagesFromSessionContext(messages: AgentMessage[]): void;
+	/**
+	 * Rebuild and install the context of the route the session still serves, after a compaction a
+	 * route fit ran committed while another candidate was being prepared ({@link SessionMaintenance.fitRoute}).
+	 * The public context then matches the serving route, not the candidate. A host without it keeps
+	 * whatever the compaction installed.
+	 */
+	rebuildServingContext?(): void;
 	/** Remember a failed post-commit install so the next send rebuilds first. */
 	markContextStale(cause: unknown): void;
 	/** Install the journal's existing messages without adding a rebuilt eval snapshot. */
@@ -1133,10 +1158,15 @@ export class SessionMaintenance {
 		return this.#resolveCompactionSettings(this.#requiresVisibleCompaction());
 	}
 
+	/**
+	 * Compaction policy for `model`, the route the result is for: the candidate a fit prepares
+	 * ({@link SessionMaintenance.fitRoute}'s `routeModel`), else the active model.
+	 */
 	#resolveCompactionSettings(
 		visibleOnly: boolean,
+		routeModel?: Model,
 	): CompactionSettings & Pick<EngineCompactionSettings, "remoteEnabled"> {
-		const model = this.#model;
+		const model = routeModel ?? this.#model;
 		const settings = resolveModelCompactionSettings(this.#host.settings, model);
 		const methods = resolveCompactionMethodOrder(settings.methodOrder);
 		if (visibleOnly) {
@@ -1162,7 +1192,12 @@ export class SessionMaintenance {
 	 * window: it judges the request that went out.
 	 */
 	get #compactionWindow(): number {
-		const window = this.#model?.contextWindow ?? 0;
+		return this.#compactionWindowFor();
+	}
+
+	/** {@link #compactionWindow} for `routeModel`, the route the compaction's result is for. */
+	#compactionWindowFor(routeModel?: Model): number {
+		const window = (routeModel ?? this.#model)?.contextWindow ?? 0;
 		if (window <= 0) return window;
 		let smallest = window;
 		for (const reader of this.#host.routeReaders?.() ?? []) {
@@ -4144,7 +4179,9 @@ export class SessionMaintenance {
 	#estimateStoredContextTokens(
 		pendingMessages: AgentMessage[] = [],
 		tokenizer = this.#tokenizer,
-		messages: AgentMessage[] = this.#host.messages(),
+		messages: readonly AgentMessage[] = this.#host.messages(),
+		/** The non-message surface counted with them: a candidate's prepared one, else the live one. */
+		source: NonMessageTokenSource = this.#host.nonMessageTokenSource(),
 	): number {
 		// Local counting is the whole point of this arm: provider usage is
 		// exactly what it must not trust. Exclude encrypted reasoning
@@ -4156,7 +4193,7 @@ export class SessionMaintenance {
 		// reasoning tokens (see MessageCountOptions.excludeEncryptedReasoning).
 		const opts = { excludeEncryptedReasoning: true } as const;
 		return (
-			computeNonMessageTokens(this.#host.nonMessageTokenSource(), tokenizer, this.#host.settings.revision) +
+			computeNonMessageTokens(source, tokenizer, this.#host.settings.revision) +
 			tokenizer.countMessages(messages, opts) +
 			tokenizer.countMessages(pendingMessages, opts)
 		);
@@ -5984,17 +6021,7 @@ export class SessionMaintenance {
 		);
 		const messages = this.#host.messages();
 		const activeExcludedMessage = excludedMessage && messages.includes(excludedMessage) ? excludedMessage : undefined;
-		// The local floor counts what `model` itself would be sent: another reader
-		// drops the active model's natively replayed reasoning, a cold session
-		// drops its own, a reader without image input gets each archive as text,
-		// and a request that carries no images sends each as its placeholder text.
-		const tokenizerOptions = {
-			nativeHistoryReplay: openAIResponsesReplaysNativeHistory(model, this.#host.providerSessionState),
-			imagePlaceholder: this.#host.agent.imagePlaceholderFor(model),
-		};
-		const tokenizer = this.#tokenizer.countsAlike(model, tokenizerOptions)
-			? this.#tokenizer
-			: new Tokenizer(model, tokenizerOptions);
+		const tokenizer = this.#readerTokenizer(model);
 		if (!this.#host.sessionManager.isHistoryLoaded()) {
 			this.#host.sessionManager.readReducer(modelContextReducer, { model });
 		}
@@ -6030,17 +6057,64 @@ export class SessionMaintenance {
 				tokenizer.countMessages(sentMessages);
 			return readerTokens <= fitBudget;
 		}
-		// The status count is the active model's figure: its tokenizer counts
-		// everything after the provider usage it anchors on, or all of it when
-		// nothing anchors. It describes what `model` is sent only when `model` is
-		// the active model and produced that usage.
+		const readerMessages = this.#messagesAsRead(messages, branch, model);
+		return this.#requestFitsWindow({
+			model,
+			tokenizer,
+			messages: readerMessages,
+			source: this.#host.nonMessageTokenSource(),
+			fitBudget,
+			excludedMessage: activeExcludedMessage,
+			usageDescribesModel: this.#usageDescribesModel(messages, model),
+		});
+	}
+
+	/**
+	 * A tokenizer that counts what `model` itself would be sent: another reader drops the active
+	 * model's natively replayed reasoning, a cold session drops its own, a reader without image
+	 * input gets each archive as text, and a request that carries no images sends each as its
+	 * placeholder text. The session's own tokenizer when it counts alike.
+	 */
+	#readerTokenizer(model: Model): Tokenizer {
+		const options = {
+			nativeHistoryReplay: openAIResponsesReplaysNativeHistory(model, this.#host.providerSessionState),
+			imagePlaceholder: this.#host.agent.imagePlaceholderFor(model),
+		};
+		return this.#tokenizer.countsAlike(model, options) ? this.#tokenizer : new Tokenizer(model, options);
+	}
+
+	/**
+	 * Whether the transcript's provider usage describes what `model` is sent. The status count is the
+	 * active model's figure: its tokenizer counts everything after the provider usage it anchors on,
+	 * or all of it when nothing anchors. It describes what `model` is sent only when `model` is the
+	 * active model and produced that usage.
+	 */
+	#usageDescribesModel(messages: readonly AgentMessage[], model: Model): boolean {
 		const anchor = findTranscriptUsageAnchor(messages);
-		const usageDescribesModel =
+		return (
 			this.#model?.api === model.api &&
 			modelsAreEqual(this.#model, model) &&
-			(!anchor || isTurnOnRouteOrOwnApi(anchor.message, model, resolveKimiApiFormat(this.#host.settings)));
-		const readerMessages = this.#messagesAsRead(messages, branch, model);
-		if (!usageDescribesModel) {
+			(!anchor || isTurnOnRouteOrOwnApi(anchor.message, model, resolveKimiApiFormat(this.#host.settings)))
+		);
+	}
+
+	/**
+	 * Whether a request of `messages`, as `model` reads them, and the non-message surface `source`
+	 * fits `fitBudget`. Shared by {@link contextFitsModel}, which judges the installed context, and
+	 * {@link requestFits}, which judges a context and surface prepared for a candidate route.
+	 */
+	#requestFitsWindow(args: {
+		model: Model;
+		tokenizer: Tokenizer;
+		messages: readonly AgentMessage[];
+		source: NonMessageTokenSource;
+		fitBudget: number;
+		/** The failed assistant turn the request leaves out; already known to be one of `messages`. */
+		excludedMessage: AssistantMessage | undefined;
+		usageDescribesModel: boolean;
+	}): boolean {
+		const { model, tokenizer, messages, source, fitBudget, excludedMessage } = args;
+		if (!args.usageDescribesModel) {
 			// No usage describes the request, so count all of it. The local floor leaves to usage the
 			// native content a turn replays (signed or redacted reasoning, Anthropic server-tool blocks),
 			// and `model` can replay it too: the turn's own model keeps the reasoning, and so does a sibling
@@ -6048,9 +6122,9 @@ export class SessionMaintenance {
 			// thinking (`dropsForeignThinking`); an Anthropic model on the same provider keeps the
 			// server-tool blocks. Its tokenizer charges only what `model`'s request carries.
 			const readerTokens =
-				computeNonMessageTokens(this.#host.nonMessageTokenSource(), tokenizer, this.#host.settings.revision) +
-				tokenizer.countMessages(readerMessages) -
-				(activeExcludedMessage ? tokenizer.countMessage(activeExcludedMessage) : 0);
+				computeNonMessageTokens(source, tokenizer, this.#host.settings.revision) +
+				tokenizer.countMessages(messages) -
+				(excludedMessage ? tokenizer.countMessage(excludedMessage) : 0);
 			return readerTokens <= fitBudget;
 		}
 		// The figure adds the anchor turn's answer as the active model's next
@@ -6059,35 +6133,98 @@ export class SessionMaintenance {
 		// `model`'s count of it. The failed turn otherwise comes off the figure at
 		// the active model's count, as the status count added it, and off the
 		// floor at `model`'s.
-		const answer = this.#host.getContextAnswer({ tokenizer, model, excludedMessage: activeExcludedMessage });
+		const answer = this.#host.getContextAnswer({ tokenizer, model, excludedMessage });
 		const providerExcludedTokens =
-			activeExcludedMessage && activeExcludedMessage !== answer?.message
-				? this.#tokenizer.countMessage(activeExcludedMessage)
-				: 0;
+			excludedMessage && excludedMessage !== answer?.message ? this.#tokenizer.countMessage(excludedMessage) : 0;
 		const usageTokens =
-			(this.#host.getContextUsage({ contextWindow })?.tokens ?? 0) -
+			(this.#host.getContextUsage({ contextWindow: model.contextWindow ?? 0 })?.tokens ?? 0) -
 			providerExcludedTokens +
 			(answer ? answer.readerTokens - answer.tokens : 0);
 		const residualTokens = compactionContextTokens(
 			usageTokens,
-			this.#estimateStoredContextTokens([], tokenizer, readerMessages) -
-				(activeExcludedMessage
-					? tokenizer.countMessage(activeExcludedMessage, { excludeEncryptedReasoning: true })
-					: 0),
+			this.#estimateStoredContextTokens([], tokenizer, messages, source) -
+				(excludedMessage ? tokenizer.countMessage(excludedMessage, { excludeEncryptedReasoning: true }) : 0),
 		);
 		return residualTokens <= fitBudget;
 	}
 
 	/**
-	 * Makes the context fit `model`, the route a run is about to serve on, before the run's first
-	 * request. Compaction uses a method and a window the whole chain reads ({@link #compactionSettings},
-	 * {@link #compactionWindow}), so this is for a session compacted before that rule or before its chain
-	 * changed: for example a Claude route after OpenAI's remote compaction, which Claude cannot read, so
-	 * its context is the history behind that compaction. `model` is the active model already, so each
-	 * method and summary model is chosen for the model that reads the result, and the history behind
-	 * an unreadable compaction is what gets compacted. The configured methods run in their order, with Auto-Compact
-	 * off too, each handing on to the next when its result still does not fit. True when the context
-	 * fits `model`.
+	 * Whether the request prepared for a candidate route fits that candidate: its own context
+	 * (`request.context`, built for the candidate) and its own request surface (`request.view`, the
+	 * system prompt and the tool schemas its next request declares), measured against the
+	 * candidate's usable window and its own compaction policy. Nothing of the route that still
+	 * serves is read, so a fit before the install judges the request that would go out.
+	 * `excludedMessage` is a failed assistant turn the request leaves out, as in
+	 * {@link contextFitsModel}. An unknown window reports a fit, as there is no budget to judge.
+	 */
+	requestFits(request: RouteFitRequest, excludedMessage?: AssistantMessage): boolean {
+		const model = request.candidate;
+		const contextWindow = model.contextWindow ?? 0;
+		if (contextWindow <= 0) return true;
+		const settings = this.#resolveCompactionSettings(this.#requiresVisibleCompaction(), model);
+		const fitBudget = Math.max(0, contextWindow - resolveBudgetReserveTokens(contextWindow, settings));
+		const messages = request.context.messages;
+		return this.#requestFitsWindow({
+			model,
+			tokenizer: this.#readerTokenizer(model),
+			messages,
+			source: requestSurfaceSource(request.view, model),
+			fitBudget,
+			excludedMessage: excludedMessage && messages.includes(excludedMessage) ? excludedMessage : undefined,
+			usageDescribesModel: this.#usageDescribesModel(messages, model),
+		});
+	}
+
+	/**
+	 * Fits the request prepared for a candidate route, before anything of it is installed: its own
+	 * context and its own request surface, against the candidate's window and compaction policy
+	 * ({@link requestFits}). When they do not fit, one compaction runs for the candidate — its
+	 * methods, its eligibility and its window, not the serving model's — and commits on the
+	 * conversation. That commit moves the journal the candidate's context was built from, so the
+	 * answer is `compacted`: the caller prepares the context and the surface again and fits again
+	 * (design section 3b steps 2-3). The context of the route still serving is rebuilt first
+	 * ({@link SessionMaintenanceHost.rebuildServingContext}), so the public context matches the
+	 * route that serves. `overflow` when no compaction changed the history: nothing of the candidate
+	 * is installed, and the previous route and its context stay.
+	 */
+	async fitRoute(
+		request: RouteFitRequest,
+		signal?: AbortSignal,
+		walkAwaits?: ManualPass,
+	): Promise<{ kind: "fits" } | { kind: "compacted" } | { kind: "overflow" }> {
+		// A run that fits while a record is held (one the terminal's release started, or a run beside a handoff) waits
+		// for the record's settle first (for a release, bounded by its walk), then reads the history the record left.
+		// A compaction's record before its release is not waited for, after any wait either: it stops this run and
+		// awaits its end. Neither is a run whose own signal aborted: it goes no further (the fit is moot).
+		const wait = await this.#waitForRecordsBeforeTurnMaintenance(signal, walkAwaits);
+		if (wait !== "clear") return { kind: "fits" };
+		if (this.requestFits(request)) return { kind: "fits" };
+		const compactionBefore = getLatestCompactionEntry(this.#host.sessionManager.getBranch());
+		// The run goes on by itself: no continuation of the compaction's own.
+		const result = await this.runAutoCompaction("overflow", false, {
+			suppressContinuation: true,
+			phase: "mid_turn",
+			detachPostCommit: true,
+			routeFit: true,
+			routeModel: request.candidate,
+			turnSignal: signal,
+			walkAwaits,
+		});
+		const compaction = getLatestCompactionEntry(this.#host.sessionManager.getBranch());
+		if (compaction === compactionBefore && result.historyRewritten !== true) return { kind: "overflow" };
+		this.#host.rebuildServingContext?.();
+		return { kind: "compacted" };
+	}
+
+	/**
+	 * The pre-commit-point entry of {@link fitRoute}, for the one caller that installs the route
+	 * before it fits the context (`AgentSession.#installRoute`); the route commit removes it.
+	 * `model` is the active model already, so the fit and the compaction read the live context and
+	 * the live surface: each method and summary model is chosen for the model that reads the result,
+	 * and the history behind an unreadable compaction is what gets compacted — for example a Claude
+	 * route after OpenAI's remote compaction, which Claude cannot read. The configured methods run
+	 * in their order, with Auto-Compact off too, each handing on to the next when its result still
+	 * does not fit. True when the context fits `model`.
 	 */
 	async fitContextToRoute(model: Model, signal?: AbortSignal, walkAwaits?: ManualPass): Promise<boolean> {
 		// A run that fits while a record is held (one the terminal's release started, or a run beside a handoff) waits
@@ -7242,11 +7379,18 @@ export class SessionMaintenance {
 			excludeMediaMethods?: boolean;
 			/**
 			 * This call makes the context fit the route a run is about to serve on
-			 * ({@link fitContextToRoute}). It bypasses the Auto-Compact toggle, as an explicit
-			 * `new_context` request does: with the toggle off the run would otherwise send a context
-			 * its route cannot take.
+			 * ({@link fitRoute}, {@link fitContextToRoute}). It bypasses the Auto-Compact toggle, as an
+			 * explicit `new_context` request does: with the toggle off the run would otherwise send a
+			 * context its route cannot take.
 			 */
 			routeFit?: boolean;
+			/**
+			 * The route this compaction's result is for: the candidate of a route fit, which is not the
+			 * model that still serves. Its compaction settings, its window and its method eligibility
+			 * decide the pass, so a candidate never compacts under the serving model's policy. The
+			 * active model when it is left out.
+			 */
+			routeModel?: Model;
 			/**
 			 * An idle pass's: it ends the read of the older entries, and the pass then returns with no compaction and
 			 * no event, since it has shown nothing yet.
@@ -7284,7 +7428,9 @@ export class SessionMaintenance {
 			}
 		}
 		visibleOnly ||= this.#requiresVisibleCompaction();
-		let compactionSettings = this.#resolveCompactionSettings(visibleOnly);
+		// Every policy read below is the route's, the candidate of a route fit included.
+		const policyModel = options.routeModel ?? this.#model;
+		let compactionSettings = this.#resolveCompactionSettings(visibleOnly, policyModel);
 		// An explicit model-requested rollover bypasses the Auto-Compact toggle;
 		// automatic threshold rollover stays gated exactly as before.
 		const explicitNewContextRequest = options.explicitNewContextRequest === true;
@@ -7299,7 +7445,7 @@ export class SessionMaintenance {
 				throw error;
 			}
 			visibleOnly ||= this.#requiresVisibleCompaction();
-			compactionSettings = this.#resolveCompactionSettings(visibleOnly);
+			compactionSettings = this.#resolveCompactionSettings(visibleOnly, policyModel);
 		}
 		if (options.readSignal?.aborted) return COMPACTION_CHECK_NONE;
 		// Every threshold caller and strategy goes through here, so the fixed-context gate lives here once.
@@ -7333,7 +7479,7 @@ export class SessionMaintenance {
 				!isCompactionMethodUsable(
 					candidate,
 					reason,
-					this.#model,
+					policyModel,
 					compactionSettings,
 					options.excludeMediaMethods === true,
 				)
@@ -7352,7 +7498,7 @@ export class SessionMaintenance {
 						isCompactionMethodUsable(
 							next,
 							reason,
-							liveModel,
+							policyModel,
 							compactionSettings,
 							options.excludeMediaMethods === true,
 						),
@@ -7824,7 +7970,7 @@ export class SessionMaintenance {
 							snapcompactResult = undefined;
 						}
 						if (snapcompactResult) {
-							const ctxWindow = this.#compactionWindow;
+							const ctxWindow = this.#compactionWindowFor(options.routeModel);
 							const budget =
 								ctxWindow > 0
 									? ctxWindow - effectiveReserveTokens(ctxWindow, effectiveSettings)
@@ -7917,7 +8063,7 @@ export class SessionMaintenance {
 											isCompactionMethodUsable(
 												next,
 												reason,
-												this.#model,
+												policyModel,
 												compactionSettings,
 												options.excludeMediaMethods === true,
 											),
@@ -8307,7 +8453,7 @@ export class SessionMaintenance {
 						isCompactionMethodUsable(
 							next,
 							reason,
-							this.#model,
+							policyModel,
 							compactionSettings,
 							options.excludeMediaMethods === true,
 						),
