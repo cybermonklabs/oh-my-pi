@@ -53,6 +53,7 @@
 
 ### Fixed
 
+- An OpenAI refusal in an OpenAI Responses stream is no longer retried and reports `cyber_policy` when the failed event names it only in its top-level `code`.
 - Returning to an Anthropic model after a long stretch on another model can reuse the earlier cached prompt when its contents are unchanged.
 - Returning to an Anthropic model can now reuse the earlier cached prompt when the provider reports several eligible thinking-block drops.
 - OpenAI Responses turns that `max_output_tokens` cuts inside a function call now end with `length` instead of running the unfinished call.
