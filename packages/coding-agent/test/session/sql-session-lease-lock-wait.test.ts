@@ -3,7 +3,8 @@
  * waits. The refused write changed nothing and says nothing of the owner, so the session keeps its id and its claim, and
  * the entries the write carried are sent again until they land or one lease expiry has passed. A claim whose wait passed
  * its bound reads whose row it is: a row that names its own store keeps the session, which then writes only once a
- * claim has succeeded. PostgreSQL only, when `OMP_TEST_SQL_POSTGRES_URL` names a database.
+ * claim has succeeded. A held claim that lapses confirms again under the advisory lock before it writes, even when
+ * a late heartbeat refreshed its row. PostgreSQL only, when `OMP_TEST_SQL_POSTGRES_URL` names a database.
  */
 import { describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
@@ -167,6 +168,28 @@ function editStoredTurn(manager: SessionManager, text: string): void {
 	const turn = manager.getEntries().find(entry => entry.id === "m1");
 	if (turn?.type !== "message" || turn.message.role !== "user") throw new Error("Expected the stored user turn");
 	(turn.message as UserMessage).content = text;
+}
+
+/** Wait until the last heartbeat of the session's lease row is more than `ms` old on the database clock. */
+async function rowOlderThan(db: LeaseDb, ms: number): Promise<void> {
+	await until(async () => ((await db.leases(ID))[0]?.ageMs ?? 0) > ms, 15_000, {
+		what: `the lease row to be over ${ms} ms old`,
+	});
+}
+
+/** A store that holds no claim on the session. At the closed gate its write stops in its transaction, admitted. */
+async function openOlderWriter(db: LeaseDb, lease = STILL): Promise<{ older: SqlSessionStorage; gate: GatedClient }> {
+	const foreignFence = new RegExp(`FROM (?:"[^"]+"\\.)?${db.leaseTable} WHERE session_id = .* AND holder <> `);
+	let gate: GatedClient | undefined;
+	const older = await db.open({
+		lease,
+		wrap: client => {
+			gate = gatedClient(client, foreignFence);
+			return gate.client;
+		},
+	});
+	if (!gate) throw new Error("the older writer's client was not gated");
+	return { older, gate };
 }
 
 describe.skipIf(!url)("a close behind a lock of its session's lease row", () => {
@@ -715,6 +738,119 @@ describe.skipIf(!url)("a live session's write behind a lock of its lease row", (
 		}).toEqual({ checks: 2, left: [], stored: transcript(ID, "original user turn") });
 		release?.();
 	}, 30_000);
+
+	// If this regresses, the session is told that its entry is saved, and the older write then erases it.
+	it("writes nothing under a claim that lapsed behind the lock while an older write without a claim is open, though a heartbeat made its own row fresh again, and stores the entry once after it", async () => {
+		await using db = await openLeaseDb("postgres", url ?? "");
+		const lease = { expiryMs: 6000, heartbeatMs: 500 };
+		const { file, storage, manager, notices } = await resumed(db, lease);
+		// This store claims nothing, so its heartbeat interval only sets how long the server lets its open write idle.
+		const { older, gate } = await openOlderWriter(db, { ...lease, heartbeatMs: 1 });
+		const row = async () => (await db.leases(ID)).map(({ holder, ageMs }) => ({ holder, fresh: ageMs < 2000 }));
+		const [held] = await db.leases(ID);
+		let olderWrite: Promise<unknown> = Promise.resolve();
+		try {
+			const unlock = await db.lockLeaseRow(ID);
+			try {
+				// The claim is still proven, and lapses while the entry waits 2 s at its fence.
+				await rowOlderThan(db, 4300);
+				const retry = retryStarted(storage);
+				manager.appendMessage(userTurn(TEXT));
+				await rowOlderThan(db, lease.expiryMs);
+				gate.close();
+				olderWrite = settled(older.writeText(file, transcript(ID, "older write without a claim")));
+				await gate.paused();
+				await retry;
+			} finally {
+				await unlock();
+			}
+			await until(async () => (await row()).some(({ fresh }) => fresh), 5000, {
+				what: "a heartbeat to refresh the row",
+			});
+			// The session sends the entry again every 250 ms. An entry that no lock refuses is stored well before 1.5 s.
+			await until(async () => (await occurrences(db, file, TEXT)) > 0, 1500).catch(() => undefined);
+			expect({
+				stored: (await db.row(file))?.content,
+				row: await row(),
+				lost: storage.sessionClaimLost?.(ID),
+			}).toEqual({
+				stored: transcript(ID, "original user turn"),
+				row: [{ holder: held?.holder, fresh: true }],
+				lost: false,
+			});
+
+			gate.open();
+			expect(await olderWrite).toBe("done");
+			expect({
+				flushed: await settled(manager.flush()),
+				stored: await occurrences(db, file, TEXT),
+				id: manager.getSessionId(),
+				paths: await db.paths(),
+				notices,
+				lost: storage.sessionClaimLost?.(ID),
+			}).toEqual({ flushed: "done", stored: 1, id: ID, paths: [file], notices: [], lost: false });
+			await manager.close();
+		} finally {
+			gate.open();
+			await olderWrite;
+		}
+	}, 60_000);
+
+	// A full write and an append check their lease in different round trips.
+	for (const kind of ["full write", "append"] as const) {
+		it(`refuses for now a ${kind} whose claim lapsed while its lease check waited, when an older write without a claim was let through meanwhile`, async () => {
+			await using db = await openLeaseDb("postgres", url ?? "");
+			const lease = { expiryMs: 4000, heartbeatMs: 500 };
+			const storage = await db.open({ lease });
+			const file = sessionFile(db);
+			const release = await storage.acquireSessionClaim?.(ID, file);
+			await storage.writeText(file, transcript(ID, "original user turn"));
+			await storage.drain();
+			const { older, gate } = await openOlderWriter(db, { ...lease, heartbeatMs: 1 });
+			const writer = storage.openWriter(file);
+			let olderWrite: Promise<unknown> = Promise.resolve();
+			let newerWrite: unknown;
+			let storedMeanwhile: string | undefined;
+			try {
+				const unlock = await db.lockLeaseRow(ID);
+				let writing: Promise<unknown>;
+				try {
+					await rowOlderThan(db, 2700);
+					writing = settled(
+						kind === "append"
+							? writer.append('{"type":"late","id":"l1"}\n')
+							: storage.writeText(file, transcript(ID, "newer write under the claim")),
+					);
+					await rowOlderThan(db, lease.expiryMs);
+					gate.close();
+					olderWrite = settled(older.writeText(file, transcript(ID, "older write without a claim")));
+					await gate.paused();
+				} finally {
+					await unlock();
+				}
+				newerWrite = await writing;
+				storedMeanwhile = (await db.row(file))?.content;
+			} finally {
+				gate.open();
+				await olderWrite;
+			}
+			expect({
+				refusedForNow: isSessionStoreOutage(newerWrite),
+				lost: storage.sessionClaimLost?.(ID),
+				storedMeanwhile,
+				olderWrite: await olderWrite,
+			}).toEqual({
+				refusedForNow: true,
+				lost: false,
+				storedMeanwhile: transcript(ID, "original user turn"),
+				olderWrite: "done",
+			});
+			await writer.close().catch(() => undefined);
+			await storage.writeText(file, transcript(ID, "newer write under the claim"));
+			expect((await db.row(file))?.content).toBe(transcript(ID, "newer write under the claim"));
+			release?.();
+		}, 60_000);
+	}
 });
 
 describe.skipIf(!url)("a claim whose wait for a lock of its own lease row passed its bound", () => {
@@ -773,21 +909,6 @@ describe.skipIf(!url)("a claim whose wait for a lock of its own lease row passed
 			expect((await db.row(file))?.content).toBe(transcript(ID, "written under the claim"));
 			again?.();
 		}, 60_000);
-	}
-
-	/** A store that holds no claim on the session. At the closed gate its write stops in its transaction, admitted. */
-	async function openOlderWriter(db: LeaseDb): Promise<{ older: SqlSessionStorage; gate: GatedClient }> {
-		const foreignFence = new RegExp(`FROM (?:"[^"]+"\\.)?${db.leaseTable} WHERE session_id = .* AND holder <> `);
-		let gate: GatedClient | undefined;
-		const older = await db.open({
-			lease: STILL,
-			wrap: client => {
-				gate = gatedClient(client, foreignFence);
-				return gate.client;
-			},
-		});
-		if (!gate) throw new Error("the older writer's client was not gated");
-		return { older, gate };
 	}
 
 	// If this regresses, the older write commits last and erases what the store already told the session it had saved.

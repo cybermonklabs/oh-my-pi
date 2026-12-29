@@ -361,7 +361,8 @@ interface DialectQueries {
 	 *   statements of its own, after it, under the row's lock;
 	 * - `locked`: the rows of the blobs `@hashes` names that the table holds,
 	 *   share-locked in `sha256` order (as {@link lockBlobs} locks them), and
-	 *   `referenced`: the references of `@path` to those blobs.
+	 *   `referenced`: the references of `@path` to every hash `@hashes` names,
+	 *   inserted once `locked` holds the rows there are.
 	 * A step runs after each step it reads. The row it returns reads `size`,
 	 * `grown` and `locked`, in that order, so the session row's lock comes
 	 * first and the blob rows' share locks next; the steps no other step reads
@@ -632,8 +633,8 @@ interface DialectQueries {
 	createRefsTable: string;
 	/** The reference table's index on `sha256` (PostgreSQL and SQLite; MySQL's is in its `CREATE TABLE`). */
 	createRefsIndex: string | undefined;
-	/** Add the reference of `@path` to `@sha256` unless it is there. */
-	insertRef: Statement;
+	/** Add the references of `@path` to `count` hashes, bound as `@h0` to `@h<count - 1>`, each unless it is there. */
+	insertRefs(count: number): Statement;
 	/** The references of `count` paths (path and hash), bound as `@p0` to `@p<count - 1>`. */
 	refsOf(count: number): Statement;
 	/**
@@ -651,7 +652,9 @@ interface DialectQueries {
 	/** Drop the reference of `@path` to `@sha256`. */
 	deleteRef: Statement;
 	/**
-	 * References of paths with no session row, excluding parted blobs' own references and the complete marker.
+	 * References of paths with no session row to blobs the table holds, excluding parted blobs' own references and the
+	 * complete marker. A reference to a blob with no row stays: only that row's lock orders its drop with a write that
+	 * creates the path again.
 	 */
 	danglingRefs: Statement;
 	/** PostgreSQL and SQLite: drop the reference of `@path` to `@sha256` while `@path` has no session row. */
@@ -853,10 +856,11 @@ interface LeaseQueries {
 	/**
 	 * PostgreSQL's session lock beside the lease row, keyed by the lease
 	 * table and `@sid` (two tables are two claim domains, so the same session
-	 * id in each takes a different lock). A claim tries it exclusively without
-	 * queuing. A fence takes it shared only for a session it does not hold:
-	 * a missing row cannot be locked, so without the advisory lock an insert
-	 * would not wait. The key is a 32-bit hash: a collision only delays claims.
+	 * id in each takes a different lock). A claim, and the confirmation of a
+	 * lapsed one, try it exclusively without queuing. A fence takes it shared
+	 * only for a session it does not hold: a missing row cannot be locked, so
+	 * without the advisory lock an insert would not wait. The key is a 32-bit
+	 * hash: a collision only delays claims.
 	 */
 	claimLock: Statement | undefined;
 	fenceLock: Statement | undefined;
@@ -1309,8 +1313,9 @@ const LEASE_SWEEP_LOCK_BOUND_MS = 2000;
  */
 const LEASE_CLAIM_LOCK_BOUND_MS = 5000;
 /**
- * How long a write's fence waits for another transaction's lock of the
- * lease row, which a takeover's update or a heartbeat in flight can hold.
+ * How long a write's fence, or the confirmation of its lapsed claim before
+ * it, waits for another transaction's lock of the lease row, which a
+ * takeover's update or a heartbeat in flight can hold.
  * On PostgreSQL a fence that waited this long refuses the write as a
  * temporary refusal and keeps the claim; on MySQL and MariaDB it refuses
  * the write as held by the other process.
@@ -1379,15 +1384,17 @@ class FenceLockRefused extends Error {
 }
 
 /**
- * A claim statement waited past its lock bound while the lease row still names this store. Whose lock it was is
- * unknown, so the claim is neither held nor refused. Never leaves the store: a write that meets it fails with
- * {@link SessionLeaseFenceTimeoutError}, with the same `cause`.
+ * A claim statement waited past its lock bound while the lease row still names this store, or the confirmation of a
+ * lapsed claim did. Whose lock it was is unknown, so the claim is neither held nor refused. Never leaves the store: a
+ * write that meets it fails with {@link SessionLeaseFenceTimeoutError}, with the same `cause`.
  */
 class OwnLeaseLocked extends Error {
 	constructor(cause: unknown) {
 		super("SqlSessionStorage: a claim waited past its bound for a lock of this store's own lease", { cause });
 	}
 }
+/** The cause of a refusal by the session's advisory lock, whose try gives no error of its own. */
+const SESSION_LOCK_BUSY = "the session's advisory lock stayed busy";
 
 /**
  * `work`'s outcome, or `"timeout"` once `ms` passed without one: the caller
@@ -2573,8 +2580,10 @@ function buildQueries(
 				(idRows ? idRule : "") +
 				`locked AS (SELECT sha256 FROM ${blobs} WHERE sha256 = ANY (CAST(@hashes AS text[])) ` +
 				"AND EXISTS (SELECT 1 FROM grown) ORDER BY sha256 FOR SHARE), " +
-				`referenced AS (INSERT INTO ${refs} (path, sha256) SELECT CAST(@path AS text), sha256 FROM locked ` +
-				"ON CONFLICT (path, sha256) DO NOTHING) " +
+				// Counting `locked` takes all its locks before the first reference goes in.
+				`referenced AS (INSERT INTO ${refs} (path, sha256) SELECT CAST(@path AS text), n.sha256 ` +
+				"FROM unnest(CAST(@hashes AS text[])) AS n (sha256) WHERE EXISTS (SELECT 1 FROM grown) " +
+				"AND (SELECT count(*) FROM locked) >= 0 ON CONFLICT (path, sha256) DO NOTHING) " +
 				"SELECT (SELECT byte_len FROM size) AS size, (SELECT byte_len FROM grown) AS byte_len, " +
 				"(SELECT array_agg(sha256) FROM locked) AS locked" +
 				(idRows
@@ -2934,10 +2943,12 @@ function buildQueries(
 				mysqlTable
 			: `CREATE TABLE IF NOT EXISTS ${refs} (path TEXT NOT NULL, sha256 TEXT NOT NULL, PRIMARY KEY (path, sha256))`,
 		createRefsIndex: mysql ? undefined : `CREATE INDEX IF NOT EXISTS ${name}_rhash ON ${refs} (sha256)`,
-		insertRef: sql(
-			`INSERT INTO ${refs} (path, sha256) VALUES (@path, @sha256) ` +
-				(mysql ? "ON DUPLICATE KEY UPDATE path = path" : "ON CONFLICT (path, sha256) DO NOTHING"),
-		),
+		insertRefs: count =>
+			sql(
+				`INSERT INTO ${refs} (path, sha256) VALUES ` +
+					`${Array.from({ length: count }, (_unused, index) => `(@path, @h${index})`).join(", ")} ` +
+					(mysql ? "ON DUPLICATE KEY UPDATE path = path" : "ON CONFLICT (path, sha256) DO NOTHING"),
+			),
 		refsOf: count => sql(`SELECT sha256, path FROM ${refs} WHERE path IN (${inList("p", count)})`),
 		referenced: count => sql(`SELECT DISTINCT sha256 FROM ${refs} WHERE sha256 IN (${inList("h", count)})`),
 		referenceRoots: sql(`SELECT DISTINCT r.sha256 AS sha256 FROM ${refs} AS r JOIN ${table} AS f ON f.path = r.path`),
@@ -2946,7 +2957,8 @@ function buildQueries(
 		danglingRefs: sql(
 			`SELECT r.path AS path, r.sha256 AS sha256 FROM ${refs} AS r ` +
 				`WHERE r.path <> '${REFS_COMPLETE_PATH}' AND substr(r.path, 1, ${BLOB_PARTS_PATH.length}) <> '${BLOB_PARTS_PATH}' ` +
-				`AND NOT EXISTS (SELECT 1 FROM ${table} AS f WHERE f.path = r.path)`,
+				`AND NOT EXISTS (SELECT 1 FROM ${table} AS f WHERE f.path = r.path) ` +
+				`AND EXISTS (SELECT 1 FROM ${blobs} AS b WHERE b.sha256 = r.sha256)`,
 		),
 		// The statement looks for the session row again: PostgreSQL's look sees every commit before it, and SQLite
 		// runs one writer at a time. MySQL's sweep reads the rows itself and drops each reference by its key (see
@@ -4096,9 +4108,17 @@ interface LeaseClaim {
 	 * `performance.now()` until which the claim is proven: the send time of the
 	 * last heartbeat (or claim statement) the database answered, plus the
 	 * expiry less one heartbeat interval. A claim past it is lapsed, not lost:
-	 * its writes wait for the next answered heartbeat.
+	 * its writes wait for the next answered heartbeat, and on PostgreSQL then
+	 * for a confirmation (see {@link lapsed}).
 	 */
 	validUntil: number;
+	/**
+	 * Whether a heartbeat was answered only after {@link validUntil} had passed. The row may have been expired before
+	 * it, and a write without a claim that was let through then can still be open.
+	 */
+	lapsed: boolean;
+	/** The confirmation of the lapsed claim in flight, which every write that needs one shares. */
+	confirming: Promise<void> | undefined;
 	/** How long the claim may wait or retry behind another transaction (see {@link LEASE_CLAIM_LOCK_BOUND_MS}). */
 	readonly lockBoundMs: number;
 	/** A SQLite claim's OS lock, shared with every store of this process on that database file. */
@@ -4464,6 +4484,8 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				attempt: undefined,
 				heldRound: 0,
 				validUntil: Number.POSITIVE_INFINITY,
+				lapsed: false,
+				confirming: undefined,
 				lockBoundMs: Math.max(1, Math.ceil(lockBoundMs)),
 				lock,
 				after: this.#releases.get(leaseId),
@@ -4918,36 +4940,12 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		const { claimLock } = lease;
 		try {
 			if (claimLock) {
-				let answered = false;
-				do {
-					const result = await this.#postgres("claim", "write", async transaction => {
-						const [row] = (await run(transaction, claimLock, values)) as Array<{ locked?: unknown }>;
-						// The try answers one boolean row; anything else is no answer about the lock, never a busy one.
-						if (typeof row?.locked !== "boolean") {
-							throw new Error(`the session lock's try answered ${JSON.stringify(row ?? null)}`);
-						}
-						if (!row.locked) return undefined;
-						const left = Math.max(1, Math.ceil(deadline - performance.now()));
-						await transaction.unsafe(`SET LOCAL lock_timeout = ${left}`);
-						sentAt = performance.now();
-						return (await run(transaction, lease.claim, values)).length > 0;
-					});
-					if (result !== undefined) {
-						held = result;
-						answered = true;
-						break;
-					}
-					// The busy attempt has committed without changing the lease. Sleep without a reservation.
-					const left = deadline - performance.now();
-					if (left <= 0) break;
-					await Bun.sleep(Math.min(NOWAIT_RETRY_MS, left));
-				} while (performance.now() < deadline);
-				if (!answered) {
-					// The session's advisory lock was busy at each try until the claim's bound ran out: another claim of the
-					// session in flight, or a write made without its claim (one a process that died left open on the server,
-					// say) holds it. That is lock contention, as a lock timeout on the row is.
-					return await this.#claimLockedOut(claim, new Error("the session's advisory lock stayed busy"));
-				}
+				const answer = await this.#underClaimLock(claimLock, lease.claim, values, deadline);
+				// The session's advisory lock was busy at each try until the claim's bound ran out: another claim of the
+				// session in flight, or a write made without its claim (one a process that died left open on the server,
+				// say) holds it. That is lock contention, as a lock timeout on the row is.
+				if (!answer) return await this.#claimLockedOut(claim, new Error(SESSION_LOCK_BUSY));
+				({ sentAt, wrote: held } = answer);
 			} else {
 				for (let attempt = 1; ; attempt++) {
 					try {
@@ -4984,6 +4982,40 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		}
 		if (held) claim.validUntil = sentAt + this.#expiryMs - this.#heartbeatMs;
 		return held;
+	}
+
+	/**
+	 * PostgreSQL: run `write`, a statement that writes the lease row of `@sid`, in a transaction that holds the
+	 * session's advisory lock exclusively. A busy lock is tried again in a new transaction until `deadline`, which also
+	 * bounds the statement's wait for the row. Answers when the statement was sent and whether it wrote the row, or
+	 * `undefined` when the advisory lock stayed busy.
+	 */
+	async #underClaimLock(
+		claimLock: Statement,
+		write: Statement,
+		values: StatementValues,
+		deadline: number,
+	): Promise<{ sentAt: number; wrote: boolean } | undefined> {
+		do {
+			const answer = await this.#postgres("claim", "write", async transaction => {
+				const [row] = (await run(transaction, claimLock, values)) as Array<{ locked?: unknown }>;
+				// The try answers one boolean row; anything else is no answer about the lock, never a busy one.
+				if (typeof row?.locked !== "boolean") {
+					throw new Error(`the session lock's try answered ${JSON.stringify(row ?? null)}`);
+				}
+				if (!row.locked) return undefined;
+				const left = Math.max(1, Math.ceil(deadline - performance.now()));
+				await transaction.unsafe(`SET LOCAL lock_timeout = ${left}`);
+				const sentAt = performance.now();
+				return { sentAt, wrote: (await run(transaction, write, values)).length > 0 };
+			});
+			if (answer) return answer;
+			// The busy attempt has committed without changing the lease. Sleep without a reservation.
+			const left = deadline - performance.now();
+			if (left <= 0) return undefined;
+			await Bun.sleep(Math.min(NOWAIT_RETRY_MS, left));
+		} while (performance.now() < deadline);
+		return undefined;
 	}
 
 	/**
@@ -5075,8 +5107,12 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			const validUntil = sentAt + this.#expiryMs - this.#heartbeatMs;
 			for (const claim of this.#leases.values()) {
 				if (claim.state !== "held" || claim.heldRound >= round) continue;
-				if (alive.has(claim.sessionId)) claim.validUntil = Math.max(claim.validUntil, validUntil);
-				else this.#markLost(claim);
+				if (!alive.has(claim.sessionId)) {
+					this.#markLost(claim);
+					continue;
+				}
+				claim.lapsed ||= performance.now() > claim.validUntil;
+				claim.validUntil = Math.max(claim.validUntil, validUntil);
 			}
 			if (performance.now() >= this.#leaseSweepAt && !this.#leaseSweeping) {
 				this.#leaseSweepAt = performance.now() + LEASE_SWEEP_INTERVAL_MS;
@@ -5260,7 +5296,10 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * bound its session set ({@link boundLeaseWait}). A longer wait would hold
 	 * the write for an outage; past it a held claim's write runs, and the lease
 	 * row it checks decides, while a claim still unanswered behind a lock of
-	 * this store's own lease refuses the write as a timed out fence does.
+	 * this store's own lease refuses the write as a timed out fence does. On
+	 * PostgreSQL the write of a lapsed claim confirms it first, after either
+	 * end of that wait (see {@link #confirmClaim}), and is refused the same
+	 * way while it cannot.
 	 */
 	async #awaitClaims(fences: readonly LeaseFence[]): Promise<void> {
 		for (const fence of fences) {
@@ -5270,16 +5309,62 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				startedAt + this.#expiryMs,
 				this.#leaseWaitBounds.get(file) ?? Number.POSITIVE_INFINITY,
 			);
-			const held = await this.#ensureClaimed(claim, until).catch((err: unknown) => {
+			const refuseLocked = (err: unknown): never => {
 				throw err instanceof OwnLeaseLocked ? this.#fenceTimeout(fence, err.cause) : err;
-			});
+			};
+			const held = await this.#ensureClaimed(claim, until).catch(refuseLocked);
 			if (!held) throw new SessionLeaseLostError(file, claim.sessionId);
 			if (this.#gate !== "row") continue;
 			while (claim.state === "held" && performance.now() > claim.validUntil && performance.now() < until) {
 				await Bun.sleep(LAPSE_POLL_MS);
 			}
+			if (claim.state === "held" && this.#needsConfirming(claim)) {
+				await this.#confirmClaim(claim).catch(refuseLocked);
+			}
 			if (claim.state === "lost") throw new SessionLeaseLostError(file, claim.sessionId);
 		}
+	}
+
+	/**
+	 * Whether a write without a claim, let through while `claim`'s row was expired, can still be open. Only on
+	 * PostgreSQL does such a write leave the row unlocked, so that a heartbeat passes it; on MySQL and MariaDB it
+	 * share-locks the row, and the heartbeat's update waits for it.
+	 */
+	#needsConfirming(claim: LeaseClaim): boolean {
+		return this.#q.lease?.claimLock !== undefined && (claim.lapsed || performance.now() > claim.validUntil);
+	}
+
+	/** Prove again that no other write of the lapsed `claim`'s session is open, once for every write that waits. */
+	#confirmClaim(claim: LeaseClaim): Promise<void> {
+		claim.confirming ??= this.#refreshUnderClaimLock(claim).finally(() => {
+			claim.confirming = undefined;
+		});
+		return claim.confirming;
+	}
+
+	/**
+	 * Refresh the lapsed `claim`'s row under the session's exclusive advisory lock. A write without a claim holds that
+	 * lock shared until it ends, so none is open then, and a later one finds the row fresh. The row is only updated,
+	 * never inserted or taken over: once it is gone or names another holder, that holder may have written, and the claim
+	 * is lost. Throws {@link OwnLeaseLocked} when a lock outlasts {@link LEASE_FENCE_LOCK_BOUND_MS}.
+	 */
+	async #refreshUnderClaimLock(claim: LeaseClaim): Promise<void> {
+		const lease = this.#q.lease;
+		if (!lease?.claimLock) return;
+		const values = { sid: claim.sessionId, sid0: claim.sessionId, holder: this.#holder };
+		const deadline = performance.now() + LEASE_FENCE_LOCK_BOUND_MS;
+		const answer = await this.#underClaimLock(lease.claimLock, lease.heartbeat(1), values, deadline).catch(
+			(err: unknown) => {
+				throw isLockTimeoutError(err) ? new OwnLeaseLocked(err) : err;
+			},
+		);
+		if (!answer) throw new OwnLeaseLocked(new Error(SESSION_LOCK_BUSY));
+		if (!answer.wrote) {
+			this.#markLost(claim);
+			return;
+		}
+		claim.lapsed = false;
+		claim.validUntil = Math.max(claim.validUntil, answer.sentAt + this.#expiryMs - this.#heartbeatMs);
 	}
 
 	/** {@link SessionStorage.boundLeaseWait}. */
@@ -5346,7 +5431,8 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * write that follows waits as that default says. On MySQL and MariaDB a
 	 * refused read before `deadline` throws {@link FenceLockRefused}, so the
 	 * caller runs the whole transaction again; one at or past it refuses the
-	 * write. A PostgreSQL read that times out throws {@link SessionLeaseFenceTimeoutError}.
+	 * write. A PostgreSQL read that times out throws {@link SessionLeaseFenceTimeoutError},
+	 * and so does a claim that lapsed while the fences waited (see {@link #refuseLapsed}).
 	 */
 	async #runFences(
 		transaction: SqlSessionStorageTransaction,
@@ -5375,6 +5461,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			}
 			throw this.#fenceRefusal(fence);
 		}
+		this.#refuseLapsed(fences);
 		if (postgres) await transaction.unsafe("SET LOCAL lock_timeout TO DEFAULT");
 	}
 
@@ -5382,6 +5469,17 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	#fenceRefusal({ claim, sessionId, file }: LeaseFence): SessionLeaseLostError {
 		if (claim) this.#markLost(claim);
 		return new SessionLeaseLostError(file, sessionId);
+	}
+
+	/**
+	 * Refuse a write for now when a claim of `fences` lapsed before its fence was answered: the row the fence found can
+	 * have been expired during that wait, and a write without a claim let through.
+	 */
+	#refuseLapsed(fences: readonly LeaseFence[]): void {
+		for (const fence of fences) {
+			if (!fence.claim || !this.#needsConfirming(fence.claim)) continue;
+			throw this.#fenceTimeout(fence, new Error("the claim lapsed before its lease check was answered"));
+		}
 	}
 
 	/**
@@ -5431,6 +5529,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 							// The fence's last statement, before the bound goes back: a held row, or another holder's.
 							const found = (answers.at(-2) ?? []).length > 0;
 							if (fence.claim ? !found : found) throw this.#fenceRefusal(fence);
+							this.#refuseLapsed([fence]);
 						}
 						await work(transaction);
 					},
@@ -7449,9 +7548,9 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * id row of bytes that land at offset 0 (the session id their header
 	 * names is read here only where the caller expected them there:
 	 * `expectedSize` 0) or of bytes that complete the header line, and the
-	 * references of the blobs of `named` that the table holds. The statement
-	 * carries the parts from the first while they and the named hashes take
-	 * at most {@link #pgStatementBytes}, and at most the largest rung of
+	 * references of every hash of `named`. The statement carries the parts
+	 * from the first while they and the named hashes take at most
+	 * {@link #pgStatementBytes}, and at most the largest rung of
 	 * {@link PG_APPEND_RUNGS}, in the slots of the smallest rung that holds
 	 * them; the parts past those go in after it, each in a statement of its
 	 * own. Where the statement's snapshot did not hold the session row it
@@ -7668,18 +7767,18 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	}
 
 	/**
-	 * Reference, from `path`, each of `named` the blob table holds, with its
-	 * row locked shared until this transaction ends: a delete that would take
-	 * the row waits for this write and then sees its reference (see
+	 * Reference every hash of `named` from `path`, whether or not the blob
+	 * table holds it: a machine that has the blob can upload it later, and a
+	 * sweep that trusts the references must then find this one. The rows the
+	 * table holds are locked shared until this transaction ends: a delete that
+	 * would take one waits for this write and then sees its reference (see
 	 * {@link #deleteOrphans}); a delete that came first leaves no row, so the
 	 * write throws {@link BlobsGoneError} for the blobs of this store's it
 	 * names, unless `allowGone`, which only warns. With `replace`, `path`'s
 	 * references are replaced: they are read first, the rows of the blobs
 	 * they name are locked shared together with those of `named` (see
 	 * {@link #lockBlobRows}), and only then are those `named` lacks deleted,
-	 * each by its key, and `named`'s inserted. So every reference this deletes or inserts
-	 * names a row this transaction holds, as on every other path that
-	 * changes references.
+	 * each by its key, and `named`'s inserted.
 	 */
 	async #addRefs(
 		transaction: SqlSessionStorageTransaction,
@@ -7690,18 +7789,28 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	): Promise<void> {
 		const current = replace ? (await this.#refsOf(transaction, [path])).map(row => row.sha256) : [];
 		const locked = await this.#lockBlobRows(transaction, [...named, ...current]);
-		// Only the references the content no longer names (or whose blob is gone) go, each by its key: a delete of
-		// the path's whole range locks, on MySQL, the gap after it, even when the content names the same blobs.
-		for (const sha256 of current) {
-			if (!named.has(sha256) || !locked.has(sha256)) await run(transaction, this.#q.deleteRef, { path, sha256 });
-		}
-		for (const sha256 of named) if (locked.has(sha256)) await run(transaction, this.#q.insertRef, { path, sha256 });
 		this.#refsGone(path, named, locked, allowGone);
+		// Only the references the content no longer names go, each by its key: a delete of the path's whole range
+		// locks, on MySQL, the gap after it, even when the content names the same blobs.
+		for (const sha256 of current) {
+			if (!named.has(sha256)) await run(transaction, this.#q.deleteRef, { path, sha256 });
+		}
+		await this.#insertRefs(transaction, path, named);
 	}
 
 	/**
-	 * After a write referenced, from `path`, the blobs of `named` whose rows
-	 * it locked (`locked`): the blobs of this store's that it names and a
+	 * Insert the references of `path` to `hashes`, in `sha256` order: a delete on MySQL reads the remaining references
+	 * of its blobs in that order (see {@link #deleteOrphans}), so neither waits for the other in a cycle.
+	 */
+	async #insertRefs(transaction: SqlSessionStorageTransaction, path: string, hashes: Iterable<string>): Promise<void> {
+		for (const batch of batches([...hashes].sort(), BLOB_READ_BATCH)) {
+			await run(transaction, this.#q.insertRefs(batch.length), { path, ...listValues("h", batch) });
+		}
+	}
+
+	/**
+	 * For a write that references, from `path`, the hashes of `named` and
+	 * locked the rows of `locked`: the blobs of this store's that it names and a
 	 * delete took throw {@link BlobsGoneError}, or with `allowGone` only warn.
 	 */
 	#refsGone(path: string, named: ReadonlySet<string>, locked: ReadonlySet<string>, allowGone: boolean): void {
@@ -7769,9 +7878,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				// Inserted by another blob meanwhile: the insert took no lock on PostgreSQL, so lock it shared.
 				if (!(await insert(key, part, part.byteLength, null))) await this.#lockBlobRows(transaction, [key]);
 			}
-			for (const key of parts.keys()) {
-				await run(transaction, this.#q.insertRef, { path: `${BLOB_PARTS_PATH}${hash}`, sha256: key });
-			}
+			await this.#insertRefs(transaction, `${BLOB_PARTS_PATH}${hash}`, parts.keys());
 		});
 		return added;
 	}
@@ -7982,7 +8089,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		const opening = this.#pendingOpen();
 		if (opening) await opening;
 		await this.#transaction("blob.mark", async transaction => {
-			await run(transaction, this.#q.insertRef, { path: REFS_COMPLETE_PATH, sha256: REFS_COMPLETE_HASH });
+			await this.#insertRefs(transaction, REFS_COMPLETE_PATH, [REFS_COMPLETE_HASH]);
 		});
 	}
 
@@ -8008,11 +8115,12 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 
 	/**
 	 * `omp gc`'s sweep of the blob table: drop the references of paths that
-	 * have no session row, then delete each blob row created before `beforeMs`
-	 * that no reference names and `referenced` (the hashes GC read from
-	 * transcripts or complete references, with their listed parts) lacks, as
-	 * a session delete does (see {@link #deleteOrphans}), but for a part of a
-	 * deleted parted blob that `referenced` holds. Without `apply`, only counts.
+	 * have no session row to the blobs the table holds, then delete each blob
+	 * row created before `beforeMs` that no reference names and `referenced`
+	 * (the hashes GC read from transcripts or complete references, with their
+	 * listed parts) lacks, as a session delete does (see
+	 * {@link #deleteOrphans}), but for a part of a deleted parted blob that
+	 * `referenced` holds. Without `apply`, only counts.
 	 */
 	async sweepBlobs(referenced: ReadonlySet<string>, beforeMs: number, apply: boolean): Promise<SessionBlobSweep> {
 		const opening = this.#pendingOpen();
@@ -8033,8 +8141,8 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 					}
 					// PostgreSQL's delete looks for the session row itself (see deleteDanglingRef); SQLite runs one
 					// writer at a time.
-					await this.#lockBlobRows(transaction, [], batch);
-					for (const sha256 of batch) {
+					const locked = await this.#lockBlobRows(transaction, [], batch);
+					for (const sha256 of locked) {
 						for (const path of byHash.get(sha256) ?? []) {
 							await run(transaction, this.#q.deleteDanglingRef, { path, sha256 });
 						}
@@ -8475,7 +8583,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			const replaced = await this.#takeRefs(transaction, [dst], moving);
 			for (const sha256 of moving) {
 				await run(transaction, this.#q.deleteRef, { path: src, sha256 });
-				await run(transaction, this.#q.insertRef, { path: dst, sha256 });
+				await this.#insertRefs(transaction, dst, [sha256]);
 			}
 			await this.#deleteOrphans(transaction, replaced);
 		});
@@ -8611,7 +8719,9 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * each such write that committed, and none runs until this one commits.
 	 * A reference is dropped only where the snapshot has it and has no
 	 * session row at its path: a write creating the path meanwhile, not yet
-	 * committed, then waits for the blob's row and references it again.
+	 * committed, then waits for the blob's row and references it again. A
+	 * blob whose row went before the lock keeps its references: no lock would
+	 * order their drop with such a write.
 	 *
 	 * No session row is locked, nor a gap. A dangling path's row is often one
 	 * that was just deleted, which InnoDB keeps, delete-marked, until purge
@@ -8627,7 +8737,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		batch: readonly string[],
 		byHash: ReadonlyMap<string, readonly string[]>,
 	): Promise<void> {
-		await this.#lockBlobRows(transaction, [], batch, false);
+		const locked = await this.#lockBlobRows(transaction, [], batch, false);
 		const paths = [...new Set(batch.flatMap(sha256 => byHash.get(sha256) ?? []))];
 		const present = new Set<string>();
 		for (const group of batches(paths, BLOB_READ_BATCH)) {
@@ -8637,7 +8747,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		}
 		// Only references there are: a delete that finds no row still locks a gap on MySQL.
 		const there = new Set((await this.#refsOf(transaction, paths)).map(row => `${row.sha256} ${row.path}`));
-		for (const sha256 of batch) {
+		for (const sha256 of locked) {
 			for (const path of byHash.get(sha256) ?? []) {
 				if (present.has(path) || !there.has(`${sha256} ${path}`)) continue;
 				await run(transaction, this.#q.deleteRef, { path, sha256 });
@@ -8665,10 +8775,11 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * No statement after step 3 takes a lock in the session table, and no
 	 * statement after step 4's first takes a blob row's lock it does not
 	 * hold. A transaction locks every blob row the references it inserts or
-	 * deletes name before the first of them; a statement that deletes a
-	 * path's references reads them first, without a lock, so their blobs are
-	 * among these. `sql-session-storage-lock-order.test.ts` checks each
-	 * transaction's statements against this order on every engine.
+	 * deletes name before the first of them (a reference to a blob the table
+	 * lacks names none); a statement that deletes a path's references reads
+	 * them first, without a lock, so their blobs are among these.
+	 * `sql-session-storage-lock-order.test.ts` checks each transaction's
+	 * statements against this order on every engine.
 	 * Answers the hashes whose rows the table holds and this locked; only rows
 	 * there are are locked, since a locking read of a missing key locks a gap
 	 * on MySQL. On MySQL and MariaDB each row is locked by a statement of its

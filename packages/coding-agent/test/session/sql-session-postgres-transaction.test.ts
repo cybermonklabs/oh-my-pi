@@ -554,8 +554,9 @@ function answer(
 		const grown = (size ?? 0) + Number(bound[3]);
 		server.sessions.set(first, grown);
 		const named = bound.at(-1);
-		const locked = (Array.isArray(named) ? named.map(String) : []).filter(hash => server.blobs.has(hash));
-		for (const sha256 of locked) {
+		const hashes = Array.isArray(named) ? named.map(String) : [];
+		const locked = hashes.filter(hash => server.blobs.has(hash));
+		for (const sha256 of hashes) {
 			if (!server.refs.some(ref => ref.path === first && ref.sha256 === sha256))
 				server.refs.push({ path: first, sha256 });
 		}
@@ -663,9 +664,10 @@ function answer(
 	}
 
 	if (sql.startsWith(`INSERT INTO ${REFS} `)) {
-		const sha256 = String(bound[1]);
-		if (!server.refs.some(ref => ref.path === first && ref.sha256 === sha256))
-			server.refs.push({ path: first, sha256 });
+		for (const sha256 of strings.slice(1)) {
+			if (!server.refs.some(ref => ref.path === first && ref.sha256 === sha256))
+				server.refs.push({ path: first, sha256 });
+		}
 		return reply([]);
 	}
 	if (sql.startsWith(`SELECT sha256, path FROM ${REFS} WHERE path IN `)) {
@@ -2260,7 +2262,7 @@ const OPERATIONS = {
 			expect(fake.server.refs).toEqual([]);
 			fake.server.readOnly = { setting: "off", reset_val: "off" };
 			await storage.blobTier.backfillReferences!(FILE, [ICON_HASH, IMAGE_HASH]);
-			expect(fake.server.refs).toEqual([{ path: FILE, sha256: ICON_HASH }]);
+			expect(fake.server.refs).toEqual([ICON_HASH, IMAGE_HASH].sort().map(sha256 => ({ path: FILE, sha256 })));
 			expect(fake.server.claimed.has(ID)).toBe(false);
 		},
 		sites: [

@@ -1889,6 +1889,46 @@ describe("session blobs in the SQL session storage", () => {
 				});
 			});
 
+			// The same write with no blob row for the two to meet at: no lock orders them, so the sweep leaves that
+			// reference. If it dropped it, a later upload of the blob would look unused to a gc that reads references.
+			it("keeps the reference of a write that creates a dangling path again, naming a blob the table lacks, while the sweep runs", async () => {
+				await using db = await openLeaseDb(adapter, url ?? "");
+				const storage = await db.open();
+				let gate: GatedClient | undefined;
+				const writer = await db.open({
+					wrap: client => {
+						gate = gatedClient(client, REF_INSERT);
+						return gate.client;
+					},
+				});
+				const p = db.dir.join("sessions", "again.jsonl");
+				const content = transcript(ID, `blob:sha256:${IMAGE_HASH}`);
+				await storage.writeText(p, content);
+				await storage.drain();
+				await db.sql(`DELETE FROM ${db.table}_parts WHERE path = @1`, [p]);
+				await db.sql(`DELETE FROM ${db.table} WHERE path = @1`, [p]);
+
+				gate?.close();
+				const writing = writer.writeText(p, content).then(() => writer.drain());
+				let sweeping: Promise<unknown> | undefined;
+				try {
+					await Promise.race([gate?.paused(), writing]);
+					sweeping = storage.blobTier.sweep(new Set(), 0, true);
+					// A real wait: on MySQL a sweep that takes the reference waits on the server for the write's lock.
+					await Promise.race([sweeping, Bun.sleep(1000)]);
+				} finally {
+					gate?.open();
+				}
+				await Promise.all([writing, sweeping]);
+				expect({
+					paths: await db.paths(),
+					refs: (await db.sql(`SELECT path, sha256 FROM ${db.table}_refs`)).map(found => [
+						String(found.path),
+						String(found.sha256),
+					]),
+				}).toEqual({ paths: [p], refs: [[p, IMAGE_HASH]] });
+			});
+
 			// A rename onto a dangling path whose row InnoDB keeps delete-marked (purge held back) while the sweep
 			// runs: S sorts after D, and both had references to the blob. At 726a4311 the sweep, paused after locking
 			// D's delete-marked row shared, then wanted S's row, which the rename held; the rename held S and its

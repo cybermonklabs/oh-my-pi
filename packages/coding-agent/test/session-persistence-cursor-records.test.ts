@@ -83,7 +83,9 @@ describe("Cursor server record persistence", () => {
 			}
 			await storage.drain();
 			expect(await client.unsafe("SELECT sha256 FROM omp_session_files_blobs")).toEqual([]);
-			expect(await client.unsafe("SELECT path, sha256 FROM omp_session_files_refs")).toEqual([]);
+			expect(await client.unsafe("SELECT path, sha256 FROM omp_session_files_refs")).toEqual([
+				{ path: sessionPath, sha256: new Bun.SHA256().update(tool).digest("hex") },
+			]);
 		} finally {
 			await client.end();
 		}

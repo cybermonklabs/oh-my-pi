@@ -3,8 +3,9 @@
  * stored session's blob references and its mark: the sweep takes the blobs stored sessions name from
  * the references table and reads no transcript. It deletes no blob a stored session names (an Oh My Pi
  * transcript's, one whose writer wrote its own reference, as Legion's import does, one of a session
- * another process holds while the backfill runs), keeps a local blob file the blob table does not hold,
- * and otherwise deletes what the reading sweep deletes. Without the mark it reads every transcript, as
+ * another process holds while the backfill runs, one the table did not hold yet when a transcript named
+ * it), keeps a local blob file the blob table does not hold, and otherwise deletes what the reading
+ * sweep deletes. Without the mark it reads every transcript, as
  * before. Either way it first loads every stored session's path, size and time once, also into a store
  * that had loaded only one directory, before it judges a blob unused. SQLite always; PostgreSQL and MySQL
  * when `OMP_TEST_SQL_POSTGRES_URL` and `OMP_TEST_SQL_MYSQL_URL` name throwaway databases.
@@ -15,11 +16,18 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { runGcCommand } from "@oh-my-pi/pi-coding-agent/cli/gc-cli";
 import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
+import { closeSessionIndex } from "@oh-my-pi/pi-coding-agent/session/session-index";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import * as sessionStorageConfig from "@oh-my-pi/pi-coding-agent/session/session-storage-config";
 import type { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { getSessionsDir } from "@oh-my-pi/pi-utils";
 import { agedBlob, hashFor } from "./helpers/gc-blob-fixture";
-import { beginSettingsTest, restoreSettingsTestState, type SettingsTestState } from "./helpers/settings-test-state";
+import {
+	beginSettingsTest,
+	restoreSettingsTestState,
+	type SettingsTestState,
+	useAgentDir,
+} from "./helpers/settings-test-state";
 import { LEASE_BACKENDS, type LeaseDb, openLeaseDb, STILL } from "./session/sql-session-lease-fixture";
 import { recordingClient, type SentStatement } from "./session/sql-statement-recorder";
 
@@ -321,6 +329,80 @@ describe("omp gc --blobs with the references marked complete", () => {
 				}
 			},
 		);
+
+		// If this regresses, gc deletes both copies of an image that a stored session still names.
+		for (const recorded of ["the backfill", "a full write", "an append"] as const) {
+			test.skipIf(!url)(
+				`keeps an image named only on this disk when ${recorded} read it, after an open uploads it and fails to reference it, on ${adapter}`,
+				async () => {
+					await using db = await openLeaseDb(adapter, url ?? "");
+					await using cleanup = new AsyncDisposableStack();
+					// Opening the session below looks for its images in the current agent directory.
+					useAgentDir(cleanup, root);
+					cleanup.defer(closeSessionIndex);
+					const id = "01a1f600-0000-7000-8000-e00000000002";
+					const file = sessionFile(id);
+					const hash = hashFor("local only");
+					const image = await localBlob("local only");
+					const content = [
+						{ type: "text", text: "look" },
+						{ type: "image", data: `blob:sha256:${hash}`, mimeType: "image/png" },
+					];
+					const whole = transcript(id, "IMAGE").replace('"IMAGE"', JSON.stringify(content));
+					const [header = "", turn = ""] = whole.split(/(?<=\n)/);
+					const store = await gcStore(db, []);
+					if (recorded === "the backfill") await directSession(db, file, whole);
+					const backfill = await runGcCommand({ flags: { agentDir: root, blobs: true, backfillRefs: true } });
+					expect(backfill.blobs?.backfill?.marked).toBe(true);
+					if (recorded === "a full write") await store.writeText(file, whole);
+					if (recorded === "an append") {
+						await store.writeText(file, header);
+						const writer = store.openWriter(file);
+						await writer.append(turn);
+						await writer.close();
+					}
+					await store.drain();
+					expect(await tableHashes(db)).toEqual([]);
+
+					let failures = 0;
+					const opener = await db.open({
+						wrap: client =>
+							recordingClient(client, ({ sql, values }) => {
+								if (!/^INSERT INTO \S*_refs\b/.test(sql) || !values.includes(file) || !values.includes(hash)) {
+									return;
+								}
+								failures++;
+								throw new Error("the reference write fails");
+							}),
+					});
+					const manager = await SessionManager.open(file, path.dirname(file), opener, {
+						suppressBreadcrumb: true,
+					});
+					await manager.claimOpenedSession();
+					await manager.close();
+					await opener.drain();
+					expect({ failures, table: await tableHashes(db) }).toEqual({ failures: 1, table: [hash] });
+
+					await tableBlob(db, "orphan");
+					const orphan = await localBlob("orphan");
+					// Past the write grace, as gc finds them on a later day.
+					const old = new Date(Date.now() - 86_400_000);
+					await db.sql(`UPDATE ${db.table}_blobs SET created_ms = @1`, [old.getTime()]);
+					const blobDir = path.dirname(image);
+					for (const name of await fs.readdir(blobDir)) await fs.utimes(path.join(blobDir, name), old, old);
+					await gcStore(db, []);
+					const result = await runGcCommand({ flags: { agentDir: root, blobs: true, apply: true } });
+
+					expect(result.blobs).toMatchObject({ fromReferences: true, errors: [] });
+					expect({
+						named: (await db.row(file))?.content.includes(hash),
+						image: await present(image),
+						table: await tableHashes(db),
+						orphan: await present(orphan),
+					}).toEqual({ named: true, image: true, table: [hash], orphan: false });
+				},
+			);
+		}
 
 		test.skipIf(!url)(
 			`a marked sweep keeps fresh local blobs without querying their remote size or references, on ${adapter}`,

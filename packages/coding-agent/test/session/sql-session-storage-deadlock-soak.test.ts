@@ -19,8 +19,10 @@
  * blob tier's tries absorb. Every store claims nothing, so no lease row takes
  * part. It counts each operation's runs, those that failed with a conflict
  * the store runs again (a deadlock, or MariaDB's write conflict, error 1020),
- * and the others' errors by kind; at the end it checks that every reference
- * names a blob row and every parted blob row has its parts' references. It
+ * and the others' errors by kind; at the end, after one more sweep, it checks
+ * that every stored session has the reference of each blob it names and lost
+ * no such blob to that sweep, that no path without a session row references a
+ * blob row, and that every parted blob has its parts' references and rows. It
  * passes only with no conflict and nothing broken; run it with the store's
  * `WRITE_ATTEMPTS` at 1 so the retry hides none, and read the server's own
  * deadlock reports (`innodb_print_all_deadlocks`) beside it. On MariaDB
@@ -228,15 +230,36 @@ describe.skipIf(!(SOAK_MS > 0))("SqlSessionStorage deadlock soak", () => {
 						}
 					}
 					for (const failure of failures) console.log(`SOAK ${adapter} conflict: ${failure}`);
-					// The end state: every reference names a blob row (no delete took a blob a reference names), and every
-					// parted blob row has its parts' references, each naming a row by the check before.
+					// The end state, after a sweep with no writer beside it. A reference may name a blob the table lacks:
+					// sessions here also name the three whole images, which no worker uploads.
+					const hashesThere = async (): Promise<Set<string>> =>
+						new Set((await db.sql(`SELECT sha256 FROM ${db.table}_blobs`)).map(row => String(row.sha256)));
+					const beforeSweep = await hashesThere();
+					await stores[0]?.blobTier.sweep(new Set(), Date.now() + 60_000, true);
+					const there = await hashesThere();
 					const stored = adapter === "postgres" ? "octet_length(content)" : "length(content)";
 					const blobRows = await db.sql(`SELECT sha256, byte_len, ${stored} AS stored_len FROM ${db.table}_blobs`);
-					const there = new Set(blobRows.map(row => String(row.sha256)));
 					const refs = await db.sql(`SELECT path, sha256 FROM ${db.table}_refs`);
+					const referenced = new Set(refs.map(ref => `${String(ref.path)} ${String(ref.sha256)}`));
+					const live = new Set(await db.paths());
 					const broken: string[] = [];
+					for (const path of live) {
+						const content = (await db.row(path))?.content ?? "";
+						for (const [, hash = ""] of content.matchAll(/blob:sha256:([0-9a-f]{64})/g)) {
+							if (!referenced.has(`${path} ${hash}`)) {
+								broken.push(`${path} lacks the reference of a blob it names`);
+							}
+							if (beforeSweep.has(hash) && !there.has(hash)) broken.push(`${path} lost a blob it names`);
+						}
+					}
 					for (const ref of refs) {
-						if (!there.has(String(ref.sha256))) broken.push(`${String(ref.path)} names a blob with no row`);
+						const owner = String(ref.path);
+						const held = there.has(String(ref.sha256));
+						if (owner.startsWith("blob:sha256:")) {
+							if (!held) broken.push(`${owner} lists a part with no row`);
+						} else if (held && !live.has(owner)) {
+							broken.push(`${owner} has no session row and references a blob row`);
+						}
 					}
 					for (const row of blobRows) {
 						if (Number(row.byte_len) === Number(row.stored_len)) continue;
