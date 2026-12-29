@@ -141,6 +141,7 @@ const DELETE_PARTS = /^DELETE FROM "public"\.omp_session_files_parts WHERE path 
 const SELECT_SIZES = /^SELECT sha256, byte_len FROM "public"\.omp_session_files_blobs /;
 const LOCK_BLOBS_SHARED = /^SELECT sha256 FROM "public"\.omp_session_files_blobs WHERE .* FOR SHARE$/;
 const LOCK_BLOBS_EXCLUSIVE = /^SELECT sha256 FROM "public"\.omp_session_files_blobs WHERE .* FOR UPDATE$/;
+const OLD_BLOBS = /^SELECT sha256 FROM "public"\.omp_session_files_blobs WHERE .* AND created_ms < /;
 const INSERT_REF = /^INSERT INTO "public"\.omp_session_files_refs /;
 const REFERENCED = /^SELECT (?:DISTINCT )?sha256 FROM "public"\.omp_session_files_refs WHERE sha256 IN /;
 const REFS_OF = /^SELECT sha256, path FROM "public"\.omp_session_files_refs WHERE path IN /;
@@ -276,8 +277,8 @@ interface FakeServer {
 	foreign: Set<string>;
 	/** Whether the heartbeat's UPDATE finds the lease rows it refreshes. */
 	heartbeatFinds: boolean;
-	/** Blob rows: each hash with its bytes and `byte_len`. */
-	blobs: Map<string, { content: Uint8Array; byteLen: number }>;
+	/** Blob rows: each hash with its bytes, `byte_len` and `created_ms`. */
+	blobs: Map<string, { content: Uint8Array; byteLen: number; createdMs: number }>;
 	/** Reference rows. */
 	refs: Array<{ path: string; sha256: string }>;
 	/**
@@ -628,7 +629,7 @@ function answer(
 		// Values hash, bytes, byte_len, MIME type, creation time.
 		if (server.blobs.has(first)) return reply([]);
 		const content = bound[1] instanceof Uint8Array ? bound[1] : new Uint8Array();
-		server.blobs.set(first, { content, byteLen: Number(bound[2]) });
+		server.blobs.set(first, { content, byteLen: Number(bound[2]), createdMs: Number(bound[4]) });
 		return reply([{ sha256: first }]);
 	}
 	if (sql.startsWith(`SELECT sha256, byte_len FROM ${BLOBS} `)) {
@@ -644,11 +645,19 @@ function answer(
 				.map(({ sha256, blob }) => ({ sha256, digest: sha256Hex(blob.content) })),
 		);
 	}
+	if (OLD_BLOBS.test(sql)) {
+		const before = Number(bound.at(-1));
+		return reply(stored.filter(({ blob }) => blob.createdMs < before).map(({ sha256 }) => ({ sha256 })));
+	}
 	if (sql.startsWith(`SELECT sha256 FROM ${BLOBS} `)) return reply(stored.map(({ sha256 }) => ({ sha256 })));
 	if (sql.startsWith(`UPDATE ${BLOBS} SET content = `)) {
 		// Values bytes, byte_len, hash.
 		const content = bound[0] instanceof Uint8Array ? bound[0] : new Uint8Array();
-		server.blobs.set(String(bound[2]), { content, byteLen: Number(bound[1]) });
+		const blob = server.blobs.get(String(bound[2]));
+		if (blob) {
+			blob.content = content;
+			blob.byteLen = Number(bound[1]);
+		}
 		return reply([]);
 	}
 	if (sql.startsWith(`DELETE FROM ${BLOBS} `)) {
@@ -658,7 +667,9 @@ function answer(
 	if (sql.startsWith("SELECT b.sha256 AS sha256, b.byte_len AS byte_len ")) {
 		return reply(
 			[...server.blobs]
-				.filter(([hash]) => !server.refs.some(ref => ref.sha256 === hash))
+				.filter(
+					([hash, blob]) => blob.createdMs < Number(bound[0]) && !server.refs.some(ref => ref.sha256 === hash),
+				)
 				.map(([sha256, blob]) => ({ sha256, byte_len: blob.byteLen })),
 		);
 	}
@@ -2148,7 +2159,7 @@ const OPERATIONS = {
 	remove: {
 		async drive(fake) {
 			fake.server.sessions.set(OTHER_FILE, 0).set(ARTIFACT, 0);
-			fake.server.blobs.set(ICON_HASH, { content: ICON, byteLen: ICON.byteLength });
+			fake.server.blobs.set(ICON_HASH, { content: ICON, byteLen: ICON.byteLength, createdMs: 0 });
 			fake.server.refs.push({ path: OTHER_FILE, sha256: ICON_HASH });
 			const storage = await claiming(fake);
 			await storage.unlink(OTHER_FILE);
@@ -2161,6 +2172,7 @@ const OPERATIONS = {
 			[/^WITH gone AS \(DELETE FROM "public"\.omp_session_files /, "write"],
 			[/^SELECT sha256, path FROM "public"\.omp_session_files_refs WHERE path IN /, "write"],
 			[LOCK_BLOBS_EXCLUSIVE, "write"],
+			[OLD_BLOBS, "write"],
 			[REFERENCED, "write"],
 			[/^DELETE FROM "public"\.omp_session_files_blobs WHERE sha256 IN /, "write"],
 		],
@@ -2168,7 +2180,7 @@ const OPERATIONS = {
 	move: {
 		async drive(fake) {
 			// The session names an image: its reference moves with it.
-			fake.server.blobs.set(ICON_HASH, { content: ICON, byteLen: ICON.byteLength });
+			fake.server.blobs.set(ICON_HASH, { content: ICON, byteLen: ICON.byteLength, createdMs: 0 });
 			fake.server.refs.push({ path: FILE, sha256: ICON_HASH });
 			const storage = await claiming(fake);
 			await storage.rename(FILE, MOVED);
@@ -2202,7 +2214,7 @@ const OPERATIONS = {
 	},
 	sizes: {
 		async drive(fake) {
-			fake.server.blobs.set(ICON_HASH, { content: ICON, byteLen: ICON.byteLength });
+			fake.server.blobs.set(ICON_HASH, { content: ICON, byteLen: ICON.byteLength, createdMs: 0 });
 			const sizes = await (await claiming(fake)).blobTier.sizes([ICON_HASH, IMAGE_HASH]);
 			expect(sizes).toEqual(new Map([[ICON_HASH, ICON.byteLength]]));
 		},
@@ -2233,7 +2245,7 @@ const OPERATIONS = {
 	repair: {
 		async drive(fake) {
 			// The row's bytes do not hash to its key.
-			fake.server.blobs.set(ICON_HASH, { content: Buffer.from("an ic0n"), byteLen: ICON.byteLength });
+			fake.server.blobs.set(ICON_HASH, { content: Buffer.from("an ic0n"), byteLen: ICON.byteLength, createdMs: 0 });
 			const storage = await claiming(fake);
 			expect(await storage.blobTier.repair([ICON_HASH], async () => ICON)).toBe(1);
 		},
@@ -2244,7 +2256,7 @@ const OPERATIONS = {
 	},
 	reference: {
 		async drive(fake) {
-			fake.server.blobs.set(ICON_HASH, { content: ICON, byteLen: ICON.byteLength });
+			fake.server.blobs.set(ICON_HASH, { content: ICON, byteLen: ICON.byteLength, createdMs: 0 });
 			await (await claiming(fake)).blobTier.reference(FILE, [ICON_HASH]);
 		},
 		sites: [
@@ -2254,7 +2266,7 @@ const OPERATIONS = {
 	},
 	backfillReferences: {
 		async drive(fake) {
-			fake.server.blobs.set(ICON_HASH, { content: ICON, byteLen: ICON.byteLength });
+			fake.server.blobs.set(ICON_HASH, { content: ICON, byteLen: ICON.byteLength, createdMs: 0 });
 			fake.server.foreign.add(ID);
 			const storage = await claiming(fake);
 			fake.server.readOnly = { setting: "on", reset_val: "on" };
@@ -2320,8 +2332,8 @@ const OPERATIONS = {
 	sweep: {
 		async drive(fake) {
 			fake.server.blobs
-				.set(ICON_HASH, { content: ICON, byteLen: ICON.byteLength })
-				.set(IMAGE_HASH, { content: IMAGE, byteLen: IMAGE.byteLength });
+				.set(ICON_HASH, { content: ICON, byteLen: ICON.byteLength, createdMs: 0 })
+				.set(IMAGE_HASH, { content: IMAGE, byteLen: IMAGE.byteLength, createdMs: 0 });
 			// A reference a session deleted without its references left, and an image nothing references.
 			fake.server.refs.push({ path: GONE, sha256: ICON_HASH });
 			const storage = await claiming(fake);
@@ -2336,6 +2348,7 @@ const OPERATIONS = {
 			[LOCK_BLOBS_EXCLUSIVE, "write"],
 			[/^DELETE FROM "public"\.omp_session_files_refs WHERE path = \$1 AND sha256 = \$2 AND NOT EXISTS /, "write"],
 			[/^SELECT b\.sha256 AS sha256, b\.byte_len AS byte_len FROM /, "read"],
+			[OLD_BLOBS, "write"],
 			[/^DELETE FROM "public"\.omp_session_files_blobs WHERE sha256 IN /, "write"],
 		],
 	},
@@ -2344,8 +2357,8 @@ const OPERATIONS = {
 			// A parted blob of the icon, whose row lists one part, the image, whose row holds it whole.
 			const list = new TextEncoder().encode(IMAGE_HASH);
 			fake.server.blobs
-				.set(ICON_HASH, { content: list, byteLen: list.byteLength + 1 })
-				.set(IMAGE_HASH, { content: IMAGE, byteLen: IMAGE.byteLength });
+				.set(ICON_HASH, { content: list, byteLen: list.byteLength + 1, createdMs: 0 })
+				.set(IMAGE_HASH, { content: IMAGE, byteLen: IMAGE.byteLength, createdMs: 0 });
 			expect(await (await claiming(fake)).blobTier.blobParts?.([ICON_HASH, IMAGE_HASH])).toEqual(
 				new Map([[ICON_HASH, [IMAGE_HASH]]]),
 			);

@@ -253,6 +253,10 @@ async function blobCreatedMs(db: LeaseDb): Promise<number> {
 	return Number(row?.created_ms);
 }
 
+async function ageBlobs(db: LeaseDb): Promise<void> {
+	await db.sql(`UPDATE ${db.table}_blobs SET created_ms = 0`);
+}
+
 /**
  * Keep a read view open on a connection of its own, so InnoDB purges no row a
  * delete marks after it, until the returned function runs (any number of times).
@@ -576,6 +580,7 @@ describe("session blobs in the SQL session storage", () => {
 				// Control: a session written with its reference row keeps the blob when another session naming it goes.
 				const storage = await db.open();
 				const referenced = await writeImageSession(db, storage, [IMAGE_BYTES]);
+				await ageBlobs(db);
 				await storage.unlink(await writeImageSession(db, storage, [IMAGE_BYTES]));
 				expect(await blobHashes(db)).toEqual([IMAGE_HASH]);
 				await storage.unlink(referenced);
@@ -589,6 +594,7 @@ describe("session blobs in the SQL session storage", () => {
 				const store = await db.open();
 				const opened = await SessionManager.open(written, path.dirname(written), store);
 				await opened.close();
+				await ageBlobs(db);
 				expect(await blobHashes(db)).toEqual([IMAGE_HASH]);
 				// A fork of it, naming the same image, is written and deleted.
 				await store.unlink(await writeImageSession(db, store, [IMAGE_BYTES]));
@@ -658,6 +664,91 @@ describe("session blobs in the SQL session storage", () => {
 				},
 			);
 
+			it("deletes only blobs older than five minutes and collects the others after they age without a transcript", async () => {
+				await using db = await openLeaseDb(adapter, url ?? "");
+				const storage = await db.open({ claims: false });
+				const hashes: string[] = [];
+				for (const seed of [31, 32, 33]) hashes.push(await storeBlob(storage, imageBytes(seed)));
+				const file = db.dir.join("sessions", "grace.jsonl");
+				await storage.writeText(file, transcript(ID, hashes.map(hash => `blob:sha256:${hash}`).join(" ")));
+				await storage.drain();
+				const now = Date.now();
+				const before = now - 5 * 60_000;
+				for (const [index, hash] of hashes.entries()) {
+					await db.sql(`UPDATE ${db.table}_blobs SET created_ms = @1 WHERE sha256 = @2`, [
+						before + index - 1,
+						hash,
+					]);
+				}
+				const clock = vi.spyOn(Date, "now").mockReturnValue(now);
+				try {
+					await storage.unlink(file);
+				} finally {
+					clock.mockRestore();
+				}
+				expect(await db.row(file)).toBeUndefined();
+				expect(await db.sql(`SELECT path FROM ${db.table}_refs`)).toEqual([]);
+				expect(await blobHashes(db)).toEqual(hashes.slice(1).sort());
+				expect(await storage.blobTier.sweep(new Set(), before, true)).toEqual({
+					candidates: 0,
+					deleted: 0,
+					bytes: 0,
+				});
+				await ageBlobs(db);
+				expect(await storage.blobTier.sweep(new Set(), before, true)).toEqual({
+					candidates: 2,
+					deleted: 2,
+					bytes: 8192,
+				});
+				expect(await blobHashes(db)).toEqual([]);
+			});
+
+			it("keeps young parted rows with their parts and applies the sweep's cutoff and kept parts recursively", async () => {
+				await using db = await openLeaseDb(adapter, url ?? "");
+				const inner = imageBytes(34, 320);
+				const outer = Buffer.concat([inner, imageBytes(35, 320)]);
+				const innerHash = await storeBlob(await db.open({ claims: false, maxBlobBytes: 128 }), inner);
+				const storage = await db.open({ claims: false, maxBlobBytes: 320 });
+				const outerHash = await storeBlob(storage, outer);
+				const innerParts = await partKeys(db, innerHash);
+				expect(innerParts).toHaveLength(3);
+				expect((await partKeys(db, outerHash))[0]).toBe(innerHash);
+				const file = db.dir.join("sessions", "parted-grace.jsonl");
+				const body = transcript(ID, `blob:sha256:${outerHash}`);
+				await storage.writeText(file, body);
+				await storage.drain();
+				const all = await blobHashes(db);
+				const partRefs = await db.sql(
+					`SELECT path, sha256 FROM ${db.table}_refs WHERE path <> @1 ORDER BY path, sha256`,
+					[file],
+				);
+				await ageBlobs(db);
+				await db.sql(`UPDATE ${db.table}_blobs SET created_ms = @1 WHERE sha256 = @2`, [Date.now(), outerHash]);
+				await storage.unlink(file);
+				expect(await blobHashes(db)).toEqual(all);
+				expect(await db.sql(`SELECT path, sha256 FROM ${db.table}_refs ORDER BY path, sha256`)).toEqual(partRefs);
+				expect((await readBack(storage, [outerHash])).get(outerHash)).toEqual(outer);
+
+				await storage.writeText(file, body);
+				await storage.drain();
+				await ageBlobs(db);
+				const now = Date.now();
+				const before = now - 30_000;
+				const kept = innerParts[0] ?? "";
+				const boundary = innerParts[1] ?? "";
+				await db.sql(`UPDATE ${db.table}_blobs SET created_ms = @1 WHERE sha256 = @2`, [now - 60_000, innerHash]);
+				await db.sql(`UPDATE ${db.table}_blobs SET created_ms = @1 WHERE sha256 = @2`, [before, boundary]);
+				await storage.unlink(file);
+				expect(await blobHashes(db)).toEqual([innerHash, ...innerParts].sort());
+				expect((await readBack(storage, [innerHash])).get(innerHash)).toEqual(inner);
+
+				await storage.blobTier.sweep(new Set([kept]), before, true);
+				expect(await blobHashes(db)).toEqual([kept, boundary].sort());
+				expect(await db.sql(`SELECT path FROM ${db.table}_refs`)).toEqual([]);
+				await storage.blobTier.sweep(new Set(), before + 1, true);
+				expect(await blobHashes(db)).toEqual([]);
+			});
+
 			it("deletes a session's blob rows with the session, and keeps one another session still names", async () => {
 				await using db = await openLeaseDb(adapter, url ?? "");
 				const storage = await db.open();
@@ -666,6 +757,7 @@ describe("session blobs in the SQL session storage", () => {
 				const first = await writeImageSession(db, storage, [shared, own]);
 				const second = await writeImageSession(db, storage, [shared]);
 				expect(await blobHashes(db)).toEqual([sha256(shared), sha256(own)].sort());
+				await ageBlobs(db);
 
 				await storage.deleteSessionWithArtifacts(first);
 				expect(await blobHashes(db)).toEqual([sha256(shared)]);
@@ -680,6 +772,7 @@ describe("session blobs in the SQL session storage", () => {
 				const replaced = imageBytes(4);
 				const source = await writeImageSession(db, storage, [moved]);
 				const target = await writeImageSession(db, storage, [replaced]);
+				await ageBlobs(db);
 
 				await storage.rename(source, target);
 				expect(await blobHashes(db)).toEqual([sha256(moved)]);
@@ -744,6 +837,7 @@ describe("session blobs in the SQL session storage", () => {
 				const resumed = await SessionManager.open(file, path.dirname(file), storage);
 				expect(imagesOf(resumed)).toEqual([big.toString("base64")]);
 				await resumed.close();
+				await ageBlobs(db);
 				await storage.unlink(file);
 				expect(await blobHashes(db)).toEqual([]);
 			});
@@ -1085,6 +1179,7 @@ describe("session blobs in the SQL session storage", () => {
 				expect((await db.row(to))?.content).toBe(body);
 				const refs = await db.sql(`SELECT sha256 FROM ${db.table}_refs WHERE path = @1`, [to]);
 				expect(refs.map(row => String(row.sha256))).toEqual([sha256(image)]);
+				await ageBlobs(db);
 				await storage.unlink(from);
 				expect(await blobHashes(db)).toEqual([sha256(image)]);
 			});
@@ -1104,6 +1199,7 @@ describe("session blobs in the SQL session storage", () => {
 						}),
 				});
 				const source = await writeImageSession(db, storage, [IMAGE_BYTES]);
+				await ageBlobs(db);
 				// The source's lines as the store wrote them: its header, the user turn naming the image, the reply.
 				const lines = ((await db.row(source))?.content ?? "").split(/(?<=\n)/);
 				expect(lines.length).toBeGreaterThan(1);
@@ -1162,6 +1258,7 @@ describe("session blobs in the SQL session storage", () => {
 				const imageEntry = opened.getEntry(imageId);
 				expect(imageEntry !== undefined && isColdEntry(imageEntry)).toBe(true);
 				await opened.close();
+				await ageBlobs(db);
 				expect(await blobHashes(db)).toEqual([IMAGE_HASH]);
 				const refs = await db.sql(`SELECT sha256 FROM ${db.table}_refs WHERE path = @1`, [sessionFile]);
 				expect(refs.map(row => String(row.sha256))).toEqual([IMAGE_HASH]);
@@ -1211,6 +1308,83 @@ describe("session blobs in the SQL session storage", () => {
 
 	for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 		describe.skipIf(!url)(adapter, () => {
+			for (const mode of ["append", "full"] as const) {
+				for (const remover of ["unlink", "replacing rename"] as const) {
+					it.skipIf(adapter !== "postgres")(
+						`keeps a late upload while a ${mode} reference is uncommitted and another session is removed by ${remover}`,
+						async () => {
+							await using db = await openLeaseDb(adapter, url ?? "");
+							const a = db.dir.join("sessions", "a.jsonl");
+							const b = db.dir.join("sessions", "b.jsonl");
+							const source = db.dir.join("sessions", "replacement.jsonl");
+							const body = transcript(ID, "IMAGE").replace(
+								'"IMAGE"',
+								JSON.stringify([{ type: "image", data: `blob:sha256:${IMAGE_HASH}`, mimeType: "image/png" }]),
+							);
+							const replacement = transcript(Bun.randomUUIDv7(), "replacement");
+							const offset = body.indexOf("\n") + 1;
+							const setup = await db.open({ claims: false });
+							await setup.writeText(b, body);
+							if (mode === "append") await setup.writeText(a, body.slice(0, offset));
+							if (remover === "replacing rename") await setup.writeText(source, replacement);
+							await setup.drain();
+							const refs = async () =>
+								(
+									await db.sql(`SELECT path FROM ${db.table}_refs WHERE sha256 = @1 ORDER BY path`, [
+										IMAGE_HASH,
+									])
+								).map(row => String(row.path));
+							expect(await refs()).toEqual([b]);
+							expect(await blobHashes(db)).toEqual([]);
+							let gate: GatedClient | undefined;
+							const sink = await db.open({
+								claims: false,
+								wrap: client => {
+									gate = gatedClient(client, REF_INSERT, "after");
+									return gate.client;
+								},
+							});
+							const deleting = await db.open({ claims: false });
+							const uploader = await db.open({ claims: false });
+							if (!gate) throw new Error("the reference writer's client was not gated");
+							gate.close();
+							const writing = (async () => {
+								if (mode === "append") {
+									const writer = sink.openWriter(a);
+									await writer.append(body.slice(offset));
+									await writer.close();
+								} else {
+									await sink.writeText(a, body);
+								}
+								await sink.drain();
+							})();
+							try {
+								expect(
+									await Promise.race([gate.paused().then(() => "paused"), writing.then(() => "committed")]),
+								).toBe("paused");
+								uploader.blobTier.store(IMAGE_HASH, IMAGE_BYTES, "image/png");
+								await uploader.drain();
+								expect(await refs()).toEqual([b]);
+								expect(await blobHashes(db)).toEqual([IMAGE_HASH]);
+								if (remover === "unlink") await deleting.unlink(b);
+								else await deleting.rename(source, b);
+								await deleting.drain();
+								expect(await refs()).toEqual([]);
+								expect(await blobHashes(db)).toEqual([IMAGE_HASH]);
+								expect((await db.row(b))?.content).toBe(remover === "unlink" ? undefined : replacement);
+								if (remover === "replacing rename") expect(await db.row(source)).toBeUndefined();
+							} finally {
+								gate.open();
+								await writing;
+							}
+							expect((await db.row(a))?.content).toBe(body);
+							expect(await refs()).toEqual([a]);
+							expect((await readBack(uploader, [IMAGE_HASH])).get(IMAGE_HASH)).toEqual(IMAGE_BYTES);
+						},
+					);
+				}
+			}
+
 			it("writes no transcript naming an image before its blob's row commits", async () => {
 				await using db = await openLeaseDb(adapter, url ?? "");
 				let gate: GatedClient | undefined;
@@ -1334,6 +1508,7 @@ describe("session blobs in the SQL session storage", () => {
 				await using db = await openLeaseDb(adapter, url ?? "");
 				const storage = await db.open();
 				const deleted = await writeImageSession(db, storage, [IMAGE_BYTES]);
+				await ageBlobs(db);
 				let gate: GatedClient | undefined;
 				const writer = await db.open({
 					wrap: client => {
@@ -1390,6 +1565,7 @@ describe("session blobs in the SQL session storage", () => {
 						});
 						const named = await writeImageSession(db, storage, [IMAGE_BYTES]);
 						const other = remover === "delete" ? undefined : await writeImageSession(db, storage, []);
+						await ageBlobs(db);
 						const created = await blobCreatedMs(db);
 						let gate: GatedClient | undefined;
 						const queries: string[] = [];
@@ -1475,6 +1651,7 @@ describe("session blobs in the SQL session storage", () => {
 					});
 					const p = await writeImageSession(db, storage, [IMAGE_BYTES]);
 					const q = await writeImageSession(db, storage, [IMAGE_BYTES]);
+					await ageBlobs(db);
 					await first.refresh();
 
 					gate?.close();
@@ -1532,6 +1709,7 @@ describe("session blobs in the SQL session storage", () => {
 				const deleted = await writeImageSession(db, storage, [IMAGE_BYTES]);
 				await writeImageSession(db, storage, []);
 				const written = await writeImageSession(db, writer, [IMAGE_BYTES]);
+				await ageBlobs(db);
 				const created = await blobCreatedMs(db);
 				const content = (await db.row(written))?.content ?? "";
 				expect(content).toContain(IMAGE_HASH);
@@ -1604,6 +1782,7 @@ describe("session blobs in the SQL session storage", () => {
 					const p = await writeImageSession(db, writer, [dropped]);
 					writer.blobTier.store(sha256(kept), kept, "image/png");
 					await writer.drain();
+					await ageBlobs(db);
 					const [row] = await db.sql(`SELECT created_ms FROM ${db.table}_blobs WHERE sha256 = @1`, [sha256(kept)]);
 					const created = Number(row?.created_ms);
 					const content = ((await db.row(p))?.content ?? "").replaceAll(sha256(dropped), sha256(kept));
@@ -2704,6 +2883,7 @@ describe("session blobs in the SQL session storage", () => {
 				await manager.flush();
 				// The writer knows the blob is in the table, as a resume that read it does.
 				await writer.blobTier.sizes([IMAGE_HASH]);
+				await ageBlobs(db);
 
 				gate?.close();
 				const deleting = storage.unlink(deleted);

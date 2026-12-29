@@ -601,6 +601,8 @@ interface DialectQueries {
 	selectBlobs(count: number): Statement;
 	/** The hash and size of `count` hashes' rows, bound as `@h0` to `@h<count - 1>`; reads no content. */
 	selectBlobSizes(count: number): Statement;
+	/** The hashes of `count` rows created before `@before`, bound as `@h0` to `@h<count - 1>`. */
+	oldBlobs(count: number): Statement;
 	/**
 	 * Of `count` hashes (`h0`…), the parted blobs' rows, whose bytes are their list of parts (see
 	 * {@link BLOB_PARTS_PATH}): hash, bytes and size; a whole blob's bytes are not read.
@@ -1481,6 +1483,7 @@ const BLOB_READ_BATCH = 100;
 const HEAD_READ_BATCH = 100;
 /** Bytes one blob read asks for (a larger blob is read alone), so a read holds at most about this much at a time. */
 const BLOB_READ_BYTES = 16 * 1024 * 1024;
+const BLOB_DELETE_GRACE_MS = 5 * 60_000;
 const REFS_COMPLETE_PATH = "#omp-refs-complete";
 const REFS_COMPLETE_HASH = "0".repeat(64);
 /**
@@ -2910,6 +2913,8 @@ function buildQueries(
 		selectBlobs: count =>
 			sql(`SELECT sha256, content, byte_len FROM ${blobs} WHERE sha256 IN (${inList("h", count)})`),
 		selectBlobSizes: count => sql(`SELECT sha256, byte_len FROM ${blobs} WHERE sha256 IN (${inList("h", count)})`),
+		oldBlobs: count =>
+			sql(`SELECT sha256 FROM ${blobs} WHERE sha256 IN (${inList("h", count)}) AND created_ms < @before`),
 		partLists: count =>
 			sql(
 				`SELECT sha256, content, byte_len FROM ${blobs} WHERE sha256 IN (${inList("h", count)}) ` +
@@ -8174,6 +8179,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				deleted = await this.#deleteOrphans(
 					transaction,
 					batch.filter(hash => locked.has(hash)),
+					beforeMs,
 					referenced,
 				);
 			});
@@ -8836,37 +8842,47 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 
 	/**
 	 * Delete each blob row of `locked` (rows {@link #lockBlobRows} locked in
-	 * this transaction, with their parts) that no reference names any more,
-	 * with the parts of a parted one; answers the hashes deleted. Every write
-	 * that adds a reference to one of them has committed before the lock was
-	 * granted, or locks it after this commits, so the read of the references
-	 * sees each one that committed (PostgreSQL reads at each statement's
-	 * start; MySQL reads the references with a shared lock, so it sees the
-	 * latest); a write that locks after this commits finds the row gone and
-	 * lands it again. The parts' rows were locked in the same pass as their
-	 * parents, so taking their references locks nothing new. MySQL reads one
-	 * hash per statement, its first entry in the `sha256` index: a read of
-	 * several hashes, or of all of one hash's entries, locks next-key ranges
-	 * (or, on a small table, scans the primary key) into other blobs'
-	 * entries, which other transactions change under their own blob locks.
-	 * This one's row lock alone keeps every reference to it from changing.
-	 * A part `keep` holds is not taken with its parted blob (gc's sweep: a
-	 * transcript needs it, whatever references name it).
+	 * this transaction, with their parts) created before `beforeMs` that no
+	 * reference names any more, with eligible parts of a parted one; answers
+	 * the hashes deleted. A write that found the row locks it shared before
+	 * adding its reference, so the read of the references sees each such write
+	 * that committed (PostgreSQL reads at each statement's start; MySQL reads
+	 * the references with a shared lock, so it sees the latest); a write that
+	 * locks after this commits finds the row gone and lands it again. The
+	 * parts' rows were locked in the same pass as their parents, so taking
+	 * their references locks nothing new. MySQL reads one hash per statement,
+	 * its first entry in the `sha256` index: a read of several hashes, or of
+	 * all of one hash's entries, locks next-key ranges (or, on a small table,
+	 * scans the primary key) into other blobs' entries, which other
+	 * transactions change under their own blob locks. This one's row lock
+	 * alone keeps every reference to it from changing. A part `keep` holds is
+	 * not taken with its parted blob (gc's sweep: a transcript needs it,
+	 * whatever references name it).
 	 */
 	async #deleteOrphans(
 		transaction: SqlSessionStorageTransaction,
 		locked: readonly string[],
+		beforeMs = Date.now() - BLOB_DELETE_GRACE_MS,
 		keep?: ReadonlySet<string>,
 	): Promise<string[]> {
 		if (locked.length === 0) return [];
+		const eligible: string[] = [];
+		for (const batch of batches(locked, BLOB_READ_BATCH)) {
+			const rows = (await run(transaction, this.#q.oldBlobs(batch.length), {
+				...listValues("h", batch),
+				before: beforeMs,
+			})) as HashRow[];
+			for (const row of rows) eligible.push(row.sha256);
+		}
+		if (eligible.length === 0) return [];
 		const referenced = new Set<string>();
 		const one = this.#q.referencedOne;
 		if (one) {
-			for (const hash of [...locked].sort()) {
+			for (const hash of eligible.sort()) {
 				if ((await run(transaction, one, { h: hash })).length > 0) referenced.add(hash);
 			}
 		} else {
-			for (const batch of batches(locked, BLOB_READ_BATCH)) {
+			for (const batch of batches(eligible, BLOB_READ_BATCH)) {
 				const rows = (await run(
 					transaction,
 					this.#q.referenced(batch.length),
@@ -8875,7 +8891,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				for (const row of rows) referenced.add(row.sha256);
 			}
 		}
-		const orphans = locked.filter(hash => !referenced.has(hash));
+		const orphans = eligible.filter(hash => !referenced.has(hash));
 		if (orphans.length === 0) return [];
 		const partPaths = orphans.map(hash => `${BLOB_PARTS_PATH}${hash}`);
 		const parts = await this.#takeRefs(transaction, partPaths);
@@ -8885,7 +8901,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		this.blobs.forget(orphans);
 		logger.info("Deleted session blobs no session names any more", { blobs: orphans.length });
 		const taken = keep === undefined ? parts : parts.filter(part => !keep.has(part));
-		return [...orphans, ...(await this.#deleteOrphans(transaction, taken, keep))];
+		return [...orphans, ...(await this.#deleteOrphans(transaction, taken, beforeMs, keep))];
 	}
 
 	/**

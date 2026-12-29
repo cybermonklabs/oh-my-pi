@@ -203,6 +203,7 @@ describe("SqlSessionStorage lock order", () => {
 					await storage.writeText(path, content);
 				}
 				await storage.drain();
+				await db.sql(`UPDATE ${db.table}_blobs SET created_ms = 0`);
 				// Two dangling references (their sessions' rows deleted by a build that keeps none) and an orphan.
 				for (const path of [`${dir}/gone-z.jsonl`, `${dir}/gone-y.jsonl`]) {
 					await db.sql(`INSERT INTO ${db.table}_refs (path, sha256) VALUES (@1, @2)`, [path, hashes[3]]);
