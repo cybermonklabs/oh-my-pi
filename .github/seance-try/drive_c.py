@@ -1,6 +1,6 @@
 """The finished seance extension, linked into the agent directory as the installer links it, in both real programs.
 usage: python3 -I drive_c.py WORKDIR (new, empty) [CASE...]"""
-import base64, glob, hashlib, json, os, random, sqlite3, struct, subprocess, sys, time, zlib
+import glob, hashlib, json, os, random, shutil, sqlite3, struct, subprocess, sys, time, zlib
 
 W = os.path.abspath(sys.argv[1])
 ONLY = sys.argv[2:]
@@ -24,7 +24,7 @@ open(f"{AGENT_DIR}/models.yml", "w").write(f"""providers:
     api: openai-completions
     models:
 {model("source-model")}{model("caller-model")}""")
-open(f"{AGENT_DIR}/config.yml", "w").write("compaction:\n  enabled: true\n  methodOrder: [remote, handoff, shake]\n")
+open(f"{AGENT_DIR}/config.yml", "w").write("compaction:\n  enabled: true\n  methodOrder: [remote, handoff, shake]\n  modelThresholds:\n    fake/*: f100000\ntask:\n  maxRecursionDepth: 3\n")
 ENV = {"PATH": "/usr/local/bin:/usr/bin:/bin", "HOME": f"{W}/home", "TMPDIR": f"{W}/tmp", "TERM": "dumb", "OMP_SKIP_SETUP": "1"}
 failures = []
 
@@ -72,7 +72,9 @@ def consult(name, items, binary=NEW, env=None, before_task="", wait=True):
     """One caller whose one `task` call holds `items`; gives (all requests, requests of the children, what the caller got)."""
     call = json.dumps({"context": "consult", "tasks": items, "i": "ask"})
     q = omp(binary, "--model", "fake/caller-model", "--session-dir", f"{W}/caller-{name}", "-p", f'{before_task}[[CALL task {call}]]' + (' [[CALL wait {"i":"wait for it"}]]' if wait else ""), env=env)
-    # A request of the caller has the caller's own prompt, with its calls, in it.
+    # A request of the caller has the caller's own prompt, with its calls, in it. omp also asks small questions of its
+    # own, without tools: those are no session's turn.
+    q = [x for x in q if x.get("tools")]
     kids = [x for x in q if not any("[[CALL task" in text(m) for m in x["messages"])]
     got = [text(m) for m in (q[-1]["messages"] if q else []) if m["role"] in ("tool", "user", "developer") and "[[CALL" not in text(m)]
     return q, kids, got
@@ -109,7 +111,7 @@ def case_plain():
     for name, r in zip(("bash", "write", "edit", "history://Stranger"), results[1:]):
         check(f"{name} refused", True, repr(r[:160]))
     check("no file made", not os.path.exists(f"{W}/proj/made"))
-    check("the caller got the answer", any("ANSWER known=yes" in g for g in got), [g[:200] for g in got[-1:]])
+    check("the caller got the answer", any("ANSWER known=yes" in g for g in got), [g[-400:] for g in got[-1:]])
     check("source unchanged", digest(source[:-6]) == before)
     # By ID, from the project's default session folder; twice in one session; one good and one bad in a batch; the old form.
     omp(NEW, "--model", "fake/source-model", "-p", f"REMEMBER the code word {WORD}", quiet=True)
@@ -127,7 +129,7 @@ def case_nested():
     inner = json.dumps({"context": "c", "tasks": [{"agent": "seance", "task": f"sourceSession: {source}\nASK2 ASK what was it?", "solutionSpace": "x"}], "i": "ask"})
     q, kids, got = consult("nested", [{"agent": "task", "task": f'ASK the consult. <<CALL task {inner}>> <<CALL wait {{"i":"w"}}>>', "solutionSpace": "x"}])
     seen = [k for k in kids if k["model"] == "source-model"]
-    check("a subagent can consult", bool(seen) and any(WORD in text(m) for m in seen[0]["messages"]), [brief(k)[-1] for k in kids])
+    check("a subagent can consult", bool(seen) and any(WORD in text(m) for m in seen[0]["messages"]), [brief(k)[-1] for k in kids], )
 
 
 def case_gone_model():
@@ -210,11 +212,28 @@ def case_compaction():
     q, kids, got = consult("remote", [item(plain)])
     print("  child:", brief(kids[0])[1:] if kids else "none")
     check("the messages behind a summary this model cannot read are sent", any("known=yes" in g for g in got) and not any("PLACEHOLDER" in text(m) for m in kids[0]["messages"]))
-    # The consult itself near its window: no compaction of its own.
+    # The consult itself past its threshold: no compaction of its own. The control is the extension without its refusal.
     big = make_source("big", f"REMEMBER the code word {WORD}. BIGUSE")
-    q, kids, got = consult("big", [item(big, 'ASK it <<CALL glob {"path":"*.none","i":"a"}>> <<CALL glob {"path":"*.nono","i":"b"}>>')])
-    own = [p for p in glob.glob(f"{W}/caller-big/**/*.jsonl", recursive=True) if os.path.basename(os.path.dirname(p)) != "caller-big"]
-    check("a consult near its window: three requests, no compaction, answered", len(kids) == 3 and not any('"type":"compaction"' in open(p).read() for p in own) and any("known=yes" in g for g in got), (len(kids), own, [k["messages"][-1]["role"] for k in kids]))
+    link = f"{AGENT_DIR}/extensions/seance.ts"
+    for name in ("control", "real"):
+        if name == "control":
+            shutil.copytree(f"{HERE}/seance", f"{W}/control")
+            code = open(f"{W}/control/index.ts").read()
+            assert code.count("cancel: true") == 1
+            open(f"{W}/control/index.ts", "w").write(code.replace("cancel: true", "cancel: false"))
+            os.remove(link)
+            os.symlink(f"{W}/control/index.ts", link)
+        q, kids, got = consult(f"big-{name}", [item(big, 'ASK it <<CALL glob {"path":"*.none","i":"a"}>> <<CALL glob {"path":"*.nono","i":"b"}>>')])
+        if name == "control":
+            os.remove(link)
+            os.symlink(f"{HERE}/seance/index.ts", link)
+        own = [p for p in glob.glob(f"{W}/caller-big-{name}/**/*.jsonl", recursive=True) if os.path.basename(os.path.dirname(p)) != f"caller-big-{name}"]
+        compacted = any('"type":"compaction"' in open(p).read() for p in own)
+        print(f"  {name}: compaction in the consult's file {compacted}; requests", [brief(k)[-1] for k in kids])
+        if name == "control":
+            check("control: without the refusal the consult compacts itself", compacted)
+        else:
+            check("past its threshold the consult does not compact, and answers", not compacted and len(kids) == 3 and any("known=yes" in g for g in got))
 
 
 def case_sql():
