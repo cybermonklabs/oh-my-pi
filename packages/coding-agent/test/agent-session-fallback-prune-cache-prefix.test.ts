@@ -48,6 +48,11 @@ const MODELS_YML = `${gatewayModelsYml()}      - {id: ${FABLE}, name: Claude Fab
       - {id: ${GPT}, name: GPT-6.1 Sol, ${CARD}}
 `;
 
+const FALLBACKS = [
+	["a GPT model", `openai/${GPT}`],
+	["another Claude model, which caches the conversation too", `anthropic/${FABLE}`],
+] as const;
+
 /**
  * Opus reads notes.txt and answers. `idleMs` later it is rate limited, and `fallback` takes the prompt: it reads the
  * file twice and answers, which ends its run and prunes the reads its last one replaced. Ten minutes later Opus answers
@@ -120,10 +125,7 @@ describe("a return to a Claude model after a fallback model pruned", () => {
 		vi.restoreAllMocks();
 	});
 
-	it.each([
-		["a GPT model", `openai/${GPT}`],
-		["another Claude model, which caches the conversation too", `anthropic/${FABLE}`],
-	])(
+	it.each(FALLBACKS)(
 		"sends the prompt Claude cached after a fallback to %s",
 		async (_name, fallback) => {
 			const { cached, back } = await detour(fallback);
@@ -134,8 +136,13 @@ describe("a return to a Claude model after a fallback model pruned", () => {
 		30_000,
 	);
 
-	it("sends a read the fallback replaced as blanked once Claude's cache has lapsed", async () => {
-		const { back } = await detour(`openai/${GPT}`, 61 * MINUTE_MS);
-		expect(textOf(toolResultOf(back, "toolu_1"))).toContain(SUPERSEDED_NOTICE);
-	}, 30_000);
+	// The same detours, so these also show that nothing but the cache's hour keeps the read whole in the rows above.
+	it.each(FALLBACKS)(
+		"sends its replaced read as blanked after a fallback to %s once its cache has lapsed",
+		async (_name, fallback) => {
+			const { back } = await detour(fallback, 61 * MINUTE_MS);
+			expect(textOf(toolResultOf(back, "toolu_1"))).toContain(SUPERSEDED_NOTICE);
+		},
+		30_000,
+	);
 });
