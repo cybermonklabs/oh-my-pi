@@ -118,18 +118,28 @@ describe("AgentSession Stop scope", () => {
 		let sessionForStop: AgentSession | undefined;
 		let stopped: Promise<void> | undefined;
 		const retryEvents: string[] = [];
-		const { session, agent, mock } = await createSession([
-			{ throw: RETRIABLE_SERVER_ERROR }, { content: [FRESH_ANSWER] },
-		], core => {
-			core.subscribe(event => {
-				if (event.type !== "agent_end" || !event.messages.some(message => message.role === "assistant" && message.stopReason === "error" && message.errorMessage?.includes("503"))) return;
-				if (stop && !stopped) {
-					stopped = sessionForStop?.abort();
-					void stopped?.catch(noop);
-				}
-				sawFailureEnd.resolve();
-			});
-		});
+		const { session, agent, mock } = await createSession(
+			[{ throw: RETRIABLE_SERVER_ERROR }, { content: [FRESH_ANSWER] }],
+			core => {
+				core.subscribe(event => {
+					if (
+						event.type !== "agent_end" ||
+						!event.messages.some(
+							message =>
+								message.role === "assistant" &&
+								message.stopReason === "error" &&
+								message.errorMessage?.includes("503"),
+						)
+					)
+						return;
+					if (stop && !stopped) {
+						stopped = sessionForStop?.abort();
+						void stopped?.catch(noop);
+					}
+					sawFailureEnd.resolve();
+				});
+			},
+		);
 		sessionForStop = session;
 		session.subscribe(event => {
 			if (event.type === "auto_retry_start" || event.type === "auto_retry_end") retryEvents.push(event.type);
@@ -143,11 +153,13 @@ describe("AgentSession Stop scope", () => {
 	}
 
 	it("Policy control: the 503 reaches agent_end and the session retries it without Stop", async () => {
-		expect(await stopJustBeforeEndRegistration(false)).toEqual({ requests: [FRESH_PROMPT, FRESH_PROMPT], retryEvents: ["auto_retry_start", "auto_retry_end"] });
+		expect(await stopJustBeforeEndRegistration(false)).toEqual({
+			requests: [FRESH_PROMPT, FRESH_PROMPT],
+			retryEvents: ["auto_retry_start", "auto_retry_end"],
+		});
 	});
 
 	it("Policy entry: a stop before the session registers that real 503 end forbids a retry", async () => {
 		expect(await stopJustBeforeEndRegistration(true)).toEqual({ requests: [FRESH_PROMPT], retryEvents: [] });
 	});
-
 });
