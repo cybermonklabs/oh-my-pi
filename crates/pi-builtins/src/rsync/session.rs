@@ -560,7 +560,11 @@ pub(crate) fn run(host: &mut Host, argv: Vec<OsString>) -> i32 {
 	// inside exit_cleanup, which keeps the first nonzero code (cleanup.c,
 	// "Preserve first error exit info when recursing"): only a zero status
 	// becomes the signal's.
-	if io.cancel.load(Ordering::Relaxed) && code == 0 { RERR_SIGNAL } else { code }
+	if io.cancel.load(Ordering::Relaxed) && code == 0 {
+		RERR_SIGNAL
+	} else {
+		code
+	}
 }
 
 /// The charset the shell's locale lets printed messages carry (upstream
@@ -1241,7 +1245,11 @@ enum PeerKind {
 	/// The in-process server half; its exit status arrives on the join.
 	/// `kill` stops it (upstream's SIGUSR1 to the local child); `cancel` is
 	/// the host's cancellation, which ends the client's wait for it.
-	Local { handle: Option<thread::JoinHandle<i32>>, kill: Arc<AtomicBool>, cancel: Arc<AtomicBool> },
+	Local {
+		handle: Option<thread::JoinHandle<i32>>,
+		kill:   Arc<AtomicBool>,
+		cancel: Arc<AtomicBool>,
+	},
 	/// A remote shell / connect program (reaped by `Connection::finish`).
 	Child(Option<Connection>),
 	/// TCP daemon or batch file: nothing to wait for.
@@ -1255,10 +1263,10 @@ impl PeerKind {
 	///
 	/// A cancel ends the wait for the in-process half at once, with status 0:
 	/// upstream's client takes the signal while it waits for its child
-	/// (sig_int), logs the signal trailer, then stops the child (exit_cleanup's
-	/// SIGUSR1). The caller reads the cancel again before it logs its exit,
-	/// and [`PeerKind::stop`] stops the half, which, once it sees the cancel,
-	/// waits at its end to be stopped.
+	/// (`sig_int`), logs the signal trailer, then stops the child
+	/// (`exit_cleanup`'s SIGUSR1). The caller reads the cancel again before it
+	/// logs its exit, and [`PeerKind::stop`] stops the half, which, once it sees
+	/// the cancel, waits at its end to be stopped.
 	fn status(&mut self, failed: bool) -> i32 {
 		match self {
 			Self::Local { handle, cancel, .. } if !failed => {
@@ -1270,11 +1278,13 @@ impl PeerKind {
 					thread::sleep(pause);
 					pause = (pause * 2).min(Duration::from_millis(16));
 				}
-				handle.take().map_or(0, |h| h.join().unwrap_or(crate::rsync::exit::RERR_CRASHED))
-			}
-			Self::Child(conn) if !failed => {
-				conn.take().map_or(0, |c| c.finish().map_or_else(|e| e.code, |()| 0))
-			}
+				handle
+					.take()
+					.map_or(0, |h| h.join().unwrap_or(crate::rsync::exit::RERR_CRASHED))
+			},
+			Self::Child(conn) if !failed => conn
+				.take()
+				.map_or(0, |c| c.finish().map_or_else(|e| e.code, |()| 0)),
 			Self::Child(Some(conn)) => conn.child_exit_code().unwrap_or(0),
 			_ => 0,
 		}
@@ -1370,61 +1380,88 @@ fn client_start(
 	let mut batch_gen: Option<Box<dyn Read + Send>> = None;
 	let mut batch_flags = None;
 	let mut batch_writer = None;
-	let (conn_reader, conn_writer, probe, peer): (Box<dyn Read + Send>, Box<dyn Write + Send>, Option<ReadProbe>, PeerKind) =
-		match (&ops.remote, batch) {
-			(None, Some(BatchFiles::Read { data, flags })) => {
-				batch_flags = Some(flags);
-				let (gen_out, gen_in) = transport::local_pair(Arc::clone(&abort));
-				batch_gen = Some(gen_in.reader);
-				(data, gen_out.writer, None, PeerKind::None)
+	let (conn_reader, conn_writer, probe, peer): (
+		Box<dyn Read + Send>,
+		Box<dyn Write + Send>,
+		Option<ReadProbe>,
+		PeerKind,
+	) = match (&ops.remote, batch) {
+		(None, Some(BatchFiles::Read { data, flags })) => {
+			batch_flags = Some(flags);
+			let (gen_out, gen_in) = transport::local_pair(Arc::clone(&abort));
+			batch_gen = Some(gen_in.reader);
+			(data, gen_out.writer, None, PeerKind::None)
+		},
+		(None, other) => {
+			if let Some(BatchFiles::Write { data, script }) = other {
+				batch_writer = Some((data, script));
 			}
-			(None, other) => {
-				if let Some(BatchFiles::Write { data, script }) = other {
-					batch_writer = Some((data, script));
-				}
-				let (client, server) = transport::local_pair(Arc::clone(&kill));
-				let getenv = |k: &str| io.getenv(k);
-				let mut sopts = options::local_server_options(&opts, &getenv)?;
-				sopts.args = vec![OsString::from(".")];
-				sopts.args.push(ops.dest.clone().unwrap_or_else(|| OsString::from(".")));
-				sopts.old_style_args = 2;
-				// The local half inherits its arguments; nothing travels secluded.
-				if sopts.protect_args > 0 {
-					sopts.protect_args = 2;
-				}
-				let info = handshake::local_client_info(&opts, false);
-				let mut sfilters = filters.clone();
-				sfilters.set_am_sender(false);
-				sfilters.set_role(Role::Server);
-				let mut sio = io.clone();
-				sio.cancel = Arc::clone(&kill);
-				let handle = thread::Builder::new()
-					.name("rsync-local-server".into())
-					.spawn(move || server_main(&sio, sopts, Some(LocalServer { conn: server, client_info: info, filters: sfilters })))
-					.map_err(|e| RsyncError::new(crate::rsync::exit::RERR_IPC, syserr_text(Role::Client, &e, "fork")).at("pipe.c", 112))?;
-				let peer = PeerKind::Local { handle: Some(handle), kill: Arc::clone(&kill), cancel: Arc::clone(&io.host_cancel) };
-				(client.reader, client.writer, client.probe, peer)
+			let (client, server) = transport::local_pair(Arc::clone(&kill));
+			let getenv = |k: &str| io.getenv(k);
+			let mut sopts = options::local_server_options(&opts, &getenv)?;
+			sopts.args = vec![OsString::from(".")];
+			sopts
+				.args
+				.push(ops.dest.clone().unwrap_or_else(|| OsString::from(".")));
+			sopts.old_style_args = 2;
+			// The local half inherits its arguments; nothing travels secluded.
+			if sopts.protect_args > 0 {
+				sopts.protect_args = 2;
 			}
-			(Some(remote), other) => {
-				if let Some(BatchFiles::Write { data, script }) = other {
-					batch_writer = Some((data, script));
-				}
-				let (mut conn, protocol) = connect_remote(io, &mut opts, &ops, remote, logger)?;
-				let protocol = protocol.unwrap_or(0);
-				if protocol < 0 {
-					// The daemon ended the session (module listing).
-					return Ok(0);
-				}
-				if protocol > 0 {
-					remote_protocol = Some(protocol as u32);
-				}
-				let reader = std::mem::replace(&mut conn.reader, Box::new(io::empty()));
-				let writer = std::mem::replace(&mut conn.writer, Box::new(io::sink()));
-				let probe = conn.probe.take();
-				let peer = if conn.child.is_some() { PeerKind::Child(Some(conn)) } else { PeerKind::None };
-				(reader, writer, probe, peer)
+			let info = handshake::local_client_info(&opts, false);
+			let mut sfilters = filters.clone();
+			sfilters.set_am_sender(false);
+			sfilters.set_role(Role::Server);
+			let mut sio = io.clone();
+			sio.cancel = Arc::clone(&kill);
+			let handle = thread::Builder::new()
+				.name("rsync-local-server".into())
+				.spawn(move || {
+					server_main(
+						&sio,
+						sopts,
+						Some(LocalServer {
+							conn:        server,
+							client_info: info,
+							filters:     sfilters,
+						}),
+					)
+				})
+				.map_err(|e| {
+					RsyncError::new(crate::rsync::exit::RERR_IPC, syserr_text(Role::Client, &e, "fork"))
+						.at("pipe.c", 112)
+				})?;
+			let peer = PeerKind::Local {
+				handle: Some(handle),
+				kill:   Arc::clone(&kill),
+				cancel: Arc::clone(&io.host_cancel),
+			};
+			(client.reader, client.writer, client.probe, peer)
+		},
+		(Some(remote), other) => {
+			if let Some(BatchFiles::Write { data, script }) = other {
+				batch_writer = Some((data, script));
 			}
-		};
+			let (mut conn, protocol) = connect_remote(io, &mut opts, &ops, remote, logger)?;
+			let protocol = protocol.unwrap_or(0);
+			if protocol < 0 {
+				// The daemon ended the session (module listing).
+				return Ok(0);
+			}
+			if protocol > 0 {
+				remote_protocol = Some(protocol as u32);
+			}
+			let reader = std::mem::replace(&mut conn.reader, Box::new(io::empty()));
+			let writer = std::mem::replace(&mut conn.writer, Box::new(io::sink()));
+			let probe = conn.probe.take();
+			let peer = if conn.child.is_some() {
+				PeerKind::Child(Some(conn))
+			} else {
+				PeerKind::None
+			};
+			(reader, writer, probe, peer)
+		},
+	};
 	let streams = make_streams(conn_reader, conn_writer, probe, &abort, &opts);
 	let end = ClientRun {
 		io,
@@ -1649,7 +1686,8 @@ thread_local! {
 /// static is shared): tests place a cancel there that lands while the client
 /// waits for the half.
 #[cfg(test)]
-pub(crate) static SERVER_BEFORE_END: std::sync::Mutex<Option<ServerHook>> = std::sync::Mutex::new(None);
+pub(crate) static SERVER_BEFORE_END: std::sync::Mutex<Option<ServerHook>> =
+	std::sync::Mutex::new(None);
 
 /// A [`SERVER_BEFORE_END`] hook: the operand text it waits for, and the hook.
 #[cfg(test)]
@@ -1852,7 +1890,8 @@ impl ClientRun<'_> {
 		// the messages. One that lands after the exit is logged changes only a
 		// zero status (`run`'s last check), because exit_cleanup does not
 		// repeat the logging step it already took and keeps the first code.
-		let cancelled = cancelled || (failure.is_none() && self.io.host_cancel.load(Ordering::Relaxed));
+		let cancelled =
+			cancelled || (failure.is_none() && self.io.host_cancel.load(Ordering::Relaxed));
 		let (code, role) = if cancelled {
 			let err = RsyncError::cancelled();
 			let role = failure.as_ref().map_or(outcome.role, |f| f.role);
@@ -2233,8 +2272,11 @@ fn server_main(io: &HostIo, opts: Options, local: Option<LocalServer>) -> i32 {
 	let writer = lock(&shared.writer).take();
 	#[cfg(test)]
 	if local_server {
-		let mut slot = SERVER_BEFORE_END.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-		let hook = slot.take_if(|(name, _)| rest.iter().any(|arg| arg.to_string_lossy().contains(*name)));
+		let mut slot = SERVER_BEFORE_END
+			.lock()
+			.unwrap_or_else(std::sync::PoisonError::into_inner);
+		let hook =
+			slot.take_if(|(name, _)| rest.iter().any(|arg| arg.to_string_lossy().contains(*name)));
 		drop(slot);
 		if let Some((_, hook)) = hook {
 			hook();

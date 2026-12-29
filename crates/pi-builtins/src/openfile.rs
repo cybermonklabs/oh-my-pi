@@ -374,8 +374,9 @@ fn is_pipe(file: &std::fs::File) -> bool {
 /// Whether `file` is a Windows pipe, so a read of it can block with no
 /// pollable descriptor (see [`pi_vfs::wait_pipe_readable`]).
 ///
-/// `GetFileType` answers `FILE_TYPE_PIPE` for sockets too; that misclassification
-/// is harmless because the readiness probe treats any peek failure as ready.
+/// `GetFileType` answers `FILE_TYPE_PIPE` for sockets too; that
+/// misclassification is harmless because the readiness probe treats any peek
+/// failure as ready.
 #[cfg(windows)]
 pub(crate) fn is_pipe(file: &std::fs::File) -> bool {
 	use std::os::windows::io::AsRawHandle as _;

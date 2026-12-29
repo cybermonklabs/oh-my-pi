@@ -2911,11 +2911,17 @@ pub(crate) struct Stdin {
 	fd:      Option<i32>,
 	/// Whether fd 0 is a Windows pipe, decided once here rather than by a
 	/// `GetFileType` before every read.
-	#[cfg_attr(not(windows), allow(dead_code, reason = "Windows pipes have no pollable descriptor"))]
+	#[cfg_attr(
+		not(windows),
+		allow(dead_code, reason = "Windows pipes have no pollable descriptor")
+	)]
 	pipe:    bool,
 	/// Whether fd 0 is a Windows console's input, whose reads start only once
 	/// a key is down ([`pi_vfs::wait_console_input`]).
-	#[cfg_attr(not(windows), allow(dead_code, reason = "only a Windows console read waits for a key"))]
+	#[cfg_attr(
+		not(windows),
+		allow(dead_code, reason = "only a Windows console read waits for a key")
+	)]
 	console: bool,
 	/// The command's cancellation. A provider-backed fd 0 (`< virtual://f`) has
 	/// no descriptor to poll, and the facade that opened it is usually the
@@ -4181,7 +4187,11 @@ mod testing {
 	#[test]
 	fn a_zero_byte_read_of_stdin_returns_at_once() {
 		fn zero_read(what: &str, file: std::fs::File) {
-			let cancel = CommandCancel { flag: Arc::new(AtomicBool::new(false)), token: None, silences: true };
+			let cancel = CommandCancel {
+				flag:     Arc::new(AtomicBool::new(false)),
+				token:    None,
+				silences: true,
+			};
 			let mut stdin = Stdin::new(OpenFile::from(file), cancel);
 			let (done, result) = std::sync::mpsc::sync_channel(1);
 			std::thread::spawn(move || {
@@ -5525,7 +5535,11 @@ mod testing {
 		let path = var(&runner.env, "PATH").unwrap_or(default);
 		let files = file_names(runner, name);
 		std::env::split_paths(path)
-			.flat_map(|dir| files.iter().map(move |file| runner.cwd.join(&dir).join(file)))
+			.flat_map(|dir| {
+				files
+					.iter()
+					.map(move |file| runner.cwd.join(&dir).join(file))
+			})
 			.find(|candidate| candidate.is_file())
 			.ok_or_else(not_found)
 	}
@@ -5565,7 +5579,9 @@ mod testing {
 
 	/// The variable `name` of the environment `env`.
 	fn var<'a>(env: &'a HashMap<String, String>, name: &str) -> Option<&'a str> {
-		env.iter().find(|(key, _)| same_name(key, name)).map(|(_, value)| value.as_str())
+		env.iter()
+			.find(|(key, _)| same_name(key, name))
+			.map(|(_, value)| value.as_str())
 	}
 
 	/// Sets `name` to `value` in `env`. A variable that is the same name
@@ -5573,7 +5589,11 @@ mod testing {
 	/// gets one entry and the new value (two spellings of one Windows name
 	/// leave which one the child sees to the map's order).
 	fn set_var(env: &mut HashMap<String, String>, name: &str, value: &str) {
-		let spelling = env.keys().find(|key| same_name(key, name)).cloned().unwrap_or_else(|| name.to_owned());
+		let spelling = env
+			.keys()
+			.find(|key| same_name(key, name))
+			.cloned()
+			.unwrap_or_else(|| name.to_owned());
 		env.retain(|key, _| !same_name(key, name));
 		env.insert(spelling, value.to_owned());
 	}
@@ -5599,7 +5619,13 @@ mod testing {
 		let root = std::env::var("SystemRoot").expect("the runner's Windows system root");
 		let cmd = PathBuf::from(&root).join("System32").join("cmd.exe");
 		std::fs::copy(cmd, bin.join("path-fixture.exe")).expect("an executable on the fixture PATH");
-		let command = || ShellCommand::new(["path-fixture", "/d", "/c", "exit", "0"].map(OsString::from).to_vec());
+		let command = || {
+			ShellCommand::new(
+				["path-fixture", "/d", "/c", "exit", "0"]
+					.map(OsString::from)
+					.to_vec(),
+			)
+		};
 		for round in 0..32 {
 			let mut runner = TestRunner::new(
 				HashMap::from([
@@ -5612,7 +5638,10 @@ mod testing {
 				tempfile::tempfile().unwrap(),
 			);
 			let control = runner.start(command()).await;
-			assert!(matches!(control, Ok(CommandStatus::Exited(0))), "round {round}: control {control:?}");
+			assert!(
+				matches!(control, Ok(CommandStatus::Exited(0))),
+				"round {round}: control {control:?}"
+			);
 			for (what, changed) in [
 				("removing PATH", command().env_remove("PATH")),
 				("removing path", command().env_remove("path")),
@@ -5620,8 +5649,11 @@ mod testing {
 			] {
 				let found = runner.start(changed).await;
 				assert!(
-					found.as_ref().is_err_and(|error| error.kind() == io::ErrorKind::NotFound),
-					"round {round}: after {what} the inherited `Path` still led to the fixture: {found:?}"
+					found
+						.as_ref()
+						.is_err_and(|error| error.kind() == io::ErrorKind::NotFound),
+					"round {round}: after {what} the inherited `Path` still led to the fixture: \
+					 {found:?}"
 				);
 			}
 		}
@@ -5632,11 +5664,18 @@ mod testing {
 	/// different names.
 	#[test]
 	fn env_changes_keep_one_entry_per_name() {
-		let mut env = HashMap::from([("Path".to_owned(), "a".to_owned()), ("TEMP".to_owned(), "t".to_owned())]);
+		let mut env =
+			HashMap::from([("Path".to_owned(), "a".to_owned()), ("TEMP".to_owned(), "t".to_owned())]);
 		set_var(&mut env, "PATH", "b");
 		set_var(&mut env, "Temp", "u");
 		if cfg!(windows) {
-			assert_eq!(env, HashMap::from([("Path".to_owned(), "b".to_owned()), ("TEMP".to_owned(), "u".to_owned())]));
+			assert_eq!(
+				env,
+				HashMap::from([
+					("Path".to_owned(), "b".to_owned()),
+					("TEMP".to_owned(), "u".to_owned())
+				])
+			);
 		} else {
 			assert_eq!(env.len(), 4, "{env:?}");
 			assert_eq!((env["Path"].as_str(), env["PATH"].as_str()), ("a", "b"));

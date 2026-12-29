@@ -755,11 +755,11 @@ fn cancel_local_copy_reports_like_upstream() {
 }
 
 /// A cancel that lands after the copy, once the client has its local child's
-/// status but before it logs its exit: upstream's sig_int runs
-/// exit_cleanup(RERR_SIGNAL), which logs the signal trailer and exits 20.
+/// status but before it logs its exit: upstream's `sig_int` runs
+/// `exit_cleanup(RERR_SIGNAL)`, which logs the signal trailer and exits 20.
 /// Captured from rsync 3.5.1 (`rsync -a src/ dst/`, SIGTERM sent to the client
-/// by an LD_PRELOAD wrapper of waitpid() right after the call that found its
-/// child gone), three runs: exactly this line, exit 20, the copy complete.
+/// by an `LD_PRELOAD` wrapper of `waitpid()` right after the call that found
+/// its child gone), three runs: exactly this line, exit 20, the copy complete.
 #[test]
 fn cancel_after_the_copy_reports_like_upstream() {
 	use clap::Parser as _;
@@ -773,7 +773,11 @@ fn cancel_after_the_copy_reports_like_upstream() {
 	assert!(super::AFTER_PEER_STATUS.take().is_none(), "the client never reached its exit");
 	assert_eq!(
 		(code, cap.err().as_str()),
-		(RERR_SIGNAL, "rsync error: received SIGINT, SIGTERM, or SIGHUP (code 20) at rsync.c(874) [sender=3.5.1]\n")
+		(
+			RERR_SIGNAL,
+			"rsync error: received SIGINT, SIGTERM, or SIGHUP (code 20) at rsync.c(874) \
+			 [sender=3.5.1]\n"
+		)
 	);
 	assert!(dir.path().join("dst").is_dir(), "the copy did not run");
 }
@@ -806,7 +810,11 @@ fn copy_cancelled_at(dest: &str, at: Option<&'static str>) -> (i32, String) {
 	let _ = super::AFTER_PEER_STATUS.take();
 	let _ = super::AFTER_EXIT_LOGGED.take();
 	let err = cap.err();
-	assert_eq!(*reached.lock().unwrap(), ["peer status", "exit logged"], "code {code}, stderr {err:?}");
+	assert_eq!(
+		*reached.lock().unwrap(),
+		["peer status", "exit logged"],
+		"code {code}, stderr {err:?}"
+	);
 	(code, err)
 }
 
@@ -821,17 +829,20 @@ fn a_failed_copy_exits_11_without_a_signal_trailer() {
 }
 
 /// The failed copy cancelled once the client has its peer's status. rsync
-/// 3.5.1 is inside exit_cleanup for the receiver's error by then (its
-/// MSG_ERROR_EXIT), and the signal's exit_cleanup(RERR_SIGNAL) repeats no
-/// step: with SIGTERM sent to the client inside that cleanup (an LD_PRELOAD
+/// 3.5.1 is inside `exit_cleanup` for the receiver's error by then (its
+/// `MSG_ERROR_EXIT`), and the signal's `exit_cleanup(RERR_SIGNAL)` repeats no
+/// step: with SIGTERM sent to the client inside that cleanup (an `LD_PRELOAD`
 /// probe), it printed only the receiver's messages, three runs of three.
 #[test]
 fn a_failed_copy_cancelled_after_the_peer_status_logs_no_signal_trailer() {
 	let (code, err) = copy_cancelled_at("missing/deep/dst/", Some("peer status"));
-	assert!(err.contains("mkdir") && !err.contains("received SIGINT"), "code {code}, stderr {err:?}");
+	assert!(
+		err.contains("mkdir") && !err.contains("received SIGINT"),
+		"code {code}, stderr {err:?}"
+	);
 }
 
-/// The same run keeps exit 11: exit_cleanup keeps the first nonzero code.
+/// The same run keeps exit 11: `exit_cleanup` keeps the first nonzero code.
 #[test]
 fn a_failed_copy_cancelled_after_the_peer_status_keeps_exit_11() {
 	let (code, err) = copy_cancelled_at("missing/deep/dst/", Some("peer status"));
@@ -839,7 +850,7 @@ fn a_failed_copy_cancelled_after_the_peer_status_keeps_exit_11() {
 }
 
 /// A copy that succeeded, cancelled after the client logged its exit:
-/// exit_cleanup does not log again, and only the zero status becomes 20.
+/// `exit_cleanup` does not log again, and only the zero status becomes 20.
 #[test]
 fn a_cancel_after_the_exit_is_logged_changes_only_the_status() {
 	let (code, err) = copy_cancelled_at("dst/", Some("exit logged"));
@@ -850,7 +861,7 @@ fn a_cancel_after_the_exit_is_logged_changes_only_the_status() {
 /// client's side has ended; the half is at its end): the client stops waiting
 /// at once, logs the signal trailer and stops the half, whose generator
 /// reports SIGUSR1, the two lines of a cancel mid-copy
-/// (cancel_local_copy_reports_like_upstream). The half used to wait up to
+/// (`cancel_local_copy_reports_like_upstream`). The half used to wait up to
 /// 10 s to be stopped while the client waited for it to end.
 #[test]
 fn a_cancel_while_the_client_waits_for_its_half_ends_the_run_at_once() {
@@ -877,14 +888,17 @@ fn a_cancel_while_the_client_waits_for_its_half_ends_the_run_at_once() {
 	let err = cap.err();
 	assert!(left.is_none(), "the server half never reached its end: code {code}, stderr {err:?}");
 	let took = ended.saturating_duration_since(cancelled_at.lock().unwrap().expect("the hook ran"));
-	println!("the run ended {took:?} after the cancel");
-	assert!(took < Duration::from_secs(2), "the run ended {took:?} after the cancel: code {code}, stderr {err:?}");
+	assert!(
+		took < Duration::from_secs(2),
+		"the run ended {took:?} after the cancel: code {code}, stderr {err:?}"
+	);
 	assert_eq!(
 		(code, err.as_str()),
 		(
 			RERR_SIGNAL,
-			"rsync error: received SIGINT, SIGTERM, or SIGHUP (code 20) at rsync.c(874) [sender=3.5.1]\n\
-			 rsync error: received SIGUSR1 (code 19) at main.c(1687) [generator=3.5.1]\n"
+			"rsync error: received SIGINT, SIGTERM, or SIGHUP (code 20) at rsync.c(874) \
+			 [sender=3.5.1]\nrsync error: received SIGUSR1 (code 19) at main.c(1687) \
+			 [generator=3.5.1]\n"
 		)
 	);
 }

@@ -378,7 +378,9 @@ mod tests {
 		fn wait_len(&self, len: usize, timeout: Duration) -> bool {
 			let (bytes, arrived) = &*self.0;
 			let bytes = bytes.lock().unwrap();
-			let (bytes, _) = arrived.wait_timeout_while(bytes, timeout, |bytes| bytes.len() < len).unwrap();
+			let (bytes, _) = arrived
+				.wait_timeout_while(bytes, timeout, |bytes| bytes.len() < len)
+				.unwrap();
 			bytes.len() >= len
 		}
 	}
@@ -412,9 +414,10 @@ mod tests {
 			stdin.write_all(line).expect("write stdin");
 			let out = Drained::start(stdout);
 			let running = tokio::spawn(run(invocation));
-			let echoed = tokio::task::spawn_blocking(move || out.wait_len(line.len(), Duration::from_secs(10)))
-				.await
-				.expect("wait task");
+			let echoed =
+				tokio::task::spawn_blocking(move || out.wait_len(line.len(), Duration::from_secs(10)))
+					.await
+					.expect("wait task");
 			if !echoed {
 				return Err(format!("{what} did not echo its queued line within 10 s"));
 			}
@@ -499,7 +502,11 @@ mod tests {
 	#[cfg(all(windows, feature = "util.cat"))]
 	#[test]
 	fn a_cancel_ends_a_read_of_the_console() {
-		let console = match std::fs::OpenOptions::new().read(true).write(true).open("CONIN$") {
+		let console = match std::fs::OpenOptions::new()
+			.read(true)
+			.write(true)
+			.open("CONIN$")
+		{
 			Ok(console) if std::io::IsTerminal::is_terminal(&console) => console,
 			Ok(_) => panic!("UNKNOWN: CONIN$ is not a console here"),
 			Err(error) => panic!("UNKNOWN: no console to read here: {error}"),
