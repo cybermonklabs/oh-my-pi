@@ -11,6 +11,10 @@ import { decodeReducerState } from "@oh-my-pi/pi-coding-agent/session/session-re
 import { FileSessionStorage, MemorySessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { generateSession } from "./resume-tail-fixture";
+import { readFromCutInThisFile } from "../helpers/read-from-cut";
+
+// These tests exercise opens that read a session from its newest compaction's cut, off in production (INFRA-9191).
+readFromCutInThisFile();
 
 const cleanups: Array<() => Promise<void> | void> = [];
 
