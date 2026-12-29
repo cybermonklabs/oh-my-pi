@@ -3,7 +3,10 @@ import { responseErrorCode, responseErrorDetail, responseFailure } from "@oh-my-
 import { embedOpenAI } from "@oh-my-pi/pi-ai/embeddings/openai-embeddings";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { isCyberPolicyRefusal } from "@oh-my-pi/pi-ai/error";
-import { createCodexProviderStreamError } from "@oh-my-pi/pi-ai/providers/openai-codex-responses";
+import {
+	createCodexProviderStreamError,
+	isRetryableCodexFailureEvent,
+} from "@oh-my-pi/pi-ai/providers/openai-codex-responses";
 import { throwOpenAIResponsesEventError } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import { postSpeechRequest } from "@oh-my-pi/pi-ai/speech/transport";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai/types";
@@ -246,5 +249,81 @@ describe("a Codex failure event's code under response.status_details", () => {
 
 	it("names another code, which is no refusal (control)", () => {
 		expect(isCyberPolicyRefusal(failed("other_error"))).toBe(false);
+	});
+});
+
+// A bare `error` string beside a nested error object: the shared reader takes the object, which names the code,
+// and the string stays what the body says in words. The string is the message only while the object names none,
+// but a refusal sentence in it decides the code whatever the object says, because no retry cures a refusal.
+describe("a bare error string beside a nested error object", () => {
+	const SENTENCE = "This content was flagged for possible cybersecurity risk.";
+
+	it("keeps the refusal's code when the nested object names no message", () => {
+		expect(responseFailure({ error: SENTENCE, response: { error: { code: "server_error" } } })).toEqual({
+			code: "cyber_policy",
+		});
+	});
+
+	it("keeps the refusal's code when the nested object carries its own message", () => {
+		expect(
+			responseErrorCode({
+				error: SENTENCE,
+				response: { error: { code: "server_error", message: "nested boom" } },
+			}),
+		).toBe("cyber_policy");
+	});
+
+	it("keeps the refusal's code when no object stands beside the string", () => {
+		expect(responseErrorCode({ error: SENTENCE })).toBe("cyber_policy");
+	});
+
+	// Control: a string that is no refusal names no code, so the nested error's own code stands.
+	it("leaves the nested error's code when the string is no refusal (control)", () => {
+		expect(responseErrorCode({ error: "boom", response: { error: { code: "server_error" } } })).toBe("server_error");
+		expect(responseErrorCode({ error: "boom" })).toBeUndefined();
+	});
+});
+
+// Two readers answer about one Codex failure frame: the shared reader (its error through `bodyError`) and the
+// retry classifier, which parses the frame with its own schema. A bare `error` string beside a nested object must
+// change neither answer, and a refusal the shared reader names is never retryable (flags.ts: no retry cures it).
+describe("the shared reader and the Codex retry classifier read one error", () => {
+	const SENTENCE = "This content was flagged for possible cybersecurity risk.";
+	const nested = [
+		["a retryable code", { code: "server_error" }],
+		["a non-retryable code with its own message", { code: "bad_request", message: "invalid input" }],
+		["a retryable message alone", { message: "we are overloaded" }],
+	] as const;
+
+	it.each(nested)("answers as the nested error alone does, with %s", (_name, error) => {
+		const shadowed = { error: "boom", response: { error } };
+		const alone = { response: { error } };
+		expect(responseErrorCode(shadowed)).toBe(responseErrorCode(alone));
+		expect(isRetryableCodexFailureEvent(shadowed)).toBe(isRetryableCodexFailureEvent(alone));
+		expect(createCodexProviderStreamError(shadowed).code).toBe(createCodexProviderStreamError(alone).code);
+		expect(createCodexProviderStreamError(shadowed).retryable).toBe(createCodexProviderStreamError(alone).retryable);
+	});
+
+	it.each(nested)("refuses retry for a refusal sentence beside %s", (_name, error) => {
+		const frame = { error: SENTENCE, response: { error } };
+		expect(responseErrorCode(frame)).toBe("cyber_policy");
+		expect(isRetryableCodexFailureEvent(frame)).toBe(false);
+		const streamError = createCodexProviderStreamError(frame);
+		expect(streamError.code).toBe("cyber_policy");
+		expect(streamError.retryable).toBe(false);
+	});
+
+	// Control: the same nested errors without a refusal keep their own retry verdicts, so the rows above can fail.
+	it("keeps the nested error's retry verdict when no refusal names the frame (control)", () => {
+		expect(isRetryableCodexFailureEvent({ error: "boom", response: { error: { code: "server_error" } } })).toBe(true);
+		expect(
+			isRetryableCodexFailureEvent({ error: "boom", response: { error: { message: "we are overloaded" } } }),
+		).toBe(true);
+		expect(
+			isRetryableCodexFailureEvent({
+				error: "boom",
+				response: { error: { code: "bad_request", message: "invalid input" } },
+			}),
+		).toBe(false);
 	});
 });

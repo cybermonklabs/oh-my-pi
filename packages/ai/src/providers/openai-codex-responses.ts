@@ -4861,6 +4861,11 @@ const codexFailureEventSchema = type("unknown").pipe(raw => {
 });
 
 export function isRetryableCodexFailureEvent(rawEvent: Record<string, unknown>): boolean {
+	// No credential, route or retry cures a refusal (`isCyberPolicyRefusal`), so a frame the shared reader names
+	// one is final, whichever of its messages says so and whatever code its nested error carries.
+	if (AIError.responseErrorCode(rawEvent) === "cyber_policy") {
+		return false;
+	}
 	const event = codexFailureEventSchema(rawEvent);
 	if (event instanceof type.errors) {
 		return false;
