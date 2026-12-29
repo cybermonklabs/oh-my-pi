@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterAll, afterEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -7,7 +7,10 @@ import * as zod from "@oh-my-pi/omptype/zod";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import createTool, { type TuiParams } from "../tools/tui";
 
-const tool = createTool({ cwd: path.resolve(import.meta.dir, "../.."), zod });
+const runtime = TempDir.createSync("@omp-tui-tests-");
+const tool = createTool({ cwd: runtime.path(), zod });
+
+afterAll(() => runtime.remove());
 
 async function execute(params: TuiParams): Promise<string> {
 	const result = await tool.execute("regression", params);
@@ -125,7 +128,12 @@ setTerminalHeadless(false);
 				op: "start",
 				name,
 				bin: process.execPath,
-				args: ["--preload", preload, path.resolve(import.meta.dir, "../../packages/tui/examples/debug-demo.tsx")],
+				args: [
+					"--no-env-file",
+					"--preload",
+					preload,
+					path.resolve(import.meta.dir, "../../packages/tui/examples/debug-demo.tsx"),
+				],
 				cols: 10,
 				rows: 3,
 			});
@@ -167,7 +175,7 @@ setTerminalHeadless(false);
 				op: "start",
 				name,
 				bin: process.execPath,
-				args: ["-e", 'process.stdout.write("FINITE-OUTPUT"); process.exit(7)'],
+				args: ["--no-env-file", "-e", 'process.stdout.write("FINITE-OUTPUT"); process.exit(7)'],
 				timeout: 3,
 			}),
 		).rejects.toThrow(/code 7[\s\S]*FINITE-OUTPUT/);
@@ -218,7 +226,7 @@ setTerminalHeadless(false);
 				op: "start",
 				name,
 				bin: process.execPath,
-				args: ["-e", 'process.stdout.write("REUSED-NAME"); process.exit(3)'],
+				args: ["--no-env-file", "-e", 'process.stdout.write("REUSED-NAME"); process.exit(3)'],
 				timeout: 3,
 			}),
 		).rejects.toThrow(/code 3[\s\S]*REUSED-NAME/);
@@ -229,7 +237,7 @@ setTerminalHeadless(false);
 	it.skipIf(process.platform === "win32")(
 		"keeps one instance's terminals alive when another instance shuts down",
 		async () => {
-			const other = createTool({ cwd: path.resolve(import.meta.dir, "../.."), zod });
+			const other = createTool({ cwd: runtime.path(), zod });
 			const name = `owned-${crypto.randomUUID()}`;
 			await execute({
 				op: "start",

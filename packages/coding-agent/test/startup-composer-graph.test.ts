@@ -7,7 +7,11 @@ async function importedModules(...entries: string[]): Promise<string[]> {
 	const probe = `${entries.map(entry => `await import(${JSON.stringify(path.join(pkgRoot, entry))});`).join("\n")}
 		const reg = typeof Loader !== "undefined" && Loader.registry ? [...Loader.registry.keys()] : Object.keys(require.cache);
 		console.log(JSON.stringify(reg));`;
-	const proc = Bun.spawn([process.execPath, "-e", probe], { cwd: pkgRoot, stdout: "pipe", stderr: "pipe" });
+	const proc = Bun.spawn([process.execPath, "--no-env-file", "-e", probe], {
+		cwd: pkgRoot,
+		stdout: "pipe",
+		stderr: "pipe",
+	});
 	const [out, err, code] = await Promise.all([
 		new Response(proc.stdout).text(),
 		new Response(proc.stderr).text(),

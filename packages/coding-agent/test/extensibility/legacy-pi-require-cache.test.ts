@@ -21,12 +21,13 @@ it("keeps host modules loaded when extension CommonJS clears and restores requir
 	const proc = Bun.spawn(
 		[
 			process.execPath,
+			"--no-env-file",
 			path.resolve(import.meta.dir, "../fixtures/legacy-pi-require-cache-clear-probe.ts"),
 			path.join(dir, "index.mjs"),
 		],
 		{
-			cwd: path.resolve(import.meta.dir, "../.."),
-			env: { ...process.env, PI_CODING_AGENT_DIR: path.join(dir, "agent") },
+			cwd: dir,
+			env: { ...process.env, PI_TEST_RUNTIME: "1", PI_CODING_AGENT_DIR: path.join(dir, "agent") },
 			stdout: "pipe",
 			stderr: "pipe",
 		},

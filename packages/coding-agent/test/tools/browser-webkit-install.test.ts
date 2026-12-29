@@ -43,7 +43,7 @@ async function executable(file: string): Promise<void> {
 /** Runs `run` while bun runs from `host` (a link into an engine), as a live ABHost. */
 async function whileHostRuns(host: string, run: (pid: number) => Promise<void>): Promise<void> {
 	// Its sleep only keeps it alive until killed; spawn returns after exec, so pgrep sees it at once.
-	const child = Bun.spawn([host, "-e", "await Bun.sleep(30_000)"], { stdout: "ignore" });
+	const child = Bun.spawn([host, "--no-env-file", "-e", "await Bun.sleep(30_000)"], { stdout: "ignore" });
 	try {
 		await run(child.pid);
 	} finally {

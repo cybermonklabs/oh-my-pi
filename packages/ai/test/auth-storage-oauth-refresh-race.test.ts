@@ -640,7 +640,9 @@ describe("AuthStorage OAuth refresh race", () => {
 	});
 
 	const spawnFixture = (fixture: string, ...args: string[]) =>
-		Bun.spawn([process.execPath, path.join(import.meta.dir, "fixtures", fixture), dbPath, ...args], {
+		Bun.spawn([process.execPath, "--no-env-file", path.join(import.meta.dir, "fixtures", fixture), dbPath, ...args], {
+			cwd: tempDir,
+			env: { ...process.env, PI_TEST_RUNTIME: "1" },
 			stdout: "pipe",
 			stderr: "pipe",
 		});

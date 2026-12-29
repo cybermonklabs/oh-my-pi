@@ -10,7 +10,6 @@ import { createSubagentSettings } from "@oh-my-pi/pi-coding-agent/task/executor"
 import { createTestSession, disposeTestSessions, harnessDir } from "./helpers/t-agent-session-7";
 
 const MODEL_PERF_FLUSH_DELAY_MS = 60_000;
-const REPO_ROOT = path.resolve(import.meta.dir, "../../..");
 const STORAGE_MODULE = JSON.stringify(path.resolve(import.meta.dir, "../src/session/agent-storage.ts"));
 const MARKER_V2 = "SELECT value FROM meta WHERE key = 'model_perf_backfill_v2'";
 /** Reopen the default agent DB and read perf, which runs the once-per-process stats backfill check. */
@@ -21,8 +20,13 @@ type StatsRow = Array<string | number | null>;
 
 /** Runs `script` in a fresh Bun process with `AgentStorage` imported. */
 async function runProbe(script: string, env: Record<string, string | undefined>): Promise<void> {
-	const cmd = [process.execPath, "--eval", `import { AgentStorage } from ${STORAGE_MODULE};\n${script}`];
-	const child = Bun.spawn(cmd, { cwd: REPO_ROOT, env, stdout: "ignore", stderr: "pipe" });
+	const cmd = [
+		process.execPath,
+		"--no-env-file",
+		"--eval",
+		`import { AgentStorage } from ${STORAGE_MODULE};\n${script}`,
+	];
+	const child = Bun.spawn(cmd, { cwd: harnessDir().path(), env, stdout: "ignore", stderr: "pipe" });
 	const [exitCode, stderr] = await Promise.all([child.exited, new Response(child.stderr).text()]);
 	expect(exitCode, stderr).toBe(0);
 }
@@ -38,6 +42,7 @@ function isolatedProfile() {
 			...Bun.env,
 			HOME: home,
 			USERPROFILE: home,
+			PI_TEST_RUNTIME: undefined,
 			OMP_PROFILE: "",
 			PI_PROFILE: "",
 			PI_CODING_AGENT_DIR: agentDir,

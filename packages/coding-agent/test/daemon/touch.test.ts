@@ -215,6 +215,7 @@ it("snapshots while the host JS thread is blocked and pins the daemon only while
 		const result = Bun.spawnSync(
 			[
 				process.execPath,
+				"--no-env-file",
 				"-e",
 				`
 			import { createConnection } from 'node:net';

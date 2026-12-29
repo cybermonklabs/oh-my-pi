@@ -9,6 +9,7 @@ test("bash tool children of a supervised CLI do not inherit the IPC channel", as
 	const proc = Bun.spawn({
 		cmd: [
 			process.execPath,
+			"--no-env-file",
 			path.join(import.meta.dir, "fixtures/supervised-child-env.ts"),
 			"__omp_supervised",
 			"omp",

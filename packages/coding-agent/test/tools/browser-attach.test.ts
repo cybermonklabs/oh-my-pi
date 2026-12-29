@@ -216,7 +216,7 @@ function fakeTabs(tabs: RelayTab[], unreadable?: string, hung?: string) {
 /** Spawns a Bun binary (or a launcher of one) that reports readiness, then idles until disposed. */
 async function spawnReady(executable: string, args: string[]) {
 	const script = 'process.stdout.write("ready\\n"); await Bun.stdin.text()';
-	const child = Bun.spawn([executable, "--eval", script, ...args], {
+	const child = Bun.spawn([executable, "--no-env-file", "--eval", script, ...args], {
 		stdin: "pipe",
 		stdout: "pipe",
 		stderr: "ignore",

@@ -60,7 +60,7 @@ export async function compileFakeExecutable(dir: string, name: string, source: s
 	const script = path.join(dir, `${name}.fake.js`);
 	const executable = path.join(dir, `${name}.exe`);
 	fs.writeFileSync(script, source);
-	const build = Bun.spawn([process.execPath, "build", "--compile", script, "--outfile", executable], {
+	const build = Bun.spawn([process.execPath, "--no-env-file", "build", "--compile", script, "--outfile", executable], {
 		stdin: "ignore",
 		stdout: "ignore",
 		stderr: "pipe",

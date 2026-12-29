@@ -60,6 +60,7 @@ describe("legacy-pi @(scope)/pi-ai root `Type` remap (issue #1437)", () => {
 		const result = await ptree.exec(
 			[
 				process.execPath,
+				"--no-env-file",
 				"-e",
 				`import { installLegacyPiSpecifierShim, loadLegacyPiModule } from ${JSON.stringify(compatPath)};
 installLegacyPiSpecifierShim();

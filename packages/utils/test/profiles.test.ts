@@ -24,7 +24,7 @@ const xdgKeys = ["XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME"] as const;
 async function probe(root: string, source: string, overrides: Record<string, string | undefined>) {
 	const file = path.join(root, "probe.ts");
 	await Bun.write(file, source);
-	const child = Bun.spawn([process.execPath, file], {
+	const child = Bun.spawn([process.execPath, "--no-env-file", file], {
 		cwd: root,
 		stdout: "pipe",
 		stderr: "pipe",
@@ -278,6 +278,7 @@ describe("dirs module import behavior", () => {
 		`,
 			{
 				HOME: root,
+				PI_TEST_RUNTIME: undefined,
 				PI_CONFIG_DIR: config,
 				OMP_PROFILE: "work",
 				PI_PROFILE: "work",

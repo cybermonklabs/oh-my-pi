@@ -178,19 +178,20 @@ describe("omp browser-relay install", () => {
 		await Bun.write(personal, JSON.stringify(disabled));
 
 		const cli = path.resolve(import.meta.dir, "../../src/cli.ts");
-		const result = await $`${process.execPath} ${cli} browser-relay install --profile Default --dir ${extension}`
-			.env({
-				...process.env,
-				HOME: home,
-				PATH: `${bin}${path.delimiter}${process.env.PATH ?? ""}`,
-				PI_CODING_AGENT_DIR: path.join(home, "agent"),
-				PI_CONFIG_DIR: ".omp",
-				XDG_CONFIG_HOME: config,
-				XDG_DATA_HOME: path.join(home, "data"),
-				XDG_STATE_HOME: path.join(home, "state"),
-				XDG_CACHE_HOME: path.join(home, "cache"),
-			})
-			.quiet();
+		const result =
+			await $`${process.execPath} --no-env-file ${cli} browser-relay install --profile Default --dir ${extension}`
+				.env({
+					...process.env,
+					HOME: home,
+					PATH: `${bin}${path.delimiter}${process.env.PATH ?? ""}`,
+					PI_CODING_AGENT_DIR: path.join(home, "agent"),
+					PI_CONFIG_DIR: ".omp",
+					XDG_CONFIG_HOME: config,
+					XDG_DATA_HOME: path.join(home, "data"),
+					XDG_STATE_HOME: path.join(home, "state"),
+					XDG_CACHE_HOME: path.join(home, "cache"),
+				})
+				.quiet();
 		expect((await work.json()).extensions.settings[id]).toMatchObject({ location: 4, path: extension });
 		expect(await personal.json()).toEqual(disabled);
 		expect(result.text()).toContain("Google Chrome (Work; Default) has it loaded");

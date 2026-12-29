@@ -1,9 +1,9 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { parseEnv } from "node:util";
-import { getAgentDir, getConfigRootDir, getProjectDir, refreshDirsFromEnv } from "./dirs";
+import { getAgentDir, getConfigRootDir, getProjectDir, isAgentDirNamed, refreshDirsFromEnv } from "./dirs";
 import { homeDir, launchProjectDir } from "./dotenv-pin";
-import { isBunTestRuntime } from "./test-runtime";
+import { isBunTestRuntime, isTestRealmThread, markTestRealmThreads } from "./test-runtime";
 
 export * from "./test-runtime";
 export * from "./worker-host";
@@ -286,11 +286,19 @@ export function parseEnvFile(filePath: string): Record<string, string> {
 	return result;
 }
 
-// Eagerly parse the user's $HOME/.env and the launch project's .env
-const homeEnv = parseEnvFile(path.join(homeDir, ".env"));
-const piEnv = parseEnvFile(path.join(getConfigRootDir(), ".env"));
-const agentEnv = parseEnvFile(path.join(getAgentDir(), ".env"));
-const projectEnv = parseEnvFile(path.join(launchProjectDir, ".env"));
+// A test process, and every Worker it makes (also one whose `env` drops the marker), reads none of
+// the developer's `.env` files: the home's, the config root's and the project's.
+const inTest = isBunTestRuntime() || isTestRealmThread();
+if (inTest) markTestRealmThreads();
+const agentDir = getAgentDir();
+// A test process reads the agent `.env` only where `PI_CODING_AGENT_DIR` chose the directory when
+// the directory resolver started: a value set later, or one that only equals the default under
+// the home, is still the developer's directory. A parent's setProfile also exports its
+// profile-derived directory there, which a named profile ignores.
+const homeEnv = inTest ? {} : parseEnvFile(path.join(homeDir, ".env"));
+const piEnv = inTest ? {} : parseEnvFile(path.join(getConfigRootDir(), ".env"));
+const agentEnv = !inTest || isAgentDirNamed() ? parseEnvFile(path.join(agentDir, ".env")) : {};
+const projectEnv = inTest ? {} : parseEnvFile(path.join(launchProjectDir, ".env"));
 
 for (const key of Object.keys(Bun.env)) {
 	const value = Bun.env[key];

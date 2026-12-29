@@ -77,7 +77,7 @@ it.skipIf(process.platform === "win32")(
 	"host exit leaves externalHost children alive but stops interactive children",
 	async () => {
 		const children: Process[] = [];
-		const host = Bun.spawn([process.execPath, `${import.meta.dir}/fixtures/shell-job-host.ts`], {
+		const host = Bun.spawn([process.execPath, "--no-env-file", `${import.meta.dir}/fixtures/shell-job-host.ts`], {
 			stdout: "ignore",
 			stderr: "inherit",
 			timeout: 10_000,

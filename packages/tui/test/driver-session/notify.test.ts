@@ -110,7 +110,7 @@ describe("notification formatting", () => {
 			for (let i = 0; i < 2; i++) console.log(formatNotification({ title: "omp", body: "Complete" }, "osc99", true));
 		`;
 		const idsFromProcess = () => {
-			const result = Bun.spawnSync([process.execPath, "-e", script], { cwd: import.meta.dir });
+			const result = Bun.spawnSync([process.execPath, "--no-env-file", "-e", script], { cwd: import.meta.dir });
 			expect(result.exitCode).toBe(0);
 			return [...result.stdout.toString().matchAll(/\x1b\]99;i=([^:;]+):f=/gu)].map(m => m[1]);
 		};

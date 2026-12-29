@@ -287,7 +287,7 @@ describe("RemoteAuthCredentialStore SSE integration", () => {
 			remote.recordObservedUsage([${JSON.stringify(entry)}], ${JSON.stringify(identity)});
 			await postmortem.quit(0);
 		`;
-		const child = Bun.spawn([process.execPath, "--eval", script], {
+		const child = Bun.spawn([process.execPath, "--no-env-file", "--eval", script], {
 			cwd: import.meta.dir,
 			stdin: "ignore",
 			stdout: "ignore",

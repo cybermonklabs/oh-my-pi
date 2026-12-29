@@ -55,7 +55,7 @@ async function startBunHolder(responseExpr: string, options?: { hostname?: strin
 	const port = reservePort();
 
 	const source = `Bun.serve({ port: ${port}, hostname: "${hostname}", fetch: () => ${responseExpr} }); process.stdout.write("ready"); await Promise.withResolvers().promise;`;
-	const args = [process.execPath, "-e", source];
+	const args = [process.execPath, "--no-env-file", "-e", source];
 	if (options?.statsOwned) args.push("omp-stats");
 	const child = Bun.spawn(args, {
 		// The isolated environment, passed explicitly: a child must never resolve the user's stats database.

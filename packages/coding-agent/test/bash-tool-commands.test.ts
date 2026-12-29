@@ -193,7 +193,7 @@ describe.skipIf(process.platform === "win32")("tool commands in the bash tool", 
 			const settings = Settings.isolated({ "launch.enabled": true, "bashInterceptor.enabled": false });
 			const tool = new BashTool(bashSession([], { settings }));
 			const handler = path.join(import.meta.dir, "fixtures", "service-term-handler.ts");
-			const program = quotePosixArgv([process.execPath, handler, "2000"]);
+			const program = quotePosixArgv([process.execPath, "--no-env-file", handler, "2000"]);
 			const commands = {
 				attached: program,
 				nohup: `nohup ${program}`,

@@ -52,7 +52,7 @@ process.stdout.write(output);
 	let exitCode: number;
 	try {
 		const proc = Bun.spawn({
-			cmd: [process.execPath, "--eval", script],
+			cmd: [process.execPath, "--no-env-file", "--eval", script],
 			cwd: path.join(import.meta.dir, ".."),
 			stdio: ["ignore", "pipe", "pipe", controlFd],
 			timeout: 30_000,

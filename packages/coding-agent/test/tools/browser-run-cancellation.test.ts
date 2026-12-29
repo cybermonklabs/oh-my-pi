@@ -79,7 +79,11 @@ function combine(name: "all" | "race" | "any", values: Iterable<unknown>): Promi
 }
 
 async function subprocess(script: string) {
-	const proc = Bun.spawn([process.execPath, "-e", script], { cwd: process.cwd(), stdout: "pipe", stderr: "pipe" });
+	const proc = Bun.spawn([process.execPath, "--no-env-file", "-e", script], {
+		cwd: process.cwd(),
+		stdout: "pipe",
+		stderr: "pipe",
+	});
 	const [exit, stdout, stderr] = await Promise.all([
 		proc.exited,
 		new Response(proc.stdout).text(),

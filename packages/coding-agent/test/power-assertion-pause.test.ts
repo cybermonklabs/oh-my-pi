@@ -5,7 +5,7 @@ const fixture = path.join(import.meta.dir, "fixtures/power-assertion-pause.ts");
 
 test("keeps sleep prevention released through a paused setting change, then holds the new mode for resumed work", async () => {
 	// A child process exercises AgentSession's real assertion path; bun test itself deliberately disables it.
-	const child = Bun.spawn([process.execPath, fixture], {
+	const child = Bun.spawn([process.execPath, "--no-env-file", fixture], {
 		env: { ...process.env, BUN_ENV: "production", NODE_ENV: "production", PI_TEST_RUNTIME: "0" },
 		stdin: "ignore",
 		stdout: "pipe",

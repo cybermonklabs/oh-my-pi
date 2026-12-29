@@ -19,7 +19,14 @@ async function runFixture(fixture: string, args: string[], withLogsDir: boolean)
 	const logsDir = path.join(root, "logs");
 	await fs.mkdir(logsDir);
 	const proc = Bun.spawn(
-		[process.execPath, path.join(fixtureDir, fixture), ...args, outputPath, ...(withLogsDir ? [logsDir] : [])],
+		[
+			process.execPath,
+			"--no-env-file",
+			path.join(fixtureDir, fixture),
+			...args,
+			outputPath,
+			...(withLogsDir ? [logsDir] : []),
+		],
 		{
 			cwd: path.resolve(import.meta.dir, "../../.."),
 			env: { ...process.env, TZ: "Etc/GMT+5" },

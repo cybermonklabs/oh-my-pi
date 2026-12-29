@@ -6,8 +6,14 @@ describe("completion event retention", () => {
 		for (const outcome of ["success", "failure"]) {
 			test(`${completion} drains queued events before ${outcome} settles the response`, async () => {
 				const child = Bun.spawn(
-					[process.execPath, path.join(import.meta.dir, "fixtures/completion-retention.ts"), completion, outcome],
-					{ stdout: "pipe", stderr: "pipe" },
+					[
+						process.execPath,
+						"--no-env-file",
+						path.join(import.meta.dir, "fixtures/completion-retention.ts"),
+						completion,
+						outcome,
+					],
+					{ env: { ...process.env, PI_TEST_RUNTIME: "1" }, stdout: "pipe", stderr: "pipe" },
 				);
 				const timeout = setTimeout(() => child.kill(), 25_000);
 				try {

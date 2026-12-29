@@ -37,7 +37,7 @@ async function runFresh(
 	argv: string[],
 	options: { cwd?: string; env?: Record<string, string | undefined> } = {},
 ): Promise<unknown> {
-	const proc = Bun.spawn([process.execPath, ...argv], {
+	const proc = Bun.spawn([process.execPath, ...(options.cwd === undefined ? ["--no-env-file"] : []), ...argv], {
 		cwd: options.cwd,
 		env: { ...process.env, ...options.env },
 		stdout: "pipe",
@@ -237,6 +237,135 @@ describe("isBunTestRuntime", () => {
 	});
 });
 
+describe("the agent directory's .env in a test process", () => {
+	it("reads the agent fixture only when the default profile uses the explicit directory", async () => {
+		const cwd = tempProject("DOTENV_TEST_PROJECT=project");
+		const home = path.join(cwd, "home");
+		const profileRoot = path.join(home, ".omp", "profiles", "work");
+		const profileAgent = path.join(profileRoot, "agent");
+		const fixtureAgent = path.join(cwd, "fixture-agent");
+		await Promise.all([
+			Bun.write(path.join(home, ".env"), "DOTENV_TEST_HOME=home"),
+			Bun.write(path.join(home, ".omp", ".env"), "DOTENV_TEST_CONFIG=config"),
+			Bun.write(path.join(home, ".omp", "agent", ".env"), "DOTENV_TEST_AGENT=default-agent"),
+			Bun.write(path.join(profileRoot, ".env"), "DOTENV_TEST_CONFIG=profile-config"),
+			Bun.write(path.join(profileAgent, ".env"), "DOTENV_TEST_AGENT=profile-agent"),
+			Bun.write(path.join(fixtureAgent, ".env"), "DOTENV_TEST_AGENT=fixture-agent"),
+		]);
+
+		const readAll = [
+			"const { DOTENV_TEST_PROJECT: project, DOTENV_TEST_HOME: home, DOTENV_TEST_CONFIG: config, DOTENV_TEST_AGENT: agent } = $env;",
+			"process.stdout.write(JSON.stringify({ project, home, config, agent }));",
+		];
+		const argv = ["--no-env-file", ...evalArgs(importEnv("$env"), ...readAll)];
+		// Set after the directory resolver started, to the directory it resolved: the value equals
+		// the directory in effect, but no name chose it; it is still the developer's default.
+		const lateDefaultArgv = [
+			"--no-env-file",
+			...evalArgs(
+				`await import(${JSON.stringify(path.join(import.meta.dir, "..", "src", "dirs.ts"))});`,
+				`process.env.PI_CODING_AGENT_DIR = ${JSON.stringify(path.join(home, ".omp", "agent"))};`,
+				`const { $env } = await import(${JSON.stringify(envModulePath)});`,
+				...readAll,
+			),
+		];
+		const probe = (env: Record<string, string | undefined> = {}, args = argv) =>
+			runFresh(args, {
+				cwd,
+				env: {
+					HOME: home,
+					USERPROFILE: home,
+					PI_TEST_RUNTIME: undefined,
+					PI_CONFIG_DIR: undefined,
+					PI_PROFILE: undefined,
+					OMP_PROFILE: undefined,
+					PI_CODING_AGENT_DIR: undefined,
+					DOTENV_TEST_PROJECT: undefined,
+					DOTENV_TEST_HOME: undefined,
+					DOTENV_TEST_CONFIG: undefined,
+					DOTENV_TEST_AGENT: undefined,
+					...env,
+				},
+			});
+
+		const marked = { PI_TEST_RUNTIME: "1" };
+		const namedFixture = { ...marked, PI_CODING_AGENT_DIR: path.relative(cwd, fixtureAgent) };
+		const inheritedProfileDir = { ...marked, PI_CODING_AGENT_DIR: profileAgent };
+		expect({
+			production: await probe(),
+			productionProfile: await probe({ OMP_PROFILE: "work" }),
+			markerOnly: await probe(marked),
+			namedFixture: await probe(namedFixture),
+			lateDefaultAgentDir: await probe(marked, lateDefaultArgv),
+			namedFixtureUnderProfile: await probe({ ...namedFixture, OMP_PROFILE: "work" }),
+			profileDirPassedOn: await probe({ ...inheritedProfileDir, OMP_PROFILE: "work", PI_PROFILE: "work" }),
+			profileDirBypassed: await probe({ ...inheritedProfileDir, OMP_PROFILE: "default", PI_PROFILE: "work" }),
+		}).toEqual({
+			production: { project: "project", home: "home", config: "config", agent: "default-agent" },
+			productionProfile: { project: "project", home: "home", config: "profile-config", agent: "profile-agent" },
+			markerOnly: {},
+			namedFixture: { agent: "fixture-agent" },
+			lateDefaultAgentDir: {},
+			namedFixtureUnderProfile: {},
+			profileDirPassedOn: {},
+			profileDirBypassed: {},
+		});
+	});
+
+	// A Worker made with an `env` of its own has no marker: in a test process it is still the test's.
+	it("keeps the developer's .env files out of a Worker whose env drops the marker", async () => {
+		const cwd = tempProject("DOTENV_TEST_PROJECT=project");
+		const home = path.join(cwd, "home");
+		await Promise.all([
+			Bun.write(path.join(home, ".env"), "DOTENV_TEST_HOME=home"),
+			Bun.write(path.join(home, ".omp", ".env"), "DOTENV_TEST_CONFIG=config"),
+			Bun.write(path.join(home, ".omp", "agent", ".env"), "DOTENV_TEST_AGENT=default-agent"),
+			Bun.write(
+				path.join(cwd, "worker.ts"),
+				[
+					`const { $env } = await import(${JSON.stringify(envModulePath)});`,
+					"const { DOTENV_TEST_PROJECT: project, DOTENV_TEST_HOME: home, DOTENV_TEST_CONFIG: config, DOTENV_TEST_AGENT: agent } = $env;",
+					"postMessage({ project, home, config, agent });",
+				].join("\n"),
+			),
+		]);
+		// The process loads env.ts, then makes a Worker whose env holds the home and no marker. The
+		// import is dynamic: a static import of an unused binding is dropped, and env.ts would not run.
+		const argv = [
+			"--no-env-file",
+			...evalArgs(
+				`await import(${JSON.stringify(envModulePath)});`,
+				`const worker = new Worker(${JSON.stringify(path.join(cwd, "worker.ts"))}, { env: { HOME: ${JSON.stringify(home)}, USERPROFILE: ${JSON.stringify(home)} } });`,
+				"const values = await new Promise(resolve => { worker.onmessage = event => resolve(event.data); });",
+				"worker.terminate();",
+				"process.stdout.write(JSON.stringify(values));",
+			),
+		];
+		const probe = (env: Record<string, string | undefined>) =>
+			runFresh(argv, {
+				cwd,
+				env: {
+					HOME: home,
+					USERPROFILE: home,
+					PI_TEST_RUNTIME: undefined,
+					PI_CONFIG_DIR: undefined,
+					PI_PROFILE: undefined,
+					OMP_PROFILE: undefined,
+					PI_CODING_AGENT_DIR: undefined,
+					...env,
+				},
+			});
+		expect({
+			marked: await probe({ PI_TEST_RUNTIME: "1" }),
+			// The control: the Worker of a process that is no test's reads all four.
+			production: await probe({}),
+		}).toEqual({
+			marked: {},
+			production: { project: "project", home: "home", config: "config", agent: "default-agent" },
+		});
+	});
+});
+
 /** Windows `process.env`: case-insensitive reads, but enumeration keeps the real key casing (as Node and Bun do). */
 function windowsLikeEnv(backing: Record<string, string>): Record<string, string | undefined> {
 	const find = (prop: string) => Object.keys(backing).find(key => key.toLowerCase() === prop.toLowerCase());
@@ -318,6 +447,7 @@ describe("OTEL_* from omp's own .env files", () => {
 			env: {
 				HOME: home,
 				USERPROFILE: home,
+				PI_TEST_RUNTIME: undefined,
 				PI_CODING_AGENT_DIR: agentDir,
 				// Every variable `dirs.ts` consults for the profile, agent dir or config/state roots: inheriting any of
 				// them from the developer's shell would point the probe at a different agent dir than its fixture.

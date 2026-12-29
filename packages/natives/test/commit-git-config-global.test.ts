@@ -83,7 +83,7 @@ async function globalConfigEnv(
 }
 
 async function commitInChild(root: string, env: Record<string, string>, message: string): Promise<string> {
-	const proc = Bun.spawn([process.execPath, COMMIT_CHILD, root, message], {
+	const proc = Bun.spawn([process.execPath, "--no-env-file", COMMIT_CHILD, root, message], {
 		env,
 		stdout: "pipe",
 		stderr: "pipe",

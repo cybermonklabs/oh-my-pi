@@ -293,6 +293,7 @@ describe("readUsageSnapshots", () => {
 		const locker = Bun.spawn(
 			[
 				process.execPath,
+				"--no-env-file",
 				"-e",
 				`import { Database } from "bun:sqlite";
 const db = new Database(process.argv[1]);

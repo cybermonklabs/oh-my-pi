@@ -126,7 +126,7 @@ describe("malformed worker IPC frame does not terminate the parent", () => {
 			import { createWorkerSubprocess } from "@oh-my-pi/pi-coding-agent/subprocess/worker-client";
 			postmortem.installProcessHandlers();
 			const worker = createWorkerSubprocess({
-				spawnCommand: { cmd: [process.execPath, "-e", ${JSON.stringify(childScript)}] },
+				spawnCommand: { cmd: [process.execPath, "--no-env-file", "-e", ${JSON.stringify(childScript)}] },
 				env: {},
 				exitLabel: "malformed IPC child",
 				unref: false,
@@ -138,7 +138,7 @@ describe("malformed worker IPC frame does not terminate the parent", () => {
 			const err = await errored;
 			process.stdout.write("FAULTED:" + err.message);
 		`;
-		const proc = Bun.spawn([process.execPath, "-e", wrapperScript], {
+		const proc = Bun.spawn([process.execPath, "--no-env-file", "-e", wrapperScript], {
 			cwd: repoRoot,
 			stdout: "pipe",
 			stderr: "pipe",
@@ -162,7 +162,7 @@ describe("malformed worker IPC frame does not terminate the parent", () => {
 			process.stdout.write("BEFORE_THROW");
 			queueMicrotask(() => { throw new TypeError("Unable to deserialize data."); });
 		`;
-		const proc = Bun.spawn([process.execPath, "-e", wrapperScript], {
+		const proc = Bun.spawn([process.execPath, "--no-env-file", "-e", wrapperScript], {
 			cwd: repoRoot,
 			stdout: "pipe",
 			stderr: "pipe",

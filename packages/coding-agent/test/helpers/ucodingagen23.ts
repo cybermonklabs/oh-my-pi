@@ -38,7 +38,7 @@ ${handler(dir)}
 }
 `,
 	);
-	const client = new RpcClient({ ...options, command: [process.execPath, scriptPath] });
+	const client = new RpcClient({ ...options, command: [process.execPath, "--no-env-file", scriptPath] });
 	const stop = async () => {
 		await client.stop();
 		await dir.remove().catch(() => {});

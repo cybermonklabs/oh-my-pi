@@ -13,6 +13,7 @@ test("models config validation resources are retained only for a custom config",
 	const proc = Bun.spawn(
 		[
 			process.execPath,
+			"--no-env-file",
 			path.join(import.meta.dir, "fixtures", "models-config-validator-construction-probe.ts"),
 			tempDir.path(),
 		],

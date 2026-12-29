@@ -38,7 +38,7 @@ function message(modulePath: string, realPath = modulePath): string {
 
 /** Runs `source` in a fresh Bun process from the package dir; returns its trimmed stdout. */
 async function runProbe(source: string, env: Record<string, string>): Promise<string> {
-	const child = Bun.spawn([process.execPath, "-e", source], {
+	const child = Bun.spawn([process.execPath, "--no-env-file", "-e", source], {
 		cwd: path.join(import.meta.dir, "../.."),
 		env: { ...process.env, ...env },
 		stdout: "pipe",

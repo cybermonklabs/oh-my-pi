@@ -19,7 +19,7 @@ async function expectServerDaySeries(tz: string, timestamps: number[], expected:
 	const env = { ...process.env, PI_CONFIG_DIR: path.relative(os.homedir(), temp.join("config")), TZ: tz };
 	for (const key of ["XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME"]) delete env[key];
 	const probe = path.join(import.meta.dir, "helpers/local-day-series-probe.ts");
-	const child = Bun.spawn([process.execPath, probe, temp.path(), JSON.stringify(timestamps)], {
+	const child = Bun.spawn([process.execPath, "--no-env-file", probe, temp.path(), JSON.stringify(timestamps)], {
 		env,
 		stdout: "pipe",
 		stderr: "pipe",

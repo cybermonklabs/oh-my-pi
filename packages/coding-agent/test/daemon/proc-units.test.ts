@@ -222,7 +222,7 @@ describe.skipIf(process.platform === "win32")("daemon proc units", () => {
 				launcher,
 				[
 					'const fs = require("node:fs");',
-					`require("node:child_process").spawn(process.execPath, ["-e", ${JSON.stringify(child)}], { detached: true, stdio: "ignore" });`,
+					`require("node:child_process").spawn(process.execPath, ["--no-env-file", "-e", ${JSON.stringify(child)}], { detached: true, stdio: "ignore" });`,
 					`const ready = setInterval(() => { if (fs.existsSync(${pidFile}) && fs.readFileSync(${pidFile}, "utf8").length > 0) { clearInterval(ready); console.log("up"); } }, 20);`,
 					"setInterval(() => {}, 1000);",
 				].join("\n"),

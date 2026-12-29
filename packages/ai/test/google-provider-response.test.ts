@@ -173,7 +173,14 @@ describe("direct Google response observers", () => {
 				// Only an ambient location enables global fallback. Keep it out of this
 				// runner's shared environment by exercising that path in a child process.
 				const child = Bun.spawn(
-					[process.execPath, "test", import.meta.path, "--test-name-pattern", vertexFallbackTestName],
+					[
+						process.execPath,
+						"test",
+						"--no-env-file",
+						import.meta.path,
+						"--test-name-pattern",
+						vertexFallbackTestName,
+					],
 					{
 						env: {
 							...process.env,

@@ -71,11 +71,14 @@ if (childIndex !== -1) {
 	describe("postmortem broken-pipe handling", () => {
 		async function runChild(mode: string) {
 			const marker = path.join(os.tmpdir(), `omp-postmortem-${mode}-${process.pid}-${Date.now()}`);
-			const child = Bun.spawn([process.execPath, "run", import.meta.path, "--child", mode, marker], {
-				stdin: "ignore",
-				stdout: "pipe",
-				stderr: "pipe",
-			});
+			const child = Bun.spawn(
+				[process.execPath, "--no-env-file", "run", import.meta.path, "--child", mode, marker],
+				{
+					stdin: "ignore",
+					stdout: "pipe",
+					stderr: "pipe",
+				},
+			);
 			try {
 				const [exitCode, stdout, stderr] = await Promise.all([
 					child.exited,

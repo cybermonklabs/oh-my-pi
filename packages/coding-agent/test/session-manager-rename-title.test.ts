@@ -50,7 +50,7 @@ async function spawnHolder(tempDir: TempDir, sessionFile: string) {
 		].join("\n"),
 	);
 	// Pass the live env explicitly: Bun's default is the startup snapshot, without test-time dir overrides.
-	const holder = Bun.spawn([process.execPath, script, sessionFile], {
+	const holder = Bun.spawn([process.execPath, "--no-env-file", script, sessionFile], {
 		stdin: "pipe",
 		stdout: "pipe",
 		stderr: "pipe",

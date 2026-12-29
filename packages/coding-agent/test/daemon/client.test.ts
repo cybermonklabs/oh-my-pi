@@ -174,6 +174,7 @@ it("a daemon declining a lease handoff does not block saving a session or moving
 		const writer = Bun.spawn(
 			[
 				process.execPath,
+				"--no-env-file",
 				"-e",
 				`
 			import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -196,7 +197,7 @@ it("a daemon declining a lease handoff does not block saving a session or moving
 		const writerAttempts = old.upgrades;
 		expect(writerAttempts).toBeGreaterThan(0);
 		const mover = Bun.spawn(
-			[process.execPath, path.join(import.meta.dir, "../../src/cli.ts"), "mv", source, destination],
+			[process.execPath, "--no-env-file", path.join(import.meta.dir, "../../src/cli.ts"), "mv", source, destination],
 			{
 				env,
 				stdout: "pipe",
@@ -358,7 +359,7 @@ describe("daemon client", () => {
 
 	it("converges two processes that start at once with no daemon on one daemon", async () => {
 		const children = [0, 1].map(() =>
-			Bun.spawn([process.execPath, path.join(FIXTURES, "daemon-client-pid.ts")], {
+			Bun.spawn([process.execPath, "--no-env-file", path.join(FIXTURES, "daemon-client-pid.ts")], {
 				stdin: "pipe",
 				stdout: "pipe",
 				stderr: "ignore",

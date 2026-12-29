@@ -25,6 +25,7 @@ async function owner(id: string, dir: TempDir) {
 	const child = Bun.spawn(
 		[
 			process.execPath,
+			"--no-env-file",
 			"-e",
 			`
 import { FileSessionStorage } from ${JSON.stringify(STORAGE)};
@@ -63,6 +64,7 @@ async function exitingDaemon(refuse: "request" | "hello" | "drop" | "hold") {
 	const child = Bun.spawn(
 		[
 			process.execPath,
+			"--no-env-file",
 			"-e",
 			`
 import { IpcServer } from ${JSON.stringify(NATIVES)};
@@ -116,6 +118,7 @@ async function offlineRealm(id: string, dir: TempDir, act: string) {
 	const child = Bun.spawn(
 		[
 			process.execPath,
+			"--no-env-file",
 			"-e",
 			`
 import { FileSessionStorage, tryAcquireSessionLease } from ${JSON.stringify(STORAGE)};
@@ -251,6 +254,7 @@ describe("session lease bridge", () => {
 		const child = Bun.spawn(
 			[
 				process.execPath,
+				"--no-env-file",
 				"-e",
 				`
 import { FileSessionStorage, probeSessionLeases } from ${JSON.stringify(STORAGE)};

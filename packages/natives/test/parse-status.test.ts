@@ -46,7 +46,7 @@ describe("parseCodeStatus", () => {
 
 	it("distinguishes a missing wasm grammar from a corrupt grammar", async () => {
 		const probe = path.join(import.meta.dir, "fixtures/parse-status-grammar-probe.ts");
-		const { stdout, stderr, exitCode } = await spawnText([process.execPath, probe]);
+		const { stdout, stderr, exitCode } = await spawnText([process.execPath, "--no-env-file", probe]);
 		expect({ exitCode, stderr }).toEqual({ exitCode: 0, stderr: "" });
 		const result = JSON.parse(stdout);
 		expect(result.missing).toEqual({ parsed: false, language: null });

@@ -249,9 +249,11 @@ describe("skill discovery", () => {
 		it("kills a host probe that never exits, and returns trimmed stdout from one that succeeds (#8402)", () => {
 			// Real OS timer: spawnSync's `timeout` must actually kill a blocked child.
 			const start = performance.now();
-			expect(runHostProbe([process.execPath, "-e", "await Bun.sleep(60_000)"], 25)).toBeUndefined();
+			expect(runHostProbe([process.execPath, "--no-env-file", "-e", "await Bun.sleep(60_000)"], 25)).toBeUndefined();
 			expect(performance.now() - start).toBeLessThan(1_000);
-			expect(runHostProbe([process.execPath, "-e", "process.stdout.write('  host-home  ')"])).toBe("host-home");
+			expect(runHostProbe([process.execPath, "--no-env-file", "-e", "process.stdout.write('  host-home  ')"])).toBe(
+				"host-home",
+			);
 		});
 	});
 });

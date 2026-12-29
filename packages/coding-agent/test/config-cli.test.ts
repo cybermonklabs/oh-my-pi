@@ -7,7 +7,7 @@ const agentDir = useTempAgentDir("omp-config-cli-");
 const cliEntry = path.join(import.meta.dir, "..", "src", "cli.ts");
 
 async function runCliProcess(args: string[], env: Record<string, string>) {
-	const proc = Bun.spawn([process.execPath, cliEntry, ...args], {
+	const proc = Bun.spawn([process.execPath, "--no-env-file", cliEntry, ...args], {
 		stdout: "pipe",
 		stderr: "pipe",
 		// A lone delimiter names no overlay yet stays set, so `.env` files cannot fill it at startup.

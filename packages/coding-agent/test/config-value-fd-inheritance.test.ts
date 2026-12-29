@@ -28,7 +28,7 @@ const value = await resolveConfigValue("!${spyPath}");
 console.log(value === undefined ? "RESOLVED-UNDEFINED" : "LEAKED:" + value);
 `;
 			const proc = Bun.spawn({
-				cmd: [process.execPath, "--eval", script],
+				cmd: [process.execPath, "--no-env-file", "--eval", script],
 				cwd: process.cwd(),
 				stdio: ["ignore", "pipe", "pipe", canary.fd],
 				timeout: 15_000,
@@ -53,7 +53,7 @@ const value = await runShellCommand("echo pathless-ok", 5_000);
 console.log(value === "pathless-ok" ? "PATHLESS-OK" : "PATHLESS-BAD:" + value);`;
 	using dir = TempDir.createSync("omp-no-sh-in-path-");
 	const proc = Bun.spawn({
-		cmd: [process.execPath, "--eval", script],
+		cmd: [process.execPath, "--no-env-file", "--eval", script],
 		cwd: process.cwd(),
 		env: { ...Bun.env, PATH: dir.path() },
 		stdio: ["ignore", "pipe", "pipe"],

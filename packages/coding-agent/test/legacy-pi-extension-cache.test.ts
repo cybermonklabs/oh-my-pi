@@ -37,7 +37,7 @@ async function runProbe(
 		env.USERPROFILE = cacheRoot;
 		env.PI_CONFIG_DIR = "omp";
 	}
-	const proc = Bun.spawn([process.execPath, script, ...args], {
+	const proc = Bun.spawn([process.execPath, "--no-env-file", script, ...args], {
 		cwd: path.resolve(import.meta.dir, "../.."),
 		env,
 		stderr: "pipe",

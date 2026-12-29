@@ -615,7 +615,7 @@ jobs:
            env:
               OMP_TEST_CONCURRENCY: "4"
               OMP_TEST_SHARD: ${{ matrix.shard }}
-           run: bun run ci:test:coding-agent:native
+           run: bun --no-env-file run ci:test:coding-agent:native
 
    test_workspace:
       name: Test TS workspace fast
@@ -632,7 +632,7 @@ jobs:
          - name: Test workspace packages (TS)
            env:
               OMP_TEST_CONCURRENCY: "4"
-           run: bun run ci:test:ts:workspace
+           run: bun --no-env-file run ci:test:ts:workspace
 
    test_coding_agent_singleton:
       name: Test coding-agent singleton/global-state (TS)
@@ -649,7 +649,7 @@ jobs:
          - name: Test coding-agent singleton/global-state bucket
            # Keep global Settings/env/fake-timer tests serial; native addon
            # artifacts are still available like every other coding-agent bucket.
-           run: bun run ci:test:coding-agent:singleton
+           run: bun --no-env-file run ci:test:coding-agent:singleton
 
    test_ts_native:
       name: Test TS native/integration packages
@@ -668,7 +668,7 @@ jobs:
          - name: Test native/TUI/browser-ish packages (TS)
            env:
               OMP_TEST_CONCURRENCY: "4"
-           run: bun run ci:test:ts:native
+           run: bun --no-env-file run ci:test:ts:native
 
    test_coding_agent_ui:
       name: Test coding-agent UI/TUI (TS)
@@ -685,7 +685,7 @@ jobs:
          - name: Test coding-agent UI/TUI bucket
            env:
               OMP_TEST_CONCURRENCY: "2"
-           run: bun run ci:test:coding-agent:ui
+           run: bun --no-env-file run ci:test:coding-agent:ui
 
    test_coding_agent_runtime:
       name: Test coding-agent runtime/session (TS)
@@ -704,7 +704,7 @@ jobs:
            # separate for concurrency, not as a native-free guardrail.
            env:
               OMP_TEST_CONCURRENCY: "4"
-           run: bun run ci:test:coding-agent:runtime
+           run: bun --no-env-file run ci:test:coding-agent:runtime
 
    test_smoke:
       name: Test CLI smoke (TS)
@@ -719,7 +719,7 @@ jobs:
            with:
               targets: linux-x64
          - name: CLI smoke test
-           run: bun run ci:test:smoke
+           run: bun --no-env-file run ci:test:smoke
 
    install_methods:
       name: Install method smoke tests
@@ -735,7 +735,7 @@ jobs:
          - name: Install method smoke tests
            env:
               OMP_INSTALL_TEST_SKIP_NATIVE_BUILD: "1"
-           run: bun run ci:test:install-methods
+           run: bun --no-env-file run ci:test:install-methods
 
    # Aggregates every validation job so publish-side release jobs gate on one
    # result. Binary BUILDS deliberately do not wait for this gate — they run

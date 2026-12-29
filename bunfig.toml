@@ -12,6 +12,9 @@ saveTextLockfile = true
 ".py" = "text"
 ".lark" = "text"
 
+[env]
+file = false
+
 [test]
 # Keep the shell's PI_CONFIG_FILES overlays out of test processes (packages/coding-agent/test/preload.ts).
 preload = ["./packages/coding-agent/test/preload.ts"]

@@ -4,6 +4,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { isEnoent } from "@oh-my-pi/pi-utils/fs-error";
+import { isScrubbedEnvVar } from "./ci-test-env";
 
 type Mode =
 	| "all"
@@ -114,10 +115,17 @@ const nativeAndIntegrationPackages = [
 	"packages/typescript-edit-benchmark",
 ];
 
-const projectToolTestCommand: TestCommand = {
-	label: ".omp/tests (project-local TUI debug tool)",
+const repositoryRootTestCommand: TestCommand = {
+	label: "repository root (TUI debug tool and source smoke environment)",
 	cwd: ".",
-	command: ["bun", "test", ...onlyFailuresArgs, "./.omp/tests/tui.test.ts"],
+	command: [
+		"bun",
+		"test",
+		"--no-env-file",
+		...onlyFailuresArgs,
+		"./.omp/tests/tui.test.ts",
+		"./scripts/ci-test-cli.test.ts",
+	],
 	parallel: 1,
 };
 
@@ -240,7 +248,7 @@ function workspaceTestCommand(pkg: string, parallel: number, options: { extraArg
 	return {
 		label: pkg,
 		cwd: pkg,
-		command: ["bun", "test", ...extraArgs],
+		command: ["bun", "test", "--no-env-file", ...extraArgs],
 		parallel,
 	};
 }
@@ -254,7 +262,7 @@ function rustTestCommand(): TestCommand {
 	return {
 		label: "rust (cargo nextest; skipped if no Rust changes)",
 		cwd: ".",
-		command: ["bun", "scripts/run-rs-task.ts", "test:rs"],
+		command: ["bun", "--no-env-file", "scripts/run-rs-task.ts", "test:rs"],
 	};
 }
 
@@ -545,7 +553,7 @@ async function codingAgentTestCommands(bucket: CodingAgentBucket): Promise<TestC
 		return {
 			label: `packages/coding-agent (${plan.label}; ${testFiles.length} files; parallel=${plan.parallel}${chunkLabel}; ${chunk.files.length} files)`,
 			cwd: codingAgentCwd,
-			command: ["bun", "test", ...onlyFailuresArgs, ...chunk.files],
+			command: ["bun", "test", "--no-env-file", ...onlyFailuresArgs, ...chunk.files],
 			parallel: plan.parallel,
 			estimatedSeconds: chunk.seconds === undefined ? undefined : roundSeconds(chunk.seconds),
 		};
@@ -557,7 +565,7 @@ async function commandsForMode(mode: Mode): Promise<TestCommand[]> {
 		case "workspace":
 			return fastWorkspacePackages.map(pkg => workspaceTestCommand(pkg, 8));
 		case "native":
-			return [...nativeAndIntegrationPackages.map(pkg => workspaceTestCommand(pkg, 4)), projectToolTestCommand];
+			return [...nativeAndIntegrationPackages.map(pkg => workspaceTestCommand(pkg, 4)), repositoryRootTestCommand];
 		case "coding-agent-singleton":
 			return await codingAgentTestCommands("singleton");
 		case "coding-agent-ui":
@@ -588,7 +596,7 @@ async function commandsForMode(mode: Mode): Promise<TestCommand[]> {
 			return [
 				...fastWorkspacePackages.map(pkg => workspaceTestCommand(pkg, 8, { extraArgs: onlyFailuresArgs })),
 				...nativeAndIntegrationPackages.map(pkg => workspaceTestCommand(pkg, 4, { extraArgs: onlyFailuresArgs })),
-				projectToolTestCommand,
+				repositoryRootTestCommand,
 				...(await commandsForMode("coding-agent-heavy")),
 			];
 		// `local` is what root `bun run test` drives: the full TS suite plus the
@@ -597,36 +605,6 @@ async function commandsForMode(mode: Mode): Promise<TestCommand[]> {
 		case "local":
 			return [...(await commandsForMode("local-ts")), rustTestCommand()];
 	}
-}
-
-// Self-hosted runners may carry cloud credentials (`AWS_*`) in their
-// environment, GitHub Actions injects `GITHUB_TOKEN`,
-// and a host may carry provider API keys. Any of these make env-sensitive code
-// non-deterministic in tests — e.g. leaked AWS creds make `amazon-bedrock` look
-// authenticated and win the provider startup fallback over `anthropic`. A run
-// from a Tern pane inherits `TERN_*`, so code under test would talk to the live
-// Tern daemon (e.g. ask it for a Stencil token mid-test). Run the suites in a
-// hermetic environment with all credential / cloud-config / host-terminal
-// variables stripped so resolution depends only on the test's own fixtures.
-const SCRUBBED_ENV_PREFIXES = ["AWS_", "GOOGLE_CLOUD_", "TERN_"];
-const SCRUBBED_ENV_NAMES = new Set([
-	"GITHUB_TOKEN",
-	"GH_TOKEN",
-	"COPILOT_GITHUB_TOKEN",
-	"GOOGLE_APPLICATION_CREDENTIALS",
-	"ANTHROPIC_OAUTH_TOKEN",
-	"XAI_OAUTH_TOKEN",
-]);
-
-function isScrubbedEnvVar(key: string): boolean {
-	if (SCRUBBED_ENV_NAMES.has(key)) {
-		return true;
-	}
-	if (SCRUBBED_ENV_PREFIXES.some(prefix => key.startsWith(prefix))) {
-		return true;
-	}
-	// Any provider credential, e.g. ANTHROPIC_API_KEY / XAI_OAUTH_TOKEN / bedrock bearer.
-	return /_(API_KEY|OAUTH_TOKEN)$/.test(key) || key.includes("BEARER_TOKEN");
 }
 
 // Print a command's `==> label` / `$ argv` header; returns the rendered argv.
@@ -712,11 +690,9 @@ async function runTestCommand(testCommand: TestCommand, junitPath: string, runs:
 	}
 }
 
-// Child env shared by every spawned test process: the parent env with the
-// private test-runtime marker set, all CI credential / cloud-config variables
-// scrubbed (see SCRUBBED_ENV_* above), and GITHUB_ACTIONS cleared. Clearing it
-// would also clear run-rs-task.ts's "always run in GitHub Actions" rule for the
-// Rust child, so under GitHub Actions OMP_FORCE_RUST_TASKS carries it instead.
+// Tests inherit the parent environment with the test-runtime marker set and
+// credentials, cloud settings, and GITHUB_ACTIONS cleared. Under GitHub
+// Actions, OMP_FORCE_RUST_TASKS keeps the Rust child enabled.
 //
 // GC knobs (both needed — they gate different JSC mechanisms):
 // - `BUN_JSC_useConcurrentGC=0` stops the collector from marking concurrently

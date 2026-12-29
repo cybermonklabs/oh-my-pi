@@ -64,7 +64,7 @@ describe.skipIf(process.platform !== "linux")("AbortSignal napi_wrap native memo
 	test.skipIf(process.env.GITHUB_EVENT_NAME === "pull_request")(
 		"frees the native memory that a native call keeps for each new AbortSignal once the signal is collected",
 		async () => {
-			const { stdout, stderr, exitCode } = await spawnText([process.execPath, PROBE_PATH], {
+			const { stdout, stderr, exitCode } = await spawnText([process.execPath, "--no-env-file", PROBE_PATH], {
 				env: { ...process.env, PROBE_WARMUP: String(WARMUP), PROBE_COUNT: String(COUNT) },
 				killAfterMs: TIMEOUT_MS - 5_000,
 			});

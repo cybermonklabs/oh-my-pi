@@ -46,6 +46,7 @@ async function runScenario(
 	const proc = Bun.spawn(
 		[
 			process.execPath,
+			"--no-env-file",
 			"--preload",
 			preloadPath,
 			options.probe ?? probePath,

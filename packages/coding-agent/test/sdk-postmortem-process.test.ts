@@ -4,7 +4,7 @@ import { LeanSessionKit } from "./helpers/sdk-lean-session";
 
 /** Runs `source` in a child Bun process, standing in for an embedding host; returns its exit code and stdout. */
 async function runHost(source: string) {
-	const child = Bun.spawn([process.execPath, "-e", source], { stdout: "pipe", stderr: "pipe" });
+	const child = Bun.spawn([process.execPath, "--no-env-file", "-e", source], { stdout: "pipe", stderr: "pipe" });
 	const [exitCode, stdout] = await Promise.all([child.exited, new Response(child.stdout).text()]);
 	return { exitCode, stdout };
 }

@@ -16,7 +16,7 @@ function stderrFixture(size: number, exitCode = 0, stdout = ""): string[] {
 		`await Bun.stderr.write(${JSON.stringify(STDERR_HEAD)} + ${fill} + ${JSON.stringify(STDERR_TAIL)});`,
 		`process.exitCode = ${exitCode};`,
 	];
-	return [process.execPath, "-e", script.join("\n")];
+	return [process.execPath, "--no-env-file", "-e", script.join("\n")];
 }
 
 /** `stderr` is the bounded tail: only the last MAX_TRACE characters, head dropped. */

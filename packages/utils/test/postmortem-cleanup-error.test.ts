@@ -26,11 +26,11 @@ const flush = async () => { for (let i = 0; i < 20; i++) await Promise.resolve()
 const step = async (ms: number) => { await flush(); vi.advanceTimersByTime(ms); await flush(); };
 ${source}`,
 		);
-		const proc = Bun.spawn([process.execPath, probePath], {
-			cwd: process.cwd(),
+		const proc = Bun.spawn([process.execPath, "--no-env-file", probePath], {
+			cwd: root,
 			stdout: "pipe",
 			stderr: "pipe",
-			env: { ...process.env, OMP_AGENT_DIR: join(root, "agent") },
+			env: { ...process.env, PI_TEST_RUNTIME: "1", OMP_AGENT_DIR: join(root, "agent") },
 		});
 		// Process-level regressions can hang the child; the watchdog bounds the fixture without slowing green runs.
 		// Generous: a cold bun spawn transpiling the pi-utils module graph can take seconds on a loaded CI runner.

@@ -48,7 +48,11 @@ it.skipIf(process.platform === "win32")(
 			{
 				kind: "speech",
 				key: "tts",
-				params: { command: [process.execPath, path.join(FIXTURES, "fake-frame-worker.ts")], cwd: FIXTURES, env },
+				params: {
+					command: [process.execPath, "--no-env-file", path.join(FIXTURES, "fake-frame-worker.ts")],
+					cwd: FIXTURES,
+					env,
+				},
 			},
 		];
 		const pids = [client.welcome.daemon.pid];

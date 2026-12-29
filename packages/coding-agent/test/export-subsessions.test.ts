@@ -381,7 +381,7 @@ describe("HTML export relative output paths", () => {
 		["a path that normalizes to cwd", "sub/../export.html", "export.html"],
 	])("writes %s into cwd and returns its absolute path", async (_description, outputPath, written) => {
 		const probe = path.join(import.meta.dir, "fixtures", "html-export-path-probe.ts");
-		const result = await $`${process.execPath} ${probe} ${mainFile} ${outputPath ?? []}`
+		const result = await $`${process.execPath} --no-env-file ${probe} ${mainFile} ${outputPath ?? []}`
 			.cwd(root)
 			// Skip the development viewer asset, which CI does not build.
 			.env({ ...process.env, PI_BUNDLED: "1" })

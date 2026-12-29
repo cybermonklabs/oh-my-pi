@@ -14,7 +14,7 @@ const throwingLookup = (): Process => {
 
 /** Spawns `script` and waits for its "ready" line (handlers installed, or the subreaper launched the command). */
 async function spawnReady(script: string, subreaper = false): Promise<ChildProcess> {
-	const child = spawn([process.execPath, "-e", script], { subreaper });
+	const child = spawn([process.execPath, "--no-env-file", "-e", script], { subreaper });
 	const reader = child.stdout.getReader();
 	await reader.read();
 	reader.releaseLock();

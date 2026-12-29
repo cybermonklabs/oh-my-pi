@@ -14,7 +14,7 @@ const probePath = path.join(import.meta.dir, "fixtures", "mcp-refresh-retention-
 const MAX_ATTEMPTS = 4;
 
 async function runProbe(): Promise<ProbeResult> {
-	const proc = Bun.spawn([process.execPath, probePath], {
+	const proc = Bun.spawn([process.execPath, "--no-env-file", probePath], {
 		cwd: path.join(import.meta.dir, "../../.."),
 		env: { ...process.env, BUN_JSC_useConcurrentJIT: "0" },
 		stdout: "pipe",

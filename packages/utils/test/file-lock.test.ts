@@ -62,7 +62,13 @@ describe("native file-lock ownership", () => {
 		const readyPath = path.join(root, "holder-ready");
 		const lockPath = getLockPath(target);
 		const holder = Bun.spawn(
-			[process.execPath, path.join(import.meta.dir, "fixtures/file-lock-holder.ts"), target, readyPath],
+			[
+				process.execPath,
+				"--no-env-file",
+				path.join(import.meta.dir, "fixtures/file-lock-holder.ts"),
+				target,
+				readyPath,
+			],
 			{
 				cwd: path.resolve(import.meta.dir, "../../.."),
 				env: { HOME: process.env.HOME ?? "", PATH: process.env.PATH ?? "" },

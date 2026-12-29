@@ -32,6 +32,19 @@ clones, which inherit stale `node_modules/` from the source checkout — before
 treating `oxfmt`, `oxlint`, or `check:types` failures on untouched files as
 pre-existing.
 
+Bun reads `bunfig.toml` only in its startup directory. Automatic dotenv loading
+is disabled in directories whose `bunfig.toml` sets `[env] file = false`.
+Use `bun test --no-env-file ./test/example.test.ts` for a focused run from this
+package. Pass `--no-env-file` on new test launches, including subprocesses.
+Use a temporary working directory and home for subprocess tests that exercise
+production dotenv behavior.
+
+The root `dev`, `dev:timing`, and `stats` scripts, the metaharness server and
+benchmark scripts, and the stats package's `dev` script explicitly load `.env`,
+`.env.development`, and `.env.local` in that order.
+To run omp from the checkout root with its `.env`, use
+`bun --env-file=.env packages/coding-agent/src/cli.ts`.
+
 After changing export HTML/CSS/JS, web themes, or the shared tool/trace renderers, run
 `bun run gen:export-viewer`. It writes the content-addressed JS to `export-assets/` and
 its manifest to `src/export/html/viewer.generated.json`; both are ignored by git and

@@ -8,7 +8,12 @@ const NAME = "OMP_PTREE_ENV_PROBE";
 it("ptree children inherit values written into Bun.env after startup", async () => {
 	Bun.env[NAME] = "loaded-from-dotenv";
 	try {
-		const result = await exec([process.execPath, "-e", `process.stdout.write(process.env.${NAME} ?? "")`]);
+		const result = await exec([
+			process.execPath,
+			"--no-env-file",
+			"-e",
+			`process.stdout.write(process.env.${NAME} ?? "")`,
+		]);
 		expect(result.stdout).toBe("loaded-from-dotenv");
 	} finally {
 		delete Bun.env[NAME];

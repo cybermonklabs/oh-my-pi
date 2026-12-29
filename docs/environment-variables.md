@@ -26,6 +26,17 @@ The agent/root locations respect profiles, `PI_CONFIG_DIR`, and—only for the d
 
 Additional rule inside each `.env` file: every `OMP_*` key is mirrored to its `PI_*` alias, and that mirrored value replaces a same-file `PI_*` value. This mirroring applies to parsed dotenv files, not arbitrary variables inherited from the parent process.
 
+Bun reads `bunfig.toml` only in its startup directory. A setting of
+`[env] file = false` disables Bun's automatic dotenv loading in that directory.
+To load the checkout root's `.env` when running omp from source, run
+`bun --env-file=.env packages/coding-agent/src/cli.ts` from the checkout root.
+
+Tests skip the launch project, config-root, and home `.env` files. With the
+default profile, they read the agent `.env` only when `PI_CODING_AGENT_DIR`
+selects the directory in use. The repository's test runner sets
+`PI_TEST_RUNTIME=1` in its children. Direct Bun test entrypoints get the
+same dotenv policy.
+
 Variables declared on a setting definition (see [settings precedence](./settings.md#precedence)) outrank every settings file but yield to a runtime override such as a CLI flag. They are parsed by the setting's type unless noted otherwise. Boolean ones (`PI_PY`, `PI_JS`, `PI_INTENT_TRACING`, `PI_AUTO_QA`, `HINDSIGHT_AUTO_RECALL`, …) follow `parseFlag`: an empty value is ignored, so the setting applies; `1`, `y`, `true`, `yes`, and `on` (all-lowercase or all-uppercase) mean true; any other non-empty value means false.
 
 ---

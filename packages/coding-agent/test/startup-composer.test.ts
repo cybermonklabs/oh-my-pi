@@ -65,6 +65,7 @@ describe("guarded prepaint shutdown", () => {
 		const child = Bun.spawn(
 			[
 				process.execPath,
+				"--no-env-file",
 				"-e",
 				`import * as fs from "node:fs";
 				import { withHostGuard, ExtensionExitError } from "@oh-my-pi/pi-coding-agent/extensibility/utils";

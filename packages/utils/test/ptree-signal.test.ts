@@ -7,7 +7,7 @@ import { Process } from "@oh-my-pi/pi-natives";
 import { AbortError, type ChildProcess, exec, spawn } from "@oh-my-pi/pi-utils/ptree";
 
 const BLOCK_FOREVER = `${JSON.stringify(process.execPath)} -e 'Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0)'`;
-const IDLE = [process.execPath, "-e", "console.log('ready'); setInterval(() => {}, 1000)"];
+const IDLE = [process.execPath, "--no-env-file", "-e", "console.log('ready'); setInterval(() => {}, 1000)"];
 const onWindows = process.platform === "win32";
 
 async function nextTurn(): Promise<void> {

@@ -550,7 +550,7 @@ esac
 			const image = path.join(rack, versions[0], "bin", "omp");
 			await fs.copyFile(process.execPath, image);
 			await fs.chmod(image, 0o755);
-			const live = Bun.spawn([image, "-e", "console.log('ready'); await Bun.stdin.text()"], {
+			const live = Bun.spawn([image, "--no-env-file", "-e", "console.log('ready'); await Bun.stdin.text()"], {
 				stdin: "pipe",
 				stdout: "pipe",
 				stderr: "ignore",
@@ -1004,7 +1004,10 @@ describe("update-cli binary replacement", () => {
 	it.skipIf(process.platform !== "darwin")("retains a backup a live process runs until it exits", async () => {
 		const targetPath = path.join(await makeTempDir(), "omp");
 		await fs.copyFile(process.execPath, targetPath);
-		const live = Bun.spawn([targetPath, "-e", "await Bun.sleep(30000)"], { stdout: "ignore", stderr: "ignore" });
+		const live = Bun.spawn([targetPath, "--no-env-file", "-e", "await Bun.sleep(30000)"], {
+			stdout: "ignore",
+			stderr: "ignore",
+		});
 		try {
 			// Real-time polling on kernel state (lsof visibility, vnode release) no test clock controls;
 			// the image must be visible or the retention checks pass for the wrong reason.

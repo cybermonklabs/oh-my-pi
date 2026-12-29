@@ -3,7 +3,7 @@ import { expect, it } from "bun:test";
 const STATIC_IMPORT_FIXTURE = `${import.meta.dir}/fixtures/oauth-barrel-import.ts`;
 
 it("loads with the Anthropic provider and auth storage while preserving public exports", async () => {
-	const child = Bun.spawn([process.execPath, STATIC_IMPORT_FIXTURE], {
+	const child = Bun.spawn([process.execPath, "--no-env-file", STATIC_IMPORT_FIXTURE], {
 		cwd: import.meta.dir,
 		stdout: "pipe",
 		stderr: "pipe",

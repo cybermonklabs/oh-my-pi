@@ -224,7 +224,7 @@ describe("session exit diagnostics", () => {
 			].join("\n"),
 		);
 		// The live `process.env`, so the owner meets this process's session-owner leases.
-		const owner = Bun.spawn([process.execPath, ownerScript, sessionFile], {
+		const owner = Bun.spawn([process.execPath, "--no-env-file", ownerScript, sessionFile], {
 			stdin: "pipe",
 			stdout: "pipe",
 			stderr: "pipe",

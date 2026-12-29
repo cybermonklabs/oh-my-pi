@@ -23,7 +23,11 @@ it("imports the CLI entry graph without loading dotenv before profile bootstrap"
 	delete env.OMP_PROCESS_ENTRY_ENV_PROBE;
 	env.HOME = tempDir.path();
 	const fixture = path.resolve(import.meta.dir, "../fixtures/js-process-entry-import.ts");
-	expect(await spawnCollect([process.execPath, fixture], { env })).toEqual({ exitCode: 0, stdout: "", stderr: "" });
+	expect(await spawnCollect([process.execPath, "--no-env-file", fixture], { env })).toEqual({
+		exitCode: 0,
+		stdout: "",
+		stderr: "",
+	});
 });
 
 async function pingComputerWorker(
@@ -51,7 +55,7 @@ it("starts ordinary CLI paths without loading the native computer addon", async 
 		{ args: ["--no-addons", cliPath, "--version"] },
 		{ args: ["--no-addons", cliPath, "--help"], expectedStdout: "--thinking" },
 	]) {
-		const { exitCode, stdout, stderr } = await spawnCollect([process.execPath, ...args]);
+		const { exitCode, stdout, stderr } = await spawnCollect([process.execPath, "--no-env-file", ...args]);
 		expect(exitCode, `${args.at(-1)}: ${stderr}`).toBe(0);
 		if (expectedStdout) expect(stdout).toContain(expectedStdout);
 	}
@@ -59,7 +63,7 @@ it("starts ordinary CLI paths without loading the native computer addon", async 
 
 it("dispatches the computer worker through the CLI host selector in a child process", async () => {
 	const fixture = path.resolve(import.meta.dir, "../fixtures/computer-worker-cli-selector.ts");
-	const { exitCode, stdout, stderr } = await spawnCollect([process.execPath, "--no-addons", fixture]);
+	const { exitCode, stdout, stderr } = await spawnCollect([process.execPath, "--no-env-file", "--no-addons", fixture]);
 	expect(exitCode, stderr).toBe(0);
 	expect(stdout).toBe('{"type":"pong","id":"computer-cli-selector"}\n');
 });
@@ -96,7 +100,7 @@ it("keeps non-computer selectors isolated in a compiled single-entry worker host
 	const outfile = path.join(tempDir.path(), process.platform === "win32" ? "worker-host.exe" : "worker-host");
 	const fixture = path.join(packageDir, "test/fixtures/compiled-worker-selector-host.ts");
 	const build = await spawnCollect(
-		[process.execPath, "build", "--compile", "--target=bun", `--outfile=${outfile}`, fixture],
+		[process.execPath, "--no-env-file", "build", "--compile", "--target=bun", `--outfile=${outfile}`, fixture],
 		{ cwd: packageDir },
 	);
 	expect(build.exitCode, build.stderr).toBe(0);

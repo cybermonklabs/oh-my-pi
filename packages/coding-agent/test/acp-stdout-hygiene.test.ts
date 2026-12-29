@@ -6,8 +6,7 @@ import { afterEach, describe, expect, it } from "bun:test";
 import * as path from "node:path";
 import { TempDir } from "@oh-my-pi/pi-utils";
 
-const repoRoot = path.resolve(import.meta.dir, "..", "..", "..");
-const cliEntry = path.join(repoRoot, "packages", "coding-agent", "src", "cli.ts");
+const cliEntry = path.resolve(import.meta.dir, "../src/cli.ts");
 
 let cleanup: (() => Promise<void>) | undefined;
 afterEach(async () => {
@@ -28,16 +27,23 @@ async function readFirstLine(stream: ReadableStream<Uint8Array>): Promise<string
 describe("ACP stdout hygiene", () => {
 	it("emits a JSON-RPC initialize response as the first bytes on stdout", async () => {
 		const root = TempDir.createSync("omp-acp-stdout-");
-		// HOME stays untouched so Bun's transpile cache stays warm; XDG_* and PI_CODING_AGENT_DIR isolate state.
-		const proc = Bun.spawn([process.execPath, cliEntry, "acp"], {
-			cwd: repoRoot,
+		const proc = Bun.spawn([process.execPath, "--no-env-file", cliEntry, "acp"], {
+			cwd: root.path(),
 			stdin: "pipe",
 			stdout: "pipe",
 			stderr: "pipe",
 			env: {
 				...process.env,
+				HOME: root.path(),
+				USERPROFILE: root.path(),
+				PI_TEST_RUNTIME: undefined,
+				OMP_PROFILE: undefined,
+				PI_PROFILE: undefined,
+				PI_CONFIG_DIR: undefined,
 				XDG_DATA_HOME: root.join("xdg"),
 				XDG_CONFIG_HOME: root.join("xdg"),
+				XDG_STATE_HOME: root.join("xdg"),
+				XDG_CACHE_HOME: root.join("xdg"),
 				PI_CODING_AGENT_DIR: root.join("agent"),
 				PI_NO_TITLE: "1",
 				NO_COLOR: "1",

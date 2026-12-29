@@ -13,7 +13,7 @@ describe("startParentWatchdog", () => {
 	// as a multi-GiB PPID-1 orphan, because the parent-liveness watchdog ran on
 	// that same starved event loop.
 	it("kills an orphaned process whose main thread is blocked", async () => {
-		const middle = Bun.spawn([process.execPath, FIXTURE], { stdout: "pipe", stderr: "inherit" });
+		const middle = Bun.spawn([process.execPath, "--no-env-file", FIXTURE], { stdout: "pipe", stderr: "inherit" });
 		const childPid = Number.parseInt((await new Response(middle.stdout).text()).trim(), 10);
 		await middle.exited;
 		// The middle hard-killed itself after the child armed: a signal on POSIX,
@@ -43,7 +43,7 @@ describe("startParentWatchdog", () => {
 
 		async function onTerminal(mode: "exit" | "stay" | "orphan") {
 			const marker = path.join(os.tmpdir(), `parent-watchdog-tty-${process.pid}-${Date.now()}-${mode}`);
-			const middle = Bun.spawn([process.execPath, FIXTURE, "terminal-middle", marker, mode], {
+			const middle = Bun.spawn([process.execPath, "--no-env-file", FIXTURE, "terminal-middle", marker, mode], {
 				terminal: { cols: 80, rows: 24, data() {} },
 			});
 			const read = () => (fs.existsSync(marker) ? fs.readFileSync(marker, "utf8") : "");

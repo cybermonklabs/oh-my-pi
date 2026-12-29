@@ -16,7 +16,7 @@ async function requireThroughShim(target: string): Promise<{ keys: number; plugi
 		'	console.log("ERR " + String(err).slice(0, 200));',
 		"}",
 	].join("\n");
-	const proc = Bun.spawn([process.execPath, "-e", source], {
+	const proc = Bun.spawn([process.execPath, "--no-env-file", "-e", source], {
 		cwd: path.join(import.meta.dir, "../.."),
 		stdout: "pipe",
 		stderr: "pipe",

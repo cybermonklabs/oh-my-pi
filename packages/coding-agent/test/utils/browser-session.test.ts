@@ -191,7 +191,7 @@ describe("browser session capture", () => {
 		await fs.chmod(browser, 0o755);
 		const tmp = root.join("tmp");
 		await fs.mkdir(tmp);
-		const owner = Bun.spawn([process.execPath, SIGN_IN_OWNER], {
+		const owner = Bun.spawn([process.execPath, "--no-env-file", SIGN_IN_OWNER], {
 			env: { ...process.env, TMPDIR: tmp, PUPPETEER_EXECUTABLE_PATH: browser },
 			stdout: "inherit",
 			stderr: "inherit",

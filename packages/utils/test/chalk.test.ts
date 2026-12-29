@@ -58,7 +58,7 @@ describe("chalk", () => {
 			process.env.FORCE_COLOR = "0";
 			process.stdout.write(JSON.stringify([plain, explicit, first, new Chalk().red("x")]));
 		`;
-		const output = await $`${process.execPath} -e ${probe}`
+		const output = await $`${process.execPath} --no-env-file -e ${probe}`
 			.cwd(import.meta.dir)
 			.env({ ...process.env, FORCE_COLOR: "0" })
 			.quiet()

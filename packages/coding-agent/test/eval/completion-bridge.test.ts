@@ -215,7 +215,7 @@ await Bun.write(${JSON.stringify(resultPath)}, JSON.stringify(result));
 process.exit(0);
 `,
 	);
-	const child = await $`${process.execPath} ${scriptPath}`.cwd(repoRoot).quiet().nothrow();
+	const child = await $`${process.execPath} --no-env-file ${scriptPath}`.cwd(repoRoot).quiet().nothrow();
 	if (child.exitCode !== 0) {
 		throw new Error(
 			child.stderr.toString() ||

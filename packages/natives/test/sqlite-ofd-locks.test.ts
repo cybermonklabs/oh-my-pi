@@ -50,7 +50,7 @@ describe.skipIf(process.platform !== "linux")("SQLite OFD locks", () => {
 			// A peer on POSIX locks still sees this connection and leaves its WAL in place.
 			const walInode = fs.statSync(`${dbPath}-wal`).ino;
 			const code = `const {Database}=require("bun:sqlite");const d=new Database(${JSON.stringify(dbPath)});d.run("PRAGMA busy_timeout=2000");d.run("INSERT INTO t VALUES (NULL, randomblob(3000))");d.close();`;
-			expect(Bun.spawnSync([process.execPath, "-e", code]).exitCode).toBe(0);
+			expect(Bun.spawnSync([process.execPath, "--no-env-file", "-e", code]).exitCode).toBe(0);
 			expect(fs.statSync(`${dbPath}-wal`).ino).toBe(walInode);
 			db.run("INSERT INTO t VALUES (NULL, randomblob(3000))");
 			expect(db.query("PRAGMA integrity_check").get()).toEqual({ integrity_check: "ok" });

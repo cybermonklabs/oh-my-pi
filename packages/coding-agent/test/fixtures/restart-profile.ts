@@ -56,7 +56,12 @@ if (process.argv[2] === "receive") {
 		undefined,
 		createModeTerminal().frame,
 	);
-	vi.spyOn(workerClient, "resolveCliEntryCmd").mockReturnValue([process.execPath, import.meta.path, "receive"]);
+	vi.spyOn(workerClient, "resolveCliEntryCmd").mockReturnValue([
+		process.execPath,
+		"--no-env-file",
+		import.meta.path,
+		"receive",
+	]);
 	const cwd = process.cwd();
 	const removeCwd = process.argv[2] === "deleted-cwd";
 	if (removeCwd) {

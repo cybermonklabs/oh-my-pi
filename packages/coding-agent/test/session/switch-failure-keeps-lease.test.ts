@@ -47,7 +47,7 @@ process.stdout.write(release ? "claimed" : "refused");
 	);
 	// Pass the live `process.env` (Bun.spawn defaults to the launch env), so the child meets this
 	// test's isolated daemon.
-	const child = Bun.spawn([process.execPath, script, sessionId, sessionFile], {
+	const child = Bun.spawn([process.execPath, "--no-env-file", script, sessionId, sessionFile], {
 		stdin: "ignore",
 		stdout: "pipe",
 		stderr: "pipe",

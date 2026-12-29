@@ -139,6 +139,7 @@ describe("windows native addon staging", () => {
 		const holder = Bun.spawn(
 			[
 				process.execPath,
+				"--no-env-file",
 				"--eval",
 				`import { openSync } from "node:fs";
 				const file = process.argv[1];

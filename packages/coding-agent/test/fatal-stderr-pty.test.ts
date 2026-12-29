@@ -124,23 +124,26 @@ exit "$code"`;
 				exit: () => closed.resolve(),
 			});
 			try {
-				const proc = Bun.spawn([process.execPath, `${import.meta.dir}/fixtures/fatal-tui.ts`, `--${mode}`], {
-					cwd: process.cwd(),
-					// Real-terminal contract: shed test-runtime markers so the fixture's ProcessTerminal paints.
-					env: {
-						...process.env,
-						OMP_TUI_DEBUG: undefined,
-						PI_TEST_RUNTIME: undefined,
-						BUN_ENV: undefined,
-						NODE_ENV: undefined,
-						// Bun's PTY and the VT parser lack native TSP surfaces; a Tern parent must not turn rows into APC.
-						TERM: "xterm-256color",
-						TERM_PROGRAM: undefined,
-						OMP_TUI_NATIVE: "0",
-						PI_TUI_NATIVE: "0",
+				const proc = Bun.spawn(
+					[process.execPath, "--no-env-file", `${import.meta.dir}/fixtures/fatal-tui.ts`, `--${mode}`],
+					{
+						cwd: process.cwd(),
+						// Real-terminal contract: shed test-runtime markers so the fixture's ProcessTerminal paints.
+						env: {
+							...process.env,
+							OMP_TUI_DEBUG: undefined,
+							PI_TEST_RUNTIME: undefined,
+							BUN_ENV: undefined,
+							NODE_ENV: undefined,
+							// Bun's PTY and the VT parser lack native TSP surfaces; a Tern parent must not turn rows into APC.
+							TERM: "xterm-256color",
+							TERM_PROGRAM: undefined,
+							OMP_TUI_NATIVE: "0",
+							PI_TUI_NATIVE: "0",
+						},
+						terminal,
 					},
-					terminal,
-				});
+				);
 
 				try {
 					// Wait for a painted composer row, not bytes inside an escape payload.

@@ -133,7 +133,13 @@ describe("SessionManager close() drops empty metadata-only sessions", () => {
 		expect(await termB.consumeDraft()).toBe("draft A");
 
 		const appender = Bun.spawn(
-			[process.execPath, path.join(import.meta.dir, "fixtures/draft-gc-lock-appender.ts"), file, attemptPath],
+			[
+				process.execPath,
+				"--no-env-file",
+				path.join(import.meta.dir, "fixtures/draft-gc-lock-appender.ts"),
+				file,
+				attemptPath,
+			],
 			{
 				cwd: path.resolve(import.meta.dir, "../../../.."),
 				env: { HOME: process.env.HOME ?? "", PATH: process.env.PATH ?? "", [DAEMON_DIR_ENV]: daemon.dir },

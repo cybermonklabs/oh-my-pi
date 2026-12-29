@@ -191,6 +191,7 @@ describe.skipIf(process.platform === "win32")("MCP through the daemon", () => {
 			const child = Bun.spawn(
 				[
 					process.execPath,
+					"--no-env-file",
 					script,
 					JSON.stringify([harness.dir, MCP_DEFAULT_IDLE_MS, { [MODERN]: CONFIGS[MODERN] }]),
 				],
@@ -230,7 +231,7 @@ describe.skipIf(process.platform === "win32")("MCP through the daemon", () => {
 			await Bun.write(script, LEGACY_PEER_SCRIPT);
 
 			const child = Bun.spawn(
-				[process.execPath, script, JSON.stringify([harness.dir, { [LEGACY]: CONFIGS[LEGACY] }])],
+				[process.execPath, "--no-env-file", script, JSON.stringify([harness.dir, { [LEGACY]: CONFIGS[LEGACY] }])],
 				// Explicit: the harness repointed the daemon dir after this process started.
 				{ cwd: path.join(SRC, ".."), env: { ...process.env }, stdin: "pipe", stdout: "pipe", stderr: "inherit" },
 			);

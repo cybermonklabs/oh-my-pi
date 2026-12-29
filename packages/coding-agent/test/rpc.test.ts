@@ -16,7 +16,7 @@ describe.skipIf(!e2eApiKey("ANTHROPIC_API_KEY"))("RPC mode", () => {
 	beforeEach(async () => {
 		sessionDir = path.join(os.tmpdir(), `omp-rpc-test-${Snowflake.next()}`);
 		client = new RpcClient({
-			command: [process.execPath, path.join(import.meta.dir, "..", "dist", "cli.js")],
+			command: [process.execPath, "--no-env-file", path.join(import.meta.dir, "..", "dist", "cli.js")],
 			cwd: path.join(import.meta.dir, ".."),
 			env: { PI_CODING_AGENT_DIR: sessionDir },
 			provider: "anthropic",

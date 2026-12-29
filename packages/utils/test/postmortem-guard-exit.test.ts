@@ -46,7 +46,7 @@ if (process.argv.includes(directFlag)) {
 } else {
 	describe("postmortem guard-window exit (#11789)", () => {
 		async function runChild(flag: string) {
-			const child = Bun.spawn([process.execPath, "run", import.meta.path, flag], {
+			const child = Bun.spawn([process.execPath, "--no-env-file", "run", import.meta.path, flag], {
 				stdin: "ignore",
 				stdout: "pipe",
 				stderr: "pipe",

@@ -89,7 +89,7 @@ async function holdElsewhere(sessionFile: string): Promise<Holder> {
 	const script = tempDir.join("holder-process.ts");
 	await Bun.write(script, HOLDER_SCRIPT);
 	// The live `process.env`, so the holder meets this process's session-owner leases.
-	const child = Bun.spawn([process.execPath, script, sessionFile], {
+	const child = Bun.spawn([process.execPath, "--no-env-file", script, sessionFile], {
 		stdin: "pipe",
 		stdout: "pipe",
 		stderr: "pipe",

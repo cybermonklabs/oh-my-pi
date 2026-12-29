@@ -238,7 +238,7 @@ describe("OSC 7577 program resume reporting", () => {
 				console.log(JSON.stringify({ captured, exitCode: shell.exitCode, out: shellOut }));
 				process.exit(0);
 			`;
-			const child = Bun.spawn([process.execPath, "-e", script], {
+			const child = Bun.spawn([process.execPath, "--no-env-file", "-e", script], {
 				cwd: path.join(import.meta.dir, ".."),
 				env: { ...Bun.env, [OSC_7577_TOKEN_ENV]: SPEC_TOKEN },
 				stdout: "pipe",

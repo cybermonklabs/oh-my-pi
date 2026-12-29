@@ -414,6 +414,12 @@ const REMOTE_SUBDIR = "remote";
 class DirResolver {
 	readonly configRoot: string;
 	readonly agentDir: string;
+	/**
+	 * Whether `PI_CODING_AGENT_DIR` (or `setAgentDir`) chose `agentDir` when this resolver was made,
+	 * in the default profile. A value set after it was made, or one that only equals the directory,
+	 * chose nothing.
+	 */
+	readonly agentDirNamed: boolean;
 
 	// Per-category base dirs. Without XDG, all three equal configRoot / agentDir.
 	// With XDG on Linux, they point to $XDG_*_HOME/omp/.
@@ -442,6 +448,7 @@ class DirResolver {
 		const defaultAgent = path.join(this.configRoot, "agent");
 		const agentDirOverride = profile ? undefined : options.agentDirOverride;
 		this.agentDir = agentDirOverride ? path.resolve(agentDirOverride) : defaultAgent;
+		this.agentDirNamed = !!agentDirOverride;
 		const isDefault = this.agentDir === defaultAgent;
 
 		// XDG is a Linux convention. On supported platforms, default profile state
@@ -796,6 +803,15 @@ export function getProfileRootDir(profile: string | undefined): string {
 /** Get the agent config directory (~/.omp/agent). */
 export function getAgentDir(): string {
 	return dirs.agentDir;
+}
+
+/**
+ * Whether `PI_CODING_AGENT_DIR` chose the agent directory in effect, in the default profile, as the
+ * resolver read it when it was made. A value set later, or one that only equals the directory,
+ * chose nothing.
+ */
+export function isAgentDirNamed(): boolean {
+	return dirs.agentDirNamed;
 }
 
 /** Get the project-local config directory (.omp). */

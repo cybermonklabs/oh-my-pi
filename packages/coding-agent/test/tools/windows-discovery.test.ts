@@ -14,7 +14,7 @@ const hold = "await Bun.sleep(10_000);";
 const ignoreTerm = 'process.on("SIGTERM", () => {});';
 
 function helper(output: string, tail = ""): string[] {
-	return [process.execPath, "-e", `await Bun.write(Bun.stdout, ${JSON.stringify(output)}); ${tail}`];
+	return [process.execPath, "--no-env-file", "-e", `await Bun.write(Bun.stdout, ${JSON.stringify(output)}); ${tail}`];
 }
 
 function startProbe(options: WindowsRelayDiscoveryOptions, signal?: AbortSignal) {
@@ -113,7 +113,7 @@ describe("discoverWindowsRelay", () => {
 		async mode => {
 			const fixture = holdProcess();
 			const tail = `
-				Bun.spawn([process.execPath, "-e", ${JSON.stringify(fixture.script)}],
+				Bun.spawn([process.execPath, "--no-env-file", "-e", ${JSON.stringify(fixture.script)}],
 					{ stdin: "ignore", stdout: "inherit", stderr: "inherit" }).unref();
 			`;
 			const caller = new AbortController();

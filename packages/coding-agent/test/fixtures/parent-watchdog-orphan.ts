@@ -58,11 +58,11 @@ if (role === "child") {
 	// The terminal closing must not end the middle itself in `stay` mode.
 	process.on("SIGHUP", () => {});
 	if (mode === "orphan") {
-		Bun.spawn([process.execPath, import.meta.path, "terminal-wrapper", marker], {
+		Bun.spawn([process.execPath, "--no-env-file", import.meta.path, "terminal-wrapper", marker], {
 			stdio: ["inherit", "inherit", "inherit"],
 		});
 	} else {
-		Bun.spawn([process.execPath, import.meta.path, "terminal-child", marker], {
+		Bun.spawn([process.execPath, "--no-env-file", import.meta.path, "terminal-child", marker], {
 			stdio: ["inherit", "inherit", "inherit"],
 			detached: true,
 		});
@@ -72,14 +72,14 @@ if (role === "child") {
 	setTimeout(() => {}, BLOCK_MS);
 } else if (role === "terminal-wrapper") {
 	fs.appendFileSync(marker, `wrapper ${process.pid}\n`);
-	Bun.spawn([process.execPath, import.meta.path, "terminal-child", marker], {
+	Bun.spawn([process.execPath, "--no-env-file", import.meta.path, "terminal-child", marker], {
 		stdio: ["inherit", "inherit", "inherit"],
 		detached: true,
 	});
 	if (!(await waitForArmed())) process.exit(2);
 	process.kill(process.pid, "SIGKILL");
 } else if (role === undefined) {
-	const child = Bun.spawn([process.execPath, import.meta.path, "child"], {
+	const child = Bun.spawn([process.execPath, "--no-env-file", import.meta.path, "child"], {
 		stdin: "ignore",
 		stdout: "pipe",
 		stderr: "inherit",

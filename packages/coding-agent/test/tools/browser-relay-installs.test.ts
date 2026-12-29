@@ -63,7 +63,11 @@ describe("browser relay install registry", () => {
 		await Bun.write(other, "");
 		const {
 			manifests: [manifest],
-		} = await writeRelayNativeHost([], { dir, home: home.path(), command: [process.execPath, other] });
+		} = await writeRelayNativeHost([], {
+			dir,
+			home: home.path(),
+			command: [process.execPath, "--no-env-file", other],
+		});
 		expect(manifest).toBeDefined();
 		const launcher = path.join(dir, process.platform === "win32" ? "native-host.cmd" : "native-host");
 		const original = await Bun.file(launcher).text();
@@ -76,7 +80,7 @@ describe("browser relay install registry", () => {
 		expect(await Bun.file(launcher).text()).not.toBe(original);
 
 		await Bun.write(other, "");
-		await writeRelayNativeHost([], { dir, home: home.path(), command: [process.execPath, other] });
+		await writeRelayNativeHost([], { dir, home: home.path(), command: [process.execPath, "--no-env-file", other] });
 		await syncRelayInstalls({ registryFile });
 		expect(await Bun.file(launcher).text()).not.toBe(original);
 	});
@@ -335,7 +339,12 @@ describe("Chrome native host install", () => {
 			const dir = home.join("relay");
 			const source = home.join("omp's launcher.ts");
 			await Bun.write(source, "process.stdout.write(JSON.stringify(process.argv.slice(2)));\n");
-			const options = { platform: "linux" as const, home: home.path(), dir, command: [process.execPath, source] };
+			const options = {
+				platform: "linux" as const,
+				home: home.path(),
+				dir,
+				command: [process.execPath, "--no-env-file", source],
+			};
 			await writeRelayNativeHost([], options);
 			// A startup refresh leaves the launcher's mode; an explicit install repairs one Chrome can no longer run.
 			const file = path.join(dir, "native-host");
@@ -358,7 +367,12 @@ describe("Chrome native host install", () => {
 				source,
 				"process.stdout.write(JSON.stringify({ natives: process.env.PI_NATIVES_DIR ?? null, data: process.env.XDG_DATA_HOME ?? null, config: process.env.PI_CONFIG_DIR ?? null }));\n",
 			);
-			const options = { platform: "linux" as const, home: home.path(), dir, command: [process.execPath, source] };
+			const options = {
+				platform: "linux" as const,
+				home: home.path(),
+				dir,
+				command: [process.execPath, "--no-env-file", source],
+			};
 			// Chrome's environment: none of the shell profile's variables.
 			const runHost = async () => {
 				const host = Bun.spawn([path.join(dir, "native-host")], {

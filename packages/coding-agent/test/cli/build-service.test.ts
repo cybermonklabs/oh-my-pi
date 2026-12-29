@@ -128,6 +128,7 @@ exit 1
 		const probe = Bun.spawn(
 			[
 				process.execPath,
+				"--no-env-file",
 				"-e",
 				`import { currentBuildHost } from "@oh-my-pi/pi-coding-agent/cli/build-service";
 				console.log((await currentBuildHost()).target);`,

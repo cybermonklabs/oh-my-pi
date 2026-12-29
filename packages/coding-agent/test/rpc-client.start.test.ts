@@ -5,7 +5,7 @@ import { type RpcAgentProcess, RpcClient } from "@oh-my-pi/pi-coding-agent/modes
 describe("RpcClient.start", () => {
 	test("rejects when RPC process exits immediately", async () => {
 		using client = new RpcClient({
-			command: [process.execPath, path.join(import.meta.dir, "..", "src", "cli.ts")],
+			command: [process.execPath, "--no-env-file", path.join(import.meta.dir, "..", "src", "cli.ts")],
 			cwd: path.join(import.meta.dir, ".."),
 			provider: "__missing_provider__",
 			model: "claude-sonnet-4-5",
@@ -19,7 +19,7 @@ describe("RpcClient.start", () => {
 		using client = new RpcClient({
 			command: args => {
 				received = args;
-				return [process.execPath, "--eval", "process.exit(1)"];
+				return [process.execPath, "--no-env-file", "--eval", "process.exit(1)"];
 			},
 			provider: "openrouter",
 			model: "example/model",

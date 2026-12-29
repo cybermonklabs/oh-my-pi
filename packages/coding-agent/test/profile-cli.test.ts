@@ -31,12 +31,13 @@ async function runProbe(args: string[], marker: string, env: Record<string, stri
 		].join("\n"),
 	);
 	const home = path.join(cwd, "home");
-	const proc = Bun.spawn([process.execPath, probe], {
-		cwd: repoRoot,
+	const proc = Bun.spawn([process.execPath, "--no-env-file", probe], {
+		cwd,
 		stdout: "pipe",
 		stderr: "pipe",
 		env: {
 			...process.env,
+			PI_TEST_RUNTIME: undefined,
 			HOME: home,
 			USERPROFILE: home,
 			PI_CONFIG_DIR: ".test-config",
@@ -179,7 +180,7 @@ describe("global --profile flag", () => {
 	});
 
 	it("loads the profile's agent .env before command modules import pi-utils env", async () => {
-		using root = TempDir.createSync("omp-profile-cli-env-");
+		using root = TempDir.createSync("@omp-profile-cli-env-");
 		const config = root.join("home", ".test-config");
 		await Promise.all([
 			Bun.write(path.join(config, "agent", ".env"), "OMP_PROFILE_BOOTSTRAP_SENTINEL=default\n"),
@@ -197,7 +198,7 @@ describe("global --profile flag", () => {
 	}, 30_000);
 
 	it("handles an invalid OMP_PROFILE at dispatch instead of crashing the module import", async () => {
-		using root = TempDir.createSync("omp-profile-cli-env-bad-");
+		using root = TempDir.createSync("@omp-profile-cli-env-bad-");
 		const [stdout, stderr, exit] = await runProbe(["--version"], '"HANDLED"', { OMP_PROFILE: ".." }, root.path());
 		expect(stdout, stderr).toContain("HANDLED");
 		expect(stderr).toContain("Invalid OMP profile");

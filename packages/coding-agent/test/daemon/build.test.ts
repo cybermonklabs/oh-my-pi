@@ -35,7 +35,7 @@ describe("daemon build identity", () => {
 
 		const buildModule = path.join(import.meta.dir, "..", "..", "src", "daemon", "build.ts");
 		const script = `const { daemonBuildId } = await import(${JSON.stringify(buildModule)}); process.stdout.write(daemonBuildId());`;
-		const child = Bun.spawn([process.execPath, "-e", script], { stdout: "pipe", stderr: "pipe" });
+		const child = Bun.spawn([process.execPath, "--no-env-file", "-e", script], { stdout: "pipe", stderr: "pipe" });
 		const [stdout, stderr, exitCode] = await Promise.all([
 			new Response(child.stdout).text(),
 			new Response(child.stderr).text(),

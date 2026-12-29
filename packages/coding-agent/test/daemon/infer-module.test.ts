@@ -239,13 +239,16 @@ describe("daemon infer module", () => {
 	it("issue #12067: a short-lived client stays alive for its pending reply, then exits on its own", async () => {
 		// Start the isolated daemon here so the child only connects to it.
 		daemon.track((await daemonClient()).welcome.daemon.pid);
-		const child = Bun.spawn([process.execPath, path.join(FIXTURES, "infer-pending-reply-client.ts")], {
-			cwd: path.join(import.meta.dir, "..", ".."),
-			env: { ...process.env, FAKE_JSONL_WORKER: WORKER },
-			stdin: "ignore",
-			stdout: "pipe",
-			stderr: "pipe",
-		});
+		const child = Bun.spawn(
+			[process.execPath, "--no-env-file", path.join(FIXTURES, "infer-pending-reply-client.ts")],
+			{
+				cwd: path.join(import.meta.dir, "..", ".."),
+				env: { ...process.env, FAKE_JSONL_WORKER: WORKER },
+				stdin: "ignore",
+				stdout: "pipe",
+				stderr: "pipe",
+			},
+		);
 		const deadline = setTimeout(() => child.kill("SIGKILL"), 30_000);
 		try {
 			const [exitCode, stdout, stderr] = await Promise.all([

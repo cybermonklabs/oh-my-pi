@@ -85,9 +85,12 @@ describe("ptree timeout", () => {
 		process.on("unhandledRejection", onUnhandled);
 		try {
 			// Bun's subprocess timeout uses the platform clock; fake timers cannot drive this lifecycle.
-			using child = spawn([process.execPath, "-e", "Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0)"], {
-				timeout: 20,
-			});
+			using child = spawn(
+				[process.execPath, "--no-env-file", "-e", "Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0)"],
+				{
+					timeout: 20,
+				},
+			);
 			await child.nothrow().text();
 			await child.proc.exited;
 			const nextTurn = Promise.withResolvers<void>();
@@ -181,6 +184,7 @@ describe("ptree timeout", () => {
 		const script = createLinuxSubreaperScript(["libc.so.omp-missing", "libc.so.6", "libc.so"]);
 		const result = await runSupervisor([], script, [
 			process.execPath,
+			"--no-env-file",
 			"-e",
 			'process.stdout.write("libc-fallback-ok")',
 		]);
@@ -211,9 +215,12 @@ ${createLinuxSubreaperScript()}
 		// The probe resolves a quick command under a 10 s ptree timeout and must then exit on its own; a pending
 		// timeout timer would hold its event loop for the full 10 s.
 		const start = performance.now();
-		const text = await spawn([process.execPath, `${import.meta.dir}/fixtures/ptree-timeout-probe.ts`], {
-			timeout: 15_000,
-		}).text();
+		const text = await spawn(
+			[process.execPath, "--no-env-file", `${import.meta.dir}/fixtures/ptree-timeout-probe.ts`],
+			{
+				timeout: 15_000,
+			},
+		).text();
 		expect(text).toContain("probe-done");
 		expect(performance.now() - start).toBeLessThan(5_000);
 	});
@@ -245,7 +252,7 @@ ${createLinuxSubreaperScript()}
 	// anchor the Toolhelp tree walk when the deadline expires.
 	it(`terminates a pipe-holding ${onWindows ? "descendant after the Windows root exits" : "detached group past the command deadline"}`, async () => {
 		const command = onWindows
-			? [process.execPath, `${import.meta.dir}/fixtures/ptree-dead-root-probe.ts`]
+			? [process.execPath, "--no-env-file", `${import.meta.dir}/fixtures/ptree-dead-root-probe.ts`]
 			: ["/bin/sh", "-c", "sleep 30 & echo $!"];
 		await cleaningOrphan(async report => {
 			const result = await exec(command, {
@@ -453,7 +460,10 @@ await outcome;
 console.log("settled");
 `,
 				);
-				const caller = Bun.spawn([process.execPath, script], { stdout: "pipe", stderr: "inherit" });
+				const caller = Bun.spawn([process.execPath, "--no-env-file", script], {
+					stdout: "pipe",
+					stderr: "inherit",
+				});
 				const reader = caller.stdout.getReader();
 				let output = "";
 				while (!output.includes("settled")) {

@@ -51,6 +51,7 @@ describe("servedModelFromAnthropicSignature", () => {
 		const result = spawnSync(
 			process.execPath,
 			[
+				"--no-env-file",
 				"-e",
 				`import { servedModelFromAnthropicSignature } from ${JSON.stringify(module)};
 console.log(servedModelFromAnthropicSignature(${JSON.stringify(signature)}));`,

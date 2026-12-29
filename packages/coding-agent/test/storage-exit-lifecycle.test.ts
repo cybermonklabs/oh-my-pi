@@ -122,7 +122,7 @@ describe("storage process-exit cleanup", () => {
 			...commands,
 			"process.exit(0);",
 		].join("\n");
-		const child = Bun.spawn([process.execPath, "--eval", script], {
+		const child = Bun.spawn([process.execPath, "--no-env-file", "--eval", script], {
 			cwd: REPO_ROOT,
 			stdin: "ignore",
 			stdout: "pipe",

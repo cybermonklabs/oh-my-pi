@@ -92,7 +92,7 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("process-local headless launch", () => {
 	it.skipIf(process.platform === "win32")(
 		"exits with the process that launched it, even when that process is SIGKILLed",
 		async () => {
-			const owner = Bun.spawn([process.execPath, HEADLESS_OWNER], {
+			const owner = Bun.spawn([process.execPath, "--no-env-file", HEADLESS_OWNER], {
 				stdin: "pipe",
 				stdout: "pipe",
 				stderr: "inherit",
@@ -127,7 +127,11 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("process-local headless launch", () => {
 	);
 
 	it("leaves no profile folder when the process that launched it exits with the browser open", async () => {
-		const owner = Bun.spawn([process.execPath, HEADLESS_OWNER], { stdin: "pipe", stdout: "pipe", stderr: "inherit" });
+		const owner = Bun.spawn([process.execPath, "--no-env-file", HEADLESS_OWNER], {
+			stdin: "pipe",
+			stdout: "pipe",
+			stderr: "inherit",
+		});
 		onTestFinished(() => owner.kill("SIGKILL"));
 		const first = await readJsonl<OwnerReport>(owner.stdout).next();
 		if (first.done) throw new Error("The owner exited before reporting its browser");
@@ -216,7 +220,11 @@ describe("system Chromium candidates", () => {
 });
 
 function runExecutableProbe(env: Record<string, string | undefined>): string {
-	const result = Bun.spawnSync([process.execPath, EXECUTABLE_PROBE], { env, stdout: "pipe", stderr: "pipe" });
+	const result = Bun.spawnSync([process.execPath, "--no-env-file", EXECUTABLE_PROBE], {
+		env,
+		stdout: "pipe",
+		stderr: "pipe",
+	});
 	expect(result.exitCode, new TextDecoder().decode(result.stderr)).toBe(0);
 	return new TextDecoder().decode(result.stdout);
 }
@@ -432,7 +440,11 @@ describe("browser executable selection", () => {
 				XDG_CACHE_HOME: dir.join("cache"),
 				OMP_BROWSER_PROBE_PLATFORM: "linux-arm64",
 			};
-			const missing = Bun.spawnSync([process.execPath, EXECUTABLE_PROBE], { env, stdout: "pipe", stderr: "pipe" });
+			const missing = Bun.spawnSync([process.execPath, "--no-env-file", EXECUTABLE_PROBE], {
+				env,
+				stdout: "pipe",
+				stderr: "pipe",
+			});
 			const stderr = new TextDecoder().decode(missing.stderr);
 			expect(missing.exitCode).not.toBe(0);
 			expect(stderr).toContain("Chrome for Testing ships no linux/arm64 build");

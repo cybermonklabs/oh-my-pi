@@ -124,7 +124,12 @@ for (const runtime of ["node", "bun"]) {
 					NODE_OPTIONS: `--require ${JSON.stringify(user)} --require ${JSON.stringify(stale)}`,
 					BUN_OPTIONS: `--preload=${user} --preload=${stale}`,
 				};
-				const child = Bun.spawn([runtime, "-e", "process.exit(process.env.USER_PRELOAD_RAN === 'yes' ? 0 : 1)"], {
+				const args = [
+					...(runtime === "bun" ? ["--no-env-file"] : []),
+					"-e",
+					"process.exit(process.env.USER_PRELOAD_RAN === 'yes' ? 0 : 1)",
+				];
+				const child = Bun.spawn([runtime, ...args], {
 					env: { ...env, ...touchHookEnv(await touchHookDir(), env) },
 				});
 				expect(await child.exited).toBe(0);
@@ -353,6 +358,7 @@ it.skipIf(process.platform !== "linux" && process.platform !== "darwin")(
 		const child = Bun.spawn(
 			[
 				process.execPath,
+				"--no-env-file",
 				"-e",
 				`import * as os from "node:os";
 import * as path from "node:path";

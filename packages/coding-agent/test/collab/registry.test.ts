@@ -124,7 +124,7 @@ function auxEndpoint(dir: string, label: string): string {
 }
 
 /** A real PID whose process has already exited. */
-const freshDeadPid = () => Bun.spawnSync([process.execPath, "-e", ""]).pid;
+const freshDeadPid = () => Bun.spawnSync([process.execPath, "--no-env-file", "-e", ""]).pid;
 
 const realConnect = IpcConnection.connect.bind(IpcConnection);
 

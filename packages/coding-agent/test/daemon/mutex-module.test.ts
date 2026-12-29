@@ -125,7 +125,7 @@ describe("hint single-flight through the daemon", () => {
 		const fixture = path.join(import.meta.dir, "..", "fixtures", "hint-single-flight.ts");
 		const children = [0, 1].map(index => {
 			const readyPath = path.join(harness.dir, `ready-${index}`);
-			const child = Bun.spawn([process.execPath, fixture, storePath, callsPath, readyPath], {
+			const child = Bun.spawn([process.execPath, "--no-env-file", fixture, storePath, callsPath, readyPath], {
 				stdin: "pipe",
 				stdout: "ignore",
 				stderr: "pipe",

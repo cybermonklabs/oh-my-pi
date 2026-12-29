@@ -19,7 +19,7 @@ async function fixture(source: string) {
 
 // Isolate the test runner's fds 1 and 2 from the guard. The report is stdout's last line.
 async function probe<T>(args: string[], env = {}) {
-	const child = Bun.spawn([process.execPath, ...args], {
+	const child = Bun.spawn([process.execPath, "--no-env-file", ...args], {
 		stdout: "pipe",
 		stderr: "pipe",
 		env: { ...process.env, ...env },
@@ -97,7 +97,7 @@ describe("terminal output guard", () => {
 
 		const chunks: Buffer[] = [];
 		const terminalExited = Promise.withResolvers<void>();
-		const proc = Bun.spawn([process.execPath, file, redirect], {
+		const proc = Bun.spawn([process.execPath, "--no-env-file", file, redirect], {
 			terminal: {
 				data(_terminal, data) {
 					chunks.push(Buffer.from(data));

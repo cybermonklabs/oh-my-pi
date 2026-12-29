@@ -33,6 +33,7 @@ export async function prepareRelayExtension(
 		dir: path.join(root, "native-host"),
 		command: [
 			process.execPath,
+			"--no-env-file",
 			path.resolve(import.meta.dir, "../fixtures/browser-relay-native-host.ts"),
 			String(port),
 		],

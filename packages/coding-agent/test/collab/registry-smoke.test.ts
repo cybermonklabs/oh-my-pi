@@ -59,7 +59,7 @@ interface Helper {
 }
 
 function spawnHelper(args: string[], env?: Record<string, string | undefined>): Helper {
-	const child = Bun.spawn([process.execPath, HELPER_PATH, ...args], {
+	const child = Bun.spawn([process.execPath, "--no-env-file", HELPER_PATH, ...args], {
 		cwd: path.resolve(import.meta.dir, "../.."),
 		env: env ?? process.env,
 		stdin: "ignore",
@@ -137,7 +137,7 @@ describe("collab host registry (two-process smoke)", () => {
 		expect({ ready, helperStderr: stderr() }).toEqual({ ready: true, helperStderr: "" });
 
 		const runCli = async (args: string[]): Promise<{ code: number; stdout: string; stderr: string }> => {
-			const cli = Bun.spawn([process.execPath, CLI_PATH, "collab", ...args], {
+			const cli = Bun.spawn([process.execPath, "--no-env-file", CLI_PATH, "collab", ...args], {
 				cwd: path.resolve(import.meta.dir, "../.."),
 				env,
 				stdin: "ignore",

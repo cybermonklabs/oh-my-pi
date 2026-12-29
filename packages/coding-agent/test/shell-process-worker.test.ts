@@ -15,9 +15,14 @@ import type { Skill } from "../src/extensibility/skills";
 import type { ToolSession } from "../src/tools";
 import { quotePosixArgv } from "../src/utils/shell-quote";
 
+function shellTestCommand(spec: ShellProcessSpec): { application: string; args: string[] } {
+	const { application, args } = shellProcessCommand(spec);
+	return { application, args: ["--no-env-file", ...args] };
+}
+
 /** Run `spec` as a shell process on pipes, feeding it `stdin`. */
 async function run(spec: ShellProcessSpec, stdin = ""): Promise<{ stdout: string; stderr: string; exitCode: number }> {
-	const { application, args } = shellProcessCommand(spec);
+	const { application, args } = shellTestCommand(spec);
 	const child = Bun.spawn([application, ...args], { stdin: new Blob([stdin]), stdout: "pipe", stderr: "pipe" });
 	const [stdout, stderr, exitCode] = await Promise.all([
 		new Response(child.stdout).text(),
@@ -32,7 +37,7 @@ async function run(spec: ShellProcessSpec, stdin = ""): Promise<{ stdout: string
  * a first line, and collect everything it printed until its output closed.
  */
 async function terminate(command: string, signal: NodeJS.Signals): Promise<{ exitCode: number; printed: string }> {
-	const { application, args } = shellProcessCommand({ command });
+	const { application, args } = shellTestCommand({ command });
 	const child = Bun.spawn([application, ...args], { stdout: "pipe", stderr: "pipe" });
 	const reader = child.stdout.getReader();
 	const decoder = new TextDecoder();
@@ -68,7 +73,7 @@ function onTerminal(
 	const waiting: Array<{ marker: string; resolve: () => void }> = [];
 	const done = session
 		.startArgv(
-			{ ...shellProcessCommand({ command }), cwd, timeoutMs: 60_000, env: { TERM: "xterm-256color" } },
+			{ ...shellTestCommand({ command }), cwd, timeoutMs: 60_000, env: { TERM: "xterm-256color" } },
 			(_error, chunk) => {
 				if (!chunk) return;
 				output += chunk.replaceAll("\r\n", "\n");
@@ -112,7 +117,7 @@ describe("shell process on pipes", () => {
 		"writes more than a pipe holds without losing a line",
 		async () => {
 			// A pipe a shell made, read slower than it is written: the writer has to wait for room.
-			const { application, args } = shellProcessCommand({ command: "seq 1 200000" });
+			const { application, args } = shellTestCommand({ command: "seq 1 200000" });
 			const child = Bun.spawn(
 				["/bin/sh", "-c", `${quotePosixArgv([application, ...args])} | { sleep 0.3; wc -l; }`],
 				{
@@ -132,7 +137,7 @@ describe("shell process on pipes", () => {
 	);
 
 	it("refuses a malformed command line", async () => {
-		const { application, args } = shellProcessCommand({ command: "true" });
+		const { application, args } = shellTestCommand({ command: "true" });
 		const malformed = Bun.spawn([application, ...args.slice(0, -2), "true"], { stdout: "pipe", stderr: "pipe" });
 
 		expect(await malformed.exited).toBe(2);
@@ -191,7 +196,7 @@ describe("shell process on pipes", () => {
 	] as const)(
 		"%s ends the worker (%d) and a program ignoring both signals: %s",
 		async (signals, status, command) => {
-			const { application, args } = shellProcessCommand({ command });
+			const { application, args } = shellTestCommand({ command });
 			const worker = Bun.spawn([application, ...args], { stdout: "pipe" });
 			let program: Process | null = null;
 			try {

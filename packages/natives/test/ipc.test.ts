@@ -73,7 +73,7 @@ function record(connection: IpcConnection) {
 /** Leaves a socket file with no listener behind by SIGKILLing its owner. */
 async function staleSocket(endpoint: string): Promise<void> {
 	const script = `require("node:net").createServer().listen(${JSON.stringify(endpoint)}, () => process.kill(process.pid, "SIGKILL"))`;
-	await Bun.spawn([process.execPath, "-e", script], { stdout: "ignore", stderr: "ignore" }).exited;
+	await Bun.spawn([process.execPath, "--no-env-file", "-e", script], { stdout: "ignore", stderr: "ignore" }).exited;
 	expect((await fs.lstat(endpoint)).isSocket()).toBe(true);
 }
 
@@ -251,7 +251,7 @@ describe("native IPC", () => {
 				console.log("connected");
 			});
 		`;
-		const child = Bun.spawn([process.execPath, "-e", script], { stdout: "pipe", stderr: "inherit" });
+		const child = Bun.spawn([process.execPath, "--no-env-file", "-e", script], { stdout: "pipe", stderr: "inherit" });
 		try {
 			// Booting the child loads the addon, which takes seconds on a loaded machine.
 			const connection = await Promise.race([accepted.promise, Bun.sleep(45_000).then(() => undefined)]);

@@ -53,7 +53,7 @@ describe.skipIf(process.platform === "win32")("worktree add checkout hooks", () 
 			await fs.chmod(shim, 0o755);
 			PATH = `${shimDir}:${PATH}`;
 		}
-		const result = await $`${process.execPath} ${cli} worktree add --detach ${worktree} HEAD`
+		const result = await $`${process.execPath} --no-env-file ${cli} worktree add --detach ${worktree} HEAD`
 			.cwd(repo)
 			.env({ ...process.env, PATH, ...env })
 			.quiet()

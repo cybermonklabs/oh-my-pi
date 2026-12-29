@@ -144,14 +144,16 @@ describe.skipIf(process.platform === "win32")("rename migration over real bun", 
 			BUN_INSTALL_BIN: binDir,
 		};
 
-		const seed = await $`${process.execPath} add -g file:${oldDir}`.env(env).quiet().nothrow();
+		const seed = await $`${process.execPath} --no-env-file add -g file:${oldDir}`.env(env).quiet().nothrow();
 		expect(seed.exitCode).toBe(0);
 		expect(await verifyLauncher(binDir, OLD_VERSION)).toMatchObject({ ok: true, actual: OLD_VERSION });
 
 		const verifications = await migrate(
 			binDir,
-			async () => (await $`${process.execPath} add -g file:${newDir}`.env(env).quiet().nothrow()).exitCode,
-			async () => (await $`${process.execPath} remove -g ${OLD_PKG}`.env(env).quiet().nothrow()).exitCode,
+			async () =>
+				(await $`${process.execPath} --no-env-file add -g file:${newDir}`.env(env).quiet().nothrow()).exitCode,
+			async () =>
+				(await $`${process.execPath} --no-env-file remove -g ${OLD_PKG}`.env(env).quiet().nothrow()).exitCode,
 		);
 
 		expect(verifications).toEqual([{ ok: true, actual: NEW_VERSION }]);

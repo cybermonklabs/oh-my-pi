@@ -102,7 +102,7 @@ test("token refreshes and persists a rotating local MCP OAuth grant", async () =
 		await authStorage.credentials.set(provider, expiredGrant(tokenServer.url));
 		authStorage.close();
 
-		const proc = Bun.spawn([process.execPath, cliEntry, "token", provider, "--force-refresh"], {
+		const proc = Bun.spawn([process.execPath, "--no-env-file", cliEntry, "token", provider, "--force-refresh"], {
 			cwd: path.resolve(import.meta.dir, "../../.."),
 			env: {
 				...process.env,
@@ -160,7 +160,7 @@ test("token refuses a managed MCP id scoped to another profile", async () => {
 	});
 	authStorage.close();
 
-	const proc = Bun.spawn([process.execPath, cliEntry, "token", foreignProvider], {
+	const proc = Bun.spawn([process.execPath, "--no-env-file", cliEntry, "token", foreignProvider], {
 		cwd: path.resolve(import.meta.dir, "../../.."),
 		env: {
 			...process.env,

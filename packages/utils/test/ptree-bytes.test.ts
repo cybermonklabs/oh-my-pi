@@ -6,7 +6,7 @@ import { spawn } from "@oh-my-pi/pi-utils/ptree";
 // crashed. 256 KB is comfortably past that boundary without pinning the exact threshold.
 it("ChildProcess.bytes() returns a Uint8Array regardless of stdout size", async () => {
 	const size = 256 * 1024;
-	const child = spawn([process.execPath, "-e", `process.stdout.write("a".repeat(${size}))`]);
+	const child = spawn([process.execPath, "--no-env-file", "-e", `process.stdout.write("a".repeat(${size}))`]);
 	const bytes = await child.bytes();
 	await child.exitedCleanly;
 	expect(bytes).toBeInstanceOf(Uint8Array);

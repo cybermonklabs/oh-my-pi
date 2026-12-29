@@ -6,7 +6,7 @@ import { rejectionOf } from "./helpers/rejection";
 
 const MOCK_AGENT = path.join(import.meta.dir, "fixtures", "mock-rpc-agent.ts");
 // The bun running this test, not the one PATH finds (it can be a version manager's shim).
-const MOCK_COMMAND = [process.execPath, MOCK_AGENT];
+const MOCK_COMMAND = [process.execPath, "--no-env-file", MOCK_AGENT];
 
 function worker(env?: Record<string, string>, terminationGraceMs?: number): RpcClient {
 	return new RpcClient({ command: MOCK_COMMAND, env, terminationGraceMs });

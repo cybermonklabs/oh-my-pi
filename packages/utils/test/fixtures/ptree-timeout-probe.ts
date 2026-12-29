@@ -4,6 +4,6 @@
 // for the full timeout instead.
 import { exec } from "../../src/ptree";
 
-const result = await exec([process.execPath, "-e", "console.log('ok')"], { timeout: 10_000 });
+const result = await exec([process.execPath, "--no-env-file", "-e", "console.log('ok')"], { timeout: 10_000 });
 if (result.stdout.trim() !== "ok" || !result.ok) process.exit(3);
 console.log("probe-done");

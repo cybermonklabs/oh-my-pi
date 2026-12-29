@@ -11,8 +11,8 @@ import { probeCandidates, runBoundedProbe } from "../../src/eval/probe";
 
 // A cross-platform "hangs forever" command: re-invoke the running Bun to sleep.
 const bun = process.execPath;
-const HANG = [bun, "-e", "await Bun.sleep(60_000)"];
-const IGNORE_TERM = [bun, "-e", 'process.on("SIGTERM", () => {}); await Bun.sleep(60_000)'];
+const HANG = [bun, "--no-env-file", "-e", "await Bun.sleep(60_000)"];
+const IGNORE_TERM = [bun, "--no-env-file", "-e", 'process.on("SIGTERM", () => {}); await Bun.sleep(60_000)'];
 const opts = (extra: { timeoutMs?: number; signal?: AbortSignal }) => ({
 	cwd: process.cwd(),
 	env: { ...process.env },
@@ -43,8 +43,9 @@ describe("runBoundedProbe", () => {
 		let grandchild: Process | null = null;
 		const wrapper = [
 			bun,
+			"--no-env-file",
 			"-e",
-			`const child=Bun.spawn([process.execPath,"-e","await Bun.sleep(60_000)"],{stdin:"ignore",stdout:"ignore",stderr:"ignore"});await Bun.write(${JSON.stringify(pidFile)},String(child.pid));await child.exited`,
+			`const child=Bun.spawn([process.execPath,"--no-env-file", "-e","await Bun.sleep(60_000)"],{stdin:"ignore",stdout:"ignore",stderr:"ignore"});await Bun.write(${JSON.stringify(pidFile)},String(child.pid));await child.exited`,
 		];
 		try {
 			expect(await runBoundedProbe(wrapper, opts({ timeoutMs: 1_000 }))).toEqual({
@@ -66,6 +67,7 @@ describe("runBoundedProbe", () => {
 		const leader = Bun.spawn(
 			[
 				bun,
+				"--no-env-file",
 				"-e",
 				`const child = Bun.spawn(${JSON.stringify(HANG)}, { stdio: ["ignore", "ignore", "ignore"] });
 				child.unref();
@@ -97,7 +99,9 @@ describe("runBoundedProbe", () => {
 	});
 
 	test.each([0, 3])("a fast probe reports its real exit code %d", async code => {
-		expect(await runBoundedProbe([bun, "-e", `process.exit(${code})`], opts({ timeoutMs: 5_000 }))).toEqual({
+		expect(
+			await runBoundedProbe([bun, "--no-env-file", "-e", `process.exit(${code})`], opts({ timeoutMs: 5_000 })),
+		).toEqual({
 			exitCode: code,
 			timedOut: false,
 			aborted: false,
@@ -122,8 +126,8 @@ describe("probeCandidates", () => {
 	test("returns the first candidate that exits 0 and skips the rest", async () => {
 		const result = await probeCandidates(
 			[
-				candidate([bun, "-e", "process.exit(1)"], "bad"),
-				candidate([bun, "-e", "process.exit(0)"], "good"),
+				candidate([bun, "--no-env-file", "-e", "process.exit(1)"], "bad"),
+				candidate([bun, "--no-env-file", "-e", "process.exit(0)"], "good"),
 				candidate(HANG, "would-hang"),
 			],
 			{ cwd: process.cwd(), timeoutMs: 5_000 },

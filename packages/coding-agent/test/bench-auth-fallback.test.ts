@@ -189,7 +189,7 @@ describe("default bench runtime", () => {
 					runtime.close?.();
 				}
 			`;
-			const child = Bun.spawn([process.execPath, "-e", script], {
+			const child = Bun.spawn([process.execPath, "--no-env-file", "-e", script], {
 				cwd: path.resolve(import.meta.dir, "../../.."),
 				env: {
 					...process.env,

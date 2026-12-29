@@ -86,7 +86,7 @@ it.each([
 
 async function runProbe(relativePath: string, env: Record<string, string | undefined>, capture = false) {
 	const probe = fileURLToPath(new URL(relativePath, import.meta.url));
-	const proc = Bun.spawn([process.execPath, probe], {
+	const proc = Bun.spawn([process.execPath, "--no-env-file", probe], {
 		env,
 		stdin: "ignore",
 		stdout: capture ? "pipe" : "ignore",

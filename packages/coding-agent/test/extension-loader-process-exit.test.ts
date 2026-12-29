@@ -26,7 +26,7 @@ describe("extension/hook loader process.exit guard (#3680)", () => {
 
 	const runProbe = async (probe: string, preload: string[] = []) => {
 		const preloadArgs = preload.flatMap(file => ["--preload", file]);
-		const proc = Bun.spawn([process.execPath, ...preloadArgs, "-e", probe], {
+		const proc = Bun.spawn([process.execPath, "--no-env-file", ...preloadArgs, "-e", probe], {
 			cwd: path.resolve(import.meta.dir, "../../.."),
 			stdin: "pipe",
 			stdout: "pipe",

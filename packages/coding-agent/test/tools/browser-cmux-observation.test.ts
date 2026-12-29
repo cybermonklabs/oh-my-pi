@@ -254,7 +254,7 @@ for (const code of ${JSON.stringify(runs)}) {
 }
 await releaseTab("probe", { kill: false });
 `;
-		const proc = Bun.spawn([process.execPath, "--eval", probe], {
+		const proc = Bun.spawn([process.execPath, "--no-env-file", "--eval", probe], {
 			cwd: path.resolve(import.meta.dir, "../../../.."),
 			stdout: "pipe",
 			stderr: "pipe",

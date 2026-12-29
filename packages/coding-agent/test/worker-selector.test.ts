@@ -28,6 +28,7 @@ describe("worker selector dispatch", () => {
 		const proc = Bun.spawn({
 			cmd: [
 				process.execPath,
+				"--no-env-file",
 				"-e",
 				`
 				import { workerHostEntry } from "./packages/utils/src/worker-host.ts";
@@ -60,7 +61,7 @@ describe("worker selector dispatch", () => {
 
 	it("exits promptly when an IPC worker selector is launched without an IPC channel", async () => {
 		const proc = Bun.spawn({
-			cmd: [process.execPath, cli, worker],
+			cmd: [process.execPath, "--no-env-file", cli, worker],
 			cwd: repoRoot,
 			stdin: "ignore",
 			stdout: "ignore",
@@ -116,7 +117,7 @@ describe("worker selector dispatch", () => {
 			const probedTwice = Promise.withResolvers<"watching">();
 			let probes = 0;
 			const child = Bun.spawn({
-				cmd: [process.execPath, "-e", childScript],
+				cmd: [process.execPath, "--no-env-file", "-e", childScript],
 				cwd: repoRoot,
 				ipc(message: { probed?: number }) {
 					if (message.probed === 1 && ++probes === 2) probedTwice.resolve("watching");

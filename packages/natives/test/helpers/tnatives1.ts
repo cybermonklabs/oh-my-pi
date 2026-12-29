@@ -32,7 +32,7 @@ export async function spawnText(cmd: string[], { killAfterMs, ...options }: Spaw
 
 /** Runs `script` in a fresh Bun process (`--eval`). */
 export function evalScript(script: string, options?: SpawnTextOptions): Promise<Exited> {
-	return spawnText([process.execPath, "--eval", script], options);
+	return spawnText([process.execPath, "--no-env-file", "--eval", script], options);
 }
 
 /** Returns a factory of temp directories that are removed after each test. */

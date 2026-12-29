@@ -247,7 +247,7 @@ test("terminates descendant processes before returning on timeout", async () => 
 	const pidFile = path.join(cwd, "child.pid");
 	const script = [
 		'const fs = require("node:fs");',
-		'const child = Bun.spawn([process.execPath, "-e", "setInterval(() => {}, 1000)"], { stdout: "inherit", stderr: "inherit" });',
+		'const child = Bun.spawn([process.execPath, "--no-env-file", "-e", "setInterval(() => {}, 1000)"], { stdout: "inherit", stderr: "inherit" });',
 		// The deadline passes as soon as pidFile exists. Publish it only after the PID is fully written.
 		`const pidFile = ${JSON.stringify(pidFile)};`,
 		'fs.writeFileSync(pidFile + ".tmp", String(child.pid));',
@@ -289,7 +289,7 @@ test("terminates a running install's tree when the process quits", async () => {
 	const pidFile = path.join(cwd, "child.pid");
 	const script = [
 		'const fs = require("node:fs");',
-		'const child = Bun.spawn([process.execPath, "-e", "setInterval(() => {}, 1000)"], { stdout: "inherit", stderr: "inherit" });',
+		'const child = Bun.spawn([process.execPath, "--no-env-file", "-e", "setInterval(() => {}, 1000)"], { stdout: "inherit", stderr: "inherit" });',
 		// The host quits as soon as pidFile exists. Publish it only after the PID is fully written.
 		`const pidFile = ${JSON.stringify(pidFile)};`,
 		'fs.writeFileSync(pidFile + ".tmp", String(child.pid));',
@@ -306,7 +306,7 @@ test("terminates a running install's tree when the process quits", async () => {
 	].join("\n");
 	const hostFile = path.join(cwd, "host.ts");
 	await Bun.write(hostFile, host);
-	const child = Bun.spawn([process.execPath, hostFile], { stdout: "ignore", stderr: "pipe" });
+	const child = Bun.spawn([process.execPath, "--no-env-file", hostFile], { stdout: "ignore", stderr: "pipe" });
 	await waitForReadyFile(pidFile, child);
 	const descendant = await installerChild(pidFile);
 	expect(await child.exited).toBe(0);
@@ -382,6 +382,7 @@ describe("ensureRuntimeInstalled install lock", () => {
 		const holder = Bun.spawn(
 			[
 				process.execPath,
+				"--no-env-file",
 				path.join(import.meta.dir, "fixtures/runtime-install-holder.ts"),
 				runtimeDir,
 				spec,

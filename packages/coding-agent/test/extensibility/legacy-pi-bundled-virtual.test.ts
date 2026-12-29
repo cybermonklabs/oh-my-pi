@@ -8,6 +8,7 @@ async function runBundled(dir: TempDir, prelude: string, loaders: string, script
 	const result = await ptree.exec(
 		[
 			process.execPath,
+			"--no-env-file",
 			"-e",
 			`${prelude}
 Bun.plugin({

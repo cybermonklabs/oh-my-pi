@@ -35,7 +35,7 @@ interface ProbeReport {
 }
 
 function runProbe(env: { downloads?: boolean; downloadEvents?: boolean; scenario?: string } = {}): ProbeReport {
-	const proc = Bun.spawnSync([process.execPath, PROBE], {
+	const proc = Bun.spawnSync([process.execPath, "--no-env-file", PROBE], {
 		env: {
 			...Bun.env,
 			PROBE_DOWNLOADS: env.downloads ? "1" : "0",

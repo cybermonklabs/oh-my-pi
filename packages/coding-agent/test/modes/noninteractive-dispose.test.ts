@@ -76,7 +76,7 @@ describe("print mode shutdown (#11498)", () => {
 		using tempDir = TempDir.createSync("omp-print-signal-");
 		const marker = tempDir.join("disposed");
 		const fixture = path.join(import.meta.dir, "..", "fixtures", "print-mode-signal.js");
-		const child = Bun.spawn([process.execPath, fixture, marker], {
+		const child = Bun.spawn([process.execPath, "--no-env-file", fixture, marker], {
 			stdout: "pipe",
 			stderr: "pipe",
 		});

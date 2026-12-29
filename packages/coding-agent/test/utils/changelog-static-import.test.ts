@@ -62,7 +62,11 @@ describe("changelog static import resources", () => {
 	});
 
 	test("does not retain the multi-megabyte changelog text before parsing", async () => {
-		const result = await runProbe([process.execPath, fixture("changelog-static-import-heap-probe.ts")]);
+		const result = await runProbe([
+			process.execPath,
+			"--no-env-file",
+			fixture("changelog-static-import-heap-probe.ts"),
+		]);
 		expect(result).toEqual({ retainedChangelogStrings: 0 });
 	}, 30_000);
 
@@ -77,7 +81,7 @@ describe("changelog static import resources", () => {
 			const cwd = dir.join("cwd");
 			await fs.mkdir(cwd);
 			const missingPackageChangelog = dir.join("missing-package", "CHANGELOG.md");
-			const expected = await runProbe([process.execPath, bundleProbePath, missingPackageChangelog]);
+			const expected = await runProbe([process.execPath, "--no-env-file", bundleProbePath, missingPackageChangelog]);
 			const binaryPath = dir.join(process.platform === "win32" ? "changelog-probe.exe" : "changelog-probe");
 			const bundleDir = dir.join("bundle");
 
@@ -106,6 +110,7 @@ describe("changelog static import resources", () => {
 				expect(outputs.some(output => output.endsWith(".md"))).toBe(true);
 				command = [
 					process.execPath,
+					"--no-env-file",
 					path.join(
 						bundleDir,
 						outputs.find(output => output.endsWith(".js"))!,

@@ -123,7 +123,11 @@ async function runProbe(source: string) {
 	await using temp = await tempDirs("omp-worker-probe-");
 	const probePath = path.join(temp.dirs[0]!, "probe.ts");
 	await Bun.write(probePath, source);
-	const proc = Bun.spawn([process.execPath, probePath], { cwd: process.cwd(), stdout: "pipe", stderr: "pipe" });
+	const proc = Bun.spawn([process.execPath, "--no-env-file", probePath], {
+		cwd: process.cwd(),
+		stdout: "pipe",
+		stderr: "pipe",
+	});
 	// Real process liveness cannot use fake timers; bound a wedged child, cleared on the normal path.
 	const watchdog = setTimeout(() => proc.kill("SIGKILL"), 20_000);
 	try {

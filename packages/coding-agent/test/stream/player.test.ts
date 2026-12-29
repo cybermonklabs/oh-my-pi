@@ -23,7 +23,7 @@ const recording = {
 };
 void playRecording(recording, { speed: 1 });
 `;
-		const proc = Bun.spawn([process.execPath, "-e", script], {
+		const proc = Bun.spawn([process.execPath, "--no-env-file", "-e", script], {
 			cwd: path.resolve(import.meta.dir, "../../../.."),
 			stdin: "pipe",
 			stdout: "pipe",
@@ -92,7 +92,7 @@ if (process.stdout.rawListeners("resize").length !== beforeListeners) {
 	throw new Error("expected resize listener count to match beforeListeners");
 }
 `;
-		const proc = Bun.spawn([process.execPath, "-e", script], {
+		const proc = Bun.spawn([process.execPath, "--no-env-file", "-e", script], {
 			cwd: path.resolve(import.meta.dir, "../../../.."),
 			stdin: "pipe",
 			stdout: "pipe",
@@ -146,7 +146,7 @@ if (failures.length > 0) {
 	throw new Error("unexpected uncaught errors: " + JSON.stringify(failures));
 }
 `;
-		const proc = Bun.spawn([process.execPath, "-e", script], {
+		const proc = Bun.spawn([process.execPath, "--no-env-file", "-e", script], {
 			cwd: path.resolve(import.meta.dir, "../../../.."),
 			stdin: "pipe",
 			stdout: "pipe",

@@ -14,6 +14,7 @@ it("drains RPC command responses after stdin EOF while the real stdout pipe is b
 	const child = Bun.spawn(
 		[
 			process.execPath,
+			"--no-env-file",
 			path.join(import.meta.dir, "../src/cli.ts"),
 			"--mode",
 			"rpc",

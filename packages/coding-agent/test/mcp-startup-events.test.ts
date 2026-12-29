@@ -65,7 +65,7 @@ describe("MCP startup status", () => {
 			}));
 		`;
 		const result = Bun.spawnSync({
-			cmd: [process.execPath, "-e", script],
+			cmd: [process.execPath, "--no-env-file", "-e", script],
 			env: { ...process.env, HOME: homeDir, USERPROFILE: homeDir },
 		});
 		const message = result.stdout.toString();

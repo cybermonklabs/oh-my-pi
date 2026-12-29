@@ -282,7 +282,7 @@ export class TestDaemon {
 		env.PI_CODING_AGENT_DIR = path.join(this.root, "agent");
 		Object.assign(env, this.#env);
 		this.#spawns++;
-		const proc = Bun.spawn([process.execPath, CLI_ENTRY, DAEMON_WORKER_ARG], {
+		const proc = Bun.spawn([process.execPath, "--no-env-file", CLI_ENTRY, DAEMON_WORKER_ARG], {
 			cwd: PACKAGE_ROOT,
 			env,
 			stdin: "ignore",

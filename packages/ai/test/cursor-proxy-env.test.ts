@@ -2,11 +2,14 @@ import { expect, it } from "bun:test";
 import * as path from "node:path";
 
 it("tunnels the run through HTTPS_PROXY when no PI_PROXY is set", async () => {
-	const child = Bun.spawn([process.execPath, path.join(import.meta.dir, "fixtures/cursor-proxy-env.ts")], {
-		cwd: path.resolve(import.meta.dir, "../../.."),
-		stdout: "pipe",
-		stderr: "pipe",
-	});
+	const child = Bun.spawn(
+		[process.execPath, "--no-env-file", path.join(import.meta.dir, "fixtures/cursor-proxy-env.ts")],
+		{
+			env: { ...process.env, PI_TEST_RUNTIME: "1" },
+			stdout: "pipe",
+			stderr: "pipe",
+		},
+	);
 	const [stdout, stderr, exitCode] = await Promise.all([
 		new Response(child.stdout).text(),
 		new Response(child.stderr).text(),

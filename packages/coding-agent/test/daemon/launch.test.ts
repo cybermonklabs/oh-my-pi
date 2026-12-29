@@ -40,7 +40,7 @@ describe("claimDaemonLaunch", () => {
 	});
 
 	it("holds a stale claim for every launcher until the daemon it names exits", async () => {
-		const daemon = Bun.spawn([process.execPath, "-e", "await Bun.stdin.text()"], { stdin: "pipe" });
+		const daemon = Bun.spawn([process.execPath, "--no-env-file", "-e", "await Bun.stdin.text()"], { stdin: "pipe" });
 		harness.track(daemon.pid);
 		expect(await claimDaemonLaunch(1_000)).toBe(true);
 		await noteLaunchedDaemon(daemon.pid);
@@ -70,7 +70,7 @@ describe("liveHandover", () => {
 		expect(await liveHandover()).toBeUndefined();
 		await writeHandover(process.pid, processStartTime(process.pid), Date.now() - 120_000);
 		expect(await liveHandover()).toBeUndefined();
-		const child = Bun.spawn([process.execPath, "-e", ""], { stdout: "ignore", stderr: "ignore" });
+		const child = Bun.spawn([process.execPath, "--no-env-file", "-e", ""], { stdout: "ignore", stderr: "ignore" });
 		const startedAt = processStartTime(child.pid);
 		await child.exited;
 		await writeHandover(child.pid, startedAt, Date.now());

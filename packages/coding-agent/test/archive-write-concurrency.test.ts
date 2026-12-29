@@ -42,7 +42,13 @@ function createSession(cwd: string): ToolSession {
 
 async function runIndependentWriters(...archives: [string, string]): Promise<void> {
 	const workers = archives.map((archive, i) =>
-		Bun.spawn([process.execPath, workerScript, archive, "ab"[i]], { stdin: "pipe", stdout: "pipe", stderr: "pipe" }),
+		Bun.spawn([process.execPath, "--no-env-file", workerScript, archive, "ab"[i]], {
+			cwd: root,
+			env: { ...process.env, PI_TEST_RUNTIME: "1" },
+			stdin: "pipe",
+			stdout: "pipe",
+			stderr: "pipe",
+		}),
 	);
 	try {
 		const decoder = new TextDecoder();

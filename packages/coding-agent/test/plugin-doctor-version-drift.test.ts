@@ -57,7 +57,7 @@ describe("PluginManager.doctor version drift", () => {
 
 	/** Makes `bun install` "reinstall" the plugin with `manifest`, or fail when it is undefined. */
 	function mockInstall(manifest?: Record<string, unknown>) {
-		const install = Bun.spawn([process.execPath, "-e", manifest ? "" : "process.exit(1)"], {
+		const install = Bun.spawn([process.execPath, "--no-env-file", "-e", manifest ? "" : "process.exit(1)"], {
 			stdin: "ignore",
 			stdout: "pipe",
 			stderr: "pipe",

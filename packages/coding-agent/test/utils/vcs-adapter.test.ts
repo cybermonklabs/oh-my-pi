@@ -145,7 +145,7 @@ try {
 	await fs.rm(dir, { recursive: true, force: true });
 }
 `;
-		const result = await $`${process.execPath} --eval ${script}`.cwd(packageRoot).quiet().nothrow();
+		const result = await $`${process.execPath} --no-env-file --eval ${script}`.cwd(packageRoot).quiet().nothrow();
 		// Surface the child's output so a red run names the actual VcsError.
 		expect(result.exitCode, `stdout:\n${result.stdout}\nstderr:\n${result.stderr}`).toBe(0);
 	});

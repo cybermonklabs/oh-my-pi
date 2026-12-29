@@ -1004,7 +1004,7 @@ echo ok
 			const githubModule = path.join(import.meta.dir, "..", "..", "src", "utils", "github.ts");
 			const script = `import { github } from ${JSON.stringify(githubModule)};
 process.stdout.write(JSON.stringify(await github.run(process.cwd(), ["--version"])));`;
-			const child = Bun.spawn([process.execPath, "--eval", script], {
+			const child = Bun.spawn([process.execPath, "--no-env-file", "--eval", script], {
 				cwd: path.join(import.meta.dir, ".."),
 				env,
 				stdout: "pipe",

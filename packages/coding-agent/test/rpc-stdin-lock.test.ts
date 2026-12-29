@@ -8,6 +8,7 @@ async function expectRpcOwnsStdin(): Promise<void> {
 	const child = Bun.spawn(
 		[
 			process.execPath,
+			"--no-env-file",
 			cliPath,
 			"--extension",
 			extensionPath,

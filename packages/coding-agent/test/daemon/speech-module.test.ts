@@ -77,7 +77,7 @@ describe("daemon speech module", () => {
 			kind: "speech",
 			scope: GLOBAL_SCOPE,
 			key,
-			params: { command: [process.execPath, WORKER], cwd: FIXTURES, env },
+			params: { command: [process.execPath, "--no-env-file", WORKER], cwd: FIXTURES, env },
 		});
 		daemon.track(...unit.pids);
 		return async () => {

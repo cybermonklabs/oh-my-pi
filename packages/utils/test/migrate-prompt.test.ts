@@ -7,7 +7,7 @@ import { compile } from "../src/template";
 const script = new URL("../../../scripts/migrate-prompt.ts", import.meta.url).pathname;
 
 async function migrate(path: string, write = false) {
-	const command = [process.execPath, script];
+	const command = [process.execPath, "--no-env-file", script];
 	if (write) command.push("--write");
 	command.push(path);
 	return Bun.spawn({ cmd: command, stdout: "pipe", stderr: "pipe" });

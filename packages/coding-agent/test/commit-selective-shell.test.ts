@@ -281,7 +281,7 @@ describe.skipIf(process.platform === "win32")("selective commit of shell changes
 					"node esm.mjs",
 					// Bun's subcommands still run with the hook preloaded.
 					`printf '%s\\n' 'import { test } from "bun:test"; import { writeFileSync } from "node:fs";' 'test("w", () => writeFileSync("from-test.txt", "t\\\\n"));' > w.test.ts`,
-					"bun test ./w.test.ts >/dev/null 2>&1 || exit 7",
+					"bun test --no-env-file ./w.test.ts >/dev/null 2>&1 || exit 7",
 					"rm script.ts esm.mjs w.test.ts",
 					"echo end > zz.end",
 				].join("\n"),

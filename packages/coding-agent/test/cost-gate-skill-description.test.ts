@@ -6,7 +6,7 @@ const fixture = path.join(import.meta.dir, "fixtures/cost-gate-skill-description
 
 async function run(mode: "supplied" | "root" | "metered" | "queued"): Promise<{ calls: number; spent: number }> {
 	// The fixture must run outside the test runtime, which the CI runner marks on every child via PI_TEST_RUNTIME.
-	const result = await $`${process.execPath} ${fixture} ${mode}`
+	const result = await $`${process.execPath} --no-env-file ${fixture} ${mode}`
 		.env({ ...process.env, PI_TEST_RUNTIME: undefined })
 		.quiet()
 		.nothrow();

@@ -48,7 +48,7 @@ const readTargets = async (scope: SharedTargetScope) =>
 /** A pid that has been spawned and reaped, so `kill(pid, 0)` reports ESRCH. */
 async function deadPid(): Promise<number> {
 	// Bun's own executable is the only binary guaranteed on every platform (`true` is absent on Windows).
-	const proc = Bun.spawn([process.execPath, "-e", ""], { stdout: "ignore", stderr: "ignore" });
+	const proc = Bun.spawn([process.execPath, "--no-env-file", "-e", ""], { stdout: "ignore", stderr: "ignore" });
 	await proc.exited;
 	return proc.pid;
 }

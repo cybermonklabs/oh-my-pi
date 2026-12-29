@@ -37,7 +37,11 @@ await new Promise<void>(resolve => setImmediate(resolve));
 setTransports({ file: false });
 `,
 	);
-	const proc = Bun.spawn([process.execPath, probePath], { stdin: "ignore", stdout: "ignore", stderr: "pipe" });
+	const proc = Bun.spawn([process.execPath, "--no-env-file", probePath], {
+		stdin: "ignore",
+		stdout: "ignore",
+		stderr: "pipe",
+	});
 	expect(await proc.exited, await new Response(proc.stderr).text()).toBe(0);
 	return proc.pid;
 }

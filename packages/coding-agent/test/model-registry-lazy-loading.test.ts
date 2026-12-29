@@ -95,7 +95,7 @@ describe("ModelRegistry lazy bundled composition", () => {
 		registry.getAvailable("all").find(match)?.api;
 
 	test("construction does not materialize bundled or cached models", async () => {
-		const proc = Bun.spawn([process.execPath, probePath], {
+		const proc = Bun.spawn([process.execPath, "--no-env-file", probePath], {
 			cwd: path.join(import.meta.dir, "../../.."),
 			stdout: "pipe",
 			stderr: "pipe",

@@ -20,7 +20,7 @@ const coveragePrefix = "workspace-lint-coverage:";
 const gapPrefix = "workspace-lint-coverage-gap:";
 
 test("check reports every opted-in crate, including ones the strict query omits", async () => {
-	const result = await $`bun ${script} --check`.cwd(repoRoot).quiet().nothrow();
+	const result = await $`bun --no-env-file ${script} --check`.cwd(repoRoot).quiet().nothrow();
 	expect(result.exitCode).toBe(0);
 	const covered = coverageNames(result.stdout.toString());
 	expect(covered).toContain("predict");
@@ -72,7 +72,7 @@ test("coverage ignores stray files and requires a real top-level lint_config att
 		await writeCrate(root, "pi-testonly", true, `rust_test(\n    name = "pi-testonly_test",\n)\n`);
 		await Bun.write(path.join(root, "crates", ".DS_Store"), "\u0000");
 
-		const result = await $`bun ${script} --check --coverage --root ${root}`.quiet().nothrow();
+		const result = await $`bun --no-env-file ${script} --check --coverage --root ${root}`.quiet().nothrow();
 		const stderr = result.stderr.toString();
 		expect(result.exitCode).toBe(1);
 		expect(stderr).toContain(`${gapPrefix} pi-gap`);
@@ -115,7 +115,7 @@ test("coverage flags opted-in binaries not scheduled by ci.yml and passes once s
 			`rust_binary(\n    name = "obash",\n    lint_config = "//bazel/lints:workspace_lints",\n)\n`,
 		);
 
-		const unscheduled = await $`bun ${script} --check --coverage --root ${root}`.quiet().nothrow();
+		const unscheduled = await $`bun --no-env-file ${script} --check --coverage --root ${root}`.quiet().nothrow();
 		const stderr = unscheduled.stderr.toString();
 		expect(unscheduled.exitCode).toBe(1);
 		expect(stderr).toContain(`${gapPrefix} pi-unscheduled-bin rust_binary "pi-unscheduled-bin"`);
@@ -127,7 +127,7 @@ test("coverage flags opted-in binaries not scheduled by ci.yml and passes once s
 		const unifiedCi = `jobs:\n  rust_validate:\n    steps:\n      - name: Clippy\n        run: |\n          bazelisk query "kind('rust_library|rust_shared_library|rust_binary', //crates/... - //crates/builtins/...)" \\\n            | xargs bazelisk build --config=clippy --\n`;
 		await Bun.write(ciYamlPath, unifiedCi);
 
-		const scheduled = await $`bun ${script} --check --coverage --root ${root}`.quiet().nothrow();
+		const scheduled = await $`bun --no-env-file ${script} --check --coverage --root ${root}`.quiet().nothrow();
 		expect(scheduled.exitCode).toBe(0);
 		expect(new Set(coverageNames(scheduled.stdout.toString()))).toEqual(
 			new Set(["pi-unscheduled-bin", "pi-fallback-lib", "shell"]),

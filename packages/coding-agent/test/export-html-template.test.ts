@@ -153,7 +153,7 @@ describe("HTML export template", () => {
 			runner,
 			`import { bundleDist } from ${JSON.stringify(bundleDistUrl)};\nawait bundleDist(${JSON.stringify(productionDir)});\n`,
 		);
-		const { stdout, stderr, exitCode } = await spawn([process.execPath, runner], packageDir);
+		const { stdout, stderr, exitCode } = await spawn([process.execPath, "--no-env-file", runner], packageDir);
 		expect(exitCode, `${stdout}\n${stderr}`).toBe(0);
 		expect(await Bun.file(staleAsset).exists()).toBe(false);
 

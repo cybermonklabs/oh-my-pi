@@ -39,7 +39,7 @@ async function resumeElsewhere(sessionFile: string) {
 	let next = Promise.withResolvers<OtherProcessState>();
 	// The live `process.env` (Bun.spawn defaults to the launch env), so the other process meets this
 	// test's private session-owner leases.
-	const child = Bun.spawn([process.execPath, "-e", OTHER_PROCESS_SCRIPT, sessionFile], {
+	const child = Bun.spawn([process.execPath, "--no-env-file", "-e", OTHER_PROCESS_SCRIPT, sessionFile], {
 		stderr: "pipe",
 		env: process.env,
 		ipc: state => next.resolve(state),

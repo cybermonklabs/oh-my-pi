@@ -1131,7 +1131,7 @@ describe("usage command configuration", () => {
 		);
 		await Bun.write(overlayPath, Bun.YAML.stringify(overlay));
 		const proc = Bun.spawn(
-			[process.execPath, path.join(import.meta.dir, "..", "src", "cli.ts"), "usage", "invalidate"],
+			[process.execPath, "--no-env-file", path.join(import.meta.dir, "..", "src", "cli.ts"), "usage", "invalidate"],
 			{
 				stdout: "pipe",
 				stderr: "pipe",

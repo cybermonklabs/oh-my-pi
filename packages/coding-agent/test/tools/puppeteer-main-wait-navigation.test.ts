@@ -183,7 +183,7 @@ Object.defineProperty(process, "version", {
 		`error instanceof AggregateError && ["Error: import denied", "Error: restore denied"].every(m => error.errors.map(String).includes(m))`,
 	],
 ])("loadPuppeteer surfaces %s", async (_name, setup, matches) => {
-	const child = Bun.spawn([process.execPath, "-e", restoreProbe(setup, matches)], {
+	const child = Bun.spawn([process.execPath, "--no-env-file", "-e", restoreProbe(setup, matches)], {
 		cwd: path.resolve(import.meta.dir, "../.."),
 		stderr: "pipe",
 	});

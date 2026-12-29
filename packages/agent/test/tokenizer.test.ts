@@ -10,7 +10,7 @@ import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import type { OpenAICompat } from "@oh-my-pi/pi-catalog/types";
 import * as natives from "@oh-my-pi/pi-natives";
-import { isRecord } from "@oh-my-pi/pi-utils";
+import { isRecord, TempDir } from "@oh-my-pi/pi-utils";
 import { Agent } from "../src/agent";
 import type { SessionMessageEntry } from "../src/compaction/entries";
 import { applyShakeRegions, collectShakeRegions, RESCUE_SHAKE_CONFIG } from "../src/compaction/shake";
@@ -130,14 +130,27 @@ describe("countTokens", () => {
 	test("counts a model without a known tokenizer family in o200k_base outside the test env", async () => {
 		// Addresses and ids, as in reverse-engineering sessions: a bytes/4 guess counts about half of it.
 		const text = "0x1a6ba80e4 1914F733-4AF2-3AD7-9061-CA21FFC33841 initWithString: ".repeat(50);
+		using dir = TempDir.createSync("omp-tokenizer-");
 		const child = Bun.spawn(
 			[
 				process.execPath,
+				"--no-env-file",
 				"-e",
 				`import { Tokenizer } from ${JSON.stringify(path.join(import.meta.dir, "../src/tokenizer"))};
 				process.stdout.write(String(new Tokenizer({}).countTokens(${JSON.stringify(text)})));`,
 			],
-			{ env: { ...process.env, NODE_ENV: "production" }, stdout: "pipe" },
+			{
+				cwd: dir.path(),
+				env: {
+					...process.env,
+					HOME: dir.path(),
+					USERPROFILE: dir.path(),
+					NODE_ENV: "production",
+					PI_TEST_RUNTIME: undefined,
+					PI_CODING_AGENT_DIR: undefined,
+				},
+				stdout: "pipe",
+			},
 		);
 		const counted = Number(await new Response(child.stdout).text());
 		expect(await child.exited).toBe(0);

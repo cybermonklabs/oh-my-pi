@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import * as path from "node:path";
 
 async function runProbe(fixture: string): Promise<{ modules: number; bytes: number; paths: string[] }> {
-	const proc = Bun.spawn([process.execPath, path.resolve(import.meta.dir, "fixtures", fixture)], {
+	const proc = Bun.spawn([process.execPath, "--no-env-file", path.resolve(import.meta.dir, "fixtures", fixture)], {
 		cwd: path.resolve(import.meta.dir, "../.."),
 		stderr: "pipe",
 		stdout: "pipe",
