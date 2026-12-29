@@ -5909,7 +5909,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * RPC mode reports that turn as aborted.
 	 */
 	isStoppedAttempt(message: AssistantMessage): boolean {
-		return this.#recovery.isStoppedAttempt(this.#loopAnswers.get(message) ?? message);
+		return this.#recovery.isStoppedAttempt(message);
 	}
 
 	/** Records and announces a refused request of this session's own agent loop. */
@@ -6959,13 +6959,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	// Track last assistant message for auto-compaction check
 	#lastAssistantMessage: AssistantMessage | undefined = undefined;
 	/**
-	 * The copy live history holds of the last answer of each ended loop, by the loop's own object. A history rewrite
-	 * can change that copy's content, so only the pair tells which answer a loop's end carries. The loop's object is
-	 * the key because only the end carries it: the copy stays in the transcript after a compaction moved its body to
-	 * the cold store, and as the key it would keep the loop's whole body in memory.
-	 */
-	readonly #loopAnswers = new WeakMap<AssistantMessage, AssistantMessage>();
-	/**
 	 * Tool calls emitted by assistant turns of the current agent run. A mid-turn
 	 * transcript rebuild keeps only these unpaired calls live; calls left unpaired
 	 * by earlier runs (interrupted, host restarted) must not be revived as active.
@@ -7116,7 +7109,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			(message): message is AssistantMessage => message.role === "assistant",
 		);
 		const lastAssistantMessage = this.#lastAssistantMessage ?? loopAnswer;
-		if (lastAssistantMessage && loopAnswer) this.#loopAnswers.set(loopAnswer, lastAssistantMessage);
+		if (lastAssistantMessage && loopAnswer) this.#recovery.noteLoopAnswer(lastAssistantMessage, loopAnswer);
 		this.#lastAssistantMessage = undefined;
 		const endSnapshot: DeferredAgentEnd = {
 			event,
