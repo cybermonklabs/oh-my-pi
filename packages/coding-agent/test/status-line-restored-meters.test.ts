@@ -1,7 +1,8 @@
 /**
  * Status line behaviours carried over from the old bar: the jobs badge glances at the freshest live
  * job widget, the cost repaints at a time-based tariff change while idle, and active time is metered
- * per viewed session (a session file swapped in place starts over).
+ * per viewed session (a session file swapped in place starts over). A change of the viewed session
+ * shows that session's own state: idle once its run is over, else its run's start and a ticking clock.
  */
 import { afterEach, describe, expect, it, setSystemTime, vi } from "bun:test";
 import type { StatusLineSettings } from "../src/modes/view-model/status-line/types";
@@ -141,5 +142,31 @@ describe("active time per session", () => {
 		line.markActivityStart();
 		vi.advanceTimersByTime(3_000);
 		expect(line.facts().activeMs).toBe(3_000);
+	});
+});
+
+describe("active time across a change of the viewed session", () => {
+	const TIMED: StatusLineSettings = { ...BARE, leftSegments: ["pi", "time_spent"] };
+
+	// From oh-my-pi#22188. This session's run ends without telling a run-state listener.
+	it("closes an idle subagent's open active-time meter when re-focusing after it finished while unfocused", () => {
+		vi.useFakeTimers({ now: 1_000_000 });
+		const main = statusSession({ sessionFile: "/s/main.jsonl" });
+		const sub = statusSession({ sessionFile: "/s/sub.jsonl", isStreaming: true, runStartedAt: 1_000_000 });
+		const line = statusLine(main, TIMED);
+		line.setSession(sub, "sub-1");
+		line.markActivityStart();
+		vi.advanceTimersByTime(3_000);
+		expect(line.activeMs()).toBe(3_000);
+
+		line.setSession(main);
+		Object.assign(sub, { isStreaming: false, runStartedAt: undefined });
+		vi.advanceTimersByTime(7_000);
+
+		line.setSession(sub, "sub-1");
+		expect(line.facts().turnStartedAt).toBeUndefined();
+		const frozenMs = line.activeMs();
+		vi.advanceTimersByTime(10_000);
+		expect(line.activeMs()).toBe(frozenMs);
 	});
 });
