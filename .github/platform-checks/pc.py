@@ -209,7 +209,8 @@ def classify(runnable, ignored, reports, repeat, listed=True, cut_short=False, u
 
     reports: {repeat index from 1: {key: status}, or None when that repeat left no report}.
     unread: why this group's passes stand for nothing (reach_refusal), or "" when they stand.
-    unread_tests: the keys that refusal covers; each reads UNKNOWN, never the status reported.
+    unread_tests: the (repeat, key) readings that refusal covers; each is read as nothing, and a
+        failure of a repeat that was read outranks it.
     Returns (verdict line, {key: per-test row}).
     """
     if not listed:
@@ -217,7 +218,14 @@ def classify(runnable, ignored, reports, repeat, listed=True, cut_short=False, u
     n_ign = len(ignored)
     if not runnable:
         return f"UNKNOWN (ran nothing: the filter selects no test that runs here) run=0 ignored={n_ign}", {}
-    rows = {key: {"PASS": 0, "FLAKY": 0, "FAIL": 0, "TIMEOUT": 0, "ERROR": 0, "MISSING": 0} for key in runnable}
+    rows = {key: {"PASS": 0, "FLAKY": 0, "FAIL": 0, "TIMEOUT": 0, "ERROR": 0, "MISSING": 0, "UNREAD": 0}
+            for key in runnable}
+    # (repeat, key) readings a refused leg covers (reach_refusal): that leg ran the test without the
+    # namespace it needs and nextest reported the early return as a pass, so this repeat read nothing
+    # of the test. Each is counted apart, never as the status reported, and the verdict below takes a
+    # failure of a repeat that was read over it: verdicts combine per leg, and UNKNOWN stands only
+    # where there is nothing to read, never over a failure another leg really saw.
+    unread_reads = set(unread_tests)
     no_report, extra = [], set()
     for i in range(1, repeat + 1):
         got = reports.get(i)
@@ -230,27 +238,23 @@ def classify(runnable, ignored, reports, repeat, listed=True, cut_short=False, u
         extra |= set(ran) - runnable
         for key in runnable:
             status = ran.get(key)
-            rows[key]["MISSING" if status is None else status] += 1
+            if (i, key) in unread_reads:
+                rows[key]["UNREAD"] += 1
+            else:
+                rows[key]["MISSING" if status is None else status] += 1
     tests = {}
     for key, c in rows.items():
         if c["TIMEOUT"]:
             v = "TIMEOUT"
         elif c["FAIL"]:
             v = "FAIL"
-        elif c["ERROR"] or c["MISSING"]:
+        elif c["ERROR"] or c["MISSING"] or c["UNREAD"]:
             v = "UNKNOWN"
         elif c["FLAKY"]:
             v = "FLAKY"
         else:
             v = "PASS"
         tests[key] = dict(c, verdict=v, passed=c["PASS"] + c["FLAKY"], of=repeat)
-    # A test the leg's refusal covers (reach_refusal) read nothing here, whatever nextest reported:
-    # it returns early without the namespace and is reported passed. Its row, tests.tsv and every
-    # comparison that reads it (head versus base, plant caught) read UNKNOWN, so an early return is
-    # neither a pass to compare against nor a failure that catches a plant.
-    for key in unread_tests:
-        if key in tests:
-            tests[key] = dict(tests[key], verdict="UNKNOWN")
     counts = defaultdict(int)
     for t in tests.values():
         counts[t["verdict"]] += 1
@@ -373,8 +377,10 @@ def verdict(d):
     meta = read_kv(d / "meta.env")
     offset, count = int(meta.get("offset", "0")), int(meta.get("count", "1"))
     runnable, ignored, reports, cut, _ = leg_results(d, offset, count)
+    gap, gap_tests = reach_refusal(meta, runnable)
     line, tests = classify(runnable or set(), ignored or set(), {i - offset: r for i, r in reports.items()},
-                           count, runnable is not None, cut, *reach_refusal(meta, runnable))
+                           count, runnable is not None, cut, gap,
+                           [(i, key) for i in range(1, count + 1) for key in gap_tests])
     print(line)
     for (binary, name), t in sorted(tests.items()):
         print(f"  {binary} {name} {t['verdict']} {t['passed']}/{t['of']}")
@@ -602,7 +608,10 @@ def report(results_dir, builds_dir, out_dir):
             gap, gap_tests = reach_refusal(meta, r)
             if gap and gap not in unread:
                 unread.append(gap)
-            unread_tests |= set(gap_tests)
+            # Only this leg's repeats read nothing: another leg of the group, whose probe reached
+            # obash, read the test, and its failure stands (classify).
+            unread_tests |= {(i, key) for i in range(leg["offset"] + 1, leg["offset"] + leg["count"] + 1)
+                             for key in gap_tests}
             if r is None:
                 listed = False
             elif runnable is None:
@@ -935,9 +944,10 @@ def classifier_selftest():
         refused = {"platform": "ubuntu",
                    "reach": "UNKNOWN, the probe did not run: unshare: write failed /proc/self/uid_map: Operation not permitted"}
 
-        def refusal(meta, selected):
+        def refusal(meta, selected, repeats=(1,)):
+            """The refusal of one leg, as classify takes it: its reason and its own repeats' readings."""
             why, keys = reach_refusal(meta, selected)
-            return dict(unread=why, unread_tests=keys)
+            return dict(unread=why, unread_tests=[(i, key) for i in repeats for key in keys])
 
         rows.append(("a leg whose probe ran obash in the namespace passes", "PASS (2 passed in 1 of 1 repeats) run=2 ignored=0",
                      classify(r, ig, reports(passed), 1, **refusal(reached, ns))))
@@ -993,15 +1003,34 @@ def classifier_selftest():
         reached_line, reached_tests = classify(both_sel, ig, both_rep, 1, **refusal(reached, both_sel))
         rows.append(("the same leg whose probe reached obash reads the pass, per test and as a group",
                      "PASS PASS", (f"{reached_tests[zmw]['verdict']} {reached_line.split(' (')[0]}", None)))
-        # A reported failure of a covered test reads UNKNOWN as well: this leg ran it without the
-        # namespace, so neither its pass nor its failure is a reading of the tree. The row keeps
-        # the counts the reports gave, so the failure is still in front of a reader, and the group
-        # is UNKNOWN, which fails the run.
+        # A reported failure of a covered reading is no reading either: that leg ran the test
+        # without the namespace, so neither its pass nor its failure says anything, and the row
+        # counts the reading apart (UNREAD) rather than as a failure. The group line names the
+        # refusal, which fails the run.
         fail_rep = reports([(zmw[0], zmw[1], "fail"), ("pi-shell", "a::x", "pass")])
         fail_line, fail_tests = classify(both_sel, ig, fail_rep, 1, **refusal(refused, both_sel))
-        rows.append(("a failure of a covered test reads UNKNOWN, with its failure count kept in the row",
-                     "UNKNOWN 1", (f"{fail_tests[zmw]['verdict']} {fail_tests[zmw]['FAIL']}", None)))
+        rows.append(("a failure reported by the covered reading itself is UNKNOWN, counted apart",
+                     "UNKNOWN 0 1", (f"{fail_tests[zmw]['verdict']} {fail_tests[zmw]['FAIL']} {fail_tests[zmw]['UNREAD']}", None)))
         rows.append(("  and the group is UNKNOWN, never a pass", "UNKNOWN", (fail_line, None)))
+        # Two legs of one group, each with its own repeat: the first reached obash and saw the test
+        # fail, the second was refused. Verdicts combine per leg, so the failure the first leg read
+        # stands: UNKNOWN covers only the repeat that read nothing (run 52524952572's shape, with a
+        # second leg added).
+        mixed = {1: {zmw: "FAIL"}, 2: {zmw: "PASS"}}
+        mixed_line, mixed_tests = classify({zmw}, ig, mixed, 2, unread=reach_refusal(refused, {zmw})[0],
+                                           unread_tests=[(2, zmw)])
+        rows.append(("a failure a leg that reached obash read stands, though another leg was refused",
+                     "FAIL", (mixed_tests[zmw]["verdict"], None)))
+        rows.append(("  and the group reads FAIL, not the refusal", "FAIL (1 failed:", (mixed_line, None)))
+        rows.append(("  the counts show one failure read and one reading covered", "1 1",
+                     (f"{mixed_tests[zmw]['FAIL']} {mixed_tests[zmw]['UNREAD']}", None)))
+        both_refused = classify({zmw}, ig, mixed, 2, unread=reach_refusal(refused, {zmw})[0],
+                                unread_tests=[(1, zmw), (2, zmw)])
+        rows.append(("  with both legs refused there is nothing to read (the control)",
+                     "UNKNOWN", (both_refused[1][zmw]["verdict"], None)))
+        reached_pair = classify({zmw}, ig, mixed, 2, unread="", unread_tests=[])
+        rows.append(("  with neither refused the same reports read FAIL (the control)",
+                     "FAIL", (reached_pair[1][zmw]["verdict"], None)))
         rows.append(("a failure of a test the refusal does not cover still reads FAIL",
                      "FAIL", (classify(both_sel, ig,
                                        reports([(zmw[0], zmw[1], "pass"), ("pi-shell", "a::x", "fail")]), 1,
@@ -1242,6 +1271,56 @@ def refusal_selftest():
     md, _ = run({"head": (reached, "pass"), "plant": (reached, "fail")})
     rows.append(("  the same where head really passed catches it (the control)",
                  "- ubuntu user: PLANT CAUGHT by 1 test(s)", line(md, "PLANT ")))
+
+    def run_legs(legs_spec):
+        """One tree, one leg per (reach, status): each leg runs its own repeat of the same test."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            legs = []
+            for i, (reach, status) in enumerate(legs_spec, 1):
+                d = root / "results" / f"pc-results-ubuntu-head-user-{i}-a1"
+                d.mkdir(parents=True)
+                (d / "meta.env").write_text(f"platform=ubuntu\ntree=head\nwho=user\nleg={i}\noffset={i - 1}\ncount=1\n"
+                                            f"list_exit=0\nrun_exit=0\nimage=ubuntu24/1\nreach={reach}\n", encoding="utf-8")
+                (d / "list.json").write_text(listing, encoding="utf-8")
+                (d / "junit.xml").write_bytes(_junit([[(binary, name, status)]]))
+                legs.append({"platform": "ubuntu", "runner": "ubuntu-24", "tree": "head", "build": "head",
+                             "who": "user", "leg": i, "offset": i - 1, "count": 1})
+            b = root / "builds" / "pc-build-ubuntu-head-a1"
+            b.mkdir(parents=True)
+            (b / "build.env").write_text(f"exit=0\nsha={head}\nplant_tree={planted}\nimage=ubuntu24/1\n", encoding="utf-8")
+            env = {"PC_REPEAT": str(len(legs_spec)), "PC_LEGS": str(len(legs_spec)), "PC_LEGS_JSON": json.dumps(legs),
+                   "PC_BUILDS_JSON": json.dumps([{"platform": "ubuntu", "runner": "ubuntu-24", "tree": "head"}]),
+                   "PC_HEAD": head, "PC_CRATES": "pi-shell", "PC_FILTER": "all()", "PC_RETRIES": "0",
+                   "PC_TIMEOUT_MINUTES": "10", "PC_AS_ROOT": "false", "PC_FLAKY_PASSES": "false",
+                   "GITHUB_RUN_ATTEMPT": "1"}
+            saved = {k: os.environ.get(k) for k in env}
+            os.environ.update(env)
+            out = root / "report"
+            try:
+                with contextlib.redirect_stdout(io.StringIO()):
+                    report(root / "results", root / "builds", out)
+            finally:
+                for k, v in saved.items():
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
+            return (out / "summary.md").read_text(encoding="utf-8"), (out / "tests.tsv").read_text(encoding="utf-8")
+
+    # Verdicts combine per leg: a failure a leg that reached obash read is still a failure when
+    # another leg of the same group was refused. UNKNOWN is for a leg with nothing to read.
+    md, tsv = run_legs([(reached, "fail"), (refused, "pass")])
+    rows.append(("a failure read by a leg that reached obash stands, though the other leg was refused",
+                 f"ubuntu\thead\tuser\t{binary}\t{name}\tFAIL", line(tsv, name)))
+    rows.append(("  and the group line reads FAIL, not the refusal",
+                 "| ubuntu | head | user | FAIL (1 failed:", line(md, "| ubuntu | head | user |")))
+    md, tsv = run_legs([(refused, "fail"), (refused, "pass")])
+    rows.append(("  with both legs refused there is nothing to read (the control)",
+                 f"ubuntu\thead\tuser\t{binary}\t{name}\tUNKNOWN", line(tsv, name)))
+    md, tsv = run_legs([(reached, "fail"), (reached, "pass")])
+    rows.append(("  with neither refused the same reports read FAIL (the control)",
+                 f"ubuntu\thead\tuser\t{binary}\t{name}\tFAIL", line(tsv, name)))
     bad = 0
     for name_, want, got in rows:
         if got.startswith(want):
