@@ -3235,10 +3235,14 @@ describe("an eviction during a wait's watch is no acknowledgement", () => {
  * `Root`, `Parent` (spawned by `Root`) and the sender `Planner` (spawned by `Parent`), each a real session on one
  * manager. Planner's name is held on a worker, whose sink refuses Planner's failure notice and is held there until
  * `release`. Returns the sessions, the notice's job id, the owners each admission of the notice into a yield queue
- * went to, the worker, and the hold.
+ * went to, the worker, and the hold. `afterReceipt` runs once an owner's queue settled the notice's receipt, before
+ * that owner's sink returns.
  */
-async function senderChainWithRefusalHeld(options: { retentionMs?: number }) {
-	const manager = new AsyncJobManager(options);
+async function senderChainWithRefusalHeld(options: {
+	retentionMs?: number;
+	afterReceipt?: (owner: "Parent" | "Root") => Promise<void>;
+}) {
+	const manager = new AsyncJobManager(options.retentionMs !== undefined ? { retentionMs: options.retentionMs } : {});
 	cleanups.push(() => manager.dispose());
 	const worker = await startBridgeWorker();
 	const root = realSession("Root", undefined, undefined, manager);
@@ -3256,7 +3260,8 @@ async function senderChainWithRefusalHeld(options: { retentionMs?: number }) {
 		const enqueue = queue.enqueueWithReceipt.bind(queue);
 		vi.spyOn(queue, "enqueueWithReceipt").mockImplementation(async (kind, entry) => {
 			if (kind === "async-result") admissions.push(name);
-			return enqueue(kind, entry);
+			await enqueue(kind, entry);
+			if (kind === "async-result") await options.afterReceipt?.(name);
 		});
 	}
 	const entered = Promise.withResolvers<void>();
@@ -3293,9 +3298,11 @@ async function senderChainWithRefusalHeld(options: { retentionMs?: number }) {
 			queued: true,
 		},
 	);
+	// Read while the row is live: with zero retention it goes once the job fails.
+	const registration = manager.getJob(id)?.registration;
 	await manager.waitForAll();
 	await entered.promise;
-	return { manager, worker, root, parent, planner, id, admissions, release };
+	return { manager, worker, root, parent, planner, id, registration, admissions, release };
 }
 
 /** Whether each message in `session`'s transcript that carries the refused notice names job `id`. */
@@ -3421,4 +3428,122 @@ describe("a closing session refuses a message's notice it did not put in its tra
 			sender: refusedNotices(planner, id),
 		}).toEqual({ pending: false, parent: [true], sender: [] });
 	}, 30_000);
+});
+
+describe("a notice's delivery claim holds for good only once the notice is in the transcript", () => {
+	// If this regresses, a dispose that comes while the parent's injection holds the notice's claim, before the notice
+	// reached the parent's transcript (its turn waits for the extensions the startup deferred), reads the claim as
+	// consumed: the notice is not handed on, the retirement that follows takes it, and the root never gets it. With
+	// zero retention the row is gone once the job fails, and the delivery alone carries the notice: the parent's sink
+	// must refuse it as the dispose discards it, since a sink that threw would leave nothing to retry it.
+	const rows = [
+		{ steps: [], want: "Parent" },
+		{ steps: ["dispose parent"], want: "Root" },
+		{ steps: ["evict", "dispose parent"], want: "Root" },
+		{ senderFirst: true, steps: ["dispose parent"], want: "Root" },
+		{ retentionMs: 0, steps: ["dispose parent"], want: "Root" },
+		{ steps: ["retire", "dispose parent"], want: "none" },
+	] as const;
+	for (const row of rows) {
+		const retention = "retentionMs" in row ? "with zero retention, " : "";
+		const sender = "senderFirst" in row ? "the sender disposed, then " : "";
+		const steps = row.steps.length > 0 ? row.steps.join(", ") : "nothing";
+		it(`${retention}${sender}${steps} while the parent's injection holds the claim: the notice goes to ${row.want}`, async () => {
+			const chain = await senderChainWithRefusalHeld("retentionMs" in row ? { retentionMs: row.retentionMs } : {});
+			const { manager, worker, root, parent, planner, id, registration, admissions, release } = chain;
+			const loading = Promise.withResolvers<void>();
+			const load = Promise.withResolvers<void>();
+			cleanups.push(() => load.resolve());
+			parent.setDeferredExtensionLoader(async () => {
+				loading.resolve();
+				await load.promise;
+			});
+			if ("senderFirst" in row) await planner.dispose();
+			release.resolve();
+			await loading.promise;
+			const claimed = { holder: manager.resultClaimHolder(id, registration), parent: refusedNotices(parent, id) };
+			for (const step of row.steps) {
+				if (step === "dispose parent") await parent.dispose();
+				if (step === "evict") expect(manager.evictCompletedJobs()).toBe(1);
+				if (step === "retire") manager.retireRegistrations(manager.getOwnedRegistrations("Parent"), "Parent");
+			}
+			load.resolve();
+			expect(await manager.drainDeliveries({ timeoutMs: 3_500 })).toBe(true);
+			const parentLive = !row.steps.some(step => step === "dispose parent");
+			await Promise.all([root.settleAsyncWork(), ...(parentLive ? [parent.settleAsyncWork()] : [])]);
+			await Promise.all([root.waitForIdle(), parent.waitForIdle()]);
+			const log = await worker.peerNoticeSinkLog();
+			expect({
+				claimed,
+				takenOnWorker: log.deliveries.length,
+				pending: manager.isDeliveryPending(id),
+				admissions,
+				transcripts: { Parent: refusedNotices(parent, id), Root: refusedNotices(root, id) },
+			}).toEqual({
+				// The parent's injection took the claim, and its transcript does not hold the notice yet.
+				claimed: { holder: "delivered", parent: [] },
+				takenOnWorker: 0,
+				pending: false,
+				admissions: row.want === "Root" ? ["Parent", "Root"] : ["Parent"],
+				transcripts: { Parent: row.want === "Parent" ? [true] : [], Root: row.want === "Root" ? [true] : [] },
+			});
+		}, 30_000);
+	}
+
+	for (const evict of [false, true]) {
+		it(`a notice already in the parent's transcript goes to no one else when the parent disposes (evicted: ${evict})`, async () => {
+			// The control of the rows above: the parent's sink holds the attempt after the notice is in its transcript, so
+			// the dispose hands the notice on while the attempt is in flight; the attempt took it, and nobody else does.
+			const committed = Promise.withResolvers<void>();
+			const finish = Promise.withResolvers<void>();
+			cleanups.push(() => finish.resolve());
+			const { manager, worker, root, parent, id, admissions, release } = await senderChainWithRefusalHeld({
+				afterReceipt: async owner => {
+					if (owner !== "Parent") return;
+					committed.resolve();
+					await finish.promise;
+				},
+			});
+			// The notice is in the parent's transcript once the message that carries it ends there.
+			const recorded = Promise.withResolvers<void>();
+			cleanups.push(
+				parent.subscribe(event => {
+					if (event.type === "message_end" && JSON.stringify(event.message).includes(id)) recorded.resolve();
+				}),
+			);
+			release.resolve();
+			await Promise.all([committed.promise, recorded.promise]);
+			const before = refusedNotices(parent, id);
+			if (evict) expect(manager.evictCompletedJobs()).toBe(1);
+			await parent.dispose();
+			finish.resolve();
+			expect(await manager.drainDeliveries({ timeoutMs: 3_500 })).toBe(true);
+			await root.settleAsyncWork();
+			await root.waitForIdle();
+			const log = await worker.peerNoticeSinkLog();
+			// No other route takes the result again: the parent's attempt holds its claim.
+			const claimAgain = (instanceId: string): boolean => {
+				const claim = manager.claimResult(
+					{ id, registration: undefined },
+					{ route: "snapshot", instanceId, holdsEntry: undefined },
+				);
+				return claim.won;
+			};
+			expect({
+				before,
+				takenOnWorker: log.deliveries.length,
+				pending: manager.isDeliveryPending(id),
+				admissions,
+				root: refusedNotices(root, id),
+				claimedAgain: evict ? [] : [claimAgain(root.instanceId), claimAgain(parent.instanceId)],
+			}).toEqual({
+				before: [true],
+				takenOnWorker: 0,
+				pending: false,
+				admissions: ["Parent"],
+				root: [],
+				claimedAgain: evict ? [] : [false, false],
+			});
+		}, 30_000);
+	}
 });
