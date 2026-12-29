@@ -976,6 +976,58 @@ fn a_tracked_programs_descriptors_leave_its_tracking_socket() {
 	assert!(failed.is_empty(), "{failed:#?}");
 }
 
+/// Failure mode: Oh My Pi has no free descriptor when a tracked program's
+/// listener arrives, and closes the listener: every call of the program's that
+/// changes a file fails with `ENOSYS`. The program waits at its first such call
+/// instead, until a descriptor is free. Alone, as the limit is the process's.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_tracked_program_waits_while_the_host_has_no_free_descriptor() {
+	if !alone("a_tracked_program_waits_while_the_host_has_no_free_descriptor") {
+		return;
+	}
+	if !super::seccomp::supported() {
+		say_skip("seccomp tracking is unavailable here");
+		return;
+	}
+	let dir = TrackedDir::new(&[]);
+	let (setup, channel) = super::seccomp::ChildSetup::new(3).unwrap();
+	let mut command = std::process::Command::new("/bin/sh");
+	command
+		.args(["-c", "echo new > made"])
+		.current_dir(&dir.root);
+	let install = move || {
+		// SAFETY: runs in the forked child, last before its exec.
+		unsafe { setup.install_in_child() };
+		Ok(())
+	};
+	// SAFETY: the hook makes system calls alone.
+	unsafe { command.pre_exec(install) };
+	// The listener is on the socket once the program runs.
+	let mut child = command.spawn().unwrap();
+	drop(command);
+	let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+	// SAFETY: `limit` is writable.
+	assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &raw mut limit) }, 0);
+	// Every number below the lowest free one is taken.
+	let null = || std::fs::File::open("/dev/null").map(|file| file.as_raw_fd());
+	let lowest = null().unwrap() as libc::rlim_t;
+	let full = libc::rlimit { rlim_cur: lowest, ..limit };
+	// SAFETY: `full` is readable.
+	assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &raw const full) }, 0);
+	let refused = null().map_err(|e| e.raw_os_error());
+	channel.start_supervisor(dir.collector.clone()).unwrap();
+	// The supervisor finds the listener meanwhile.
+	thread::sleep(Duration::from_millis(300));
+	let ended = child.try_wait().unwrap();
+	// SAFETY: `limit` is readable.
+	assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &raw const limit) }, 0);
+	assert_eq!(refused, Err(Some(libc::EMFILE)), "no descriptor is free");
+	assert_eq!(ended, None, "the program waits");
+	assert!(child.wait().unwrap().success());
+	assert_eq!(dir.reported(), ["made: - -> new"]);
+}
+
 /// Failure mode: a child the shell starts has another command's output pipe
 /// until its exec is over, which beside busy CPUs takes over a second at a
 /// low priority: a cancelled command waits as long for the end of its own
@@ -4935,6 +4987,8 @@ mod refused_calls {
 		Is(usize, u32),
 		/// The argument's low 32 bits have none of these.
 		Lacks(usize, u32),
+		/// The argument's low 32 bits have one of these.
+		Has(usize, u32),
 		/// The argument lies in the range.
 		In(usize, Range<u64>),
 		/// The argument lies outside the range.
@@ -4952,6 +5006,7 @@ mod refused_calls {
 				Self::Lacks(n, bits) => {
 					vec![(LOAD, arg(*n), Next, Next), (JSET, *bits, Miss, Holds)]
 				},
+				Self::Has(n, bits) => vec![(LOAD, arg(*n), Next, Next), (JSET, *bits, Holds, Miss)],
 				Self::In(n, range) => within(*n, range, Miss, Holds),
 				Self::Out(n, range) => within(*n, range, Holds, Miss),
 			};
@@ -5780,6 +5835,49 @@ mod refused_calls {
 			);
 			assert_eq!(dir.reported(), ["made: - -> new"], "{start:?}");
 		}
+	}
+
+	/// Failure mode: the thread that serves a tracked program's listener cannot
+	/// start (no more threads, or no memory for one), and the program ends with
+	/// status 126 before it runs. It runs untracked instead. The spawning
+	/// thread is refused new threads once it has the launcher of its spawns.
+	#[test]
+	fn a_tracked_program_runs_untracked_where_its_supervisor_cannot_start() {
+		if !alone("a_tracked_program_runs_untracked_where_its_supervisor_cannot_start") {
+			return;
+		}
+		if !super::super::seccomp::supported() {
+			super::say_skip("seccomp tracking is unavailable here");
+			return;
+		}
+		let a = super::sh("echo new > made");
+		let env = super::EnvView::default();
+		let s = super::spawner(super::Sessions::Detach, Duration::from_millis(100));
+		let start = || {
+			let dir = super::TrackedDir::new(&[]);
+			let mut sp = super::spec(&a, &env, super::NEW);
+			sp.cwd = bstr::ByteSlice::as_bstr(dir.root.as_os_str().as_encoded_bytes());
+			let run = super::TrackedStart::Plain.run(&s, sp, &dir, 9);
+			(run.map_err(|e| e.raw_os_error()), dir.reported())
+		};
+		let done = under(
+			false,
+			|_| Filter::default(),
+			|| {
+				let tracked = start();
+				let threads = [Cond::Has(0, libc::CLONE_THREAD as u32)];
+				Filter::default()
+					.refuse(libc::SYS_clone3, &[], libc::ENOSYS)
+					.refuse(libc::SYS_clone, &threads, libc::EAGAIN)
+					.install()
+					.unwrap();
+				let refused = thread::Builder::new().spawn(|| ()).is_err();
+				(tracked, refused, start())
+			},
+		);
+		let ran = Ok(super::ExitStatus::Exited(0));
+		let made = vec!["made: - -> new".to_owned()];
+		assert_eq!(done.result, ((ran, made), true, (ran, Vec::new())));
 	}
 
 	/// Failure mode: a spawn that joins a group fails after its program

@@ -1196,28 +1196,23 @@ fn try_start(
 	// A setuid program would refuse (or escape) the filter: untracked. A
 	// failed setup only loses the tracking, never the spawn.
 	#[cfg(target_os = "linux")]
-	let (seccomp, channel) = if changes.is_some()
-		&& seccomp::supported()
-		&& !seccomp::is_setuid_or_setgid(Path::new(OsStr::from_bytes(path)))
-	{
-		// Above every fd the child sets: setting one would close the socket.
-		let floor = floor(&fds).max(redirs.as_ref().map_or(0, floor_of_redirs));
-		match seccomp::ChildSetup::new(floor) {
-			Ok((setup, channel)) => (Some(setup), Some(channel)),
-			Err(_) => (None, None),
-		}
-	} else {
-		(None, None)
-	};
+	let seccomp = changes
+		.as_ref()
+		.filter(|_| {
+			seccomp::supported() && !seccomp::is_setuid_or_setgid(Path::new(OsStr::from_bytes(path)))
+		})
+		.and_then(|changes| {
+			let (SpawnChanges::Child(collector) | SpawnChanges::Shared(collector)) = changes;
+			// Above every fd the child sets: setting one would close the socket.
+			let floor = floor(&fds).max(redirs.as_ref().map_or(0, floor_of_redirs));
+			let (setup, channel) = seccomp::ChildSetup::new(floor).ok()?;
+			channel.start_supervisor(collector.clone()).ok()?;
+			Some(setup)
+		});
 	#[cfg(not(target_os = "linux"))]
 	let seccomp: Option<Seccomp> = None;
 	#[cfg(not(target_os = "linux"))]
 	drop(changes);
-	#[cfg(target_os = "linux")]
-	if let (Some(channel), Some(changes)) = (channel, &changes) {
-		let (SpawnChanges::Child(collector) | SpawnChanges::Shared(collector)) = changes;
-		channel.start_supervisor(collector.clone());
-	}
 	#[cfg(target_os = "linux")]
 	let measuring = report.is_some();
 	let direct = |fds: &[(i32, Source)]| match &redirs {

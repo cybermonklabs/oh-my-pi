@@ -23,8 +23,10 @@
 //! notifies of none of these calls ([`TRACED`]), so the child never waits
 //! for the supervisor while the host waits for the child.
 //!
-//! A host that has no free descriptor when the listener arrives loses it, and
-//! the program's calls that change files fail with `ENOSYS`.
+//! A listener that is closed has the program's calls that change files fail
+//! with `ENOSYS`. So one that arrives while the host has no free descriptor
+//! stays on the socket until there is one, and the program waits at its first
+//! such call.
 //!
 //! **Supervision.** For each notification the thread reads the call's paths
 //! from the caller's memory (`process_vm_readv`), resolves relative ones
@@ -60,6 +62,7 @@ use std::{
 	ptr,
 	sync::LazyLock,
 	thread,
+	time::Duration,
 };
 
 use omp_vfs::ChangeCollector;
@@ -807,11 +810,14 @@ impl ParentChannel {
 	/// the parent's [`ChildSetup`] closed) and every listener has hung up.
 	/// Never blocks: a child may still be on its way to its exec (an open of
 	/// a FIFO).
-	pub(super) fn start_supervisor(self, collector: ChangeCollector) {
+	///
+	/// # Errors
+	///
+	/// When the thread cannot start. The socket is closed then, so no child may
+	/// install the filter: it could not pass its listener on.
+	pub(super) fn start_supervisor(self, collector: ChangeCollector) -> io::Result<()> {
 		let sock = self.sock;
-		// Without the thread the socket closes, and with it any listener in
-		// flight: the calls the filter traps then fail with `ENOSYS`.
-		let _ = crate::sys::thread::spawn_helper(
+		crate::sys::thread::spawn_helper(
 			thread::Builder::new()
 				.name("omp-seccomp".to_owned())
 				.stack_size(128 << 10),
@@ -819,7 +825,8 @@ impl ParentChannel {
 				let recorder = Recorder { collector, buf: [0; PATH_BYTES] };
 				supervisor_loop(sock, Vec::with_capacity(1), recorder);
 			},
-		);
+		)?;
+		Ok(())
 	}
 }
 
@@ -885,8 +892,10 @@ fn send_fd(sock: RawFd, fd: RawFd) -> bool {
 enum Received {
 	/// A child's listener.
 	Listener(OwnedFd),
-	/// No descriptor, with the message's byte: the parent's descriptor
-	/// table was full, or the child sent a byte alone.
+	/// A child's listener, still on the socket: this process has no free
+	/// descriptor.
+	Full,
+	/// No descriptor, with the message's byte: the child sent a byte alone.
 	#[cfg_attr(
 		not(any(test, feature = "test-support")),
 		expect(dead_code, reason = "only timed_waits reads the byte")
@@ -896,7 +905,11 @@ enum Received {
 	End,
 }
 
-/// Receives one message from `sock`, close-on-exec.
+/// Receives one message from `sock`, its descriptor close-on-exec.
+///
+/// The message is looked at first (`MSG_PEEK`), which gives a descriptor of
+/// its own, and then taken without one: taking it with no descriptor free
+/// would close the listener.
 fn recv_fd(sock: RawFd) -> Received {
 	let mut byte = [0u8];
 	let mut iov = libc::iovec { iov_base: byte.as_mut_ptr().cast(), iov_len: byte.len() };
@@ -905,7 +918,8 @@ fn recv_fd(sock: RawFd) -> Received {
 	let received = loop {
 		// SAFETY: `msg` describes `iov` and `control`, live and writable for
 		// the call.
-		let received = unsafe { libc::recvmsg(sock, &raw mut msg, libc::MSG_CMSG_CLOEXEC) };
+		let received =
+			unsafe { libc::recvmsg(sock, &raw mut msg, libc::MSG_PEEK | libc::MSG_CMSG_CLOEXEC) };
 		if received >= 0 || errno() != libc::EINTR {
 			break received;
 		}
@@ -913,23 +927,44 @@ fn recv_fd(sock: RawFd) -> Received {
 	if received <= 0 {
 		return Received::End;
 	}
+	let listener = listener_of(&msg);
+	if listener.is_none() && msg.msg_flags & libc::MSG_CTRUNC != 0 {
+		return Received::Full;
+	}
+	loop {
+		// SAFETY: `byte` is one writable byte, live for the call.
+		let taken = unsafe { libc::recv(sock, byte.as_mut_ptr().cast(), byte.len(), 0) };
+		if taken >= 0 || errno() != libc::EINTR {
+			break;
+		}
+	}
+	listener.map_or(Received::Nothing(byte[0]), Received::Listener)
+}
+
+/// The descriptor a received message gave this process.
+fn listener_of(msg: &libc::msghdr) -> Option<OwnedFd> {
 	// SAFETY: `msg` holds the control length the kernel wrote, which
 	// CMSG_FIRSTHDR checks covers a header.
-	let cmsg = unsafe { libc::CMSG_FIRSTHDR(&raw const msg) };
+	let cmsg = unsafe { libc::CMSG_FIRSTHDR(msg) };
 	if cmsg.is_null() {
-		return Received::Nothing(byte[0]);
+		return None;
 	}
-	// SAFETY: a non-null header lies at the start of `control`, aligned.
+	// SAFETY: a non-null header lies at the start of the message's control
+	// buffer, aligned.
 	let header = unsafe { cmsg.read() };
 	if header.cmsg_level != libc::SOL_SOCKET || header.cmsg_type != libc::SCM_RIGHTS {
-		return Received::Nothing(byte[0]);
+		return None;
 	}
 	// SAFETY: the kernel writes a rights header only with a descriptor
 	// after it, installed in our table.
 	let fd = unsafe { libc::CMSG_DATA(cmsg).cast::<RawFd>().read_unaligned() };
 	// SAFETY: the received descriptor is new and ours.
-	Received::Listener(unsafe { OwnedFd::from_raw_fd(fd) })
+	Some(unsafe { OwnedFd::from_raw_fd(fd) })
 }
+
+/// How long the supervisor waits for a free descriptor before it looks at a
+/// listener again.
+const FULL_WAIT: Duration = Duration::from_millis(10);
 
 /// What a supervisor does with each call its listeners report, before the
 /// call proceeds, and with each listener that arrives.
@@ -993,6 +1028,7 @@ fn supervisor_loop(sock: OwnedFd, listeners: Vec<OwnedFd>, mut handler: impl Han
 					handler.arrived(&listener);
 					listeners.push(listener);
 				},
+				Received::Full => thread::sleep(FULL_WAIT),
 				Received::Nothing(_) => {},
 				Received::End => sock = None,
 			}
@@ -1369,13 +1405,16 @@ pub mod timed_waits {
 				},
 				(Mode::Kill, Received::Nothing(b'K')) => Ok(Observer { counted: None }),
 				(_, Received::End) => Err(io::Error::other("no observer was installed in the child")),
-				(Mode::Notify, Received::Nothing(_)) => Err(io::Error::other(
-					"the child's listener did not arrive (the parent's descriptor table may be full)",
+				(Mode::Notify, Received::Full) => Err(io::Error::other(
+					"the child's listener did not arrive (the parent's descriptor table is full)",
 				)),
+				(Mode::Notify, Received::Nothing(byte)) => {
+					Err(io::Error::other(format!("the child sent the byte {byte:#04x}, not a listener")))
+				},
 				(Mode::Kill, Received::Nothing(byte)) => {
 					Err(io::Error::other(format!("the child sent the byte {byte:#04x}, not b'K'")))
 				},
-				(Mode::Kill, Received::Listener(_)) => {
+				(Mode::Kill, Received::Listener(_) | Received::Full) => {
 					Err(io::Error::other("a listener arrived from a child in mode K"))
 				},
 			}
@@ -1617,7 +1656,7 @@ mod tests {
 			// The hook goes with the command, and our end of the child's
 			// socket with it.
 			drop(command);
-			channel.start_supervisor(self.collector.clone());
+			channel.start_supervisor(self.collector.clone()).unwrap();
 			child.wait().unwrap()
 		}
 
