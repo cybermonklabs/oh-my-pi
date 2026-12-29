@@ -346,7 +346,8 @@
      "cwd": "packages/coding-agent",
      "expect": {
       "fail": [
-       "shows each running session's own start"
+       "shows each running session's own start",
+       "shows main's next run when the run before it ended"
       ]
      },
      "tmp": 1,
