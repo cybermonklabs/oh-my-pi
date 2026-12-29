@@ -523,6 +523,30 @@ export interface PickTargetOptions {
 	/** Relay /json endpoint (e.g. http://127.0.0.1:9224); enables metadata-first target selection. */
 	relayJson?: string;
 	signal?: AbortSignal;
+	/**
+	 * Called with what the attach waits for and the pages it has found while it waits for the target it
+	 * was asked for, and with null once it stops waiting. The browser tool names it when its own timeout
+	 * ends the open first, so a caller whose timeout is shorter than the attach deadline still learns the
+	 * target and the pages that were there.
+	 */
+	onWaiting?: (note: string | null) => void;
+	/**
+	 * Called once the attach has taken its page, with what the caller should report about the choice: when
+	 * several readable tabs match the target equally, the attach takes the first one listed and names them all.
+	 */
+	onNote?: (note: string) => void;
+	/**
+	 * The open's deadline, as a `Date.now()` time. Without a target, each step's own budget (the first-tab
+	 * wait, each attach, frame wait, title read and visibility read) is cut to the time left before it. An
+	 * attach for a target keeps its own 10 s deadline.
+	 */
+	deadline?: number;
+	/**
+	 * Called as the attach starts each step, with the step and the target it attaches for (or that it has
+	 * none), and with null once it has taken its page. The browser tool names it when its own timeout ends
+	 * the open first.
+	 */
+	onStep?: (step: string | null) => void;
 }
 
 const PAGE_ATTACH_TIMEOUT_MS = 10_000;
@@ -533,6 +557,8 @@ const RELAY_VISIBILITY_TIMEOUT_MS = 1_000;
 // A tab opened outside omp reaches the relay's /json, and gets its URL, a few ms after Chrome reports it created.
 const RELAY_MATCH_SETTLE_MS = 2_000;
 const RELAY_MATCH_POLL_MS = 100;
+// A tab that has not committed its first document yet carries no URL and no title.
+const TARGET_MATCH_POLL_MS = 100;
 
 async function abortable<T>(signal: AbortSignal | undefined, operation: () => Promise<T>): Promise<T> {
 	try {
@@ -581,7 +607,7 @@ export async function attachPageWithTimeout(
  * Puppeteer throws "Requesting main frame too early!" when a Page's
  * frameTree has not arrived yet — common right after adopting a relay tab
  * whose CDP session was synthesized. Poll until mainFrame serves or the
- * deadline passes.
+ * deadline passes; no pause between two polls outlasts the time left.
  */
 export async function waitForMainFrame(
 	page: Page,
@@ -599,7 +625,7 @@ export async function waitForMainFrame(
 		}
 		if (Date.now() >= deadline) return false;
 		try {
-			await untilAborted(signal, () => Bun.sleep(FRAME_READY_POLL_MS));
+			await untilAborted(signal, () => Bun.sleep(Math.max(1, Math.min(FRAME_READY_POLL_MS, deadline - Date.now()))));
 		} catch (error) {
 			throwIfAborted(signal);
 			throw error;
@@ -695,7 +721,7 @@ function selectRelayEntry(entries: RelayJsonEntry[], options: PickTargetOptions)
 		if (live.length > 0) return live[0]!;
 		if (hits.length > 0) {
 			throw new ToolError(
-				`The tab matching ${JSON.stringify(options.matcher)} was discarded by Chrome. Click it to reload, then retry.`,
+				`The tab matching ${JSON.stringify(options.matcher)} was discarded by Chrome. Click it to reload, then retry. Discarded tabs:\n${describePages(hits.map(relaySummary))}`,
 			);
 		}
 		const summary = entries.map(e => `- ${e.id}  ${e.title || "(untitled)"}  ${e.url}`).join("\n");
@@ -710,8 +736,67 @@ function selectRelayEntry(entries: RelayJsonEntry[], options: PickTargetOptions)
 /** Select relay pages from /json metadata before probing pages; enumerate targets when metadata offers no selection. */
 export async function pickElectronTarget(browser: Browser, options: PickTargetOptions = {}): Promise<Page> {
 	throwIfAborted(options.signal);
+	// A browser that closes its DevTools connection cannot deliver any tab for this attach. Its closing
+	// aborts every wait and read below at once, and the attach reports the closed connection, not a tab
+	// that is not ready or a target that never came. A connection already closed when the attach starts
+	// raises no event, so it is reported here. A fake or older client without the event or the connection
+	// state is taken as connected.
+	if (connectionClosed(browser)) throw lostConnection(options, []);
+	const closed = new AbortController();
+	const onDisconnected = () => closed.abort();
+	const watched = typeof browser.once === "function" ? browser : undefined;
+	watched?.once("disconnected", onDisconnected);
+	const progress: AttachProgress = { found: [] };
+	const signal = options.signal ? AbortSignal.any([options.signal, closed.signal]) : closed.signal;
+	try {
+		const page = await pickTarget(browser, { ...options, signal }, progress);
+		options.onStep?.(null);
+		if (progress.note) options.onNote?.(progress.note);
+		return page;
+	} catch (error) {
+		if (options.signal?.aborted) throw error;
+		if (closed.signal.aborted || connectionClosed(browser)) throw lostConnection(options, progress.found);
+		throw error;
+	} finally {
+		if (watched && typeof watched.off === "function") watched.off("disconnected", onDisconnected);
+	}
+}
+
+/** Whether the browser reports its DevTools connection closed. A client without the state counts as connected. */
+function connectionClosed(browser: Browser): boolean {
+	return browser.connected === false;
+}
+
+/** What the attach has learned so far: for the report it makes when the browser goes away, and for its result. */
+interface AttachProgress {
+	found: ReadonlyArray<PageSummary>;
+	/** What the caller should report about the page the attach took (several tabs matched it equally). */
+	note?: string;
+}
+
+/** A tab as a report names it. `why` says why omp could not use what it read of the tab. */
+type PageSummary = { id: string; url: string; title: string; why?: string };
+
+function targetIdOf(target: Target): string {
+	return (target as Target & { _targetId?: string })._targetId ?? "";
+}
+
+function readUrl(page: Page): string | undefined {
+	try {
+		return page.url();
+	} catch {
+		return undefined;
+	}
+}
+
+async function pickTarget(browser: Browser, options: PickTargetOptions, progress: AttachProgress): Promise<Page> {
 	if (options.relayJson) {
-		let entries = await fetchRelayEntries(options.relayJson, options.signal);
+		reportStep(options, "reading the relay's list of tabs");
+		let entries = await fetchRelayEntries(
+			options.relayJson,
+			options.signal,
+			Math.max(1, timeLeft(RELAY_JSON_TIMEOUT_MS, openDeadline(options))),
+		);
 		const matcher = options.matcher;
 		const settleDeadline = Date.now() + RELAY_MATCH_SETTLE_MS;
 		// Without page metadata, target enumeration below decides at once, as before.
@@ -737,140 +822,439 @@ export async function pickElectronTarget(browser: Browser, options: PickTargetOp
 			if (options.preferVisible && !options.matcher) {
 				const active = pageEntries.filter(e => e.active === "true" && isAdoptableRelayEntry(e));
 				if (active.length > 1) {
+					// The active tabs share one attach deadline, cut to the open's: each attach, frame wait and
+					// visibility read ends by it, and no tab read at or after it is taken. The tabs are known from
+					// /json, so a closed connection names them.
+					const activeDeadline = earliest(Date.now() + PAGE_ATTACH_TIMEOUT_MS, openDeadline(options));
+					progress.found = active.map(relaySummary);
+					reportStep(options, `attaching to the active tabs the relay listed:\n${describePages(progress.found)}`);
+					const tooLate = () =>
+						new ToolError(
+							`No active tab was read within the ${PAGE_ATTACH_TIMEOUT_MS / 1000}s attach deadline, so omp took none; retry the open. Active tabs:\n${describePages(active.map(relaySummary))}`,
+						);
 					let firstPage: Page | null = null;
-					let unreadableActive = false;
+					const unreadableActive: PageSummary[] = [];
 					for (const entry of active) {
-						const target = targets.find(t => (t as Target & { _targetId?: string })._targetId === entry.id);
+						if (Date.now() >= activeDeadline) throw tooLate();
+						const target = targets.find(t => targetIdOf(t) === entry.id);
 						if (!target) {
-							unreadableActive = true;
+							unreadableActive.push({ ...relaySummary(entry), why: "the browser does not show it" });
 							continue;
 						}
-						const page = await attachPageWithTimeout(target, PAGE_ATTACH_TIMEOUT_MS, options.signal);
-						if (!page || !(await waitForMainFrame(page, FRAME_READY_TIMEOUT_MS, options.signal))) {
-							unreadableActive = true;
+						const page = await attachPageWithTimeout(
+							target,
+							timeLeft(PAGE_ATTACH_TIMEOUT_MS, activeDeadline),
+							options.signal,
+						);
+						if (
+							!page ||
+							!(await waitForMainFrame(page, timeLeft(FRAME_READY_TIMEOUT_MS, activeDeadline), options.signal))
+						) {
+							const why = page ? "its frame was not ready" : "omp could not attach to it";
+							unreadableActive.push({ ...relaySummary(entry), why });
 							continue;
 						}
+						if (Date.now() >= activeDeadline) throw tooLate();
 						firstPage ??= page;
 						const visible = await abortable(options.signal, () =>
 							Promise.race([
 								page.evaluate(() => document.visibilityState === "visible").catch(() => false),
-								Bun.sleep(RELAY_VISIBILITY_TIMEOUT_MS).then(() => false),
+								Bun.sleep(Math.max(1, timeLeft(RELAY_VISIBILITY_TIMEOUT_MS, activeDeadline))).then(() => false),
 							]),
 						);
+						if (Date.now() >= activeDeadline) throw tooLate();
 						if (visible) return page;
 					}
-					if (unreadableActive) throw new ToolError("An active tab is not ready; retry after it loads");
+					if (unreadableActive.length > 0) {
+						throw new ToolError(
+							`An active tab is not ready; retry after it loads. Active tabs omp could not read:\n${describePages(unreadableActive)}`,
+						);
+					}
 					if (firstPage) return firstPage;
 				}
 			}
 			if (selected) {
-				const isSelected = (t: Target) => (t as Target & { _targetId?: string })._targetId === selected.id;
-				const attachDeadline = Date.now() + PAGE_ATTACH_TIMEOUT_MS;
+				const isSelected = (t: Target) => targetIdOf(t) === selected.id;
+				// The selected tab gets the attach deadline an enumerated tab gets, cut to the open's without a
+				// target: every wait and read below ends by it, and a tab read only after it is not taken. The tab
+				// is known from /json, so a closed connection names it.
+				const attachDeadline = earliest(Date.now() + PAGE_ATTACH_TIMEOUT_MS, openDeadline(options));
+				progress.found = [relaySummary(selected)];
+				reportStep(options, `attaching to the tab the relay listed:\n${describePages(progress.found)}`);
+				const named = selectedTab(options, selected);
 				let target = targets.find(isSelected);
 				if (!target) {
 					// Puppeteer learns of a tab from the relay's targetCreated event, which can trail /json.
 					try {
 						target = await abortable(options.signal, () =>
-							browser.waitForTarget(isSelected, { timeout: PAGE_ATTACH_TIMEOUT_MS, signal: options.signal }),
+							browser.waitForTarget(isSelected, {
+								timeout: Math.max(1, timeLeft(PAGE_ATTACH_TIMEOUT_MS, attachDeadline)),
+								signal: options.signal,
+							}),
 						);
 					} catch (error) {
 						throwIfAborted(options.signal);
 						if (isPuppeteerTimeout(error)) {
 							throw new ToolError(
-								"Selected tab did not become available before omp could attach; retry, or reopen it if it closed",
+								`Selected tab did not become available before omp could attach; retry, or reopen it if it closed.${named}`,
 							);
 						}
 						throw error;
 					}
 				}
-				const page = await attachPageWithTimeout(target, attachDeadline - Date.now(), options.signal);
-				if (!page || !(await waitForMainFrame(page, FRAME_READY_TIMEOUT_MS, options.signal)))
-					throw new ToolError("Selected tab is not ready; retry after it loads");
+				const page = await attachPageWithTimeout(
+					target,
+					timeLeft(PAGE_ATTACH_TIMEOUT_MS, attachDeadline),
+					options.signal,
+				);
+				if (
+					!page ||
+					!(await waitForMainFrame(page, timeLeft(FRAME_READY_TIMEOUT_MS, attachDeadline), options.signal))
+				) {
+					throw new ToolError(`Selected tab is not ready; retry after it loads.${named}`);
+				}
+				if (Date.now() >= attachDeadline) throw readTooLate(options, [relaySummary(selected)]);
+				if (options.matcher && selected.id !== options.matcher) {
+					const matcher = options.matcher;
+					const shown = await relayTabStillMatches(page, selected, matcher, options.signal, attachDeadline);
+					if (Date.now() >= attachDeadline) throw readTooLate(options, [shown]);
+					const tied = pageEntries.filter(e => e.discarded !== "true" && relayEntryMatches(e, matcher));
+					const others = tied.filter(e => e.id !== selected.id).map(relaySummary);
+					if (others.length > 0) progress.note = tieNote(matcher, [shown, ...others]);
+				}
 				return page;
 			}
 		}
 	}
 
-	let targets = browser.targets();
-	if (!targets.some(target => String(target.type()) === "page")) {
-		const pages = await abortable(options.signal, () => browser.pages());
-		if (pages.length > 0) return pickPageFromList(pages, options);
+	// Without a target, the open's deadline cuts this one, and each step below.
+	const attachDeadline = earliest(Date.now() + PAGE_ATTACH_TIMEOUT_MS, openDeadline(options));
+	// Chromium opens the first tab of a browser that has none while this attach runs, and a tab carries no
+	// URL and no title of its own until its first document commits. An attach that names the target it
+	// wants therefore waits for that target inside the deadline, rather than refusing the tab it finds
+	// first. A browser whose pages have all committed answers at once, so a wrong name still fails fast.
+	const awaitsFirstTab = !browser.targets().some(target => String(target.type()) === "page");
+	const wait: MatchWait | undefined = options.matcher
+		? { browser, awaitsFirstTab, deadline: attachDeadline, progress }
+		: undefined;
+	if (awaitsFirstTab) {
+		const pages = await listPages(browser, options, attachDeadline);
+		if (pages.length > 0) return await pickPageFromList(pages, options, wait);
 		// CDP discovery can start answering before Chromium or Electron has
 		// created its first window. Wait for the page, never create a tab in a
 		// borrowed browser or mistake endpoint readiness for page readiness.
+		reportStep(options, "waiting for the browser's first tab");
 		try {
 			await abortable(options.signal, () =>
 				browser.waitForTarget(target => String(target.type()) === "page", {
-					timeout: PAGE_ATTACH_TIMEOUT_MS,
+					timeout: Math.max(1, timeLeft(PAGE_ATTACH_TIMEOUT_MS, attachDeadline)),
 					signal: options.signal,
 				}),
 			);
 		} catch (error) {
 			throwIfAborted(options.signal);
 			if (isPuppeteerTimeout(error)) {
-				throw new ToolError("No page targets available on the attached browser");
+				throw noPageTargets(
+					options,
+					`no page appeared within the ${PAGE_ATTACH_TIMEOUT_MS / 1000}s attach deadline`,
+				);
 			}
 			throw error;
 		}
-		targets = browser.targets();
 	}
-	let hasUnreadablePage = false;
-	const discoveredPages = await Promise.all(
-		targets.map(async target => {
-			if (String(target.type()) !== "page") return null;
-			const page = await attachPageWithTimeout(target, PAGE_ATTACH_TIMEOUT_MS, options.signal);
-			if (!page || !(await waitForMainFrame(page, FRAME_READY_TIMEOUT_MS, options.signal))) {
-				hasUnreadablePage = true;
-				return null;
-			}
-			return page;
-		}),
-	);
-	const usablePages = discoveredPages.filter((page): page is Page => page !== null);
-	if (hasUnreadablePage && (options.preferVisible || options.matcher)) {
+	// An attach that names its target reads every page inside its deadline, the first look included; one
+	// without a target reads each by its own budget, cut to the open's deadline.
+	const { usablePages, unreadable } = await discoverPages(browser, options, wait?.deadline ?? openDeadline(options));
+	if (unreadable.length > 0 && (options.preferVisible || options.matcher) && !hasTargetId(usablePages, options)) {
 		if (options.preferVisible && !options.matcher) {
-			const visible = await firstVisiblePage(usablePages, options.signal);
+			const visible = await firstVisiblePage(usablePages, options);
 			if (visible) return visible;
 		}
-		throw new ToolError("A browser tab is not ready; retry after it loads to avoid selecting a different tab");
+		throw tabNotReady(options, unreadable);
 	}
-	if (usablePages.length > 0) return pickPageFromList(usablePages, options);
+	if (usablePages.length > 0) return await pickPageFromList(usablePages, options, wait);
 
-	const fallbackPages = await abortable(options.signal, () => browser.pages());
+	const fallbackPages = await listPages(browser, options, attachDeadline);
 	if (!fallbackPages.length) {
-		throw new ToolError("No page targets available on the attached browser");
+		throw noPageTargets(options, "it listed no page omp could read", unreadable);
 	}
-	return pickPageFromList(fallbackPages, options);
+	return await pickPageFromList(fallbackPages, options, wait);
 }
 
-async function enrichPages(
-	pages: Page[],
-	signal?: AbortSignal,
-): Promise<Array<{ page: Page; id: string; url: string; title: string }>> {
+/**
+ * The browser offered no page the attach could take. The refusal names the target the open asked for and
+ * each tab the browser listed that omp could not read; with no such tab, it says the browser listed none.
+ */
+function noPageTargets(
+	options: PickTargetOptions,
+	why: string,
+	unreadable: ReadonlyArray<PageSummary> = [],
+): ToolError {
+	const target = options.matcher ? ` for ${JSON.stringify(options.matcher)}` : "";
+	const tabs =
+		unreadable.length > 0 ? ` Tabs omp could not read:\n${describePages(unreadable)}` : " It listed no tab to name.";
+	return new ToolError(`No page targets available on the attached browser${target}: ${why}; retry the open.${tabs}`);
+}
+
+/**
+ * The browser's pages, listed by the attach deadline. A browser that has not listed them by then is
+ * reported, rather than holding the attach past its deadline.
+ */
+async function listPages(browser: Browser, options: PickTargetOptions, deadline: number): Promise<Page[]> {
+	reportStep(options, "listing the browser's pages");
+	const pages = await abortable(options.signal, () =>
+		settleWithin<Page[] | null>(
+			Promise.resolve().then(() => browser.pages()),
+			timeLeft(PAGE_ATTACH_TIMEOUT_MS, deadline),
+			null,
+		),
+	);
+	if (pages) return pages;
+	const miss = options.matcher
+		? `No page target matched ${JSON.stringify(options.matcher)} within ${PAGE_ATTACH_TIMEOUT_MS / 1000}s`
+		: `No page target was listed within ${PAGE_ATTACH_TIMEOUT_MS / 1000}s`;
+	throw new ToolError(`${miss}: the attached browser did not list its pages by the attach deadline; retry the open.`);
+}
+
+/**
+ * Whether the target id the open names is among `pages`. A tab id names one tab, so a tab omp could not
+ * read cannot be the one asked for, and it does not stop the attach.
+ */
+function hasTargetId(pages: ReadonlyArray<Page>, options: PickTargetOptions): boolean {
+	return options.matcher !== undefined && pages.some(page => targetIdOf(page.target()) === options.matcher);
+}
+
+/** The time a read may take: its own budget, cut to what is left before the deadline when there is one. */
+function timeLeft(budgetMs: number, deadline: number | undefined): number {
+	return deadline === undefined ? budgetMs : Math.min(budgetMs, Math.max(0, deadline - Date.now()));
+}
+
+/** The earlier of a deadline and one that may be absent. */
+function earliest(deadline: number, other: number | undefined): number {
+	return other === undefined ? deadline : Math.min(deadline, other);
+}
+
+/** The open's deadline, which bounds each step of an attach without a target; an attach for a target keeps its own. */
+function openDeadline(options: PickTargetOptions): number | undefined {
+	return options.matcher ? undefined : options.deadline;
+}
+
+/** Tell the caller the step the attach starts, and the target it attaches for or that it has none. */
+function reportStep(options: PickTargetOptions, step: string): void {
+	const target = options.matcher ? `for app.target ${JSON.stringify(options.matcher)}` : "without app.target";
+	options.onStep?.(`${target}, ${step}`);
+}
+
+/**
+ * Attach to every page target the browser lists now; a page target that will not be read is reported
+ * with its id and URL. With a deadline, each attach and frame wait ends by it.
+ */
+async function discoverPages(
+	browser: Browser,
+	options: PickTargetOptions,
+	deadline?: number,
+): Promise<{ usablePages: Page[]; unreadable: PageSummary[] }> {
+	const targets = browser.targets();
+	const listed = targets.filter(target => String(target.type()) === "page").map(summarizeTarget);
+	reportStep(options, `attaching to the browser's tabs:\n${listTabs(listed)}`);
+	const looks = await Promise.all(
+		targets.map(async target => {
+			if (String(target.type()) !== "page") return null;
+			const page = await attachPageWithTimeout(target, timeLeft(PAGE_ATTACH_TIMEOUT_MS, deadline), options.signal);
+			if (page && (await waitForMainFrame(page, timeLeft(FRAME_READY_TIMEOUT_MS, deadline), options.signal))) {
+				return { page };
+			}
+			const why = page ? "its frame was not ready" : "omp could not attach to it";
+			return { unreadable: { ...summarizeTarget(target), why } };
+		}),
+	);
+	const usablePages: Page[] = [];
+	const unreadable: PageSummary[] = [];
+	for (const look of looks) {
+		if (look?.page) usablePages.push(look.page);
+		else if (look?.unreadable) unreadable.push(look.unreadable);
+	}
+	return { usablePages, unreadable };
+}
+
+function summarizeTarget(target: Target): PageSummary {
+	let url = "";
+	try {
+		url = target.url();
+	} catch {
+		url = "";
+	}
+	return { id: targetIdOf(target), url, title: "" };
+}
+
+function relaySummary(entry: RelayJsonEntry): PageSummary {
+	return { id: entry.id, url: entry.url, title: entry.title };
+}
+
+/**
+ * A page omp could not read may be the page the open asked for, so the attach refuses rather than
+ * selecting a different tab around it. The refusal names the target and the tabs it could not read.
+ */
+function tabNotReady(options: PickTargetOptions, unreadable: ReadonlyArray<PageSummary>): ToolError {
+	const target = options.matcher ? `, and it may be the page matching ${JSON.stringify(options.matcher)}` : "";
+	return new ToolError(
+		`A browser tab is not ready${target}; retry after it loads to avoid selecting a different tab. Tabs omp could not read:\n${describePages(unreadable)}`,
+	);
+}
+
+/** The target and the tab the relay's metadata selected, for a refusal on the relay's path. */
+function selectedTab(options: PickTargetOptions, entry: RelayJsonEntry): string {
+	const target = options.matcher ? ` for ${JSON.stringify(options.matcher)}` : "";
+	return ` The tab omp selected${target}:\n${describePages([relaySummary(entry)])}`;
+}
+
+/** A tab read at or after the attach deadline is not the one the open asked for within its budget. */
+function readTooLate(options: PickTargetOptions, pages: ReadonlyArray<PageSummary>): ToolError {
+	const what = options.matcher ? `A page matching ${JSON.stringify(options.matcher)}` : "The selected tab";
+	return new ToolError(
+		`${what} was read only after the ${PAGE_ATTACH_TIMEOUT_MS / 1000}s attach deadline, so omp did not take it; retry the open. Available pages:\n${describePages(pages)}`,
+	);
+}
+
+/** Several readable tabs match the target equally: the attach takes the first listed and says which ones matched. */
+function tieNote(matcher: string, tied: ReadonlyArray<PageSummary>): string {
+	return `app.target ${JSON.stringify(matcher)} matched ${tied.length} tabs equally; omp took the first one listed, ${tied[0]!.id}. Pass a tab id as app.target to choose another:\n${describePages(tied)}`;
+}
+
+/** The browser cannot deliver the tab this attach waits for: its DevTools connection is closed. */
+function lostConnection(options: PickTargetOptions, found: ReadonlyArray<PageSummary>): ToolError {
+	const target = options.matcher ? ` matching ${JSON.stringify(options.matcher)}` : "";
+	const had = found.length > 0 ? ` Pages it had:\n${describePages(found)}` : "";
+	return new ToolError(
+		`The attached browser closed its DevTools connection while omp waited for a page${target}; reconnect to it and retry.${had}`,
+	);
+}
+
+/** Settle with `fallback` once `ms` pass, and leave no timer behind. */
+async function settleWithin<T>(operation: Promise<T>, ms: number, fallback: T): Promise<T> {
+	const expiry = Promise.withResolvers<T>();
+	const timer = setTimeout(() => expiry.resolve(fallback), ms);
+	try {
+		return await Promise.race([operation, expiry.promise]);
+	} finally {
+		clearTimeout(timer);
+	}
+}
+
+const TITLE_FAILED = Symbol("the title read failed");
+const TITLE_LATE = Symbol("the title read did not answer in time");
+const TITLE_LATE_WHY = `its title did not answer within ${FRAME_READY_TIMEOUT_MS / 1000}s or by the attach deadline`;
+
+/**
+ * Read a page's title. A read that fails gives TITLE_FAILED; a read that has not answered within its 8 s
+ * budget, cut to the time left before the deadline when there is one, gives TITLE_LATE. Every title read
+ * the attach makes ends this way, an attach without a target included.
+ */
+async function readTitle(page: Page, signal: AbortSignal | undefined, deadline?: number): Promise<string | symbol> {
+	const reading = Promise.resolve()
+		.then(() => page.title())
+		.then(
+			(title): string | symbol => title,
+			() => TITLE_FAILED,
+		);
+	return await abortable(signal, () => settleWithin(reading, timeLeft(FRAME_READY_TIMEOUT_MS, deadline), TITLE_LATE));
+}
+
+/**
+ * The relay's /json listed the selected tab by its URL or its title, and the tab may have moved since.
+ * Read inside the deadline, its URL must still hold the target when the URL held it, and its title must
+ * when the match rested on the title. That title must come from the document the tab still shows: its URL
+ * is read again after the title, and a tab that navigated while its title was read is refused, with the
+ * title it shows now, read once more. A refusal names the target, the tab, and what /json listed it as.
+ * Returns the tab as read here.
+ */
+async function relayTabStillMatches(
+	page: Page,
+	entry: RelayJsonEntry,
+	matcher: string,
+	signal: AbortSignal | undefined,
+	deadline: number,
+): Promise<PageSummary> {
+	const needle = matcher.toLowerCase();
+	const url = readUrl(page);
+	const shown: PageSummary = { id: entry.id, url: url ?? entry.url, title: entry.title };
+	const byUrl = entry.url.toLowerCase().includes(needle);
+	let why: string | undefined;
+	if (url === undefined) why = "omp could not read its URL";
+	else if (byUrl && !url.toLowerCase().includes(needle)) why = "its URL no longer holds the target";
+	else if (!byUrl && entry.title.toLowerCase().includes(needle)) {
+		const title = await readTitle(page, signal, deadline);
+		const now = readUrl(page);
+		if (typeof title === "string") shown.title = title.trim();
+		if (title === TITLE_FAILED) why = "omp could not read its title";
+		else if (title === TITLE_LATE) why = TITLE_LATE_WHY;
+		else if (now !== url) {
+			const current = await readTitle(page, signal, deadline);
+			shown.url = now ?? url;
+			shown.title = typeof current === "string" ? current.trim() : "";
+			why = `it left ${url} while omp read its title`;
+		} else if (!shown.title.toLowerCase().includes(needle)) why = "its title no longer holds the target";
+	}
+	if (why) {
+		throw new ToolError(
+			`The tab omp selected for ${JSON.stringify(matcher)} no longer shows what /json listed it by, so omp did not take it; retry the open. /json listed it as ${JSON.stringify(entry.title)} at ${entry.url}; it shows now:\n${describePages([{ ...shown, why }])}`,
+		);
+	}
+	return shown;
+}
+
+/** A page as one look read it. `movedFrom` is the URL it showed before its URL changed during its title read. */
+type EnrichedPage = PageSummary & { page: Page; readable: boolean; movedFrom?: string };
+
+/**
+ * Read each page's id, URL and title, and its URL again after its title. A page omp could not read whole
+ * is marked unreadable, with why: its frame was not ready, a read of its URL or title failed or did not
+ * answer in time, or its URL changed while its title was read, so the two came from different documents.
+ * Such a page may still be the page an open asks for. Each read ends by its budget, or by the deadline.
+ */
+async function enrichPages(pages: Page[], signal?: AbortSignal, deadline?: number): Promise<EnrichedPage[]> {
 	return await Promise.all(
 		pages.map(async page => {
-			await waitForMainFrame(page, FRAME_READY_TIMEOUT_MS, signal);
-			const id = (page.target() as Target & { _targetId?: string })._targetId ?? "";
-			let url = "";
-			try {
-				url = page.url();
-			} catch {
-				url = "";
-			}
-			const title = ((await abortable(signal, () => page.title().catch(() => ""))) ?? "").trim();
-			return { page, id, url, title };
+			const frameReady = await waitForMainFrame(page, timeLeft(FRAME_READY_TIMEOUT_MS, deadline), signal);
+			const id = targetIdOf(page.target());
+			const urlBefore = readUrl(page);
+			const title = await readTitle(page, signal, deadline);
+			const url = readUrl(page);
+			const why = unreadableBecause(frameReady, urlBefore, title, url);
+			const read = typeof title === "string" ? title.trim() : "";
+			const moved = frameReady && url !== undefined && urlBefore !== undefined && url !== urlBefore;
+			const movedFrom = moved ? urlBefore : undefined;
+			return { page, id, url: url ?? urlBefore ?? "", title: read, readable: why === undefined, why, movedFrom };
 		}),
 	);
 }
 
-async function firstVisiblePage(pages: Page[], signal?: AbortSignal): Promise<Page | null> {
+/** Why omp could not read a page whole, from its reads in order; undefined when it read the page whole. */
+function unreadableBecause(
+	frameReady: boolean,
+	urlBefore: string | undefined,
+	title: string | symbol,
+	urlAfter: string | undefined,
+): string | undefined {
+	if (!frameReady) return "its frame was not ready";
+	if (urlBefore === undefined || urlAfter === undefined) return "omp could not read its URL";
+	if (title === TITLE_FAILED) return "omp could not read its title";
+	if (title === TITLE_LATE) return TITLE_LATE_WHY;
+	if (urlAfter !== urlBefore) return "it navigated while omp read it";
+	return undefined;
+}
+
+/** The first of `pages` in the foreground; each read ends by its own budget, cut to the open's deadline. */
+async function firstVisiblePage(pages: Page[], options: PickTargetOptions): Promise<Page | null> {
+	const deadline = openDeadline(options);
+	reportStep(options, `reading which tab is in the foreground:\n${listTabs(tabsOf(pages))}`);
 	const visibility = await Promise.all(
 		pages.map(
 			async page =>
-				await abortable(signal, () =>
+				await abortable(options.signal, () =>
 					Promise.race([
 						page.evaluate(() => document.visibilityState === "visible").catch(() => false),
-						Bun.sleep(RELAY_VISIBILITY_TIMEOUT_MS).then(() => false),
+						Bun.sleep(Math.max(1, timeLeft(RELAY_VISIBILITY_TIMEOUT_MS, deadline))).then(() => false),
 					]),
 				),
 		),
@@ -879,28 +1263,175 @@ async function firstVisiblePage(pages: Page[], signal?: AbortSignal): Promise<Pa
 	return foreground >= 0 ? pages[foreground]! : null;
 }
 
-async function pickPageFromList(pages: Page[], options: PickTargetOptions): Promise<Page> {
-	const enriched = await enrichPages(pages, options.signal);
-	if (options.matcher) {
-		const exact = enriched.find(p => p.id === options.matcher);
-		if (exact) return exact.page;
-		const needle = options.matcher.toLowerCase();
-		const hit = enriched.find(p => p.url.toLowerCase().includes(needle) || p.title.toLowerCase().includes(needle));
-		if (hit) return hit.page;
-		const summary = enriched.map(p => `- ${p.id}  ${p.title || "(untitled)"}  ${p.url}`).join("\n");
-		throw new ToolError(`No page target matched ${JSON.stringify(options.matcher)}. Available pages:\n${summary}`);
+/** What an attach that waits for the target it was asked for may do between two looks at the browser. */
+interface MatchWait {
+	browser: Browser;
+	/** The browser listed no page target when the attach started, so its first tab is still to come. */
+	awaitsFirstTab: boolean;
+	deadline: number;
+	progress: AttachProgress;
+}
+
+/** A tab that has not committed its first document: Chromium reports its URL as "" or ":" and no title. */
+function isLoadingFirstDocument(page: { url: string; title: string }): boolean {
+	return page.title === "" && (page.url === "" || page.url === ":");
+}
+
+function pageMatches(page: PageSummary, needle: string): boolean {
+	return page.url.toLowerCase().includes(needle) || page.title.toLowerCase().includes(needle);
+}
+
+function describePages(pages: ReadonlyArray<PageSummary>): string {
+	return pages.map(p => `- ${p.id}  ${p.title || "(untitled)"}  ${p.url}${p.why ? `  (${p.why})` : ""}`).join("\n");
+}
+
+/**
+ * One more look at the browser's pages for an attach that is waiting for its target, inside its deadline.
+ * The unreadable-page guard is the one the first discovery applies, so no pass of the wait selects a
+ * different tab around a candidate it could not read.
+ */
+async function lookAgainForTarget(
+	wait: MatchWait,
+	options: PickTargetOptions,
+	found: ReadonlyArray<PageSummary>,
+): Promise<Page[]> {
+	// A client that reports the connection closed without the event is caught here, at each pass.
+	const connectedAtStart = wait.browser.connected;
+	if (connectedAtStart === false) throw lostConnection(options, found);
+	const matcher = JSON.stringify(options.matcher ?? "");
+	options.onWaiting?.(`waiting for a page matching ${matcher}; pages so far:\n${describePages(found)}`);
+	const pause = Math.max(1, Math.min(TARGET_MATCH_POLL_MS, wait.deadline - Date.now()));
+	await abortable(options.signal, () => Bun.sleep(pause));
+	const connectedAfterPause = wait.browser.connected;
+	if (connectedAfterPause === false) throw lostConnection(options, found);
+	const { usablePages, unreadable } = await discoverPages(wait.browser, options, wait.deadline);
+	if (unreadable.length > 0 && !hasTargetId(usablePages, options)) throw tabNotReady(options, unreadable);
+	return usablePages;
+}
+
+async function pickPageFromList(pages: Page[], options: PickTargetOptions, wait?: MatchWait): Promise<Page> {
+	if (!options.matcher) return await pickWithoutTarget(pages, options);
+	let current = pages;
+	let waited = false;
+	try {
+		for (;;) {
+			reportStep(options, `reading the URL and title of each tab:\n${listTabs(tabsOf(current))}`);
+			const enriched = await enrichPages(current, options.signal, wait?.deadline);
+			if (wait) wait.progress.found = enriched.map(({ id, url, title }) => ({ id, url, title }));
+			// No page is taken at or after the attach deadline: a look that started inside it can
+			// return after it, and a tab that late is not the one the open asked for within its budget.
+			const expired = wait !== undefined && Date.now() >= wait.deadline;
+			const exact = enriched.find(p => p.id === options.matcher);
+			if (exact && !expired) return exact.page;
+			// A page omp could not read whole, since the look that found it, may be the match: the attach
+			// refuses and names it rather than selecting a different tab around it. A tab that moved to
+			// another document during its read, from a URL that did not match the target, is still on its
+			// way to the page it will show, as a tab loading its first document is: inside the deadline the
+			// attach reads it again instead, and takes no tab before it has. A tab that moved away from a URL
+			// that matched no longer shows what it matched, and is refused.
+			const needle = options.matcher.toLowerCase();
+			const unreadable = enriched.filter(p => !p.readable);
+			const arriving =
+				wait && !expired
+					? unreadable.filter(p => p.movedFrom !== undefined && !p.movedFrom.toLowerCase().includes(needle))
+					: [];
+			const refused = unreadable.filter(p => !arriving.includes(p));
+			if (!exact && refused.length > 0) throw tabNotReady(options, refused);
+			if (wait && arriving.length > 0) {
+				current = await lookAgainForTarget(wait, options, wait.progress.found);
+				waited = true;
+				continue;
+			}
+			const hits = exact ? [exact] : enriched.filter(p => pageMatches(p, needle));
+			const hit = hits[0];
+			if (hit && !expired) {
+				// Once every tab has been read, the tab taken must still show what it matched with: its title is
+				// read again and its URL after it. A tab that navigated, whose title could not be read again, or
+				// whose title no longer holds the target when the title held it, is refused and named, never
+				// taken as the match.
+				const title = await readTitle(hit.page, options.signal, wait?.deadline);
+				const now = readUrl(hit.page);
+				const shown: PageSummary = {
+					id: hit.id,
+					url: now ?? hit.url,
+					title: typeof title === "string" ? title.trim() : hit.title,
+				};
+				const why = stopsMatching(hit, now, title, needle);
+				if (why) throw tabNotReady(options, [{ ...shown, why }]);
+				if (wait && Date.now() >= wait.deadline) throw readTooLate(options, [shown, ...hits.slice(1)]);
+				// A tie names each tab with the title it showed last: the tab taken, as just read again.
+				if (hits.length > 1 && wait) wait.progress.note = tieNote(options.matcher, [shown, ...hits.slice(1)]);
+				return hit.page;
+			}
+			if (hit) throw readTooLate(options, enriched);
+			// Wait while the browser's first tab is still to come, or while a tab it has is still
+			// loading its first document and so carries neither the URL nor the title to match on.
+			if (wait && !expired && (wait.awaitsFirstTab || enriched.some(isLoadingFirstDocument))) {
+				current = await lookAgainForTarget(wait, options, wait.progress.found);
+				waited = true;
+				continue;
+			}
+			const after = waited || expired ? ` within ${PAGE_ATTACH_TIMEOUT_MS / 1000}s` : "";
+			throw new ToolError(
+				`No page target matched ${JSON.stringify(options.matcher)}${after}. Available pages:\n${describePages(enriched)}`,
+			);
+		}
+	} finally {
+		if (waited) options.onWaiting?.(null);
 	}
+}
+
+/**
+ * Without a target the attach takes the first usable tab, or the one in the foreground. The skip filter
+ * applies by URL before any title is read: a tab it skips by its URL holds up no read, and is read only
+ * when no other tab is left. A tab whose title read did not answer in time, as behind an open dialog, may
+ * be the tab to take: the attach refuses and names it, rather than holding the open, taking another tab
+ * around it, or taking it as the last tab left. Each read ends by its own budget, cut to the open's deadline.
+ */
+async function pickWithoutTarget(pages: Page[], options: PickTargetOptions): Promise<Page> {
+	const listed = pages.filter(page => !ATTACH_TARGET_SKIP_PATTERN.test(readUrl(page) ?? ""));
+	const candidates = listed.length > 0 ? listed : pages;
+	reportStep(options, `reading the URL and title of each tab:\n${listTabs(tabsOf(candidates))}`);
+	const enriched = await enrichPages(candidates, options.signal, openDeadline(options));
+	const hung = enriched.filter(p => p.why === TITLE_LATE_WHY);
+	if (hung.length > 0) throw tabNotReady(options, hung);
 	const usable = enriched.filter(
 		p => !ATTACH_TARGET_SKIP_PATTERN.test(p.url) && !ATTACH_TARGET_SKIP_PATTERN.test(p.title),
 	);
 	if (options.preferVisible && usable.length > 1) {
 		const foreground = await firstVisiblePage(
 			usable.map(entry => entry.page),
-			options.signal,
+			options,
 		);
 		if (foreground) return foreground;
 	}
 	return usable[0]?.page ?? enriched[0]!.page;
+}
+
+/** Tabs as a step names them, before omp has read their titles: `- id  url`. */
+function listTabs(tabs: ReadonlyArray<{ id: string; url: string }>): string {
+	return tabs.map(tab => `- ${tab.id}  ${tab.url}`).join("\n");
+}
+
+function tabsOf(pages: ReadonlyArray<Page>): Array<{ id: string; url: string }> {
+	return pages.map(page => ({ id: targetIdOf(page.target()), url: readUrl(page) ?? "" }));
+}
+
+/** Why the tab an attach is about to take no longer shows what it matched with; undefined when it still does. */
+function stopsMatching(
+	hit: PageSummary,
+	now: string | undefined,
+	title: string | symbol,
+	needle: string,
+): string | undefined {
+	if (now !== hit.url) return "it navigated while omp read the other tabs";
+	if (title === TITLE_FAILED) return "omp could not read its title again";
+	if (title === TITLE_LATE) return TITLE_LATE_WHY;
+	const titleHeld = hit.title.toLowerCase().includes(needle);
+	if (titleHeld && !String(title).trim().toLowerCase().includes(needle)) {
+		return "its title changed while omp read the other tabs";
+	}
+	return undefined;
 }
 
 /**

@@ -468,6 +468,12 @@ async function openOnKind(
 	const openSignal = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
 	// The step in flight when the deadline fires; a timeout names it.
 	let stage = `launching or connecting to the browser (${describeKind(kind)})`;
+	// While the attach runs, the step it is at and the target it attaches for; while it waits for its
+	// target, what it waits for and the pages it found, which a timeout names first.
+	let attachStep: string | null = null;
+	let attachWaiting: string | null = null;
+	const attachStage = () =>
+		attachWaiting ?? `opening tab ${JSON.stringify(name)}${attachStep ? ` ${attachStep}` : ""}`;
 	try {
 		const browser = await untilAborted(openSignal, () =>
 			acquireBrowser(kind, {
@@ -539,6 +545,17 @@ async function openOnKind(
 					userAgent: params.user_agent,
 					ignoreHttpsErrors: params.ignore_https_errors,
 					signal: openSignal,
+					// While the attach waits for the target it was asked for, the deadline here can end the
+					// open first: name what it waits for and the pages it found, not only the tab's name.
+					onWaiting: note => {
+						attachWaiting = note;
+						stage = attachStage();
+					},
+					// Without a target too, a timeout names the attach's step and the target it has or lacks.
+					onStep: step => {
+						attachStep = step;
+						stage = attachStage();
+					},
 					ownerSessionId: tabOwnerId(session),
 					// Omitted stays undefined: creation defaults it to false
 					// while reuse by the owner leaves a set value alone.
@@ -581,7 +598,12 @@ async function openOnKind(
 		// becomes a timeout ToolError naming the stalled step; anything else
 		// passes through unchanged.
 		if (signal?.aborted) throw error instanceof ToolAbortError ? error : new ToolAbortError();
-		if (timeoutSignal.aborted) throw new ToolError(`Browser open timed out after ${timeoutMs}ms while ${stage}`);
+		// An attach whose steps are cut to this deadline ends at it: an attach that failed at or after it is
+		// reported as the open's timeout, naming its step, whichever of the two timers fired first. A failure
+		// once the attach has taken its page keeps its own report.
+		if (timeoutSignal.aborted || (attachStep !== null && performance.now() - deadlineStart >= timeoutMs)) {
+			throw new ToolError(`Browser open timed out after ${timeoutMs}ms while ${stage}`);
+		}
 		throw error;
 	}
 }
