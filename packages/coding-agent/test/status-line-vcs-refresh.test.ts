@@ -7,12 +7,13 @@
  */
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import { statusLineHost } from "@oh-my-pi/pi-coding-agent/modes/status-line-host";
-import type { VcsRepo } from "@oh-my-pi/pi-natives";
+import type { VcsHeadState, VcsRepo } from "@oh-my-pi/pi-natives";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import * as utils from "@oh-my-pi/pi-utils";
 import { disposeStatusLines, flushStatus, lineText, statusLine, statusSession } from "./helpers/session-status-line";
 import {
 	bar,
+	CLEAN,
 	type GitStatus,
 	gitRepo,
 	mockRepos,
@@ -34,10 +35,18 @@ afterEach(() => {
 	vi.useRealTimers();
 });
 
-/** A git line at `cwd` on `branch`; the returned `emit` fires session events. */
-function gitLine(cwd: string, branch: string | (() => string), statusSummary?: () => Promise<GitStatus | null>) {
+/** A git line at `cwd` on `branch` (or wherever HEAD is at each read); the returned `emit` fires session events. */
+function gitLine(
+	cwd: string,
+	branch: string | (() => string | VcsHeadState),
+	statusSummary?: () => Promise<GitStatus | null>,
+) {
 	vi.spyOn(utils, "getProjectDir").mockReturnValue(cwd);
-	mockRepos(gitRepo(cwd, () => refHead(typeof branch === "string" ? branch : branch()), statusSummary));
+	const head = () => {
+		const at = typeof branch === "string" ? branch : branch();
+		return typeof at === "string" ? refHead(at) : at;
+	};
+	mockRepos(gitRepo(cwd, head, statusSummary));
 	let listener: (event: { type: string }) => void = () => {};
 	const session = statusSession({
 		subscribe: (next: typeof listener) => {
@@ -265,5 +274,167 @@ describe("status line git-status refresh backs off on sustained cost", () => {
 		expect(refreshed).toContain("#7");
 		expect(statusSummary).toHaveBeenCalledTimes(3);
 		expect(lookup).toHaveBeenCalledTimes(1);
+	});
+
+	/**
+	 * A line on `main` in a repository whose status takes 4 s, right after two such reads: the next one
+	 * is held back for 20 s, where the floor ends in 1 s. `duringSecond` runs halfway through the second read.
+	 */
+	async function slowLine(cwd: string, duringSecond?: (at: { head: () => VcsHeadState }) => void) {
+		vi.useFakeTimers({ now: 10_000_000 });
+		vi.spyOn(utils.logger, "warn").mockImplementation(() => {});
+		const at = { head: () => refHead("main", "c1") };
+		let running = Promise.withResolvers<GitStatus | null>();
+		const statusSummary = vi.fn(() => {
+			running = Promise.withResolvers<GitStatus | null>();
+			return running.promise;
+		});
+		const { line, emit } = gitLine(cwd, () => at.head(), statusSummary);
+		const finish = async (counts: GitStatus) => {
+			running.resolve(counts);
+			await flushStatus();
+			return lineText(line);
+		};
+		await paint(line);
+		vi.advanceTimersByTime(4_000);
+		await finish(CLEAN);
+		vi.advanceTimersByTime(1_000);
+		await emit("turn_end");
+		vi.advanceTimersByTime(2_000);
+		if (duringSecond) {
+			duringSecond(at);
+			line.refreshVcs();
+		}
+		vi.advanceTimersByTime(2_000);
+		await finish({ staged: 0, unstaged: 7, untracked: 0 });
+		expect(statusSummary).toHaveBeenCalledTimes(2);
+		return { at, line, emit, finish, statusSummary };
+	}
+
+	it("reads a slow repository again at the floor after a checkout, and measures its cost anew", async () => {
+		const { at, line, finish, statusSummary } = await slowLine("/repo/slow-checkout");
+		at.head = () => refHead("feature", "c2");
+		line.refreshVcs();
+		vi.advanceTimersByTime(999);
+		await paint(line);
+		expect(statusSummary).toHaveBeenCalledTimes(2);
+		vi.advanceTimersByTime(1);
+		await paint(line);
+		expect(statusSummary).toHaveBeenCalledTimes(3);
+		vi.advanceTimersByTime(4_000);
+		const text = await finish({ staged: 2, unstaged: 0, untracked: 0 });
+		expect(text).toContain("feature");
+		expect(text).toContain("+2");
+		expect(text).not.toContain("*7");
+
+		// One slow status after the move is no sustained cost yet: the next one comes at the floor.
+		line.refreshVcs();
+		vi.advanceTimersByTime(1_000);
+		await paint(line);
+		expect(statusSummary).toHaveBeenCalledTimes(4);
+		vi.advanceTimersByTime(4_000);
+		await finish(CLEAN);
+
+		// Two in a row are: while HEAD stays, the next one waits its 20 s.
+		line.refreshVcs();
+		vi.advanceTimersByTime(19_999);
+		await paint(line);
+		expect(statusSummary).toHaveBeenCalledTimes(4);
+		vi.advanceTimersByTime(1);
+		await paint(line);
+		expect(statusSummary).toHaveBeenCalledTimes(5);
+	});
+
+	it("measures the cost anew after a checkout made once the wait was over", async () => {
+		const { at, line, finish, statusSummary } = await slowLine("/repo/slow-late-checkout");
+		vi.advanceTimersByTime(20_000);
+		at.head = () => refHead("feature", "c2");
+		line.refreshVcs();
+		await paint(line);
+		expect(statusSummary).toHaveBeenCalledTimes(3);
+		vi.advanceTimersByTime(4_000);
+		await finish(CLEAN);
+
+		line.refreshVcs();
+		vi.advanceTimersByTime(1_000);
+		await paint(line);
+		expect(statusSummary).toHaveBeenCalledTimes(4);
+	});
+
+	it("reads HEAD once per status, and at no event between, where a status is fast", async () => {
+		vi.useFakeTimers({ now: 10_000_000 });
+		const statusSummary = vi.fn(async () => {
+			vi.advanceTimersByTime(20);
+			return CLEAN;
+		});
+		const head = vi.fn(() => "main");
+		const { line, emit } = gitLine("/repo/fast", head, statusSummary);
+		await paint(line);
+		for (let turn = 0; turn < 3; turn++) {
+			vi.advanceTimersByTime(READ_INTERVAL_MS);
+			await emit("turn_end");
+		}
+		line.refreshVcs();
+		expect(statusSummary).toHaveBeenCalledTimes(4);
+		expect(head).toHaveBeenCalledTimes(4);
+	});
+
+	it("reads a slow repository again when a turn ends after a commit on the same branch", async () => {
+		const { at, emit, finish, statusSummary } = await slowLine("/repo/slow-commit");
+		at.head = () => refHead("main", "c2");
+		vi.advanceTimersByTime(1_000);
+		await emit("turn_end");
+		expect(statusSummary).toHaveBeenCalledTimes(3);
+		expect(await finish(CLEAN)).not.toContain("*7");
+	});
+
+	it("brings forward a read that a yielded run left waiting once HEAD moves", async () => {
+		const { at, line, emit, statusSummary } = await slowLine("/repo/slow-yielded");
+		await emit("turn_end");
+		await emit("agent_end");
+		at.head = () => refHead("feature", "c2");
+		line.refreshVcs();
+		vi.advanceTimersByTime(1_000);
+		await paint(line);
+		expect(statusSummary).toHaveBeenCalledTimes(3);
+	});
+
+	it("does not hold back the read after a slow one that HEAD moved under", async () => {
+		const { line, finish, statusSummary } = await slowLine("/repo/slow-moved-under", at => {
+			at.head = () => refHead("feature", "c2");
+		});
+		vi.advanceTimersByTime(1_000);
+		await paint(line);
+		expect(statusSummary).toHaveBeenCalledTimes(3);
+		expect(await finish(CLEAN)).toContain("feature");
+	});
+
+	it("shows no old counts beside a new branch when a pull request comes into view", async () => {
+		const { at, line, finish, statusSummary } = await slowLine("/repo/slow-new-branch");
+		const repo = gitRepo("/repo/slow-new-branch", () => at.head(), statusSummary, {
+			defaultBranch: async () => "main",
+		});
+		vi.spyOn(vcs, "git").mockReturnValue(repo.asGit());
+		vi.spyOn(statusLineHost, "lookupPullRequest").mockResolvedValue(PR_7);
+		at.head = () => refHead("feature", "c2");
+		line.previewSettings(bar(["git", "pr"]));
+		await paint(line);
+		expect(statusSummary).toHaveBeenCalledTimes(3);
+		await finish({ staged: 0, unstaged: 0, untracked: 3 });
+		const text = await paint(line);
+		expect(text).toContain("feature");
+		expect(text).toContain("?3");
+		expect(text).toContain("#7");
+	});
+
+	it("keeps holding back while HEAD cannot be read", async () => {
+		const { at, line, statusSummary } = await slowLine("/repo/slow-unreadable");
+		at.head = () => {
+			throw new Error("HEAD is locked");
+		};
+		line.refreshVcs();
+		vi.advanceTimersByTime(1_000);
+		expect(await paint(line)).toContain("*7");
+		expect(statusSummary).toHaveBeenCalledTimes(2);
 	});
 });

@@ -24,6 +24,7 @@ import * as path from "node:path";
 import type { UsageReport } from "@oh-my-pi/pi-ai";
 import { getNextTimeBasedPricingTransition, getTimeBasedPricingPeriod } from "@oh-my-pi/pi-catalog/models";
 import type { ModelCost } from "@oh-my-pi/pi-catalog/types";
+import type { VcsHeadState } from "@oh-my-pi/pi-natives";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { type Accessor, computed, type Signal, signal } from "@oh-my-pi/pi-tui";
 import { getActiveProfile, getProjectDir, logger } from "@oh-my-pi/pi-utils";
@@ -72,6 +73,11 @@ function linkedWorktreeNames(
 	const base = path.basename(linked.primaryRoot);
 	const projectName = base.endsWith(".git") ? base.slice(0, -4) : base;
 	return projectName ? { projectName, worktreeName: path.basename(linked.root) } : undefined;
+}
+
+/** Which branch and commit HEAD is at; undefined when there is none to read. */
+function headKey(head: VcsHeadState | null | undefined): string | undefined {
+	return head ? `${head.kind}\0${head.refName ?? ""}\0${head.commit ?? ""}` : undefined;
 }
 
 /** Short machine name, resolved once (`os.hostname()` is a syscall). */
@@ -176,6 +182,8 @@ export class SessionStatusLine implements StatusLineModel {
 	/** Additional delay after a sustained slow git status, measured from its completion. */
 	#gitStatusReadAfter = 0;
 	#gitStatusCwd: string | undefined;
+	/** Where HEAD was when the last git status started (see {@link headKey}). */
+	#gitStatusHead: string | undefined;
 	#gitStatusPrevElapsedMs = 0;
 	#gitStatusSlowLogged = false;
 	/** A read was skipped as too soon after the last one; paid by {@link #settleVcs}. */
@@ -864,8 +872,34 @@ export class SessionStatusLine implements StatusLineModel {
 		};
 	}
 
+	/**
+	 * A checkout or commit since the last git status made the branch and counts shown wrong: drop the
+	 * slow-status delay, so that it no longer holds the next status back.
+	 */
+	#dropDelayIfHeadMoved(): void {
+		const cwd = this.#gitStatusCwd;
+		if (cwd === undefined || Date.now() >= this.#gitStatusReadAfter) return;
+		try {
+			const head = headKey((vcs.repoForDisplay(cwd) ?? vcs.repo(cwd))?.asGit()?.headSync());
+			if (head === undefined || head === this.#gitStatusHead) return;
+		} catch {
+			return;
+		}
+		this.#gitStatusReadAfter = 0;
+		if (!this.#vcsTimer) return;
+		clearTimeout(this.#vcsTimer);
+		this.#vcsTimer = undefined;
+		this.#settleVcs();
+	}
+
+	/** Whether a slow git status holds the next read back beyond {@link VCS_READ_INTERVAL_MS}; a fast one's delay ends within it. */
+	#slowStatusHoldsBack(): boolean {
+		return this.#gitStatusReadAfter > this.#vcsReadAt + VCS_READ_INTERVAL_MS;
+	}
+
 	/** The repository may have changed: read again on the next paint, or owe the read when the last one started too recently. */
 	#markVcsStale(): void {
+		if (this.#slowStatusHoldsBack()) this.#dropDelayIfHeadMoved();
 		if (Date.now() >= Math.max(this.#vcsReadAt + VCS_READ_INTERVAL_MS, this.#gitStatusReadAfter)) {
 			this.#vcsStale = true;
 		} else this.#vcsOwed = true;
@@ -904,6 +938,7 @@ export class SessionStatusLine implements StatusLineModel {
 		const generation = this.#vcsGeneration;
 		let next: VcsSnapshot | undefined;
 		try {
+			this.#dropDelayIfHeadMoved();
 			const active = statusLineHost.resolveActiveRepo(cwd);
 			const gitCwd = active?.repoRoot ?? cwd;
 			const repository = vcs.repoForDisplay(gitCwd) ?? vcs.repo(gitCwd);
@@ -919,9 +954,10 @@ export class SessionStatusLine implements StatusLineModel {
 			if (!repository) {
 				next = { cwd, branch: null, status: null, pr: null };
 			} else {
-				const headBranch = (head: ReturnType<NonNullable<typeof git>["headSync"]> | undefined) =>
+				const headBranch = (head: VcsHeadState | undefined) =>
 					head?.kind === "ref" ? (head.branch ?? head.refName ?? "HEAD") : head ? "detached" : null;
-				const branch = git ? headBranch(git.headSync()) : ((await repository.label()) ?? null);
+				const head = git?.headSync();
+				const branch = git ? headBranch(head) : ((await repository.label()) ?? null);
 				// A colocated jj repository shows its own label; pull requests follow the git branch beneath it.
 				const operational = git ?? vcs.repo(gitCwd)?.asGit();
 				const prBranch = git ? branch : operational ? headBranch(operational.headSync()) : null;
@@ -933,6 +969,10 @@ export class SessionStatusLine implements StatusLineModel {
 				}
 				let status = reuseStatus ? cached.status : null;
 				if (!reuseStatus) {
+					const at = headKey(head);
+					// A checkout rewrites the index, so what a status costs has likely changed: measure it anew.
+					if (at !== this.#gitStatusHead) this.#gitStatusPrevElapsedMs = 0;
+					this.#gitStatusHead = at;
 					const startedAt = Date.now();
 					status = (await repository.statusSummary().catch(() => null)) ?? null;
 					const elapsedMs = Date.now() - startedAt;
@@ -940,6 +980,7 @@ export class SessionStatusLine implements StatusLineModel {
 						const sustainedMs = Math.min(elapsedMs, this.#gitStatusPrevElapsedMs);
 						this.#gitStatusPrevElapsedMs = elapsedMs;
 						this.#gitStatusReadAfter = Date.now() + sustainedMs * GIT_STATUS_BACKOFF_FACTOR;
+						if (this.#slowStatusHoldsBack()) this.#dropDelayIfHeadMoved();
 						if (elapsedMs >= GIT_STATUS_SLOW_LOG_MS && !this.#gitStatusSlowLogged) {
 							this.#gitStatusSlowLogged = true;
 							logger.warn("status-line.git-status-slow", {
