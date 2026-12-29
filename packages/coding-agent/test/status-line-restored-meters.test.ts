@@ -247,6 +247,23 @@ describe("active time across a change of the viewed session", () => {
 		expect(line.facts().activeMs).toBe(4_000);
 	});
 
+	it("keeps a run's window open when the end of the run before it is handled late", () => {
+		const { line, main } = runningMain();
+		vi.advanceTimersByTime(3_000);
+		main.end();
+		vi.advanceTimersByTime(1_000);
+		main.start();
+		line.markActivityStart();
+		// The first run's agent_end comes out of the queue only now.
+		line.markActivityEnd();
+		expect(line.facts().turnStartedAt).toBe(5_004_000);
+		vi.advanceTimersByTime(2_000);
+		main.end();
+		line.markActivityEnd();
+		expect(line.facts().turnStartedAt).toBeUndefined();
+		expect(line.facts().activeMs).toBe(5_000);
+	});
+
 	// From oh-my-pi#22188. This session's run ends without telling a run-state listener.
 	it("closes an idle subagent's open active-time meter when re-focusing after it finished while unfocused", () => {
 		vi.useFakeTimers({ now: 1_000_000 });

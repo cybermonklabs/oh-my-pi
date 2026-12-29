@@ -2,7 +2,7 @@
  * The status line over a change of view in a real `InteractiveMode` with two real sessions: after Esc
  * from a subagent, and on opening one, the turning sign and its start are those of the session in view.
  */
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, vi } from "bun:test";
 import { Agent } from "@oh-my-pi/pi-agent-core";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -87,6 +87,30 @@ describe("InteractiveMode status line over a change of view", () => {
 		await h.session.waitForIdle();
 		await h.mode.unfocusSession();
 		expect(h.mode.focusedAgentId).toBeUndefined();
+		expect(turnStartedAt()).toBeUndefined();
+	});
+
+	it("shows main's next run when the run before it ended and the next began while the view was coming back", async () => {
+		const { run } = await runMain();
+		await h.mode.focusAgentSession("Worker");
+		// The view is back on main's events, but has not read main's state yet.
+		const settled = Promise.withResolvers<void>();
+		const settle = vi.spyOn(h.session, "settleInFlightMessagePersistence").mockReturnValueOnce(settled.promise);
+		const back = h.mode.unfocusSession();
+		await waitFor(() => settle.mock.calls.length > 0);
+		main.answer();
+		await run;
+		main = heldModel();
+		const next = h.session.prompt("more");
+		await main.asked;
+		settled.resolve();
+		await back;
+
+		expect(h.session.runStartedAt).toBeDefined();
+		expect(turnStartedAt()).toBe(h.session.runStartedAt);
+		main.answer();
+		await next;
+		await h.session.waitForIdle();
 		expect(turnStartedAt()).toBeUndefined();
 	});
 
