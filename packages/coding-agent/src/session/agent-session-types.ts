@@ -412,7 +412,7 @@ export interface AgentSessionConfig {
 	 * passes its `interactivePrompts` option. Default: true.
 	 */
 	interactivePrompts?: boolean;
-	/** Whether the startup model may be replaced by refreshed same-selector registry metadata. */
+	/** Whether the active and the requested model take their registry rows' metadata once initial discovery settles. */
 	rebindModelAfterDiscovery?: boolean;
 	/** Tool registry for LSP and settings. */
 	toolRegistry?: Map<string, AgentTool>;

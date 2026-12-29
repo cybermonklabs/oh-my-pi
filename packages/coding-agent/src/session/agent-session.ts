@@ -25140,8 +25140,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
-	 * Rebind the active model to its refreshed registry entry once the initial
-	 * background discovery settles.
+	 * Rebind the active and the requested model to their refreshed registry entries
+	 * once the initial background discovery settles. Later discoveries leave them alone.
 	 *
 	 * Startup resolves the active model from the pre-discovery catalog snapshot
 	 * (`main.ts` fires `refreshInBackground` only after the session is built), so
@@ -25160,26 +25160,19 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * subscribers. Issue #10488.
 	 */
 	async #rebindActiveModelAfterModelDiscovery(): Promise<void> {
-		const boundAtStartup = this.model;
-		const requestedAtStartup = this.#requestedModel;
-		if (this.#isDisposed || (!boundAtStartup && !requestedAtStartup)) return;
+		if (this.#isDisposed) return;
 		if (typeof this.#modelRegistry.awaitInitialBackgroundRefresh !== "function") return;
 		await this.#modelRegistry.awaitInitialBackgroundRefresh(this.#modelDiscoveryAbortController.signal);
 		if (this.#isDisposed) return;
-		// Only silently re-metadata the startup-bound route: bail if the user
-		// switched models while discovery was in flight. A model requested while
-		// that route still serves a run takes its own row's description too: the
-		// next run installs it.
-		const isSameRoute = (model: Model | undefined, other: Model | undefined): boolean =>
-			!!model && !!other && formatModelStringWithRouting(model) === formatModelStringWithRouting(other);
-		const current = this.model;
-		const servesStartupRoute = isSameRoute(current, boundAtStartup);
+		// The models the session has by now, whether it started on them or a person or a program picked them in the
+		// meantime: both have a description from before discovery. The next run installs the requested model.
 		const requested = this.#requestedModel;
-		if (requested && (servesStartupRoute || isSameRoute(requested, requestedAtStartup))) {
+		if (requested) {
 			const refreshedRequested = this.#refitModelMetadata(requested);
 			if (describesDifferently(requested, refreshedRequested)) this.#requestedModel = refreshedRequested;
 		}
-		if (!current || !servesStartupRoute) return;
+		const current = this.model;
+		if (!current) return;
 		const refreshed = this.#refitModelMetadata(current);
 		if (!describesDifferently(current, refreshed) || !this.agent.refitModel(refreshed)) return;
 		await this.#reconcileModelDependentState(refreshed);
