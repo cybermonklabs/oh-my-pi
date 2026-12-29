@@ -16,6 +16,7 @@
  * - unbracketed multi-line bursts (two line breaks with text after them,
  *   gathered for `burstTimeout` from the first break) coalesced into one
  *   paste unless the event loop was stalled (then they are typed keys);
+ *   before the terminal can mark a paste, gathered to their end;
  * - terminals that double-report a kitty printable as CSI u plus the bare
  *   character;
  * - string replies that stall mid-payload: held, abandoned when a key read
@@ -23,7 +24,7 @@
  *   characters typed into the stall are replayed), and completed when a late
  *   tail still arrives within `stringDormantMs`.
  */
-import { type Clock, systemClock } from "./clock";
+import { type Clock, LATE_READ_MS, systemClock } from "./clock";
 import { TSP_OPENERS } from "./tsp";
 import { isWin32RecordHead, readWin32PasteRecord } from "./win32";
 
@@ -64,6 +65,8 @@ export interface TokenizerOptions {
 const ESC = "\x1b";
 /** Enter as the kitty keyboard protocol reports a plain press of it. */
 const KITTY_ENTER = /^\x1b\[13(?:;1(?::1)?)?u$/;
+/** A read that is one control key, not text or the line break of a paste. */
+const LONE_CONTROL = /^[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]$/;
 const PASTE_START = "\x1b[200~";
 const PASTE_END = "\x1b[201~";
 
@@ -191,6 +194,12 @@ export class InputTokenizer {
 	win32 = false;
 	/** Whether the event loop was stalled (a multi-line burst is then batched typing, not a paste). */
 	isStalled: (() => boolean) | undefined;
+	/**
+	 * Set while the terminal cannot mark a paste yet: several lines are then a paste also on a blocked loop, and are
+	 * gathered until an escape sequence (the terminal's answer) or until no more came for this many ms, so that one
+	 * paste is one however many reads it takes. Undefined: a burst is delivered as soon as it has several lines.
+	 */
+	unmarkedRest: number | undefined;
 
 	readonly #sink: TokenSink;
 	readonly #clock: Clock;
@@ -222,6 +231,8 @@ export class InputTokenizer {
 	#pasteDrop = false;
 	#dropTail = "";
 	#burst = "";
+	/** The burst is an unmarked paste, and the rest of it is on its way ({@link unmarkedRest}). */
+	#gathering = false;
 	#cancelBurst: (() => void) | null = null;
 	/** Reads waiting behind an Enter delivered this turn (see {@link #pause}); null while nothing waits. */
 	#waiting: string[] | null = null;
@@ -349,6 +360,7 @@ export class InputTokenizer {
 		this.#pasteDrop = false;
 		this.#dropTail = "";
 		this.#burst = "";
+		this.#gathering = false;
 		this.#dedup = null;
 		this.#inBandTail = 0;
 	}
@@ -719,7 +731,19 @@ export class InputTokenizer {
 
 	/** Returns whether the read was taken by burst handling. */
 	#feedBurst(data: string): boolean {
-		if (data.includes(ESC)) {
+		// Ctrl+C right behind an unmarked paste is that key.
+		if (this.#gathering && LONE_CONTROL.test(data)) {
+			this.#releaseBurst();
+			return false;
+		}
+		const escape = data.indexOf(ESC);
+		if (escape >= 0) {
+			if (this.#gathers(this.#burst + data.slice(0, escape))) {
+				this.#burst += data.slice(0, escape);
+				this.#releaseBurst();
+				this.#append(data.slice(escape));
+				return true;
+			}
 			if (this.#burst === "") return false;
 			// An escape sequence is no part of a paste: the held keys and this read go on as one batch.
 			this.#cancelBurst?.();
@@ -731,6 +755,12 @@ export class InputTokenizer {
 		}
 		if (this.#burst === "" && !/[\r\n]/.test(data)) return false;
 		this.#burst += data;
+		if (this.#gathers(this.#burst)) {
+			// An endless stream never rests.
+			if (this.#burst.length < this.#pasteByteLimit) this.#awaitRest(this.unmarkedRest ?? this.#burstTimeout);
+			else this.#releaseBurst();
+			return true;
+		}
 		// A blocked loop batches typed keys into one read: those are keys, and are not held further.
 		if (this.isStalled?.()) {
 			this.#releaseBurst();
@@ -744,23 +774,42 @@ export class InputTokenizer {
 			});
 			return true;
 		}
-		const paste = this.#burst;
-		this.#cancelBurst?.();
-		this.#cancelBurst = null;
-		this.#burst = "";
-		if (endsWithTypedEnter(paste)) {
-			this.#sink.paste(paste.slice(0, -1));
-			this.#emitSequence("\r");
-		} else this.#sink.paste(paste);
+		this.#gathering = true;
+		this.#releaseBurst();
 		return true;
 	}
 
+	/** Whether the burst is a paste to gather to its end; it stays one, whatever is read then. */
+	#gathers(burst: string): boolean {
+		this.#gathering ||= this.unmarkedRest !== undefined && isMultilineBurst(burst);
+		return this.#gathering;
+	}
+
+	/** Deliver the gathered paste once no read came for `ms`. */
+	#awaitRest(ms: number, prolonged = false): void {
+		this.#cancelBurst?.();
+		const due = this.#clock.now() + ms;
+		this.#cancelBurst = this.#clock.schedule(ms, () => {
+			this.#cancelBurst = null;
+			if (!prolonged && this.#clock.now() - due >= LATE_READ_MS) this.#awaitRest(LATE_READ_MS, true);
+			else this.#releaseBurst();
+		});
+	}
+
+	/** Deliver the held burst: a paste as one, anything else as the keys it is. */
 	#releaseBurst(): void {
 		this.#cancelBurst?.();
 		this.#cancelBurst = null;
 		const held = this.#burst;
+		const paste = this.#gathering;
 		this.#burst = "";
-		if (held) this.#append(held);
+		this.#gathering = false;
+		if (!paste) {
+			if (held) this.#append(held);
+		} else if (this.unmarkedRest === undefined && endsWithTypedEnter(held)) {
+			this.#sink.paste(held.slice(0, -1));
+			this.#emitSequence("\r");
+		} else this.#sink.paste(held);
 	}
 
 	// ── Bracketed paste ───────────────────────────────────────────────────

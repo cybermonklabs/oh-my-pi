@@ -16,7 +16,7 @@ import { isDarkBackground, type Rgb } from "../caps/color";
 import { detectTerminal } from "../caps/detect";
 import { rawBackspaceIsCtrl, synchronizedOutputOverride } from "../caps/env";
 import type { InputEvent, TerminalCapabilities } from "../contract";
-import { type Clock, systemClock } from "../input/clock";
+import { type Clock, LATE_READ_MS, systemClock } from "../input/clock";
 import { GLYPH_CONFIRMATION_CODEPOINT, GLYPH_SUPPORT_QUERY, glyphRegistrations, parseGlyphReply } from "../glyphs";
 import { InputDecoder, type InputDecoderOptions } from "../input/decoder";
 import type { TerminalReply } from "../input/replies";
@@ -152,9 +152,6 @@ interface UnmarkedInput {
 	/** The last key was a CR: an LF behind it belongs to the same line end. */
 	afterCr: boolean;
 }
-
-/** One more read for input that a blocked loop left unread; longer than the decoder holds a line end for a paste. */
-const LATE_READ_MS = 20;
 
 const nativeConsoleMode: ConsoleMode = {
 	enable: () => enableConsoleVtInput(),
@@ -575,6 +572,7 @@ export class ProcessTerminalInput implements TerminalInput {
 		this.#unmarked = { enter: undefined, cancel: undefined, several: false, restored: false, afterCr: false };
 		// A blocked loop batches typed keys into one read only where a paste would be marked: see `onModeReport`.
 		this.#decoder.isStalled = undefined;
+		this.#decoder.unmarkedRest = this.#probeTimeoutMs;
 		this.#enterRawMode();
 		if (this.#nativeConsole) this.#savedConsoleMode = this.#consoleMode.enable();
 		// Only a console in VT input mode reports what a terminal sends; any other is read through stdin.
@@ -1101,6 +1099,7 @@ export class ProcessTerminalInput implements TerminalInput {
 		const input = this.#unmarked;
 		if (!input) return;
 		this.#unmarked = undefined;
+		this.#decoder.unmarkedRest = undefined;
 		this.#submitUnmarked(input);
 	}
 

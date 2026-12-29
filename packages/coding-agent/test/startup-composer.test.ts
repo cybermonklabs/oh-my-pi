@@ -514,17 +514,17 @@ describe("startup prepaint frame", () => {
 		const startupHost = lease.frame.shell.host;
 		term.type("alpha");
 		term.press("enter");
-		await term.waitFor(() => lease.frame.composer.text() === "alpha");
 		await term.settle();
-		expect(lease.frame.composer.text()).toBe("alpha");
+		// Refused: it ends its line.
+		expect(lease.frame.composer.text()).toBe("alpha\n");
 		term.type(" ");
 		term.paste("one\ntwo");
 		term.type(" omega");
 		term.press("left");
 		await term.settle();
-		expect(lease.frame.composer.text()).toBe("alpha ");
+		expect(lease.frame.composer.text()).toBe("alpha\n ");
 
-		const expectedDraft = "alpha one\ntwo omega";
+		const expectedDraft = "alpha\n one\ntwo omega";
 		const expectedCursor = expectedDraft.length - 1;
 		initTheme({ symbolPreset: "ascii" });
 		cfgComposerShape.set(settings, "box");
@@ -575,8 +575,8 @@ describe("startup prepaint frame", () => {
 			await enteredInit.promise;
 			term.type("alpha");
 			term.press("enter");
-			await term.waitFor(() => mode.composer.text() === "alpha");
 			await term.settle();
+			expect(mode.composer.text().trimEnd()).toBe("alpha");
 			expect(prompt).not.toHaveBeenCalled();
 
 			releaseInit.resolve();
@@ -601,7 +601,7 @@ describe("startup prepaint frame", () => {
 		const lease = await prepaint();
 		term.type("alpha");
 		term.press("enter");
-		await term.waitFor(() => lease.frame.composer.text() === "alpha");
+		await term.settle();
 		const { mode, session } = await adopt(lease);
 		const prompt = vi.spyOn(session, "prompt").mockResolvedValue(true);
 		await mode.init({ suppressWelcomeIntro: true });
@@ -611,18 +611,19 @@ describe("startup prepaint frame", () => {
 		expect(mode.composer.text()).toBe("");
 	});
 
-	it("keeps a draft that was edited after the Enter the start refused", async () => {
+	it.each(["typed", "pasted"])("keeps the line end of the Enter the start refused before %s text", async how => {
 		const lease = await prepaint();
 		term.type("alpha");
 		term.press("enter");
-		term.type(" beta");
-		await term.waitFor(() => lease.frame.composer.text() === "alpha beta");
+		if (how === "typed") term.type("beta");
+		else term.paste("beta");
+		await term.settle();
 		const { mode, session } = await adopt(lease);
 		const prompt = vi.spyOn(session, "prompt").mockResolvedValue(true);
 		await mode.init({ suppressWelcomeIntro: true });
 		await term.settle();
 		expect(prompt).not.toHaveBeenCalled();
-		expect(mode.composer.text()).toBe("alpha beta");
+		expect(mode.composer.text()).toBe("alpha\nbeta");
 	});
 
 	it("keeps two lines typed during the start in the composer, also when each ended in Enter", async () => {
@@ -631,14 +632,16 @@ describe("startup prepaint frame", () => {
 		const prompt = vi.spyOn(session, "prompt").mockResolvedValue(true);
 		term.type("alpha");
 		term.press("enter");
-		term.type(" beta");
+		await term.settle();
 		term.press("enter");
 		await term.settle();
-		expect(mode.composer.text()).toBe("alpha beta");
+		term.type("beta");
+		term.press("enter");
+		await term.settle();
 		await mode.init({ suppressWelcomeIntro: true });
 		await term.settle();
 		expect(prompt).not.toHaveBeenCalled();
-		expect(mode.composer.text()).toBe("alpha beta");
+		expect(mode.composer.text()).toBe("alpha\nbeta");
 	});
 
 	it.each(["alpha\nbeta", "\nalpha\n", "alpha\n"])(

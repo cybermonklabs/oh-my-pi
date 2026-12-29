@@ -84,6 +84,12 @@ export class InputDecoder {
 		this.#relay.isStalled = probe;
 	}
 
+	/** See {@link InputTokenizer.unmarkedRest}. */
+	set unmarkedRest(ms: number | undefined) {
+		this.#main.unmarkedRest = ms;
+		this.#relay.unmarkedRest = ms;
+	}
+
 	/** The partial sequence held for the next read (main stream). */
 	get pending(): string {
 		return this.#main.pending;

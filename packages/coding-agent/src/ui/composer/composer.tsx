@@ -516,8 +516,8 @@ export class Composer {
 	readonly #border = signal<string | undefined>(undefined);
 	readonly #borderFaint = signal(false);
 	readonly #disableSubmit: Signal<boolean>;
-	/** The document revision the first submission was refused at while {@link setDisableSubmit} held them. */
-	#refusedSubmit: number | undefined;
+	/** The last submission refused while {@link setDisableSubmit} held them; `first`: none was refused before it. */
+	#refusedSubmit: { readonly revision: number; readonly first: boolean; readonly broke: boolean } | undefined;
 	readonly #caret: Signal<"drawn" | "terminal">;
 	readonly #slots = signal<ComposerSlots>({});
 	readonly #imeSafeCursor: Signal<boolean>;
@@ -2485,8 +2485,7 @@ export class Composer {
 	/** Send the draft: atoms expanded, the submit transform applied, then the draft cleared into history. */
 	submit(): void {
 		if (this.#disableSubmit()) {
-			// An Enter after more typing ends a second line: the first refusal stays.
-			if (this.#text().trim() !== "") this.#refusedSubmit ??= this.#revision;
+			this.#refuseSubmit();
 			return;
 		}
 		// Sent with its attachments: one still loading holds the submission until it is in.
@@ -2606,7 +2605,22 @@ export class Composer {
 		if (disabled) return;
 		const refused = this.#refusedSubmit;
 		this.#refusedSubmit = undefined;
-		if (sendRefused && refused === this.#revision && !this.expandedText().includes("\n")) this.submit();
+		if (refused?.revision !== this.#revision) return;
+		if (refused.broke) {
+			const end = this.#text().length - 1;
+			this.#change(end, end + 1, "", end, "edit");
+		}
+		if (sendRefused && refused.first && !this.expandedText().includes("\n")) this.submit();
+	}
+
+	/** An Enter that cannot submit yet ends its line, so what is typed or pasted behind it starts the next one. */
+	#refuseSubmit(): void {
+		const text = this.#text();
+		if (text.trim() === "" || this.#refusedSubmit?.revision === this.#revision) return;
+		const first = this.#refusedSubmit === undefined;
+		const broke = this.#cursor() === text.length;
+		if (broke) this.#change(text.length, text.length, "\n", text.length + 1, "edit");
+		this.#refusedSubmit = { revision: this.#revision, first, broke };
 	}
 
 	/** The app's status facts in the native composer. */

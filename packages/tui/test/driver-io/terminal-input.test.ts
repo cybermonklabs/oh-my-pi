@@ -180,6 +180,83 @@ describe("ProcessTerminalInput lifecycle", () => {
 			expect(start(reads, { isLoopStalled: () => true })).toBe(text);
 		});
 
+		describe("a long paste", () => {
+			const LINES = Array.from({ length: 5000 }, (_, n) => `pasted line ${n} of a text that nobody sent\n`);
+			const TEXT = LINES.join("");
+			/** `text` in the reads of a terminal: what the tty held keeps its LF, then 4,095 bytes at a time. */
+			const readsOf = (text: string, held: number): string[] => {
+				const reads = held > 0 ? [text.slice(0, held)] : [];
+				for (let at = held; at < text.length; at += 4095)
+					reads.push(text.slice(at, at + 4095).replaceAll("\n", "\r"));
+				return reads;
+			};
+			const pastes = (h: ReturnType<typeof setup>): string[] =>
+				h.received.flatMap(event => (event.type === "paste" ? [event.paste.text.replace(/\r\n?/g, "\n")] : []));
+
+			it.each([0, 15_360, 148_542, TEXT.length])(
+				"is one paste when the tty held %d of its bytes, on a free and on a blocked loop",
+				held => {
+					for (const isLoopStalled of [() => false, () => true]) {
+						for (const answer of ["behind it", "in its last read"]) {
+							const reads = readsOf(TEXT, held);
+							if (answer === "in its last read") reads.push(`${reads.pop()}\x1b[?2004;1$y${DA1}`);
+							const h = begin({ isLoopStalled });
+							for (const read of reads) {
+								h.feed(read);
+								h.clock.advance(30); // the terminal needs its time to write more
+							}
+							h.settle();
+							turn(h);
+							expect(h.ids()).toEqual(["paste"]);
+							expect(pastes(h)[0] === TEXT).toBe(true);
+						}
+					}
+				},
+			);
+
+			it("is one paste when nothing answers, also when a late timer runs before the rest is read", () => {
+				const h = begin({ probeTimeoutMs: 250 });
+				const [first = "", ...rest] = readsOf(TEXT, 0);
+				h.feed(first);
+				h.clock.block(1000);
+				h.clock.advance(0);
+				h.feed(...rest);
+				h.clock.advance(100);
+				expect(h.received).toEqual([]);
+				h.clock.advance(200);
+				expect(h.ids()).toEqual(["paste"]);
+				expect(pastes(h)[0] === TEXT).toBe(true);
+			});
+
+			it.each([
+				["up", "\x1b[A"],
+				["ctrl+c", "\x03"],
+			])("starts behind a typed line and ends before %s", (id, key) => {
+				const h = begin();
+				h.feed("typed\r");
+				h.clock.advance(20);
+				h.feed("one\rtwo\rth", "ree", key);
+				expect(typed(h)).toBe(`typed\none\ntwo\nthree${key}`);
+				expect(h.ids().slice(-2)).toEqual(["paste", id]);
+			});
+
+			it("reaches the editor when nothing answers, also on a loop that is late every time", () => {
+				const h = begin({ probeTimeoutMs: 250 });
+				h.feed("one\rtwo\rthree");
+				for (let i = 0; i < 3; i++) {
+					h.clock.block(400);
+					h.clock.advance(0);
+				}
+				expect(h.ids()).toEqual(["paste"]);
+			});
+
+			it("reaches the editor in parts when it never ends", () => {
+				const h = begin({ decoder: { pasteByteLimit: 8192 } });
+				for (let at = 0; at < 9; at++) h.feed("endless\r".repeat(512));
+				expect(h.ids()).toEqual(["paste", "paste", "paste", "paste"]);
+			});
+		});
+
 		it("makes the Enter a line break when more is typed behind it", () => {
 			expect(start(["hi\n", "and more"])).toBe("hi\nand more");
 			expect(start(["hi\r", "and more\r"])).toBe("hi\nand more\n");
@@ -219,8 +296,8 @@ describe("ProcessTerminalInput lifecycle", () => {
 			const text = Array.from({ length: 200 }, (_, n) => `pasted line ${n} of a text that nobody sent\n`).join("");
 			const h = begin({ replyTimeoutMs: 5000 });
 			h.input.onInput(() => h.clock.block(1));
-			// The answer shares the read: it waits behind the text for its turn.
-			h.feed(text.replaceAll("\n", "\r") + DA1);
+			// Colored text is no plain paste: its lines go in as keys, and the answer in the same read waits behind them.
+			h.feed(`\x1b[31m${text.replaceAll("\n", "\r")}${DA1}`);
 			for (let i = 0; i < 1000; i++) h.clock.advance(0);
 			expect(h.clock.now()).toBeGreaterThan(5000);
 			expect(typed(h)).toBe(text);
