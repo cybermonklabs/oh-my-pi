@@ -283,6 +283,29 @@ describe("agent bridging across subagent workers", () => {
 		expect(events).toContain("agent_end");
 	}, 60_000);
 
+	it("refuses a worker startup's attach to a parked ref another startup attached first", async () => {
+		// Two revives of one parked ref both reuse it; the startup attach passes `requireDetached`, and main's registry
+		// answers for the worker, so the flag must cross the worker boundary for the later attach to be refused.
+		const { probe } = await startWorker();
+		const parked = AgentRegistry.global().register({
+			id: "Parked",
+			displayName: "Parked",
+			kind: "sub",
+			status: "parked",
+			session: null,
+		});
+		await probe.open("First", {});
+		await probe.open("Second", {});
+		const first = liveRef("First").session;
+		expect(first).not.toBeNull();
+		expect(await probe.attachTo("First", "Parked", true)).toBe(true);
+		expect(await probe.attachTo("Second", "Parked", true)).toBe(false);
+		expect(parked.session).toBe(first);
+		// Without the flag an attach still replaces the session, as callers that move a ref to a new session rely on.
+		expect(await probe.attachTo("Second", "Parked")).toBe(true);
+		expect(parked.session).toBe(liveRef("Second").session);
+	}, 60_000);
+
 	it("republishes the message mirror after a history rewrite that keeps both endpoints", async () => {
 		const { probe } = await startWorker();
 		await probe.open("W1", {});

@@ -93,6 +93,24 @@ describe("AgentLifecycleManager", () => {
 		expect(registry.get("generation-Sub")).toBeUndefined();
 	});
 
+	it("attaches a startup's session to a reused parked ref only while no other startup attached one", () => {
+		const parked = registerIdleSub("reused-Sub", null);
+		registry.setStatus("reused-Sub", "parked", parked);
+		const input = { id: "reused-Sub", displayName: "revive", kind: "sub" as const, session: null };
+		// Two revives of the same parked ref both reuse it.
+		expect(registry.registerIfAvailable(input, parked)).toBe(parked);
+		expect(registry.registerIfAvailable(input, parked)).toBe(parked);
+		const first = makeSessionStub().session;
+		const second = makeSessionStub().session;
+
+		expect(registry.attachSession("reused-Sub", first, undefined, parked, true)).toBe(true);
+		expect(registry.attachSession("reused-Sub", second, undefined, parked, true)).toBe(false);
+		expect(registry.get("reused-Sub")?.session).toBe(first);
+		// The live session's own reattach, after a transcript switch, still goes through.
+		expect(registry.attachSession("reused-Sub", first, "/tmp/reused-Sub-next.jsonl", first)).toBe(true);
+		expect(registry.get("reused-Sub")?.sessionFile).toBe("/tmp/reused-Sub-next.jsonl");
+	});
+
 	it("global() rebinds to the current registry after a lone AgentRegistry reset so release still emits aborted", async () => {
 		// A prior test file constructed the lifecycle global against registry A,
 		// then reset only the registry — the global is now registry B. The stranded

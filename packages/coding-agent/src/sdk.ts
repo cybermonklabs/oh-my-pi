@@ -2916,6 +2916,87 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		if (AgentLifecycleManager.global().isParking(resolvedAgentId, ref)) return;
 		agentRegistry.unregister(resolvedAgentId, ref);
 	};
+	/**
+	 * Take this startup's journal claim, then try its agent id. When a fresh spawn finds the id registered since the
+	 * check at the start, returns the registration to try again once {@link freeAgentIdForSpawn} has reclaimed the id.
+	 * The caller runs that wait itself and ends with {@link confirmRegistration}, so nothing yields between a
+	 * registration and the caller's next step.
+	 */
+	const claimJournalAndRegister = (): (() => void) | undefined => {
+		// This manager now belongs to a running agent loop, which will write its
+		// journal. The claim is taken here rather than at the first append, and
+		// before the registration below, so the journal is known to be open in
+		// this process from the moment anything can see this agent: a roster scan
+		// must not offer a session running here as a revivable transcript, and a
+		// revive must not reopen it. A resumed pane nobody has typed into yet is
+		// as protected as a busy one.
+		//
+		// A startup that fails from here on (the id collision below, an extension
+		// or model failure, a cancelled launch) has no loop to write anything, so
+		// the claim goes back: left standing, it would outlive this call for the
+		// life of the process and divert the next resume of this very journal to
+		// a sibling file. A manager a running caller already owns keeps its claim.
+		startupCleanup.defer(sessionManager.claimForWriting());
+
+		// Pre-register in the global agent registry BEFORE building the system prompt,
+		// so that subagents launched in the same parallel batch can see each other in
+		// their initial `# IRC Peers` block (rendered inside `renderSystemPrompt`).
+		// The session reference is attached after construction below; until then
+		// the ref names the storage that holds its transcript, so a kill in between
+		// writes its tombstone there and not in the process default storage.
+		const registrationInput = {
+			id: resolvedAgentId,
+			displayName: resolvedAgentDisplayName,
+			kind: agentKind,
+			parentId: options.parentAgentId,
+			session: null,
+			sessionFile: sessionManager.getSessionFile() ?? null,
+			status: "running" as const,
+			storage: sessionManager.getStorage(),
+		};
+		registeredAgentRef =
+			options.expectedAgentRef === undefined
+				? agentRegistry.register(registrationInput)
+				: agentRegistry.registerIfAvailable(registrationInput, options.expectedAgentRef);
+		if (registeredAgentRef || options.expectedAgentRef !== null) return undefined;
+		// A fresh spawn collided with an id registered since the check at the
+		// start. If a provably-dead parked corpse holds it, reclaim it so this new
+		// generation can take the id instead of failing forever at construction
+		// (#8490).
+		return () => {
+			registeredAgentRef = agentRegistry.registerIfAvailable(registrationInput, null);
+		};
+	};
+	/**
+	 * Fail a startup refused its agent id. `onRegistered` runs in the same synchronous step as the registration, and
+	 * only while this startup still holds the id.
+	 */
+	const confirmRegistration = (onRegistered?: () => void): void => {
+		if (!registeredAgentRef) {
+			throw new AgentIdOwnedError(resolvedAgentId);
+		}
+		// A reused parked ref remains parked until the new AgentSession is fully
+		// constructed and attached. Startup failure therefore leaves it revivable.
+		hasRegistered = options.expectedAgentRef === undefined || options.expectedAgentRef === null;
+		// Nothing since the registration yielded; a synchronous `registered` listener may still have taken the id back.
+		if (onRegistered && agentRegistry.get(resolvedAgentId) === registeredAgentRef) onRegistered();
+	};
+	/** Install the process-wide snapshots `skill://` and `rule://` read when a caller names no session. */
+	const publishSnapshots = (): void => {
+		setActiveSkills(skills);
+		// Include TTSR rules so `rule://<name>` can resolve them too. They are
+		// registered with the manager and bucketed out before rulebook/always,
+		// so without this a TTSR-only rule (e.g. a triggered builtin) is not
+		// addressable and `rule://` reports "Available: none".
+		setActiveRules([...rulebookRules, ...alwaysApplyRules, ...ttsrManager.getRules()]);
+	};
+	// A top-level startup that names the ref it expects (`expectedAgentRef`: null for a fresh spawn, or the parked
+	// ref it revives) can be refused its id. It takes the id before its custom tools load and publishes its snapshots
+	// in that step, so a startup refused at registration publishes neither fallback list, and one that gets its id
+	// publishes before its custom tools load. A startup that names none replaces whatever holds the id and is never
+	// refused: it publishes before its tools are built and registers before its system prompt is built, as a subagent
+	// registers.
+	const registersEarly = !options.parentTaskPrefix && options.expectedAgentRef !== undefined;
 	const evalKernelOwnerId = `agent-session:${Snowflake.next()}`;
 
 	try {
@@ -3176,19 +3257,15 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		toolSession.getAdvertisedEvalPreludes = () => session?.getAdvertisedEvalPreludes() ?? getEvalPreludes();
 
 		// Wire process-wide internal URL singletons owned by their real classes.
-		// Top-level sessions install the active snapshots; subagents inherit them.
+		// Top-level sessions install the active skill and rule snapshots (one that
+		// registers early when it takes its agent id, below); subagents inherit them.
 		// Artifact and agent-output URLs resolve via `AgentRegistry.global()` —
 		// the protocol handlers walk each ref's `sessionManager.getArtifactsDir()`,
 		// which collapses to the parent's dir for subagents (they adopt the
 		// parent's ArtifactManager) so one lookup hits everything.
 		const getArtifactsDir = () => sessionManager.getArtifactsDir();
 		if (!options.parentTaskPrefix) {
-			setActiveSkills(skills);
-			// Include TTSR rules so `rule://<name>` can resolve them too. They are
-			// registered with the manager and bucketed out before rulebook/always,
-			// so without this a TTSR-only rule (e.g. a triggered builtin) is not
-			// addressable and `rule://` reports "Available: none".
-			setActiveRules([...rulebookRules, ...alwaysApplyRules, ...ttsrManager.getRules()]);
+			if (!registersEarly) publishSnapshots();
 			if (asyncJobManager && !AsyncJobManager.instance()) AsyncJobManager.setInstance(asyncJobManager);
 		}
 		const localProtocolOptions = options.localProtocolOptions ?? {
@@ -3341,6 +3418,18 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// the singleton to the same value is a no-op — keep the gate explicit
 		// to mirror the AsyncJobManager ownership rule.
 		if (mcpManager instanceof MCPManager && !options.parentTaskPrefix) MCPManager.setInstance(mcpManager);
+
+		// A startup that registers early (see `registersEarly`) takes its journal claim and its agent id here, and
+		// publishes its snapshots in the same step: after the caller's extension factories, which can hold a startup
+		// open while another session starts, and before its custom tools load, so their modules and factories start
+		// out reading this session's lists unless a newer startup has published its own since. A startup refused its
+		// id at registration, such as one that outlived its caller while another session took `Main`, publishes neither
+		// fallback list.
+		if (registersEarly) {
+			const registerFreed = claimJournalAndRegister();
+			if (registerFreed && (await freeAgentIdForSpawn(agentRegistry, resolvedAgentId))) registerFreed();
+			confirmRegistration(publishSnapshots);
+		}
 
 		const builtInToolNames = [...toolRegistry.keys()];
 		const inlineExtensions: ExtensionFactory[] = [];
@@ -5035,56 +5124,12 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			}
 		}
 
-		// This manager now belongs to a running agent loop, which will write its
-		// journal. The claim is taken here rather than at the first append, and
-		// before the registration below, so the journal is known to be open in
-		// this process from the moment anything can see this agent: a roster scan
-		// must not offer a session running here as a revivable transcript, and a
-		// revive must not reopen it. A resumed pane nobody has typed into yet is
-		// as protected as a busy one.
-		//
-		// A startup that fails from here on (the id collision below, an extension
-		// or model failure, a cancelled launch) has no loop to write anything, so
-		// the claim goes back: left standing, it would outlive this call for the
-		// life of the process and divert the next resume of this very journal to
-		// a sibling file. A manager a running caller already owns keeps its claim.
-		startupCleanup.defer(sessionManager.claimForWriting());
-
-		// Pre-register in the global agent registry BEFORE building the system prompt,
-		// so that subagents launched in the same parallel batch can see each other in
-		// their initial `# IRC Peers` block (rendered inside `renderSystemPrompt`).
-		// The session reference is attached after construction below; until then
-		// the ref names the storage that holds its transcript, so a kill in between
-		// writes its tombstone there and not in the process default storage.
-		const registrationInput = {
-			id: resolvedAgentId,
-			displayName: resolvedAgentDisplayName,
-			kind: agentKind,
-			parentId: options.parentAgentId,
-			session: null,
-			sessionFile: sessionManager.getSessionFile() ?? null,
-			status: "running" as const,
-			storage: sessionManager.getStorage(),
-		};
-		registeredAgentRef =
-			options.expectedAgentRef === undefined
-				? agentRegistry.register(registrationInput)
-				: agentRegistry.registerIfAvailable(registrationInput, options.expectedAgentRef);
-		if (!registeredAgentRef && options.expectedAgentRef === null) {
-			// A fresh spawn collided with an id registered since the check at the
-			// start. If a provably-dead parked corpse holds it, reclaim it so this new
-			// generation can take the id instead of failing forever at construction
-			// (#8490).
-			if (await freeAgentIdForSpawn(agentRegistry, resolvedAgentId)) {
-				registeredAgentRef = agentRegistry.registerIfAvailable(registrationInput, null);
-			}
+		// Every other startup takes its journal claim and its agent id here, before its system prompt is built.
+		if (!registersEarly) {
+			const registerFreed = claimJournalAndRegister();
+			if (registerFreed && (await freeAgentIdForSpawn(agentRegistry, resolvedAgentId))) registerFreed();
+			confirmRegistration();
 		}
-		if (!registeredAgentRef) {
-			throw new AgentIdOwnedError(resolvedAgentId);
-		}
-		// A reused parked ref remains parked until the new AgentSession is fully
-		// constructed and attached. Startup failure therefore leaves it revivable.
-		hasRegistered = options.expectedAgentRef === undefined || options.expectedAgentRef === null;
 
 		// Partition the initial enabled set for the xd:// transport. Tool instances
 		// remain in the canonical map; only presentation names move between layers.
@@ -6222,6 +6267,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// Attach the live session to the pre-registered ref so peers can route IRC
 		// messages here. Refresh sessionFile in case it was unavailable at pre-register
 		// time. The dispose wrapper below unregisters on teardown (unless parked).
+		// Two startups can reuse one parked ref, so the attach requires it to hold no
+		// session yet: the later one must not replace the session the earlier attached.
 		if (
 			!registeredAgentRef ||
 			!agentRegistry.attachSession(
@@ -6229,6 +6276,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				session,
 				sessionManager.getSessionFile() ?? null,
 				registeredAgentRef,
+				true,
 			) ||
 			!agentRegistry.setStatus(resolvedAgentId, "running", registeredAgentRef)
 		) {
