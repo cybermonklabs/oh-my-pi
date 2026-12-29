@@ -9,7 +9,13 @@
  * `SessionHistoryNotLoadedError` (counted by reducer, reason and record), never another answer. At the same points,
  * the reads the open-time call sites make through reducers (`compareCallSites`) are compared with the readers those
  * call sites read before. The generators stamp entries and the times they write from one clock (`stepTime`).
- * `REDUCER_FIRST`/`REDUCER_LAST` pick the seeds; `REDUCER_REPORT` names a file the counts are written to.
+ * The default corpus is each generator's seeds 1-25 and every seed of 1-1000 that reaches a line seeds 1-25 do not
+ * (`COVERING_SEEDS`). It must reach every typed refusal (`REFUSALS`), every call-site answer that seeds 1-1000 find not
+ * empty (`CALL_SITE_ANSWERS`) and a date and cwd placement, or the generator's test fails: a read the corpus stops
+ * reaching is a check it stops making. `REDUCER_FIRST`/`REDUCER_LAST` pick a range of seeds instead (`REDUCER_FIRST`
+ * alone runs to seed 1000, as before), with no such floor; seeds 1-1000 are the full sweep the corpus was measured
+ * against (`REDUCER_LAST=1000`, about 6 minutes). `REDUCER_REPORT` names a file the counts are written to: `first`
+ * and `last` as before, and for each generator that ran the seeds it started, counted and named past `first`-`last`.
  */
 import { afterAll, beforeAll, describe, expect, it, setSystemTime } from "bun:test";
 import { compactionKeptStart } from "@oh-my-pi/pi-agent-core/compaction";
@@ -36,8 +42,75 @@ import { branchTimeReducer } from "./session-reducers-extension";
 import * as r3 from "./resume-record-sequence-fixture";
 
 registerSessionReducer(branchTimeReducer, { owner: `${import.meta.dir}/session-reducers-extension.ts` });
-const first = Number(process.env.REDUCER_FIRST ?? 1);
-const last = Number(process.env.REDUCER_LAST ?? 1000);
+/**
+ * Either picks a range of seeds, from seed 0 on, instead of the default corpus; `REDUCER_FIRST` alone still runs to
+ * seed 1000. A bound is decimal digits only: a blank, signed or other bound, or a range that names no seed, is refused
+ * rather than run as seed 0 or an empty pass. `range` picks the default, not an equality test on an environment
+ * variable: `scripts/ci-test-ts.ts` reads that as an assignment and runs the file in its singleton bucket.
+ */
+const range = process.env.REDUCER_FIRST !== undefined || process.env.REDUCER_LAST !== undefined;
+const bound = (value: string | undefined, unset: number): number =>
+	value === undefined ? unset : /^\d+$/.test(value) ? Number(value) : Number.NaN;
+const first = bound(process.env.REDUCER_FIRST, 1);
+const last = bound(process.env.REDUCER_LAST, range ? 1000 : 25);
+if (range && !(Number.isSafeInteger(first) && Number.isSafeInteger(last) && first <= last)) {
+	const given = ["REDUCER_FIRST", "REDUCER_LAST"]
+		.map(name => `${name}=${JSON.stringify(process.env[name])}`)
+		.join(" ");
+	throw new Error(`${given} (seeds ${first}-${last}) names no seed`);
+}
+/**
+ * The seeds of 1-1000 that reach a line seeds 1-25 do not, all of them, on this line's production code. A hidden
+ * recall message that repeats a recall from before the cut, a typed refusal (`recall-entry.ts`): 344 of r3, 721 and
+ * 924 of fable. An assistant turn whose unanswered tool calls `buildSessionContext` drops while it keeps the rest of
+ * the turn: 501, 942, 983 and 986 of r3. A call id past the twelfth distinct one, which grows the exit diagnostics'
+ * table (`exit-diagnostics.ts`): 188 of r3. A default model a context build reads from an assistant reply, no explicit
+ * default model change among the entries it read: 462 and 491 of r3, and ten seeds of fable. The thinking level before
+ * a model change that a retry-fallback hop reaches back to: seven seeds of r3 and eleven of fable. Measured on
+ * 2026-12-29 by a run of seeds 1-1000 that logged the seeds reaching each such line, and by the line coverage and
+ * per-file function-hit counts of seeds 1-1000, of seeds 1-25 and of this corpus, which are equal for seeds 1-1000
+ * and this corpus.
+ */
+const COVERING_SEEDS = {
+	r3: [183, 188, 326, 344, 349, 390, 462, 491, 501, 763, 784, 909, 942, 983, 986],
+	fable: [
+		38, 88, 93, 129, 242, 244, 247, 260, 280, 301, 382, 390, 406, 440, 441, 657, 662, 721, 820, 872, 924, 959, 997,
+	],
+};
+type GeneratorName = keyof typeof COVERING_SEEDS;
+/** The typed refusals of each generator's seeds 1-1000, as `reducer / reason`; each is reached from both records. */
+const REFUSALS: Record<GeneratorName, readonly string[]> = {
+	r3: [
+		"core.memory-recall / a hidden recall message repeats a recall from before the cut",
+		"core.memory-recall / a recall text from before the cut",
+		"core.memory-transcript / a first append's tool result from before the cut",
+		"core.model-context / compaction <id> keeps an entry from before the cut",
+	],
+	fable: [
+		"core.memory-recall / a hidden recall message repeats a recall from before the cut",
+		"core.memory-recall / a recall text from before the cut",
+		"core.memory-transcript / a first append's tool result from before the cut",
+	],
+};
+const RECORD_MODES = ["anew", "composed"] as const;
+/** The answers of `callSiteAnswers` that are not empty at some compaction of each generator's seeds 1-1000. */
+const CALL_SITE_ANSWERS = [
+	"restorable",
+	"restoreAbort",
+	"restoreResults",
+	"switchAbort",
+	"modelCandidates",
+	"hasThinkingEntry",
+	"hasServiceTierEntry",
+] as const;
+/**
+ * A seed (both recall modes) took 0.26 s run alone on a loaded 288-core box, and 0.36 s in a cluster pod in this
+ * file's ten-file chunk of `bun run test`, which runs each chunk with `--parallel=1` and twelve chunks at once
+ * (8f4e9c8e, 2026-12-29). A test gets 2 s a seed, so one that turns about six times slower fails; a timer holds no
+ * more than 2^31 - 1 ms.
+ */
+const MS_PER_SEED = 2_000;
+const timeoutOf = (name: GeneratorName): number => Math.min(seedCount(name) * MS_PER_SEED, 2 ** 31 - 1);
 /** `dateCwdAnswered`: the compactions where the branch holds a date and cwd reminder placement since its last `/clear`. */
 const comparisons = { compactions: 0, reads: 0, dateCwdAnswered: 0, dateCwdPlacements: 0 };
 /** Typed errors by `reducer / reason / record`. */
@@ -47,6 +120,8 @@ const fences = new Map<string, number>();
  * compactions where the reader's answer was not empty (not `undefined`, `false` or an empty list).
  */
 const callSites = { reads: 0, fenced: {} as Record<string, number>, nonEmpty: {} as Record<string, number> };
+/** What each generator's test ran, for the report: how many seeds it started, and those past `first`-`last`. */
+const ran = new Map<GeneratorName, { seeds: number; covering: number[] }>();
 let peakRss = 0;
 
 beforeAll(() => {
@@ -54,14 +129,10 @@ beforeAll(() => {
 });
 afterAll(async () => {
 	setSystemTime();
-	expect(readerComparisons.size, "independent reader comparisons must run").toBeGreaterThan(0);
-	for (const [key, coverage] of readerComparisons) {
-		expect(coverage.full, `${key}: full-history oracle coverage`).toBeGreaterThan(0);
-		expect(coverage.resumed + coverage.fenced, `${key}: record answer or typed fence coverage`).toBeGreaterThan(0);
-	}
 	const summary = {
 		first,
 		last,
+		generators: Object.fromEntries(ran),
 		...comparisons,
 		callSites,
 		readerComparisons: Object.fromEntries(readerComparisons),
@@ -71,6 +142,12 @@ afterAll(async () => {
 	};
 	console.log(JSON.stringify(summary));
 	if (process.env.REDUCER_REPORT) await Bun.write(process.env.REDUCER_REPORT, `${JSON.stringify(summary, null, 2)}\n`);
+	expect(readerComparisons.size, "independent reader comparisons must run").toBeGreaterThan(0);
+	for (const [key, coverage] of readerComparisons) {
+		expect(coverage.full, `${key}: full-history oracle coverage`).toBeGreaterThan(0);
+		expect(coverage.resumed + coverage.fenced, `${key}: record answer or typed fence coverage`).toBeGreaterThan(0);
+	}
+	expect(comparisons.compactions, "this file's own comparisons must run").toBeGreaterThan(0);
 });
 
 function observeMemory(): void {
@@ -132,8 +209,63 @@ interface Generator {
 	appendRandom(session: SessionManager, random: Rng, step: number, hidden: boolean): void;
 }
 
-function compareSeeds(generator: Generator, name: string): void {
-	for (let seed = first; seed <= last; seed++) {
+/**
+ * The seeds of `name`'s corpus in order, one at a time: the range `REDUCER_FIRST`/`REDUCER_LAST` name, else 1-25 and
+ * `COVERING_SEEDS`. A range of any width holds no list of its own.
+ */
+function* seedsOf(name: GeneratorName): IterableIterator<number> {
+	for (let seed = first; seed <= last; seed++) yield seed;
+	if (range) return;
+	for (const seed of COVERING_SEEDS[name]) if (seed < first || seed > last) yield seed;
+}
+
+/** How many seeds `name`'s corpus holds, for its timeout. */
+function seedCount(name: GeneratorName): number {
+	const covering = range ? 0 : COVERING_SEEDS[name].filter(seed => seed < first || seed > last).length;
+	return last - first + 1 + covering;
+}
+
+/** The counts a generator's test adds to: typed refusals, non-empty call-site answers, placements, compactions. */
+interface CoverageCounts {
+	readonly fences: ReadonlyMap<string, number>;
+	readonly answers: Readonly<Record<string, number>>;
+	readonly dateCwd: number;
+	readonly compactions: number;
+}
+
+function coverageCounts(): CoverageCounts {
+	return {
+		fences: new Map(fences),
+		answers: { ...callSites.nonEmpty },
+		dateCwd: comparisons.dateCwdAnswered,
+		compactions: comparisons.compactions,
+	};
+}
+
+/**
+ * The floor of what `name`'s corpus must reach, as the run of seeds 1-1000 measured it: every typed refusal from both
+ * records, every call-site answer seeds 1-1000 find not empty, and a compaction holding a date and cwd placement. A
+ * corpus that stops reaching one of these stops checking it, and would pass in silence. A named seed range claims no
+ * floor; every test must compare compactions of its own.
+ */
+function checkCoverage(name: GeneratorName, before: CoverageCounts): void {
+	expect(comparisons.compactions - before.compactions, `${name}: compactions this test compared`).toBeGreaterThan(0);
+	if (range) return;
+	const wanted = REFUSALS[name].flatMap(reason => RECORD_MODES.map(mode => `${reason} / ${mode}`));
+	const refusals = wanted.filter(key => (fences.get(key) ?? 0) === (before.fences.get(key) ?? 0));
+	expect(refusals, `${name}: typed refusals its corpus no longer reaches`).toEqual([]);
+	const answers = CALL_SITE_ANSWERS.filter(key => (callSites.nonEmpty[key] ?? 0) === (before.answers[key] ?? 0));
+	expect(answers, `${name}: call-site answers its corpus no longer reaches`).toEqual([]);
+	expect(comparisons.dateCwdAnswered - before.dateCwd, `${name}: compactions holding a placement`).toBeGreaterThan(0);
+}
+
+function compareSeeds(generator: Generator, name: GeneratorName): void {
+	const counts = { seeds: 0, covering: [] as number[] };
+	ran.set(name, counts);
+	const before = coverageCounts();
+	for (const seed of seedsOf(name)) {
+		counts.seeds++;
+		if (seed < first || seed > last) counts.covering.push(seed);
 		for (const hidden of [false, true]) {
 			const random = generator.seeded(seed);
 			const session = SessionManager.inMemory();
@@ -158,10 +290,11 @@ function compareSeeds(generator: Generator, name: string): void {
 		}
 		if (seed % 25 === 0) Bun.gc(true);
 	}
-	console.log(JSON.stringify({ generator: name, first, last, ...comparisons, peakRss }));
+	console.log(JSON.stringify({ generator: name, seeds: counts.seeds, ...comparisons, peakRss }));
+	checkCoverage(name, before);
 }
 
 describe("session reducers against the readers they replace", () => {
-	it("on the r3 generator", () => compareSeeds(r3, "r3"), 3_600_000);
-	it("on the fable generator", () => compareSeeds(r2, "fable"), 3_600_000);
+	it("on the r3 generator", () => compareSeeds(r3, "r3"), timeoutOf("r3"));
+	it("on the fable generator", () => compareSeeds(r2, "fable"), timeoutOf("fable"));
 });
