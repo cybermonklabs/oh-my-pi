@@ -1,4 +1,5 @@
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
+import { boardMotion } from "../../../ui/print-rows";
 import { ensureTheme } from "../../../ui/theme/service";
 import { replaceTabs, truncateToWidth } from "../../../utils/text-width";
 
@@ -82,7 +83,8 @@ export function createLiveBoard(
 		const { width, maxRows } = dimensions();
 		ensureTheme();
 		const frames = currentTheme().symbols.activityFrames;
-		let lines = render(frames[frame % frames.length] ?? "*", width);
+		const shown = boardMotion().spinnerInterval > 0 ? frame % frames.length : 0;
+		let lines = render(frames[shown] ?? "*", width);
 		if (lines.length > maxRows) {
 			lines = [...lines.slice(0, maxRows - 1), `… +${lines.length - (maxRows - 1)} more`];
 		}

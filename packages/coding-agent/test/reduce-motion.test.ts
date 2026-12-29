@@ -14,6 +14,7 @@ import {
 	cfgTuiMaxFps,
 	cfgTuiSpinnerInterval,
 } from "@oh-my-pi/pi-coding-agent/modes/settings";
+import { createLiveBoard, type LiveBoardOutput } from "@oh-my-pi/pi-coding-agent/modes/view-model/chrome/live-board";
 import { MCPAddWizardModel } from "@oh-my-pi/pi-coding-agent/ui/overlays/panels/mcp-add-wizard-model";
 import { resetProviderAutoRefreshGuard } from "@oh-my-pi/pi-coding-agent/ui/overlays/pickers/model-hub-state";
 import { createSurface, jsx, signal, type SurfaceTemplate } from "@oh-my-pi/pi-tui";
@@ -22,6 +23,7 @@ import { renderBlock } from "@oh-my-pi/pi-tui/term/render";
 import { createTestTerminal, type TestTerminal } from "@oh-my-pi/pi-tui/testing/terminal";
 import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
 import { setCurrentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
+import { createCleanseStatusBoard } from "../src/cleanse/cli-board";
 import { mcpConnectingBlock } from "../src/modes/controllers/mcp-blocks";
 import { MCPAddWizard } from "../src/ui/overlays/panels/mcp-add-wizard";
 import { ModelHub } from "../src/ui/overlays/pickers/model-hub";
@@ -189,6 +191,39 @@ describe("reduce motion", () => {
 			expect(new Set(screens()).size).toBe(3);
 		} finally {
 			term.dispose();
+		}
+	});
+
+	it.each([
+		["omp bench", (output: LiveBoardOutput) => createLiveBoard(spinner => [`${spinner} running`], output)],
+		[
+			"omp cleanse",
+			(output: LiveBoardOutput) => {
+				const board = createCleanseStatusBoard(output);
+				board.phase("Resolving model");
+				return board;
+			},
+		],
+	])("keeps the live board of %s still once its settings are loaded", async (_name, open) => {
+		await Settings.init({ inMemory: true });
+		vi.useFakeTimers();
+		const written: string[] = [];
+		const output = { isTTY: true, columns: 80, rows: 24, write: (text: string) => written.push(text) > 0 };
+		const board = open(output);
+		/** What three repaints in a row write. */
+		const repaints = () =>
+			[80, 80, 80].map(ms => {
+				vi.advanceTimersByTime(ms);
+				return Bun.stripANSI(written.at(-1)!);
+			});
+		try {
+			expect(new Set(repaints()).size).toBe(3);
+			cfgDisplayReduceMotion.override(Settings.instance, "on");
+			const still = repaints();
+			expect(still[0]).toMatch(/running|Resolving model/);
+			expect(new Set(still).size).toBe(1);
+		} finally {
+			board.close();
 		}
 	});
 
