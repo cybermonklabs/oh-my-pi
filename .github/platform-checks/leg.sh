@@ -90,17 +90,25 @@ if [ "${RUNNER_OS:-}" = Linux ]; then
 		sudo chmod o+x "$d" || fail "cannot open $d to every user"
 		d=$(dirname "$d")
 	done
+	# The probe runs the binary: a file this user can stat, and can even see as executable, may
+	# still fail to run (a file whose interpreter is missing exits 127), so only `obash --version`
+	# returning 0 reads as "reaches". Anything else is no reading of the path and reads UNKNOWN:
+	# an archive of another crate carries no obash, and GitHub's runner user cannot write
+	# /proc/self/uid_map, so the user legs read UNKNOWN there (the tests that need such a
+	# namespace skip themselves on those legs; the root legs are the ones this opens the path
+	# for, and a leg whose own tests say nothing about the path is not failed for the probe).
 	bin=$CARGO_TARGET_DIR/debug/obash
-	[ -e "$bin" ] || bin=$CARGO_TARGET_DIR/debug
 	d=$CARGO_TARGET_DIR/debug dirs=
 	while [ "$d" != / ]; do dirs="$(stat -c '%a %u:%g %n' "$d")${dirs:+; $dirs}" d=$(dirname "$d"); done
-	# shellcheck disable=SC2016 # the inner sh expands $1
-	ns=$(as_who unshare --user --map-root-user /bin/sh -c \
-		'if test -x "$1"; then echo "reaches $1"; else echo "does not reach $1: $(ls -d "$1" 2>&1)"; fi' \
-		sh "$bin" 2>&1 | tr '\n' ' ')
-	# A probe that did not run reads UNKNOWN, never as a reading: GitHub's runner user cannot
-	# write /proc/self/uid_map here, so its legs report the refusal (the tests that need such a
-	# namespace skip themselves there; the root legs are the ones this opens the path for).
+	if [ -e "$bin" ]; then
+		# shellcheck disable=SC2016 # the inner sh expands $1
+		ns=$(as_who unshare --user --map-root-user /bin/sh -c \
+			'out=$(timeout 20 "$1" --version 2>&1); rc=$?
+if [ "$rc" = 0 ]; then echo "reaches $1: $out"; else echo "does not reach $1: exit $rc: ${out:-$(ls -l "$1" 2>&1)}"; fi' \
+			sh "$bin" 2>&1 | tr '\n' ' ')
+	else
+		ns="no obash in this archive"
+	fi
 	case $ns in "reaches "* | "does not reach "*) ;; *) ns="UNKNOWN, the probe did not run: $ns" ;; esac
 	echo "REACH $PC_WHO: root of a user namespace $ns; directories: $dirs"
 	echo "reach=$ns" >> "$meta"
