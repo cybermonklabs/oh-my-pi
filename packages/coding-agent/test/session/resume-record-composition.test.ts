@@ -62,6 +62,7 @@ import { registerCarryRule } from "@oh-my-pi/pi-coding-agent/session/cold-entry-
 import { coreSessionReducers } from "@oh-my-pi/pi-coding-agent/session/core-reducers";
 import { dateCwdPlacementsReducer } from "@oh-my-pi/pi-coding-agent/session/date-cwd-reminder";
 import { restorableTurnReducer, turnTailReducer } from "@oh-my-pi/pi-coding-agent/session/exit-diagnostics";
+import { SKILL_PROMPT_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { branchFactsReducer, sessionFactsReducer } from "@oh-my-pi/pi-coding-agent/session/open-facts";
 import { promptCacheReducer } from "@oh-my-pi/pi-coding-agent/session/prompt-cache-observation";
 import * as resumeRecordModule from "@oh-my-pi/pi-coding-agent/session/resume-record";
@@ -126,11 +127,12 @@ import {
 	usageOrigins,
 } from "./composition-bounds";
 import { type RolloverWriter, rolloverWriter } from "./composition-rollover";
+import { cardEventKey, cardTimesRows, keptTodoTasks } from "./plugin-states";
 import { entriesReader } from "./reducer-readers";
 import { ReplayDoubtOracle } from "./resume-replay/doubt-oracle";
 import { ReplayPositionOracle, replayScopeRecord } from "./resume-replay/position-oracle";
 import { PLUGIN_REDUCERS as REGISTERED_PLUGIN_REDUCERS } from "./resume-replay/plugin-size-fixture";
-import { openFullReference } from "./resume-tail-fixture";
+import { assistant, openFullReference, toolResult } from "./resume-tail-fixture";
 import { FENCED, onlyRecordOf, type ResumedView, resumedRead } from "./resumed-readers";
 
 const NOW = Date.parse("2026-12-18T00:00:00Z");
@@ -440,9 +442,11 @@ const PLUGIN_REDUCERS = [
 	"pi-envoy.held-notices",
 	"pi-envoy.consumer-state",
 	"pi-envoy.stale-asks",
+	"pi-envoy.todo-plan",
 	"pi-legion.workspace-notices",
 	"pi-legion.trial-journal",
 	"pi-legion.vendor-base-record",
+	"pi-legion.first-task",
 ];
 const HOUR = 3_600_000;
 /**
@@ -714,6 +718,16 @@ function noCases(): HindsightCases {
 	};
 }
 
+/** A to-do list as `pi-envoy.todo-plan` answers it: the tasks it keeps, how many follow them, and whether all ended. */
+interface TodoPlan {
+	readonly entries: readonly { content: string; status: string; phase: string }[];
+	readonly omitted: number;
+	readonly finished: boolean;
+}
+
+/** The answer of a list without tasks, or of no list. */
+const NO_TODO: TodoPlan = { entries: [], omitted: 0, finished: false };
+
 /**
  * What the generator wrote of the plugins' entry kinds and where their bounds drop rows, by its own account: with the
  * plugins loaded, every case must occur. A bound is passed at a compaction whose cut follows more rows than the
@@ -793,6 +807,29 @@ interface PluginCases {
 	vendorExposuresOffBranch: number;
 	/** Composed records whose span from the previous record's cut holds an exposure. */
 	vendorExposuresOnPreviousRecord: number;
+	/**
+	 * Compactions before whose cut the branch's newest to-do list holds a task, and a turn started after it there, or
+	 * none did: `pi-envoy.todo-plan` keeps which.
+	 */
+	todoListsFollowed: number;
+	todoListsUnfollowed: number;
+	/** Of those, lists past what the state keeps. */
+	todoListsPastLimit: number;
+	/** Compactions before whose cut the file's newest to-do list, one with tasks, lies on a branch the session left. */
+	todoListsOffBranch: number;
+	/** Composed records whose span from the previous record's cut holds no list, where the one before it has tasks. */
+	todoListsFromPreviousRecord: number;
+	/** Compactions before whose cut the branch holds no task: `pi-legion.first-task` keeps that none was given. */
+	cutsBeforeFirstTask: number;
+	/** Of those, compactions before whose cut a branch the session left holds one. */
+	firstTasksOffBranch: number;
+	/** Composed records whose span from the previous record's cut holds the branch's first task. */
+	firstTasksOnPreviousRecord: number;
+	/**
+	 * Compactions before whose cut the branch's only tasks are commands, whose prompt is no user message, and the
+	 * reflections on them.
+	 */
+	tasksWithoutUserMessage: number;
 	/** Delivery ledgers restored from a resume over a record and compared with one restored from every entry. */
 	ledgerRestores: number;
 	/** Frames those ledgers answered only once their omissions loaded every entry. */
@@ -892,6 +929,15 @@ function noPluginCases(): PluginCases {
 		recordsAfterVendorExposure: 0,
 		vendorExposuresOffBranch: 0,
 		vendorExposuresOnPreviousRecord: 0,
+		todoListsFollowed: 0,
+		todoListsUnfollowed: 0,
+		todoListsPastLimit: 0,
+		todoListsOffBranch: 0,
+		todoListsFromPreviousRecord: 0,
+		cutsBeforeFirstTask: 0,
+		firstTasksOffBranch: 0,
+		firstTasksOnPreviousRecord: 0,
+		tasksWithoutUserMessage: 0,
 		ledgerRestores: 0,
 		ledgerFramesWaited: 0,
 		absentFramesWaited: 0,
@@ -1097,11 +1143,11 @@ interface FenceLoad {
 }
 
 /**
- * What the resumed opens and the records of a run showed beyond the generator's cases: for each reducer the list of
- * dispatch://INFRA-7923/comment/e1498f12-752d-4e1f-af1f-28ef749992ea changes, how often an entry touched a key its state
- * dropped before an earlier cut; how often a Hindsight marker or pending record named an entry before a record's cut
- * that the record's `core.memory-transcript` journal dropped; the three doubt shapes with the reads each fenced; and
- * each record built from every entry after `core.usage` refused, with the copy that left its state uncertain.
+ * What the resumed opens and the records of a run showed beyond the generator's cases: for each of
+ * {@link TOUCHED_AGAIN_REDUCERS}, how often an entry touched a key its state dropped before an earlier cut; how often a
+ * Hindsight marker or pending record named an entry before a record's cut that the record's `core.memory-transcript`
+ * journal dropped; the three doubt shapes with the reads each fenced; and each record built from every entry after
+ * `core.usage` refused, with the copy that left its state uncertain.
  */
 interface ResumeChecks {
 	touchedAgain: Record<string, number>;
@@ -1228,6 +1274,10 @@ function onUncappedRecords(
  * the ledger's reader refuses. One session in eight, by draws of a third such stream, runs under pi-legion's vendor base
  * trial: a request journals its exposure where the branch's newest one differs, at times followed by a Task child's
  * record in the same journal, and half of its branch switches leave the file's newest exposure on the branch they left.
+ * One session in eight, by draws of a fourth such stream, is a worker that other agents' cards wake: no person writes to
+ * it before its first or second compaction, half of its first tasks lie on a branch it then leaves, and a person at times
+ * starts a run with a command. It keeps a to-do list, at times past what the live view's state holds, and half of its
+ * branch switches leave the file's newest list behind.
  * At each compaction and at the head, a delivery ledger restored from a resume over the newest record must answer every
  * frame as one restored from every entry, with a frame no entry names that hits a dropped slice's filter where the
  * omissions are dense.
@@ -1485,6 +1535,71 @@ async function hindsightSession(seed: number, leg: Leg): Promise<void> {
 				pluginCases.recordsAfterVendorExposure++;
 			}
 		};
+		// A worker's choices come from another stream of their own, as the trial's do: no session of
+		// `CARD_READS_REGRESSION_SEEDS` is one either.
+		const workNext = seeded(seed + 0xb9b9_b9b9);
+		const worker = plugins ? workNext() < 1 / 8 : false;
+		// The compactions written before a person writes to the session.
+		let personAfter = worker ? 1 + Math.floor(workNext() * 2) : 0;
+		// The entries that give the session a task, each with whether it is a user message, and those that start a turn.
+		const tasks: { id: string; userMessage: boolean }[] = [];
+		const turnStarts: { id: string }[] = [];
+		const holdsTask = () => {
+			const onBranch = new Set(session.getBranch().map(entry => entry.id));
+			return tasks.some(row => onBranch.has(row.id));
+		};
+		// Each to-do list written, with what `pi-envoy.todo-plan` answers of it, and whether none is written before the
+		// next compaction.
+		const todoLists: { id: string; plan: TodoPlan }[] = [];
+		let todoHeld = false;
+		const todoCall = (op: string, phases: unknown[]) => {
+			step();
+			const { toolCallId, ...result } = toolResult("todo", { op, phases });
+			const caller = session.appendMessage({
+				...assistant("", "anthropic", "claude-pod"),
+				content: [{ type: "toolCall", id: toolCallId, name: "todo", arguments: { op } }],
+				stopReason: "toolUse",
+			});
+			callers.set(toolCallId, [caller]);
+			step();
+			const id = session.appendMessage({ ...result, toolCallId });
+			callOf.set(id, caller);
+			return id;
+		};
+		/**
+		 * A worker's new to-do list, written by the agent or, one time in four, by a person: up to four tasks, or one time
+		 * in ten each 120 short ones and 100 long ones, past the tasks and the bytes the state keeps. An open list is open
+		 * by its last task alone. A view of a list follows at times, which is no new list.
+		 */
+		const writeTodoList = () => {
+			const serial = todoLists.length;
+			const roll = workNext();
+			const count = roll < 0.1 ? 120 : roll < 0.2 ? 100 : 1 + Math.floor(workNext() * 4);
+			const length = roll >= 0.1 && roll < 0.2 ? 400 : 20;
+			const finished = workNext() < 0.5;
+			const name = `work ${serial}`;
+			const listed = Array.from({ length: count }, (_, n) => ({
+				content: `list ${serial} task ${n}`.padEnd(length, "."),
+				status: finished || n < count - 1 ? "completed" : "in_progress",
+			}));
+			const phases = [{ name, tasks: listed }];
+			let id: string;
+			if (workNext() < 0.25) {
+				step();
+				id = session.appendCustomEntry("user_todo_edit", { phases });
+			} else id = todoCall("init", phases);
+			const kept = keptTodoTasks(listed.map(task => ({ ...task, phase: name })));
+			todoLists.push({ id, plan: { entries: kept, omitted: count - kept.length, finished } });
+			if (workNext() < 0.3) todoCall("view", [{ name: "viewed", tasks: [] }]);
+		};
+		/** What the branch's newest to-do list and the turns after it make `pi-envoy.todo-plan` answer. */
+		const todoPlan = () => {
+			const at = new Map(session.getBranch().map((entry, index) => [entry.id, index]));
+			const newest = todoLists.findLast(row => at.has(row.id));
+			const from = newest && at.get(newest.id)!;
+			const followed = from !== undefined && turnStarts.some(row => (at.get(row.id) ?? -1) > from);
+			return { plan: newest?.plan ?? NO_TODO, followed };
+		};
 		// One session in six spends on side calls past the two buckets of 1,024 origins a usage state keeps, and one in
 		// seven appends to a bank that refuses most writes, whose person writes every few dozen entries, so a document's
 		// refusals pass the 16 a state keeps.
@@ -1505,7 +1620,7 @@ async function hindsightSession(seed: number, leg: Leg): Promise<void> {
 		// The heads that branch switches left, each with whether it lay on a side branch, and whether the leaf does.
 		const abandoned: { id: string; side: boolean }[] = [];
 		let onSideBranch = false;
-		// The keys each reducer the e1498f12 list changes dropped before a cut, and the entries checked for touching them.
+		// The keys each of TOUCHED_AGAIN_REDUCERS dropped before a cut, and the entries checked for touching them.
 		const droppedSoFar = new Map<string, Set<string>>(TOUCHED_AGAIN_REDUCERS.map(id => [id, new Set()]));
 		let touchesScanned = 0;
 		// The newest record's cut and the entries its `core.memory-transcript` journal holds from before it.
@@ -1597,9 +1712,14 @@ async function hindsightSession(seed: number, leg: Leg): Promise<void> {
 		 * or after its newest compaction, so the next entry starts a side branch; an event follows, so the file's last
 		 * line holds the new leaf as a reopen reads it. Half of a vendor base trial's moves leave an exposure of their own
 		 * behind, and the decision then stays the one the new branch records until its next compaction: a request journals
-		 * nothing before it, so the file's newest exposure is not the branch's.
+		 * nothing before it, so the file's newest exposure is not the branch's. Half of a worker's moves leave a to-do list
+		 * behind the same way. A move goes to `to` where it names an entry.
 		 */
-		const switchBranch = () => {
+		const switchBranch = (to?: string) => {
+			if (worker && workNext() < 0.5) {
+				writeTodoList();
+				todoHeld = true;
+			}
 			const leavesExposure = vendorTrial && vendorNext() < 0.5;
 			if (leavesExposure) {
 				vendorHeld = true;
@@ -1607,8 +1727,8 @@ async function hindsightSession(seed: number, leg: Leg): Promise<void> {
 				journalVendorBase();
 			}
 			const path = session.getBranch();
-			const back = abandoned.length > 0 && next() < 0.4 ? abandoned.pop()! : undefined;
-			const target = back?.id ?? path[path.length - 2 - int(Math.min(300, path.length - 2))]!.id;
+			const back = to === undefined && abandoned.length > 0 && next() < 0.4 ? abandoned.pop()! : undefined;
+			const target = to ?? back?.id ?? path[path.length - 2 - int(Math.min(300, path.length - 2))]!.id;
 			abandoned.push({ id: path.at(-1)!.id, side: onSideBranch });
 			session.branch(target);
 			onSideBranch = back ? back.side : true;
@@ -1641,7 +1761,8 @@ async function hindsightSession(seed: number, leg: Leg): Promise<void> {
 			step();
 			const kind = int(7);
 			if (kind === 0) {
-				session.appendCustomEntry("user_todo_edit", { phases: [{ name: `phase ${written}`, tasks: [] }] });
+				const phases = [{ name: `phase ${written}`, tasks: [] }];
+				todoLists.push({ id: session.appendCustomEntry("user_todo_edit", { phases }), plan: NO_TODO });
 			} else if (kind === 1) {
 				for (let calls = usageHeavy ? 400 + int(401) : 1; calls > 0; calls--) {
 					const id = session.appendModelUsage(
@@ -1797,6 +1918,8 @@ async function hindsightSession(seed: number, leg: Leg): Promise<void> {
 				content: `request ${userTurns}${newestRequestLarge ? ` ${"about the parser ".repeat(1_300)}` : ""}`,
 				timestamp,
 			});
+			tasks.push({ id, userMessage: true });
+			turnStarts.push({ id });
 			if (plugins) {
 				// The turn's origin, and for a Dispatch message delivered as the turn, its take.
 				const origin = next() < 0.5 ? "dispatch" : "interactive";
@@ -1814,6 +1937,34 @@ async function hindsightSession(seed: number, leg: Leg): Promise<void> {
 			lastMessageKey = `user@${timestamp}`;
 			sinceUser = 0;
 			retainDue = true;
+		};
+		/**
+		 * A person's start of a worker's run: a message, or one time in four a command, whose prompt is a custom message
+		 * that started the turn. pi-legion's reflection on it follows half of the first tasks.
+		 */
+		const personToWorker = (first: boolean) => {
+			if (workNext() < 0.25) {
+				step();
+				const id = session.appendCustomMessageEntry(
+					SKILL_PROMPT_MESSAGE_TYPE,
+					`the skill's prompt ${written}`,
+					true,
+					undefined,
+					"user",
+					undefined,
+					undefined,
+					true,
+				);
+				tasks.push({ id, userMessage: false });
+				turnStarts.push({ id });
+				sinceUser = 0;
+			} else user();
+			if (first && workNext() < 0.5) {
+				step();
+				const reflection = JSON.stringify({ memoryReflection: `recalled for the task at ${written}` });
+				const id = session.appendCustomMessageEntry("legion-first-reflection", reflection, false, { status: "ok" });
+				tasks.push({ id, userMessage: false });
+			}
 		};
 		const reply = (calls: number): ToolCall[] => {
 			const blocks: ToolCall[] = [];
@@ -1913,9 +2064,10 @@ async function hindsightSession(seed: number, leg: Leg): Promise<void> {
 		};
 		/**
 		 * An Envoy card, with the delivery and ledger records and the consumer's resume point written after it; after an
-		 * idle gap the host at times records the delivery and ledger record before the card's message.
+		 * idle gap the host at times records the delivery and ledger record before the card's message. With `startsTurn`
+		 * the host marks the card as what woke the agent.
 		 */
-		const card = (again?: { event: string; card: string; first: number }) => {
+		const card = (again?: { event: string; card: string; first: number }, startsTurn = false) => {
 			const event = again?.event ?? `evt-${seed}-${cards.length + 1}`;
 			const cardId = again?.card ?? `card-${seed}-${cards.length + 1}`;
 			const recordsFirst = afterIdle && next() < 0.5;
@@ -1945,7 +2097,12 @@ async function hindsightSession(seed: number, leg: Leg): Promise<void> {
 				`envoy:\n  id: ${event}\n---\ncard ${cards.length + 1}`,
 				true,
 				{ event_id: event, envoyCard: cardId },
+				undefined,
+				undefined,
+				undefined,
+				startsTurn,
 			);
+			if (startsTurn) turnStarts.push({ id });
 			at ??= Date.now();
 			if (!recordsFirst) records();
 			const row = { id, event, card: cardId, at, first: again?.first ?? at, correctable: delivered };
@@ -2688,6 +2845,8 @@ async function hindsightSession(seed: number, leg: Leg): Promise<void> {
 				plugin("pi-envoy.user-turn-origins", []),
 				plugin("pi-envoy.stale-asks", opened.getSessionId()),
 				plugin("pi-envoy.stale-asks", otherAskSession),
+				{ ...plugin("pi-envoy.todo-plan", undefined), known: todoPlan() },
+				{ ...plugin("pi-legion.first-task", undefined), known: holdsTask() },
 				...[...new Set(workspace.map(row => row.notice))].map(notice =>
 					plugin("pi-legion.workspace-notices", notice),
 				),
@@ -2803,10 +2962,11 @@ async function hindsightSession(seed: number, leg: Leg): Promise<void> {
 							}
 						}
 						const expected = await references[index]!.read();
-						if (known !== undefined && expected !== known) {
+						if (known !== undefined && !Bun.deepEquals(expected, known)) {
+							const told = (value: unknown) => (JSON.stringify(asStored(value)) ?? "").slice(0, 240);
 							failures.push(
-								`${at}: the ${reducer.id} read ${(JSON.stringify(asStored(query)) ?? "").slice(0, 240)} of the full ` +
-									`open answers ${String(expected)}, and by the entries the session wrote ${String(known)}`,
+								`${at}: the ${reducer.id} read ${told(query)} of the full open answers ${told(expected)}, ` +
+									`and by the entries the session wrote ${told(known)}`,
 							);
 						}
 						if (fenced) fencedReads.push({ reducer, query, read, expected });
@@ -2982,7 +3142,7 @@ async function hindsightSession(seed: number, leg: Leg): Promise<void> {
 			bounds.openMilliseconds += performance.now() - started;
 		};
 		/**
-		 * Counts each entry written since the last count that touches a key a reducer of the e1498f12 list dropped before
+		 * Counts each entry written since the last count that touches a key one of TOUCHED_AGAIN_REDUCERS dropped before
 		 * an earlier cut, and each Hindsight marker or pending record that names an entry before the newest record's cut
 		 * that the record's `core.memory-transcript` journal dropped.
 		 */
@@ -3052,7 +3212,8 @@ async function hindsightSession(seed: number, leg: Leg): Promise<void> {
 					if (cardTimes.scope !== "file" && !entryOnPath) continue;
 					const rows = times.rows.length;
 					const event = rows >= SOFT_KEPT_CARD_EVENTS ? touchedKeys(cardTimes.id, entry)[0] : undefined;
-					const fresh = event !== undefined && !times.rows.some(([named]) => named === event);
+					const key = event && cardEventKey(event);
+					const fresh = key !== undefined && !times.rows.some(([named]) => named === key);
 					cardTimes.step(times, entry, { onPath: entryOnPath });
 					if (rows < SOFT_KEPT_CARD_EVENTS) continue;
 					const offered = rows + (fresh ? 1 : 0);
@@ -3061,8 +3222,8 @@ async function hindsightSession(seed: number, leg: Leg): Promise<void> {
 				}
 				if (pastHardCap) pluginCases.cardTimesPastHardCap++;
 				if (pastSoftCap) pluginCases.cardTimesPastSoftCap++;
-				const rowEvents = new Set(times.rows.map(([event]) => event));
-				droppedEvents = new Set(shown.map(row => row.event).filter(event => !rowEvents.has(event)));
+				const rowKeys = new Set(times.rows.map(([key]) => key));
+				droppedEvents = new Set(shown.map(row => row.event).filter(event => !rowKeys.has(cardEventKey(event))));
 				if (droppedEvents.size > 0) pluginCases.cardEventsPastBound++;
 				if (times.rows.some(row => row[5] === true)) pluginCases.cardRowsReturned++;
 				const recentRows = [...shown, ...beforeCut(ledger)].filter(row => row.at > recent);
@@ -3088,6 +3249,25 @@ async function hindsightSession(seed: number, leg: Leg): Promise<void> {
 				if (newestBeforeCut !== undefined && !onBranch.has(newestBeforeCut.id)) {
 					pluginCases.vendorExposuresOffBranch++;
 				}
+				const lists = beforeCut(todoLists);
+				const newestList = lists.at(-1);
+				if (newestList && newestList.plan !== NO_TODO && !onBranch.has(newestList.id)) {
+					pluginCases.todoListsOffBranch++;
+				}
+				const listed = lists.findLast(row => onBranch.has(row.id));
+				if (listed && listed.plan !== NO_TODO) {
+					const from = indexOf.get(listed.id)!;
+					const followed = beforeCut(turnStarts).some(row => onBranch.has(row.id) && indexOf.get(row.id)! > from);
+					if (followed) pluginCases.todoListsFollowed++;
+					else pluginCases.todoListsUnfollowed++;
+					if (listed.plan.omitted > 0) pluginCases.todoListsPastLimit++;
+				}
+				const given = beforeCut(tasks);
+				const givenOnBranch = given.filter(row => onBranch.has(row.id));
+				if (givenOnBranch.length === 0) {
+					pluginCases.cutsBeforeFirstTask++;
+					if (given.length > 0) pluginCases.firstTasksOffBranch++;
+				} else if (!givenOnBranch.some(row => row.userMessage)) pluginCases.tasksWithoutUserMessage++;
 			}
 			const folded = structuredClone(
 				entries.slice(0, cut).map(entry => {
@@ -3152,6 +3332,7 @@ async function hindsightSession(seed: number, leg: Leg): Promise<void> {
 			sinceCompaction = 0;
 			compactEvery = 120 + int(300);
 			vendorHeld = false;
+			todoHeld = false;
 			if (midRun) cases.midRunCompactions++;
 			const at = `seed ${seed} at entry ${entries.length}`;
 			// No reducer refuses but `core.vibe-lifecycle`, on a revoke of a stopped worker's mode-exit tombstone in the span
@@ -3213,6 +3394,15 @@ async function hindsightSession(seed: number, leg: Leg): Promise<void> {
 				if (vendorJournal.length > 0) {
 					const journaled = new Set(vendorJournal.map(row => row.id));
 					if (span.some(entry => journaled.has(entry.id))) pluginCases.vendorExposuresOnPreviousRecord++;
+				}
+				if (worker) {
+					const newestList = todoLists.findLast(row => onPath.has(row.id) && indexOf.get(row.id)! < cut);
+					if (newestList && newestList.plan !== NO_TODO && indexOf.get(newestList.id)! < from) {
+						pluginCases.todoListsFromPreviousRecord++;
+					}
+					const firstTask = tasks.find(row => onPath.has(row.id));
+					const givenAt = firstTask ? indexOf.get(firstTask.id)! : -1;
+					if (givenAt >= from && givenAt < cut) pluginCases.firstTasksOnPreviousRecord++;
 				}
 				// A marker in the span that moves a scope's position from where the base record's cut left it.
 				if (hindsight && span.some(entry => [...retainScopes([entry]).values()].some(Boolean))) {
@@ -3362,12 +3552,12 @@ async function hindsightSession(seed: number, leg: Leg): Promise<void> {
 				const cardTimes = compaction.resume.reducers.states["pi-envoy.card-times"];
 				if (cardTimes !== undefined) {
 					const { rows } = decodeReducerState(compaction.resume.reducers, "pi-envoy.card-times") as {
-						rows: unknown[];
+						rows: unknown;
 					};
 					bounds.cardTimes.records++;
 					bounds.cardTimes.maxBytes = Math.max(bounds.cardTimes.maxBytes, cardTimes.length);
 					bounds.cardTimes.totalBytes += cardTimes.length;
-					bounds.cardTimes.maxRows = Math.max(bounds.cardTimes.maxRows, rows.length);
+					bounds.cardTimes.maxRows = Math.max(bounds.cardTimes.maxRows, cardTimesRows(rows)!.size);
 				}
 				if (plugins) await compareLedgerRestore(compaction, at);
 				await resumedOpen(at, compaction);
@@ -3380,14 +3570,22 @@ async function hindsightSession(seed: number, leg: Leg): Promise<void> {
 			if (lastTurnRetains > 0) lastTurnRetain();
 			else appendRetain();
 		};
-		const run = async (byUser: boolean, brief = false) => {
+		const run = async (asked: boolean, brief = false) => {
+			const byUser = asked && compactions >= personAfter;
+			// Where the branch ends before a worker's first task: half of them the session then leaves behind.
+			let beforeTask: string | undefined;
 			if (promptArrived) promptArrived = false;
 			else {
 				if (plugins) idleOrRestart();
-				if (byUser) user();
+				if (byUser && worker) {
+					const first = !holdsTask();
+					if (first) beforeTask = session.getBranch().at(-1)!.id;
+					personToWorker(first);
+				} else if (byUser) user();
 				else if (plugins && next() < 0.85) {
 					// Cards that came while the agent worked reach it together, at its next run.
-					for (let queued = next() < 0.3 ? 1 + int(6) : 1; queued > 0; queued--) card();
+					const queued = next() < 0.3 ? 1 + int(6) : 1;
+					for (let n = 0; n < queued; n++) card(undefined, worker && n === 0);
 				} else {
 					step();
 					session.appendCustomMessageEntry("irc:incoming", `notice ${written}`, true);
@@ -3396,6 +3594,7 @@ async function hindsightSession(seed: number, leg: Leg): Promise<void> {
 			// The reminder's continuation is a run no person's message starts.
 			if (staleAsker && !byUser && askNext() < 0.3) staleAsks();
 			if (plugins) request(byUser);
+			if (worker && !todoHeld && workNext() < 0.15) writeTodoList();
 			// One run in ten ends at a reply the person stopped before it wrote anything, at times its first.
 			const stopped = next() < 0.1;
 			const replies = (stopped && next() < 0.5) || brief ? 1 : 1 + int(next() < 0.2 ? 16 : 5);
@@ -3414,6 +3613,10 @@ async function hindsightSession(seed: number, leg: Leg): Promise<void> {
 				}
 			}
 			agentEnd();
+			if (beforeTask !== undefined && workNext() < 0.5) {
+				switchBranch(beforeTask);
+				personAfter = compactions + 1;
+			}
 		};
 
 		await run(true);
@@ -3770,8 +3973,7 @@ describe("a record built on the previous record", () => {
 			),
 		).toEqual([]);
 		if (plugins) expect(Object.entries(plugins.cases).filter(([, count]) => count === 0)).toEqual([]);
-		// Each reducer the e1498f12 list changes has a key it dropped touched again; with memory off, but the memory
-		// reducers.
+		// Each has a key it dropped touched again; with memory off, but the memory reducers.
 		expect(
 			TOUCHED_AGAIN_REDUCERS.filter(
 				id =>

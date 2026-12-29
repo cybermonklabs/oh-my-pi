@@ -4,6 +4,7 @@ import { ConcatSink } from "@oh-my-pi/pi-utils";
 import { coreSessionReducers } from "../../../src/session/core-reducers";
 import type { ResumeRecord, SessionEntry } from "../../../src/session/session-entries";
 import { type AnySessionReducer, foldSessionReducer } from "../../../src/session/session-reducers";
+import { cardEventKey, cardTimesRows } from "../plugin-states";
 import { isSessionReducerRead } from "../session-read-methods";
 import type {
 	ByteRange,
@@ -336,20 +337,14 @@ export function droppedKeyEvidence(reducer: string, captured: unknown, requested
 		return null;
 	}
 	if (reducer === "pi-envoy.card-times") {
-		if (
-			state.whole !== undefined ||
-			!Array.isArray(requested) ||
-			!Array.isArray(state.rows) ||
-			!Array.isArray(state.slices)
-		)
-			return null;
-		for (const key of requested) {
-			if (typeof key !== "string") continue;
-			const row = state.rows.find(item => Array.isArray(item) && item[0] === key);
-			if (row !== undefined) {
-				if (Array.isArray(row) && row[5] === true) return "dropped";
-				continue;
-			}
+		const rows = cardTimesRows(state.rows);
+		if (state.whole !== undefined || !Array.isArray(requested) || !rows || !Array.isArray(state.slices)) return null;
+		for (const event of requested) {
+			if (typeof event !== "string") continue;
+			const key = cardEventKey(event);
+			const returned = rows.get(key);
+			if (returned === true) return "dropped";
+			if (returned === false) continue;
 			for (const slice of state.slices)
 				if (
 					Array.isArray(slice) &&

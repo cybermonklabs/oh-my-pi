@@ -465,6 +465,22 @@ function appendPluginKinds(manager: SessionManager, round: number, written: PodS
 	});
 	manager.appendCustomEntry("envoy-stale-asks-prompted", { session_id: session, prompted: [`ask-${round}`] });
 	manager.appendCustomMessageEntry("dispatch-ask-reminder", "An ask is still open.", false);
+	// The first task's reflection, which pi-legion records once a session.
+	if (round === 1) {
+		const reflection = JSON.stringify({ memoryReflection: "what the bank knows of the task" });
+		manager.appendCustomMessageEntry("legion-first-reflection", reflection, false, { status: "ok" });
+	}
+	// The to-do list, open in round 1 and all ended in round 3. Round 2 comes after a person cleared the list, which a
+	// resume must restore empty.
+	if (round === 2) return;
+	const tasks = [
+		{ content: `read ${round}`, status: "completed" },
+		{ content: `drop ${round}`, status: "abandoned" },
+		round === 1
+			? { content: "build 1", status: "blocked", blocker: "the review" }
+			: { content: `build ${round}`, status: "completed" },
+	];
+	manager.appendMessage(toolResult("todo", { op: "init", phases: [{ name: `work ${round}`, tasks }] }));
 }
 
 /** Hidden recalls of both scopes, as the memory backend writes a recall it delivers hidden. */

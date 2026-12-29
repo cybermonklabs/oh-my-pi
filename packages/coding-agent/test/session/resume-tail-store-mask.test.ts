@@ -1507,6 +1507,11 @@ for (const kind of MEMORY_STORES.filter(store => store.kind !== "redis")) {
 						).toBe(true);
 						const notices = decodeReducerState(base.reducers, "pi-legion.workspace-notices");
 						expect(isRecord(notices) && notices.ids).toEqual(["workspace-notice-1"]);
+						const listed = decodeReducerState(base.reducers, "pi-envoy.todo-plan");
+						expect(isRecord(listed) && isRecord(listed.plan) && listed.plan.entries).toMatchObject([
+							{ content: "keep the task", status: "pending" },
+						]);
+						expect(decodeReducerState(base.reducers, "pi-legion.first-task")).toEqual({ given: true });
 					}
 					const store = await seededStore(kind.kind, kind.url, data.bytes);
 					await joinMask(dir, ROTATED);

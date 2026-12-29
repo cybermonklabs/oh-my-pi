@@ -1,7 +1,7 @@
 diff --git a/packages/pi-legion/extensions/legion.ts b/packages/pi-legion/extensions/legion.ts
 --- a/packages/pi-legion/extensions/legion.ts
 +++ b/packages/pi-legion/extensions/legion.ts
-@@ -189,7 +189,11 @@ function envoyPluginRefusal(): string | undefined {
+@@ -190,7 +190,11 @@ function envoyPluginRefusal(): string | undefined {
  
  export default function legionExtension(pi: PiApi): void {
    const reducers = legionSessionReducers(historyFence);

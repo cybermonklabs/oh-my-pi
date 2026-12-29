@@ -57,7 +57,11 @@ import { promptCacheReducer } from "@oh-my-pi/pi-coding-agent/session/prompt-cac
 import { imageDropsReducer, recordedImageDrops } from "@oh-my-pi/pi-coding-agent/session/provider-image-budget";
 import { lastSessionTransfer } from "@oh-my-pi/pi-coding-agent/session/session-transfer-marker";
 import { modelContextReducer } from "@oh-my-pi/pi-coding-agent/session/session-context";
-import type { CompactionEntry, SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
+import {
+	type CompactionEntry,
+	type SessionEntry,
+	todoSnapshotPhases,
+} from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionHistoryNotLoadedError } from "@oh-my-pi/pi-coding-agent/session/session-history-error";
 import {
 	extractSessionInit,
@@ -84,6 +88,7 @@ import {
 import { ircRostersReducer } from "@oh-my-pi/pi-coding-agent/task/irc-roster-records";
 import { todoReducer } from "@oh-my-pi/pi-coding-agent/tools/todo";
 import { vibeLifecycleReducer } from "@oh-my-pi/pi-coding-agent/vibe/lifecycle-records";
+import type { TodoPhase } from "@oh-my-pi/pi-tui/tools/todo";
 import { isRecord, TempDir } from "@oh-my-pi/pi-utils";
 import {
 	appendClaimOf,
@@ -651,9 +656,37 @@ function withoutRecords(value: unknown): unknown {
 }
 
 /**
+ * The reader `pi-envoy.todo-plan` replaced: `newestSnapshot` and `planOf` of pi-envoy's src/agent-stream-work.ts, over
+ * the core's reader of the same snapshots. The lists of the generated sessions are short, so the state cuts none.
+ */
+function newestTodoPlan(path: readonly SessionEntry[]) {
+	const at = path.findLastIndex(entry => todoSnapshotPhases(entry) !== undefined);
+	const phases = at === -1 ? [] : (todoSnapshotPhases(path[at]!) as TodoPhase[]);
+	const entries = phases.flatMap(({ name, tasks }) => tasks.map(task => ({ ...task, phase: name })));
+	const finished =
+		entries.length > 0 && entries.every(({ status }) => status === "completed" || status === "abandoned");
+	const startsTurn = (entry: SessionEntry) =>
+		entry.type === "custom_message"
+			? entry.startedTurn === true
+			: entry.type === "message" && entry.message.role === "user";
+	return { plan: { entries, omitted: 0, finished }, followed: at !== -1 && path.slice(at).some(startsTurn) };
+}
+
+/** The reader `pi-legion.first-task` replaced, `hasTask` of pi-legion's src/first-reflection.ts over the branch. */
+function hasFirstTask(path: readonly SessionEntry[]): boolean {
+	return path.some(entry =>
+		entry.type === "custom_message"
+			? entry.customType === "legion-first-reflection" ||
+				(entry.startedTurn === true && entry.attribution === "user")
+			: entry.type === "message" && entry.message.role === "user",
+	);
+}
+
+/**
  * Each pi-envoy and pi-legion reducer beside the plugins' reader over every entry it replaces, as the plugins' own tests
- * compare them, and `pi-envoy.stale-asks`, the record query of `pi-legion.trial-journal` and
- * `pi-legion.vendor-base-record` each beside a copy of the reader it replaced, which the plugins no longer hold.
+ * compare them, and `pi-envoy.stale-asks`, `pi-envoy.todo-plan`, the record query of `pi-legion.trial-journal`,
+ * `pi-legion.vendor-base-record` and `pi-legion.first-task` each beside a copy of the reader it replaced, which the
+ * plugins no longer hold.
  */
 function pluginCases(readers: PluginReaders): BaseCase[] {
 	const reducer = (id: string): AnySessionReducer => {
@@ -729,6 +762,7 @@ function pluginCases(readers: PluginReaders): BaseCase[] {
 			},
 			adapt: answer => (answer === undefined ? {} : answer),
 		},
+		{ reducer: reducer("pi-envoy.todo-plan"), queries: one, base: ({ path }) => newestTodoPlan(path) },
 		{ reducer: reducer("pi-envoy.held-notices"), queries: one, base: ({ all }) => readers.heldReplayNotices(all) },
 		{
 			reducer: reducer("pi-envoy.card-times"),
@@ -828,6 +862,7 @@ function pluginCases(readers: PluginReaders): BaseCase[] {
 			base: ({ path }, query) =>
 				Bun.deepEquals(customData(path, "experiments").findLast(readers.isVendorBaseRecord), query),
 		},
+		{ reducer: reducer("pi-legion.first-task"), queries: one, base: ({ path }) => hasFirstTask(path) },
 	];
 	expect([...readers.registered.keys()].toSorted()).toEqual(PLUGIN_REDUCERS.toSorted());
 	// A reducer a plugin registers that no case names fails here, so a new one is compared or named.

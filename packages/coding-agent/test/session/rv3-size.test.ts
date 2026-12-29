@@ -153,6 +153,7 @@ function assertPluginSizeFixture(result: PluginSizeFixtureResult, hours: number)
 	expect(result.followChanges).toBe(Math.floor((hours + 4) / 6));
 	expect(result.phaseReminders).toBe(result.followChanges);
 	expect(result.vendorExposures).toBe(result.followChanges);
+	expect(result.todoLists).toBe(hours / 4);
 	expect(result.rows).toHaveLength(hours / 4);
 	expect(result.rows.map((row, index) => rowFaults(row, index, result))).toEqual(result.rows.map(() => []));
 }
