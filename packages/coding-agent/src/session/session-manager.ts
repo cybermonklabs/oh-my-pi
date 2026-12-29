@@ -2620,7 +2620,7 @@ function entryContent(entry: SessionEntry): SessionEntry {
 function entryContentDigest(entry: SessionEntry): bigint | undefined {
 	try {
 		// The text a line holds, written as a deep or bigint-holding entry is (`loadedEntryRecordText`).
-		return Bun.hash.wyhash(loadedEntryRecordText(entryContent(entry)));
+		return undefined; // PROBE: no entry content digest
 	} catch {
 		// A value JSON cannot write (an accessor a tool's result kept throws): no base, so the entry counts as unedited.
 		return undefined;
