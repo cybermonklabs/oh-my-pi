@@ -733,6 +733,58 @@ def by_hand(t, model, note, arrives):
     t.tmux("send-keys", "Enter")
 
 
+def window(model, huge):
+    """The window that a large MARKED paste opens, with omp running normally: does a message that a program types
+    behind it reach the model, and does text typed into the open window reach the composer?"""
+    text = huge[:100 * 57]
+    for case in ("a message that a program types, 3 s behind the paste", "abc typed into the open window, without Enter"):
+        tries = []
+        for k in range(5):
+            t = None
+            try:
+                t = term(re.sub(r"\W+", "-", f"window-{case}-{k}"), model)
+                launch(t)
+                time.sleep(5)
+                n = len(model.seen)
+                paste(text)(t)
+                rest(t, model, 2, 60, 1.5)
+                open_now = "to paste inline" in t.screen()
+                screen = shown(t, 6)
+                time.sleep(3)
+                if case.startswith("a message"):
+                    word = "say hello one"
+                    t.tmux("send-keys", word, "Enter")
+                else:
+                    word = "abc"
+                    t.tmux("send-keys", "-l", word)
+                rest(t, model, 5, 90, 2)
+                sent = sum(word in x for x in model.seen[n:])
+                after_typing = shown(t, 6)
+                in_editor = word in t.screen()
+                m = len(model.seen)
+                for _ in range(3):
+                    t.keys("Enter")
+                    rest(t, model, 1.5, 60, 1.5)
+                    if len(model.seen) > m:
+                        break
+                more = model.seen[m:]
+                got = "\n".join(model.seen[n:])
+                tries.append({"try": k, "window opened": open_now, "sent by itself": sent, "word in the editor after typing": in_editor,
+                              "word in a message in the end": sum(word in x for x in model.seen[n:]), "Enters it took": len(more) and _ + 1,
+                              **gaps(text.splitlines(), got, f"{VARIANT}-{t.dir.name}"), "screen when the paste came": screen, "screen after typing": after_typing})
+            except Exception as e:
+                tries.append({"try": k, "error": f"{type(e).__name__}: {e}"[:500]})
+            finally:
+                if t:
+                    kill(t)
+        good = [x for x in tries if "error" not in x]
+        p4.row(f"the window of a marked paste of 100 lines: {case}", tries=len(tries), read=len(good),
+               windows_open=sum(x["window opened"] for x in good), sent_by_itself=[x["sent by itself"] for x in good],
+               in_the_editor=[x["word in the editor after typing"] for x in good], in_a_message_in_the_end=[x["word in a message in the end"] for x in good],
+               paste_whole=[x["whole, once, in order"] for x in good], lines_lost=[x["lines in no message"] for x in good], each=tries)
+        (RES / f"probe10-{VARIANT}.json").write_text(json.dumps(p4.rows, indent=1))
+
+
 def pieces(model, huge):
     """The same on a plain terminal."""
     cr = lambda x: x.replace("\n", "\r").encode()
@@ -929,6 +981,8 @@ def main():
         slowly(model, huge, ((4096, 0.001), (1 << 20, 0.0)))
     if group in ("all", "pieces"):
         pieces(model, huge)
+    if group in ("all", "window"):
+        window(model, huge)
     if group in ("all", "program"):
         for form in ("one call", "two calls"):
             program(model, f"three messages, the next one 0.2 s behind the answer, {form}", 0, three(0.2), form)
