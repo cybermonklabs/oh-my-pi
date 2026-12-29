@@ -2,6 +2,7 @@ import { afterEach, beforeAll, describe, expect, it, vi } from "bun:test";
 import { CommandController } from "@oh-my-pi/pi-coding-agent/modes/controllers/command-controller";
 import { getThemeByName, setThemeInstance } from "@oh-my-pi/pi-tui/theme";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 
 const keybindings = { getKeys: () => ["escape"] };
 
@@ -18,6 +19,18 @@ function createContainer() {
 			this.children = [];
 		},
 	};
+}
+
+/**
+ * A new session holding two messages, the fewest `/handoff` hands off. A new session holds every entry
+ * (`isHistoryLoaded()` is true), so the command counts its messages without first reading the entries from before a
+ * compaction's cut. The manager is the real one, so each member the command reads exists.
+ */
+function sessionManagerWithTwoMessages(): SessionManager {
+	const sessionManager = SessionManager.inMemory(process.cwd());
+	sessionManager.appendMessage({ role: "user", content: "Write the parser", timestamp: 1 });
+	sessionManager.appendMessage({ role: "user", content: "Add its tests", timestamp: 2 });
+	return sessionManager;
 }
 
 describe("/handoff command", () => {
@@ -45,9 +58,7 @@ describe("/handoff command", () => {
 		});
 		const requestRender = vi.fn();
 		const ctx = {
-			sessionManager: {
-				getEntries: () => [{ type: "message" }, { type: "message" }],
-			},
+			sessionManager: sessionManagerWithTwoMessages(),
 			session: {
 				handoff: vi.fn(async () => {
 					isGeneratingHandoff = true;
@@ -66,12 +77,13 @@ describe("/handoff command", () => {
 			chatContainer,
 			ui: { requestRender, requestComponentRender: vi.fn() },
 			editor: { onEscape: originalOnEscape },
-			rebuildChatFromMessages: vi.fn(),
+			clearTransientSessionUi: vi.fn(),
+			renderInitialMessages: vi.fn(async () => undefined),
 			statusLine: { invalidate: vi.fn() },
-			updateEditorTopBorder: vi.fn(),
 			updateEditorBorderColor: vi.fn(),
 			reloadTodos: vi.fn(async () => undefined),
 			flushCompactionQueue: vi.fn(async () => undefined),
+			present: vi.fn(),
 			showStatus: vi.fn(),
 			showWarning: vi.fn(),
 			showError: vi.fn(),
@@ -92,6 +104,7 @@ describe("/handoff command", () => {
 		expect(statusContainer.children).toHaveLength(0);
 		expect(ctx.editor.onEscape).toBe(originalOnEscape);
 		expect(ctx.session.handoff).toHaveBeenCalledWith("focus on tests", { origin: "outside" });
+		expect(ctx.showError).not.toHaveBeenCalled();
 	});
 
 	it("clears a working loader mounted while the completed handoff rebuilds the transcript", async () => {
@@ -99,9 +112,7 @@ describe("/handoff command", () => {
 		const lateWorkingLoader = { stop: vi.fn() };
 		let loadingAnimation: { stop: () => void } | undefined;
 		const ctx = {
-			sessionManager: {
-				getEntries: () => [{ type: "message" }, { type: "message" }],
-			},
+			sessionManager: sessionManagerWithTwoMessages(),
 			session: {
 				isStreaming: false,
 				handoff: vi.fn(async () => ({ document: "## Goal\nContinue" })),
@@ -141,6 +152,7 @@ describe("/handoff command", () => {
 		expect(lateWorkingLoader.stop).toHaveBeenCalledTimes(1);
 		expect(loadingAnimation).toBeUndefined();
 		expect(statusContainer.children).toHaveLength(0);
+		expect(ctx.showError).not.toHaveBeenCalled();
 	});
 
 	it("recreates a fresh working loader when a new turn is streaming after handoff", async () => {
@@ -151,9 +163,7 @@ describe("/handoff command", () => {
 		let isStreaming = false;
 		let loaderAtEnsureCall: { stop: () => void } | undefined | "unset" = "unset";
 		const ctx = {
-			sessionManager: {
-				getEntries: () => [{ type: "message" }, { type: "message" }],
-			},
+			sessionManager: sessionManagerWithTwoMessages(),
 			session: {
 				get isStreaming() {
 					return isStreaming;
@@ -206,6 +216,7 @@ describe("/handoff command", () => {
 		expect(loaderAtEnsureCall).toBeUndefined();
 		expect(ctx.ensureLoadingAnimation).toHaveBeenCalledTimes(1);
 		expect(loadingAnimation).toBe(freshWorkingLoader);
+		expect(ctx.showError).not.toHaveBeenCalled();
 	});
 
 	it("preserves a retry loader that replaces the handoff overlay during replay", async () => {
@@ -215,9 +226,7 @@ describe("/handoff command", () => {
 		let activeRetryLoader: { stop: () => void } | undefined;
 		const ensureLoadingAnimation = vi.fn();
 		const ctx = {
-			sessionManager: {
-				getEntries: () => [{ type: "message" }, { type: "message" }],
-			},
+			sessionManager: sessionManagerWithTwoMessages(),
 			session: {
 				get isStreaming() {
 					return isStreaming;
@@ -260,6 +269,7 @@ describe("/handoff command", () => {
 		expect(statusContainer.children).toEqual([retryLoader]);
 		expect(activeRetryLoader).toBe(retryLoader);
 		expect(ensureLoadingAnimation).not.toHaveBeenCalled();
+		expect(ctx.showError).not.toHaveBeenCalled();
 	});
 
 	it("surfaces a provider failure named AbortError as a real error, not a cancellation", async () => {
@@ -272,9 +282,7 @@ describe("/handoff command", () => {
 		const showError = vi.fn();
 		const statusContainer = createContainer();
 		const ctx = {
-			sessionManager: {
-				getEntries: () => [{ type: "message" }, { type: "message" }],
-			},
+			sessionManager: sessionManagerWithTwoMessages(),
 			session: {
 				handoff: vi.fn(async () => {
 					throw providerError;
@@ -308,9 +316,7 @@ describe("/handoff command", () => {
 		const showWarning = vi.fn();
 		const statusContainer = createContainer();
 		const ctx = {
-			sessionManager: {
-				getEntries: () => [{ type: "message" }, { type: "message" }],
-			},
+			sessionManager: sessionManagerWithTwoMessages(),
 			session: { isStreaming: true, handoff },
 			loadingAnimation: undefined,
 			statusContainer,
@@ -326,7 +332,11 @@ describe("/handoff command", () => {
 
 		expect(handoff).not.toHaveBeenCalled();
 		expect(showWarning).toHaveBeenCalledTimes(1);
+		expect(showWarning).toHaveBeenCalledWith(
+			"Wait for the current response to finish or abort it before handing off.",
+		);
 		expect(statusContainer.children).toHaveLength(0);
+		expect(ctx.showError).not.toHaveBeenCalled();
 	});
 
 	it("preserves idle auto-compaction UI instead of starting handoff", async () => {
@@ -338,9 +348,7 @@ describe("/handoff command", () => {
 		});
 		const showWarning = vi.fn();
 		const ctx = {
-			sessionManager: {
-				getEntries: () => [{ type: "message" }, { type: "message" }],
-			},
+			sessionManager: sessionManagerWithTwoMessages(),
 			session: { isStreaming: false, isCompacting: true, handoff },
 			loadingAnimation: undefined,
 			autoCompactionLoader,
@@ -362,5 +370,6 @@ describe("/handoff command", () => {
 		expect(showWarning).toHaveBeenCalledWith(
 			"Wait for context compaction to finish or cancel it before handing off.",
 		);
+		expect(ctx.showError).not.toHaveBeenCalled();
 	});
 });
