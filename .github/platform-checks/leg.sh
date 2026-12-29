@@ -91,17 +91,21 @@ if [ "${RUNNER_OS:-}" = Linux ]; then
 		d=$(dirname "$d")
 	done
 	# The probe execs the binary itself (python3's os.execv) under a time bound, and reads
-	# "reaches" only when it exits 0 and prints obash's own version line: a file this user can
-	# stat, and can even see as executable, may still fail to run (a file whose interpreter is
-	# missing exits 127). `timeout` alone did not say so, because its execvp falls back to
-	# /bin/sh where execve gives ENOEXEC, so an empty mode-0755 obash exited 0 through that shell
-	# and read "reaches"; and a program that ignores TERM held the probe past its 20 seconds,
-	# which the -k kill now ends. Anything else is no reading of the path and reads UNKNOWN: an
-	# archive of another crate carries no obash, and GitHub's runner user cannot write
-	# /proc/self/uid_map, so the user legs read UNKNOWN there. A leg that selected a test needing
-	# such a namespace does not pass on that reading: pc.py (NAMESPACE_TESTS) reads this reach=
-	# line back out of meta.env and reads the leg UNKNOWN, rather than count the early returns of
-	# those tests as passes. A leg that selected none of them is not failed for the probe.
+	# "reaches" only when it exits 0 and prints the feature list obash answers `--supported`
+	# with (its own flag, which no other shell has; a JSON array holding "job-control"). A
+	# version line proved too little: a GNU bash placed at this path answers `--version` with
+	# one, so the reading passed for any bash, not for the obash this build made. A file this
+	# user can stat, and can even see as executable, may still fail to run (a file whose
+	# interpreter is missing exits 127). `timeout` alone did not say so, because its execvp
+	# falls back to /bin/sh where execve gives ENOEXEC, so an empty mode-0755 obash exited 0
+	# through that shell and read "reaches"; and a program that ignores TERM held the probe
+	# past its 20 seconds, which the -k kill now ends. Anything else is no reading of the path
+	# and reads UNKNOWN: an archive of another crate carries no obash, and GitHub's runner user
+	# cannot write /proc/self/uid_map, so the user legs read UNKNOWN there. A leg that selected
+	# a test needing such a namespace does not pass on that reading: pc.py (NAMESPACE_TESTS)
+	# reads this reach= line back out of meta.env and reads the leg UNKNOWN, and each test it
+	# covers UNKNOWN too, rather than count the early returns of those tests as passes. A leg
+	# that selected none of them is not failed for the probe.
 	bin=$CARGO_TARGET_DIR/debug/obash
 	d=$CARGO_TARGET_DIR/debug dirs=
 	while [ "$d" != / ]; do dirs="$(stat -c '%a %u:%g %n' "$d")${dirs:+; $dirs}" d=$(dirname "$d"); done
@@ -109,11 +113,11 @@ if [ "${RUNNER_OS:-}" = Linux ]; then
 		# shellcheck disable=SC2016 # the inner sh expands $1
 		ns=$(as_who unshare --user --map-root-user /bin/sh -c \
 			'out=$(timeout -k 2 20 python3 -c "import os,sys
-try: os.execv(sys.argv[1], [sys.argv[1], \"--version\"])
+try: os.execv(sys.argv[1], [sys.argv[1], \"--supported\"])
 except OSError as e: sys.exit(\"the kernel refused it: %s\" % e)" "$1" 2>&1); rc=$?
-case $out in *"GNU bash, version "*) v=yes ;; *) v=no ;; esac
+case $out in \[\"*\"job-control\"*\]) v=yes ;; *) v=no ;; esac
 if [ "$rc" = 0 ] && [ "$v" = yes ]; then echo "reaches $1: $out"
-elif [ "$rc" = 0 ]; then echo "does not reach $1: it exited 0 with no version line of its own: ${out:-no output}"
+elif [ "$rc" = 0 ]; then echo "does not reach $1: it exited 0 without the feature list of an obash of this tree: ${out:-no output}"
 else echo "does not reach $1: exit $rc: ${out:-$(ls -l "$1" 2>&1)}"; fi' \
 			sh "$bin" 2>&1 | tr '\n' ' ')
 	else

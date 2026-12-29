@@ -204,11 +204,12 @@ def list_sets(path):
     return runnable, ignored
 
 
-def classify(runnable, ignored, reports, repeat, listed=True, cut_short=False, unread=""):
+def classify(runnable, ignored, reports, repeat, listed=True, cut_short=False, unread="", unread_tests=()):
     """One group's verdict: one tree, platform and user over every repeat.
 
     reports: {repeat index from 1: {key: status}, or None when that repeat left no report}.
     unread: why this group's passes stand for nothing (reach_refusal), or "" when they stand.
+    unread_tests: the keys that refusal covers; each reads UNKNOWN, never the status reported.
     Returns (verdict line, {key: per-test row}).
     """
     if not listed:
@@ -243,6 +244,13 @@ def classify(runnable, ignored, reports, repeat, listed=True, cut_short=False, u
         else:
             v = "PASS"
         tests[key] = dict(c, verdict=v, passed=c["PASS"] + c["FLAKY"], of=repeat)
+    # A test the leg's refusal covers (reach_refusal) read nothing here, whatever nextest reported:
+    # it returns early without the namespace and is reported passed. Its row, tests.tsv and every
+    # comparison that reads it (head versus base, plant caught) read UNKNOWN, so an early return is
+    # neither a pass to compare against nor a failure that catches a plant.
+    for key in unread_tests:
+        if key in tests:
+            tests[key] = dict(tests[key], verdict="UNKNOWN")
     counts = defaultdict(int)
     for t in tests.values():
         counts[t["verdict"]] += 1
@@ -265,10 +273,10 @@ def classify(runnable, ignored, reports, repeat, listed=True, cut_short=False, u
         return f"UNKNOWN (no JUnit report for repeat {shown}) {tail}", tests
     if extra:
         return f"UNKNOWN (the reports hold {len(extra)} tests the list did not select) {tail}", tests
-    if counts["UNKNOWN"]:
-        return f"UNKNOWN ({counts['UNKNOWN']} tests missing from a report or not started: {named('UNKNOWN')}) {tail}", tests
     if unread:
         return f"UNKNOWN ({unread}) {tail}", tests
+    if counts["UNKNOWN"]:
+        return f"UNKNOWN ({counts['UNKNOWN']} tests missing from a report or not started: {named('UNKNOWN')}) {tail}", tests
     if counts["FLAKY"]:
         return f"FLAKY ({counts['FLAKY']} passed only on a retry: {named('FLAKY')}) {tail}", tests
     return f"PASS ({len(runnable)} passed in {repeat} of {repeat} repeats) {tail}", tests
@@ -298,12 +306,13 @@ def read_kv(path):
     return out
 
 
-# leg.sh's REACH probe writes `reach=` into a Linux leg's meta.env: "reaches <path>: <the version
-# line obash printed>" when this leg's user, as root of a user namespace of its own, ran obash
-# there. The tests below start their shells in such a namespace, and return early where the host
-# refuses one; nextest then reports them passed (run 52481667174: the user leg's namespace was
-# refused and these three read PASS). So a leg that selected one of them and whose probe did not
-# read the path says nothing about it, and reads UNKNOWN. A leg that selected none of them needs
+# leg.sh's REACH probe writes `reach=` into a Linux leg's meta.env: "reaches <path>: <the feature
+# list obash printed for its own --supported flag>" when this leg's user, as root of a user
+# namespace of its own, ran that obash there. The tests below start their shells in such a
+# namespace, and return early where the host refuses one; nextest then reports them passed (run
+# 52481667174: the user leg's namespace was refused and these three read PASS). So a leg that
+# selected one of them and whose probe did not read the path says nothing about it: the group
+# and each test the refusal covers read UNKNOWN. A leg that selected none of them needs
 # no such reading, nor do the platforms that have no namespace of this kind. A test added to
 # pi-shell that needs the namespace belongs in this set: it is named here, not read from the
 # tree, because the report reads the artifacts of a run, not the source.
@@ -316,20 +325,22 @@ NAMESPACE_TESTS = {
 
 
 def reach_refusal(meta, runnable):
-    """Why one leg's passes stand for nothing (its REACH line), or "" when they stand.
+    """(why one leg's passes stand for nothing, the tests that covers), or ("", ()) when they stand.
 
-    meta: the leg's meta.env. runnable: the tests its filter selected, or None for no list."""
+    meta: the leg's meta.env. runnable: the tests its filter selected, or None for no list.
+    The second item is every selected test that needs the namespace: each reads UNKNOWN, since this
+    leg ran it without one and nextest reported the early return as a pass."""
     if meta.get("platform") not in LINUX_PLATFORMS:
-        return ""
+        return "", ()
     needs = sorted(NAMESPACE_TESTS & set(runnable or ()))
     if not needs:
-        return ""
+        return "", ()
     reach = meta.get("reach", "")
     if reach.startswith("reaches "):
-        return ""
+        return "", ()
     return (f"{len(needs)} test(s) of this leg need a user namespace ({', '.join(n for _, n in needs[:3])}) and it "
             f"was not read, so a test that returns early without one still reads as a pass: "
-            f"REACH {reach or 'no reach line in its meta.env'}")
+            f"REACH {reach or 'no reach line in its meta.env'}"), tuple(needs)
 
 
 def leg_results(d, offset, count):
@@ -363,7 +374,7 @@ def verdict(d):
     offset, count = int(meta.get("offset", "0")), int(meta.get("count", "1"))
     runnable, ignored, reports, cut, _ = leg_results(d, offset, count)
     line, tests = classify(runnable or set(), ignored or set(), {i - offset: r for i, r in reports.items()},
-                           count, runnable is not None, cut, reach_refusal(meta, runnable))
+                           count, runnable is not None, cut, *reach_refusal(meta, runnable))
     print(line)
     for (binary, name), t in sorted(tests.items()):
         print(f"  {binary} {name} {t['verdict']} {t['passed']}/{t['of']}")
@@ -565,7 +576,7 @@ def report(results_dir, builds_dir, out_dir):
     for (platform, tree, who), members in groups.items():
         runnable = ignored = None
         listed, cut = True, False
-        reports, notes, unread = {}, [], []
+        reports, notes, unread, unread_tests = {}, [], [], set()
         for leg in members:
             job = f"{platform} / test {tree} {who} {leg['leg']}"
             d, n, why = newest_folder(results_dir, f"pc-results-{platform}-{tree}-{who}-{leg['leg']}", job,
@@ -588,9 +599,10 @@ def report(results_dir, builds_dir, out_dir):
             cut = cut or leg_cut
             if note:
                 notes.append(f"leg {leg['leg']}: {note}")
-            gap = reach_refusal(meta, r)
+            gap, gap_tests = reach_refusal(meta, r)
             if gap and gap not in unread:
                 unread.append(gap)
+            unread_tests |= set(gap_tests)
             if r is None:
                 listed = False
             elif runnable is None:
@@ -599,7 +611,7 @@ def report(results_dir, builds_dir, out_dir):
                 listed = False
                 notes.append(f"leg {leg['leg']}: its test list differs from another leg's")
         line, tests = classify(runnable or set(), ignored or set(), reports, repeat,
-                               listed and runnable is not None, cut, "; ".join(unread))
+                               listed and runnable is not None, cut, "; ".join(unread), unread_tests)
         if notes:
             line += " (" + "; ".join(notes) + ")"
         group_tests[(platform, tree, who)] = tests
@@ -919,40 +931,81 @@ def classifier_selftest():
         # that ran obash, and a leg that selected no such test, each leave the passes a PASS.
         passed = [("pi-shell", "a::x", "pass"), ("pi-shell", "a::y", "pass")]
         ns = set(NAMESPACE_TESTS)
-        reached = {"platform": "ubuntu", "reach": "reaches /p/target/debug/obash: GNU bash, version 5.3.0-(x86_64-pc-linux-gnu)"}
+        reached = {"platform": "ubuntu", "reach": 'reaches /p/target/debug/obash: ["trap","kill","job-control","fifo"]'}
         refused = {"platform": "ubuntu",
                    "reach": "UNKNOWN, the probe did not run: unshare: write failed /proc/self/uid_map: Operation not permitted"}
+
+        def refusal(meta, selected):
+            why, keys = reach_refusal(meta, selected)
+            return dict(unread=why, unread_tests=keys)
+
         rows.append(("a leg whose probe ran obash in the namespace passes", "PASS (2 passed in 1 of 1 repeats) run=2 ignored=0",
-                     classify(r, ig, reports(passed), 1, unread=reach_refusal(reached, ns))))
+                     classify(r, ig, reports(passed), 1, **refusal(reached, ns))))
         rows.append(("a leg that selected no test needing a namespace passes without the reading",
                      "PASS (2 passed in 1 of 1 repeats) run=2 ignored=0",
-                     classify(r, ig, reports(passed), 1, unread=reach_refusal(refused, r))))
+                     classify(r, ig, reports(passed), 1, **refusal(refused, r))))
         rows.append(("a leg whose user namespace the host refused is UNKNOWN, not PASS",
                      "UNKNOWN (3 test(s) of this leg need a user namespace",
-                     classify(r, ig, reports(passed), 1, unread=reach_refusal(refused, ns))))
+                     classify(r, ig, reports(passed), 1, **refusal(refused, ns))))
         rows.append(("the UNKNOWN names the probe's own reading",
                      "UNKNOWN, the probe did not run: unshare: write failed /proc/self/uid_map: Operation not permitted)",
-                     (classify(r, ig, reports(passed), 1, unread=reach_refusal(refused, ns))[0].split("REACH ", 1)[1], None)))
+                     (classify(r, ig, reports(passed), 1, **refusal(refused, ns))[0].split("REACH ", 1)[1], None)))
         rows.append(("a probe that ran and did not reach obash is UNKNOWN too",
                      "UNKNOWN (1 test(s) of this leg need a user namespace (zsh_mod_watch_log_matches_zsh) and it was not "
                      "read, so a test that returns early without one still reads as a pass: REACH does not reach "
                      "/p/target/debug/obash: exit 126",
                      classify(r, ig, reports(passed), 1,
-                              unread=reach_refusal({"platform": "ubuntu",
-                                                    "reach": "does not reach /p/target/debug/obash: exit 126: Permission denied"},
-                                                   {("pi-shell::zsh_mod_watch", "zsh_mod_watch_log_matches_zsh")}))))
+                              **refusal({"platform": "ubuntu",
+                                         "reach": "does not reach /p/target/debug/obash: exit 126: Permission denied"},
+                                        {("pi-shell::zsh_mod_watch", "zsh_mod_watch_log_matches_zsh")}))))
         rows.append(("a Linux leg that wrote no REACH line at all is UNKNOWN",
                      "UNKNOWN (3 test(s) of this leg need a user namespace",
-                     classify(r, ig, reports(passed), 1, unread=reach_refusal({"platform": "ubuntu"}, ns))))
+                     classify(r, ig, reports(passed), 1, **refusal({"platform": "ubuntu"}, ns))))
         rows.append(("  and says there was no line", "REACH no reach line in its meta.env)",
                      (classify(r, ig, reports(passed), 1,
-                               unread=reach_refusal({"platform": "ubuntu"}, ns))[0].split("so a test that returns early "
-                                                                                         "without one still reads as a pass: ", 1)[1], None)))
+                               **refusal({"platform": "ubuntu"}, ns))[0].split("so a test that returns early "
+                                                                              "without one still reads as a pass: ", 1)[1], None)))
         rows.append(("a platform with no such namespace needs no REACH line", "PASS (2 passed in 1 of 1 repeats) run=2 ignored=0",
-                     classify(r, ig, reports(passed), 1, unread=reach_refusal({"platform": "macos"}, ns))))
+                     classify(r, ig, reports(passed), 1, **refusal({"platform": "macos"}, ns))))
         rows.append(("a failure outranks the namespace the probe could not read", "FAIL (1 failed: pi-shell a::y) run=2 ignored=0",
                      classify(r, ig, reports([("pi-shell", "a::x", "pass"), ("pi-shell", "a::y", "fail")]), 1,
-                              unread=reach_refusal(refused, ns))))
+                              **refusal(refused, ns))))
+        # The refusal reads each test it covers, not only the group: a test that returns early
+        # without the namespace reads UNKNOWN in its own row, so neither a head-only failure nor a
+        # caught plant can be read from it (both comparisons need a PASS). A test of the same leg
+        # that needs no namespace keeps the status the reports gave it.
+        zmw = ("pi-shell::zsh_mod_watch", "zsh_mod_watch_log_matches_zsh")
+        both_sel = {zmw, ("pi-shell", "a::x")}
+        both_rep = reports([(zmw[0], zmw[1], "pass"), ("pi-shell", "a::x", "pass")])
+        refused_line, refused_tests = classify(both_sel, ig, both_rep, 1, **refusal(refused, both_sel))
+        rows.append(("a test the refusal covers reads UNKNOWN, not the pass the reports gave it",
+                     "UNKNOWN", (refused_tests[zmw]["verdict"], None)))
+        rows.append(("  a test of the same leg that needs no namespace keeps its pass",
+                     "PASS", (refused_tests[("pi-shell", "a::x")]["verdict"], None)))
+        rows.append(("  the group line still names the probe's reading, not the count of UNKNOWN tests",
+                     "UNKNOWN (1 test(s) of this leg need a user namespace (zsh_mod_watch_log_matches_zsh)",
+                     (refused_line, None)))
+        rows.append(("  and never the missing-from-a-report wording", "no",
+                     ("yes" if "tests missing from a report" in refused_line else "no", None)))
+        rows.append(("  so that test is neither a pass to compare against nor a failure that catches a plant",
+                     "neither", ("neither" if refused_tests[zmw]["verdict"] not in ("PASS", "FAIL", "TIMEOUT", "FLAKY")
+                                 else refused_tests[zmw]["verdict"], None)))
+        reached_line, reached_tests = classify(both_sel, ig, both_rep, 1, **refusal(reached, both_sel))
+        rows.append(("the same leg whose probe reached obash reads the pass, per test and as a group",
+                     "PASS PASS", (f"{reached_tests[zmw]['verdict']} {reached_line.split(' (')[0]}", None)))
+        # A reported failure of a covered test reads UNKNOWN as well: this leg ran it without the
+        # namespace, so neither its pass nor its failure is a reading of the tree. The row keeps
+        # the counts the reports gave, so the failure is still in front of a reader, and the group
+        # is UNKNOWN, which fails the run.
+        fail_rep = reports([(zmw[0], zmw[1], "fail"), ("pi-shell", "a::x", "pass")])
+        fail_line, fail_tests = classify(both_sel, ig, fail_rep, 1, **refusal(refused, both_sel))
+        rows.append(("a failure of a covered test reads UNKNOWN, with its failure count kept in the row",
+                     "UNKNOWN 1", (f"{fail_tests[zmw]['verdict']} {fail_tests[zmw]['FAIL']}", None)))
+        rows.append(("  and the group is UNKNOWN, never a pass", "UNKNOWN", (fail_line, None)))
+        rows.append(("a failure of a test the refusal does not cover still reads FAIL",
+                     "FAIL", (classify(both_sel, ig,
+                                       reports([(zmw[0], zmw[1], "pass"), ("pi-shell", "a::x", "fail")]), 1,
+                                       **refusal(refused, both_sel))[0], None)))
         # A leg the deadline stopped inside its second repeat: the stopped test (an abort, which
         # nextest writes as a failure) must not read FAIL, here or in the head-only list.
         leg = Path(d) / "cut"
@@ -1112,6 +1165,93 @@ def attempts_selftest():
     return bad
 
 
+def refusal_selftest():
+    """A leg whose user namespace the host refused says nothing about the tests that need one, so
+    the whole report must read them UNKNOWN: the Tests table, tests.tsv, the head-versus-base
+    delta and the plant comparison. Each case runs twice, the second time with a probe that
+    reached obash, which is the control that shows the reading can go the other way (run
+    52524952572 is the live case: `ubuntu head user` UNKNOWN with three rows reading PASS 1/1)."""
+    head, base, plant, planted = "1" * 40, "2" * 40, "3" * 40, "4" * 40
+    binary, name = sorted(NAMESPACE_TESTS)[0]
+    reached = 'reaches /p/target/debug/obash: ["trap","kill","job-control","fifo"]'
+    refused = "UNKNOWN, the probe did not run: unshare: write failed /proc/self/uid_map: Operation not permitted"
+    listing = json.dumps({"rust-suites": {binary: {"testcases": {
+        name: {"ignored": False, "filter-match": {"status": "matches"}}}}}})
+    rows = []
+
+    def run(trees):
+        """trees: {tree: (its REACH line, the status its report gives the test)} -> summary, tests.tsv."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for tree, (reach, status) in trees.items():
+                d = root / "results" / f"pc-results-ubuntu-{tree}-user-1-a1"
+                d.mkdir(parents=True)
+                (d / "meta.env").write_text(f"platform=ubuntu\ntree={tree}\nwho=user\nleg=1\noffset=0\ncount=1\n"
+                                            f"list_exit=0\nrun_exit=0\nimage=ubuntu24/1\nreach={reach}\n", encoding="utf-8")
+                (d / "list.json").write_text(listing, encoding="utf-8")
+                (d / "junit.xml").write_bytes(_junit([[(binary, name, status)]]))
+                if tree != "plant":
+                    b = root / "builds" / f"pc-build-ubuntu-{tree}-a1"
+                    b.mkdir(parents=True)
+                    (b / "build.env").write_text(f"exit=0\nsha={head if tree == 'head' else base}\n"
+                                                 f"plant_tree={planted}\nimage=ubuntu24/1\n", encoding="utf-8")
+            legs = [{"platform": "ubuntu", "runner": "ubuntu-24", "tree": t, "build": "base" if t == "base" else "head",
+                     "who": "user", "leg": 1, "offset": 0, "count": 1} for t in trees]
+            env = {"PC_REPEAT": "1", "PC_LEGS": "1", "PC_LEGS_JSON": json.dumps(legs),
+                   "PC_BUILDS_JSON": json.dumps([{"platform": "ubuntu", "runner": "ubuntu-24", "tree": t}
+                                                 for t in trees if t != "plant"]),
+                   "PC_HEAD": head, "PC_CRATES": "pi-shell", "PC_FILTER": "all()", "PC_RETRIES": "0",
+                   "PC_TIMEOUT_MINUTES": "10", "PC_AS_ROOT": "false", "PC_FLAKY_PASSES": "false",
+                   "GITHUB_RUN_ATTEMPT": "1"}
+            if "base" in trees:
+                env["PC_BASE"] = base
+            if "plant" in trees:
+                env.update(PC_PLANT=plant, PC_PLANT_TREE=planted)
+            saved = {k: os.environ.get(k) for k in env}
+            os.environ.update(env)
+            out = root / "report"
+            try:
+                with contextlib.redirect_stdout(io.StringIO()):
+                    report(root / "results", root / "builds", out)
+            finally:
+                for k, v in saved.items():
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
+            return (out / "summary.md").read_text(encoding="utf-8"), (out / "tests.tsv").read_text(encoding="utf-8")
+
+    def line(text, needle):
+        return next((s.strip() for s in text.splitlines() if needle in s), f"no line holding {needle!r}")
+
+    md, tsv = run({"head": (refused, "pass")})
+    rows.append(("a refused leg's test reads UNKNOWN in tests.tsv, not the pass its report gave",
+                 f"ubuntu\thead\tuser\t{binary}\t{name}\tUNKNOWN", line(tsv, name)))
+    md, tsv = run({"head": (reached, "pass")})
+    rows.append(("  the same leg whose probe reached obash reads PASS (the control)",
+                 f"ubuntu\thead\tuser\t{binary}\t{name}\tPASS", line(tsv, name)))
+    md, _ = run({"head": (reached, "fail"), "base": (refused, "pass")})
+    rows.append(("a head failure is no head-only failure when the base leg was refused",
+                 "- ubuntu user, head-only failures (fail at head, pass at base): 0", line(md, "head-only failures")))
+    md, _ = run({"head": (reached, "fail"), "base": (reached, "pass")})
+    rows.append(("  the same against a base leg that reached obash counts it (the control)",
+                 "- ubuntu user, head-only failures (fail at head, pass at base): 1", line(md, "head-only failures")))
+    md, _ = run({"head": (refused, "pass"), "plant": (reached, "fail")})
+    rows.append(("a plant is not caught by a test whose head pass came from a refused leg",
+                 "- ubuntu user: PLANT NOT CAUGHT", line(md, "PLANT ")))
+    md, _ = run({"head": (reached, "pass"), "plant": (reached, "fail")})
+    rows.append(("  the same where head really passed catches it (the control)",
+                 "- ubuntu user: PLANT CAUGHT by 1 test(s)", line(md, "PLANT ")))
+    bad = 0
+    for name_, want, got in rows:
+        if got.startswith(want):
+            print(f"OK       {name_}: {got[:160]}")
+        else:
+            print(f"MISMATCH {name_}: want {want!r}, got {got!r}")
+            bad = 1
+    return bad
+
+
 def archive_selftest():
     """The archive control: a leg runs the newest attempt whose build succeeded for its tree,
     never the highest artifact id (what download-artifact returns for one name), and a leg with
@@ -1210,6 +1350,7 @@ def selftest():
     bad = classifier_selftest()
     bad = attempts_selftest() or bad
     bad = archive_selftest() or bad
+    bad = refusal_selftest() or bad
     problems = scan_selftest()
     for p in problems:
         print(f"MISMATCH scan control: {p}")
