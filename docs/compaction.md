@@ -78,7 +78,7 @@ A session compacted before this rule, or before its chain changed, can still sta
 
 Compaction/context maintenance can run in six ways:
 
-1. **Manual context compaction**: `/compact [instructions]` calls `AgentSession.compact(...)`.
+1. **Manual context compaction**: `/compact [instructions]` calls `AgentSession.compact(...)`. It walks `compaction.methodOrder` and appends `soft` when the order omits it (an order that already names `soft` keeps its position), so an unpinned manual pass starts with a chain holding a method it can run whatever the active route serves; a pass can still end in no compaction when its methods fail, the route loses what a method needs mid-pass, the pass is cancelled, or the session holds too little history. A nested fallback pass walks the chain its owning pass resolved, by the index that pass chose; it does not re-check that chain against a route that changed under it, so a method chosen under one route can still be dispatched after a mid-pass model or visibility change. `/compact <mode>` keeps the mode's pinned chain.
 2. **Automatic overflow recovery**: after a same-model assistant error that matches context overflow.
 3. **Automatic incomplete-output recovery**: after a same-model assistant message ends with `stopReason === "length"` (including OpenAI/Codex `response.incomplete` and Anthropic output/context limits), subject to the output-cap checks below.
 4. **Automatic threshold maintenance**: after a successful turn when context exceeds the resolved threshold.
