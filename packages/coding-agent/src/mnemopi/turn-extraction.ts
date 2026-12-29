@@ -13,13 +13,18 @@
  */
 import { AsyncLocalStorage } from "node:async_hooks";
 import type { DispatchHold } from "@oh-my-pi/pi-ai";
+import type { MnemopiRemoteExtraction } from "@oh-my-pi/pi-mnemopi/core/runtime-options";
 import { clipToWindow, DEFAULT_INPUT_CHARS } from "@oh-my-pi/pi-mnemopi/core/text-window";
 import { logger, toError } from "@oh-my-pi/pi-utils";
 import { type HindsightMessage, prepareUserRetentionTranscript } from "../hindsight/content";
 import { messageEntryAt } from "../hindsight/transcript";
 import { redactMemorySecrets } from "../memory-backend/redact";
 import { type SessionSend, sendHold } from "../session/provider-send";
-import { SessionRequestCensusError, type SessionRequestPath } from "../session/session-request-census";
+import {
+	SessionRequestCensusError,
+	type SessionRequestPath,
+	StaleRequestError,
+} from "../session/session-request-census";
 import type { SessionManager } from "../session/session-manager";
 
 /** What a retained turn's extraction reads of its session: the committed branch, and the request builder. */
@@ -200,3 +205,42 @@ export async function rebuildRetainedTurn(turn: RetainedTurn): Promise<RetainedT
 	if (!request) return { dropped: missing ?? "the session gave no request" };
 	return { request, input: extractionInput(text) };
 }
+
+/** Whether a send with `request`'s ticket was refused as stale: the error it ended with, or the sender's record. */
+function refusedStale(request: SessionSend, error: unknown): boolean {
+	return error instanceof StaleRequestError || request.refusal() !== undefined;
+}
+
+/**
+ * The remote fact extraction of a retained turn (`llmMode: remote`, `MnemopiRuntimeOptions.remoteExtraction`): Mnemopi
+ * sends it on its own transport, behind the memory's hold, which checks the turn's ticket ({@link retainedTurnHold}).
+ * A stale refusal builds it again once from the turn's entries still on the committed branch
+ * ({@link rebuildRetainedTurn}) and sends it under the new ticket. With none of them left, or at a second stale
+ * refusal, it is dropped: no facts, and no local extraction over text a transition left. A rebuilt request that fails
+ * for another reason falls back to Mnemopi's local extraction over the rebuilt input, logged with the reason. Any other
+ * extraction (none of a retained turn, or a first send that failed for a reason other than staleness) ends as
+ * Mnemopi's own send ends.
+ */
+export const retainedTurnRemoteExtraction: MnemopiRemoteExtraction = async call => {
+	const turn = carried.getStore();
+	const first = await call.send(call.prompt);
+	if (first.text !== null || !turn?.request || !refusedStale(turn.request, first.error)) return { text: first.text };
+	const rebuilt = await rebuildRetainedTurn(turn);
+	if (!rebuilt.request) {
+		logger.warn("Mnemopi: dropped a retained turn's remote fact extraction after a stale refusal", {
+			cause: rebuilt.dropped,
+		});
+		return { dropped: rebuilt.dropped };
+	}
+	const { request, input } = rebuilt;
+	const again = await inRetainedTurn({ ...turn, request }, () => call.send(call.buildPrompt(input)));
+	if (again.text !== null) return { text: again.text, input };
+	if (refusedStale(request, again.error)) {
+		const cause = request.refusal()?.message ?? toError(again.error).message;
+		logger.warn("Mnemopi: dropped a retained turn's remote fact extraction after a second stale refusal", { cause });
+		return { dropped: cause };
+	}
+	const cause = again.error === undefined ? "the endpoint answered with no text" : toError(again.error).message;
+	logger.warn("Mnemopi: a retained turn's rebuilt remote fact extraction failed; extracting it locally", { cause });
+	return { text: null, input };
+};

@@ -50,6 +50,7 @@ import {
 	type RetainedTurn,
 	retainedExtractText,
 	retainedTurnHold,
+	retainedTurnRemoteExtraction,
 	takeTurnRequest,
 	type TurnRequest,
 } from "./turn-extraction";
@@ -1418,7 +1419,8 @@ function normalizeRecallQuery(query: string): string {
 
 /**
  * `beforeDispatch` holds every remote completion and embedding the memory makes for `/pause`, and checks a retained
- * turn's ticket for one started in the turn's store (`retainedTurnHold`).
+ * turn's ticket for one started in the turn's store (`retainedTurnHold`). A retained turn's extraction on Mnemopi's
+ * own endpoint that is refused as stale is built again and sent once more (`retainedTurnRemoteExtraction`).
  */
 function createMemory(config: MnemopiBackendConfig, bank: string, beforeDispatch: DispatchHold): Mnemopi {
 	const providerOptions = config.providerOptions as Record<string, unknown>;
@@ -1432,6 +1434,7 @@ function createMemory(config: MnemopiBackendConfig, bank: string, beforeDispatch
 		channelId: bank,
 		...providerOptions,
 		beforeDispatch,
+		remoteExtraction: retainedTurnRemoteExtraction,
 		proactiveLinking: config.proactiveLinking,
 		polyphonicRecall: config.polyphonicRecall,
 		enhancedRecall: config.enhancedRecall,

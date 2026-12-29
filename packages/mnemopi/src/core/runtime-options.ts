@@ -65,6 +65,35 @@ export interface MnemopiLlmRuntimeOptions {
 	consolidationPrompt?: string;
 }
 
+/** What a remote fact extraction's send ended with: the endpoint's text, or null and the failure, if one was thrown. */
+export interface MnemopiRemoteExtractionReply {
+	readonly text: string | null;
+	readonly error?: unknown;
+}
+
+/** One remote fact extraction, as Mnemopi hands it to {@link MnemopiRuntimeOptions.remoteExtraction}. */
+export interface MnemopiRemoteExtractionCall {
+	/** The extraction input, cut to the extractor's window. */
+	readonly input: string;
+	/** The prompt Mnemopi built from {@link input}. */
+	readonly prompt: string;
+	/** The prompt Mnemopi builds from another input. */
+	buildPrompt(input: string): string;
+	/** Sends one extraction request with `prompt` to Mnemopi's remote endpoint, as Mnemopi sends one. */
+	send(prompt: string): Promise<MnemopiRemoteExtractionReply>;
+}
+
+/**
+ * How a remote fact extraction ends: `text` to parse (null for none: Mnemopi falls back to its local extraction, over
+ * `input` when given, else over the call's input), or `dropped` with the reason: no facts, and no fallback.
+ */
+export type MnemopiRemoteExtractionOutcome =
+	| { readonly text: string | null; readonly input?: string; readonly dropped?: undefined }
+	| { readonly dropped: string };
+
+/** A host's run of a remote fact extraction: it sends with `call.send`, once or more, and says how it ended. */
+export type MnemopiRemoteExtraction = (call: MnemopiRemoteExtractionCall) => Promise<MnemopiRemoteExtractionOutcome>;
+
 export interface MnemopiRuntimeOptions {
 	embeddings?: false | MnemopiEmbeddingRuntimeOptions;
 	llm?: false | MnemopiLlmRuntimeOptions | Model<Api> | MnemopiLlmCompletion;
@@ -78,6 +107,12 @@ export interface MnemopiRuntimeOptions {
 	 * request, which then degrades like any other failed remote call.
 	 */
 	beforeDispatch?: DispatchHold;
+	/**
+	 * Runs each fact extraction Mnemopi sends to its remote endpoint (`llm.baseUrl`) in place of the one send it makes:
+	 * a host whose dispatch hold can refuse a request for a reason a new request answers (the input it was built from is
+	 * no longer current) builds it again and sends once more, and says what to fall back over.
+	 */
+	remoteExtraction?: MnemopiRemoteExtraction;
 }
 
 export interface ResolvedMnemopiEmbeddingRuntimeOptions {
@@ -106,6 +141,7 @@ export interface ResolvedMnemopiRuntimeOptions {
 	llm?: ResolvedMnemopiLlmRuntimeOptions;
 	debug?: boolean;
 	beforeDispatch?: DispatchHold;
+	remoteExtraction?: MnemopiRemoteExtraction;
 }
 
 const runtimeOptionsStorage = new AsyncLocalStorage<ResolvedMnemopiRuntimeOptions>();
@@ -129,6 +165,11 @@ export function mnemopiDebugEnabled(): boolean {
 /** The active runtime scope's dispatch hold, if its instance was given one. */
 export function activeDispatchHold(): DispatchHold | undefined {
 	return runtimeOptionsStorage.getStore()?.beforeDispatch;
+}
+
+/** The active runtime scope's remote fact extraction, if its instance was given one. */
+export function activeRemoteExtraction(): MnemopiRemoteExtraction | undefined {
+	return runtimeOptionsStorage.getStore()?.remoteExtraction;
 }
 
 export function resolveEmbeddingProvider(

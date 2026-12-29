@@ -27,6 +27,8 @@ import {
 const ENV_MODEL_REPO = process.env.MNEMOPI_LLM_REPO ?? "";
 export interface RemoteLlmOptions {
 	fetch?: FetchImpl;
+	/** Hears the failure that ended a remote call with no text (it still returns null). */
+	onError?: (error: unknown) => void;
 }
 
 const ENV_MODEL_FILE = process.env.MNEMOPI_LLM_FILE ?? "";
@@ -391,7 +393,8 @@ export async function callRemoteLlm(
 			const content = data.choices?.[0]?.message?.content;
 			return typeof content === "string" ? content : null;
 		});
-	} catch {
+	} catch (error) {
+		options.onError?.(error);
 		return null;
 	}
 }

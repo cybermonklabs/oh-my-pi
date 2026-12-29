@@ -400,23 +400,62 @@ interface MemoryRequest {
 	readonly carriesTurn: boolean;
 	/** How many times the sender had checked the turn's ticket when the request went out. */
 	readonly checksBefore: number;
+	/** The request's body. */
+	readonly body: string;
 }
 
-/** Records every request to Mnemopi's endpoint, and answers it as the endpoint does. */
-function recordMemoryRequests(turnText: string, checks: () => number): MemoryRequest[] {
+/**
+ * Records every request to Mnemopi's endpoint, and answers it as the endpoint does; a chat completion with
+ * `chatStatus` when it is not 200.
+ */
+function recordMemoryRequests(turnText: string, checks: () => number, chatStatus = 200): MemoryRequest[] {
 	const sent: MemoryRequest[] = [];
 	vi.spyOn(globalThis, "fetch").mockImplementation((async (input: string | URL | Request, init?: RequestInit) => {
 		const url = new URL(input instanceof Request ? input.url : String(input));
 		if (url.host !== MEMORY_HOST) return new Response(null, { status: 404 });
 		const body = init?.body ? String(init.body) : "";
-		sent.push({ path: url.pathname, carriesTurn: body.includes(turnText), checksBefore: checks() });
+		sent.push({ path: url.pathname, carriesTurn: body.includes(turnText), checksBefore: checks(), body });
 		if (url.pathname.endsWith("/embeddings")) {
 			const { input: texts } = JSON.parse(body) as { input: string[] };
 			return Response.json({ data: texts.map(() => ({ embedding: [1, 2, 3] })) });
 		}
+		if (chatStatus !== 200) return Response.json({ error: { message: "bad request" } }, { status: chatStatus });
 		return Response.json({ choices: [{ message: { content: '{"facts": ["Sam works at Globex"]}' } }] });
 	}) as typeof fetch);
 	return sent;
+}
+
+/**
+ * A turn of two user messages whose `mnemopi-extract` requests come from one request builder: the check of each ticket
+ * in `staleTickets` refuses it as stale, and the first such refusal moves the committed branch back to the first
+ * message's turn (a `/tree`), so a rebuild finds only "Sam works at Globex." on it.
+ */
+function twoTurnRetention(staleTickets: (built: number) => boolean) {
+	const manager = SessionManager.inMemory();
+	manager.appendMessage(user("Sam works at Globex."));
+	const firstReply = manager.appendMessage({ ...reply("Noted."), timestamp: Date.now() });
+	manager.appendMessage(user("Ada lives in Paris."));
+	manager.appendMessage({ ...reply("Noted too."), timestamp: Date.now() });
+	const refusing = new Set<object>();
+	let moved = false;
+	const build = requestBuilder(ticket => {
+		if (!refusing.has(ticket)) return;
+		if (!moved) {
+			moved = true;
+			manager.branch(firstReply);
+		}
+		throw stale();
+	});
+	const requests = [build(), build()];
+	requests.forEach((request, index) => {
+		if (staleTickets(index + 1)) refusing.add(request.ticket);
+	});
+	return { manager, requests };
+}
+
+/** The chat completions in `sent` that carry `text`. */
+function chatsWith(sent: MemoryRequest[], text: string): MemoryRequest[] {
+	return sent.filter(entry => entry.path.endsWith("/chat/completions") && entry.body.includes(text));
 }
 
 describe("a retained turn's requests Mnemopi sends itself (llmMode: remote)", () => {
@@ -487,6 +526,62 @@ describe("a retained turn's requests Mnemopi sends itself (llmMode: remote)", ()
 			"Mnemopi: refused a retained turn's request on Mnemopi's own transport; nothing was sent",
 			expect.objectContaining({ cause: expect.stringContaining("without a session ticket") }),
 		);
+	});
+
+	it("after a stale refusal, sends the turn's entries still on the committed branch once more under a new ticket", async () => {
+		const { manager, requests } = twoTurnRetention(built => built === 1);
+		const sent = recordMemoryRequests("Sam works at Globex.", () => 0);
+		const { state, requestSend } = startSession(manager, [...requests], undefined, { remote: true });
+		const warn = vi.spyOn(logger, "warn");
+
+		await endTurn(state);
+
+		expect({
+			builds: requestSend.mock.calls,
+			rebuilt: chatsWith(sent, "Sam works at Globex.").length,
+			staleText: chatsWith(sent, "Ada lives in Paris.").length,
+			refusals: requests.map(request => request.refusal() instanceof StaleRequestError),
+		}).toEqual({
+			builds: [["mnemopi-extract"], ["mnemopi-extract"]],
+			rebuilt: 1,
+			staleText: 0,
+			refusals: [true, false],
+		});
+		expect(warn).not.toHaveBeenCalledWith(expect.stringContaining("extracting it locally"), expect.anything());
+	});
+
+	it("falls back to the local extraction, logged with the reason, when the rebuilt request fails otherwise", async () => {
+		const { manager, requests } = twoTurnRetention(built => built === 1);
+		const sent = recordMemoryRequests("Sam works at Globex.", () => 0, 400);
+		const { state, requestSend } = startSession(manager, [...requests], undefined, { remote: true });
+		const warn = vi.spyOn(logger, "warn");
+
+		await endTurn(state);
+
+		expect(requestSend).toHaveBeenCalledTimes(2);
+		expect(chatsWith(sent, "Sam works at Globex.")).toHaveLength(1);
+		expect(chatsWith(sent, "Ada lives in Paris.")).toEqual([]);
+		expect(warn).toHaveBeenCalledWith(
+			"Mnemopi: a retained turn's rebuilt remote fact extraction failed; extracting it locally",
+			{ cause: expect.stringContaining("bad request") },
+		);
+	});
+
+	it("is dropped after a second stale refusal, with no third request and no local fallback", async () => {
+		const { manager, requests } = twoTurnRetention(() => true);
+		const sent = recordMemoryRequests("Sam works at Globex.", () => 0);
+		const { state, requestSend } = startSession(manager, [...requests], undefined, { remote: true });
+		const warn = vi.spyOn(logger, "warn");
+
+		await endTurn(state);
+
+		expect(requestSend).toHaveBeenCalledTimes(2);
+		expect(chatsWith(sent, "Sam works at Globex.")).toEqual([]);
+		expect(warn).toHaveBeenCalledWith(
+			"Mnemopi: dropped a retained turn's remote fact extraction after a second stale refusal",
+			{ cause: expect.stringContaining("refused") },
+		);
+		expect(warn).not.toHaveBeenCalledWith(expect.stringContaining("extracting it locally"), expect.anything());
 	});
 });
 
