@@ -7865,8 +7865,8 @@ export class SessionManager {
 	 *   against the stored size, so a row the failed remove deleted is
 	 *   reported, never recreated without its header. It runs before this
 	 *   returns when any entry is unsaved (a turn or title recorded meanwhile,
-	 *   or one that missed the journal before the drop), since `flush()`,
-	 *   `close()` and a switch only append; otherwise it is the next write.
+	 *   or one that missed the journal before the drop); otherwise it is the
+	 *   next write.
 	 *   The next
 	 *   {@link newSession} for the same entries switches without appending
 	 *   the ones the file is missing, so it writes nothing to it.
@@ -7932,12 +7932,6 @@ export class SessionManager {
 			}
 			this.#pendingDrop = undefined;
 			if (this.#sessionFile === sessionFile) {
-				// An indexed remove can fail after deleting the row while its
-				// readback fails too, so the row may be gone: publish the whole
-				// journal once, size-checked, which reports a missing row where an
-				// append would recreate it without a header. flush(), close() and a
-				// switch only append past the frontier, so when any entry is
-				// unsaved that publish runs now; otherwise the next write is it.
 				if (this.#storage.defersSyncPublish) {
 					if (!this.#allEntriesHandedToStorage()) drop.deferredRewrite = true;
 					this.#durable = undefined;
