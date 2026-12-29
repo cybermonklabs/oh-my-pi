@@ -301,15 +301,22 @@ describe("AgentSession persistence-keys cache", () => {
 	// If this regresses, the first message after a write off the branch (a late usage record, a message written under
 	// an earlier entry) reads the parent link of every loaded entry: the write leaves the leaf where it was but drops
 	// the branch view, and reading the view builds it again from the leaf back to the first loaded entry.
-	it.each(["message", "usage"] as const)(
-		"covers the next message after a write off the branch (%s) without walking the branch",
-		async kind => {
+	//
+	// What a walk costs is what grows with the branch, so the case counts the reads over a branch of 64 entries and
+	// over one of 256 and asks for the same number, bounded by one. A single bookkeeping read per message — one that
+	// a later change may need, as ACP's own `#noteUserTurn` does — is the same at both sizes and passes; a walk is
+	// four times larger at 256 and fails.
+	const offBranchParentReads = async (kind: "message" | "usage", entries: number): Promise<number> => {
+		const opened = openSession(Settings.isolated());
+		const { session, sessionManager } = opened;
+		try {
 			const user = (content: string, timestamp: number) => ({ role: "user" as const, content, timestamp });
 			const root = sessionManager.appendMessage(user("Root", 100));
-			for (let i = 0; i < 64; i++) sessionManager.appendCustomEntry("older-record", i);
+			for (let i = 0; i < entries; i++) sessionManager.appendCustomEntry("older-record", i);
 			await persistThroughMessageEnd(session, user("Warm", 200));
 			const older = sessionManager.getBranch().slice(0, -1);
 			let parentReads = 0;
+			let measured = 0;
 			for (const entry of older) {
 				const parentId = entry.parentId;
 				Object.defineProperty(entry, "parentId", {
@@ -342,7 +349,8 @@ describe("AgentSession persistence-keys cache", () => {
 				expect(sessionManager.getLeafId()).toBe(leaf);
 				parentReads = 0;
 				await persistThroughMessageEnd(session, user("Next", 300));
-				expect(parentReads).toBe(0);
+				// Read the count here: restoring the plain properties below reads each getter once more.
+				measured = parentReads;
 			} finally {
 				for (const entry of older) {
 					const parentId = entry.parentId;
@@ -355,6 +363,20 @@ describe("AgentSession persistence-keys cache", () => {
 				}
 			}
 			expect(messageTimestamps(sessionManager)).toEqual([100, 200, 300]);
+			return measured;
+		} finally {
+			await closeSession(opened);
+		}
+	};
+
+	it.each(["message", "usage"] as const)(
+		"covers the next message after a write off the branch (%s) without walking the branch",
+		async kind => {
+			const small = await offBranchParentReads(kind, 64);
+			const large = await offBranchParentReads(kind, 256);
+
+			expect(large).toBe(small);
+			expect(small).toBeLessThanOrEqual(1);
 		},
 	);
 
