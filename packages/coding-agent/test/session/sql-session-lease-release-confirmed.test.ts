@@ -144,30 +144,59 @@ postgresTest(
  * THIS store releases a claim and claims the same session again while the release is paused at the statement
  * before its DELETE. With `openBeforeReclaim` the pause ends at once, inside the release bound, so the DELETE is
  * sent and commits before the claim; without it the pause outlasts the bound, which stops the release before it
- * sends the DELETE. A statement trigger on the lease table counts the DELETE statements that committed
- * (`committedDeletes`), so a row reads which of the two it ran.
+ * sends the DELETE. Two witnesses on the lease table tell which: a statement trigger that runs before each DELETE
+ * statement and takes a value of a sequence, which no rollback gives back (`deletesRun`, every DELETE that ran,
+ * committed or not), and one that runs after each DELETE statement and writes a row, which a rollback takes back
+ * (`committedDeletes`). With `plantRollback`, the test itself runs a DELETE of the lease rows and rolls it back once
+ * the reclaim holds the session, the case the first witness exists for.
  */
-async function reclaimBeforeTheDeleteLands(lagMs = 0, openBeforeReclaim = false) {
+async function reclaimBeforeTheDeleteLands(lagMs = 0, openBeforeReclaim = false, plantRollback = false) {
 	await using db = await openLeaseDb("postgres", POSTGRES!);
 	const deleteGate = pauseBeforeLeaseDelete(lagMs);
 	const { storage, manager, file } = await seededManager(db, deleteGate.wrap);
 	const id = manager.getSessionId();
-	const witness = `public.${db.leaseTable}_dw`;
-	await db.sql(`CREATE TABLE ${witness} (seen integer NOT NULL)`);
+	const committed = `public.${db.leaseTable}_dw`;
+	const ran = `public.${db.leaseTable}_dr`;
+	await db.sql(`CREATE SEQUENCE ${ran}`);
 	await db.sql(
-		`CREATE FUNCTION ${witness}() RETURNS trigger LANGUAGE plpgsql AS $$ ` +
-			`BEGIN INSERT INTO ${witness} VALUES (1); RETURN NULL; END; $$`,
+		`CREATE FUNCTION ${ran}() RETURNS trigger LANGUAGE plpgsql AS $$ ` +
+			`BEGIN PERFORM nextval('${ran}'); RETURN NULL; END; $$`,
+	);
+	await db.sql(
+		`CREATE TRIGGER lease_delete_ran BEFORE DELETE ON public.${db.leaseTable} ` +
+			`FOR EACH STATEMENT EXECUTE FUNCTION ${ran}()`,
+	);
+	await db.sql(`CREATE TABLE ${committed} (seen integer NOT NULL)`);
+	await db.sql(
+		`CREATE FUNCTION ${committed}() RETURNS trigger LANGUAGE plpgsql AS $$ ` +
+			`BEGIN INSERT INTO ${committed} VALUES (1); RETURN NULL; END; $$`,
 	);
 	await db.sql(
 		`CREATE TRIGGER lease_delete_witness AFTER DELETE ON public.${db.leaseTable} ` +
-			`FOR EACH STATEMENT EXECUTE FUNCTION ${witness}()`,
+			`FOR EACH STATEMENT EXECUTE FUNCTION ${committed}()`,
 	);
-	const committedDeletes = async () => {
-		const [row] = await db.sql(`SELECT count(*)::int AS n FROM ${witness}`);
-		if (!row) throw new Error("UNKNOWN: the lease DELETE witness returned no count");
+	const deletesRun = async () => {
+		const [row] = await db.sql(`SELECT CASE WHEN is_called THEN last_value ELSE 0 END::int AS n FROM ${ran}`);
+		if (!row) throw new Error("UNKNOWN: the witness of DELETE statements that ran returned no count");
 		return Number(row.n);
 	};
-	expect(await committedDeletes()).toBe(0);
+	const committedDeletes = async () => {
+		const [row] = await db.sql(`SELECT count(*)::int AS n FROM ${committed}`);
+		if (!row) throw new Error("UNKNOWN: the witness of committed DELETE statements returned no count");
+		return Number(row.n);
+	};
+	// The server's own count of rows deleted, which counts rolled-back deletes too, read for the record only: it
+	// reaches other sessions only once the deleting one reports its statistics, and it counts rows, not statements.
+	const rowsDeleted = async () => {
+		await db.sql("SELECT pg_catalog.pg_stat_clear_snapshot()");
+		const [row] = await db.sql(
+			"SELECT n_tup_del::int AS n FROM pg_catalog.pg_stat_user_tables WHERE relid = @1::regclass",
+			[`public.${db.leaseTable}`],
+		);
+		return row ? Number(row.n) : undefined;
+	};
+	expect({ ran: await deletesRun(), committed: await committedDeletes() }).toEqual({ ran: 0, committed: 0 });
+	const rowsDeletedBefore = await rowsDeleted();
 	const releasing = within(storage.releaseHeldClaims!(), 8000, "releaseHeldClaims to return");
 	void releasing.catch(() => undefined);
 	try {
@@ -188,31 +217,49 @@ async function reclaimBeforeTheDeleteLands(lagMs = 0, openBeforeReclaim = false)
 			what: "the earlier release's transaction to end",
 		});
 		await releasing;
+		if (plantRollback) {
+			// The statistics flush makes the rolled-back delete reach `rowsDeleted` at once (PostgreSQL 15 and later).
+			await db.sql(
+				`DO $$ BEGIN BEGIN DELETE FROM public.${db.leaseTable}; ` +
+					`RAISE EXCEPTION USING ERRCODE = 'ZX001', MESSAGE = 'the test rolls its DELETE back'; ` +
+					"EXCEPTION WHEN SQLSTATE 'ZX001' THEN NULL; END; " +
+					"IF current_setting('server_version_num')::int >= 150000 THEN " +
+					"PERFORM pg_catalog.pg_stat_force_next_flush(); END IF; END; $$",
+			);
+		}
 		const after = await db.leases(id);
-		const deletes = await committedDeletes();
+		const counts = { ran: await deletesRun(), committed: await committedDeletes() };
+		const rowsDeletedAfter = await rowsDeleted();
+		process.stdout.write(
+			`${JSON.stringify({ openBeforeReclaim, plantRollback, ...counts, rowsDeletedBefore, rowsDeletedAfter })}\n`,
+		);
 		again?.();
-		return { reclaimed: typeof again, holderBefore: String(row?.holder), after, committedDeletes: deletes };
+		return { reclaimed: typeof again, holderBefore: String(row?.holder), after, ...counts };
 	} finally {
 		deleteGate.open();
 		await manager.close().catch(() => undefined);
 		await db.sql(`DROP TRIGGER IF EXISTS lease_delete_witness ON public.${db.leaseTable}`);
-		await db.sql(`DROP FUNCTION IF EXISTS ${witness}()`);
-		await db.sql(`DROP TABLE IF EXISTS ${witness}`);
+		await db.sql(`DROP TRIGGER IF EXISTS lease_delete_ran ON public.${db.leaseTable}`);
+		await db.sql(`DROP FUNCTION IF EXISTS ${committed}()`);
+		await db.sql(`DROP FUNCTION IF EXISTS ${ran}()`);
+		await db.sql(`DROP TABLE IF EXISTS ${committed}`);
+		await db.sql(`DROP SEQUENCE IF EXISTS ${ran}`);
 	}
 }
 
 postgresTest(
 	"a same-store reclaim while its release waits past the bound claims again, and the release sends no DELETE",
 	async () => {
-		const { reclaimed, holderBefore, after, committedDeletes } = await reclaimBeforeTheDeleteLands();
+		const { reclaimed, holderBefore, after, ran, committed } = await reclaimBeforeTheDeleteLands();
 		// The same store did claim the session again.
 		expect(reclaimed).toBe("function");
-		// The bound stopped the release at the statement before its DELETE: no DELETE committed, before the claim
-		// or after it. So this row pins that a claim waits for the release in flight (`LeaseClaim.after`) and
-		// keeps its row, not a late DELETE. No product path commits a DELETE after a newer claim's row exists:
-		// the claim writes the same primary key, so it waits for the DELETE's transaction to end first. A DELETE
-		// whose COMMIT lands after its release returned is the "close lands after the lock is released" row below.
-		expect(committedDeletes).toBe(0);
+		// The bound stopped the release at the statement before its DELETE: no DELETE ran, committed or rolled back,
+		// before the claim or after it. So this row pins that a claim waits for the release in flight
+		// (`LeaseClaim.after`) and keeps its row, not a late DELETE. No product path commits a DELETE after a newer
+		// claim's row exists: the claim writes the same primary key, so it waits for the DELETE's transaction to end
+		// first. A DELETE whose COMMIT lands after its release returned is the "close lands after the lock is
+		// released" row below.
+		expect({ ran, committed }).toEqual({ ran: 0, committed: 0 });
 		expect(after.map(lease => lease.holder)).toEqual([holderBefore]);
 	},
 	SLOW,
@@ -221,10 +268,23 @@ postgresTest(
 postgresTest(
 	"a same-store reclaim after its release's DELETE committed inside the bound claims again with a row of its own",
 	async () => {
-		const { reclaimed, holderBefore, after, committedDeletes } = await reclaimBeforeTheDeleteLands(0, true);
+		const { reclaimed, holderBefore, after, ran, committed } = await reclaimBeforeTheDeleteLands(0, true);
 		expect(reclaimed).toBe("function");
-		// A control for the witness: the DELETE that ran inside the bound is the one statement it counts.
-		expect(committedDeletes).toBe(1);
+		// A control for both witnesses: the DELETE that ran and committed inside the bound is the one each counts.
+		expect({ ran, committed }).toEqual({ ran: 1, committed: 1 });
+		expect(after.map(lease => lease.holder)).toEqual([holderBefore]);
+	},
+	SLOW,
+);
+
+postgresTest(
+	"the witness of DELETE statements that ran counts a lease DELETE the server ran and rolled back",
+	async () => {
+		const { reclaimed, holderBefore, after, ran, committed } = await reclaimBeforeTheDeleteLands(0, false, true);
+		expect(reclaimed).toBe("function");
+		// A control for the no-DELETE row above: a DELETE that ran and was rolled back leaves no committed trace,
+		// and the reclaim's row, but the witness that row reads still counts it.
+		expect({ ran, committed }).toEqual({ ran: 1, committed: 0 });
 		expect(after.map(lease => lease.holder)).toEqual([holderBefore]);
 	},
 	SLOW,
