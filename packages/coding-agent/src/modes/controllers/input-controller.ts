@@ -442,7 +442,7 @@ export class InputController {
 
 	/** Paste `text` read from the clipboard into the composer: one big enough to collapse goes through the large-paste flow. */
 	#pasteIntoComposer(text: string): void {
-		if (!this.#handleComposerTextPaste(text)) this.ctx.composer.insertText(text.replace(/\r\n?/g, "\n"));
+		if (!this.#handleComposerTextPaste(text)) this.ctx.composer.pasteText(text.replace(/\r\n?/g, "\n"));
 	}
 
 	#handleComposerTextPaste(raw: string, inBand = false): boolean {
@@ -3157,7 +3157,7 @@ export class InputController {
 			await this.#landAttachment(load, preview, { path: absolutePath, kind: "video" });
 		} catch (error) {
 			if (error instanceof VideoError) {
-				this.ctx.composer.insertText(pastedPath);
+				this.ctx.composer.pasteText(pastedPath);
 				// Failing the last load can synchronously submit this draft.
 				load.fail();
 				this.ctx.showStatus(error.message);

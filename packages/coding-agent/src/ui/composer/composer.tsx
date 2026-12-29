@@ -1139,6 +1139,16 @@ export class Composer {
 		this.#insert(text);
 	}
 
+	/** Insert pasted `text` at the caret: like {@link insertText}, a file path set apart from the word before it. */
+	pasteText(text: string): void {
+		this.insertText(`${this.#pasteGap(text, this.#selectionRange().from)}${text}`);
+	}
+
+	/** The space a pasted file path gets when it would run into the word before `at`; empty for any other paste. */
+	#pasteGap(text: string, at: number): string {
+		return /^[/~.]/.test(text) && /\w/.test(this.#text().charAt(at - 1)) ? " " : "";
+	}
+
 	/** Move the caret to UTF-16 offset `offset` (clamped). */
 	setCursor(offset: number): void {
 		this.#closeCompletion();
@@ -2175,6 +2185,8 @@ export class Composer {
 		this.#jump = undefined;
 		const text = this.#text();
 		if (event.len !== text.length) return false;
+		const gap = event.paste ? this.#pasteGap(event.text, event.from) : "";
+		if (gap) event = { ...event, text: `${gap}${event.text}`, cursor: event.cursor + gap.length };
 		if (event.from === event.to && event.text === "") {
 			const before = { text, cursor: this.#cursor() };
 			if (event.cursor !== before.cursor) this.#closeCompletion();
