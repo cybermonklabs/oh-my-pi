@@ -343,7 +343,8 @@ def compare(what, got):
     bad = {k: v["error"][:300] for k, v in got.items() if "error" in v}
     if bad:
         return {"case": what, "verdict": "UNKNOWN", "why": bad}
-    view = lambda r: [(x["step"], json.dumps(x["place"]), x["leaf"], x.get("added")) for x in r["read"]]
+    # A skipped step carries only its place, so the parts of a row are read with a default.
+    view = lambda r: [(x["step"], json.dumps(x["place"]), x.get("leaf"), x.get("added")) for x in r["read"]]
     base = view(got["base"])
     differ = {k: [f"{b} != {o}" for b, o in zip(base, view(v)) if b != o] for k, v in got.items() if k != "base"}
     places = {b[1] for b in base} - {"null", '"not asked"'}
