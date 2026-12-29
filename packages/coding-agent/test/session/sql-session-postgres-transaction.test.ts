@@ -1,6 +1,6 @@
 /**
  * How `SqlSessionStorage` runs its statements on PostgreSQL. Every case but
- * the last two runs without a server: a fake client hands out reserved
+ * the last three runs without a server: a fake client hands out reserved
  * connections that record every message, `release()` and `close()`, and
  * answer by a script in the shapes Bun 1.4.4 gives: a simple query answers
  * one result per statement, each with its `command`; a server error has
@@ -17,19 +17,24 @@
  * - on a real server, that a `transaction_timeout` another client left on the
  *   store's connection does not decide when a store transaction ends: a left
  *   value shorter than a positive default for the login ends none, and with a
- *   longer one the default still ends it. Both run only when
+ *   longer one the default still ends it; and that the login default a case
+ *   sets reaches the case's own database alone. These run only when
  *   `OMP_TEST_SQL_POSTGRES_URL` (the store's database, on PostgreSQL directly)
- *   is set. `OMP_TEST_SQL_POSTGRES_ADMIN_URL`, when set, is the same database
- *   as a login that may alter the defaults of the store's login there (a
- *   superuser); without it the store's own login alters its own. The file
+ *   is set, each in a database of its own on that server: the login default a
+ *   case sets would end other test processes' transactions in a database they
+ *   share. `OMP_TEST_SQL_POSTGRES_ADMIN_URL`, when set, is the same server as a
+ *   login that may make that database for the store's login and alter that
+ *   login's defaults there (a superuser); without it the store's own login
+ *   does both, and needs CREATEDB. The file
  *   then reads the store's server once, when it loads, since Bun skips a case
- *   only on what it knows then. Both are skipped,
+ *   only on what it knows then. They are skipped,
  *   and the file logs why once, when the store's URL does not reach PostgreSQL
  *   directly (through a pooler such as PgBouncer a new connection can get a
  *   server connection that started with another default, and the store's
- *   reservation another server connection than the test's `SET`) or the
- *   server is older than PostgreSQL 17. A read no server answers fails these
- *   two cases with its error, and every other case of the file still runs.
+ *   reservation another server connection than the test's `SET`), the
+ *   server is older than PostgreSQL 17, or the login that would make the
+ *   cases' databases may not create one. A read no server answers fails these
+ *   cases with its error, and every other case of the file still runs.
  */
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import { BlobStore, type SessionBlobTier } from "@oh-my-pi/pi-coding-agent/session/blob-store";
@@ -2512,33 +2517,10 @@ function countingReservations(client: SQL): { client: SqlSessionStorageClient; r
 
 /** The store's URL, as the server cases read it. */
 interface StoreServer {
-	/** The store's login in its database alone, as `ALTER ROLE` names it: the server may serve other databases. */
-	readonly target: string;
+	/** The store's login (`session_user`). */
+	readonly login: string;
 	/** Why the server cases cannot use this URL, when they cannot: they are skipped. */
 	readonly unfit?: string;
-}
-
-/**
- * Resets the `transaction_timeout` default of the store's login in its database (`target`) when one is set. The
- * server cases set that default and reset it in a `finally`, so a run stopped between the two leaves it, and every
- * later connection of that login there runs under it. Returns the value it reset. The admin URL's login resets it
- * when that URL is set, else the store's own: a login may alter its own defaults.
- */
-async function resetLeftoverLoginDefault(sql: SQL, target: string): Promise<string | undefined> {
-	const [left] = (await sql.unsafe(
-		"SELECT setting FROM pg_catalog.pg_db_role_setting AS s, pg_catalog.unnest(s.setconfig) AS setting" +
-			" WHERE s.setrole = (SELECT oid FROM pg_catalog.pg_roles WHERE rolname = session_user)" +
-			" AND s.setdatabase = (SELECT oid FROM pg_catalog.pg_database WHERE datname = pg_catalog.current_database())" +
-			" AND setting LIKE 'transaction\\_timeout=%'",
-	)) as Array<{ setting: string }>;
-	if (left === undefined) return undefined;
-	const admin = ADMIN_URL ? new SQL(ADMIN_URL, { max: 1, connectionTimeout: 5 }) : sql;
-	try {
-		await admin.unsafe(`ALTER ROLE ${target} RESET transaction_timeout`);
-	} finally {
-		if (admin !== sql) await admin.close();
-	}
-	return left.setting.slice("transaction_timeout=".length);
 }
 
 async function readStoreServer(url: string): Promise<StoreServer> {
@@ -2547,17 +2529,26 @@ async function readStoreServer(url: string): Promise<StoreServer> {
 	try {
 		const direct = await reachesPostgresDirectly(sql, url);
 		const [where] = (await sql.unsafe(
-			"SELECT pg_catalog.current_setting('server_version_num')::int AS version, session_user::text AS login, pg_catalog.current_database()::text AS database",
+			"SELECT pg_catalog.current_setting('server_version_num')::int AS version, session_user::text AS login",
 		)) as Array<Record<string, unknown>>;
-		const target = `${quoted(String(where?.login))} IN DATABASE ${quoted(String(where?.database))}`;
-		if (!direct) return { target, unfit: "OMP_TEST_SQL_POSTGRES_URL does not reach PostgreSQL directly" };
+		const login = String(where?.login);
+		if (!direct) return { login, unfit: "OMP_TEST_SQL_POSTGRES_URL does not reach PostgreSQL directly" };
 		const version = Number(where?.version);
-		if (version < 170000) return { target, unfit: `server_version_num ${version} is older than PostgreSQL 17` };
-		// Cleared before any case or other file of this run reads a connection of that login.
-		const leftover = await resetLeftoverLoginDefault(sql, target);
-		if (leftover !== undefined)
-			console.log(`transaction_timeout cases reset a login default a stopped run left: ${leftover}`);
-		return { target };
+		if (version < 170000) return { login, unfit: `server_version_num ${version} is older than PostgreSQL 17` };
+		// The admin URL's login, else the store's, makes each case's database ({@link ownDatabase}).
+		const maker = ADMIN_URL ? new SQL(ADMIN_URL, { max: 1, connectionTimeout: 5 }) : sql;
+		try {
+			const [role] = (await maker.unsafe(
+				"SELECT rolcreatedb OR rolsuper AS can FROM pg_catalog.pg_roles WHERE rolname = session_user",
+			)) as Array<{ can: boolean }>;
+			if (!role?.can) {
+				const whose = ADMIN_URL ? "OMP_TEST_SQL_POSTGRES_ADMIN_URL's" : "OMP_TEST_SQL_POSTGRES_URL's";
+				return { login, unfit: `${whose} login may not create a database` };
+			}
+		} finally {
+			if (maker !== sql) await maker.close();
+		}
+		return { login };
 	} finally {
 		await sql.close();
 	}
@@ -2565,7 +2556,7 @@ async function readStoreServer(url: string): Promise<StoreServer> {
 
 /**
  * The store's server, read once when the file loads and only when the store's
- * URL is set. A read no server answers keeps its error, which fails the two
+ * URL is set. A read no server answers keeps its error, which fails the
  * server cases alone: the file still loads and every other case runs.
  */
 const storeServer: { readonly read: StoreServer } | { readonly failed: unknown } | undefined = STORE_URL
@@ -2578,6 +2569,57 @@ const unfit = storeServer && "read" in storeServer ? storeServer.read.unfit : un
 if (unfit) console.log(`transaction_timeout cases skipped: ${unfit}`);
 /** The store's URL unset, or a server the cases cannot use. */
 const skipServerCases = !storeServer || unfit !== undefined;
+
+/** A database of a server case's own; see {@link ownDatabase}. */
+interface OwnDatabase extends AsyncDisposable {
+	/** The store's URL, naming this database. */
+	readonly storeUrl: string;
+	/** The admin URL, else the store's, naming this database. */
+	readonly adminUrl: string;
+	/** The store's login in this database, as `ALTER ROLE` names it. */
+	readonly target: string;
+}
+
+let ownDatabases = 0;
+
+/**
+ * A database of the case's own on the store's server, owned by the store's login. A login default that a case sets
+ * with `ALTER ROLE … IN DATABASE` reaches every connection of that login to that database opened while it is set:
+ * set in the store URL's database, which the run's other test processes share, it would end their transactions too.
+ * Set here, it reaches only the case's own connections, and dropping the database drops it. The admin URL's login,
+ * else the store's own, makes and drops the database, so that login needs CREATEDB (or is a superuser).
+ */
+async function ownDatabase(): Promise<OwnDatabase> {
+	if (!storeServer) throw new Error("set OMP_TEST_SQL_POSTGRES_URL");
+	if ("failed" in storeServer) throw storeServer.failed;
+	const { login } = storeServer.read;
+	const storeUrl = STORE_URL ?? "";
+	const adminUrl = ADMIN_URL ?? storeUrl;
+	const name = `omp_txn_timeout_${process.pid}_${Date.now().toString(36)}_${ownDatabases++}`;
+	await using setup = new AsyncDisposableStack();
+	const maker = new SQL(adminUrl, { max: 1 });
+	setup.defer(() => maker.close());
+	await maker.unsafe(`CREATE DATABASE ${name} OWNER ${quoted(login)}`);
+	setup.defer(async () => {
+		// Not WITH (FORCE): the case closed every client of this database before this runs, and PostgreSQL waits a few
+		// seconds for their backends to end, so a connection the case left open fails the case here.
+		await maker.unsafe(`DROP DATABASE IF EXISTS ${name}`);
+	});
+	const at = (url: string): string => {
+		const named = new URL(url);
+		named.pathname = `/${name}`;
+		return named.toString();
+	};
+	const owned = setup.move();
+	return {
+		storeUrl: at(storeUrl),
+		adminUrl: at(adminUrl),
+		target: `${quoted(login)} IN DATABASE ${name}`,
+		async [Symbol.asyncDispose]() {
+			await owned.disposeAsync();
+		},
+	};
+}
 
 /** What a server case runs on: a store of {@link LeaseDb}'s tables that wrote {@link FILE}. */
 interface LeftTimeout {
@@ -2594,21 +2636,20 @@ interface LeftTimeout {
 /**
  * Run `check` on a store whose login's default `transaction_timeout` in its
  * database is `loginDefault` and whose one connection holds `left`, set with
- * `SET` as another client of a pool leaves it. It takes the server the file
- * read when it loaded, and throws that read's error when no server answered.
+ * `SET` as another client of a pool leaves it. The store's database is one of
+ * the case's own ({@link ownDatabase}). It takes the server the file read when
+ * it loaded, and throws that read's error when no server answered.
  */
 async function withLeftTimeout(
 	loginDefault: string,
 	left: string,
 	check: (setup: LeftTimeout) => Promise<void>,
 ): Promise<void> {
-	if (!storeServer) throw new Error("set OMP_TEST_SQL_POSTGRES_URL");
-	if ("failed" in storeServer) throw storeServer.failed;
-	const { target } = storeServer.read;
-	const storeUrl = STORE_URL ?? "";
+	await using own = await ownDatabase();
+	const { storeUrl, target } = own;
 	await using db = await openLeaseDb("postgres", storeUrl);
 	// The admin URL's login, else the store's own: a login may alter its own defaults.
-	const admin = new SQL(ADMIN_URL ?? storeUrl, { max: 2 });
+	const admin = new SQL(own.adminUrl, { max: 2 });
 	let client: SQL | undefined;
 	let storage: SqlSessionStorage | undefined;
 	const held: Array<Promise<void>> = [];
@@ -2644,7 +2685,7 @@ async function withLeftTimeout(
 			},
 		});
 	} finally {
-		// The login's default stays on a shared server until this reset; every later step runs whatever it does.
+		// The login's default stays in the case's database until this reset or the database's drop.
 		try {
 			await admin.unsafe(`ALTER ROLE ${target} RESET transaction_timeout`);
 		} finally {
@@ -2707,16 +2748,11 @@ describe("on a PostgreSQL server", () => {
 	);
 
 	it.skipIf(skipServerCases)(
-		"transaction_timeout: a login default a stopped run left is reset when the file loads",
+		"transaction_timeout: a login default a case sets reaches the case's own database alone",
 		async () => {
-			if (!storeServer || "failed" in storeServer) throw new Error("the store's server was not read");
-			const { target } = storeServer.read;
-			const storeUrl = STORE_URL ?? "";
-			const admin = new SQL(ADMIN_URL ?? storeUrl, { max: 1 });
-			const probe = new SQL(storeUrl, { max: 1 });
-			/** `transaction_timeout` on a connection of the store's login opened now. */
-			const shown = async (): Promise<unknown> => {
-				const fresh = new SQL(storeUrl, { max: 1 });
+			/** `transaction_timeout` on a connection of the store's login to `url`'s database, opened now. */
+			const shown = async (url: string): Promise<unknown> => {
+				const fresh = new SQL(url, { max: 1 });
 				try {
 					const [row] = (await fresh.unsafe("SHOW transaction_timeout")) as Array<Record<string, unknown>>;
 					return row?.transaction_timeout;
@@ -2724,18 +2760,24 @@ describe("on a PostgreSQL server", () => {
 					await fresh.close();
 				}
 			};
+			// The store URL's database, which the run's other test processes share.
+			const shared = STORE_URL ?? "";
+			const sharedBefore = await shown(shared);
+			await using own = await ownDatabase();
+			const admin = new SQL(own.adminUrl, { max: 1 });
 			try {
-				// The server's own value, which its configuration or a database or role-wide default may set.
-				const before = await shown();
-				// What a run stopped between a case's ALTER ROLE … SET and its RESET leaves.
-				await admin.unsafe(`ALTER ROLE ${target} SET transaction_timeout = '1s'`);
-				expect(await shown()).toBe("1s");
-				expect(await resetLeftoverLoginDefault(probe, target)).toBe("1s");
-				expect(await resetLeftoverLoginDefault(probe, target)).toBeUndefined();
-				expect(await shown()).toBe(before);
+				// The server's own value, which its configuration or a role-wide default may set.
+				const before = await shown(own.storeUrl);
+				// A value neither database shows yet, so each check below tells the case's default from what was there.
+				const value = ["1s", "2s", "3s"].find(candidate => candidate !== sharedBefore && candidate !== before);
+				if (value === undefined) throw new Error("no transaction_timeout value differs from both databases'");
+				await admin.unsafe(`ALTER ROLE ${own.target} SET transaction_timeout = '${value}'`);
+				expect(await shown(own.storeUrl)).toBe(value);
+				expect(await shown(shared)).toBe(sharedBefore);
+				await admin.unsafe(`ALTER ROLE ${own.target} RESET transaction_timeout`);
+				expect(await shown(own.storeUrl)).toBe(before);
 			} finally {
-				await admin.unsafe(`ALTER ROLE ${target} RESET transaction_timeout`).catch(() => undefined);
-				await probe.close();
+				await admin.unsafe(`ALTER ROLE ${own.target} RESET transaction_timeout`).catch(() => undefined);
 				await admin.close();
 			}
 		},
