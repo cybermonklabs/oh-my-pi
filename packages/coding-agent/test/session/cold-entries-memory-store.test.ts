@@ -21,8 +21,11 @@ import {
 } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
-import { logger, TempDir } from "@oh-my-pi/pi-utils";
+import { TempDir } from "@oh-my-pi/pi-utils";
+import type { ColdMemoryWarningProbeResult } from "../fixtures/cold-memory-warning-probe";
 import { HAS_PROC_FD, isUnder } from "../helpers/open-descriptors";
+
+const warningProbePath = path.join(import.meta.dir, "../fixtures/cold-memory-warning-probe.ts");
 
 const TIMESTAMP = "2026-01-01T00:00:00.000Z";
 /** Words of a body: varied enough that a block of them does not shrink to nothing, as session text does not. */
@@ -153,24 +156,36 @@ describe("older bodies kept compressed in memory when no store file can be used"
 		vi.restoreAllMocks();
 	});
 
-	// First in the file: the warning is once per process. An operator whose TMPDIR is broken must learn
-	// why the session holds its older bodies in memory, without one warning per session.
+	// An operator whose TMPDIR is broken must learn why the session holds its older bodies in memory, without one
+	// warning per session. The warning is once per process, and a test file that ran earlier in this one may have
+	// logged it already, so the resumes run in a child process of their own.
 	it("warns once, naming why the store could not be made, however many sessions resume", async () => {
 		using dir = TempDir.createSync("@omp-cold-memory-");
+		// The child resolves its arguments from its own working directory, so every path it gets is absolute: a
+		// relative TMPDIR makes the temporary directory's path relative.
+		const root = dir.absolute();
 		const { entries } = compactedSession(4, 4096);
-		const file = await writeSession(dir.path(), entries);
-		vi.spyOn(os, "tmpdir").mockReturnValue(unusableTmp(dir.path()));
-		const warn = vi.spyOn(logger, "warn");
+		const file = await writeSession(root, entries);
+		// The child starts in the test's directory: at the repository root Bun would load its `.env`, which can point
+		// the child at the developer's own caches.
+		const child = Bun.spawn([process.execPath, warningProbePath, unusableTmp(root), file], {
+			cwd: root,
+			env: { ...process.env, PI_CODING_AGENT_DIR: path.join(root, "agent") },
+			stdout: "pipe",
+			stderr: "pipe",
+		});
+		const [stdout, stderr, exitCode] = await Promise.all([
+			new Response(child.stdout).text(),
+			new Response(child.stderr).text(),
+			child.exited,
+		]);
+		expect(exitCode, stderr).toBe(0);
+		const result = JSON.parse(stdout) as ColdMemoryWarningProbeResult;
 
-		for (let resume = 0; resume < 2; resume++) {
-			const manager = await open(file);
-			expect(manager.coldStoreStats().storeInMemory).toBe(true);
-			await manager.close();
-		}
-
-		const warnings = warn.mock.calls.filter(([message]) => String(message).includes("compressed in memory"));
+		expect(result.storeInMemory).toEqual([true, true]);
+		const warnings = result.warnings.filter(({ message }) => message.includes("compressed in memory"));
 		expect(warnings).toHaveLength(1);
-		expect(JSON.stringify(warnings[0]?.[1])).toContain("ENOTDIR");
+		expect(warnings[0]?.context).toContain("ENOTDIR");
 	});
 
 	// A host whose TMPDIR is unusable would otherwise hold every older body of a long session whole,
