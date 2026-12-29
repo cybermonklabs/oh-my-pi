@@ -8,6 +8,8 @@ name: small losses tester, payload lane
 #         schema is running.
 #   h147seq: f0f80cd8e61c, the memory after 1 to 4 finished task calls (big and tiny schema; finished subagents kept
 #         idle, or parked), green and published.
+#   h87: b18d4a06d081, real interactive omp in tmux: equal or different pictures pasted into a note of an `ask` form,
+#         or into the composer, for a main model that takes text only; vision requests and the texts it gets.
 # A push runs the jobs its head commit names: "[run h113]", "[run h147]", "[run h147seq]", "[run h87]", "[run all]".
 on:
   push:
@@ -179,4 +181,58 @@ jobs:
             ${{ github.workspace }}/runs/h147seq-${{ matrix.variant }}-${{ matrix.schema }}/results.json
             ${{ github.workspace }}/runs/h147seq-${{ matrix.variant }}-${{ matrix.schema }}/model-*.jsonl
             ${{ github.workspace }}/runs/h147seq-${{ matrix.variant }}-${{ matrix.schema }}/heap-*.jsonl
+          retention-days: 14
+
+  h87:
+    name: h87 ${{ matrix.variant }}
+    if: contains(github.event.head_commit.message, '[run h87]') || contains(github.event.head_commit.message, '[run all]')
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [green, red, published]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: tool
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: tree
+          ref: ${{ env.HEAD_SHA }}
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: sc-natives
+          run-id: "52408205399"
+          github-token: ${{ github.token }}
+          path: ${{ github.workspace }}/tree/packages/natives/native
+      - name: bun, packages, published release, tmux
+        run: |
+          bash tool/.github/slt/setup.sh "$GITHUB_WORKSPACE/tree"
+          bash tool/.github/slt/published.sh
+          git -C tree fetch -q --depth 2 origin b18d4a06d081d1fd9eefc5e5f0d6f6a15a4e846d
+          sudo apt-get update -q > /dev/null
+          sudo apt-get install -y -q tmux 2>&1 | tail -n 3
+          tmux -V
+      - name: pictures in an ask note and in the composer, ${{ matrix.variant }}
+        run: |
+          d="$RUNS/h87-${{ matrix.variant }}"
+          mkdir -p "$d"
+          export SLT_BUN_CACHE="$RUNNER_TEMP/bun-transpile-cache"
+          bun tool/.github/slt/payload/h87.ts "$GITHUB_WORKSPACE/tree" "$OMP_PUBLISHED" b18d4a06d081d1fd9eefc5e5f0d6f6a15a4e846d packages/coding-agent/src/utils/image-vision-fallback.ts ${{ matrix.variant }} 3 2>&1 | tee "$d/driver.log"
+          exit "${PIPESTATUS[0]}"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ always() }}
+        with:
+          name: slt-payload-h87-${{ matrix.variant }}
+          path: |
+            ${{ github.workspace }}/runs/h87-${{ matrix.variant }}/driver.log
+            ${{ github.workspace }}/runs/h87-${{ matrix.variant }}/summary.txt
+            ${{ github.workspace }}/runs/h87-${{ matrix.variant }}/results.json
+            ${{ github.workspace }}/runs/h87-${{ matrix.variant }}/change.diff
+            ${{ github.workspace }}/runs/h87-${{ matrix.variant }}/model-*.jsonl
+            ${{ github.workspace }}/runs/h87-${{ matrix.variant }}/screens-*.txt
           retention-days: 14
