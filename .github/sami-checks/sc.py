@@ -184,6 +184,12 @@ TS_DRIFT_PIN = os.path.join(os.path.dirname(os.path.abspath(__file__)), os.path.
 # `*.spec.*` and `*_spec.*`, each in js, jsx, ts, tsx, mjs, cjs, mts or cts.
 BUN_TEST_FILE = re.compile(r"(\.test|_test|\.spec|_spec)\.(js|jsx|ts|tsx|mjs|cjs|mts|cts)$")
 PI_SHELL = "omp-shell"
+# The crate of PI_SHELL in the layout this workflow names. A dispatch tests the commit its input names
+# with this workflow, whose jobs name this layout's packages (omp-shell, omp-builtins and the others):
+# a commit of the older layout (crates/pi-shell, packages pi-*) matches none of them, so each nextest
+# filterset matches no package and exits 94 before any test runs, after a build of about 20 minutes
+# (runs 52560986878 to 52561166814 of 2026-12-29). The plan stops such a dispatch (tested_layout_stop).
+SHELL_CRATE_DIR = "crates/shell"
 # The gVisor rows (sami-checks-gvisor.yml): the omp-shell set, one libtest process per binary, over
 # GV_SET_SHARDS shards (its run of the lib binary is also the one-process lib row), and omp-builtins
 # under nextest, each in a runsc container, as uid 1000 and as root.
@@ -468,6 +474,26 @@ def gate(job):
     return f"contains(fromJSON(needs.plan.outputs.jobs), '{job}')"
 
 
+def tested_layout_stop(tree, commit, ref):
+    """The message the plan stops a dispatch of COMMIT with when its checkout TREE (the plan job's
+    `tested` checkout, which holds only the commit's crates/*/Cargo.toml) has no SHELL_CRATE_DIR, or
+    when there is no such checkout; None when the commit has the layout this workflow names."""
+    if not tree or not os.path.isdir(tree):
+        return (f"::error::the plan has no checkout of the tested commit {commit} (SC_TESTED_TREE is '{tree}'), "
+                f"so it cannot tell whether the commit has {SHELL_CRATE_DIR}, the layout this workflow names")
+    if os.path.isfile(os.path.join(tree, SHELL_CRATE_DIR, "Cargo.toml")):
+        return None
+    crates = os.path.join(tree, "crates")
+    has = sorted(f"crates/{n}" for n in (os.listdir(crates) if os.path.isdir(crates) else [])
+                 if os.path.isfile(os.path.join(crates, n, "Cargo.toml")))
+    held = f"it has {', '.join(has)}" if has else "it has no crates/*/Cargo.toml"
+    return (f"::error::the tested commit {commit} has no {SHELL_CRATE_DIR} ({held}), and the workflow of "
+            f"{ref.removeprefix('refs/heads/')} names that layout's packages ({PI_SHELL} and the others): its "
+            "builds would run, and then each nextest filterset and each -p would match no package, so the run "
+            "would test nothing. Dispatch the workflow of the tested commit's own branch: gh workflow run "
+            f"sami-checks.yml --ref <the tested commit's own branch> -f commit={commit}")
+
+
 def cmd_plan():
     event = os.environ["GITHUB_EVENT_NAME"]
     ref = os.environ["GITHUB_REF"]
@@ -475,6 +501,10 @@ def cmd_plan():
         commit = os.environ.get("SC_INPUT_COMMIT", "")
         if not re.fullmatch(r"[0-9a-f]{40}", commit):
             sys.exit(f"::error::the commit input must be a full 40-character lowercase id, not '{commit}'")
+        # The tested commit must have the layout this workflow names, or the run would test nothing.
+        stop = tested_layout_stop(os.environ.get("SC_TESTED_TREE", ""), commit, ref)
+        if stop:
+            sys.exit(stop)
         selected = parse_rows(os.environ.get("SC_INPUT_ROWS", ""))
         silent = os.environ.get("SC_INPUT_SILENT", "")
         plant = os.environ.get("SC_INPUT_PLANT", "")
@@ -10132,11 +10162,24 @@ def selftest_in(d):
     r = ctl(list(ORPHAN_CONTROL_TESTS[1:]))
     check("a control test that did not run is UNKNOWN and named",
           (r["status"], r["note"].endswith(ORPHAN_CONTROL_TESTS[0].rsplit("::", 1)[-1])), ("UNKNOWN", True))
+    # The tested commit's crates as the plan job's `tested` checkout holds them (each crates/*/Cargo.toml
+    # and nothing else): this workflow's layout, and the older one (crates/pi-*), of which it tests nothing.
+    def tested_tree(name, crates):
+        t = os.path.join(d, name)
+        os.makedirs(t, exist_ok=True)
+        for c in crates:
+            os.makedirs(os.path.join(t, "crates", c), exist_ok=True)
+            open(os.path.join(t, "crates", c, "Cargo.toml"), "w").write(f'[package]\nname = "{c}"\n')
+        return t
+    tested_new = tested_tree("tested-new", ("builtins", "shell"))
+    tested_old = tested_tree("tested-old", ("pi-builtins", "pi-shell"))
+
     # The plan: cmd_plan's outputs for a dispatch with these inputs, or the message it stopped with.
-    def plan_out(rows="all", silent="", plant="", event="workflow_dispatch", ref="refs/heads/x", seed="", cut=""):
+    def plan_out(rows="all", silent="", plant="", event="workflow_dispatch", ref="refs/heads/x", seed="", cut="",
+                 tested=None):
         env = dict(GITHUB_EVENT_NAME=event, GITHUB_REF=ref, GITHUB_SHA="b" * 40, SC_INPUT_COMMIT="a" * 40,
                    SC_INPUT_ROWS=rows, SC_INPUT_SILENT=silent, SC_INPUT_PLANT=plant, SC_INPUT_SEED=seed,
-                   SC_CUT=cut)
+                   SC_CUT=cut, SC_TESTED_TREE=tested_new if tested is None else tested)
         kept_env = {k: os.environ.get(k) for k in env}
         os.environ.update(env)
         buf = io.StringIO()
@@ -10202,6 +10245,22 @@ def selftest_in(d):
           dict(full, commit="b" * 40, seed="build"))
     r = plan_out(event="push", ref="refs/heads/feat/sami-checks")
     check("plan: a push of another branch plans nothing", (isinstance(r, str), "not on push of refs/heads/feat/sami-checks" in r), (True, True))
+    # A dispatch of a commit without the layout this workflow names stops in the plan, before any build,
+    # and names the crates the commit has and the dispatch that tests it. The rows above, which plan, are
+    # its control: each reads a checkout with crates/shell.
+    r = plan_out(tested=tested_old)
+    check("plan: a dispatch of a commit with no crates/shell stops at once, names its crates and its own branch's workflow",
+          (isinstance(r, str), "has no crates/shell (it has crates/pi-builtins, crates/pi-shell)" in r,
+           "the workflow of x names" in r, f"--ref <the tested commit's own branch> -f commit={'a' * 40}" in r),
+          (True, True, True, True))
+    r = plan_out(tested=tested_tree("tested-empty", ()))
+    check("plan: a dispatch of a commit with no crates at all stops, and says it has none",
+          (isinstance(r, str), "has no crates/shell (it has no crates/*/Cargo.toml)" in r), (True, True))
+    r = plan_out(tested=os.path.join(d, "tested-absent"))
+    check("plan: a dispatch with no checkout of the tested commit stops, and says so",
+          (isinstance(r, str), "no checkout of the tested commit" in r, "tested-absent" in r), (True, True, True))
+    r = plan_out(event="push", ref="refs/heads/release-candidate", tested=tested_old)
+    check("plan: the cut tests its own commit, so it reads no tested checkout", isinstance(r, dict), True)
     # A prerequisite build runs only for a row whose job needs it (its needs: in sami-checks.yml).
     for rows, want_rows, want_jobs in (
             ("docs,changelog", "docs,changelog", ["docs", "changelog"]),

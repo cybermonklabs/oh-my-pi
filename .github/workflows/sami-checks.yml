@@ -392,6 +392,20 @@ jobs:
           n="$(git log -n 300 --format=%s | sed -n 's/^sami release Cut\([0-9][0-9]*\) .*$/\1/p' | head -n 1)"
           echo "the newest sami release commit of the last 300: ${n:-none}"
           echo "cut=$n" >>"$GITHUB_OUTPUT"
+      # A dispatch tests the commit its input names with this workflow, which names this tree's crates
+      # (crates/shell, package omp-shell). The plan reads the tested commit's crate list (each
+      # crates/*/Cargo.toml, no other file) and stops a commit without crates/shell before any build:
+      # its run would build for about 20 minutes and then test nothing (sc.py tested_layout_stop).
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: ${{ github.event_name == 'workflow_dispatch' }}
+        with:
+          path: tested
+          ref: ${{ inputs.commit }}
+          persist-credentials: false
+          filter: blob:none
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /crates/*/Cargo.toml
       - name: Plan
         id: plan
         env:
@@ -401,6 +415,7 @@ jobs:
           SC_INPUT_PLANT: ${{ inputs.plant }}
           SC_INPUT_SEED: ${{ inputs.seed }}
           SC_CUT: ${{ steps.cut.outputs.cut }}
+          SC_TESTED_TREE: tested
         run: python3 tool/.github/sami-checks/sc.py plan | tee -a "$GITHUB_OUTPUT"
       # The jobs this plan scheduled, for main's runner retry, which decides a lost job's `if:` from them (a lost job
       # states no identity, so whether the plan scheduled it is read here): one notice, the plan's outputs jobs, seed and
