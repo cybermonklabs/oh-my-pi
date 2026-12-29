@@ -16,8 +16,9 @@ import {
 	IsolationBaselineTooLargeError,
 	mergeTaskBranches,
 	parseIsolationBackend,
+	taskIsolationBaseDir,
 } from "@oh-my-pi/pi-coding-agent/task/worktree";
-import { readRetainedMountBackend } from "@oh-my-pi/pi-coding-agent/task/isolation-ownership";
+import { ISOLATION_OWNER_FILE, readRetainedMountBackend } from "@oh-my-pi/pi-coding-agent/task/isolation-ownership";
 import * as natives from "@oh-my-pi/pi-natives";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { removeWithRetries, setWorktreesDir } from "@oh-my-pi/pi-utils";
@@ -305,6 +306,42 @@ describe("worktree isolation helpers", () => {
 				} else {
 					process.env.OMP_WORKTREE_DIR = originalWorktreeDir;
 				}
+				setWorktreesDir(undefined);
+			}
+		});
+
+		it("refuses a slot another omp process owns and leaves its sandbox whole", async () => {
+			const originalWorktreeDir = process.env.OMP_WORKTREE_DIR;
+			const worktreeBase = await fs.mkdtemp(path.join(os.tmpdir(), "omp-worktree-foreign-"));
+			tempDirs.push(worktreeBase);
+			delete process.env.OMP_WORKTREE_DIR;
+			setWorktreesDir(worktreeBase);
+			vi.spyOn(natives, "isoResolve").mockResolvedValue({
+				kind: natives.IsoBackendKind.Rcopy,
+				candidates: [natives.IsoBackendKind.Rcopy],
+				fellBack: false,
+				reason: undefined,
+			});
+			const isoStart = vi.spyOn(natives, "isoStart").mockResolvedValue(undefined);
+			// A process of its own: the marker then names an owner that runs and is not this one.
+			const other = Bun.spawn(["sleep", "30"], { stdout: "ignore", stderr: "ignore" });
+			try {
+				const id = "foreign-owner";
+				const baseDir = taskIsolationBaseDir(repo, id);
+				const work = path.join(baseDir, "m", "lesson.txt");
+				await fs.mkdir(path.dirname(work), { recursive: true });
+				await Bun.write(work, "the other run's work\n");
+				await Bun.write(path.join(baseDir, ISOLATION_OWNER_FILE), JSON.stringify({ pid: other.pid, id }));
+
+				await expect(ensureIsolation(repo, id)).rejects.toThrow(/another omp process \(pid \d+\)/);
+
+				expect(isoStart).not.toHaveBeenCalled();
+				expect(await Bun.file(work).text()).toBe("the other run's work\n");
+			} finally {
+				other.kill();
+				await other.exited;
+				if (originalWorktreeDir === undefined) delete process.env.OMP_WORKTREE_DIR;
+				else process.env.OMP_WORKTREE_DIR = originalWorktreeDir;
 				setWorktreesDir(undefined);
 			}
 		});

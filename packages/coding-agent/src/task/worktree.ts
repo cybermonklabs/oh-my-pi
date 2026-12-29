@@ -10,7 +10,12 @@ import { formatBytes, getWorktreeDir, isEnoent, logger, Snowflake } from "@oh-my
 import type { SettingValueOf } from "../config/registry";
 
 import { withRepoLock } from "../utils/repo-lock";
-import { needsNativeTeardown, writeIsolationOwner, writeRetainedBackend } from "./isolation-ownership";
+import {
+	needsNativeTeardown,
+	refuseLiveForeignOwner,
+	writeIsolationOwner,
+	writeRetainedBackend,
+} from "./isolation-ownership";
 import { mapWithConcurrencyLimit } from "./parallel";
 import type { cfgIsolationBackend } from "./settings";
 
@@ -681,6 +686,9 @@ export async function ensureIsolation(
 	const onNotice: RegistrationNotice = (_error, notice) => {
 		logger.warn("isolation: worktree registration lock", { id, repoRoot, notice });
 	};
+
+	// A slot another omp process still runs in holds that run's mount and its files; this run takes none of it.
+	await refuseLiveForeignOwner(baseDir);
 
 	for (const candidate of candidates) {
 		await fs.rm(baseDir, { recursive: true, force: true });

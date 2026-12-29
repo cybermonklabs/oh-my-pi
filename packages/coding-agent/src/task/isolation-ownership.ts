@@ -162,6 +162,22 @@ export async function hasLiveIsolationOwner(baseDir: string): Promise<boolean> {
 }
 
 /**
+ * Refuse the slot at `baseDir` when its marker names another process that still runs
+ * ({@link hasLiveIsolationOwner}): that run works in this dir, and what it keeps there — a native mount, an ovnfs
+ * checkout record, a baseline — is its own. No run of this process may remove any of it, so the one that wants
+ * the slot says whose it is and stops instead. A marker this process wrote stays with the run that wrote it,
+ * which decides for itself what to do with its own slot; a marker of a run that is gone is reclaimed as before.
+ */
+export async function refuseLiveForeignOwner(baseDir: string): Promise<void> {
+	const owner = await readIsolationOwner(path.join(baseDir, ISOLATION_OWNER_FILE));
+	if (owner === undefined || owner.pid === process.pid) return;
+	if (!(await isOwnerProcessLive(owner))) return;
+	throw new Error(
+		`isolation failed: the slot ${baseDir} belongs to the run of agent id ${JSON.stringify(owner.id)} in another omp process (pid ${owner.pid}), which still runs; its workspace stays as it is. Wait for that run to end, or start this run with a different agent id.`,
+	);
+}
+
+/**
  * Infix of the private dir an isolated run keeps its baseline in (the parent checkout's uncommitted change). The dir
  * is beside the run's task-isolation dir, as `<task-isolation dir>.baseline-XXXXXX` (mode 0700, {@link makeBaselineDir}):
  * outside the dir a retained workspace moves, so the move never carries the baseline with it. Its name ties it to that
