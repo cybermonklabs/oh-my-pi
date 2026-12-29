@@ -1037,6 +1037,11 @@ struct Program<'a> {
 	/// Targets the child gets closed ([`StdioSpec::Closed`]): each is
 	/// installed from a null-device placeholder, then closed.
 	closed:  &'a [i32],
+	/// The host's descriptor that `path` names (`/proc/self/fd/N`), if it does:
+	/// the child, which closes the host's before its exec, keeps this one for
+	/// the exec to close.
+	#[cfg(target_os = "linux")]
+	image:   Option<RawFd>,
 }
 
 /// A possible shell text file needs the engine's ENOEXEC retry. The child
@@ -1157,8 +1162,19 @@ fn try_start(
 	// Polled by the `ExtProc`; dropped (stopping every pump) on any failure
 	// below.
 	let pumps = Pumps::new(pumps, feeds, &tracker);
-	let program =
-		Program { path, argv, env, cwd, umask, ign: sigmask_ign, rlimits, tty, closed: &closed };
+	let program = Program {
+		path,
+		argv,
+		env,
+		cwd,
+		umask,
+		ign: sigmask_ign,
+		rlimits,
+		tty,
+		closed: &closed,
+		#[cfg(target_os = "linux")]
+		image: None,
+	};
 	let handover = Handover::of(tty);
 	// A setuid program would refuse (or escape) the filter: untracked. A
 	// failed setup only loses the tracking, never the spawn.
@@ -1490,21 +1506,48 @@ impl Busy {
 
 	fn program(&self) -> Program<'_> {
 		Program {
-			path:    &self.path,
-			argv:    &self.argv,
-			env:     &self.env,
-			cwd:     &self.cwd,
-			umask:   self.umask,
-			ign:     self.ign,
+			path: &self.path,
+			argv: &self.argv,
+			env: &self.env,
+			cwd: &self.cwd,
+			umask: self.umask,
+			ign: self.ign,
 			rlimits: &self.rlimits,
-			tty:     self.tty.as_ref().map(AsRawFd::as_raw_fd),
-			closed:  &self.closed,
+			tty: self.tty.as_ref().map(AsRawFd::as_raw_fd),
+			closed: &self.closed,
+			#[cfg(target_os = "linux")]
+			image: None,
 		}
 	}
 }
 
-/// Spawn by the best path; returns the pid and the placement that took.
+/// Spawn by the best path, then give the program the nice value of tool
+/// processes; returns the pid and the placement that took.
 fn launch(
+	state: &State,
+	prog: &Program<'_>,
+	fds: &[(i32, Source)],
+	place: Place,
+	seccomp: Option<&Seccomp>,
+) -> io::Result<(i32, Place)> {
+	let launched = best_exec(state, prog, fds, place, seccomp)?;
+	lower_priority(launched.0);
+	Ok(launched)
+}
+
+/// Give process `pid`, whose exec is done, and what it started since the nice
+/// value of tool processes.
+fn lower_priority(pid: i32) {
+	#[cfg(all(test, target_os = "linux"))]
+	if let Some(f) = AFTER_EXEC.with(|b| b.borrow_mut().take()) {
+		f(pid);
+	}
+	omp_builtins::lower_tool_priority(pid.cast_unsigned());
+}
+
+/// Spawn by the best path, at the host's nice value; returns the pid and the
+/// placement that took once the exec is done.
+fn best_exec(
 	state: &State,
 	prog: &Program<'_>,
 	fds: &[(i32, Source)],
@@ -1533,34 +1576,26 @@ fn launch(
 	// the listener after all setup, before exec, and receives the same OOM
 	// adjustment.
 	#[cfg(target_os = "linux")]
-	let launched = if seccomp.is_none() {
-		vfork_exec(prog, fds, place)
-	} else {
-		fork_exec(prog, fds, place, seccomp.cloned())
-	};
-	#[cfg(not(target_os = "linux"))]
-	let launched = fork_exec(prog, fds, place, seccomp.cloned());
-	// Both return once the program's exec is done.
-	if let Ok((pid, _)) = &launched {
-		#[cfg(all(test, target_os = "linux"))]
-		if let Some(f) = AFTER_EXEC.with(|b| b.borrow_mut().take()) {
-			f(*pid);
-		}
-		omp_builtins::lower_tool_priority(pid.cast_unsigned());
+	if seccomp.is_none() {
+		return vfork_exec(prog, fds, place);
 	}
-	launched
+	fork_exec(prog, fds, place, seccomp.cloned())
 }
+
+/// What [`after_exec`] runs.
+#[cfg(all(test, target_os = "linux"))]
+type AfterExec = Box<dyn FnOnce(i32)>;
 
 #[cfg(all(test, target_os = "linux"))]
 thread_local! {
 	/// Tests: runs once a program this thread launches has exec'd, before it
 	/// gets the nice value of tool processes ([`after_exec`]).
-	static AFTER_EXEC: std::cell::RefCell<Option<Box<dyn FnOnce(i32)>>> =
-		const { std::cell::RefCell::new(None) };
+	static AFTER_EXEC: RefCell<Option<AfterExec>> = const { RefCell::new(None) };
 }
 
-/// Tests: run `f` with the pid of the next program this thread launches, once
-/// it has exec'd and before it gets the nice value of tool processes.
+/// Tests: run `f` with the pid of the next program this thread launches (of a
+/// measured one, its helper's), once it has exec'd and before it gets the nice
+/// value of tool processes.
 #[cfg(all(test, target_os = "linux"))]
 fn after_exec(f: impl FnOnce(i32) + 'static) {
 	AFTER_EXEC.with(|b| *b.borrow_mut() = Some(Box::new(f)));
@@ -1725,7 +1760,7 @@ fn vfork_exec(prog: &Program<'_>, fds: &[(i32, Source)], place: Place) -> io::Re
 	};
 	// The thread's launcher starts before the spawn: its start allocates.
 	vfork::prepare()?;
-	let host = omp_builtins::HostFiles::list(&[]);
+	let host = omp_builtins::HostFiles::list(prog.image.as_slice());
 	child.host = Some(&host);
 	let handover = Handover::of(prog.tty);
 	retry_join(
@@ -1804,14 +1839,15 @@ fn fork_exec(
 	if let Place::Group(pgid) = place {
 		cmd.process_group(pgid);
 	}
-	// The child still needs its tracking socket, and the terminal for a
-	// give-back.
+	// The child still needs its tracking socket, the terminal for a give-back,
+	// and what it execs.
 	#[cfg(target_os = "linux")]
 	let host = {
 		let kept: Vec<RawFd> = seccomp
 			.iter()
 			.map(|setup| setup.socket_fd())
 			.chain(tty)
+			.chain(prog.image)
 			.collect();
 		omp_builtins::HostFiles::list(&kept)
 	};

@@ -613,12 +613,17 @@ fn thread_nices() -> Vec<i32> {
 	nices
 }
 
-/// Test `name`'s check that a spawn (with `redirs`, reporting to `changes`)
-/// gives the program and its child the nice value of tool processes, not
-/// before the program's exec where the spawn waits for it, and leaves each of
-/// the host's threads, the launcher's included, at its own.
+/// Test `name`'s check that a spawn (`measured`, with `redirs`, reporting to
+/// `changes`) gives the program and its child the nice value of tool
+/// processes, not before the program's exec where the spawn waits for it, and
+/// leaves each of the host's threads, the launcher's included, at its own.
 #[cfg(target_os = "linux")]
-fn check_tool_nice(name: &str, redirs: Option<ChildRedirs>, changes: Option<SpawnChanges>) {
+fn check_tool_nice(
+	name: &str,
+	measured: bool,
+	redirs: Option<ChildRedirs>,
+	changes: Option<SpawnChanges>,
+) {
 	use std::{cell::Cell, rc::Rc};
 
 	// SAFETY: no pointers.
@@ -646,13 +651,26 @@ fn check_tool_nice(name: &str, redirs: Option<ChildRedirs>, changes: Option<Spaw
 	let at_exec = Rc::new(Cell::new(None));
 	super::after_exec({
 		let at_exec = Rc::clone(&at_exec);
-		// SAFETY: no pointers.
 		move |pid| {
-			at_exec.set(Some(unsafe { libc::getpriority(libc::PRIO_PROCESS, pid.cast_unsigned()) }))
+			// A measured program is the child of its helper.
+			let program = if measured { child_of(pid).pid } else { pid };
+			let runs = std::fs::read_link(format!("/proc/{program}/exe")).unwrap();
+			// SAFETY: no pointers.
+			let nice = unsafe { libc::getpriority(libc::PRIO_PROCESS, program.cast_unsigned()) };
+			at_exec.set(Some((runs, nice)));
 		}
 	});
-	let mut p = s.spawn_tracked(sp, changes).unwrap();
-	assert_eq!(at_exec.get(), waited.then_some(before), "the program's nice value at its exec");
+	let mut p = if measured {
+		s.spawn_measured_tracked(sp, changes)
+	} else {
+		s.spawn_tracked(sp, changes)
+	}
+	.unwrap();
+	assert_eq!(
+		at_exec.take(),
+		waited.then(|| (std::fs::canonicalize("/bin/sh").unwrap(), before)),
+		"what the process runs when its nice value is to be set, and the value it has then"
+	);
 	assert_eq!(wait(&mut p), ExitStatus::Exited(0));
 	assert_eq!(String::from_utf8_lossy(&out.captured()), "19\n19\n");
 	let nices = thread_nices();
@@ -667,7 +685,31 @@ fn check_tool_nice(name: &str, redirs: Option<ChildRedirs>, changes: Option<Spaw
 #[cfg(target_os = "linux")]
 #[test]
 fn ordinary_spawn_sets_tool_nice() {
-	check_tool_nice("ordinary_spawn_sets_tool_nice", None, None);
+	check_tool_nice("ordinary_spawn_sets_tool_nice", false, None, None);
+}
+
+/// Failure mode: as for [`ordinary_spawn_sets_tool_nice`], for a measured
+/// program (`time`), which a helper starts: the helper cannot run and the
+/// program's peak memory is Oh My Pi's; or it starts the program at the lowest
+/// priority, while a thread of Oh My Pi's waits for that.
+#[cfg(target_os = "linux")]
+#[test]
+fn measured_spawn_sets_tool_nice() {
+	check_tool_nice("measured_spawn_sets_tool_nice", true, None, None);
+}
+
+/// Failure mode: as for [`measured_spawn_sets_tool_nice`], for a program whose
+/// file changes are reported too (std's fork path).
+#[cfg(target_os = "linux")]
+#[test]
+fn measured_tracked_spawn_sets_tool_nice() {
+	if !super::seccomp::supported() {
+		eprintln!(
+			"skipping measured_tracked_spawn_sets_tool_nice: seccomp tracking is unavailable here"
+		);
+		return;
+	}
+	check_tool_nice("measured_tracked_spawn_sets_tool_nice", true, None, Some(unwanted_changes()));
 }
 
 /// Failure mode: as for [`ordinary_spawn_sets_tool_nice`], for a program
@@ -677,6 +719,7 @@ fn ordinary_spawn_sets_tool_nice() {
 fn redirected_spawn_sets_tool_nice() {
 	check_tool_nice(
 		"redirected_spawn_sets_tool_nice",
+		false,
 		Some(ChildRedirs {
 			list:      vec![ChildRedir::Close { fd: 9 }],
 			exec_diag: BString::from("test: /bin/sh: "),
@@ -694,6 +737,12 @@ fn tracked_spawn_sets_tool_nice() {
 		eprintln!("skipping tracked_spawn_sets_tool_nice: seccomp tracking is unavailable here");
 		return;
 	}
+	check_tool_nice("tracked_spawn_sets_tool_nice", false, None, Some(unwanted_changes()));
+}
+
+/// File-change tracking whose sink wants no file.
+#[cfg(target_os = "linux")]
+fn unwanted_changes() -> SpawnChanges {
 	struct Unwanted;
 	impl omp_vfs::ChangeSink for Unwanted {
 		fn wants(&self, _: &std::path::Path) -> bool {
@@ -706,7 +755,7 @@ fn tracked_spawn_sets_tool_nice() {
 		.with_change_sink(Arc::new(Unwanted))
 		.change_collector()
 		.unwrap();
-	check_tool_nice("tracked_spawn_sets_tool_nice", None, Some(SpawnChanges::Shared(collector)));
+	SpawnChanges::Shared(collector)
 }
 
 /// Failure mode: a child the shell starts has another command's output pipe
@@ -745,6 +794,24 @@ fn a_child_closes_another_commands_pipe_before_its_exec() {
 		held += i32::from(has.get());
 	}
 	assert_eq!(held, 0, "of 200 programs, those that had the pipe once they were spawned");
+}
+
+/// Failure mode: a measured program gets a descriptor of Oh My Pi's, or one
+/// its helper works with, beside its own stdio.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_measured_program_has_its_own_descriptors_alone() {
+	let env = EnvView::default();
+	let s = spawner(Sessions::Detach, Duration::from_secs(2));
+	let _pipe = io::pipe().unwrap();
+	// The list has the descriptor it was read through too, closed by then.
+	let a = sh("for fd in /proc/$$/fd/*; do [ -e \"$fd\" ] && echo \"${fd##*/}\"; done; :");
+	let out = MemFile::default();
+	let mut sp = spec(&a, &env, NEW);
+	sp.stdio = [StdioSpec::Null, out.boxed(), StdioSpec::Null];
+	let mut p = s.spawn_measured(sp).unwrap();
+	assert_eq!(wait(&mut p), ExitStatus::Exited(0));
+	assert_eq!(String::from_utf8_lossy(&out.captured()), "0\n1\n2\n");
 }
 
 /// Failure mode: a program under a low open-files limit (`ulimit -n 3`)
@@ -5456,6 +5523,7 @@ mod refused_calls {
 					rlimits: &[],
 					tty:     None,
 					closed:  &[],
+					image:   None,
 				};
 				super::super::vfork_exec(&prog, &[], super::super::Place::Group(pgid))
 					.map(|(pid, _)| pid)
