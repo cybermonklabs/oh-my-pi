@@ -5657,7 +5657,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * The hook's answer for `candidate`, at the effort {@link #candidateLevel} gives it: for the same route, the
 	 * agent's own object, with that effort when the agent holds another; else the candidate's model at that effort.
 	 * A kept route was installed without this run's hook (a choice between runs, a resume, startup): the run's
-	 * fallback attribution follows it here, as {@link #installRoute} has an installed route's follow it.
+	 * fallback attribution follows it here, as {@link #installRoute} has an installed route's follow it, and its
+	 * context is fitted to it here (`SessionMaintenance.fitKeptRoute`), as an installed route's is there; the agent's
+	 * messages it rebuilt are then the run's history (`historyRebuilt`).
 	 */
 	async #routeChoice(candidate: RouteCandidate, serving: Model): Promise<AgentRouteChoice> {
 		const level = this.#candidateLevel(candidate);
@@ -5666,9 +5668,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const passedOver = this.#routePassReason;
 			this.#routePassReason = undefined;
 			await this.#recovery.onRouteKept(serving, this.#requestedModel, passedOver);
+			const historyRebuilt = await this.#maintenance.fitKeptRoute(serving);
 			const { thinkingLevel, disableReasoning } = this.agent.state;
 			const kept = thinkingLevel === effort.thinkingLevel && disableReasoning === effort.disableReasoning;
-			return kept ? { model: serving } : { model: serving, ...effort };
+			return { model: serving, ...(kept ? {} : effort), ...(historyRebuilt ? { historyRebuilt } : {}) };
 		}
 		this.#routeFromEditMode = this.#tools.resolveActiveEditMode();
 		return { model: candidate.model, ...effort };

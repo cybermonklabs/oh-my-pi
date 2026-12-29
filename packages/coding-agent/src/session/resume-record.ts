@@ -106,7 +106,15 @@ export interface ResumeRecordSource {
 	readonly stateMaskChanged?: (id: string, state: unknown) => boolean;
 	/** Whether the base compaction's journal provenance is unverified; runs with masking on or off. */
 	readonly baseProvenanceInvalid?: (base: CompactionEntry) => boolean;
+	/**
+	 * Where a warning about the record goes (left out, or written without its id set); `logger.warn` without it. A
+	 * caller that can still refuse the compaction holds the warnings until it is accepted.
+	 */
+	readonly warn?: RecordWarning;
 }
+
+/** A warning about a compaction's resume record, with its fields ({@link ResumeRecordSource.warn}). */
+export type RecordWarning = (message: string, fields: Record<string, unknown>) => void;
 
 /** Where a compaction's cut lies: the index on the path and in the file of the first entry its context keeps. */
 interface Cut {
@@ -151,25 +159,26 @@ export function buildResumeRecord(source: ResumeRecordSource): ResumeRecord | un
 			throw error;
 		}
 	};
+	const warn = source.warn ?? logger.warn;
 	try {
 		const record = buildResumeRecordCandidate({ ...source, copy });
-		return record === undefined ? undefined : recordWithinCap(record);
+		return record === undefined ? undefined : recordWithinCap(record, warn);
 	} catch (error) {
 		if (error instanceof SessionHistoryNotLoadedError) throw error;
 		const message = "Compaction written without its resume record";
 		if (uncopied) {
-			logger.warn(`${message}: entry ${uncopied.entryId} (${uncopied.kind}) before its cut could not be copied`, {
+			warn(`${message}: entry ${uncopied.entryId} (${uncopied.kind}) before its cut could not be copied`, {
 				...uncopied,
 				error: String(error),
 			});
 		} else if (error instanceof CarryRuleError) {
-			logger.warn(`${message}: the carry rule of "${error.rule}" threw in its \`${error.part}\``, {
+			warn(`${message}: the carry rule of "${error.rule}" threw in its \`${error.part}\``, {
 				rule: error.rule,
 				part: error.part,
 				error: String(error.reason),
 			});
 		} else {
-			logger.warn(`${message}: building it failed`, { error: String(error) });
+			warn(`${message}: building it failed`, { error: String(error) });
 		}
 		return undefined;
 	}
@@ -178,6 +187,7 @@ export function buildResumeRecord(source: ResumeRecordSource): ResumeRecord | un
 /** The record {@link buildResumeRecord} builds, before its size cap and error policy: for measurement. */
 export function buildResumeRecordCandidate(source: ResumeRecordSource): ResumeRecord | undefined {
 	const { entries, path, copy, sessionId } = source;
+	const warn = source.warn ?? logger.warn;
 	const now = source.now ?? Date.now();
 	const cut = cutOf(entries, path, source.compaction, path.length);
 	if (cut === undefined) return undefined;
@@ -223,13 +233,10 @@ export function buildResumeRecordCandidate(source: ResumeRecordSource): ResumeRe
 			...entries.slice(cut.fileIndex).map(candidate => candidate.id),
 		]));
 		if (targets.some(id => afterCutIds.has(id))) {
-			logger.warn(
-				"Compaction written without its resume record: a pre-cut mutation targets an entry at or after the cut",
-				{
-					entryId: entry.id,
-					compactionId: source.compaction.id,
-				},
-			);
+			warn("Compaction written without its resume record: a pre-cut mutation targets an entry at or after the cut", {
+				entryId: entry.id,
+				compactionId: source.compaction.id,
+			});
 			return undefined;
 		}
 	}
@@ -282,21 +289,21 @@ export function buildResumeRecordCandidate(source: ResumeRecordSource): ResumeRe
 	};
 }
 
-export function recordWithinCap(record: ResumeRecord): ResumeRecord | undefined {
+export function recordWithinCap(record: ResumeRecord, warn: RecordWarning = logger.warn): ResumeRecord | undefined {
 	const idSet = record.ids;
 	const bytes = jsonBytes(record);
 	if (bytes <= RESUME_RECORD_MAX_BYTES) return record;
 	const { ids: _ids, ...withoutIds } = record;
 	const withoutIdsBytes = idSet ? jsonBytes(withoutIds) : bytes;
 	if (idSet && withoutIdsBytes <= RESUME_RECORD_MAX_BYTES) {
-		logger.warn("Compaction resume record written without its id set: the id set takes it past its size cap", {
+		warn("Compaction resume record written without its id set: the id set takes it past its size cap", {
 			bytes,
 			idSetBytes: jsonBytes(idSet),
 			capBytes: RESUME_RECORD_MAX_BYTES,
 		});
 		return withoutIds;
 	}
-	logger.warn("Compaction written without its resume record: the record passes its size cap", {
+	warn("Compaction written without its resume record: the record passes its size cap", {
 		bytes,
 		capBytes: RESUME_RECORD_MAX_BYTES,
 		kinds: overflowedKinds(record, bytes),

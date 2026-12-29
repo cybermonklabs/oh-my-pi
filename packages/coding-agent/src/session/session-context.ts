@@ -438,9 +438,25 @@ export function isOrphanedSyntheticResult(branch: () => readonly SessionEntry[],
 }
 
 /**
+ * Whether a route on `model` can start its context from the compaction `entry` under the replay policy: the rule
+ * {@link getReadableCompactionEntry} reads by, and the rule a locally computed compaction is appended by
+ * (`SessionManager.appendCompaction`'s reader). Without a model, only the replay policy applies.
+ */
+export function isCompactionReadable(
+	entry: Pick<CompactionEntry, "preserveData">,
+	model: Model | undefined,
+	allowOpenAiNativeCompactionReplay = true,
+): boolean {
+	if (allowOpenAiNativeCompactionReplay === false && entry.preserveData?.openaiRemoteCompaction !== undefined) {
+		return false;
+	}
+	return !model || canReplayRemoteCompaction(entry.preserveData, model);
+}
+
+/**
  * The newest compaction on `path` allowed by the replay policy and readable by
- * `model`, or null when there is none. Without a model, only the replay policy
- * applies.
+ * `model` ({@link isCompactionReadable}), or null when there is none. Without a
+ * model, only the replay policy applies.
  */
 export function getReadableCompactionEntry(
 	path: readonly SessionEntry[],
@@ -449,11 +465,9 @@ export function getReadableCompactionEntry(
 ): CompactionEntry | null {
 	for (let i = path.length - 1; i >= 0; i--) {
 		const entry = path[i];
-		if (entry.type !== "compaction") continue;
-		if (allowOpenAiNativeCompactionReplay === false && entry.preserveData?.openaiRemoteCompaction !== undefined) {
-			continue;
+		if (entry.type === "compaction" && isCompactionReadable(entry, model, allowOpenAiNativeCompactionReplay)) {
+			return entry;
 		}
-		if (!model || canReplayRemoteCompaction(entry.preserveData, model)) return entry;
 	}
 	return null;
 }
@@ -480,6 +494,34 @@ export function compactionContextStart(
 		if (path[index].id === through) return index + 1;
 	}
 	return path[0]?.parentId === through ? 0 : compactionIndex;
+}
+
+/** Where a compaction cuts: the first entry it keeps and, when set, the last entry its provider payload covers. */
+export interface CompactionCut {
+	firstKeptEntryId: string;
+	providerReplayThroughEntryId: string | undefined;
+}
+
+/**
+ * The cut of a compaction about to be appended at the end of `path`, whose pass read the branch through
+ * `readLeafId`: the entries after `readLeafId`, which its summary never read, stay in the context it starts
+ * ({@link compactionContextStart}). Native replacement history replays from the branch only after its replay point,
+ * so that point becomes `readLeafId`; a summary that keeps no tail keeps them as its tail. A producer's own replay
+ * point, a pass that read through the leaf, and a read leaf no longer on `path` leave the cut as given.
+ */
+export function cutKeepingUnread(
+	path: readonly SessionEntry[],
+	cut: CompactionCut,
+	preserveData: Record<string, unknown> | undefined,
+	readLeafId: string | undefined,
+): CompactionCut {
+	if (cut.providerReplayThroughEntryId !== undefined || !readLeafId) return cut;
+	const readIndex = path.findLastIndex(entry => entry.id === readLeafId);
+	if (readIndex < 0 || readIndex === path.length - 1) return cut;
+	if (getOpenAiRemoteCompactionPayload({ preserveData })) return { ...cut, providerReplayThroughEntryId: readLeafId };
+	if (cut.firstKeptEntryId !== "") return cut;
+	if (getAnthropicCompactionPayload(preserveData)) return { ...cut, providerReplayThroughEntryId: readLeafId };
+	return { ...cut, firstKeptEntryId: path[readIndex + 1].id };
 }
 
 export function buildSessionContext(
@@ -919,9 +961,10 @@ export function buildSessionContext(
 		}
 
 		// Native replacement history supplies the model's kept turns; the collapsed display still renders the
-		// stored kept region. Both replay entries appended after a native compaction's snapshot.
+		// stored kept region. Both replay entries appended after a native compaction's snapshot, also when it keeps no
+		// tail: the display then starts after its replay point, as the model context does.
 		const retainedStart = options?.transcript
-			? compaction.firstKeptEntryId === "" && !anthropicPayload
+			? compaction.firstKeptEntryId === "" && providerPayload === undefined
 				? compactionIdx
 				: compactionKeptStart(path, compaction, compactionIdx)
 			: compactionContextStart(path, compaction, compactionIdx, providerPayload);
