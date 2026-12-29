@@ -881,8 +881,8 @@ export function sendModelRequest<T>(
 
 /**
  * The URL of a `fetchWithRetry` request to `model`, read before every attempt: the ticket and the model-call guards
- * are checked there, so a refusal ends the request unretried. Send it with {@link ticketedFetch} (no model: the guards
- * are read here) so each attempt also waits out `/pause`.
+ * are checked there, so a refusal ends the request unretried. Send it through {@link sendModelRequest} (a model target
+ * of {@link ticketedFetch}), so each attempt also waits out `/pause` and reads the guards again in the step that sends.
  */
 export function ticketedRequestUrl<U extends string | URL>(
 	ticket: SendTicket,
