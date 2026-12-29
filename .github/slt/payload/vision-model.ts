@@ -89,7 +89,10 @@ const server = Bun.serve({
 		const pictures = msgs.flatMap(m => blocksOf(m.content)).filter(b => b.type === "image");
 		const warm = typeof body.max_tokens === "number" && body.max_tokens <= 1;
 		const log = (kind: string, extra: object = {}) =>
-			appendFileSync(LOG, `${JSON.stringify({ t, n: no, kind, model: body.model, warm, pid, tools: tools.length, ...extra })}\n`);
+			appendFileSync(
+				LOG,
+				`${JSON.stringify({ t, n: no, kind, model: body.model, warm, pid, tools: tools.length, maxTokens: body.max_tokens, stream: body.stream, messages: msgs.length, ...extra })}\n`,
+			);
 		const usage = { input_tokens: 10, output_tokens: 3, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 };
 		const message = { id: `m${no}`, type: "message", role: "assistant", model: body.model, content: [], stop_reason: null, stop_sequence: null, usage };
 		const reply = (out: Out, stop: string): Response => {
@@ -152,13 +155,15 @@ const server = Bun.serve({
 			return text(`done for ${pid}`);
 		}
 		if (/ASKCALL/.test(prompt) && !called.has(pid)) {
-			if (!tools.includes("ask")) {
+			// The program may put a prefix on tool names on the wire (`_ask`).
+			const askName = tools.find(x => x === "ask" || x === "_ask");
+			if (!askName) {
 				log("no-ask", { toolNames: tools });
 				return text("ok");
 			}
 			called.add(pid);
-			log("ask-call", { toolNames: tools });
-			return reply({ type: "tool_use", id: `toolu_${no}`, name: "ask", input: { html: FORM } }, "tool_use");
+			log("ask-call", { toolNames: tools, askName });
+			return reply({ type: "tool_use", id: `toolu_${no}`, name: askName, input: { html: FORM } }, "tool_use");
 		}
 		log("answer", { toolNames: tools });
 		return text("ok");

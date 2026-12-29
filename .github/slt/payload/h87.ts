@@ -286,7 +286,8 @@ async function one(c: Case, round: number): Promise<RunResult> {
 			"--no-skills",
 			"--no-rules",
 		]);
-		res.steps.drawn = await term.wait(s => s.split("\n").filter(l => l.trim()).length >= 3, 120_000);
+		// The composer is drawn: its status line ("π > ...") and its bottom border ("╰─").
+		res.steps.drawn = await term.wait(s => s.includes("╰─") && s.split("\n").filter(l => l.trim()).length >= 2, 120_000);
 		// Let the first frames settle.
 		let last = term.screen();
 		for (let i = 0; i < 20; i++) {
@@ -297,13 +298,16 @@ async function one(c: Case, round: number): Promise<RunResult> {
 		}
 		await Bun.sleep(1500);
 		shot("ready");
-		const marker = (n: number) => (s: string) => s.includes(`[Image #${n}`);
+		// An attached picture shows as a chip "📷 #n" in the composer, or as the marker "[Image #n, WxH]" in a text.
+		const marker = (n: number) => (s: string) => s.includes(`[Image #${n}`) || s.includes(`📷 #${n}`);
 		if (c.where === "ask") {
 			term.type(`PID:${pid} ASKCALL please ask me`);
 			res.steps.typed = await term.wait(s => s.includes("ASKCALL"), 15_000);
 			term.key("Enter");
-			res.steps.form = await term.wait(s => s.includes("Which picture is right"), 90_000);
+			res.steps.form = await term.wait(s => s.includes("Which picture is right"), 60_000);
 			shot("form");
+			// Without the form the keys below would land in the composer: stop here (UNKNOWN for this run).
+			if (!res.steps.form) throw new Error("the ask form did not show");
 			await Bun.sleep(800);
 			term.type("n");
 			await Bun.sleep(1200);
@@ -390,6 +394,8 @@ const CASES: Case[] = [
 ];
 const results: RunResult[] = [];
 for (const c of CASES) {
+	// The published release takes no pictures in a form note: one ask case shows that, the composer cases compare.
+	if (variant === "published" && (c.name === "ask-diff" || c.name === "ask-fail")) continue;
 	// The repair's own case gets <rounds> rounds on the trees; every other case one.
 	const n = c.name === "ask-same" && variant !== "published" ? rounds : 1;
 	for (let round = 1; round <= n; round++) results.push(await one(c, round));
