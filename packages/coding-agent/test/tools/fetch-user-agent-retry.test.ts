@@ -246,9 +246,11 @@ describe("read URL refused for one user agent", () => {
 	const RETURN_DEADLINE_MS = 500;
 	/**
 	 * A read that never settles would hold the file past Bun's timeout, with afterEach never run and
-	 * the fixture's server and fetch left in place. Every cancellation case is bounded here instead.
+	 * the fixture's server and fetch left in place. Every cancellation case is bounded here instead:
+	 * a cancelled read of a loopback fixture returns in milliseconds, and the bound stays under
+	 * Bun's own default timeout, so the failure is this one, named, and teardown still runs.
 	 */
-	function within<T>(work: Promise<T>, ms = 5_000): Promise<T> {
+	function within<T>(work: Promise<T>, ms = 2_000): Promise<T> {
 		return Promise.race([
 			work,
 			Bun.sleep(ms).then<never>(() => {
@@ -277,8 +279,8 @@ describe("read URL refused for one user agent", () => {
 		}
 	}
 
-	// GitHub's REST API sends its rate-limit counter on every answer. Each refusal below carries one,
-	// and the server answers every user agent the same.
+	// Each refusal below carries the rate-limit counter that GitHub's REST API sends with a refusal,
+	// and this fixture answers every user agent the same.
 	it.each<{ answer: string; status: number; headers: Record<string, string> }>([
 		{
 			answer: "GitHub's spent hourly quota",
@@ -796,6 +798,21 @@ describe("read URL refused for one user agent", () => {
 		expect(result.status).toBe(403);
 		expect(result.contentType).toBe("");
 		expect(result.content).toBe("Forbidden");
+		expect(agents).toEqual(["curl/8.0"]);
+	});
+
+	it("gives a rate-limited refusal the media type its header states, without the spacing", async () => {
+		// The space before the charset is the server's own; the media type the caller reads has none.
+		const { url, agents } = serveRaw(() => ({
+			head: "HTTP/1.1 403 Forbidden\r\nContent-Type: Text/Plain ; charset=UTF-8\r\nX-RateLimit-Remaining: 0",
+			body: "Refused",
+		}));
+
+		const result = await loadPage(url);
+
+		expect(result.status).toBe(403);
+		expect(result.contentType).toBe("text/plain");
+		expect(result.content).toBe("Refused");
 		expect(agents).toEqual(["curl/8.0"]);
 	});
 
