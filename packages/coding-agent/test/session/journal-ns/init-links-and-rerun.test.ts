@@ -107,6 +107,67 @@ describe("journal-ns offline initialization", () => {
 		);
 	});
 
+	it("blocks a journal-kind alias that resolves to a directory", async () => {
+		const id = randomUUID();
+		const dir = legacy("link-to-directory", { "body.jsonl": sessionHeader(id) });
+		const target = path.join(dir, "folder");
+		const link = path.join(dir, "z-link.jsonl");
+		fs.mkdirSync(target);
+		fs.symlinkSync(target, link, "dir");
+		// The link's own `stat` answers for the directory: the referent's entry is what proves it is no journal.
+		expect(fs.statSync(link).isDirectory()).toBe(true);
+		const report = ok(await initializeExistingDirectory(dir, "sessions", migration()));
+		expect(report.registered).toEqual([path.join(dir, "body.jsonl")]);
+		expect({ state: report.state, blocked: report.blocked.map(entry => entry.path) }).toEqual({
+			state: "initializing",
+			blocked: [link],
+		});
+	});
+
+	it("a journal-kind alias to a regular journal leaves the directory ready (control)", async () => {
+		const id = randomUUID();
+		const dir = legacy("link-to-file", { "body.jsonl": sessionHeader(id) });
+		const link = path.join(dir, "z-link.jsonl");
+		fs.symlinkSync("body.jsonl", link);
+		expect(fs.statSync(link).isFile()).toBe(true);
+		const report = ok(await initializeExistingDirectory(dir, "sessions", migration()));
+		expect({ state: report.state, registered: report.registered, blocked: report.blocked }).toEqual({
+			state: "ready",
+			registered: [path.join(dir, "body.jsonl")],
+			blocked: [],
+		});
+	});
+
+	it("reports a target removed between following the alias and checking the target entry", async () => {
+		const id = randomUUID();
+		const dir = legacy("referent-race", { "body.jsonl": sessionHeader(id) });
+		const target = path.join(dir, "body.jsonl");
+		const link = path.join(dir, "z-link.jsonl");
+		fs.symlinkSync("body.jsonl", link);
+		const stat = fs.statSync;
+		let removed = false;
+		const spy = spyOn(fs, "statSync").mockImplementation(((file: fs.PathLike, ...args: unknown[]) => {
+			const actual = Reflect.apply(stat, fs, [file, ...args]);
+			if (!removed && file === link && actual?.isFile()) {
+				fs.unlinkSync(target);
+				removed = true;
+			}
+			return actual;
+		}) as typeof fs.statSync);
+		let report;
+		try {
+			report = ok(await initializeExistingDirectory(dir, "sessions", migration()));
+		} finally {
+			spy.mockRestore();
+		}
+		expect(removed).toBe(true);
+		expect(fs.existsSync(target)).toBe(false);
+		expect({ state: report.state, blocked: report.blocked.map(entry => entry.path) }).toEqual({
+			state: "initializing",
+			blocked: [link],
+		});
+	});
+
 	it("a circular journal link is reported, never thrown", async () => {
 		const a = randomUUID();
 		const dir = legacy("loop", { "a.jsonl": sessionHeader(a) });

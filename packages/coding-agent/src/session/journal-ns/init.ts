@@ -311,8 +311,11 @@ type InventoryEntry = "not-a-link" | "leaf-link" | { readonly path: string; read
 
 /**
  * How the inventory takes the journal-kind entry `file` of `dir`. A leaf link is registered through its referent, in
- * the referent's own directory. A dangling link, a link to a link, a link that cannot be followed (a cycle) and a link
- * removed while it is read cannot be proved: each is reported with its reason, never skipped and never thrown.
+ * the referent's own directory, and only with proof that the referent is a regular file that is there when it is
+ * read. A dangling link, a link to a link, a link to anything that is not a regular journal, a link that cannot be
+ * followed (a cycle) and a referent removed while the entry is read cannot be proved: each is reported with its
+ * reason, never skipped and never thrown. An alias the inventory cannot use is never dropped: a usable directory is
+ * `ready` only when nothing is reported.
  */
 function inventoryEntry(dir: string, file: string): InventoryEntry {
 	const reported = (reason: string) => ({ path: file, reason });
@@ -331,13 +334,19 @@ function inventoryEntry(dir: string, file: string): InventoryEntry {
 		if (code === "ENOENT") return reported("a journal link removed during the inventory");
 		return reported(`the journal link cannot be read (${code ?? "error"})`);
 	}
+	let referent: fs.Stats | undefined;
 	try {
 		if (!fs.statSync(file, { throwIfNoEntry: false })) return reported("a dangling journal link");
-		if (fs.lstatSync(path.resolve(dir, target), { throwIfNoEntry: false })?.isSymbolicLink())
-			return reported("a link to a link cannot be proved");
+		referent = fs.lstatSync(path.resolve(dir, target), { throwIfNoEntry: false });
 	} catch (error) {
 		return reported(`the journal link cannot be followed (${errorCode(error) ?? "error"})`);
 	}
+	// The referent's own entry, not the one the link's `stat` followed: a target removed between the two reads, a
+	// directory and every other kind are reported here, so no entry is taken as a journal another directory registers
+	// without proof that it is one.
+	if (!referent) return reported("the journal link's target went while the link was read");
+	if (referent.isSymbolicLink()) return reported("a link to a link cannot be proved");
+	if (!referent.isFile()) return reported("the journal link's target is not a regular journal");
 	return "leaf-link";
 }
 
