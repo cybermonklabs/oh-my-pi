@@ -47,11 +47,11 @@ export class InputDecoder {
 		const tokens: TokenSink = {
 			sequence: seq => this.#classify(seq, true),
 			paste: text => {
-				this.#flushRecords();
+				this.#releaseRecords();
 				paste(text);
 			},
 			marker: () => {
-				this.#flushRecords();
+				this.#releaseRecords();
 				this.#sink.marker?.();
 			},
 		};
@@ -153,6 +153,12 @@ export class InputDecoder {
 		if (bytes) this.#relay.process(bytes);
 	}
 
+	/** Text of earlier records that is held for its rest goes first: a key or a paste follows it directly. */
+	#releaseRecords(): void {
+		this.#flushRecords();
+		if (this.#relay.unmarkedRest !== undefined && this.#relay.waiting) this.#relay.flush();
+	}
+
 	#classify(seq: string, direct: boolean): void {
 		if (direct && this.win32 && isWin32Record(seq)) {
 			this.#recordBytes += this.#records.decode(seq);
@@ -189,6 +195,7 @@ export class InputDecoder {
 			backspaceIsCtrl: this.#backspaceIsCtrl,
 		});
 		if (key) {
+			if (direct) this.#releaseRecords();
 			const afterPaste = this.#afterPaste;
 			this.#afterPaste = false;
 			this.#sink.input({

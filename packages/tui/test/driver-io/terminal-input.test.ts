@@ -292,6 +292,7 @@ describe("ProcessTerminalInput lifecycle", () => {
 				"\x1bP>|kitty(0.39.1)\x1b\\",
 				"\x1b]11;rgb:0000/0000/0000\x1b\\",
 				ack(3),
+				"\x1b[2;5R", // a cursor report that came late
 				`\x1b[?0u${DA1}`,
 				`${DA1}\x1b[I${DA1}`,
 			];
@@ -475,6 +476,48 @@ describe("ProcessTerminalInput lifecycle", () => {
 				}
 			});
 
+			// `tmux send-keys 'say hello' Enter`: the text and its Enter are one read.
+			it("sends every message that a program types, also when omp reads two at once", () => {
+				const h = begin();
+				h.feed("say hello\r");
+				h.clock.advance(30);
+				h.settle();
+				h.clock.advance(300);
+				expect(typed(h)).toBe("say hello<send>");
+				h.feed("second\r");
+				h.clock.advance(300);
+				expect(typed(h)).toBe("say hello<send>second<send>");
+				h.clock.advance(2000);
+				h.feed("third\rfourth\r");
+				turn(h);
+				expect(typed(h)).toBe("say hello<send>second<send>third<send>fourth<send>");
+			});
+
+			it("sends a message that a program types once an early paste of several lines is over", () => {
+				const h = begin();
+				h.feed(`one\rtwo\rth${DA1}ree`);
+				h.clock.advance(1500);
+				h.feed("four\rfive\r");
+				h.clock.advance(1500);
+				h.feed("six\r"); // still text: nothing was quiet for 2 s
+				h.clock.advance(2100);
+				expect(typed(h)).toBe("one\ntwo\nthreefour\nfive\nsix\n");
+				h.feed("say hello\r");
+				h.clock.advance(20);
+				expect(typed(h)).toBe("one\ntwo\nthreefour\nfive\nsix\nsay hello<send>");
+			});
+
+			it("is not over when a blocked loop only did not read the rest", () => {
+				const h = begin();
+				h.feed(`one\rtwo\rth${DA1}`);
+				h.clock.advance(300);
+				h.clock.block(5000);
+				h.clock.advance(0);
+				h.feed("ree\rfour\r");
+				turn(h);
+				expect(typed(h)).toBe("one\ntwo\nthree\nfour\n");
+			});
+
 			it("sends with an Enter that a Windows console reports", () => {
 				const h = begin(WIN32);
 				h.feed(`one\rtwo\rth${DA1}ree`);
@@ -482,6 +525,26 @@ describe("ProcessTerminalInput lifecycle", () => {
 				h.feed("\x1b[13;28;13;1;0;1_\x1b[13;28;13;0;0;1_");
 				h.clock.advance(20);
 				expect(typed(h)).toBe("one\ntwo\nthree<send>");
+			});
+
+			// A console marks a paste with plain sequences and sends its text as key records.
+			it.each([
+				["a marker", "\x1b[201~", ""],
+				["a key", "\x1b[A", "\x1b[A"],
+				["a marked paste", "\x1b[200~new\x1b[201~", "new"],
+			])("keeps the text of console records ahead of %s", (_name, direct, shown) => {
+				const records = (text: string): string =>
+					[...text].map(ch => `\x1b[${ch === "\r" ? 13 : 0};0;${ch.charCodeAt(0)};1;0;1_`).join("");
+				for (const text of ["one\r", "one\rtwo\rthree"]) {
+					for (const reads of [[records(text) + direct], [records(text), direct]]) {
+						const h = begin(WIN32);
+						h.feed("x", DA1, ...reads);
+						h.clock.advance(5);
+						h.feed("z");
+						turn(h);
+						expect(typed(h)).toBe(`x${text.replaceAll("\r", "\n")}${shown}z`);
+					}
+				}
 			});
 
 			it("sends at once with an Enter that a person presses behind one typed line", () => {

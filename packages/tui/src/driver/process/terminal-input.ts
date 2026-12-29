@@ -137,6 +137,8 @@ function restoreHeldEnter(chunk: Buffer | string): Buffer | null {
 	return bytes;
 }
 
+/** An unmarked paste is over when nothing came for this long: a busy terminal rests for up to about a second in one. */
+const UNMARKED_QUIET_MS = 2000;
 /** A read with one key in it, as a person types; a console reports the press and the release of one. */
 const ONE_KEY = /^(?:(?:\x1b[^\x1b\r\n]*){1,2}|.)$/su;
 /** No key takes more bytes than two console records. */
@@ -1092,9 +1094,9 @@ export class ProcessTerminalInput implements TerminalInput {
 	 * short wait. Every other line end is a line break of the draft.
 	 *
 	 * The terminal's answer can land in the middle of such a paste, and the rest of it comes unmarked too, after
-	 * any pause. So once input came before the answer, this goes on behind it, until an Enter comes that a person
-	 * pressed (alone in its read, and not right behind a piece of text) or the terminal marks a paste. Returns
-	 * whether the event was taken.
+	 * a pause. So once input came before the answer, this goes on behind it, until an Enter comes that a person
+	 * pressed (alone in its read, and not right behind a piece of text), the terminal marks a paste, or nothing
+	 * came for {@link UNMARKED_QUIET_MS}. Returns whether the event was taken.
 	 */
 	#takeUnmarked(input: UnmarkedInput, event: InputEvent): boolean {
 		if (event.type !== "paste" && (event.type !== "key" || event.key.kind === "release")) return false;
@@ -1150,8 +1152,21 @@ export class ProcessTerminalInput implements TerminalInput {
 	#answerUnmarked(): void {
 		const input = this.#unmarked;
 		if (!input) return;
-		if (!input.last && !this.#decoder.waiting) this.#closeUnmarked();
-		else input.answered = true;
+		if (!input.last && !this.#decoder.waiting) {
+			this.#closeUnmarked();
+			return;
+		}
+		input.answered = true;
+		this.#endWhenQuiet(input);
+	}
+
+	#endWhenQuiet(input: UnmarkedInput, since = this.#clock.now()): void {
+		const quietAt = (): number => (input.last?.at ?? since) + UNMARKED_QUIET_MS;
+		this.#scheduleAfterInput(Math.max(0, quietAt() - this.#clock.now()), () => {
+			if (this.#unmarked !== input) return;
+			if (this.#clock.now() < quietAt()) this.#endWhenQuiet(input, since);
+			else this.#closeUnmarked();
+		});
 	}
 
 	/** The terminal marked a paste: the unmarked one is over, and a line end that waited was its last. */

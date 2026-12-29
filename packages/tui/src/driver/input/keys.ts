@@ -397,6 +397,8 @@ function decodeCsi(seq: string): KeyEvent | null {
 	const letter = LETTER_KEYS[final];
 	if (!letter) return null;
 	if (fields.length > 2) return null;
+	// `CSI r ; c R` from another row than the first is a cursor report that came late, not a modified F3.
+	if (final === "R" && (num(fields[0]) ?? 1) !== 1) return null;
 	const [modText, eventText] = (fields[1] ?? "").split(":");
 	const kind = eventKind(num(eventText));
 	const mask = (num(modText) ?? 1) - 1;
