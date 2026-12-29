@@ -33,9 +33,15 @@ EXIT_LEAK = "a non-zero exit with leaked handles"
 LEAK_FAIL = "leaked handles, so the test was marked failed"
 LEAK_PASS = "leaked handles after the test passed"
 EXEC_FAIL = "a process that could not run"
+# A type no row of this table names. The table is closed, so this is not PLAIN: an attempt with it
+# is a failure, never a skip and never a pass, and the consumer says UNKNOWN and names the shape
+# (shape_problem).
+UNNAMED = "a shape no row of this table names"
 
-# nextest writes the unit's kind before most of these ("test", "script"), so each row allows it.
-UNIT = r"(?:[a-z]+ )*"
+# The kind of unit nextest writes before most of these, and nothing else: `test`, `benchmark` (a
+# benchmark run) or `script` (nextest-runner reporter/displayer/formatters.rs, DisplayUnitKind).
+# A type that holds any other word is a shape this table does not name.
+UNIT = r"(?:(?:test|benchmark|script) )?"
 TYPES = (
     # No type at all: bun's reports, and hand-made ones. The element names nothing of its own.
     (re.compile(r"^$"), PLAIN),
@@ -77,24 +83,27 @@ OUTCOME_TAGS = ("failure", "error", "rerunFailure", "rerunError", "flakyFailure"
 PANIC_HEAD = re.compile(r"^thread '(?P<thread>.*)' (?:\(\d+\) )?panicked at .*:$")
 
 
-class UnknownShape(Exception):
-    """An outcome element whose `type` no row of TYPES describes."""
-
-
 def names(tag, type_):
     """What this outcome element names beyond the test's own non-zero exit, PLAIN ("") when it
     names nothing. An <error> element names a failure by its tag alone: nextest could not run that
-    attempt to its end, so a type no row describes refines nothing there and reads as an execution
+    attempt to its end, so a type no row names refines nothing there and reads as an execution
     failure. For the test's own attempt the type decides whether its panic may say it checked
-    nothing, so a type no row describes raises UnknownShape, with this file and the line of the
-    table, and the consumer says UNKNOWN and names the shape."""
+    nothing, and the table is closed: a type no row names reads UNNAMED, which is not PLAIN, so
+    such an attempt is a failure — never a skip, never a pass — and shape_problem() gives the
+    consumer the words to say UNKNOWN and name the shape."""
     for pattern, what in TYPES:
         if pattern.match(type_ or ""):
             return what
-    if tag not in ATTEMPT_TAGS:
-        return EXEC_FAIL
-    raise UnknownShape(f"{os.path.basename(__file__)}:{TYPES_AT}: no row describes a <{tag}> of type "
-                       f"{type_!r}; add one to TYPES")
+    return EXEC_FAIL if tag not in ATTEMPT_TAGS else UNNAMED
+
+
+def shape_problem(tag, type_):
+    """Why this outcome element cannot be read, with this file and the line of the table, or ""
+    when the table names it. The consumer prefixes its own file name and the test's name."""
+    if names(tag, type_) != UNNAMED:
+        return ""
+    return (f"{os.path.basename(__file__)}:{TYPES_AT}: no row names a <{tag}> of type "
+            f"{type_!r}; add one to TYPES")
 
 
 TYPES_AT = next(i for i, line in enumerate(open(__file__, encoding="utf-8"), 1) if line.startswith("TYPES = ("))

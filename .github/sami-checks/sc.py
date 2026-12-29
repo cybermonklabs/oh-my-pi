@@ -213,14 +213,20 @@ def _load_outcomes(path=OUTCOMES_AT):
 
 
 OUTCOMES = _load_outcomes()
-UnknownShape = OUTCOMES.UnknownShape
 
 
 def unchecked_payload(tag, type_, text, test_names=()):
     """The payload line by which a failed attempt says it checked nothing, else "" (the shared
-    table). An attempt that names a timeout, a leak, an abort or a process that could not run is a
-    failure of its own and says nothing of the kind."""
+    table). An attempt that names a timeout, a leak, an abort, a process that could not run, or a
+    shape the table does not name is a failure of its own and says nothing of the kind."""
     return OUTCOMES.unchecked_payload(tag, type_, text, test_names)
+
+
+def shape_problem(tag, type_):
+    """Why an outcome element cannot be read, naming the shared table and its line, else "". The
+    table is closed: a type no row of it names reads as a failure here, and its unit reads UNKNOWN
+    with this text, the test's name and this file's, so the shape is never passed over."""
+    return OUTCOMES.shape_problem(tag, type_)
 
 
 ROWS = (
@@ -864,7 +870,10 @@ def junit_cases(path):
         tried = [(e.tag, e.get("type") or "", e.text or "") for e in (flaky or rerun)]
         retries = nextest_attempts(tried if flaky else [], [] if flaky else tried, out, own) if elements else []
         said = list(dict.fromkeys(marks)) if kind == "unchecked" else []
-        yield full, kind, t, out, (retries, message, elements, said)
+        # Shapes the shared table does not name, in any outcome element of this case. Each is a
+        # failure already (unchecked_payload gave ""); the unit reads UNKNOWN and names them.
+        unnamed = [p for p in dict.fromkeys(shape_problem(tag, type_) for tag, type_, _ in attempts + tried) if p]
+        yield full, kind, t, out, (retries, message, elements, said, unnamed)
 
 
 def junit_merge(out, paths):
@@ -892,11 +901,6 @@ def parse_junit(junit, exit_code, secs, row, unit, who, ok_exits, fail_exits, pa
         cases = list(junit_cases(junit))
     except ET.ParseError as e:
         return result(row, unit, who, "UNKNOWN", exit_code, secs, note=f"the JUnit report does not parse: {e}")
-    except UnknownShape as e:
-        # Decision of the round: a shape the shared table does not describe is UNKNOWN and named,
-        # never read as a pass or a failure.
-        return result(row, unit, who, "UNKNOWN", exit_code, secs,
-                      note=f"{os.path.basename(__file__)}: a result this reader has no row for: {e}")
     # A test that checked nothing and said so is no pass: neither a case whose every failed attempt
     # said it, nor one that printed a skip marker and passed. `passed` holds neither of them, here
     # or on any path out of this function, so no consumer counts such a test twice.
@@ -932,7 +936,7 @@ def parse_junit(junit, exit_code, secs, row, unit, who, ok_exits, fail_exits, pa
     of = len({n for n, _ in tests} | set(failures))
     retries = {}
     for c in cases:
-        outcomes, first, _, _ = c[4]
+        outcomes, first, _, _, _ = c[4]
         if outcomes:
             retries[c[0]] = [{"outcome": o, "ran": 1, "of": of, "shape": f"nextest's own retry {i} of {len(outcomes)}",
                               "scope": "own-process", "first_failure": first} for i, o in enumerate(outcomes, 1)]
@@ -950,6 +954,13 @@ def parse_junit(junit, exit_code, secs, row, unit, who, ok_exits, fail_exits, pa
     unrecorded = [c[0] for c in cases if len(retries.get(c[0], [])) != c[4][2]]
     if unrecorded:
         return r("UNKNOWN", "a flaky case has no recorded retry: " + ", ".join(unrecorded[:12]))
+    # Decision of the round: the shared table is closed. A result whose shape no row of it names is
+    # a failure (it is in `failures` already), and the unit reads UNKNOWN naming this file, the
+    # test and the type, so the shape is never passed over and the table gets its row.
+    unnamed = [f"{c[0]}: {p}" for c in cases for p in c[4][4]]
+    if unnamed:
+        return r("UNKNOWN", f"{os.path.basename(__file__)}: a result this reader has no row for: "
+                            + "; ".join(unnamed[:6]))
     counted = len(hard) + len(unchecked)
     if (code in ok_exits) != (not counted):
         said = f" ({len(unchecked)} of them checked nothing)" if unchecked else ""
@@ -1438,7 +1449,7 @@ def platform_results(pc_dir, commit):
             times += [(c[0], c[2]) for c in cases if c[1] != "skipped"]
             of = len({c[0] for c in cases if c[1] != "skipped"})
             for c in cases:
-                outcomes, first, elements, _ = c[4]
+                outcomes, first, elements, _, _ = c[4]
                 # Each of nextest's retry elements has its record, as parse_junit requires: else the
                 # reading of them is broken, and the case would read without its retries.
                 if len(outcomes) != elements:
@@ -3073,11 +3084,18 @@ def selftest():
     r = shaped("own-thread.xml", "failure", "test failure with exit code 101")
     check("  the control: the same payload from the test's own thread is a self-skip",
           (r["status"], r["failures"], r["self_skipped"]), ("UNKNOWN", [], ["p::t1"]))
-    r = shaped("unknown-type.xml", "failure", "test fell over")
-    check("nextest a result the shared table has no row for reads UNKNOWN and names the table",
-          (r["status"], r["note"].startswith(f"{os.path.basename(__file__)}: a result this reader has no row for: "
-                                             "nextest_outcomes.py:"), "test fell over" in r["note"]),
-          ("UNKNOWN", True, True))
+    # The table is closed. A type no row of it names is a failure of the test — never a skip,
+    # never a pass — and the unit reads UNKNOWN naming this file, the test and the type, so the
+    # shape is never passed over. A type that holds a word of its own (`test infrastructure
+    # failure`) is such a shape: only `test`, `benchmark` and `script` name the unit's kind.
+    for type_, label in (("test fell over", "a type the table does not name"),
+                         ("test infrastructure failure", "a type that reads like a plain failure")):
+        r = shaped(f"unnamed-{type_.replace(' ', '-')}.xml", "failure", type_)
+        check(f"nextest {label} is a failure, and the unit says UNKNOWN naming it",
+              (r["status"], r["failures"], r["self_skipped"], r["passed"],
+               r["note"].startswith(f"{os.path.basename(__file__)}: a result this reader has no row for: p::t1: "
+                                    "nextest_outcomes.py:"), type_ in r["note"]),
+              ("UNKNOWN", ["p::t1"], [], 0, True, True))
     # A test that checked nothing is no pass on any path out of the reader: the UNKNOWN paths
     # (a contradictory exit) report the same count as the normal one, and the summary's columns
     # (passed / … / skipped themselves) hold each test of the unit once.

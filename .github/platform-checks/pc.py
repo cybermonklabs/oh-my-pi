@@ -79,7 +79,6 @@ def _load_outcomes(path=OUTCOMES_AT):
 
 
 OUTCOMES = _load_outcomes()
-UnknownShape = OUTCOMES.UnknownShape
 # A row that cannot check what it is for says so and does not pass: the marker is the FIRST line of
 # its own thread's panic payload and starts `UNKNOWN:` (crates/pi-natives/src/ipc/unix.rs as root),
 # and the attempt names nothing else (a timeout, a leak and an abort are failures of their own). A
@@ -91,6 +90,13 @@ UNCHECKED_MARK = re.compile(r"^UNKNOWN:", re.M)
 def unchecked_payload(tag, type_, text, test_names=()):
     """The payload line by which this attempt says it checked nothing, else "" (the shared table)."""
     return OUTCOMES.unchecked_payload(tag, type_, text, test_names)
+
+
+def shape_problem(tag, type_):
+    """Why an outcome element cannot be read, naming the shared table and its line, else "". The
+    table is closed: a type no row of it names reads as a failure here, and the leg reads UNKNOWN
+    with this text, the test's name and this file's."""
+    return OUTCOMES.shape_problem(tag, type_)
 
 
 def die(msg):
@@ -204,7 +210,7 @@ def plan():
 # ---------------------------------------------------------------- nextest results
 
 
-def junit_runs(path):
+def junit_runs(path, unnamed=None):
     """{sub-run index: {(binary id, test name): status}} for one JUnit report.
 
     A stress run names each suite `<binary id>@stress-<N>` (N from 0); a plain run is sub-run 0.
@@ -238,6 +244,11 @@ def junit_runs(path):
                         for t, text in zip(types.get(tag, []), texts[tag])]
             how = [OUTCOMES.reads(tag, t, bool(unchecked_payload(tag, t, text, own)))
                    for tag, t, text in attempts]
+            if unnamed is not None:
+                for tag, t, _ in attempts + [("error", t, "") for t in types.get("error", [])]:
+                    problem = shape_problem(tag, t)
+                    if problem and problem not in [p for _, p in unnamed]:
+                        unnamed.append((f"{binary}::{name}", problem))
             said_unchecked = any(UNCHECKED_MARK.search(t) for t in texts["system-out"] + texts["system-err"])
             if "skipped" in types:
                 status = "SKIPPED"
@@ -346,13 +357,15 @@ def classify(runnable, ignored, reports, repeat, listed=True, cut_short=False):
 
 
 def brief(path):
+    unnamed = []
     try:
-        runs = junit_runs(path)
+        runs = junit_runs(path, unnamed)
     except (OSError, ET.ParseError) as err:
         print(f"no JUnit report ({type(err).__name__})")
         return
-    except UnknownShape as err:
-        print(f"UNKNOWN: {Path(__file__).name}: a result this reader has no row for: {err}")
+    if unnamed:
+        print(f"UNKNOWN: {Path(__file__).name}: a result this reader has no row for: "
+              + "; ".join(f"{t}: {p}" for t, p in unnamed[:6]))
         return
     c = defaultdict(int)
     for statuses in runs.values():
@@ -384,15 +397,17 @@ def leg_results(d, offset, count):
         runnable, ignored = list_sets(d / "list.json")
     except (OSError, ValueError) as err:
         return None, None, reports, False, f"test list unreadable ({type(err).__name__})"
-    note = ""
+    note, unnamed = "", []
     try:
-        runs = junit_runs(d / "junit.xml") if (d / "junit.xml").is_file() else {}
+        runs = junit_runs(d / "junit.xml", unnamed) if (d / "junit.xml").is_file() else {}
     except ET.ParseError:
         runs, note = {}, "JUnit report unreadable"
-    except UnknownShape as err:
-        # Decision of the round: a shape the table does not describe is UNKNOWN and named here,
-        # never passed over as a pass or a failure.
-        runs, note = {}, f"{Path(__file__).name}: a result this reader has no row for: {err}"
+    if unnamed:
+        # Decision of the round: the shared table is closed. Such a result is a failure already
+        # (never a pass, never UNCHECKED), and the leg reads UNKNOWN naming this file, the test
+        # and the type, so the shape is never passed over and the table gets its row.
+        runs, note = {}, (f"{Path(__file__).name}: a result this reader has no row for: "
+                          + "; ".join(f"{t}: {p}" for t, p in unnamed[:6]))
     cut = meta.get("cancelled") == "deadline"
     if cut and runs:
         # The repeat the deadline stopped is no repeat: the tests it stopped are not failures.
@@ -960,19 +975,28 @@ def classifier_selftest():
                                  "UNKNOWN: a helper could not check\n")]), None)))
         rows.append(("  control: the row's own thread said it", "UNCHECKED",
                      (one_case([("failure", "test failure with exit code 101", own_mark)]), None)))
-        # A shape the table does not describe is UNKNOWN and named, never passed over.
-        leg = Path(d) / "shape-leg"
-        leg.mkdir()
-        (leg / "meta.env").write_text("list_exit=0\n", encoding="utf-8")
-        (leg / "list.json").write_text(json.dumps({"rust-suites": {"pi-shell": {"testcases": {
-            "a::y": {"ignored": False, "filter-match": {"status": "matches"}}}}}}), encoding="utf-8")
-        (leg / "junit.xml").write_bytes(b'<testsuites><testsuite name="pi-shell"><testcase name="a::y" '
-                                        b'classname="pi-shell"><failure type="test wat"/></testcase>'
-                                        b'</testsuite></testsuites>')
-        rs, igs, reps, cuts, shape_note = leg_results(leg, 0, 1)
-        rows.append(("an outcome type the table does not describe is UNKNOWN and named",
-                     f"{Path(__file__).name}: a result this reader has no row for: nextest_outcomes.py:",
-                     (shape_note, None)))
+        # The table is closed: a type no row of it names is a failure of the test — never a pass,
+        # never UNCHECKED — and the leg reads UNKNOWN naming this file, the test and the type.
+        # A type that holds a word of its own (`test infrastructure failure`) is such a shape:
+        # only `test`, `benchmark` and `script` name the unit's kind.
+        for type_, label in (("test wat", "a type the table does not name"),
+                             ("test infrastructure failure", "a type that reads like a plain failure")):
+            rows.append((f"{label} is a failure, not an attempt that checked nothing", "FAIL",
+                         (one_case([("failure", type_, own_mark)]), None)))
+            leg = Path(d) / f"shape-leg-{type_.replace(' ', '-')}"
+            leg.mkdir()
+            (leg / "meta.env").write_text("list_exit=0\n", encoding="utf-8")
+            (leg / "list.json").write_text(json.dumps({"rust-suites": {"pi-shell": {"testcases": {
+                "a::y": {"ignored": False, "filter-match": {"status": "matches"}}}}}}), encoding="utf-8")
+            (leg / "junit.xml").write_text('<testsuites><testsuite name="pi-shell"><testcase name="a::y" '
+                                           f'classname="pi-shell"><failure type="{type_}"/></testcase>'
+                                           "</testsuite></testsuites>", encoding="utf-8")
+            rs, igs, reps, cuts, shape_note = leg_results(leg, 0, 1)
+            rows.append((f"  and {label} makes the leg UNKNOWN, named with the test and the type",
+                         f"{Path(__file__).name}: a result this reader has no row for: pi-shell::a::y: "
+                         f"nextest_outcomes.py:", (shape_note, None)))
+            rows.append(("  and the type it could not read is in that note", "named",
+                         ("named" if type_ in shape_note else f"not named: {shape_note}", None)))
         rows.append(("a row that checked nothing on every attempt",
                      "UNKNOWN (1 checked nothing and said so: pi-shell a::y) run=2 ignored=0",
                      classify(r, ig, reports([("pi-shell", "a::x", "pass"), ("pi-shell", "a::y", "unchecked-twice")]), 1)))
