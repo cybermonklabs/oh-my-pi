@@ -12,6 +12,7 @@ import type { AgentSessionEvent } from "../agent-session-events";
 import type { CommitPointHost, RouteReports, TransitionSteps } from "./commit-point";
 import { type DependencyChange, dependencyChanges } from "./dependencies";
 import { effortFor } from "./prepare";
+import type { PreparedRoute, RouteHost } from "./route-prepare";
 import type {
 	CommittedRoute,
 	PreparedSelection,
@@ -44,7 +45,7 @@ export interface CommitTarget {
 	readonly reports: RouteReports;
 	readonly hold: HeldForCommit | undefined;
 	/** The values `prepared`'s key holds, read now. */
-	current(prepared: PreparedSelection): SelectionDependencies;
+	current(prepared: { readonly dependencies: SelectionDependencies }): SelectionDependencies;
 	/** Whether a decided choice's ticket still names the current selection generation. */
 	basisHolds(ticket: Ticket): boolean;
 	/** Moves the selection generation, and the explicit one for an explicit choice; returns the new selection one. */
@@ -152,7 +153,9 @@ export function commitSelection(
 				const choice = prepared.intent.effort;
 				if (choice?.kind === "snapshot") writers.effortState.restore(choice.snapshot);
 				else writers.effortState.choose(effort.configured, effort.disableReasoning ? "off" : effort.level);
-				if (installs) writers.setRouteEffort(effort.level, effort.disableReasoning);
+				// The route installed runs at its chain entry's own level when it names one (a fallback's `:high`).
+				const routeEffort = prepared.routeEffort ?? effort;
+				if (installs) writers.setRouteEffort(routeEffort.level, routeEffort.disableReasoning);
 				if (route !== undefined) return;
 				// A choice of effort alone, fitted to the requested model: the agent takes it on that model's route. On
 				// another route, the level fitted to it, while no run is in flight there: a run keeps the effort it was
@@ -172,7 +175,8 @@ export function commitSelection(
 			if (!installs || configured === undefined) return;
 			const fitted = effortFor(configured, host.agent.state.model, host.effortCeiling?.());
 			writers.effortState.write({ thinkingLevel: fitted.disableReasoning ? "off" : fitted.level });
-			writers.setRouteEffort(fitted.level, fitted.disableReasoning);
+			const routeEffort = prepared.routeEffort ?? fitted;
+			writers.setRouteEffort(routeEffort.level, routeEffort.disableReasoning);
 		});
 		const context = hold ? prepared.contexts.staged : prepared.contexts.live;
 		if (installs && context) {
@@ -246,14 +250,92 @@ export function commitSelection(
 }
 
 /**
- * The run's route commit (design section 3b, step 4): sync, validated against the generation the run serves, the
- * journal revisions, the view inputs' revision and the route's deadline, then a plain install of each prepared value
- * that differs from the installed one. Wired in phase P6c; until then it refuses.
+ * A route's commit (design section 3b, step 4), for the run's route hook and for the idle preflight alike: sync. It
+ * validates the prepared route against the selection generation it was prepared at, the journal revision its context
+ * was built from, the view inputs' revision its surface was prepared at, the route inputs and the route's deadline; a
+ * change answers `retry`, with nothing written, and the caller prepares again. Past that point, with the journal's
+ * observers held, it installs every prepared value that differs from the installed one: the route, its effort and
+ * reasoning flag, the context built for it and its request surface. Then the drain: the provider state follows the
+ * switch, one `model_changed` (after the context install, so a subscriber reads route, effort and context together),
+ * the generation's route report settles (`installed`, `kept` when the route stays), the session's steps after a route
+ * commit, and the derived view's rebuild for the generation. A kept route with another effort is an effort-only
+ * commit; a kept route whose effort is the installed one writes nothing, and still settles its report.
  */
-export function commitRoute(
-	_target: CommitTarget,
-	_prepared: PreparedSelection,
-	_run: { readonly model: Model; readonly signal: AbortSignal },
-): AgentRouteCommit {
-	throw new Error("The run's route commit is not wired yet (INFRA-3570 phase P6c)");
+export function commitRoute(target: CommitTarget, prepared: PreparedRoute, route: RouteHost): AgentRouteCommit {
+	const { host, writers, reports } = target;
+	const { generation, effort } = prepared;
+	// The run's signal aborted while its router answered: the run ends at its first boundary on the route it holds.
+	if (prepared.aborted) return { kind: "kept" };
+	const changed = dependencyChanges(prepared.dependencies, target.current(prepared));
+	if (changed.length > 0 || !(Date.now() < prepared.dependencies.validUntilMs)) return { kind: "retry" };
+
+	// The idle preflight serves the requested model's route between runs: a selection made during a run waits for no
+	// second preflight once this one commits, whether it moved the route or kept it.
+	if (prepared.source === "idle") writers.requested.setRoutePending(false);
+	const from: Model | undefined = host.agent.state.model;
+	const { thinkingLevel, disableReasoning } = host.agent.state;
+	const effortMoves = thinkingLevel !== effort.level || (disableReasoning === true) !== effort.disableReasoning;
+	if (prepared.kept) {
+		if (effortMoves) writers.setRouteEffort(effort.level, effort.disableReasoning);
+		const kept = from ?? prepared.route.resolved;
+		if (target.hold && effortMoves) target.publish(liveSelection(target, generation));
+		reports.settle(generation, { kind: "installed", route: kept, kept: true });
+		route.routeCommitted({
+			from,
+			to: kept,
+			kept: true,
+			toRequested: prepared.toRequested,
+			surfaceKept: () => true,
+			passedOver: prepared.passedOver,
+			source: prepared.source,
+		});
+		return { kind: "kept" };
+	}
+	const context = prepared.context;
+	if (!context) throw new Error("A route that is not kept commits with the context prepared for it");
+	// What the request surface is before the install: a refusal credit holds only while the route keeps it.
+	const surfaceKept = route.captureSurface();
+	const journalHold = host.sessionManager.holdEntryNotifications();
+	try {
+		writers.installPrepared(prepared.route);
+		if (effortMoves) writers.setRouteEffort(effort.level, effort.disableReasoning);
+		// A hop keeps the Model line of the route the requests left, recorded with the route write.
+		if (!prepared.toRequested) route.keepModelLineForHop(from);
+		writers.installContext(context);
+		host.sessionManager.adoptColdCutModel(context.route);
+		target.contextInstalled();
+		prepared.view?.install();
+	} finally {
+		// The drain: the journal's observers first, then the session's events.
+		journalHold[Symbol.dispose]();
+	}
+	const to: Model = host.agent.state.model ?? prepared.route.resolved;
+	if (from) host.closeProviderSessionsForSwitch(from, to);
+	if (target.hold) target.publish(liveSelection(target, generation));
+	// After the context install: a `model_changed` subscriber reads the route, its effort and its context together.
+	route.routeChanged();
+	reports.settle(generation, { kind: "installed", route: to, kept: false });
+	route.routeCommitted({
+		from,
+		to,
+		kept: false,
+		toRequested: prepared.toRequested,
+		surfaceKept,
+		passedOver: prepared.passedOver,
+		source: prepared.source,
+	});
+	host.derivedView().begin(generation);
+	return { kind: "installed", model: to, history: [...context.messages] };
+}
+
+/** The selection the session holds now, at `generation`, as a commit publishes it. */
+function liveSelection(target: CommitTarget, generation: number): PublishedSelection {
+	const { agent } = target.host;
+	return {
+		requestedModel: target.writers.requested.model,
+		route: agent.state.model,
+		effort: agent.state.thinkingLevel,
+		configured: target.writers.effortState.configured,
+		generation,
+	};
 }

@@ -1828,7 +1828,8 @@ describe("prompt and triggered custom message run admission", () => {
 				await session.setModel(sonnet);
 				releaseTurn1.resolve();
 				await first;
-				const serveSpy = vi.spyOn(SessionTools.prototype, "syncAfterModelChange").mockImplementation(async () => {
+				// Serving the picked model prepares its request surface before the route's commit (design section 3b).
+				const serveSpy = vi.spyOn(SessionTools.prototype, "prepareRequestSurface").mockImplementation(async () => {
 					serveFailures++;
 					throw new Error("The requested model's view failed to rebuild.");
 				});

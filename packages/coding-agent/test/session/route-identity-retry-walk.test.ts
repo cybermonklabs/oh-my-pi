@@ -1011,9 +1011,10 @@ describe("a session compares the route a run installs or sends on with the reque
 	/**
 	 * An `AgentSession` on `initial` whose agent adopts models through `resolver`, with gpt-5.4's chain to Sonnet.
 	 * `keylessPrimary` leaves gpt-5.4 on Responses without a key; `holdFirstRun` holds the first run's request open
-	 * until `release()`. It records each `retry_fallback_applied` event's `to` and, for each prompt rebuild after a route
-	 * change (`SessionTools.syncAfterModelChange`), whether it was a fallback hop's (`retryFallback`): `rebuilds` all of
-	 * them, `betweenRuns` those no run was in flight for (the route a prompt serves before its preparation).
+	 * until `release()`. It records each `retry_fallback_applied` event's `to` and, for each request surface a route
+	 * change prepares (`SessionTools.prepareRequestSurface`, the commit installs it), whether it was a fallback hop's
+	 * (`retryFallback`): `rebuilds` all of them, `betweenRuns` those no run was in flight for (the route a prompt serves
+	 * before its preparation).
 	 */
 	async function sessionWith(options: {
 		initial: Model;
@@ -1089,14 +1090,14 @@ describe("a session compares the route a run installs or sends on with the reque
 		});
 		const rebuilds: boolean[] = [];
 		const betweenRuns: boolean[] = [];
-		const sync = SessionTools.prototype.syncAfterModelChange;
-		vi.spyOn(SessionTools.prototype, "syncAfterModelChange").mockImplementation(function (
+		const prepareSurface = SessionTools.prototype.prepareRequestSurface;
+		vi.spyOn(SessionTools.prototype, "prepareRequestSurface").mockImplementation(function (
 			this: SessionTools,
-			...args: Parameters<SessionTools["syncAfterModelChange"]>
+			...args: Parameters<SessionTools["prepareRequestSurface"]>
 		) {
-			rebuilds.push(args[2]?.retryFallback === true);
-			if (!session.agent.state.isStreaming) betweenRuns.push(args[2]?.retryFallback === true);
-			return sync.apply(this, args);
+			rebuilds.push(args[2].retryFallback);
+			if (!session.agent.state.isStreaming) betweenRuns.push(args[2].retryFallback);
+			return prepareSurface.apply(this, args);
 		});
 		return {
 			session,
@@ -1137,15 +1138,15 @@ describe("a session compares the route a run installs or sends on with the reque
 			answers.push(answer);
 			return answer;
 		};
-		// How many answers the resolver had given when the run's hook handed its route to the agent.
+		// How many answers the resolver had given when the run's route commit installed the route it prepared.
 		const answeredAtInstall: number[] = [];
-		const setModel = Agent.prototype.setModel;
-		vi.spyOn(Agent.prototype, "setModel").mockImplementation(function (
+		const installPrepared = Agent.prototype.installPrepared;
+		vi.spyOn(Agent.prototype, "installPrepared").mockImplementation(function (
 			this: Agent,
-			...args: Parameters<Agent["setModel"]>
+			...args: Parameters<Agent["installPrepared"]>
 		) {
 			answeredAtInstall.push(answers.length);
-			return setModel.apply(this, args);
+			return installPrepared.apply(this, args);
 		});
 		// gpt-5.4 on Responses has no key, so the run's hook installs Sonnet, whose adoption alternates.
 		const { session, sent } = await sessionWith({ initial: RESPONSES, resolver: alternate, keylessPrimary: true });

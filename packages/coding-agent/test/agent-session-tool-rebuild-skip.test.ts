@@ -195,6 +195,8 @@ describe("AgentSession refreshMCPTools rebuild skipping", () => {
 				find: () => undefined,
 				getApiKey: async () => "test-key",
 				selectorSuppression: () => undefined,
+				// No cooldown runs: a run's route, prepared and committed through the commit point, holds until none ends.
+				earliestCooldownEnd: () => Number.POSITIVE_INFINITY,
 			} as never,
 			toolRegistry,
 			createVibeTools: options.createVibeTools,

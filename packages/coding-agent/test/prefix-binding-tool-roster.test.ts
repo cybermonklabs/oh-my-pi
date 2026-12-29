@@ -128,6 +128,8 @@ function newSession(
 			find: (provider: string, id: string) => (provider === model.provider && id === model.id ? model : undefined),
 			isUsingOAuth: () => false,
 			selectorSuppression: () => undefined,
+			// No cooldown runs: a run's route, prepared and committed through the commit point, holds until none ends.
+			earliestCooldownEnd: () => Number.POSITIVE_INFINITY,
 		} as never,
 		toolRegistry,
 		builtInToolNames: ["read", "bash"],

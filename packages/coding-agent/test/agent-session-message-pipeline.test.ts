@@ -71,6 +71,8 @@ function createModelRegistryStub(key = "key") {
 		authStorage: { usage: { ingestHeaders: vi.fn() }, oauth: { identity: vi.fn() } },
 		hasLazyRuntimeMetadata: vi.fn(() => false),
 		selectorSuppression: vi.fn(() => undefined),
+		// No cooldown runs: a run's route, prepared and committed through the commit point, holds until none ends.
+		earliestCooldownEnd: vi.fn(() => Number.POSITIVE_INFINITY),
 	};
 }
 
@@ -1897,6 +1899,8 @@ describe("AgentSession message pipeline", () => {
 				getApiKey: vi.fn(async () => "old-key"),
 				resolver,
 				selectorSuppression: () => undefined,
+				// No cooldown runs: a run's route, prepared and committed through the commit point, holds until none ends.
+				earliestCooldownEnd: () => Number.POSITIVE_INFINITY,
 			} as never,
 		});
 		sessions.push(session);

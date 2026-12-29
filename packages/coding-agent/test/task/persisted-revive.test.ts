@@ -2220,8 +2220,13 @@ describe("cold revival replays the system prompt the last request sent", () => {
 				getAvailable: () => [],
 				find: () => agent.state.model,
 				hasConfiguredAuth: () => true,
+				// No local backend: a selection (a reload's adoption of the transcript's model among them) keeps the
+				// model's metadata as it is.
+				refreshSelectedModelMetadata: async (model: unknown) => model,
 				// No route cools: the session's router and model-call guard read cooldowns from the registry.
 				selectorSuppression: () => undefined,
+				// No cooldown runs: a run's route, prepared and committed through the commit point, holds until none ends.
+				earliestCooldownEnd: () => Number.POSITIVE_INFINITY,
 			} as never,
 			toolRegistry: new Map(tools.map(tool => [tool.name, tool])),
 			extensionRunner: {
@@ -2295,6 +2300,8 @@ describe("cold revival replays the system prompt the last request sent", () => {
 				refresh: async () => {},
 				find: () => undefined,
 				selectorSuppression: () => undefined,
+				// No cooldown runs: a run's route, prepared and committed through the commit point, holds until none ends.
+				earliestCooldownEnd: () => Number.POSITIVE_INFINITY,
 			} as unknown as ModelRegistry,
 			enableLsp: false,
 			artifactsDir: cwd,
@@ -2994,6 +3001,8 @@ describe("cold revival replays the system prompt the last request sent", () => {
 				refresh: async () => {},
 				find: () => undefined,
 				selectorSuppression: () => undefined,
+				// No cooldown runs: a run's route, prepared and committed through the commit point, holds until none ends.
+				earliestCooldownEnd: () => Number.POSITIVE_INFINITY,
 			} as unknown as ModelRegistry,
 			enableLsp: false,
 			sessionFile: parentFile,

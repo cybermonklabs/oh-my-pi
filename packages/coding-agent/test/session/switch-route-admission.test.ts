@@ -663,15 +663,26 @@ it("the first prompt's route hook reads the history its fit check of the fallbac
 	});
 }, 180_000);
 
-/** The routes the agent is pointed at from here, in order. */
+/** The routes the agent is pointed at from here, in order: by a model write, or by a route commit's install. */
 function servedRoutes(live: AgentSession): { ids: string[]; restore: () => void } {
 	const setModel = live.agent.setModel.bind(live.agent);
+	const installPrepared = live.agent.installPrepared.bind(live.agent);
 	const ids: string[] = [];
 	const spy = spyOn(live.agent, "setModel").mockImplementation(model => {
 		ids.push(model.id);
 		return setModel(model);
 	});
-	return { ids, restore: () => spy.mockRestore() };
+	const installSpy = spyOn(live.agent, "installPrepared").mockImplementation(prepared => {
+		ids.push(prepared.resolved.id);
+		return installPrepared(prepared);
+	});
+	return {
+		ids,
+		restore: () => {
+			spy.mockRestore();
+			installSpy.mockRestore();
+		},
+	};
 }
 
 // If this regresses, a cooldown that lands while the prompt's check of a selection left for the next run awaits makes

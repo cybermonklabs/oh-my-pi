@@ -1214,12 +1214,22 @@ export class SessionMaintenance {
 	/** Frame budget, blob resolution, reading model and journal that rebuild a branch's context as the live session
 	 *  sends it. */
 	get #contextBuildOptions(): BuildSessionContextOptions {
+		return this.#contextBuildOptionsFor(this.#model);
+	}
+
+	/** {@link #contextBuildOptions} for `model`: the branch's context as a request to `model` would carry it. */
+	#contextBuildOptionsFor(model: Model | undefined): BuildSessionContextOptions {
 		return {
-			maxFrameDataBytes: snapcompact.frameDataBytesBudget(this.#model),
+			maxFrameDataBytes: snapcompact.frameDataBytesBudget(model),
 			resolveFrameData: data => this.#host.sessionManager.resolveFrameData(data),
-			model: this.#model,
+			model,
 			journal: this.#host.sessionManager.getJournal(),
 		};
+	}
+
+	/** The tokenizer that counts a request to `model`: the agent's own for the model serving. */
+	#tokenizerFor(model: Model | undefined): Tokenizer {
+		return !model || model === this.#model ? this.#tokenizer : this.#readerTokenizer(model);
 	}
 
 	get #goalModeState(): GoalModeState | undefined {
@@ -5520,14 +5530,17 @@ export class SessionMaintenance {
 		preparation: CompactionPreparation,
 		settings: EngineCompactionSettings,
 		pendingTokens: number,
+		routeModel?: Model,
 	): number {
-		const ctxWindow = this.#compactionWindow;
-		const shape = snapcompact.resolveShape(this.#model, cfgSnapcompactShape.get(this.#host.settings));
+		// The archive is sized for the model that reads it: a route fit's candidate, else the model serving.
+		const model = routeModel ?? this.#model;
+		const ctxWindow = this.#compactionWindowFor(routeModel);
+		const shape = snapcompact.resolveShape(model, cfgSnapcompactShape.get(this.#host.settings));
 		if (ctxWindow <= 0) {
 			return Math.min(
 				snapcompact.MAX_FRAMES_DEFAULT,
-				snapcompact.maxFramesForDataBudget(shape, snapcompact.frameDataBytesBudget(this.#model)),
-				snapcompact.providerFrameBudget(this.#model),
+				snapcompact.maxFramesForDataBudget(shape, snapcompact.frameDataBytesBudget(model)),
+				snapcompact.providerFrameBudget(model),
 			);
 		}
 		const reserve = effectiveReserveTokens(ctxWindow, settings);
@@ -5583,7 +5596,7 @@ export class SessionMaintenance {
 		const frameCost = snapcompact.plannedFrameTokens(shape);
 		if (roomBudget < frameCost) {
 			logger.warn("Snapcompact archive has no room under the compaction trigger", {
-				model: this.#model?.id,
+				model: model?.id,
 				thresholdTokens,
 				fixedTokens,
 			});
@@ -5592,8 +5605,8 @@ export class SessionMaintenance {
 		return Math.min(
 			Math.floor(frameBudget / frameCost),
 			snapcompact.MAX_FRAMES_DEFAULT,
-			snapcompact.maxFramesForDataBudget(shape, snapcompact.frameDataBytesBudget(this.#model)),
-			snapcompact.providerFrameBudget(this.#model),
+			snapcompact.maxFramesForDataBudget(shape, snapcompact.frameDataBytesBudget(model)),
+			snapcompact.providerFrameBudget(model),
 		);
 	}
 
@@ -5634,11 +5647,13 @@ export class SessionMaintenance {
 		options: snapcompact.Options<AgentMessage>,
 		settings: EngineCompactionSettings,
 		pendingTokens: number,
+		sizingModel?: Model,
 	): Promise<{ result: snapcompact.CompactionResult; framePayloadBytes: number }> {
 		let result = await snapcompact.compact(preparation, options);
 		let framePayloadBytes = this.#snapcompactFramePayloadBytes(result);
-		const ctxWindow = this.#compactionWindow;
-		const frameByteBudget = snapcompact.frameDataBytesBudget(this.#model);
+		// Sized for the model the archive is rendered for: a route fit's candidate (`sizingModel`), else the one serving.
+		const ctxWindow = this.#compactionWindowFor(sizingModel);
+		const frameByteBudget = snapcompact.frameDataBytesBudget(sizingModel ?? this.#model);
 		const targetTokens =
 			ctxWindow > 0
 				? Math.floor(SNAPCOMPACT_POST_COMPACTION_TARGET * resolveThresholdTokens(ctxWindow, settings))
@@ -5737,11 +5752,15 @@ export class SessionMaintenance {
 	 * as `tokensAfter` on the entry so the transcript divider can show the before
 	 * → after amounts.
 	 */
-	#projectCompactedContextTokens(args: CompactionProjectionArgs): number {
-		return this.#projectCompactionContextTokens(args);
+	/**
+	 * The context after a compaction with `args`, counted as a request to `model` carries it: the active model by
+	 * default, a route fit's candidate when the compaction is for it.
+	 */
+	#projectCompactedContextTokens(args: CompactionProjectionArgs, model: Model | undefined = this.#model): number {
+		return this.#projectCompactionContextTokens(args, model);
 	}
 
-	#projectCompactionContextTokens(args: CompactionProjectionArgs): number {
+	#projectCompactionContextTokens(args: CompactionProjectionArgs, model: Model | undefined = this.#model): number {
 		const nonMessageTokens = computeNonMessageTokens(
 			this.#host.nonMessageTokenSource(),
 			this.#tokenizer,
@@ -5751,7 +5770,7 @@ export class SessionMaintenance {
 		const leaf = branch.at(-1);
 		const archive = snapcompact.getPreservedArchive(args.preserveData);
 		const blocks = archive
-			? snapcompact.historyBlocks(archive, { maxFrameDataBytes: snapcompact.frameDataBytesBudget(this.#model) })
+			? snapcompact.historyBlocks(archive, { maxFrameDataBytes: snapcompact.frameDataBytesBudget(model) })
 			: undefined;
 		if (!leaf) {
 			const summaryMessage = createCompactionSummaryMessage(
@@ -5764,7 +5783,7 @@ export class SessionMaintenance {
 					blocks,
 				},
 			);
-			return nonMessageTokens + this.#countProjectedMessages([summaryMessage]);
+			return nonMessageTokens + this.#countProjectedMessages([summaryMessage], undefined, model);
 		}
 		const pending: CompactionEntry = {
 			type: "compaction",
@@ -5781,8 +5800,8 @@ export class SessionMaintenance {
 			providerReplayThroughEntryId: args.providerReplayThroughEntryId,
 		};
 		const projected = [...branch, pending];
-		const rebuilt = buildSessionContext(projected, undefined, undefined, this.#contextBuildOptions);
-		return nonMessageTokens + this.#countProjectedMessages(rebuilt.messages, projected);
+		const rebuilt = buildSessionContext(projected, undefined, undefined, this.#contextBuildOptionsFor(model));
+		return nonMessageTokens + this.#countProjectedMessages(rebuilt.messages, projected, model);
 	}
 
 	/**
@@ -5795,15 +5814,17 @@ export class SessionMaintenance {
 	#countProjectedMessages(
 		rebuilt: AgentMessage[],
 		entries: readonly SessionEntry[] = this.#host.sessionManager.getBranchFromCut(),
+		model: Model | undefined = this.#model,
 	): number {
-		const messages = this.#messagesAsRead(rebuilt, entries);
+		const messages = this.#messagesAsRead(rebuilt, entries, model);
+		const tokenizer = this.#tokenizerFor(model);
 		const options = { excludeEncryptedReasoning: true } as const;
 		const archives: AgentMessage[] = [];
 		const rest: AgentMessage[] = [];
 		let nativeHistoryTokens = 0;
 		for (const message of messages) {
 			if (message.role === "compactionSummary" && message.providerPayload?.type === "openaiResponsesHistory") {
-				nativeHistoryTokens += countResponsesHistoryTokens(message.providerPayload.items, this.#tokenizer);
+				nativeHistoryTokens += countResponsesHistoryTokens(message.providerPayload.items, tokenizer);
 				continue;
 			}
 			const hasFrames =
@@ -5812,8 +5833,8 @@ export class SessionMaintenance {
 		}
 		return (
 			nativeHistoryTokens +
-			this.#tokenizer.countMessages(archives, options) +
-			this.#tokenizer.countMessages(convertToLlm(rest), options)
+			tokenizer.countMessages(archives, options) +
+			tokenizer.countMessages(convertToLlm(rest), options)
 		);
 	}
 
@@ -5823,6 +5844,7 @@ export class SessionMaintenance {
 	 */
 	#projectCurrentBranchContextTokens(
 		branch: readonly SessionEntry[] = this.#host.sessionManager.getBranchFromCut(),
+		model: Model | undefined = this.#model,
 	): number {
 		const nonMessageTokens = computeNonMessageTokens(
 			this.#host.nonMessageTokenSource(),
@@ -5830,8 +5852,8 @@ export class SessionMaintenance {
 			this.#host.settings.revision,
 		);
 		if (branch.length === 0) return nonMessageTokens;
-		const current = buildSessionContext(branch, undefined, undefined, this.#contextBuildOptions);
-		return nonMessageTokens + this.#countProjectedMessages(current.messages);
+		const current = buildSessionContext(branch, undefined, undefined, this.#contextBuildOptionsFor(model));
+		return nonMessageTokens + this.#countProjectedMessages(current.messages, undefined, model);
 	}
 
 	async #projectVisibleContextTokens(includeUnpersisted = false): Promise<number> {
@@ -5858,6 +5880,7 @@ export class SessionMaintenance {
 		effectiveTokensBefore: number,
 		method?: CompactionMethod,
 		visibleOnly = false,
+		model: Model | undefined = this.#model,
 	): boolean {
 		const nonMessageTokens = computeNonMessageTokens(
 			this.#host.nonMessageTokenSource(),
@@ -5873,17 +5896,19 @@ export class SessionMaintenance {
 						undefined,
 						undefined,
 						visibleOnly
-							? { ...this.#contextBuildOptions, allowOpenAiNativeCompactionReplay: false }
-							: this.#contextBuildOptions,
+							? { ...this.#contextBuildOptionsFor(model), allowOpenAiNativeCompactionReplay: false }
+							: this.#contextBuildOptionsFor(model),
 					)
 				: undefined;
 		const keptTokens = keptContext
-			? this.#countProjectedMessages(keptContext.messages)
-			: this.#countProjectedMessages(preparation.recentMessages);
+			? this.#countProjectedMessages(keptContext.messages, undefined, model)
+			: this.#countProjectedMessages(preparation.recentMessages, undefined, model);
 		const replacedBranchTokens = Math.max(0, branchBefore - nonMessageTokens - keptTokens);
-		const emptyWrapperTokens = this.#countProjectedMessages([
-			createCompactionSummaryMessage("", 0, new Date(0).toISOString(), { method }),
-		]);
+		const emptyWrapperTokens = this.#countProjectedMessages(
+			[createCompactionSummaryMessage("", 0, new Date(0).toISOString(), { method })],
+			undefined,
+			model,
+		);
 		const hasRealReplacedHistory =
 			replacedBranchTokens > emptyWrapperTokens || preparation.previousSummary !== undefined;
 		const maxBaseline = Math.max(effectiveTokensBefore, branchBefore);
@@ -6214,49 +6239,6 @@ export class SessionMaintenance {
 		if (compaction === compactionBefore && result.historyRewritten !== true) return { kind: "overflow" };
 		this.#host.rebuildServingContext?.();
 		return { kind: "compacted" };
-	}
-
-	/**
-	 * The pre-commit-point entry of {@link fitRoute}, for the one caller that installs the route
-	 * before it fits the context (`AgentSession.#installRoute`); the route commit removes it.
-	 * `model` is the active model already, so the fit and the compaction read the live context and
-	 * the live surface: each method and summary model is chosen for the model that reads the result,
-	 * and the history behind an unreadable compaction is what gets compacted — for example a Claude
-	 * route after OpenAI's remote compaction, which Claude cannot read. The configured methods run
-	 * in their order, with Auto-Compact off too, each handing on to the next when its result still
-	 * does not fit. True when the context fits `model`.
-	 */
-	async fitContextToRoute(model: Model, signal?: AbortSignal, walkAwaits?: ManualPass): Promise<boolean> {
-		// A run that fits while a record is held (one the terminal's release started, or a run beside a handoff) waits
-		// for the record's settle first (for a release, bounded by its walk), then reads the history the record left.
-		// A compaction's record before its release is not waited for, after any wait either: it stops this run and
-		// awaits its end. Neither is a run whose own signal aborted: it goes no further (the fit is moot).
-		const wait = await this.#waitForRecordsBeforeTurnMaintenance(signal, walkAwaits);
-		if (wait !== "clear") return true;
-		if (this.contextFitsModel(model)) return true;
-		const methods = resolveCompactionMethodOrder(this.#compactionSettings.methodOrder);
-		let methodIndex = 0;
-		while (methodIndex < methods.length) {
-			const compactionBefore = getLatestCompactionEntry(this.#host.sessionManager.getBranch());
-			// The run goes on by itself: no continuation of the compaction's own.
-			const result = await this.runAutoCompaction("overflow", false, {
-				suppressContinuation: true,
-				phase: "mid_turn",
-				detachPostCommit: true,
-				methodIndex,
-				routeFit: true,
-				turnSignal: signal,
-				walkAwaits,
-			});
-			if (this.contextFitsModel(model)) return true;
-			const compaction = getLatestCompactionEntry(this.#host.sessionManager.getBranch());
-			const committed = compaction !== compactionBefore;
-			// Nothing from `methodIndex` on changed the history, so a later call finds the same.
-			if (!committed && result.historyRewritten !== true) return false;
-			const used = committed && compaction?.method ? methods.indexOf(compaction.method) : -1;
-			methodIndex = Math.max(methodIndex, used) + 1;
-		}
-		return false;
 	}
 
 	/**
@@ -7379,7 +7361,7 @@ export class SessionMaintenance {
 			excludeMediaMethods?: boolean;
 			/**
 			 * This call makes the context fit the route a run is about to serve on
-			 * ({@link fitRoute}, {@link fitContextToRoute}). It bypasses the Auto-Compact toggle, as an
+			 * ({@link fitRoute}). It bypasses the Auto-Compact toggle, as an
 			 * explicit `new_context` request does: with the toggle off the run would otherwise send a
 			 * context its route cannot take.
 			 */
@@ -7667,7 +7649,10 @@ export class SessionMaintenance {
 			const pathEntries = this.#host.sessionManager.getBranch();
 
 			let pathEntriesForCompaction = pathEntries;
-			let preparation = prepareCompaction(pathEntriesForCompaction, effectiveSettings, this.#model, this.#tokenizer);
+			// The compaction is sized for the route it is for: the candidate a route fit compacts for (`routeModel`),
+			// else the model serving. Its window decides how much of the tail the preparation keeps.
+			const sizingModel = options.routeModel ?? this.#model;
+			let preparation = prepareCompaction(pathEntriesForCompaction, effectiveSettings, sizingModel, this.#tokenizer);
 			if (!preparation) {
 				// prepareCompaction found nothing to summarize because the kept region
 				// is a single oversized recent turn — findCutPoint never cuts inside a
@@ -7720,7 +7705,7 @@ export class SessionMaintenance {
 								preparation = prepareCompaction(
 									pathEntriesForCompaction,
 									effectiveSettings,
-									this.#model,
+									sizingModel,
 									this.#tokenizer,
 								);
 								return preparation !== undefined;
@@ -7914,7 +7899,7 @@ export class SessionMaintenance {
 			let snapcompactResult: snapcompact.CompactionResult | undefined;
 			let snapcompactBlocker: string | undefined;
 			if (action === "snapcompact" && compactionPrep.kind !== "fromHook") {
-				const snapcompactIncludeThinking = snapcompact.readerIncludesThinking(this.#model);
+				const snapcompactIncludeThinking = snapcompact.readerIncludesThinking(sizingModel);
 				const text = snapcompact.serializeConversation(
 					convertToLlm(preparation.messagesToSummarize.concat(preparation.turnPrefixMessages)),
 					{ includeThinking: snapcompactIncludeThinking },
@@ -7925,7 +7910,7 @@ export class SessionMaintenance {
 					preparation.previousSummary,
 				);
 				const shapeSetting = cfgSnapcompactShape.get(this.#host.settings);
-				const shape = snapcompact.resolveShapeForText(probeText, this.#model, shapeSetting);
+				const shape = snapcompact.resolveShapeForText(probeText, sizingModel, shapeSetting);
 				const renderScan = snapcompact.scanRenderability(probeText, { shape });
 				if (!renderScan.isSafe) {
 					const percent = (renderScan.unrenderableRatio * 100).toFixed(1);
@@ -7936,7 +7921,12 @@ export class SessionMaintenance {
 					snapcompactBlocker = `snapcompact disabled: unsupported characters for selected snapcompact font (${percent}%); trying the next preferred compaction method.`;
 				} else {
 					const pendingTokens = options.pendingContextTokens ?? 0;
-					const maxFrames = this.#computeSnapcompactMaxFrames(preparation, effectiveSettings, pendingTokens);
+					const maxFrames = this.#computeSnapcompactMaxFrames(
+						preparation,
+						effectiveSettings,
+						pendingTokens,
+						sizingModel,
+					);
 					if (maxFrames < 1) {
 						logger.warn("Snapcompact skipped: kept history alone exceeds the context budget", {
 							model: this.#model?.id,
@@ -7948,17 +7938,18 @@ export class SessionMaintenance {
 							preparation,
 							{
 								convertToLlm,
-								model: this.#model,
+								model: sizingModel,
 								...(shapeSetting === "auto" ? {} : { shape }),
 								maxFrames,
 								includeThinking: snapcompactIncludeThinking,
 							},
 							effectiveSettings,
 							pendingTokens,
+							sizingModel,
 						);
 						snapcompactResult = rendered.result;
 						const framePayloadBytes = rendered.framePayloadBytes;
-						const frameByteBudget = snapcompact.frameDataBytesBudget(this.#model);
+						const frameByteBudget = snapcompact.frameDataBytesBudget(sizingModel);
 						if (framePayloadBytes > frameByteBudget) {
 							logger.warn("Snapcompact exceeded the per-request frame payload budget", {
 								model: this.#model?.id,
@@ -8017,12 +8008,13 @@ export class SessionMaintenance {
 									pathEntriesForCompaction,
 									visibleOnly
 										? await this.#projectVisibleContextTokens()
-										: this.#projectCurrentBranchContextTokens(pathEntriesForCompaction),
+										: this.#projectCurrentBranchContextTokens(pathEntriesForCompaction, policyModel),
 									snapcompactResult.firstKeptEntryId,
 									projectedForReduction,
 									preparedReductionBaseline,
 									"snapcompact",
 									visibleOnly,
+									policyModel,
 								)
 							) {
 								logger.warn("Snapcompact projection would not reduce context", {
@@ -8129,8 +8121,11 @@ export class SessionMaintenance {
 				details = snapcompactResult.details;
 				preserveData = { ...compactionPrep.preserveData, ...snapcompactResult.preserveData };
 			} else {
-				const liveModel = this.#model;
-				const candidates = this.#getCompactionModelCandidates(
+				// The summary is asked of the route the compaction is for, first: a route fit's candidate, whose own
+				// compaction this is, else the model serving.
+				const liveModel = policyModel;
+				const candidates = this.resolveCompactionModelCandidates(
+					policyModel,
 					availableModels,
 					method === "remote" && !effectiveSettings.remoteEndpoint && liveModel
 						? candidate => canUseLiveProviderNativeCompaction(candidate, liveModel, effectiveSettings)
@@ -8412,21 +8407,26 @@ export class SessionMaintenance {
 				options.triggerContextTokens !== undefined
 					? Math.max(0, options.triggerContextTokens - (options.pendingContextTokens ?? 0))
 					: undefined;
+			// Counted as a request to the route the compaction is for: a route fit's candidate reads another history than
+			// the model still serving (its own compactions, the history behind one it cannot read).
 			const branchTokensBefore = visibleOnly
 				? await this.#projectVisibleContextTokens()
-				: this.#projectCurrentBranchContextTokens(pathEntriesForCompaction);
+				: this.#projectCurrentBranchContextTokens(pathEntriesForCompaction, policyModel);
 			const effectiveTokensBefore = Math.max(tokensBefore, liveTriggerTokensBefore ?? 0);
 			const candidateTokensBefore = Math.max(effectiveTokensBefore, branchTokensBefore);
-			const projectedAfter = this.#projectCompactedContextTokens({
-				summary,
-				shortSummary,
-				firstKeptEntryId,
-				tokensBefore: candidateTokensBefore,
-				details,
-				preserveData,
-				method: fromExtension ? undefined : method,
-				providerReplayThroughEntryId,
-			});
+			const projectedAfter = this.#projectCompactedContextTokens(
+				{
+					summary,
+					shortSummary,
+					firstKeptEntryId,
+					tokensBefore: candidateTokensBefore,
+					details,
+					preserveData,
+					method: fromExtension ? undefined : method,
+					providerReplayThroughEntryId,
+				},
+				policyModel,
+			);
 			if (
 				compactionPrep.kind !== "fromHook" &&
 				!this.#compactionReducesContext(
@@ -8438,6 +8438,7 @@ export class SessionMaintenance {
 					effectiveTokensBefore > 0 ? effectiveTokensBefore : branchTokensBefore,
 					method,
 					visibleOnly,
+					policyModel,
 				)
 			) {
 				logger.warn("Compaction projection would not reduce context", {

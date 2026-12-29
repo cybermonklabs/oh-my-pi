@@ -1,6 +1,8 @@
-// The census's session: two route-hook calls, two added gates, one of them the return to the requested model.
+// The census's session: its own route hook, the plain hook's clear at dispose, and two added gates, one of them the
+// return to the requested model.
 interface Agent {
-	setRouteHook(hook: (() => void) | undefined, onRouteChange?: () => void): void;
+	setRouteHook(hook: (() => void) | undefined): void;
+	setSessionRouteHook(hook: { prepare(): unknown; commit(): unknown } | undefined): void;
 	addBeforeModelCall(gate: (context: unknown, signal: unknown, call: unknown) => unknown): () => void;
 	addBeforeModelCallHook(hook: () => void): () => void;
 }
@@ -12,10 +14,7 @@ export class AgentSession {
 		this.agent.addBeforeModelCallHook(() => undefined);
 		this.agent.addBeforeModelCall(() => undefined);
 		this.agent.addBeforeModelCall((_context, signal, call) => this.#returnToRequestedModel(call, signal));
-		this.agent.setRouteHook(
-			() => undefined,
-			() => undefined,
-		);
+		this.agent.setSessionRouteHook({ prepare: () => undefined, commit: () => undefined });
 		this.agent.setRouteHook(undefined);
 	}
 

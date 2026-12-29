@@ -1542,6 +1542,16 @@ describe("async speculative compaction", () => {
 			return done;
 		}
 
+		/**
+		 * A route fit of `model` on a request with no messages of its own, true when it fits: what these rows read is
+		 * when the fit's wait for a held record ends, which the fit runs before it measures anything.
+		 */
+		function fitRouteNow(signal: AbortSignal, walkAwaits?: ManualPass): Promise<boolean> {
+			return maintenance
+				.fitRoute({ candidate: model, context: { messages: [] }, view: { model } }, signal, walkAwaits)
+				.then(answer => answer.kind !== "overflow");
+		}
+
 		function summarize() {
 			return vi.spyOn(compactionModule, "compact").mockImplementation(async preparation => ({
 				summary: "manual summary",
@@ -1717,7 +1727,7 @@ describe("async speculative compaction", () => {
 			const first = maintenance.beginManualPass("compact", "terminal");
 			await maintenance.compact(undefined, { pass: first });
 			const turn = new AbortController();
-			fit = maintenance.fitContextToRoute(model, turn.signal);
+			fit = fitRouteNow(turn.signal);
 			const waitedForFirst = !(await settlesWhileHeld(fit));
 			let successor: ManualPass | undefined;
 			await first.release(async context => {
@@ -1750,7 +1760,7 @@ describe("async speculative compaction", () => {
 			const handoff = maintenance.handoff();
 			await generating.promise;
 			const turn = new AbortController();
-			const fit = maintenance.fitContextToRoute(model, turn.signal);
+			const fit = fitRouteNow(turn.signal);
 			const waitedForHandoff = !(await settlesWhileHeld(fit));
 			turn.abort();
 			const endedOnAbort = await settlesWhileHeld(fit);
@@ -1766,9 +1776,9 @@ describe("async speculative compaction", () => {
 			const pass = maintenance.beginManualPass("compact", "terminal");
 			await maintenance.compact(undefined, { pass });
 			const turn = new AbortController();
-			const awaited = maintenance.fitContextToRoute(model, turn.signal, pass);
+			const awaited = fitRouteNow(turn.signal, pass);
 			const ownTurnWent = await settlesWhileHeld(awaited);
-			const other = maintenance.fitContextToRoute(model, turn.signal);
+			const other = fitRouteNow(turn.signal);
 			const otherWaited = !(await settlesWhileHeld(other));
 			await pass.release(async () => {});
 			await other;

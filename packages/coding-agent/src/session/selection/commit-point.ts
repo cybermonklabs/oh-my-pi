@@ -16,6 +16,7 @@ import type { RouteCandidate } from "../model-router";
 import type { SessionManager, SessionManagerStateSnapshot } from "../session-manager";
 import {
 	type CommitTarget,
+	commitRoute,
 	commitSelection,
 	type HeldForCommit,
 	type PassCause,
@@ -31,6 +32,13 @@ import {
 	prepareSelectionNow,
 	readSnapshotRouteContext,
 } from "./prepare";
+import {
+	type PreparedRoute,
+	prepareRoute,
+	prepareServedRoute,
+	type RouteHost,
+	type RoutePrepareInputs,
+} from "./route-prepare";
 import { PublishedSelectionCell } from "./snapshot";
 import { mintTicket, ticketMatches } from "./ticket";
 import type {
@@ -90,6 +98,12 @@ export interface CommitPointHost {
 	 * chosen model is no fallback; a run in flight, `streaming`, keeps the route its hook chose).
 	 */
 	requestedModelChanged?(streaming: boolean): void;
+	/**
+	 * The revision of the view's inputs as it stands now (`SessionTools.viewInputsRevision`): a route commit compares it
+	 * with the revision its request surface was prepared at. A host without a view answers none, and a prepared
+	 * surface's revision then counts as moved.
+	 */
+	viewInputsRevision?(): number;
 }
 
 /**
@@ -182,6 +196,7 @@ export interface OwedSwitchRecords {
  * route waits for. A report settles exactly once, by the first of its settlements; a later one is ignored.
  */
 export class RouteReports {
+	readonly #onSettle: ((generation: number, report: RouteReport) => void) | undefined;
 	readonly #entries = new Map<
 		number,
 		{
@@ -190,6 +205,11 @@ export class RouteReports {
 			settled?: RouteReport;
 		}
 	>();
+
+	/** @param onSettle Hears each settlement once, as it settles (the session's `route_report` event). */
+	constructor(onSettle?: (generation: number, report: RouteReport) => void) {
+		this.#onSettle = onSettle;
+	}
 
 	#entry(generation: number) {
 		let entry = this.#entries.get(generation);
@@ -219,6 +239,7 @@ export class RouteReports {
 		entry.resolve(report);
 		// A settled report of an older generation is not asked for again: a newer selection answers it.
 		for (const [older, kept] of this.#entries) if (older < generation && kept.settled) this.#entries.delete(older);
+		this.#onSettle?.(generation, report);
 		return true;
 	}
 
@@ -307,10 +328,16 @@ interface KeptEffort {
 	readonly effortState: ThinkingSnapshot;
 }
 
+/**
+ * How many times a route is prepared for one commit before the attempt fails: each `retry` is a value its preparation
+ * read that moved before the commit, which an await of the preparation let land.
+ */
+const MAX_ROUTE_PASSES = 8;
+
 export class SessionCommitPoint {
 	readonly #host: CommitPointHost;
 	readonly #writers: SelectionWriters;
-	readonly #reports = new RouteReports();
+	readonly #reports: RouteReports;
 	readonly #published: PublishedSelectionCell;
 	readonly #conversation: ConversationEdits;
 	#selectionGeneration = 0;
@@ -322,6 +349,13 @@ export class SessionCommitPoint {
 	constructor(host: CommitPointHost, writers: SelectionWriters) {
 		this.#host = host;
 		this.#writers = writers;
+		this.#reports = new RouteReports((generation, report) => {
+			try {
+				host.emit({ type: "route_report", generation, report });
+			} catch (error) {
+				logger.warn("A route report's event failed", { generation, error: String(error) });
+			}
+		});
 		this.#conversation = new ConversationEdits(host.agent, () => {
 			this.#conversationGeneration++;
 		});
@@ -352,16 +386,6 @@ export class SessionCommitPoint {
 	/** The transition hold that is open, from its checkpoint until its transition releases it. */
 	get hold(): TransitionHold | undefined {
 		return this.#hold;
-	}
-
-	/**
-	 * A selection the session announced outside {@link select} (its route publishes between runs, until phase P6c
-	 * moves them here) while a hold is held: the published selection moves to the one the session holds now, as a
-	 * selection commit moves it, so the announcement's readers read the selection it announces. Nothing while no hold
-	 * is held.
-	 */
-	publishSessionSelection(): void {
-		if (this.#heldHold()) this.#published.set(this.#liveSelection());
 	}
 
 	/**
@@ -621,8 +645,11 @@ export class SessionCommitPoint {
 		};
 	}
 
-	/** The values `prepared`'s key holds, read now. */
-	#currentDependencies(prepared: PreparedSelection): SelectionDependencies {
+	/**
+	 * The values `prepared`'s key holds, read now. The view inputs' revision is the view's own, read live: a surface
+	 * prepared before a tool-registry mutation, a settings change or a prompt-input change is prepared again.
+	 */
+	#currentDependencies(prepared: { readonly dependencies: SelectionDependencies }): SelectionDependencies {
 		const host = this.#host;
 		const hold = this.#heldHold();
 		return captureDependencies({
@@ -639,7 +666,8 @@ export class SessionCommitPoint {
 			validUntilMs: prepared.dependencies.validUntilMs,
 			streaming: host.agent.state.isStreaming,
 			pendingModelReturn: host.pendingModelReturn(),
-			viewInputsRevision: prepared.dependencies.viewInputsRevision,
+			viewInputsRevision:
+				prepared.dependencies.viewInputsRevision === undefined ? undefined : host.viewInputsRevision?.(),
 		});
 	}
 
@@ -713,14 +741,77 @@ export class SessionCommitPoint {
 		return this.#reports.report(generation);
 	}
 
-	/** The hook a session registers with `agent.setSessionRouteHook`; its route path is wired in phase P6c. */
-	sessionRouteHook(): AgentSessionRouteHook {
+	/**
+	 * The hook a session registers with `agent.setSessionRouteHook` (design section 3b): each run's route is prepared
+	 * ({@link prepareRoute}: the router's choice, the candidate's context and request surface, their fit) and committed
+	 * here ({@link commitRoute}), through the same commit point as every selection. `route` is the session's own part
+	 * of that path. A commit that keeps answering `retry` (what the route was prepared from keeps moving) fails the
+	 * run after {@link MAX_ROUTE_PASSES} preparations, its report `failed`.
+	 */
+	sessionRouteHook(route: RouteHost): AgentSessionRouteHook {
+		let passes = 0;
 		return {
-			prepare: async () => {
-				throw new Error("The session route hook is not wired yet (INFRA-3570 phase P6c)");
+			prepare: request => {
+				if (this.#disposed) throw new Error("This session's commit point was disposed");
+				return prepareRoute(this.#routeInputs(route, "run"), request);
 			},
-			commit: () => {
-				throw new Error("The session route hook is not wired yet (INFRA-3570 phase P6c)");
+			commit: prepared => {
+				const token = prepared.token as PreparedRoute;
+				const answer = commitRoute(this.#commitTarget(), token, route);
+				if (!("kind" in answer) || answer.kind !== "retry") {
+					passes = 0;
+					return answer;
+				}
+				if (++passes < MAX_ROUTE_PASSES) return answer;
+				passes = 0;
+				const error = new Error("What the run's route was prepared from kept changing before its commit");
+				this.#reports.settle(token.generation, { kind: "failed", cause: error });
+				throw error;
+			},
+		};
+	}
+
+	/**
+	 * The idle preflight between runs (design section 1, "Outcome"): the route the next run will most likely take for
+	 * the requested model, prepared ({@link prepareServedRoute}: no router wait, no fit) and committed as a run's route
+	 * is ({@link commitRoute}), so its install settles the selection's route report. Undefined, with nothing written,
+	 * while a run is in flight, a model-return handoff waits for the run that returns, or the session requests no
+	 * model. Otherwise whether the route changed. A preparation that throws settles the report `failed` with the cause
+	 * and throws on, as a run's does.
+	 */
+	async serveRequested(route: RouteHost): Promise<{ readonly changed: boolean } | undefined> {
+		for (let pass = 0; pass < MAX_ROUTE_PASSES; pass++) {
+			if (this.#disposed) return undefined;
+			const generation = this.#selectionGeneration;
+			let prepared: PreparedRoute | undefined;
+			try {
+				prepared = await prepareServedRoute(this.#routeInputs(route, "idle"));
+			} catch (error) {
+				// As a run's preparation that throws: the selection's report settles `failed` with the cause.
+				this.#reports.settle(generation, { kind: "failed", cause: error });
+				throw error;
+			}
+			if (!prepared || this.#disposed) return undefined;
+			const answer = commitRoute(this.#commitTarget(), prepared, route);
+			if ("kind" in answer && answer.kind === "retry") continue;
+			return { changed: "kind" in answer && answer.kind === "installed" };
+		}
+		throw new Error("What the requested model's route was prepared from kept changing before its commit");
+	}
+
+	#routeInputs(route: RouteHost, source: "run" | "idle"): RoutePrepareInputs {
+		return {
+			host: this.#host,
+			route,
+			source,
+			basis: () => ({
+				selectionGeneration: this.#selectionGeneration,
+				explicitGeneration: this.#explicitGeneration,
+				conversationGeneration: this.#conversationGeneration,
+				holdIdentity: this.#heldHold()?.identity,
+			}),
+			report: (generation, report) => {
+				this.#reports.settle(generation, report);
 			},
 		};
 	}
@@ -870,7 +961,9 @@ class Hold implements TransitionHold, HeldForCommit {
 			const choice = prepared.intent.effort;
 			if (choice?.kind === "snapshot") writers.effortState.restore(choice.snapshot);
 			else writers.effortState.choose(effort.configured, effort.disableReasoning ? "off" : effort.level);
-			writers.setRouteEffort(effort.level, effort.disableReasoning);
+			// The route installed runs at its chain entry's own level when it names one (a fallback's `:high`).
+			const routeEffort = (installs && prepared.routeEffort) || effort;
+			writers.setRouteEffort(routeEffort.level, routeEffort.disableReasoning);
 		}
 		const context = prepared.contexts.staged;
 		if (installs && context) {

@@ -37,26 +37,6 @@ export class ViewSync {
 		this.#running = this.#run(generation);
 	}
 
-	/**
-	 * Adapter for a model switch that still runs outside the commit point (the legacy temporary-model selection and
-	 * the prewalk withdrawal): its whole switch is the view's running work, so a main request waits for it as it
-	 * waits for a generation's rebuild. A failure leaves the view as it was, as the switch's own caller reports it;
-	 * only a generation's rebuild marks the view stale. Phases P4b and P6c remove it with their last caller.
-	 */
-	async track<T>(modelSwitch: () => Promise<T>): Promise<T> {
-		const switching = modelSwitch();
-		const settled = switching.then(
-			() => undefined,
-			() => undefined,
-		);
-		this.#running = settled;
-		try {
-			return await switching;
-		} finally {
-			if (this.#running === settled) this.#running = undefined;
-		}
-	}
-
 	async #run(generation: number): Promise<void> {
 		const isCurrent = (): boolean => this.#generation === generation;
 		try {

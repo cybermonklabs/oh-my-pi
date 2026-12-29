@@ -26,6 +26,7 @@ import {
 	modelContextReducer,
 } from "../session-context";
 import { branchPath } from "../session-entries";
+import type { RouteCandidate } from "../model-router";
 import type { SessionManager, SessionManagerStateSnapshot } from "../session-manager";
 import type { CommitPointHost } from "./commit-point";
 import { captureDependencies } from "./dependencies";
@@ -98,6 +99,22 @@ export function readSnapshotRouteContext(
 }
 
 /**
+ * How long a choice for `requested` holds: the earliest standing cooldown expiry among the candidates that choice
+ * reads, with each candidate's own spelling and the route it serves on, `Infinity` when none of them is cooling. A
+ * choice is committed before it, and prepares again after it ({@link SelectionDependencies.validUntilMs}).
+ */
+export function routeValidUntil(host: CommitPointHost, requested: Model | undefined): number {
+	const candidates = requested ? host.routeCandidates(requested) : [];
+	return host.modelRegistry.earliestCooldownEnd(
+		candidates.flatMap(({ model, spelling, serving }) => [
+			formatModelStringWithRouting(model),
+			...(spelling !== undefined ? [spelling] : []),
+			...(serving !== undefined ? [formatModelStringWithRouting(serving)] : []),
+		]),
+	);
+}
+
+/**
  * The effort `level` runs at on `route`: `auto` at its provisional level, a concrete level fitted to the route; both
  * under the session's effort `ceiling` (a task spawn's `task.maxEffort`), when it has one.
  */
@@ -119,6 +136,22 @@ export function effortFor(
 		disableReasoning: shouldDisableReasoning(resolved),
 		configured: resolved,
 	};
+}
+
+/**
+ * The effort a route candidate's own chain entry names (`provider/id:high`; an `:auto` entry starts at the level auto
+ * thinking starts that model on), held to the session's effort `ceiling` and fitted to the candidate's model; undefined
+ * when its entry names none, and the route runs at the session's effort.
+ */
+export function candidateRouteEffort(
+	candidate: RouteCandidate,
+	ceiling: Effort | undefined,
+): PreparedSelection["routeEffort"] {
+	const { model } = candidate;
+	const named = candidate.autoThinking ? resolveProvisionalAutoLevel(model) : candidate.thinkingLevel;
+	if (named === undefined) return undefined;
+	const level = resolveThinkingLevelForModel(model, clampThinkingLevelToCeiling(model, named, ceiling));
+	return { level: toReasoningEffort(level), disableReasoning: shouldDisableReasoning(level) };
 }
 
 function prepareEffort(
@@ -189,7 +222,7 @@ export async function prepareSelection(inputs: PrepareInputs, intent: SelectionI
 	const { host } = inputs;
 	refuseDefaultEffort(intent);
 	let requested: Model | undefined;
-	let candidate: Model | undefined;
+	let candidate: RouteCandidate | undefined;
 	if (intent.model) {
 		if (!host.modelRegistry.hasConfiguredAuth(intent.model)) {
 			throw new Error(`No API key for ${intent.model.provider}/${intent.model.id}`);
@@ -203,9 +236,9 @@ export async function prepareSelection(inputs: PrepareInputs, intent: SelectionI
 		const read: Model[] = [target];
 		await host.loadHistoryFor(read);
 		for (;;) {
-			candidate = (await host.sessionManager.withHistory(() => host.likelyRoute(target)))?.model ?? target;
-			if (read.includes(candidate)) break;
-			read.push(candidate);
+			candidate = (await host.sessionManager.withHistory(() => host.likelyRoute(target))) ?? { model: target };
+			if (read.includes(candidate.model)) break;
+			read.push(candidate.model);
 			await host.loadHistoryFor(read);
 		}
 	}
@@ -237,7 +270,7 @@ export function prepareRestoreNow(inputs: PrepareInputs, intent: SelectionIntent
 	if (!host.sessionManager.isHistoryLoaded()) return "needs-read";
 	refuseDefaultEffort(intent);
 	if (!host.modelRegistry.hasConfiguredAuth(model)) throw new Error(`No API key for ${model.provider}/${model.id}`);
-	return finishPreparation(inputs, intent, model, host.likelyRoute(model)?.model ?? model);
+	return finishPreparation(inputs, intent, model, host.likelyRoute(model) ?? { model });
 }
 
 function refuseDefaultEffort(intent: SelectionIntent): void {
@@ -254,7 +287,7 @@ function finishPreparation(
 	inputs: PrepareInputs,
 	intent: SelectionIntent,
 	requested: Model | undefined,
-	candidate: Model | undefined,
+	likely: RouteCandidate | undefined,
 ): PreparedSelection {
 	const { host, hold } = inputs;
 	const streaming = host.agent.state.isStreaming;
@@ -262,15 +295,8 @@ function finishPreparation(
 	const deferred = requested && (streaming ? "streaming" : pendingModelReturn ? "model-return" : undefined);
 	const registryRevision = host.modelRegistry.routeInputsRevision;
 	const resolverRevision = host.agent.modelResolverRevision;
-	const route = candidate && host.agent.prepareModel(candidate);
-	const candidates = requested ? host.routeCandidates(requested) : [];
-	const validUntilMs = host.modelRegistry.earliestCooldownEnd(
-		candidates.flatMap(({ model, spelling, serving }) => [
-			formatModelStringWithRouting(model),
-			...(spelling !== undefined ? [spelling] : []),
-			...(serving !== undefined ? [formatModelStringWithRouting(serving)] : []),
-		]),
-	);
+	const route = likely && host.agent.prepareModel(likely.model);
+	const validUntilMs = routeValidUntil(host, requested);
 	const contexts: PreparedSelection["contexts"] =
 		route && !deferred
 			? hold
@@ -291,6 +317,7 @@ function finishPreparation(
 	const effortModel =
 		route?.resolved ?? (requested ? host.agent.state.model : inputs.requestedNow()) ?? host.agent.state.model;
 	const effort = prepareEffort(intent.effort, effortModel, host.effortCeiling?.(), now);
+	const routeEffort = likely && candidateRouteEffort(likely, host.effortCeiling?.());
 	return {
 		intent,
 		dependencies: captureDependencies({
@@ -315,6 +342,7 @@ function finishPreparation(
 			...(intent.defaultEffort !== undefined ? { defaultEffort: intent.defaultEffort } : {}),
 		},
 		releasesHandoff: intent.selection !== "automatic",
+		...(routeEffort ? { routeEffort } : {}),
 		...(deferred ? { deferred } : {}),
 	};
 }

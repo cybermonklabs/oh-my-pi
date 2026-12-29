@@ -166,4 +166,76 @@ describe("inline tool descriptors across model switches", () => {
 		expect(fallbackModelId).toBe(glm.id);
 		expect(fallbackDescription).not.toBe("");
 	});
+
+	// A run's route prepares the fallback's request surface before its commit installs the fallback (design section
+	// 3b, step 2), so the render reads the model it describes, not the one the requests left: the prompt a hop onto
+	// Gemini sends inlines the tool descriptors, at Gemini's own edit mode, as a session on Gemini does.
+	it("sends Gemini the prompt Gemini's own session renders after a retry fallback onto it", async () => {
+		// The row above cools Gemini in the shared registry; a run to it would wait that cooldown out.
+		modelRegistry.clearSuppressedSelectors();
+		const open = async (model: typeof gemini) => {
+			const settings = Settings.isolated({
+				inlineToolDescriptors: "auto",
+				includeModelInPrompt: false,
+				"compaction.enabled": false,
+				"retry.baseDelayMs": 5,
+				"retry.fallbackChains": { default: [`${gemini.provider}/${gemini.id}`] },
+				"edit.modelVariants": { [gemini.id]: "apply_patch", [glm.id]: "replace" },
+			});
+			settings.setModelRole("default", `${model.provider}/${model.id}`);
+			const { session } = await createAgentSession({
+				cwd: dir,
+				agentDir: dir,
+				modelRegistry,
+				sessionManager: SessionManager.inMemory(),
+				settings,
+				model,
+				disableExtensionDiscovery: true,
+				skills: [],
+				contextFiles: [],
+				promptTemplates: [],
+				slashCommands: [],
+				enableMCP: false,
+				enableLsp: false,
+				skipPythonPreflight: true,
+				toolNames: ["read", "edit"],
+			});
+			sessions.push(session);
+			const mock = createMockModel();
+			const sent: Array<{ model: string; prompt: string; readDescription: string | undefined }> = [];
+			session.agent.streamFn = (requestModel, context, options) => {
+				sent.push({
+					model: requestModel.id,
+					prompt: (context.systemPrompt ?? []).join("\n"),
+					readDescription: context.tools?.find(tool => tool.name === "read")?.description,
+				});
+				mock.push(
+					requestModel.id === glm.id
+						? { throw: "overloaded_error: provider returned error 503" }
+						: { content: ["Answered on Gemini"] },
+				);
+				return mock.stream(requestModel, context, options);
+			};
+			return { session, sent };
+		};
+
+		const direct = await open(gemini);
+		await direct.session.prompt("Answer on Gemini");
+		await direct.session.waitForIdle();
+		const own = direct.sent.at(-1)!;
+		expect(own.model).toBe(gemini.id);
+		expect(own.readDescription).toBe("");
+		expect(own.prompt).toContain("type read = (");
+
+		const hop = await open(glm);
+		await hop.session.prompt("Force a fallback onto Gemini");
+		await hop.session.waitForIdle();
+
+		expect(hop.session.model?.id).toBe(gemini.id);
+		expect(hop.sent[0]?.model).toBe(glm.id);
+		const onGemini = hop.sent.at(-1)!;
+		expect(onGemini.model).toBe(gemini.id);
+		expect(onGemini.readDescription).toBe("");
+		expect(onGemini.prompt).toBe(own.prompt);
+	});
 });

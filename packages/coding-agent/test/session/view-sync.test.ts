@@ -109,27 +109,4 @@ describe("ViewSync", () => {
 		held.resolve();
 		await view.settled();
 	});
-
-	it("a tracked switch outside the commit point is the view's running work, and its failure leaves the view fresh", async () => {
-		const view = new ViewSync(async () => {});
-		const held = Promise.withResolvers<void>();
-		const switching = view
-			.track(async () => {
-				await held.promise;
-				throw new Error("switch failed");
-			})
-			.then(
-				() => "switched",
-				(error: unknown) => `failed: ${error instanceof Error ? error.message : String(error)}`,
-			);
-
-		const request = view.settled().then(() => "returned");
-		expect(await outcomeNow(request)).toBe("pending");
-
-		held.resolve();
-		expect(await switching).toBe("failed: switch failed");
-		expect(await request).toBe("returned");
-		// A switch's own caller reports its failure; only a generation's rebuild marks the view stale.
-		expect(view.stale).toBeUndefined();
-	});
 });

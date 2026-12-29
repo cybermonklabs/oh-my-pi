@@ -49,6 +49,7 @@ import { ModelCooldownError } from "@oh-my-pi/pi-coding-agent/session/model-rout
 import { SessionAdvisors } from "@oh-my-pi/pi-coding-agent/session/session-advisors";
 import { SessionMaintenance } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { SessionTools } from "@oh-my-pi/pi-coding-agent/session/session-tools";
 import { cfgRetryEnabled } from "@oh-my-pi/pi-coding-agent/session/settings";
 import * as discoveryModule from "@oh-my-pi/pi-coding-agent/task/discovery";
 import * as executorModule from "@oh-my-pi/pi-coding-agent/task/executor";
@@ -7279,8 +7280,9 @@ it("O5: a rebuild still in flight when a retry-fallback hop switches the model k
 	const { requests, restore } = mockGatewayFetch(turn =>
 		turn === 1 ? overloaded() : answer(turn, { cacheWriteTokens: 100 }),
 	);
-	// The test's rebuild waits in its rule discovery until the hop has switched the model, so it renders after the switch
-	// and ahead of the hop's own prompt sync in the tool-registry queue.
+	// The test's rebuild waits in its rule discovery until the hop asks for the fallback's request surface, so it renders
+	// after the hop chose the fallback and ahead of the hop's own surface in the tool-registry queue. The hop prepares
+	// that surface before its route commit announces the switch (design section 3b), in the same queue as the rebuild.
 	const loadCapability = capabilities.loadCapability;
 	const waiting = Promise.withResolvers<void>();
 	const switched = Promise.withResolvers<void>();
@@ -7314,10 +7316,15 @@ it("O5: a rebuild still in flight when a retry-fallback hop switches the model k
 			contextFiles: [],
 			skills: [],
 		});
+		const prepareSurface = SessionTools.prototype.prepareRequestSurface;
+		const surfaces = vi.spyOn(SessionTools.prototype, "prepareRequestSurface").mockImplementation(function (
+			this: SessionTools,
+			...args: Parameters<SessionTools["prepareRequestSurface"]>
+		) {
+			if (args[0].id === FALLBACK) switched.resolve();
+			return prepareSurface.apply(this, args);
+		});
 		try {
-			session.subscribe(event => {
-				if (event.type === "model_changed" && session.model?.id === FALLBACK) switched.resolve();
-			});
 			armed = true;
 			const rebuild = session.refreshBaseSystemPrompt();
 			await waiting.promise;
@@ -7325,6 +7332,7 @@ it("O5: a rebuild still in flight when a retry-fallback hop switches the model k
 			await session.prompt("task");
 			await rebuild;
 		} finally {
+			surfaces.mockRestore();
 			await session.dispose();
 		}
 
@@ -7353,7 +7361,9 @@ it("O5: a prompt rendered for the primary and committed after a retry-fallback h
 		}),
 	);
 	// A tool-set rebuild waits in its system-prompt file discovery, after its render read the primary's Model line,
-	// until the hop has switched the model: it commits that render after the switch, ahead of the hop's prompt sync.
+	// until the hop asks for the fallback's request surface: it commits that render after the hop chose the fallback,
+	// ahead of the hop's own surface in the tool-registry queue (the hop prepares it before its route commit, design
+	// section 3b).
 	const loadCapability = capabilities.loadCapability;
 	const waiting = Promise.withResolvers<void>();
 	const switched = Promise.withResolvers<void>();
@@ -7387,10 +7397,15 @@ it("O5: a prompt rendered for the primary and committed after a retry-fallback h
 			contextFiles: [],
 			skills: [],
 		});
+		const prepareSurface = SessionTools.prototype.prepareRequestSurface;
+		const surfaces = vi.spyOn(SessionTools.prototype, "prepareRequestSurface").mockImplementation(function (
+			this: SessionTools,
+			...args: Parameters<SessionTools["prepareRequestSurface"]>
+		) {
+			if (args[0].id === "gpt-6.2-sol") switched.resolve();
+			return prepareSurface.apply(this, args);
+		});
 		try {
-			session.subscribe(event => {
-				if (event.type === "model_changed" && session.model?.id === "gpt-6.2-sol") switched.resolve();
-			});
 			const lookup: AgentTool = {
 				name: "lookup_record",
 				label: "Look up record",
@@ -7405,6 +7420,7 @@ it("O5: a prompt rendered for the primary and committed after a retry-fallback h
 			await session.prompt("task");
 			await rebuild;
 		} finally {
+			surfaces.mockRestore();
 			await session.dispose();
 		}
 

@@ -1,9 +1,9 @@
 // omp/model-route-census: the census of the agents that can serve another route than the requested model, and of
 // the pre-model-call gate that returns them to it (the plan's `t-member` census, `c-agents`).
 //
-// Each `.setRouteHook(` call gives an agent a route hook, so its runs can serve a route other than the requested
-// model; each `.setBeforeModelCall(` and `.addBeforeModelCall(` call writes an `AgentBeforeModelCall` gate, and each
-// `.beforeModelCall(` call reads one. The census below lists, per file of `packages/<name>/src`, how many of each
+// Each `.setRouteHook(` call gives an agent a plain route hook and each `.setSessionRouteHook(` call gives it the
+// session's own, so its runs can serve a route other than the requested model; each `.setBeforeModelCall(` and
+// `.addBeforeModelCall(` call writes an `AgentBeforeModelCall` gate, and each `.beforeModelCall(` call reads one. The census below lists, per file of `packages/<name>/src`, how many of each
 // it holds, with how the return to the requested model reaches that agent; a file it does not list holds none. A
 // new route-hook agent, gate writer or gate reader fails lint until its file is in the census with its return gate
 // (or a reason it has none). The session's agent must also keep the return gate itself: one of its
@@ -16,8 +16,11 @@ import { repoPath } from "../repo-path.mjs";
 /** Per file, from the repository root: how many calls of each kind it holds. A file not listed holds none. */
 const CENSUS = {
 	"packages/coding-agent/src/session/agent-session.ts": {
-		// The session's route hook, and its removal at dispose: every session, task subagents included.
-		setRouteHook: 2,
+		// The session's own route hook, which prepares and commits a route through the commit point.
+		setSessionRouteHook: 1,
+		// The plain hook's removal at dispose, which clears the session hook with it: every session, task subagents
+		// included.
+		setRouteHook: 1,
 		// Added gates: the session's cost cap and its return to the requested model.
 		addBeforeModelCall: 2,
 	},
@@ -34,7 +37,13 @@ const CENSUS = {
 /** The file whose agent returns to the requested model through an added gate. */
 const RETURN_GATE_FILE = "packages/coding-agent/src/session/agent-session.ts";
 
-const KINDS = new Set(["setRouteHook", "setBeforeModelCall", "addBeforeModelCall", "beforeModelCall"]);
+const KINDS = new Set([
+	"setRouteHook",
+	"setSessionRouteHook",
+	"setBeforeModelCall",
+	"addBeforeModelCall",
+	"beforeModelCall",
+]);
 
 /** The method name a call's callee names, `x.name(`, `x?.name(` or `x["name"](`; private names are no site. */
 function calledMember(node) {
@@ -74,7 +83,7 @@ export default {
 		type: "problem",
 		docs: {
 			description:
-				"Every route-hook agent and every AgentBeforeModelCall writer and reader is in the census, with how the return to the requested model reaches it.",
+				"Every route-hook agent, plain or session, and every AgentBeforeModelCall writer and reader is in the census, with how the return to the requested model reaches it.",
 		},
 		messages: {
 			unlisted:

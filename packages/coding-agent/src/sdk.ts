@@ -2961,9 +2961,11 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 
 	try {
 		// Tools are built and run for the route that serves the run (the edit variant, hashline display), not for
-		// the requested model that route stands in for.
+		// the requested model that route stands in for. A prompt render reads the model it describes: a run's route
+		// renders the surface it prepares before its commit installs the route (`AgentSession.promptModel`).
+		const activeModel = (): Model | undefined => session?.promptModel ?? agent?.state.model ?? model;
 		const getActiveModelString = (): string | undefined => {
-			const active = agent?.state.model ?? model;
+			const active = activeModel();
 			return active && formatModelString(active);
 		};
 		// A child that inherits this session's model asks for the requested model, with its `@upstream` pin and the
@@ -3099,7 +3101,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			getActiveModelString,
 			getRequestedModelPatterns,
 			getRequestedModelRouting: () => session?.requestedModelRouting,
-			getActiveModel: () => agent?.state.model ?? model,
+			getActiveModel: activeModel,
 			getServiceTierByFamily: () => session?.serviceTierByFamily,
 			getImageAttachments: () => session?.getImageAttachments() ?? [],
 			getPlanModeState: () => session?.getPlanModeState(),
@@ -4638,12 +4640,13 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					toolSession.deviceOnlyWrite !== true),
 		});
 
-		// Resolve the inline-descriptors setting of `source` against `target`, the
-		// active model by default. `auto` enforces the per-model policy (inline for
+		// Resolve the inline-descriptors setting of `source` against `target`, by
+		// default the model a render describes (`AgentSession.promptModel`), else the
+		// active model. `auto` enforces the per-model policy (inline for
 		// Gemini, off otherwise), so a mid-session model switch re-decides it. Prompt
 		// and agent (description pruning) must agree: every prompt rebuild re-syncs
 		// the agent's pruning.
-		const resolveInlineToolDescriptors = (source: Settings, target = agent?.state.model ?? model): boolean =>
+		const resolveInlineToolDescriptors = (source: Settings, target = activeModel()): boolean =>
 			shouldInlineToolDescriptors(cfgInlineToolDescriptors.get(source), target?.id);
 		// The settings the requests read: the live ones, or while a held settings change keeps the bound prompt, the
 		// ones it was sent with.
@@ -4887,8 +4890,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			const appendPrompt = composeAppendPrompt(appendParts, options.appendSystemPrompt);
 			// Owned/in-band tool dialects (non-native) require the full functions-
 			// namespace catalog; native tool calling lets the compact name list suffice.
-			const nativeTools =
-				resolveDialect(cfgToolsFormat.get(renderSettings), agent?.state.model ?? model) === undefined;
+			const nativeTools = resolveDialect(cfgToolsFormat.get(renderSettings), activeModel()) === undefined;
 			const includeWorkspaceTree = cfgIncludeWorkspaceTree.get(renderSettings);
 			if (includeWorkspaceTree && !workspaceTreePromise) {
 				const scan = scanWorkspaceTree();

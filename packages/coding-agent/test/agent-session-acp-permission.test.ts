@@ -123,7 +123,12 @@ async function createSession(
 		agent,
 		sessionManager,
 		settings,
-		modelRegistry: { find: () => undefined, selectorSuppression: () => undefined } as never,
+		// No cooldown runs: a run's route, prepared and committed through the commit point, holds until none ends.
+		modelRegistry: {
+			find: () => undefined,
+			selectorSuppression: () => undefined,
+			earliestCooldownEnd: () => Number.POSITIVE_INFINITY,
+		} as never,
 		toolRegistry,
 		xdev: options?.xdev,
 		builtInToolNames: options?.builtInToolNames,
@@ -1564,7 +1569,13 @@ async function createSessionWithMockModel(
 		agent,
 		sessionManager,
 		settings,
-		modelRegistry: { find: () => undefined, getApiKey, selectorSuppression: () => undefined } as never,
+		// No cooldown runs: a run's route, prepared and committed through the commit point, holds until none ends.
+		modelRegistry: {
+			find: () => undefined,
+			getApiKey,
+			selectorSuppression: () => undefined,
+			earliestCooldownEnd: () => Number.POSITIVE_INFINITY,
+		} as never,
 		toolRegistry: new Map(tools.map(t => [t.name, t])),
 	});
 	sess.setClientBridge(bridge);

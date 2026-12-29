@@ -2329,10 +2329,11 @@ export class SessionTools {
 	#viewInputsRevision = 0;
 	/**
 	 * The model a render describes while a candidate's request surface is prepared
-	 * ({@link prepareRequestSurface}): inside that frame the render, the edit mode it resolves and the model it
-	 * records name the candidate, not the model the requests go to now. Nothing outside such a frame reads it.
+	 * ({@link prepareRequestSurface}): inside that frame the render, the edit mode it resolves, the model it records
+	 * and the prompt's Model line ({@link promptModelString}) name the candidate, not the model the requests go to
+	 * now; `line` is the line that surface's prompt names. Nothing outside such a frame reads it.
 	 */
-	#renderModelScope = new AsyncLocalStorage<Model>();
+	#renderModelScope = new AsyncLocalStorage<{ readonly model: Model; readonly line: string | undefined }>();
 	/** Inline-descriptor decision of the model the base prompt was rendered for. */
 	#promptInlineDescriptors: boolean | undefined;
 	/** Whether the model the base prompt was rendered for uses the append-only Responses prompt layout. */
@@ -3213,15 +3214,16 @@ export class SessionTools {
 
 	/** Resolves the edit mode for the active model and settings; `"none"` when the edit tool is disabled. */
 	resolveActiveEditMode(): EditModeSetting {
-		return this.#editModeFor(this.#renderModel());
+		return this.#editModeFor(this.renderModel);
 	}
 
 	/**
 	 * The model a render describes: the candidate inside a {@link prepareRequestSurface} frame, else the model the
-	 * requests go to now.
+	 * requests go to now. Every model-dependent part of a prompt render (the tools' descriptions and edit mode, the
+	 * inline-descriptor choice) reads it, so the surface a route prepares before its commit describes that route.
 	 */
-	#renderModel(): Model | undefined {
-		return this.#renderModelScope.getStore() ?? this.#host.model();
+	get renderModel(): Model | undefined {
+		return this.#renderModelScope.getStore()?.model ?? this.#host.model();
 	}
 
 	/** The edit mode `model` resolves to under the session's settings; `"none"` when the edit tool is disabled. */
@@ -3271,7 +3273,8 @@ export class SessionTools {
 	 * they move to another model, the line names that model.
 	 */
 	get promptModelString(): string | undefined {
-		return this.#modelLineFor(this.#host.model());
+		const scope = this.#renderModelScope.getStore();
+		return scope ? scope.line : this.#modelLineFor(this.#host.model());
 	}
 
 	/** The model the Model line names while the requests go to `model` ({@link promptModelString}). */
@@ -3375,8 +3378,14 @@ export class SessionTools {
 				: (liveEditMode !== editMode && activeToolNames.includes("edit")) ||
 					((!from || !isSameServingRoute(from, candidate)) &&
 						this.#promptModelKeyFor(candidate) !== this.#promptModelKey);
+			// The Model line this surface's prompt names: the line a hop that keeps the cached prefix keeps (the model
+			// the requests left), else the candidate itself. The render reads it through {@link promptModelString}.
+			const line =
+				options.retryFallback && from && isAppendOnlyModel(from) === isAppendOnlyModel(candidate)
+					? this.#modelLineFor(from)
+					: this.#modelLineFor(candidate);
 			const prepared = rebuilds
-				? await this.#renderModelScope.run(candidate, () => this.#prepareBaseSystemPrompt())
+				? await this.#renderModelScope.run({ model: candidate, line }, () => this.#prepareBaseSystemPrompt())
 				: undefined;
 			return {
 				model: candidate,
@@ -7872,11 +7881,11 @@ export class SessionTools {
 		// Re-render if the serving route changed while the async build was in flight. The commit records the model
 		// the committed render started on ({@link #recordPromptModel}): a switch after the last check, before the
 		// commit, leaves the record naming the model the prompt was rendered for, and the switch's sync rebuilds.
-		let renderModel = this.#renderModel();
+		let renderModel = this.renderModel;
 		let renderModelKey = this.#promptModelKeyFor(renderModel);
 		let built = await this.#renderBasePrompt(rebuildSystemPrompt, listed, candidate, held?.before);
 		for (let retries = 0; retries < 2; retries++) {
-			const liveModel = this.#renderModel();
+			const liveModel = this.renderModel;
 			const liveModelKey = this.#promptModelKeyFor(liveModel);
 			if (liveModelKey === renderModelKey || this.#host.isDisposed() || isCurrent?.() === false) break;
 			renderModel = liveModel;

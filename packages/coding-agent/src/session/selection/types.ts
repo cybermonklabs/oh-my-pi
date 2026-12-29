@@ -144,6 +144,12 @@ export interface PreparedSelection {
 	readonly settings: { readonly roles: readonly RoleWrite[]; readonly defaultEffort?: ConfiguredThinkingLevel | null };
 	/** Explicit choices. */
 	readonly releasesHandoff: boolean;
+	/**
+	 * The effort the prepared route runs at when its chain entry names one (`provider/id:high`, `:auto`): a fallback
+	 * route's own level, held to the session's ceiling and fitted to it. The agent takes it in place of {@link effort}'s
+	 * level when the commit installs the route; the session's own effort state stays the configured choice.
+	 */
+	readonly routeEffort?: { readonly level: Effort | undefined; readonly disableReasoning: boolean };
 	readonly deferred?: "streaming" | "model-return";
 }
 

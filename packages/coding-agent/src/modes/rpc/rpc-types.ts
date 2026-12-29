@@ -802,9 +802,15 @@ export type RpcDeltaMessageUpdateFrame = Omit<
 	assistantMessageEvent: RpcDeltaAssistantMessageEvent;
 };
 
+/**
+ * Session events RPC mode does not write: a selection generation's route report (`route_report`) is for the session's
+ * own waiters, and carries the route and the fault as the process holds them.
+ */
+export type RpcUnforwardedSessionEventType = "route_report";
+
 /** Session event as written to stdout by default: message lifecycle events carry a `messageId`. */
 export type RpcAgentSessionEventFrame =
-	| Exclude<AgentSessionEvent, { type: RpcMessageEventType }>
+	| Exclude<AgentSessionEvent, { type: RpcMessageEventType | RpcUnforwardedSessionEventType }>
 	| RpcMessageEventFrame;
 
 /** Every session event shape RPC mode can write, including the opt-in `messageUpdates: "delta"` projection. */
