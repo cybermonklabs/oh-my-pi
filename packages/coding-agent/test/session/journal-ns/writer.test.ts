@@ -57,6 +57,7 @@ import {
 	decisionRecordOf,
 	mutableFamily,
 	publishJournal,
+	replacePublished,
 	reserved,
 	runNsChildSync,
 	sealedStage,
@@ -310,7 +311,7 @@ lease.release();`);
 			const substitute = initial.replace('"n":1', '"n":2');
 			const temp = path.join(scratch.root, "substitute");
 			fs.writeFileSync(temp, substitute);
-			fs.renameSync(temp, file);
+			replacePublished(temp, file);
 			const reservation = reserved(sessionId);
 			cleanups.push(() => reservation.release());
 			expect(await bindWriter({ path: file, sessionId, reservation, mode: "owner" })).toMatchObject({
@@ -630,7 +631,7 @@ ns.tryWithGates([fam], gates => ns.replaceOwned(gates, writer, sealed, writer.re
 			runNsChildSync(`
 const temp = ${JSON.stringify(`${link}.foreign`)};
 fs.writeFileSync(temp, ${JSON.stringify(sessionHeader(sessionId))});
-fs.renameSync(temp, ${JSON.stringify(link)});`);
+nsDomain.renameOverSealed(temp, ${JSON.stringify(link)});`);
 			const decision = decisionRecordOf(scratch.dir, path.basename(old)).file;
 			const before = snapshotOf(link, old, decision);
 			expect(appendOwned(writer, bytes(message(2)))).toMatchObject({ kind: "changed" });
@@ -643,7 +644,7 @@ fs.renameSync(temp, ${JSON.stringify(link)});`);
 			runNsChildSync(`
 const temp = ${JSON.stringify(`${link}.foreign`)};
 fs.writeFileSync(temp, ${JSON.stringify(sessionHeader(sessionId))});
-fs.renameSync(temp, ${JSON.stringify(link)});`);
+nsDomain.renameOverSealed(temp, ${JSON.stringify(link)});`);
 			const decision = decisionRecordOf(scratch.dir, path.basename(old)).file;
 			const before = snapshotOf(link, old, decision);
 			const dirs = [other, scratch.dir].map(dir => {
@@ -661,7 +662,7 @@ fs.renameSync(temp, ${JSON.stringify(link)});`);
 			runNsChildSync(`
 const temp = ${JSON.stringify(`${file}.foreign`)};
 fs.writeFileSync(temp, ${JSON.stringify(sessionHeader(sessionId))});
-fs.renameSync(temp, ${JSON.stringify(file)});`);
+nsDomain.renameOverSealed(temp, ${JSON.stringify(file)});`);
 			const before = [fs.readFileSync(file, "utf8"), recordText(file)];
 			expect(appendOwned(writer, bytes(message(2)))).toMatchObject({ kind: "changed" });
 			expect([fs.readFileSync(file, "utf8"), recordText(file)]).toEqual(before);

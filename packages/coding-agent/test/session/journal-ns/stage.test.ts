@@ -21,7 +21,7 @@ import {
 	tryWithGates,
 } from "../../../src/session/journal-ns";
 import { __setJournalNsHooksForTests } from "../../../src/session/journal-ns/hooks";
-import { sealedMode } from "../../../src/session/journal-ns/domain";
+import { renameOverSealed, sealedMode } from "../../../src/session/journal-ns/domain";
 import { stagePathOf } from "../../../src/session/journal-ns/stage";
 import {
 	mutableFamily,
@@ -244,6 +244,39 @@ describe("journal-ns private stages", () => {
 		const seal = sealed(sealStageSync(stage));
 		expect(sealedMode(modeOf(stagePathOf(seal)))).toBe(true);
 		releaseStage(seal);
+	});
+
+	it("replaces a sealed name, clearing its seal where the host keeps a read-only attribute", () => {
+		const to = path.join(scratch.root, "sealed");
+		const fresh = (text: string): string => {
+			const from = path.join(scratch.root, `fresh-${randomUUID()}`);
+			fs.writeFileSync(from, text);
+			return from;
+		};
+		fs.writeFileSync(to, "first\n");
+		fs.chmodSync(to, 0o400);
+		const chmodSync = spyOn(fs, "chmodSync");
+		try {
+			// A POSIX host renames over a read-only name: the directory's own rights govern the rename.
+			renameOverSealed(fresh("second\n"), to, "linux");
+			expect(chmodSync).not.toHaveBeenCalled();
+			expect(fs.readFileSync(to, "utf8")).toBe("second\n");
+			// Windows refuses that rename, so the destination's seal is cleared first.
+			fs.chmodSync(to, 0o400);
+			chmodSync.mockClear();
+			renameOverSealed(fresh("third\n"), to, "win32");
+			expect(chmodSync.mock.calls).toEqual([[to, 0o600]]);
+			expect(fs.readFileSync(to, "utf8")).toBe("third\n");
+			// A rename that does not happen leaves the destination sealed.
+			fs.chmodSync(to, 0o400);
+			chmodSync.mockClear();
+			expect(() => renameOverSealed(path.join(scratch.root, "absent"), to, "win32")).toThrow();
+			expect(modeOf(to)).toBe(hostMode(0o400));
+		} finally {
+			chmodSync.mockRestore();
+			fs.chmodSync(to, 0o600);
+			fs.rmSync(to, { force: true });
+		}
 	});
 
 	it("sealStageSync reads its proof from the descriptor", () => {

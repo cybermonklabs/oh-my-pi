@@ -10,7 +10,14 @@ import {
 	type OutputAdmission,
 } from "../../../src/session/journal-ns";
 import { type EntryKind, NS_DIR } from "../../../src/session/journal-ns/names";
-import { publishJournal, runNsChildSync, sessionHeader, type TmpDomain, tmpDomain } from "../../helpers/journal-ns";
+import {
+	publishJournal,
+	replacePublished,
+	runNsChildSync,
+	sessionHeader,
+	type TmpDomain,
+	tmpDomain,
+} from "../../helpers/journal-ns";
 
 function admitted(target: string): OutputAdmission {
 	const admission = admitOrdinaryOutput(target);
@@ -28,7 +35,7 @@ function refusalOf(target: string): NsRefusal {
 function replaceFile(target: string, text: string): "replaced" {
 	const part = `${target}.${randomUUID()}.part`;
 	fs.writeFileSync(part, text);
-	fs.renameSync(part, target);
+	replacePublished(part, target);
 	return "replaced";
 }
 

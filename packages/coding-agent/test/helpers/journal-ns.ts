@@ -28,6 +28,7 @@ import {
 } from "../../src/session/journal-ns";
 import { TEST_RESERVATION_ANCHOR_ENV } from "../../src/session/journal-ns/anchor";
 import type { DecisionRecord } from "../../src/session/journal-ns/decision-record";
+import { renameOverSealed } from "../../src/session/journal-ns/domain";
 import { NS_DIR } from "../../src/session/journal-ns/names";
 import {
 	__setJournalNsNativeForTests,
@@ -210,6 +211,14 @@ export function decisionRecordOf(
 		return { file, record: JSON.parse(fs.readFileSync(file, "utf8")) as DecisionRecord };
 	}
 	throw new Error(`${slotKey} is not allocated in ${dir}`);
+}
+
+/**
+ * Replace the published file `to` with `from`, as another process would. A published file is sealed, and Windows
+ * refuses to rename over a read-only name, so this goes through the module's own replacing rename.
+ */
+export function replacePublished(from: string, to: string): void {
+	renameOverSealed(from, to);
 }
 
 const PRELUDE = `

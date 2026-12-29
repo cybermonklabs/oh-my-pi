@@ -91,6 +91,33 @@ export function sealedMode(mode: number, platform: NodeJS.Platform = process.pla
 	return platform === "win32" ? (bits & 0o222) === 0 : bits === 0o400;
 }
 
+/**
+ * Rename `from` onto `to`, which a publication left sealed. A POSIX host replaces a read-only file because the
+ * directory's own rights govern the rename; Windows refuses it (`EPERM`), so there the destination's read-only
+ * attribute is cleared first, and put back when the rename does not happen.
+ */
+export function renameOverSealed(from: string, to: string, platform: NodeJS.Platform = process.platform): void {
+	if (platform !== "win32") {
+		fs.renameSync(from, to);
+		return;
+	}
+	const stat = fs.lstatSync(to, { bigint: true, throwIfNoEntry: false });
+	const unseal = stat?.isFile() === true && sealedMode(Number(stat.mode & 0o777n), platform);
+	if (unseal) fs.chmodSync(to, 0o600);
+	try {
+		fs.renameSync(from, to);
+	} catch (error) {
+		if (unseal) {
+			try {
+				fs.chmodSync(to, 0o400);
+			} catch {
+				// The destination is gone or unreadable: the rename's own error is what the caller answers.
+			}
+		}
+		throw error;
+	}
+}
+
 function isDirRole(value: unknown): value is DirRole {
 	return typeof value === "string" && Object.hasOwn(DIR_ROLES, value);
 }

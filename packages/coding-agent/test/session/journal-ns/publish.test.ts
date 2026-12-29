@@ -44,6 +44,7 @@ import {
 	decisionRecordOf,
 	mutableFamily,
 	publishJournal,
+	replacePublished,
 	reserved,
 	runNsChildSync,
 	sealedStage,
@@ -1108,7 +1109,7 @@ describe("journal-ns archive members", () => {
 		// Another file renamed over the archive name (written first, so the file system cannot reuse the inode).
 		const replacement = path.join(scratch.root, "replacement.gz");
 		fs.writeFileSync(replacement, gzipSync(Buffer.from(sessionHeader("replaced"))));
-		fs.renameSync(replacement, t.destinationFamily.path);
+		replacePublished(replacement, t.destinationFamily.path);
 		const sealed = sealedStage(t.memberFamily, t.childBytes);
 		expect(publishMember(t, t.memberFamily, sealed)).toEqual({
 			kind: "changed",

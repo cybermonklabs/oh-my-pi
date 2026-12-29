@@ -50,6 +50,7 @@ import {
 	decisionRecordOf,
 	mutableFamily,
 	publishJournal,
+	replacePublished,
 	reserved,
 	sealedStage,
 	sessionHeader,
@@ -230,7 +231,7 @@ say(ns.tryWithGates([fam], gates => ns.retireOwned(gates, writer, { kind: "delet
 			await child.kill();
 			const foreign = `${sessionHeader(sessionId)}${message(7)}`;
 			fs.writeFileSync(`${file}.tmp`, foreign);
-			fs.renameSync(`${file}.tmp`, file);
+			replacePublished(`${file}.tmp`, file);
 			const pending = recordOf(file);
 			expect(await resolveBinding(mutableFamily(file))).toMatchObject({ kind: "needs-recovery" });
 			expect(fs.readFileSync(file, "utf8")).toBe(foreign);
@@ -720,7 +721,7 @@ say(ns.tryWithGates([fam], gates => ns.retireOwned(gates, writer, { kind: "delet
 			const archived = await archiveRoot(root.file, archive);
 			const copy = await archiveChild(children[0]!.file, archived);
 			fs.writeFileSync(`${copy.path}.tmp`, fs.readFileSync(copy.path));
-			fs.renameSync(`${copy.path}.tmp`, copy.path);
+			replacePublished(`${copy.path}.tmp`, copy.path);
 			const check = unchanged(root.file);
 			expect(changedReason(await retireRoot(root.file, root.sessionId, archived, [copy]))).toStartWith(
 				"child-not-archived",

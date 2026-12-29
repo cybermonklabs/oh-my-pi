@@ -34,7 +34,15 @@ import {
 	type WriteIntent,
 	writeDecision,
 } from "./decision-record";
-import { type GatedDomain, identityKey, identityOfStat, O_NOFOLLOW, type SlotRecord, sameIdentity } from "./domain";
+import {
+	type GatedDomain,
+	identityKey,
+	identityOfStat,
+	O_NOFOLLOW,
+	renameOverSealed,
+	sameIdentity,
+	type SlotRecord,
+} from "./domain";
 import { errorCode, ioRefusal, isRefusal, JournalNsUsageError, type NsRefusal } from "./errors";
 import {
 	ambientGateToken,
@@ -1136,8 +1144,9 @@ export function replaceOwned(
 	if (isRefusal(pending)) return pending;
 	journalNsHooks().afterWritePending?.(family.path);
 	try {
-		// The sealed successor replaces the exact predecessor in one rename; the binding makes it writable when it pins it.
-		fs.renameSync(stage.file, family.path);
+		// The sealed successor replaces the exact predecessor in one rename; the binding makes it writable when it pins
+		// it. The predecessor is sealed, and Windows refuses a rename over a read-only name until its seal is cleared.
+		renameOverSealed(stage.file, family.path);
 	} catch (error) {
 		return cancelWrite(state, checked, pending, intent) ?? ioRefusal(family.path, error);
 	}
