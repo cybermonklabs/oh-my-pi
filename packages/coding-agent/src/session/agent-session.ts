@@ -2914,7 +2914,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						return;
 					}
 				}
-				await this.#closeIdleDeliveryWindow(signal);
+				await this.#closeIdleDeliveryWindow(signal, contextReplacement !== undefined);
 			},
 			{ delayMs: IDLE_DELIVERY_WINDOW_MS, onSkip: skip },
 		);
@@ -2925,16 +2925,19 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * deliveries along; without any, or when the wake starts no turn, the yield queue's idle
 	 * flush starts it. Input admitted meanwhile goes first instead: its prompt takes everything
 	 * along ({@link #foldIdleDeliveriesIntoPrompt}), and what it leaves is delivered once it settles.
+	 * After a compaction, a running extension command goes first as well.
 	 */
-	async #closeIdleDeliveryWindow(signal?: AbortSignal): Promise<void> {
+	async #closeIdleDeliveryWindow(signal?: AbortSignal, afterCompaction = false): Promise<void> {
 		const flushYield = this.#idleYieldFlush;
 		this.#idleYieldFlush = undefined;
-		if (this.#hasAdmittedRunSubmission()) {
+		if (this.#hasAdmittedRunSubmission() || (afterCompaction && this.isExtensionCommandRunning)) {
 			if (flushYield) this.yieldQueue.cancelIdleFlushScheduling();
-			void this.#waitForAdmittedRunSubmissions().then(() => {
-				this.#resumeStrandedIrcAsides();
-				this.yieldQueue.requestIdleFlush();
-			});
+			void (afterCompaction ? this.#waitForInputAfterCompaction() : this.#waitForAdmittedRunSubmissions()).then(
+				() => {
+					this.#resumeStrandedIrcAsides();
+					this.yieldQueue.requestIdleFlush();
+				},
+			);
 			return;
 		}
 		const wakes = this.#irc.drainIdleWakes();
@@ -3037,9 +3040,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						// Input admitted during the compaction goes first. Prompt setup folds pending IRC
 						// into its turn; whatever is still pending once it settles wakes as usual.
 						this.#irc.queueAside(wakeRecords);
-						await this.#waitForAdmittedRunSubmissions();
-						// So does a command: one that awaited the compaction may need the session idle for its next step.
-						while (this.isExtensionCommandRunning) await this.waitForAdmittedSubmissions();
+						await this.#waitForInputAfterCompaction();
 						this.#resumeStrandedIrcAsides();
 						return;
 					}
@@ -3471,6 +3472,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (!this.#hasAdmittedRunSubmission()) return Promise.resolve();
 		this.#admittedRunSubmissionsSettled ??= Promise.withResolvers<void>();
 		return this.#admittedRunSubmissionsSettled.promise;
+	}
+
+	/**
+	 * What a delivery held by a compaction waits for: input admitted meanwhile, and extension commands, since one that
+	 * awaited the compaction may need the session idle for its next step.
+	 */
+	async #waitForInputAfterCompaction(): Promise<void> {
+		await this.#waitForAdmittedRunSubmissions();
+		while (this.isExtensionCommandRunning) await this.waitForAdmittedSubmissions();
 	}
 
 	/** A send waiting for startup extensions is re-bound to its destination generation at dispatch. */
