@@ -439,12 +439,8 @@ try {
 			});
 		}, 10_000);
 
-		it("delivers a completed result after the JS thread resumes past its deadline", async () => {
-			const pending = grep({ pattern: "TODO", path: testDir, timeoutMs: 1_000 });
-			blockJs(1_200);
-			await expect(pending).resolves.toMatchObject({ totalMatches: 1 });
-		});
-
+		// That a result finished before its deadline is delivered after it, with no clock to race:
+		// settle_walk_delivers_a_finished_walk_past_its_deadline in crates/natives/src/task.rs.
 		it("discards a completed result when an AbortSignal fires before settlement", async () => {
 			const controller = new AbortController();
 			const pending = grep({ pattern: "TODO", path: testDir, timeoutMs: 5_000, signal: controller.signal });
