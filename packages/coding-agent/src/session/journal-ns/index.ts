@@ -44,6 +44,7 @@ export {
 	type PublishIntent,
 	type PublishReceipt,
 	publishAbsent,
+	type RecoverExpectation,
 	recoverPublishReceipt,
 } from "./publish";
 export {

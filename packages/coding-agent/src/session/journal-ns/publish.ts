@@ -951,6 +951,18 @@ export interface RecoverExpectation {
 	readonly sessionId: string;
 	readonly installedProof?: ByteProof;
 	readonly sourceProof?: ByteProof;
+	/**
+	 * The incarnation the caller's evidence belongs to. A slot keeps its name through a retirement and a later
+	 * publication, and identical bytes prove nothing about which installation they belong to, so evidence of one
+	 * incarnation authenticates nothing in a later one: a mismatch is refused by name.
+	 */
+	readonly incarnation?: string;
+	/**
+	 * The committed move this receipt belongs to: the operation ID of the move record its decision carries. A move's
+	 * replay names it with the incarnation, so a later incarnation, or another move, at the same name with the same
+	 * bytes is refused by name instead of answering for the one the caller means.
+	 */
+	readonly move?: string;
 }
 
 type RecoverStep =
@@ -992,6 +1004,12 @@ function recoverUnderGate(gates: GateToken, target: FamilyRef, expect: RecoverEx
 	if (expect.sourceProof && (!installed.sourceProof || !sameProof(expect.sourceProof, installed.sourceProof))) {
 		return changed(target.path, "the recorded source proof is not the expected one");
 	}
+	if (expect.incarnation !== undefined && record.incarnation !== expect.incarnation) {
+		return changed(target.path, "a later incarnation owns this slot");
+	}
+	if (expect.move !== undefined && record.move?.operationId !== expect.move) {
+		return changed(target.path, "another operation's move record owns this slot");
+	}
 	const pinned = pinCandidate(target.path, installed.identity, installed.proof.length, record);
 	return isRefusal(pinned) ? pinned : { kind: "verify", pinned };
 }
@@ -1001,7 +1019,7 @@ function recoverUnderGate(gates: GateToken, target: FamilyRef, expect: RecoverEx
  * republishing. A pending create is first completed as W1 recovery completes it. The installed bytes are streamed
  * from a pinned descriptor outside the gate and must equal the recorded proof; the record and name are revalidated
  * under the gate. A name with no installation record is `needs-recovery` (never adopted); a different identity or
- * proof is `changed`.
+ * proof is `changed`, and so is evidence of an incarnation, or of a move, that no longer owns the slot.
  */
 export async function recoverPublishReceipt(
 	target: FamilyRef,

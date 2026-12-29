@@ -15,6 +15,7 @@ import {
 	type DecisionRecord,
 	type MoveRecord,
 	newId,
+	readDecision,
 	writeDecision,
 } from "./decision-record";
 import { identityOfStat, sameIdentity } from "./domain";
@@ -117,7 +118,10 @@ function prepareUnderGate(
 	}
 	const lease = acquireSlotLease(gates, destination);
 	if (isRefusal(lease)) return lease;
-	const refuse = (refusal: NsRefusal): NsRefusal => {
+	// A refusal after the source's prepared record is installed clears both records, as the drain refusal path does:
+	// an intent no operation will finish leaves the source directory reading busy to every later operation.
+	const refuse = (refusal: NsRefusal, prepared = false): NsRefusal => {
+		if (prepared) cancelUnderGate(gates, state, destination, moveId);
 		lease.release();
 		return refusal;
 	};
@@ -161,7 +165,7 @@ function prepareUnderGate(
 		{ ...bodyOf(target), move: { ...record, role: "destination" } },
 		moveId,
 	);
-	if (isRefusal(reserved)) return refuse(reserved);
+	if (isRefusal(reserved)) return refuse(reserved, true);
 	return { lease };
 }
 
@@ -321,14 +325,42 @@ function commitUnderGate(
 		{ ...bodyOf(checked.record), disposition: "read-only", move: committedMove },
 		moveId,
 	);
+	const durability: string[] = [];
 	if (isRefusal(committed)) {
-		finishSourceActive(gates, state, destination, moveId);
-		return {
-			kind: "published-read-only",
-			receipt: published.receipt,
-			privateLinkKept: false,
-			diagnostics: [`destination-active was not committed (${describe(committed)})`],
-		};
+		// The write renames the complete record over the old one and then flushes the directory, so an error can
+		// come from either step: the outcome follows the record on disk, not the error (design M.3). A record that
+		// reads `destination-active` is this move's commit point, however the flush ended, and the phases are never
+		// put back; one that cannot be read leaves the move unresolved for the next open to settle, so no path ends
+		// with no writable binding and nothing said.
+		const installed = readDecision(checked.domain, checked.slot);
+		if (isRefusal(installed)) {
+			// Authority may have moved with the record: the old writer stops, as on the other unresolved paths.
+			revokeMovedWriter(writer);
+			lease.release();
+			return {
+				kind: "unresolved",
+				refusal: {
+					kind: "needs-recovery",
+					path: source.path,
+					reason: "outcome unknown: the source decision could not be read back after its write",
+					evidence: [describe(committed), describe(installed)],
+				},
+				receipt: published.receipt,
+			};
+		}
+		if (installed.move?.operationId !== moveId || installed.move.phase !== "destination-active") {
+			finishSourceActive(gates, state, destination, moveId);
+			return {
+				kind: "published-read-only",
+				receipt: published.receipt,
+				privateLinkKept: false,
+				diagnostics: [`destination-active was not committed (${describe(committed)})`],
+			};
+		}
+		durability.push(
+			`destination-active is installed on the source but its durability is not confirmed ` +
+				`(${describe(committed)}): flush ${checked.domain.dir} again`,
+		);
 	}
 	const destinationDomain = domainUnderGate(gates, destination);
 	const destinationSlot = destinationDomain.slots.get(destination.slotKey)!;
@@ -347,7 +379,7 @@ function commitUnderGate(
 		return { kind: "unresolved", refusal: activated, receipt: published.receipt };
 	}
 	hooks.afterActivate?.();
-	const diagnostics: string[] = [];
+	const diagnostics: string[] = [...durability];
 	hooks.beforeSourceRetire?.();
 	const retired = retireMovedSource(gates, state, bindingReceiptOf(destination, activated));
 	let sourceRetained = false;
