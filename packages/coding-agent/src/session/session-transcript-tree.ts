@@ -183,7 +183,16 @@ export async function copyTranscript(storage: SessionStorage, from: string, to: 
  * store's view and against a row another client committed. File storage links: `link(2)` refuses an existing target
  * where `rename(2)` would replace it, and where hard links are unavailable an exclusive copy keeps the same
  * guarantee, as a session's artifact move does. Any other store (memory storage) checks and renames in one turn,
- * which is one step for a store whose rename completes in the call.
+ * which is one step only while that store's rename moves within the call that made it
+ * ({@link movedWithinCall}), as {@link SessionStorage.rename} asks of a store that implements no
+ * {@link SessionStorage.renameNoReplace}. A move still in flight when its call returns is NOT one step: a write
+ * that lands at `to` while it runs is accepted and then replaced, and the copy would report success over the
+ * bytes it lost. So this publish reads the move in the turn that started it, and where it has not landed it
+ * WITHDRAWS the staged copy at once: a store that has not taken those bytes yet then finds nothing to move and
+ * leaves `to` as it is. What came of the withdrawal says what happened: a destination another write took
+ * meanwhile wins (EEXIST, this copy is dropped, as for a destination taken before the publish), and a store that
+ * published the staged copy anyway, or one that left `to` free, rejects naming `to` and the one method that makes
+ * this publish one step again. It never reports a copy whose destination it cannot account for.
  */
 async function publishNoReplace(storage: SessionStorage, staging: string, to: string): Promise<void> {
 	if (storage.renameNoReplace) {
@@ -202,7 +211,41 @@ async function publishNoReplace(storage: SessionStorage, staging: string, to: st
 		return;
 	}
 	if (storage.existsSync(to)) throw eexist(to);
-	await storage.rename(staging, to);
+	const moving = storage.rename(staging, to);
+	// Read in the turn that made the call, before any other write can be accepted: the check and the move were
+	// one step only while this is true.
+	if (movedWithinCall(storage, staging, to)) {
+		await moving;
+		return;
+	}
+	// The staged copy is this copy's own key, so withdrawing it takes nothing a session wrote.
+	const withdrawing = storage.unlink(staging).then(
+		() => true,
+		() => false,
+	);
+	const published = await moving.then(
+		() => true,
+		() => false,
+	);
+	await withdrawing;
+	// Taken while the move was in flight: that write was accepted, it stays, and this copy is dropped.
+	if (!published && storage.existsSync(to)) throw eexist(to);
+	throw new Error(
+		`Cannot publish the transcript copy at ${to} without replacing it: this storage's rename had not moved ${staging} when its call returned, ${
+			published
+				? "and it published the staged copy after this publish withdrew it, over anything accepted at that key while it ran"
+				: "and nothing had taken that key when it ran, so the staged copy was withdrawn unpublished"
+		}. A storage whose rename does not move within its call must implement renameNoReplace.`,
+	);
+}
+
+/**
+ * Whether the move `storage.rename(from, to)` started has landed, read in the turn that made the call: `to` holds
+ * it and `from` is gone, so no write could be accepted between the caller's check of `to` and the move. False
+ * says the move is still in flight, whatever the promise it returned settles as later.
+ */
+function movedWithinCall(storage: SessionStorage, from: string, to: string): boolean {
+	return storage.existsSync(to) && !storage.existsSync(from);
 }
 
 /**
@@ -262,7 +305,8 @@ async function copyTranscriptPass(storage: SessionStorage, from: string, staging
  * move fails with `EEXIST` naming it, so the session's tree never ends up
  * split or holding another session's child. Under file storage the directory
  * move already placed what it could, and a transcript whose destination is
- * taken stays where it is.
+ * taken stays where it is, whether it was taken before this move looked or
+ * while the move ran ({@link moveNoReplace}).
  */
 export async function moveTranscriptTree(
 	storage: SessionStorage,
@@ -277,9 +321,13 @@ export async function moveTranscriptTree(
 			if (!storage.renameNoReplace && (await storage.exists(to))) continue;
 			storage.ensureDirSync(path.dirname(to));
 			try {
-				await (storage.renameNoReplace ? storage.renameNoReplace(from, to) : storage.rename(from, to));
+				await (storage.renameNoReplace ? storage.renameNoReplace(from, to) : moveNoReplace(storage, from, to));
 			} catch (err) {
 				if (isEnoent(err)) continue;
+				// Taken since this move looked, on a storage whose rename does not refuse one: that write was
+				// accepted, it stays, and this transcript stays where it is, as one taken before the look does.
+				// A refusing rename fails the move instead, so the tree is never left split.
+				if (!storage.renameNoReplace && isEexist(err)) continue;
 				throw err;
 			}
 			moved.push({ from, to });
@@ -297,6 +345,43 @@ export async function moveTranscriptTree(
 		throw err;
 	}
 	return moved;
+}
+
+/**
+ * Move `from` onto `to` on a storage with no refusing rename, without replacing a transcript written at `to`
+ * since {@link moveTranscriptTree} looked for one. File storage links: `link(2)` refuses a target that exists
+ * where `rename(2)` replaces it, and the source is unlinked once the link holds, so the inode a live writer
+ * appends to is the one at `to`; where hard links are unavailable (another device, a filesystem without them)
+ * the replacing rename stays, because copying the transcript instead would leave the lines that writer appends
+ * next in an unlinked file. Any other store checks and renames in one turn, which is one step only while its
+ * rename moves within the call that made it ({@link movedWithinCall}): a move still in flight when the call
+ * returns can replace a write accepted at `to` while it runs, and the source here is the session's own
+ * transcript, which this move never withdraws as {@link publishNoReplace} withdraws a staged copy. So it reports
+ * that move, naming `to`, rather than a move whose destination it cannot account for. Rejects with EEXIST when
+ * `to` is taken.
+ */
+async function moveNoReplace(storage: SessionStorage, from: string, to: string): Promise<void> {
+	if (storage instanceof FileSessionStorage) {
+		try {
+			await fs.promises.link(from, to);
+		} catch (err) {
+			if (isEexist(err) || isEnoent(err)) throw err;
+			await storage.rename(from, to);
+			return;
+		}
+		await storage.unlink(from);
+		return;
+	}
+	if (storage.existsSync(to)) throw eexist(to);
+	const moving = storage.rename(from, to);
+	if (movedWithinCall(storage, from, to)) {
+		await moving;
+		return;
+	}
+	await moving.catch(() => {});
+	throw new Error(
+		`Cannot move the transcript ${from} to ${to} without replacing it: this storage's rename had not moved it when its call returned, so a write accepted at ${to} while it ran is replaced by it. A storage whose rename does not move within its call must implement renameNoReplace.`,
+	);
 }
 
 /**

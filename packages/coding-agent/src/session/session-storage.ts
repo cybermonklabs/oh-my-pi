@@ -947,6 +947,19 @@ export interface SessionStorage {
 	writeTextAtomic(path: string, content: string, options?: WriteTextAtomicOptions): Promise<void>;
 	/** Streaming {@link writeTextAtomic}, optional on the same terms as {@link writeLinesSync}. */
 	writeLinesAtomic?(path: string, lines: Iterable<string>, options?: WriteTextAtomicOptions): Promise<void>;
+	/**
+	 * Move `path` onto `nextPath`, replacing whatever `nextPath` holds. The
+	 * move may land after the call returns, so a caller that must not replace
+	 * a write accepted at `nextPath` while it runs cannot publish through this
+	 * method alone: it uses {@link renameNoReplace} where the storage has it,
+	 * file storage's `link(2)`, or it checks `nextPath` and renames in one
+	 * turn and reads back, in that same turn, whether the move landed
+	 * (`existsSync(nextPath)` with `path` gone), which is the only way those
+	 * two are one step. A storage whose move lands later and that implements
+	 * no {@link renameNoReplace} is refused by such a caller rather than
+	 * replacing through it (`publishNoReplace` and `moveNoReplace` in
+	 * session-transcript-tree.ts).
+	 */
 	rename(path: string, nextPath: string): Promise<void>;
 	/**
 	 * {@link rename} that never replaces: when `nextPath` is taken, including
