@@ -101,7 +101,13 @@ function committedRecallMessages(manager: SessionManager, read: MemoryTranscript
 // bank layout (`core/banks`) pulls none of it: a recall's scope names its banks'
 // databases wherever the scope is read, a session built over a transcript
 // before anything loaded the core module (`omp render`) included.
-let mnemopiMod: typeof MnemopiNs | undefined;
+/**
+ * What this process uses from the mnemopi package's root, by name: the package also exports `embed` and
+ * `embedQuery`, which send to the configured embedding API, and those belong to the session's send point.
+ */
+type MnemopiModule = Pick<typeof MnemopiNs, "Mnemopi" | "clipRecallContent" | "setLocalModelInitializer">;
+
+let mnemopiMod: MnemopiModule | undefined;
 let mnemopiCoreMod: typeof MnemopiCoreNs | undefined;
 
 // `setLocalModelInitializer` writes a single module-level slot shared by
@@ -129,10 +135,11 @@ function installLocalModelInitializer(setInitializer: (initializer: LocalModelIn
  * with `setLocalModelInitializerForTests` still win because both go through
  * the same module-level slot.
  */
-export async function loadMnemopi(): Promise<typeof MnemopiNs> {
+export async function loadMnemopi(): Promise<MnemopiModule> {
 	if (!mnemopiMod) {
-		mnemopiMod = await import("@oh-my-pi/pi-mnemopi");
-		installLocalModelInitializer(mnemopiMod.setLocalModelInitializer);
+		const { Mnemopi, clipRecallContent, setLocalModelInitializer } = await import("@oh-my-pi/pi-mnemopi");
+		mnemopiMod = { Mnemopi, clipRecallContent, setLocalModelInitializer };
+		installLocalModelInitializer(setLocalModelInitializer);
 	}
 	return mnemopiMod;
 }
@@ -147,7 +154,7 @@ export async function loadMnemopiCore(): Promise<typeof MnemopiCoreNs> {
 }
 
 /** Sync access for code below an async boundary that already awaited {@link loadMnemopi}. */
-export function requireMnemopi(): typeof MnemopiNs {
+export function requireMnemopi(): MnemopiModule {
 	if (!mnemopiMod) throw new Error("Mnemopi module not loaded; await loadMnemopi() first.");
 	return mnemopiMod;
 }
