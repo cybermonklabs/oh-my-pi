@@ -915,6 +915,77 @@ describe("AgentLifecycleManager", () => {
 		expect(registry.get("Park-Hook-Throws")?.session).toBeNull();
 	});
 
+	it("a park held for a dying thread tells the adoption only once the ref is parked and detached", async () => {
+		// If this regresses, the hook drops what a live agent needs while the ref still holds that agent: a reader
+		// of the subagent's widget is served an empty window from a source the registry still reports as live.
+		const manager = new AgentLifecycleManager(registry);
+		const stub = makeSessionStub();
+		const ref = registerIdleSub("Park-Worker-Loss", stub.session);
+		const seen: Array<{ status: string; live: boolean }> = [];
+		manager.adopt(
+			"Park-Worker-Loss",
+			{ idleTtlMs: 0, onPark: () => seen.push({ status: ref.status, live: ref.session !== null }) },
+			ref,
+		);
+		const exited = Promise.withResolvers<void>();
+
+		// The bridge of a dead worker holds the agent's journal, then detaches the session and parks the ref.
+		manager.parkUntil("Park-Worker-Loss", ref, exited.promise);
+		expect(seen).toEqual([]);
+		registry.detachSession("Park-Worker-Loss", ref);
+		registry.setStatus("Park-Worker-Loss", "parked", ref);
+		exited.resolve();
+		await flushAsync();
+
+		expect(seen).toEqual([{ status: "parked", live: false }]);
+		await manager.release("Park-Worker-Loss");
+	});
+
+	it("a park held for a dying thread that never detaches tells the adoption when the thread has ended", async () => {
+		const manager = new AgentLifecycleManager(registry);
+		const stub = makeSessionStub();
+		const ref = registerIdleSub("Park-Worker-Silent", stub.session);
+		let hooks = 0;
+		manager.adopt("Park-Worker-Silent", { idleTtlMs: 0, onPark: () => hooks++ }, ref);
+		const exited = Promise.withResolvers<void>();
+
+		manager.parkUntil("Park-Worker-Silent", ref, exited.promise);
+		await flushAsync();
+		expect(hooks).toBe(0);
+		exited.resolve();
+		await flushAsync();
+
+		expect(hooks).toBe(1);
+		await manager.release("Park-Worker-Silent");
+	});
+
+	it("keeps the park hook through a failed disposal, a dropped warm reviver and a cold revival", async () => {
+		const manager = new AgentLifecycleManager(registry);
+		const failedDispose = makeSessionStub(async () => {
+			throw new Error("planted dispose rejection");
+		});
+		const revived = makeSessionStub();
+		const ref = registerIdleSub("Park-Cold-Hook", failedDispose.session);
+		const seen: string[] = [];
+		const revive = async () => failedDispose.session;
+		manager.adopt("Park-Cold-Hook", { idleTtlMs: 0, revive, onPark: () => seen.push(ref.status) }, ref);
+
+		await manager.park("Park-Cold-Hook");
+		expect(failedDispose.disposeCalls()).toBe(1);
+		expect(seen).toEqual(["parked"]);
+
+		expect(manager.forgetReviver("Park-Cold-Hook", revive)).toBe(true);
+		manager.setPersistedSubagentReviverFactory(
+			async () => async () => revived.session,
+			() => 0,
+		);
+		expect(await manager.ensureLive("Park-Cold-Hook")).toBe(revived.session);
+		await manager.park("Park-Cold-Hook");
+
+		expect(seen).toEqual(["parked", "parked"]);
+		await manager.release("Park-Cold-Hook");
+	});
+
 	it("dispose failure still leaves the agent parked and detached", async () => {
 		const stub = makeSessionStub(async () => {
 			throw new Error("dispose blew up");

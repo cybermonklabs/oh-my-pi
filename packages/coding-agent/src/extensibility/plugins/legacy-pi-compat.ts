@@ -1243,6 +1243,16 @@ function hasSourceModuleExtension(p: string): boolean {
 	return (SOURCE_MODULE_EXTENSIONS as readonly string[]).includes(ext);
 }
 
+/**
+ * Data modules Bun imports without a rewrite: an extension's own settings, a table, a text asset. They are not
+ * rewritten or hooked, but a reload must see an edit to one of them ({@link extensionGraphFingerprint}).
+ */
+const DATA_MODULE_EXTENSIONS = [".json", ".jsonc", ".toml", ".txt"] as const;
+
+function isDataModulePath(candidate: string): boolean {
+	return (DATA_MODULE_EXTENSIONS as readonly string[]).includes(path.extname(candidate).toLowerCase());
+}
+
 async function resolveSourceModuleFile(basePath: string): Promise<string | null> {
 	try {
 		const stats = await fs.promises.stat(basePath);
@@ -2229,6 +2239,12 @@ async function realpathOrSelfUncached(p: string): Promise<string> {
 
 interface ExtensionModuleGraph {
 	readonly modules: Map<string, string>;
+	/**
+	 * The data modules the graph imports (JSON settings, a TOML table, a text file), by real path: Bun reads
+	 * these itself, so they need no rewrite hook, but an edit to one changes what the extension does and must
+	 * therefore change the graph's fingerprint ({@link extensionGraphFingerprint}).
+	 */
+	readonly assets: Map<string, string>;
 	readonly cacheBustResolvedImportModules: Set<string>;
 	readonly commonJsPaths: Set<string>;
 	readonly synchronousSourcePaths: Set<string>;
@@ -2246,6 +2262,18 @@ interface ExtensionModuleGraph {
  */
 async function collectExtensionModules(entryRealPath: string): Promise<ExtensionModuleGraph> {
 	const modules = new Map<string, string>();
+	const assets = new Map<string, string>();
+	/** Reads a data module the graph imports, so a change to it changes the graph's fingerprint. */
+	const recordAsset = async (candidate: string): Promise<void> => {
+		const assetPath = await realpathOrSelf(candidate);
+		if (assets.has(assetPath)) return;
+		try {
+			assets.set(assetPath, await Bun.file(assetPath).text());
+		} catch {
+			// Unreadable now (removed, or binary a reader cannot decode): the modules that import it carry the
+			// reload on their own.
+		}
+	};
 	const commonJsPaths = new Set<string>();
 	const synchronousSourcePaths = new Set<string>();
 	const queuedCacheBustResolvedImports = new Map<string, boolean>([[entryRealPath, true]]);
@@ -2331,10 +2359,13 @@ async function collectExtensionModules(entryRealPath: string): Promise<Extension
 							resolvedEsmBranch = !targetIsCommonJs && esmBranch;
 							requiresSynchronousSourceHook = isRequired && !targetIsCommonJs;
 						}
+					} else if (candidate && isDataModulePath(candidate)) {
+						await recordAsset(candidate);
 					}
 				} else if (specifier.startsWith("#")) {
 					const candidate = packageImportPath(specifier, await resolvePackageImportSpecifier(specifier, file));
-					if (candidate) {
+					if (candidate && isDataModulePath(candidate)) await recordAsset(candidate);
+					else if (candidate) {
 						const inheritedTargetKind = isRequired
 							? sourceIsCommonJs
 								? "commonjs"
@@ -2463,6 +2494,7 @@ async function collectExtensionModules(entryRealPath: string): Promise<Extension
 	}
 	return {
 		modules,
+		assets,
 		commonJsPaths,
 		synchronousSourcePaths,
 		cacheBustResolvedImportModules: new Set(
@@ -2734,14 +2766,21 @@ async function ensureExtensionGraphHook(
  */
 const reloadedExtensionGraphs = new Map<string, { fingerprint: string; namespace: Promise<unknown> }>();
 
-/** The paths and sources of a graph's modules, hashed in path order: equal exactly when no module changed. */
-function extensionGraphFingerprint(modules: ReadonlyMap<string, string>): string {
+/**
+ * The paths and contents of a graph's modules and of the data modules they import, hashed in path order: equal
+ * exactly when nothing the extension evaluates has changed. The data modules are in it because Bun reads each of
+ * them again under the reload tag the import carries, so a settings file edited between two loads changes what the
+ * extension does although no source of it changed.
+ */
+function extensionGraphFingerprint(graph: ExtensionModuleGraph): string {
 	const hasher = new Bun.CryptoHasher("sha256");
-	for (const modulePath of [...modules.keys()].sort()) {
-		const source = modules.get(modulePath)!;
-		// A path holds no NUL, and the length bounds the source: no two graphs hash the same bytes.
-		hasher.update(`${modulePath}\0${source.length}\0`);
-		hasher.update(source);
+	for (const sources of [graph.modules, graph.assets]) {
+		for (const modulePath of [...sources.keys()].sort()) {
+			const source = sources.get(modulePath)!;
+			// A path holds no NUL, and the length bounds the source: no two graphs hash the same bytes.
+			hasher.update(`${modulePath}\0${source.length}\0`);
+			hasher.update(source);
+		}
 	}
 	return hasher.digest("hex");
 }
@@ -2776,7 +2815,7 @@ export async function loadLegacyPiModule(resolvedPath: string, options: { reload
 	if (options.reload === false) return importExtensionGraph(entryRealPath, graph, null);
 	// An entry the walk could not read (a bundled virtual one) has no fingerprint: it is evaluated again, as before.
 	if (!graph.modules.has(entryRealPath)) return importExtensionGraph(entryRealPath, graph, nextLegacyPiLoadTag());
-	const fingerprint = extensionGraphFingerprint(graph.modules);
+	const fingerprint = extensionGraphFingerprint(graph);
 	const last = reloadedExtensionGraphs.get(entryRealPath);
 	if (last?.fingerprint === fingerprint) return last.namespace;
 	// Recorded before the import settles, so concurrent loads of the same graph (a batch of isolated subagents

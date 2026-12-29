@@ -31,7 +31,7 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { logger } from "@oh-my-pi/pi-utils";
-import { callSocket, OvnfsError, type RequestTrack, socketFeatures } from "../ovnfs/client";
+import { callSocket, OvnfsError, type RequestOutcome, type RequestTrack, socketFeatures } from "../ovnfs/client";
 import { forgetDaemon, startDaemon } from "../ovnfs/daemon";
 import { trackLateCleanup } from "../utils/late-cleanup";
 import type { IsolationWorkspace, OpenWorkspace, RetainedWorkspace, WorkspaceStart } from "./isolation-runner";
@@ -130,6 +130,54 @@ async function releaseCheckoutRecord(dir: string, command: string, checkout: str
 		return;
 	}
 	await fs.rm(dir, { recursive: true, force: true });
+}
+
+/**
+ * Clean up after a `new` request whose launch was cancelled, once the daemon ended it.
+ *
+ * A daemon that read the cancel too late still made the checkout and answered: that one is this attempt's, and it
+ * goes. A daemon that refused the request (`exists` names an older run's checkout, `canceled` its own stop) made
+ * nothing for this attempt, so nothing is removed — a removal by name here would take a checkout that is someone
+ * else's. A request cut off with no answer leaves what it made unknown, so the record stays for `omp worktree
+ * clear`. The dir goes only while it still records this attempt's checkout: a retry of the same agent id takes the
+ * slot and records its own, which this cleanup must leave whole.
+ */
+async function releaseCancelledCheckout(
+	dir: string,
+	command: string,
+	checkout: string,
+	outcome: RequestOutcome | undefined,
+): Promise<void> {
+	const answered = outcome !== undefined && "reply" in outcome;
+	const refused = outcome !== undefined && "error" in outcome && outcome.error instanceof OvnfsError;
+	if (!answered && !refused) {
+		logger.warn("ovnfs checkout request ended with no answer; `omp worktree clear` removes what it left", {
+			dir,
+			checkout,
+		});
+		return;
+	}
+	try {
+		if (answered) await removeCheckout(command, checkout);
+	} catch (err) {
+		logger.warn("ovnfs checkout removal failed; `omp worktree clear` retries it", {
+			dir,
+			checkout,
+			error: err instanceof Error ? err.message : String(err),
+		});
+		return;
+	}
+	if (await recordsCheckout(dir, checkout)) await fs.rm(dir, { recursive: true, force: true });
+}
+
+/** Whether `dir`'s checkout record still names `checkout`: a dir another run has taken over records its own. */
+async function recordsCheckout(dir: string, checkout: string): Promise<boolean> {
+	try {
+		const record = (await Bun.file(path.join(dir, OVNFS_CHECKOUT_FILE)).json()) as CheckoutRecord;
+		return record.checkout === checkout;
+	} catch {
+		return false;
+	}
 }
 
 /**
@@ -315,11 +363,16 @@ export function ovnfsWorkspace(command: string): OpenWorkspace {
 		let recorded = false;
 		/** The `new` request's life at the daemon ({@link RequestTrack}). */
 		const request = { sent: false, ended: Promise.withResolvers<void>() };
+		/** How the daemon ended the `new` request, once it did. */
+		let outcome: RequestOutcome | undefined;
 		const track: RequestTrack = {
 			sent: () => {
 				request.sent = true;
 			},
-			ended: () => request.ended.resolve(),
+			ended: ended => {
+				outcome = ended;
+				request.ended.resolve();
+			},
 		};
 		try {
 			await startDaemon(command);
@@ -338,10 +391,10 @@ export function ovnfsWorkspace(command: string): OpenWorkspace {
 				await fs.rm(baseDir, { recursive: true, force: true });
 			} else if (request.sent && signal?.aborted) {
 				// A removal sent now could find nothing and the daemon then finish the
-				// checkout: the record stays until the daemon answered `new`, and the
-				// removal follows that answer.
+				// checkout: the record stays until the daemon answered `new`, and what
+				// the removal may touch follows that answer ({@link releaseCancelledCheckout}).
 				trackLateCleanup(
-					request.ended.promise.then(() => releaseCheckoutRecord(baseDir, command, checkout)),
+					request.ended.promise.then(() => releaseCancelledCheckout(baseDir, command, checkout, outcome)),
 					{ dir: baseDir, checkout },
 				);
 			} else {

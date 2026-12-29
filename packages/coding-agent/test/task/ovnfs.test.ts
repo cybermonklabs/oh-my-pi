@@ -14,11 +14,13 @@ import type { SingleResult } from "@oh-my-pi/pi-tui/tools/task";
 import * as daemon from "../../src/ovnfs/daemon";
 import { ISOLATION_OWNER_FILE } from "../../src/task/isolation-ownership";
 import * as isolationRunner from "../../src/task/isolation-runner";
+import type { IsolationWorkspace } from "../../src/task/isolation-runner";
 import { OVNFS_CHECKOUT_FILE, ovnfsWorkspace, releaseOvnfsCheckout } from "../../src/task/ovnfs";
 import { formatTaskResultSummary } from "../../src/task/result-summary";
 import * as executorModule from "../../src/task/executor";
 import * as worktreeModule from "../../src/task/worktree";
 import { taskIsolationBaseDir } from "../../src/task/worktree";
+import { whenLateCleanupSettled } from "../../src/utils/late-cleanup";
 
 const COMMAND = "/opt/ovnfs/ovnfs";
 const STALE = "omp-authrefactor-stale1";
@@ -632,4 +634,177 @@ describe("an ovnfs workspace open its launch cancels", () => {
 			listener.close();
 		}
 	}, 20_000);
+});
+
+/**
+ * What the deferred cleanup of a cancelled checkout request may touch is decided by how the daemon ended that
+ * request, and by what holds the isolation slot when the cleanup runs. A daemon that read the cancel too late
+ * made this attempt's checkout, and that one goes; a daemon that refused the request made nothing for it, and
+ * the checkout its refusal names belongs to an older run; a retry of the same agent id owns the slot by then,
+ * and its checkout and record stay whole.
+ */
+describe("the cleanup after a cancelled checkout request", () => {
+	/** The cleanup runs detached, so each row waits for its own end ({@link whenLateCleanupSettled}), not a duration. */
+
+	async function check(mode: "made" | "refused" | "retried"): Promise<void> {
+		using tmp = TempDir.createSync("@omp-ovnfs-late-reply-");
+		const root = tmp.path();
+		const socketPath = path.join(root, "admin.sock");
+		const agentId = "LateReply";
+		const first = Promise.withResolvers<string>();
+		const answerFirst = Promise.withResolvers<void>();
+		const sockets = new Set<net.Socket>();
+		/** Checkouts the daemon has made and nothing has removed. */
+		const made = new Set<string>();
+		const events: string[] = [];
+		let requests = 0;
+		const listener = net.createServer(socket => {
+			sockets.add(socket);
+			socket.once("close", () => sockets.delete(socket));
+			let buffer = Buffer.alloc(0);
+			socket.on("data", (chunk: Buffer) => {
+				buffer = Buffer.concat([buffer, chunk]);
+				while (buffer.length >= 4 && buffer.length >= 4 + buffer.readUInt32LE()) {
+					const length = buffer.readUInt32LE();
+					const wire = JSON.parse(buffer.subarray(4, 4 + length).toString());
+					buffer = buffer.subarray(4 + length);
+					if (wire.hello) {
+						sendFrame(socket, { welcome: { version: client.PROTOCOL_VERSION, ops: ["new", "rm", "ping"] } });
+					} else if (wire.cancel !== undefined) {
+						events.push("cancel");
+					} else if (wire.new) {
+						const name = String(wire.new.name);
+						const answer = () => {
+							if (mode === "refused") {
+								// The name is an older run's checkout; the daemon refuses and makes nothing.
+								made.add(name);
+								events.push(`new exists ${name}`);
+								sendFrame(socket, {
+									id: wire.id,
+									error: { code: "exists", message: "an older checkout owns this name" },
+								});
+								return;
+							}
+							made.add(name);
+							events.push(`new ok ${name}`);
+							sendFrame(socket, { id: wire.id, ok: { checkout: { name, path: path.join(root, name) } } });
+						};
+						if (++requests === 1) {
+							first.resolve(name);
+							// Held until the row lets it go: the daemon reads the cancel too late.
+							void answerFirst.promise.then(answer);
+						} else {
+							answer();
+						}
+					} else if (wire.rm) {
+						const removed = made.delete(wire.rm.checkout);
+						events.push(`rm ${removed ? "removed" : "not_found"} ${wire.rm.checkout}`);
+						sendFrame(
+							socket,
+							removed
+								? { id: wire.id, ok: {} }
+								: { id: wire.id, error: { code: "not_found", message: "no such checkout" } },
+						);
+					} else if (wire.ping) {
+						sendFrame(socket, { id: wire.id, ok: {} });
+					}
+				}
+			});
+		});
+		const listening = Promise.withResolvers<void>();
+		listener.on("error", listening.reject);
+		listener.listen(socketPath, listening.resolve);
+		await listening.promise;
+		const savedEnv = process.env.OMP_WORKTREE_DIR;
+		delete process.env.OMP_WORKTREE_DIR;
+		setWorktreesDir(path.join(root, "wt"));
+		vi.spyOn(daemon, "startDaemon").mockResolvedValue({ socket: socketPath, mount: root });
+		const open = ovnfsWorkspace(path.join(root, "ovnfs"));
+		const recordPath = path.join(taskIsolationBaseDir(root, agentId), OVNFS_CHECKOUT_FILE);
+		const readRecord = async (): Promise<CheckoutRecord | undefined> =>
+			(await Bun.file(recordPath)
+				.json()
+				.catch(() => undefined)) as CheckoutRecord | undefined;
+		let retry: IsolationWorkspace | undefined;
+		try {
+			const abort = new AbortController();
+			const cancelled = isolationRunner.runIsolatedSubprocess({
+				baseOptions: {
+					cwd: root,
+					id: agentId,
+					index: 0,
+					task: "test",
+					keepAlive: false,
+					signal: abort.signal,
+					agent: { name: "task", description: "task agent", systemPrompt: "test", source: "bundled" },
+				},
+				context: { repoRoot: root },
+				openWorkspace: open,
+				agentId,
+				mergeMode: "patch",
+				artifactsDir: root,
+				buildFailureResult: error => ({
+					id: agentId,
+					index: 0,
+					agent: "task",
+					agentSource: "bundled",
+					task: "test",
+					assignment: "test",
+					exitCode: 1,
+					output: "",
+					stderr: String(error),
+					error: String(error),
+					truncated: false,
+					durationMs: 0,
+					tokens: 0,
+					requests: 0,
+				}),
+			});
+			const old = await first.promise;
+			abort.abort("caller cancelled during the checkout");
+			expect(await cancelled).toMatchObject({ aborted: true });
+			// Frames on the one connection keep their order: the ping's reply says the daemon read the cancel.
+			await client.callSocket(socketPath, "ping", {});
+			expect(events).toEqual(["cancel"]);
+
+			let fresh: string | undefined;
+			if (mode === "retried") {
+				// A retry of the same agent id takes the slot before the daemon answers the cancelled request.
+				retry = await open(root, agentId);
+				fresh = path.basename(retry.dir);
+				expect(fresh).not.toBe(old);
+				expect((await readRecord())?.checkout).toBe(fresh);
+			}
+
+			answerFirst.resolve();
+			await whenLateCleanupSettled();
+			if (mode === "made") {
+				expect({ left: [...made], record: await readRecord() }).toEqual({ left: [], record: undefined });
+			} else if (mode === "refused") {
+				expect({
+					left: [...made],
+					recorded: await Bun.file(recordPath).exists(),
+					removals: events.filter(event => event.startsWith("rm")),
+				}).toEqual({ left: [old], recorded: false, removals: [] });
+			} else {
+				expect({ left: [...made], record: (await readRecord())?.checkout }).toEqual({
+					left: [fresh!],
+					record: fresh,
+				});
+			}
+		} finally {
+			answerFirst.resolve();
+			await retry?.cleanup().catch(() => {});
+			vi.restoreAllMocks();
+			setWorktreesDir(undefined);
+			if (savedEnv === undefined) delete process.env.OMP_WORKTREE_DIR;
+			else process.env.OMP_WORKTREE_DIR = savedEnv;
+			for (const socket of sockets) socket.destroy();
+			listener.close();
+		}
+	}
+
+	it("removes the checkout a cancelled request still made", () => check("made"), 20_000);
+	it("leaves the checkout an `exists` refusal names, which an older run owns", () => check("refused"), 20_000);
+	it("leaves a same-id retry's checkout and its record", () => check("retried"), 20_000);
 });

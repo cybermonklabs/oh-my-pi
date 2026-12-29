@@ -84,12 +84,12 @@ const COOLING = SCENARIO.startsWith("cooldown");
 /** In `revived`: how many times each subagent is revived by a message (the probe reads the same variable). */
 const REVIVE_CYCLES = Number(Bun.env.OMP_TEST_FINISHED_SUBAGENT_REVIVE_CYCLES ?? 3);
 /**
- * Which rows run: `conversation` (the first), `extensions` (the extension rows), `isolated`, `trim`, or every row
- * (default).
+ * Which rows run: `conversation` (the first), `live` (the finished-but-live row), `extensions` (the extension
+ * rows), `isolated`, `trim`, or every row (default).
  */
 const ROWS = Bun.env.OMP_TEST_FINISHED_SUBAGENT_ROWS ?? "all";
 /** Whether {@link ROWS} picks the rows named `rows`. */
-const runsRows = (rows: "conversation" | "extensions" | "isolated" | "trim"): boolean =>
+const runsRows = (rows: "conversation" | "live" | "extensions" | "isolated" | "trim"): boolean =>
 	ROWS === "all" || ROWS === rows;
 /** Extension files the extension rows put in the agent dir beside the marker extension; paths from the cwd. */
 const EXTRA_EXTENSIONS = (Bun.env.OMP_TEST_FINISHED_SUBAGENT_EXTENSIONS ?? "").split(",").filter(Boolean);
@@ -124,6 +124,15 @@ const TEST_TIMEOUT_MS = Number(
  * below it. The reported field defect is about 8 MB per finished subagent.
  */
 const MAX_HEAP_BYTES_PER_FINISHED_SUBAGENT = 256 * 1024;
+/**
+ * A finished subagent that has not parked yet still holds its own session and conversation, so the figure here is
+ * megabytes, not the kilobytes a parked one leaves: two clean runs of the row read 3,540,893 and 3,547,646 B a
+ * subagent, 6,753 B apart. What the parent adds on top of that is the tap's window. The same probe with the tap's
+ * trim copy removed — a tap that keeps a view of the text it trimmed, so each one holds the window plus one
+ * append — read 3,630,947 B a subagent, 86,677 B more, 13 times the clean readings' spread. The bound is halfway
+ * between the worse clean reading and that one: a tap that keeps more than half of one trim's excess fails it.
+ */
+const MAX_HEAP_BYTES_PER_LIVE_FINISHED_SUBAGENT = 3_589_297;
 /**
  * The uncommitted change the parent checkout carries in the dirty isolated row. Every isolated run's baseline holds it
  * as diff text, so a process that keeps one baseline per parked subagent grows by about twice the bound per subagent.
@@ -971,6 +980,50 @@ it.skipIf(!runsRows("conversation"))(
 			).toEqual(readings.map(() => 0));
 		}
 		expect(perSubagent, report).toBeLessThan(MAX_HEAP_BYTES_PER_FINISHED_SUBAGENT);
+	},
+	TEST_TIMEOUT_MS,
+);
+
+// If this regresses, a session that has run subagents and has not parked them yet (every one inside its 7-minute
+// idle window, which a busy session renews) keeps, for each of them, not the window of its tool text but every
+// character the tools wrote — the parent's own copy, beside the subagent's live conversation.
+it.skipIf(!runsRows("live"))(
+	"keeps only the window of a finished subagent's tool text while that subagent is still live",
+	async () => {
+		const run = await runProbe({
+			scenario: "live",
+			idleTtlMs: 420_000,
+			warming: false,
+			compacting: false,
+			isolated: false,
+			extensions: false,
+		});
+		if (!run) return;
+		const { stub, output, readings } = run;
+		const [first, last] = [readings[0]!, readings[readings.length - 1]!];
+		const added = addedBetween(first, last);
+		const perSubagent = (last.heapSize - first.heapSize) / added;
+		const total = SPAWN ? BATCHES.reduce((sum, size) => sum + size, 0) : 0;
+		const report = [
+			`finished-subagent-heap, finished subagents still live: ${Math.round(perSubagent)} B of heap per finished subagent between ${first.subagents} and ${last.subagents} (bound ${MAX_HEAP_BYTES_PER_LIVE_FINISHED_SUBAGENT}); RssAnon ${rssAnonPerSubagent(first, last, added)}; unparked ${readings.map(reading => reading.unparked).join(",")}; subagent sessions still reachable ${readings.map(reading => reading.liveSubagentSessions).join(",")}`,
+			`payload ${PAYLOAD_BYTES} B x ${BASH_CALLS} bash calls per subagent; stub: task calls ${JSON.stringify(stub.taskCalls)}, started ${stub.started.size}, finished ${stub.finished.size}, other calls ${stub.otherCalls}`,
+			`probe: ${output}`,
+		].join("\n");
+		console.log(report);
+		expect(
+			[...stub.bashFailed].map(([sub, problem]) => `${sub}: ${problem}`),
+			report,
+		).toEqual([]);
+		expect(stub.finished.size, report).toBe(total);
+		expect(added, report).toBe(BATCHES.slice(1).reduce((sum, size) => sum + size, 0));
+		expect(last.subagents, report).toBe(total);
+		// The reading must be taken with the subagents live: one that parked gave its tool text back, and the
+		// row would then measure the parked case the rows above already measure.
+		expect(
+			readings.map(reading => reading.unparked),
+			report,
+		).toEqual(readings.map(reading => reading.subagents));
+		expect(perSubagent, report).toBeLessThan(MAX_HEAP_BYTES_PER_LIVE_FINISHED_SUBAGENT);
 	},
 	TEST_TIMEOUT_MS,
 );

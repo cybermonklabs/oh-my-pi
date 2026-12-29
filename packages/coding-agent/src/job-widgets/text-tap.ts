@@ -7,14 +7,17 @@ const DEFAULT_CAPACITY = 256 * 1024;
  * `text` with its own characters only, for text that is kept.
  *
  * `String.prototype.slice` returns a view on the string it came from in JavaScriptCore, and a view keeps the
- * whole source alive: a tap that cut its window out of what it had been handed kept every character handed to
- * it since the trim before, which for a subagent's tool text was all of it. Measured in bun 1.4.4: 20 taps
- * keeping 262,144 characters of 344,000-character sources held 6,998,799 B of heap as views (every source
- * whole) and 5,255,143 B as this copy (the kept characters alone), at about 1.0 ms per 256 Ki copy. The same
- * measurement rejects the cheaper idioms: a UTF-8 `Buffer` round trip
- * releases the source but turns a lone surrogate — a tool result cut between the halves of a pair — into U+FFFD;
- * `utf16le` keeps every character but holds 10,496,461 B, two bytes per character; `latin1` corrupts anything
- * above U+00FF; `padStart`, `repeat`, `normalize`, a template concat and `(" " + text).slice(1)` all still view
+ * whole source alive: a tap handed a window cut from a tool's output kept every character of that output.
+ * Measured in bun 1.4.4: five 32 Ki windows of 4 Mi sources held 20,974,474 B of heap as views and 164,296 B
+ * as this copy. The cost is linear in the characters copied, whatever they are, but not at one rate: about
+ * 3 to 7 ns per character of ASCII and 5 ns of CJK, and about 20 ns for text whose every unit is a control
+ * character, which JSON writes as a six-character escape (0.2 ms, 1.4 ms and 5.5 ms for a 256 Ki window).
+ * The same measurement rejects the cheaper idioms: a UTF-8 `Buffer` round trip releases the source but turns
+ * a lone surrogate — a tool result cut between the halves of a pair — into U+FFFD; `utf16le` keeps every
+ * character and costs a flat 1.2 to 2.6 ns per character, but gives a 16-bit string, so the copy the tap
+ * keeps is two bytes per character (4,194,400 B against 2,097,536 B for eight 256 Ki ASCII windows) — it
+ * buys back the escape cost with the retention this copy exists to bound; `latin1` corrupts anything above
+ * U+00FF; `padStart`, `repeat`, `normalize`, a template concat and `(" " + text).slice(1)` all still view
  * the source; and `split("\n").join("\n")` returns the same string, view and all, when the text holds no newline.
  */
 export function ownCharacters(text: string): string {
@@ -43,7 +46,11 @@ export class TextTap implements JobTextSource {
 
 	append(text: string): void {
 		if (!this.#open || text.length === 0) return;
-		this.#text += text;
+		// Owned as it arrives, not at the trim: what a caller appends is often a window it cut out of a much
+		// larger string (the tail of a tool result, a slice of a file it read), and keeping that window keeps
+		// the whole string for as long as the tap keeps it. A tap pays once for the characters it is given,
+		// whatever a later trim does with them (see {@link ownCharacters} for both measurements).
+		this.#text += ownCharacters(text);
 		// Trim in batches so a stream of small appends does not copy the
 		// retained text on every chunk.
 		const excess = this.#text.length - this.#capacity;

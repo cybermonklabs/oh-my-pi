@@ -45,13 +45,18 @@ interface Pending {
 	reject(reason: unknown): void;
 }
 
+/** How a request ended at the daemon: the reply it answered with, or what ended it instead. */
+export type RequestOutcome = { readonly reply: unknown } | { readonly error: unknown };
+
 /**
  * Hears a request's life at the daemon: `sent` once its frame is written, then `ended` once the daemon can no longer
- * act on it (it answered, also after a cancel, or the connection closed). A request never sent hears neither.
+ * act on it (it answered, also after a cancel, or the connection closed), with how it ended. A request never sent
+ * hears neither. Only a request that ended with a reply made anything: what a refused or cut-off one leaves is the
+ * daemon's, not the caller's (see `task/ovnfs.ts`, which removes a checkout a cancelled request still made).
  */
 export interface RequestTrack {
 	sent(): void;
-	ended(): void;
+	ended(outcome: RequestOutcome): void;
 }
 
 /** An authenticated connection to one daemon, multiplexing calls by request id. */
@@ -139,12 +144,12 @@ class Connection {
 		this.#pending.set(id, {
 			resolve: value => {
 				signal?.removeEventListener("abort", onAbort);
-				track?.ended();
+				track?.ended({ reply: value });
 				resolve(value);
 			},
 			reject: reason => {
 				signal?.removeEventListener("abort", onAbort);
-				track?.ended();
+				track?.ended({ error: reason });
 				reject(reason);
 			},
 		});

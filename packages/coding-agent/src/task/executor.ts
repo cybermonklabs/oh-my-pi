@@ -4256,6 +4256,21 @@ export async function finalizeSubagentLifecycle(args: {
 			logger.warn("Subagent lifecycle resource cleanup failed", { id: args.id, error: String(error) });
 		}
 	};
+	// What only a live agent needs (see {@link ExecutorOptions.onPark}), let go of on every path that ends the
+	// run without an adoption: no park will come for an agent nothing adopted, and with the run over nothing
+	// can read the text it kept while it ran. The lifecycle fires the same hook when an adopted agent parks.
+	const letGoOfLiveState = (): void => {
+		const failed = (error: unknown): void => {
+			logger.warn("Subagent lifecycle park hook failed", { id: args.id, error: String(error) });
+		};
+		try {
+			// A hook of a session on another thread answers over its RPC link, which may already have closed:
+			// then the call rejects instead of throwing, and nothing else would read that rejection.
+			void Promise.resolve(args.onPark?.() as unknown).catch(failed);
+		} catch (error) {
+			failed(error);
+		}
+	};
 
 	// An aborted run leaves a consistent session with its transcript on disk, so
 	// a kept-alive agent with a reviver stays resumable like a finished one.
@@ -4301,6 +4316,7 @@ export async function finalizeSubagentLifecycle(args: {
 		} else {
 			await disposeSession(shutdownDispose ?? stopDispose);
 		}
+		letGoOfLiveState();
 		await releaseOwnedResources();
 		return;
 	}
@@ -4309,6 +4325,7 @@ export async function finalizeSubagentLifecycle(args: {
 		// One-shot helper: dispose and unregister. No IRC, no revival.
 		await disposeSession(stopDispose);
 		if (ref && ownsRef) registry.unregister(args.id, ref);
+		letGoOfLiveState();
 		await releaseOwnedResources();
 		return;
 	}
@@ -4317,6 +4334,7 @@ export async function finalizeSubagentLifecycle(args: {
 	// The lifecycle manager owns idle-TTL parking + revival from here on.
 	if (!ref || !ownsRef || !registry.setStatus(args.id, "idle", ref)) {
 		await disposeSession(stopDispose);
+		letGoOfLiveState();
 		await releaseOwnedResources();
 		return;
 	}
