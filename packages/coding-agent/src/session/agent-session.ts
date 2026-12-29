@@ -2331,6 +2331,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#admittedSubmissionsSettled: PromiseWithResolvers<void> | undefined;
 	/** Run-local admission wait; excluded aside admissions (replaced transcript or ACP-deferred) still belong to the full submission drain above. */
 	#admittedRunSubmissionsSettled: PromiseWithResolvers<void> | undefined;
+	/** Extension command handlers now running. Each is admitted, but starts a turn only through a send of its own, which is admitted by itself. */
+	#runningExtensionCommandCount = 0;
 	/** Steers accepted but still being prepared (mentions, images) before they reach the agent queue. */
 	readonly #preparingSteers = new Set<Promise<void>>();
 	/** Prompt preparation that can open a run, separate from settlement of local command handlers. */
@@ -3459,7 +3461,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/** Only admissions that can resume this run hold it open; the full submission drain still tracks every send. */
 	#hasAdmittedRunSubmission(): boolean {
-		return this.#admittedSubmissionCount > 0 && this.#admittedSubmissionCount > this.#inactiveAsideAdmissionCount();
+		if (this.#admittedSubmissionCount === 0) return false;
+		return this.#admittedSubmissionCount > this.#inactiveAsideAdmissionCount() + this.#runningExtensionCommandCount;
 	}
 
 	#waitForAdmittedRunSubmissions(): Promise<void> {
@@ -16117,6 +16120,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 		const ctx = this.#extensionRunner.createCommandContext(command.extensionPath);
 
+		// A run whose last loop stopped while this command was being admitted ends now, not after the handler.
+		this.#runningExtensionCommandCount++;
+		this.#scheduleRunCheck();
 		try {
 			await this.#extensionRunner.runScoped(() => command.handler(args, ctx));
 			return "ran";
@@ -16128,6 +16134,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				error: err instanceof Error ? err.message : String(err),
 			});
 			return "failed";
+		} finally {
+			this.#runningExtensionCommandCount--;
 		}
 	}
 

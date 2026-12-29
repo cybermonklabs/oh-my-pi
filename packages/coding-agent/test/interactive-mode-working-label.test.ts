@@ -2,13 +2,18 @@
  * A live (function) working label — the background-job wait row — is re-read on every tick and
  * kept to one terminal row. While the run is paused on outside work, the row keeps naming the wait
  * whatever else takes it down: the paused prompt's own submission returning, an error, or a
- * maintenance step such as `/wt`. A gap the run did not yield in gets no wait label.
+ * maintenance step such as `/wt`. A gap the run did not yield in gets no wait label. The plain row goes away with
+ * the answer, also while an extension command still runs.
  */
 import { afterEach, describe, expect, it } from "bun:test";
 import { createMockModel, type MockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
+import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
+import type { Extension } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import { MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
+import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { StatusHud } from "../src/ui/dock";
 import { renderRows } from "./helpers/mode-terminal";
 import { assistantMessage } from "./helpers/tcodingagen17";
@@ -132,5 +137,69 @@ describe("InteractiveMode live working label", () => {
 		// The next model request keeps naming the last work until a new intent arrives.
 		await ec.handleEvent({ type: "turn_start" });
 		expect(row()).toContain("Timing first command");
+	});
+});
+
+describe("InteractiveMode working row beside a running extension command", () => {
+	const entered = Promise.withResolvers<void>();
+	const release = Promise.withResolvers<void>();
+	const runtime = new ExtensionRuntime();
+	const asked = Promise.withResolvers<void>();
+	const answer = Promise.withResolvers<void>();
+	const mock = createMockModel({
+		handler: async () => {
+			asked.resolve();
+			await answer.promise;
+			return { content: ["the answer"] };
+		},
+	});
+	let extension: Extension;
+	const h = useModeHarness({
+		setup: async ({ dir, authStorage }) => {
+			authStorage.keys.setRuntime("anthropic", "test-key");
+			extension = await loadExtensionFromFactory(
+				pi =>
+					pi.registerCommand("slow", {
+						handler: async () => {
+							entered.resolve();
+							await release.promise;
+						},
+					}),
+				dir,
+				new EventBus(),
+				runtime,
+				"slow-command",
+			);
+		},
+		agent: { getApiKey: () => "test-key", streamFn: mock.stream },
+		session: ({ dir, modelRegistry, sessionManager }) => ({
+			settings: Settings.isolated({ "compaction.enabled": false, "retry.enabled": false }),
+			extensionRunner: new ExtensionRunner([extension], runtime, dir, sessionManager, modelRegistry),
+		}),
+	});
+
+	const statusText = () => renderRows(() => StatusHud({ model: h.mode.hud.status }), 120).join("\n");
+
+	it("goes away with the answer while the command still runs", async () => {
+		h.mode.isInitialized = true;
+		h.mode.eventController.subscribeToAgent();
+		const command = h.session.prompt("/slow");
+		await entered.promise;
+
+		// The main loop still waits for the command, so typed text goes to the session without a pending submission,
+		// and only the end of the run takes the row down.
+		const prompt = h.session.prompt("hello");
+		await asked.promise;
+		expect(statusText()).toContain("Working…");
+		answer.resolve();
+		await prompt;
+		await h.session.waitForIdle();
+		for (let i = 0; i < 50 && statusText().includes("Working…"); i++) await Bun.sleep(10);
+		expect(h.session.getLastAssistantText()).toBe("the answer");
+		expect(h.session.hasAdmittedSubmission).toBe(true);
+		expect(statusText()).not.toContain("Working…");
+
+		release.resolve();
+		await command;
 	});
 });
