@@ -148,7 +148,12 @@ export interface LeftClient {
 	 * table on the same backend.
 	 */
 	readAfter(setting: LeftSetting, temporaryTable?: string): Promise<LeftAfterRead>;
-	/** Close the connection the client holds now, so the next reservation gets a new backend. */
+	/**
+	 * Close the connection the client holds now, so the next reservation gets a new backend. It reads the backend's
+	 * pid first, the test's own message: postgres.js's client can end only a connection a statement ran on without
+	 * sending one more (`PostgresStoreClient`'s reserved `close()`), and the server log must hold no statement but
+	 * the store's and the test's.
+	 */
 	retire(): Promise<void>;
 	end(): Promise<void>;
 }
@@ -375,6 +380,7 @@ export function leftClient(options: LeftClientOptions): LeftClient {
 		},
 		async retire() {
 			const connection = await sql.reserve();
+			await backendPid(connection);
 			await connection.close();
 		},
 		async end() {

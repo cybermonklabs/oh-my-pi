@@ -79,7 +79,8 @@ const SESSION_SQL_CREATE_TABLE_ENV = "OMP_SESSION_SQL_CREATE_TABLE";
  * The store's lease holder token, 32 lower-case hex digits: set, the store
  * claims sessions as that holder, so whoever started the process knows the
  * holder its lease rows name; unset or empty, the store makes a random one.
- * Any other value refuses start.
+ * Any other value, surrounding whitespace included, refuses start before any
+ * connection.
  */
 const SESSION_SQL_LEASE_HOLDER_ENV = "OMP_SESSION_SQL_LEASE_HOLDER";
 const SESSION_STORAGE_SETTING = cfgSessionStorage.id;
@@ -338,12 +339,7 @@ export async function resolveSessionStorage({
 
 	const { dsn, source, dsnFile } = await readSqlDsn(settings, env);
 
-	const holderValue = env[SESSION_SQL_LEASE_HOLDER_ENV]?.trim() || undefined;
-	if (holderValue !== undefined && !isLeaseHolder(holderValue)) {
-		throw new SessionStorageConfigError(
-			`${SESSION_SQL_LEASE_HOLDER_ENV} must be 32 lower-case hexadecimal digits, the store's lease holder form`,
-		);
-	}
+	const holderValue = leaseHolderFromEnv(env);
 
 	let client: SQL | PostgresStoreClient;
 	try {
@@ -412,9 +408,25 @@ async function readSqlDsn(
 }
 
 /**
+ * The lease holder {@link SESSION_SQL_LEASE_HOLDER_ENV} sets, `undefined` when
+ * it is unset or empty. Read as set, untrimmed: a holder with whitespace around
+ * it is not the holder form, and any value not in that form throws before any
+ * connection.
+ */
+function leaseHolderFromEnv(env: NodeJS.ProcessEnv): string | undefined {
+	const holder = env[SESSION_SQL_LEASE_HOLDER_ENV] || undefined;
+	if (holder !== undefined && !isLeaseHolder(holder)) {
+		throw new SessionStorageConfigError(
+			`${SESSION_SQL_LEASE_HOLDER_ENV} must be 32 lower-case hexadecimal digits, the store's lease holder form`,
+		);
+	}
+	return holder;
+}
+
+/**
  * What `omp session store-check --json` prints: one object with exactly these
- * keys. INFRA-9380's actor PID 1 decodes it strictly, so a key added, renamed
- * or dropped breaks that reader.
+ * keys, `lease` and `readAt` only when `read` is `row`. INFRA-9380's actor PID
+ * 1 decodes it strictly, so a key added, renamed or dropped breaks that reader.
  */
 export interface SessionStoreCheck {
 	driver: typeof POSTGRES_STORE_DRIVER;
@@ -429,8 +441,16 @@ export interface SessionStoreCheck {
 	tls: StoreTls;
 	/** `row`: the session's lease row was read; `none`: the store has none for it; `refused`: no answer about it. */
 	read: "row" | "none" | "refused";
-	/** The row's holder and expiry when `read` is `row` (see {@link SqlSessionStorage.readLease}), else `null`. */
-	lease: SqlSessionLease | null;
+	/**
+	 * Present when `read` is `row`, absent otherwise: the holder the row names and its expiry by the database
+	 * clock, both as the database returned them (see {@link SqlSessionStorage.readLease}).
+	 */
+	lease?: Pick<SqlSessionLease, "holder" | "expiry">;
+	/**
+	 * Present when `read` is `row`, absent otherwise: the database clock in the statement that read the lease row,
+	 * in `expiry`'s form. The check does not judge the lease: a reader counts it live only when `expiry` is greater.
+	 */
+	readAt?: string;
 	/** One line for a person; the driver's code and SQLSTATE on a refusal; never the connection string. */
 	detail: string;
 }
@@ -445,8 +465,9 @@ export interface CheckSessionStoreInput {
  * Read `sessionId`'s lease row through the configured PostgreSQL store and
  * report what was reached, writing nothing: the store's own client and
  * opening, with claims and table creation off, and the lease read in a `READ
- * ONLY` transaction. A database that refuses the connection, the login or
- * the read is reported (`read: "refused"`), not thrown. Throws
+ * ONLY` transaction. The store takes {@link SESSION_SQL_LEASE_HOLDER_ENV}'s
+ * holder, as the CLI's does. A database that refuses the connection, the
+ * login or the read is reported (`read: "refused"`), not thrown. Throws
  * {@link SessionStorageConfigError} for a configuration with no PostgreSQL
  * store to read, on the refusals {@link resolveSessionStorage} makes for it.
  */
@@ -468,6 +489,7 @@ export async function checkSessionStore({
 			`${source} names ${dsnFile}, whose contents are not a PostgreSQL connection URL (postgres:// or postgresql://); store-check reads PostgreSQL stores`,
 		);
 	}
+	const holder = leaseHolderFromEnv(env);
 	let client: PostgresStoreClient;
 	try {
 		client = new PostgresStoreClient(dsn, {
@@ -481,7 +503,7 @@ export async function checkSessionStore({
 	}
 	const report = (
 		read: SessionStoreCheck["read"],
-		lease: SqlSessionLease | null,
+		lease: SqlSessionLease | undefined,
 		detail: string,
 	): SessionStoreCheck => ({
 		driver: POSTGRES_STORE_DRIVER,
@@ -490,17 +512,18 @@ export async function checkSessionStore({
 		runtimeVersion: Bun.version,
 		tls: client.tls() ?? "none",
 		read,
-		lease,
+		// Left out, not null, when nothing was read: PID 1's decoder refuses a null member.
+		...(lease ? { lease: { holder: lease.holder, expiry: lease.expiry }, readAt: lease.readAt } : {}),
 		detail,
 	});
 	try {
-		const storage = await SqlSessionStorage.create({ client, claims: false, createTable: false });
+		const storage = await SqlSessionStorage.create({ client, claims: false, createTable: false, holder });
 		const lease = await storage.readLease(sessionId);
 		return lease
 			? report("row", lease, "read the session's lease row")
-			: report("none", null, "the store has no lease row for the session");
+			: report("none", undefined, "the store has no lease row for the session");
 	} catch (err) {
-		return report("refused", null, failureDetail(err));
+		return report("refused", undefined, failureDetail(err));
 	} finally {
 		await client.end().catch(() => undefined);
 	}

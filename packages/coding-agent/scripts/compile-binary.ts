@@ -10,6 +10,7 @@ import { embeddedRelayExtensionFiles } from "./embed-relay-extension";
 import { createJsonParsePlugin } from "./json-parse-plugin";
 import { createLegacyPiVirtualModulePlugin } from "./legacy-pi-virtual-module";
 import { brandWindowsExecutable, type WindowsBranding } from "./windows-branding";
+import { isStoreFault, STORE_FAULT_VARIABLE, STORE_FAULTS } from "../src/session/sql-store-fault";
 
 /** Native runtime dependencies always resolved from the on-demand install instead of embedded into compiled binaries. */
 export const COMPILED_EXTERNAL_DEPENDENCIES: readonly string[] = Object.freeze([
@@ -34,6 +35,27 @@ export function releaseBuildVersion(env: Readonly<Record<string, string | undefi
  */
 export function buildVersionDefine(buildVersion: string | undefined): Record<string, string> {
 	return { "process.env.PI_BUILD_VERSION": JSON.stringify(buildVersion ?? "") };
+}
+
+/**
+ * The define that compiles a SQL session store fault into a bundle (src/session/sql-store-fault.ts):
+ * the fault a staging test image's build names, or an empty string, so the environment a build
+ * runs in can never turn one on. Throws on a name that is no fault, and on any fault in a release
+ * build (one with a build version): a release has no fault path.
+ */
+export function storeFaultDefine(
+	storeFault: string | undefined,
+	buildVersion: string | undefined,
+): Record<string, string> {
+	if (storeFault !== undefined) {
+		if (!isStoreFault(storeFault)) {
+			throw new Error(`store fault ${JSON.stringify(storeFault)} is not one of ${STORE_FAULTS.join(", ")}`);
+		}
+		if (buildVersion !== undefined) {
+			throw new Error(`a release build (${buildVersion}) carries no store fault; ${storeFault} is for test images`);
+		}
+	}
+	return { [`process.env.${STORE_FAULT_VARIABLE}`]: JSON.stringify(storeFault ?? "") };
 }
 
 /** Inputs shared by local and release coding-agent binary builds. */
@@ -65,6 +87,12 @@ export interface CodingAgentCompileOptions {
 	 * running environment can never set it.
 	 */
 	readonly buildVersion?: string;
+	/**
+	 * A SQL session store fault (src/session/sql-store-fault.ts) for a staging test image's build;
+	 * refused with `buildVersion`. Compiled in as `process.env.PI_SESSION_STORE_FAULT`, empty when
+	 * omitted, so the running environment can never set it.
+	 */
+	readonly storeFault?: string;
 }
 
 /** omp's Windows executable identity, stamped over Bun's. */
@@ -101,6 +129,7 @@ export async function compileCodingAgent(options: CodingAgentCompileOptions): Pr
 				"process.env.PI_COMPILED": JSON.stringify("true"),
 				"process.env.PI_DOCS_EMBED": JSON.stringify((await buildDocsIndexPayload()).payload),
 				...buildVersionDefine(options.buildVersion),
+				...storeFaultDefine(options.storeFault, options.buildVersion),
 			},
 			// Precompiled bytecode skips parsing the ~20 MB bundle at boot:
 			// `omp --version` 256 ms -> 30 ms on M4 Max (+52 MB binary).

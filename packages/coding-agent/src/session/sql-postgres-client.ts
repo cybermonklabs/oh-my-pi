@@ -210,6 +210,20 @@ function closeUncertain(connection: object | undefined): boolean | undefined {
 	return "uncertain" in connection && connection.uncertain === true;
 }
 
+/**
+ * Close `connection` with postgres.js's own close (connection.js `close` in
+ * 4.4.0): it marks the connection closing, so the pool lends it to nobody
+ * again (pool.js `usable`), and ends it with a Terminate message once no query
+ * is in flight. No statement reaches the server, as with Bun's `close()`.
+ * `undefined` with no connection, or one without that close.
+ */
+function closeConnection(connection: object | undefined): Promise<unknown> | undefined {
+	if (connection === undefined || !("close" in connection) || typeof connection.close !== "function") {
+		return undefined;
+	}
+	return Promise.resolve(connection.close());
+}
+
 type Runner = Pick<postgres.Sql, "unsafe">;
 
 async function run(
@@ -230,7 +244,7 @@ async function run(
 	}
 }
 
-/** How long {@link PostgresStoreClient}'s `close()` waits for the `BEGIN` that makes the pool drop a connection. */
+/** How long {@link PostgresStoreClient}'s `close()` waits for the connection to end before it releases the reservation. */
 const CLOSE_WAIT_MS = 1000;
 
 export interface PostgresStoreClientOptions {
@@ -297,12 +311,13 @@ export class PostgresStoreClient implements SqlSessionStorageClient {
 		return {
 			unsafe: (query, values) => run(reserved, query, values, prepare, lane),
 			release: () => reserved.release(),
-			// postgres.js hands a reserved connection back, never closes it, but its pool closes one released inside a
-			// transaction (pool.js `release`, `onready`): open one, then release. A connection whose BEGIN has not
-			// answered when the wait ends is released with BEGIN in flight, and the pool lends it to nobody again.
+			// postgres.js hands a reserved connection back, never closes it: close the connection the reservation's
+			// queries ran on. A reservation that placed no query has no known connection; then open a transaction and
+			// release, as the pool closes a connection released inside one (pool.js `release`, `onready`). A connection
+			// still open when the wait ends is closing or has BEGIN in flight, and the pool lends it to nobody again.
 			close: async () => {
-				const begin = reserved.unsafe("BEGIN").execute();
-				await Promise.race([begin.then(noop, noop), Bun.sleep(CLOSE_WAIT_MS)]);
+				const ending = closeConnection(lane.connection) ?? reserved.unsafe("BEGIN").execute();
+				await Promise.race([Promise.resolve(ending).then(noop, noop), Bun.sleep(CLOSE_WAIT_MS)]);
 				reserved.release();
 			},
 		};

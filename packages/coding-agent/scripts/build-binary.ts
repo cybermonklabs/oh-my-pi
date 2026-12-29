@@ -54,7 +54,8 @@ async function runCommand(command: string[]): Promise<void> {
 
 /**
  * What `bun run build`, and so the Nix package, compiles, read from `env`: the host binary or `CROSS_TARGET`'s,
- * named by `OMP_BUILD_VERSION` as a release binary is.
+ * named by `OMP_BUILD_VERSION` as a release binary is. `OMP_SESSION_STORE_FAULT` names a SQL session store fault
+ * for a staging test image (src/session/sql-store-fault.ts); the compile refuses it in a release build.
  */
 export function localCompileOptions(
 	env: Readonly<Record<string, string | undefined>> = Bun.env,
@@ -73,6 +74,7 @@ export function localCompileOptions(
 			(!crossBuild || crossBuild.platform === "darwin") &&
 			env.BUN_NO_CODESIGN_MACHO_BINARY !== "1",
 		buildVersion: releaseBuildVersion(env),
+		storeFault: env.OMP_SESSION_STORE_FAULT || undefined,
 	};
 }
 

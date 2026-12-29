@@ -3,11 +3,15 @@
  * (`OMP_TEST_SQL_POSTGRES_URL`): it reports a held lease (`row`), a session
  * with none (`none`) and a login the server refuses (`refused`), and writes
  * nothing; the expiry it prints is the moment the store's own takeover
- * statement first takes the lease. Each case runs the CLI as a process, in a
- * database of its own under the store's default table names.
+ * statement first takes the lease, and `readAt` is the database's clock, not
+ * the client's. Each case runs the CLI as a process, in a database of its own
+ * under the store's default table names; the clock case runs the check in this
+ * process, whose clock it moves.
  */
-import { afterAll, beforeAll, describe, expect, it, setDefaultTimeout } from "bun:test";
+import { afterAll, beforeAll, describe, expect, it, setDefaultTimeout, setSystemTime } from "bun:test";
 import * as path from "node:path";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { checkSessionStore } from "@oh-my-pi/pi-coding-agent/session/session-storage-config";
 import { PostgresStoreClient } from "@oh-my-pi/pi-coding-agent/session/sql-postgres-client";
 import {
 	SESSION_LEASE_EXPIRY_MS,
@@ -17,18 +21,24 @@ import {
 } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { type Socket, SQL } from "bun";
-import { reserveWrapped, STILL, transcript } from "./sql-session-lease-fixture";
+import { DB_NOW, reserveWrapped, STILL, transcript } from "./sql-session-lease-fixture";
 
 // Each case runs the CLI as a process, which loads the whole program: seconds, not milliseconds.
 setDefaultTimeout(60_000);
 
 const PG_URL = process.env.OMP_TEST_SQL_POSTGRES_URL;
 const cliEntry = path.resolve(import.meta.dir, "../../src/cli.ts");
-/** The keys INFRA-9380's actor PID 1 decodes, each exactly once (INFRA-9495 plan task `fd-omp-direct-tls`). */
-const REPORT_KEYS = ["detail", "driver", "driverVersion", "lease", "read", "runtime", "runtimeVersion", "tls"];
+/**
+ * The keys INFRA-9380's actor PID 1 decodes, each exactly once (INFRA-9495 plan task `fd-omp-direct-tls`): these
+ * always, and {@link ROW_KEYS} too when `read` is `row`.
+ */
+const REPORT_KEYS = ["detail", "driver", "driverVersion", "read", "runtime", "runtimeVersion", "tls"];
+const ROW_KEYS = ["lease", "readAt"];
 const HELD = "01a1f700-0000-7000-8000-0000000c0001";
 const FRESH = "01a1f700-0000-7000-8000-0000000c0002";
 const CLAIMED_BY_CONTROL = "01a1f700-0000-7000-8000-0000000c0003";
+/** How far the clock case moves this process's clock ahead of the database's. */
+const CLIENT_AHEAD_MS = 20_000;
 
 interface Report {
 	driver: string;
@@ -37,7 +47,8 @@ interface Report {
 	runtimeVersion: string;
 	tls: string;
 	read: string;
-	lease: { holder: string; expiry: string } | null;
+	lease?: { holder: string; expiry: string };
+	readAt?: string;
 	detail: string;
 }
 
@@ -69,10 +80,13 @@ async function storeCheck(dir: TempDir, dsn: string, sessionId: string): Promise
 	const lines = stdout.split("\n").filter(line => line.length > 0);
 	expect(lines).toHaveLength(1);
 	const line = lines[0] ?? "";
-	// Each key once in the text itself: JSON.parse would keep only the last of a repeated key.
-	for (const key of REPORT_KEYS) expect(line.split(`"${key}":`)).toHaveLength(2);
 	const report = JSON.parse(line) as Report;
-	expect(Object.keys(report).sort()).toEqual(REPORT_KEYS);
+	// Each key once in the text itself: JSON.parse would keep only the last of a repeated key. `lease` and `readAt`
+	// are left out, never null, unless a row was read: PID 1's decoder refuses a null member.
+	const keys = report.read === "row" ? [...REPORT_KEYS, ...ROW_KEYS].sort() : REPORT_KEYS;
+	for (const key of keys) expect(line.split(`"${key}":`)).toHaveLength(2);
+	if (report.read !== "row") for (const key of ROW_KEYS) expect(line).not.toContain(`"${key}"`);
+	expect(Object.keys(report).sort()).toEqual(keys);
 	expect(line).not.toContain(dsn);
 	return report;
 }
@@ -217,7 +231,20 @@ describe.skipIf(!PG_URL)("omp session store-check on PostgreSQL", () => {
 		dir?.removeSync();
 	});
 
+	/**
+	 * Renew HELD's heartbeat as its holder does. The holder heartbeats every five minutes, and a takeover's window is
+	 * seconds: a row older than that window when a case records the claim statement would be taken, not measured.
+	 */
+	async function renewHeld(): Promise<void> {
+		const renewed = await admin.unsafe(
+			`UPDATE omp_session_leases SET heartbeat_at = ${DB_NOW.postgres} WHERE session_id = $1 AND holder = $2 RETURNING session_id`,
+			[HELD, holder],
+		);
+		expect(renewed).toHaveLength(1);
+	}
+
 	it("reads a held lease as the row stores it, and writes nothing", async () => {
+		await renewHeld();
 		const before = await allRows(admin);
 		// The comparison below would pass on an empty database; the holder's row must be among the rows read.
 		expect(
@@ -233,13 +260,19 @@ describe.skipIf(!PG_URL)("omp session store-check on PostgreSQL", () => {
 		)) as Array<{ holder: string; heartbeat: string }>;
 		expect({
 			read: report.read,
+			leaseKeys: Object.keys(report.lease ?? {}).sort(),
 			holder: report.lease?.holder,
 			expiry: /^\d+$/.test(report.lease?.expiry ?? ""),
+			readAt: /^\d+$/.test(report.readAt ?? ""),
 		}).toEqual({
 			read: "row",
+			leaseKeys: ["expiry", "holder"],
 			holder: row?.holder,
 			expiry: true,
+			readAt: true,
 		});
+		// Renewed just now, the lease is live at the read: its expiry is past the clock the check read it at.
+		expect(BigInt(report.lease?.expiry ?? "0")).toBeGreaterThan(BigInt(report.readAt ?? "0"));
 		expect(report.driver).toBe("postgres.js");
 		expect(report.runtime).toBe("bun");
 		expect(report.runtimeVersion).toBe(Bun.version);
@@ -249,7 +282,9 @@ describe.skipIf(!PG_URL)("omp session store-check on PostgreSQL", () => {
 	it("reports none for a session with no lease row, and writes nothing", async () => {
 		const before = await allRows(admin);
 		const report = await storeCheck(dir, dsn, FRESH);
-		expect({ read: report.read, lease: report.lease }).toEqual({ read: "none", lease: null });
+		expect(report.read).toBe("none");
+		expect(report).not.toHaveProperty("lease");
+		expect(report).not.toHaveProperty("readAt");
 		expect(await allRows(admin)).toEqual(before);
 	});
 
@@ -259,7 +294,9 @@ describe.skipIf(!PG_URL)("omp session store-check on PostgreSQL", () => {
 		wrong.username = "omp_store_check_no_such_login";
 		wrong.password = "wrong-password";
 		const report = await storeCheck(dir, wrong.toString(), HELD);
-		expect({ read: report.read, lease: report.lease }).toEqual({ read: "refused", lease: null });
+		expect(report.read).toBe("refused");
+		expect(report).not.toHaveProperty("lease");
+		expect(report).not.toHaveProperty("readAt");
 		expect(report.detail).toMatch(/\(ERR_POSTGRES_SERVER_ERROR 28(000|P01)\)$/);
 		if (new URL(dsn).password) {
 			const wrongPassword = new URL(dsn);
@@ -294,6 +331,7 @@ describe.skipIf(!PG_URL)("omp session store-check on PostgreSQL", () => {
 	});
 
 	it("prints the expiry at which the store's takeover first takes the lease", async () => {
+		await renewHeld();
 		const report = await storeCheck(dir, dsn, HELD);
 		const expiry = BigInt(report.lease?.expiry ?? "0");
 		const claim = await claimStatement(dsn, HELD, {
@@ -307,6 +345,7 @@ describe.skipIf(!PG_URL)("omp session store-check on PostgreSQL", () => {
 	});
 
 	it("control: a takeover with another expiry window does not take the lease at the printed expiry", async () => {
+		await renewHeld();
 		const report = await storeCheck(dir, dsn, HELD);
 		const expiry = BigInt(report.lease?.expiry ?? "0");
 		const other = await claimStatement(dsn, HELD, {
@@ -314,6 +353,36 @@ describe.skipIf(!PG_URL)("omp session store-check on PostgreSQL", () => {
 			heartbeatMs: SESSION_LEASE_HEARTBEAT_MS,
 		});
 		expect(await takenAround(dsn, other, expiry)).not.toEqual({ beforeExpiry: false, atExpiry: true });
+	});
+
+	it(`prints readAt by the database's clock: a client clock ${CLIENT_AHEAD_MS / 1000} s ahead does not move it`, async () => {
+		await renewHeld();
+		const dsnFile = dir.join(`dsn-${Bun.randomUUIDv7()}`);
+		await Bun.write(dsnFile, `${dsn}\n`);
+		const env = { OMP_SESSION_STORAGE: "sql", OMP_SESSION_SQL_DSN_FILE: dsnFile };
+		const databaseClock = async (): Promise<bigint> => {
+			const [row] = (await admin.unsafe(`SELECT ${DB_NOW.postgres}::text AS now`)) as Array<{ now: string }>;
+			return BigInt(row?.now ?? "0");
+		};
+		const before = await databaseClock();
+		setSystemTime(new Date(Date.now() + CLIENT_AHEAD_MS));
+		let report: Awaited<ReturnType<typeof checkSessionStore>>;
+		let clientAtCheck: number;
+		try {
+			report = await checkSessionStore({ settings: Settings.isolated(), env, sessionId: HELD });
+			clientAtCheck = Date.now();
+		} finally {
+			setSystemTime();
+		}
+		const after = await databaseClock();
+		expect(report.read).toBe("row");
+		const readAt = BigInt(report.readAt ?? "0");
+		// The shift is real: the client's clock at the check is past every database reading around it.
+		expect(BigInt(clientAtCheck)).toBeGreaterThan(after);
+		expect({ atOrAfterBefore: readAt >= before, atOrBeforeAfter: readAt <= after }).toEqual({
+			atOrAfterBefore: true,
+			atOrBeforeAfter: true,
+		});
 	});
 });
 

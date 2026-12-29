@@ -787,6 +787,9 @@
 		"OMP_SESSION_EXCLUSIVE",
 		"PI_SESSION_ORIGIN"
 	],
+	"packages/coding-agent/src/session/sql-store-fault.ts": [
+		"PI_SESSION_STORE_FAULT"
+	],
 	"packages/coding-agent/src/spotlight/settings.ts": [
 		"PI_SPOTLIGHT_HOLDOUT",
 		"PI_SPOTLIGHT_SCORE_FREE",

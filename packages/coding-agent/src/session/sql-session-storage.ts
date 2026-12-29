@@ -52,6 +52,7 @@ import {
 import { eexist, enoent } from "./session-storage-errors";
 import type { SessionTitleUpdate } from "./session-title-slot";
 import { PG_CONDITIONAL_PARAMETERS, PG_REPAIR_RETRIES, pgOpening } from "./sql-session-postgres-settings";
+import { storeFault } from "./sql-store-fault";
 
 /**
  * Supported `bun:sql` adapter dialects. `Bun.SQL` reports this string on
@@ -930,9 +931,10 @@ interface LeaseQueries {
 	probe: Statement;
 	/**
 	 * `@sid`'s lease row read for a report (`SqlSessionStorage.readLease`): its
-	 * `holder` as stored, and `expiry`, the first database-clock millisecond at
+	 * `holder` as stored; `expiry`, the first database-clock millisecond at
 	 * which the takeover's expiry test (`claim`'s, `lockRow`'s) finds its
-	 * heartbeat expired. That test is strict: a heartbeat expires once it is
+	 * heartbeat expired; and `read_at`, the database clock when the statement
+	 * read the row. That test is strict: a heartbeat expires once it is
 	 * more than the expiry window behind the clock, so at heartbeat + window + 1.
 	 * A heartbeat more than one window ahead of the clock is expired already,
 	 * and its expiry is the clock's reading.
@@ -1365,6 +1367,8 @@ export interface SqlSessionLease {
 	holder: string;
 	/** The first database-clock millisecond since the epoch at which another store may take the lease over, as decimal digits. */
 	expiry: string;
+	/** The database clock, in milliseconds since the epoch as decimal digits, when the statement read the row. */
+	readAt: string;
 }
 
 /**
@@ -2030,7 +2034,8 @@ function run(
 	return executor.unsafe(
 		query.sql,
 		query.params.map(name => {
-			const value = values[name];
+			// `@now` is in a statement only in a `client_time` fault build (sql-store-fault.ts): the client's clock.
+			const value = name === "now" ? (values.now ?? Date.now()) : values[name];
 			if (value === undefined) throw new Error(`SqlSessionStorage: no value bound for @${name}`);
 			return value;
 		}),
@@ -3198,11 +3203,17 @@ function buildLeaseQueries(
 ): LeaseQueries {
 	const sql = (template: string): Statement => statement(adapter, template);
 	const mysql = adapter === "mysql";
+	const fault = storeFault();
+	if (fault && mysql) throw new Error(`SqlSessionStorage: the ${fault} store fault is for PostgreSQL test images only`);
+	const sessionMatch = fault === "session_match";
 	// Milliseconds since the epoch on the database clock, read when the
-	// statement runs: PostgreSQL's now() would be the transaction's start.
+	// statement runs: PostgreSQL's now() would be the transaction's start. A
+	// `client_time` fault build binds the client's clock instead (see `run`).
 	const now = mysql
 		? "CAST(UNIX_TIMESTAMP(NOW(3)) * 1000 AS SIGNED)"
-		: "(extract(epoch from clock_timestamp()) * 1000)::bigint";
+		: fault === "client_time"
+			? "CAST(@now AS bigint)"
+			: "(extract(epoch from clock_timestamp()) * 1000)::bigint";
 	const expired = `${now} - ${Math.trunc(expiryMs)}`;
 	// A heartbeat more than one expiry ahead of the database clock (another
 	// login wrote it, a clock jumped) is expired too. Written as `now + expiry`:
@@ -3218,10 +3229,17 @@ function buildLeaseQueries(
 	const sessionLock = (fn: string): string =>
 		`SELECT pg_catalog.${fn}(${PG_SESSION_LOCK_CLASS}, pg_catalog.hashtext(pg_catalog.textcat(${leaseKey}, @sid)))`;
 	const lockRow = `SELECT holder, CASE WHEN ${stale("heartbeat_at")} THEN 1 ELSE 0 END AS stale FROM ${leases} WHERE session_id = @sid`;
-	const heldRow = `SELECT holder FROM ${leases} WHERE session_id = @sid AND holder = @holder`;
-	const foreignRow = `SELECT holder FROM ${leases} WHERE session_id = @sid AND holder <> @holder AND NOT ${stale("heartbeat_at")}`;
+	// A `session_match` fault build matches a lease by its session alone; `no_fence` has fences that pass whatever
+	// the row says (sql-store-fault.ts).
+	const ownedBy = sessionMatch ? "" : " AND holder = @holder";
+	const holderAnd = sessionMatch ? "" : "holder = @holder AND ";
+	const heldRow = `SELECT holder FROM ${leases} WHERE session_id = @sid${ownedBy}`;
+	const foreignRow =
+		fault === "no_fence" || sessionMatch
+			? `SELECT holder FROM ${leases} WHERE session_id = @sid AND FALSE`
+			: `SELECT holder FROM ${leases} WHERE session_id = @sid AND holder <> @holder AND NOT ${stale("heartbeat_at")}`;
 	const sharedLock = sessionLock("pg_advisory_xact_lock_shared");
-	const heldFence = `${heldRow} FOR SHARE`;
+	const heldFence = fault === "no_fence" ? "SELECT CAST(@holder AS text) AS holder" : `${heldRow} FOR SHARE`;
 	// The sweep's marker is due once its heartbeat is over one sweep interval old, or that far ahead of the clock.
 	const sweepDue = (column: string) =>
 		`(${column} < ${now} - ${LEASE_SWEEP_INTERVAL_MS} OR ${column} > ${now} + ${LEASE_SWEEP_INTERVAL_MS})`;
@@ -3254,7 +3272,8 @@ function buildLeaseQueries(
 				"ON CONFLICT (session_id) DO UPDATE SET holder = excluded.holder, host = excluded.host, pid = excluded.pid, " +
 				`acquired_at = CASE WHEN ${leases}.holder = excluded.holder THEN ${leases}.acquired_at ` +
 				"ELSE excluded.acquired_at END, heartbeat_at = excluded.heartbeat_at " +
-				`WHERE ${stale(`${leases}.heartbeat_at`)} OR ${leases}.holder = excluded.holder RETURNING holder`,
+				(sessionMatch ? "" : `WHERE ${stale(`${leases}.heartbeat_at`)} OR ${leases}.holder = excluded.holder `) +
+				"RETURNING holder",
 		),
 		insert: sql(`INSERT INTO ${leases} (${columns}) VALUES (${values})`),
 		take: sql(
@@ -3263,12 +3282,11 @@ function buildLeaseQueries(
 		),
 		heartbeat: count =>
 			sql(
-				`UPDATE ${leases} SET heartbeat_at = ${now} WHERE holder = @holder AND session_id IN (${sessions(count)})` +
+				`UPDATE ${leases} SET heartbeat_at = ${now} WHERE ${holderAnd}session_id IN (${sessions(count)})` +
 					(mysql ? "" : " RETURNING session_id"),
 			),
-		heldBy: count =>
-			sql(`SELECT session_id FROM ${leases} WHERE holder = @holder AND session_id IN (${sessions(count)})`),
-		release: sql(`DELETE FROM ${leases} WHERE session_id = @sid AND holder = @holder`),
+		heldBy: count => sql(`SELECT session_id FROM ${leases} WHERE ${holderAnd}session_id IN (${sessions(count)})`),
+		release: sql(`DELETE FROM ${leases} WHERE session_id = @sid${ownedBy}`),
 		claimLock: mysql ? undefined : sql(`${sessionLock("pg_try_advisory_xact_lock")} AS locked`),
 		fenceLock: mysql ? undefined : sql(sharedLock),
 		held: sql(heldFence),
@@ -3278,7 +3296,10 @@ function buildLeaseQueries(
 			: (claimed, sid, holder) => {
 					if (!CANONICAL_SESSION_ID_RE.test(sid) || !HOLDER_RE.test(holder)) return undefined;
 					const literal = (template: string): string =>
-						template.replaceAll("@sid", `'${sid}'`).replaceAll("@holder", `'${holder}'`);
+						template
+							.replaceAll("@sid", `'${sid}'`)
+							.replaceAll("@holder", `'${holder}'`)
+							.replaceAll("@now", String(Date.now()));
 					return claimed ? [literal(heldFence)] : [literal(sharedLock), literal(foreignRow)];
 				},
 		// MySQL 8 and MariaDB refuse a NOWAIT locking read at once instead of waiting; the store retries it within its
@@ -3313,8 +3334,9 @@ function buildLeaseQueries(
 		// `stale`'s first disjunct holds once the clock passes heartbeat + window; its second already holds for a
 		// heartbeat ahead of `future`, which is tested first so the sum never meets a heartbeat near bigint's maximum.
 		read: sql(
-			`SELECT holder, CASE WHEN heartbeat_at > ${future} THEN ${now} ` +
-				`ELSE heartbeat_at + ${Math.trunc(expiryMs) + 1} END AS expiry FROM ${leases} WHERE session_id = @sid`,
+			`SELECT ${sessionMatch ? "CAST(@holder AS text) AS holder" : "holder"}, CASE WHEN heartbeat_at > ${future} ` +
+				`THEN ${now} ELSE heartbeat_at + ${Math.trunc(expiryMs) + 1} END AS expiry, ${now} AS read_at ` +
+				`FROM ${leases} WHERE session_id = @sid`,
 		),
 		sweepMarker: mysql
 			? sql(
@@ -3754,8 +3776,9 @@ export class SqlSessionStorage extends IndexedSessionStorage {
 	 * refreshed or written. `holder` is the row's, `expiry` the first
 	 * database-clock millisecond at which another store may take the lease
 	 * over, as the database computes it with this store's expiry window (see
-	 * `LeaseQueries.read`), in the decimal digits it returned. Rejects with
-	 * the driver's error, and on SQLite, which keeps no lease rows.
+	 * `LeaseQueries.read`), and `readAt` the database clock in the statement
+	 * that read the row, each in the decimal digits the database returned.
+	 * Rejects with the driver's error, and on SQLite, which keeps no lease rows.
 	 */
 	readLease(sessionId: string): Promise<SqlSessionLease | undefined> {
 		return this.#backend.readLease(sessionId);
@@ -4816,11 +4839,12 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		if (!lease) throw new Error("SqlSessionStorage: a SQLite store keeps no lease rows to read");
 		const opening = this.#pendingOpen();
 		if (opening) await opening;
-		const [row] = (await this.#readOne("readLease", lease.read, { sid: sessionId })) as Array<{
+		const [row] = (await this.#readOne("readLease", lease.read, { sid: sessionId, holder: this.#holder })) as Array<{
 			holder: string;
 			expiry: number | bigint | string;
+			read_at: number | bigint | string;
 		}>;
-		return row ? { holder: row.holder, expiry: String(row.expiry) } : undefined;
+		return row ? { holder: row.holder, expiry: String(row.expiry), readAt: String(row.read_at) } : undefined;
 	}
 
 	/** Take the SQLite OS lock of `sessionId`, or share this process's; `null` while another process holds it. */

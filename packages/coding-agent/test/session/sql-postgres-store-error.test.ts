@@ -11,133 +11,11 @@
  */
 import { afterEach, describe, expect, it } from "bun:test";
 import { PostgresStoreClient, storeError } from "@oh-my-pi/pi-coding-agent/session/sql-postgres-client";
-import type { Socket } from "bun";
 import postgres from "postgres";
+import { type Answer, type Fatal, type FakePostgres, fakePostgres } from "../helpers/fake-postgres";
 
-const encoder = new TextEncoder();
-
-function cString(text: string): Uint8Array {
-	return encoder.encode(`${text}\0`);
-}
-
-function concat(parts: Uint8Array[]): Uint8Array {
-	const out = new Uint8Array(parts.reduce((total, part) => total + part.byteLength, 0));
-	let offset = 0;
-	for (const part of parts) {
-		out.set(part, offset);
-		offset += part.byteLength;
-	}
-	return out;
-}
-
-/** A backend message: its type byte, its length (itself included) in 4 bytes, then its body. */
-function backend(type: string, body: Uint8Array): Uint8Array {
-	const out = new Uint8Array(5 + body.byteLength);
-	out[0] = type.charCodeAt(0);
-	new DataView(out.buffer).setInt32(1, 4 + body.byteLength);
-	out.set(body, 5);
-	return out;
-}
-
-const AUTHENTICATION_OK = backend("R", new Uint8Array(4));
-const readyForQuery = (status: "I" | "T") => backend("Z", encoder.encode(status));
-function fatal(sqlstate: string, text: string): Uint8Array {
-	return backend(
-		"E",
-		concat([cString("SFATAL"), cString("VFATAL"), cString(`C${sqlstate}`), cString(`M${text}`), new Uint8Array(1)]),
-	);
-}
-
-const IDLE_ENDED = { sqlstate: "25P03", text: "terminating connection due to idle-in-transaction timeout" };
-const TERMINATED = { sqlstate: "57P01", text: "terminating connection due to administrator command" };
-type Fatal = typeof IDLE_ENDED;
-
-/** How the fake answers a simple query: a command tag and the transaction status after it, a `FATAL`, or a cut. */
-type Answer = { tag: string; status: "I" | "T" } | { fatal: Fatal } | "cut";
-
-interface FakeConnection {
-	readonly socket: Socket<FakeState>;
-	readonly closed: Promise<void>;
-}
-
-interface FakeState {
-	buffer: Uint8Array;
-	starting: boolean;
-	closed: PromiseWithResolvers<void>;
-}
-
-/**
- * A PostgreSQL server that trusts every login, answers each simple query as `answer` says, and can end a
- * connection with a `FATAL` while no statement is in flight, as a server does to a transaction left idle.
- */
-function fakePostgres(answer: (query: string) => Answer) {
-	const connections: FakeConnection[] = [];
-	const queries: string[] = [];
-	const waits: Array<{ count: number; resolve: () => void }> = [];
-	const listener = Bun.listen<FakeState>({
-		hostname: "127.0.0.1",
-		port: 0,
-		socket: {
-			open(socket) {
-				const closed = Promise.withResolvers<void>();
-				socket.data = { buffer: new Uint8Array(0), starting: true, closed };
-				connections.push({ socket, closed: closed.promise });
-				for (const wait of waits.filter(wait => connections.length >= wait.count)) wait.resolve();
-			},
-			data(socket, data) {
-				const state = socket.data;
-				state.buffer = concat([state.buffer, new Uint8Array(data)]);
-				for (;;) {
-					const view = new DataView(state.buffer.buffer, state.buffer.byteOffset, state.buffer.byteLength);
-					if (state.starting) {
-						if (state.buffer.byteLength < 8 || state.buffer.byteLength < view.getInt32(0)) return;
-						state.buffer = state.buffer.subarray(view.getInt32(0));
-						state.starting = false;
-						socket.write(concat([AUTHENTICATION_OK, readyForQuery("I")]));
-						continue;
-					}
-					if (state.buffer.byteLength < 5 || state.buffer.byteLength < 1 + view.getInt32(1)) return;
-					const type = String.fromCharCode(state.buffer[0] as number);
-					const body = state.buffer.subarray(5, 1 + view.getInt32(1));
-					state.buffer = state.buffer.subarray(1 + view.getInt32(1));
-					if (type === "X") return void socket.end();
-					if (type !== "Q") throw new Error(`the fake server answers simple queries only, not ${type}`);
-					const query = new TextDecoder().decode(body.subarray(0, body.indexOf(0)));
-					queries.push(query);
-					const reply = answer(query);
-					if (reply === "cut") return void socket.end();
-					if ("fatal" in reply) {
-						socket.end(fatal(reply.fatal.sqlstate, reply.fatal.text));
-						return;
-					}
-					socket.write(concat([backend("C", cString(reply.tag)), readyForQuery(reply.status)]));
-				}
-			},
-			close(socket) {
-				socket.data.closed.resolve();
-			},
-		},
-	});
-	return {
-		url: `postgres://fake@127.0.0.1:${listener.port}/fake?sslmode=disable`,
-		queries,
-		/** End the newest connection with `error` while no statement is in flight; resolves once the fake's socket closed, which says nothing of when the client reads it. */
-		async endIdle(error: Fatal): Promise<void> {
-			const connection = connections.at(-1);
-			if (!connection) throw new Error("no connection to end");
-			connection.socket.end(fatal(error.sqlstate, error.text));
-			await connection.closed;
-		},
-		/** Resolves once `count` connections have opened. */
-		opened(count: number): Promise<void> {
-			const { promise, resolve } = Promise.withResolvers<void>();
-			if (connections.length >= count) resolve();
-			else waits.push({ count, resolve });
-			return promise;
-		},
-		stop: () => listener.stop(true),
-	};
-}
+const IDLE_ENDED: Fatal = { sqlstate: "25P03", text: "terminating connection due to idle-in-transaction timeout" };
+const TERMINATED: Fatal = { sqlstate: "57P01", text: "terminating connection due to administrator command" };
 
 /** Answers `BEGIN` and `UPDATE …` as a server does, and `COMMIT` as `commit` says (postgres.js's own `begin` sends them in lower case). */
 function transactionAnswers(commit: Answer): (query: string) => Answer {
@@ -331,7 +209,7 @@ describe("the SQL session store's PostgreSQL client, when the server ends a conn
 		 * End `fake`'s connection, which `client` holds reserved, with `error`, and wait until the client has read
 		 * the close: its pool, of one connection, opens another only then.
 		 */
-		async function endIdle(client: PostgresStoreClient, fake: ReturnType<typeof fakePostgres>, error: Fatal) {
+		async function endIdle(client: PostgresStoreClient, fake: FakePostgres, error: Fatal) {
 			await fake.endIdle(error);
 			void client.unsafe("BEGIN").catch(() => undefined);
 			await fake.opened(2);
