@@ -12,7 +12,7 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type { DaemonSnapshot } from "@oh-my-pi/pi-tui/tools/daemon";
 import { TempDir } from "@oh-my-pi/pi-utils";
-import { createDaemonBrokerClient, type DaemonBrokerClient } from "../../src/launch/client";
+import { createDaemonBrokerClientAtRuntime, type DaemonBrokerClient } from "../../src/launch/client";
 import type { DaemonRpcResult } from "../../src/launch/protocol";
 import { startBroker } from "./helpers";
 
@@ -79,7 +79,7 @@ describe("daemon broker after a forward step of the wall clock", () => {
 			const projectDir = path.join(tempDir.path(), "project");
 			const runtimeDir = path.join(tempDir.path(), "runtime");
 			await fs.mkdir(projectDir);
-			const client = await createDaemonBrokerClient(projectDir, { runtimeDir, idleGraceMs: 5_000 });
+			const client = await createDaemonBrokerClientAtRuntime(projectDir, { runtimeDir, idleGraceMs: 5_000 });
 			const { finished: broker } = await startBroker(client, projectDir, runtimeDir);
 			let pid: number | undefined;
 			try {
@@ -117,7 +117,7 @@ describe("daemon broker after a forward step of the wall clock", () => {
 		const runtimeDir = path.join(tempDir.path(), "runtime");
 		await fs.mkdir(projectDir);
 		let pid: number | undefined;
-		const first = await createDaemonBrokerClient(projectDir, { runtimeDir, idleGraceMs: 5_000 });
+		const first = await createDaemonBrokerClientAtRuntime(projectDir, { runtimeDir, idleGraceMs: 5_000 });
 		const { finished: firstBroker } = await startBroker(first, projectDir, runtimeDir);
 		try {
 			pid = await startSleep(first, projectDir, true);
@@ -127,7 +127,7 @@ describe("daemon broker after a forward step of the wall clock", () => {
 			await firstBroker;
 		}
 		const stepped = stepTheWallClock();
-		const client = await createDaemonBrokerClient(projectDir, { runtimeDir, idleGraceMs: 5_000 });
+		const client = await createDaemonBrokerClientAtRuntime(projectDir, { runtimeDir, idleGraceMs: 5_000 });
 		const { finished: broker } = await startBroker(client, projectDir, runtimeDir);
 		try {
 			const recovered = (await snapshotOf(client))?.state;
@@ -151,7 +151,7 @@ describe("daemon broker and client after a backward step of the wall clock", () 
 		const { projectDir, runtimeDir } = dirs(tempDir.path());
 		await fs.mkdir(projectDir);
 		const previousTitle = process.title;
-		const client = await createDaemonBrokerClient(projectDir, { runtimeDir, idleGraceMs: 5_000 });
+		const client = await createDaemonBrokerClientAtRuntime(projectDir, { runtimeDir, idleGraceMs: 5_000 });
 		const { finished: broker } = await startBroker(client, projectDir, runtimeDir);
 		let stepped: { undo(): void } | undefined;
 		let pid: number | undefined;
@@ -186,7 +186,7 @@ describe("daemon broker and client after a backward step of the wall clock", () 
 		const { projectDir, runtimeDir } = dirs(tempDir.path());
 		await fs.mkdir(projectDir);
 		const previousTitle = process.title;
-		const client = await createDaemonBrokerClient(projectDir, { runtimeDir, idleGraceMs: 5_000 });
+		const client = await createDaemonBrokerClientAtRuntime(projectDir, { runtimeDir, idleGraceMs: 5_000 });
 		const { finished: broker } = await startBroker(client, projectDir, runtimeDir, {
 			restartBackoffBaseMs: BACKOFF_BASE_MS,
 		});
@@ -247,7 +247,7 @@ describe("daemon broker and client after a backward step of the wall clock", () 
 		using tempDir = TempDir.createSync("@omp-launch-clockstep-connect-");
 		const { projectDir, runtimeDir } = dirs(tempDir.path());
 		await fs.mkdir(projectDir);
-		const client = await createDaemonBrokerClient(projectDir, { runtimeDir, idleGraceMs: 5_000 });
+		const client = await createDaemonBrokerClientAtRuntime(projectDir, { runtimeDir, idleGraceMs: 5_000 });
 		const realSpawn = Bun.spawn;
 		let stepped: { undo(): void } | undefined;
 		// What the client spawns as its broker binds no socket, so the client waits for one until

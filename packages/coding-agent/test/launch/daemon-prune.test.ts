@@ -3,7 +3,7 @@ import * as fs from "node:fs/promises";
 import * as net from "node:net";
 import * as path from "node:path";
 import { TempDir } from "@oh-my-pi/pi-utils";
-import { createDaemonBrokerClient } from "../../src/launch/client";
+import { createDaemonBrokerClientAtRuntime } from "../../src/launch/client";
 import { daemonBrokerEndpoint } from "../../src/launch/paths";
 import {
 	hasLiveDaemonProjectPresence,
@@ -160,7 +160,7 @@ describe("pruneDeadDaemonRuntimeDirs", () => {
 		const current = path.join(daemons, "bbbbbbbbbbbbbbbb");
 		await fs.mkdir(projectDir, { recursive: true });
 		await fs.mkdir(current, { recursive: true });
-		const owner = await createDaemonBrokerClient(projectDir, { runtimeDir: live, idleGraceMs: 5_000 });
+		const owner = await createDaemonBrokerClientAtRuntime(projectDir, { runtimeDir: live, idleGraceMs: 5_000 });
 		try {
 			await owner.request({ op: "ping" });
 			// Seen from another PID namespace sharing this directory, the broker's
@@ -174,7 +174,7 @@ describe("pruneDeadDaemonRuntimeDirs", () => {
 
 			await pruneDeadDaemonRuntimeDirs(current);
 
-			const fresh = await createDaemonBrokerClient(projectDir, { runtimeDir: live });
+			const fresh = await createDaemonBrokerClientAtRuntime(projectDir, { runtimeDir: live });
 			try {
 				const ping = await fresh.request({ op: "ping" });
 				if (ping.op !== "ping") throw new Error(`unexpected daemon result ${ping.op}`);

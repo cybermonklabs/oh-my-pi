@@ -5,7 +5,16 @@ import * as net from "node:net";
 import * as os from "node:os";
 import * as path from "node:path";
 import { FileLock, IpcConnection, IpcServer, Process, type PtyRunResult, PtySession } from "@oh-my-pi/pi-natives";
-import { isEnoent, isRecord, logger, postmortem, procmgr, sanitizeText, setProcessName } from "@oh-my-pi/pi-utils";
+import {
+	isEnoent,
+	isRecord,
+	logger,
+	postmortem,
+	procmgr,
+	sanitizeText,
+	setProcessName,
+	SHARED_DAEMON_ENV_VERSION,
+} from "@oh-my-pi/pi-utils";
 import { TerminalQueryResponder } from "@oh-my-pi/pi-utils/vterm";
 import { hostHasInheritableConsole } from "../eval/py/spawn-options";
 import { replaceFileWithRetry } from "../utils/atomic-file";
@@ -922,7 +931,7 @@ class DaemonBroker {
 	): Promise<DaemonRpcResult> {
 		switch (operation.op) {
 			case "ping":
-				return { op: "ping", projectDir: this.#projectDir };
+				return { op: "ping", projectDir: this.#projectDir, environmentContract: SHARED_DAEMON_ENV_VERSION };
 			case "start":
 				return this.#start(operation.spec, operation.owner, operation.replace, operation.awaitReady);
 			case "open":
@@ -1297,6 +1306,7 @@ class DaemonBroker {
 		const options = {
 			cwd: record.spec.cwd,
 			env: managedDaemonEnv({ TERM: "xterm-256color", ...record.spec.env }),
+			exactEnv: true,
 			cols: DAEMON_PTY_COLUMNS,
 			rows: DAEMON_PTY_ROWS,
 		};

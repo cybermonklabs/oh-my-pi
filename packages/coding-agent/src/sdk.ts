@@ -123,6 +123,7 @@ import {
 import { createAnnotationsAPI } from "./extensibility/custom-commands/bundled/annotate/api";
 import { discoverCustomToolPaths, loadCustomTools, type ToolPathWithSource } from "./extensibility/custom-tools";
 import type { CustomTool, CustomToolContext, CustomToolSessionEvent } from "./extensibility/custom-tools/types";
+import { extensionEnvironment } from "./extensibility/extensions/loader";
 import {
 	bindPreparedExtensions,
 	discoverAndLoadExtensions,
@@ -3017,6 +3018,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			taskDepth: options.taskDepth ?? 0,
 			getSessionFile: () => sessionManager.getSessionFile() ?? null,
 			sessionManager,
+			get shellEnvironment() {
+				return session?.extensionRunner?.shellEnvironment ?? extensionEnvironment(extensionsResult.runtime);
+			},
 			getEvalKernelOwnerId: () => evalKernelOwnerId,
 			getEvalSessionId: () => session?.getEvalSessionId() ?? defaultEvalSessionId(toolSession),
 			assertEvalExecutionAllowed: () => session?.assertEvalExecutionAllowed(),
@@ -3249,6 +3253,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			if (event.type === "connecting" && event.serverNames.length === 0) return;
 			eventBus.emit(MCP_CONNECTION_STATUS_EVENT_CHANNEL, event);
 		};
+		const getMcpSessionEnvironment = () => toolSession.shellEnvironment;
 		const mcpDiscoverOptions = {
 			onStatus: onMCPStatus,
 			startupTimeoutMs: cfgMcpStartupTimeoutMs.get(settings),
@@ -3266,6 +3271,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				ownedMcpManager = deferredMCPManager;
 				mcpManager = deferredMCPManager;
 				deferredMCPManager.setAuthStorage(authStorage);
+				deferredMCPManager.setSessionEnvironment(getMcpSessionEnvironment);
 				toolSession.mcpManager = deferredMCPManager;
 
 				if (cfgMcpNotifications.get(settings)) {
@@ -3313,6 +3319,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					...mcpDiscoverOptions,
 					cacheStorage: settings.getStorage(),
 					authStorage,
+					getSessionEnvironment: getMcpSessionEnvironment,
 				});
 				const discoveredMCPManager = mcpResult.manager;
 				ownedMcpManager = discoveredMCPManager;
@@ -3353,7 +3360,11 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			// execution back through the parent — wrong for isolated tasks and for
 			// pending-action queueing.
 			const customToolsLoadResult = await logger.time("loadCustomTools", () =>
-				loadCustomTools(customToolPaths, cwd, builtInToolNames, action => queueResolveHandler(toolSession, action)),
+				extensionEnvironment(extensionsResult.runtime).run(() =>
+					loadCustomTools(customToolPaths, cwd, builtInToolNames, action =>
+						queueResolveHandler(toolSession, action),
+					),
+				),
 			);
 			for (const { path, error } of customToolsLoadResult.errors) {
 				logger.error("Custom tool load failed", { path, error });

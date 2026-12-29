@@ -1,13 +1,14 @@
-import { $env, logger } from "@oh-my-pi/pi-utils";
+import { logger, stableStringifyJson } from "@oh-my-pi/pi-utils";
 import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
 import { $ } from "bun";
-import { Settings } from "../config/settings";
+import { sharedProgramEnv } from "@oh-my-pi/pi-utils/env";
 import {
 	enumeratePythonRuntimes,
 	type PythonRuntime,
+	filterEnv,
 	resolveExplicitPythonRuntime,
-	resolvePythonBaseEnv,
 } from "../eval/py/runtime";
+import { cfgEvalEnvPassthrough } from "../eval/settings";
 import type { ToolSession } from "../tools";
 import { cfgIdaInstall } from "./install";
 import { cfgIdaPython } from "./settings";
@@ -44,10 +45,15 @@ export function resolveIdaRuntime(session: ToolSession): Promise<IdaRuntime> {
 		);
 	}
 	const python = cfgIdaPython.get(session.settings)?.trim() || undefined;
-	const key = `${python ?? ""}\0${installDir}\0${session.cwd}`;
+	// The probe and serialized worker environment are both shared. Apply passthrough
+	// to the launch environment so it cannot reintroduce a session's credential path.
+	const cleanEnv = sharedProgramEnv();
+	const env = filterEnv(cleanEnv, cfgEvalEnvPassthrough.get(session.settings));
+	const idaUsr = cleanEnv.IDAUSR;
+	const key = stableStringifyJson([python, installDir, session.cwd, env, idaUsr]);
 	const cached = runtimes.get(key);
 	if (cached) return cached;
-	const promise = probeIdaRuntime(python, installDir, session.cwd);
+	const promise = probeIdaRuntime(python, installDir, session.cwd, env, idaUsr);
 	runtimes.set(key, promise);
 	promise.catch(() => {
 		if (runtimes.get(key) === promise) runtimes.delete(key);
@@ -55,14 +61,19 @@ export function resolveIdaRuntime(session: ToolSession): Promise<IdaRuntime> {
 	return promise;
 }
 
-async function probeIdaRuntime(python: string | undefined, installDir: string, cwd: string): Promise<IdaRuntime> {
-	const baseEnv = resolvePythonBaseEnv(await Settings.init());
+async function probeIdaRuntime(
+	python: string | undefined,
+	installDir: string,
+	cwd: string,
+	baseEnv: Record<string, string | undefined>,
+	idaUsr: string | undefined,
+): Promise<IdaRuntime> {
 	const candidates: PythonRuntime[] = python
 		? [resolveExplicitPythonRuntime(python, cwd, baseEnv)]
 		: enumeratePythonRuntimes(cwd, baseEnv);
 
 	for (const candidate of candidates) {
-		if (await probeCandidate(candidate)) return buildRuntime(candidate, installDir);
+		if (await probeCandidate(candidate)) return buildRuntime(candidate, installDir, idaUsr);
 	}
 
 	const paths = candidates.length > 0 ? candidates.map(c => c.pythonPath).join(", ") : "none";
@@ -81,7 +92,7 @@ async function probeCandidate(candidate: PythonRuntime): Promise<boolean> {
 	}
 }
 
-function buildRuntime(candidate: PythonRuntime, installDir: string): IdaRuntime {
+function buildRuntime(candidate: PythonRuntime, installDir: string, idaUsr: string | undefined): IdaRuntime {
 	const env: Record<string, string> = {};
 	for (const key in candidate.env) {
 		const value = candidate.env[key];
@@ -90,7 +101,6 @@ function buildRuntime(candidate: PythonRuntime, installDir: string): IdaRuntime 
 	env.PYTHONUNBUFFERED = "1";
 	env.PYTHONIOENCODING = "utf-8";
 	env.IDADIR = installDir;
-	const idaUsr = $env.IDAUSR;
 	if (idaUsr) env.IDAUSR = idaUsr;
 	return { pythonPath: candidate.pythonPath, env };
 }

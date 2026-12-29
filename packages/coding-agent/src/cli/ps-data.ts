@@ -16,7 +16,7 @@ import {
 	getProjectDir,
 	isEnoent,
 } from "@oh-my-pi/pi-utils";
-import { createDaemonBrokerClient, type DaemonBrokerClient } from "../launch/client";
+import { createDaemonBrokerClientAtRuntime, type DaemonBrokerClient } from "../launch/client";
 import { canonicalProjectDir, daemonRuntimeDir, readDaemonScopeMeta, readStoredDaemonRecord } from "../launch/paths";
 import { readLiveDaemonBrokerPid } from "../launch/presence";
 import type { DaemonSnapshot, DaemonSpec } from "@oh-my-pi/pi-tui/tools/daemon";
@@ -132,7 +132,7 @@ async function resolveScopeProjectDir(runtimeDir: string): Promise<string | unde
  * The caller owns the returned client and must close it.
  */
 export async function scopeClient(scope: PsScope): Promise<DaemonBrokerClient> {
-	return createDaemonBrokerClient(scope.projectDir ?? scope.runtimeDir, { runtimeDir: scope.runtimeDir });
+	return createDaemonBrokerClientAtRuntime(scope.projectDir ?? scope.runtimeDir, { runtimeDir: scope.runtimeDir });
 }
 
 /**

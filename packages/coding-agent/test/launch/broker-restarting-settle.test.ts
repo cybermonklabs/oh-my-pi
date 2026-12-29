@@ -8,7 +8,7 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { Process } from "@oh-my-pi/pi-natives";
 import { TempDir } from "@oh-my-pi/pi-utils";
-import { createDaemonBrokerClient, type DaemonBrokerClient } from "../../src/launch/client";
+import { createDaemonBrokerClientAtRuntime, type DaemonBrokerClient } from "../../src/launch/client";
 import { expectNoBrokerLeft, expectOwnBroker, startBroker } from "./helpers";
 import { type DaemonSnapshot } from "@oh-my-pi/pi-tui/tools/daemon";
 
@@ -50,7 +50,7 @@ describe("daemon broker restart settling", () => {
 
 		const previousTitle = process.title;
 		// Create the client (writes broker.token) before starting the broker, which reads that token.
-		const client = await createDaemonBrokerClient(projectDir, { runtimeDir, idleGraceMs: 5_000 });
+		const client = await createDaemonBrokerClientAtRuntime(projectDir, { runtimeDir, idleGraceMs: 5_000 });
 		const broker = await startBroker(client, projectDir, runtimeDir, {
 			restartBackoffBaseMs: RESTART_BACKOFF_BASE_MS,
 		});
@@ -111,7 +111,7 @@ describe("daemon broker restart settling", () => {
 		const projectDir = path.join(tempDir.path(), "project");
 		const runtimeDir = path.join(tempDir.path(), "runtime");
 		await fs.mkdir(projectDir);
-		const client = await createDaemonBrokerClient(projectDir, { runtimeDir, idleGraceMs: 5_000 });
+		const client = await createDaemonBrokerClientAtRuntime(projectDir, { runtimeDir, idleGraceMs: 5_000 });
 		const previousTitle = process.title;
 		const broker = await startBroker(client, projectDir, runtimeDir, { restartBackoffBaseMs: 5_000 });
 		const name = "stopped-during-backoff";
@@ -184,7 +184,7 @@ describe("daemon broker restart settling", () => {
 		const name = "recovered-crash";
 		let pid: number | undefined;
 
-		const firstClient = await createDaemonBrokerClient(projectDir, { runtimeDir, idleGraceMs: 5_000 });
+		const firstClient = await createDaemonBrokerClientAtRuntime(projectDir, { runtimeDir, idleGraceMs: 5_000 });
 		const firstBroker = await startBroker(firstClient, projectDir, runtimeDir);
 		try {
 			const started = await firstClient.request({
@@ -211,7 +211,7 @@ describe("daemon broker restart settling", () => {
 		}
 		await expectNoBrokerLeft(runtimeDir);
 
-		const secondClient = await createDaemonBrokerClient(projectDir, { runtimeDir, idleGraceMs: 5_000 });
+		const secondClient = await createDaemonBrokerClientAtRuntime(projectDir, { runtimeDir, idleGraceMs: 5_000 });
 		const secondBroker = await startBroker(secondClient, projectDir, runtimeDir);
 		try {
 			const recovered = await snapshotOf(secondClient, name);

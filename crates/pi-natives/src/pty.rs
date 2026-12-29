@@ -60,6 +60,9 @@ pub struct PtyStartOptions<'env> {
 	pub cwd:        Option<String>,
 	/// Environment variables for this command.
 	pub env:        Option<HashMap<String, String>>,
+	/// Use only `env` for the child. A shared broker uses this to prevent
+	/// variables it filtered out from reappearing from its OS environment.
+	pub exact_env:  Option<bool>,
 	/// Timeout in milliseconds before cancelling.
 	pub timeout_ms: Option<u32>,
 	/// Abort signal for cancelling the operation.
@@ -84,6 +87,8 @@ pub struct PtyArgvStartOptions<'env> {
 	pub cwd:         Option<String>,
 	/// Environment variables for this command.
 	pub env:         Option<HashMap<String, String>>,
+	/// Use only `env` for the child, as in `PtyStartOptions::exact_env`.
+	pub exact_env:   Option<bool>,
 	/// Timeout in milliseconds before cancelling.
 	pub timeout_ms:  Option<u32>,
 	/// Abort signal for cancelling the operation.
@@ -121,6 +126,7 @@ struct PtyRunConfig {
 	command:   PtyCommand,
 	cwd:       Option<String>,
 	env:       Option<HashMap<String, String>>,
+	exact_env: bool,
 	cols:      u16,
 	rows:      u16,
 	tool_nice: bool,
@@ -221,6 +227,7 @@ impl PtySession {
 			command:   PtyCommand::Shell { command: options.command, shell: options.shell },
 			cwd:       options.cwd,
 			env:       options.env,
+			exact_env: options.exact_env.unwrap_or(false),
 			cols:      dimensions.cols,
 			rows:      dimensions.rows,
 			tool_nice: false,
@@ -248,6 +255,7 @@ impl PtySession {
 			},
 			cwd:       options.cwd,
 			env:       options.env,
+			exact_env: options.exact_env.unwrap_or(false),
 			cols:      dimensions.cols,
 			rows:      dimensions.rows,
 			tool_nice: options.tool_nice.unwrap_or(false),
@@ -433,12 +441,14 @@ fn run_pty_sync(
 	if let Some(cwd) = config.cwd.as_ref() {
 		cmd.cwd(cwd);
 	}
-	// `CommandBuilder` starts from this process's environment, so drop
-	// repo-location overrides before the explicit env below is applied: the
-	// terminal's `git` rediscovers the repository from `cwd`, while a
-	// caller-supplied value still wins.
-	for name in pi_shell::shell::GIT_REPO_LOCATION_ENV_VARS {
-		cmd.env_remove(name);
+	if config.exact_env {
+		cmd.env_clear();
+	} else {
+		// An inherited repository would override discovery from the child's cwd.
+		// An explicit env entry below can still select a repository deliberately.
+		for name in pi_shell::shell::GIT_REPO_LOCATION_ENV_VARS {
+			cmd.env_remove(name);
+		}
 	}
 	if let Some(env) = config.env.as_ref() {
 		for (key, value) in env {
@@ -998,14 +1008,16 @@ mod zombie_repro_tests {
 			let (tx, rx) = flume::unbounded();
 			let ct = task::CancelToken::new(Some(1), None);
 			let config = PtyRunConfig {
-				command: PtyCommand::Argv {
+				command:   PtyCommand::Argv {
 					application: STORM_CHILD_COMM.to_string(),
 					args:        vec!["5".to_string()],
 				},
-				cwd:     None,
-				env:     None,
-				cols:    80,
-				rows:    24,
+				cwd:       None,
+				env:       None,
+				exact_env: false,
+				cols:      80,
+				rows:      24,
+				tool_nice: false,
 			};
 			// Pre-spawn heartbeats bail with `Err`, so `Ok` means this iteration
 			// reached the post-spawn cancellation path.

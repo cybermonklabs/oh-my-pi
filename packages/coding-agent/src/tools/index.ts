@@ -2,6 +2,7 @@ import type { AgentOptions, AgentTelemetryConfig, AgentTool, AgentToolContext } 
 import type { EditStore } from "@oh-my-pi/pi-natives";
 import type { FetchImpl, ImageContent, Message, Model, ServiceTierByFamily, ToolChoice } from "@oh-my-pi/pi-ai";
 import { logger } from "@oh-my-pi/pi-utils";
+import type { SessionEnvironment } from "@oh-my-pi/pi-utils/session-environment";
 import type { AsyncJobManagerApi } from "../async/job-manager";
 import type { Rule } from "../capability/rule";
 import type { EffectiveExtensionRoots } from "../capability/types";
@@ -220,6 +221,8 @@ export interface AcceptedModelAlias {
 export interface ToolSession {
 	/** Current working directory */
 	cwd: string;
+	/** Session-local exports for the tool's child processes. */
+	shellEnvironment?: SessionEnvironment;
 	/** Cost gate of the session tree, forwarded to subagents. */
 	costGate?: CostGateApi;
 	/** Additional workspace directories beyond cwd (multi-root), forwarded to subagents. */

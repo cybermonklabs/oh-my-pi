@@ -268,6 +268,8 @@ async function startKernel(cwd: string, options: PythonExecutorOptions): Promise
 		cwd,
 		env: buildManagedKernelEnv(options),
 		signal: options.signal,
+		settings: options.toolSession?.settings,
+		shellEnvironment: options.toolSession?.shellEnvironment,
 		deadlineMs: options.deadlineMs,
 		interpreter: options.interpreter,
 	});
@@ -409,7 +411,10 @@ async function executeWithKernel(
 
 async function ensureKernelAvailable(cwd: string, options: PythonExecutorOptions): Promise<void> {
 	const availability = await waitForPromiseWithCancellation(
-		checkPythonKernelAvailability(cwd, options.interpreter),
+		checkPythonKernelAvailability(cwd, options.interpreter, {
+			settings: options.toolSession?.settings,
+			shellEnvironment: options.toolSession?.shellEnvironment,
+		}),
 		options,
 		PythonExecutionCancelledError,
 	);

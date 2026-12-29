@@ -583,14 +583,31 @@ export function getConfigRootDir(): string {
 	return dirs.configRoot;
 }
 
+/** Directory overrides set by the core setters, independent of later writes to process.env. */
+const coreDirectoryEnv: Record<string, string | undefined> = {};
+
+function setDirectoryEnv(name: string, value: string | undefined): void {
+	coreDirectoryEnv[name] = value;
+	if (value === undefined) delete Bun.env[name];
+	else Bun.env[name] = value;
+}
+
+/** Carry explicit profile and directory selection to shared workers, including resets. */
+export function applyCoreDirectoryEnv(env: Record<string, string>): void {
+	for (const [name, value] of Object.entries(coreDirectoryEnv)) {
+		if (value === undefined) delete env[name];
+		else env[name] = value;
+	}
+}
+
 /** Set the coding agent directory. Creates a fresh resolver, invalidating all cached paths. */
 export function setAgentDir(dir: string): void {
 	activeProfile = undefined;
 	dirs = new DirResolver({ agentDirOverride: dir });
-	process.env.PI_CODING_AGENT_DIR = dir;
+	setDirectoryEnv("PI_CODING_AGENT_DIR", dir);
 	preProfileAgentDirEnv = dir;
 	for (const key of PROFILE_ENV_KEYS) {
-		delete process.env[key];
+		setDirectoryEnv(key, undefined);
 	}
 }
 
@@ -618,6 +635,7 @@ export function __resetProfileSnapshotForTests(): void {
  * again too.
  */
 export function __resetDirsFromEnvForTests(): void {
+	for (const key of Object.keys(coreDirectoryEnv)) delete coreDirectoryEnv[key];
 	activeProfile = readProfileFromEnvSafe();
 	__resetProfileSnapshotForTests();
 	__resetNativesDirForTests();
@@ -635,25 +653,21 @@ export function setProfile(profile: string | undefined): void {
 		// entered the picture, not the state between two activations.
 		preProfileAgentDirEnv = resolvePreProfileAgentDir(
 			undefined,
-			process.env.PI_CODING_AGENT_DIR,
+			Bun.env.PI_CODING_AGENT_DIR,
 			readPiProfileFromEnvSafe(),
 		);
 	}
 	activeProfile = next;
 	if (activeProfile) {
 		dirs = new DirResolver({ profile: activeProfile });
-		process.env.OMP_PROFILE = activeProfile;
-		process.env.PI_PROFILE = activeProfile;
-		process.env.PI_CODING_AGENT_DIR = dirs.agentDir;
+		setDirectoryEnv("OMP_PROFILE", activeProfile);
+		setDirectoryEnv("PI_PROFILE", activeProfile);
+		setDirectoryEnv("PI_CODING_AGENT_DIR", dirs.agentDir);
 	} else {
 		for (const key of PROFILE_ENV_KEYS) {
-			delete process.env[key];
+			setDirectoryEnv(key, undefined);
 		}
-		if (preProfileAgentDirEnv === undefined) {
-			delete process.env.PI_CODING_AGENT_DIR;
-		} else {
-			process.env.PI_CODING_AGENT_DIR = preProfileAgentDirEnv;
-		}
+		setDirectoryEnv("PI_CODING_AGENT_DIR", preProfileAgentDirEnv);
 		dirs = new DirResolver({ agentDirOverride: preProfileAgentDirEnv });
 	}
 }
@@ -1217,20 +1231,26 @@ export function getMnemopiEmbedRuntimeDir(): string {
 	return dirs.rootSubdir(path.join("run", "mnemopi"), "state");
 }
 
-/** Root directory containing every per-project daemon runtime scope (~/.omp/run/daemons; XDG default: $XDG_STATE_HOME/omp/run/daemons). */
+/**
+ * Scope the broker and its shared endpoints by environment contract. Old clients keep their
+ * original scopes and leases, so ongoing services can drain without ever serving new clients.
+ */
+export const SHARED_DAEMON_ENV_VERSION = "clean-env-v1";
+
+/** Root directory containing every per-project daemon runtime scope. */
 export function getDaemonRuntimeRoot(): string {
-	return dirs.rootSubdir(path.join("run", "daemons"), "state");
+	return dirs.rootSubdir(path.join("run", SHARED_DAEMON_ENV_VERSION, "daemons"), "state");
 }
 
-/** Get the daemon runtime directory for a project (~/.omp/run/daemons/<hash>; XDG default: $XDG_STATE_HOME/omp/run/daemons/<hash>). */
+/** Get the current daemon runtime directory for a project. */
 export function getDaemonRuntimeDir(projectDir: string): string {
 	const key = Bun.hash.wyhash(path.resolve(projectDir)).toString(16).padStart(16, "0");
 	return path.join(getDaemonRuntimeRoot(), key);
 }
 
-/** Root directory containing every machine-global daemon service scope (~/.omp/run/daemons/global; XDG default: $XDG_STATE_HOME/omp/run/daemons/global). Shared across profiles. */
+/** Root directory containing every machine-global daemon service scope, shared across profiles. */
 export function getGlobalDaemonRuntimeRoot(): string {
-	return dirs.baseRootSubdir(path.join("run", "daemons", "global"), "state");
+	return dirs.baseRootSubdir(path.join("run", SHARED_DAEMON_ENV_VERSION, "daemons", "global"), "state");
 }
 
 /** Get a profile-independent runtime directory for a machine-global daemon service. */

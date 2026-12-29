@@ -11,7 +11,7 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { Process } from "@oh-my-pi/pi-natives";
 import { logger, TempDir } from "@oh-my-pi/pi-utils";
-import { createDaemonBrokerClient, type DaemonBrokerClient } from "../../src/launch/client";
+import { createDaemonBrokerClientAtRuntime, type DaemonBrokerClient } from "../../src/launch/client";
 import { expectNoBrokerLeft, expectOwnBroker, startBroker } from "./helpers";
 
 const NAME = "persist-backoff";
@@ -53,7 +53,7 @@ async function startSleep(client: DaemonBrokerClient, projectDir: string, detach
 
 /** A detached daemon, recorded by a broker that then exits, as an older broker recorded it: no mark. */
 async function recordUnpinnable(projectDir: string, runtimeDir: string, metaPath: string): Promise<Daemon> {
-	const first = await createDaemonBrokerClient(projectDir, { runtimeDir, idleGraceMs: 5_000 });
+	const first = await createDaemonBrokerClientAtRuntime(projectDir, { runtimeDir, idleGraceMs: 5_000 });
 	const firstBroker = await startBroker(first, projectDir, runtimeDir);
 	let daemon: Daemon;
 	try {
@@ -126,7 +126,7 @@ it("backs off a write that keeps failing, warns once, and writes once the disk t
 	let daemon: Daemon | undefined;
 	try {
 		daemon = await recordUnpinnable(projectDir, runtimeDir, metaPath);
-		const client = await createDaemonBrokerClient(projectDir, { runtimeDir, idleGraceMs: 5_000 });
+		const client = await createDaemonBrokerClientAtRuntime(projectDir, { runtimeDir, idleGraceMs: 5_000 });
 		const broker = await startBroker(client, projectDir, runtimeDir);
 		const writes = { n: 0 };
 		const realWrite = Bun.write;
@@ -192,7 +192,7 @@ it("times the backoff on the monotonic clock: a backward step of the wall clock 
 	let daemon: Daemon | undefined;
 	try {
 		daemon = await recordUnpinnable(projectDir, runtimeDir, metaPath);
-		const client = await createDaemonBrokerClient(projectDir, { runtimeDir, idleGraceMs: 5_000 });
+		const client = await createDaemonBrokerClientAtRuntime(projectDir, { runtimeDir, idleGraceMs: 5_000 });
 		const broker = await startBroker(client, projectDir, runtimeDir);
 		const realNow = Date.now.bind(Date);
 		let clockSpy: { mockRestore(): void } | undefined;
@@ -240,7 +240,7 @@ for (const detached of [false, true]) {
 		const { projectDir, runtimeDir, dir, metaPath } = paths(tempDir.path());
 		await fs.mkdir(projectDir);
 		const previousTitle = process.title;
-		const client = await createDaemonBrokerClient(projectDir, { runtimeDir, idleGraceMs: 5_000 });
+		const client = await createDaemonBrokerClientAtRuntime(projectDir, { runtimeDir, idleGraceMs: 5_000 });
 		const broker = await startBroker(client, projectDir, runtimeDir);
 		const { warned, restore: restoreWarnings } = countWarnings();
 		let daemon: Daemon | undefined;

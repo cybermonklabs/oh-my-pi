@@ -8,10 +8,13 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { $env, $whichAll, getPythonEnvDir } from "@oh-my-pi/pi-utils";
+import { SESSION_ENV_NAMES_ENV } from "@oh-my-pi/pi-utils/env";
+import type { SessionEnvironment } from "@oh-my-pi/pi-utils/session-environment";
 import type { Settings } from "../../config/settings";
 import { cfgEvalEnvPassthrough } from "../settings";
 
 const DEFAULT_ENV_ALLOWLIST = new Set([
+	SESSION_ENV_NAMES_ENV,
 	"PATH",
 	"HOME",
 	"USER",
@@ -178,8 +181,11 @@ export function filterEnv(
  * The environment a Python runtime starts from: the shell config's current environment,
  * filtered by {@link filterEnv} with the `eval.envPassthrough` names and prefixes.
  */
-export function resolvePythonBaseEnv(settings: Settings): Record<string, string | undefined> {
-	return filterEnv(settings.getShellConfig().env, cfgEvalEnvPassthrough.get(settings));
+export function resolvePythonBaseEnv(
+	settings: Settings,
+	shellEnvironment?: SessionEnvironment,
+): Record<string, string | undefined> {
+	return filterEnv(settings.getShellConfig(shellEnvironment).env, cfgEvalEnvPassthrough.get(settings));
 }
 
 /**
@@ -200,9 +206,9 @@ export function rebasePythonRuntime(
 /**
  * Detect virtual environment path from VIRTUAL_ENV or common locations.
  */
-export function resolveVenvPath(cwd: string): string | undefined {
-	if ($env.VIRTUAL_ENV) return $env.VIRTUAL_ENV;
-	if ($env.CONDA_PREFIX) return $env.CONDA_PREFIX;
+export function resolveVenvPath(cwd: string, env: NodeJS.ProcessEnv = $env): string | undefined {
+	if (env.VIRTUAL_ENV) return env.VIRTUAL_ENV;
+	if (env.CONDA_PREFIX) return env.CONDA_PREFIX;
 	const candidates = [path.join(cwd, ".venv"), path.join(cwd, "venv")];
 	for (const candidate of candidates) {
 		if (fs.existsSync(candidate)) {
@@ -293,7 +299,7 @@ export function enumeratePythonRuntimes(cwd: string, baseEnv: Record<string, str
 		runtimes.push(runtime);
 	};
 
-	const venvPath = baseEnv.VIRTUAL_ENV ?? resolveVenvPath(cwd);
+	const venvPath = resolveVenvPath(cwd, baseEnv);
 	if (venvPath) {
 		const binDir = venvBinDir(venvPath);
 		const pythonCandidate = path.join(binDir, process.platform === "win32" ? "python.exe" : "python");
@@ -312,7 +318,8 @@ export function enumeratePythonRuntimes(cwd: string, baseEnv: Record<string, str
 		});
 	}
 
-	for (const systemPath of [...$whichAll("python"), ...$whichAll("python3")]) {
+	const search = { PATH: baseEnv.PATH ?? "" };
+	for (const systemPath of [...$whichAll("python", search), ...$whichAll("python3", search)]) {
 		push({ pythonPath: systemPath, env: { ...baseEnv } });
 	}
 

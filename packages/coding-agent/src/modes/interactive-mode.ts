@@ -3636,6 +3636,8 @@ export class InteractiveMode implements InteractiveModeContext {
 		try {
 			verdict = await evaluateLoopCondition(condition, {
 				cwd: this.sessionManager.getCwd(),
+				settings,
+				shellEnvironment: this.session.extensionRunner?.shellEnvironment,
 				timeoutMs: cfgLoopConditionTimeoutMs.get(settings),
 				signal: controller.signal,
 				sessionId,

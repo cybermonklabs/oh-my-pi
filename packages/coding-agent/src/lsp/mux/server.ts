@@ -1,6 +1,7 @@
 import { type } from "@oh-my-pi/omptype";
 import { type IpcConnection, IpcServer } from "@oh-my-pi/pi-natives";
 import { isRecord, logger, postmortem, ptree, setProcessName } from "@oh-my-pi/pi-utils";
+import { sharedProgramEnv } from "@oh-my-pi/pi-utils/env";
 import { encodeMessageFrame, MessageFramer } from "../../jsonrpc/message-framing";
 import type { LspJsonRpcId, LspJsonRpcNotification, LspJsonRpcRequest, LspJsonRpcResponse } from "../types";
 import {
@@ -78,6 +79,14 @@ class Session {
 	}
 }
 
+/** The mux's endpoint and project bootstrap variables belong to the mux process alone. */
+function lspServerEnv(): Record<string, string> {
+	const env = sharedProgramEnv();
+	delete env[LSP_MUX_SOCKET_ENV];
+	delete env[LSP_MUX_PROJECT_DIR_ENV];
+	return env;
+}
+
 class ServerInstance {
 	readonly key: string;
 	readonly proc: ptree.ChildProcess<"pipe">;
@@ -103,7 +112,7 @@ class ServerInstance {
 		this.proc = ptree.spawn([params.command, ...params.args], {
 			cwd: params.cwd,
 			stdin: "pipe",
-			env: { ...Bun.env, ...params.env },
+			env: { ...lspServerEnv(), ...params.env },
 		});
 	}
 

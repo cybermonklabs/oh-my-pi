@@ -58,6 +58,8 @@ export async function runEvalShell(args: unknown, options: EvalShellBridgeOption
 	let length = 0;
 	let truncated = false;
 	const result = await executeBash(command, {
+		settings: session.settings,
+		shellEnvironment: session.shellEnvironment,
 		cwd: cwd ? resolveToCwd(cwd, session.cwd) : session.cwd,
 		// 0 disables the executor deadline: the cell's own deadline governs.
 		timeout: timeout === undefined ? 0 : timeout * 1000,

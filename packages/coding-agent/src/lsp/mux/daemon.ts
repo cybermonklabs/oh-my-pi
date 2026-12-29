@@ -202,6 +202,7 @@ let nextHandshakeId = 1;
 async function dialMuxServer(endpoint: string, params: MuxConnectParams): Promise<LspTransport> {
 	const link = new MuxLink(await IpcConnection.connect(endpoint, { framing: "raw", timeoutMs: CONNECT_TIMEOUT_MS }));
 	try {
+		if (!(await probeMuxLink(link))) throw new Error("LSP mux does not advertise the clean environment contract");
 		const { response, leftover } = await requestOnLink(
 			link,
 			{ jsonrpc: "2.0", id: `connect:${nextHandshakeId++}`, method: MUX_CONNECT_METHOD, params },
@@ -215,17 +216,21 @@ async function dialMuxServer(endpoint: string, params: MuxConnectParams): Promis
 	}
 }
 
+async function probeMuxLink(link: MuxLink): Promise<boolean> {
+	const { response } = await requestOnLink(
+		link,
+		{ jsonrpc: "2.0", id: "probe", method: MUX_PING_METHOD, params: null },
+		PROBE_TIMEOUT_MS,
+	);
+	return response.result === MUX_PING_RESULT;
+}
+
 /** True when a mux answers the ping handshake at `endpoint`. */
 async function probeMux(endpoint: string): Promise<boolean> {
 	try {
 		const link = new MuxLink(await IpcConnection.connect(endpoint, { framing: "raw", timeoutMs: PROBE_TIMEOUT_MS }));
 		try {
-			const { response } = await requestOnLink(
-				link,
-				{ jsonrpc: "2.0", id: "probe", method: MUX_PING_METHOD, params: null },
-				PROBE_TIMEOUT_MS,
-			);
-			return response.result === MUX_PING_RESULT;
+			return await probeMuxLink(link);
 		} finally {
 			link.connection.destroy();
 		}

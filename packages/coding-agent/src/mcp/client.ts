@@ -6,6 +6,7 @@
 import * as path from "node:path";
 import * as url from "node:url";
 import { getProjectDir, logger, untilAborted, withTimeout } from "@oh-my-pi/pi-utils";
+import type { SessionEnvironment } from "@oh-my-pi/pi-utils/session-environment";
 import { describeMCPTimeout, isMCPTimeoutEnabled, resolveMCPTimeoutMs } from "./timeout";
 import { createHttpTransport } from "./transports/http";
 import { LegacySseConnectionTimeoutError, createSseTransport } from "./transports/sse";
@@ -70,12 +71,16 @@ async function defaultRequestHandler(method: string, _params: unknown): Promise<
 /**
  * Create a transport for the given server config.
  */
-async function createTransport(config: MCPServerConfig, signal?: AbortSignal): Promise<MCPTransport> {
+async function createTransport(
+	config: MCPServerConfig,
+	signal?: AbortSignal,
+	sessionEnvironment?: SessionEnvironment,
+): Promise<MCPTransport> {
 	const serverType = config.type ?? "stdio";
 
 	switch (serverType) {
 		case "stdio":
-			return createStdioTransport(config as MCPStdioServerConfig, signal);
+			return createStdioTransport(config as MCPStdioServerConfig, signal, sessionEnvironment);
 		case "http":
 			return createHttpTransport(config as MCPHttpServerConfig);
 		case "sse":
@@ -153,6 +158,7 @@ export async function connectToServer(
 	config: MCPServerConfig,
 	options?: {
 		signal?: AbortSignal;
+		sessionEnvironment?: SessionEnvironment;
 		onNotification?: (method: string, params: unknown) => void;
 		onRequest?: (method: string, params: unknown) => Promise<unknown>;
 	},
@@ -171,7 +177,7 @@ export async function connectToServer(
 	};
 
 	const connect = async (): Promise<MCPServerConnection> => {
-		transport = await createTransport(config, signal);
+		transport = await createTransport(config, signal, options?.sessionEnvironment);
 		if (options?.onNotification) {
 			transport.onNotification = options.onNotification;
 		}

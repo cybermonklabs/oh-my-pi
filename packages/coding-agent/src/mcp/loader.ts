@@ -4,6 +4,7 @@
  * Integrates MCP tool discovery with the custom tools system.
  */
 import { logger } from "@oh-my-pi/pi-utils";
+import type { SessionEnvironment } from "@oh-my-pi/pi-utils/session-environment";
 import type { LoadedCustomTool } from "../extensibility/custom-tools/types";
 import { AgentStorage, type AgentStorageApi } from "../session/agent-storage";
 import type { AuthStorage } from "../session/auth-storage";
@@ -41,6 +42,7 @@ export interface MCPToolsLoadOptions {
 	cacheStorage?: AgentStorageApi | null;
 	/** Auth storage used to resolve OAuth credentials before initial MCP connect */
 	authStorage?: AuthStorage;
+	getSessionEnvironment?: () => SessionEnvironment | undefined;
 }
 
 async function resolveToolCache(storage: AgentStorageApi | null | undefined): Promise<MCPToolCache | null> {
@@ -64,6 +66,7 @@ async function resolveToolCache(storage: AgentStorageApi | null | undefined): Pr
 export async function discoverAndLoadMCPTools(cwd: string, options?: MCPToolsLoadOptions): Promise<MCPToolsLoadResult> {
 	const toolCache = await resolveToolCache(options?.cacheStorage);
 	const manager = new MCPManager(cwd, toolCache);
+	if (options?.getSessionEnvironment) manager.setSessionEnvironment(options.getSessionEnvironment);
 	if (options?.authStorage) {
 		manager.setAuthStorage(options.authStorage);
 	}

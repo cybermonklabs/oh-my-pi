@@ -1,7 +1,14 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { IpcConnection, ipcEndpoint } from "@oh-my-pi/pi-natives";
-import { getDaemonRuntimeDir, hasFsCode, isEacces, isEisdir, isEnoent } from "@oh-my-pi/pi-utils";
+import {
+	getDaemonRuntimeDir,
+	hasFsCode,
+	isEacces,
+	isEisdir,
+	isEnoent,
+	SHARED_DAEMON_ENV_VERSION,
+} from "@oh-my-pi/pi-utils";
 
 /** Resolve the private runtime directory shared by omp processes in one project directory. */
 export { getDaemonRuntimeDir as daemonRuntimeDir };
@@ -84,9 +91,14 @@ export async function readStoredDaemonRecord(dir: string): Promise<StoredDaemonR
 	return { meta, spec, legacyLayout: false };
 }
 
-/** Resolve the Unix socket or Windows named pipe used by one daemon broker scope. */
+/** An override identifies a parent directory so legacy brokers can drain with their own records and lease. */
+export function explicitDaemonRuntimeDir(runtimeDir: string): string {
+	return path.join(runtimeDir, SHARED_DAEMON_ENV_VERSION);
+}
+
+/** Socket within an already selected broker runtime scope. */
 export function daemonBrokerEndpoint(runtimeDir: string): string {
-	return ipcEndpoint(runtimeDir, "broker");
+	return ipcEndpoint(runtimeDir, `broker-${SHARED_DAEMON_ENV_VERSION}`);
 }
 
 /**

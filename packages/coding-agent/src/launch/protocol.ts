@@ -107,7 +107,7 @@ export type DaemonOperation =
 
 /** Typed broker result decoded before it reaches tool code. */
 export type DaemonRpcResult =
-	| { op: "ping"; projectDir: string }
+	| { op: "ping"; projectDir: string; environmentContract?: string }
 	| {
 			op: "start";
 			daemon: DaemonSnapshot;
@@ -469,7 +469,11 @@ export function parseDaemonRpcResult(operation: DaemonOperation, value: unknown)
 	const source = record(value, `${operation.op} result`);
 	switch (operation.op) {
 		case "ping":
-			return { op: "ping", projectDir: stringValue(source.projectDir, "result.projectDir") };
+			return {
+				op: "ping",
+				projectDir: stringValue(source.projectDir, "result.projectDir"),
+				environmentContract: optionalString(source.environmentContract, "result.environmentContract"),
+			};
 		case "start":
 			return {
 				op: "start",
