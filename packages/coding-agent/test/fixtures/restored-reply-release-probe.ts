@@ -15,6 +15,7 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { MemorySessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 
 const reference = process.argv[2];
 if (reference !== "dropped" && reference !== "held") {
@@ -106,21 +107,31 @@ async function collect(): Promise<void> {
 
 let transcriptEntries = 0;
 
+const storage = new MemorySessionStorage();
+/** The managers the resumed sessions open; kept reachable while the probe collects, as the transcript's is. */
+const resumedManagers: SessionManager[] = [];
+
 async function resumeAndDispose(sessionManager: SessionManager): Promise<WeakRef<object>> {
 	// The transcript of a process that sent its first turn with read and bash active.
 	const live = newSession(sessionManager);
 	await live.setActiveToolPresentation(["read", "bash"], []);
 	await live.prompt("first");
 	transcriptEntries = sessionManager.getEntries().length;
-	const resumed = newSession(sessionManager);
-	const reply = weakRefToRestoredReply(resumed);
+	const file = sessionManager.getSessionFile();
+	if (!file) throw new Error("the live session stored no transcript");
+	// A new process resumes the stored transcript once the live one has ended, through a manager of its own: a
+	// session's commit point serves only its own manager.
 	await live.dispose();
+	const resumedManager = await SessionManager.open(file, "/sessions", storage, { suppressBreadcrumb: true });
+	resumedManagers.push(resumedManager);
+	const resumed = newSession(resumedManager);
+	const reply = weakRefToRestoredReply(resumed);
 	await resumed.dispose();
 	return reply;
 }
 
-// The transcript's manager stays reachable while the probe collects, as it does in the test it serves.
-const transcript = SessionManager.inMemory();
+// The transcript's managers stay reachable while the probe collects, as they do in the test it serves.
+const transcript = SessionManager.create("/cwd", "/sessions", storage, { suppressBreadcrumb: true });
 const reply = await resumeAndDispose(transcript);
 await collect();
 process.stdout.write(
