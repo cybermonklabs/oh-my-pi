@@ -3630,8 +3630,14 @@ fn zsh_runs_its_chld_trap_with_its_own_job_out_of_the_table() {
 /// feed times out first (the row with the fifo on fd 3, which has no
 /// redirection of its own). A trap of another signal runs where the shell
 /// stands, inside the parked command and through its redirections, and
-/// running one does not release the `CHLD` trap: a `USR1` action that is
-/// `exec` replaces the shell with the `CHLD` trap unrun.
+/// running one does not release the `CHLD` trap while it runs: a `USR1`
+/// action that is `exec` replaces the shell with the `CHLD` trap unrun.
+///
+/// The two shells part where such an action returns with the `CHLD` trap
+/// still waiting (the last row): zsh 5.9 looks at the pending traps then,
+/// so the `CHLD` trap runs inside the parked `read` and writes to its
+/// capture file, where bash 5.2 keeps it until the `read` returns. Each
+/// dialect's rows hold that shell's own answer.
 ///
 /// Each trap here writes to one stream only, so no row depends on the
 /// order in which the shell interleaves the trap's output with the next
@@ -3639,7 +3645,7 @@ fn zsh_runs_its_chld_trap_with_its_own_job_out_of_the_table() {
 /// its own fifo and capture file, and is compared live with that shell
 /// ([`zsh_oracle::is_zsh_5_9`], [`real_bash`]); a row whose shell is
 /// still running after [`EVENT_LIMIT`] fails. Measured 3 of 3 runs per
-/// row and shell.
+/// row and shell, and 5 of 5 for the last row.
 #[test]
 fn a_chld_trap_waits_for_the_command_it_interrupted_to_return() {
 	// A child ends while the `read` parks; `SIGNALS` also sends `USR1`
@@ -3653,8 +3659,9 @@ fn a_chld_trap_waits_for_the_command_it_interrupted_to_return() {
 	const AFTER: &str = "printf 'read:%s\\n' \"$?\"; wait \"$p\"; printf 'st:%s\\n' \"$?\"";
 	// Each row: the script, where `FIFO` and `CAPTURE` are the run's own
 	// paths, then the shell's standard output, its standard error, the
-	// capture file (`None`: the row writes none) and how it ends.
-	let rows = |timed_out: &str| {
+	// capture file (`None`: the row writes none) and how it ends. `zsh`:
+	// the zsh dialect's answer, where the two shells differ.
+	let rows = |timed_out: &str, zsh: bool| {
 		vec![
 			// The trap's standard error is the shell's, not the command's.
 			(
@@ -3717,14 +3724,26 @@ fn a_chld_trap_waits_for_the_command_it_interrupted_to_return() {
 				Some(""),
 				Exit(0),
 			),
-			// A `USR1` trap that returns does not release the `CHLD` trap
-			// either: the `USR1` trap's output is the command's, the `CHLD`
-			// trap's the shell's.
+			// A `USR1` trap that runs and returns before the child ends: the
+			// `CHLD` trap that follows still waits for the `read`, so the
+			// `USR1` trap's output is the command's, the `CHLD` trap's the
+			// shell's, in both shells.
 			(
 				format!("{USR}; {TRAP_ERR}; {SIGNALS}; read -t 2 x <>FIFO 2>CAPTURE; {AFTER}"),
 				format!("read:{timed_out}\nst:3\n"),
 				"t-err\n",
 				Some("u-err\n"),
+				Exit(0),
+			),
+			// A `USR1` trap that returns while the `CHLD` trap waits: zsh runs
+			// the `CHLD` trap as the `USR1` action returns, inside the `read`
+			// and so into its capture file; bash runs it once the `read` has
+			// returned, on the shell's standard error.
+			(
+				format!("{USR}; {TRAP_ERR}; {KID}; {AWAY} read -t 2 x <>FIFO 2>CAPTURE; {AFTER}"),
+				format!("read:{timed_out}\nst:3\n"),
+				if zsh { "" } else { "t-err\n" },
+				Some(if zsh { "u-err\nt-err\n" } else { "u-err\n" }),
 				Exit(0),
 			),
 		]
@@ -3741,7 +3760,7 @@ fn a_chld_trap_waits_for_the_command_it_interrupted_to_return() {
 		}
 		// The status `read` ends with when its time runs out.
 		let timed_out = if mode == "zsh" { "1" } else { "142" };
-		for (template, out, err, capture, end) in rows(timed_out) {
+		for (template, out, err, capture, end) in rows(timed_out, mode == "zsh") {
 			let run = |program: &OsStr| {
 				let dir = tempfile::tempdir().expect("a directory for the fifo");
 				let fifo = dir.path().join("fifo");
