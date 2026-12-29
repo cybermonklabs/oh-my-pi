@@ -229,6 +229,11 @@ pub struct RegistrationGuard {
 	/// holder could not remove ([`remove_dead_writers_registrations`]). They
 	/// stay in [`INTENT_FILE`], after this holder's own, for the next holder.
 	kept:     Vec<Intent>,
+	/// Whether this holder could not read [`INTENT_FILE`]. It then knows no
+	/// record in it and writes over none: it records no intent of its own, so
+	/// it writes no registration, and leaves the record for a holder that can
+	/// read it.
+	unread:   bool,
 	/// The half-written registrations no intent names that this holder told
 	/// as it took the lock ([`tell_unclaimed_registrations`]).
 	told:     Vec<PathBuf>,
@@ -244,6 +249,15 @@ impl RegistrationGuard {
 		let (Some(_), Some(start)) = (&self.file, *OWN_START) else {
 			return Ok(());
 		};
+		// A record this holder could not read holds what it does not know.
+		// Writing its own over it would take away the one thing that names
+		// the registrations dead writers left, so it writes none and the
+		// step that would register goes no further.
+		if self.unread {
+			return Err(io::Error::other(format!(
+				"{INTENT_FILE} could not be read, so this registration cannot be recorded in it"
+			)));
+		}
 		let mut record = intent_record(name, std::process::id(), start, checkout);
 		// The dead writers' intents this holder kept stay after its own.
 		record.extend(self.kept.iter().map(Intent::record));
@@ -477,8 +491,14 @@ fn lock(common_dir: &Path, policy: &Policy) -> Result<RegistrationGuard, Registr
 	drop(held);
 	// From here on the guard lets go of `key` however this ends. One thread of
 	// this process at a time waits for the file; the others wait above.
-	let mut guard =
-		RegistrationGuard { key, file: None, intended: None, kept: Vec::new(), told: Vec::new() };
+	let mut guard = RegistrationGuard {
+		key,
+		file: None,
+		intended: None,
+		kept: Vec::new(),
+		unread: false,
+		told: Vec::new(),
+	};
 	let path = guard.key.join(LOCK_FILE);
 	let file = loop {
 		match OpenOptions::new()
@@ -515,14 +535,22 @@ fn lock(common_dir: &Path, policy: &Policy) -> Result<RegistrationGuard, Registr
 		name_holder(&guard.key);
 		guard.file = Some(file);
 		// Only with the lock of every omp process: under the fallback another
-		// process may be writing a registration now.
-		guard.kept = remove_dead_writers_registrations(&guard.key);
-		let claimed: Vec<&str> = guard
-			.kept
-			.iter()
-			.map(|intent| intent.name.as_str())
-			.collect();
-		tell_unclaimed_registrations(&guard.key, &claimed, &mut guard.told);
+		// process may be writing a registration now. Where the record of what
+		// is being written could not be read, nothing is claimed and nothing
+		// is told: every registration of the repository may be a dead
+		// writer's, and telling them as unclaimed would say the opposite.
+		match remove_dead_writers_registrations(&guard.key) {
+			Some(kept) => {
+				guard.kept = kept;
+				let claimed: Vec<&str> = guard
+					.kept
+					.iter()
+					.map(|intent| intent.name.as_str())
+					.collect();
+				tell_unclaimed_registrations(&guard.key, &claimed, &mut guard.told);
+			},
+			None => guard.unread = true,
+		}
 	}
 	Ok(guard)
 }
@@ -591,27 +619,58 @@ fn cannot_look(admin: &Path, err: &io::Error) {
 	));
 }
 
+/// Tell that which checkout the registration `admin` belongs to cannot be
+/// read, and so it is left as it is: its dead writer's intent stays, and a
+/// later holder looks again.
+fn cannot_own(admin: &Path, err: &io::Error) {
+	notice(&format!(
+		"cannot read which checkout the worktree registration {} belongs to: {err}; it is left as \
+		 it is, and the next start of the repository looks again",
+		git_spelling(admin).display()
+	));
+}
+
 /// Remove each registration of `common_dir` that a holder of the lock left
 /// half written when it died, as its intent names it, then the intents.
 /// `git worktree add` writes `locked` (`initializing`), `gitdir`, `commondir`
 /// and `HEAD`, each created empty and then filled; with the lock held, no omp
 /// step is writing one now, and every `git worktree add` of the repository
 /// dies on one. Only the registrations dead writers' intents name are read;
-/// one locked with a reason of its own stays. An intent goes only once its
-/// registration is proven gone, proven whole, or removed: every other end of
-/// the look, a read that fails among them, keeps it in [`INTENT_FILE`], so
-/// that a later holder looks again (once a permission is given back, or a
-/// file let go). The intents kept are returned.
-fn remove_dead_writers_registrations(common_dir: &Path) -> Vec<Intent> {
+/// one locked with a reason of its own stays. A registration goes only where
+/// it is proven to be the one its intent names ([`Intent::owns`]), and an
+/// intent goes only once its registration is proven gone, proven whole, or
+/// removed: every other end of the look, a read that fails among them, keeps
+/// it in [`INTENT_FILE`], so that a later holder looks again (once a
+/// permission is given back, or a file let go). The intents kept are
+/// returned; `None` where [`INTENT_FILE`] itself could not be read, and so
+/// nothing was looked at and nothing is claimed.
+fn remove_dead_writers_registrations(common_dir: &Path) -> Option<Vec<Intent>> {
 	let intent_file = common_dir.join(INTENT_FILE);
-	let intents =
-		fs::read_to_string(&intent_file).map_or_else(|_| Vec::new(), |text| Intent::parse_all(&text));
+	let intents = match fs::read_to_string(&intent_file) {
+		Ok(text) => Intent::parse_all(&text),
+		// Nothing is written: no writer intended a registration since the
+		// last holder took its own away.
+		Err(err) if err.kind() == io::ErrorKind::NotFound => Vec::new(),
+		// The record of what is being written cannot be read. It is the one
+		// thing that says which registrations a dead writer left, so this
+		// holder looks at none and writes over none: a holder that read it as
+		// empty would take the record away and strand every registration it
+		// names.
+		Err(err) => {
+			notice(&format!(
+				"cannot read {}, which names the worktree registrations omp processes are writing: \
+				 {err}; the next start of the repository reads it again",
+				git_spelling(&intent_file).display()
+			));
+			return None;
+		},
+	};
 	let mut kept = Vec::new();
 	// A live writer no longer holds the lock: its add is over, whatever
 	// became of its intent.
 	for intent in intents.into_iter().filter(|intent| !intent.writer_alive()) {
 		// A name of more than one component names no registration
-		// (`Intent::names` compares the last one with the whole name).
+		// (`Intent::owns` compares the last one with the whole name).
 		let admin = common_dir.join("worktrees").join(&intent.name);
 		match fs::symlink_metadata(&admin) {
 			// Proven gone: no registration of that name is left.
@@ -627,10 +686,8 @@ fn remove_dead_writers_registrations(common_dir: &Path) -> Vec<Intent> {
 			Ok(meta) if !meta.is_dir() => continue,
 			Ok(_) => {},
 		}
-		// It names another checkout: not this intent's registration.
-		if !intent.names(&admin) {
-			continue;
-		}
+		// The look comes first: a registration that cannot be read at all is
+		// told as that, and its record of whose it is cannot be read either.
 		let gap = match look(&admin) {
 			// Proven whole, or locked by someone for a reason of their own:
 			// the intent has nothing left to name.
@@ -644,6 +701,20 @@ fn remove_dead_writers_registrations(common_dir: &Path) -> Vec<Intent> {
 			},
 			Look::Incomplete(gap) => gap,
 		};
+		match intent.owns(&admin) {
+			// It names another checkout: not this intent's registration, and
+			// no business of this holder's.
+			Owned::Other => continue,
+			// Which checkout it belongs to cannot be read. Another process's
+			// registration is removed by taking that for a yes, so nothing is
+			// removed and the intent stays.
+			Owned::Unknown(err) => {
+				cannot_own(&admin, &err);
+				kept.push(intent);
+				continue;
+			},
+			Owned::Ours => {},
+		}
 		match fs::remove_dir_all(&admin) {
 			Ok(()) => {
 				notice(&format!(
@@ -670,7 +741,7 @@ fn remove_dead_writers_registrations(common_dir: &Path) -> Vec<Intent> {
 	} else {
 		fs::write(intent_file, kept.iter().map(Intent::record).collect::<String>())
 	};
-	kept
+	Some(kept)
 }
 
 /// Tell ([`tell_unclaimed`]) each half-written registration of `common_dir`
@@ -763,6 +834,49 @@ fn intent_record(name: &str, pid: u32, start: u64, checkout: &Path) -> String {
 	format!("{name}\n{pid}\n{start}\n{}\n", checkout.display())
 }
 
+/// Whose registration a holder is looking at ([`Intent::owns`]). A holder
+/// removes a registration only where it is proven to be the one the dead
+/// writer's intent names; a reading that failed proves nothing, and leaves
+/// the registration and the intent alone.
+enum Owned {
+	/// Its `gitdir` names the intent's checkout, or no `gitdir` is written
+	/// yet to name another.
+	Ours,
+	/// Its `gitdir` names another checkout.
+	Other,
+	/// Its `gitdir`, or a checkout one of the two names, could not be read.
+	Unknown(io::Error),
+}
+
+/// Whether `recorded`, the checkout a registration's `gitdir` names, is
+/// `intended`, the checkout its intent names. The same path, written the
+/// same way, is the same checkout without reading either: a checkout taken
+/// away while its registration was half written is read by neither side, and
+/// git wrote that path from the one omp gave it. Otherwise the file system
+/// says which paths lead to one directory, since a symlink, another case or
+/// a `\\?\` prefix leads there too. A path that is not there leads to no
+/// directory, and so is not the other one; any other failure to read one
+/// proves neither way.
+fn same_checkout(recorded: &Path, intended: &Path) -> Owned {
+	if recorded.components().eq(intended.components()) {
+		return Owned::Ours;
+	}
+	match crate::same_file(recorded, intended) {
+		Ok(true) => Owned::Ours,
+		Ok(false) => Owned::Other,
+		Err(err) => {
+			let gone = |path: &Path| {
+				fs::metadata(path).is_err_and(|err| err.kind() == io::ErrorKind::NotFound)
+			};
+			if gone(recorded) || gone(intended) {
+				Owned::Other
+			} else {
+				Owned::Unknown(err)
+			}
+		},
+	}
+}
+
 impl Intent {
 	/// The intents [`INTENT_FILE`]'s text `text` holds, one after another,
 	/// up to the first one cut short.
@@ -793,19 +907,32 @@ impl Intent {
 	}
 
 	/// Whether `admin` is the registration this intent names: its name, and
-	/// a `gitdir`, when written, naming this intent's checkout.
-	fn names(&self, admin: &Path) -> bool {
+	/// a `gitdir`, when written, naming this intent's checkout. A `gitdir`
+	/// that cannot be read answers neither yes nor no: it is the record of
+	/// whose registration this is, and a holder that reads a failure as a yes
+	/// removes another checkout's registration.
+	fn owns(&self, admin: &Path) -> Owned {
 		if admin
 			.file_name()
 			.is_none_or(|name| name != self.name.as_str())
 		{
-			return false;
+			return Owned::Other;
 		}
-		match fs::read_to_string(admin.join("gitdir")) {
-			Ok(gitdir) if !gitdir.trim().is_empty() => Path::new(gitdir.trim())
-				.parent()
-				.is_some_and(|checkout| crate::same_file(checkout, &self.checkout).unwrap_or(false)),
-			_ => true,
+		let gitdir = match fs::read_to_string(admin.join("gitdir")) {
+			Ok(gitdir) => gitdir,
+			// `git worktree add` creates each file of the registration empty
+			// and then fills it: nothing is written yet that could name
+			// another checkout, and only this intent names the name.
+			Err(err) if err.kind() == io::ErrorKind::NotFound => return Owned::Ours,
+			Err(err) => return Owned::Unknown(err),
+		};
+		let recorded = gitdir.trim();
+		if recorded.is_empty() {
+			return Owned::Ours;
+		}
+		match Path::new(recorded).parent() {
+			Some(checkout) => same_checkout(checkout, &self.checkout),
+			None => Owned::Ours,
 		}
 	}
 }
@@ -912,7 +1039,9 @@ fn look(admin: &Path) -> Look {
 impl Drop for RegistrationGuard {
 	fn drop(&mut self) {
 		// With the lock still held: this holder's add is over, done or undone.
-		// The dead writers' intents it kept stay for the next holder.
+		// The dead writers' intents it kept stay for the next holder. A holder
+		// that could not read the record never recorded an intent in it
+		// (`intend` refuses), so it never comes here with one to take away.
 		if self.intended.is_some() {
 			let file = self.key.join(INTENT_FILE);
 			let _ = if self.kept.is_empty() {
