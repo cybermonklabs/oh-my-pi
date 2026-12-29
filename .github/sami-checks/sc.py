@@ -123,6 +123,8 @@ TS_SMALL = (
     ("natives", "packages/natives", 900, ["test"]),
     ("utils", "packages/utils", 900, ["test"]),
     ("ci-release-publish", ".", 300, ["./scripts/ci-release-publish.test.ts"]),
+    # The test preload's environment and its name census (test-env-names.json is current).
+    ("test-env", ".", 300, ["./scripts/test-env.test.ts"]),
     ("mnemopi", "packages/mnemopi", 1200, ["--isolate", "test"]),
 )
 PI_SHELL = "pi-shell"
@@ -155,6 +157,11 @@ PLATFORM_PARTITIONS = 3
 # A failed platform test runs once more (nextest retries): one that then passes reads FLAKY, which
 # is a pass a flaky known-failure entry needs; with a single repeat a failure alone shows none.
 PLATFORM_RETRIES = 1
+# The Windows row's TypeScript unit (the windows-ts job, ts-windows.sh): a file that skips itself on
+# every other platform, run by `bun test` on windows-2025: (unit, directory in the tree, bound in
+# seconds, `bun test` arguments). A case that skipped there did not run where it must (sc.py
+# bun-only-here).
+WINDOWS_TS = ("temp-remove", "packages/utils", 600, ["test/temp-remove.test.ts"])
 # The clippy row: the crates the fork's hand-run clippy gate linted, one unit each.
 CLIPPY_CRATES = ("pi-shell", "pi-vcs", "pi-vfs", "pi-walker", "pi-builtins", "pi-natives")
 # The name of the unused import clippy.sh plants as the clippy row's control.
@@ -199,7 +206,7 @@ ROWS = (
     ("coding-agent --isolate", "ts-ca"),
     ("check:ts", "checkts"),
     ("macOS: pi-shell, platform checks", "macos"),
-    ("Windows: pi-shell, platform checks", "windows"),
+    ("Windows: pi-shell (platform checks), temp-remove (bun test)", "windows"),
     ("clippy --tests, every lint a warning, per crate (failed: findings beyond clippy-baseline.txt)", "clippy"),
     ("skip prints the summary reads", "skipforms"),
     ("pi-shell set, gVisor (uid 1000)", "gv-set-uid1000"),
@@ -293,7 +300,7 @@ def all_job_names():
     names += [m["name"] for m in builtins_matrix()] + [m["name"] for m in ts_matrix()]
     # macos-bash is no job: it skips the macOS legs' Homebrew bash install (the platform checks'
     # skip_bash_install), whose check must then stop the legs, so the macOS row reads UNKNOWN.
-    names += ["ts-small", "checkts", "skip-forms", "platforms", "clippy", "macos-bash"]
+    names += ["ts-small", "checkts", "skip-forms", "platforms", "windows-ts", "clippy", "macos-bash"]
     names += [m["name"] for m in gvisor_matrix()]
     names += ["docs", "changelog", "rustfmt", "membench", "builtins-lint", "bazel-lock", "subagent-memory"]
     return names
@@ -340,6 +347,7 @@ def row_work():
         work[r] = entries("set", set_matrix())
     for p in PLATFORMS:
         work[p] = frozenset({("platforms", p)})
+    work["windows"] |= one("windows-ts")
     for w in GV_WHO:
         for r in ("set", "lib4", "orphan"):
             work[f"gv-{r}-{w}"] = entries("gvisor", gvisor_matrix(), part="set")
@@ -484,6 +492,11 @@ def cmd_plan():
 def cmd_ts_small():
     for unit, d, bound, args in TS_SMALL:
         print("\t".join([unit, d, str(bound)] + args))
+
+
+def cmd_windows_ts():
+    unit, d, bound, args = WINDOWS_TS
+    print("\t".join([unit, d, str(bound)] + args))
 
 
 def read_weights(path, who):
@@ -891,6 +904,17 @@ def parse_bun(junit, log, exit_code, secs, row, unit):
         res["status"] = "UNKNOWN"
         res["note"] = (f"bun counts {own.get('pass')} pass and {own.get('fail', 0)} fail, the JUnit report "
                        f"{res['passed'] + len(res['self_skipped'])} and {res['failed']}")
+    return res
+
+
+def parse_bun_only_here(junit, log, exit_code, secs, row, unit):
+    """parse_bun for a file that skips itself on every other platform (WINDOWS_TS): a pass with a
+    skipped case, or with none passed, did not run where it must, and reads UNKNOWN."""
+    res = parse_bun(junit, log, exit_code, secs, row, unit)
+    if res["status"] == "PASS" and (res["ignored"] or res["self_skipped"] or not res["passed"]):
+        res["status"] = "UNKNOWN"
+        res["note"] = (f"{res['passed']} passed, {res['ignored'] + len(res['self_skipped'])} skipped: the file runs only "
+                       "on this platform, and a skip here means it did not run")
     return res
 
 
@@ -1429,6 +1453,7 @@ def expected_units(build_dir):
     exp.append(("checkts", "check:ts", "runner"))
     for p in PLATFORMS:
         exp.append((p, PLATFORM_CRATES, "runner"))
+    exp.append(("windows", WINDOWS_TS[0], "runner"))
     for c in CLIPPY_CRATES:
         exp.append(("clippy", c, "runner"))
     exp.append(("skipforms", "tree", "runner"))
@@ -2898,6 +2923,22 @@ def selftest():
     with open(blog2, "w") as f:
         f.write(" 2 pass\n 1 fail\nRan 3 tests across 1 file. [2.00s]\n")
     check("bun counts that differ from the JUnit report", parse_bun(ju, blog2, "1", 1, "ts-small", "u")["status"], "UNKNOWN")
+    jw = os.path.join(d, "windows-skip.xml")
+    with open(jw, "w") as f:
+        f.write('<testsuites><testsuite name="temp-remove.test.ts"><testcase classname="d" name="a" time="0"><skipped/>'
+                '</testcase><testcase classname="d" name="b" time="0"><skipped/></testcase></testsuite></testsuites>')
+    wlog = os.path.join(d, "windows-skip.log")
+    with open(wlog, "w") as f:
+        f.write(" 0 pass\n 2 skip\n 0 fail\nRan 2 tests across 1 file. [0.10s]\n")
+    check("bun on its only platform, every case skipped", parse_bun_only_here(jw, wlog, "0", 1, "windows", "u")["status"],
+          "UNKNOWN")
+    with open(jw, "w") as f:
+        f.write('<testsuites><testsuite name="temp-remove.test.ts"><testcase classname="d" name="a" time="1"/>'
+                '<testcase classname="d" name="b" time="1"/></testsuite></testsuites>')
+    with open(wlog, "w") as f:
+        f.write(" 2 pass\n 0 fail\nRan 2 tests across 1 file. [2.00s]\n")
+    check("bun on its only platform, both cases passed", parse_bun_only_here(jw, wlog, "0", 1, "windows", "u")["status"],
+          "PASS")
     check("check:ts timed out", parse_plain("124", 1, "checkts", "check:ts", blog)["status"], "UNKNOWN")
     check("check:ts could not run", parse_plain("127", 1, "checkts", "check:ts", blog)["status"], "UNKNOWN")
     check("check:ts failed", parse_plain("2", 1, "checkts", "check:ts", blog)["status"], "FAIL")
@@ -4222,7 +4263,8 @@ def selftest():
     check("summary names the silent clippy crate UNKNOWN", "`pi-vfs` (runner): UNKNOWN: no result" in out, True)
     check("summary row of the silent clippy crate",
           "| clippy --tests, every lint a warning, per crate (failed: findings beyond clippy-baseline.txt) | **UNKNOWN** | 5 / 0 / 0 / 1 |" in out, True)
-    check("summary row of the silent platform", "| Windows: pi-shell, platform checks | **UNKNOWN** | 0 / 0 / 0 / 1 |" in out, True)
+    check("summary row of the silent platform",
+          "| Windows: pi-shell (platform checks), temp-remove (bun test) | **UNKNOWN** | 1 / 0 / 0 / 1 |" in out, True)
     check("summary row of a platform that reported", "| macOS: pi-shell, platform checks | **PASS** | 1 / 0 / 0 / 0 |" in out, True)
     check("summary names the silent rustfmt workspace UNKNOWN", f"`{fmt_ws[-1]}` (runner): UNKNOWN: no result" in out, True)
     check("summary row of the silent rustfmt workspace",
@@ -5105,7 +5147,7 @@ def selftest():
             ("skipforms", "set-runner,set-root,lib4,builtins,workspace,ts-small,ts-ca,skipforms," + ",".join(
                 k for k in ROW_KEYS if k.startswith("gv-")),
              ["tools", "build", "natives", "set", "builtins", "workspace", "ts-small", "ts-ca", "gvisor", "skip-forms"]),
-            ("windows", "windows", ["platforms"]),
+            ("windows", "windows", ["platforms", "windows-ts"]),
             ("rustfmt", "rustfmt", ["rustfmt"]),
             ("membench", "membench", ["membench"]),
             ("bazel-lock", "bazel-lock", ["bazel-lock"]),
@@ -7706,6 +7748,8 @@ def main(argv):
         cmd_shard(*a)
     elif c == "ts-small":
         cmd_ts_small()
+    elif c == "windows-ts":
+        cmd_windows_ts()
     elif c == "libtest":
         print(json.dumps(parse_libtest(*a)))
     elif c == "nextest":
@@ -7715,6 +7759,8 @@ def main(argv):
         print(json.dumps(gv_control(*a)))
     elif c == "bun":
         print(json.dumps(parse_bun(*a)))
+    elif c == "bun-only-here":
+        print(json.dumps(parse_bun_only_here(*a)))
     elif c == "plain":
         print(json.dumps(parse_plain(*a)))
     elif c == "clippy-crates":
