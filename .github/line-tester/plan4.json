@@ -1,0 +1,137 @@
+[
+ {
+  "name": "terminal tests, as committed",
+  "dir": "packages/tui",
+  "file": "test/terminal-settle-output.test.ts"
+ },
+ {
+  "name": "handoff test of the app, as committed",
+  "file": "test/interactive-mode-handoff.test.ts"
+ },
+ {
+  "name": "no wait limit before the last frame",
+  "dir": "packages/tui",
+  "file": "test/terminal-settle-output.test.ts",
+  "filter": "handing the terminal",
+  "edits": [
+   [
+    "packages/tui/src/host.ts",
+    "let drained = await driver.settleOutput();",
+    "let drained = true;"
+   ]
+  ],
+  "expect": [
+   "does not wait for history that is still being replayed"
+  ]
+ },
+ {
+  "name": "no wait limit after the last frame",
+  "dir": "packages/tui",
+  "file": "test/terminal-settle-output.test.ts",
+  "filter": "handing the terminal",
+  "edits": [
+   [
+    "packages/tui/src/host.ts",
+    "\t\t\t\t\t\tdrained = await driver.settleOutput();\n",
+    ""
+   ]
+  ],
+  "expect": [
+   "does not wait for the history that the handoff itself writes"
+  ]
+ },
+ {
+  "name": "the screen is not erased after a drop",
+  "dir": "packages/tui",
+  "file": "test/terminal-settle-output.test.ts",
+  "filter": "handing the terminal",
+  "edits": [
+   [
+    "packages/tui/src/host.ts",
+    "if (!drained) driver.eraseScreen();",
+    ""
+   ]
+  ],
+  "expect": [
+   "does not wait for history that is still being replayed"
+  ]
+ },
+ {
+  "name": "keys reach the app while output settles",
+  "dir": "packages/tui",
+  "file": "test/terminal-settle-output.test.ts",
+  "filter": "handing the terminal",
+  "edits": [
+   [
+    "packages/tui/src/host.ts",
+    "intercept: event => handingOver || (options.intercept?.(event) ?? false),",
+    "intercept: event => options.intercept?.(event) ?? false,"
+   ]
+  ],
+  "expect": [
+   "gives the app no key pressed while the output settles"
+  ]
+ },
+ {
+  "name": "the shell's rows are erased after fullscreen frames",
+  "dir": "packages/tui",
+  "file": "test/terminal-settle-output.test.ts",
+  "filter": "handing the terminal",
+  "edits": [
+   [
+    "packages/tui/src/driver/output/writer.ts",
+    "if (!this.#started || !this.#inlineWritten) return;\n\t\tconst leaveAlt",
+    "if (!this.#started) return;\n\t\tconst leaveAlt"
+   ]
+  ],
+  "expect": [
+   "leaves the shell's rows alone"
+  ]
+ },
+ {
+  "name": "images stay on the erased screen",
+  "dir": "packages/tui",
+  "file": "test/terminal-settle-output.test.ts",
+  "filter": "handing the terminal",
+  "edits": [
+   [
+    "packages/tui/src/driver/output/writer.ts",
+    "const images = this.#options.images?.takeCleared?.() ?? \"\";\n\t\tthis.#send(`${leaveAlt}",
+    "const images = \"\";\n\t\tthis.#send(`${leaveAlt}"
+   ]
+  ],
+  "expect": [
+   "image"
+  ]
+ },
+ {
+  "name": "a second program may start",
+  "dir": "packages/tui",
+  "file": "test/terminal-settle-output.test.ts",
+  "filter": "handing the terminal",
+  "edits": [
+   [
+    "packages/tui/src/host.ts",
+    "if (handedOver) throw new Error(\"the terminal is already handed to another program\");",
+    ""
+   ]
+  ],
+  "expect": [
+   "starts one program for two shortcuts that the app held"
+  ]
+ },
+ {
+  "name": "a second program may start, app",
+  "file": "test/interactive-mode-handoff.test.ts",
+  "edits": [
+   [
+    "packages/tui/src/host.ts",
+    "if (handedOver) throw new Error(\"the terminal is already handed to another program\");",
+    ""
+   ]
+  ],
+  "expect": [
+   "starts one program for two shortcuts replayed after a paste"
+  ]
+ }
+]

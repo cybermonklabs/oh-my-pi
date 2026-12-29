@@ -77,7 +77,7 @@ class Term:
 
     def start(self, columns=120, lines=40):
         conf = self.dir / "tmux.conf"
-        conf.write_text("set -g history-limit 300000\nset -g default-terminal xterm-256color\nset -g status off\nset -sg escape-time 0\nset -g window-size manual\n")
+        conf.write_text("set -g history-limit 300000\nset -g default-terminal xterm-256color\nset -g status off\nset -sg escape-time 0\n")
         inner = ["env", "-i", *[f"{k}={v}" for k, v in self.env.items()], "python3", "-I", str(HERE / "slowpty.py"),
                  str(self.rate), str(self.count), "bash", "--norc", "--noprofile", "-i"]
         p = self.tmux("-f", str(conf), "new-session", "-d", "-x", str(columns), "-y", str(lines), "-c", str(self.work), *inner)
@@ -335,7 +335,7 @@ def case_xterm():
         s = time.time()
         t.quiet()
         size = t.passed()
-        win = xdo("search", "--name", "LT-XTERM").stdout.split()
+        win = xdo("search", "--class", "xterm").stdout.split()
         xdo("windowfocus", win[0])
         n = len(t.editors())
         xdo("key", "ctrl+t")

@@ -29,21 +29,15 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # A close that reaches a worker while it starts: the parent of the repair, and the repair.
-          - { probe: workers, variant: before, commit: f3cc39e49d92a9c5f9e8010fc326cd6c701117a4, plan: "" }
-          - { probe: workers, variant: repair, commit: 281feb6b037b40e980b6a35a60d5ccbc1e79298c, plan: plan1.json }
-          # The test preload's temporary directories: real runs with each version of the code, and the breaks.
-          - { probe: tempdirs, variant: runs, commit: 2fadce3765b93756f5ae4ffeca0caaaf7f469a09, plan: "" }
-          - { probe: breaks, variant: tempdirs, commit: 2fadce3765b93756f5ae4ffeca0caaaf7f469a09, plan: plan2.json }
-          # Both changes together: the real omp still starts its eval and tab workers and ends.
-          - { probe: browser, variant: waiting, commit: 2fadce3765b93756f5ae4ffeca0caaaf7f469a09, plan: "", cases: "own_browser" }
-          # The browser's port at the commit that also knows the mapped addresses.
-          - { probe: browser, variant: mapped, commit: 3c002a84366767051c227e42e9c6521bdcad1667, plan: plan3.json, cases: "own_browser,port_of_another,port_shared_harmlessly" }
-          # The first model list after a start: before the repair, with it, with the later one, and the published build.
-          - { probe: models, variant: before, commit: 8938a50b2cf5d3c20b851f7d82375b1cf44215ae, plan: "" }
-          - { probe: models, variant: first, commit: 26f8931237c844f114fdf1cac4929ed61b0978b1, plan: "" }
-          - { probe: models, variant: later, commit: 37480ec1176bf07d4b4fcd838f4d1bb8147adda2, plan: "" }
-          - { probe: models, variant: published, commit: 8938a50b2cf5d3c20b851f7d82375b1cf44215ae, plan: "" }
+          # Ctrl+G and Ctrl+Z in a real terminal: before the repair, with it, with the later one, and the published build.
+          - { probe: handoff, variant: before, commit: 61f9906b8466b0a2b4f2a157df8269f9b1e753a5, plan: "" }
+          - { probe: handoff, variant: first, commit: b73b2c0c5b61e8644bf1080da40d311caf98c239, plan: "" }
+          - { probe: handoff, variant: later, commit: 54de5cfd0985b7caf1b9e0488b7936050f34b1c1, plan: "" }
+          - { probe: handoff, variant: published, commit: 61f9906b8466b0a2b4f2a157df8269f9b1e753a5, plan: "" }
+          # The tests of three repairs, with one part taken out at a time.
+          - { probe: breaks, variant: handoff, commit: 54de5cfd0985b7caf1b9e0488b7936050f34b1c1, plan: plan4.json }
+          - { probe: breaks, variant: models, commit: 37480ec1176bf07d4b4fcd838f4d1bb8147adda2, plan: plan5.json }
+          - { probe: breaks, variant: focus, commit: 37480ec1176bf07d4b4fcd838f4d1bb8147adda2, plan: plan6.json }
     runs-on: ubuntu-24.04
     timeout-minutes: 75
     env:
@@ -74,6 +68,20 @@ jobs:
         run: |
           bash tool/.github/sami-checks/bun.sh chrome
           PUPPETEER_EXECUTABLE_PATH=$(sed -n 's/^PUPPETEER_EXECUTABLE_PATH=//p' "$GITHUB_ENV" | tail -n 1) bash tool/.github/line-tester/setup-browsers.sh
+      - name: Terminals and an editor
+        if: matrix.probe == 'handoff'
+        run: |
+          sudo apt-get update -q > /dev/null
+          sudo apt-get install -y -q tmux xterm xdotool vim imagemagick fonts-dejavu-core xvfb > "$RUNNER_TEMP/apt.log" 2>&1 || { tail -n 20 "$RUNNER_TEMP/apt.log"; exit 1; }
+          sudo install -d -o "$(id -un)" /srv/lt4
+          Xvfb :99 -ac -screen 0 1280x900x24 -nolisten tcp > "$RUNNER_TEMP/xvfb.log" 2>&1 &
+          sleep 2
+          tmux -V; vim --version | head -n 1; xterm -version
+      - name: Real omp in a real terminal
+        if: matrix.probe == 'handoff'
+        run: |
+          export PATH="$HOME/.bun/bin:$PATH"
+          python3 -I tool/.github/line-tester/probe4.py
       - name: Workers that are closed while they start
         if: matrix.probe == 'workers'
         run: |

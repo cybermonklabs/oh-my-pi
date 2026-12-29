@@ -1,0 +1,99 @@
+[
+ {
+  "name": "as committed, whole file",
+  "file": "test/agent-session-retry-fallback.test.ts",
+  "show": [
+   "first list"
+  ]
+ },
+ {
+  "name": "the output limit is not compared",
+  "file": "test/agent-session-retry-fallback.test.ts",
+  "filter": "first list",
+  "edits": [
+   [
+    "packages/coding-agent/src/session/agent-session.ts",
+    "\t\trefreshed.maxTokens !== current.maxTokens ||\n\t\trefreshed.reasoning",
+    "\t\trefreshed.reasoning"
+   ]
+  ],
+  "expect": [
+   "takes another output limit from a gateway's first list"
+  ]
+ },
+ {
+  "name": "reasoning is not compared",
+  "file": "test/agent-session-retry-fallback.test.ts",
+  "filter": "first list",
+  "edits": [
+   [
+    "packages/coding-agent/src/session/agent-session.ts",
+    "\t\trefreshed.reasoning !== current.reasoning ||\n\t\trefreshed.input.join()",
+    "\t\trefreshed.input.join()"
+   ]
+  ],
+  "expect": [
+   "takes no reasoning from a gateway's first list"
+  ]
+ },
+ {
+  "name": "input types are not compared",
+  "file": "test/agent-session-retry-fallback.test.ts",
+  "filter": "first list",
+  "edits": [
+   [
+    "packages/coding-agent/src/session/agent-session.ts",
+    "\t\trefreshed.input.join() !== current.input.join() ||\n\t\t!Bun",
+    "\t\t!Bun"
+   ]
+  ],
+  "expect": [
+   "takes other input types from a gateway's first list"
+  ]
+ },
+ {
+  "name": "reasoning levels are not compared",
+  "file": "test/agent-session-retry-fallback.test.ts",
+  "filter": "first list",
+  "edits": [
+   [
+    "packages/coding-agent/src/session/agent-session.ts",
+    "||\n\t\t!Bun.deepEquals(refreshed.thinking, current.thinking)\n\t);\n}\n\n/**\n * Snapshot",
+    "\n\t);\n}\n\n/**\n * Snapshot"
+   ]
+  ],
+  "expect": [
+   "takes other reasoning levels from a gateway's first list"
+  ]
+ },
+ {
+  "name": "everything counts as different",
+  "file": "test/agent-session-retry-fallback.test.ts",
+  "filter": "first list",
+  "edits": [
+   [
+    "packages/coding-agent/src/session/agent-session.ts",
+    "function describesDifferently(current: Model, refreshed: Model): boolean {\n",
+    "function describesDifferently(current: Model, refreshed: Model): boolean {\n\tif (current) return true;\n"
+   ]
+  ],
+  "expect": [
+   "takes nothing new from a gateway's first list"
+  ]
+ },
+ {
+  "name": "a model picked meanwhile keeps its old description",
+  "file": "test/agent-session-retry-fallback.test.ts",
+  "filter": "first list",
+  "edits": [
+   [
+    "packages/coding-agent/src/session/agent-session.ts",
+    "requested && (servesStartupRoute || isSameRoute(requested, requestedAtStartup))",
+    "requested && isSameRoute(requested, requestedAtStartup)"
+   ]
+  ],
+  "expect": [
+   "takes the first list's description of a model that was picked while the startup model answered"
+  ]
+ }
+]

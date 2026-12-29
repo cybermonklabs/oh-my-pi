@@ -1,0 +1,55 @@
+[
+ {
+  "name": "as committed, transcript rebuild",
+  "file": "test/session-focus-transcript-rebuild.test.ts",
+  "show": [
+   "does not draw below the divider"
+  ]
+ },
+ {
+  "name": "as committed, focus controller",
+  "file": "test/session-focus-controller.test.ts"
+ },
+ {
+  "name": "entries behind the divider are not counted as shown",
+  "file": "test/session-focus-transcript-rebuild.test.ts",
+  "edits": [
+   [
+    "packages/coding-agent/src/modes/controllers/session-focus-controller.ts",
+    "\t\t\t\t\tif (message) recordReplayed(message);\n",
+    ""
+   ]
+  ],
+  "expect": [
+   "does not draw below the divider"
+  ]
+ },
+ {
+  "name": "the look back does not end where the switch began",
+  "file": "test/session-focus-transcript-rebuild.test.ts",
+  "edits": [
+   [
+    "packages/coding-agent/src/modes/controllers/session-focus-controller.ts",
+    "\t\t\t\t\tif (entry.id === newestStored) break;\n",
+    ""
+   ]
+  ],
+  "expect": [
+   "draws"
+  ]
+ },
+ {
+  "name": "entries that the redraw did not read count too",
+  "file": "test/session-focus-transcript-rebuild.test.ts",
+  "edits": [
+   [
+    "packages/coding-agent/src/modes/controllers/session-focus-controller.ts",
+    "let index = entriesRead - 1;",
+    "let index = entries.length - 1;"
+   ]
+  ],
+  "expect": [
+   "draws"
+  ]
+ }
+]
