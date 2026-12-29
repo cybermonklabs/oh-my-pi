@@ -9,6 +9,7 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import {
 	buildMemoryToolDeveloperInstructions,
 	getMemoryRoot,
+	holdAdvisorMemoryPromptForStartup,
 	startMemoryStartupTask,
 } from "@oh-my-pi/pi-coding-agent/memories";
 import * as memoryStorage from "@oh-my-pi/pi-coding-agent/memories/storage";
@@ -226,6 +227,161 @@ describe("memories runtime", () => {
 		await settle(rebuilt.promise, "the memory startup's prompt rebuild");
 
 		expect(commits).toBe(false);
+	});
+
+	test("the startup's summary waits for a request that captured the prompt before its input reached the transcript", async () => {
+		const fx = await createFixture();
+		const memoryRoot = getMemoryRoot(fx.agentDir, fx.session.sessionManager.getCwd());
+		await fs.mkdir(memoryRoot, { recursive: true });
+		await fs.writeFile(path.join(memoryRoot, "memory_summary.md"), "Summary the startup consolidated");
+		// The session's memory as its first prompt build left it, before the startup wrote the summary.
+		const before = await buildMemoryToolDeveloperInstructions(fx.agentDir, fx.agentDir, fx.settings, fx.session);
+		const messages: unknown[] = [];
+		fx.session.agent = { state: { messages } };
+		// A host that publishes a rebuild's state in that rebuild's commit, as `AgentSession` does.
+		fx.session.basePromptCommitHook = true;
+		fx.session.isStreaming = false;
+		fx.session.awaitsStoredPrompt = false;
+		fx.session.withholdsPromptChange = false;
+		fx.session.runToolRegistryMutation = async (mutation: () => Promise<void>) => mutation();
+		const advisorPrompts: (string | undefined)[] = [];
+		fx.session.setAdvisorMemoryPrompt = (memoryPrompt: string | undefined) => {
+			advisorPrompts.push(memoryPrompt);
+		};
+		// `AgentSession.promptUnanswered` reports what the transcript cannot: a primary call captured the prompt.
+		let promptUnanswered = true;
+		Object.defineProperty(fx.session, "promptUnanswered", { get: () => promptUnanswered });
+		const rebuilt = deferred();
+		let commits: boolean | undefined;
+		let rendered: string | undefined;
+		fx.session.refreshBaseSystemPrompt = vi.fn(
+			async (commitIf?: () => boolean, options?: { onCommit?: () => void }) => {
+				// The render reads the summary the startup offers.
+				rendered = await buildMemoryToolDeveloperInstructions(fx.agentDir, fx.agentDir, fx.settings, fx.session);
+				// The session's first request captures the prompt while the rebuild renders, and goes to the
+				// provider before its input reaches the transcript: `agent.state.messages` is still empty, and
+				// `AgentSession.promptUnanswered` is already false (`SessionTools.recordPrimaryModelCall`).
+				promptUnanswered = false;
+				commits = commitIf?.() ?? true;
+				if (commits) options?.onCommit?.();
+				rebuilt.resolve();
+			},
+		);
+
+		startMemoryStartupTask({
+			session: fx.session,
+			settings: fx.settings,
+			modelRegistry: fx.modelRegistry,
+			agentDir: fx.agentDir,
+			taskDepth: 0,
+		});
+		await settle(rebuilt.promise, "the memory startup's prompt rebuild");
+
+		expect(messages).toEqual([]);
+		expect(commits).toBe(false);
+		expect(fx.session.refreshBaseSystemPrompt).toHaveBeenCalledTimes(1);
+		// Only the startup's own render sees the summary it offers.
+		expect(rendered).toContain("Summary the startup consolidated");
+		// The commit was dropped, so the session's memory, `/memory view` and the advisors are as they were.
+		expect(await buildMemoryToolDeveloperInstructions(fx.agentDir, fx.agentDir, fx.settings, fx.session)).toBe(
+			before,
+		);
+		expect(advisorPrompts).toEqual([]);
+	});
+
+	test("a rebuild that takes in a held change renders the startup's summary too", async () => {
+		const fx = await createFixture();
+		const memoryRoot = getMemoryRoot(fx.agentDir, fx.session.sessionManager.getCwd());
+		await fs.mkdir(memoryRoot, { recursive: true });
+		// The session's memory as its first prompt build left it: without this the renders below would read the
+		// files and find the summary whether or not they are the startup's own.
+		expect(await buildMemoryToolDeveloperInstructions(fx.agentDir, fx.agentDir, fx.settings, fx.session)).toBe(
+			undefined,
+		);
+		await fs.writeFile(path.join(memoryRoot, "memory_summary.md"), "Summary the startup consolidated");
+		fx.session.agent = { state: { messages: [] } };
+		fx.session.basePromptCommitHook = true;
+		fx.session.promptUnanswered = true;
+		fx.session.isStreaming = false;
+		fx.session.awaitsStoredPrompt = false;
+		// The base withholds a change: the first rebuild keeps it held and renders nothing of its own, and the
+		// rebuild that takes the change in is the one that can carry the summary.
+		fx.session.withholdsPromptChange = true;
+		fx.session.setAdvisorMemoryPrompt = () => {};
+		fx.session.runToolRegistryMutation = async (mutation: () => Promise<void>) => mutation();
+		const rendered: (string | undefined)[] = [];
+		const rebuilt = deferred();
+		fx.session.refreshBaseSystemPrompt = vi.fn(async () => {
+			rendered.push(
+				await buildMemoryToolDeveloperInstructions(fx.agentDir, fx.agentDir, fx.settings, fx.session),
+			);
+			if (rendered.length === 2) {
+				fx.session.withholdsPromptChange = false;
+				rebuilt.resolve();
+			}
+		});
+
+		startMemoryStartupTask({
+			session: fx.session,
+			settings: fx.settings,
+			modelRegistry: fx.modelRegistry,
+			agentDir: fx.agentDir,
+			taskDepth: 0,
+		});
+		await settle(rebuilt.promise, "the memory startup's prompt rebuilds");
+
+		// Both the rebuild that kept the change held and the one that took it in render the startup's summary.
+		expect(rendered.map((render) => render?.includes("Summary the startup consolidated") === true)).toEqual([
+			true,
+			true,
+		]);
+	});
+
+	test("the advisors' memory block of the startup's render waits for that render's commit", async () => {
+		// Imported here, not at the top: the rows above must stay runnable against a tree without this seam.
+		const { holdAdvisorMemoryPromptForStartup } = await import("@oh-my-pi/pi-coding-agent/memories");
+		const fx = await createFixture();
+		const memoryRoot = getMemoryRoot(fx.agentDir, fx.session.sessionManager.getCwd());
+		await fs.mkdir(memoryRoot, { recursive: true });
+		await fs.writeFile(path.join(memoryRoot, "memory_summary.md"), "Summary the startup consolidated");
+		fx.session.agent = { state: { messages: [] } };
+		fx.session.basePromptCommitHook = true;
+		fx.session.isStreaming = false;
+		fx.session.awaitsStoredPrompt = false;
+		fx.session.withholdsPromptChange = false;
+		fx.session.runToolRegistryMutation = async (mutation: () => Promise<void>) => mutation();
+		const advisorPrompts: (string | undefined)[] = [];
+		fx.session.setAdvisorMemoryPrompt = (memoryPrompt: string | undefined) => {
+			advisorPrompts.push(memoryPrompt);
+		};
+		let promptUnanswered = true;
+		Object.defineProperty(fx.session, "promptUnanswered", { get: () => promptUnanswered });
+		const rebuilt = deferred();
+		let held: boolean | undefined;
+		fx.session.refreshBaseSystemPrompt = vi.fn(
+			async (commitIf?: () => boolean, options?: { onCommit?: () => void }) => {
+				// `sdk.ts` offers the advisors the block this render produced; the startup's own render keeps it.
+				held = holdAdvisorMemoryPromptForStartup(fx.session, "advisor block of the startup's render");
+				promptUnanswered = false;
+				if (commitIf?.() ?? true) options?.onCommit?.();
+				rebuilt.resolve();
+			},
+		);
+
+		startMemoryStartupTask({
+			session: fx.session,
+			settings: fx.settings,
+			modelRegistry: fx.modelRegistry,
+			agentDir: fx.agentDir,
+			taskDepth: 0,
+		});
+		await settle(rebuilt.promise, "the memory startup's prompt rebuild");
+
+		expect(held).toBe(true);
+		// The commit was dropped, so the advisors keep the memory they had.
+		expect(advisorPrompts).toEqual([]);
+		// The control: a render that is not the startup's hands the block over at once, as it always did.
+		expect(holdAdvisorMemoryPromptForStartup(fx.session, "advisor block of any other render")).toBe(false);
 	});
 
 	for (const provider of ["openai", "synthetic", "kimi-code"]) {

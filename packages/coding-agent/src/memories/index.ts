@@ -1,5 +1,6 @@
 import type { Database } from "bun:sqlite";
 import { errorDisplayText } from "@oh-my-pi/pi-ai/error";
+import { AsyncLocalStorage } from "node:async_hooks";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { type AgentMessage, agentPauseGate } from "@oh-my-pi/pi-agent-core";
@@ -209,6 +210,8 @@ const memoryToolDeveloperInstructionsBySession = new WeakMap<
 	CachedMemoryToolDeveloperInstructions
 >();
 const memoryToolDeveloperInstructionsByRoot = new Map<string, MemoryToolDeveloperInstructionsSnapshot | undefined>();
+/** How often a session's memory was cleared: an adoption that spans a clear is no longer the session's memory. */
+const memoryClears = new WeakMap<MemoryInstructionSession, number>();
 
 function getMemoryInstructionSessionFile(session: MemoryInstructionSession): string | undefined {
 	return session.sessionManager.getSessionFile() ?? undefined;
@@ -264,36 +267,195 @@ function renderMemoryToolDeveloperInstructionsSnapshot(
  * `/memory clear`.
  */
 export function clearMemoryToolDeveloperInstructionsCache(session: MemoryInstructionSession | undefined): void {
-	if (session) memoryToolDeveloperInstructionsBySession.delete(session);
+	if (!session) return;
+	memoryToolDeveloperInstructionsBySession.delete(session);
+	memoryClears.set(session, (memoryClears.get(session) ?? 0) + 1);
+}
+
+/**
+ * A host that reports whether a request already stands on its base prompt: an `AgentSession`.
+ * ({@link MemoryInstructionSession} alone cannot answer that.)
+ */
+interface MemoryStartupSession extends MemoryInstructionSession {
+	/** {@link AgentSession.promptUnanswered}. */
+	promptUnanswered?: boolean;
+	isStreaming?: boolean;
+	basePromptCommitHook?: boolean;
+	awaitsStoredPrompt?: boolean;
+	withholdsPromptChange?: boolean;
+	runToolRegistryMutation?: <T>(mutation: () => Promise<T>) => Promise<T>;
+	setAdvisorMemoryPrompt?: (memoryPrompt: string | undefined) => void;
+	refreshBaseSystemPrompt?: (
+		commitIf?: () => boolean,
+		options?: { onCommit?: () => void; preserveHeldSettings?: boolean },
+	) => Promise<void>;
+}
+
+/** A host that publishes a base prompt rebuild's state in that rebuild's commit. */
+interface MemoryStartupCommitSession extends MemoryStartupSession {
+	promptUnanswered: boolean;
+	isStreaming: boolean;
+	awaitsStoredPrompt: boolean;
+	withholdsPromptChange: boolean;
+	runToolRegistryMutation: <T>(mutation: () => Promise<T>) => Promise<T>;
+	setAdvisorMemoryPrompt: (memoryPrompt: string | undefined) => void;
+	refreshBaseSystemPrompt: (
+		commitIf?: () => boolean,
+		options?: { onCommit?: () => void; preserveHeldSettings?: boolean },
+	) => Promise<void>;
+}
+
+function hasPromptCommitHook(session: MemoryStartupSession): session is MemoryStartupCommitSession {
+	return session.basePromptCommitHook === true;
+}
+
+/** The memory startup's own render, for its length and in its task scope alone ({@link startupCandidate}). */
+interface StartupCandidate {
+	session: MemoryInstructionSession;
+	entry: CachedMemoryToolDeveloperInstructions;
+	/** The advisors' memory block this render produced, handed to them when the render commits. */
+	advisorPrompt?: { value: string | undefined };
+}
+
+/**
+ * The snapshot the memory startup's own rebuild renders. Only that render reads it: the session cache keeps the
+ * snapshot the committed prompt carries until the rebuild commits
+ * ({@link adoptStartupSummaryInPromptCommit}), so a render that is dropped changes neither the session's memory
+ * nor what `/memory view` and the advisors show.
+ */
+const startupCandidate = new AsyncLocalStorage<StartupCandidate>();
+
+/**
+ * Takes the advisors' memory block of a render the memory startup owns, instead of handing it to them now: that
+ * render may be dropped, and a dropped render changes nothing. Returns false when this render is not the
+ * startup's, and the caller gives the block to the advisors itself.
+ */
+export function holdAdvisorMemoryPromptForStartup(
+	session: MemoryInstructionSession,
+	advisorPrompt: string | undefined,
+): boolean {
+	const candidate = startupCandidate.getStore();
+	if (candidate?.session !== session) return false;
+	candidate.advisorPrompt = { value: advisorPrompt };
+	return true;
+}
+
+/**
+ * Whether the startup's summary may still change the prompt: no request stands on it.
+ *
+ * The transcript cannot answer this on its own. A primary model call captures the prompt before its input reaches
+ * `agent.state.messages` ({@link SessionTools.recordPrimaryModelCall}), and a per-turn override builds on the
+ * prompt before the capture, so a session whose first request is already with the provider still reads as an empty
+ * conversation. A host that reports its own binding is asked for it; one that does not (a test double) is read
+ * from the transcript, as before.
+ */
+function memoryPromptUnbound(session: MemoryStartupSession): boolean {
+	if (memoryConversationStarted(session)) return false;
+	if (session.promptUnanswered === false) return false;
+	return session.isStreaming !== true;
 }
 
 /**
  * Refresh the active session's consolidated-memory snapshot after startup maintenance.
  *
  * Startup may finish after the first prompt build and write `memory_summary.md`.
- * The session adopts that summary only while it holds no messages: once a
- * request went out, signed thinking is bound to the prompt it carried, so the
- * new summary waits for the next session, whose cache key (session file) differs.
+ * The session adopts that summary only while no request stands on the prompt
+ * ({@link memoryPromptUnbound}): once a request went out, signed thinking is bound
+ * to the prompt it carried, so the new summary waits for the next session, whose
+ * cache key (session file) differs.
  * It must not reread `learned.md`, because a `learn` call racing with startup
  * belongs to the next session's memory prompt, not the active prompt-cache prefix.
+ *
+ * A host that publishes a rebuild's state in that rebuild's commit
+ * ({@link MemoryStartupCommitSession}) adopts the summary there
+ * ({@link adoptStartupSummaryInPromptCommit}); one that does not (a test double) keeps the older path, which
+ * writes the cache and leaves the rebuild to its caller.
  */
 export async function refreshMemoryToolDeveloperInstructionsCacheAfterStartup(
-	session: MemoryInstructionSession,
+	session: MemoryStartupSession,
 	agentDir: string,
 	cwd: string,
 	settings: Settings,
+	isActive: () => boolean = () => true,
 ): Promise<void> {
-	if (memoryConversationStarted(session)) return;
+	if (hasPromptCommitHook(session)) {
+		await adoptStartupSummaryInPromptCommit(session, agentDir, cwd, settings, isActive);
+		return;
+	}
+	if (!memoryPromptUnbound(session)) return;
 	const sessionFile = getMemoryInstructionSessionFile(session);
-	const cached = memoryToolDeveloperInstructionsBySession.get(session);
+	const clears = memoryClears.get(session) ?? 0;
 	const root = getMemoryRoot(agentDir, cwd);
 	const current = await readMemoryToolDeveloperInstructionsSnapshot(root, settings);
-	if (memoryConversationStarted(session)) return;
+	if (!memoryPromptUnbound(session)) return;
+	// A `/memory clear` or a new session file while the summary was read leaves it no longer this session's memory.
+	if ((memoryClears.get(session) ?? 0) !== clears) return;
+	if (getMemoryInstructionSessionFile(session) !== sessionFile) return;
+	memoryToolDeveloperInstructionsBySession.set(session, startupEntry(session, root, sessionFile, current));
+}
+
+/**
+ * Adopts the startup's summary in the commit of the rebuild that renders it, and only while nothing stands on the
+ * prompt: no request has bound it ({@link memoryPromptUnbound}), no stored prompt waits to be applied (a rebuild
+ * rendered then does not commit now; its commit is queued behind the apply, and the first request runs it), the
+ * session's memory was not cleared since the summary was read, and the session file is the same. Every check runs
+ * again inside the registry mutation and once more at the commit.
+ *
+ * The session cache, and the advisors' memory block the render produced, change with the prompt, in that commit.
+ * A render the commit drops leaves the session's memory, `/memory view` and the advisors as they were.
+ */
+async function adoptStartupSummaryInPromptCommit(
+	session: MemoryStartupCommitSession,
+	agentDir: string,
+	cwd: string,
+	settings: Settings,
+	isActive: () => boolean,
+): Promise<void> {
+	const root = getMemoryRoot(agentDir, cwd);
+	const sessionFile = getMemoryInstructionSessionFile(session);
+	const clears = memoryClears.get(session) ?? 0;
+	const adoptable = () =>
+		isActive() &&
+		memoryPromptUnbound(session) &&
+		!session.awaitsStoredPrompt &&
+		(memoryClears.get(session) ?? 0) === clears &&
+		getMemoryInstructionSessionFile(session) === sessionFile;
+	if (!adoptable()) return;
+	const current = await readMemoryToolDeveloperInstructionsSnapshot(root, settings);
+	await session.runToolRegistryMutation(async () => {
+		if (!adoptable()) return;
+		const candidate: StartupCandidate = {
+			session,
+			entry: startupEntry(session, root, sessionFile, current),
+		};
+		const onCommit = () => {
+			memoryToolDeveloperInstructionsBySession.set(session, candidate.entry);
+			const advisor = candidate.advisorPrompt;
+			if (advisor) session.setAdvisorMemoryPrompt(advisor.value);
+		};
+		// A rebuild that leaves a change held, or a kept restored transcript prompt in place, renders nothing of
+		// its own or keeps the base: it publishes nothing, and the rebuild that takes the held change in is the
+		// one that carries the summary. Both run in the candidate's scope, so whichever commits renders the
+		// summary and publishes it in its own commit, and a session where neither commits keeps its memory.
+		await startupCandidate.run(candidate, async () => {
+			await session.refreshBaseSystemPrompt(adoptable, { onCommit, preserveHeldSettings: true });
+			if (session.withholdsPromptChange) await session.refreshBaseSystemPrompt(adoptable, { onCommit });
+		});
+	});
+}
+
+/** The cache entry a startup adopts: the summary it read, over the `learned.md` the session already renders. */
+function startupEntry(
+	session: MemoryInstructionSession,
+	root: string,
+	sessionFile: string | undefined,
+	current: MemoryToolDeveloperInstructionsSnapshot | undefined,
+): CachedMemoryToolDeveloperInstructions {
+	const cached = memoryToolDeveloperInstructionsBySession.get(session);
 	const baseline = memoryToolDeveloperInstructionsByRoot.get(root);
 	const cachedLearned = cached && cached.sessionFile === sessionFile ? cached.snapshot?.learned : undefined;
 	const learned = cachedLearned ?? baseline?.learned ?? "";
-	const snapshot = current ? { summary: current.summary, learned } : undefined;
-	memoryToolDeveloperInstructionsBySession.set(session, { sessionFile, snapshot });
+	return { sessionFile, snapshot: current ? { summary: current.summary, learned } : undefined };
 }
 
 /**
@@ -322,6 +484,12 @@ export async function buildMemoryToolDeveloperInstructions(
 	}
 
 	const sessionFile = getMemoryInstructionSessionFile(session);
+	// The memory startup's own rebuild renders the summary it offers; every other build reads the session cache,
+	// which carries that summary only once that rebuild commits ({@link adoptStartupSummaryInPromptCommit}).
+	const candidate = startupCandidate.getStore();
+	if (candidate?.session === session && candidate.entry.sessionFile === sessionFile) {
+		return renderMemoryToolDeveloperInstructionsSnapshot(candidate.entry.snapshot, settings);
+	}
 	const cached = memoryToolDeveloperInstructionsBySession.get(session);
 	if (cached && cached.sessionFile === sessionFile) {
 		return renderMemoryToolDeveloperInstructionsSnapshot(cached.snapshot, settings);
@@ -376,22 +544,25 @@ async function runMemoryStartup(options: MemoryStartupOptions): Promise<void> {
 	if (!isMemoryStartupActive(options)) return;
 	await runPhase2(options);
 	if (!isMemoryStartupActive(options)) return;
+	// A host with the commit hook renders and commits the summary as one step, under checks the adoption reads
+	// again at the commit; the rebuild below is a host without it (a test double standing in for a session).
+	const session: MemoryStartupSession = options.session;
 	await refreshMemoryToolDeveloperInstructionsCacheAfterStartup(
-		options.session,
+		session,
 		options.agentDir,
 		options.session.sessionManager.getCwd(),
 		options.settings,
+		() => isMemoryStartupActive(options),
 	);
+	if (session.basePromptCommitHook === true) return;
 	if (!isMemoryStartupActive(options)) return;
-	if (memoryConversationStarted(options.session)) return;
-	// The rebuild renders asynchronously, so the conversation can start while it runs: `commitIf` reads the two
-	// checks above again, right before the commit. A commit after the session's first request went out would
+	if (!memoryPromptUnbound(session)) return;
+	// The rebuild renders asynchronously, so a request can bind the prompt while it runs: `commitIf` reads the two
+	// checks above again, right before the commit. A commit after the session's first request was captured would
 	// replace the base prompt that request was built from, so the branch's newest reply records a digest the
 	// session no longer holds; every later request then counts the prompt cache entry as unreadable, and the
 	// first settings change held on the bound prompt goes out at once instead of waiting for its deadline.
-	await options.session.refreshBaseSystemPrompt?.(
-		() => isMemoryStartupActive(options) && !memoryConversationStarted(options.session),
-	);
+	await session.refreshBaseSystemPrompt?.(() => isMemoryStartupActive(options) && memoryPromptUnbound(session));
 }
 
 async function runPhase1(options: MemoryStartupOptions): Promise<void> {

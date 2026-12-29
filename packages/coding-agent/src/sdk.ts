@@ -184,6 +184,7 @@ import { parseMCPToolName } from "@oh-my-pi/pi-tui/tools/mcp";
 import { mapPromptArguments } from "./mcp/prompt-args";
 import { MCP_CONNECTION_STATUS_EVENT_CHANNEL, type McpConnectionStatusEvent } from "./mcp/startup-events";
 import { resolveMCPToolAlias } from "./mcp/tool-bridge";
+import { holdAdvisorMemoryPromptForStartup } from "./memories";
 import { createSessionMemoryRuntimeContext, resolveMemoryBackend } from "./memory-backend";
 import {
 	appendRecallBlock,
@@ -4714,9 +4715,16 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				: undefined;
 			// Advisors get the backend's memory block (sharpshooter decisions, mnemopi/
 			// hindsight instructions) wrapped as shared background knowledge; the
-			// tool-availability caveat lives in the wrapper template.
-			advisorMemoryPrompt = formatAdvisorMemoryPrompt(backendInstructions);
-			if (hasSession) session.setAdvisorMemoryPrompt(advisorMemoryPrompt);
+			// tool-availability caveat lives in the wrapper template. A render the memory
+			// startup owns hands it to them in that render's commit, never before: a
+			// render that does not commit leaves their memory as it is.
+			const renderedAdvisorMemory = formatAdvisorMemoryPrompt(backendInstructions);
+			if (!hasSession) {
+				advisorMemoryPrompt = renderedAdvisorMemory;
+			} else if (!holdAdvisorMemoryPromptForStartup(session, renderedAdvisorMemory)) {
+				advisorMemoryPrompt = renderedAdvisorMemory;
+				session.setAdvisorMemoryPrompt(advisorMemoryPrompt);
+			}
 			const inlineToolDescriptors = resolveInlineToolDescriptors(renderSettings);
 			// Unset only during the initial build; the agent is constructed with them. The request switches follow
 			// the settings the requests read, so a switch changes with the prompt that describes it.

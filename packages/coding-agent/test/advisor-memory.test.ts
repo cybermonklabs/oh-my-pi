@@ -178,4 +178,23 @@ describe("advisor memory context", () => {
 			setAgentDir(previousAgentDir);
 		}
 	});
+
+	it("publishes a base prompt rebuild's state only when that rebuild commits", async () => {
+		tempDir = TempDir.createSync("@pi-advisor-memory-");
+		session = await createAdvisedSession("local");
+		let published = 0;
+		const onCommit = () => {
+			published += 1;
+		};
+		// A rebuild that renders nothing — here a disposed session — leaves the session carrying no render of
+		// it, so the state that belongs to that render (the memory startup's summary, the advisors' memory
+		// block) stays as it was.
+		await session.dispose();
+		await session.refreshBaseSystemPrompt(undefined, { onCommit });
+		expect(published).toBe(0);
+		// The control: the same rebuild on a live session commits, and publishes.
+		session = await createAdvisedSession("local");
+		await session.refreshBaseSystemPrompt(undefined, { onCommit });
+		expect(published).toBe(1);
+	});
 });

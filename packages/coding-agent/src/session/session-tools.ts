@@ -325,6 +325,13 @@ export interface BasePromptRebuildOptions extends SettingsChangeOptions {
 	joinsHeldChange?: boolean;
 	/** A tentative model rebuild must not take in an unrelated pending settings change. */
 	preserveHeldSettings?: boolean;
+	/**
+	 * Runs when the rebuild's render becomes what the session stands behind, in the same registry mutation, and
+	 * never when the render is dropped, its commit declines, or the rebuild returned before it rendered. State that
+	 * belongs to the render — the memory startup's consolidated summary, which only this rebuild renders — is
+	 * published here, so a render that does not commit leaves that state as it was.
+	 */
+	onCommit?: () => void;
 }
 
 /**
@@ -4153,6 +4160,15 @@ export class SessionTools {
 		return this.#latestReply() === undefined && this.#capturedCall === undefined;
 	}
 
+	/**
+	 * {@link #promptUnanswered} for a caller outside the session: whether a rebuild's commit would still replace a
+	 * prompt no request stands on. A primary call captures the prompt before its input reaches the transcript, so
+	 * this reads false from the capture on, while `agent.state.messages` is still empty.
+	 */
+	get promptUnanswered(): boolean {
+		return this.#promptUnanswered;
+	}
+
 	/** Digest of the base prompt the current branch's newest reply with provider output was produced under. */
 	recordedPromptDigest(): string | undefined {
 		return this.#host.sessionManager.readReducer(promptRecordsReducer, undefined).recordedPromptDigest;
@@ -4550,6 +4566,16 @@ export class SessionTools {
 	get hasPendingPromptApply(): boolean {
 		const plan = this.#promptApplyPlan;
 		return plan ? plan.sessionId === this.#host.sessionManager.getSessionId() : !this.#promptApplied;
+	}
+
+	/**
+	 * Whether a stored prompt waits to be applied, so a rebuild rendered now does not commit now: its commit is
+	 * queued behind the apply ({@link #prepareBaseSystemPrompt}) and runs at the first operation that sends or
+	 * writes the prompt. A caller whose render may only reach a prompt no request stands on waits for the next
+	 * session instead.
+	 */
+	get awaitsStoredPrompt(): boolean {
+		return this.#promptApplyPlan !== undefined;
 	}
 
 	/**
@@ -6858,7 +6884,13 @@ export class SessionTools {
 				prepared = await this.#prepareBaseSystemPrompt(commitIf);
 			}
 			if (commitIf && !commitIf()) return;
-			prepared?.commit?.();
+			// Publish only what the session now stands behind: a commit that took it in, or a host with no prompt
+			// renderer, whose prompt is its own and carries no render of ours. A rebuild that rendered nothing for
+			// another reason — a disposed or superseded session, a kept restored transcript prompt this rebuild
+			// leaves in place — publishes nothing.
+			if (prepared?.commit?.() === true || (prepared === undefined && this.#rebuildSystemPrompt === undefined)) {
+				options?.onCommit?.();
+			}
 		});
 	}
 
