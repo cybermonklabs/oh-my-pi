@@ -268,8 +268,25 @@ const CONTENT_FILTER_PATTERN = /\b(?:incomplete:\s*)?content_filter\b/i;
  * body or event arrives without that code. The bare word anywhere else (a provider name, a model id, a guard's
  * reason) is no refusal.
  */
-const CYBER_POLICY_PATTERN =
-	/\bcode\b["']?\s*[:=]\s*["']?cyber_policy\b|trusted access for cyber|\bflagged for possible cybersecurity risk\b/i;
+const CYBER_POLICY_CODE_IN_TEXT = /\bcode\b["']?\s*[:=]\s*["']?cyber_policy\b/i;
+/** OpenAI's own sentence for that refusal. */
+const CYBER_POLICY_SENTENCE = /trusted access for cyber|\bflagged for possible cybersecurity risk\b/i;
+/**
+ * A pair of quotation marks and what stands between them. Single quotes count only where they open and close a
+ * span, never inside a word (`OpenAI's`, `don't`), so an apostrophe quotes nothing.
+ */
+const QUOTED_SPAN = /"[^"]*"|“[^”]*”|«[^»]*»|`[^`]*`|(?<![\p{L}\p{N}])['‘][^'’\n]*['’](?![\p{L}\p{N}])/gu;
+
+/**
+ * Whether a text names OpenAI's `cyber_policy` refusal: the code in a code position, or the refusal sentence in the
+ * text's own words. A span the text quotes is what it reports, not what it says, so a diagnostic that quotes the
+ * refusal phrase (`Server error while loading the "flagged for possible cybersecurity risk" check.`) reports
+ * another failure about the refusal and is none. A structured error that carries a retryable code keeps that code,
+ * since only words of its own name a refusal.
+ */
+export function namesCyberPolicyRefusal(text: string): boolean {
+	return CYBER_POLICY_CODE_IN_TEXT.test(text) || CYBER_POLICY_SENTENCE.test(text.replace(QUOTED_SPAN, " "));
+}
 /** OpenAI's refusal as a structured `code` field carries it. */
 const CYBER_POLICY_CODE = /^cyber_policy$/i;
 export const ANTHROPIC_ACCOUNT_POLICY_PATTERN =
@@ -800,7 +817,7 @@ function classifyText(
 		// A cyber-policy refusal judges the request's content, so it is blocked content and never an
 		// account policy: another credential or route would receive the same content, and each copy sent
 		// adds a refusal to the organization's record.
-		if (CYBER_POLICY_PATTERN.test(errorMessage)) kinds |= Flag.ContentBlocked;
+		if (namesCyberPolicyRefusal(errorMessage)) kinds |= Flag.ContentBlocked;
 		if (
 			isCodexChatGPTAccountPolicyText(errorMessage, provider, modelId) ||
 			(provider === "cursor" && isCursorPlanPolicyText(errorMessage))
@@ -1126,25 +1143,22 @@ export function isHeldModelCall(error: unknown): boolean {
  * refusal to the organization's record, so a caller ends the model call instead of sending it again.
  *
  * It is read from the error's code: a `code` field, the code in a code position of the text, or OpenAI's own
- * sentence for it ({@link CYBER_POLICY_PATTERN}); never from the word in a provider name, a model id or a reason. A
- * call a model-call guard held ({@link isHeldModelCall}) is no refusal, whatever its reason carries.
+ * sentence for it ({@link namesCyberPolicyRefusal}); never from the word in a provider name, a model id or a
+ * reason, and never from a phrase a diagnostic only quotes. A call a model-call guard held
+ * ({@link isHeldModelCall}) is no refusal, whatever its reason carries.
  */
 export function isCyberPolicyRefusal(error: unknown): boolean {
 	if (isHeldModelCall(error)) return false;
 	const seen = new Set<object>();
 	let link: unknown = error;
 	while (link !== undefined && link !== null) {
-		if (typeof link === "string") return CYBER_POLICY_PATTERN.test(link);
+		if (typeof link === "string") return namesCyberPolicyRefusal(link);
 		if (typeof link !== "object" || seen.has(link)) return false;
 		seen.add(link);
 		if ("code" in link && typeof link.code === "string" && CYBER_POLICY_CODE.test(link.code)) return true;
-		if (
-			"errorMessage" in link &&
-			typeof link.errorMessage === "string" &&
-			CYBER_POLICY_PATTERN.test(link.errorMessage)
-		)
+		if ("errorMessage" in link && typeof link.errorMessage === "string" && namesCyberPolicyRefusal(link.errorMessage))
 			return true;
-		if ("message" in link && typeof link.message === "string" && CYBER_POLICY_PATTERN.test(link.message)) return true;
+		if ("message" in link && typeof link.message === "string" && namesCyberPolicyRefusal(link.message)) return true;
 		link = "cause" in link ? link.cause : undefined;
 	}
 	return false;

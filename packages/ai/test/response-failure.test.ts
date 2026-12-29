@@ -413,3 +413,78 @@ describe("a refusal the body names in another error, another case or a quoted ph
 		expect(responseErrorCode({ response: { error: SENTENCE } })).toBe("cyber_policy");
 	});
 });
+
+// A `response.failed` frame carries its diagnostic into the stream error the transport builds, and the recovery
+// path reads that error with the shared refusal classifier. A structured error with a retryable signal is no
+// refusal because of a phrase its diagnostic quotes, in double quotes or single, so all four readers of the frame
+// — the body reader's code, the retry classifier, the stream error's retry flag and the refusal check recovery
+// uses — answer alike. Each row stands beside the control that can redden it: the same diagnostic without the
+// phrase, the refusal in the provider's own words with its follow-on advice, and a refusal code beside the
+// retryable error.
+describe("a quoted phrase in a structured server error's diagnostic", () => {
+	const REFUSAL = "This content was flagged for possible cybersecurity risk.";
+	const UPSTREAM = { code: "server_error", message: "we are overloaded" };
+
+	/** The frame a failed Responses stream sends, with `message` as the nested error's diagnostic. */
+	function failedFrame(message: string): Record<string, unknown> {
+		return { type: "response.failed", response: { error: { ...UPSTREAM, message } } };
+	}
+
+	/** The body reader's code, the retry classifier, the stream error's retry flag, and the refusal check. */
+	function readings(frame: Record<string, unknown>): [string | undefined, boolean, boolean, boolean] {
+		const streamError = createCodexProviderStreamError(frame);
+		return [
+			responseErrorCode(frame),
+			isRetryableCodexFailureEvent(frame),
+			streamError.retryable,
+			isCyberPolicyRefusal(streamError),
+		];
+	}
+
+	it.each([
+		["double quotes", 'Server error while loading the "flagged for possible cybersecurity risk" diagnostic.'],
+		["single quotes", "Server error while loading the 'flagged for possible cybersecurity risk' diagnostic."],
+		["no quoted phrase (control)", "Server error while loading the diagnostic."],
+	])("stays a retryable server error for every reader, with %s", (_case, message) => {
+		expect(readings(failedFrame(message))).toEqual(["server_error", true, true, false]);
+	});
+
+	// Control: the provider's own refusal, with the advice it sends after the sentence, is terminal for all four.
+	it("ends the frame when the diagnostic is the provider's own refusal (control)", () => {
+		const frame = failedFrame(`${REFUSAL} If this seems wrong, try rephrasing your request.`);
+		expect(readings(frame)).toEqual(["cyber_policy", false, false, true]);
+	});
+
+	// Control: a refusal code beside the retryable error outranks it and keeps the spelling the body sent.
+	it("ends the frame when a status-details error names the refusal code (control)", () => {
+		const frame = {
+			type: "response.failed",
+			response: { error: UPSTREAM, status_details: { error: { ...UPSTREAM, code: "CYBER_POLICY" } } },
+		};
+		expect(readings(frame)).toEqual(["CYBER_POLICY", false, false, true]);
+	});
+
+	// An apostrophe inside a word quotes nothing, so the refusal keeps its own words.
+	it("keeps a refusal whose own words carry an apostrophe", () => {
+		const frame = failedFrame("OpenAI's reviewer says it's flagged for possible cybersecurity risk.");
+		expect(readings(frame)).toEqual(["cyber_policy", false, false, true]);
+	});
+
+	// The refusal OpenAI sends on the Daybreak cyber programs, word for word from
+	// `openai-codex-access-programs.test.ts`: three sentences of its own, with the tier advice after the first,
+	// and no quotation of any kind. Every reader names it a refusal, whether the frame carries the code or only
+	// the words, so the transport sends such a request once.
+	const ACCESS_PROGRAMS_REFUSAL =
+		"This content was flagged for possible cybersecurity risk. If this seems wrong, try rephrasing your request. Otherwise, confirm that the access_programs.cyber parameter is set to the appropriate tier, and note that some cybersecurity requests are still limited, even when Daybreak is on.";
+
+	it.each([
+		["a stream error event with the code", { type: "error", code: "cyber_policy", message: ACCESS_PROGRAMS_REFUSAL }],
+		["a stream error event with the words alone", { type: "error", message: ACCESS_PROGRAMS_REFUSAL }],
+		[
+			"the HTTP body of the same failure",
+			{ error: { type: "invalid_request_error", message: ACCESS_PROGRAMS_REFUSAL } },
+		],
+	])("names the live access-programs refusal terminal, in %s", (_case, frame) => {
+		expect(readings(frame)).toEqual(["cyber_policy", false, false, true]);
+	});
+});

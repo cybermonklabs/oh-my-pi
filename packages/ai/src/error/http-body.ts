@@ -76,23 +76,6 @@ function bodyErrorCandidates(parsed: Record<string, unknown>): unknown[] {
 	});
 }
 
-/** A pair of quotation marks and the words between them. */
-const QUOTED_SPAN = /["“”«»`][^"“”«»`]*["“”«»`]/g;
-/** OpenAI's refusal code, wherever a message writes it. */
-const REFUSAL_CODE_WORD = /cyber_policy/i;
-
-/**
- * Whether a message field says OpenAI's refusal in its own words. A diagnostic that quotes the refusal phrase
- * (`Server error while loading the "flagged for possible cybersecurity risk" check.`) reports another failure
- * about the refusal rather than refusing, so what a message quotes is dropped before the shared classifier reads
- * it. A span that quotes the refusal code itself stands: that code is the provider's, however it is written.
- */
-function messageNamesRefusal(value: unknown): boolean {
-	if (typeof value !== "string") return false;
-	const said = value.replace(QUOTED_SPAN, span => (REFUSAL_CODE_WORD.test(span) ? span : " "));
-	return isCyberPolicyRefusal(said);
-}
-
 /**
  * A refusal code an error names in a `code` or `type` field, as the provider spells it. The shared classifier
  * decides, so `CYBER_POLICY` is the same refusal as `cyber_policy`, and every reader of the code compares it the
@@ -120,8 +103,8 @@ function refusalCodeOf(candidate: unknown): string | undefined {
  *
  * - with a refusal code or type on any error it carries, in whatever case (`CYBER_POLICY` is that refusal);
  * - with a message that says the refusal in its own words — a bare `error` string included, which names no code
- *   but is still what the body says. A message that quotes the refusal phrase inside a longer diagnostic reports
- *   another failure about the refusal ({@link messageNamesRefusal}), and the code it carries stands.
+ *   but is still what the body says. The shared classifier decides what a message says: a phrase a longer
+ *   diagnostic only quotes reports another failure about the refusal, and the code that body names stands.
  *
  * The message itself never leaves this reader.
  */
@@ -149,7 +132,7 @@ export function responseFailure(body: unknown): ResponseFailure | undefined {
 	const refused =
 		refusalCode !== undefined ||
 		[message, ...candidates.map(candidate => (isRecord(candidate) ? candidate.message : candidate))].some(
-			messageNamesRefusal,
+			value => typeof value === "string" && isCyberPolicyRefusal(value),
 		);
 	const code = refused
 		? (refusalCode ?? "cyber_policy")
