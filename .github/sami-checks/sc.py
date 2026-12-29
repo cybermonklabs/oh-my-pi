@@ -3,7 +3,7 @@
 
   sc.py plan                       GITHUB_OUTPUT lines: the commit, the rows and jobs that run, the job matrices, the controls
   sc.py shard WHO N K META WEIGHTS the pi-shell test binaries of shard N of K, one "id<TAB>path" a line
-  sc.py ts-small                   the small TypeScript suites, one "unit<TAB>dir<TAB>bound<TAB>args" a line
+  sc.py ts-small                   the small TypeScript suites, one "unit<TAB>dir<TAB>bound<TAB>env<TAB>args" a line
   sc.py libtest LOG EXIT SECS ROW UNIT WHO   one libtest binary's result (JSON on stdout)
   sc.py nextest JUNIT EXIT SECS ROW UNIT WHO one nextest run's result
   sc.py gv-control LOG EXIT SECS ROW UNIT WHO the map-limit control: gv-libtest, UNKNOWN unless each ORPHAN_CONTROL_TESTS test ran
@@ -124,7 +124,12 @@ TS_SMALL = (
     ("utils", "packages/utils", 900, ["test"]),
     ("ci-release-publish", ".", 300, ["./scripts/ci-release-publish.test.ts"]),
     ("mnemopi", "packages/mnemopi", 1200, ["--isolate", "test"]),
+    ("coding-agent-postgres", "packages/coding-agent", 900, ["--isolate", "./test/task/child-open-large-parent.test.ts"]),
 )
+# The units of TS_SMALL that run against the job's PostgreSQL (the ts-small job's service): ts.sh
+# gives them its URL as OMP_TEST_SQL_POSTGRES_URL and OMP_TEST_SQL_POSTGRES_REQUIRED=1, under which
+# a file that needs PostgreSQL fails rather than skips when the URL names no database.
+TS_SMALL_POSTGRES = ("coding-agent-postgres",)
 PI_SHELL = "pi-shell"
 # The gVisor rows (sami-checks-gvisor.yml): the pi-shell set, one libtest process per binary, over
 # GV_SET_SHARDS shards (its run of the lib binary is also the one-process lib row), and pi-builtins
@@ -483,7 +488,7 @@ def cmd_plan():
 
 def cmd_ts_small():
     for unit, d, bound, args in TS_SMALL:
-        print("\t".join([unit, d, str(bound)] + args))
+        print("\t".join([unit, d, str(bound), "postgres" if unit in TS_SMALL_POSTGRES else "-"] + args))
 
 
 def read_weights(path, who):
