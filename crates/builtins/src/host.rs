@@ -2804,7 +2804,8 @@ pub(crate) enum ToolEnv {
 /// on Linux: 1000, the kernel's maximum, so the kernel kills it, and what it
 /// starts, before the host when it picks one process to kill for lack of
 /// memory; a cgroup killed as a whole (`memory.oom.group=1`) takes the host
-/// too. Elsewhere `command` is left as it is.
+/// too. Elsewhere `command` is left as it is. The caller passes the pid of
+/// the spawned child to [`lower_tool_priority`].
 ///
 /// Call it once the program, its arguments, its `argv[0]` (`arg0`, else the
 /// program) and its environment (`env`) are final: the child execs exactly
@@ -2849,6 +2850,7 @@ struct ToolExec {
 	_strings: Vec<std::ffi::CString>,
 	argv:     Vec<*const libc::c_char>,
 	envp:     Vec<*const libc::c_char>,
+	host:     HostFiles,
 }
 
 // SAFETY: `argv` and `envp` point into the heap buffers of `_strings`, which
@@ -2920,19 +2922,24 @@ impl ToolExec {
 		};
 		let argv = pointers(&strings[..argc]);
 		let envp = pointers(&strings[argc..]);
-		Some(Self { files, _strings: strings, argv, envp })
+		Some(Self { files, _strings: strings, argv, envp, host: HostFiles::list(&[]) })
 	}
 
-	/// Sets the OOM adjustment, then execs each file in turn; returns the
-	/// error of the exec as `execvp` reports it: the first that is not a
-	/// miss, else `EACCES` if a file was refused, else the last miss.
+	/// Sets the OOM adjustment, closes the host's descriptors, then execs
+	/// each file in turn; returns the error of the exec as `execvp` reports
+	/// it: the first that is not a miss, else `EACCES` if a file was refused,
+	/// else the last miss.
 	///
 	/// # Safety
 	///
-	/// Only in a forked child before it execs ([`prefer_oom_kill`]).
+	/// Only in a forked child before it execs ([`prefer_oom_kill`],
+	/// [`HostFiles::close`]).
 	unsafe fn run(&self) -> io::Error {
 		// SAFETY: the caller's contract.
-		unsafe { prefer_oom_kill() };
+		unsafe {
+			prefer_oom_kill();
+			self.host.close();
+		}
 		let mut refused = false;
 		let mut last = libc::ENOENT;
 		for file in &self.files {
@@ -2956,7 +2963,7 @@ impl ToolExec {
 /// process to kill for lack of memory. Best effort: a refused write leaves
 /// the value as it was. Makes only raw system calls: no allocation, no
 /// lock, no cancellation point, so a vfork child sharing the host's memory
-/// may call it too.
+/// may call it too; and it leaves `errno` as it was (`keeping_errno`).
 ///
 /// # Safety
 ///
@@ -2968,17 +2975,259 @@ pub unsafe fn prefer_oom_kill() {
 	const VALUE: &[u8] = b"1000";
 	// SAFETY: a static C path and buffer; the fd is checked and closed.
 	unsafe {
-		let fd = libc::syscall(
-			libc::SYS_openat,
-			libc::AT_FDCWD,
-			c"/proc/self/oom_score_adj".as_ptr(),
-			libc::O_WRONLY | libc::O_CLOEXEC,
-		);
-		if fd >= 0 {
-			libc::syscall(libc::SYS_write, fd, VALUE.as_ptr(), VALUE.len());
-			libc::syscall(libc::SYS_close, fd);
+		keeping_errno(|| {
+			let fd = libc::syscall(
+				libc::SYS_openat,
+				libc::AT_FDCWD,
+				c"/proc/self/oom_score_adj".as_ptr(),
+				libc::O_WRONLY | libc::O_CLOEXEC,
+			);
+			if fd >= 0 {
+				libc::syscall(libc::SYS_write, fd, VALUE.as_ptr(), VALUE.len());
+				libc::syscall(libc::SYS_close, fd);
+			}
+		});
+	}
+}
+
+/// The nice value of tool processes on Linux. Where a tool's threads and the
+/// host's want the same CPU, the host's get about nine times as much of it;
+/// the tool still gets every CPU the host leaves. Not 19, the lowest priority:
+/// beside programs the host did not start, a tool then waited far longer for a
+/// CPU, and the host's own threads hardly less. A process that has a higher
+/// value keeps it. Like the OOM adjustment, a constant. `TOOL_NICE` of
+/// `packages/utils/src/oom-score.ts` has the same value; the TypeScript tests of
+/// the PTY shells compare the two.
+#[cfg(target_os = "linux")]
+pub const TOOL_NICE: libc::c_int = 10;
+
+/// The most process numbers and further threads, taken together, that one
+/// [`lower_tool_priority`] looks at: its caller waits for it.
+#[cfg(target_os = "linux")]
+const LOWERED_MAX: usize = 500;
+
+/// Give process `pid`, a child of this process whose exec is done, and what
+/// it started since, the nice value of tool processes, [`TOOL_NICE`]; what
+/// they start from then on inherits it. Elsewhere than on Linux it does
+/// nothing.
+///
+/// The program itself first, then the rest within fixed limits, so a program
+/// that goes on starting processes or threads does not hold up its caller.
+/// These keep the value they had: a process past the limits
+/// ([`LOWERED_MAX`]), one whose parent ended or had set its own value as high
+/// before, and one the kernel refuses (another user's), with what they start.
+///
+/// Only after the exec: until then a vfork child holds up the thread that
+/// cloned it, which at a low priority, beside busy CPUs, can take more
+/// than a second. The exec wakes that thread before it closes the
+/// descriptors the child has from this process, so the child closes them
+/// itself, before its exec ([`HostFiles`]).
+pub fn lower_tool_priority(pid: u32) {
+	#[cfg(target_os = "linux")]
+	{
+		let mut left = LOWERED_MAX;
+		if !lower_threads(pid, &mut left) {
+			return;
+		}
+		let mut lowered = vec![pid];
+		let mut last = pid;
+		// One pass finds the children of those it finds too, as a process has a
+		// higher number than its parent. The next ones are for what a process
+		// started before the pass came to it.
+		for _ in 0..4 {
+			let before = lowered.len();
+			// Read only now: what those lowered start later has the value.
+			for process in started_since(last, left) {
+				if left == 0 {
+					return;
+				}
+				last = process;
+				left -= 1;
+				if parent_process(process).is_some_and(|parent| lowered.contains(&parent))
+					&& lower_threads(process, &mut left)
+				{
+					lowered.push(process);
+				}
+			}
+			if lowered.len() == before {
+				break;
+			}
 		}
 	}
+	#[cfg(not(target_os = "linux"))]
+	let _ = pid;
+}
+
+/// Sets the nice value of `process` to [`TOOL_NICE`], its first thread's
+/// first, which has its number. Linux keeps one for each thread, and a new
+/// thread gets that of the one that starts it, so the list of threads is read
+/// a second time, for those started meanwhile; `left` of them at most.
+/// Returns false, with the others left alone, where the first has the value
+/// already or a higher one, so what `process` starts from now on has it too,
+/// or the kernel refuses it.
+#[cfg(target_os = "linux")]
+fn lower_threads(process: u32, left: &mut usize) -> bool {
+	// SAFETY: integer arguments only; a refusal changes nothing.
+	let lower = |thread| unsafe {
+		libc::getpriority(libc::PRIO_PROCESS, thread) < TOOL_NICE
+			&& libc::setpriority(libc::PRIO_PROCESS, thread, TOOL_NICE) == 0
+	};
+	if !lower(process) {
+		return false;
+	}
+	let mut tried = vec![process];
+	for _ in 0..2 {
+		for thread in numbered_entries(&format!("/proc/{process}/task"), *left) {
+			if !tried.contains(&thread) {
+				tried.push(thread);
+				*left -= 1;
+				lower(thread);
+			}
+		}
+	}
+	true
+}
+
+/// The numbers, ascending and at most `most`, of the processes that may have
+/// started since process `last` did; some may not run, or be threads. Linux
+/// gives the numbers in turn and says which was the newest, so they are few.
+/// Where it does not, or has begun again at the lowest since, these are all
+/// processes. (Not every kernel lists a process's children,
+/// `CONFIG_PROC_CHILDREN`.)
+#[cfg(target_os = "linux")]
+fn started_since(last: u32, most: usize) -> Vec<u32> {
+	let newest = std::fs::read_to_string("/proc/loadavg")
+		.ok()
+		.and_then(|line| line.split_whitespace().nth(4)?.parse().ok());
+	match newest {
+		Some(newest) if newest >= last => (last + 1..=newest).take(most).collect(),
+		_ => numbered_entries("/proc", most),
+	}
+}
+
+/// The process that `process`, or the process of that thread, is a child of.
+#[cfg(target_os = "linux")]
+fn parent_process(process: u32) -> Option<u32> {
+	// The name before the last `)` can hold anything.
+	let stat = std::fs::read(format!("/proc/{process}/stat")).ok()?;
+	let stat = String::from_utf8_lossy(&stat);
+	stat.rsplit_once(')')?.1.split_whitespace().nth(1)?.parse().ok()
+}
+
+/// The first `most` entries of `directory`, one of `/proc`, that are numbers.
+/// Linux lists the processes in ascending order.
+#[cfg(target_os = "linux")]
+fn numbered_entries(directory: &str, most: usize) -> Vec<u32> {
+	std::fs::read_dir(directory)
+		.into_iter()
+		.flatten()
+		.filter_map(|entry| entry.ok()?.file_name().to_str()?.parse().ok())
+		.take(most)
+		.collect()
+}
+
+/// The descriptors of this process that an exec closes, listed before a spawn
+/// for the child to close itself ([`HostFiles::close`]). A child has a copy
+/// of each until its exec is over, other commands' pipe ends among them, and
+/// a reader of such a pipe waits for its end of file until the last copy is
+/// gone: as long as the exec takes, and at the priority the child then has
+/// ([`lower_tool_priority`]). One that another thread opens between the list
+/// and the fork is left to the exec.
+#[cfg(target_os = "linux")]
+pub struct HostFiles(Vec<(libc::c_int, FileId)>);
+
+/// A file by its device and inode.
+#[cfg(target_os = "linux")]
+type FileId = (u32, u32, u64);
+
+#[cfg(target_os = "linux")]
+impl HostFiles {
+	/// Lists them, but those in `kept`, which the child still needs. Empty
+	/// where `/proc` cannot be read.
+	pub fn list(kept: &[libc::c_int]) -> Self {
+		let mut files = Vec::new();
+		for fd in numbered_entries("/proc/self/fd", usize::MAX) {
+			let fd = fd.cast_signed();
+			if fd > 2
+				&& !kept.contains(&fd)
+				&& let Some(file) = Self::closed_by_exec(fd)
+			{
+				files.push((fd, file));
+			}
+		}
+		Self(files)
+	}
+
+	/// Closes each that is still the listed file and still to be closed by the
+	/// exec: not a number that std's pipe for the exec's error got meanwhile,
+	/// nor a descriptor placed for the program. Makes only system calls and
+	/// leaves `errno` as it was (`keeping_errno`), so a vfork child may call
+	/// it too.
+	///
+	/// # Safety
+	///
+	/// Only in a child with a descriptor table of its own, before it execs.
+	pub unsafe fn close(&self) {
+		let close = || {
+			for &(fd, file) in &self.0 {
+				if Self::closed_by_exec(fd) == Some(file) {
+					// SAFETY: closes a descriptor of the child's own table.
+					unsafe { libc::syscall(libc::SYS_close, fd) };
+				}
+			}
+		};
+		// SAFETY: system calls alone.
+		unsafe { keeping_errno(close) };
+	}
+
+	/// The file open at `fd`, where an exec closes that descriptor.
+	fn closed_by_exec(fd: libc::c_int) -> Option<FileId> {
+		// SAFETY: reads the descriptor's flags; fails where it is not open.
+		let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+		if flags == -1 || flags & libc::FD_CLOEXEC == 0 {
+			return None;
+		}
+		let mut stat = std::mem::MaybeUninit::<libc::statx>::uninit();
+		// Without a request to the server of a network or FUSE mount, which
+		// may not answer.
+		// SAFETY: a static C string; the kernel fills `stat` where it returns 0.
+		let read = unsafe {
+			libc::syscall(
+				libc::SYS_statx,
+				fd,
+				c"".as_ptr(),
+				libc::AT_EMPTY_PATH | libc::AT_STATX_DONT_SYNC,
+				libc::STATX_INO,
+				stat.as_mut_ptr(),
+			)
+		};
+		(read == 0).then(|| {
+			// SAFETY: as above.
+			let stat = unsafe { stat.assume_init() };
+			(stat.stx_dev_major, stat.stx_dev_minor, stat.stx_ino)
+		})
+	}
+}
+
+/// Run `calls`, then put the calling thread's `errno` back as it was. libc's
+/// `syscall` writes `errno` when a call fails, and a vfork child has the
+/// memory and the thread-local storage of the thread that cloned it: the
+/// failure of a best-effort call there would land in that thread's `errno`,
+/// which reads it as its own. Two plain memory accesses: no allocation, no
+/// lock.
+///
+/// # Safety
+///
+/// As `calls`.
+#[cfg(target_os = "linux")]
+unsafe fn keeping_errno(calls: impl FnOnce()) {
+	// SAFETY: libc's errno location of the calling thread, always valid.
+	let errno = unsafe { libc::__errno_location() };
+	// SAFETY: as above.
+	let saved = unsafe { *errno };
+	calls();
+	// SAFETY: as above.
+	unsafe { *errno = saved };
 }
 
 /// Set in the process [`alone`] starts.
@@ -3150,13 +3399,52 @@ fn lowered_score(score: &std::path::Path) -> Result<String, String> {
 	Ok(baseline)
 }
 
+/// This thread's nice value; `None`, saying test `name` skips, where it is
+/// [`TOOL_NICE`] or more already: a test that a tool process of this build runs (a
+/// bash tool command) starts there, a child reading [`TOOL_NICE`] would not
+/// show that its own spawn set it, and the value cannot go back down
+/// without privilege.
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn below_tool_nice(name: &str) -> Option<libc::c_int> {
+	// SAFETY: no pointers.
+	let nice = unsafe { libc::getpriority(libc::PRIO_PROCESS, 0) };
+	if nice >= TOOL_NICE {
+		eprintln!(
+			"skipping {name}: this process runs at nice {nice} already, so a child reading {TOOL_NICE} \
+			 would not show that its spawn set it"
+		);
+		return None;
+	}
+	Some(nice)
+}
+
+/// The nice value of each thread of this process: field 19 of its `stat`,
+/// counted after the name, which closes at the last `)`. A thread that
+/// ended while it was read is left out.
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn thread_nices() -> Vec<libc::c_int> {
+	let mut nices = Vec::new();
+	for task in std::fs::read_dir("/proc/self/task").unwrap() {
+		let Ok(stat) = std::fs::read_to_string(task.unwrap().path().join("stat")) else {
+			continue;
+		};
+		let after_name = &stat[stat.rfind(')').unwrap() + 1..];
+		// Field 3 is the first after the name.
+		let nice = after_name.split_whitespace().nth(19 - 3).unwrap();
+		nices.push(nice.parse().unwrap());
+	}
+	assert!(!nices.is_empty(), "no thread of this process was read");
+	nices
+}
+
 impl ChildEnv {
 	/// Builds a `Command` for `program` with the shell's working directory and
 	/// environment, stderr piped, and (unix) in a new session with no
 	/// controlling terminal, so a `/dev/tty` open fails instead of prompting.
 	/// Spawn it through [`tool_process`] (`ToolEnv::Cleared`) once its
-	/// arguments and environment are final, so the program gets the OOM
-	/// adjustment of tool processes on Linux.
+	/// arguments and environment are final, and give its pid to
+	/// [`lower_tool_priority`], so the program gets the OOM adjustment and the
+	/// nice value of tool processes on Linux.
 	///
 	/// Stdin and stdout are left untouched for the caller to wire; they default
 	/// to inherited, so a caller that leaves them alone MUST redirect them.
@@ -4519,7 +4807,15 @@ mod testing {
 	/// spawned as its callers spawn it and run to the end.
 	#[cfg(target_os = "linux")]
 	fn tool_output(command: &mut std::process::Command) -> io::Result<std::process::Output> {
-		super::tool_process(command, None, super::ToolEnv::Cleared).output()
+		use std::process::Stdio;
+
+		let child = super::tool_process(command, None, super::ToolEnv::Cleared)
+			.stdin(Stdio::null())
+			.stdout(Stdio::piped())
+			.stderr(Stdio::piped())
+			.spawn()?;
+		super::lower_tool_priority(child.id());
+		child.wait_with_output()
 	}
 
 	/// glibc's own signals 32 and 33: bit `n - 1` for signal `n`.
@@ -4720,6 +5016,296 @@ mod testing {
 		assert_eq!(std::fs::read_to_string(score).unwrap(), before);
 		assert!(output.status.success(), "{output:?}");
 		assert_eq!(output.stdout, b"1000\n1000\n");
+	}
+
+	/// Failure mode: a program a builtin starts, its child included, runs at
+	/// Oh My Pi's nice value, so its threads take CPU from Oh My Pi's own and
+	/// stall them; or the spawn lowers the priority of one of Oh My Pi's own
+	/// threads.
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn child_env_sets_nice_without_changing_the_host() {
+		let Some(before) = super::below_tool_nice("child_env_sets_nice_without_changing_the_host") else {
+			return;
+		};
+		let (host, _) = Host::for_test("nice", "", "/");
+		let mut command = host.child_env().command("/bin/sh").unwrap();
+		// The value comes right after the exec: the shell waits for it.
+		let nice = super::TOOL_NICE;
+		let script = format!(
+			"i=0; while [ \"$(/usr/bin/cut -d' ' -f19 /proc/$$/stat)\" != {nice} ] && [ $i -lt 500 ]; do \
+			 i=$((i+1)); /bin/sleep 0.01; done; /usr/bin/cut -d' ' -f19 /proc/$$/stat; \
+			 /usr/bin/cut -d' ' -f19 /proc/self/stat; :"
+		);
+		command.args(["-c", script.as_str()]);
+		let output = tool_output(&mut command).unwrap();
+		assert!(output.status.success(), "{output:?}");
+		assert_eq!(String::from_utf8_lossy(&output.stdout), format!("{nice}\n{nice}\n"));
+		let nices = super::thread_nices();
+		assert!(nices.iter().all(|&nice| nice == before), "host threads' nice {nices:?}, was {before}");
+	}
+
+	/// Failure mode: a tool program's child has another command's pipe until
+	/// its exec is over, which beside busy CPUs takes over a second at a
+	/// low priority: that command's reader waits as long for its end of
+	/// file. The exec fails here, so the child still runs after what it does
+	/// before one.
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn a_tool_child_closes_another_commands_pipe_before_its_exec() {
+		use std::os::fd::AsRawFd as _;
+
+		let (_reader, writer) = io::pipe().unwrap();
+		let command = std::process::Command::new("/nonexistent/program");
+		let exec = super::ToolExec::new(&command, None, super::ToolEnv::Cleared).unwrap();
+		// SAFETY: the child makes only system calls and exits.
+		let pid = unsafe { libc::fork() };
+		if pid == 0 {
+			// SAFETY: as above.
+			unsafe {
+				let failed = exec.run().raw_os_error() == Some(libc::ENOENT);
+				let closed = libc::fcntl(writer.as_raw_fd(), libc::F_GETFD) == -1;
+				libc::_exit(i32::from(failed) | i32::from(closed) << 1);
+			}
+		}
+		assert_eq!(exit_status(pid), 0b11, "the exec failed; the pipe is closed");
+	}
+
+	/// The exit status of `pid`, a child of this test.
+	#[cfg(target_os = "linux")]
+	fn exit_status(pid: libc::pid_t) -> libc::c_int {
+		let mut status = 0;
+		// SAFETY: this test's child, a writable status.
+		assert_eq!(unsafe { libc::waitpid(pid, &raw mut status, 0) }, pid);
+		assert!(libc::WIFEXITED(status), "{status:#x}");
+		libc::WEXITSTATUS(status)
+	}
+
+	/// Failure mode: a child closes a descriptor its program is to have, or
+	/// one that took the number of a listed one before the fork.
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn a_child_closes_the_listed_host_files_alone() {
+		use std::os::fd::AsRawFd as _;
+
+		let open = || std::fs::File::open("/dev/null").unwrap();
+		let (listed, placed, kept, reused) = (open(), open(), open(), open());
+		let files = super::HostFiles::list(&[kept.as_raw_fd()]);
+		let later = open();
+		let other = std::fs::File::open("/").unwrap();
+		// SAFETY: descriptors this test owns: `placed` for the program,
+		// `reused` now another file.
+		unsafe {
+			libc::fcntl(placed.as_raw_fd(), libc::F_SETFD, 0);
+			libc::dup3(other.as_raw_fd(), reused.as_raw_fd(), libc::O_CLOEXEC);
+		}
+		// SAFETY: the child makes only system calls and exits.
+		let pid = unsafe { libc::fork() };
+		if pid == 0 {
+			// SAFETY: as above.
+			unsafe {
+				files.close();
+				let mut left = 0;
+				for (bit, file) in [&listed, &placed, &kept, &reused, &later].iter().enumerate() {
+					if libc::fcntl(file.as_raw_fd(), libc::F_GETFD) != -1 {
+						left |= 1 << bit;
+					}
+				}
+				libc::_exit(left);
+			}
+		}
+		assert_eq!(exit_status(pid), 0b11110, "listed closed; placed, kept, reused and later left");
+	}
+
+	/// Failure mode: what a program started before its nice value was set (a
+	/// shell that starts a build at once, on a busy machine) keeps Oh My Pi's
+	/// value for as long as it runs.
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn lowering_a_program_reaches_what_it_has_started() {
+		use std::io::BufRead as _;
+
+		let Some(before) = super::below_tool_nice("lowering_a_program_reaches_what_it_has_started") else {
+			return;
+		};
+		let mut child = std::process::Command::new("/bin/sh")
+			.args(["-c", "/bin/sh -c '/bin/sleep 60 & echo $$ $!; wait' & wait"])
+			.stdout(std::process::Stdio::piped())
+			.spawn()
+			.unwrap();
+		let mut started = String::new();
+		io::BufReader::new(child.stdout.take().unwrap()).read_line(&mut started).unwrap();
+		let mut pids: Vec<u32> = started.split_whitespace().map(|pid| pid.parse().unwrap()).collect();
+		pids.push(child.id());
+		let nices = |pids: &[u32]| -> Vec<libc::c_int> {
+			// SAFETY: no pointers.
+			pids.iter().map(|&pid| unsafe { libc::getpriority(libc::PRIO_PROCESS, pid) }).collect()
+		};
+		let at_start = nices(&pids);
+		super::lower_tool_priority(child.id());
+		let lowered = nices(&pids);
+		for &pid in &pids {
+			// SAFETY: processes this test started; the shells still wait.
+			unsafe { libc::kill(pid.cast_signed(), libc::SIGKILL) };
+		}
+		child.wait().unwrap();
+		assert_eq!((at_start, lowered), (vec![before; 3], vec![super::TOOL_NICE; 3]));
+	}
+
+	/// Failure mode: a program that runs at a higher nice value than tool
+	/// processes (`nice -n 19 make`) is brought down to theirs, which a
+	/// privileged process may do, and takes CPU from others again.
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn lowering_a_program_leaves_a_higher_nice_value() {
+		let mut child = std::process::Command::new("/bin/sleep").arg("60").spawn().unwrap();
+		let pid = child.id();
+		// SAFETY: no pointers.
+		let set = unsafe { libc::setpriority(libc::PRIO_PROCESS, pid, 19) };
+		super::lower_tool_priority(pid);
+		// SAFETY: no pointers.
+		let nice = unsafe { libc::getpriority(libc::PRIO_PROCESS, pid) };
+		child.kill().unwrap();
+		child.wait().unwrap();
+		assert_eq!((set, nice), (0, 19));
+	}
+
+	/// A program that starts short processes without a pause gets the value,
+	/// or keeps its own where the kernel refuses it, and the call ends. This
+	/// does not test [`super::LOWERED_MAX`]: without it the call ends too, once
+	/// it finds nothing new by chance.
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn lowering_a_program_that_goes_on_starting_others_ends() {
+		use std::{io::BufRead as _, os::unix::process::CommandExt as _};
+
+		let Some(before) = super::below_tool_nice("lowering_a_program_that_goes_on_starting_others_ends")
+		else {
+			return;
+		};
+		for (refused, expected) in [(true, before), (false, super::TOOL_NICE)] {
+			let mut child = std::process::Command::new("/bin/sh")
+				.args([
+					"-c",
+					"for i in 1 2 3 4 5 6 7 8; do while :; do /bin/true; done & done; echo; wait",
+				])
+				.stdout(std::process::Stdio::piped())
+				.process_group(0)
+				.spawn()
+				.unwrap();
+			let pid = child.id();
+			io::BufReader::new(child.stdout.take().unwrap()).read_line(&mut String::new()).unwrap();
+			let nice = std::thread::spawn(move || {
+				if refused {
+					refuse_on_this_thread(&[(libc::SYS_setpriority, libc::EPERM)]);
+				}
+				super::lower_tool_priority(pid);
+				// SAFETY: no pointers.
+				unsafe { libc::getpriority(libc::PRIO_PROCESS, pid) }
+			})
+			.join()
+			.unwrap();
+			// SAFETY: the group this test started.
+			unsafe { libc::kill(-pid.cast_signed(), libc::SIGKILL) };
+			child.wait().unwrap();
+			assert_eq!(nice, expected, "refused: {refused}");
+		}
+	}
+
+	/// Puts a seccomp filter on the calling thread, and on it alone (and on
+	/// the children it clones), that answers each call of `refusals` with
+	/// its errno and lets every other call through.
+	#[cfg(target_os = "linux")]
+	fn refuse_on_this_thread(refusals: &[(libc::c_long, libc::c_int)]) {
+		let statement =
+			|code: u32, k: u32| libc::sock_filter { code: u16::try_from(code).unwrap(), jt: 0, jf: 0, k };
+		let number = u32::try_from(std::mem::offset_of!(libc::seccomp_data, nr)).unwrap();
+		let mut program = vec![statement(libc::BPF_LD | libc::BPF_W | libc::BPF_ABS, number)];
+		for &(call, errno) in refusals {
+			// Equal: on to the answer; anything else: over it.
+			let equal = statement(libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K, u32::try_from(call).unwrap());
+			program.push(libc::sock_filter { jf: 1, ..equal });
+			let answer = libc::SECCOMP_RET_ERRNO | u32::try_from(errno).unwrap();
+			program.push(statement(libc::BPF_RET | libc::BPF_K, answer));
+		}
+		program.push(statement(libc::BPF_RET | libc::BPF_K, libc::SECCOMP_RET_ALLOW));
+		let filter =
+			libc::sock_fprog { len: u16::try_from(program.len()).unwrap(), filter: program.as_mut_ptr() };
+		let (on, none): (libc::c_ulong, libc::c_ulong) = (1, 0);
+		let mode = libc::c_ulong::from(libc::SECCOMP_MODE_FILTER);
+		// SAFETY: `prctl` reads these as `unsigned long`, and the kernel copies
+		// the program, which outlives the call.
+		unsafe {
+			let quiet = libc::prctl(libc::PR_SET_NO_NEW_PRIVS, on, none, none, none);
+			assert_eq!(quiet, 0, "{}", io::Error::last_os_error());
+			let filtered = libc::prctl(libc::PR_SET_SECCOMP, mode, &raw const filter, none, none);
+			assert_eq!(filtered, 0, "{}", io::Error::last_os_error());
+		}
+	}
+
+	/// Failure mode: a vfork child, which has the memory and the
+	/// thread-local `errno` of the thread that cloned it (pi-shell's spawn
+	/// child), sets its OOM adjustment where a syscall filter refuses the
+	/// call, or looks at a listed descriptor that is closed by then, and the
+	/// failed call's errno lands in that thread's `errno`, which reads it as
+	/// its own.
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn failed_calls_of_a_vfork_child_leave_the_errno_of_its_thread() {
+		/// The child: each in turn, with the errno after it.
+		extern "C" fn child(seen: *mut libc::c_void) -> libc::c_int {
+			// SAFETY: a vfork child of the thread below, which blocked every
+			// signal; `seen` is that thread's, shared by `CLONE_VM`.
+			unsafe {
+				let seen = seen.cast::<(super::HostFiles, [libc::c_int; 2])>();
+				super::prefer_oom_kill();
+				(*seen).1[0] = *libc::__errno_location();
+				*libc::__errno_location() = libc::EINTR;
+				(*seen).0.close();
+				(*seen).1[1] = *libc::__errno_location();
+				libc::syscall(libc::SYS_exit, 0);
+			}
+			0
+		}
+
+		// No process has this descriptor open.
+		let files = super::HostFiles(vec![(libc::c_int::MAX, (0, 0, 0))]);
+
+		// The filter is the new thread's alone: the rest of the test binary
+		// keeps its calls.
+		std::thread::spawn(move || {
+			refuse_on_this_thread(&[(libc::SYS_openat, libc::EACCES)]);
+			// SAFETY: a static C path; the filter refuses the call.
+			let refused = unsafe {
+				libc::syscall(libc::SYS_openat, libc::AT_FDCWD, c"/".as_ptr(), libc::O_RDONLY)
+			};
+			let filtered = (refused, io::Error::last_os_error().raw_os_error());
+			assert_eq!(filtered, (-1, Some(libc::EACCES)), "the filter refuses openat");
+			let mut stack = vec![0u128; 4096];
+			let mut seen = (files, [0; 2]);
+			let flags = libc::CLONE_VM | libc::CLONE_VFORK | libc::SIGCHLD;
+			let blocked = super::block_every_signal();
+			// SAFETY: libc's errno location of this thread, always valid.
+			let errno = unsafe { libc::__errno_location() };
+			// SAFETY: as above.
+			unsafe { *errno = libc::EINTR };
+			// SAFETY: the child runs on the top of `stack`, writes only `seen`
+			// and exits; `CLONE_VFORK` suspends this thread until it has.
+			let pid = unsafe {
+				libc::clone(child, stack.as_mut_ptr_range().end.cast(), flags, (&raw mut seen).cast())
+			};
+			// SAFETY: as above.
+			let after = unsafe { *errno };
+			assert!(pid > 0, "clone: {}", io::Error::from_raw_os_error(after));
+			// SAFETY: this thread's child; a null status discards it.
+			while unsafe { libc::waitpid(pid, std::ptr::null_mut(), 0) } < 0
+				&& io::Error::last_os_error().kind() == io::ErrorKind::Interrupted
+			{}
+			super::restore_signal_mask(blocked);
+			assert_eq!(seen.1, [libc::EINTR; 2], "after the refused score; after the close");
+		})
+		.join()
+		.unwrap();
 	}
 
 	/// Failure mode: a tool program that cannot start (a script whose `#!`

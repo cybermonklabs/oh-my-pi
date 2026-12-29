@@ -296,7 +296,10 @@ async function createSnapshot(
 				spawnEnv[key] = value;
 			}
 		}
-		// The script sets the shell's own adjustment before sourcing the user's rc files.
+		// The script sets the shell's own OOM adjustment before sourcing the user's rc files. The shell keeps this
+		// process's nice value, the one exception among tool processes: this process waits on it at startup and drops
+		// the snapshot past `timeoutMs`. On one CPU beside a busy loop, an rc file with 50 ms of work took 192-260 ms
+		// at this process's value, and more than the 2 s deadline at nice 19.
 		const child = Bun.spawn([shell, "-c", toolShellScript(script)], {
 			cwd: getSafeProjectCwd(),
 			env: spawnEnv,

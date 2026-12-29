@@ -1195,7 +1195,7 @@ pub(crate) fn spawn_shell(
 	let mut cmd = env.command(program).map_err(|err| exec_error(&err))?;
 	cmd.args(&argv[1..]);
 	cmd.envs(cfg.env.iter().map(|(k, v)| (k.as_str(), v.as_str())));
-	// On Linux the remote shell gets the OOM adjustment of tool processes.
+	// On Linux the remote shell gets the OOM adjustment and the nice value of tool processes.
 	crate::host::tool_process(&mut cmd, None, crate::host::ToolEnv::Cleared);
 	let blocking = cfg.blocking_io || rsh_like;
 
@@ -1245,6 +1245,7 @@ fn spawn_piped(
 		let child = cmd.spawn();
 		drop(cmd);
 		let child = child?;
+		crate::host::lower_tool_priority(child.id());
 		let (reader, _, probe) = sock_halves(Sock::Unix(ours_from), cancel, ctl);
 		let (_, writer, _) = sock_halves(Sock::Unix(ours_to), cancel, ctl);
 		Ok(Connection {
