@@ -846,6 +846,49 @@ fn a_cancel_after_the_exit_is_logged_changes_only_the_status() {
 	assert_eq!((code, err.as_str()), (RERR_SIGNAL, ""));
 }
 
+/// A cancel that lands while the client waits for its local server half (the
+/// client's side has ended; the half is at its end): the client stops waiting
+/// at once, logs the signal trailer and stops the half, whose generator
+/// reports SIGUSR1, the two lines of a cancel mid-copy
+/// (cancel_local_copy_reports_like_upstream). The half used to wait up to
+/// 10 s to be stopped while the client waited for it to end.
+#[test]
+fn a_cancel_while_the_client_waits_for_its_half_ends_the_run_at_once() {
+	use clap::Parser as _;
+	let dir = tempfile::tempdir().unwrap();
+	make_tree(&dir.path().join("src"));
+	let (mut host, cap) = crate::host::Host::for_test_owning("rsync", Vec::new(), dir.path());
+	let cancel = host.cancel_flag_for_test();
+	let cancelled_at = Arc::new(std::sync::Mutex::new(None));
+	let at = Arc::clone(&cancelled_at);
+	*super::SERVER_BEFORE_END.lock().unwrap() = Some((
+		"dst-waited-for",
+		Box::new(move || {
+			// Time for the client to reach its wait for the half.
+			std::thread::sleep(Duration::from_millis(300));
+			*at.lock().unwrap() = Some(Instant::now());
+			cancel.store(true, Ordering::Relaxed);
+		}),
+	));
+	let parsed = Rsync::try_parse_from(["rsync", "--", "-a", "src/", "dst-waited-for/"]).unwrap();
+	let code = crate::host::run_caught::<Rsync>(parsed, &mut host);
+	let ended = Instant::now();
+	let left = super::SERVER_BEFORE_END.lock().unwrap().take();
+	let err = cap.err();
+	assert!(left.is_none(), "the server half never reached its end: code {code}, stderr {err:?}");
+	let took = ended.saturating_duration_since(cancelled_at.lock().unwrap().expect("the hook ran"));
+	println!("the run ended {took:?} after the cancel");
+	assert!(took < Duration::from_secs(2), "the run ended {took:?} after the cancel: code {code}, stderr {err:?}");
+	assert_eq!(
+		(code, err.as_str()),
+		(
+			RERR_SIGNAL,
+			"rsync error: received SIGINT, SIGTERM, or SIGHUP (code 20) at rsync.c(874) [sender=3.5.1]\n\
+			 rsync error: received SIGUSR1 (code 19) at main.c(1687) [generator=3.5.1]\n"
+		)
+	);
+}
+
 /// A cancelled run ends with upstream's signal exit (code 20).
 #[test]
 fn cancelled_run_exits_20() {
