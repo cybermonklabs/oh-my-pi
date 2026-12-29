@@ -89,7 +89,7 @@ def make(dir, n):
 class Rpc:
     """omp in RPC mode: frames in, frames out, each answer timed."""
 
-    def __init__(self, name, model, ext, resume=None):
+    def __init__(self, name, model, ext, resume=None, way="--resume the file", cwd=None):
         self.t = p10.term(name, model, start=False)
         # The fake model answers to a thinking level only when it says it can think.
         f = self.t.home / ".omp" / "agent" / "models.yml"
@@ -97,14 +97,31 @@ class Rpc:
         m["providers"]["fake"]["models"][0]["reasoning"] = True
         f.write_text(json.dumps(m))
         self.frames, self.lock, self.id, self.ended = [], threading.Lock(), 0, None
-        self.log = (self.t.dir / "rpc.log").open("w")
+        self.logged = RES / "logs" / f"rpc-{name}.log"
+        self.log = self.logged.open("w")
+        env = dict(self.t.env)
+        more = []
+        if resume and way == "the session directory and --continue":
+            env["PI_CODING_AGENT_SESSION_DIR"] = str(Path(resume).parent)
+            more = ["--continue"]
+        elif resume:
+            more = ["--resume", str(resume)]
         began = time.time()
-        self.p = subprocess.Popen([*OMP, "--mode", "rpc", "--no-lsp", "-e", str(ext), *(["--resume", str(resume)] if resume else [])],
-                                  cwd=self.t.work, env=self.t.env,
+        # --model names the model, so a resume whose saved model cannot be resolved does not exit 1 (docs/rpc.md:33).
+        self.p = subprocess.Popen([*OMP, "--mode", "rpc", "--no-lsp", "--model", "fake/m", "-e", str(ext), *more],
+                                  cwd=str(cwd or self.t.work), env=env,
                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.log, text=True, bufsize=1)
         threading.Thread(target=self.reader, daemon=True).start()
         at, _ = self.wait_for(lambda f: f.get("type") == "ready", 900, "the ready frame")
         self.opened = round((at - began) * 1000, 2)
+
+    def said(self):
+        """What omp wrote to its error output, for a start that gave no ready frame."""
+        try:
+            self.log.flush()
+            return self.logged.read_text()[-400:].replace("\n", " | ")
+        except OSError as e:
+            return f"UNKNOWN: {e}"
 
     def reader(self):
         for line in self.p.stdout:
@@ -187,13 +204,37 @@ def session(model, ext, name, file, shape, n, rounds, abort=False):
     """
     row = {"build": name, "shape": shape, "entries": n, "file": str(file), "steps": []}
     # Its own copy: omp appends to the file it opened, so a shared one would make each build read what the build
-    # before it wrote.
+    # before it wrote. The copy's header names the directory omp then runs in, because omp refuses a session
+    # recorded in another directory than the one it works in (docs/rpc.md:278, found with OmpRepairs).
     COUNT[0] += 1
     place = p4.BASE / f"file-{COUNT[0]}"
     place.mkdir(parents=True, exist_ok=True)
     mine = place / f"{shape}.jsonl"
-    shutil.copyfile(file, mine)
-    rpc = Rpc(f"marks-{name}-{shape}-{n}-{COUNT[0]}", model, ext, resume=mine)
+    with open(file) as source, open(mine, "w") as copy:
+        head = json.loads(source.readline())
+        head["cwd"] = str(place)
+        copy.write(json.dumps(head) + "\n")
+        shutil.copyfileobj(source, copy)
+    rpc, ways = None, []
+    for way in ("--resume the file", "the session directory and --continue"):
+        try:
+            rpc = Rpc(f"marks-{name}-{shape}-{n}-{COUNT[0]}", model, ext, resume=mine, way=way, cwd=place)
+        except Exception as e:
+            ways.append({"way": way, "error": f"{type(e).__name__}: {e}"[:200], "said": rpc.said() if rpc else ""})
+            rpc = None
+            continue
+        at = rpc.position(f"{shape}-open-{len(ways)}")
+        leaf, read = at.get("leaf") or "", at.get("entries") or 0
+        if read >= n * 0.9 and leaf.startswith("1000"):
+            ways.append({"way": way, "opened": True, "entries": read, "leaf": leaf, "ms": rpc.opened})
+            break
+        ways.append({"way": way, "opened": False, "entries": read, "leaf": leaf, "said": rpc.said()})
+        rpc.close()
+        rpc = None
+    row["ways"] = ways
+    if rpc is None:
+        row["error"] = "UNKNOWN: no way opened the session file under test"
+        return row
 
     def message(step_name, text, mark, **more):
         step, _ = rpc.send({"type": "prompt", "message": text}, 600, settle=not abort)
