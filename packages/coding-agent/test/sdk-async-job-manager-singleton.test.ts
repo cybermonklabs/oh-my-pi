@@ -261,7 +261,7 @@ describe("AsyncJobManager ownership across concurrent top-level sessions", () =>
 		}
 	}, 15000);
 
-	it.each(["finish", "cancel", "disabled"] as const)(
+	it.each(["finish", "cancel", "disabled", "stopped"] as const)(
 		"respects Python auto-background eligibility and preserves the cell's outcome (%s)",
 		async outcome => {
 			const nativeThreshold = 47_123;
@@ -311,6 +311,17 @@ describe("AsyncJobManager ownership across concurrent top-level sessions", () =>
 					expect(inline.content).toEqual([{ type: "text", text: expect.stringContaining("python-output") }]);
 					return;
 				}
+				if (outcome === "stopped") {
+					// The stopped cell still unwinds here: its job has not settled.
+					session.abortEval();
+					expect(ctx.backgroundToolCall(callId)).toBeUndefined();
+					expect((await running).details).not.toHaveProperty("async");
+					await manager.waitForAll();
+					await manager.drainDeliveries();
+					expect(manager.getAllJobs()).toEqual([]);
+					expect(deliveries).toEqual([]);
+					return;
+				}
 				const timerCount = timers.mock.calls.length;
 				const jobId = ctx.backgroundToolCall(callId);
 				expect(timers).toHaveBeenCalledTimes(timerCount);
@@ -345,7 +356,7 @@ describe("AsyncJobManager ownership across concurrent top-level sessions", () =>
 		15000,
 	);
 
-	it.each(["pty", "capacity", "disabled"] as const)(
+	it.each(["pty", "capacity", "disabled", "aborted"] as const)(
 		"leaves a live shell call inline when promotion is unavailable (%s)",
 		async mode => {
 			const { session, ctx } = await startPromotionSession({
@@ -376,22 +387,31 @@ describe("AsyncJobManager ownership across concurrent top-level sessions", () =>
 				},
 			});
 			const callId = "unsupported-shell";
-			const running = session.getToolByName("bash")!.execute(callId, {
-				command: `curl -fsS ${server.url}`,
-				timeout: 0,
-				pty: mode === "pty",
-			});
+			const controller = new AbortController();
+			const running = session
+				.getToolByName("bash")!
+				.execute(
+					callId,
+					{ command: `curl -fsS ${server.url}`, timeout: 0, pty: mode === "pty" },
+					controller.signal,
+				);
 			try {
 				await expect(Promise.race([reached.promise, running])).resolves.toBeUndefined();
+				if (mode === "aborted") controller.abort();
 				expect(ctx.backgroundToolCall(callId)).toBeUndefined();
-				expect(manager.atCapacity).toBe(mode === "capacity");
-				release.resolve();
-				const result = await running;
-				expect(result.details).not.toHaveProperty("async");
-				expect(result.content).toEqual([{ type: "text", text: expect.stringContaining("inline-output") }]);
+				if (mode === "aborted") {
+					await expect(running).rejects.toThrow();
+				} else {
+					expect(manager.atCapacity).toBe(mode === "capacity");
+					release.resolve();
+					const result = await running;
+					expect(result.details).not.toHaveProperty("async");
+					expect(result.content).toEqual([{ type: "text", text: expect.stringContaining("inline-output") }]);
+				}
 				expect(ctx.backgroundToolCall(callId)).toBeUndefined();
 			} finally {
 				release.resolve();
+				controller.abort();
 				await Promise.allSettled([running]);
 				await manager.waitForAll();
 				await server.stop(true);

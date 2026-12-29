@@ -12,7 +12,7 @@ import {
 	resolveRosterRoot,
 	rosterRestorePending,
 } from "../registry/persisted-agents";
-import type { SessionStorage } from "../session/session-storage";
+import { defaultSessionStorage, FileSessionStorage, type SessionStorage } from "../session/session-storage";
 import { canSpawnAtDepth } from "../task/types";
 
 import { cfgTaskMaxRecursionDepth, cfgTaskPeerMessaging } from "../task/settings";
@@ -66,37 +66,17 @@ interface SendOrder {
 }
 
 interface PendingSend {
-	to: string;
-	resolveLocalNames: boolean;
 	at: number;
 	settled: Promise<void>;
 }
 
 const outboxes = new WeakMap<AgentRegistryApi, Map<string, Set<PendingSend>>>();
 
-/** Whether this turn has an accepted explicit reply whose receipt is still pending. */
-export function queuedSendSince(registry: AgentRegistryApi, from: string, to: string, since: number): boolean {
-	return pendingMessageDeliveries(registry, from, since, to).length > 0;
-}
-
-/** Settlements a wake turn must let its peer's reply wait observe. */
-export function pendingMessageDeliveries(
-	registry: AgentRegistryApi,
-	from: string,
-	since: number,
-	to?: string,
-): Promise<void>[] {
+/** Settlements a wake turn must let its peers' reply waits observe: every message it queued, whoever it is for. */
+export function pendingMessageDeliveries(registry: AgentRegistryApi, from: string, since: number): Promise<void>[] {
 	const deliveries: Promise<void>[] = [];
 	for (const send of outboxes.get(registry)?.get(from) ?? []) {
-		if (send.at < since) continue;
-		if (to !== undefined) {
-			if (send.to === "all") continue;
-			const recipient =
-				registry.get(send.to)?.id ??
-				(send.resolveLocalNames ? resolveLocalIrcRecipient(registry, from, send.to) : send.to);
-			if (recipient !== to) continue;
-		}
-		deliveries.push(send.settled);
+		if (send.at >= since) deliveries.push(send.settled);
 	}
 	return deliveries;
 }
@@ -109,7 +89,7 @@ export function enqueueSend(
 ): AgentToolResult<CoordinationDetails> {
 	const invalid = validateSend(deps, params);
 	if (invalid) return invalid;
-	const { registry, senderId: from } = deps;
+	const { registry, senderId: from, storage = defaultSessionStorage() } = deps;
 	const to = params.to.trim();
 	const details: CoordinationDetails = { op: "send", from, to };
 
@@ -118,12 +98,7 @@ export function enqueueSend(
 	let pending = senders.get(from);
 	if (!pending) senders.set(from, (pending = new Set()));
 	const settled = Promise.withResolvers<void>();
-	const send: PendingSend = {
-		to,
-		resolveLocalNames: deps.resolveLocalNames === true && Boolean(deps.sessionFileHint) && !params.remote,
-		at: Date.now(),
-		settled: settled.promise,
-	};
+	const send: PendingSend = { at: Date.now(), settled: settled.promise };
 	pending.add(send);
 	const finish = () => {
 		pending.delete(send);
@@ -134,11 +109,18 @@ export function enqueueSend(
 	const broadcast = to === "all";
 	try {
 		const targets = broadcast ? registry.listVisibleTo(from).map(ref => ref.id) : [to];
+		// Delivery looks a name up in the sender's tree only for a direct local message.
+		const sessionFileHint = broadcast || params.remote ? undefined : deps.sessionFileHint;
 		const lookupRoot =
-			!broadcast && !params.remote && deps.sessionFileHint && !registry.get(to)
-				? () => resolveRosterRoot(registry, deps.sessionFileHint, deps.storage)
+			sessionFileHint && !(storage instanceof FileSessionStorage) && !registry.get(to)
+				? () => resolveRosterRoot(registry, sessionFileHint, storage)
 				: undefined;
-		const sequence = IrcBus.global().trackQueuedSend(from, targets, settled.promise, broadcast, lookupRoot);
+		const sequence = IrcBus.global().trackQueuedSend(from, targets, settled.promise, {
+			broadcast,
+			sessionFileHint,
+			lookupRoot,
+			resolveLocalNames: deps.resolveLocalNames === true && Boolean(sessionFileHint),
+		});
 		jobId = manager.register(
 			"message",
 			to === "all" ? "Broadcast message" : `Message to ${to}`,

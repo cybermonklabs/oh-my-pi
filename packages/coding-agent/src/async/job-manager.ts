@@ -400,6 +400,12 @@ export interface AsyncJobRunContext {
 	markRunning: () => void;
 }
 
+/** Condition on the job row, checked by the manager that owns it. */
+export interface AsyncJobBackgroundOptions {
+	/** Refuse promotion once the job has settled or is already visible. */
+	onlyIfRunningInForeground: boolean;
+}
+
 /** A job body: the work {@link AsyncJobManagerApi.register} runs and tracks. */
 export type AsyncJobRun = (ctx: AsyncJobRunContext) => Promise<string | AsyncJobRunResult>;
 
@@ -452,8 +458,8 @@ export interface AsyncJobManagerApi {
 	getRecentJobs(limit?: number, filter?: AsyncJobFilter): AsyncJob[];
 	/** Every background job row. */
 	getAllJobs(filter?: AsyncJobFilter): AsyncJob[];
-	/** Promote a foreground-backed job to a background job; false for unknown ids. */
-	backgroundJob(jobId: string): boolean;
+	/** Promote a foreground-backed job to a background job; false for unknown ids or a condition its row fails. */
+	backgroundJob(jobId: string, options?: AsyncJobBackgroundOptions): boolean;
 	/** Drop a foreground-backed job whose result the foreground call already returned. */
 	releaseForegroundJob(jobId: string): void;
 	getDeliveryState(filter?: AsyncJobFilter): AsyncJobDeliveryState;
@@ -686,7 +692,8 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 			if (existing.status === "running" && !existing.queued) activeCount++;
 		}
 		const maxRunningJobs = this.#maxRunningJobs;
-		if (activeCount >= maxRunningJobs) {
+		// A running job may need a peer's reply before it can give up its slot.
+		if (activeCount >= maxRunningJobs && (type !== "message" || options?.queued !== true)) {
 			// Subagents' jobs share this cap but are not listed to their parent: name who holds the slots.
 			throw new Error(
 				`Background job limit reached (${maxRunningJobs}). Running: ${formatJobHolders(this.#jobs.values())}. Wait for running jobs to finish or cancel one.`,
@@ -938,11 +945,13 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	/**
 	 * Promote a foreground-backed job to a real background job: it becomes
 	 * visible to listings and its completion is delivered (re-enqueued when it
-	 * already settled during the foreground wait). Returns false for unknown ids.
+	 * already settled during the foreground wait). Returns false for unknown ids,
+	 * and for a row that fails `options`: a worker asks from a snapshot of it.
 	 */
-	backgroundJob(jobId: string): boolean {
+	backgroundJob(jobId: string, options?: AsyncJobBackgroundOptions): boolean {
 		const job = this.#jobs.get(jobId);
 		if (!job) return false;
+		if (options?.onlyIfRunningInForeground && (job.status !== "running" || !job.foreground)) return false;
 		if (!job.foreground) return true;
 		job.foreground = undefined;
 		this.#usedAutoIds.add(jobId);

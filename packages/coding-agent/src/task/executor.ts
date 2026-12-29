@@ -137,7 +137,7 @@ import {
 import { type ConfiguredThinkingLevel } from "../utils/render-utils";
 import type { ContextFileEntry, ToolSession } from "../tools";
 import { resolveEvalBackends } from "../tools/eval-backends";
-import { isIrcEnabled, pendingMessageDeliveries, queuedSendSince } from "../irc/messaging";
+import { isIrcEnabled, pendingMessageDeliveries } from "../irc/messaging";
 import { normalizeSchema } from "../tools/jtd-to-json-schema";
 import { buildOutputValidator, summarizeValidationFailure } from "../tools/output-schema-validator";
 import { ToolAbortError } from "../tools/tool-errors";
@@ -4019,7 +4019,7 @@ async function relayWakeTurnOutput(args: {
 		if (source.from === args.jobOwnerId) continue;
 		const alreadyMessaged = bus.sentSince(args.id, source.from, args.turnStartTime);
 		if (alreadyMessaged && !failed) continue;
-		const pending = pendingMessageDeliveries(AgentRegistry.global(), args.id, args.turnStartTime, source.from);
+		const pending = bus.pendingReplyDeliveries(args.id, source.from, args.turnStartTime);
 		// A failed wake needs its notice even if its explicit message is still queued.
 		const body = buildWakeRelayBody({ ...args, alreadyMessaged, messagePending: failed && pending.length > 0 });
 		if (!body) continue;
@@ -4042,7 +4042,7 @@ async function relayWakeTurnOutput(args: {
 		}
 		const settled = Promise.withResolvers<void>();
 		// Keep reply waits open between the explicit send settling and the fallback getting a receipt.
-		const sequence = bus.trackQueuedSend(args.id, [source.from], settled.promise);
+		const sequence = bus.trackQueuedSend(args.id, [source.from], settled.promise, { wakeRelay: true });
 		const fallback = Promise.all(pending)
 			.then(async () => {
 				if (!bus.sentSince(args.id, source.from, args.turnStartTime)) await send(sequence);
@@ -4584,7 +4584,8 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 						abortReason,
 						alreadyMessaged: ownerId !== undefined && IrcBus.global().sentSince(id, ownerId, turnStartTime),
 						messagePending:
-							ownerId !== undefined && queuedSendSince(AgentRegistry.global(), id, ownerId, turnStartTime),
+							ownerId !== undefined &&
+							IrcBus.global().pendingReplyDeliveries(id, ownerId, turnStartTime).length > 0,
 					});
 					if (wakeJob) {
 						if (wakeTurnFailed(outcome)) wakeJob.outcome.reject(new Error(text));

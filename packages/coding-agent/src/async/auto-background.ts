@@ -124,13 +124,11 @@ export async function raceJobSettlement<C>(
 	const unregister = promotion?.backgrounder.register(promotion.sessionId, promotion.toolCallId, () => {
 		if (!waiting || signal?.aborted || steeringSignal?.aborted || !promotion.canPromote()) return;
 		const { manager, jobId } = promotion;
-		const job = manager.getJob(jobId);
-		if (job?.status !== "running" || !job.foreground) return;
 		// Publishing a job can call observers synchronously. Reserve the result before notifying them.
 		waiting = false;
 		let accepted = false;
 		try {
-			accepted = manager.backgroundJob(jobId);
+			accepted = manager.backgroundJob(jobId, { onlyIfRunningInForeground: true });
 			if (!accepted) return;
 			promotion.onBackground();
 			resolve({ kind: "promoted" });
