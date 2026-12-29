@@ -1,0 +1,70 @@
+name: small losses tester, fast-policy
+
+# Scratch branch infra-8609/small-losses-tester only (INFRA-8609, tester SmallLossesTester, lane fast-policy). Real omp
+# (--mode rpc) against a scripted OpenAI chat-completions server on 127.0.0.1, for two repairs of e02821018319:
+#   h53 (e24fc8d4e13d): a subagent held to its own model list, whose Fireworks Fast model answers 503.
+#   h68 (a24892b4eedd): a cold revive of a subagent whose stored policy part is healthy, damaged or missing.
+# Trees: green (e02821018319), red (the same with the repair's change to its source taken out), published (the
+# release binary). Gates nothing.
+on:
+  push:
+    branches: [infra-8609/small-losses-tester]
+    paths:
+      - .github/workflows/slt-fast-policy.yml
+      - .github/slt/fast-policy/**
+
+permissions:
+  contents: read
+  actions: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  GH_TOKEN: ${{ github.token }}
+  RUNS: ${{ github.workspace }}/runs
+  HEAD_SHA: e02821018319f6c3535b6aa84728a985aab6790b
+
+jobs:
+  real:
+    name: ${{ matrix.suite }} on ${{ matrix.tree }}
+    strategy:
+      fail-fast: false
+      matrix:
+        tree: [green, red, published]
+        suite: [h53, h68]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: tool
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: matrix.tree != 'published'
+        with:
+          path: tree
+          ref: ${{ env.HEAD_SHA }}
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: matrix.tree != 'published'
+        with:
+          name: sc-natives
+          run-id: "52408205399"
+          github-token: ${{ github.token }}
+          path: ${{ github.workspace }}/tree/packages/natives/native
+      - name: bun and the program (${{ matrix.tree }})
+        run: bash tool/.github/slt/fast-policy/prepare.sh "${{ matrix.tree }}" "${{ matrix.suite }}"
+      # The program sees Fireworks models; no request may reach the real provider.
+      - name: real provider hosts point nowhere
+        run: echo "127.0.0.1 api.fireworks.ai fireworks.ai" | sudo tee -a /etc/hosts
+      - name: cases (${{ matrix.suite }})
+        run: bash tool/.github/slt/fast-policy/run.sh "${{ matrix.tree }}" "${{ matrix.suite }}"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ always() }}
+        with:
+          name: slt-fast-policy-${{ matrix.suite }}-${{ matrix.tree }}
+          path: ${{ github.workspace }}/runs/
+          retention-days: 14
