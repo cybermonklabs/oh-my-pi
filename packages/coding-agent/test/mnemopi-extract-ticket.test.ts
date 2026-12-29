@@ -5,8 +5,9 @@
  * dropped. An extraction of a retained transcript without a ticket is refused, never sent without one. Every other
  * Mnemopi request (consolidation) carries no conversation text and sends with the `mnemopi-consolidation` ticket.
  *
- * The extraction goes through the session's side stream (`SessionSend.streamFn`), so it passes the gates every side
- * request passes (route cooldown, `/pause`, in-flight cap, cost gate) before the send point checks its ticket; the
+ * The extraction goes through the session's side stream (`SessionSend.streamFn`), and a consolidation through the same
+ * side stream with its no-conversation ticket (`AgentSession.noConversationStreamFn`), so each passes the gates every
+ * side request passes (route cooldown, `/pause`, in-flight cap, cost gate) before the send point checks its ticket; the
  * completion over that stream re-samples a thinking-loop stall as `completeSimple` does (`completeOverStream`). With
  * `llmMode: remote` Mnemopi sends the extraction itself, and a remote embedding of the turn's text too: the memory's
  * dispatch hold checks the turn's ticket at each of those sends.
@@ -16,6 +17,7 @@
  */
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import { scheduler } from "node:timers/promises";
+import type { StreamFn } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, Context, Model } from "@oh-my-pi/pi-ai";
 import { clearCustomApis } from "@oh-my-pi/pi-ai/api-registry";
 import { createMockModel, type MockContent, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
@@ -195,7 +197,7 @@ function startSession(
 	// Mnemopi's own endpoint, as `llmMode: remote` resolves it (`resolveMnemopiProviderOptions`).
 	const memoryLlm =
 		"model" in llm
-			? createMemoryCompletion([{ model: llm.model, explicit: true }], registry, session.sessionId, {})
+			? createMemoryCompletion([{ model: llm.model, explicit: true }], registry, session.sessionId, {}, atSendPoint)
 			: { baseUrl: `http://${MEMORY_HOST}/v1`, apiKey: "fake", model: "review-model" };
 	const config = { ...loaded, providerOptions: { ...loaded.providerOptions, llm: memoryLlm } };
 	const state = new MnemopiSessionState({ sessionId: session.sessionId, config, session: session as never });
@@ -585,20 +587,81 @@ describe("a retained turn's requests Mnemopi sends itself (llmMode: remote)", ()
 	});
 });
 
+/** A session side stream whose core is the send point's stream with `ticket`, as the session's ends in it. */
+function atSendPoint(ticket: providerSend.NoConversationTicket): StreamFn {
+	return (streamModel, context, options) => providerSend.sendStream(streamModel, context, options, ticket);
+}
+
 describe("a Mnemopi request that is not a retained turn's extraction", () => {
-	it("sends a consolidation with the mnemopi-consolidation no-conversation ticket", async () => {
-		const sendComplete = vi.spyOn(providerSend, "sendComplete").mockImplementation(async () => reply("A summary."));
-		const complete = createMemoryCompletion([{ model, explicit: true }], registry, "consolidation-session", {});
+	it("sends a consolidation on the session's side stream with the mnemopi-consolidation no-conversation ticket", async () => {
+		const sends = sendPointCompletion();
+		const contexts: Context[] = [];
+		const tickets: providerSend.NoConversationTicket[] = [];
+		const sideStream = (ticket: providerSend.NoConversationTicket): StreamFn => {
+			tickets.push(ticket);
+			return (_model, context) => {
+				contexts.push(context);
+				const stream = new AssistantMessageEventStream();
+				stream.end(reply("A summary."));
+				return stream;
+			};
+		};
+		const complete = createMemoryCompletion(
+			[{ model, explicit: true }],
+			registry,
+			"consolidation-session",
+			{},
+			sideStream,
+		);
 
 		expect(await complete("Summarize these memories:\n- Sam works at Globex.", { maxTokens: 64 })).toBe("A summary.");
 
-		expect(sendComplete).toHaveBeenCalledTimes(1);
-		expect(sendComplete.mock.calls[0]![3]).toBe(providerSend.noConversation("mnemopi-consolidation"));
-		const context = sendComplete.mock.calls[0]![1];
-		expect(context.systemPrompt).toBeUndefined();
-		expect(context.messages).toMatchObject([
+		expect(sends).not.toHaveBeenCalled();
+		expect(tickets).toEqual([providerSend.noConversation("mnemopi-consolidation")]);
+		expect(tickets[0]).toBe(providerSend.noConversation("mnemopi-consolidation"));
+		expect(contexts).toHaveLength(1);
+		expect(contexts[0]!.systemPrompt).toBeUndefined();
+		expect(contexts[0]!.messages).toMatchObject([
 			{ role: "user", content: "Summarize these memories:\n- Sam works at Globex." },
 		]);
+	});
+
+	// A consolidation passes the gates every side request passes: here the session tree's cost gate, wrapped around the
+	// session's side stream as the SDK wraps it. At the cap nothing reaches the model; under it (the control), the
+	// consolidation is sent.
+	it.each([
+		{ name: "at the cost cap, nothing is sent", spent: 2, sent: 0, text: null },
+		{ name: "under the cost cap (control), it is sent", spent: 0, sent: 1, text: "A summary." },
+	])("passes the session side stream's cost gate: $name", async ({ spent, sent, text }) => {
+		registerMockApi();
+		const mock = createMockModel({
+			provider: "openrouter",
+			id: "google/gemini-3.5-flash",
+			responses: [{ content: ["A summary."] }],
+		});
+		const gate = new CostGate(Settings.isolated({ "session.maxCost": 1 }), spent, () => {});
+		const tickets = new Set<providerSend.NoConversationTicket>();
+		const sends = sendPointCompletion();
+		const sideStream = (ticket: providerSend.NoConversationTicket) => {
+			tickets.add(ticket);
+			return guardStreamFn(atSendPoint(ticket), () => gate);
+		};
+		const complete = createMemoryCompletion(
+			[{ model: mock, explicit: true }],
+			registry,
+			"consolidation-session",
+			{},
+			sideStream,
+		);
+
+		const result = await complete("Summarize these memories:\n- Sam works at Globex.", { maxTokens: 64 });
+
+		expect({ result, sent: mock.calls.length, skipped: sends.mock.calls.length, tickets: [...tickets] }).toEqual({
+			result: text,
+			sent,
+			skipped: 0,
+			tickets: [providerSend.noConversation("mnemopi-consolidation")],
+		});
 	});
 });
 

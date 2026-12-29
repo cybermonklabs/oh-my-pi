@@ -2,7 +2,7 @@ import { rm } from "node:fs/promises";
 import { errorDisplayText } from "@oh-my-pi/pi-ai/error";
 import * as path from "node:path";
 import { RefusalWalk } from "@oh-my-pi/pi-ai/refusal-walk";
-import { agentPauseGate } from "@oh-my-pi/pi-agent-core";
+import { agentPauseGate, type StreamFn } from "@oh-my-pi/pi-agent-core";
 import {
 	type Api,
 	type ApiKeyResolver,
@@ -36,7 +36,7 @@ import type {
 import memoryConsolidationPrompt from "../prompts/system/memory-consolidation-system.md" with { type: "text" };
 import memoryExtractionPrompt from "../prompts/system/memory-extraction-system.md" with { type: "text" };
 import type { AgentSession } from "../session/agent-session";
-import { noConversation, type SessionSend, sendComplete } from "../session/provider-send";
+import { type NoConversationTicket, noConversation, type SessionSend } from "../session/provider-send";
 import { StaleRequestError } from "../session/session-request-census";
 import { tinyModelClient } from "../tiny/title-client";
 import { shortenPath } from "@oh-my-pi/pi-tui/render/render-utils";
@@ -165,6 +165,7 @@ export const mnemopiBackend: MemoryBackend = {
 				modelRegistry,
 				sessionId,
 				session.sessionManager,
+				ticket => session.noConversationStreamFn(ticket),
 			);
 			await Promise.all([loadMnemopi(), loadMnemopiCore()]);
 			await installMnemopiState(session, config, getMnemopiSessionStateFromParent(options));
@@ -233,6 +234,7 @@ export const mnemopiBackend: MemoryBackend = {
 					session.modelRegistry,
 					session.sessionId,
 					session.sessionManager,
+					ticket => session.noConversationStreamFn(ticket),
 				);
 				await Promise.all([loadMnemopi(), loadMnemopiCore()]);
 				state = await installMnemopiState(session, config);
@@ -499,6 +501,7 @@ async function loadMnemopiConfigWithProviders(
 	modelRegistry: ModelRegistry,
 	sessionId: string,
 	usageLedger: Partial<JudgmentUsageLedger>,
+	sideStream: NoConversationSideStream,
 ): Promise<MnemopiBackendConfig> {
 	const config = loadMnemopiConfig(settings, agentDir);
 	config.providerOptions = await resolveMnemopiProviderOptions(
@@ -507,6 +510,7 @@ async function loadMnemopiConfigWithProviders(
 		modelRegistry,
 		sessionId,
 		usageLedger,
+		sideStream,
 	);
 	return config;
 }
@@ -533,6 +537,9 @@ async function openrouterKeyResolver(
 /** The ticket of every Mnemopi request but a retained turn's fact extraction: stored memories and tool text. */
 const NO_CONVERSATION = noConversation("mnemopi-consolidation");
 
+/** The session's side stream for a request that carries no conversation text: `AgentSession.noConversationStreamFn`. */
+export type NoConversationSideStream = (ticket: NoConversationTicket) => StreamFn;
+
 /** How one built memory request reaches a provider, and the stale refusal its ticket met, if any. */
 interface MemorySend {
 	send(
@@ -544,12 +551,19 @@ interface MemorySend {
 	refusal(): StaleRequestError | undefined;
 }
 
-/** A request that carries no conversation text: sent with {@link NO_CONVERSATION}. */
-const noConversationSend: MemorySend = {
-	send: (model, context, options, onAttempt) =>
-		sendComplete(model, context, { ...options, onAttempt }, NO_CONVERSATION),
-	refusal: () => undefined,
-};
+/**
+ * A request that carries no conversation text (consolidation, a `retain` tool's text), sent with
+ * {@link NO_CONVERSATION} on the session's side stream: the gates every side request passes (the route cooldown,
+ * the `/pause` hold the session's disposal ends, the provider's in-flight cap, the session tree's cost gate) before
+ * the send point checks the ticket. The completion over it re-samples a thinking-loop stall as `completeSimple` does.
+ */
+function noConversationSend(sideStream: NoConversationSideStream): MemorySend {
+	return {
+		send: (model, context, options, onAttempt) =>
+			completeOverStream(options.signal, () => sideStream(NO_CONVERSATION)(model, context, options), onAttempt),
+		refusal: () => undefined,
+	};
+}
 
 /**
  * A request of the session's `mnemopi-extract` path, sent on the session's side stream (`SessionSend.streamFn`): the
@@ -574,14 +588,17 @@ const STALE = Symbol("stale");
  * turn's fact extraction (`turn-extraction.ts`) sends with the session ticket its retention took; after a stale refusal
  * it is built again once from the turn's entries still on the committed branch, and dropped when none is left or a
  * second refusal comes. An extraction of a retained transcript with no ticket is refused, never sent without one.
- * Every other request (consolidation, a `retain` tool's text) carries no conversation text: {@link NO_CONVERSATION}.
+ * Every other request (consolidation, a `retain` tool's text) carries no conversation text: it goes out on the
+ * session's side stream (`sideStream`) with {@link NO_CONVERSATION}.
  */
 export function createMemoryCompletion(
 	candidates: readonly RoleChainCandidate[],
 	modelRegistry: ModelRegistry,
 	sessionId: string,
 	usageLedger: Partial<JudgmentUsageLedger>,
+	sideStream: NoConversationSideStream,
 ): MnemopiLlmCompletion {
+	const noConversationRequest = noConversationSend(sideStream);
 	return async (prompt, opts) => {
 		// journalJudgmentUsage snapshots the session id. /new, fork, and session
 		// switch keep this function, so bind inside each call. An in-flight call
@@ -728,7 +745,7 @@ export function createMemoryCompletion(
 		};
 
 		if (!turn || !turnRequest) {
-			const result = await pass(resolveMemoryCompletionInput(prompt, opts), noConversationSend);
+			const result = await pass(resolveMemoryCompletionInput(prompt, opts), noConversationRequest);
 			return result === STALE ? null : result;
 		}
 		const first = await pass(resolveMemoryCompletionInput(prompt, opts), sessionMemorySend(turnRequest));
@@ -756,6 +773,7 @@ async function resolveMnemopiProviderOptions(
 	modelRegistry: ModelRegistry,
 	sessionId: string,
 	usageLedger: Partial<JudgmentUsageLedger>,
+	sideStream: NoConversationSideStream,
 ): Promise<MnemopiProviderOptions> {
 	const base: MnemopiProviderOptions = {
 		noEmbeddings: config.providerOptions.noEmbeddings,
@@ -794,7 +812,7 @@ async function resolveMnemopiProviderOptions(
 			return base;
 		}
 
-		const complete = createMemoryCompletion(candidates, modelRegistry, sessionId, usageLedger);
+		const complete = createMemoryCompletion(candidates, modelRegistry, sessionId, usageLedger, sideStream);
 
 		return {
 			...base,

@@ -664,6 +664,7 @@ import {
 	carriedTicketStreamFn,
 	carrySendTicket,
 	noConversation,
+	type NoConversationTicket,
 	refusalOf,
 	SessionSender,
 	type SendTicket,
@@ -14590,6 +14591,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			hold: (signal, next) => sendHold(ticket, signal, next),
 			refusal: () => refusalOf(ticket),
 		};
+	}
+
+	/**
+	 * The session's side stream for a request that carries no conversation text, sent with `ticket`, for code outside
+	 * the session that sends one (Mnemopi's consolidation): the route cooldown, the `/pause` hold the session's disposal
+	 * ends, the provider's in-flight cap and the session tree's cost gate apply before the send point checks the ticket.
+	 */
+	noConversationStreamFn(ticket: NoConversationTicket): StreamFn {
+		return (model, context, options) => this.#sideStreamFn(model, context, carrySendTicket(options, ticket));
 	}
 
 	/**
