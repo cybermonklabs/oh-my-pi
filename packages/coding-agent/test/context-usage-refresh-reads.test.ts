@@ -14,6 +14,7 @@ import {
 	promptTokensOmitOutput,
 	usageTailStart,
 } from "@oh-my-pi/pi-agent-core/compaction";
+import { invalidateMessageCache } from "@oh-my-pi/pi-agent-core/compaction/message-cache";
 import { blankToolResult } from "@oh-my-pi/pi-agent-core/compaction/pruning";
 import type { AssistantMessage, Message, Model, ToolResultMessage } from "@oh-my-pi/pi-ai";
 import {
@@ -537,9 +538,13 @@ describe("context usage estimate on refresh", () => {
 		expect(moved()).toBe(true);
 
 		// A prune at the answer's time rewrites the prefix its thinking is signed to.
-		const restore = blankToolResult(transcriptAt(2) as ToolResultMessage, "[pruned]", newest.timestamp);
+		const read = transcriptAt(2) as ToolResultMessage;
+		const { content, prunedAt } = read;
+		blankToolResult(read, "[pruned]", newest.timestamp);
 		expect(moved()).toBe(true);
-		restore();
+		read.content = content;
+		read.prunedAt = prunedAt;
+		invalidateMessageCache(read);
 		expect(moved()).toBe(true);
 
 		// A patch the manager records as an in-place change, on the prompt just before the answer, rewrites it too.
