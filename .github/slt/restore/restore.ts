@@ -80,9 +80,9 @@ function taskInputs(taskTool: any): object[] {
 	const ids = Array.from({ length: N }, (_, k) => k + 1);
 	if ("tasks" in props) {
 		const itemProps = props.tasks?.items?.properties ?? { task: {} };
-		return [{ context: "A test of restore.", tasks: ids.map(i => itemOf(i, itemProps)) }];
+		return [{ ...("i" in props ? { i: "start the subtasks" } : {}), context: "A test of restore.", tasks: ids.map(i => itemOf(i, itemProps)) }];
 	}
-	return ids.map(i => itemOf(i, props));
+	return ids.map(i => ({ ...("i" in props ? { i: `start subtask ${i}` } : {}), ...itemOf(i, props) }));
 }
 
 const server = Bun.serve({
@@ -107,7 +107,8 @@ const server = Bun.serve({
 		let kind = "other";
 		let marker: string | undefined;
 		if (warm) kind = "warm";
-		else if (userText.includes("PARENT-RS")) kind = "parent";
+		// The parent's first user message is its prompt; a subagent's conversation starts with its own assignment.
+		else if (texts(msgs.find(m => m.role === "user")).join("\n").includes("PARENT-RS")) kind = "parent";
 		else {
 			const m = /SUBTASK:(S\d+)/.exec(userText);
 			if (m) {
@@ -116,6 +117,7 @@ const server = Bun.serve({
 			}
 		}
 		const taskTool = tools.find(t => t?.name === "task");
+		if (taskTool && !existsSync(path.join(base, "task-schema.json"))) writeFileSync(path.join(base, "task-schema.json"), JSON.stringify(taskTool, null, 1));
 		const r: Req = {
 			at: now(),
 			phase,
@@ -154,7 +156,7 @@ const server = Bun.serve({
 		reqs.push(r);
 		if (kind === "sub" && onSub) onSub(r);
 		if (warm || (kind === "other" && tools.length === 0)) return answer("ok");
-		if (kind === "parent" && phase === "run1" && !afterTool && !parentAnswered && taskTool) {
+		if (kind === "parent" && phase.endsWith("-run1") && !afterTool && !parentAnswered && taskTool) {
 			parentAnswered = true;
 			const inputs = taskInputs(taskTool);
 			r.answered = `task x${inputs.length}`;
