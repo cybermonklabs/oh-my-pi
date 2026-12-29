@@ -1,5 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import { heapStats } from "bun:jsc";
+import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { branchPath, type SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionEntryIndex, SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { isUserRequestEntry } from "@oh-my-pi/pi-coding-agent/session/transcript/transcript-entry";
@@ -287,7 +288,7 @@ describe("SessionEntryIndex.treePosition", () => {
 	});
 
 	// If this regresses, one message walks a whole line of the session: after days of work without a user message, the
-	// next one takes 0.1 to 0.5 s at 330,000 entries, and each return to an old entry takes it again.
+	// next one takes 0.1 to 0.2 s at 330,000 entries, and each return to an old entry takes it again.
 	it.each([
 		{ step: "a user message after replies only", siblings: false, under: "end", role: "user" },
 		{
@@ -346,6 +347,50 @@ describe("SessionEntryIndex.treePosition", () => {
 			expect(Math.max(...short)).toBeLessThanOrEqual(5);
 		},
 	);
+
+	it("visits no more entries to index a user message beside a branch of many lines than beside one of few", () => {
+		// The branch takes the second child at each step, so each of its entries begins a line of the tree.
+		const visits = (lines: number): number => {
+			const visited = new Set<string>();
+			let counting = false;
+			const index = new SessionEntryIndex();
+			const insert = (id: string, parentId: string | null, message: AgentMessage, activeLeafId?: string): void => {
+				const entry: SessionEntry = {
+					type: "message",
+					id,
+					parentId,
+					timestamp: new Date(0).toISOString(),
+					message,
+				};
+				if (activeLeafId !== undefined) entry.activeLeafId = activeLeafId;
+				index.insert(
+					new Proxy(entry, {
+						get(target, key, receiver) {
+							if (counting) visited.add(target.id);
+							return Reflect.get(target, key, receiver);
+						},
+					}),
+				);
+			};
+			insert("prompt", null, userMsg("prompt"));
+			let leaf = "prompt";
+			for (let at = 0; at < lines; at++) {
+				insert(`failed-${at}`, leaf, assistantMsg("failed"));
+				insert(`again-${at}`, leaf, assistantMsg("again"));
+				leaf = `again-${at}`;
+			}
+			expect(index.treePosition()).toBeUndefined();
+			counting = true;
+			insert("side", "prompt", userMsg("side"), leaf);
+			counting = false;
+			expect(index.treePosition()).toEqual({ branch: { index: 1, count: 2 }, ahead: 0 });
+			return visited.size;
+		};
+
+		const few = visits(20);
+		expect(visits(2_000)).toBe(few);
+		expect(few).toBeLessThanOrEqual(5);
+	});
 
 	it("reads the tree position after an off-branch user message without scanning back to the fork", () => {
 		const session = SessionManager.inMemory();

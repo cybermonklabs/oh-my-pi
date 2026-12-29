@@ -578,7 +578,7 @@ The fork's earlier release notes are archived in [packages/coding-agent/CHANGELO
 - A successful explicit `lsp` diagnostics call supersedes a file's older late diagnostics; later late diagnostics do not repeat the findings it showed, and still report an error it no longer showed when a write brings it back ([#22572](https://github.com/can1357/oh-my-pi/pull/22572) by [@sjawhar](https://github.com/sjawhar)).
 - Retired advisor edit/write tool slates no longer keep session-change callbacks on the primary session, and advisor tool-name discovery registers none ([#22572](https://github.com/can1357/oh-my-pi/pull/22572) by [@sjawhar](https://github.com/sjawhar)).
 - With sessions in SQL or Redis, `history://` no longer lists sessions of other projects when a stored session path contains `..`.
-- A user message sent after a long stretch without one, or after going back to an old entry, no longer takes time that grows with that stretch: 0.1 to 0.5 s in a session of 330,000 entries. The index of the session tree notes user turns per line of the tree instead of walking from entry to entry.
+- A user message sent after a long stretch without one, or after going back to an old entry, no longer waits while the index of the session tree walks that stretch entry by entry: 0.1 to 0.2 s in a session of 330,000 entries, up to 0.5 s in one of 660,000. The index notes user turns per line of the tree.
 
 ### Security
 

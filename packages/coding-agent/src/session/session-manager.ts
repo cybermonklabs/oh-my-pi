@@ -977,8 +977,7 @@ function branchFactsOf(
  * its first child, that one's first child, and so on.
  */
 interface TreeLine {
-	/** The parent of the line's first entry. */
-	readonly parentId: string | null;
+	readonly first: SessionEntry;
 	/** Position on the line of the deepest entry whose subtree holds a user turn, -1 for none. */
 	userTurn: number;
 }
@@ -1161,13 +1160,10 @@ export class SessionEntryIndex {
 		const below = this.#children.get(entry.id);
 		const memo = this.#branchCache;
 		if (isUserRequestEntry(entry) || (below && siblingPlaces(below).some(holdsUserTurn))) {
-			this.#noteUserTurn(place);
-			// A user turn that lands off the branch can make one entry already on it a fork: the branch's child of the
-			// parent the two part at.
-			if (!extended && memo?.fork !== undefined) {
-				const parted = this.#partsAt(memo, place);
-				if (parted !== undefined && parted > memo.fork && this.#forkBranches(memo.branch[parted]!))
-					memo.fork = parted;
+			const parted = this.#noteUserTurn(place, extended ? undefined : memo);
+			// A user turn that lands off the branch can make one entry already on it a fork.
+			if (parted !== undefined && memo?.fork !== undefined && parted > memo.fork) {
+				if (this.#forkBranches(memo.branch[parted]!)) memo.fork = parted;
 			}
 		}
 		// An extended branch can gain a fork only at the appended entry.
@@ -1227,7 +1223,7 @@ export class SessionEntryIndex {
 		const parent = first ? undefined : this.#placeOf(entry.parentId);
 		const place: TreePlace = parent
 			? { entry, line: parent.line, at: parent.at + 1 }
-			: { entry, line: { parentId: entry.parentId, userTurn: -1 }, at: 0 };
+			: { entry, line: { first: entry, userTurn: -1 }, at: 0 };
 		if (!first) this.#children.set(entry.parentId, place);
 		else if (first.siblings) first.siblings.push(place);
 		else first.siblings = [place];
@@ -1244,46 +1240,52 @@ export class SessionEntryIndex {
 
 	/**
 	 * Notes that the subtree at `place` holds a user turn, on its line and on each line above that knew of none. It
-	 * goes from line to line, never along one, so a long line costs what a short one does.
+	 * goes from line to line, never along one, so a long line costs what a short one does. With `memo`, it returns the
+	 * position in the branch of the entry that has a newly noted sibling now ({@link #partsAt}), undefined for none.
 	 */
-	#noteUserTurn(place: TreePlace): void {
+	#noteUserTurn(place: TreePlace, memo?: BranchMemo): number | undefined {
+		let parted: number | undefined;
 		let cursor: TreePlace | undefined = place;
 		while (cursor && !holdsUserTurn(cursor)) {
-			// A line that knew of a user turn told the lines above it then.
-			const known = cursor.line.userTurn >= 0;
-			cursor.line.userTurn = cursor.at;
-			if (known) return;
-			cursor = this.#placeOf(cursor.line.parentId);
+			const { line, at } = cursor;
+			const before = line.userTurn;
+			line.userTurn = at;
+			if (memo) parted ??= this.#partsAt(memo, line, before, at);
+			cursor = this.#placeOf(line.first.parentId);
 		}
+		return parted;
 	}
 
 	/**
-	 * Position in the branch of its entry just below where it and the path to `place` part; undefined when it ends
-	 * there or the two share no entry. 0 for a second root. Goes from line to line, as {@link #noteUserTurn}.
+	 * Position in the branch of the entry whose sibling, on `line` and off the branch, holds a user turn only now: the
+	 * line's entries after position `before`, up to `at`, are the newly noted ones. 0 for a second root, undefined for
+	 * none.
 	 */
-	#partsAt(memo: BranchMemo, place: TreePlace): number | undefined {
-		// Each line the branch runs on, from the leaf up: the position it leaves the line at, and that entry's in it.
-		const left = new Map<TreeLine, { at: number; position: number }>();
-		let position = memo.branch.length - 1;
-		for (let cursor = this.#placeOf(this.#leaf); cursor && !left.has(cursor.line);) {
-			left.set(cursor.line, { at: cursor.at, position });
-			position -= cursor.at + 1;
-			cursor = this.#placeOf(cursor.line.parentId);
-		}
-		const passed = new Set<TreeLine>();
-		let cursor: TreePlace | undefined = place;
-		// The set ends a walk round a parent cycle of a corrupt journal.
-		while (cursor && !passed.has(cursor.line)) {
-			passed.add(cursor.line);
-			const shared = left.get(cursor.line);
-			if (shared) {
-				const below = shared.position - Math.max(0, shared.at - cursor.at) + 1;
-				return below > 0 && below < memo.branch.length ? below : undefined;
+	#partsAt(memo: BranchMemo, line: TreeLine, before: number, at: number): number | undefined {
+		const { branch, positions } = memo;
+		const { first } = line;
+		const head = positions.get(first.id);
+		let position: number | undefined;
+		if (head !== undefined && branch[head] === first) {
+			// The branch enters a line at its first entry and leaves it once: search for the last entry it has there.
+			let low = head;
+			let high = Math.min(branch.length - 1, head + at);
+			while (low < high) {
+				const middle = Math.ceil((low + high) / 2);
+				if (this.#placeOf(branch[middle]!.id)?.line === line) low = middle;
+				else high = middle - 1;
 			}
-			if (cursor.line.parentId === null) return memo.branch[0]?.parentId === null ? 0 : undefined;
-			cursor = this.#placeOf(cursor.line.parentId);
+			// The line's next entry left the branch there. It is newly noted unless it held a user turn before.
+			const left = low - head + 1;
+			if (left > before && left <= at) position = low + 1;
+		} else if (before < 0) {
+			if (first.parentId === null) position = branch[0]?.parentId === null ? 0 : undefined;
+			else {
+				const parent = positions.get(first.parentId);
+				if (parent !== undefined) position = parent + 1;
+			}
 		}
-		return undefined;
+		return position !== undefined && position < branch.length ? position : undefined;
 	}
 
 	/**
