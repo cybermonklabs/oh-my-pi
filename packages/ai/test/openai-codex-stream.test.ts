@@ -1976,12 +1976,34 @@ describe("openai-codex streaming", () => {
 		expect(result.content.find(block => block.type === "text")?.text).toBe("Recovered");
 	});
 
-	/** Fetch whose first `stalls` responses are empty 200 SSE bodies that never send an event. */
+	const STALL_LIMIT_MS = 10;
+
+	/**
+	 * Fetch whose first `stalls` responses are empty 200 SSE bodies that never send an event.
+	 *
+	 * Puts the test on the fake clock and runs the limit out once such a body is being read. On the real
+	 * clock the limit can run out before the headers, while the request body is being compressed:
+	 * `fetchWithRetry` then sends that request again, outside the provider retry budget.
+	 */
 	function stallingFetch(stalls: number) {
+		vi.useFakeTimers();
 		return captureFetch((request, index) => {
-			if (request.signal?.aborted) throw request.signal.reason;
-			if (index < stalls) return createStalledErrorResponse(200, request.signal);
-			return sseResponse(createStatefulCodexSse("Recovered after empty SSE stall", "resp_retry"));
+			const { signal } = request;
+			if (signal?.aborted) throw signal.reason;
+			if (index >= stalls) {
+				return sseResponse(createStatefulCodexSse("Recovered after empty SSE stall", "resp_retry"));
+			}
+			return sseResponse(
+				new ReadableStream<Uint8Array>(
+					{
+						start: controller =>
+							signal?.addEventListener("abort", () => controller.error(signal.reason), { once: true }),
+						// The first-event timer is armed right after this call, before the microtask runs.
+						pull: () => queueMicrotask(() => vi.advanceTimersByTime(STALL_LIMIT_MS)),
+					},
+					{ highWaterMark: 0 },
+				),
+			);
 		});
 	}
 
@@ -1990,7 +2012,7 @@ describe("openai-codex streaming", () => {
 		const fetchMock = stallingFetch(1);
 		const result = await runCodex(createSseTestModel(), createCodexTestContext(), {
 			fetch: fetchMock,
-			streamFirstEventTimeoutMs: 10,
+			streamFirstEventTimeoutMs: STALL_LIMIT_MS,
 		});
 
 		expect(fetchMock.requests).toHaveLength(2);
@@ -2003,7 +2025,7 @@ describe("openai-codex streaming", () => {
 		const fetchMock = stallingFetch(Number.POSITIVE_INFINITY);
 		const result = await runCodex(createSseTestModel(), createCodexTestContext(), {
 			fetch: fetchMock,
-			streamFirstEventTimeoutMs: 10,
+			streamFirstEventTimeoutMs: STALL_LIMIT_MS,
 		});
 
 		expect(fetchMock.requests).toHaveLength(6);
@@ -2017,14 +2039,17 @@ describe("openai-codex streaming", () => {
 		const callerAbort = new AbortController();
 		const wait = scheduler.wait.bind(scheduler);
 		vi.spyOn(scheduler, "wait").mockImplementation((delay, options) => {
-			queueMicrotask(() => callerAbort.abort());
+			queueMicrotask(() => {
+				callerAbort.abort();
+				vi.advanceTimersByTime(delay);
+			});
 			return wait(delay, options);
 		});
 		const fetchMock = stallingFetch(Number.POSITIVE_INFINITY);
 		const result = await runCodex(createSseTestModel(), createCodexTestContext(), {
 			fetch: fetchMock,
 			signal: callerAbort.signal,
-			streamFirstEventTimeoutMs: 10,
+			streamFirstEventTimeoutMs: STALL_LIMIT_MS,
 		});
 
 		expect(fetchMock.requests).toHaveLength(1);
