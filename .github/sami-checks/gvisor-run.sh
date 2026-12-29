@@ -43,7 +43,11 @@ mkdir -p "$home" "$tmp"
 # (`unshare --user --map-root-user`, where process_shell and zsh_mod_watch start their shells)
 # could not search /home/runner, and its exec of a test binary failed with "Permission denied"
 # (run 52430404607). The REACH line names each directory above obash, its mode and its owner, and
-# whether WHO, as root of a user namespace of its own, reaches obash.
+# whether WHO, as root of a user namespace of its own, runs obash there. The probe runs
+# `obash --version` under a time bound and reads "reaches" only when that exits 0: a file this
+# user can stat, and can even see as executable, may still fail to run (a file whose interpreter
+# is missing exits 127). A namespace this host refuses is no reading of the path at all, so the
+# line then reads UNKNOWN and the row stops here.
 d=$GITHUB_WORKSPACE
 while [ "$d" != / ]; do
 	chmod o+x "$d" || { echo "::error::cannot open $d to every user"; exit 1; }
@@ -52,8 +56,17 @@ done
 bin=$CARGO_TARGET_DIR/debug/obash d=$CARGO_TARGET_DIR/debug dirs=
 while [ "$d" != / ]; do dirs="$(stat -c '%a %u:%g %n' "$d")${dirs:+; $dirs}" d=$(dirname "$d"); done
 # shellcheck disable=SC2016 # the inner sh expands $1
-ns=$("${as[@]}" unshare --user --map-root-user /bin/sh -c 'if test -x "$1"; then echo "reaches $1"; else echo "does not reach $1: $(ls "$1" 2>&1)"; fi' sh "$bin" 2>&1)
-echo "REACH $who: root of a user namespace $ns; directories: $dirs"
+probe='out=$(timeout 20 "$1" --version 2>&1); rc=$?
+if [ "$rc" = 0 ]; then echo "reaches $1: $out"; else echo "does not reach $1: exit $rc: ${out:-$(ls -l "$1" 2>&1)}"; fi'
+ns=$("${as[@]}" unshare --user --map-root-user /bin/sh -c "$probe" sh "$bin" 2>&1 | tr '\n' ' ')
+case $ns in
+	"reaches "* | "does not reach "*) echo "REACH $who: root of a user namespace $ns; directories: $dirs" ;;
+	*)
+		echo "REACH $who: UNKNOWN, no user namespace to read the path in: $ns; directories: $dirs"
+		echo "::error::the REACH probe could not make a user namespace: $ns"
+		exit 1
+		;;
+esac
 # The sticky-directory FIFO (host.sh's): mode 0666, uid 65534, in a 1777 directory of root's. The
 # test that opens it reads fs.protected_fifos first, which gVisor does not have, so it checks nothing
 # here (known-failures.txt lists its skip for the gVisor rows).
