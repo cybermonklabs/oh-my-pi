@@ -1,0 +1,4 @@
+{
+  "fifo": "mkfifo f 2>/dev/null; (sleep 0.1; cat f > /dev/null) & /bin/true > f & wait",
+  "plain": "(sleep 0.1; cat plain > /dev/null) & /bin/true > plain & wait"
+}

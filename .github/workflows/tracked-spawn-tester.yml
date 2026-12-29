@@ -1,0 +1,147 @@
+name: tracked spawn tester
+
+# Scratch branch infra-8609/tracked-spawn-tester only. INFRA-8609: a program that omp's bash tool starts must not copy
+# omp's page tables when its file changes are tracked. Real binaries: the branch, its base and the published release.
+# The rows and the programs are in tracked-spawn-tester/plan.json. No row here gates anything.
+on:
+  push:
+    branches: [infra-8609/tracked-spawn-tester]
+    paths:
+      - .github/workflows/tracked-spawn-tester.yml
+      - tracked-spawn-tester/**
+
+permissions:
+  contents: read
+  actions: read
+
+cache-mode: none
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  GH_TOKEN: ${{ github.token }}
+
+jobs:
+  plan:
+    name: rows
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      cost: ${{ steps.plan.outputs.cost }}
+      track: ${{ steps.plan.outputs.track }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: tracked-spawn-tester
+      - id: plan
+        run: |
+          echo "cost=$(jq -c .cost tracked-spawn-tester/plan.json)" >> "$GITHUB_OUTPUT"
+          echo "track=$(jq -c .track tracked-spawn-tester/plan.json)" >> "$GITHUB_OUTPUT"
+
+  cost:
+    name: cost (${{ matrix.row.program }}, ${{ matrix.row.fill }} GiB, ${{ matrix.row.what }}, ${{ matrix.row.n }})
+    needs: plan
+    if: needs.plan.outputs.cost != '[]'
+    strategy:
+      fail-fast: false
+      matrix:
+        row: ${{ fromJSON(needs.plan.outputs.cost) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: tracked-spawn-tester
+      - name: The program
+        run: |
+          OMP=$(tracked-spawn-tester/fetch.sh "${{ matrix.row.program }}")
+          "$OMP" --version | tee "$RUNNER_TEMP/fork.txt"
+          sha256sum "$OMP" | cut -c1-64 | tee -a "$RUNNER_TEMP/fork.txt"
+          echo "OMP=$OMP" >> "$GITHUB_ENV"
+      - name: "Machine: no transparent huge pages, no swap, strace"
+        run: |
+          # Every page omp writes stays a 4 KiB page in memory: no huge pages, nothing swapped out.
+          echo never | sudo tee /sys/kernel/mm/transparent_hugepage/enabled /sys/kernel/mm/transparent_hugepage/defrag
+          sudo swapoff -a
+          command -v strace || { sudo apt-get update -q > /dev/null; sudo apt-get install -y -q strace > /dev/null; }
+          { nproc; grep -m1 'model name' /proc/cpuinfo; free -m; swapon --show; cat /sys/kernel/mm/transparent_hugepage/enabled /sys/kernel/mm/transparent_hugepage/defrag; uname -r; } | tee -a "$RUNNER_TEMP/fork.txt"
+      - name: "Calls: 30 one after the other (and 1 before them), then 4 subagents with 8 each at the same time"
+        if: contains(matrix.row.what, 'calls')
+        run: |
+          cd tracked-spawn-tester
+          mkdir -p runs
+          label="${{ matrix.row.program }}"
+          timeout -k 5 1500 python3 -I run.py "$OMP" "$label" "${{ matrix.row.fill }}" serial 31 | tee -a "$RUNNER_TEMP/fork.txt"
+          timeout -k 5 1500 python3 -I run.py "$OMP" "$label" "${{ matrix.row.fill }}" sub4 8 | tee -a "$RUNNER_TEMP/fork.txt"
+      - name: "Controls: a held main thread shows; which clone the bash tool uses (strace)"
+        if: contains(matrix.row.what, 'controls')
+        run: |
+          cd tracked-spawn-tester
+          mkdir -p runs
+          FORK_BLOCK_MS=60 timeout -k 5 900 python3 -I run.py "$OMP" "${{ matrix.row.program }}-control" "${{ matrix.row.fill }}" serial 3 | tee -a "$RUNNER_TEMP/fork.txt"
+          timeout -k 5 900 python3 -I run.py "$OMP" "${{ matrix.row.program }}-strace" "${{ matrix.row.fill }}" serial 5 --strace | tee -a "$RUNNER_TEMP/fork.txt"
+      - name: "One redirection that only the child may open (a FIFO), beside a plain file"
+        if: contains(matrix.row.what, 'fifo')
+        run: |
+          cd tracked-spawn-tester
+          mkdir -p runs
+          timeout -k 5 900 python3 -I run.py "$OMP" "${{ matrix.row.program }}-fifo" "${{ matrix.row.fill }}" serial 24 --commands fifo.json | tee -a "$RUNNER_TEMP/fork.txt"
+          timeout -k 5 900 python3 -I run.py "$OMP" "${{ matrix.row.program }}-fifo-strace" "${{ matrix.row.fill }}" serial 6 --commands fifo.json --strace | tee -a "$RUNNER_TEMP/fork.txt"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: opt-fork-${{ matrix.row.program }}-${{ matrix.row.fill }}-${{ matrix.row.n }}
+          path: ${{ runner.temp }}/fork.txt
+          retention-days: 14
+
+  track:
+    name: track (${{ matrix.row.name }})
+    needs: plan
+    if: needs.plan.outputs.track != '[]'
+    strategy:
+      fail-fast: false
+      matrix:
+        row: ${{ fromJSON(needs.plan.outputs.track) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: tracked-spawn-tester
+      - name: Both programs on this runner, the same cases
+        run: |
+          out=$RUNNER_TEMP/track
+          mkdir -p "$out"
+          for p in ${{ matrix.row.programs }}; do
+            omp=$(tracked-spawn-tester/fetch.sh "$p")
+            echo "$p $("$omp" --version) $(sha256sum "$omp" | cut -c1-64)" | tee -a "$out/programs.txt"
+          done
+          gcc -O2 -static -o "$RUNNER_TEMP/early" tracked-spawn-tester/early.c
+          if [ -n "${{ matrix.row.yama }}" ]; then sudo sysctl -w kernel.yama.ptrace_scope=${{ matrix.row.yama }}; fi
+          { nproc; uname -r; sysctl kernel.yama.ptrace_scope; ulimit -n; python3 --version; id; } | tee -a "$out/programs.txt"
+          bad=0
+          for m in ${{ matrix.row.modes }}; do
+            mode=${m%%:*}; nice=0; case $m in *:*) nice=${m##*:} ;; esac
+            files=()
+            for p in ${{ matrix.row.programs }}; do
+              f=$out/$mode-$nice-$p.jsonl
+              TRACK_BASE=$HOME/tst EARLY=$RUNNER_TEMP/early timeout -k 5 1500 python3 -I tracked-spawn-tester/track.py "$(tracked-spawn-tester/fetch.sh "$p")" "$p" "$mode" "$f" --omp-nice "$nice" || { bad=1; echo "$p $m: exit $?"; }
+              files+=("$f")
+            done
+            [ ${#files[@]} -gt 1 ] || files+=("${files[0]}")
+            for f in "${files[@]:1}"; do
+              python3 -I tracked-spawn-tester/compare.py "${files[0]}" "$f" | tee "$out/compare-$mode-$nice-$(basename "$f" .jsonl).txt" || bad=1
+            done
+          done
+          exit $bad
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: track-${{ matrix.row.name }}
+          path: ${{ runner.temp }}/track
+          retention-days: 14
