@@ -2563,8 +2563,16 @@ def cmd_summary(results_dir, build_dir, known_path=None):
                 # covered by the other user's pass: only an `absent: ` entry reads an absence, and none names a host row.
                 unlisted = [s for s in r.get("self_skipped", []) if s not in listed and s not in here and s not in absent_bad
                             and (s in open_ or any(ABSENT_MARK in line for line in r.get("skip_lines", {}).get(s, [])))]
+                # `printed_absent` (both parsers write it) names each test whose output held an absence line.
+                # One that recorded nothing is no pass: the line is the test's own word that it left out what
+                # needs the capability, and only a record of this run reads an absence. A line a skip reading
+                # selected is in self_skipped, and `unlisted` above holds it; this names the shapes that
+                # reading does not select (SKIP_MARKER misses a line with text before the marker), which
+                # otherwise count as a plain pass and are read nowhere.
+                printed_open = [t for t in r.get("printed_absent", []) if t not in r.get("absent_lines", {})
+                                and t not in here and t not in absent_bad and t not in listed and t not in unlisted]
                 r = dict(r, known_skips=listed, absent=gone, absent_ruled=sorted(set(here) | set(absent_bad)),
-                         absent_records_unread=unread)
+                         absent_records_unread=unread, printed_absent_open=printed_open)
                 said_absent = f"; {len(gone)} test(s) recorded the absence their `absent:` entry names" if gone else ""
                 if absent_bad:
                     # A test that failed is counted once: its failure stays, and its absence reading is named beside it.
@@ -2599,6 +2607,13 @@ def cmd_summary(results_dir, build_dir, known_path=None):
             if r["status"] == "KNOWN" and r.get("absent_records_unread"):
                 r = dict(r, status="UNKNOWN", note="every failure is known, but the absence records cannot be read: "
                                                    + "; ".join(r["absent_records_unread"]))
+            # A test that printed an absence line and recorded none is read by nothing else: its unit is
+            # never PASS or KNOWN on it, whatever shape the line had.
+            if r["status"] in ("PASS", "KNOWN") and r.get("printed_absent_open"):
+                open_absent = r["printed_absent_open"]
+                r = dict(r, status="UNKNOWN",
+                         note=f"{len(open_absent)} test(s) printed an absence line and recorded none, so nothing reads "
+                              f"the absence: " + ", ".join(open_absent[:12]))
             rs.append(r)
         if key in notes and not units:
             verdict, counts = "UNKNOWN", "-"
@@ -3087,6 +3102,16 @@ def selftest():
     check("libtest no log", parse_libtest(os.path.join(d, "absent"), "0", 1, "r", "u", "w")["status"], "UNKNOWN")
     r = lt([s0, a_s, a_skip, end_ok], 0)
     check("libtest self-skip", (r["status"], r["passed"], r["self_skipped"]), ("UNKNOWN", 0, ["a"]))
+    # `printed_absent` names each test whose output held an absence line, in whatever shape. A line the
+    # skip reading selects makes the test a self-skip as well; one with text before the marker does not,
+    # and the field is then the only reading of it (the summary makes such a unit UNKNOWN).
+    ab_out = "ABSENT: core dumps: it left no core"
+    r = lt([s0, a_s, dict(a_ok, stdout=ab_out), end_ok], 0)
+    check("a printed absence line is in printed_absent, and is a self-skip too",
+          (r["printed_absent"], r["self_skipped"]), (["a"], ["a"]))
+    r = lt([s0, a_s, dict(a_ok, stdout="the probe said " + ab_out), end_ok], 0)
+    check("a printed absence line with text before it is in printed_absent, and is no self-skip",
+          (r["printed_absent"], r["self_skipped"], r["status"]), (["a"], [], "PASS"))
     busy_t = "sys::spawn::unix::tests::a_busy_program_runs_once_its_holder_lets_go"
     nr_s = {"type": "test", "event": "started", "name": busy_t}
     nr_ok = {"type": "test", "event": "ok", "name": busy_t, "exec_time": 0.1}
@@ -5331,6 +5356,36 @@ def selftest():
                                   tests=[("a", 1.0), ("ro", 1.0)])), open(os.path.join(res, f), "w"))
     check("a printed absence line is not covered by the other user's pass",
           "| pi-builtins, nextest default profile, gVisor (uid 1000) | **UNKNOWN** |" in summary()[1], True)
+    # `printed_absent` (both parsers write it) names each test whose output held an absence line. A line
+    # SKIP_MARKER does not select (text before the marker) makes the test a plain pass to every other
+    # rule, so its unit would read PASS on a test that says itself it checked less than its name. It
+    # reads UNKNOWN: an absence is read from a record of this run, and nothing recorded this one.
+    def put_printed(printed, recorded=None):
+        for f in os.listdir(res):
+            path = os.path.join(res, f)
+            if not json.load(open(path))["row"].startswith(("gv-builtins", "builtins")):
+                continue
+            os.remove(path)
+        for w in GV_WHO:
+            r = result(f"gv-builtins-{w}", "pi-builtins", w, "PASS", 0, 1, passed=2, tests=[("a", 1.0), ("ro", 1.0)],
+                       absent_lines={"ro": [recorded]} if recorded else {})
+            r["printed_absent"] = list(printed)
+            json.dump(r, open(os.path.join(res, f"ab-{w}.json"), "w"))
+        json.dump(nx("root", [], ["a", "ro"]), open(os.path.join(res, "b-root.json"), "w"))
+
+    open(known_file, "w").write("# none\n")
+    put_printed(["ro"])
+    check("a test that printed an absence line and recorded none leaves its unit UNKNOWN",
+          ("| pi-builtins, nextest default profile, gVisor (root) | **UNKNOWN** |" in summary()[1],
+           "printed an absence line and recorded none" in summary()[1]), (True, True))
+    put_printed([])
+    check("  the same unit with nothing printed passes (the control)",
+          "| pi-builtins, nextest default profile, gVisor (root) | **PASS** |" in summary()[1], True)
+    open(known_file, "w").write(ab_entries)
+    put_printed(["ro"], recorded=ab_line)
+    check("  a test that printed the line and recorded it is read by its `absent:` entry, not by this rule",
+          ("| pi-builtins, nextest default profile, gVisor (root) | **PASS** (1 absent) |" in summary()[1],
+           "printed an absence line and recorded none" in summary()[1]), (True, False))
     open(known_file, "w").write("# none\n")
     for f in os.listdir(res):
         if json.load(open(os.path.join(res, f)))["row"].startswith(("gv-builtins", "builtins")):
