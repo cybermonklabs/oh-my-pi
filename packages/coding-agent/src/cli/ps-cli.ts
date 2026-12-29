@@ -257,7 +257,11 @@ async function runAction(cmd: PsCommandArgs, name: string): Promise<void> {
 			case "stop":
 			case "kill": {
 				const timeoutMs = cmd.action === "kill" ? KILL_GRACE_MS : Math.round((cmd.flags.timeout ?? 5) * 1000);
-				printUnitResult(cmd, cmd.action === "kill" ? "Killed" : "Stopped", await stopUnit(client, unit, timeoutMs));
+				const stopped = await stopUnit(client, unit, timeoutMs);
+				// The daemon answers once its wait ends; a process that outlived it is still running and still stopping.
+				const ended = stopped.state === "exited" || stopped.state === "failed";
+				printUnitResult(cmd, ended ? (cmd.action === "kill" ? "Killed" : "Stopped") : "Still stopping", stopped);
+				if (!ended) process.exitCode = 1;
 				return;
 			}
 			case "restart":
