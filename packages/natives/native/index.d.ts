@@ -3108,6 +3108,32 @@ export interface NativeOAuthCallbackOptions {
 }
 
 /**
+ * What the idle trimmer has done, for code that reads memory only after a
+ * trim: a trim is done once its `malloc_trim` call has returned, not when the
+ * call starts. Each count is of finished work (jobs ended and results
+ * released), so a trim covers every job counted at or below its value.
+ */
+export interface NativeTrimState {
+  /** Counted native jobs running now. */
+  running: number
+  /** Jobs ended and results released so far. */
+  finished: number
+  /** The `finished` count the latest trim covers, set when its call starts. */
+  trimmed: number
+  /**
+   * The `finished` count the latest trim whose call returned covered. Below
+   * `trimmed`, a trim call has started and not returned.
+   */
+  returned: number
+}
+
+/**
+ * The idle trimmer's counts now; `null` where nothing trims (anything but
+ * Linux with glibc).
+ */
+export declare function nativeTrimState(): NativeTrimState | null
+
+/**
  * Named-node chain containing `options.line`, innermost-first, excluding the
  * whole-file root.
  *

@@ -137,9 +137,9 @@ const codingAgentNativePathPatterns = [
 
 // Files too slow for a bucket chunk's watchdog, each run alone by `coding-agent-memory` in a CI job of its own with
 // its own bound, and never in a bucket. test/task/base-memory.test.ts runs six batches of 20 subagents and reads the
-// process's memory after each: every reading waits for the real 30 s job-row eviction timer and a native heap trim, so
-// the file took 375 to 485 s on correct code (harness runs of 2026-12-29), and a 600 s chunk shared with nine other
-// files leaves it too little margin.
+// process's memory after each, then two one-batch controls of its census: every reading waits for the real 30 s
+// job-row eviction timer and a native heap trim, so the file took 500 to 525 s on correct code (harness runs of
+// 2026-12-29), and a 600 s chunk shared with nine other files leaves it no margin.
 const codingAgentOwnJobTests: Record<string, { timeoutMs: number }> = {
 	"test/task/base-memory.test.ts": { timeoutMs: 1_500_000 },
 };

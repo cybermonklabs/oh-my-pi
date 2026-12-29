@@ -1,7 +1,8 @@
 /**
  * The base-memory probe's trim witness (test/fixtures/native-trim-witness.ts) against counted native work that keeps
- * the natives trimmer from its five-second quiet period: the trim thread wakes but does not trim, so the reading must
- * not count as trimmed. And, as the control, a quiet process whose reading must.
+ * the natives trimmer from its five-second quiet period: no trim runs, so the reading must not count as trimmed. And,
+ * as the control, a quiet process whose reading must. test/task/native-trim-return.test.ts checks the witness against
+ * a trim call that has started and not returned.
  */
 import { describe, expect, it } from "bun:test";
 import { existsSync } from "node:fs";
@@ -29,14 +30,13 @@ describe("native trim witness", () => {
 					finished.push(performance.now());
 				}
 			})();
-			// Long enough for the old witness (one wake-up within 6.5 s) and for this one's stable window to pass if it
-			// misread a renewed quiet period as idle.
+			// Long enough for the quiet period to pass twice if the witness misread renewed work as idle.
 			const reading = await trimmedReading(NATIVE_TRIM_STABLE_MS * 2);
 			busy = false;
 			await keepBusy;
 			const evidence = `counted native work at ${finished.length} points, reading ${JSON.stringify(reading)}`;
 			expect(finished.length, `UNKNOWN: the counted work did not run\n${evidence}`).toBeGreaterThanOrEqual(2);
-			expect(reading.trimThreadWoke, `UNKNOWN: the trim thread never woke\n${evidence}`).toBe(true);
+			expect(reading.trim, `UNKNOWN: the addon reports no trimmer counts\n${evidence}`).not.toBeNull();
 			expect(reading.trimCompleted, evidence).toBe(false);
 		},
 		60_000,
@@ -48,7 +48,8 @@ describe("native trim witness", () => {
 			const reading = await trimmedReading();
 			const evidence = JSON.stringify(reading);
 			expect(reading.trimCompleted, evidence).toBe(true);
-			expect(reading.wakeups, evidence).toBeGreaterThanOrEqual(2);
+			expect(reading.trimInProgress, evidence).toBe(false);
+			expect(reading.trim?.returned, evidence).toBeGreaterThanOrEqual(1);
 			expect(reading.waitedMs, evidence).toBeGreaterThanOrEqual(NATIVE_TRIM_QUIET_MS);
 			expect(typeof reading.rssAnon, evidence).toBe("number");
 		},

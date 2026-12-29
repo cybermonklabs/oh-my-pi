@@ -587,9 +587,10 @@ jobs:
       timeout-minutes: 35
       # test/task/base-memory.test.ts alone (`codingAgentOwnJobTests` in
       # scripts/ci-test-ts.ts, with its own 1500 s watchdog bound): six batches
-      # of subagents, each reading waiting out the real 30 s job-row eviction
-      # timer and a native heap trim, 375-485 s on correct code, too long to
-      # share a native-bucket chunk's 600 s watchdog with nine other files.
+      # of subagents and two one-batch census controls, each reading waiting
+      # out the real 30 s job-row eviction timer and a native heap trim,
+      # 500-525 s on correct code, too long to share a native-bucket chunk's
+      # 600 s watchdog with nine other files.
       steps:
          - uses: actions/checkout@v4
          - uses: ./.github/actions/bun-install

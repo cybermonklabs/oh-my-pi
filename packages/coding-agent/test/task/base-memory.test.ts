@@ -14,11 +14,15 @@
  * - The first row fails when a reading's extra memory (`heapStats().extraMemorySize` from `bun:jsc`: what the heap's
  *   cells own outside it, where the text of the subagents' tool results lives) is above {@link EXTRA_LIMIT}: the
  *   process still holds a batch of finished subagents. It also fails when a reading was taken with a job row still in
- *   the job manager, or when an evicted job row was still reachable after the reading's forced collections (a holder
- *   too short-lived for the extra memory to show).
+ *   the job manager, or when an evicted job row, or an object it owns, was still reachable after the reading's forced
+ *   collections (a holder too short-lived for the extra memory to show). Each reading must also cover its own batch: at
+ *   least the batch's task rows seen since the previous reading, no job settled whose row was not seen, and an owned
+ *   object of every row seen, else the row reports UNKNOWN.
  * - The second row fails when the trimmed `RssAnon` at startup is not under {@link STARTUP_TRIMMED_LIMIT}: the base
  *   the process keeps has risen. A loose outer bound, {@link FIRST_TRIMMED_OUTER_LIMIT}, holds the first reading.
  *   Each trimmed reading must witness that the trim ran, else the row reports UNKNOWN.
+ * - The census's two controls keep a first-batch task row, or only its tools tap, 4.2 s past the eviction, and fail
+ *   when the probe reads that as cleared.
  *
  * The probe reads Linux's /proc and the glibc trimmer of the natives addon, so the file skips where /proc is absent.
  * Each row's message is the probe's report: every reading, its split by mapping and JS heap, each batch's 1 s timeline,
@@ -53,23 +57,34 @@ const TEST_TIMEOUT_MS = 900_000;
  */
 const EXTRA_LIMIT = 12_000_000;
 /**
- * The trimmed `RssAnon` at startup, before any batch: 193.3 to 196.1 MB in 23 runs of correct code, 215.6 to 218.1 MB
- * in 16 runs with `AgentSession` back at 768 private names (the copies of its private-name table its methods make; see
- * agent-session-import-cost.test.ts), and higher on the E9 head (f49d769f). The bound sits 9 and 11 MB from the two.
+ * The trimmed `RssAnon` at startup, before any batch. Correct code read 193.3 to 196.1 MB in 23 runs on the test
+ * harness's pods (2 CPUs, glibc 2.41, Debian 13); 196.3 MB on GitHub's ubuntu-22.04 runner (4 CPUs, 16 GB, glibc 2.35),
+ * the runner ci.yml's test_coding_agent_memory uses for pull requests (run 52543042572, 2026-12-29); and 197.0 MB on a
+ * harness pod with the addon's thread pools at 8 workers each (TOKIO_WORKER_THREADS=8, RAYON_NUM_THREADS=8). The
+ * runner the job uses for pushes, vmon-large/from=omp-ci (8 vCPU), took no job in 45 minutes, so it is not measured.
+ * Each thread costs about 0.22 MB here (12 more pool threads read 2.6 MB more), and 8 CPUs start about 7 more threads
+ * than the 8-worker run (JavaScriptCore's heap helpers, one fewer than the CPUs), so that runner should read about
+ * 198.5 MB. With `AgentSession` back at 768 private names (the copies of its private-name table its methods make; see
+ * agent-session-import-cost.test.ts) it read 215.6 to 218.1 MB in 16 harness runs, more on bigger hosts, and higher on
+ * the E9 head (f49d769f). The bound is the largest measured reading plus 10 MB: 8.5 MB over the 8-CPU estimate and
+ * 8.6 MB under the lowest regressed reading.
  */
-const STARTUP_TRIMMED_LIMIT = 205_000_000;
+const STARTUP_TRIMMED_LIMIT = 207_000_000;
 /**
- * A loose outer bound on the first trimmed reading, after one batch. Correct code read 212.7 to 222.2 MB, 230.8 MB with
- * a heap snapshot taken in the first batch, and 231.6 MB with 12 MiB of private resident pages added before the trim;
- * the bound is 18 MB above the highest of those. The old base (edb9d6ef) read 210.1 MB in one run.
+ * A loose outer bound on the first trimmed reading, after one batch. Correct code read 212.7 to 222.2 MB on harness
+ * pods, 222.5 MB on GitHub's ubuntu-22.04 runner, 225.1 MB with the addon's pools at 8 workers, 230.8 MB with a heap
+ * snapshot taken in the first batch, and 231.6 MB with 12 MiB of private resident pages added before the trim; the
+ * bound is 18 MB above the highest of those. The old base (edb9d6ef) read 210.1 MB in one run.
  */
 const FIRST_TRIMMED_OUTER_LIMIT = 250_000_000;
 /**
- * How long after the eviction wait an evicted job row may stay uncollected (the probe's report names the time:
- * `evicted rows cleared after N ms`). Rows nothing held were collected in 99 to 484 ms (60 readings in 10 runs). A
- * reference planted on a row of the first batch, which let go 4.2 s after the eviction, kept it to 4,330 ms. The probe
- * reads liveness from FinalizationRegistry callbacks: a version that polled rows with `WeakRef.deref()` kept a row it
- * had found live once alive itself, past this bound in four of five runs.
+ * How long after the eviction wait an evicted job row, or an object it owns, may stay uncollected (the probe's report
+ * names the time: `evicted rows cleared after N ms`). Task rows nothing held were collected in 99 to 484 ms (60
+ * readings in 10 runs); with every row's taps and the rows backing foreground tool calls also registered (520 rows a
+ * batch), in 84 to 129 ms (18 readings in 3 runs, one on GitHub's ubuntu-22.04 runner). A reference planted on a row
+ * of the first batch, which let go 4.2 s after the eviction, kept it to 4,330 ms. The probe reads liveness from
+ * FinalizationRegistry callbacks: a version that polled rows with `WeakRef.deref()` kept a row it had found live once
+ * alive itself, past this bound in four of five runs.
  */
 const ROW_CLEAR_LIMIT_MS = 3_000;
 /** Where the probe can run: Linux's /proc, which it reads for `RssAnon`, the mappings and the trim thread. */
@@ -308,14 +323,20 @@ interface Reading {
 	rowsClearedMs: number | null;
 	liveJobRows: number;
 	liveRowIds: string[];
-	jobRowsSeen: number;
+	liveRowIdsAtSettle: string[];
+	rowsSeen: number;
+	foregroundRowsSeen: number;
+	rowsSettled: number;
+	rowsWithoutOwned: string[];
 	unparked: number;
 	rssAnon: number | null;
 	/** `RssAnon` after a full trim of the native heap, and the probe's witness that the trim ran. */
 	trimmed: {
 		rssAnon: number | null;
-		trimThreadWoke: boolean;
+		trim: { running: number; finished: number; trimmed: number; returned: number } | null;
 		trimCompleted: boolean;
+		trimInProgress: boolean;
+		trimThreadWoke: boolean;
 		wakeups: number;
 		quietMs: number;
 		waitedMs: number;
@@ -337,6 +358,8 @@ interface ProbeOutput {
 	startup: Reading;
 	phases: Record<string, Split | null>;
 	timelines: Array<{ batch: number; samples: string[]; early?: Record<string, unknown> }>;
+	/** The census's control, when the run planted one: what it kept, and for how long past the eviction. */
+	hold?: { kind: string; label: string; chars: number; heldForMs: number };
 }
 
 interface ProbeRun extends ProbeOutput {
@@ -355,16 +378,27 @@ function isReading(value: unknown): value is Reading {
 			"liveSubagentSessions",
 			"jobRows",
 			"liveJobRows",
-			"jobRowsSeen",
+			"rowsSeen",
+			"foregroundRowsSeen",
+			"rowsSettled",
 			"unparked",
 		].every(key => typeof fields[key] === "number") &&
+		Array.isArray(fields.rowsWithoutOwned) &&
+		Array.isArray(fields.liveRowIdsAtSettle) &&
 		typeof fields.trimmed === "object" &&
 		fields.trimmed !== null
 	);
 }
 
+/** How a probe run differs from the default: fewer batches, and the census's control. */
+interface ProbeOptions {
+	batches?: number;
+	/** Keep one first-batch task row (`row`) or its tools tap (`tap`) 4.2 s past the eviction. */
+	hold?: "row" | "tap";
+}
+
 /** Runs the probe against a new stub on 127.0.0.1, in a new temporary root. */
-async function runProbe(): Promise<ProbeRun> {
+async function runProbe(options: ProbeOptions = {}): Promise<ProbeRun> {
 	using tempDir = TempDir.createSync("@omp-base-memory-");
 	const root = tempDir.path();
 	const payloadPath = path.join(root, "payload.txt");
@@ -385,14 +419,15 @@ async function runProbe(): Promise<ProbeRun> {
 		},
 	});
 	try {
-		return { stub, ...(await probe(root, server.port!)) };
+		return { stub, ...(await probe(root, server.port!, options)) };
 	} finally {
 		await server.stop(true);
 	}
 }
 
 /** Runs the probe against the stub on `port`; returns its output. */
-async function probe(root: string, port: number): Promise<ProbeOutput> {
+async function probe(root: string, port: number, options: ProbeOptions): Promise<ProbeOutput> {
+	const batchCount = options.batches ?? BATCHES;
 	const home = path.join(root, "home");
 	const agentDir = path.join(root, "agent");
 	await fs.mkdir(agentDir, { recursive: true });
@@ -418,7 +453,7 @@ async function probe(root: string, port: number): Promise<ProbeOutput> {
 			"",
 		].join("\n"),
 	);
-	const batches = Array.from({ length: BATCHES }, () => BATCH_SIZE).join(",");
+	const batches = Array.from({ length: batchCount }, () => BATCH_SIZE).join(",");
 	const child = Bun.spawn([process.execPath, probePath, root, modelsPath, batches, String(IDLE_TTL_MS)], {
 		cwd: path.join(import.meta.dir, "../../../.."),
 		// As parked-subagent-heap.test.ts runs its probe: without the JIT, and with code blocks a function no longer
@@ -431,6 +466,7 @@ async function probe(root: string, port: number): Promise<ProbeOutput> {
 			PI_CODING_AGENT_DIR: agentDir,
 			BUN_JSC_useJIT: "0",
 			BUN_JSC_useEagerCodeBlockJettisonTiming: "1",
+			...(options.hold ? { OMP_BASE_MEMORY_HOLD: options.hold } : {}),
 		},
 		stdout: "pipe",
 		stderr: "pipe",
@@ -445,7 +481,7 @@ async function probe(root: string, port: number): Promise<ProbeOutput> {
 	const result = JSON.parse(output) as Partial<ProbeOutput>;
 	if (
 		!Array.isArray(result.readings) ||
-		result.readings.length !== BATCHES ||
+		result.readings.length !== batchCount ||
 		!result.readings.every(isReading) ||
 		!isReading(result.startup) ||
 		!Array.isArray(result.batchMs) ||
@@ -465,12 +501,15 @@ function readingLine(label: string, reading: Reading): string {
 	return (
 		`BASE-MEMORY ${label}: extra ${mb(reading.extraMemorySize)} MB, heap ${mb(reading.heapSize)} MB, ` +
 		`trimmed RssAnon ${mb(reading.trimmed.rssAnon)} MB (trim done ${reading.trimmed.trimCompleted}, ` +
+		`in progress ${reading.trimmed.trimInProgress}, counts ${JSON.stringify(reading.trimmed.trim)}, ` +
 		`wake-ups ${reading.trimmed.wakeups}, quiet ${reading.trimmed.quietMs} ms, waited ${reading.trimmed.waitedMs} ms), ` +
 		`RssAnon ${mb(reading.rssAnon)} MB, Map ${reading.Map}, AbortSignal ${reading.AbortSignal}, ` +
 		`Promise ${reading.Promise}, Function ${reading.Function}, objects ${reading.objectCount}, ` +
 		`unparked ${reading.unparked}, jobRows ${reading.jobRows}, evicted rows cleared after ` +
-		`${reading.rowsClearedMs ?? "never"} ms (live at the reading: ${reading.liveJobRows} of ${reading.jobRowsSeen} ` +
-		`seen ${reading.liveRowIds.join(" ")})`
+		`${reading.rowsClearedMs ?? "never"} ms (live at the reading: ${reading.liveJobRows}: ${reading.liveRowIds.slice(0, 20).join(" ")}; ` +
+		`live 2 s into the reading: ${reading.liveRowIdsAtSettle.slice(0, 20).join(" ")}), rows seen since the previous reading ` +
+		`${reading.rowsSeen} (${reading.foregroundRowsSeen} backing foreground calls), jobs settled ${reading.rowsSettled}, ` +
+		`rows with no owned object seen ${reading.rowsWithoutOwned.length} ${reading.rowsWithoutOwned.slice(0, 10).join(" ")}`
 	);
 }
 
@@ -547,10 +586,20 @@ describe("base memory of a shared-subagent session", () => {
 				run.readings.map(reading => reading.jobRows),
 				`UNKNOWN: a reading was taken with job rows still in the job manager\n${report}`,
 			).toEqual(run.readings.map(() => 0));
+			// What each reading's liveness check covers, counted for that reading alone: at least the batch's own task
+			// rows, every job that settled since the previous reading, and an object of every row it saw.
 			expect(
-				run.readings.map(reading => reading.jobRowsSeen > 0),
-				`UNKNOWN: the probe saw no job row to check the liveness of\n${report}`,
+				run.readings.map(reading => reading.rowsSeen >= BATCH_SIZE),
+				`UNKNOWN: a reading saw fewer new job rows than its batch's ${BATCH_SIZE} task rows\n${report}`,
 			).toEqual(run.readings.map(() => true));
+			expect(
+				run.readings.map(reading => reading.rowsSettled <= reading.rowsSeen),
+				`UNKNOWN: jobs settled whose rows the probe never saw\n${report}`,
+			).toEqual(run.readings.map(() => true));
+			expect(
+				run.readings.flatMap(reading => reading.rowsWithoutOwned),
+				`UNKNOWN: rows the probe saw no owned object of (their output taps are outside the census)\n${report}`,
+			).toEqual([]);
 			expect(
 				run.readings.map(reading => reading.rowsClearedMs !== null && reading.rowsClearedMs <= ROW_CLEAR_LIMIT_MS),
 				`an evicted job row was still uncollected ${ROW_CLEAR_LIMIT_MS} ms into the reading's forced collections\n${report}`,
@@ -588,4 +637,31 @@ describe("base memory of a shared-subagent session", () => {
 		},
 		TEST_TIMEOUT_MS,
 	);
+});
+
+/**
+ * The census's controls: one batch with a reference kept 4.2 s past the eviction to one task row, or to that row's
+ * tools tap with its output in it and nothing else of the row. Each must read as not cleared within
+ * {@link ROW_CLEAR_LIMIT_MS}, with the kept object named among what was live; a census that registered rows alone read
+ * the kept tap as cleared after 116 ms.
+ */
+describe("the base-memory probe's census of evicted rows", () => {
+	for (const hold of ["tap", "row"] as const) {
+		it.skipIf(!HAS_PROC)(
+			`reads ${hold === "tap" ? "a task row's tools tap" : "a task row"} kept past the eviction as not cleared`,
+			async () => {
+				const run = await runProbe({ batches: 1, hold });
+				const report = `${baseReport(run)}\nBASE-MEMORY hold: ${JSON.stringify(run.hold)}`;
+				const reading = run.readings[0]!;
+				expect(run.hold, `UNKNOWN: the probe planted no hold\n${report}`).toBeDefined();
+				expect(run.hold!.chars, `UNKNOWN: the kept row's tools tap held no output\n${report}`).toBeGreaterThan(0);
+				expect(run.hold!.heldForMs, `UNKNOWN: the hold ended inside the bound\n${report}`).toBeGreaterThan(
+					ROW_CLEAR_LIMIT_MS,
+				);
+				expect(reading.liveRowIdsAtSettle, report).toContain(run.hold!.label);
+				expect(reading.rowsClearedMs === null || reading.rowsClearedMs > ROW_CLEAR_LIMIT_MS, report).toBe(true);
+			},
+			TEST_TIMEOUT_MS,
+		);
+	}
 });

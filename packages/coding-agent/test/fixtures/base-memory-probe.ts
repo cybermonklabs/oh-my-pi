@@ -7,11 +7,11 @@
  *
  * After each batch, once every subagent so far is finished, no job runs and no delivery is queued, it waits for them
  * to park (at most {@link PARK_WAIT_MS} past the idle TTL) and for the settled job rows to be evicted. Then it reads
- * the JS heap after forced collections, recording when every job row it saw live had become unreachable (see
- * {@link settledHeap}), then `RssAnon` after a full trim of the native heap with a witness that the trim ran (see
- * test/fixtures/native-trim-witness.ts), and that memory split by holder (`phases.reading<N>`, see
- * {@link memorySplit}). The same is read once before the first batch (`startup`). Prints one JSON line with every
- * reading.
+ * the JS heap after forced collections, recording when every job row it saw live, and every object such a row owns,
+ * had become unreachable (see {@link observeRow} and {@link settledHeap}), then `RssAnon` after a full trim of the
+ * native heap with a witness that the trim ran (see test/fixtures/native-trim-witness.ts), and that memory split by
+ * holder (`phases.reading<N>`, see {@link memorySplit}). The same is read once before the first batch (`startup`).
+ * Prints one JSON line with every reading.
  *
  * What a failing row needs to name a holder: a 1 s timeline of each batch; an early heap snapshot analysis (see
  * {@link baseMemoryAnalysis}) at the first sample of a batch that has seen a job row of its own, has every row gone and
@@ -27,8 +27,10 @@ import { heapStats } from "bun:jsc";
 import { readdirSync, readFileSync } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import type { AsyncJob } from "@oh-my-pi/pi-coding-agent/async/job-manager";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import type { JobTextSource } from "@oh-my-pi/pi-coding-agent/job-widgets/types";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { type AgentRef, AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
@@ -90,16 +92,27 @@ interface HeapReading {
 	jobRows: number;
 	/**
 	 * Milliseconds from the end of the eviction wait to the first forced collection after which every job row seen
-	 * live (see {@link observeJobRows}) has been collected; null when one had not been at the reading. A row the job
-	 * manager has evicted and nothing else holds is collected in the first collections; a holder of the row keeps it
-	 * past them, even one that lets go seconds later.
+	 * live, and every object such a row owns (see {@link observeRow}), has been collected; null when one had not been
+	 * at the reading. A row the job manager has evicted and nothing else holds is collected in the first collections; a
+	 * holder of the row or of what it owns keeps it past them, even one that lets go seconds later.
 	 */
 	rowsClearedMs: number | null;
-	/** Job rows seen live that had not been collected at the reading, and their ids. */
+	/** Rows and owned objects seen live that had not been collected at the reading, and their labels. */
 	liveJobRows: number;
 	liveRowIds: string[];
-	/** Job rows seen live so far; 0 means the liveness check above saw nothing (UNKNOWN). */
-	jobRowsSeen: number;
+	/** The labels still uncollected at the first check {@link SETTLE_MS} into the reading: what a holder kept. */
+	liveRowIdsAtSettle: string[];
+	/** Job rows first seen since the previous reading; 0 means this reading's liveness check covers no row (UNKNOWN). */
+	rowsSeen: number;
+	/** Of those, rows the manager's listings hide (rows backing a foreground tool call), seen when registered. */
+	foregroundRowsSeen: number;
+	/**
+	 * Jobs that settled since the previous reading, counted by the manager's own settle listener: each had a row, so
+	 * more of them than {@link rowsSeen} means rows the census never saw (UNKNOWN).
+	 */
+	rowsSettled: number;
+	/** Rows first seen since the previous reading with no object of theirs seen: the census is blind there (UNKNOWN). */
+	rowsWithoutOwned: string[];
 	/** Subagents not parked at the reading. */
 	unparked: number;
 	/** Subagents by registry status at the reading. */
@@ -527,25 +540,103 @@ function observeLiveSessions(): void {
 	observeJobRows();
 }
 
-/** Each job row seen in the job manager and not yet collected: its id by token; each row is observed once. */
+/**
+ * Each job row seen in the job manager, and each object such a row owns, that has not been collected: its label by
+ * token. A row's label is its id, an owned object's `<row id>:<source id>`. Each identity is observed once.
+ *
+ * The owned objects are the row's text sources (its tool-output tap, a bash job's output and pipe taps, a task's
+ * re-exposed child sources): what a row holds the memory of. A census of rows alone is blind to a retained tap, which
+ * outlives its row and holds its whole output: a tools tap holding 262,144 characters kept 4.2 s past its row's
+ * eviction read as clear after 116 to 224 ms in two runs when only rows were registered.
+ */
 const uncollectedRows = new Map<number, string>();
 const rowCollected = new FinalizationRegistry<number>(token => uncollectedRows.delete(token));
-const seenRows = new WeakSet<object>();
-let jobRowsSeen = 0;
+const rowTokens = new WeakMap<object, number>();
+const seenOwned = new WeakSet<object>();
+/**
+ * The rows first seen since the previous reading, by token: their ids, whether the manager's listings hide them, and
+ * whether any object they own was seen. What the next reading's liveness check covers, and where it is blind.
+ */
+const rowsSinceReading = new Map<number, { id: string; hidden: boolean; owned: boolean }>();
+let settledSinceReading = 0;
 
 /**
- * Observes each job row not yet observed. Once evicted, a row must be collectable: a reading checks these during
- * its settle window's forced collections and records when they cleared (see {@link settledHeap}).
+ * Observes `row` once, and each object it owns that is not yet observed. Once evicted, a row and everything it owns
+ * must be collectable: a reading checks these during its settle window's forced collections and records when they
+ * cleared (see {@link settledHeap}).
+ *
+ * The owned objects are re-read on every pass, not only when the row is first seen: a task row is registered before
+ * its run exists, and the run's tool tap appears a moment later.
  */
-function observeJobRows(): void {
-	for (const row of jobs.getAllJobs()) {
-		if (seenRows.has(row)) continue;
-		seenRows.add(row);
-		const token = ++observedTokens;
+function observeRow(row: AsyncJob, hidden: boolean): void {
+	let token = rowTokens.get(row);
+	if (token === undefined) {
+		token = ++observedTokens;
+		rowTokens.set(row, token);
 		uncollectedRows.set(token, row.id);
 		rowCollected.register(row, token);
-		jobRowsSeen++;
+		rowsSinceReading.set(token, { id: row.id, hidden, owned: false });
 	}
+	let sources: readonly JobTextSource[] = [];
+	try {
+		sources = row.widgetInputs?.sources() ?? [];
+	} catch {
+		// A source list a settled job can no longer read leaves the row's own registration in place.
+	}
+	const entry = rowsSinceReading.get(token);
+	if (entry && sources.length > 0) entry.owned = true;
+	for (const source of sources) {
+		if (seenOwned.has(source)) continue;
+		seenOwned.add(source);
+		const owned = ++observedTokens;
+		uncollectedRows.set(owned, `${row.id}:${source.id}`);
+		rowCollected.register(source, owned);
+	}
+}
+
+/** Observes every row the manager lists, and what each owns. */
+function observeJobRows(): void {
+	for (const row of jobs.getAllJobs()) observeRow(row, false);
+}
+
+// The listings hide a row that backs a foreground tool call, and the manager discards it as soon as the call returns,
+// between two polls. Every bash call a subagent makes runs as one: 500 of a batch's 520 rows (20 subagents, 25 calls
+// each), none of which a census of the listings saw. So every row is observed as it is registered too. The wrapper
+// only observes: it passes every argument through and returns the manager's own id.
+const registerRow = jobs.register.bind(jobs);
+jobs.register = (...args: Parameters<typeof registerRow>): string => {
+	const id = registerRow(...args);
+	const row = jobs.getJob(id);
+	if (row) observeRow(row, row.foreground === true);
+	return id;
+};
+// Each settled job had a row: a count of them above the rows seen names rows the census never saw.
+jobs.onJobSettled(() => {
+	settledSinceReading++;
+});
+
+/** How long the census's control keeps its reference past the eviction: longer than the test's row-clear bound. */
+const HOLD_MS = 4_200;
+/**
+ * The census's control (`OMP_BASE_MEMORY_HOLD`, `row` or `tap`): in the first batch, a reference to one task row, or
+ * to that row's tools tap with its output in it, kept {@link HOLD_MS} past the row's eviction. Either must read as a
+ * row not cleared within the test's bound.
+ */
+const holdKind = process.env.OMP_BASE_MEMORY_HOLD;
+let holdTarget: object | undefined;
+let holdEvidence: { kind: string; label: string; chars: number; heldForMs: number } | undefined;
+function plantHold(): void {
+	for (const row of jobs.getAllJobs()) {
+		if (row.type !== "task") continue;
+		const tap = row.widgetInputs?.sources().find(source => source.id === "tools");
+		const chars = tap?.read(0).text.length ?? 0;
+		if (!tap || chars === 0) continue;
+		holdTarget = holdKind === "row" ? row : tap;
+		const label = holdKind === "row" ? row.id : `${row.id}:${tap.id}`;
+		holdEvidence = { kind: holdKind ?? "", label, chars, heldForMs: 0 };
+		return;
+	}
+	throw new Error("UNKNOWN: no task row with a tools tap holding output to keep");
 }
 
 /**
@@ -601,11 +692,16 @@ async function waitForJobEviction(): Promise<void> {
 
 /**
  * Polls with forced collections, each from fresh event-loop turns so FinalizationRegistry callbacks and late
- * disposal run between them, for at least {@link SETTLE_MS} and until every observed subagent session and every
- * observed job row has been collected (or {@link RELEASE_DEADLINE_MS} more passed), and keeps the smallest heap seen.
+ * disposal run between them, for at least {@link SETTLE_MS} and until every observed subagent session, every observed
+ * job row and every object such a row owns has been collected (or {@link RELEASE_DEADLINE_MS} more passed), and keeps
+ * the smallest heap seen.
  *
  * It records when the rows cleared, not only whether they had cleared by the end: a holder that lets go seconds
  * after the eviction is gone by the end of the window, and only the time says it was there.
+ *
+ * The counts of what it covers are of this reading alone: the rows first seen since the previous reading, and the
+ * jobs that settled since then. A running total cannot fall, so a later reading that covered nothing would read the
+ * same as one that covered a whole batch.
  */
 async function settledHeap(subagents: number): Promise<HeapReading> {
 	let heapSize = Number.POSITIVE_INFINITY;
@@ -613,6 +709,7 @@ async function settledHeap(subagents: number): Promise<HeapReading> {
 	const settleDeadline = start + SETTLE_MS;
 	const releaseDeadline = settleDeadline + RELEASE_DEADLINE_MS;
 	let rowsClearedMs: number | null = null;
+	let liveRowIdsAtSettle: string[] | null = null;
 	for (;;) {
 		for (let round = 0; round < 4; round++) {
 			await Bun.sleep(0);
@@ -623,6 +720,7 @@ async function settledHeap(subagents: number): Promise<HeapReading> {
 		await Bun.sleep(0);
 		const now = Date.now();
 		if (rowsClearedMs === null && uncollectedRows.size === 0) rowsClearedMs = now - start;
+		if (liveRowIdsAtSettle === null && now >= settleDeadline) liveRowIdsAtSettle = [...uncollectedRows.values()];
 		const released = uncollectedSessions.size === 0;
 		if (now >= settleDeadline && (now >= releaseDeadline || (released && rowsClearedMs !== null))) break;
 		await Bun.sleep(250);
@@ -651,11 +749,26 @@ async function settledHeap(subagents: number): Promise<HeapReading> {
 		rowsClearedMs,
 		liveJobRows: uncollectedRows.size,
 		liveRowIds: [...uncollectedRows.values()],
-		jobRowsSeen,
+		liveRowIdsAtSettle: liveRowIdsAtSettle ?? [...uncollectedRows.values()],
+		...coverage(),
 		unparked: unparked.length,
 		statuses,
 		unparkedSample: unparked.slice(0, 5).map(ref => `${ref.id}:${ref.status}`),
 	};
+}
+
+/** What the reading about to be returned covers, and a fresh start for the next one. */
+function coverage(): Pick<HeapReading, "rowsSeen" | "foregroundRowsSeen" | "rowsSettled" | "rowsWithoutOwned"> {
+	const rows = [...rowsSinceReading.values()];
+	const covered = {
+		rowsSeen: rows.length,
+		foregroundRowsSeen: rows.filter(row => row.hidden).length,
+		rowsSettled: settledSinceReading,
+		rowsWithoutOwned: rows.flatMap(row => (row.owned ? [] : [row.id])),
+	};
+	rowsSinceReading.clear();
+	settledSinceReading = 0;
+	return covered;
 }
 
 const startupReading = await settledHeap(0);
@@ -715,7 +828,16 @@ for (const [batch, size] of batches.entries()) {
 	await session.waitForIdle();
 	batchMs.push(Math.round(performance.now() - batchStart));
 	await waitForPark(idleTtlMs + PARK_WAIT_MS);
+	if (first && holdKind) plantHold();
 	await waitForJobEviction();
+	if (first && holdKind) {
+		const evicted = performance.now();
+		setTimeout(() => {
+			if (!holdTarget || !holdEvidence) throw new Error("UNKNOWN: the control lost its reference");
+			holdEvidence.heldForMs = Math.round(performance.now() - evicted);
+			holdTarget = undefined;
+		}, HOLD_MS).unref();
+	}
 	const reading = await settledHeap(started);
 	sampling = false;
 	await sampler;
@@ -741,4 +863,6 @@ await AgentLifecycleManager.global().dispose();
 await session.dispose();
 authStorage.close();
 
-process.stdout.write(`${JSON.stringify({ batches, idleTtlMs, readings, batchMs, startup, phases, timelines })}\n`);
+process.stdout.write(
+	`${JSON.stringify({ batches, idleTtlMs, readings, batchMs, startup, phases, timelines, hold: holdEvidence })}\n`,
+);
