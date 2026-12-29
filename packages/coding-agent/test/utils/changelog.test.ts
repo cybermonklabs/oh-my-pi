@@ -9,8 +9,10 @@
  * - The last-seen marker is a plain file in the agent dir.
  */
 
-import { describe, expect, test } from "bun:test";
+import { describe, expect, test, vi } from "bun:test";
+import { dlopen, FFIType } from "bun:ffi";
 import { Buffer } from "node:buffer";
+import type { PathLike } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -403,11 +405,58 @@ async function waitForChangelogMarker(
 	return await readLastChangelogVersion(agentDir);
 }
 
-/** A process of the PTY tree, pinned by its kernel start mark so a reused pid is not mistaken for it. */
-interface PtyProcess {
-	readonly pid: number;
-	/** `/proc/<pid>/stat` field 22, the 20th after the comm field: the start in clock ticks since boot. */
-	readonly start: string;
+/* This spawn's processes: naming them, pinning them, ending them. */
+
+const SIGTERM_NUMBER = 15;
+const SIGKILL_NUMBER = 9;
+
+/** `pidfd_open`, `pidfd_send_signal` and `close`, the three libc calls this teardown needs. */
+interface PidfdCalls {
+	/** A descriptor for `pid`, or a negative number when it cannot be pinned. */
+	open(pid: number): number;
+	/** Sends `signal` to the process the descriptor names, whatever its pid reads as by then. */
+	send(fd: number, signal: number): boolean;
+	close(fd: number): void;
+}
+
+let pidfdCalls: PidfdCalls | null | undefined;
+
+/**
+ * libc's pidfd calls, or `null` where they cannot be bound.
+ *
+ * The fork pins a process this way in Rust already — `crates/pi-shell/src/proctree.rs`
+ * signals "through its pidfd, which can never reach a recycled pid", and
+ * `.github/sami-checks/subagent-memory.sh` sweeps the same way — but the addon's
+ * JavaScript surface offers only `killTree`, which also signals descendants this
+ * test never started. Binding libc in a test is the fork's own idiom
+ * (`test/helpers/older-build-lock.ts`).
+ */
+function libcPidfd(): PidfdCalls | null {
+	if (pidfdCalls !== undefined) return pidfdCalls;
+	pidfdCalls = null;
+	if (process.platform !== "linux") return pidfdCalls;
+	for (const soname of ["libc.so.6", "libc.so"]) {
+		try {
+			const libc = dlopen(soname, {
+				pidfd_open: { args: [FFIType.i32, FFIType.u32], returns: FFIType.i32 },
+				pidfd_send_signal: {
+					args: [FFIType.i32, FFIType.i32, FFIType.ptr, FFIType.u32],
+					returns: FFIType.i32,
+				},
+				close: { args: [FFIType.i32], returns: FFIType.i32 },
+			});
+			pidfdCalls = {
+				open: pid => libc.symbols.pidfd_open(pid, 0),
+				// A null `siginfo_t *`, which has the kernel fill one in as for `kill`.
+				send: (fd, signal) => libc.symbols.pidfd_send_signal(fd, signal, 0, 0) === 0,
+				close: fd => {
+					libc.symbols.close(fd);
+				},
+			};
+			return pidfdCalls;
+		} catch {} // No such soname, or a libc without the calls: try the next.
+	}
+	return pidfdCalls;
 }
 
 /** `/proc/<pid>/stat` after the comm field, which may itself hold spaces and parentheses. */
@@ -421,87 +470,205 @@ async function statFields(pid: number): Promise<string[] | undefined> {
 	return stat.slice(stat.lastIndexOf(")") + 2).split(" ");
 }
 
-/**
- * Every live process whose environment carries `marker`.
- *
- * `script` runs the CLI in a session of its own, and that session is reparented
- * away from this test as soon as `script` exits, so a walk from the spawned pid
- * stops naming it. The marker names it wherever it lands.
- */
-async function processesWithMarker(marker: string): Promise<PtyProcess[]> {
-	const found: PtyProcess[] = [];
-	for (const entry of await fs.readdir("/proc")) {
-		if (!/^\d+$/.test(entry)) continue;
-		const pid = Number(entry);
-		let environ: Buffer;
-		try {
-			environ = await fs.readFile(`/proc/${pid}/environ`);
-		} catch {
-			continue; // Gone, or another user's: neither can be this spawn's.
-		}
-		if (!environ.toString("utf8").includes(marker)) continue;
-		const fields = await statFields(pid);
-		// A zombie holds no code and cannot write: its parent has yet to reap it.
-		if (!fields || fields[0] === "Z" || fields[0] === "X") continue;
-		found.push({ pid, start: String(fields[19]) });
-	}
-	return found.sort((left, right) => left.pid - right.pid);
+/** Whether `fields` reads as a process that still holds its program; a zombie holds none. */
+function liveFields(fields: string[] | undefined): fields is string[] {
+	return fields !== undefined && fields[0] !== "Z" && fields[0] !== "X";
 }
 
-/** The processes of `tree` that still run under the same start mark. */
-async function stillRunning(tree: readonly PtyProcess[]): Promise<PtyProcess[]> {
+/** The NUL-separated entries of `/proc/<pid>/environ`. */
+async function environEntries(pid: number): Promise<string[] | undefined> {
+	try {
+		return (await fs.readFile(`/proc/${pid}/environ`)).toString("utf8").split("\0");
+	} catch {
+		return undefined; // Gone, or another user's: neither can be this spawn's.
+	}
+}
+
+/**
+ * Whether this spawn's marker is an environment entry of `entries` in its own right.
+ *
+ * An entry, never a substring: a process that only names the marker inside
+ * another variable's value — a diagnostic line, a command it was told to run —
+ * is some other program, and a teardown that signals it signals a stranger.
+ */
+function carriesMarker(entries: readonly string[] | undefined, marker: string): boolean {
+	return entries?.includes(`${PTY_CHILD_MARKER_VAR}=${marker}`) === true;
+}
+
+/**
+ * Where this spawn's processes may be: `script` itself, whatever runs below it
+ * while that can be read, and the sessions those live in. `script` puts the
+ * shell and the CLI in a session of its own, and a session id does not change
+ * when the kernel reparents a process, so it still names them once `script`
+ * has exited and the parent chain no longer can.
+ */
+interface PtyScope {
+	readonly scriptPid: number;
+	/** This test's own session: never an ownership key, as the whole runner is in it. */
+	readonly selfSid: string;
+	readonly sessions: Set<string>;
+}
+
+async function readPtyScope(scriptPid: number): Promise<PtyScope> {
+	const fields = await statFields(process.pid);
+	return { scriptPid, selfSid: String(fields?.[3] ?? ""), sessions: new Set() };
+}
+
+/** Whether `ancestor` is on `pid`'s parent chain, as far as /proc can still be read. */
+async function isDescendantOf(pid: number, ancestor: number): Promise<boolean> {
+	let current = pid;
+	for (let step = 0; step < 64; step++) {
+		if (current === ancestor) return true;
+		if (!Number.isInteger(current) || current <= 1) return false;
+		const fields = await statFields(current);
+		if (!fields) return false;
+		current = Number(fields[1]);
+	}
+	return false;
+}
+
+/** Whether the process `fields` describes is inside {@link PtyScope}. */
+async function withinScope(pid: number, fields: readonly string[], scope: PtyScope): Promise<boolean> {
+	if (pid === scope.scriptPid) return true;
+	const sid = String(fields[3]);
+	if (scope.sessions.has(sid)) return true;
+	if (!(await isDescendantOf(Number(fields[1]), scope.scriptPid))) return false;
+	if (sid !== scope.selfSid) scope.sessions.add(sid);
+	return true;
+}
+
+/** A process of this spawn, held by an open pidfd for as long as this entry lives. */
+interface PtyProcess {
+	readonly pid: number;
+	/** `/proc/<pid>/stat` field 22, the 20th after the comm field: the start in clock ticks. */
+	readonly start: string;
+	/** The pidfd that pins it. While it is open the kernel hands this pid to nobody else. */
+	readonly fd: number;
+}
+
+interface PtyScan {
+	readonly owned: PtyProcess[];
+	/** Pids that read as this spawn's and could not be pinned. Nothing was sent to them. */
+	readonly reported: number[];
+}
+
+/**
+ * Pins `pid` and returns it when it is one of this spawn's processes.
+ *
+ * The descriptor comes first: an open pidfd holds the pid number, so no other
+ * process can take it between the reads that follow, and the signal later goes
+ * to that descriptor rather than to a number. The start mark is read on both
+ * sides of the environment, so a pid that already named another process before
+ * it was pinned is reported rather than signalled.
+ */
+async function pinOwned(
+	pid: number,
+	marker: string,
+	scope: PtyScope,
+	reported: number[],
+): Promise<PtyProcess | undefined> {
+	const calls = libcPidfd();
+	const fd = calls ? calls.open(pid) : -1;
+	if (fd < 0) {
+		// A process that has already gone is the ordinary case and no finding.
+		// One this teardown can still read but cannot pin is reported instead.
+		if (liveFields(await statFields(pid)) && carriesMarker(await environEntries(pid), marker)) {
+			reported.push(pid);
+		}
+		return undefined;
+	}
+	let owned: PtyProcess | undefined;
+	try {
+		const first = await statFields(pid);
+		if (!liveFields(first)) return undefined;
+		if (!carriesMarker(await environEntries(pid), marker)) return undefined;
+		const second = await statFields(pid);
+		if (!liveFields(second) || second[19] !== first[19]) {
+			reported.push(pid); // The pid stopped naming the process whose environment was read.
+			return undefined;
+		}
+		if (!(await withinScope(pid, first, scope))) return undefined;
+		owned = { pid, start: String(first[19]), fd };
+		return owned;
+	} finally {
+		if (!owned) calls?.close(fd);
+	}
+}
+
+/** Every process of this spawn, each pinned by a descriptor the caller closes. */
+async function scanOwned(marker: string, scope: PtyScope): Promise<PtyScan> {
+	const owned: PtyProcess[] = [];
+	const reported: number[] = [];
+	for (const entry of await fs.readdir("/proc")) {
+		if (!/^\d+$/.test(entry)) continue;
+		const pinned = await pinOwned(Number(entry), marker, scope, reported);
+		if (pinned) owned.push(pinned);
+	}
+	owned.sort((left, right) => left.pid - right.pid);
+	return { owned, reported };
+}
+
+/** The pinned processes that still run. A pinned pid can be no other process. */
+async function stillRunning(pinned: readonly PtyProcess[]): Promise<PtyProcess[]> {
 	const alive: PtyProcess[] = [];
-	for (const process_ of tree) {
-		const fields = await statFields(process_.pid);
-		if (!fields || fields[0] === "Z" || fields[0] === "X") continue;
-		if (String(fields[19]) !== process_.start) continue; // The pid came round again.
-		alive.push(process_);
+	for (const entry of pinned) {
+		const fields = await statFields(entry.pid);
+		if (liveFields(fields) && String(fields[19]) === entry.start) alive.push(entry);
 	}
 	return alive;
 }
 
-/**
- * What `tree` left running: the known processes first, which costs three reads
- * and so reports a teardown that returned before its signals landed, then a
- * walk for a marked process that forked after `tree` was taken.
- */
-async function ptyProcessesLeft(tree: readonly PtyProcess[], marker: string): Promise<PtyProcess[]> {
-	const alive = await stillRunning(tree);
-	if (alive.length > 0) return alive;
-	return await processesWithMarker(marker);
+/** Sends `signal` to `pinned` through its descriptor, never to its number. */
+function signalPinned(pinned: PtyProcess, signal: number): void {
+	libcPidfd()?.send(pinned.fd, signal);
+}
+
+function closePins(pinned: readonly PtyProcess[]): void {
+	const calls = libcPidfd();
+	for (const entry of pinned) calls?.close(entry.fd);
+}
+
+/** What a teardown left behind. */
+interface PtyTeardown {
+	/** Processes of this spawn still running when the teardown returned. */
+	readonly left: number[];
+	/** Pids that read as this spawn's and could not be pinned, so nothing was sent to them. */
+	readonly reported: number[];
 }
 
 /**
- * Ends every process this spawn started and returns the ones still running.
+ * Ends every process this spawn started and reports what is left.
  *
  * Polite first, then hard: the CLI answers SIGHUP and SIGTERM with its own
  * asynchronous shutdown, which has taken more than a minute on a loaded runner
  * (`postmortem.ts`), while `proc.kill()` alone waits for nothing under
- * `script`. Each pass re-reads the marker, so a process forked between the
+ * `script`. Each pass reads the marker again, so a process forked between the
  * passes is signalled too.
  */
-async function endPtyProcessTree(tree: readonly PtyProcess[], marker: string): Promise<PtyProcess[]> {
+async function endPtyProcessTree(marker: string, scope: PtyScope): Promise<PtyTeardown> {
+	const reported: number[] = [];
+	const note = (pids: readonly number[]): void => {
+		for (const pid of pids) if (!reported.includes(pid)) reported.push(pid);
+	};
+	let scan = await scanOwned(marker, scope);
+	note(scan.reported);
 	for (const [signal, graceMs] of [
-		["SIGTERM", PTY_CHILD_TERM_GRACE_MS],
-		["SIGKILL", PTY_CHILD_KILL_GRACE_MS],
+		[SIGTERM_NUMBER, PTY_CHILD_TERM_GRACE_MS],
+		[SIGKILL_NUMBER, PTY_CHILD_KILL_GRACE_MS],
 	] as const) {
-		let alive = await ptyProcessesLeft(tree, marker);
-		if (alive.length === 0) return [];
-		for (const process_ of alive) {
-			try {
-				process.kill(process_.pid, signal);
-			} catch {} // It exited between the walk and the signal.
-		}
-		// Integration teardown: the only event here is the kernel reaping a
-		// process in another session, which no fake clock produces.
+		if (scan.owned.length === 0) break;
+		for (const pinned of scan.owned) signalPinned(pinned, signal);
+		// Integration teardown: the event here is the kernel reaping a process in
+		// another session, which no fake clock produces.
 		const deadline = Date.now() + graceMs;
-		while (Date.now() < deadline) {
-			alive = await stillRunning(alive);
-			if (alive.length === 0) break;
-			await Bun.sleep(50);
-		}
+		while (Date.now() < deadline && (await stillRunning(scan.owned)).length > 0) await Bun.sleep(50);
+		closePins(scan.owned);
+		scan = await scanOwned(marker, scope);
+		note(scan.reported);
 	}
-	return await ptyProcessesLeft(tree, marker);
+	const left = scan.owned.map(pinned => pinned.pid);
+	closePins(scan.owned);
+	return { left, reported };
 }
 
 describe.skipIf(!hasPtyHarness)("interactive startup changelog PTY smoke", () => {
@@ -568,9 +735,11 @@ describe.skipIf(!hasPtyHarness)("interactive startup changelog PTY smoke", () =>
 					});
 					const outputs = Promise.all([new Response(proc.stdout).arrayBuffer(), new Response(proc.stderr).text()]);
 
+					// Where this spawn's processes may be, read while `script` still links them.
+					const scope = await readPtyScope(proc.pid);
 					let marker: string | undefined;
 					let exitedBeforeStop: boolean;
-					let left: PtyProcess[] = [];
+					let ended: PtyTeardown = { left: [], reported: [] };
 					try {
 						// Cold-start time tracks runner load, so wait for the marker the first-run
 						// path persists rather than racing it against a fixed window.
@@ -588,10 +757,9 @@ describe.skipIf(!hasPtyHarness)("interactive startup changelog PTY smoke", () =>
 					} finally {
 						// `script` is the only process this test can name by its pid, and it
 						// is not the one that outlives the test: it starts the shell, and the
-						// CLI under it, in a session of its own. Take the tree while it is
-						// still whole, then end all of it.
-						const tree = await processesWithMarker(childMarker);
-						left = await endPtyProcessTree(tree, childMarker);
+						// CLI under it, in a session of its own. End every process of this
+						// spawn, each through the descriptor that pins it.
+						ended = await endPtyProcessTree(childMarker, scope);
 					}
 					const [stdout, stderr] = await outputs;
 					await proc.exited;
@@ -599,8 +767,8 @@ describe.skipIf(!hasPtyHarness)("interactive startup changelog PTY smoke", () =>
 
 					// The row for the leak: the teardown above returns only once every
 					// process it started is gone, so a `bun src/cli.ts` of this spawn can
-					// never outlive the test.
-					expect(left.map(process_ => process_.pid)).toEqual([]);
+					// never outlive the test, and it signals nothing it could not pin.
+					expect(ended).toEqual({ left: [], reported: [] });
 					expect(exitedBeforeStop).toBe(false);
 					expect(Buffer.byteLength(output)).toBeLessThan(PTY_STARTUP_OUTPUT_CEILING);
 					expect(output).not.toContain("## [");
@@ -614,4 +782,137 @@ describe.skipIf(!hasPtyHarness)("interactive startup changelog PTY smoke", () =>
 		},
 		PTY_TEST_TIMEOUT_MS,
 	);
+});
+
+/** The rows' own instrument: live pids whose environment holds exactly `entry`. */
+async function pidsWithEnvEntry(entry: string): Promise<number[]> {
+	const found: number[] = [];
+	for (const name of await fs.readdir("/proc")) {
+		if (!/^\d+$/.test(name)) continue;
+		const pid = Number(name);
+		const entries = await environEntries(pid);
+		if (entries?.includes(entry) && liveFields(await statFields(pid))) found.push(pid);
+	}
+	return found.sort((left, right) => left - right);
+}
+
+/** `setsid` keeps the bystander below off the pty, so the hangup cannot end it instead. */
+const hasSetsid = hasPtyHarness && (await Bun.file("/usr/bin/setsid").exists());
+
+describe.skipIf(!hasSetsid)("changelog PTY teardown ownership", () => {
+	test("ends this spawn's processes and leaves every other process alone", async () => {
+		const childMarker = `changelog-pty-${process.pid}-${crypto.randomUUID()}`;
+		const decoyText = `omp changelog pty bystander ${childMarker}`;
+		// Inside this spawn, holding the marker only inside another variable's
+		// value: the first `sleep` is the bystander, the second replaces the
+		// shell and is this spawn's own child, with the marker entry itself.
+		const command =
+			`env -u ${PTY_CHILD_MARKER_VAR} DIAGNOSTIC_TEXT='${decoyText}'` +
+			" setsid sleep 300 </dev/null >/dev/null 2>&1 & exec sleep 300";
+		const proc = Bun.spawn(["script", "-q", "-c", command, "/dev/null"], {
+			stdout: "pipe",
+			stderr: "pipe",
+			env: { ...process.env, [PTY_CHILD_MARKER_VAR]: childMarker },
+		});
+		const outputs = Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text()]);
+		// Outside this spawn, holding the marker entry itself: this test's own
+		// child, in this test's session, which the teardown must never signal.
+		const stranger = Bun.spawn(["sleep", "300"], {
+			stdout: "ignore",
+			stderr: "ignore",
+			env: { ...process.env, [PTY_CHILD_MARKER_VAR]: childMarker },
+		});
+		try {
+			const scope = await readPtyScope(proc.pid);
+			let bystanders: number[] = [];
+			let owned: number[] = [];
+			// Integration setup: the event is a shell reaching its `exec`, which
+			// only /proc reports.
+			const deadline = Date.now() + 30_000;
+			for (;;) {
+				bystanders = await pidsWithEnvEntry(`DIAGNOSTIC_TEXT=${decoyText}`);
+				const scan = await scanOwned(childMarker, scope);
+				owned = scan.owned.map(pinned => pinned.pid);
+				closePins(scan.owned);
+				if (bystanders.length === 1 && owned.length >= 2) break;
+				if (Date.now() >= deadline) break;
+				await Bun.sleep(100);
+			}
+
+			// Must see them: `script` and the child that holds the marker entry.
+			expect(owned).toContain(proc.pid);
+			expect(owned.length).toBeGreaterThanOrEqual(2);
+			// Must see one bystander inside this spawn, and not as one of its own.
+			expect(bystanders.length).toBe(1);
+			expect(owned).not.toContain(bystanders[0]);
+			// Must not see the marked process outside this spawn.
+			expect(owned).not.toContain(stranger.pid);
+
+			expect(await endPtyProcessTree(childMarker, scope)).toEqual({ left: [], reported: [] });
+
+			// The bystander inside this spawn names the marker in another
+			// variable, so it is not this spawn's and still runs.
+			expect(await pidsWithEnvEntry(`DIAGNOSTIC_TEXT=${decoyText}`)).toEqual(bystanders);
+			// The marked process outside this spawn is this test's child and still
+			// runs: once the tree is gone it is the only one left with the entry.
+			expect(await pidsWithEnvEntry(`${PTY_CHILD_MARKER_VAR}=${childMarker}`)).toEqual([stranger.pid]);
+		} finally {
+			for (const pid of await pidsWithEnvEntry(`DIAGNOSTIC_TEXT=${decoyText}`)) {
+				try {
+					process.kill(pid, "SIGKILL");
+				} catch {}
+			}
+			stranger.kill("SIGKILL");
+			await stranger.exited;
+			proc.kill("SIGKILL");
+			await outputs;
+		}
+	}, 90_000);
+});
+
+describe.skipIf(process.platform !== "linux")("changelog PTY teardown pinning", () => {
+	test("reports a pid it cannot pin and sends no signal to a number", async () => {
+		const childMarker = `changelog-pty-${process.pid}-${crypto.randomUUID()}`;
+		// A pid number no process holds, so `pidfd_open` can pin nothing, while
+		// the reads below answer as if it were this spawn's `script` and change
+		// its identity as its environment is read: the window in which a pid read
+		// for its environment can belong to another process by the time it is
+		// signalled.
+		const present = new Set(await fs.readdir("/proc"));
+		let absent = 900_000;
+		while (present.has(String(absent))) absent += 1;
+		let environRead = false;
+		const stat = (start: number): string =>
+			`${absent} (pty-probe) S 1 ${absent} ${absent} 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 ${start}`;
+		const realReaddir = fs.readdir;
+		const realReadFile = fs.readFile;
+		const readdir = vi.spyOn(fs, "readdir").mockImplementation((async (target: PathLike, options?: unknown) => {
+			const entries = (await realReaddir(target as never, options as never)) as unknown[];
+			return target === "/proc" ? [...entries, String(absent)] : entries;
+		}) as typeof fs.readdir);
+		const readFile = vi.spyOn(fs, "readFile").mockImplementation((async (target: PathLike, options?: unknown) => {
+			if (target === `/proc/${absent}/environ`) {
+				environRead = true;
+				return Buffer.from(`${PTY_CHILD_MARKER_VAR}=${childMarker}\0`);
+			}
+			if (target === `/proc/${absent}/stat`) return stat(environRead ? 201 : 100);
+			return await realReadFile(target as never, options as never);
+		}) as typeof fs.readFile);
+		const kill = vi.spyOn(process, "kill").mockImplementation(() => true);
+		try {
+			const scope: PtyScope = { scriptPid: absent, selfSid: "", sessions: new Set() };
+			const ended = await endPtyProcessTree(childMarker, scope);
+
+			// Nothing can pin a pid no process holds, so it is reported, never signalled.
+			expect(ended).toEqual({ left: [], reported: [absent] });
+			expect(kill.mock.calls.filter(call => call[0] === absent)).toEqual([]);
+			// Control: the reads the teardown made are the ones this row injected.
+			expect(readFile).toHaveBeenCalledWith(`/proc/${absent}/environ`);
+			expect(environRead).toBe(true);
+		} finally {
+			kill.mockRestore();
+			readFile.mockRestore();
+			readdir.mockRestore();
+		}
+	}, 60_000);
 });
