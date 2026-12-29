@@ -865,15 +865,30 @@ impl TrackedStart {
 			let own: Vec<_> = sp.extra_fds.iter().map(|(fd, _)| *fd).collect();
 			let p = s.spawn_measured_tracked(sp, Some(dir.sink()))?;
 			// The spawner's child is the helper, or the program itself where that
-			// has a descriptor of the number of the helper's image.
-			let direct = proc::info(p.pid() as i32).unwrap().name == "sh";
+			// has a descriptor of the number of the helper's image. Within an exec
+			// the kernel lets the launcher of a vfork child go on before the child
+			// has the new program's name (`exec_mm_release` comes before
+			// `__set_task_comm`), so the name is read once it is no longer this
+			// process's. A child that ended keeps the name it ran under, and the
+			// test reaps it later.
+			let pid = p.pid() as i32;
+			let mine = proc::info(std::process::id() as i32).unwrap().name;
+			let mut name = mine.clone();
+			let deadline = Instant::now() + Duration::from_secs(5);
+			while name == mine && Instant::now() < deadline {
+				name = proc::info(pid).unwrap().name;
+				if name == mine {
+					thread::sleep(Duration::from_millis(5));
+				}
+			}
+			let direct = name == "sh";
 			let image = own.iter().any(|fd| {
 				std::fs::read_link(format!("/proc/self/fd/{fd}"))
 					.is_ok_and(|image| image.to_string_lossy().starts_with("/memfd:time"))
 			});
 			assert_eq!(
 				direct, image,
-				"fds {own:?}: started directly, and the image has such a number"
+				"fds {own:?}, the child runs {name}: started directly, and the image has such a number"
 			);
 			p
 		} else {
