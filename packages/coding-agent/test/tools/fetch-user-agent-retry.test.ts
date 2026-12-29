@@ -888,6 +888,24 @@ describe("read URL refused for one user agent", () => {
 		expect(agents).toEqual(["curl/8.0"]);
 	});
 
+	it("names no wall for a counted refusal whose header states one and whose body breaks off", async () => {
+		const { url, agents } = serveRaw(() => ({
+			head: "HTTP/1.1 403 Forbidden\r\nContent-Type: text/html\r\ncf-mitigated: challenge\r\nX-RateLimit-Remaining: 0",
+			body: "<html><head><title>Just a moment...</title></head></html>",
+			breaksOff: true,
+		}));
+
+		const result = await loadPage(url);
+
+		expect(result.status).toBe(403);
+		expect(result.error).toBe(await brokenBodyError());
+		// The wall a header names reaches the caller from the answer that was read whole, or from
+		// the rotation that saved it. A counted refusal whose body never arrives has neither, and
+		// is returned as itself.
+		expect(result.blockedBy).toBeUndefined();
+		expect(agents).toEqual(["curl/8.0"]);
+	});
+
 	it.each<{ exit: string; second: RawAnswer; method?: string }>([
 		{ exit: "a complete body", second: rawRateLimited("503 Service Unavailable") },
 		{ exit: "a body that breaks off", second: { ...rawRateLimited("503 Service Unavailable"), breaksOff: true } },
