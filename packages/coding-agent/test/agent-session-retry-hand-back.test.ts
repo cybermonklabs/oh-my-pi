@@ -5,8 +5,8 @@
  * These rows pin the bounds of that hand-back: a same-route 429 retry, the reasons that prohibit another send, the
  * end of the saga (after a recovered turn, and a new session or a session switch while a retry is in flight), an
  * account rotation on one route, a retry that a model resolver moves to another API under the same selector, two
- * retries it moves to another API and back, and a walk that switches away from a handed-back route, which empties
- * the saga's handed-back routes before it comes back to that route.
+ * retries it moves to another API and back, and a walk that switches or waits away from a handed-back route, which
+ * empties the saga's handed-back routes before it comes back to that route.
  */
 import { expect, it, vi } from "bun:test";
 import { Agent } from "@oh-my-pi/pi-agent-core";
@@ -60,10 +60,14 @@ const throttle = (ms: number): MockResponse => ({
 });
 const creditBalance: MockResponse = { stopReason: "error", errorMessage: "402 Insufficient credit balance" };
 
-function keepCold(route: string) {
-	const deadline = Date.now() + wait;
+function coolFor(route: string, ms: number) {
+	const deadline = Date.now() + ms;
 	rows.registry.suppressSelector(route, deadline, "cooling in this test");
 	return deadline;
+}
+
+function keepCold(route: string) {
+	return coolFor(route, wait);
 }
 
 function expectBudget(result: TerminalResult, tries: number) {
@@ -450,4 +454,41 @@ it("a walk that switches away and back revokes the original hand-back", async ()
 	expect(routesOf(requests)).toEqual([SOL_ROUTE, SOL_ROUTE, OPUS_ROUTE, SOL_ROUTE]);
 	expect(result.prompt.error?.code).toBe("model_cooldown");
 	expectCooldownStop(lastRouteStopOf(live), thirdRoute, deadline);
+});
+
+it("an await away from a handed-back route clears this saga's hand-back of the route it comes back to", async () => {
+	const third = routeOf(rows.model("anthropic", "claude-sonnet-4-5"));
+	let calls = 0;
+	let deadline = 0;
+	const { live, requests } = rows.session({
+		model: rows.sol,
+		chains: { [SOL_ROUTE]: [OPUS_ROUTE, third] },
+		maxRetries: 1,
+		settings: { "retry.maxDelayMs": cap },
+		answer: () => {
+			calls++;
+			// Call 1 finds both alternates cooling past the cap (set before the turn): walk 1 hands the requested
+			// route back.
+			if (calls === 1) return OVERLOADED;
+			rows.registry.clearSuppressedSelectors();
+			deadline = keepCold(third);
+			// Call 2 spends the attempt budget, and walk 2 finds the alternate cooling within the cap: it answers
+			// `await`, as a policy that waits for a cooling alternate keeps the count.
+			if (calls === 2) coolFor(OPUS_ROUTE, 300);
+			// Call 3 fails on the alternate, and walk 3 finds the requested route cooling within the cap: `await` again.
+			if (calls === 3) coolFor(SOL_ROUTE, 300);
+			// Call 4 fails on the requested route again: the alternate it left is held and cold, and the third route
+			// cools past the cap.
+			if (calls === 4) keepCold(OPUS_ROUTE);
+			return OVERLOADED;
+		},
+	});
+	keepCold(OPUS_ROUTE);
+	deadline = keepCold(third);
+	const result = await terminalTurn(live, "Hand the route back, wait away from it, come back to it, fail on it");
+	expect(routesOf(requests)).toEqual([SOL_ROUTE, SOL_ROUTE, OPUS_ROUTE, SOL_ROUTE]);
+	// Walk 2 left the requested route by `await`, which empties the set as any answer but `same` does, so walk 4
+	// finds no usable route left and the third route's cooldown ends the turn.
+	expect(result.prompt.error?.code).toBe("model_cooldown");
+	expectCooldownStop(lastRouteStopOf(live), third, deadline);
 });
