@@ -43,9 +43,6 @@
  *   passed over for its key alone (the requested model when it is one), whose own key resolution fails the request,
  *   so the retry rule decides as for any request without a key; with none, it sends nothing;
  * - `aborted`: the run's signal fired.
- * A candidate at its usage reserve serves only when no candidate after it can, and one the host defers (`defers`: a
- * route in its return hold after a rate limit) only when no other candidate can, a reserve one included. Both serve
- * before any wait, so deferring a candidate never makes a run wait or stop.
  * A candidate over the effort cap, the requested model included, neither serves nor counts for the wait. Routes
  * compare as strings, `@upstream` included.
  *
@@ -158,11 +155,6 @@ export interface RouteRequest<T extends RouteCandidate> {
 		candidate: T,
 		signal: AbortSignal | undefined,
 	): boolean | "reserve" | "spent" | Promise<boolean | "reserve" | "spent">;
-	/**
-	 * Why `candidate` serves only when no candidate after it can, else undefined. Unlike `admits` it reads nothing, so
-	 * {@link ModelRouter.chooseNow} asks it too.
-	 */
-	defers?(candidate: T): string | undefined;
 	/** `false` reads no key: the answer then only says which candidate is open. */
 	key?: false;
 	/**
@@ -411,8 +403,7 @@ export class ModelRouter {
 		};
 		// The candidates passed over for their key alone (`none` names them).
 		const keyless: T[] = [];
-		// Whether a key read that fails surfaces: only until the walk passes over a spent candidate, or defers one that may
-		// still serve.
+		// Whether a key read that fails surfaces: only until the walk passes over a spent candidate.
 		let throwOnKeyError = request.throwOnKeyError === true;
 		// The candidate's key, read under the run's signal: its answer, `undefined` to pass it over, or aborted.
 		const serve = async (candidate: T): Promise<RouteAnswer<T> | undefined> => {
@@ -440,10 +431,8 @@ export class ModelRouter {
 			}
 			return { kind: "model", candidate, apiKey, passedOver, capped: cappedSoFar() };
 		};
-		// Candidates at their usage reserve (`admits` answers "reserve") serve only when no candidate past them can, and
-		// those the host defers only when no other can at all.
+		// Candidates at their usage reserve serve only when no candidate past them can (`admits` answers "reserve").
 		const reserved: T[] = [];
-		const deferred: Array<{ candidate: T; before: string | undefined }> = [];
 		for (const candidate of request.candidates) {
 			if (signal?.aborted) return ABORTED;
 			let excluded: boolean;
@@ -470,14 +459,6 @@ export class ModelRouter {
 				if (admitted === "spent") throwOnKeyError = false;
 				continue;
 			}
-			const deferral = request.defers?.(candidate);
-			if (deferral !== undefined) {
-				// `before`: why the first candidate ahead of it did not serve, which its own deferral must not replace.
-				deferred.push({ candidate, before: passedOver });
-				passOver(deferral);
-				throwOnKeyError = false;
-				continue;
-			}
 			if (admitted === "reserve") {
 				passOver(`usage at the reserve for ${formatModelStringWithRouting(candidate.model)}`);
 				reserved.push(candidate);
@@ -490,34 +471,24 @@ export class ModelRouter {
 			const answer = await serve(candidate);
 			if (answer) return answer;
 		}
-		for (const { candidate, before } of deferred) {
-			const answer = await serve(candidate);
-			if (answer) return answer.kind === "model" ? { ...answer, passedOver: before } : answer;
-		}
 		const answer = this.#waitOrBlock(soonest, request.rateLimitWait, keyless);
 		return answer.kind === "none" && answer.keyless ? { ...answer, passedOver, capped: cappedSoFar() } : answer;
 	}
 
 	/**
 	 * {@link choose} without a key read or the host's own test, answered at once: the first eligible
-	 * candidate that is neither cooling nor deferred, else the first deferred one, else the wait or block for
-	 * the soonest cooldown. The session reads it when its requested model changes between runs, so it shows the
-	 * route its next run will most likely serve on; that run's hook makes the full choice.
+	 * candidate that is not cooling, else the wait or block for the soonest cooldown. The session reads
+	 * it when its requested model changes between runs, so it shows the route its next run will most
+	 * likely serve on; that run's hook makes the full choice.
 	 */
 	chooseNow<T extends RouteCandidate>(request: Omit<RouteRequest<T>, "admits" | "key" | "signal">): RouteAnswer<T> {
 		let soonest: CoolingRoute | undefined;
-		let deferred: T | undefined;
 		for (const candidate of request.candidates) {
 			if (!this.#eligible(request, candidate)) continue;
 			const found = this.cooldownOf(candidate);
-			if (!found) {
-				if (request.defers?.(candidate) === undefined) return { kind: "model", candidate, apiKey: undefined };
-				deferred ??= candidate;
-				continue;
-			}
+			if (!found) return { kind: "model", candidate, apiKey: undefined };
 			if (!soonest || found.untilMs < soonest.untilMs) soonest = found;
 		}
-		if (deferred) return { kind: "model", candidate: deferred, apiKey: undefined };
 		return this.#waitOrBlock(soonest, request.rateLimitWait);
 	}
 
