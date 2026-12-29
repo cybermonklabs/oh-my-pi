@@ -141,7 +141,15 @@ def gaps(lines, got, name):
             runs.append([k, k])
     if gone:
         (RES / ("lost-" + re.sub(r"\W+", "-", name) + ".txt")).write_text(got)
-    return {"lines": len(lines), "lines in no message": len(gone), "gaps": len(runs), "first gaps": runs[:8]}
+    # Whole, once and in order: what stands in the messages, without the chip's tags and without blank edges of lines.
+    own = [x.strip() for x in re.sub(r"</?ATT[^>]*>|</?attachment[^>]*>", "\n", got).split("\n") if x.strip()]
+    want = [x.strip() for x in lines if x.strip()]
+    at = next((k for k in range(len(own) - len(want) + 1) if own[k:k + len(want)] == want), None) if want else 0
+    whole = at is not None and sum(x in set(want) for x in own) == len(want)
+    if not whole and not gone:
+        (RES / ("order-" + re.sub(r"\W+", "-", name) + ".txt")).write_text(got)
+    return {"lines": len(lines), "lines in no message": len(gone), "gaps": len(runs), "first gaps": runs[:8], "whole, once, in order": whole,
+            "in front": own[:at][-2:] if whole else None, "behind": own[at + len(want):][:3] if whole else None}
 
 
 def settle(t, model, n, seconds, whole=None, question=None, close="Escape"):
@@ -165,11 +173,13 @@ def settle(t, model, n, seconds, whole=None, question=None, close="Escape"):
     if whole is None:
         return {"sent": alone, "one more Enter sends": more, "screen": screen, **extra}
     # A long paste may first open a menu that asks how to take it.
-    if not alone and not more:
+    for _ in range(3):
+        if "Insert as editable text" not in t.screen() and "Paste inline" not in t.screen() and more:
+            break
         t.keys("Enter")
         rest(t, model, 2.5, 90, 2)
         more = model.seen[m:]
-    got = "\n".join(model.all)
+    got = "\n".join(alone + more)
     lines = whole.splitlines()
     return {"sent": [x[:200] for x in alone[:3]], "messages sent by themselves": len(alone), "then sent with Enter": [x[:120] + " ... " + x[-80:] for x in more[:3]],
             "as pasted": any(x.strip() == whole.strip() for x in more), **gaps(lines, got, f"{VARIANT}-{t.dir.name}"), "screen": screen, **extra}
@@ -298,7 +308,7 @@ def direct(case, model, parts, wanted, whole=None, answers=True, offsets=(0.03, 
             row = {"offset": offset, "sent": [x[:200] for x in alone[:3]], "messages sent by themselves": len(alone), "one more Enter sends": [x[:120] + " ... " + x[-60:] if len(x) > 200 else x for x in more[:3]],
                    "rested": rested, "questions answered": asked[0], "alive": p.poll() is None}
             if whole:
-                row.update(gaps(whole.splitlines(), "\n".join(model.all).replace("\r", "\n"), f"{VARIANT}-{t.dir.name}"))
+                row.update(gaps(whole.splitlines(), "\n".join(alone + more).replace("\r", "\n"), f"{VARIANT}-{t.dir.name}"))
             tries.append(row)
         except Exception as e:
             tries.append({"offset": offset, "error": f"{type(e).__name__}: {e}"[:500]})
@@ -310,6 +320,38 @@ def direct(case, model, parts, wanted, whole=None, answers=True, offsets=(0.03, 
     good = [x for x in tries if "error" not in x]
     p4.row(f"plain pty, {'answers' if answers else 'answers nothing'}: {case}", tries=len(tries), read=len(good), sent_by_itself=sum(bool(x["sent"]) for x in good),
            not_as_wanted=[x["offset"] for x in good if not wanted(x)], each=tries)
+
+
+def blanks(model):
+    """Pastes with blank lines. `END` is typed behind the paste, so that blank lines at its end stand inside the message; what
+    stands in the editor is compared with the same paste 4 s after the launch, which the terminal marks."""
+    for name, text in (("at the start", "\nb-one\nb-two\n"), ("second line", "b-one\n\nb-two\n"), ("three in a row", "b-one\n\n\n\nb-two\n"), ("at the end", "b-one\nb-two\n\n\n"),
+                       ("two at the start, no end", "\n\nb-one\nb-two"), ("everywhere", "\n\nb-one\n\nb-two\n\n\nb-three\n\n")):
+        tries, right = [], None
+        for offset in (4.0, 0.03, 0.06, 0.09, 0.12, 0.15, 0.18, 0.21, 0.25, 0.3):
+            t = term(re.sub(r"\W+", "-", f"blank-{name}-{offset}"), model)
+            try:
+                n = len(model.seen)
+                after(launch(t), offset)
+                paste(text)(t)
+                rested = rest(t, model, 3, 60, 2)
+                alone, m = model.seen[n:], len(model.seen)
+                editor = [x.strip(" \u2502\u2503|\u2570\u2500\u256d\u256e\u256f") for x in t.screen().rstrip().splitlines()]
+                k = max((k for k, x in enumerate(editor) if "work" in x and "\u2b22" in x), default=None)
+                editor = editor[k + 1:] if k is not None else ["UNKNOWN: no status line"]
+                t.keys("END", literal=True)
+                t.keys("Enter")
+                rest(t, model, 1.5, 60, 2)
+                more = model.seen[m:]
+                right = editor if right is None else right
+                tries.append({"offset": offset, "sent": alone, "message": more, "message right": more == [(text + "END").strip()], "editor": editor, "editor as with a late paste": editor == right, "rested": rested})
+            except Exception as e:
+                tries.append({"offset": offset, "error": f"{type(e).__name__}: {e}"[:400]})
+            finally:
+                kill(t)
+        good = [x for x in tries if "error" not in x]
+        p4.row(f"blank lines: {name}", tries=len(tries), read=len(good), sent_by_itself=sum(bool(x["sent"]) for x in good), message_wrong=[x["offset"] for x in good if not x["message right"]],
+               editor_differs=[x["offset"] for x in good if not x["editor as with a late paste"]], each=tries)
 
 
 def with_draft(model):
@@ -437,6 +479,45 @@ def main():
     if group in ("all", "sizes"):
         for size in (500, 1000, 2000, 5000):
             starts(f"a paste of {size} lines", model, paste(huge[:size * 57]), wanted=nothing, whole=huge[:size * 57], seconds=12, offsets=(0.03, 0.1, 0.2, 0.3))
+    cut = lambda n: huge[:n * 57]
+    if group in ("all", "early"):
+        for size in (200, 500, 1000, 2000, 5000):
+            starts(f"early: {size} lines", model, paste(cut(size)), wanted=nothing, whole=cut(size), seconds=6, offsets=(0.03, 0.08, 0.13, 0.18, 0.23, 0.28, 0.33))
+    if group in ("all", "blanks"):
+        blanks(model)
+    if group in ("all", "switch"):
+        fine = [round(0.1 + 0.02 * k, 2) for k in range(20)]
+        starts("switch: 5 lines, every 20 ms", model, paste(cut(5)), wanted=nothing, whole=cut(5), offsets=fine)
+        starts("switch: 300 lines, every 20 ms", model, paste(cut(300)), wanted=nothing, whole=cut(300), offsets=fine)
+    if group in ("all", "behind"):
+        letters = lambda t: t.keys(" TYPED-BEHIND", literal=True)
+        for size in (3, 60, 300):
+            for gap in (0.0, 0.05, 0.3):
+                starts(f"behind: {size} lines, {gap} s later typed letters", model, then(paste(cut(size)), gap, letters), wanted=nothing, whole=cut(size), offsets=(0.03, 0.1, 0.2, 0.3, 0.6))
+    if group in ("all", "keys"):
+        for key in ("C-c", "Escape", "Left"):
+            for size in (3, 60, 300):
+                def act(t, key=key, size=size):
+                    paste(cut(size))(t)
+                    time.sleep(0.03)
+                    t.keys(key)
+                    time.sleep(8)
+                    # Usable again? A menu that is open is closed first.
+                    if "Insert as editable text" in t.screen() or "Paste inline" in t.screen():
+                        t.keys("Escape")
+                        time.sleep(1)
+                    t.keys("STILL-USABLE", literal=True)
+                    time.sleep(0.5)
+                starts(f"keys: {size} lines, then {key}", model, act, wanted=nothing, whole=cut(size), seconds=2, offsets=(0.03, 0.1, 0.2, 0.3))
+    if group in ("all", "noend"):
+        cr = lambda x: x.replace("\n", "\r").encode()
+        some = cut(5)
+        for answers in (True, False):
+            for wait in (0.1, 0.3, 0.6, 1.5):
+                direct(f"no end mark at all, {wait} s later NOW", model, [cr(some), wait, b"NOW"], nothing, whole=some, answers=answers, offsets=(0.03, 0.2))
+            for wait in (1.0, 3.0, 8.0):
+                direct(f"start mark without its end, {wait} s later NOW", model, [b"\x1b[200~" + cr(some), wait, b"NOW"], nothing, whole=some, answers=answers, offsets=(0.03, 0.2, 2.0))
+            direct("half of it unmarked, the other half marked", model, [cr(cut(3)), 0.02, b"\x1b[200~" + cr(cut(5)[3 * 57:]) + b"\x1b[201~"], nothing, whole=some, answers=answers, offsets=(0.03, 0.1, 0.2, 0.3))
     if group in ("all", "direct"):
         cr = lambda x: x.replace("\n", "\r").encode()
         for answers in (True, False):

@@ -93,7 +93,7 @@ def terminal(command, own=None):
                                "statusLine": {"preset": "custom", "leftSegments": ["model", "path", "context_pct", "context_total"], "rightSegments": []}})
         t = p4.Term(f"pick-{len(rows)}", {})
         overrides(t.home, gw, own)
-        line = lambda: next((x.strip() for x in reversed(t.screen().splitlines()) if "\u2b22" in x), "")
+        line = lambda: next((x.strip() for x in reversed(t.screen().splitlines()) if "work" in x and "\u25b6" in x), "")
         try:
             t.start()
             t.keys(" ".join([*OMP, "--no-lsp", "--no-extensions", "--no-title"]), literal=True)
@@ -173,6 +173,10 @@ def acp(home, name):
 
 
 (RES / "logs").mkdir(parents=True, exist_ok=True)
+ONLY = os.environ.get("LT_CASES") or ""
+if ONLY == "terminal":
+    _case = case
+    case = lambda name, fn: _case(name, fn) if name.startswith("terminal") else None
 case("RPC: no pick (control)", rpc_pick(LIST, []))
 case("RPC: other model picked, then the list", rpc_pick(LIST, [OTHER]))
 case("RPC: the same, own values in models.json", rpc_pick(LIST, [OTHER], own=OWN))
