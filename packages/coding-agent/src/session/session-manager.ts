@@ -2195,6 +2195,11 @@ interface SessionFileBody {
 	readonly bytes: number;
 	readonly oversizedLines: ReadonlySet<string>;
 	stamp: SessionBodyStamp;
+	/**
+	 * What the last whole pass over `lines` gave, for a body whose file this manager expects absent: the bytes a store
+	 * sent, until a read-back goes over the lines again (see {@link SessionManager.#unansweredFirstPublishes}).
+	 */
+	readonly sent: SessionBodyDigest | undefined;
 }
 
 /**
@@ -2204,6 +2209,12 @@ interface SessionFileBody {
 interface SessionBodyDigest {
 	readonly bytes: number;
 	readonly fingerprint: string;
+}
+
+/** What whole writes that expected no file at `file` sent, while it is unknown whether one of them landed. */
+interface UnansweredFirstPublishes {
+	readonly file: string;
+	readonly bodies: SessionBodyDigest[];
 }
 
 /**
@@ -2953,6 +2964,12 @@ export class SessionManager {
 	 * waits for that confirmation before taking its size.
 	 */
 	#unconfirmedPublishPath: string | undefined;
+	/**
+	 * This manager's first publishes of its session file whose answer it never got: one of them may have landed. The
+	 * next write that finds a file there goes on from it only where it holds exactly one of these bodies
+	 * ({@link #recoverOwnFirstPublish}).
+	 */
+	#unansweredFirstPublishes: UnansweredFirstPublishes | undefined;
 	/**
 	 * A write owed after {@link seal}, which refuses it: a deferred publish's
 	 * confirmation found the transcript had outgrown the body it confirmed, or
@@ -4294,7 +4311,8 @@ export class SessionManager {
 	 * last wrote it, which the caller can recover from; `undefined` reports the
 	 * conflict as before. A fresh file that already exists is never recovered,
 	 * so a colliding sibling cannot move again, except the handed one that a
-	 * copy found missing, which it appends to. Backends that defer sync
+	 * copy found missing, which it appends to, and one that may be this manager's
+	 * own first publish ({@link #ownFirstPublishes}). Backends that defer sync
 	 * publishes also report as before: there a conflict can be this manager
 	 * racing its own unconfirmed publish, not another writer. The one
 	 * exception is a write this manager queued (`queued`) on a store that
@@ -4307,7 +4325,7 @@ export class SessionManager {
 		const sessionFile = this.#sessionFile;
 		if (
 			!(error instanceof SessionWriteConflictError) ||
-			(error.expectedSize === null && !this.#keepsStored()) ||
+			(error.expectedSize === null && !this.#keepsStored() && !this.#ownFirstPublishes(error)) ||
 			!sessionFile ||
 			path.resolve(error.path) !== path.resolve(sessionFile) ||
 			!this.#persist ||
@@ -4319,6 +4337,65 @@ export class SessionManager {
 			return undefined;
 		}
 		return sessionFile;
+	}
+
+	/**
+	 * This manager's unanswered first publishes, when `error` is a write that met a file where they may have landed.
+	 * None for a copy that may replace nothing stored: its own recovery appends the entries its session's file lacks.
+	 */
+	#ownFirstPublishes(error: unknown): UnansweredFirstPublishes | undefined {
+		const own = this.#unansweredFirstPublishes;
+		if (
+			!own ||
+			this.#keepsStored() ||
+			own.file !== this.#sessionFile ||
+			this.#sessionFileRelocating ||
+			!(error instanceof SessionWriteConflictError) ||
+			error.expectedSize !== null ||
+			path.resolve(error.path) !== path.resolve(own.file)
+		) {
+			return undefined;
+		}
+		return own;
+	}
+
+	/** Keep what the failed write of `body` to `file` sent, where the store did not answer that it refused it. */
+	#noteUnansweredFirstPublish(file: string, body: SessionFileBody, error: unknown): void {
+		const { sent } = body;
+		if (!sent || file !== this.#sessionFile || isWriterFault(error)) return;
+		const own = this.#unansweredFirstPublishes;
+		if (own?.file === file) own.bodies.push(sent);
+		else this.#unansweredFirstPublishes = { file, bodies: [sent] };
+	}
+
+	/**
+	 * Settle whose file a write met where this manager expected none, after its own writes there got no answer (`own`).
+	 * Only the whole stored bytes tell: another writer can use the same session id, and even the same header, entry ids
+	 * and length. Where they are one of the bodies sent, that write landed: the retry states its size, and so replaces
+	 * it with the whole transcript. Any other file is left as it is, and `undefined` reports the conflict.
+	 *
+	 * A read that fails settles nothing and keeps the bodies for the next write. For a `queued` write it rejects, so the
+	 * session waits for the store as after any outage. A close reports the conflict instead: held for an outage, the
+	 * transcript would later replace whatever file its hold found ({@link #sendHeld}).
+	 */
+	async #recoverOwnFirstPublish(own: UnansweredFirstPublishes, queued: boolean): Promise<string | undefined> {
+		const { file, bodies } = own;
+		let stored: { size: number; fingerprint: string };
+		try {
+			await this.#storage.confirmWrites?.(file).catch(() => undefined);
+			await this.#storage.refresh?.({ paths: [file] });
+			stored = await retryRacedRead(() => readStoredTranscriptPass(file, this.#storage, false));
+		} catch (readError) {
+			if (queued) throw readError;
+			return undefined;
+		}
+		// Another write was confirmed during the read, or the session went on in another file: retry against that.
+		if (this.#unansweredFirstPublishes !== own || this.#sessionFile !== file) return this.#sessionFile;
+		this.#unansweredFirstPublishes = undefined;
+		if (!bodies.some(body => body.bytes === stored.size && body.fingerprint === stored.fingerprint)) return undefined;
+		this.#expectedDiskSize = stored.size;
+		this.#queuedConflictRecoveries = 0;
+		return file;
 	}
 
 	/**
@@ -4669,7 +4746,8 @@ export class SessionManager {
 	 * it loads ({@link #activeSwitch}).
 	 * Every move off here comes after the entries before the newest
 	 * compaction's cut of a session read from it on are read: the sibling is
-	 * published whole.
+	 * published whole. A file met where none was expected is only ever taken as
+	 * this manager's own first publish ({@link #recoverOwnFirstPublish}).
 	 */
 	async #recoverFromWriteConflict(error: unknown, recoveries: number, queued = false): Promise<string | undefined> {
 		if (
@@ -4681,6 +4759,8 @@ export class SessionManager {
 		) {
 			return this.#sessionFile;
 		}
+		const own = this.#ownFirstPublishes(error);
+		if (own) return this.#recoverOwnFirstPublish(own, queued);
 		const contested = this.#conflictedSessionFile(error, queued);
 		if (!contested) return undefined;
 		// Every path from here retries or moves off: the conflict is this recovery's, not a failure.
@@ -5249,6 +5329,7 @@ export class SessionManager {
 					return this.#publishAuthoritativeBody(retryPath, operationError, commitGuard, recoveries + 1);
 				}
 				if (error instanceof SessionLeaseFenceTimeoutError) throw error;
+				this.#noteUnansweredFirstPublish(target, body, error);
 				const recoveryErrors = [toError(error)];
 				try {
 					await this.#storage.drain(target);
@@ -5867,6 +5948,7 @@ export class SessionManager {
 		writeToken: WholeWriteToken,
 	): void {
 		this.#expectedDiskSize = bytes;
+		this.#unansweredFirstPublishes = undefined;
 		this.#oversizedLines = new Set(oversizedLines);
 		SessionManager.#storeAccepted(this.#storage, this);
 		this.#parentLeaseRefusedFile = undefined;
@@ -6028,12 +6110,14 @@ export class SessionManager {
 	 * append on a body the backend may still reject, inflating the CAS token
 	 * past anything durable. A rewrite racing it queues nothing (see
 	 * {@link #unconfirmedPublishPath}); `onConfirm` re-issues the transcript.
+	 *
+	 * `onSettle` gets the error of a publish the backend rejected.
 	 */
 	#confirmDeferredPublish(
 		sessionFile: string,
 		generation: number,
 		onConfirm: () => boolean | undefined,
-		onSettle?: (succeeded: boolean) => void,
+		onSettle?: (succeeded: boolean, error?: unknown) => void,
 	): void {
 		const confirmed = this.#storage.confirmWrites?.(sessionFile);
 		this.#unconfirmedPublishPath = confirmed ? sessionFile : undefined;
@@ -6057,7 +6141,7 @@ export class SessionManager {
 				}
 			})
 			.catch(err => {
-				onSettle?.(false);
+				onSettle?.(false, err);
 				if (generation === this.#deferredPublishGen) this.#unconfirmedPublishPath = undefined;
 				// A sealed main session must report a fenced refusal through close; subagents follow their parent.
 				if (err instanceof SessionLeaseLostError) {
@@ -6119,6 +6203,10 @@ export class SessionManager {
 		};
 		let bytes = 0;
 		let oversizedLines = new Set<string>();
+		// Hashed on each whole pass of the store's: an entry can be edited before the failure arrives, and a store whose
+		// spool failed sends what it read the second time.
+		const expectsNoFile = this.#expectedDiskSize === null && this.#recoversQueuedConflicts();
+		let sent: SessionBodyDigest | undefined;
 		const lines: Iterable<string> = {
 			*[Symbol.iterator]() {
 				bytes = 0;
@@ -6130,10 +6218,12 @@ export class SessionManager {
 				maskPass.same = 0;
 				maskPass.storedSame = 0;
 				let bytesSinceGc = 0;
+				const sending = expectsNoFile ? new Bun.CryptoHasher(SNAPSHOT_DIGEST_ALGORITHM) : undefined;
 				for (const line of [titleLine, headerLine]) {
 					const lineBytes = Buffer.byteLength(line, "utf8");
 					bytes += lineBytes;
 					bytesSinceGc += lineBytes;
+					sending?.update(line);
 					yield line;
 				}
 				// A restored transcript's archive lineage covers the entry bytes a pass yields: their proof is
@@ -6150,6 +6240,7 @@ export class SessionManager {
 					if (lineBytes > TRANSCRIPT_READ_CAP) oversizedLines.add(entry.id);
 					bytes += lineBytes;
 					bytesSinceGc += lineBytes;
+					sending?.update(line);
 					if (fingerprint) {
 						fingerprint.update(line);
 						contentBytes += lineBytes;
@@ -6161,6 +6252,10 @@ export class SessionManager {
 					}
 				}
 				if (fingerprint) manager.#recordArchiveRewrite(headerLine, contentBytes, fingerprint.digest("hex"));
+				if (sending) {
+					const sha256 = sending.digest("hex");
+					sent = { bytes, fingerprint: snapshotFingerprint(sha256, sha256) };
+				}
 			},
 		};
 		const stamp: SessionBodyStamp = {
@@ -6177,6 +6272,9 @@ export class SessionManager {
 			},
 			get oversizedLines() {
 				return oversizedLines;
+			},
+			get sent() {
+				return sent;
 			},
 			stamp,
 		};
@@ -6350,6 +6448,8 @@ export class SessionManager {
 					const generation = ++this.#deferredPublishGen;
 					const { bytes, oversizedLines, stamp } = body;
 					const deferredToken = writeToken;
+					const deferredPath = targetPath;
+					const deferredBody = body;
 					this.#confirmDeferredPublish(
 						targetPath,
 						generation,
@@ -6372,7 +6472,10 @@ export class SessionManager {
 							}
 							return true;
 						},
-						succeeded => this.#settleWholeWrite(deferredToken, succeeded),
+						(succeeded, error) => {
+							if (error !== undefined) this.#noteUnansweredFirstPublish(deferredPath, deferredBody, error);
+							this.#settleWholeWrite(deferredToken, succeeded);
+						},
 					);
 					deferred = true;
 					return;
@@ -6606,6 +6709,8 @@ export class SessionManager {
 						// A store that recovers queued conflicts reads the stored size again in its recovery,
 						// which publishes this transcript: a size the store refused published nothing to read back.
 						if (!queuedRecovery && this.#recoverQueuedConflict(error, sessionFile)) return "handedOver";
+						// Before the read-back, which goes over the lines again: they may no longer give what was sent.
+						this.#noteUnansweredFirstPublish(sessionFile, body, error);
 						let landed = false;
 						try {
 							landed = await this.#bodyMatchesStorage(sessionFile, body);
@@ -7092,6 +7197,7 @@ export class SessionManager {
 		this.#clearDiskError();
 		this.#parentLeaseRefusedFile = undefined;
 		this.#expectedDiskSize = null;
+		this.#unansweredFirstPublishes = undefined;
 		this.#oversizedLines = new Set();
 		this.#archiveLineage = undefined;
 		this.#reconcileSessionDirForFallback();

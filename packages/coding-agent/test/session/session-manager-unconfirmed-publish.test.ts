@@ -3,25 +3,42 @@
  * unconfirmed when its next write arrives: the store queues a publish and
  * confirms it later, so the next entry, flush or rewrite meets this
  * session's own queued body. Each caller below must keep every entry
- * without reporting a persistence failure.
+ * without reporting a persistence failure. A first publish that landed
+ * without its answer is met the same way, by the next write that expects no
+ * file: the session goes on from it only where the store holds exactly the
+ * bytes it sent. Those cases run on SQLite always, and on PostgreSQL and
+ * MySQL when `OMP_TEST_SQL_POSTGRES_URL` / `OMP_TEST_SQL_MYSQL_URL` name one.
  */
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { SessionManager, type SessionPersistenceNotice } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { readTerminalBreadcrumbEntry } from "@oh-my-pi/pi-coding-agent/session/session-paths";
 import {
 	defaultSessionStorage,
 	FileSessionStorage,
 	type SessionStorage,
+	SessionWriteConflictError,
 	setDefaultSessionStorage,
 } from "@oh-my-pi/pi-coding-agent/session/session-storage";
-import { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
+import {
+	SqlSessionStorage,
+	type SqlSessionStorageAdapter,
+} from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { SQL } from "bun";
 import { restoreEnvValue, useAgentDir } from "../helpers/settings-test-state";
 import { readStoredSession } from "../helpers/sql-session-storage";
+import {
+	appendAsOlderBuild,
+	LEASE_BACKENDS,
+	type LeaseDb,
+	openLeaseDb,
+	STILL,
+	transcript as storedTranscript,
+} from "./sql-session-lease-fixture";
+import { TestClient } from "./sql-transaction-recorder";
 
 let cleanup: AsyncDisposableStack;
 let testDir: TempDir;
@@ -431,3 +448,417 @@ describe("ensureOnDisk() during a new session's first write", () => {
 		});
 	});
 });
+
+interface StoredMessage {
+	content: string | { text: string }[];
+	/** What a shell command wrote. */
+	output?: string;
+}
+
+/** What the stored messages say, in file order: their text, or a shell command's output. */
+function messageTexts(records: unknown[]): string[] {
+	return (records as { message?: StoredMessage }[]).flatMap(({ message }) => {
+		if (message === undefined) return [];
+		if (message.output !== undefined) return [message.output];
+		return typeof message.content === "string" ? [message.content] : message.content.map(block => block.text);
+	});
+}
+
+/** A SQL store that claims its sessions, on a server that can commit a write and lose its answer, or answer nothing. */
+interface LossyStore {
+	readonly db: LeaseDb;
+	readonly storage: SqlSessionStorage;
+	readonly sessionDir: string;
+	/** Whether the server answers nothing. */
+	away: boolean;
+	/** The commits that landed without their answer. */
+	lost: number;
+	/**
+	 * Lose the answer to the next commit that writes a session's row, and with `goesAway` the server from then on.
+	 * `asItLands` runs between that commit and its failure.
+	 */
+	loseNextAnswer(options: { goesAway: boolean; asItLands?: () => void }): void;
+}
+
+async function openLossyStore(adapter: SqlSessionStorageAdapter, url: string): Promise<LossyStore> {
+	const db = cleanup.use(await openLeaseDb(adapter, url));
+	const driver = adapter === "mysql" ? "MYSQL" : "POSTGRES";
+	const connectionError = (message: string, code: "CLOSED" | "REFUSED"): Error =>
+		Object.assign(new Error(message), { code: `ERR_${driver}_CONNECTION_${code}` });
+	const writesRow = new RegExp(`\\b(?:INSERT(?: IGNORE)? INTO|UPDATE) \\S*${db.table}\\b`);
+	const client = new TestClient();
+	const store: LossyStore = {
+		db,
+		storage: await db.open({ lease: STILL, wrap: inner => client.wrap(inner) }),
+		sessionDir: path.join(db.dir.path(), "sessions"),
+		away: false,
+		lost: 0,
+		loseNextAnswer({ goesAway, asItLands }) {
+			client.afterCommit = async record => {
+				if (!record.statements.some(statement => writesRow.test(statement))) return;
+				client.afterCommit = undefined;
+				store.lost++;
+				store.away = goesAway;
+				asItLands?.();
+				throw connectionError("Connection closed", "CLOSED");
+			};
+		},
+	};
+	client.beforeReach = () => {
+		if (store.away) throw connectionError("Failed to connect", "REFUSED");
+	};
+	// The fixture's disposal releases the store's claims on the server.
+	cleanup.defer(() => {
+		store.away = false;
+	});
+	return store;
+}
+
+function closedAfterTest(manager: SessionManager): SessionManager {
+	cleanup.defer(() => manager.close().catch(() => undefined));
+	return manager;
+}
+
+/** Edit the first turn in place, to a line as long: the store refuses a second read shorter than the first. */
+function editFirstTurn(manager: SessionManager): void {
+	const [turn] = manager.getEntries();
+	if (!turn) throw new Error("expected the first turn");
+	manager.updateEntryBody(turn.id, entry => {
+		if (entry.type !== "message" || entry.message.role !== "user") return;
+		entry.message.content = [{ type: "text", text: "an edited turn" }];
+	});
+}
+
+/** Fail the next save's spool once it was given every line, and edit the turn then: the store reads the lines again. */
+function editAsSpoolFails(manager: SessionManager): void {
+	const { write } = fs;
+	let failed = false;
+	vi.spyOn(fs, "write").mockImplementation(((fd: number, buffer: Uint8Array, ...rest: unknown[]): void => {
+		if (failed || !Buffer.from(buffer).includes("the first turn")) {
+			Reflect.apply(write, fs, [fd, buffer, ...rest]);
+			return;
+		}
+		failed = true;
+		editFirstTurn(manager);
+		const callback = rest.pop() as (err: NodeJS.ErrnoException | null, written: number) => void;
+		const full = Object.assign(new Error("ENOSPC: no space left on device, write"), { code: "ENOSPC" });
+		setImmediate(() => callback(full, 0));
+	}) as typeof fs.write);
+}
+
+/** A new session saved before its first reply: the save landed, its answer was lost, and the server is away. */
+async function saveWithoutAnswer(
+	store: LossyStore,
+	{ beforeSave, asItLands }: { [when in "beforeSave" | "asItLands"]?: (manager: SessionManager) => void } = {},
+): Promise<SessionManager> {
+	const manager = closedAfterTest(SessionManager.create("/project", store.sessionDir, store.storage));
+	manager.appendMessage(userMessage("the first turn"));
+	beforeSave?.(manager);
+	store.loseNextAnswer({ goesAway: true, asItLands: () => asItLands?.(manager) });
+	expect(await rejectionOf(manager.ensureOnDisk())).toMatchObject({ message: "Connection closed" });
+	return manager;
+}
+
+/** A new session whose first reply was its first write: it landed, and only its answer was lost. */
+async function replyWithoutAnswer(
+	store: LossyStore,
+	asItLands?: (manager: SessionManager) => void,
+): Promise<SessionManager> {
+	const manager = closedAfterTest(SessionManager.create("/project", store.sessionDir, store.storage));
+	manager.appendMessage(userMessage("the first turn"));
+	store.loseNextAnswer({ goesAway: false, asItLands: () => asItLands?.(manager) });
+	manager.appendMessage(assistantMessage("the first reply"));
+	expect(await rejectionOf(manager.flush())).toMatchObject({ message: "Connection closed" });
+	return manager;
+}
+
+/** A subagent's transcript whose header landed without its answer as it opened, and whose first turn was refused. */
+async function openSubagentWithoutAnswer(store: LossyStore): Promise<SessionManager> {
+	const parent = closedAfterTest(SessionManager.create("/project", store.sessionDir, store.storage));
+	parent.appendMessage(assistantMessage("starting a subagent"));
+	await parent.flush();
+	const parentSession = parent.getSessionFile();
+	if (!parentSession) throw new Error("expected a session file");
+	store.loseNextAnswer({ goesAway: true });
+	const file = path.join(parentSession.slice(0, -".jsonl".length), "Worker.jsonl");
+	const worker = closedAfterTest(
+		await SessionManager.open(file, undefined, store.storage, {
+			initialCwd: "/project",
+			parentSession,
+			suppressBreadcrumb: true,
+		}),
+	);
+	worker.appendMessage(userMessage("the first turn"));
+	expect(await rejectionOf(worker.flush())).toMatchObject({ message: "Failed to connect" });
+	return worker;
+}
+
+/** The first writes of a session that can land without their answer, and the turns the session holds after each. */
+const FIRST_WRITES: { write: string; start: (store: LossyStore) => Promise<SessionManager>; turns: string[] }[] = [
+	{ write: "a save before the first reply", start: store => saveWithoutAnswer(store), turns: ["the first turn"] },
+	{
+		write: "a save, with its turn edited before the failure arrived",
+		start: store => saveWithoutAnswer(store, { asItLands: editFirstTurn }),
+		turns: ["an edited turn"],
+	},
+	{
+		write: "a save whose spool failed, with its turn edited before the store read it again",
+		start: store => saveWithoutAnswer(store, { beforeSave: editAsSpoolFails }),
+		turns: ["an edited turn"],
+	},
+	{
+		write: "the first reply",
+		start: store => replyWithoutAnswer(store),
+		turns: ["the first turn", "the first reply"],
+	},
+	{
+		write: "the first reply, with its turn edited before the failure arrived",
+		start: store => replyWithoutAnswer(store, editFirstTurn),
+		turns: ["an edited turn", "the first reply"],
+	},
+	{
+		write: "a subagent's header, with a later write refused too",
+		start: openSubagentWithoutAnswer,
+		turns: ["the first turn"],
+	},
+];
+
+/** What a session can still do for its entries without recording another. */
+const ENDINGS: { ending: string; end: (manager: SessionManager) => Promise<void> }[] = [
+	{ ending: "is saved again", end: manager => manager.ensureOnDisk() },
+	{ ending: "closes", end: manager => manager.close() },
+	{
+		ending: "is sealed and closes",
+		end: manager => {
+			manager.seal();
+			return manager.close();
+		},
+	},
+];
+
+/** What another writer can put at the file of a session whose own transcript there is `own`. */
+const OCCUPANTS: { occupant: string; content: (own: string, id: string) => string }[] = [
+	{
+		occupant: "another session",
+		content: () => storedTranscript("01a1f200-0000-7000-8000-0000000000ff", "their turn"),
+	},
+	{
+		occupant: "another writer's transcript of the same session id",
+		content: (_own, id) => storedTranscript(id, "their turn"),
+	},
+	{
+		occupant: "a transcript with the same header, entry ids and length but another text",
+		content: own => own.replace("the first turn", "another's turn"),
+	},
+];
+
+for (const { adapter, url } of LEASE_BACKENDS) {
+	describe.skipIf(!url)(`a new session's first write that lands without its answer (${adapter})`, () => {
+		// If this regresses, every write after the lost answer is refused because a file is there, and the session
+		// stores nothing more while it lives; or it goes on in a second file, or stores its first entries twice.
+		for (const { write, start, turns } of FIRST_WRITES) {
+			it(`leaves the session its id and file, with each entry stored once: ${write}`, async () => {
+				const store = await openLossyStore(adapter, url ?? "");
+				const manager = await start(store);
+				const id = manager.getSessionId();
+				const file = manager.getSessionFile() ?? "";
+				const notices: SessionPersistenceNotice[] = [];
+				manager.onPersistenceNotice(notice => notices.push(notice));
+				const paths = await store.db.paths();
+				expect({ lost: store.lost, landed: paths.includes(file) }).toEqual({ lost: 1, landed: true });
+
+				store.away = false;
+				const outcomes: unknown[] = [];
+				for (const text of ["the next turn", "the turn after it"]) {
+					manager.appendMessage(userMessage(text));
+					outcomes.push(await rejectionOf(manager.flush()));
+				}
+
+				const stored = storedRecords((await store.db.row(file))?.content ?? null);
+				expect({
+					outcomes,
+					notices,
+					id: manager.getSessionId(),
+					file: manager.getSessionFile(),
+					paths: await store.db.paths(),
+					turns: messageTexts(stored),
+				}).toEqual({
+					outcomes: [undefined, undefined],
+					notices: [],
+					id,
+					file,
+					paths,
+					turns: [...turns, "the next turn", "the turn after it"],
+				});
+				expect(stored).toEqual(transcript(manager));
+			}, 30_000);
+		}
+
+		// If this regresses, a session with no entry to store once the server is back loses what it recorded meanwhile.
+		for (const { ending, end } of ENDINGS) {
+			it(`stores what the session recorded while the server was away once it ${ending}`, async () => {
+				const store = await openLossyStore(adapter, url ?? "");
+				const manager = await saveWithoutAnswer(store);
+				const file = manager.getSessionFile() ?? "";
+				manager.appendMessage(userMessage("a turn while the server was away"));
+				expect(await rejectionOf(manager.flush())).toMatchObject({ message: "Failed to connect" });
+				const expected = transcript(manager);
+
+				store.away = false;
+				expect(await rejectionOf(end(manager))).toBeUndefined();
+
+				const stored = storedRecords((await store.db.row(file))?.content ?? null);
+				expect(messageTexts(stored)).toEqual(["the first turn", "a turn while the server was away"]);
+				expect(stored).toEqual(expected);
+			}, 30_000);
+		}
+
+		// If this regresses, an outage during the read-back counts as another writer's file: the session stores nothing
+		// more, moves to a second file, or has no recoveries left for the first real conflict after it.
+		it("keeps the session its id and entries through outages during the read-back, and through a later conflict", async () => {
+			const store = await openLossyStore(adapter, url ?? "");
+			const manager = await saveWithoutAnswer(store);
+			const id = manager.getSessionId();
+			const file = manager.getSessionFile() ?? "";
+			const notices: SessionPersistenceNotice[] = [];
+			manager.onPersistenceNotice(notice => notices.push(notice));
+			const refresh = store.storage.refresh.bind(store.storage);
+			const outages = ["outage 1", "outage 2", "outage 3", "outage 4"];
+			for (const text of outages) {
+				vi.spyOn(store.storage, "refresh").mockImplementationOnce(async scope => {
+					store.away = true;
+					await refresh(scope);
+				});
+				store.away = false;
+				manager.appendMessage(userMessage(text));
+				expect(await rejectionOf(manager.flush())).toMatchObject({ message: "Failed to connect" });
+			}
+
+			store.away = false;
+			manager.appendMessage(userMessage("after the outages"));
+			expect(await rejectionOf(manager.flush())).toBeUndefined();
+			await appendAsOlderBuild(store.db, file, "older1", "an older build's turn");
+			manager.appendMessage(userMessage("after the older build"));
+			expect(await rejectionOf(manager.flush())).toBeUndefined();
+
+			const stored = storedRecords((await store.db.row(file))?.content ?? null);
+			expect({
+				notices,
+				id: manager.getSessionId(),
+				paths: await store.db.paths(),
+				turns: messageTexts(stored),
+			}).toEqual({
+				notices: [],
+				id,
+				paths: [file],
+				turns: [
+					"the first turn",
+					...outages,
+					"after the outages",
+					"an older build's turn",
+					"after the older build",
+				],
+			});
+		}, 30_000);
+
+		// If this regresses, a session left while its commands ran loses their output: the copy that saves it is refused
+		// at its session's own file, and again as it closes.
+		it("stores each output of commands that outlive their session once, beside what another writer added", async () => {
+			const store = await openLossyStore(adapter, url ?? "");
+			const host = await replyWithoutAnswer(store);
+			const id = host.getSessionId();
+			const file = host.getSessionFile() ?? "";
+			const copy = closedAfterTest(host.cloneCurrentSession());
+			const notices: SessionPersistenceNotice[] = [];
+			copy.onPersistenceNotice(notice => notices.push(notice));
+			const command = {
+				role: "bashExecution" as const,
+				command: "make",
+				exitCode: 0,
+				cancelled: false,
+				truncated: false,
+				timestamp: 1,
+			};
+
+			store.away = true;
+			copy.appendMessage({ ...command, output: "the first output" });
+			expect(await rejectionOf(copy.flush())).toMatchObject({ message: "Failed to connect" });
+			await appendAsOlderBuild(store.db, file, "older1", "another writer's turn");
+			store.away = false;
+			copy.appendMessage({ ...command, output: "the second output" });
+			const outcomes = [await rejectionOf(copy.flush()), await rejectionOf(copy.close())];
+
+			const stored = storedRecords((await store.db.row(file))?.content ?? null);
+			expect({
+				outcomes,
+				notices,
+				id: copy.getSessionId(),
+				file: copy.getSessionFile(),
+				paths: await store.db.paths(),
+				header: stored[0],
+				turns: messageTexts(stored),
+			}).toEqual({
+				outcomes: [undefined, undefined],
+				notices: [],
+				id,
+				file,
+				paths: [file],
+				header: transcript(host)[0],
+				turns: [
+					"the first turn",
+					"the first reply",
+					"another writer's turn",
+					"the first output",
+					"the second output",
+				],
+			});
+		}, 30_000);
+
+		// If this regresses, a session whose first write got no answer writes over the file another writer put there.
+		for (const { occupant, content } of OCCUPANTS) {
+			it(`is refused, and stays refused, where the file is ${occupant}`, async () => {
+				const store = await openLossyStore(adapter, url ?? "");
+				const manager = await saveWithoutAnswer(store);
+				const id = manager.getSessionId();
+				const file = manager.getSessionFile() ?? "";
+				const notices: SessionPersistenceNotice[] = [];
+				manager.onPersistenceNotice(notice => notices.push(notice));
+				const own = (await store.db.row(file))?.content ?? "";
+				const theirs = content(own, id);
+				expect({ landed: own.includes("the first turn"), differs: theirs !== own }).toEqual({
+					landed: true,
+					differs: true,
+				});
+				const other = await store.db.open({ claims: false });
+				await other.writeText(file, theirs);
+				await other.drain();
+
+				store.away = false;
+				const refusals: unknown[] = [];
+				for (const text of ["the next turn", "the turn after it"]) {
+					manager.appendMessage(userMessage(text));
+					refusals.push(await rejectionOf(manager.flush()));
+				}
+				const closing = await rejectionOf(manager.close());
+
+				expect({
+					refusedExpecting: refusals.map(
+						error => error instanceof SessionWriteConflictError && error.expectedSize,
+					),
+					closeRefused: closing instanceof Error,
+					notices,
+					id: manager.getSessionId(),
+					paths: await store.db.paths(),
+					stored: (await store.db.row(file))?.content,
+				}).toEqual({
+					refusedExpecting: [null, null],
+					closeRefused: true,
+					notices: [],
+					id,
+					paths: [file],
+					stored: theirs,
+				});
+			}, 30_000);
+		}
+	});
+}
