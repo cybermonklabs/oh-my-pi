@@ -706,6 +706,32 @@ describe("agent bridging across subagent workers", () => {
 		}
 	}, 30_000);
 
+	it("gives a worker the pending replies to its agent, and drops a reply listener that fails there", async () => {
+		const { probe } = await startWorker();
+		await probe.open("Asker", {});
+		const bus = IrcBus.global();
+		const unhandled: unknown[] = [];
+		const onUnhandled = (reason: unknown): void => {
+			unhandled.push(reason);
+		};
+		process.on("unhandledRejection", onUnhandled);
+		const replies = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
+		try {
+			for (const reply of replies) bus.trackQueuedSend("Responder", ["Asker"], reply.promise);
+			expect(await probe.listenForReplies("Responder", "Asker")).toBe(2);
+			replies[0]?.resolve();
+			// A round trip lets the failed call of the listener come back to main.
+			await probe.threadId();
+			await probe.threadId();
+			replies[1]?.resolve();
+			expect(await probe.repliesSettled()).toBe(1);
+			expect(unhandled).toEqual([]);
+		} finally {
+			for (const reply of replies) reply.resolve();
+			process.off("unhandledRejection", onUnhandled);
+		}
+	}, 30_000);
+
 	it("reports an accepted send to its live parent when the originating worker link closes", async () => {
 		const { worker, probe } = await startWorker();
 		const registry = AgentRegistry.global();

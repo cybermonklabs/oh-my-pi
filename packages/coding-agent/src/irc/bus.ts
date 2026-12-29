@@ -12,7 +12,7 @@
 import { type IrcDeliveryReceipt, type IrcMessage } from "./irc-types";
 import { logger, Snowflake } from "@oh-my-pi/pi-utils";
 import { type AgentLifecycleApi, AgentLifecycleManager } from "../registry/agent-lifecycle";
-import { AgentRegistry, type AgentRegistryApi, isLive, MAIN_AGENT_ID } from "../registry/agent-registry";
+import { type AgentRef, AgentRegistry, type AgentRegistryApi, isLive, MAIN_AGENT_ID } from "../registry/agent-registry";
 import {
 	type PersistedJournalAliasMatch,
 	persistedJournalAliasMatcher,
@@ -121,21 +121,42 @@ export type IrcSend = Omit<IrcMessage, "id" | "ts"> & {
 	sequence?: number;
 };
 
-export type QueuedSendRootLookup = () => string | undefined | Promise<string | undefined>;
+export interface QueuedSendOptions {
+	broadcast?: boolean;
+	/** A transcript of the session tree in which delivery looks up a name the registry lacks. */
+	sessionFileHint?: string | null;
+	/** Finds that tree's root in an indexed store. */
+	lookupRoot?: () => Promise<string | undefined>;
+	/** Delivery also resolves the target as {@link resolveLocalIrcRecipient} does. */
+	resolveLocalNames?: boolean;
+	/** The automatic answer of a wake turn, not an explicit message of the sender. */
+	wakeRelay?: boolean;
+}
+
+/** Whether an unregistered name is another name of one recipient's journal. */
+interface AliasProbe {
+	journal: string;
+	/** The delivery while the name may be this recipient's; ends at once when it is not. */
+	wait: Promise<void>;
+	missed: boolean;
+}
 
 interface QueuedRecipient {
 	id: string;
 	journal: string | null;
 	done: PromiseWithResolvers<void>;
+	matchAlias?: PersistedJournalAliasMatch;
+	/** Alias checks of this leg, by the recipient asked about. */
+	probes?: Map<string, AliasProbe>;
 }
 
 interface QueuedSend {
 	from: string;
 	at: number;
 	broadcast: boolean;
+	resolveLocalNames: boolean;
+	wakeRelay: boolean;
 	targets: Map<string, QueuedRecipient>;
-	lookupRoot?: QueuedSendRootLookup;
-	matchAlias?: Promise<PersistedJournalAliasMatch | undefined>;
 }
 
 /** Resolve an exact local address, the caller's parent, or one unique case-insensitive ID. */
@@ -169,13 +190,14 @@ export interface IrcBusApi {
 	/** Agents `from` messaged directly at or after `sinceTs` that have not answered since. */
 	unansweredSends(from: string, sinceTs: number): UnansweredSend[];
 	/** Reserve one sequence for all of an accepted send's legs, before any discovery or revival. */
-	trackQueuedSend(
-		from: string,
-		targets: string[],
-		settled: Promise<void>,
-		broadcast?: boolean,
-		lookupRoot?: QueuedSendRootLookup,
-	): number;
+	trackQueuedSend(from: string, targets: string[], settled: Promise<void>, options?: QueuedSendOptions): number;
+	/**
+	 * Explicit direct messages `from` sent `to`, or may have sent it under another name of its session, at or
+	 * after `sinceTs` that still await their receipt. Each settles with its delivery, or once the name proves
+	 * to be another agent's.
+	 */
+	pendingReplyDeliveries(from: string, to: string, sinceTs: number): Promise<void>[];
+	/** Calls `listener` when a queued direct send to `to` settles, or proves to be for another agent. */
 	onQueuedSendSettled(to: string, listener: () => void): () => void;
 	/** When `from` last sent `to` a message that ends a wait of `to`'s (not broadcast, not progress); undefined if never. */
 	lastMessageAt(from: string, to: string): number | undefined;
@@ -489,8 +511,7 @@ export class IrcBus implements IrcBusApi {
 		from: string,
 		targets: string[],
 		settled: Promise<void>,
-		broadcast = false,
-		lookupRoot?: QueuedSendRootLookup,
+		{ broadcast = false, sessionFileHint, lookupRoot, resolveLocalNames = false, wakeRelay = false }: QueuedSendOptions = {},
 	): number {
 		const legs = new Map<string, QueuedRecipient>();
 		for (const target of targets) {
@@ -499,28 +520,99 @@ export class IrcBus implements IrcBusApi {
 				id: ref?.id ?? target,
 				journal: ref?.sessionFile ?? null,
 				done: Promise.withResolvers<void>(),
+				matchAlias:
+					!ref && sessionFileHint ? persistedJournalAliasMatcher(sessionFileHint, target, lookupRoot) : undefined,
 			});
 		}
 		const seq = ++this.#sendSeq;
-		this.#queuedSends.set(seq, { from, at: Date.now(), broadcast, targets: legs, lookupRoot });
+		const send: QueuedSend = { from, at: Date.now(), broadcast, resolveLocalNames, wakeRelay, targets: legs };
+		this.#queuedSends.set(seq, send);
 		const finish = () => {
 			this.#queuedSends.delete(seq);
 			for (const [target, leg] of legs) {
 				leg.done.resolve();
 				if (broadcast) continue;
-				const recipient = this.#registry.get(target)?.id ?? target;
-				for (const listener of this.#queuedSendListeners.get(recipient) ?? []) {
-					try {
-						listener();
-					} catch (error) {
-						logger.warn("IRC queued send listener failed", { from, to: recipient, error: String(error) });
-					}
-				}
+				const recipients = new Set(leg.probes?.keys());
+				recipients.add(this.#queuedRecipient(send, target)?.id ?? target);
+				for (const recipient of recipients) this.#notifyQueuedSendChanged(from, recipient);
 			}
 		};
 		// A dead worker rejects its exported promise, which also ends the obligation.
 		void settled.then(finish, finish);
 		return seq;
+	}
+
+	#notifyQueuedSendChanged(from: string, to: string): void {
+		for (const listener of this.#queuedSendListeners.get(to) ?? []) {
+			try {
+				listener();
+			} catch (error) {
+				logger.warn("IRC queued send listener failed", { from, to, error: String(error) });
+			}
+		}
+	}
+
+	/** The registered agent that `target` of `send` names now. */
+	#queuedRecipient(send: QueuedSend, target: string): AgentRef | undefined {
+		return this.#registry.get(
+			send.resolveLocalNames ? resolveLocalIrcRecipient(this.#registry, send.from, target) : target,
+		);
+	}
+
+	/**
+	 * The delivery of `leg` when it is, or may be, for agent `to` with this `journal`. While the registry lacks
+	 * the name, an attached recipient (`mayBeAlias`) is checked for it on disk, once per recipient and journal.
+	 */
+	#deliveryTo(
+		send: QueuedSend,
+		target: string,
+		leg: QueuedRecipient,
+		to: string,
+		journal: string | null,
+		mayBeAlias: boolean,
+	): Promise<void> | undefined {
+		const ref = this.#queuedRecipient(send, target);
+		if (samePersistedPeer(ref?.id ?? leg.id, to, ref?.sessionFile ?? leg.journal, journal)) return leg.done.promise;
+		const matchAlias = leg.matchAlias;
+		if (ref || !mayBeAlias || !journal || !matchAlias) return undefined;
+		const probes = (leg.probes ??= new Map());
+		const cached = probes.get(to);
+		if (cached?.journal === journal) return cached.missed ? undefined : cached.wait;
+		const probe: AliasProbe = {
+			journal,
+			missed: false,
+			wait: matchAlias(journal)
+				.catch(() => false)
+				.then(matches => {
+					const bound = this.#queuedRecipient(send, target);
+					if (bound ? samePersistedPeer(bound.id, to, bound.sessionFile, journal) : matches) {
+						return leg.done.promise;
+					}
+					probe.missed = true;
+					this.#notifyQueuedSendChanged(send.from, to);
+				}),
+		};
+		probes.set(to, probe);
+		return probe.wait;
+	}
+
+	pendingReplyDeliveries(from: string, to: string, sinceTs: number): Promise<void>[] {
+		return this.#replyDeliveries(from, to, sinceTs);
+	}
+
+	/** With `afterSequence`, every direct send reserved after it counts, a wake turn's automatic answer included. */
+	#replyDeliveries(from: string, to: string, sinceTs: number, afterSequence?: number): Promise<void>[] {
+		const deliveries: Promise<void>[] = [];
+		const ref = this.#registry.get(to);
+		for (const [seq, queued] of this.#queuedSends) {
+			if (queued.from !== from || queued.broadcast || queued.at < sinceTs) continue;
+			if (afterSequence === undefined ? queued.wakeRelay : seq <= afterSequence) continue;
+			for (const [target, leg] of queued.targets) {
+				const wait = this.#deliveryTo(queued, target, leg, to, ref?.sessionFile ?? null, Boolean(ref?.session));
+				if (wait) deliveries.push(wait);
+			}
+		}
+		return deliveries;
 	}
 
 	async #waitForEarlierSends(message: IrcMessage, sequence: number, recipient: QueuedRecipient): Promise<void> {
@@ -531,29 +623,11 @@ export class IrcBus implements IrcBusApi {
 			if (seq >= sequence) break;
 			if (earlier.from !== message.from) continue;
 			for (const [target, leg] of earlier.targets) {
-				const current =
-					this.#registry.get(target) ??
-					(earlier.lookupRoot && target.toLowerCase() === message.to.toLowerCase()
-						? this.#registry.get(resolveLocalIrcRecipient(this.#registry, earlier.from, target))
-						: undefined);
-				const earlierJournal = current?.sessionFile ?? leg.journal;
-				if (
-					leg.id === recipient.id ||
-					samePersistedPeer(current?.id ?? leg.id, message.to, earlierJournal, journal)
-				) {
-					earlierDeliveries.push(leg.done.promise);
-				} else if (!current && ref?.session && journal && earlier.lookupRoot) {
-					earlier.matchAlias ??= Promise.resolve()
-						.then(earlier.lookupRoot)
-						.then(root => (root ? persistedJournalAliasMatcher(root, target) : undefined))
-						.catch(() => undefined);
-					earlierDeliveries.push(
-						earlier.matchAlias
-							.then(match => match?.(journal))
-							.catch(() => false)
-							.then(matches => (matches ? leg.done.promise : undefined)),
-					);
-				}
+				const wait =
+					leg.id === recipient.id
+						? leg.done.promise
+						: this.#deliveryTo(earlier, target, leg, message.to, journal, Boolean(ref?.session));
+				if (wait) earlierDeliveries.push(wait);
 			}
 		}
 		await Promise.all(earlierDeliveries);
@@ -593,15 +667,7 @@ export class IrcBus implements IrcBusApi {
 			const row: UnansweredSend = { to, sentAt: sent.ts, promised, ask: sent.excerpt };
 			const promise = promised ? this.#lastProgress.get(to)?.get(from)?.excerpt : undefined;
 			if (promise !== undefined) row.promise = promise;
-			for (const [seq, queued] of this.#queuedSends) {
-				if (queued.broadcast || queued.from !== to || seq <= sent.seq) continue;
-				for (const target of queued.targets.keys()) {
-					if ((this.#registry.get(target)?.id ?? target) !== from) continue;
-					row.pendingReply = true;
-					break;
-				}
-				if (row.pendingReply) break;
-			}
+			if (this.#replyDeliveries(to, from, Number.NEGATIVE_INFINITY, sent.seq).length > 0) row.pendingReply = true;
 			unanswered.push(row);
 		}
 		return unanswered;

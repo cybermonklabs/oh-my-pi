@@ -261,7 +261,7 @@ describe("AsyncJobManager ownership across concurrent top-level sessions", () =>
 		}
 	}, 15000);
 
-	it.each(["finish", "cancel", "disabled"] as const)(
+	it.each(["finish", "cancel", "disabled", "stopped"] as const)(
 		"respects Python auto-background eligibility and preserves the cell's outcome (%s)",
 		async outcome => {
 			const nativeThreshold = 47_123;
@@ -309,6 +309,17 @@ describe("AsyncJobManager ownership across concurrent top-level sessions", () =>
 					const inline = await running;
 					expect(inline.details).not.toHaveProperty("async");
 					expect(inline.content).toEqual([{ type: "text", text: expect.stringContaining("python-output") }]);
+					return;
+				}
+				if (outcome === "stopped") {
+					// The stopped cell still unwinds here: its job has not settled.
+					session.abortEval();
+					expect(ctx.backgroundToolCall(callId)).toBeUndefined();
+					expect((await running).details).not.toHaveProperty("async");
+					await manager.waitForAll();
+					await manager.drainDeliveries();
+					expect(manager.getAllJobs()).toEqual([]);
+					expect(deliveries).toEqual([]);
 					return;
 				}
 				const timerCount = timers.mock.calls.length;

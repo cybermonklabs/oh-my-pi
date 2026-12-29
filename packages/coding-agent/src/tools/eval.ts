@@ -590,7 +590,7 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 				toolCallId,
 				manager: autoBgManager,
 				jobId,
-				canPromote: () => !completion.settled,
+				canPromote: () => !completion.settled && !sessionAbortController.signal.aborted,
 				onBackground: () => {
 					backgrounded = true;
 				},

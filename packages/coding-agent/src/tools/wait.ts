@@ -586,6 +586,8 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 					}),
 				);
 			}
+			// A remote receipt or alias check can settle between the snapshot and subscription.
+			checkReplies();
 		}
 		// A wait that only these subagents' results can end blocks the caller on
 		// them, and a reply or parent wait on the agents that can still answer (a

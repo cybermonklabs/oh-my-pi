@@ -6,6 +6,7 @@
 import { afterEach, describe, expect, it, spyOn } from "bun:test";
 import { withTimeout } from "@oh-my-pi/pi-utils";
 import type { AsyncJobManager } from "../../src/async/job-manager";
+import type { RpcFrame } from "../../src/thread/rpc";
 import { settingsThreadService } from "../../src/thread/services/settings";
 import { collectGarbage } from "../helpers/heap-snapshot";
 import { rejectionMessage, rejectionOf } from "../helpers/rejection";
@@ -238,6 +239,40 @@ describe("a worker's live inputs of its jobs across main's job rows", () => {
 		await settle(other, manager, "registered-elsewhere");
 	}, 30_000);
 });
+
+it.each(["cancels", "leaves running"] as const)(
+	"promotes a worker's tool call by main's row, which main %s before it handles the request",
+	async outcome => {
+		const manager = workers.newManager();
+		const id = "asked-from-a-snapshot";
+		let cancelled = false;
+		const frames = new (class extends ResultFrames {
+			override inbound(frame: RpcFrame, deliver: () => void): void {
+				// Cancel at dispatch so a worker that reads a snapshot still sees the row as running.
+				if (frame.t === "sync" && frame.m === "\u0000obj" && frame.a[1] === "backgroundJob" && frame.a[2] === id) {
+					cancelled = outcome === "cancels" && manager.cancel(id);
+				}
+				super.inbound(frame, deliver);
+			}
+		})();
+		const probe = await workers.start({ frames });
+		await registerJob(probe, manager, { id, foreground: true });
+		expect(mainRow(manager, id)).toEqual({ status: "running", foreground: true });
+
+		const promoted = await probe("backgroundToolCall", manager, id);
+		expect({
+			cancelled,
+			promoted,
+			row: mainRow(manager, id),
+			listed: manager.getAllJobs().some(job => job.id === id),
+		}).toEqual(
+			outcome === "cancels"
+				? { cancelled: true, promoted: undefined, row: { status: "cancelled", foreground: true }, listed: false }
+				: { cancelled: false, promoted: id, row: { status: "running", foreground: undefined }, listed: true },
+		);
+	},
+	30_000,
+);
 
 /** Resolves once the worker {@link RuntimeWorkers.start} spawned last has closed; it must be recorded already. */
 function latestClosed(): Promise<void> {

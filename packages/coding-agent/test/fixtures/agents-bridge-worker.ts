@@ -13,6 +13,7 @@ import type { AsyncJobManagerApi } from "../../src/async/job-manager";
 import { ModelRegistry } from "../../src/config/model-registry";
 import { Settings } from "../../src/config/settings";
 import type { EffectiveExtensionRoots } from "../../src/capability/types";
+import { IrcBus } from "../../src/irc/bus";
 import { AgentLifecycleManager } from "../../src/registry/agent-lifecycle";
 import { type AgentRef, AgentRegistry } from "../../src/registry/agent-registry";
 import { AgentSession } from "../../src/session/agent-session";
@@ -68,6 +69,10 @@ export interface AgentsProbe {
 	prompt(id: string, text: string): Promise<ProviderSelection | undefined>;
 	writePeer(manager: AsyncJobManagerApi, from: string, to: string, body: string): Promise<string | undefined>;
 	registerPeerNoticeSink(manager: AsyncJobManagerApi, ownerId: string): Promise<void>;
+	/** Listen for `to`'s queued sends with a listener that throws; reports how many replies from `from` are pending. */
+	listenForReplies(from: string, to: string): Promise<number>;
+	/** Once the replies `listenForReplies` found have settled: how often its listener ran. */
+	repliesSettled(): Promise<number>;
 	/** Emit a tool call on a specific session, even after another session takes its id. */
 	toolCall(key: string, toolName: string): Promise<void>;
 	/** Let gated model calls answer. */
@@ -249,6 +254,9 @@ function userText(message: AgentMessage): string | undefined {
 	return message.content.map(part => (part.type === "text" ? part.text : "")).join("");
 }
 
+let replyDeliveries: Promise<void>[] = [];
+let replyListenerCalls = 0;
+
 const probe: AgentsProbe = {
 	threadId: async () => threadName,
 	open: async (id, options) => {
@@ -301,6 +309,20 @@ const probe: AgentsProbe = {
 	},
 	registerPeerNoticeSink: async (manager, ownerId) => {
 		manager.registerDeliverySink(ownerId, () => {});
+	},
+	listenForReplies: async (from, to) => {
+		const bus = IrcBus.global();
+		replyListenerCalls = 0;
+		bus.onQueuedSendSettled(to, () => {
+			replyListenerCalls++;
+			throw new Error("the worker's reply listener failed");
+		});
+		replyDeliveries = bus.pendingReplyDeliveries(from, to, 0);
+		return replyDeliveries.length;
+	},
+	repliesSettled: async () => {
+		await Promise.all(replyDeliveries);
+		return replyListenerCalls;
 	},
 	toolCall: async (key, toolName) => {
 		const session = byKey.get(key);
