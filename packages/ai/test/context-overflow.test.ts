@@ -164,9 +164,10 @@ function toPositiveInteger(value: unknown): number | undefined {
 }
 
 async function discoverLmStudioModel(): Promise<LmStudioDiscoveredModel | undefined> {
-	if (!Bun.env.PI_LOCAL_LLM || Bun.env.PI_NO_LOCAL_LLM) return undefined;
+	if (!Bun.env.PI_TEST_LOCAL_LLM || Bun.env.PI_TEST_NO_LOCAL_LLM) return undefined;
 
-	const baseUrl = normalizeLmStudioBaseUrl(Bun.env.LM_STUDIO_BASE_URL);
+	// The test preload removes LM_STUDIO_BASE_URL (the product reads it), so the leg's own address is a PI_TEST_ name.
+	const baseUrl = normalizeLmStudioBaseUrl(Bun.env.PI_TEST_LM_STUDIO_BASE_URL);
 	const openAIModels = getModelRecords(await fetchLmStudioJson(`${baseUrl}/models`))
 		.map(entry => ({
 			id: typeof entry.id === "string" && entry.id.length > 0 ? entry.id : undefined,
@@ -208,7 +209,7 @@ const lmStudioModel = await discoverLmStudioModel();
  * :8081 (e.g. a Jupyter server's 404) must not opt the suite into a live run.
  */
 async function isLlamaCppHealthy(): Promise<boolean> {
-	if (!Bun.env.PI_LOCAL_LLM || Bun.env.PI_NO_LOCAL_LLM) return false;
+	if (!Bun.env.PI_TEST_LOCAL_LLM || Bun.env.PI_TEST_NO_LOCAL_LLM) return false;
 	try {
 		const response = await fetch("http://localhost:8081/health", { signal: AbortSignal.timeout(1000) });
 		return response.ok;
@@ -589,8 +590,8 @@ describe("Context overflow error handling", () => {
 	// Ollama (local)
 	// =============================================================================
 
-	// Ollama tests require PI_LOCAL_LLM=1 and ollama installed
-	const ollamaInstalled = !!Bun.env.PI_LOCAL_LLM && !!$which("ollama");
+	// Ollama tests require PI_TEST_LOCAL_LLM=1 and ollama installed
+	const ollamaInstalled = !!Bun.env.PI_TEST_LOCAL_LLM && !!$which("ollama");
 
 	describe.skipIf(!ollamaInstalled)("Ollama (local)", () => {
 		let ollamaProcess: ChildProcess | null = null;
@@ -674,7 +675,7 @@ describe("Context overflow error handling", () => {
 	});
 
 	// =============================================================================
-	// LM Studio (local) - requires PI_LOCAL_LLM=1 and a visible local model
+	// LM Studio (local) - requires PI_TEST_LOCAL_LLM=1 and a visible local model
 	// =============================================================================
 
 	describe.skipIf(lmStudioModel === undefined)("LM Studio (local)", () => {
@@ -702,7 +703,7 @@ describe("Context overflow error handling", () => {
 	});
 
 	// =============================================================================
-	// llama.cpp server (local) - requires PI_LOCAL_LLM=1 and a healthy server on :8081
+	// llama.cpp server (local) - requires PI_TEST_LOCAL_LLM=1 and a healthy server on :8081
 	// =============================================================================
 
 	describe.skipIf(!llamaCppHealthy)("llama.cpp (local)", () => {
