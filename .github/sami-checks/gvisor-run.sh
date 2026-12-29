@@ -43,11 +43,14 @@ mkdir -p "$home" "$tmp"
 # (`unshare --user --map-root-user`, where process_shell and zsh_mod_watch start their shells)
 # could not search /home/runner, and its exec of a test binary failed with "Permission denied"
 # (run 52430404607). The REACH line names each directory above obash, its mode and its owner, and
-# whether WHO, as root of a user namespace of its own, runs obash there. The probe runs
-# `obash --version` under a time bound and reads "reaches" only when that exits 0: a file this
-# user can stat, and can even see as executable, may still fail to run (a file whose interpreter
-# is missing exits 127). A namespace this host refuses is no reading of the path at all, so the
-# line then reads UNKNOWN and the row stops here.
+# whether WHO, as root of a user namespace of its own, runs obash there. The probe execs obash
+# itself (python3's os.execv) under a time bound, and reads "reaches" only when it exits 0 and
+# prints obash's own version line: a file this user can stat, and can even see as executable, may
+# still fail to run (a file whose interpreter is missing exits 127). `timeout` alone did not say
+# so, because its execvp falls back to /bin/sh where execve gives ENOEXEC, so an empty mode-0755
+# obash exited 0 through that shell and read "reaches"; and a program that ignores TERM held the
+# probe past its 20 seconds, which the -k kill now ends. A namespace this host refuses is no
+# reading of the path at all, so the line then reads UNKNOWN and the row stops here.
 d=$GITHUB_WORKSPACE
 while [ "$d" != / ]; do
 	chmod o+x "$d" || { echo "::error::cannot open $d to every user"; exit 1; }
@@ -56,8 +59,13 @@ done
 bin=$CARGO_TARGET_DIR/debug/obash d=$CARGO_TARGET_DIR/debug dirs=
 while [ "$d" != / ]; do dirs="$(stat -c '%a %u:%g %n' "$d")${dirs:+; $dirs}" d=$(dirname "$d"); done
 # shellcheck disable=SC2016 # the inner sh expands $1
-probe='out=$(timeout 20 "$1" --version 2>&1); rc=$?
-if [ "$rc" = 0 ]; then echo "reaches $1: $out"; else echo "does not reach $1: exit $rc: ${out:-$(ls -l "$1" 2>&1)}"; fi'
+probe='out=$(timeout -k 2 20 python3 -c "import os,sys
+try: os.execv(sys.argv[1], [sys.argv[1], \"--version\"])
+except OSError as e: sys.exit(\"the kernel refused it: %s\" % e)" "$1" 2>&1); rc=$?
+case $out in *"GNU bash, version "*) v=yes ;; *) v=no ;; esac
+if [ "$rc" = 0 ] && [ "$v" = yes ]; then echo "reaches $1: $out"
+elif [ "$rc" = 0 ]; then echo "does not reach $1: it exited 0 with no version line of its own: ${out:-no output}"
+else echo "does not reach $1: exit $rc: ${out:-$(ls -l "$1" 2>&1)}"; fi'
 ns=$("${as[@]}" unshare --user --map-root-user /bin/sh -c "$probe" sh "$bin" 2>&1 | tr '\n' ' ')
 case $ns in
 	"reaches "* | "does not reach "*) echo "REACH $who: root of a user namespace $ns; directories: $dirs" ;;
