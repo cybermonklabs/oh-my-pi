@@ -29,6 +29,8 @@ interface CheckoutRecord {
 	command: string;
 	checkout: string;
 	start?: string;
+	/** The `new` request the record was written for; a planted record of an older version carries none. */
+	token?: string;
 }
 
 interface DaemonOp {
@@ -117,7 +119,11 @@ describe("ovnfs checkout recovery", () => {
 		const workspace = await ovnfsWorkspace(COMMAND)(repo, agentId);
 
 		const current = await readRecord(baseDir);
-		expect(current).toEqual({ command: COMMAND, checkout: expect.stringMatching(/^omp-authrefactor-[0-9a-f]{6}$/) });
+		expect(current).toEqual({
+			command: COMMAND,
+			checkout: expect.stringMatching(/^omp-authrefactor-[0-9a-f]{6}$/),
+			token: expect.any(String),
+		});
 		expect(workspace.dir).toBe(`/mnt/ovnfs/${current.checkout}`);
 		const [sibling] = await retainedDirs(baseDir);
 		expect(sibling).toBeString();
@@ -203,7 +209,7 @@ describe("ovnfs checkout recovery", () => {
 		const baseDir = taskIsolationBaseDir(repo, agentId);
 		const record = await readRecord(baseDir);
 		expect(requested).toMatch(/^omp-lostreply-[0-9a-f]{6}$/);
-		expect(record).toEqual({ command: COMMAND, checkout: requested });
+		expect(record).toEqual({ command: COMMAND, checkout: requested, token: expect.any(String) });
 		expect(await Bun.file(path.join(baseDir, ISOLATION_OWNER_FILE)).exists()).toBe(true);
 		expect(removed).toContain(requested);
 		await expect(releaseOvnfsCheckout(baseDir)).rejects.toThrow(/connection refused/);
@@ -355,20 +361,20 @@ describe("ovnfs checkout recovery", () => {
 		const agentId = "Branch";
 		const workspace = await ovnfsWorkspace(COMMAND)(repo, agentId);
 		const baseDir = taskIsolationBaseDir(repo, agentId);
-		const { checkout } = await readRecord(baseDir);
+		const { checkout, token } = await readRecord(baseDir);
 		const start = `${checkout}-start`;
 
 		failRemoval = true;
 		// The start checkout's path is no repository, so the baseline read fails.
 		await expect(workspace.start?.baseline()).rejects.toThrow();
 		expect(opened).toEqual([{ op: "new", base: "b_1", name: start, checkout: undefined }]);
-		expect(await readRecord(baseDir)).toEqual({ command: COMMAND, checkout, start });
+		expect(await readRecord(baseDir)).toEqual({ command: COMMAND, checkout, start, token });
 
 		// Closing the workspace removes the start checkout too, and keeps the record while it cannot.
 		removed.length = 0;
 		await workspace.cleanup();
 		expect(removed).toEqual([start]);
-		expect(await readRecord(baseDir)).toEqual({ command: COMMAND, checkout, start });
+		expect(await readRecord(baseDir)).toEqual({ command: COMMAND, checkout, start, token });
 
 		failRemoval = false;
 		removed.length = 0;
@@ -641,12 +647,18 @@ describe("an ovnfs workspace open its launch cancels", () => {
  * request, and by what holds the isolation slot when the cleanup runs. A daemon that read the cancel too late
  * made this attempt's checkout, and that one goes; a daemon that refused the request made nothing for it, and
  * the checkout its refusal names belongs to an older run; a retry of the same agent id owns the slot by then,
- * and its checkout and record stay whole.
+ * and its checkout and record stay whole. The two together are the case a slot keyed by the agent id alone gets
+ * wrong: the retry would take the slot while the first request is still at the daemon and remove the name in its
+ * record, which the refusal then says was an older run's all along.
  */
 describe("the cleanup after a cancelled checkout request", () => {
 	/** The cleanup runs detached, so each row waits for its own end ({@link whenLateCleanupSettled}), not a duration. */
 
-	async function check(mode: "made" | "refused" | "retried"): Promise<void> {
+	async function check(mode: "made" | "refused" | "retried" | "refused-and-retried"): Promise<void> {
+		/** The daemon refuses the first request: the name it was given is an older run's checkout. */
+		const refuses = mode === "refused" || mode === "refused-and-retried";
+		/** A retry of the same agent id opens while the first request is still held at the daemon. */
+		const retries = mode === "retried" || mode === "refused-and-retried";
 		using tmp = TempDir.createSync("@omp-ovnfs-late-reply-");
 		const root = tmp.path();
 		const socketPath = path.join(root, "admin.sock");
@@ -674,10 +686,12 @@ describe("the cleanup after a cancelled checkout request", () => {
 						events.push("cancel");
 					} else if (wire.new) {
 						const name = String(wire.new.name);
+						const attempt = ++requests;
+						// A refusal says the daemon has this name already: it is an older run's checkout, there
+						// before this request, and the refusal makes nothing of its own.
+						if (refuses && attempt === 1) made.add(name);
 						const answer = () => {
-							if (mode === "refused") {
-								// The name is an older run's checkout; the daemon refuses and makes nothing.
-								made.add(name);
+							if (refuses && attempt === 1) {
 								events.push(`new exists ${name}`);
 								sendFrame(socket, {
 									id: wire.id,
@@ -689,7 +703,7 @@ describe("the cleanup after a cancelled checkout request", () => {
 							events.push(`new ok ${name}`);
 							sendFrame(socket, { id: wire.id, ok: { checkout: { name, path: path.join(root, name) } } });
 						};
-						if (++requests === 1) {
+						if (attempt === 1) {
 							first.resolve(name);
 							// Held until the row lets it go: the daemon reads the cancel too late.
 							void answerFirst.promise.then(answer);
@@ -768,15 +782,21 @@ describe("the cleanup after a cancelled checkout request", () => {
 			expect(events).toEqual(["cancel"]);
 
 			let fresh: string | undefined;
-			if (mode === "retried") {
-				// A retry of the same agent id takes the slot before the daemon answers the cancelled request.
-				retry = await open(root, agentId);
-				fresh = path.basename(retry.dir);
-				expect(fresh).not.toBe(old);
-				expect((await readRecord())?.checkout).toBe(fresh);
+			let opening: Promise<IsolationWorkspace> | undefined;
+			if (retries) {
+				// A retry of the same agent id opens before the daemon answers the cancelled request. It takes the
+				// slot once that request has ended, so this row cannot await it before the answer is let go.
+				opening = open(root, agentId);
+				// Frames on the one connection keep their order: by this reply the daemon has read all this row sent.
+				await client.callSocket(socketPath, "ping", {});
 			}
 
 			answerFirst.resolve();
+			if (opening) {
+				retry = await opening;
+				fresh = path.basename(retry.dir);
+				expect(fresh).not.toBe(old);
+			}
 			await whenLateCleanupSettled();
 			if (mode === "made") {
 				expect({ left: [...made], record: await readRecord() }).toEqual({ left: [], record: undefined });
@@ -786,11 +806,20 @@ describe("the cleanup after a cancelled checkout request", () => {
 					recorded: await Bun.file(recordPath).exists(),
 					removals: events.filter(event => event.startsWith("rm")),
 				}).toEqual({ left: [old], recorded: false, removals: [] });
-			} else {
+			} else if (mode === "retried") {
 				expect({ left: [...made], record: (await readRecord())?.checkout }).toEqual({
 					left: [fresh!],
 					record: fresh,
 				});
+			} else {
+				// The refusal names an older run's checkout. The retry waits for the request that holds the slot
+				// instead of releasing the name in its record, which the daemon has not judged yet, so that run
+				// keeps its checkout and nothing was sent to remove it.
+				expect({
+					left: [...made].sort(),
+					record: (await readRecord())?.checkout,
+					removals: events.filter(event => event.startsWith("rm")),
+				}).toEqual({ left: [old, fresh!].sort(), record: fresh, removals: [] });
 			}
 		} finally {
 			answerFirst.resolve();
@@ -807,4 +836,9 @@ describe("the cleanup after a cancelled checkout request", () => {
 	it("removes the checkout a cancelled request still made", () => check("made"), 20_000);
 	it("leaves the checkout an `exists` refusal names, which an older run owns", () => check("refused"), 20_000);
 	it("leaves a same-id retry's checkout and its record", () => check("retried"), 20_000);
+	it(
+		"leaves the older checkout an `exists` refusal names when a same-id retry wants the slot",
+		() => check("refused-and-retried"),
+		20_000,
+	);
 });
