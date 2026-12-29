@@ -5,7 +5,7 @@
 //                       assignment is "PID:<Name>T ... answer with one word"; then a plain answer.
 //   READS=<u1>|<u2>|... the k-th request of the turn (k = tool results after the prompt) calls `read` with path u_k;
 //                       after the last one, a plain answer.
-// Every request after a tool call logs the tool results it carries (text, is_error), in order.
+// Every request logs the tool results of its last message (results) and all tool results of the turn (turnResults).
 import { appendFileSync, writeFileSync } from "node:fs";
 
 const LOG = process.env.MODEL_LOG!;
@@ -112,6 +112,11 @@ const server = Bun.serve({
 					tools: toolNames.length,
 					resultsInTurn: results.length,
 					results: lastResults.map(b => ({ isError: b.is_error === true, text: textOf(b.content).slice(0, 20000) })),
+					turnResults: results.map(b => {
+						const text = textOf(b.content);
+						const rows = text.split("\n").filter(line => /^(?:\d+:)?\| (?!id \|)(?!-)/.test(line)).length;
+						return { isError: b.is_error === true, chars: text.length, rows, text: text.slice(0, 20000) };
+					}),
 					...extra,
 				})}\n`,
 			);

@@ -4,7 +4,7 @@ name: small losses tester, sql-dotdot
 # program with sessions in a private SQLite file: does `history://` list when a stored session path holds `..`?
 # Trees: e02821018319 (takes 700908a0b541 out again), 623c69214c2d (its parent, with 700908a0b541: the control), and
 # the published release v18.18.6-sami.20261226-233647. Part `scale`: the time of a `history://` listing with many
-# stored paths. Gates nothing.
+# stored paths; part `upscale`: the `..` case in a store that also holds other projects' sessions. Gates nothing.
 on:
   push:
     branches: [infra-8609/small-losses-tester]
@@ -35,7 +35,7 @@ jobs:
           - { label: c623, ref: 623c69214c2d7a379dcc916efb11244ae6a85556, published: false }
           # The published binary; the tree e02821018319 only gives bun, packages and the store the seed writes through.
           - { label: published, ref: e02821018319f6c3535b6aa84728a985aab6790b, published: true }
-        part: [dotdot, scale]
+        part: [dotdot, scale, upscale]
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
@@ -78,9 +78,15 @@ jobs:
                 timeout 900 bun case.ts "${{ matrix.tree.label }}" "$v" 2>&1 | tee -a "$RUNS/${{ matrix.tree.label }}-dotdot.log" || true
               done
             done
+          elif [ "${{ matrix.part }}" = scale ]; then
+            for i in 1 2; do
+              for n in 0 5000 50000; do
+                timeout 2400 bun case.ts "${{ matrix.tree.label }}" scale "$n" 2>&1 | tee -a "$RUNS/${{ matrix.tree.label }}-scale.log" || true
+              done
+            done
           else
-            for n in 0 200 5000; do
-              timeout 2400 bun case.ts "${{ matrix.tree.label }}" scale "$n" 2>&1 | tee -a "$RUNS/${{ matrix.tree.label }}-scale.log" || true
+            for n in 200 200 5000; do
+              timeout 2400 bun case.ts "${{ matrix.tree.label }}" upscale "$n" 2>&1 | tee -a "$RUNS/${{ matrix.tree.label }}-upscale.log" || true
             done
           fi
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

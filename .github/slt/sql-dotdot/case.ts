@@ -8,6 +8,8 @@
 //     4. omp #3 resumes A; the model calls `read` on each of READS, one call per request; the results are logged.
 //   variant scale (the time of a listing): steps 1 and 4, with N other sessions seeded between them (seed.ts scale);
 //     READS is history:// six times.
+//   variant upscale: as up, with N other sessions seeded before B; READS is history:// three times, then
+//     history://BSub (what a `..` key does to the index of a store that holds other projects' sessions).
 // Env: OMP_CMD (JSON argv of the program), SEED_TREE (tree whose SqlSessionStorage seeds), RUNS (output root).
 // Output: $RUNS/<label>-<variant>[-N]-<random>/ with rpc-*.jsonl, model.jsonl, keys-*.txt, result.json; a summary
 // line per read on stdout.
@@ -18,13 +20,16 @@ import * as path from "node:path";
 const [label, variant, nArg] = process.argv.slice(2);
 const cmd = JSON.parse(process.env.OMP_CMD!) as string[];
 const scale = variant === "scale";
+const upscale = variant === "upscale";
 const N = Number(nArg ?? 0);
 const READS = scale
 	? Array.from({ length: 6 }, () => "history://")
-	: ["history://", "history://BSub", "history://ASub", "agent://ASub", "history://"];
+	: upscale
+		? ["history://", "history://", "history://", "history://BSub"]
+		: ["history://", "history://BSub", "history://ASub", "agent://ASub", "history://"];
 const runsRoot = process.env.RUNS!;
 mkdirSync(runsRoot, { recursive: true });
-const dir = mkdtempSync(path.join(runsRoot, `${label}-${variant}${scale ? `-${N}` : ""}-`));
+const dir = mkdtempSync(path.join(runsRoot, `${label}-${variant}${scale || upscale ? `-${N}` : ""}-`));
 const home = path.join(dir, "home");
 const agentDir = path.join(home, "agent");
 const ws = path.join(dir, "ws");
@@ -32,7 +37,7 @@ for (const d of [agentDir, path.join(home, "tmp"), ws]) mkdirSync(d, { recursive
 const db = path.join(dir, "sessions.db");
 const dsnFile = path.join(dir, "dsn");
 writeFileSync(dsnFile, `sqlite://${db}`);
-const out: Record<string, unknown> = { label, variant, N: scale ? N : undefined, cmd: cmd.map(a => path.basename(a)), steps: {} };
+const out: Record<string, unknown> = { label, variant, N: scale || upscale ? N : undefined, cmd: cmd.map(a => path.basename(a)), steps: {} };
 const steps = out.steps as Record<string, unknown>;
 const save = () => writeFileSync(path.join(dir, "result.json"), JSON.stringify(out, null, 1));
 const sleep = (ms: number) => Bun.sleep(ms);
@@ -171,7 +176,8 @@ interface ModelLine {
 	kind: string;
 	pid: string;
 	input?: { path?: string };
-	results: { isError: boolean; text: string }[];
+	resultsInTurn: number;
+	turnResults?: { isError: boolean; chars: number; rows: number; text: string }[];
 }
 const modelLines = (): ModelLine[] =>
 	readFileSync(modelLog, "utf8")
@@ -231,19 +237,19 @@ try {
 	if (!A) throw new Error("omp #1 named no session file");
 	writeFileSync(path.join(dir, "keys-1.txt"), (storedKeys() ?? ["UNREADABLE"]).join("\n"));
 
-	// 2. seed
+	// 2. seed: other sessions (scale, upscale), then B (every variant but scale)
 	const seedEnv = { PATH: process.env.PATH!, HOME: home, SEED_TREE: process.env.SEED_TREE! };
-	const seed = Bun.spawnSync(["bun", path.join(import.meta.dir, "seed.ts"), scale ? "scale" : "dotdot", db, A, scale ? String(N) : variant], {
-		env: seedEnv,
-		stdout: "pipe",
-		stderr: "pipe",
-	});
-	const seedOut = seed.stdout.toString();
-	steps.seed = { exit: seed.exitCode, out: seedOut.trim().slice(0, 2000), err: seed.stderr.toString().slice(-2000) };
-	if (seed.exitCode !== 0) throw new Error("seed failed");
+	const runSeed = (args: string[]): string => {
+		const seed = Bun.spawnSync(["bun", path.join(import.meta.dir, "seed.ts"), ...args], { env: seedEnv, stdout: "pipe", stderr: "pipe" });
+		const text = seed.stdout.toString();
+		steps[`seed-${args[0]}`] = { exit: seed.exitCode, out: text.trim().slice(0, 2000), err: seed.stderr.toString().slice(-2000) };
+		if (seed.exitCode !== 0) throw new Error(`seed ${args[0]} failed`);
+		return text;
+	};
+	if (scale || upscale) runSeed(["scale", db, A, String(N)]);
 
 	if (!scale) {
-		const B = /^KEY (.+)$/m.exec(seedOut)?.[1];
+		const B = /^KEY (.+)$/m.exec(runSeed(["dotdot", db, A, upscale ? "up" : variant]))?.[1];
 		out.B = B;
 		if (!B) throw new Error("seed named no key");
 		// 3. omp #2 opens B by its stored key; its subagent BSub
@@ -268,34 +274,37 @@ try {
 	const execs = readExecutions(three.frames);
 	steps.p3Exit = await three.stop();
 
-	// The read results as the model received them: the request after each read call carries its result.
+	// The read results as the model received them: the turn's last request carries every tool result of the turn.
 	const lines = modelLines().filter(l => l.pid === "a2");
-	const reads: Record<string, unknown>[] = [];
-	for (let i = 0; i < lines.length; i++) {
-		if (lines[i].kind !== "tool:read") continue;
-		const next = lines.slice(i + 1).find(l => l.results.length > 0);
-		const result = next?.results[0];
-		const exec = execs[reads.length];
+	const calls = lines.filter(l => l.kind === "tool:read");
+	const last = lines.reduce<ModelLine | undefined>((a, l) => (!a || l.resultsInTurn >= a.resultsInTurn ? l : a), undefined);
+	const reads: Record<string, unknown>[] = calls.map((call, k) => {
+		const result = last?.turnResults?.[k];
+		const next = lines.find(l => l.resultsInTurn === k + 1);
 		const text = result?.text ?? "";
-		const rows = [...text.matchAll(/^\| ([^|]+?) \| ([^|]+?) \| ([^|]+?) \| ([^|]+?) \|/gm)]
-			.map(m => `${m[1]}:${m[2]}`)
-			.filter(r => r !== "id:status" && !r.startsWith("---"));
-		reads.push({
-			url: lines[i].input?.path,
+		const rows = text
+			.split("\n")
+			.map(line => /^(?:\d+:)?\| ([^|]+?) \| ([^|]+?) \|/.exec(line))
+			.filter((m): m is RegExpExecArray => m !== null && m[1] !== "id")
+			.map(m => `${m[1]}:${m[2]}`);
+		return {
+			url: call.input?.path,
 			got: result ? (result.isError ? "ERROR" : "OK") : "NO RESULT",
 			scopeError: /SessionIndexScopeError|has not loaded/.test(text),
-			rows,
-			ms: exec?.ms,
-			execUrl: exec?.url,
-			execError: exec?.isError,
-			modelGapMs: next ? next.t - lines[i].t : undefined,
+			rowCount: result?.rows,
+			chars: result?.chars,
+			rows: rows.slice(0, 40),
+			ms: execs[k]?.ms,
+			execUrl: execs[k]?.url,
+			execError: execs[k]?.isError,
+			modelGapMs: next ? next.t - call.t : undefined,
 			text: text.slice(0, 4000),
-		});
-	}
+		};
+	});
 	out.reads = reads;
 	for (const r of reads) {
 		console.log(
-			`READ ${label} ${variant}${scale ? `-${N}` : ""} ${r.url}: ${r.got}${r.scopeError ? " (SessionIndexScopeError)" : ""} ms=${r.ms ?? "?"} gap=${r.modelGapMs ?? "?"} rows=${JSON.stringify(r.rows)} first=${JSON.stringify(String(r.text).split("\n").slice(0, 2).join(" / ").slice(0, 300))}`,
+			`READ ${label} ${variant}${scale || upscale ? `-${N}` : ""} ${r.url}: ${r.got}${r.scopeError ? " (SessionIndexScopeError)" : ""} ms=${r.ms ?? "?"} gap=${r.modelGapMs ?? "?"} chars=${r.chars ?? "?"} rows(${r.rowCount ?? "?"})=${JSON.stringify(r.rows)} first=${JSON.stringify(String(r.text).split("\n").slice(0, 2).join(" / ").slice(0, 300))}`,
 		);
 	}
 	if (reads.length !== READS.length) {
