@@ -343,14 +343,14 @@ test("a close that waits says which path it waits for, how long, and how many ar
 // only on the backend that did not have the fault is the blind instrument this member is about: so the same cell runs
 // against each row-lease backend a URL is given for, with the hold on the SQL statement itself.
 //
-// WHY IT IS `failing` HERE, MEASURED: on PostgreSQL this close produces NO line in ten seconds. The three waits the
-// manager wraps are not where it stops; it stops earlier, at an await nothing reports (`#closeLocked`'s own drain and
-// the pending append confirmations). That is the case for the store, not the manager, being the one that says a wait
-// is running: a guarantee owned by three call sites holds for three call sites, and twelve others and every caller
-// outside this file get nothing. When the store itself reports (`IndexedSessionStorage.drain` and `drainSessions`),
-// this cell turns red with "marked as failing but it passed": take the marker off, do not delete the cell.
+// MEASURED BEFORE THE STORE SAID ITS OWN WAITS: on PostgreSQL this close produced NO line in ten seconds. It never
+// reached the three waits the manager wrapped: it stopped earlier, in `#closeLocked`'s close of the session's writer,
+// whose flush waits for the held append, and nothing there said anything. That is the case for the store, not the
+// manager, being the one that says a wait is running: a guarantee owned by three call sites held for three call
+// sites, and twelve others and every caller outside this file got nothing. The store now says it in `drain`,
+// `drainSessions` and its writer's flush, and this cell, once marked `failing`, passes on PostgreSQL.
 for (const { adapter, url } of ROW_LEASE_BACKENDS) {
-	(url ? test.failing : test.skip)(
+	(url ? test : test.skip)(
 		`a close waiting on ${adapter} says which path it waits for`,
 		async () => {
 			await using db = await openLeaseDb(adapter, url ?? "");
@@ -371,22 +371,34 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 			const closing = owner.close();
 			try {
 				// Polled with real sleeps, not event-loop turns: the report is on a timer, and a turn-counting wait
-				// gives up before any timer fires.
-				const said = await Promise.race([
+				// gives up before any timer fires. Every line in the window is collected, not the first: the close
+				// is inside the manager's own disk-work queue AND inside the store's writer at the same time, and
+				// which of the two timers fires first is a race this cell must not depend on.
+				const lines: string[] = [];
+				await Promise.race([
 					(async () => {
 						for (;;) {
-							const line = warn.mock.calls
-								.map(call => JSON.stringify(call))
-								.find(call => call.includes("still waiting for the session store"));
-							if (line) return line;
+							lines.length = 0;
+							lines.push(
+								...warn.mock.calls
+									.map(call => JSON.stringify(call))
+									.filter(call => call.includes("still waiting for the session store")),
+							);
+							// Both sayers have spoken: the manager's phase and the store's own writer wait.
+							if (lines.some(line => line.includes("the drain of the writer appending to"))) return;
 							await Bun.sleep(10);
 						}
 					})(),
 					Bun.sleep(10_000).then(() => undefined),
 				]);
-				expect(said).toMatch(/"wait":"the (drain|scan) of/);
+				const said = lines.join("\n");
+				// The invariant first: this close waits, and it is not silent.
 				expect(said).toContain("waitedMs");
 				expect(said).toContain(file);
+				// Then the sayer that owns this wait. The close stops in `#closeLocked`'s writer close, whose flush
+				// waits for the held append; no manager wrapper covers that, so if this line is missing the store
+				// has gone quiet again even while some other phase talks.
+				expect(said).toMatch(/"wait":"the drain of the writer appending to /);
 			} finally {
 				setSessionWaitSaysAfterMs(undefined);
 				hold.open();
