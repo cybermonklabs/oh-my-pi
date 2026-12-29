@@ -15,6 +15,7 @@ import {
 	getBlobsDir,
 	getProjectDir,
 	getSessionsDir,
+	isBunTestRuntime,
 	isEexist,
 	isEnoent,
 	isEnotdir,
@@ -2149,6 +2150,15 @@ export type SessionIdCreation =
  * repointed.
  */
 export class SessionManager {
+	/**
+	 * Whether an open may read a session from its newest compaction's cut on (#loadTranscriptTail), the entries before
+	 * the cut unread. Off: every open reads the whole session, a resume, a switch and a subagent's revive included
+	 * (INFRA-9191; Sami's ruling of 2026-12-29 on INFRA-9347: the resume-record logic is to be deleted). Only the tests
+	 * of that logic turn it on, until it is deleted; `PI_SESSION_READ_FROM_CUT=1` turns it on in the processes and
+	 * workers those tests start. Outside a test runtime (isBunTestRuntime) the variable is ignored, so no omp a user
+	 * runs reads from a cut.
+	 */
+	static readFromCut = isBunTestRuntime() && process.env.PI_SESSION_READ_FROM_CUT === "1";
 	/**
 	 * Which way the loads of session transcripts in this process went: `partial` from the newest compaction on,
 	 * `full` the whole transcript, `history` a completed on-demand splice, and `recovery` a snapshot-proof read
@@ -6836,9 +6846,11 @@ export class SessionManager {
 			const refreshWithRead = readsRefreshing(this.#storage);
 			// An earlier probe is only a strategy hint; the refreshing visit below must read the current bytes.
 			const preloaded = refreshWithRead ? undefined : options?.preloaded;
-			// A refreshing store opens with one refreshing read, so it takes no tail read (#loadTranscriptTail): it
-			// reads the whole session, and its stored row with it.
-			const tailRead = !refreshWithRead;
+			// No open reads a session from its newest compaction's cut (#loadTranscriptTail) unless a test of that logic
+			// asks for it (readFromCut): every one reads the whole session, as a refreshing store's one refreshing read
+			// does. Readers of a session held from the cut on throw SessionHistoryNotLoadedError where they need an
+			// entry before it, and the interactive start had such readers (INFRA-9191).
+			const tailRead = !refreshWithRead && SessionManager.readFromCut;
 			// `gc --archive` leaves cold transcripts gzipped outside the sessions
 			// tree. Bring one back to its own path before anything reads or appends
 			// to it: the writer appends raw JSONL, so a `.jsonl.gz` must never
@@ -6881,10 +6893,11 @@ export class SessionManager {
 					});
 				}
 			}
-			// A session that holds a compaction is read from its newest compaction's cut on, its older entries left
-			// for loadHistory(); an archived copy, and a transcript the caller already read whole, are read whole. So
-			// is one whose claim another process refused: the adoption below moves it to a sibling (or its parent
-			// follow does), published whole, before any await could read the entries before a cut.
+			// With readFromCut, a session that holds a compaction is read from its newest compaction's cut on, its older
+			// entries left for loadHistory(); an archived copy, and a transcript the caller already read whole, are read
+			// whole. So is one whose claim another process refused: the adoption below moves it to a sibling (or its
+			// parent follow does), published whole, before any await could read the entries before a cut.
+			if (!tailRead) logger.debug("Every open reads the whole session", { sessionFile: resolvedSessionFile });
 			const refusedClaim = options?.claimed?.release === null;
 			loaded =
 				(!tailRead || preloaded || resolvedSessionFile !== requestedFile || refusedClaim

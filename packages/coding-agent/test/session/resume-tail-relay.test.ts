@@ -19,6 +19,10 @@ import {
 } from "./resume-tail-fixture";
 import { BOUNDED, FREE, longSession } from "./resume-record-relay-fixture";
 import { HOUR, type RelayReads, relayReads } from "./resume-record-relay-kinds";
+import { readFromCutInThisFile } from "../helpers/read-from-cut";
+
+// These tests exercise opens that read a session from its newest compaction's cut, off in production (INFRA-9191).
+readFromCutInThisFile();
 
 const NOW = Date.parse("2026-12-01T00:00:00.000Z") + 8 * HOUR + 5 * 60_000;
 

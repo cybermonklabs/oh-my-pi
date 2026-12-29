@@ -68,6 +68,10 @@ import {
 } from "./resume-tail-fixture";
 import { reserveWrapped } from "./sql-session-lease-fixture";
 import { raceAfterFirstChunk } from "./chunked-read-race";
+import { readFromCutInThisFile } from "../helpers/read-from-cut";
+
+// These tests exercise opens that read a session from its newest compaction's cut, off in production (INFRA-9191).
+readFromCutInThisFile();
 
 const BACKENDS: ReadonlyArray<{ adapter: SqlSessionStorageAdapter; url: string | undefined }> = [
 	{ adapter: "sqlite", url: "sqlite" },

@@ -40,6 +40,10 @@ import {
 	user,
 	withoutResumeRecords,
 } from "./session/resume-tail-fixture";
+import { readFromCutInThisFile } from "./helpers/read-from-cut";
+
+// These tests exercise opens that read a session from its newest compaction's cut, off in production (INFRA-9191).
+readFromCutInThisFile();
 
 /** The Hindsight server the settings name; the `fetch` spy answers it, so no request leaves the process. */
 const HINDSIGHT_URL = "http://127.0.0.1:1";

@@ -16,6 +16,10 @@ import {
 	resumeHostOpen,
 	type ResumeHostEvent,
 } from "./resume-host-trace";
+import { readFromCutInThisFile } from "../helpers/read-from-cut";
+
+// These tests exercise opens that read a session from its newest compaction's cut, off in production (INFRA-9191).
+readFromCutInThisFile();
 
 let oldTrace: string | undefined;
 let oldGate: string | undefined;

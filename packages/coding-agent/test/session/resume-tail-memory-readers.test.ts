@@ -58,6 +58,10 @@ import {
 } from "../helpers/memory-window-store";
 import { entriesReader, recordTail } from "./reducer-readers";
 import { openAgentSession, openFullReference } from "./resume-tail-fixture";
+import { readFromCutInThisFile } from "../helpers/read-from-cut";
+
+// These tests exercise opens that read a session from its newest compaction's cut, off in production (INFRA-9191).
+readFromCutInThisFile();
 
 await Promise.all([loadMnemopi(), loadMnemopiCore()]);
 registerCarryRule("test.memory-window-padding", "none");
