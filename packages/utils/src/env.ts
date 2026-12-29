@@ -2,6 +2,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { parseEnv } from "node:util";
+import type * as BunFfi from "bun:ffi";
 import {
 	getNativesDir,
 	NATIVES_DIR_HANDOFF_ENV_KEY,
@@ -140,6 +141,17 @@ function readLaunchEnv(): ReadonlyMap<string, string> | undefined {
 
 const launchEnvValues = readLaunchEnv();
 const projectEnvNamesLoadedByOmp = new Set<string>();
+
+/**
+ * What a `Bun.spawn` or `Bun.spawnSync` call without `env` gives its child: Bun's copy of the
+ * environment the thread started with, the project `.env` that Bun autoloads included. Nothing in
+ * the process changes that copy (Bun 1.4.5, measured: after a name was deleted from `process.env`
+ * and `unsetenv` removed it, such a child still got it; a name added to `process.env` did not reach
+ * the child; a Worker started later got the same copy). Taken as this module loads, before omp's own
+ * `.env` merge, it holds the same names (measured), so {@link fillSpawnDefaultEnv} can pass it in
+ * that copy's place.
+ */
+const spawnDefaultEnv: Record<string, string | undefined> = { ...process.env };
 
 /**
  * Whether the test preload (`scripts/test-preload.ts`) ran in this process. It puts
@@ -298,7 +310,104 @@ function filterChildShellEnvInternal(
 	// Last, after dotenv merging: no source (inherited, launcher, or dotenv) may
 	// pin the child shell to the agent's own repository.
 	stripGitRepoLocationEnv(result);
+	// The file names the credential in `env`, though a project `.env` set it and the merge above
+	// took it out of the child's environment.
+	if (namesAuthBrokerCredentialFile(env)) {
+		for (const name of AUTH_BROKER_BEARER_ENV_NAMES) delete result[name];
+	}
 	return result;
+}
+
+/** The variables that hold an auth-broker bearer. */
+const AUTH_BROKER_BEARER_ENV_NAMES = ["OMP_AUTH_BROKER_TOKEN", "PI_AUTH_BROKER_TOKEN", "SAMI_OMP_AUTH_BROKER_TOKEN"];
+
+/** `Bun.spawn` or `Bun.spawnSync`, as far as {@link fillSpawnDefaultEnv} calls them. */
+type SpawnCall = (command: unknown, options?: unknown) => unknown;
+
+/**
+ * Makes `Bun.spawn` and `Bun.spawnSync` of this thread give `env` to a child when the call gives no
+ * `env` (none, or `undefined`), in the array form and in the object form (`{ cmd }`). A call with
+ * its own `env` is passed on unchanged. The pattern of `scripts/test-preload.ts`. A Worker has its
+ * own `Bun`, so each thread that loads this module decides for itself.
+ */
+function fillSpawnDefaultEnv(env: Readonly<Record<string, string | undefined>>): void {
+	const withEnv = (options: unknown): unknown => {
+		if (options === undefined || options === null) return { env };
+		const given = options as { env?: unknown };
+		return given.env === undefined ? { ...given, env } : options;
+	};
+	const wrap =
+		(original: SpawnCall): SpawnCall =>
+		(command, options) =>
+			Array.isArray(command) ? original(command, withEnv(options)) : original(withEnv(command));
+	// One implementation cannot restate Bun's overloads, so each wrapper is cast to the type of the
+	// function it forwards to.
+	Object.assign(Bun, {
+		spawn: wrap(Bun.spawn as unknown as SpawnCall) as unknown as typeof Bun.spawn,
+		spawnSync: wrap(Bun.spawnSync as unknown as SpawnCall) as unknown as typeof Bun.spawnSync,
+	});
+}
+
+/**
+ * Whether omp reads its auth-broker credential from a file under `env`: the test the broker resolver
+ * makes (`resolveAuthBrokerConfig` in `@oh-my-pi/pi-ai/auth-broker/discover`), which reads
+ * `OMP_AUTH_BROKER_TOKEN_FILE` only, set even to an empty value, and never its `PI_` alias. Then omp
+ * reads no bearer variable, so no child needs one: the file is the credential. With only
+ * `PI_AUTH_BROKER_TOKEN_FILE` set, omp uses `OMP_AUTH_BROKER_TOKEN`, and a child omp does too.
+ */
+function namesAuthBrokerCredentialFile(env: Record<string, string | undefined>): boolean {
+	return env.OMP_AUTH_BROKER_TOKEN_FILE !== undefined;
+}
+
+/**
+ * Removes `names` from the environment of the process itself (`environ`), which `process.env` and
+ * `Bun.env` do not reach: native code builds a child's environment from it (the shell `Shell.run`
+ * uses and the terminal `PtySession` opens copy it when they start), and the overlay omp gives such a
+ * child cannot remove a name from it. Bun 1.4.5, measured: deleting a name from `process.env` left
+ * it in both children. Best effort, like `setProcessName`: where `bun:ffi` or the C library is
+ * missing, the environment stays as it is.
+ *
+ * Other threads may read the environment meanwhile. glibc's `unsetenv` (2.39) takes the
+ * environment lock, frees nothing and reallocates nothing: it moves the later entries of the array
+ * back over a removed one. So a `getenv` in another thread reads no freed memory; while the entries
+ * move it can miss one. Where the name is absent it writes nothing, so a thread that loads this
+ * module after another removed the names changes nothing.
+ */
+function unsetProcessEnvironment(names: readonly string[]): void {
+	try {
+		const { dlopen, FFIType, ptr } = require("bun:ffi") as typeof BunFfi;
+		if (process.platform === "win32") {
+			const kernel32 = dlopen("kernel32.dll", {
+				SetEnvironmentVariableW: { args: [FFIType.ptr, FFIType.ptr], returns: FFIType.i32 },
+			});
+			try {
+				// A null value deletes the variable.
+				for (const name of names)
+					kernel32.symbols.SetEnvironmentVariableW(ptr(Buffer.from(`${name}\0`, "utf16le")), null);
+			} finally {
+				kernel32.close();
+			}
+			return;
+		}
+		// Darwin: dyld resolves libSystem from the shared cache. Linux: glibc first, then the generic soname.
+		const candidates =
+			process.platform === "darwin" ? ["libSystem.B.dylib", "/usr/lib/libSystem.B.dylib"] : ["libc.so.6", "libc.so"];
+		for (const candidate of candidates) {
+			try {
+				const libc = dlopen(candidate, { unsetenv: { args: [FFIType.ptr], returns: FFIType.i32 } });
+				try {
+					for (const name of names) libc.symbols.unsetenv(ptr(Buffer.from(`${name}\0`, "utf8")));
+				} finally {
+					libc.close();
+				}
+				return;
+			} catch {
+				// This soname is not on this system; try the next.
+			}
+		}
+	} catch {
+		// No `bun:ffi` or no kernel32: the environment stays as it is.
+	}
 }
 
 /** Filters process env for child shells without launch-cwd dotenv values. */
@@ -457,6 +566,28 @@ for (const file of [projectEnv, agentEnv, piEnv, homeEnv]) {
 			Bun.env[key] = file[key];
 			if (file === projectEnv) projectEnvNamesLoadedByOmp.add(key);
 		}
+	}
+}
+
+// After the merge, which may have named the file or set a bearer: while omp reads its auth-broker
+// credential from a file, no bearer variable stays in its environment, whatever set it (the caller,
+// or a dotenv file that filled a variable the caller cleared). omp then reads none, and every child
+// starts without one: the children of `Bun.$`, `node:child_process` and an `env` built from
+// `process.env`; the native shell and terminal, which copy the C environment; and a `Bun.spawn` or
+// `Bun.spawnSync` call without `env`, which would pass Bun's copy of the environment the thread
+// started with ({@link spawnDefaultEnv}), and now passes that copy without the bearers. Each name
+// leaves the C environment too, though `process.env` lacks it: something may have deleted it there
+// before. Where the copy holds no bearer, the spawn functions stay as Bun made them.
+if (namesAuthBrokerCredentialFile(Bun.env)) {
+	for (const name of AUTH_BROKER_BEARER_ENV_NAMES) {
+		delete Bun.env[name];
+		delete process.env[name];
+	}
+	unsetProcessEnvironment(AUTH_BROKER_BEARER_ENV_NAMES);
+	if (AUTH_BROKER_BEARER_ENV_NAMES.some(name => spawnDefaultEnv[name] !== undefined)) {
+		const env = { ...spawnDefaultEnv };
+		for (const name of AUTH_BROKER_BEARER_ENV_NAMES) delete env[name];
+		fillSpawnDefaultEnv(Object.freeze(env));
 	}
 }
 
