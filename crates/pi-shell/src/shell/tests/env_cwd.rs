@@ -297,6 +297,50 @@ async fn session_env_does_not_export_git_repo_location_overrides() {
 	assert_eq!(fs::read_to_string(&out).expect("probe output"), "unset|kept");
 }
 
+/// A Windows host spells its search path `Path`, and the agent forwards its
+/// host env as `session_env`. The shell imports the name as `PATH`, the
+/// spelling its case-sensitive variables and the extras runner (which reads
+/// `PATH` exactly) use, so a program found only through it runs, by name
+/// and through `env`. `env` runs the file it found, `path-only-probe.exe`
+/// (`exec` adds no extension to a path), by its path spelled with `\` (as
+/// in `exec_runs_a_windows_path_spelled_with_backslashes`). Without its
+/// directory neither finds it.
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_env_path_spelled_path_finds_programs() {
+	let dir = tempfile::tempdir().expect("probe directory");
+	let bin = dir.path().join("bin");
+	fs::create_dir(&bin).expect("bin directory");
+	let system = std::path::PathBuf::from(std::env::var_os("SystemRoot").expect("SystemRoot"));
+	fs::copy(system.join("System32").join("cmd.exe"), bin.join("path-only-probe.exe"))
+		.expect("copy cmd.exe");
+	let host_path = std::env::var("Path").unwrap_or_default();
+	let out = dir.path().join("codes");
+	let command = format!(
+		"path-only-probe /c exit 7; a=$?; env path-only-probe /c exit 7; printf '%s %s' \"$a\" \
+		 \"$?\" > {}",
+		quote_arg(out.to_str().expect("utf8 probe path"))
+	);
+	let run = async |path: String| {
+		let config = ShellConfig {
+			session_env:   Some(HashMap::from([("Path".to_owned(), path)])),
+			snapshot_path: None,
+			minimizer:     None,
+			filesystem:    Fs::native(),
+			seed:          None,
+		};
+		let mut session = create_session(&config).await.expect("create_session");
+		let _ = fs::remove_file(&out);
+		session
+			.run_test(command.clone(), &TestStdio::null())
+			.await
+			.expect("run probe");
+		fs::read_to_string(&out).expect("probe output")
+	};
+	assert_eq!(run(host_path.clone()).await, "127 127", "control: the program is on no path");
+	assert_eq!(run(format!("{};{host_path}", bin.display())).await, "7 7");
+}
+
 /// The per-run env is the command's only: exported to what it runs, then
 /// every name is back to what it was, and shell-owned names are not
 /// overridden.

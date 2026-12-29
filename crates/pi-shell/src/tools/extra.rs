@@ -517,12 +517,13 @@ impl Lookup {
 	}
 
 	/// The program `name` names, with the environment changes `changes`
-	/// applied to the utility's `PATH`.
+	/// applied to the utility's `PATH`: the file that runs, which on Windows
+	/// may be `name` with a `PATHEXT` extension ([`executable`]).
 	fn find(&self, changes: &[EnvChange], name: &OsStr, cwd: &Path) -> io::Result<PathBuf> {
 		if has_separator(name) {
-			return match executable(&cwd.join(name)) {
-				Some(true) => Ok(cwd.join(name)),
-				Some(false) => Err(io::ErrorKind::PermissionDenied.into()),
+			return match executable(cwd.join(name)) {
+				Some((file, true)) => Ok(file),
+				Some((_, false)) => Err(io::ErrorKind::PermissionDenied.into()),
 				None => Err(io::ErrorKind::NotFound.into()),
 			};
 		}
@@ -537,10 +538,9 @@ impl Lookup {
 			.unwrap_or(DEFAULT_PATH);
 		let mut denied = false;
 		for dir in std::env::split_paths(OsStr::new(path)) {
-			let candidate = cwd.join(dir).join(name);
-			match executable(&candidate) {
-				Some(true) => return Ok(candidate),
-				Some(false) => denied = true,
+			match executable(cwd.join(dir).join(name)) {
+				Some((file, true)) => return Ok(file),
+				Some((_, false)) => denied = true,
 				None => {},
 			}
 		}
@@ -598,20 +598,31 @@ fn has_separator(name: &OsStr) -> bool {
 	bytes.contains(&b'/') || (cfg!(windows) && bytes.contains(&b'\\'))
 }
 
-/// `Some(true)` for an executable file at `path`, `Some(false)` for a file
-/// that is not executable, `None` for nothing (or a directory).
+/// The file at `path` and whether it can be executed; `None` for nothing
+/// (or a directory).
 #[cfg(unix)]
-fn executable(path: &Path) -> Option<bool> {
+fn executable(path: PathBuf) -> Option<(PathBuf, bool)> {
 	use std::os::unix::fs::PermissionsExt as _;
-	let meta = std::fs::metadata(path)
+	let meta = std::fs::metadata(&path)
 		.ok()
 		.filter(std::fs::Metadata::is_file)?;
-	Some(meta.permissions().mode() & 0o111 != 0)
+	let runs = meta.permissions().mode() & 0o111 != 0;
+	Some((path, runs))
 }
 
+/// The file at `path`, else `path` with the first extension of the
+/// process's `PATHEXT` (`.exe` & co.) that names a file, as the shell's
+/// own search spells a name. The file found is the one that runs: `exec`
+/// starts a program by the path it is given, and `CreateProcessW` adds no
+/// extension to it.
 #[cfg(not(unix))]
-fn executable(path: &Path) -> Option<bool> {
-	(path.is_file() || path.with_extension("exe").is_file()).then_some(true)
+fn executable(path: PathBuf) -> Option<(PathBuf, bool)> {
+	if path.is_file() {
+		return Some((path, true));
+	}
+	crate::sys::pathext::Pathext::from_env()
+		.resolve(path)
+		.map(|file| (file, true))
 }
 
 #[cfg(test)]
