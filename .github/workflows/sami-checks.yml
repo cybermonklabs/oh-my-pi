@@ -1057,19 +1057,6 @@ jobs:
     timeout-minutes: 90
     env:
       SC_PG_SHARDS: ${{ needs.plan.outputs.pg_shards }}
-    services:
-      postgres:
-        # postgres 16 (docker.io/library/postgres:16, read 2026-12-29). Trust is not on: the tests
-        # open the URL below, and the service holds no data of ours.
-        image: docker.io/library/postgres:16@sha256:8c56a5f8982cf54400049fdfa1887ac6c3894f9a3c2e1c96646a69a7b9751084
-        env:
-          POSTGRES_PASSWORD: sc
-          POSTGRES_DB: sc
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd "pg_isready -U postgres"
-          --health-interval 5s --health-timeout 5s --health-retries 30
     steps:
       # This job's identity, which main's runner retry reads (.github/sami-checks/job-identity.py).
       - name: Job identity
@@ -1106,18 +1093,13 @@ jobs:
       # The databases the tests' other PostgreSQL variables name, each one statement: an admin login
       # (it creates a database per case), and the three collations and the plpgsql-less database the
       # store's own tests ask for. The guards (pg.py PROVIDED) hold this job to every one of them.
-      - name: The databases this row's files ask for
-        run: bash tool/.github/sami-checks/pg-databases.sh
+      # Not a service container: the last direct-leg case of postgres-left-settings.test.ts reads the
+      # server's own log, which needs log_statement, log_parameter_max_length and log_line_prefix the
+      # image's own command cannot take. pg-server.sh starts PostgreSQL 16 with them and writes every
+      # URL into GITHUB_ENV.
+      - name: The PostgreSQL 16 this row's files need
+        run: bash tool/.github/sami-checks/pg-server.sh
       - name: Tests
-        env:
-          OMP_TEST_SQL_POSTGRES_URL: postgres://postgres:sc@127.0.0.1:5432/sc
-          # The tests read this as the same database under a login that may create what a case needs;
-          # the service's `postgres` login is that database's owner and a superuser.
-          OMP_TEST_SQL_POSTGRES_ADMIN_URL: postgres://postgres:sc@127.0.0.1:5432/sc
-          OMP_TEST_SQL_POSTGRES_C_URL: postgres://postgres:sc@127.0.0.1:5432/sc_c
-          OMP_TEST_SQL_POSTGRES_ASCII_URL: postgres://postgres:sc@127.0.0.1:5432/sc_ascii
-          OMP_TEST_SQL_POSTGRES_LATIN1_URL: postgres://postgres:sc@127.0.0.1:5432/sc_latin1
-          OMP_TEST_SQL_POSTGRES_NO_PLPGSQL_URL: postgres://postgres:sc@127.0.0.1:5432/sc_no_plpgsql
         run: bash tool/.github/sami-checks/ts.sh pg "${{ matrix.shard }}"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ always() && needs.plan.outputs.silent != matrix.name }}

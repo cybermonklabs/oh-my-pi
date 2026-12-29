@@ -163,18 +163,21 @@ def check(tree, res_dir, shard, shards):
         for var in PROVIDED:
             if var in line:
                 bad.append(f"a case skipped for {var}, which this job sets: {line.strip()[:200]}")
-    # B. every file of the list must have run something.
+    # B. every file of the list must have run something, unless each of its cases may skip here.
     for f in files:
-        counts = per[f]
+        counts, mine = per[f], [n for path, n, _ in found if path == f]
         if counts["ok"] + counts["failed"] == 0:
-            bad.append(f"{f}: {counts['skipped']} case(s), none of them ran "
-                       f"(the file was not run, or every case of it skipped)")
-    # C. a PostgreSQL case that skipped, with no reason this row allows.
+            why = {allowed_for(n) for n in mine}
+            if None in why or not mine:
+                bad.append(f"{f}: {counts['skipped']} case(s), none of them ran "
+                           f"(the file was not run, or every case of it skipped)")
+            else:
+                print(f"NOTE {f}: no case ran, each allowed: {'; '.join(sorted(why))}")
+    # C. each PostgreSQL case that skipped, with no reason this row allows. Per case: a file that lost
+    # some of its PostgreSQL cases and kept others must be red too.
     for path, name, kind in found:
-        if kind != "skipped" or not re.search(r"postgres|\bpg\b", name, re.I):
-            continue
-        if allowed_for(name) is None:
-            bad.append(f"{path}: a PostgreSQL case skipped and nothing allows it: {name[:160]}")
+        if kind == "skipped" and re.search(r"postgres|\bpg\b", name.replace(path, ""), re.I) and allowed_for(name) is None:
+            bad.append(f"{path}: a PostgreSQL case skipped and nothing allows it: {name.replace(path + ' > ', '')[:300]}")
     ran = sum(c["ok"] + c["failed"] for c in per.values())
     skipped = sum(c["skipped"] for c in per.values())
     print(f"PG shard {shard}/{shards}: {len(files)} files, {reports} reports, {ran} case(s) ran, "
@@ -236,8 +239,10 @@ def selftest():
         log="(skip) the store on postgres > skipped: OMP_TEST_SQL_POSTGRES_URL is not set\n")
     run("B: a file of the list ran nothing", 1, green[:1] + [("test/session/b.test.ts", "x", "skipped")])
     run("B: a file of the list is missing from the report", 1, green[:1])
-    run("C: a PostgreSQL case skipped with no reason", 1,
+    run("C: one PostgreSQL case skipped with no reason, beside others that ran", 1,
         green[:2] + [("test/session/a.test.ts", "the store on postgres reconnects", "skipped")])
+    run("B: a file whose every case may skip here (a standby)", 0,
+        green[:1] + [("test/session/b.test.ts", "the store on its standby answers reads", "skipped")])
     run("C: a PgBouncer case may skip", 0, green + [("test/session/a.test.ts", "postgres through PgBouncer", "skipped")])
     shutil.rmtree(os.path.join(d, "res"), ignore_errors=True)
     os.makedirs(os.path.join(d, "res", "logs"))
