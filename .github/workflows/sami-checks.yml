@@ -291,6 +291,11 @@ on:
         required: false
         default: ""
         type: string
+      e9_ref:
+        description: "The ref the summary takes the tested commit's merge base from: a ts failure the merge base fails too reads KNOWN, naming the base's run"
+        required: false
+        default: "INFRA-3570/e9-composition-sami"
+        type: string
       request_id:
         description: "The id `legion gh` gives a dispatch, which this run's title carries; leave it empty"
         required: false
@@ -1308,6 +1313,19 @@ jobs:
           SC_COMMIT: ${{ needs.plan.outputs.commit }}
           SC_INPUT_PREVIOUS: ${{ inputs.previous }}
         run: python3 tool/.github/sami-checks/sc.py previous-report "$SC/previous"
+      # The report of a run of the tested commit's merge base with the E9 composition (the input
+      # e9_ref), for a ts row's failure that the merge base fails as well: sc.py base-report takes
+      # the merge base from the compare API, which needs no history in this sparse checkout, finds
+      # the newest completed run that tested it and puts that run's results.json in $SC/base beside
+      # about.json, which names the run or says why none could be read. A ts failure no list names
+      # then reads UNKNOWN, never PASS, and so it does when this step fails before about.json.
+      - name: The merge base's report
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SC_COMMIT: ${{ needs.plan.outputs.commit }}
+          SC_E9_REF: ${{ inputs.e9_ref || 'INFRA-3570/e9-composition-sami' }}
+        run: python3 tool/.github/sami-checks/sc.py base-report "$SC/base"
       - name: Summary
         id: summary
         env:
@@ -1325,6 +1343,7 @@ jobs:
           SC_PLANT: ${{ needs.plan.outputs.plant }}
           SC_VERDICT: ${{ github.workspace }}/sc/report/verdict.json
           SC_PREVIOUS: ${{ github.workspace }}/sc/previous
+          SC_BASE: ${{ github.workspace }}/sc/base
           # The result of each job whose findings are units of a Rust row (sc.py
           # RUST_FINDING_STEPS): a job that did not run wrote no findings file and left no gap,
           # and a job that ran and wrote none is UNKNOWN. The cold control's two jobs run on every

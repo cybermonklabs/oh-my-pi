@@ -16,6 +16,8 @@
   sc.py clippy-baseline LOG CRATE DIR METADATA   one crate's findings as clippy-baseline.txt lines (to regenerate it);
                                            a crate not linted whole keeps its baseline lines
   sc.py platforms PC OUT                   one result per platform from platform-checks' pc-report under PC
+  sc.py base-report DIR                    the report of a run of the merge base with E9 (SC_E9_REF), which a ts row's
+                                           failure of the base's own reads KNOWN by (base_report)
   sc.py summary RESULTS BUILD [KNOWN]      the step summary (markdown) on stdout, its verdict line also to $SC_VERDICT;
                                            a row SC_ROWS does not name reads NOT RUN; exit 0 when every row that ran
                                            passed, 1 when it found a fault, else 2 when a row (or the summary) could not be read
@@ -679,6 +681,21 @@ def skip_verdict(res):
 EVENT_START = re.compile(r'\{\s*"type"\s*:')
 # A line of a report that starts a JSON object, whether or not it reaches the `type` key.
 OBJECT_START = re.compile(r'\s*\{\s*"')
+
+
+def cut_short(line):
+    """A line of a report that a write stopped mid-line: it starts a JSON object (or holds the
+    start of a libtest event after a program's text) and does not parse as JSON from there. A line
+    whose JSON is whole is the program's own record, however little a libtest event it is: the ts
+    runners write such lines by the thousand, and naming them would read every ts unit UNKNOWN."""
+    m = EVENT_START.search(line) or OBJECT_START.match(line)
+    if not m:
+        return False
+    try:
+        json.JSONDecoder().raw_decode(line, m.start())
+    except ValueError:
+        return True
+    return False
 
 
 def libtest_event(line):
@@ -1742,11 +1759,13 @@ def passing_outputs(results_dir, unreadable):
                         for n, line in enumerate(fh, 1):
                             ev = libtest_event(line)
                             if ev is None:
-                                # A line that starts a JSON object and does not parse (a write
-                                # that stopped mid-line, wherever it stopped) is this run's
-                                # report, not a test's output: name it, rather than read the unit
-                                # without it. A line that starts no object is the binary's text.
-                                if EVENT_START.search(line) or OBJECT_START.match(line):
+                                # A line that starts a JSON object and does not parse as JSON at
+                                # all (a write that stopped mid-line, wherever it stopped) is this
+                                # run's report cut short: name it, rather than read the unit
+                                # without it. A line that starts no object, and a well-formed JSON
+                                # line that is no libtest event (a ts test's own records), are the
+                                # program's own output and are read by nobody.
+                                if cut_short(line):
                                     unreadable.append(f"{rel}:{n} (a report line that does not parse)")
                                 continue
                             if ev.get("type") == "test" and ev.get("event") == "ok":
@@ -1938,6 +1957,47 @@ def compared_unit(row, unit):
     """The unit a failure is compared in: its own, or `*`, any unit of its row, in ANY_UNIT_ROWS (a
     coding-agent test moves to another shard when a file is added before it)."""
     return "*" if row in ANY_UNIT_ROWS else unit
+
+
+def read_base(path):
+    """The merge base's report for the BASE_COMPARED rows: PATH, the directory sc.py base-report
+    fills (that run's results.json; about.json naming the run, or why none could be read). Returns
+    (index, against, why). index is {(row, unit, test)} of the failures it holds, and against names
+    the report. index is None, and why says why, when there is nothing to compare with: no report
+    named, one the fetch step could not get, a results.json that is missing, does not parse or is no
+    list of unit results, and one that holds no result. A failure of a compared row that the
+    known-failure list does not name then reads UNKNOWN, never PASS and never known."""
+    if not path:
+        return None, "nothing", "no base report was given to the summary (SC_BASE is not set)"
+    about, about_path = {}, os.path.join(path, "about.json")
+    if os.path.exists(about_path):
+        try:
+            about = json.load(open(about_path, encoding="utf-8"))
+            if not isinstance(about, dict):
+                raise ValueError("it is no JSON object")
+        except (OSError, ValueError) as e:
+            return None, path, f"{about_path}, which names the base report, does not parse ({e})"
+    against = about.get("from") or path
+    if about.get("why"):
+        return None, against, about["why"]
+    results_path = os.path.join(path, "results.json")
+    try:
+        base = json.load(open(results_path, encoding="utf-8"))
+    except FileNotFoundError:
+        return None, against, (f"its results.json is not there ({results_path})"
+                               + ("" if about else "; no about.json says why"))
+    except (OSError, ValueError) as e:
+        return None, against, f"its results.json does not parse ({type(e).__name__}: {e})"[:400]
+    if not isinstance(base, list):
+        return None, against, f"its results.json is a JSON {type(base).__name__}, not a list of unit results"
+    if not base:
+        return None, against, "its results.json holds no unit result, so there is nothing to compare with"
+    index = set()
+    for r in base:
+        if isinstance(r, dict) and isinstance(r.get("failures"), list):
+            for f in r["failures"]:
+                index.add((r.get("row"), r.get("unit"), f))
+    return index, against, None
 
 
 def read_previous(path):
@@ -2297,6 +2357,89 @@ def previous_report(out_dir, api=gh_api):
     return done()
 
 
+
+# The rows whose failures the summary compares with a run of the merge base with the E9 composition
+# (base_report): a test row, whose failures are test names. A findings row (checkts) names no test,
+# so nothing of it is compared.
+BASE_COMPARED = ("ts-small", "ts-ca")
+# How many of the newest completed runs are looked through for one of the merge base.
+BASE_RUNS = 100
+
+
+def tested_commit(run):
+    """The commit a sami-checks run tested: a dispatch names it at the end of the run's title
+    (`sami checks <sha>`), and a push tested its own head."""
+    last = ((run.get("display_title") or "").split() or [""])[-1]
+    if len(last) == 40 and all(c in "0123456789abcdef" for c in last):
+        return last
+    return run.get("head_sha") or ""
+
+
+def base_report(out_dir, api=gh_api):
+    """sami-checks.yml's step before the summary: the report of a run of the tested commit's merge
+    base with the E9 composition (SC_E9_REF), which lets a BASE_COMPARED row read a failure of the
+    base's own KNOWN. The merge base comes from the compare API, so the sparse checkout needs no
+    history; the run is the newest completed sami-checks run that tested that commit and still holds
+    an sc-report. Its results.json goes to OUT_DIR beside about.json: {"run", "commit", "url",
+    "from", "why"}. why is null when results.json was written, else why it could not be, and such a
+    failure then reads UNKNOWN, never PASS. The rule reads nothing when the merge base is the tested
+    commit itself (a commit already in E9 would judge its own failures known). API: `gh api`."""
+    import io
+    import zipfile
+    os.makedirs(out_dir, exist_ok=True)
+    about = {"run": None, "commit": None, "url": None, "from": None, "why": None}
+
+    def done(why=None):
+        about["why"] = why
+        with open(os.path.join(out_dir, "about.json"), "w", encoding="utf-8") as f:
+            json.dump(about, f)
+        print(f"BASE {about['from'] or 'no run'}: " + (f"UNKNOWN: {why}" if why else "its results.json is read"))
+        return about
+
+    repo, commit = os.environ.get("GITHUB_REPOSITORY", ""), os.environ.get("SC_COMMIT", "")
+    ref = os.environ.get("SC_E9_REF", "").strip()
+    if not repo or not commit or not ref:
+        return done("this run has no GITHUB_REPOSITORY, SC_COMMIT or SC_E9_REF, so no merge base could be looked for")
+    try:
+        compared = json.loads(api(f"repos/{repo}/compare/{ref}...{commit}"))
+        base = (compared.get("merge_base_commit") or {}).get("sha") or ""
+    except (RuntimeError, ValueError, KeyError, TypeError) as e:
+        return done(f"the merge base of {commit[:12]} and {ref} could not be read: {e}"[:400])
+    if not base:
+        return done(f"the compare of {ref} with {commit[:12]} names no merge base")
+    about["commit"] = base
+    if base == commit:
+        return done(f"the tested commit is itself the merge base with {ref}, so a failure of its own "
+                    "would read as the base's")
+    try:
+        runs = json.loads(api(f"repos/{repo}/actions/workflows/sami-checks.yml/runs"
+                              f"?status=completed&per_page={BASE_RUNS}"))["workflow_runs"]
+    except (RuntimeError, ValueError, KeyError, TypeError) as e:
+        return done(f"the runs of the merge base {base[:12]} could not be listed: {e}"[:400])
+    run = next((r for r in runs if tested_commit(r) == base), None)
+    if run is None:
+        return done(f"none of the newest {len(runs)} completed sami-checks runs tested the merge base {base[:12]}")
+    about.update(run=run["id"], url=run.get("html_url"),
+                 **{"from": f"run {run['id']}, of the merge base {base[:12]} with {ref}"})
+    try:
+        arts = json.loads(api(f"repos/{repo}/actions/runs/{run['id']}/artifacts?name=sc-report&per_page=10"))["artifacts"]
+        live = [a for a in arts if a.get("name") == "sc-report" and not a.get("expired")]
+        if not live:
+            gone = [a for a in arts if a.get("name") == "sc-report"]
+            return done(f"run {run['id']}'s sc-report expired at {gone[0].get('expires_at')} (an sc-report is kept 30 days)" if gone
+                        else f"run {run['id']} has no sc-report artifact (its summary job uploaded none)")
+        data = api(f"repos/{repo}/actions/artifacts/{live[0]['id']}/zip")
+        with zipfile.ZipFile(io.BytesIO(data)) as z:
+            if "results.json" not in set(z.namelist()):
+                return done(f"run {run['id']}'s sc-report holds no results.json "
+                            f"(it holds {', '.join(sorted(z.namelist())) or 'nothing'})")
+            with open(os.path.join(out_dir, "results.json"), "wb") as f:
+                f.write(z.read("results.json"))
+    except (RuntimeError, ValueError, KeyError, TypeError, OSError, zipfile.BadZipFile) as e:
+        return done(f"run {run['id']}'s sc-report could not be read: {e}"[:500])
+    return done()
+
+
 # A unit that counts its findings (its result's `breakdown`) lists this many of each kind (FAILED,
 # KNOWN, UNSORTED) among the summary's details, and its section lists this many lints and files.
 LISTED_PER_KIND = 25
@@ -2333,6 +2476,10 @@ def cmd_summary(results_dir, build_dir, known_path=None):
         where each test has a process of its own (nextest), that process again (record_retry's
         scope): a retry of a test alone from a shared process does not show the race of the full run."""
         why = known_reason(known, row, r["who"], r["unit"], f)
+        if why is None and row in BASE_COMPARED and base_index is not None and (row, r["unit"], f) in base_index:
+            # The merge base with E9 fails this test too, so it is no finding of the tested commit.
+            why = f"it fails at the merge base with E9 as well ({base_from})"
+            return why, f"KNOWN ({why})"
         tries = r.get("retries", {}).get(f, [])
         outcomes = [t["outcome"] for t in tries]
 
@@ -2388,6 +2535,14 @@ def cmd_summary(results_dir, build_dir, known_path=None):
     except Exception as e:
         prev_index, prev_rows = None, None
         prev_from, prev_why = os.environ.get("SC_PREVIOUS") or "nothing", f"reading it failed ({type(e).__name__}: {e})"[:400]
+    # The merge base's report, for a failure of a BASE_COMPARED row that the base fails too
+    # (read_base). A base that could not be read leaves such a failure UNKNOWN, never PASS: nothing
+    # here stops the summary, as nothing here is a list the tested commit is judged by.
+    try:
+        base_index, base_from, base_why = read_base(os.environ.get("SC_BASE"))
+    except Exception as e:
+        base_index, base_from = None, os.environ.get("SC_BASE") or "nothing"
+        base_why = f"reading it failed ({type(e).__name__}: {e})"[:400]
     first_seen = []
     lines = []
     commit = os.environ.get("SC_COMMIT", "?")
@@ -2460,6 +2615,12 @@ def cmd_summary(results_dir, build_dir, known_path=None):
                                                        "were not linted, each named below")
                 else:
                     r = dict(r, status="KNOWN")
+            # A failure of a compared row that no list names and no base report could judge is not a
+            # finding this run read: the unit is UNKNOWN by name, never FAIL on an unmade comparison.
+            if (r["status"] == "FAIL" and key in BASE_COMPARED and base_index is None
+                    and any(failure_reason(r, key, f)[0] is None for f in r["failures"])):
+                r = dict(r, status="UNKNOWN",
+                         note=f"a failure here could not be compared with the merge base with E9 ({base_from}): {base_why}")
             rs.append(r)
         if key in notes and not units:
             verdict, counts = "UNKNOWN", "-"
@@ -4677,14 +4838,15 @@ def selftest():
     truncated_out = text_out + cut_line + "\n"
     key_cut_out = text_out + key_cut_line + "\n"
     falsey_out = "".join(json.dumps(dict(probe_ok, stdout=v)) + "\n" for v in (False, 0, [], {}, None))
-    plain_out = "running 2 tests\n" + text_out + "test probe::prints ... ok\n" + text_out
+    plain_out = ("running 2 tests\n" + text_out + "test probe::prints ... ok\n" + text_out
+                 + json.dumps({"level": "info", "msg": "a record of the runner's own"}) + "\n")
     silent_out = json.dumps(probe_ok) + "\n" + text_out
     fault_out = json.dumps(dict(probe_ok, stdout=nm_said + "\n")) + "\n" + cut_line + "\n"
     step_cases["a truncated event, the row planned"] = ({}, False, None, None, None, planned, {probe_log: truncated_out})
     step_cases["a truncated event, the row not planned"] = ({}, False, None, None, None, "set-runner,checkts", {probe_log: truncated_out})
     step_cases["an event cut inside the type key, the row planned"] = ({}, False, None, None, None, planned, {probe_log: key_cut_out})
     step_cases["false, 0, [], {} and null as stdout, the row planned"] = ({}, False, None, None, None, planned, {probe_log: falsey_out})
-    step_cases["ordinary text beside the events, the row planned"] = ({}, False, None, None, None, planned, {probe_log: plain_out})
+    step_cases["ordinary text and whole JSON records beside the events, the row planned"] = ({}, False, None, None, None, planned, {probe_log: plain_out})
     step_cases["no stdout at all, the row planned"] = ({}, False, None, None, None, planned, {probe_log: silent_out})
     step_cases["a fault beside an unreadable event, the row planned"] = ({}, False, None, None, None, planned, {probe_log: fault_out})
     # A skip-forms list the step cannot read stops it on any plan: the tested commit holding no such
@@ -4732,14 +4894,14 @@ def selftest():
                              ("5 report(s) could not be read", "probe.log:1 (`stdout` is bool, not text)",
                               "probe.log:2 (`stdout` is int, not text)", "probe.log:3 (`stdout` is list, not text)",
                               "probe.log:4 (`stdout` is dict, not text)", "probe.log:5 (`stdout` is NoneType, not text)")),
-                            ("ordinary text beside the events, the row planned", ("report(s) could not be read",)),
+                            ("ordinary text and whole JSON records beside the events, the row planned", ("report(s) could not be read",)),
                             ("no stdout at all, the row planned", ("report(s) could not be read",)),
                             ("a fault beside an unreadable event, the row planned", ("report(s) could not be read",)))},
           {"a truncated event, the row planned": (2, "UNKNOWN", "UNKNOWN", "PASS", True),
            "a truncated event, the row not planned": (0, "PASS", None, "PASS", False),
            "an event cut inside the type key, the row planned": (2, "UNKNOWN", "UNKNOWN", "PASS", True),
            "false, 0, [], {} and null as stdout, the row planned": (2, "UNKNOWN", "UNKNOWN", "PASS", True),
-           "ordinary text beside the events, the row planned": (0, "PASS", "PASS", "PASS", False),
+           "ordinary text and whole JSON records beside the events, the row planned": (0, "PASS", "PASS", "PASS", False),
            "no stdout at all, the row planned": (0, "PASS", "PASS", "PASS", False),
            "a fault beside an unreadable event, the row planned": (1, "FAIL", "FAIL", "PASS", False)})
     # The rust-test-compare job's comparison step, run as that job runs it, reads the tested commit's
@@ -6396,9 +6558,11 @@ def selftest():
             json.dump(about, open(os.path.join(prev3, "about.json"), "w"))
         return prev3
 
-    def summary3(previous, plant_env="", rows_env=None, rust_env="rust_test=failure rust_test_macos=success"):
-        """cmd_summary on res3 against PREVIOUS (SC_PREVIOUS; None: unset): (its summary, its verdict record)."""
-        env = dict(SC_PLANT=plant_env, SC_VERDICT=vfile, SC_ROWS=rows_env, SC_RUST_TESTS=rust_env, SC_PREVIOUS=previous)
+    def summary3(previous, plant_env="", rows_env=None, rust_env="rust_test=failure rust_test_macos=success", base=None):
+        """cmd_summary on res3 against PREVIOUS (SC_PREVIOUS; None: unset) and BASE (SC_BASE, the
+        merge base's report; None: unset): (its summary, its verdict record)."""
+        env = dict(SC_PLANT=plant_env, SC_VERDICT=vfile, SC_ROWS=rows_env, SC_RUST_TESTS=rust_env, SC_PREVIOUS=previous,
+                   SC_BASE=base)
         kept_env = {k: os.environ.get(k) for k in env}
         for k, v in env.items():
             if v is None:
@@ -6500,6 +6664,44 @@ def selftest():
     check("finding_keys: a CHANGELOG counts each kind of rewrite it needs",
           finding_keys("changelog", clog3.format(2)), {"packages/y/CHANGELOG.md: removed empty heading(s)": 2,
                                                        "packages/y/CHANGELOG.md: collapsed release(s)": 3})
+    # A ts row's failure that the tested commit's merge base with E9 fails as well is the base's,
+    # not this commit's: it reads KNOWN, naming the run the comparison read (read_base). A failure
+    # the base does not have still FAILs, whatever else the base fails; a row that is no test row
+    # (set-runner here, and checkts) is never compared, so its failure stays FAIL even when the
+    # base report holds it; and a base report that could not be read leaves the failure UNKNOWN,
+    # named, never PASS and never known.
+    base3dir = prev3 + "-base"
+    from_base3 = "run 2 (a hand-made merge base), of bbbbbbbbbbbb"
+
+    def base3(results=None, about=None):
+        """A merge base's report in base3dir: results.json (RESULTS) and about.json (ABOUT)."""
+        shutil.rmtree(base3dir, ignore_errors=True)
+        os.makedirs(base3dir)
+        if results is not None:
+            json.dump(results, open(os.path.join(base3dir, "results.json"), "w"))
+        if about is not None:
+            json.dump(about, open(os.path.join(base3dir, "about.json"), "w"))
+        return base3dir
+
+    base_read = {}
+    for label, base3arg in (
+            ("the base fails the same test", lambda: base3([unit3(ca3[0], ["moved::t"]), unit3(set3, ["standing::t", "newly::t"])],
+                                                           {"from": from_base3})),
+            ("the base fails another test", lambda: base3([unit3(ca3[0], ["elsewhere::t"])], {"from": from_base3})),
+            ("the base fails it in another unit", lambda: base3([unit3(ca3[1], ["moved::t"])], {"from": from_base3})),
+            ("no base report", lambda: None),
+            ("a base report the step could not get", lambda: base3(None, {"from": from_base3, "why": "run 2's sc-report expired"}))):
+        out3b, rec3b = summary3(previous3(prev_units3), base=base3arg())
+        rows3b = rec3b.get("rows") or {}
+        base_read[label] = (rows3b.get("ts-ca"), rows3b.get("set-runner"), from_base3 in out3b)
+    check("summary: a ts failure the merge base fails too reads KNOWN by the base's run, one it does not have still FAILs, "
+          "a row that is no test row is never compared, and a base report that could not be read reads UNKNOWN, never PASS",
+          base_read,
+          {"the base fails the same test": ("KNOWN", "FAIL", True),
+           "the base fails another test": ("FAIL", "FAIL", False),
+           "the base fails it in another unit": ("FAIL", "FAIL", False),
+           "no base report": ("UNKNOWN", "FAIL", False),
+           "a base report the step could not get": ("UNKNOWN", "FAIL", True)})
     # A previous report that could not be read is UNKNOWN, naming why, never an empty first_seen: none
     # named, its results.json missing, one that does not parse, one that holds no result or no unit
     # results, and the fetch step's own reason (about.json).
@@ -6698,6 +6900,59 @@ def selftest():
           (None, "none of the newest 2 completed sami-checks runs on a push of release-candidate is a run before this one, of another commit"))
     check("previous-report: the list of runs could not be read", fetch({})[:2],
           (None, f"the previous run could not be found: gh api {runs_at} exited 1: gh: Not Found (HTTP 404)"))
+    # base-report, the step that fetches it: the newest completed run that tested the merge base,
+    # which the compare API names without a fetch. A merge base that is the tested commit itself
+    # (a member already composed into E9) reads nothing, so that no commit judges its own failures.
+    base_runs_at = f"repos/o/r/actions/workflows/sami-checks.yml/runs?status=completed&per_page={BASE_RUNS}"
+    base_arts_at = "repos/o/r/actions/runs/{}/artifacts?name=sc-report&per_page=10"
+
+    def base_arts(i, expired=False):
+        return {"artifacts": [{"id": 50 + i, "name": "sc-report", "expired": expired, "expires_at": "2026-12-01T00:00:00Z"}]}
+
+    def base_run(i, sha):
+        return {"id": i, "head_sha": "d" * 40, "display_title": f"sami checks {sha * 40}",
+                "html_url": f"https://github.com/o/r/actions/runs/{i}"}
+
+    base_good = {"repos/o/r/compare/e9...{}".format("c" * 40): {"merge_base_commit": {"sha": "b" * 40}},
+                 base_runs_at: {"workflow_runs": [base_run(200, "c"), base_run(199, "b"), base_run(198, "b")]},
+                 base_arts_at.format(199): base_arts(199),
+                 "repos/o/r/actions/artifacts/249/zip": zipped({"results.json": json.dumps([unit3(ca3[0], ["moved::t"])])})}
+    fetched_base = os.path.join(d, "fetched-base")
+
+    def fetch_base(routes, commit="c" * 40, ref="e9"):
+        shutil.rmtree(fetched_base, ignore_errors=True)
+        env = dict(GITHUB_REPOSITORY="o/r", SC_COMMIT=commit, SC_E9_REF=ref)
+        kept_env = {k: os.environ.get(k) for k in env}
+        os.environ.update(env)
+        try:
+            with contextlib.redirect_stdout(io.StringIO()):
+                about = base_report(fetched_base, fake_api(routes))
+        finally:
+            for k, v in kept_env.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+        return about["run"], about["why"], sorted(os.listdir(fetched_base))
+
+    own_base = dict(base_good, **{"repos/o/r/compare/e9...{}".format("c" * 40): {"merge_base_commit": {"sha": "c" * 40}}})
+    check("base-report: the newest completed run of the merge base, and no run of a commit that is its own merge base",
+          {"a merge base with a run": fetch_base(base_good),
+           "the tested commit is the merge base": fetch_base(own_base),
+           "no run of the merge base": fetch_base(dict(base_good, **{base_runs_at: {"workflow_runs": [base_run(200, "c")]}})),
+           "the merge base's sc-report expired": fetch_base(dict(base_good, **{base_arts_at.format(199): base_arts(199, expired=True)})),
+           "the compare could not be read": fetch_base({k: v for k, v in base_good.items() if not k.startswith("repos/o/r/compare")})},
+          {"a merge base with a run": (199, None, ["about.json", "results.json"]),
+           "the tested commit is the merge base":
+               (None, "the tested commit is itself the merge base with e9, so a failure of its own would read as the base's",
+                ["about.json"]),
+           "no run of the merge base": (None, "none of the newest 1 completed sami-checks runs tested the merge base bbbbbbbbbbbb",
+                                        ["about.json"]),
+           "the merge base's sc-report expired":
+               (199, "run 199's sc-report expired at 2026-12-01T00:00:00Z (an sc-report is kept 30 days)", ["about.json"]),
+           "the compare could not be read":
+               (None, "the merge base of cccccccccccc and e9 could not be read: gh api repos/o/r/compare/e9..."
+                + "c" * 40 + " exited 1: gh: Not Found (HTTP 404)", ["about.json"])})
     check("previous-report: the run the dispatch input names", fetch(dict(good, **{"repos/o/r/actions/runs/97": gh_run(97, "a")}), "97"),
           (97, None, ["about.json", "results.json"]))
     check("previous-report: a named run that is not there", fetch(good, "7")[:2],
@@ -8443,6 +8698,8 @@ def main(argv):
         print(json.dumps(parse_subagent_memory(*a)))
     elif c == "subagent-memory-plant":
         cmd_subagent_memory_plant(*a)
+    elif c == "base-report":
+        base_report(*a)
     elif c == "previous-report":
         previous_report(*a)
     elif c == "rust-findings":
