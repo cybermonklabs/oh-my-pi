@@ -5518,7 +5518,18 @@ export class SessionMaintenance {
 				message: args.followingMessage,
 			});
 		}
-		const rebuilt = buildSessionContext(projected, undefined, undefined, this.#contextBuildOptions);
+		// An empty leaf id stops the walk at the new compaction. A synthetic id already in the branch or
+		// referenced by its first entry can also change where the walk stops.
+		const projectedLeafId = projected.at(-1)!.id;
+		const isPath =
+			!!leaf.id &&
+			branch.every(entry => entry.id !== pending.id && entry.id !== projectedLeafId) &&
+			branch[0]?.parentId !== pending.id &&
+			branch[0]?.parentId !== projectedLeafId;
+		const rebuilt = buildSessionContext(projected, undefined, undefined, {
+			...this.#contextBuildOptions,
+			...(isPath ? { branch: projected } : {}),
+		});
 		return nonMessageTokens + this.#countProjectedMessages(rebuilt.messages, projected);
 	}
 

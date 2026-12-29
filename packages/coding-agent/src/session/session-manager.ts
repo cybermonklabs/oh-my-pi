@@ -926,6 +926,7 @@ class BranchPositionTable implements BranchPositions {
 interface BranchMemo extends BranchFacts {
 	leaf: string | null | undefined;
 	generation: number;
+	links: number;
 	readonly branch: SessionEntry[];
 	readonly compactions: number[];
 	readonly positions: BranchPositionTable;
@@ -1003,6 +1004,9 @@ function targetsNoting(targets: EntryPatchTargets, looked: Set<SessionEntry>): E
 		},
 	};
 }
+
+/** A failed batch can relink entries shared with another session, including a clone. */
+let entryLinkEpoch = 0;
 
 /**
  * Maintains the derived views over a session's entry list: id lookup, the
@@ -1102,16 +1106,22 @@ export class SessionEntryIndex {
 	insert(entry: SessionEntry): void {
 		const previousLeaf = this.#leaf;
 		const isNew = !this.#entriesById.has(entry.id);
-		this.#entriesById.set(entry.id, entry);
 		// Late usage is physically last but replays to the active leaf captured at append time.
 		const nextLeaf = sessionEntryLeafId(entry);
-		this.#leaf = nextLeaf;
-		this.#generation++;
 		const cache = this.#branchCache;
 		const current =
-			isNew && cache !== undefined && cache.generation === this.#generation - 1 && cache.leaf === previousLeaf;
-		let extended = false;
-		if (current && nextLeaf === entry.id && entry.parentId === previousLeaf && entry.parentId !== null) {
+			isNew && cache !== undefined && cache.generation === this.#generation && cache.leaf === previousLeaf;
+		// Validate against the index before insertion: the new entry can supply the first entry's missing parent.
+		const extended =
+			current &&
+			nextLeaf === entry.id &&
+			!!entry.parentId &&
+			entry.parentId === previousLeaf &&
+			this.#linksHold(cache);
+		this.#entriesById.set(entry.id, entry);
+		this.#leaf = nextLeaf;
+		this.#generation++;
+		if (extended) {
 			const position = cache.branch.push(entry) - 1;
 			// The part from the cut a reader holds grows in the same step, as the branch view it is part of does.
 			cache.fromCut?.view.push(entry);
@@ -1124,11 +1134,11 @@ export class SessionEntryIndex {
 			if (isRolloverRequestEntry(entry)) cache.requests.push(position);
 			cache.leaf = entry.id;
 			cache.generation = this.#generation;
-			extended = true;
 		} else if (
 			current &&
 			nextLeaf === previousLeaf &&
 			nextLeaf !== entry.id &&
+			cache.links === entryLinkEpoch &&
 			// A walk from the leaf would now reach the entry only as the parent the branch's first entry lacks.
 			cache.branch[0]?.parentId !== entry.id
 		) {
@@ -1406,7 +1416,7 @@ export class SessionEntryIndex {
 	 */
 	#memo(fenced: boolean): BranchMemo {
 		let memo = this.#branchCache;
-		if (memo === undefined || memo.generation !== this.#generation) {
+		if (memo === undefined || memo.generation !== this.#generation || !this.#linksHold(memo)) {
 			const leaf = this.#leaf ? this.#entriesById.get(this.#leaf) : undefined;
 			const branch = leaf ? branchPath(leaf, this.#entriesById) : [];
 			let fork = -1;
@@ -1416,6 +1426,7 @@ export class SessionEntryIndex {
 			memo = this.#branchCache = {
 				leaf: this.#leaf,
 				generation: this.#generation,
+				links: entryLinkEpoch,
 				branch,
 				...branchFactsOf(branch),
 				fork,
@@ -1424,6 +1435,21 @@ export class SessionEntryIndex {
 		const head = memo.branch[0];
 		if (fenced && this.#fence && head?.parentId && !this.#entriesById.has(head.parentId)) this.#fence.crossed(head);
 		return memo;
+	}
+
+	/** Revalidate shared links once per rollback and keep a live view when they still describe the same path. */
+	#linksHold(memo: BranchMemo): boolean {
+		if (memo.links === entryLinkEpoch) return true;
+		const branch = memo.branch;
+		for (let index = branch.length - 1; index > 0; index--) {
+			const parentId = branch[index]!.parentId;
+			if (!parentId || this.#entriesById.get(parentId) !== branch[index - 1]) return false;
+		}
+		const parentId = branch[0]?.parentId;
+		// The walk stops if the parent id is empty, missing, or has already been visited.
+		if (parentId && this.#entriesById.has(parentId) && memo.positions.get(parentId) === undefined) return false;
+		memo.links = entryLinkEpoch;
+		return true;
 	}
 
 	/**
@@ -7215,6 +7241,7 @@ export class SessionManager {
 			return id;
 		};
 		const retained = this.#entries.filter(entry => !batch.entryIds.has(entry.id));
+		entryLinkEpoch++;
 		for (const entry of retained) {
 			entry.parentId = retainedAncestor(entry.parentId);
 			// An off-branch entry captured a staged leaf; keep it pointing at a surviving entry.
@@ -13742,6 +13769,7 @@ export class SessionManager {
 			? buildSessionContext(this.#entries, this.#index.leafId(), this.#index.entriesById(), {
 					...buildOptions,
 					fence: this.#index.fence(),
+					branch: this.#index.branchView(false),
 				})
 			: this.readReducer(modelContextReducer, buildOptions);
 		if (stale) {

@@ -367,6 +367,12 @@ export interface BuildSessionContextOptions {
 	 * a compaction's cut on passes one that throws there ({@link PathFence}).
 	 */
 	fence?: PathFence;
+	/**
+	 * The path `branchPath` would walk from the selected leaf, with each entry linked to its predecessor
+	 * and each id appearing once. The build snapshots this path when its last entry is the leaf in `byId`,
+	 * or when `byId` is omitted and this path is `entries` itself and ends at the selected leaf.
+	 */
+	branch?: readonly SessionEntry[];
 }
 
 /**
@@ -620,14 +626,6 @@ export function buildSessionContext(
 	byId?: Map<string, SessionEntry>,
 	options?: BuildSessionContextOptions,
 ): SessionContext {
-	// Build uuid index if not available
-	if (!byId) {
-		byId = new Map<string, SessionEntry>();
-		for (const entry of entries) {
-			byId.set(entry.id, entry);
-		}
-	}
-
 	// An explicit null or a replayed clear marker selects no active branch.
 	const resolvedLeafId = leafId === undefined ? resolveSessionLeafId(entries) : leafId;
 	if (resolvedLeafId === null) {
@@ -640,24 +638,49 @@ export function buildSessionContext(
 			mode: "none",
 		};
 	}
-	let leaf = byId.get(resolvedLeafId);
-	if (!leaf && leafId !== undefined) {
-		// An explicitly requested leaf is unavailable: use the replayed leaf, never a trailing usage marker.
-		const replayedLeafId = resolveSessionLeafId(entries);
-		leaf = replayedLeafId === null ? undefined : byId.get(replayedLeafId);
+	const held = options?.branch;
+	const heldLeaf = held?.at(-1);
+	let path: readonly SessionEntry[];
+	if (
+		held &&
+		heldLeaf !== undefined &&
+		heldLeaf.id === resolvedLeafId &&
+		(byId ? byId.get(resolvedLeafId) === heldLeaf : held === entries)
+	) {
+		// A frame resolver can append to the manager's memo during this build.
+		path = held.slice();
+		if (options?.fence) {
+			const first = path[0]!;
+			const parentId = first.parentId;
+			if (parentId && !(byId ? byId.has(parentId) : entries.some(entry => entry.id === parentId))) {
+				options.fence.crossed(first);
+			}
+		}
+	} else {
+		if (!byId) {
+			byId = new Map<string, SessionEntry>();
+			for (const entry of entries) {
+				byId.set(entry.id, entry);
+			}
+		}
+		let leaf = byId.get(resolvedLeafId);
+		if (!leaf && leafId !== undefined) {
+			// An explicitly requested leaf is unavailable: use the replayed leaf, never a trailing usage marker.
+			const replayedLeafId = resolveSessionLeafId(entries);
+			leaf = replayedLeafId === null ? undefined : byId.get(replayedLeafId);
+		}
+		if (!leaf) {
+			return {
+				messages: [],
+				thinkingLevel: "off",
+				serviceTier: undefined,
+				models: {},
+				injectedTtsrRules: [],
+				mode: "none",
+			};
+		}
+		path = branchPath(leaf, byId, options?.fence);
 	}
-	if (!leaf) {
-		return {
-			messages: [],
-			thinkingLevel: "off",
-			serviceTier: undefined,
-			models: {},
-			injectedTtsrRules: [],
-			mode: "none",
-		};
-	}
-
-	const path = branchPath(leaf, byId, options?.fence);
 
 	// Extract settings and find compaction
 	let thinkingLevel: string | undefined = "off";
