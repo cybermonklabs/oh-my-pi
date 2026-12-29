@@ -5893,6 +5893,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#recovery.rateLimitEnd;
 	}
 
+	/**
+	 * Whether `message`, as a run's end carries it, is a failed attempt that a stop ended during its wait for a retry;
+	 * RPC mode reports that turn as aborted.
+	 */
+	isStoppedAttempt(message: AssistantMessage): boolean {
+		return this.#recovery.isStoppedAttempt(message);
+	}
+
 	/** Records and announces a refused request of this session's own agent loop. */
 	reportCostCapRefusal(refusal: CostCapRefusal): void {
 		this.#costCapRefusal = refusal;
@@ -7086,9 +7094,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// (`#lastAssistantMessage`, the copy live history and the transcript hold), not the loop's own
 		// object in `event.messages`: recovery edits that turn and finds it in live history by identity.
 		// Taken now, before a newer loop's `message_end` replaces it.
-		const lastAssistantMessage =
-			this.#lastAssistantMessage ??
-			event.messages.findLast((message): message is AssistantMessage => message.role === "assistant");
+		const loopAnswer = event.messages.findLast(
+			(message): message is AssistantMessage => message.role === "assistant",
+		);
+		const lastAssistantMessage = this.#lastAssistantMessage ?? loopAnswer;
+		if (lastAssistantMessage && loopAnswer) this.#recovery.noteLoopAnswer(lastAssistantMessage, loopAnswer);
 		this.#lastAssistantMessage = undefined;
 		const endSnapshot: DeferredAgentEnd = {
 			event,

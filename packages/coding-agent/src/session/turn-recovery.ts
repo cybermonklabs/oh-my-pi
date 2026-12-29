@@ -1012,6 +1012,12 @@ export class TurnRecovery {
 	 */
 	#rateLimitWaitedMs = 0;
 	#rateLimitEnd: RateLimitEnd | undefined;
+	/**
+	 * One mark for each answer that ended a loop, shared by the loop's own message and the copy live history holds. A
+	 * history rewrite can change that copy's content, so only the shared mark tells that both are one attempt. It
+	 * refers to neither, so neither keeps the other in memory.
+	 */
+	readonly #attemptMarks = new WeakMap<AssistantMessage, { stopped: boolean }>();
 	/** Per-model account walk allowance, snapshotted once and cleared when the retry saga ends. */
 	readonly #accountPolicyRotationsRemaining = new Map<string, number>();
 	#requestBodyReadTimeoutRecoveryPromptSequence: number | undefined;
@@ -1516,6 +1522,25 @@ export class TurnRecovery {
 	/** The latest turn the limit on its rate-limit waits ended after its provider named a time for a new try. */
 	get rateLimitEnd(): RateLimitEnd | undefined {
 		return this.#rateLimitEnd;
+	}
+
+	/** Whether `message` is a failed attempt that a stop ended during its wait for a retry; its turn is aborted, not failed. */
+	isStoppedAttempt(message: AssistantMessage): boolean {
+		return this.#attemptMarks.get(message)?.stopped === true;
+	}
+
+	/** Records that `loopAnswer`, the loop's own message, and `held`, the copy live history holds, are one attempt. */
+	noteLoopAnswer(held: AssistantMessage, loopAnswer: AssistantMessage): void {
+		this.#attemptMarks.set(loopAnswer, this.#attemptMark(held));
+	}
+
+	#attemptMark(message: AssistantMessage): { stopped: boolean } {
+		let mark = this.#attemptMarks.get(message);
+		if (!mark) {
+			mark = { stopped: false };
+			this.#attemptMarks.set(message, mark);
+		}
+		return mark;
 	}
 
 	/** Handles empty terminal assistant turns and schedules bounded recovery. */
@@ -5609,6 +5634,7 @@ export class TurnRecovery {
 	 * follows it in the session file.
 	 */
 	async #recordStoppedTurn(failed: AssistantMessage): Promise<void> {
+		this.#attemptMark(failed).stopped = true;
 		await this.persistTerminalEmptyErrorTurn(failed);
 		this.#host.appendSessionMessage(createTurnAbortRecord(failed, RETRY_CANCELLED, Date.now()));
 	}

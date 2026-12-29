@@ -11,7 +11,8 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import { refusedOrAnswered } from "../helpers/rate-limit-refusal";
 
 // Real RPC mode over a session whose model refuses every request with a 429 that states a wait of 3 s. The settings
-// arrive as JSON in argv, and make that wait too long, so a turn ends at its first refusal.
+// arrive as JSON in argv, and make that wait too long, so a turn ends at its first refusal. With "partial" after them,
+// the 429 comes after a thought and the start of an answer.
 const cwd = process.cwd();
 const authStorage = await AuthStorage.create(path.join(cwd, "auth.db"));
 authStorage.keys.setRuntime("anthropic", "test-key");
@@ -19,7 +20,17 @@ const agent = new Agent({
 	getApiKey: () => "test-key",
 	initialState: { model: getBundledModel("anthropic", "claude-sonnet-4-5")!, systemPrompt: [], tools: [] },
 	convertToLlm,
-	streamFn: model => refusedOrAnswered(model, 3),
+	streamFn: model =>
+		refusedOrAnswered(
+			model,
+			3,
+			process.argv[3] === "partial"
+				? [
+						{ type: "thinking", thinking: "Hm." },
+						{ type: "text", text: "It starts" },
+					]
+				: [],
+		),
 });
 const session = new AgentSession({
 	agent,
