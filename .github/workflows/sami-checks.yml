@@ -1345,10 +1345,15 @@ jobs:
           python3 tool/.github/sami-checks/sc.py rust-findings "$SC/findings" "$SC/results/sc-res-rust-findings" ||
             echo "::error title=rust-findings::sc.py rust-findings failed, so the Rust rows' findings were not compared with the previous cut's"
           rc=0
-          # The run-time half of skip-forms, a unit of its row: a result the summary reads like any other
-          # (no file, as when this command fails, reads UNKNOWN).
-          python3 tool/.github/sami-checks/sc.py skip-lines "$SC/results" "$SC_TREE/.github/sami-checks/skip-forms-not-markers.txt" \
-            > "$SC/results/sc-skip-lines/skip-lines.json" || echo "::error title=skip-lines::sc.py skip-lines failed; its unit reads UNKNOWN"
+          # The run-time half of skip-forms, a unit of its row, which the summary reads with every
+          # other result (a findings file cut short reads UNKNOWN). This command fails when it
+          # cannot read the tested commit's list, which then judges none of its prints, or the
+          # results it was told to read: either way the step stops by name, with no verdict, as it
+          # does below for a known-failure list it cannot read.
+          not_markers=$SC_TREE/.github/sami-checks/skip-forms-not-markers.txt
+          python3 tool/.github/sami-checks/sc.py skip-lines "$SC/results" "$not_markers" \
+            > "$SC/results/sc-skip-lines/skip-lines.json" ||
+            { echo "::error title=skip-lines::sc.py skip-lines failed (above) on $not_markers, so the summary stops with UNKNOWN (exit 2) and writes no verdict"; exit 2; }
           known=$SC_TREE/.github/sami-checks/known-failures.txt
           [ -f "$known" ] || echo "::warning title=known failures::the tested commit $SC_COMMIT has no .github/sami-checks/known-failures.txt here, so the summary stops with UNKNOWN (exit 2) and writes no verdict"
           python3 tool/.github/sami-checks/sc.py summary "$SC/results" "$SC/build" "$known" > "$SC/report/summary.md" || rc=$?

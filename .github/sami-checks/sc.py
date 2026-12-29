@@ -4588,6 +4588,10 @@ def selftest():
     nm_entry = f"crates/probe/src/lib.rs\t{nm_said}\tselftest: no skip\n"
     step_cases["skip-lines, the tree's list"] = ({}, False, None, ({not_markers_rel: "# none\n"}, {not_markers_rel: nm_entry}), nm_said)
     step_cases["skip-lines, the tool's list"] = ({}, False, None, ({not_markers_rel: nm_entry}, {not_markers_rel: "# none\n"}), nm_said)
+    # A list the step cannot read judges no skip print of the tested commit: a skip-forms-not-markers.txt
+    # reached through a link stops the step by name, with no verdict, where the same entry as the tree's
+    # own regular file leaves the step passing (the control, the case above).
+    step_cases["skip-lines, a link"] = ({}, False, None, ({}, {}, {not_markers_rel: nm_entry}), nm_said)
     import concurrent.futures
     with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
         ran = dict(zip(step_cases, pool.map(lambda a: run_step(*a), step_cases.values())))
@@ -4600,6 +4604,10 @@ def selftest():
     check("summary step: skip-lines reads the tested commit's skip-forms-not-markers.txt (tree/), not the dispatch branch's",
           {k: ran[k][6] for k in ("skip-lines, the tree's list", "skip-lines, the tool's list")},
           {"skip-lines, the tree's list": "PASS", "skip-lines, the tool's list": "FAIL"})
+    check("summary step: a skip-forms list the step cannot read stops it by name, with no verdict",
+          {k: (ran[k][0], ran[k][2], ran[k][6], "is a link, so" in ran[k][1])
+           for k in ("skip-lines, the tree's list", "skip-lines, a link")},
+          {"skip-lines, the tree's list": (0, "PASS", "PASS", False), "skip-lines, a link": (2, None, None, True)})
     # The rust-test-compare job's comparison step, run as that job runs it, reads the tested commit's
     # rust-test-known-failures.txt (tree/), the list the seeded and cold gates ran with (the gate
     # rows below), not the dispatch branch's (tool/). The two runs' attempts differ for a test of a
