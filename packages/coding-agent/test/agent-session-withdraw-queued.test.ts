@@ -1238,7 +1238,7 @@ describe("AgentSession tagged queue withdrawal", () => {
 				await release.promise;
 			});
 			const running = session.prompt("first task");
-			let aborting: Promise<void> | undefined;
+			let aborting: Promise<unknown> | undefined;
 			try {
 				await firstStarted.promise;
 				const target = await queueTarget(session, row.aside ? "aside" : "steer", { companion: row.aside });
@@ -1635,7 +1635,7 @@ describe("AgentSession tagged queue withdrawal", () => {
 		const previousDialect = Bun.env.PI_DIALECT;
 		delete Bun.env.PI_DIALECT;
 		const running = session.prompt("first task");
-		let aborting: Promise<void> | undefined;
+		let aborting: Promise<unknown> | undefined;
 		const ended = running.then(() => {
 			throw new Error(session.agent.state.error ?? "The run ended before the live claim was prepared");
 		});
@@ -1856,7 +1856,7 @@ describe("AgentSession tagged queue withdrawal", () => {
 		let queued: AgentMessage[] | undefined;
 		let recorded: AgentMessage[] | undefined;
 		let restored: string[] | undefined;
-		let aborting: Promise<void> | undefined;
+		let aborting: Promise<unknown> | undefined;
 		session.agent.streamFn = (model, context, options) => {
 			if (!aborting && context.messages.some(message => contentText(message).includes(TARGET))) {
 				queued = session.agent.peekUndeliveredQueuedMessages();

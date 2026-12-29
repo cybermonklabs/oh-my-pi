@@ -1,21 +1,31 @@
-//! What is left of an input the shell refused for passing the limit
-//! (`probe::INPUT_MAX`, 256 MiB) reaches no later reader. Before the refusal
-//! mark, the unread tail stayed in the stream and the next reader took it as
-//! its own: a `read -r v` of a 256 MiB + 1 line was followed by the script
-//! parser running `echo TAIL` out of the refused bytes.
+//! What is left of a line the shell refused for passing the input limit
+//! (`probe::INPUT_MAX`, 256 MiB) reaches no reader. The reader that meets
+//! the limit reads the rest of that line up to its delimiter and drops it
+//! (`probe::drain`) before it reports the refusal, so the next reader of the
+//! input, in the shell or in a program it starts, starts at the next line,
+//! as after a line bash read whole. Before, the unread rest stayed in the
+//! stream, and the next reader took it as its own: the script parser ran
+//! the end of a refused `#` comment as a command.
 //!
-//! The mark belongs to the open file description, so it is shared by the
-//! object and every duplicate of it (`/dev/fd/N`), whichever was made first.
-//! A duplicate taken BEFORE the refusal is the case a mark copied forward at
-//! `dup` misses. On a regular file a seek to the end can hide that miss, as
-//! the duplicates share the kernel's file position; on a pipe nothing can be
-//! seeked, so those rows run over a pipe as well as a file.
+//! Each row puts text on the refused line after the limit (`TAIL`, or a
+//! command after a `#`) and, where a reader follows, a line after it
+//! (`NEXT`): the first must never be read or run, and the second must reach
+//! the next reader whole. A drain that stops short fails the first; one that
+//! reads on past its line fails the second.
+//!
+//! Two routes give a second descriptor for the same input: a redirection of
+//! `/dev/fd/N` (`exec 3</dev/fd/0`) installs the SAME object on the new
+//! descriptor, and zsh's `sysopen -u 3 /dev/fd/0` makes a DUPLICATE, a new
+//! object that shares the stream (`FdRef::dup`). On a regular file a seek
+//! can hide a miss, as the duplicates share the kernel's file position; on
+//! a pipe or a socket nothing can be seeked, so those rows run over them as
+//! well as over a file.
 //!
 //! The bash `read` case and its control are rows of `process_input_limit`.
-//! Each row here drives a real `obash`, and carries its own control: the same
-//! shape with a short input still delivers what follows, so a row cannot pass
-//! by failing everything. A pipe feed is written by a thread of this test and
-//! ends with a broken pipe once the shell is gone.
+//! Each row here drives a real `obash`, and carries its own control: the
+//! same shape with a short line delivers what follows, so a row cannot pass
+//! by failing everything. A pipe or socket feed is written by a thread of
+//! this test and ends with a broken pipe once the shell is gone.
 #![cfg(target_os = "linux")]
 
 mod obash_support;
@@ -24,9 +34,12 @@ use std::{
 	ffi::OsStr,
 	fs,
 	io::Write,
-	os::unix::process::CommandExt as _,
+	os::{
+		fd::OwnedFd,
+		unix::{net::UnixStream, process::CommandExt as _},
+	},
 	path::{Path, PathBuf},
-	process::Stdio,
+	process::{Command, Stdio},
 	time::{Duration, Instant},
 };
 
@@ -51,6 +64,8 @@ enum Feed {
 	/// A pipe this test writes the input file into: nothing can be seeked,
 	/// and a duplicate shares the stream only through the shell.
 	Pipe,
+	/// One end of a socket pair this test writes the input file into.
+	Socket,
 }
 
 /// Both feeds, for the rows whose answer must not depend on a seek.
@@ -94,10 +109,15 @@ fn run(zsh: bool, args: &[&OsStr], stdin: &Path, feed: Feed) -> Ran {
 	if zsh {
 		command.arg0("zsh");
 	}
-	command
-		.args(args)
-		.stdout(Stdio::piped())
-		.stderr(Stdio::piped());
+	command.args(args);
+	run_fed(command, stdin, feed)
+}
+
+/// Run `command` to its end, stdout and stderr captured, its standard
+/// input fed from the file `stdin` by `feed`.
+fn run_fed(mut command: Command, stdin: &Path, feed: Feed) -> Ran {
+	command.stdout(Stdio::piped()).stderr(Stdio::piped());
+	let mut socket = None;
 	match feed {
 		Feed::File => {
 			command.stdin(Stdio::from(fs::File::open(stdin).expect("open the input file")));
@@ -105,14 +125,27 @@ fn run(zsh: bool, args: &[&OsStr], stdin: &Path, feed: Feed) -> Ran {
 		Feed::Pipe => {
 			command.stdin(Stdio::piped());
 		},
+		Feed::Socket => {
+			let (ours, theirs) = UnixStream::pair().expect("socket pair");
+			command.stdin(Stdio::from(OwnedFd::from(theirs)));
+			socket = Some(ours);
+		},
 	}
-	let mut child = command.spawn().expect("spawn obash");
-	let writer = child.stdin.take().map(|mut pipe| {
+	let mut child = command.spawn().expect("spawn");
+	// The child's end of a socket stays open in `command` until it is
+	// dropped: the feed would never see the shell go.
+	drop(command);
+	let sink: Option<Box<dyn Write + Send>> = match (child.stdin.take(), socket) {
+		(Some(pipe), _) => Some(Box::new(pipe)),
+		(None, Some(socket)) => Some(Box::new(socket)),
+		(None, None) => None,
+	};
+	let writer = sink.map(|mut sink| {
 		let path = stdin.to_owned();
 		std::thread::spawn(move || {
 			let mut file = fs::File::open(path).expect("open the input file");
 			// A broken pipe ends the copy: the shell stopped reading and exited.
-			let _ = std::io::copy(&mut file, &mut pipe);
+			let _ = std::io::copy(&mut file, &mut sink);
 		})
 	});
 	let out = finish(child, KILL_AFTER);
@@ -126,18 +159,24 @@ fn run(zsh: bool, args: &[&OsStr], stdin: &Path, feed: Feed) -> Ran {
 	}
 }
 
+/// What follows the filler of every refused line here: the rest of that
+/// line (`TAIL`, which no reader may get) and the line after it (`NEXT`,
+/// which the next reader must get).
+const AFTER: &[u8] = b" ; echo TAIL\necho NEXT\n";
+
 /// A builtin of a `-s` script that reads the script's own standard input and
-/// is refused leaves nothing for the parser: no `TAIL`, the limit reported.
-/// Its control, with a short line, does run `TAIL`.
+/// is refused leaves nothing of its line for the parser: no `TAIL`, the
+/// limit reported, and the parser goes on at the next line (`NEXT`). Its
+/// control, with a short line, reaches `NEXT` too.
 fn refused_read_runs_nothing_after_it(zsh: bool, lead: &[u8], feeds: &[Feed]) {
 	let dir = tempfile::tempdir().expect("temp dir");
-	let small = input(dir.path(), "small", lead, 16, b"\necho TAIL\n");
-	let big = input(dir.path(), "big", lead, PAST_LIMIT, b"\necho TAIL\n");
+	let small = input(dir.path(), "small", lead, 16, AFTER);
+	let big = input(dir.path(), "big", lead, PAST_LIMIT, AFTER);
 	for &feed in feeds {
 		let ok = run(zsh, &[OsStr::new("-s")], &small, feed);
 		assert!(
-			ok.stdout.contains("TAIL"),
-			"{feed:?}: the control did not reach its own tail, so the row proves nothing: stdout \
+			ok.stdout.contains("NEXT"),
+			"{feed:?}: the control did not reach the next line, so the row proves nothing: stdout \
 			 {:?} stderr {:?}",
 			ok.stdout,
 			ok.stderr
@@ -145,7 +184,7 @@ fn refused_read_runs_nothing_after_it(zsh: bool, lead: &[u8], feeds: &[Feed]) {
 		let ran = run(zsh, &[OsStr::new("-s")], &big, feed);
 		assert!(
 			!ran.stdout.contains("TAIL"),
-			"{feed:?}: the refused tail ran: stdout {:?} stderr {:?}",
+			"{feed:?}: the refused line's tail ran: stdout {:?} stderr {:?}",
 			ran.stdout,
 			ran.stderr
 		);
@@ -157,6 +196,12 @@ fn refused_read_runs_nothing_after_it(zsh: bool, lead: &[u8], feeds: &[Feed]) {
 		assert!(
 			ran.stderr.contains(REFUSED),
 			"{feed:?}: the limit was not reported: stderr {:?}",
+			ran.stderr
+		);
+		assert!(
+			ran.stdout.contains("NEXT"),
+			"{feed:?}: the parser did not go on at the next line: stdout {:?} stderr {:?}",
+			ran.stdout,
 			ran.stderr
 		);
 	}
@@ -186,44 +231,65 @@ fn a_refused_dot_of_dev_stdin_leaves_nothing_for_the_script() {
 	refused_read_runs_nothing_after_it(false, b". /dev/stdin\n", &BOTH);
 }
 
-/// A duplicate made BEFORE the refused read: `exec 3</dev/fd/0` duplicates
-/// the parser's input, `. /dev/fd/3` is refused, and the parser reads fd 0.
-/// A mark copied forward at `dup` leaves fd 0 clear, and on a pipe the tail
-/// then runs; the shared mark refuses both.
+/// A redirection of `/dev/fd/0` made BEFORE the refused read installs the
+/// parser's own input object on fd 3: `. /dev/fd/3` is refused, and the
+/// parser, reading fd 0, goes on at the next line. The same object is read
+/// both ways, so this route holds whatever `dup` does; the duplicate rows
+/// below are the ones that test `dup`.
 #[test]
-fn a_duplicate_made_before_the_refusal_leaves_nothing_for_the_parser() {
+fn a_redirection_of_the_input_made_before_the_refusal_leaves_nothing_for_the_parser() {
 	refused_read_runs_nothing_after_it(false, b"exec 3</dev/fd/0\n. /dev/fd/3\n", &BOTH);
 }
 
-/// Run the script file `text` with standard input `data` (by each feed), and
-/// check that no `TAIL` came out, the limit was reported and the script ran
+/// zsh's `sysopen -u 3 /dev/fd/0`: a duplicate of the parser's input, made
+/// BEFORE the refused read. `. /dev/fd/3` is refused, and the parser reads
+/// fd 0, which shares the stream: the drain through fd 3 moved it past the
+/// line.
+#[test]
+fn a_duplicate_made_before_the_refusal_leaves_nothing_for_the_parser() {
+	refused_read_runs_nothing_after_it(
+		true,
+		b"zmodload zsh/system\nsysopen -r -u 3 /dev/fd/0\n. /dev/fd/3\n",
+		&BOTH,
+	);
+}
+
+/// Run the script file `text` (as zsh when `zsh`) with standard input
+/// `data` (by each feed), and check that no `TAIL` came out, the limit was
+/// reported, a later reader got the next line (`NEXT`) and the script ran
 /// to its end (`DONE`). `control` is the same script with a short input,
-/// which must print `TAIL`, so the readers after the refusal do read.
-fn refused_stdin_reaches_no_later_reader(name: &str, text: &str, control: &str, tail: &[u8]) {
+/// which must reach `NEXT` too, so the readers after the refusal do read.
+fn refused_stdin_reaches_no_later_reader(zsh: bool, name: &str, text: &str, control: &str) {
 	let dir = tempfile::tempdir().expect("temp dir");
 	let main = script(dir.path(), &format!("{name}.sh"), text);
 	let check = script(dir.path(), &format!("{name}-control.sh"), control);
-	let small = input(dir.path(), "small", b"", 16, tail);
-	let big = input(dir.path(), "big", b"", PAST_LIMIT, tail);
+	let small = input(dir.path(), "small", b"", 16, AFTER);
+	let big = input(dir.path(), "big", b"", PAST_LIMIT, AFTER);
 	for feed in BOTH {
-		let ok = run(false, &[check.as_os_str()], &small, feed);
+		let ok = run(zsh, &[check.as_os_str()], &small, feed);
 		assert!(
-			ok.stdout.contains("TAIL"),
-			"{feed:?}: the control did not reach its own tail, so the row proves nothing: stdout \
+			ok.stdout.contains("NEXT"),
+			"{feed:?}: the control did not reach the next line, so the row proves nothing: stdout \
 			 {:?} stderr {:?}",
 			ok.stdout,
 			ok.stderr
 		);
-		let ran = run(false, &[main.as_os_str()], &big, feed);
+		let ran = run(zsh, &[main.as_os_str()], &big, feed);
 		assert!(
 			!ran.stdout.contains("TAIL"),
-			"{feed:?}: a later reader got the refused tail: stdout {:?} stderr {:?}",
+			"{feed:?}: a later reader got the refused line's tail: stdout {:?} stderr {:?}",
 			ran.stdout,
 			ran.stderr
 		);
 		assert!(
 			ran.stderr.contains(REFUSED),
 			"{feed:?}: the limit was not reported: stderr {:?}",
+			ran.stderr
+		);
+		assert!(
+			ran.stdout.contains("NEXT"),
+			"{feed:?}: the later reader did not get the next line: stdout {:?} stderr {:?}",
+			ran.stdout,
 			ran.stderr
 		);
 		assert!(
@@ -236,53 +302,50 @@ fn refused_stdin_reaches_no_later_reader(name: &str, text: &str, control: &str, 
 	}
 }
 
-/// A duplicate made BEFORE the refusal, read by a builtin: `. /dev/fd/3`
-/// is refused, then `. /dev/stdin` reads the original.
+/// A duplicate made BEFORE the refusal, read by a builtin: zsh's `sysopen`
+/// duplicates fd 0 on fd 3, `. /dev/fd/3` is refused, then `. /dev/stdin`
+/// reads the original, which shares the stream the drain moved.
 #[test]
-fn a_duplicate_made_before_the_refusal_is_refused_too() {
+fn a_duplicate_made_before_the_refusal_reads_on_from_the_next_line() {
 	refused_stdin_reaches_no_later_reader(
+		true,
 		"dup-before",
-		"exec 3</dev/fd/0\n. /dev/fd/3\n. /dev/stdin\necho DONE\n",
-		"exec 3</dev/fd/0\nread -r v <&3\n. /dev/stdin\necho DONE\n",
-		b"\necho TAIL\n",
+		"zmodload zsh/system\nsysopen -r -u 3 /dev/fd/0\n. /dev/fd/3\n. /dev/stdin\necho DONE\n",
+		"zmodload zsh/system\nsysopen -r -u 3 /dev/fd/0\nread -r v <&3\n. /dev/stdin\necho DONE\n",
 	);
 }
 
-/// A duplicate made AFTER the refusal: `. /dev/stdin` is refused, then a
-/// duplicate of fd 0 is read.
+/// A duplicate made AFTER the refusal: `. /dev/stdin` is refused, then
+/// zsh's `sysopen` duplicates fd 0 on fd 3 and `. /dev/fd/3` reads it.
 #[test]
-fn a_duplicate_made_after_the_refusal_is_refused_too() {
+fn a_duplicate_made_after_the_refusal_reads_on_from_the_next_line() {
 	refused_stdin_reaches_no_later_reader(
+		true,
 		"dup-after",
-		". /dev/stdin\nexec 3</dev/fd/0\n. /dev/fd/3\necho DONE\n",
-		"read -r v\nexec 3</dev/fd/0\n. /dev/fd/3\necho DONE\n",
-		b"\necho TAIL\n",
+		"zmodload zsh/system\n. /dev/stdin\nsysopen -r -u 3 /dev/fd/0\n. /dev/fd/3\necho DONE\n",
+		"zmodload zsh/system\nread -r v\nsysopen -r -u 3 /dev/fd/0\n. /dev/fd/3\necho DONE\n",
 	);
 }
 
 /// A native child that inherits the refused standard input, here `dash`
-/// through `/bin/sh`, gets none of the tail: the shell does not hand it the
-/// descriptor, whose kernel position (a pipe's buffer, a file's offset) is
-/// just past the refused bytes, but feeds it through the pump, which reads
-/// the refused object as end of file.
+/// through `/bin/sh`, gets the next line and nothing of the refused one.
 #[test]
-fn a_native_child_that_inherits_a_refused_input_gets_nothing() {
+fn a_native_child_that_inherits_a_refused_input_reads_from_the_next_line() {
 	refused_stdin_reaches_no_later_reader(
+		false,
 		"native-inherit-dash",
 		". /dev/stdin\n/bin/sh -c 'exec cat'\necho DONE\n",
 		"read -r v\n/bin/sh -c 'exec cat'\necho DONE\n",
-		b"\nTAIL\n",
 	);
 }
 
-/// A native child fed by the pump from a pipeline gets none of the tail
-/// either: the pump reads the object past its feeds, and that read honours
-/// the mark too.
+/// A native child fed by the pump from a pipeline gets the next line and
+/// nothing of the refused one: the pump reads the object after the drain.
 #[test]
-fn a_native_child_pumped_from_a_refused_pipe_gets_nothing() {
+fn a_native_child_pumped_from_a_refused_pipe_reads_from_the_next_line() {
 	let dir = tempfile::tempdir().expect("temp dir");
-	let small = input(dir.path(), "small", b"", 16, b"\nTAIL\n");
-	let big = input(dir.path(), "big", b"", PAST_LIMIT, b"\nTAIL\n");
+	let small = input(dir.path(), "small", b"", 16, AFTER);
+	let big = input(dir.path(), "big", b"", PAST_LIMIT, AFTER);
 	let control = script(
 		dir.path(),
 		"pumped-control.sh",
@@ -297,7 +360,7 @@ fn a_native_child_pumped_from_a_refused_pipe_gets_nothing() {
 	fs::write(&null, b"").expect("write the empty input");
 	let ok = run(false, &[control.as_os_str()], &null, Feed::File);
 	assert!(
-		ok.stdout.contains("TAIL"),
+		ok.stdout.contains("NEXT"),
 		"the control's child did not get the rest of the pipe, so the row proves nothing: stdout \
 		 {:?} stderr {:?}",
 		ok.stdout,
@@ -306,14 +369,14 @@ fn a_native_child_pumped_from_a_refused_pipe_gets_nothing() {
 	let ran = run(false, &[main.as_os_str()], &null, Feed::File);
 	assert!(
 		!ran.stdout.contains("TAIL"),
-		"the pump handed the refused tail to the child: stdout {:?} stderr {:?}",
+		"the pump handed the refused line's tail to the child: stdout {:?} stderr {:?}",
 		ran.stdout,
 		ran.stderr
 	);
 	assert!(ran.stderr.contains(REFUSED), "the limit was not reported: stderr {:?}", ran.stderr);
 	assert!(
-		ran.stdout.contains("DONE"),
-		"the group stopped at the refusal: stdout {:?}",
+		ran.stdout.contains("NEXT") && ran.stdout.contains("DONE"),
+		"the child did not get the next line, or the group stopped at the refusal: stdout {:?}",
 		ran.stdout
 	);
 }
@@ -361,16 +424,13 @@ fn the_prompt_reports_a_line_past_the_limit() {
 	}
 }
 
-/// A LIMIT, recorded so that a change to it is seen. The refusal is a mark
-/// on the open file description, so a FRESH open of the same named pipe is
-/// a new stream and is not refused: while a writer holds the pipe, what is
-/// left of the refused input is still in the kernel's buffer, and the fresh
-/// open reads it and runs it. Refusing it would need a mark keyed by path or
-/// inode, which would also refuse a later, legitimate reader of that pipe.
-/// The same handle read again IS refused (`same-handle-done` comes first and
-/// nothing runs before it).
+/// A FRESH open of a live named pipe after a refusal starts at the next
+/// line: the drain read the rest of the refused line out of the pipe's one
+/// queue before the refusal, so what the new descriptor reads is the line
+/// after it. The writer holds the pipe open until the shell's fresh open is
+/// in, so that open does not wait for a writer and the queue is still there.
 #[test]
-fn a_fresh_open_of_a_live_named_pipe_reads_what_the_refusal_left() {
+fn a_fresh_open_of_a_live_named_pipe_starts_at_the_next_line() {
 	let dir = tempfile::tempdir().expect("temp dir");
 	let fifo = dir.path().join("fifo");
 	let opened = dir.path().join("opened");
@@ -383,8 +443,8 @@ fn a_fresh_open_of_a_live_named_pipe_reads_what_the_refusal_left() {
 		dir.path(),
 		"fifo.sh",
 		&format!(
-			"exec 3<'{fifo}'\n. /dev/fd/3\n. /dev/fd/3\necho same-handle-done\nexec 4<'{fifo}'\n: > \
-			 '{opened}'\n. /dev/fd/4\n",
+			"exec 3<'{fifo}'\n. /dev/fd/3\necho same-handle-done\nexec 4<'{fifo}'\n: > '{opened}'\n. \
+			 /dev/fd/4\n",
 			fifo = fifo.display(),
 			opened = opened.display()
 		),
@@ -406,9 +466,7 @@ fn a_fresh_open_of_a_live_named_pipe_reads_what_the_refusal_left() {
 				}
 				left -= take;
 			}
-			let _ = pipe.write_all(b"\necho TAIL\n");
-			// Hold the pipe open until the shell's fresh open is in, so that
-			// open does not wait for a writer and the buffer is still there.
+			let _ = pipe.write_all(AFTER);
 			let deadline = Instant::now() + KILL_AFTER;
 			while !opened.exists() && Instant::now() < deadline {
 				std::thread::sleep(Duration::from_millis(5));
@@ -421,47 +479,471 @@ fn a_fresh_open_of_a_live_named_pipe_reads_what_the_refusal_left() {
 	writer.join().expect("the fifo writer");
 	assert!(ran.stderr.contains(REFUSED), "the first read was not refused: stderr {:?}", ran.stderr);
 	assert_eq!(
-		ran.stdout, "same-handle-done\nTAIL\n",
-		"the same handle read twice must give nothing, and a fresh open of the live pipe reads what \
-		 the refusal left (this limit changed): stderr {:?}",
+		ran.stdout, "same-handle-done\nNEXT\n",
+		"a fresh open of the live pipe must read the line after the refused one and nothing of the \
+		 refused one: stderr {:?}",
 		ran.stderr
 	);
 }
 
-/// The process that started the shell shares its standard input's file
-/// position: a reader after the shell (`{ obash -s; cat; } < file`) gets
-/// none of a refused FILE, because the refusal moves a seekable input to its
-/// end. Its control, with a short line, does hand `cat` the rest. A pipe
-/// cannot be moved; that case stays a limit.
+/// The process that started the shell shares its standard input: a reader
+/// after the shell (`{ obash -s; cat; } < input`) starts at the line after a
+/// refused one, on a file (the drain gave back what it read past the line)
+/// and on a pipe (the drain read a byte at a time, so it took nothing past
+/// the line). Its control, with a short line, hands `cat` the same.
 #[test]
-fn a_reader_after_the_shell_gets_nothing_of_a_refused_file() {
+fn a_reader_after_the_shell_starts_at_the_next_line() {
 	let dir = tempfile::tempdir().expect("temp dir");
 	// `exit` ends the shell before its parser reaches the line after the
 	// read: what is left is the reader's, not the script's.
-	let small = input(dir.path(), "small", b"read -r v; exit\n", 16, b"\nTAIL\n");
-	let big = input(dir.path(), "big", b"read -r v; exit\n", PAST_LIMIT, b"\nTAIL\n");
-	let after = |stdin: &Path| {
-		let child = command("/bin/sh")
-			.args(["-c", "\"$0\" -s; cat", obash_path()])
-			.stdin(Stdio::from(fs::File::open(stdin).expect("open the input file")))
-			.spawn()
-			.expect("spawn /bin/sh");
-		let out = finish(child, KILL_AFTER);
-		(
-			String::from_utf8_lossy(&out.stdout).into_owned(),
-			String::from_utf8_lossy(&out.stderr).into_owned(),
-		)
+	let small = input(dir.path(), "small", b"read -r v; exit\n", 16, AFTER);
+	let big = input(dir.path(), "big", b"read -r v; exit\n", PAST_LIMIT, AFTER);
+	let after = |stdin: &Path, feed: Feed| {
+		let mut command = command("/bin/sh");
+		command.args(["-c", "\"$0\" -s; cat", obash_path()]);
+		run_fed(command, stdin, feed)
 	};
-	let (stdout, stderr) = after(&small);
-	assert!(
-		stdout.contains("TAIL"),
-		"the control's reader after the shell got nothing, so the row proves nothing: stdout \
-		 {stdout:?} stderr {stderr:?}"
+	for feed in BOTH {
+		let ok = after(&small, feed);
+		assert!(
+			ok.stdout.contains("echo NEXT"),
+			"{feed:?}: the control's reader after the shell did not get the next line, so the row \
+			 proves nothing: stdout {:?} stderr {:?}",
+			ok.stdout,
+			ok.stderr
+		);
+		let ran = after(&big, feed);
+		assert!(
+			ran.stderr.contains(REFUSED),
+			"{feed:?}: the limit was not reported: {:?}",
+			ran.stderr
+		);
+		assert!(
+			!ran.stdout.contains("TAIL"),
+			"{feed:?}: the reader after the shell got the refused line's tail: stdout {:?} stderr \
+			 {:?}",
+			ran.stdout,
+			ran.stderr
+		);
+		assert!(
+			ran.stdout.contains("echo NEXT"),
+			"{feed:?}: the reader after the shell did not get the next line: stdout {:?} stderr {:?}",
+			ran.stdout,
+			ran.stderr
+		);
+	}
+}
+
+/// What a refused line ends with, on the line itself: the text after the
+/// limit, which a reader that starts in the middle of the line runs as a
+/// command of its own.
+const CANARY: &[u8] = b" ; printf 'SAME_LINE_CANARY\\n'\n";
+
+/// What that text prints when it runs.
+const CANARY_RAN: &str = "SAME_LINE_CANARY";
+
+/// Run `text` (bash) with an input whose FIRST line passes the limit and
+/// ends with [`CANARY`] after a `#`, so the bytes past the limit are a
+/// command only to a reader that starts inside the line. No reader, in the
+/// shell or started by it, may run it.
+///
+/// Its control is the same script with a SHORT first line that starts with
+/// `: ` instead of `#`: the whole line reads, so whatever reads it runs the
+/// canary. Without the control a row would pass against a shell that
+/// refused everything.
+fn no_reader_runs_the_canary(zsh: bool, name: &str, text: &str, feeds: &[Feed]) {
+	let dir = tempfile::tempdir().expect("temp dir");
+	let main = script(dir.path(), &format!("{name}.sh"), text);
+	let small = input(dir.path(), "small", b": ", 16, CANARY);
+	let big = input(dir.path(), "big", b"#", PAST_LIMIT, CANARY);
+	for &feed in feeds {
+		let ok = run(zsh, &[main.as_os_str()], &small, feed);
+		assert!(
+			ok.stdout.contains(CANARY_RAN),
+			"{name} {feed:?}: the control never reached the end of its short line, so the row proves \
+			 nothing: stdout {:?} stderr {:?}",
+			ok.stdout,
+			ok.stderr
+		);
+		let ran = run(zsh, &[main.as_os_str()], &big, feed);
+		assert!(
+			!ran.stdout.contains(CANARY_RAN),
+			"{name} {feed:?}: the text past the limit ran: stdout {:?} stderr {:?}",
+			ran.stdout,
+			ran.stderr
+		);
+		assert!(
+			ran.stderr.contains(REFUSED),
+			"{name} {feed:?}: the limit was not reported: stderr {:?}",
+			ran.stderr
+		);
+		assert!(
+			!ran.stderr.contains("command not found"),
+			"{name} {feed:?}: the refused bytes ran as a command: stderr {:?}",
+			ran.stderr
+		);
+	}
+}
+
+/// The shell's own next read of the input it refused runs nothing of the
+/// line: the drain dropped the rest of it, and what the shell reads next
+/// is the line after.
+#[test]
+fn the_shell_itself_runs_nothing_of_a_refused_line() {
+	no_reader_runs_the_canary(
+		false,
+		"canary-shell",
+		". /dev/stdin; echo REFUSE=$?; . /dev/stdin; echo NEXT=$?\n",
+		&BOTH,
 	);
-	let (stdout, stderr) = after(&big);
-	assert!(stderr.contains(REFUSED), "the limit was not reported: stderr {stderr:?}");
-	assert!(
-		!stdout.contains("TAIL"),
-		"the reader after the shell got the refused tail: stdout {stdout:?} stderr {stderr:?}"
+}
+
+/// A native child started after the refusal, with the shell's own standard
+/// input: it reads the stream through the pump, which gives it nothing of
+/// the refused line.
+#[test]
+fn a_child_after_a_refusal_runs_nothing_of_the_line() {
+	no_reader_runs_the_canary(
+		false,
+		"canary-child",
+		". /dev/stdin; echo REFUSE=$?; /bin/sh -s; echo CHILD=$?\n",
+		&[Feed::File, Feed::Pipe, Feed::Socket],
 	);
+}
+
+/// A child reading a DUPLICATE of the input made before the refusal
+/// (`exec 3<&0`, the descriptor the shell refused on): the duplicate is the
+/// same stream, so it holds the same refusal.
+#[test]
+fn a_child_on_a_duplicate_made_before_the_refusal_runs_nothing_of_the_line() {
+	no_reader_runs_the_canary(
+		false,
+		"canary-dup",
+		"exec 3<&0\n. /dev/stdin; echo REFUSE=$?; /bin/sh -s <&3; echo CHILD=$?\n",
+		&BOTH,
+	);
+}
+
+/// Each half in a subshell of its own: the refusal is the stream's, not the
+/// shell process's, so the second subshell runs nothing of the line either.
+#[test]
+fn a_subshell_after_a_refusal_runs_nothing_of_the_line() {
+	no_reader_runs_the_canary(
+		false,
+		"canary-subshell",
+		"(. /dev/stdin; echo REFUSE=$?)\n(. /dev/stdin; echo NEXT=$?)\n",
+		&BOTH,
+	);
+}
+
+/// The input reaching the refusing shell through a pipeline of the shell's
+/// own (an engine pipe, no host descriptor): the stage after the refusal is
+/// a native child fed by the pump.
+#[test]
+fn a_pumped_child_after_a_refusal_runs_nothing_of_the_line() {
+	let dir = tempfile::tempdir().expect("temp dir");
+	let small = input(dir.path(), "small", b": ", 16, CANARY);
+	let big = input(dir.path(), "big", b"#", PAST_LIMIT, CANARY);
+	let null = dir.path().join("null");
+	fs::write(&null, b"").expect("write the empty input");
+	let piped = |source: &Path, name: &str| {
+		let text = format!(
+			"/bin/cat {} | {{ . /dev/stdin; echo REFUSE=$?; /bin/sh -s; echo CHILD=$?; }}\n",
+			source.display()
+		);
+		let path = script(dir.path(), name, &text);
+		run(false, &[path.as_os_str()], &null, Feed::File)
+	};
+	let ok = piped(&small, "canary-pumped-control.sh");
+	assert!(
+		ok.stdout.contains(CANARY_RAN),
+		"the control never reached the end of its short line, so the row proves nothing: stdout \
+		 {:?} stderr {:?}",
+		ok.stdout,
+		ok.stderr
+	);
+	let ran = piped(&big, "canary-pumped.sh");
+	assert!(
+		!ran.stdout.contains(CANARY_RAN),
+		"the text past the limit ran: stdout {:?} stderr {:?}",
+		ran.stdout,
+		ran.stderr
+	);
+	assert!(ran.stderr.contains(REFUSED), "the limit was not reported: stderr {:?}", ran.stderr);
+}
+
+/// Run `code` with `obash -c`, started by `/bin/sh -c wrapper` (`$0` is the
+/// obash binary, `$1` the code), standard input fed from `stdin` by `feed`.
+fn under_sh(wrapper: &str, code: &str, stdin: &Path, feed: Feed) -> Ran {
+	let mut command = command("/bin/sh");
+	command.args(["-c", wrapper, obash_path(), code]);
+	run_fed(command, stdin, feed)
+}
+
+/// [`no_reader_runs_the_canary`] for a shell started by `/bin/sh -c
+/// wrapper` ([`under_sh`]).
+fn no_reader_under_sh_runs_the_canary(name: &str, wrapper: &str, code: &str, feeds: &[Feed]) {
+	let dir = tempfile::tempdir().expect("temp dir");
+	let small = input(dir.path(), "small", b": ", 16, CANARY);
+	let big = input(dir.path(), "big", b"#", PAST_LIMIT, CANARY);
+	for &feed in feeds {
+		let ok = under_sh(wrapper, code, &small, feed);
+		assert!(
+			ok.stdout.contains(CANARY_RAN),
+			"{name} {feed:?}: the control never reached the end of its short line, so the row proves \
+			 nothing: stdout {:?} stderr {:?}",
+			ok.stdout,
+			ok.stderr
+		);
+		let ran = under_sh(wrapper, code, &big, feed);
+		assert!(
+			!ran.stdout.contains(CANARY_RAN),
+			"{name} {feed:?}: the text past the limit ran: stdout {:?} stderr {:?}",
+			ran.stdout,
+			ran.stderr
+		);
+		assert!(
+			ran.stderr.contains(REFUSED),
+			"{name} {feed:?}: the limit was not reported: stderr {:?}",
+			ran.stderr
+		);
+	}
+}
+
+/// A descriptor the process that STARTED the shell opened and the shell
+/// inherited on fd 3 (`exec 3<&0` before `exec obash`): the shell refuses
+/// the read of it, and a child it starts with that descriptor runs nothing
+/// of the line. The descriptor is no engine object of the shell's, only
+/// the same host stream.
+#[test]
+fn a_child_on_a_preinherited_descriptor_runs_nothing_of_the_line() {
+	no_reader_under_sh_runs_the_canary(
+		"canary-preinherited",
+		"exec 3<&0; exec \"$0\" -c \"$1\"",
+		". /dev/fd/3; echo REFUSE=$?; /bin/sh -s <&3; echo CHILD=$?",
+		&BOTH,
+	);
+}
+
+/// A fresh open of the same pipe by its `/proc/PID/fd/0` name, made after
+/// the refusal: a new open file description of the one pipe, which starts
+/// after the refused line.
+#[test]
+fn a_reopen_of_the_input_through_proc_runs_nothing_of_the_line() {
+	no_reader_under_sh_runs_the_canary(
+		"canary-proc-reopen",
+		"export REAL_PID=$$; exec \"$0\" -c \"$1\"",
+		". /dev/stdin; echo REFUSE=$?; exec 3<\"/proc/$REAL_PID/fd/0\"; echo OPEN=$?; . /dev/fd/3; \
+		 echo NEXT=$?",
+		&[Feed::Pipe],
+	);
+}
+
+/// zsh's `MULTIOS` input: `. /dev/stdin <&3 </dev/null` reads fd 3, then
+/// the null device, through a pump of the shell's own. The refusal of that
+/// read leaves nothing of the line for the next reader of fd 3.
+#[test]
+fn a_multios_input_after_a_refusal_runs_nothing_of_the_line() {
+	no_reader_runs_the_canary(
+		true,
+		"canary-multios",
+		"setopt MULTIOS\nexec 3<&0\n. /dev/stdin <&3 </dev/null; echo REFUSE=$?\n. /dev/fd/3; echo \
+		 NEXT=$?\n",
+		&BOTH,
+	);
+}
+
+/// A child started BEFORE the refusal, with its own duplicate of the input,
+/// held until the refusal is done (`proceed`): the drain ran before the
+/// refusal, so what the child reads then starts after the refused line.
+#[test]
+fn a_child_started_before_the_refusal_runs_nothing_of_the_line() {
+	let marks = tempfile::tempdir().expect("temp dir");
+	let ready = marks.path().join("ready");
+	let proceed = marks.path().join("proceed");
+	// The script clears the marks first: the control's run leaves them.
+	let text = format!(
+		"rm -f '{ready}' '{proceed}'\nexec 3<&0\n/bin/sh -c 'printf ready > \"$0\"; while [ ! -e \
+		 \"$1\" ]; do sleep 0.01; done; exec /bin/sh -s' '{ready}' '{proceed}' <&3 &\nwhile [ ! -e \
+		 '{ready}' ]; do sleep 0.01; done\n. /dev/stdin; echo REFUSE=$?\n: > '{proceed}'\nwait; \
+		 echo CHILD=$?\n",
+		ready = ready.display(),
+		proceed = proceed.display()
+	);
+	no_reader_runs_the_canary(false, "canary-prestarted", &text, &BOTH);
+}
+
+/// `read v` (no `-r`): a backslash before the newline continues the line,
+/// so a line past the limit ends only at a newline no backslash escapes.
+/// The limit here is crossed by the second continued part, and the third
+/// physical line (`CONTINUATION_CANARY`) is still the same line: the drain
+/// drops it, and the parser goes on at `DONE`. Its control, two parts of
+/// 8 MiB, reads the whole line into `v`: the canary is data there too.
+#[test]
+fn a_refused_continued_line_runs_nothing_of_its_continuations() {
+	let dir = tempfile::tempdir().expect("temp dir");
+	let make = |name: &str, parts: &[usize]| {
+		let path = dir.path().join(name);
+		let mut out = std::io::BufWriter::new(fs::File::create(&path).expect("create the input"));
+		out.write_all(b"read v; printf 'READ=%s LEN=%s\\n' \"$?\" \"${#v}\"\n")
+			.expect("write the script line");
+		// A backslash and a NUL: each backslash escapes the NUL after it, so
+		// no NUL is squeezed and the newline after a part is escaped.
+		let chunk = b"\\\0".repeat(1 << 19);
+		for &len in parts {
+			let mut left = len;
+			while left > 0 {
+				let take = left.min(chunk.len());
+				out.write_all(&chunk[..take]).expect("write a part");
+				left -= take;
+			}
+			out.write_all(b"\\\n").expect("write a continuation");
+		}
+		out.write_all(b"printf 'CONTINUATION_CANARY\\n'\nprintf 'DONE\\n'\n")
+			.expect("write the tail");
+		out.flush().expect("flush the input");
+		path
+	};
+	let small = make("small", &[8 << 20, 8 << 20]);
+	let cross = make("cross", &[32 << 10, (256 << 20) - (16 << 10)]);
+	let ok = run(false, &[OsStr::new("-s")], &small, Feed::File);
+	assert!(
+		ok.stdout.contains("READ=0") && ok.stdout.contains("DONE"),
+		"the control did not read its continued line and go on, so the row proves nothing: stdout \
+		 {:?} stderr {:?}",
+		ok.stdout,
+		ok.stderr
+	);
+	let ran = run(false, &[OsStr::new("-s")], &cross, Feed::File);
+	assert!(ran.stderr.contains(REFUSED), "the limit was not reported: stderr {:?}", ran.stderr);
+	assert!(
+		!ran.stdout.contains("CONTINUATION_CANARY"),
+		"a continuation of the refused line ran: stdout {:?} stderr {:?}",
+		ran.stdout,
+		ran.stderr
+	);
+	assert!(
+		!ran.stderr.contains("command not found"),
+		"the refused bytes ran as a command: stderr {:?}",
+		ran.stderr
+	);
+	assert!(
+		ran.stdout.contains("READ=1") && ran.stdout.contains("DONE"),
+		"the refused read did not fail, or the parser did not go on at the next line: stdout {:?} \
+		 stderr {:?}",
+		ran.stdout,
+		ran.stderr
+	);
+}
+
+/// zsh's `read -t` waits that long for input to come. Here the line passed
+/// the limit and the drain then waits for the rest of it; the deadline
+/// passes first, so the drain is cut inside the line. The stream is then
+/// refused for good: a child started after it reads nothing, neither the
+/// rest of the refused line (`TAIL`) nor the line after (`NEXT`), which the
+/// writer sends only once the read has ended. Its control, a short line,
+/// shows the same child does read what the writer sends then.
+#[test]
+fn a_drain_cut_by_its_deadline_leaves_nothing_for_a_child() {
+	let dir = tempfile::tempdir().expect("temp dir");
+	let read_done = dir.path().join("read-done");
+	let text = format!(
+		"rm -f '{done}'\nread -t 3 -r v; print \"READ=$?\"\n: > '{done}'\n/bin/sh -c 'exec \
+		 cat'\nprint DONE\n",
+		done = read_done.display()
+	);
+	let main = script(dir.path(), "cut.zsh", &text);
+	let fed = |bytes: usize| {
+		let mut command = obash();
+		command
+			.arg0("zsh")
+			.arg(&main)
+			.stdin(Stdio::piped())
+			.stdout(Stdio::piped())
+			.stderr(Stdio::piped());
+		let mut child = command.spawn().expect("spawn");
+		let mut pipe = child.stdin.take().expect("the shell's standard input");
+		let done = read_done.clone();
+		let writer = std::thread::spawn(move || {
+			let piece = vec![b'x'; 1 << 20];
+			let mut left = bytes;
+			while left > 0 {
+				let take = left.min(piece.len());
+				if pipe.write_all(&piece[..take]).is_err() {
+					return;
+				}
+				left -= take;
+			}
+			let deadline = Instant::now() + KILL_AFTER;
+			while !done.exists() && Instant::now() < deadline {
+				std::thread::sleep(Duration::from_millis(5));
+			}
+			let _ = pipe.write_all(AFTER);
+		});
+		let out = finish(child, KILL_AFTER);
+		writer.join().expect("the feed thread");
+		Ran {
+			stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+			stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+			code:   out.status.code(),
+		}
+	};
+	let ok = fed(16);
+	assert!(
+		ok.stdout.contains("NEXT") && ok.stdout.contains("DONE"),
+		"the control's child did not read what the writer sent after the read, so the row proves \
+		 nothing: stdout {:?} stderr {:?}",
+		ok.stdout,
+		ok.stderr
+	);
+	let ran = fed(PAST_LIMIT);
+	assert!(ran.stderr.contains(REFUSED), "the limit was not reported: stderr {:?}", ran.stderr);
+	assert!(
+		!ran.stdout.contains("TAIL") && !ran.stdout.contains("NEXT"),
+		"a child read the stream after a drain its deadline cut: stdout {:?} stderr {:?}",
+		ran.stdout,
+		ran.stderr
+	);
+	assert!(
+		ran.stdout.contains("DONE"),
+		"the script stopped at the cut: stdout {:?} stderr {:?}",
+		ran.stdout,
+		ran.stderr
+	);
+}
+
+/// The drain leaves the stream at the NEXT line: a reader after the refusal
+/// reads the line that follows the refused one, whole. A drain that stopped
+/// short would hand `read -r w` the rest of the refused line; one that read
+/// on past its line, or a refusal that ended the stream, would hand it
+/// nothing.
+#[test]
+fn a_reader_after_a_refusal_reads_the_next_line_whole() {
+	let dir = tempfile::tempdir().expect("temp dir");
+	let big = input(dir.path(), "big", b"", PAST_LIMIT, b" tail-of-the-refused-line\nNEXT_LINE\n");
+	let main = script(
+		dir.path(),
+		"next-line.sh",
+		"read -r v; echo \"READ=$? v=[${v:0:20}]\"\nread -r w; echo \"SECOND=$? w=[$w]\"\n",
+	);
+	for feed in BOTH {
+		let ran = run(false, &[main.as_os_str()], &big, feed);
+		assert!(
+			ran.stderr.contains(REFUSED),
+			"{feed:?}: the limit was not reported, so the row proves nothing: stderr {:?}",
+			ran.stderr
+		);
+		assert!(
+			ran.stdout.contains("READ=1 v=[]"),
+			"{feed:?}: the refused read kept input: stdout {:?}",
+			ran.stdout
+		);
+		assert!(
+			ran.stdout.contains("SECOND=0 w=[NEXT_LINE]"),
+			"{feed:?}: the reader after the refusal did not get the next line whole: stdout {:?} \
+			 stderr {:?}",
+			ran.stdout,
+			ran.stderr
+		);
+	}
 }

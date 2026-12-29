@@ -23,6 +23,7 @@ import type { AgentMessage, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { Effort, ImageContent, Model, ServiceTierByFamily, ToolResultMessage, UsageReport } from "@oh-my-pi/pi-ai";
 import type { ConfiguredThinkingLevel } from "@oh-my-pi/pi-tui/thinking";
 import type { IrcMessage } from "@oh-my-pi/pi-tui/tools/irc";
+import type { UnconfirmedBashRun } from "../session/bash-runner";
 import type { IrcSessionDelivery } from "../session/session-instance";
 import type { TodoPhase } from "@oh-my-pi/pi-tui/tools/todo";
 import type { AsyncJobManagerApi } from "../async";
@@ -287,7 +288,7 @@ export type SessionHostProtocol = {
 	prompt: RpcMethod<[text: string, options?: PromptOptions], boolean>;
 	steer: RpcMethod<[text: string, images?: ImageContent[], options?: SteerOptions], void>;
 	removeQueuedMessage: RpcMethod<[target: QueuedMessageTarget, queue: "steering" | "followUp"], boolean>;
-	abort: RpcMethod<[options?: SessionAbortOptions], void>;
+	abort: RpcMethod<[options?: SessionAbortOptions], UnconfirmedBashRun[]>;
 	/**
 	 * The reply carries the session's usage once its run drained, when it did. The RPC does pass a function
 	 * (`rpc.ts` exports one as a back-reference), so `onFinalUsage` could cross; it is answered as a value
@@ -391,7 +392,7 @@ export type SessionBridgeProtocol = {
 		[session: AgentSessionHandle, target: QueuedMessageTarget, queue: "steering" | "followUp"],
 		boolean
 	>;
-	abort: RpcMethod<[session: AgentSessionHandle, options?: SessionAbortOptions], void>;
+	abort: RpcMethod<[session: AgentSessionHandle, options?: SessionAbortOptions], UnconfirmedBashRun[]>;
 	dispose: RpcMethod<[session: AgentSessionHandle, options?: AgentSessionDisposeOptions], void>;
 	deliverIrcMessage: RpcMethod<[session: AgentSessionHandle, msg: IrcMessage], IrcSessionDelivery>;
 	waitForIrcReplies: RpcMethod<[session: AgentSessionHandle], void>;

@@ -116,7 +116,7 @@ describe("AgentSession Stop scope", () => {
 		// it is assigned, so there is nothing to initialise it with at its declaration.
 		// oxlint-disable-next-line prefer-const
 		let sessionForStop: AgentSession | undefined;
-		let stopped: Promise<void> | undefined;
+		let stopped: Promise<unknown> | undefined;
 		const retryEvents: string[] = [];
 		const { session, agent, mock } = await createSession([
 			{ throw: RETRIABLE_SERVER_ERROR }, { content: [FRESH_ANSWER] },

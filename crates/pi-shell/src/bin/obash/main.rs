@@ -205,7 +205,9 @@ fn bytes(s: &OsString) -> BString {
 
 /// The process entry point: [`obash`]'s status, after flushing stdout (no
 /// std runtime runs at exit). A panic reports as std's runtime would:
-/// status 101.
+/// status 101. A terminal whose refused line is still undrained is flushed
+/// first ([`pi_shell::bash::flush_undrained_terminals`]): its next reader,
+/// often the shell that started this one, would run the rest of that line.
 #[cfg(not(test))]
 #[unsafe(no_mangle)]
 extern "C" fn main(
@@ -213,6 +215,7 @@ extern "C" fn main(
 	_argv: *const *const std::ffi::c_char,
 ) -> std::ffi::c_int {
 	let status = std::panic::catch_unwind(obash).unwrap_or(101);
+	pi_shell::bash::flush_undrained_terminals();
 	let _ = io::stdout().flush();
 	#[cfg(unix)]
 	// SAFETY: `_exit` has no preconditions.

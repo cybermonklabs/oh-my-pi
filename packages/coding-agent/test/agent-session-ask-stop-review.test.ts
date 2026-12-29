@@ -135,7 +135,7 @@ describe("AgentSession /tree ask re-answer", () => {
 		});
 		const stopHeld = Promise.withResolvers<void>();
 		const releaseStop = Promise.withResolvers<void>();
-		let oldStop: Promise<void> | undefined;
+		let oldStop: Promise<unknown> | undefined;
 		if (action === "unwinding") {
 			const original = GoalRuntime.prototype.onTaskAborted;
 			vi.spyOn(GoalRuntime.prototype, "onTaskAborted").mockImplementation(async function (this: GoalRuntime, ...args) {

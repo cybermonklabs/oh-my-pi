@@ -454,7 +454,7 @@ it("keeps an unaccepted tagged steer withdrawable when the handoff continuation 
 		],
 		answer: model => (routeOf(model) === SOL_ROUTE ? ADVANCE : { content: ["done"] }),
 	});
-	let interrupted: Promise<void> | undefined;
+	let interrupted: Promise<unknown> | undefined;
 	let withdrawn: string[] | undefined;
 	live.agent.subscribe(event => {
 		if (event.type === "agent_end" && !interrupted) {

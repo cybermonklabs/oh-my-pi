@@ -1298,6 +1298,7 @@ describe("InteractiveMode plan review rendering", () => {
 		});
 		const abortSpy = vi.spyOn(session, "abort").mockImplementation(async () => {
 			streaming = false;
+			return [];
 		});
 		vi.spyOn(mode, "showPlanReview").mockImplementation(async () => {
 			streaming = true;
@@ -1755,7 +1756,7 @@ describe("InteractiveMode plan review rendering", () => {
 			configurable: true,
 			get: () => streaming,
 		});
-		vi.spyOn(session, "abort").mockResolvedValue();
+		vi.spyOn(session, "abort").mockResolvedValue([]);
 		const promptSpy = vi.spyOn(session, "prompt").mockImplementation(async (_text, opts) => {
 			if (streaming && !(opts as { streamingBehavior?: string } | undefined)?.streamingBehavior)
 				throw new AgentBusyError();
@@ -1802,7 +1803,7 @@ describe("InteractiveMode plan review rendering", () => {
 			configurable: true,
 			get: () => false,
 		});
-		vi.spyOn(session, "abort").mockResolvedValue();
+		vi.spyOn(session, "abort").mockResolvedValue([]);
 		const promptSpy = vi.spyOn(session, "prompt").mockImplementation(async () => {
 			throw new AgentBusyError();
 		});
@@ -1844,7 +1845,7 @@ describe("InteractiveMode plan review rendering", () => {
 			configurable: true,
 			get: () => streaming,
 		});
-		vi.spyOn(session, "abort").mockResolvedValue();
+		vi.spyOn(session, "abort").mockResolvedValue([]);
 
 		const calls: { type: "prompt" | "followUp"; text: string; options?: unknown }[] = [];
 		vi.spyOn(session, "prompt").mockImplementation(async (text, opts) => {
@@ -2989,6 +2990,7 @@ describe("InteractiveMode plan review rendering", () => {
 			await loadExtensions(recorder.extension);
 			vi.spyOn(session, "abort").mockImplementation(async () => {
 				mode.planModeEnabled = false;
+				return [];
 			});
 
 			expect(await mode.openPlanReview()).toBe(false);

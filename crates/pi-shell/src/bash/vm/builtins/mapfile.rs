@@ -14,7 +14,7 @@ use crate::bash::{
 	vm::{
 		exec::push_script,
 		is_ident,
-		proc::{AssignValue, Probe, ProbeResult, ScriptKind},
+		proc::{AssignValue, OnLimit, Probe, ProbeResult, ScriptKind},
 		quote::sh_single_quote,
 	},
 };
@@ -210,6 +210,7 @@ fn read_run(ctx: &Ctx<'_, '_>, spec: &Spec<'_>, run: u64) -> Result<Batch, super
 			part:       0,
 			timeout_ns: None,
 			bash_read:  false,
+			on_limit:   OnLimit::Drain,
 		};
 		match ctx.probe(probe)? {
 			ProbeResult::Input { data, .. } => {
@@ -236,6 +237,7 @@ fn read_run(ctx: &Ctx<'_, '_>, spec: &Spec<'_>, run: u64) -> Result<Batch, super
 			part,
 			timeout_ns: None,
 			bash_read: false,
+			on_limit: OnLimit::Drain,
 		};
 		Ok(match ctx.probe(probe)? {
 			ProbeResult::Input { data, eof, .. } => (data, eof, false),

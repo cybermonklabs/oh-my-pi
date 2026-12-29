@@ -348,7 +348,7 @@ describe("AgentSession handoff", () => {
 			const { entered, release } = holdHandoffBeforeGeneration(step);
 
 			const handoff = session.handoff();
-			let aborting = Promise.resolve();
+			let aborting: Promise<unknown> = Promise.resolve();
 			try {
 				await reachedBeforeSettling(entered, handoff);
 				aborting = session.abort({ reason: "Harness stopped the session" });
@@ -372,7 +372,7 @@ describe("AgentSession handoff", () => {
 			const { entered, release, awaited } = holdHandoffBeforeGeneration(step);
 
 			const handoff = session.handoff();
-			let aborting = Promise.resolve();
+			let aborting: Promise<unknown> = Promise.resolve();
 			try {
 				await reachedBeforeSettling(entered, handoff);
 				// Queued on the step's promise after the handoff's own await: it runs as soon as the handoff has gone on.
@@ -402,7 +402,7 @@ describe("AgentSession handoff", () => {
 			const { entered, release, fail } = holdHandoffBeforeGeneration(step);
 
 			const handoff = session.handoff();
-			let aborting = Promise.resolve();
+			let aborting: Promise<unknown> = Promise.resolve();
 			try {
 				await reachedBeforeSettling(entered, handoff);
 				aborting = session.abort({ reason: "Harness stopped the session" });
@@ -723,7 +723,7 @@ describe("AgentSession handoff", () => {
 				(error: unknown) => (error instanceof Error ? error.name : String(error)),
 			);
 			await summarizing.promise;
-			let aborting = Promise.resolve();
+			let aborting: Promise<unknown> = Promise.resolve();
 			if (how === "esc") session.abortCompaction();
 			else if (how === "abort") aborting = session.abort({ reason: "Harness stopped the session" });
 			else if (how === "caller") caller.abort(new Error("caller stopped"));

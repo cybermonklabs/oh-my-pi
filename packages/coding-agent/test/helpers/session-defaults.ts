@@ -12,7 +12,7 @@ export function createSessionDefaults() {
 		getToolByName: () => undefined,
 		getLastAssistantMessage: () => undefined,
 		hasPendingAsyncWork: () => false,
-		abort: async () => {},
+		abort: async () => [],
 		dispose: async () => {},
 		setIrcWakeTurnObserver: () => {},
 		holdIrcWakes: () => () => {},

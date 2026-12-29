@@ -356,6 +356,7 @@ describe("InteractiveMode vibe mode toggle", () => {
 			await abort(options);
 			abortSettled.resolve();
 			await releaseTeardown.promise;
+			return [];
 		});
 		const exit = mode.handleVibeModeCommand();
 		await abortSettled.promise;
@@ -417,6 +418,7 @@ describe("InteractiveMode vibe mode toggle", () => {
 			await abort(options);
 			abortSettled.resolve();
 			await releaseTeardown.promise;
+			return [];
 		});
 		const exit = mode.handleVibeModeCommand();
 		await abortSettled.promise;

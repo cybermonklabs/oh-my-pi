@@ -3204,7 +3204,7 @@ pub struct BashResult {
 	pub exit_code: Option<i64>,
 	#[serde(rename = "timedOut", default, skip_serializing_if = "Option::is_none")]
 	pub timed_out: Option<bool>,
-	/// The command was cancelled, but its run had not ended 5 seconds after the cancel: its stop is not confirmed and the run may still go on (`abort_bash` fails with `stop_unconfirmed` then).
+	/// The command was cancelled, but its run had not ended 5 seconds after the cancel: its stop is not confirmed and the run may still go on (`abort`, `abort_and_prompt`, `abort_and_restore_queue` and `abort_bash` fail with `stop_unconfirmed` until its end is confirmed).
 	#[serde(rename = "stopUnconfirmed", default, skip_serializing_if = "Option::is_none")]
 	pub stop_unconfirmed: Option<bool>,
 	#[serde(rename = "artifactId", default, skip_serializing_if = "Option::is_none")]
@@ -5058,7 +5058,7 @@ pub struct RpcResponse {
 	/// The command's `id`; absent for failures the server could not correlate.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub id: Option<String>,
-	/// Command result on success; its shape is the command's `result`.
+	/// Command result on success; its shape is the command's `result`. A failure carries it only where the command says so (`abort_and_restore_queue`: the withdrawn input).
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub data: Option<Value>,
 	/// Failure message when `success` is false.
@@ -6368,7 +6368,7 @@ impl Command for PromoteQueuedMessageCommand {
 	}
 }
 
-/// Abort the current run.
+/// Abort the current run and any running shell command. Answers once the run is stopped; fails with code `stop_unconfirmed`, naming each shell command whose stop is not confirmed, when one had not ended 5 seconds after the cancel or ended with no word from the shell (it may still run). A command stays unconfirmed until its end is confirmed, and one the shell gave no word for until the session restarts: a later abort fails the same way.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct AbortCommand {}
 
@@ -6383,7 +6383,7 @@ impl Command for AbortCommand {
 	}
 }
 
-/// Abort the current run and submit a prompt; completed by its `prompt_result`.
+/// Abort the current run and submit a prompt; completed by its `prompt_result`. Fails with code `stop_unconfirmed`, as `abort` does, and then submits nothing (no `prompt_result` follows).
 ///
 /// The returned value is only the acknowledgement: the work completes with a
 /// `prompt_result` notification carrying this command's id.
@@ -6406,7 +6406,7 @@ impl Command for AbortAndPromptCommand {
 	}
 }
 
-/// Withdraw queued user input, then abort the current run; returns the withdrawn input.
+/// Withdraw queued user input, then abort the current run; returns the withdrawn input. Fails with code `stop_unconfirmed`, as `abort` does; the failure still carries the withdrawn input in `data`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct AbortAndRestoreQueueCommand {}
 
@@ -7122,7 +7122,7 @@ impl Command for BashCommand {
 	}
 }
 
-/// Abort the running shell command. Answers once its run has ended; fails with code `stop_unconfirmed` when it had not ended 5 seconds after the cancel.
+/// Abort the running shell command. Answers once its run has ended; fails with code `stop_unconfirmed`, naming the command, when it had not ended 5 seconds after the cancel or ended with no word from the shell (it may still run). A command stays unconfirmed until its end is confirmed, and one the shell gave no word for until the session restarts: a retry fails the same way.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct AbortBashCommand {}
 

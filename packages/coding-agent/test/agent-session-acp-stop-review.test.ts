@@ -133,7 +133,7 @@ describe("AgentSession Stop scope", () => {
 		});
 		const old = sdkPrompt(agent, OLDER_PROMPT);
 		void old.catch(noop);
-		let stop: Promise<void> | undefined;
+		let stop: Promise<unknown> | undefined;
 		let fresh: Promise<boolean> | undefined;
 		let steer: Promise<boolean> | undefined;
 		try {

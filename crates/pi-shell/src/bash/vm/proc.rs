@@ -2766,6 +2766,93 @@ pub struct ReadProgress {
 	/// The progress over its operands a builtin left for its next run
 	/// ([`super::builtins::Operands`]; not imaged).
 	pub(crate) operands: Option<super::builtins::Operands>,
+	/// The rest of a refused line, being read and dropped
+	/// ([`super::probe::drain`]). Imaged: a restored op goes on dropping it.
+	pub drain:      Option<Drain>,
+	/// That drain's hold on its stream ([`crate::bash::fd::DrainHold`]). Not
+	/// imaged: a restored drain takes it again.
+	pub(crate) hold: Option<crate::bash::fd::DrainHold>,
+	/// What a terminal's drain discarded unread ([`super::probe::drain`]):
+	/// [`Discarded::None`] until it flushes the terminal. Not imaged.
+	pub discarded:  Discarded,
+	/// The bound of a terminal's drain ([`super::probe::drain`]). Not
+	/// imaged: a restored drain arms it again.
+	pub(crate) bound: Option<Box<dyn crate::bash::host::Timer>>,
+}
+
+/// What a terminal's drain discarded unread ([`super::probe::drain`]),
+/// which the refusal names.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Discarded {
+	/// Nothing: the drain reached its delimiter within its first bound.
+	#[default]
+	None,
+	/// The terminal's pending input was flushed, and the drain then reached
+	/// a delimiter: whatever was queued after the refused line was lost.
+	Flushed,
+	/// The terminal's pending input was flushed, and the reader's bound ended
+	/// before a delimiter came: what its writer sends next reaches the next
+	/// reader.
+	Unfinished,
+}
+
+/// The rest of a line the shell refused for passing
+/// [`super::probe::INPUT_MAX`], being read and dropped
+/// ([`super::probe::drain`]): what ends it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Drain {
+	/// The byte that ends the line; `None`: only the end of the input does.
+	pub delim:     Option<u8>,
+	/// A backslash that escapes `delim` continues the line
+	/// ([`OnLimit::DrainContinued`]).
+	pub continued: bool,
+	/// The last byte dropped is a backslash that escapes the next byte.
+	pub escaped:   bool,
+	/// A terminal's drain passed its first bound and flushed the terminal
+	/// ([`super::probe::drain`]).
+	#[serde(default)]
+	pub flushed:   bool,
+}
+
+impl Drain {
+	/// Drop `bytes`: the index just past the delimiter that ends the line,
+	/// when it is among them (nothing after it is the line's).
+	pub fn feed(&mut self, bytes: &[u8]) -> Option<usize> {
+		for (i, &c) in bytes.iter().enumerate() {
+			if Some(c) == self.delim && !(self.continued && self.escaped) {
+				return Some(i + 1);
+			}
+			self.escaped = self.continued && c == b'\\' && !self.escaped;
+		}
+		None
+	}
+}
+
+/// What a [`Probe::Input`] does with the rest of a line that passed
+/// [`super::probe::INPUT_MAX`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum OnLimit {
+	/// Read the rest of the line up to its delimiter and drop it, then answer
+	/// the refusal: the next reader of the input, in the shell or not, starts
+	/// at the next line, where it would start had the shell read the line.
+	#[default]
+	Drain,
+	/// As `Drain`, and a backslash that escapes the delimiter continues the
+	/// line (bash's and zsh's `read` without `-r`): the continuation lines are
+	/// the refused line's too.
+	DrainContinued,
+	/// The reader refused the line over its earlier parts (bash's `read` of
+	/// continuation lines, [`super::builtins::io`]): drop the rest of it at
+	/// once, as `DrainContinued`, holding nothing.
+	DrainRest,
+	/// Leave the rest where it is: the reader ends (the shell's own script and
+	/// prompt readers, whose refusal ends the shell; its exit does not wait on
+	/// a line that may never end). Not on a terminal: there the rest of the
+	/// line stays queued for the terminal's next reader, often the shell that
+	/// started this one, which would run it as commands. A terminal's refusal
+	/// drains as [`OnLimit::Drain`] does, within the terminal's bounds
+	/// ([`super::probe::drain`]).
+	Leave,
 }
 
 /// The I/O progress only zsh code keeps ([`ScratchIo::zsh`]).
@@ -2889,7 +2976,9 @@ pub enum Probe {
 	/// [`Probe::TERMINAL_FD`] reads the shell's terminal
 	/// ([`super::jobctl::open_key_terminal`]). Input past
 	/// [`super::probe::INPUT_MAX`] answers [`ProbeResult::Bytes`] with the
-	/// error ([`super::probe::too_long`]).
+	/// error ([`super::probe::too_long`]), as `on_limit` says: after the rest
+	/// of the refused line is read and dropped ([`super::probe::drain`]), or
+	/// at once ([`OnLimit::Leave`]).
 	Input {
 		fd:         i32,
 		delim:      Option<u8>,
@@ -2905,6 +2994,9 @@ pub enum Probe {
 		/// file.
 		#[serde(default)]
 		bash_read:  bool,
+		/// What the probe does with the rest of a line past the limit.
+		#[serde(default)]
+		on_limit:   OnLimit,
 	},
 	/// Whether fd has input available, without reading it (`read -t 0`).
 	Ready { fd: i32 },

@@ -41,6 +41,7 @@
  * publisher reports. A closed mirror keeps its last state, rejects commands
  * with an error naming the worker, and treats `dispose` as already done.
  */
+import type { UnconfirmedBashRun } from "../session/bash-runner";
 import { type AgentMessage, type AgentTool, ThinkingLevel, Tokenizer } from "@oh-my-pi/pi-agent-core";
 import type { Effort, ImageContent, Model, ServiceTier, ToolResultMessage, UsageReport } from "@oh-my-pi/pi-ai";
 import { callsSettledUnseen, isSettledJobFrame } from "@oh-my-pi/pi-tui/chat/tool-execution";
@@ -1062,8 +1063,9 @@ export class RemoteAgentSession implements AgentViewSession {
 		return this.#command("removeQueuedMessage", target, queue);
 	}
 
-	abort(options?: SessionAbortOptions): Promise<void> {
-		if (this.#closed !== undefined) return Promise.resolve();
+	abort(options?: SessionAbortOptions): Promise<UnconfirmedBashRun[]> {
+		// A closed session runs nothing.
+		if (this.#closed !== undefined) return Promise.resolve([]);
 		return this.#command("abort", options);
 	}
 

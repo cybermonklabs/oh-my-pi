@@ -194,7 +194,7 @@ async function openSession(
 }
 
 describe("omp --restore after the user stopped a turn whose key could not be resolved", () => {
-	const stops: Record<string, (session: AgentSession) => Promise<void> | void> = {
+	const stops: Record<string, (session: AgentSession) => Promise<unknown> | void> = {
 		"an abort (RPC abort)": session => session.abort(),
 		"Esc (abortRetry)": session => session.abortRetry(),
 	};

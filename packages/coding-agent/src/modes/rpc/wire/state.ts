@@ -152,7 +152,7 @@ export const stateDefs = {
 		"timedOut?": "boolean",
 		"stopUnconfirmed?": doc(
 			"boolean",
-			"The command was cancelled, but its run had not ended 5 seconds after the cancel: its stop is not confirmed and the run may still go on (`abort_bash` fails with `stop_unconfirmed` then).",
+			"The command was cancelled, but its run had not ended 5 seconds after the cancel: its stop is not confirmed and the run may still go on (`abort`, `abort_and_prompt`, `abort_and_restore_queue` and `abort_bash` fail with `stop_unconfirmed` until its end is confirmed).",
 		),
 		truncated: "boolean",
 		totalLines: "number.integer",

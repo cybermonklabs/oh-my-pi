@@ -410,9 +410,38 @@ fn prompt_wait_fails_on_a_late_error_response() {
 		.unwrap_err();
 	let _server = script.join().unwrap();
 	assert!(
-		matches!(&error, Error::Command { command, error, code } if command == "prompt" && error == "model exploded" && code.as_deref() == Some("prompt_failed")),
+		matches!(&error, Error::Command { command, error, code, .. } if command == "prompt" && error == "model exploded" && code.as_deref() == Some("prompt_failed")),
 		"{error:?}"
 	);
+}
+
+#[test]
+fn a_failure_hands_back_its_data() {
+	let (client, _events, mut server) = connect(ready_v2(), Vec::new());
+	let withdrawn = json!({"steering": [{"text": "kept"}], "followUp": []});
+	let sent = withdrawn.clone();
+	let script = thread::spawn(move || {
+		let frame = server.expect("abort_and_restore_queue");
+		server.send(&json!({
+			"type": "response",
+			"id": frame["id"],
+			"command": frame["type"],
+			"success": false,
+			"error": "The stop is not confirmed",
+			"code": "stop_unconfirmed",
+			"data": sent,
+		}));
+		server
+	});
+	let error = client.call(&AbortAndRestoreQueueCommand {}).unwrap_err();
+	let _server = script.join().unwrap();
+	match error {
+		Error::Command { code, data, .. } => {
+			assert_eq!(code.as_deref(), Some("stop_unconfirmed"));
+			assert_eq!(data, Some(withdrawn), "the failure lost the withdrawn input");
+		},
+		other => panic!("expected a command error, got {other:?}"),
+	}
 }
 
 #[test]

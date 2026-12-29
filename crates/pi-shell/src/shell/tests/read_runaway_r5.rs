@@ -45,14 +45,31 @@ fn assert_reported_in_time(ran: &Ran, command: &str) {
 
 // ── A builtin part loop that never reads ────────────────────────────────
 
-/// `hash` asks one PATH-search probe per name: 300 000 parts in one op,
-/// none of them a read. Before, no part paced the op, so neither a cancel
-/// nor the run's deadline ended it: the run reported only when its task was
-/// dropped after `CANCEL_RUN_GRACE` (3.00 s ubuntu, 6.02 s Windows).
-const HASH_MANY: &str = "PATH=/definitely-missing; hash {1..300000} 2>/dev/null; echo after";
+/// A PATH of 16 directories that do not exist: each name of the rows below
+/// costs 16 probes, so their op of 300 000 names outlasts [`STOP`] on any
+/// runner. With one such directory the whole op ended by itself in
+/// 0.63-0.97 s on a 4-CPU Ubuntu runner (platform checks run 52525087615),
+/// before the stop at 1 s: the rows saw no cancel and failed on `after`.
+fn missing_path() -> String {
+	let sep = if cfg!(windows) { ";" } else { ":" };
+	(1..=16)
+		.map(|i| format!("/definitely-missing-{i}"))
+		.collect::<Vec<_>>()
+		.join(sep)
+}
 
-/// `type -P`, one PATH-search probe per name.
-const TYPE_MANY: &str = "PATH=/definitely-missing; type -P {1..300000} >/dev/null 2>&1; echo after";
+/// `hash` asks one PATH search per name: 300 000 parts in one op, none of
+/// them a read. Before, no part paced the op, so neither a cancel nor the
+/// run's deadline ended it: the run reported only when its task was dropped
+/// after `CANCEL_RUN_GRACE` (3.00 s ubuntu, 6.02 s Windows).
+fn hash_many() -> String {
+	format!("PATH='{}'; hash {{1..300000}} 2>/dev/null; echo after", missing_path())
+}
+
+/// `type -P`, one PATH search per name.
+fn type_many() -> String {
+	format!("PATH='{}'; type -P {{1..300000}} >/dev/null 2>&1; echo after", missing_path())
+}
 
 /// Control: the same 300 000 words expanded for a builtin that asks no
 /// probe end at once, so the time of the rows below is the part loop's.
@@ -73,26 +90,48 @@ fn part_loop_control_hash_of_a_few_names_ends() {
 	assert!(ran.output.contains("after"), "{}", shown(&ran.output));
 }
 
+/// The precondition of the rows below: their op was still running when
+/// the stop came at [`STOP`]. A run whose `after` reached the test before
+/// then finished by itself first, saw no stop, and tells nothing: it fails
+/// here, by that name, never as "the script ran on". (Each run starts
+/// after its token, so `after` seen at or past `STOP` came after the stop.)
+fn assert_running_at_the_stop(ran: &Ran, command: &str) {
+	if let Some(at) = ran.seen_at("after") {
+		assert!(
+			at >= STOP,
+			"precondition: {command} finished by itself {at:?} after its start, before the stop at \
+			 {STOP:?}, so the row saw no stop: its work is too short for this runner: {:?}",
+			ran.result
+		);
+	}
+}
+
 #[test]
 fn a_cancel_ends_hash_of_many_names() {
-	let ran = run_bounded(HASH_MANY, None, aborted_after(STOP));
-	assert_reported_in_time(&ran, HASH_MANY);
-	assert_stopped(&ran, HASH_MANY);
+	let command = hash_many();
+	let ran = run_bounded(&command, None, aborted_after(STOP));
+	assert_running_at_the_stop(&ran, &command);
+	assert_reported_in_time(&ran, &command);
+	assert_stopped(&ran, &command);
 }
 
 #[test]
 fn the_deadline_ends_hash_of_many_names() {
-	let ran = run_bounded(HASH_MANY, None, CancelToken::with_timeout(Some(STOP)));
+	let command = hash_many();
+	let ran = run_bounded(&command, None, CancelToken::with_timeout(Some(STOP)));
+	assert_running_at_the_stop(&ran, &command);
 	assert!(ran.result.timed_out, "no timeout: {:?} {}", ran.result, shown(&ran.output));
-	assert_reported_in_time(&ran, HASH_MANY);
-	assert_stopped(&ran, HASH_MANY);
+	assert_reported_in_time(&ran, &command);
+	assert_stopped(&ran, &command);
 }
 
 #[test]
 fn a_cancel_ends_type_of_many_names() {
-	let ran = run_bounded(TYPE_MANY, None, aborted_after(STOP));
-	assert_reported_in_time(&ran, TYPE_MANY);
-	assert_stopped(&ran, TYPE_MANY);
+	let command = type_many();
+	let ran = run_bounded(&command, None, aborted_after(STOP));
+	assert_running_at_the_stop(&ran, &command);
+	assert_reported_in_time(&ran, &command);
+	assert_stopped(&ran, &command);
 }
 
 /// `dir/names`: the names `1` to `n`, one per line.

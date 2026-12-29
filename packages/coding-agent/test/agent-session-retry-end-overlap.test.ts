@@ -135,7 +135,7 @@ describe("AgentSession Stop scope", () => {
 		});
 		const olderRun = sdkPrompt(agent, OLDER_PROMPT);
 		void olderRun.catch(noop);
-		let stop: Promise<void> | undefined;
+		let stop: Promise<unknown> | undefined;
 		let fresh: Promise<void> | undefined;
 		try {
 			await withTimeout(older.requested, BOUND_MS, "Older request did not go out");
@@ -176,7 +176,7 @@ describe("AgentSession Stop scope", () => {
 	async function stopAtFailure(stop: boolean) {
 		const { session, agent, mock } = await createSession([{ throw: RETRIABLE_SERVER_ERROR }, { content: [FRESH_ANSWER] }]);
 		const sawError = Promise.withResolvers<void>();
-		let stopped: Promise<void> | undefined;
+		let stopped: Promise<unknown> | undefined;
 		const unsubscribe = agent.subscribe(event => {
 			if (event.type !== "message_end" || event.message.role !== "assistant" || event.message.stopReason !== "error") return;
 			if (stop && !stopped) {

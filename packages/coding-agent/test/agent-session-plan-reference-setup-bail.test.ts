@@ -199,7 +199,7 @@ describe("AgentSession plan-reference delivery tracking (issue #4094)", () => {
 		// Fire a user interrupt (Esc) while the setup is still awaiting the
 		// @-mention read: abort() bumps #promptGeneration, so the post-setup
 		// generation-bail returns before `agent.prompt`. Nothing is delivered.
-		let abortDone: Promise<void> = Promise.resolve();
+		let abortDone: Promise<unknown> = Promise.resolve();
 		const readSpy = vi.spyOn(fileMentions, "generateFileMentionMessages").mockImplementation(async () => {
 			abortDone = session.abort({ reason: USER_INTERRUPT_LABEL });
 			return [];

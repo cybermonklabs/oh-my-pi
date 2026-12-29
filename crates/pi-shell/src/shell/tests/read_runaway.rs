@@ -34,12 +34,27 @@ pub(super) const INPUT_MAX: usize = 256 << 20;
 /// What the shell prints for input past [`INPUT_MAX`].
 pub(super) const TOO_LONG: &str = "input longer than 268435456 bytes";
 
-/// What a bounded run gave: its result, its output (stdout and stderr) and
-/// how long it took.
+/// What a bounded run gave: its result, its output (stdout and stderr),
+/// how long it took, and when each output chunk reached the test.
 pub(super) struct Ran {
 	pub(super) result:  ShellExecuteResult,
 	pub(super) output:  String,
 	pub(super) elapsed: Duration,
+	/// Each output chunk, with the time it reached the test from the run's
+	/// start.
+	pub(super) chunks:  Vec<(Duration, String)>,
+}
+
+impl Ran {
+	/// When the first chunk holding `text` reached the test, from the run's
+	/// start; `None` when no chunk held it.
+	pub(super) fn seen_at(&self, text: &str) -> Option<Duration> {
+		self
+			.chunks
+			.iter()
+			.find(|(_, chunk)| chunk.contains(text))
+			.map(|(at, _)| *at)
+	}
 }
 
 /// Run `command` in `cwd`, stopped by `cancel`, and wait for it at most
@@ -72,20 +87,29 @@ pub(super) fn run_bounded_held(
 			.expect("runtime");
 		let ran = runtime.block_on(async move {
 			let (chunks, output) = flume::unbounded::<String>();
+			// Read as the run writes, so each chunk's time is when it came.
+			let reader = tokio::spawn(async move {
+				let mut stamped = Vec::new();
+				while let Ok(chunk) = output.recv_async().await {
+					stamped.push((started.elapsed(), chunk));
+				}
+				stamped
+			});
 			let options = ShellExecuteOptions { command, cwd, ..Default::default() };
 			let result = execute_shell(options, Some(chunks), cancel)
 				.await
 				.expect("execute_shell");
-			let mut text = String::new();
-			while let Ok(chunk) = output.recv_async().await {
-				text.push_str(&chunk);
-			}
-			(result, text)
+			(result, reader.await.expect("the output reader"))
 		});
 		let _ = tx.send(ran);
 	});
 	match rx.recv_timeout(BOUND) {
-		Ok((result, output)) => Ran { result, output, elapsed: started.elapsed() },
+		Ok((result, chunks)) => Ran {
+			result,
+			output: chunks.iter().map(|(_, chunk)| chunk.as_str()).collect(),
+			elapsed: started.elapsed(),
+			chunks,
+		},
 		Err(error) => panic!("the run did not end within {BOUND:?} ({error})"),
 	}
 }

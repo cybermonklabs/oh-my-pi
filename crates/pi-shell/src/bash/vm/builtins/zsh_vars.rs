@@ -31,7 +31,7 @@ use crate::bash::{
 	vm::{
 		Cx, Kernel,
 		expand::{Expander, Stop},
-		proc::{GetoptsState, PendingWrite, Probe, ProbeResult, Vproc},
+		proc::{GetoptsState, OnLimit, PendingWrite, Probe, ProbeResult, Vproc},
 		state,
 		zsh::{arith, math::Number, params},
 	},
@@ -633,6 +633,10 @@ pub struct ZshReadResume {
 	pub(super) fd:   i32,
 	pub(super) part: u32,
 	data:            Vec<u8>,
+	/// The line passed the limit over its parts, and its continuation lines
+	/// are being dropped ([`OnLimit::DrainRest`]).
+	#[serde(default)]
+	refused:         bool,
 }
 
 /// How zsh's `read` ended taking its input.
@@ -674,15 +678,24 @@ fn read_input(
 	timeout_ns: Option<u64>,
 	prompt: Option<&[u8]>,
 ) -> Result<Taken, Need> {
-	let (mut data, mut part) = match ctx.resume.take() {
-		Some(Resume::ZshRead(r)) if r.fd == fd => (r.data, r.part),
-		_ => (Vec::new(), 0),
+	let (mut data, mut part, mut refused) = match ctx.resume.take() {
+		Some(Resume::ZshRead(r)) if r.fd == fd => (r.data, r.part, r.refused),
+		_ => (Vec::new(), 0, false),
 	};
 	// The probe stops at the delimiter's last byte; the whole sequence
 	// must end the data.
 	let stop = delim.and_then(|d| d.last().copied());
 	loop {
-		let want = nchars.map(|n| bytes_wanted(&data, n, utf8));
+		let want = nchars
+			.filter(|_| !refused)
+			.map(|n| bytes_wanted(&data, n, utf8));
+		// A refused line's continuation lines are its own: they are dropped
+		// with it, before the refusal.
+		let on_limit = match () {
+			() if refused => OnLimit::DrainRest,
+			() if raw => OnLimit::Drain,
+			() => OnLimit::DrainContinued,
+		};
 		let probe = Probe::Input {
 			fd,
 			delim: stop,
@@ -691,6 +704,7 @@ fn read_input(
 			part,
 			timeout_ns,
 			bash_read: false,
+			on_limit,
 		};
 		let answer = match ctx.probe_ref(&probe) {
 			Ok(a) => a,
@@ -700,16 +714,34 @@ fn read_input(
 				{
 					ctx.vp.out.push_back(PendingWrite::new(2, p.into()));
 				}
-				ctx.resume = Some(Resume::ZshRead(ZshReadResume { fd, part, data }));
+				ctx.resume = Some(Resume::ZshRead(ZshReadResume { fd, part, data, refused }));
 				return Err(need);
 			},
 		};
+		if refused {
+			return Ok(Taken::TooLong);
+		}
 		let (d, eof, timed_out) = match answer {
 			ProbeResult::Input { data: d, eof, timed_out } => (d, *eof, *timed_out),
 			ProbeResult::Bytes(Err(_)) => return Ok(Taken::TooLong),
 			_ => return Ok(Taken::Bytes(data, true, false)),
 		};
 		if held::check(data.len() + d.len()).is_err() {
+			// The line passed the limit over its parts. When this part ends in
+			// an escaped delimiter the line goes on: the next part drops the
+			// rest of it before the refusal.
+			let body = stop.and_then(|s| d.strip_suffix(&[s]));
+			let run = |s: &[u8]| s.iter().rev().take_while(|&&c| c == b'\\').count();
+			let odd = body.is_some_and(|b| {
+				let n = run(b);
+				(if n == b.len() { n + run(&data) } else { n }) % 2 == 1
+			});
+			if !raw && !timed_out && odd {
+				refused = true;
+				data = Vec::new();
+				part += 1;
+				continue;
+			}
 			return Ok(Taken::TooLong);
 		}
 		data.extend_from_slice(d);

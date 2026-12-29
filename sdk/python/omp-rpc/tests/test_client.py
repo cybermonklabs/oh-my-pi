@@ -1388,6 +1388,32 @@ class RpcClientTests(unittest.TestCase):
             self.assertEqual(ctx.exception.command, "promote_queued_message")
             self.assertEqual(client.get_state().queued_message_count, 1)
 
+    def test_a_failure_hands_back_its_data(self) -> None:
+        withdrawn = {"steering": [{"text": "kept"}], "followUp": []}
+        anchor = 'elif command_type == "remove_queued_message":'
+        indent = next(line for line in FAKE_SERVER.splitlines() if anchor in line).split("elif")[0]
+        failure = {
+            "type": "response",
+            "command": "abort_and_restore_queue",
+            "success": False,
+            "error": "The stop is not confirmed",
+            "code": "stop_unconfirmed",
+            "data": withdrawn,
+        }
+        server = FAKE_SERVER.replace(
+            anchor,
+            'elif command_type == "abort_and_restore_queue":\n'
+            f"{indent}    print(json.dumps({{**{failure!r}, 'id': request_id}}), flush=True)\n"
+            f"{indent}{anchor}",
+            1,
+        )
+        self.assertNotEqual(server, FAKE_SERVER)
+        with self.make_client(server) as client:
+            with self.assertRaises(RpcCommandError) as ctx:
+                client.abort_and_restore_queue()
+            self.assertEqual(ctx.exception.code, "stop_unconfirmed")
+            self.assertEqual(ctx.exception.data, withdrawn)
+
     def test_promote_queued_message_rejects_missing_or_nonboolean_result(self) -> None:
         for payload in ("{}", '{"promoted": "false"}'):
             with self.subTest(payload=payload):
