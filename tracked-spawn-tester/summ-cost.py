@@ -3,6 +3,10 @@ import json
 import os
 import sys
 
+def f(s):
+    return f"{s['median']} / {s['p90']} / {s['max']} (n={s['n']})" if s and s.get("n") else "-"
+
+
 rows = []
 for sub in sorted(os.listdir(sys.argv[1])):
     path = os.path.join(sys.argv[1], sub, "fork.txt")
@@ -23,13 +27,11 @@ for sub in sorted(os.listdir(sys.argv[1])):
         elif r["kind"] == "calls":
             m = mem.get(key, {})
             rows.append((key, r, m))
-        elif r["kind"] in ("strace_after_prompt", "error"):
-            print(f"{key}: {r['kind']} " + json.dumps({k: v for k, v in r.items() if k not in ('label', 'fill_gib', 'mode', 'kind')})[:600])
+        elif r["kind"] == "by_command":
+            print(f"{key} by command: " + "; ".join(f"{n}: call {f(r['call_ms'][n])}, timer gap {f(r['timer_gap_in_call_ms'][n])}" for n in r["call_ms"]))
+        elif r["kind"] in ("strace_after_prompt", "strace_omp", "error"):
+            print(f"{key}: {r['kind']} " + json.dumps({k: v for k, v in r.items() if k not in ('label', 'fill_gib', 'mode', 'kind')})[:2500])
     print(f"--- {sub}: " + " | ".join(notes[:8]))
-
-
-def f(s):
-    return f"{s['median']} / {s['p90']} / {s['max']} (n={s['n']})" if s and s.get("n") else "-"
 
 
 print("| program | GiB | mode | call ms all | call ms without first | longest timer gap in a call ms | idle max gap ms | concurrent | RssAnon GiB | AnonHugePages kB | VmPTE kB | swap kB |")

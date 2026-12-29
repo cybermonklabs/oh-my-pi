@@ -285,6 +285,11 @@ script_file = os.path.join(base, "script.json")
 with open(script_file, "w") as f:
     json.dump(groups, f)
 port = free_port()
+# Off: a call that its time-out ends is ended inside the call, and a long call stays one. On is omp's default.
+auto_background = os.environ.get("TRACK_AUTO_BACKGROUND") == "1"
+if not auto_background:
+    with open(os.path.join(agent_dir, "config.yml"), "w") as f:
+        f.write("bash:\n  autoBackground:\n    enabled: false\n")
 with open(os.path.join(agent_dir, "models.yml"), "w") as f:
     f.write(
         "providers:\n  forkstub:\n"
@@ -436,7 +441,7 @@ def left_in_base():
 def state(at, settle=0.0):
     """omp's own state; with `settle`, once its children are gone and two looks agree, at most that many seconds later."""
     def look():
-        s = {"threads": 0, "names": collections.Counter(), "seccomp": set(), "no_new_privs": set(), "nice": set()}
+        s = {"threads": 0, "names": collections.Counter(), "seccomp": set(), "no_new_privs": set(), "nice": set(), "blocked": set()}
         for tid in os.listdir(f"/proc/{proc.pid}/task"):
             try:
                 text = open(f"/proc/{proc.pid}/task/{tid}/status").read()
@@ -448,7 +453,15 @@ def state(at, settle=0.0):
             s["names"][re.sub(r"\d+", "N", fields["Name"])] += 1
             s["seccomp"].add(fields.get("Seccomp"))
             s["no_new_privs"].add(fields.get("NoNewPrivs"))
+            s["blocked"].add(fields.get("SigBlk"))
             s["nice"].add(nice)
+        own = dict(line.split(":\t", 1) for line in open(f"/proc/{proc.pid}/status").read().splitlines() if ":\t" in line)
+        limits = open(f"/proc/{proc.pid}/limits").read().splitlines()[1:]
+        s["process"] = {
+            "oom": open(f"/proc/{proc.pid}/oom_score_adj").read().strip(), "umask": own.get("Umask"), "ignored": own.get("SigIgn"), "caught": own.get("SigCgt"),
+            "cwd": os.readlink(f"/proc/{proc.pid}/cwd").replace(base, "B"), "session": os.getsid(proc.pid) == os.getsid(0), "group": os.getpgid(proc.pid) == os.getpgid(0),
+            "limits": " ".join(" ".join(line[26:].split()[:2]) for line in limits),
+        }
         fds = collections.Counter()
         for fd in os.listdir(f"/proc/{proc.pid}/fd"):
             try:
@@ -560,7 +573,7 @@ def seen(id):
     env_ = {}
     for line in parts["env"]:
         k, _, v = line.partition("=")
-        env_[k] = re.sub(r"[0-9a-f-]{8,}|\d+", "N", v.replace(base, "B"))[:120]
+        env_[k] = re.sub(r"[0-9a-f-]{8,}|\d+", "N", v.replace(base, "B").replace(f"-{label}-", "-L-"))[:120]
     out("probe", id=id, status=status, stat=fields(parts["stat"]), ownstat=fields(parts["ownstat"]), fd=fds(parts["fd"]), ownfd=fds(parts["ownfd"]), ulimit=parts["ulimit"], ulimith=parts["ulimith"],
         umask=parts["umask"], oom=parts["oom"], cwd=[c.replace(base, "B") for c in parts["cwd"]], env=env_, nice=parts["nice"], more=parts["more"])
 

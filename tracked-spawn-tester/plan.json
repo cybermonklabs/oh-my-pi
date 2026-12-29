@@ -1,16 +1,33 @@
 {
   "programs": {
-    "branch": { "run": "52454444151" },
-    "base": { "run": "52441321408" },
-    "published": { "release": "v18.18.6-sami.20261226-233647" }
+    "branch": {
+      "run": "52454444151"
+    },
+    "base": {
+      "run": "52441321408"
+    },
+    "published": {
+      "release": "v18.18.6-sami.20261226-233647"
+    },
+    "base-again": {
+      "run": "52441321408"
+    }
   },
-  "cost": [
-    { "program": "base", "fill": "4", "what": "controls fifo", "n": 0 },
-    { "program": "published", "fill": "4", "what": "controls fifo", "n": 0 }
-  ],
+  "cost": [],
   "track": [
-    { "name": "cases-try", "modes": "cases", "programs": "base", "yama": "" },
-    { "name": "nice-try", "modes": "nice nice:15", "programs": "base published", "yama": "" },
-    { "name": "many-try", "modes": "many", "programs": "base published", "yama": "" }
+    {
+      "name": "cases-try",
+      "modes": "cases",
+      "programs": "base base-again",
+      "yama": "",
+      "autobg": ""
+    },
+    {
+      "name": "cases-yama0-try",
+      "modes": "cases",
+      "programs": "base base-again",
+      "yama": "0",
+      "autobg": "1"
+    }
   ]
 }

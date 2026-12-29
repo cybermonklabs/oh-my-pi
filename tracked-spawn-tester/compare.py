@@ -15,7 +15,8 @@ def load(path):
 
 def plain(text):
     """Text of a result without what differs from run to run: times, process ids, the program's own directory."""
-    text = re.sub(r"\S*/(?=proj/|tmp/)", "", text)
+    text = re.sub(r"\[(took|next call: cwd)[^\]]*\]", "", text)
+    text = re.sub(r"\S*/tst/[^/\s]+", "B", text)
     text = re.sub(r"(?i)wall time:? *[\d.]+ *m?s\w*|\d+(\.\d+)? *(ms|s|sec|seconds)\b", "T", text)
     text = re.sub(r"\d+(\.\d+)? +(real|user|sys|maximum|average|page|voluntary|involuntary|messages|signals|swaps|block)[^\n]*", r"N \2", text)
     return re.sub(r"\b\d{3,}\b", "N", text).strip()
@@ -28,6 +29,12 @@ for name, cases in ((la, ca), (lb, cb)):
     judged = [c for c in cases.values() if c.get("judged")]
     bad = [c for c in cases.values() if not c["ok"]]
     print(f"## {name}: {len(cases)} cases, {len(judged)} judged against the disk, {len(bad)} wrong")
+    refused = [f"{c['id']}: {line}" for c in cases.values() for line in c.get("text", "").splitlines() if re.match(r"fd \d+: status|omp: file-change tracking", line)]
+    refused += [f"{c['id']}: exit 126" for c in cases.values() if re.match(r"fd-\d+$", c["id"]) and not re.match(r"0\b", c.get("text", ""))]
+    print(f"- descriptors that fail: {refused or 'none'}")
+    if name.startswith("published"):
+        print("- (it tracks nothing: its missing reports are not listed)")
+        continue
     for c in bad:
         print(f"- {c['id']}: {c['wrong_count']} wrong: {'; '.join(c['wrong'][:3])[:700]}")
         if c.get("text"):
@@ -50,6 +57,8 @@ for id in [*ca, *(i for i in cb if i not in ca)]:
     if x["details"].get("exitCode") != y["details"].get("exitCode") or x["details"].get("timedOut") != y["details"].get("timedOut"):
         diffs.append(f"exit {x['details'].get('exitCode')} {x['details'].get('timedOut')} | {y['details'].get('exitCode')} {y['details'].get('timedOut')}")
     if diffs:
+        if lb.startswith("published"):
+            continue
         print(f"- {id}: " + "\n  - ".join(diffs))
     else:
         same += 1
@@ -67,6 +76,8 @@ for id in {**pa, **pb}:
             diffs += [f"{key}.{k}: {u.get(k)!r} | {v.get(k)!r}" for k in sorted({*u, *v}) if u.get(k) != v.get(k)]
         else:
             diffs.append(f"{key}: {u!r} | {v!r}")
+    if lb.startswith("published") and id != "see-plain":
+        continue
     print(f"- {id}: " + ("the same" if not diffs else "\n  - ".join(["differs", *diffs])))
 for name, probes in ((la, pa), (lb, pb)):
     p = probes.get("see-plain")
@@ -85,7 +96,12 @@ for kind, title in (("state", "omp's own state"), ("nice", "nice values at the s
     if rows:
         print(f"## {title}")
     for n, r in rows:
-        print(f"- {n}: " + json.dumps({k: v for k, v in r.items() if k not in ("kind", "label", "mode")})[:1500])
+        r = {k: v for k, v in r.items() if k not in ("kind", "label", "mode")}
+        if kind == "state":
+            r["names"] = {k: v for k, v in r["names"].items() if k.startswith(("omp-", "obash"))}
+            r["fd_kinds"] = {k: v for k, v in r["fd_kinds"].items() if not k.endswith((".db", "-wal", "-shm", ".lock"))}
+            r["children"] = len(r["children"])
+        print(f"- {n}: " + json.dumps(r)[:1800])
 print("## times of the long calls (ms)")
 for id in ca:
     if re.match(r"many|soak|early", id) and id in cb and not ca[id].get("missing") and not cb[id].get("missing"):
