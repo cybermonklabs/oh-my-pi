@@ -40,10 +40,13 @@ def reading(path, want):
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except OSError as e:
         return f"the kernel refused it: {e}"
+    st = os.fstat(fd)
+    if not stat_is_regular(st.st_mode):
+        # Before any read: open() on a directory succeeds, and reading one raises instead of
+        # giving a reading, so the kind is read from the descriptor itself first.
+        os.close(fd)
+        return f"it is no regular file (mode {oct(st.st_mode)})"
     with open(fd, "rb", closefd=False) as fh:
-        st = os.fstat(fd)
-        if not stat_is_regular(st.st_mode):
-            return f"it is no regular file (mode {oct(st.st_mode)})"
         digest = hashlib.sha256()
         while True:
             block = fh.read(1 << 20)
@@ -108,7 +111,11 @@ def stat_is_regular(mode):
 def main(argv):
     path = argv[0]
     want = argv[1] if len(argv) > 1 else ""
-    got = reading(path, want)
+    try:
+        got = reading(path, want)
+    except Exception as e:  # noqa: BLE001 - an unreadable binary is a refusal, never a reach
+        print(f"does not reach {path}: the probe could not read it: {type(e).__name__}: {e}")
+        return 0
     if isinstance(got, str):
         print(f"does not reach {path}: {got}")
         return 0
