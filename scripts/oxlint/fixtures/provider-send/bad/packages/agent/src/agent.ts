@@ -1,4 +1,10 @@
-// Outside packages/coding-agent/src: the rule does not read this file.
+// A send module of pi-agent-core (SEND_MODULES): `Agent`'s default stream function.
 import { streamSimple } from "@oh-my-pi/pi-ai";
 
-export const defaultStreamFn = streamSimple;
+export class Agent {
+	streamFn: unknown = streamSimple;
+	constructor(_options?: object) {}
+	static executingRunOrdinal(_agent: Agent): number {
+		return 0;
+	}
+}
