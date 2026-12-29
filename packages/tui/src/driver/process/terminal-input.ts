@@ -1074,6 +1074,12 @@ export class ProcessTerminalInput implements TerminalInput {
 			this.#deliver({ type: "key", key: { ...enter.key, raw: "\n" } });
 		}
 		if (raw === "\n" || (event.type === "paste" && /[\r\n]/.test(event.paste.text))) input.several = true;
+		if (event.type === "paste" && input.restored) {
+			// The first CR of the text is the LF of the held line: a blank line's LF behind it would count as its second half.
+			input.restored = false;
+			this.#deliver({ ...event, paste: { ...event.paste, text: event.paste.text.replace("\r", "\n") } });
+			return true;
+		}
 		if (event.type !== "key" || raw !== "\r") return false;
 		input.restored = false;
 		if (input.several) {

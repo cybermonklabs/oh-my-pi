@@ -148,7 +148,7 @@ describe("ProcessTerminalInput lifecycle", () => {
 			expect(start(["hi\r\n"])).toBe("hi<send>"); // a line of the Windows console
 		});
 
-		it.each(["one\ntwo\n", "one\ntwo", "one\n\ntwo\n", "a\nb\nc\n", "\none\n"])(
+		it.each(["one\ntwo\n", "one\ntwo", "one\n\ntwo\n", "a\nb\nc\n", "\none\n", "a\n\nb\nc", "\n\na\n\n\nb\n\n"])(
 			"keeps %j as text, wherever the reads and raw mode cut it, on a free and on a blocked loop",
 			text => {
 				const wrong: unknown[] = [];
