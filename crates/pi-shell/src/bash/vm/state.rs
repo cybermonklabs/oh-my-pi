@@ -3367,9 +3367,10 @@ fn decode_rlimits(words: &[BString]) -> Vec<(Rlimit, Option<u64>, Option<u64>)> 
 /// deleted; the jobs before it are as they were. So a step costs the jobs
 /// it changed, not every job a `lastpipe` stage or a function substitution
 /// keeps (one more per fork in a loop of externals). A job's facts
-/// ([`Job::facts`]) are a record of their own, written with the job's
-/// record when it changes, and when they change without it (a pipeline's
-/// processes start and end while the job runs, [`Job::procs`]): those of a
+/// ([`Job::facts`](crate::bash::store::Job::facts)) are a record of their
+/// own, written with the job's record when it changes, and when they change
+/// without it (a pipeline's processes start and end while the job runs,
+/// [`Job::procs`](crate::bash::store::Job::procs)): those of a
 /// job that has any are compared with their record too. A job's facts
 /// never go, so one without any has none written.
 fn write_jobs(root: &mut Root, store: &mut dyn StateStore, jobs: &mut JobTable) {

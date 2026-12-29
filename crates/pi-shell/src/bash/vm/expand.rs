@@ -4443,9 +4443,9 @@ fn subscript_error(e: Stop) -> Stop {
 }
 
 /// Evaluate already-expanded arithmetic text (`let`, `declare -i`
-/// values, array subscripts set by builtins). Under
-/// [`Ctx::arith_once`](super::builtins::Ctx::arith_once) a run again takes
-/// the first run's result instead, so the text's own assignments
+/// values, array subscripts set by builtins). After
+/// [`Ctx::arith_argument`](super::builtins::Ctx::arith_argument) a run again
+/// takes the first run's result instead, so the text's own assignments
 /// (`w++`) and `RANDOM` draws happen once; a result the first run did
 /// not reach (an error) is evaluated.
 pub fn arith_value(
