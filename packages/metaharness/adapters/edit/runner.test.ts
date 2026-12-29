@@ -11,6 +11,7 @@ import {
 	type BenchmarkConfig,
 	buildBenchmarkResult,
 	buildGuidedHashlinePatch,
+	collectPromptEvents,
 	type TaskRunResult,
 	writeConversationDump,
 } from "./runner";
@@ -170,6 +171,38 @@ describe("buildBenchmarkResult", () => {
 		expect(summary.totalOneShotSuccessTokens.total).toBe(100);
 		expect(summary.avgOneShotSuccessTokensPerTask.total).toBe(100);
 	});
+});
+
+describe("collectPromptEvents", () => {
+	type Event = { type: string; isTerminal?: boolean; yielded?: boolean };
+	const collect = async (stream: Event[]) => {
+		let deliver: (event: Event) => void = () => {};
+		const client = {
+			onEvent(listener: (event: Event) => void) {
+				deliver = listener;
+				return () => {
+					deliver = () => {};
+				};
+			},
+			async prompt() {
+				for (const event of stream) deliver(event);
+			},
+			async followUp() {},
+		};
+		const config = { provider: "anthropic", model: "claude", runsPerTask: 1, timeout: 1000, taskConcurrency: 1 };
+		return collectPromptEvents(client, { kind: "prompt", message: "Fix a" }, config, async () => {});
+	};
+	const retried = { type: "agent_end", isTerminal: false, yielded: false };
+
+	for (const [name, end] of [
+		["the run's end", { type: "agent_end", isTerminal: true, yielded: true }],
+		["a wait for a background job", { type: "agent_end", isTerminal: false, yielded: true }],
+	] as const) {
+		it(`collects past a retry's agent_end up to ${name}`, async () => {
+			const stream = [{ type: "agent_start" }, retried, { type: "agent_start" }, end];
+			expect(await collect([...stream, { type: "agent_start" }])).toEqual(stream);
+		});
+	}
 });
 
 describe("writeConversationDump", () => {

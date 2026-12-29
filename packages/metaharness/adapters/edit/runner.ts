@@ -1472,8 +1472,8 @@ function shuffle<T>(items: T[]): T[] {
 	return copy;
 }
 
-async function collectPromptEvents(
-	client: BenchmarkClient,
+export async function collectPromptEvents(
+	client: Pick<BenchmarkClient, "onEvent" | "prompt" | "followUp" | "abort">,
 	delivery: BenchmarkPromptDelivery,
 	config: BenchmarkConfig,
 	logEvent: (event: unknown) => Promise<void>,
@@ -1636,7 +1636,8 @@ async function collectPromptEvents(
 				pendingRetry = true;
 			}
 			if (typedEvent.type === "agent_end") {
-				if (pendingRetry) {
+				// Over RPC a retry or a switch to a fallback model also sends an agent_end, and the agent goes on by itself.
+				if (pendingRetry || (typedEvent.isTerminal === false && typedEvent.yielded !== true)) {
 					return;
 				}
 				resolveWait();
