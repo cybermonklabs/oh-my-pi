@@ -5,6 +5,8 @@
  * heading it sits under, whatever hunk git put it in, and a section that is no release (such as
  * `## Upgrade notes`) keeps its notes, also under `--recover`. A release is the same release when a
  * date on its heading is added or changed, and a changelog git sees as renamed keeps its releases.
+ * A changelog's notes move only on its own lines of the diff: never on a line another file adds,
+ * also not a file below a directory that took a renamed changelog's former path.
  * These rows run in the gate (the coding-agent suite); the formatter's own tests
  * (scripts/fix-changelogs.test.ts) do not.
  */
@@ -20,6 +22,29 @@ import { parseChangelog, RECENT_CHANGELOG_ENTRY_LIMIT } from "../../src/utils/ch
 const changelogPath = "packages/coding-agent/CHANGELOG.md";
 
 type Git = (...args: string[]) => Promise<{ text(): string }>;
+
+const formerPath = "packages/z-old/CHANGELOG.md";
+const lateNote = "- A note added after the release went out.";
+/** A changelog whose release 1.4.0 holds 25 notes: enough text for Git to see the file as renamed. */
+const shipped = [
+	"# Changelog",
+	"",
+	"## [Unreleased]",
+	"",
+	"## [1.4.0] - 2026-01-01",
+	"",
+	"### Fixed",
+	"",
+	"- Already-shipped first note.",
+	...Array.from(
+		{ length: 24 },
+		(_, index) => `- Already-shipped note ${index + 2} with enough text to make Git recognize a rename.`,
+	),
+	"",
+].join("\n");
+/** A file that is no changelog, with a list item on the line of {@link shipped}'s first note. */
+const siblingWithItemOnFirstNoteLine = `${"filler\n".repeat(shipped.split("\n").indexOf("- Already-shipped first note."))}- Unrelated addition outside the changelog.\n`;
+const withLateNote = shipped.replace(/(- Already-shipped note 25 [^\n]*\n)/, `$1${lateNote}\n`);
 
 /**
  * A one-commit repository holding `content` at `taggedPath` (coding-agent's CHANGELOG path unless
@@ -274,6 +299,10 @@ describe("the release formatter and /changelog read the same releases", () => {
 			[changelogPath, `+++ b/${changelogPath}`],
 			["packages/new name/CHANGELOG.md", "+++ b/packages/new name/CHANGELOG.md\t"],
 			["packages/über/CHANGELOG.md", '+++ "b/packages/\\303\\274ber/CHANGELOG.md"'],
+			['packages/quo"te/CHANGELOG.md', '+++ "b/packages/quo\\"te/CHANGELOG.md"'],
+			["packages/back\\slash/CHANGELOG.md", '+++ "b/packages/back\\\\slash/CHANGELOG.md"'],
+			["packages/tab\there/CHANGELOG.md", '+++ "b/packages/tab\\there/CHANGELOG.md"'],
+			["packages/[glob]*name/CHANGELOG.md", "+++ b/packages/[glob]*name/CHANGELOG.md"],
 		]) {
 			await withChangelogRepo(
 				tagged,
@@ -285,7 +314,17 @@ describe("the release formatter and /changelog read the same releases", () => {
 					await git("commit", "-m", "rename the package and add a note");
 					const renames = (await git("diff", "--name-status", "-M", "-z", "v1.5.0")).text().split("\0");
 					expect(renames.slice(1, 3)).toEqual([taggedPath, newPath]);
-					const patch = (await git("diff", "-M", "--unified=0", "v1.5.0", "--", taggedPath, newPath)).text();
+					const patch = (
+						await git(
+							"diff",
+							"-M",
+							"--unified=0",
+							"v1.5.0",
+							"--",
+							`:(literal)${taggedPath}`,
+							`:(literal)${newPath}`,
+						)
+					).text();
 					expect(patch.split("\n")).toContain(header);
 
 					const result = await runChangelogFixer({ repoRoot });
@@ -298,6 +337,178 @@ describe("the release formatter and /changelog read the same releases", () => {
 				taggedPath,
 			);
 		}
+	});
+
+	test("a renamed changelog's notes stay when a file below its former path adds a list item", async () => {
+		for (const [sibling, withOwnNote] of [
+			["packages/z-old/ordinary/fixture.txt", false],
+			[`${formerPath}/fixture.txt`, false],
+			[`${formerPath}/fixture.txt`, true],
+		] as const) {
+			await withChangelogRepo(
+				shipped,
+				async (repoRoot, file, git) => {
+					await fs.mkdir(path.dirname(file), { recursive: true });
+					await git("mv", formerPath, changelogPath);
+					if (withOwnNote) await Bun.write(file, withLateNote);
+					// The sibling's list item sits on the line of the first shipped note in the changelog.
+					await Bun.write(path.join(repoRoot, sibling), siblingWithItemOnFirstNoteLine);
+					await git("add", "-A");
+					await git("commit", "-m", "rename the changelog and add a sibling");
+					const renames = (await git("diff", "--name-status", "-M", "-z", "v1.5.0")).text().split("\0");
+					expect(renames[0]).toMatch(/^R\d+$/);
+					expect(renames.slice(1, 3)).toEqual([formerPath, changelogPath]);
+					// A literal pathspec for the former path selects a file below it.
+					const scoped = (
+						await git(
+							"diff",
+							"--name-only",
+							"-M",
+							"-z",
+							"v1.5.0",
+							"--",
+							`:(literal)${changelogPath}`,
+							`:(literal)${formerPath}`,
+						)
+					)
+						.text()
+						.split("\0");
+					expect(scoped.includes(sibling)).toBe(sibling.startsWith(`${formerPath}/`));
+
+					const result = await runChangelogFixer({ repoRoot });
+
+					const written = await Bun.file(file).text();
+					if (withOwnNote) {
+						expect(result.changedFiles.map(changed => [changed.path, changed.promotedItems])).toEqual([
+							[changelogPath, 1],
+						]);
+						expect(written.split("## [1.4.0]")[0]).toContain(lateNote);
+					} else {
+						expect(result.changedFiles).toEqual([]);
+					}
+					expect(written.split("## [1.4.0]")[1]).toContain("- Already-shipped first note.");
+				},
+				formerPath,
+			);
+		}
+	});
+
+	test("a note one changelog adds moves no note of another changelog", async () => {
+		const otherPath = "packages/other/CHANGELOG.md";
+		const other = shipped.replaceAll("Already-shipped", "Other package's shipped");
+		await withChangelogRepo(shipped, async (repoRoot, file, git) => {
+			await Bun.write(path.join(repoRoot, otherPath), other);
+			await git("add", "-A");
+			await git("commit", "--amend", "-m", "release");
+			await git("tag", "-f", "v1.5.0");
+			// The other changelog's new note lands on the line of coding-agent's first shipped note.
+			const otherNote = "- A note only the other package's changelog adds.";
+			await Bun.write(
+				path.join(repoRoot, otherPath),
+				other.replace(
+					"- Other package's shipped first note.",
+					`${otherNote}\n- Other package's shipped first note.`,
+				),
+			);
+			await git("commit", "-am", "note in the other changelog");
+
+			const result = await runChangelogFixer({ repoRoot });
+
+			expect(result.changedFiles.map(changed => [changed.path, changed.promotedItems])).toEqual([[otherPath, 1]]);
+			expect(await Bun.file(file).text()).toBe(shipped);
+		});
+	});
+
+	test("a changelog renamed twice since the tag promotes only its own new note, whatever its final path", async () => {
+		const otherPath = "packages/other/CHANGELOG.md";
+		for (const destination of ["ordinary", "new name", "über", "[glob]*name"]) {
+			const finalPath = `packages/${destination}/CHANGELOG.md`;
+			await withChangelogRepo(
+				shipped,
+				async (repoRoot, _file, git) => {
+					await Bun.write(
+						path.join(repoRoot, otherPath),
+						shipped.replaceAll("Already-shipped", "Different released"),
+					);
+					await git("add", "-A");
+					await git("commit", "--amend", "-m", "release");
+					await git("tag", "-f", "v1.5.0");
+					for (const [from, to] of [
+						[formerPath, "packages/intermediate/CHANGELOG.md"],
+						["packages/intermediate/CHANGELOG.md", finalPath],
+					]) {
+						await fs.mkdir(path.dirname(path.join(repoRoot, to)), { recursive: true });
+						await git("mv", from, to);
+						await git("commit", "-m", `rename to ${to}`);
+					}
+					await Bun.write(path.join(repoRoot, finalPath), withLateNote);
+					await git("commit", "-am", "a note after both renames");
+					const renames = (await git("diff", "--name-status", "-M", "-z", "v1.5.0")).text().split("\0");
+					expect(renames.slice(1, 3)).toEqual([formerPath, finalPath]);
+
+					const result = await runChangelogFixer({ repoRoot });
+
+					expect(result.changedFiles.map(changed => [changed.path, changed.promotedItems])).toEqual([
+						[finalPath, 1],
+					]);
+					const [unreleased, released] = (await Bun.file(path.join(repoRoot, finalPath)).text()).split(
+						"## [1.4.0]",
+					);
+					expect(unreleased).toContain(lateNote);
+					expect(released).toContain("- Already-shipped first note.");
+				},
+				formerPath,
+			);
+		}
+	});
+
+	test("a changelog whose diff is a mode change or binary promotes nothing", async () => {
+		for (const change of ["mode", "binary"] as const) {
+			await withChangelogRepo(shipped, async (repoRoot, file, git) => {
+				if (change === "mode") {
+					await git("config", "core.filemode", "true");
+					await fs.chmod(file, 0o755);
+				} else {
+					await Bun.write(path.join(repoRoot, ".gitattributes"), `${changelogPath} -diff\n`);
+					await Bun.write(file, withLateNote);
+				}
+				await git("add", "-A");
+				await git("commit", "-m", `a ${change} change`);
+				const patch = (await git("diff", "--unified=0", "v1.5.0", "--", changelogPath)).text();
+				expect(patch).toContain(change === "mode" ? "new mode 100755" : "Binary files");
+				expect(patch).not.toContain("\n@@ ");
+
+				const result = await runChangelogFixer({ repoRoot });
+
+				expect(result.changedFiles.reduce((sum, changed) => sum + changed.promotedItems, 0)).toBe(0);
+				expect((await Bun.file(file).text()).split("## [1.4.0]")[1]).toContain("- Already-shipped first note.");
+			});
+		}
+	});
+
+	test("the repository's diff prefix and path quoting settings change no promotion", async () => {
+		const newPath = "packages/über/CHANGELOG.md";
+		await withChangelogRepo(
+			shipped,
+			async (repoRoot, _file, git) => {
+				await git("config", "diff.noprefix", "true");
+				await git("config", "diff.mnemonicPrefix", "true");
+				await git("config", "core.quotePath", "false");
+				await fs.mkdir(path.dirname(path.join(repoRoot, newPath)), { recursive: true });
+				await git("mv", formerPath, newPath);
+				await Bun.write(path.join(repoRoot, newPath), withLateNote);
+				await git("add", "-A");
+				await git("commit", "-m", "rename the changelog and add a note");
+				const patch = (await git("diff", "-M", "--unified=0", "v1.5.0")).text();
+				expect(patch.split("\n")).toContain(`diff --git ${formerPath} ${newPath}`);
+
+				const result = await runChangelogFixer({ repoRoot });
+
+				expect(result.changedFiles.map(changed => [changed.path, changed.promotedItems])).toEqual([[newPath, 1]]);
+				expect((await Bun.file(path.join(repoRoot, newPath)).text()).split("## [1.4.0]")[0]).toContain(lateNote);
+			},
+			formerPath,
+		);
 	});
 
 	test("--recover drops an [Unreleased] note that a tagged release holds", async () => {

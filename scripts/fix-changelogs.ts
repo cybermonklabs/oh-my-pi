@@ -719,20 +719,76 @@ export function fixChangelogContent(
 	};
 }
 
+/** The escapes Git's C-style path quoting writes by name; any other byte it quotes is octal. */
+const GIT_NAMED_ESCAPES = new Map<number, string>([
+	[0x07, "a"],
+	[0x08, "b"],
+	[0x09, "t"],
+	[0x0a, "n"],
+	[0x0b, "v"],
+	[0x0c, "f"],
+	[0x0d, "r"],
+	[0x22, '"'],
+	[0x5c, "\\"],
+]);
+
+/**
+ * `name` as Git prints it in a patch header with `core.quotePath` on: unchanged unless it holds a
+ * control byte, `"`, `\`, DEL or a byte outside ASCII, else in double quotes with each such byte
+ * escaped (`\t`, `\"`, `\\`, octal `\303\274` for `ü`).
+ */
+function gitQuotedPath(name: string): string {
+	let quoted = "";
+	let needsQuotes = false;
+	for (const byte of Buffer.from(name, "utf8")) {
+		const named = GIT_NAMED_ESCAPES.get(byte);
+		if (named !== undefined) {
+			quoted += `\\${named}`;
+			needsQuotes = true;
+		} else if (byte < 0x20 || byte >= 0x7f) {
+			quoted += `\\${byte.toString(8).padStart(3, "0")}`;
+			needsQuotes = true;
+		} else {
+			quoted += String.fromCharCode(byte);
+		}
+	}
+	return needsQuotes ? `"${quoted}"` : name;
+}
+
+/**
+ * The `diff --git` line that opens the changelog's own part of {@link changelogDiff}'s patch: the
+ * changelog at `oldPath` when `since` was cut, now at `newPath` (the same path unless Git sees it
+ * as renamed), as Git prints them under the prefixes and quoting that diff pins.
+ */
+function changelogDiffHeader(oldPath: string, newPath: string): string {
+	return `diff --git ${gitQuotedPath(`a/${oldPath}`)} ${gitQuotedPath(`b/${newPath}`)}`;
+}
+
 /**
  * The new-file line numbers of the list items one changelog's diff adds that are neither moves
  * (paired with the same item's removal) nor edits (paired with an unpaired removal in the same
- * hunk). `diffText` is the diff of that one changelog ({@link changelogDiff}); everything before its
- * first hunk is skipped unread, so the path Git prints in the file header (quoted, or followed by a
- * tab) never decides whose additions these are. Whether such an item is promoted depends on the
- * section it sits under in the new file ({@link fixChangelogContent}), not on what else its hunk adds.
+ * hunk). Only the hunks of the file whose `diff --git` header names this changelog, at `oldPath`
+ * when `since` was cut and at `newPath` now, count; every other file in `diffText` is skipped, also
+ * a file below a directory that took the changelog's former path. Within that file, everything
+ * before its first hunk is skipped unread, so the `---`/`+++` lines (quoted, or followed by a tab)
+ * decide nothing. Whether such an item is promoted depends on the section it sits under in the new
+ * file ({@link fixChangelogContent}), not on what else its hunk adds.
  */
-export function collectPromotableAddedItemLines(diffText: string): Set<number> {
+export function collectPromotableAddedItemLines(diffText: string, oldPath: string, newPath: string): Set<number> {
+	const ownHeader = changelogDiffHeader(oldPath, newPath);
 	const candidates: AddedItemCandidate[] = [];
 	const removals: RemovedItemOccurrence[] = [];
+	let inOwnFile = false;
 	let newLine = 0;
 	let hunk = -1;
 	for (const rawLine of diffText.replace(/\r\n/g, "\n").split("\n")) {
+		// A hunk line starts with its marker (`+`, `-`, ` `, `\`), so this is always a file header.
+		if (rawLine.startsWith("diff --git ")) {
+			inOwnFile = rawLine === ownHeader;
+			continue;
+		}
+		if (!inOwnFile) continue;
+
 		const hunkMatch = rawLine.match(/^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/);
 		if (hunkMatch) {
 			newLine = Number(hunkMatch[2]);
@@ -954,27 +1010,28 @@ async function changelogRenames(repoRoot: string, since: string): Promise<Map<st
 }
 
 /**
- * The diff since `since` of one changelog, with `renamedFromPath`, its path there, when Git sees it
- * as renamed. Both are literal pathspecs, so the diff holds that one changelog and its hunks are its
- * own whatever path Git prints in the file header.
+ * The diff since `since` of every changelog, with the renames Git sees, the pairs
+ * {@link changelogRenames} reads from the same pathspec. The prefixes, the path quoting and the
+ * root the paths are relative to are set on the command line, whatever `diff.noprefix`,
+ * `diff.mnemonicPrefix`, `core.quotePath` or `diff.relative` say, so each changelog's part opens
+ * with the header {@link changelogDiffHeader} builds for it.
  */
-async function changelogDiff(
-	repoRoot: string,
-	since: string,
-	changelogPath: string,
-	renamedFromPath: string | undefined,
-): Promise<string> {
-	const pathspecs = [changelogPath, ...(renamedFromPath === undefined ? [] : [renamedFromPath])];
+async function changelogDiff(repoRoot: string, since: string): Promise<string> {
 	return git(
 		[
+			"-c",
+			"core.quotePath=true",
 			"diff",
 			"-M",
 			"--unified=0",
 			"--no-color",
 			"--no-ext-diff",
+			"--no-relative",
+			"--src-prefix=a/",
+			"--dst-prefix=b/",
 			since,
 			"--",
-			...pathspecs.map(pathspec => `:(literal)${pathspec}`),
+			CHANGELOG_GLOB,
 		],
 		repoRoot,
 	);
@@ -1000,6 +1057,7 @@ export async function runChangelogFixer(options: RunChangelogFixerOptions = {}):
 	const since = await resolveSince(repoRoot, options.since);
 	const paths = await changelogPaths(repoRoot);
 	const renamedFrom = options.recover ? new Map<string, string>() : await changelogRenames(repoRoot, since);
+	const diff = options.recover ? "" : await changelogDiff(repoRoot, since);
 	const historicalRecoveryByPath = options.recover
 		? await collectHistoricalReleaseRecovery(repoRoot, paths)
 		: new Map<string, HistoricalReleaseRecovery>();
@@ -1017,7 +1075,7 @@ export async function runChangelogFixer(options: RunChangelogFixerOptions = {}):
 		const renamedFromPath = renamedFrom.get(changelogPath);
 		const promotable = options.recover
 			? new Set<number>()
-			: collectPromotableAddedItemLines(await changelogDiff(repoRoot, since, changelogPath, renamedFromPath));
+			: collectPromotableAddedItemLines(diff, renamedFromPath ?? changelogPath, changelogPath);
 		const result = fixChangelogContent(
 			recoveredContent,
 			promotable,
