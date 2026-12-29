@@ -2,6 +2,7 @@ import { describe, expect, it } from "bun:test";
 import { memoryTranscriptReducer, memoryTranscriptWindow } from "@oh-my-pi/pi-coding-agent/hindsight/memory-transcript";
 import { extractMessagesFrom } from "@oh-my-pi/pi-coding-agent/hindsight/transcript";
 import { branchFactsReducer } from "@oh-my-pi/pi-coding-agent/session/open-facts";
+import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionHistoryNotLoadedError } from "@oh-my-pi/pi-coding-agent/session/session-history-error";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
@@ -86,6 +87,26 @@ const REDUCED: Record<string, Read> = {
 	// The branch as far back as the manager holds it, never fenced: a partial open holds fewer entries before the cut
 	// by design, and each ends with the branch from the cut.
 	getLoadedBranch: manager => manager.getLoadedBranch().slice(-manager.getBranchFromCut().length),
+	// One entry as far back as the manager holds it, never fenced, read as its consumer reads it (the persisted-key
+	// index's append cover in agent-session.ts): by parent links from the leaf, until an id the manager does not hold.
+	// The walk stops where `getLoadedBranch` ends, so no lookup answers from before what the open read. As for
+	// `getLoadedBranch`, a partial open holds fewer entries before the cut by design, and each walk ends with the branch
+	// from the cut.
+	getLoadedEntry: manager => {
+		const walked: SessionEntry[] = [];
+		for (let id = manager.getLeafId(); id !== null;) {
+			const entry = manager.getLoadedEntry(id);
+			if (entry === undefined) break;
+			walked.push(entry);
+			id = entry.parentId;
+		}
+		walked.reverse();
+		expect(
+			walked.map(entry => entry.id),
+			"getLoadedEntry: the walk ends where the loaded branch does",
+		).toEqual(manager.getLoadedBranch().map(entry => entry.id));
+		return walked.slice(-manager.getBranchFromCut().length);
+	},
 	buildTranscriptSinceCompaction: manager => manager.buildTranscriptSinceCompaction(),
 	// A read time after the records were built, the same for both opens: the answer's document time is the read's.
 	readReducerWindow: manager =>
