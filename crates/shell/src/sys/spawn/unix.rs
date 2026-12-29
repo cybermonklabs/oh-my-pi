@@ -2411,7 +2411,9 @@ fn fork_redirs(
 			// descriptors ([`omp_builtins::lower_tool_priority`]). It has one
 			// thread, the one that execs.
 			#[cfg(target_os = "linux")]
-			libc::syscall(libc::SYS_setpriority, libc::PRIO_PROCESS, 0, omp_builtins::TOOL_NICE);
+			if libc::getpriority(libc::PRIO_PROCESS, 0) < omp_builtins::TOOL_NICE {
+				libc::syscall(libc::SYS_setpriority, libc::PRIO_PROCESS, 0, omp_builtins::TOOL_NICE);
+			}
 			libc::umask(mask);
 			for (n, &ign) in ignore.iter().enumerate().skip(1) {
 				let n = n as i32;

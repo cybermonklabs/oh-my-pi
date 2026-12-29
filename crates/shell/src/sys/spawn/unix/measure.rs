@@ -632,7 +632,7 @@ impl Report {
 	/// instead, without a pipe. A program the helper failed to exec fails
 	/// the spawn with the exec's error, as a direct spawn would. The helper
 	/// and the program get the nice value of tool processes once the program
-	/// runs: this thread waits for its exec, which at the lowest priority,
+	/// runs: this thread waits for its exec, which at a low priority,
 	/// beside busy CPUs, can take more than a second.
 	pub(super) fn launch(
 		self,

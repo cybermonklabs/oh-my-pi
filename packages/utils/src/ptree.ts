@@ -44,7 +44,8 @@ try {
 	fs.writeFileSync("/proc/self/oom_score_adj", "1000");
 } catch {}
 try {
-	require("node:os").setPriority(${TOOL_NICE});
+	const os = require("node:os");
+	if (os.getPriority() < ${TOOL_NICE}) os.setPriority(${TOOL_NICE});
 } catch {}
 // An exec keeps an ignored signal ignored and resets a handled one.
 process.on("SIGPIPE", () => {});

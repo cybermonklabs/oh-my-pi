@@ -2990,13 +2990,16 @@ pub unsafe fn prefer_oom_kill() {
 	}
 }
 
-/// The nice value of tool processes on Linux, the kernel's lowest priority.
-/// Where a tool's threads and the host's want the same CPU, the host's run
-/// first; the tool still gets every CPU the host leaves. Like the OOM
-/// adjustment, a constant. `TOOL_NICE` of `packages/utils/src/oom-score.ts`
-/// has the same value; the TypeScript tests of the PTY shells compare the two.
+/// The nice value of tool processes on Linux. Where a tool's threads and the
+/// host's want the same CPU, the host's get about nine times as much of it;
+/// the tool still gets every CPU the host leaves. Not 19, the lowest priority:
+/// beside programs the host did not start, a tool then waited far longer for a
+/// CPU, and the host's own threads hardly less. A process that has a higher
+/// value keeps it. Like the OOM adjustment, a constant. `TOOL_NICE` of
+/// `packages/utils/src/oom-score.ts` has the same value; the TypeScript tests of
+/// the PTY shells compare the two.
 #[cfg(target_os = "linux")]
-pub const TOOL_NICE: libc::c_int = 19;
+pub const TOOL_NICE: libc::c_int = 10;
 
 /// The most process numbers and further threads, taken together, that one
 /// [`lower_tool_priority`] looks at: its caller waits for it.
@@ -3015,7 +3018,7 @@ const LOWERED_MAX: usize = 500;
 /// before, and one the kernel refuses (another user's), with what they start.
 ///
 /// Only after the exec: until then a vfork child holds up the thread that
-/// cloned it, which at the lowest priority, beside busy CPUs, can take more
+/// cloned it, which at a low priority, beside busy CPUs, can take more
 /// than a second. The exec wakes that thread before it closes the
 /// descriptors the child has from this process, so the child closes them
 /// itself, before its exec ([`HostFiles`]).
@@ -5043,8 +5046,8 @@ mod testing {
 	}
 
 	/// Failure mode: a tool program's child has another command's pipe until
-	/// its exec is over, which beside busy CPUs takes over a second at the
-	/// lowest priority: that command's reader waits as long for its end of
+	/// its exec is over, which beside busy CPUs takes over a second at a
+	/// low priority: that command's reader waits as long for its end of
 	/// file. The exec fails here, so the child still runs after what it does
 	/// before one.
 	#[cfg(target_os = "linux")]
@@ -5147,6 +5150,24 @@ mod testing {
 		}
 		child.wait().unwrap();
 		assert_eq!((at_start, lowered), (vec![before; 3], vec![super::TOOL_NICE; 3]));
+	}
+
+	/// Failure mode: a program that runs at a higher nice value than tool
+	/// processes (`nice -n 19 make`) is brought down to theirs, which a
+	/// privileged process may do, and takes CPU from others again.
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn lowering_a_program_leaves_a_higher_nice_value() {
+		let mut child = std::process::Command::new("/bin/sleep").arg("60").spawn().unwrap();
+		let pid = child.id();
+		// SAFETY: no pointers.
+		let set = unsafe { libc::setpriority(libc::PRIO_PROCESS, pid, 19) };
+		super::lower_tool_priority(pid);
+		// SAFETY: no pointers.
+		let nice = unsafe { libc::getpriority(libc::PRIO_PROCESS, pid) };
+		child.kill().unwrap();
+		child.wait().unwrap();
+		assert_eq!((set, nice), (0, 19));
 	}
 
 	/// A program that starts short processes without a pause gets the value,

@@ -693,7 +693,7 @@ fn ordinary_spawn_sets_tool_nice() {
 
 /// Failure mode: as for [`ordinary_spawn_sets_tool_nice`], for a measured
 /// program (`time`), which a helper starts: the helper cannot run and the
-/// program's peak memory is Oh My Pi's; or it starts the program at the lowest
+/// program's peak memory is Oh My Pi's; or it starts the program at a low
 /// priority, while a thread of Oh My Pi's waits for that.
 #[cfg(target_os = "linux")]
 #[test]
@@ -762,8 +762,8 @@ fn unwanted_changes() -> SpawnChanges {
 }
 
 /// Failure mode: a child the shell starts has another command's output pipe
-/// until its exec is over, which beside busy CPUs takes over a second at the
-/// lowest priority: a cancelled command waits as long for the end of its own
+/// until its exec is over, which beside busy CPUs takes over a second at a
+/// low priority: a cancelled command waits as long for the end of its own
 /// output. The spawn returns while the exec still runs, so a child that left
 /// the pipe to it is seen with it, though not each time.
 #[cfg(target_os = "linux")]
