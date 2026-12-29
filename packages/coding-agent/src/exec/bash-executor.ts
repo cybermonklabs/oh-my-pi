@@ -754,7 +754,8 @@ async function executeUserShellPty(run: {
 	// ConPTY answers its own session-start cursor handshake (crates/natives/src/pty.rs),
 	// so that one query stays unanswered on Windows.
 	const responder = new TerminalQueryResponder({ hostCursorHandshake: process.platform === "win32" });
-	// The user's rc files run first; the command and its children are tool processes.
+	// A tool process: the spawn gives the shell nice 19 right after its exec (`toolNice`), so the user's rc files run
+	// at it too. The command first sets the shell's OOM adjustment, so what the rc files start keeps this process's.
 	const command = toolShellScript(run.command, shellBasename(run.shell).includes("fish") ? "fish" : "posix");
 	// Count the PTY run through native settlement. startArgv can also throw before returning a promise.
 	const ptyRunEnded = beginSessionRun();
@@ -770,6 +771,7 @@ async function executeUserShellPty(run: {
 				signal: run.signal,
 				cols: run.pty.cols,
 				rows: run.pty.rows,
+				toolNice: true,
 			},
 			(err, chunk) => {
 				if (err || !chunk) return;

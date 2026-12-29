@@ -2,6 +2,7 @@ import { type } from "@oh-my-pi/omptype";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import type { CommitAgentState } from "../../../commit/agentic/state";
 import type { CustomTool } from "../../../extensibility/custom-tools/types";
+import { topPathspec } from "../../../utils/git-pathspec";
 
 const TARGET_TOKENS = 30000;
 const CHARS_PER_TOKEN = 4;
@@ -165,7 +166,7 @@ export function createGitFileDiffTool(cwd: string, state: CommitAgentState): Cus
 
 			if (uncachedFiles.length > 0) {
 				for (const file of uncachedFiles) {
-					const diff = await repo.diffText({ cached: staged, files: [file] });
+					const diff = await repo.diffText({ cached: staged, files: [topPathspec(file)] });
 					if (diff) {
 						diffs.set(file, diff);
 						state.diffCache.set(cacheKey(file), diff);

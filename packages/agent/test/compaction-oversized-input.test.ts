@@ -61,7 +61,9 @@ describe("summarization input budget", () => {
 		expect(summary).toBe("summary");
 		const prompts = promptsOf(spy);
 		expect(prompts).toHaveLength(1);
-		expect(prompts[0]).toContain("<previous-summary>\nearlier\n</previous-summary>");
+		expect(prompts[0]).toStartWith(
+			"<conversation>\n<previous-summary>\nSummary of the earlier work in this conversation:\n\nearlier\n</previous-summary>",
+		);
 	});
 
 	test("preserves a whole message that fits beside a large output allowance", async () => {
@@ -123,7 +125,9 @@ describe("summarization input budget", () => {
 		// Every window fits, and each after the first carries the summary of the ones before it.
 		for (const prompt of prompts) expect(prompt.length).toBeLessThan(40_000 * 4);
 		expect(prompts[0]).not.toContain("<previous-summary>");
-		expect(prompts[1]).toContain("<previous-summary>\nsummary 1\n</previous-summary>");
+		expect(prompts[1]).toStartWith(
+			"<conversation>\n<previous-summary>\nSummary of the earlier work in this conversation:\n\nsummary 1\n</previous-summary>",
+		);
 		// The fold covers the whole span.
 		expect(prompts[0]).toContain("turn 0");
 		expect(prompts.at(-1)).toContain("turn 11");
