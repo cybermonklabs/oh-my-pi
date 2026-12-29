@@ -52,6 +52,12 @@ const RETAINED_ARTIFACTS_CLEANUP_GRACE_MS = 60_000;
 const RETAINED_ARTIFACTS_CLEANUP_MAX_WAIT_MS = DEFAULT_RETENTION_MS;
 const DEFAULT_MAX_RUNNING_JOBS = 15;
 /**
+ * How many results the promises of lost reports hold here at once ({@link AsyncJobManager.#holdLostResult}). It is
+ * the bus's own mailbox cap: an owner that reads nothing keeps no more notices than that, and one whose notices
+ * wait elsewhere — for a session to admit them, or in the send itself — costs no more than the same.
+ */
+const HELD_RESULT_BUDGET = 100;
+/**
  * Abort reason of a shutdown: the owning session shutting down the entire manager, or a
  * session that goes away without a stop cutting its own jobs off. The task executor parks
  * (rather than tombstones) a subagent whose job it aborts, so `omp --restore` goes on with it.
@@ -1752,16 +1758,34 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 			},
 		);
 		if (report.ownerId !== undefined && report.agentId !== undefined) {
-			sendLostOwnerReportNotice(report.agentId, report.ownerId, report.jobId, report.ownerConversation, {
+			sendLostOwnerReportNotice(report.agentId, () => this.#noticeAddressee(job, report), report.jobId, {
 				resultGone: job === undefined,
 				// A notice holds the result only while it waits to be read: the read itself, a refusal no mailbox
 				// kept, and a kept copy dropped unread all end the wait and the hold with it ({@link
 				// #releaseLostResult}).
-				noticeEnded: () => {
-					if (job) this.#releaseLostResult(job);
+				noticeEnded: read => {
+					if (job) this.#releaseLostResult(job, read);
 				},
 			});
 		}
+	}
+
+	/**
+	 * Who the notice of `job`'s lost report goes to, read as the notice is sent: the owner of the row as it stands
+	 * now, since an owner may hand the row on between the loss and the send ({@link #handoffMessageJobs}), and the
+	 * row and its notice always go to the same owner. The names the loss recorded answer for a row that is gone.
+	 */
+	#noticeAddressee(
+		job: AsyncJob | undefined,
+		report: LostReportTarget,
+	): { ownerId: string | undefined; conversation?: OwnerConversation } {
+		const row = job && this.#jobs.get(job.id) === job ? job : undefined;
+		if (!row?.ownerId)
+			return {
+				ownerId: report.ownerId,
+				...(report.ownerConversation ? { conversation: report.ownerConversation } : {}),
+			};
+		return { ownerId: row.ownerId, ...(row.ownerConversation ? { conversation: row.ownerConversation } : {}) };
 	}
 
 	/**
@@ -1800,6 +1824,42 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	#holdLostResult(job: AsyncJob): void {
 		this.#heldLostResults.set(job, (this.#heldLostResults.get(job) ?? 0) + 1);
 		this.#evictionsAfterWatch.delete(job.id);
+		this.#enforceHeldResultBudget(job);
+	}
+
+	/**
+	 * What the promises of lost reports cost this manager at once: {@link HELD_RESULT_BUDGET} results, counted from
+	 * the moment each is held, whether its notice waits in a mailbox, waits for a session to admit it, or is still
+	 * on its way. Over that, the result held longest goes, and the owner it was promised to is told that it no
+	 * longer waits: a promise this manager cannot keep is withdrawn, never left to end as a silent `gone`.
+	 */
+	#enforceHeldResultBudget(added: AsyncJob): void {
+		while (this.#heldLostResults.size > HELD_RESULT_BUDGET) {
+			const oldest = this.#heldLostResults.keys().next().value;
+			if (oldest === undefined || oldest === added) return;
+			this.#heldLostResults.delete(oldest);
+			this.#endedHeldRetention.delete(oldest);
+			logger.warn("Lost report results over the budget; the result held longest is released", {
+				jobId: oldest.id,
+				ownerId: oldest.ownerId,
+				agentId: oldest.agentId,
+				budget: HELD_RESULT_BUDGET,
+			});
+			const owner = oldest.ownerId;
+			const agent = oldest.agentId;
+			if (owner !== undefined && agent !== undefined) {
+				sendLostOwnerReportNotice(
+					agent,
+					() => ({
+						ownerId: owner,
+						...(oldest.ownerConversation ? { conversation: oldest.ownerConversation } : {}),
+					}),
+					oldest.id,
+					{ resultGone: true },
+				);
+			}
+			if (this.#jobs.get(oldest.id) === oldest) this.#evictJob(oldest.id);
+		}
 	}
 
 	/** Whether the row under `jobId` is one whose result a lost report's notice promised ({@link #holdLostResult}). */
@@ -1815,7 +1875,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	 * result goes now where the window it would go back to has already run out — a hold gives no result a second
 	 * window.
 	 */
-	#releaseLostResult(job: AsyncJob): void {
+	#releaseLostResult(job: AsyncJob, read: boolean): void {
 		const notices = this.#heldLostResults.get(job);
 		if (notices === undefined) return;
 		if (notices > 1) {
@@ -1825,6 +1885,13 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		this.#heldLostResults.delete(job);
 		const ended = this.#endedHeldRetention.delete(job);
 		if (this.#jobs.get(job.id) !== job) return;
+		// A reader has the notice, which says a `wait` takes this result: reading it never takes the result away,
+		// so the row stands on a retention window of its own from the read, whatever became of the window the
+		// hold passed over.
+		if (read) {
+			if (ended || !this.#evictionTimers.has(job.id)) this.#scheduleEviction(job.id);
+			return;
+		}
 		if (ended) this.#evictJob(job.id);
 		else if (!this.#evictionTimers.has(job.id)) this.#scheduleEviction(job.id);
 	}

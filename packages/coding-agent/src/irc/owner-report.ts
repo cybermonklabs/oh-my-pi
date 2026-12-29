@@ -211,34 +211,51 @@ export function lostOwnerReportBody(
 	);
 }
 
+/** Who a lost report's notice goes to, read when it is sent: whoever owns the result at that moment. */
+export type LostNoticeAddressee =
+	| { ownerId: string | undefined; conversation?: OwnerConversation }
+	| (() => { ownerId: string | undefined; conversation?: OwnerConversation } | undefined);
+
 /**
- * Tell `ownerId` by IRC that `agentId`'s report of job `jobId` was lost (`ReportCustody`): the job row keeps the
- * result, open to any conversation of the owner's name. The message asks nothing (`wakeRelay`) and holds no claim.
+ * Tell the result's owner by IRC that `agentId`'s report of job `jobId` was lost (`ReportCustody`): the job row keeps
+ * the result, open to any conversation of that owner's name. Who that is comes from `addressee`, read where the
+ * notice is sent and not where the report was lost: an owner may hand the row on in between, and the notice goes
+ * where the row went. The message asks nothing (`wakeRelay`) and holds no claim.
  * It is sent once the current call returns, since a report is lost inside the bus's own bookkeeping (a forget, a full
  * mailbox) or a thread's exit, and nothing sends to the bus from inside its own bookkeeping. A message that reaches no
  * one is logged.
  */
 export function sendLostOwnerReportNotice(
 	agentId: string,
-	ownerId: string,
+	addressee: LostNoticeAddressee,
 	jobId: string,
-	conversation?: OwnerConversation,
-	options: { resultGone?: boolean; noticeEnded?: () => void } = {},
+	options: { resultGone?: boolean; noticeEnded?: (read: boolean) => void } = {},
 ): void {
 	// The notice stops waiting to be read once, whichever way it stops: a reader took it, no mailbox kept it, or
-	// the copy a mailbox kept went unread. Its sender is told once.
+	// the copy a mailbox kept went unread. Its sender is told once, and told whether a reader has it.
 	let ended = false;
-	const end = (): void => {
+	const end = (read: boolean): void => {
 		if (ended) return;
 		ended = true;
-		options.noticeEnded?.();
+		options.noticeEnded?.(read);
 	};
 	queueMicrotask(() => {
-		void deliverLostOwnerReportNotice(agentId, ownerId, jobId, conversation, options.resultGone === true, end).then(
-			fate => {
-				if (fate !== "kept") end();
-			},
-		);
+		const to = typeof addressee === "function" ? addressee() : addressee;
+		if (to?.ownerId === undefined) {
+			logger.warn("Lost owner report notice has no owner to go to", { from: agentId, jobId });
+			end(false);
+			return;
+		}
+		void deliverLostOwnerReportNotice(
+			agentId,
+			to.ownerId,
+			jobId,
+			to.conversation,
+			options.resultGone === true,
+			end,
+		).then(fate => {
+			if (fate !== "kept") end(fate === "read");
+		});
 	});
 }
 
@@ -258,7 +275,7 @@ async function deliverLostOwnerReportNotice(
 	jobId: string,
 	conversation: OwnerConversation | undefined,
 	resultGone: boolean,
-	onEnded?: () => void,
+	onEnded?: (read: boolean) => void,
 ): Promise<"read" | "kept" | "gone"> {
 	const body = lostOwnerReportBody(agentId, jobId, conversation, resultGone);
 	try {
@@ -267,20 +284,20 @@ async function deliverLostOwnerReportNotice(
 			// mailbox drops it unread. Either way the notice stops waiting, and whatever it promised ends with it.
 			// A copy settled before this send answers is reported once the answer names it as kept.
 			let kept = false;
-			let settledEarly = false;
+			let settledEarly: "read" | "dropped" | undefined;
 			const receipt = await IrcBus.global().send(
 				{ from: agentId, to: ownerId, body, wakeRelay: true },
 				undefined,
-				() => {
-					if (kept) onEnded?.();
-					else settledEarly = true;
+				read => {
+					if (kept) onEnded?.(read);
+					else settledEarly = read ? "read" : "dropped";
 				},
 			);
 			// A session of the owner's took the notice: it is read, and it waits for nothing.
 			if (receipt.outcome !== "failed") return "read";
 			if (receipt.kept) {
 				kept = true;
-				if (settledEarly) onEnded?.();
+				if (settledEarly !== undefined) onEnded?.(settledEarly === "read");
 				return "kept";
 			}
 			if (resends >= REFUSED_REPORT_RESENDS || !isInstanceChangedRefusal(receipt)) {
