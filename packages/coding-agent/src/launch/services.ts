@@ -5,9 +5,14 @@ import type { DaemonSnapshot, DaemonSpec } from "@oh-my-pi/pi-tui/tools/daemon";
 import { formatDuration, replaceTabs } from "@oh-my-pi/pi-tui/render/render-utils";
 import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
 import { getDaemonRuntimeDir, logger, sanitizeText } from "@oh-my-pi/pi-utils";
-import { type DaemonBrokerClient, daemonClientForProject } from "./client";
+import {
+	type DaemonBrokerClient,
+	DaemonBrokerUnresponsiveError,
+	daemonClientForProject,
+	DaemonOperationPendingError,
+} from "./client";
 import { canonicalProjectDir } from "./paths";
-import type { DaemonOperation, DaemonRpcResult } from "./protocol";
+import { DAEMON_STATUS_POLL_MS, type DaemonOperation, type DaemonRpcResult } from "./protocol";
 import { renderTerminalOutputIsolated } from "./terminal-output-worker-client";
 import type { ToolSession } from "../tools";
 import { resolveToCwd } from "../tools/path-utils";
@@ -37,6 +42,8 @@ interface ServiceSession extends ToolSession {
 		owned: Map<string, { id: string; startedAt: number }>;
 		listeners: Set<() => void>;
 		subscribed: Set<DaemonBrokerClient>;
+		/** Lifecycle operations of this session's services that outlived the request that asked for them. */
+		following: Map<string, AbortController>;
 	};
 }
 function serviceState(session: ToolSession): NonNullable<ServiceSession[typeof serviceStateKey]> {
@@ -44,6 +51,7 @@ function serviceState(session: ToolSession): NonNullable<ServiceSession[typeof s
 		owned: new Map(),
 		listeners: new Set(),
 		subscribed: new Set(),
+		following: new Map(),
 	});
 }
 
@@ -91,20 +99,19 @@ function subscribe(session: ToolSession, client: DaemonBrokerClient): void {
 		}
 		return session.queueLaunchCompletion?.(notification);
 	});
-	session.registerDisposeCallback?.(() => {
+	const forget = (): void => {
 		unsubscribe({ preservePending: true });
 		clients.delete(client);
-		serviceState(session).owned.clear();
-		for (const listener of serviceState(session).listeners) listener();
-	});
-	session.registerSessionChangeCallback?.(() => {
-		// The previous session stays resumable (`/resume`, fork parent), so keep its
-		// completions queued in the broker for replay when that session id re-subscribes.
-		unsubscribe({ preservePending: true });
-		clients.delete(client);
-		serviceState(session).owned.clear();
-		for (const listener of serviceState(session).listeners) listener();
-	});
+		const state = serviceState(session);
+		for (const controller of state.following.values()) controller.abort();
+		state.following.clear();
+		state.owned.clear();
+		for (const listener of state.listeners) listener();
+	};
+	session.registerDisposeCallback?.(forget);
+	// The previous session stays resumable (`/resume`, fork parent), so keep its
+	// completions queued in the broker for replay when that session id re-subscribes.
+	session.registerSessionChangeCallback?.(forget);
 }
 
 async function request(
@@ -305,7 +312,9 @@ export async function startService(
 	try {
 		const waited = await request(
 			session,
-			{ op: "wait", name: params.name, for: "ready", timeoutMs },
+			// Bound to the launch this start reported: a generation retired since is never reported ready, and a
+			// record replaced since counts its own generations, so the daemon's own id goes with the number.
+			{ op: "wait", name: params.name, for: "ready", timeoutMs, generation: result.generation, id: launched.id },
 			signal ? AbortSignal.any([signal, readyInterrupt]) : readyInterrupt,
 		);
 		if (waited.op !== "wait") throw new Error("Unexpected daemon wait response");
@@ -334,8 +343,62 @@ export async function sendService(
 	return result.daemon;
 }
 
+/**
+ * Follows a lifecycle operation of this session's own service to its end, and takes its result into what this
+ * session knows about its services. A stop the broker was asked for publishes no completion — the asker is told
+ * the outcome — so a stop whose asker stopped watching would otherwise leave this session counting a service
+ * whose name the broker freed long before. One follow per operation; the session's dispose ends them.
+ */
+function followUnfinished(session: ToolSession, operationId: string): void {
+	const state = serviceState(session);
+	if (state.following.has(operationId)) return;
+	const controller = new AbortController();
+	state.following.set(operationId, controller);
+	void (async () => {
+		try {
+			while (!controller.signal.aborted) {
+				try {
+					// A read of the operation carries its result, which `request` tracks like any other.
+					await request(session, { op: "status", operationId }, controller.signal);
+					for (const listener of state.listeners) listener();
+					return;
+				} catch (error) {
+					// Still running: read it again shortly. Anything else — a broker that never answered, an
+					// operation this broker no longer holds — is left for the next listing to correct.
+					if (!(error instanceof DaemonOperationPendingError)) return;
+				}
+				await Bun.sleep(DAEMON_STATUS_POLL_MS);
+			}
+		} finally {
+			state.following.delete(operationId);
+		}
+	})();
+}
+
+/**
+ * What a caller is told when the broker is still running the operation it asked for, or answered nothing at all.
+ * Neither is a failure of the service: the operation goes on, and the name stays the broker's until the generation
+ * it retires is confirmed gone, so the reply names the phase it reached rather than claiming an outcome.
+ */
+function serviceOperationUnfinished(session: ToolSession, name: string, error: unknown): never {
+	if (error instanceof DaemonOperationPendingError) {
+		followUnfinished(session, error.operationId);
+		throw new ToolError(
+			`Service ${name} is still ${error.phase}; the broker keeps the name until its process is gone (operation ${error.operationId}).`,
+		);
+	}
+	if (error instanceof DaemonBrokerUnresponsiveError) {
+		throw new ToolError(
+			`The service broker did not answer, so the outcome is unknown (request ${error.requestId}). Read \`omp ps\` for the service's state.`,
+		);
+	}
+	throw error;
+}
+
 export async function stopService(session: ToolSession, name: string, signal?: AbortSignal): Promise<DaemonSnapshot> {
-	const result = await request(session, { op: "stop", name, timeoutMs: 5_000 }, signal);
+	const result = await request(session, { op: "stop", name, timeoutMs: 5_000 }, signal).catch(error =>
+		serviceOperationUnfinished(session, name, error),
+	);
 	if (result.op !== "stop") throw new Error("Unexpected daemon stop response");
 	return result.daemon;
 }
@@ -350,7 +413,9 @@ export async function modeService(
 	// shared Chrome on an unprepared profile and reopen its previous pages.
 	if (mode === "detached" && isSharedBrowserDaemonName(name))
 		throw new Error(`${name} is omp's project-shared browser and cannot be detached`);
-	const result = await request(session, { op: "mode", name, mode }, signal);
+	const result = await request(session, { op: "mode", name, mode }, signal).catch(error =>
+		serviceOperationUnfinished(session, name, error),
+	);
 	if (result.op !== "mode") throw new Error("Unexpected daemon mode response");
 	return result.daemon;
 }

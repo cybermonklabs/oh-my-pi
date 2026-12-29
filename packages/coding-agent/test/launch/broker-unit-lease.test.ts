@@ -513,7 +513,7 @@ describe("connection-owned browser leases on the Sami broker", () => {
 		});
 	}, 20_000);
 
-	it("returns a timed-out open's late lease while its real broker and host connections remain alive", async () => {
+	it("returns an abandoned open's late lease while its real broker and host connections remain alive", async () => {
 		await withBroker(async (client, _other, project, runtime) => {
 			const grant = Promise.withResolvers<void>();
 			const answer = Promise.withResolvers<void>();
@@ -539,10 +539,11 @@ describe("connection-owned browser leases on the Sami broker", () => {
 						await grant.promise;
 						const ready = await client.request({ op: "wait", name: NAME, for: "ready", timeoutMs: 5_000 });
 						expect(ready.op === "wait" && !ready.timedOut).toBe(true);
-						// The client timeout is real: fake clocks cannot drive this live IPC/process boundary.
+						// The silence is real: fake clocks cannot drive this live IPC/process boundary. The proxy
+						// answers nothing at all, which is the one thing a client cannot tell from a dead broker.
 						const failure = await opening;
 						expect(failure).toBeInstanceOf(Error);
-						expect((failure as Error).message).toContain("timed out");
+						expect((failure as Error).message).toContain("outcome unknown");
 						answer.resolve();
 						await stopped(client);
 						expect((await proxy.request({ op: "ping" })).op).toBe("ping");

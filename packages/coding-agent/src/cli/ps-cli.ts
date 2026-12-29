@@ -15,8 +15,10 @@ import chalk from "@oh-my-pi/pi-utils/chalk";
 import {
 	closeDaemonClients,
 	type DaemonBrokerClient,
+	DaemonBrokerUnresponsiveError,
 	daemonClientForGlobal,
 	daemonClientForProject,
+	DaemonOperationPendingError,
 } from "../launch/client";
 import type { DaemonSnapshot } from "@oh-my-pi/pi-tui/tools/daemon";
 import {
@@ -267,7 +269,15 @@ async function runAction(cmd: PsCommandArgs, name: string): Promise<void> {
 				throw new Error(`Unhandled action ${cmd.action}`);
 		}
 	} catch (error) {
-		console.error(chalk.red(error instanceof Error ? error.message : String(error)));
+		// Neither of these says the action failed: the broker is still running it, or never answered. Both name what
+		// is known, and the exit code stays non-zero because nobody may act on the service as though it had ended.
+		if (error instanceof DaemonOperationPendingError) {
+			console.error(chalk.yellow(`${error.message}; the broker keeps the name until its process is gone`));
+		} else if (error instanceof DaemonBrokerUnresponsiveError) {
+			console.error(chalk.yellow(error.message));
+		} else {
+			console.error(chalk.red(error instanceof Error ? error.message : String(error)));
+		}
 		process.exitCode = 1;
 	}
 }

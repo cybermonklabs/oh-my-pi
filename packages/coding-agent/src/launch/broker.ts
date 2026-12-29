@@ -31,6 +31,9 @@ import {
 	DAEMON_PROJECT_DIR_ENV,
 	DAEMON_PTY_COLUMNS,
 	DAEMON_PTY_ROWS,
+	DAEMON_OPERATION_HISTORY,
+	DAEMON_OPERATION_RETENTION_MS,
+	DAEMON_REPLACE_STOP_GRACE_MS,
 	DAEMON_RUNTIME_DIR_ENV,
 	DAEMON_RESUME_LEASE_GRACE_MS,
 	type DaemonLeasePolicy,
@@ -40,6 +43,7 @@ import {
 	type DaemonOperation,
 	type DaemonRpcResult,
 	type DaemonSignal,
+	type DaemonOperationPhase,
 	type DaemonWireRequest,
 	parseDaemonSnapshot,
 	parseDaemonSpec,
@@ -77,6 +81,11 @@ const PID_FILE = "broker.pid";
  * bind its endpoint before the lease is treated as stale (issue #11080).
  */
 const LEASE_HANDOFF_GRACE_MS = 500;
+/**
+ * How long the broker's own shutdown waits for a service it stops. Every other stop waits for the exit however long
+ * it takes, because the name must stay reserved; a shutdown has no successor in this process to reserve it for.
+ */
+const SHUTDOWN_STOP_LIMIT_MS = 5_000;
 const LOG_FILE = "output.log";
 const PREVIOUS_LOG_FILE = "output.previous.log";
 const DAEMON_SPAWN_OPTIONS = resolveDaemonSpawnOptions({
@@ -155,6 +164,32 @@ interface ManagedDaemon {
 	leaseIdleTimer?: NodeJS.Timeout;
 	/** Monotonic disconnect-grace deadline, retained across intervening consumer leases. */
 	leaseIdleNotBefore?: number;
+	/** What the kills of the generation being retired have answered ({@link RetirementKills}). */
+	retirement?: RetirementKills;
+}
+
+/**
+ * What the kills of one retiring generation have answered, shared by every path that kills it: the stop that holds
+ * the name, a kill made through a later pin ({@link PendingKill}), and recovery's own kill. They retire one tree, so
+ * a result any of them got answers for all of them, and a name is handed on only for `treeEnded === true`.
+ */
+interface RetirementKills {
+	/** The generation these kills retire; a later generation gets its own record. */
+	generation: number;
+	/** Kills made. With none, nothing has spoken for the tree and the generation's pin decides. */
+	attempts: number;
+	/** Kills that answered. */
+	answers: number;
+	/** `true` once a kill reported the whole tree gone, `false` once one reported it not gone, else `undefined`. */
+	treeEnded?: boolean;
+	/** Set once the warning for a gone root whose tree was never confirmed has been logged. */
+	rootGoneLogged?: boolean;
+	/**
+	 * The generation's descendants, pinned while its root could still be pinned. A root that has gone cannot be
+	 * walked from, so these handles are what is left to read: each one still running is a process the kill did not
+	 * end, and each one gone is that much of the tree answered for.
+	 */
+	descendants?: Process[];
 }
 
 /**
@@ -196,6 +231,39 @@ function settledState(state: DaemonSnapshot["state"]): boolean {
 	return terminalState(state) || state === "restarting";
 }
 
+/** The longest grace the native terminate takes: its binding is a 32-bit signed integer (`ps.rs`). */
+const MAX_STOP_GRACE_MS = 2_147_483_647;
+
+/**
+ * `graceMs` as the native terminate takes it. A number past that range reaches it as something else entirely, so
+ * every call this broker makes is clamped; a grace asked for from outside is refused where the request arrives.
+ */
+function nativeGraceMs(graceMs: number): number {
+	return Math.max(-1, Math.min(Math.trunc(graceMs), MAX_STOP_GRACE_MS));
+}
+
+/**
+ * Every process under `root`, pinned, up to a bound on both depth and count: a stop takes these while the root can
+ * still be pinned, because once it is gone nothing can walk its tree, and a handle taken here still answers whether
+ * that process is running. The bound keeps a deep or wide tree from making the walk the slow part of a stop.
+ */
+function pinDescendants(root: Process, limit = 256, depth = 8): Process[] {
+	const found: Process[] = [];
+	let generation = [root];
+	for (let level = 0; level < depth && generation.length > 0 && found.length < limit; level++) {
+		const next: Process[] = [];
+		for (const parent of generation) {
+			for (const child of parent.children()) {
+				if (found.length >= limit) break;
+				found.push(child);
+				next.push(child);
+			}
+		}
+		generation = next;
+	}
+	return found;
+}
+
 /** What the daemon process of a snapshot is now (see {@link pinDaemon}). */
 type DaemonPin =
 	/** The daemon, running and pinned: a kill through `process` reaches it alone. */
@@ -233,6 +301,72 @@ function pinDaemon(target: { pid?: number; processStart?: string }): DaemonPin {
 		return { kind: "unpinned" };
 	} catch {
 		return { kind: "gone" };
+	}
+}
+
+/**
+ * `work`'s value if it settles by `deadline` (a `performance.now()` time), else `undefined`. Work still running then
+ * goes on; nothing here ends it. Work that settles within the current turn counts even at a deadline already past:
+ * the timer fires after it.
+ */
+async function byDeadline<T>(work: Promise<T>, deadline: number): Promise<{ value: T } | undefined> {
+	const expired = Promise.withResolvers<undefined>();
+	const timer = setTimeout(() => expired.resolve(undefined), Math.max(0, deadline - performance.now()));
+	try {
+		return await Promise.race([work.then(value => ({ value })), expired.promise]);
+	} finally {
+		clearTimeout(timer);
+	}
+}
+
+/**
+ * One piece of work the broker owns, admitted from one request and named by that request's id. A request gets this
+ * operation's result or, while it runs, a `pending` answer naming it and its phase; `status` reads it afterwards
+ * without repeating it. The operations that change a service's lifecycle hold its name
+ * ({@link LIFECYCLE_OPERATIONS}), one at a time, so no second one can act on a generation the first is retiring.
+ */
+interface BrokerOperation {
+	/** The id of the request that admitted it; `status` and `cancel` name it with this. */
+	id: string;
+	requested: DaemonOperation["op"];
+	/** The service it holds, where it holds one. */
+	name?: string;
+	phase: DaemonOperationPhase;
+	/** Never rejects: a failure is kept in {@link error} so a later `status` reports it as this operation's. */
+	finished: Promise<void>;
+	result?: DaemonRpcResult;
+	error?: string;
+	done: boolean;
+	/** When it ended, on the monotonic clock ({@link DAEMON_OPERATION_RETENTION_MS}). */
+	endedAt?: number;
+	/** A `wait` or follow-`logs` its asker can cancel. */
+	controller?: AbortController;
+	/** The connection that asked for it; unset for an operation the broker started itself. */
+	socket?: IpcConnection;
+}
+
+/**
+ * Operations that own a service name while they run. A `wait`, `logs`, `describe`, `list` or `send` is left out: it
+ * observes a service and must answer while one of these retires it, which is how a waiter hears `stopping`.
+ */
+const LIFECYCLE_OPERATIONS = new Set<DaemonOperation["op"]>(["start", "open", "stop", "restart", "mode"]);
+
+/** The service `operation` acts on or observes, where it names one. */
+function operationService(operation: DaemonOperation): string | undefined {
+	switch (operation.op) {
+		case "start":
+		case "open":
+			return operation.spec.name;
+		case "logs":
+		case "wait":
+		case "send":
+		case "stop":
+		case "restart":
+		case "mode":
+		case "describe":
+			return operation.name;
+		default:
+			return undefined;
 	}
 }
 
@@ -633,8 +767,14 @@ class DaemonBroker {
 	readonly #pendingCompletions = new Map<string, Map<string, DaemonCompletionNotification>>();
 	readonly #finished = Promise.withResolvers<void>();
 	readonly #sockets = new Set<IpcConnection>();
-	/** Abortable `wait`/follow-`logs` requests, keyed by wire request id, so a client can cancel its own poll. */
-	readonly #inFlight = new Map<string, { socket: IpcConnection; controller: AbortController }>();
+	/**
+	 * Every operation this broker owns, running and lately ended, by the id of the request that admitted it: `status`
+	 * reads one and `cancel` ends an abortable one. An ended operation stays readable for
+	 * {@link DAEMON_OPERATION_RETENTION_MS} so a client that was answered `pending` still learns the outcome.
+	 */
+	readonly #operations = new Map<string, BrokerOperation>();
+	/** The lifecycle operation that holds each service name; the next one for that name starts once it ends. */
+	readonly #nameOperations = new Map<string, BrokerOperation>();
 	#server: IpcServer | undefined;
 	/** Startup's record recovery, which shutdown() waits for so it can retire what recovery adopted. */
 	#recovery: Promise<void> | undefined;
@@ -715,6 +855,19 @@ class DaemonBroker {
 		// rest. A pending bind needs no wait: the one server it can produce, #listen closes itself.
 		// A recovery failure is run()'s to report.
 		await this.#recovery?.catch(() => undefined);
+		// A lifecycle operation admitted before the flag above may be between its own checks, and one that is still
+		// preparing (reading the spec's directory, waiting for the name) has no record for the loop below to find.
+		// Each is fenced at its last step and ends from there, so this wait leaves the loop the whole set of records
+		// to retire. It is bounded by the one stop limit this broker has: nothing here may hold the shutdown open.
+		const admitted = [...this.#operations.values()].filter(
+			operation => !operation.done && LIFECYCLE_OPERATIONS.has(operation.requested),
+		);
+		if (admitted.length > 0) {
+			await byDeadline(
+				Promise.allSettled(admitted.map(operation => operation.finished)),
+				performance.now() + SHUTDOWN_STOP_LIMIT_MS,
+			);
+		}
 		clearTimeout(this.#idleTimer);
 		this.#idleTimer = undefined;
 		clearInterval(this.#endpointTimer);
@@ -728,7 +881,13 @@ class DaemonBroker {
 		for (const record of this.#records.values()) {
 			const detached = record.spec.detached && !record.stopRequested && record.snapshot.pid !== undefined;
 			try {
-				if (!detached && !terminalState(record.snapshot.state)) await this.#stopRecord(record, 2_000);
+				// This broker is going: there is no successor here to keep the name reserved for, so its stop is the one
+				// bounded stop in the broker. A generation still there is left `stopping` on disk for the next broker.
+				if (!detached && !terminalState(record.snapshot.state)) {
+					await this.#stopRecord(record, DAEMON_REPLACE_STOP_GRACE_MS, {
+						until: performance.now() + SHUTDOWN_STOP_LIMIT_MS,
+					});
+				}
 			} catch (error) {
 				failures.push(error);
 			}
@@ -794,11 +953,12 @@ class DaemonBroker {
 				for (const [owner, registration] of this.#ownerSockets) {
 					if (registration.socket === socket) this.#ownerSockets.delete(owner);
 				}
-				// Nobody can read these answers any more; stop polling for them.
-				for (const [requestId, inFlight] of this.#inFlight) {
-					if (inFlight.socket !== socket) continue;
-					this.#inFlight.delete(requestId);
-					inFlight.controller.abort();
+				// Nobody can read these answers any more; stop polling for them. A lifecycle operation is the broker's
+				// own and runs on: it holds a service name, and dropping it halfway would leave a generation retired by
+				// nobody.
+				for (const operation of this.#operations.values()) {
+					if (operation.socket !== socket || operation.done) continue;
+					operation.controller?.abort();
 				}
 			},
 		);
@@ -815,87 +975,18 @@ class DaemonBroker {
 			const request = parseDaemonWireRequest(decoded);
 			if (request.token !== this.#token) throw new Error("Daemon broker authentication failed");
 			onAuthenticated();
-			for (const owner of request.completionUnsubscribes ?? []) {
-				const subscriptionId = this.#completionSubscriptions.get(owner);
-				if (
-					!this.#completionSubscriptions.has(owner) ||
-					(subscriptionId !== undefined && subscriptionId !== request.completionSubscriptionId)
-				) {
-					continue;
-				}
-				this.#ownerSockets.delete(owner);
-				this.#completionSubscriptions.delete(owner);
-				await this.#setRecordCompletionCapability(owner, false);
-				this.#pendingCompletions.delete(owner);
+			const asked = request.operation;
+			if (asked.op === "status" || asked.op === "cancel") {
+				// A read of another operation, and the word that nobody reads it. Neither is an operation of its own,
+				// so a client polling a slow operation adds nothing to this broker's history and hears about the
+				// operation it asked after, never about its own poll.
+				socket.send(JSON.stringify({ id, ok: true, result: await this.#readOrCancel(asked, socket) }));
+				return;
 			}
-			for (const completionId of request.completionAcks ?? []) {
-				for (const [owner, pending] of this.#pendingCompletions) {
-					const registration = this.#ownerSockets.get(owner);
-					if (
-						!registration ||
-						registration.socket !== socket ||
-						registration.subscriptionId !== request.completionSubscriptionId
-					) {
-						continue;
-					}
-					const completion = pending.get(completionId);
-					if (!completion) continue;
-					pending.delete(completionId);
-					if (pending.size === 0) this.#pendingCompletions.delete(owner);
-					const record = this.#records.get(completion.daemon.name);
-					const index = record?.pendingCompletions.findIndex(item => item.completionId === completionId) ?? -1;
-					if (record && index >= 0) {
-						record.pendingCompletions.splice(index, 1);
-						this.#persist(record);
-						await record.persistQueue;
-					}
-				}
-			}
-			if (publishesCompletionOwners(request)) {
-				const replayOwners = new Set(request.completionReplays ?? []);
-				const activeOwners = new Set(request.owners ?? []);
-				const detachedOwners = new Set(request.detachedOwners ?? []);
-				const advertisedOwners = new Set([...activeOwners, ...detachedOwners]);
-				for (const [owner, subscriptionId] of this.#completionSubscriptions) {
-					if (subscriptionId !== request.completionSubscriptionId || advertisedOwners.has(owner)) continue;
-					this.#ownerSockets.delete(owner);
-					this.#completionSubscriptions.delete(owner);
-					await this.#setRecordCompletionCapability(owner, false);
-					this.#pendingCompletions.delete(owner);
-				}
-				for (const owner of activeOwners) {
-					this.#completionSubscriptions.set(owner, request.completionSubscriptionId);
-					await this.#setRecordCompletionCapability(owner, true);
-					const previous = this.#ownerSockets.get(owner);
-					this.#ownerSockets.set(owner, {
-						socket,
-						subscriptionId: request.completionSubscriptionId,
-					});
-					if (previous?.socket === socket && !replayOwners.has(owner)) continue;
-					for (const completion of this.#pendingCompletions.get(owner)?.values() ?? []) {
-						socket.send(JSON.stringify(completion));
-					}
-				}
-				for (const owner of detachedOwners) {
-					const subscriptionId = this.#completionSubscriptions.get(owner);
-					if (this.#completionSubscriptions.has(owner) && subscriptionId !== request.completionSubscriptionId) {
-						continue;
-					}
-					this.#completionSubscriptions.set(owner, request.completionSubscriptionId);
-					await this.#setRecordCompletionCapability(owner, true);
-					const registration = this.#ownerSockets.get(owner);
-					if (registration?.subscriptionId === request.completionSubscriptionId) this.#ownerSockets.delete(owner);
-				}
-			}
-			const abortable = request.operation.op === "wait" || request.operation.op === "logs";
-			const controller = abortable ? new AbortController() : undefined;
-			if (controller) this.#inFlight.set(id, { socket, controller });
-			let result: DaemonRpcResult;
-			try {
-				result = await this.#dispatch(request.operation, socket, request.unitLeases === true, controller?.signal);
-			} finally {
-				if (controller && this.#inFlight.get(id)?.controller === controller) this.#inFlight.delete(id);
-			}
+			const operation = this.#admit(id, request, socket);
+			// The answer is due by the window the client gave, and nothing on this path waits for process work, file
+			// work, or owner bookkeeping: those belong to the operation, which goes on without the request.
+			const result = await this.#answer(operation, request.replyByMs);
 			socket.send(JSON.stringify({ id, ok: true, result }));
 			if (request.operation.op === "shutdown") {
 				// run() rejects with the same failure; logging here keeps this trigger from
@@ -914,19 +1005,234 @@ class DaemonBroker {
 		}
 	}
 
+	/**
+	 * Takes `request` on as an operation of this broker's own, named by the request's id, and starts it. A lifecycle
+	 * operation starts once the one holding its service name has ended, and holds that name until this one ends; a
+	 * failure is kept on the operation rather than thrown, so a `status` read after the answer reports it.
+	 */
+	#admit(id: string, request: DaemonWireRequest, socket: IpcConnection): BrokerOperation {
+		const asked = request.operation;
+		const name = operationService(asked);
+		const holdsName = name !== undefined && LIFECYCLE_OPERATIONS.has(asked.op);
+		const previous = holdsName ? this.#nameOperations.get(name) : undefined;
+		const abortable = asked.op === "wait" || asked.op === "logs";
+		const operation: BrokerOperation = {
+			id,
+			requested: asked.op,
+			name,
+			phase: previous === undefined ? "working" : "queued",
+			finished: Promise.resolve(),
+			done: false,
+			controller: abortable ? new AbortController() : undefined,
+			socket,
+		};
+		this.#operations.set(id, operation);
+		if (holdsName && name !== undefined) this.#nameOperations.set(name, operation);
+		operation.finished = (async () => {
+			try {
+				if (previous) await previous.finished;
+				if (operation.phase === "queued") operation.phase = "working";
+				// A broker that is shutting down starts no further lifecycle work, whether this operation was admitted
+				// before the shutdown or waited here for the name: its records are being retired, and work started now
+				// would have no owner. The asker hears it rather than a silent no-op.
+				if (holdsName && this.#shuttingDown) {
+					throw new Error(
+						`Daemon broker is shutting down; ${asked.op}${name === undefined ? "" : ` of ${name}`} was not started`,
+					);
+				}
+				// Owner bookkeeping writes records, so it belongs here and not on the reply path.
+				await this.#applyCompletionBookkeeping(request, socket);
+				operation.result = await this.#dispatch(asked, socket, request.unitLeases === true, operation);
+			} catch (error) {
+				operation.error = error instanceof Error ? error.message : String(error);
+			} finally {
+				operation.done = true;
+				operation.endedAt = performance.now();
+				if (name !== undefined && this.#nameOperations.get(name) === operation) this.#nameOperations.delete(name);
+				this.#evictOperations();
+			}
+		})();
+		return operation;
+	}
+
+	/**
+	 * `operation`'s result if it ends within `replyByMs`, else a `pending` answer naming it and the phase it has
+	 * reached. A `replyByMs` of zero or less reads it as it stands, which is what a `status` request does: that read
+	 * repeats no work and waits for none of the operation's own. A request that names no deadline comes from a
+	 * client that predates `pending` and so cannot read one: it is owed the operation's own result, however long
+	 * the operation takes.
+	 */
+	async #answer(operation: BrokerOperation, replyByMs: number | undefined): Promise<DaemonRpcResult> {
+		if (replyByMs === undefined) await operation.finished;
+		else if (!operation.done && replyByMs > 0) await byDeadline(operation.finished, performance.now() + replyByMs);
+		if (!operation.done) {
+			return {
+				op: "pending",
+				operationId: operation.id,
+				requested: operation.requested,
+				name: operation.name,
+				phase: operation.phase,
+			};
+		}
+		if (operation.error !== undefined) throw new Error(operation.error);
+		if (operation.result === undefined) throw new Error(`Daemon ${operation.requested} operation gave no result`);
+		return operation.result;
+	}
+
+	/** Drops ended operations nobody can still be reading. The running ones are kept however many there are. */
+	#evictOperations(): void {
+		const ended: BrokerOperation[] = [];
+		for (const operation of this.#operations.values()) {
+			if (!operation.done) continue;
+			if (performance.now() - (operation.endedAt ?? 0) > DAEMON_OPERATION_RETENTION_MS) {
+				this.#operations.delete(operation.id);
+				continue;
+			}
+			ended.push(operation);
+		}
+		ended.sort((left, right) => (left.endedAt ?? 0) - (right.endedAt ?? 0));
+		for (const operation of ended.slice(0, Math.max(0, ended.length - DAEMON_OPERATION_HISTORY))) {
+			this.#operations.delete(operation.id);
+		}
+	}
+
+	/**
+	 * Runs `body` as the service `name`'s lifecycle operation: it starts once the operation holding that name has
+	 * ended, and holds the name itself until it does. The broker's own triggers (an idle lease's stop, an automatic
+	 * restart) pass through here too, so none of them acts on a generation another operation is retiring.
+	 */
+	#operate(
+		requested: DaemonOperation["op"],
+		name: string,
+		body: (operation: BrokerOperation) => Promise<void>,
+	): BrokerOperation {
+		const previous = this.#nameOperations.get(name);
+		const operation: BrokerOperation = {
+			id: crypto.randomUUID(),
+			requested,
+			name,
+			phase: previous === undefined ? "working" : "queued",
+			finished: Promise.resolve(),
+			done: false,
+		};
+		this.#operations.set(operation.id, operation);
+		this.#nameOperations.set(name, operation);
+		operation.finished = (async () => {
+			try {
+				if (previous) await previous.finished;
+				if (operation.phase === "queued") operation.phase = "working";
+				await body(operation);
+			} catch (error) {
+				operation.error = error instanceof Error ? error.message : String(error);
+				logger.warn(`Daemon ${requested} of ${name} failed`, { error: operation.error });
+			} finally {
+				operation.done = true;
+				operation.endedAt = performance.now();
+				if (this.#nameOperations.get(name) === operation) this.#nameOperations.delete(name);
+				this.#evictOperations();
+			}
+		})();
+		return operation;
+	}
+
+	async #applyCompletionBookkeeping(request: DaemonWireRequest, socket: IpcConnection): Promise<void> {
+		for (const owner of request.completionUnsubscribes ?? []) {
+			const subscriptionId = this.#completionSubscriptions.get(owner);
+			if (
+				!this.#completionSubscriptions.has(owner) ||
+				(subscriptionId !== undefined && subscriptionId !== request.completionSubscriptionId)
+			) {
+				continue;
+			}
+			this.#ownerSockets.delete(owner);
+			this.#completionSubscriptions.delete(owner);
+			await this.#setRecordCompletionCapability(owner, false);
+			this.#pendingCompletions.delete(owner);
+		}
+		for (const completionId of request.completionAcks ?? []) {
+			for (const [owner, pending] of this.#pendingCompletions) {
+				const registration = this.#ownerSockets.get(owner);
+				if (
+					!registration ||
+					registration.socket !== socket ||
+					registration.subscriptionId !== request.completionSubscriptionId
+				) {
+					continue;
+				}
+				const completion = pending.get(completionId);
+				if (!completion) continue;
+				pending.delete(completionId);
+				if (pending.size === 0) this.#pendingCompletions.delete(owner);
+				const record = this.#records.get(completion.daemon.name);
+				const index = record?.pendingCompletions.findIndex(item => item.completionId === completionId) ?? -1;
+				if (record && index >= 0) {
+					record.pendingCompletions.splice(index, 1);
+					this.#persist(record);
+					await record.persistQueue;
+				}
+			}
+		}
+		if (publishesCompletionOwners(request)) {
+			const replayOwners = new Set(request.completionReplays ?? []);
+			const activeOwners = new Set(request.owners ?? []);
+			const detachedOwners = new Set(request.detachedOwners ?? []);
+			const advertisedOwners = new Set([...activeOwners, ...detachedOwners]);
+			for (const [owner, subscriptionId] of this.#completionSubscriptions) {
+				if (subscriptionId !== request.completionSubscriptionId || advertisedOwners.has(owner)) continue;
+				this.#ownerSockets.delete(owner);
+				this.#completionSubscriptions.delete(owner);
+				await this.#setRecordCompletionCapability(owner, false);
+				this.#pendingCompletions.delete(owner);
+			}
+			for (const owner of activeOwners) {
+				this.#completionSubscriptions.set(owner, request.completionSubscriptionId);
+				await this.#setRecordCompletionCapability(owner, true);
+				const previous = this.#ownerSockets.get(owner);
+				this.#ownerSockets.set(owner, {
+					socket,
+					subscriptionId: request.completionSubscriptionId,
+				});
+				if (previous?.socket === socket && !replayOwners.has(owner)) continue;
+				for (const completion of this.#pendingCompletions.get(owner)?.values() ?? []) {
+					socket.send(JSON.stringify(completion));
+				}
+			}
+			for (const owner of detachedOwners) {
+				const subscriptionId = this.#completionSubscriptions.get(owner);
+				if (this.#completionSubscriptions.has(owner) && subscriptionId !== request.completionSubscriptionId) {
+					continue;
+				}
+				this.#completionSubscriptions.set(owner, request.completionSubscriptionId);
+				await this.#setRecordCompletionCapability(owner, true);
+				const registration = this.#ownerSockets.get(owner);
+				if (registration?.subscriptionId === request.completionSubscriptionId) this.#ownerSockets.delete(owner);
+			}
+		}
+	}
+
 	async #dispatch(
 		operation: DaemonOperation,
 		socket: IpcConnection,
 		unitLeases: boolean,
-		signal?: AbortSignal,
+		holder: BrokerOperation,
 	): Promise<DaemonRpcResult> {
+		const signal = holder.controller?.signal;
 		switch (operation.op) {
 			case "ping":
-				return { op: "ping", projectDir: this.#projectDir };
+				// `boundedReplies` tells a client that this broker answers within the window the client names, with a
+				// `pending` answer where the work is not done. A client that has not seen it waits as it did before.
+				return { op: "ping", projectDir: this.#projectDir, boundedReplies: true };
 			case "start":
-				return this.#start(operation.spec, operation.owner, operation.replace, operation.awaitReady);
+				return this.#start(
+					operation.spec,
+					operation.owner,
+					operation.replace,
+					operation.awaitReady,
+					undefined,
+					holder,
+				);
 			case "open":
-				return this.#open(operation, socket);
+				return this.#open(operation, socket, holder);
 			case "release": {
 				const lease = this.#leases.get(operation.lease);
 				if (lease?.socket === socket) this.#dropLease(operation.lease);
@@ -948,42 +1254,70 @@ class DaemonBroker {
 			case "wait":
 				if (!unitLeases) this.#keepLegacyBrowser(this.#record(operation.name), socket);
 				return this.#wait(operation, signal);
-			case "cancel": {
-				const inFlight = this.#inFlight.get(operation.requestId);
-				if (!inFlight || inFlight.socket !== socket) return { op: "cancel", cancelled: false };
-				this.#inFlight.delete(operation.requestId);
-				inFlight.controller.abort();
-				return { op: "cancel", cancelled: true };
-			}
+			case "cancel":
+			case "status":
+				return this.#readOrCancel(operation, socket);
 			case "send":
 				return this.#send(operation);
 			case "stop": {
+				// The native terminate takes a 32-bit grace ({@link nativeGraceMs}). A larger one is refused here
+				// rather than silently becoming another number: `omp ps stop --timeout=3000000` asked for
+				// 3,000,000,000 ms and killed at once, and honouring it would hold the asker for 24 days.
+				if (operation.timeoutMs > MAX_STOP_GRACE_MS) {
+					throw new Error(
+						`A stop grace of ${operation.timeoutMs} ms is more than the ${MAX_STOP_GRACE_MS} ms a stop can wait`,
+					);
+				}
 				const record = this.#record(operation.name);
 				if (
 					(operation.id === undefined || operation.id === record.snapshot.id) &&
 					(operation.startedAt === undefined || operation.startedAt === record.snapshot.startedAt) &&
 					(operation.generation === undefined || operation.generation === record.generation)
 				) {
-					await this.#stopRecord(record, operation.timeoutMs, record.generation);
+					await this.#stopRecord(record, operation.timeoutMs, { generation: record.generation, holder });
 				}
-				return { op: "stop", daemon: record.snapshot };
+				return { op: "stop", daemon: { ...record.snapshot } };
 			}
 			case "restart":
-				return this.#restart(operation.name);
+				return this.#restart(operation.name, holder);
 			case "mode":
-				return this.#mode(operation);
+				return this.#mode(operation, holder);
 			case "describe": {
 				const record = this.#record(operation.name);
 				if (!unitLeases) this.#keepLegacyBrowser(record, socket);
 				await this.#refreshDetached(record, "request");
-				return { op: "describe", daemon: record.snapshot, spec: record.spec, generation: record.generation };
+				return { op: "describe", daemon: { ...record.snapshot }, spec: record.spec, generation: record.generation };
 			}
 			case "shutdown":
 				return { op: "shutdown" };
 		}
 	}
 
-	async #open(request: DaemonOpenRequest, socket: IpcConnection): Promise<DaemonOpenResult> {
+	/**
+	 * Reads an operation as it stands, or says that nobody reads it any more. Neither does work of its own, so
+	 * neither becomes an operation of this broker: a poll of a slow operation never queues behind a service name,
+	 * waits for no owner bookkeeping, and never answers `pending` for the poll itself.
+	 */
+	async #readOrCancel(
+		operation: Extract<DaemonOperation, { op: "status" | "cancel" }>,
+		socket: IpcConnection,
+	): Promise<DaemonRpcResult> {
+		if (operation.op === "cancel") {
+			const target = this.#operations.get(operation.requestId);
+			// A cancel of an operation that ended, or that another cancel already stopped, cancelled nothing.
+			if (!target?.controller || target.socket !== socket || target.done || target.controller.signal.aborted) {
+				return { op: "cancel", cancelled: false };
+			}
+			target.controller.abort();
+			return { op: "cancel", cancelled: true };
+		}
+		const target = this.#operations.get(operation.operationId);
+		if (!target) throw new Error(`Unknown daemon operation ${operation.operationId}`);
+		// Read as it stands: this repeats none of that operation's work and joins none of its waits.
+		return this.#answer(target, 0);
+	}
+
+	async #open(request: DaemonOpenRequest, socket: IpcConnection, holder?: BrokerOperation): Promise<DaemonOpenResult> {
 		const name = request.spec.name;
 		let record: ManagedDaemon;
 		let created = false;
@@ -1023,6 +1357,7 @@ class DaemonBroker {
 					request.replace || existing?.snapshot.state === "stopping",
 					false,
 					request.policy,
+					holder,
 				);
 				if (started.op !== "start") throw new Error(`Unexpected broker response ${started.op}`);
 				const current = this.#records.get(name);
@@ -1038,20 +1373,27 @@ class DaemonBroker {
 			this.#evaluateLeaseIdle(record);
 			throw new Error("Browser lease connection closed while opening");
 		}
+		// The lease is for this generation alone: the loop above left a record no stop holds, and this operation
+		// holds the name until the lease is issued.
 		const lease = request.lease === false ? undefined : this.#addLease(record, socket);
 		const generation = record.generation;
 		let readyTimedOut = false;
+		if (holder) holder.phase = "awaiting ready";
 		try {
-			if (request.awaitReady !== false && record.spec.ready && !terminalState(record.snapshot.state)) {
+			// `settledState`, not `terminalState`: a generation in its restart backoff has ended, and its restart
+			// waits for this operation to let the name go, so reading on would wait the whole readiness window out
+			// for a generation whose successor cannot start until that wait is over.
+			if (request.awaitReady !== false && record.spec.ready && !settledState(record.snapshot.state)) {
 				readyTimedOut = !(await this.#waitUntil(
 					record,
 					() =>
 						record.generation !== generation ||
 						record.snapshot.readyAt !== undefined ||
-						terminalState(record.snapshot.state),
+						settledState(record.snapshot.state),
 					record.spec.ready.timeoutMs,
 				));
 			}
+			if (holder) holder.phase = "persisting";
 			await record.persistQueue;
 			if (record.generation !== generation) throw new Error(`Daemon ${name} was restarted while opening`);
 			return { op: "open", daemon: { ...record.snapshot }, generation, lease, created, readyTimedOut };
@@ -1138,11 +1480,10 @@ class DaemonBroker {
 			record.leaseIdleTimer = undefined;
 			if (!this.#leaseIdleEligible(record) || record.generation !== generation) return;
 			record.leaseIdleNotBefore = undefined;
-			void this.#stopRecord(record, 2_000, generation, true).catch(error =>
-				logger.warn("Browser lease idle stop failed", {
-					name: record.spec.name,
-					error: error instanceof Error ? error.message : String(error),
-				}),
+			// The same gate a requested stop passes, so an idle stop cannot retire a generation another operation
+			// is already acting on. `#operate` logs a failure as this operation's.
+			this.#operate("stop", record.spec.name, operation =>
+				this.#stopRecord(record, DAEMON_REPLACE_STOP_GRACE_MS, { generation, idle: true, holder: operation }),
 			);
 		}, delay);
 	}
@@ -1153,6 +1494,7 @@ class DaemonBroker {
 		replace = false,
 		awaitReady = true,
 		leasePolicy?: DaemonLeasePolicy,
+		holder?: BrokerOperation,
 	): Promise<DaemonRpcResult> {
 		if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,47}$/.test(spec.name)) {
 			throw new Error("Daemon name must be 1-48 letters, numbers, dots, underscores, or hyphens");
@@ -1178,7 +1520,8 @@ class DaemonBroker {
 			if (existing) await this.#refreshDetached(existing, "request");
 			if (existing && !terminalState(existing.snapshot.state)) {
 				if (!replace) throw new Error(`Daemon ${spec.name} is already ${existing.snapshot.state}`);
-				await this.#stopRecord(existing, 2_000);
+				// The replacement is launched only once this generation is confirmed gone and published.
+				await this.#stopRecord(existing, DAEMON_REPLACE_STOP_GRACE_MS, { holder });
 				if (!terminalState(existing.snapshot.state)) throw new Error(`Daemon ${spec.name} did not stop`);
 			}
 			if (existing && existing.pendingCompletions.length > 0 && !replace) {
@@ -1213,7 +1556,9 @@ class DaemonBroker {
 				},
 				dir,
 				log: await DaemonLog.create(dir),
-				generation: 0,
+				// A replacement keeps counting from the generation it retired: a wait or a readiness fence that names
+				// generation 1 of the old record must not match generation 1 of its replacement.
+				generation: replace ? (existing?.generation ?? 0) : 0,
 				stopRequested: false,
 				logReady: !spec.ready?.log,
 				portReady: spec.ready?.port === undefined,
@@ -1235,27 +1580,45 @@ class DaemonBroker {
 			this.#startingNames.delete(spec.name);
 			reservation.resolve();
 		}
+		if (holder) holder.phase = "launching";
 		await this.#launch(record);
 		let readyTimedOut = false;
-		if (spec.ready && awaitReady && !terminalState(record.snapshot.state)) {
-			// Wake on the sticky readyAt marker or any terminal state, not the live
+		if (holder) holder.phase = "awaiting ready";
+		if (spec.ready && awaitReady && !settledState(record.snapshot.state)) {
+			// Wake on the sticky readyAt marker or any settled state, not the live
 			// state: a fast process flips starting→ready→exited within one poll
 			// interval, so sampling `state === "ready"` never observes readiness even
 			// though #markReady durably recorded readyAt. A pre-ready exit must also
-			// wake the wait rather than block for the full timeout.
+			// wake the wait rather than block for the full timeout, and a generation
+			// that exited into its restart backoff is as finished as one that stayed
+			// dead: waiting on it holds the name, the relaunch behind it included.
 			const ready = await this.#waitUntil(
 				record,
-				() => record.snapshot.readyAt !== undefined || terminalState(record.snapshot.state),
+				() => record.snapshot.readyAt !== undefined || settledState(record.snapshot.state),
 				spec.ready.timeoutMs,
 			);
 			readyTimedOut = !ready;
 		}
+		if (holder) holder.phase = "persisting";
 		await record.persistQueue;
 		const launchedMsAgo = record.launchedAt === undefined ? undefined : performance.now() - record.launchedAt;
-		return { op: "start", daemon: record.snapshot, readyTimedOut, launchedMsAgo };
+		// A copy: this result is kept for `status`, and the record's own snapshot goes on changing under a relaunch.
+		return {
+			op: "start",
+			daemon: { ...record.snapshot },
+			generation: record.generation,
+			readyTimedOut,
+			launchedMsAgo,
+		};
 	}
 
 	async #launch(record: ManagedDaemon): Promise<void> {
+		// The last gate before a process exists. An operation admitted before the shutdown may have spent its wait
+		// elsewhere (the spec's directory, the name's previous operation), and a child spawned now would outlive the
+		// broker that owns its record, with nothing left to stop it.
+		if (this.#shuttingDown) {
+			throw new Error(`Daemon broker is shutting down; ${record.spec.name} was not launched`);
+		}
 		record.generation++;
 		const generation = record.generation;
 		record.stopRequested = false;
@@ -1402,6 +1765,11 @@ class DaemonBroker {
 		const logPath = path.join(record.dir, LOG_FILE);
 		const output = await fs.open(logPath, "a", 0o600);
 		try {
+			// The log file was opened above, so the shutdown flag is read again here: this is the last step before a
+			// process exists, and a detached child outlives the broker.
+			if (this.#shuttingDown) {
+				throw new Error(`Daemon broker is shutting down; ${record.spec.name} was not launched`);
+			}
 			const process = Bun.spawn([record.spec.application, ...record.spec.args], {
 				cwd: record.spec.cwd,
 				env: managedDaemonEnv(record.spec.env),
@@ -1494,7 +1862,10 @@ class DaemonBroker {
 	 * failed write again at once; a `"poll"` (the recovered-detached monitor,
 	 * a request's wait loop) only once {@link persistRetryDelay} has passed
 	 * since the last failure, so a disk that stays full is not written to at
-	 * each poll.
+	 * each poll. It starts the pending kills but waits for none: a kill holds
+	 * its grace and its hard wait, and no answer the broker owes may wait for
+	 * process work. The operation that asked for the kill polls until the exit
+	 * is confirmed ({@link #stopRecord}).
 	 */
 	async #refreshDetached(record: ManagedDaemon, retry: "request" | "poll"): Promise<void> {
 		// A failed write (a full or read-only disk) left `persistedMeta` unset:
@@ -1507,7 +1878,7 @@ class DaemonBroker {
 		}
 		if (settledState(record.snapshot.state)) return;
 		await this.#refreshMark(record);
-		if (record.pendingKills.length > 0 && (await this.#retryPendingKills(record))) return;
+		if (record.pendingKills.length > 0 && this.#retryPendingKills(record)) return;
 		if (!record.spec.detached) return;
 		const generation = record.generation;
 		await this.#readDetachedOutput(record, generation);
@@ -1543,38 +1914,85 @@ class DaemonBroker {
 	 * unpinned, or survived the kill) or once that generation's recovered
 	 * record was reaped, `false` when the current generation is the caller's
 	 * to refresh as usual (a stopped daemon gone settles as any).
+	 *
+	 * It waits for no attempt: one in flight is joined by the next refresh, and
+	 * this reports a kill still pending for the current generation meanwhile.
 	 */
-	async #retryPendingKills(record: ManagedDaemon): Promise<boolean> {
-		const results = await Promise.all(
-			record.pendingKills.map(pending => {
-				pending.attempt ??= this.#attemptPendingKill(record, pending).finally(() => {
+	#retryPendingKills(record: ManagedDaemon): boolean {
+		for (const pending of record.pendingKills) {
+			pending.attempt ??= this.#attemptPendingKill(record, pending)
+				.catch(error => {
+					logger.warn("Daemon pending kill failed; it stays pending", {
+						name: record.snapshot.name,
+						error: error instanceof Error ? error.message : String(error),
+					});
+					return true;
+				})
+				.finally(() => {
 					pending.attempt = undefined;
 				});
-				return pending.attempt;
-			}),
-		);
-		return results.some(Boolean);
+		}
+		return record.pendingKills.some(pending => pending.generation === record.generation);
 	}
 
 	/**
 	 * One retry of `pending` (see {@link #retryPendingKills}). A refused kill stays pending, logged: it
-	 * runs from a refresh, which a poll can make, so the next refresh tries it again.
+	 * runs from a refresh, which a poll can make, so the next refresh tries it again. What it answers for the tree
+	 * goes into the generation's own record ({@link RetirementKills}), because a stop holding that name waits on the
+	 * same answer: this is the only call that kills a generation it could not pin when it asked.
 	 */
 	async #attemptPendingKill(record: ManagedDaemon, pending: PendingKill): Promise<boolean> {
 		const current = (): boolean => pending.generation === record.generation;
+		// A recovered record that could not be pinned at recovery has no retirement yet; its kill starts one here.
+		const retirement =
+			record.retirement?.generation === pending.generation
+				? record.retirement
+				: pending.reap
+					? (record.retirement = { generation: pending.generation, attempts: 0, answers: 0 })
+					: undefined;
 		const pin = pinDaemon(pending.target);
 		if (pin.kind === "unpinned") return current();
 		if (pin.kind === "pinned") {
+			if (retirement) {
+				// Read before this kill for the same reason the stop reads them before its own: once the root is
+				// gone, nothing can walk the tree from it.
+				retirement.descendants ??= pinDescendants(pin.process);
+				retirement.attempts += 1;
+				retirement.treeEnded = undefined;
+			}
+			let ended: boolean;
 			try {
-				await pin.process.terminate({ group: true, gracefulMs: pending.gracefulMs, timeoutMs: pending.timeoutMs });
+				ended = await pin.process.terminate({
+					group: true,
+					gracefulMs: nativeGraceMs(pending.gracefulMs),
+					timeoutMs: pending.timeoutMs,
+				});
 			} catch (error) {
+				if (retirement) {
+					retirement.answers += 1;
+					retirement.treeEnded = false;
+				}
 				logger.warn("Daemon kill refused; it stays pending", {
 					name: record.snapshot.name,
 					error: error instanceof Error ? error.message : String(error),
 				});
 				return current();
 			}
-			if (pin.process.status() === "running") return current();
+			if (retirement) {
+				retirement.answers += 1;
+				retirement.treeEnded = ended;
+			}
+			if (!ended || pin.process.status() === "running") return current();
+		}
+		// The root is gone, or its kill answered for the tree. A descendant read before a kill that is still running
+		// is a process that kill did not end: it is killed through its own pin, and the kill stays pending until it
+		// has gone, because reaping now would free the name over it.
+		const left = (retirement?.descendants ?? []).filter(each => each.status() === "running");
+		if (left.length > 0) {
+			for (const survivor of left) {
+				void survivor.terminate({ group: true, gracefulMs: -1, timeoutMs: pending.timeoutMs }).catch(() => false);
+			}
+			return current();
 		}
 		const at = record.pendingKills.indexOf(pending);
 		if (at < 0) return current();
@@ -1700,8 +2118,21 @@ class DaemonBroker {
 			);
 			this.#persist(record);
 			record.restartTimer = setTimeout(() => {
-				record.restartTimer = undefined;
-				void this.#launch(record);
+				// The same gate a requested restart passes: the relaunch waits for any operation that holds this name,
+				// and does nothing if that operation retired the service for good. The handle is dropped where the
+				// relaunch runs, not where the timer expires: a stop that arrives while this work waits for the name
+				// reads the record's own `restarting` state, which outlives the handle.
+				this.#operate("restart", record.spec.name, async operation => {
+					record.restartTimer = undefined;
+					if (this.#records.get(record.spec.name) !== record) return;
+					if (record.stopRequested || terminalState(record.snapshot.state)) return;
+					// This timer belongs to the generation that exited into the backoff. A manual restart or a
+					// replacing start ahead of it has already launched that generation's successor, and launching
+					// again here would leave two processes of one service running.
+					if (record.generation !== generation || record.snapshot.state !== "restarting") return;
+					operation.phase = "launching";
+					await this.#launch(record);
+				});
 			}, delay);
 			return;
 		}
@@ -1727,6 +2158,9 @@ class DaemonBroker {
 		await record.log?.close();
 		record.log = undefined;
 		await record.persistQueue;
+		// A failed write leaves this record's disk copy stale; the stop that retires the name waits for it to land
+		// ({@link #stopRecord}), while every other reader of this exit — a `wait`, a completion, the record's own
+		// state — is answered now: what the exit was is known, whatever the disk has taken.
 		if (
 			completion &&
 			this.#completionSubscriptions.has(completion.owner) &&
@@ -1794,7 +2228,11 @@ class DaemonBroker {
 		// A wait observes exactly one launch generation. Automatic or explicit
 		// relaunches reuse the managed record, so polling the record without this
 		// binding can hang past an exit or consume the replacement's output.
-		const boundGeneration = record.generation;
+		// A `start` and the `wait` that follows it observe one launch: the asker names the generation it started.
+		const boundGeneration = operation.generation ?? record.generation;
+		// The record itself can be replaced: a `start` with `replace` makes a new one for the same name. The asker
+		// that names the daemon it started is held to that daemon, not to a successor that counted its way here.
+		const boundId = operation.id;
 		await this.#refreshDetached(record, "request");
 		let matched: string | undefined;
 		let pattern: RegExp | undefined;
@@ -1807,12 +2245,17 @@ class DaemonBroker {
 		}
 		// Readiness was actually observed: the sticky readyAt survives a fast
 		// ready→exit, a live "ready" state, or a "running" daemon with no ready spec.
+		// Retirement has begun for this generation: its readiness is stale, and no caller may chain work onto it.
+		const retiring = (): boolean => record.snapshot.state === "stopping" || record.stopRequested;
 		const readyObserved = (): boolean =>
-			record.snapshot.readyAt !== undefined ||
-			record.snapshot.state === "ready" ||
-			(record.snapshot.state === "running" && !record.spec.ready);
+			!retiring() &&
+			(record.snapshot.readyAt !== undefined ||
+				record.snapshot.state === "ready" ||
+				(record.snapshot.state === "running" && !record.spec.ready));
 		const generationEnded = (): boolean =>
-			record.generation !== boundGeneration || record.snapshot.state === "restarting";
+			record.generation !== boundGeneration ||
+			(boundId !== undefined && record.snapshot.id !== boundId) ||
+			record.snapshot.state === "restarting";
 		const condition = (): boolean => {
 			if (generationEnded()) return true;
 			if (pattern) {
@@ -1826,9 +2269,9 @@ class DaemonBroker {
 				return terminalState(record.snapshot.state);
 			}
 			if (operation.for === "exit") return terminalState(record.snapshot.state);
-			// Wake on observed readiness or any terminal state so the wait never
-			// blocks for the full timeout; success is judged by readyObserved below.
-			return readyObserved() || terminalState(record.snapshot.state);
+			// Wake on observed readiness, a retirement, or any terminal state so the wait never blocks for the full
+			// timeout; success is judged by readyObserved below.
+			return readyObserved() || retiring() || terminalState(record.snapshot.state);
 		};
 		const woke = condition() || (await this.#waitUntil(record, condition, operation.timeoutMs, signal));
 		if (signal?.aborted) throw new Error(`Daemon ${operation.name} wait cancelled`);
@@ -1845,7 +2288,7 @@ class DaemonBroker {
 		const timedOut = operation.for === "ready" && !pattern ? !readyObserved() : !woke;
 		// The terminal state is visible before its log, metadata, and owner completion are published.
 		if (terminalState(record.snapshot.state)) await record.terminalSettled;
-		return { op: "wait", daemon: record.snapshot, matched, timedOut };
+		return { op: "wait", daemon: { ...record.snapshot }, matched, timedOut };
 	}
 
 	async #send(operation: Extract<DaemonOperation, { op: "send" }>): Promise<DaemonRpcResult> {
@@ -1879,32 +2322,121 @@ class DaemonBroker {
 				pin.process.killTree(SIGNAL_NUMBER[operation.signal]);
 			}
 		}
-		return { op: "send", daemon: record.snapshot };
+		return { op: "send", daemon: { ...record.snapshot } };
 	}
 
-	async #stopRecord(record: ManagedDaemon, timeoutMs: number, generation?: number, idle = false): Promise<void> {
+	/**
+	 * Retires `record`'s current generation and holds its name until the generation is confirmed gone and its log,
+	 * metadata, and completion are written. No clock bounds that: a kill that is still running, an exit nothing has
+	 * confirmed, or a process that cannot be pinned keeps the operation `stopping`, which is what its asker is told,
+	 * rather than letting a replacement launch over a process that is still there. `until` (a `performance.now()`
+	 * time) is for the broker's own shutdown alone, which has no successor to keep the name for.
+	 */
+	async #stopRecord(
+		record: ManagedDaemon,
+		timeoutMs: number,
+		options: { generation?: number; idle?: boolean; holder?: BrokerOperation; until?: number } = {},
+	): Promise<void> {
+		const { generation, idle = false, holder, until } = options;
+		const phase = (next: DaemonOperationPhase): void => {
+			if (holder) holder.phase = next;
+		};
+		phase("refreshing");
 		await this.#refreshDetached(record, "request");
 		if (generation !== undefined && record.generation !== generation) return;
 		// Refresh yields: a new owner may have acquired a lease while this idle stop was waiting.
 		if (idle && !this.#leaseIdleEligible(record)) return;
-		if (terminalState(record.snapshot.state)) return;
+		if (terminalState(record.snapshot.state)) {
+			phase("publishing");
+			await record.terminalSettled;
+			await this.#awaitPublished(record, until);
+			return;
+		}
 		clearTimeout(record.leaseIdleTimer);
 		record.leaseIdleTimer = undefined;
 		record.stopRequested = true;
 		if (record.restartTimer) {
+			// The process of this generation is already gone; only its relaunch is pending. The state says so even
+			// where the timer has expired and its relaunch waits behind this stop for the name, and that relaunch
+			// reads this terminal state and does nothing.
 			clearTimeout(record.restartTimer);
 			record.restartTimer = undefined;
 			record.snapshot.state = "exited";
 			record.snapshot.exitedAt = Date.now();
+			phase("publishing");
 			record.terminalSettled = this.#publishTerminal(record);
 			await record.terminalSettled;
+			await this.#awaitPublished(record, until);
 			return;
 		}
 		record.snapshot.state = "stopping";
 		this.#persist(record);
+		phase("stopping");
+		const killWaitMs = Math.max(0, timeoutMs) + 1_000;
+		const startedAt = performance.now();
+		/**
+		 * The generation this stop retires, kept here because the record's own pid is cleared when the root exits.
+		 * A root's exit is not its tree's exit: the kill walks the tree, so only the kill answers for the tree.
+		 */
+		const retiring = { pid: record.snapshot.pid, processStart: record.snapshot.processStart };
+		/** A native call that refused outright: no signal was sent, so the asker hears it rather than a phase. */
+		let refused: unknown;
+		/**
+		 * What the kills of this generation have answered. It lives on the record because this stop is not the only
+		 * path that kills the generation: a kill through a later pin ({@link #attemptPendingKill}) and recovery's own
+		 * kill retire the same tree, and a result any of them got is the result for all of them.
+		 */
+		const retirement: RetirementKills = (record.retirement = {
+			generation: record.generation,
+			attempts: 0,
+			answers: 0,
+			treeEnded: undefined,
+		});
+		const terminateTree = (target: Process, gracefulMs: number): void => {
+			retirement.attempts += 1;
+			retirement.treeEnded = undefined;
+			// The call walks the tree before each signal and can outlast its grace and its hard wait (`proctree.rs`), so
+			// the loop below watches the record and this flag rather than awaiting the call. A negative grace still
+			// sends the TERM; it skips only the wait for it. The rejection handler is attached where the call starts.
+			void target
+				.terminate({ group: true, gracefulMs: nativeGraceMs(gracefulMs), timeoutMs: killWaitMs })
+				.then(ended => {
+					retirement.answers += 1;
+					retirement.treeEnded = ended;
+				})
+				.catch(error => {
+					retirement.answers += 1;
+					retirement.treeEnded = false;
+					refused = error;
+					logger.warn("Daemon terminate failed; the stop keeps the name until the process is gone", {
+						name: record.snapshot.name,
+						error: error instanceof Error ? error.message : String(error),
+					});
+				});
+		};
+		/** The descendants of this generation that are still running, of those pinned while its root was pinnable. */
+		const survivors = (): Process[] => (retirement.descendants ?? []).filter(each => each.status() === "running");
+		/**
+		 * Whether the retiring generation's whole tree is confirmed gone. A kill that reported it gone says so for
+		 * the whole tree, and until one answers, nothing else does: the root exits first and the record settles on
+		 * that exit, so neither the record's state nor the root's absence speaks for a child that outlived them. A
+		 * kill still running keeps the name. A kill that answered "not gone" keeps it until the root is gone *and*
+		 * every descendant pinned while it could be pinned is gone too, which is the only reading left once nothing
+		 * can walk the tree. Where nothing killed this generation at all (a pty, or a process this broker cannot pin
+		 * yet), the pin decides, as it did before any of this.
+		 */
+		const treeConfirmedGone = (): boolean => {
+			if (retirement.attempts === 0) return pinDaemon(retiring).kind === "gone";
+			if (retirement.answers < retirement.attempts) return false;
+			if (retirement.treeEnded !== true && pinDaemon(retiring).kind !== "gone") return false;
+			return survivors().length === 0;
+		};
 		const pin = pinDaemon(record.snapshot);
 		if (pin.kind === "pinned") {
-			await pin.process.terminate({ group: true, gracefulMs: timeoutMs, timeoutMs: timeoutMs + 1_000 });
+			// Taken before the kill, because a root that has gone cannot be walked from: these are what is left to
+			// read when a kill answers "not gone" and the root is no longer there to ask again through.
+			retirement.descendants = pinDescendants(pin.process);
+			terminateTree(pin.process, timeoutMs);
 		} else if (record.pty) {
 			record.pty.kill();
 		} else if (
@@ -1918,16 +2450,85 @@ class DaemonBroker {
 				target: { pid: record.snapshot.pid, processStart: record.snapshot.processStart },
 				generation: record.generation,
 				gracefulMs: timeoutMs,
-				timeoutMs: timeoutMs + 1_000,
+				timeoutMs: killWaitMs,
 			});
 		}
-		const settled = await this.#waitUntil(record, () => terminalState(record.snapshot.state), timeoutMs + 1_000);
-		if (!settled && record.pty) record.pty.kill();
+		let ptyKilledAgain = false;
+		while (!(terminalState(record.snapshot.state) && treeConfirmedGone())) {
+			// A call that threw sent no signal, so nothing is pending for a phase to describe: the asker hears it.
+			if (refused !== undefined) throw refused;
+			if (until !== undefined ? performance.now() >= until : this.#shuttingDown) break;
+			phase(
+				record.pendingKills.some(pending => pending.generation === record.generation)
+					? "kill pending"
+					: retirement.treeEnded === false
+						? "exit unconfirmed"
+						: "stopping",
+			);
+			if (!ptyKilledAgain && record.pty && performance.now() - startedAt >= killWaitMs) {
+				record.pty.kill();
+				ptyKilledAgain = true;
+			}
+			if (retirement.treeEnded === false) {
+				// A call that answered "not gone" leaves the name held, so another goes from a fresh pin while one can
+				// be taken. The polite signal went already: the retry skips the grace. Once the root is gone, nothing
+				// can walk the tree from it, and the kill goes to each descendant pinned while it could be: a process
+				// that outlived its root is exactly what this answer reports, and the name stays until it has gone.
+				const again = pinDaemon(retiring);
+				if (again.kind === "pinned") terminateTree(again.process, -1);
+				else if (again.kind === "gone") {
+					for (const survivor of survivors()) terminateTree(survivor, -1);
+					if (!retirement.rootGoneLogged) {
+						retirement.rootGoneLogged = true;
+						logger.warn("Daemon root is gone while its tree was never confirmed gone", {
+							name: record.snapshot.name,
+							pid: retiring.pid,
+							survivors: survivors().length,
+						});
+					}
+				}
+			}
+			await Bun.sleep(50);
+			await this.#refreshDetached(record, "poll");
+		}
+		// The name is held through the retired generation's log, metadata, and completion writes.
+		phase("publishing");
+		await record.terminalSettled;
+		await this.#awaitPublished(record, until);
 	}
 
-	async #restart(name: string): Promise<DaemonRpcResult> {
+	/**
+	 * Waits until `record`'s own metadata is on disk. A write that failed leaves the disk saying this generation
+	 * still runs, and handing its name on against that record would let the next broker recover a service nobody
+	 * is running: the write is made again until it lands, and the stop that waits here reports `publishing`
+	 * meanwhile. `until` (this broker's own shutdown, which has no successor to keep the name for) ends the wait.
+	 *
+	 * The queue is awaited before the mark is read, because `#persist` sets `persistedMeta` when it queues a write,
+	 * not when the write lands: reading the mark alone would hand the name on while the write was still in flight.
+	 */
+	async #awaitPublished(record: ManagedDaemon, until?: number): Promise<void> {
+		for (;;) {
+			await record.persistQueue;
+			if (record.persistedMeta !== undefined) return;
+			if (until === undefined ? this.#shuttingDown : performance.now() >= until) return;
+			await Bun.sleep(Math.min(persistRetryDelay(record.persistFailure?.failures ?? 1), 1_000));
+			this.#persist(record);
+		}
+	}
+
+	async #restart(name: string, holder?: BrokerOperation): Promise<DaemonRpcResult> {
 		const record = this.#record(name);
-		await this.#stopRecord(record, 2_000);
+		await this.#stopRecord(record, DAEMON_REPLACE_STOP_GRACE_MS, { holder });
+		if (!terminalState(record.snapshot.state)) throw new Error(`Daemon ${name} did not stop`);
+		await this.#relaunch(record, holder);
+		return { op: "restart", daemon: { ...record.snapshot } };
+	}
+
+	/**
+	 * Opens a fresh log for `record` and launches it again. Its caller has already retired the generation before it
+	 * ({@link #stopRecord}), so this launches over nothing.
+	 */
+	async #relaunch(record: ManagedDaemon, holder?: BrokerOperation): Promise<void> {
 		await record.log?.close();
 		record.log = await DaemonLog.open(record.dir);
 		record.stopRequested = false;
@@ -1936,13 +2537,17 @@ class DaemonBroker {
 		const owner = record.snapshot.owner;
 		record.completionCapable = owner !== undefined && this.#completionSubscriptions.has(owner);
 		record.completionSubscriptionId = owner === undefined ? undefined : this.#completionSubscriptions.get(owner);
+		if (holder) holder.phase = "launching";
 		await this.#launch(record);
+		if (holder) holder.phase = "persisting";
 		await record.persistQueue;
 		this.#evaluateLeaseIdle(record);
-		return { op: "restart", daemon: record.snapshot };
 	}
 
-	async #mode(operation: Extract<DaemonOperation, { op: "mode" }>): Promise<DaemonRpcResult> {
+	async #mode(
+		operation: Extract<DaemonOperation, { op: "mode" }>,
+		holder?: BrokerOperation,
+	): Promise<DaemonRpcResult> {
 		const record = this.#record(operation.name);
 		await this.#refreshDetached(record, "request");
 		if (terminalState(record.snapshot.state) || record.snapshot.state === "stopping") {
@@ -1950,8 +2555,12 @@ class DaemonBroker {
 		}
 		if (operation.mode === "detached") {
 			if (!record.spec.detached) {
+				// The detached spec is applied after the running generation is gone, so one launch follows one stop even
+				// if the stop is held: the old spec never launches, and the new one never launches twice.
+				await this.#stopRecord(record, DAEMON_REPLACE_STOP_GRACE_MS, { holder });
+				if (!terminalState(record.snapshot.state)) throw new Error(`Daemon ${operation.name} did not stop`);
 				record.spec = { ...record.spec, detached: true, pty: false, persist: true };
-				await this.#restart(operation.name);
+				await this.#relaunch(record, holder);
 			}
 		} else {
 			if (record.spec.detached && operation.mode === "session") {
@@ -1962,8 +2571,9 @@ class DaemonBroker {
 			this.#persist(record);
 		}
 		this.#evaluateLeaseIdle(record);
+		if (holder) holder.phase = "persisting";
 		await record.persistQueue;
-		return { op: "mode", daemon: record.snapshot };
+		return { op: "mode", daemon: { ...record.snapshot } };
 	}
 
 	async #waitUntil(
@@ -2099,15 +2709,29 @@ class DaemonBroker {
 				// or one it was stopping) that runs but cannot be pinned: never killed by
 				// its bare pid, which may be another process's by now. It stays, running,
 				// until a refresh pins it and kills it through the pin (#retryPendingKills).
-				const killLater = !detached && live.kind === "unpinned";
+				// A kill that reports the tree not gone leaves the name reserved, whatever the root reads as: the
+				// record is not reaped, and the kill is retried through a pin at each refresh, as it is for one that
+				// could not be pinned at all. Reaping it here would let a start launch over a process that is running,
+				// and a root that has gone says nothing about a child that outlived it.
+				let survived = false;
+				// Read before the kill, as a stop reads them, and kept with the record: a kill that answered "not gone"
+				// is retried through a pin, and once the root is gone these are all that is left to read.
+				let retirement: RetirementKills | undefined;
+				if (!detached && live.kind === "pinned") {
+					retirement = { generation: 0, attempts: 1, answers: 0, descendants: pinDescendants(live.process) };
+					const ended = await live.process
+						.terminate({ group: true, gracefulMs: 500, timeoutMs: 2_000 })
+						.catch(() => false);
+					retirement.answers = 1;
+					retirement.treeEnded = ended;
+					survived = !ended || retirement.descendants?.some(each => each.status() === "running") === true;
+				}
+				const killLater = !detached && (live.kind === "unpinned" || survived);
 				const recoveredDead = recoverableExit && !detached && !killLater;
 				if (!detached && !killLater) {
 					// Reap only records that were still alive when the previous broker
 					// exited; already-terminal records keep their real exit time so
 					// `list` ranks exited history by true recency (issue #6517).
-					if (live.kind === "pinned") {
-						await live.process.terminate({ group: true, gracefulMs: 500, timeoutMs: 2_000 });
-					}
 					reapRecoveredSnapshot(snapshot, Date.now());
 				} else if (detached && snapshot.state === "restarting") {
 					snapshot.state = spec.ready ? "starting" : "running";
@@ -2128,6 +2752,7 @@ class DaemonBroker {
 					consecutiveFailures: 0,
 					persistQueue: Promise.resolve(),
 					leases: new Set(),
+					retirement,
 					// Legacy files are rewritten once into the split layout.
 					persistedSpec: legacyLayout ? undefined : JSON.stringify(storedSpec),
 					persistedMeta: legacyLayout ? undefined : JSON.stringify(decoded),

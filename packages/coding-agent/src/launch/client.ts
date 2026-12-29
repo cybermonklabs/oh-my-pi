@@ -6,14 +6,20 @@ import { getGlobalDaemonRuntimeDir, isEexist, isEnoent, logger, postmortem, toEr
 import { brokerEnvFromParent, resolveWorkerSpawnCmd } from "../subprocess/worker-client";
 import { canonicalProjectDir, daemonBrokerEndpoint, daemonRuntimeDir } from "./paths";
 import {
+	DAEMON_BROKER_REPLY_WINDOW_MS,
 	DAEMON_BROKER_WORKER_ARG,
 	DAEMON_IDLE_GRACE_ENV,
 	DAEMON_PROJECT_DIR_ENV,
+	DAEMON_REPLACE_STOP_GRACE_MS,
+	DAEMON_REPLY_DEADLINE_MS,
 	DAEMON_RUNTIME_DIR_ENV,
+	DAEMON_STATUS_POLL_MS,
 	type DaemonCompletionNotification,
 	type DaemonOperation,
+	type DaemonOperationPhase,
 	type DaemonRpcResult,
 	type DaemonWireMessage,
+	daemonBrokerReplyWindowMs,
 	parseDaemonRpcResult,
 	parseDaemonWireMessage,
 } from "./protocol";
@@ -33,6 +39,7 @@ const COMPLETION_RETRY_MS = 2_000;
 const BROKER_SPAWN_OPTIONS = { detached: true, windowsHide: true } as const;
 
 interface PendingRequest {
+	/** The operation whose result shape the answer has: a `status` read is shaped like the operation it reads. */
 	operation: DaemonOperation;
 	resolve: (result: DaemonRpcResult) => void;
 	reject: (error: Error) => void;
@@ -70,6 +77,37 @@ export interface DaemonBrokerClient {
 /** A request reached the broker and the broker rejected the operation. */
 export class DaemonBrokerRejectedError extends Error {}
 
+/**
+ * The caller's observation deadline passed while the broker's operation was still running. Nothing was cancelled:
+ * the operation stays the broker's, it keeps the service name it holds, and `operationId` reads it again. `phase` is
+ * the last phase the broker confirmed.
+ */
+export class DaemonOperationPendingError extends Error {
+	readonly operationId: string;
+	readonly phase: DaemonOperationPhase;
+
+	constructor(op: DaemonOperation["op"], operationId: string, phase: DaemonOperationPhase, name?: string) {
+		super(`Daemon ${op}${name === undefined ? "" : ` of ${name}`} is still ${phase} (operation ${operationId})`);
+		this.operationId = operationId;
+		this.phase = phase;
+	}
+}
+
+/**
+ * No answer arrived within {@link DAEMON_REPLY_DEADLINE_MS}, or before the caller's own deadline when that came first
+ * and the broker had confirmed nothing yet. Silence tells a stuck broker from a slow one in neither
+ * direction, so what became of the request is unknown: it may be done, it may be running, and the request id names
+ * it to the broker and in its log.
+ */
+export class DaemonBrokerUnresponsiveError extends Error {
+	readonly requestId: string;
+
+	constructor(requestId: string) {
+		super(`Daemon broker unresponsive; outcome unknown (request ${requestId})`);
+		this.requestId = requestId;
+	}
+}
+
 async function readOrCreateToken(runtimeDir: string): Promise<string> {
 	await fs.mkdir(runtimeDir, { recursive: true, mode: 0o700 });
 	const tokenPath = path.join(runtimeDir, TOKEN_FILE);
@@ -102,18 +140,55 @@ async function readOrCreateToken(runtimeDir: string): Promise<string> {
 	throw new Error(`Timed out initializing daemon broker token in ${runtimeDir}`);
 }
 
-function requestTimeoutMs(operation: DaemonOperation): number {
+/** What a caller watches past the work it asked for: the broker's own bookkeeping, and the record's write. */
+const OBSERVE_SLACK_MS = 5_000;
+
+/** What a caller watches an operation that states no time of its own (`list`, `describe`, `send`, `ping`). */
+const OBSERVE_DEFAULT_MS = 30_000;
+
+/**
+ * How long this client follows an `open` its caller gave up on, to return the lease that open may take. It outlasts
+ * the caller's own estimate: the operation it reads is the one that was too slow for that estimate.
+ */
+const ABANDONED_OPEN_FOLLOW_MS = 5 * 60_000;
+
+/**
+ * How long the caller of `operation` watches it before it takes the last phase the broker confirmed as its answer.
+ * This is a work estimate, and running out of it ends no work: the operation stays the broker's, keeps the service
+ * name it holds, and a later `status` or `describe` reads it. The deadline on an *answer* is
+ * {@link DAEMON_REPLY_DEADLINE_MS}, which estimates no work, so no number here can make the broker look unreachable.
+ */
+export function observationBudgetMs(operation: DaemonOperation): number {
 	switch (operation.op) {
 		case "start":
-			return (operation.spec.ready?.timeoutMs ?? CONNECT_TIMEOUT_MS) + 5_000;
+			// A replace retires the running generation first, and the readiness window counts from the new launch.
+			return (
+				(operation.replace ? DAEMON_REPLACE_STOP_GRACE_MS : 0) +
+				(operation.awaitReady === false ? 0 : (operation.spec.ready?.timeoutMs ?? CONNECT_TIMEOUT_MS)) +
+				OBSERVE_SLACK_MS
+			);
 		case "open":
-			return (operation.awaitReady === false ? 0 : (operation.spec.ready?.timeoutMs ?? 0)) + 30_000;
+			// An open had the default half minute whatever readiness it asked for, and a browser open behind a busy
+			// name spends it queueing: the readiness it asks for is added to that half minute rather than taken out
+			// of it, so no open watches for less time than it did before this estimate existed.
+			return (
+				OBSERVE_DEFAULT_MS +
+				(operation.replace ? DAEMON_REPLACE_STOP_GRACE_MS : 0) +
+				(operation.awaitReady === false ? 0 : (operation.spec.ready?.timeoutMs ?? 0))
+			);
+		case "stop":
 		case "wait":
 		case "logs":
-		case "stop":
-			return operation.timeoutMs + 5_000;
+			// A negative grace or timeout asks for no wait at all (`omp ps stop --timeout=-3`), never for a wait backwards.
+			return Math.max(0, operation.timeoutMs) + OBSERVE_SLACK_MS;
+		case "restart":
+		case "mode":
+			// Both retire a generation and then do their own work; they too had the default half minute before.
+			return Math.max(OBSERVE_DEFAULT_MS, DAEMON_REPLACE_STOP_GRACE_MS + OBSERVE_SLACK_MS);
+		case "status":
+			return 0;
 		default:
-			return 30_000;
+			return OBSERVE_DEFAULT_MS;
 	}
 }
 
@@ -139,6 +214,12 @@ class SocketDaemonClient implements DaemonBrokerClient {
 	#connectedOnce = false;
 	#socket: IpcConnection | undefined;
 	#connectPromise: Promise<void> | undefined;
+	/**
+	 * Whether the broker on the current connection answers within the window a request names. It stays `undefined`
+	 * until that broker says so: a client that assumes a bounded answer from a broker that gives none reports a
+	 * working broker as unreachable the first time it asks for something slow.
+	 */
+	#boundedReplies: boolean | undefined;
 	#closed = false;
 	#completionReconnectTimer: NodeJS.Timeout | undefined;
 
@@ -150,7 +231,95 @@ class SocketDaemonClient implements DaemonBrokerClient {
 		this.#idleGraceMs = options.idleGraceMs;
 	}
 
+	/**
+	 * Asks the broker for `operation` and watches it to the caller's observation deadline
+	 * ({@link observationBudgetMs}). Each answer on the way is waited for up to {@link DAEMON_REPLY_DEADLINE_MS}, and
+	 * never past that deadline: work the broker cannot finish in its window is answered `pending`, and this reads that
+	 * one operation's phase until it ends. Silence throws {@link DaemonBrokerUnresponsiveError}; an operation still
+	 * running at the observation deadline, or one whose next answer has not come by then, throws
+	 * {@link DaemonOperationPendingError} with the last phase the broker confirmed.
+	 */
 	async request(operation: DaemonOperation, signal?: AbortSignal): Promise<DaemonRpcResult> {
+		// A closed client starts no broker: the connect below would spawn one for a request this client can never
+		// deliver. Both checks come before it, where `#call` used to make them.
+		if (this.#closed) throw new Error("Daemon broker client is closed");
+		if (signal?.aborted) throw new Error("Daemon broker request aborted");
+		// The estimate covers the work, not the connection: a cold connect (or a broker this client starts) is
+		// not part of what the caller asked the broker to do, and used to sit outside the old request timer too.
+		await this.#connect();
+		const budgetMs = observationBudgetMs(operation);
+		const observeUntil = performance.now() + budgetMs;
+		let pending: { operationId: string; phase: DaemonOperationPhase; name?: string } | undefined;
+		/**
+		 * Leaves the operation to the broker and takes back what only this client can: an `open`'s lease, and the
+		 * polling of a `wait` or a follow. Every exit from the loop below goes through here, because an operation
+		 * abandoned between two polls leaves exactly as much behind as one abandoned at the deadline.
+		 */
+		const abandon = (operationId: string): void => {
+			if (operation.op === "open") void this.#releaseAbandonedOpen(operationId, operation);
+			if (operation.op === "wait" || operation.op === "logs") this.#cancelOperation(operationId);
+		};
+		for (;;) {
+			// What is left of the caller's deadline caps the wait for this answer. A `status` the caller sends itself
+			// states no deadline of its own (its budget is nothing), so only the reply deadline bounds it.
+			const leftMs = budgetMs > 0 ? Math.max(1, observeUntil - performance.now()) : undefined;
+			let answer: DaemonRpcResult;
+			try {
+				answer = await this.#call(
+					pending === undefined ? operation : { op: "status", operationId: pending.operationId },
+					operation,
+					signal,
+					leftMs,
+				);
+			} catch (error) {
+				// The operation is admitted and its id is known, so a failure of this round trip — silence, a closed
+				// client, an abort — leaves the broker running it. It is given up by the operation's own id, never by
+				// the id of the status read that failed, which names no work the broker holds.
+				if (pending !== undefined) {
+					abandon(pending.operationId);
+					// The caller's deadline came before this read was answered: the phase the broker last confirmed is
+					// the answer at that deadline, as it is when a read at the deadline still says `pending`. Silence
+					// for the whole reply deadline, inside the caller's, is still the broker's silence.
+					if (
+						error instanceof DaemonBrokerUnresponsiveError &&
+						leftMs !== undefined &&
+						leftMs < DAEMON_REPLY_DEADLINE_MS
+					) {
+						throw new DaemonOperationPendingError(operation.op, pending.operationId, pending.phase, pending.name);
+					}
+				}
+				throw error;
+			}
+			if (answer.op !== "pending") return answer;
+			pending = { operationId: answer.operationId, phase: answer.phase, name: answer.name };
+			const left = observeUntil - performance.now();
+			if (left <= 0) {
+				abandon(answer.operationId);
+				throw new DaemonOperationPendingError(operation.op, answer.operationId, answer.phase, answer.name);
+			}
+			await Bun.sleep(Math.min(DAEMON_STATUS_POLL_MS, left));
+			if (this.#closed) {
+				abandon(answer.operationId);
+				throw new Error("Daemon broker client is closed");
+			}
+			if (signal?.aborted) {
+				abandon(answer.operationId);
+				throw new Error("Daemon broker request aborted");
+			}
+		}
+	}
+
+	/**
+	 * One round trip. `sent` is what goes to the broker, `shape` the operation whose result the answer has: a `status`
+	 * read answers with the result of the operation it reads. The only deadline here is the broker's silence, which
+	 * `leftMs` (what remains of the caller's deadline) cuts short.
+	 */
+	async #call(
+		sent: DaemonOperation,
+		shape: DaemonOperation,
+		signal?: AbortSignal,
+		leftMs?: number,
+	): Promise<DaemonRpcResult> {
 		if (this.#closed) throw new Error("Daemon broker client is closed");
 		if (signal?.aborted) throw new Error("Daemon broker request aborted");
 		await this.#connect();
@@ -161,30 +330,41 @@ class SocketDaemonClient implements DaemonBrokerClient {
 		const completionUnsubscribes = [...this.#completionUnsubscribes];
 		const completionReplays = [...this.#completionReplays];
 		const id = crypto.randomUUID();
+		// A `wait` or follow-`logs` the caller gives up on is ended by its operation id, which is the id of the request
+		// that admitted it; a later round trip of the same call carries its own id and cancels nothing.
+		const operationId = sent.op === "status" ? sent.operationId : id;
 		const { promise, resolve, reject } = Promise.withResolvers<DaemonRpcResult>();
+		// A broker that answers in a bounded window owes an answer within it, and silence for the whole reply deadline
+		// means the broker is stuck; the caller's own deadline ends the wait sooner when it comes first. A broker that
+		// does not (one older than `pending`, or one this connection has not asked yet) answers when the work is done,
+		// so silence is only silence after the whole estimate for that work, as it was before that window existed.
+		const silenceMs =
+			this.#boundedReplies === true
+				? Math.min(DAEMON_REPLY_DEADLINE_MS, leftMs ?? DAEMON_REPLY_DEADLINE_MS)
+				: Math.max(DAEMON_BROKER_REPLY_WINDOW_MS, observationBudgetMs(shape));
 		const timer = setTimeout(() => {
 			const pending = this.#pending.get(id);
 			if (!pending) return;
 			this.#pending.delete(id);
-			if (operation.op === "open") this.#abandonedOpens.set(id, operation);
+			if (shape.op === "open") this.#rememberAbandonedOpen(id, shape);
 			pending.removeAbort?.();
-			reject(new Error(`Daemon ${operation.op} request timed out`));
-		}, requestTimeoutMs(operation));
-		const pending: PendingRequest = { operation, resolve, reject, timer };
+			reject(new DaemonBrokerUnresponsiveError(id));
+		}, silenceMs);
+		const pending: PendingRequest = { operation: shape, resolve, reject, timer };
 		if (signal) {
 			const abort = (): void => {
 				if (!this.#pending.delete(id)) return;
-				if (operation.op === "open") this.#abandonedOpens.set(id, operation);
+				if (shape.op === "open") this.#rememberAbandonedOpen(id, shape);
 				clearTimeout(timer);
 				reject(new Error("Daemon broker request aborted"));
 				// Dropping the local entry alone leaves the broker polling a wait or
 				// follow until its own timeout; ask it to stop. The answer is unread.
-				if ((operation.op === "wait" || operation.op === "logs") && !socket.closed) {
+				if ((shape.op === "wait" || shape.op === "logs") && !socket.closed) {
 					socket.send(
 						JSON.stringify({
 							id: crypto.randomUUID(),
 							token: this.#token,
-							operation: { op: "cancel", requestId: id } satisfies DaemonOperation,
+							operation: { op: "cancel", requestId: operationId } satisfies DaemonOperation,
 						}),
 					);
 				}
@@ -204,7 +384,8 @@ class SocketDaemonClient implements DaemonBrokerClient {
 				completionUnsubscribes,
 				completionReplays,
 				completionSubscriptionId: this.#completionSubscriptionId,
-				operation,
+				replyByMs: daemonBrokerReplyWindowMs(leftMs ?? DAEMON_REPLY_DEADLINE_MS),
+				operation: sent,
 			}),
 		);
 		const result = await promise;
@@ -215,6 +396,60 @@ class SocketDaemonClient implements DaemonBrokerClient {
 			if (this.#completionSinks.has(owner)) this.#completionReplays.delete(owner);
 		}
 		return result;
+	}
+
+	/**
+	 * Keeps a browser `open` this client stopped waiting for, so a late answer still gives its lease back. An
+	 * answer that never comes would hold the entry for the life of the connection, so it is dropped after the same
+	 * window {@link #releaseAbandonedOpen} follows, and the lease is left to the broker's own release on disconnect.
+	 */
+	#rememberAbandonedOpen(id: string, open: DaemonOperation): void {
+		this.#abandonedOpens.set(id, open);
+		const timer = setTimeout(() => {
+			if (!this.#abandonedOpens.delete(id)) return;
+			logger.warn("No answer came for an abandoned daemon open; a lease it took stays until disconnect", {
+				request: id,
+			});
+		}, ABANDONED_OPEN_FOLLOW_MS);
+		timer.unref?.();
+	}
+
+	/**
+	 * Reads an `open` this client stopped watching until it ends, and returns the lease it took. Its caller is gone,
+	 * so an unreturned lease would hold the service until the connection drops. A single failed read says nothing
+	 * about the operation: the broker may be busy with the very work that holds the lease, so a read that fails is
+	 * tried again, and only a closed client or the outer ceiling ends the follow.
+	 */
+	async #releaseAbandonedOpen(operationId: string, open: DaemonOperation): Promise<void> {
+		const until = performance.now() + ABANDONED_OPEN_FOLLOW_MS;
+		while (!this.#closed && performance.now() < until) {
+			await Bun.sleep(DAEMON_STATUS_POLL_MS);
+			const answer = await this.#call({ op: "status", operationId }, open).catch(() => undefined);
+			if (answer === undefined || answer.op === "pending") continue;
+			if (answer.op === "open" && answer.lease !== undefined) {
+				await this.request({ op: "release", lease: answer.lease }).catch(() => undefined);
+			}
+			return;
+		}
+		logger.warn("Daemon open was abandoned and never read to its end; a lease it took stays until disconnect", {
+			operationId,
+		});
+	}
+
+	/**
+	 * Tells the broker that nobody reads `operationId` any more. A `wait` or a follow otherwise polls the record to
+	 * its own timeout. The answer is unread: this is the last thing said about that operation.
+	 */
+	#cancelOperation(operationId: string): void {
+		const socket = this.#socket;
+		if (!socket || socket.closed) return;
+		socket.send(
+			JSON.stringify({
+				id: crypto.randomUUID(),
+				token: this.#token,
+				operation: { op: "cancel", requestId: operationId } satisfies DaemonOperation,
+			}),
+		);
 	}
 
 	close(): void {
@@ -375,6 +610,9 @@ class SocketDaemonClient implements DaemonBrokerClient {
 
 	#bindSocket(socket: IpcConnection): void {
 		this.#socket = socket;
+		// A new connection may be to another broker, and an older one than the last: what the last one answered says
+		// nothing about this one.
+		this.#boundedReplies = undefined;
 		socket.start(
 			line => this.#onLine(line),
 			() => {
@@ -385,6 +623,9 @@ class SocketDaemonClient implements DaemonBrokerClient {
 				this.#scheduleReconnect();
 			},
 		);
+		// Asked once the reader above is attached, and never awaited: requests made before the answer arrives use
+		// the unbounded deadline, which is what a broker that never answers it would be owed anyway.
+		void this.#askReplyWindow(socket);
 		const reconnected = this.#connectedOnce;
 		this.#connectedOnce = true;
 		if (reconnected) {
@@ -396,6 +637,16 @@ class SocketDaemonClient implements DaemonBrokerClient {
 				}
 			}
 		}
+	}
+
+	/**
+	 * Asks a freshly bound socket whether its broker bounds its replies. The `ping` carries the same bookkeeping as
+	 * any other request, so an old broker answers it as it always did: no advert means no bounded replies.
+	 */
+	async #askReplyWindow(socket: IpcConnection): Promise<void> {
+		const answer = await this.#call({ op: "ping" }, { op: "ping" }).catch(() => undefined);
+		if (this.#socket !== socket) return;
+		this.#boundedReplies = answer?.op === "ping" && answer.boundedReplies === true;
 	}
 
 	#onLine(line: string): void {
@@ -433,17 +684,24 @@ class SocketDaemonClient implements DaemonBrokerClient {
 			const abandoned = this.#abandonedOpens.get(response.id);
 			if (!abandoned) return;
 			this.#abandonedOpens.delete(response.id);
-			if (response.ok) {
-				try {
-					const result = parseDaemonRpcResult(abandoned, response.result);
-					if (result.op === "open" && result.lease !== undefined) {
-						void this.request({ op: "release", lease: result.lease }).catch(error =>
-							logger.debug("Failed to release an abandoned browser lease", { error: toError(error).message }),
-						);
-					}
-				} catch (error) {
-					logger.warn("Invalid abandoned browser open response", { error: toError(error).message });
-				}
+			if (!response.ok) return;
+			let result: DaemonRpcResult;
+			try {
+				result = parseDaemonRpcResult(abandoned, response.result);
+			} catch (error) {
+				logger.warn("Invalid abandoned browser open response", { error: toError(error).message });
+				return;
+			}
+			if (result.op === "pending") {
+				// The late answer says the open is still running, so this says nothing about its lease yet: the
+				// operation is read to its end, where a lease it took is returned.
+				void this.#releaseAbandonedOpen(result.operationId, abandoned);
+				return;
+			}
+			if (result.op === "open" && result.lease !== undefined) {
+				void this.request({ op: "release", lease: result.lease }).catch(error =>
+					logger.debug("Failed to release an abandoned browser lease", { error: toError(error).message }),
+				);
 			}
 			return;
 		}

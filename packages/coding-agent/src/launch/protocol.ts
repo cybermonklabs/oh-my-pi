@@ -27,6 +27,91 @@ export const DAEMON_IDLE_GRACE_ENV = "OMP_DAEMON_IDLE_GRACE_MS";
 /** Time for a disconnected browser consumer to reconnect and retake its leases. */
 export const DAEMON_RESUME_LEASE_GRACE_MS = 15_000;
 
+/** The grace between the TERM and the KILL when a start replaces a running service. */
+export const DAEMON_REPLACE_STOP_GRACE_MS = 2_000;
+
+/**
+ * How long the broker holds an answer for work that may end: an operation that ends inside it is answered with its
+ * result, and one still running is answered `pending` with its phase, which the client then reads with `status`. It
+ * is short so that a caller hears a phase early; it is not the client's deadline ({@link DAEMON_REPLY_DEADLINE_MS}).
+ */
+export const DAEMON_BROKER_REPLY_WINDOW_MS = 1_000;
+
+/**
+ * The one deadline on an answer from the broker: how long a client waits in silence for one answer before it reports
+ * the broker unresponsive, capped by what is left of the caller's own deadline. It estimates no work, so no stop,
+ * launch, or readiness window is ever added to it. It is set by how late an answer the broker has already sent can
+ * arrive, not by how fast a broker answers: an idle broker answers in milliseconds, but while processes were being
+ * started and killed on a loaded machine (load average 830 to 980 on 288 CPUs) about one answer in two hundred
+ * arrived 0.5 s to 8.2 s late, with neither event loop blocked.
+ */
+export const DAEMON_REPLY_DEADLINE_MS = 30_000;
+
+/**
+ * The window a request gives the broker when `leftMs` is what remains of the caller's deadline: the broker's own
+ * window, or half of what remains when that is shorter, so a `pending` answer can still reach the caller in time.
+ */
+export function daemonBrokerReplyWindowMs(leftMs: number): number {
+	return Math.max(1, Math.min(DAEMON_BROKER_REPLY_WINDOW_MS, Math.floor(leftMs / 2)));
+}
+
+/** How often a client reads the phase of an operation the broker answered `pending`. */
+export const DAEMON_STATUS_POLL_MS = 50;
+
+/** How long the broker keeps an operation readable by `status` after it ends. */
+export const DAEMON_OPERATION_RETENTION_MS = 60_000;
+
+/**
+ * How many ended operations the broker keeps beside the running ones, oldest dropped first. The retention window
+ * above is the rule; this is the ceiling that holds under a flood, and it is far above the traffic a busy client
+ * makes in that window, so a result a caller was told to read back is still there when it reads.
+ */
+export const DAEMON_OPERATION_HISTORY = 4_096;
+
+const DAEMON_OPERATION_PHASES = [
+	/** Another operation holds this service name; this one has done nothing yet. */
+	"queued",
+	/** Reading what the service's process and record are now. */
+	"refreshing",
+	/** The TERM or the KILL was sent; the generation has not been confirmed gone. */
+	"stopping",
+	/** The process could not be pinned when the kill was asked; a later pin makes it. */
+	"kill pending",
+	/** The kill reported the tree not ended, and the process is still there. */
+	"exit unconfirmed",
+	/** Writing the retired generation's log, metadata, and completion. */
+	"publishing",
+	/** Opening the log and starting the process. */
+	"launching",
+	/** The process runs; its readiness conditions are unmet so far. */
+	"awaiting ready",
+	/** Waiting for the record's write to reach the disk. */
+	"persisting",
+	/** Work with no phase of its own. */
+	"working",
+] as const;
+
+/** Where a broker-owned operation has got to, as a `pending` answer and `status` report it. */
+export type DaemonOperationPhase = (typeof DAEMON_OPERATION_PHASES)[number];
+
+const DAEMON_OPERATION_NAMES = [
+	"ping",
+	"start",
+	"open",
+	"release",
+	"list",
+	"logs",
+	"wait",
+	"send",
+	"stop",
+	"restart",
+	"mode",
+	"describe",
+	"cancel",
+	"status",
+	"shutdown",
+] as const;
+
 /** Creation-only idle policy for connection-leased daemons. Other daemons keep their existing lifetime. */
 export interface DaemonLeasePolicy {
 	hold: "leases";
@@ -87,7 +172,20 @@ export type DaemonOperation =
 			renderTerminalRows?: boolean;
 			timeoutMs: number;
 	  }
-	| { op: "wait"; name: string; for: "ready" | "exit"; pattern?: string; timeoutMs: number }
+	| {
+			op: "wait";
+			name: string;
+			for: "ready" | "exit";
+			pattern?: string;
+			timeoutMs: number;
+			/** Observe this launch (`DaemonOpenResult.generation`) alone, so a `start` and the `wait` after it share one. */
+			generation?: number;
+			/**
+			 * The generation's own identity (`DaemonSnapshot.id`). A replacing `start` makes a fresh record whose
+			 * generation counts from zero again, so a generation number alone can name a different daemon.
+			 */
+			id?: string;
+	  }
 	| { op: "send"; name: string; data?: string; signal?: DaemonSignal }
 	| {
 			op: "stop";
@@ -101,16 +199,28 @@ export type DaemonOperation =
 	| { op: "restart"; name: string }
 	| { op: "mode"; name: string; mode: "persist" | "session" | "detached" }
 	| { op: "describe"; name: string }
-	/** Abort this connection's in-flight `wait`/follow-`logs` request `requestId`. Legacy brokers reject it. */
+	/** Abort this connection's in-flight `wait`/follow-`logs` operation `requestId`. Legacy brokers reject it. */
 	| { op: "cancel"; requestId: string }
+	/** Read a broker-owned operation that answered `pending`: its own result once it ends, else its phase again. */
+	| { op: "status"; operationId: string }
 	| { op: "shutdown" };
 
 /** Typed broker result decoded before it reaches tool code. */
 export type DaemonRpcResult =
-	| { op: "ping"; projectDir: string }
+	| {
+			op: "ping";
+			projectDir: string;
+			/**
+			 * This broker answers within the window a request names, with a `pending` answer where the work is not
+			 * done. A broker that predates bounded replies omits it, and its clients wait for the work as before.
+			 */
+			boundedReplies?: boolean;
+	  }
 	| {
 			op: "start";
 			daemon: DaemonSnapshot;
+			/** The launch this result reports, so a `wait` that follows observes it and not a later one. */
+			generation?: number;
 			readyTimedOut: boolean;
 			/**
 			 * How long before this answer the broker launched the process, on its monotonic clock. A client that waits
@@ -141,6 +251,20 @@ export type DaemonRpcResult =
 	| { op: "mode"; daemon: DaemonSnapshot }
 	| { op: "describe"; daemon: DaemonSnapshot; spec: DaemonSpec; generation?: number }
 	| { op: "cancel"; cancelled: boolean }
+	/**
+	 * The work was admitted as a broker-owned operation and has not finished. Nothing was repeated and nothing was
+	 * abandoned: `status` with `operationId` reads this same operation, and a service name it holds stays reserved
+	 * until it ends.
+	 */
+	| {
+			op: "pending";
+			operationId: string;
+			/** The operation that was asked for. */
+			requested: DaemonOperation["op"];
+			/** The service it holds, where it holds one. */
+			name?: string;
+			phase: DaemonOperationPhase;
+	  }
 	| { op: "shutdown" };
 
 /** Authenticated request envelope used by socket clients. */
@@ -156,6 +280,12 @@ export interface DaemonWireRequest {
 	completionUnsubscribes?: string[];
 	completionReplays?: string[];
 	completionSubscriptionId?: string;
+	/**
+	 * The window the broker has to answer this request ({@link daemonBrokerReplyWindowMs}): work still running then is
+	 * answered `pending`. Absent on clients that cannot read a `pending` answer: the broker then holds the answer until
+	 * the work ends.
+	 */
+	replyByMs?: number;
 	operation: DaemonOperation;
 }
 
@@ -336,6 +466,7 @@ export function parseDaemonWireRequest(value: unknown): DaemonWireRequest {
 			source.completionSubscriptionId === undefined
 				? undefined
 				: stringValue(source.completionSubscriptionId, "request.completionSubscriptionId"),
+		replyByMs: optionalNumber(source.replyByMs, "request.replyByMs"),
 		operation: parseDaemonOperation(source.operation),
 	};
 }
@@ -430,6 +561,8 @@ function parseDaemonOperation(value: unknown): DaemonOperation {
 				for: target,
 				pattern: optionalString(source.pattern, "operation.pattern"),
 				timeoutMs: numberValue(source.timeoutMs, "operation.timeoutMs"),
+				generation: optionalNumber(source.generation, "operation.generation"),
+				id: optionalString(source.id, "operation.id"),
 			};
 		}
 		case "send":
@@ -453,6 +586,8 @@ function parseDaemonOperation(value: unknown): DaemonOperation {
 			return { op, name: stringValue(source.name, "operation.name") };
 		case "cancel":
 			return { op, requestId: stringValue(source.requestId, "operation.requestId") };
+		case "status":
+			return { op, operationId: stringValue(source.operationId, "operation.operationId") };
 		case "mode": {
 			const mode = stringValue(source.mode, "operation.mode");
 			if (mode !== "persist" && mode !== "session" && mode !== "detached")
@@ -464,16 +599,52 @@ function parseDaemonOperation(value: unknown): DaemonOperation {
 	}
 }
 
-/** Decode a broker result using its pending operation as the discriminator. */
+function daemonOperationPhase(value: unknown): DaemonOperationPhase {
+	const phase = stringValue(value, "result.phase");
+	for (const known of DAEMON_OPERATION_PHASES) if (known === phase) return known;
+	throw new Error(`Unknown daemon operation phase: ${phase}`);
+}
+
+function daemonOperationName(value: unknown, field = "result.requested"): DaemonOperation["op"] {
+	const name = stringValue(value, field);
+	for (const known of DAEMON_OPERATION_NAMES) if (known === name) return known;
+	throw new Error(`Unknown daemon operation: ${name}`);
+}
+
+/**
+ * Decode a broker result using the operation it answers as the discriminator. A `pending` answer is decoded whatever
+ * was asked for, and a `status` read is decoded as the operation it reads, which its caller holds.
+ */
 export function parseDaemonRpcResult(operation: DaemonOperation, value: unknown): DaemonRpcResult {
 	const source = record(value, `${operation.op} result`);
-	switch (operation.op) {
+	if (source.op === "pending") {
+		return {
+			op: "pending",
+			operationId: stringValue(source.operationId, "result.operationId"),
+			requested: daemonOperationName(source.requested),
+			name: optionalString(source.name, "result.name"),
+			phase: daemonOperationPhase(source.phase),
+		};
+	}
+	// A `status` read answers with the result of the operation it reads, and that result names its own operation:
+	// the caller of a read it did not make itself (a tool, a test, a later owner) need not hold what was asked for.
+	const kind = operation.op === "status" ? daemonOperationName(source.op, "result.op") : operation.op;
+	switch (kind) {
 		case "ping":
-			return { op: "ping", projectDir: stringValue(source.projectDir, "result.projectDir") };
+			return {
+				op: "ping",
+				projectDir: stringValue(source.projectDir, "result.projectDir"),
+				// Absent from a broker that predates bounded replies, which is what its absence means to the client.
+				boundedReplies:
+					source.boundedReplies === undefined
+						? undefined
+						: booleanValue(source.boundedReplies, "result.boundedReplies"),
+			};
 		case "start":
 			return {
 				op: "start",
 				daemon: parseDaemonSnapshot(source.daemon),
+				generation: optionalNumber(source.generation, "result.generation"),
 				readyTimedOut: booleanValue(source.readyTimedOut, "result.readyTimedOut"),
 				launchedMsAgo: optionalNumber(source.launchedMsAgo, "result.launchedMsAgo"),
 			};
@@ -531,6 +702,8 @@ export function parseDaemonRpcResult(operation: DaemonOperation, value: unknown)
 			};
 		case "cancel":
 			return { op: "cancel", cancelled: booleanValue(source.cancelled, "result.cancelled") };
+		case "status":
+			throw new Error("A status answer names the operation it reads, and that answer is another status read");
 		case "shutdown":
 			return { op: "shutdown" };
 	}

@@ -142,6 +142,21 @@ async function withRecoveredDetachedDaemon(
 	}
 }
 
+/**
+ * Waits for `state`, so that a watched (unawaited) request's own admission is never read as the invariant below: the
+ * broker owns the operation, and a loaded machine can answer a `list` before the stop it was asked for takes effect.
+ * A state that never arrives fails here rather than at the first refresh.
+ */
+async function untilState({ client }: Broker, state: DaemonSnapshot["state"], timeoutMs = 5_000): Promise<void> {
+	const until = performance.now() + timeoutMs;
+	for (;;) {
+		const daemon = await snapshotOf(client);
+		if (daemon.state === state) return;
+		if (performance.now() >= until) throw new Error(`the daemon stayed ${daemon.state}, never ${state}`);
+		await Bun.sleep(10);
+	}
+}
+
 /** Five refreshes (each `list`) that leave the daemon `pid` running, with as many failed pins. */
 async function expectRunningUnpinned(
 	{ client, pinnable }: Broker,
@@ -179,13 +194,18 @@ describe("daemon broker with a detached daemon it cannot pin", () => {
 
 	it("stops a detached daemon it cannot pin through a later pin, never by its pid", async () => {
 		await withRecoveredDetachedDaemon("refresh", async (broker, pid) => {
-			const stopped = await broker.client.request({ op: "stop", name: NAME, timeoutMs: 200 });
-			if (stopped.op !== "stop") throw new Error(`unexpected result: ${stopped.op}`);
+			// The stop holds the name until the daemon is confirmed gone, so it is watched rather than awaited here.
+			const stopping = broker.client.request({ op: "stop", name: NAME, timeoutMs: 200 });
 			// The stop could not pin the daemon: nothing was signalled, and it stays stopping.
+			await untilState(broker, "stopping");
 			await expectRunningUnpinned(broker, pid, "stopping");
 			broker.pinnable.now = true;
 			const settled = await waitForExit(broker.client);
 			expect({ state: settled.state, pid: settled.pid }).toEqual({ state: "exited", pid: undefined });
+			// Only now does the stop answer, with the ended record.
+			const stopped = await stopping;
+			if (stopped.op !== "stop") throw new Error(`unexpected result: ${stopped.op}`);
+			expect(["exited", "failed"]).toContain(stopped.daemon.state);
 			// Killed: it no longer runs (a zombie not yet reaped counts as ended).
 			await untilNotRunning(pid);
 		});
@@ -197,13 +217,16 @@ describe("daemon broker with a detached daemon it cannot pin", () => {
 			// to compare, so the stop kills nothing and the record stays.
 			broker.pinnable.now = true;
 			broker.pinnable.markless = true;
-			const stopped = await broker.client.request({ op: "stop", name: NAME, timeoutMs: 200 });
-			if (stopped.op !== "stop") throw new Error(`unexpected result: ${stopped.op}`);
+			const stopping = broker.client.request({ op: "stop", name: NAME, timeoutMs: 200 });
+			await untilState(broker, "stopping");
 			await expectRunningUnpinned(broker, pid, "stopping");
 			// Once the mark reads again, a refresh pins the daemon and kills it.
 			broker.pinnable.markless = false;
 			const settled = await waitForExit(broker.client);
 			expect({ state: settled.state, pid: settled.pid }).toEqual({ state: "exited", pid: undefined });
+			const stopped = await stopping;
+			if (stopped.op !== "stop") throw new Error(`unexpected result: ${stopped.op}`);
+			expect(["exited", "failed"]).toContain(stopped.daemon.state);
 			await untilNotRunning(pid);
 		});
 	}, 20_000);

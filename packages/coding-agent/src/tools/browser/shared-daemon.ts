@@ -11,7 +11,12 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { acquireFileLock, type FileLockHandle, logger, withTimeout } from "@oh-my-pi/pi-utils";
-import { type DaemonBrokerClient, daemonClientForProject, DaemonBrokerRejectedError } from "../../launch/client";
+import {
+	type DaemonBrokerClient,
+	daemonClientForProject,
+	DaemonBrokerRejectedError,
+	DaemonOperationPendingError,
+} from "../../launch/client";
 import { describeDaemon } from "../../launch/ensure";
 import { daemonRuntimeDir } from "../../launch/paths";
 import type { DaemonSnapshot } from "@oh-my-pi/pi-tui/tools/daemon";
@@ -190,7 +195,17 @@ export async function restartSharedBrowser(
 	const claim = await claimProfile(userDataDir, signal);
 	if (!claim) throw new Error(`${name} is being started by another omp process; try again shortly`);
 	try {
-		const stopped = await client.request({ op: "stop", name, timeoutMs: RESTART_STOP_TIMEOUT_MS }, signal);
+		const stopped = await client
+			.request({ op: "stop", name, timeoutMs: RESTART_STOP_TIMEOUT_MS }, signal)
+			.catch((error: unknown) => {
+				// The broker is still retiring the old browser: it was not restarted, and its name is still held.
+				if (error instanceof DaemonOperationPendingError) {
+					throw new Error(
+						`${name} is still ${error.phase} after the stop; it was not restarted (operation ${error.operationId})`,
+					);
+				}
+				throw error;
+			});
 		if (stopped.op !== "stop") throw new Error(`Unexpected broker response ${stopped.op}`);
 		if (stopped.daemon.state !== "exited" && stopped.daemon.state !== "failed") {
 			throw new Error(`${name} is still ${stopped.daemon.state} after the stop; it was not restarted`);

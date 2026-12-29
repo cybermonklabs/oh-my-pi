@@ -11,7 +11,11 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { Process } from "@oh-my-pi/pi-natives";
 import { logger, TempDir } from "@oh-my-pi/pi-utils";
-import { createDaemonBrokerClient, type DaemonBrokerClient } from "../../src/launch/client";
+import {
+	createDaemonBrokerClient,
+	type DaemonBrokerClient,
+	DaemonOperationPendingError,
+} from "../../src/launch/client";
 import { expectNoBrokerLeft, expectOwnBroker, startBroker } from "./helpers";
 
 const NAME = "persist-backoff";
@@ -138,10 +142,17 @@ it("backs off a write that keeps failing, warns once, and writes once the disk t
 		try {
 			expect(await stateOf(client)).toBe("running");
 			await fs.chmod(dir, 0o555);
-			// The stop's write fails: warned once, whatever its wait loop tried since.
-			const stopped = await client.request({ op: "stop", name: NAME, timeoutMs: 300 });
-			if (stopped.op !== "stop") throw new Error(`unexpected result: ${stopped.op}`);
-			expect(stopped.daemon.state).toBe("stopping");
+			// The stop's write fails: warned once, whatever its wait loop tried since. Nothing can pin this record,
+			// so nothing confirms its process gone and the stop keeps the name rather than answering; what this row
+			// needs of it is the state change, which a request reads.
+			const stopping = client.request({ op: "stop", name: NAME, timeoutMs: 300 }).then(
+				result => `answered ${result.op}`,
+				(error: unknown) =>
+					error instanceof DaemonOperationPendingError
+						? `pending ${error.phase}`
+						: `failed ${error instanceof Error ? error.message : String(error)}`,
+			);
+			await untilOwnBroker(runtimeDir, async () => (await stateOf(client)) === "stopping");
 			await failureHandled(warned, runtimeDir);
 			expect(warned).toEqual({ failed: 1, again: 0 });
 
@@ -169,6 +180,10 @@ it("backs off a write that keeps failing, warns once, and writes once the disk t
 			await untilOwnBroker(runtimeDir, async () => (await diskState(metaPath)) === "stopping");
 			await untilOwnBroker(runtimeDir, () => warned.again > 0);
 			expect(warned).toEqual({ failed: 1, again: 1 });
+			// The stop itself never answered: its process is still there and unpinnable.
+			// The stop gave the caller the phase it had reached, named as that, rather than any failure or silence:
+			// its process is still there and unpinnable, so the name is still held.
+			expect(["pending kill pending", "pending exit unconfirmed", "pending stopping"]).toContain(await stopping);
 		} finally {
 			writeSpy.mockRestore();
 			restoreWarnings();
@@ -200,10 +215,17 @@ it("times the backoff on the monotonic clock: a backward step of the wall clock 
 		try {
 			expect(await stateOf(client)).toBe("running");
 			await fs.chmod(dir, 0o555);
-			const stopped = await client.request({ op: "stop", name: NAME, timeoutMs: 300 });
-			if (stopped.op !== "stop") throw new Error(`unexpected result: ${stopped.op}`);
+			// Unpinnable, so the stop keeps the name and answers nothing; this row needs the state change alone.
+			const stopping = client.request({ op: "stop", name: NAME, timeoutMs: 300 }).then(
+				result => `answered ${result.op}`,
+				(error: unknown) =>
+					error instanceof DaemonOperationPendingError
+						? `pending ${error.phase}`
+						: `failed ${error instanceof Error ? error.message : String(error)}`,
+			);
+			await untilOwnBroker(runtimeDir, async () => (await stateOf(client)) === "stopping");
 			await failureHandled(warned, runtimeDir);
-			expect({ memory: stopped.daemon.state, disk: await diskState(metaPath) }).toEqual({
+			expect({ memory: await stateOf(client), disk: await diskState(metaPath) }).toEqual({
 				memory: "stopping",
 				disk: "running",
 			});
@@ -219,6 +241,9 @@ it("times the backoff on the monotonic clock: a backward step of the wall clock 
 				await Bun.sleep(20);
 			}
 			expect(await diskState(metaPath)).toBe("stopping");
+			// The stop gave the caller the phase it had reached, named as that, rather than any failure or silence:
+			// its process is still there and unpinnable, so the name is still held.
+			expect(["pending kill pending", "pending exit unconfirmed", "pending stopping"]).toContain(await stopping);
 		} finally {
 			clockSpy?.mockRestore();
 			restoreWarnings();
