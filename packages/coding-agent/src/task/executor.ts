@@ -692,6 +692,13 @@ export interface ExecutorOptions {
 	 */
 	onRelease?: () => Promise<void>;
 	/**
+	 * Called when the agent lifecycle takes {@link ExecutorOptions.onRelease} over with the agent it adopted (by
+	 * the lifecycle, in the step that installs the hook: `AdoptOptions.onAdopted`), or when the run has
+	 * already called it. Until then the hook is still the run's own to call: a launch the registry refused never
+	 * reaches the lifecycle, so its run's end must release what the hook would have released.
+	 */
+	onReleaseAdopted?: () => void;
+	/**
 	 * Takes over releasing the run's IRC wake hold (see `AgentSession.holdIrcWakes`),
 	 * for a caller that must finish with the agent's workspace before a held
 	 * message wakes a turn in it. Without it the hold ends once the result is published.
@@ -3890,6 +3897,8 @@ export async function finalizeSubagentLifecycle(args: {
 	cleanupDeadlineAt?: number;
 	onCleanupDeferred?: (completion: Promise<void>) => void;
 	onRelease?: () => Promise<void>;
+	/** Says that {@link args.onRelease} is the lifecycle's to call from here on, or has already run. */
+	onReleaseAdopted?: () => void;
 }): Promise<void> {
 	const registry = AgentRegistry.global();
 	const ref = registry.get(args.id);
@@ -3921,6 +3930,17 @@ export async function finalizeSubagentLifecycle(args: {
 		}
 	};
 	const releaseOwnedResources = async (): Promise<void> => {
+		// Say the hook is spent before it runs, so the run's end does not run it again. Saying so can fail (a call
+		// into a thread that is gone) without keeping the hook from running.
+		const ackFailed = (error: unknown): void => {
+			logger.warn("Subagent release acknowledgement failed", { id: args.id, error: String(error) });
+		};
+		try {
+			const acknowledged: unknown = args.onReleaseAdopted?.();
+			if (acknowledged instanceof Promise) acknowledged.catch(ackFailed);
+		} catch (error) {
+			ackFailed(error);
+		}
 		try {
 			await args.onRelease?.();
 		} catch (error) {
@@ -3991,12 +4011,16 @@ export async function finalizeSubagentLifecycle(args: {
 		await releaseOwnedResources();
 		return;
 	}
+	// The lifecycle says it holds the hook in the step that installs it, never on a refusal (an unknown or
+	// replaced id): the run's end then leaves the hook to it. From a worker, that step runs on main, so losing the
+	// worker after the adoption cannot leave the hook held with the run still owning it.
 	AgentLifecycleManager.global().adopt(
 		args.id,
 		{
 			idleTtlMs: args.agentIdleTtlMs,
 			revive: args.reviveSession ?? undefined,
 			onRelease: args.onRelease,
+			onAdopted: args.onReleaseAdopted,
 		},
 		ref,
 	);
@@ -5499,6 +5523,7 @@ async function runSubprocessOnThisThread(options: SubagentRunOptions): Promise<S
 					reviveSession,
 					cleanupDeadlineAt,
 					onRelease: options.onRelease,
+					onReleaseAdopted: options.onReleaseAdopted,
 					onCleanupDeferred: completion => {
 						deferredSessionShutdown = completion;
 						deferCleanup(completion);

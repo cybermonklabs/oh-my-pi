@@ -463,6 +463,50 @@ describe("AgentLifecycleManager", () => {
 		expect(releaseResource).toHaveBeenCalledTimes(1);
 	});
 
+	it("says it holds an adoption's release hook only as it takes the adoption of the exact ref", () => {
+		// A run leaves its hook to the lifecycle only on this word. It must come in the step that installs the hook
+		// (a worker that sent the adoption and the word apart could die between them) and never with a refusal.
+		const ref = registerIdleSub("Taken-Sub", null);
+		const taken: boolean[] = [];
+		lifecycle.adopt("Taken-Sub", { idleTtlMs: 0, onAdopted: () => taken.push(lifecycle.has("Taken-Sub", ref)) }, ref);
+		expect(taken).toEqual([true]);
+
+		const refused = vi.fn();
+		lifecycle.adopt("Unknown-Sub", { idleTtlMs: 0, onAdopted: refused });
+		const stale = registerIdleSub("Replaced-Sub", null);
+		expect(registry.unregister("Replaced-Sub", stale)).toBe(true);
+		registerIdleSub("Replaced-Sub", null);
+		lifecycle.adopt("Replaced-Sub", { idleTtlMs: 0, onAdopted: refused }, stale);
+		lifecycle.adopt(MAIN_AGENT_ID, { idleTtlMs: 0, onAdopted: refused });
+		expect(refused).not.toHaveBeenCalled();
+	});
+
+	it("arms no idle timer for an adoption its own onAdopted replaced", async () => {
+		// The word goes to the run's thread, which may change the agent before adopt returns. The replaced adoption's
+		// timer parked the agent that holds the id now, which its own adoption keeps live.
+		vi.useFakeTimers();
+		const first = makeSessionStub();
+		const replacement = makeSessionStub();
+		const ref = registerIdleSub("Replaced-In-Ack", first.session);
+		lifecycle.adopt(
+			"Replaced-In-Ack",
+			{
+				idleTtlMs: TTL,
+				onAdopted: () => {
+					expect(registry.unregister("Replaced-In-Ack", ref)).toBe(true);
+					const next = registerIdleSub("Replaced-In-Ack", replacement.session);
+					lifecycle.adopt("Replaced-In-Ack", { idleTtlMs: 0 }, next);
+				},
+			},
+			ref,
+		);
+
+		vi.advanceTimersByTime(TTL * 10);
+		await flushAsync();
+		expect(registry.get("Replaced-In-Ack")).toMatchObject({ status: "idle", session: replacement.session });
+		expect(replacement.disposeCalls()).toBe(0);
+	});
+
 	it("keeps the release hook when a dead thread's warm reviver is dropped, through cold revival", async () => {
 		const manager = new AgentLifecycleManager(registry);
 		const warm = makeSessionStub();
