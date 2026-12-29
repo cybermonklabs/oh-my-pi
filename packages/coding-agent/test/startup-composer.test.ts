@@ -626,6 +626,23 @@ describe("startup prepaint frame", () => {
 		expect(mode.composer.text()).toBe("alpha\nbeta");
 	});
 
+	it.each(["", "beta"])("ends the line of an Enter behind a refused send button, then %j", async more => {
+		const lease = await prepaint();
+		const { mode, session } = await adopt(lease);
+		const prompt = vi.spyOn(session, "prompt").mockResolvedValue(true);
+		term.type("alpha");
+		await term.settle();
+		mode.composer.submit(); // what a click on the button does
+		term.press("enter");
+		term.press("enter");
+		if (more) term.type(more);
+		await term.settle();
+		expect(mode.composer.text()).toBe(`alpha\n${more}`);
+		await mode.init({ suppressWelcomeIntro: true });
+		await term.waitFor(() => (more ? mode.composer.text() === "alpha\nbeta" : prompt.mock.calls.length > 0));
+		expect(prompt.mock.calls.map(call => call[0])).toEqual(more ? [] : ["alpha"]);
+	});
+
 	it("keeps two lines typed during the start in the composer, also when each ended in Enter", async () => {
 		const lease = await prepaint();
 		const { mode, session } = await adopt(lease);

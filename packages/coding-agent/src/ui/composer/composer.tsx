@@ -2621,8 +2621,11 @@ export class Composer {
 
 	#refuseSubmit(endsLine: boolean): void {
 		const text = this.#text();
-		if (text.trim() === "" || this.#refusedSubmit?.revision === this.#revision) return;
-		const first = this.#refusedSubmit === undefined;
+		const before = this.#refusedSubmit;
+		const same = before?.revision === this.#revision;
+		// Refused again on the same draft: one Enter behind the send button still ends its line, a second one does not.
+		if (text.trim() === "" || (same && (before.broke || !endsLine))) return;
+		const first = !before || (same && before.first);
 		const broke = endsLine && this.#cursor() === text.length;
 		if (broke) this.#change(text.length, text.length, "\n", text.length + 1, "edit");
 		this.#refusedSubmit = { revision: this.#revision, first, broke };
