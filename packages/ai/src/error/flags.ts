@@ -272,23 +272,133 @@ const CYBER_POLICY_CODE_IN_TEXT = /\bcode\b["']?\s*[:=]\s*["']?cyber_policy\b/i;
 /** OpenAI's own sentence for that refusal. */
 const CYBER_POLICY_SENTENCE = /trusted access for cyber|\bflagged for possible cybersecurity risk\b/i;
 /**
- * A pair of quotation marks and what stands between them. A single quote counts only as a delimiter: a span opens
- * at a `'` that starts a word and closes at a `'` that ends one, so an apostrophe between two letters (`request's`,
- * `don't`) neither opens nor closes a span, and one inside a quoted span stands within it. A span runs across
- * newlines, as a double-quoted one does, because a provider wraps a diagnostic where it likes.
+ * The machine codes every reader treats as a retryable server error. A provider that names one of them has told
+ * us what the failure is, so the words of its diagnostic describe that failure and name no other.
  */
-const QUOTED_SPAN =
-	/"[^"]*"|“[^”]*”|«[^»]*»|`[^`]*`|(?<![\p{L}\p{N}])['‘](?=[\p{L}\p{N}])[\s\S]*?(?<=[\p{L}\p{N}])['’](?![\p{L}\p{N}])/gu;
+const RETRYABLE_SERVER_ERROR_CODES: Record<string, true> = {
+	model_error: true,
+	server_error: true,
+	internal_error: true,
+};
+
+/** Whether a machine code names a retryable server error ({@link RETRYABLE_SERVER_ERROR_CODES}). */
+export function namesRetryableServerError(code: string): boolean {
+	const named = code.trim().toLowerCase();
+	return RETRYABLE_SERVER_ERROR_CODES[named] === true || named === CODEX_NATIVE_LANE_STEER_REJECTED_CODE;
+}
+
+/**
+ * The retryable server-error code an error or one of its causes names, when one of them names it. A caller that
+ * turns an error into text carries this code with it, so a reader of the text alone still has the provider's
+ * verdict on the failure.
+ */
+export function retryableServerErrorCode(error: unknown): string | undefined {
+	const seen = new Set<object>();
+	let link: unknown = error;
+	while (link !== undefined && link !== null && typeof link === "object" && !seen.has(link)) {
+		seen.add(link);
+		if ("code" in link && typeof link.code === "string" && namesRetryableServerError(link.code)) {
+			return link.code.trim();
+		}
+		link = "cause" in link ? link.cause : undefined;
+	}
+	return undefined;
+}
+
+/**
+ * A retryable server-error code in a code position of a text (`code=server_error`, `"code": "server_error"`): the
+ * codes of {@link RETRYABLE_SERVER_ERROR_CODES} and the native-lane steering rejection
+ * ({@link CODEX_NATIVE_LANE_STEER_REJECTED_CODE}, spelled out because that constant is declared further down).
+ */
+const RETRYABLE_SERVER_CODE_IN_TEXT =
+	/\bcode\b["']?\s*[:=]\s*["']?(?:model_error|server_error|internal_error|unsupported_native_inflight_message)\b/i;
+
+/** Whether a character is part of a word, for the quotation rules below. */
+const WORD_CHARACTER = /[\p{L}\p{N}]/u;
+
+/** Quotation marks that open a span, with the mark that closes it. */
+const PAIRED_QUOTES: Record<string, string> = { '"': '"', "“": "”", "«": "»", "`": "`" };
+
+/**
+ * The text with every quoted span replaced by a space, so what a text quotes is read as reported, not as said.
+ *
+ * A single quote counts only as a delimiter: a span opens at a `'` that starts a word and closes at the next `'`
+ * that ends one, so an apostrophe between two letters (`request's`, `don't`) neither opens nor closes a span. Such
+ * a span ends at the end of its line: a provider that writes a refusal on the next line says it in its own words,
+ * whatever quotation the line above left open.
+ *
+ * One pass over the text, with each delimiter searched for once: a quotation mark whose closing mark is missing
+ * ends the search for that mark, and a single quote that no mark closes before the line ends leaves that line to
+ * the text's own words, so the scan is linear in the text. A regular expression with an unbounded interior
+ * rescans the rest of the text from every opening mark, which is quadratic: 8.7 s on a 192,000-character
+ * diagnostic of unclosed quotes.
+ */
+export function withoutQuotedSpans(text: string): string {
+	let out = "";
+	let segmentStart = 0;
+	let index = 0;
+	const exhausted: Record<string, true> = {};
+	while (index < text.length) {
+		const mark = text[index]!;
+		let end = -1;
+		const paired = Object.hasOwn(PAIRED_QUOTES, mark) ? PAIRED_QUOTES[mark] : undefined;
+		if (paired !== undefined && exhausted[paired] !== true) {
+			end = text.indexOf(paired, index + 1);
+			// No later mark of this kind can close either, so the search is not made again.
+			if (end === -1) exhausted[paired] = true;
+		} else if ((mark === "'" || mark === "‘") && opensSingleQuotedSpan(text, index)) {
+			end = closingSingleQuote(text, index + 1);
+			if (end === -1) {
+				// No mark closes this span before the line ends, and none can close a span that opens later on the
+				// same line, so the rest of the line is the text's own words.
+				const lineEnd = text.indexOf("\n", index);
+				index = lineEnd === -1 ? text.length : lineEnd;
+				continue;
+			}
+		}
+		if (end === -1) {
+			index++;
+			continue;
+		}
+		out += `${text.slice(segmentStart, index)} `;
+		index = end + 1;
+		segmentStart = index;
+	}
+	return out + text.slice(segmentStart);
+}
+
+/** Whether the quotation mark at `index` opens a single-quoted span: it stands before a word, and after none. */
+function opensSingleQuotedSpan(text: string, index: number): boolean {
+	const before = index > 0 ? text[index - 1]! : "";
+	const after = text[index + 1] ?? "";
+	return !WORD_CHARACTER.test(before) && WORD_CHARACTER.test(after);
+}
+
+/** The index of the mark that closes a single-quoted span opened before `from`, or -1 before the line ends. */
+function closingSingleQuote(text: string, from: number): number {
+	for (let index = from; index < text.length; index++) {
+		const mark = text[index]!;
+		if (mark === "\n") return -1;
+		if (mark !== "'" && mark !== "’") continue;
+		const before = text[index - 1] ?? "";
+		const after = text[index + 1] ?? "";
+		if (WORD_CHARACTER.test(before) && !WORD_CHARACTER.test(after)) return index;
+	}
+	return -1;
+}
 
 /**
  * Whether a text names OpenAI's `cyber_policy` refusal: the code in a code position, or the refusal sentence in the
  * text's own words. A span the text quotes is what it reports, not what it says, so a diagnostic that quotes the
  * refusal phrase (`Server error while loading the "flagged for possible cybersecurity risk" check.`) reports
- * another failure about the refusal and is none. A structured error that carries a retryable code keeps that code,
- * since only words of its own name a refusal.
+ * another failure about the refusal and is none. A text that names a retryable server-error code in a code
+ * position reports that failure, so its words name no refusal; every other code (a gateway's HTTP status in
+ * `code`, `bad_request`, an unknown one) leaves the words to decide.
  */
 export function namesCyberPolicyRefusal(text: string): boolean {
-	return CYBER_POLICY_CODE_IN_TEXT.test(text) || CYBER_POLICY_SENTENCE.test(text.replace(QUOTED_SPAN, " "));
+	if (CYBER_POLICY_CODE_IN_TEXT.test(text)) return true;
+	if (RETRYABLE_SERVER_CODE_IN_TEXT.test(text)) return false;
+	return CYBER_POLICY_SENTENCE.test(withoutQuotedSpans(text));
 }
 /** OpenAI's refusal as a structured `code` field carries it. */
 const CYBER_POLICY_CODE = /^cyber_policy$/i;
@@ -1145,13 +1255,14 @@ export function isHeldModelCall(error: unknown): boolean {
  * `cyber_policy` refusal. No credential, route or retry cures it, and every copy sent again adds a
  * refusal to the organization's record, so a caller ends the model call instead of sending it again.
  *
- * It is read from the error's code: a `code` field, the code in a code position of the text, or OpenAI's own
- * sentence for it ({@link namesCyberPolicyRefusal}); never from the word in a provider name, a model id or a
- * reason, and never from a phrase a diagnostic only quotes. A machine code is the provider's verdict on the
- * failure, so an error that names one is what its code says: the words of its message name no other failure,
- * and only a cause of its own can carry the refusal. An error that names no code is read by its words, which is
- * how a refusal arrives whose body carried the sentence alone. A call a model-call guard held
- * ({@link isHeldModelCall}) is no refusal, whatever its reason carries.
+ * It is read in one order: the refusal code on the error or any cause of it (a `code` field, the code in a code
+ * position of the text) is the refusal; a retryable server-error code ({@link namesRetryableServerError}) is that
+ * server error, and the words of its message describe it; otherwise the words decide, by OpenAI's own sentence
+ * ({@link namesCyberPolicyRefusal}). The word in a provider name, a model id or a guard's reason is no refusal,
+ * nor is a phrase a diagnostic only quotes. A gateway's HTTP status in `code` (LiteLLM sends `"400"`),
+ * `bad_request` and an unknown code hide nothing, so a refusal they carry in words is still read, as it is under
+ * a numeric code. A call a model-call guard held ({@link isHeldModelCall}) is no refusal, whatever its reason
+ * carries.
  */
 export function isCyberPolicyRefusal(error: unknown): boolean {
 	if (isHeldModelCall(error)) return false;
@@ -1162,9 +1273,11 @@ export function isCyberPolicyRefusal(error: unknown): boolean {
 		if (typeof link !== "object" || seen.has(link)) return false;
 		seen.add(link);
 		const namedCode = "code" in link && typeof link.code === "string" ? link.code.trim() : "";
-		if (namedCode) {
-			if (CYBER_POLICY_CODE.test(namedCode)) return true;
-		} else {
+		if (CYBER_POLICY_CODE.test(namedCode)) return true;
+		// A retryable server-error code is the provider's verdict on the failure, so the words of its message
+		// describe that failure. Every other code — a gateway's HTTP status in `code` (LiteLLM sends `"400"`),
+		// `bad_request`, an unknown one — leaves the words to decide, as a numeric code already does.
+		if (!namesRetryableServerError(namedCode)) {
 			if (
 				"errorMessage" in link &&
 				typeof link.errorMessage === "string" &&

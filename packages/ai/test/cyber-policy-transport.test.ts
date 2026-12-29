@@ -405,3 +405,189 @@ describe("a cyber_policy refusal on the OpenAI transports", () => {
 		expect(AIError.is(result.id, AIError.Flag.AccountPolicy)).toBe(false);
 	});
 });
+
+// A gateway relays the upstream's refusal under its own envelope, and puts its HTTP status where the machine
+// code belongs. No such wrapping may make a transport, a native judgment or a credential rotation send the
+// refusal a second time. Synthetic error bodies only.
+describe("a cyber_policy refusal a gateway wraps", () => {
+	const model = createCodexModel("gpt-6-sol", { preferWebsockets: false });
+	const request = { state: "s", questions: { q: { type: "noul", instructions: "Question?" } } };
+
+	/** LiteLLM's proxy shape: the HTTP status echoed in `code`, the backend's message lifted beside it. */
+	const LITELLM = {
+		error: {
+			message: `litellm.BadRequestError: OpenAIException - Error code: 400 - ${SENTENCE}`,
+			type: null,
+			param: null,
+			code: "503",
+		},
+	};
+	/** A gateway that relays the upstream error under `detail`, with the refusal in words alone. */
+	const DETAIL = { detail: { type: "invalid_request_error", message: SENTENCE } };
+	/** A gateway that names its own code and relays the upstream's explicit refusal under `upstream`. */
+	const UPSTREAM = {
+		error: {
+			code: "upstream_error",
+			message: "upstream failed",
+			upstream: { error: { code: "cyber_policy", message: SENTENCE } },
+		},
+	};
+	/** OpenRouter's documented shape: a numeric code, and the provider's own body as text in `metadata.raw`. */
+	const OPENROUTER = {
+		error: {
+			code: 502,
+			message: "Provider returned error",
+			metadata: { raw: JSON.stringify({ error: { code: "cyber_policy", message: SENTENCE } }) },
+		},
+	};
+	const ORDINARY = { error: { code: "server_error", message: "upstream unavailable" } };
+	const ORDINARY_DETAIL = { detail: { type: "server_error", message: "upstream unavailable" } };
+
+	it.each([
+		["a status echoed as its code", LITELLM, 1],
+		["a detail object", DETAIL, 1],
+		["an upstream error under a gateway code", UPSTREAM, 1],
+		["an OpenRouter raw provider body", OPENROUTER, 1],
+		["an ordinary coded 5xx (control)", ORDINARY, 2],
+		["an ordinary detail object (control)", ORDINARY_DETAIL, 2],
+	])("Codex sends a 503 that carries %s %i time(s)", async (label, body, expected) => {
+		const { requests, fetch } = codexFetch(
+			() =>
+				new Response(JSON.stringify(body), {
+					status: 503,
+					headers: { "content-type": "application/json", "retry-after-ms": "1" },
+				}),
+		);
+
+		const result = await streamOpenAICodexResponses(model, context, {
+			apiKey: codexToken(`acct-${label.replaceAll(" ", "-")}`),
+			fetch,
+		}).result();
+
+		expect({ requests: requests(), stopReason: result.stopReason }).toEqual({
+			requests: expected,
+			stopReason: expected === 1 ? "error" : "stop",
+		});
+	});
+
+	it.each([
+		["a status echoed as its code", LITELLM, 1],
+		["a detail object", DETAIL, 1],
+		["an upstream error under a gateway code", UPSTREAM, 1],
+		["an OpenRouter raw provider body", OPENROUTER, 1],
+		["an ordinary coded 5xx (control)", ORDINARY, 3],
+	])("the OpenAI wire sends a 500 that carries %s %i time(s)", async (_label, body, expected) => {
+		let attempts = 0;
+		const fetch = mockFetch(() => {
+			attempts++;
+			return new Response(JSON.stringify(body), {
+				status: 500,
+				headers: { "content-type": "application/json", "retry-after-ms": "1" },
+			});
+		});
+
+		const error = await postOpenAIStream({
+			url: "https://gateway.local/v1/responses",
+			model: MODEL,
+			headers: {},
+			body: {},
+			signal: new AbortController().signal,
+			fetch,
+			maxAttempts: 3,
+		}).then(
+			() => undefined,
+			(err: unknown) => err,
+		);
+
+		expect(attempts).toBe(expected);
+		expect(error).toBeInstanceOf(AIError.ProviderHttpError);
+	});
+
+	// The error a native judgment reports carries the body's code, so its caller and the model-call guards
+	// read the refusal a gateway relayed in words alone, not an ordinary failure.
+	it.each([
+		["a refusal in words alone", { error: { type: "invalid_request_error", message: SENTENCE } }, 1, true],
+		["a refusal with its code (control)", { error: { code: "cyber_policy", message: SENTENCE } }, 1, true],
+		["an ordinary 503 (control)", ORDINARY, 3, false],
+	])("a native judgment reports %s after %i request(s)", async (_label, body, expected, refused) => {
+		const outcomes: boolean[] = [];
+		const removeGuard = addModelCallGuard({
+			refuse: () => undefined,
+			settled: (_model, outcome) => outcomes.push(AIError.isCyberPolicyRefusal(outcome)),
+		});
+		let attempts = 0;
+		try {
+			const judge = new NativeJudge({
+				api: "typesafe",
+				provider: "typesafe",
+				model: "typesafe/jev-latest",
+				baseUrl: "https://gateway.local",
+				apiKey: "test",
+				catalogModel: MODEL,
+				fetch: async () => {
+					attempts++;
+					return new Response(JSON.stringify(body), {
+						status: 503,
+						headers: { "content-type": "application/json", "retry-after-ms": "1" },
+					});
+				},
+			});
+
+			const error = await judge.judge(request as unknown as JudgmentRequest).then(
+				() => undefined,
+				(err: unknown) => err,
+			);
+
+			expect(attempts).toBe(expected);
+			expect(AIError.isCyberPolicyRefusal(error)).toBe(refused);
+			expect(outcomes).toEqual([refused]);
+		} finally {
+			removeGuard();
+		}
+	});
+
+	// A refusal a gateway relays as a 403 is no credential failure: the next key is not tried with it.
+	it.each([
+		["an ordinary 403 rotates to a sibling key (control)", { error: { message: "no access to this model" } }, false],
+		[
+			"a coded 403 refusal stops the rotation (control)",
+			{ error: { code: "cyber_policy", message: SENTENCE } },
+			true,
+		],
+		["a 403 refusal in words alone stops the same rotation", { error: { message: SENTENCE } }, true],
+	])("%s", async (_label, body, refused) => {
+		const sent: (string | null)[] = [];
+		const outcomes: boolean[] = [];
+		const removeGuard = addModelCallGuard({
+			refuse: () => undefined,
+			settled: (_model, outcome) => outcomes.push(AIError.isCyberPolicyRefusal(outcome)),
+		});
+		try {
+			const judge = new NativeJudge({
+				api: "typesafe",
+				provider: "typesafe",
+				model: "typesafe/jev-latest",
+				baseUrl: "https://gateway.local",
+				apiKey: ctx => (ctx.error === undefined ? "first" : ctx.previousKey === "first" ? "second" : undefined),
+				catalogModel: MODEL,
+				fetch: async (_url, init) => {
+					sent.push(new Headers(init?.headers).get("authorization"));
+					return Response.json(body, { status: 403 });
+				},
+			});
+
+			const error = await judge.judge(request as unknown as JudgmentRequest).then(
+				() => undefined,
+				(err: unknown) => err,
+			);
+
+			expect(error).toBeInstanceOf(AIError.ProviderHttpError);
+			expect({ sent, outcomes }).toEqual({
+				sent: refused ? ["Bearer first"] : ["Bearer first", "Bearer second"],
+				outcomes: [refused],
+			});
+		} finally {
+			removeGuard();
+		}
+	});
+});

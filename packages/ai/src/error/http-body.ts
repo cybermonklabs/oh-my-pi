@@ -1,5 +1,5 @@
 import { isRecord } from "@oh-my-pi/pi-utils";
-import { isCyberPolicyRefusal } from "./flags";
+import { isCyberPolicyRefusal, namesRetryableServerError } from "./flags";
 
 /** A provider HTTP error message whose whole body is one JSON object. */
 export interface HttpErrorBody {
@@ -59,21 +59,46 @@ function usableCode(value: unknown): string | undefined {
 	return typeof value === "string" && value.trim() ? value.trim() : undefined;
 }
 
+/** The keys under which a gateway nests the error it relays, read after the error that carries them. */
+const NESTED_ERROR_KEYS = ["error", "detail", "upstream"] as const;
+/** At most this many errors are read from one body, so a deep payload cannot extend the read. */
+const MAX_ERROR_CANDIDATES = 12;
+
 /**
- * The errors a body or stream frame carries, in the order a reader prefers them: its `error`, a Responses event's
- * `response.error`, then `response.status_details.error`, each unwrapped from at most two more `error` wrappings
- * (an Azure-compatible gate double-wraps `{ error: { error: { code, message } } }`). Bounded, so a deep payload
- * cannot extend the read. A body carries more than one of them at once, and each is read: a refusal in any of
- * them is the body's refusal, whichever one names the code the body reports.
+ * The errors a body or stream frame carries, in the order a reader prefers them: its `error` and `detail`, a
+ * Responses event's `response.error` and `response.detail`, then `response.status_details.error`, each followed
+ * by the errors it nests under `error`, `detail` or `upstream` (an Azure-compatible gate double-wraps
+ * `{ error: { error: { code, message } } }`; a gateway relays the upstream's error under `detail` or `upstream`
+ * beside its own code) and by the provider body an OpenRouter envelope carries as text in `metadata.raw`.
+ *
+ * A wrapper is read before what it wraps, so a code the wrapper names is the body's own and a code the inner
+ * error names stands where the wrapper names none. Bounded by {@link MAX_ERROR_CANDIDATES}. A body carries more
+ * than one of these at once, and each is read: a refusal in any of them is the body's refusal.
  */
 function bodyErrorCandidates(parsed: Record<string, unknown>): unknown[] {
 	const response = isRecord(parsed.response) ? parsed.response : undefined;
 	const statusDetails = isRecord(response?.status_details) ? response.status_details : undefined;
-	return [parsed.error, response?.error, statusDetails?.error].map(candidate => {
-		let error = candidate;
-		for (let depth = 0; depth < 2 && isRecord(error) && isRecord(error.error); depth++) error = error.error;
-		return error;
-	});
+	const queue = [parsed.error, parsed.detail, response?.error, response?.detail, statusDetails?.error];
+	const candidates: unknown[] = [];
+	const seen = new Set<object>();
+	while (queue.length > 0 && candidates.length < MAX_ERROR_CANDIDATES) {
+		const candidate = queue.shift();
+		if (candidate === undefined) continue;
+		candidates.push(candidate);
+		if (!isRecord(candidate) || seen.has(candidate)) continue;
+		seen.add(candidate);
+		for (const key of NESTED_ERROR_KEYS) if (candidate[key] !== undefined) queue.push(candidate[key]);
+		const raw = isRecord(candidate.metadata) ? candidate.metadata.raw : undefined;
+		if (typeof raw === "string") {
+			try {
+				const body = JSON.parse(raw);
+				if (isRecord(body)) queue.push(body.error ?? body);
+			} catch {
+				// A relayed body that is no JSON carries no error of its own to read.
+			}
+		}
+	}
+	return candidates;
 }
 
 /**
@@ -134,14 +159,22 @@ export function responseFailure(body: unknown): ResponseFailure | undefined {
 		? (error.message ?? bareErrorMessage)
 		: (bareErrorMessage ?? error ?? parsed.message);
 	// Every error the body carries is read for the refusal, not only the one the body reports: a refusal in
-	// `response.error` is the body's refusal beside a `response.status_details.error` object.
+	// `response.error` is the body's refusal beside a `response.status_details.error` object, and so is one a
+	// gateway relays under `detail`, `upstream` or an OpenRouter envelope's `metadata.raw`.
 	const refusalCode = candidates.map(refusalCodeOf).find(found => found !== undefined);
-	// The machine code the body reports, when it names one. It is the provider's verdict on the failure, so no
-	// message turns it into another failure; the body's words decide only where no code stands.
-	const namedCode = (isRecord(error) ? usableCode(error.code) : undefined) ?? usableCode(parsed.code);
+	// The machine code the body names, from the first error that names one: a codeless wrapper leaves the code
+	// the error under it carries, and that code is still the body's.
+	const namedCode =
+		candidates.map(candidate => (isRecord(candidate) ? usableCode(candidate.code) : undefined)).find(Boolean) ??
+		usableCode(parsed.code);
+	// A retryable server-error code is the provider's verdict on the failure, so its diagnostic describes that
+	// failure and names no refusal. Every other code leaves the words to decide: a gateway's HTTP status in
+	// `code` (LiteLLM sends `"400"`), `bad_request` and an unknown code hide no refusal, as a numeric code
+	// already does not.
+	const codeDecides = namedCode !== undefined && namesRetryableServerError(namedCode);
 	const refused =
 		refusalCode !== undefined ||
-		(namedCode === undefined &&
+		(!codeDecides &&
 			[message, ...candidates.map(candidate => (isRecord(candidate) ? candidate.message : candidate))].some(
 				value => typeof value === "string" && isCyberPolicyRefusal(value),
 			));

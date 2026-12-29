@@ -14,6 +14,7 @@ import {
 	isCyberPolicyRefusal,
 	isHeldModelCall,
 	markHeldModelCall,
+	retryableServerErrorCode,
 	status,
 } from "./flags";
 import { formatDisplayMessage } from "./format";
@@ -96,9 +97,15 @@ export async function finalize(error: unknown, opts: FinalizeOptions = {}): Prom
 		message = error instanceof Error ? error.message : String(error);
 	}
 	// The stream driver and the session's recovery read the refusal from this text alone, and a
-	// provider's own wording (Codex, Azure) can leave the `cyber_policy` code out of it.
-	if (!isCyberPolicyRefusal(message) && isCyberPolicyRefusal(error)) {
+	// provider's own wording (Codex, Azure) can leave the `cyber_policy` code out of it. A failure the
+	// provider named a retryable server error carries that code into the text for the same readers, so a
+	// diagnostic of its own about a refusal does not read as one once the error itself is gone.
+	const refusal = isCyberPolicyRefusal(error);
+	if (!isCyberPolicyRefusal(message) && refusal) {
 		message = `${message} (code=cyber_policy)`;
+	} else if (!refusal && isCyberPolicyRefusal(message)) {
+		const named = retryableServerErrorCode(error);
+		if (named !== undefined) message = `${message} (code=${named})`;
 	}
 
 	// A captured status is transport context for the original error. Put it at
