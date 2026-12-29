@@ -4676,6 +4676,7 @@ export class SessionManager {
 			queued &&
 			error instanceof SessionWriteConflictError &&
 			this.#sessionFile &&
+			path.resolve(error.path) !== path.resolve(this.#sessionFile) &&
 			this.#movedOffFrom.has(path.resolve(error.path))
 		) {
 			return this.#sessionFile;

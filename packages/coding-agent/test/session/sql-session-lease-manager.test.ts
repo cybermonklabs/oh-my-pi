@@ -21,6 +21,7 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { SESSION_EXIT_CUSTOM_TYPE } from "@oh-my-pi/pi-coding-agent/session/exit-diagnostics";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
+import { parseSessionContent } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import {
 	SessionExclusiveStopError,
 	SessionManager,
@@ -29,6 +30,7 @@ import {
 import {
 	defaultSessionStorage,
 	isSessionStoreOutage,
+	type SessionClaimOptions,
 	SessionWriteConflictError,
 	setDefaultSessionStorage,
 } from "@oh-my-pi/pi-coding-agent/session/session-storage";
@@ -40,6 +42,7 @@ import type {
 import { logger, postmortem } from "@oh-my-pi/pi-utils";
 import { createAssistantMessage, createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import { nextTurn as eventLoopTurn } from "../helpers/refusing-session-stores";
+import { restoreEnvValue, useAgentDir } from "../helpers/settings-test-state";
 import {
 	appendAsOlderBuild,
 	type GatedClient,
@@ -485,6 +488,105 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 				await manager.close();
 			});
 		}
+
+		it("settles a restored moved-off path, keeping both writers' turns", async () => {
+			await using db = await openLeaseDb(adapter, url ?? "");
+			await using cleanup = new AsyncDisposableStack();
+			useAgentDir(cleanup, db.dir.join("agent"));
+			const exclusive = process.env.OMP_SESSION_EXCLUSIVE;
+			cleanup.defer(() => restoreEnvValue("OMP_SESSION_EXCLUSIVE", exclusive));
+			delete process.env.OMP_SESSION_EXCLUSIVE;
+			const storage = await db.open({ lease: STILL });
+			const losses: Array<() => void> = [];
+			const claimSession = storage.claimSession?.bind(storage);
+			if (!claimSession) throw new Error("Expected a store that claims sessions");
+			const claims = spyOn(storage, "claimSession").mockImplementation(
+				(id: string, file: string, options?: SessionClaimOptions) => {
+					if (options?.onLost) losses.push(options.onLost);
+					return claimSession(id, file, options);
+				},
+			);
+			cleanup.defer(() => claims.mockRestore());
+			const manager = SessionManager.create("/project", path.join(db.dir.path(), "sessions", "-project-"), storage);
+			const errors: unknown[] = [];
+			cleanup.defer(async () => {
+				try {
+					await manager.close();
+				} catch (error) {
+					errors.push(error);
+				}
+			});
+			try {
+				const notices: SessionPersistenceNotice[] = [];
+				manager.onPersistenceNotice(notice => notices.push(notice));
+				await manager.ensureOnDisk();
+				const question = manager.appendMessage(userTurn("question"));
+				await manager.flush();
+				const source = manager.getSessionFile();
+				const loseLease = losses.at(-1);
+				if (!source || !loseLease) throw new Error("Expected a claimed session file");
+				const id = manager.getSessionId();
+				const snapshot = manager.captureState();
+				const beforeLoss = await db.row(source);
+
+				loseLease();
+				const sibling = manager.getSessionFile();
+				if (!sibling || sibling === source) throw new Error("Expected the session to move to a sibling");
+				await storage.confirmWrites(sibling);
+				expect(await db.row(source)).toEqual(beforeLoss);
+				expect(manager.getSessionId()).not.toBe(id);
+				const siblingRow = await db.row(sibling);
+				expect(
+					siblingRow && parseSessionContent(siblingRow.content).entries.filter(entry => entry.id === question),
+				).toMatchObject([{ type: "message", id: question, message: { role: "user", content: "question" } }]);
+
+				const other = await SessionManager.open(source, path.dirname(source), await db.open({ lease: STILL }));
+				const theirTurn = other.appendMessage(userTurn("theirs"));
+				await other.close();
+
+				const writeLinesAtomic = storage.writeLinesAtomic.bind(storage);
+				let atomicPublishes = 0;
+				storage.writeLinesAtomic = async (file, lines, options) => {
+					if (++atomicPublishes > 4) throw new Error("The session kept publishing a refused write");
+					await writeLinesAtomic(file, lines, options);
+				};
+
+				manager.restoreState(snapshot);
+				const ourTurn = manager.appendMessage(userTurn("ours, after the restore"));
+				const flushed = await manager.flush().then(
+					() => "settled",
+					(error: unknown) => String(error),
+				);
+				const row = await db.row(source);
+				const stored = row ? parseSessionContent(row.content).entries : [];
+				expect({
+					flushed,
+					bounded: atomicPublishes <= 4,
+					sessionFile: manager.getSessionFile(),
+					sessionId: manager.getSessionId(),
+					notices,
+					turns: [question, theirTurn, ourTurn].map(turn =>
+						stored.flatMap(entry =>
+							entry.id === turn && entry.type === "message" && entry.message.role === "user"
+								? [entry.message.content]
+								: [],
+						),
+					),
+				}).toEqual({
+					flushed: "settled",
+					bounded: true,
+					sessionFile: source,
+					sessionId: id,
+					notices: [{ reason: "open-elsewhere", from: source, to: sibling }],
+					turns: [["question"], ["theirs"], ["ours, after the restore"]],
+				});
+			} catch (error) {
+				errors.push(error);
+			}
+			await cleanup.disposeAsync();
+			if (errors.length === 1) throw errors[0];
+			if (errors.length > 1) throw new AggregateError(errors, "Restored session body and cleanup failed");
+		}, 60_000);
 
 		// If this regresses, after a session listing reloads the store's index every entry is refused against the size
 		// this manager expects, which nothing reads again, and none reaches storage while the process lives.
