@@ -6,6 +6,11 @@
  */
 export class ViewSync {
 	readonly #rebuild: (generation: number, isCurrent: () => boolean) => Promise<void>;
+	/**
+	 * Whether the caller is inside a tool-registry mutation, whose own request does not wait for the view: the
+	 * rebuild runs after that mutation, so waiting for it under one would deadlock ({@link settled}).
+	 */
+	readonly #exempt: (() => boolean) | undefined;
 	/** The newest generation a rebuild began for. */
 	#generation: number | undefined;
 	/** The newest rebuild's run. */
@@ -15,9 +20,11 @@ export class ViewSync {
 	/**
 	 * @param rebuild Rebuilds the view for `generation`; it checks `isCurrent()` before each write and writes nothing
 	 *   once it answers false.
+	 * @param exempt Answers true while the caller runs inside a tool-registry mutation.
 	 */
-	constructor(rebuild: (generation: number, isCurrent: () => boolean) => Promise<void>) {
+	constructor(rebuild: (generation: number, isCurrent: () => boolean) => Promise<void>, exempt?: () => boolean) {
 		this.#rebuild = rebuild;
+		this.#exempt = exempt;
 	}
 
 	/**
@@ -30,6 +37,26 @@ export class ViewSync {
 		this.#running = this.#run(generation);
 	}
 
+	/**
+	 * Adapter for a model switch that still runs outside the commit point (the legacy temporary-model selection and
+	 * the prewalk withdrawal): its whole switch is the view's running work, so a main request waits for it as it
+	 * waits for a generation's rebuild. A failure leaves the view as it was, as the switch's own caller reports it;
+	 * only a generation's rebuild marks the view stale. Phases P4b and P6c remove it with their last caller.
+	 */
+	async track<T>(modelSwitch: () => Promise<T>): Promise<T> {
+		const switching = modelSwitch();
+		const settled = switching.then(
+			() => undefined,
+			() => undefined,
+		);
+		this.#running = settled;
+		try {
+			return await switching;
+		} finally {
+			if (this.#running === settled) this.#running = undefined;
+		}
+	}
+
 	async #run(generation: number): Promise<void> {
 		const isCurrent = (): boolean => this.#generation === generation;
 		try {
@@ -40,8 +67,12 @@ export class ViewSync {
 		}
 	}
 
-	/** Settles once the rebuild of the newest generation begun has settled, a newer one begun meanwhile included. */
+	/**
+	 * Settles once the rebuild of the newest generation begun has settled, a newer one begun meanwhile included.
+	 * A request made inside a tool-registry mutation does not wait: the rebuild runs after that mutation.
+	 */
 	async settled(): Promise<void> {
+		if (this.#exempt?.()) return;
 		for (;;) {
 			const running = this.#running;
 			if (!running) return;
@@ -55,6 +86,7 @@ export class ViewSync {
 	 * once more, and throw that rebuild's failure when it fails again.
 	 */
 	async repairBeforeSend(): Promise<void> {
+		if (this.#exempt?.()) return;
 		await this.settled();
 		const stale = this.#stale;
 		if (!stale || this.#generation === undefined) return;
