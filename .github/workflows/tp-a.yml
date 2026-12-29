@@ -39,9 +39,20 @@ jobs:
           - { variant: published, commit: c0944ab14dedb91f1c461e8908b7dee79cd21a3f }
     runs-on: ubuntu-24.04
     timeout-minutes: 80
+    # A4's session store; the probe reaches it through its own relay, which can hang or refuse.
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: tp
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres" --health-interval 2s --health-timeout 5s --health-retries 30
     env:
       TP_VARIANT: ${{ matrix.variant }}
-      TP_CASES: ${{ vars.TP_CASES }}
+      TP_PG_PORT: "5432"
+      # Empty: every case.
+      TP_CASES: ""
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

@@ -5,8 +5,10 @@ set -euo pipefail
 here=$(cd "$(dirname "$0")/.." && pwd)
 bash "$here/sami-checks/bun.sh"
 export PATH="$HOME/.bun/bin:$PATH"
-(cd "$SC_TREE" && bun install --frozen-lockfile > "$RUNNER_TEMP/bun-install.log" 2>&1) || { tail -n 40 "$RUNNER_TEMP/bun-install.log"; exit 1; }
-bash "$here/sami-checks/bun.sh" addon
+if [ "${TP_VARIANT:-}" != published ]; then
+	(cd "$SC_TREE" && bun install --frozen-lockfile > "$RUNNER_TEMP/bun-install.log" 2>&1) || { tail -n 40 "$RUNNER_TEMP/bun-install.log"; exit 1; }
+	bash "$here/sami-checks/bun.sh" addon
+fi
 if [ "${TP_VARIANT:-}" = published ]; then
 	mkdir -p "$RUNNER_TEMP/pub"
 	gh release download "$TP_RELEASE" --repo cybermonklabs/oh-my-pi --pattern '*linux-x64.tar.gz' --output - | tar -xz -C "$RUNNER_TEMP/pub"
