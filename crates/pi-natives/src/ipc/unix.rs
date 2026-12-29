@@ -602,7 +602,7 @@ mod tests {
 	}
 
 	/// `remove_bind_lock` on `socket`; an error fails the test with its code and
-	/// message (`IpcError` has no `Debug`).
+	/// message.
 	fn removed(socket: &Path) -> bool {
 		remove_bind_lock(socket).unwrap_or_else(|error| panic!("{}: {}", error.code, error.message))
 	}
@@ -732,6 +732,27 @@ mod tests {
 		drop(holder);
 		assert!(removed(&socket));
 		assert!(fs::symlink_metadata(&lock).is_err(), "the released sidecar is still there");
+		fs::remove_dir_all(&dir).unwrap();
+	}
+
+	#[test]
+	fn remove_bind_lock_fails_and_reports_no_removal_when_the_sidecar_stays() {
+		// Root unlinks in a directory it cannot write, so only another user can
+		// make the unlink fail.
+		if euid() == 0 {
+			eprintln!("UNKNOWN: as root the unlink of the sidecar does not fail; not checked");
+			return;
+		}
+		let dir = scratch("remove-stays");
+		let socket = dir.join("s.sock");
+		let lock = bind_lock_path(&socket);
+		fs::write(&lock, b"").unwrap();
+		fs::set_permissions(&dir, Permissions::from_mode(0o500)).unwrap();
+		let outcome = remove_bind_lock(&socket);
+		fs::set_permissions(&dir, Permissions::from_mode(0o700)).unwrap();
+		let error = outcome.expect_err("a removal whose unlink fails must fail");
+		assert_eq!(error.code, "EACCES", "{}", error.message);
+		assert!(fs::symlink_metadata(&lock).is_ok(), "the sidecar is gone");
 		fs::remove_dir_all(&dir).unwrap();
 	}
 
