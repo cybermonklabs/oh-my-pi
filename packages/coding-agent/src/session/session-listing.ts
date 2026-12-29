@@ -4160,7 +4160,7 @@ export async function findSessionByIdTable(
 	const ownRoot = `${path.resolve(localDir)}${path.sep}`;
 	const sessionsRoot = `${path.resolve(getSessionsDir())}${path.sep}`;
 	const candidates = [...new Set(copies)].filter(file => {
-		if (file === session.path || !file.endsWith(".jsonl")) return false;
+		if (file === session.path || file.endsWith(".bak")) return false;
 		if (listed(file)) return true;
 		const resolved = path.resolve(file);
 		const lease = sessionLeaseRoot(file);
