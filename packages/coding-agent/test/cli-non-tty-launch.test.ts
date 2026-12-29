@@ -5,6 +5,7 @@ import * as path from "node:path";
 import { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { SQL } from "bun";
+import { cliDatabase } from "./session/sql-session-lease-fixture";
 
 // Launch-mode selection without a terminal on stdin (scripts, CI, `</dev/null`).
 // Before: a bare or prompt-carrying launch chose interactive mode, booted the TUI
@@ -419,11 +420,15 @@ const POSTGRES_URL = process.env.OMP_TEST_SQL_POSTGRES_URL;
 // ended, no backend of the store's database waited on a lock while it ran, and
 // no backend that was not there before it began connected. The lock is released
 // only after the run ends, or as soon as a lock wait is seen (so a run that
-// waits ends, and the test reports the wait).
+// waits ends, and the test reports the wait). The store's database is the
+// test's own: in a database other test processes share, their backends' lock
+// waits and new connections would count as the run's, and the lock would stall
+// their work on the default table.
 describe.skipIf(!POSTGRES_URL)("--no-session under session.storage: sql on PostgreSQL", () => {
 	it("runs a prompt to its API-key preflight while another session holds ACCESS EXCLUSIVE on the session table", async () => {
 		using tempDir = TempDir.createSync("@omp-no-session-pg-locked-");
-		const url = POSTGRES_URL ?? "";
+		await using database = await cliDatabase("postgres", POSTGRES_URL ?? "");
+		const url = database.dsn;
 		const dsnFile = tempDir.join("dsn");
 		await Bun.write(dsnFile, `${url}\n`);
 		// The store's tables exist, as they do in every deployment, so the lock has something to hold.
