@@ -1,4 +1,5 @@
 import * as path from "node:path";
+import { assertNotHeldOpen } from "@oh-my-pi/pi-utils/held-file";
 import { ToolError } from "../../../tools/tool-errors";
 import { throwIfRunAbandoned } from "./abandoned-run";
 import type { JsStatusEvent } from "./types";
@@ -73,6 +74,7 @@ export function createHelpers(ctx: HelperContext): HelperBundle {
 				throw new ToolError("write() expects string, Blob, ArrayBuffer, or TypedArray data");
 			}
 			const filePath = resolveHelperPath(ctx, rawPath, "write");
+			assertNotHeldOpen(filePath);
 			if (typeof data === "string") {
 				await ctx.writeText(filePath, data);
 			} else if (data instanceof Blob || data instanceof ArrayBuffer) {

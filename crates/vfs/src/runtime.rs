@@ -92,6 +92,8 @@ pub(crate) struct Scope {
 	pub(crate) pool:          Option<Arc<Pool>>,
 	/// See [`crate::Fs::with_change_sink`].
 	pub(crate) changes:       Changes,
+	pub(crate) mutations:     crate::NativeMutations,
+	pub(crate) reads:         crate::NativeReads,
 }
 
 impl Scope {

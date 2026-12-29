@@ -195,12 +195,28 @@ impl VfsFs {
 		}
 	}
 
+	/// Validate a deferred child open before the fork. The child cannot run
+	/// the host policy (it may allocate or inspect other descriptors).
+	#[cfg(unix)]
+	pub(crate) fn check_child_open(&self, path: &BStr, flags: OpenFlags) -> Option<io::Result<()>> {
+		let path = host_path(path).ok()?;
+		let fs = self.fs.read();
+		if !fs.is_native_local(&path) {
+			return None;
+		}
+		let mutations = fs.native_mutations();
+		drop(fs);
+		// The child does not own our process's SQLite locks. Only writes need
+		// the policy here.
+		Some(check_native_open(mutations, omp_vfs::NativeReads::default(), &path, flags))
+	}
+
 	/// `native()` for a native-local `path`; otherwise `provider` run on the
 	/// runtime with the current filesystem and the host spelling of `path`.
 	fn route<T, F>(
 		&self,
 		path: &BStr,
-		native: impl FnOnce() -> FsPoll<T>,
+		native: impl FnOnce((omp_vfs::NativeMutations, omp_vfs::NativeReads), &Path) -> FsPoll<T>,
 		provider: impl FnOnce(omp_vfs::Fs, PathBuf) -> F,
 	) -> FsPoll<T>
 	where
@@ -213,8 +229,9 @@ impl VfsFs {
 		};
 		let current = self.fs.read();
 		if current.is_native_local(&host) {
+			let policy = (current.native_mutations(), current.native_reads());
 			drop(current);
-			return native();
+			return native(policy, &host);
 		}
 		let fs = omp_vfs::Fs::clone(&current);
 		drop(current);
@@ -320,10 +337,13 @@ impl Fs for VfsFs {
 		let rt = self.rt.clone();
 		self.route(
 			path,
-			|| {
+			|(mutations, reads), host| {
 				let writes = flags.contains(OpenFlags::WRITE) || flags.is_mutating();
 				if !writes {
 					self.note(omp_vfs::FileAccess::Read, path);
+				}
+				if let Err(err) = check_native_open(mutations, reads, host, flags) {
+					return FsPoll::Ready(Err(name_the_limit(err)));
 				}
 				let change = writes.then(|| self.changing(path)).flatten();
 				match (StdFs::default().open(path, flags, mode), change) {
@@ -348,7 +368,7 @@ impl Fs for VfsFs {
 	fn stat(&mut self, path: &BStr, follow: bool) -> FsPoll<Stat> {
 		self.route(
 			path,
-			|| StdFs::default().stat(path, follow),
+			|_, _| StdFs::default().stat(path, follow),
 			move |fs, path| async move {
 				let meta = if follow {
 					fs.metadata(&path).await?
@@ -363,7 +383,7 @@ impl Fs for VfsFs {
 	fn access(&mut self, path: &BStr, mode: Access) -> FsPoll<()> {
 		self.route(
 			path,
-			|| StdFs::default().access(path, mode),
+			|_, _| StdFs::default().access(path, mode),
 			move |fs, path| async move {
 				fs.access(
 					&path,
@@ -379,7 +399,7 @@ impl Fs for VfsFs {
 	fn read_dir(&mut self, path: &BStr) -> FsPoll<Box<dyn DirIter>> {
 		self.route(
 			path,
-			|| {
+			|_, _| {
 				self.note(omp_vfs::FileAccess::Read, path);
 				StdFs::default().read_dir(path)
 			},
@@ -405,7 +425,7 @@ impl Fs for VfsFs {
 	fn readlink(&mut self, path: &BStr) -> FsPoll<BString> {
 		self.route(
 			path,
-			|| StdFs::default().readlink(path),
+			|_, _| StdFs::default().readlink(path),
 			|fs, path| async move { Ok(os_bytes(fs.read_link(&path).await?.as_os_str())) },
 		)
 	}
@@ -413,7 +433,7 @@ impl Fs for VfsFs {
 	fn realpath(&mut self, path: &BStr) -> FsPoll<BString> {
 		self.route(
 			path,
-			|| StdFs::default().realpath(path),
+			|_, _| StdFs::default().realpath(path),
 			|fs, path| async move { Ok(os_bytes(fs.canonicalize(&path).await?.as_os_str())) },
 		)
 	}
@@ -421,7 +441,7 @@ impl Fs for VfsFs {
 	fn backing_path(&mut self, path: &BStr) -> FsPoll<BString> {
 		self.route(
 			path,
-			|| FsPoll::Ready(Err(io::ErrorKind::Unsupported.into())),
+			|_, _| FsPoll::Ready(Err(io::ErrorKind::Unsupported.into())),
 			|fs, path| async move {
 				let file = fs.backing_path(&path).await?;
 				file
@@ -438,7 +458,7 @@ impl Fs for VfsFs {
 	fn chdir_check(&mut self, path: &BStr) -> FsPoll<()> {
 		self.route(
 			path,
-			|| StdFs::default().chdir_check(path),
+			|_, _| StdFs::default().chdir_check(path),
 			|fs, path| async move {
 				if !fs.metadata(&path).await?.is_dir() {
 					return Err(io::ErrorKind::NotADirectory.into());
@@ -451,7 +471,10 @@ impl Fs for VfsFs {
 	fn unlink(&mut self, path: &BStr) -> FsPoll<()> {
 		self.route(
 			path,
-			|| {
+			|(mutations, _), host| {
+				if let Err(err) = mutations.check_entry(host) {
+					return FsPoll::Ready(Err(err));
+				}
 				let _change = self.changing(path);
 				StdFs::default().unlink(path)
 			},
@@ -460,18 +483,31 @@ impl Fs for VfsFs {
 	}
 
 	fn rename(&mut self, from: &BStr, to: &BStr) -> FsPoll<()> {
-		let to_host = match host_path(to) {
-			Ok(t) => t.to_path_buf(),
+		let from_host = match host_path(from) {
+			Ok(path) => path,
 			Err(err) => return FsPoll::Ready(Err(err)),
 		};
-		self.route(
-			from,
-			|| {
-				let _changes = (self.changing(from), self.changing(to));
-				StdFs::default().rename(from, to)
-			},
-			|fs, from| async move { fs.rename(&from, &to_host).await },
-		)
+		let to_host = match host_path(to) {
+			Ok(path) => path,
+			Err(err) => return FsPoll::Ready(Err(err)),
+		};
+		let current = self.fs.read();
+		if current.is_native_local(&from_host) && current.is_native_local(&to_host) {
+			let mutations = current.native_mutations();
+			drop(current);
+			if let Err(err) = mutations
+				.check_entry(&from_host)
+				.and_then(|()| mutations.check_entry(&to_host))
+			{
+				return FsPoll::Ready(Err(err));
+			}
+			let _changes = (self.changing(from), self.changing(to));
+			return StdFs::default().rename(from, to);
+		}
+		let fs = omp_vfs::Fs::clone(&current);
+		drop(current);
+		let (from, to) = (from_host.into_owned(), to_host.into_owned());
+		FsPoll::Pending(Box::new(Spawned(self.rt.spawn(async move { fs.rename(&from, &to).await }))))
 	}
 
 	fn symlink(&mut self, target: &BStr, path: &BStr) -> FsPoll<()> {
@@ -481,7 +517,7 @@ impl Fs for VfsFs {
 		};
 		self.route(
 			path,
-			|| {
+			|_, _| {
 				self.note(omp_vfs::FileAccess::Write, path);
 				StdFs::default().symlink(target, path)
 			},
@@ -496,7 +532,7 @@ impl Fs for VfsFs {
 		};
 		self.route(
 			from,
-			|| {
+			|_, _| {
 				let _change = self.changing(to);
 				StdFs::default().link(from, to)
 			},
@@ -508,7 +544,10 @@ impl Fs for VfsFs {
 		// Record locks are an OS-descriptor feature: only native files have them.
 		self.route(
 			path,
-			|| StdFs::default().lock(path),
+			|(mutations, _), host| match mutations.check(host) {
+				Ok(()) => StdFs::default().lock(path),
+				Err(err) => FsPoll::Ready(Err(err)),
+			},
 			|_, _| async move { Err(io::ErrorKind::Unsupported.into()) },
 		)
 	}
@@ -516,7 +555,7 @@ impl Fs for VfsFs {
 	fn mkdir(&mut self, path: &BStr, mode: u32) -> FsPoll<()> {
 		self.route(
 			path,
-			|| {
+			|_, _| {
 				self.note(omp_vfs::FileAccess::Write, path);
 				StdFs::default().mkdir(path, mode)
 			},
@@ -530,7 +569,7 @@ impl Fs for VfsFs {
 	fn rmdir(&mut self, path: &BStr) -> FsPoll<()> {
 		self.route(
 			path,
-			|| {
+			|_, _| {
 				self.note(omp_vfs::FileAccess::Write, path);
 				StdFs::default().rmdir(path)
 			},
@@ -541,7 +580,7 @@ impl Fs for VfsFs {
 	fn chmod(&mut self, path: &BStr, mode: u32) -> FsPoll<()> {
 		self.route(
 			path,
-			|| {
+			|_, _| {
 				self.note(omp_vfs::FileAccess::Write, path);
 				StdFs::default().chmod(path, mode)
 			},
@@ -561,7 +600,7 @@ impl Fs for VfsFs {
 	) -> FsPoll<()> {
 		self.route(
 			path,
-			|| {
+			|_, _| {
 				self.note(omp_vfs::FileAccess::Write, path);
 				StdFs::default().chown(path, uid, gid, follow)
 			},
@@ -581,7 +620,7 @@ impl Fs for VfsFs {
 		};
 		self.route(
 			path,
-			|| StdFs::default().getxattr(path, name, follow),
+			|_, _| StdFs::default().getxattr(path, name, follow),
 			move |fs, path| async move {
 				match fs.get_xattr(&path, &name_os, follow).await? {
 					Some(value) => Ok(BString::from(value)),
@@ -599,7 +638,7 @@ impl Fs for VfsFs {
 		let owned = value.to_vec();
 		self.route(
 			path,
-			|| {
+			|_, _| {
 				self.note(omp_vfs::FileAccess::Write, path);
 				StdFs::default().setxattr(path, name, value, follow)
 			},
@@ -614,7 +653,7 @@ impl Fs for VfsFs {
 		};
 		self.route(
 			path,
-			|| {
+			|_, _| {
 				self.note(omp_vfs::FileAccess::Write, path);
 				StdFs::default().removexattr(path, name, follow)
 			},
@@ -625,7 +664,7 @@ impl Fs for VfsFs {
 	fn listxattr(&mut self, path: &BStr, follow: bool) -> FsPoll<Vec<BString>> {
 		self.route(
 			path,
-			|| StdFs::default().listxattr(path, follow),
+			|_, _| StdFs::default().listxattr(path, follow),
 			move |fs, path| async move {
 				Ok(fs
 					.list_xattr(&path, follow)
@@ -707,6 +746,35 @@ fn host_path(path: &BStr) -> io::Result<Cow<'_, Path>> {
 /// Host path or name → engine bytes.
 fn os_bytes(s: &std::ffi::OsStr) -> BString {
 	BString::from(s.as_encoded_bytes())
+}
+
+fn check_native_open(
+	mutations: omp_vfs::NativeMutations,
+	reads: omp_vfs::NativeReads,
+	path: &Path,
+	flags: OpenFlags,
+) -> io::Result<()> {
+	if flags.contains(OpenFlags::EXCL) {
+		return Ok(());
+	}
+	if flags.contains(OpenFlags::WRITE)
+		|| flags.contains(OpenFlags::APPEND)
+		|| flags.contains(OpenFlags::TRUNC)
+	{
+		return if flags.contains(OpenFlags::NOFOLLOW) {
+			mutations.check_entry(path)
+		} else {
+			mutations.check(path)
+		};
+	}
+	if flags.contains(OpenFlags::READ) {
+		#[cfg(unix)]
+		if flags.contains(OpenFlags::NOFOLLOW) {
+			return reads.check_nofollow(path);
+		}
+		return reads.check(path);
+	}
+	Ok(())
 }
 
 fn open_options(flags: OpenFlags, mode: u32) -> omp_vfs::OpenOptions {

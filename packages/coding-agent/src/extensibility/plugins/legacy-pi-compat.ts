@@ -1,7 +1,7 @@
 // oxlint-disable-next-line typescript/triple-slash-reference -- legacy virtual module declarations.
 /// <reference path="./legacy-pi-virtual-modules.d.ts" />
 
-import { Database } from "bun:sqlite";
+import type { Database } from "bun:sqlite";
 import type { OnLoadCallback } from "bun";
 import * as fs from "node:fs";
 import { createRequire, isBuiltin } from "node:module";
@@ -633,13 +633,9 @@ function getExtensionParseCacheDb(): Database | null {
 			// A missing or unreadable cache is a cold cache.
 		}
 		fs.mkdirSync(path.dirname(cachePath), { recursive: true });
-		// `openSqliteDatabaseSync` installs the lock shim before the open (#15586), so a process that
-		// loads legacy extensions without the CLI entry (an SDK host, a test child) locks this cache as
-		// the other omp processes sharing it do, and it sets the busy handler before any lock-taking
-		// statement (incl. `PRAGMA journal_mode=WAL`, which takes an exclusive lock during WAL
-		// recovery; #2421). WAL + synchronous=NORMAL avoids the per-entry journal create/delete + fsync
-		// churn that serialized this cache behind concurrent omp startups and blocked the event loop
-		// for ~20s (#9549).
+		// The checked opener requires lock protection on Linux even without the CLI entry point,
+		// and sets the busy handler before WAL recovery can take an exclusive lock.
+		// WAL with synchronous=NORMAL avoids journal creation and sync on each cache write.
 		const db = openSqliteDatabaseSync(cachePath, db => {
 			db.run("PRAGMA journal_mode=WAL");
 			db.run("PRAGMA synchronous=NORMAL");

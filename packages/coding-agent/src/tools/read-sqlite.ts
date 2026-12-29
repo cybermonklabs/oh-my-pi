@@ -1,6 +1,7 @@
 import type { Database } from "bun:sqlite";
 import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import { errorMessage } from "@oh-my-pi/pi-utils";
+import { HeldSqliteRawReadError } from "@oh-my-pi/pi-utils/held-file";
 import type { ToolSession } from "../sdk";
 import type { ReadToolDetails } from "./details/read";
 import { applyListLimit } from "./list-limit";
@@ -43,6 +44,7 @@ export async function resolveSqliteReadPath(
 			if (await isSqliteRegularFile(absolutePath)) return { absolutePath, sqliteSubPath: subPath, queryString };
 			continue;
 		} catch (error) {
+			if (error instanceof HeldSqliteRawReadError) throw error;
 			if (!isNotFoundError(error) || isRemoteMountPath(absolutePath)) continue;
 		}
 		const suffixMatch = await findSuffixMatchCached(session, suffixCache, sqlitePath, signal);
@@ -64,7 +66,11 @@ export async function resolveSqliteReadPath(
 	// A SQLite file without a database extension is recognized by its header alone.
 	for (const candidate of sqlite.parseSqliteSelectorBoundaryCandidates(readPath)) {
 		const absolutePath = await resolveReadPath(candidate.sqlitePath, session.cwd);
-		if (!(await isSqliteRegularFile(absolutePath).catch(() => false))) continue;
+		const isSqlite = await isSqliteRegularFile(absolutePath).catch(error => {
+			if (error instanceof HeldSqliteRawReadError) throw error;
+			return false;
+		});
+		if (!isSqlite) continue;
 		return { absolutePath, sqliteSubPath: candidate.subPath, queryString: candidate.queryString };
 	}
 	return null;

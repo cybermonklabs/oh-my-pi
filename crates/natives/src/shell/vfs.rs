@@ -48,6 +48,7 @@ use omp_vfs::{
 };
 
 use super::{change_privacy::FileChangePrivacy, changes::FileChangeSink};
+use crate::held_files::{guarded_fs, native_filesystem};
 
 /// Largest payload moved by one `read`/`write` round trip. Larger requests
 /// are served short, which every `Read`/`Write` caller already handles, and
@@ -480,12 +481,12 @@ pub struct ShellFilesystem {
 impl ShellFilesystem {
 	/// Filesystem facade backed by this provider.
 	pub fn into_fs(self) -> Fs {
-		let fs = Fs::new(Arc::new(JsFileSystem {
+		let fs = guarded_fs(Fs::new(Arc::new(JsFileSystem {
 			bridge:             Arc::new(Bridge { handler: self.handler }),
 			native_local_paths: self.native_local_paths.unwrap_or(false),
-			native:             Fs::native(),
+			native:             native_filesystem(),
 			cleanup:            false,
-		}));
+		})));
 		if self.on_file_change.is_none() && self.on_access.is_none() {
 			return fs;
 		}
@@ -500,13 +501,13 @@ impl ShellFilesystem {
 	/// provider, or the native host filesystem when absent. Call on the
 	/// JavaScript thread while unpacking the options, as the shell does.
 	pub fn blocking(filesystem: Option<Self>) -> BlockingFs {
-		filesystem.map_or_else(BlockingFs::native, |filesystem| filesystem.into_fs().blocking())
+		Self::resolve(filesystem).blocking()
 	}
 
 	/// Async facade for walker searches: `filesystem`'s provider, or the
 	/// native host filesystem when absent.
 	pub fn resolve(filesystem: Option<Self>) -> Fs {
-		filesystem.map_or_else(Fs::native, Self::into_fs)
+		filesystem.map_or_else(native_filesystem, Self::into_fs)
 	}
 }
 
