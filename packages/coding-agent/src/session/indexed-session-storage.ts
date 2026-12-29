@@ -1647,10 +1647,14 @@ export class IndexedSessionStorage implements SessionStorage {
 	 * Resolve once the publishes queued for `path` have settled, rejecting when
 	 * one failed. The path tail is installed synchronously by `#enqueuePaths`,
 	 * so a caller confirming immediately after `writeTextSync` observes its own
-	 * write rather than a later one.
+	 * write rather than a later one. An asynchronous write that holds a place in
+	 * the path's write order, but still prepares its body and has queued nothing,
+	 * is waited for too; its failure goes to its own caller alone.
 	 */
 	confirmWrites(path: string): Promise<void> {
-		return this.#awaitPath(path);
+		const queued = this.#awaitPath(path);
+		const ordered = this.#asyncWriteTail.get(path);
+		return ordered ? Promise.all([queued, ordered]).then(() => {}) : queued;
 	}
 
 	/**
