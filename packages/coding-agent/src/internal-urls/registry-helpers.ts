@@ -28,6 +28,85 @@ export function registerArtifactsDir(dir: string): () => void {
 	};
 }
 
+/** A session's report of its own end, as `ToolSession.registerDisposeCallback` and `ToolSession.isDisposed` give it. */
+export interface DisposalSource {
+	registerDisposeCallback?(callback: () => void): (() => void) | void;
+	isDisposed?(): boolean;
+}
+
+/**
+ * An artifacts dir in the set while something holds it: {@link registerArtifactsDir} with owners. It leaves the set
+ * when its last hold lets go, or at {@link HeldArtifactsDir.end}, whichever comes first, and does not come back.
+ */
+export interface HeldArtifactsDir {
+	/** Take a hold. The returned function lets go of it; calls after the first do nothing. */
+	hold(): () => void;
+	/**
+	 * Hold until `session` is disposed. A session whose disposal has begun lets go at once: it may already have run the
+	 * callbacks it was given, and nothing reads the dir through it any more. A session that cannot report its disposal
+	 * holds for the life of the process, as every registration did before it had owners.
+	 */
+	holdUntilDisposed(session: DisposalSource): void;
+	/** Leave the set now, whatever still holds, and take back the disposal callbacks left with sessions. */
+	end(): void;
+}
+
+/**
+ * Register `dir` for as long as its owners hold it ({@link HeldArtifactsDir}). A registration nothing ends stays for the
+ * life of the process, so a process that hosts many sessions (an ACP server started with `--no-session`, an SDK host)
+ * would keep every temporary dir its sessions made.
+ */
+export function registerHeldArtifactsDir(dir: string): HeldArtifactsDir {
+	const unregister = registerArtifactsDir(dir);
+	/** The callbacks to take back from sessions not yet disposed; a disposed one's is dropped, so nothing keeps it. */
+	const detachers = new Set<() => void>();
+	let holds = 0;
+	let ended = false;
+	const end = (): void => {
+		if (ended) return;
+		ended = true;
+		unregister();
+		const pending = [...detachers];
+		detachers.clear();
+		for (const detach of pending) detach();
+	};
+	const hold = (): (() => void) => {
+		if (ended) return () => {};
+		holds++;
+		let released = false;
+		return () => {
+			if (released) return;
+			released = true;
+			holds--;
+			if (holds === 0) end();
+		};
+	};
+	return {
+		hold,
+		holdUntilDisposed(session) {
+			if (ended) return;
+			const release = hold();
+			if (session.isDisposed?.()) {
+				release();
+				return;
+			}
+			let disposed = false;
+			let detach: (() => void) | undefined;
+			const returned = session.registerDisposeCallback?.(() => {
+				disposed = true;
+				if (detach) detachers.delete(detach);
+				detach = undefined;
+				release();
+			});
+			if (typeof returned === "function" && !disposed && !ended) {
+				detach = returned;
+				detachers.add(returned);
+			}
+		},
+		end,
+	};
+}
+
 export function resetRegisteredArtifactDirsForTests(): void {
 	extraArtifactsDirs.clear();
 }

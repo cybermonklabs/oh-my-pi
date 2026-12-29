@@ -692,6 +692,12 @@ export interface ExecutorOptions {
 	 */
 	onRelease?: () => Promise<void>;
 	/**
+	 * Called once the agent lifecycle adopted this run's agent with its `onRelease`, which the lifecycle then calls at
+	 * the agent's final release. Not called when the run adopts nothing: then the run's end calls `onRelease`, or, for a
+	 * launch that never had a session (refused because another agent holds the id, among others), nothing does.
+	 */
+	onReleaseAdopted?: () => void;
+	/**
 	 * Takes over releasing the run's IRC wake hold (see `AgentSession.holdIrcWakes`),
 	 * for a caller that must finish with the agent's workspace before a held
 	 * message wakes a turn in it. Without it the hold ends once the result is published.
@@ -3890,6 +3896,8 @@ export async function finalizeSubagentLifecycle(args: {
 	cleanupDeadlineAt?: number;
 	onCleanupDeferred?: (completion: Promise<void>) => void;
 	onRelease?: () => Promise<void>;
+	/** Called once the lifecycle adopted the agent with `onRelease` ({@link ExecutorOptions.onReleaseAdopted}). */
+	onAdopted?: () => void;
 }): Promise<void> {
 	const registry = AgentRegistry.global();
 	const ref = registry.get(args.id);
@@ -3991,7 +3999,8 @@ export async function finalizeSubagentLifecycle(args: {
 		await releaseOwnedResources();
 		return;
 	}
-	AgentLifecycleManager.global().adopt(
+	const lifecycle = AgentLifecycleManager.global();
+	lifecycle.adopt(
 		args.id,
 		{
 			idleTtlMs: args.agentIdleTtlMs,
@@ -4000,6 +4009,8 @@ export async function finalizeSubagentLifecycle(args: {
 		},
 		ref,
 	);
+	// An adoption the lifecycle refused (the ref is releasing or was replaced) called the hook or holds nothing of it.
+	if (args.onAdopted && lifecycle.has(args.id, ref)) args.onAdopted();
 }
 
 /** Options for {@link runSubagentFollowUpTurn}. */
@@ -5499,6 +5510,7 @@ async function runSubprocessOnThisThread(options: SubagentRunOptions): Promise<S
 					reviveSession,
 					cleanupDeadlineAt,
 					onRelease: options.onRelease,
+					onAdopted: options.onReleaseAdopted,
 					onCleanupDeferred: completion => {
 						deferredSessionShutdown = completion;
 						deferCleanup(completion);

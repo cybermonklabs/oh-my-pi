@@ -189,9 +189,21 @@ async function seanceSource(
 	};
 }
 
+/**
+ * Reset what `artifactsDirsFromRegistry` lists, which cases here expect empty: the registered artifacts dirs and
+ * the agent registry's refs, which another test file run earlier in this process can leave (a restored subagent
+ * registers with its session file). Before each case as well as after it, so a case never sees an earlier file's.
+ */
+function resetSharedRegistries(): void {
+	resetRegisteredArtifactDirsForTests();
+	AgentRegistry.resetGlobalForTests();
+}
+
+beforeEach(resetSharedRegistries);
+
 afterEach(() => {
 	vi.restoreAllMocks();
-	resetRegisteredArtifactDirsForTests();
+	resetSharedRegistries();
 });
 
 describe("structured subagent primitive", () => {
@@ -1404,6 +1416,193 @@ describe("structured subagent primitive", () => {
 
 		expect(artifactsDirsFromRegistry()).toEqual([]);
 		await expect(fs.stat(artifactsDir ?? "")).rejects.toThrow();
+	});
+
+	describe("a temporary lease's registration ends with its owners", () => {
+		/** A session-less parent that reports its disposal, as an SDK session does: `dispose()` runs the callbacks. */
+		function disposableParent(): { session: ToolSession; dispose(): void; callbacks(): number } {
+			const callbacks = new Set<() => void>();
+			const parent = session();
+			parent.registerDisposeCallback = callback => {
+				callbacks.add(callback);
+				return () => callbacks.delete(callback);
+			};
+			return {
+				session: parent,
+				dispose: () => {
+					for (const callback of callbacks) callback();
+					callbacks.clear();
+				},
+				callbacks: () => callbacks.size,
+			};
+		}
+
+		/**
+		 * Each run's lease; `adopt` ends each run as the executor's finalize ends a kept-alive one: it adopts the child
+		 * with the run's release hook and reports the adoption.
+		 */
+		function runChildren(adopt: boolean): string[] {
+			const leases: string[] = [];
+			vi.spyOn(executorModule, "runSubprocess").mockImplementation(async options => {
+				leases.push(options.artifactsDir ?? "");
+				if (adopt) {
+					const ref = AgentRegistry.global().register({
+						id: options.id,
+						displayName: options.id,
+						kind: "sub",
+						session: null,
+						status: "idle",
+					});
+					const lifecycle = AgentLifecycleManager.global();
+					lifecycle.adopt(options.id, { idleTtlMs: 0, onRelease: options.onRelease }, ref);
+					if (lifecycle.has(options.id, ref)) options.onReleaseAdopted?.();
+				}
+				return { ...result(), id: options.id };
+			});
+			return leases;
+		}
+
+		const keptAliveEval = (parent: ToolSession): StructuredSubagentRequest =>
+			request({ session: parent, invocationKind: "eval", retainArtifacts: true, keepAlive: true });
+
+		afterEach(async () => {
+			await AgentLifecycleManager.global().dispose();
+			AgentLifecycleManager.resetGlobalForTests();
+		});
+
+		it("keeps a kept-alive agent's lease registered after its parent ends, until the agent's release", async () => {
+			mockDiscovery();
+			const parent = disposableParent();
+			const leases = runChildren(true);
+			const run = await runStructuredSubagent(keptAliveEval(parent.session));
+			try {
+				expect(artifactsDirsFromRegistry()).toEqual(leases);
+				// A parked subagent's session ends while its own child lives on, read at this lease.
+				parent.dispose();
+				expect(artifactsDirsFromRegistry()).toEqual(leases);
+				await AgentLifecycleManager.global().release(run.result.id);
+				expect(artifactsDirsFromRegistry()).toEqual([]);
+			} finally {
+				await fs.rm(leases[0]!, { recursive: true, force: true });
+			}
+		});
+
+		it("keeps a released agent's lease registered while its parent goes on, until the parent ends", async () => {
+			mockDiscovery();
+			const parent = disposableParent();
+			const leases = runChildren(true);
+			const run = await runStructuredSubagent(keptAliveEval(parent.session));
+			try {
+				await AgentLifecycleManager.global().release(run.result.id);
+				// The parent was handed the agent's result, which can point into the lease.
+				expect(artifactsDirsFromRegistry()).toEqual(leases);
+				parent.dispose();
+				expect(artifactsDirsFromRegistry()).toEqual([]);
+			} finally {
+				await fs.rm(leases[0]!, { recursive: true, force: true });
+			}
+		});
+
+		it("ends an unadopted agent's retained lease registration with its parent", async () => {
+			mockDiscovery();
+			const parent = disposableParent();
+			const leases = runChildren(false);
+			await runStructuredSubagent(keptAliveEval(parent.session));
+			try {
+				expect(artifactsDirsFromRegistry()).toEqual(leases);
+				parent.dispose();
+				expect(artifactsDirsFromRegistry()).toEqual([]);
+			} finally {
+				await fs.rm(leases[0]!, { recursive: true, force: true });
+			}
+		});
+
+		it("takes back the disposal callback it left with its parent when it removes the lease", async () => {
+			mockDiscovery();
+			const parent = disposableParent();
+			let callbacksDuringRun = 0;
+			vi.spyOn(executorModule, "runSubprocess").mockImplementation(async () => {
+				callbacksDuringRun = parent.callbacks();
+				return { ...result(), exitCode: 1, error: "agent failed" };
+			});
+			await runStructuredSubagent(request({ session: parent.session }));
+			expect(callbacksDuringRun).toBe(1);
+			expect(artifactsDirsFromRegistry()).toEqual([]);
+			expect(parent.callbacks()).toBe(0);
+		});
+
+		it("ends a lease's registration when removing the lease fails", async () => {
+			mockDiscovery();
+			const parent = disposableParent();
+			const leases: string[] = [];
+			vi.spyOn(executorModule, "runSubprocess").mockImplementation(async options => {
+				leases.push(options.artifactsDir ?? "");
+				return { ...result(), exitCode: 1, error: "agent failed" };
+			});
+			const remove = fs.rm;
+			const failingRemove = vi.spyOn(fs, "rm").mockImplementation(async (target, options) => {
+				if (target === leases[0]) throw new Error("rm failed");
+				return remove(target, options);
+			});
+			try {
+				await expect(runStructuredSubagent(request({ session: parent.session }))).rejects.toThrow("rm failed");
+				expect(await fs.stat(leases[0]!)).toBeDefined();
+				expect(artifactsDirsFromRegistry()).toEqual([]);
+				expect(parent.callbacks()).toBe(0);
+			} finally {
+				failingRemove.mockRestore();
+				await fs.rm(leases[0]!, { recursive: true, force: true });
+			}
+		});
+
+		/** An agent other than the launch's, holding the id `Taken`, adopted by the lifecycle without the launch's hook. */
+		function adoptOtherTaken(): void {
+			const other = AgentRegistry.global().register({
+				id: "Taken",
+				displayName: "Taken",
+				kind: "sub",
+				session: null,
+				status: "idle",
+			});
+			AgentLifecycleManager.global().adopt("Taken", { idleTtlMs: 0 }, other);
+		}
+
+		it.each([
+			["held the id before the launch", true],
+			["took the id while the launch was starting", false],
+		])(
+			"lets go of a refused launch's lease when another agent %s and the lifecycle holds it",
+			async (_name, before) => {
+				// The executor refuses such a launch before it opens a session, so no release hook ever comes for it. The other
+				// agent may take the id after the launch picked it (two parents choosing the same label), so its ref being
+				// new tells nothing of whose launch it was.
+				mockDiscovery();
+				const parent = disposableParent();
+				if (before) adoptOtherTaken();
+				const leases: string[] = [];
+				vi.spyOn(executorModule, "runSubprocess").mockImplementation(async options => {
+					leases.push(options.artifactsDir ?? "");
+					if (!before) adoptOtherTaken();
+					return {
+						...result(),
+						id: options.id,
+						exitCode: 1,
+						error: 'Agent "Taken" is already owned by another session generation.',
+					};
+				});
+				await runStructuredSubagent(
+					request({ session: parent.session, identity: { id: "Taken" }, retainArtifacts: true, detached: true }),
+				);
+				try {
+					expect(artifactsDirsFromRegistry()).toEqual(leases);
+					parent.dispose();
+					expect(AgentLifecycleManager.global().has("Taken")).toBe(true);
+					expect(artifactsDirsFromRegistry()).toEqual([]);
+				} finally {
+					await fs.rm(leases[0]!, { recursive: true, force: true });
+				}
+			},
+		);
 	});
 
 	it("reports a run that failed before yielding as unavailable, not schema-invalid", async () => {

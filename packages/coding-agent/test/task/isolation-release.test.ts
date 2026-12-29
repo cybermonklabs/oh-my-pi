@@ -94,7 +94,12 @@ function agentSession(dispose: () => Promise<void>): AgentSession {
 }
 
 /** The run's own `finalizeSubagentLifecycle` for a kept-alive isolated agent that finished its turn. */
-function finalizeFinished(id: string, session: AgentSession, onRelease?: () => Promise<void>): Promise<void> {
+function finalizeFinished(
+	id: string,
+	session: AgentSession,
+	onRelease?: () => Promise<void>,
+	onAdopted?: () => void,
+): Promise<void> {
 	return executorModule.finalizeSubagentLifecycle({
 		id,
 		session,
@@ -104,18 +109,22 @@ function finalizeFinished(id: string, session: AgentSession, onRelease?: () => P
 		agentIdleTtlMs: 0,
 		reviveSession: async () => session,
 		onRelease,
+		onAdopted,
 	});
 }
 
 /**
  * Runs the kept-alive isolated agent `id` in `mergeMode`, its patch files written to `artifactsDir`, for a caller that
- * takes the run's deferred cleanup over through `onCleanupDeferred` when given.
+ * takes the run's deferred cleanup over through `onCleanupDeferred` when given, and hands the run its own release hook
+ * `onRelease` when given.
  */
 function runIsolated(
 	id: string,
 	mergeMode: "patch" | "branch",
 	artifactsDir: string,
 	onCleanupDeferred?: (completion: Promise<void>) => void,
+	onRelease?: () => Promise<void>,
+	onReleaseAdopted?: () => void,
 ): Promise<SingleResult> {
 	return runIsolatedSubprocess({
 		baseOptions: {
@@ -125,6 +134,8 @@ function runIsolated(
 			index: 0,
 			id,
 			onCleanupDeferred,
+			onRelease,
+			onReleaseAdopted,
 		},
 		context: { repoRoot: "/repo" },
 		openWorkspace: nativeWorkspace(undefined),
@@ -144,7 +155,12 @@ async function commitsAcrossRelease(
 	id: string,
 	runEndPatch: string,
 	releasePatch: string,
-	options: { cleanup?: () => Promise<void>; afterRun?: () => Promise<void> } = {},
+	options: {
+		cleanup?: () => Promise<void>;
+		afterRun?: () => Promise<void>;
+		onRelease?: () => Promise<void>;
+		onReleaseAdopted?: () => void;
+	} = {},
 ): Promise<number> {
 	const artifactsDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-isolation-release-"));
 	tempRoots.push(artifactsDir);
@@ -173,11 +189,11 @@ async function commitsAcrossRelease(
 		});
 		// A held peer message would wake a turn in the worktree once released.
 		options.deferIrcWakeRelease?.(() => events.push("irc wakes released"));
-		await finalizeFinished(options.id, session, options.onRelease);
+		await finalizeFinished(options.id, session, options.onRelease, options.onReleaseAdopted);
 		return result(options.id);
 	});
 
-	await runIsolated(id, "branch", artifactsDir);
+	await runIsolated(id, "branch", artifactsDir, undefined, options.onRelease, options.onReleaseAdopted);
 	if (options.afterRun) await options.afterRun();
 	else await AgentLifecycleManager.global().release(id);
 	return commitSpy.mock.calls.length;
@@ -324,6 +340,30 @@ describe("isolated agent release", () => {
 		expect(events).toEqual(["commit", "irc wakes released"]);
 	});
 
+	it("calls its caller's release hook at the agent's release, not at its run's end", async () => {
+		// The caller's hook lets go of what the kept-alive agent goes on reading (its temporary artifacts dir's place in
+		// the artifacts-dir set). If the hook is lost, that place is kept for the life of the process; if it is called
+		// at the run's end, `agent://` of the adopted agent stops resolving.
+		const id = "ReleaseCallsCallerHook";
+		let callerReleases = 0;
+		let adoptions = 0;
+		await commitsAcrossRelease(id, WORK_PATCH, WORK_PATCH, {
+			onRelease: async () => {
+				callerReleases++;
+			},
+			onReleaseAdopted: () => {
+				adoptions++;
+			},
+			afterRun: async () => {
+				expect(AgentLifecycleManager.global().has(id)).toBe(true);
+				expect(adoptions).toBe(1);
+				expect(callerReleases).toBe(0);
+				await AgentLifecycleManager.global().release(id);
+				expect(callerReleases).toBe(1);
+			},
+		});
+	});
+
 	it("keeps a timed-out shutdown release alive until the sandbox is removed", async () => {
 		const sandbox = await fs.mkdtemp(path.join(os.tmpdir(), "omp-signal-isolation-"));
 		tempRoots.push(sandbox);
@@ -357,6 +397,49 @@ describe("isolated agent release", () => {
 				).toBe(false);
 			},
 		});
+	});
+});
+
+describe("a run's finalize reports whether the lifecycle adopted its release hook", () => {
+	// The caller keeps what its hook lets go of only when the lifecycle took that hook; on any other path the hook
+	// either ran already or never will.
+	it("reports an adoption it made", async () => {
+		const id = "FinalizeAdopts";
+		const session = agentSession(async () => {});
+		AgentRegistry.global().register({ id, displayName: id, kind: "sub", session, status: "running" });
+		let adoptions = 0;
+		try {
+			await finalizeFinished(
+				id,
+				session,
+				async () => {},
+				() => adoptions++,
+			);
+			expect(AgentLifecycleManager.global().has(id)).toBe(true);
+			expect(adoptions).toBe(1);
+		} finally {
+			await AgentLifecycleManager.global().release(id);
+		}
+	});
+
+	it("reports nothing for an agent a release removed before the run finalized", async () => {
+		const id = "FinalizeAfterRelease";
+		const session = agentSession(async () => {});
+		AgentRegistry.global().register({ id, displayName: id, kind: "sub", session, status: "running" });
+		await AgentLifecycleManager.global().release(id);
+		let adoptions = 0;
+		let releases = 0;
+		await finalizeFinished(
+			id,
+			session,
+			async () => {
+				releases++;
+			},
+			() => adoptions++,
+		);
+		expect(AgentLifecycleManager.global().has(id)).toBe(false);
+		expect(adoptions).toBe(0);
+		expect(releases).toBe(1);
 	});
 });
 
