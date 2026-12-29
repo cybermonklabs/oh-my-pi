@@ -42,12 +42,14 @@ const SERIAL_COMMAND_MS = 3_000;
  */
 const EXIT_BUDGET_MS = HELD_HANDLER_MS + 15_000;
 /**
- * How long the stdin-close case below waits for the ready frame, which the agent writes once it has
- * loaded: its cold start. That case's clock starts at the ready frame, so the cold start is not part
- * of what it bounds; this bound is the 30 s the other cases allow a first frame after the spawn. On
- * a loaded 2-CPU runner the cold start measured 1.3 to 4.0 s in 19 of 20 runs and 11.1 s in one,
- * which, with the 8.0 s that agent then took to close its output, failed the old clock started at
- * the spawn.
+ * How long the cases that start their clock at the ready frame (the stdin-close case and every
+ * `measureHeldFrame` row) wait for it. The agent writes it once it has loaded: its cold start. Those
+ * clocks start at the ready frame, so the cold start is not part of what they bound; this bound is the
+ * 30 s the other cases allow a first frame after the spawn. On a loaded 2-CPU runner the cold start
+ * measured 1.3 to 4.0 s in 19 of 20 runs and 11.1 s in one, which, with the 8.0 s that agent then took
+ * to close its output, failed the old clock started at the spawn. No row in this file bounds the time
+ * to the ready frame below these 30 s: a 13 s sleep put before the ready frame failed no case, while
+ * the same sleep put after it failed the stdin-close case.
  */
 const READY_BUDGET_MS = 30_000;
 
@@ -224,11 +226,15 @@ describe("RPC startup input dispatch", () => {
 			let afterAnswer: Record<string, unknown> | undefined;
 			let afterSent = false;
 			const answered = Promise.withResolvers<void>();
+			const readySeen = Promise.withResolvers<void>();
+			// Observed at once: the reader can reject it while the ready wait below still runs.
+			void answered.promise.catch(() => {});
 			void (async () => {
 				for await (const frame of readJsonl<unknown>(child.stdout as ReadableStream<Uint8Array>)) {
 					if (!isRecord(frame)) continue;
 					if (frame.type === "ready") {
 						readyAt = Date.now();
+						readySeen.resolve();
 						// The held frame waits: the hold reads the command type, because each held type
 						// starts a turn, changes the session, changes the goal state
 						// `goalController.reconcile()` is still settling during startup, or belongs to a
@@ -261,9 +267,15 @@ describe("RPC startup input dispatch", () => {
 					if (stateAt > 0 && heldAt > 0 && (!after || afterAnswer)) answered.resolve();
 				}
 				answered.reject(new Error("the agent closed its output before it answered every frame"));
+				readySeen.reject(new Error("the agent closed its output before its ready frame"));
 			})().catch((readError: unknown) => {
 				answered.reject(readError);
+				readySeen.reject(readError);
 			});
+			// Startup and the answers have separate clocks: the cold start up to the ready frame under
+			// READY_BUDGET_MS, then the answers from the ready frame on, so a slow cold start does not
+			// spend the time the answers are given.
+			await withTimeout(readySeen.promise, READY_BUDGET_MS, "the agent wrote no ready frame");
 			await withTimeout(
 				answered.promise,
 				HELD_HANDLER_MS + 30_000,
