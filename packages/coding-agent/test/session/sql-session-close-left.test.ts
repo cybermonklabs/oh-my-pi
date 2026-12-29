@@ -215,5 +215,88 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 			expect({ code, stderr: code === 0 ? "" : stderr }).toEqual({ code: 0, stderr: "" });
 			expect((await db.row(worker.trim()))?.content ?? "the store has no row").toContain("the subagent's last line");
 		}, 90_000);
+
+		/** Run the child with `options`, and report its exit and whether the subagent's line was stored. */
+		async function exitingChild(
+			db: LeaseDb,
+			options: { delayMs: number; scenario: string; setBoundMs?: number; env?: Record<string, string> },
+		): Promise<{ code: number; stderr: string; stored: boolean }> {
+			const child = Bun.spawn(
+				[
+					process.execPath,
+					CHILD,
+					JSON.stringify({
+						dsn: db.dsn,
+						table: db.table,
+						leaseTable: db.leaseTable,
+						dir: db.dir.path(),
+						delayMs: options.delayMs,
+						workerId: WORKER,
+						scenario: options.scenario,
+						setBoundMs: options.setBoundMs,
+					}),
+				],
+				{
+					env: {
+						...process.env,
+						...options.env,
+						PI_CODING_AGENT_DIR: path.join(db.dir.path(), "agent"),
+					},
+					stdout: "pipe",
+					stderr: "pipe",
+					signal: AbortSignal.timeout(120_000),
+				},
+			);
+			const [worker, stderr, code] = await Promise.all([
+				new Response(child.stdout).text(),
+				new Response(child.stderr).text(),
+				child.exited,
+			]);
+			const stored = ((await db.row(worker.trim()))?.content ?? "").includes("the subagent's last line");
+			return { code, stderr: code === 0 ? "" : stderr, stored };
+		}
+
+		for (const scenario of ["plain", "new", "fork", "switch"] as const) {
+			it(`stores a write held longer than a close's old bound, and shorter than the claim, after ${scenario}`, async () => {
+				// A held write and one that never settles look the same from inside the manager; only the claim tells
+				// them apart. If this regresses, a close gives up on a write the store was still going to take, and
+				// the process exits with it gone: a bound shorter than a legitimate hold is a lost write.
+				await using db = await openLeaseDb(adapter, url ?? "");
+				expect(await exitingChild(db, { delayMs: 12_000, scenario })).toEqual({
+					code: 0,
+					stderr: "",
+					stored: true,
+				});
+			}, 120_000);
+		}
+
+		it("stores that write when the environment raises a bound code set at load", async () => {
+			// The environment is the deployment's knob: a module that sets the bound at load may not keep an
+			// operator from raising it. If this regresses, a bound nobody can raise rules the process.
+			await using db = await openLeaseDb(adapter, url ?? "");
+			expect(
+				await exitingChild(db, {
+					delayMs: 12_000,
+					scenario: "new",
+					setBoundMs: 500,
+					env: { OMP_SESSION_CLOSE_DRAIN_MS: "60000" },
+				}),
+			).toEqual({ code: 0, stderr: "", stored: true });
+		}, 120_000);
+
+		it("gives up on a write held past the bound, and says which path, when the bound is set short", async () => {
+			// The other side of the same row: with the bound below the hold, the close reports rather than waits.
+			// Its exit is not clean, and the line is not stored: the loss is loud, as the bound's report says.
+			await using db = await openLeaseDb(adapter, url ?? "");
+			const ended = await exitingChild(db, {
+				delayMs: 12_000,
+				scenario: "new",
+				env: { OMP_SESSION_CLOSE_DRAIN_MS: "500" },
+			});
+			expect({ stored: ended.stored, names: ended.stderr.includes("Worker.jsonl") || ended.code !== 0 }).toEqual({
+				stored: false,
+				names: true,
+			});
+		}, 120_000);
 	});
 }

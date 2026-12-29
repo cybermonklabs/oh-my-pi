@@ -156,6 +156,7 @@ import {
 } from "./session-entries";
 import { currentRuntimeIdentity, type RuntimeIdentity } from "./runtime-identity";
 import type { SessionStorageChunk } from "./indexed-session-storage";
+import { sessionScanReported } from "./indexed-session-storage";
 import { ARCHIVED_SESSION_SUFFIX, isArchivedSessionPath, restoreArchivedSession } from "./session-archive";
 import {
 	findMostRecentSessionWithContinuation,
@@ -352,63 +353,91 @@ const RECORD_LINE_JSON = { bigintAsString: true, probeDepth: true } as const;
 const GAP_DRAIN_PASSES = 4;
 
 /**
- * How long {@link SessionManager.close} waits, in all, for what it closes: the close's own work, its writes, the
- * drain of the file it closes, and the drain of the sessions it left with their subagents' transcripts. Past it
- * the close gives up on what has not settled, logs those paths at error level and rejects, so a process whose
- * store stopped answering ends instead of waiting without a bound.
+ * How long {@link SessionManager.close} waits, in all, for what it closes: the close's own work, the drain of the
+ * file it closes, the drain of the sessions it had with their subagents' transcripts, and the sends of the
+ * sessions the same store refused. Past it the close gives up waiting, names every path that still has a write
+ * queued, logs them at error level and rejects with {@link SessionCloseNotDrainedError}. The writes go on in the
+ * background: a caller that stays open may write again and see them land, and a caller that exits on the
+ * rejection (the process exit path) loses them — a loud loss, which is the point: the close says which paths.
  *
- * One write is bounded by the store: SQL storage runs each write with `statement_timeout = 5s` on PostgreSQL and
- * `innodb_lock_wait_timeout = 2` on MySQL and MariaDB, so a store that still answers settles a queued write
- * within a few seconds, and a second write queued behind it within a few more. The claim that fences those
- * writes is refreshed every `SESSION_LEASE_HEARTBEAT_MS` (10 s) and expires at `SESSION_LEASE_EXPIRY_MS` (30 s):
- * a write that waited longer than one heartbeat period sits behind a lease that is not being refreshed either,
- * so waiting on is waiting for a write the next holder may fence out. Ten seconds is that heartbeat period: it
- * covers two of PostgreSQL's statement bounds and still leaves two thirds of the lease for the exit's own
- * release bound (`LEASE_RELEASE_BOUND_MS` with its grace and margin, under 3 s).
+ * Its own number, not the lease period, so a lease change moves no close deadline on its own. Thirty seconds
+ * because: one write is bounded by the store (PostgreSQL runs each write with `statement_timeout = 5s`, MySQL
+ * and MariaDB with `innodb_lock_wait_timeout = 2`); the longest legitimate hold measured against this code is a
+ * probe's 12 s; and a session's claim is refreshed every `SESSION_LEASE_HEARTBEAT_MS` and may be taken over once
+ * it is `SESSION_LEASE_EXPIRY_MS` old, so a write still unsettled after a whole lease period sits behind a claim
+ * that peers already treat as gone. A close gives up sooner when the store says this session's claim is lost:
+ * no write of it can land validly then.
  */
-export const SESSION_CLOSE_DRAIN_BOUND_MS = 10_000;
+export const SESSION_CLOSE_DRAIN_BOUND_MS = 30_000;
 
-/** The bound {@link setSessionCloseDrainBoundMs} set, which {@link sessionCloseDrainBoundMs} reads first. */
+/** The bound {@link setSessionCloseDrainBoundMs} set, for a test; the environment still wins over it. */
 let closeDrainBoundMs: number | undefined;
 
 /**
- * Set the bound every later close reads, or give it back to the default and the environment with `undefined`. For
- * a test or a bench that measures a close in a window of its own and sets no environment; a deployment sets
- * `OMP_SESSION_CLOSE_DRAIN_MS` instead.
+ * Set the bound every later close reads, or give it back with `undefined`. For a test or a bench that measures a
+ * close in a window of its own; each sets it and gives it back. Nothing in production code calls it, and
+ * `OMP_SESSION_CLOSE_DRAIN_MS` overrides it, so no module that sets it at load can keep a deployment from
+ * raising the bound.
  */
 export function setSessionCloseDrainBoundMs(ms: number | undefined): void {
 	closeDrainBoundMs = ms !== undefined && Number.isFinite(ms) && ms >= 0 ? ms : undefined;
 }
 
 /**
- * The close bound now: what {@link setSessionCloseDrainBoundMs} set, else the milliseconds
- * `OMP_SESSION_CLOSE_DRAIN_MS` names, else {@link SESSION_CLOSE_DRAIN_BOUND_MS}. Read at each close, and a value
- * that is not a number at or above zero is left out.
+ * The close bound now, and what named it: the milliseconds `OMP_SESSION_CLOSE_DRAIN_MS` names, else what
+ * {@link setSessionCloseDrainBoundMs} set, else {@link SESSION_CLOSE_DRAIN_BOUND_MS}. The environment comes
+ * first: it is the deployment's knob, and a bound nobody can raise is worse than one nobody can lower. Read at
+ * each close, and a value that is not a number at or above zero is left out.
  */
-export function sessionCloseDrainBoundMs(): number {
-	if (closeDrainBoundMs !== undefined) return closeDrainBoundMs;
+export function sessionCloseDrainBound(): { ms: number; from: "environment" | "setting" | "default" } {
 	const set = process.env.OMP_SESSION_CLOSE_DRAIN_MS;
-	if (set === undefined || set === "") return SESSION_CLOSE_DRAIN_BOUND_MS;
-	const ms = Number(set);
-	return Number.isFinite(ms) && ms >= 0 ? ms : SESSION_CLOSE_DRAIN_BOUND_MS;
+	if (set !== undefined && set !== "") {
+		const ms = Number(set);
+		if (Number.isFinite(ms) && ms >= 0) return { ms, from: "environment" };
+	}
+	if (closeDrainBoundMs !== undefined) return { ms: closeDrainBoundMs, from: "setting" };
+	return { ms: SESSION_CLOSE_DRAIN_BOUND_MS, from: "default" };
 }
 
-/** `work`'s end, or `"timeout"` once `ms` passed without one. `work` runs on, and the timer holds no process open. */
-function withinMs(work: Promise<unknown>, ms: number): Promise<"done" | "timeout"> {
-	const { promise, resolve, reject } = Promise.withResolvers<"done" | "timeout">();
+/** {@link sessionCloseDrainBound}'s milliseconds. */
+export function sessionCloseDrainBoundMs(): number {
+	return sessionCloseDrainBound().ms;
+}
+
+/** How often a bounded close wait looks at the claim it waits under ({@link withinMs}). */
+const CLOSE_CLAIM_POLL_MS = 100;
+
+/**
+ * `work`'s end, `"timeout"` once `ms` passed without one, or `"claimLost"` once `giveUp` says the claim this
+ * work waits under is gone. `work` runs on, and no timer holds the process open.
+ */
+function withinMs(
+	work: Promise<unknown>,
+	ms: number,
+	giveUp?: () => boolean,
+): Promise<"done" | "timeout" | "claimLost"> {
+	const { promise, resolve, reject } = Promise.withResolvers<"done" | "timeout" | "claimLost">();
 	const timer = setTimeout(() => resolve("timeout"), ms);
 	timer.unref();
+	const poll = giveUp
+		? setInterval(() => (giveUp() ? resolve("claimLost") : undefined), CLOSE_CLAIM_POLL_MS)
+		: undefined;
+	poll?.unref();
+	const end = () => {
+		clearTimeout(timer);
+		clearInterval(poll);
+	};
 	work.then(
 		() => {
-			clearTimeout(timer);
+			end();
 			resolve("done");
 		},
 		(err: unknown) => {
-			clearTimeout(timer);
+			end();
 			reject(err);
 		},
 	);
-	return promise;
+	return promise.finally(end);
 }
 
 /**
@@ -2849,9 +2878,11 @@ export class SessionCloseNotDrainedError extends Error {
 	constructor(
 		readonly paths: readonly string[],
 		readonly boundMs: number,
+		/** The wait that ran out: an operator must know which wait held, not only which path. */
+		readonly wait?: string,
 	) {
 		super(
-			`Session close gave up after ${boundMs} ms: the store still had a write queued on ${paths.join(", ")}, which may not have landed.`,
+			`Session close gave up after ${boundMs} ms${wait ? ` at ${wait}` : ""}: the store still had a write queued on ${paths.join(", ")}, which may not have landed. Those writes go on in the background, so a caller that exits on this loses them.`,
 		);
 		this.name = "SessionCloseNotDrainedError";
 	}
@@ -2975,10 +3006,10 @@ export class SessionManager {
 
 	#sessionId = "";
 	/**
-	 * Every session this manager went on from, by session id: the file it last left that session at,
-	 * and the order mark of that leave. See {@link getLeftSessions}.
+	 * Every file this manager went on from, by that file: the id the session there carried, and the order mark of
+	 * that leave. By file, not by id: one id can be carried by two files. See {@link getLeftSessions}.
 	 */
-	readonly #leftSessions = new Map<string, { file: string; mark: number }>();
+	readonly #leftSessions = new Map<string, { id: string; mark: number }>();
 	/** The order mark of the latest leave recorded in {@link #leftSessions}; 0 before any. */
 	#leftSessionsMark = 0;
 	/**
@@ -3076,6 +3107,10 @@ export class SessionManager {
 	 * is for the report of a close that gives up on a write, never for deciding which to wait for.
 	 */
 	readonly #pendingOwnWrites = new Set<{ settled: Promise<void>; path: string }>();
+	/** The refusal of the last close that ran out of its bound, which a later close answers with ({@link close}). */
+	#closeRefusal: SessionCloseNotDrainedError | undefined;
+	/** The work that close gave up waiting for, still running; a later close waits for it under its own bound. */
+	#closeOutstanding: Promise<void> | undefined;
 	/**
 	 * The unsaved entries a {@link newSession} refused to abandon, as the
 	 * entries generation and length then; a second call for the same entries
@@ -5407,17 +5442,18 @@ export class SessionManager {
 	 * Wait for every write this manager started that has not settled: its appends' confirmations and its whole-body
 	 * publishes ({@link #pendingOwnWrites}), whatever path each lands on. A write that one of them starts (the
 	 * append a published rewrite leaves) is waited for by the next pass: at most GAP_DRAIN_PASSES passes. Reports
-	 * no failure; each write reports its own (see {@link #noteDiskFailure}). `boundMs` ends the wait, and the
-	 * result then names the paths of the writes still unsettled; empty when every one of them settled.
+	 * no failure; each write reports its own (see {@link #noteDiskFailure}). `boundMs` ends the wait, and so does
+	 * `giveUp` (this session's claim gone); the result then names the paths of the writes still unsettled, and is
+	 * empty when every one of them settled.
 	 */
-	async #settleOwnWrites(boundMs: number): Promise<readonly string[]> {
+	async #settleOwnWrites(boundMs: number, giveUp?: () => boolean): Promise<readonly string[]> {
 		const deadline = Date.now() + Math.max(0, boundMs);
 		for (let pass = 0; pass < GAP_DRAIN_PASSES; pass++) {
 			const own = [...this.#pendingOwnWrites];
 			const pending = [...own.map(write => write.settled), ...this.#pendingAppendConfirmations];
 			if (pending.length === 0) return [];
 			const left = Math.max(0, deadline - Date.now());
-			if ((await withinMs(Promise.allSettled(pending), left)) === "timeout") return this.#unsettledOwnPaths();
+			if ((await withinMs(Promise.allSettled(pending), left, giveUp)) !== "done") return this.#unsettledOwnPaths();
 		}
 		return [];
 	}
@@ -8252,7 +8288,9 @@ export class SessionManager {
 		const switched: { left?: { id: string; file: string } } = {};
 		await this.#setSessionFileClaiming(sessionFile, options?.claim, switched);
 		const left = switched.left;
-		if (left && this.#sessionId !== left.id) this.#recordLeftSession(left.id, left.file);
+		// Keyed by the file, and recorded whatever the id: a switch to another file of the same session id leaves
+		// the first file behind all the same, and a subagent of it can still write there.
+		if (left) this.#recordLeftSession(left.id, left.file);
 		// The paths this switch left settle before it returns: the session left and each sibling or fork a move off it
 		// made, their writes and the releases of the claims that fence them. A drain of one path waits for that path
 		// alone, so the drains of this manager's current file during the switch no longer cover them; no other
@@ -8563,7 +8601,16 @@ export class SessionManager {
 			if (resolvedSessionFile !== requestedFile && this.#sessionDir === path.dirname(requestedFile)) {
 				this.#sessionDir = path.dirname(resolvedSessionFile);
 			}
+			const leavingFile = this.#sessionFile;
 			this.#sessionFile = resolvedSessionFile;
+			// Recorded at the assignment, not only where this switch returns: a failure after this line (a store
+			// that refuses the new file's first write) returns without reaching that recorder, and the file left
+			// behind would be in no close's wait, though a subagent of it can still write there. The record is
+			// keyed by the file, so the later call, which knows the session id this one can only guess, replaces
+			// this entry rather than adding a second.
+			if (leavingFile !== undefined && leavingFile !== resolvedSessionFile) {
+				this.#recordLeftSession(this.#sessionId, leavingFile);
+			}
 			// A move owed off the file it had is the session left's: the load below is judged afresh.
 			this.#moveOffOwed = undefined;
 			if (switching) {
@@ -10625,10 +10672,47 @@ export class SessionManager {
 	async close(): Promise<void> {
 		this.#dropStartedSessionFile();
 		this.#closes++;
+		// A close after one that gave up does not close a second time: the cleanup ran then, and the writes it
+		// gave up on are still on their way. It waits for THOSE under a bound of its own, and reports the same
+		// refusal when they have still not settled.
+		const outstanding = this.#closeOutstanding;
+		if (outstanding && this.#closeRefusal) {
+			const again = sessionCloseDrainBoundMs();
+			if (
+				(await withinMs(outstanding, again, () => this.#storage.sessionClaimLost?.(this.#sessionId) === true)) ===
+				"done"
+			) {
+				this.#closeOutstanding = undefined;
+				this.#closeRefusal = undefined;
+				return;
+			}
+			throw this.#closeRefusal;
+		}
 		const closeBoundMs = sessionCloseDrainBoundMs();
 		const closeDeadline = Date.now() + closeBoundMs;
 		/** What is left of the close's bound, which every wait of this close runs under. */
 		const leftMs = () => Math.max(0, closeDeadline - Date.now());
+		/** The wait that ran out first, named in the report: which wait held is what an operator must know. */
+		let expiredWait: string | undefined;
+		/** Work this close gave up waiting for; it runs on, and a later close waits for it rather than redoing it. */
+		const abandoned: Array<Promise<unknown>> = [];
+		/**
+		 * Whether this session's claim is gone, as the store reports it: the lease expired or another process
+		 * took it. No write of this session can land validly then, so a wait on one ends at once.
+		 */
+		const claimGone = () => this.#storage.sessionClaimLost?.(this.#sessionId) === true;
+		/**
+		 * `work`'s end under what is left of this close's one deadline. `what` names the wait in the report. Work
+		 * that did not end is kept ({@link #closeOutstanding}) and runs on: it is neither cancelled nor dropped.
+		 */
+		const within = async (what: string, work: Promise<unknown>): Promise<"done" | "timeout" | "claimLost"> => {
+			const outcome = await withinMs(work, leftMs(), claimGone);
+			if (outcome !== "done") {
+				expiredWait ??= `${what} (${outcome === "claimLost" ? "the session's claim is gone" : "the close's bound"})`;
+				abandoned.push(work);
+			}
+			return outcome;
+		};
 		/** What no wait of this close settled, by the bound it gave up at: the close reports it rather than landing. */
 		let notDrained: readonly string[] = [];
 		const dropping = this.#pendingDrop?.settled.promise;
@@ -10636,8 +10720,8 @@ export class SessionManager {
 			const closing = this.#closingPath();
 			return closing ? [closing] : [];
 		};
-		if (dropping && (await withinMs(dropping, leftMs())) === "timeout") notDrained = closingNow();
-		if (this.#scopeLoad && (await withinMs(this.#scopeSettled(), leftMs())) === "timeout") {
+		if (dropping && (await within("the drop of this session", dropping)) !== "done") notDrained = closingNow();
+		if (this.#scopeLoad && (await within("the scope load", this.#scopeSettled())) !== "done") {
 			notDrained = [...new Set([...notDrained, ...closingNow()])];
 		}
 		if (!this.#persist) {
@@ -10653,7 +10737,12 @@ export class SessionManager {
 			// drain of the file it closes. A write the store never settles would hold it for ever, so it runs under
 			// the bound too; what it still waits for is reported below, and goes on in the background.
 			const locked = this.#closeLocked();
-			if ((await withinMs(locked, leftMs())) === "timeout") {
+			if (
+				(await within(
+					"the close's own work: its last publish, its writer and the drain of the file it closes",
+					locked,
+				)) !== "done"
+			) {
 				void locked.catch(() => undefined);
 				notDrained = this.#unsettledOwnPaths();
 				const closing = this.#closingPath();
@@ -10671,7 +10760,7 @@ export class SessionManager {
 				!this.#exclusiveStop &&
 				this.#shouldHaveSessionFile()
 			) {
-				await this.#hold();
+				await within("the hold of the transcript a failed close keeps", this.#hold());
 				// SQLSTATE 25P03 is this process's own stall in an open transaction, not a store that refuses
 				// writes: a sealed session (a dispose's close, which an exit can follow at once) sends its held
 				// transcript once more now rather than only after another write lands on the store. The close
@@ -10705,23 +10794,45 @@ export class SessionManager {
 			// Every write this manager started settles here, whatever file it lands on: the file this manager holds
 			// now, and one it left with a write still on the wire (a branch: see createBranchedSession). A write
 			// another writer of those files began is covered below as that file's session, not as this one's write.
-			for (const path of await this.#settleOwnWrites(leftMs())) unsettled.add(path);
+			for (const path of await this.#settleOwnWrites(leftMs(), claimGone)) unsettled.add(path);
 			// SQL storage deletes its lease row after the release, giving up after
 			// 2 s; waiting for it lets a clean exit free the session at once. The
 			// release reports its own failure, and every write settled above.
 			const closingPath = this.#closingPath();
-			const drained = await withinMs(this.#storage.drain(closingPath).catch(() => undefined), leftMs());
-			if (drained === "timeout" && closingPath) unsettled.add(closingPath);
+			// The first refusal any drain of this close takes, logged once below. A refusal the drain of the
+			// closing path takes is the store's last report of it, and one of another session's path can reach no
+			// other reader either; a store whose drain rejects may not fail the close from here, which would drop
+			// what the close is already reporting and hand its caller the scan's error instead.
+			let refused: unknown;
+			const drained = await within(
+				`the drain of ${closingPath ?? "the session this close holds"}`,
+				this.#storage.drain(closingPath).catch((error: unknown) => {
+					refused ??= error;
+				}),
+			);
+			if (drained !== "done" && closingPath) unsettled.add(closingPath);
 			// The sessions this manager had, with their subagents' transcripts: a subagent writes into the session
 			// its parent held when the subagent started, and the parent can leave that session (`/new`, a fork, a
 			// branch, a switch) while such a write is still on the wire. The process may exit once this close
 			// returns, so the close waits for those writes although none is on the file it holds now.
-			for (const path of await this.#drainOwnSessions(leftMs())) unsettled.add(path);
+			for (const path of await this.#drainOwnSessions(leftMs(), claimGone, {
+				onRefusal: error => (refused ??= error),
+				within,
+				noteWait: what => (expiredWait ??= `${what} (the close's bound)`),
+			})) {
+				unsettled.add(path);
+			}
+			if (refused !== undefined) {
+				logger.warn("The session store refused a write, maybe another session's, before a session closed", {
+					closed: closingPath ? [closingPath] : [],
+					error: toError(refused).message,
+				});
+			}
 			if (unsettled.size > 0) {
 				notDrained = [...unsettled];
 				// At error level: a deadline nobody sees is the same hold with another ending.
 				logger.error(
-					`session close gave up after ${closeBoundMs} ms with writes still queued on ${notDrained.join(", ")}`,
+					`session close gave up after ${closeBoundMs} ms at ${expiredWait ?? "a wait of its own"} with writes still queued on ${notDrained.join(", ")}`,
 				);
 			}
 			this.#forgetMoveOffs();
@@ -10733,27 +10844,62 @@ export class SessionManager {
 		this.#releaseHeldPaths();
 		// Those sends write to the same store, so they run under what is left of this close's bound as well.
 		const sending = SessionManager.#sendRefusedSessions(this.#storage, this);
-		if ((await withinMs(sending, leftMs())) === "timeout") {
+		if ((await within("the sends of the sessions this store refused", sending)) !== "done") {
 			void sending.catch(() => undefined);
 			notDrained = [...new Set([...notDrained, ...closingNow()])];
 		}
 		// The cleanup above ran, so the process may exit; what it may not do is take this close for a clean one
 		// while a write of these sessions is still on the wire with no sign it will ever settle.
-		if (notDrained.length > 0) throw new SessionCloseNotDrainedError(notDrained, closeBoundMs);
+		if (notDrained.length > 0) throw this.#gaveUpClosing(notDrained, closeBoundMs, expiredWait, abandoned);
+	}
+
+	/**
+	 * The refusal a close that ran out of its bound reports, and the record a later close answers from: the work
+	 * this close gave up waiting for runs on, so a second close waits for THAT under its own bound rather than
+	 * closing a second time, and reports this same refusal when it has still not settled.
+	 */
+	#gaveUpClosing(
+		paths: readonly string[],
+		boundMs: number,
+		wait: string | undefined,
+		abandoned: ReadonlyArray<Promise<unknown>>,
+	): SessionCloseNotDrainedError {
+		const refusal = new SessionCloseNotDrainedError(paths, boundMs, wait);
+		this.#closeRefusal = refusal;
+		const outstanding = [...abandoned, ...this.#closeOutstandingWork()];
+		this.#closeOutstanding = Promise.allSettled(outstanding).then(() => undefined);
+		return refusal;
+	}
+
+	/** The writes a close that gave up left behind, for the wait a later close takes on them. */
+	#closeOutstandingWork(): ReadonlyArray<Promise<unknown>> {
+		return [...this.#pendingOwnWrites].map(own => own.settled);
 	}
 
 	/**
 	 * Wait until one look at the store finds no write queued on the session this manager closes, on the sessions
-	 * it left, or on their subagents' transcripts, for at most `boundMs`; the result names what was still queued
-	 * then, and is empty when a look found none. A store that queues writes and has no `drainSessions`
-	 * ({@link SessionStorage.drainSessions}) is drained as a whole instead, which waits for every session on it.
-	 * Reports no failure: each write's own failure stays for its path's drain.
+	 * it left, or on their subagents' transcripts, for at most `boundMs`, and no longer than `giveUp` allows; the
+	 * result names what was still queued then, and is empty when a look found none. A store that queues writes
+	 * and has no `drainSessions` ({@link SessionStorage.drainSessions}) is drained as a whole instead, which
+	 * waits for every session on it. A refusal either drain takes goes to `onRefusal` rather than failing this
+	 * close: no other drain sees it after this one took it, and it may be another session's.
 	 *
 	 * The limit, which `drainSessions`'s own rows state: a write of a left session that another manager of this
 	 * process began after this one left it is waited for too, since the store knows writes by path, not by the
 	 * manager that began them. The bound holds that wait, as it holds every other.
 	 */
-	async #drainOwnSessions(boundMs: number): Promise<readonly string[]> {
+	async #drainOwnSessions(
+		boundMs: number,
+		giveUp?: () => boolean,
+		hooks?: {
+			onRefusal?: (error: unknown) => void;
+			/** The close's own named wait; without it the whole-store drain is waited for under `boundMs` alone. */
+			within?: (what: string, work: Promise<unknown>) => Promise<"done" | "timeout" | "claimLost">;
+			/** Name a wait that ran out without a promise of its own to hand over (the scan's own bound). */
+			noteWait?: (what: string) => void;
+		},
+	): Promise<readonly string[]> {
+		const onRefusal = hooks?.onRefusal;
 		const sessions = () => {
 			const files = new Set<string>();
 			const closing = this.#closingPath();
@@ -10761,12 +10907,34 @@ export class SessionManager {
 			for (const { file } of this.getLeftSessions()) files.add(file);
 			return [...files];
 		};
+		const deadline = Date.now() + Math.max(0, boundMs);
+		const leftMs = () => Math.max(0, deadline - Date.now());
+		const wholeStore = async (why: string): Promise<readonly string[]> => {
+			const whole = this.#storage.drain().catch((error: unknown) => {
+				onRefusal?.(error);
+			});
+			const outcome = hooks?.within
+				? await hooks.within(`the whole-store drain ${why}`, whole)
+				: await withinMs(whole, leftMs(), giveUp);
+			return outcome !== "done" ? sessions() : [];
+		};
 		const drainSessions = this.#storage.drainSessions;
-		if (!drainSessions) {
-			const whole = this.#storage.drain().catch(() => undefined);
-			return (await withinMs(whole, boundMs)) === "timeout" ? sessions() : [];
-		}
-		return await drainSessions.call(this.#storage, sessions, { boundMs }).catch(() => []);
+		if (!drainSessions) return await wholeStore("of a store with no session scan");
+		// A scan that stopped before its paths went quiet has established nothing, so the store is drained whole
+		// after it, as it is for a store with no scan at all; a close that only logged such a failure would return
+		// with a write of its own still queued. A failure the scan collected once its paths were quiet carries its
+		// own mark, and needs no second drain: the per-path wait stands.
+		const scanned = await drainSessions.call(this.#storage, sessions, { boundMs: leftMs(), giveUp }).then(
+			paths => ({ paths, finished: true }),
+			(error: unknown) => {
+				onRefusal?.(error);
+				return { paths: [] as readonly string[], finished: sessionScanReported(error) };
+			},
+		);
+		// The scan's own bound is this close's: paths it hands back are paths it left busy when that bound ran
+		// out. Named here, so the report says which wait held and on what.
+		if (scanned.paths.length > 0) hooks?.noteWait?.(`the session scan of ${scanned.paths.join(", ")}`);
+		return scanned.finished ? scanned.paths : await wholeStore("after a session scan that stopped");
 	}
 
 	#releaseSessionClaim(): void {
@@ -12248,14 +12416,16 @@ export class SessionManager {
 	 */
 	getLeftSessions(since = 0): Array<{ id: string; file: string }> {
 		const left: Array<{ id: string; file: string; mark: number }> = [];
-		for (const [id, { file, mark }] of this.#leftSessions) if (mark > since) left.push({ id, file, mark });
+		for (const [file, { id, mark }] of this.#leftSessions) if (mark > since) left.push({ id, file, mark });
 		return left.sort((a, b) => a.mark - b.mark).map(({ id, file }) => ({ id, file }));
 	}
 
 	/**
-	 * Record that this manager left the session `id`, last written at `file`. A transcript adopted under a refused
-	 * claim that no follow has forked or moved yet ({@link #heldAdoptionFile}) was never this manager's: leaving it
-	 * (`/new`, `/fork`, a branch) records nothing.
+	 * Record that this manager left the session `id`, last written at `file`. Recorded by file: one id can be
+	 * carried by two files (a copy, a file whose name supplies no id), and a subagent writes under the file, so
+	 * keying by id would let a second departure of that id drop the first file from the record. A transcript
+	 * adopted under a refused claim that no follow has forked or moved yet ({@link #heldAdoptionFile}) was never
+	 * this manager's: leaving it (`/new`, `/fork`, a branch) records nothing.
 	 */
 	#recordLeftSession(id: string, file: string | undefined): void {
 		if (!id || !file) return;
@@ -12263,7 +12433,7 @@ export class SessionManager {
 			this.#heldAdoptionFile = undefined;
 			return;
 		}
-		this.#leftSessions.set(id, { file, mark: ++this.#leftSessionsMark });
+		this.#leftSessions.set(file, { id, mark: ++this.#leftSessionsMark });
 	}
 
 	getSessionFile(): string | undefined {

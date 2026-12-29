@@ -7,7 +7,7 @@
  * flush or close. A drain with no path reports the first failure of any path. Also which queued writes a drain of one
  * path and a session manager's close wait for, and how long a close waits for a write that never settles.
  */
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, spyOn } from "bun:test";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import {
 	IndexedSessionStorage,
@@ -17,10 +17,13 @@ import {
 } from "@oh-my-pi/pi-coding-agent/session/indexed-session-storage";
 import {
 	SESSION_CLOSE_DRAIN_BOUND_MS,
-	SessionCloseNotDrainedError,
+	sessionCloseDrainBound,
 	sessionCloseDrainBoundMs,
+	SessionCloseNotDrainedError,
 	SessionManager,
+	setSessionCloseDrainBoundMs,
 } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { logger } from "@oh-my-pi/pi-utils";
 import { nextTurn, until } from "../helpers/refusing-session-stores";
 
 /**
@@ -62,14 +65,18 @@ class PathFailingBackend implements SessionStorageBackend {
 		return {
 			waiting: () => hold.waiting,
 			release: () => {
-				this.#holds.delete(path);
+				// Only its own hold: a chain takes the next hold on the path before it lets this one go.
+				if (this.#holds.get(path) === hold) this.#holds.delete(path);
 				hold.gate.resolve();
 			},
 		};
 	}
 
+	/** When set, the store's open waits for it: a storage that opens on its first use. */
+	openGate: PromiseWithResolvers<void> | undefined;
+
 	init(): Promise<void> {
-		return Promise.resolve();
+		return this.openGate ? this.openGate.promise : Promise.resolve();
 	}
 
 	loadIndex(): Promise<Iterable<SessionStorageIndexEntry>> {
@@ -91,6 +98,13 @@ class PathFailingBackend implements SessionStorageBackend {
 			this.heldFulls++;
 			await this.#gate.promise;
 			this.holding--;
+		}
+		// A hold on the path holds a whole-body write as it holds an append: a chain of atomic writes waits here.
+		const hold = this.#holds.get(path);
+		if (hold) {
+			hold.waiting++;
+			await hold.gate.promise;
+			hold.waiting--;
 		}
 		this.#write(path);
 		this.files.set(path, content);
@@ -883,26 +897,197 @@ describe("SessionManager.close's bound on what it waits for", () => {
 		);
 	}
 
-	it("reads the production default, and the setting when it names one", () => {
-		// If this regresses, the bench and the rows below set a bound the close does not read, and every row that
-		// states the bound passes while the close waits for as long as the default allows.
+	it("is 30 s by default, and the environment wins over a bound code set", () => {
+		// If this regresses, a module that sets the bound at load keeps a deployment from raising it (a bound
+		// nobody can raise is worse than one nobody can lower), or a bench sets a bound the close does not read
+		// and every row below passes while the close waits as long as the default allows.
 		const before = process.env.OMP_SESSION_CLOSE_DRAIN_MS;
 		try {
 			delete process.env.OMP_SESSION_CLOSE_DRAIN_MS;
-			const byDefault = sessionCloseDrainBoundMs();
-			process.env.OMP_SESSION_CLOSE_DRAIN_MS = "250";
-			const set = sessionCloseDrainBoundMs();
+			setSessionCloseDrainBoundMs(undefined);
+			const byDefault = sessionCloseDrainBound();
+			setSessionCloseDrainBoundMs(1_000);
+			const bySetting = sessionCloseDrainBound();
+			process.env.OMP_SESSION_CLOSE_DRAIN_MS = "60000";
+			const byEnvironmentOverSetting = sessionCloseDrainBound();
 			process.env.OMP_SESSION_CLOSE_DRAIN_MS = "not a number";
-			const nonsense = sessionCloseDrainBoundMs();
-			expect({ byDefault, set, nonsense }).toEqual({
-				byDefault: SESSION_CLOSE_DRAIN_BOUND_MS,
-				set: 250,
-				nonsense: SESSION_CLOSE_DRAIN_BOUND_MS,
+			const nonsense = sessionCloseDrainBound();
+			setSessionCloseDrainBoundMs(undefined);
+			delete process.env.OMP_SESSION_CLOSE_DRAIN_MS;
+			expect({
+				production: SESSION_CLOSE_DRAIN_BOUND_MS,
+				byDefault,
+				bySetting,
+				byEnvironmentOverSetting,
+				nonsense: nonsense.ms,
+			}).toEqual({
+				production: 30_000,
+				byDefault: { ms: 30_000, from: "default" },
+				bySetting: { ms: 1_000, from: "setting" },
+				byEnvironmentOverSetting: { ms: 60_000, from: "environment" },
+				nonsense: 1_000,
 			});
+		} finally {
+			setSessionCloseDrainBoundMs(undefined);
+			if (before === undefined) delete process.env.OMP_SESSION_CLOSE_DRAIN_MS;
+			else process.env.OMP_SESSION_CLOSE_DRAIN_MS = before;
+		}
+	});
+
+	it("reports what it gave up on: the rejection names the paths and an error line says so", async () => {
+		// The report, not the timeout, is what makes a bounded close safe to ship: a close that returns inside the
+		// bound with the write gone and says nothing is a silent loss. If this regresses, a caller cannot tell a
+		// close that stored everything from one that gave up.
+		await withBound(async () => {
+			const { backend, storage } = await indexedStore();
+			const manager = SessionManager.create("/cwd", "/sessions/main", storage, { suppressBreadcrumb: true });
+			manager.appendMessage({ role: "user", content: "a question", timestamp: Date.now() });
+			manager.appendMessage(assistant("an answer"));
+			await manager.flush();
+			const file = manager.getSessionFile() as string;
+			backend.held = file;
+			backend.holdsFull = true;
+			const rewriting = manager.rewriteEntries().catch(() => undefined);
+			await until(() => backend.holding > 0, "this manager's own whole-body write reaching the backend");
+			const errors: string[] = [];
+			const logged = spyOn(logger, "error").mockImplementation((...args: unknown[]) => {
+				errors.push(args.map(arg => String(arg)).join(" "));
+			});
+			let failure: unknown;
+			try {
+				failure = await failureOf(manager.close());
+			} finally {
+				logged.mockRestore();
+				backend.release();
+				await rewriting;
+			}
+			expect({
+				rejected: failure instanceof SessionCloseNotDrainedError,
+				namesPath: failure instanceof SessionCloseNotDrainedError ? failure.paths.includes(file) : [],
+				saysSoAtErrorLevel: errors.filter(line => line.includes(file) && line.includes("gave up")).length,
+			}).toEqual({ rejected: true, namesPath: true, saysSoAtErrorLevel: 1 });
+		});
+	});
+
+	it("waits for a write that never settles while the claim is valid, and ends at the bound", async () => {
+		// The shape of the hold this fixes: the session's claim was valid the whole time, the write never settled,
+		// and nothing ended the wait. If this regresses, that close waits for as long as the store does.
+		await withBound(async () => {
+			const { backend, storage } = await indexedStore();
+			// A store that answers "the claim is still ours" at every look, as a heartbeat that keeps succeeding does.
+			Object.defineProperty(storage, "sessionClaimLost", { value: () => false, configurable: true });
+			const manager = SessionManager.create("/cwd", "/sessions/main", storage, { suppressBreadcrumb: true });
+			manager.appendMessage({ role: "user", content: "a question", timestamp: Date.now() });
+			manager.appendMessage(assistant("an answer"));
+			await manager.flush();
+			const file = manager.getSessionFile() as string;
+			backend.held = file;
+			backend.holdsFull = true;
+			const rewriting = manager.rewriteEntries().catch(() => undefined);
+			await until(() => backend.holding > 0, "this manager's own whole-body write reaching the backend");
+			const started = Date.now();
+			const failure = await failureOf(manager.close());
+			const tookMs = Date.now() - started;
+			backend.release();
+			await rewriting;
+			expect({
+				named: failure instanceof SessionCloseNotDrainedError ? failure.paths.includes(file) : failure,
+				waitedForTheBound: tookMs >= BOUND_MS,
+				withinCeiling: tookMs < CEILING_MS,
+			}).toEqual({ named: true, waitedForTheBound: true, withinCeiling: true });
+		});
+	});
+
+	it("gives up before the bound once the store says this session's claim is gone", async () => {
+		// No write of a session whose claim another process took can land validly, so waiting out the bound only
+		// delays the exit. If this regresses, every lost claim costs a whole bound.
+		const before = process.env.OMP_SESSION_CLOSE_DRAIN_MS;
+		process.env.OMP_SESSION_CLOSE_DRAIN_MS = String(CEILING_MS * 4);
+		try {
+			const { backend, storage } = await indexedStore();
+			let lost = false;
+			Object.defineProperty(storage, "sessionClaimLost", { value: () => lost, configurable: true });
+			const manager = SessionManager.create("/cwd", "/sessions/main", storage, { suppressBreadcrumb: true });
+			manager.appendMessage({ role: "user", content: "a question", timestamp: Date.now() });
+			manager.appendMessage(assistant("an answer"));
+			await manager.flush();
+			const file = manager.getSessionFile() as string;
+			backend.held = file;
+			backend.holdsFull = true;
+			const rewriting = manager.rewriteEntries().catch(() => undefined);
+			await until(() => backend.holding > 0, "this manager's own whole-body write reaching the backend");
+			const started = Date.now();
+			const closing = failureOf(manager.close());
+			lost = true;
+			const failure = await closing;
+			const tookMs = Date.now() - started;
+			backend.release();
+			await rewriting;
+			expect({
+				named: failure instanceof SessionCloseNotDrainedError ? failure.paths.includes(file) : failure,
+				wellInsideTheBound: tookMs < CEILING_MS,
+			}).toEqual({ named: true, wellInsideTheBound: true });
 		} finally {
 			if (before === undefined) delete process.env.OMP_SESSION_CLOSE_DRAIN_MS;
 			else process.env.OMP_SESSION_CLOSE_DRAIN_MS = before;
 		}
+	});
+
+	it("ends at the bound although a writer of a matching path queues a new write before each one settles", async () => {
+		// Scan starvation: a writer that always has one write in flight on a path the close's scan matches keeps
+		// that scan busy for ever. If this regresses, one busy writer holds every close of this process.
+		await withBound(async () => {
+			const { backend, storage } = await indexedStore();
+			const manager = SessionManager.create("/cwd", "/sessions/main", storage, { suppressBreadcrumb: true });
+			manager.appendMessage({ role: "user", content: "a question", timestamp: Date.now() });
+			manager.appendMessage(assistant("an answer"));
+			await manager.flush();
+			const file = manager.getSessionFile() as string;
+			const worker = `${file.slice(0, -".jsonl".length)}/Busy.jsonl`;
+			await storage.writeTextAtomic(worker, "busy\n");
+			let chaining = true;
+			let queued = 0;
+			// Each write takes its place in the path's write order as it is called, and the next is queued while the
+			// one before it is still held: no look the close takes finds the path empty, so only the bound ends it.
+			// (A writer's append would not do: it sits in the writer until it is flushed, so a look between two of
+			// them can find the path idle and the close can land, which is this row passing for the wrong reason.)
+			const queuedWrites: Array<Promise<unknown>> = [];
+			const queue = () => {
+				queued += 1;
+				queuedWrites.push(storage.writeTextAtomic(worker, `line ${queued}\n`).catch(() => undefined));
+			};
+			const chain = (async () => {
+				let hold = backend.hold(worker);
+				queue();
+				await until(() => hold.waiting() > 0, "the busy writer's first write reaching the backend");
+				while (chaining) {
+					const next = backend.hold(worker);
+					queue();
+					hold.release();
+					hold = next;
+					await until(
+						() => hold.waiting() > 0 || !chaining,
+						"the next write of the busy writer reaching the backend",
+					);
+				}
+				hold.release();
+				await Promise.allSettled(queuedWrites);
+			})();
+			const errors = spyOn(logger, "error").mockImplementation(() => undefined);
+			const started = Date.now();
+			const failure = await failureOf(manager.close());
+			const tookMs = Date.now() - started;
+			chaining = false;
+			await chain;
+			const lines = errors.mock.calls.map(call => String(call[0]));
+			errors.mockRestore();
+			expect({
+				chained: queued >= 8,
+				named: failure instanceof SessionCloseNotDrainedError ? failure.paths.includes(worker) : failure,
+				logged: lines.some(line => line.includes(worker)),
+				withinCeiling: tookMs < CEILING_MS,
+			}).toEqual({ chained: true, named: true, logged: true, withinCeiling: true });
+		});
 	});
 
 	it("returns within the bound and names its own write that never settles", async () => {
@@ -957,6 +1142,123 @@ describe("SessionManager.close's bound on what it waits for", () => {
 				named: failure instanceof SessionCloseNotDrainedError ? failure.paths.includes(former) : failure,
 				withinCeiling: tookMs < CEILING_MS,
 			}).toEqual({ named: true, withinCeiling: true });
+		});
+	});
+
+	it("ends at the bound when a store with no session scan never settles a write", async () => {
+		// The whole-store drain a store without `drainSessions` falls back to is a wait like any other: unbounded,
+		// it holds the close for as long as that store does. If this regresses, one such store hangs every exit.
+		await withBound(async () => {
+			const { backend, storage } = await indexedStore();
+			Object.defineProperty(storage, "drainSessions", { configurable: true, value: undefined });
+			const manager = SessionManager.create("/cwd", "/sessions/main", storage, { suppressBreadcrumb: true });
+			manager.appendMessage({ role: "user", content: "a question", timestamp: Date.now() });
+			manager.appendMessage(assistant("an answer"));
+			await manager.flush();
+			const file = manager.getSessionFile() as string;
+			const worker = `${file.slice(0, -".jsonl".length)}/Busy.jsonl`;
+			const { waiting, release } = backend.hold(worker);
+			storage.openWriter(worker).appendSync?.("a line that never settles\n");
+			await until(() => waiting() > 0, "the subagent's append reaching the backend");
+			const started = Date.now();
+			const failure = await failureOf(manager.close());
+			const tookMs = Date.now() - started;
+			release();
+			expect({
+				rejected: failure instanceof SessionCloseNotDrainedError,
+				namesTheWait: failure instanceof SessionCloseNotDrainedError ? (failure.wait ?? "") : "",
+				withinCeiling: tookMs < CEILING_MS,
+			}).toEqual({
+				rejected: true,
+				namesTheWait: expect.stringContaining("whole-store drain of a store with no session scan"),
+				withinCeiling: true,
+			});
+		});
+	});
+
+	it("ends at the bound when the session scan stops and the whole-store drain after it never settles", async () => {
+		// A scan that rejects has established nothing, so the close drains the store whole after it. That second
+		// drain is the wait this row covers: bounded, or a refusing scan trades one unbounded wait for another.
+		await withBound(async () => {
+			const { backend, storage } = await indexedStore();
+			Object.defineProperty(storage, "drainSessions", {
+				configurable: true,
+				value: () => Promise.reject(new Error("the scan stopped")),
+			});
+			const manager = SessionManager.create("/cwd", "/sessions/main", storage, { suppressBreadcrumb: true });
+			manager.appendMessage({ role: "user", content: "a question", timestamp: Date.now() });
+			manager.appendMessage(assistant("an answer"));
+			await manager.flush();
+			const file = manager.getSessionFile() as string;
+			const worker = `${file.slice(0, -".jsonl".length)}/Busy.jsonl`;
+			const { waiting, release } = backend.hold(worker);
+			storage.openWriter(worker).appendSync?.("a line that never settles\n");
+			await until(() => waiting() > 0, "the subagent's append reaching the backend");
+			const started = Date.now();
+			const failure = await failureOf(manager.close());
+			const tookMs = Date.now() - started;
+			release();
+			expect({
+				rejected: failure instanceof SessionCloseNotDrainedError,
+				namesTheWait: failure instanceof SessionCloseNotDrainedError ? (failure.wait ?? "") : "",
+				withinCeiling: tookMs < CEILING_MS,
+			}).toEqual({
+				rejected: true,
+				namesTheWait: expect.stringContaining("after a session scan that stopped"),
+				withinCeiling: true,
+			});
+		});
+	});
+
+	it("returns with every write on disk when no wait is stuck, and a second close after one that gave up waits for the same work", async () => {
+		// The control for every row above: with nothing held, the close lands inside the bound and the store has
+		// the lines. And the second half of the bound's contract: a close after one that gave up does not close
+		// again, it waits for the work the first gave up on, under a bound of its own, and lands when it settles.
+		await withBound(async () => {
+			const { backend, storage } = await indexedStore();
+			const manager = SessionManager.create("/cwd", "/sessions/main", storage, { suppressBreadcrumb: true });
+			manager.appendMessage({ role: "user", content: "a question", timestamp: Date.now() });
+			manager.appendMessage(assistant("an answer"));
+			await manager.flush();
+			const file = manager.getSessionFile() as string;
+			const worker = `${file.slice(0, -".jsonl".length)}/Busy.jsonl`;
+			const hold = backend.hold(worker);
+			storage.openWriter(worker).appendSync?.("the subagent's last line\n");
+			await until(() => hold.waiting() > 0, "the subagent's append reaching the backend");
+			const gaveUp = await failureOf(manager.close());
+			hold.release();
+			// The write the first close gave up on lands now; the second close waits for it rather than redoing
+			// the close, and returns.
+			const again = await failureOf(manager.close());
+			expect({
+				first: gaveUp instanceof SessionCloseNotDrainedError,
+				second: again,
+				stored: backend.files.get(worker)?.includes("the subagent's last line") ?? false,
+				journal: (backend.files.get(file) ?? "").includes("an answer"),
+			}).toEqual({ first: true, second: undefined, stored: true, journal: true });
+		});
+	});
+
+	it("waits for a write begun while the store's first open was still pending", async () => {
+		// A write called before the store opened waits for that open. If it takes its place in the path's write
+		// order only after the wait, a look meanwhile finds neither queue holding it, reports the path drained and
+		// lets a close land with the write still to come: the loss this close is for, one step earlier.
+		const backend = new PathFailingBackend();
+		backend.openGate = Promise.withResolvers<void>();
+		const storage = new IndexedSessionStorage(backend);
+		storage.openOnFirstUse();
+		const file = "/sessions/2026-12-29T00-00-00-000Z_01a2f000-0000-7000-8000-00000000000b.jsonl";
+		const write = storage.writeTextAtomic(file, "a body the open still holds\n").catch(() => undefined);
+		const beforeOpen = backend.files.has(file);
+		// The look happens while the open is still pending: what it reads now is what a close would read.
+		const draining = storage.drainSessions(() => [file], { boundMs: CEILING_MS });
+		backend.openGate.resolve();
+		const unsettled = await draining;
+		await write;
+		expect({ beforeOpen, unsettled, stored: backend.files.get(file) }).toEqual({
+			beforeOpen: false,
+			unsettled: [],
+			stored: "a body the open still holds\n",
 		});
 	});
 });

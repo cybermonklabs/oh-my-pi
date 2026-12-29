@@ -1253,14 +1253,16 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 		for (const heldFormer of [true, false]) {
 			it(
 				heldFormer
-					? "returns while a new writer of the session it left holds that session"
+					? "waits, under the close's bound, for a new writer's hold on the session it left"
 					: "returns while another writer holds a session it never opened",
 				async () => {
-					// The switch drained the session it left, so this manager owes that file nothing: whoever writes it
-					// next writes for itself. A close that waited for the file's writes instead of its own would stay
-					// pending for as long as the new writer holds it, and an agent's exit would wait with it. The
-					// second case, a file this manager never opened, is the control the finding was read against: a
-					// close that returns there and not here is waiting on the path, not on its own write.
+					// A subagent of the file this manager left can still write there after the switch, and the
+					// process may exit once this close returns, so the close waits for that file's writes: for a
+					// write another writer of it began too, since the store knows a write by its path, not by the
+					// manager that began it. That wait is not without end: it runs under the close's bound
+					// (SESSION_CLOSE_DRAIN_BOUND_MS), and the close then names the path and rejects.
+					// The second case, a file this manager never opened, is the control: a close that waits there
+					// as well would be waiting for the whole store again, which is the 96-minute hold.
 					await using db = await openLeaseDb(adapter, url ?? "");
 					const parentId = Bun.randomUUIDv7();
 					const workerId = Bun.randomUUIDv7();
@@ -1327,7 +1329,7 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 					expect({
 						closedWhileHeld,
 						republished: (await db.row(held))?.content.includes(hash),
-					}).toEqual({ closedWhileHeld: true, republished: true });
+					}).toEqual({ closedWhileHeld: !heldFormer, republished: true });
 				},
 				60_000,
 			);

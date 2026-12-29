@@ -1082,11 +1082,15 @@ export interface SessionStorage {
 	 * subagents' transcripts. `files` is called again at each look, so a session or a write added during a wait
 	 * counts too. A write of any other session is not waited for. Reports no failure and takes none: each stays for
 	 * its own path's {@link drain}. For an owner that closes, after which the process may exit, so the wait is
-	 * bounded: `boundMs` ends it, and the result names the session files that still had a write queued then (empty
-	 * when the look found none). A store whose writes are complete when the call returns omits this method, and a
-	 * store that queues writes and omits it is drained as a whole at a close.
+	 * bounded: `boundMs` ends it, and so does `giveUp` (the caller's claim on the session is gone, so no write of
+	 * it can land validly). The result names the session files that still had a write queued then (empty when the
+	 * look found none). A store whose writes are complete when the call returns omits this method, and a store that
+	 * queues writes and omits it is drained as a whole at a close.
 	 */
-	drainSessions?(files: () => readonly string[], options?: { boundMs?: number }): Promise<readonly string[]>;
+	drainSessions?(
+		files: () => readonly string[],
+		options?: { boundMs?: number; giveUp?: () => boolean },
+	): Promise<readonly string[]>;
 	/**
 	 * Wait until this storage may queue more transcript appends. Returns `undefined` at once, with nothing to
 	 * await, while the appends it has queued and not yet settled are at or under the point where its turns start

@@ -127,18 +127,21 @@ describe("a switch to another file of the same session id, on a store that claim
 		await rm(dir, { recursive: true, force: true });
 	});
 
-	it("keeps the id and records nothing as left, and its last close waits for a subagent write under the first file", async () => {
+	it("keeps the id, records the file it left, and its last close waits for a subagent write under that file", async () => {
+		// The record is keyed by the file, not by the session id, so a switch between two files of one id leaves
+		// the first file behind in the record: a subagent of it writes there, and this close waits for that write.
+		// (This cell read `left: []` when the record was keyed by id; that expectation was the loss, not the fix.)
 		const backend = new HeldBackend(HELD);
 		const storage = new IndexedSessionStorage(backend);
 		await storage.initialize();
-		const { second, child, worker, session } = await sameIdFiles(storage, dir, authStorage);
+		const { first, second, child, worker, session } = await sameIdFiles(storage, dir, authStorage);
 		worker.appendMessage(createAssistantMessage(HELD));
 		const switched = await switchThenClose(session, second, backend.issued.promise, () => backend.release());
 		expect({ ...switched, stored: backend.files.get(child)?.includes(HELD) ?? false }).toEqual({
 			switchReturnedWhileHeld: true,
 			sessionId: ID,
 			file: second,
-			left: [],
+			left: [{ id: ID, file: first }],
 			closeReturnedWhileHeld: false,
 			stored: true,
 		});
