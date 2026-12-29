@@ -112,11 +112,13 @@ if [ "${RUNNER_OS:-}" = Linux ]; then
 	d=$CARGO_TARGET_DIR/debug dirs=
 	while [ "$d" != / ]; do dirs="$(stat -c '%a %u:%g %n' "$d")${dirs:+; $dirs}" d=$(dirname "$d"); done
 	if [ -e "$bin" ]; then
-		# The digest of the binary the build left here, taken before this leg runs anything. A
-		# sha256sum that fails leaves it empty, and an answer that is not 64 hex digits is
-		# emptied here: the probe refuses an empty expected digest, so a leg that could not
-		# take the digest reads "does not reach" rather than certifying any file at this path.
-		built=$(sha256sum "$bin" 2>/dev/null | cut -d' ' -f1) || built=
+		# The digest comes from the build job, through build.env in the archive this leg
+		# chose (choose_archive moves the record beside the archive): hashing the probed path
+		# here would compare the file with itself. A record that is missing, or that carries
+		# no digest, leaves it empty, and the probe then reads "no expected digest" and the
+		# tests needing the namespace read UNKNOWN. Nothing is hashed in this script, so a
+		# FIFO at the path cannot block it either.
+		built=$(sed -n 's/^obash_sha256=//p' "$PC/archive/build.env" 2> /dev/null | tail -n 1)
 		case $built in *[!0-9a-f]* | "") built= ;; esac
 		[ "${#built}" -eq 64 ] || built=
 		echo "obash_sha256=$built" >> "$meta"

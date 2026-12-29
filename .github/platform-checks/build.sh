@@ -43,6 +43,17 @@ read -r rc secs < <(archive "$PC_TREE")
 	echo "exit=$rc"
 	echo "seconds=$secs"
 } >> "$rec"
+# obash's digest, taken here, where the binary is built, so a test leg compares the file it is
+# about to run with what this build made rather than with itself. A digest that is not 64 hex
+# digits is left empty, and a leg with no digest reads UNKNOWN rather than certifying a file.
+obash=$CARGO_TARGET_DIR/debug/obash
+built=
+if [ -f "$obash" ] && [ ! -L "$obash" ]; then
+	built=$(sha256sum "$obash" 2> /dev/null | cut -d' ' -f1) || built=
+	case $built in *[!0-9a-f]* | "") built= ;; esac
+	[ "${#built}" -eq 64 ] || built=
+fi
+echo "obash_sha256=$built" >> "$rec"
 status=$rc
 
 if [ "$PC_TREE" = head ] && [ -n "${PC_PLANT:-}" ]; then

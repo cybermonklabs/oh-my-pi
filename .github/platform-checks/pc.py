@@ -342,8 +342,13 @@ def reach_refusal(meta, runnable):
     reach = meta.get("reach", "")
     if reach.startswith("reaches "):
         return "", ()
+    # The digest the build job recorded (build.env's obash_sha256, carried to the leg in the
+    # archive) is named here: a leg with no recorded digest is the case the probe refuses, and
+    # the reader of the report should see which of the two it was.
+    recorded = meta.get("obash_sha256", "")
+    said = f"the build recorded sha256 {recorded}" if recorded else "the build recorded no obash digest"
     return (f"{len(needs)} test(s) of this leg need a user namespace ({', '.join(n for _, n in needs[:3])}) and it "
-            f"was not read, so a test that returns early without one still reads as a pass: "
+            f"was not read, so a test that returns early without one still reads as a pass: {said}; "
             f"REACH {reach or 'no reach line in its meta.env'}"), tuple(needs)
 
 
@@ -960,10 +965,25 @@ def classifier_selftest():
         rows.append(("the UNKNOWN names the probe's own reading",
                      "UNKNOWN, the probe did not run: unshare: write failed /proc/self/uid_map: Operation not permitted)",
                      (classify(r, ig, reports(passed), 1, **refusal(refused, ns))[0].split("REACH ", 1)[1], None)))
+        rows.append(("a leg whose build recorded no obash digest is UNKNOWN, and the report says so",
+                     "UNKNOWN (1 test(s) of this leg need a user namespace (zsh_mod_watch_log_matches_zsh) and it was not read, so a test that returns early without one still reads as a pass: the build recorded no obash digest; REACH does not reach "
+                     "/p/target/debug/obash: no expected digest",
+                     (classify(r, ig, reports(passed), 1,
+                               **refusal({"platform": "ubuntu",
+                                          "reach": "does not reach /p/target/debug/obash: no expected digest: "
+                                                   "this leg recorded no sha256 for the binary it built"},
+                                         {("pi-shell::zsh_mod_watch", "zsh_mod_watch_log_matches_zsh")}))[0], None)))
+        rows.append(("  and a leg whose build did record one names it",
+                     "UNKNOWN (1 test(s) of this leg need a user namespace (zsh_mod_watch_log_matches_zsh) and it was not read, so a test that returns early without one still reads as a pass: the build recorded sha256 " + "a" * 64 + "; REACH does not reach "
+                     "/p/target/debug/obash: exit 126",
+                     (classify(r, ig, reports(passed), 1,
+                               **refusal({"platform": "ubuntu", "obash_sha256": "a" * 64,
+                                          "reach": "does not reach /p/target/debug/obash: exit 126"},
+                                         {("pi-shell::zsh_mod_watch", "zsh_mod_watch_log_matches_zsh")}))[0], None)))
         rows.append(("a probe that ran and did not reach obash is UNKNOWN too",
                      "UNKNOWN (1 test(s) of this leg need a user namespace (zsh_mod_watch_log_matches_zsh) and it was not "
-                     "read, so a test that returns early without one still reads as a pass: REACH does not reach "
-                     "/p/target/debug/obash: exit 126",
+                     "read, so a test that returns early without one still reads as a pass: the build recorded no obash "
+                     "digest; REACH does not reach /p/target/debug/obash: exit 126",
                      classify(r, ig, reports(passed), 1,
                               **refusal({"platform": "ubuntu",
                                          "reach": "does not reach /p/target/debug/obash: exit 126: Permission denied"},
@@ -971,7 +991,7 @@ def classifier_selftest():
         rows.append(("a Linux leg that wrote no REACH line at all is UNKNOWN",
                      "UNKNOWN (3 test(s) of this leg need a user namespace",
                      classify(r, ig, reports(passed), 1, **refusal({"platform": "ubuntu"}, ns))))
-        rows.append(("  and says there was no line", "REACH no reach line in its meta.env)",
+        rows.append(("  and says there was no line", "the build recorded no obash digest; REACH no reach line in its meta.env)",
                      (classify(r, ig, reports(passed), 1,
                                **refusal({"platform": "ubuntu"}, ns))[0].split("so a test that returns early "
                                                                               "without one still reads as a pass: ", 1)[1], None)))
