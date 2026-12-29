@@ -1,67 +1,104 @@
 [
-  {"name": "as committed, whole file", "file": "test/tools/browser-attach.test.ts",
-   "show": ["is not adopted when a second user runs it on their own profile, even as root", "is not adopted when a second user really listens on its port, even as root", "is not adopted when another user's program answers at its port"]},
-  {"name": "as committed, whole file", "as": "root", "file": "test/tools/browser-attach.test.ts",
-   "show": ["is not adopted when a second user runs it on their own profile, even as root", "is not adopted when a second user really listens on its port, even as root", "is not adopted when another user's program answers at its port"]},
-  {"name": "as committed, whole file", "file": "test/tools/browser-shared-unit.test.ts",
-   "show": ["names a holder that another user runs, which omp would not take over"]},
-
-  {"name": "the whole repair (attach.ts of its parent)", "as": "root", "file": "test/tools/browser-attach.test.ts", "filter": "holds the requested profile",
-   "edits": [["packages/coding-agent/src/tools/browser/attach.ts", "@b73b2c0c5b61e8644bf1080da40d311caf98c239", ""]],
-   "expect": ["is not adopted when a second user runs it on their own profile, even as root", "is not adopted when a second user really listens on its port, even as root", "is not adopted by a profile lock that another user owns", "is not adopted through its profile lock when it runs as another user", "is known by the executable it runs", "is not probed when it was found by its path", "is not adopted when another user's program answers at its port"]},
-  {"name": "both owner checks of the profile lock", "as": "root", "file": "test/tools/browser-attach.test.ts", "filter": "holds the requested profile",
-   "edits": [["packages/coding-agent/src/tools/browser/attach.ts", " || lockStat.uid !== uid", ""],
-             ["packages/coding-agent/src/tools/browser/attach.ts", "if (!owner || !(await runsAsUid(owner.pid, uid))) return null;", "if (!owner) return null;"]],
-   "show": ["even as root"],
-   "expect": ["is not adopted when a second user runs it on their own profile, even as root"]},
-  {"name": "answeredByAnotherUser", "as": "root", "file": "test/tools/browser-attach.test.ts", "filter": "holds the requested profile",
-   "edits": [["packages/coding-agent/src/tools/browser/attach.ts", "if (await answeredByAnotherUser(port)) {", "if (false) {"]],
-   "show": ["even as root"],
-   "expect": ["is not adopted when a second user really listens on its port, even as root", "is not adopted when another user's program answers at its port"]},
-
-  {"name": "the owner of the lock", "file": "test/tools/browser-attach.test.ts", "filter": "holds the requested profile",
-   "edits": [["packages/coding-agent/src/tools/browser/attach.ts", " || lockStat.uid !== uid", ""]],
-   "expect": ["is not adopted by a profile lock that another user owns"]},
-  {"name": "the user of the process the lock names", "file": "test/tools/browser-attach.test.ts", "filter": "holds the requested profile",
-   "edits": [["packages/coding-agent/src/tools/browser/attach.ts", "if (!owner || !(await runsAsUid(owner.pid, uid))) return null;", "if (!owner) return null;"]],
-   "expect": ["is not adopted through its profile lock when it runs as another user"]},
-  {"name": "the executable from /proc, argv[0] instead", "file": "test/tools/browser-attach.test.ts", "filter": "holds the requested profile",
-   "edits": [["packages/coding-agent/src/tools/browser/attach.ts", "const link = await fs.readlink(`/proc/${owner.pid}/exe`).catch(() => null);", "const link = owner.args()[0] ?? null;"]],
-   "expect": ["is known by the executable it runs"]},
-  {"name": "the (deleted) mark", "file": "test/tools/browser-attach.test.ts", "filter": "holds the requested profile",
-   "edits": [["packages/coding-agent/src/tools/browser/attach.ts", "link?.replace(/ \\(deleted\\)$/, \"\")", "link"]],
-   "expect": ["is still adopted after an upgrade replaced its executable"]},
-  {"name": "the user of the browsers found by path", "file": "test/tools/browser-attach.test.ts", "filter": "holds the requested profile",
-   "edits": [["packages/coding-agent/src/tools/browser/attach.ts", "? await ownedBy(found, uid) : found", "? found : found"]],
-   "expect": ["is not probed when it was found by its path"]},
-  {"name": "the real uid", "file": "test/tools/browser-attach.test.ts", "filter": "holds the requested profile",
-   "edits": [["packages/coding-agent/src/tools/browser/attach.ts", "Number(ids[1]) === uid && ", ""]],
-   "expect": ["is not"]},
-  {"name": "the effective uid", "file": "test/tools/browser-attach.test.ts", "filter": "holds the requested profile",
-   "edits": [["packages/coding-agent/src/tools/browser/attach.ts", " && Number(ids[2]) === uid", ""]],
-   "expect": ["is not"]},
-  {"name": "the lock is a symlink", "file": "test/tools/browser-attach.test.ts", "filter": "holds the requested profile",
-   "edits": [["packages/coding-agent/src/tools/browser/attach.ts", "!lockStat?.isSymbolicLink() ||", "!lockStat ||"]],
-   "expect": ["is not"]},
-  {"name": "answeredByAnotherUser", "file": "test/tools/browser-attach.test.ts", "filter": "holds the requested profile",
-   "edits": [["packages/coding-agent/src/tools/browser/attach.ts", "if (await answeredByAnotherUser(port)) {", "if (false) {"]],
-   "expect": ["is not adopted when another user's program answers at its port"]},
-  {"name": "the address 127.0.0.1", "file": "test/tools/browser-attach.test.ts", "filter": "holds the requested profile",
-   "edits": [["packages/coding-agent/src/tools/browser/attach.ts", "[\"0100007F\", \"00000000\",", "[\"00000000\","]],
-   "expect": ["is not adopted when another user's program answers at its port"]},
-  {"name": "the address 0.0.0.0", "file": "test/tools/browser-attach.test.ts", "filter": "holds the requested profile",
-   "edits": [["packages/coding-agent/src/tools/browser/attach.ts", "[\"0100007F\", \"00000000\",", "[\"0100007F\","]],
-   "expect": ["is not adopted when another user's program answers at its port"]},
-  {"name": "the address ::", "file": "test/tools/browser-attach.test.ts", "filter": "holds the requested profile",
-   "edits": [["packages/coding-agent/src/tools/browser/attach.ts", "\"00000000\", \"0\".repeat(32)]", "\"00000000\"]"]],
-   "expect": ["is not adopted when another user's program answers at its port"]},
-  {"name": "the order of the addresses, :: first", "file": "test/tools/browser-attach.test.ts", "filter": "holds the requested profile",
-   "edits": [["packages/coding-agent/src/tools/browser/attach.ts", "[\"0100007F\", \"00000000\", \"0\".repeat(32)]", "[\"0\".repeat(32), \"0100007F\", \"00000000\"]"]],
-   "expect": ["is not adopted when another user's program answers at its port"]},
-  {"name": "the listening state", "file": "test/tools/browser-attach.test.ts", "filter": "holds the requested profile",
-   "edits": [["packages/coding-agent/src/tools/browser/attach.ts", " && state === \"0A\"", ""]],
-   "expect": ["is not adopted when another user's program answers at its port"]},
-  {"name": "the holder named in the shared browser's error, only one's own named", "file": "test/tools/browser-shared-unit.test.ts",
-   "edits": [["packages/coding-agent/src/tools/browser/attach.ts", "const lock = await readProfileLock(userDataDir);", "const lock = (await findOwnProfileLockOwner(userDataDir)) && (await readProfileLock(userDataDir));"]],
-   "expect": ["names a holder that another user runs, which omp would not take over"]}
+ {
+  "name": "as committed, whole file",
+  "file": "test/tools/browser-attach.test.ts",
+  "show": [
+   "is not adopted when a second user runs it on their own profile, even as root",
+   "is not adopted when a second user really listens on its port, even as root",
+   "is not adopted when another user's program answers at its port"
+  ]
+ },
+ {
+  "name": "as committed, whole file",
+  "as": "root",
+  "file": "test/tools/browser-attach.test.ts",
+  "show": [
+   "is not adopted when a second user runs it on their own profile, even as root",
+   "is not adopted when a second user really listens on its port, even as root",
+   "is not adopted when another user's program answers at its port"
+  ]
+ },
+ {
+  "name": "as committed, whole file",
+  "file": "test/tools/browser-shared-unit.test.ts"
+ },
+ {
+  "name": "attach.ts of the parent, without the mapped addresses",
+  "file": "test/tools/browser-attach.test.ts",
+  "filter": "holds the requested profile",
+  "edits": [
+   [
+    "packages/coding-agent/src/tools/browser/attach.ts",
+    "@4eec05b8aec54f9bbc93bf5db3300e3c76dfb069",
+    ""
+   ]
+  ],
+  "expect": [
+   "is not adopted when another user's program answers at its port"
+  ]
+ },
+ {
+  "name": "::ffff:127.0.0.1 out",
+  "file": "test/tools/browser-attach.test.ts",
+  "filter": "holds the requested profile",
+  "edits": [
+   [
+    "packages/coding-agent/src/tools/browser/attach.ts",
+    "[\"0100007F\", `${mapped}0100007F`]",
+    "[\"0100007F\"]"
+   ]
+  ],
+  "expect": [
+   "is not adopted when another user's program answers at its port"
+  ]
+ },
+ {
+  "name": "::ffff:0.0.0.0 out",
+  "file": "test/tools/browser-attach.test.ts",
+  "filter": "holds the requested profile",
+  "edits": [
+   [
+    "packages/coding-agent/src/tools/browser/attach.ts",
+    "[\"00000000\", `${mapped}00000000`]",
+    "[\"00000000\"]"
+   ]
+  ],
+  "expect": [
+   "is not adopted when another user's program answers at its port"
+  ]
+ },
+ {
+  "name": "127.0.0.1 out",
+  "file": "test/tools/browser-attach.test.ts",
+  "filter": "holds the requested profile",
+  "edits": [
+   [
+    "packages/coding-agent/src/tools/browser/attach.ts",
+    "[\"0100007F\", `${mapped}0100007F`]",
+    "[`${mapped}0100007F`]"
+   ]
+  ],
+  "expect": [
+   "is not adopted when another user's program answers at its port"
+  ]
+ },
+ {
+  "name": "the whole check out, as root",
+  "as": "root",
+  "file": "test/tools/browser-attach.test.ts",
+  "filter": "holds the requested profile",
+  "edits": [
+   [
+    "packages/coding-agent/src/tools/browser/attach.ts",
+    "if (await answeredByAnotherUser(port)) {",
+    "if (false) {"
+   ]
+  ],
+  "show": [
+   "even as root"
+  ],
+  "expect": [
+   "is not adopted when a second user really listens on its port, even as root"
+  ]
+ }
 ]

@@ -1,0 +1,137 @@
+[
+ {
+  "name": "clean-up tests, as committed",
+  "dir": ".",
+  "file": "scripts/test-preload-cleanup.test.ts",
+  "show": [
+   "calls process.exit",
+   "are swept only when ours",
+   "forbids inspection"
+  ]
+ },
+ {
+  "name": "isolation tests, as committed",
+  "dir": ".",
+  "file": "scripts/test-preload-isolation.test.ts"
+ },
+ {
+  "name": "nothing is removed when the process exits",
+  "dir": ".",
+  "file": "scripts/test-preload-cleanup.test.ts",
+  "edits": [
+   [
+    "scripts/test-env.ts",
+    "\tif (!process.listeners(\"exit\").includes(removePendingDirs)) process.on(\"exit\", removePendingDirs);\n",
+    ""
+   ]
+  ],
+  "expect": [
+   "are gone when a test calls process.exit, alone"
+  ]
+ },
+ {
+  "name": "the kernel and namespace in the name are not compared",
+  "dir": ".",
+  "file": "scripts/test-preload-cleanup.test.ts",
+  "edits": [
+   [
+    "scripts/test-env.ts",
+    " && owner[2] === OWNER_KERNEL",
+    ""
+   ]
+  ],
+  "expect": [
+   "are swept only when ours"
+  ]
+ },
+ {
+  "name": "a link counts as a directory",
+  "dir": ".",
+  "file": "scripts/test-preload-cleanup.test.ts",
+  "edits": [
+   [
+    "scripts/test-env.ts",
+    "stat.isDirectory() && ",
+    ""
+   ]
+  ],
+  "expect": [
+   "are swept only when ours"
+  ]
+ },
+ {
+  "name": "another account's directory counts as ours",
+  "dir": ".",
+  "file": "scripts/test-preload-cleanup.test.ts",
+  "edits": [
+   [
+    "scripts/test-env.ts",
+    " && stat.uid === process.getuid?.()",
+    ""
+   ]
+  ],
+  "expect": [
+   "are swept only when ours"
+  ]
+ },
+ {
+  "name": "a working directory is no use",
+  "dir": ".",
+  "file": "scripts/test-preload-cleanup.test.ts",
+  "edits": [
+   [
+    "scripts/test-env.ts",
+    "\t\t\t() => fs.readlinkSync(`/proc/${pid}/cwd`),\n",
+    ""
+   ]
+  ],
+  "expect": [
+   "are swept only when ours"
+  ]
+ },
+ {
+  "name": "an environment is no use",
+  "dir": ".",
+  "file": "scripts/test-preload-cleanup.test.ts",
+  "edits": [
+   [
+    "scripts/test-env.ts",
+    "\t\t\t() => fs.readFileSync(`/proc/${pid}/environ`, \"utf8\"),\n",
+    ""
+   ]
+  ],
+  "expect": [
+   "given to a test run stay while it runs on after its runner ended on SIGKILL"
+  ]
+ },
+ {
+  "name": "arguments are no use",
+  "dir": ".",
+  "file": "scripts/test-preload-cleanup.test.ts",
+  "edits": [
+   [
+    "scripts/test-env.ts",
+    "\t\t\t() => fs.readFileSync(`/proc/${pid}/cmdline`, \"utf8\"),\n",
+    ""
+   ]
+  ],
+  "expect": [
+   "stay while a process that forbids inspection"
+  ]
+ },
+ {
+  "name": "the removal has Bun's time limit",
+  "dir": ".",
+  "file": "scripts/test-preload-cleanup.test.ts",
+  "edits": [
+   [
+    "scripts/test-env.ts",
+    "\t\t}, 0);",
+    "\t\t});"
+   ]
+  ],
+  "expect": [
+   "does not depend on how long the removal takes"
+  ]
+ }
+]
