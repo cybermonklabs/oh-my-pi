@@ -46,10 +46,15 @@ export function anchorPath(anchor: ReservationAnchor, ...parts: string[]): strin
 	return path.join(anchor.path, ...parts);
 }
 
+/**
+ * The state of the test override at `dir`. Where the platform carries a POSIX owner and mode (every Unix), they are
+ * checked here, as native code checks the platform anchor. Where it does not (Windows, whose anchor the native layer
+ * checks by owner SID and DACL), the entry itself is the check: an absent path is `missing` and anything but a
+ * directory is `insecure-mode`, and the account is the user name the process runs as.
+ */
 function testAnchor(dir: string): ReservationAnchor {
 	const uid = typeof process.getuid === "function" ? process.getuid() : undefined;
-	if (uid === undefined) return { path: dir, account: os.userInfo().username, state: "unsupported" };
-	const account = String(uid);
+	const account = uid === undefined ? os.userInfo().username : String(uid);
 	let stat: fs.Stats | undefined;
 	try {
 		stat = journalNsNative().anchorStat(dir);
@@ -58,6 +63,7 @@ function testAnchor(dir: string): ReservationAnchor {
 	}
 	if (!stat) return { path: dir, account, state: "missing" };
 	if (!stat.isDirectory()) return { path: dir, account, state: "insecure-mode" };
+	if (uid === undefined) return { path: dir, account, state: "ok" };
 	if (stat.uid !== uid) return { path: dir, account, state: "wrong-owner" };
 	if ((stat.mode & 0o077) !== 0) return { path: dir, account, state: "insecure-mode" };
 	return { path: dir, account, state: "ok" };
@@ -74,18 +80,39 @@ export function resolveReservationAnchor(): ReservationAnchor {
 	return journalNsNative().reservationAnchor();
 }
 
-/** The offline command that provisions and activates `anchor`. */
-export function provisionCommand(anchor: ReservationAnchor): string {
-	return `sudo install -d -m 0700 -o ${anchor.account} ${anchor.path} && omp session init-file-storage --apply`;
+/**
+ * The offline command that provisions and activates `anchor`, as the platform runs it: `install` on Unix, `mkdir`
+ * with `icacls` on Windows, each granting the account alone write rights on the directory. `undefined` where the
+ * platform names no anchor location, since no command can then provision one.
+ */
+export function provisionCommand(
+	anchor: ReservationAnchor,
+	platform: NodeJS.Platform = process.platform,
+): string | undefined {
+	if (anchor.path === "") return undefined;
+	if (platform !== "win32") {
+		return `sudo install -d -m 0700 -o ${anchor.account} ${anchor.path} && omp session init-file-storage --apply`;
+	}
+	// icacls names an account by SID with a leading asterisk, and a user by name without one.
+	const trustee = /^S-\d/.test(anchor.account) ? `*${anchor.account}` : anchor.account;
+	return (
+		`mkdir "${anchor.path}" && icacls "${anchor.path}" /inheritance:r /grant:r "${trustee}:(OI)(CI)F"` +
+		" && omp session init-file-storage --apply"
+	);
 }
 
 /** The refusal every writer returns for an anchor it cannot use: the anchor and the exact provisioning command. */
 export function anchorRefusal(anchor: ReservationAnchor, reason?: string): NsRefusal {
+	const rerun = provisionCommand(anchor);
+	const state =
+		anchor.path === ""
+			? "this platform names no session reservation anchor"
+			: `the session reservation anchor is ${anchor.state}`;
 	return {
 		kind: "lock-domain-unavailable",
 		dir: anchor.path,
-		reason: reason ?? `the session reservation anchor is ${anchor.state}`,
-		rerun: provisionCommand(anchor),
+		reason: reason ?? state,
+		...(rerun === undefined ? {} : { rerun }),
 	};
 }
 
@@ -186,11 +213,12 @@ export function anchorBindingRefusal(dir: string, binding: ReservationBinding): 
 		identity.fileId !== binding.anchor.fileId ||
 		anchor.account !== binding.account
 	) {
+		const rerun = provisionCommand(anchor);
 		return {
 			kind: "lock-domain-unavailable",
 			dir,
 			reason: `the directory was activated against another session reservation anchor than ${anchor.path}`,
-			rerun: provisionCommand(anchor),
+			...(rerun === undefined ? {} : { rerun }),
 		};
 	}
 	return undefined;

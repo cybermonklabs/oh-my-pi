@@ -17,7 +17,12 @@ import {
 	resolveFamily,
 	tryWithGates,
 } from "../../../src/session/journal-ns";
-import { TEST_RESERVATION_ANCHOR_ENV } from "../../../src/session/journal-ns/anchor";
+import {
+	anchorRefusal,
+	provisionCommand,
+	resolveReservationAnchor,
+	TEST_RESERVATION_ANCHOR_ENV,
+} from "../../../src/session/journal-ns/anchor";
 import { __setJournalNsHooksForTests } from "../../../src/session/journal-ns/hooks";
 import { __setJournalNsNativeForTests, defaultJournalNsNative } from "../../../src/session/journal-ns/native";
 import { idKeyFor } from "../../../src/session/journal-ns/reservation";
@@ -238,58 +243,71 @@ holdUntilFile(${JSON.stringify(release)});`);
 		expect(idRecords(anchor, "probed-missing")).toEqual([]);
 	});
 
-	it("an anchor with mode 0755 or another owner answers unknown and refuses", () => {
-		const anchor = makeTestAnchor();
-		const target = path.join(scratch.dir, "a.jsonl");
-		try {
-			fs.chmodSync(anchor, 0o755);
-			withTestAnchor(anchor, () => {
-				expect(probeSessionId("loose")).toBe("unknown");
-				expect(reserveSessionId("loose")).toMatchObject({
-					kind: "lock-domain-unavailable",
-					dir: anchor,
-					reason: "the session reservation anchor is insecure-mode",
-					rerun: expect.stringContaining(`sudo install -d -m 0700 -o ${process.getuid?.()} ${anchor}`),
+	// Owner and mode are POSIX: a host without them (Windows) has no 0755 to set and no uid to differ.
+	it.skipIf(process.getuid === undefined)(
+		"an anchor with mode 0755 or another owner answers unknown and refuses",
+		() => {
+			const anchor = makeTestAnchor();
+			const target = path.join(scratch.dir, "a.jsonl");
+			try {
+				fs.chmodSync(anchor, 0o755);
+				withTestAnchor(anchor, () => {
+					expect(probeSessionId("loose")).toBe("unknown");
+					expect(reserveSessionId("loose")).toMatchObject({
+						kind: "lock-domain-unavailable",
+						dir: anchor,
+						reason: "the session reservation anchor is insecure-mode",
+						rerun: expect.stringContaining(`sudo install -d -m 0700 -o ${process.getuid?.()} ${anchor}`),
+					});
+					expect(acquireOfflineMigration()).toMatchObject({ kind: "lock-domain-unavailable", dir: anchor });
 				});
-				expect(acquireOfflineMigration()).toMatchObject({ kind: "lock-domain-unavailable", dir: anchor });
-			});
-			fs.chmodSync(anchor, 0o700);
-			withTestAnchor(anchor, () => {
-				expect(probeSessionId("loose")).toBe("free");
-				// Another account's directory: the stat seam reports a foreign owner.
-				__setJournalNsNativeForTests({
-					anchorStat: file => {
-						const stat = defaultJournalNsNative.anchorStat(file);
-						return stat && Object.assign(Object.create(Object.getPrototypeOf(stat)), stat, { uid: stat.uid + 1 });
-					},
+				fs.chmodSync(anchor, 0o700);
+				withTestAnchor(anchor, () => {
+					expect(probeSessionId("loose")).toBe("free");
+					// Another account's directory: the stat seam reports a foreign owner.
+					__setJournalNsNativeForTests({
+						anchorStat: file => {
+							const stat = defaultJournalNsNative.anchorStat(file);
+							return (
+								stat && Object.assign(Object.create(Object.getPrototypeOf(stat)), stat, { uid: stat.uid + 1 })
+							);
+						},
+					});
+					expect(probeSessionId("loose")).toBe("unknown");
+					expect(reserveSessionId("loose")).toMatchObject({
+						kind: "lock-domain-unavailable",
+						reason: "the session reservation anchor is wrong-owner",
+					});
+					expect(createInitializedDirectory(path.join(scratch.root, "fresh"), "sessions")).toMatchObject({
+						kind: "lock-domain-unavailable",
+					});
 				});
-				expect(probeSessionId("loose")).toBe("unknown");
-				expect(reserveSessionId("loose")).toMatchObject({
-					kind: "lock-domain-unavailable",
-					reason: "the session reservation anchor is wrong-owner",
-				});
-				expect(createInitializedDirectory(path.join(scratch.root, "fresh"), "sessions")).toMatchObject({
-					kind: "lock-domain-unavailable",
-				});
-			});
-			// The directories activated against the default test anchor refuse mutation under an unusable anchor too.
-			expect(resolveFamily(target, "mutate")).toMatchObject({ kind: "lock-domain-unavailable" });
-			__setJournalNsNativeForTests(undefined);
-			expect(resolveFamily(target, "mutate")).toMatchObject({ __brand: "FamilyRef" });
-		} finally {
-			fs.rmSync(anchor, { recursive: true, force: true });
-		}
-	});
+				// The directories activated against the default test anchor refuse mutation under an unusable anchor too.
+				expect(resolveFamily(target, "mutate")).toMatchObject({ kind: "lock-domain-unavailable" });
+				__setJournalNsNativeForTests(undefined);
+				expect(resolveFamily(target, "mutate")).toMatchObject({ __brand: "FamilyRef" });
+			} finally {
+				fs.rmSync(anchor, { recursive: true, force: true });
+			}
+		},
+	);
 
 	it("the online path never creates an anchor", () => {
 		const missing = path.join(scratch.root, "no-anchor", "session-locks");
 		withTestAnchor(missing, () => {
 			expect(probeSessionId("x")).toBe("unknown");
+			// The command the platform runs, derived here and not read back from the module.
+			const account = process.getuid === undefined ? os.userInfo().username : String(process.getuid());
+			const rerun =
+				process.platform === "win32"
+					? `mkdir "${missing}" && icacls "${missing}" /inheritance:r /grant:r "${account}:(OI)(CI)F"` +
+						" && omp session init-file-storage --apply"
+					: `sudo install -d -m 0700 -o ${account} ${missing} && omp session init-file-storage --apply`;
 			expect(reserveSessionId("x")).toEqual({
 				kind: "lock-domain-unavailable",
 				dir: missing,
 				reason: "the session reservation anchor is missing",
-				rerun: `sudo install -d -m 0700 -o ${process.getuid?.()} ${missing} && omp session init-file-storage --apply`,
+				rerun,
 			});
 			expect(createInitializedDirectory(path.join(scratch.root, "fresh"), "sessions")).toMatchObject({
 				kind: "lock-domain-unavailable",
@@ -358,6 +376,64 @@ holdUntilFile(${JSON.stringify(release)});`);
 			"held",
 		]);
 		expect(fs.readFileSync(path.join(anchor, "registry"), "utf8")).toBe(registry);
+	});
+
+	it("resolves the test anchor on a host with no POSIX account, and still reads what the path is", () => {
+		const getuid = process.getuid;
+		const file = path.join(scratch.root, "anchor-is-a-file");
+		fs.writeFileSync(file, "");
+		const absent = path.join(scratch.root, "anchor-is-absent");
+		let anchor: string | undefined;
+		try {
+			// Windows gives no getuid: there is no owner and no mode to read, and the user name is the account.
+			delete (process as { getuid?: () => number }).getuid;
+			const made = makeTestAnchor();
+			anchor = made;
+			withTestAnchor(made, () => {
+				expect(resolveReservationAnchor()).toEqual({
+					path: made,
+					account: os.userInfo().username,
+					state: "ok",
+				});
+				// Every row of this suite starts here: a reservation the host grants and releases.
+				const held = reserveSessionId("no-account-host");
+				if (isRefusal(held)) throw new Error(JSON.stringify(held));
+				held.release();
+			});
+			// What the path shows is still read: a file is no anchor, and an absent one is missing.
+			withTestAnchor(file, () => expect(resolveReservationAnchor().state).toBe("insecure-mode"));
+			withTestAnchor(absent, () => expect(resolveReservationAnchor().state).toBe("missing"));
+		} finally {
+			if (getuid) process.getuid = getuid;
+			if (anchor) fs.rmSync(anchor, { recursive: true, force: true });
+		}
+		// Control: with the account back, the same directory reports the owner the host has.
+		if (getuid) expect(resolveReservationAnchor().account).toBe(String(getuid.call(process)));
+	});
+
+	it("names the provisioning command its platform runs, and no command where there is no anchor", () => {
+		const unix = { path: "/var/lib/omp/session-locks/1000", account: "1000", state: "missing" } as const;
+		expect(provisionCommand(unix, "linux")).toBe(
+			"sudo install -d -m 0700 -o 1000 /var/lib/omp/session-locks/1000 && omp session init-file-storage --apply",
+		);
+		const dir = "C:\\ProgramData\\omp\\session-locks\\S-1-5-21-7-8-9-1001";
+		const windows = { path: dir, account: "S-1-5-21-7-8-9-1001", state: "missing" } as const;
+		expect(provisionCommand(windows, "win32")).toBe(
+			`mkdir "${dir}" && icacls "${dir}" /inheritance:r /grant:r "*S-1-5-21-7-8-9-1001:(OI)(CI)F"` +
+				" && omp session init-file-storage --apply",
+		);
+		// A user name, not a SID: icacls names it without the asterisk.
+		expect(provisionCommand({ ...windows, account: "runneradmin" }, "win32")).toContain(
+			'/grant:r "runneradmin:(OI)(CI)F"',
+		);
+		// A platform that names no anchor location: the refusal says so and carries no command to run.
+		expect(anchorRefusal({ path: "", account: "S-1-5-21-7-8-9-1001", state: "unsupported" })).toEqual({
+			kind: "lock-domain-unavailable",
+			dir: "",
+			reason: "this platform names no session reservation anchor",
+		});
+		// Control: an anchor with a location carries one.
+		expect(anchorRefusal(unix)).toMatchObject({ rerun: expect.stringContaining(unix.path) });
 	});
 
 	it("outside the Bun test runtime the test anchor variable is ignored", () => {

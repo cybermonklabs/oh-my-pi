@@ -3,7 +3,6 @@
  * `tree-file-memory.test.ts`, the keyed stores in `tree-keyed.test.ts`.
  */
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
-import * as path from "node:path";
 import {
 	admitProducer,
 	beginTreeOperation,
@@ -172,7 +171,7 @@ export function treeLedgerRows(kind: string, make: () => Promise<TreeFixture>, o
 			const binding = await begin(fx, rootKey, inc);
 			const sealed = await sealSourceScope(binding, 1);
 			expect(sealed.kind).toBe("sealed");
-			const scope = fx.scopeOf(path.join(stem(rootKey), "c1.jsonl")) as ManagedChild;
+			const scope = fx.scopeOf(`${stem(rootKey)}/c1.jsonl`) as ManagedChild;
 			const result = await admitProducer(scope, { producerId: "p1" });
 			expect(result).toEqual({ kind: "sealed", rootKey: scope.chain[0]!.rootKey });
 			expect(bound(await resolveTreeBinding(fx.store, rootKey)).record.producers).toEqual([]);
@@ -182,7 +181,7 @@ export function treeLedgerRows(kind: string, make: () => Promise<TreeFixture>, o
 			const rootKey = fx.key("r1.jsonl");
 			await fx.put(rootKey, header("r1"));
 			await fx.nest(rootKey);
-			const scope = fx.scopeOf(path.join(stem(rootKey), "c1.jsonl")) as ManagedChild;
+			const scope = fx.scopeOf(`${stem(rootKey)}/c1.jsonl`) as ManagedChild;
 			expect(scope.kind).toBe("managed-child");
 			const first = await admitted(scope, "p1");
 			const again = await admitted(scope, "p1");
@@ -196,10 +195,10 @@ export function treeLedgerRows(kind: string, make: () => Promise<TreeFixture>, o
 			const rootKey = fx.key("r1.jsonl");
 			await fx.put(rootKey, header("r1"));
 			await fx.nest(rootKey);
-			const absent = fx.scopeOf(path.join(stem(rootKey), "c1.jsonl")) as ManagedChild;
+			const absent = fx.scopeOf(`${stem(rootKey)}/c1.jsonl`) as ManagedChild;
 			const cancelled = await admitted(absent, "p1");
 			expect(await settleProducer(cancelled, { kind: "cancelled" })).toEqual({ kind: "settled" });
-			const childKey = path.join(stem(rootKey), "c2.jsonl");
+			const childKey = `${stem(rootKey)}/c2.jsonl`;
 			const scope = fx.scopeOf(childKey) as ManagedChild;
 			const capability = await admitted(scope, "p2");
 			const text = header("c2") + record("x");
@@ -545,7 +544,7 @@ export function treeLedgerRows(kind: string, make: () => Promise<TreeFixture>, o
 			await fx.nest(rootKey);
 			const source = { namespace: fx.store.namespace, rootKey, prefixes: [], exactKeys: [] };
 			await begin(fx, rootKey, rootInc, { scopes: work.scope ? [source] : [] });
-			if (work.producer) await admitted(fx.scopeOf(path.join(stem(rootKey), "c1.jsonl")) as ManagedChild, "p1");
+			if (work.producer) await admitted(fx.scopeOf(`${stem(rootKey)}/c1.jsonl`) as ManagedChild, "p1");
 			const current = bound(await resolveTreeBinding(fx.store, rootKey));
 			expect(current.record.scopes.map(scope => scope.state)).toEqual(work.scope ? ["open"] : []);
 			expect(current.record.producers.map(producer => producer.producerId)).toEqual(work.producer ? ["p1"] : []);
@@ -590,7 +589,7 @@ export function treeLedgerRows(kind: string, make: () => Promise<TreeFixture>, o
 				const rootKey = fx.key("root.jsonl");
 				await begin(fx, rootKey, await fx.put(rootKey, header("root")));
 				await fx.nest(rootKey);
-				const key = path.join(stem(rootKey), "c1.jsonl");
+				const key = `${stem(rootKey)}/c1.jsonl`;
 				const capability = await admitted(fx.scopeOf(key) as ManagedChild, "p1");
 				published(await fx.publishChild(key, header("c1"), capability));
 				await fx.removeJournal(key, "c1", capability);
@@ -606,11 +605,11 @@ export function treeLedgerRows(kind: string, make: () => Promise<TreeFixture>, o
 				async () => {
 					const { rootKey, text, binding } = await owed(fx);
 					await fx.nest(rootKey);
-					const targetKey = path.join(stem(rootKey), "t.jsonl");
+					const targetKey = `${stem(rootKey)}/t.jsonl`;
 					const own = await admitted(fx.scopeOf(targetKey) as ManagedChild, "p-target");
 					published(await fx.publishChild(targetKey, text, own));
 					// A capability admitted for another slot, presented for the occupied target.
-					const otherKey = path.join(stem(rootKey), "other.jsonl");
+					const otherKey = `${stem(rootKey)}/other.jsonl`;
 					const foreign = await admitted(fx.scopeOf(otherKey) as ManagedChild, "p-other");
 					const at = fresh ? bound(await resolveTreeBinding(fx.store, rootKey)) : binding;
 					const result = await placeOrPay(at, "ob1", { kind: "publish", targetKey, admission: foreign });
