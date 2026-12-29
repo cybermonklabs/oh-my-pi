@@ -57,6 +57,10 @@ import {
 	user,
 	withoutResumeRecords,
 } from "./resume-tail-fixture";
+import { countSuffixReads, readFromCutInThisCase } from "../helpers/read-from-cut";
+
+// Cases here that open a session from its newest compaction's cut, the open INFRA-9191 turned off in production, turn
+// it on for themselves (`using _cut = readFromCutInThisCase();`). A case without that line runs as production does.
 
 const SECRET = "synthetic-store-mask-stable-394721";
 const JOINED = "synthetic-store-mask-later-583902";
@@ -359,6 +363,7 @@ for (const kind of MEMORY_STORES.filter(store => store.kind !== "redis")) {
 	const available = kind.kind === "file" || kind.kind === "sqlite" || kind.url !== undefined;
 	describe.skipIf(!available && !requireAllStores)(`${kind.kind}: masked resume records`, () => {
 		it("keeps SDK admission and the first request partial, preserves live values across compaction, and leaks no seeded value", async () => {
+			using _cut = readFromCutInThisCase();
 			const dir = directory();
 			const configuration = await settings(dir);
 			const beforeOmissions = omissions();
@@ -494,6 +499,7 @@ for (const kind of MEMORY_STORES.filter(store => store.kind !== "redis")) {
 		}
 
 		it("writes a fresh partial-resume record after an explicit full rewrite masks the old raw lines", async () => {
+			using _cut = readFromCutInThisCase();
 			const dir = directory();
 			const configuration = await settings(dir);
 			const data = await seed(dir, configuration, { record: false });
@@ -545,6 +551,7 @@ for (const kind of MEMORY_STORES.filter(store => store.kind !== "redis")) {
 		}, 120_000);
 
 		it("drops a loaded record during the real full rewrite and leaves no newly masked value in storage", async () => {
+			using _cut = readFromCutInThisCase();
 			const dir = directory();
 			const configuration = await settings(dir);
 			const data = await seed(dir, configuration, { raw: true });
@@ -568,6 +575,7 @@ for (const kind of MEMORY_STORES.filter(store => store.kind !== "redis")) {
 		// exactly when it proves no line before the cut and no carried copy changed.
 		for (const change of ["none", "line value joined", "regex list changed", "carried value joined"] as const) {
 			it(`c-resume-guard rewrite, masked (${change}): keeps the loaded record exactly when the rewrite proves it unchanged, as a full open's rewrite does, with a full open's answers`, async () => {
+				using _cut = readFromCutInThisCase();
 				const dir = directory();
 				const configuration = await settings(dir);
 				const data = await seed(dir, configuration, {
@@ -646,6 +654,7 @@ for (const kind of MEMORY_STORES.filter(store => store.kind !== "redis")) {
 		}
 
 		it("keeps a stable-mask record through a rewrite that moves every line, and the first request after a partial open reads its memory ranges from the rewritten lines", async () => {
+			using _cut = readFromCutInThisCase();
 			const dir = directory();
 			const configuration = await settings(dir);
 			const before = omissions();
@@ -768,6 +777,8 @@ for (const kind of MEMORY_STORES.filter(store => store.kind !== "redis")) {
 					? "omits the record of a clone's compaction after the source's cwd moved to another snapshot"
 					: "keeps the record of a clone's compaction under the source's snapshot, as newSession's handover makes one",
 				async () => {
+					// The record a clone keeps is read only by a cut open; the omitted one leaves every open whole.
+					using _cut = moved ? undefined : readFromCutInThisCase();
 					const dir = directory();
 					const configuration = await settings(dir);
 					await declareResumeExtensions(dir.path());
@@ -829,6 +840,7 @@ for (const kind of MEMORY_STORES.filter(store => store.kind !== "redis")) {
 		}
 
 		it("check 4: omits a composed record whose loaded pre-cut todo state holds a newly masked value, without changing the full-read answer", async () => {
+			using _cut = readFromCutInThisCase();
 			const dir = directory();
 			const configuration = await settings(dir);
 			const data = await seed(dir, configuration, { raw: true });
@@ -860,6 +872,7 @@ for (const kind of MEMORY_STORES.filter(store => store.kind !== "redis")) {
 		}, 120_000);
 
 		it("check 4 searches a Mnemopi cursor's scope key before copying it into a new record", async () => {
+			using _cut = readFromCutInThisCase();
 			const dir = directory();
 			const configuration = await settings(dir);
 			const data = await seed(dir, configuration, {
@@ -884,6 +897,7 @@ for (const kind of MEMORY_STORES.filter(store => store.kind !== "redis")) {
 		}, 120_000);
 
 		it("check 4 omits a composed record whose Hindsight UTF-16 scope holds a newly masked value, with full-open answers", async () => {
+			using _cut = readFromCutInThisCase();
 			const dir = directory();
 			const configuration = await settings(dir);
 			const transcript = "retained question\nretained answer";
@@ -945,6 +959,7 @@ for (const kind of MEMORY_STORES.filter(store => store.kind !== "redis")) {
 		}, 120_000);
 
 		it("composes a body-free prompt range after a literal rotates, while an explicit rewrite masks the old line and drops its changed record", async () => {
+			using _cut = readFromCutInThisCase();
 			const dir = directory();
 			const configuration = await settings(dir);
 			const data = await seed(dir, configuration, { promptValue: JOINED });
@@ -986,6 +1001,7 @@ for (const kind of MEMORY_STORES.filter(store => store.kind !== "redis")) {
 		}, 120_000);
 
 		it("check 4 omits a record when a later regex rule matches only the copied pre-cut state", async () => {
+			using _cut = readFromCutInThisCase();
 			const dir = directory();
 			const configuration = await settings(dir);
 			const data = await seed(dir, configuration, { raw: true });
@@ -1008,6 +1024,7 @@ for (const kind of MEMORY_STORES.filter(store => store.kind !== "redis")) {
 			it.skipIf(plugins && !pluginPathsProvided && !requirePluginReducers)(
 				`check 4 keeps a stable hex/base64-regex mask and an unused rotated literal over ${plugins ? "real pi-envoy/pi-legion and core" : "core"} states`,
 				async () => {
+					using _cut = readFromCutInThisCase();
 					const dir = directory();
 					const configuration = await settings(dir);
 					await Bun.write(dir.join("secrets.yml"), `${plainYml(SECRET)}\n${REGEX_RULES}`);
@@ -1089,6 +1106,8 @@ for (const kind of MEMORY_STORES.filter(store => store.kind !== "redis")) {
 			it.skipIf(!pluginPathsProvided && !requirePluginReducers)(
 				`check 4 finds a later-joined quote-bearing literal in a real answers word containing ${nested ? "JSON text" : "plain text"}`,
 				async () => {
+					// Skipped without the plugin reducers here, so not measured: it keeps the cut open it had.
+					using _cut = readFromCutInThisCase();
 					const dir = directory();
 					const configuration = await settings(dir);
 					const text = nested ? JSON.stringify({ token: QUOTED }) : QUOTED;
@@ -1166,6 +1185,7 @@ for (const kind of MEMORY_STORES.filter(store => store.kind !== "redis")) {
 		}
 
 		it("rebuilds a rejected regex-rule base only after a full open, then resumes partially with the full open's answers", async () => {
+			using _cut = readFromCutInThisCase();
 			const dir = directory();
 			const configuration = await settings(dir);
 			const data = await seed(dir, configuration);
@@ -1190,6 +1210,7 @@ for (const kind of MEMORY_STORES.filter(store => store.kind !== "redis")) {
 		}, 120_000);
 
 		it("keeps a record after a loaded result receives two shake-style patches containing an already held literal", async () => {
+			using _cut = readFromCutInThisCase();
 			const dir = directory();
 			const configuration = await settings(dir);
 			const data = await patchSeed(dir, configuration);
@@ -1269,6 +1290,7 @@ for (const kind of MEMORY_STORES.filter(store => store.kind !== "redis")) {
 		}, 120_000);
 
 		it("keeps the loaded masked base when masking is switched off before compaction", async () => {
+			using _cut = readFromCutInThisCase();
 			const dir = directory();
 			const configuration = await settings(dir);
 			const data = await seed(dir, configuration);
@@ -1290,6 +1312,11 @@ for (const kind of MEMORY_STORES.filter(store => store.kind !== "redis")) {
 			// If this regresses, a resume starts from a record an earlier build wrote without its rule identity: its to-do
 			// state holds the marker that build's mask wrote, while the older stored line, and a full open, hold the value.
 			it(`refuses a pre-check masked record without storeMaskRules with masking ${masking ? "on" : "off"}, and answers from the stored lines as a full open does`, async () => {
+				// The subject is the read from the cut refusing this record: it reads windows back from the end, meets
+				// the record without its rule identity and reads the session whole. A whole open reads no window, so it
+				// never meets that refusal (INFRA-9191 review).
+				using _cut = readFromCutInThisCase();
+				using suffix = countSuffixReads();
 				const dir = directory();
 				const configuration = await settings(dir);
 				const data = await seed(dir, configuration, { raw: true });
@@ -1316,7 +1343,11 @@ for (const kind of MEMORY_STORES.filter(store => store.kind !== "redis")) {
 				// The mask the earlier build wrote the record under; it never rewrote the older line.
 				await joinMask(dir);
 				cfgSecretsMaskSessionStore.override(configuration, masking);
+				const suffixBefore = suffix.count;
 				const reopened = await fullParity(store.target, store.storage, dir, configuration, true);
+				// The open read windows from the end before it refused the record; the full reference, on memory storage,
+				// reads none.
+				expect(suffix.count - suffixBefore).toBeGreaterThan(0);
 				const sessionId = reopened.getSessionId();
 				expect(readResumeRecord(compaction, sessionId, { deferDeclarations: true })).toBeUndefined();
 				expect(readResumeRecord(compaction, sessionId)).toBeUndefined();
@@ -1354,6 +1385,7 @@ for (const kind of MEMORY_STORES.filter(store => store.kind !== "redis")) {
 		}
 
 		it("persisted moveTo masks destination storage, drops its loaded record, then writes a fresh record with full-open parity", async () => {
+			using _cut = readFromCutInThisCase();
 			const dir = directory();
 			const configuration = await settings(dir);
 			const data = await seed(dir, configuration, { raw: true });
@@ -1378,6 +1410,7 @@ for (const kind of MEMORY_STORES.filter(store => store.kind !== "redis")) {
 		}, 120_000);
 
 		it("lazy moveTo drops a pre-move compaction record on materialization, writes a fresh post-move record, stores no raw values, and keeps full-open parity", async () => {
+			using _cut = readFromCutInThisCase();
 			const dir = directory();
 			const configuration = await settings(dir);
 			await declareResumeExtensions(dir.path());
@@ -1426,6 +1459,7 @@ for (const kind of MEMORY_STORES.filter(store => store.kind !== "redis")) {
 		}, 120_000);
 
 		it("keeps a stable-mask record through elision, a compaction stamp, usage completion, migrated entries and both carried-entry sources", async () => {
+			using _cut = readFromCutInThisCase();
 			const dir = directory();
 			const configuration = await settings(dir);
 			const before = omissions();
@@ -1503,6 +1537,7 @@ for (const kind of MEMORY_STORES.filter(store => store.kind !== "redis")) {
 		for (const masking of [true, false]) {
 			// Prevents a restored unchanged-journal clone from needlessly dropping resume records under either masking setting.
 			it(`keeps the record of an unchanged-journal clone with masking ${masking ? "on" : "off"}`, async () => {
+				using _cut = readFromCutInThisCase();
 				const dir = directory();
 				const configuration = await settings(dir);
 				const data = await seed(dir, configuration);
@@ -1527,6 +1562,7 @@ for (const kind of MEMORY_STORES.filter(store => store.kind !== "redis")) {
 
 		// Prevents a failed session switch rollback under masking off from needlessly marking loaded entries stale.
 		it("keeps producing resume records after a failed resume switch rollback with masking off", async () => {
+			using _cut = readFromCutInThisCase();
 			const dir = directory();
 			const configuration = await settings(dir);
 			const data = await seed(dir, configuration);
@@ -2003,6 +2039,7 @@ for (const kind of MEMORY_STORES.filter(store => store.kind !== "redis")) {
 
 		// Proves a corrective rewriteEntries() restores provenance trust without restarting the manager.
 		it("restores resume record production after a corrective rewriteEntries without restarting", async () => {
+			using _cut = readFromCutInThisCase();
 			expect(EQUAL_LENGTH_SECRET.length).toBe(GLOBAL_YML_MARKER.length);
 			const dir = directory();
 			const configuration = await settings(dir, EQUAL_LENGTH_SECRET);
@@ -2064,6 +2101,7 @@ for (const kind of MEMORY_STORES.filter(store => store.kind !== "redis")) {
 
 		// Prevents a partial manager with a stale loaded base from persisting a new resume record or reporting a mask-driven fallback.
 		it("omits a compaction's record over a stale loaded base without a mask-driven fallback", async () => {
+			using _cut = readFromCutInThisCase();
 			expect(EQUAL_LENGTH_SECRET.length).toBe(GLOBAL_YML_MARKER.length);
 			const dir = directory();
 			const configuration = await settings(dir, EQUAL_LENGTH_SECRET);
@@ -2140,6 +2178,7 @@ for (const kind of MEMORY_STORES.filter(store => store.kind !== "redis")) {
 
 		// Prevents overlapping patchEntries calls on disjoint targets in one valid manager from permanently poisoning its provenance.
 		it("keeps producing resume records after overlapping patchEntries on disjoint targets", async () => {
+			using _cut = readFromCutInThisCase();
 			const dir = directory();
 			const configuration = await settings(dir);
 			await declareResumeExtensions(dir.path());
@@ -2207,6 +2246,7 @@ for (const kind of MEMORY_STORES.filter(store => store.kind !== "redis")) {
 				? "a disjoint patch starts between settlements"
 				: "three disjoint patches settle in reverse order";
 			it(`keeps producing resume records when ${schedule}`, async () => {
+				using _cut = readFromCutInThisCase();
 				const dir = directory();
 				const configuration = await settings(dir);
 				await declareResumeExtensions(dir.path());
@@ -2460,6 +2500,7 @@ describe("file: restored entries without a write epoch", () => {
 describe("file: superseded atomic rewrite", () => {
 	// Prevents a synchronous append superseding a parked atomic rewrite from leaving the manager permanently invalidated.
 	it("keeps producing resume records after a synchronous append supersedes a parked atomic rewrite", async () => {
+		using _cut = readFromCutInThisCase();
 		const dir = directory();
 		const configuration = await settings(dir);
 		await declareResumeExtensions(dir.path());
@@ -2565,6 +2606,7 @@ for (const kind of MEMORY_STORES.filter(store => store.kind !== "redis")) {
 		it.skipIf(!available && !requireAllStores)(
 			`${kind.kind}: real writer ${shape.name}: one verified range and full-open prefix decision and first request`,
 			async () => {
+				using _cut = readFromCutInThisCase();
 				const dir = directory();
 				const configuration = await settings(dir);
 				const data = await seedBoundMaskedPrompt(dir, configuration, shape.changesPrompt);

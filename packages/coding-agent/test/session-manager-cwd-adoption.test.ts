@@ -77,8 +77,9 @@ function longTranscript(id: string, cwd: string): string {
 /**
  * File storage on which another writer replaces `file` with `replacement` right after the header
  * probe read its first bytes (`readTextSlices`): before the chunked read a resume loads from. A
- * chunked read from a byte past the start is the resume's suffix probe, a window read back from the
- * end to find the newest compaction, and counts in `suffixReads`, apart from the loads in `reads`.
+ * chunked read from a byte past the start would be a suffix probe, a window read back from the end
+ * to find the newest compaction, and counts in `suffixReads`, apart from the loads in `reads`: an
+ * open that reads the whole session makes none of them.
  */
 class ReplacedAfterProbeStorage extends FileSessionStorage {
 	probes = 0;
@@ -264,6 +265,7 @@ describe("SessionManager cwd adoption on resume", () => {
 			sessionId: manager.getSessionId(),
 			cwd: manager.getCwd(),
 			sessionDir: manager.getSessionDir(),
+			historyLoaded: manager.isHistoryLoaded(),
 			headerProbes: storage.probes,
 			chunkedReads: storage.reads,
 			suffixReads: storage.suffixReads,
@@ -271,10 +273,11 @@ describe("SessionManager cwd adoption on resume", () => {
 			sessionId: "replacement",
 			cwd: path.resolve(launch),
 			sessionDir: SessionManager.getDefaultSessionDir(launch),
+			// The open reads the whole replacement, so it holds every entry and needs no suffix probe for a cut.
+			historyLoaded: true,
 			headerProbes: 1,
 			chunkedReads: 1,
-			// The suffix probe's windows over the replacement, which holds no compaction: 512 KiB, then 2 MiB.
-			suffixReads: 2,
+			suffixReads: 0,
 		});
 		await manager.close();
 	});

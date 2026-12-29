@@ -169,11 +169,11 @@ describe("probeSessionFile", () => {
 	}
 });
 
-describe("SessionManager.open of a session it may read from its newest compaction on", () => {
+describe("SessionManager.open and the header its probe read", () => {
 	// If this regresses, `omp --resume <path>` of a session whose stored header another writer changed after the open
 	// probed it (here its cwd, to another project's of the same length) resumes under the header and in the project
-	// the session no longer records, while a full load of the same bytes adopts the new ones.
-	it("adopts the header stored after its probe when it opens fail-closed from the newest compaction", async () => {
+	// the session no longer records, not the ones the bytes the open loaded hold.
+	it("adopts the header stored after its probe when it opens fail-closed", async () => {
 		using before = TempDir.createSync("@omp-probe-before-");
 		using after = TempDir.createSync("@omp-probe-after--");
 		const undo = deterministic();
@@ -203,8 +203,8 @@ describe("SessionManager.open of a session it may read from its newest compactio
 			}).toEqual({
 				sameSize: true,
 				rewritten: true,
-				path: "partial",
-				historyLoaded: false,
+				path: "full",
+				historyLoaded: true,
 				headerCwd: after.path(),
 				cwd: after.path(),
 			});
@@ -213,7 +213,10 @@ describe("SessionManager.open of a session it may read from its newest compactio
 		}
 	}, 120_000);
 
-	it("recovers damaged older lines against the corrected fail-closed header, not the stale probe", async () => {
+	// If this regresses, a resume of a session with a damaged older line whose stored header another writer changed
+	// after the open probed it holds other entries, another leaf or another header than a plain whole read of the
+	// bytes it was given, or counts the damaged line differently.
+	it("takes the damaged older lines and the header stored after its probe, not the stale probe's", async () => {
 		using before = TempDir.createSync("@omp-probe-before-");
 		using after = TempDir.createSync("@omp-probe-after--");
 		const undo = deterministic();
@@ -232,7 +235,8 @@ describe("SessionManager.open of a session it may read from its newest compactio
 				throwIfMissing: true,
 				suppressBreadcrumb: true,
 			});
-			expect(pathSince(loads)).toBe("partial");
+			expect(pathSince(loads)).toBe("full");
+			expect(manager.isHistoryLoaded()).toBe(true);
 			expect(manager.getHeader()?.cwd).toBe(after.path());
 			expect(manager.getCwd()).toBe(after.path());
 			full = await SessionManager.open(fixture.file, undefined, new FullReadStorage(), { suppressBreadcrumb: true });
@@ -240,8 +244,10 @@ describe("SessionManager.open of a session it may read from its newest compactio
 			expect(JSON.stringify(manager.getEntries())).toBe(JSON.stringify(full.getEntries()));
 			expect(manager.getLeafId()).toBe(full.getLeafId());
 			expect(manager.getHeader()).toEqual(full.getHeader());
+			expect(full.loadedMalformedRecords).toBe(1);
 			expect(manager.loadedMalformedRecords).toBe(full.loadedMalformedRecords);
-			expect(SessionManager.transcriptLoads.recovery - loads.recovery).toBe(1);
+			// The one whole read already holds the damaged older lines: no recovery pass reads them again.
+			expect(SessionManager.transcriptLoads.recovery - loads.recovery).toBe(0);
 			expect(await Bun.file(fixture.file).text()).toBe(moved);
 		} finally {
 			await manager?.close();

@@ -16,6 +16,7 @@ import {
 	resumeHostOpen,
 	type ResumeHostEvent,
 } from "./resume-host-trace";
+import { readFromCutInThisCase } from "../helpers/read-from-cut";
 
 let oldTrace: string | undefined;
 let oldGate: string | undefined;
@@ -33,6 +34,11 @@ afterEach(() => {
 describe("real prefix reads observed before history visibility", () => {
 	for (const status of [200, 503]) {
 		it(`keeps the actual old-entry reader pending and reports the gate's ${status} outcome without replay`, async () => {
+			// FINDING (INFRA-9191): this subject cannot be covered under whole-open. A prefix read, and a load the gate can
+			// hold, exist only where the open left the entries before the newest compaction's cut unread: `loadHistory`
+			// returns at once for a session read whole, so the trace emits no `load.begin`, `load.held` or `load.end` and
+			// the gate is never called. Pinned.
+			using _cut = readFromCutInThisCase();
 			using dir = TempDir.createSync("@omp-préfixe-中-😀-");
 			const undo = deterministic();
 			let fixture: EveryKindSession;

@@ -3,9 +3,9 @@
  * when it opens it, keeps writing through a stall of the database it cannot
  * confirm its claim through, and moves to a sibling at once when another
  * holder took the session over — unless the launcher named the session, which
- * then stops instead of writing a sibling. A session it read from its newest
- * compaction on reads the entries before the cut before such a move, so the
- * sibling holds every entry. The exit record a session writes
+ * then stops instead of writing a sibling. A move of a compacted session
+ * carries every entry, the ones before its newest compaction's cut included,
+ * since every open reads the whole session. The exit record a session writes
  * as it ends is logged as recorded only where the store holds it. SQLite
  * always; PostgreSQL and MySQL when `OMP_TEST_SQL_POSTGRES_URL` /
  * `OMP_TEST_SQL_MYSQL_URL` name a database.
@@ -817,10 +817,9 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 			await second.manager.close();
 		});
 
-		// If this regresses, a second manager that read the session from its newest compaction on moves to a sibling at
-		// its refused claim before it reads the entries before the cut: its first write then meets the history fence, and
-		// flush rejects with its entry in no row.
-		it("moves a second manager that read the session from its newest compaction on once it read the older entries", async () => {
+		// If this regresses, a second manager whose claim another holder refuses moves to a sibling that holds only
+		// part of a compacted session: everything before its newest compaction's cut is in no row of the fork.
+		it("moves a second manager of a compacted session to a sibling holding every entry at its refused claim", async () => {
 			await using db = await openLeaseDb(adapter, url ?? "");
 			const storage = await db.open({ lease: STILL });
 			const file = await storeCompactedSession(db);
@@ -830,7 +829,8 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 			const before = await db.row(file);
 			const atOpen = await readWhole(db, file);
 			const second = await SessionManager.open(file, path.dirname(file), storage, { suppressBreadcrumb: true });
-			expect(second.isHistoryLoaded()).toBe(false);
+			// Every open reads the whole session (INFRA-9191), so nothing of it waits behind a cut.
+			expect(second.isHistoryLoaded()).toBe(true);
 			const moves: Array<{ notice: SessionPersistenceNotice; loaded: boolean }> = [];
 			second.onPersistenceNotice(notice => moves.push({ notice, loaded: second.isHistoryLoaded() }));
 
@@ -1176,10 +1176,9 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 			releaseNext?.();
 		});
 
-		// If this regresses, a session read from its newest compaction on that another holder took over moves to a
-		// sibling before it reads the entries before the cut: the sibling's whole body meets the history fence, and the
-		// entry the fence refused is in no row.
-		it("writes an entry the fence refused in a sibling that holds every entry, once it read the older entries", async () => {
+		// If this regresses, a session of which another holder took the lease over writes the entry its fence refused
+		// in a sibling that holds only part of it: everything before its newest compaction's cut is in no row.
+		it("writes an entry the fence refused in a sibling that holds every entry of a compacted session", async () => {
 			await using db = await openLeaseDb(adapter, url ?? "");
 			const storage = await db.open({ lease: STILL });
 			const file = await storeCompactedSession(db);
@@ -1189,8 +1188,8 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 			manager.onPersistenceNotice(notice => moves.push({ notice, loaded: manager.isHistoryLoaded() }));
 			const kept = manager.appendMessage(userTurn("kept in the session"));
 			await manager.flush();
-			// The append of a session nobody else holds reads nothing before the cut.
-			expect(manager.isHistoryLoaded()).toBe(false);
+			// Every open reads the whole session (INFRA-9191): the append has every entry of it before it.
+			expect(manager.isHistoryLoaded()).toBe(true);
 			const before = await db.row(file);
 			await db.ageLease(atOpen.id, STILL.expiryMs + 60_000);
 			const releaseNext = await (await db.open({ lease: STILL })).acquireSessionClaim?.(atOpen.id, file);

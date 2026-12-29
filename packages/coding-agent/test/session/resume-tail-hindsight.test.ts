@@ -10,6 +10,10 @@ import { FileSessionStorage, type SessionStorage } from "@oh-my-pi/pi-coding-age
 import { appendConfig, cleanUp, FakeBank, Process, startClock, stopClock, tempDir } from "../hindsight-retain-harness";
 import { MemoryReadCounter, MemoryWindowFileStorage, type ReadCounts } from "../helpers/memory-window-store";
 import { assistant, FullReadStorage, KiB, pathSince, user, withoutResumeRecords } from "./resume-tail-fixture";
+import { readFromCutInThisCase } from "../helpers/read-from-cut";
+
+// Cases here that open a session from its newest compaction's cut, the open INFRA-9191 turned off in production, turn
+// it on for themselves (`using _cut = readFromCutInThisCase();`). A case without that line runs as production does.
 
 /** Requests and replies of about 3.9 KB each, `label` and their number in their text, until the file holds `bytes` more. */
 function pad(manager: SessionManager, bytes: number, label: string): string[] {
@@ -137,6 +141,7 @@ for (const [mode, config] of [
 		});
 
 		it("reads only its named older entries without splicing when its position lies before the cut, and sends what a full resume sends", async () => {
+			using _cut = readFromCutInThisCase();
 			startClock();
 			const session = await writeSession(true, config);
 			const memoryOffOpen = await openMemoryOffReads(session);
@@ -165,6 +170,7 @@ for (const [mode, config] of [
 		}, 120_000);
 
 		it("splices no history when its position lies after the cut too, and sends what a full resume sends", async () => {
+			using _cut = readFromCutInThisCase();
 			startClock();
 			const session = await writeSession(false, config);
 			const memoryOffOpen = await openMemoryOffReads(session);
