@@ -1335,4 +1335,243 @@ wait $sleeper
 		assert!(started.elapsed() < Duration::from_secs(5), "took {:?}", started.elapsed());
 		Ok(())
 	}
+
+	/// A `!` alias that stands in for a git holding `index.lock`: it takes the
+	/// lock, records its pid, and removes the lock from its SIGTERM handler,
+	/// as git does, after `$3` seconds (a large index write that is still
+	/// going). With `$4` it first starts that program, which stands for a
+	/// hook or filter git started. git runs the alias with `clean_on_exit`
+	/// and waits for it on SIGTERM, so git outlives the handler.
+	#[cfg(unix)]
+	const LOCK_WRITER: &str = r#"#!/bin/sh
+trap 'sleep "$3"; rm -f "$1"; kill $sleeper 2>/dev/null; exit 143' TERM
+: > "$1"
+[ -z "$4" ] || "$4" "$5" &
+echo $$ > "$2"
+sleep 120 & sleeper=$!
+wait $sleeper
+"#;
+
+	/// A process the lock writer starts that ignores SIGTERM: only a kill of
+	/// the whole tree ends it.
+	#[cfg(unix)]
+	const DEAF_CHILD: &str = r#"#!/bin/sh
+trap '' TERM
+echo $$ > "$1"
+exec sleep 120
+"#;
+
+	/// [`LOCK_WRITER`] run as git's `!` alias by the writable runner on a
+	/// thread of its own, with a cancel.
+	#[cfg(unix)]
+	struct LockWriter {
+		_dir:   tempfile::TempDir,
+		lock:   std::path::PathBuf,
+		pid:    libc::pid_t,
+		deaf:   Option<libc::pid_t>,
+		call:   std::thread::JoinHandle<Result<CliOutput>>,
+		cancel: GitCancel,
+	}
+
+	#[cfg(unix)]
+	impl LockWriter {
+		/// Start the alias and wait until it holds the lock and recorded its
+		/// pid (and its child's, with `deaf_child`).
+		fn start(timeout: Duration, handler_secs: u32, deaf_child: bool) -> std::io::Result<Self> {
+			let dir = tempfile::tempdir()?;
+			let [lock, pid_file, deaf_file] =
+				["index.lock", "writer.pid", "deaf.pid"].map(|name| dir.path().join(name));
+			let writer = dir.path().join("hold-index-lock.sh");
+			let deaf = dir.path().join("deaf-child.sh");
+			crate::testprog::write(&writer, LOCK_WRITER);
+			crate::testprog::write(&deaf, DEAF_CHILD);
+			let args = [
+				"-c".to_owned(),
+				format!("alias.hold-index-lock=!{}", writer.display()),
+				"hold-index-lock".to_owned(),
+				lock.display().to_string(),
+				pid_file.display().to_string(),
+				handler_secs.to_string(),
+				if deaf_child {
+					deaf.display().to_string()
+				} else {
+					String::new()
+				},
+				deaf_file.display().to_string(),
+			];
+			let cancel = GitCancel::new();
+			let call = {
+				let (cwd, cancel) = (dir.path().to_path_buf(), cancel.clone());
+				std::thread::spawn(move || {
+					run_sync_writable_capped(&cwd, &args, timeout, OUTPUT_LIMIT_BYTES, Some(&cancel))
+				})
+			};
+			let read_pid = |path: &std::path::Path| -> Option<libc::pid_t> {
+				std::fs::read_to_string(path).ok()?.trim().parse().ok()
+			};
+			let by = std::time::Instant::now() + Duration::from_secs(60);
+			loop {
+				let deaf = read_pid(&deaf_file);
+				if let Some(pid) = read_pid(&pid_file)
+					&& lock.exists()
+					&& (!deaf_child || deaf.is_some())
+				{
+					return Ok(Self { _dir: dir, lock, pid, deaf, call, cancel });
+				}
+				if std::time::Instant::now() >= by || call.is_finished() {
+					return Err(std::io::Error::other(
+						"UNKNOWN: the alias never took the lock; nothing was measured",
+					));
+				}
+				std::thread::sleep(Duration::from_millis(5));
+			}
+		}
+
+		/// The state letter `ps` reports for `pid` (`T` stopped, `Z` zombie),
+		/// or `None` when no such process exists.
+		fn state(pid: libc::pid_t) -> Option<char> {
+			if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+				return stat[stat.rfind(')')? + 1..].trim_start().chars().next();
+			}
+			let ps = std::process::Command::new("ps")
+				.args(["-o", "stat=", "-p", &pid.to_string()])
+				.output()
+				.ok()?;
+			String::from_utf8_lossy(&ps.stdout).trim().chars().next()
+		}
+
+		fn alive(pid: libc::pid_t) -> bool {
+			Self::state(pid).is_some_and(|state| state != 'Z')
+		}
+
+		/// Stop the writer, as a debugger or a job-control SIGTSTP would.
+		fn stop(&self) {
+			// SAFETY: plain kill(2) on a process this fixture started.
+			unsafe {
+				libc::kill(self.pid, libc::SIGSTOP);
+			}
+			assert!(
+				Self::wait_until(|| Self::state(self.pid) == Some('T'), Duration::from_secs(10)),
+				"UNKNOWN: the lock owner never stopped; nothing was measured"
+			);
+		}
+
+		fn wait_until(mut done: impl FnMut() -> bool, by: Duration) -> bool {
+			let until = std::time::Instant::now() + by;
+			while std::time::Instant::now() < until {
+				if done() {
+					return true;
+				}
+				std::thread::sleep(Duration::from_millis(20));
+			}
+			done()
+		}
+	}
+
+	#[cfg(unix)]
+	impl Drop for LockWriter {
+		fn drop(&mut self) {
+			for pid in std::iter::once(self.pid).chain(self.deaf) {
+				// SAFETY: plain kill(2) on a process this fixture started.
+				unsafe {
+					libc::kill(pid, libc::SIGKILL);
+				}
+			}
+		}
+	}
+
+	/// A cancelled index writer removes its own `index.lock`, also when it
+	/// was stopped as the cancel fired: a stopped process runs no handler
+	/// until it is continued, so the cancel sends SIGCONT with its SIGTERM.
+	/// A cancel that only sends SIGTERM leaves the lock as long as the
+	/// process stays stopped, and every later write in that worktree fails.
+	#[cfg(unix)]
+	fn cancelled_index_writer_removes_its_lock(
+		stopped: bool,
+	) -> std::result::Result<(), Box<dyn std::error::Error>> {
+		let writer = LockWriter::start(Duration::from_secs(120), 0, false)?;
+		if stopped {
+			writer.stop();
+		}
+		let cancelled_at = std::time::Instant::now();
+		writer.cancel.cancel();
+		let gone = LockWriter::wait_until(|| !writer.lock.exists(), Duration::from_secs(15));
+		assert!(
+			gone,
+			"the cancelled writer kept index.lock for {:?} (stopped: {stopped})",
+			cancelled_at.elapsed()
+		);
+		Ok(())
+	}
+
+	/// Control: the cancel of a running index writer removes the lock.
+	#[cfg(unix)]
+	#[test]
+	fn a_cancelled_index_writer_removes_its_lock()
+	-> std::result::Result<(), Box<dyn std::error::Error>> {
+		cancelled_index_writer_removes_its_lock(false)
+	}
+
+	/// A stopped index writer runs its SIGTERM handler once the cancel's
+	/// SIGCONT reaches it, and removes its own lock.
+	#[cfg(unix)]
+	#[test]
+	fn a_cancelled_index_writer_that_was_stopped_removes_its_lock()
+	-> std::result::Result<(), Box<dyn std::error::Error>> {
+		cancelled_index_writer_removes_its_lock(true)
+	}
+
+	/// An index writer is never killed, not even at its deadline: a SIGKILL
+	/// can land while it writes the index and strands `index.lock`. At the
+	/// deadline it is asked again (SIGTERM and SIGCONT, as it may be stopped)
+	/// and waited for, past the grace a call's other children get, and the
+	/// call returns its deadline error. The writer here is stopped and takes
+	/// 7 s on SIGTERM, more than [`TERMINATE_GRACE`].
+	#[cfg(unix)]
+	#[test]
+	fn an_index_writer_at_its_deadline_is_asked_again_and_never_killed()
+	-> std::result::Result<(), Box<dyn std::error::Error>> {
+		let writer = LockWriter::start(Duration::from_secs(3), 7, false)?;
+		writer.stop();
+		assert!(
+			!writer.call.is_finished(),
+			"UNKNOWN: the deadline passed before the writer stopped; nothing was measured"
+		);
+		let started = std::time::Instant::now();
+		let gone = LockWriter::wait_until(|| !writer.lock.exists(), Duration::from_secs(30));
+		assert!(
+			gone,
+			"index.lock stayed for {:?}: the writer was killed or never continued",
+			started.elapsed()
+		);
+		assert!(
+			LockWriter::wait_until(|| writer.call.is_finished(), Duration::from_secs(10)),
+			"the call never returned"
+		);
+		Ok(())
+	}
+
+	/// Once a cancelled index writer has exited, the reaper ends the rest of
+	/// its tree: a hook or filter it started would outlive it, and hold its
+	/// pipes. The fixture's child ignores SIGTERM, so only that kill ends it.
+	#[cfg(unix)]
+	#[test]
+	fn the_reaper_kills_what_a_cancelled_index_writer_started()
+	-> std::result::Result<(), Box<dyn std::error::Error>> {
+		let writer = LockWriter::start(Duration::from_secs(120), 0, true)?;
+		let deaf = writer
+			.deaf
+			.ok_or("UNKNOWN: the fixture recorded no child pid")?;
+		assert!(LockWriter::alive(deaf), "UNKNOWN: the child was gone before the cancel");
+		writer.cancel.cancel();
+		assert!(
+			LockWriter::wait_until(|| !writer.lock.exists(), Duration::from_secs(15)),
+			"UNKNOWN: the writer never handled the cancel's SIGTERM"
+		);
+		assert!(
+			LockWriter::wait_until(|| !LockWriter::alive(deaf), Duration::from_secs(20)),
+			"the reaper left the SIGTERM-ignoring child of the writer running"
+		);
+		Ok(())
+	}
 }
