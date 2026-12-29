@@ -11,7 +11,7 @@ import type { AgentSessionHandle } from "../session/agent-session-handle";
 import waitDescription from "../prompts/tools/wait.md" with { type: "text" };
 import waitIdleTemplate from "../prompts/tools/wait-idle.md" with { type: "text" };
 import type { ToolSession } from ".";
-import type { AsyncJob, AsyncJobManagerApi } from "../async/job-manager";
+import type { AsyncJob, AsyncJobManagerApi, ResultViewer } from "../async/job-manager";
 import { buildJobResult, settledJobIds, snapshotJobs, undeliveredJobs } from "../async/job-control";
 import { hasLiveOwnedService, listServicesTolerant, waitForOwnedServiceCompletion } from "../launch/services";
 import { drainPendingInbox, messageResult } from "../irc/messaging";
@@ -74,6 +74,22 @@ function forCallerInstance<T extends Pick<AsyncJob, "ownerInstanceId" | "ownerCo
 		}
 		return holdsAnAsk(job.ownerConversation, self?.holdsEntry?.bind(self));
 	});
+}
+
+/**
+ * `jobs` whose settled result the conversation of `self` may take, as the claim decides it
+ * ({@link AsyncJobManagerApi.resultIsOpenTo}): one bound to another conversation of the caller's name is not this
+ * caller's, while one whose report was lost is open to whichever conversation of that name the owner was told in.
+ * This wait reaches a settled job by its identity and leaves who may take its result to the claim, so its own
+ * filter cannot drop a job the claim would hand over.
+ */
+function forCallerResult(
+	manager: AsyncJobManagerApi,
+	jobs: AsyncJob[],
+	self: AgentSessionHandle | undefined,
+): AsyncJob[] {
+	const viewer: ResultViewer = { instanceId: self?.instanceId, holdsEntry: self?.holdsEntry?.bind(self) };
+	return jobs.filter(job => manager.resultIsOpenTo({ id: job.id, registration: job.registration }, viewer));
 }
 
 /** Registrations of `ownerId`'s jobs that have already settled: results a call starting now does not hand over. */
@@ -304,7 +320,7 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 		// An accepted completion whose delivery has not reached the transcript
 		// yet (queued, parked on the yield queue, or skipped while an earlier
 		// wait watched it) is exactly what this wait is for: return it now.
-		const undelivered = manager ? forCallerInstance(undeliveredJobs(manager, senderId), self) : [];
+		const undelivered = manager ? forCallerResult(manager, undeliveredJobs(manager, senderId), self) : [];
 		if (manager && undelivered.length > 0) {
 			return buildJobResult(this.session, manager, "wait", [...undelivered, ...jobs], [], [], {
 				startedAtMs: callStartedAt,

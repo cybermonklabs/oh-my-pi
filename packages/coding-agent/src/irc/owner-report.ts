@@ -190,12 +190,21 @@ export function unconfirmedOwnerReportBody(
 
 /**
  * The body of the message that tells an owner a report was lost ({@link sendLostOwnerReportNotice}). It names the
- * job that keeps the result and how to take it, and carries no result itself.
+ * job that keeps the result and how to take it, and carries no result itself. With `resultGone`, nothing keeps the
+ * result any more (its row went before the report ended), which the message says instead of promising a `wait`.
  */
-export function lostOwnerReportBody(agentId: string, jobId: string, conversation?: OwnerConversation): string {
+export function lostOwnerReportBody(
+	agentId: string,
+	jobId: string,
+	conversation?: OwnerConversation,
+	resultGone = false,
+): string {
 	const of = conversation
 		? `for your conversation ${describeConversation(conversation)}`
 		: "for a conversation of yours";
+	if (resultGone) {
+		return `A report from ${agentId} ${of} was lost before it was read. Job ${jobId} no longer keeps its result.`;
+	}
 	return (
 		`A report from ${agentId} ${of} was lost before it was read. Job ${jobId} keeps its result: \`wait\` for job ` +
 		`${jobId} takes it here, once.`
@@ -214,29 +223,51 @@ export function sendLostOwnerReportNotice(
 	ownerId: string,
 	jobId: string,
 	conversation?: OwnerConversation,
+	options: { resultGone?: boolean } = {},
 ): void {
 	queueMicrotask(() => {
-		IrcBus.global()
-			.send({ from: agentId, to: ownerId, body: lostOwnerReportBody(agentId, jobId, conversation), wakeRelay: true })
-			.then(receipt => {
-				if (receipt.outcome === "failed" && !receipt.kept) {
-					logger.warn("Lost owner report notice not delivered", {
-						from: agentId,
-						to: ownerId,
-						jobId,
-						error: receipt.error,
-					});
-				}
-			})
-			.catch(error => {
-				logger.warn("Lost owner report notice send threw", {
+		void deliverLostOwnerReportNotice(agentId, ownerId, jobId, conversation, options.resultGone === true);
+	});
+}
+
+/**
+ * The notice's own sends. A refusal by the session that holds the owner's name is the state that loses reports in
+ * the first place (a change of conversation), so the notice waits for that change to end and goes again, under the
+ * report's own bound ({@link REFUSED_REPORT_RESENDS}). A notice that reaches no one, or that runs out of those
+ * sends, is logged. A copy the bus keeps is delivered by the owner's next read, so it is done here.
+ */
+async function deliverLostOwnerReportNotice(
+	agentId: string,
+	ownerId: string,
+	jobId: string,
+	conversation: OwnerConversation | undefined,
+	resultGone: boolean,
+): Promise<void> {
+	const body = lostOwnerReportBody(agentId, jobId, conversation, resultGone);
+	try {
+		for (let resends = 0; ; resends++) {
+			const receipt = await IrcBus.global().send({ from: agentId, to: ownerId, body, wakeRelay: true });
+			if (receipt.outcome !== "failed" || receipt.kept) return;
+			if (resends >= REFUSED_REPORT_RESENDS || !isInstanceChangedRefusal(receipt)) {
+				logger.warn("Lost owner report notice not delivered", {
 					from: agentId,
 					to: ownerId,
 					jobId,
-					error: error instanceof Error ? error.message : String(error),
+					error: receipt.error,
+					resends,
 				});
-			});
-	});
+				return;
+			}
+			await admissionOf(receipt.to);
+		}
+	} catch (error) {
+		logger.warn("Lost owner report notice send threw", {
+			from: agentId,
+			to: ownerId,
+			jobId,
+			error: error instanceof Error ? error.message : String(error),
+		});
+	}
 }
 
 /** What an unconfirmed owner report carries besides its report. */

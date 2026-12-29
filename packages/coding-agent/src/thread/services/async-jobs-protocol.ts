@@ -205,6 +205,8 @@ export type AsyncJobManagerProtocol = {
 	claimResult: RpcMethod<[ref: AsyncJobResultRef, claimant: ResultClaimantWire], ResultClaimWire>;
 	settleResultClaim: RpcMethod<[ref: AsyncJobResultRef, delivered: boolean], void>;
 	inspectResult: RpcMethod<[ref: AsyncJobResultRef, viewer: { instanceId: string | undefined }], ResultInspection>;
+	/** Read on main, as {@link inspectResult} is; it hands over no result, so a wire viewer names only its instance. */
+	resultIsOpenTo: RpcMethod<[ref: AsyncJobResultRef, viewer: { instanceId: string | undefined }], boolean>;
 	resultClaimHolder: RpcMethod<[jobId: string, registration?: string], ResultClaimHolder | undefined>;
 	cancelAll: RpcMethod<[filter: AsyncJobFilter | undefined, reason: unknown], void>;
 	evictCompletedJobs: RpcMethod<[filter: AsyncJobFilter | undefined], number>;

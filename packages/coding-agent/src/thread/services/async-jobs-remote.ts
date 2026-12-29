@@ -478,6 +478,12 @@ export class RemoteAsyncJobManager implements AsyncJobManagerApi {
 		return this.#remote.callSync("inspectResult", ref, { instanceId: viewer.instanceId });
 	}
 
+	/** Read on main, as {@link inspectResult} is; the asking turn is checked here first, on the viewer's thread. */
+	resultIsOpenTo(ref: AsyncJobResultRef, viewer: ResultViewer): boolean {
+		if (!holdsAnAsk(this.getJob(ref.id)?.ownerConversation, viewer.holdsEntry)) return false;
+		return this.#remote.callSync("resultIsOpenTo", ref, { instanceId: viewer.instanceId });
+	}
+
 	resultClaimHolder(jobId: string, registration?: string): ResultClaimHolder | undefined {
 		return this.#remote.callSync("resultClaimHolder", jobId, registration);
 	}

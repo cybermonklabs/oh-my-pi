@@ -394,8 +394,22 @@ export type ResultClaim =
 	  }
 	| { won: false; reason: ResultRefusal };
 
-/** Why a report was lost: the bus dropped its kept copy unread, or the thread that sent it ended first. */
-export type LostReportCause = "dropped unread" | "sender gone";
+/**
+ * Why a report was lost: the bus dropped its kept copy unread, the thread that sent it ended first, or that thread
+ * gave it up (it reached no one and sends no other copy).
+ */
+export type LostReportCause = "dropped unread" | "sender gone" | "sender gave up";
+
+/**
+ * Who a lost report's warning and notice name, read from the row as the report takes its claim: retention may take
+ * the row before the report ends, and the owner is told either way ({@link ReportCustody}).
+ */
+interface LostReportTarget {
+	jobId: string;
+	agentId: string | undefined;
+	ownerId: string | undefined;
+	ownerConversation?: OwnerConversation;
+}
 
 /** The report custody each kept-copy fate belongs to, so the bus service on the row's thread finds it. */
 const custodyOfFate = new WeakMap<KeptMessageFate, ReportCustody>();
@@ -416,6 +430,8 @@ export class ReportCustody {
 	#ended = false;
 	readonly #reached: () => void;
 	readonly #lost: (cause: LostReportCause) => void;
+	/** Run once the report ends, after its outcome: the row's thread drops what it kept for the report. */
+	readonly #endListeners = new Set<() => void>();
 
 	constructor(reached: () => void, lost: (cause: LostReportCause) => void) {
 		this.#reached = reached;
@@ -462,10 +478,39 @@ export class ReportCustody {
 		if (this.#copies === 0) this.#end(() => this.#lost("sender gone"));
 	}
 
+	/**
+	 * The sending thread gives the report up: its last copy reached no one and it sends no other, so the report is
+	 * lost here, while that thread lives on. A report hands its claim back only then (`settleResultClaim`).
+	 */
+	senderGaveUp(): void {
+		this.#senderGone = true;
+		this.#end(() => this.#lost("sender gave up"));
+	}
+
+	/** Run `listener` once this report has ended, after the end's own outcome; at once when it already ended. */
+	onEnded(listener: () => void): void {
+		if (this.#ended) {
+			listener();
+			return;
+		}
+		this.#endListeners.add(listener);
+	}
+
 	#end(outcome: () => void): void {
 		if (this.#ended) return;
 		this.#ended = true;
 		outcome();
+		const listeners = [...this.#endListeners];
+		this.#endListeners.clear();
+		for (const listener of listeners) {
+			try {
+				listener();
+			} catch (error) {
+				logger.warn("A report custody's end could not be read", {
+					error: error instanceof Error ? error.message : String(error),
+				});
+			}
+		}
 	}
 }
 
@@ -740,6 +785,8 @@ interface EvictedResult {
 	acknowledged: boolean;
 	/** When retention evicted the row: a failed attempt is retried for one more retention window from then. */
 	evictedAt: number;
+	/** The report still out when retention evicted the row, which keeps the result here until that report ends. */
+	report?: ReportCustody;
 }
 
 /** What a job body receives from {@link AsyncJobManagerApi.register}. */
@@ -831,6 +878,13 @@ export interface AsyncJobManagerApi {
 	 * that delivery.
 	 */
 	resultClaimHolder(jobId: string, registration?: string): ResultClaimHolder | undefined;
+	/**
+	 * Whether the conversation `viewer` names may take `ref`'s result, as {@link claimResult} decides it: false for
+	 * one bound to another conversation of the owner's name, or asked for only by turns a leaf move took off that
+	 * conversation's branch; true for one whose report was lost, which any conversation of that name may take. It
+	 * hands over no result, so a caller that lists a settled job asks here before it claims by the job's identity.
+	 */
+	resultIsOpenTo(ref: AsyncJobResultRef, viewer: ResultViewer): boolean;
 	/**
 	 * Take the claim on settled results whose caller hands them over in its own output (a work pool's batches) as
 	 * recovered by a foreground snapshot, dropping their queued pushes; returns how many it took.
@@ -972,6 +1026,13 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	 * with the row or when a route hands it back.
 	 */
 	readonly #claims = new Map<string, HeldResultClaim>();
+	/**
+	 * Results whose row retention evicted while a report of them was still out, by registration: the report's end
+	 * comes after that eviction, and reads the row, its claim and its retained artifacts here ({@link EvictedResult},
+	 * {@link #reportEnded}). Held only while that report is out, which the bus bounds: a copy it keeps goes with the
+	 * owner's next read, its park or kill, or the mailbox cap.
+	 */
+	readonly #openReportResults = new Map<string, EvictedResult>();
 	readonly #evictionTimers = new Map<string, NodeJS.Timeout>();
 	readonly #releasedForegroundJobs = new Set<string>();
 	/** Who hears that a released foreground job's row was discarded; dropped with the row or its promotion. */
@@ -1492,8 +1553,11 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		if (held?.holder !== "reporting") return;
 		if (ref.registration !== undefined && held.registration !== ref.registration) return;
 		if (!delivered) {
-			// Handed back: the row keeps its result for the next route.
-			this.#setClaim(ref, undefined);
+			// A report hands its claim back only when it reached no one and sends no other copy: that is the report
+			// lost, wherever it was sent from (`ReportCustody.senderGaveUp`). The row keeps the result for any
+			// conversation of the owner's name, and the owner is told, once.
+			if (held.custody && !held.custody.ended) held.custody.senderGaveUp();
+			else this.#setClaim(ref, undefined);
 			return;
 		}
 		held.holder = "reported";
@@ -1506,6 +1570,11 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		if (!job) return { visible: false, reason: "gone" };
 		const refusal = this.#resultRefusal(job) ?? conversationRefusal(job, viewer);
 		return refusal ? { visible: false, reason: refusal } : { visible: true, payload: payloadOf(job) };
+	}
+
+	resultIsOpenTo(ref: AsyncJobResultRef, viewer: ResultViewer): boolean {
+		const job = this.#resultRow(ref);
+		return job !== undefined && conversationRefusal(job, viewer) === undefined;
 	}
 
 	resultClaimHolder(jobId: string, registration?: string): ResultClaimHolder | undefined {
@@ -1530,15 +1599,15 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	}
 
 	/**
-	 * The result of `registration` that a pending delivery carries since retention evicted its row
-	 * ({@link EvictedResult}).
+	 * The result of `registration` that a pending delivery carries since retention evicted its row, or that the
+	 * manager kept for a report still out when it did ({@link EvictedResult}).
 	 */
 	#evictedResult(registration: string | undefined): EvictedResult | undefined {
 		if (registration === undefined) return undefined;
 		for (const delivery of [...this.#inFlightDeliveries, ...this.#deliveries]) {
 			if (delivery.registration === registration && delivery.evicted) return delivery.evicted;
 		}
-		return undefined;
+		return this.#openReportResults.get(registration);
 	}
 
 	/** The claim on `ref`'s result: kept by its row's id while the row is live, else by the delivery that carries it. */
@@ -1574,22 +1643,30 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 			holder,
 			...(holderId !== undefined ? { holderId } : {}),
 		};
-		if (holder === "reporting") held.custody = this.#reportCustody(ref);
+		if (holder === "reporting") held.custody = this.#reportCustody(ref, job);
 		this.#setClaim(ref, held);
 		if (holder !== "reporting" && this.#jobs.get(job.id) === job) this.#armConsumedEviction(job);
 	}
 
 	/**
 	 * The custody of a report's claim on `ref`'s result: each end it reaches settles the claim, as long as the claim
-	 * held on `ref` is still that report's.
+	 * held on `ref` is still that report's. It carries the names the lost-report warning and notice need, read from
+	 * `job` as the claim is taken, so a loss after retention took the row still reaches the owner.
 	 */
-	#reportCustody(ref: AsyncJobResultRef): ReportCustody {
+	#reportCustody(ref: AsyncJobResultRef, job: AsyncJob): ReportCustody {
+		const report: LostReportTarget = {
+			jobId: job.id,
+			agentId: job.agentId,
+			ownerId: job.ownerId,
+			...(job.ownerConversation ? { ownerConversation: job.ownerConversation } : {}),
+		};
 		const custody: ReportCustody = new ReportCustody(
 			() => {
 				if (this.#claimOf(ref)?.custody === custody) this.settleResultClaim(ref, true);
 			},
-			cause => this.#reportLost(ref, custody, cause),
+			cause => this.#reportLost(ref, custody, cause, report),
 		);
+		custody.onEnded(() => this.#reportEnded(ref.registration, custody));
 		return custody;
 	}
 
@@ -1597,24 +1674,60 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	 * A report that holds the claim on `ref`'s result reached no one, and none of its copies can still reach the owner
 	 * ({@link ReportCustody}). The claim goes back to the row, any conversation of the owner's name may take the result
 	 * (the report would have reached whoever holds the name), and the owner is told by IRC that the report was lost
-	 * and which job keeps its result. The message carries no result, so the owner gets it once, from the row.
+	 * and which job keeps its result. The message carries no result, so the owner gets it once, from the row. A row
+	 * retention evicted while the report was out comes back for the owner the notice sends to it ({@link
+	 * #restoreLostReportRow}); the warning and the notice go either way, and say which it was.
 	 */
-	#reportLost(ref: AsyncJobResultRef, custody: ReportCustody, cause: LostReportCause): void {
+	#reportLost(ref: AsyncJobResultRef, custody: ReportCustody, cause: LostReportCause, report: LostReportTarget): void {
 		const held = this.#claimOf(ref);
 		if (held?.custody !== custody || held.holder !== "reporting") return;
+		// The custody has ended by now, so `settleResultClaim` hands the claim back here and does not read it as
+		// another loss.
 		this.settleResultClaim(ref, false);
-		const job = this.#resultRow(ref);
-		if (!job) return;
-		lostReportRows.add(job);
-		logger.warn("Unconfirmed owner report lost; the job row keeps the result", {
-			jobId: job.id,
-			from: job.agentId,
-			to: job.ownerId,
-			cause,
-		});
-		if (job.ownerId !== undefined && job.agentId !== undefined) {
-			sendLostOwnerReportNotice(job.agentId, job.ownerId, job.id, job.ownerConversation);
+		const job = this.#restoreLostReportRow(ref);
+		if (job) lostReportRows.add(job);
+		logger.warn(
+			job
+				? "Unconfirmed owner report lost; the job row keeps the result"
+				: "Unconfirmed owner report lost; the result went with the job row",
+			{
+				jobId: report.jobId,
+				from: report.agentId,
+				to: report.ownerId,
+				cause,
+			},
+		);
+		if (report.ownerId !== undefined && report.agentId !== undefined) {
+			sendLostOwnerReportNotice(report.agentId, report.ownerId, report.jobId, report.ownerConversation, {
+				resultGone: job === undefined,
+			});
 		}
+	}
+
+	/**
+	 * The row of `ref`'s lost report, back in the job list when retention evicted it while that report was out: the
+	 * owner is told to `wait` for it, so it is there to take, under a fresh retention window. The row as it stands
+	 * when nothing evicted it, and none when the result is gone or a later job holds the row's id (the kept result
+	 * still answers a claim of its own registration).
+	 */
+	#restoreLostReportRow(ref: AsyncJobResultRef): AsyncJob | undefined {
+		const job = this.#resultRow(ref);
+		if (!job || this.#jobs.has(job.id)) return job;
+		this.#jobs.set(job.id, job);
+		this.#scheduleEviction(job.id);
+		return job;
+	}
+
+	/**
+	 * A report the manager kept a result for ended ({@link #keepEvictedResult}): what it held goes, with the row's
+	 * retained artifacts, unless the loss put that row back in the list for the owner.
+	 */
+	#reportEnded(registration: string | undefined, custody: ReportCustody): void {
+		if (registration === undefined) return;
+		const kept = this.#openReportResults.get(registration);
+		if (kept?.report !== custody) return;
+		this.#openReportResults.delete(registration);
+		if (this.#jobs.get(kept.row.id) !== kept.row) this.#runRetainedArtifactsCleanup(kept.row);
 	}
 
 	/**
@@ -1949,6 +2062,10 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 			this.#runRetainedArtifactsCleanup(job, { bypassGrace: true });
 			if (job.agentId !== undefined) agentIds.add(job.agentId);
 		}
+		for (const kept of this.#openReportResults.values()) {
+			this.#runRetainedArtifactsCleanup(kept.row, { bypassGrace: true });
+		}
+		this.#openReportResults.clear();
 		this.#jobs.clear();
 		for (const agentId of agentIds) IrcBus.forgetAgent(agentId);
 		this.#deliveries.length = 0;
@@ -2144,7 +2261,11 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		this.#claims.delete(jobId);
 		const job = this.#jobs.get(jobId);
 		if (job) {
-			this.#runRetainedArtifactsCleanup(job);
+			// A report still out keeps this row's result and its retained artifacts ({@link #keepEvictedResult});
+			// both go when that report ends ({@link #reportEnded}).
+			if (this.#openReportResults.get(job.registration ?? "")?.row !== job) {
+				this.#runRetainedArtifactsCleanup(job);
+			}
 			this.#discardListeners.delete(job);
 		}
 		this.widgets?.forget(jobId);
@@ -2157,21 +2278,27 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	/**
 	 * Hand `row`'s result to the deliveries of its registration still queued or in flight as its row goes
 	 * ({@link EvictedResult}): the row, its claim and whether its push was acknowledged, read from the marks of its id
-	 * before they go with it.
+	 * before they go with it. A report of the result still out keeps it the same way, under its registration: that
+	 * report ends after this eviction, and its end reads the row here — a read takes the result, and a loss hands it
+	 * back to the owner, which the owner's notice promises.
 	 */
 	#keepEvictedResult(row: AsyncJob): void {
 		const pending = [...this.#deliveries, ...this.#inFlightDeliveries].filter(delivery =>
 			this.#isDeliveryOf(delivery, row),
 		);
-		if (pending.length === 0) return;
 		const held = this.#claims.get(row.id);
+		const claim = held?.registration === row.registration ? held : undefined;
+		const report = claim?.holder === "reporting" && claim.custody?.ended === false ? claim.custody : undefined;
+		if (pending.length === 0 && !report) return;
 		const evicted: EvictedResult = {
 			row,
-			claim: held?.registration === row.registration ? held : undefined,
+			claim,
 			acknowledged: this.#suppressedDeliveries.has(row.id) || this.#silentResults.has(row),
 			evictedAt: Date.now(),
+			...(report ? { report } : {}),
 		};
 		for (const delivery of pending) delivery.evicted = evicted;
+		if (report && row.registration !== undefined) this.#openReportResults.set(row.registration, evicted);
 	}
 
 	/**

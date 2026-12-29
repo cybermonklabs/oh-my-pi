@@ -333,12 +333,14 @@ export class IrcBus implements IrcBusApi {
 
 	/**
 	 * Install the process-global bus. Worker bootstrap only. A bus it replaces is read no more: each message it kept
-	 * reached no one, so it drops them and tells each one's sender ({@link KeptMessageFate}).
+	 * reached no one, so it drops them and tells each one's sender ({@link KeptMessageFate}), and it keeps nothing
+	 * after that — a send still in flight through it when it is replaced tells its sender the same, instead of
+	 * leaving the one copy of a report in a mailbox nobody reads.
 	 */
 	static installGlobal(api: IrcBusApi): void {
 		const previous = IrcBus.#global;
 		IrcBus.#replaceGlobal(api);
-		if (previous instanceof IrcBus && previous !== api) previous.#dropKept();
+		if (previous instanceof IrcBus && previous !== api) previous.#retire();
 	}
 
 	/** Reset the global bus. Test-only: the bus it replaces keeps its mailboxes and tells no sender anything. */
@@ -354,6 +356,12 @@ export class IrcBus implements IrcBusApi {
 		const previous = IrcBus.#global;
 		if (previous instanceof IrcBus && previous !== next) previous.#unsubscribe();
 		IrcBus.#global = next;
+	}
+
+	/** Retire this bus: it keeps nothing from here on, and drops what it kept. */
+	#retire(): void {
+		this.#retired = true;
+		this.#dropKept();
 	}
 
 	/** Drop every message this bus kept, each sender told it was dropped unread. */
@@ -388,6 +396,8 @@ export class IrcBus implements IrcBusApi {
 	readonly #registry: AgentRegistryApi;
 	readonly #lifecycle: () => AgentLifecycleApi;
 	readonly #mailboxes = new Map<string, IrcMessage[]>();
+	/** Whether another bus replaced this one ({@link IrcBus.installGlobal}): it keeps no message after that. */
+	#retired = false;
 	/** What each kept message's sender is told once a read takes it or the bus drops it ({@link KeptMessageFate}). */
 	readonly #keptFates = new WeakMap<IrcMessage, KeptMessageFate>();
 	readonly #waiters = new Map<string, IrcWaiter[]>();
@@ -999,12 +1009,12 @@ export class IrcBus implements IrcBusApi {
 			// the mailbox for a later wait/inbox and report failure, so the sender is not told of a delivery that
 			// did not happen, marked as kept: the recipient's next read returns it.
 			if (!waiter.active()) {
-				this.#enqueue(message, flight.onKept);
+				const kept = this.#enqueue(message, flight.onKept);
 				return {
 					to: message.to,
 					outcome: "failed",
 					error: `Agent "${message.to}"'s wait ended before the message was delivered; it was kept for a later read.`,
-					kept: true,
+					...(kept ? { kept: true as const } : {}),
 				};
 			}
 			waiter.resolve(message);
@@ -1043,8 +1053,9 @@ export class IrcBus implements IrcBusApi {
 			// pick it up. The receipt stays "failed" — the recipient has not
 			// seen it — and says it was kept. A recipient forgotten during this
 			// delivery and not live again keeps no mailbox (see forgetAgent), so
-			// nothing is buffered.
-			const kept = !flight.toForgotten || isLive(this.#registry.get(message.to));
+			// nothing is buffered; neither does a bus another replaced, which
+			// nothing reads any more (see installGlobal).
+			const kept = !this.#retired && (!flight.toForgotten || isLive(this.#registry.get(message.to)));
 			if (kept) this.#enqueue(message, flight.onKept);
 			return {
 				to: message.to,
@@ -1153,7 +1164,19 @@ export class IrcBus implements IrcBusApi {
 		return this.#mailboxes.get(agentId)?.length ?? 0;
 	}
 
-	#enqueue(message: IrcMessage, onKept?: KeptMessageFate): void {
+	/**
+	 * Keep `message` for `message.to`'s next read, and return whether this bus kept it. A bus another replaced keeps
+	 * nothing ({@link IrcBus.installGlobal}): nothing reads it any more, so the sender is told at once that its copy
+	 * reached no one, as it is for a copy this bus drops.
+	 */
+	#enqueue(message: IrcMessage, onKept?: KeptMessageFate): boolean {
+		if (this.#retired) {
+			if (onKept) {
+				this.#keptFates.set(message, onKept);
+				this.#settleKept(message, false);
+			}
+			return false;
+		}
 		let mailbox = this.#mailboxes.get(message.to);
 		if (!mailbox) {
 			mailbox = [];
@@ -1170,6 +1193,7 @@ export class IrcBus implements IrcBusApi {
 			});
 			if (dropped) this.#settleKept(dropped, false);
 		}
+		return true;
 	}
 
 	/** Tell a kept message's sender, once, whether a read took it (`read`) or the bus dropped it unread. */

@@ -516,11 +516,13 @@ export function buildJobResult(
 	}
 	const snapshot = snapshotJobs(session, uniqueJobs, payloads);
 	// The jobs not the caller's conversation's. A running one bound to another conversation is listed as moved too:
-	// it can still move again, but the snapshot takes nothing of a running job.
+	// it can still move again, but the snapshot takes nothing of a running job. A settled one whose claim this call
+	// won is the caller's whatever its binding names: the claim decided it (a lost report's result is open to any
+	// conversation of the owner's name), and its result is in this call's output.
 	const away = new Map<string, { row: AsyncJob; reason: "moved" | "left" }>();
 	for (const job of snapshot) {
 		const row = manager.getJob(job.id);
-		if (!row) continue;
+		if (!row || payloads.has(job.id)) continue;
 		const reason = refused.get(job.id);
 		if (reason === "moved" || reason === "left") {
 			away.set(job.id, { row, reason });

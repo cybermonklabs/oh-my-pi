@@ -311,9 +311,13 @@ function serveManager(threadId: ThreadId): RpcServe<AsyncJobManager, AsyncJobMan
 			const claim = manager.claimResult(ref, { ...claimant, holdsEntry: undefined });
 			if (!claim.won) return claim;
 			// A report this worker sends: main holds its custody, and the worker's end, while no copy of the report is
-			// in main's bus, loses the report. A custody that ended first ignores the exit.
+			// in main's bus, loses the report. A custody that ended first ignores the exit, and one that ends later
+			// releases this callback then, so a settled report leaves none registered for the worker's exit.
 			const custody = ReportCustody.of(claim.rowThreadFate);
-			if (custody && !custody.ended) cleanups.track(threadId, () => custody.senderGone());
+			if (custody && !custody.ended) {
+				const release = cleanups.track(threadId, () => custody.senderGone());
+				custody.onEnded(release);
+			}
 			return {
 				won: true,
 				payload: claim.payload,
@@ -323,6 +327,7 @@ function serveManager(threadId: ThreadId): RpcServe<AsyncJobManager, AsyncJobMan
 		},
 		settleResultClaim: (manager, ref, delivered) => manager.settleResultClaim(ref, delivered),
 		inspectResult: (manager, ref, viewer) => manager.inspectResult(ref, { ...viewer, holdsEntry: undefined }),
+		resultIsOpenTo: (manager, ref, viewer) => manager.resultIsOpenTo(ref, { ...viewer, holdsEntry: undefined }),
 		resultClaimHolder: (manager, jobId, registration) => manager.resultClaimHolder(jobId, registration),
 		cancelAll: (manager, filter, reason) => manager.cancelAll(filter, fromWireReason(reason)),
 		evictCompletedJobs: (manager, filter) => manager.evictCompletedJobs(filter),
