@@ -9,6 +9,7 @@ import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensi
 import { cfgExtensionAssistantTextRenderers } from "@oh-my-pi/pi-coding-agent/extensibility/settings";
 import { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import type { AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session-events";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TASK_SUBAGENT_LIFECYCLE_CHANNEL } from "@oh-my-pi/pi-coding-agent/task";
@@ -18,6 +19,7 @@ import { jsx, type KeyEvent, signal } from "@oh-my-pi/pi-tui";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { cfgTuiMouse } from "@oh-my-pi/pi-coding-agent/modes/settings";
 import { initTheme } from "../src/ui/theme/service";
+import { createAssistantMessage } from "./helpers/agent-session-setup";
 import { createModeTerminal, type ModeTerminal, transcriptText } from "./helpers/mode-terminal";
 
 describe("inline click-to-focus geometry", () => {
@@ -27,7 +29,7 @@ describe("inline click-to-focus geometry", () => {
 	let mode: InteractiveMode;
 	let term: ModeTerminal;
 	let eventBus: EventBus;
-	/** Whether the shell renders natively (Tern took the screen). */
+	/** Stands in for `shell.native()`, which is true once Tern took the screen; no Tern client connects here. */
 	const native = signal(false);
 	let modelRegistry: ModelRegistry;
 
@@ -500,6 +502,68 @@ describe("inline click-to-focus geometry", () => {
 		}
 		await Promise.resolve();
 		expect(chat()).toContain("Open the details now.");
+	});
+
+	it("keeps a reply that still streams, and its later text, when the shell turns to native rendering", async () => {
+		const { extension } = installDemoLinkExtension();
+		// Shows that the switch reached the transcript: it draws the stored reply again, in place. It rebuilds
+		// nothing, so no single line keeps the streaming reply; this fails once a switch rebuilds without it.
+		extension.assistantTextRenderers.push(({ text }) => (native() ? text.replace("STORED", "REDRAWN") : undefined));
+		await start();
+		await showReply("STORED reply.", "STORED reply.");
+		/** The agent's in-flight reply, outside the session's entries. */
+		const stream = async (type: "message_start" | "message_update", text: string): Promise<void> => {
+			const message = { ...createAssistantMessage(text), timestamp: 2 };
+			Object.defineProperty(session.agent.state, "streamMessage", { configurable: true, value: message });
+			await mode.eventController.handleEvent({ type, message } as AgentSessionEvent);
+		};
+		Object.defineProperty(session, "isStreaming", { configurable: true, get: () => true });
+		try {
+			await stream("message_start", "PARTIAL-REPLY");
+			await stream("message_update", "PARTIAL-REPLY");
+			await term.waitFor(() => screenHas("PARTIAL-REPLY"));
+			native.set(true);
+			await Promise.resolve();
+			const switched = chat();
+			await stream("message_update", "PARTIAL-REPLY LATER-DELTA");
+			await term.waitFor(() => chat().includes("LATER-DELTA"));
+			expect({
+				redrawn: switched.includes("REDRAWN reply."),
+				kept: switched.split("PARTIAL-REPLY").length - 1,
+				replies: chat().split("PARTIAL-REPLY").length - 1,
+			}).toEqual({ redrawn: true, kept: 1, replies: 1 });
+		} finally {
+			Object.defineProperty(session, "isStreaming", { configurable: true, get: () => false });
+			native.set(false);
+		}
+	});
+
+	it("replaces a reply in scrollback by its new drawing when its extension redraws it", async () => {
+		const { extension } = installDemoLinkExtension();
+		let version = 1;
+		extension.assistantTextRenderers.push(({ text, message }) =>
+			message.timestamp === 1 ? text.replace("REPLY", `REPLY-v${version}`) : undefined,
+		);
+		await start();
+		appendReply("REPLY here.", 1);
+		scrollPastReply();
+		await mode.renderInitialMessages();
+		await term.waitFor(() => screenHas("Filler paragraph 39."));
+		await term.settle();
+		/** How often the terminal holds each drawing of the reply, scrollback and screen, and the last filler. */
+		const drawn = () => {
+			const text = term.text();
+			return ["REPLY-v1", "REPLY-v2", "Filler paragraph 39."].map(marker => text.split(marker).length - 1);
+		};
+		expect({ drawn: drawn(), scrollback: term.scrollback().some(row => row.includes("REPLY-v1")) }).toEqual({
+			drawn: [1, 0, 1],
+			scrollback: true,
+		});
+
+		version = 2;
+		session.extensionRunner!.getUIContext().rerenderMessage(1);
+		await term.settle();
+		expect(drawn()).toEqual([0, 1, 1]);
 	});
 
 	it("drops a suspended extension's link scheme and renderers from the transcript, and restores them on resume", async () => {

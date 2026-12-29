@@ -430,6 +430,30 @@ describe("describeAttachedImagesForTextModel", () => {
 		expect(paths[0]).toBe(paths[1]);
 	});
 
+	it("gives two identical images one description, whatever a second request would answer", async () => {
+		const answers = ["A red balloon.", "A balloon, red."];
+		const requested: string[] = [];
+		const complete = (async (...args: CompleteArgs) => {
+			const answer = answers[requested.length]!;
+			requested.push(answer);
+			return await makeCompleteStub(answer).fn(...args);
+		}) as typeof completeSimple;
+
+		const blocks = savedBlocks(
+			await describeAttachedImagesForTextModel(
+				[TINY, image(TINY_PNG_BASE64)],
+				makeDeps([textModel, visionModel], complete),
+			),
+		);
+
+		expect(blocks.map(block => block.text)).toEqual([blocks[0]!.text, blocks[0]!.text]);
+		expect(blocks[0]!.text).toContain("A red balloon.");
+		expect(requested).toEqual(["A red balloon."]);
+		const saved = await fs.readdir(artifacts.join("local"));
+		expect(saved.filter(name => name.endsWith(".description.md"))).toHaveLength(1);
+		expect(saved).toHaveLength(2);
+	});
+
 	it("saves nothing when another session takes over while the vision credential resolves", async () => {
 		const stub = makeCompleteStub("should not be used");
 		const deps = makeDeps([textModel, visionModel], stub.fn);

@@ -9,7 +9,7 @@ import { SessionManager } from "../src/session/session-manager";
 import { initTheme } from "../src/ui/theme/service";
 import type { ExtensionAPI } from "../src/extensibility/extensions/types";
 import { inlineExtensionRunner, useSessionHarness, userMessage } from "./helpers/agent-session-8";
-import { createModeTerminal } from "./helpers/mode-terminal";
+import { createModeTerminal, type ModeTerminal } from "./helpers/mode-terminal";
 import { transcriptText } from "./helpers/transcript-text";
 
 function hold() {
@@ -46,7 +46,7 @@ describe("reset display replacement", () => {
 		resetSettingsForTest();
 	});
 
-	async function createMode(collapse = true, on?: (pi: ExtensionAPI) => void) {
+	async function createMode(collapse = true, on?: (pi: ExtensionAPI) => void, terminal?: ModeTerminal) {
 		initTheme();
 		resetSettingsForTest();
 		await Settings.init({ inMemory: true, cwd: harness.cwd, overrides: { "display.collapseCompacted": collapse } });
@@ -60,7 +60,7 @@ describe("reset display replacement", () => {
 			undefined,
 			undefined,
 			undefined,
-			createModeTerminal().frame,
+			(terminal ?? createModeTerminal()).frame,
 		);
 		modes.push(mode);
 		const message = userMessage("OLD_VISIBLE_MARKER");
@@ -100,6 +100,35 @@ describe("reset display replacement", () => {
 				}
 			});
 		}
+	}
+
+	for (const route of ["clear", "new"] as const) {
+		it(`takes the compacted history out of the terminal's scrollback on ${route}`, async () => {
+			initTheme();
+			const terminal = createModeTerminal();
+			await terminal.start();
+			const { mode, manager } = await createMode(false, undefined, terminal);
+			try {
+				for (let index = 0; index < 20; index++) manager.appendMessage(userMessage(`BEFORE_${index}_MARKER`));
+				manager.appendCompaction("summary", undefined, manager.getLeafId()!, 100);
+				manager.appendMessage(userMessage("BEFORE_TAIL_MARKER"));
+				mode.rebuildChatFromMessages();
+				await terminal.settle();
+				expect(terminal.scrollback().join("\n")).toContain("BEFORE_0_MARKER");
+				const errors = vi.spyOn(mode, "showError");
+
+				await (route === "clear" ? mode.handleResetContextCommand() : mode.handleNewCommand());
+				await terminal.settle();
+				expect({
+					old: terminal.text().match(/BEFORE_\w+_MARKER|OLD_VISIBLE_MARKER/g) ?? [],
+					errors: errors.mock.calls,
+				}).toEqual({ old: [], errors: [] });
+			} finally {
+				mode.stop();
+				await mode.shell.stop();
+				terminal.dispose();
+			}
+		});
 	}
 
 	for (const route of ["clear", "new", "extension"] as const) {

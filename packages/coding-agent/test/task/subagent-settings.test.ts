@@ -129,3 +129,16 @@ it("records no writes when the live layers hold what the spec stores", () => {
 	expect(layerWrites(stored.layers.global, { task: { maxConcurrency: 2 } })).toBeUndefined();
 	expect(park(live, stored)).toBeUndefined();
 });
+
+it("records a layer's own __proto__ key that the baseline lacks, even when its value is {}", () => {
+	// Read through the baseline, the missing key yields Object.prototype, which deep-equals `{}`; an own `{}` still
+	// differs from an absent key.
+	const layer = JSON.parse('{"__proto__":{},"theme":"light"}');
+	const writes = layerWrites({ theme: "light" }, layer);
+	const set = writes?.set ?? {};
+	expect({
+		keys: Object.keys(set),
+		value: Object.getOwnPropertyDescriptor(set, "__proto__")?.value,
+		removed: writes?.removed,
+	}).toEqual({ keys: ["__proto__"], value: {}, removed: undefined });
+});

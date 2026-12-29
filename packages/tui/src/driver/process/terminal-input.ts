@@ -123,6 +123,21 @@ export interface ConsoleMode {
 	): (() => void) | null;
 }
 
+/**
+ * Restore the Enter that ends what the kernel held before raw mode. ICRNL folded it into LF, which the
+ * composer reads as a line break, so a prompt typed during startup was never sent. The held typing is the
+ * read's ESC-free start (probe replies may follow); its earlier breaks stay line breaks, and CRLF (a
+ * Windows console line) is left alone.
+ */
+function restoreHeldEnter(chunk: Buffer | string): Buffer | string {
+	const bytes = Buffer.from(chunk);
+	const escape = bytes.indexOf(0x1b);
+	const last = (escape === -1 ? bytes.length : escape) - 1;
+	if (bytes[last] !== 0x0a || bytes[last - 1] === 0x0d) return chunk;
+	bytes[last] = 0x0d;
+	return bytes;
+}
+
 const nativeConsoleMode: ConsoleMode = {
 	enable: () => enableConsoleVtInput(),
 	restore: mode => {
@@ -301,6 +316,8 @@ export class ProcessTerminalInput implements TerminalInput {
 	#started = false;
 	#drain: { promise: Promise<void>; activity(): void; da1(): void; finish(): void } | undefined;
 	#wasRaw = false;
+	/** Raw mode was just entered on a cooked tty: the next read starts with what the kernel held ({@link restoreHeldEnter}). */
+	#heldTyping = false;
 	/** The `hello` went out with this start's mode probes. */
 	#helloSent = false;
 	#size: { columns: number; rows: number };
@@ -837,6 +854,7 @@ export class ProcessTerminalInput implements TerminalInput {
 		this.#wasRaw = stdin.isRaw ?? false;
 		try {
 			stdin.setRawMode(true);
+			this.#heldTyping = !this.#wasRaw;
 		} catch (error) {
 			logger.warn("failed to enable raw mode", { error: String(error) });
 		}
@@ -905,6 +923,10 @@ export class ProcessTerminalInput implements TerminalInput {
 		// in exchange no keystroke from a newly attached client waits for a probe,
 		// and the in-band resize report needs no path of its own.
 		if (chunk.length > 0) this.#invalidateAudience();
+		if (this.#heldTyping && chunk.length > 0) {
+			this.#heldTyping = false;
+			chunk = restoreHeldEnter(chunk);
+		}
 		// Recover a mode the host reset before the user's next paste (not mid-paste: one write per read).
 		if (this.#drain) this.#drain.activity();
 		else if (this.#rearmPaste && !this.#decoder.inPaste) this.#port.write("\x1b[?2004h");

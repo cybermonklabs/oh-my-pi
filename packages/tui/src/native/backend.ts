@@ -336,9 +336,11 @@ export class NativeBackend {
 	}
 
 	#settleFrameWaits(): void {
+		// A covered surface sends its frame only after the page on it closes: no wait holds out for that one.
+		const covered = this.#options.active?.() === false;
 		for (const wait of this.#frameWaits) {
 			if (wait.mark === undefined && !this.#pending && !this.#reconciler?.dirty) wait.mark = this.#seq;
-			if (!this.#running || (wait.mark !== undefined && this.#acked >= wait.mark)) wait.finish();
+			if (!this.#running || (wait.mark === undefined ? covered : this.#acked >= wait.mark)) wait.finish();
 		}
 	}
 

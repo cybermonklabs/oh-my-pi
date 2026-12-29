@@ -135,6 +135,19 @@ describe("spawn recipe runtime values", () => {
 		expect(parts.prompt).toMatchObject({ cwd: "/test", pendingJobs: "handoff" });
 		expect(buildOutputValidator(parts.tools?.outputSchema).validator?.validate("rejected").success).toBe(false);
 	});
+
+	it("holds an output schema that the tools, the prompt and the wake share once in the stored record", () => {
+		const stored = persistedSpawnSpec(recipe({ type: "string" }));
+		expect(stored.tools.outputSchema).toEqual({ type: "string" });
+		expect(stored.prompt.outputSchema).toBe(stored.tools.outputSchema);
+		expect(stored.wake.outputSchema).toBe(stored.tools.outputSchema);
+
+		const runtime = recipe({ type: "string" });
+		runtime.prompt.outputSchema = { type: "number" };
+		const separate = persistedSpawnSpec(runtime);
+		expect(separate.prompt.outputSchema).toEqual({ type: "number" });
+		expect(separate.wake.outputSchema).toBe(separate.tools.outputSchema);
+	});
 });
 
 it("warm revival keeps callable SDK inputs usable and cold revival refuses their missing runtime values", async () => {

@@ -539,6 +539,8 @@ async function createImageDescriber(
 	const apiKey = visionModel ? await deps.modelRegistry.getApiKey(visionModel, deps.sessionId) : undefined;
 	const telemetry = resolveTelemetry(deps.telemetryConfig, deps.sessionId);
 	const canRequest = () => Boolean(visionModel && apiKey) && !deps.costGate?.check();
+	// Equal images save one description under one name, so they share the request that gives it.
+	const requests = new Map<string, Promise<string | null>>();
 	const describe = async (
 		image: ImageContent,
 		signal?: AbortSignal,
@@ -581,7 +583,13 @@ async function createImageDescriber(
 					outcome = "unrequested";
 					description = DESCRIPTION_UNAVAILABLE_NOTE;
 				} else {
-					description = (await describeImage(image, visionModel, deps, telemetry, signal)) ?? undefined;
+					const fileName = imageFileName(image);
+					let request = requests.get(fileName);
+					if (!request) {
+						request = describeImage(image, visionModel, deps, telemetry, signal);
+						requests.set(fileName, request);
+					}
+					description = (await request) ?? undefined;
 					if (!description) {
 						outcome = "failed";
 						description = DESCRIPTION_UNAVAILABLE_NOTE;

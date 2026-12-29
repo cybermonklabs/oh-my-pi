@@ -1354,8 +1354,6 @@ function coldReviveSpawnSpec(
 						: spec.prepared.parentPolicy?.additionalDirectories,
 			}
 		: {
-				// A malformed spec part cannot suppress the live parent's policy. Older records keep their legacy policy.
-				...(parts.stored ? spec.prepared.parentPolicy : undefined),
 				cwd,
 				enableLsp: spec.prepared.live.policy.enableLsp,
 				// The constant every spawn writes, for a record with no spec and for a spec whose policy part is

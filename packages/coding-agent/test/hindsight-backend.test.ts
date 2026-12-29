@@ -12,7 +12,8 @@ import {
 	reloadMentalModelsForSession,
 } from "@oh-my-pi/pi-coding-agent/hindsight/backend";
 import { HindsightApi, type RecallResponse } from "@oh-my-pi/pi-coding-agent/hindsight/client";
-import type { HindsightScoping } from "@oh-my-pi/pi-coding-agent/hindsight/config";
+import { hindsightRecallScope } from "@oh-my-pi/pi-coding-agent/hindsight/bank";
+import { type HindsightScoping, loadHindsightConfig } from "@oh-my-pi/pi-coding-agent/hindsight/config";
 import {
 	cfgHindsightApiUrl,
 	cfgHindsightBankId,
@@ -44,6 +45,7 @@ import {
 	textOf,
 	withoutCacheControl,
 } from "./helpers/anthropic-gateway";
+import { keyedApiUrl } from "./helpers/keyed-api-url";
 import { memoryBlock, namedBuiltinTools } from "./helpers/prompt-tool-names";
 
 interface FakeSessionDeps {
@@ -482,6 +484,86 @@ describe("hindsightBackend live bank routing (#1902)", () => {
 
 		expect(session.getHindsightSessionState()).toBe(initial);
 		expect(session.withdrawMemoryRecall).not.toHaveBeenCalled();
+	});
+
+	// A key in `hindsight.apiUrl` (its userinfo or a query parameter) reaches the server with each request, so a
+	// running session whose key changes installs a new client. A recorded recall names the server without the key
+	// (`hindsightRecordedServer`), so its scope stays the same. The two server names differ in one call: these tests
+	// fail if `hindsightServer` drops the key, or if the recorded scope keeps it.
+	describe("with a key in hindsight.apiUrl", () => {
+		/** A session started with a keyed `hindsight.apiUrl`, and the state it installed. */
+		interface KeyedRun {
+			settings: Settings;
+			session: { getHindsightSessionState(): HindsightSessionState | undefined; withdrawMemoryRecall: unknown };
+			initial: HindsightSessionState | undefined;
+		}
+
+		async function startWith(url: string): Promise<KeyedRun> {
+			vi.spyOn(HindsightApi.prototype, "createBank").mockResolvedValue({} as never);
+			const settings = Settings.isolated({ "memory.backend": "hindsight" });
+			cfgHindsightApiUrl.set(settings, url);
+			const session = makeFakeSession({ sessionId: "s-url-key", settings });
+			await hindsightBackend.start({
+				session: session as never,
+				settings,
+				modelRegistry: {} as never,
+				agentDir: "/tmp",
+				taskDepth: 0,
+			});
+			const initial = session.getHindsightSessionState();
+			expect(initial).toBeDefined();
+			return { settings, session, initial };
+		}
+
+		async function moveTo(run: KeyedRun, url: string): Promise<HindsightSessionState | undefined> {
+			cfgHindsightApiUrl.set(run.settings, url);
+			await hindsightBackend.applySettings!(run.session as never, ["hindsight.apiUrl"]);
+			return run.session.getHindsightSessionState();
+		}
+
+		it("installs a new client when only the query key changes", async () => {
+			const run = await startWith(keyedApiUrl("hs-user", "hs-url-secret", "hs-query-secret"));
+			const next = await moveTo(run, keyedApiUrl("hs-user", "hs-url-secret", "hs-query-other"));
+			expect(next).toBeDefined();
+			expect(next).not.toBe(run.initial);
+		});
+
+		it("installs a new client when only the userinfo password changes", async () => {
+			const run = await startWith(keyedApiUrl("hs-user", "hs-url-secret", "hs-query-secret"));
+			const next = await moveTo(run, keyedApiUrl("hs-user", "hs-url-other", "hs-query-secret"));
+			expect(next).toBeDefined();
+			expect(next).not.toBe(run.initial);
+		});
+
+		it("keeps the client when the URL is respelled with the same key", async () => {
+			const original = keyedApiUrl("hs-user", "hs-url-secret", "hs-query-secret");
+			const run = await startWith(original);
+			// The same server and key, with the scheme and host in capitals and the default path dropped.
+			const respelled = original.replace("http://", "HTTP://").replace("@localhost:8888/", "@LocalHost:8888");
+			expect(respelled).not.toBe(original);
+			expect(await moveTo(run, respelled)).toBe(run.initial);
+			expect(run.session.withdrawMemoryRecall).not.toHaveBeenCalled();
+		});
+
+		it("records a recall scope that holds no key and is the same under another key", () => {
+			const scope = { bankId: "omp", recallTags: undefined, recallTagsMatch: undefined };
+			const configOf = (url: string) => {
+				const settings = Settings.isolated({ "memory.backend": "hindsight" });
+				cfgHindsightApiUrl.set(settings, url);
+				return loadHindsightConfig(settings);
+			};
+			const first = hindsightRecallScope(
+				configOf(keyedApiUrl("hs-user", "hs-url-secret", "hs-query-secret")),
+				scope,
+			);
+			const second = hindsightRecallScope(configOf(keyedApiUrl("other", "other-secret", "other-key")), scope);
+			const plain = hindsightRecallScope(configOf("http://localhost:8888"), scope);
+			for (const secret of ["hs-user", "hs-url-secret", "hs-query-secret"]) expect(first).not.toContain(secret);
+			expect(first).toBe(second);
+			expect(first).toBe(plain);
+			// Another server is another scope.
+			expect(hindsightRecallScope(configOf("http://elsewhere:8888"), scope)).not.toBe(plain);
+		});
 	});
 
 	it("applies a mid-session recall budget change to the next recall", async () => {

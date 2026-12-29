@@ -8,6 +8,7 @@
  */
 
 import { afterAll, beforeAll, beforeEach, describe, expect, it, test, vi } from "bun:test";
+import type { PathLike, StatOptions } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -209,13 +210,23 @@ function fakeTabs(tabs: RelayTab[], unreadable?: string, hung?: string) {
 	});
 }
 
-/** Spawns a Bun binary (or a launcher of one) that reports readiness, then idles until disposed. */
-async function spawnReady(executable: string, args: string[]) {
-	const script = 'process.stdout.write("ready\\n"); await Bun.stdin.text()';
-	const child = Bun.spawn([executable, "--eval", script, ...args], {
+/**
+ * Spawns a Bun binary (or a launcher of one) that runs `setup`, reports readiness, then idles until disposed. `asUid`
+ * (root only) runs it as another user.
+ */
+async function spawnReady(
+	executable: string,
+	args: string[],
+	options: { argv0?: string; asUid?: number; setup?: string } = {},
+) {
+	const { argv0, asUid, setup = "" } = options;
+	const script = `${setup}process.stdout.write("ready\\n"); await Bun.stdin.text()`;
+	const as = asUid === undefined ? [] : ["setpriv", `--reuid=${asUid}`, `--regid=${asUid}`, "--clear-groups"];
+	const child = Bun.spawn([...as, executable, "--eval", script, ...args], {
 		stdin: "pipe",
 		stdout: "pipe",
 		stderr: "ignore",
+		argv0,
 	});
 	const readiness = child.stdout.getReader();
 	await readiness.read();
@@ -234,6 +245,95 @@ async function copyBun(destination: string): Promise<string> {
 	await Bun.write(destination, Bun.file(process.execPath));
 	if (process.platform !== "win32") await fs.chmod(destination, 0o755);
 	return fs.realpath(destination);
+}
+
+/**
+ * A fake Chromium (a copy of the Bun binary named `name`, with argv[0] `argv0`) that holds a profile by its
+ * `SingletonLock` and names a live CDP port, beside a compiled launcher to look it up by. `asUid` (root only) runs it
+ * as another user, who also owns the profile and the lock. `port` names a CDP port that the caller serves instead.
+ */
+async function spawnProfileHolder(options: { name?: string; argv0?: string; asUid?: number; port?: number } = {}) {
+	const { name = "chromium", asUid } = options;
+	const root = await TempDir.create("@omp-browser-lock-owner-");
+	const cdp = options.port === undefined ? serveJson() : undefined;
+	const port = cdp?.port ?? options.port;
+	const launcher = await writeCompiledLauncher(root.join("chromium"));
+	const browser = await copyBun(root.join("lib", name));
+	const profile = root.join("profile");
+	await fs.mkdir(profile);
+	if (asUid !== undefined) {
+		await fs.chmod(root.path(), 0o755);
+		await fs.chmod(root.join("lib"), 0o755);
+		await fs.chown(profile, asUid, asUid);
+	}
+	const appArgs = [`--user-data-dir=${profile}`];
+	const child = await spawnReady(browser, [...appArgs, `--remote-debugging-port=${port}`], options);
+	const lockPath = path.join(profile, "SingletonLock");
+	await fs.symlink(`${os.hostname()}-${child.pid}`, lockPath);
+	if (asUid !== undefined) await fs.lchown(lockPath, asUid, asUid);
+	return {
+		root,
+		launcher,
+		browser,
+		appArgs,
+		lockPath,
+		pid: child.pid,
+		/** What {@link findReusableCdp} returns when it adopts this browser. */
+		endpoint: { cdpUrl: `http://127.0.0.1:${port}`, pid: child.pid },
+		async [Symbol.asyncDispose]() {
+			await child[Symbol.asyncDispose]();
+			await cdp?.stop(true);
+			await root.remove();
+		},
+	};
+}
+
+/** An ELF that execs a browser elsewhere, as Arch's /usr/bin/chromium does: its path leads to no browser. */
+async function writeCompiledLauncher(file: string): Promise<string> {
+	await Bun.write(file, new Uint8Array([0x7f, 0x45, 0x4c, 0x46]));
+	await fs.chmod(file, 0o755);
+	return file;
+}
+
+/** `/proc/<pid>/status` says that the process runs as another user, until disposed. */
+function runsAsAnotherUser(pid: number, which: "real" | "effective" | "both" = "both") {
+	const statusPath = `/proc/${pid}/status`;
+	const realReadFile = fs.readFile;
+	const readFile = vi.spyOn(fs, "readFile").mockImplementation((async (file: PathLike, options?: unknown) => {
+		const text = await realReadFile(file, options as never);
+		if (file !== statusPath) return text;
+		const mine = process.getuid!();
+		const real = which === "effective" ? mine : mine + 1;
+		const effective = which === "real" ? mine : mine + 1;
+		return String(text).replace(/^Uid:.*$/m, `Uid:\t${real}\t${effective}\t${effective}\t${effective}`);
+	}) as typeof fs.readFile);
+	return {
+		/** Fails unless the status was read. */
+		expectRead: () => expect(readFile).toHaveBeenCalledWith(statusPath, "utf8"),
+		[Symbol.dispose]: () => readFile.mockRestore(),
+	};
+}
+
+/** One row of a made-up `/proc/net/tcp` or `tcp6`: whose socket has `address` (as the kernel writes it) and the port. */
+type SocketRow = { address: string; of: "me" | "another"; state?: string };
+
+/** `/proc/net/tcp` and `tcp6` hold these rows for `port`, or cannot be read, until disposed. */
+function socketTables(port: number, tables: { tcp?: SocketRow[]; tcp6?: SocketRow[] } | "unreadable") {
+	const hexPort = port.toString(16).toUpperCase().padStart(4, "0");
+	const text = (rows: SocketRow[] = []) =>
+		rows
+			.map(({ address, of, state = "0A" }, index) => {
+				const uid = process.getuid!() + (of === "me" ? 0 : 1);
+				const remote = `${"0".repeat(address.length)}:0000`;
+				return `   ${index}: ${address}:${hexPort} ${remote} ${state} 00000000:00000000 00:00000000 00000000  ${uid}        0 2815641 1 0000000000000000 100 0 0 10 0\n`;
+			})
+			.join("");
+	const realReadFile = fs.readFile;
+	return vi.spyOn(fs, "readFile").mockImplementation((async (file: PathLike, options?: unknown) => {
+		if (file !== "/proc/net/tcp" && file !== "/proc/net/tcp6") return realReadFile(file, options as never);
+		if (tables === "unreadable") throw new Error("EACCES");
+		return `  sl  local_address\n${text(file === "/proc/net/tcp" ? tables.tcp : tables.tcp6)}`;
+	}) as typeof fs.readFile);
 }
 
 /** A running copy of the Bun binary, standing in for an app executable. */
@@ -560,17 +660,15 @@ describe("pickElectronTarget", () => {
 		});
 	});
 
-	test.skipIf(process.platform === "win32")(
+	test.skipIf(process.platform !== "linux")(
 		"reuses Chromium started by a compiled launcher through its profile lock",
 		async () => {
 			// Arch's /usr/bin/chromium is an ELF that execs /usr/lib/chromium/chromium.
 			await using root = await TempDir.create("@omp-browser-launcher-");
 			using cdp = serveJson();
-			const launcher = root.join("chromium");
+			const launcher = await writeCompiledLauncher(root.join("chromium"));
 			const profile = root.join("profile");
 			const staleProfile = root.join("stale");
-			await Bun.write(launcher, new Uint8Array([0x7f, 0x45, 0x4c, 0x46]));
-			await fs.chmod(launcher, 0o755);
 			const browser = await copyBun(root.join("lib", "chromium"));
 			await fs.mkdir(profile);
 			await fs.mkdir(staleProfile);
@@ -934,6 +1032,165 @@ try {
 		expect(error).toMatchObject({
 			message: expect.stringContaining(`WebSocket connection to 'ws://127.0.0.1:${cdp.port}/devtools/browser/gone'`),
 		});
+	});
+});
+
+// No Chromium runs here: the browsers are copies of the Bun binary.
+describe.skipIf(process.platform !== "linux")("a browser that holds the requested profile", () => {
+	test("is not adopted by a profile lock that another user owns", async () => {
+		await using holder = await spawnProfileHolder();
+		const { launcher, appArgs, lockPath } = holder;
+		// Control: this user's own lock and browser are adopted.
+		expect(await findReusableCdp(launcher, { appArgs })).toEqual(holder.endpoint);
+		const realLstat = fs.lstat;
+		using lstat = vi.spyOn(fs, "lstat").mockImplementation((async (file: PathLike, options?: StatOptions) => {
+			const stats = await realLstat(file, options as never);
+			return file === lockPath ? Object.assign(stats, { uid: Number(stats.uid) + 1 }) : stats;
+		}) as typeof fs.lstat);
+		expect(await findReusableCdp(launcher, { appArgs })).toBeNull();
+		expect(lstat).toHaveBeenCalledWith(lockPath);
+	});
+
+	test.each(["both", "real", "effective"] as const)(
+		"is not adopted through its profile lock when it runs as another user (%s)",
+		async which => {
+			await using holder = await spawnProfileHolder();
+			using status = runsAsAnotherUser(holder.pid, which);
+			expect(await findReusableCdp(holder.launcher, { appArgs: holder.appArgs })).toBeNull();
+			status.expectRead();
+		},
+	);
+
+	test("is known by the executable it runs, not by its argv[0]", async () => {
+		// Any program can claim to be chromium in argv[0]; /proc/<pid>/exe names what it runs.
+		await using holder = await spawnProfileHolder({ name: "notabrowser", argv0: "chromium" });
+		// Control: the holder does claim to be chromium.
+		expect((await fs.readFile(`/proc/${holder.pid}/cmdline`, "utf8")).split("\0")[0]).toBe("chromium");
+		expect(await findReusableCdp(holder.launcher, { appArgs: holder.appArgs })).toBeNull();
+	});
+
+	test("is still adopted after an upgrade replaced its executable", async () => {
+		await using holder = await spawnProfileHolder();
+		await fs.rm(holder.browser);
+		expect(await fs.readlink(`/proc/${holder.pid}/exe`)).toBe(`${holder.browser} (deleted)`);
+		expect(await findReusableCdp(holder.launcher, { appArgs: holder.appArgs })).toEqual(holder.endpoint);
+	});
+
+	test("is not probed when it was found by its path and runs as another user", async () => {
+		// Root resolves every user's /proc/<pid>/exe, so the lookup by path can find other users' browsers.
+		await using holder = await spawnProfileHolder();
+		const { browser, appArgs } = holder;
+		// Control: this user's browser, found by its path, is reused.
+		expect(await findReusableCdp(browser, { appArgs })).toEqual(holder.endpoint);
+		using status = runsAsAnotherUser(holder.pid);
+		expect(await findReusableCdp(browser, { appArgs })).toBeNull();
+		status.expectRead();
+	});
+
+	// Needs root, to run a browser as a second user; the same check applies to every user, root included.
+	test.skipIf(process.getuid?.() !== 0)(
+		"is not adopted when a second user runs it on their own profile, even as root",
+		async () => {
+			await using holder = await spawnProfileHolder({ asUid: 65534 });
+			// Control: the holder runs, as the second user.
+			expect(await fs.readFile(`/proc/${holder.pid}/status`, "utf8")).toMatch(/^Uid:\s+65534\s+65534\s/m);
+			expect(await findReusableCdp(holder.launcher, { appArgs: holder.appArgs })).toBeNull();
+		},
+	);
+
+	test("is not adopted when another user's program answers at its port", async () => {
+		// Two people who start a browser with the same port: the second browser runs on without it.
+		await using holder = await spawnProfileHolder();
+		const port = Number(new URL(holder.endpoint.cdpUrl).port);
+		const adopt = () => findReusableCdp(holder.launcher, { appArgs: holder.appArgs });
+		// Control: this user's own listener, as the real tables have it, is adopted.
+		expect(await adopt()).toEqual(holder.endpoint);
+
+		const loopback = "0100007F";
+		const any6 = "0".repeat(32);
+		const mapped = "0000000000000000FFFF0000";
+		const refused: Record<string, Parameters<typeof socketTables>[1]> = {
+			"on 127.0.0.1": { tcp: [{ address: loopback, of: "another" }] },
+			"on every IPv4 address": { tcp: [{ address: "00000000", of: "another" }] },
+			"on every IPv6 and IPv4 address": { tcp6: [{ address: any6, of: "another" }] },
+			"on ::ffff:127.0.0.1": { tcp6: [{ address: `${mapped}${loopback}`, of: "another" }] },
+			"on ::ffff:0.0.0.0": { tcp6: [{ address: `${mapped}00000000`, of: "another" }] },
+			"beside my IPv6 socket": { tcp: [{ address: loopback, of: "another" }], tcp6: [{ address: any6, of: "me" }] },
+		};
+		for (const [socket, tables] of Object.entries(refused)) {
+			using _tables = socketTables(port, tables);
+			expect({ socket, error: await rejectionOf(adopt()) }).toMatchObject({
+				socket,
+				error: { message: expect.stringContaining(`another user's program answers at its CDP port ${port}`) },
+			});
+		}
+
+		const adopted: Record<string, Parameters<typeof socketTables>[1]> = {
+			"my socket": { tcp: [{ address: loopback, of: "me" }] },
+			"my socket beside another user's IPv6 socket": {
+				tcp: [{ address: loopback, of: "me" }],
+				tcp6: [{ address: any6, of: "another" }],
+			},
+			"another user's socket on another address": { tcp: [{ address: "0500000A", of: "another" }] },
+			"another user's connection": { tcp: [{ address: loopback, of: "another", state: "01" }] },
+			"no such socket": {},
+			"tables that cannot be read": "unreadable",
+		};
+		for (const [socket, tables] of Object.entries(adopted)) {
+			using readFile = socketTables(port, tables);
+			expect({ socket, endpoint: await adopt() }).toEqual({ socket, endpoint: holder.endpoint });
+			expect(readFile).toHaveBeenCalledWith("/proc/net/tcp", "utf8");
+		}
+	});
+
+	// Needs root, to listen as a second user.
+	test.skipIf(process.getuid?.() !== 0)(
+		"is not adopted when a second user really listens on its port, even as root",
+		async () => {
+			const port = await findFreeCdpPort();
+			await using holder = await spawnProfileHolder({ port });
+			const adopt = () => findReusableCdp(holder.launcher, { appArgs: holder.appArgs });
+			{
+				// Control: with root's own listener on the port, the browser is adopted.
+				using _own = Bun.serve({ hostname: "127.0.0.1", port, fetch: () => new Response("{}") });
+				expect(await adopt()).toEqual(holder.endpoint);
+			}
+			for (const dir of [holder.root.path(), holder.root.join("lib")]) await fs.chmod(dir, 0o755);
+			await using _listener = await spawnReady(holder.browser, [], {
+				asUid: 65534,
+				setup: `Bun.serve({ hostname: "127.0.0.1", port: ${port}, fetch: () => new Response("{}") }); `,
+			});
+			// Control: the second user's listener answers.
+			expect((await fetch(`http://127.0.0.1:${port}/json/version`)).status).toBe(200);
+			expect(await rejectionOf(adopt())).toMatchObject({
+				message: expect.stringContaining(`another user's program answers at its CDP port ${port}`),
+			});
+		},
+	);
+
+	test("is not adopted by a lock that names another host", async () => {
+		await using holder = await spawnProfileHolder();
+		const { launcher, appArgs, lockPath, pid } = holder;
+		// Control: the lock as written is adopted.
+		expect(await findReusableCdp(launcher, { appArgs })).toEqual(holder.endpoint);
+		// The same pid on another host is another process.
+		await fs.rm(lockPath);
+		await fs.symlink(`not-${os.hostname()}-${pid}`, lockPath);
+		expect(await findReusableCdp(launcher, { appArgs })).toBeNull();
+	});
+
+	test("is no holder of another profile whose stale lock names its pid", async () => {
+		// A stale lock's pid can belong by now to a browser of another name on another profile: that browser holds
+		// nothing the caller asked for, so the call returns null rather than refusing it as the holder.
+		await using holder = await spawnProfileHolder({ name: "brave" });
+		// Control: a request for brave, through a launcher of that name, adopts this browser by its own lock.
+		const braveLauncher = await writeCompiledLauncher(holder.root.join("brave"));
+		expect(await findReusableCdp(braveLauncher, { appArgs: holder.appArgs })).toEqual(holder.endpoint);
+		const other = holder.root.join("other");
+		await fs.mkdir(other);
+		await fs.symlink(`${os.hostname()}-${holder.pid}`, path.join(other, "SingletonLock"));
+		// A chromium request for the other profile: only the profile in brave's argv keeps it from being the holder.
+		expect(await findReusableCdp(holder.launcher, { appArgs: [`--user-data-dir=${other}`] })).toBeNull();
 	});
 });
 

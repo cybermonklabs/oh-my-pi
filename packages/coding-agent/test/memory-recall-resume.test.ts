@@ -42,6 +42,7 @@ import { clipRecallContent } from "@oh-my-pi/pi-mnemopi";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 import { ZERO_USAGE } from "./helpers/agent-session-9";
+import { keyedApiUrl } from "./helpers/keyed-api-url";
 import { judgeChain, memoryRelevanceJudge } from "./helpers/memory-relevance-judge";
 
 // Mnemopi is lazy-loaded at runtime; preload it for synchronous state construction.
@@ -1178,5 +1179,29 @@ describe("Hindsight recall across a resume", () => {
 		}
 		// A field derived from the token in any form differs between the two accounts.
 		expect(scopes[0]).toBe(scopes[1]);
+	});
+
+	it("keeps no key of `hindsight.apiUrl` in the recall entry, and reuses it under a spelling that differs only there", async () => {
+		// A key can sit in the URL's userinfo or query, and the entry is written into the session.
+		const dir = tempDir();
+		const keyed = keyedApiUrl("hs-user", "hs-url-secret", "hs-query-secret");
+		const live = startHindsight(newSession(dir), "project", "The deploy host is alpha-7.", {
+			hindsightApiUrl: keyed,
+		});
+		const sent = await hindsightFirstTurn(live);
+		expect(sent).toContain("alpha-7");
+		const sessionFile = await writeTranscript(live.session.sessionManager);
+		const text = await Bun.file(sessionFile).text();
+		for (const secret of ["hs-user", "hs-url-secret", "hs-query-secret"]) expect(text).not.toContain(secret);
+
+		const sessions = dir.join("sessions");
+		// The same server with no key, and with other keys in the same places.
+		const respelled = ["http://localhost:8888", keyedApiUrl("other", "other-secret", "other-key")];
+		for (const hindsightApiUrl of respelled) {
+			const resumed = startHindsight(await SessionManager.open(sessionFile, sessions), "project", "gamma-3", {
+				hindsightApiUrl,
+			});
+			expect(await hindsightFirstTurn(resumed)).toBe(sent);
+		}
 	});
 });

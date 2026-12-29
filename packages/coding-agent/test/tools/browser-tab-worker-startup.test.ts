@@ -963,7 +963,9 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser tabs whose renderer crashed", () =
 			// fails the same way whether the crash lands under it or just before it.
 			const failed = failure(name, "await wait(5_000);");
 			void client.send("Page.navigate", { url: "chrome://crash" }).catch(() => undefined);
-			expect(await failed).toContain("the tab could not be reattached and was closed");
+			expect(await failed).toContain(
+				"the tab could not be reattached and was closed (Browser tab's renderer crashed while the tab was starting)",
+			);
 			expect(getTab(name)).toBeUndefined();
 		});
 	});

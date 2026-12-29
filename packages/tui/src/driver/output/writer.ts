@@ -98,6 +98,8 @@ export interface FrameImages {
 	 * placement, so everything drawn again must be transmitted again.
 	 */
 	cleared?(): void;
+	/** {@link cleared} for an erase no frame follows: returns the deletes alone, never image data. */
+	takeCleared?(): string;
 }
 
 /** Configuration of a {@link FrameWriter}. */
@@ -263,6 +265,8 @@ export class FrameWriter {
 	#replayAppends = false;
 	/** The normal screen reflowed under the writer: recover the anchor before painting it. */
 	#stale = false;
+	/** Queued output was dropped: the next inline frame addresses the viewport's top itself (see {@link resync}). */
+	#lost = false;
 	#anchoring = false;
 	/** The running anchor recovery, if any. */
 	#recovery: Promise<void> = Promise.resolve();
@@ -352,6 +356,7 @@ export class FrameWriter {
 		this.#altNormalizedWidth = 0;
 		this.#altNormalizedEpoch = widthEpoch();
 		this.#stale = false;
+		this.#lost = false;
 		this.#anchoring = false;
 		this.#pendingClear = false;
 		this.#inlineWritten = false;
@@ -448,6 +453,25 @@ export class FrameWriter {
 		this.#options.onInvalidate?.("replay");
 	}
 
+	/**
+	 * Queued output was dropped, so what the normal screen shows, and where, is unknown: erase it
+	 * without scrolling any of it into history. The program that takes the terminal next starts on
+	 * an empty screen. A session that drew only fullscreen frames left nothing there.
+	 */
+	eraseScreen(): void {
+		if (!this.#started || !this.#inlineWritten) return;
+		const leaveAlt = this.#alt ? this.#leaveAlt() : "";
+		// Direct image placements are no cells: an erase leaves them on screen.
+		const images = this.#options.images?.takeCleared?.() ?? "";
+		this.#send(`${leaveAlt}${images}${position(0, 0)}${this.#eraseBelow(this.#rows)}`);
+		this.#shown = [];
+		this.#cursorRow = 0;
+		this.#cursorCol = 0;
+		this.#topLo = this.#topHi = 0;
+		this.#extent = this.#rows;
+		this.#stale = false;
+	}
+
 	/** The terminal's size changed (raw, unsettled; called once per change). */
 	resize(columns: number, rows: number): void {
 		columns = Math.max(1, columns);
@@ -534,6 +558,43 @@ export class FrameWriter {
 	}
 
 	/**
+	 * Write the frame a resize or an anchor probe holds back now, as {@link stop} would. A handoff that
+	 * returns does it while it still limits its wait: the frame can carry a whole transcript.
+	 */
+	finishDeferred(): void {
+		const deferred = this.#deferred;
+		if (!this.#started || !deferred) return;
+		this.#epoch++;
+		this.#anchoring = false;
+		const resizing = this.#resize;
+		resizing?.cancel?.();
+		this.#resize = undefined;
+		this.#deferred = undefined;
+		this.#paintDeferred(deferred, this.#alt ? this.#leaveAlt() : "", resizing);
+	}
+
+	#paintDeferred(deferred: FramePlan, leaveAlt: string, resizing: Transaction | undefined): void {
+		// The cursor is where the viewport starts (an alternate-screen exit restores it there); a viewport
+		// still on screen is blanked first, so the frame streams down from its top.
+		let prefix = leaveAlt;
+		// A height-only grow keeps a short viewport's known top. Recover it absolutely:
+		// Warp may have moved the hardware cursor while the in-place resize was quiet.
+		const top =
+			resizing?.top !== undefined && resizing.columns === this.#columns && !resizing.shrank
+				? Math.min(resizing.top, this.#rows - 1)
+				: undefined;
+		if (this.#stale && top !== undefined) {
+			prefix += `\x1b[${top + 1};1H`;
+			this.#cursorRow = 0;
+			this.#cursorCol = 0;
+		}
+		if (this.#stale) prefix += this.#preErase();
+		this.#stale = false;
+		if (top !== undefined) this.#topLo = this.#topHi = top;
+		this.#paintInline(deferred, prefix);
+	}
+
+	/**
 	 * Hand the terminal back: leave the alternate screen, write the last frame
 	 * a resize or an anchor probe held back (inline, from where the viewport
 	 * starts), put the cursor on the line after the visible content, restore
@@ -554,26 +615,7 @@ export class FrameWriter {
 		this.#deferred = undefined;
 		const leaveAlt = this.#alt ? this.#leaveAlt() : "";
 		const pendingLeaveAlt = leaveAlt || this.#unflushedLeaveAlt;
-		if (deferred) {
-			// The cursor is where the viewport starts (an alternate-screen exit restores it there); a viewport
-			// still on screen is blanked first, so the frame streams down from its top.
-			let prefix = leaveAlt;
-			// A height-only grow keeps a short viewport's known top. Recover it absolutely:
-			// Warp may have moved the hardware cursor while the in-place resize was quiet.
-			const top =
-				resizing?.top !== undefined && resizing.columns === this.#columns && !resizing.shrank
-					? Math.min(resizing.top, this.#rows - 1)
-					: undefined;
-			if (this.#stale && top !== undefined) {
-				prefix += `\x1b[${top + 1};1H`;
-				this.#cursorRow = 0;
-				this.#cursorCol = 0;
-			}
-			if (this.#stale) prefix += this.#preErase();
-			this.#stale = false;
-			if (top !== undefined) this.#topLo = this.#topHi = top;
-			this.#paintInline(deferred, prefix);
-		}
+		if (deferred) this.#paintDeferred(deferred, leaveAlt, resizing);
 		let out = deferred ? "" : leaveAlt;
 		const content = this.#shown.findLastIndex(row => row !== "");
 		const target = this.#topLo + content + 1;
@@ -634,6 +676,20 @@ export class FrameWriter {
 		this.#stoppedRestore = null;
 		this.#unflushedLeaveAlt = "";
 		this.#sink.write(`${stopped.leaveAlt}${stopped.placement}${AUTOWRAP_ON}${CURSOR_SHOW}`);
+	}
+
+	/**
+	 * Queued output was dropped and the terminal reads again, so neither its cursor nor the rows of the viewport are
+	 * where this writer left them: the next inline frame moves to the viewport's top row and draws every row from
+	 * there. False when that row is not known (no cursor report at start, and the screen never filled): a frame would
+	 * then start at the cursor, wherever the cut left it.
+	 */
+	resync(): boolean {
+		if (!this.#started || !this.#topKnown()) return false;
+		this.#lost = true;
+		this.#altShown = null;
+		this.#visible = undefined;
+		return true;
 	}
 
 	/** Write to the sink; a failed write stops the writer for good (fail-stop: no retry, no acknowledgement). */
@@ -732,7 +788,13 @@ export class FrameWriter {
 			lead += "\r\n";
 			this.#topLo = Math.min(this.#topLo + 1, height - 1);
 			this.#topHi = Math.min(this.#topHi + 1, height - 1);
+		} else if (this.#lost && this.#topKnown()) {
+			lead += position(this.#topLo, 0);
+			this.#cursorRow = 0;
+			this.#shown = Array.from({ length: height - this.#topLo }, () => UNKNOWN_ROW);
+			this.#shownGraphics = false;
 		}
+		this.#lost = false;
 		this.#partialShellLine = false;
 		const previousGraphics = this.#shown.length > 0 && this.#shownGraphics;
 		this.#clipped = Math.max(0, frame.viewport.length - height);

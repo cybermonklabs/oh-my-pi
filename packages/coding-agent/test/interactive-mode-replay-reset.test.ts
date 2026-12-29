@@ -45,6 +45,14 @@ describe("InteractiveMode transcript replay cut short by /new", () => {
 	}
 	const clean = { old: 0, status: true, liveDisplay: true };
 
+	/** Whether `content`, sent while the session is idle as an extension sends it, comes on screen and stays there. */
+	async function showsMessage(content: string): Promise<boolean> {
+		await h.session.sendCustomMessage({ customType: "idle-notice", content, display: true });
+		await h.term.waitFor(screen => screen.some(row => row.includes(content)));
+		await h.term.settle();
+		return h.term.screen().some(row => row.includes(content));
+	}
+
 	it("draws no old block and keeps the status line when /new cuts a replay held at link resolution", async () => {
 		await showOldSession();
 		const held = Promise.withResolvers<void>();
@@ -61,6 +69,7 @@ describe("InteractiveMode transcript replay cut short by /new", () => {
 		await replay;
 
 		expect(newTranscript()).toEqual(clean);
+		expect(await showsMessage("IDLE-NOTICE")).toBe(true);
 	});
 
 	it("draws no old block and keeps the status line when /new cuts a replay that built its replacement", async () => {
@@ -73,6 +82,8 @@ describe("InteractiveMode transcript replay cut short by /new", () => {
 		proceed.resolve();
 		await replay;
 
+		expect(newTranscript()).toEqual(clean);
+		expect(await showsMessage("NEW-TURN")).toBe(true);
 		expect(newTranscript()).toEqual(clean);
 	});
 

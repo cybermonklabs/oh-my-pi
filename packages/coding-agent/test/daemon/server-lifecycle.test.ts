@@ -192,6 +192,25 @@ describe.skipIf(process.platform === "win32")("daemon startup and shutdown bound
 		expectLockReleased();
 	}, 10_000);
 
+	it("closes the touch endpoint it bound and releases its lock when the control endpoint cannot be bound", async () => {
+		const touch = daemonTouchEndpoint();
+		const failure = new Error("control endpoint refused");
+		let touchServed: boolean | undefined;
+		vi.spyOn(IpcServer, "listen").mockImplementation(async () => {
+			touchServed = await acceptsConnection(touch);
+			throw failure;
+		});
+
+		expect(await start()).toMatchObject({ name: "DaemonStartError", cause: failure });
+
+		// The caller sees a failed start: nothing it no longer owns may still answer clients.
+		expect(touchServed).toBe(true);
+		expect(transports).toHaveLength(1);
+		expect(closedAtRelease).toBe(true);
+		expect(await acceptsConnection(touch)).toBe(false);
+		expectLockReleased();
+	}, 10_000);
+
 	it("closes both endpoints and releases its lock when the runtime dir disappears during bind", async () => {
 		const endpoint = daemonEndpoint();
 		const touch = daemonTouchEndpoint();
