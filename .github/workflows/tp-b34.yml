@@ -1,0 +1,89 @@
+name: two-ports tester B3 B4
+
+# Scratch branch infra-8609/two-ports-tester only (INFRA-8609): independent runs of the model list of a changed
+# owner (6eea17ae1d06, parent e91793a5319a) with a real omp in RPC mode, an extension and a scripted gateway, and of
+# zcurses screen parts (edecad122cd8, parent 6eea17ae1d06) with obash built from each tree; also at the published
+# release. No row here gates anything.
+on:
+  push:
+    branches: [infra-8609/two-ports-tester]
+    paths:
+      - .github/workflows/tp-b34.yml
+      - .github/two-ports-tester/b34/**
+
+permissions:
+  contents: read
+  actions: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  SC_TREE: ${{ github.workspace }}/tree
+  TP_RES: ${{ github.workspace }}/res
+  TP_RELEASE: v18.18.6-sami.20261226-233647
+  GH_TOKEN: ${{ github.token }}
+
+jobs:
+  probe:
+    name: B34 (${{ matrix.variant }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # B3's parent.
+          - { variant: e91793a5, commit: e91793a5319aed76feb721d5caad5b5e7efe562e, b3: true, b4: false }
+          # B3's commit and B4's parent.
+          - { variant: 6eea17ae, commit: 6eea17ae1d06c77444d50b3f201e317af0d4daaa, b3: true, b4: true }
+          # B4's commit.
+          - { variant: edecad12, commit: edecad122cd8b8014ab0ba16dc0e7811ca0dc2dc, b3: false, b4: true }
+          - { variant: published, commit: c0944ab14dedb91f1c461e8908b7dee79cd21a3f, b3: true, b4: true }
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      TP_VARIANT: ${{ matrix.variant }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: tool
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: tree
+          ref: ${{ matrix.commit }}
+          fetch-depth: 1
+          persist-credentials: false
+      - run: sudo install -d -o "$(id -un)" /srv/tp && mkdir -p "$TP_RES"
+      # The addon of sami-checks run 52408205399 (8938a50b2cf5): crates/ and packages/natives are the same at
+      # e91793a5 and 6eea17ae. The published variant runs the release tarball's own omp (the addon here only
+      # passes the setup's check).
+      - if: ${{ matrix.b3 }}
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: sc-natives
+          run-id: "52408205399"
+          github-token: ${{ github.token }}
+          path: ${{ github.workspace }}/tree/packages/natives/native
+      - name: bun, packages, omp
+        if: ${{ matrix.b3 }}
+        run: bash tool/.github/two-ports-tester/b34/setup.sh
+      - name: B3 cases
+        if: ${{ matrix.b3 }}
+        timeout-minutes: 30
+        run: |
+          export PATH="$HOME/.bun/bin:$PATH"
+          python3 -I tool/.github/two-ports-tester/b34/probe_b3.py
+      - name: obash (the tree's shell crate) and strace
+        if: ${{ matrix.b4 && always() }}
+        run: bash tool/.github/two-ports-tester/b34/obash.sh
+      - name: B4 cases
+        if: ${{ matrix.b4 && always() }}
+        timeout-minutes: 20
+        run: python3 -I tool/.github/two-ports-tester/b34/probe_b4.py
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ always() }}
+        with:
+          name: tp-b34-${{ matrix.variant }}
+          path: ${{ github.workspace }}/res/
+          retention-days: 30
