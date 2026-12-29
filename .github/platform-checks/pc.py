@@ -227,15 +227,18 @@ def junit_runs(path):
                 types[child.tag].append(child.get("type") or "")
                 texts[child.tag].append(child.text or "")
             timed_out = TIMEOUT_TYPE in types.get("failure", []) + types.get("rerunFailure", [])
-            failed_unchecked = [unchecked_payload(t) for t in texts["failure"] + texts["rerunFailure"]]
+            # Every attempt of the row that failed, the retries among them. nextest writes a retry
+            # that failed as <rerunFailure> and one it could not run to its end as <rerunError>.
+            attempts = texts["failure"] + texts["rerunFailure"] + texts["rerunError"]
+            failed_unchecked = [unchecked_payload(t) for t in attempts]
             said_unchecked = any(UNCHECKED_MARK.search(t) for t in texts["system-out"] + texts["system-err"])
             if "skipped" in types:
                 status = "SKIPPED"
             elif "error" in types:
                 status = "FAIL" if any(LEAK_FAIL in t for t in types["error"]) else "ERROR"
             elif "failure" in types:
-                # Every attempt that failed must have checked nothing: one that genuinely failed is
-                # the only evidence there is, and it stands.
+                # Every attempt that failed must have checked nothing: one that genuinely failed,
+                # an error while rerunning among them, is the only evidence there is, and it stands.
                 status = "TIMEOUT" if timed_out else "UNCHECKED" if all(failed_unchecked) else "FAIL"
             elif "flakyFailure" in types or "flakyError" in types:
                 # An attempt failed and the last one passed. When that last attempt checked nothing,
@@ -739,14 +742,16 @@ def scan(paths):
 def _junit(runs):
     """A JUnit report shaped like nextest's. runs: one list of (binary, name, kind) per sub-run;
     kind pass|fail|timeout|flaky|error|leak|skip|unchecked|said-unchecked|noisy-fail|
-    later-line-marker|retry-unchecked|unchecked-twice|unchecked-then-fail. More than one sub-run
+    later-line-marker|retry-unchecked|unchecked-twice|unchecked-then-fail|unchecked-then-error.
+    More than one sub-run
     names suites @stress-N. `unchecked` is a row whose panic payload starts with the UNKNOWN marker,
     `said-unchecked` one that printed it and passed (the report holds a passing row's output only
     with keep_success_output), `noisy-fail` a real failure whose own output held the marker,
     `later-line-marker` an assertion failure whose payload has the marker on a later line,
     `retry-unchecked` a failed attempt and then a retry that passed and printed the marker,
-    `unchecked-twice` two attempts that each checked nothing, and `unchecked-then-fail` an attempt
-    that checked nothing and a retry that genuinely failed."""
+    `unchecked-twice` two attempts that each checked nothing, `unchecked-then-fail` an attempt
+    that checked nothing and a retry that genuinely failed, and `unchecked-then-error` an attempt
+    that checked nothing and a retry nextest could not run to its end (<rerunError>)."""
     root = ET.Element("testsuites")
     for index, cases in enumerate(runs):
         suites = {}
@@ -787,11 +792,13 @@ def _junit(runs):
                 ET.SubElement(case, "flakyFailure", type="test failure with exit code 101",
                               message=panic).text = f"{panic}:\nassertion failed\n"
                 ET.SubElement(case, "system-err").text = "UNKNOWN: this row checked nothing\n"
-            elif kind in ("unchecked-twice", "unchecked-then-fail"):
+            elif kind in ("unchecked-twice", "unchecked-then-fail", "unchecked-then-error"):
                 mark = f"{panic}:\nUNKNOWN: this row checked nothing\n"
                 ET.SubElement(case, "failure", type="test failure with exit code 101", message=panic).text = mark
-                ET.SubElement(case, "rerunFailure", type="test failure with exit code 101", message=panic).text = (
-                    mark if kind == "unchecked-twice" else f"{panic}:\nassertion failed\n")
+                tag = "rerunError" if kind == "unchecked-then-error" else "rerunFailure"
+                ET.SubElement(case, tag, type="execution failure" if tag == "rerunError"
+                              else "test failure with exit code 101", message=panic).text = (
+                    mark if kind == "unchecked-twice" else "could not complete retry\n")
     return ET.tostring(root)
 
 
@@ -885,6 +892,9 @@ def classifier_selftest():
         rows.append(("a row that checked nothing and then failed on its retry",
                      "FAIL (1 failed: pi-shell a::y) run=2 ignored=0",
                      classify(r, ig, reports([("pi-shell", "a::x", "pass"), ("pi-shell", "a::y", "unchecked-then-fail")]), 1)))
+        rows.append(("a row that checked nothing and whose retry could not run to its end",
+                     "FAIL (1 failed: pi-shell a::y) run=2 ignored=0",
+                     classify(r, ig, reports([("pi-shell", "a::x", "pass"), ("pi-shell", "a::y", "unchecked-then-error")]), 1)))
         rows.append(("a row that checked nothing on every attempt",
                      "UNKNOWN (1 checked nothing and said so: pi-shell a::y) run=2 ignored=0",
                      classify(r, ig, reports([("pi-shell", "a::x", "pass"), ("pi-shell", "a::y", "unchecked-twice")]), 1)))
