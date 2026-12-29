@@ -6,7 +6,7 @@
  */
 import type { AgentProgress } from "@oh-my-pi/pi-tui/tools/task";
 import type { AsyncJobManagerApi } from "../async/job-manager";
-import type { TextTap } from "../job-widgets/text-tap";
+import { ownCharacters, type TextTap } from "../job-widgets/text-tap";
 import {
 	type JobTextChunk,
 	type JobTextSource,
@@ -24,7 +24,12 @@ const MAX_TOOL_RESULT_CHARS = 64 * 1024;
 /** Append one finished subagent tool call to a task job's `tools` tap: `\n» <tool> <intent>\n<result>\n`. */
 export function appendToolResult(tap: TextTap, result: SubagentToolResult): void {
 	const head = result.intent ? `${result.tool} ${result.intent}` : result.tool;
-	const text = result.text.length > MAX_TOOL_RESULT_CHARS ? result.text.slice(-MAX_TOOL_RESULT_CHARS) : result.text;
+	// The tail is copied, not viewed: a slice keeps the whole result alive, and the tap keeps what it is given
+	// until a trim (`job-widgets/text-tap.ts`).
+	const text =
+		result.text.length > MAX_TOOL_RESULT_CHARS
+			? ownCharacters(result.text.slice(-MAX_TOOL_RESULT_CHARS))
+			: result.text;
 	tap.append(`\n${TOOL_CALL_MARK}${head}\n${text}\n`);
 }
 

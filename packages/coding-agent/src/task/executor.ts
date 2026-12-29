@@ -592,6 +592,11 @@ export interface ExecutorOptions {
 	/** Receives each tool call the subagent finishes, with its result text; feeds the task job's widget. */
 	onToolResult?: (result: SubagentToolResult) => void;
 	/**
+	 * Runs each time the lifecycle parks the finished subagent: the run lets go of the widget text it kept
+	 * while the agent was live (`AdoptOptions.onPark` in `registry/agent-lifecycle.ts`).
+	 */
+	onPark?: () => void;
+	/**
 	 * Epochs (ms, `Date.now()`) bracketing the concurrency-semaphore wait:
 	 * `invokedAt` is stamped at the spawn boundary before `acquire()`,
 	 * `acquiredAt` immediately after. {@link runSubprocess} reports true queue
@@ -4213,6 +4218,8 @@ export async function finalizeSubagentLifecycle(args: {
 	cleanupDeadlineAt?: number;
 	onCleanupDeferred?: (completion: Promise<void>) => void;
 	onRelease?: () => Promise<void>;
+	/** See {@link ExecutorOptions.onPark}; handed to the lifecycle with the adoption. */
+	onPark?: () => void;
 }): Promise<void> {
 	const registry = AgentRegistry.global();
 	const ref = registry.get(args.id);
@@ -4319,6 +4326,7 @@ export async function finalizeSubagentLifecycle(args: {
 			idleTtlMs: args.agentIdleTtlMs,
 			revive: args.reviveSession ?? undefined,
 			onRelease: args.onRelease,
+			onPark: args.onPark,
 		},
 		ref,
 	);
@@ -5995,6 +6003,7 @@ async function runSubprocessOnThisThread(options: SubagentRunOptions): Promise<S
 					reviveSession,
 					cleanupDeadlineAt,
 					onRelease: options.onRelease,
+					onPark: options.onPark,
 					onCleanupDeferred: completion => {
 						deferredSessionShutdown = completion;
 						deferCleanup(completion);
