@@ -1,4 +1,24 @@
-Previous release commit: ecd0e6103bd76d2b817c9241a34673c9f2a6592b
+Previous release commit: c0944ab14dedb91f1c461e8908b7dee79cd21a3f
+
+That list begins below, under "Approved partial-content changes".
+
+## Read this before you upgrade
+
+This release moves the fork from upstream Oh My Pi 18.18.6 to 19.4.8. The most important changes for you:
+
+- Back up `config.yml` before the first start. The new version rewrites it when it saves a setting, and 18.18.6 then reads 8 keys differently. Do not let an old and a new omp share one profile.
+- 14 settings have new defaults. For example: omp predicts your next message after each turn, and each prediction is one more billed request; secrets that you paste are replaced by placeholders; `grep` returns no lines of context; a subagent cannot start subagents of its own.
+- Background services started from a print (`omp -p`), RPC or ACP session stay running after the session ends. A service started from an interactive session in a terminal ends soon after that session.
+- `xd://` tool devices are gone. Seldom-used tools, and tools from extensions and MCP servers, are now commands in the agent's `bash`.
+- `agent: "seance"` and `/seance` are gone. To read an earlier session, give an ordinary `task` agent `read session://<session id>`.
+- Extensions built on the `@oh-my-pi/pi-tui` interactive components fail to load.
+- `omp --no-tools -e <extension>` is refused; use `--tools=` in its place. `omp models` no longer runs API keys that are written as commands; use `omp models refresh`.
+- With sessions stored in files, a new session needs a writable `~/.omp/run/session-owners` (`$XDG_STATE_HOME/omp/run/session-owners` with XDG paths).
+- Wait until the input box is shown before you paste a very long text, 1,000 lines or more.
+- The download is about 221 MB (176 MB before), and the installed program about 396 MB (296 MB before).
+- Windows is not supported.
+
+All changes and known limits: [release notes](https://github.com/cybermonklabs/oh-my-pi/blob/557ffe7a054ca5dd0af5ff1f0e8749a49c722a96/.github/sami/release-notes.md).
 
 ## Approved partial-content changes
 
@@ -246,13 +266,49 @@ In this subsection, each old commit ID names the tip of an old work item. Its hu
 
 - **Fixed patch records that disagreed between memory and disk after a rewrite.** When a whole-session rewrite publishes patched values in their target entries, the covered `entry_patch` records held in memory now have the same empty patch lists as those read from the rewritten file. Previously, the held records retained old patches, which could make a later in-memory fact or resume record differ from one built after reloading. A failed rewrite keeps the patches. This defect also affected the previous release.
 
-- **Newly built Branches rows in `/tree` use current prompt text.** A prompt rewritten in place through the session API before its Branches row is built shows its new text. Rows already built are not refreshed by this change. Branches rows can be built when the picker opens, including when it opens on Branches or the terminal shows the branch graph.
+- **The rows of the new Branches tab in `/tree` are built once, when the tab is first needed.** The published release had no such tab. A prompt that changes in place before that shows its new text; a prompt that changes while the picker is open keeps its old text there until the picker opens again (`packages/coding-agent/src/ui/overlays/pickers/tree-selector.tsx`).
 
-- **Known upstream defect retained: a retry can show an earlier attempt's job result.** A retried tool call that reuses an id can show an earlier attempt's recorded output, status or file-change cards when the transcript is replayed. This can happen when that attempt's `job_result` remains the newest matching record in the replayed range. The cards only display recorded changes; no file operation is repeated. The behavior is inherited from upstream's [background-job replay change, commit `d0a96185f9`](https://github.com/can1357/oh-my-pi/commit/d0a96185f9). This release preserves that behavior; it does not fix it.
+- **Known limit from upstream: a tool call that reuses the id of an earlier call can show that call's job result.** Since upstream's [change to background jobs, commit `d0a96185f9`](https://github.com/can1357/oh-my-pi/commit/d0a96185f9), the session records the last output of a job that ends after its call returned, and a transcript that is built again takes the newest such record of the call's id (`jobResults` in `packages/coding-agent/src/session/transcript/tool-execution.ts`). If a later call reuses the id and records no job result of its own, its card shows the earlier output, status and file changes. Only the display is affected. The published release had no `job_result` records. We found this in the source and did not reproduce it.
+
+### Changes since the release named in line 1
+
+These entries describe further differences from that release.
+
+- **A model that an endpoint lists under the provider's own prefix is a model of its own.** At a gateway, proxy or mirror, the published release showed such a listing (`openai/gpt-4o-mini`) as the catalog's model `gpt-4o-mini` and sent it under the listed id. This release offers and sends it under the listed id. It takes no name, limit, price or reasoning level from the catalog's model, which stays available by its exact name. An endpoint that lists both ids offers two models. Decided on 21 December 2026.
+
+- **A later model list no longer changes the model of a running session.** The published release put each new list's description of the model into the running session. This release does so once, when the first discovery after the start has ended. A list of the 30-minute refresh counts from the next choice of a model or the next start. Decided on 20 December 2026 and, for the first discovery, on 29 December 2026.
+
+- **Ollama Cloud at another endpoint offers every model that endpoint lists.** The published release left out models of families that Ollama Cloud does not own, such as a proxy's own tag `claude-acme:latest`. Decided on 21 December 2026.
+
+- **`omp gc --blobs --backfill-refs` is gone.** The option wrote the image references of all sessions stored in SQL and then a mark, and `omp gc --blobs` trusted that mark. A reference that the option missed could make `gc` delete an image that a stored session still names. `omp gc --blobs` now always reads every stored session, so it can take longer on a large SQL store. Commit `f622c96bf8a3ba360823ee4724edf4573a1c6591`.
+
+- **A terminal colour that a multiplexer sends late can still change the light or dark theme.** The published release ignored such an answer once the terminal had answered the query after it. This release accepts one answer that belongs to the query. Decided during the rebuild.
+
+- **V2 remote compaction, a compaction turn through `/responses`, sends configuration updates.** The published release removed `configuration_update` items from the input of both kinds of remote compaction. Commit `6bf48bdcd292852572b66601d8de27a9ead4a2b0` reports a measurement in which the service accepts them. V1, through `/responses/compact`, still removes them.
+
+- **A finished subagent that wakes in the same omp process keeps the values of its recipe that JSON cannot store**, such as a schema that an extension built. The published release lost them. These values do not survive a restart of omp. Accepted on 29 December 2026.
+
+- **At some gateways omp shows the catalog's reasoning levels instead of the gateway's.** This applies to a row of the gateway's model list that names effort levels in a separate `reasoning` object, and whose `metadata.reasoning` is a value that is no object (other than `null` and `false`), or whose flat list of levels is empty. The published release showed the levels of the separate object. We know of no gateway that sends such a row. Accepted on 29 December 2026.
+
+- **Changes of this fork to parts that upstream removed are gone with those parts.** Beside the parts that other entries name, upstream removed: the import of settings from VS Code, the Gemini CLI, Copilot, Cursor, Windsurf and Cline; the providers `google-antigravity` and `google-gemini-cli`; the server that `omp browser-relay` could start on demand, with its options `--port`, `--token` and `--no-group` (its commands `install`, `sync` and `chill` stay); shadow runs of `eval`; the state `blocked` of a to-do item (a saved blocked item opens as pending, without the note that said what blocks it); and the second attempt that `complete` and `completeSimple` made after a thinking loop.
+
+- **Three checks of this repository changed.** They do not affect a user of omp. The separate job that checked the shell builtins (`crates/builtins`) without their lint and format exemptions is gone; the ordinary jobs keep the exemptions. A test on the list of flaky tests that passes one retry and then fails its last run now counts as a new failure. A Rust test whose result stands only in the runner's log file now makes the record of that run incomplete.
+
+### Known limits of this release
+
+- **With sessions in SQL or Redis, omp reads the index of every stored path when it builds the list of a session's stored subagents again.** A `history://` lookup that no registered agent answers can need that too. The published release read only the paths of that session. An export or a restore reads only the paths under its session. Session files on disk are not affected. Accepted on 29 December 2026.
+
+- **The last rows of a short session can be missing above the prompt after omp ends.** This needs a terminal that never answered omp's question for the cursor position, a screen that never filled, and a terminal that stopped reading for a time at the end and then read on. The saved session is complete. Accepted on 29 December 2026.
+
+- **`gpt-5.6-sol` is counted at 5 dollars for a million input tokens and 30 dollars for a million output tokens at `openai` and `openai-codex`.** The published release counted 4 and 20 dollars. Above 272,000 input tokens both releases count 8 and 30 dollars. These are the figures omp shows as cost, not a provider's bill. Source: `packages/catalog/src/models.json` of both releases. 682 of the 5,507 models that both releases list have another price; every price of this release is the same as upstream's.
+
+- **A new session that is saved in a file does not start when omp cannot write its lock directory.** The directory is `~/.omp/run/session-owners`, or `$XDG_STATE_HOME/omp/run/session-owners` with XDG paths. The published release started the session without a lock. This is upstream's rule against two programs that write one session (`packages/coding-agent/src/session/session-storage.ts`). A resumed session still starts. Sessions in SQL or Redis and `--no-session` do not use this directory. Accepted on 29 December 2026.
+
+- **Near a low limit on open files or threads, fewer programs can run at the same time.** This release records which files a program changes that a shell command starts (Linux). In the measurement, each such program took 2.1 to 2.6 free file descriptors in omp, against 1.1 to 1.6 in the published release. A program that does not fit ends with "Too many open files" or "Resource temporarily unavailable". Near the limit some programs also run without this record, and the result does not say so. The published release recorded no changed files.
 
 ## Required disclosures of unchanged published boundaries
 
-The entries below do not announce a behavior change from the published fork, except the startup fallback notice and record that the subagent-spawn entry describes, the context-fit skip diagnostics that the context-fit entry describes, and the later MCP manager install and hand-back that the MCP catalog-handoff entry states. Apart from the omitted published protocol-resume test cases, they are not content drops; they state boundaries that were required to be repeated in these release notes during the rebuild.
+The entries below do not announce a behavior change from the published fork, except the startup fallback notice and record that the subagent-spawn entry describes, the context-fit skip diagnostics that the context-fit entry describes, the later MCP manager install and hand-back that the MCP catalog-handoff entry states, and the listed-only seeds that are offered before a gateway's list arrives. Apart from the omitted published protocol-resume test cases, they are not content drops; they state boundaries that were required to be repeated in these release notes during the rebuild.
 
 ### Model routing
 
@@ -318,7 +374,7 @@ Here, `4a067d3244bf` names the tip of an old work item. Its hunk references belo
 
 - **After a change of account, an account-dependent provider can keep offering the previous account's models.** This is a known limit of the published behavior, which this release keeps. For a provider whose model list depends on the account, the model cache is named by the credential (`CREDENTIAL_SCOPED_MODEL_CACHE_PROVIDERS` in `packages/catalog/src/provider-models/cache-provider-id.ts`; among them opencode-go, opencode-zen, cursor, kimi-code, github-copilot and factory-droid). After a change of account on such a provider, omp can list the previous account's models beside the new account's until a refresh for the new account succeeds. Two cases are known. A login whose own online refresh fails, by a network error or an HTTP 500, leaves the previous account's models listed with the new account's. A refresh that started for one account and answers after the account changed has its rows merged in. A change that replaced such a provider's rows on each discovery pass was withdrawn during the rebuild: each way it tied a pass to its account missed a way the effective credential can change, and each brought new edge cases.
 
-- **At a gateway, a listed-only seed is offered only after that gateway's model list has been fetched.** This is a known limit of the published behavior, which this release keeps. At a redirected endpoint, omp offers a catalog seed whose requests go to that endpoint, such as `openai/gpt-5.6-cyber`, only once the endpoint's model list holds it (`listedOnlySeedIds` in `packages/catalog/src/discovery/own-prefix.ts`). On a first start whose list request fails or has no network, with no cached list, the seed is not offered until a list arrives. A cold resume of a session saved on such a seed fails with `SessionModelRestoreError` until a list has been fetched. Once the gateway lists the seed, omp offers it at the gateway's context window. This boundary is kept so that a redirected endpoint is never offered a seed it does not serve. A change that offered the seed until a list had ever succeeded was withdrawn during the rebuild: each review round found new states, shared across processes, builds, cache rows and moves, where it behaved worse than the published behavior.
+- **At a gateway, a listed-only seed is offered before that gateway's model list arrives.** This release changes the published behavior on purpose. The published release offered a catalog seed whose requests go to a redirected endpoint, such as `openai/gpt-5.6-cyber`, only once the endpoint's model list held it. This release offers the catalog's rows until a list arrives (`packages/catalog/src/discovery/own-prefix.ts`). After that, a redirected endpoint serves such a seed only if its list names it. So the missing list alone no longer stops a first start, or the resume of a session saved on such a seed. If the endpoint does not serve the model, the request fails there. Decided from 20 to 21 December 2026.
 
 - **A first start that names a model known only from an endpoint's model list, with a thinking suffix, is refused.** This is a known limit of the published behavior, which this release keeps. With no cached model list, `--model <provider>/<id>:<level>` for an id that only the endpoint's list holds ends with `Model "<provider>/<id>:<level>" not found` before omp fetches that list: a selector with a thinking suffix is not deferred to the model resolution that runs after discovery (`thinkingSuffixBlocksDeferral` in `packages/coding-agent/src/main.ts`), a rule upstream keeps (https://github.com/can1357/oh-my-pi/pull/21963). Named without the suffix, the same model is looked up once omp has fetched the endpoint's list, and its first request goes to the endpoint; `--thinking <level>` sets the thinking level without a suffix on the selector. Once a cached list holds the id, the suffixed selector resolves too. The published release refuses the same start the same way.
 
@@ -347,13 +403,3 @@ The entries below concern work items that no published fork release carried. The
 ## Windows (not supported)
 
 This fork does not support Windows. It publishes linux-x64, linux-arm64 and darwin-arm64 archives only, and sami checks run no Windows row.
-
-## Composition
-
-Files matching `packages/*/CHANGELOG.md` use `merge=union`.
-A working-tree merge can keep both the old and new versions of a rewritten entry without reporting a conflict.
-Run `python3 compose/changelog-stale-scan.py <clone> <head>` after composition.
-The script reads those tracked files at `<head>` and checks `- ` bullet lines before the second `## ` heading, or to the end if there is no second heading.
-It reports exact duplicates and any different bullet line that starts with another bullet's text after trailing periods are removed, provided that text has at least 40 characters, including `- `.
-It exits 1 if it finds a match and 0 otherwise.
-A clean scan does not rule out stale entries that are neither exact duplicates nor prefix matches.
