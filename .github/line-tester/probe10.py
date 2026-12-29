@@ -148,7 +148,9 @@ def gaps(lines, got, name):
     whole = at is not None and sum(x in set(want) for x in own) == len(want)
     if not whole and not gone:
         (RES / ("order-" + re.sub(r"\W+", "-", name) + ".txt")).write_text(got)
-    return {"lines": len(lines), "lines in no message": len(gone), "gaps": len(runs), "first gaps": runs[:8], "whole, once, in order": whole,
+    bare = lambda x: re.sub(r"\s+", "", re.sub(r"</?ATT[^>]*>|</?attachment[^>]*>", "", x))
+    text = bare(got)
+    return {"lines": len(lines), "lines in no message": len(gone), "lines only cut in two": sum(bare(lines[k]) in text for k in gone), "attachments": len(re.findall(r"<(?:ATT|attachment)\b", got)), "gaps": len(runs), "first gaps": runs[:8], "whole, once, in order": whole,
             "in front": own[:at][-2:] if whole else None, "behind": own[at + len(want):][:3] if whole else None}
 
 
@@ -494,7 +496,8 @@ def crossing(model, huge):
                 t.wait("the first question of omp", lambda: begins_to_read(t, began), 30)
                 return begins_to_read(t, began)
             outer(text, size, gap)(t)
-            row = {"offset": offset, "input": answers_inside(t, began), "begins to read": begins_to_read(t, began), **settle(t, model, k, 6, text)}
+            row = {"offset": offset, **settle(t, model, k, 6, text)}
+            row.update({"input": answers_inside(t, began), "begins to read": begins_to_read(t, began)})
             (RES / f"input-{VARIANT}-{t.dir.name}.txt").write_text(Path(str(t.count) + ".in").read_text())
             return row
         finally:
@@ -550,7 +553,8 @@ def slowly(model, huge, speeds, sizes=(20, 100, 300, 1000, 2000, 5000), offsets=
                     began = launch(t)
                     after(began, offset)
                     outer(text, size, gap)(t)
-                    row = {"offset": offset, "input": answers_inside(t, began), **settle(t, model, k, 6, text)}
+                    row = {"offset": offset, **settle(t, model, k, 6, text)}
+                    row["input"] = answers_inside(t, began)
                     if row["lines in no message"] or row["messages sent by themselves"]:
                         (RES / f"input-{VARIANT}-{t.dir.name}.txt").write_text(Path(str(t.count) + ".in").read_text())
                     tries.append(row)
@@ -562,8 +566,44 @@ def slowly(model, huge, speeds, sizes=(20, 100, 300, 1000, 2000, 5000), offsets=
             good = [x for x in tries if "error" not in x]
             p4.row(f"tmux client: {n} lines in pieces of {size} bytes, {gap} s apart", tries=len(tries), read=len(good), sent_by_itself=[(x["offset"], x["messages sent by themselves"]) for x in good if x["messages sent by themselves"]],
                    lost=[(x["offset"], x["lines in no message"]) for x in good if x["lines in no message"]], not_whole=[x["offset"] for x in good if not x["whole, once, in order"]],
+                   only_cut=[(x["offset"], x["lines only cut in two"]) for x in good if x["lines only cut in two"]], attachments=[x["attachments"] for x in good],
                    answers_inside=[x["input"].get("how many inside", x["input"]) for x in good], each=tries)
             (RES / f"probe10-{VARIANT}.json").write_text(json.dumps(p4.rows, indent=1))
+
+
+def entered(model, huge):
+    """One Enter that a person presses behind a paste which comes slowly: the text is sent once, and not twice."""
+    for n in (20, 100, 300, 1000):
+        text, tries = huge[:n * 57], []
+        for gap in (0.3, 1.0):
+            for offset in (0.1, 0.2):
+                t = None
+                try:
+                    t = term(f"entered-{n}-{gap}-{offset}".replace(".", "-"), model)
+                    attached(t)
+                    k = len(model.seen)
+                    after(launch(t), offset)
+                    outer(text, 1400, 0.01)(t)
+                    time.sleep(gap)
+                    os.write(t.client, b"\r")
+                    rest(t, model, 6)
+                    first, screen, more = model.seen[k:], shown(t), 0
+                    while len(model.seen) == k and more < 3:
+                        more += 1
+                        os.write(t.client, b"\r")
+                        rest(t, model, 2, 90, 2)
+                    sent = len(model.seen) - k
+                    os.write(t.client, b"\r")
+                    rest(t, model, 2, 90, 2)
+                    tries.append({"offset": offset, "gap": gap, "sent by that Enter": len(first), "more Enters until it was sent": more, "messages": sent, "messages after one more Enter": len(model.seen) - k,
+                                  **gaps(text.splitlines(), "\n".join(model.seen[k:]), f"{VARIANT}-{t.dir.name}"), "screen": screen})
+                except Exception as e:
+                    tries.append({"offset": offset, "gap": gap, "error": f"{type(e).__name__}: {e}"[:500]})
+                finally:
+                    if t:
+                        kill(t)
+        good = [x for x in tries if "error" not in x]
+        p4.row(f"Enter behind a slow paste of {n} lines", tries=len(tries), read=len(good), results=[(x["offset"], x["gap"], x["sent by that Enter"], x["more Enters until it was sent"], x["messages"], x["messages after one more Enter"], x["whole, once, in order"]) for x in good], each=tries)
 
 
 def pieces(model, huge):
@@ -762,6 +802,9 @@ def main():
         slowly(model, huge, ((4096, 0.001), (1 << 20, 0.0)))
     if group in ("all", "pieces"):
         pieces(model, huge)
+    if group in ("all", "entered"):
+        starts("a prompt and Enter during a start", model, typed, wanted=exactly, offsets=(0.0, 0.03, 0.1, 0.2, 0.3))
+        entered(model, huge)
     if group in ("all", "crossing"):
         crossing(model, huge)
     if group in ("all", "twice"):

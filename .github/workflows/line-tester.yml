@@ -30,9 +30,9 @@ jobs:
       matrix:
         include:
           # What is typed or pasted while omp starts, and pasted file paths.
-          - { probe: typing, variant: published-crossing, commit: bc1de4f4b995cfe6626330adaee54cb531190f5b, plan: "", cases: "crossing" }
-          - { probe: typing, variant: new-crossing, commit: bc1de4f4b995cfe6626330adaee54cb531190f5b, plan: "", cases: "crossing" }
-          - { probe: typing, variant: before-crossing, commit: 426285d1e5633b363c02bfada881ae26a045c83a, plan: "", cases: "crossing" }
+          - { probe: typing, variant: repair-slow, commit: 03519c986698fb65a7062894b4faf1f33b64cd30, plan: "", cases: "slow" }
+          - { probe: typing, variant: repair-fast, commit: 03519c986698fb65a7062894b4faf1f33b64cd30, plan: "", cases: "fast" }
+          - { probe: typing, variant: repair-entered, commit: 03519c986698fb65a7062894b4faf1f33b64cd30, plan: "", cases: "entered" }
     runs-on: ubuntu-24.04
     timeout-minutes: 75
     env:
