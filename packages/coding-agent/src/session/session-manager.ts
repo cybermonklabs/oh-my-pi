@@ -9121,6 +9121,8 @@ export class SessionManager {
 		},
 	): Promise<void> {
 		if (this.#exclusiveStop) await this.#refuseSwitchAfterStop(this.#exclusiveStop);
+		const key = await SessionManager.#sessionKey(sessionFile, this.#storage);
+		await SessionManager.#sendHeldTranscript(key, this.#storage);
 		const previousSessionFile = this.#sessionFile;
 		const switched: { left?: { id: string; file: string }; leaving?: () => void } = { leaving: options?.leaving };
 		await this.#setSessionFileClaiming(sessionFile, options?.claim, switched);
@@ -11959,6 +11961,24 @@ export class SessionManager {
 	}
 
 	/**
+	 * Send the transcript a close of this process left held under `key` on `storage` ({@link #hold}), for an open of or
+	 * a switch to that key: the held manager is the session's one writer in this process, so the manager opened now
+	 * would take its claim for another process's. `key` is the store's own ({@link #sessionKey}): another spelling of
+	 * the path can be another session. Rejects with what the store refused while the transcript stays held. A send that
+	 * finds another process's claim or writes ends the hold and writes nothing, and the caller's own claim meets them.
+	 */
+	static async #sendHeldTranscript(key: string, storage: SessionStorage): Promise<void> {
+		const queue = SessionManager.#refusedSessions.get(SessionManager.#storeKey(storage));
+		for (const manager of Array.from(queue ?? [])) {
+			if (!manager.#heldBasis || manager.#sessionFile !== key) continue;
+			await manager.#waitedFor(() => manager.#sendOnce());
+			if (manager.#heldBasis)
+				throw manager.#diskFailure ?? new Error(`${key} still lacks entries of its last close`);
+			await storage.drain(key).catch(() => undefined);
+		}
+	}
+
+	/**
 	 * One send of this session, started after the caller returns; a send already running is joined. A copy that the
 	 * joined send left held is sent once more, for all who joined it: the last writes of the host that waits here can
 	 * have crossed that send, and none can cross the next, which starts after them.
@@ -12179,7 +12199,7 @@ export class SessionManager {
 					!this.#storedAsLeft(left, now.state, now.first) &&
 					!(unread && now.file.size !== null && (await this.#storedOnlyOwn(sessionFile)))
 				)
-					return this.#dropHeld(sessionFile, "another writer changed the file");
+					return this.#dropHeld("another writer changed the file");
 				// The send replaces the file the read found, and only that one: a read that raced a rename found
 				// none, and the send is refused.
 				this.#adoptMeasured(now.file, undefined);
@@ -12204,7 +12224,7 @@ export class SessionManager {
 						published = true;
 						return;
 					}
-					return this.#dropHeld(sessionFile, "another writer changed the file");
+					return this.#dropHeld("another writer changed the file");
 				}
 				this.#heldSent(body, writeToken, write.landed());
 				published = true;
@@ -12215,7 +12235,8 @@ export class SessionManager {
 		} catch (error) {
 			this.#noteUnanswered(sessionFile, error);
 			this.#noteDiskFailure(error);
-			if (!isSessionStoreOutage(error)) this.#dropHeld(sessionFile, toError(error).message);
+			if (isSessionStoreOutage(error)) return;
+			this.#dropHeld(toError(error).message);
 		}
 	}
 
@@ -12251,9 +12272,27 @@ export class SessionManager {
 		this.#unhold();
 	}
 
-	#dropHeld(sessionFile: string, reason: string): void {
-		logger.warn("Dropped a held session transcript", { sessionFile, reason });
+	/**
+	 * End the hold with entries the store does not have, which nothing sends any more, and log how many, never what.
+	 * Their number is known only while the durable frontier is of the present entries, not once a change no append
+	 * carries owes the whole body. The line follows the drop, with the process that holds the session where the store
+	 * names it within {@link EXCLUSIVE_STOP_HOLDER_LOOKUP_MS}.
+	 */
+	#dropHeld(reason: string): void {
+		const durable = this.#durable;
+		const dropped = {
+			sessionFile: this.#sessionFile,
+			reason,
+			...(durable?.generation === this.#entriesGeneration
+				? { entries: this.#entries.length - durable.confirmed }
+				: { entriesUncounted: true }),
+		};
+		const lookup = this.#storage.sessionClaimHolder?.(this.#leaseId()).catch(() => undefined);
 		this.#unhold();
+		void (async () => {
+			const holder = await Promise.race([lookup, Bun.sleep(EXCLUSIVE_STOP_HOLDER_LOOKUP_MS).then(() => undefined)]);
+			logger.warn("Dropped a held session transcript", { ...dropped, holder });
+		})();
 	}
 
 	/** Drop this manager's move-offs from `sessionMoveOffs`, and from its own record of files it moved off. */
@@ -16146,6 +16185,7 @@ export class SessionManager {
 		if (internal.awaitPendingAppends) await SessionManager.#pendingAppends.get(path.resolve(filePath));
 		// The probe, the freshness check and the load all read the key the load adopts (#sessionKey).
 		const key = await SessionManager.#sessionKey(filePath, storage, options?.parentSession);
+		await SessionManager.#sendHeldTranscript(key, storage);
 		// Redis reads the header, transcript and point metadata together at #setSessionFile's fresh-read stage.
 		// The constructor below only records the provisional workspace and makes its flat directory; loading uses
 		// the global blob store, not cwd. `opened` then selects the final workspace from the header actually loaded.
