@@ -2996,7 +2996,7 @@ pub unsafe fn prefer_oom_kill() {
 /// adjustment, a constant. `TOOL_NICE` of `packages/utils/src/oom-score.ts`
 /// has the same value; the TypeScript tests of the PTY shells compare the two.
 #[cfg(target_os = "linux")]
-pub const TOOL_NICE: libc::c_int = 19;
+pub const TOOL_NICE: libc::c_int = 10;
 
 /// The most process numbers and further threads, taken together, that one
 /// [`lower_tool_priority`] looks at: its caller waits for it.

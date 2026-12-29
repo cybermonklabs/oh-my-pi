@@ -47,7 +47,7 @@ try:
         _oom_score_adj.write("1000")
 except OSError:
     pass
-_TOOL_NICE = 19  # as `TOOL_NICE` of packages/utils/src/oom-score.ts
+_TOOL_NICE = 10  # as `TOOL_NICE` of packages/utils/src/oom-score.ts
 try:
     import os as _os
 
