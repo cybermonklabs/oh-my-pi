@@ -20,7 +20,7 @@ import { toError } from "@oh-my-pi/pi-utils";
 import { type AgentSessionEvent, PromptDroppedError } from "../../session/agent-session";
 import type { CostCapRefusal } from "../../session/cost-gate";
 import { isSessionSettled, type SessionSettleState } from "../../session/session-settle";
-import { sessionMessagePersistenceKey } from "../../session/turn-persistence";
+import { sameMessageContent, sessionMessagePersistenceKey } from "../../session/turn-persistence";
 import type { RateLimitEnd } from "../../session/turn-recovery";
 import { rpcBusyCode } from "./rpc-busy-code";
 import type { RpcScheduledTurnProbe } from "./rpc-session-settle";
@@ -356,6 +356,16 @@ export function routeStopError(stop: AgentRouteStop): RpcPromptError {
 	};
 }
 
+/** Whether both are the same failed attempt. Attempts can share every part of the key, but then differ in their error. */
+function isSameAttempt(left: AssistantMessage, right: AssistantMessage): boolean {
+	return (
+		left === right ||
+		(sessionMessagePersistenceKey(left) === sessionMessagePersistenceKey(right) &&
+			left.errorMessage === right.errorMessage &&
+			sameMessageContent(left, right))
+	);
+}
+
 /**
  * Outcome of a run, read from its final assistant message. A run stopped during its wait for a retry still ends with the
  * failed attempt (`stoppedTurn`): it is aborted.
@@ -368,7 +378,7 @@ function runOutcome(
 	for (let index = messages.length - 1; index >= 0; index--) {
 		const message = messages[index];
 		if (message.role !== "assistant") continue;
-		if (stoppedTurn && sessionMessagePersistenceKey(stoppedTurn) === sessionMessagePersistenceKey(message)) {
+		if (stoppedTurn && isSameAttempt(stoppedTurn, message)) {
 			return { status: "aborted" };
 		}
 		if (message.stopReason === "error") return { status: "error", error: promptError(message, rateLimitEnd) };

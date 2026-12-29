@@ -889,6 +889,31 @@ describe("RpcPromptResults", () => {
 		expect(frames).toEqual([outcome("req_old", "aborted"), outcome("req_new")]);
 	});
 
+	test("reports a stopped attempt's prompt aborted, and a later error of the same millisecond as an error", async () => {
+		const attempt = (errorMessage: string): AssistantMessage => ({
+			...createAssistantMessage(""),
+			content: [],
+			timestamp: 1,
+			stopReason: "error",
+			errorMessage,
+		});
+		const frames: object[] = [];
+		const results = new RpcPromptResults(fakeSettleSession(), frame => frames.push(frame), undefined, {
+			stoppedTurn: () => attempt("529 overloaded"),
+		});
+		for (const errorMessage of ["529 overloaded", "400 bad request"]) {
+			const ticket = results.begin(errorMessage);
+			results.observe(agentStart);
+			results.observe(agentEnd([attempt(errorMessage)]));
+			results.settle(ticket);
+		}
+		await flushFrames();
+		expect(frames).toMatchObject([
+			{ id: "529 overloaded", status: "aborted" },
+			{ id: "400 bad request", status: "error", error: { message: "400 bad request" } },
+		]);
+	});
+
 	test("aborts every open prompt on a session transition", async () => {
 		const { frames, session, results } = createHarness();
 		session.isStreaming = true;
