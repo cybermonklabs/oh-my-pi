@@ -147,7 +147,8 @@ async function one(lifetime: "kept" | "parked", run: number): Promise<RunResult>
 		{ cwd: h.ws, env: ompEnv(h, { HEAP_LOG: heapLog }), stdin: "pipe", stdout: "pipe", stderr: "pipe" },
 	);
 	const stderrText = new Response(proc.stderr).text();
-	let agentEnds = 0;
+	// When each turn of the main session ended (`agent_end` on stdout).
+	const endTimes: number[] = [];
 	const stdoutDone = (async () => {
 		const dec = new TextDecoder();
 		let buf = "";
@@ -161,7 +162,7 @@ async function one(lifetime: "kept" | "parked", run: number): Promise<RunResult>
 				if (!line.includes("agent_end")) continue;
 				try {
 					const ev = JSON.parse(line) as { type?: string };
-					if (ev.type === "agent_end") agentEnds++;
+					if (ev.type === "agent_end") endTimes.push(Date.now());
 				} catch {}
 			}
 		}
@@ -177,21 +178,29 @@ async function one(lifetime: "kept" | "parked", run: number): Promise<RunResult>
 			const pid = `${variant.slice(0, 1)}${schemaArg}${lifetime}r${run}c${k}`;
 			proc.stdin.write(`${JSON.stringify({ id: `p${k}`, type: "prompt", message: `PID:${pid} TASKCALL start the probe` })}\n`);
 			void proc.stdin.flush();
+			// The task tool starts the subagent and returns at once; the subagent answers with `yield` and ends, and its
+			// result is delivered to the main session, which answers it in a turn of its own. The call is finished when
+			// that delivery turn has ended.
+			const rowsFor = () => readLines<LogRow>(modelLog).filter(r => r.pid === pid);
 			const deadline = Date.now() + 300_000;
-			// The turn has ended when the main model got the task's result (its answer row) and the program reported the
-			// end of the turn on stdout.
-			const answered = () => readLines<LogRow>(modelLog).some(r => r.pid === pid && r.kind === "answer" && r.afterTool && !r.sub);
-			while ((agentEnds < k || !answered()) && Date.now() < deadline && proc.exitCode === null) await sleep(200);
-			const rows = readLines<LogRow>(modelLog).filter(r => r.pid === pid);
-			if (agentEnds < k || !answered()) {
-				c.error = `turn ${k} did not end in 300 s; requests: ${JSON.stringify(rows.map(r => r.kind))}`;
+			while (!rowsFor().some(r => r.kind === "sub-yield") && Date.now() < deadline && proc.exitCode === null) await sleep(200);
+			const yielded = rowsFor().find(r => r.kind === "sub-yield");
+			if (!yielded) {
+				c.error = `call ${k}: no subagent yield in 300 s; requests: ${JSON.stringify(rowsFor().map(r => r.kind))}`;
+				break;
+			}
+			const delivery = () => rowsFor().find(r => r.kind === "answer" && !r.sub && r.t > yielded.t);
+			const deliveryEnded = () => {
+				const d = delivery();
+				return d !== undefined && endTimes.some(t => t > d.t);
+			};
+			const deliveryDeadline = Date.now() + 120_000;
+			while (!deliveryEnded() && Date.now() < deliveryDeadline && proc.exitCode === null) await sleep(200);
+			if (!deliveryEnded()) {
+				c.error = `call ${k}: the subagent's result was not answered by the main session in 120 s; requests: ${JSON.stringify(rowsFor().map(r => r.kind))}`;
 				break;
 			}
 			c.endedAt = Date.now();
-			if (!rows.some(r => r.kind === "task-call") || !rows.some(r => r.kind === "sub-yield")) {
-				c.error = `turn ${k} ended without a task call and a yield; requests: ${JSON.stringify(rows.map(r => r.kind))}`;
-				break;
-			}
 			// Settle: no subagent running (and, for "parked", every finished one parked), seen in a sample.
 			const want = (s: Sample) => {
 				const subs = subsOf(s);
