@@ -223,10 +223,17 @@ export function sendLostOwnerReportNotice(
 	ownerId: string,
 	jobId: string,
 	conversation?: OwnerConversation,
-	options: { resultGone?: boolean } = {},
+	options: { resultGone?: boolean; noticeFate?: (reached: boolean) => void } = {},
 ): void {
 	queueMicrotask(() => {
-		void deliverLostOwnerReportNotice(agentId, ownerId, jobId, conversation, options.resultGone === true);
+		void deliverLostOwnerReportNotice(
+			agentId,
+			ownerId,
+			jobId,
+			conversation,
+			options.resultGone === true,
+			() => options.noticeFate?.(false),
+		).then(reached => options.noticeFate?.(reached));
 	});
 }
 
@@ -242,12 +249,22 @@ async function deliverLostOwnerReportNotice(
 	jobId: string,
 	conversation: OwnerConversation | undefined,
 	resultGone: boolean,
-): Promise<void> {
+	onGone?: () => void,
+): Promise<boolean> {
 	const body = lostOwnerReportBody(agentId, jobId, conversation, resultGone);
 	try {
 		for (let resends = 0; ; resends++) {
-			const receipt = await IrcBus.global().send({ from: agentId, to: ownerId, body, wakeRelay: true });
-			if (receipt.outcome !== "failed" || receipt.kept) return;
+			// A mailbox that drops its copy unread (a bus the owner left, a full mailbox) ends the read with it, and
+			// with it whatever the notice promised.
+			const receipt = await IrcBus.global().send(
+				{ from: agentId, to: ownerId, body, wakeRelay: true },
+				undefined,
+				read => {
+					if (!read) onGone?.();
+				},
+			);
+			// The owner can read this notice: a session took it, or a mailbox kept it for a later read.
+			if (receipt.outcome !== "failed" || receipt.kept) return true;
 			if (resends >= REFUSED_REPORT_RESENDS || !isInstanceChangedRefusal(receipt)) {
 				logger.warn("Lost owner report notice not delivered", {
 					from: agentId,
@@ -256,7 +273,7 @@ async function deliverLostOwnerReportNotice(
 					error: receipt.error,
 					resends,
 				});
-				return;
+				return false;
 			}
 			await admissionOf(receipt.to);
 		}
@@ -267,6 +284,7 @@ async function deliverLostOwnerReportNotice(
 			jobId,
 			error: error instanceof Error ? error.message : String(error),
 		});
+		return false;
 	}
 }
 

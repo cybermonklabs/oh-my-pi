@@ -1736,6 +1736,12 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		if (report.ownerId !== undefined && report.agentId !== undefined) {
 			sendLostOwnerReportNotice(report.agentId, report.ownerId, report.jobId, report.ownerConversation, {
 				resultGone: job === undefined,
+				// A notice nobody can read promises nothing and holds nothing: no mailbox kept it and no session
+				// took it, or the mailbox that kept it dropped it unread. The row keeps the retention it had
+				// ({@link #releaseLostResult}).
+				noticeFate: reached => {
+					if (!reached && job) this.#releaseLostResult(job);
+				},
 			});
 		}
 	}
@@ -1780,6 +1786,15 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	#resultPromised(jobId: string): boolean {
 		const row = this.#jobs.get(jobId);
 		return row !== undefined && this.#heldLostResults.has(row);
+	}
+
+	/**
+	 * No mailbox kept the loss notice, so nobody can read the promise it carried: `job`'s result goes back to the
+	 * ordinary retention it had before the loss. A window is armed where the loss left none.
+	 */
+	#releaseLostResult(job: AsyncJob): void {
+		if (!this.#heldLostResults.delete(job)) return;
+		if (this.#jobs.get(job.id) === job && !this.#evictionTimers.has(job.id)) this.#scheduleEviction(job.id);
 	}
 
 	/**
