@@ -1,0 +1,120 @@
+name: small losses tester, blank task field
+
+# Scratch branch infra-8609/small-losses-tester only (INFRA-8609, tester SmallLossesTester). 6dc474489787 ("do not
+# start a subagent from the work field that omp does not ask for") against its parent 71f4d29a7cb3 and the published
+# release v18.18.6-sami.20261226-233647: the real `omp --mode rpc` with a scripted model that streams a batch `task`
+# call in pieces (.github/slt/blank-task/), and the commit's own two test files. Gates nothing.
+on:
+  push:
+    branches: [infra-8609/small-losses-tester]
+    paths:
+      - .github/workflows/slt-blank-task.yml
+      - .github/slt/blank-task/**
+
+permissions:
+  contents: read
+  actions: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  GH_TOKEN: ${{ github.token }}
+  RUNS: ${{ github.workspace }}/runs
+  GREEN: 6dc4744897874b2bef7d0fc793b0fe2abaa688b4
+  RED: 71f4d29a7cb38e79748f6a3009d0610f57b7ac48
+
+jobs:
+  unit:
+    name: own tests (green 6dc474489787, red = its source change taken out)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: tool
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: tree
+          ref: ${{ env.GREEN }}
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: sc-natives
+          run-id: "52408205399"
+          github-token: ${{ github.token }}
+          path: ${{ github.workspace }}/tree/packages/natives/native
+      - name: bun and packages
+        run: bash tool/.github/slt/setup.sh "$GITHUB_WORKSPACE/tree"
+      - name: green, then red
+        run: |
+          bash tool/.github/slt/unit.sh "$GITHUB_WORKSPACE/tree" blank-task "$GREEN" packages/coding-agent/src/task/index.ts \
+            "packages/coding-agent/test/task/speculative-launch.test.ts packages/coding-agent/test/task/task-batch.test.ts" 3
+          cd "$GITHUB_WORKSPACE/tree" && git diff --stat "$RED" "$GREEN^" -- packages/coding-agent/src | tail -n 3
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ always() }}
+        with:
+          name: slt-blank-task-unit
+          path: ${{ github.workspace }}/runs/
+          retention-days: 14
+
+  real:
+    name: real omp, ${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        name: [green, red, published]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: tool
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: matrix.name != 'published'
+        with:
+          path: tree
+          ref: ${{ matrix.name == 'green' && env.GREEN || env.RED }}
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: matrix.name != 'published'
+        with:
+          name: sc-natives
+          run-id: "52408205399"
+          github-token: ${{ github.token }}
+          path: ${{ github.workspace }}/tree/packages/natives/native
+      - name: bun and packages, or the published program
+        run: |
+          if [ "${{ matrix.name }}" = published ]; then
+            bash tool/.github/slt/setup.sh
+            bash tool/.github/slt/published.sh
+          else
+            bash tool/.github/slt/setup.sh "$GITHUB_WORKSPACE/tree"
+            echo "TREE_${{ matrix.name == 'green' && 'GREEN' || 'RED' }}=$GITHUB_WORKSPACE/tree" >> "$GITHUB_ENV"
+          fi
+          sudo ln -sf "$HOME/.bun/bin/bun" /usr/local/bin/bun
+          mkdir -p "$RUNS"
+      - name: cases, three rounds
+        working-directory: tool/.github/slt/blank-task
+        run: |
+          if [ "${{ matrix.name }}" = published ]; then
+            export CMD_PUBLISHED="[\"$OMP_PUBLISHED\"]"
+            cases="offRefused offAccepted three offBoth"
+          else
+            cases="offRefused onRefused offAccepted onAccepted three offBoth"
+          fi
+          for i in 1 2 3; do
+            ROUND=$i timeout 1500 bun bt.ts ${{ matrix.name }} $cases 2>&1 | tee "$RUNS/bt-${{ matrix.name }}-$i.log" | grep '^ROW ' || true
+          done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ always() }}
+        with:
+          name: slt-blank-task-${{ matrix.name }}
+          path: |
+            ${{ github.workspace }}/runs/
+            !${{ github.workspace }}/runs/**/home/tmp/**
+          retention-days: 14
