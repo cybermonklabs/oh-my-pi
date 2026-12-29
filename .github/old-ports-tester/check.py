@@ -14,11 +14,12 @@ usage: python3 -I check.py <omp binary> <label> [busy] [load] [calls]
 2. With busy = N > 0: omp and the N loops are pinned to one CPU (taskset; loops that omp starts inherit omp's CPU).
    The nice and CPU of each loop are read and printed. Then, `calls` times:
    - the whole RPC call of `/bin/true`, and of the builtin `:` (no process) as a baseline;
-   - the time from sending the RPC call to the tool's first instruction: the tool is `date +%s.%N`, compared
+   - the time from sending the RPC call to the tool's first instruction: the tool is `/bin/date +%s.%N` (a
+     process: `date` alone is a builtin of omp's shell and starts none), compared
      with this script's clock (CLOCK_REALTIME, ns steps);
    - the time from the tool's fork to its first command: `/bin/sh` reads /proc/uptime and its own start time
      (field 22 of /proc/self/stat), both in 10 ms steps.
-   - the same two under `time`: `time /bin/true`, and `time date +%s.%N`.
+   - the same two under `time`: `time /bin/true`, and `time /bin/date +%s.%N`.
    Without load: the peak memory that `time -l` reports for one 64 MiB block of dd.
    Then 5 cancels: `sleep 100`, abort_bash after 300 ms, time from the abort to the bash response.
 Prints one JSON line per measurement, prefixed "[prio]".
@@ -237,7 +238,7 @@ try:
             colon_ms.append(round((time.monotonic() - t0) * 1000, 1))
             assert r.get("success"), r
             t0 = time.time()
-            r = wait(send({"type": "bash", "command": "date +%s.%N"}))
+            r = wait(send({"type": "bash", "command": "/bin/date +%s.%N"}))
             line = next((l for l in output_of(r).split() if stamp.match(l)), None)
             if line is not None:
                 begins_ms.append(round((float(line) - t0) * 1000, 1))
@@ -245,7 +246,7 @@ try:
             r = wait(send({"type": "bash", "command": "time /bin/true"}))
             timed_true_ms.append(round((time.monotonic() - t0) * 1000, 1))
             t0 = time.time()
-            r = wait(send({"type": "bash", "command": "time date +%s.%N"}))
+            r = wait(send({"type": "bash", "command": "time /bin/date +%s.%N"}))
             line = next((l for l in output_of(r).split() if stamp.match(l)), None)
             if line is not None:
                 timed_begins_ms.append(round((float(line) - t0) * 1000, 1))
@@ -256,10 +257,10 @@ try:
                 forked_ms.append(round((float(u) - int(ticks) / tick) * 1000, 1))
         stats("true_whole_call_ms", true_ms)
         stats("colon_whole_call_ms", colon_ms)
-        stats("tool_begins_ms", begins_ms, note="RPC call sent -> first instruction of the tool `date` (ns clock)")
+        stats("tool_begins_ms", begins_ms, note="RPC call sent -> first instruction of the tool /bin/date (ns clock)")
         stats("fork_to_first_command_ms", forked_ms, note="tool's fork -> its first command (10 ms steps)")
         stats("time_true_whole_call_ms", timed_true_ms, note="`time /bin/true`")
-        stats("time_tool_begins_ms", timed_begins_ms, note="RPC call sent -> first instruction of `date` under `time`")
+        stats("time_tool_begins_ms", timed_begins_ms, note="RPC call sent -> first instruction of /bin/date under `time`")
         cancels = []
         for _ in range(5):
             rid = send({"type": "bash", "command": "sleep 100"})
