@@ -1,7 +1,8 @@
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { Process, ProcessStatus } from "@oh-my-pi/pi-natives";
 import {
 	ConcatSink,
 	type FileLockHandle,
@@ -913,15 +914,21 @@ interface LeaseQueries {
 	createIndex: string | undefined;
 	/**
 	 * PostgreSQL's claim, one statement: insert the lease, or take it over when
-	 * its heartbeat expired or `@holder` already holds it. Returns a row when
-	 * the claim succeeded.
+	 * this store already holds it, or when its heartbeat expired and either
+	 * the row names another host than `@host` or its holder is `@expired`.
+	 * An expired row of this host is left alone until the claimant has read
+	 * it and failed to prove its holder alive ({@link holderProvedAlive});
+	 * the claim then runs again with that holder's token as `@expired` (NULL
+	 * otherwise, which equals no token), so a row that changed meanwhile is not
+	 * taken. Returns a row when the claim succeeded.
 	 */
 	claim: Statement;
 	/**
 	 * MySQL's claim, one transaction: lock the lease row (`nowait`'s `lock`:
-	 * `holder`, and `stale` 1 when its heartbeat expired), then insert or take
-	 * it over. `take` sets `acquired_at` first, because MySQL assigns left to
-	 * right.
+	 * `holder`, `stale` 1 when its heartbeat expired, `host` and `pid`), then
+	 * insert or take it over, unless an expired row's holder is proved alive
+	 * ({@link holderProvedAlive}). `take` sets `acquired_at` first, because
+	 * MySQL assigns left to right.
 	 */
 	insert: Statement;
 	take: Statement;
@@ -1036,7 +1043,7 @@ interface LeaseQueries {
 	 * for an `INSERT`. Unset on PostgreSQL.
 	 */
 	insertWithin: ((seconds: number) => Statement) | undefined;
-	/** The holder of `@sid`'s lease and whether its heartbeat expired. */
+	/** The holder of `@sid`'s lease (its `host`, `pid` and token) and whether its heartbeat expired. */
 	probe: Statement;
 	/**
 	 * The sweep of expired leases' marker row `@sid` ({@link LEASE_SWEEP_MARKER}), taken for `@holder`:
@@ -1080,6 +1087,8 @@ interface SweepMarkerRow {
 interface LeaseLockRow {
 	holder: string;
 	stale: number | bigint | string;
+	host: string;
+	pid: number | bigint | string;
 }
 
 /** `lease.probe` row. */
@@ -1087,6 +1096,8 @@ interface LeaseProbeRow {
 	host: string;
 	pid: number | bigint | string;
 	stale: number | bigint | string;
+	/** The holder token; a fake server in a test may leave it out. */
+	holder?: string;
 }
 
 interface IndexRow {
@@ -1499,14 +1510,96 @@ const NOWAIT_RETRY_MS = 50;
 /** The first key of PostgreSQL's two-key advisory locks the claim and the fence of a session take (`'omp'`). */
 const PG_SESSION_LOCK_CLASS = 0x6f6d70;
 /**
- * A lease holder token, as `SqlSessionStorageBackend` makes it: 128 random bits in lower-case hex, of which the
- * first {@link STORE_TOKEN_CHARS} name the store and the rest the one acquisition that wrote the row.
+ * A lease holder token, as `SqlSessionStorageBackend` makes it: 32 lower-case hex digits. The first
+ * {@link STORE_TOKEN_CHARS} name the store; the next {@link HOLDER_MARK_CHARS} carry the start mark of the process
+ * that wrote the row ({@link acquisitionTokenPart}); the last 8 are random, the one acquisition's own.
  */
 const HOLDER_RE = /^[0-9a-f]{32}$/;
 /** How many leading hex digits of a holder token name the store (`SqlSessionStorageBackend`'s `#store`). */
 const STORE_TOKEN_CHARS = 16;
 /** A store's half of its holder tokens. */
 const STORE_RE = /^[0-9a-f]{16}$/;
+/**
+ * How many hex digits of a holder token, after the store's, carry the digest of the writing process's start mark
+ * ({@link startMarkDigest}). 32 bits: a process that reused the writer's pid matches by chance once in 2^32.
+ */
+const HOLDER_MARK_CHARS = 8;
+
+/** The first {@link HOLDER_MARK_CHARS} hex digits of the SHA-256 of a process start mark (`Process.startMark`). */
+function startMarkDigest(mark: string): string {
+	return createHash("sha256").update(mark).digest("hex").slice(0, HOLDER_MARK_CHARS);
+}
+
+/** This process's own start mark, read once on Linux; `null` elsewhere or when it cannot be read. */
+let ownStartMark: string | null | undefined;
+
+/**
+ * The part of a new holder token after the store's: the digest of this process's start mark, then 8 random hex
+ * digits. The mark is the kernel's (`Process.startMark`: the boot id and the start in clock ticks since that boot),
+ * so an opener on this host can tell the process that wrote a lease row from one that reused its pid
+ * ({@link holderProvedAlive}) without comparing clocks. Off Linux, or with no mark readable, the digits are random
+ * and no opener can prove the holder alive: the heartbeat rule decides alone. The token keeps its 32 hex digits, so
+ * a store of an older build reads it as before: it compares tokens whole and by their store prefix only.
+ */
+function acquisitionTokenPart(): string {
+	if (ownStartMark === undefined) {
+		ownStartMark = null;
+		if (process.platform === "linux") {
+			try {
+				ownStartMark = Process.fromPid(process.pid)?.startMark ?? null;
+			} catch {
+				ownStartMark = null;
+			}
+		}
+	}
+	const mark = ownStartMark ? startMarkDigest(ownStartMark) : randomBytes(HOLDER_MARK_CHARS / 2).toString("hex");
+	return `${mark}${randomBytes(4).toString("hex")}`;
+}
+
+/**
+ * The leases this process holds right now, each as its session id and the holder token of the claim: every claim a
+ * store of this process holds, added when its claim statement answers and removed when the claim is released, lost
+ * or given up. A lease row of this process's own pid counts as held only while its key is here (the owner decision
+ * of INFRA-3570): a row this process wrote and then let go (its store released it, or gave up the delete of the
+ * row) is no longer held, so a claim takes it over at expiry as it did before.
+ */
+const heldLocalLeases = new Set<string>();
+
+/** {@link heldLocalLeases}'s key for one claim: its session and its holder token, which no other acquisition has. */
+function localLeaseKey(sessionId: string, holder: string): string {
+	return `${sessionId}\u0000${holder}`;
+}
+
+/**
+ * Whether an expired lease row's holder is a process this opener can prove alive, so a claim must not take the row
+ * over (the owner decision of INFRA-3570): the row names this host, its pid is a running process here, and that
+ * process's start mark is the one the row's holder token carries (so it is the process that wrote the row, not one
+ * that reused its pid). A row of this process's own pid also has to be a lease this process still holds
+ * ({@link heldLocalLeases}), since nothing else here knows whether a store let it go. Every other case is `false`
+ * and the heartbeat rule stays: another host; a pid that does not run here (two containers may share a host name
+ * but not a pid namespace), has exited (a zombie included) or cannot be pinned; a mark that cannot be read; a token
+ * of an older build, whose digits after the store's are random; and every OS but Linux, where this proof is not
+ * made.
+ */
+function holderProvedAlive(row: { holder?: unknown; host: unknown; pid: unknown }, sessionId: string): boolean {
+	if (process.platform !== "linux" || row.host !== os.hostname()) return false;
+	if (typeof row.holder !== "string" || !HOLDER_RE.test(row.holder)) return false;
+	const pid = rowNumber(row.pid as number | bigint | string);
+	if (!Number.isSafeInteger(pid) || pid <= 0) return false;
+	let mark: string | null;
+	try {
+		const holder = Process.fromPid(pid);
+		if (!holder || holder.status() !== ProcessStatus.Running) return false;
+		mark = holder.startMark;
+	} catch {
+		return false;
+	}
+	if (!mark) return false;
+	if (row.holder.slice(STORE_TOKEN_CHARS, STORE_TOKEN_CHARS + HOLDER_MARK_CHARS) !== startMarkDigest(mark)) {
+		return false;
+	}
+	return pid !== process.pid || heldLocalLeases.has(localLeaseKey(sessionId, row.holder));
+}
 
 /**
  * An error the store itself constructs, whose message this repository wrote: a log may hold it, where a text
@@ -3673,7 +3766,10 @@ function buildLeaseQueries(
 	const leaseKey = `'${resolvedLeases.replace(/'/g, "''")}:'`;
 	const sessionLock = (fn: string): string =>
 		`SELECT pg_catalog.${fn}(${PG_SESSION_LOCK_CLASS}, pg_catalog.hashtext(pg_catalog.textcat(${leaseKey}, @sid)))`;
-	const lockRow = `SELECT holder, CASE WHEN ${stale("heartbeat_at")} THEN 1 ELSE 0 END AS stale FROM ${leases} WHERE session_id = @sid`;
+	// `host` and `pid` go after `stale`: a claim reads them only to prove an expired row's holder alive.
+	const lockRow =
+		`SELECT holder, CASE WHEN ${stale("heartbeat_at")} THEN 1 ELSE 0 END AS stale, host, pid ` +
+		`FROM ${leases} WHERE session_id = @sid`;
 	const heldRow = `SELECT holder FROM ${leases} WHERE session_id = @sid AND holder = @holder`;
 	const foreignRow = `SELECT holder FROM ${leases} WHERE session_id = @sid AND NOT ${mine("holder")} AND NOT ${stale("heartbeat_at")}`;
 	const sharedLock = sessionLock("pg_advisory_xact_lock_shared");
@@ -3744,7 +3840,9 @@ function buildLeaseQueries(
 				"ON CONFLICT (session_id) DO UPDATE SET holder = excluded.holder, host = excluded.host, pid = excluded.pid, " +
 				`acquired_at = CASE WHEN ${leases}.holder = excluded.holder THEN ${leases}.acquired_at ` +
 				"ELSE excluded.acquired_at END, heartbeat_at = excluded.heartbeat_at " +
-				`WHERE ${stale(`${leases}.heartbeat_at`)} OR ${mine(`${leases}.holder`)} RETURNING holder`,
+				// An expired row of this host only when its holder is `@expired` (see `claim`'s doc).
+				`WHERE (${stale(`${leases}.heartbeat_at`)} AND (${leases}.holder = @expired OR ${leases}.host <> excluded.host)) ` +
+				`OR ${mine(`${leases}.holder`)} RETURNING holder`,
 		),
 		insert: sql(`INSERT INTO ${leases} (${columns}) VALUES (${values})`),
 		take: sql(
@@ -3823,7 +3921,7 @@ function buildLeaseQueries(
 					)
 			: undefined,
 		probe: sql(
-			`SELECT host, pid, CASE WHEN ${stale("heartbeat_at")} THEN 1 ELSE 0 END AS stale ` +
+			`SELECT host, pid, CASE WHEN ${stale("heartbeat_at")} THEN 1 ELSE 0 END AS stale, holder ` +
 				`FROM ${leases} WHERE session_id = @sid`,
 		),
 		sweepMarker: mysql
@@ -4989,7 +5087,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				lock = taken;
 			}
 			claim = {
-				holder: `${this.#store}${randomBytes(8).toString("hex")}`,
+				holder: `${this.#store}${acquisitionTokenPart()}`,
 				sessionId: leaseId,
 				paths: new Map(),
 				headers: new Map(),
@@ -5043,7 +5141,12 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * none. Elsewhere, with `waitMs`, a holder's lease is read again every
 	 * second until it is gone or expired on the database clock, `onWait`
 	 * hearing the holder once, and the session claimed then, all within
-	 * `waitMs`: while another process writes, PostgreSQL retries the busy
+	 * `waitMs`. An expired lease whose holder this process proves alive
+	 * ({@link holderProvedAlive}: this host, a running pid, its start mark, and
+	 * a lease of this process's own pid only while a store here still holds it)
+	 * counts as held, as a fresh one does: the claim does not take it over,
+	 * `onWait` hears that holder, and the wait ends `null` when its time is
+	 * up. While another process writes, PostgreSQL retries the busy
 	 * advisory lock without queuing; a claim behind a lock is refused once
 	 * its bound has passed. A claim statement that fails for another reason (the
 	 * database is unreachable) counts as held, as a file claim that cannot be
@@ -5096,7 +5199,8 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			const remaining = deadline - performance.now();
 			// A claim refused behind a lock (a holder's write in flight) finds the
 			// lease stale or gone and tries again, but only while the wait lasts.
-			if (!holder || rowNumber(holder.stale) === 1) {
+			// An expired lease of a holder proved alive is waited for like a fresh one.
+			if (!holder || (rowNumber(holder.stale) === 1 && !holderProvedAlive(holder, claim.sessionId))) {
 				if (remaining <= 0) return null;
 				continue;
 			}
@@ -5156,6 +5260,9 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				await settle([...new Set([file, ...claim.paths.keys()])]);
 				if (claim.refs > 0 || this.#leases.get(sessionId) !== claim) return;
 				this.#leases.delete(sessionId);
+				// The store no longer holds this lease: a row left behind, whose delete gave up, is another
+				// claimant's to take over at expiry.
+				heldLocalLeases.delete(localLeaseKey(sessionId, claim.holder));
 				for (const [leased, owner] of this.#leasedPaths) {
 					if (owner === claim) {
 						this.#leasedPaths.delete(leased);
@@ -5430,8 +5537,10 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			held => {
 				if (claim.state === "pending") {
 					claim.heldRound = this.#heartbeatRound;
-					if (held) claim.state = "held";
-					else this.#markLost(claim);
+					if (held) {
+						claim.state = "held";
+						heldLocalLeases.add(localLeaseKey(claim.sessionId, claim.holder));
+					} else this.#markLost(claim);
 				}
 				return claim.state === "held";
 			},
@@ -5446,11 +5555,17 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	/**
 	 * Run `claim`'s statement: `false` when one of its paths holds another
 	 * session (marked `foreign`), else insert the lease row or take it over
-	 * when its heartbeat expired or this store holds it. A SQLite claim holds
+	 * when its heartbeat expired or this store holds it. An expired row whose
+	 * holder this process proves alive ({@link holderProvedAlive}) is not taken
+	 * over: the claim is refused as for a fresh holder. A SQLite claim holds
 	 * its OS lock already. PostgreSQL tries the session's exclusive advisory
 	 * lock, retries a busy lock in a new transaction, and only runs the upsert
-	 * after acquiring the lock. MySQL locks the row in a transaction, since it assigns `ON DUPLICATE KEY UPDATE` values left
-	 * to right and could not test the old holder after replacing it. Every
+	 * after acquiring the lock; the upsert leaves an expired row of this host
+	 * alone, and only once {@link #unprovedLocalHolder} has read the row and
+	 * failed to prove its holder alive does the claim run again, pinned to that
+	 * holder's token. MySQL locks the row in a transaction, since it assigns `ON DUPLICATE KEY UPDATE` values left
+	 * to right and could not test the old holder after replacing it; it reads
+	 * the row's host and pid there, under the row's lock. Every
 	 * lock wait is bounded (the claim's `lockBoundMs`, see
 	 * {@link LEASE_CLAIM_LOCK_BOUND_MS}): a claim that waited that long behind
 	 * another transaction (the holder's write in flight) is refused, the
@@ -5484,30 +5599,39 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			store: this.#store,
 			host: os.hostname(),
 			pid: process.pid,
+			// PostgreSQL: the token of an expired row of this host the claim may take over (`claim`'s doc); NULL
+			// equals no token.
+			expired: null as string | null,
 		};
 		let sentAt = performance.now();
 		let held = false;
 		const { claimLock } = lease;
 		try {
 			if (claimLock) {
-				do {
-					const result = await this.#postgres("claim", "write", async transaction => {
-						const [row] = (await run(transaction, claimLock, values)) as Array<{ locked: boolean }>;
-						if (!row?.locked) return undefined;
-						const left = Math.max(1, Math.ceil(deadline - performance.now()));
-						await transaction.unsafe(`SET LOCAL lock_timeout = ${left}`);
-						sentAt = performance.now();
-						return (await run(transaction, lease.claim, values)).length > 0;
-					});
-					if (result !== undefined) {
-						held = result;
-						break;
-					}
-					// The busy attempt has committed without changing the lease. Sleep without a reservation.
-					const left = deadline - performance.now();
-					if (left <= 0) break;
-					await Bun.sleep(Math.min(NOWAIT_RETRY_MS, left));
-				} while (performance.now() < deadline);
+				for (;;) {
+					do {
+						const result = await this.#postgres("claim", "write", async transaction => {
+							const [row] = (await run(transaction, claimLock, values)) as Array<{ locked: boolean }>;
+							if (!row?.locked) return undefined;
+							const left = Math.max(1, Math.ceil(deadline - performance.now()));
+							await transaction.unsafe(`SET LOCAL lock_timeout = ${left}`);
+							sentAt = performance.now();
+							return (await run(transaction, lease.claim, values)).length > 0;
+						});
+						if (result !== undefined) {
+							held = result;
+							break;
+						}
+						// The busy attempt has committed without changing the lease. Sleep without a reservation.
+						const left = deadline - performance.now();
+						if (left <= 0) break;
+						await Bun.sleep(Math.min(NOWAIT_RETRY_MS, left));
+					} while (performance.now() < deadline);
+					if (held || values.expired !== null) break;
+					const expired = await this.#unprovedLocalHolder(claim.sessionId);
+					if (expired === undefined) break;
+					values.expired = expired;
+				}
 			} else {
 				for (let attempt = 1; ; attempt++) {
 					try {
@@ -5516,7 +5640,13 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 							this.#client.transaction(async transaction => {
 								held = false;
 								const [row] = (await this.#lockingRead(transaction, "lock", values)) as LeaseLockRow[];
-								if (row && !row.holder.startsWith(this.#store) && rowNumber(row.stale) !== 1) return;
+								if (
+									row &&
+									!row.holder.startsWith(this.#store) &&
+									(rowNumber(row.stale) !== 1 || holderProvedAlive(row, claim.sessionId))
+								) {
+									return;
+								}
 								// MariaDB's insert waits at most what is left of the bound.
 								const insert =
 									this.#mysqlLocks === "mariadb" && lease.insertWithin
@@ -5547,10 +5677,32 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		return held;
 	}
 
+	/**
+	 * The token of `sessionId`'s lease row when the row expired, names this host, belongs to another store, and its
+	 * holder cannot be proved alive ({@link holderProvedAlive}): the one row PostgreSQL's claim leaves for this read
+	 * to decide on. `undefined` for any other row, for none, and when the read fails (the claim stays refused).
+	 */
+	async #unprovedLocalHolder(sessionId: string): Promise<string | undefined> {
+		let row: LeaseProbeRow | undefined;
+		try {
+			[row] = await this.#probeLease(sessionId);
+		} catch (err) {
+			logger.debug("SqlSessionStorage could not read a session lease", { sessionId, ...storeErrorFields(err) });
+			return undefined;
+		}
+		if (!row || rowNumber(row.stale) !== 1 || row.host !== os.hostname()) return undefined;
+		const { holder } = row;
+		if (typeof holder !== "string" || holder.startsWith(this.#store) || holderProvedAlive(row, sessionId)) {
+			return undefined;
+		}
+		return holder;
+	}
+
 	/** Mark `claim` lost, once, and tell every caller under it. */
 	#markLost(claim: LeaseClaim): void {
 		if (claim.state === "lost") return;
 		claim.state = "lost";
+		heldLocalLeases.delete(localLeaseKey(claim.sessionId, claim.holder));
 		logger.warn(
 			claim.foreign ? "Session path holds another session; not claimed" : "Session claim lost to another process",
 			{ sessionId: claim.sessionId, leaseTable: this.#leaseTable },
