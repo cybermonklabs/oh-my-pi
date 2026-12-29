@@ -243,11 +243,22 @@ export function postgresWriteIdleCapMs({ expiryMs, heartbeatMs }: { expiryMs: nu
 }
 
 /**
+ * Test hook: `OMP_SESSION_CLAIM_WAIT_MS` sets {@link SESSION_OPEN_CLAIM_WAIT_MS}
+ * in whole milliseconds, from 1 up, so a test of a held session need not wait
+ * 35 s. Any other value, fractional included, keeps one expiry and 5 s.
+ */
+export function sessionOpenClaimWaitMs(env: Record<string, string | undefined>): number {
+	const ms = Number(env.OMP_SESSION_CLAIM_WAIT_MS);
+	return Number.isSafeInteger(ms) && ms > 0 ? ms : SESSION_LEASE_EXPIRY_MS + 5000;
+}
+
+/**
  * How long opening an existing session waits for another process's lease on
  * it to go or expire before it moves off (or, under `OMP_SESSION_EXCLUSIVE=1`,
- * stops): one expiry and 5 s.
+ * stops): one expiry and 5 s, unless {@link sessionOpenClaimWaitMs} reads
+ * another value once, as this module loads.
  */
-export const SESSION_OPEN_CLAIM_WAIT_MS = SESSION_LEASE_EXPIRY_MS + 5000;
+export const SESSION_OPEN_CLAIM_WAIT_MS = sessionOpenClaimWaitMs(process.env);
 /**
  * How long, from when it begins, a claim of a session on a SQLite file keeps
  * trying to take the session's OS lock while another process holds it: a
