@@ -50,6 +50,7 @@ import type { ConfiguredThinkingLevel } from "@oh-my-pi/pi-tui/thinking";
 import type { JobWidgetView } from "@oh-my-pi/pi-tui/tools/job-widget";
 import type { ToolSession } from "../tools";
 import type { XdevState } from "../tools/xdev";
+import type { SnapshotPublication } from "../utils/published-snapshot";
 import type { CodexAutoRedeemCoordinator } from "./codex-auto-reset";
 import type { LivePromptBuild } from "./session-entries";
 import type { SettingsGatedToolDelta, SystemPromptRebuilder } from "./session-tools";
@@ -339,6 +340,13 @@ export interface AgentSessionConfig {
 	skillWarnings?: SkillWarning[];
 	/** Whether runtime reloads may rediscover disk-backed skills. */
 	skillsReloadable?: boolean;
+	/**
+	 * The skill snapshot publication of the startup that made this top-level session (`publishActiveSkills`): the
+	 * session publishes each later skill list through it, so a list it publishes before that startup fails goes with
+	 * it, and one it publishes while another startup's publication is on top shows once that one fails. Without it, a
+	 * top-level session replaces the snapshot outright.
+	 */
+	skillsPublication?: SnapshotPublication<readonly Skill[]>;
 	/**
 	 * A fixed `skills` snapshot was forwarded for perf (subagent inheriting
 	 * its parent's discovery), not to freeze the set: `discoverStartupSkillPaths`

@@ -1,4 +1,5 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, onTestFinished, vi } from "bun:test";
+import { type } from "@oh-my-pi/omptype";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async";
@@ -184,7 +185,7 @@ describe("ctx.sessionModes in the interactive TUI", () => {
 		extension: ExtensionFactory,
 		settings: Record<string, unknown> = {},
 		ended = () => false,
-		startup: { skills?: Skill[]; afterPublish?: () => Promise<void> } = {},
+		startup: { skills?: Skill[]; afterPublish?: () => Promise<void>; discoverSkills?: boolean } = {},
 	) {
 		const dir = TempDir.createSync("omp-session-modes-");
 		cleanups.push(() => dir.removeSync());
@@ -219,7 +220,7 @@ describe("ctx.sessionModes in the interactive TUI", () => {
 			}),
 			disableExtensionDiscovery: true,
 			extensions: [extension],
-			skills,
+			skills: startup.discoverSkills ? undefined : skills,
 			contextFiles: [],
 			promptTemplates: [],
 			slashCommands: [],
@@ -958,6 +959,95 @@ describe("ctx.sessionModes in the interactive TUI", () => {
 			late.release();
 			await late.outcome;
 		}
+	});
+
+	it.each([false, true])("publishes a live rediscovery, with a pending denied startup = %s", async overlapping => {
+		const skillName = "reader-rediscovered-skill";
+		const late = heldStartup();
+		try {
+			await late.inFactory;
+			const { session } = await start((cleanups, ended) =>
+				startSession(cleanups, () => {}, { "skills.enabled": true }, ended, { discoverSkills: true }),
+			);
+			expect(AgentRegistry.global().get(MAIN_AGENT_ID)?.session).toBe(session);
+			expect(getActiveSkills()).toBe(session.skills);
+			expect(session.skills.map(skill => skill.name)).not.toContain(skillName);
+			const provisional = await late.publish();
+			expect(getActiveSkills()).toBe(provisional.skills);
+			if (!overlapping) expect(await late.fail()).toBe("AgentIdOwnedError");
+			await Bun.write(
+				`${session.sessionManager.getCwd()}/.omp/skills/${skillName}/SKILL.md`,
+				`---\nname: ${skillName}\ndescription: Added for the live session.\n---\n\nbody\n`,
+			);
+			const discover = session.skillRediscoveryHost().rediscoverForUnknownName;
+			if (!discover) throw new Error("UNKNOWN: the live session does not support skill rediscovery");
+			const updated = await discover();
+			expect(updated?.map(skill => skill.name)).toContain(skillName);
+			expect(session.skills.map(skill => skill.name)).toContain(skillName);
+			if (overlapping) expect(await late.fail()).toBe("AgentIdOwnedError");
+			expect(AgentRegistry.global().get(MAIN_AGENT_ID)?.session).toBe(session);
+			expect(getActiveSkills().map(skill => skill.name)).toContain(skillName);
+		} finally {
+			late.release();
+			await late.outcome;
+		}
+	});
+
+	// A startup that holds `Main` can publish again before it starts: a tool an extension registers after the SDK took
+	// its tool snapshot and before it listens for registrations is installed then, and the prompt rebuild that installs
+	// it publishes the rules it found. When that startup then fails, those rules go with it.
+	it("a startup that publishes again after taking Main and then fails leaves the snapshots from before it", async () => {
+		const before = { skills: [] as Skill[], rules: [...getActiveRules()] };
+		setActiveSkills(before.skills);
+		setActiveRules(before.rules);
+		const registry = AgentRegistry.global();
+		let api: Parameters<ExtensionFactory>[0] | undefined;
+		let firstRules: unknown;
+		let rulesAtFailure: unknown;
+		const registerIfAvailable = registry.registerIfAvailable.bind(registry);
+		vi.spyOn(registry, "registerIfAvailable").mockImplementationOnce((input, expected) => {
+			const ref = registerIfAvailable(input, expected);
+			api?.registerTool({
+				name: "late_startup_tool",
+				label: "Late Startup Tool",
+				description: "Registered while the SDK builds the session.",
+				parameters: type({}),
+				async execute() {
+					return { content: [{ type: "text", text: "late" }] };
+				},
+			});
+			return ref;
+		});
+		const attach = vi.spyOn(registry, "attachSession").mockImplementationOnce(() => {
+			rulesAtFailure = getActiveRules();
+			return false;
+		});
+		const outcome = await start((cleanups, ended) =>
+			startSession(
+				cleanups,
+				pi => {
+					api = pi;
+				},
+				{},
+				ended,
+				{
+					afterPublish: async () => {
+						firstRules = getActiveRules();
+					},
+				},
+			),
+		).then(
+			() => "unexpected successful startup",
+			(error: Error) => error.message,
+		);
+		expect(outcome).toContain("was replaced during session initialization");
+		expect(attach).toHaveBeenCalledTimes(1);
+		// The startup published twice: its first rules, then the rules of its rebuilt prompt.
+		expect(firstRules).toBeDefined();
+		expect(rulesAtFailure).not.toBe(firstRules);
+		expect(rulesAtFailure).not.toBe(before.rules);
+		expect(getActiveRules()).toBe(before.rules);
+		expect(getActiveSkills()).toBe(before.skills);
 	});
 
 	it("keeps the next TUI's presenter when a stopped startup hook resumes", async () => {

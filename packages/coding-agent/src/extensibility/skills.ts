@@ -240,9 +240,10 @@ export function setActiveSkills(value: readonly Skill[]): void {
 
 /**
  * Publish a top-level startup's skill snapshot before it knows it starts: it commits the handle when it starts and
- * withdraws it when it fails, so a failed startup's skills never stay published ({@link PublishedSnapshot}).
+ * withdraws it when it fails, so a failed startup's skills never stay published, and its session publishes its later
+ * skill lists through the handle ({@link PublishedSnapshot}).
  */
-export function publishActiveSkills(value: readonly Skill[]): SnapshotPublication {
+export function publishActiveSkills(value: readonly Skill[]): SnapshotPublication<readonly Skill[]> {
 	return activeSkills.publish(value);
 }
 

@@ -1,13 +1,23 @@
-/** A value {@link PublishedSnapshot.publish} set for a startup that may still fail. */
-export interface SnapshotPublication {
+/** A value {@link PublishedSnapshot.publish} set for a startup that may still fail, and the session it starts. */
+export interface SnapshotPublication<T> {
 	/** The startup succeeded: its value stays as if {@link PublishedSnapshot.set} had set it. */
 	commit(): void;
-	/** The startup failed: its value goes, and the snapshot reads the newest value set since or before it. */
+	/**
+	 * The startup failed: its value goes, whatever {@link set} put there meanwhile, and the snapshot reads the newest
+	 * value set since or before it.
+	 */
 	withdraw(): void;
+	/**
+	 * The session publishes again (a reload, a rediscovery, a prompt rebuild): `value` replaces this publication's own
+	 * value where it is, so it stays provisional until the startup commits and a withdrawal takes it back. The
+	 * snapshot reads it when no newer value is set over it. Once a withdrawal or a newer final value removed this
+	 * publication, the session publishes nothing.
+	 */
+	set(value: T): void;
 }
 
 interface Layer<T> {
-	readonly value: T;
+	value: T;
 	provisional: boolean;
 }
 
@@ -16,8 +26,11 @@ interface Layer<T> {
  * whether they start. Each value set is a layer, newest last, and the snapshot reads the newest. A startup's layer
  * is provisional: the startup commits it when it starts, or withdraws it when it fails, and a withdrawn layer goes
  * from wherever it is. So startups that fail in any order leave the newest value no failed startup set, and never
- * one of theirs. Every other set (a live session publishing again after a reload, a test) is final, and so is a
- * committed layer; the layers under the newest final one go, since no withdrawal can bring them back.
+ * one of theirs. A session publishes its later values into its own layer ({@link SnapshotPublication.set}), so a
+ * value it publishes while another startup's layer is on top is what the snapshot reads once that startup fails,
+ * and one it publishes before its own startup failed goes with that startup. Every other set (a test, a session
+ * that published nothing) is final, and so is a committed layer; the layers under the newest final one go, since
+ * no withdrawal can bring them back.
  */
 export class PublishedSnapshot<T> {
 	#layers: Layer<T>[];
@@ -38,8 +51,8 @@ export class PublishedSnapshot<T> {
 		this.#onChange?.();
 	}
 
-	/** A provisional value, on top until a newer one is set; the handle commits or withdraws it. */
-	publish(value: T): SnapshotPublication {
+	/** A provisional value, on top until a newer one is set; the handle commits, withdraws or replaces it. */
+	publish(value: T): SnapshotPublication<T> {
 		const layer: Layer<T> = { value, provisional: true };
 		this.#layers.push(layer);
 		this.#onChange?.();
@@ -56,6 +69,12 @@ export class PublishedSnapshot<T> {
 				const wasTop = at === this.#layers.length - 1;
 				this.#layers.splice(at, 1);
 				if (wasTop) this.#onChange?.();
+			},
+			set: value => {
+				const at = this.#layers.indexOf(layer);
+				if (at < 0) return;
+				layer.value = value;
+				if (at === this.#layers.length - 1) this.#onChange?.();
 			},
 		};
 	}

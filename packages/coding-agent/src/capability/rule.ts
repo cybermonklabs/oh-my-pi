@@ -409,9 +409,10 @@ export function setActiveRules(value: readonly Rule[]): void {
 
 /**
  * Publish a top-level startup's rule snapshot before it knows it starts: it commits the handle when it starts and
- * withdraws it when it fails, so a failed startup's rules never stay published ({@link PublishedSnapshot}).
+ * withdraws it when it fails, so a failed startup's rules never stay published, and its session publishes its later
+ * rule sets through the handle ({@link PublishedSnapshot}).
  */
-export function publishActiveRules(value: readonly Rule[]): SnapshotPublication {
+export function publishActiveRules(value: readonly Rule[]): SnapshotPublication<readonly Rule[]> {
 	return activeRules.publish(value);
 }
 
