@@ -3361,3 +3361,64 @@ describe("a dispose hands on the notice a delivery keeps after its row's evictio
 		}, 30_000);
 	}
 });
+
+describe("a closing session refuses a message's notice it did not put in its transcript", () => {
+	// If this regresses, the sink of a session whose dispose has begun, still registered, returns as if it took the
+	// notice: the manager counts it delivered, and no transcript records it.
+	for (const mode of ["begun", "started with the release"] as const) {
+		it(`the parent's dispose ${mode} as the sender's name refuses on a worker: the root takes the notice`, async () => {
+			const { manager, worker, root, parent, id, admissions, release } = await senderChainWithRefusalHeld({});
+			if (mode === "begun") parent.beginDispose();
+			release.resolve();
+			const disposed = parent.dispose();
+			expect(await manager.drainDeliveries({ timeoutMs: 3_500 })).toBe(true);
+			await disposed;
+			await root.settleAsyncWork();
+			await root.waitForIdle();
+			const log = await worker.peerNoticeSinkLog();
+			expect({
+				takenOnWorker: log.deliveries.length,
+				pending: manager.isDeliveryPending(id),
+				admissions,
+				root: refusedNotices(root, id),
+			}).toEqual({ takenOnWorker: 0, pending: false, admissions: ["Root"], root: [true] });
+		}, 30_000);
+	}
+
+	it("the sender's own dispose has begun as its notice settles: the parent takes the notice", async () => {
+		const manager = new AsyncJobManager({});
+		cleanups.push(() => manager.dispose());
+		const parent = realSession("Parent", undefined, undefined, manager);
+		register("Parent", parent);
+		const planner = realSession("Planner", undefined, undefined, manager, undefined, "Parent");
+		register("Planner", planner, { parentId: "Parent" });
+		const fail = Promise.withResolvers<void>();
+		cleanups.push(() => fail.resolve());
+		const id = manager.register(
+			"message",
+			"failure",
+			async () => {
+				await fail.promise;
+				throw new Error("Scout refused delivery");
+			},
+			{
+				ownerId: "Planner",
+				ownerInstanceId: planner.instanceId,
+				messageFailureOwners: planner.lineage,
+				queued: true,
+			},
+		);
+		planner.beginDispose();
+		fail.resolve();
+		await manager.waitForAll();
+		expect(await manager.drainDeliveries({ timeoutMs: 3_500 })).toBe(true);
+		await planner.dispose();
+		await parent.settleAsyncWork();
+		await parent.waitForIdle();
+		expect({
+			pending: manager.isDeliveryPending(id),
+			parent: refusedNotices(parent, id),
+			sender: refusedNotices(planner, id),
+		}).toEqual({ pending: false, parent: [true], sender: [] });
+	}, 30_000);
+});
