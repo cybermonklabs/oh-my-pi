@@ -928,14 +928,30 @@ const droppedCaptures = new FinalizationRegistry<{ adapter: TreeAdapter; token: 
 });
 
 /**
- * C1.1: the refusal a capture ends with when the store no longer holds its reservation, so the source was
- * unprotected while the capture ran. A store that cannot say (it keeps a reservation while this process lives)
- * reports nothing and the capture goes on.
+ * C1.1: the handles `retainFrontier` has already run on. A capture holds its source for one retention: once the
+ * frontier was retained or refused, the reservation is released, so the handle protects nothing and is spent.
  */
-function captureLost(adapter: TreeAdapter, capture: CaptureReservation): NsRefusal | undefined {
-	const token = captureTokens.get(capture);
-	if (token === undefined || adapter.captureHeld?.(token) !== false) return undefined;
-	return changed(capture.sourceKey, "the capture reservation was lost before the frontier was retained");
+const spentCaptures = new WeakSet<CaptureReservation>();
+
+/**
+ * C1.1: the token of a capture's reservation while the store still holds it, or the refusal the capture ends with
+ * when it does not, so the source was unprotected while the capture ran. A handle whose token this process no
+ * longer has is lost in the same way: the reservation it names was released, and nothing holds the source. A store
+ * that cannot say whether a token it still has is live (it keeps a reservation while this process lives) reports
+ * nothing and the capture goes on.
+ *
+ * `retainFrontier` refuses a spent handle before this runs, and only it removes a token, so no caller of the
+ * module reaches the missing token here: it is the second layer, which keeps a retention from reaching the store
+ * without a token whatever comes before it. Exported for its row.
+ */
+export function heldCaptureToken(
+	adapter: TreeAdapter,
+	sourceKey: string,
+	token: string | undefined,
+): string | NsRefusal {
+	if (token === undefined) return changed(sourceKey, "the capture reservation is no longer held by this process");
+	if (adapter.captureHeld?.(token) !== false) return token;
+	return changed(sourceKey, "the capture reservation was lost before the frontier was retained");
 }
 
 /**
@@ -976,12 +992,19 @@ export async function reserveCapture(
  * returned. Bytes that are not the captured version are refused: a frontier is never acknowledged without them.
  * Neither is one whose reservation was not live, or whose source was gone, where the store wrote the retention: the
  * store proves both in the step that writes it, and the caller captures the source again (C1.1).
+ *
+ * A capture is used once (C1.1). This releases its reservation whether the frontier was retained or refused, so the
+ * handle then protects nothing; a second call on it is refused by name, and never reaches the store.
  */
 export async function retainFrontier(
 	capture: CaptureReservation,
 	bytes: AsyncIterable<Uint8Array>,
 ): Promise<RetainedRef | NsRefusal> {
 	const adapter = adapterFor(storeOfIssued(capture, "the capture reservation"));
+	if (spentCaptures.has(capture)) {
+		return changed(capture.sourceKey, "the capture was already retained or refused: capture the source again");
+	}
+	spentCaptures.add(capture);
 	try {
 		return await retainCaptured(adapter, capture, bytes);
 	} finally {
@@ -1004,18 +1027,18 @@ async function retainCaptured(
 	if (!sameProof(proofOfBytes(all), capture.version)) {
 		return changed(capture.sourceKey, "the retained bytes are not the captured version");
 	}
-	const unprotected = captureLost(adapter, capture);
-	if (unprotected) return unprotected;
-	// The store's own proof, in the step that writes the retention: the in-process signal above only speaks once a
-	// renewal has observed the loss, and nothing has renewed between an expiry and this write.
-	const token = captureTokens.get(capture);
+	// The store's own proof, in the step that writes the retention: the in-process signal checked here only speaks
+	// once a renewal has observed the loss, and nothing has renewed between an expiry and this write. The token is
+	// always carried, so the store never writes a retention without proving the reservation and the source (C1.1).
+	const token = heldCaptureToken(adapter, capture.sourceKey, captureTokens.get(capture));
+	if (isRefusal(token)) return token;
 	const ref = await adapter.putRetained({
 		originKey: capture.sourceKey,
 		incarnation: capture.incarnation,
 		recordBoundary: recordBoundaryOf(all),
 		bytes: all,
 		proof: capture.version,
-		...(token === undefined ? {} : { capture: { token } }),
+		capture: { token },
 	});
 	if (isUnknown(ref)) return { kind: "needs-recovery", path: capture.sourceKey, reason: ref.reason, evidence: [] };
 	if (isRefusal(ref)) return ref;
@@ -1028,8 +1051,8 @@ async function retainCaptured(
 			evidence: [],
 		};
 	}
-	const expired = captureLost(adapter, capture);
-	if (expired) return expired;
+	const expired = heldCaptureToken(adapter, capture.sourceKey, token);
+	if (isRefusal(expired)) return expired;
 	return ref;
 }
 

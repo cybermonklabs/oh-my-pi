@@ -48,7 +48,8 @@ import {
 } from "../../../src/session/journal-ns";
 import { __setJournalNsHooksForTests } from "../../../src/session/journal-ns/hooks";
 import { journalNsNative } from "../../../src/session/journal-ns/native";
-import { __setTreeStoreFaultForTests } from "../../../src/session/journal-ns/tree/store";
+import { heldCaptureToken } from "../../../src/session/journal-ns/tree/ops";
+import { __setTreeStoreFaultForTests, adapterOf } from "../../../src/session/journal-ns/tree/store";
 import { FileSessionStorage, MemorySessionStorage } from "../../../src/session/session-storage";
 import { serializeTitleSlot } from "../../../src/session/session-title-slot";
 import {
@@ -1033,6 +1034,88 @@ describe("journal-ns tree ledger on file: a capture reservation protects the sou
 		});
 		expect(isRefusal(replaced) ? replaced : "replaced").toBe("replaced");
 		expect(fs.readFileSync(key, "utf8")).toBe(text + record("b"));
+	});
+
+	/** A published journal, a capture of it reserved and held by the case, and the bytes it captured. */
+	async function capturedSource() {
+		const sessionId = randomUUID();
+		const key = fx.key("s1.jsonl");
+		const text = header(sessionId) + record("a");
+		const incarnation = publishJournal(key, sessionId, text).incarnation!;
+		const capture = ok(
+			await reserveCapture(fx.store, { key, incarnation, version: proofOfBytes(Buffer.from(text)) }),
+		);
+		kept.push(capture as object);
+		return { sessionId, key, text, incarnation, capture };
+	}
+
+	async function* bytesOf(text: string) {
+		yield Buffer.from(text);
+	}
+
+	it("a live capture retains exactly its recorded bytes (control)", async () => {
+		const { key, text, incarnation, capture } = await capturedSource();
+		const ref = await retainFrontier(capture, bytesOf(text));
+		expect(ref).toMatchObject({ originKey: key, incarnation, proof: proofOfBytes(Buffer.from(text)) });
+	});
+
+	it("a capture a refused retention spent is refused when it is replayed after the source is deleted", async () => {
+		const { sessionId, key, text, capture } = await capturedSource();
+		// The first call spends the capture: its reservation is released whether it retained or refused.
+		const first = await retainFrontier(capture, bytesOf("bytes that are not the captured version"));
+		expect(isRefusal(first) ? first.kind : "retained").toBe("changed");
+		expect(await deleteKind(key, sessionId)).toBe("retired");
+		const replay = await retainFrontier(capture, bytesOf(text));
+		expect({
+			source: fs.existsSync(key),
+			replay: isRefusal(replay) ? replay.kind : "retained",
+			reason: isRefusal(replay) && "reason" in replay ? replay.reason : "",
+		}).toEqual({
+			source: false,
+			replay: "changed",
+			reason: "the capture was already retained or refused: capture the source again",
+		});
+	});
+
+	it("a capture a retention spent is refused when it is replayed while its source is still there", async () => {
+		const { key, text, capture } = await capturedSource();
+		const ref = await retainFrontier(capture, bytesOf(text));
+		expect(isRefusal(ref) ? ref.kind : "retained").toBe("retained");
+		const replay = await retainFrontier(capture, bytesOf(text));
+		expect({ source: fs.existsSync(key), replay: isRefusal(replay) ? replay.kind : "retained" }).toEqual({
+			source: true,
+			replay: "changed",
+		});
+	});
+
+	// The second layer, called directly: no caller of the module reaches it with a missing token, because
+	// `retainFrontier` refuses a spent handle first and only it removes a token.
+	it("the token layer refuses a capture this process holds no token for, and passes a live token (control)", async () => {
+		const sessionId = randomUUID();
+		const text = header(sessionId) + record("a");
+		const published = fx.key("s1.jsonl");
+		const incarnation = publishJournal(published, sessionId, text).incarnation!;
+		const adapter = adapterOf(fx.store);
+		if (isRefusal(adapter)) throw new Error(`UNKNOWN: no adapter: ${JSON.stringify(adapter)}`);
+		const key = adapter.canonicalKey(published);
+		if (isRefusal(key)) throw new Error(`UNKNOWN: no canonical key: ${JSON.stringify(key)}`);
+		const token = await adapter.reserveCapture({ key, incarnation, version: proofOfBytes(Buffer.from(text)) });
+		if (typeof token !== "string") throw new Error(`UNKNOWN: no reservation: ${JSON.stringify(token)}`);
+		try {
+			expect({
+				live: heldCaptureToken(adapter, key, token),
+				missing: heldCaptureToken(adapter, key, undefined),
+			}).toEqual({
+				live: token,
+				missing: {
+					kind: "changed",
+					path: key,
+					reason: "the capture reservation is no longer held by this process",
+				},
+			});
+		} finally {
+			await adapter.releaseCapture(token);
+		}
 	});
 
 	/** The capture reservation files of the directory holding `key`, each parsed. */

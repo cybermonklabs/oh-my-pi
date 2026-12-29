@@ -4,8 +4,8 @@
  * bytes (an unlink, the session delete, a rename from or onto it, a rewrite, a title edit) refuses while the
  * reservation is live, from any client, in the same step as its change. A reservation whose store stopped renewing it
  * holds nothing once it expired, a renewal never revives an expired one, a capture whose renewal was lost is
- * refused instead of retained, a key holding a NUL is refused, and a reservation the source check refuses is
- * released.
+ * refused instead of retained, a capture already used once is refused when it is replayed after its source was
+ * deleted, a key holding a NUL is refused, and a reservation the source check refuses is released.
  */
 import { afterEach, describe, expect, it } from "bun:test";
 import { randomUUID } from "node:crypto";
@@ -253,6 +253,62 @@ for (const { name, enabled, keyed, reaches, open } of STORES) {
 				expect(refused).toMatchObject({ kind: "changed" });
 				await refreshed(other);
 				expect(await outcome(() => other.storage.unlink(key))).toBe("done");
+			} finally {
+				await stores.dispose();
+			}
+		});
+
+		// C1.1: a capture is used once. After its first retention, retained or refused, the reservation is released,
+		// so the source's delete proceeds and a replay of the handle is refused by name, never retained.
+		for (const first of ["refused", "retained"] as const) {
+			it(`a capture a ${first} retention spent is refused when it is replayed after its source is deleted`, async () => {
+				const stores = await open();
+				try {
+					const { reserver, other } = stores;
+					const key = reserver.key("r.jsonl");
+					const text = header("r");
+					const reservation = await reserved(reserver, key, text);
+					const spent = await retainFrontier(reservation, once(first === "refused" ? header("other") : text));
+					expect("objectId" in spent ? "retained" : spent.kind).toBe(first === "refused" ? "changed" : "retained");
+					await refreshed(other);
+					expect(await outcome(() => other.storage.unlink(key))).toBe("done");
+					expect(await other.read(key)).toBeUndefined();
+					const replay = await retainFrontier(reservation, once(text));
+					const read =
+						"objectId" in replay
+							? "retained"
+							: { kind: replay.kind, reason: "reason" in replay ? replay.reason : "" };
+					expect(read).toEqual({
+						kind: "changed",
+						reason: "the capture was already retained or refused: capture the source again",
+					});
+				} finally {
+					await stores.dispose();
+				}
+			});
+		}
+
+		it("a capture taken again after a spent one retains while its source is there (control)", async () => {
+			const stores = await open();
+			try {
+				const { reserver } = stores;
+				const key = reserver.key("r.jsonl");
+				const text = header("r");
+				const incarnation = await reserver.put(key, text);
+				// Two captures of one live source, each used once: both retain.
+				const answers: string[] = [];
+				for (const _ of [1, 2]) {
+					const capture = await reserveCapture(reserver.store, {
+						key,
+						incarnation,
+						version: proofOfBytes(Buffer.from(text)),
+					});
+					if (!("__brand" in capture)) throw new Error(`not reserved: ${JSON.stringify(capture)}`);
+					kept.push(capture);
+					const ref = await retainFrontier(capture, once(text));
+					answers.push("objectId" in ref ? "retained" : JSON.stringify(ref));
+				}
+				expect(answers).toEqual(["retained", "retained"]);
 			} finally {
 				await stores.dispose();
 			}
