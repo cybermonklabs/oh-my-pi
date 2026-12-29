@@ -43,6 +43,9 @@
  *   included, holds the session's lease then.
  * - `{ op: "write", path, content }`: write `content` as the whole file at `path` through this process's store and
  *   drain it, so the answer comes once the store committed the write.
+ * - `{ op: "stopBeats" }` (with `gateBeats`): from now on every heartbeat update the store sends fails before it reaches
+ *   the server, as a beat that fails does, while the process lives on; answers once the beats already sent answered.
+ * - `{ op: "startBeats" }` (with `gateBeats`): let heartbeat updates through again.
  *
  * It closes its sessions and exits when stdin ends.
  */
@@ -60,8 +63,13 @@ import {
 	type SessionStorage,
 	setDefaultSessionStorage,
 } from "../../src/session/session-storage";
-import { SqlSessionStorage } from "../../src/session/sql-session-storage";
+import {
+	SqlSessionStorage,
+	type SqlSessionStorageClient,
+	type SqlSessionStorageTransaction,
+} from "../../src/session/sql-session-storage";
 import { SQL } from "bun";
+import { reserveWrapped } from "./sql-session-lease-fixture";
 
 interface Config {
 	dsn: string;
@@ -72,13 +80,43 @@ interface Config {
 	storage?: "file";
 	/** See `LeaseProcessConfig.holderLookupMs`. */
 	holderLookupMs?: number;
+	/** See `LeaseProcessConfig.gateBeats`. */
+	gateBeats?: boolean;
 }
 
 const config = JSON.parse(process.argv[2] ?? "{}") as Config;
 const client = config.storage === "file" ? undefined : new SQL(config.dsn);
+/** With `gateBeats`: whether the store's heartbeat updates fail (`stopBeats`), and the ones sent and not answered. */
+const beats = { stopped: false, sent: new Set<Promise<unknown>>() };
+/** `client`, its heartbeat updates failing while {@link beats} says stopped; every other statement passes as is. */
+function beatGated(raw: SqlSessionStorageClient): SqlSessionStorageClient {
+	const gate = (executor: SqlSessionStorageTransaction): SqlSessionStorageTransaction => ({
+		unsafe(query, values) {
+			const beat = query.includes("UPDATE ") && query.includes(" SET heartbeat_at = ");
+			if (beat && beats.stopped) return Promise.reject(new Error("heartbeat stopped by the test"));
+			const answer = executor.unsafe(query, values);
+			if (beat) {
+				beats.sent.add(answer);
+				answer.then(
+					() => beats.sent.delete(answer),
+					() => beats.sent.delete(answer),
+				);
+			}
+			return answer;
+		},
+	});
+	const { reserve } = reserveWrapped(raw, gate);
+	return {
+		options: raw.options,
+		unsafe: gate(raw).unsafe,
+		transaction: callback => raw.transaction(transaction => callback(gate(transaction))),
+		end: () => raw.end?.() ?? Promise.resolve(),
+		...(reserve ? { reserve } : {}),
+	};
+}
 const storage: SessionStorage & { refresh?: () => Promise<void> } = client
 	? await SqlSessionStorage.create({
-			client,
+			client: config.gateBeats ? beatGated(client) : client,
 			table: config.table,
 			leaseTable: config.leaseTable,
 			claims: true,
@@ -390,6 +428,15 @@ async function handle(command: Record<string, unknown>): Promise<Record<string, 
 			await waitingClaim.settled;
 			return { held: isSessionLeaseHeld(waitingClaim.sessionId) };
 		}
+		case "stopBeats":
+			if (!config.gateBeats) throw new Error("stopBeats needs gateBeats");
+			beats.stopped = true;
+			await Promise.allSettled(beats.sent);
+			return {};
+		case "startBeats":
+			if (!config.gateBeats) throw new Error("startBeats needs gateBeats");
+			beats.stopped = false;
+			return {};
 		default:
 			throw new Error(`unknown command ${JSON.stringify(command.op)}`);
 	}

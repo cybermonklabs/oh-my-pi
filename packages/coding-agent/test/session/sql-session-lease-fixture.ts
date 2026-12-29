@@ -78,6 +78,12 @@ export const ROW_LEASE_BACKENDS = LEASE_BACKENDS.filter(backend => backend.adapt
  */
 export const STILL = { expiryMs: 600_000, heartbeatMs: 300_000 };
 
+/**
+ * A pid no Linux process has: pids stay below `pid_max`, which never exceeds `PID_MAX_LIMIT`, 2^22 on 64-bit
+ * kernels. {@link LeaseDb.ageLease} writes it into a lease row so no opener can prove that holder alive.
+ */
+export const GONE_PID = 2 ** 22;
+
 /** Milliseconds since the epoch on the database clock, as the store writes lease times. */
 export const DB_NOW: Record<SqlSessionStorageAdapter, string> = {
 	postgres: "(extract(epoch from clock_timestamp()) * 1000)::bigint",
@@ -152,7 +158,12 @@ export interface LeaseDb extends AsyncDisposable {
 	paths(): Promise<string[]>;
 	/** The lease rows of `sessionId`. */
 	leases(sessionId: string): Promise<LeaseRow[]>;
-	/** Move `sessionId`'s heartbeat back by `ms` on the database clock. */
+	/**
+	 * Make `sessionId`'s holder look dead: move its heartbeat back by `ms` on the database clock, and point the
+	 * row at {@link GONE_PID}, a pid no process has. A claim takes over an expired lease only when it cannot
+	 * prove the holder alive (this host, a running pid, its start mark), and every holder of these cases is a
+	 * live process on this host; a dead holder's pid is gone too.
+	 */
 	ageLease(sessionId: string, ms: number): Promise<void>;
 	/**
 	 * Lock `sessionId`'s lease row `FOR UPDATE` in a transaction of another
@@ -239,7 +250,11 @@ export async function openLeaseDb(adapter: SqlSessionStorageAdapter, url: string
 			}));
 		},
 		async ageLease(sessionId, ms) {
-			await sql(`UPDATE ${leaseTable} SET heartbeat_at = heartbeat_at - @1 WHERE session_id = @2`, [ms, sessionId]);
+			await sql(`UPDATE ${leaseTable} SET heartbeat_at = heartbeat_at - @1, pid = @2 WHERE session_id = @3`, [
+				ms,
+				GONE_PID,
+				sessionId,
+			]);
 		},
 		async lockLeaseRow(sessionId) {
 			const locker = leaseClient(dsn);
@@ -832,6 +847,11 @@ export interface LeaseProcessConfig {
 	 * gets one that answers nothing.
 	 */
 	holderLookupMs?: number;
+	/**
+	 * The store's client takes the `stopBeats` and `startBeats` commands: while stopped, each heartbeat update fails
+	 * before it reaches the server, as a beat of a stalled or cut-off process fails, and the process lives on.
+	 */
+	gateBeats?: boolean;
 }
 
 /** What a {@link LeaseProcess} answers each command with. */

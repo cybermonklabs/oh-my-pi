@@ -42,6 +42,7 @@ import {
 	appendAsOlderBuild,
 	type GatedClient,
 	gatedClient,
+	GONE_PID,
 	LEASE_BACKENDS,
 	type LeaseDb,
 	LeaseProcess,
@@ -1001,6 +1002,9 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 
 				proxy.freeze();
 				await Bun.sleep(SHORT.expiryMs + 1500);
+				// The stalled holder stands for another process, as the field case does: this process holds the lease
+				// here, and a claim never takes over a lease its own process still holds (INFRA-3570).
+				await db.sql(`UPDATE ${db.leaseTable} SET pid = @1 WHERE session_id = @2`, [GONE_PID, ID]);
 				const next = await db.open({ lease: SHORT });
 				const releaseNext = await next.acquireSessionClaim?.(ID, file);
 				expect(releaseNext).toBeFunction();
@@ -1050,6 +1054,8 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 				// A pauses past the expiry; B resumes X, writes two turns and exits, releasing the row.
 				proxy.freeze();
 				await Bun.sleep(SHORT.expiryMs + 500);
+				// As above: the stalled holder stands for another process, not this one.
+				await db.sql(`UPDATE ${db.leaseTable} SET pid = @1 WHERE session_id = @2`, [GONE_PID, ID]);
 				manager.appendMessage(userTurn("A's entry from the pause"));
 				const b = await resume(await db.open({ lease: SHORT }), file);
 				expect(b.manager.getSessionId()).toBe(ID);

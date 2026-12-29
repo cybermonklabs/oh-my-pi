@@ -18,6 +18,7 @@ import {
 	cliDatabase,
 	type GatedClient,
 	gatedClient,
+	GONE_PID,
 	type LeaseDb,
 	openLeaseDb,
 	POSTGRES_TRANSACTION_POOLER,
@@ -506,6 +507,10 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS.filter(backend => backend.adap
 			expect(await holder.acquireSessionClaim?.(ID, file)).toBeFunction();
 			await holder.writeText(file, transcript(ID, "seed for the dead blocked writer"));
 			const [before] = await db.leases(ID);
+			// The store whose client dies below stands for a process that is gone: this process still holds the claim
+			// here, and a claim never takes over a lease its own process holds (INFRA-3570). Written before the
+			// append, whose transaction holds the lease row until the server ends it.
+			await db.sql(`UPDATE ${db.leaseTable} SET pid = @1 WHERE session_id = @2`, [GONE_PID, ID]);
 			await withContentLock(db, file, async (pid, unlock) => {
 				const written = append(holder, file, "lost behind the content lock").catch((err: unknown) => err);
 				try {
