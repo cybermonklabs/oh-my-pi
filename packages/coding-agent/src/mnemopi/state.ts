@@ -1219,9 +1219,10 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 	 * other synchronous work block the JS thread, so the race settles only
 	 * after they finish, and consolidation can still win after the deadline.
 	 * When the timer wins, or the time is already spent before the race,
-	 * dispose returns and leaves consolidation running in the background; it
-	 * closes the SQLite handles when it settles, so writes never race a closed
-	 * handle. Process exit can interrupt work that is still pending.
+	 * dispose returns and leaves consolidation running in the background.
+	 * Dispose defers closing the SQLite handles until the consolidation promise
+	 * settles, so consolidation's writes do not race a closed handle. Process
+	 * exit can interrupt work that is still pending.
 	 */
 	async dispose(options: { consolidate?: boolean; timeoutMs?: number; retain?: boolean } = {}): Promise<void> {
 		this.#recallGeneration++;
