@@ -725,4 +725,47 @@ describe("handing the terminal to another program", () => {
 			await close();
 		}
 	});
+
+	it("starts one program for two shortcuts that the app held and replays", async () => {
+		const started: string[] = [];
+		const refused: string[] = [];
+		let ended = Promise.withResolvers<void>();
+		const handoff: { host?: Host } = {};
+		const { host, close } = await longTranscript({
+			onKey: key => {
+				void handoff
+					.host!.suspend(async () => {
+						started.push(key.id);
+						await ended.promise;
+					})
+					.catch((error: Error) => refused.push(`${key.id}: ${error.message}`));
+				return true;
+			},
+		});
+		handoff.host = host;
+		// Held keys do not come from the driver: the app gives them to the host itself.
+		const replay = (id: string): void =>
+			host.dispatch({ type: "key", key: { id, kind: "press", raw: id, text: id } });
+		try {
+			replay("a");
+			replay("b");
+			await pass(500);
+			replay("c");
+			await pass(500);
+			expect(started).toEqual(["a"]);
+			const busy = "the terminal is already handed to another program";
+			expect(refused).toEqual([`b: ${busy}`, `c: ${busy}`]);
+			ended.resolve();
+			await pass(500);
+			// Control: the next shortcut after the program's end starts one again.
+			ended = Promise.withResolvers<void>();
+			replay("d");
+			await pass(500);
+			expect(started).toEqual(["a", "d"]);
+			ended.resolve();
+			await pass(500);
+		} finally {
+			await close();
+		}
+	});
 });

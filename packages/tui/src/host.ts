@@ -574,6 +574,7 @@ export async function startHost(options: HostOptions): Promise<Host> {
 	};
 
 	let renderer: Renderer;
+	let handedOver = false;
 	const host: Host = {
 		get native() {
 			revision();
@@ -592,7 +593,17 @@ export async function startHost(options: HostOptions): Promise<Host> {
 		dispatch: event => renderer.dispatch(event),
 		feature: name => renderer.feature(name),
 		checkoutShown: () => renderer.checkoutShown(),
-		suspend: run => renderer.suspend(run),
+		async suspend(run) {
+			// Keys that the app held and replays reach it past the input guard of a running handoff: a second
+			// program would share the terminal with the first.
+			if (handedOver) throw new Error("the terminal is already handed to another program");
+			handedOver = true;
+			try {
+				return await renderer.suspend(run);
+			} finally {
+				handedOver = false;
+			}
+		},
 		requestFrame: () => renderer.requestFrame(),
 		renderAccepted: () => renderer.renderAccepted(),
 		onFrame(listener) {
