@@ -23,8 +23,8 @@ import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
  * job in flight is a scheduling pause, not a terminal stop, so both:
  *
  * - the todo reminder (`todo_reminder` event + injected `<system-reminder>`
- *   continuation in `#checkTodoCompletion`), and
- * - the `session_stop` extension hook pass (`#emitSessionStopEvent`)
+ *   continuation in `TodoTracker.checkCompletion`), and
+ * - the `session_stop` extension hook pass (`AgentSession.emitSessionStopEvent`)
  *
  * must stay silent and defer to the settle reached once the session is fully
  * idle.

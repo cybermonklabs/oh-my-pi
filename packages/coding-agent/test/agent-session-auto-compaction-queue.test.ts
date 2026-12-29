@@ -621,7 +621,7 @@ describe("AgentSession auto-compaction queue resume", () => {
 	});
 
 	it("does not schedule a spurious resume when a busy custom prompt reflects a real turn", async () => {
-		// The busy branch of #dispatchCustomPrompt must record whether the agent
+		// The busy branch of AgentSession.dispatchCustomPrompt must record whether the agent
 		// genuinely owns a turn at refusal time (sessionClaimed), not leave the
 		// default false: a false release lets the deferred compaction resume fire
 		// even though a real turn already supersedes it (a duplicate dispatch).

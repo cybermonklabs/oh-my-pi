@@ -15,7 +15,8 @@ type Mode =
 	| "coding-agent-ui"
 	| "coding-agent-runtime"
 	| "coding-agent-native"
-	| "coding-agent-heavy";
+	| "coding-agent-heavy"
+	| "coding-agent-memory";
 
 type CodingAgentBucket = "singleton" | "ui" | "runtime" | "native";
 
@@ -26,6 +27,8 @@ interface TestCommand {
 	command: string[];
 	/** `bun test --parallel` width this chunk wants when it has the machine to itself. */
 	parallel?: number;
+	/** The chunk watchdog's bound for this command; default {@link chunkTimeoutMs}. */
+	timeoutMs?: number;
 }
 
 type CodingAgentTestPartition = Record<CodingAgentBucket, string[]>;
@@ -60,6 +63,7 @@ const validModes: Record<Mode, true> = {
 	"coding-agent-runtime": true,
 	"coding-agent-native": true,
 	"coding-agent-heavy": true,
+	"coding-agent-memory": true,
 };
 
 // `chunkSize` splits a bucket's file list into that-many-file groups, each run as a
@@ -130,6 +134,15 @@ const codingAgentNativePathPatterns = [
 	/^test\/ssh\//,
 	/^test\/tools\.test\.ts$/,
 ];
+
+// Files too slow for a bucket chunk's watchdog, each run alone by `coding-agent-memory` in a CI job of its own with
+// its own bound, and never in a bucket. test/task/base-memory.test.ts runs six batches of 20 subagents and reads the
+// process's memory after each: every reading waits for the real 30 s job-row eviction timer and a native heap trim, so
+// the file took 375 to 485 s on correct code (harness runs of 2026-12-29), and a 600 s chunk shared with nine other
+// files leaves it too little margin.
+const codingAgentOwnJobTests: Record<string, { timeoutMs: number }> = {
+	"test/task/base-memory.test.ts": { timeoutMs: 1_500_000 },
+};
 
 const codingAgentSingletonPathPatterns = [
 	/^test\/(settings|config|fast-mode-scope|autocomplete-max-visible)[^/]*\.test\.ts$/,
@@ -301,6 +314,7 @@ async function getCodingAgentTestPartition(): Promise<CodingAgentTestPartition> 
 		};
 
 		for (const testFile of testFiles) {
+			if (testFile in codingAgentOwnJobTests) continue;
 			const content = await Bun.file(path.join(codingAgentDir, testFile)).text();
 			partition[classifyCodingAgentTest(testFile, content)].push(testFile);
 		}
@@ -353,7 +367,16 @@ async function commandsForMode(mode: Mode): Promise<TestCommand[]> {
 				...(await codingAgentTestCommands("ui")),
 				...(await codingAgentTestCommands("runtime")),
 				...(await codingAgentTestCommands("native")),
+				...(await commandsForMode("coding-agent-memory")),
 			];
+		case "coding-agent-memory":
+			return Object.entries(codingAgentOwnJobTests).map(([testFile, { timeoutMs }]) => ({
+				label: `packages/coding-agent (own job: ${testFile}; watchdog ${Math.round(timeoutMs / 1000)}s)`,
+				cwd: "packages/coding-agent",
+				command: ["bun", "test", ...onlyFailuresArgs, testFile],
+				parallel: 1,
+				timeoutMs,
+			}));
 		case "all":
 			return [
 				...(await commandsForMode("workspace")),
@@ -437,7 +460,7 @@ async function runTestCommand(testCommand: TestCommand): Promise<void> {
 			} finally {
 				proc.kill("SIGKILL");
 			}
-		}, chunkTimeoutMs());
+		}, chunkTimeoutMs(testCommand));
 		const exitCode = await proc.exited;
 		clearTimeout(killTimer);
 		if (exitCode === 0) {
@@ -449,7 +472,9 @@ async function runTestCommand(testCommand: TestCommand): Promise<void> {
 			);
 			continue;
 		}
-		throw new Error(`${testCommand.label} ${describeChunkFailure(exitCode, timedOut)}: ${renderedCommand}`);
+		throw new Error(
+			`${testCommand.label} ${describeChunkFailure(exitCode, timedOut, testCommand)}: ${renderedCommand}`,
+		);
 	}
 }
 
@@ -500,8 +525,9 @@ function buildChildEnv(): Record<string, string | undefined> {
 // parallel path awaits the child's stdout/stderr pipes, which stay open as
 // long as the wedged process — or any grandchild that inherited them — lives.
 // After this many seconds the child is SIGKILLed and reported as a failure.
-// Override with OMP_TEST_CHUNK_TIMEOUT (seconds).
-function chunkTimeoutMs(): number {
+// Override with OMP_TEST_CHUNK_TIMEOUT (seconds); a command's own `timeoutMs` wins.
+function chunkTimeoutMs(testCommand?: TestCommand): number {
+	if (testCommand?.timeoutMs !== undefined) return testCommand.timeoutMs;
 	const raw = Number(Bun.env.OMP_TEST_CHUNK_TIMEOUT?.trim());
 	if (Number.isFinite(raw) && raw >= 1) return raw * 1000;
 	return 600_000;
@@ -598,9 +624,9 @@ const MAX_CHUNK_ATTEMPTS = 3;
 // killer reaping a chunk that outgrew the runner -- and the bare exit code
 // cannot tell them apart. Which one it was is the difference between "raise
 // OMP_TEST_CHUNK_TIMEOUT" and "lower this bucket's chunkSize", so say it.
-function describeChunkFailure(exitCode: number, timedOut: boolean): string {
+function describeChunkFailure(exitCode: number, timedOut: boolean, testCommand: TestCommand): string {
 	if (timedOut) {
-		return `exceeded the ${Math.round(chunkTimeoutMs() / 1000)}s chunk watchdog and was killed (exit ${exitCode}; OMP_TEST_CHUNK_TIMEOUT to change)`;
+		return `exceeded the ${Math.round(chunkTimeoutMs(testCommand) / 1000)}s chunk watchdog and was killed (exit ${exitCode}; OMP_TEST_CHUNK_TIMEOUT to change)`;
 	}
 	if (exitCode === 137) {
 		return "was SIGKILLed (exit 137) without reaching the chunk watchdog, which on a CI runner means the OOM killer; lower this bucket's chunkSize";
@@ -917,7 +943,7 @@ async function runTestCommandsInParallel(commands: TestCommand[], concurrency: n
 			} finally {
 				proc.kill("SIGKILL");
 			}
-		}, chunkTimeoutMs());
+		}, chunkTimeoutMs(testCommand));
 		const exitCode = await proc.exited;
 		clearTimeout(killTimer);
 		if (!(await settleWithin(drains, 5000))) {
@@ -928,7 +954,7 @@ async function runTestCommandsInParallel(commands: TestCommand[], concurrency: n
 		return {
 			exitCode,
 			timedOut,
-			output: `${stdout.text}${stderr.text}${timedOut ? `\n${stuckTree}[watchdog] chunk exceeded ${Math.round(chunkTimeoutMs() / 1000)}s; killed with SIGKILL (OMP_TEST_CHUNK_TIMEOUT to change)\n` : ""}`,
+			output: `${stdout.text}${stderr.text}${timedOut ? `\n${stuckTree}[watchdog] chunk exceeded ${Math.round(chunkTimeoutMs(testCommand) / 1000)}s; killed with SIGKILL (OMP_TEST_CHUNK_TIMEOUT to change)\n` : ""}`,
 		};
 	}
 

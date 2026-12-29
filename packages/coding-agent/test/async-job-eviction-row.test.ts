@@ -7,7 +7,10 @@
  *
  * Each case keeps every callback given to an array search while the eviction runs, standing in for such a pointer,
  * and reads a heap snapshot for a path from those callbacks to the row. The snapshot holds the callbacks strongly, so
- * the answer does not depend on when the collector runs.
+ * the answer does not depend on when the collector runs. The test holds the row itself under a global the readings do
+ * not follow, so the snapshot holds the row either way, and a path from the snapshot's root to the row is a holder
+ * the eviction left by any other way (a timer, a pending reaction). A reading that cannot see the row, the kept
+ * callbacks or past an edge fails as UNKNOWN; it never reads as no path.
  *
  * A row that is still held must also reach no run but its own. The jobs of one batch `task` call shared a closure
  * over the call's scope, which lists every spawn's run, so any one held row kept every run of its finished batch and
@@ -32,8 +35,11 @@ import type { ToolSession } from "../src/tools";
 const OWNER = "Main";
 const ARRAY_SEARCHES = ["find", "findIndex", "findLast", "findLastIndex", "some", "every", "filter", "forEach", "map"];
 const KEPT_GLOBAL = "__evictionKeptCallbacks";
+/** Node classes whose edges do not hold: no reading crosses them. */
+const WEAK = ["WeakMap", "WeakSet", "WeakRef", "FinalizationRegistry"];
 /** Node classes a path from the kept callbacks does not cross: they reach everything, a row they hold is not the callbacks' doing. */
 const NOT_CROSSED = new Set([
+	...WEAK,
 	"GlobalObject",
 	"JSGlobalProxy",
 	"JSGlobalLexicalEnvironment",
@@ -41,11 +47,10 @@ const NOT_CROSSED = new Set([
 	"JSModuleRecord",
 	"ModuleRecord",
 	"Structure",
-	"WeakMap",
-	"WeakSet",
-	"WeakRef",
 	"AsyncJobManager",
 ]);
+/** Node classes a path from the snapshot's root does not cross. */
+const NOT_CROSSED_FROM_ROOT = new Set(WEAK);
 
 /** Marks the row under test: the snapshot finds the row as the object holding this marker. */
 class EvictedRowMarker {
@@ -63,9 +68,14 @@ interface HeapTarget {
 	className: string;
 }
 
-const EVICTED_ROW: HeapTarget = { edge: "__rowMarker", className: "EvictedRowMarker" };
 const OTHER_RUN_TAP: HeapTarget = { edge: "__otherRunMarker", className: "OtherRunMarker" };
+/** The test's own hold on the target: no reading follows this global's edge to the target. */
 const HELD_GLOBAL = "__evictionHeldTarget";
+
+/** The row registered under `label`. The marker's property names the label: an earlier case's row is not this one. */
+function rowTarget(label: string): HeapTarget {
+	return { edge: `__rowMarker_${label}`, className: "EvictedRowMarker" };
+}
 
 const managers: AsyncJobManager[] = [];
 
@@ -110,30 +120,41 @@ async function keepingSearchCallbacks(kept: unknown[], run: () => Promise<void>)
 	}
 }
 
-/** A settled row with no delivery sink, marked for the snapshot: its result is dead-lettered and the row goes at the retention timer. */
+/**
+ * A settled row with no delivery sink, marked as {@link rowTarget} of `label` and held under {@link HELD_GLOBAL}, so
+ * the snapshot holds it either way: its result is dead-lettered and the row goes at the retention timer.
+ */
 async function markedSettledRow(manager: AsyncJobManager, label: string): Promise<string> {
 	const id = manager.register("bash", label, async () => "done", { ownerId: OWNER });
 	await waitForCondition(() => manager.getJob(id)?.status === "completed");
 	const row = manager.getJob(id);
 	if (!row) throw new Error(`no row ${id}`);
-	Reflect.set(row, "__rowMarker", new EvictedRowMarker());
+	Reflect.set(row, rowTarget(label).edge, new EvictedRowMarker());
+	Reflect.set(globalThis, HELD_GLOBAL, row);
 	return id;
 }
 
 interface HeapReading {
-	/** Whether the snapshot holds the target at all. */
-	targetPresent: boolean;
-	/** The path from the kept values to the target, if one exists. */
+	/** The path from the kept values to the target; `undefined` when the snapshot, read whole, has none. */
 	fromKept: string | undefined;
-	/** The shortest path from the snapshot's root to the target, if one exists. */
+	/** The classes of the nodes where the search from the kept values stopped ({@link NOT_CROSSED}). */
+	keptStops: string[];
+	/** The shortest path from the snapshot's root to the target, not by {@link HELD_GLOBAL}; `undefined` when none. */
 	fromRoot: string | undefined;
+}
+
+/** Fails the reading as UNKNOWN: the snapshot could not show what `what` names. */
+function unknown(what: string): never {
+	throw new Error(`UNKNOWN: ${what}`);
 }
 
 /**
  * Reads a heap snapshot for paths to the target: from `kept` (held as a global for the snapshot) and from the root.
- * `held`, when given, is held through another global for the snapshot, so the target is in it either way.
+ * `held`, when given, is held under {@link HELD_GLOBAL} for the snapshot, so the target is in it either way. Fails as
+ * UNKNOWN when exactly one node does not hold the target's marker, when the kept values are not in the snapshot, or
+ * when a search found no path but reached a node with an edge to a node the snapshot lacks.
  */
-function readHeap(kept: unknown[], target: HeapTarget = EVICTED_ROW, held?: object): HeapReading {
+function readHeap(kept: unknown[], target: HeapTarget, held?: object): HeapReading {
 	Reflect.set(globalThis, KEPT_GLOBAL, kept);
 	if (held) Reflect.set(globalThis, HELD_GLOBAL, held);
 	const snap = Bun.generateHeapSnapshot() as unknown as {
@@ -152,68 +173,93 @@ function readHeap(kept: unknown[], target: HeapTarget = EVICTED_ROW, held?: obje
 	for (let i = 0; i < count; i++) index.set(snap.nodes[i * stride]!, i);
 	const className = (i: number): string => snap.nodeClassNames[snap.nodes[i * stride + 2]!] ?? "?";
 	const out: Array<Array<[number, string]>> = Array.from({ length: count }, () => []);
+	/** Per node, its edges to nodes the snapshot lacks: a search through the node cannot see past them. */
+	const dropped = new Map<number, number>();
 	for (let e = 0; e + 3 < snap.edges.length; e += 4) {
 		const from = index.get(snap.edges[e]!);
 		const to = index.get(snap.edges[e + 1]!);
-		if (from === undefined || to === undefined) continue;
+		if (from === undefined) continue;
+		if (to === undefined) {
+			dropped.set(from, (dropped.get(from) ?? 0) + 1);
+			continue;
+		}
 		const type = snap.edgeTypes[snap.edges[e + 2]!];
 		const data = snap.edges[e + 3]!;
 		const name =
 			type === "Index" ? `[${data}]` : type === "Property" || type === "Variable" ? snap.edgeNames[data]! : "(i)";
 		out[from]!.push([to, name]);
 	}
-	let row = -1;
-	let keptNode = -1;
+	const holders = new Set<number>();
+	const keptNodes = new Set<number>();
 	for (let i = 0; i < count; i++) {
 		for (const [to, name] of out[i]!) {
-			if (name === target.edge && className(to) === target.className) row = i;
-			if (name === KEPT_GLOBAL) keptNode = to;
+			if (name === target.edge && className(to) === target.className) holders.add(i);
+			if (name === KEPT_GLOBAL) keptNodes.add(to);
 		}
 	}
-	const path = (start: number, crossAll: boolean): string | undefined => {
-		if (start < 0 || row < 0) return undefined;
+	const where = `the heap snapshot (${count} nodes, type ${snap.type})`;
+	if (holders.size !== 1) {
+		unknown(`${holders.size} nodes of ${where} hold a ${target.className} under "${target.edge}", not 1`);
+	}
+	if (keptNodes.size !== 1) unknown(`${keptNodes.size} nodes of ${where} are under "${KEPT_GLOBAL}", not 1`);
+	const root = index.get(0);
+	if (root === undefined) unknown(`${where} has no root node (id 0)`);
+	const row = [...holders][0]!;
+	const keptNode = [...keptNodes][0]!;
+	const path = (start: number, notCrossed: Set<string>): { path: string | undefined; stops: string[] } => {
 		const back = new Map<number, [number, string]>([[start, [-1, ""]]]);
 		const queue = [start];
+		const stops = new Set<string>();
+		let blind = 0;
 		for (let head = 0; head < queue.length; head++) {
 			const node = queue[head]!;
 			if (node === row) {
 				const steps: string[] = [];
 				for (let at = row; at !== start; at = back.get(at)![0])
 					steps.unshift(`${back.get(at)![1]} > ${className(at)}`);
-				return [className(start), ...steps].join(" > ");
+				return { path: [className(start), ...steps].join(" > "), stops: [...stops] };
 			}
-			if (node !== start && !crossAll && NOT_CROSSED.has(className(node))) continue;
+			if (node !== start && notCrossed.has(className(node))) {
+				stops.add(className(node));
+				continue;
+			}
+			blind += dropped.get(node) ?? 0;
 			for (const [to, name] of out[node]!) {
-				if (back.has(to)) continue;
+				if (back.has(to) || (to === row && name === HELD_GLOBAL)) continue;
 				back.set(to, [node, name]);
 				queue.push(to);
 			}
 		}
-		return undefined;
+		if (blind > 0) {
+			unknown(`no path from ${className(start)}, but ${blind} edges it reached go to nodes ${where} lacks`);
+		}
+		return { path: undefined, stops: [...stops] };
 	};
-	const root = index.get(0) ?? -1;
-	return { targetPresent: row >= 0, fromKept: path(keptNode, false), fromRoot: path(root, true) };
+	const fromKept = path(keptNode, NOT_CROSSED);
+	return { fromKept: fromKept.path, keptStops: fromKept.stops, fromRoot: path(root, NOT_CROSSED_FROM_ROOT).path };
 }
 
 describe("async job eviction", () => {
-	test("leaves no callback it handed to a search holding the row it evicted", async () => {
-		// Fails when the eviction timer's search closes over the row it evicts (`find(delivery => ... row)`).
+	test("leaves nothing but the test's own hold reaching the row it evicted", async () => {
+		// Fails when the eviction timer's search closes over the row it evicts (`find(delivery => ... row)`), and when
+		// anything else the eviction left holds the row (a timer, a pending reaction): the root then reaches the row.
 		const manager = new AsyncJobManager({ retentionMs: 20 });
 		managers.push(manager);
 		const id = await markedSettledRow(manager, "evicted");
 		const kept: unknown[] = [];
 		await keepingSearchCallbacks(kept, () => waitForCondition(() => manager.getJob(id) === undefined));
-		const heap = readHeap(kept);
+		const heap = readHeap(kept, rowTarget("evicted"));
 		console.log(
-			`EVICTION-ROW kept ${kept.length} callbacks; row present ${heap.targetPresent}; from root: ${heap.fromRoot}`,
+			`EVICTION-ROW kept ${kept.length}; stops ${heap.keptStops}; from kept ${heap.fromKept}; from root ${heap.fromRoot}`,
 		);
 
 		expect(manager.getJob(id)).toBeUndefined();
 		expect(heap.fromKept).toBeUndefined();
+		expect(heap.fromRoot).toBeUndefined();
 	});
 
 	test("control: a kept callback that closes over an evicted row is found holding it", async () => {
-		// The check above can fail: a callback over the row is kept on purpose, as the timer's search kept one.
+		// The checks above can fail: a callback over the row is kept on purpose, as the timer's search kept one.
 		const manager = new AsyncJobManager({ retentionMs: 20 });
 		managers.push(manager);
 		const id = await markedSettledRow(manager, "held");
@@ -223,11 +269,11 @@ describe("async job eviction", () => {
 		};
 		hold(manager.getJob(id));
 		await waitForCondition(() => manager.getJob(id) === undefined);
-		const heap = readHeap(kept);
+		const heap = readHeap(kept, rowTarget("held"));
 
 		expect(manager.getJob(id)).toBeUndefined();
-		expect(heap.targetPresent).toBe(true);
 		expect(heap.fromKept).toBeDefined();
+		expect(heap.fromRoot).toBeDefined();
 	});
 });
 
@@ -318,9 +364,8 @@ describe("task batch row eviction", () => {
 		// then reaches every adopted run through the call's spawn list.
 		const { row, otherTap } = await evictedBatchRow();
 		const heap = readHeap([row], OTHER_RUN_TAP, otherTap);
-		console.log(`EVICTION-ROW batch: other run's tap present ${heap.targetPresent}; from the row: ${heap.fromKept}`);
+		console.log(`EVICTION-ROW batch: stops ${heap.keptStops}; from the row: ${heap.fromKept}`);
 
-		expect(heap.targetPresent).toBe(true);
 		expect(heap.fromKept).toBeUndefined();
 	});
 });

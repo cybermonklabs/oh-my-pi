@@ -579,6 +579,26 @@ jobs:
               OMP_TEST_SHARD: ${{ matrix.shard }}
            run: bun run ci:test:coding-agent:native
 
+   test_coding_agent_memory:
+      name: Test coding-agent base memory (TS)
+      runs-on: ${{ github.event_name == 'pull_request' && 'ubuntu-22.04' || 'vmon-large/from=omp-ci' }}
+      needs: [native_addons]
+      if: ${{ !cancelled() && needs.native_addons.result == 'success' }}
+      timeout-minutes: 35
+      # test/task/base-memory.test.ts alone (`codingAgentOwnJobTests` in
+      # scripts/ci-test-ts.ts, with its own 1500 s watchdog bound): six batches
+      # of subagents, each reading waiting out the real 30 s job-row eviction
+      # timer and a native heap trim, 375-485 s on correct code, too long to
+      # share a native-bucket chunk's 600 s watchdog with nine other files.
+      steps:
+         - uses: actions/checkout@v4
+         - uses: ./.github/actions/bun-install
+         - uses: ./.github/actions/native-artifacts
+           with:
+              targets: linux-x64-baseline linux-x64-modern
+         - name: Test coding-agent base memory
+           run: bun run ci:test:coding-agent:memory
+
    test_workspace:
       name: Test TS workspace fast
       runs-on: ${{ github.event_name == 'pull_request' && 'ubuntu-22.04' || 'vmon-large/from=omp-ci' }}
@@ -599,7 +619,7 @@ jobs:
               # Not `test:scripts`: scripts/install.test.ts fails on main
               # (its install.sh smoke-check executes a fake binary), so running
               # the whole group here would red this job on an unrelated break.
-              bun test scripts/release.test.ts scripts/ci-build-upload.test.ts scripts/run-rs-task.test.ts scripts/test-preload.test.ts
+              bun test scripts/release.test.ts scripts/ci-build-upload.test.ts scripts/run-rs-task.test.ts scripts/test-preload.test.ts scripts/ci-test-ts.test.ts
 
    test_coding_agent_singleton:
       name: Test coding-agent singleton/global-state (TS)
@@ -719,9 +739,10 @@ jobs:
          needs.test_coding_agent_ui.result == 'success' &&
          needs.test_coding_agent_runtime.result == 'success' &&
          needs.test_coding_agent_native.result == 'success' &&
+         needs.test_coding_agent_memory.result == 'success' &&
          needs.test_smoke.result == 'success' && needs.check.result == 'success' &&
          needs.install_methods.result == 'success' }}
-      needs: [release_metadata, check, rust_validate, native_addons, native_addons_cross, test_workspace, test_coding_agent_singleton, test_ts_native, test_coding_agent_ui, test_coding_agent_runtime, test_coding_agent_native, test_smoke, install_methods]
+      needs: [release_metadata, check, rust_validate, native_addons, native_addons_cross, test_workspace, test_coding_agent_singleton, test_ts_native, test_coding_agent_ui, test_coding_agent_runtime, test_coding_agent_native, test_coding_agent_memory, test_smoke, install_methods]
       runs-on: ubuntu-22.04
       steps:
          - uses: actions/checkout@v4

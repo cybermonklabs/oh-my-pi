@@ -13,10 +13,14 @@
  *
  * - The first row fails when a reading's extra memory (`heapStats().extraMemorySize` from `bun:jsc`: what the heap's
  *   cells own outside it, where the text of the subagents' tool results lives) is above {@link EXTRA_LIMIT}: the
- *   process still holds a batch of finished subagents.
- * - The second row fails when the first trimmed `RssAnon` reading is not under {@link FIRST_TRIMMED_LIMIT}: the base
- *   the process keeps after its first batch has risen.
+ *   process still holds a batch of finished subagents. It also fails when a reading was taken with a job row still in
+ *   the job manager, or when an evicted job row was still reachable after the reading's forced collections (a holder
+ *   too short-lived for the extra memory to show).
+ * - The second row fails when the trimmed `RssAnon` at startup is not under {@link STARTUP_TRIMMED_LIMIT}: the base
+ *   the process keeps has risen. A loose outer bound, {@link FIRST_TRIMMED_OUTER_LIMIT}, holds the first reading.
+ *   Each trimmed reading must witness that the trim ran, else the row reports UNKNOWN.
  *
+ * The probe reads Linux's /proc and the glibc trimmer of the natives addon, so the file skips where /proc is absent.
  * Each row's message is the probe's report: every reading, its split by mapping and JS heap, each batch's 1 s timeline,
  * and heap snapshot analyses (see the probe) of what holds the large cells when a reading holds a batch.
  *
@@ -24,6 +28,7 @@
  * 270 KB a subagent and hides what is kept. Subagents run on the main thread here: the SDK host has no worker entry.
  */
 import { describe, expect, it } from "bun:test";
+import { existsSync } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { quotePosixArgument } from "@oh-my-pi/pi-coding-agent/utils/shell-quote";
@@ -48,12 +53,27 @@ const TEST_TIMEOUT_MS = 900_000;
  */
 const EXTRA_LIMIT = 12_000_000;
 /**
- * The first trimmed `RssAnon` reading. The base before E9 read 208 to 218 MB. The E9 head (f49d769f) reads 237.7 to
- * 239.2 MB, 247.7 MB with a batch held: about 22 MB more already at startup, the copies of `AgentSession`'s
- * private-name table its methods make once the class declares 768 private names (see
- * agent-session-import-cost.test.ts). With the class under 768 names and the batch holds fixed, 213.6 to 222.2 MB.
+ * The trimmed `RssAnon` at startup, before any batch: 193.3 to 196.1 MB in 23 runs of correct code, 215.6 to 218.1 MB
+ * in 16 runs with `AgentSession` back at 768 private names (the copies of its private-name table its methods make; see
+ * agent-session-import-cost.test.ts), and higher on the E9 head (f49d769f). The bound sits 9 and 11 MB from the two.
  */
-const FIRST_TRIMMED_LIMIT = 227_000_000;
+const STARTUP_TRIMMED_LIMIT = 205_000_000;
+/**
+ * A loose outer bound on the first trimmed reading, after one batch. Correct code read 212.7 to 222.2 MB, 230.8 MB with
+ * a heap snapshot taken in the first batch, and 231.6 MB with 12 MiB of private resident pages added before the trim;
+ * the bound is 18 MB above the highest of those. The old base (edb9d6ef) read 210.1 MB in one run.
+ */
+const FIRST_TRIMMED_OUTER_LIMIT = 250_000_000;
+/**
+ * How long after the eviction wait an evicted job row may stay uncollected (the probe's report names the time:
+ * `evicted rows cleared after N ms`). Rows nothing held were collected in 99 to 484 ms (60 readings in 10 runs). A
+ * reference planted on a row of the first batch, which let go 4.2 s after the eviction, kept it to 4,330 ms. The probe
+ * reads liveness from FinalizationRegistry callbacks: a version that polled rows with `WeakRef.deref()` kept a row it
+ * had found live once alive itself, past this bound in four of five runs.
+ */
+const ROW_CLEAR_LIMIT_MS = 3_000;
+/** Where the probe can run: Linux's /proc, which it reads for `RssAnon`, the mappings and the trim thread. */
+const HAS_PROC = existsSync("/proc/self/status") && existsSync("/proc/self/task");
 /** In every prompt of the parent (the probe writes it) and in nothing a subagent sees. */
 const PARENT_MARK = "BASE-MEMORY-PARENT";
 const SUBAGENT_PATTERN = /base-memory-subagent-(\d+)/;
@@ -285,10 +305,21 @@ interface Reading {
 	typeCounts: Record<string, number>;
 	liveSubagentSessions: number;
 	jobRows: number;
+	rowsClearedMs: number | null;
+	liveJobRows: number;
+	liveRowIds: string[];
+	jobRowsSeen: number;
 	unparked: number;
 	rssAnon: number | null;
-	/** `RssAnon` after a full trim of the native heap, and whether the trim thread woke. */
-	trimmed: { rssAnon: number | null; trimThreadWoke: boolean };
+	/** `RssAnon` after a full trim of the native heap, and the probe's witness that the trim ran. */
+	trimmed: {
+		rssAnon: number | null;
+		trimThreadWoke: boolean;
+		trimCompleted: boolean;
+		wakeups: number;
+		quietMs: number;
+		waitedMs: number;
+	};
 	snapshot?: Record<string, unknown>;
 }
 
@@ -316,9 +347,17 @@ function isReading(value: unknown): value is Reading {
 	if (typeof value !== "object" || value === null) return false;
 	const fields: Record<string, unknown> = { ...value };
 	return (
-		["subagents", "heapSize", "extraMemorySize", "rss", "liveSubagentSessions", "jobRows", "unparked"].every(
-			key => typeof fields[key] === "number",
-		) &&
+		[
+			"subagents",
+			"heapSize",
+			"extraMemorySize",
+			"rss",
+			"liveSubagentSessions",
+			"jobRows",
+			"liveJobRows",
+			"jobRowsSeen",
+			"unparked",
+		].every(key => typeof fields[key] === "number") &&
 		typeof fields.trimmed === "object" &&
 		fields.trimmed !== null
 	);
@@ -425,10 +464,13 @@ const mb = (bytes: number | null | undefined) => (typeof bytes === "number" ? (b
 function readingLine(label: string, reading: Reading): string {
 	return (
 		`BASE-MEMORY ${label}: extra ${mb(reading.extraMemorySize)} MB, heap ${mb(reading.heapSize)} MB, ` +
-		`trimmed RssAnon ${mb(reading.trimmed.rssAnon)} MB (woke ${reading.trimmed.trimThreadWoke}), ` +
+		`trimmed RssAnon ${mb(reading.trimmed.rssAnon)} MB (trim done ${reading.trimmed.trimCompleted}, ` +
+		`wake-ups ${reading.trimmed.wakeups}, quiet ${reading.trimmed.quietMs} ms, waited ${reading.trimmed.waitedMs} ms), ` +
 		`RssAnon ${mb(reading.rssAnon)} MB, Map ${reading.Map}, AbortSignal ${reading.AbortSignal}, ` +
 		`Promise ${reading.Promise}, Function ${reading.Function}, objects ${reading.objectCount}, ` +
-		`unparked ${reading.unparked}, jobRows ${reading.jobRows}`
+		`unparked ${reading.unparked}, jobRows ${reading.jobRows}, evicted rows cleared after ` +
+		`${reading.rowsClearedMs ?? "never"} ms (live at the reading: ${reading.liveJobRows} of ${reading.jobRowsSeen} ` +
+		`seen ${reading.liveRowIds.join(" ")})`
 	);
 }
 
@@ -486,7 +528,7 @@ function baseReport(run: ProbeRun): string {
 let shared: Promise<ProbeRun> | undefined;
 
 describe("base memory of a shared-subagent session", () => {
-	it(
+	it.skipIf(!HAS_PROC)(
 		"keeps no batch of finished, parked subagents in the heap's extra memory at its reading",
 		async () => {
 			const run = await (shared ??= runProbe());
@@ -501,6 +543,18 @@ describe("base memory of a shared-subagent session", () => {
 				run.readings.map(reading => reading.unparked),
 				report,
 			).toEqual(run.readings.map(() => 0));
+			expect(
+				run.readings.map(reading => reading.jobRows),
+				`UNKNOWN: a reading was taken with job rows still in the job manager\n${report}`,
+			).toEqual(run.readings.map(() => 0));
+			expect(
+				run.readings.map(reading => reading.jobRowsSeen > 0),
+				`UNKNOWN: the probe saw no job row to check the liveness of\n${report}`,
+			).toEqual(run.readings.map(() => true));
+			expect(
+				run.readings.map(reading => reading.rowsClearedMs !== null && reading.rowsClearedMs <= ROW_CLEAR_LIMIT_MS),
+				`an evicted job row was still uncollected ${ROW_CLEAR_LIMIT_MS} ms into the reading's forced collections\n${report}`,
+			).toEqual(run.readings.map(() => true));
 			const extras = run.readings.map(reading => reading.extraMemorySize);
 			expect(
 				extras.every(extra => extra > 0),
@@ -514,15 +568,23 @@ describe("base memory of a shared-subagent session", () => {
 		TEST_TIMEOUT_MS,
 	);
 
-	it(
-		"starts under the old base's trimmed RssAnon at the first reading",
+	it.skipIf(!HAS_PROC)(
+		"keeps the startup base under its bound, and the first reading under a loose outer bound",
 		async () => {
 			const run = await (shared ??= runProbe());
 			const first = run.readings[0]!;
 			const report = baseReport(run);
-			expect(first.trimmed.trimThreadWoke, `UNKNOWN: the trim thread did not wake\n${report}`).toBe(true);
-			expect(typeof first.trimmed.rssAnon, `UNKNOWN: no trimmed RssAnon\n${report}`).toBe("number");
-			expect(first.trimmed.rssAnon!, report).toBeLessThan(FIRST_TRIMMED_LIMIT);
+			for (const [label, reading] of [
+				["startup", run.startup],
+				["the first reading", first],
+			] as const) {
+				expect(reading.trimmed.trimCompleted, `UNKNOWN: no witness that the trim ran at ${label}\n${report}`).toBe(
+					true,
+				);
+				expect(typeof reading.trimmed.rssAnon, `UNKNOWN: no trimmed RssAnon at ${label}\n${report}`).toBe("number");
+			}
+			expect(run.startup.trimmed.rssAnon!, report).toBeLessThan(STARTUP_TRIMMED_LIMIT);
+			expect(first.trimmed.rssAnon!, report).toBeLessThan(FIRST_TRIMMED_OUTER_LIMIT);
 		},
 		TEST_TIMEOUT_MS,
 	);

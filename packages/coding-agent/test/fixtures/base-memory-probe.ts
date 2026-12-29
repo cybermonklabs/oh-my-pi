@@ -7,19 +7,21 @@
  *
  * After each batch, once every subagent so far is finished, no job runs and no delivery is queued, it waits for them
  * to park (at most {@link PARK_WAIT_MS} past the idle TTL) and for the settled job rows to be evicted. Then it reads
- * the JS heap after forced collections, `RssAnon` after a full trim of the native heap (see {@link trimmedReading}),
- * and that memory split by holder (`phases.reading<N>`, see {@link memorySplit}). The same is read once before the
- * first batch (`startup`). Prints one JSON line with every reading.
+ * the JS heap after forced collections, recording when every job row it saw live had become unreachable (see
+ * {@link settledHeap}), then `RssAnon` after a full trim of the native heap with a witness that the trim ran (see
+ * test/fixtures/native-trim-witness.ts), and that memory split by holder (`phases.reading<N>`, see
+ * {@link memorySplit}). The same is read once before the first batch (`startup`). Prints one JSON line with every
+ * reading.
  *
  * What a failing row needs to name a holder: a 1 s timeline of each batch; an early heap snapshot analysis (see
  * {@link baseMemoryAnalysis}) at the first sample of a batch that has seen a job row of its own, has every row gone and
- * every subagent parked, and counts more AbortControllers than startup; a snapshot analysis at a reading whose extra
- * memory holds a batch, and at the last reading.
+ * every subagent parked, and counts more AbortControllers than startup; a snapshot analysis at a reading that still
+ * holds an evicted row or whose extra memory holds a batch, and at the last reading.
  *
- * No snapshot comes before the first trimmed reading. A snapshot's own allocations stay in the allocator's arena (the
- * one `anon 1024M` mapping), where the trim cannot return them: runs whose early snapshot came in the first batch held
- * 7 to 13 MB more there at the first reading than runs of the same commit without one, which took a correct build to
- * 226.7 MB of the test's 227 MB bound.
+ * No snapshot comes before the first trimmed reading unless that reading already holds an evicted row. A snapshot's
+ * own allocations stay in the allocator's arena (the one `anon 1024M` mapping), where the trim cannot return them: runs
+ * whose early snapshot came in the first batch held 7 to 13 MB more there at the first reading than runs of the same
+ * commit without one.
  */
 import { heapStats } from "bun:jsc";
 import { readdirSync, readFileSync } from "node:fs";
@@ -32,8 +34,8 @@ import { type AgentRef, AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry
 import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { createPersistedSubagentReviverFactory } from "@oh-my-pi/pi-coding-agent/task/persisted-revive";
-import { htmlToMarkdown } from "@oh-my-pi/pi-natives";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
+import { rssAnon, type TrimResult, trimmedReading } from "./native-trim-witness";
 
 const [root, modelsPath, batchesArg, ttlArg] = process.argv.slice(2);
 const batches = (batchesArg ?? "").split(",").map(Number);
@@ -59,8 +61,6 @@ const JOB_EVICTION_DEADLINE_MS = 90_000;
 const SETTLE_MS = 2_000;
 /** How long past {@link SETTLE_MS} a reading waits for every observed subagent session to be collected. */
 const RELEASE_DEADLINE_MS = 15_000;
-/** How long {@link trimmedReading} waits after its counted job: past the natives trimmer's 5 s quiet period. */
-const NATIVE_TRIM_WAIT_MS = 6_500;
 /**
  * Extra memory above which a reading gets a snapshot analysis: a reading that holds a batch of finished subagents
  * reads 15.8 MB or more, one that holds none 7.8 to 8.4 MB.
@@ -84,10 +84,22 @@ interface HeapReading {
 	AbortSignal: number;
 	/** Every object type count of `heapStats()` at the reading. */
 	typeCounts: Record<string, number>;
-	/** Subagent sessions observed while live that were still reachable at the reading. */
+	/** Subagent sessions observed while live that had not been collected at the reading. */
 	liveSubagentSessions: number;
 	/** Background job rows the job manager still held at the reading. */
 	jobRows: number;
+	/**
+	 * Milliseconds from the end of the eviction wait to the first forced collection after which every job row seen
+	 * live (see {@link observeJobRows}) has been collected; null when one had not been at the reading. A row the job
+	 * manager has evicted and nothing else holds is collected in the first collections; a holder of the row keeps it
+	 * past them, even one that lets go seconds later.
+	 */
+	rowsClearedMs: number | null;
+	/** Job rows seen live that had not been collected at the reading, and their ids. */
+	liveJobRows: number;
+	liveRowIds: string[];
+	/** Job rows seen live so far; 0 means the liveness check above saw nothing (UNKNOWN). */
+	jobRowsSeen: number;
 	/** Subagents not parked at the reading. */
 	unparked: number;
 	/** Subagents by registry status at the reading. */
@@ -100,8 +112,7 @@ interface HeapReading {
 
 /** A heap reading with the trimmed `RssAnon` after it, and a snapshot analysis when one was taken for it. */
 interface TrimmedReading extends HeapReading {
-	/** `RssAnon` once the natives' trim ran after the reading, and whether its thread woke (false: UNKNOWN). */
-	trimmed: { rssAnon: number | null; trimThreadWoke: boolean };
+	trimmed: TrimResult;
 	snapshot?: Record<string, unknown>;
 }
 
@@ -110,48 +121,6 @@ interface Timeline {
 	batch: number;
 	samples: string[];
 	early?: Record<string, unknown>;
-}
-
-/** This process's anonymous resident memory (`RssAnon`), in bytes; null when /proc/self/status has none. */
-function rssAnon(): number | null {
-	const match = /^RssAnon:\s+(\d+) kB$/m.exec(readFileSync("/proc/self/status", "utf8"));
-	return match ? Number(match[1]) * 1024 : null;
-}
-
-/**
- * The natives addon's trim thread (`pi-heap-trim`, crates/pi-natives/src/memory.rs): its voluntary context switches,
- * which count its wake-ups; UNKNOWN when no thread of that name is listed (it starts with the first counted job).
- */
-function trimThreadSwitches(): number | "UNKNOWN" {
-	for (const tid of readdirSync("/proc/self/task")) {
-		try {
-			if (readFileSync(`/proc/self/task/${tid}/comm`, "utf8").trim() !== "pi-heap-trim") continue;
-			const match = /^voluntary_ctxt_switches:\s+(\d+)$/m.exec(
-				readFileSync(`/proc/self/task/${tid}/status`, "utf8"),
-			);
-			return match ? Number(match[1]) : "UNKNOWN";
-		} catch {
-			// The thread ended between the listing and the read.
-		}
-	}
-	return "UNKNOWN";
-}
-
-/**
- * `RssAnon` after a full trim: the natives addon trims glibc (`malloc_trim(0)`, every arena) once its quiet period
- * passes after the last counted job, so one counted job and a wait past that period leave in glibc's arenas only
- * what is in use or what a trim cannot return. The trim thread's wake-ups before and after witness that it ran.
- */
-async function trimmedReading(): Promise<TrimmedReading["trimmed"]> {
-	const before = trimThreadSwitches();
-	await htmlToMarkdown("<p>trim</p>");
-	await Bun.sleep(NATIVE_TRIM_WAIT_MS);
-	const after = trimThreadSwitches();
-	// A thread not listed before started with the counted job: every wake-up it counts is this trim's.
-	return {
-		rssAnon: rssAnon(),
-		trimThreadWoke: typeof after === "number" && after > (typeof before === "number" ? before : 0),
-	};
 }
 
 /**
@@ -527,8 +496,17 @@ const rootJobs = session.asyncJobManager;
 if (!rootJobs) throw new Error("the root session has no async job manager");
 const jobs = rootJobs;
 
-/** WeakRefs to each subagent session seen live; each session is observed once. */
-const observed: WeakRef<object>[] = [];
+/**
+ * Liveness comes from FinalizationRegistry callbacks, not `WeakRef.deref()`: a deref that finds its target live keeps
+ * it alive until the runtime next ends a synchronous job, so a reading that polled a row by deref kept a row it had
+ * found live once alive itself (in four of five runs: to 3.7 s, 4.0 s, or past the whole window, with nothing in the
+ * heap snapshot retaining the row). A registration holds nothing: with it, rows nothing held were collected in 99 to
+ * 484 ms in 60 readings of 10 runs.
+ */
+let observedTokens = 0;
+/** Each subagent session seen live and not yet collected, by token; each session is observed once. */
+const uncollectedSessions = new Set<number>();
+const sessionCollected = new FinalizationRegistry<number>(token => uncollectedSessions.delete(token));
 const seen = new WeakSet<object>();
 
 function subagentRefs(): AgentRef[] {
@@ -542,7 +520,31 @@ function observeLiveSessions(): void {
 	for (const ref of subagentRefs()) {
 		if (!ref.session || seen.has(ref.session)) continue;
 		seen.add(ref.session);
-		observed.push(new WeakRef(ref.session));
+		const token = ++observedTokens;
+		uncollectedSessions.add(token);
+		sessionCollected.register(ref.session, token);
+	}
+	observeJobRows();
+}
+
+/** Each job row seen in the job manager and not yet collected: its id by token; each row is observed once. */
+const uncollectedRows = new Map<number, string>();
+const rowCollected = new FinalizationRegistry<number>(token => uncollectedRows.delete(token));
+const seenRows = new WeakSet<object>();
+let jobRowsSeen = 0;
+
+/**
+ * Observes each job row not yet observed. Once evicted, a row must be collectable: a reading checks these during
+ * its settle window's forced collections and records when they cleared (see {@link settledHeap}).
+ */
+function observeJobRows(): void {
+	for (const row of jobs.getAllJobs()) {
+		if (seenRows.has(row)) continue;
+		seenRows.add(row);
+		const token = ++observedTokens;
+		uncollectedRows.set(token, row.id);
+		rowCollected.register(row, token);
+		jobRowsSeen++;
 	}
 }
 
@@ -599,22 +601,30 @@ async function waitForJobEviction(): Promise<void> {
 
 /**
  * Polls with forced collections, each from fresh event-loop turns so FinalizationRegistry callbacks and late
- * disposal run between them, for at least {@link SETTLE_MS} and until no observed subagent session is reachable
- * (or {@link RELEASE_DEADLINE_MS} more passed), and keeps the smallest heap seen.
+ * disposal run between them, for at least {@link SETTLE_MS} and until every observed subagent session and every
+ * observed job row has been collected (or {@link RELEASE_DEADLINE_MS} more passed), and keeps the smallest heap seen.
+ *
+ * It records when the rows cleared, not only whether they had cleared by the end: a holder that lets go seconds
+ * after the eviction is gone by the end of the window, and only the time says it was there.
  */
 async function settledHeap(subagents: number): Promise<HeapReading> {
 	let heapSize = Number.POSITIVE_INFINITY;
-	const settleDeadline = Date.now() + SETTLE_MS;
+	const start = Date.now();
+	const settleDeadline = start + SETTLE_MS;
 	const releaseDeadline = settleDeadline + RELEASE_DEADLINE_MS;
+	let rowsClearedMs: number | null = null;
 	for (;;) {
 		for (let round = 0; round < 4; round++) {
 			await Bun.sleep(0);
 			Bun.gc(true);
 		}
 		heapSize = Math.min(heapSize, heapStats().heapSize);
+		// One more turn, so the registries' callbacks for the last collection have run before the check.
+		await Bun.sleep(0);
 		const now = Date.now();
-		const released = observed.every(ref => ref.deref() === undefined);
-		if (now >= settleDeadline && (now >= releaseDeadline || released)) break;
+		if (rowsClearedMs === null && uncollectedRows.size === 0) rowsClearedMs = now - start;
+		const released = uncollectedSessions.size === 0;
+		if (now >= settleDeadline && (now >= releaseDeadline || (released && rowsClearedMs !== null))) break;
 		await Bun.sleep(250);
 	}
 	const stats = heapStats();
@@ -636,8 +646,12 @@ async function settledHeap(subagents: number): Promise<HeapReading> {
 		Promise: stats.objectTypeCounts.Promise ?? 0,
 		AbortSignal: stats.objectTypeCounts.AbortSignal ?? 0,
 		typeCounts: { ...stats.objectTypeCounts },
-		liveSubagentSessions: observed.filter(ref => ref.deref() !== undefined).length,
+		liveSubagentSessions: uncollectedSessions.size,
 		jobRows: jobs.getAllJobs().length,
+		rowsClearedMs,
+		liveJobRows: uncollectedRows.size,
+		liveRowIds: [...uncollectedRows.values()],
+		jobRowsSeen,
 		unparked: unparked.length,
 		statuses,
 		unparkedSample: unparked.slice(0, 5).map(ref => `${ref.id}:${ref.status}`),
@@ -713,9 +727,10 @@ for (const [batch, size] of batches.entries()) {
 					: "UNKNOWN: no sample saw a job row of this batch",
 			};
 	const held = reading.extraMemorySize > SNAPSHOT_EXTRA;
-	// At once when a later reading holds a batch, since its hold may end within seconds; for the first reading only
-	// after its trimmed reading and split, which a snapshot would move.
-	const heldSnapshot = held && !first ? baseMemoryAnalysis() : undefined;
+	// At once when a later reading holds a batch, or any reading holds an evicted row, since such a hold may end
+	// within seconds; for the first reading holding no row only after its trimmed reading and split, which a snapshot
+	// would move (by 7 to 13 MB, under the test's loose bound on the first reading).
+	const heldSnapshot = (held && !first) || reading.liveJobRows > 0 ? baseMemoryAnalysis() : undefined;
 	const trimmed = await trimmedReading();
 	phases[`reading${batch + 1}`] = memorySplit();
 	const snapshot = heldSnapshot ?? (held || batch === batches.length - 1 ? baseMemoryAnalysis() : undefined);

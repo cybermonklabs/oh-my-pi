@@ -203,7 +203,7 @@ export interface BranchFactsAnswer {
 	hasThinkingEntry: boolean;
 	/** Whether the branch holds a service tier change (`hasServiceTierEntry` in sdk.ts). */
 	hasServiceTierEntry: boolean;
-	/** The approved plan file the branch records (`AgentSession.#adoptPlanApprovalFromBranch`). */
+	/** The approved plan file the branch records (`AgentSession.adoptPlanApprovalFromBranch`). */
 	planApproval: string | undefined;
 	/** `readModelCandidatesEntry`. */
 	modelCandidates: ModelCandidates | undefined;

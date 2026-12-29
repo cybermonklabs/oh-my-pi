@@ -67,7 +67,7 @@ describe("AgentSession concurrent disposal", () => {
 	}
 
 	it("tags an owner's jobs with the shutdown reason before disposing the manager", async () => {
-		// Regression: `#disposeOwnedAsyncJobs` pre-cancels the owner's jobs via
+		// Regression: `AgentSession.disposeOwnedAsyncJobs` pre-cancels the owner's jobs via
 		// `#cancelOwnAsyncJobs` BEFORE `manager.dispose()`. If that pre-cancel
 		// dropped the shutdown reason, the owned subagent job saw a generic
 		// caller signal and was tombstoned instead of parked.
