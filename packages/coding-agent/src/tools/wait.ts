@@ -53,6 +53,8 @@ const WAIT_TOP_RUNG = WAIT_LADDER_MS.length - 1;
 const WAIT_CACHE_MARGIN_MS = 60_000;
 /** Longest top window of a wait, whatever the cache lifetime. */
 const WAIT_TOP_MAX_MS = 30 * 60_000;
+/** Largest `setTimeout` delay; a longer one fires at once. */
+const MAX_TIMER_MS = 2_147_483_647;
 /** A gap this long since the last idle wait returned means the agent worked in between: the ladder restarts at the floor. */
 const WAIT_LADDER_RESET_MS = 60_000;
 /** After one watched job settles, keep collecting briefly so near-simultaneous completions share one wait result. */
@@ -73,6 +75,15 @@ function waitTopMs(entry: PromptCacheEntry | undefined): number {
 	const floor = WAIT_LADDER_MS[WAIT_TOP_RUNG];
 	if (!entry) return floor;
 	return Math.min(Math.max(entry.ttlMs - WAIT_CACHE_MARGIN_MS, floor), WAIT_TOP_MAX_MS);
+}
+
+/**
+ * How long a wait on an agent's own jobs blocks with nothing new when the agent has nothing else to
+ * do: the `wait.idleTimeout` duration, the ladder's top window, or no limit (undefined).
+ */
+export function jobWaitLimitMs(idleTimeout: WaitIdleTimeout, entry: PromptCacheEntry | undefined): number | undefined {
+	if (idleTimeout === "none") return undefined;
+	return idleTimeout === "ladder" ? waitTopMs(entry) : Math.min(idleTimeout, MAX_TIMER_MS);
 }
 
 /** Back-to-back waits that each elapsed with nothing new. */
