@@ -201,7 +201,20 @@ mod tests {
 		assert!(FileLock::is_held_path(&path).expect("probe while the older build holds it"));
 
 		drop(older_build);
-		assert!(!FileLock::is_held_path(&path).expect("probe after the older build exits"));
+		// An abstract name stays bound while any copy of its socket is open
+		// anywhere, and a test beside this one forks a child that waits before
+		// its `exec` (`release_frees_the_lock_while_a_child_forked_meanwhile_has_not_exec_d`).
+		// Such a child, forked between the bind above and this drop, holds a
+		// copy of the socket until it execs, so the name can stay bound for a
+		// few milliseconds after the older build is gone.
+		let gone = std::time::Instant::now();
+		while FileLock::is_held_path(&path).expect("probe after the older build exits") {
+			assert!(
+				gone.elapsed() < std::time::Duration::from_secs(10),
+				"the older build's name is still bound 10 s after its socket was closed"
+			);
+			std::thread::sleep(std::time::Duration::from_millis(5));
+		}
 		let mut lock = FileLock::try_acquire_path(Path::new(&path)).expect("acquire");
 		assert!(lock.is_acquired());
 		lock.release_native().expect("release");
