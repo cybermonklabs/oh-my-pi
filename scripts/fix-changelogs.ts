@@ -104,8 +104,23 @@ interface HistoricalReleaseRecovery {
 	sectionsByTitle: Map<string, ReleaseSection>;
 }
 
+/**
+ * A heading coding-agent's `/changelog` reads as a release: a line that starts with `## ` and holds
+ * `## <major>.<minor>.<patch>`, bracketed or bare (`## [1.2.3] - date`, `## 1.2.3`), the test
+ * `parseChangelogContent` and `parseStartupChangelogFile` in
+ * packages/coding-agent/src/utils/changelog.ts make. Keep the two in step: a release the
+ * application shows must be a release here, or its notes are folded into the section above it.
+ */
 function isReleaseHeading(line: string): boolean {
-	return /^## \[[^\]]+\]/.test(line);
+	return line.startsWith("## ") && /##\s+\[?\d+\.\d+\.\d+/.test(line);
+}
+
+/**
+ * A heading that starts a section: `## [<title>]` (`[Unreleased]`, a release, or another
+ * bracketed title such as `[Upgrade notes]`) or a release heading in any form the application reads.
+ */
+function isSectionHeading(line: string): boolean {
+	return /^## \[[^\]]+\]/.test(line) || isReleaseHeading(line);
 }
 
 function isSubsectionHeading(line: string): boolean {
@@ -148,7 +163,7 @@ export function parseChangelog(content: string): ChangelogDocument {
 	const sections: ReleaseSection[] = [];
 	let index = 0;
 
-	while (index < numberedLines.length && !isReleaseHeading(numberedLines[index]?.text ?? "")) {
+	while (index < numberedLines.length && !isSectionHeading(numberedLines[index]?.text ?? "")) {
 		const line = numberedLines[index];
 		if (line) prefixLines.push(line);
 		index++;
@@ -160,7 +175,7 @@ export function parseChangelog(content: string): ChangelogDocument {
 		index++;
 
 		const bodyLines: NumberedLine[] = [];
-		while (index < numberedLines.length && !isReleaseHeading(numberedLines[index]?.text ?? "")) {
+		while (index < numberedLines.length && !isSectionHeading(numberedLines[index]?.text ?? "")) {
 			const line = numberedLines[index];
 			if (line) bodyLines.push(line);
 			index++;
@@ -572,10 +587,13 @@ function appendArchiveFooter(body: string, archiveLink: string): string {
 const MIN_KEPT_RELEASES_BY_PATH: Partial<Record<string, number>> = { "packages/coding-agent/CHANGELOG.md": 4 };
 
 /**
- * Collapse the oldest release sections of a rendered changelog until the file
+ * Collapse the oldest sections of a rendered changelog until the file
  * (including the `archiveLink` footer) fits in `maxBytes`. The first section
- * (`[Unreleased]`) and the `minKeptReleases` sections after it are always kept,
- * so the result may exceed `maxBytes` when those alone are over budget. Returns
+ * (`[Unreleased]`) and every section through the `minKeptReleases`-th release
+ * heading after it are always kept, so the result may exceed `maxBytes` when
+ * those alone are over budget. Only a release heading counts toward that floor:
+ * a section such as `## [Upgrade notes]` is kept with its neighbours but is no
+ * release, so the application still shows `minKeptReleases` releases. Returns
  * the body without the footer appended.
  */
 export function collapseChangelogTail(
@@ -592,9 +610,12 @@ export function collapseChangelogTail(
 	const lines = splitContentLines(content);
 	const headingLines: number[] = [];
 	for (let index = 0; index < lines.length; index++) {
-		if (isReleaseHeading(lines[index] ?? "")) headingLines.push(index);
+		if (isSectionHeading(lines[index] ?? "")) headingLines.push(index);
 	}
-	const minKeptSections = 1 + minKeptReleases;
+	let minKeptSections = 1;
+	for (let kept = 0; kept < minKeptReleases && minKeptSections < headingLines.length; minKeptSections++) {
+		if (isReleaseHeading(lines[headingLines[minKeptSections] ?? 0] ?? "")) kept++;
+	}
 	if (headingLines.length <= minKeptSections) return { content, collapsedReleases: 0 };
 
 	// cumulativeBytes[i] = byte length of lines[0..i) with a trailing newline per line.
@@ -681,9 +702,6 @@ export function fixChangelogContent(
 function hunkKey(hunk: HunkRef): string {
 	return `${hunk.path}\0${hunk.index}`;
 }
-function isAddedReleaseHeadingLine(line: string): boolean {
-	return line.startsWith("+## [");
-}
 
 function itemKey(pathName: string, text: string): string {
 	return `${pathName}\0${normalizeItemText(text)}`;
@@ -722,7 +740,7 @@ export function collectPromotableAddedItemLines(diffText: string): Map<string, S
 		const hunk = { path: currentPath, index: hunkIndex };
 		if (marker === "+") {
 			const hunkKeyValue = hunkKey(hunk);
-			if (isAddedReleaseHeadingLine(rawLine)) {
+			if (isSectionHeading(text)) {
 				addedReleaseHeadingHunks.add(hunkKeyValue);
 			}
 			if (isListItemLine(text)) {

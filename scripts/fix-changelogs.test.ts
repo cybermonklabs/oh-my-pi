@@ -257,6 +257,33 @@ describe("fixChangelogContent", () => {
 		expect(result.droppedReleasedDuplicates).toBe(0);
 		expect(result.content).toBe(content);
 	});
+
+	it("reads a bare version heading as a release, as /changelog does, and keeps its notes", () => {
+		const content = [
+			"# Changelog",
+			"",
+			"## [Unreleased]",
+			"",
+			"## 1.5.0",
+			"",
+			"### Fixed",
+			"",
+			"- Fix startup on Windows.",
+			"",
+			"## [1.4.0]",
+			"",
+			"### Fixed",
+			"",
+			"- Fix startup on Windows.",
+			"",
+		].join("\n");
+
+		const result = fixChangelogContent(content, new Set());
+
+		expect(result.droppedReleasedDuplicates).toBe(0);
+		expect(result.removedEmptyHeadings).toBe(0);
+		expect(result.content).toBe(content);
+	});
 });
 
 const ARCHIVE_LINK =
@@ -355,6 +382,33 @@ describe("collapseChangelogTail", () => {
 
 		expect(result.collapsedReleases).toBe(0);
 		expect(result.content).toBe(FOUR_SECTIONS);
+	});
+
+	it("counts only release headings toward the releases it keeps by default", () => {
+		const withNotes = SIX_RELEASES.replace("## [1.5.0]", "## [Upgrade notes]\n\nRead before updating.\n\n## [1.5.0]");
+
+		const result = collapseChangelogTail(withNotes, ARCHIVE_LINK, 16);
+
+		expect(result.content).toBe(`${withNotes.slice(0, withNotes.indexOf("\n\n## [1.4.0]"))}\n`);
+		expect(result.collapsedReleases).toBe(5);
+	});
+
+	it("counts only release headings toward a given number of kept releases", () => {
+		const withNotes = SIX_RELEASES.replace("## [1.5.0]", "## [Upgrade notes]\n\nRead before updating.\n\n## [1.5.0]");
+
+		const result = collapseChangelogTail(withNotes, ARCHIVE_LINK, 16, 4);
+
+		expect(result.content).toBe(`${withNotes.slice(0, withNotes.indexOf("\n\n## [1.1.0]"))}\n`);
+		expect(result.collapsedReleases).toBe(2);
+	});
+
+	it("collapses releases under bare version headings as releases", () => {
+		const bare = SIX_RELEASES.replaceAll(/^## \[(\d+\.\d+\.\d+)\]/gm, "## $1");
+
+		const result = collapseChangelogTail(bare, ARCHIVE_LINK, 16);
+
+		expect(result.content).toBe(`${bare.slice(0, bare.indexOf("\n\n## 1.4.0"))}\n`);
+		expect(result.collapsedReleases).toBe(5);
 	});
 });
 
@@ -516,10 +570,9 @@ function seventyKilobyteReleases(count: number): string {
 	return ["# Changelog", "", "## [Unreleased]", "", ...releases.flat()].join("\n");
 }
 
-/** A one-commit repository holding `content` at `changelogPath`, tagged as a release. */
-async function changelogRepo(changelogPath: string, content: string): Promise<string> {
-	const repoRoot = await fs.mkdtemp(path.join(os.tmpdir(), "clog-floor-"));
-	const git = (...args: string[]) =>
+/** `git` in `repoRoot`, with no user configuration and a fixed identity. */
+function gitIn(repoRoot: string) {
+	return (...args: string[]) =>
 		$`git ${args}`
 			.cwd(repoRoot)
 			.quiet()
@@ -532,6 +585,12 @@ async function changelogRepo(changelogPath: string, content: string): Promise<st
 				GIT_COMMITTER_NAME: "t",
 				GIT_COMMITTER_EMAIL: "t@t",
 			});
+}
+
+/** A one-commit repository holding `content` at `changelogPath`, tagged as a release. */
+async function changelogRepo(changelogPath: string, content: string): Promise<string> {
+	const repoRoot = await fs.mkdtemp(path.join(os.tmpdir(), "clog-floor-"));
+	const git = gitIn(repoRoot);
 	await git("init", "-b", "main");
 	await Bun.write(path.join(repoRoot, changelogPath), content);
 	await git("add", "-A");
@@ -586,6 +645,41 @@ describe("runChangelogFixer release floor", () => {
 			const written = splitArchiveFooter(await Bun.file(path.join(repoRoot, changelogPath)).text());
 			expect(written.body).toBe(`${content.slice(0, content.indexOf("\n\n## [1.1.0]"))}\n`);
 			expect(written.archiveLink).toBeDefined();
+		} finally {
+			await fs.rm(repoRoot, { recursive: true, force: true });
+		}
+	});
+});
+
+describe("runChangelogFixer release headings", () => {
+	it("keeps a release cut under a bare version heading since the tag, with its items", async () => {
+		const changelogPath = "packages/foo/CHANGELOG.md";
+		const tagged = [
+			"# Changelog",
+			"",
+			"## [Unreleased]",
+			"",
+			"### Fixed",
+			"",
+			"- Fix still pending.",
+			"",
+			"## [1.0.0]",
+			"",
+			"### Fixed",
+			"",
+			"- Fix one.",
+			"",
+		].join("\n");
+		const cut = tagged.replace("## [1.0.0]", "## 1.1.0\n\n### Added\n\n- Add two.\n\n## [1.0.0]");
+		const repoRoot = await changelogRepo(changelogPath, tagged);
+		try {
+			await Bun.write(path.join(repoRoot, changelogPath), cut);
+			await gitIn(repoRoot)("commit", "-am", "release 1.1.0");
+
+			const result = await runChangelogFixer({ repoRoot });
+
+			expect(result.changedFiles).toEqual([]);
+			expect(await Bun.file(path.join(repoRoot, changelogPath)).text()).toBe(cut);
 		} finally {
 			await fs.rm(repoRoot, { recursive: true, force: true });
 		}
