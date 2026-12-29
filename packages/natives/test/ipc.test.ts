@@ -616,7 +616,9 @@ describe("native IPC", () => {
 // with a file, a link and a directory open to others, which would fail a relocated bind of any other process of the
 // user that ran meanwhile, so they run only where the run has the machine to itself and says so with
 // OMP_TEST_RELOCATION_DIR_ROWS=1 (.github/sami-checks/ts.sh sets it). Each row starts by removing the directory,
-// which fails when it holds anything: another process's socket or lock.
+// which fails when it holds anything: another process's socket or lock. A file or a link at that path is there
+// only while the calls that need it run (whilePlanted), and in one row for the length of its storm; a directory
+// open to others is made private by the call under test, which is what that row is for.
 const relocation = `/tmp/omp-${process.geteuid?.() ?? "none"}`;
 
 /** Removes the relocation directory, a file or a link at its path included; a directory must hold nothing. */
@@ -632,6 +634,22 @@ async function relocatedEndpoint(tag: string): Promise<string> {
 	const endpoint = ipcEndpoint(await tempDir(), `${tag}-${"x".repeat(120)}`);
 	if (!endpoint.startsWith(`${relocation}/`)) throw new Error(`${endpoint} is not in ${relocation}`);
 	return endpoint;
+}
+
+/**
+ * Plants what `plant` leaves at the relocation directory's path, runs `body`, and clears the path again as soon
+ * as it returns, whether it returned or threw. While it is there, a relocated bind or removal of any other
+ * process of this user fails, so the hold is no longer than the calls that need it: the two calls of a row
+ * here, and the whole storm in the one row that storms a link.
+ */
+async function whilePlanted<T>(plant: () => void, body: () => Promise<T>): Promise<T> {
+	clearRelocation();
+	plant();
+	try {
+		return await body();
+	} finally {
+		clearRelocation();
+	}
 }
 
 /** "listening" (the server is closed again), the value a call returned, or the code it rejected with. */
@@ -656,6 +674,8 @@ interface Storm {
 	removals: Record<string, number>;
 	/** A bind after the storm, while its listener still listens. */
 	liveAfter: unknown;
+	/** One line for each child that did not exit 0: its code and the first lines of its standard error. */
+	childFailures: string[];
 	lockLeft: boolean;
 }
 
@@ -677,8 +697,9 @@ fs.writeFileSync(dir + "/ready-" + me, "");
 while (!fs.existsSync(dir + "/go")) await Bun.sleep(1);
 const binds = Array.from({ length: ${each} }, () => IpcServer.listen(${JSON.stringify(endpoint)}, { framing: "lines" }, () => {}));
 const removes = Array.from({ length: ${removers} }, () => ipcRemoveBindLock(${JSON.stringify(endpoint)}));
-const bound = await Promise.allSettled(binds);
-const removed = await Promise.allSettled(removes);
+// Both batches get their handlers now: awaiting the binds first leaves each rejected removal unhandled until
+// then, and an unhandled rejection ends the child, which the row would not see.
+const [bound, removed] = await Promise.all([Promise.allSettled(binds), Promise.allSettled(removes)]);
 const codes = {};
 const removals = {};
 const samples = [];
@@ -713,7 +734,15 @@ for (const x of bound) if (x.status === "fulfilled") await x.value.close();
 			await Bun.sleep(5);
 		}
 	};
-	const total: Storm = { listening: 0, codes: {}, samples: [], removals: {}, liveAfter: undefined, lockLeft: false };
+	const total: Storm = {
+		listening: 0,
+		codes: {},
+		samples: [],
+		removals: {},
+		liveAfter: undefined,
+		childFailures: [],
+		lockLeft: false,
+	};
 	try {
 		for (let i = 0; i < processes; i++) await arrival(`ready-${i}`, `child ${i} never got ready`);
 		await fs.writeFile(path.join(dir, "go"), "");
@@ -732,8 +761,13 @@ for (const x of bound) if (x.status === "fulfilled") await x.value.close();
 		total.liveAfter = await outcome(IpcServer.listen(endpoint, { framing: "lines" }, () => {}));
 	} finally {
 		await fs.writeFile(path.join(dir, "done"), "");
+		// A child that dies takes its binds and removals with it, so a row that reads only what the children
+		// reported can pass on a storm that never happened: every exit status is in the result.
 		for (const child of children) {
-			if ((await child.exited) !== 0) console.log(`storm child: ${await new Response(child.stderr).text()}`);
+			const code = await child.exited;
+			if (code === 0) continue;
+			const why = (await new Response(child.stderr).text()).trim().split("\n").slice(0, 2).join(" ");
+			total.childFailures.push(`exit=${code} ${why}`);
 		}
 	}
 	total.samples = total.samples.slice(0, 3);
@@ -774,12 +808,16 @@ describe.skipIf(isWindows || process.env.OMP_TEST_RELOCATION_DIR_ROWS !== "1")("
 	});
 
 	test("a listen and a removal refuse one that is a file, with EACCES", async () => {
-		clearRelocation();
-		fsSync.writeFileSync(relocation, "not a directory");
 		const endpoint = await relocatedEndpoint("file");
-		const listened = await outcome(IpcServer.listen(endpoint, { framing: "lines" }, () => {}));
-		const removed = await outcome(ipcRemoveBindLock(endpoint));
-		expect({ listened, removed, content: fsSync.readFileSync(relocation, "utf8") }).toEqual({
+		const seen = await whilePlanted(
+			() => fsSync.writeFileSync(relocation, "not a directory"),
+			async () => ({
+				listened: await outcome(IpcServer.listen(endpoint, { framing: "lines" }, () => {})),
+				removed: await outcome(ipcRemoveBindLock(endpoint)),
+				content: fsSync.readFileSync(relocation, "utf8"),
+			}),
+		);
+		expect(seen).toEqual({
 			listened: { code: "EACCES" },
 			removed: { code: "EACCES" },
 			content: "not a directory",
@@ -787,15 +825,19 @@ describe.skipIf(isWindows || process.env.OMP_TEST_RELOCATION_DIR_ROWS !== "1")("
 	});
 
 	test("a listen and a removal refuse one that is a link, and make or remove nothing in its target", async () => {
-		clearRelocation();
 		const target = await tempDir();
-		fsSync.symlinkSync(target, relocation);
 		const endpoint = await relocatedEndpoint("link");
 		const planted = path.join(target, `${path.basename(endpoint)}.bind.lock`);
 		fsSync.writeFileSync(planted, "kept");
-		const listened = await outcome(IpcServer.listen(endpoint, { framing: "lines" }, () => {}));
-		const removed = await outcome(ipcRemoveBindLock(endpoint));
-		expect({ listened, removed, target: fsSync.readdirSync(target).sort() }).toEqual({
+		const seen = await whilePlanted(
+			() => fsSync.symlinkSync(target, relocation),
+			async () => ({
+				listened: await outcome(IpcServer.listen(endpoint, { framing: "lines" }, () => {})),
+				removed: await outcome(ipcRemoveBindLock(endpoint)),
+				target: fsSync.readdirSync(target).sort(),
+			}),
+		);
+		expect(seen).toEqual({
 			listened: { code: "EACCES" },
 			removed: { code: "EACCES" },
 			target: [path.basename(planted)],
@@ -803,13 +845,21 @@ describe.skipIf(isWindows || process.env.OMP_TEST_RELOCATION_DIR_ROWS !== "1")("
 	});
 
 	test("control: binds started together in several processes all refuse one that is a link", async () => {
-		clearRelocation();
 		const target = await tempDir();
-		fsSync.symlinkSync(target, relocation);
-		const result = await storm(await relocatedEndpoint("storm-link"), 4, 10, 0);
-		expect({ listening: result.listening, codes: result.codes, target: fsSync.readdirSync(target) }).toEqual({
+		const endpoint = await relocatedEndpoint("storm-link");
+		const result = await whilePlanted(
+			() => fsSync.symlinkSync(target, relocation),
+			() => storm(endpoint, 4, 10, 0),
+		);
+		expect({
+			listening: result.listening,
+			codes: result.codes,
+			childFailures: result.childFailures,
+			target: fsSync.readdirSync(target),
+		}).toEqual({
 			listening: 0,
 			codes: { EACCES: 40 },
+			childFailures: [],
 			target: [],
 		});
 	}, 120_000);
@@ -822,6 +872,7 @@ describe.skipIf(isWindows || process.env.OMP_TEST_RELOCATION_DIR_ROWS !== "1")("
 			codes: result.codes,
 			samples: result.samples,
 			liveAfter: result.liveAfter,
+			childFailures: result.childFailures,
 			lockLeft: result.lockLeft,
 			mode: (fsSync.statSync(relocation).mode & 0o777).toString(8),
 		}).toEqual({
@@ -829,6 +880,7 @@ describe.skipIf(isWindows || process.env.OMP_TEST_RELOCATION_DIR_ROWS !== "1")("
 			codes: { EADDRINUSE: 179 },
 			samples: [],
 			liveAfter: { code: "EADDRINUSE" },
+			childFailures: [],
 			lockLeft: false,
 			mode: "700",
 		});
@@ -844,6 +896,7 @@ describe.skipIf(isWindows || process.env.OMP_TEST_RELOCATION_DIR_ROWS !== "1")("
 			otherRemovals: Object.keys(result.removals).filter(key => !["true", "false", "EBUSY"].includes(key)),
 			removals: Object.values(result.removals).reduce((sum, count) => sum + count, 0),
 			liveAfter: result.liveAfter,
+			childFailures: result.childFailures,
 			lockLeft: result.lockLeft,
 		}).toEqual({
 			listening: 1,
@@ -852,6 +905,7 @@ describe.skipIf(isWindows || process.env.OMP_TEST_RELOCATION_DIR_ROWS !== "1")("
 			otherRemovals: [],
 			removals: 80,
 			liveAfter: { code: "EADDRINUSE" },
+			childFailures: [],
 			lockLeft: false,
 		});
 	}, 120_000);
