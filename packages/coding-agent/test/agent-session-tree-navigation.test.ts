@@ -26,6 +26,10 @@ describe.skipIf(!e2eApiKey("ANTHROPIC_API_KEY"))("AgentSession tree navigation e
 				treePreparationStarted.resolve();
 				return undefined;
 			}),
+			// A prompt asks the runner these before each turn; each answers as a session with no extension does.
+			emitBeforeAgentStart: vi.fn(async () => undefined),
+			hasHandlersThatMaySwitchModel: vi.fn(() => false),
+			hasSessionApproval: vi.fn(() => false),
 		} as unknown as ExtensionRunner;
 		ctx = await createTestSession({
 			systemPrompt: ["You are a helpful assistant. Reply with just a few words."],
