@@ -2,12 +2,6 @@
 
 ## [Unreleased]
 
-### Changed
-
-- `claimTerminal(driver, restoreOwner, stdinListeners, fatalHandBack)` requires a synchronous restore callback, used for hard exits, signals and a fatal error on a terminal without TSP, so none can overtake terminal restoration; a fatal error on a TSP terminal first gets the asynchronous `fatalHandBack` (DA1 exit fence, pending acknowledgements read) and falls back to the synchronous drain ([#13794](https://github.com/can1357/oh-my-pi/pull/13794) by [@sjawhar](https://github.com/sjawhar)).
-- The status line's event-triggered git reads now back off when `git status` stays slow across consecutive calls, instead of using a fixed minimum interval regardless of cost ([#13405](https://github.com/can1357/oh-my-pi/pull/13405) by [@sjawhar](https://github.com/sjawhar)).
-- A tmux pane whose session has no attached client now animates at most once a second; a keystroke, a resize or an attach restores the full rate, and a terminal whose audience cannot be established keeps it. `TerminalDriver.hasAudience` reports the state ([#17404](https://github.com/can1357/oh-my-pi/pull/17404) by [@sjawhar](https://github.com/sjawhar))
-
 ### Added
 
 - Added `HostOptions.historyCap` (`TermBackendOptions.historyCap`): the terminal renderer hands back to the program, to drop from `main`, each committed transcript block whose every row lies more than the cap plus the screen's rows above the newest committed row, and a replay writes only the committed blocks within that reach.
@@ -20,6 +14,12 @@
 - Added an optional final-output drain callback to `releaseTerminal()`, with a returned disposer, so emergency cleanup can drain a stopped driver's output after terminal ownership is released ([#13794](https://github.com/can1357/oh-my-pi/pull/13794) by [@sjawhar](https://github.com/sjawhar)).
 - Added `HostOptions.exitFlush`, `HistoryFlushOptions` and `EXIT_FLUSH_MAX_ROWS` (2,000) to bound an exiting host's eligible transcript flush without truncating blocks. Non-signal emergency restoration reads the same policy; signals and disconnects always use the cap ([#13799](https://github.com/can1357/oh-my-pi/pull/13799) by [@sjawhar](https://github.com/sjawhar)).
 - Test harnesses can observe input held by the terminal tokenizer through `TokenizerOptions.observePending` without changing key delivery or timers ([#23928](https://github.com/can1357/oh-my-pi/pull/23928) by [@sjawhar](https://github.com/sjawhar)).
+
+### Changed
+
+- `claimTerminal(driver, restoreOwner, stdinListeners, fatalHandBack)` requires a synchronous restore callback, used for hard exits, signals and a fatal error on a terminal without TSP, so none can overtake terminal restoration; a fatal error on a TSP terminal first gets the asynchronous `fatalHandBack` (DA1 exit fence, pending acknowledgements read) and falls back to the synchronous drain ([#13794](https://github.com/can1357/oh-my-pi/pull/13794) by [@sjawhar](https://github.com/sjawhar)).
+- The status line's event-triggered git reads now back off when `git status` stays slow across consecutive calls, instead of using a fixed minimum interval regardless of cost ([#13405](https://github.com/can1357/oh-my-pi/pull/13405) by [@sjawhar](https://github.com/sjawhar)).
+- A tmux pane whose session has no attached client now animates at most once a second; a keystroke, a resize or an attach restores the full rate, and a terminal whose audience cannot be established keeps it. `TerminalDriver.hasAudience` reports the state ([#17404](https://github.com/can1357/oh-my-pi/pull/17404) by [@sjawhar](https://github.com/sjawhar))
 
 ### Fixed
 
