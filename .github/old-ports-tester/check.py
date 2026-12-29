@@ -133,16 +133,27 @@ try:
             subprocess.Popen(["taskset", "-c", cpu, "python3", "-c", "while True: pass"]) for _ in range(busy)
         ]
         time.sleep(0.5)
-        starts = []
-        builtin = []
+        # The tool's first command reads the boot clock and its own start time (fork, in 1/100 s since boot): the
+        # time from the RPC call to the tool's first command, and from the tool's fork to its first command.
+        probe = "/bin/sh -c 'read u _ < /proc/uptime; read -r s < /proc/self/stat; set -- $s; echo U $u ${22}'"
+        begins, forked, whole, builtin = [], [], [], []
         for _ in range(12):
-            for command, into in (("/bin/true", starts), (":", builtin)):
-                t0 = time.monotonic()
-                r = wait(send({"type": "bash", "command": command}))
-                into.append(round((time.monotonic() - t0) * 1000, 1))
-                assert r.get("success"), r
-        med = lambda v: sorted(v)[len(v) // 2]
-        out("start_true_ms", busy=busy, values=starts, max=max(starts), median=med(starts))
+            t0 = time.clock_gettime(time.CLOCK_BOOTTIME)
+            r = wait(send({"type": "bash", "command": probe}))
+            whole.append(round((time.clock_gettime(time.CLOCK_BOOTTIME) - t0) * 1000, 1))
+            assert r.get("success"), r
+            line = next((l for l in (r.get("data") or {}).get("output", "").splitlines() if l.startswith("U ")), None)
+            if line is not None:
+                _, u, ticks = line.split()
+                begins.append(round((float(u) - t0) * 1000, 1))
+                forked.append(round((float(u) - int(ticks) / os.sysconf("SC_CLK_TCK")) * 1000, 1))
+            t0 = time.monotonic()
+            r = wait(send({"type": "bash", "command": ":"}))
+            builtin.append(round((time.monotonic() - t0) * 1000, 1))
+        med = lambda v: sorted(v)[len(v) // 2] if v else None
+        out("tool_begins_ms", busy=busy, note="RPC call sent -> tool's first command (uptime has 10 ms steps)", values=begins, max=max(begins, default=None), median=med(begins))
+        out("fork_to_first_command_ms", busy=busy, note="tool's fork -> its first command (10 ms steps)", values=forked, max=max(forked, default=None), median=med(forked))
+        out("whole_call_ms", busy=busy, values=whole, max=max(whole), median=med(whole))
         out("builtin_colon_ms", busy=busy, values=builtin, max=max(builtin), median=med(builtin))
         cancels = []
         for _ in range(5):
