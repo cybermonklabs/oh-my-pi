@@ -26,7 +26,7 @@ OFFSETS = (0.03, 0.1, 0.2, 0.3, 0.45, 0.6, 0.8, 1.0, 1.3, 1.7, 2.2, 3.0)
 
 class Model:
     def __init__(self):
-        self.seen = []
+        self.seen, self.all = [], set()
         outer = self
 
         class Handler(http.server.BaseHTTPRequestHandler):
@@ -45,7 +45,10 @@ class Model:
                         texts.append(c if isinstance(c, str) else "\n".join(x.get("text", "") for x in c if x.get("type") == "text"))
                 own = [re.sub(r"<system-reminder>.*?</system-reminder>", "", x, flags=re.S).strip() for x in texts]
                 own = [x for x in own if x]
-                outer.seen.append(own[-1] if own else "")
+                # omp's own calls that predict the user's next message are no prompt of the user.
+                if own and "<composer-prediction>" not in own[-1]:
+                    outer.seen.append(own[-1])
+                    outer.all.update(own)
                 chunk = lambda d, f: {"id": "x", "object": "chat.completion.chunk", "created": 0, "model": "m", "choices": [{"index": 0, "delta": d, "finish_reason": f}]}
                 usage = {**chunk({}, None), "choices": [], "usage": {"prompt_tokens": 9, "completion_tokens": 1, "total_tokens": 10}}
                 out = "".join("data: " + json.dumps(x) + "\n\n" for x in (chunk({"role": "assistant", "content": "ANSWER"}, None), chunk({}, "stop"), usage)) + "data: [DONE]\n\n"
@@ -96,7 +99,7 @@ def after(began, offset):
     time.sleep(max(0, began + offset - time.time()))
 
 
-def settle(t, model, n, seconds):
+def settle(t, model, n, seconds, whole=None):
     """What was sent without a further key, then what one more Enter sends."""
     time.sleep(seconds)
     alone = model.seen[n:]
@@ -104,20 +107,32 @@ def settle(t, model, n, seconds):
     m = len(model.seen)
     t.keys("Enter")
     time.sleep(1.5)
-    return {"sent": alone, "one more Enter sends": model.seen[m:], "screen": screen[-9:]}
+    more = model.seen[m:]
+    if whole is None:
+        return {"sent": alone, "one more Enter sends": more, "screen": screen[-9:]}
+    # A long paste may first open a menu that asks how to take it.
+    if not alone and not more:
+        t.keys("Enter")
+        time.sleep(2.5)
+        more = model.seen[m:]
+    got = "\n".join(model.all)
+    lines = whole.splitlines()
+    return {"sent": [x[:200] for x in alone[:3]], "messages sent by themselves": len(alone), "then sent with Enter": [x[:120] + " ... " + x[-80:] for x in more[:3]],
+            "lines": len(lines), "lines in no message": sum(x not in got for x in lines), "screen": screen[-9:]}
 
 
-def starts(case, model, act, args=(), config=None, stored=False, offsets=OFFSETS, seconds=6, wanted=None):
+def starts(case, model, act, args=(), config=None, stored=False, offsets=OFFSETS, seconds=6, wanted=None, whole=None):
     tries = []
     for offset in offsets:
         t = None
         try:
             t = term(re.sub(r"\W+", "-", f"{case}-{offset}"), model, config, stored)
             n = len(model.seen)
+            model.all.clear()
             began = launch(t, *args)
             after(began, offset)
             act(t)
-            tries.append({"offset": offset, **settle(t, model, n, seconds)})
+            tries.append({"offset": offset, **settle(t, model, n, seconds, whole)})
         except Exception as e:
             tries.append({"offset": offset, "error": f"{type(e).__name__}: {e}"[:500]})
         finally:
@@ -231,8 +246,12 @@ def main():
     paths(model)
     starts("a prompt and Enter during a start", model, typed, wanted=exactly)
     starts("a prompt and Enter, then more text", model, edited, wanted=never_joined)
-    starts("a paste of two lines that ends with a line feed", model, paste("pasted one\npasted two\n"), wanted=nothing)
-    starts("a paste of 200 lines", model, paste(long), wanted=nothing)
+    starts("a paste of two lines that ends with a line feed", model, paste("pasted one\npasted two\n"), wanted=nothing, whole="pasted one\npasted two\n")
+    starts("a paste of one line that ends with a line feed", model, paste("pasted alone\n"), whole="pasted alone\n")
+    starts("a paste of two lines without a line feed at the end", model, paste("pasted one\npasted two"), wanted=nothing, whole="pasted one\npasted two")
+    starts("a paste of 200 lines", model, paste(long), wanted=nothing, whole=long)
+    huge = "".join(f"pasted line {n:04d} of a text that nobody wants to send yet\n" for n in range(5000))
+    starts("a paste of 5,000 lines", model, paste(huge), wanted=nothing, whole=huge, seconds=12)
     starts("a prompt and Enter, --continue with a long session", model, typed, args=("--continue",), stored=True, wanted=exactly, seconds=9)
     starts("a prompt and Enter, then more text, --continue with a long session", model, edited, args=("--continue",), stored=True, wanted=never_joined, seconds=9)
     starts("a prompt and Enter, the very first start with its setup", model, typed, config={"setupVersion": 0, "startup": {"setupWizard": True}}, wanted=nothing)

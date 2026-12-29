@@ -125,7 +125,9 @@ def attempt(template, model, offset):
     model.log.clear()
     try:
         t.start()
-        t.omp()
+        # By its file: --continue may pick another session, and an empty one looks like a start that hangs.
+        t.keys(" ".join([*OMP, "--no-lsp", "--no-extensions", "--resume", str(stored(t.home)[0])]), literal=True)
+        t.keys("Enter")
         t.wait("the main session", lambda: "AFTER-THE-CUT" in t.everything(), 90)
         time.sleep(1.5)
         t.keys("GO-NOW", literal=True)
@@ -168,10 +170,20 @@ def attempt(template, model, offset):
             (RES / f"race-{VARIANT}-{offset}.txt").write_text("\n".join(lines[max(0, len(lines) - 120):]))
         return got
     except RuntimeError as e:
-        (RES / f"race-{VARIANT}-{offset}-stuck.txt").write_text(t.screen())
+        logs = sorted((t.home / ".omp").rglob("*.log"))
+        (RES / f"race-{VARIANT}-{offset}-stuck.txt").write_text(
+            t.everything()[-20000:] + "\n--- sessions\n" + "\n".join(f"{f} {f.stat().st_size}" for f in (t.home / ".omp" / "agent" / "sessions").rglob("*.jsonl"))
+            + "".join(f"\n--- {f}\n{f.read_text(errors='replace')[-6000:]}" for f in logs[-3:]))
         return {"offset": offset, "error": str(e)[:700], "answers": [x["answer"] for x in model.log if "answer" in x]}
     finally:
         model.release.set()
+        out = subprocess.run(["ps", "-eo", "pid="], capture_output=True, text=True).stdout
+        for pid in map(int, out.split()):
+            try:
+                if f"HOME={t.home}\0" in Path(f"/proc/{pid}/environ").read_text(errors="replace") and pid != os.getpid():
+                    os.kill(pid, 9)
+            except OSError:
+                pass
         t.stop()
         time.sleep(1)
 
@@ -200,6 +212,8 @@ def main():
         for offset in (-3, 0, 0.05, 0.1, 0.15, 0.2, 0.3, 0.4, 0.5, 0.6, 0.8, 1.0, 1.3, 1.6, 2.0, 3.0):
             tries.append(attempt(template, model, offset))
             say("   ", json.dumps(tries[-1]))
+            if len(tries) == 2 and all("error" in x for x in tries):
+                break
         done = [x for x in tries if "error" not in x and x["dividers"]]
         add("two replies and a compaction around a return to the main session", tries=len(tries), read=len(done),
             with_a_message_below_the_divider=sum(x["BEHIND below the last divider"] > 0 for x in done), each=tries)
