@@ -4,6 +4,7 @@ import { isEnoent } from "@oh-my-pi/pi-utils";
 import { LRUCache } from "@oh-my-pi/pi-utils/lru";
 import localDoc from "../prompts/internal-urls/local.md" with { type: "text" };
 import { AgentRegistry } from "../registry/agent-registry";
+import { artifactDirectoryCopyPending, awaitArtifactDirectoryCopied } from "../session/artifact-copies";
 import { spillCopyFilter, SPILL_RECORD } from "../session/spill-record";
 import {
 	buildDirectoryResource,
@@ -237,7 +238,7 @@ export interface LocalFileEntry {
  * symlinks, so each entry is a real file inside the root.
  */
 export async function listLocalFiles(options: LocalProtocolOptions): Promise<LocalFileEntry[]> {
-	const root = path.resolve(resolveLocalRoot(options));
+	const root = await readyLocalRoot(options);
 	let names: string[];
 	try {
 		names = await listFilesRecursively(root);
@@ -271,6 +272,8 @@ export async function listLocalFiles(options: LocalProtocolOptions): Promise<Loc
  */
 export async function copyLocalArtifacts(sourceRoot: string, destinationRoot: string): Promise<void> {
 	if (sourceRoot === destinationRoot) return;
+	await awaitArtifactDirectoryCopied(sourceRoot);
+	await awaitArtifactDirectoryCopied(destinationRoot);
 
 	let sourceRootStat: { isDirectory(): boolean };
 	try {
@@ -353,14 +356,25 @@ type ResolvedLocalTarget =
 	| { kind: "directory"; path: string }
 	| { kind: "file"; path: string; size: number };
 
+export async function readyLocalRoot(options: LocalProtocolOptions, signal?: AbortSignal): Promise<string> {
+	const directory = options.getArtifactsDir?.();
+	const root = path.resolve(resolveLocalRoot({ ...options, getArtifactsDir: () => directory ?? null }));
+	await awaitArtifactDirectoryCopied(directory ?? root, signal);
+	return root;
+}
+
 /**
  * Resolve a local:// URL to its on-disk target with realpath + containment
  * checks on the root, parent, and target so symlinks cannot escape the session
  * local root. Does NOT read or decode file contents — callers decide how to
  * consume the resolved path.
  */
-async function resolveLocalTarget(url: InternalUrl, opts: LocalProtocolOptions): Promise<ResolvedLocalTarget> {
-	const localRoot = path.resolve(resolveLocalRoot(opts));
+async function resolveLocalTarget(
+	url: InternalUrl,
+	opts: LocalProtocolOptions,
+	signal?: AbortSignal,
+): Promise<ResolvedLocalTarget> {
+	const localRoot = await readyLocalRoot(opts, signal);
 	await fs.mkdir(localRoot, { recursive: true });
 
 	let resolvedRoot: string;
@@ -408,8 +422,9 @@ async function locateLocalTarget(
 	url: InternalUrl,
 	opts: LocalProtocolOptions,
 	create: boolean,
+	signal?: AbortSignal,
 ): Promise<string | null> {
-	const localRoot = path.resolve(resolveLocalRoot(opts));
+	const localRoot = await readyLocalRoot(opts, signal);
 	const relativePath = extractRelativePath(url);
 	const targetPath = relativePath ? path.resolve(localRoot, relativePath) : localRoot;
 	ensureWithinRoot(targetPath, localRoot, "local", url.href);
@@ -520,7 +535,7 @@ export class LocalProtocolHandler implements ProtocolHandler {
 			throw new Error("No session - local:// unavailable");
 		}
 
-		const resolved = await resolveLocalTarget(url, opts);
+		const resolved = await resolveLocalTarget(url, opts, context?.signal);
 		if (resolved.kind === "listing") {
 			return buildListing(url, resolved.root);
 		}
@@ -536,13 +551,15 @@ export class LocalProtocolHandler implements ProtocolHandler {
 		if (!opts) {
 			throw new Error("No session - local:// unavailable");
 		}
-		return locateLocalTarget(url, opts, options?.create === true);
+		return locateLocalTarget(url, opts, options?.create === true, context?.signal);
 	}
 
 	locateSync(url: InternalUrl, context?: ResolveContext): string | undefined {
 		const opts = LocalProtocolHandler.resolveOptions(context);
 		if (!opts) return undefined;
 		try {
+			const directory = opts.getArtifactsDir?.();
+			if (directory && artifactDirectoryCopyPending(directory)) return undefined;
 			return resolveLocalUrlToPath(url, opts);
 		} catch {
 			return undefined;
@@ -556,7 +573,7 @@ export class LocalProtocolHandler implements ProtocolHandler {
 	async complete(_query?: string, context?: ResolveContext): Promise<UrlCompletion[]> {
 		const opts = LocalProtocolHandler.resolveOptions(context);
 		if (!opts) return [];
-		const localRoot = path.resolve(resolveLocalRoot(opts));
+		const localRoot = await readyLocalRoot(opts, context?.signal);
 		try {
 			const files = await listCompletionFiles(localRoot);
 			return files.map(value => ({ value }));

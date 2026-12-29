@@ -20297,7 +20297,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#carrySubagentTree(sourceSessionId);
 			this.#followSessionCopy(sourceSessionId);
 
-			await forkResult.artifactsCopied;
+			// The fork already switched journals: a failed copy leaves it with the files already copied, and a warning.
+			const copyFailure = await forkResult.artifactsCopied?.then(
+				() => undefined,
+				(error: unknown) => toError(error),
+			);
 
 			// Update agent session ID
 			this.#freshProviderSessionId = undefined;
@@ -20321,6 +20325,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				});
 			}
 
+			if (copyFailure) {
+				this.emitNotice(
+					"warning",
+					`The fork could not copy every session artifact: ${copyFailure.message}`,
+					"fork",
+				);
+			}
 			return true;
 		} finally {
 			if (advisorRecordersDetached) this.#advisors.reattachRecorderFeeds();
@@ -23394,7 +23405,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				// after the idle check. It still belongs to the pre-branch context.
 				this.#promptGeneration++;
 				imageDrops = recordedImageDrops(this.sessionManager.getEntries());
-				this.sessionManager.createBranchedSession(leafId, { trigger: "btw", subagentTree: { cost: 0 } });
+				this.sessionManager.createBranchedSession(leafId, {
+					trigger: "btw",
+					copyArtifacts: true,
+					subagentTree: this.getSubagentTreeSpend(),
+				});
+				this.#carrySubagentTree(sessionId);
+				this.#hydrateWhenCopyLands();
 				await this.#secrets.load(this.sessionManager.readReducer(secretIdsReducer));
 				this.#bash.markSessionTransition(bashTransition);
 				this.#advisors.clearCost();

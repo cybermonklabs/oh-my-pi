@@ -66,7 +66,12 @@ import {
 } from "../secrets/session-store-mask";
 import { HINDSIGHT_APPEND_PENDING_ENTRY_TYPE } from "../hindsight/append-entry";
 import { carryRetainPosition, HINDSIGHT_RETAIN_PENDING_ENTRY_TYPE } from "../hindsight/retain-entry";
-import { PARENT_MOVE_WAIT_MS, reserveArtifactCopy, trackArtifactCopy } from "./artifact-copies";
+import {
+	type ArtifactCopy,
+	awaitSessionArtifactsCopied,
+	PARENT_MOVE_WAIT_MS,
+	reserveArtifactCopy,
+} from "./artifact-copies";
 import { ArtifactManager, type ArtifactManagerApi } from "./artifacts";
 import { type BlobPutOptions, type BlobPutResult, BlobStore, lazyImageDataSync } from "./blob-store";
 import {
@@ -340,7 +345,6 @@ import {
 	restoreTranscripts,
 	type TranscriptPlacement,
 } from "./session-transcript-tree";
-import { isSessionSpillRoot, spillCopyFilter } from "./spill-record";
 import {
 	additionalWorkspaceDirectories,
 	normalizeSessionWorkspace,
@@ -524,90 +528,41 @@ function sameJournal(storage: SessionStorage, a: string, b: string): boolean {
 	return storage instanceof FileSessionStorage ? isSameJournalFile(a, b) : a === b;
 }
 
-/**
- * Copy a session's artifact directory to another session, matching interactive
- * `/fork`. Never overwrites: a destination file written while the copy runs
- * (a session that already moved and kept working) wins over the source's copy.
- * The directory on disk holds tool artifacts; the subagent transcripts nested
- * in it are copied through `storage`, which holds them as rows under
- * `session.storage: sql` (under file storage the directory copy already
- * placed them, and the storage pass finds nothing left to do). Failures are
- * logged, never thrown. A reader of the destination's artifacts waits for the
- * copy while it runs (`awaitSessionArtifactsCopied` in `./artifact-copies`).
- */
-export function copySessionArtifacts(
+/** Reserve before publishing the journal. With a keyed store both the disk tree and its transcript rows must land. */
+function reserveSessionArtifactCopy(
+	sourceSessionFile: string,
+	destinationSessionFile: string,
+	storage: SessionStorage,
+	before?: Promise<void>,
+): ArtifactCopy | undefined {
+	// A session reached through a symlink keeps its artifacts beside the real journal.
+	let realSource = sourceSessionFile;
+	try {
+		realSource = fs.realpathSync(sourceSessionFile);
+	} catch {}
+	const sourceDir = artifactsDirectoryFor(realSource);
+	const indexed = !(storage instanceof FileSessionStorage);
+	const sourceKey = artifactsDirectoryFor(indexed ? sourceSessionFile : realSource);
+	const destinationDir = artifactsDirectoryFor(destinationSessionFile);
+	if (!sourceDir || !sourceKey || !destinationDir || sameSessionKey(storage, sourceKey, destinationDir)) return;
+	return reserveArtifactCopy(sourceDir, destinationDir, {
+		before,
+		copyIndexed: indexed
+			? async () => {
+					await copyTranscriptTree(storage, sourceKey, destinationDir, "*");
+				}
+			: undefined,
+	});
+}
+
+export async function copySessionArtifacts(
 	sourceSessionFile: string,
 	destinationSessionFile: string,
 	storage: SessionStorage = defaultSessionStorage(),
 ): Promise<void> {
-	return trackArtifactCopy(
-		destinationSessionFile,
-		copyArtifactsInto(sourceSessionFile, destinationSessionFile, storage),
-	);
-}
-
-async function copyArtifactsInto(
-	sourceSessionFile: string,
-	destinationSessionFile: string,
-	storage: SessionStorage,
-): Promise<void> {
-	// Artifacts sit beside the journal's real name: a session reached through a
-	// symlink keeps them next to the link's target, not next to the link.
-	let realSource = sourceSessionFile;
-	try {
-		realSource = await fs.promises.realpath(sourceSessionFile);
-	} catch {}
-	const sourceArtifactsDir = artifactsDirectoryFor(realSource);
-	// Disk artifacts still follow the real journal, but stored transcripts follow the exact key on keyed stores.
-	const sourceStoredDir = artifactsDirectoryFor(
-		storage instanceof FileSessionStorage ? realSource : sourceSessionFile,
-	);
-	const destinationArtifactsDir = artifactsDirectoryFor(destinationSessionFile);
-	if (!sourceArtifactsDir || !sourceStoredDir || !destinationArtifactsDir) return;
-	// One stored tree for both keys: nothing to copy. On a store that keeps keys as given, a relative key's tree
-	// copies to the absolute key it resolves to, while the one directory on disk both name is left as it is.
-	if (sameSessionKey(storage, sourceStoredDir, destinationArtifactsDir)) return;
-	try {
-		if (
-			path.resolve(sourceArtifactsDir) !== path.resolve(destinationArtifactsDir) &&
-			(await fs.promises.stat(sourceArtifactsDir)).isDirectory()
-		) {
-			// Create the destination first and merge into it: Bun's `cp` fails with
-			// EEXIST when another writer (the moved session's artifact manager,
-			// `local://`) creates the directory while the copy is starting.
-			await fs.promises.mkdir(destinationArtifactsDir, { recursive: true });
-			await fs.promises.cp(sourceArtifactsDir, destinationArtifactsDir, {
-				recursive: true,
-				force: false,
-				errorOnExist: false,
-				filter: spillCopyFilter(directory => isSessionSpillRoot(sourceArtifactsDir, directory)),
-			});
-		}
-	} catch (error) {
-		if (!isEnoent(error)) {
-			logger.warn("Failed to copy session artifacts", {
-				sourceArtifactsDir,
-				destinationArtifactsDir,
-				error: toError(error).message,
-			});
-		}
-	}
-	try {
-		// A key-indexed storage keeps the session's draft as a row beside the
-		// transcripts; under file storage the directory copy above carried it.
-		await copyTranscriptTree(
-			storage,
-			sourceStoredDir,
-			destinationArtifactsDir,
-			storage instanceof FileSessionStorage ? "*.jsonl" : "*",
-		);
-	} catch (error) {
-		logger.warn("Failed to copy subagent transcripts", {
-			sourceArtifactsDir: sourceStoredDir,
-			destinationArtifactsDir,
-			error: toError(error).message,
-		});
-	}
+	const copy = reserveSessionArtifactCopy(sourceSessionFile, destinationSessionFile, storage);
+	copy?.start();
+	await copy?.done;
 }
 
 /**
@@ -3188,6 +3143,8 @@ export class SessionManager {
 	 * {@link #moveOffSessionFile}, {@link createBranchedSession}). Never rejects.
 	 */
 	#pendingArtifactCopy: { sessionFile: string; done: Promise<void> } | undefined;
+	/** Why {@link SessionManager.forkFrom} could not copy every artifact into this fork, if it could not. */
+	#forkArtifactCopyFailure: Error | undefined;
 
 	private constructor(
 		cwd: string,
@@ -4743,14 +4700,11 @@ export class SessionManager {
 		const overtaken = this.#artifactManager;
 		this.#artifactManager = null;
 		this.#artifactManagerLocalRoot = null;
-		const copied = overtaken
-			? trackArtifactCopy(
-					to,
-					overtaken.settled().then(() => copySessionArtifacts(from, to, this.#storage)),
-				)
-			: copySessionArtifacts(from, to, this.#storage);
+		const copy = reserveSessionArtifactCopy(from, to, this.#storage, overtaken?.settled());
+		copy?.start();
+		const copied = copy?.settled ?? Promise.resolve();
 		this.#pendingArtifactCopy = { sessionFile: to, done: copied };
-		sessionMoveOffs.set(path.resolve(from), { to: path.resolve(to), copied: this.#pendingArtifactCopy.done });
+		sessionMoveOffs.set(path.resolve(from), { to: path.resolve(to), copied });
 		this.#movedOffFrom.add(path.resolve(from));
 		// The unpublished boundary follows its sibling until that sibling's first publication is confirmed.
 		this.#rememberBreadcrumb(this.#cwd, to, this.#breadcrumbFresh);
@@ -9854,22 +9808,23 @@ export class SessionManager {
 		this.#rememberBreadcrumb(this.#cwd, this.#sessionFile);
 		this.#resetJournalProvenance(undefined, undefined, { copiedFrom: this.#journal });
 
-		const reservedCopy = options?.copyArtifacts ? reserveArtifactCopy(this.#sessionFile) : undefined;
-		if (reservedCopy) this.#pendingArtifactCopy = reservedCopy;
+		const reservedCopy = options?.copyArtifacts
+			? reserveSessionArtifactCopy(oldSessionFile, this.#sessionFile, this.#storage)
+			: undefined;
+		const pendingCopy = reservedCopy && { sessionFile: this.#sessionFile, done: reservedCopy.settled };
+		if (pendingCopy) this.#pendingArtifactCopy = pendingCopy;
 		try {
 			await this.#rewriteAtomically();
 		} catch (error) {
-			reservedCopy?.settle();
-			if (reservedCopy && this.#pendingArtifactCopy === reservedCopy) {
+			reservedCopy?.cancel();
+			if (pendingCopy && this.#pendingArtifactCopy === pendingCopy) {
 				this.#pendingArtifactCopy = undefined;
 				this.#artifactManager = null;
 				this.#artifactManagerLocalRoot = null;
 			}
 			throw error;
 		}
-		if (reservedCopy) {
-			reservedCopy.settle(copySessionArtifacts(oldSessionFile, this.#sessionFile, this.#storage));
-		}
+		reservedCopy?.start();
 		const artifactsCopied = reservedCopy?.done;
 		this.#notifySessionFileChanged(oldSessionFile);
 		return { oldSessionFile, newSessionFile: this.#sessionFile, artifactsCopied };
@@ -10093,6 +10048,9 @@ export class SessionManager {
 			if (this.#persist && this.#sessionFile) {
 				this.#storage.ensureDirSync(nextSessionDir);
 				await this.#drainAndCloseWriter();
+				const pendingCopy = this.#pendingArtifactCopy;
+				if (pendingCopy?.sessionFile === this.#sessionFile) await pendingCopy.done;
+				await awaitSessionArtifactsCopied(this.#sessionFile);
 				this.#clearDiskError();
 				relocationToken = this.#beginWholeWrite();
 				this.#relocationWriteToken = relocationToken;
@@ -12387,6 +12345,14 @@ export class SessionManager {
 		return this.#diskFailure !== undefined;
 	}
 
+	/**
+	 * Why {@link SessionManager.forkFrom} could not copy every artifact into this fork: the fork opens with the files
+	 * already copied, and a caller that holds the only other copy of the artifacts can refuse it.
+	 */
+	getForkArtifactCopyFailure(): Error | undefined {
+		return this.#forkArtifactCopyFailure;
+	}
+
 	getArtifactsDir(): string | null {
 		if (this.#adoptedArtifactManager) return this.#adoptedArtifactManager.sessionDir;
 		return artifactsDirectoryFor(this.#sessionFile);
@@ -14351,15 +14317,20 @@ export class SessionManager {
 
 		this.#sessionFile = newSessionFile;
 		this.#durable = undefined;
-		if (options?.copyArtifacts && sourceSessionFile) {
-			this.#pendingArtifactCopy = {
-				sessionFile: newSessionFile,
-				done: copySessionArtifacts(sourceSessionFile, newSessionFile, this.#storage),
-			};
-		}
+		const reservedCopy =
+			options?.copyArtifacts && sourceSessionFile
+				? reserveSessionArtifactCopy(sourceSessionFile, newSessionFile, this.#storage)
+				: undefined;
+		if (reservedCopy) this.#pendingArtifactCopy = { sessionFile: newSessionFile, done: reservedCopy.settled };
 		this.#expectedDiskSize = null;
 		this.#oversizedLines = new Set();
-		this.#rewriteSynchronously();
+		try {
+			this.#rewriteSynchronously();
+		} catch (error) {
+			reservedCopy?.cancel();
+			throw error;
+		}
+		reservedCopy?.start();
 		carryRetainPosition(this, sourceEntries);
 		this.#rememberBreadcrumb(this.#cwd, newSessionFile);
 		this.#notifySessionFileChanged(sourceSessionFile);
@@ -14668,20 +14639,23 @@ export class SessionManager {
 			}
 		}
 		// A reader of the fork's artifacts waits from before its file is written until they are copied in.
-		const reservedCopy = options?.copyArtifacts !== false ? reserveArtifactCopy(manager.#sessionFile!) : undefined;
+		const reservedCopy =
+			options?.copyArtifacts !== false
+				? reserveSessionArtifactCopy(sourcePath, manager.#sessionFile!, storage)
+				: undefined;
 		try {
 			await manager.#writeNewSessionFile();
-			if (reservedCopy) {
-				const copied = copySessionArtifacts(sourcePath, manager.#sessionFile!, storage);
-				reservedCopy.settle(copied);
-				await copied;
-			}
 		} catch (error) {
-			reservedCopy?.settle();
+			reservedCopy?.cancel();
 			// No caller gets the fork to close, so the store its load opened closes now, not at a collection.
 			manager.#releaseColdStore();
 			throw error;
 		}
+		reservedCopy?.start();
+		// The fork's journal is written: a failed copy is logged and leaves the fork with the files already copied.
+		await reservedCopy?.done.catch(error => {
+			manager.#forkArtifactCopyFailure = toError(error);
+		});
 		return manager;
 	}
 

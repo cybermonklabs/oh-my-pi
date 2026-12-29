@@ -63,7 +63,12 @@ export async function isSessionSpillRoot(sessionDir: string, directory: string):
 	return true;
 }
 
-async function copySpillExclusively(stage: string, destination: string, staged: BigIntStats): Promise<BigIntStats> {
+/** Copy `stage` to a new file at `destination`, and return the identity of the file this call created. */
+export async function copySpillExclusively(
+	stage: string,
+	destination: string,
+	staged: BigIntStats,
+): Promise<BigIntStats> {
 	const handle = await fs.open(destination, "wx", Number(staged.mode & 0o777n));
 	try {
 		const written = await Bun.write(Bun.file(handle.fd), Bun.file(stage));

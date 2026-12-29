@@ -2237,7 +2237,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 					ready,
 					notify: notifySource,
 					env: { ...seed.env, ...sessionEnv },
-					seed: (await shellMounts(sessionResolveContext(this.session), approvalTier)) + seed.script,
+					seed: (await shellMounts(sessionResolveContext(this.session, { signal }), approvalTier)) + seed.script,
 				},
 				signal,
 				ready === undefined ? undefined : ctx?.toolCall?.steeringSignal,

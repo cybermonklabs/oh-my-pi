@@ -20,6 +20,11 @@ function safeSessionId(options: LocalProtocolOptions): string {
 	return safe && safe !== "." && safe !== ".." ? safe : "session";
 }
 
+/** The folder holding the `local://` roots that sit outside any session's artifacts: no artifact copy targets them. */
+export function temporaryLocalRootBase(): string {
+	return path.join(os.tmpdir(), "omp-local");
+}
+
 /** Resolve the session-scoped local:// root, shortening long Windows artifact paths before writes hit MAX_PATH. */
 export function resolveLocalRoot(options: LocalProtocolOptions, platform: NodeJS.Platform = process.platform): string {
 	const artifactsDir = options.getArtifactsDir?.();
@@ -29,5 +34,5 @@ export function resolveLocalRoot(options: LocalProtocolOptions, platform: NodeJS
 	}
 
 	// Key long Windows paths by session ID so spills remain accessible after a session moves.
-	return path.join(os.tmpdir(), "omp-local", safeSessionId(options));
+	return path.join(temporaryLocalRootBase(), safeSessionId(options));
 }

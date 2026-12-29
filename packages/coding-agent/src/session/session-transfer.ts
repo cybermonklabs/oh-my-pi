@@ -31,6 +31,7 @@ import transferArrivedTemplate from "../prompts/session/transfer-arrived.md" wit
 import transferDepartedTemplate from "../prompts/session/transfer-departed.md" with { type: "text" };
 import transferStaleForkTemplate from "../prompts/session/transfer-stale-fork.md" with { type: "text" };
 import { replaceFileAtomically } from "../utils/atomic-file";
+import { awaitArtifactDirectoryCopied, isArtifactCopyBookkeeping, nestedArtifactCopyTarget } from "./artifact-copies";
 import { BLOB_HASH_RE, BLOB_PREFIX, BlobStore } from "./blob-store";
 import type { FileEntry, SessionEntry, SessionHeader } from "./session-entries";
 import { findSessionFiles } from "./session-listing";
@@ -309,17 +310,29 @@ async function* digestedChunks(chunks: AsyncIterable<Uint8Array>, digest: Bun.SH
 
 /** Files under `dir` as `/`-separated relative paths, sorted; empty when `dir` does not exist. Symlinks are skipped. */
 async function listFilesRecursive(dir: string): Promise<string[]> {
+	await awaitArtifactDirectoryCopied(dir);
 	const files: string[] = [];
 	const walk = async (relative: string): Promise<void> => {
+		const directory = path.join(dir, relative);
 		let entries: fs.Dirent[];
 		try {
-			entries = await fs.promises.readdir(relative ? path.join(dir, relative) : dir, { withFileTypes: true });
+			entries = await fs.promises.readdir(directory, { withFileTypes: true });
 		} catch (error) {
 			if (relative === "" && (isEnoent(error) || isEnotdir(error))) return;
 			throw error;
 		}
+		const nestedCopies = entries.flatMap(entry => {
+			if (!isArtifactCopyBookkeeping(dir, path.join(directory, entry.name))) return [];
+			const target = nestedArtifactCopyTarget(directory, entry.name);
+			return target ? [target] : [];
+		});
+		if (nestedCopies.length > 0) {
+			await Promise.all(nestedCopies.map(target => awaitArtifactDirectoryCopied(target)));
+			entries = await fs.promises.readdir(directory, { withFileTypes: true });
+		}
 		entries.sort((left, right) => (left.name < right.name ? -1 : left.name > right.name ? 1 : 0));
 		for (const entry of entries) {
+			if (isArtifactCopyBookkeeping(dir, path.join(directory, entry.name))) continue;
 			const child = relative ? `${relative}/${entry.name}` : entry.name;
 			if (entry.isDirectory()) await walk(child);
 			else if (entry.isFile()) files.push(child);
@@ -690,6 +703,12 @@ async function placeSession(
 	try {
 		manager = await open();
 		placed = manager.getSessionFile();
+		// The unpack's staging folder holds the only other copy of the archive's artifacts, and it goes after this.
+		const copyFailure = manager.getForkArtifactCopyFailure();
+		if (copyFailure) {
+			await manager.close();
+			throw copyFailure;
+		}
 		const id = manager.getSessionId();
 		try {
 			await appendTransferNotice(manager, arrival);

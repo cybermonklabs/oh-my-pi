@@ -33,7 +33,7 @@ import { formatModelRoleAlias, roleCandidatePool } from "../../config/model-role
 import { cfgCycleOrder } from "../../config/model-settings";
 import { isSettingsInitialized, settings } from "../../config/settings";
 import { parseFileSlashInvocation, renderFileSlashCommand } from "../../extensibility/slash-commands";
-import { InternalUrlRouter, resolveLocalRoot } from "../../internal-urls";
+import { InternalUrlRouter, readyLocalRoot } from "../../internal-urls";
 import { agentMesh } from "../../irc/mesh";
 import { invokeSkillCommandFromText, isKnownSkillCommand } from "../../modes/skill-command";
 import type { InteractiveModeContext, SubmittedUserInput } from "../../modes/types";
@@ -3600,10 +3600,18 @@ export class InputController {
 		try {
 			// Mirror the exact mapping the read tool's local:// resolver uses so a later
 			// `read local://paste-N.md` lands on the file written here.
-			const localRoot = resolveLocalRoot({
-				getArtifactsDir: () => this.ctx.sessionManager.getArtifactsDir(),
-				getSessionId: () => this.ctx.sessionManager.getSessionId(),
+			const sessionId = this.ctx.sessionManager.getSessionId();
+			const directory = this.ctx.sessionManager.getArtifactsDir();
+			const localRoot = await readyLocalRoot({
+				getArtifactsDir: () => directory,
+				getSessionId: () => sessionId,
 			});
+			if (
+				sessionId !== this.ctx.sessionManager.getSessionId() ||
+				directory !== this.ctx.sessionManager.getArtifactsDir()
+			) {
+				throw new Error("The session changed while its local files were getting ready");
+			}
 			let name: string;
 			let filePath: string;
 			do {

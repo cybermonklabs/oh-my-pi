@@ -137,6 +137,34 @@ describe("omp session unpack against a local copy", () => {
 		expect(await userTexts(file)).toEqual(["first", "laptop work"]);
 	});
 
+	it("refuses a forked unpack whose artifacts could not all be copied, and leaves no fork", async () => {
+		const session = SessionManager.create(dirs.cwd);
+		await appendTurn(session, "first");
+		const file = session.getSessionFile()!;
+		await Bun.write(path.join(file.slice(0, -".jsonl".length), "worker.md"), "laptop output");
+		await packSession(file, path.join(dirs.dir, "out.tar"));
+		await appendTurn(await SessionManager.open(file), "laptop work");
+		await continueOnCloud();
+		// Journals and artifact folders; lock sidecars (dot files) stay behind every open session.
+		const sessionsListing = () =>
+			fs
+				.readdirSync(path.dirname(file))
+				.filter(name => !name.startsWith("."))
+				.sort();
+		const before = sessionsListing();
+		expect(before).toEqual([path.basename(file), path.basename(file, ".jsonl")].sort());
+		vi.spyOn(fs.promises, "cp").mockRejectedValue(
+			Object.assign(new Error("No space left on device"), { code: "ENOSPC" }),
+		);
+
+		await expect(unpackSession(path.join(dirs.dir, "back.tar"), { cwd: dirs.cwd })).rejects.toMatchObject({
+			code: "ENOSPC",
+		});
+		expect(sessionsListing()).toEqual(before);
+		expect(fs.existsSync(path.join(dirs.dir, "back.tar"))).toBe(true);
+		expect(await userTexts(file)).toEqual(["first", "laptop work"]);
+	});
+
 	it("forks when one local copy diverged and another was removed after unpack found it", async () => {
 		const { file, secondCopy, id } = await divergedWithSecondCopy();
 		const removed = beforePrefixCheckOf(secondCopy, () => fs.promises.rm(secondCopy));

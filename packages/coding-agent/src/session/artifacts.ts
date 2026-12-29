@@ -7,6 +7,7 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { isArtifactId, isEexist, logger, newArtifactId, spillFileName, toError } from "@oh-my-pi/pi-utils";
 import { replaceFileAtomically } from "../utils/atomic-file";
+import { awaitArtifactDirectoryCopied } from "./artifact-copies";
 import { recordSpill } from "./spill-record";
 
 /**
@@ -116,6 +117,7 @@ export class ArtifactManager implements ArtifactManagerApi {
 
 	async #ensureDir(): Promise<void> {
 		await this.#ready;
+		if (this.#sessionDir) await awaitArtifactDirectoryCopied(this.#sessionDir);
 		if (!this.#dirCreated) {
 			await fs.mkdir(this.#dir, { recursive: true });
 			this.#dirCreated = true;
@@ -178,6 +180,7 @@ export class ArtifactManager implements ArtifactManagerApi {
 	async getPath(id: string): Promise<string | null> {
 		await this.#ready;
 		if (!isArtifactId(id)) return null;
+		if (this.#sessionDir) await awaitArtifactDirectoryCopied(this.#sessionDir);
 		const filePath = path.join(this.#dir, spillFileName(id));
 		try {
 			return (await fs.stat(filePath)).isFile() ? filePath : null;

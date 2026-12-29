@@ -1,7 +1,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { logger } from "@oh-my-pi/pi-utils";
-import { awaitSessionArtifactsCopied, pendingArtifactCopyInto } from "../session/artifact-copies";
+import { awaitSessionArtifactsCopied } from "../session/artifact-copies";
 import { isAdvisorTranscriptName } from "../advisor/transcript-names";
 import { readSessionHeaderIdSync } from "../session/session-header-id";
 import {
@@ -1165,7 +1165,7 @@ function scanRoot(
 		);
 		return scan;
 	};
-	const scan = pendingArtifactCopyInto(root) ? awaitSessionArtifactsCopied(root).then(chainScan) : chainScan();
+	const scan = awaitSessionArtifactsCopied(root).then(chainScan);
 	return { latch, scan };
 }
 

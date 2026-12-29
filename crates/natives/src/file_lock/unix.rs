@@ -51,10 +51,15 @@ const PROBE_COMMAND: libc::c_int = libc::F_GETLK;
 /// their owner reads back as pid -1). Querying a whole-file read lock therefore
 /// observes an exclusive holder without locking anything, so a concurrent
 /// `try_acquire` never meets the probe. A missing sidecar means nobody ever
-/// locked the path.
+/// locked the path. The probe opens without blocking, since opening a pipe for
+/// reading would otherwise wait for a writer.
 #[cfg(not(target_os = "android"))]
 pub fn is_held(path: &str) -> io::Result<bool> {
-	let file = match OpenOptions::new().read(true).open(path) {
+	let file = match OpenOptions::new()
+		.read(true)
+		.custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
+		.open(path)
+	{
 		Ok(file) => file,
 		Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
 		Err(error) => return Err(error),
