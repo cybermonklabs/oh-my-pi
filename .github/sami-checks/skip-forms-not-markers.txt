@@ -2,5 +2,10 @@
 # itself or a part of itself (a part is a skip too: partial-skips.txt lets a test skip one and pass).
 # sc.py skip-forms fails on any such print SKIP_MARKER does not read unless it is named here, and
 # sc.py skip-lines fails on any such line a passing test printed unless it matches an entry here
-# (from the line's start, each x any text). At 509a2d77 no print of the tree needs an entry.
+# (from the line's start, each x any text). bun_log_marks reads it too, so a line named here is not
+# read as a test skipping itself. At 509a2d77 no print of the tree needs an entry; the three below
+# are PostgreSQL prints, which no row ran before ts-pg (run 52562891751 of 0e761ca617ee).
 # One per line, tab-separated: <path under the tree> <start of the printed text, arguments as x> <reason>.
+packages/coding-agent/test/session/sql-session-postgres-transaction-gate.test.ts	transaction_timeout gate on server_version_num x	the reading of the gate this passing test checks: it asserts that the transaction_timeout cases report skip or fail on a server that cannot run them, so the word skip is its subject, not its own state
+packages/coding-agent/test/session/sql-session-postgres-transaction.test.ts	transaction_timeout cases skipped: server_version_num x	transaction_timeout is PostgreSQL 17 and later, and this row's server is 16 (pg.py ALLOWED holds the same reason): the file says which of its cases the server cannot run, and every other case of it runs
+packages/coding-agent/test/session/sql-session-lease-signal.test.ts	postgres SIGKILL: holder exit x	what the test measured about the program under test (session_shutdown did not run after SIGKILL, which is the point of the case), not a case of its own that did not run

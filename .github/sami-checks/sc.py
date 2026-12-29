@@ -1707,16 +1707,20 @@ def bun_console(text, report):
     return out
 
 
-def bun_log_marks(log, junit):
+def bun_log_marks(log, junit, not_markers_path=SKIP_FORMS_NOT_MARKERS):
     """The skip lines of a bun unit's log in its console output (bun_console): each part bun_skip_line reads, as `<log>:
     <the part>` (no line number: the order of a run's output moves, and the summary compares each finding with the
-    previous cut's). No reader can tie such a line to one test. None when the log or its report cannot be read: without
-    the report no line of the log can be told from bun's own (its `N tests skipped:` line is a skip marker)."""
+    previous cut's). No reader can tie such a line to one test. A part the exceptions file names is not a test
+    skipping itself and is left out: the same file sc.py skip-lines reads, so such a line is named in one place only.
+    None when the log or its report cannot be read: without the report no line of the log can be told from bun's
+    own (its `N tests skipped:` line is a skip marker)."""
     text, report = bun_log_text(log), bun_report(junit)
     if text is None or report is None:
         return None
+    pats = not_marker_patterns(not_markers_path)
     return [f"{os.path.basename(log)}: {part[:300] + '…' if len(part) > 300 else part!r}"
-            for _, part in bun_console(text, report) if bun_skip_line(part)]
+            for _, part in bun_console(text, report)
+            if bun_skip_line(part) and not any(r.match(part) for r in pats)]
 
 
 def bun_unit_marks(r):
@@ -2631,7 +2635,9 @@ def skip_forms(tree, exceptions_path, partial_path=PARTIAL_SKIPS):
     (`<path>\\t<start of the literal, arguments as x>\\t<reason>`) as not a skip marker. A literal of
     the partial-skip list must still be printed somewhere. Returns (unread literals, exceptions and
     partial-skip entries that match nothing, the number of .rs files read)."""
-    exc = [[e[0], e[1], False] for e in read_not_markers(exceptions_path)]
+    # Only the entries for the tree's own crates: this half walks crates/, and an entry for a file
+    # elsewhere (a bun test's print, read by the run-time half) would read here as naming nothing.
+    exc = [[e[0], e[1], False] for e in read_not_markers(exceptions_path) if e[0].startswith("crates/")]
     partial = [(e[0], e[1]) for e in read_partial_skips(partial_path)]
     partial_lits = {lit for _, lit in partial}
     printed_lits = set()

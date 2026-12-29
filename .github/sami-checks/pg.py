@@ -8,6 +8,8 @@ closing head, 1,476 PostgreSQL cases skipped and 20 ran.
 
   pg.py files <tree> [<shard> <shards>]   the row's files, one per line, under packages/coding-agent
   pg.py check <tree> <res dir> <shard> <shards>   the guards, after the shard's `bun test` runs
+  pg.py names                             every variable this row sets, one per line; ts.sh builds
+                                          the environment of `bun test` from it
 
 The list is found in the tree, not written here: a file is in the row when it names one of the
 variables this row sets (PROVIDED), or when it imports, at any depth, a file under test/ that names
@@ -365,6 +367,13 @@ def selftest():
 def main(argv):
     if len(argv) >= 2 and argv[1] == "selftest":
         return selftest()
+    if len(argv) >= 2 and argv[1] == "names":
+        # One home for the names. ts.sh's bunrun runs `env -i`, so a name it does not pass on never
+        # reaches `bun test` and every test reads it as unset. In run 52562891751 the job set
+        # OMP_TEST_SQL_SOAK_MS and OMP_TEST_POSTGRES_DSN, ts.sh's own list held neither, and the
+        # soak reported "runs 8 workers for 0 ms on postgres", 3 cases, none of them run.
+        print("\n".join(tuple(PROVIDED) + ALSO_SET))
+        return 0
     if len(argv) >= 3 and argv[1] == "files":
         files = row_files(argv[2])
         if len(argv) >= 5:

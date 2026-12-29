@@ -43,14 +43,16 @@ chrome_env=()
 # The MySQL-family server ts.sh sql runs sql_files against (sami-checks.yml's ts-sql service), when set.
 sql_env=()
 [ -n "${OMP_TEST_SQL_MYSQL_URL:-}" ] && sql_env=(OMP_TEST_SQL_MYSQL_URL="$OMP_TEST_SQL_MYSQL_URL")
-# The PostgreSQL servers ts.sh pg runs its files against (sami-checks.yml's ts-pg service, the same
-# major version as the product's own instance, agents-postgres: POSTGRES_16). pg.py PROVIDED names
-# the same variables, and its guard A fails the row where a case skipped for one of them.
+# The PostgreSQL servers ts.sh pg runs its files against (sami-checks.yml's ts-pg job, the same
+# major version as the product's own instance, agents-postgres: POSTGRES_16). The names come from
+# pg.py, which holds them for its own guards too: bunrun runs `env -i`, so a name that is not in
+# pg_env never reaches `bun test`, and the tests read it as unset. OMP_TEST_SQL_SOAK_MS and
+# OMP_TEST_POSTGRES_DSN were dropped that way in run 52562891751, where the soak then ran no case
+# and called itself "runs 8 workers for 0 ms on postgres".
 pg_env=()
-for v in OMP_TEST_SQL_POSTGRES_URL OMP_TEST_SQL_POSTGRES_ADMIN_URL OMP_TEST_SQL_POSTGRES_C_URL \
-	OMP_TEST_SQL_POSTGRES_ASCII_URL OMP_TEST_SQL_POSTGRES_LATIN1_URL OMP_TEST_SQL_POSTGRES_NO_PLPGSQL_URL; do
+while read -r v; do
 	[ -n "${!v:-}" ] && pg_env+=("$v=${!v}")
-done
+done < <(python3 "$tool/pg.py" names)
 # The coding-agent files ts.sh sql runs. Every case of theirs needs that server and skips without its URL, so
 # ts.sh ca, whose job has no server, leaves them out.
 sql_files=(test/session/rv3-sql.test.ts test/session/rv4-rv3sql-trace.test.ts)
@@ -187,6 +189,16 @@ pg)
 	# service. Before this row no check ran one, and 1,476 of these cases skipped in every run.
 	shard=$2
 	[ "${#pg_env[@]}" -gt 0 ] || { echo "::error::no OMP_TEST_SQL_POSTGRES_* URL is set, so every PostgreSQL case of this row would skip"; exit 1; }
+	# A name this job sets that bunrun does not pass on is dropped by its `env -i` without a word, and
+	# every test then reads it as unset (run 52562891751). The job says which names it means, so the
+	# two lists are compared here, and this row is red while they differ.
+	for v in $(env | sed -n 's/^\(OMP_TEST_[A-Z0-9_]*\)=.*/\1/p'); do
+		case "$v" in OMP_TEST_TIMEOUT | OMP_TEST_SQL_MYSQL_URL) continue ;; esac
+		case " ${pg_env[*]} " in
+		*" $v="*) ;;
+		*) echo "::error::$v is set for this job, and ts.sh does not give it to bun test: add it to pg.py (PROVIDED or ALSO_SET), which both lists come from"; exit 1 ;;
+		esac
+	done
 	mapfile -t mine < <(python3 "$tool/pg.py" files "$SC_TREE" "$shard" "$SC_PG_SHARDS")
 	[ "${#mine[@]}" -gt 0 ] || { echo "::error::no coding-agent test file reaches a PostgreSQL URL in shard $shard/$SC_PG_SHARDS"; exit 1; }
 	for file in "${mine[@]}"; do
