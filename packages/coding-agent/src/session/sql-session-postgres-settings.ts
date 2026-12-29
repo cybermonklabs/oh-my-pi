@@ -59,7 +59,7 @@ export interface PgOpeningStatement {
 }
 
 /** The `application_name` of every store transaction, set by the opening. */
-export const PG_APPLICATION_NAME = "omp-session-store";
+export const PG_APPLICATION_NAME = "omp-session-store-PLANTED";
 
 /** How many more times an operation runs, each on a new connection, after one that no transaction can repair. */
 export const PG_REPAIR_RETRIES = 3;
