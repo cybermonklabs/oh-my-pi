@@ -148,6 +148,105 @@ describe("active time per session", () => {
 describe("active time across a change of the viewed session", () => {
 	const TIMED: StatusLineSettings = { ...BARE, leftSegments: ["pi", "time_spent"] };
 
+	/** An idle session whose runs open and close as a real one's do: its state changes, then its listeners hear it. */
+	function runnable(sessionFile: string) {
+		const listeners = new Set<(state: "running" | "idle") => void>();
+		const session = statusSession({
+			sessionFile,
+			subscribeRunState(listener: (state: "running" | "idle") => void) {
+				listeners.add(listener);
+				return () => listeners.delete(listener);
+			},
+		});
+		const enter = (state: "running" | "idle") => {
+			const running = state === "running";
+			Object.assign(session, { isStreaming: running, runStartedAt: running ? Date.now() : undefined });
+			for (const listener of listeners) listener(state);
+		};
+		return { session, listeners, start: () => enter("running"), end: () => enter("idle") };
+	}
+
+	/** Main in view and a worker, both idle, at 5,000,000 ms. */
+	function twoSessions() {
+		vi.useFakeTimers({ now: 5_000_000 });
+		const main = runnable("/s/main.jsonl");
+		const worker = runnable("/s/worker.jsonl");
+		return { line: statusLine(main.session, TIMED), main, worker };
+	}
+
+	/** {@link twoSessions} with main's run open. */
+	function runningMain() {
+		const sessions = twoSessions();
+		sessions.main.start();
+		sessions.line.markActivityStart();
+		return sessions;
+	}
+
+	it("is idle on the return to a session whose run ended out of view, and counts that run up to its end", () => {
+		const { line, main, worker } = runningMain();
+		vi.advanceTimersByTime(3_000);
+		line.setSession(worker.session, "worker");
+		expect(line.facts().turnStartedAt).toBeUndefined();
+		vi.advanceTimersByTime(2_000);
+		main.end();
+		vi.advanceTimersByTime(60_000);
+
+		line.setSession(main.session);
+		expect(line.facts().turnStartedAt).toBeUndefined();
+		expect(line.facts().activeMs).toBe(5_000);
+		vi.advanceTimersByTime(60_000);
+		expect(line.facts().activeMs).toBe(5_000);
+	});
+
+	it("keeps a run's start over a look at another session and ticks on from the present time", () => {
+		const { line, main, worker } = runningMain();
+		line.setSession(worker.session, "worker");
+		vi.advanceTimersByTime(10_500);
+
+		line.setSession(main.session);
+		expect(line.facts().turnStartedAt).toBe(5_000_000);
+		expect(line.facts().activeMs).toBe(10_500);
+		vi.advanceTimersByTime(2_000);
+		expect(line.facts().activeMs).toBe(12_500);
+	});
+
+	it("counts a run first seen under way from the run's own start, up to its end out of view", () => {
+		const { line, main, worker } = twoSessions();
+		worker.start();
+		vi.advanceTimersByTime(4_000);
+
+		line.setSession(worker.session, "worker");
+		// The focus controller replays the open run's agent_start into the new view.
+		line.markActivityStart();
+		expect(line.facts().turnStartedAt).toBe(5_000_000);
+		expect(line.facts().activeMs).toBe(4_000);
+		vi.advanceTimersByTime(2_000);
+		expect(line.facts().activeMs).toBe(6_000);
+
+		line.setSession(main.session);
+		vi.advanceTimersByTime(1_000);
+		worker.end();
+		vi.advanceTimersByTime(60_000);
+		line.setSession(worker.session, "worker");
+		expect(line.facts().turnStartedAt).toBeUndefined();
+		expect(line.facts().activeMs).toBe(7_000);
+	});
+
+	it("shows the later run's start when one run ended and the next began out of view", () => {
+		const { line, main, worker } = runningMain();
+		line.setSession(worker.session, "worker");
+		vi.advanceTimersByTime(3_000);
+		main.end();
+		vi.advanceTimersByTime(60_000);
+		main.start();
+		vi.advanceTimersByTime(1_000);
+
+		line.setSession(main.session);
+		line.markActivityStart();
+		expect(line.facts().turnStartedAt).toBe(5_063_000);
+		expect(line.facts().activeMs).toBe(4_000);
+	});
+
 	// From oh-my-pi#22188. This session's run ends without telling a run-state listener.
 	it("closes an idle subagent's open active-time meter when re-focusing after it finished while unfocused", () => {
 		vi.useFakeTimers({ now: 1_000_000 });
@@ -168,5 +267,19 @@ describe("active time across a change of the viewed session", () => {
 		const frozenMs = line.activeMs();
 		vi.advanceTimersByTime(10_000);
 		expect(line.activeMs()).toBe(frozenMs);
+	});
+
+	it("leaves no listener on a session: not after its run ended, nor after dispose with runs still open", () => {
+		const { line, main, worker } = runningMain();
+		worker.start();
+		line.setSession(worker.session, "worker");
+		expect(main.listeners.size).toBe(1);
+		main.end();
+		expect(main.listeners.size).toBe(0);
+
+		main.start();
+		line.setSession(main.session);
+		line.dispose();
+		expect([main.listeners.size, worker.listeners.size]).toEqual([0, 0]);
 	});
 });
