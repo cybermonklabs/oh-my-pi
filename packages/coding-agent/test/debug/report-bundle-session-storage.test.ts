@@ -26,7 +26,7 @@ import {
 	type SessionStorage,
 	setDefaultSessionStorage,
 } from "@oh-my-pi/pi-coding-agent/session/session-storage";
-import { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
+import { SqlSessionStorage, StoreError } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { getConfigRootDir, removeWithRetries, setAgentDir } from "@oh-my-pi/pi-utils";
 import { paddedTranscript, raceAfterFirstChunk } from "../session/chunked-read-race";
 import { LEASE_BACKENDS, openLeaseDb, STILL } from "../session/sql-session-lease-fixture";
@@ -84,6 +84,47 @@ async function archiveTexts(archivePath: string): Promise<Map<string, string>> {
 }
 
 describe("debug report bundle over the session storage", () => {
+	it("names a transcript the storage refused, and why, instead of leaving it out of the bundle", async () => {
+		// If this regresses, a store that refused a read of the transcript makes a bundle that holds no transcript
+		// and says nothing of one: whoever reads it sees a session that wrote nothing and looks elsewhere.
+		const root = await reportRoot();
+		const storage = await openSql();
+		const sessionFile = path.join(root, "sessions", "project", "2026-11-02T00-00-00_REFUSED.jsonl");
+		await storage.writeText(sessionFile, '{"type":"session","id":"REFUSED"}\n');
+
+		// The control: through the storage as it is, the bundle holds the transcript and names nothing unread.
+		const kept = await createReportBundle({ sessionFile, storage });
+		const keptTexts = await archiveTexts(kept.path);
+		await fs.rm(kept.path, { force: true });
+		expect({
+			session: keptTexts.get("session.jsonl"),
+			unread: keptTexts.has("unread-transcripts.txt"),
+		}).toEqual({ session: '{"type":"session","id":"REFUSED"}\n', unread: false });
+
+		const refusal = new StoreError(
+			"SqlSessionStorage: a client's row has no bytes in a required column: readChunksStart.head",
+		);
+		const refusing = new Proxy(storage, {
+			get: (target, key) => {
+				if (key === "readChunks") {
+					return () => {
+						throw refusal;
+					};
+				}
+				const value = Reflect.get(target, key) as unknown;
+				return typeof value === "function" ? value.bind(target) : value;
+			},
+		}) as SessionStorage;
+		const result = await createReportBundle({ sessionFile, storage: refusing });
+		const texts = await archiveTexts(result.path);
+		await fs.rm(result.path, { force: true });
+
+		expect(texts.has("session.jsonl")).toBe(false);
+		expect(texts.get("unread-transcripts.txt")).toContain("readChunksStart.head");
+		// The reason is this repository's own words, and the bundle names which transcript it is missing.
+		expect(texts.get("unread-transcripts.txt")).toContain("session.jsonl");
+	});
+
 	it.each(backends)("bundles the transcript tree the %s storage holds", async (_name, open) => {
 		const root = await reportRoot();
 		const storage = await open();

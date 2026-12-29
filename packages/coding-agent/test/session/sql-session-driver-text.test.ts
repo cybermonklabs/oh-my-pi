@@ -898,6 +898,297 @@ describe("a client whose errors, answers or options run its code when they are r
 	}
 
 	/**
+	 * A column a statement projects for the bytes the read is about to return holds them whatever the row type says
+	 * of other rows: every row of a range read projects the range's own bytes, and a head part's column projects the
+	 * part's share of the window. A client that answers one of those with `null` or `undefined` leaves the read
+	 * short — an empty range, a session head without its parts — and the answer says nothing of what went missing,
+	 * so the read is refused and held.
+	 */
+	const withoutProjection: Record<string, null | undefined> = { null: null, undefined: undefined };
+	for (const [shape, missing] of Object.entries(withoutProjection)) {
+		it(`a nonempty range whose byte column the client answers with ${shape}: the read is refused and held`, async () => {
+			// The control: the same fixture that hands the row's own bytes back reads all 16 of them.
+			const good = await rangeThroughView(bytes => bytes);
+			expect({ handed: good.handed, refused: good.refused, length: good.range?.byteLength }).toEqual({
+				handed: 1,
+				refused: "",
+				length: 16,
+			});
+			const read = await rangeThroughView(() => missing);
+			expect(read.handed).toBe(1);
+			expect(read.range).toBeUndefined();
+			expect(read.refused).toContain("no bytes in a required column");
+		}, 30_000);
+	}
+
+	it("the control: a Buffer of the driver's own kind and a shared backing store keep the range's bytes", async () => {
+		class DriverBuffer extends Buffer {}
+		const wraps: Array<(bytes: Uint8Array) => ArrayBufferView> = [
+			bytes => {
+				const value = Buffer.from(bytes);
+				Object.setPrototypeOf(value, DriverBuffer.prototype);
+				expect(value).toBeInstanceOf(DriverBuffer);
+				return value;
+			},
+			bytes => {
+				const buffer = new SharedArrayBuffer(32);
+				new Uint8Array(buffer, 8, 16).set(bytes);
+				return new DataView(buffer, 8, 16);
+			},
+		];
+		for (const wrap of wraps) {
+			const read = await rangeThroughView(wrap);
+			expect({ handed: read.handed, refused: read.refused }).toEqual({ handed: 1, refused: "" });
+			expect(Buffer.from(read.range ?? []).toString()).toBe(read.text.slice(0, 16));
+		}
+	}, 30_000);
+
+	it("a stored session head whose part the client answers with nothing: the read is refused and held", async () => {
+		const sqlite = new SQL("sqlite://:memory:");
+		try {
+			let armed = false;
+			let handed = 0;
+			const client = rowsThrough(
+				{
+					options: sqlite.options,
+					unsafe: sqlite.unsafe.bind(sqlite),
+					transaction: sqlite.transaction.bind(sqlite),
+				},
+				row => {
+					const part = row as { kind?: unknown; head?: unknown };
+					if (armed && Number(part.kind) === 1 && part.head instanceof Uint8Array && part.head.byteLength > 0) {
+						Reflect.set(row, "head", null);
+						handed++;
+					}
+					return row;
+				},
+			);
+			const storage = await SqlSessionStorage.create({ client, claims: false });
+			const text = transcript(ID, "a stored session whose head the parts carry");
+			await storage.writeText(FILE, text);
+			// The control: the same read, with the part's own bytes, answers the stored header.
+			expect((await storage.readStoredHeads([FILE], 16)).get(FILE)).toBe(text.slice(0, 16));
+			armed = true;
+			let observed: string | undefined;
+			let refused = "";
+			try {
+				observed = (await storage.readStoredHeads([FILE], 16)).get(FILE);
+			} catch (err) {
+				refused = heldDriverText(toError(err));
+			}
+			expect(handed).toBe(1);
+			expect(observed).toBeUndefined();
+			expect(refused).toContain("no bytes in a required column");
+			await storage.drain();
+		} finally {
+			await sqlite.end();
+		}
+	}, 30_000);
+
+	/**
+	 * A streamed part comes back as its content, or as the cut of the part a read stops in. A client that answers
+	 * the content column with `undefined` — a column it dropped — reached the engine's own `TypeError` where a
+	 * literal `null` was already refused and held; both are the same missing column, and both are held now.
+	 */
+	for (const [shape, replacement] of Object.entries(withoutProjection)) {
+		it(`a streamed part whose content the client answers with ${shape}: the read is refused and held`, async () => {
+			const sqlite = new SQL("sqlite://:memory:");
+			let armed = false;
+			let handed = 0;
+			try {
+				const client = rowsThrough(
+					{
+						options: sqlite.options,
+						unsafe: sqlite.unsafe.bind(sqlite),
+						transaction: sqlite.transaction.bind(sqlite),
+					},
+					row => {
+						if (armed && Reflect.has(row, "start_offset") && typeof Reflect.get(row, "content") === "string") {
+							Reflect.set(row, "content", replacement);
+							handed++;
+						}
+						return row;
+					},
+				);
+				const storage = await SqlSessionStorage.create({ client, claims: false });
+				const text = transcript(ID, "a session the parts stream");
+				await storage.writeText(FILE, text);
+				const read = storage.readChunks;
+				if (!read) throw new Error("the store has no chunk reader");
+				// The control: the same stream, with the parts' own content, reads the whole transcript.
+				const whole: Uint8Array[] = [];
+				for await (const chunk of read(FILE)) whole.push(chunk);
+				expect(Buffer.concat(whole).toString()).toBe(text);
+				armed = true;
+				const refusal = await rejection(
+					(async () => {
+						for await (const chunk of read(FILE)) void chunk;
+					})(),
+				);
+				expect(handed).toBeGreaterThan(0);
+				// The store's own refusal, whose message names the read and the column, with the client's answer held
+				// under it where every other client error of this store is read.
+				expect({ name: refusal.name, message: refusal.message, held: heldDriverText(refusal) }).toEqual({
+					name: "StoreError",
+					message: expect.stringContaining("part.content"),
+					held: expect.stringContaining("part.content"),
+				});
+				await storage.drain();
+			} finally {
+				await sqlite.end();
+			}
+		}, 30_000);
+	}
+
+	/**
+	 * The same rule at each read point a caller reaches a byte column through, per row kind and in both shapes a
+	 * client leaves a column in (`null`, and left out of the row): a part row is read only where it overlaps the
+	 * window, so the read returns bytes from its column and a row without them is refused; the session row's own
+	 * column is the statement's `''` where the window misses the row's content, which a client may answer with
+	 * nothing and which means there what the statement meant.
+	 */
+	const readPoints: Record<
+		string,
+		{
+			read: (storage: SqlSessionStorage) => Promise<unknown>;
+			answer: (text: string) => unknown;
+			part: string;
+			session: string;
+		}
+	> = {
+		"a byte range": {
+			read: async storage => utf8Decode(await storage.readBytesRange?.(FILE, 0, 16)),
+			answer: text => text.slice(0, 16),
+			part: "bytes",
+			session: "bytes",
+		},
+		"a stored slice": {
+			read: async storage => (await storage.readStoredSlices(FILE, 4096, 0))[0],
+			answer: text => text,
+			part: "head",
+			session: "head",
+		},
+		"a text window": {
+			read: async storage => (await storage.readTextFrom(FILE, 0)).text,
+			answer: text => text,
+			part: "bytes",
+			session: "bytes",
+		},
+		"a batched stored head": {
+			read: async storage => (await storage.readStoredHeads([FILE], 4096)).get(FILE),
+			answer: text => text,
+			part: "head",
+			session: "head",
+		},
+	};
+
+	/** The bytes of a range read, as the text they hold. */
+	const utf8Decode = (bytes: Uint8Array | undefined): string | undefined =>
+		bytes === undefined ? undefined : Buffer.from(bytes).toString("utf8");
+
+	/** A store over one written transcript, every row of every answer after the write handed to `edit` first. */
+	async function throughRows<T>(
+		edit: (row: Record<string, unknown>) => boolean,
+		act: (storage: SqlSessionStorage) => Promise<T>,
+	): Promise<{ handed: number; value: T | undefined; refused: string; message: string; text: string }> {
+		const sqlite = new SQL("sqlite://:memory:");
+		const text = transcript(ID, `a stored transcript each read point reads back ${sequence++} `.repeat(4));
+		let armed = false;
+		let handed = 0;
+		try {
+			const client = rowsThrough(
+				{
+					options: sqlite.options,
+					unsafe: sqlite.unsafe.bind(sqlite),
+					transaction: sqlite.transaction.bind(sqlite),
+				},
+				row => {
+					if (armed && edit(row as Record<string, unknown>)) handed++;
+					return row;
+				},
+			);
+			const storage = await SqlSessionStorage.create({ client, claims: false });
+			await storage.writeText(FILE, text);
+			armed = true;
+			let value: T | undefined;
+			let refused = "";
+			let message = "";
+			try {
+				value = await act(storage);
+			} catch (err) {
+				message = toError(err).message;
+				refused = heldDriverText(toError(err));
+			}
+			armed = false;
+			await storage.drain();
+			return { handed, value, refused, message, text };
+		} finally {
+			await sqlite.end();
+		}
+	}
+
+	const leftWithout: Record<string, (row: Record<string, unknown>, key: string) => void> = {
+		null: (row, key) => {
+			row[key] = null;
+		},
+		"left out of the row": (row, key) => {
+			delete row[key];
+		},
+	};
+	/** The rows of one kind of this read's answer, as the client hands them back. */
+	const ofKind =
+		(kind: "part" | "session", column: string, leave: (row: Record<string, unknown>, key: string) => void) =>
+		(row: Record<string, unknown>): boolean => {
+			if (!(column in row)) return false;
+			const own = Number(row.kind) === 0;
+			if (own !== (kind === "session")) return false;
+			leave(row, column);
+			return true;
+		};
+	for (const [point, { read, answer, part, session }] of Object.entries(readPoints)) {
+		for (const [shape, leave] of Object.entries(leftWithout)) {
+			it(`${point}: a part row whose ${part} the client leaves ${shape} is refused, held, and answers nothing`, async () => {
+				const probe = await throughRows(ofKind("part", part, leave), read);
+				// The control: the fixture did hand this read a part row carrying the column it reads bytes from.
+				expect(probe.handed).toBeGreaterThan(0);
+				expect(probe.value).toBeUndefined();
+				expect(probe.refused).toContain("no bytes in a required column");
+				// The refusal a caller reads is the store's own, and names the read and the column it found empty.
+				expect(probe.message).toContain("SqlSessionStorage:");
+			}, 30_000);
+
+			it(`${point}: the session row's own ${session}, which this window misses, left ${shape} reads on`, async () => {
+				const probe = await throughRows(ofKind("session", session, leave), read);
+				// The control: the fixture did hand this read the session row, whose column the window misses.
+				expect(probe.handed).toBeGreaterThan(0);
+				expect({ refused: probe.refused, value: probe.value }).toEqual({
+					refused: "",
+					value: answer(probe.text),
+				});
+			}, 30_000);
+		}
+	}
+
+	it("the control: with every row as the database answered it, each read point reads its own bytes", async () => {
+		const probe = await throughRows(
+			() => false,
+			async storage => ({
+				range: utf8Decode(await storage.readBytesRange?.(FILE, 0, 16)),
+				slices: (await storage.readStoredSlices(FILE, 4096, 0))[0],
+				from: (await storage.readTextFrom(FILE, 0)).text,
+				heads: (await storage.readStoredHeads([FILE], 4096)).get(FILE),
+			}),
+		);
+		expect(probe.refused).toBe("");
+		expect(probe.value).toEqual({
+			range: probe.text.slice(0, 16),
+			slices: probe.text,
+			from: probe.text,
+			heads: probe.text,
+		});
+	}, 30_000);
+
+	/**
 	 * The copy of a client's value is bounded. A row of a database is flat, so no driver reaches the bound; a value
 	 * that holds itself would copy until the stack is spent, and the engine's `RangeError` names nothing of where it
 	 * came from. Past the bound the statement is refused under the boundary's own words, held as a client error is,
