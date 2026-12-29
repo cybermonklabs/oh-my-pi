@@ -273,6 +273,12 @@ class ConcreteExtensionAPI implements ExtensionAPI, IExtensionRuntime {
 	readonly typebox = TypeBox;
 	readonly arktype = type;
 	readonly zod = zod;
+	/**
+	 * A promise about every reader of the host, not about the reducers alone: it goes up only when that promise changes,
+	 * and a host carries it only once all of its own readers are right on a session that is read from its newest
+	 * compaction on.
+	 */
+	readonly sessionReducerReads = 1;
 	readonly flagValues = new Map<string, boolean | string>();
 	readonly pendingProviderRegistrations: Array<{
 		name: string;

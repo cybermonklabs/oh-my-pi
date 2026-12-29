@@ -35,9 +35,10 @@ const PROBES = 9;
 
 /**
  * How a binding after the first treats the reducer the first one shared through the process-global map; `gated` hands
- * it only while the plugin's setting (`<key>.gate` on `globalThis`) is not off, and registers nothing otherwise.
+ * it only while the plugin's setting (`<key>.gate` on `globalThis`) is not off, and registers nothing otherwise;
+ * `hosted` hands it only to a host that says its own reads of a partly loaded session are right.
  */
-type Mode = "dedupe" | "claim" | "lookalike" | "gated";
+type Mode = "dedupe" | "claim" | "lookalike" | "gated" | "hosted";
 
 /** What every copy of one plugin shares in this process: its first copy's reducer, hook answers and refusals. */
 interface Shared {
@@ -62,7 +63,9 @@ const reducer = {
 };
 export default pi => {
 	const first = shared.reducers.get(reducer.id);
-	const declares = ${JSON.stringify(mode)} !== "gated" || globalThis[Symbol.for(${JSON.stringify(`${key}.gate`)})] !== false;
+	const declares = ${JSON.stringify(mode)} === "hosted"
+		? (pi.sessionReducerReads ?? 0) >= 1
+		: ${JSON.stringify(mode)} !== "gated" || globalThis[Symbol.for(${JSON.stringify(`${key}.gate`)})] !== false;
 	if (!first) {
 		if (declares) {
 			pi.registerSessionReducer(reducer);
@@ -311,6 +314,18 @@ describe("a plugin's session reducers across its bindings in one process", () =>
 		expect((refusal as SessionReducerOwnershipError).owner).toBe(plugin.files[0]);
 		expect((refusal as SessionReducerOwnershipError).refused).toBe(plugin.files[1]);
 		expect(sessionReducersDigest()).toBe(digest);
+	});
+
+	it("a plugin that registers its reducer only where the host gives sessionReducerReads registers it here, and reads no history at session_start on a partial open", async () => {
+		const plugin = await pluginCopies("hosted", ["hosted"]);
+		const loaded = await bind(plugin.files[0]!);
+		expect(loaded.errors).toEqual([]);
+		expect(loaded.extensions[0]!.sessionReducerIds).toEqual(new Set([plugin.id]));
+		const started = await startOnPartialOpen(await writeProbedSession("hosted"), loaded);
+		expect(started.loads).toEqual([]);
+		expect(started.loaded).toBe(false);
+		expect(started.errors).toEqual([]);
+		expect(plugin.shared().answers).toEqual([PROBES]);
 	});
 
 	it("a second binding at the same path that registers nothing stays a hook without a reducer, and its session_start loads history", async () => {
