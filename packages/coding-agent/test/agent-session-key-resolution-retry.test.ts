@@ -1104,7 +1104,8 @@ describe("AgentSession: a provider key that cannot be resolved for a moment", ()
 			});
 			expect(hasRestorableTurn(branch)).toBe(false);
 
-			// A new process restores the parent: no subagent goes on.
+			// A new process restores the parent: no subagent goes on. With the stop broken, this check fails for a
+			// bare abort() and /new, not for Esc, where only the checks above notice it.
 			const manager = new AsyncJobManager({});
 			cleanups.push(() => manager.dispose({ timeoutMs: 1000 }));
 			manager.registerDeliverySink(MAIN_AGENT_ID, () => {});

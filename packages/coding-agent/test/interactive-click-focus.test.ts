@@ -506,7 +506,8 @@ describe("inline click-to-focus geometry", () => {
 
 	it("keeps a reply that still streams, and its later text, when Tern's native view takes the screen", async () => {
 		const { extension } = installDemoLinkExtension();
-		// Tells the rebuild that the switch makes: the stored reply is drawn again.
+		// Shows that the switch reached the transcript: it draws the stored reply again, in place. It rebuilds
+		// nothing, so no single line keeps the streaming reply; this fails once a switch rebuilds without it.
 		extension.assistantTextRenderers.push(({ text }) => (native() ? text.replace("STORED", "REDRAWN") : undefined));
 		await start();
 		await showReply("STORED reply.", "STORED reply.");
@@ -527,10 +528,10 @@ describe("inline click-to-focus geometry", () => {
 			await stream("message_update", "PARTIAL-REPLY LATER-DELTA");
 			await term.waitFor(() => chat().includes("LATER-DELTA"));
 			expect({
-				rebuilt: switched.includes("REDRAWN reply."),
+				redrawn: switched.includes("REDRAWN reply."),
 				kept: switched.split("PARTIAL-REPLY").length - 1,
 				replies: chat().split("PARTIAL-REPLY").length - 1,
-			}).toEqual({ rebuilt: true, kept: 1, replies: 1 });
+			}).toEqual({ redrawn: true, kept: 1, replies: 1 });
 		} finally {
 			Object.defineProperty(session, "isStreaming", { configurable: true, get: () => false });
 			native.set(false);
