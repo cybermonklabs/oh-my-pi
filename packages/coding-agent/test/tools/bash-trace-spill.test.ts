@@ -22,9 +22,11 @@ const JOURNAL_EVENTS = 20_000;
 /** The newest output a replay presents (`HISTORY_OUTPUT_BYTES`). */
 const OUTPUT_TAIL_BYTES = 2 * 1024 * 1024;
 const FILLER = "x".repeat(240);
+/** The loop below from the shell's current `i` up to line `end`. */
+const linesTo = (end: number) =>
+	`while [ $i -lt ${end} ]; do printf 'line-%04d-%s\\n' "$i" '${FILLER}'; i=$((i+1)); done`;
 /** A loop printing `lines` lines of 251 bytes, about a dozen journal events each. */
-const loop = (lines: number) =>
-	`i=0; while [ $i -lt ${lines} ]; do printf 'line-%04d-%s\\n' "$i" '${FILLER}'; i=$((i+1)); done`;
+const loop = (lines: number) => `i=0; ${linesTo(lines)}`;
 const loopOutput = (lines: number) =>
 	Array.from({ length: lines }, (_, i) => `line-${String(i).padStart(4, "0")}-${FILLER}\n`).join("");
 /** 2,500 lines: about 30,000 events, so the journal rolls. */
@@ -35,6 +37,19 @@ const BLOCK = "y".repeat(65_536);
 const blocks = `s=y; for k in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16; do s="$s$s"; done; i=0; while [ $i -lt ${BLOCKS} ]; do printf 'block-%04d-%s\\n' "$i" "$s"; i=$((i+1)); done`;
 const blockLine = (i: number) => `block-${String(i).padStart(4, "0")}-${BLOCK}\n`;
 const blocksOutput = Array.from({ length: BLOCKS }, (_, i) => blockLine(i)).join("");
+/**
+ * The long loop with one line of 65,537 bytes after its first 40 lines. The journal keeps that line as Output events
+ * of up to 16 KiB each, far longer than any event of the loop (under 600 bytes).
+ */
+const SPIKE_AT = 40;
+const SPIKE_LINE = `${"spike".padStart(65_536)}\n`;
+const spiked = `${loop(SPIKE_AT)}; printf '%65536s\\n' spike; ${linesTo(LONG)}`;
+const spikedOutput = loopOutput(SPIKE_AT) + SPIKE_LINE + loopOutput(LONG).slice(loopOutput(SPIKE_AT).length);
+/**
+ * Bytes one event of a script can differ by between two runs of it: only its clocks differ (`t_ns`, and a CmdEnd's
+ * `dur_ns`), each a u64 of 1 to 20 digits.
+ */
+const CLOCK_DIGITS = 2 * 19;
 
 type Drop = { limit: string; max: string; events: string; after?: string };
 type Event = { kind: string; seq: number; t_ns: number; text?: string } & Record<string, unknown>;
@@ -264,34 +279,38 @@ describe("trace journal spill", () => {
 	it(
 		"(d) past maxBytes the artifact and its index hold the run's head, then the newest events that fit, and count the gap exactly",
 		async () => {
-			seal();
+			// The same script's whole run, from an uncapped artifact.
+			const whole = await run(spiked);
+			expect(whole.trace.sealHistory()).toMatch(/^[1-9][0-9]*$/);
+			const full = JSON.parse(fs.readFileSync(whole.historyPath, "utf8")) as Sealed;
+			const uncapped = expectIndexed(whole.historyPath, whole.indexPath, full.history);
+			expect(outputText(full.history)).toBe(spikedOutput);
 			// The head (the events the journal spills while the run goes, after the 12-byte prefix, each with the comma
-			// before it and its 32-byte record) may take half of maxBytes. That half falls 300 bytes into the uncapped
-			// run's first Output event past its 400th (about 430 bytes with its record): the artifact refuses that event
-			// with room left for the smaller events after it, and takes none of them. The other half holds the trailer
-			// and the newest retained events that fit.
-			const room = 300;
-			const uncapped = records(long.indexPath);
-			const refused = sealed.history.findIndex((event, at) => at >= 400 && event.kind === "Output");
-			expect(uncapped[refused].len + 33).toBeGreaterThan(room);
+			// before it and its 32-byte record) may take half of maxBytes. That half leaves `room` bytes after the events
+			// before the spike's first Output event: the artifact refuses that event, with room left for the loop's events
+			// after it, and must take none of them. The other half holds the trailer and the newest retained events that
+			// fit. Two runs' clocks move the head's size by a few hundred bytes at most, far less than either margin.
+			const room = 4_096;
+			const refused = uncapped.findIndex(record => record.len > 2 * room);
+			expect(refused).toBeGreaterThan(0);
+			expect(full.history[refused].kind).toBe("Output");
+			expect(outputText(full.history.slice(0, refused))).toBe(loopOutput(SPIKE_AT));
 			const headBytes =
 				'{"history":['.length + uncapped.slice(0, refused).reduce((sum, record) => sum + record.len + 1 + 32, -1);
 			const maxBytes = 2 * (headBytes + room);
 			const half = Math.floor(maxBytes / 2);
-			const capped = await run(loop(LONG), maxBytes);
+			const capped = await run(spiked, maxBytes);
 			const refusals = capped.live.historyDropped;
 			expect(refusals?.length).toBe(1);
 			const [refusal] = refusals ?? [];
 			expect(refusal.limit).toBe("artifactBytes");
 			expect(refusal.max).toBe(String(maxBytes));
-			// This run's clocks differ from the uncapped run's by a few digits per event, so its head may end an event
-			// before or after `refused`; it is what `after` says.
 			const spilled = Number(capped.live.historySpilled);
 			expect(spilled).toBeGreaterThan(0);
 			expect(refusal.after).toBe(String(spilled));
 			const retained = capped.live.history as unknown as Event[];
 			// While the run goes, every event of it is in the head, among the refusals, or retained.
-			expect(refusal.events).toBe(String(sealed.history.length - spilled - retained.length));
+			expect(refusal.events).toBe(String(full.history.length - spilled - retained.length));
 
 			const count = capped.trace.sealHistory();
 			// The snapshot after the seal is the sealed state: its history is the tail the artifact ends with.
@@ -304,7 +323,7 @@ describe("trace journal spill", () => {
 			expect(count).toBe(String(spilled + tail.length));
 			// Every event of the run is in exactly one place: the head, the gap (counted once, as a decimal string, after
 			// the head's events), or the tail.
-			const gap = sealed.history.length - spilled - tail.length;
+			const gap = full.history.length - spilled - tail.length;
 			const drop = {
 				limit: "artifactBytes" as const,
 				max: String(maxBytes),
@@ -323,29 +342,38 @@ describe("trace journal spill", () => {
 			expect(fs.statSync(capped.historyPath).size + fs.statSync(capped.indexPath).size).toBeLessThanOrEqual(
 				maxBytes,
 			);
+			const index = expectIndexed(capped.historyPath, capped.indexPath, document.history);
+			// The artifact took the run's events before the spike's first Output event, within the half...
+			expect(document.history.slice(0, refused).map(untimed)).toEqual(full.history.slice(0, refused).map(untimed));
+			const before = index[refused - 1];
+			const headBefore = before.offset + before.len + 32 * refused;
+			expect(headBefore).toBeLessThanOrEqual(half);
+			// ...and refused that event, whatever its clocks...
+			expect(headBefore + uncapped[refused].len - CLOCK_DIGITS + 33).toBeGreaterThan(half);
+			// ...though a later event it was offered (the journal evicted it while the run went), the printf's CmdEnd,
+			// would have fit, whatever its clocks...
+			const later = full.history.findIndex((event, at) => at > refused && event.kind === "CmdEnd");
+			expect(later).toBeLessThan(full.history.length - retained.length);
+			expect(headBefore + uncapped[later].len + CLOCK_DIGITS + 33).toBeLessThanOrEqual(half);
+			console.log(
+				`SPILL-D ${JSON.stringify({ maxBytes, half, refused, spilled, headBefore, roomLeft: half - headBefore, refusedEvent: uncapped[refused].len, laterEvent: uncapped[later].len, tail: tail.length, gap })}`,
+			);
+			// ...and its head took none after it: once the artifact refuses an event, its head takes none after it.
+			expect(spilled).toBe(refused);
+
 			// The history is the run's first `spilled` events, then its last `tail.length`: the same script's whole run
-			// (`sealed`), clocks aside, without the gap's events.
+			// (`full`), clocks aside, without the gap's events.
 			expect(document.history.length).toBe(spilled + tail.length);
 			const head = document.history.slice(0, spilled);
 			expect(document.history.slice(spilled)).toEqual(tail);
-			expect(head.map(untimed)).toEqual(sealed.history.slice(0, spilled).map(untimed));
-			expect(tail.map(untimed)).toEqual(sealed.history.slice(spilled + gap).map(untimed));
+			expect(head.map(untimed)).toEqual(full.history.slice(0, spilled).map(untimed));
+			expect(tail.map(untimed)).toEqual(full.history.slice(spilled + gap).map(untimed));
 			expect(outputText(head)).toMatch(/^line-0000-/);
-			const missing = outputText(sealed.history.slice(spilled, spilled + gap));
-			expect(missing.length).toBeGreaterThan(0);
-			expect(outputText(head) + missing + outputText(tail)).toBe(loopOutput(LONG));
+			const missing = outputText(full.history.slice(spilled, spilled + gap));
+			expect(missing.startsWith(SPIKE_LINE)).toBe(true);
+			expect(outputText(head) + missing + outputText(tail)).toBe(spikedOutput);
 
-			const index = expectIndexed(capped.historyPath, capped.indexPath, document.history);
 			const last = index[spilled - 1];
-			const headSize = last.offset + last.len + 32 * spilled;
-			expect(headSize).toBeLessThanOrEqual(half);
-			// The head's next event (its size from the uncapped run, give or take its clock's digits) did not fit in the
-			// half...
-			expect(headSize + uncapped[spilled].len + 33).toBeGreaterThan(half - 16);
-			// ...though a smaller later one would have: once the artifact refuses an event, its head takes none after it.
-			// Sizes from this run's own tail: its clocks are no shorter than the gap's events', so an event of the gap of
-			// the same kind is no longer (the uncapped run's clocks may have fewer digits than this run's).
-			expect(index.slice(spilled).some(record => headSize + record.len + 33 <= half)).toBe(true);
 			// The gap leaves no bytes: the tail's first event follows the head's last after one comma.
 			expect(index[spilled].offset).toBe(last.offset + last.len + 1);
 			const replay = new natives.ShellHistoryReplay(capped.historyPath, capped.indexPath);

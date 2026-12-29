@@ -191,8 +191,12 @@ impl Node {
 
 /// A compiled unit of the run.
 ///
-/// Serialized as `{at?, line, bytes, source?, nodes, syntax?, projection?}`;
-/// located units slice the original script instead of repeating their source.
+/// Serialized as `{at?, line, bytes, source?, nodes, syntax?, projection?,
+/// callout?, cut?}`; located units slice the original script instead of
+/// repeating their source. A unit cut at [`UNITS_BYTES`] says so (`cut`),
+/// has neither `at` nor `source`, no nodes and no syntax, and counts in
+/// [`Snapshot::units_dropped`]: a replay draws it as dropped there, never as
+/// a unit with no code.
 #[derive(Clone, Debug)]
 pub struct Unit {
 	/// Byte offset in the script (absent when the script does not contain
@@ -213,6 +217,9 @@ pub struct Unit {
 	/// The script a callout (`timeout`, `git`, `xargs`, …) submitted to run
 	/// its operands: host-generated, so the calling command stands for it.
 	pub callout:    bool,
+	/// Cut at [`UNITS_BYTES`] after the trace kept it: it holds no source,
+	/// nodes or syntax, so its commands draw without source.
+	pub cut:        bool,
 }
 
 impl Serialize for Unit {
@@ -235,6 +242,9 @@ impl Serialize for Unit {
 		}
 		if self.callout {
 			st.serialize_field("callout", &true)?;
+		}
+		if self.cut {
+			st.serialize_field("cut", &true)?;
 		}
 		st.end()
 	}
@@ -298,9 +308,14 @@ pub struct Snapshot {
 		serialize_with = "history::decimal::serialize"
 	)]
 	pub lineage_dropped:   u64,
-	/// Units announced past [`UNITS_BYTES`]: the trace keeps no source or
-	/// node table for them, so their commands draw without source. A decimal
-	/// string, absent when 0.
+	/// Units the trace keeps no record of past [`UNITS_BYTES`]: one
+	/// announced past the bound, or one it kept and then cut there
+	/// ([`Unit::cut`]). It holds no source or node table for either, so
+	/// their commands draw without source, and a cut unit draws as dropped
+	/// at the bound in place of its code. It keeps no list of the units it
+	/// dropped, so a unit the shell announces again (once its bounded
+	/// announcement cache has forgotten it) counts again. A decimal string,
+	/// absent when 0.
 	#[serde(
 		rename = "unitsDropped",
 		skip_serializing_if = "is_zero_u64",
@@ -311,15 +326,22 @@ pub struct Snapshot {
 
 /// Most bytes of unit JSON a trace keeps.
 ///
-/// Each unit is measured as it is announced (and again when a later
-/// announcement adds to it). A unit announced past the bound is dropped and
-/// counted ([`Snapshot::units_dropped`]): the live snapshot, the settled
-/// result and the trace artifact's trailer stay bounded however many strings
-/// a run evaluates.
+/// Each unit is measured as it is announced, again when a later
+/// announcement adds to it, and again whenever an observation of one of its
+/// nodes changes it, so every byte the kept units hold is charged here. A
+/// unit announced past the bound, less the sixteenth of it kept free for
+/// that growth, is dropped, and a kept unit whose growth would pass the
+/// bound is cut; both are counted ([`Snapshot::units_dropped`]). The live
+/// snapshot, the settled result and the trace artifact's trailer stay
+/// bounded however many strings a run evaluates and however long it
+/// observes the units it kept.
 pub const UNITS_BYTES: u64 = 8 * 1024 * 1024;
 
-/// What [`Inner::by_id`] maps a dropped unit to: no unit.
-const DROPPED_UNIT: u32 = u32::MAX;
+/// Of [`UNITS_BYTES`], the bytes no new unit may take. The units a trace
+/// keeps grow as the run goes on (counts, clocks, arguments): this leaves
+/// room for that growth, so the script's own units are not cut after a run
+/// of `eval`s has filled the bound with new ones.
+const UNITS_GROWTH: u64 = UNITS_BYTES / 16;
 
 /// A unit's syntax parent, as a key.
 type ParentKey = Option<(u32, u32, u32, u32)>;
@@ -349,7 +371,11 @@ struct UnitState {
 	placeholder: bool,
 	/// See [`Unit::callout`].
 	callout:     bool,
-	/// Bytes of its JSON when last measured; see [`UNITS_BYTES`].
+	/// Cut at [`UNITS_BYTES`] ([`Inner::cut_unit`]): it keeps its index and
+	/// keys, but no source, node table or syntax, and it takes no further
+	/// observation or announcement.
+	cut:         bool,
+	/// Bytes of its JSON as charged to [`UNITS_BYTES`] ([`unit_bytes`]).
 	json_bytes:  u64,
 }
 
@@ -391,16 +417,22 @@ struct Inner {
 	runs:            HashSet<RunId>,
 	run_order:       VecDeque<RunId>,
 	units:           Vec<UnitState>,
+	/// The units a process announced (or made a placeholder for), by
+	/// segment and id. Only kept and cut units have an entry: once
+	/// `units_full`, a key without one is a unit the trace dropped.
 	by_id:           HashMap<Vpid, HashMap<(Option<u32>, UnitId), u32>>,
 	/// Units by [`UnitIdKey`] and by [`UnitFamilyKey`], so an announcement
 	/// finds the unit it merges into without a scan. An entry can be stale
 	/// (the unit's key changed since); lookups check each candidate.
 	unit_ids:        HashMap<UnitIdKey, Vec<u32>>,
 	unit_families:   HashMap<UnitFamilyKey, Vec<u32>>,
-	/// Bytes of the kept units' JSON, as last measured.
+	/// Bytes of the units' JSON, as charged ([`unit_bytes`]).
 	units_bytes:     u64,
 	/// See [`Snapshot::units_dropped`].
 	units_dropped:   u64,
+	/// A unit was dropped or cut: the trace keeps no new unit from then on,
+	/// so it needs no entry per dropped unit to know one.
+	units_full:      bool,
 	diags:           Vec<Diag>,
 	journal:         history::Journal,
 	/// Lineage table evictions: see [`Snapshot::lineage_dropped`].
@@ -507,6 +539,7 @@ impl RunTrace {
 				unit_families:   HashMap::new(),
 				units_bytes:     0,
 				units_dropped:   0,
+				units_full:      false,
 				diags:           Vec::new(),
 				journal:         history::Journal::new(sink),
 				lineage_dropped: 0,
@@ -786,6 +819,55 @@ impl Inner {
 		self.by_id.get(&vpid)?.get(&self.unit_key(id)).copied()
 	}
 
+	/// Charge unit `u` growing from `before` to `after` bytes of JSON
+	/// ([`unit_bytes`], or [`node_bytes`] of the nodes that changed) to
+	/// [`UNITS_BYTES`]. Growth past the bound cuts the unit instead
+	/// ([`Self::cut_unit`]), so the units the trace keeps stay within the
+	/// bound however long a run observes them. Returns whether the unit is
+	/// still kept.
+	fn charge(&mut self, u: usize, before: u64, after: u64) -> bool {
+		if after <= before {
+			let freed = before - after;
+			self.units[u].json_bytes = self.units[u].json_bytes.saturating_sub(freed);
+			self.units_bytes = self.units_bytes.saturating_sub(freed);
+			return true;
+		}
+		let grown = after - before;
+		if self.units_bytes.saturating_add(grown) > UNITS_BYTES {
+			self.cut_unit(u);
+			return false;
+		}
+		self.units[u].json_bytes = self.units[u].json_bytes.saturating_add(grown);
+		self.units_bytes = self.units_bytes.saturating_add(grown);
+		true
+	}
+
+	/// Cut unit `u` at [`UNITS_BYTES`]: the trace gives up its source, node
+	/// table and syntax, counts it ([`Snapshot::units_dropped`]) and keeps no
+	/// new unit after it. Its index and keys stay, so the events and
+	/// announcements that name it find it and record nothing.
+	fn cut_unit(&mut self, u: usize) {
+		let unit = &mut self.units[u];
+		if unit.cut {
+			return;
+		}
+		unit.cut = true;
+		unit.at = None;
+		unit.source = BString::default();
+		unit.syntax = None;
+		unit.projection = 0;
+		unit.nodes = Vec::new();
+		unit.kids = Vec::new();
+		let (before, after) = (unit.json_bytes, unit_bytes(unit));
+		unit.json_bytes = after;
+		self.units_bytes = self
+			.units_bytes
+			.saturating_sub(before)
+			.saturating_add(after);
+		self.units_dropped = self.units_dropped.saturating_add(1);
+		self.units_full = true;
+	}
+
 	fn fold(&mut self, ev: &Event<'_>) {
 		self.seq += 1;
 		let root = ev.run() == self.run;
@@ -900,13 +982,18 @@ impl Inner {
 		}
 	}
 
-	/// A node event at run clock `t`.
+	/// A node event at run clock `t`. What it records grows the unit after
+	/// the trace kept it, so the growth is charged to [`UNITS_BYTES`] here,
+	/// and past the bound the unit is cut ([`Self::charge`]).
 	fn fold_node(&mut self, ev: &Event<'_>, t: u64) {
 		let seq = self.seq;
 		let Some(slot) = self.node_of(ev) else {
 			return;
 		};
+		let (u, id) = (slot.unit, slot.id);
 		let n = slot.node;
+		let before = node_bytes(n);
+		let mut chain = false;
 		match ev.data {
 			EventData::CmdStart { node_kind } => {
 				if slot.kind_unset {
@@ -941,22 +1028,30 @@ impl Inner {
 			EventData::IterStart { n: iter, .. } => n.iter = Some(iter),
 			EventData::LoopEnd { iterations } => n.iters = Some(iterations),
 			EventData::Spawn { pid, .. } => n.pid = Some(pid),
-			EventData::Background { .. } => {
-				let (u, id) = (slot.unit, slot.id);
-				self.background(u, id);
-			},
+			EventData::Background { .. } => chain = true,
 			_ => {},
 		}
+		let (before, after) = if chain {
+			self.background(u, id)
+		} else {
+			(before, node_bytes(&self.units[u].nodes[id]))
+		};
+		self.charge(u, before, after);
 	}
 
 	/// Node `id` of unit `u` was backgrounded. The event names the and-or
 	/// list; the line shows its lone statement (`layout` unwraps
-	/// single-operand lists), so flag the chain down to it as well.
-	fn background(&mut self, u: usize, mut id: usize) {
+	/// single-operand lists), so flag the chain down to it as well. Returns
+	/// the bytes of the flagged nodes' JSON before and after
+	/// ([`node_bytes`]).
+	fn background(&mut self, u: usize, mut id: usize) -> (u64, u64) {
 		let unit = &mut self.units[u];
+		let (mut before, mut after) = (0u64, 0u64);
 		loop {
 			let node = &mut unit.nodes[id];
+			before = before.saturating_add(node_bytes(node));
 			node.bg = true;
+			after = after.saturating_add(node_bytes(node));
 			let (lo, hi) = (node.lo, node.hi);
 			match unit.kids.get(id).map(Vec::as_slice) {
 				Some(&[k]) if unit.nodes[k as usize].lo == lo && unit.nodes[k as usize].hi == hi => {
@@ -965,17 +1060,22 @@ impl Inner {
 				_ => break,
 			}
 		}
+		(before, after)
 	}
 
 	/// The node record of a node event; a placeholder unit and node when
-	/// the unit was never announced to this trace.
+	/// the unit was never announced to this trace. `None` for a unit the
+	/// trace dropped or cut.
 	fn node_of(&mut self, ev: &Event<'_>) -> Option<NodeSlot<'_>> {
 		let nref = ev.node()?;
 		let span = ev.span()?;
 		let key = self.unit_key(nref.unit);
 		let u = match self.unit_index(ev.vpid, nref.unit) {
-			Some(DROPPED_UNIT) => return None,
+			Some(u) if self.units[u as usize].cut => return None,
 			Some(u) => u as usize,
+			// A full trace keeps no new unit: one it holds no entry for is
+			// one it dropped, or would drop now.
+			None if self.units_full => return None,
 			None => {
 				let unit = UnitState {
 					segment:     self.segment_index(),
@@ -990,26 +1090,30 @@ impl Inner {
 					kids:        Vec::new(),
 					placeholder: true,
 					callout:     false,
+					cut:         false,
 					json_bytes:  0,
 				};
 				let u = self.keep_unit(ev.vpid, key, unit)?;
 				u as usize
 			},
 		};
-		let unit = &mut self.units[u];
 		let id = nref.node.0 as usize;
-		let kind_unset = if unit.placeholder && id >= unit.nodes.len() {
+		let unit = &mut self.units[u];
+		let kind_unset = unit.placeholder && id >= unit.nodes.len();
+		if kind_unset {
+			let before = unit.json_bytes;
 			unit
 				.nodes
 				.resize_with(id + 1, || Node::new(NodeKind::Simple, 0, 0, None));
 			let node = &mut unit.nodes[id];
 			node.lo = span.lo;
 			node.hi = span.hi;
-			true
-		} else {
-			false
-		};
-		let node = unit.nodes.get_mut(id)?;
+			let after = unit_bytes(unit);
+			if !self.charge(u, before, after) {
+				return None;
+			}
+		}
+		let node = self.units[u].nodes.get_mut(id)?;
 		Some(NodeSlot { node, unit: u, id, kind_unset })
 	}
 
@@ -1070,8 +1174,8 @@ impl Inner {
 		let key = self.unit_key(id);
 		let parents = nodes::parents(nodes);
 		let known = self.unit_index(vpid, id);
-		if known == Some(DROPPED_UNIT) {
-			// Dropped past the bound already, and counted then.
+		if known.is_some_and(|u| self.units[u as usize].cut) {
+			// Cut at the bound already, and counted then.
 			return;
 		}
 		let parent = parent_key(syntax.as_ref());
@@ -1084,6 +1188,12 @@ impl Inner {
 				self.find_unit(segment, line, parent, id, callout, function.then_some(family))
 			});
 		if let Some(u) = existing {
+			if self.units[u].cut {
+				// Another process's announcement of a unit cut and counted
+				// already: its events find the cut unit and record nothing.
+				self.by_id.entry(vpid).or_default().insert(key, u as u32);
+				return;
+			}
 			let unit = &mut self.units[u];
 			if let Some(syntax) = syntax
 				&& unit.syntax.as_ref().is_none_or(|existing| {
@@ -1146,14 +1256,10 @@ impl Inner {
 				}
 				unit.kids = nodes::statement_children(&merged, &merged_parents);
 			}
-			let before = unit.json_bytes;
-			let after = artifact::json_len(&UnitJson { unit: &*unit });
-			unit.json_bytes = after;
-			self.units_bytes = self
-				.units_bytes
-				.saturating_sub(before)
-				.saturating_add(after);
-			self.index_unit(u);
+			let (before, after) = (unit.json_bytes, unit_bytes(unit));
+			if self.charge(u, before, after) {
+				self.index_unit(u);
+			}
 			self.by_id.entry(vpid).or_default().insert(key, u as u32);
 			return;
 		}
@@ -1181,29 +1287,28 @@ impl Inner {
 			kids: nodes::statement_children(nodes, &parents),
 			placeholder: false,
 			callout,
+			cut: false,
 			json_bytes: 0,
 		};
 		self.keep_unit(vpid, key, unit);
 	}
 
-	/// Keep a new unit announced by `vpid` under `key`, while the kept units
-	/// stay within [`UNITS_BYTES`]; past it the unit is dropped and counted,
-	/// and `key` maps to no unit, so its events never make a placeholder.
-	/// Returns its index, `None` when dropped.
+	/// Keep a new unit announced by `vpid` under `key` while the trace is
+	/// not full and the kept units leave [`UNITS_GROWTH`] of [`UNITS_BYTES`]
+	/// free. Otherwise the unit is dropped and counted, and the trace is
+	/// full: it keeps no new unit, so it needs no entry for this `key` (or
+	/// any later one) to know the unit is dropped, and its events never make
+	/// a placeholder. Returns its index, `None` when dropped.
 	fn keep_unit(
 		&mut self,
 		vpid: Vpid,
 		key: (Option<u32>, UnitId),
 		mut unit: UnitState,
 	) -> Option<u32> {
-		let bytes = artifact::json_len(&UnitJson { unit: &unit });
-		if self.units_bytes.saturating_add(bytes) > UNITS_BYTES {
+		let bytes = unit_bytes(&unit);
+		if self.units_full || self.units_bytes.saturating_add(bytes) > UNITS_BYTES - UNITS_GROWTH {
 			self.units_dropped = self.units_dropped.saturating_add(1);
-			self
-				.by_id
-				.entry(vpid)
-				.or_default()
-				.insert(key, DROPPED_UNIT);
+			self.units_full = true;
 			return None;
 		}
 		unit.json_bytes = bytes;
@@ -1327,11 +1432,12 @@ impl Inner {
 					at:         unit.at,
 					line:       unit.line,
 					bytes:      unit.source.len() as u32,
-					source:     unit.at.is_none().then(|| unit.source.clone()),
+					source:     (unit.at.is_none() && !unit.cut).then(|| unit.source.clone()),
 					nodes:      unit.nodes.clone(),
 					syntax:     unit.syntax.clone(),
 					projection: unit.projection,
 					callout:    unit.callout,
+					cut:        unit.cut,
 				})
 				.collect(),
 			diags:             self.diags.clone(),
@@ -1432,7 +1538,8 @@ impl Serialize for UnitJson<'_> {
 		}
 		out.serialize_field("line", &unit.line)?;
 		out.serialize_field("bytes", &(unit.source.len() as u32))?;
-		if unit.at.is_none() {
+		// A cut unit has no source, and says it was cut.
+		if unit.at.is_none() && !unit.cut {
 			out.serialize_field("source", &text::Text(&unit.source))?;
 		}
 		out.serialize_field("nodes", &unit.nodes)?;
@@ -1445,7 +1552,37 @@ impl Serialize for UnitJson<'_> {
 		if unit.callout {
 			out.serialize_field("callout", &true)?;
 		}
+		if unit.cut {
+			out.serialize_field("cut", &true)?;
+		}
 		out.end()
+	}
+}
+
+/// Bytes of `node`'s JSON as charged to [`UNITS_BYTES`]: its derived state
+/// counts at its longest name, since a later snapshot derives it again.
+fn node_bytes(node: &Node) -> u64 {
+	artifact::json_len(node).saturating_add(state_slack(node.state))
+}
+
+/// Bytes of `unit`'s JSON as charged to [`UNITS_BYTES`] (see
+/// [`node_bytes`]).
+fn unit_bytes(unit: &UnitState) -> u64 {
+	unit
+		.nodes
+		.iter()
+		.fold(artifact::json_len(&UnitJson { unit }), |bytes, node| {
+			bytes.saturating_add(state_slack(node.state))
+		})
+}
+
+/// How much shorter `state`'s name is than the longest (`pending`,
+/// `running`, `skipped`).
+const fn state_slack(state: State) -> u64 {
+	match state {
+		State::Ok => 5,
+		State::Fail => 3,
+		State::Pending | State::Running | State::Skipped => 0,
 	}
 }
 

@@ -122,6 +122,11 @@ export interface ShellTraceUnit {
 	projection?: number;
 	/** Script a callout (`timeout`, `git`, `xargs`, …) ran for its operands; its calling command stands for it. */
 	callout?: boolean;
+	/**
+	 * Cut at the trace's limit on unit bytes after the trace kept it: no source, nodes or syntax, and counted in
+	 * {@link ShellTrace.unitsDropped}. A replay draws it as dropped there, and its commands without source.
+	 */
+	cut?: boolean;
 	nodes: ShellTraceNode[];
 }
 
@@ -409,6 +414,7 @@ function traceUnit(value: unknown): value is ShellTraceUnit {
 		optional(value, "bytes", finite) &&
 		optional(value, "source", bytes) &&
 		optional(value, "callout", boolean) &&
+		optional(value, "cut", boolean) &&
 		Array.isArray(value.nodes) &&
 		value.nodes.every(traceNode)
 	);

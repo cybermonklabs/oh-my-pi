@@ -1,7 +1,7 @@
 //! Reduction of the real trace journal, one event at a time. Node keys
 //! never come from source matching.
 use std::{
-	collections::{HashMap, HashSet, VecDeque},
+	collections::{BTreeMap, HashMap, HashSet, VecDeque},
 	hash::Hash,
 	sync::Arc,
 };
@@ -40,6 +40,8 @@ pub(crate) struct SourceUnit<'a> {
 	pub nodes:      &'a [trace::Node],
 	/// See [`trace::Unit::callout`].
 	pub callout:    bool,
+	/// See [`trace::Unit::cut`]: drawn as dropped at the trace's limit.
+	pub cut:        bool,
 }
 #[derive(Debug)]
 pub(crate) struct Observation<'a> {
@@ -392,6 +394,63 @@ impl<K: Clone + Eq + Hash, V: Clone> Fifo<K, V> {
 	}
 }
 
+/// The node of each simple command still running, by its output tag: what
+/// an `Assign` or `IterStart` naming its command falls back to for its
+/// setter's node. A command's entry goes at its own `CmdEnd`; past
+/// [`HISTORY_EVENTS`] entries the oldest goes too, as from a [`Fifo`]. So it
+/// holds the running commands alone, and a replay checkpoint's copy of it
+/// stays small however many commands the run executed: a table of every
+/// execution, frozen in chunks the checkpoints share, would make the
+/// checkpoints' heap grow with the run's length.
+#[derive(Clone, Default)]
+struct Producers {
+	/// Each running command's node, with the ordinal its entry took.
+	running:  HashMap<CmdTag, (u64, NodeKey)>,
+	/// The running commands by ordinal, oldest first.
+	order:    BTreeMap<u64, CmdTag>,
+	/// Ordinals taken.
+	inserted: u64,
+}
+impl Producers {
+	fn insert(&mut self, command: CmdTag, key: NodeKey) {
+		if let Some(entry) = self.running.get_mut(&command) {
+			entry.1 = key;
+			return;
+		}
+		let ordinal = self.inserted;
+		self.inserted += 1;
+		self.running.insert(command, (ordinal, key));
+		self.order.insert(ordinal, command);
+		let floor = self.inserted.saturating_sub(HISTORY_EVENTS as u64);
+		while let Some(oldest) = self.order.first_entry()
+			&& *oldest.key() < floor
+		{
+			self.running.remove(&oldest.remove());
+		}
+	}
+
+	fn get(&self, command: &CmdTag) -> Option<NodeKey> {
+		self.running.get(command).map(|&(_, key)| key)
+	}
+
+	/// `command` ended at `key`: its entry goes when it is that node's (a
+	/// compound command's end can carry the tag of the last simple command
+	/// it ran, which keeps its entry until its own end).
+	fn end(&mut self, command: &CmdTag, key: NodeKey) {
+		if let Some(&(ordinal, node)) = self.running.get(command)
+			&& node == key
+		{
+			self.running.remove(command);
+			self.order.remove(&ordinal);
+		}
+	}
+
+	/// Heap bytes of its entries.
+	fn heap_bytes(&self) -> usize {
+		self.running.len() * (size_of::<(CmdTag, (u64, NodeKey))>() + size_of::<(u64, CmdTag)>())
+	}
+}
+
 /// Output bytes a reduction gathers before they freeze into a chunk its
 /// copies share.
 const OUTPUT_CHUNK: usize = 64 * 1024;
@@ -414,10 +473,25 @@ impl OutputTail {
 	fn push(&mut self, text: &str) {
 		self.open.push_str(text);
 		if self.open.len() >= OUTPUT_CHUNK {
+			self.freeze();
+		} else {
+			self.drop_old();
+		}
+	}
+
+	/// Freeze the open output into a chunk every copy shares.
+	fn freeze(&mut self) {
+		if !self.open.is_empty() {
 			let chunk: Arc<str> = Arc::from(std::mem::take(&mut self.open));
 			self.frozen_len += chunk.len();
 			self.frozen.push_back(chunk);
 		}
+		self.drop_old();
+	}
+
+	/// Drop the oldest frozen chunks while the newer output holds
+	/// [`HISTORY_OUTPUT_BYTES`] without them.
+	fn drop_old(&mut self) {
 		while let Some(oldest) = self.frozen.front()
 			&& self.frozen_len - oldest.len() + self.open.len() >= HISTORY_OUTPUT_BYTES
 		{
@@ -473,7 +547,7 @@ pub(crate) struct Reducer {
 	observations: HashMap<NodeKey, Observed>,
 	branches:     HashMap<NodeKey, (bool, i32)>,
 	setters:      Fifo<(Binding, BString), Setter>,
-	producers:    Fifo<CmdTag, NodeKey>,
+	producers:    Producers,
 	frames:       Fifo<Vpid, Vec<u64>>,
 	next_arm:     Fifo<(Option<Vpid>, Option<u64>, NodeKey), usize>,
 	ended:        bool,
@@ -497,7 +571,7 @@ impl Reducer {
 			setters: Fifo::new(|(_, name), setter| {
 				size_of::<Setter>() + name.len() + setter.name.len() + setter.value.len()
 			}),
-			producers: Fifo::new(|_, _| 0),
+			producers: Producers::default(),
 			frames: Fifo::new(|_, stack| stack.len() * size_of::<u64>()),
 			next_arm: Fifo::new(|_, _| 0),
 			ended: false,
@@ -510,6 +584,14 @@ impl Reducer {
 	/// Events applied so far: the cursor this state stands at.
 	pub const fn applied(&self) -> usize {
 		self.applied
+	}
+
+	/// Freeze the output gathered since the last frozen chunk, so a copy
+	/// taken after it (a replay checkpoint) shares that output with this
+	/// reduction and every later copy instead of owning up to
+	/// [`OUTPUT_CHUNK`] of it. What the output holds is unchanged.
+	pub fn freeze_output(&mut self) {
+		self.output.freeze();
 	}
 
 	/// Heap bytes this reduction holds alone, estimated from its tables'
@@ -547,7 +629,7 @@ impl Reducer {
 			+ observations
 			+ self.branches.len() * size_of::<(NodeKey, (bool, i32))>()
 			+ self.setters.own_bytes()
-			+ self.producers.own_bytes()
+			+ self.producers.heap_bytes()
 			+ self.frames.own_bytes()
 			+ self.next_arm.own_bytes()
 			+ previous
@@ -563,7 +645,6 @@ impl Reducer {
 			.iter()
 			.map(|chunk| (Arc::as_ptr(chunk).cast::<u8>(), chunk.len()))
 			.chain(self.setters.shared())
-			.chain(self.producers.shared())
 			.chain(self.frames.shared())
 			.chain(self.next_arm.shared())
 	}
@@ -620,6 +701,11 @@ impl Reducer {
 				&& let Some(command) = event.command
 			{
 				self.producers.insert(command, key);
+			}
+			if matches!(event.data, HistoryData::CmdEnd { .. })
+				&& let Some(command) = event.command
+			{
+				self.producers.end(&command, key);
 			}
 		}
 		match &event.data {
@@ -694,7 +780,7 @@ impl Reducer {
 						key,
 						event
 							.command
-							.and_then(|command| self.producers.get(&command).copied()),
+							.and_then(|command| self.producers.get(&command)),
 					);
 					let binding =
 						Binding::Iteration(event.vpid, if event.vpid.is_some() { 0 } else { event.seq });
@@ -736,7 +822,7 @@ impl Reducer {
 					key,
 					event
 						.command
-						.and_then(|command| self.producers.get(&command).copied()),
+						.and_then(|command| self.producers.get(&command)),
 				);
 				self.setters.insert((binding, name.clone()), Setter {
 					name: name.clone(),
@@ -1077,8 +1163,10 @@ mod fifo_tests {
 			assert_eq!(copy.values().copied().collect::<Vec<_>>(), model.values());
 		}
 		// Copies share their chunks: the distinct chunks are far fewer than
-		// the copies' chunks counted one by one.
+		// the copies' chunks counted one by one. First, the copies hold frozen
+		// chunks at all; with none, the comparison below holds of nothing.
 		let each: usize = copies.iter().map(|(copy, _)| copy.frozen.len()).sum();
+		assert!(each > 0, "the copies hold no frozen chunk");
 		let distinct = copies
 			.iter()
 			.flat_map(|(copy, _)| copy.shared().map(|(at, _)| at))

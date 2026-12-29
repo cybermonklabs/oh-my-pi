@@ -4,9 +4,11 @@
  *   head's end back, so only a trailer and newest event that alone exceed the cap pass it;
  * - the trace keeps at most 8 MiB of compiled units and counts the rest (`unitsDropped`, named by the replay notice),
  *   finds the unit an announcement merges into without a scan, and never writes a trailer a reader refuses;
+ * - a settled preview counts its caps on units and history in UTF-8 bytes, so a Unicode run's preview stays within them;
  * - the trailer's `indexDigest` checks every field of the index: any changed index byte makes the constructor throw and
  *   `open()` rebuild the index from the artifact, so a damaged index never changes the replay;
- * - the indexed reader refuses a second `history` in the trailer, reading little;
+ * - the indexed reader refuses a second `history` in the trailer, reading little, and `open()` refuses it where the
+ *   constructor does instead of streaming the whole artifact to refuse the same field;
  * - checkpoints are spaced by the weight of event JSON, and `open()` takes them all off the JS thread, so no seek on a
  *   large artifact (a first seek to the end included) runs longer than one 80 ms tick on the JS thread; the card waits
  *   for that prepared copy instead of reducing a whole history on the render thread;
@@ -14,6 +16,10 @@
  *   trace file its result does not name;
  * - a live trace whose journal saved its events (no loss) is not "trimmed";
  * - a seal error that already names its file is not prefixed again.
+ *
+ * Round 8: every byte a kept unit records after the trace kept it counts against the 8 MiB of units, a unit whose
+ * growth would pass the bound is cut (no `at`, `source` or nodes, and counted in `unitsDropped`), and one process that
+ * drops a million more units holds no memory for them.
  */
 import { afterAll, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
@@ -23,6 +29,7 @@ import { toolErrorDetails } from "@oh-my-pi/pi-agent-core";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import {
 	boundSettledTrace,
+	SETTLED_TRACE_HISTORY_BYTES,
 	SETTLED_TRACE_UNIT_BYTES,
 	settleRunTrace,
 } from "@oh-my-pi/pi-coding-agent/exec/bash-executor";
@@ -284,6 +291,248 @@ describe("round 7: compiled units are bounded and counted", () => {
 		},
 		TIMEOUT_MS,
 	);
+
+	it(
+		"a settled preview counts UTF-8 bytes: a Unicode run keeps units and history within their caps; an ASCII run's cut does not move",
+		async () => {
+			const utf8 = (value: unknown) => Buffer.byteLength(JSON.stringify(value));
+			// 1,200 evals of 480 characters, each followed by a printed line of 80: about twice the unit cap, and history
+			// entries that carry the characters. "a" is one byte of UTF-8 and one unit of a JavaScript string; "猫" is three
+			// bytes and one unit. The ASCII run first: its bytes and string units agree, so it is cut where it always was.
+			for (const [label, char] of [
+				["ascii", "a"],
+				["unicode", "猫"],
+			] as const) {
+				const run = await seal(
+					`i=0; while [ $i -lt 1200 ]; do eval ": ${char.repeat(480)}$i"; printf '%s\\n' '${char.repeat(80)}'; i=$((i+1)); done`,
+				);
+				const live = JSON.parse(run.live) as wire.ShellTrace;
+				const liveHistory = live.history ?? [];
+				const preview = boundSettledTrace(live);
+				const history = preview.history ?? [];
+				const units = preview.units.length;
+				const entries = history.length;
+				const unitBytes = utf8(preview.units);
+				const historyBytes = history.reduce((sum, entry) => sum + utf8(entry), 0);
+				console.log(
+					`UTF8-PREVIEW ${label} ${JSON.stringify({ units, of: live.units.length, unitBytes, unitCodeUnits: JSON.stringify(preview.units).length, entries, historyBytes, historyCodeUnits: history.reduce((sum, entry) => sum + JSON.stringify(entry).length, 0) })}`,
+				);
+				// The first units and the newest entries, each whole: the preview cuts no string, so no character.
+				expect(units).toBeLessThan(live.units.length);
+				expect(entries).toBeLessThan(liveHistory.length);
+				expect(preview.units).toEqual(live.units.slice(0, units));
+				expect(history).toEqual(liveHistory.slice(liveHistory.length - entries));
+				// Within each cap in UTF-8 bytes...
+				expect(unitBytes).toBeLessThanOrEqual(SETTLED_TRACE_UNIT_BYTES);
+				expect(historyBytes).toBeLessThanOrEqual(SETTLED_TRACE_HISTORY_BYTES);
+				// ...and as much as fits: one unit or entry more would pass it.
+				expect(utf8(live.units.slice(0, units + 1))).toBeGreaterThan(SETTLED_TRACE_UNIT_BYTES);
+				expect(historyBytes + utf8(liveHistory[liveHistory.length - entries - 1])).toBeGreaterThan(
+					SETTLED_TRACE_HISTORY_BYTES,
+				);
+				if (char === "a") {
+					// Every byte count of the ASCII run is its string length, so counting either cuts it in the same place.
+					expect(utf8(live.units)).toBe(JSON.stringify(live.units).length);
+					expect(utf8(liveHistory)).toBe(JSON.stringify(liveHistory).length);
+				} else {
+					// Counted in string units, the Unicode run would keep at least one unit and one entry more.
+					expect(JSON.stringify(live.units.slice(0, units + 1)).length).toBeLessThanOrEqual(
+						SETTLED_TRACE_UNIT_BYTES,
+					);
+					expect(
+						history.reduce((sum, entry) => sum + JSON.stringify(entry).length, 0) +
+							JSON.stringify(liveHistory[liveHistory.length - entries - 1]).length,
+					).toBeLessThanOrEqual(SETTLED_TRACE_HISTORY_BYTES);
+				}
+			}
+		},
+		TIMEOUT_MS,
+	);
+});
+
+/** The native trace's bound on the JSON of its units (`UNITS_BYTES`). */
+const UNIT_BYTES = 8 * MiB;
+
+/** What a native trace snapshot holds of its units. */
+interface UnitSummary {
+	units: number;
+	/** The units' JSON, unit by unit, as the native trace measures it against {@link UNIT_BYTES}. */
+	bytes: number;
+	dropped?: string;
+	/** Units cut at the bound: neither `at` nor `source`, or marked `cut`. */
+	cut: number;
+	/** Cut units that still hold nodes (none should). */
+	cutWhole: number;
+	/** Cut units that say they were cut. */
+	cutMarked: number;
+	/** The most runs of a node of the script's own unit (`at` 0). */
+	scriptRuns: number;
+}
+
+/** The unit frames a presentation draws as dropped at the trace's limit, or the error presenting it threw. */
+function droppedFrames(present: () => string): { error: string; dropped: number } {
+	let json: string;
+	try {
+		json = present();
+	} catch (error) {
+		return { error: (error instanceof Error ? error.message : String(error)).slice(0, 300), dropped: 0 };
+	}
+	const presentation = JSON.parse(json) as wire.ShellVizPresentation;
+	const dropped = presentation.rows.filter(row =>
+		row.segments.some(segment => segment.text.includes("dropped at the trace's limit on unit bytes")),
+	).length;
+	return { error: "", dropped };
+}
+
+function unitsOf(live: string): UnitSummary {
+	const trace: unknown = JSON.parse(live);
+	if (!wire.isShellTrace(trace)) throw new Error("the native trace is not a valid trace");
+	// A unit the trace cut keeps neither `at` nor `source`; one built after this round also says it was cut.
+	const cut = trace.units.filter(unit => unit.cut === true || (unit.at === undefined && unit.source === undefined));
+	const script = trace.units.find(unit => unit.at === 0);
+	return {
+		units: trace.units.length,
+		bytes: trace.units.reduce((total, unit) => total + Buffer.byteLength(JSON.stringify(unit)), 0),
+		dropped: trace.unitsDropped,
+		cut: cut.length,
+		cutWhole: cut.filter(unit => unit.nodes.length > 0).length,
+		cutMarked: cut.filter(unit => unit.cut === true).length,
+		scriptRuns: Math.max(0, ...(script?.nodes ?? []).map(node => node.runs ?? 0)),
+	};
+}
+
+/** The units of a trace of `n` evals of distinct strings, the shape the native trace kept 10,381,082 bytes for at 520,000. */
+async function evalUnits(n: number): Promise<UnitSummary> {
+	const command = `i=0; while [ $i -lt ${n} ]; do eval ": $i"; i=$((i+1)); done`;
+	const trace = new RunTrace(command);
+	expect((await new Shell().run({ command, cwd: root, trace }, () => {})).exitCode).toBe(0);
+	return unitsOf(trace.snapshot());
+}
+
+describe("round 8: every unit byte counts, and dropped units hold no heap each", () => {
+	it(
+		"what kept units record after admission counts: 520,000 evals stay within 8 MiB with the script's unit whole; 2,000 evals keep every unit",
+		async () => {
+			const small = await evalUnits(2_000);
+			const large = await evalUnits(520_000);
+			console.log(`R8-UNIT-BYTES ${JSON.stringify({ cap: UNIT_BYTES, small, large })}`);
+			// Control: units that all fit are all kept whole, and none is counted.
+			expect([small.units, small.cut, small.dropped, small.scriptRuns]).toEqual([2_001, 0, undefined, 2_001]);
+			expect(small.bytes).toBeLessThan(UNIT_BYTES);
+			expect(large.bytes).toBeLessThanOrEqual(UNIT_BYTES);
+			expect(BigInt(large.dropped ?? 0)).toBeGreaterThan(460_000n);
+			// The growth room keeps the script's own unit observed to the end: its test ran 520,001 times.
+			expect(large.scriptRuns).toBe(520_001);
+		},
+		TIMEOUT_MS,
+	);
+
+	it(
+		"kept units that grow past 8 MiB are cut: no source or nodes, counted, and drawn as dropped at the limit",
+		async () => {
+			// 20,000 evals fill the bound; then the same 20,000 strings run again with a 256-byte argument each, so the
+			// units the trace kept grow by about 3.8 MB after it kept them.
+			const command = `v=; i=0; while [ $i -lt 20000 ]; do eval ": \\$v $i"; i=$((i+1)); done; v=x; for k in 1 2 3 4 5 6 7 8; do v=$v$v; done; i=0; while [ $i -lt 20000 ]; do eval ": \\$v $i"; i=$((i+1)); done`;
+			const run = await seal(command);
+			const units = unitsOf(run.live);
+			// The units the replay of the sealed artifact draws: the artifact's own trailer, read as text so a trace the
+			// reader refuses is still counted here.
+			const trailerUnits = unitsOf(fs.readFileSync(run.historyPath, "utf8"));
+			const live = droppedFrames(() => new ShellVisualization(run.live).present(options()));
+			const replayed = droppedFrames(() => {
+				const replay = new ShellHistoryReplay(run.historyPath, run.indexPath);
+				try {
+					return replay.present(options(replay.length));
+				} finally {
+					replay.close();
+				}
+			});
+			console.log(`R8-UNIT-CUT ${JSON.stringify({ units, trailerUnits, live, replayed })}`);
+			expect(units.bytes).toBeLessThanOrEqual(UNIT_BYTES);
+			expect(units.cut).toBeGreaterThan(0);
+			expect(units.cutWhole).toBe(0);
+			// Each unit announced once is kept, cut or dropped; a unit the shell announces again after it forgot it counts
+			// again, so the count is at least the units the trace did not keep.
+			expect(BigInt(units.dropped ?? 0)).toBeGreaterThanOrEqual(BigInt(20_001 - units.units + units.cut));
+			// A cut unit is drawn as dropped at the limit, one frame each, never as a unit with no code: live, and in the
+			// replay of the sealed artifact.
+			expect(live).toEqual({ error: "", dropped: units.cut });
+			expect(trailerUnits.cut).toBeGreaterThan(0);
+			expect(replayed).toEqual({ error: "", dropped: trailerUnits.cut });
+			expect(units.cutMarked).toBe(units.cut);
+			expect(await opens(run)).toEqual({ sync: "", open: "" });
+		},
+		TIMEOUT_MS,
+	);
+
+	it(
+		"one process dropping 1,000,000 more units past the unit cache holds no heap for them (child processes; untraced runs measure the shell)",
+		async () => {
+			const probe = path.join(import.meta.dir, "../fixtures/bash-trace-unit-rss.ts");
+			const measure = async (evals: number, mode: "traced" | "untraced") => {
+				const child = Bun.spawn([process.execPath, probe, String(evals), mode], { stdout: "pipe", stderr: "pipe" });
+				const [out, err, code] = await Promise.all([
+					new Response(child.stdout).text(),
+					new Response(child.stderr).text(),
+					child.exited,
+				]);
+				if (code !== 0) throw new Error(`the probe exited ${code}: ${err.slice(0, 2000)}`);
+				const row = JSON.parse(out) as { exitCode: number; grownKiB: number; units?: number; dropped?: string };
+				expect(row.exitCode).toBe(0);
+				// The heap the native shell and trace allocate from, in use (allocated and not freed), as malloc_stats
+				// prints it: an allocator's unused arena, which resident memory also holds, is not in it.
+				const marks = new Map(
+					Array.from(err.matchAll(/@@MARK (\w+)\n([\s\S]*?)@@END \1/g), match => [match[1], match[2]]),
+				);
+				const inUse = (label: string) => {
+					const total = marks.get(label)?.split("Total (incl. mmap):")[1] ?? "";
+					const bytes = total.match(/in use bytes\s*=\s*(\d+)/);
+					if (!bytes) throw new Error(`UNKNOWN: the probe printed no heap total for ${label}`);
+					return Number(bytes[1]);
+				};
+				return { ...row, heapGrown: inUse("after") - inUse("before") };
+			};
+			// The shell's compiled-unit cache (32 MiB of unit weight) fills over the first few hundred thousand evals, in
+			// both modes and faster traced (a traced unit also holds its syntax, which the weight does not count): between
+			// 100,000 and 400,000 evals a traced run grows 82 bytes per eval more than an untraced one. Past the fill,
+			// what a traced run gains per eval over an untraced one is what each dropped unit holds, so the window starts
+			// at 1,100,000 evals.
+			const few = 1_100_000;
+			const many = 2_100_000;
+			// One at a time, so no run competes with another for memory.
+			const tracedFew = await measure(few, "traced");
+			const tracedMany = await measure(many, "traced");
+			const untracedFew = await measure(few, "untraced");
+			const untracedMany = await measure(many, "untraced");
+			const untracedBytesPerEval = (untracedMany.heapGrown - untracedFew.heapGrown) / (many - few);
+			const perDroppedUnit = (field: "grownKiB" | "heapGrown", scale: number) =>
+				((tracedMany[field] - tracedFew[field] - (untracedMany[field] - untracedFew[field])) * scale) /
+				(many - few);
+			const heapBytesPerDroppedUnit = perDroppedUnit("heapGrown", 1);
+			const rssBytesPerDroppedUnit = perDroppedUnit("grownKiB", 1024);
+			console.log(
+				`R8-UNIT-INDEX ${JSON.stringify({ tracedFew, tracedMany, untracedFew, untracedMany, untracedBytesPerEval, heapBytesPerDroppedUnit, rssBytesPerDroppedUnit })}`,
+			);
+			// Both traced runs filled the bound; the larger dropped a million more units.
+			const moreDropped = Number(BigInt(tracedMany.dropped ?? 0) - BigInt(tracedFew.dropped ?? 0));
+			expect(moreDropped).toBeGreaterThan(990_000);
+			expect(moreDropped).toBeLessThan(1_010_000);
+			// Control: the probe sees the memory a held trace takes (its kept units and journal) over an untraced run.
+			expect(tracedFew.heapGrown - untracedFew.heapGrown).toBeGreaterThan(8 * 1024 * 1024);
+			// Precondition: the window starts after the unit cache filled, so the shell alone no longer grows per eval.
+			// Between 100,000 and 400,000 evals it grows 38.8 bytes per eval; four runs of this window read -2.9 to 0.7,
+			// this instrument's noise between two processes (a few MB over a million evals).
+			expect(Math.abs(untracedBytesPerEval)).toBeLessThan(8);
+			// A `by_id` key per dropped unit takes at least 45 bytes of heap: a 40-byte key (an `Option<u32>` segment
+			// and a 32-byte `UnitId`), a 4-byte value and a control byte; about 51 in a table at most seven-eighths
+			// full, and 94 to 101 measured here (a table that doubles is about half empty just after it grows). The
+			// bounded form keeps no key: three runs of this window read -0.4, -0.07 and 7.6 bytes, the noise above. The
+			// bound is half the cheapest a key can be: about three times that noise, and four times below any per-key
+			// form measured.
+			expect(heapBytesPerDroppedUnit).toBeLessThan(22);
+		},
+		TIMEOUT_MS,
+	);
 });
 
 describe("round 7: a damaged index never changes the replay", () => {
@@ -411,6 +660,71 @@ describe("round 7: the trailer has one history", () => {
 			expect(error).toContain(`trace artifact ${broken}: `);
 			expect(read).toBeLessThan(MiB);
 			expect(extraPeakKiB).toBeLessThan(8 * 1024);
+		},
+		TIMEOUT_MS,
+	);
+
+	it(
+		"the reopen refuses the same second history where the constructor does, reading no more than it",
+		async () => {
+			// A sealed artifact of over 20 MiB whose trailer then holds a second, empty history: the damage the
+			// constructor finds in its bounded trailer read, on a file a streaming pass cannot cross cheaply.
+			const run = await seal(loop(16_000));
+			const bytes = fs.statSync(run.historyPath).size;
+			expect(bytes).toBeGreaterThan(20 * MiB);
+			// Control: with no index the same artifact still rebuilds, and the rebuilt replay presents what the
+			// indexed one presents, so the refusal below is not a rebuild that refuses whatever it is given.
+			const indexed = new ShellHistoryReplay(run.historyPath, run.indexPath);
+			const length = indexed.length;
+			const expected = indexed.present(options(length));
+			indexed.close();
+			const rebuilt = await ShellHistoryReplay.open(run.historyPath);
+			const rebuiltReason = rebuilt.indexRebuilt;
+			const rebuiltLength = rebuilt.length;
+			const same = rebuilt.present(options(rebuiltLength)) === expected;
+			rebuilt.close();
+			expect({ rebuiltReason, rebuiltLength, same }).toEqual({
+				rebuiltReason: "absent",
+				rebuiltLength: length,
+				same: true,
+			});
+			const tail = Buffer.alloc(1);
+			const fd = fs.openSync(run.historyPath, "r");
+			try {
+				fs.readSync(fd, tail, 0, 1, bytes - 1);
+			} finally {
+				fs.closeSync(fd);
+			}
+			expect(tail[0]).toBe("}".charCodeAt(0));
+			fs.truncateSync(run.historyPath, bytes - 1);
+			fs.appendFileSync(run.historyPath, ',"history":[]}');
+			// Control: the instrument counts a whole read of the artifact.
+			const controlBefore = counter("io", "rchar");
+			fs.readFileSync(run.historyPath);
+			expect(counter("io", "rchar") - controlBefore).toBeGreaterThanOrEqual(bytes);
+			let constructorError = "";
+			const constructorBefore = counter("io", "rchar");
+			try {
+				new ShellHistoryReplay(run.historyPath, run.indexPath).close();
+			} catch (caught) {
+				constructorError = caught instanceof Error ? caught.message : String(caught);
+			}
+			const constructorRead = counter("io", "rchar") - constructorBefore;
+			let reopenError = "";
+			const reopenBefore = counter("io", "rchar");
+			try {
+				(await ShellHistoryReplay.open(run.historyPath, run.indexPath)).close();
+			} catch (caught) {
+				reopenError = caught instanceof Error ? caught.message : String(caught);
+			}
+			const reopenRead = counter("io", "rchar") - reopenBefore;
+			const measured = { bytes, events: length, constructorRead, reopenRead };
+			console.log(JSON.stringify({ ...measured, constructorError, reopenError }));
+			expect(constructorError).toMatch(/second history/);
+			expect(reopenError).toMatch(/second history/);
+			expect(reopenRead).toBeLessThan(MiB);
+			expect(reopenRead).toBeLessThan(4 * constructorRead);
+			expect(reopenError).toBe(constructorError);
 		},
 		TIMEOUT_MS,
 	);
@@ -740,7 +1054,12 @@ describe("round 7: a run stopped before its first spill", () => {
 		const timer = setTimeout(() => stop.abort(), stopMs);
 		let details: { traceArtifact?: string; traceIndex?: string } = {};
 		try {
-			const result = await new BashTool(session).execute(`stop-${stopMs}`, { command: flood }, stop.signal, () => {});
+			const result = await new BashTool(session).execute(
+				`stop-${stopMs}`,
+				{ command: flood },
+				stop.signal,
+				() => {},
+			);
 			details = (result.details ?? {}) as typeof details;
 		} catch (error) {
 			details = (toolErrorDetails(error) ?? {}) as typeof details;

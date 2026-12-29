@@ -262,13 +262,29 @@ export interface ToolExecutionUi {
 export const SHELL_HISTORY_LOAD_BOUND_MS = 10_000;
 
 /**
- * Most event weight (JSON bytes plus 64 per event, as `ShellHistoryReplay.pendingWeight` measures it) a replay reduces
- * on the render thread for one presentation of a whole history opened there, before its checkpoints are taken: about
- * 46 ms, half an 80 ms tick, at the 5.5 ns per byte a 1,032,013-event artifact measured. A move that needs more waits
- * for the copy `ShellHistoryReplay.open()` prepares off the JS thread (every checkpoint taken), which then replaces
- * the one opened here.
+ * Most event weight (JSON bytes plus 64 per event, as `ShellHistoryReplay.pendingWeight` measures it) one presentation
+ * of a whole history reduces on the render thread before it waits: about 46 ms, half an 80 ms tick, at the 5.5 ns per
+ * byte a 1,032,013-event artifact measured, and four checkpoint strides. A move that needs more waits for the copy
+ * `ShellHistoryReplay.open()` prepares off the JS thread (every checkpoint taken), which then replaces the one opened
+ * here.
  */
 export const SHELL_HISTORY_SYNC_WEIGHT = 8 * 1024 * 1024;
+
+/**
+ * Most event weight one presentation reduces when it cannot wait: the prepared copy answered, or no preparation runs,
+ * and the move still needs more than one tick, as on an artifact whose checkpoints spread out to stay within their
+ * 32 MiB budget. Half {@link SHELL_HISTORY_SYNC_WEIGHT} (about 23 ms at that rate), because the same presentation
+ * then renders the state it reached. What one call does not reach, the next render reduces; the checkpoint before the
+ * cursor is shown meanwhile.
+ */
+export const SHELL_HISTORY_SLICE_WEIGHT = 4 * 1024 * 1024;
+
+/**
+ * Most events one presentation reduces in a slice ({@link SHELL_HISTORY_SLICE_WEIGHT}), whatever they weigh: one
+ * checkpoint stride of a run that prints a short line at a time, about 8,000 events, which a backward seek reduces in
+ * 15 to 18 ms.
+ */
+export const SHELL_HISTORY_SLICE_EVENTS = 8_000;
 
 export interface ToolExecutionOptions {
 	showImages?: boolean; // default: true (only used if terminal supports images)
@@ -537,6 +553,13 @@ export class ToolExecutionComponent extends Container {
 	#shellHistoryPrepare: ShellHistoryPrepareLink | undefined;
 	/** The last presentation waited for {@link #shellHistoryPrepare}: the move needed more than {@link SHELL_HISTORY_SYNC_WEIGHT}. */
 	#shellHistoryWaiting = false;
+	/**
+	 * The cursor the last presentation of the whole history did not reach within {@link SHELL_HISTORY_SLICE_WEIGHT}: it
+	 * showed the checkpoint before it, and {@link #shellHistoryMoveTimer} asks for the next render, which reduces the
+	 * next slice (each reduces one event at least, or fails and falls back to the preview).
+	 */
+	#shellHistoryMove: number | undefined;
+	#shellHistoryMoveTimer: NodeJS.Timeout | undefined;
 	/**
 	 * Bumped when a load's answer no longer applies: a new stored trace, the replay went live, the load timed out or
 	 * ended, or the card was disposed.
@@ -931,8 +954,27 @@ export class ToolExecutionComponent extends Container {
 		this.#shellHistoryLink = undefined;
 	}
 
+	/** Stop the slices of a move through the whole history (see {@link #shellHistoryMove}). */
+	#stopShellHistoryMove(): void {
+		clearTimeout(this.#shellHistoryMoveTimer);
+		this.#shellHistoryMoveTimer = undefined;
+		this.#shellHistoryMove = undefined;
+	}
+
+	/** The presentation has not reached cursor `to` yet: ask for the next render, which reduces the next slice. */
+	#continueShellHistoryMove(to: number): void {
+		this.#shellHistoryMove = to;
+		if (this.#shellHistoryMoveTimer) return;
+		this.#shellHistoryMoveTimer = setTimeout(() => {
+			this.#shellHistoryMoveTimer = undefined;
+			if (this.#shellHistoryMove !== undefined) this.#shellChanged();
+		}, 0);
+		this.#shellHistoryMoveTimer.unref();
+	}
+
 	/** Close the whole history's native source, if open; the replay runs over the preview again. */
 	#closeShellHistory(): void {
+		this.#stopShellHistoryMove();
 		const prepare = this.#shellHistoryPrepare;
 		if (prepare) prepare.card = undefined;
 		this.#shellHistoryPrepare = undefined;
@@ -1119,6 +1161,11 @@ export class ToolExecutionComponent extends Container {
 		const url = this.#shellTraceArtifact;
 		if (!url) return undefined;
 		if (this.#shellHistoryLoad === "loading") return `Loading the rest of the replay history from ${url}`;
+		const move = this.#shellHistoryMove;
+		if (move !== undefined) {
+			const events = this.#shellHistory?.source.length ?? 0;
+			return `Moving the replay to event ${move.toLocaleString("en-US")} of ${events.toLocaleString("en-US")} from ${url}`;
+		}
 		if (this.#shellHistoryWaiting) {
 			const events = this.#shellHistory?.source.length ?? 0;
 			return `Preparing the replay of ${events.toLocaleString("en-US")} events from ${url}`;
@@ -1181,10 +1228,20 @@ export class ToolExecutionComponent extends Container {
 				? this.#shellPresentation
 				: { ...this.#shellPresentation, message };
 		}
+		// A move longer than one slice reduces a slice per render and shows the checkpoint before the cursor meanwhile.
 		let presentation = this.#shellHistoryWaiting
 			? undefined
-			: this.#fromShellHistory(source => readShellHistoryPresentation(source, this.#shellPreferences, output))
-					?.value;
+			: this.#fromShellHistory(source => {
+					const shown = readShellHistoryPresentation(source, this.#shellPreferences, output, {
+						weight: SHELL_HISTORY_SLICE_WEIGHT,
+						events: SHELL_HISTORY_SLICE_EVENTS,
+					});
+					const to = this.#shellPreferences.cursor ?? source.length;
+					if (shown.timeline.cursor === to) this.#stopShellHistoryMove();
+					else this.#continueShellHistoryMove(to);
+					return shown;
+				})?.value;
+		if (!presentation) this.#stopShellHistoryMove();
 		if (!presentation) {
 			const source = this.#shellTrace
 				? shellVisualization(this.#shellTrace)
@@ -1198,6 +1255,9 @@ export class ToolExecutionComponent extends Container {
 		}
 		const message = this.#shellMessage(presentation.message);
 		this.#shellPresentation = message === presentation.message ? presentation : { ...presentation, message };
+		// A presentation still moving toward its cursor stays cached until the move's timer asks for the next slice
+		// (#shellChanged bumps the key): a render that reads the presentation more than once reduces one slice, not one
+		// slice per read.
 		this.#shellPresentationKey = key;
 		return this.#shellPresentation;
 	}

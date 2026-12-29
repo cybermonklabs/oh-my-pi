@@ -700,11 +700,18 @@ describe("a long bash run's card, round 6", () => {
 				await settle(pending);
 				expect(presentation(view).timeline.length).toBe(wholeLength);
 				expect(() => view.shellVizAction(`seek:${wholeLength}`)).not.toThrow();
+				// The move to the end is made in slices (round 8), so the damaged bytes can be in a later one: render
+				// until the fallback lands, as the card's move timer asks the host to. No render throws.
 				let after: wire.ShellVizPresentation | undefined;
-				expect(() => {
-					after = presentation(view);
-				}).not.toThrow();
-				console.log(JSON.stringify({ length: after?.timeline.length, message: after?.message }));
+				let renders = 0;
+				for (; renders < 200; renders++) {
+					expect(() => {
+						after = presentation(view);
+					}).not.toThrow();
+					if ((after?.timeline.length ?? 0) === previewLength) break;
+					await new Promise(resolve => setTimeout(resolve, 0));
+				}
+				console.log(JSON.stringify({ length: after?.timeline.length, message: after?.message, renders }));
 				expect(after?.timeline.length).toBe(previewLength);
 				expect(after?.message ?? "").toContain(DAMAGED);
 				expect(after?.output).toContain(LAST);
