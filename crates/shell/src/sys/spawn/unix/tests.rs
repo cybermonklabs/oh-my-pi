@@ -839,8 +839,9 @@ enum TrackedStart {
 impl TrackedStart {
 	const ALL: [Self; 3] = [Self::Plain, Self::Measured, Self::Redirected];
 
-	/// Start `sp`, a `/bin/sh`, so, reporting to `dir`, with fd `target` closed
-	/// by the child that opens redirections: how it ends.
+	/// Start `sp`, a `/bin/sh`, so, reporting to `dir`: how it ends. Fd
+	/// `target` is the measured one's own, and closed by the child that opens
+	/// redirections.
 	fn run(
 		self,
 		s: &NativeSpawner,
@@ -856,9 +857,12 @@ impl TrackedStart {
 		}
 		let mut p = if self == Self::Measured {
 			let p = s.spawn_measured_tracked(sp, dir.sink())?;
-			// Where the helper cannot start, the spawner's child is the program.
-			let child = proc::info(p.pid() as i32).unwrap().name;
-			assert_ne!(child, "sh", "the program does not run under its helper");
+			// The spawner's child is the helper, or the program itself where that
+			// has a descriptor of the number of the helper's image.
+			let direct = proc::info(p.pid() as i32).unwrap().name == "sh";
+			let image = std::fs::read_link(format!("/proc/self/fd/{target}"))
+				.is_ok_and(|image| image.to_string_lossy().starts_with("/memfd:time"));
+			assert_eq!(direct, image, "fd {target}: started directly, and the image has that number");
 			p
 		} else {
 			s.spawn_tracked(sp, dir.sink())?
