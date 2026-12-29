@@ -12,7 +12,8 @@ mcp: a project MCP server `slow` that never answers is off in .omp/mcp.json; `/m
      front of that text, with `display.reduceMotion` on and off.
 
 HS_VARIANT names the build, HS_OMP is its argv as JSON, HS_RES the results directory, HS_BASE a private directory,
-HS_GROUP git or mcp, HS_ROUNDS rounds per case (2), HS_SLOW seconds per git status (4).
+HS_GROUP git, gitfast (the git flow with HS_SLOW 0) or mcp, HS_ROUNDS rounds per case (2), HS_SLOW seconds per git
+status (4). The git flow also checks out 1.5 s after a status started (floor) and after an idle minute (late).
 """
 import http.server
 import json
@@ -300,10 +301,28 @@ def git_round(model, k):
         term.keys("Enter")
         result["bang"] = watch("tb-bang", t)
         term.save("bang")
+        # floor: a checkout 1.5 s after a status started; the next read may start 5 s after that start at the earliest.
+        n0 = len(term.statuses())
+        prompt(term, model, "HS-WARM-3-a")
+        try:
+            st = term.wait("a status after HS-WARM-3-a", lambda: term.statuses()[n0] if len(term.statuses()) > n0 else None, 40)
+            time.sleep(max(0.0, st["start"] + 1.5 - time.time()))
+            t = term.keys("!git checkout -q -b tb-floor", literal=True)
+            term.keys("Enter")
+            result["floor"] = watch("tb-floor", t)
+        except RuntimeError as e:
+            result["floor"] = {"error": str(e)[:500]}
+        term.save("floor")
         time.sleep(2)
+        # An idle minute: the slow-status wait passes.
         t_idle = time.time()
         time.sleep(60)
         result["idle_minute_statuses"] = [round(s["start"] - t_idle, 2) for s in term.statuses() if t_idle <= s["start"] < t_idle + 60]
+        # late: a checkout after the wait has passed, then a prompt every 6 s for one minute.
+        t = term.keys("!git checkout -q -b tb-late", literal=True)
+        term.keys("Enter")
+        result["late"] = watch("tb-late", t)
+        term.save("late")
         t_act = time.time()
         for i in range(10):
             prompt(term, model, f"HS-PING-{i}")
@@ -366,7 +385,7 @@ def main():
     say("VARIANT", VARIANT, "GROUP", GROUP, "OMP", json.dumps(OMP), "real git", REAL_GIT)
     model = Model()
     for k in range(1, ROUNDS + 1):
-        if GROUP == "git":
+        if GROUP.startswith("git"):
             git_round(model, k)
         else:
             for motion in ("on", "off"):
@@ -375,10 +394,10 @@ def main():
     with open(os.environ.get("GITHUB_STEP_SUMMARY", "/dev/null"), "a") as f:
         f.write(f"### {VARIANT} {GROUP}\n\n```\n")
         for r in rows:
-            if GROUP == "git":
+            if GROUP.startswith("git"):
                 f.write(json.dumps({k: r.get(k) for k in ("round", "error", "idle_minute_statuses", "active_minute_statuses")}) + "\n")
-                for c in ("tool", "bang"):
-                    if c in r:
+                for c in ("tool", "bang", "floor", "late"):
+                    if c in r and "error" not in r[c]:
                         f.write(f"  {c}: " + json.dumps({k: r[c].get(k) for k in ("seen_after_checkout_s", "seen_after_last_status_start_s", "first_status_after_checkout_starts_s")}) + "\n")
             else:
                 f.write(json.dumps({k: r.get(k) for k in ("round", "motion", "verdict", "distinct_signs", "sign_changes", "samples_with_line", "error")}, ensure_ascii=False) + "\n")

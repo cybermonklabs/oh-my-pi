@@ -4,7 +4,8 @@ name: small losses tester, head move and still signs
 # tmux for branch infra-8609/head-move-and-still-signs at 45389b89e902 (green; run 52449754651 had 2fefc97d481b), its parent ca57de5f8a70 (red) and the
 # published release: (git) the status line after a checkout by a bash tool call and by `!` in a repository whose
 # `git status` takes 4 s, and the git statuses over one minute; (mcp) the sign of `/mcp enable` while a server
-# connects, with display.reduceMotion on and off. Gates nothing.
+# connects, with display.reduceMotion on and off (run 52450653517 has it at 45389b89e902); (gitfast) the git flow
+# with a fast `git status`. The git flows also check out 1.5 s after a status started and after an idle minute. Gates nothing.
 on:
   push:
     branches: [infra-8609/small-losses-tester]
@@ -30,7 +31,7 @@ jobs:
       fail-fast: false
       matrix:
         variant: [green, red, published]
-        group: [git, mcp]
+        group: [git, gitfast]
         include:
           - variant: green
             ref: 45389b89e90239963f9e5ee49951cbc928f0783f
