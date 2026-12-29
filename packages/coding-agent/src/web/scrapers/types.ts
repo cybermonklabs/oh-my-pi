@@ -251,7 +251,7 @@ export async function loadPage(url: string, options: LoadPageOptions = {}): Prom
 			}
 			const responseBody = await readBodyCapped(response, maxBytes);
 			if (!responseBody) {
-				// Once a wall is known, an error under another agent only means trying the next one.
+				// Once a wall is known, a bodyless error tries the next agent; a final answer returns the wall instead.
 				if (!response.ok && lastBlockedResponse) {
 					if (!finalAnswer) continue;
 					return lastBlockedResponse;
