@@ -375,9 +375,14 @@ async function answeredByAnotherUser(port: number): Promise<boolean> {
 	const tables = `${await read("/proc/net/tcp")}\n${await read("/proc/net/tcp6")}`;
 	const rows = tables.split("\n").map(row => row.trim().split(/\s+/));
 	const hexPort = port.toString(16).toUpperCase().padStart(4, "0");
-	// 127.0.0.1, every IPv4 address, every address: the first of these that is bound gets the connection.
-	for (const address of ["0100007F", "00000000", "0".repeat(32)]) {
-		const listener = rows.find(([, local, , state]) => local === `${address}:${hexPort}` && state === "0A");
+	// 127.0.0.1, every IPv4 address, every address: the first of these that is bound gets the connection. An
+	// IPv6 socket can be bound to the first two as well, as ::ffff:127.0.0.1 and ::ffff:0.0.0.0.
+	const mapped = "0000000000000000FFFF0000";
+	for (const addresses of [["0100007F", `${mapped}0100007F`], ["00000000", `${mapped}00000000`], ["0".repeat(32)]]) {
+		const bound = addresses.map(address => `${address}:${hexPort}`);
+		const listener = rows.find(
+			([, local, , state]) => local !== undefined && bound.includes(local) && state === "0A",
+		);
 		if (listener) return Number(listener[7]) !== uid;
 	}
 	return false;

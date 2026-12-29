@@ -1103,10 +1103,13 @@ describe.skipIf(process.platform !== "linux")("a browser that holds the requeste
 
 		const loopback = "0100007F";
 		const any6 = "0".repeat(32);
+		const mapped = "0000000000000000FFFF0000";
 		const refused: Record<string, Parameters<typeof socketTables>[1]> = {
 			"on 127.0.0.1": { tcp: [{ address: loopback, of: "another" }] },
 			"on every IPv4 address": { tcp: [{ address: "00000000", of: "another" }] },
 			"on every IPv6 and IPv4 address": { tcp6: [{ address: any6, of: "another" }] },
+			"on ::ffff:127.0.0.1": { tcp6: [{ address: `${mapped}${loopback}`, of: "another" }] },
+			"on ::ffff:0.0.0.0": { tcp6: [{ address: `${mapped}00000000`, of: "another" }] },
 			"beside my IPv6 socket": { tcp: [{ address: loopback, of: "another" }], tcp6: [{ address: any6, of: "me" }] },
 		};
 		for (const [socket, tables] of Object.entries(refused)) {
