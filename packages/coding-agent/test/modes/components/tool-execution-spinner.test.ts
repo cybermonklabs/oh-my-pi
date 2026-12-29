@@ -476,8 +476,7 @@ describe("ToolExecutionComponent live preview spinners", () => {
 				ui: { requestRender: () => {} },
 				chatContainer,
 				resetObserverRegistry: () => {},
-				// The controller members a live transcript replay calls: the running-job rows it remounts after the
-				// replay are no part of this test.
+				// The real replay mounts the running-jobs strip after the tail; this view runs no job, so it mounts none.
 				eventController: {
 					takeDisplaceableComponents: () => [],
 					resetTranscriptAnchors: () => {},
