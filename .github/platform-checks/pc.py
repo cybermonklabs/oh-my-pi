@@ -251,7 +251,12 @@ def junit_runs(path, unnamed=None):
             # as a pass only where the table names what those attempts did.
             shapes = [(tag, t) for tag, t, _ in attempts] + [
                 (tag, t) for tag in ("error", "flakyFailure", "flakyError") for t in types.get(tag, [])]
-            problems = [p for p in dict.fromkeys(shape_problem(tag, t) for tag, t in shapes) if p]
+            # A retry element with no <failure> or <error> beside it, which nextest never writes:
+            # its type is read with the attempts above, and the case is a failure the leg cannot
+            # read, whatever that type (the shared table's case_problem).
+            alone = OUTCOMES.case_problem(types)
+            problems = [p for p in dict.fromkeys(shape_problem(tag, t) for tag, t in shapes) if p] + (
+                [alone] if alone else [])
             if unnamed is not None:
                 for problem in problems:
                     if problem not in [p for _, p in unnamed]:
@@ -273,6 +278,8 @@ def junit_runs(path, unnamed=None):
                 # attempt whose shape has no row: the reader cannot say the retry undid it, and the
                 # row's own count must not read as a pass while the leg reads UNKNOWN.
                 status = "FAIL" if said_unchecked or problems else "FLAKY"
+            elif alone:
+                status = "FAIL"
             else:
                 status = "UNCHECKED" if said_unchecked else "PASS"
             runs[index][key] = status
@@ -1070,6 +1077,28 @@ def classifier_selftest():
             if want.startswith("UNKNOWN"):
                 rows.append(("  the leg's line names the test and the type it could not read", "named",
                              ("named" if "pi-shell::a::y" in line and type_ in line else f"not named: {line}", None)))
+        # A retry element alone on its case, with no <failure> or <error>: nextest writes a retry
+        # only beside the failure it retried, so no row reads one alone, whatever its type. The case
+        # is a failure, never a pass, and the leg reads UNKNOWN naming the test and the shape. Red
+        # before: a lone element of a type the table names read PASS, and its leg read PASS.
+        for type_ in ("test failure with exit code 101", "test wat"):
+            rows.append((f"a <rerunFailure> of type {type_!r} alone on its case is a failure", "FAIL",
+                         (one_case([("rerunFailure", type_, "thread 'a::y' (7) panicked at src/lib.rs:1:1:\n"
+                                     "left 1, right 2\n")]), None)))
+            leg = Path(d) / f"alone-leg-{type_.replace(' ', '-')}"
+            leg.mkdir()
+            (leg / "meta.env").write_text("list_exit=0\n", encoding="utf-8")
+            (leg / "list.json").write_text(json.dumps({"rust-suites": {"pi-shell": {"testcases": {
+                "a::y": {"ignored": False, "filter-match": {"status": "matches"}}}}}}), encoding="utf-8")
+            (leg / "junit.xml").write_text('<testsuites><testsuite name="pi-shell"><testcase name="a::y" '
+                                           f'classname="pi-shell"><rerunFailure type="{type_}"/></testcase>'
+                                           "</testsuite></testsuites>", encoding="utf-8")
+            rs, igs, reps, cuts, note = leg_results(leg, 0, 1)
+            line = leg_line(classify(rs or set(), igs or set(), reps, 1, rs is not None)[0], [n for n in [note] if n])
+            rows.append(("  and the leg reads UNKNOWN, naming the test and the shape", "UNKNOWN (", (line, None)))
+            rows.append(("  the leg's line names the test and the lone element", "named",
+                         ("named" if "pi-shell::a::y" in line and "<rerunFailure> with no <failure> or <error>" in line
+                          else f"not named: {line}", None)))
         rows.append(("a row that checked nothing on every attempt",
                      "UNKNOWN (1 checked nothing and said so: pi-shell a::y) run=2 ignored=0",
                      classify(r, ig, reports([("pi-shell", "a::x", "pass"), ("pi-shell", "a::y", "unchecked-twice")]), 1)))

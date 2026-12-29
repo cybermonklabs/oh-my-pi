@@ -231,6 +231,13 @@ def shape_problem(tag, type_):
     return OUTCOMES.shape_problem(tag, type_)
 
 
+def case_problem(tags):
+    """Why the outcome elements of one case cannot be read together, else "" (the shared table): a
+    retry element with no <failure> or <error> beside it, which nextest never writes. Its case is
+    a failure, never a pass, and its unit reads UNKNOWN naming it, whatever the element's type."""
+    return OUTCOMES.case_problem(tags)
+
+
 ROWS = (
     ("pi-shell set (runner)", "set-runner"),
     ("pi-shell set (root)", "set-root"),
@@ -888,6 +895,10 @@ def junit_cases(path, nextest=True):
         failed = [e for e in case if e.tag in ("failure", "error")]
         flaky = [e for e in case if e.tag in ("flakyFailure", "flakyError")]
         rerun = [e for e in case if e.tag in ("rerunFailure", "rerunError")] if failed else []
+        # A retry element alone, with no <failure> or <error> on its case: nextest never writes
+        # it, so it is not read as a retry above. It is not a pass either: the case is a failure
+        # and its unit reads UNKNOWN naming the shape, whatever the element's type.
+        alone = case_problem(e.tag for e in case)
         own = (name, full)
         attempts = [(e.tag, (e.get("type") or "") if nextest else "", e.text or "") for e in failed + rerun]
         marks = [unchecked_payload(tag, type_, text, own) for tag, type_, text in attempts]
@@ -895,6 +906,8 @@ def junit_cases(path, nextest=True):
             kind = "skipped"
         elif failed:
             kind = "unchecked" if all(marks) and not flaky else "failed"
+        elif alone:
+            kind = "failed"
         else:
             kind = "flaky" if flaky else "ok"
         out = "".join((e.text or "") for e in case if e.tag in ("system-out", "system-err"))
@@ -907,10 +920,12 @@ def junit_cases(path, nextest=True):
         tried = [(e.tag, (e.get("type") or "") if nextest else "", e.text or "") for e in (flaky or rerun)]
         retries = nextest_attempts(tried if flaky else [], [] if flaky else tried, out, own) if elements else []
         said = list(dict.fromkeys(marks)) if kind == "unchecked" else []
-        # Shapes the shared table does not name, in any outcome element of this case. Each is a
-        # failure already (unchecked_payload gave ""); the unit reads UNKNOWN and names them.
-        unnamed = ([p for p in dict.fromkeys(shape_problem(tag, type_) for tag, type_, _ in attempts + tried) if p]
-                   if nextest else [])
+        # Shapes the shared table does not name, in every outcome element of this case (a retry
+        # element alone among them, which the reading above leaves out), and that element itself.
+        # Each is a failure already (unchecked_payload gave ""); the unit reads UNKNOWN and names them.
+        every = [(e.tag, e.get("type") or "") for e in case if e.tag in OUTCOMES.OUTCOME_TAGS]
+        unnamed = ([p for p in dict.fromkeys(shape_problem(tag, type_) for tag, type_ in every) if p]
+                   if nextest else []) + ([alone] if alone else [])
         yield full, kind, t, out, (retries, message, elements, said, unnamed)
 
 
@@ -3308,6 +3323,34 @@ def selftest():
                "pi-builtins::t1" in back["note"] and type_ in back["note"],
                type_ in back.get("unreadable", {}).get("pi-builtins::t1", "")),
               ("pass", "pass", want, want == "UNKNOWN", want == "UNKNOWN"))
+    # A retry element alone, with no <failure> or <error> on its case: nextest writes a retry only
+    # beside the failure it retried, so no row reads one alone, whatever its type. The case is a
+    # failure, never a pass, and its unit reads UNKNOWN naming the shape; a whole-unit retry that
+    # holds it on another case says the same of its unit. Red before: the reader left the element
+    # out, the case read as a pass and the unit's row read KNOWN, for a named type as for another.
+    for type_ in ("test wat", "test failure with exit code 101"):
+        with open(whole, "w") as f:
+            f.write('<testsuites><testsuite name="pi-builtins">'
+                    '<testcase classname="pi-builtins" name="t2" time="1"/>'
+                    f'<testcase classname="pi-builtins" name="t1" time="1"><rerunFailure type="{type_}">'
+                    "thread 't1' (1) panicked at src/lib.rs:1:1:\nleft 1, right 2\n</rerunFailure></testcase>"
+                    "</testsuite></testsuites>")
+        alone = parse_junit(whole, "100", 1, "builtins", "pi-builtins", "runner", (0,), (100,))
+        check(f"nextest a <rerunFailure> of type {type_!r} alone on its case is a failure, and the unit says UNKNOWN",
+              (alone["status"], alone["failures"], alone["passed"],
+               "pi-builtins::t1: nextest_outcomes.py: <rerunFailure> with no <failure> or <error>" in alone["note"],
+               "with no <failure> or <error>" in alone["unreadable"].get("pi-builtins::t1", "")),
+              ("UNKNOWN", ["pi-builtins::t1"], 1, True, True))
+        rjw = os.path.join(d, f"retry-alone-{type_.replace(' ', '-')}.json")
+        json.dump(result("builtins", "pi-builtins", "runner", "FAIL", 100, 1, passed=1, failed=1,
+                         failures=["pi-builtins::t2"], tests=[("pi-builtins::t1", 1.0), ("pi-builtins::t2", 1.0)]),
+                  open(rjw, "w"))
+        got = record_retry(rjw, "pi-builtins::t2", whole, "the whole unit again")
+        back = json.load(open(rjw))
+        check(f"record_retry of a whole-unit retry holding a lone <rerunFailure> of type {type_!r} on another case",
+              (got, back["status"], "pi-builtins::t1" in back["note"] and "with no <failure> or <error>" in back["note"],
+               "with no <failure> or <error>" in back.get("unreadable", {}).get("pi-builtins::t1", "")),
+              ("pass", "UNKNOWN", True, True))
     # The shared outcome table is cargo-nextest's vocabulary. bun writes the class of the exception
     # its test raised in `type` (AssertionError, RangeError, a driver's error class), which says
     # nothing in that vocabulary: in its report a typed <failure> is the test failing, with its

@@ -108,6 +108,24 @@ def shape_problem(tag, type_):
 
 TYPES_AT = next(i for i, line in enumerate(open(__file__, encoding="utf-8"), 1) if line.startswith("TYPES = ("))
 
+RERUN_TAGS = ("rerunFailure", "rerunError")
+
+
+def case_problem(tags):
+    """Why the outcome elements of one case cannot be read together, with this file, or "". nextest
+    writes a <rerunFailure>/<rerunError> only for a test that failed every attempt, beside that
+    test's <failure> or <error> (quick-junit's NonSuccess); a test that passed in the end has only
+    <flakyFailure>/<flakyError>. A retry element with neither beside it is a shape no row of this
+    table reads, whatever its type: the test is not a pass, no known-failure entry answers for it,
+    and the consumer says UNKNOWN and names it, as it does for a type no row names."""
+    tags = list(tags)
+    alone = [t for t in dict.fromkeys(tags) if t in RERUN_TAGS]
+    if not alone or "failure" in tags or "error" in tags:
+        return ""
+    return (f"{os.path.basename(__file__)}: {' and '.join(f'<{t}>' for t in alone)} with no <failure> or "
+            "<error> on its case; nextest writes a retry only beside the failure it retried, and no row "
+            "reads one alone")
+
 
 def unchecked_payload(tag, type_, text, test_names=()):
     """The payload line by which an attempt says it checked nothing, else "". An attempt says it
