@@ -62,7 +62,7 @@ use std::{
 use omp_vfs::ChangeCollector;
 
 use self::arch::{AUDIT_ARCH, TRACED};
-use super::errno;
+use super::{dup_above, errno};
 
 const SECCOMP_SET_MODE_FILTER: libc::c_uint = 1;
 const SECCOMP_GET_ACTION_AVAIL: libc::c_uint = 2;
@@ -683,13 +683,18 @@ const LOST_LISTENER: &[u8] = b"omp: file-change tracking: cannot pass the seccom
 
 impl ChildSetup {
 	/// Both halves of a tracked spawn; builds the filter, so the child only
-	/// reads it. `Unsupported` on architectures without tracking.
-	pub(super) fn new() -> io::Result<(Self, ParentChannel)> {
+	/// reads it. The child's socket is numbered `floor` or above, where none of
+	/// the descriptors the child installs before the filter replaces it.
+	/// `Unsupported` on architectures without tracking.
+	pub(super) fn new(floor: RawFd) -> io::Result<(Self, ParentChannel)> {
 		let filter: &'static [SockFilter] = &FILTER;
 		if filter.is_empty() {
 			return Err(io::ErrorKind::Unsupported.into());
 		}
-		let (parent, child) = socket_pair()?;
+		let (parent, mut child) = socket_pair()?;
+		if child.as_raw_fd() < floor {
+			child = dup_above(child.as_raw_fd(), floor)?;
+		}
 		Ok((Self { sock: child, filter }, ParentChannel { sock: parent }))
 	}
 
@@ -1590,7 +1595,7 @@ mod tests {
 		/// Runs `program` with `args` in the directory under the filter, until
 		/// it exits.
 		fn run(&self, program: &str, args: &[&str]) -> ExitStatus {
-			let (setup, channel) = ChildSetup::new().unwrap();
+			let (setup, channel) = ChildSetup::new(3).unwrap();
 			let mut command = Command::new(program);
 			command
 				.args(args)

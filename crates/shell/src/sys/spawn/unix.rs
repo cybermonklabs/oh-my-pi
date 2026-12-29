@@ -642,6 +642,18 @@ fn floor(fds: &[(i32, Source)]) -> RawFd {
 	fds.iter().map(|(t, _)| *t).max().unwrap_or(2).max(2) + 1
 }
 
+/// The lowest number above every fd that `redirs` set, copy or close.
+#[cfg(target_os = "linux")]
+fn floor_of_redirs(redirs: &ChildRedirs) -> RawFd {
+	let highest = redirs.list.iter().map(|redir| match redir {
+		ChildRedir::Open { fds, .. } => fds.iter().copied().max().unwrap_or(0),
+		ChildRedir::Dup { fd, src, .. } => (*fd).max(*src),
+		ChildRedir::Close { fd } => *fd,
+		ChildRedir::Fail { .. } => 0,
+	});
+	highest.max().unwrap_or(0).saturating_add(1)
+}
+
 /// A close-on-exec copy of `fd`, numbered `floor` or above.
 fn dup_above(fd: RawFd, floor: RawFd) -> io::Result<OwnedFd> {
 	// SAFETY: fcntl on an fd we hold; returns a new descriptor.
@@ -1188,7 +1200,9 @@ fn try_start(
 		&& seccomp::supported()
 		&& !seccomp::is_setuid_or_setgid(Path::new(OsStr::from_bytes(path)))
 	{
-		match seccomp::ChildSetup::new() {
+		// Above every fd the child sets: setting one would close the socket.
+		let floor = floor(&fds).max(redirs.as_ref().map_or(0, floor_of_redirs));
+		match seccomp::ChildSetup::new(floor) {
 			Ok((setup, channel)) => (Some(setup), Some(channel)),
 			Err(_) => (None, None),
 		}
