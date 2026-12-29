@@ -1862,12 +1862,18 @@ def record_retry(result_path, test, report, shape, scope="whole-unit", runner="n
         sys.exit(f"retried: scope {scope!r} is neither whole-unit nor own-process")
     if runner not in ("nextest", "other"):
         sys.exit(f"retried: runner {runner!r} is neither nextest nor other")
-    outcome, ran, unnamed = "fail", set(), ""
+    outcome, ran, unnamed, unreadable = "fail", set(), "", []
     if report.endswith(".xml"):
         try:
             for name, kind, _, out, extra in junit_cases(report, runner == "nextest"):
                 if kind != "skipped":
                     ran.add(name)
+                # Every case of the retry report, not the selected test alone: the retry ran the
+                # whole unit, so a shape no row of the table names anywhere in it is a result of
+                # this unit that the reader cannot read, whatever the selected test did. Reading
+                # only the selected test let a retry record a pass, and the unit a KNOWN failure,
+                # beside a case the same reader reads UNKNOWN.
+                unreadable += [f"{name}: {p}" for p in extra[4]]
                 if name == test:
                     # A retry whose test checked nothing (its panic said so) is a skip, as a retry
                     # that passed after printing the marker is: the one rule for every retry. A
@@ -1898,10 +1904,14 @@ def record_retry(result_path, test, report, shape, scope="whole-unit", runner="n
     record = {"outcome": outcome, "ran": n, "of": of, "shape": shape, "scope": scope}
     if unnamed:
         # The closed table on the retry path: the reader has no row for what this retry did, so the
-        # record keeps the type and the unit reads UNKNOWN naming this file, the test and the type.
-        # Nothing here can turn into a pass: an unknown retry takes no failure off the list.
+        # record keeps the type. Nothing here can turn into a pass: an unknown retry takes no
+        # failure off the list.
         record["unnamed"] = unnamed
-        said = f"{os.path.basename(__file__)}: a retry this reader has no row for: {test}: {unnamed}"
+    if unreadable:
+        # The unit reads UNKNOWN naming this file, each case of the retry the reader has no row
+        # for, and its type — the selected test's own shape among them.
+        said = (f"{os.path.basename(__file__)}: a retry this reader has no row for: "
+                + "; ".join(dict.fromkeys(unreadable))[:400])
         r["status"] = "UNKNOWN"
         r["note"] = f"{r['note']}; {said}" if r.get("note") else said
     r.setdefault("retries", {}).setdefault(test, []).append(record)
@@ -3228,6 +3238,28 @@ def selftest():
     with open(blog2, "w") as f:
         f.write(" 2 pass\n 1 fail\nRan 3 tests across 1 file. [2.00s]\n")
     check("bun counts that differ from the JUnit report", parse_bun(ju, blog2, "1", 1, "ts-small", "u")["status"], "UNKNOWN")
+    # `retried` reads every case of the retry report, not the selected test alone: that retry ran
+    # the whole unit, so a shape no row of the table names anywhere in it is a result of this unit
+    # the reader cannot read, and the unit says UNKNOWN naming that case and its type. The selected
+    # test keeps its own record: a pass of its attempt is still a pass of that attempt.
+    whole = os.path.join(d, "whole-unit-retry.xml")
+    for type_, want in (("test wat", "UNKNOWN"), ("test failure with exit code 101", "FAIL")):
+        with open(whole, "w") as f:
+            f.write('<testsuites><testsuite name="pi-builtins">'
+                    '<testcase classname="pi-builtins" name="t2" time="1"/>'
+                    f'<testcase classname="pi-builtins" name="t1" time="1"><failure type="{type_}">'
+                    "thread 't1' (1) panicked at src/lib.rs:1:1:\nleft 1, right 2\n</failure></testcase>"
+                    "</testsuite></testsuites>")
+        rjw = os.path.join(d, f"retry-whole-{type_.replace(' ', '-')}.json")
+        json.dump(result("builtins", "pi-builtins", "runner", "FAIL", 100, 1, passed=1, failed=1,
+                         failures=["pi-builtins::t2"], tests=[("pi-builtins::t1", 1.0), ("pi-builtins::t2", 1.0)]),
+                  open(rjw, "w"))
+        got = record_retry(rjw, "pi-builtins::t2", whole, "the whole unit again")
+        back = json.load(open(rjw))
+        check(f"record_retry of a whole-unit retry holding a {type_!r} on another case",
+              (got, back["retries"]["pi-builtins::t2"][-1]["outcome"], back["status"],
+               "pi-builtins::t1" in back["note"] and type_ in back["note"]),
+              ("pass", "pass", want, want == "UNKNOWN"))
     # The shared outcome table is cargo-nextest's vocabulary. bun writes the class of the exception
     # its test raised in `type` (AssertionError, RangeError, a driver's error class), which says
     # nothing in that vocabulary: in its report a typed <failure> is the test failing, with its

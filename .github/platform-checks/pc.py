@@ -43,7 +43,9 @@ and JUnit report instead of libtest's text. Per tree, platform and user, over ev
            #[ignore] tests are counted apart, never as a pass or a failure
 """
 
+import contextlib
 import importlib.util
+import io
 import json
 import os
 import random
@@ -244,15 +246,15 @@ def junit_runs(path, unnamed=None):
                         for t, text in zip(types.get(tag, []), texts[tag])]
             how = [OUTCOMES.reads(tag, t, bool(unchecked_payload(tag, t, text, own)))
                    for tag, t, text in attempts]
+            # Every outcome element of the case, the failed attempts of a flaky one among them:
+            # a flaky case carries a type on each attempt it failed, and a pass on a retry counts
+            # as a pass only where the table names what those attempts did.
+            shapes = [(tag, t) for tag, t, _ in attempts] + [
+                (tag, t) for tag in ("error", "flakyFailure", "flakyError") for t in types.get(tag, [])]
+            problems = [p for p in dict.fromkeys(shape_problem(tag, t) for tag, t in shapes) if p]
             if unnamed is not None:
-                # Every outcome element of the case, the failed attempts of a flaky one among
-                # them: a flaky case carries a type on each attempt it failed, and a pass on a
-                # retry counts as a pass only where the table names what those attempts did.
-                shapes = [(tag, t) for tag, t, _ in attempts] + [
-                    (tag, t) for tag in ("error", "flakyFailure", "flakyError") for t in types.get(tag, [])]
-                for tag, t in shapes:
-                    problem = shape_problem(tag, t)
-                    if problem and problem not in [p for _, p in unnamed]:
+                for problem in problems:
+                    if problem not in [p for _, p in unnamed]:
                         unnamed.append((f"{binary}::{name}", problem))
             said_unchecked = any(UNCHECKED_MARK.search(t) for t in texts["system-out"] + texts["system-err"])
             if "skipped" in types:
@@ -267,8 +269,10 @@ def junit_runs(path, unnamed=None):
                           else "FAIL")
             elif "flakyFailure" in types or "flakyError" in types:
                 # An attempt failed and the last one passed. When that last attempt checked nothing,
-                # the failure is again the only evidence: FLAKY would read as a pass.
-                status = "FAIL" if said_unchecked else "FLAKY"
+                # the failure is again the only evidence: FLAKY would read as a pass. So is an
+                # attempt whose shape has no row: the reader cannot say the retry undid it, and the
+                # row's own count must not read as a pass while the leg reads UNKNOWN.
+                status = "FAIL" if said_unchecked or problems else "FLAKY"
             else:
                 status = "UNCHECKED" if said_unchecked else "PASS"
             runs[index][key] = status
@@ -450,10 +454,12 @@ def verdict(d):
     d = Path(d)
     meta = read_kv(d / "meta.env")
     offset, count = int(meta.get("offset", "0")), int(meta.get("count", "1"))
-    runnable, ignored, reports, cut, _ = leg_results(d, offset, count)
+    runnable, ignored, reports, cut, note = leg_results(d, offset, count)
     line, tests = classify(runnable or set(), ignored or set(), {i - offset: r for i, r in reports.items()},
                            count, runnable is not None, cut)
-    print(line)
+    # The same line the report writes for this leg: controls.sh reads the first line of this
+    # command, so a shape the table cannot read must reach it here too.
+    print(leg_line(line, [note] if note else []))
     for (binary, name), t in sorted(tests.items()):
         print(f"  {binary} {name} {t['verdict']} {t['passed']}/{t['of']}")
 
@@ -1047,6 +1053,20 @@ def classifier_selftest():
             rs, igs, reps, cuts, note = leg_results(leg, 0, 1)
             line = leg_line(classify(rs or set(), igs or set(), reps, 1, rs is not None)[0], [n for n in [note] if n])
             rows.append((f"a flaky attempt of type {type_!r} reads {want.split(' ')[0]}", want, (line, None)))
+            # The case's own row, not only the leg: an attempt whose shape has no row is a failure
+            # of that test, as a direct one is. The reader cannot say its retry undid what it did,
+            # so counting the last attempt as a pass would publish a pass inside an UNKNOWN leg.
+            t = classify(rs or set(), igs or set(), reps, 1, rs is not None)[1][("pi-shell", "a::y")]
+            rows.append((f"  and the case's own row reads {'FAIL' if want.startswith('UNKNOWN') else 'FLAKY'}",
+                         "FAIL 0/1" if want.startswith("UNKNOWN") else "FLAKY 1/1",
+                         (f"{t['verdict']} {t['passed']}/{t['of']}", None)))
+            # `pc.py verdict LEG` writes the line controls.sh reads: the same line the report
+            # writes for that leg, the UNKNOWN among it.
+            printed = io.StringIO()
+            with contextlib.redirect_stdout(printed):
+                verdict(leg)
+            rows.append(("  and `pc.py verdict` prints that same line", want,
+                         (printed.getvalue().splitlines()[0], None)))
             if want.startswith("UNKNOWN"):
                 rows.append(("  the leg's line names the test and the type it could not read", "named",
                              ("named" if "pi-shell::a::y" in line and type_ in line else f"not named: {line}", None)))
