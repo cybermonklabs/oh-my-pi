@@ -1,7 +1,6 @@
 //! In-process local Git mutations.
 
 use std::{
-	borrow::Cow,
 	collections::{BTreeMap, BTreeSet},
 	ffi::OsStr,
 	fs, io,
@@ -2131,13 +2130,12 @@ fn behind_link(root: &Path, relative: &Path) -> std::io::Result<bool> {
 	Ok(false)
 }
 
-fn git_metadata_path(path: &Path) -> Cow<'_, str> {
-	let display = path.to_string_lossy();
-	if cfg!(windows) {
-		Cow::Owned(display.replace('\\', "/"))
-	} else {
-		display
-	}
+/// `path` as git reads it in a registration it opens later: forward
+/// slashes, and a verbatim spelling written in the plain one that names the
+/// same directory, or refused by name where no plain spelling does
+/// ([`super::git_path_text`]).
+fn git_metadata_path(path: &Path) -> Result<String> {
+	super::git_path_text("git worktree add", path)
 }
 
 /// File a running [`GitRepo::worktree_add`] keeps locked in the new
@@ -2217,7 +2215,7 @@ impl PendingWorktree {
 		pending.marker = lock_marker(&pending.admin, &pending.record(None))?;
 		fs::write(
 			pending.admin.join("gitdir"),
-			format!("{}\n", git_metadata_path(&path.join(".git"))),
+			format!("{}\n", git_metadata_path(&path.join(".git"))?),
 		)?;
 		fs::write(pending.admin.join("commondir"), "../..\n")?;
 		fs::write(pending.admin.join("HEAD"), format!("{head}\n"))?;
@@ -2254,7 +2252,7 @@ impl PendingWorktree {
 	/// Writes the tree's `.git`, which names the registration.
 	fn link(&self) -> Result<()> {
 		fs::create_dir_all(&self.path)?;
-		fs::write(self.path.join(".git"), format!("gitdir: {}\n", git_metadata_path(&self.admin)))?;
+		fs::write(self.path.join(".git"), format!("gitdir: {}\n", git_metadata_path(&self.admin)?))?;
 		Ok(())
 	}
 
@@ -5519,17 +5517,114 @@ mod tests {
 		let admin = registered_admin(&linked.join(".git")).unwrap().unwrap();
 		assert_eq!(
 			fs::read_to_string(linked.join(".git")).unwrap(),
-			format!("gitdir: {}\n", git_metadata_path(&admin))
+			format!("gitdir: {}\n", git_metadata_path(&admin).unwrap())
 		);
 		assert_eq!(
 			fs::read_to_string(admin.join("gitdir")).unwrap(),
-			format!("{}\n", git_metadata_path(&linked.join(".git")))
+			format!("{}\n", git_metadata_path(&linked.join(".git")).unwrap())
 		);
 
 		let listed = git(temp.path(), &["worktree", "list", "--porcelain"]);
-		let expected = format!("worktree {}", git_metadata_path(&linked));
+		let expected = format!("worktree {}", git_metadata_path(&linked).unwrap());
 		assert!(listed.lines().any(|line| line == expected), "{listed}");
 		git(temp.path(), &["worktree", "repair", linked.to_str().unwrap()]);
+	}
+
+	/// A worktree destination spelled verbatim is an ordinary directory with
+	/// a plain spelling: the add must write that spelling into the
+	/// registration git reads, and git must then list and open the tree. End
+	/// to end, with the real binary reading what the add wrote.
+	#[cfg(windows)]
+	#[test]
+	fn worktree_add_takes_an_ordinary_verbatim_destination() {
+		let (_temp, repo) = fixture();
+		let dir = tempfile::tempdir().unwrap();
+		let verbatim = fs::canonicalize(dir.path()).unwrap().join("linked");
+		assert!(
+			verbatim.as_os_str().to_string_lossy().starts_with(r"\\?\"),
+			"the destination is spelled verbatim: {}",
+			verbatim.display()
+		);
+
+		let _added = repo
+			.worktree_add(&verbatim, "main", WorktreeAddOptions {
+				detach:       true,
+				clone:        WorktreeClone::Off,
+				keep_changes: false,
+				lock:         None,
+			})
+			.unwrap();
+		assert!(verbatim.join(".git").is_file(), "the add left no gitfile");
+
+		// What git itself reads back: the registration names the tree in a
+		// spelling git opens, and git runs in it.
+		let plain = crate::git::real_path(&verbatim).unwrap();
+		assert!(
+			!plain.as_os_str().to_string_lossy().starts_with(r"\\?\"),
+			"an ordinary destination keeps the verbatim prefix: {}",
+			plain.display()
+		);
+		let listed = git(repo.root(), &["worktree", "list", "--porcelain"]);
+		let expected = format!("worktree {}", git_metadata_path(&plain).unwrap());
+		// Windows names files without case, so only the spelling of the
+		// characters is read here.
+		assert!(
+			listed
+				.lines()
+				.any(|line| line.eq_ignore_ascii_case(&expected)),
+			"{expected} missing from {listed}"
+		);
+		let opened = git(&plain, &["rev-parse", "--show-toplevel"]);
+		assert!(
+			opened.eq_ignore_ascii_case(&git_metadata_path(&plain).unwrap()),
+			"git opened another tree from the registration: {opened}"
+		);
+
+		// The control: a destination Win32 reads as another directory is
+		// refused by name, and nothing is registered for it.
+		let dotted = fs::canonicalize(dir.path()).unwrap().join("linked.");
+		let refused = repo
+			.worktree_add(&dotted, "main", WorktreeAddOptions {
+				detach:       true,
+				clone:        WorktreeClone::Off,
+				keep_changes: false,
+				lock:         None,
+			})
+			.unwrap_err()
+			.to_string();
+		assert!(refused.contains("cannot be given to git"), "{refused}");
+	}
+
+	/// A path discovery could not give a plain spelling keeps its verbatim
+	/// prefix. Git cannot open it, and the plain spelling it would be written
+	/// as names another directory, so the registration writer refuses it by
+	/// name rather than registering a worktree git later reads as its
+	/// sibling.
+	#[cfg(windows)]
+	#[test]
+	fn a_registration_path_git_cannot_open_is_refused_by_name() {
+		let temp = tempfile::tempdir().unwrap();
+		let root = fs::canonicalize(temp.path()).unwrap();
+		let dotted = root.join("checkout.");
+		let ordinary = root.join("checkout");
+		fs::create_dir(&dotted).unwrap();
+		fs::create_dir(&ordinary).unwrap();
+		// The control: the same name without the dot has a plain spelling,
+		// and is written as one.
+		let written = git_metadata_path(&crate::git::real_path(&ordinary).unwrap()).unwrap();
+		assert!(!written.contains('?'), "{written}");
+
+		let kept = crate::git::real_path(&dotted).unwrap();
+		assert!(
+			kept.as_os_str().to_string_lossy().starts_with(r"\\?\"),
+			"the literal name keeps its verbatim spelling: {}",
+			kept.display()
+		);
+		let message = git_metadata_path(&kept).unwrap_err().to_string();
+		assert!(
+			message.contains("checkout.") && message.contains("cannot be given to git"),
+			"the refusal must name the path and the reason: {message}"
+		);
 	}
 
 	/// `worktree_prune` drops only an entry whose checkout is known to be
@@ -5834,7 +5929,7 @@ mod tests {
 			.unwrap();
 		assert!(
 			git(temp.path(), &["worktree", "list", "--porcelain"])
-				.contains(git_metadata_path(&linked).as_ref())
+				.contains(&git_metadata_path(&linked).unwrap())
 		);
 		assert!(repo.worktree_remove(&linked, true).unwrap());
 
@@ -5857,7 +5952,7 @@ mod tests {
 		assert_eq!(git(temp.path(), &["rev-parse", "HEAD"]), source_head);
 		assert!(
 			!git(temp.path(), &["worktree", "list", "--porcelain"])
-				.contains(git_metadata_path(&linked).as_ref())
+				.contains(&git_metadata_path(&linked).unwrap())
 		);
 		assert!(repo.worktree_prune().is_ok());
 		let _ = fs::remove_dir_all(linked);

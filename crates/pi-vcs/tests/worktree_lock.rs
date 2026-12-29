@@ -134,13 +134,23 @@ fn worktree_add_writes_the_lock_git_writes() {
 				"{clone:?} {reason:?}"
 			);
 			let listed = git(&source, &["worktree", "list", "--porcelain"]);
+			// The block whose listed path leads to `worktree`. git lists each
+			// registration as its `gitdir` file spells it: git's own add writes
+			// its real path (symlinks resolved; on Windows the long name of a
+			// temporary directory spelled `RUNNER~1`), pi-vcs the caller's
+			// spelling, and on Windows both with forward slashes. So the paths are
+			// compared as locations, not as text.
 			let lock_line = |worktree: &Path| {
 				let canonical = fs::canonicalize(worktree).unwrap();
 				listed
 					.split("\n\n")
 					.find(|block| {
-						block.starts_with(&format!("worktree {}\n", worktree.display()))
-							|| block.starts_with(&format!("worktree {}\n", canonical.display()))
+						block
+							.lines()
+							.next()
+							.and_then(|line| line.strip_prefix("worktree "))
+							.and_then(|path| fs::canonicalize(path).ok())
+							.is_some_and(|path| path == canonical)
 					})
 					.unwrap_or_else(|| panic!("{} is not listed:\n{listed}", worktree.display()))
 					.lines()
