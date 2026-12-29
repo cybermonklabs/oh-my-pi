@@ -24739,13 +24739,30 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 		}
 
+		// An abort (`abortBranchSummary`: Esc in /tree, RPC abort_branch_summary) that lands while the hook runs or
+		// while the summary's route is chosen cancels the navigation as one during the summary request does (there
+		// generateBranchSummary answers `aborted`).
+		const summarySignal = this.#branchSummaryAbortController.signal;
+		if (options.summarize && summarySignal.aborted) {
+			this.#branchSummaryAbortController = undefined;
+			return { cancelled: true, aborted: true };
+		}
+
 		// Run default summarizer if needed
 		let summaryText: string | undefined;
 		let summaryDetails: unknown;
 		if (options.summarize && entriesToSummarize.length > 0 && !hookSummary) {
 			// The summary starts from the requested model, as the next run does, and is built for the route chosen
 			// for it before anything is built.
-			const { route: model } = await this.#chooseConversationSideRoute(this.#branchSummaryAbortController.signal);
+			const chosen = await this.#chooseConversationSideRoute(summarySignal).catch((error: unknown) => {
+				if (summarySignal.aborted) return undefined;
+				throw error;
+			});
+			if (!chosen) {
+				this.#branchSummaryAbortController = undefined;
+				return { cancelled: true, aborted: true };
+			}
+			const { route: model } = chosen;
 			const apiKey = await this.#modelRegistry.getApiKey(model, this.sessionId);
 			if (!apiKey) {
 				throw new Error(`No API key for ${model.provider}`);
