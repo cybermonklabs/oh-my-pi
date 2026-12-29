@@ -1,6 +1,7 @@
 import { afterEach, beforeAll, beforeEach, describe, expect, it, spyOn, vi } from "bun:test";
 import * as fsp from "node:fs/promises";
 import { stripVTControlCharacters } from "node:util";
+import { Agent } from "@oh-my-pi/pi-agent-core";
 import { generateRoomKey, importRoomKey } from "@oh-my-pi/pi-coding-agent/collab/crypto";
 import { CollabGuestLink } from "@oh-my-pi/pi-coding-agent/collab/guest";
 import { COLLAB_PROTO, formatCollabLink } from "@oh-my-pi/pi-coding-agent/collab/protocol";
@@ -476,14 +477,7 @@ describe("ToolExecutionComponent live preview spinners", () => {
 				ui: { requestRender: () => {} },
 				chatContainer,
 				resetObserverRegistry: () => {},
-				// After the tail it draws, the replay mounts the strip of running
-				// background jobs (`EventController.mountRunningJobs`). This session
-				// runs no job, so the real method mounts nothing, as this one does.
-				eventController: {
-					takeDisplaceableComponents: () => [],
-					resetTranscriptAnchors: () => {},
-					mountRunningJobs: () => {},
-				},
+				eventController: undefined,
 				// The real transcript-commit path is the contract under test: the
 				// guest resync performs no eager teardown, so the orphaned live
 				// block's ticker registration must drop exactly when
@@ -491,6 +485,10 @@ describe("ToolExecutionComponent live preview spinners", () => {
 				// and disposes the previously visible children.
 				renderInitialMessages: (options?: { clearTerminalHistory?: boolean }) =>
 					uiHelpers.renderInitialMessages(options),
+				// The replay draws each message through the context, which hands it
+				// to UiHelpers, as the interactive mode does.
+				addMessageToChat: (message: unknown, options: unknown) =>
+					(uiHelpers.addMessageToChat as (m: unknown, o: unknown) => unknown)(message, options),
 				renderSessionContext: (context: unknown, options: unknown) =>
 					(uiHelpers.renderSessionContext as (c: unknown, o: unknown) => void)(context, options),
 				renderSessionContextIncrementally: (context: unknown, options: unknown, renderChunk?: () => void) =>
@@ -504,7 +502,7 @@ describe("ToolExecutionComponent live preview spinners", () => {
 				viewSession: {
 					isStreaming: false,
 					buildTranscriptSessionContext: () => ({
-						messages: [],
+						messages: [{ role: "user", content: "RESYNCED-PROMPT", timestamp: 1 }],
 						thinkingLevel: "off",
 						serviceTier: undefined,
 						models: {},
@@ -514,6 +512,10 @@ describe("ToolExecutionComponent live preview spinners", () => {
 					getToolByName: () => undefined,
 					hasBuiltInTool: () => true,
 					extensionRunner: undefined,
+					// The view session's own agent, as an AgentSession holds one: the
+					// controller reads the tool results it still holds when the resync
+					// resets the transcript's anchors.
+					agent: new Agent(),
 					sessionManager: { getEntries: () => [], getCwd: () => "/local", getConversationTip: () => undefined },
 				},
 				reloadTodos: () => Promise.resolve(),
@@ -527,6 +529,15 @@ describe("ToolExecutionComponent live preview spinners", () => {
 				},
 			} as unknown as InteractiveModeContext;
 			const uiHelpers = new UiHelpers(ctx);
+			// A real controller, as the next test uses, not a stand-in: the resync
+			// calls `takeDisplaceableComponents` and `resetTranscriptAnchors`, and
+			// after the tail it draws the replay mounts the strip of running jobs
+			// (`mountRunningJobs`). It shares the context the replay runs on, as in
+			// the interactive mode: the replay points `ctx.chatContainer` at the
+			// container it stages, and the strip is mounted there.
+			const controller = new EventController(ctx);
+			Object.assign(ctx, { eventController: controller });
+			const mountRunningJobs = vi.spyOn(controller, "mountRunningJobs");
 
 			const roomId = "spinner-resync-room";
 			const roomKey = generateRoomKey();
@@ -565,6 +576,10 @@ describe("ToolExecutionComponent live preview spinners", () => {
 				// tears down `chatContainer` while `liveBlock` is still registered.
 				await guest.join(link);
 
+				// The replay reached the real strip mount, and the transcript it drew
+				// survived it: the strip takes out only its own cards and rows.
+				expect(mountRunningJobs).toHaveBeenCalled();
+				expect(Bun.stripANSI(chatContainer.render(100).join("\n"))).toContain("RESYNCED-PROMPT");
 				expect(chatContainer.children).not.toContain(liveBlock);
 				expect(sharedSpinnerTickerArmed()).toBe(false);
 			} finally {
@@ -818,21 +833,44 @@ describe("ToolExecutionComponent live preview spinners", () => {
 				process.cwd(),
 			);
 			chatContainer.addChild(pendingBlock);
-			const displaceableBlock = new ToolExecutionComponent(
-				"eval",
-				{ language: "py", code: "import time\ntime.sleep(10)" },
-				{},
-				undefined,
-				{ requestRender: vi.fn(), requestComponentRender: vi.fn() } as unknown as TUI,
-				process.cwd(),
+			await Settings.init({ inMemory: true });
+			// The displaceable block comes from a real controller, as in the test
+			// above: a running `wait` settles out of `pendingTools` into the
+			// controller's own tracker, and the resync takes it back from there. A
+			// stand-in that hands back a block built here would pass whether or not
+			// the tracker holds it.
+			const controllerCtx = createInteractiveModeContext({ chatContainer });
+			const controller = new EventController(controllerCtx);
+			await controller.handleEvent({
+				type: "tool_execution_start",
+				toolCallId: "wait-1",
+				toolName: "wait",
+				args: {},
+			} as Extract<AgentSessionEvent, { type: "tool_execution_start" }>);
+			await controller.handleEvent({
+				type: "tool_execution_end",
+				toolCallId: "wait-1",
+				toolName: "wait",
+				isError: false,
+				result: {
+					content: [{ type: "text", text: "" }],
+					details: {
+						op: "wait",
+						jobs: [{ id: "j0", type: "task", status: "running", label: "job 0", durationMs: 1_000 }],
+					},
+				},
+			} as Extract<AgentSessionEvent, { type: "tool_execution_end" }>);
+			expect(controllerCtx.pendingTools.size).toBe(0);
+			const displaceableBlock = chatContainer.children.find(
+				(child): child is ToolExecutionComponent =>
+					child instanceof ToolExecutionComponent && child !== pendingBlock,
 			);
-			chatContainer.addChild(displaceableBlock);
+			if (!displaceableBlock) throw new Error("expected the wait to render a live block");
 			expect(sharedSpinnerTickerArmed()).toBe(true);
 
 			const pendingDisposeSpy = spyOn(pendingBlock, "dispose");
 			const displaceableDisposeSpy = spyOn(displaceableBlock, "dispose");
 
-			await Settings.init({ inMemory: true });
 			const ctx = {
 				settings: Settings.isolated(),
 				sessionManager: { getSessionFile: () => null, getSessionName: () => "local", getCwd: () => "/local" },
@@ -872,10 +910,7 @@ describe("ToolExecutionComponent live preview spinners", () => {
 				ui: { requestRender: () => {} },
 				chatContainer,
 				resetObserverRegistry: () => {},
-				eventController: {
-					takeDisplaceableComponents: () => [displaceableBlock],
-					resetTranscriptAnchors: () => {},
-				},
+				eventController: controller,
 				renderInitialMessages: (options?: { clearTerminalHistory?: boolean }) =>
 					uiHelpers.renderInitialMessages(options),
 				renderSessionContext: (context: unknown, options: unknown) =>

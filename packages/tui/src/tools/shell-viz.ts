@@ -176,23 +176,43 @@ export function openShellHistory(historyPath: string, indexPath: string, stored:
 }
 
 /**
+ * What a replay may still reduce before the host paints again: event weight (JSON bytes plus 64 each, as
+ * `pendingWeight` measures) and events. {@link readShellHistoryPresentation} takes what it reduces off it.
+ */
+export interface ShellReplayWork {
+	weight: number;
+	events: number;
+}
+
+/**
  * Render a whole history's replay; the cursor counts the artifact's events. With no cursor `output` replaces the
  * native output, as {@link readShellPresentation} does.
  *
- * `work` bounds what one call reduces, in event weight (JSON bytes plus 64 each, as `pendingWeight` measures) and in
- * events: the replay reduces toward the cursor (the end, with none) by at most that, and until it arrives this renders
+ * `work` bounds what the call reduces, and the call takes what it reduced off it: the replay reduces toward the cursor
+ * (the end, with none) by at most what `work` has left, nothing once it is spent, and until it arrives this renders
  * the checkpoint before it instead, whose `timeline.cursor` is the checkpoint's. A caller that must not block for a
- * whole move calls this again on its next render until the presentation stands at the cursor it asked for. Without
- * `work` one call reduces whatever the cursor needs.
+ * whole move passes the same `work` to every call until its next paint, gives it a new budget then, and calls this
+ * again until the presentation stands at the cursor it asked for. Without `work` one call reduces whatever the cursor
+ * needs.
  */
 export function readShellHistoryPresentation(
 	source: ShellHistoryReplay,
 	preferences: ShellVizPreferences,
 	output?: string,
-	work?: { readonly weight: number; readonly events: number },
+	work?: ShellReplayWork,
 ): ShellVizPresentation {
 	const cursor = preferences.cursor ?? source.length;
-	const arrived = work === undefined || source.reduceToward(cursor, work.weight, work.events);
+	let arrived = true;
+	if (work) {
+		const before = source.pendingWeight(cursor);
+		if (before > 0 && (work.weight <= 0 || work.events <= 0)) arrived = false;
+		else if (before > 0) {
+			// `reduceToward` reduces one event at least, so the weight it takes can pass what was left by that event.
+			arrived = source.reduceToward(cursor, work.weight, work.events);
+			work.events -= source.reduced;
+			work.weight -= Math.max(before - source.pendingWeight(cursor), 0);
+		}
+	}
 	const presentation = decodeShellPresentation(
 		arrived ? source.present({ ...preferences }) : source.presentCheckpoint({ ...preferences, cursor }),
 	);

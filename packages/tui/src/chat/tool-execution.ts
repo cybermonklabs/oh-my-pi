@@ -14,6 +14,7 @@ import {
 	rebuildShellHistory,
 	type ShellHistory,
 	type ShellHistoryOpening,
+	type ShellReplayWork,
 	shellVisualization,
 } from "../tools/shell-viz";
 import { changeShellVizPreferences, shellVizEventAction } from "../tools/shell-trace";
@@ -271,18 +272,19 @@ export const SHELL_HISTORY_LOAD_BOUND_MS = 10_000;
 export const SHELL_HISTORY_SYNC_WEIGHT = 8 * 1024 * 1024;
 
 /**
- * Most event weight one presentation reduces when it cannot wait: the prepared copy answered, or no preparation runs,
- * and the move still needs more than one tick, as on an artifact whose checkpoints spread out to stay within their
- * 32 MiB budget. Half {@link SHELL_HISTORY_SYNC_WEIGHT} (about 23 ms at that rate), because the same presentation
- * then renders the state it reached. What one call does not reach, the next render reduces; the checkpoint before the
- * cursor is shown meanwhile.
+ * Most event weight the card's replay reduces between two paints of the card when it cannot wait: the prepared copy
+ * answered, or no preparation runs, and the move still needs more than one tick, as on an artifact whose checkpoints
+ * spread out to stay within their 32 MiB budget. Half {@link SHELL_HISTORY_SYNC_WEIGHT} (about 23 ms at that rate),
+ * because the same presentation then renders the state it reached. The budget holds however the host coalesces its
+ * paint requests: what one paint's budget does not reach, the replay reduces after that paint, from the next one's;
+ * the checkpoint before the cursor is shown meanwhile.
  */
 export const SHELL_HISTORY_SLICE_WEIGHT = 4 * 1024 * 1024;
 
 /**
- * Most events one presentation reduces in a slice ({@link SHELL_HISTORY_SLICE_WEIGHT}), whatever they weigh: one
- * checkpoint stride of a run that prints a short line at a time, about 8,000 events, which a backward seek reduces in
- * 15 to 18 ms.
+ * Most events the card's replay reduces between two paints ({@link SHELL_HISTORY_SLICE_WEIGHT}), whatever they weigh:
+ * one checkpoint stride of a run that prints a short line at a time, about 8,000 events, which a backward seek
+ * reduces in 15 to 18 ms.
  */
 export const SHELL_HISTORY_SLICE_EVENTS = 8_000;
 
@@ -554,12 +556,22 @@ export class ToolExecutionComponent extends Container {
 	/** The last presentation waited for {@link #shellHistoryPrepare}: the move needed more than {@link SHELL_HISTORY_SYNC_WEIGHT}. */
 	#shellHistoryWaiting = false;
 	/**
-	 * The cursor the last presentation of the whole history did not reach within {@link SHELL_HISTORY_SLICE_WEIGHT}: it
-	 * showed the checkpoint before it, and {@link #shellHistoryMoveTimer} asks for the next render, which reduces the
-	 * next slice (each reduces one event at least, or fails and falls back to the preview).
+	 * The cursor the last presentation of the whole history did not reach within what {@link #shellPaintWork} had
+	 * left: it showed the checkpoint before it, and the paint that draws it starts {@link #shellHistoryMoveTimer},
+	 * which asks for the next presentation from the next paint's budget (one with budget left reduces one event at
+	 * least, or fails and falls back to the preview).
 	 */
 	#shellHistoryMove: number | undefined;
 	#shellHistoryMoveTimer: NodeJS.Timeout | undefined;
+	/**
+	 * What the replay may still reduce before the card is painted again ({@link SHELL_HISTORY_SLICE_WEIGHT},
+	 * {@link SHELL_HISTORY_SLICE_EVENTS}): every presentation of the whole history takes its work off it, and a paint
+	 * gives it a whole budget again ({@link #shellPainted}).
+	 */
+	readonly #shellPaintWork: ShellReplayWork = {
+		weight: SHELL_HISTORY_SLICE_WEIGHT,
+		events: SHELL_HISTORY_SLICE_EVENTS,
+	};
 	/**
 	 * Bumped when a load's answer no longer applies: a new stored trace, the replay went live, the load timed out or
 	 * ended, or the card was disposed.
@@ -961,10 +973,23 @@ export class ToolExecutionComponent extends Container {
 		this.#shellHistoryMove = undefined;
 	}
 
-	/** The presentation has not reached cursor `to` yet: ask for the next render, which reduces the next slice. */
+	/**
+	 * The presentation has not reached cursor `to` yet: the paint that draws it starts the move's timer
+	 * ({@link #shellPainted}), which asks for the next presentation from that paint's budget.
+	 */
 	#continueShellHistoryMove(to: number): void {
 		this.#shellHistoryMove = to;
-		if (this.#shellHistoryMoveTimer) return;
+	}
+
+	/**
+	 * A paint drew the card: the replay may reduce a whole budget again before the next paint, and a move still short
+	 * of its cursor asks for its next presentation on a later turn, never within this paint. A host that coalesces
+	 * paint requests only delays the move; no paint draws more than one budget of work.
+	 */
+	#shellPainted(): void {
+		this.#shellPaintWork.weight = SHELL_HISTORY_SLICE_WEIGHT;
+		this.#shellPaintWork.events = SHELL_HISTORY_SLICE_EVENTS;
+		if (this.#shellHistoryMove === undefined || this.#shellHistoryWaiting || this.#shellHistoryMoveTimer) return;
 		this.#shellHistoryMoveTimer = setTimeout(() => {
 			this.#shellHistoryMoveTimer = undefined;
 			if (this.#shellHistoryMove !== undefined) this.#shellChanged();
@@ -1005,7 +1030,9 @@ export class ToolExecutionComponent extends Container {
 
 	/**
 	 * The prepared copy of the whole history answered: it replaces the render-thread copy (same artifact, so the cursor
-	 * counts the same events), which closes. A copy that did not open leaves the render-thread one in place.
+	 * counts the same events), which closes. A copy that did not open names damage the replay cannot read past (or an
+	 * artifact that changed under it): the replay falls back to the preview with that notice, as when the reader finds
+	 * the damage itself, and asks the host to paint it, since a card waiting for this copy has nothing else to wake it.
 	 */
 	#shellHistoryPrepared(link: ShellHistoryPrepareLink, opened: ShellHistoryOpening): void {
 		if (this.#shellHistoryPrepare !== link || this.#shellHistory !== link.history) {
@@ -1014,9 +1041,10 @@ export class ToolExecutionComponent extends Container {
 		}
 		this.#shellHistoryPrepare = undefined;
 		if (opened.kind !== "opened") {
-			logger.debug("The trace artifact's replay could not be prepared off the render thread", {
-				opened: opened.kind,
-			});
+			this.#shellHistoryDamaged(
+				opened.kind === "damaged" ? opened.damage : "the copy prepared off the render thread holds another run",
+			);
+			this.#shellChanged();
 			return;
 		}
 		link.history.source.close();
@@ -1050,22 +1078,30 @@ export class ToolExecutionComponent extends Container {
 		try {
 			return { value: read(history.source) };
 		} catch (error) {
-			const cursor = this.#shellPreferences.cursor;
-			let applied: number | undefined;
-			try {
-				if (cursor !== undefined && cursor > 0 && cursor <= history.source.length)
-					applied = history.source.seq(cursor - 1);
-			} catch {
-				// The index cannot place the event either: the cursor keeps its count, within the preview.
-			}
-			const damage = error instanceof Error ? error.message : String(error);
-			logger.warn("Trace artifact failed during a replay; the replay falls back to the preview", { damage });
-			this.#closeShellHistory();
-			this.#shellHistoryLoad = "damaged";
-			this.#shellHistoryDamage = damage;
-			this.#placeShellCursor(applied);
+			this.#shellHistoryDamaged(error instanceof Error ? error.message : String(error));
 			return undefined;
 		}
+	}
+
+	/**
+	 * The whole history cannot be read (an event page or index record its reader or its prepared copy could not read):
+	 * it closes and the replay falls back to the preview from the same event, with a notice naming `damage`.
+	 */
+	#shellHistoryDamaged(damage: string): void {
+		const history = this.#shellHistory;
+		const cursor = this.#shellPreferences.cursor;
+		let applied: number | undefined;
+		try {
+			if (history && cursor !== undefined && cursor > 0 && cursor <= history.source.length)
+				applied = history.source.seq(cursor - 1);
+		} catch {
+			// The index cannot place the event either: the cursor keeps its count, within the preview.
+		}
+		logger.warn("Trace artifact failed during a replay; the replay falls back to the preview", { damage });
+		this.#closeShellHistory();
+		this.#shellHistoryLoad = "damaged";
+		this.#shellHistoryDamage = damage;
+		this.#placeShellCursor(applied);
 	}
 
 	/**
@@ -1228,14 +1264,12 @@ export class ToolExecutionComponent extends Container {
 				? this.#shellPresentation
 				: { ...this.#shellPresentation, message };
 		}
-		// A move longer than one slice reduces a slice per render and shows the checkpoint before the cursor meanwhile.
+		// Every presentation between two paints takes its work off one budget ({@link #shellPaintWork}): a move that
+		// needs more shows the checkpoint before the cursor, and the paint that draws it asks for the rest.
 		let presentation = this.#shellHistoryWaiting
 			? undefined
 			: this.#fromShellHistory(source => {
-					const shown = readShellHistoryPresentation(source, this.#shellPreferences, output, {
-						weight: SHELL_HISTORY_SLICE_WEIGHT,
-						events: SHELL_HISTORY_SLICE_EVENTS,
-					});
+					const shown = readShellHistoryPresentation(source, this.#shellPreferences, output, this.#shellPaintWork);
 					const to = this.#shellPreferences.cursor ?? source.length;
 					if (shown.timeline.cursor === to) this.#stopShellHistoryMove();
 					else this.#continueShellHistoryMove(to);
@@ -1255,9 +1289,8 @@ export class ToolExecutionComponent extends Container {
 		}
 		const message = this.#shellMessage(presentation.message);
 		this.#shellPresentation = message === presentation.message ? presentation : { ...presentation, message };
-		// A presentation still moving toward its cursor stays cached until the move's timer asks for the next slice
-		// (#shellChanged bumps the key): a render that reads the presentation more than once reduces one slice, not one
-		// slice per read.
+		// A presentation stays cached until something it shows changes (#shellChanged bumps the key): a render that
+		// reads it more than once does its work once.
 		this.#shellPresentationKey = key;
 		return this.#shellPresentation;
 	}
@@ -1353,6 +1386,7 @@ export class ToolExecutionComponent extends Container {
 			},
 			requestRender: () => this.#ui.requestRender(),
 			height: () => this.#ui.terminal?.rows ?? 24,
+			painted: () => this.#shellPainted(),
 		});
 		this.#shellInspector = this.#ui.showOverlay(inspector, {
 			anchor: "top-left",
@@ -1953,7 +1987,7 @@ export class ToolExecutionComponent extends Container {
 			getThemeEpoch(),
 			presentation,
 		];
-		return this.#native.get(key, () => {
+		const described = this.#native.get(key, () => {
 			const full = dataFirst ? this.#describeTool(host) : this.#describeCard(host);
 			const shown = presentNative(full, presentation, {
 				role: `omp.tool.${this.#toolName}`,
@@ -1962,6 +1996,8 @@ export class ToolExecutionComponent extends Container {
 			});
 			return withHidden(shown, !this.#toolActivityVisible);
 		});
+		this.#shellPainted();
+		return described;
 	}
 
 	/** Milliseconds since execution started (running) or its total (settled); undefined before it starts. */
@@ -2315,6 +2351,7 @@ export class ToolExecutionComponent extends Container {
 			);
 		}
 		let lines = super.render(width);
+		this.#shellPainted();
 		if (this.#allocation < 3) {
 			// A squeezed allocation degrades only blocks that genuinely overflow it.
 			// The allocator measures blocks by trimmed height and never squeezes one

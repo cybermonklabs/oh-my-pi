@@ -350,7 +350,16 @@ describe("a long bash run's card replaying its whole history", () => {
 				expect(first.output).toContain(`${FIRST}${FILLER}\n`);
 				replay.shellVizAction("play");
 				clock.wait(3_600_000);
-				const ended = presentation(replay);
+				// An hour of play with no paint between: each paint draws one budget of replay work (round 10), so the
+				// card is painted, as a host does when it asks, until the replay stands at the end.
+				let ended = presentation(replay);
+				let paints = 1;
+				for (; ended.timeline.cursor !== wholeLength && paints < 100; paints++) {
+					expect(ended.message ?? "").toContain("Moving the replay");
+					clock.wait(1);
+					ended = presentation(replay);
+				}
+				console.log(JSON.stringify({ wholeLength, paints }));
 				expect(ended.preferences.playing).toBe(false);
 				expect(ended.timeline.length).toBe(wholeLength);
 				expect(ended.timeline.cursor).toBe(wholeLength);

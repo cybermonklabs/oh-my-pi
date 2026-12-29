@@ -11,8 +11,12 @@
  *
  * Every row asserts work (events reduced and their weight), never wall time: a shared runner's clock varies with its
  * load, so the time each move took is printed in the row as information only.
+ *
+ * Round 10 (review): the budget binds per paint, however the host coalesces its paint requests, and a preparation
+ * that fails asks the host to paint the damage notice over the preview. The seek row counts the events the move back
+ * to the end reduces after each backward seek, as work done, not a prediction read where the replay already stands.
  */
-import { afterAll, describe, expect, it } from "bun:test";
+import { afterAll, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -174,9 +178,7 @@ function watchRenderWork(works: RenderWork[]): () => void {
 	for (const [name, original] of originals) {
 		proto[name] = function patched(this: ShellHistoryReplay, ...args: never[]): unknown {
 			const asked =
-				name === "reduceToward"
-					? (args[0] as unknown as number)
-					: (args[0] as unknown as ShellVizOptions).cursor;
+				name === "reduceToward" ? (args[0] as unknown as number) : (args[0] as unknown as ShellVizOptions).cursor;
 			const cursor = asked ?? this.length;
 			const before = pending(this, cursor);
 			const result = original.apply(this, args);
@@ -196,25 +198,31 @@ describe("round 8: a long run keeps its checkpoint stride, so a backward seek re
 		const run = await seal(loop(lines), maxBytes);
 		expect(run.events).toBeGreaterThan(2_400_000);
 		const heaviestEvent = heaviestEventWeight(run.indexPath);
-		let started = performance.now();
+		const started = performance.now();
 		const prepared = await ShellHistoryReplay.open(run.historyPath, run.indexPath);
 		const prepareMs = performance.now() - started;
 		expect(prepared.prepared).toBe(true);
-		const forwardPendingWeight = pending(prepared, run.events);
-		started = performance.now();
 		expect(JSON.parse(prepared.present(options(run.events))).timeline.cursor).toBe(run.events);
-		const forwardMs = performance.now() - started;
 		let worstBackMs = 0;
+		let worstForwardMs = 0;
 		let mostBackReduced = 0;
+		let mostForwardReduced = 0;
 		let worstPendingWeight = 0;
+		let moves = 0;
 		for (const cursor of backTargets(run.events)) {
 			worstPendingWeight = Math.max(worstPendingWeight, pending(prepared, cursor));
 			const at = performance.now();
 			expect(JSON.parse(prepared.present(options(cursor))).timeline.cursor).toBe(cursor);
 			worstBackMs = Math.max(worstBackMs, performance.now() - at);
 			mostBackReduced = Math.max(mostBackReduced, reducedEvents(prepared));
-			// Every backward seek goes back to the end, so the next one is a seek backward too.
-			prepared.present(options(run.events));
+			// The move back to the end after each backward seek is this row's forward move, so the next backward seek
+			// starts from the end too. What it reduced is read from the replay itself, as work done: `pendingWeight` to
+			// the end right after `open()` reads 0, because the prepare pass already stands at the end.
+			const forwardAt = performance.now();
+			expect(JSON.parse(prepared.present(options(run.events))).timeline.cursor).toBe(run.events);
+			worstForwardMs = Math.max(worstForwardMs, performance.now() - forwardAt);
+			mostForwardReduced = Math.max(mostForwardReduced, reducedEvents(prepared));
+			moves++;
 		}
 		const held = checkpoints(prepared);
 		prepared.close();
@@ -223,12 +231,13 @@ describe("round 8: a long run keeps its checkpoint stride, so a backward seek re
 			events: run.events,
 			artifactMiB: Math.round(run.bytes / MiB),
 			prepareMs: Math.round(prepareMs),
-			forwardMs: Math.round(forwardMs * 10) / 10,
+			worstForwardMs: Math.round(worstForwardMs * 10) / 10,
 			worstBackMs: Math.round(worstBackMs * 10) / 10,
+			moves,
 			mostBackReduced,
+			mostForwardReduced,
 			worstPendingWeightMiB: Math.round((worstPendingWeight / MiB) * 100) / 100,
 			worstPendingWeight,
-			forwardPendingWeight,
 			heaviestEvent,
 			checkpointCount: held.count,
 			checkpointStride: held.stride,
@@ -249,11 +258,15 @@ describe("round 8: a long run keeps its checkpoint stride, so a backward seek re
 			];
 			for (const row of rows) {
 				expect(Number(row.mostBackReduced)).toBeLessThanOrEqual(BACK_EVENTS);
-				// A backward seek, and the forward move to the end, each reduce less than one stride of weight plus one
-				// event, from the newest checkpoint at or before the cursor. The time each took is printed in the row and
-				// decides nothing: a shared runner's clock is no measure of the work a move does.
+				// The forward move back to the end after each backward seek starts from the newest checkpoint at or
+				// before the end, so it too reduces at most one stride of events. The control: those moves reduced
+				// something, so the row read work that was done, not a replay that was already there.
+				expect(Number(row.mostForwardReduced)).toBeGreaterThan(0);
+				expect(Number(row.mostForwardReduced)).toBeLessThanOrEqual(BACK_EVENTS);
+				// A backward seek reduces less than one stride of weight plus one event, from the newest checkpoint at
+				// or before the cursor. The time each move took is printed in the row and decides nothing: a shared
+				// runner's clock is no measure of the work a move does.
 				expect(Number(row.worstPendingWeight)).toBeLessThan(CHECKPOINT_STRIDE + Number(row.heaviestEvent));
-				expect(Number(row.forwardPendingWeight)).toBeLessThan(CHECKPOINT_STRIDE + Number(row.heaviestEvent));
 				// The budget pays for the distinct output and table records the checkpoints hold, which this run keeps
 				// small: the stride never doubles, so a backward seek reduces at most one stride of events.
 				expect(Number(row.checkpointStride)).toBe(CHECKPOINT_STRIDE);
@@ -497,6 +510,310 @@ describe("round 8: a move no stride can hold is made in slices", () => {
 				expect(shown?.timeline.cursor).toBe(target);
 			} finally {
 				card.dispose();
+				fs.rmSync(run.dir, { recursive: true, force: true });
+			}
+		},
+		TIMEOUT_MS,
+	);
+});
+
+describe("round 10: the replay's budget binds per paint, and a failed preparation shows the damage", () => {
+	it(
+		"a host that coalesces paint requests gets at most one budget of replay work per paint, and the move arrives",
+		async () => {
+			const command = loop(55_000, "x".repeat(768));
+			const run = await seal(command);
+			const snapshot = JSON.parse(run.live) as wire.ShellTrace;
+			const header = JSON.parse(new ShellHistoryReplay(run.historyPath, run.indexPath).header()) as wire.ShellTrace;
+			const stored = { ...snapshot, history: snapshot.history?.slice(-16) ?? [], seq: header.seq };
+			const context: DescribeContext = {
+				cols: 80,
+				dark: true,
+				reduceMotion: true,
+				supports: () => true,
+				feature: () => false,
+			};
+			const find = (node: NativeNode): wire.ShellVizPresentation | undefined => {
+				if (node.k === "shell") return node.p?.presentation;
+				for (const child of node.c ?? []) {
+					const described = "k" in child ? child : child.describe?.(context);
+					const found = described ? find(described) : undefined;
+					if (found) return found;
+				}
+				return undefined;
+			};
+			let wake: (() => void) | undefined;
+			const nextRender = () => {
+				const { promise, resolve } = Promise.withResolvers<void>();
+				wake = resolve;
+				return promise;
+			};
+			const card = new ToolExecutionComponent(
+				"bash",
+				{ command },
+				{
+					useBuiltInRenderer: true,
+					showImages: false,
+					artifactPath: async url => (url === "artifact://2" ? run.indexPath : run.historyPath),
+				},
+				undefined,
+				{
+					requestRender() {
+						wake?.();
+					},
+					requestComponentRender() {},
+					resetDisplay() {},
+				},
+			);
+			try {
+				card.updateResult(
+					{
+						content: [{ type: "text", text: "lines" }],
+						details: { trace: stored, traceArtifact: "artifact://1", traceIndex: "artifact://2" },
+					},
+					false,
+				);
+				card.shellVizAction("reset");
+				// Wait for the load, then move to the end, which prepares the copy: a backward move on the prepared copy
+				// is the one this row measures.
+				for (;;) {
+					const next = nextRender();
+					if (!(find(card.describe(context))?.message ?? "").includes("Loading")) break;
+					await next;
+				}
+				const length = find(card.describe(context))?.timeline.length ?? 0;
+				expect(length).toBeGreaterThan(600_000);
+				card.shellVizAction(`seek:${length}`);
+				for (;;) {
+					const next = nextRender();
+					const message = find(card.describe(context))?.message ?? "";
+					if (!message.includes("Preparing") && !message.includes("Moving the replay")) break;
+					await next;
+				}
+				expect(find(card.describe(context))?.timeline.cursor).toBe(length);
+				// The backward target farthest past its checkpoint: a move there needs more than two budgets of work, so
+				// a card that let the timers between two paints reduce it would put it all in one paint.
+				const probe = await ShellHistoryReplay.open(run.historyPath, run.indexPath);
+				probe.present(options(length));
+				const candidates = Array.from({ length: 64 }, (_, i) => Math.floor((length * (i + 1)) / 65));
+				const weights = candidates.map(cursor => probe.pendingWeight(cursor));
+				probe.close();
+				const heaviest = Math.max(...weights);
+				const target = candidates[weights.indexOf(heaviest)];
+				expect(heaviest).toBeGreaterThan(2 * SLICE_WEIGHT);
+				const heaviestEvent = heaviestEventWeight(run.indexPath);
+				// Three more targets, each farther past its checkpoint than one budget reaches: seeks to them between two
+				// paints (a key held on a terminal that coalesces its paints) share that paint's budget.
+				const farther = candidates
+					.map((cursor, at) => ({ cursor, weight: weights[at] }))
+					.filter(({ cursor }) => cursor !== target)
+					.sort((a, b) => b.weight - a.weight)
+					.slice(0, 3);
+				expect(farther.map(({ weight }) => weight > SLICE_WEIGHT)).toEqual([true, true, true]);
+				// One paint's work is what the replays reduced since the paint before it, every timer between them
+				// included, and the calls the card made of them meanwhile.
+				const calls: RenderWork[] = [];
+				const paints: (RenderWork & { calls: number })[] = [];
+				const endPaint = () => {
+					const since = calls.splice(0);
+					paints.push({
+						events: since.reduce((sum, call) => sum + call.events, 0),
+						weight: since.reduce((sum, call) => sum + call.weight, 0),
+						calls: since.length,
+					});
+				};
+				const unwatch = watchRenderWork(calls);
+				let shown: wire.ShellVizPresentation | undefined;
+				let arrived: number | undefined;
+				vi.useFakeTimers();
+				try {
+					card.shellVizAction(`seek:${target}`);
+					shown = find(card.describe(context));
+					endPaint();
+					expect(shown?.message).toContain("Moving the replay");
+					// The host holds each paint request while a whole second of the card's timers runs, then paints once.
+					while ((shown?.timeline.cursor ?? -1) !== target && paints.length < 500) {
+						vi.advanceTimersByTime(1_000);
+						shown = find(card.describe(context));
+						endPaint();
+					}
+					arrived = shown?.timeline.cursor;
+					for (const { cursor } of farther) card.shellVizAction(`seek:${cursor}`);
+					find(card.describe(context));
+					endPaint();
+				} finally {
+					unwatch();
+					vi.useRealTimers();
+				}
+				const seeksPaint = paints[paints.length - 1];
+				const mostPaintEvents = Math.max(...paints.map(paint => paint.events));
+				const mostPaintWeight = Math.max(...paints.map(paint => paint.weight));
+				const mostPaintCalls = Math.max(...paints.map(paint => paint.calls));
+				const movedWeight = paints.reduce((sum, paint) => sum + paint.weight, 0);
+				console.log(
+					`R10_COALESCED ${JSON.stringify({
+						length,
+						target,
+						heaviestMiB: Math.round((heaviest / MiB) * 100) / 100,
+						farther,
+						paints: paints.length,
+						firstPaintEvents: paints[0]?.events,
+						secondPaintEvents: paints[1]?.events,
+						seeksPaint,
+						mostPaintEvents,
+						mostPaintWeight,
+						mostPaintCalls,
+						movedWeight,
+						heaviestEvent,
+						arrived,
+					})}`,
+				);
+				// Controls: the watch sees the card's work. The paints together reduced the whole move, as much weight as
+				// a replay prepared the card's way measured for it, and the seeks did work before their paint; a watch
+				// that saw nothing reads 0 in both.
+				expect(movedWeight).toBeGreaterThanOrEqual(heaviest);
+				expect(seeksPaint?.events ?? 0).toBeGreaterThan(0);
+				// No paint draws more than one budget: its events, and its weight plus the one event that reaches it.
+				expect(mostPaintEvents).toBeLessThanOrEqual(SLICE_EVENTS);
+				expect(mostPaintWeight).toBeLessThan(SLICE_WEIGHT + heaviestEvent);
+				// Between two paints the card asks its replay for a presentation a few times, not once per timer turn.
+				expect(mostPaintCalls).toBeLessThanOrEqual(8);
+				// And the move still arrives, one budget per paint.
+				expect(arrived).toBe(target);
+			} finally {
+				card.dispose();
+				fs.rmSync(run.dir, { recursive: true, force: true });
+			}
+		},
+		TIMEOUT_MS,
+	);
+
+	it(
+		"a failed preparation asks the host to repaint a waiting seek and shows the damage over the preview",
+		async () => {
+			const command = loop(12_000, "x".repeat(850));
+			const run = await seal(command);
+			const stored = JSON.parse(run.live) as wire.ShellTrace;
+			const previewLength = stored.history?.length ?? 0;
+			// The index still describes the file; the event bytes halfway through the history are garbage.
+			const damaged = path.join(run.dir, "damaged-events.json");
+			fs.copyFileSync(run.historyPath, damaged);
+			const index = fs.readFileSync(run.indexPath);
+			const offset = Number(index.readBigUInt64LE(Math.floor(run.events / 2) * 32));
+			const fd = fs.openSync(damaged, "r+");
+			try {
+				fs.writeSync(fd, Buffer.from("#####"), 0, 5, offset);
+			} finally {
+				fs.closeSync(fd);
+			}
+			const context: DescribeContext = {
+				cols: 80,
+				dark: true,
+				reduceMotion: true,
+				supports: () => true,
+				feature: () => false,
+			};
+			const find = (node: NativeNode): wire.ShellVizPresentation | undefined => {
+				if (node.k === "shell") return node.p?.presentation;
+				for (const child of node.c ?? []) {
+					const described = "k" in child ? child : child.describe?.(context);
+					const found = described ? find(described) : undefined;
+					if (found) return found;
+				}
+				return undefined;
+			};
+			// The preparation off the render thread waits for the gate, then runs the native open, whose rejection
+			// this row records.
+			const gate = Promise.withResolvers<void>();
+			const started = Promise.withResolvers<void>();
+			const ended = Promise.withResolvers<void>();
+			let nativeError = "";
+			let requests = 0;
+			const nativeOpen = ShellHistoryReplay.open.bind(ShellHistoryReplay);
+			const open = vi.spyOn(ShellHistoryReplay, "open").mockImplementation(async (...args) => {
+				started.resolve();
+				await gate.promise;
+				try {
+					return await nativeOpen(...args);
+				} catch (error) {
+					nativeError = String(error);
+					throw error;
+				} finally {
+					ended.resolve();
+				}
+			});
+			const card = new ToolExecutionComponent(
+				"bash",
+				{ command },
+				{
+					useBuiltInRenderer: true,
+					showImages: false,
+					artifactPath: async url => (url === "artifact://2" ? run.indexPath : damaged),
+				},
+				undefined,
+				{
+					requestRender() {
+						requests++;
+					},
+					requestComponentRender() {},
+					resetDisplay() {},
+				},
+			);
+			const describeCard = () => find(card.describe(context));
+			try {
+				card.updateResult(
+					{
+						content: [{ type: "text", text: "lines" }],
+						details: { trace: stored, traceArtifact: "artifact://1", traceIndex: "artifact://2" },
+					},
+					false,
+				);
+				card.shellVizAction("reset");
+				await started.promise;
+				expect(describeCard()?.timeline.length).toBe(run.events);
+				card.shellVizAction(`seek:${run.events}`);
+				// Control: the seek waits for the prepared copy, so nothing but that copy's answer can wake the card.
+				expect(describeCard()?.message).toContain("Preparing the replay");
+				const requestedBefore = requests;
+				vi.useFakeTimers();
+				try {
+					gate.resolve();
+					await ended.promise;
+					for (let turn = 0; turn < 20; turn++) await Promise.resolve();
+					// Control: the native preparation itself rejected, naming the damaged file.
+					expect(nativeError).toContain("damaged-events.json");
+					const notified = requests > requestedBefore;
+					// Paint only once the card asked for it, as a quiet terminal does.
+					let shown: wire.ShellVizPresentation | undefined;
+					if (notified) {
+						for (let paints = 0; paints < 200; paints++) {
+							shown = describeCard();
+							if (shown?.message?.includes("The trace artifact is damaged:")) break;
+							vi.advanceTimersByTime(1);
+						}
+					}
+					console.log(
+						`R10_PREPARE ${JSON.stringify({
+							nativeError,
+							notified,
+							previewLength,
+							length: shown?.timeline.length,
+							cursor: shown?.timeline.cursor,
+							message: shown?.message,
+						})}`,
+					);
+					expect({
+						notified,
+						preview: shown?.timeline.length === previewLength,
+						namedDamage: shown?.message?.includes("The trace artifact is damaged:") ?? false,
+					}).toEqual({ notified: true, preview: true, namedDamage: true });
+				} finally {
+					vi.useRealTimers();
+				}
+			} finally {
+				card.dispose();
+				gate.resolve();
+				open.mockRestore();
 				fs.rmSync(run.dir, { recursive: true, force: true });
 			}
 		},
