@@ -38,6 +38,8 @@ PROVIDED = (
 # A skipped case whose name holds postgres and matches none of these turns the row red (guard C),
 # so a case that stops running because its server went missing is seen the day it happens.
 ALLOWED = (
+    (re.compile(r"transaction_timeout", re.I),
+     "transaction_timeout: PostgreSQL 17 and later, and this row's server is 16"),
     (re.compile(r"pgbouncer", re.I), "OMP_TEST_PGBOUNCER_DSN: no PgBouncer in this job"),
     (re.compile(r"\bstandby\b|\breplica\b", re.I), "OMP_TEST_SQL_POSTGRES_STANDBY_URL: no standby in this job"),
     (re.compile(r"pool(ed|er|4)?\b.*\b(limit|four|pooler)|pgbouncer", re.I),
@@ -49,6 +51,103 @@ TEST_FILE = re.compile(r"\.test\.tsx?$")
 IMPORT = re.compile(r"""(?:from|import|require|import\s*\()\s*["'](\.[^"']+)["']""")
 SKIP_LINE = re.compile(r"\(skip\)|skipped:")
 PKG = "packages/coding-agent"
+
+
+# A skipped case is read in the test's own source: the condition of the nearest `skipIf` above its
+# name decides, so no pattern of names can silence a file by mistake.
+CONDITIONS = (
+    (re.compile(r'adapter\s*!==\s*"mysql"'),
+     'skipIf(adapter !== "mysql"): a MySQL case of a loop whose describe carries the adapter into the name'),
+    (re.compile(r'adapter\s*!==\s*"sqlite"'),
+     'skipIf(adapter !== "sqlite"): a SQLite case of a loop whose describe carries the adapter into the name'),
+    (re.compile(r"OWN_PROCESS_PROBE"),
+     "skipIf(OWN_PROCESS_PROBE ...): an own-process probe, which runs in the child process the test starts"),
+)
+
+
+# Variables the row also sets, and which no test file's membership of the row depends on: PROVIDED
+# chooses the files, so a name added there would move files between the shards.
+ALSO_SET = (
+    "OMP_TEST_POSTGRES_DSN",  # session-storage-postgres-pool.test.ts; the server writes it
+    "OMP_TEST_SQL_SOAK_MS",  # sql-session-storage-deadlock-soak.test.ts; the row gives it 20 s
+)
+
+
+def env_names(source):
+    """Each identifier of the file that holds an environment variable, with that variable's name."""
+    out = {}
+    for m in re.finditer(r"\bconst\s+(\w+)\s*=[^;\n]*process\.env\.(\w+)", source):
+        out[m.group(1)] = m.group(2)
+    for m in re.finditer(r"\bconst\s+(\w+)\s*=[^;\n]*process\.env\[\"(\w+)\"\]", source):
+        out[m.group(1)] = m.group(2)
+    return out
+
+
+def _condition_at(source, at):
+    """The text in the `skipIf` closest above a place in the source."""
+    head = source.rfind("skipIf(", max(0, at - 2600), at)
+    if head < 0:
+        return None
+    depth, i = 0, head + len("skipIf(") - 1
+    while i < len(source):
+        if source[i] == "(":
+            depth += 1
+        elif source[i] == ")":
+            depth -= 1
+            if depth == 0:
+                return source[head + len("skipIf(") : i]
+        i += 1
+    return None
+
+
+def case_conditions(source, case):
+    """Each `skipIf` that can hold this case: the name is found in the source, and a name that a
+    variable holds is followed to the places that variable is used as a case's name."""
+    title = case.split(" > ")[-1].strip()
+    for piece in (title, title.split(" (")[0], title[:60], title[:40], title[:24]):
+        piece = piece.strip()
+        if len(piece) < 12:
+            continue
+        found = False
+        at = source.find(piece)
+        while at >= 0:
+            found = True
+            line = source[source.rfind("\n", 0, at) + 1 : source.find("\n", at)]
+            named = re.match(r"\s*(?:const|let|var)\s+(\w+)\s*=", line)
+            if named:
+                for use in re.finditer(r"\b%s\b\s*," % re.escape(named.group(1)), source):
+                    yield _condition_at(source, use.start())
+            else:
+                yield _condition_at(source, at)
+            at = source.find(piece, at + 1)
+        if found:
+            return
+
+
+def condition_for(tree, path, case, provided=None):
+    """The reason the test itself gives for skipping this case, or None when it gives none."""
+    provided = tuple(PROVIDED) + ALSO_SET if provided is None else provided
+    try:
+        with open(os.path.join(tree, PKG, path), encoding="utf-8") as fh:
+            source = fh.read()
+    except OSError:
+        return None
+    names = env_names(source)
+    for condition in case_conditions(source, case):
+        if condition is None:
+            continue
+        for pattern, why in CONDITIONS:
+            if pattern.search(condition):
+                return why
+        # A condition that reads an environment variable this job does not set: name the variable,
+        # and say in the open that the case did not run on PostgreSQL.
+        wanted = [names[i] for i in set(re.findall(r"\b\w+\b", condition)) if i in names]
+        wanted += re.findall(r"process\.env\.(\w+)", condition)
+        missing = sorted({v for v in wanted if v not in provided})
+        if missing:
+            return ("skipIf(%s): %s is not set in this job, so this case did not run on PostgreSQL"
+                    % (" ".join(condition.split())[:80], ", ".join(missing)))
+    return None
 
 
 def sources(tree):
@@ -167,7 +266,7 @@ def check(tree, res_dir, shard, shards):
     for f in files:
         counts, mine = per[f], [n for path, n, _ in found if path == f]
         if counts["ok"] + counts["failed"] == 0:
-            why = {allowed_for(n) for n in mine}
+            why = {allowed_for(n) or condition_for(tree, f, n) for n in mine}
             if None in why or not mine:
                 bad.append(f"{f}: {counts['skipped']} case(s), none of them ran "
                            f"(the file was not run, or every case of it skipped)")
@@ -176,7 +275,8 @@ def check(tree, res_dir, shard, shards):
     # C. each PostgreSQL case that skipped, with no reason this row allows. Per case: a file that lost
     # some of its PostgreSQL cases and kept others must be red too.
     for path, name, kind in found:
-        if kind == "skipped" and re.search(r"postgres|\bpg\b", name.replace(path, ""), re.I) and allowed_for(name) is None:
+        if (kind == "skipped" and re.search(r"postgres|\bpg\b", name.replace(path, ""), re.I)
+                and allowed_for(name) is None and condition_for(tree, path, name) is None):
             bad.append(f"{path}: a PostgreSQL case skipped and nothing allows it: {name.replace(path + ' > ', '')[:300]}")
     ran = sum(c["ok"] + c["failed"] for c in per.values())
     skipped = sum(c["skipped"] for c in per.values())

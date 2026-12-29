@@ -47,13 +47,16 @@ psql 'DROP EXTENSION IF EXISTS plpgsql' sc_no_plpgsql
 # The log file the last direct-leg case reads must exist before the tests look for it.
 psql "select 'the server log is written here: ' || current_setting('log_directory')"
 base="postgres://postgres@127.0.0.1:$port"
+# session-storage-postgres-pool.test.ts reads OMP_TEST_POSTGRES_DSN, and counts the client's own
+# server connections, so it needs this direct connection, not a pooler.
 for line in \
 	"OMP_TEST_SQL_POSTGRES_URL=$base/sc" \
+	"OMP_TEST_POSTGRES_DSN=$base/sc" \
 	"OMP_TEST_SQL_POSTGRES_ADMIN_URL=$base/sc" \
 	"OMP_TEST_SQL_POSTGRES_C_URL=$base/sc_c" \
 	"OMP_TEST_SQL_POSTGRES_ASCII_URL=$base/sc_ascii" \
 	"OMP_TEST_SQL_POSTGRES_LATIN1_URL=$base/sc_latin1" \
 	"OMP_TEST_SQL_POSTGRES_NO_PLPGSQL_URL=$base/sc_no_plpgsql"; do
 	echo "$line"
-	[ -n "${GITHUB_ENV:-}" ] && echo "$line" >> "$GITHUB_ENV"
+	if [ -n "${GITHUB_ENV:-}" ]; then echo "$line" >> "$GITHUB_ENV"; fi
 done

@@ -1100,6 +1100,10 @@ jobs:
       - name: The PostgreSQL 16 this row's files need
         run: bash tool/.github/sami-checks/pg-server.sh
       - name: Tests
+        env:
+          # The deadlock soak runs only with a time (describe.skipIf(!(SOAK_MS > 0))); 20 s per
+          # adapter is enough to exercise it and keeps the shard inside its bound.
+          OMP_TEST_SQL_SOAK_MS: "20000"
         run: bash tool/.github/sami-checks/ts.sh pg "${{ matrix.shard }}"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ always() && needs.plan.outputs.silent != matrix.name }}
