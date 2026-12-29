@@ -651,7 +651,11 @@ def runtime(row):
 # that directory empty for each run of a unit, retries included, and names it here (`--absent DIR`); a host row
 # names none, and its tests print the line instead, which reads as a skip (SKIP_MARKER). A record is a regular
 # file of that directory with one link, which is what the test wrote: a link, read with the name's own open,
-# would let a file of another run, another unit or another tree stand as this run's evidence.
+# would let a file of another run, another unit or another tree stand as this run's evidence. The directory
+# itself is read the same way: every component of its path, and the entry in it, is opened without following a
+# link (O_NOFOLLOW; a link at the directory brings in another unit's records whole), and each record is opened
+# without waiting for a writer (O_NONBLOCK) and read only after fstat calls it a regular file, since an open of
+# a named pipe with no writer would otherwise hold the parser until the job's deadline.
 RECORD_NAME = re.compile(r"[A-Za-z0-9_]+")
 
 
@@ -662,31 +666,57 @@ def absent_records(absent_dir, row, names):
     ties to no one test. A host row's run that names no directory has none."""
     if absent_dir is None:
         return ({}, None) if runtime(row) == "host" else (None, "the absence records were not named (no --absent DIR)")
+    dir_fd, why = open_unlinked_dir(absent_dir)
+    if dir_fd is None:
+        return None, why
     try:
-        files = sorted(os.listdir(absent_dir))
+        try:
+            files = sorted(os.listdir(dir_fd))
+        except OSError as e:
+            return None, f"the absence records {absent_dir} cannot be listed ({e.strerror})"
+        lines = {}
+        for f in files:
+            hit = [t for t in names if t == f or t.endswith("::" + f)] if RECORD_NAME.fullmatch(f) else []
+            if len(hit) != 1:
+                return None, f"the absence record {f!r} names {len(hit)} test(s) of the unit, not one"
+            try:
+                fd = os.open(f, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
+            except OSError as e:
+                return None, (f"the absence record {f!r} cannot be read ({e.strerror}); a record is a regular file the test "
+                              f"wrote in {absent_dir}, never a link to one")
+            try:
+                with open(fd, "rb") as fh:
+                    st = os.fstat(fd)
+                    if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+                        return None, (f"the absence record {f!r} is no file of this run: a record is a regular file with one "
+                                      f"link, and this one has mode {stat.filemode(st.st_mode)} and {st.st_nlink} link(s)")
+                    lines[hit[0]] = [fh.read().decode("utf-8", errors="replace")]
+            except OSError as e:
+                return None, f"the absence record {f!r} cannot be read ({e.strerror})"
+        return lines, None
+    finally:
+        os.close(dir_fd)
+
+
+def open_unlinked_dir(path):
+    """(a file descriptor for PATH, None), or (None, why it is no directory of this run): every component is
+    opened without following a link, so a link anywhere above or at the directory is refused by name."""
+    parts = [p for p in os.path.abspath(path).split(os.sep) if p]
+    try:
+        fd = os.open(os.sep, os.O_RDONLY | os.O_DIRECTORY)
     except OSError as e:
-        return None, f"the absence records {absent_dir} cannot be listed ({e.strerror})"
-    lines = {}
-    for f in files:
-        hit = [t for t in names if t == f or t.endswith("::" + f)] if RECORD_NAME.fullmatch(f) else []
-        if len(hit) != 1:
-            return None, f"the absence record {f!r} names {len(hit)} test(s) of the unit, not one"
-        path = os.path.join(absent_dir, f)
+        return None, f"the absence records {path} cannot be read (/ {e.strerror})"
+    for i, part in enumerate(parts):
         try:
-            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+            nxt = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
         except OSError as e:
-            return None, (f"the absence record {f!r} cannot be read ({e.strerror}); a record is a regular file the test "
-                          f"wrote in {absent_dir}, never a link to one")
-        try:
-            with open(fd, "rb") as fh:
-                st = os.fstat(fd)
-                if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
-                    return None, (f"the absence record {f!r} is no file of this run: a record is a regular file with one "
-                                  f"link, and this one has mode {stat.filemode(st.st_mode)} and {st.st_nlink} link(s)")
-                lines[hit[0]] = [fh.read().decode("utf-8", errors="replace")]
-        except OSError as e:
-            return None, f"the absence record {f!r} cannot be read ({e.strerror})"
-    return lines, None
+            os.close(fd)
+            here = os.sep + os.sep.join(parts[:i + 1])
+            return None, (f"the absence records {path} cannot be read ({here}: {e.strerror}); each directory of the path "
+                          f"is a directory of this run, never a link to one")
+        os.close(fd)
+        fd = nxt
+    return fd, None
 
 
 def libtest_event(line):
@@ -2466,10 +2496,16 @@ def cmd_summary(results_dir, build_dir, known_path=None):
         got[k] = r
     # The tests each (unit, user) passed without a skip marker: a test that skipped itself as one
     # user is covered when the same test passed as the other, on the same runtime (a gVisor row's
-    # self-skip only by a gVisor row's pass).
+    # self-skip only by a gVisor row's pass). Only a reading of the test covers a peer: a test that
+    # printed an absence line (printed_absent, which leaves its own unit UNKNOWN) or recorded one
+    # (absent_lines) did not check what its name says, so its apparent pass lends nothing, and a
+    # result whose own absence records could not be read lends nothing at all.
     passed_as = {}
     for r in results:
-        bad = set(r["failures"]) | set(r.get("self_skipped", []))
+        if r.get("absent_unread"):
+            continue
+        bad = (set(r["failures"]) | set(r.get("self_skipped", [])) | set(r.get("printed_absent", []))
+               | set(r.get("absent_lines", {})))
         passed_as.setdefault((runtime(r["row"]), r["unit"], r["who"]), set()).update(n for n, _ in r["tests"] if n not in bad)
     exp, notes = expected_units(build_dir)
     exp = [e for e in exp if e[0] in run_rows]
@@ -5356,6 +5392,21 @@ def selftest():
                                   tests=[("a", 1.0), ("ro", 1.0)])), open(os.path.join(res, f), "w"))
     check("a printed absence line is not covered by the other user's pass",
           "| pi-builtins, nextest default profile, gVisor (uid 1000) | **UNKNOWN** |" in summary()[1], True)
+    # Coverage comes only from a reading of the test: a peer whose output held an absence line and
+    # recorded nothing checked less than its name says, so its apparent pass covers no one (its own
+    # unit is UNKNOWN for the same reason). With a peer that really passed, the skip is covered.
+    for printed, want in ((["ro"], "**UNKNOWN**"), ([], "**PASS**")):
+        for f in os.listdir(res):
+            path = os.path.join(res, f)
+            if json.load(open(path))["row"].startswith(("gv-builtins", "builtins")):
+                os.remove(path)
+        peer = result("gv-builtins-root", "pi-builtins", "root", "PASS", 0, 1, passed=2, tests=[("a", 1.0), ("ro", 1.0)])
+        peer["printed_absent"] = list(printed)
+        json.dump(peer, open(os.path.join(res, "ab-root.json"), "w"))
+        json.dump(gnx("uid1000", ["ro"], ["a"]), open(os.path.join(res, "ab-uid1000.json"), "w"))
+        json.dump(nx("root", [], ["a", "ro"]), open(os.path.join(res, "b-root.json"), "w"))
+        check(f"a self-skip is covered only by a peer that read the test (peer printed {printed})",
+              f"| pi-builtins, nextest default profile, gVisor (uid 1000) | {want} |" in summary()[1], True)
     # `printed_absent` (both parsers write it) names each test whose output held an absence line. A line
     # SKIP_MARKER does not select (text before the marker) makes the test a plain pass to every other
     # rule, so its unit would read PASS on a test that says itself it checked less than its name. It
@@ -5441,8 +5492,10 @@ def selftest():
     check("a record whose name ties to two tests cannot be read",
           absent_records(adir, "gv-set-root", {"m::ro", "n::ro"})[1],
           "the absence record 'ro' names 2 test(s) of the unit, not one")
-    check("a directory of records that cannot be listed is named",
-          "cannot be listed" in absent_records(os.path.join(d, "no-absent-dir"), "gv-set-root", set())[1], True)
+    nodir = os.path.join(d, "no-absent-dir")
+    why = absent_records(nodir, "gv-set-root", set())[1]
+    check("a directory of records that cannot be read is named, with the component that failed",
+          (nodir in why, "No such file or directory" in why), (True, True))
     check("a gVisor row's run that names no directory of records cannot be read",
           absent_records(None, "gv-set-root", set()), (None, "the absence records were not named (no --absent DIR)"))
     check("a host row's run names none and has none", absent_records(None, "set-root", set()), ({}, None))
@@ -5467,6 +5520,36 @@ def selftest():
     os.remove(os.path.join(ldir, "ro"))
     os.mkdir(os.path.join(ldir, "ro"))
     check("a record that is a directory cannot be read", absent_records(ldir, "gv-set-root", {"m::ro"})[0], None)
+    # The directory is read as the records are: a link at it, or above it, brings in another unit's
+    # records whole, and is refused by the path it stands at.
+    os.rmdir(os.path.join(ldir, "ro"))
+    real = os.path.join(d, "absent-real")
+    os.makedirs(real, exist_ok=True)
+    open(os.path.join(real, "ro"), "w").write(ab_line)
+    check("a real directory of records is read", absent_records(real, "gv-set-root", {"m::ro"}),
+          ({"m::ro": [ab_line]}, None))
+    dlink = os.path.join(d, "absent-dir-link")
+    if not os.path.lexists(dlink):
+        os.symlink(real, dlink)
+    got = absent_records(dlink, "gv-set-root", {"m::ro"})
+    check("a directory of records that is a link cannot be read, and the link is named",
+          (got[0], dlink in (got[1] or ""), "never a link" in (got[1] or "")), (None, True, True))
+    above = os.path.join(d, "absent-above-link")
+    if not os.path.lexists(above):
+        os.symlink(os.path.dirname(real), above)
+    check("a link above the directory cannot be read either",
+          absent_records(os.path.join(above, "absent-real"), "gv-set-root", {"m::ro"})[0], None)
+    # A record that is a named pipe with no writer would hold an ordinary open until the job's
+    # deadline: the open does not wait, and fstat refuses the pipe before anything is read.
+    fdir = os.path.join(d, "absent-fifo")
+    os.makedirs(fdir, exist_ok=True)
+    if not os.path.lexists(os.path.join(fdir, "ro")):
+        os.mkfifo(os.path.join(fdir, "ro"))
+    t0 = os.times().elapsed
+    got = absent_records(fdir, "gv-set-root", {"m::ro"})
+    took = os.times().elapsed - t0
+    check("a record that is a named pipe cannot be read, and the reader does not wait for a writer",
+          (got[0], "is no file of this run" in (got[1] or ""), took < 2), (None, True, True))
     # A `skips: ` entry never reads an absence line, whatever its pattern matches: `{...}` reads any
     # text, so an entry for an ordinary skip of the same test would pass a printed absence with no
     # record. The entry still reads that ordinary skip (the control).
