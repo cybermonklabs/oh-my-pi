@@ -1048,6 +1048,13 @@ export class TurnRecovery {
 	 */
 	#retryLaterWaitedMs = 0;
 	/**
+	 * The route this saga's last walk handed back to the policy (`#routeAfterFailure` answered `same`): a usable
+	 * route was left, so the policy spends the turn's remaining attempts there. When that route fails again with
+	 * nothing but the budgets stopping the next send, its attempt budget ends the turn with the provider's text, not
+	 * a dead-end alternate's `model_cooldown`. Cleared when the saga's walk ends (`#clearSagaWalk()`).
+	 */
+	#handedBackRoute: string | undefined;
+	/**
 	 * Set while the session serves on a route other than its requested model (`onRouteInstalled`): the
 	 * chain key that names it, and whether a turn on it has settled (gates the one-shot
 	 * `retry_fallback_succeeded`).
@@ -2319,6 +2326,7 @@ export class TurnRecovery {
 		this.#refusedModels.clear();
 		this.#refusedIdentities.clear();
 		this.#walkExcludedProvider = undefined;
+		this.#handedBackRoute = undefined;
 		this.#refusalWalk = new RefusalWalk();
 		this.#accountPolicyRotationsRemaining.clear();
 		this.#continuingCommittedText = false;
@@ -4524,11 +4532,14 @@ export class TurnRecovery {
 	 *   no same-model retry follows: the walk found nothing, the cooldown is recorded, and the policy ends
 	 *   the turn. So does a walk whose only routes that could serve cool past `retry.maxDelayMs` while nothing
 	 *   but the cumulative wait budget (`retry.retryAfterTotalWaitMs`) stops the policy's next send: that
-	 *   budget ends the turn and names itself. With no other candidate at all, a usage limit (a billing cap
-	 *   included) records a walk-only cooldown (`RouteFailure.walkOnly`): the account is the credential store's
-	 *   to hold until its reset, a saved reset or a top-up, and the session's next request on that model is
-	 *   sami's same-model recovery from it, which the record does not hold; other sessions' walks pass the model
-	 *   over until the record ends;
+	 *   budget ends the turn and names itself; and such a walk on a route an earlier walk of the saga handed
+	 *   back to the policy (`#handedBackRoute`) while only the budgets stop the next send: the policy spent the
+	 *   turn's remaining attempts there, and its attempt budget ends the turn with the provider's text. So
+	 *   `model_cooldown` (`await`) ends a turn only where no usable route is left. With no other candidate at
+	 *   all, a usage limit (a billing cap included) records a walk-only cooldown (`RouteFailure.walkOnly`): the
+	 *   account is the credential store's to hold until its reset, a saved reset or a top-up, and the session's
+	 *   next request on that model is sami's same-model recovery from it, which the record does not hold; other
+	 *   sessions' walks pass the model over until the record ends;
 	 * - `cancelled`: an abort stopped the key reads.
 	 * The failed route is the serving model's `provider/id` with its `@upstream`; a classifier refusal
 	 * cools it too (`cause: "refusal"`, the fixed 5 minutes), and keeps the refused model out of the rest
@@ -4554,6 +4565,13 @@ export class TurnRecovery {
 			 * will not, `retry.retryAfterTotalWaitMs` is what ends the turn.
 			 */
 			sendsAgainBeforeWaitBudget: boolean;
+			/**
+			 * Whether only the policy's budgets stop its next send to the failed route: no branch prohibits one
+			 * ({@link TurnRecovery} `sendNotProhibited`: a refusal, an account-policy denial, a consult the
+			 * classifier would not retry, a wait past `retry.maxDelayMs`). Where a walk of this saga has handed the
+			 * route back already (`#handedBackRoute`), the attempt budget is then what ends the turn.
+			 */
+			sendsAgainBeforeBudgets: boolean;
 			failure: RouteFailure;
 			refusalWalk: boolean;
 			preserveFailedTurn: boolean;
@@ -4677,15 +4695,22 @@ export class TurnRecovery {
 		const coolingUntilMs = answer.kind === "wait" || answer.kind === "blocked" ? answer.cooling.untilMs : undefined;
 		const coolsPastTheCap =
 			coolingUntilMs !== undefined && this.#waitCapMs() > 0 && coolingUntilMs - Date.now() > this.#waitCapMs();
-		// The failed route outranks such a dead end only where the policy has an answer of its own: it sends again
+		// The failed route outranks such a dead end where the policy has an answer of its own: it sends again
 		// (`same`), or nothing but the cumulative wait budget stops it, and then the end must name that budget
 		// (`end`, docs/non-compaction-retry-policy.md step 9; gated on `retriesFailedRoute` instead, the ladder
-		// awaited the alternate and its cooldown stood in for the budget: OpenAI-family review, P2). Any other reason
-		// the policy will not send again (an attempt budget spent on a failure that asks for no later moment, a wait
-		// past the cap, a refusal) leaves the alternate's cooldown as what stops the turn, so `await` ends it with the
+		// awaited the alternate and its cooldown stood in for the budget: OpenAI-family review, P2). It outranks it
+		// too where only the budgets stop the next send on a route that a walk of this saga already handed back to
+		// the policy (`#handedBackRoute`): a usable route was left, the policy spent the turn's remaining attempts
+		// there, and the attempt budget ends the turn with the provider's text (issue-2750's named-list row, kept
+		// by E9's e925966339). Any other reason the policy will not send again (an attempt budget spent with no
+		// route handed back, as when the first failure spends it; a wait past the cap; a refusal) leaves the
+		// alternate's cooldown as what stops the turn: no usable route is left, so `await` ends it with the
 		// retryable `model_cooldown` stop the RPC contract defines for that state (rpc-types.ts), as
-		// model-route-rows.test.ts row (b) holds; not gated at all, such a turn ended on the provider's error.
-		const failedRouteOutranksAlternate = coolsPastTheCap && options.sendsAgainBeforeWaitBudget;
+		// model-route-rows.test.ts row (b) holds. Not gated at all, such a turn ended on the provider's error.
+		const failedRouteOutranksAlternate =
+			coolsPastTheCap &&
+			(options.sendsAgainBeforeWaitBudget ||
+				(options.sendsAgainBeforeBudgets && this.#handedBackRoute === formatModelStringWithRouting(serving)));
 		const outcome: RouteAfterFailure =
 			answer.kind === "model"
 				? "switch"
@@ -5466,6 +5491,7 @@ export class TurnRecovery {
 					sameModelRetry: deferToSameModel && !retryBudgetExhausted,
 					retriesFailedRoute: policySendsAgain,
 					sendsAgainBeforeWaitBudget,
+					sendsAgainBeforeBudgets: sendNotProhibited,
 					// A classifier refusal cools the refused route like any failure that walks, for the fixed time.
 					failure: classifierRefusal
 						? { cause: "refusal", errorMessage }
@@ -5483,6 +5509,9 @@ export class TurnRecovery {
 					return this.#endCancelledRetry(message, this.#retryCancelStopsTurn, attemptId, options);
 				}
 				switchedModel = routeAfterFailure === "switch" || routeAfterFailure === "await";
+				// A walk that answered `same` handed this route back to the policy, whose budgets now end the turn here.
+				this.#handedBackRoute =
+					routeAfterFailure === "same" ? formatModelStringWithRouting(currentModel) : undefined;
 			}
 			if (switchedModel) {
 				this.#usageLimitFailedCredentialIds.clear();
