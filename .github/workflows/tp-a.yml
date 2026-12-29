@@ -1,0 +1,77 @@
+name: two-ports tester A
+
+# Scratch branch infra-8609/two-ports-tester only (INFRA-8609): independent runs of the messages between agents
+# (81c816868c5a and 614edd5af743) with a real omp, real subagents and a scripted model, at the commits, their parent
+# and the published release. No row here gates anything.
+on:
+  push:
+    branches: [infra-8609/two-ports-tester]
+    paths:
+      - .github/workflows/tp-a.yml
+      - .github/two-ports-tester/a/**
+      - .github/two-ports-tester/tp.py
+      - .github/two-ports-tester/setup.sh
+
+permissions:
+  contents: read
+  actions: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  SC_TREE: ${{ github.workspace }}/tree
+  TP_RES: ${{ github.workspace }}/res
+  TP_RELEASE: v18.18.6-sami.20261226-233647
+  GH_TOKEN: ${{ github.token }}
+
+jobs:
+  probe:
+    name: A (${{ matrix.variant }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { variant: parent, commit: 71f4d29a7cb38e79748f6a3009d0610f57b7ac48 }
+          - { variant: first, commit: 81c816868c5a2d906da1596f05f337460482e460 }
+          - { variant: second, commit: 614edd5af743ce6eadd2f901b6f64ed5de95ca7c }
+          - { variant: published, commit: c0944ab14dedb91f1c461e8908b7dee79cd21a3f }
+    runs-on: ubuntu-24.04
+    timeout-minutes: 80
+    env:
+      TP_VARIANT: ${{ matrix.variant }}
+      TP_CASES: ${{ vars.TP_CASES }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: tool
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: tree
+          ref: ${{ matrix.commit }}
+          fetch-depth: 1
+          persist-credentials: false
+      # The addon of sami-checks run 52408205399 (8938a50b2cf5): crates/ and packages/natives are the same at every
+      # commit of this job.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: sc-natives
+          run-id: "52408205399"
+          github-token: ${{ github.token }}
+          path: ${{ github.workspace }}/tree/packages/natives/native
+      - name: bun, packages, omp
+        run: bash tool/.github/two-ports-tester/setup.sh
+      - name: Cases
+        run: |
+          sudo install -d -o "$(id -un)" /srv/tp
+          export PATH="$HOME/.bun/bin:$PATH"
+          mkdir -p "$TP_RES"
+          python3 -I tool/.github/two-ports-tester/a/probe_a.py
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ always() }}
+        with:
+          name: tp-a-${{ matrix.variant }}
+          path: ${{ github.workspace }}/res/
+          retention-days: 30
