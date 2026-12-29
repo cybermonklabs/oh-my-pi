@@ -5,7 +5,9 @@ import { awaitSessionArtifactsCopied, pendingArtifactCopyInto } from "../session
 import { isAdvisorTranscriptName } from "../advisor/transcript-names";
 import { readSessionHeaderIdSync } from "../session/session-header-id";
 import {
+	artifactsTreeStems,
 	defaultSessionStorage,
+	FileSessionStorage,
 	isSameJournalFile,
 	localSessionWriterChanges,
 	type SessionJournalLiveness,
@@ -233,6 +235,8 @@ export interface PersistedScanOptions {
 	rootParentId?: string;
 	/** Storage holding this session's child transcripts. */
 	storage?: SessionStorage;
+	/** The spellings of the root's artifacts directory to read; its {@link artifactsTreeStems} when omitted. */
+	readStems?: readonly string[];
 	directorySnapshot?: TranscriptDirectorySnapshot;
 	/** Receives the pre-scan index snapshot after ownership has been recorded. */
 	onTranscriptIndex?: (snapshot: TranscriptIndexSnapshot | undefined) => void;
@@ -351,6 +355,11 @@ interface PersistedRosterLatch {
 	seq: number;
 	/** The store the scan read ({@link transcriptStorageKey}): plain file stores share one key. */
 	storageKey: object;
+	/**
+	 * The spellings of the root's artifacts directory the scan read. A caller whose key spells it otherwise can have
+	 * children stored under that spelling, which this scan did not see.
+	 */
+	readStems: readonly string[];
 	/** Plain file stores: the directory stamps the scan took before it listed each directory. */
 	directories?: TranscriptDirectorySnapshot;
 	/** Indexed stores: whether the caller-tree rows the scan read still match the loaded index. */
@@ -548,16 +557,20 @@ export function indexedRosterRevision(
  * transcript bodies. The refresh reads only the caller tree's key range: the
  * per-directory index answers for that range alone, and the rows compared are
  * the ones under it. Returns the revision it verified, or undefined when the
- * roster must be scanned again. Throws when the refresh is still pending at
- * the lookup bound ({@link setRosterLookupWaitForTests}).
+ * roster must be scanned again, as when its scan did not read the directory
+ * the caller's `sessionFile` spells. Throws when the refresh is still pending
+ * at the lookup bound ({@link setRosterLookupWaitForTests}).
  */
 export async function indexedRosterCurrent(
 	registry: AgentRegistryApi,
 	root: string,
 	storage: SessionStorage,
+	sessionFile: string | null | undefined,
 ): Promise<number | undefined> {
 	const latch = indexedLatch(registry, root, storage);
-	if (!latch || !storage.refresh) return undefined;
+	if (!latch || !storage.refresh || !latch.readStems.includes(callerArtifactDir(root, sessionFile, storage))) {
+		return undefined;
+	}
 	const deadline = performance.now() + lookupWaitMs;
 	let refreshed: Promise<boolean>;
 	try {
@@ -666,6 +679,21 @@ export async function resolveRosterRoot(
 		});
 		return undefined;
 	}
+}
+
+/**
+ * The artifacts directory of the caller's `root`. On a key-indexed store it is spelled as the caller's own key spells
+ * it: a relative session's children are stored under that spelling or its normalized form, and the resolved root shows
+ * neither.
+ */
+export function callerArtifactDir(
+	root: string,
+	sessionFile: string | null | undefined,
+	storage: SessionStorage,
+): string {
+	const spelledByCaller =
+		sessionFile && !(storage instanceof FileSessionStorage) && path.resolve(sessionFile) === root;
+	return (spelledByCaller ? sessionFile : root).slice(0, -".jsonl".length);
 }
 
 function rosterScanError(error: unknown): string {
@@ -797,6 +825,7 @@ export async function ensurePersistedRoster(
 	const root = await resolveRosterRoot(registry, sessionFileHint, storage);
 	if (!root) return undefined;
 	const storageKey = transcriptStorageKey(storage);
+	const callerDir = callerArtifactDir(root, sessionFileHint, storage);
 
 	const taggedRegistry = registry as RegistryWithPersistedRosterLatches;
 	let latches = taggedRegistry[kPersistedRosterLatches];
@@ -811,11 +840,13 @@ export async function ensurePersistedRoster(
 		// A failed scan already dropped its own latch; degrade to in-memory
 		// peers and let the next call retry.
 		if (!existing.settled) return root;
+		const readsCaller = existing.readStems.includes(callerDir);
 		// A scan that started after the call came answers it, also when a
 		// later call's scan replaced its latch or other roots' calls evicted
 		// it; a latch still cached answers it below. Every scan refreshes the
 		// store it reads, so a verified call takes only a scan of its store.
-		const answeredByScan = existing.scanStart > calledAt && (reuse === "valid" || existing.storageKey === storageKey);
+		const answeredByScan =
+			readsCaller && existing.scanStart > calledAt && (reuse === "valid" || existing.storageKey === storageKey);
 		if (answeredByScan && latches.get(root) !== existing) return root;
 		// A re-scan replaced this latch while the call waited: judge that one.
 		if (latches.get(root) !== existing) continue;
@@ -834,7 +865,8 @@ export async function ensurePersistedRoster(
 		// and the journals say now, with nothing awaited between reading them
 		// and returning.
 		const state =
-			reuse === "verified" && (existing.storageKey !== storageKey || !existing.directories?.isCurrent())
+			!readsCaller ||
+			(reuse === "verified" && (existing.storageKey !== storageKey || !existing.directories?.isCurrent()))
 				? "stale"
 				: latchState(registry, existing);
 		if (state === "current") return root;
@@ -849,7 +881,7 @@ export async function ensurePersistedRoster(
 		// would only start after it: start it now, wait for it, and judge the
 		// latch it leaves, which already answers for what changed before that
 		// re-scan read it.
-		if (existing.refresh) {
+		if (readsCaller && existing.refresh) {
 			existing.releaseRefresh?.();
 			// A re-scan that succeeded and started after the call came answers
 			// it, also when other roots' calls evicted this latch meanwhile, so
@@ -875,7 +907,7 @@ export async function ensurePersistedRoster(
 			latches.delete(latchedRoot);
 		}
 	}
-	const { latch, scan } = scanRoot(registry, root, storage, seq);
+	const { latch, scan } = scanRoot(registry, root, artifactsTreeStems(callerDir), storage, seq);
 	latch.pending = scan.then(
 		() => {
 			const current = latches.get(root);
@@ -1096,6 +1128,7 @@ async function settlesBefore(promise: Promise<unknown>, deadline: number): Promi
 function scanRoot(
 	registry: AgentRegistryApi,
 	root: string,
+	readStems: readonly string[],
 	storage: SessionStorage,
 	seq: number,
 ): { latch: PersistedRosterLatch; scan: Promise<void> } {
@@ -1105,6 +1138,7 @@ function scanRoot(
 		settled: false,
 		seq,
 		storageKey: transcriptStorageKey(storage),
+		readStems,
 		owned: new Map(),
 		suppressed: new Map(),
 		live: new Map(),
@@ -1120,6 +1154,7 @@ function scanRoot(
 		suppressed: latch.suppressed,
 		live: latch.live,
 		storage,
+		readStems,
 		// The rows read before the scan, compared later for the paths it did not register.
 		onTranscriptIndex: storage.trackTranscriptIndex
 			? snapshot => {
@@ -1226,7 +1261,7 @@ function refreshInBackground(
 	const refresh = hold.ready.then(() => {
 		old.releaseRefresh = undefined;
 		// The latch it fills takes the place of `old`, and its age with it.
-		const { latch, scan } = scanRoot(registry, root, storage, old.seq);
+		const { latch, scan } = scanRoot(registry, root, old.readStems, storage, old.seq);
 		latch.pending = scan.then(
 			() => {
 				latch.settled = true;

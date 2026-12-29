@@ -28,7 +28,6 @@ import { fuzzyFilter } from "../utils/fuzzy";
 import { formatDuration, isEnoent, prompt } from "@oh-my-pi/pi-utils";
 import { AgentRegistry, type AgentRegistryApi, MAIN_AGENT_ID } from "../registry/agent-registry";
 import {
-	ensurePersistedRoster,
 	indexedRosterCurrent,
 	lookOnceMore,
 	type RosterLookupScope,
@@ -781,7 +780,8 @@ export class AgentProtocolHandler implements ProtocolHandler {
 				if (
 					settledRosterRevision(globalRegistry, rootSessionFile, storage) !== undefined ||
 					(storage.trackTranscriptIndex &&
-						(await indexedRosterCurrent(globalRegistry, rootSessionFile, storage)) !== undefined)
+						(await indexedRosterCurrent(globalRegistry, rootSessionFile, storage, scope.sessionFile)) !==
+							undefined)
 				) {
 					return true;
 				}

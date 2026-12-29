@@ -133,7 +133,7 @@ it("refreshes only the caller tree's key range for a repeated foreign read on a 
 			refresh.mockRestore();
 		}
 		// The check read no row outside the caller's tree.
-		expect(storage.existsSync(outside)).toBe(false);
+		expect(storage.isLoaded(outside)).toBe(false);
 	} finally {
 		await client.end();
 		await otherClient.end();

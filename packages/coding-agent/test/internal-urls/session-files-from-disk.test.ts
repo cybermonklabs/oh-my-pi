@@ -1,9 +1,12 @@
+import { SQL } from "bun";
 import { afterEach, describe, expect, it } from "bun:test";
 import * as path from "node:path";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { registerArtifactsDir, sessionFilesFromDisk } from "@oh-my-pi/pi-coding-agent/internal-urls/registry-helpers";
 import { CURRENT_SESSION_VERSION } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
+import { sessionJsonl } from "../helpers/ucodingagen8";
 
 const cleanups: Array<() => void> = [];
 
@@ -58,5 +61,37 @@ describe("sessionFilesFromDisk", () => {
 		expect(candidates.get("Twin")?.toSorted()).toEqual(twins.toSorted());
 		expect(candidates.has("UnrelatedOnly")).toBe(false);
 		for (const file of [source, unrelated, ...twins]) expect(await Bun.file(file).text()).toBe(sourceText);
+	});
+
+	// If this regresses, `history://` fails on a custom store that implements `load` without `refresh`.
+	it("lists the subagents of a key-indexed store that can load but not refresh, and loads nothing else", async () => {
+		using tempDir = TempDir.createSync("@session-files-load-only-");
+		const database = `sqlite://${tempDir.join("sessions.db")}`;
+		const writerClient = new SQL(database);
+		const readerClient = new SQL(database);
+		try {
+			const worker = tempDir.join("main", "Worker.jsonl");
+			const nested = tempDir.join("main", "Worker", "Nested.jsonl");
+			const unrelated = tempDir.join("other", "Unrelated.jsonl");
+			const writer = await SqlSessionStorage.create({ client: writerClient });
+			for (const file of [worker, nested, unrelated]) await writer.writeText(file, sessionJsonl("stored"));
+			await writer.drain();
+			const reader = await SqlSessionStorage.create({ client: readerClient });
+			const loadOnly = new Proxy(reader, {
+				get(target, property) {
+					if (property === "refresh") return undefined;
+					const value: unknown = Reflect.get(target, property, target);
+					return typeof value === "function" ? value.bind(target) : value;
+				},
+			});
+
+			const found = await sessionFilesFromDisk(tempDir.join("main"), { onlyPreferred: true, storage: loadOnly });
+
+			expect(Object.fromEntries(found)).toEqual({ Worker: worker, Nested: nested });
+			expect(reader.isLoaded(unrelated)).toBe(false);
+		} finally {
+			await writerClient.end();
+			await readerClient.end();
+		}
 	});
 });

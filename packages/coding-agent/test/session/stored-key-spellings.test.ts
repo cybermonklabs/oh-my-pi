@@ -3,13 +3,20 @@
  * and the absolute key they resolve to, as an SDK caller makes them (`forkFrom`'s `sessionFile`). A new draft and a new
  * subagent transcript stay under the session's own key; a draft, a marker and the children older versions stored at
  * the shared `path.join` and resolved spellings keep the answer those versions gave for read, consume, move, fork and
- * delete; a rollback returns to the snapshot's own key; and a move's writes follow its confirmed rename. SQLite always;
- * PostgreSQL, MariaDB and Redis where `OMP_TEST_SQL_POSTGRES_URL`, `OMP_TEST_SQL_MYSQL_URL` and `OMP_TEST_REDIS_URL`
- * name throwaway ones.
+ * delete, and to a roster scan and `history://`; a rollback returns to the snapshot's own key; and a move's writes
+ * follow its confirmed rename. SQLite always; PostgreSQL, MariaDB and Redis where `OMP_TEST_SQL_POSTGRES_URL`,
+ * `OMP_TEST_SQL_MYSQL_URL` and `OMP_TEST_REDIS_URL` name throwaway ones.
  */
 import { expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import { InternalUrlRouter } from "@oh-my-pi/pi-coding-agent/internal-urls";
+import {
+	resetRegisteredArtifactDirsForTests,
+	sessionFilesFromDisk,
+} from "@oh-my-pi/pi-coding-agent/internal-urls/registry-helpers";
+import { AgentRegistry, type AgentRegistryApi } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
+import { ensurePersistedRoster, registerPersistedSubagents } from "@oh-my-pi/pi-coding-agent/registry/persisted-agents";
 import { RedisSessionStorage } from "@oh-my-pi/pi-coding-agent/session/redis-session-storage";
 import { SessionManager, SessionMoveRefusedError } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import {
@@ -180,6 +187,30 @@ async function readsDuring(storage: SessionStorage, run: () => Promise<unknown>)
 /** A child transcript under each of `children`, written as an earlier writer or another session left it. */
 async function seedChildren(w: World, children: readonly string[]): Promise<void> {
 	for (const child of children) await w.storage.writeText(child, transcript(crypto.randomUUID(), child, w.here));
+}
+
+/** The process-global agent registry and what `history://` keeps beside it, empty now and again when `scope` ends. */
+function useEmptyRegistry(scope: AsyncDisposableStack): AgentRegistryApi {
+	const reset = () => {
+		AgentRegistry.resetGlobalForTests();
+		InternalUrlRouter.resetForTests();
+		resetRegisteredArtifactDirsForTests();
+	};
+	reset();
+	scope.defer(reset);
+	return AgentRegistry.global();
+}
+
+/** Registers the agent `W` of another session, parked, with its transcript at `sessionFile` in `storage`. */
+function registerOtherW(registry: AgentRegistryApi, sessionFile: string, storage: SessionStorage): void {
+	registry.register({ id: "W", displayName: "W", kind: "sub", session: null, sessionFile, status: "parked", storage });
+}
+
+/** The key whose transcript `history://W` shows the session at `sessionFile`, or the text of its refusal. */
+function shownAsW(sessionFile: string, storage: SessionStorage): Promise<string | undefined> {
+	return InternalUrlRouter.instance()
+		.resolve("history://W", { sessionFile, storage })
+		.then(resource => resource.sourcePath, String);
 }
 
 for (const store of STORES) {
@@ -680,6 +711,189 @@ for (const store of STORES) {
 			const peer = await w.peer();
 			await peer.load?.({ dirs: [dir] });
 			expect(peer.listFilesSync(dir, "*.jsonl")).toEqual([child]);
+		},
+		60_000,
+	);
+
+	for (const { stored, child, namesake } of [
+		{ stored: "an earlier version forked", child: `n${path.sep}W.jsonl`, namesake: true },
+		{ stored: "stored under its own spelling", child: `.${path.sep}n${path.sep}W.jsonl`, namesake: true },
+		{ stored: "an earlier version forked", child: `n${path.sep}W.jsonl`, namesake: false },
+	]) {
+		it.skipIf(!store.url)(
+			`history:// on ${store.name} gives a ./n.jsonl session the child ${stored}, ${namesake ? "not another session's agent of its name" : "with no agent of its name registered"}`,
+			async () => {
+				await using scope = new AsyncDisposableStack();
+				const w = await world(scope, store);
+				const registry = useEmptyRegistry(scope);
+				const parent = `.${path.sep}n.jsonl`;
+				const other = path.join(w.here, "other", "main", "W.jsonl");
+				await seedChildren(w, [parent, child, other]);
+				await w.storage.drain();
+				const reader = await w.peer();
+				if (namesake) registerOtherW(registry, other, reader);
+
+				expect(await shownAsW(parent, reader)).toBe(child);
+			},
+			60_000,
+		);
+	}
+
+	it.skipIf(!store.url)(
+		`a roster scan of ./n.jsonl on ${store.name} restores the child an earlier version forked`,
+		async () => {
+			await using scope = new AsyncDisposableStack();
+			const w = await world(scope, store);
+			const parent = `.${path.sep}n.jsonl`;
+			const child = `n${path.sep}Old.jsonl`;
+			await seedChildren(w, [parent, child]);
+			await w.storage.drain();
+			const registry = new AgentRegistry();
+
+			await registerPersistedSubagents(registry, parent, { storage: await w.peer() });
+
+			expect(registry.get("Old")?.sessionFile).toBe(child);
+		},
+		60_000,
+	);
+
+	it.skipIf(!store.url)(
+		`the roster of an absolute session on ${store.name} reaches a grandchild through a relative child`,
+		async () => {
+			await using scope = new AsyncDisposableStack();
+			const w = await world(scope, store);
+			const parent = path.resolve("n.jsonl");
+			const child = `n${path.sep}Old.jsonl`;
+			const grandchild = path.resolve("n", "Old", "Deep.jsonl");
+			await seedChildren(w, [parent, child, grandchild]);
+			await w.storage.drain();
+			const registry = new AgentRegistry();
+			const reader = await w.peer();
+
+			await ensurePersistedRoster(registry, parent, reader);
+
+			expect(registry.get("Deep")?.sessionFile).toBe(grandchild);
+		},
+		60_000,
+	);
+
+	it.skipIf(!store.url)(
+		`an absolute session on ${store.name} lists its relative child under the stored key`,
+		async () => {
+			await using scope = new AsyncDisposableStack();
+			const w = await world(scope, store);
+			useEmptyRegistry(scope);
+			const parent = path.resolve("n.jsonl");
+			const child = `n${path.sep}Old.jsonl`;
+			await seedChildren(w, [parent, child]);
+			await w.storage.drain();
+			const reader = await w.peer();
+
+			const files = await sessionFilesFromDisk(parent.slice(0, -".jsonl".length), {
+				onlyPreferred: true,
+				storage: reader,
+			});
+
+			expect(Object.fromEntries(files)).toEqual({ Old: child });
+			expect(
+				(await InternalUrlRouter.instance().resolve("history://Old", { sessionFile: parent, storage: reader }))
+					.sourcePath,
+			).toBe(child);
+		},
+		60_000,
+	);
+
+	it.skipIf(!store.url)(
+		`callers that alternate n.jsonl and ./n.jsonl on ${store.name} share the roster scan that read both spellings`,
+		async () => {
+			await using scope = new AsyncDisposableStack();
+			const w = await world(scope, store);
+			const dot = `.${path.sep}n.jsonl`;
+			const child = path.resolve("n", "Old.jsonl");
+			await seedChildren(w, [dot, child]);
+			await w.storage.drain();
+			const registry = new AgentRegistry();
+			const reader = await w.peer();
+			await ensurePersistedRoster(registry, dot, reader);
+			expect(registry.get("Old")?.sessionFile).toBe(child);
+			const refresh = spyOn(reader, "refresh");
+			scope.defer(() => refresh.mockRestore());
+
+			for (const caller of ["n.jsonl", dot, "n.jsonl"]) await ensurePersistedRoster(registry, caller, reader);
+
+			expect(refresh.mock.calls).toEqual([]);
+		},
+		60_000,
+	);
+
+	for (const { stored, child, absoluteFirst } of [
+		{ stored: "a forked child", child: `n${path.sep}Old.jsonl`, absoluteFirst: false },
+		{ stored: "a forked child", child: `n${path.sep}Old.jsonl`, absoluteFirst: true },
+		{ stored: "a child of its own spelling", child: `.${path.sep}n${path.sep}Old.jsonl`, absoluteFirst: true },
+	]) {
+		it.skipIf(!store.url)(
+			`a grandchild at its absolute key below ${stored} is in the roster of ./n.jsonl on ${store.name}${absoluteFirst ? " after a scan for the absolute key" : ""}`,
+			async () => {
+				await using scope = new AsyncDisposableStack();
+				const w = await world(scope, store);
+				const parent = `.${path.sep}n.jsonl`;
+				const grandchild = path.resolve("n", "Old", "Deep.jsonl");
+				await seedChildren(w, [parent, child, grandchild]);
+				await w.storage.drain();
+				const registry = new AgentRegistry();
+				const reader = await w.peer();
+				if (absoluteFirst) await ensurePersistedRoster(registry, path.resolve(parent), reader);
+
+				await ensurePersistedRoster(registry, parent, reader);
+
+				expect(registry.get("Deep")?.sessionFile).toBe(grandchild);
+			},
+			60_000,
+		);
+	}
+
+	for (const { stored, child } of [
+		{ stored: "a forked child", child: `n${path.sep}Old.jsonl` },
+		{ stored: "a child of its own spelling", child: `.${path.sep}n${path.sep}Old.jsonl` },
+	]) {
+		it.skipIf(!store.url)(
+			`a grandchild at its absolute key below ${stored} replaces another session's agent of its name for ./n.jsonl on ${store.name}`,
+			async () => {
+				await using scope = new AsyncDisposableStack();
+				const w = await world(scope, store);
+				const registry = useEmptyRegistry(scope);
+				const parent = `.${path.sep}n.jsonl`;
+				const grandchild = path.resolve("n", "Old", "W.jsonl");
+				const other = path.join(w.here, "other", "main", "W.jsonl");
+				await seedChildren(w, [parent, child, grandchild, other]);
+				await w.storage.drain();
+				const reader = await w.peer();
+				registerOtherW(registry, other, reader);
+				await ensurePersistedRoster(registry, path.resolve(parent), reader);
+
+				await InternalUrlRouter.instance().resolve("agent://W", { sessionFile: parent, storage: reader });
+
+				expect(registry.get("W")?.sessionFile).toBe(grandchild);
+			},
+			60_000,
+		);
+	}
+
+	it.skipIf(!store.url)(
+		`a listing of a registered ./n.jsonl session's artifacts on ${store.name} finds the child an earlier version forked`,
+		async () => {
+			await using scope = new AsyncDisposableStack();
+			const w = await world(scope, store);
+			const registry = useEmptyRegistry(scope);
+			const parent = `.${path.sep}n.jsonl`;
+			const child = `n${path.sep}Old.jsonl`;
+			await seedChildren(w, [parent, child]);
+			await w.storage.drain();
+			registry.register({ id: "Main", displayName: "main", kind: "main", session: null, sessionFile: parent });
+
+			const files = await sessionFilesFromDisk(undefined, { storage: await w.peer() });
+
+			expect(Object.fromEntries(files)).toEqual({ Old: child });
 		},
 		60_000,
 	);

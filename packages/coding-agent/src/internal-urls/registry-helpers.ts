@@ -6,6 +6,8 @@
 import * as path from "node:path";
 import { AgentRegistry } from "../registry/agent-registry";
 import {
+	artifactsTreeScope,
+	artifactsTreeStems,
 	defaultSessionStorage,
 	type SessionStorage,
 	type TranscriptDirectorySnapshot,
@@ -67,6 +69,20 @@ export function artifactsDirsFromRegistry(options?: { preferredDir?: string }): 
 }
 
 /**
+ * The {@link artifactsTreeStems} of `dirs`, without each one that another of them holds: a subagent's artifacts
+ * directory lies inside its parent's, and a SQL store runs one statement for each range it is given.
+ */
+function outermostStems(dirs: readonly string[]): string[] {
+	const stems = new Set(dirs.flatMap(dir => artifactsTreeStems(dir)));
+	return [...stems].filter(stem => {
+		for (let end = stem.lastIndexOf(path.sep); end > 0; end = stem.lastIndexOf(path.sep, end - 1)) {
+			if (stems.has(stem.slice(0, end))) return false;
+		}
+		return true;
+	});
+}
+
+/**
  * Recursively scan artifacts dirs for agent session transcripts, keyed by
  * agent id (the `.jsonl` basename). Used by `history://` so transcripts of
  * agents no longer in the registry (unregistered one-shot helpers, released
@@ -102,8 +118,13 @@ export async function sessionFilesFromDisk(
 ): Promise<Map<string, string> | Map<string, string[]>> {
 	const storage = options?.storage ?? defaultSessionStorage();
 	const dirs = options?.onlyPreferred ? [] : artifactsDirsFromRegistry();
-	await storage.refresh?.();
 	if (preferredDir) dirs.unshift(preferredDir);
+	if (storage.refresh || storage.load) {
+		const scope = artifactsTreeScope(...outermostStems(dirs));
+		await storage.refresh?.(scope);
+		// A custom store can implement `load` without `refresh`, and its listings refuse a directory it has not loaded.
+		await storage.load?.(scope);
+	}
 	const snapshot = options?.directorySnapshot;
 
 	const found = options?.preserveDuplicates ? new Map<string, string[]>() : new Map<string, string>();
@@ -129,8 +150,6 @@ export async function sessionFilesFromDisk(
 		for (const file of storage.listFilesSync(dir, "*.jsonl")) recordFile(file);
 		for (const name of storage.listDirsSync(dir, snapshot)) scan(path.join(dir, name), depth + 1);
 	};
-	// A key-indexed store lists only directories it loaded; each artifacts dir is loaded once, with its subtree.
-	await storage.load?.({ dirs });
 	for (const dir of dirs) {
 		// Most registered agents are leaves whose artifacts dir never got a
 		// child: a store that knows a listing of one names nothing is spared

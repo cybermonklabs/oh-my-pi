@@ -26,6 +26,7 @@ import { LRUCache } from "@oh-my-pi/pi-utils/lru";
 import { readerIncludesThinking, textWithoutThinking } from "@oh-my-pi/snapcompact";
 import { type AgentRef, AgentRegistry, type AgentRegistryApi } from "../registry/agent-registry";
 import {
+	callerArtifactDir,
 	ensurePersistedRoster,
 	indexedRosterCurrent,
 	indexedRosterRevision,
@@ -126,10 +127,11 @@ const callerDiskByRegistry = new WeakMap<AgentRegistryApi, LRUCache<string, Call
 async function callerDiskFiles(
 	registry: AgentRegistryApi,
 	root: string,
+	sessionFile: string | undefined,
 	storage: SessionStorage,
 	verifiedRevision: number | undefined,
 ): Promise<Map<string, string>> {
-	const artifactDir = root.slice(0, -".jsonl".length);
+	const artifactDir = callerArtifactDir(root, sessionFile, storage);
 	let cache = callerDiskByRegistry.get(registry);
 	const storageKey = transcriptStorageKey(storage);
 	const entry = cache?.get(artifactDir);
@@ -567,7 +569,7 @@ export class HistoryProtocolHandler implements ProtocolHandler {
 		const registry = AgentRegistry.global();
 		const sessionFile = context?.sessionFile;
 		const rootSessionFile = sessionFile ? await resolveRosterRoot(registry, sessionFile, storage) : undefined;
-		const preferredArtifactDir = rootSessionFile?.slice(0, -".jsonl".length);
+		const preferredArtifactDir = rootSessionFile && callerArtifactDir(rootSessionFile, sessionFile, storage);
 		/** The exact ref when it answers for the caller's tree; read again after every wait. */
 		const callerRef = (): AgentRef | undefined => {
 			const ref = registry.get(agentId);
@@ -588,7 +590,7 @@ export class HistoryProtocolHandler implements ProtocolHandler {
 		let skipDiscovery = false;
 		if (foreign && rootSessionFile) {
 			if (storage.trackTranscriptIndex) {
-				verifiedRevision = await indexedRosterCurrent(registry, rootSessionFile, storage);
+				verifiedRevision = await indexedRosterCurrent(registry, rootSessionFile, storage, sessionFile);
 				skipDiscovery = verifiedRevision !== undefined;
 			} else {
 				skipDiscovery = settledRosterRevision(registry, rootSessionFile) !== undefined;
@@ -625,7 +627,9 @@ export class HistoryProtocolHandler implements ProtocolHandler {
 					// The roster may not have registered an exact caller transcript yet.
 					const file =
 						rootSessionFile &&
-						(await callerDiskFiles(registry, rootSessionFile, storage, verifiedRevision)).get(agentId);
+						(await callerDiskFiles(registry, rootSessionFile, sessionFile, storage, verifiedRevision)).get(
+							agentId,
+						);
 					current = callerRef();
 					if (current) return { ref: current, preferredArtifactDir, storage };
 					if (file) return { disk: { id: agentId, file }, preferredArtifactDir, storage };
@@ -639,7 +643,7 @@ export class HistoryProtocolHandler implements ProtocolHandler {
 		// Discovery can leave a caller transcript unregistered, for example if it
 		// has only a header. Check the caller's tree before serving a foreign ref.
 		if (rootSessionFile && !isCurrentSessionRosterRef(fallback, rootSessionFile)) {
-			const files = await callerDiskFiles(registry, rootSessionFile, storage, verifiedRevision);
+			const files = await callerDiskFiles(registry, rootSessionFile, sessionFile, storage, verifiedRevision);
 			current = callerRef();
 			if (current) return { ref: current, preferredArtifactDir, storage };
 			const disk = matchDiskTranscript(files, agentId, fallback.id === agentId);
@@ -782,7 +786,7 @@ export class HistoryProtocolHandler implements ProtocolHandler {
 			? await ensurePersistedRoster(registry, context.sessionFile, storage)
 			: undefined;
 		const refs = registry.list().filter(ref => ref.kind !== "advisor");
-		const preferredArtifactDir = rootSessionFile?.slice(0, -".jsonl".length);
+		const preferredArtifactDir = rootSessionFile && callerArtifactDir(rootSessionFile, context?.sessionFile, storage);
 		const entries: IndexEntry[] = refs.map(ref => ({
 			id: ref.id,
 			status: ref.status,

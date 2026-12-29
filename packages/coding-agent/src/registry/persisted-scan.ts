@@ -11,6 +11,8 @@ import { modelRoleOf } from "../session/session-entries";
 import { readSessionHeaderId, visitEntriesFromFileStream } from "../session/session-loader";
 import { awaitSessionArtifactsCopied } from "../session/artifact-copies";
 import {
+	artifactsTreeScope,
+	artifactsTreeStems,
 	defaultSessionStorage,
 	FileSessionStorage,
 	isSameJournalFile,
@@ -626,18 +628,21 @@ export async function scanPersistedSubagents(
 	const hydrateHistory = options.hydrateHistory ?? true;
 	if (!shouldContinue()) return;
 	const storage = options.storage ?? defaultSessionStorage();
-	await storage.refresh?.();
+	const root = sessionFile.slice(0, -6);
+	const scope = artifactsTreeScope(...(options.readStems ?? artifactsTreeStems(root)));
+	await storage.refresh?.({ ...scope, paths: [sessionFile] });
 	// A session this process moved onto `sessionFile` (a reopened journal another manager here still holds goes on in
 	// a sibling) copies its subagent transcripts into the sibling's artifacts in the background: list them once there.
 	// A copy still running past the wait throws, so the caller's roster stays retryable instead of caching a part.
 	if (!(await awaitSessionArtifactsCopied(sessionFile, shouldContinue))) return;
+	// A custom store can implement `load` without `refresh`, and its listings refuse a directory it has not loaded.
+	await storage.load?.(scope);
 	// The main transcript can be large: read it once, and only for a transcript the registry does not hold yet.
 	let vibeOwnedIds: Promise<ReadonlySet<string>> | undefined;
 	const vibeOwned = () =>
 		(vibeOwnedIds ??= options.vibeChildIds
 			? Promise.resolve(options.vibeChildIds())
 			: readPersistedVibeChildIds(sessionFile, shouldContinue, storage));
-	const root = sessionFile.slice(0, -6);
 	const indexSnapshot = options.onTranscriptIndex && storage.trackTranscriptIndex?.(root);
 	// The main session a restored agent's record names (`history.rootSessionId`): the one whose tree this restores.
 	// A subagent's own transcript names that subagent's session in its header, which is no main session's.
@@ -881,9 +886,6 @@ async function registerPersistedSubagentsFromDir(
 	// artifacts are sidecars. Name order makes the restored roster deterministic.
 	// Listing faults must fail the scan rather than settle an incomplete roster;
 	// a failed foreground scan drops its latch so a later call retries.
-	// A key-indexed store lists only a directory it loaded: one the launch's directory load did not cover (a session
-	// of another project's directory) is loaded here, once.
-	await storage.load?.({ dirs: [dir] });
 	directorySnapshot?.observe(dir);
 	const names = storage
 		.listFilesSync(dir, "*.jsonl")

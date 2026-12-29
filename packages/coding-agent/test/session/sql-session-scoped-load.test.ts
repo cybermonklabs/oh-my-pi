@@ -6,11 +6,19 @@
  * range; on Redis by one `SCAN` of the directory's file keys) and each path by
  * its key, and a synchronous call on a path or directory not loaded throws
  * `SessionIndexScopeError` naming it instead of answering that it is absent.
+ * The roster scan and the listing of artifacts directories read their own scope.
  * SQLite always; PostgreSQL, MySQL and Redis when `OMP_TEST_SQL_POSTGRES_URL`,
  * `OMP_TEST_SQL_MYSQL_URL` and `OMP_TEST_REDIS_URL` name throwaway ones (the
  * PostgreSQL database collated `en_US.UTF-8`, where `'a/b' < 'a0'` is false).
  */
-import { afterEach, describe, expect, it, spyOn } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
+import {
+	registerArtifactsDir,
+	resetRegisteredArtifactDirsForTests,
+	sessionFilesFromDisk,
+} from "@oh-my-pi/pi-coding-agent/internal-urls/registry-helpers";
+import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
+import { registerPersistedSubagents } from "@oh-my-pi/pi-coding-agent/registry/persisted-agents";
 import { RedisSessionStorage } from "@oh-my-pi/pi-coding-agent/session/redis-session-storage";
 import { listSessions, recoverOrphanedBackups } from "@oh-my-pi/pi-coding-agent/session/session-listing";
 import { SessionIndexScopeError } from "@oh-my-pi/pi-coding-agent/session/session-storage-errors";
@@ -20,7 +28,7 @@ import type {
 	SqlSessionStorageClient,
 	SqlSessionStorageTransaction,
 } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
-import { logger } from "@oh-my-pi/pi-utils";
+import { logger, type TempDir } from "@oh-my-pi/pi-utils";
 import { RedisClient, SQL } from "bun";
 import { LEASE_BACKENDS, type LeaseDb, openLeaseDb, reserveWrapped, transcript } from "./sql-session-lease-fixture";
 
@@ -430,4 +438,131 @@ describe("the synchronous view of a scoped store, on PostgreSQL", () => {
 			expect(await backend.db.paths()).toContain(primaryBackup);
 		},
 	);
+});
+
+/** Paths under `dir`: a session with its subagents, another artifacts directory, and a session outside both. */
+function subagentTrees(dir: TempDir) {
+	return {
+		root: dir.join("a", "main.jsonl"),
+		artifactsDir: dir.join("a", "main"),
+		worker: dir.join("a", "main", "Worker.jsonl"),
+		nested: dir.join("a", "main", "Worker", "Nested.jsonl"),
+		otherArtifactsDir: dir.join("c", "main"),
+		helper: dir.join("c", "main", "Helper.jsonl"),
+		unrelated: dir.join("b", "other.jsonl"),
+	};
+}
+
+describe("subagent transcripts read through a scoped store", () => {
+	const reset = () => {
+		AgentRegistry.resetGlobalForTests();
+		resetRegisteredArtifactDirsForTests();
+	};
+	beforeEach(reset);
+	afterEach(reset);
+
+	for (const { adapter, url } of LEASE_BACKENDS) {
+		it.skipIf(!url)(
+			`a roster scan reads only the rows of its session and that session's subagents, on ${adapter}`,
+			async () => {
+				const backend = await sqlBackend(adapter, url!);
+				await using _db = backend.db;
+				const { root, worker, nested, unrelated } = subagentTrees(backend.db.dir);
+				await seed(await backend.open(), [root, worker, nested, unrelated]);
+				const reader = await backend.open();
+				backend.loads.length = 0;
+				const registry = new AgentRegistry();
+
+				await registerPersistedSubagents(registry, root, { storage: reader });
+
+				expect(registry.get("Worker")).toMatchObject({ status: "parked", sessionFile: worker });
+				expect(registry.get("Nested")).toMatchObject({ parentId: "Worker", sessionFile: nested });
+				const read = new Set(backend.loads.flatMap(load => load.paths));
+				expect([...read].sort()).toEqual([root, worker, nested]);
+				expectRefused(() => reader.statSync(unrelated), unrelated);
+			},
+		);
+
+		it.skipIf(!url)(
+			`a roster scan of a store that can load but not refresh restores its subagents and loads no other session, on ${adapter}`,
+			async () => {
+				const backend = await sqlBackend(adapter, url!);
+				await using _db = backend.db;
+				const { root, worker, nested, unrelated } = subagentTrees(backend.db.dir);
+				await seed(await backend.open(), [root, worker, nested, unrelated]);
+				const reader = await backend.open();
+				const loadOnly = new Proxy(reader, {
+					get(target, property) {
+						if (property === "refresh") return undefined;
+						const value: unknown = Reflect.get(target, property, target);
+						return typeof value === "function" ? value.bind(target) : value;
+					},
+				});
+				const registry = new AgentRegistry();
+
+				await registerPersistedSubagents(registry, root, { storage: loadOnly });
+
+				expect(registry.get("Nested")).toMatchObject({ parentId: "Worker", sessionFile: nested });
+				expectRefused(() => reader.statSync(unrelated), unrelated);
+			},
+		);
+
+		it.skipIf(!url)(
+			`a listing of artifacts directories reads each outermost one once and no other row, on ${adapter}`,
+			async () => {
+				const backend = await sqlBackend(adapter, url!);
+				await using _db = backend.db;
+				const { artifactsDir, worker, nested, otherArtifactsDir, helper, unrelated } = subagentTrees(
+					backend.db.dir,
+				);
+				await seed(await backend.open(), [worker, nested, helper, unrelated]);
+				registerArtifactsDir(worker.slice(0, -".jsonl".length));
+				registerArtifactsDir(otherArtifactsDir);
+				const reader = await backend.open();
+				backend.loads.length = 0;
+
+				const files = await sessionFilesFromDisk(artifactsDir, { storage: reader });
+
+				expect(Object.fromEntries(files)).toEqual({ Worker: worker, Nested: nested, Helper: helper });
+				// The empty reads are the ranges of the same two directories as their paths from the cwd spell them.
+				expect(backend.loads.map(load => load.paths)).toEqual([[worker, nested], [helper], [], []]);
+				expectRefused(() => reader.statSync(unrelated), unrelated);
+			},
+		);
+
+		it.skipIf(!url)(
+			`a roster scan restores a session another store wrote after this one read it as absent, on ${adapter}`,
+			async () => {
+				const backend = await sqlBackend(adapter, url!);
+				await using _db = backend.db;
+				const { root, artifactsDir, worker } = subagentTrees(backend.db.dir);
+				const reader = await backend.open();
+				await reader.load({ dirs: [artifactsDir], paths: [root] });
+				await seed(await backend.open(), [root, worker]);
+				expect([reader.existsSync(root), reader.existsSync(worker)]).toEqual([false, false]);
+				const registry = new AgentRegistry();
+
+				await registerPersistedSubagents(registry, root, { storage: reader });
+
+				expect(registry.get("Worker")).toMatchObject({ sessionFile: worker, history: { rootSessionId: ID } });
+			},
+		);
+
+		it.skipIf(!url)(
+			`a listing of artifacts directories finds what another store wrote after this one listed them, on ${adapter}`,
+			async () => {
+				const backend = await sqlBackend(adapter, url!);
+				await using _db = backend.db;
+				const { artifactsDir, worker, otherArtifactsDir, helper } = subagentTrees(backend.db.dir);
+				registerArtifactsDir(otherArtifactsDir);
+				const reader = await backend.open();
+				expect(await sessionFilesFromDisk(artifactsDir, { storage: reader })).toEqual(new Map());
+				await seed(await backend.open(), [worker, helper]);
+
+				const files = await sessionFilesFromDisk(artifactsDir, { storage: reader });
+
+				expect(Object.fromEntries(files)).toEqual({ Worker: worker, Helper: helper });
+			},
+		);
+	}
 });
