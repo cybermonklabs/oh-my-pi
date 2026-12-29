@@ -90,7 +90,7 @@ const ENTRIES: Record<string, { entries: number; sends: string }> = {
 /**
  * The session's send point (`sendModelRequest`, `ticketedFetch`), from the commit point's own change. With it in the
  * tree, the web search providers and the legacy shim send through it and hold no guarded entry of their own, and it
- * holds four: {@link SEND_POINT_ENTRIES} replaces theirs. Without it, {@link ENTRIES} is the whole table. The census
+ * holds two: {@link SEND_POINT_ENTRIES} replaces theirs. Without it, {@link ENTRIES} is the whole table. The census
  * takes the table that fits the tree by whether this file exists, and nothing in between passes: a tree that has the
  * send point and still has an entry it moves, or lacks one it adds, fails.
  */
@@ -106,8 +106,8 @@ const SEND_POINT_ENTRIES: { moves: string[]; entries: Record<string, { entries: 
 	],
 	entries: {
 		[SEND_POINT]: {
-			entries: 4,
-			sends: "ticketedFetch for sendModelRequest (the web search providers), the transport fetch with the ticket's hold for the provider streams",
+			entries: 2,
+			sends: "ticketedFetch for sendModelRequest (the web search providers), the ticket's hold for sendProviderStream (every provider's own stream)",
 		},
 	},
 };

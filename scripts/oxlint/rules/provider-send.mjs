@@ -174,6 +174,7 @@ const PI_AI_SENDS = new Set([
 	"guardModelCall",
 	"guardModelRequest",
 	"guardedRequestUrl",
+	"guardedFetch",
 	"assertModelCallAllowed",
 	// utils/transport-fetch.ts, utils/openai-http.ts, utils/dispatch-hold.ts: the fetch inference requests go through
 	"transportFetch",
