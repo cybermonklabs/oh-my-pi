@@ -2152,6 +2152,18 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 	return await withOmpExtensionRootScope(explicit, mode, () => createAgentSessionScoped(options));
 }
 
+/** Text for a thrown value of any shape, for a log record: `Bun.inspect` throws for some values, `String` for others. */
+function describeThrown(thrown: unknown): string {
+	try {
+		return Bun.inspect(thrown);
+	} catch {}
+	try {
+		return String(thrown);
+	} catch {
+		return "(a thrown value that cannot be shown)";
+	}
+}
+
 async function createAgentSessionScoped(options: CreateAgentSessionOptions): Promise<CreateAgentSessionResult> {
 	if (options.systemPromptTemplate !== undefined && options.customSystemPrompt !== undefined) {
 		throw new Error("systemPromptTemplate cannot be combined with a literal custom system prompt");
@@ -6351,8 +6363,22 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					restoreProviderToggles?.();
 					unsubscribeMcpNotifications?.();
 					unregisterMcpPostmortem?.();
-					for (const callback of disposeCallbacks) callback();
+					// One cleanup that throws must not cost the others theirs, whatever it throws. Its failure is logged
+					// once every cleanup has run, since showing the thrown value can run its code (a custom inspection),
+					// which must not change which cleanups run. It is logged as text: a value the logger cannot write
+					// as JSON (an error with a BigInt cause, an object that refers to itself) would cost the record.
+					const failures: unknown[] = [];
+					for (const callback of disposeCallbacks) {
+						try {
+							callback();
+						} catch (error) {
+							failures.push(error);
+						}
+					}
 					disposeCallbacks.clear();
+					for (const error of failures) {
+						logger.warn("Session dispose: cleanup callback failed", { error: describeThrown(error) });
+					}
 					// Drop refs so the process-global postmortem list doesn't retain
 					// the bridge closure past explicit dispose.
 					unsubscribeMcpNotifications = undefined;
