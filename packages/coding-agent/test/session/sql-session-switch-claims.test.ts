@@ -1119,6 +1119,120 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 			}).toEqual({ releasedWithInFlight: [], unclosed: 0, misplaced: [] });
 		}, 60_000);
 
+		it("frees the claim of the session left only once a write made while the switch waits for an earlier one is confirmed", async () => {
+			// The store confirms the first write, made while the target loads, only after the second one was made: the
+			// switch then waits for the first one's confirmation, and the second one's comes later still.
+			await using db = await openLeaseDb(adapter, url ?? "");
+			const base = await db.open({ lease: STILL });
+			const ownId = Bun.randomUUIDv7();
+			const own = fileOf(db, ownId);
+			const targetId = Bun.randomUUIDv7();
+			const target = fileOf(db, targetId);
+			await base.writeText(own, transcript(ownId, "the session it leaves"));
+			await base.writeText(target, transcript(targetId, "the session it switches to"));
+			await base.drain();
+			const live: { manager?: SessionManager } = {};
+			const write = (content: string) => live.manager?.appendMessage({ role: "user", content, timestamp: 2 });
+			const first = Promise.withResolvers<void>();
+			const second = Promise.withResolvers<void>();
+			const held = [first.promise, second.promise];
+			let targetRead = false;
+			let secondWritten = false;
+			let inFlight = 0;
+			const inFlightAtRelease: number[] = [];
+			const watchRelease = (release: (() => void) | null): (() => void) | null =>
+				release &&
+				(() => {
+					if (secondWritten) inFlightAtRelease.push(inFlight);
+					release();
+				});
+			const store = new Proxy(base, {
+				get(t, property) {
+					const value: unknown = Reflect.get(t, property, t);
+					if (typeof value !== "function") return value;
+					if (property === "readText") {
+						return (readPath: string, ...rest: unknown[]) => {
+							if (live.manager && !targetRead && path.resolve(readPath) === path.resolve(target)) {
+								targetRead = true;
+								write("first");
+							}
+							return value.call(t, readPath, ...rest);
+						};
+					}
+					if (property === "drain") {
+						return async (...args: unknown[]) => {
+							await value.apply(t, args);
+							if (!targetRead || secondWritten) return;
+							secondWritten = true;
+							// By then the switch waits for the first write's confirmation, all that is left to wait for.
+							setImmediate(() => {
+								write("second");
+								first.resolve();
+							});
+						};
+					}
+					if (property === "claimSession") {
+						return (sessionId: string, ...rest: unknown[]) => {
+							const release = value.call(t, sessionId, ...rest) as (() => void) | null;
+							return sessionId === ownId ? watchRelease(release) : release;
+						};
+					}
+					if (property === "acquireSessionClaim") {
+						return async (sessionId: string, ...rest: unknown[]) => {
+							const release = (await value.call(t, sessionId, ...rest)) as (() => void) | null;
+							return sessionId === ownId ? watchRelease(release) : release;
+						};
+					}
+					if (property === "openWriter") {
+						return (writerPath: string, ...rest: unknown[]) => {
+							const writer = value.call(t, writerPath, ...rest) as SessionStorageWriter;
+							if (path.resolve(writerPath) !== path.resolve(own)) return writer;
+							return new Proxy(writer, {
+								get(w, key) {
+									const member: unknown = Reflect.get(w, key, w);
+									if (typeof member !== "function") return member;
+									if (key === "append" || key === "flush") {
+										return async (...args: unknown[]) => {
+											const confirmed = targetRead ? held.shift() : undefined;
+											inFlight++;
+											try {
+												await member.apply(w, args);
+												await confirmed;
+											} finally {
+												inFlight--;
+											}
+										};
+									}
+									if (key !== "close") return member.bind(w);
+									return () => {
+										// The switch closes the writer of the second write whether or not it waits for it.
+										if (held.length === 0) second.resolve();
+										return member.call(w);
+									};
+								},
+							});
+						};
+					}
+					return value.bind(t);
+				},
+			}) as SqlSessionStorage;
+			const manager = await SessionManager.open(own, path.dirname(own), store, { suppressBreadcrumb: true });
+			live.manager = manager;
+			await manager.claimOpenedSession();
+
+			await manager.setSessionFile(target, { claim: { waitMs: 0 } });
+			await manager.close();
+
+			expect(inFlightAtRelease).toEqual([0]);
+			const [left, adopted] = await Promise.all(
+				[own, target].map(async file => (await db.row(file))?.content ?? ""),
+			);
+			expect([left, adopted].map(text => [text?.includes('"first"'), text?.includes('"second"')])).toEqual([
+				[true, true],
+				[false, false],
+			]);
+		}, 60_000);
+
 		it("keeps a write during the final storage drain in the old file and the next write only in the adopted file", async () => {
 			await using db = await openLeaseDb(adapter, url ?? "");
 			const base = await db.open({ lease: STILL });

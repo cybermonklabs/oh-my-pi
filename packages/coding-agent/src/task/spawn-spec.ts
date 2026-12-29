@@ -757,7 +757,7 @@ export function persistedSpawnSpec(spec: RuntimeSubagentSpawnSpec): SubagentSpaw
 				systemPrompt: undefined,
 			}
 		: spec.wake.agent;
-	return JSON.parse(
+	const stored: SubagentSpawnSpec = JSON.parse(
 		JSON.stringify({
 			...spec,
 			thinkingLevelCeiling: runtime?.thinkingLevelCeiling
@@ -785,6 +785,14 @@ export function persistedSpawnSpec(spec: RuntimeSubagentSpawnSpec): SubagentSpaw
 			processLocal: runtime ? Object.keys(runtime) : undefined,
 		}),
 	);
+	// The parse copied the output schema for each part. The session keeps the record, so parts that share a schema
+	// share the copy too.
+	const { outputSchema } = stored.tools;
+	if (outputSchema !== undefined) {
+		if (spec.prompt.outputSchema === spec.tools.outputSchema) stored.prompt.outputSchema = outputSchema;
+		if (spec.wake.outputSchema === spec.tools.outputSchema) stored.wake.outputSchema = outputSchema;
+	}
+	return stored;
 }
 
 /** Reject JSON's lossy cases without invoking getters or toJSON. The path set permits shared subtrees. */

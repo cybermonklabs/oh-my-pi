@@ -265,6 +265,8 @@ export class FrameWriter {
 	#replayAppends = false;
 	/** The normal screen reflowed under the writer: recover the anchor before painting it. */
 	#stale = false;
+	/** Queued output was dropped: the next inline frame addresses the viewport's top itself (see {@link resync}). */
+	#lost = false;
 	#anchoring = false;
 	/** The running anchor recovery, if any. */
 	#recovery: Promise<void> = Promise.resolve();
@@ -354,6 +356,7 @@ export class FrameWriter {
 		this.#altNormalizedWidth = 0;
 		this.#altNormalizedEpoch = widthEpoch();
 		this.#stale = false;
+		this.#lost = false;
 		this.#anchoring = false;
 		this.#pendingClear = false;
 		this.#inlineWritten = false;
@@ -675,6 +678,20 @@ export class FrameWriter {
 		this.#sink.write(`${stopped.leaveAlt}${stopped.placement}${AUTOWRAP_ON}${CURSOR_SHOW}`);
 	}
 
+	/**
+	 * Queued output was dropped and the terminal reads again, so neither its cursor nor the rows of the viewport are
+	 * where this writer left them: the next inline frame moves to the viewport's top row and draws every row from
+	 * there. False when that row is not known (no cursor report at start, and the screen never filled): a frame would
+	 * then start at the cursor, wherever the cut left it.
+	 */
+	resync(): boolean {
+		if (!this.#started || !this.#topKnown()) return false;
+		this.#lost = true;
+		this.#altShown = null;
+		this.#visible = undefined;
+		return true;
+	}
+
 	/** Write to the sink; a failed write stops the writer for good (fail-stop: no retry, no acknowledgement). */
 	#send(data: string): void {
 		try {
@@ -771,7 +788,13 @@ export class FrameWriter {
 			lead += "\r\n";
 			this.#topLo = Math.min(this.#topLo + 1, height - 1);
 			this.#topHi = Math.min(this.#topHi + 1, height - 1);
+		} else if (this.#lost && this.#topKnown()) {
+			lead += position(this.#topLo, 0);
+			this.#cursorRow = 0;
+			this.#shown = Array.from({ length: height - this.#topLo }, () => UNKNOWN_ROW);
+			this.#shownGraphics = false;
 		}
+		this.#lost = false;
 		this.#partialShellLine = false;
 		const previousGraphics = this.#shown.length > 0 && this.#shownGraphics;
 		this.#clipped = Math.max(0, frame.viewport.length - height);

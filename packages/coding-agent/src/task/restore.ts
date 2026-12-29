@@ -145,7 +145,13 @@ export async function restoreSession(session: AgentSession, options: RestoreOpti
 	let found: { revivals: Revival[]; skipped: RestoreSkippedCalls } = { revivals: [], skipped: {} };
 	if (manager) {
 		found = await findRevivals(session, options.storage);
-		for (const revival of found.revivals) await startRevival(session, manager, revival, options);
+		// Persist every relaunch before the first starts: a revived subagent's transcript may remain unchanged if
+		// the process dies before its turn writes, and the next restore then knows it only by this record.
+		for (const { id } of found.revivals) {
+			session.sessionManager.appendCustomEntry(SUBAGENT_REACTIVATION_CUSTOM_TYPE, id);
+		}
+		if (found.revivals.length > 0) await session.sessionManager.flush();
+		for (const revival of found.revivals) startRevival(session, manager, revival, options);
 	}
 	const ids = found.revivals.map(revival => revival.id);
 	if (ids.length > 0) logger.info("Restored interrupted subagents", { ids });
@@ -310,11 +316,11 @@ async function findRevivals(
 		const parked = sub.parent !== null && (underParked.has(sub.parent) || parent?.parked === true);
 		if (parked) underParked.add(key);
 		if (!sub.restorable) continue;
-		const lastMessage = sub.lastMessageAt;
-		if (lastMessage === undefined || (lastMessage <= previous.start && !previous.reactivated.has(sub.agentId))) {
+		const id = sub.agentId;
+		if (!previous.reactivated.has(id) && !(sub.lastMessageAt !== undefined && sub.lastMessageAt > previous.start)) {
+			logger.debug("Interrupted subagent was not active in the session's last run; not restored", { id });
 			continue;
 		}
-		const id = sub.agentId;
 		if (stopped) {
 			logger.debug("Interrupted subagent is under a subagent that was killed or stopped; not restored", {
 				id,
@@ -418,20 +424,16 @@ async function findRevivals(
  * Keep this long-lived callback out of {@link findRevivals}: its scope holds everything read from
  * the restored transcripts, and a closure there would keep all of it until the relaunched turn ends.
  */
-async function startRevival(
+function startRevival(
 	session: AgentSession,
 	manager: AsyncJobManagerApi,
 	revival: Revival,
 	options: RestoreOptions,
-): Promise<void> {
+): void {
 	const { id, displayName, ownerId, sessionFile, init, steps, restoreSkipped } = revival;
 	const agentName = persistedAgentName(displayName, init);
 	// Restore the spawn's wake contract without relaxing the restoring process's runtime limit.
 	const wake = readSpawnSpec(init).wake;
-	// Persist ownership before launching a revival: its transcript may remain
-	// unchanged if the process dies inside ensureLive or restoreInterruptedTurn.
-	session.sessionManager.appendCustomEntry(SUBAGENT_REACTIVATION_CUSTOM_TYPE, id);
-	await session.sessionManager.flush();
 	manager.register(
 		"task",
 		id,

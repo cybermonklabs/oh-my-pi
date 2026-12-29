@@ -24,6 +24,9 @@ const CHUNK_BYTES = 3 << 20;
  */
 const STREAM_DEPTH = 4;
 
+/** A share writes each entry again at every attempt to fit it, so a deep one skips the slow `JSON.stringify` try. */
+const PIECE_JSON = { probeDepth: true } as const;
+
 /**
  * One transcript entry array whose elements are serialized one at a time, and
  * how to prepare an element before it is serialized. A caller registers the
@@ -147,5 +150,5 @@ async function* jsonPieces(
 			return;
 		}
 	}
-	yield stringifyDeepJson(value) as string;
+	yield stringifyDeepJson(value, PIECE_JSON) as string;
 }

@@ -1,4 +1,5 @@
 import { afterEach, beforeAll, describe, expect, it, setSystemTime, vi } from "bun:test";
+import { readFileSync } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { Agent } from "@oh-my-pi/pi-agent-core";
@@ -1535,6 +1536,45 @@ describe("restoreSession (omp --restore)", () => {
 			pending.resolve(result);
 			await first.close();
 		}
+	});
+
+	it("has the record of every relaunch in the session file before the first relaunched subagent starts", async () => {
+		const { main, mainFile, cwd } = openParent();
+		for (const id of ["Cut", "Fresh"]) await writeSubagent(mainFile, cwd, id, cutOff);
+		recordSessionActivation(main);
+		await main.ensureOnDisk();
+		await main.close();
+		const active = await SessionManager.open(mainFile);
+		vi.spyOn(executorModule, "runSubagentFollowUpTurn").mockImplementation(async ({ id }) => subagentResult(id));
+		const jobs = new AsyncJobManager({});
+		manager = jobs;
+		jobs.registerDeliverySink(MAIN_AGENT_ID, () => {});
+		const register = jobs.register.bind(jobs);
+		const recordedAtStart: string[][] = [];
+		vi.spyOn(jobs, "register").mockImplementation((...args) => {
+			const entries = readFileSync(mainFile, "utf8")
+				.split("\n")
+				.filter(line => line.includes('"subagent_reactivation"'))
+				.map(line => JSON.parse(line).data);
+			recordedAtStart.push(entries.toSorted());
+			return register(...args);
+		});
+		const session = {
+			sessionManager: active,
+			asyncJobManager: jobs,
+			settings: Settings.isolated(),
+			restoreInterruptedTurn: async () => false,
+		} as unknown as AgentSession;
+
+		const outcome = await restoreSession(session);
+
+		expect(outcome.subagents.toSorted()).toEqual(["Cut", "Fresh"]);
+		expect(recordedAtStart).toEqual([
+			["Cut", "Fresh"],
+			["Cut", "Fresh"],
+		]);
+		for (const id of outcome.subagents) await jobs.getJob(id)?.promise;
+		await active.close();
 	});
 
 	it("restores a cut-off subagent from a session created with /new in this process", async () => {

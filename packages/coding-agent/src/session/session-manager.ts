@@ -8449,7 +8449,7 @@ export class SessionManager {
 	/**
 	 * Settle outgoing writes, a whole rewrite that waits for the entries before the newest compaction's cut
 	 * ({@link #rewriteWithHistory}), also one a write during the drain starts, and their bounded conflict recoveries,
-	 * without releasing a stopped session's claim.
+	 * without releasing a stopped session's claim. At most {@link MAX_WRITE_CONFLICT_RECOVERIES} further passes.
 	 */
 	async #drainBeforeSwitch(): Promise<void> {
 		if (this.#exclusiveStop) await this.#refuseSwitchAfterStop(this.#exclusiveStop);
@@ -8466,7 +8466,9 @@ export class SessionManager {
 			await Promise.all(this.#pendingAppendConfirmations);
 			await this.#queuedConflictRecovery;
 			if (this.#exclusiveStop) await this.#refuseSwitchAfterStop(this.#exclusiveStop);
-			if (!this.#queuedConflictRecovery && !this.#pendingWholeRewrite) return;
+			// A write during the waits above adds its own confirmation, and the claim it was made under goes next.
+			const unconfirmed = this.#pendingAppendConfirmations.size > 0;
+			if (!unconfirmed && !this.#queuedConflictRecovery && !this.#pendingWholeRewrite) return;
 		}
 	}
 

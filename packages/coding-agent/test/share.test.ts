@@ -1,7 +1,7 @@
 import { describe, expect, test, vi } from "bun:test";
 import * as path from "node:path";
 import type { AssistantMessage, TextContent, ToolCall, ToolResultMessage } from "@oh-my-pi/pi-ai";
-import { TempDir } from "@oh-my-pi/pi-utils";
+import { DEEP_JSON_LEVELS, nestsDeeperThan, TempDir } from "@oh-my-pi/pi-utils";
 import { SQL } from "bun";
 import { DEEP_LEVELS, nestedChain, nestingOf } from "../../ai/test/helpers/deep-nesting";
 import type { SessionData } from "../src/export/html";
@@ -171,6 +171,28 @@ describe("sealToFit", () => {
 		const flat = JSON.stringify(await open(key, sealed));
 		expect(flat).toContain("[image omitted from share]");
 		expect(flat).toContain("see screenshot");
+	});
+
+	// `JSON.stringify` takes seconds past about 25,000 levels, and the share writes the entry at each attempt to fit it.
+	test("writes a value nested past DEEP_JSON_LEVELS without a JSON.stringify attempt, at every trim", async () => {
+		const key = await makeKey();
+		const details = nestedChain({ leaf: "bottom" }, DEEP_JSON_LEVELS + 1);
+		const result = { role: "toolResult", toolCallId: "call-1", toolName: "inspect", details, isError: false };
+		const data = sessionData(
+			[message("r1", { ...result, content: [{ type: "text", text: randomHex(10_000) }] })],
+			"r1",
+		);
+		const stringify = vi.spyOn(JSON, "stringify");
+		let deepCalls: number;
+		try {
+			expect((await sealToFit(key, data, TEST_MAX_SEALED_BYTES)).truncated).toBe(true);
+			expect(stringify).toHaveBeenCalled();
+			deepCalls = stringify.mock.calls.filter(([value]) => nestsDeeperThan(value, DEEP_JSON_LEVELS)).length;
+		} finally {
+			stringify.mockRestore();
+		}
+
+		expect(deepCalls).toBe(0);
 	});
 
 	// JSON.stringify gives out at 40,000 levels and structuredClone with it; a recursive trim at about 22,800.
