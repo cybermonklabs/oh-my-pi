@@ -1,8 +1,9 @@
 /**
  * One process of a session that is started again. `write <extension> <dir>` writes a session whose record is built under
  * the extension's reducer; `open <extension> <session file>` opens it as a resume does and admits that record. The
- * extension is a module's path, or `inline` for a host's factory, which has no module. Prints the session file and whether
- * the entries before the compaction's cut were left unread.
+ * extension is a module's path, several joined by the path delimiter, `none`, or `inline` for a host's factory, which has
+ * no module. Prints the session file, whether the entries before the compaction's cut were left unread, and what the log
+ * says of a refused record.
  */
 import * as path from "node:path";
 import {
@@ -14,6 +15,7 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import type { SessionReducer } from "@oh-my-pi/pi-coding-agent/session/session-reducers";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
+import { logger } from "@oh-my-pi/pi-utils";
 
 const [mode, extension, target] = process.argv.slice(2);
 if (!extension || !target) throw new Error("Usage: extension-restart-probe write|open <extension> <dir|session file>");
@@ -36,8 +38,8 @@ if (extension === "inline") {
 		new EventBus(),
 		new ExtensionRuntime(),
 	);
-} else {
-	const { errors } = await loadExtensions([extension], process.cwd(), new EventBus());
+} else if (extension !== "none") {
+	const { errors } = await loadExtensions(extension.split(path.delimiter), process.cwd(), new EventBus());
 	if (errors.length > 0) throw new Error(JSON.stringify(errors));
 }
 const storage = new FileSessionStorage();
@@ -55,8 +57,12 @@ if (mode === "write") {
 } else {
 	const manager = await SessionManager.open(target, path.dirname(target), storage, { suppressBreadcrumb: true });
 	if (manager.isHistoryLoaded()) throw new Error("Expected a partial open");
+	const refusals: unknown[] = [];
+	logger.registerLogSink(event => {
+		if (event.message.startsWith("Session read whole")) refusals.push(event.context);
+	});
 	await manager.admitHistory();
-	console.log(JSON.stringify({ file: target, partial: !manager.isHistoryLoaded() }));
+	console.log(JSON.stringify({ file: target, partial: !manager.isHistoryLoaded(), refusals }));
 	await manager.close();
 }
 process.exit(0);

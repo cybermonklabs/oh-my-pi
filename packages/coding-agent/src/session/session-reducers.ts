@@ -424,6 +424,31 @@ export function validReducerSnapshot(value: unknown, validateStates = false): va
 	return true;
 }
 
+/**
+ * Why {@link validReducerSnapshot} refuses `snapshot`, for a log; undefined where it takes it. It names reducers by id
+ * where the snapshot tells: a snapshot stores no version, module hash or setting, only a digest over them.
+ */
+export function reducerSnapshotRefusal(snapshot: SessionReducerSnapshot): string | undefined {
+	const reducers = registered();
+	const changed = [
+		...[...reducers.keys()].flatMap(id => (Object.hasOwn(snapshot.states, id) ? [] : `new reducer ${id}`)),
+		...Object.keys(snapshot.states).flatMap(id => (reducers.has(id) ? [] : `reducer ${id} gone`)),
+	];
+	if (changed.length > 0) return changed.join(", ");
+	if (snapshot.digest !== sessionReducersDigest()) {
+		const withSettings = [...reducers].filter(([, { settings }]) => settings !== undefined).map(([id]) => id);
+		return `the reducers' digest differs: a version, an extension's module or a setting (of ${withSettings.join(", ")})`;
+	}
+	const invalid = [...reducers].flatMap(([id, { reducer }]) => {
+		try {
+			return reducer.validate(decodeReducerState(snapshot, id)) ? [] : [id];
+		} catch {
+			return [id];
+		}
+	});
+	return invalid.length > 0 ? `states that do not validate: ${invalid.join(", ")}` : undefined;
+}
+
 function startState(reducer: AnySessionReducer, base: SessionReducerSnapshot | undefined): unknown {
 	const state = base ? decodeReducerState(base, reducer.id) : reducer.init();
 	if (!reducer.validate(state)) throw new Error(`Invalid state of session reducer ${reducer.id}`);

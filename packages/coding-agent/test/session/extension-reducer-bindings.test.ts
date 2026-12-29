@@ -201,7 +201,11 @@ async function restart(mode: "write" | "open", extension: string, target: string
 		child.exited,
 	]);
 	expect(exitCode, stderr).toBe(0);
-	return JSON.parse(stdout.trim().split("\n").at(-1)!) as { file: string; partial?: boolean };
+	return JSON.parse(stdout.trim().split("\n").at(-1)!) as {
+		file: string;
+		partial?: boolean;
+		refusals?: { compactionId: string; cause: string; bytes: number; ms: number }[];
+	};
 }
 
 describe("a record that the session's next process reads", () => {
@@ -212,6 +216,47 @@ describe("a record that the session's next process reads", () => {
 		await Bun.write(written, `${await Bun.file(written).text()}// another build\n`);
 		expect((await restart("open", written, file)).partial).toBe(false);
 	}, 60_000);
+
+	it("is refused with one log line that names what differs, and the size and time of the read it costs", async () => {
+		const written = await pluginCopies("refusal", ["dedupe"]);
+		const other = await pluginCopies("refusal-other", ["dedupe"]);
+		const [plugin, another] = [written.files[0]!, other.files[0]!];
+		const rule = dir.join("refusal-rule", "plugin.ts");
+		await Bun.write(rule, 'export default pi => pi.registerCarryRule("test.refusal", "none");\n');
+		const { file } = await restart("write", plugin, dir.join("refusal", "sessions"));
+		const cause = async (extension: string, session = file) => {
+			const { refusals, partial } = await restart("open", extension, session);
+			expect(partial).toBe(false);
+			expect(refusals).toEqual([
+				{
+					compactionId: expect.any(String),
+					cause: expect.any(String),
+					bytes: expect.any(Number),
+					ms: expect.any(Number),
+				},
+			]);
+			expect(refusals![0]!.bytes).toBeGreaterThan(500_000);
+			return refusals![0]!.cause;
+		};
+		expect((await restart("open", plugin, file)).refusals).toEqual([]);
+		expect(await cause("none")).toBe(`reducer ${written.id} gone`);
+		expect(await cause(another)).toBe(`new reducer ${other.id}, reducer ${written.id} gone`);
+		expect(await cause([plugin, rule].join(path.delimiter))).toBe("the carry rules differ");
+		const lines = (await Bun.file(file).text()).trimEnd().split("\n");
+		const damaged = lines.map(line => {
+			const entry = JSON.parse(line);
+			if (entry.type !== "compaction") return line;
+			entry.resume.reducers.states[written.id] = entry.resume.reducers.states["core.todo"];
+			return JSON.stringify(entry);
+		});
+		const copy = path.join(path.dirname(file), "damaged.jsonl");
+		await Bun.write(copy, `${damaged.join("\n")}\n`);
+		expect(await cause(plugin, copy)).toBe(`states that do not validate: ${written.id}`);
+		await Bun.write(plugin, `${await Bun.file(plugin).text()}// another build\n`);
+		expect(await cause(plugin)).toBe(
+			"the reducers' digest differs: a version, an extension's module or a setting (of core.memory-transcript)",
+		);
+	}, 120_000);
 
 	it("is refused where an inline factory declared the reducer, whose code nothing names", async () => {
 		const { file } = await restart("write", "inline", dir.join("restart-inline", "sessions"));

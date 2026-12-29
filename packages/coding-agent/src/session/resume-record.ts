@@ -44,6 +44,7 @@ import {
 	type SessionReducerSnapshot,
 	SessionReducerStateInexact,
 	SessionReducerStatesPastBudget,
+	reducerSnapshotRefusal,
 	sessionReducersDigest,
 } from "./session-reducers";
 import { decodeResumeIdSetBits, type ResumeRecordValidation, validatedResumeRecord } from "./resume-record-validation";
@@ -906,6 +907,16 @@ function* selectCarriedSteps(
 		}
 	}
 	return candidates.filter(candidate => kept.has(candidate));
+}
+
+/** What keeps `record`, whose structure the open checked, from being read under this process's declarations, for a log. */
+export function resumeRecordRefusal(record: ResumeRecord): string {
+	const reducers = reducerSnapshotRefusal(record.reducers);
+	const causes = [
+		...(record.rules === carryRulesDigest() ? [] : ["the carry rules differ"]),
+		...(reducers ? [reducers] : []),
+	];
+	return causes.join("; ") || "its compaction or its structure changed";
 }
 
 /**

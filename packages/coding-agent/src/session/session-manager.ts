@@ -222,6 +222,7 @@ import {
 	RESUME_RECORD_MAX_BYTES,
 	readResumeIdSet,
 	readResumeRecord,
+	resumeRecordRefusal,
 	refreshedResumeRecord,
 } from "./resume-record";
 import { type ResumeStateMaskChange, resumeStateMaskChange } from "./resume-state-mask";
@@ -9673,9 +9674,16 @@ export class SessionManager {
 				: compaction?.type !== "compaction" || !readResumeRecord(compaction, history.sessionId)
 					? "resume declarations or states changed"
 					: undefined;
-		if (reason) {
-			await this.loadHistory(reason);
-		}
+		if (!reason) return;
+		const cause = reason === "clock before record" ? reason : resumeRecordRefusal(history.record);
+		const started = performance.now();
+		await this.loadHistory(reason);
+		logger.info("Session read whole: its newest compaction's resume record was refused", {
+			compactionId: history.compactionId,
+			cause,
+			bytes: history.cutOffset,
+			ms: Math.round(performance.now() - started),
+		});
 	}
 
 	/**
