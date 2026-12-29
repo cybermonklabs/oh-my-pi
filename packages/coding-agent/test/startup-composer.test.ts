@@ -473,16 +473,48 @@ describe("startup prepaint frame", () => {
 
 			releaseInit.resolve();
 			await initializing;
-			// Init wired the submit pipeline and lifted the gate: an Enter before
-			// the input loop's first getUserInput dispatches directly with steer
-			// instead of being silently dropped.
-			term.press("enter");
+			// Init wired the submit pipeline and lifted the gate: the refused Enter sends the unchanged draft.
 			await term.waitFor(() => prompt.mock.calls.length > 0);
 			expect(prompt).toHaveBeenCalledWith("alpha", expect.objectContaining({ streamingBehavior: "steer" }));
+			expect(mode.composer.text()).toBe("");
+			// An Enter before the input loop's first getUserInput dispatches directly with steer
+			// instead of being silently dropped.
+			term.type("beta");
+			term.press("enter");
+			await term.waitFor(() => prompt.mock.calls.length > 1);
+			expect(prompt).toHaveBeenLastCalledWith("beta", expect.objectContaining({ streamingBehavior: "steer" }));
 			expect(mode.composer.text()).toBe("");
 		} finally {
 			releaseInit.resolve();
 		}
+	});
+
+	it("sends a prompt typed before the mode existed once, when it can", async () => {
+		const lease = await prepaint();
+		term.type("alpha");
+		term.press("enter");
+		await term.waitFor(() => lease.frame.composer.text() === "alpha");
+		const { mode, session } = await adopt(lease);
+		const prompt = vi.spyOn(session, "prompt").mockResolvedValue(true);
+		await mode.init({ suppressWelcomeIntro: true });
+		await term.waitFor(() => prompt.mock.calls.length > 0);
+		await term.settle();
+		expect(prompt.mock.calls.map(call => call[0])).toEqual(["alpha"]);
+		expect(mode.composer.text()).toBe("");
+	});
+
+	it("keeps a draft that was edited after the Enter the start refused", async () => {
+		const lease = await prepaint();
+		term.type("alpha");
+		term.press("enter");
+		term.type(" beta");
+		await term.waitFor(() => lease.frame.composer.text() === "alpha beta");
+		const { mode, session } = await adopt(lease);
+		const prompt = vi.spyOn(session, "prompt").mockResolvedValue(true);
+		await mode.init({ suppressWelcomeIntro: true });
+		await term.settle();
+		expect(prompt).not.toHaveBeenCalled();
+		expect(mode.composer.text()).toBe("alpha beta");
 	});
 
 	it("accepts input while the initial CLI prompt's first turn is still running", async () => {

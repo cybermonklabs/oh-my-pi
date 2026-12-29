@@ -516,6 +516,8 @@ export class Composer {
 	readonly #border = signal<string | undefined>(undefined);
 	readonly #borderFaint = signal(false);
 	readonly #disableSubmit: Signal<boolean>;
+	/** The document revision a submission was refused at while {@link setDisableSubmit} held them. */
+	#refusedSubmit: number | undefined;
 	readonly #caret: Signal<"drawn" | "terminal">;
 	readonly #slots = signal<ComposerSlots>({});
 	readonly #imeSafeCursor: Signal<boolean>;
@@ -2470,7 +2472,10 @@ export class Composer {
 
 	/** Send the draft: atoms expanded, the submit transform applied, then the draft cleared into history. */
 	submit(): void {
-		if (this.#disableSubmit()) return;
+		if (this.#disableSubmit()) {
+			if (this.#text().trim() !== "") this.#refusedSubmit = this.#revision;
+			return;
+		}
 		// Sent with its attachments: one still loading holds the submission until it is in.
 		if (this.afterAttachments(() => this.submit())) return;
 		const raw = this.#text();
@@ -2579,8 +2584,16 @@ export class Composer {
 		this.#imeSafeCursor.set(enabled);
 	}
 
+	/**
+	 * Refuse submissions while the app cannot take one (startup). Lifting it sends the draft when an Enter
+	 * was refused and the draft is still the one it was pressed on.
+	 */
 	setDisableSubmit(disabled: boolean): void {
 		this.#disableSubmit.set(disabled);
+		if (disabled) return;
+		const refused = this.#refusedSubmit;
+		this.#refusedSubmit = undefined;
+		if (refused === this.#revision) this.submit();
 	}
 
 	/** The app's status facts in the native composer. */
