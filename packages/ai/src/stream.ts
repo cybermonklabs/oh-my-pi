@@ -1220,11 +1220,12 @@ function isRetryableThinkingLoop(message: AssistantMessage): boolean {
  */
 async function resolveWithThinkingLoopRetries(
 	signal: AbortSignal | undefined,
-	dispatch: () => AssistantMessageEventStream,
+	dispatch: () => AssistantMessageEventStream | Promise<AssistantMessageEventStream>,
 	onAttempt?: (message: AssistantMessage) => void,
 ): Promise<AssistantMessage> {
 	const dispatchAttempt = async (): Promise<AssistantMessage> => {
-		const response = dispatch();
+		const dispatched = dispatch();
+		const response = dispatched instanceof Promise ? await dispatched : dispatched;
 		for await (const _event of response) {
 			// Completion callers do not consume deltas; drain them as they arrive to avoid retaining the response history.
 		}
@@ -1248,6 +1249,19 @@ async function resolveWithThinkingLoopRetries(
 	}
 	if (thinkingLoopRetry) signal?.throwIfAborted();
 	return message;
+}
+
+/**
+ * Complete one request over `dispatch`, a stream the caller opens itself (a session's side stream, with its own gates
+ * in front of the transport): drained as {@link completeSimple} drains its stream, re-sampling a thinking-loop stall the
+ * same way, and reporting every attempt's result to `onAttempt`.
+ */
+export function completeOverStream(
+	signal: AbortSignal | undefined,
+	dispatch: () => AssistantMessageEventStream | Promise<AssistantMessageEventStream>,
+	onAttempt?: (message: AssistantMessage) => void,
+): Promise<AssistantMessage> {
+	return resolveWithThinkingLoopRetries(signal, dispatch, onAttempt);
 }
 
 export async function complete<TApi extends Api>(

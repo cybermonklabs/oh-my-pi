@@ -8,6 +8,7 @@ import {
 	type ApiKeyResolver,
 	type AssistantMessage,
 	type Context,
+	completeOverStream,
 	type Model,
 	retryTransientCompletion,
 	type SimpleStreamOptions,
@@ -551,13 +552,16 @@ const noConversationSend: MemorySend = {
 };
 
 /**
- * A request of the session's `mnemopi-extract` path: its ticket, through the send point's completion. That completion
- * re-samples a thinking-loop stall as `completeSimple` does (`sendComplete`), and reports each attempt to `onAttempt`.
+ * A request of the session's `mnemopi-extract` path, sent on the session's side stream (`SessionSend.streamFn`): the
+ * gates every side request passes (the route cooldown, the `/pause` hold the session's disposal ends, the provider's
+ * in-flight cap, the session tree's cost gate) before the send point checks its ticket. The completion over it
+ * re-samples a thinking-loop stall as `completeSimple` does (`completeOverStream`), and reports each attempt to
+ * `onAttempt`.
  */
 function sessionMemorySend(request: SessionSend): MemorySend {
 	return {
 		send: (model, context, options, onAttempt) =>
-			sendComplete(model, context, { ...options, onAttempt }, request.ticket),
+			completeOverStream(options.signal, () => request.streamFn(model, context, options), onAttempt),
 		refusal: () => request.refusal(),
 	};
 }

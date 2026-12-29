@@ -5,9 +5,11 @@
  * dropped. An extraction of a retained transcript without a ticket is refused, never sent without one. Every other
  * Mnemopi request (consolidation) carries no conversation text and sends with the `mnemopi-consolidation` ticket.
  *
- * The extraction goes through the send point's completion with the turn's ticket (`sendComplete`), which re-samples a
- * thinking-loop stall as `completeSimple` does. With `llmMode: remote` Mnemopi sends the extraction itself, and a
- * remote embedding of the turn's text too: the memory's dispatch hold checks the turn's ticket at each of those sends.
+ * The extraction goes through the session's side stream (`SessionSend.streamFn`), so it passes the gates every side
+ * request passes (route cooldown, `/pause`, in-flight cap, cost gate) before the send point checks its ticket; the
+ * completion over that stream re-samples a thinking-loop stall as `completeSimple` does (`completeOverStream`). With
+ * `llmMode: remote` Mnemopi sends the extraction itself, and a remote embedding of the turn's text too: the memory's
+ * dispatch hold checks the turn's ticket at each of those sends.
  *
  * The retention runs Mnemopi's real store, so the ticket reaches the backend's completion through the store's
  * background extraction task (`scheduleFactExtraction`), as it does in a session.
@@ -17,12 +19,14 @@ import { scheduler } from "node:timers/promises";
 import type { AssistantMessage, Context, Model } from "@oh-my-pi/pi-ai";
 import { clearCustomApis } from "@oh-my-pi/pi-ai/api-registry";
 import { createMockModel, type MockContent, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
+import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import type { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { createMemoryCompletion } from "@oh-my-pi/pi-coding-agent/mnemopi/backend";
 import { loadMnemopiConfig } from "@oh-my-pi/pi-coding-agent/mnemopi/config";
 import { loadMnemopi, loadMnemopiCore, MnemopiSessionState } from "@oh-my-pi/pi-coding-agent/mnemopi/state";
+import { CostGate, guardStreamFn } from "@oh-my-pi/pi-coding-agent/session/cost-gate";
 import * as providerSend from "@oh-my-pi/pi-coding-agent/session/provider-send";
 import type { SessionSend } from "@oh-my-pi/pi-coding-agent/session/provider-send";
 import { type SessionRequestTicket, StaleRequestError } from "@oh-my-pi/pi-coding-agent/session/session-request-census";
@@ -48,7 +52,6 @@ const dirs: TempDir[] = [];
 afterEach(async () => {
 	vi.restoreAllMocks();
 	clearCustomApis();
-	fakes.clear();
 	for (const state of states.splice(0)) await state.dispose({ consolidate: false });
 	for (const dir of dirs.splice(0)) await dir.remove();
 });
@@ -80,45 +83,41 @@ function stale(): StaleRequestError {
 	);
 }
 
-/** The answer of each fake session request, by its ticket: the send point's completion answers with it. */
-const fakes = new Map<object, (context: Context) => Promise<AssistantMessage>>();
-
 /**
- * A session request whose sends answer with `answer` at the send point ({@link routeSends}); a stale refusal it throws
- * is its `refusal()`, as the sender records it. Its side stream must not send: a retained turn's extraction goes through
- * the send point's completion, which re-samples a thinking-loop stall.
+ * A session request whose side stream (`streamFn`) answers with `answer`: a retained turn's extraction goes through the
+ * session's side stream, past the gates every side request passes. A stale refusal it throws is its `refusal()`, as the
+ * sender records it.
  */
 function fakeSend(answer: () => Promise<AssistantMessage>): { send: SessionSend; contexts: Context[] } {
 	const contexts: Context[] = [];
 	let refused: StaleRequestError | undefined;
-	const ticket = { path: "mnemopi-extract" };
-	fakes.set(ticket, async context => {
-		contexts.push(context);
-		try {
-			return await answer();
-		} catch (error) {
-			if (error instanceof StaleRequestError) refused = error;
-			throw error;
-		}
-	});
 	const send = {
 		path: "mnemopi-extract",
 		messages: [],
-		ticket,
-		completeImpl: async () => {
-			throw new Error("a retained turn's extraction went through the session's side stream");
+		ticket: { path: "mnemopi-extract" },
+		streamFn: async (_model: Model, context: Context) => {
+			contexts.push(context);
+			const stream = new AssistantMessageEventStream();
+			try {
+				stream.end(await answer());
+			} catch (error) {
+				if (error instanceof StaleRequestError) refused = error;
+				stream.fail(error);
+			}
+			return stream;
 		},
 		refusal: () => refused,
 	} as unknown as SessionSend;
 	return { send, contexts };
 }
 
-/** The send point's completion, answering each fake request's ticket; any other ticket fails the send. */
-function routeSends() {
-	return vi.spyOn(providerSend, "sendComplete").mockImplementation(async (_model, context, _options, ticket) => {
-		const answer = fakes.get(ticket);
-		if (!answer) throw new Error(`a send reached the send point with ticket ${JSON.stringify(ticket)}`);
-		return answer(context);
+/**
+ * The send point's own completion, which a retained turn's extraction must not call: it passes none of the side
+ * stream's gates. A call fails the send.
+ */
+function sendPointCompletion() {
+	return vi.spyOn(providerSend, "sendComplete").mockImplementation(async (_model, _context, _options, ticket) => {
+		throw new Error(`a send skipped the session's side stream with ticket ${JSON.stringify(ticket)}`);
 	});
 }
 
@@ -217,12 +216,12 @@ describe("a retained turn's Mnemopi fact extraction", () => {
 		manager.appendMessage({ ...reply("Noted."), timestamp: Date.now() });
 		const first = fakeSend(async () => reply());
 		const { state, requestSend } = startSession(manager, [first.send]);
-		const sends = routeSends();
+		const sends = sendPointCompletion();
 
 		await endTurn(state);
 
 		expect(requestSend.mock.calls).toEqual([["mnemopi-extract"]]);
-		expect(sends.mock.calls.map(call => call[3])).toEqual([first.send.ticket]);
+		expect(sends).not.toHaveBeenCalled();
 		expect(first.contexts).toHaveLength(1);
 		expect(first.contexts[0]!.systemPrompt).toEqual([memoryExtractionPrompt]);
 		expect(first.contexts[0]!.messages).toMatchObject([{ role: "user", content: userTurn("Sam works at Globex.") }]);
@@ -241,12 +240,12 @@ describe("a retained turn's Mnemopi fact extraction", () => {
 		});
 		const second = fakeSend(async () => reply());
 		const { state, requestSend } = startSession(manager, [first.send, second.send]);
-		const sends = routeSends();
+		const sends = sendPointCompletion();
 
 		await endTurn(state);
 
 		expect(requestSend.mock.calls).toEqual([["mnemopi-extract"], ["mnemopi-extract"]]);
-		expect(sends.mock.calls.map(call => call[3])).toEqual([first.send.ticket, second.send.ticket]);
+		expect(sends).not.toHaveBeenCalled();
 		expect(first.contexts.map(context => context.messages[0]?.content)).toEqual([
 			`${userTurn("Sam works at Globex.")}\n\n${userTurn("Ada lives in Paris.")}`,
 		]);
@@ -265,13 +264,13 @@ describe("a retained turn's Mnemopi fact extraction", () => {
 			throw stale();
 		});
 		const { state, requestSend } = startSession(manager, [first.send]);
-		const sends = routeSends();
+		const sends = sendPointCompletion();
 		const warn = vi.spyOn(logger, "warn");
 
 		await endTurn(state);
 
 		expect(requestSend).toHaveBeenCalledTimes(1);
-		expect(sends.mock.calls.map(call => call[3])).toEqual([first.send.ticket]);
+		expect(sends).not.toHaveBeenCalled();
 		expect(first.contexts).toHaveLength(1);
 		expect(warn).toHaveBeenCalledWith("Mnemopi: dropped a retained turn's fact extraction after a stale refusal", {
 			cause: "none of the turn's user messages is on the committed branch",
@@ -291,13 +290,13 @@ describe("a retained turn's Mnemopi fact extraction", () => {
 			throw stale();
 		});
 		const { state, requestSend } = startSession(manager, [first.send, second.send]);
-		const sends = routeSends();
+		const sends = sendPointCompletion();
 		const warn = vi.spyOn(logger, "warn");
 
 		await endTurn(state);
 
 		expect(requestSend).toHaveBeenCalledTimes(2);
-		expect(sends.mock.calls.map(call => call[3])).toEqual([first.send.ticket, second.send.ticket]);
+		expect(sends).not.toHaveBeenCalled();
 		expect([first.contexts.length, second.contexts.length]).toEqual([1, 1]);
 		expect(warn).toHaveBeenCalledWith(
 			"Mnemopi: dropped a retained turn's fact extraction after a second stale refusal",
@@ -312,7 +311,7 @@ describe("a retained turn's Mnemopi fact extraction", () => {
 		const { state, requestSend } = startSession(manager, [], () => {
 			throw stale();
 		});
-		const sends = routeSends();
+		const sends = sendPointCompletion();
 		const warn = vi.spyOn(logger, "warn");
 
 		await endTurn(state);
@@ -329,9 +328,9 @@ describe("a retained turn's Mnemopi fact extraction", () => {
 		registerMockApi();
 		vi.spyOn(scheduler, "wait").mockResolvedValue(undefined);
 		const loop = { content: [{ type: "thinking", thinking: nearDuplicateLoop(12) }] satisfies MockContent[] };
-		// Three stalls in a row: `completeSimple` re-samples each completion up to three guarded attempts, and the
-		// backend's own retry of a failed completion comes on top. The session's side stream re-samples nothing, so
-		// without `completeSimple` the third stall ends the extraction.
+		// Three stalls in a row: the completion over the side stream re-samples each completion up to three guarded
+		// attempts, as `completeSimple` does, and the backend's own retry of a failed completion comes on top. The side
+		// stream itself re-samples nothing, so a completion that only drained it would end the extraction at the third.
 		const mock = createMockModel({
 			provider: "openrouter",
 			id: "google/gemini-3.5-flash",
@@ -353,6 +352,45 @@ describe("a retained turn's Mnemopi fact extraction", () => {
 		expect(checked.length).toBeGreaterThanOrEqual(4);
 		expect(new Set(checked)).toEqual(new Set([request.ticket]));
 		expect(request.refusal()).toBeUndefined();
+	});
+
+	// The extraction passes the gates every side request passes: here the session tree's cost gate, wrapped around the
+	// request's side stream as the SDK wraps it. At the cap nothing reaches the model; under it (the control), the
+	// extraction is sent.
+	it.each([
+		{ name: "at the cost cap, nothing is sent", spent: 2, sent: 0 },
+		{ name: "under the cost cap (control), it is sent", spent: 0, sent: 1 },
+	])("passes the session side stream's cost gate: $name", async ({ spent, sent }) => {
+		registerMockApi();
+		const mock = createMockModel({
+			provider: "openrouter",
+			id: "google/gemini-3.5-flash",
+			responses: [{ content: ["The user works at Globex"] }],
+		});
+		const gate = new CostGate(Settings.isolated({ "session.maxCost": 1 }), spent, () => {});
+		const manager = SessionManager.inMemory();
+		manager.appendMessage(user("Sam works at Globex."));
+		manager.appendMessage({ ...reply("Noted."), timestamp: Date.now() });
+		const built = requestBuilder()();
+		const gated: Context[] = [];
+		const sideStream = guardStreamFn(built.streamFn, () => gate);
+		const request: SessionSend = {
+			...built,
+			streamFn: (streamModel, context, options) => {
+				gated.push(context);
+				return sideStream(streamModel, context, options);
+			},
+		};
+		const sends = sendPointCompletion();
+		const { state } = startSession(manager, [request], undefined, { model: mock });
+
+		await endTurn(state);
+
+		expect({ gated: gated.length > 0, sent: mock.calls.length, skipped: sends.mock.calls.length }).toEqual({
+			gated: true,
+			sent,
+			skipped: 0,
+		});
 	});
 });
 
