@@ -76,11 +76,11 @@ async function rootWithRecord(fx: TreeFixture, name: string): Promise<TreeBindin
 async function nestedChain(fx: TreeFixture) {
 	const root = await rootWithRecord(fx, "root");
 	const rootKey = fx.key("root.jsonl");
-	const childKey = path.join(stem(rootKey), "child.jsonl");
+	const childKey = `${stem(rootKey)}/child.jsonl`;
 	const childCapability = await admitted(fx.scopeOf(childKey) as ManagedChild, "p-child");
 	published(await fx.publishChild(childKey, header("child"), childCapability));
 	await fx.nest(childKey);
-	const grandchildKey = path.join(stem(childKey), "grandchild.jsonl");
+	const grandchildKey = `${stem(childKey)}/grandchild.jsonl`;
 	return { root, rootKey, childKey, grandchildKey, scope: fx.scopeOf(grandchildKey) as ManagedChild };
 }
 
@@ -98,7 +98,7 @@ for (const [kind, make] of TREE_FIXTURES) {
 
 		it("a managed child cannot be published without a capability", async () => {
 			await rootWithRecord(fx, "root");
-			const childKey = path.join(stem(fx.key("root.jsonl")), "child.jsonl");
+			const childKey = `${stem(fx.key("root.jsonl"))}/child.jsonl`;
 			expect(fx.scopeOf(childKey).kind).toBe("managed-child");
 			const refused = refusalOf(await fx.publishChild(childKey, header("child"), undefined));
 			expect(refused.kind).toBe("not-admitted");
@@ -110,7 +110,7 @@ for (const [kind, make] of TREE_FIXTURES) {
 			const rootKey = fx.key("root.jsonl");
 			await fx.put(rootKey, header("root"));
 			await fx.nest(rootKey);
-			const childKey = path.join(stem(rootKey), "child.jsonl");
+			const childKey = `${stem(rootKey)}/child.jsonl`;
 			const scope = fx.scopeOf(childKey);
 			expect(scope.kind).toBe("managed-child");
 			expect((scope as ManagedChild).chain.map(entry => entry.treeId)).toEqual([undefined]);
@@ -121,7 +121,7 @@ for (const [kind, make] of TREE_FIXTURES) {
 
 		it("a current capability publishes, and the same producer ID recovers a lost acknowledgement", async () => {
 			await rootWithRecord(fx, "root");
-			const childKey = path.join(stem(fx.key("root.jsonl")), "child.jsonl");
+			const childKey = `${stem(fx.key("root.jsonl"))}/child.jsonl`;
 			const scope = fx.scopeOf(childKey) as ManagedChild;
 			const first = await admitted(scope, "p1");
 			const recovered = await admitted(scope, "p1");
@@ -133,7 +133,7 @@ for (const [kind, make] of TREE_FIXTURES) {
 
 		it("a revoked, settled, rebound-elsewhere or sealed-epoch capability refuses at publish", async () => {
 			const root = await rootWithRecord(fx, "root");
-			const childKey = (name: string) => path.join(stem(root.rootKey), `${name}.jsonl`);
+			const childKey = (name: string) => `${stem(root.rootKey)}/${name}.jsonl`;
 			// Revoked: a proven cancellation.
 			const cancelled = await admitted(fx.scopeOf(childKey("c1")) as ManagedChild, "p1");
 			expect(await settleProducer(cancelled, { kind: "cancelled" })).toEqual({ kind: "settled" });
@@ -175,7 +175,7 @@ for (const [kind, make] of TREE_FIXTURES) {
 
 		it("a check that passed before the commit is repeated inside it", async () => {
 			const root = await rootWithRecord(fx, "root");
-			const childKey = path.join(stem(root.rootKey), "child.jsonl");
+			const childKey = `${stem(root.rootKey)}/child.jsonl`;
 			const capability = await admitted(fx.scopeOf(childKey) as ManagedChild, "p1");
 			const before = bound(await resolveTreeBinding(fx.store, root.rootKey));
 			expect(before.record.producers.find(p => p.producerId === "p1")?.state).toBe("admitted");
@@ -228,25 +228,20 @@ for (const [kind, make] of TREE_FIXTURES) {
 			const sealed = await sealSourceScope(current, 1);
 			if (sealed.kind !== "sealed") throw new Error(`not sealed: ${JSON.stringify(sealed)}`);
 			expect(sealed.inCut).toContain("p-before");
-			const late = fx.scopeOf(path.join(stem(childKey), "late.jsonl")) as ManagedChild;
+			const late = fx.scopeOf(`${stem(childKey)}/late.jsonl`) as ManagedChild;
 			expect(await admitProducer(late, { producerId: "p-late" })).toEqual({
 				kind: "sealed",
 				rootKey: late.chain[1]!.rootKey,
 			});
-			const refused = refusalOf(
-				await fx.publishChild(path.join(stem(childKey), "grandchild.jsonl"), header("g"), inCut),
-			);
+			const refused = refusalOf(await fx.publishChild(`${stem(childKey)}/grandchild.jsonl`, header("g"), inCut));
 			expect(refused).toMatchObject({ kind: "not-admitted", reason: "sealed-epoch" });
 		});
 
 		it("a capability for another tree is refused even when the path lies under its prefix", async () => {
 			await rootWithRecord(fx, "root");
 			await rootWithRecord(fx, "root2");
-			const foreign = await admitted(
-				fx.scopeOf(path.join(stem(fx.key("root2.jsonl")), "child.jsonl")) as ManagedChild,
-				"p1",
-			);
-			const childKey = path.join(stem(fx.key("root.jsonl")), "child.jsonl");
+			const foreign = await admitted(fx.scopeOf(`${stem(fx.key("root2.jsonl"))}/child.jsonl`) as ManagedChild, "p1");
+			const childKey = `${stem(fx.key("root.jsonl"))}/child.jsonl`;
 			expect(refusalOf(await fx.publishChild(childKey, header("child"), foreign))).toMatchObject({
 				kind: "not-admitted",
 				reason: "other-scope",
@@ -288,12 +283,9 @@ for (const [kind, make] of TREE_FIXTURES) {
 					},
 				]),
 			);
-			const targetKey = path.join(stem(root.rootKey), "s1.jsonl");
+			const targetKey = `${stem(root.rootKey)}/s1.jsonl`;
 			const target = fx.scopeOf(targetKey) as ManagedChild;
-			const otherSlot = await admitted(
-				fx.scopeOf(path.join(stem(root.rootKey), "other.jsonl")) as ManagedChild,
-				"p-other",
-			);
+			const otherSlot = await admitted(fx.scopeOf(`${stem(root.rootKey)}/other.jsonl`) as ManagedChild, "p-other");
 			expect(
 				refusalOf(await placeOrPay(await current(), "ob1", { kind: "publish", targetKey, admission: otherSlot })),
 			).toMatchObject({ kind: "not-admitted", reason: "other-slot" });
@@ -353,8 +345,8 @@ say({ revoked: await ns.settleProducer(again.capability, { kind: "cancelled" }) 
 
 		it("an ordinary publication with a rebinding entry refuses not-admitted reason prepared", async () => {
 			const root = await rootWithRecord(fx, "root");
-			const source = await admitted(fx.scopeOf(path.join(stem(root.rootKey), "c1.jsonl")) as ManagedChild, "p1");
-			const destinationKey = path.join(stem(root.rootKey), "c2.jsonl");
+			const source = await admitted(fx.scopeOf(`${stem(root.rootKey)}/c1.jsonl`) as ManagedChild, "p1");
+			const destinationKey = `${stem(root.rootKey)}/c2.jsonl`;
 			const prepared = await prepareProducerRebind(source, fx.scopeOf(destinationKey) as ManagedChild, "move-1");
 			if (prepared.kind !== "rebound") throw new Error(`not prepared: ${JSON.stringify(prepared)}`);
 			expect(refusalOf(await fx.publishChild(destinationKey, header("c2"), prepared.capability))).toMatchObject({
@@ -368,10 +360,10 @@ say({ revoked: await ns.settleProducer(again.capability, { kind: "cancelled" }) 
 		if (kind === "memory") {
 			it("a capability revoked by another client fails the next write, bytes unchanged", async () => {
 				const root = await rootWithRecord(fx, "root");
-				const childKey = path.join(stem(root.rootKey), "c1.jsonl");
+				const childKey = `${stem(root.rootKey)}/c1.jsonl`;
 				const capability = await admitted(fx.scopeOf(childKey) as ManagedChild, "p1");
 				published(await fx.publishChild(childKey, header("c1"), capability));
-				const other = path.join(stem(root.rootKey), "c2.jsonl");
+				const other = `${stem(root.rootKey)}/c2.jsonl`;
 				const holder = await admitted(fx.scopeOf(other) as ManagedChild, "p2");
 				const otherText = header("c2");
 				const first = published(await fx.publishChild(other, otherText, holder));
@@ -402,7 +394,7 @@ describe("journal-ns L1 admission on file: routes and prepared rebinds", () => {
 				kind: "not-admitted",
 				reason: "missing",
 			});
-			expect(fs.existsSync(path.join(stem(rootKey), "child.jsonl"))).toBe(false);
+			expect(fs.existsSync(`${stem(rootKey)}/child.jsonl`)).toBe(false);
 		} finally {
 			await fx.remove();
 		}
@@ -412,8 +404,8 @@ describe("journal-ns L1 admission on file: routes and prepared rebinds", () => {
 		const fx = fileFixture();
 		try {
 			const root = await rootWithRecord(fx, "root");
-			const source = await admitted(fx.scopeOf(path.join(stem(root.rootKey), "c1.jsonl")) as ManagedChild, "p1");
-			const destinationKey = path.join(stem(root.rootKey), "c2.jsonl");
+			const source = await admitted(fx.scopeOf(`${stem(root.rootKey)}/c1.jsonl`) as ManagedChild, "p1");
+			const destinationKey = `${stem(root.rootKey)}/c2.jsonl`;
 			const prepared = await prepareProducerRebind(source, fx.scopeOf(destinationKey) as ManagedChild, "move-1");
 			if (prepared.kind !== "rebound") throw new Error(`not prepared: ${JSON.stringify(prepared)}`);
 			expect(
@@ -465,7 +457,7 @@ describe("journal-ns L1 admission on file: writer bindings and appends", () => {
 	}
 
 	function childKeyOf(root: TreeBinding, name: string): string {
-		return path.join(stem(root.rootKey), `${name}.jsonl`);
+		return `${stem(root.rootKey)}/${name}.jsonl`;
 	}
 
 	it("a current capability binds, and the same producer ID recovers it; a managed child binds only with one", async () => {
