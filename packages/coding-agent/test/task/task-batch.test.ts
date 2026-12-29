@@ -836,6 +836,50 @@ describe("batch model placement", () => {
 		expect(run).toHaveBeenCalledTimes(2);
 	});
 
+	it("dispatches empty steps beside a real task when task is advertised", async () => {
+		mockDiscovery();
+		const run = vi.spyOn(executorModule, "runSubprocess").mockResolvedValue(makeResult("Pong"));
+		const tool = await TaskTool.create(
+			createSession({ "task.batch": true, "async.enabled": false, "task.steps": false }),
+		);
+		const result = await tool.execute("task-empty-steps-with-task", {
+			context: "Shared context",
+			tasks: [{ task: "Reply PONG.", steps: [], solutionSpace: "one fixed answer", name: "Pong", agent: "task" }],
+		});
+		expect(result.isError).toBeFalsy();
+		expect(run).toHaveBeenCalledTimes(1);
+	});
+
+	it("refuses a raw real task beside empty steps when steps is advertised", async () => {
+		mockDiscovery();
+		const run = vi.spyOn(executorModule, "runSubprocess").mockResolvedValue(makeResult("Unexpected"));
+		const tool = await TaskTool.create(
+			createSession({ "task.batch": true, "async.enabled": false, "task.steps": true }),
+		);
+		const result = await tool.execute("task-empty-steps-hidden-task", {
+			context: "Shared context",
+			tasks: [{ task: "Reply PONG.", steps: [], solutionSpace: "one fixed answer", name: "Pong", agent: "task" }],
+		});
+		expect(result.isError).toBe(true);
+		expect(firstText(result)).toMatch(/not both/i);
+		expect(run).not.toHaveBeenCalled();
+	});
+
+	it("refuses a raw blank task beside steps when task is the advertised field", async () => {
+		mockDiscovery();
+		const run = vi.spyOn(executorModule, "runSubprocess").mockResolvedValue(makeResult("Unexpected"));
+		const tool = await TaskTool.create(
+			createSession({ "task.batch": true, "async.enabled": false, "task.steps": false }),
+		);
+		const result = await tool.execute("task-blank-task-hidden-steps", {
+			context: "Shared context",
+			tasks: [{ task: "", steps: ["Reply PONG."], solutionSpace: "one fixed answer", name: "Pong", agent: "task" }],
+		});
+		expect(result.isError).toBe(true);
+		expect(firstText(result)).toMatch(/not both/i);
+		expect(run).not.toHaveBeenCalled();
+	});
+
 	it("still refuses a blank task that has no steps", async () => {
 		mockDiscovery();
 		const run = vi.spyOn(executorModule, "runSubprocess").mockResolvedValue(makeResult("Unexpected"));
@@ -876,6 +920,22 @@ describe("batch model placement", () => {
 		} as never);
 		expect(result.isError).toBe(true);
 		expect(firstText(result)).toMatch(/non-empty|missing `task`/i);
+		expect(firstText(result)).not.toMatch(/not both/i);
+		expect(run).not.toHaveBeenCalled();
+	});
+
+	it("keeps the steps refusal for two blank work fields when steps is advertised", async () => {
+		mockDiscovery();
+		const run = vi.spyOn(executorModule, "runSubprocess").mockResolvedValue(makeResult("Unexpected"));
+		const tool = await TaskTool.create(
+			createSession({ "task.batch": true, "async.enabled": false, "task.steps": true }),
+		);
+		const result = await tool.execute("task-both-blank-steps", {
+			context: "Shared context",
+			tasks: [{ task: "", steps: [], solutionSpace: "one fixed answer", name: "Pong", agent: "task" }],
+		});
+		expect(result.isError).toBe(true);
+		expect(firstText(result)).toMatch(/invalid `steps`/i);
 		expect(firstText(result)).not.toMatch(/not both/i);
 		expect(run).not.toHaveBeenCalled();
 	});
