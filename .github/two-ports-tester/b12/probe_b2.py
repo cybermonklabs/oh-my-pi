@@ -20,6 +20,7 @@ the whole history (3b: a session of 1 MiB or more opens from its newest compacti
 Per read: the marker numbers of archived turns (before C0's first kept entry) and kept turns, in answers and in
 reasoning; the snapcompact `¶think` legend; images and their hashes. Rows go to $TP_RES/b2-<variant>.json.
 """
+import hashlib
 import importlib.util
 import json
 import os
@@ -37,7 +38,13 @@ _spec.loader.exec_module(lib)
 tp, say = lib.tp, lib.say
 rows = tp.Rows("b2")
 N = int(os.environ.get("B2_TURNS", "24"))
-FILLER = "the archive keeps this line of plain words for the reader "
+
+
+def words(seed, n):
+    """`n` words that never repeat (a repeated run trips the session's loop guard, which cuts the answer)."""
+    return " ".join(hashlib.sha256(f"{seed}-{k}".encode()).hexdigest()[:7] for k in range(n))
+
+
 ASK, ANS, RSN = re.compile(r"QASK(\d{3})Z"), re.compile(r"QANS(\d{3})Z"), re.compile(r"QRSN(\d{3})Z")
 READERS = [("fake-t", "fake", "t"), ("fake-v", "fake", "v"),
            ("claude-text", "anthropic", "claude-opus-4-5"), ("claude-image", "anthropic", "claude-sonnet-4-5")]
@@ -49,7 +56,9 @@ def script(req):
     m = ASK.search(last)
     if m:
         i = int(m.group(1))
-        return tp.Reply(f"QANS{i:03d}Z " + FILLER * 18, reasoning=f"QRSN{i:03d}Z " + FILLER * 7)
+        return tp.Reply(f"QANS{i:03d}Z " + words(f"a{i}", 140), reasoning=f"QRSN{i:03d}Z " + words(f"r{i}", 50))
+    if "17 times 23" in last:
+        return tp.Reply("391")
     if "B2READ-" in last:
         text, images = lib.blocks_text_and_images(req["body"].get("messages"))
         reads.append({"label": re.search(r"B2READ-[\w-]+", last).group(0), "text": text, "images": images,
@@ -122,7 +131,7 @@ def compaction_facts(entries, by_id, c):
 def main():
     home = tp.Home("b2", model.url, config={
         "modelRoles": {"default": "fake/v"},
-        "compaction": {"enabled": False, "methodOrder": ["snapcompact"], "keepRecentTokens": 3000},
+        "compaction": {"enabled": False, "methodOrder": ["snapcompact"], "keepRecentTokens": 1500},
     })
     (home.agent / "models.yml").write_text(json.dumps({"providers": {
         "fake": {"baseUrl": model.url, "api": "openai-completions", "auth": "none", "models": [
