@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- The terminal no longer freezes while omp checks for leftover background processes when the agent finishes a turn, at session end, or before a project move. On a busy host, one check held the interface for more than 20 seconds.
+
 ## [19.9.0] - 2026-12-29
 
 ### Breaking Changes
