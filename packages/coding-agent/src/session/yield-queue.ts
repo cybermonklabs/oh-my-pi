@@ -4,8 +4,12 @@ import { logger, toError } from "@oh-my-pi/pi-utils";
 export interface YieldDispatcher<P> {
 	/** Drop entries already delivered through another path. Called per-entry at flush time. */
 	isStale?(entry: P): boolean;
-	/** Produce one batched AgentMessage from non-stale entries. Return null to skip. */
-	build(survivors: P[]): AgentMessage | null;
+	/**
+	 * Produce one batched AgentMessage from non-stale entries. Return null to skip. An entry passed to `refuse` is
+	 * left out of the message: its receipt rejects with `reason` instead of settling as the message does, so whoever
+	 * awaits it does not count it delivered.
+	 */
+	build(survivors: P[], refuse: (entry: P, reason: Error) => void): AgentMessage | null;
 	/** If true, entries for this kind are drained only by {@link drainLazy} and never trigger the idle flush. */
 	skipIdleFlush?: boolean;
 }
@@ -27,7 +31,7 @@ type YieldFlushMode = "streaming" | "idle";
 
 interface StoredDispatcher {
 	isStale?: (entry: unknown) => boolean;
-	build: (survivors: unknown[]) => AgentMessage | null;
+	build: (survivors: unknown[], refuse: (entry: unknown, reason: Error) => void) => AgentMessage | null;
 	skipIdleFlush?: boolean;
 }
 
@@ -59,7 +63,7 @@ export class YieldQueue {
 	register<P>(kind: string, dispatcher: YieldDispatcher<P>): () => void {
 		const stored: StoredDispatcher = {
 			...(dispatcher.isStale ? { isStale: entry => dispatcher.isStale?.(entry as P) ?? false } : {}),
-			build: survivors => dispatcher.build(survivors as P[]),
+			build: (survivors, refuse) => dispatcher.build(survivors as P[], refuse as (entry: P, reason: Error) => void),
 			...(dispatcher.skipIdleFlush ? { skipIdleFlush: true } : {}),
 		};
 		this.#dispatchers.set(kind, stored);
@@ -273,12 +277,22 @@ export class YieldQueue {
 		}
 		if (survivors.length === 0) return null;
 		try {
-			const message = dispatcher.build(survivors.map(entry => entry.value));
+			const refused = new Map<unknown, Error>();
+			const message = dispatcher.build(
+				survivors.map(entry => entry.value),
+				(value, reason) => refused.set(value, reason),
+			);
+			const kept: StoredEntry[] = [];
+			for (const entry of survivors) {
+				const reason = refused.get(entry.value);
+				if (reason) entry.reject?.(reason);
+				else kept.push(entry);
+			}
 			if (!message) {
-				this.#rejectEntries(survivors, new Error(`Yield queue dispatcher skipped entry: ${kind}`));
+				this.#rejectEntries(kept, new Error(`Yield queue dispatcher skipped entry: ${kind}`));
 				return null;
 			}
-			return { message, entries: survivors };
+			return { message, entries: kept };
 		} catch (error) {
 			const buildError = toError(error);
 			this.#rejectEntries(survivors, buildError);

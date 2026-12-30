@@ -85,7 +85,14 @@ export const messageDefs = {
 	},
 
 	ParentIrc: doc(
-		{ from: doc("string", "Sending parent agent id."), body: doc("string", "Message body as the parent wrote it.") },
+		{
+			from: doc("string", "Sending parent agent id."),
+			body: doc("string", "Message body as the parent wrote it."),
+			"routeStop?": doc(
+				"string",
+				"On a parent's wake-turn relay whose turn ended on a model-route stop: that stop's reason, typed apart from `body`.",
+			),
+		},
 		"Parent-agent IRC message carried by a steer; render it instead of the model-facing `content` envelope.",
 	),
 	UserMessage: {

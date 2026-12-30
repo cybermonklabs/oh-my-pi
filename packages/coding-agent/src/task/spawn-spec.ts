@@ -105,7 +105,8 @@ type StoredWakeKeys =
 	| "structured"
 	| "outputSchemaMode"
 	| "outputSchemaSource"
-	| "artifactsDir";
+	| "artifactsDir"
+	| "spawner";
 
 /** The plain inputs of the wake-turn monitor. */
 export interface SpawnSpecWake extends Pick<IrcWakeTurnMonitorOptions, StoredWakeKeys> {
@@ -429,6 +430,9 @@ const ircWakeTurnMonitorOptionClasses: InputClasses<IrcWakeTurnMonitorOptions> =
 	outputSchemaMode: "S",
 	outputSchemaSource: "S",
 	artifactsDir: "S",
+	// The parent conversation that spawned the agent, read at the spawn: a revive's wake turn counts it as an asker
+	// while it holds the parent's name, and a report that cannot reach it names it.
+	spawner: "S",
 	// The parent session's cwd: the spawner's at a warm revive, the root session's at a cold revive.
 	storeMaskCwd: "L",
 };
@@ -604,6 +608,7 @@ export function spawnSpecFromSpawn(spawn: SpawnSpecInputs): SubagentSpawnSpec {
 			outputSchemaMode: wake.outputSchemaMode,
 			outputSchemaSource: wake.outputSchemaSource,
 			artifactsDir: wake.artifactsDir,
+			spawner: wake.spawner && definedMembers({ ...wake.spawner }),
 		}),
 		liveInputs: [...spawn.liveInputs],
 	};
@@ -661,6 +666,9 @@ const isSchemaSource: Check = value =>
 const isAgentSource: Check = value => value === "bundled" || value === "user" || value === "project";
 const isEvalLanguage: Check = value => value === "python" || value === "js";
 const isBooleanOrString: Check = value => typeof value === "boolean" || typeof value === "string";
+const isOwnerConversation: Check = value =>
+	isRecord(value) &&
+	hasShape(value, { instanceId: isString }, { sessionId: isString, title: isString, entryId: isString });
 
 /** Whether every listed member of `record` is present and passes its check (`optional` ones may be absent). */
 function hasShape(
@@ -833,6 +841,7 @@ function isWake(value: unknown): value is SpawnSpecWake {
 				outputSchemaMode: isSchemaMode,
 				outputSchemaSource: isSchemaSource,
 				artifactsDir: isString,
+				spawner: isOwnerConversation,
 			},
 		)
 	);

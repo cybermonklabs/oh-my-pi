@@ -6,7 +6,7 @@
  */
 import type { JobWidgetView } from "@oh-my-pi/pi-tui/tools/job-widget";
 import { logger } from "@oh-my-pi/pi-utils";
-import type { AsyncJob } from "../async/job-manager";
+import type { AsyncJobView } from "../async/job-manager";
 import type { JobWidgetAuthor, JobWidgetAuthorRequest } from "./author";
 import { type JobCaptionWriter, needsJobCaption, normalizeJobCaption } from "./caption";
 import { JobWidgetRuntime, sampleLines } from "./runtime";
@@ -52,7 +52,7 @@ const DEFAULTS = {
 const MIN_AUTHOR_LINES = 3;
 
 interface WidgetEntry {
-	job: AsyncJob;
+	job: AsyncJobView;
 	runtime: JobWidgetRuntime;
 	view: JobWidgetView;
 	/** `JSON.stringify(view)`, to tell a changed view from a recomputed identical one. */
@@ -111,7 +111,7 @@ export class JobWidgets implements JobWidgetRegistry {
 		};
 	}
 
-	view(job: AsyncJob): JobWidgetView | undefined {
+	view(job: AsyncJobView): JobWidgetView | undefined {
 		if (this.#disposed || !job.widgetInputs) return undefined;
 		if (!this.#enabled()) {
 			this.#entries.get(job.id)?.request?.abort();
@@ -125,7 +125,7 @@ export class JobWidgets implements JobWidgetRegistry {
 		return entry.view;
 	}
 
-	requestCaption(job: AsyncJob): void {
+	requestCaption(job: AsyncJobView): void {
 		if (this.#disposed || !job.widgetInputs || job.status !== "running" || !this.#enabled()) return;
 		let brief: JobWidgetBrief;
 		try {
@@ -138,7 +138,7 @@ export class JobWidgets implements JobWidgetRegistry {
 	}
 
 	/** The job's entry, made fresh for a job not seen before or a new job reusing its id. */
-	#entry(job: AsyncJob): WidgetEntry {
+	#entry(job: AsyncJobView): WidgetEntry {
 		const existing = this.#entries.get(job.id);
 		if (existing?.job === job) return existing;
 		existing?.request?.abort();
@@ -159,7 +159,7 @@ export class JobWidgets implements JobWidgetRegistry {
 		return entry;
 	}
 
-	caption(job: AsyncJob): string | undefined {
+	caption(job: AsyncJobView): string | undefined {
 		const entry = this.#entries.get(job.id);
 		return entry?.job === job && this.#enabled() ? entry.caption : undefined;
 	}
@@ -362,7 +362,7 @@ export class JobWidgets implements JobWidgetRegistry {
 	}
 
 	/** A runtime driven by `spec` (none: the fallback) that has read every source from its oldest retained text. */
-	#build(job: AsyncJob, spec: JobWidgetSpec | undefined): JobWidgetRuntime {
+	#build(job: AsyncJobView, spec: JobWidgetSpec | undefined): JobWidgetRuntime {
 		const runtime = new JobWidgetRuntime(spec, job.startTime, this.#now);
 		const inputs = job.widgetInputs;
 		try {

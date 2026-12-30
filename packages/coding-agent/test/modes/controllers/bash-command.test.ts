@@ -58,16 +58,16 @@ function createCwdContext(sourceDir: string, isStreaming = false, showImages = t
 				state.cwd = cwd;
 				state.artifactCwd = cwd;
 			}),
+			rollBackMove: vi.fn(async (snapshot: { cwd: string }) => {
+				state.cwd = snapshot.cwd;
+				state.artifactCwd = snapshot.cwd;
+			}),
 		},
 		sessionManager: {
 			getCwd: () => state.cwd,
 			captureState: vi.fn(() => ({ cwd: state.cwd, sessionDir: "/tmp/bash-sessions" })),
 			restoreState: vi.fn((snapshot: { cwd: string }) => {
 				state.cwd = snapshot.cwd;
-			}),
-			rollbackMove: vi.fn(async (snapshot: { cwd: string }) => {
-				state.cwd = snapshot.cwd;
-				state.artifactCwd = snapshot.cwd;
 			}),
 		},
 		chatContainer: createContainer(),

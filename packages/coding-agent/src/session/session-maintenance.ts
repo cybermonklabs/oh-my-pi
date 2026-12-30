@@ -179,8 +179,8 @@ import {
 import { type CompactionEntry, entriesAfterLatestReset, type SessionEntry } from "./session-entries";
 import { SessionHistoryNotLoadedError } from "./session-history-error";
 import { KeptTurnMarksUnpreparedError } from "./kept-turn-marks-error";
-import type { SessionContextBuildOptions, SessionManager } from "./session-manager";
 import type { SessionRequestPath, SessionRequestTicket } from "./session-request-census";
+import type { SessionContextBuildOptions, SessionJournalView } from "./session-manager";
 import type { ContextAnswer, ContextAnswerReader } from "./session-stats";
 import { resolveKimiApiFormat } from "./settings-stream-fn";
 import { type KeptTurnMarkFailure, keptTurnMarkFields, type ShakeMode, type ShakeResult } from "./shake-types";
@@ -687,7 +687,7 @@ export interface ManualPassEventPause {
 /** Capabilities borrowed from the owning AgentSession. */
 export interface SessionMaintenanceHost {
 	agent: Agent;
-	sessionManager: SessionManager;
+	sessionManager: SessionJournalView;
 	settings: Settings;
 	modelRegistry: ModelRegistry;
 	extensionRunner: ExtensionRunner | undefined;

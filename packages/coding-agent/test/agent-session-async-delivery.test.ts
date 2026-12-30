@@ -598,9 +598,7 @@ describe("AgentSession owner-routed async delivery", () => {
 					label: jobId,
 					status: "completed",
 					startTime: Date.now(),
-					abortController: new AbortController(),
 					promise: Promise.resolve(),
-					resultText: result,
 					latestDetails: { meta },
 				},
 			};
@@ -631,13 +629,12 @@ describe("AgentSession owner-routed async delivery", () => {
 			label: "SchemaProbe",
 			abortController: new AbortController(),
 			promise: Promise.resolve(),
-			resultText: "done",
-			structured: { source: "caller", mode: "permissive", status: "valid", data: { summary: "ok", count: 7 } },
 		};
 		const entry: AsyncResultEntry = {
 			jobId: "SchemaProbe",
 			result: "done",
 			job,
+			structured: { source: "caller", mode: "permissive", status: "valid", data: { summary: "ok", count: 7 } },
 			durationMs: 1000,
 			epoch: 0,
 		};
@@ -668,13 +665,12 @@ describe("AgentSession owner-routed async delivery", () => {
 			label: "Foo-t1",
 			abortController: new AbortController(),
 			promise: Promise.resolve(),
-			resultText: "done",
-			structured: { source: "caller", mode: "permissive", status: "valid", data: { summary: "ok" } },
 		};
 		const entry: AsyncResultEntry = {
 			jobId: "Foo-t1-2",
 			result: "done",
 			job,
+			structured: { source: "caller", mode: "permissive", status: "valid", data: { summary: "ok" } },
 			durationMs: 1000,
 			epoch: 0,
 		};
@@ -841,7 +837,6 @@ describe("AgentSession owner-routed async delivery", () => {
 						status,
 						startTime: Date.now(),
 						label: "render task",
-						abortController: new AbortController(),
 						promise: Promise.resolve(),
 					},
 					durationMs: 1000,
@@ -882,7 +877,11 @@ describe("AgentSession owner-routed async delivery", () => {
 			label: "SchemaProbe",
 			abortController: new AbortController(),
 			promise: Promise.resolve(),
-			resultText: "done",
+		};
+		const entry: AsyncResultEntry = {
+			jobId: "SchemaProbe",
+			result: "done",
+			job,
 			structured: {
 				source: "caller",
 				mode: "strict",
@@ -890,11 +889,6 @@ describe("AgentSession owner-routed async delivery", () => {
 				error: "missing required field 'count'",
 				data: { summary: "ok" },
 			},
-		};
-		const entry: AsyncResultEntry = {
-			jobId: "SchemaProbe",
-			result: "done",
-			job,
 			durationMs: 1000,
 			epoch: 0,
 		};
@@ -920,18 +914,17 @@ describe("AgentSession owner-routed async delivery", () => {
 			label: "SchemaProbe",
 			abortController: new AbortController(),
 			promise: Promise.resolve(),
-			resultText: "done",
+		};
+		const entry: AsyncResultEntry = {
+			jobId: "SchemaProbe",
+			result: "done",
+			job,
 			structured: {
 				source: "caller",
 				mode: "strict",
 				status: "invalid",
 				error: "subagent yielded no data",
 			},
-		};
-		const entry: AsyncResultEntry = {
-			jobId: "SchemaProbe",
-			result: "done",
-			job,
 			durationMs: 1000,
 			epoch: 0,
 		};
@@ -953,13 +946,12 @@ describe("AgentSession owner-routed async delivery", () => {
 			label: "DeadStream",
 			abortController: new AbortController(),
 			promise: Promise.resolve(),
-			errorText: "failed",
-			structured: { source: "agent", mode: "permissive", status: "unavailable", error },
 		};
 		const entry: AsyncResultEntry = {
 			jobId: "DeadStream",
 			result: "failed",
 			job,
+			structured: { source: "agent", mode: "permissive", status: "unavailable", error },
 			durationMs: 1000,
 			epoch: 0,
 		};
@@ -1196,6 +1188,7 @@ describe("AgentSession owner-routed async delivery", () => {
 	): Promise<{
 		manager: AsyncJobManager;
 		mock: MockModel;
+		sessionManager: SessionManager;
 		targetSessionFile: string;
 	}> {
 		const model = getBundledModel("anthropic", "claude-sonnet-4-5")!;
@@ -1244,7 +1237,7 @@ describe("AgentSession owner-routed async delivery", () => {
 			ownedAsyncJobManager: manager,
 			extensionRunner,
 		});
-		return { manager, mock, targetSessionFile };
+		return { manager, mock, sessionManager, targetSessionFile };
 	}
 
 	it("cancels the outgoing session's background jobs when resuming another session", async () => {
@@ -1300,7 +1293,7 @@ describe("AgentSession owner-routed async delivery", () => {
 
 	it("does not start a turn for an outgoing job that finishes while the resumed session loads", async () => {
 		using tempDir = TempDir.createSync("@pi-resume-mid-switch-");
-		const { manager, mock, targetSessionFile } = await startResumableSession(tempDir);
+		const { manager, mock, sessionManager, targetSessionFile } = await startResumableSession(tempDir);
 		const gate = Promise.withResolvers<void>();
 		manager.register(
 			"bash",
@@ -1311,8 +1304,8 @@ describe("AgentSession owner-routed async delivery", () => {
 			},
 			{ id: "mid-switch-job", ownerId: "Main" },
 		);
-		const setSessionFile = session.sessionManager.setSessionFile.bind(session.sessionManager);
-		const spy = vi.spyOn(session.sessionManager, "setSessionFile").mockImplementation(async file => {
+		const setSessionFile = sessionManager.setSessionFile.bind(sessionManager);
+		const spy = vi.spyOn(sessionManager, "setSessionFile").mockImplementation(async file => {
 			await setSessionFile(file);
 			gate.resolve();
 			await manager.waitForAll();

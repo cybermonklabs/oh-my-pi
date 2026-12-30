@@ -541,6 +541,8 @@ type ParentIrc struct {
 	From string `json:"from"`
 	// Message body as the parent wrote it.
 	Body string `json:"body"`
+	// On a parent's wake-turn relay whose turn ended on a model-route stop: that stop's reason, typed apart from `body`.
+	RouteStop *string `json:"routeStop,omitempty"`
 	// Extra holds undeclared keys and declared keys whose value did not decode (that field stays zero).
 	// Encoding writes them back, over a declared field with the same key.
 	Extra map[string]json.RawMessage `json:"-"`
@@ -555,6 +557,7 @@ func (v *ParentIrc) decodeFrom(raw map[string]json.RawMessage) error {
 	d := fieldDecoder{raw: raw, owner: "ParentIrc", open: true}
 	d.required("from", &out.From)
 	d.required("body", &out.Body)
+	d.optional("routeStop", &out.RouteStop)
 	out.Extra = d.rest()
 	if d.err != nil {
 		return d.err

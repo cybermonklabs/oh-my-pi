@@ -30,6 +30,7 @@
  * peer handles, and a `SessionPublisher` for every session constructed here.
  */
 import { logger } from "@oh-my-pi/pi-utils";
+import { ReportCustody } from "../../async/job-manager";
 import { IrcBus } from "../../irc/bus";
 import {
 	type AdoptOptions,
@@ -373,6 +374,9 @@ function serveBridge(): RpcServe<MainSessionBridge, SessionBridgeProtocol> {
 		abort: (_bridge, session, options) => session.abort(options),
 		dispose: (_bridge, session, options) => session.dispose(options),
 		deliverIrcMessage: (_bridge, session, msg) => session.deliverIrcMessage(msg),
+		waitForIrcAdmission: (_bridge, session) => session.waitForIrcAdmission(),
+		holdsEntry: async (_bridge, session, entryId) =>
+			session.holdsEntry?.(entryId) ?? (await session.readHoldsEntry?.(entryId)) ?? true,
 		waitForIrcReplies: (_bridge, session) => session.waitForIrcReplies(),
 		setWorkPoolYieldItems: (_bridge, session, items) => session.setWorkPoolYieldItems(items),
 		emitIrcRelayObservation: (_bridge, session, record) => session.emitIrcRelayObservation(record),
@@ -465,13 +469,40 @@ function serveLifecycle(bridge: MainSessionBridge): RpcServe<AgentLifecycleManag
 
 function serveBus(bridge: MainSessionBridge): RpcServe<IrcBus, IrcBusProtocol> {
 	return {
-		send: (bus, msg, signal) => bus.send(msg, signal ? AbortSignal.any([signal, bridge.exited.signal]) : undefined),
+		// A kept message's fate goes back to the sending worker; a worker that died meanwhile is told nothing. A fate the
+		// worker gave as a function of main (a report claim's `rowThreadFate`, its `ReportCustody`) crosses back as that
+		// function and runs here, also after the worker is gone. Main counts each such copy in its custody and settles
+		// the claim from the receipt too, before the bus returns it: a delivered copy reached the owner, and a failed one
+		// the bus did not keep is lost once the worker is gone. A copy of a report whose claim settled is not sent.
+		send: async (bus, msg, signal, onKept) => {
+			const custody = ReportCustody.of(onKept);
+			if (custody?.ended) {
+				return { to: msg.to, outcome: "failed", error: "The report's claim settled before this copy was sent." };
+			}
+			custody?.sending();
+			try {
+				return await bus.send(
+					msg,
+					signal ? AbortSignal.any([signal, bridge.exited.signal]) : undefined,
+					onKept &&
+						(read => {
+							Promise.resolve(onKept(read)).catch(() => undefined);
+						}),
+					custody && (receipt => custody.received(receipt)),
+				);
+			} catch (error) {
+				custody?.received(undefined);
+				throw error;
+			}
+		},
 		sentSince: (bus, from, to, sinceTs, toInstance) => bus.sentSince(from, to, sinceTs, toInstance),
 		sentRunsSince: (bus, from, to, sinceTs, sessionKey, toInstance) =>
 			bus.sentRunsSince(from, to, sinceTs, sessionKey, toInstance),
-		unansweredSends: (bus, from, sinceTs) => bus.unansweredSends(from, sinceTs),
+		unansweredSends: (bus, from, sinceTs, fromInstance) => bus.unansweredSends(from, sinceTs, fromInstance),
 		trackQueuedSend: (bus, from, targets, settled, options) => bus.trackQueuedSend(from, targets, settled, options),
 		pendingReplyDeliveries: (bus, from, to, sinceTs) => bus.pendingReplyDeliveries(from, to, sinceTs),
+		repliesSince: (bus, from, to, sinceTs, sessionKey, toInstance) =>
+			bus.repliesSince(from, to, sinceTs, sessionKey, toInstance),
 		onQueuedSendSettled: (bus, to, listener) =>
 			bridge.forward(listener, forward => bus.onQueuedSendSettled(to, forward)),
 		// A wait parked by a dead worker must not swallow the next message for its agent.
@@ -484,6 +515,7 @@ function serveBus(bridge: MainSessionBridge): RpcServe<IrcBus, IrcBusProtocol> {
 				options,
 			),
 		take: (bus, agentId, from, instanceId) => bus.take(agentId, from, instanceId),
+		retract: (bus, agentId, messageId) => bus.retract(agentId, messageId),
 		unreadCount: (bus, agentId) => bus.unreadCount(agentId),
 		recordReply: (bus, from, to, toInstance) => bus.recordReply(from, to, toInstance),
 		forgetAgent: (bus, agentId) => bus.forgetAgent(agentId),

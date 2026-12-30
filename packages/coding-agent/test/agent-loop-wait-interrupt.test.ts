@@ -99,7 +99,12 @@ describe("agent-loop wait wake delivery", () => {
 				ownerId: "Other",
 			},
 		);
-		const consumed = vi.spyOn(manager, "consumeJobResults");
+		const claims = vi.spyOn(manager, "claimResult");
+		// The claims on a job's result that won: the handovers of that result.
+		const consumed = (id: string) =>
+			claims.mock.calls.filter(
+				([ref], index) => ref.id === id && Reflect.get(Object(claims.mock.results[index]?.value), "won") === true,
+			);
 		const wait = new WaitTool({
 			cwd: "/tmp",
 			hasUI: false,
@@ -317,7 +322,7 @@ describe("agent-loop wait wake delivery", () => {
 				}
 				if (source === "background") {
 					expect(manager.isJobResultConsumed(jobId)).toBe(true);
-					expect(consumed.mock.calls.filter(([ids]) => ids.includes(jobId))).toHaveLength(1);
+					expect(consumed(jobId)).toHaveLength(1);
 				} else if (source === "parent") {
 					expect(result.result.details).toMatchObject({ interrupted: true });
 				} else {
@@ -365,7 +370,7 @@ describe("agent-loop wait wake delivery", () => {
 				text: expect.stringContaining("cancelled by user"),
 			});
 			expect(execute).not.toHaveBeenCalled();
-			expect(consumed).not.toHaveBeenCalled();
+			expect(consumed(jobId)).toHaveLength(0);
 			expect(manager.isJobResultConsumed(jobId)).toBe(false);
 		});
 	}

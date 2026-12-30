@@ -134,6 +134,10 @@ export class PeerAgentSession implements AgentSessionHandle {
 		return this.#field("instanceId");
 	}
 
+	get instanceChanging(): boolean {
+		return this.#field("instanceChanging");
+	}
+
 	get model(): Model | undefined {
 		return this.#field("model");
 	}
@@ -218,8 +222,17 @@ export class PeerAgentSession implements AgentSessionHandle {
 		return mainBridge().remote.call("deliverIrcMessage", this, msg);
 	}
 
+	waitForIrcAdmission(): Promise<void> {
+		return mainBridge().remote.call("waitForIrcAdmission", this);
+	}
+
 	waitForIrcReplies(): Promise<void> {
 		return mainBridge().remote.call("waitForIrcReplies", this);
+	}
+
+	/** One call to main, where the session runs: see {@link AgentSessionHandle.readHoldsEntry}. */
+	readHoldsEntry(entryId: string): Promise<boolean> {
+		return mainBridge().remote.call("holdsEntry", this, entryId);
 	}
 
 	prompt(text: string, options?: PromptOptions): Promise<boolean> {
@@ -246,8 +259,12 @@ export class PeerAgentSession implements AgentSessionHandle {
 		return mainBridge().remote.call("dispose", this, options);
 	}
 
+	readFields(fields: readonly PeerStateField[]): Partial<SessionMirrorState> {
+		return mainBridge().remote.callSync("read", this, fields);
+	}
+
 	#field<K extends PeerStateField>(field: K): SessionMirrorState[K] {
-		const value = mainBridge().remote.callSync("read", this, [field])[field];
+		const value = this.readFields([field])[field];
 		return value === undefined ? DEFAULTS[field] : value;
 	}
 

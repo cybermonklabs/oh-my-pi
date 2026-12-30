@@ -9,7 +9,7 @@
  * every completion — regardless of owner — into the first top-level session.
  */
 import { prompt } from "@oh-my-pi/pi-utils";
-import type { AsyncJob, AsyncJobType } from "../async";
+import type { AsyncJob, AsyncJobType, AsyncJobView } from "../async";
 import asyncResultTemplate from "../prompts/tools/async-result.md" with { type: "text" };
 import type { StructuredSubagentOutput } from "@oh-my-pi/pi-tui/tools/task";
 import type { EvalHeldAgentResult } from "@oh-my-pi/pi-tui/tools/eval";
@@ -37,7 +37,12 @@ export const ASYNC_PREVIEW_TAIL_CHARS = 1_000;
 export interface AsyncResultEntry {
 	jobId: string;
 	result: string;
-	job: AsyncJob | undefined;
+	job: AsyncJobView | undefined;
+	/**
+	 * The job's structured output, from the claim the injection took on its result (`AsyncJobManagerApi.claimResult`,
+	 * route `delivery`): the message reads no result from the job row.
+	 */
+	structured?: StructuredSubagentOutput;
 	durationMs: number | undefined;
 	/**
 	 * Owning session's async-delivery generation at enqueue time. A session
@@ -127,7 +132,7 @@ function commandIdentity(command: string): string {
 export function buildAsyncResultBatchMessage(entries: AsyncResultEntry[]): CustomMessage<AsyncResultDetails> | null {
 	if (entries.length === 0) return null;
 	const jobs = entries.map(entry => {
-		const structured = entry.job?.structured;
+		const structured = entry.structured;
 		const hasStructuredData = structured ? Object.hasOwn(structured, "data") : false;
 		const structuredJson = structured && structured.status !== "valid" ? renderStructuredJson(structured) : undefined;
 		// The job manager disambiguates a requested job id when it collides

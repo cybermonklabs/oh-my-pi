@@ -35,7 +35,11 @@ import { AgentSession, type AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import type { CustomMessage } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
-import { extractSessionInit, SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import {
+	extractSessionInit,
+	type SessionJournalView,
+	SessionManager,
+} from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { ModelMentionRegistry } from "@oh-my-pi/pi-coding-agent/session/model-mentions";
 import {
 	findRetryFallbackCandidates,
@@ -1705,11 +1709,12 @@ describe("persisted subagent revival", () => {
 			contextWindow: 200_000,
 			maxTokens: 8192,
 		});
+		const journal = {} as SessionManager;
 		const recovery = new TurnRecovery(
 			{
 				model: () => opus,
 				thinkingLevel: () => undefined,
-				sessionManager: {},
+				sessionManager: journal,
 				settings: revivedSettings,
 				modelRegistry: {
 					find: (provider: string, id: string) =>
@@ -1722,6 +1727,7 @@ describe("persisted subagent revival", () => {
 				exclusiveRetryFallbackRole: capturedOptions?.exclusiveRetryFallbackRole,
 				deferFallbackChainValidation: true,
 			},
+			journal,
 		);
 		const candidates = recovery
 			.retryFallbackChainKeys(named)
@@ -2543,7 +2549,7 @@ describe("cold revival replays the system prompt the last request sent", () => {
 	});
 
 	/** Count of the peer roster records `sessionManager`'s transcript holds. */
-	function rosterRecords(sessionManager: SessionManager): number {
+	function rosterRecords(sessionManager: SessionJournalView): number {
 		return sessionManager
 			.getEntries()
 			.filter(entry => entry.type === "custom" && entry.customType === "subagent-irc-roster").length;

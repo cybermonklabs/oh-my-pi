@@ -7,7 +7,7 @@ import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-sessi
 import { IrcBridge } from "@oh-my-pi/pi-coding-agent/session/irc-bridge";
 import { type CustomMessage, SKILL_PROMPT_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { queuedInputTag as tagOf } from "@oh-my-pi/pi-coding-agent/session/queued-messages";
-import type { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import type { SessionJournalView, SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 
 export const TAG = "bridge-msg-1";
 export const OTHER_TAG = "bridge-msg-2";
@@ -102,7 +102,7 @@ export async function queueTarget(
 	}
 }
 
-export function persistedTranscript(manager: SessionManager): Array<{ text: string; tag: string | undefined }> {
+export function persistedTranscript(manager: SessionJournalView): Array<{ text: string; tag: string | undefined }> {
 	return manager.getBranch().flatMap(entry => {
 		if (entry.type === "message") return [{ text: contentText(entry.message), tag: tagOf(entry.message) }];
 		if (entry.type === "custom_message") return [{ text: contentText(entry), tag: entry.tag }];

@@ -60,6 +60,14 @@ function instanceChangedRefusal(to: string): IrcDeliveryReceipt {
 	};
 }
 
+/**
+ * Whether `receipt` is an {@link instanceChangedRefusal}: the name's holder refused the message, so nothing was
+ * delivered and nothing was kept for it, and a send again reaches whoever holds the name then.
+ */
+export function isInstanceChangedRefusal(receipt: IrcDeliveryReceipt): boolean {
+	return receipt.outcome === "failed" && receipt.error === instanceChangedRefusal(receipt.to).error;
+}
+
 /** Whether an endpoint of instance `instanceId` (undefined: unknown) may admit `msg`. */
 function addressedTo(msg: IrcMessage, instanceId: string | undefined): boolean {
 	return msg.toInstance === undefined || instanceId === undefined || msg.toInstance === instanceId;
@@ -127,7 +135,7 @@ interface SentMarkHold {
  * answer only toward the session instance it went to, so a reply to one conversation of a name never counts as
  * the answer owed to another. Either side without an instance matches (a send addressed by name).
  */
-function markTo(mark: SendMark | undefined, instance: string | undefined): boolean {
+function markTo(mark: Pick<SendMark, "toInstance"> | undefined, instance: string | undefined): boolean {
 	return (
 		mark !== undefined && (instance === undefined || mark.toInstance === undefined || mark.toInstance === instance)
 	);
@@ -139,12 +147,21 @@ interface InFlightSend {
 	to: string;
 	fromForgotten: boolean;
 	toForgotten: boolean;
+	/** What the sender is told of the message once the bus kept it for the recipient's next read. */
+	onKept?: KeptMessageFate;
 }
+
+/**
+ * Called once for a message the bus kept in the recipient's mailbox for its next read ({@link IrcDeliveryReceipt.kept}):
+ * `true` when a read took it, `false` when the bus dropped it unread (it forgot the recipient, or the mailbox was full).
+ */
+export type KeptMessageFate = (read: boolean) => void;
 
 /** Mailbox cap per agent; oldest messages are dropped beyond it. */
 const MAILBOX_CAP = 100;
 
-export type IrcSend = Omit<IrcMessage, "id" | "ts"> & { sequence?: number; run?: IrcSendRun };
+/** A send names its own message where its sender must be able to take it back later ({@link IrcBus.retract}). */
+export type IrcSend = Omit<IrcMessage, "id" | "ts"> & { id?: string; sequence?: number; run?: IrcSendRun };
 
 export interface UnansweredSend {
 	to: string;
@@ -153,22 +170,49 @@ export interface UnansweredSend {
 	pendingReply?: boolean;
 }
 
+/** What runs of one session sent a recipient, and queued for it still in delivery, read in one step. */
+export interface ReplyRuns {
+	sent: number[];
+	queued: number[];
+}
+
 export interface QueuedSendOptions {
 	broadcast?: boolean;
 	sessionFileHint?: string | null;
 	lookupRoot?: () => Promise<string | undefined>;
 	wakeRelay?: boolean;
+	/** The run that queued the send, as its delivered message carries it ({@link IrcSend.run}). */
+	run?: IrcSendRun;
+	/**
+	 * The session instance each leg was addressed to where the sender resolved the address as the send started
+	 * (`captureAddress`), captured there once. A leg left out was not addressed yet: its address is the one its
+	 * delivery carries ({@link IrcBus.send}).
+	 */
+	toInstances?: Record<string, string>;
 }
 
 interface AliasProbe {
 	journal: string;
 	wait: Promise<void>;
 	missed: boolean;
+	/** The probe found the leg is an alias of the recipient it was asked about. */
+	matched: boolean;
 }
 
 interface QueuedRecipient {
 	id: string;
 	journal: string | null;
+	/**
+	 * The session instance the sender addressed this leg to: captured where the sender resolved the address
+	 * (`QueuedSendOptions.toInstances`), or the `toInstance` its delivery carries. Never read from the registry
+	 * here. Undefined: not addressed (yet), and such a leg answers nobody.
+	 */
+	address: string | undefined;
+	/**
+	 * The leg's delivery ended: received (its sent mark is recorded in the same step), failed, or its reservation
+	 * closed. An ended leg is no longer pending, so a reply is counted pending or sent, never both.
+	 */
+	ended: boolean;
 	done: PromiseWithResolvers<void>;
 	matchAlias?: PersistedJournalAliasMatch;
 	probes?: Map<string, AliasProbe>;
@@ -180,6 +224,7 @@ interface QueuedSend {
 	broadcast: boolean;
 	targets: Map<string, QueuedRecipient>;
 	wakeRelay: boolean;
+	run?: IrcSendRun;
 }
 
 function inOrder<T>(tails: Map<string, Promise<void>>, key: string, run: () => Promise<T>): Promise<T> {
@@ -194,8 +239,11 @@ function inOrder<T>(tails: Map<string, Promise<void>>, key: string, run: () => P
 
 /** Public surface of the process-global IRC bus, implemented locally on main and by a proxy in workers. */
 export interface IrcBusApi {
-	/** Fire-and-forget delivery; the receipt reports how the message reached the recipient. */
-	send(msg: IrcSend, orderedSignal?: AbortSignal): Promise<IrcDeliveryReceipt>;
+	/**
+	 * Fire-and-forget delivery; the receipt reports how the message reached the recipient. With `onKept`, a message
+	 * the bus kept for the recipient's next read reports, once, whether a read took it or the bus dropped it unread.
+	 */
+	send(msg: IrcSend, orderedSignal?: AbortSignal, onKept?: KeptMessageFate): Promise<IrcDeliveryReceipt>;
 	/**
 	 * Superseded for wake-turn ownership. This checks only sender, recipient, and time, including progress; with
 	 * `toInstance`, only a send to that session instance of `to` (or one addressed by name) counts.
@@ -209,12 +257,28 @@ export interface IrcBusApi {
 	 * a run whose send went to that session instance of `to` (or was addressed by name) counts.
 	 */
 	sentRunsSince(from: string, to: string, sinceTs: number, sessionKey: string, toInstance?: string): number[];
-	/** Agents `from` messaged directly at or after `sinceTs` that have not answered since. */
-	unansweredSends(from: string, sinceTs: number): UnansweredSend[];
+	/**
+	 * Agents `from` messaged directly at or after `sinceTs` that have not answered since; with `fromInstance`, only
+	 * the questions that session instance of `from` asked (or that were sent by name), answered toward it.
+	 */
+	unansweredSends(from: string, sinceTs: number, fromInstance?: string): UnansweredSend[];
 	/** Reserve one sequence for all legs before discovery or revival. */
 	trackQueuedSend(from: string, targets: string[], settled: Promise<void>, options?: QueuedSendOptions): number;
-	/** Pending explicit replies to this recipient from the turn starting at `sinceTs`. */
+	/**
+	 * Every explicit reply `from` queued for `to` at or after `sinceTs` that is still being delivered, whatever run
+	 * queued it: what a later message to `to` waits behind, so one sender's messages to one recipient keep their
+	 * order. It does not say whether a reply is the wake turn's: use `repliesSince` with `isOwnRunEvent`.
+	 */
 	pendingReplyDeliveries(from: string, to: string, sinceTs: number): Promise<void>[];
+	/**
+	 * What runs in this session sent `to`, and queued for it still in delivery, at or after `sinceTs`, read in one
+	 * step so no delivery lands between the two: `sent` is {@link sentRunsSince}; `queued` holds the runs whose
+	 * reply to `to` is still in the queue, addressed to `to`'s session instance `toInstance` (or, without one, to
+	 * any instance). A queued leg whose address was never resolved answers nobody, and a leg leaves `queued` in
+	 * the step its sent mark is recorded. Check each run with `isOwnRunEvent`; a send queued with no run counts
+	 * for none.
+	 */
+	repliesSince(from: string, to: string, sinceTs: number, sessionKey: string, toInstance?: string): ReplyRuns;
 	onQueuedSendSettled(to: string, listener: () => void): () => void;
 	/** Block until a message for `agentId` that `filter` accepts arrives; null on timeout. */
 	wait(
@@ -229,6 +293,12 @@ export interface IrcBusApi {
 	 * own session-instance id, only one addressed to it (or to the name alone).
 	 */
 	take(agentId: string, from?: string, instanceId?: string): IrcMessage | undefined;
+	/**
+	 * Take back an unread message from `from` that this bus kept for `agentId`, whose body holds `bodyIncludes`:
+	 * for a sender that replaces what it said. Its fate is the fate of any copy nobody read, and the answer says
+	 * whether one went.
+	 */
+	retract(agentId: string, messageId: string): boolean;
 	/** Unread count for the local Agent Hub overlay. */
 	unreadCount(agentId: string): number;
 	/**
@@ -251,6 +321,12 @@ export interface IrcBusApi {
 	holdSentMarks(agentId: string): () => void;
 }
 
+/**
+ * The bus without `send`. It is a type of the same bus object, not a separate object: a holder of this type can
+ * read marks, take and wait for messages, and hold sent marks, but cannot send a message.
+ */
+export type IrcBusReads = Omit<IrcBusApi, "send">;
+
 export class IrcBus implements IrcBusApi {
 	static #global: IrcBusApi | undefined;
 
@@ -262,12 +338,19 @@ export class IrcBus implements IrcBusApi {
 		return IrcBus.#global;
 	}
 
-	/** Install the process-global bus. Worker bootstrap only. */
+	/**
+	 * Install the process-global bus. Worker bootstrap only. A bus it replaces is read no more: each message it kept
+	 * reached no one, so it drops them and tells each one's sender ({@link KeptMessageFate}), and it keeps nothing
+	 * after that — a send still in flight through it when it is replaced tells its sender the same, instead of
+	 * leaving the one copy of a report in a mailbox nobody reads.
+	 */
 	static installGlobal(api: IrcBusApi): void {
+		const previous = IrcBus.#global;
 		IrcBus.#replaceGlobal(api);
+		if (previous instanceof IrcBus && previous !== api) previous.#retire();
 	}
 
-	/** Reset the global bus. Test-only. */
+	/** Reset the global bus. Test-only: the bus it replaces keeps its mailboxes and tells no sender anything. */
 	static resetGlobalForTests(): void {
 		IrcBus.#replaceGlobal(undefined);
 	}
@@ -280,6 +363,19 @@ export class IrcBus implements IrcBusApi {
 		const previous = IrcBus.#global;
 		if (previous instanceof IrcBus && previous !== next) previous.#unsubscribe();
 		IrcBus.#global = next;
+	}
+
+	/** Retire this bus: it keeps nothing from here on, and drops what it kept. */
+	#retire(): void {
+		this.#retired = true;
+		this.#dropKept();
+	}
+
+	/** Drop every message this bus kept, each sender told it was dropped unread. */
+	#dropKept(): void {
+		const mailboxes = [...this.#mailboxes.values()];
+		this.#mailboxes.clear();
+		for (const message of mailboxes.flat()) this.#settleKept(message, false);
 	}
 
 	/**
@@ -307,6 +403,10 @@ export class IrcBus implements IrcBusApi {
 	readonly #registry: AgentRegistryApi;
 	readonly #lifecycle: () => AgentLifecycleApi;
 	readonly #mailboxes = new Map<string, IrcMessage[]>();
+	/** Whether another bus replaced this one ({@link IrcBus.installGlobal}): it keeps no message after that. */
+	#retired = false;
+	/** What each kept message's sender is told once a read takes it or the bus drops it ({@link KeptMessageFate}). */
+	readonly #keptFates = new WeakMap<IrcMessage, KeptMessageFate>();
 	readonly #waiters = new Map<string, IrcWaiter[]>();
 	/** The latest successful non-progress send per `from` → `to`; see {@link sentSince}. */
 	readonly #lastSent = new Map<string, Map<string, SendMark>>();
@@ -357,12 +457,38 @@ export class IrcBus implements IrcBusApi {
 	 * sent to that agent, so delivery, the receipt and the reply bookkeeping
 	 * all name the agent that received it.
 	 */
-	async send({ sequence, run, ...msg }: IrcSend, orderedSignal?: AbortSignal): Promise<IrcDeliveryReceipt> {
+	async send(
+		msg: IrcSend,
+		orderedSignal?: AbortSignal,
+		onKept?: KeptMessageFate,
+		onReceipt?: (receipt: IrcDeliveryReceipt) => void,
+	): Promise<IrcDeliveryReceipt> {
+		const receipt = await this.#send(msg, orderedSignal, onKept);
+		// Told on this thread before the send returns, so what it settles from the receipt is settled for anyone who
+		// holds the receipt: the agents service settles a worker report's claim from it.
+		try {
+			onReceipt?.(receipt);
+		} catch (error) {
+			logger.warn("IrcBus: a send's receipt hook threw", {
+				to: receipt.to,
+				error: error instanceof Error ? error.message : String(error),
+			});
+		}
+		return receipt;
+	}
+
+	async #send(
+		{ sequence, run, ...msg }: IrcSend,
+		orderedSignal?: AbortSignal,
+		onKept?: KeptMessageFate,
+	): Promise<IrcDeliveryReceipt> {
 		const queued = sequence === undefined ? undefined : this.#queuedSends.get(sequence);
 		const leg = queued?.from === msg.from ? queued.targets.get(msg.to) : undefined;
 		if (sequence !== undefined && !leg) {
 			return { to: msg.to, outcome: "failed", error: "Message reservation has closed." };
 		}
+		// The leg is addressed as its delivery says, which carries the address its sender captured.
+		if (leg && msg.toInstance !== undefined) leg.address = msg.toInstance;
 		try {
 			// A caller that did not record the instance ids where its send started has them recorded here, as the
 			// send enters the bus; resolving the name first repairs a record whose transcript a live session here runs.
@@ -376,7 +502,10 @@ export class IrcBus implements IrcBusApi {
 				to: resolved,
 				...(toInstance !== undefined ? { toInstance } : {}),
 				...(fromInstance !== undefined ? { fromInstance } : {}),
-				id: Snowflake.next(),
+				// Read here from whatever holds the sender's name, not stamped where the send started: it names
+				// no conversation for sure (`IrcMessage.fromInstanceGuessed`).
+				...(msg.fromInstance === undefined && fromInstance !== undefined ? { fromInstanceGuessed: true } : {}),
+				id: msg.id ?? Snowflake.next(),
 				ts: queued?.at ?? Date.now(),
 			};
 			const mark: SendMark = {
@@ -386,7 +515,13 @@ export class IrcBus implements IrcBusApi {
 				...(message.toInstance !== undefined ? { toInstance: message.toInstance } : {}),
 			};
 			const hold = this.#sentMarkHolds.get(message.from);
-			const flight: InFlightSend = { from: message.from, to: message.to, fromForgotten: false, toForgotten: false };
+			const flight: InFlightSend = {
+				from: message.from,
+				to: message.to,
+				fromForgotten: false,
+				toForgotten: false,
+				...(onKept ? { onKept } : {}),
+			};
 			this.#inFlight.add(flight);
 			let receipt: IrcDeliveryReceipt;
 			try {
@@ -412,7 +547,10 @@ export class IrcBus implements IrcBusApi {
 			}
 			return receipt;
 		} finally {
-			leg?.done.resolve();
+			if (leg) {
+				leg.ended = true;
+				leg.done.resolve();
+			}
 		}
 	}
 
@@ -465,8 +603,9 @@ export class IrcBus implements IrcBusApi {
 	 * rows, and in the sent and progress rows of every agent not live; each row
 	 * left empty; its mailbox; and its pending waits, which end with `null` as a
 	 * timeout does. A live agent (`running` or `idle`: it has a session) keeps
-	 * its marks, mail and waits, as a turn of it may still read them: the
-	 * wake-turn relay asks {@link sentSince} after the turn has gone idle. For
+	 * its marks, mail and waits, as a turn of it may still read them after the
+	 * turn has gone idle: the wake-turn relay asks {@link repliesSince} (a worker
+	 * older than this bus asks {@link sentSince}). For
 	 * the same reason a live sender keeps its sent and progress marks for the
 	 * forgotten agent, so a waker that parked during the turn that answered it
 	 * is not sent that answer again, which would revive it; those go once the
@@ -493,7 +632,10 @@ export class IrcBus implements IrcBusApi {
 				if (marks.delete(agentId) && marks.size === 0) table.delete(from);
 			}
 		}
+		const mailbox = this.#mailboxes.get(agentId);
 		this.#mailboxes.delete(agentId);
+		// A kept message dropped unread reached no one: its sender learns that (a report hands its claim back).
+		for (const message of mailbox ?? []) this.#settleKept(message, false);
 		const waiters = this.#waiters.get(agentId);
 		this.#waiters.delete(agentId);
 		for (const waiter of waiters ?? []) waiter.cancel();
@@ -506,8 +648,9 @@ export class IrcBus implements IrcBusApi {
 	/**
 	 * Keep `agentId`'s sent and progress marks until the returned release
 	 * runs, whether the agent stays live or not: the task executor holds them
-	 * through a wake turn, whose relay asks {@link sentSince} once the turn's
-	 * owned work has settled, and the idle TTL can park the agent before then.
+	 * through a wake turn, whose relay asks {@link repliesSince} (an older
+	 * worker's asks {@link sentSince}) once the turn's owned work has settled,
+	 * and the idle TTL can park the agent before then.
 	 * Without the hold, forgetting the parked agent drops its mark of the
 	 * answer it sent its waker, and the relay sends that answer again, reviving
 	 * a parked waker. The last release forgets what a forgotten agent kept;
@@ -562,7 +705,7 @@ export class IrcBus implements IrcBusApi {
 		from: string,
 		targets: string[],
 		settled: Promise<void>,
-		{ broadcast = false, sessionFileHint, lookupRoot, wakeRelay = false }: QueuedSendOptions = {},
+		{ broadcast = false, sessionFileHint, lookupRoot, wakeRelay = false, run, toInstances }: QueuedSendOptions = {},
 	): number {
 		const legs = new Map<string, QueuedRecipient>();
 		for (const target of targets) {
@@ -570,16 +713,19 @@ export class IrcBus implements IrcBusApi {
 			legs.set(target, {
 				id: ref?.id ?? target,
 				journal: ref?.sessionFile ?? null,
+				address: toInstances && Object.hasOwn(toInstances, target) ? toInstances[target] : undefined,
+				ended: false,
 				done: Promise.withResolvers<void>(),
 				matchAlias:
 					!ref && sessionFileHint ? persistedJournalAliasMatcher(sessionFileHint, target, lookupRoot) : undefined,
 			});
 		}
 		const seq = ++this.#sendSeq;
-		this.#queuedSends.set(seq, { from, at: Date.now(), broadcast, wakeRelay, targets: legs });
+		this.#queuedSends.set(seq, { from, at: Date.now(), broadcast, wakeRelay, targets: legs, run });
 		const finish = () => {
 			this.#queuedSends.delete(seq);
 			for (const [target, leg] of legs) {
+				leg.ended = true;
 				leg.done.resolve();
 				if (broadcast) continue;
 				const recipients = new Set(leg.probes?.keys());
@@ -602,6 +748,12 @@ export class IrcBus implements IrcBusApi {
 		}
 	}
 
+	/**
+	 * Whether leg `target` of a queued send goes to `to`. `wait` is set while it may (ordering waits on it) and
+	 * settles when the leg's delivery ends, also while an alias probe of it is still running. `resolved` is set once
+	 * the leg is known to go to `to`: at once for a leg addressed to `to`, and for a leg that may be an alias of
+	 * `to` only after its probe matched. Undefined: it does not go to `to`.
+	 */
 	#deliveryTo(
 		from: string,
 		target: string,
@@ -609,48 +761,81 @@ export class IrcBus implements IrcBusApi {
 		to: string,
 		journal: string | null,
 		mayBeAlias: boolean,
-	): Promise<void> | undefined {
+	): { wait: Promise<void>; resolved: boolean } | undefined {
 		const ref = this.#registry.get(target);
-		if (samePersistedPeer(ref?.id ?? leg.id, to, ref?.sessionFile ?? leg.journal, journal)) return leg.done.promise;
+		if (samePersistedPeer(ref?.id ?? leg.id, to, ref?.sessionFile ?? leg.journal, journal)) {
+			return { wait: leg.done.promise, resolved: true };
+		}
 		const matchAlias = leg.matchAlias;
 		if (ref || !mayBeAlias || !journal || !matchAlias) return undefined;
 		const probes = (leg.probes ??= new Map());
 		const cached = probes.get(to);
-		if (cached?.journal === journal) return cached.missed ? undefined : cached.wait;
+		if (cached?.journal === journal)
+			return cached.missed ? undefined : { wait: cached.wait, resolved: cached.matched };
 		const probe: AliasProbe = {
 			journal,
 			missed: false,
-			wait: matchAlias(journal)
-				.catch(() => false)
-				.then(matches => {
-					const bound = this.#registry.get(target);
-					if (bound ? samePersistedPeer(bound.id, to, bound.sessionFile, journal) : matches) {
-						return leg.done.promise;
-					}
-					probe.missed = true;
-					this.#notifyQueuedSendChanged(from, to);
-				}),
+			matched: false,
+			// The leg's end ends the wait too: a settled leg is in flight no longer, whether or not its alias resolved.
+			wait: Promise.race([
+				leg.done.promise,
+				matchAlias(journal)
+					.catch(() => false)
+					.then(matches => {
+						const bound = this.#registry.get(target);
+						if (bound ? samePersistedPeer(bound.id, to, bound.sessionFile, journal) : matches) {
+							probe.matched = true;
+							return leg.done.promise;
+						}
+						probe.missed = true;
+						this.#notifyQueuedSendChanged(from, to);
+					}),
+			]),
 		};
 		probes.set(to, probe);
-		return probe.wait;
+		return { wait: probe.wait, resolved: false };
 	}
 
 	pendingReplyDeliveries(from: string, to: string, sinceTs: number): Promise<void>[] {
-		return this.#replyDeliveries(from, to, sinceTs);
+		return this.#pendingReplies(from, to, sinceTs).map(reply => reply.wait);
 	}
 
-	#replyDeliveries(from: string, to: string, sinceTs: number, afterSequence?: number): Promise<void>[] {
-		const deliveries: Promise<void>[] = [];
+	repliesSince(from: string, to: string, sinceTs: number, sessionKey: string, toInstance?: string): ReplyRuns {
+		// A run that queued several instances of `to` counts once.
+		const queued = new Set<number>();
+		for (const reply of this.#pendingReplies(from, to, sinceTs)) {
+			const run = reply.queued.run;
+			// A leg not known to go to `to` (a speculative alias wait), or never addressed, answers nobody; one
+			// addressed to another session instance of `to` does not answer this one (`markTo`).
+			if (run?.sessionKey !== sessionKey || !reply.resolved || reply.leg.address === undefined) continue;
+			if (markTo({ toInstance: reply.leg.address }, toInstance)) queued.add(run.run);
+		}
+		return { sent: this.sentRunsSince(from, to, sinceTs, sessionKey, toInstance), queued: [...queued] };
+	}
+
+	/**
+	 * Each leg of a queued explicit reply from `from` to `to` whose delivery has not ended ({@link #deliveryTo}). A
+	 * leg that was received is in the sent tables instead ({@link QueuedRecipient.ended}). Ordering waits on every
+	 * such leg; ownership asks only the resolved ones.
+	 */
+	#pendingReplies(
+		from: string,
+		to: string,
+		sinceTs: number,
+		afterSequence?: number,
+	): Array<{ queued: QueuedSend; leg: QueuedRecipient; wait: Promise<void>; resolved: boolean }> {
+		const replies: Array<{ queued: QueuedSend; leg: QueuedRecipient; wait: Promise<void>; resolved: boolean }> = [];
 		const ref = this.#registry.get(to);
 		for (const [seq, queued] of this.#queuedSends) {
 			if (queued.from !== from || queued.broadcast || queued.at < sinceTs) continue;
 			if (afterSequence === undefined ? queued.wakeRelay : seq <= afterSequence) continue;
 			for (const [target, leg] of queued.targets) {
-				const wait = this.#deliveryTo(from, target, leg, to, ref?.sessionFile ?? null, Boolean(ref?.session));
-				if (wait) deliveries.push(wait);
+				if (leg.ended) continue;
+				const delivery = this.#deliveryTo(from, target, leg, to, ref?.sessionFile ?? null, Boolean(ref?.session));
+				if (delivery) replies.push({ queued, leg, ...delivery });
 			}
 		}
-		return deliveries;
+		return replies;
 	}
 
 	async #waitForEarlierSends(message: IrcMessage, sequence: number, recipient: QueuedRecipient): Promise<void> {
@@ -664,7 +849,7 @@ export class IrcBus implements IrcBusApi {
 				const wait =
 					leg.id === recipient.id
 						? leg.done.promise
-						: this.#deliveryTo(earlier.from, target, leg, message.to, journal, Boolean(ref?.session));
+						: this.#deliveryTo(earlier.from, target, leg, message.to, journal, Boolean(ref?.session))?.wait;
 				if (wait) deliveries.push(wait);
 			}
 		}
@@ -690,25 +875,34 @@ export class IrcBus implements IrcBusApi {
 	 * an explicit message answers it (a job settling the turn that sent the
 	 * progress must not). "Since" is by send order, not timestamp, so an answer
 	 * to an earlier question never settles a later one sent within the same
-	 * millisecond.
+	 * millisecond. With `fromInstance`, the asking session instance of `from`:
+	 * a question another conversation of the name asked is not its own, and an
+	 * answer, a progress note or a reply in delivery addressed to another
+	 * conversation of the name neither answers it nor promises it a reply
+	 * (`markTo`).
 	 */
-	unansweredSends(from: string, sinceTs: number): UnansweredSend[] {
+	unansweredSends(from: string, sinceTs: number, fromInstance?: string): UnansweredSend[] {
 		const sends = this.#lastDirect.get(from);
 		if (!sends) return [];
 		const unanswered: UnansweredSend[] = [];
 		for (const [to, sent] of sends) {
 			if (sent.ts < sinceTs) continue;
-			// An answer counts only toward the session instance that asked (`markTo`).
+			if (fromInstance !== undefined && sent.fromInstance !== undefined && sent.fromInstance !== fromInstance) {
+				continue;
+			}
+			// An answer counts only toward the session instance that asked (`markTo`); a question sent by name, only
+			// toward the asker's.
+			const asker = sent.fromInstance ?? fromInstance;
 			const after = (table: Map<string, Map<string, SendMark>>) => {
 				const reply = table.get(to)?.get(from);
-				return markTo(reply, sent.fromInstance) && (reply?.seq ?? 0) > sent.seq;
+				return markTo(reply, asker) && (reply?.seq ?? 0) > sent.seq;
 			};
 			const promised = after(this.#lastProgress);
 			if (after(this.#lastSent) || (!promised && after(this.#lastJobReply))) continue;
 			const row: UnansweredSend = { to, sentAt: sent.ts, promised };
-			if (this.#replyDeliveries(to, from, Number.NEGATIVE_INFINITY, sent.seq).length > 0) {
-				row.pendingReply = true;
-			}
+			// A leg not addressed yet may still be for the asker (`markTo`).
+			const inDelivery = this.#pendingReplies(to, from, Number.NEGATIVE_INFINITY, sent.seq);
+			if (inDelivery.some(reply => markTo({ toInstance: reply.leg.address }, asker))) row.pendingReply = true;
 			unanswered.push(row);
 		}
 		return unanswered;
@@ -820,13 +1014,17 @@ export class IrcBus implements IrcBusApi {
 			// The wait ended (timed out, aborted, or its signal fired) while admission was in flight: the message
 			// never reached it, so `waiter.resolve` below would be a no-op and the body would be lost. Keep it in
 			// the mailbox for a later wait/inbox and report failure, so the sender is not told of a delivery that
-			// did not happen.
+			// did not happen. The error says which it was: a bus another replaced keeps nothing, and a kept copy
+			// the recipient's next read returns.
 			if (!waiter.active()) {
-				this.#enqueue(message);
+				const kept = this.#enqueue(message, flight.onKept);
 				return {
 					to: message.to,
 					outcome: "failed",
-					error: `Agent "${message.to}"'s wait ended before the message was delivered; it was kept for a later read.`,
+					error:
+						`Agent "${message.to}"'s wait ended before the message was delivered; ` +
+						(kept ? "it was kept for a later read." : "no mailbox kept it."),
+					...(kept ? { kept: true as const } : {}),
 				};
 			}
 			waiter.resolve(message);
@@ -863,13 +1061,17 @@ export class IrcBus implements IrcBusApi {
 			// Live hand-off failed (e.g. recipient disposed mid-shutdown): buffer
 			// the message so a later `wait`/`inbox` from the recipient can still
 			// pick it up. The receipt stays "failed" — the recipient has not
-			// seen it. A recipient forgotten during this delivery and not live
-			// again keeps no mailbox (see forgetAgent), so nothing is buffered.
-			if (!flight.toForgotten || isLive(this.#registry.get(message.to))) this.#enqueue(message);
+			// seen it — and says it was kept. A recipient forgotten during this
+			// delivery and not live again keeps no mailbox (see forgetAgent), so
+			// nothing is buffered; neither does a bus another replaced, which
+			// nothing reads any more (see installGlobal).
+			const kept = !this.#retired && (!flight.toForgotten || isLive(this.#registry.get(message.to)));
+			if (kept) this.#enqueue(message, flight.onKept);
 			return {
 				to: message.to,
 				outcome: "failed",
 				error: error instanceof Error ? error.message : String(error),
+				...(kept ? { kept: true as const } : {}),
 			};
 		}
 	}
@@ -967,24 +1169,73 @@ export class IrcBus implements IrcBusApi {
 		);
 	}
 
+	/**
+	 * Take back the unread message `messageId` of `agentId`'s, and answer whether one was there. The sender names
+	 * the message it sent ({@link IrcSend.id}), so it takes back its own and nothing else: text of its own words
+	 * reaches other senders and other messages of its own.
+	 */
+	retract(agentId: string, messageId: string): boolean {
+		const mailbox = this.#mailboxes.get(agentId);
+		if (!mailbox) return false;
+		const index = mailbox.findIndex(message => message.id === messageId);
+		if (index === -1) return false;
+		const [message] = mailbox.splice(index, 1);
+		if (mailbox.length === 0) this.#mailboxes.delete(agentId);
+		if (message) this.#settleKept(message, false);
+		return true;
+	}
+
 	/** Unread count for the local Agent Hub overlay. */
 	unreadCount(agentId: string): number {
 		return this.#mailboxes.get(agentId)?.length ?? 0;
 	}
 
-	#enqueue(message: IrcMessage): void {
+	/**
+	 * Keep `message` for `message.to`'s next read, and return whether this bus kept it. A bus another replaced keeps
+	 * nothing ({@link IrcBus.installGlobal}): nothing reads it any more, so the sender is told at once that its copy
+	 * reached no one, as it is for a copy this bus drops.
+	 */
+	#enqueue(message: IrcMessage, onKept?: KeptMessageFate): boolean {
+		if (this.#retired) {
+			if (onKept) {
+				this.#keptFates.set(message, onKept);
+				this.#settleKept(message, false);
+			}
+			return false;
+		}
 		let mailbox = this.#mailboxes.get(message.to);
 		if (!mailbox) {
 			mailbox = [];
 			this.#mailboxes.set(message.to, mailbox);
 		}
 		mailbox.push(message);
+		if (onKept) this.#keptFates.set(message, onKept);
 		if (mailbox.length > MAILBOX_CAP) {
 			const dropped = mailbox.shift();
-			logger.debug("IrcBus: mailbox full, dropped oldest message", {
+			// A message nobody read and nobody can read again: its sender is told through its kept fate, and the
+			// loss is said out loud, never left in debug.
+			logger.warn("IrcBus: mailbox full, dropped oldest message", {
 				agentId: message.to,
 				droppedId: dropped?.id,
 				droppedFrom: dropped?.from,
+			});
+			if (dropped) this.#settleKept(dropped, false);
+		}
+		return true;
+	}
+
+	/** Tell a kept message's sender, once, whether a read took it (`read`) or the bus dropped it unread. */
+	#settleKept(message: IrcMessage, read: boolean): void {
+		const fate = this.#keptFates.get(message);
+		if (!fate) return;
+		this.#keptFates.delete(message);
+		try {
+			fate(read);
+		} catch (error) {
+			logger.warn("IrcBus: a kept message's sender could not be told its fate", {
+				id: message.id,
+				read,
+				error: error instanceof Error ? error.message : String(error),
 			});
 		}
 	}
@@ -1023,6 +1274,7 @@ export class IrcBus implements IrcBusApi {
 		if (index === -1) return undefined;
 		const [message] = mailbox.splice(index, 1);
 		if (mailbox.length === 0) this.#mailboxes.delete(agentId);
+		if (message) this.#settleKept(message, true);
 		return message;
 	}
 
@@ -1053,4 +1305,17 @@ export class IrcBus implements IrcBusApi {
 			logger.debug("IrcBus: main UI relay failed", { to: message.to, error: String(error) });
 		}
 	}
+}
+
+/** The process-global bus ({@link IrcBus.global}) as {@link IrcBusReads}: for code that reads the bus and does not send. */
+export function ircBusReads(): IrcBusReads {
+	return IrcBus.global();
+}
+
+/**
+ * A sender for a woken subagent's relay to its waker: each call sends `msg` on the process-global bus that is
+ * installed at the time of the call ({@link IrcBus.global}). The relay binds it once and sends only through it.
+ */
+export function wakeRelaySender(): IrcBusApi["send"] {
+	return (msg, orderedSignal, onKept) => IrcBus.global().send(msg, orderedSignal, onKept);
 }

@@ -8,7 +8,7 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import type { ModelUsageEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
-import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { type SessionJournalView, SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 
 let session: AgentSession | undefined;
 let authStorage: AuthStorage | undefined;
@@ -129,7 +129,7 @@ function failedCompletion(usage: ai.Usage): ai.AssistantMessage {
 }
 
 /** The `model_usage` journal entries title generation wrote. */
-function titleUsageEntries(manager: SessionManager): ModelUsageEntry[] {
+function titleUsageEntries(manager: SessionJournalView): ModelUsageEntry[] {
 	return manager
 		.getEntries()
 		.filter((entry): entry is ModelUsageEntry => entry.type === "model_usage" && entry.purpose === "title");

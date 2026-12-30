@@ -13,15 +13,15 @@ import type { ExtensionRunner } from "../extensibility/extensions";
 import { outputMeta } from "../tools/output-meta";
 import { clampTimeout } from "../tools/tool-timeouts";
 import type { BashExecutionMessage } from "./messages";
-import { LeftTranscriptWriteError, SessionEntryRefusedError, type SessionManager } from "./session-manager";
+import { LeftTranscriptWriteError, SessionEntryRefusedError, type SessionJournalView } from "./session-manager";
 
 import { cfgToolsMaxTimeout } from "../tools/settings";
 
 /** Destination that owns a bash result after a session or branch transition. */
 export type BashAppendDestination =
-	| { kind: "current"; manager: SessionManager }
-	| { kind: "detached"; manager: SessionManager }
-	| { kind: "branch"; manager: SessionManager; parentId: string | null };
+	| { kind: "current"; manager: SessionJournalView }
+	| { kind: "detached"; manager: SessionJournalView }
+	| { kind: "branch"; manager: SessionJournalView; parentId: string | null };
 
 /** Reference-counted session target captured when a bash execution starts. */
 export interface BashSessionTarget {
@@ -52,7 +52,7 @@ export interface LostBashResult {
 /** A Bash result appended to a session's journal: the manager and the entry that hold it. */
 export interface WrittenBashResult {
 	command: string;
-	manager: SessionManager;
+	manager: SessionJournalView;
 	entryId: string;
 }
 
@@ -104,7 +104,7 @@ export interface BashSessionTransition {
 	oldSessionId: string;
 	oldSessionFile: string | undefined;
 	oldLeafId: string | null;
-	detachedManager: SessionManager | undefined;
+	detachedManager: SessionJournalView | undefined;
 	resolveOld: ((destination: BashAppendDestination) => void) | undefined;
 	resolveNew: (destination: BashAppendDestination) => void;
 }
@@ -112,7 +112,7 @@ export interface BashSessionTransition {
 /** Capabilities the bash runner borrows from its owning session. */
 export interface BashRunnerHost {
 	agent: Agent;
-	sessionManager: SessionManager;
+	sessionManager: SessionJournalView;
 	settings: Settings;
 	extensionRunner(): ExtensionRunner | undefined;
 	isStreaming(): boolean;
@@ -355,7 +355,7 @@ export class BashRunner {
 	/** Snapshots the owner of in-flight bash before a session or branch transition. */
 	beginSessionTransition(options?: { persistDetached?: boolean }): BashSessionTransition {
 		const oldTarget = this.#sessionTarget;
-		let detachedManager: SessionManager | undefined;
+		let detachedManager: SessionJournalView | undefined;
 		let resolveOld: ((destination: BashAppendDestination) => void) | undefined;
 		if (oldTarget.refs > 0) {
 			detachedManager = this.#host.sessionManager.cloneCurrentSession({ persist: options?.persistDetached });
@@ -481,10 +481,10 @@ export class BashRunner {
 	 * logs none itself, and the live journal's persistence observers (the terminal, an RPC or ACP client) hear it as
 	 * events a session transition left unwritten. Ends when the detached journal's close settles.
 	 */
-	#reportDetachedFailures(target: BashSessionTarget, detached: SessionManager): void {
+	#reportDetachedFailures(target: BashSessionTarget, detached: SessionJournalView): void {
 		const sessionFile = detached.getSessionFile();
 		if (!sessionFile) return;
-		const live = this.#host.sessionManager;
+		const live: SessionJournalView = this.#host.sessionManager;
 		detached.leaveFailureReportsToOwner();
 		target.stopReports = detached.onPersistenceError(error => {
 			// A write can fail inside the append, before the entry it holds is in `detachedEntries`.
@@ -504,7 +504,7 @@ export class BashRunner {
 	 * before gets, and the close's error goes to the caller that released it last. A close that stores every result
 	 * names none.
 	 */
-	async #closeDetached(target: BashSessionTarget, detached: SessionManager): Promise<void> {
+	async #closeDetached(target: BashSessionTarget, detached: SessionJournalView): Promise<void> {
 		const entries = target.detachedEntries ?? [];
 		target.detachedEntries = undefined;
 		try {
@@ -530,7 +530,7 @@ export class BashRunner {
 			case "detached":
 				return { manager: destination.manager, entryId: destination.manager.appendMessage(message) };
 			case "branch": {
-				const entryId = destination.manager.appendMessageToBranch(message, destination.parentId);
+				const entryId = destination.manager.appendMessageKeepingLeaf(message, destination.parentId);
 				destination.parentId = entryId;
 				return { manager: destination.manager, entryId };
 			}
