@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed a background command whose redirection open waits (`cmd < fifo &` in the bash shell) holding the shell's other pipes, and descriptors its own redirections close, until the open finished; a bad redirection after that open no longer leaves the FIFO's reader waiting forever.
+
 ## [19.9.0] - 2026-12-29
 
 ### Added

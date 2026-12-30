@@ -13,7 +13,7 @@ use std::{
 use bstr::{BString, ByteSlice};
 use parking_lot::Mutex;
 
-use super::{Scope, State, process_umask};
+use super::{Scope, State, Sweep, process_umask};
 use crate::{
 	bash::{
 		ChildRedir, ChildRedirs, CmdTag, EnvView, ExitStatus, ExtProc, File, FileKind, JobId,
@@ -488,6 +488,461 @@ fn failures_left_to_the_process_are_its_own_message_and_status() {
 		std::fs::read_to_string(&err).unwrap(),
 		"test: /nonexistent/prog: No such file or directory\n"
 	);
+	std::fs::remove_file(&err).unwrap();
+}
+
+/// A process whose redirection open waits (a FIFO with no other end) holds
+/// none of the host's close-on-exec descriptors meanwhile: a pipe's reader
+/// in the host gets end of file once the host closes the write end (here
+/// close-on-exec at fd 100 or above, as a pump's end is), while the open
+/// still waits. bash's child holds none either. `sweep` is where the child's
+/// sweep starts ([`Sweep`]): the counting loop must reach past fd 16, and
+/// the walk must find an fd wherever it is.
+fn waiting_open_holds_no_host_descriptor(sweep: Sweep) {
+	waiting_open_holds_no_host_descriptor_at(sweep, false, 100, None);
+}
+
+/// [`waiting_open_holds_no_host_descriptor`], with the write end at fd
+/// `from` or above, the host's descriptor directory unreadable before the
+/// fork where `unlisted` ([`super::force_unlisted`]), and, where `lowered`,
+/// the soft descriptor limit lowered to it once the write end is open,
+/// until the process has ended.
+fn waiting_open_holds_no_host_descriptor_at(
+	sweep: Sweep,
+	unlisted: bool,
+	from: i32,
+	lowered: Option<libc::rlim_t>,
+) {
+	use std::{
+		io::Read,
+		os::fd::{AsRawFd, FromRawFd, OwnedFd},
+	};
+
+	/// A wait that only names a hang: the end of file comes at once, or
+	/// never while the open waits.
+	const HANG: Duration = Duration::from_secs(60);
+	let fifo = temp_path(&format!("held-fifo-{sweep:?}-{unlisted}-{from}"));
+	let c = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+	// SAFETY: mkfifo with a valid C path.
+	assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0, "mkfifo");
+	let (mut reader, writer) = std::io::pipe().unwrap();
+	// SAFETY: F_DUPFD_CLOEXEC on a descriptor this test owns makes a new one.
+	let high = unsafe { libc::fcntl(writer.as_raw_fd(), libc::F_DUPFD_CLOEXEC, from) };
+	assert!(high >= from, "F_DUPFD_CLOEXEC: {}", io::Error::last_os_error());
+	// SAFETY: `high` is a new descriptor nothing else owns.
+	let high = unsafe { OwnedFd::from_raw_fd(high) };
+	drop(writer);
+	let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+	// SAFETY: getrlimit writes one rlimit into `limit`.
+	assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &raw mut limit) }, 0, "getrlimit");
+	if let Some(cur) = lowered {
+		let low = libc::rlimit { rlim_cur: cur, ..limit };
+		// SAFETY: setrlimit reads one rlimit.
+		assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &raw const low) }, 0, "setrlimit");
+	}
+	let env = EnvView::default();
+	let s = NativeSpawner::default();
+	let a = argv(&["/bin/true"]);
+	let mut sp = spec(&a, &env, NEW);
+	sp.redirs = Some(ChildRedirs {
+		list:      vec![child_open(&[0], &fifo, OpenFlags::READ)],
+		exec_diag: BString::from("test: /bin/true: "),
+	});
+	super::force_sweep(sweep);
+	super::force_unlisted(unlisted);
+	let spawned = s.spawn(sp);
+	super::force_unlisted(false);
+	super::force_sweep(Sweep::CloseRange);
+	let mut p = spawned.expect("spawn");
+	drop(high);
+	let (tx, eof) = std::sync::mpsc::channel();
+	thread::spawn(move || {
+		let mut rest = Vec::new();
+		let _ = tx.send(reader.read_to_end(&mut rest).map(|_| rest));
+	});
+	// Another test's child holds a copy of the write end only until its exec.
+	let got = eof.recv_timeout(HANG);
+	// Let the open go in any case.
+	drop(std::fs::OpenOptions::new().write(true).open(&fifo).unwrap());
+	assert_eq!(wait(&mut p), ExitStatus::Exited(0));
+	// SAFETY: setrlimit reads one rlimit, the limit read above.
+	assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &raw const limit) }, 0, "setrlimit");
+	std::fs::remove_file(&fifo).unwrap();
+	assert!(
+		matches!(&got, Ok(Ok(rest)) if rest.is_empty()),
+		"the reader got no end of file while the open waited: the child held its write end \
+		 ({sweep:?}, unlisted {unlisted}, fd {from} or above, limit lowered to {lowered:?})"
+	);
+}
+
+#[test]
+fn a_waiting_redirection_open_holds_no_host_descriptor() {
+	waiting_open_holds_no_host_descriptor(Sweep::CloseRange);
+}
+
+/// Where `close_range` is refused (a kernel before 5.9, a seccomp profile),
+/// the child walks `/proc/self/fd`.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[test]
+fn a_waiting_redirection_open_holds_no_host_descriptor_without_close_range() {
+	waiting_open_holds_no_host_descriptor(Sweep::Walk);
+}
+
+/// Where no descriptor list can be read either (no `/proc`), the child
+/// closes every number below the descriptor limit.
+#[test]
+fn a_waiting_redirection_open_holds_no_host_descriptor_without_a_list() {
+	waiting_open_holds_no_host_descriptor(Sweep::Count);
+}
+
+/// Where the host's descriptor directory cannot be read before the fork,
+/// the child still closes each close-on-exec descriptor before its open
+/// waits ([`super::close_unkept`]), wherever its sweep starts.
+#[test]
+fn a_waiting_redirection_open_holds_no_host_descriptor_the_host_cannot_list() {
+	for sweep in [Sweep::CloseRange, Sweep::Walk, Sweep::Count] {
+		waiting_open_holds_no_host_descriptor_at(sweep, true, 100, None);
+	}
+}
+
+/// A descriptor opened before the descriptor limit was lowered stays open
+/// above it, and the child's count must still reach it
+/// ([`super::count_bound`]): here a close-on-exec pipe end at fd 128 or
+/// above, the soft limit then lowered to 64. In a process of its own
+/// ([`alone`]).
+#[test]
+fn a_waiting_redirection_open_holds_no_host_descriptor_above_a_lowered_limit() {
+	if alone("a_waiting_redirection_open_holds_no_host_descriptor_above_a_lowered_limit") {
+		waiting_open_holds_no_host_descriptor_at(Sweep::Count, false, 128, Some(64));
+	}
+}
+
+/// As [`a_waiting_redirection_open_holds_no_host_descriptor_above_a_lowered_limit`],
+/// where the host's descriptor directory cannot be read before the fork.
+#[test]
+fn a_waiting_redirection_open_holds_no_host_descriptor_above_a_lowered_limit_the_host_cannot_list()
+{
+	if alone(
+		"a_waiting_redirection_open_holds_no_host_descriptor_above_a_lowered_limit_the_host_cannot_list",
+	) {
+		waiting_open_holds_no_host_descriptor_at(Sweep::Count, true, 128, Some(64));
+	}
+}
+
+/// Whether this process runs test `test` (of this module) alone, so it may
+/// lower the descriptor limit, which would fail other tests' opens. If not,
+/// run this test binary again with that test alone, and fail unless it ran
+/// and passed there.
+fn alone(test: &str) -> bool {
+	const ALONE: &str = "OMP_SHELL_TEST_ALONE";
+	let module = module_path!().split_once("::").map_or("", |(_, path)| path);
+	let name = format!("{module}::{test}");
+	if std::env::var_os(ALONE).is_some_and(|v| v == name.as_str()) {
+		return true;
+	}
+	let out = std::process::Command::new(std::env::current_exe().unwrap())
+		.args([name.as_str(), "--exact", "--test-threads=1", "--nocapture"])
+		.env(ALONE, &name)
+		.output()
+		.unwrap();
+	let stdout = String::from_utf8_lossy(&out.stdout);
+	// A filter that matches no test passes too: it must have run one.
+	assert!(
+		out.status.success() && stdout.contains("test result: ok. 1 passed"),
+		"{name} alone: {}\n{stdout}\n{}",
+		out.status,
+		String::from_utf8_lossy(&out.stderr)
+	);
+	false
+}
+
+/// The host's descriptor without close-on-exec is listed before the fork
+/// as one the child keeps. If another thread closes it and a new
+/// close-on-exec descriptor takes its number before the fork (here a
+/// pipe's write end, as another job's), the child must not keep that
+/// number: the pipe's reader gets end of file once the host closes the
+/// write end, while the child's open still waits.
+#[test]
+fn a_number_reused_between_the_list_and_the_fork_is_not_kept() {
+	use std::{
+		io::Read,
+		os::fd::{AsRawFd, FromRawFd, OwnedFd},
+	};
+
+	/// A wait that only names a hang: the end of file comes at once, or
+	/// never while the open waits.
+	const HANG: Duration = Duration::from_secs(60);
+	let fifo = temp_path("reused-fifo");
+	let c = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+	// SAFETY: mkfifo with a valid C path.
+	assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0, "mkfifo");
+	let null = std::fs::File::open("/dev/null").unwrap();
+	// SAFETY: F_DUPFD on a descriptor this test owns makes a new one, without
+	// close-on-exec.
+	let n = unsafe { libc::fcntl(null.as_raw_fd(), libc::F_DUPFD, 200) };
+	assert!(n >= 200, "F_DUPFD: {}", io::Error::last_os_error());
+	drop(null);
+	let (mut reader, writer) = std::io::pipe().unwrap();
+	let w = writer.as_raw_fd();
+	// After the list, before the fork: number `n` becomes a copy of the
+	// pipe's write end, with close-on-exec.
+	super::before_fork(move || {
+		// SAFETY: dup2 replaces this test's own descriptor `n`; F_SETFD only
+		// sets its flags.
+		unsafe {
+			assert_eq!(libc::dup2(w, n), n, "dup2: {}", io::Error::last_os_error());
+			assert_eq!(libc::fcntl(n, libc::F_SETFD, libc::FD_CLOEXEC), 0, "F_SETFD");
+		}
+	});
+	let env = EnvView::default();
+	let s = NativeSpawner::default();
+	let a = argv(&["/bin/true"]);
+	let mut sp = spec(&a, &env, NEW);
+	sp.redirs = Some(ChildRedirs {
+		list:      vec![child_open(&[0], &fifo, OpenFlags::READ)],
+		exec_diag: BString::from("test: /bin/true: "),
+	});
+	let mut p = s.spawn(sp).expect("spawn");
+	// SAFETY: `n` is this test's copy of the write end now, owned here.
+	drop(unsafe { OwnedFd::from_raw_fd(n) });
+	drop(writer);
+	let (tx, eof) = std::sync::mpsc::channel();
+	thread::spawn(move || {
+		let mut rest = Vec::new();
+		let _ = tx.send(reader.read_to_end(&mut rest).map(|_| rest));
+	});
+	// Another test's child holds a copy of the write end only until its exec.
+	let got = eof.recv_timeout(HANG);
+	// Let the open go in any case.
+	drop(std::fs::OpenOptions::new().write(true).open(&fifo).unwrap());
+	assert_eq!(wait(&mut p), ExitStatus::Exited(0));
+	std::fs::remove_file(&fifo).unwrap();
+	assert!(
+		matches!(&got, Ok(Ok(rest)) if rest.is_empty()),
+		"the reader got no end of file while the open waited: the child kept fd {n}, which a \
+		 close-on-exec descriptor took before the fork"
+	);
+}
+
+/// A step the engine found bad ([`ChildRedir::Fail`]) ends the process in
+/// its place: the steps before it are applied (its message goes to the file
+/// one of them opened as fd 2), none after it is, and the status is 1.
+#[test]
+fn a_failed_step_ends_the_process_after_the_steps_before_it() {
+	let err = temp_path("fail-err");
+	let after = temp_path("fail-after");
+	let env = EnvView::default();
+	let s = NativeSpawner::default();
+	let a = sh("echo never");
+	let mut sp = spec(&a, &env, NEW);
+	let text = "test: line 1: 9: Bad file descriptor\n";
+	sp.redirs = Some(ChildRedirs {
+		list:      vec![
+			child_open(&[2], &err, WRITE),
+			ChildRedir::Fail { text: BString::from(text) },
+			child_open(&[1], &after, WRITE),
+		],
+		exec_diag: BString::from("test: /bin/sh: "),
+	});
+	let mut p = s.spawn(sp).expect("spawn");
+	assert_eq!(wait(&mut p), ExitStatus::Exited(1));
+	assert_eq!(std::fs::read_to_string(&err).unwrap(), text);
+	assert!(!after.exists(), "a step after the failed one was applied");
+	std::fs::remove_file(&err).unwrap();
+}
+
+/// A process that applies its own redirections keeps the host's descriptors
+/// without close-on-exec, as bash's children and this spawner's other paths
+/// (`posix_spawn`, fork+exec) do: an embedded host leaves the descriptors it
+/// inherited open so (`process::host::inherited_fds`), a make jobserver's
+/// pipe among them.
+///
+/// Two strays, so a sweep of part of the range shows: `high`, the lowest
+/// free fd from 10 up, where a shell keeps the copies of the fds a
+/// redirection of a compound command replaces (dash copies stdout to fd 10
+/// for `if …; fi > out`); and `low`, the lowest free fd from 3 up, below 10
+/// in a run alone, where dash keeps nothing (its copies go to 10 and up).
+/// The probe redirects with `exec`, which keeps no copy and closes the fd it
+/// opened for the file before the checks, so only a stray can answer to
+/// either number.
+#[test]
+fn a_process_that_applies_its_redirections_keeps_the_hosts_inherited_fds() {
+	inherited_fds_reach_the_process(false);
+}
+
+/// Where the host's descriptor directory cannot be read before the fork
+/// ([`super::force_unlisted`]), the numbers do not tell the host's inherited
+/// descriptors from the rest: the child keeps every one without
+/// close-on-exec, testing each ([`super::close_unkept`]), wherever its sweep
+/// starts.
+#[test]
+fn a_process_that_applies_its_redirections_keeps_inherited_fds_the_host_cannot_list() {
+	inherited_fds_reach_the_process(true);
+}
+
+/// Linux shows `/proc/self/fd` empty, with no error, once the process's
+/// main thread has exited while another thread runs (proc(5)). That
+/// listing is no list of the host's descriptors
+/// ([`super::list_host_fds`]): taken as one, the child would close every
+/// inherited descriptor, which a host whose main thread called
+/// `pthread_exit` still passes on. Runs in a process of its own
+/// ([`leader_gone`]).
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[test]
+fn a_host_whose_main_thread_has_exited_passes_its_inherited_fds_on() {
+	leader_gone("a_host_whose_main_thread_has_exited_passes_its_inherited_fds_on", || {
+		inherited_fds_reach_the_process(false);
+	});
+}
+
+/// Printed by [`leader_gone`]'s child once its body passed: libtest's own
+/// report never comes there.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const LEADER_GONE_PASSED: &str = "leader gone: body passed";
+
+/// Runs `body` in a process whose main thread has exited. In the test run,
+/// run this test binary again with test `test` (of this module) alone, and
+/// fail unless its body passed there. In that child (marked by the
+/// environment), end the main thread from a signal handler while this
+/// thread runs on, run `body`, and exit with its result: libtest's main
+/// thread, which would report it, is gone.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn leader_gone(test: &str, body: impl FnOnce() + std::panic::UnwindSafe) {
+	const GONE: &str = "OMP_SHELL_TEST_LEADER_GONE";
+	let module = module_path!().split_once("::").map_or("", |(_, path)| path);
+	let name = format!("{module}::{test}");
+	if std::env::var_os(GONE).is_none_or(|v| v != name.as_str()) {
+		let out = std::process::Command::new(std::env::current_exe().unwrap())
+			.args([name.as_str(), "--exact", "--test-threads=2", "--nocapture"])
+			.env(GONE, &name)
+			.output()
+			.unwrap();
+		let stdout = String::from_utf8_lossy(&out.stdout);
+		assert!(
+			out.status.success() && stdout.contains(LEADER_GONE_PASSED),
+			"{name} with its main thread gone: {}\n{stdout}\n{}",
+			out.status,
+			String::from_utf8_lossy(&out.stderr)
+		);
+		return;
+	}
+	extern "C" fn end_this_thread(_: libc::c_int) {
+		// SAFETY: ends the calling thread alone; the process runs on.
+		unsafe { libc::syscall(libc::SYS_exit, 0) };
+	}
+	let me = std::process::id() as i32;
+	// SAFETY: gettid takes no arguments.
+	let this = unsafe { libc::syscall(libc::SYS_gettid) } as i32;
+	assert_ne!(this, me, "libtest ran the test on the main thread");
+	// SAFETY: a handler for a signal only this process sends itself, to its
+	// main thread, whose thread id is the process id.
+	unsafe {
+		libc::signal(libc::SIGUSR1, end_this_thread as *const () as libc::sighandler_t);
+		libc::syscall(libc::SYS_tgkill, me, me, libc::SIGUSR1);
+	}
+	let deadline = Instant::now() + Duration::from_secs(30);
+	while !std::fs::read_to_string("/proc/self/stat").is_ok_and(|stat| {
+		stat
+			.rsplit_once(')')
+			.is_some_and(|(_, rest)| rest.trim_start().starts_with('Z'))
+	}) {
+		assert!(Instant::now() < deadline, "the main thread did not exit in 30 s");
+		thread::sleep(Duration::from_millis(1));
+	}
+	let listed = std::fs::read_dir("/proc/self/fd").map(Iterator::count);
+	if !matches!(listed, Ok(0)) {
+		println!(
+			"UNKNOWN: /proc/self/fd reads {listed:?} entries with the main thread gone, so this test \
+			 checked no empty listing"
+		);
+	}
+	let passed = std::panic::catch_unwind(body).is_ok();
+	if passed {
+		println!("{LEADER_GONE_PASSED}");
+	}
+	std::process::exit(if passed { 0 } else { 101 });
+}
+
+/// The count's bound takes at most [`super::MAX_COUNT`] from a descriptor
+/// limit: a soft and hard limit near 2^30 (a container's `LimitNOFILE` of
+/// infinity) would make the child count a billion numbers. Only a listed
+/// descriptor takes the bound higher.
+#[test]
+fn the_counts_bound_takes_at_most_max_count_from_a_limit() {
+	use super::{MAX_COUNT, bound_above};
+	assert_eq!(bound_above(1_073_741_816, MAX_COUNT), MAX_COUNT, "limits near 2^30, no list");
+	assert_eq!(bound_above(1_073_741_816, 129), MAX_COUNT, "soft limit near 2^30, listed up to 128");
+	assert_eq!(
+		bound_above(1_073_741_816, MAX_COUNT + 6),
+		MAX_COUNT + 6,
+		"a listed descriptor above the cap"
+	);
+	assert_eq!(bound_above(65_536, 129), 65_536, "the soft limit, above the list");
+	assert_eq!(bound_above(64, 200), 200, "a listed descriptor above a lowered soft limit");
+	assert_eq!(bound_above(-1, 129), 1 << 16, "no soft limit from sysconf");
+}
+
+/// The checks of
+/// [`a_process_that_applies_its_redirections_keeps_the_hosts_inherited_fds`],
+/// with the host's descriptor directory unreadable before the fork where
+/// `unlisted`.
+fn inherited_fds_reach_the_process(unlisted: bool) {
+	use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+	let out = temp_path(&format!("stray-out-{unlisted}"));
+	let err = temp_path(&format!("stray-err-{unlisted}"));
+	let (pipe_read, _writer) = std::io::pipe().unwrap();
+	// A new descriptor of `pipe_read`'s pipe, the lowest free from `from` up,
+	// not close-on-exec.
+	let stray = |from: i32| {
+		// SAFETY: F_DUPFD on a descriptor this test owns makes a new one.
+		let n = unsafe { libc::fcntl(pipe_read.as_raw_fd(), libc::F_DUPFD, from) };
+		assert!(n >= from, "F_DUPFD: {}", io::Error::last_os_error());
+		// SAFETY: `n` is a new descriptor nothing else owns.
+		unsafe { OwnedFd::from_raw_fd(n) }
+	};
+	let high_fd = stray(10);
+	let low_fd = stray(3);
+	drop(pipe_read);
+	let (high, low) = (high_fd.as_raw_fd(), low_fd.as_raw_fd());
+	let env = EnvView::default();
+	let s = NativeSpawner::default();
+	let a = sh(&format!(
+		"exec > '{}'; for n in {high} {low}; do if [ -e /dev/fd/$n ]; then echo has; else echo \
+		 none; fi; done",
+		out.display()
+	));
+	for sweep in [Sweep::CloseRange, Sweep::Walk, Sweep::Count] {
+		let mut deferred = spec(&a, &env, NEW);
+		deferred.redirs = Some(ChildRedirs {
+			list:      vec![child_open(&[2], &err, WRITE)],
+			exec_diag: BString::from("test: /bin/sh: "),
+		});
+		super::force_sweep(sweep);
+		super::force_unlisted(unlisted);
+		let spawned = s.spawn(deferred);
+		super::force_unlisted(false);
+		super::force_sweep(Sweep::CloseRange);
+		let mut p = spawned.expect("spawn");
+		assert_eq!(wait(&mut p), ExitStatus::Exited(0));
+		assert_eq!(
+			std::fs::read_to_string(&out).unwrap(),
+			"has\nhas\n",
+			"an inherited fd did not reach the process (fds {high} then {low}, {sweep:?}, unlisted \
+			 {unlisted})"
+		);
+	}
+	let mut p = s.spawn(spec(&a, &env, NEW)).expect("spawn");
+	assert_eq!(wait(&mut p), ExitStatus::Exited(0));
+	let other = std::fs::read_to_string(&out).unwrap();
+	// macOS's posix_spawn path closes every descriptor it does not place
+	// (POSIX_SPAWN_CLOEXEC_DEFAULT).
+	#[cfg(target_os = "linux")]
+	assert_eq!(other, "has\nhas\n", "the other paths pass the strays on (fds {high} then {low})");
+	#[cfg(not(target_os = "linux"))]
+	let _ = other;
+	drop((high_fd, low_fd));
+	std::fs::remove_file(&out).unwrap();
 	std::fs::remove_file(&err).unwrap();
 }
 
