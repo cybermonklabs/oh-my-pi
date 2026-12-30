@@ -755,6 +755,8 @@ export class DeltaTunnelSessions {
 				// Something on the path refuses messages this session's requests need: don't fail every turn on it.
 				const code = closeCodeOf(error);
 				if (code === 1009 || code === TunnelCloseCode.TooLarge) owned.httpOnly = true;
+				// A send check that refused by aborting keeps the socket: it idles out like one after a turn.
+				if (leased.session.reusable) leased.session.onIdle?.();
 				throw error;
 			}
 			if (error.reason === "socket") {
