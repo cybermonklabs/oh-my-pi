@@ -31,7 +31,7 @@ function startService(fileSha256: string): { url: string; requests: string[] } {
 	const requests: string[] = [];
 	const server = Bun.serve({
 		port: 0,
-		fetch(request) {
+		fetch(request): Response {
 			const url = new URL(request.url);
 			requests.push(url.pathname + url.search);
 			if (url.pathname === "/dl/omp-linux-musl-x64") {
