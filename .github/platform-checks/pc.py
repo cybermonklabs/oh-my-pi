@@ -125,16 +125,36 @@ def group_known(known, platform, who, keys):
     return out
 
 
-def group_gone(known, platform, who, runnable, ignored):
+def listed_names(dirs):
+    """Every (binary, test) the test lists in the leg folders DIRS name, whatever the filter or the
+    partition says of each (a test they do not select is still in the build), or None when a leg
+    left no list that reads (leg_results' rule)."""
+    names = set()
+    for d in dirs:
+        d = Path(d)
+        if read_kv(d / "meta.env").get("list_exit") != "0":
+            return None
+        try:
+            suites = json.loads((d / "list.json").read_text(encoding="utf-8")).get("rust-suites") or {}
+            for binary_id, suite in suites.items():
+                cases = (suite or {}).get("testcases") or {}
+                names |= {(binary_id, n) for n in (cases if isinstance(cases, dict) else (c.get("name") for c in cases))}
+        except (OSError, ValueError, AttributeError):
+            return None
+    return names
+
+
+def group_gone(known, platform, who, names):
     """The tests (<binary>::<test>) that the known-unchecked list (KNOWN, as KU.read gives it) names
-    for this platform and leg user, of a crate this leg's test list holds tests of, which that list
-    (RUNNABLE and IGNORED, (binary, test) pairs) no longer holds: each entry is stale. An entry of a
-    crate the leg holds no test of is not judged, as the summary judges no entry whose unit did not
-    report."""
+    for this platform and leg user, of a crate this leg's test lists name tests of, which those
+    lists (NAMES, listed_names: every test they name, selected or not) no longer name: each entry
+    is stale. An entry of a crate the leg holds no test of is not judged, as the summary judges no
+    entry whose unit did not report, and none is judged where a leg's list did not read (None)."""
+    if not names:
+        return []
     user = LIST_USER.get(who, who)
-    keys = set(runnable or ()) | set(ignored or ())
-    present = {f"{b}::{n}" for b, n in keys}
-    crates = {b.split("::", 1)[0] for b, _ in keys}
+    present = {f"{b}::{n}" for b, n in names}
+    crates = {b.split("::", 1)[0] for b, _ in names}
     return sorted(test for (row, u, unit, test) in (known or {})
                   if row == platform and u == user and unit in crates and test not in present)
 
@@ -581,7 +601,7 @@ def verdict(d, known_path=None):
     line, tests = classify(runnable or set(), ignored or set(), {i - offset: r for i, r in reports.items()},
                            count, runnable is not None, cut,
                            group_known(known, meta.get("platform", ""), meta.get("who", ""), runnable or ()),
-                           group_gone(known, meta.get("platform", ""), meta.get("who", ""), runnable, ignored))
+                           group_gone(known, meta.get("platform", ""), meta.get("who", ""), listed_names([d])))
     # The same line the report writes for this leg: controls.sh reads the first line of this
     # command, so a shape the table cannot read must reach it here too.
     print(leg_line(line, [note] if note else []))
@@ -727,7 +747,8 @@ def report(results_dir, builds_dir, out_dir, known_path=None):
         runnable, ignored, reports, listed, cut, notes = group_results(results_dir, platform, tree, who, members, repeat,
                                                                       images, shapes)
         line, tests = classify(runnable, ignored, reports, repeat, listed, cut, group_known(known, platform, who, runnable),
-                               group_gone(known, platform, who, runnable, ignored))
+                               group_gone(known, platform, who, listed_names(
+                                   [Path(results_dir) / f"pc-results-{platform}-{tree}-{who}-{leg['leg']}" for leg in members])))
         line = leg_line(line, notes)
         group_tests[(platform, tree, who)] = tests
         group_lines[(platform, tree, who)] = line
@@ -1539,13 +1560,15 @@ def known_unchecked_selftest():
         gone_list = {("windows", "runner", "pi-vfs", "pi-vfs::a::gone"): "r1", ("windows", "runner", "pi-vfs", "pi-vfs::a::y"): "r2",
                      ("windows", "runner", "pi-walker", "pi-walker::b::w"): "r3", ("windows", "root", "pi-vfs", "pi-vfs::a::z"): "r4"}
         rows.append(("group_gone: the entry of a test no longer in the leg's list, of a crate the leg holds",
-                     repr(["pi-vfs::a::gone"]), repr(group_gone(gone_list, "windows", "user", two, set()))))
-        rows.append(("  the control: an entry whose test the leg still holds (ignored) is not stale",
-                     repr([]), repr(group_gone(gone_list, "windows", "user", two, {("pi-vfs", "a::gone")}))))
+                     repr(["pi-vfs::a::gone"]), repr(group_gone(gone_list, "windows", "user", two))))
+        rows.append(("  the control: an entry whose test the leg's list still names is not stale",
+                     repr([]), repr(group_gone(gone_list, "windows", "user", two | {("pi-vfs", "a::gone")}))))
+        rows.append(("  and where a leg's list did not read, no entry is judged gone",
+                     repr([]), repr(group_gone(gone_list, "windows", "user", None))))
         rows.append(("a listed test no longer in the leg's list is named stale after the PASS",
                      "PASS (2 passed in 1 of 1 repeats) run=2 ignored=0 (stale known-unchecked entries, each test no longer "
                      "in this leg's test list: pi-vfs::a::gone)",
-                     classify(two, set(), passed, 1, known={}, gone=group_gone(gone_list, "windows", "user", two, set()))[0]))
+                     classify(two, set(), passed, 1, known={}, gone=group_gone(gone_list, "windows", "user", two))[0]))
         # The list's keys on a platform row: the platform, `runner` for the leg's own user (root for
         # root), the crate of the test's binary, and <binary>::<test>.
         known = {("windows", "runner", "pi-vfs", "pi-vfs::a::y"): "r1", ("ubuntu", "root", "pi-shell", "pi-shell::b::z"): "r2",
@@ -1631,6 +1654,18 @@ def known_unchecked_selftest():
                      f"{'named' if verdicts and 'no longer in this leg' in verdicts and 'pi-vfs::a::gone' in verdicts else ''}"))
         rows.append(("  the control: with no such entry, nothing is named stale", "no stale note",
                      "no stale note" if listed_verdicts and "stale" not in listed_verdicts else repr(listed_verdicts)))
+        # A test the filter does not select is still in the leg's list (nextest lists it as a
+        # mismatch): its entry is not gone. Red before (dc13db11, which read the selected tests
+        # only): the report named it stale.
+        kept_list = (leg / "list.json").read_text(encoding="utf-8")
+        (leg / "list.json").write_text(json.dumps({"rust-suites": {"pi-vfs": {"testcases": dict(
+            {t: {"ignored": False, "filter-match": {"status": "matches"}} for t in ("a::x", "a::y")},
+            **{"a::gone": {"ignored": False, "filter-match": {"status": "mismatch", "reason": "expression"}}})}}}), encoding="utf-8")
+        rc, verdicts, _ = run_report("out-gone-unselected", gone_path)
+        (leg / "list.json").write_text(kept_list, encoding="utf-8")
+        rows.append(("report: an entry whose test the filter did not select is not named stale", "0 KNOWN not named",
+                     f"{rc} {'KNOWN' if verdicts and chr(9) + 'KNOWN (' in verdicts else verdicts} "
+                     f"{'named' if verdicts and 'pi-vfs::a::gone' in verdicts else 'not named'}"))
         rc, verdicts, _ = run_report("out-unlisted", target)
         rows.append(("report: the same test unlisted is UNKNOWN, named, and fails the run", "1 UNKNOWN named",
                      f"{rc} {'UNKNOWN' if verdicts and chr(9) + 'UNKNOWN (' in verdicts else verdicts} "
