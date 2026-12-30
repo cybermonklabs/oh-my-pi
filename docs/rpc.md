@@ -31,7 +31,8 @@ Behavior notes:
 - The process claims stdin before extension discovery, then parses it one non-empty JSONL line at a time. Malformed JSON emits a recoverable `command: "parse"` failure and does not terminate the loop.
 - At startup it writes a `ready` frame before processing commands. The frame advertises supported protocol versions and transport limits.
 - A startup resume (`--continue`, `--resume`) whose saved models can no longer be resolved (a provider was renamed or removed, a model id changed, or credentials are missing) fails closed rather than send the transcript to another model: the process writes `{ type: "notice", level: "error", message: "Could not restore model <provider/id>", source: "session-model-restore" }` to stdout, then exits with code `1` without a `ready` frame. `--model` at startup picks the model explicitly and skips the check. A host that needs to recover in-process should start without `--continue`/`--resume` and bind the session with [`open_session`](#open_session-payload) or `switch_session`, which fail as a recoverable command error on the same condition and accept an explicit `provider`/`modelId`.
-- Extension startup (`session_start`) runs after `ready`. While it runs, only `extension_ui_response` (an extension may be waiting on a dialog) and `set_ask_dialog` are handled; every other valid frame is read and waits, in order, until startup finishes (a malformed line still gets its `parse` failure at once). If stdin closes during startup, dialogs the extension awaits are rejected so startup can finish.
+- Extension startup runs after `ready`: `session_start`, then the goal reconcile, then the first `available_commands_update`. Frames dispatch as they arrive, so a host can negotiate the protocol and read the state while a slow `session_start` handler still runs. Commands that start turns (`prompt`, `steer`, `follow_up`, `abort_and_prompt`, `resume`, `abort_and_deliver_queue`), change sessions (`clear_context`, `new_session`, `switch_session`, `branch`, `fork`, `open_session`), rewrite history (`compact`, `navigate_tree`, `handoff`), change goal state (`goal` except `get`) or drive live voice (`live_start`, `live_connect`, `live_stop`, `live_mute`) wait until all three steps finish. Every other command is answered during startup, unless a held command is ahead of it on the serial queue; commands behind a held `prompt`, `steer`, `follow_up`, `resume`, `abort_and_deliver_queue`, `handoff` or live command are not delayed. An `abort`, `abort_and_prompt` or `abort_and_restore_queue` read during startup withdraws the user input before it, and also a `new_session`, `switch_session`, `fork` or `navigate_tree`, which then answers `cancelled` once startup ends; the other held commands still run. `set_ask_dialog` takes effect at once during startup, and `extension_ui_response` answers a dialog an extension awaits. If stdin closes during startup, those dialogs are rejected so startup can finish.
+- A shutdown an extension requests during startup takes effect once startup finishes, even if no later command arrives. A held serial command is answered first, and later serial commands are not run.
 - When stdin closes, pending extension UI, host-tool, and host-URI requests are rejected; accepted commands are drained, the session is disposed, pending stdout is delivered, and normal shutdown exits with code `0`. A session-persistence failure still latched at disposal exits with code `1` after delivering its `notice` frame.
 - Responses/events are written as one JSON object per line.
 
@@ -1384,8 +1385,9 @@ such notice and dropped, and the `btw` or session change proceeds.
 
 Ordinary commands run on a serialized queue. Extension UI responses and host
 tool/URI updates/results bypass that queue, so they can complete a request
-while its command handler is waiting. `bash` also bypasses the serial queue and
-is tracked as background command work; its response may arrive out of order.
+while its command handler is waiting. `bash` and the live commands (`live_start`,
+`live_connect`, `live_stop`, `live_mute`) also bypass the serial queue and are
+tracked as background command work; their responses may arrive out of order.
 `prompt` and `steer_subagent` start in queue order but await admission in the
 background, so their responses may also arrive after later commands'.
 

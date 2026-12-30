@@ -25,12 +25,15 @@ describe("an RPC host whose session_start handler starts a turn", () => {
 	});
 
 	it("lets the client negotiate, read state and abort while that turn runs", async () => {
+		const started = Promise.withResolvers<void>();
 		const ended = Promise.withResolvers<void>();
 		client.onEvent(event => {
+			if (event.type === "agent_start") started.resolve();
 			if (event.type === "agent_end") ended.resolve();
 		});
-		// The turn streams until the client aborts it: a host that waited it out would answer neither command.
 		await client.start();
+		// The turn streams until the client aborts it: a host that waited it out would answer neither command.
+		await started.promise;
 		expect((await client.getState()).isStreaming).toBe(true);
 		await client.abort();
 		await ended.promise;
