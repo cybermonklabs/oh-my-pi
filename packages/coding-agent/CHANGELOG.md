@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- A task whose subagent session is closed while the task still runs now ends, instead of prompting the closed session again and waiting on it forever.
+
 ## [19.9.0] - 2026-12-29
 
 ### Breaking Changes

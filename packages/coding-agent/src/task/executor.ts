@@ -3242,6 +3242,8 @@ async function driveSessionToResult(
 		{ forceFinalYield = false }: { forceFinalYield?: boolean } = {},
 	): Promise<void> => {
 		for (let attempt = 1; attempt <= MAX_PROMPT_DISPATCH_ATTEMPTS; attempt++) {
+			// Dispose can start during any wait before this send: a disposed session takes no further turn.
+			if (session.isDisposed) return;
 			if (forceFinalYield) session.forcedFinalYield = true;
 			try {
 				await awaitAbortable(session.prompt(text, { ...promptOptions, runCommands: false, throwOnDrop: true }));
@@ -3316,7 +3318,7 @@ async function driveSessionToResult(
 				session,
 				structured,
 				yielded: () => monitor.yieldCalled(),
-				stopped: () => abortSignal.aborted,
+				stopped: () => abortSignal.aborted || session.isDisposed,
 				budgetStop: { requested: () => monitor.budgetStopRequested(), wait: () => monitor.waitForBudgetStop() },
 				send: async (reminder, promptOptions, final) => {
 					try {
@@ -3407,7 +3409,8 @@ async function driveSessionToResult(
 		};
 		const settle = async (): Promise<void> => {
 			let asyncPendingNoticeSent = false;
-			while (!abortSignal.aborted) {
+			// A disposed session runs no further turn, and its run-end wait returns at once: nothing is left to drive.
+			while (!abortSignal.aborted && !session.isDisposed) {
 				if (!monitor.yieldCalled()) {
 					await runYieldLadder();
 					if (
@@ -3497,12 +3500,20 @@ async function driveSessionToResult(
 			const delivered = structured
 				? monitor.yieldCalled()
 				: session.getLastAssistantMessage()?.stopReason === "stop";
-			if (!delivered || monitor.hasUnansweredToolResult() || abortSignal.aborted || monitor.budgetStopRequested()) {
+			if (
+				!delivered ||
+				monitor.hasUnansweredToolResult() ||
+				abortSignal.aborted ||
+				monitor.budgetStopRequested() ||
+				session.isDisposed
+			) {
 				break;
 			}
 			if (stepReports) {
 				const report = stepReport(monitor, structured, stepYieldStart);
 				if (report?.trim()) await awaitAbortable(sendStepReport(stepReports, report));
+				// The delivered step is the run's result once its session is disposed while the report went out.
+				if (session.isDisposed) break;
 			}
 			stepYieldStart = recordedYields(monitor.progress).length;
 			monitor.holdForSteps(next + 1 < steps.prompts.length);
