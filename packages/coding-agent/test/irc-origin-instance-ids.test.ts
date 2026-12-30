@@ -5553,6 +5553,103 @@ describe("a loss notice's hold is its own, and a row changes owner only by its h
 		});
 	});
 
+	// If this regresses, the owner's read ends the hold of a loss notice still queued, and a hand-off in the same tick
+	// finds no hold: it neither takes that notice back nor tells Root, so the notice reads its addressee as it goes
+	// and promises Root a result nothing holds. The window armed at Sender's read then removes the row, and Root is
+	// told nothing. Controls: no read, and the read before the second loss (the second notice holds the row again).
+	for (const read of ["none", "before the second loss", "after the second loss"] as const) {
+		it(`keeps Root's promise standing after a hand-off in the tick of the owner's read (read ${read})`, async () => {
+			const f = await lostResult(27_061);
+			f.lose();
+			await Promise.resolve();
+			expect(f.attempts.map(attempt => attempt.to)).toEqual(["Sender"]);
+			expect((await f.receiptOf(0)).kept).toBe(true);
+			await Bun.sleep(0);
+			const readFirst = () => {
+				expect(f.bus.take("Sender", undefined, "sender")?.body).toContain(keeps(f.id));
+			};
+			if (read === "before the second loss") readFirst();
+			f.claim();
+			f.lose();
+			if (read === "after the second loss") readFirst();
+			f.swap();
+			const ownerAfterSwap = f.manager.getJob(f.id)?.ownerId;
+			for (let i = 0; i < 10 && f.attempts.length < 2; i++) await Promise.resolve();
+			const receipts = await Promise.all(f.attempts.map(attempt => attempt.receipt));
+			await Bun.sleep(0);
+			f.runWindow();
+			await settleWithdrawals(f);
+			expect({
+				ownerAfterSwap,
+				sends: f.attempts.map(attempt => attempt.to),
+				kept: receipts.map(receipt => receipt.kept),
+				rootUnread: f.bus.unreadCount("Root"),
+				owner: f.manager.getJob(f.id)?.ownerId,
+				withdrawals: f.withdrawals,
+			}).toEqual({
+				ownerAfterSwap: "Root",
+				sends: ["Sender", "Root"],
+				kept: [true, true],
+				rootUnread: 1,
+				owner: "Root",
+				withdrawals: [],
+			});
+		});
+	}
+
+	// If this regresses, the case above loses the result for good: both sinks refuse the message's failure notice,
+	// so no delivery carries the result and the row is the only place it is. Two retention windows later the row is
+	// gone, and Root, with the promise unread, is told nothing. Controls: no read, and the read before the second loss.
+	for (const read of ["none", "before the second loss", "after the second loss"] as const) {
+		it(`keeps the row for Root's promise when no delivery carries the result (read ${read})`, async () => {
+			const { manager, id, ref, release, bus, notices, receipts } = await refusingSender(
+				400,
+				() => DELIVERY_REFUSED,
+				() => DELIVERY_REFUSED,
+			);
+			manager.settleResultClaim(ref, false);
+			for (let i = 0; i < 10 && notices.length === 0; i++) await Promise.resolve();
+			await Promise.all(receipts);
+			const readFirst = () => {
+				expect(bus.take("Sender", undefined, "sender")?.body).toContain(keeps(id));
+			};
+			if (read === "before the second loss") readFirst();
+			const again = manager.claimResult(ref, { route: "report", instanceId: undefined, holdsEntry: undefined });
+			expect(again.won).toBe(true);
+			manager.settleResultClaim(ref, false);
+			if (read === "after the second loss") readFirst();
+			manager.retireRegistrations([ref], "Sender", "switch", { handOnNotices: true });
+			const ownerAfterSwap = manager.getJob(id)?.ownerId;
+			for (let i = 0; i < 10 && notices.length < 2; i++) await Promise.resolve();
+			await Promise.all(receipts);
+			// Sender's sink refuses its attempt in flight, and Root's sink the next: no delivery carries the result.
+			release.resolve();
+			expect(await manager.drainDeliveries({ timeoutMs: 3_000 })).toBe(true);
+			// Two retention windows pass; Root has not read its notice.
+			await Bun.sleep(1_000);
+			await Promise.all(receipts);
+			expect({
+				ownerAfterSwap,
+				notices: sent(id, notices).map(({ to, keeps, kept }) => ({ to, keeps, kept })),
+				rootUnread: bus.unreadCount("Root"),
+				rowForRoot: manager.getAllJobs({ ownerId: "Root" }).some(job => job.id === id),
+				withdrawnToRoot: notices.filter(notice => notice.to === "Root" && notice.body.includes(withdrawn(id)))
+					.length,
+				deliveryPending: manager.isDeliveryPending(id),
+			}).toEqual({
+				ownerAfterSwap: "Root",
+				notices: [
+					{ to: "Sender", keeps: true, kept: true },
+					{ to: "Root", keeps: true, kept: true },
+				],
+				rootUnread: 1,
+				rowForRoot: true,
+				withdrawnToRoot: 0,
+				deliveryPending: false,
+			});
+		}, 20_000);
+	}
+
 	// If this regresses, the notice read from the owner's mailbox names the conversation the row was bound to before a
 	// rebind: before the loss (the row evicted, its delivery rebound but not the row the loss brings back), or after
 	// it (the addressee read at the loss). With no rebind (the control) it names the sender's conversation.

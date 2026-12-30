@@ -2347,9 +2347,10 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		// Only the owner the notice went to can take what it promises, and only while the row is still that owner's.
 		const taken = read && hold.to !== undefined && hold.to === job.ownerId;
 		// The owner that has the row has the notice, which says a `wait` for this job takes its result: every hold of
-		// the row ends with it. A copy that owner drops unread afterwards takes nothing away, a former owner's copy
-		// promises what that owner can no longer take, and a notice still here goes to that same owner or is taken
-		// back by the next hand-off ({@link #handRowOn}).
+		// the row ends with it. A copy that owner drops unread afterwards takes nothing away, and a former owner's copy
+		// promises what that owner can no longer take. A notice still here ends its hold too: it goes to the owner
+		// that read, unless a hand-off comes first, which takes it back and sends the next owner a notice that holds
+		// the row again ({@link #handRowOn}).
 		if (taken) holds.clear();
 		if (holds.size > 0) return;
 		this.#heldLostResults.delete(job);
@@ -2456,13 +2457,15 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	 * Give message row `job` to `owner`: the one path by which a row's owner changes (a hand-off of an owner's
 	 * notices, a delivery attempt that picks the next owner of its route, the settle that picks the first). A promise
 	 * of its result that is out, addressed to the owner that had the row, is told to the owner that has it now, so
-	 * whoever lists the job holds a notice for it ({@link #holdLostResult}).
+	 * whoever lists the job holds a notice for it ({@link #holdLostResult}). A loss notice still on its way counts as
+	 * out even when no hold is left: the owner's read ends every hold, a notice still here among them, and that
+	 * notice reads its addressee as it goes, so it would promise this owner a result nothing holds.
 	 */
 	#handRowOn(job: AsyncJob, owner: MessageDeliveryOwner): void {
 		if (job.ownerId === owner.ownerId) return;
 		this.#handMessageJob(job, owner);
-		if (!this.#heldLostResults.has(job)) return;
 		const unsent = [...(this.#lostNoticeSends.get(job) ?? [])];
+		if (!this.#heldLostResults.has(job) && unsent.length === 0) return;
 		this.#tellNewOwnerOfHeldResult(job);
 		// One notice per owner: a notice of the loss still here reads the owner the row has as it goes, so it would
 		// reach this owner as a second copy of the same promise, in a mailbox slot an unread message may need. It is
