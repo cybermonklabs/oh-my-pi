@@ -77,7 +77,9 @@ describe.skipIf(SKIP !== undefined)(
 		afterAll(async () => {
 			const admin = new SQL(SERVER_URL ?? "");
 			try {
-				await admin.unsafe(`DROP DATABASE IF EXISTS ${DATABASE} WITH (FORCE)`);
+				// No FORCE, for cliDatabase's reason (sql-session-lease-fixture.ts): every case has ended its clients,
+				// and a plain drop ends an autovacuum worker in the database, which FORCE may not signal for this login.
+				await admin.unsafe(`DROP DATABASE IF EXISTS ${DATABASE}`);
 			} finally {
 				await admin.end();
 			}
@@ -296,7 +298,8 @@ describe.skipIf(ND_SKIP !== undefined)(
 		afterAll(async () => {
 			const admin = new SQL(SERVER_URL ?? "");
 			try {
-				await admin.unsafe(`DROP DATABASE IF EXISTS ${ND_DATABASE} WITH (FORCE)`);
+				// No FORCE, as in the Thai database's drop above.
+				await admin.unsafe(`DROP DATABASE IF EXISTS ${ND_DATABASE}`);
 			} finally {
 				await admin.end();
 			}

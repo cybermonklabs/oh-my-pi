@@ -495,6 +495,18 @@ interface NoCreateLogin extends AsyncDisposable {
 	exists(table: string): Promise<boolean>;
 }
 
+/**
+ * End the client connections still open in `database`, before a DROP DATABASE there. Only client backends: an
+ * autovacuum worker in the database advertises no role, and PostgreSQL lets only a superuser end such a process
+ * (signalfuncs.c, pg_signal_backend), so ending it fails this non-superuser login with "permission denied to
+ * terminate process". DROP DATABASE ends autovacuum workers itself.
+ */
+function endClientBackends(admin: SQL, database: string): Promise<unknown> {
+	return admin.unsafe(
+		`SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = '${database}' AND pid <> pg_backend_pid() AND backend_type = 'client backend'`,
+	);
+}
+
 let noCreateDatabases = 0;
 
 /**
@@ -517,9 +529,7 @@ async function noCreateLogin(without: readonly string[] = []): Promise<NoCreateL
 	const owner = new SQL(urlFor(new URL(pgUrl ?? "").username));
 	const cleanUp = async () => {
 		await owner.end();
-		await admin.unsafe(
-			`SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = '${database}' AND pid <> pg_backend_pid()`,
-		);
+		await endClientBackends(admin, database);
 		await admin.unsafe(`DROP DATABASE IF EXISTS ${database}`);
 		await admin.unsafe(`DROP ROLE IF EXISTS ${agent}`);
 		await admin.end();
@@ -735,9 +745,7 @@ describe.skipIf(!pgUrl)("SqlSessionStorage on PostgreSQL, on the wire", () => {
 			expect(unlockedOnTheWire(record, openings)).toEqual([]);
 		} finally {
 			proxy.stop();
-			await admin.unsafe(
-				`SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = '${database}' AND pid <> pg_backend_pid()`,
-			);
+			await endClientBackends(admin, database);
 			await admin.unsafe(`DROP DATABASE IF EXISTS ${database}`);
 			await admin.end();
 			dir.removeSync();

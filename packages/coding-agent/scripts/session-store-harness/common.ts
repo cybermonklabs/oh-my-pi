@@ -133,12 +133,17 @@ export async function databaseExists(admin: SQL, name: string): Promise<boolean>
 	return (await admin.unsafe("SELECT 1 FROM pg_database WHERE datname = $1", [name])).length > 0;
 }
 
-/** Drop database `name`, first making it droppable when it is a template. Only {@link dropHarnessDatabase} calls it. */
+/**
+ * Drop database `name`, first making it droppable when it is a template. Only {@link dropHarnessDatabase} calls it.
+ * Without FORCE: a plain drop ends an autovacuum worker in the database itself and waits up to 5 s for any other
+ * session to leave. FORCE must signal every backend there, and fails (42501) on an autovacuum worker for an admin
+ * login that is no superuser and has no pg_signal_backend, as a login that may only create databases is.
+ */
 async function dropDatabase(admin: SQL, name: string): Promise<void> {
 	assertDatabaseName(name, "database name");
 	if (!(await databaseExists(admin, name))) return;
 	await admin.unsafe(`ALTER DATABASE ${name} IS_TEMPLATE false`);
-	await admin.unsafe(`DROP DATABASE ${name} WITH (FORCE)`);
+	await admin.unsafe(`DROP DATABASE ${name}`);
 }
 
 /** Whether database `name` holds the harness's marker table, {@link FIXTURE_TABLE}. */

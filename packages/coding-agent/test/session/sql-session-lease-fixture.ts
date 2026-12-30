@@ -330,8 +330,12 @@ export async function cliDatabase(
 	const admin = leaseClient(url);
 	setup.defer(() => endLeaseClient(admin));
 	await admin.unsafe(`CREATE DATABASE ${name}`);
+	// No FORCE: `sql` below has ended by the time this runs, and a plain DROP DATABASE ends any autovacuum worker in the
+	// database itself. FORCE signals every backend there, and a login without superuser or pg_signal_backend may not
+	// signal an autovacuum worker (it runs as no role), so the drop failed with 42501 whenever autovacuum had picked
+	// the new database.
 	setup.defer(async () => {
-		await admin.unsafe(`DROP DATABASE IF EXISTS ${name}${adapter === "postgres" ? " WITH (FORCE)" : ""}`);
+		await admin.unsafe(`DROP DATABASE IF EXISTS ${name}`);
 	});
 	const dsn = new URL(url);
 	dsn.pathname = `/${name}`;
