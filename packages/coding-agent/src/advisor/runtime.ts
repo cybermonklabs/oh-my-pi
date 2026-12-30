@@ -1598,9 +1598,13 @@ export class AdvisorRuntime {
 					logger.debug("advisor turn failed", { err: String(err) });
 					if (classifierRefusal) {
 						const refusalModel = this.host.getModelIdentity?.() ?? this.#modelIdentity ?? "";
+						// OpenAI's `cyber_policy` refusal ends only the batch it answers: no copy, stripped or not, goes
+						// back to the model, and later batches keep the reasoning.
+						const cyberPolicyRefusal = AIError.isCyberPolicyRefusal(terminalFailure ?? err);
 						// Unchanged resends precede the persistent reasoning strip and the model walk.
 						const refusalRetries = this.#refusalRetries.get(refusalModel) ?? 0;
 						if (
+							!cyberPolicyRefusal &&
 							!this.#refusalModelsTried.has(refusalModel) &&
 							refusalRetries < CLASSIFIER_REFUSAL_SAME_MODEL_RETRIES
 						) {
@@ -1623,8 +1627,10 @@ export class AdvisorRuntime {
 						// without primary reasoning would be resent byte-for-byte and
 						// refused again, so it goes straight to the model fallback.
 						const strippingChangesBatch =
-							this.#includeThinking && this.#renderPreparedDelta(preparedMessages, wip, false) !== renderBatch();
-						this.#includeThinking = false;
+							!cyberPolicyRefusal &&
+							this.#includeThinking &&
+							this.#renderPreparedDelta(preparedMessages, wip, false) !== renderBatch();
+						if (!cyberPolicyRefusal) this.#includeThinking = false;
 						if (strippingChangesBatch) {
 							// Do NOT advance #seenContext here: the requeued batch is
 							// re-deduped by #prepareBatch on the next drain, so a mutation

@@ -342,14 +342,8 @@ describe("streamSimple resolver auth retry", () => {
 		});
 	});
 
-	const CYBER =
-		"Codex error event: This content was flagged for possible cybersecurity risk. Join Trusted Access for Cyber. (code=cyber_policy)";
 	it.each([
 		["usage failures", errorMessage("You have hit your ChatGPT usage limit (pro plan). Try again later.", 429)],
-		[
-			"Codex cyber-policy denials",
-			errorMessage(CYBER, undefined, classify(new Error(CYBER), "openai-codex-responses")),
-		],
 	])("rotates through every distinct sibling on replay-safe %s", async (_, failure) => {
 		const pool = ["credential-A", "credential-B", "credential-C", "credential-D"];
 		const attempts = provider(key => (key === "credential-D" ? "ok" : failure));
@@ -359,6 +353,15 @@ describe("streamSimple resolver auth retry", () => {
 		expect(keysOf(attempts)).toEqual(pool);
 		expect(contexts.map(ctx => ctx.lastChance)).toEqual([false, true, true, true]);
 		expect(eventTypes).toEqual(OK_EVENTS);
+	});
+
+	it("sends content OpenAI refused with `cyber_policy` to no sibling", async () => {
+		const text =
+			"Codex error event: This content was flagged for possible cybersecurity risk. Join Trusted Access for Cyber. (code=cyber_policy)";
+		const attempts = provider(() => errorMessage(text, 403, classify(new Error(text), "openai-codex-responses")));
+		const { result } = await run(resolver("credential-A", "credential-B"));
+		expect(result?.errorMessage).toBe(text);
+		expect(keysOf(attempts)).toEqual(["credential-A"]);
 	});
 
 	it.each([true, false])("hands rotation the failed turn's model scope (scoped: %p)", async scoped => {

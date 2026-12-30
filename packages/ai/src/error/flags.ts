@@ -275,7 +275,14 @@ export const MALFORMED_RESPONSE_FINISH_PATTERN = /\bfinish reason:\s*MALFORMED_R
 const CONTENT_FILTER_PATTERN = /\b(?:incomplete:\s*)?content_filter\b/i;
 /** OpenAI's verdict on the prompt itself: every credential, transport and replay is refused alike. */
 const PROMPT_POLICY_REFUSAL_PATTERN = /\byour prompt was flagged as potentially violating our usage policy\b/i;
-const ACCOUNT_POLICY_PATTERN = /\bcyber_policy\b|trusted access for cyber/i;
+/**
+ * OpenAI's refusal of content it flags for cybersecurity risk, as text carries it: the `cyber_policy` code in a code
+ * position (`code=cyber_policy`, a body's `"code": "cyber_policy"`), or a sentence OpenAI's message carries when a body
+ * or an event arrives without the code. The bare word anywhere else (a provider name, a model id) is no refusal.
+ */
+const CYBER_POLICY_PATTERN =
+	/\bcode\b["']?\s*[:=]\s*["']?cyber_policy\b|trusted access for cyber|\bflagged for possible cybersecurity risk\b/i;
+const CYBER_POLICY_CODE = /^cyber_policy$/i;
 /**
  * A refusal of an account without an eligible Google AI plan: Gemini's own
  * "Using your Google AI plan in third-party apps requires an active Google AI
@@ -841,7 +848,7 @@ function isProviderFinishErrorText(text: string): boolean {
 
 /** Whether error text (or a raw response body) carries a provider usage-policy refusal of the prompt. */
 export function isPromptPolicyRefusal(text: string): boolean {
-	return PROMPT_POLICY_REFUSAL_PATTERN.test(text);
+	return PROMPT_POLICY_REFUSAL_PATTERN.test(text) || CYBER_POLICY_PATTERN.test(text);
 }
 
 function isContentBlockedText(text: string): boolean {
@@ -893,7 +900,6 @@ function classifyText(
 		if (isContentBlockedText(errorMessage)) kinds |= Flag.ContentBlocked;
 
 		if (
-			ACCOUNT_POLICY_PATTERN.test(errorMessage) ||
 			isCodexChatGPTAccountPolicyText(errorMessage, provider, modelId) ||
 			(provider === "cursor" && isCursorPlanPolicyText(errorMessage))
 		) {
@@ -1026,8 +1032,8 @@ export function classify(error: unknown, api?: Api): number {
 				kinds |= kindsFromId((link as { errorId: number }).errorId);
 			}
 			if ("code" in link && typeof link.code === "string") {
-				if (ACCOUNT_POLICY_PATTERN.test(link.code)) {
-					kinds |= Flag.AccountPolicy | Flag.ContentBlocked;
+				if (CYBER_POLICY_CODE.test(link.code)) {
+					kinds |= Flag.ContentBlocked;
 				} else if (ANTHROPIC_ACCOUNT_POLICY_PATTERN.test(link.code)) {
 					kinds |= Flag.AccountPolicy;
 				}
@@ -1140,6 +1146,31 @@ export function isUsageLimit(error: unknown, api?: Api): boolean {
 /** Whether an upstream rejection is an account-scoped policy denial worth retrying with a sibling credential. */
 export function isAccountPolicyError(error: unknown, api?: Api): boolean {
 	return is(classify(error, api), Flag.AccountPolicy);
+}
+
+/**
+ * Whether `error` (an error, its causes, an assistant message or a text) is OpenAI's `cyber_policy` refusal. It judges
+ * the content: no login, route or retry cures it, and every copy sent again adds a refusal to the organization's
+ * record, so a caller ends the request instead of sending it again.
+ */
+export function isCyberPolicyRefusal(error: unknown): boolean {
+	const seen = new Set<object>();
+	let link: unknown = error;
+	while (link !== undefined && link !== null) {
+		if (typeof link === "string") return CYBER_POLICY_PATTERN.test(link);
+		if (typeof link !== "object" || seen.has(link)) return false;
+		seen.add(link);
+		if ("code" in link && typeof link.code === "string" && CYBER_POLICY_CODE.test(link.code)) return true;
+		if (
+			"errorMessage" in link &&
+			typeof link.errorMessage === "string" &&
+			CYBER_POLICY_PATTERN.test(link.errorMessage)
+		)
+			return true;
+		if ("message" in link && typeof link.message === "string" && CYBER_POLICY_PATTERN.test(link.message)) return true;
+		link = "cause" in link ? link.cause : undefined;
+	}
+	return false;
 }
 
 /**

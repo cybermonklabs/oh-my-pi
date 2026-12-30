@@ -73,6 +73,13 @@ const CYBER_POLICY_FAILURE: MockResponse = {
 };
 const MODEL_DENIAL =
 	"Codex error event: The 'gpt-5.6-sol' model is not supported when using Codex with a ChatGPT account. (code=model_not_found)";
+/** {@link MODEL_DENIAL} after streamed output, so the stream cannot change the login itself: the session has to. */
+const LATE_MODEL_DENIAL: MockResponse = {
+	content: [{ type: "thinking", thinking: "Reading the change." }],
+	stopReason: "error",
+	errorMessage: MODEL_DENIAL,
+	errorId: AIError.create(AIError.Flag.AccountPolicy),
+};
 
 /** Retry knobs shared by the delay-cap cases. */
 const CAP = { "retry.baseDelayMs": 5, "retry.maxDelayMs": 100 };
@@ -1384,30 +1391,25 @@ describe("AgentSession retry delay cap", () => {
 		expect([...keys].sort()).toEqual(["devin-key-1", "devin-key-2"]);
 	});
 
-	it("tries every Codex account before the configured model fallback on cyber-policy denials", async () => {
-		authStorage.keys.setRuntime("openai", "openai-fallback-key");
+	it("sends a cyber-policy refusal to no sibling Codex account", async () => {
 		await authStorage.credentials.set("openai-codex", apiKeys(["A", "B", "C", "D"].map(id => `codex-key-${id}`)));
 		const keys: string[] = [];
-		const { session, requested, events } = await run({
+		const { session } = await run({
 			model: CODEX,
 			pool: "cyber-policy-account-rotation",
 			simple: true,
-			settings: { "retry.maxRetries": 0, "retry.modelFallback": true, "retry.fallbackChains": { default: [GPT55] } },
+			settings: { "retry.maxRetries": 3, "retry.modelFallback": false },
 			replies: ({ options }) => {
 				keys.push(keyOf(options));
-				return new Set(keys).size >= 4
-					? { content: ["recovered on cyber-approved account"] }
-					: CYBER_POLICY_FAILURE;
+				return CYBER_POLICY_FAILURE;
 			},
 		});
 
-		expect(requested).toEqual([CODEX, CODEX, CODEX, CODEX]);
-		expect([...keys].sort()).toEqual(["codex-key-A", "codex-key-B", "codex-key-C", "codex-key-D"]);
-		expect(events("retry_fallback_applied")).toEqual([]);
-		expect(session.model).toMatchObject({ provider: "openai-codex", id: "gpt-5.6-sol" });
-		expect(lastAssistant(session).content).toContainEqual({
-			type: "text",
-			text: "recovered on cyber-approved account",
+		expect(keys).toHaveLength(1);
+		expect(session.isRetrying).toBe(false);
+		expect(lastAssistant(session)).toMatchObject({
+			stopReason: "error",
+			errorMessage: expect.stringContaining("cyber_policy"),
 		});
 	});
 
@@ -1454,7 +1456,7 @@ describe("AgentSession retry delay cap", () => {
 					if (++sagaAttempts > maxRetries + keys.length + 1) {
 						return { content: ["unexpected retry past account bound"] };
 					}
-					return { stopReason: "error", errorMessage: key === keys[0] ? CYBER_POLICY_ERROR : MODEL_DENIAL };
+					return { stopReason: "error", errorMessage: MODEL_DENIAL };
 				},
 			});
 
@@ -1600,7 +1602,7 @@ describe("AgentSession retry delay cap", () => {
 			settings: { "retry.maxRetries": 0, "retry.modelFallback": false },
 			replies: ({ options }) => {
 				keys.push(keyOf(options));
-				if (keys.length === 1) return { stopReason: "error", errorMessage: CYBER_POLICY_ERROR };
+				if (keys.length === 1) return { stopReason: "error", errorMessage: MODEL_DENIAL };
 				// The first denied account is about to unblock, but the saga already tried both accounts and
 				// must not wait to offer it again.
 				const firstRow = rows.find(row => row.credential.type === "api_key" && row.credential.key === keys[0]);
@@ -1667,7 +1669,7 @@ describe("AgentSession retry delay cap", () => {
 		expect(lastAssistant(session).stopReason).toBe("stop");
 	});
 
-	it("tries sibling Codex accounts before advisor model fallback on cyber-policy denials", async () => {
+	it("tries sibling Codex accounts before advisor model fallback on account-policy denials", async () => {
 		registerMockApi(RETRY_CAP_MOCK_API_SOURCE);
 		authStorage.keys.setRuntime("openai", "openai-fallback-key");
 		await authStorage.credentials.set("openai-codex", apiKeys(["A", "B", "C"].map(id => `advisor-codex-key-${id}`)));
@@ -1679,9 +1681,9 @@ describe("AgentSession retry delay cap", () => {
 			provider: "openai-codex",
 			handler: (_context, options) => {
 				advisorKeys.push(keyOf(options));
-				if (new Set(advisorKeys).size < 3) return CYBER_POLICY_FAILURE;
+				if (new Set(advisorKeys).size < 3) return LATE_MODEL_DENIAL;
 				advisorRecovered.resolve();
-				return { content: ["Advisor recovered on cyber-approved account"] };
+				return { content: ["Advisor recovered on an entitled account"] };
 			},
 		});
 		const { session, events } = retrySession({
@@ -1694,7 +1696,7 @@ describe("AgentSession retry delay cap", () => {
 				"retry.fallbackChains": { [CODEX]: [GPT55] },
 			},
 			session: {
-				advisorConfigs: [{ name: "cyber-policy", model: CODEX }],
+				advisorConfigs: [{ name: "account-policy", model: CODEX }],
 				advisorStreamFn: (target, context, options) => {
 					advisorModels.push(sel(target));
 					return aiStream.streamSimple(advisorMock, context, options);
