@@ -777,6 +777,21 @@ export function fixChangelogContent(
 	};
 }
 
+/**
+ * Whether an item that starts on a line of `itemStartLines` sits under a release heading of
+ * `content`. Only such an item can {@link fixChangelogContent} promote, so only then does a run need
+ * the releases the changelog held at the baseline.
+ */
+function hasItemUnderRelease(content: string, itemStartLines: ReadonlySet<number>): boolean {
+	return parseChangelog(content).sections.some(
+		section =>
+			isReleaseHeading(section.heading) &&
+			section.subsections.some(subsection =>
+				parseItems(subsection.lines).some(item => itemStartLines.has(item.startLine)),
+			),
+	);
+}
+
 /** The escapes Git's C-style path quoting writes by name; any other byte it quotes is octal. */
 const GIT_NAMED_ESCAPES = new Map<number, string>([
 	[0x07, "a"],
@@ -1655,7 +1670,11 @@ export async function runChangelogFixer(options: RunChangelogFixerOptions = {}):
 					changelogPath,
 					rawContent,
 				);
-				if (promotable.size > 0) baselineReleases = await baselineReleaseIdentities(repoRoot, since, former.path);
+				// The baseline's copy is read only for an added note under a release heading: only that
+				// copy tells a late note from a note of a release cut since the baseline.
+				if (hasItemUnderRelease(recoveredContent, promotable)) {
+					baselineReleases = await baselineReleaseIdentities(repoRoot, since, former.path);
+				}
 			} catch (error) {
 				promotable = new Set<number>();
 				baselineReleases = undefined;
@@ -1817,11 +1836,12 @@ function usage(): string {
 		"Every diff is between two trees, never against the working tree, so no clean or smudge",
 		"filter changes it, and no GIT_* variable but those that locate the repository reaches git.",
 		"Git reads no replacement object (git replace). A changelog whose bytes are not UTF-8 text (a",
-		"working-tree-encoding such as UTF-16) is named on an UNKNOWN line, and never rewritten; so is",
-		"one with a late note whose copy at the baseline is not UTF-8 text. A CRLF or a lone CR is a",
-		"line break, as LF is: each diff compares the changelogs with LF line breaks, and a write keeps",
-		"a file's CRLF line breaks when each of its line breaks is one. The size ceiling is that of the",
-		"file as written, in its line break.",
+		"working-tree-encoding such as UTF-16) is named on an UNKNOWN line, and never rewritten. So is",
+		"one whose diff since the baseline adds a note under a release heading, when its copy at the",
+		"baseline is not UTF-8 text: only that copy tells a late note from a note of a release cut",
+		"since then. A CRLF or a lone CR is a line break, as LF is: each diff compares the changelogs",
+		"with LF line breaks, and a write keeps a file's CRLF line breaks when each of its line breaks",
+		"is one. The size ceiling is that of the file as written, in its line break.",
 		"",
 		"With --recover, the fixer scans every tagged changelog snapshot in HEAD's history from the",
 		"baseline forward and treats every historically released bullet as authoritative, so stale",

@@ -16,7 +16,8 @@
  * differs, the bytes on disk through a tree of them, so no clean filter changes what it reads; no
  * GIT_* variable but those that locate the repository reaches its git calls, and git reads no
  * replacement object. A changelog whose bytes are not UTF-8 text is UNKNOWN, and never rewritten,
- * also when its copy at the baseline, or at a tag `--recover` reads, is not UTF-8 text.
+ * also when its copy at a tag `--recover` reads is not UTF-8 text, or when its diff since the
+ * baseline adds a note under a release heading and its copy at the baseline is not UTF-8 text.
  * `--recover` takes refs/clog as the bound of its tags only when HEAD's history holds it. A CRLF or
  * a lone CR is a line break, as LF is, write mode keeps a changelog's CRLF line breaks, and the
  * size ceiling is that of the file as written. A `--recover` that leaves a changelog UNKNOWN does
@@ -1527,6 +1528,33 @@ describe("a changelog whose history is not UTF-8 text is UNKNOWN, and stays as i
 					expect(result.changedFiles).toEqual([]);
 					expect(written).toBe(current);
 				}
+			});
+		}, 60_000);
+
+		test(`a baseline copy is read only for a note added under a release heading, never for one under [Unreleased]: ${name}`, async () => {
+			// The tag's note 10 holds the marker; HEAD writes it as UTF-8 and adds a note under
+			// [Unreleased] only, so no added note sits under a release heading.
+			const unreleasedNote = "- A note for the next release.";
+			const [head, tail = ""] = shipped.split("note 10 with");
+			const tagged = bytesWith(`${head}note 10 `, marker, ` with${tail}`);
+			const current = shipped
+				.replace("note 10 with", "note 10 é with")
+				.replace("## [Unreleased]\n", `## [Unreleased]\n\n### Added\n\n${unreleasedNote}\n`);
+			await withChangelogRepo(tagged, async (repoRoot, file, git) => {
+				await Bun.write(file, current);
+				await git("commit", "-am", "an [Unreleased] note, and note 10 as UTF-8");
+				// The instrument: the tag holds the marker's bytes, and the diff since it adds the note.
+				expect((await git("cat-file", "blob", `v1.5.0:${changelogPath}`)).stdout.equals(tagged)).toBe(true);
+				expect((await git("diff", "--text", "v1.5.0", "HEAD")).text()).toContain(`+${unreleasedNote}\n`);
+
+				const checked = await runFormatter(repoRoot, ["--check"]);
+				const result = await runChangelogFixer({ repoRoot });
+
+				expect([checked.exitCode, checked.stdout.includes("UNKNOWN")]).toEqual([0, false]);
+				expect(checked.stdout).toContain("Changelogs already clean since v1.5.0.");
+				expect(result.unreadChangelogs).toEqual([]);
+				expect(result.changedFiles).toEqual([]);
+				expect(await Bun.file(file).text()).toBe(current);
 			});
 		}, 60_000);
 
