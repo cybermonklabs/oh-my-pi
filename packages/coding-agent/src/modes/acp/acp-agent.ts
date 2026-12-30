@@ -3,6 +3,7 @@ import * as path from "node:path";
 import { AgentBusyError, type AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, Model } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
+import { errorDisplayText } from "@oh-my-pi/pi-ai/error/error-text";
 import { stripRawHttpRequestDiagnostics } from "@oh-my-pi/pi-ai/utils/http-inspector";
 import { routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import {
@@ -475,6 +476,7 @@ type ReplayableMessage = {
 	content?: unknown;
 	display?: boolean;
 	errorMessage?: string;
+	errorDisplayMessage?: string;
 	toolCallId?: string;
 	toolName?: string;
 	details?: unknown;
@@ -2585,7 +2587,7 @@ export class AcpAgent implements Agent {
 			sessionId: record.protocolSessionId,
 			update: {
 				sessionUpdate: "agent_message_chunk",
-				content: { type: "text", text: errorMessage },
+				content: { type: "text", text: errorDisplayText(lastAssistant) ?? errorMessage },
 				messageId: record.liveMessageId ?? crypto.randomUUID(),
 			},
 		});
@@ -3598,7 +3600,7 @@ export class AcpAgent implements Agent {
 				sessionId,
 				update: {
 					sessionUpdate: "agent_message_chunk",
-					content: { type: "text", text: message.errorMessage },
+					content: { type: "text", text: errorDisplayText(message) ?? message.errorMessage },
 					messageId,
 				},
 			});

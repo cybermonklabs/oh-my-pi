@@ -218,6 +218,8 @@ describe("a cyber_policy refusal on the OpenAI transports", () => {
 		);
 
 		expect(result.message).toContain("cyber_policy");
+		// Shown text that only repeats the failure's text shows the code with it.
+		expect(result.displayMessage).toBeUndefined();
 		expect(AIError.is(result.id, AIError.Flag.ContentBlocked)).toBe(true);
 		expect(AIError.is(result.id, AIError.Flag.AccountPolicy)).toBe(false);
 	});

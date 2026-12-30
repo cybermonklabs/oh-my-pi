@@ -1224,7 +1224,9 @@ export const streamBedrock: StreamFunction<"bedrock-converse-stream"> = (
 					result.id = AIError.addFlag(result.id, AIError.Flag.ContextOverflow);
 				}
 			}
-			failStream(stream, output, { ...result, message: result.message + diagnostics }, startTime, firstTokenTime);
+			// The thinking-block diagnostic is omp's local text: shown, never classified.
+			const shown = diagnostics ? { displayMessage: (result.displayMessage ?? result.message) + diagnostics } : {};
+			failStream(stream, output, { ...result, ...shown }, startTime, firstTokenTime);
 		}
 	})();
 

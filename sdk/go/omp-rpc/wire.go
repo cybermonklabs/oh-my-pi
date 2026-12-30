@@ -708,23 +708,25 @@ func (v DeveloperMessage) MarshalJSON() ([]byte, error) {
 }
 
 type AssistantMessage struct {
-	Content          []AssistantContent         `json:"content"`
-	API              string                     `json:"api"`
-	Provider         string                     `json:"provider"`
-	Model            string                     `json:"model"`
-	Usage            Usage                      `json:"usage"`
-	StopReason       StopReason                 `json:"stopReason"`
-	Timestamp        float64                    `json:"timestamp"`
-	ResponseID       *string                    `json:"responseId,omitempty"`
-	UpstreamProvider *string                    `json:"upstreamProvider,omitempty"`
-	UpstreamModel    *string                    `json:"upstreamModel,omitempty"`
-	ErrorMessage     *string                    `json:"errorMessage,omitempty"`
-	ErrorStatus      *int64                     `json:"errorStatus,omitempty"`
-	ErrorID          *float64                   `json:"errorId,omitempty"`
-	ProviderPayload  map[string]json.RawMessage `json:"providerPayload,omitempty"`
-	Duration         *float64                   `json:"duration,omitempty"`
-	Ttft             *float64                   `json:"ttft,omitempty"`
-	CompletedAt      *float64                   `json:"completedAt,omitempty"`
+	Content          []AssistantContent `json:"content"`
+	API              string             `json:"api"`
+	Provider         string             `json:"provider"`
+	Model            string             `json:"model"`
+	Usage            Usage              `json:"usage"`
+	StopReason       StopReason         `json:"stopReason"`
+	Timestamp        float64            `json:"timestamp"`
+	ResponseID       *string            `json:"responseId,omitempty"`
+	UpstreamProvider *string            `json:"upstreamProvider,omitempty"`
+	UpstreamModel    *string            `json:"upstreamModel,omitempty"`
+	ErrorMessage     *string            `json:"errorMessage,omitempty"`
+	// `errorMessage` as omp shows it, when that differs: adds the local request-dump path and provider explanations. Display only: clients show it; decisions read `errorMessage`.
+	ErrorDisplayMessage *string                    `json:"errorDisplayMessage,omitempty"`
+	ErrorStatus         *int64                     `json:"errorStatus,omitempty"`
+	ErrorID             *float64                   `json:"errorId,omitempty"`
+	ProviderPayload     map[string]json.RawMessage `json:"providerPayload,omitempty"`
+	Duration            *float64                   `json:"duration,omitempty"`
+	Ttft                *float64                   `json:"ttft,omitempty"`
+	CompletedAt         *float64                   `json:"completedAt,omitempty"`
 	// Extra holds undeclared keys and declared keys whose value did not decode (that field stays zero).
 	// Encoding writes them back, over a declared field with the same key.
 	Extra map[string]json.RawMessage `json:"-"`
@@ -749,6 +751,7 @@ func (v *AssistantMessage) decodeFrom(raw map[string]json.RawMessage) error {
 	d.optional("upstreamProvider", &out.UpstreamProvider)
 	d.optional("upstreamModel", &out.UpstreamModel)
 	d.optional("errorMessage", &out.ErrorMessage)
+	d.optional("errorDisplayMessage", &out.ErrorDisplayMessage)
 	d.optional("errorStatus", &out.ErrorStatus)
 	d.optional("errorId", &out.ErrorID)
 	d.optional("providerPayload", &out.ProviderPayload)

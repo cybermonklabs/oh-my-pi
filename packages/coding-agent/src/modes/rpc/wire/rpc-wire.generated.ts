@@ -154,6 +154,8 @@ export interface AssistantMessage {
 	upstreamProvider?: string;
 	upstreamModel?: string;
 	errorMessage?: string;
+	/** `errorMessage` as omp shows it, when that differs: adds the local request-dump path and provider explanations. Display only: clients show it; decisions read `errorMessage`. */
+	errorDisplayMessage?: string;
 	errorStatus?: number;
 	errorId?: number;
 	providerPayload?: Record<string, unknown>;

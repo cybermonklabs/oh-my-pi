@@ -352,6 +352,8 @@ class AssistantMessage(TypedDict):
     upstreamProvider: NotRequired[str]
     upstreamModel: NotRequired[str]
     errorMessage: NotRequired[str]
+    errorDisplayMessage: NotRequired[str]
+    """`errorMessage` as omp shows it, when that differs: adds the local request-dump path and provider explanations. Display only: clients show it; decisions read `errorMessage`."""
     errorStatus: NotRequired[int]
     errorId: NotRequired[float]
     providerPayload: NotRequired[JsonObject]

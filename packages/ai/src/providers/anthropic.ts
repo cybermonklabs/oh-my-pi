@@ -1511,13 +1511,20 @@ function applyReportedInputTransformations(
 	}
 }
 
-/** Prepend a remediation to a signature rejection from an unmarked custom signing proxy (#4297). */
-export function maybeAddReplayUnsignedThinkingHint(model: Model<"anthropic-messages">, message: string): string {
-	if (!isInvalidThinkingSignatureError(message) || AIError.isThinkingPrefixBindingError(message)) return message;
-	if (model.compat.officialEndpoint) return message;
-	if (model.compatConfig?.replayUnsignedThinking !== undefined) return message;
+/**
+ * Prepend a remediation to a signature rejection from an unmarked custom signing proxy (#4297).
+ * The check reads `message`, the provider's text; the hint is prepended to `display`, the text omp shows for it.
+ */
+export function maybeAddReplayUnsignedThinkingHint(
+	model: Model<"anthropic-messages">,
+	message: string,
+	display: string = message,
+): string {
+	if (!isInvalidThinkingSignatureError(message) || AIError.isThinkingPrefixBindingError(message)) return display;
+	if (model.compat.officialEndpoint) return display;
+	if (model.compatConfig?.replayUnsignedThinking !== undefined) return display;
 	const hint = `Provider "${model.provider}" looks like an Anthropic-compatible signing proxy: it rejected a replayed unsigned thinking block. Set \`compat.replayUnsignedThinking: false\` under \`providers.${model.provider}\` in your models.yml and retry. See https://github.com/can1357/oh-my-pi/issues/4297.`;
-	return `${hint}\n\n${message}`;
+	return `${hint}\n\n${display}`;
 }
 
 /** A non-Anthropic transport owning the body and HTTP exchange; output keeps the source model's identity. */
@@ -2125,7 +2132,7 @@ const streamAnthropicOnce = (
 				output.serviceTier = undefined;
 				output.responseId = undefined;
 				output.upstreamModel = undefined;
-				output.errorMessage = undefined;
+				AIError.clearErrorText(output);
 				output.stopDetails = undefined;
 				pendingRefusal = undefined;
 				if (mode === "full") output.inputTransformations = undefined;
@@ -3203,10 +3210,22 @@ const streamAnthropicOnce = (
 			});
 			if (pendingRefusal && pendingRefusal.error === error && result.stopReason === "error") {
 				output.refusalTimeline = pendingRefusal.timeline;
-				result.message = await appendRawHttpRequestDumpForRefusal(result.message, rawRequestDump, output);
+				// The dump path is local text: shown, never classified.
+				result.displayMessage = await appendRawHttpRequestDumpForRefusal(
+					result.displayMessage ?? result.message,
+					rawRequestDump,
+					output,
+				);
+			}
+			// The replay remediation is omp's text: shown, never classified.
+			if (!transport) {
+				result.displayMessage = maybeAddReplayUnsignedThinkingHint(
+					model,
+					result.message,
+					result.displayMessage ?? result.message,
+				);
 			}
 			applyFinalizeResult(output, result);
-			if (!transport) output.errorMessage = maybeAddReplayUnsignedThinkingHint(model, result.message);
 			output.duration = performance.now() - startTime;
 			if (firstTokenTime) output.ttft = firstTokenTime - startTime;
 			markMissingCopilotUsageFrame(model, output);

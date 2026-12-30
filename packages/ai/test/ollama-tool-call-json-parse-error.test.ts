@@ -63,8 +63,12 @@ describe("Ollama malformed tool-call JSON errors", () => {
 		expect(calls).toBe(1);
 		expect(result.stopReason).toBe("error");
 		expect(result.errorStatus).toBe(500);
-		expect(result.errorMessage).toContain("Local Ollama model emitted malformed tool-call JSON");
-		expect(result.errorMessage).toContain("reload the model");
+		// omp's explanation is shown text only; decisions read the provider's own text.
+		const shown = AIError.errorDisplayText(result);
+		expect(shown).toContain("Local Ollama model emitted malformed tool-call JSON");
+		expect(shown).toContain("reload the model");
+		expect(result.errorMessage).toContain("Failed to parse tool call arguments as JSON");
+		expect(result.errorMessage).not.toContain("Local Ollama model emitted malformed tool-call JSON");
 		expect(AIError.is(result.errorId, AIError.Flag.Transient)).toBe(false);
 		expect(AIError.retriable(result.errorId)).toBe(false);
 	});

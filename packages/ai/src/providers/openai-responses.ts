@@ -1601,7 +1601,7 @@ const streamOpenAIResponsesOnce = (
 					output.responseId = undefined;
 					output.serviceTier = undefined;
 					output.upstreamProvider = undefined;
-					output.errorMessage = undefined;
+					AIError.clearErrorText(output);
 					output.errorStatus = undefined;
 					output.errorId = undefined;
 					output.stopDetails = undefined;
@@ -1742,7 +1742,7 @@ const streamOpenAIResponsesOnce = (
 			}
 			// Some providers via OpenRouter include extra details here.
 			const rawMetadata = readOpenRouterRawMetadata(capturedErrorResponse);
-			if (rawMetadata) output.errorMessage += `\n${rawMetadata}`;
+			if (rawMetadata) AIError.editErrorText(output, text => `${text}\n${rawMetadata}`);
 		} finally {
 			webSocketLease?.release();
 		}

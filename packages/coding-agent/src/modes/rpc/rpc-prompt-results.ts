@@ -378,8 +378,10 @@ function promptError(message: AssistantMessage): RpcPromptError {
 		errorRequiresCompaction: message.errorRequiresCompaction,
 		heldByModelCallGuard: message.heldByModelCallGuard,
 	});
+	// Shown to the client: the provider's explanation stays, the local request-dump path does not.
+	const shown = AIError.errorDisplayText(message);
 	const error: RpcPromptError = {
-		message: message.errorMessage ? stripRawHttpRequestDiagnostics(message.errorMessage) : "Provider request failed",
+		message: shown ? stripRawHttpRequestDiagnostics(shown) : "Provider request failed",
 		provider: message.provider,
 		model: message.model,
 		retryable: AIError.is(errorId, AIError.Flag.Transient),

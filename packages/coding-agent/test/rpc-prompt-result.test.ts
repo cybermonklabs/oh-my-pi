@@ -845,6 +845,36 @@ describe("RpcPromptResults", () => {
 		expect(frames).toMatchObject([{ status: "error", error: { message: errorMessage, retryable: !held } }]);
 	});
 
+	test("reports the explanation omp shows for a provider error, without the local dump path", async () => {
+		const { frames, session, results } = createHarness();
+		session.isStreaming = true;
+		results.settle(results.begin("explained"));
+		const explained = "403 denied\n\nGitHub Copilot access denied (HTTP 403): check the account's Copilot plan.";
+		results.observe(
+			agentEnd([
+				assistant({
+					stopReason: "error",
+					errorStatus: 403,
+					errorMessage: "403 denied",
+					errorDisplayMessage: `${explained}\nraw-http-request=/tmp/omp-dumps/x.json`,
+				}),
+			]),
+		);
+		await flushFrames();
+		expect(frames).toEqual([
+			outcome("explained", "error", {
+				sessionSettled: false,
+				error: {
+					message: explained,
+					provider: "anthropic",
+					model: "claude-sonnet-4-5",
+					httpStatus: 403,
+					retryable: false,
+				},
+			}),
+		]);
+	});
+
 	test("reports an interrupted prompt's own aborted run, not the replacement run still streaming", async () => {
 		const { frames, session, results } = createHarness();
 		const interrupted = results.begin("req_old");

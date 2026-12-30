@@ -1,5 +1,6 @@
 import * as path from "node:path";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
+import { errorDisplayText } from "@oh-my-pi/pi-ai/error/error-text";
 import { hasMultiplexerSession } from "@oh-my-pi/pi-tui/driver/mux/detect";
 import { wrapTmuxPassthrough } from "@oh-my-pi/pi-tui/driver/mux/tmux";
 import { writeTerminalSequence } from "@oh-my-pi/pi-tui/driver/session";
@@ -105,10 +106,11 @@ function lastAssistantStop(messages: readonly AgentMessage[]): LastAssistantStop
 		} else {
 			const errorMessage = message.errorMessage;
 			if (typeof errorMessage === "string" && errorMessage.length > 0 && !isSilentAbort(message)) {
+				const shownError = errorDisplayText(message) ?? errorMessage;
 				if (message.stopReason === "error") {
-					response = errorMessage;
+					response = shownError;
 				} else if (message.stopReason === "aborted" && !isUserInterruptAbort(message)) {
-					response = errorMessage;
+					response = shownError;
 				}
 			}
 		}

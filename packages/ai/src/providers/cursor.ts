@@ -1781,6 +1781,8 @@ function streamCursorWithWireMode(
 			if (error instanceof ConnectEndStreamError) {
 				output.errorClassificationMessage = result.message;
 				output.errorMessage = error.diagnosticMessage;
+				// The diagnostic is what omp shows; no rewrite of the classification text replaces it.
+				delete output.errorDisplayMessage;
 			}
 			stampTiming();
 			stream.push({ type: "error", reason: result.stopReason, error: output });

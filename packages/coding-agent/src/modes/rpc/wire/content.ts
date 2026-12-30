@@ -138,6 +138,10 @@ export const messageDefs = {
 		usage: "Usage",
 		stopReason: "StopReason",
 		"errorMessage?": "string",
+		"errorDisplayMessage?": doc(
+			"string",
+			"`errorMessage` as omp shows it, when that differs: adds the local request-dump path and provider explanations. Display only: clients show it; decisions read `errorMessage`.",
+		),
 		"errorStatus?": "number.integer",
 		"errorId?": "number",
 		"providerPayload?": JSON_OBJECT,

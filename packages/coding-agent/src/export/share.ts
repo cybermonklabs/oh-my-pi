@@ -224,6 +224,7 @@ function collectShareRegexSecretValues(o: SecretObfuscator, data: SessionData): 
 				return;
 			case "assistant":
 				add(message.errorMessage);
+				add(message.errorDisplayMessage);
 				for (const block of message.content) {
 					if (block.type === "text") add(block.text);
 					else if (block.type === "thinking") add(block.thinking);
@@ -506,6 +507,10 @@ function redactShareMessage(
 					message.errorMessage === undefined
 						? undefined
 						: o.obfuscate(message.errorMessage, sharedRegexSecretValues),
+				errorDisplayMessage:
+					message.errorDisplayMessage === undefined
+						? undefined
+						: o.obfuscate(message.errorDisplayMessage, sharedRegexSecretValues),
 				content: dropReasoningDetailsEnvelopes(
 					message.content.flatMap((block): AssistantMessage["content"] => {
 						if (block.type === "redactedThinking" || block.type === "anthropicServerTool") return [];

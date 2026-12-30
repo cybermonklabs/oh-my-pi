@@ -683,6 +683,7 @@ export function maskAssistantMessage(
 			if (explanation !== stopDetails.explanation) stopDetails = { ...stopDetails, explanation };
 		}
 		const errorMessage = redactData(result.errorMessage);
+		const errorDisplayMessage = redactData(result.errorDisplayMessage);
 		const errorClassificationMessage = redactData(result.errorClassificationMessage);
 		const toolCallAbortMessages = redactData(result.toolCallAbortMessages);
 		const inputTransformations =
@@ -693,6 +694,7 @@ export function maskAssistantMessage(
 			fallbackCreditHandle === result.fallbackCreditHandle &&
 			stopDetails === result.stopDetails &&
 			errorMessage === result.errorMessage &&
+			errorDisplayMessage === result.errorDisplayMessage &&
 			errorClassificationMessage === result.errorClassificationMessage &&
 			toolCallAbortMessages === result.toolCallAbortMessages &&
 			inputTransformations === result.inputTransformations
@@ -705,6 +707,7 @@ export function maskAssistantMessage(
 			fallbackCreditHandle,
 			stopDetails,
 			errorMessage,
+			errorDisplayMessage,
 			errorClassificationMessage,
 			toolCallAbortMessages,
 			inputTransformations,

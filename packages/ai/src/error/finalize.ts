@@ -8,7 +8,7 @@ import {
 } from "../utils/http-inspector";
 import { getHeadersFromError, getShouldRetryFromHeaders, stripRetryAfterHint } from "../utils/retry-after";
 import { addFlag, classify, classifyMessage, Flag, is, isCyberPolicyRefusal, status } from "./flags";
-import { formatMessage } from "./format";
+import { formatErrorText } from "./format";
 import { isModelScopedLimit, isUsageLimitOutcome } from "./rate-limit";
 
 /** Context a provider catch block hands to {@link finalize}. */
@@ -38,10 +38,16 @@ export interface FinalizeResult {
 	/** `"aborted"` when the caller cancelled, otherwise `"error"`. */
 	stopReason: "aborted" | "error";
 	/**
-	 * User-facing message: a local abort reason, else the caller's abort reason, else from {@link formatMessage}.
+	 * The failure's own text, which decisions read: a local abort reason, else the caller's abort reason, else the
+	 * provider's text with its response's retry hint ({@link formatErrorText}). Stored as `errorMessage`.
 	 * Never blank: an error that formats to nothing is described by {@link describeBlankError}.
 	 */
 	message: string;
+	/**
+	 * `message` as omp shows it, when that differs: with the rejected request's dump path or a provider-specific
+	 * rewrite. Display only; stored as `errorDisplayMessage`.
+	 */
+	displayMessage?: string;
 	/** The error is a usage limit for the requested model alone ({@link isModelScopedLimit}). */
 	modelScoped: boolean;
 }
@@ -62,12 +68,18 @@ export async function finalize(error: unknown, opts: FinalizeOptions = {}): Prom
 	const currentStatus = errorStatus ?? opts.capturedErrorResponse?.status;
 
 	let message: string;
+	let display: string | undefined;
 	try {
 		const localReason = opts.abortTracker?.getLocalAbortReason();
 		const callerReason = opts.abortTracker
 			? opts.abortTracker.getCallerAbortReason()
 			: callerAbortReason(opts.signal);
-		message = localReason?.message ?? callerReason ?? (await formatMessage(error, opts));
+		const abortMessage = localReason?.message ?? callerReason;
+		if (abortMessage !== undefined) {
+			message = abortMessage;
+		} else {
+			({ message, display } = await formatErrorText(error, opts));
+		}
 	} catch {
 		message = error instanceof Error ? error.message : String(error);
 	}
@@ -75,16 +87,29 @@ export async function finalize(error: unknown, opts: FinalizeOptions = {}): Prom
 	const withoutDump = stripRawHttpRequestDiagnostics(message);
 	const cause = stripRetryAfterHint(withoutDump);
 	let blankUsageLimit = false;
+	let description: string | undefined;
 	if (!cause.trim()) {
 		// A blank 429/402 body is a usage limit on status alone, unless it says when to retry: that is a
 		// throttle, which stays transient like a worded 429.
 		blankUsageLimit = cause === withoutDump && isUsageLimitOutcome(currentStatus, cause);
-		const description = describeBlankError(error, opts.provider, currentStatus, blankUsageLimit);
+		description = describeBlankError(error, opts.provider, currentStatus, blankUsageLimit);
 		message = `${description}${message.slice(cause.length)}`;
+	}
+	if (display !== undefined) {
+		// The shown text keeps its own dump line and rewrite; only a blank cause in it is described.
+		const shownCause = stripRetryAfterHint(stripRawHttpRequestDiagnostics(display));
+		if (!shownCause.trim()) {
+			description ??= describeBlankError(error, opts.provider, currentStatus, blankUsageLimit);
+			display = `${description}${display.slice(shownCause.length)}`;
+		}
 	}
 
 	// Recovery reads the refusal from this text alone, and a provider's own wording can leave its code out.
-	if (!isCyberPolicyRefusal(message) && isCyberPolicyRefusal(error)) message = `${message} (code=cyber_policy)`;
+	if (!isCyberPolicyRefusal(message) && isCyberPolicyRefusal(error)) {
+		// Shown text that only repeats the failure's text keeps repeating it, code included.
+		if (display === message) display = undefined;
+		message = `${message} (code=cyber_policy)`;
+	}
 
 	// A captured status is transport context for the original error. Put it at
 	// the root of the classification cause chain so terminal 4xx policy governs
@@ -118,6 +143,7 @@ export async function finalize(error: unknown, opts: FinalizeOptions = {}): Prom
 		status: currentStatus,
 		stopReason: aborted ? "aborted" : "error",
 		message,
+		...(display === undefined || display === message ? {} : { displayMessage: display }),
 		modelScoped: isModelScopedLimit(error),
 	};
 }

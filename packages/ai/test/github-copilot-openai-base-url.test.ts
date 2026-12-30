@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it } from "bun:test";
+import { errorDisplayText } from "@oh-my-pi/pi-ai/error/error-text";
 import { clearCopilotIntegrationCache } from "@oh-my-pi/pi-ai/providers/github-copilot-headers";
 import { stream } from "@oh-my-pi/pi-ai/stream";
 import type { Context, FetchImpl, Model } from "@oh-my-pi/pi-ai/types";
@@ -77,7 +78,9 @@ describe("GitHub Copilot OpenAI transport base URL", () => {
 		expect(requests.map(request => idOf(request.headers))).toEqual(["copilot-chat", CLI]);
 		expect(result.stopReason).toBe("error");
 		expect(result.errorStatus).toBe(status);
-		expect(result.errorMessage).toContain(message);
+		expect(errorDisplayText(result)).toContain(message);
+		// The Copilot rewrite is shown text only; decisions read the provider's own text.
+		expect(result.errorMessage).not.toContain("GitHub Copilot");
 	});
 
 	it("surfaces responses API integrator entitlement details without retrying", async () => {

@@ -364,6 +364,23 @@ describe("provider secret stream", () => {
 		expect((await stream.result()).stopDetails?.explanation).toBe(masked);
 	});
 
+	it("redacts the shown text of an error, as it redacts the provider's own", async () => {
+		const { raw, obfuscator, inner, stream } = fixture({ stopReason: "error" });
+		raw.errorMessage = `400 provider echoed ${LITERAL}`;
+		raw.errorDisplayMessage = `400 provider echoed ${LITERAL}\nraw-http-request=/logs/${LITERAL}/dump.json`;
+		inner.push({ type: "start", partial: raw });
+		inner.push({ type: "error", reason: "error", error: raw });
+
+		const masked = obfuscator.obfuscate(LITERAL);
+		const events = await collect(stream);
+		const result = await stream.result();
+		expect(result.errorDisplayMessage).toBe(
+			`400 provider echoed ${masked}\nraw-http-request=/logs/${masked}/dump.json`,
+		);
+		expect(result.errorMessage).toBe(`400 provider echoed ${masked}`);
+		expect(JSON.stringify(events)).not.toContain(JSON.stringify(LITERAL).slice(1, -1));
+	});
+
 	it("forwards a retried attempt's balancing end after the provider reset its message", async () => {
 		const { raw, obfuscator, inner, stream } = fixture();
 		const collected = collect(stream);

@@ -2003,7 +2003,17 @@ export interface AssistantMessage {
 	elidedOutputTokens?: number;
 	stopReason: StopReason;
 	stopDetails?: StopDetails | null;
+	/**
+	 * The failure's own text: the provider's, with the retry hint its response headers gave, or omp's text for
+	 * a failure omp detected. Decisions about the error read it.
+	 */
 	errorMessage?: string;
+	/**
+	 * `errorMessage` as omp shows it, when that differs: with the path of the rejected request's local dump
+	 * and any provider-specific explanation. Display only: the path is local text, so no decision may read it.
+	 * Read it through `errorDisplayText()`.
+	 */
+	errorDisplayMessage?: string;
 	/** Stable recovery-classification text when errorMessage includes display-only diagnostics. */
 	errorClassificationMessage?: string;
 	/** True only when an exact request-body-read timeout failed on a full Responses replay, not a previous-response delta. */

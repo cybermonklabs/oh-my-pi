@@ -3290,6 +3290,7 @@ function recoverTransientErrorToolTurn(
 						explanation: message.stopDetails?.explanation ?? message.errorMessage ?? null,
 					},
 		errorMessage: undefined,
+		errorDisplayMessage: undefined,
 		errorId: undefined,
 		errorStatus: undefined,
 	};

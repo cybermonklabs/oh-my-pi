@@ -793,6 +793,16 @@ describe("buildShareSnapshot", () => {
 			retained: false,
 		},
 		{
+			field: "shown error text",
+			entry: assistant([], {
+				stopReason: "error",
+				errorMessage: "400 rejected",
+				errorDisplayMessage: `400 rejected\nraw-http-request=/logs/${regexSecret}/dump.json`,
+			}),
+			collision: true,
+			retained: false,
+		},
+		{
 			field: "raw image bytes",
 			entry: message("img", { role: "user", content: [{ type: "image", data: imageData, mimeType: "image/png" }] }),
 			collision: false,

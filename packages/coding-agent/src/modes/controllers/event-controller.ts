@@ -1,6 +1,7 @@
 import type { AgentMessage, AgentTool } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, ImageContent, ToolResultMessage } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
+import { errorDisplayText } from "@oh-my-pi/pi-ai/error/error-text";
 import { getStreamingPartialJson } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { extractProviderRetryHint } from "@oh-my-pi/pi-ai/utils/retry-after";
 import { batch, isSettled, type Signal, signal } from "@oh-my-pi/pi-tui";
@@ -445,10 +446,11 @@ export class EventController {
 	// #handleMessageEnd / #handleAgentStart).
 	#pinnedErrorComponent: AssistantView | undefined = undefined;
 	/**
-	 * The pinned turn's message and the error text it ended with: giving up, the session may
-	 * rewrite the message's own errorMessage ("Retry budget exhausted after …").
+	 * The pinned turn's message, the error text it ended with and how omp showed that text: giving up, the
+	 * session may rewrite the message's own errorMessage ("Retry budget exhausted after …").
 	 */
-	#pinnedError: { readonly message: AssistantMessage; readonly text: string } | undefined = undefined;
+	#pinnedError: { readonly message: AssistantMessage; readonly text: string; readonly shown: string } | undefined =
+		undefined;
 	#restorePinnedErrorInline = true;
 	#retrySupersededAssistantComponents = new Map<string, AssistantView>();
 	#retrySupersededAssistantQueue: AssistantView[] = [];
@@ -2960,7 +2962,11 @@ export class EventController {
 					AIError.is(AIError.classifyMessage(event.message), AIError.Flag.EmptyResponse);
 				lastAssistant.errorPinned.set(true);
 				this.#pinnedErrorComponent = lastAssistant;
-				this.#pinnedError = { message: event.message, text: event.message.errorMessage };
+				this.#pinnedError = {
+					message: event.message,
+					text: event.message.errorMessage,
+					shown: event.message.errorDisplayMessage ?? event.message.errorMessage,
+				};
 				this.#restorePinnedErrorInline = !recoverableEmptyOutput;
 				if (!recoverableEmptyOutput) {
 					const usageLimit = AIError.is(AIError.classifyMessage(event.message), AIError.Flag.UsageLimit);
@@ -2972,7 +2978,7 @@ export class EventController {
 									event.message.provider,
 									model?.provider === event.message.provider ? model.baseUrl : undefined,
 								)
-							: event.message.errorMessage,
+							: (event.message.errorDisplayMessage ?? event.message.errorMessage),
 						event.message,
 					);
 				}
@@ -3502,7 +3508,7 @@ export class EventController {
 	#settledRunStatus(event: Extract<AgentSessionEvent, { type: "agent_end" }>, retryPending: boolean): RunFlowStatus {
 		if (retryPending) return { state: "idle" };
 		const last = event.messages.findLast((message): message is AssistantMessage => message.role === "assistant");
-		if (last?.stopReason === "error") return { state: "error", msg: last.errorMessage };
+		if (last?.stopReason === "error") return { state: "error", msg: errorDisplayText(last) };
 		if (!last || last.stopReason === "aborted" || this.ctx.session.activeVoiceCall) return { state: "idle" };
 		return { state: "done" };
 	}
@@ -3838,9 +3844,17 @@ export class EventController {
 		this.#clearRetrySupersededAssistantComponents();
 		if (!event.success) {
 			if (terminalFailurePinned) {
+				const quoted = this.#restorePinnedErrorInline
+					? event.finalError || pinnedError || "Unknown error"
+					: (pinnedError ?? event.finalError ?? "");
+				// The final error quotes the turn's own text; show it as the turn showed it.
+				const shownError =
+					pinned && pinned.shown !== pinned.text && quoted.includes(pinned.text)
+						? quoted.replace(pinned.text, () => pinned.shown)
+						: quoted;
 				const terminalError = this.#restorePinnedErrorInline
-					? `Retry failed after ${event.attempt} attempts: ${event.finalError || pinnedError || "Unknown error"}`
-					: (pinnedError ?? event.finalError);
+					? `Retry failed after ${event.attempt} attempts: ${shownError}`
+					: shownError;
 				if (terminalError && pinned) this.#pinError(terminalError, pinned.message);
 				this.#restorePinnedErrorInline = true;
 			} else {

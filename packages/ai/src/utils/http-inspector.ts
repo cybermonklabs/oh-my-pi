@@ -200,17 +200,37 @@ export async function pruneHttpRequestDumps(dir: string, retention: HttpRequestD
 	}
 }
 
+/**
+ * The provider's error text: the thrown message with a captured response body
+ * folded in, then the retry hint the response's headers gave. It names no local
+ * request dump, so decisions about the error may read it.
+ */
+export function formatErrorTextWithRetryHint(
+	error: unknown,
+	capturedErrorResponse?: CapturedHttpErrorResponse,
+): string {
+	const captured = formatCapturedHttpErrorParts(capturedErrorResponse);
+	const body = captured
+		? mergeCapturedBody(errorMessageText(error), captured, capturedErrorResponse?.status)
+		: errorMessageText(error);
+	return appendRetryAfterHint(body, capturedErrorResponse?.headers ?? getHeadersFromError(error));
+}
+
+/**
+ * {@link formatErrorTextWithRetryHint} as omp shows it: for a 400-class
+ * rejection with a `rawRequestDump`, the path of the dumped request follows.
+ * Display only: the path is local text.
+ */
 export async function finalizeErrorMessage(
 	error: unknown,
 	rawRequestDump: RawHttpRequestDump | undefined,
 	capturedErrorResponse?: CapturedHttpErrorResponse,
 ): Promise<string> {
-	const captured = formatCapturedHttpErrorParts(capturedErrorResponse);
-	const body = captured
-		? mergeCapturedBody(errorMessageText(error), captured, capturedErrorResponse?.status)
-		: errorMessageText(error);
-	const message = appendRetryAfterHint(body, capturedErrorResponse?.headers ?? getHeadersFromError(error));
-	return appendRawHttpRequestDumpFor400(message, error, rawRequestDump);
+	return appendRawHttpRequestDumpFor400(
+		formatErrorTextWithRetryHint(error, capturedErrorResponse),
+		error,
+		rawRequestDump,
+	);
 }
 
 const STATUS_PREFIX_PATTERN = /^\s*\d{3}\s+/;
