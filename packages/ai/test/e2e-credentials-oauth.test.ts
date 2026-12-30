@@ -4,15 +4,20 @@
  * file gets the credentials the endpoint sent, never the mask a test reads. One kernel lock covers the read, the
  * refresh and the save, so a second writer, in this process or another, waits and uses what the first saved: the
  * endpoint is asked once. The system frees the lock of a writer that was killed, and a lock file's text (an old
- * helper's process id) holds nothing. A lock another process holds is never taken: the login is not read, refreshed or
- * saved, and the loss names the lock. A login a writer that takes no lock saved during the exchange is kept and used;
- * one it saved after the last read is kept beside the file and the loss is told, by the one-call swap and by the
- * link-then-rename where a filesystem cannot swap; a writer killed right after its swap leaves that login on disk, and
- * the next save keeps it. A loss reaches a run's summary as a failing test of the file that asked for the login; a
- * newer login used is a stderr note. A refresh the endpoint refuses is reported without the refresh token. A reader
- * never sees part of the file, and the new file of a writer that was killed is removed.
+ * helper's process id) holds nothing. A lock another process holds is never taken: the login is not refreshed or saved,
+ * and the loss names the lock. A login a writer that takes no lock saved during the exchange is kept and used; one it
+ * saved after the last read is kept beside the file and the loss is told, by the one-call swap and by the
+ * link-then-rename where a filesystem cannot swap; a writer killed right after its swap leaves that login on disk, the
+ * next save keeps it, and the next process tells it with what to do. A save killed in the Windows swap's recovery from
+ * error 1177 (stood in for) leaves no auth file: the next process puts back the file it replaced, keeps the login it
+ * got, and tells both; with no new file of that save beside it nothing is put back, and an auth file that is there is
+ * never replaced. A file a live save has not yet removed is not told. A loss reaches a run's summary as a failing test
+ * of the file that asked for the login; a newer login used is a stderr note. A refresh the endpoint refuses is reported
+ * without the refresh token. A reader never sees part of the file, and the new file of a writer that was killed is
+ * removed.
  */
 import { expect, it, spyOn } from "bun:test";
+import type { PathLike } from "node:fs";
 import * as fs from "node:fs/promises";
 import { join } from "node:path";
 import { isFileLockHeld, TempDir } from "@oh-my-pi/pi-utils";
@@ -771,7 +776,7 @@ it("takes a lock file that names a process which runs but holds no lock (a reuse
 	}
 }, 60_000);
 
-it("never takes the lock another process holds: after the wait the login is not read, refreshed or saved, and the loss names the lock", async () => {
+it("never takes the lock another process holds: after the wait the login is not refreshed or saved, and the loss names the lock", async () => {
 	using scratch = TempDir.createSync("e2e-credentials-oauth-");
 	const file = join(scratch.path(), "auth.json");
 	const other = join(scratch.path(), "other.json");
@@ -813,7 +818,7 @@ it("never takes the lock another process holds: after the wait the login is not 
 				waited: refused.seconds >= 25 && refused.seconds < 45,
 				losses: losses.length,
 				namesLock: losses[0]?.includes(`${file}.lock`) ?? false,
-				notSaved: losses[0]?.includes("the openai-codex login is not read, refreshed or saved") ?? false,
+				notSaved: losses[0]?.includes("the openai-codex login is not refreshed or saved") ?? false,
 				sentTokens,
 				refresh: (await savedLogins(file))["openai-codex"].refresh,
 			}).toEqual({
@@ -951,8 +956,8 @@ async function holding(directory: string, refresh: string): Promise<string[]> {
 for (const killed of [false, true]) {
 	it(
 		killed
-			? "keeps on disk, through the next save, a login a writer that takes no lock saved after the last read, when the refresh that replaced it is killed right after its swap"
-			: "keeps on disk, through the next save, a login a writer that takes no lock saved after the last read, and tells the loss (control: the refresh that replaced it is not killed)",
+			? "keeps on disk, through the next save, a login a writer that takes no lock saved after the last read, when the refresh that replaced it is killed right after its swap, and the next process tells it with what to do"
+			: "keeps on disk, through the next save, a login a writer that takes no lock saved after the last read, and tells the loss, and the next process tells it again (control: the refresh that replaced it is not killed)",
 		async () => {
 			using scratch = TempDir.createSync("e2e-credentials-oauth-");
 			const directory = scratch.path();
@@ -976,12 +981,18 @@ for (const killed of [false, true]) {
 				await fs.rename(`${file}.expire`, file);
 				next = resolveInAnotherProcess(file, server.url.origin);
 				const nextResult = await next.result();
+				const nextSaid = await next.said();
 				const kept = await holding(directory, "lockless-refresh");
 				expect({
 					stopped,
 					firstResult,
 					firstTold: keptByFirst.some(name => firstSaid.includes(`which is kept at ${join(directory, name)}`)),
 					nextResult,
+					nextTold:
+						kept.length === 1 &&
+						nextSaid.includes(
+							`${join(directory, kept[0])} holds a login a save of ${file} left beside it: compare it with ${file}, copy any login you want to keep into ${file}, then delete ${join(directory, kept[0])}`,
+						),
 					saved: (await savedLogins(file))["openai-codex"].refresh,
 					sentTokens,
 					kept: kept.length,
@@ -991,6 +1002,7 @@ for (const killed of [false, true]) {
 					firstResult: killed ? "killed" : { access: "fixture-access-1" },
 					firstTold: !killed,
 					nextResult: { access: "fixture-access-2" },
+					nextTold: true,
 					saved: "fixture-refresh-2",
 					sentTokens: [initialRefresh, "fixture-refresh-1"],
 					kept: 1,
@@ -1005,6 +1017,234 @@ for (const killed of [false, true]) {
 		30_000,
 	);
 }
+
+it("puts back the auth file a save killed in the Windows swap's recovery from ReplaceFileW error 1177 took away (stood in for), keeps the login that save got, and tells both", async () => {
+	using scratch = TempDir.createSync("e2e-credentials-oauth-");
+	const directory = scratch.path();
+	const file = join(directory, "auth.json");
+	await seedExpiredLogin(file);
+	const { server, sentTokens } = tokenEndpoint(false);
+	const killed = resolveInAnotherProcess(file, server.url.origin, "save-at-1177-stop");
+	let next: OAuthWorker | undefined;
+	try {
+		expect(await killed.stoppedInWrite()).toBe("ready for kill");
+		await killed.kill();
+		// The instrument: the killed save left no auth file, the login it replaced at its kept name, and the login it got
+		// at its new file.
+		const left = {
+			authFile: await Bun.file(file).exists(),
+			replaced: await holding(directory, initialRefresh),
+			got: await holding(directory, "fixture-refresh-1"),
+		};
+		expect({
+			authFile: left.authFile,
+			replaced: left.replaced.map(name => /^auth\.json\.replaced-[0-9a-f-]{36}$/.test(name)),
+			got: left.got.map(name => /^auth\.json\.\d+\.[0-9a-f-]{36}\.tmp$/.test(name)),
+		}).toEqual({ authFile: false, replaced: [true], got: [true] });
+		next = resolveInAnotherProcess(file, server.url.origin);
+		const nextResult = await next.result();
+		const nextSaid = await next.said();
+		const saved = await savedLogins(file);
+		const keptGot = await holding(directory, "fixture-refresh-1");
+		expect({
+			nextResult,
+			// The login put back was the expired one the killed save replaced: the next process refreshed it again.
+			sentTokens,
+			saved: { refresh: saved["openai-codex"].refresh, unrelated: saved.anthropic.key },
+			beside: await besideAuthFile(directory),
+			keptGot: keptGot.length,
+			toldPutBack: nextSaid.includes(
+				`left no ${file}: the login it replaced is put back there from ${join(directory, left.replaced[0])}`,
+			),
+			toldGot:
+				keptGot.length === 1 &&
+				nextSaid.includes(
+					`the login that save got is kept at ${join(directory, keptGot[0])}: compare it with ${file}, copy any login you want to keep into ${file}, then delete ${join(directory, keptGot[0])}`,
+				),
+		}).toEqual({
+			nextResult: { access: "fixture-access-2" },
+			sentTokens: [initialRefresh, initialRefresh],
+			saved: { refresh: "fixture-refresh-2", unrelated: "fixture-unrelated" },
+			beside: { leftovers: [], kept: [expect.stringMatching(/^auth\.json\.replaced-/)] },
+			keptGot: 1,
+			toldPutBack: true,
+			toldGot: true,
+		});
+	} finally {
+		await killed.kill();
+		await next?.kill();
+		await server.stop(true);
+	}
+}, 30_000);
+
+for (const shape of ["no auth file", "auth file there"] as const) {
+	it(
+		shape === "no auth file"
+			? "tells a login a save left beside an auth file that is gone, with no new file of that save beside it, and puts nothing back (control: a person may have removed the auth file)"
+			: "keeps the new file a killed save left beside its kept file, never replaces an auth file that is there, and tells both (control)",
+		async () => {
+			using scratch = TempDir.createSync("e2e-credentials-oauth-");
+			const directory = scratch.path();
+			const file = join(directory, "auth.json");
+			const id = crypto.randomUUID();
+			const kept = `${file}.replaced-${id}`;
+			const unsaved = `${file}.4242.${id}.tmp`;
+			await seedExpiredLogin(file);
+			if (shape === "no auth file") {
+				await fs.rename(file, kept);
+			} else {
+				await fs.copyFile(file, kept);
+				const got = await savedLogins(file);
+				await Bun.write(
+					unsaved,
+					JSON.stringify({
+						...got,
+						"openai-codex": { type: "oauth", access: "unsaved-access", refresh: "unsaved-refresh", expires: 0 },
+					}),
+				);
+			}
+			const { server, sentTokens } = tokenEndpoint(false);
+			try {
+				await inThisProcess(file, server.url.origin, async ({ resolveApiKey, told }) => {
+					const key = await resolveApiKey("openai-codex");
+					const losses = told();
+					const keptUnsaved = await holding(directory, "unsaved-refresh");
+					expect({
+						key,
+						authFile: await Bun.file(file).exists(),
+						keptThere: await Bun.file(kept).exists(),
+						unsavedThere: await Bun.file(unsaved).exists(),
+						keptUnsaved: keptUnsaved.map(name => /^auth\.json\.replaced-[0-9a-f-]{36}$/.test(name)),
+						losses: losses.length,
+						namesKept: losses[0]?.includes(kept) ?? false,
+						namesUnsaved:
+							keptUnsaved.length === 1 && (losses[0]?.includes(join(directory, keptUnsaved[0])) ?? false),
+						saysWhatToDo:
+							losses[0]?.includes(
+								shape === "no auth file"
+									? `there is no ${file}: copy ${kept} to ${file} if you want that login back, else delete it`
+									: `copy any login you want to keep into ${file}, then delete both`,
+							) ?? false,
+						sentTokens,
+					}).toEqual(
+						shape === "no auth file"
+							? {
+									key: undefined,
+									authFile: false,
+									keptThere: true,
+									unsavedThere: false,
+									keptUnsaved: [],
+									losses: 1,
+									namesKept: true,
+									namesUnsaved: false,
+									saysWhatToDo: true,
+									sentTokens: [],
+								}
+							: {
+									key: "fixture-access-1",
+									authFile: true,
+									keptThere: true,
+									unsavedThere: false,
+									keptUnsaved: [true],
+									losses: 1,
+									namesKept: true,
+									namesUnsaved: true,
+									saysWhatToDo: true,
+									sentTokens: [initialRefresh],
+								},
+					);
+				});
+			} finally {
+				await server.stop(true);
+			}
+		},
+		30_000,
+	);
+}
+
+it("tells no file a live save has not yet removed: the check waits for the auth file's lock, and the save then removes it (control)", async () => {
+	using scratch = TempDir.createSync("e2e-credentials-oauth-");
+	const directory = scratch.path();
+	const file = join(directory, "auth.json");
+	await seedExpiredLogin(file);
+	const { server, sentTokens } = tokenEndpoint(false);
+	// Stop the first save right after its swap, as it removes the replaced file that holds what it read.
+	const arrived = Promise.withResolvers<void>();
+	const resume = Promise.withResolvers<void>();
+	const rm = fs.rm.bind(fs);
+	const rmSpy = spyOn(fs, "rm").mockImplementation(async (target, options) => {
+		if (String(target).startsWith(`${file}.replaced-`)) {
+			arrived.resolve();
+			await resume.promise;
+		}
+		return rm(target, options);
+	});
+	// Settles when the second refresh lists the directory and finds the replaced file there.
+	const listed = Promise.withResolvers<void>();
+	let watching = false;
+	const readdir = fs.readdir.bind(fs);
+	const listing = async (target: PathLike): Promise<string[]> => {
+		const names = await readdir(target);
+		if (watching && names.some(name => name.startsWith("auth.json.replaced-"))) listed.resolve();
+		return names;
+	};
+	// The helper lists a directory by its path alone: the stand-in takes that form of readdir.
+	const readdirSpy = spyOn(fs, "readdir").mockImplementation(listing as typeof fs.readdir);
+	try {
+		await inThisProcess(file, server.url.origin, async ({ resolveApiKey, told }) => {
+			const first = resolveApiKey("openai-codex");
+			let second: Promise<string | undefined> | undefined;
+			try {
+				await Promise.race([
+					arrived.promise,
+					first.then(() => {
+						throw new Error("the first save never removed its replaced file");
+					}),
+				]);
+				// The instrument: the replaced file is there while the first save is stopped.
+				const during = (await besideAuthFile(directory)).kept.length;
+				watching = true;
+				second = resolveApiKey("openai-codex");
+				// A bound on the failing path only: a helper with no check never lists the directory before the lock.
+				await Promise.race([
+					listed.promise,
+					Bun.sleep(10_000).then(() => {
+						throw new Error("the second refresh never listed the files beside the auth file");
+					}),
+				]);
+				// Control: a check that lists the files again without the lock tells the replaced file within this time,
+				// while the first save is still stopped.
+				const until = performance.now() + 1000;
+				while (told().length === 0 && performance.now() < until) await Bun.sleep(10);
+				const toldWhileStopped = told().length;
+				resume.resolve();
+				const results = { first: await first, second: await second };
+				expect({
+					during,
+					toldWhileStopped,
+					results,
+					told: told(),
+					beside: await besideAuthFile(directory),
+					sentTokens,
+				}).toEqual({
+					during: 1,
+					toldWhileStopped: 0,
+					results: { first: "fixture-access-1", second: "fixture-access-1" },
+					told: [],
+					beside: { leftovers: [], kept: [] },
+					sentTokens: [initialRefresh],
+				});
+			} finally {
+				resume.resolve();
+				await Promise.allSettled([first, second]);
+			}
+		});
+	} finally {
+		readdirSpy.mockRestore();
+		rmSpy.mockRestore();
+		await server.stop(true);
+	}
+}, 30_000);
 
 for (const writeBefore of [false, true]) {
 	it(`where the filesystem cannot swap, links the auth file aside before it renames the new file over it, and tells as a loss a login a writer that takes no lock saved after the last read${writeBefore ? "" : " (control: no such writer, nothing kept or told)"}`, async () => {

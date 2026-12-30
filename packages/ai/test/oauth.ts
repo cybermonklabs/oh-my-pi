@@ -25,26 +25,30 @@
  * An OAuth login is read, refreshed and saved under one kernel lock on `<file>.lock` (`tryAcquireFileLock` of
  * pi-utils: an open-file-description lock on Linux, `flock(2)` on macOS, a named kernel object on Windows), so a second
  * writer, in this process or another, waits until the first has saved and then reads what it saved. The system frees
- * the lock when its holder ends, killed or not: there is nothing to take back and no process id to trust. A writer
- * that cannot take the lock within `LOCK_WAIT_MS` reads, refreshes and saves nothing.
+ * the lock when its holder ends, killed or not: there is nothing to take back and no process id to trust. The helper
+ * reads the file once before it takes the lock, to tell a stored key from an OAuth login; a writer that cannot take the
+ * lock within `LOCK_WAIT_MS` refreshes and saves nothing, and gives back no key.
  *
  * The file is replaced whole: a new file, flushed to the disk, is swapped in by one call that puts the file it replaced
  * at a name of its own beside it, `<file>.replaced-<uuid>`, in the swap itself (./helpers/swap-file.ts). A writer
  * removes that file only when it holds what the writer read, and no writer removes one another left: a writer killed at
- * any step of its save leaves the file it replaced at one of the two names, and one killed after the swap tells no one.
- * The next writer removes the new files (`<file>.<pid>.<uuid>.tmp`) a killed writer left, a name that never holds a
- * replaced file. A writer that takes no lock (a person, another tool) can still change the file. A refresh saves its
- * login as a compare and swap: only while the file still holds the login this process read, byte for byte; a login
- * that writer saved during the exchange is kept and used, and the refresh says on stderr that its own is not saved.
- * When that writer changes the file after the last read and before the swap, the replaced file is kept beside it and
- * the loss told. Where the filesystem cannot swap, the helper hard-links the file to that name and then renames the new
- * file over it: a change that lands between the link and the rename is replaced unseen, and so is one in the same
- * window of the Windows swap's recovery from `ReplaceFileW` error 1177.
+ * any step of its save leaves the file it replaced at one of the two names. The next process that opens the auth file
+ * tells each such file it finds, under the lock, so a file a live writer has not yet removed is not told: it names the
+ * file and what to do with it. Where a writer killed in the Windows swap's recovery from `ReplaceFileW` error 1177 left
+ * no file at the auth file's name, the file it replaced is put back there, and the new file it had not yet renamed is
+ * kept at a `.replaced-` name of its own; both are told. The next writer removes the other new files a killed writer
+ * left (`<file>.<pid>.<uuid>.tmp`), a name that never holds a replaced file. A writer that takes no lock (a person,
+ * another tool) can still change the file. A refresh saves its login as a compare and swap: only while the file still
+ * holds the login this process read, byte for byte; a login that writer saved during the exchange is kept and used,
+ * and the refresh says on stderr that its own is not saved. When that writer changes the file after the last read and
+ * before the swap, the replaced file is kept beside it and the loss told. Where the filesystem cannot swap, the helper
+ * hard-links the file to that name and then renames the new file over it: a change that lands between the link and the
+ * rename is replaced unseen, and so is one in the same window of the Windows swap's recovery.
  *
  * Every loss is told on stderr and, while `bun test` still loads the file that asked for the login, as a failing test
  * of that file named for it, so a run's summary names it: a save that replaced a login another writer saved, a save
- * that failed, a login another writer removed while it refreshed, a lock not taken. A refresh that finds a newer
- * login and uses it loses nothing, and says so on stderr alone.
+ * that failed, a login another writer removed while it refreshed, a lock not taken, a login a killed save left beside
+ * the auth file. A refresh that finds a newer login and uses it loses nothing, and says so on stderr alone.
  */
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
@@ -116,10 +120,11 @@ export function authFileLosses(): readonly string[] {
 }
 
 /**
- * Tell a loss: a login another writer saved was replaced, a save failed, or the lock was not taken. It goes to stderr
- * and, while `bun test` still loads the file that asked for the login (the live legs resolve theirs as they load), it
- * becomes a failing test of that file named for it: a run's summary shows failing tests, never what a passing file
- * printed. In a plain process, or once the file's tests run, stderr and `authFileLosses` carry it.
+ * Tell a loss: a login another writer saved was replaced, a save failed, the lock was not taken, or a killed save left
+ * a login beside the auth file. It goes to stderr and, while `bun test` still loads the file that asked for the login
+ * (the live legs resolve theirs as they load), it becomes a failing test of that file named for it: a run's summary
+ * shows failing tests, never what a passing file printed. In a plain process, or once the file's tests run, stderr and
+ * `authFileLosses` carry it.
  */
 async function tellLoss(message: string): Promise<void> {
 	const line = `oauth.ts: ${message}`;
@@ -177,15 +182,20 @@ async function linkThenRename(temporary: string, file: string, kept: string): Pr
 	return "swapped";
 }
 
+/** The files beside an auth file this process told of (keptFilesBeside, saveAuthStorage): each is told once. */
+const keptFilesTold = new Set<string>();
+
 /**
  * Write `storage` to `file`, under the auth file's lock, whole or not at all, over the text `expected`: into a new file
- * beside it (mode 0600 from the start), flushed to the disk, then swapped in by one call that puts the file it replaced
- * at `<file>.replaced-<uuid>` (fileSwap; linkThenRename where the filesystem cannot swap). That file is removed when it
- * holds `expected`. Else a writer that takes no lock changed the file after it was read: the file stays, and the loss
- * is told with its name and `provider`'s. A writer killed before the swap leaves `file` as it was, and the next write
- * removes the new file it left; one killed inside the swap, between the rename and the exchange, leaves its new file at
- * the kept name; one killed after the swap leaves the replaced file there, untold. Gives back false, and changes
- * nothing, when the file is gone: the caller reads it again. A reader never sees part of a file.
+ * beside it, `<file>.<pid>.<uuid>.tmp` (mode 0600 from the start), flushed to the disk, then swapped in by one call
+ * that puts the file it replaced at `<file>.replaced-<uuid>`, the same uuid (fileSwap; linkThenRename where the
+ * filesystem cannot swap). That file is removed when it holds `expected`. Else a writer that takes no lock changed the
+ * file after it was read: the file stays, and the loss is told with its name and `provider`'s. A writer killed before
+ * the swap leaves `file` as it was, and the next write removes the new file it left; one killed inside the swap,
+ * between the rename and the exchange, leaves its new file at the kept name; one killed after the swap leaves the
+ * replaced file there; one killed in the Windows swap's recovery leaves both and no `file`. The next process tells
+ * each kept file (keptFilesBeside). Gives back false, and changes nothing, when the file is gone: the caller reads it
+ * again. A reader never sees part of a file.
  */
 async function saveAuthStorage(
 	file: string,
@@ -194,8 +204,9 @@ async function saveAuthStorage(
 	provider: string,
 ): Promise<boolean> {
 	await removeLeftoverWrites(file);
-	const temporary = `${file}.${process.pid}.${crypto.randomUUID()}.tmp`;
-	const kept = `${file}.replaced-${crypto.randomUUID()}`;
+	const id = crypto.randomUUID();
+	const temporary = `${file}.${process.pid}.${id}.tmp`;
+	const kept = `${file}.replaced-${id}`;
 	await fs.writeFile(temporary, "", { flag: "wx", mode: 0o600 });
 	try {
 		await Bun.write(temporary, JSON.stringify(storage, null, 2));
@@ -212,6 +223,7 @@ async function saveAuthStorage(
 			await fs.rm(kept, { force: true });
 			return true;
 		}
+		keptFilesTold.add(kept);
 		await tellLoss(
 			`a writer that takes no lock changed ${file} after this process read it: this save of the ${provider} login replaced what that writer saved, which is kept at ${kept}`,
 		);
@@ -246,7 +258,7 @@ async function saveLogin(
 	}
 }
 
-/** How long a writer waits for the auth file's lock before it reads, refreshes and saves nothing. */
+/** How long a writer waits for the auth file's lock before it gives up: it then refreshes and saves nothing. */
 const LOCK_WAIT_MS = 30_000;
 
 /**
@@ -266,6 +278,78 @@ async function takeAuthFileLock(file: string): Promise<FileLockHandle | string> 
 			return `${path.resolve(file)}.lock is still held by another writer after ${LOCK_WAIT_MS} ms`;
 		}
 		await Bun.sleep(10);
+	}
+}
+
+/**
+ * Tell each login a save left beside the auth file `file` and nobody removed, `<file>.replaced-<uuid>`, naming the file
+ * and what to do with it: a writer killed after its swap, or before it compared the file it replaced, leaves it there
+ * untold (saveAuthStorage). Runs under the auth file's lock, so a file a live writer has not yet removed is not told,
+ * and tells each file once in this process. A kept file with a new file of the same uuid beside it,
+ * `<file>.<pid>.<uuid>.tmp`, is a save killed before it renamed its new file in: in the Windows swap's recovery from
+ * `ReplaceFileW` error 1177, or between the link and the rename where the filesystem cannot swap. The new file, which
+ * the next save would remove, is kept at a `.replaced-` name of its own; and when no file is at `file` (the 1177
+ * recovery took it away), the file that save replaced is put back there. A file at `file` is never replaced.
+ */
+async function keptFilesBeside(file: string): Promise<void> {
+	const directory = path.dirname(file);
+	const base = path.basename(file);
+	const keptNames = async (): Promise<string[]> => {
+		let names: string[];
+		try {
+			names = await fs.readdir(directory);
+		} catch (error) {
+			if (isEnoent(error)) return [];
+			throw error;
+		}
+		return names.filter(
+			name =>
+				/^replaced-[0-9a-f-]{36}$/.test(name.slice(base.length + 1)) &&
+				name.startsWith(`${base}.`) &&
+				!keptFilesTold.has(path.join(directory, name)),
+		);
+	};
+	if ((await keptNames()).length === 0) return;
+	const lock = await takeAuthFileLock(file);
+	if (typeof lock === "string") {
+		await tellLoss(
+			`${lock}: the files a save left beside ${file} (${(await keptNames()).join(", ")}) are not checked; each may hold a login: compare it with ${file}, copy any login you want to keep into it, then delete the file`,
+		);
+		return;
+	}
+	try {
+		const entries = await fs.readdir(directory);
+		let authFileThere = (await readAuthText(file)) !== undefined;
+		for (const name of await keptNames()) {
+			const kept = path.join(directory, name);
+			const id = name.slice(`${base}.replaced-`.length);
+			const unsaved = entries.find(entry => entry.startsWith(`${base}.`) && entry.endsWith(`.${id}.tmp`));
+			keptFilesTold.add(kept);
+			if (unsaved === undefined) {
+				await tellLoss(
+					authFileThere
+						? `${kept} holds a login a save of ${file} left beside it: compare it with ${file}, copy any login you want to keep into ${file}, then delete ${kept}`
+						: `${kept} holds a login a save of ${file} left beside it, and there is no ${file}: copy ${kept} to ${file} if you want that login back, else delete it`,
+				);
+				continue;
+			}
+			const got = `${file}.replaced-${crypto.randomUUID()}`;
+			await fs.rename(path.join(directory, unsaved), got);
+			keptFilesTold.add(got);
+			if (authFileThere) {
+				await tellLoss(
+					`a save of ${file} was killed before it put its new file in: the login it replaced is kept at ${kept} and the login it got at ${got}: compare each with ${file}, copy any login you want to keep into ${file}, then delete both`,
+				);
+				continue;
+			}
+			await fs.rename(kept, file);
+			authFileThere = true;
+			await tellLoss(
+				`a save of ${file} was killed before it put its new file in, and left no ${file}: the login it replaced is put back there from ${kept}, and the login that save got is kept at ${got}: compare it with ${file}, copy any login you want to keep into ${file}, then delete ${got}`,
+			);
+		}
+	} finally {
+		lock.release();
 	}
 }
 
@@ -372,9 +456,10 @@ async function resolveLockedLogin(file: string, provider: string): Promise<strin
 /**
  * Resolve API key for a provider from the auth file `OMP_TEST_AUTH_DB` names
  *
- * For API key credentials, returns the key directly.
- * For OAuth credentials, returns the access token: an expired login is refreshed first and saved back, all under the
- * auth file's lock. Undefined when the lock is not taken within `LOCK_WAIT_MS` (a loss, told).
+ * First tells each login a killed save left beside the auth file (keptFilesBeside), and puts back the auth file such a
+ * save took away. For API key credentials, returns the key directly. For OAuth credentials, returns the access token:
+ * an expired login is refreshed first and saved back, under the auth file's lock. The file is read once before the
+ * lock, to tell the two apart; undefined when the lock is not taken within `LOCK_WAIT_MS` (a loss, told).
  *
  * For google-gemini-cli and google-antigravity, returns JSON-encoded { token, projectId }
  */
@@ -384,6 +469,7 @@ export async function resolveApiKey(provider: string): Promise<string | undefine
 	// The auth file of the OAuth logins and stored keys, from `OMP_TEST_AUTH_DB`; none when unset.
 	const authPath = Bun.env.OMP_TEST_AUTH_DB || undefined;
 	if (!authPath) return undefined;
+	await keptFilesBeside(authPath);
 	const entry = parseAuthStorage(await readAuthText(authPath))[provider];
 	if (!entry) return undefined;
 	if (entry.type === "api_key") {
@@ -394,7 +480,7 @@ export async function resolveApiKey(provider: string): Promise<string | undefine
 
 	const lock = await takeAuthFileLock(authPath);
 	if (typeof lock === "string") {
-		await tellLoss(`${lock}: the ${provider} login is not read, refreshed or saved`);
+		await tellLoss(`${lock}: the ${provider} login is not refreshed or saved`);
 		return undefined;
 	}
 	try {

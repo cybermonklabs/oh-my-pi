@@ -17,6 +17,11 @@
  * helper takes once the auth file holds the helper's own login: a file rename, or the swap giving back its answer,
  * whichever comes first, so right after the swap whatever the helper does next. It tells the parent the refresh token
  * the auth file then holds and the names of the files beside it that hold the lockless login, and waits to be killed.
+ *
+ * `save-at-1177-stop` stands in for the Windows swap's recovery from `ReplaceFileW` error 1177 on any platform: when
+ * the helper swaps its new file in over the auth file, the auth file is moved to the kept name the helper gave, as
+ * `ReplaceFileW` moves it to its backup name before it fails, and the new file keeps its own name. It then tells the
+ * parent `ready for kill` and waits to be killed, before the rename that would put the new file in.
  */
 import { spyOn } from "bun:test";
 import { readdirSync, readFileSync } from "node:fs";
@@ -90,6 +95,17 @@ if (mode === "save-at-swap" || mode === "save-at-swap-stop") {
 		await stopIfSwapped();
 		swapping = false;
 		return outcome;
+	});
+}
+if (mode === "save-at-1177-stop") {
+	const realSwap = fileSwap.swapInto.bind(fileSwap);
+	spyOn(fileSwap, "swapInto").mockImplementation(async (replacement, target, old) => {
+		if (target !== authFile) return realSwap(replacement, target, old);
+		await fs.rename(target, old);
+		process.send?.("ready for kill");
+		// The IPC listener keeps the process alive until the test kills it.
+		process.on("message", () => {});
+		return await Promise.withResolvers<never>().promise;
 	});
 }
 if (mode === "before-write" || mode === "after-truncate" || mode === "pause-in-write") {

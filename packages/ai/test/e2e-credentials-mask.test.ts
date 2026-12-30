@@ -1,9 +1,16 @@
 /**
- * A secret the live-provider legs give out (oauth.ts) reaches no byte a provider reads back, by any field: the body
- * whatever its content-encoding, the reason phrase, a header's value or name, an error event inside a successful
- * stream, the text a client assembles from a stream's deltas and the partial message of each event, the Cowork
- * rejection log. Settings that are not secrets reach the test as they came. Each row holds its control: the same
- * upstream without the echo.
+ * A secret the live-provider legs give out (oauth.ts) reaches no byte a provider reads back as it came, by any field:
+ * the body whatever its content-encoding, the reason phrase, a header's value or name, an error event inside a
+ * successful stream, the text a client assembles from a stream's deltas and the partial message of each event, the
+ * Cowork rejection log. Settings that are not secrets reach the test as they came. Each row holds its control: the
+ * same upstream without the echo.
+ *
+ * A secret repeated encoded (percent-encoded or form-encoded, in any mix, any number of times over, a `%` escape of its
+ * own kept as it came) is masked in each text the mask reads whole: a header's value, a reason phrase, a response's
+ * URL, a WebSocket text frame or close reason, an error and the final message of a stream, and the Cowork log. The
+ * limit: a body, a binary frame, a header's name and a stream's deltas, with the text each partial message shows from
+ * them, are matched only as they came, so a secret percent-encoded there reaches the reader encoded
+ * (./helpers/key-mask.ts).
  */
 import { describe, expect, it, spyOn } from "bun:test";
 import * as http from "node:http";
@@ -1211,6 +1218,49 @@ describe("cowork-fetch's rejection log", () => {
 			received: [sent, sent, sent],
 		});
 	});
+
+	it("redacts a sent credential that holds a percent escape of its own, repeated as a URL parser writes it or with one character encoded twice (control: the same without its own escape, and an ordinary request-id)", async () => {
+		const own = `hy%2Fown{${opaqueValue()}}`;
+		const uneven = `hy-tag%2F-tail/${opaqueValue()}`;
+		const plain = `hy/plain{${opaqueValue()}}`;
+		/** `value` as the URL parser writes it in a path: its own escape kept, each brace escaped. */
+		const inPath = (value: string) => new URL(`https://h.example/${value}`).pathname.slice(1);
+		/** What the server echoes in its request-id, for the value each arm's header sent. */
+		const echoes: Record<string, [sent: string, echoed: string]> = {
+			ownPath: [own, inPath(own)],
+			// Its own escape as it came, and the slash encoded twice.
+			uneven: [uneven, uneven.replace("/", encodedTimes("/", 2))],
+			// Control: the same without an escape of its own.
+			plainPath: [plain, inPath(plain)],
+			// Control: an ordinary request-id with escapes, while the credential with its own escape is sent.
+			ordinary: [own, "ordinary%2Fid%257B"],
+		};
+		const ids: Record<string, unknown> = {};
+		const received: unknown[] = [];
+		for (const [arm, [sent, echoed]] of Object.entries(echoes)) {
+			// Outside the key mask: the row reads what cowork-fetch logs of the header the server sent.
+			const seen = await withoutMasking(() =>
+				rejectedAt({ "x-api-key": sent }, "x-api-key", "/v1/messages", () => `req ${echoed} end`),
+			);
+			ids[arm] = seen.id;
+			received.push(seen.received);
+		}
+		expect({
+			// The instrument: no echo is the value as it was sent.
+			changed: [echoes.ownPath, echoes.uneven, echoes.plainPath].map(([sent, echoed]) => sent !== echoed),
+			ids,
+			received,
+		}).toEqual({
+			changed: [true, true, true],
+			ids: {
+				ownPath: "req [redacted] end",
+				uneven: "req [redacted] end",
+				plainPath: "req [redacted] end",
+				ordinary: "req ordinary%2Fid%257B end",
+			},
+			received: [own, uneven, plain, own],
+		});
+	});
 });
 
 describe("e2eSetting", () => {
@@ -1971,6 +2021,59 @@ describe("the events of a provider stream", () => {
 		});
 	});
 
+	it("masks a secret that holds a percent escape of its own, repeated as a URL parser writes it or with one character encoded twice, for result() and a waiting reader and in a response's URL (control: the same without its own escape, and ordinary text with escapes)", async () => {
+		const own = `own%2Fkey ${crypto.randomUUID()}`;
+		const ownPath = `own%2Fpath{${crypto.randomUUID()}}`;
+		const uneven = `own-tag%2F-tail/${crypto.randomUUID()}`;
+		const plain = `plain/key ${crypto.randomUUID()}`;
+		maskKey(own, "STREAM_OWN");
+		maskKey(ownPath, "STREAM_OWN_PATH");
+		maskKey(uneven, "STREAM_UNEVEN");
+		maskKey(plain, "STREAM_PLAIN");
+		/** `value` as the URL parser writes it in a query (its space as %20) or a path (each brace escaped). */
+		const inQuery = (value: string) => new URL(`https://h.example/?t=${value}`).search.slice(3);
+		const inPath = (value: string) => new URL(`https://h.example/${value}`).pathname.slice(1);
+		const echoes = {
+			ownQuery: inQuery(own),
+			ownPath: inPath(ownPath),
+			// Its own escape as it came, and the slash encoded twice.
+			uneven: uneven.replace("/", encodedTimes("/", 2)),
+			// Control: the same without an escape of its own.
+			plainQuery: inQuery(plain),
+		};
+		const seen: Record<string, unknown[]> = {};
+		for (const [arm, echo] of Object.entries({ ...echoes, ordinary: "ordinary%2Fid%20text%252F" })) {
+			seen[arm] = (await failureCopies(new Error(`refused ${echo}`))).map(copy => (copy as Error).message);
+		}
+		const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response("ok") });
+		const urls: Record<string, string> = {};
+		try {
+			for (const [arm, value] of Object.entries({ own, plain })) {
+				const response = await fetch(`${server.url.origin}/?t=${value}`);
+				await response.text();
+				urls[arm] = response.url.slice(server.url.origin.length);
+			}
+		} finally {
+			await server.stop(true);
+		}
+		expect({
+			// The instrument: no echo is the secret as it was given out.
+			changed: [echoes.ownQuery !== own, echoes.ownPath !== ownPath, echoes.uneven !== uneven],
+			seen,
+			urls,
+		}).toEqual({
+			changed: [true, true, true],
+			seen: {
+				ownQuery: Array(2).fill("refused [STREAM_OWN]"),
+				ownPath: Array(2).fill("refused [STREAM_OWN_PATH]"),
+				uneven: Array(2).fill("refused [STREAM_UNEVEN]"),
+				plainQuery: Array(2).fill("refused [STREAM_PLAIN]"),
+				ordinary: Array(2).fill("refused ordinary%2Fid%20text%252F"),
+			},
+			urls: { own: "/?t=[STREAM_OWN]", plain: "/?t=[STREAM_PLAIN]" },
+		});
+	});
+
 	it("masks a secret in the description of an Error's symbol property name and of a symbol it holds, and keeps an ordinary symbol and its value", async () => {
 		const named = Symbol(`echo ${secret}`);
 		const ordinary = Symbol("ordinary");
@@ -2061,6 +2164,101 @@ describe("the events of a provider stream", () => {
 				leaks: false,
 			}),
 			untouched: true,
+		});
+	});
+
+	it("masks a secret in the description of a symbol an array in an Error uses as a property name, and keeps the array's elements and its ordinary names", async () => {
+		const named = Symbol(`array ${secret}`);
+		const ordinary = Symbol("ordinary");
+		const list = Object.assign(["first", "second"], { [named]: "value kept", [ordinary]: "control", label: "kept" });
+		const shown = (copy: unknown) => {
+			if (!(copy instanceof Error)) return "not an Error";
+			const held: unknown = Reflect.get(copy, "list");
+			if (!Array.isArray(held)) return "no array";
+			return {
+				elements: [...held],
+				names: Object.getOwnPropertySymbols(held).map(symbol => [symbol.description, Reflect.get(held, symbol)]),
+				label: Reflect.get(held, "label"),
+				ordinaryKept: Reflect.get(held, ordinary) === "control",
+				leaks: Bun.inspect(copy).includes(secret),
+			};
+		};
+		const copies = await failureCopies(Object.assign(new Error("fixture failure"), { list }));
+		expect({
+			copies: copies.map(shown),
+			// The instrument: the provider's error shows the secret, and the copy changed nothing in it.
+			instrument: Bun.inspect(list).includes(secret) && Reflect.get(list, named) === "value kept",
+		}).toEqual({
+			copies: Array(2).fill({
+				elements: ["first", "second"],
+				names: [
+					["array [STREAM_KEY]", "value kept"],
+					["ordinary", "control"],
+				],
+				label: "kept",
+				ordinaryKept: true,
+				leaks: false,
+			}),
+			instrument: true,
+		});
+	});
+
+	it("masks the source of a function an Error holds when the function's own toString hides it, and keeps a callback whose source holds no secret behind its own toString", async () => {
+		const pin = "60381927465512";
+		maskKey(pin, "STREAM_PIN_SOURCE");
+		function hidden() {
+			return "60381927465512";
+		}
+		hidden.toString = () => "function hidden() { [ordinary] }";
+		// Control: an ordinary callback behind a toString of its own.
+		const callback = () => "ordinary body";
+		callback.toString = () => "ordinary text";
+		const original = Object.assign(new Error("fixture failure"), { hidden, callback });
+		const shown = (copy: unknown) => {
+			if (!(copy instanceof Error)) return "not an Error";
+			const source: unknown = Reflect.get(copy, "hidden");
+			const text = typeof source === "function" ? Function.prototype.toString.call(source) : String(source);
+			return {
+				sourceMasked: typeof source === "string" && source.includes("[STREAM_PIN_SOURCE]"),
+				leaks: text.includes(pin),
+				callbackKept: Reflect.get(copy, "callback") === callback,
+			};
+		};
+		const copies = await failureCopies(original);
+		expect({
+			copies: copies.map(shown),
+			// The instrument: the function's own toString hides the secret its source holds.
+			instrument: !String(hidden).includes(pin) && Function.prototype.toString.call(hidden).includes(pin),
+		}).toEqual({
+			copies: Array(2).fill({ sourceMasked: true, leaks: false, callbackKept: true }),
+			instrument: true,
+		});
+	});
+
+	it("gives a reader the masked rendering in place of the copy when a custom inspect function puts a secret together from parts, and keeps the copy of an error whose custom inspect shows none", async () => {
+		const parts = [secret.slice(0, 10), secret.slice(10)];
+		const custom = Symbol.for("nodejs.util.inspect.custom");
+		const joined = Object.assign(new Error("fixture failure"), { [custom]: () => parts.join("") });
+		// Control: a class whose custom inspect function shows no secret.
+		class Quiet extends Error {
+			[custom]() {
+				return "quiet error";
+			}
+		}
+		const joinedCopies = await failureCopies(joined);
+		const quietCopies = await failureCopies(new Quiet("fixture failure"));
+		expect({
+			joined: joinedCopies.map(copy => ({
+				leaks: Bun.inspect(copy).includes(secret),
+				masked: copy instanceof Error && copy.message.includes("[STREAM_KEY]"),
+			})),
+			quiet: quietCopies.map(copy => ({ classKept: copy instanceof Quiet, rendered: Bun.inspect(copy) })),
+			// The instrument: the provider's error renders the secret, and each part of it holds none.
+			instrument: Bun.inspect(joined).includes(secret) && !parts.includes(secret),
+		}).toEqual({
+			joined: Array(2).fill({ leaks: false, masked: true }),
+			quiet: Array(2).fill({ classKept: true, rendered: "quiet error" }),
+			instrument: true,
 		});
 	});
 });
