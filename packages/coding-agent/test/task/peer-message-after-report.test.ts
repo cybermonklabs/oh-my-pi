@@ -128,15 +128,11 @@ async function startRun(options: {
 	idleTtlMs?: number;
 	deferIrcWakeRelease?: (release: () => void) => void;
 	structured?: boolean;
-<<<<<<< HEAD
 	skills?: Skill[];
 	extension?: ExtensionFactory;
-||||||| 571236a1085b
-=======
 	signal?: AbortSignal;
 	keepAlive?: boolean;
 	cleanupGraceMs?: number;
->>>>>>> 899836acd5f0
 }) {
 	const cwd = path.join(root, "home", "work");
 	const artifactsDir = path.join(root, "artifacts");
@@ -192,17 +188,13 @@ async function startRun(options: {
 		enableMCP: false,
 		enableIrc: true,
 		deferIrcWakeRelease: options.deferIrcWakeRelease,
-<<<<<<< HEAD
 		skills: options.skills,
 		preloadedPreparedExtensions: options.extension
 			? [{ path: "<inline-0>", resolvedPath: "<inline-0>", factory: options.extension, error: null }]
 			: undefined,
-||||||| 571236a1085b
-=======
 		signal: options.signal,
 		keepAlive: options.keepAlive,
 		cleanupGraceMs: options.cleanupGraceMs,
->>>>>>> 899836acd5f0
 	});
 	return {
 		run,

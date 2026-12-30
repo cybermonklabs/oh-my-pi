@@ -106,9 +106,13 @@ export class RuntimeWorkers {
 
 	/**
 	 * A worker of the fixture, ready within `startMs` of its spawn; returns its probe once it booted. `frames`, when
-	 * given, sees each frame the worker sends before main does.
+	 * given, sees each frame the worker sends before main does. `retain` is the peer's pin hook, as main's host sets it.
 	 */
-	async start({ frames, startMs = START_MS }: { frames?: ResultFrames; startMs?: number } = {}): Promise<Probe> {
+	async start({
+		frames,
+		startMs = START_MS,
+		retain,
+	}: { frames?: ResultFrames; startMs?: number; retain?: WorkerPeer["retain"] } = {}): Promise<Probe> {
 		const spawned = new Worker(new URL("../fixtures/runtime-service-worker.ts", import.meta.url).href, {
 			type: "module",
 		});
@@ -145,7 +149,7 @@ export class RuntimeWorkers {
 			},
 			{ name: `main↔${threadId}`, syncReplies: { port: channel.port1, counter: new Int32Array(counter) } },
 		);
-		const peer: WorkerPeer = { threadId, link };
+		const peer: WorkerPeer = { threadId, link, retain };
 		entry.peer = peer;
 		link.handle("ping", nonce => nonce);
 		for (const service of SERVICES) service.installMain?.(peer);

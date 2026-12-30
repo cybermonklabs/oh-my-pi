@@ -15,6 +15,7 @@ import { ArtifactManager } from "../../src/session/artifacts";
 import { CostGate } from "../../src/session/cost-gate";
 import { cfgSessionMaxCost } from "../../src/session/settings";
 import type { RemoteObject } from "../../src/thread/rpc";
+import type { WorkerPeer } from "../../src/thread/services";
 import type { AsyncJobManagerProtocol, AsyncJobWire, WireJobRun } from "../../src/thread/services/async-jobs-protocol";
 import { RemoteAsyncJobManager } from "../../src/thread/services/async-jobs-remote";
 import { EventBus } from "../../src/utils/event-bus";
@@ -46,51 +47,9 @@ function newManager(): AsyncJobManager {
 	return workers.newManager();
 }
 
-<<<<<<< HEAD
-async function startWorker(retain?: WorkerPeer["retain"]): Promise<Probe> {
-	const threadId = `w${nextWorker++}` as const;
-	const { worker: spawned, link } = await spawnLinkedWorker(
-		new URL("../fixtures/runtime-service-worker.ts", import.meta.url),
-		`main↔${threadId}`,
-	);
-	link.handle("ping", nonce => nonce);
-	const peer: WorkerPeer = { threadId, link, retain };
-	for (const service of SERVICES) service.installMain?.(peer);
-	let probe: Probe | undefined;
-	await link.call("boot", {
-		settings: settingsThreadService.globals?.(peer),
-		probe: (registered: Probe) => {
-			probe = registered;
-		},
-	});
-	if (!probe) throw new Error("fixture did not register its probe");
-	started.push({ worker: spawned, peer, probe });
-	return probe;
-||||||| 571236a1085b
-async function startWorker(): Promise<Probe> {
-	const threadId = `w${nextWorker++}` as const;
-	const { worker: spawned, link } = await spawnLinkedWorker(
-		new URL("../fixtures/runtime-service-worker.ts", import.meta.url),
-		`main↔${threadId}`,
-	);
-	link.handle("ping", nonce => nonce);
-	const peer: WorkerPeer = { threadId, link };
-	for (const service of SERVICES) service.installMain?.(peer);
-	let probe: Probe | undefined;
-	await link.call("boot", {
-		settings: settingsThreadService.globals?.(peer),
-		probe: (registered: Probe) => {
-			probe = registered;
-		},
-	});
-	if (!probe) throw new Error("fixture did not register its probe");
-	started.push({ worker: spawned, peer, probe });
-	return probe;
-=======
 /** A worker of the fixture, recorded at its spawn; its case's 30 s timeout is past the fixture's 20 s readiness cap. */
-function startWorker(): Promise<Probe> {
-	return workers.start();
->>>>>>> 899836acd5f0
+function startWorker(retain?: WorkerPeer["retain"]): Promise<Probe> {
+	return workers.start({ retain });
 }
 
 async function jobId(probe: Probe, manager: AsyncJobManager, ownerId: string, withInputs = false): Promise<string> {

@@ -57,18 +57,11 @@ const host: SessionToolsHost = {
 	sessionSpawns: () => "*",
 	model: () => undefined,
 	memoryBackendSession: () => ({}) as never,
-<<<<<<< HEAD
 	forcedSeq: () => 0,
 	headFoldAllowed: () => true,
+	contextEpoch: () => "",
 	onHeadFolded: () => {},
 	persistedHead: () => undefined,
-||||||| 571236a1085b
-	clearInheritedProviderPromptCacheKey: () => {},
-=======
-	clearInheritedProviderPromptCacheKey: () => {},
-	transcriptPromptCacheLive: () => false,
-	toolDefinitionsDigest: () => "",
->>>>>>> 899836acd5f0
 	clearMemoryPromotionSnapshot: () => {},
 	captureMemoryPromotionSnapshot: () => {},
 	adoptMemoryRecall: () => {},

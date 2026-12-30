@@ -89,19 +89,9 @@ function createBankFixture(bank: string, metadataRows: readonly Record<string, u
 }
 
 describe("computeMnemopiBankScope (#2412)", () => {
-<<<<<<< HEAD
-	// An ancestor `.git` appearing or disappearing used to repoint the same cwd to another bank.
-	it("returns the same per-project bank for one cwd regardless of git state", async () => {
-		await using baseDir = await TempDir.create("mnemopi-stable-bank-");
-||||||| 571236a1085b
-	// An ancestor `.git` appearing or disappearing used to repoint the same cwd to another bank.
-	it("returns the same per-project bank for one cwd regardless of git state", async () => {
-		await using baseDir = await TempDir.create("@mnemopi-stable-bank-");
-=======
 	// Invalid ancestor markers must not change project identity.
 	it("ignores an ancestor .git that is not a repository", async () => {
-		await using baseDir = await TempDir.create("@mnemopi-stable-bank-");
->>>>>>> 899836acd5f0
+		await using baseDir = await TempDir.create("mnemopi-stable-bank-");
 		const project = baseDir.join("projects", "omp-workstation");
 		await fs.mkdir(project, { recursive: true });
 		const bank = () => computeMnemopiBankScope(undefined, project, "per-project").bank;
@@ -123,7 +113,7 @@ describe("computeMnemopiBankScope (#2412)", () => {
 	// collapses them onto one bank, the same identity contract worktrees and
 	// workspaces already get.
 	it("collapses a symlinked alias onto its real path, inside and outside a repository", async () => {
-		const baseDir = await TempDir.create("@mnemopi-symlink-");
+		const baseDir = await TempDir.create("mnemopi-symlink-");
 		try {
 			const realCheckout = baseDir.join("real-checkout");
 			const realPlain = baseDir.join("real-plain");
@@ -300,7 +290,7 @@ describe("extendRecallWithLegacyBanks known-legacy candidate past the scan cap",
 	let capDbPath: string;
 
 	beforeAll(async () => {
-		capRootDir = await TempDir.create("@mnemopi-scan-cap-");
+		capRootDir = await TempDir.create("mnemopi-scan-cap-");
 		const dir = capRootDir.join("mnemopi");
 		capBanksDir = path.join(dir, "banks");
 		await fs.mkdir(capBanksDir, { recursive: true });
@@ -414,7 +404,7 @@ describe("computeMnemopiBankScope worktree/workspace collapsing", () => {
 	let nonRepoDir: string;
 
 	beforeAll(async () => {
-		baseDir = await TempDir.create("@mnemopi-worktree-");
+		baseDir = await TempDir.create("mnemopi-worktree-");
 		primaryRoot = baseDir.join("myrepo");
 		gitWorktreeRoot = baseDir.join("myrepo-worktree");
 		jjWorkspaceRoot = baseDir.join("myrepo-jj-plain");
@@ -481,7 +471,7 @@ describe("computeMnemopiBankScope pure jj nested under an unrelated outer git ch
 	let nestedJjRoot: string;
 
 	beforeAll(async () => {
-		baseDir = await TempDir.create("@mnemopi-nested-jj-");
+		baseDir = await TempDir.create("mnemopi-nested-jj-");
 		outerGitRoot = baseDir.join("outer-repo");
 		jjPrimaryRoot = baseDir.join("jj-primary");
 		nestedJjRoot = path.join(outerGitRoot, "nested-jj-workspace");
@@ -527,7 +517,7 @@ describe("computeMnemopiBankScope nested jj workspace name starting with '..'", 
 	let nestedJjRoot: string;
 
 	beforeAll(async () => {
-		baseDir = await TempDir.create("@mnemopi-dotdot-jj-");
+		baseDir = await TempDir.create("mnemopi-dotdot-jj-");
 		outerGitRoot = baseDir.join("outer-repo");
 		jjPrimaryRoot = baseDir.join("jj-primary");
 		nestedJjRoot = path.join(outerGitRoot, "..jj-workspace");

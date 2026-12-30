@@ -34,14 +34,7 @@ function probeEnv(): Record<string, string | undefined> {
 	for (const key in env) {
 		if (key.startsWith("XDG_") || key.startsWith("PUPPETEER_")) delete env[key];
 	}
-<<<<<<< HEAD
 	// PI_TEST_RUNTIME (set by the CI runner) would make the probe skip the cache updates these tests observe.
-	for (const key of ["PI_CODING_AGENT_DIR", "PI_CONFIG_DIR", "OMP_PROFILE", "PI_PROFILE", "PI_TEST_RUNTIME"]) {
-		delete env[key];
-	}
-||||||| 571236a1085b
-	for (const key of ["PI_CODING_AGENT_DIR", "PI_CONFIG_DIR", "OMP_PROFILE", "PI_PROFILE"]) delete env[key];
-=======
 	for (const key of [
 		"PI_CODING_AGENT_DIR",
 		"PI_CONFIG_DIR",
@@ -49,9 +42,10 @@ function probeEnv(): Record<string, string | undefined> {
 		"PI_PROFILE",
 		"OMP_CONFIG_ROOT",
 		"OMP_DOWNLOAD_ROOT",
-	])
+		"PI_TEST_RUNTIME",
+	]) {
 		delete env[key];
->>>>>>> 899836acd5f0
+	}
 	return env;
 }
 

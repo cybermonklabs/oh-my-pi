@@ -26,23 +26,11 @@ describe("plugin extension discovery", () => {
 	const originalRootEnv = new Map<string, string | undefined>();
 
 	beforeEach(() => {
-<<<<<<< HEAD
+		restoreDirs = __saveDirsForTests();
 		project = TempDir.createSync("pi-plugin-project-");
 		home = TempDir.createSync("pi-plugin-home-");
-		for (const key of ["XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME"]) {
-			originalXdg.set(key, process.env[key]);
-||||||| 571236a1085b
-		project = TempDir.createSync("@pi-plugin-project-");
-		home = TempDir.createSync("@pi-plugin-home-");
-		for (const key of ["XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME"]) {
-			originalXdg.set(key, process.env[key]);
-=======
-		restoreDirs = __saveDirsForTests();
-		project = TempDir.createSync("@pi-plugin-project-");
-		home = TempDir.createSync("@pi-plugin-home-");
 		for (const key of ["XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME", "OMP_CONFIG_ROOT", "OMP_DOWNLOAD_ROOT"]) {
 			originalRootEnv.set(key, process.env[key]);
->>>>>>> 899836acd5f0
 			delete process.env[key];
 		}
 		homedir = spyOn(os, "homedir").mockReturnValue(home.path());

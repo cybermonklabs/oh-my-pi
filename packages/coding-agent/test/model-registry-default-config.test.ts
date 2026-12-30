@@ -58,18 +58,10 @@ function expectWarming(model: Model): void {
 	const warmer = new CacheWarmer({ stream, getPromptTokens: () => 100_000, getMode: () => "streaming" });
 	vi.useFakeTimers();
 	try {
-<<<<<<< HEAD
-		if (promptCacheRefresh(model) === undefined) {
-			expect(warmer.status).toMatchObject({ state: "inactive", reason: "provider has no prompt-cache refresh" });
-||||||| 571236a1085b
-		if (ttlMs === undefined) {
-			expect(warmer.status.state).toBe("inactive");
-=======
 		const startedAt = Date.now();
 		warmer.start({ model, context: { messages: [] }, options: SHORT }, () => undefined);
-		if (ttlMs === undefined) {
-			expect(warmer.status.state).toBe("inactive");
->>>>>>> 899836acd5f0
+		if (promptCacheRefresh(model) === undefined) {
+			expect(warmer.status).toMatchObject({ state: "inactive", reason: "provider has no prompt-cache refresh" });
 			vi.advanceTimersByTime(270_000);
 		} else {
 			expect(warmer.status.state).toBe("scheduled");

@@ -44,18 +44,12 @@ function save(content: string, context?: string) {
 
 function sessionWithFile(sessionFile: string) {
 	return {
-<<<<<<< HEAD
 		sessionManager: {
 			getSessionFile: () => sessionFile,
 			getSessionId: () => "test-session",
-			getBranch: () => [],
+			getBranchView: () => [],
 			appendCustomEntry: () => "",
 		},
-||||||| 571236a1085b
-	return { sessionManager: { getSessionFile: () => sessionFile, getBranch: () => [], appendCustomEntry: () => "" } };
-=======
-		sessionManager: { getSessionFile: () => sessionFile, getBranchView: () => [], appendCustomEntry: () => "" },
->>>>>>> 0937feb22ad2
 	};
 }
 
@@ -206,14 +200,8 @@ describe("learned-lesson read-back", () => {
 		const session = {
 			sessionManager: {
 				getSessionFile: () => "session-active-startup.jsonl",
-<<<<<<< HEAD
 				getSessionId: () => "test-session",
-				getBranch: () => [],
-||||||| 571236a1085b
-				getBranch: () => [],
-=======
 				getBranchView: () => [],
->>>>>>> 0937feb22ad2
 				appendCustomEntry: () => "",
 			},
 			agent: { state: { messages: [{ role: "user" }] } },

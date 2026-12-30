@@ -12,18 +12,10 @@ import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TodoTool } from "@oh-my-pi/pi-coding-agent/tools";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
-<<<<<<< HEAD
-import { TempDir } from "@oh-my-pi/pi-utils";
+import { TempDir, withTimeout } from "@oh-my-pi/pi-utils";
 import { createAssistantMessage, createInMemoryAuthStorage, sonnet } from "./agent-session-setup";
 
 export { sonnet };
-||||||| 571236a1085b
-import { TempDir } from "@oh-my-pi/pi-utils";
-import { createAssistantMessage, createInMemoryAuthStorage } from "./agent-session-setup";
-=======
-import { TempDir, withTimeout } from "@oh-my-pi/pi-utils";
-import { createAssistantMessage, createInMemoryAuthStorage } from "./agent-session-setup";
->>>>>>> 899836acd5f0
 
 let temp: TempDir | undefined;
 let cleanups = new AsyncDisposableStack();

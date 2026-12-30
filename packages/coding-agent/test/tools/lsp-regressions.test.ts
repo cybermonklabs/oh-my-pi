@@ -8,12 +8,7 @@ import { arkToWireSchema } from "@oh-my-pi/pi-ai/utils/schema";
 import { validateToolArguments } from "@oh-my-pi/pi-ai/utils/validation";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { preloadPluginRoots } from "@oh-my-pi/pi-coding-agent/discovery/helpers";
-<<<<<<< HEAD
 import { drive, elapse, flush } from "../helpers/fake-clock";
-||||||| 571236a1085b
-=======
-import { elapse } from "../helpers/fake-clock";
->>>>>>> 899836acd5f0
 import { rejectionOf, trackUnhandled } from "../helpers/rejection";
 import { EditTool } from "@oh-my-pi/pi-coding-agent/edit";
 import { createLspWritethrough, LspTool } from "@oh-my-pi/pi-coding-agent/lsp";
@@ -39,12 +34,8 @@ import {
 	type RenameFile,
 	type ServerConfig,
 	type SymbolInformation,
-<<<<<<< HEAD
-	type TextEdit,
-||||||| 571236a1085b
-=======
 	type TextDocumentEdit,
->>>>>>> 899836acd5f0
+	type TextEdit,
 	type WorkspaceEdit,
 } from "@oh-my-pi/pi-coding-agent/lsp/types";
 import type { LspParams, LspToolDetails } from "@oh-my-pi/pi-coding-agent/tools/details/lsp";
@@ -61,14 +52,8 @@ import {
 } from "@oh-my-pi/pi-coding-agent/lsp/utils";
 import { fileToUri, uriToFile } from "@oh-my-pi/pi-coding-agent/lsp/uri";
 import { initTheme } from "@oh-my-pi/pi-coding-agent/ui/theme/service";
-<<<<<<< HEAD
-import type { FileChangeReport, ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
-||||||| 571236a1085b
-import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
-=======
 import type { ClientBridge } from "@oh-my-pi/pi-coding-agent/session/client-bridge";
-import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
->>>>>>> 899836acd5f0
+import type { FileChangeReport, ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { ToolAbortError } from "@oh-my-pi/pi-coding-agent/tools/tool-errors";
 import { clampTimeout } from "@oh-my-pi/pi-coding-agent/tools/tool-timeouts";
 import * as piUtils from "@oh-my-pi/pi-utils";

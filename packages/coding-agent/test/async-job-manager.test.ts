@@ -991,18 +991,10 @@ describe("AsyncJobManager", () => {
 		const done = manager.register("bash", "done", async () => "done", { id: "done", ownerId: "Sub" });
 		await manager.getJob(done)?.promise;
 
-<<<<<<< HEAD
 		expect(manager.transferJobs("Sub", "Main")).toEqual([
 			{ id: build, label: "build", deadlineAt: undefined, observeOnly: true },
 		]);
-		const reap = await manager.cancelAndReapOwnerJobs("Sub", Date.now() + 500);
-||||||| 571236a1085b
-		expect(manager.transferJobs([build, done, "missing"], "Main")).toEqual([build]);
-		const reap = await manager.cancelAndReapOwnerJobs("Sub", Date.now() + 500);
-=======
-		expect(manager.transferJobs([build, done, "missing"], "Main")).toEqual([build]);
 		const reap = await manager.cancelAndReapOwnerJobs("Sub", Date.now() + 500, plainTurnAbortReason("stop"));
->>>>>>> 899836acd5f0
 		expect(reap.settled).toBe(true);
 		expect(manager.getJob(build)?.status).toBe("running");
 		expect(manager.getRunningJobs({ ownerId: "Main" }).map(job => job.id)).toEqual([build]);
