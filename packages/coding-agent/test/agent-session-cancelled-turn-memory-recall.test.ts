@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
+import { Agent } from "@oh-my-pi/pi-agent-core";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import * as memoryBackendResolve from "@oh-my-pi/pi-coding-agent/memory-backend/resolve";
@@ -115,6 +116,55 @@ describe("memory recall of a turn cancelled after its preparation", () => {
 		if (!first || !third || requests.length !== 2) throw new Error("Expected the first and third turns' requests");
 
 		expect(copiesIn(first.messages, NOTICE)).toBe(0);
+		expect(copiesIn(third.messages, NOTICE)).toBe(1);
+		expect(log).toEqual({ commits: 2, rollbacks: 1 });
+	}, 30_000);
+
+	/** Makes the agent's next run throw as it starts, after its claim was probed live. */
+	function failNextRunStart(): void {
+		vi.spyOn(Agent.prototype, "requireModel").mockImplementationOnce(() => {
+			throw new Error("No model configured");
+		});
+	}
+
+	it("gives the recall back when the prompt's run throws as it starts", async () => {
+		const { requests, log } = await run(1, [
+			"first",
+			async session => {
+				// Armed after the preparation's commit, so only the run's own start fails.
+				vi.spyOn(SessionMaintenance.prototype, "runPrePromptCompactionIfNeeded").mockImplementationOnce(
+					async () => {
+						failNextRunStart();
+					},
+				);
+				await session.prompt("second").catch(() => {});
+			},
+			"third",
+		]);
+		const [first, third] = requests;
+		if (!first || !third || requests.length !== 2) throw new Error("Expected the first and third turns' requests");
+
+		expect(copiesIn(third.messages, NOTICE)).toBe(1);
+		expect(log).toEqual({ commits: 2, rollbacks: 1 });
+	}, 30_000);
+
+	it("gives the recall back when a user-authored wake's run throws as it starts", async () => {
+		const { requests, log } = await run(1, [
+			"first",
+			async session => {
+				failNextRunStart();
+				await session
+					.sendCustomMessage(
+						{ customType: "user-wake", content: "second", display: true, attribution: "user" },
+						{ triggerTurn: true },
+					)
+					.catch(() => {});
+			},
+			"third",
+		]);
+		const [first, third] = requests;
+		if (!first || !third || requests.length !== 2) throw new Error("Expected the first and third turns' requests");
+
 		expect(copiesIn(third.messages, NOTICE)).toBe(1);
 		expect(log).toEqual({ commits: 2, rollbacks: 1 });
 	}, 30_000);

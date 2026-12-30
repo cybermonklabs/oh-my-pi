@@ -59,6 +59,7 @@
 - A side request (`/btw`, or an extension's `ctx.runEphemeralTurn`) that is still being prepared when its session closes is refused instead of going out with the secrets it should hide, and a session used again after its close still masks them.
 - A message that an extension sent with `triggerTurn` stays in the conversation when the usage check refuses its turn or Escape ends it; before, it was lost.
 - A turn that found no key for GitHub Copilot no longer deletes the stored login; only an answer of GitHub that rejects the token does.
+- A prompt or a user-authored wake whose run fails as it starts, after its memory recall was prepared, gives the recall back too. A turn keeps its recall only once its messages reach the transcript.
 - A Hindsight or Mnemopi recall that a cancelled turn gives back is withdrawn from the transcript, so a later turn or a resumed session never reuses a recall that no model was sent. A recall that a background `agent_start` recall adopted around the cancelled turn stays in use.
 - A prompt cancelled after its Hindsight or Mnemopi recall was prepared, during the checks that run before its request is sent, no longer uses the recall up: the next turn is offered it again, with its memory notice. A memory backend gives a prepared recall back with the new optional `MemoryPromptPreparation.rollback()`.
 - The HTML export (`/export`, `omp --export`) shows the images of subagent transcripts, which came out as broken pictures. Images that a transcript holds by reference are read in, and nothing is written back to the session store.
