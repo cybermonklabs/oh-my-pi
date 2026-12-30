@@ -551,6 +551,12 @@ fn serve(slot: &Slot, stack: &Stack) {
 			(*job).outcome = launched.outcome;
 			(*job).retired = launched.retire;
 		}
+		// PLANT (evidence only, never merged): stay runnable 300 ms after the
+		// program exec'd, while the spawning thread sleeps on its futex.
+		let spin = std::time::Instant::now();
+		while spin.elapsed() < Duration::from_millis(300) {
+			std::hint::spin_loop();
+		}
 		slot.state.store(DONE, Ordering::Release);
 		futex_wake(&slot.state);
 		if let Some(pid) = launched.keep {
