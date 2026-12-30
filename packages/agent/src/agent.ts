@@ -585,6 +585,7 @@ export class Agent {
 	#onBeforeYield?: () => Promise<void> | void;
 	#onTurnEnd?: (messages: AgentMessage[], signal?: AbortSignal, context?: AgentTurnEndContext) => Promise<void> | void;
 	#onModelCallSystemPrompt?: (systemPrompt: string[]) => void;
+	#systemPromptReplacedAt?: () => number | undefined;
 	#onModelCallDispatch?: () => void;
 	#beforeModelCall?: AgentBeforeModelCall;
 	#additionalBeforeModelCalls = new Set<AgentBeforeModelCall>();
@@ -1689,6 +1690,14 @@ export class Agent {
 		this.#onModelCallSystemPrompt = fn;
 	}
 
+	/**
+	 * Read before each model call: when an extension last deliberately replaced the leading system prompt
+	 * ({@link AgentContext.systemPromptReplacedAt}).
+	 */
+	setSystemPromptReplacedAt(fn: (() => number | undefined) | undefined): void {
+		this.#systemPromptReplacedAt = fn;
+	}
+
 	/** Called right before each model request is handed to the stream function, once nothing can cancel it. */
 	setOnModelCallDispatch(fn: (() => void) | undefined): void {
 		this.#onModelCallDispatch = fn;
@@ -2584,6 +2593,7 @@ export class Agent {
 
 		const context: AgentContext = {
 			systemPrompt: this.#state.systemPrompt,
+			systemPromptReplacedAt: this.#systemPromptReplacedAt?.(),
 			messages: this.#state.messages.slice(),
 			tools: this.#state.tools,
 			standbyTools: this.#standbyTools,
@@ -2718,6 +2728,7 @@ export class Agent {
 					await Bun.sleep(0);
 				}
 				context.systemPrompt = this.#state.systemPrompt;
+				context.systemPromptReplacedAt = this.#systemPromptReplacedAt?.();
 				this.#onModelCallSystemPrompt?.(context.systemPrompt);
 				const syncModel = this.#requestModel(run, model);
 				context.tools = this.#toolsForModel(syncModel);

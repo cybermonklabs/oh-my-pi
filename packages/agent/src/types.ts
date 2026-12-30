@@ -1419,6 +1419,8 @@ export interface AgentTool<
 // AgentContext is like Context but uses AgentTool
 export interface AgentContext {
 	systemPrompt: string[];
+	/** When an extension last deliberately replaced the leading system prompt; see `Context.systemPromptReplacedAt`. */
+	systemPromptReplacedAt?: number;
 	messages: AgentMessage[];
 	tools?: AgentTool<any>[];
 	/**
