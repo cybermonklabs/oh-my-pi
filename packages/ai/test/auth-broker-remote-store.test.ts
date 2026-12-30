@@ -7,6 +7,7 @@ import { AuthStorage, SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai";
 import {
 	type AuthBrokerClient,
 	type DiscoverAuthStorageOptions,
+	allowAuthBrokerForTests,
 	discoverAuthStorage,
 	type FetchSnapshotOptions,
 	type FetchSnapshotResult,
@@ -79,10 +80,12 @@ function startBrokerProxy(
 describe("RemoteAuthCredentialStore SSE integration", () => {
 	let fx: BrokerFixture;
 	let remote: RemoteAuthCredentialStore | undefined;
+	let brokerDeclaration: Disposable;
 	isolateAnthropicEnv();
 
 	beforeEach(async () => {
 		fx = await startBrokerFixture();
+		brokerDeclaration = allowAuthBrokerForTests(fx.handle.url);
 	});
 
 	afterEach(async () => {
@@ -90,6 +93,7 @@ describe("RemoteAuthCredentialStore SSE integration", () => {
 		remote?.close();
 		remote = undefined;
 		await fx.close();
+		brokerDeclaration[Symbol.dispose]();
 	});
 
 	/** Opens the store under test against the fixture broker; `seed` passes the current snapshot as the initial one. */

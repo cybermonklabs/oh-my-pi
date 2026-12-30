@@ -70,7 +70,8 @@ async function withGateway(
 		],
 		{
 			cwd: dir.path(),
-			env: { ...env, OMP_AUTH_BROKER_URL: broker.url, OMP_AUTH_BROKER_TOKEN: BEARER },
+			// A production child, with an isolated home, that connects to the broker this test started.
+			env: { ...env, PI_TEST_RUNTIME: undefined, OMP_AUTH_BROKER_URL: broker.url, OMP_AUTH_BROKER_TOKEN: BEARER },
 			stdin: "ignore",
 			stdout: "pipe",
 			stderr: "ignore",

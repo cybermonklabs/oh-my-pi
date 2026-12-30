@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- A test process no longer reaches the auth broker that the developer's environment, `config.yml` or broker token file names: it would read that broker's credentials, write its fixtures into it and report usage to it with the developer's token. Under the test runtime `resolveAuthBrokerConfig` resolves only a broker the test declared through the new `allowAuthBrokerForTests`, and reads no broker configuration while none is declared. A memo of the resolver keys on the new `getAuthBrokerDeclarationGeneration()`.
+
 ## [19.9.0] - 2026-12-29
 
 ### Added
