@@ -31,6 +31,7 @@
 - A prompt that no model can serve ends with a reason a host can act on: RPC `prompt_result` and ACP errors carry `code: "model_cooldown"` with the model's `route` and `retryAtMs`, or `code: "no_route"`, and `agent_end` carries the same `stop`.
 - RPC `get_state` reports `requestedModel`, the model the session asks for, beside `model`, the one that serves, and `thinkingLevel` is the effort `model` runs at.
 - Extensions can report a model's failure with `ctx.models.recordFailure(model, { reason, untilMs? })`, so the session's next run uses its fallback, and read `ctx.models.cooldownUntil(model)`.
+- `AgentSession.explicitlyStopped`: whether a person or a parent agent stopped the session's work (an interrupt-reason `abort()`, or `abortRetry()` while a retry is pending) and no run started since.
 
 ### Changed
 
@@ -50,6 +51,8 @@
 
 ### Fixed
 
+- A subagent without a `yield` tool that goes idle with no final message is asked for it up to two times per prompt it was given (its task, then each step), with its tools, and returns the answer it then gives. Before, it ended at once with "Subagent ended without a final message" or "Subagent ended after a tool result without answering or yielding"; it still ends with that warning when both reminders go unanswered. A rate-limited turn that the session's retry removed left this end, and the parent re-dispatched work one message would have resumed. No reminder goes out when the last turn failed or was stopped, when a Stop or a retry cancel came during the retry's backoff, when the session's retry gave up on the last turn (the empty-stop retry cap), or when the shared cost cap refused the next request; in those cases a pending budget stop's wrap-up does not go out either. A reminder that a Stop or a budget stop drops before it is sent is not sent again; after a budget stop the wrap-up goes out at once.
+- A step of a stepped subagent without a `yield` tool counts as delivered only with a final message of its own. Before, a step that ended on an empty reply, or whose replies the session's retry dropped, passed as delivered: the next step went out, and the run could return an earlier step's report as its result. Now such a step is asked for its own final message, and the chain ends with "Subagent ended without a final message" if it still gives none.
 - The HTML export (`/export`, `omp --export`) shows the images of subagent transcripts, which came out as broken pictures. Images that a transcript holds by reference are read in, and nothing is written back to the session store.
 - `/share` and `omp share` replace held secrets in every field of a session that its viewer does not link by, the workspace path and a provider's reason for rewriting the input among them. The session store keeps those fields as they are.
 - While `/new`, `/clear`, a session switch or a reload replaces the conversation, no turn starts. A prompt, a steer or a follow-up sent meanwhile is refused, and its text goes back into the editor; before, it could be answered from the old conversation and stored in neither session. A `!` or `$` command waits and runs in the session that follows. A finished job's result is saved in the session that is left. A message that asks for a turn gets it if its session goes on, and a peer's message is delivered afterwards.
