@@ -28,6 +28,7 @@ import type { Settings } from "../config/settings";
 import { isProviderEnabled } from "../capability";
 import type { EffectiveExtensionRoots } from "../capability/types";
 import type { CustomTool } from "../extensibility/custom-tools/types";
+import { inheritableSkills } from "../extensibility/skills";
 import { sessionLocalProtocolOptions } from "../internal-urls/context";
 import { registerArtifactsDir } from "../internal-urls/registry-helpers";
 import { MCPManager } from "../mcp/manager";
@@ -67,6 +68,7 @@ import {
 	runIsolatedSubprocess,
 } from "./isolation-runner";
 import { AgentOutputManager } from "./output-manager";
+import type { PromptCacheFanoutMember } from "./prompt-cache-fanout";
 import { ovnfsWorkspace } from "./ovnfs";
 import { spawnRootSessionId } from "./root-session";
 import { resolveSpawnPolicy, spawnDenial } from "./spawn-policy";
@@ -776,11 +778,7 @@ async function refreshSkillsForAutoload(session: ToolSession, agent: AgentDefini
 }
 
 function resolveAutoloadSkills(session: ToolSession, agent: AgentDefinition) {
-	// Skills an extension hid from this session's listing stay hidden (still loadable) in the child's.
-	const hidden = session.hiddenSkillNames;
-	const skills = (session.skills ?? []).map(skill =>
-		hidden?.has(skill.name) && skill.hide !== true ? { ...skill, hide: true } : skill,
-	);
+	const skills = inheritableSkills(session.skills ?? [], session.hiddenSkillNames);
 	const autoloadSkills = agent.autoloadSkills?.length
 		? agent.autoloadSkills.map(name => skills.find(skill => skill.name === name)).filter(skill => skill !== undefined)
 		: [];
@@ -909,6 +907,7 @@ function buildExecutorOptions(
 		parentTelemetry: session.getTelemetry?.(),
 		parentAgentId: session.getAgentId?.() ?? MAIN_AGENT_ID,
 		rootSessionId: spawnRootSessionId(session),
+		ownerKey: session.getOwnerKey?.(),
 		parentSessionKey: session.getAgentSession?.()?.instanceKey,
 		parentPromptCacheKey: session.getPromptCacheKey?.(),
 		parentServiceTier: session.getServiceTierByFamily ? (session.getServiceTierByFamily() ?? null) : undefined,
@@ -1080,6 +1079,9 @@ export async function runStructuredSubagent(request: StructuredSubagentRequest):
 	// failure must carry the exit status and artifact the child produced.
 	let settled: SingleResult | undefined;
 	let retainSalvagedArtifact = false;
+	// Its first request writes the head it shares with siblings or waits for the one writing it; leaving
+	// releases siblings waiting on a head it was still writing.
+	let promptCacheMember: PromptCacheFanoutMember | undefined;
 	const onSubprocessResult =
 		request.invocationKind === "eval"
 			? (result: SingleResult) => request.session.recordEvalSubagentUsage?.(result.usage?.output ?? 0)
@@ -1095,6 +1097,8 @@ export async function runStructuredSubagent(request: StructuredSubagentRequest):
 		baseOptions.onCleanupDeferred = completion => {
 			deferredCleanup = completion;
 		};
+		promptCacheMember = request.session.promptCacheFanout?.join();
+		baseOptions.promptCacheMember = promptCacheMember;
 		// A kept-alive agent's lifecycle calls this when it finally releases the agent (or at once when it
 		// does not keep it), so its transcript outlives the delivered result for as long as it can be revived.
 		if (temporaryHolds) baseOptions.onRelease = temporaryHolds.releaseAgent;
@@ -1217,6 +1221,7 @@ export async function runStructuredSubagent(request: StructuredSubagentRequest):
 			{ cause: error, result: settled },
 		);
 	} finally {
+		promptCacheMember?.leave();
 		if (temporaryHolds) {
 			// Only an agent the lifecycle adopted still holds the lease; it releases it with the agent.
 			if (agentId === undefined || !AgentLifecycleManager.global().has(agentId)) {

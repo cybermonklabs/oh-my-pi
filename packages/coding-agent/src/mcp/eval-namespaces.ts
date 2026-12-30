@@ -35,7 +35,6 @@ import {
 import namespaceDocs from "../prompts/tools/mcp-namespace.md" with { type: "text" };
 import namespaceGroupDocs from "../prompts/tools/mcp-namespace-group.md" with { type: "text" };
 import namespaceHint from "../prompts/tools/mcp-namespace-hint.md" with { type: "text" };
-// @ts-expect-error Bun imports this JavaScript source as text instead of evaluating its module shape.
 import namespaceJavascript from "./eval-namespace.js" with { type: "text" };
 import namespacePython from "./eval-namespace.py" with { type: "text" };
 import type { MCPManagerApi } from "./manager";
@@ -78,7 +77,7 @@ const RESERVED_NAMESPACES = new Set([
 	),
 	// Built-in eval preludes (SDK `getEvalPreludes`), reserved while disabled too, so a
 	// namespace keeps its name across toggles.
-	..."archive browser commit computer dsm ratchet".split(" "),
+	..."archive browser commit computer dsm media ratchet".split(" "),
 ]);
 
 /** Whether a registry entry presents as an eval namespace method under `mcp.evalNamespaces`. */
