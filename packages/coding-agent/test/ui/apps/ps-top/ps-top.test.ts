@@ -106,3 +106,24 @@ test("the process board paints ASCII selection and info shortcuts", () => {
 		model.dispose();
 	}
 });
+
+test.each([
+	{ verb: "stop" as const, state: "stopping" as const, tone: "warning", said: "Still stopping proc api" },
+	{ verb: "kill" as const, state: "stopping" as const, tone: "warning", said: "Still stopping proc api" },
+	{ verb: "stop" as const, state: "exited" as const, tone: "success", said: "Stopped proc api" },
+])("a $verb that leaves the unit $state reports `$said`", async ({ verb, state, tone, said }) => {
+	const opts = { rows: 24 };
+	// The daemon answers once its wait ends; a process that outlived that wait leaves the unit `stopping`.
+	const model = new PsTopModel(
+		{ ...host(opts), act: async current => ({ ...current, state }) },
+		{ all: false, rows: () => opts.rows, onQuit: () => {} },
+	);
+	model.board.set(board(opts, false));
+	try {
+		await model.act(verb);
+		const status = model.status.peek();
+		expect({ tone: status?.tone, said: status?.text.startsWith(said) }).toEqual({ tone, said: true });
+	} finally {
+		model.dispose();
+	}
+});
