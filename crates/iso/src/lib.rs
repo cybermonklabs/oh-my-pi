@@ -79,15 +79,15 @@ macro_rules! os_clone_backend {
 				&self,
 				lower: &std::path::Path,
 				merged: &std::path::Path,
-				skip: &[&std::ffi::OsStr],
-			) -> crate::IsoResult<()> {
+				exclusions: &crate::CloneExclusions,
+			) -> crate::IsoResult<Vec<std::path::PathBuf>> {
 				#[cfg($os)]
 				{
-					imp::clone_tree(lower, merged, skip)
+					imp::clone_tree(lower, merged, exclusions)
 				}
 				#[cfg(not($os))]
 				{
-					let _ = (lower, merged, skip);
+					let _ = (lower, merged, exclusions);
 					Err(crate::IsoError::unavailable($msg))
 				}
 			}

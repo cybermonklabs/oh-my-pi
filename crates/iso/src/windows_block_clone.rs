@@ -8,175 +8,24 @@
 //! file. There is no mount/session state to undo, so
 //! [`stop`](IsolationBackend::stop) is a recursive remove.
 
-<<<<<<< HEAD
 os_clone_backend!(
 	WindowsBlockCloneBackend,
 	WindowsBlockClone,
 	windows,
 	"Windows block-clone isolation is only available on Windows"
 );
-||||||| 571236a1085b
-use std::path::Path;
-
-use async_trait::async_trait;
-
-#[cfg(not(windows))]
-use crate::IsoError;
-use crate::{BackendKind, IsoResult, IsolationBackend, ProbeResult};
-
-pub struct WindowsBlockCloneBackend;
-
-pub fn backend() -> &'static dyn IsolationBackend {
-	&WindowsBlockCloneBackend
-}
-
-#[async_trait]
-impl IsolationBackend for WindowsBlockCloneBackend {
-	fn kind(&self) -> BackendKind {
-		BackendKind::WindowsBlockClone
-	}
-
-	fn probe(&self) -> ProbeResult {
-		#[cfg(windows)]
-		{
-			ProbeResult::available()
-		}
-		#[cfg(not(windows))]
-		{
-			ProbeResult::unavailable("Windows block-clone isolation is only available on Windows")
-		}
-	}
-
-	fn start(&self, lower: &Path, merged: &Path) -> IsoResult<()> {
-		#[cfg(windows)]
-		{
-			imp::start(lower, merged)
-		}
-		#[cfg(not(windows))]
-		{
-			let _ = (lower, merged);
-			Err(IsoError::unavailable("Windows block-clone isolation is only available on Windows"))
-		}
-	}
-
-	fn clone_tree(&self, lower: &Path, merged: &Path, skip: &[&std::ffi::OsStr]) -> IsoResult<()> {
-		#[cfg(windows)]
-		{
-			imp::clone_tree(lower, merged, skip)
-		}
-		#[cfg(not(windows))]
-		{
-			let _ = (lower, merged, skip);
-			Err(IsoError::unavailable("Windows block-clone isolation is only available on Windows"))
-		}
-	}
-
-	fn stop(&self, merged: &Path) -> IsoResult<()> {
-		#[cfg(windows)]
-		{
-			imp::stop(merged)
-		}
-		#[cfg(not(windows))]
-		{
-			let _ = merged;
-			Ok(())
-		}
-	}
-}
-=======
-use std::path::{Path, PathBuf};
-
-use async_trait::async_trait;
-
-#[cfg(not(windows))]
-use crate::IsoError;
-use crate::{BackendKind, CloneExclusions, IsoResult, IsolationBackend, ProbeResult};
-
-pub struct WindowsBlockCloneBackend;
-
-pub fn backend() -> &'static dyn IsolationBackend {
-	&WindowsBlockCloneBackend
-}
-
-#[async_trait]
-impl IsolationBackend for WindowsBlockCloneBackend {
-	fn kind(&self) -> BackendKind {
-		BackendKind::WindowsBlockClone
-	}
-
-	fn probe(&self) -> ProbeResult {
-		#[cfg(windows)]
-		{
-			ProbeResult::available()
-		}
-		#[cfg(not(windows))]
-		{
-			ProbeResult::unavailable("Windows block-clone isolation is only available on Windows")
-		}
-	}
-
-	fn start(&self, lower: &Path, merged: &Path) -> IsoResult<()> {
-		#[cfg(windows)]
-		{
-			imp::start(lower, merged)
-		}
-		#[cfg(not(windows))]
-		{
-			let _ = (lower, merged);
-			Err(IsoError::unavailable("Windows block-clone isolation is only available on Windows"))
-		}
-	}
-
-	fn clone_tree(
-		&self,
-		lower: &Path,
-		merged: &Path,
-		exclusions: &CloneExclusions,
-	) -> IsoResult<Vec<PathBuf>> {
-		#[cfg(windows)]
-		{
-			imp::clone_tree(lower, merged, exclusions)
-		}
-		#[cfg(not(windows))]
-		{
-			let _ = (lower, merged, exclusions);
-			Err(IsoError::unavailable("Windows block-clone isolation is only available on Windows"))
-		}
-	}
-
-	fn stop(&self, merged: &Path) -> IsoResult<()> {
-		#[cfg(windows)]
-		{
-			imp::stop(merged)
-		}
-		#[cfg(not(windows))]
-		{
-			let _ = merged;
-			Ok(())
-		}
-	}
-}
->>>>>>> 899836acd5f0
 
 #[cfg(windows)]
 mod imp {
 	use std::{
 		fs::{self, File, FileTimes, FileType, OpenOptions},
 		io,
-<<<<<<< HEAD
 		os::windows::{
 			fs::{FileTimesExt, OpenOptionsExt},
 			io::AsRawHandle as _,
 		},
-		path::{self, Path},
+		path::{self, Path, PathBuf},
 		ptr,
-||||||| 571236a1085b
-		os::windows::fs::{FileTimesExt, OpenOptionsExt},
-		path::Path,
-=======
-		os::windows::fs::{FileTimesExt, OpenOptionsExt},
-		path::{Path, PathBuf},
->>>>>>> 899836acd5f0
 	};
 
 	use windows_sys::Win32::Storage::FileSystem::{
@@ -202,18 +51,12 @@ mod imp {
 		exclusions: &CloneExclusions,
 	) -> IsoResult<Vec<PathBuf>> {
 		let lower = tree::canonical_existing_dir(lower, "block-clone source", IsoError::other)?;
-<<<<<<< HEAD
 		ensure_block_clone_supported(&lower, merged)?;
-		tree::prepare_destination(merged, "block clone", remove_path)?;
-||||||| 571236a1085b
-		tree::prepare_destination(merged, "block clone", remove_path)?;
-=======
 		// An empty directory already there is filled in place: its caller may
 		// know it. Anything else is replaced.
 		if !tree::is_empty_dir(merged) {
 			tree::prepare_destination(merged, "block clone", remove_path)?;
 		}
->>>>>>> 899836acd5f0
 		let result = (|| {
 			fs::create_dir_all(merged)
 				.map_err(|err| IsoError::other(format!("create {}: {err}", merged.display())))?;
@@ -452,7 +295,7 @@ mod imp {
 
 			let nested_missing_parent = root.0.join("missing").join("nested");
 			let dst = nested_missing_parent.join("dst");
-			let result = backend().clone_tree(&src, &dst, &[]);
+			let result = backend().clone_tree(&src, &dst, &crate::CloneExclusions::default());
 			if flags & FILE_SUPPORTS_BLOCK_REFCOUNTING == 0 {
 				let err = result.expect_err("the volume does not support block cloning");
 				assert!(err.is_unavailable(), "{err}");
