@@ -38,14 +38,16 @@ import type { ModelRegistry } from "../config/model-registry";
 import type { Settings } from "../config/settings";
 import { cfgTaskWorkerThreads } from "../task/settings";
 import { isMainThread, type ThreadId } from "./identity";
-import type { MainThreadLink, SubagentWorkerInit } from "./protocol";
+import { type MainThreadLink, SUBAGENT_WORKER_RETIRE, type SubagentWorkerInit } from "./protocol";
 import { type RpcFrame, RpcLink } from "./rpc";
 import type { ThreadService, WorkerPeer } from "./services";
+import type * as AgentsService from "./services/agents";
 import type * as AuthService from "./services/auth";
 import type * as Services from "./services/index";
 import { isSubagentWorkerLog, receiveWorkerLog } from "./worker-log";
 
 const DEFAULT_INIT_TIMEOUT_MS = 30_000;
+const RETIREMENT_TIMEOUT_MS = 1_000;
 /**
  * A worker costs ~100–300 MB (its own VM, module graph, and catalog mirror), so it does
  * not outlive subagent activity by much. 60s spans the usual gap between a turn's
@@ -97,9 +99,9 @@ export interface SubagentWorkerSpawnOptions {
 
 /** Options for one {@link SubagentWorker}. */
 export interface SubagentWorkerOptions extends SubagentWorkerSpawnOptions {
-	/** Called once after the worker died and its link closed. */
+	/** Called once when the link closes at native exit or the retirement deadline. */
 	readonly onExit?: (worker: SubagentWorker, reason: string) => void;
-	/** Called after every run or hold starts or ends, and once the worker booted. */
+	/** Called when runs or holds change, on boot, and when the worker stops accepting work. */
 	readonly onLoadChange?: (worker: SubagentWorker) => void;
 }
 
@@ -138,19 +140,25 @@ export class SubagentWorker implements WorkerPeer {
 	readonly link: MainThreadLink;
 	/** Resolves once the worker booted every service; rejects (and terminates the worker) on failure. */
 	readonly ready: Promise<void>;
+	/** Resolves after native close, when the worker can no longer own a transcript. */
+	readonly ended: Promise<void>;
 	readonly #worker: Worker;
 	readonly #services: readonly ThreadService[];
 	readonly #options: SubagentWorkerOptions;
 	readonly #replyPort: MessagePort;
 	readonly #handshake = Promise.withResolvers<void>();
+	readonly #ended = Promise.withResolvers<void>();
 	#runs = 0;
 	#holds = 0;
 	#booted = false;
 	#exitReason: string | undefined;
+	#retirementTimer: NodeJS.Timeout | undefined;
+	#finished = false;
 
 	constructor(options: SubagentWorkerOptions = {}) {
 		this.threadId = `w${nextThreadNumber++}`;
 		this.#options = options;
+		this.ended = this.#ended.promise;
 		// Sessions that never spawn a worker need none of its RPC service implementations.
 		this.#services = options.services ?? defaultWorkerServices();
 		const worker = spawnBunWorker(options.entry);
@@ -188,7 +196,10 @@ export class SubagentWorker implements WorkerPeer {
 			this.#die(`worker crashed: ${message}`);
 		});
 		worker.addEventListener("messageerror", () => this.#die("worker sent an undeliverable message"));
-		worker.addEventListener("close", event => this.#die(`worker exited with code ${event.code}`));
+		worker.addEventListener("close", event => {
+			this.#die(`worker exited with code ${event.code}`, true);
+			this.#ended.resolve();
+		});
 		this.#handshake.promise.catch(() => {});
 		this.ready = this.#start(channel.port2, counter);
 		// Callers that never await `ready` must not turn a failed start into an unhandled rejection.
@@ -210,12 +221,12 @@ export class SubagentWorker implements WorkerPeer {
 		return this.#booted && this.#exitReason === undefined;
 	}
 
-	/** Whether the worker is still running (starting or booted). */
+	/** Whether the worker accepts work, including while it starts. */
 	get alive(): boolean {
 		return this.#exitReason === undefined;
 	}
 
-	/** Why the worker died, once it has. */
+	/** Why the worker stopped accepting work. */
 	get exitReason(): string | undefined {
 		return this.#exitReason;
 	}
@@ -244,7 +255,7 @@ export class SubagentWorker implements WorkerPeer {
 		});
 	}
 
-	/** Stop the worker; the link closes and exit hooks run with `reason`. Idempotent. */
+	/** Stop accepting work and ask the worker to exit. Idempotent. */
 	terminate(reason = "terminated"): void {
 		this.#die(reason);
 	}
@@ -276,7 +287,7 @@ export class SubagentWorker implements WorkerPeer {
 			}
 			await Promise.race([this.link.call("boot", globals), deadline.promise]);
 			bootMs = performance.now() - startedAt;
-			if (this.#options.warmUp) {
+			if (this.#exitReason === undefined && this.#options.warmUp) {
 				try {
 					await this.#options.warmUp(this);
 				} catch (error) {
@@ -284,6 +295,7 @@ export class SubagentWorker implements WorkerPeer {
 					logger.warn("Subagent worker warm-up failed", { threadId: this.threadId, err: error });
 				}
 			}
+			if (this.#exitReason !== undefined) throw new Error(`Worker stopped before ready: ${this.#exitReason}`);
 		} catch (error) {
 			const reason = `start failed: ${error instanceof Error ? error.message : String(error)}`;
 			this.#die(reason);
@@ -312,11 +324,38 @@ export class SubagentWorker implements WorkerPeer {
 		}
 	}
 
-	#die(reason: string): void {
-		if (this.#exitReason !== undefined) return;
-		this.#exitReason = reason;
-		this.#worker.terminate();
-		this.#handshake.reject(new Error(`Subagent worker ${this.threadId} exited before ready: ${reason}`));
+	#die(reason: string, nativeClosed = false): void {
+		if (this.#exitReason !== undefined && !nativeClosed) return;
+		const retirement = nativeClosed ? undefined : new AbortController();
+		if (this.#exitReason === undefined) {
+			this.#exitReason = reason;
+			this.link.stopRequests(reason);
+			if (retirement) {
+				const { retireAgentWorkerBridge }: typeof AgentsService = require("./services/agents");
+				retireAgentWorkerBridge(this, this.ended, retirement.signal);
+			}
+			this.#handshake.reject(new Error(`Subagent worker ${this.threadId} exited before ready: ${reason}`));
+			this.#loadChanged();
+		}
+		const exitReason = this.#exitReason;
+		if (!retirement) {
+			this.#finishExit(exitReason);
+			return;
+		}
+		// Bun may discard messages the worker has already posted when main calls terminate().
+		this.#retirementTimer = setTimeout(() => {
+			logger.warn("Subagent worker retirement timed out", { threadId: this.threadId, reason: exitReason });
+			this.#worker.terminate();
+			retirement.abort();
+			this.#finishExit(exitReason);
+		}, RETIREMENT_TIMEOUT_MS);
+		this.#worker.postMessage(SUBAGENT_WORKER_RETIRE);
+	}
+
+	#finishExit(reason: string): void {
+		if (this.#finished) return;
+		this.#finished = true;
+		clearTimeout(this.#retirementTimer);
 		this.link.close(reason);
 		this.#replyPort.close();
 		for (const service of this.#services) {
@@ -371,6 +410,8 @@ export interface SubagentWorkerPoolOptions {
 export class SubagentWorkerPool {
 	readonly #options: SubagentWorkerPoolOptions;
 	readonly #workers = new Map<ThreadId, SubagentWorker>();
+	readonly #retiring = new Set<SubagentWorker>();
+	readonly #drained = Promise.withResolvers<void>();
 	readonly #idleTimers = new Map<ThreadId, NodeJS.Timeout>();
 	readonly #exitListeners = new Set<(worker: SubagentWorker, reason: string) => void>();
 	/** Runs in flight on the main thread that count for placement ({@link beginMainRun}). */
@@ -486,11 +527,13 @@ export class SubagentWorkerPool {
 		};
 	}
 
-	/** Terminate every worker; later placements throw. */
-	dispose(): void {
+	/** Stop placement and wait until every worker's link closes. */
+	dispose(): Promise<void> {
+		if (this.#disposed) return this.#drained.promise;
 		this.#disposed = true;
-		// oxlint-disable-next-line unicorn/no-useless-spread -- snapshot: the loop body may add or remove workers
-		for (const worker of [...this.#workers.values()]) worker.terminate("worker pool disposed");
+		for (const worker of this.#workers.values()) worker.terminate("worker pool disposed");
+		if (this.#retiring.size === 0) this.#drained.resolve();
+		return this.#drained.promise;
 	}
 
 	/** Worker slots open to `inFlight` runs. */
@@ -529,6 +572,8 @@ export class SubagentWorkerPool {
 			onLoadChange: changed => this.#onLoadChange(changed),
 		});
 		if (worker.alive) this.#workers.set(worker.threadId, worker);
+		// A refused initial native transfer starts retirement inside the constructor.
+		else this.#retiring.add(worker);
 		return worker;
 	}
 
@@ -538,7 +583,11 @@ export class SubagentWorkerPool {
 			clearTimeout(timer);
 			this.#idleTimers.delete(worker.threadId);
 		}
-		if (worker.load > 0 || !worker.alive) return;
+		if (!worker.alive) {
+			if (this.#workers.delete(worker.threadId)) this.#retiring.add(worker);
+			return;
+		}
+		if (worker.load > 0) return;
 		const idle = setTimeout(() => {
 			this.#idleTimers.delete(worker.threadId);
 			if (worker.load === 0) worker.terminate("idle");
@@ -548,12 +597,7 @@ export class SubagentWorkerPool {
 	}
 
 	#onExit(worker: SubagentWorker, reason: string): void {
-		this.#workers.delete(worker.threadId);
-		const timer = this.#idleTimers.get(worker.threadId);
-		if (timer) {
-			clearTimeout(timer);
-			this.#idleTimers.delete(worker.threadId);
-		}
+		this.#retiring.delete(worker);
 		for (const listener of this.#exitListeners) {
 			try {
 				listener(worker, reason);
@@ -561,6 +605,7 @@ export class SubagentWorkerPool {
 				logger.error("Subagent worker pool exit listener failed", { threadId: worker.threadId, err: error });
 			}
 		}
+		if (this.#disposed && this.#workers.size === 0 && this.#retiring.size === 0) this.#drained.resolve();
 	}
 }
 
@@ -635,7 +680,8 @@ export function setSubagentWorkerPoolForTests(pool: SubagentWorkerPool | undefin
 
 /** Smoke probe: spawn and boot one worker, ping through it (async + worker→main sync), terminate. */
 export async function smokeTestSubagentWorker(): Promise<void> {
-	const worker = new SubagentWorker();
+	const closed = Promise.withResolvers<void>();
+	const worker = new SubagentWorker({ onExit: () => closed.resolve() });
 	const release = worker.retain();
 	try {
 		await worker.ready;
@@ -645,5 +691,6 @@ export async function smokeTestSubagentWorker(): Promise<void> {
 	} finally {
 		release();
 		worker.terminate("smoke test done");
+		await closed.promise;
 	}
 }

@@ -4,13 +4,13 @@
  * and a scripted OpenAI-compatible server the worker's model registry finds through
  * `models.yml` (the worker mirror re-reads it, so no spies reach into the worker).
  */
-import { afterEach, beforeEach, describe, expect, it, setDefaultTimeout } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, setDefaultTimeout, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { Agent } from "@oh-my-pi/pi-agent-core";
 import { closeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
-import { __resetDirsFromEnvForTests, logger, removeWithRetries } from "@oh-my-pi/pi-utils";
+import { __resetDirsFromEnvForTests, logger, removeWithRetries, withTimeout } from "@oh-my-pi/pi-utils";
 import type { AgentProgress } from "@oh-my-pi/pi-coding-agent/task/task-details";
 import { AsyncJobManager } from "../../src/async/job-manager";
 import { ModelRegistry } from "../../src/config/model-registry";
@@ -32,6 +32,7 @@ import { SubagentWorkerPool, setSubagentWorkerPoolForTests } from "../../src/thr
 import { EventBus } from "../../src/utils/event-bus";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import { mirrorOf, waitFor } from "../helpers/t-coding-agen-34";
+import { holdStallableWorker, observeNativeClose } from "./retirement-test-helpers";
 
 const ENV_KEYS = ["HOME", "PI_CODING_AGENT_DIR", "OMP_PROFILE", "PI_PROFILE"] as const;
 const MODEL = "fake/fake-model";
@@ -269,7 +270,7 @@ afterEach(async () => {
 	for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
 	await AgentLifecycleManager.global().dispose();
 	setSubagentWorkerPoolForTests(undefined);
-	pool.dispose();
+	await pool.dispose();
 	server.stop();
 	await jobs.dispose({ timeoutMs: 1_000 });
 	AgentLifecycleManager.resetGlobalForTests();
@@ -525,4 +526,108 @@ describe("subagent runs routed into pooled workers", () => {
 		});
 		expect(again.output).toBe("pong");
 	});
+
+	it.each(["explicit retirement", "idle retirement", "after native close", "retirement deadline"] as const)(
+		"cold-revives the same transcript across %s",
+		async when => {
+			const idle = when === "idle retirement";
+			pool = new SubagentWorkerPool({
+				maxWorkers: () => 1,
+				hostsOnMain: false,
+				idleMs: idle ? 25 : 600_000,
+				worker: { entry: new URL("../fixtures/subagent-stall-worker.ts", import.meta.url) },
+			});
+			setSubagentWorkerPoolForTests(pool);
+			const { value: placement, native, ended } = observeNativeClose(() => pool.place());
+			const worker = placement.worker;
+			if (!worker) throw new Error("No worker placed");
+			try {
+				const result = await runSubprocess(
+					runOptions("Raced", "ping", { sessionStorage: new FileSessionStorage() }),
+				);
+				expect(result.output).toBe("pong");
+				const ref = AgentRegistry.global().get("Raced");
+				const sessionFile = ref?.sessionFile;
+				expect(sessionFile).toBeString();
+				const lifecycle = AgentLifecycleManager.global();
+				const build = createPersistedSubagentReviverFactory({
+					session: rootSession(),
+					authStorage,
+					modelRegistry,
+					settings,
+					enableLsp: false,
+					eventBus,
+				});
+				let nativeClosed = false;
+				void ended.then(() => {
+					nativeClosed = true;
+				});
+				const factoryCalls: boolean[] = [];
+				lifecycle.setPersistedSubagentReviverFactory(
+					ref => {
+						factoryCalls.push(nativeClosed);
+						return build(ref);
+					},
+					() => 0,
+				);
+				if (when !== "retirement deadline") {
+					await lifecycle.park("Raced");
+					expect(ref?.status).toBe("parked");
+				}
+				const release = await holdStallableWorker();
+				try {
+					if (idle) {
+						placement.release();
+						await waitFor(() => !worker.alive, 2_000);
+						expect(worker.exitReason).toBe("idle");
+					} else if (when === "retirement deadline") {
+						const force = vi.spyOn(Worker.prototype, "terminate").mockImplementation(() => {});
+						let pending: Promise<unknown>;
+						vi.useFakeTimers();
+						try {
+							worker.terminate("retirement deadline probe");
+							pending = lifecycle.ensureLive("Raced").catch((error: unknown) => error);
+							vi.advanceTimersByTime(1_000);
+						} finally {
+							vi.useRealTimers();
+							force.mockRestore();
+						}
+						const first = await withTimeout(pending, 5_000, "Revive did not return at the retirement deadline");
+						expect(first).toMatchObject({ name: "WorkerRetirementPendingError" });
+						expect(ref?.status).toBe("parked");
+						const retry = await lifecycle.ensureLive("Raced").catch((error: unknown) => error);
+						expect(retry).toMatchObject({ name: "WorkerRetirementPendingError" });
+						expect(nativeClosed).toBe(false);
+						expect(factoryCalls).toEqual([]);
+					} else {
+						worker.terminate("explicit retirement probe");
+					}
+					if (when === "after native close" || when === "retirement deadline") {
+						release();
+						await withTimeout(ended, 5_000, "Native worker did not exit before cold revival");
+					}
+					const followUp = runSubagentFollowUpTurn({ id: "Raced", agent: AGENT, message: "again" });
+					release();
+					const answer = await followUp;
+					expect({
+						output: answer.output,
+						error: answer.error,
+						movedOff: mirrorOf(ref?.session).home !== worker.threadId,
+						sessionFile: ref?.sessionFile,
+						factoryCalls,
+					}).toEqual({ output: "pong", error: undefined, movedOff: true, sessionFile, factoryCalls: [true] });
+				} catch (error) {
+					release();
+					native.terminate();
+					throw error;
+				} finally {
+					release();
+					worker.terminate();
+					await withTimeout(ended, 5_000, "Native worker did not exit during revival test cleanup");
+				}
+			} finally {
+				placement.release();
+			}
+		},
+	);
 });

@@ -31,6 +31,8 @@ export interface SubagentWorkerReady {
 	readonly type: "subagent-worker-ready";
 }
 
+export const SUBAGENT_WORKER_RETIRE = "subagent-worker-retire";
+
 /** What a worker warms up for: the session context its subagents will inherit. */
 export interface SubagentWorkerWarmUp {
 	/** Working directory of the sessions spawning subagents. */

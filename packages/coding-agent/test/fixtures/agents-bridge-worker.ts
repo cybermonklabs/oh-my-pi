@@ -357,6 +357,7 @@ function isFrame(value: unknown): value is RpcFrame {
 let frameHandler: ((frame: RpcFrame) => void) | undefined;
 
 port.on("message", (message: unknown) => {
+	if (message === "subagent-worker-retire") process.exit(0);
 	if (!frameHandler) {
 		if (!isInit(message)) return;
 		threadName = message.threadId;

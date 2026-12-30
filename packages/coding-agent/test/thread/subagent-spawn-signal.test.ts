@@ -112,7 +112,7 @@ describe("prewarmSubagentWorker", () => {
 				auth.close();
 			}
 		} finally {
-			pool.dispose();
+			await pool.dispose();
 		}
 	});
 });

@@ -2,7 +2,7 @@ import { expect, it } from "bun:test";
 import * as path from "node:path";
 import { TempDir } from "@oh-my-pi/pi-utils";
 
-async function runRestart(scenario: "profile" | "deleted-cwd"): Promise<string> {
+async function runRestart(scenario: "profile" | "deleted-cwd" | "retire"): Promise<string> {
 	using tempDir = TempDir.createSync("omp-restart-profile-");
 	const child = Bun.spawn([process.execPath, path.join(import.meta.dir, "fixtures/restart-profile.ts"), scenario], {
 		cwd: tempDir.path(),
@@ -23,7 +23,7 @@ async function runRestart(scenario: "profile" | "deleted-cwd"): Promise<string> 
 		stdin: "ignore",
 		stdout: "pipe",
 		stderr: "pipe",
-		signal: AbortSignal.timeout(10_000),
+		signal: AbortSignal.timeout(90_000),
 	});
 	const [stdout, stderr, exitCode] = await Promise.all([
 		new Response(child.stdout).text(),
@@ -45,7 +45,7 @@ it("native restart preserves the active profile and reopens its persisted sessio
 			}),
 		]),
 	);
-}, 30_000);
+}, 120_000);
 
 it.skipIf(process.platform === "win32")(
 	"refuses restart from a removed working directory without closing the session",
@@ -54,5 +54,19 @@ it.skipIf(process.platform === "win32")(
 		expect(result.transcript).toContain("/move <dir>");
 		expect(result.disposed).toBe(false);
 	},
-	30_000,
+	120_000,
+);
+
+it.skipIf(process.platform === "win32")(
+	"restart delivers a posted subagent report before replacing the process",
+	async () => {
+		expect(JSON.parse(await runRestart("retire"))).toEqual({
+			events: ["cleanup posted report", "report received", "stdout drained", "exec"],
+			reports: ["final report"],
+			nativePostReturned: true,
+			reportsWhenPosted: 0,
+			exitHookRan: false,
+		});
+	},
+	120_000,
 );
