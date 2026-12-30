@@ -5065,7 +5065,8 @@ describe("a loss notice's hold is its own, and a row changes owner only by its h
 		return { manager, id, ref, release, bus, notices, receipts };
 	}
 	const keeps = (id: string) => `Job ${id} keeps its result`;
-	const withdrawn = (id: string) => `Job ${id} no longer keeps its result`;
+	// A withdrawal names the lost job by its registration: "Job <id> (registration <R>) no longer keeps its result".
+	const withdrawn = (id: string) => `Job ${id} (registration `;
 	/** Each notice as the owner it went to, the owner the row had as it went, whether it promises, and its fate. */
 	const sent = (id: string, notices: Notice[]) =>
 		notices.map(notice => ({
