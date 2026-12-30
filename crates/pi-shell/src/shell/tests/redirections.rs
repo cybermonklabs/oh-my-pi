@@ -227,12 +227,14 @@ async fn a_deferred_command_keeps_the_hosts_inherited_fds_but_takes_none_by_dev_
 /// close of part one's writer before `after-cat`). A record that is short
 /// (a read of its queue failed:
 /// [`a_failed_read_of_the_dev_fd_record_reads_unknown_never_a_pass`]), that
-/// lost events, that has no `after-cat` or `after-wait`, or no open of part
-/// two's FIFO after `after-wait`, cannot tell: the row panics with
-/// `UNKNOWN`. A whole record without an open of `fifo` before `after-cat`,
-/// which every run makes, comes from an inotify that reports no FIFO open
-/// (gVisor's): there the row checks nothing, prints `UNKNOWN` and returns
-/// (a skip). Off Linux there is no record, and no row.
+/// lost events, that is empty (the watch did not start, or its thread
+/// died: [`a_dead_event_thread_of_the_dev_fd_record_reads_unknown_never_a_pass`]),
+/// that has no `after-cat` or `after-wait`, or no open of part two's FIFO
+/// after `after-wait`, cannot tell: the row panics with `UNKNOWN`. A whole
+/// record that has `after-cat` but no open of `fifo` before it, which every
+/// run makes, comes from an inotify that reports no FIFO open (gVisor's):
+/// there the row checks nothing, prints `UNKNOWN` and returns (a skip). Off
+/// Linux there is no record, and no row.
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_reader_that_outlives_part_ones_cat_does_not_reach_part_two_of_the_dev_fd_test() {
@@ -292,13 +294,15 @@ async fn dev_fd_row(stray: Schedule) {
 /// events of 32 bytes: part one, `after-cat`, `after-wait`, part two's
 /// opens of `fifo2`, 288 files made in the directory, and, in some cases,
 /// part two's open of `fifo`, which then comes in the second read. A read
-/// that fails (`EIO`, on the first or the second read) and a read that ends
-/// inside an event must read `UNKNOWN` and name the read, and must not read
-/// as an inotify that reports no FIFO open (the rows' skip). The controls:
-/// the record read whole fails on the open of `fifo` and passes without
-/// it, and a read that `EINTR` stopped is made again. At 770b3d26 and
-/// 39c0b4ec a failed read ended the record as an empty queue does, and its
-/// verdict passed.
+/// that fails (`EIO`, on the first or the second read), a read that ends
+/// inside an event, and a watch that did not start (`EMFILE`: no event)
+/// must read `UNKNOWN`, and must not read as an inotify that reports no
+/// FIFO open (the rows' skip). The controls: the record read whole fails on
+/// the open of `fifo` and passes without it; a read that `EINTR` stopped is
+/// made again; and gVisor's record (`after-cat`, but no FIFO open) still
+/// reads as an inotify that reports no FIFO open. At 770b3d26 and 39c0b4ec
+/// a failed read ended the record as an empty queue does, and its verdict
+/// passed; at 67b368aa a record with no event read as gVisor's.
 #[cfg(target_os = "linux")]
 #[test]
 fn a_failed_read_of_the_dev_fd_record_reads_unknown_never_a_pass() {
@@ -315,26 +319,85 @@ fn a_failed_read_of_the_dev_fd_record_reads_unknown_never_a_pass() {
 		(true, Some((2, Fault::Errno(libc::EINTR))), Some(OPENED)),
 		(true, Some((2, Fault::Cut)), Some(SHORT)),
 	];
-	let mut wrong = Vec::new();
+	let mut wrong: Vec<String> = Vec::new();
 	for (forbidden, fault, want) in cases {
-		let (record, events) = read_record(&dev_fd_record(forbidden), fault);
-		let verdict = fifo_watch::verdict(&events, "fifo2");
-		let right = match (want, &verdict) {
-			(None, Ok(())) => true,
-			(Some(want), Err(got)) => got.starts_with(want),
-			_ => false,
-		};
-		let blind = fifo_watch::blind(&events);
-		if !right || blind {
-			let said: Vec<&str> = record.lines().filter(|l| l.contains("UNKNOWN")).collect();
-			wrong.push(format!(
-				"part two opens fifo: {forbidden}, fault {fault:?}: {} events, verdict {verdict:?}, \
-				 read as an inotify that reports no FIFO open: {blind}, the record says {said:?}",
-				events.len()
-			));
-		}
+		let (record, events) = read_record(dev_fd_record(forbidden, true), fault);
+		let case = format!("part two opens fifo: {forbidden}, fault {fault:?}");
+		wrong.extend(record_wrong(&case, &record, &events, want, false));
 	}
+	// A watch that did not start (as when the user's inotify instances run
+	// out) has no event: it tells nothing of the kernel.
+	let stop = std::sync::atomic::AtomicBool::new(true);
+	let none = |_: &std::os::fd::OwnedFd, _: &mut [u8]| -> std::io::Result<usize> { Ok(0) };
+	let no_watch = Err(std::io::Error::from_raw_os_error(libc::EMFILE));
+	let (record, events) = fifo_watch::events(no_watch, &[], &stop, std::time::Instant::now(), none);
+	wrong.extend(record_wrong("no watch (EMFILE)", &record, &events, Some("UNKNOWN"), false));
+	// gVisor's record: whole, with `after-cat`, and no FIFO open.
+	let (record, events) = read_record(dev_fd_record(false, false), None);
+	let want = Some("part one's reader had no end of file");
+	wrong.extend(record_wrong("gVisor's record", &record, &events, want, true));
 	assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A row's record whose event thread died reads `UNKNOWN`, never a pass.
+/// The thread here dies at its first read (it unwinds as a panic does, but
+/// prints nothing), so [`fifo_watch::Watch::finish`] has no event: that
+/// record must not read as an inotify that reports no FIFO open (the rows'
+/// skip), and its verdict must be `UNKNOWN`. The control: the same watch,
+/// with a thread that reads the record of a run served as the kernel serves
+/// it, has the whole record, and its verdict fails on part two's open of
+/// `fifo`. At 67b368aa a dead thread's record read as gVisor's.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_dead_event_thread_of_the_dev_fd_record_reads_unknown_never_a_pass() {
+	let dir = tempfile::tempdir().expect("temp dir");
+	let dies = |_: &std::os::fd::OwnedFd, _: &mut [u8]| -> std::io::Result<usize> {
+		std::panic::resume_unwind(Box::new("the event thread dies"))
+	};
+	let (_, rx) = flume::unbounded::<String>();
+	let (_, record, events) = fifo_watch::Watch::start_reading(dir.path(), &[], rx, dies).finish();
+	let mut wrong: Vec<String> =
+		record_wrong("a dead event thread", &record, &events, Some("UNKNOWN"), false)
+			.into_iter()
+			.collect();
+	if !record.contains("UNKNOWN: the event thread panicked") {
+		wrong.push(format!("a dead event thread: the record does not say so\n{record}"));
+	}
+	let (_, rx) = flume::unbounded::<String>();
+	let lives = serve(dev_fd_record(true, true), None);
+	let (_, record, events) = fifo_watch::Watch::start_reading(dir.path(), &[], rx, lives).finish();
+	let want = Some("part two opened part one's FIFO");
+	wrong.extend(record_wrong("a live event thread", &record, &events, want, false));
+	assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// What a record row finds wrong in the record `events` (its text
+/// `record`) of `case`: a verdict that does not start with `want` (`None`:
+/// a pass), or a reading as an inotify that reports no FIFO open that is
+/// not `blind`.
+#[cfg(target_os = "linux")]
+fn record_wrong(
+	case: &str,
+	record: &str,
+	events: &[(String, u32)],
+	want: Option<&str>,
+	blind: bool,
+) -> Option<String> {
+	let verdict = fifo_watch::verdict(events, "fifo2");
+	let right = match (want, &verdict) {
+		(None, Ok(())) => true,
+		(Some(want), Err(got)) => got.starts_with(want),
+		_ => false,
+	};
+	let read_blind = fifo_watch::blind(events);
+	(!right || read_blind != blind).then(|| {
+		let said: Vec<&str> = record.lines().filter(|l| l.contains("UNKNOWN")).collect();
+		format!(
+			"{case}: {} events, verdict {verdict:?}, read as an inotify that reports no FIFO open: \
+			 {read_blind} (want {blind}), the record says {said:?}",
+			events.len()
+		)
+	})
 }
 
 /// A fault of one read of a record ([`read_record`]).
@@ -351,10 +414,12 @@ enum Fault {
 /// each: part one's opens and last closes of `fifo`, `after-cat`,
 /// `after-wait`, part two's opens of `fifo2`, 288 files made in the
 /// directory, with `forbidden` an open of `fifo`, and part two's last
-/// closes of `fifo2`. Each event is 32 bytes, so a read of 16 KiB takes
-/// 512.
+/// closes of `fifo2`. Without `fifo_opens`, the record of an inotify that
+/// reports no FIFO open nor a FIFO writer's last close (gVisor's): no such
+/// event of `fifo` or `fifo2`. Each event is 32 bytes, so a read of 16 KiB
+/// takes 512.
 #[cfg(target_os = "linux")]
-fn dev_fd_record(forbidden: bool) -> Vec<Vec<u8>> {
+fn dev_fd_record(forbidden: bool, fifo_opens: bool) -> Vec<Vec<u8>> {
 	let (open, create) = (libc::IN_OPEN, libc::IN_CREATE);
 	let (written, unwritten) = (libc::IN_CLOSE_WRITE, libc::IN_CLOSE_NOWRITE);
 	let files: Vec<String> = (0..288).map(|i| format!("file-{i:03}")).collect();
@@ -370,6 +435,9 @@ fn dev_fd_record(forbidden: bool) -> Vec<Vec<u8>> {
 		list.push(("fifo", open));
 	}
 	list.extend([("fifo2", written), ("fifo2", unwritten)]);
+	if !fifo_opens {
+		list.retain(|&(name, mask)| !name.starts_with("fifo") || mask & (open | written) == 0);
+	}
 	list
 		.into_iter()
 		.map(|(name, mask)| {
@@ -386,13 +454,17 @@ fn dev_fd_record(forbidden: bool) -> Vec<Vec<u8>> {
 		.collect()
 }
 
-/// The record [`fifo_watch::events`] makes of the inotify events `queue`,
-/// served as `read(2)` of the queue serves them (`EAGAIN` once it is
-/// empty), with `fault` on the read it numbers: its text and events.
+/// A stand-in for `read(2)` of an inotify queue that holds the events
+/// `queue`: it serves them as the kernel does (whole events, at most a
+/// buffer's length a read; `EAGAIN` once the queue is empty), with `fault`
+/// on the read it numbers.
 #[cfg(target_os = "linux")]
-fn read_record(queue: &[Vec<u8>], fault: Option<(usize, Fault)>) -> (String, Vec<(String, u32)>) {
+fn serve(
+	queue: Vec<Vec<u8>>,
+	fault: Option<(usize, Fault)>,
+) -> impl FnMut(&std::os::fd::OwnedFd, &mut [u8]) -> std::io::Result<usize> + Send + 'static {
 	let (mut calls, mut next) = (0, 0);
-	let read = |_: &std::os::fd::OwnedFd, buf: &mut [u8]| -> std::io::Result<usize> {
+	move |_: &std::os::fd::OwnedFd, buf: &mut [u8]| -> std::io::Result<usize> {
 		calls += 1;
 		let fault = fault.filter(|&(at, _)| at == calls).map(|(_, fault)| fault);
 		if let Some(Fault::Errno(errno)) = fault {
@@ -414,12 +486,18 @@ fn read_record(queue: &[Vec<u8>], fault: Option<(usize, Fault)>) -> (String, Vec
 		} else {
 			n
 		})
-	};
+	}
+}
+
+/// The record [`fifo_watch::events`] makes of the inotify events `queue`,
+/// served by [`serve`] with `fault`: its text and events.
+#[cfg(target_os = "linux")]
+fn read_record(queue: Vec<Vec<u8>>, fault: Option<(usize, Fault)>) -> (String, Vec<(String, u32)>) {
 	// No descriptor is read, but `events` waits on one: a pipe's read end,
 	// and no wait, as after a stop.
 	let (fd, _) = std::io::pipe().expect("pipe");
 	let stop = std::sync::atomic::AtomicBool::new(true);
-	fifo_watch::events(Ok(fd.into()), &[], &stop, std::time::Instant::now(), read)
+	fifo_watch::events(Ok(fd.into()), &[], &stop, std::time::Instant::now(), serve(queue, fault))
 }
 
 /// The order of part two's opens in a row.
@@ -487,11 +565,12 @@ async fn dev_fd_run(stray: Option<Schedule>, blind: bool) -> Vec<String> {
 		);
 	}
 	// Part one opens `fifo` (its command, and `cat`) before `after-cat` on
-	// every run. A whole record without that open comes from an inotify that
-	// reports no FIFO open (gVisor's), which cannot see part two's either:
-	// the row checks nothing, and says so (a skip, as rust-test.sh and
-	// sami-checks read it). A record that is not whole is no such kernel:
-	// the verdict reads it `UNKNOWN`.
+	// every run. A whole record that shows `after-cat` but not that open
+	// comes from an inotify that reports no FIFO open (gVisor's), which
+	// cannot see part two's either: the row checks nothing, and says so (a
+	// skip, as rust-test.sh and sami-checks read it). A record that is not
+	// whole, or that has no `after-cat` (no watch, or a dead event thread),
+	// is no such kernel: the verdict reads it `UNKNOWN`.
 	let no_fifo_opens = stray.is_some() && fifo_watch::blind(&events);
 	let mut skips = Vec::new();
 	if no_fifo_opens {
@@ -684,6 +763,17 @@ mod fifo_watch {
 		/// Starts recording the FIFOs `fifos` in `dir`, and the output
 		/// chunks `rx` brings.
 		pub(super) fn start(dir: &Path, fifos: &[&str], rx: flume::Receiver<String>) -> Self {
+			Self::start_reading(dir, fifos, rx, read_fd)
+		}
+
+		/// [`Watch::start`], with `read` for `read(2)` of the inotify queue
+		/// (a test's stand-in).
+		pub(super) fn start_reading(
+			dir: &Path,
+			fifos: &[&str],
+			rx: flume::Receiver<String>,
+			read: impl FnMut(&OwnedFd, &mut [u8]) -> io::Result<usize> + Send + 'static,
+		) -> Self {
 			let start = Instant::now();
 			let stop = Arc::new(AtomicBool::new(false));
 			let paths: Vec<PathBuf> = fifos
@@ -695,7 +785,7 @@ mod fifo_watch {
 				let stop = Arc::clone(&stop);
 				std::thread::Builder::new()
 					.name("fifo-events".to_owned())
-					.spawn(move || events(inotify, &paths, &stop, start, read_fd))
+					.spawn(move || events(inotify, &paths, &stop, start, read))
 					.expect("the FIFO event thread")
 			};
 			let chunks = {
@@ -1105,18 +1195,23 @@ mod fifo_watch {
 
 	/// Whether the record `events` comes from an inotify that reports no
 	/// FIFO open (gVisor's), where [`verdict`] could not see one: the record
-	/// is whole (no read of it failed, and it lost no event), and has no
-	/// open of `fifo` before `after-cat`, which every run makes (part one's
-	/// command and `cat` open it there). A record that is not whole tells
+	/// is whole (no read of it failed, and it lost no event), shows the run
+	/// (the creation of `after-cat`), and has no open of `fifo` before
+	/// `after-cat`, which every run makes (part one's command and `cat` open
+	/// it there). A record that is not whole, or that does not show the run
+	/// (no creation of `after-cat`: a watch that did not start, an event
+	/// thread that died, or a run that ended before `after-cat`), tells
 	/// nothing of the kernel: [`verdict`] reads it `UNKNOWN`.
 	pub(super) fn blind(events: &[(String, u32)]) -> bool {
+		let created = |(n, m): &(String, u32)| n == "after-cat" && m & libc::IN_CREATE != 0;
 		let whole = !events
 			.iter()
 			.any(|(_, m)| m & (READ_FAILED | OVERFLOW) != 0);
 		whole
+			&& events.iter().any(created)
 			&& !events
 				.iter()
-				.take_while(|(n, m)| !(n == "after-cat" && m & libc::IN_CREATE != 0))
+				.take_while(|&event| !created(event))
 				.any(|(n, m)| n == "fifo" && m & libc::IN_OPEN != 0)
 	}
 
